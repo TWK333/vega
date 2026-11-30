@@ -4,6 +4,7 @@ import { phaseIndex } from './agent-phases.js';
 import ConversationTimeline from "./ConversationTimeline.vue";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
+import StageFlowTree from "./StageFlowTree.vue";
 import { CHAT_PAGE_SIZE, mergeMessages } from "./chat-history.js";
 import { filesArchiveBase } from "./markdown.js";
 const props = defineProps({
@@ -169,6 +170,7 @@ async function exportSession() {
 }
 
 const archiveBase = computed(() => filesArchiveBase(session.value?.employeeId, session.value?.taskId));
+const flowOpen = ref(true);
 const stages = computed(() => {
   const rec = record.value;
   if (!rec?.session) return [];
@@ -177,14 +179,50 @@ const stages = computed(() => {
   const agents = rec.agentSessions || [];
   const items = [];
   const main = parent || (current.agentChild || current.phaseRole ? null : current);
-  if (main) items.push({ id: main.id, title: main.title || "主会话", kind: "main", status: main.status, current: main.id === current.id });
+  if (main) {
+    items.push({
+      id: main.id,
+      title: main.title || "主会话",
+      fullTitle: main.title || "主会话",
+      kind: "main",
+      phaseSeq: null,
+      parentId: null,
+      status: main.id === current.id ? (running.value ? "running" : "idle") : main.status,
+      updated: main.createdAt || main.updated || 0,
+      current: main.id === current.id,
+    });
+  }
   for (const agent of agents) {
     if (items.some((item) => item.id === agent.id)) continue;
     const label = agent.phaseRole ? `${agent.phaseRole === "code_agent" ? "编码" : "浏览器"} #${agent.phaseSeq || ""}` : (agent.title || agent.agentName || "分身");
-    items.push({ id: agent.id, title: label, kind: agent.phaseRole || "agent", status: agent.status, current: agent.id === current.id });
+    items.push({
+      id: agent.id,
+      title: label,
+      fullTitle: agent.title || label,
+      kind: agent.phaseRole || "agent",
+      phaseSeq: Number.isFinite(agent.phaseSeq) ? agent.phaseSeq : null,
+      parentId: agent.parentId || null,
+      status: agent.id === current.id ? (running.value ? "running" : agent.status) : agent.status,
+      updated: agent.updated || agent.createdAt || 0,
+      current: agent.id === current.id,
+    });
   }
-  if ((current.agentChild || current.phaseRole) && !items.some((item) => item.id === current.id))
-    items.push({ id: current.id, title: current.title || current.agentName || (current.phaseRole === "code_agent" ? "编码阶段" : "浏览器阶段"), kind: current.phaseRole || "agent", status: current.status, current: true });
+  if ((current.agentChild || current.phaseRole) && !items.some((item) => item.id === current.id)) {
+    const label = current.phaseRole
+      ? `${current.phaseRole === "code_agent" ? "编码" : "浏览器"} #${current.phaseSeq || ""}`
+      : (current.title || current.agentName || "分身");
+    items.push({
+      id: current.id,
+      title: label,
+      fullTitle: current.title || label,
+      kind: current.phaseRole || "agent",
+      phaseSeq: Number.isFinite(current.phaseSeq) ? current.phaseSeq : null,
+      parentId: current.spawnParent || current.phaseParent || current.stageSource || null,
+      status: running.value ? "running" : "idle",
+      updated: current.createdAt || 0,
+      current: true,
+    });
+  }
   return items;
 });
 watch(
@@ -203,29 +241,19 @@ onBeforeUnmount(() => { version++; });
 <template>
   <PageHeader :title="session?.title || '热心市民会话记录'" :subtitle="debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : session?.agentChild ? '分身只读记录' : '只读执行记录')" :back="debug ? '调试会话' : '返回工作区'" @back="emit('back')">
     <template #title-extra><span :class="['badge', running ? 'info' : '']"><span v-if="running" class="dot info pulse"></span>{{ running ? "执行中" : "执行记录" }}</span></template>
+    <button v-if="stages.length > 1" type="button" class="sm" :aria-pressed="flowOpen" title="切换右侧执行流程树" @click="flowOpen = !flowOpen"><Icon name="graph" :size="14" /><span class="hide-mobile">流程树</span><span class="stage-badge">{{ stages.length }}</span></button>
     <button v-if="debug" type="button" class="sm" :aria-pressed="raw" @click="raw = !raw"><Icon name="code" :size="14" /><span class="hide-mobile">{{ raw ? '整理视图' : '原始消息' }}</span></button>
     <button v-if="debug || admin" type="button" class="sm" :disabled="busy || !record" title="导出该会话的全部记录（JSON）" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span class="hide-mobile">导出会话</span></button>
     <button type="button" class="sm" :disabled="busy" title="刷新记录" @click="refresh"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新记录</span></button>
   </PageHeader>
-  <nav v-if="stages.length > 1" class="session-stages" aria-label="会话与分身">
-    <button
-      v-for="item in stages"
-      :key="item.id"
-      type="button"
-      class="sm"
-      :class="{ active: item.current }"
-      :aria-current="item.current ? 'page' : undefined"
-      :disabled="item.current"
-      @click="emit('open', item.id)"
-    >{{ item.kind === 'main' ? item.title : item.title }}<span v-if="item.status === 'running' || item.status === 'working'" class="dot info pulse"></span></button>
-  </nav>
-  <section
-    ref="transcript"
-    class="transcript employee-session"
-    aria-label="热心市民会话记录"
-    :aria-busy="busy || loadingOlder"
-    @scroll.passive="onScroll"
-  >
+  <div class="session-body">
+    <section
+      ref="transcript"
+      class="transcript employee-session"
+      aria-label="热心市民会话记录"
+      :aria-busy="busy || loadingOlder"
+      @scroll.passive="onScroll"
+    >
     <p class="callout info session-note"><Icon name="lock" :size="14" /><span>只读执行记录；如需补充、审批或续做，请返回这位热心市民的工作区。这里不能输入或重放操作。<template v-if="debug || admin">导出该会话截至导出时的全部原始消息、阶段索引、工具参数与本地路径，分享前请脱敏；图片仅保留引用。</template></span></p>
     <dl v-if="debug && session" class="debug-metadata"><dt>Session ID</dt><dd>{{ session.id }}</dd><dt>热心市民 / 任务</dt><dd>{{ session.employeeId }} / {{ session.taskId || '沟通会话' }}</dd><dt>会话场景</dt><dd>{{ session.scene || 'lightweight' }}</dd><dt>执行位置</dt><dd>{{ session.localAgent ? (session.clientName || session.clientId) : '服务端' }} · {{ session.cwd }}</dd></dl>
     <p v-if="error" class="banner error" role="alert">{{ error }}</p>
@@ -288,18 +316,35 @@ onBeforeUnmount(() => { version++; });
     <p v-if="!busy && !messages.length && !error" class="empty-card">
       还没有执行记录
     </p>
-  </section>
+    </section>
+    <StageFlowTree
+      v-if="stages.length > 1"
+      :stages="stages"
+      :open="flowOpen"
+      @open="emit('open', $event)"
+      @close="flowOpen = false"
+    />
+  </div>
 </template>
 <style scoped>
-.employee-session { background: var(--surface); overflow-anchor: none; }
+.session-body { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.employee-session { flex: 1; min-width: 0; background: var(--surface); overflow-anchor: none; }
+.stage-badge { padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .session-note { max-width: 820px; margin: 0 auto 12px; }
 .load-older { display: flex; align-items: center; justify-content: center; height: 32px; margin: 0 auto 12px; color: var(--muted); }
-.session-stages { flex: none; display: flex; flex-wrap: wrap; gap: 6px; max-height: 120px; overflow-y: auto; scrollbar-width: thin; padding: 10px max(20px, calc((100% - var(--read-w)) / 2)); border-bottom: 1px solid var(--border); background: var(--surface); }
-.session-stages .sm.active { background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border-strong, var(--border)); }
-.session-stages .dot { margin-left: 6px; }
 .debug-metadata { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; max-width: 820px; margin: 0 auto 16px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); font-size: 12px; }
 .debug-metadata dt { color: var(--muted); }
 .debug-metadata dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
-@media (max-width: 767px) { .session-stages { padding: 8px 12px; } }
+@media (max-width: 960px) {
+  .session-body :deep(.stage-flow-aside) {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 25;
+    width: min(360px, 92vw);
+    box-shadow: var(--sh-lg, 0 12px 32px rgba(15, 23, 42, 0.16));
+  }
+}
 @media (max-width: 600px) { .debug-metadata { grid-template-columns: 1fr; gap: 5px; } }
 </style>

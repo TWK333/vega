@@ -6,6 +6,7 @@ import { computed, nextTick, reactive, ref } from "vue";
 import { CHAT_PAGE_SIZE, mergeMessages } from "../web/src/chat-history.js";
 import { conversationTurns } from "../web/src/conversation.js";
 import { filesArchiveBase } from "../web/src/markdown.js";
+import { HORIZONTAL_THRESHOLD, hitTestStageNode, layoutStageFlow, resolveFlowDirection } from "../web/src/stage-flow.js";
 
 const source = readFileSync("web/src/EmployeeSessionView.vue", "utf8");
 function mount(api: any) {
@@ -220,4 +221,51 @@ test("turn and process keys preserve mounted folds through refresh, tool complet
   assert(source.includes(':archive-base="archiveBase"'));
   assert(readFileSync("web/src/AgentPhaseDetails.vue", "utf8").includes(':archive-base="archiveBase"'));
   assert(readFileSync("web/src/ToolSteps.vue", "utf8").includes("m.callId || m.id || m.seq"));
+});
+
+test("stage flow tree adapts left-to-right vs top-to-bottom and groups concurrent stages with fork/merge edges", () => {
+  assert.equal(resolveFlowDirection(320, "auto"), "vertical");
+  assert.equal(resolveFlowDirection(HORIZONTAL_THRESHOLD, "auto"), "horizontal");
+  assert.equal(resolveFlowDirection(320, "horizontal"), "horizontal");
+  assert.equal(resolveFlowDirection(700, "vertical"), "vertical");
+
+  const stages = [
+    { id: "main", title: "主控任务", kind: "main", status: "running", current: false },
+    { id: "b8", title: "浏览器 #8", kind: "browser_agent", phaseSeq: 8, status: "idle", updated: 1000 },
+    { id: "b29", title: "浏览器 #29", kind: "browser_agent", phaseSeq: 29, status: "idle", updated: 2000 },
+    { id: "c29", title: "编码 #29", kind: "code_agent", phaseSeq: 29, status: "running", updated: 2001, current: true },
+    { id: "b84", title: "浏览器 #84", kind: "browser_agent", phaseSeq: 84, status: "idle", updated: 3000 },
+    { id: "sub1", title: "子分身", kind: "agent", parentId: "b84", status: "idle", updated: 3001 },
+  ];
+
+  // Narrow width -> top-to-bottom vertical layout with side-by-side concurrent cards.
+  const vert = layoutStageFlow(stages, { width: 320, height: 500, direction: "auto" });
+  assert.equal(vert.direction, "vertical");
+  assert.equal(vert.nodes.length, 6);
+  assert.equal(vert.parallelGroups.length, 1);
+  assert.equal(vert.parallelGroups[0].count, 2);
+  assert.equal(vert.parallelGroups[0].seq, 29);
+  const vB29 = vert.nodes.find((n: any) => n.id === "b29")!;
+  const vC29 = vert.nodes.find((n: any) => n.id === "c29")!;
+  assert.equal(vB29.y, vC29.y, "vertical mode places concurrent stages side-by-side");
+  assert(vC29.x > vB29.x, "second concurrent branch is to the right of the first");
+  assert(vert.edges.some((e: any) => e.type === "fork") && vert.edges.some((e: any) => e.type === "merge"));
+  assert.equal(hitTestStageNode(vert, vC29.x + 10, vC29.y + 10)?.id, "c29");
+  assert.equal(hitTestStageNode(vert, 0, 0), null);
+
+  // Wide width -> left-to-right horizontal layout with vertically stacked concurrent lanes.
+  const horiz = layoutStageFlow(stages, { width: 600, height: 420, direction: "auto" });
+  assert.equal(horiz.direction, "horizontal");
+  assert.equal(horiz.parallelGroups.length, 1);
+  const hMain = horiz.nodes.find((n: any) => n.id === "main")!;
+  const hB8 = horiz.nodes.find((n: any) => n.id === "b8")!;
+  const hB29 = horiz.nodes.find((n: any) => n.id === "b29")!;
+  const hC29 = horiz.nodes.find((n: any) => n.id === "c29")!;
+  const hB84 = horiz.nodes.find((n: any) => n.id === "b84")!;
+  assert(hMain.x < hB8.x && hB8.x < hB29.x && hB29.x < hB84.x, "waves progress strictly left-to-right");
+  assert.equal(hB29.x, hC29.x, "horizontal mode stacks concurrent stages in the same column");
+  assert(hC29.y > hB29.y, "second concurrent branch sits below the first");
+  assert.equal(horiz.currentNode?.id, "c29");
+  assert.equal(horiz.hasRunning, true);
+  assert(source.includes("<StageFlowTree"));
 });

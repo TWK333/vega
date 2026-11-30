@@ -65,6 +65,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     agentName: item.agentName,
     phaseRole: item.phaseRole,
     phaseSeq: item.phaseSeq,
+    parentId: item.spawnParent || item.phaseParent || item.stageSource,
     status: engine.active.has(item.id) ? "running" : "idle",
     running: engine.active.has(item.id),
     updated: item.createdAt,
