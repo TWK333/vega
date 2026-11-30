@@ -1478,16 +1478,28 @@
     });
   }
 
-  async function evalCode(code) {
+  async function evalCode(code, timeoutMs = 6000) {
     keepAlive();
+    const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 15000) : 6000;
+    let timer;
     try {
-      const value = await (0, eval)(code);
+      const raw = (0, eval)(code);
+      const value = raw && typeof raw.then === 'function'
+        ? await Promise.race([
+            raw,
+            new Promise((_, reject) => {
+              timer = setTimeout(() => reject(Error(`脚本执行超过 ${Math.ceil(limit / 1000)} 秒超时；请精简脚本或缩小抓取范围`)), limit);
+            }),
+          ])
+        : raw;
       const encoded = JSON.stringify(value ?? null);
       if (encoded === undefined) return { ok: true, value: null };
       if (encoded.length > 65536) return { ok: false, error: '脚本返回值超过 64K 字符，请精简返回 JSON' };
       return { ok: true, value: JSON.parse(encoded) };
     } catch (err) {
       return { ok: false, error: String(err?.stack || err).slice(0, 3000) };
+    } finally {
+      clearTimeout(timer);
     }
   }
 

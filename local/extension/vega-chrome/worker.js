@@ -160,7 +160,7 @@ async function dismissTabCursor(tabId, immediate = false) {
   if (!st) return;
   st.cursorActive = false;
   if (!st.mainFrameId || !attached.has(tabId)) return;
-  await evalFrame(tabId, null, st.mainFrameId, `__novaBrowser?.cursor?.dismiss?.(${immediate ? 'true' : 'false'})`).catch(() => {});
+  await evalFrame(tabId, null, st.mainFrameId, `__novaBrowser?.cursor?.dismiss?.(${immediate ? 'true' : 'false'})`, { timeoutMs: 1500 }).catch(() => {});
 }
 
 async function detach(tabId) {
@@ -256,15 +256,18 @@ async function ensureWorld(tabId, cdpSessionId, frameId) {
     const expr = st.cursorActive
       ? (st.cursor ? `__novaBrowser.cursor.show(${st.cursor[0]},${st.cursor[1]})` : '__novaBrowser.cursor.show()')
       : `__novaBrowser.cursor.sync(${st.cursor[0]},${st.cursor[1]})`;
-    await cdp(tabId, 'Runtime.evaluate', { expression: expr, contextId: ctx }, null).catch(() => {});
+    await cdp(tabId, 'Runtime.evaluate', { expression: expr, contextId: ctx }, null, 1500).catch(() => {});
   }
   st.contexts.set(key, ctx);
   return ctx;
 }
 
-async function evalFrame(tabId, cdpSessionId, frameId, expression) {
+async function evalFrame(tabId, cdpSessionId, frameId, expression, opts = {}) {
   const st = getState(tabId);
   const key = `${cdpSessionId || ''}:${frameId}`;
+  const timeoutMs = opts.timeoutMs ?? 10000;
+  const cdpTimeoutMs = opts.cdpTimeoutMs;
+  const terminateOnTimeout = Boolean(opts.terminateOnTimeout);
   for (let attempt = 0; attempt < 2; attempt++) {
     const ctx = await ensureWorld(tabId, cdpSessionId, frameId);
     try {
@@ -273,9 +276,13 @@ async function evalFrame(tabId, cdpSessionId, frameId, expression) {
         contextId: ctx,
         returnByValue: true,
         awaitPromise: true,
-      }, cdpSessionId);
+        ...(cdpTimeoutMs ? { timeout: cdpTimeoutMs } : {}),
+      }, cdpSessionId, timeoutMs);
       if (res?.exceptionDetails) {
         const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || '页面脚本错误';
+        if (terminateOnTimeout && /Execution was terminated/i.test(desc)) {
+          throw Error('脚本执行超时并已中止（可能是死循环、大文件扫描或正则回溯阻塞了页面主线程）；请精简脚本或缩小范围后重试');
+        }
         if (attempt === 0 && (desc.includes('__novaBrowser') || desc.includes('Cannot find context'))) {
           st.contexts.delete(key);
           continue;
@@ -285,6 +292,12 @@ async function evalFrame(tabId, cdpSessionId, frameId, expression) {
       return res?.result?.value;
     } catch (err) {
       const msg = String(err?.message || err);
+      if (terminateOnTimeout && msg.includes('响应超时')) {
+        // Out-of-band V8 interrupt: unblocks the renderer main thread if a post-await microtask/regex hung.
+        await cdp(tabId, 'Runtime.terminateExecution', {}, cdpSessionId, 1500).catch(() => {});
+        st.contexts.delete(key);
+        throw Error('脚本执行超时并已中止（可能是异步等待过久、死循环或正则回溯阻塞了页面主线程）；结果可能已部分执行，请精简脚本后先观察再继续');
+      }
       if (attempt === 0 && (msg.includes('Cannot find context') || msg.includes('Execution context was destroyed'))) {
         st.contexts.delete(key);
         continue;
@@ -414,7 +427,7 @@ async function doView(tab, opts = {}, expiresAt) {
   }
   await evalFrame(tab.id, null, st.mainFrameId, st.cursor
     ? `__novaBrowser?.cursor?.show?.(${st.cursor[0]},${st.cursor[1]})`
-    : '__novaBrowser?.cursor?.show?.()').catch(() => {});
+    : '__novaBrowser?.cursor?.show?.()', { timeoutMs: 1500 }).catch(() => {});
 
   let zoomCss = opts.zoomRect || null;
   if (opts.zoomId !== undefined && opts.zoomId !== null) {
@@ -431,7 +444,9 @@ async function doView(tab, opts = {}, expiresAt) {
     maxTextChars: opts.maxTextChars ?? 3000,
     idOffset: 0,
   });
-  const mainVal = await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.observe(${obsArg})`);
+  const mainVal = await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.observe(${obsArg})`, {
+    timeoutMs: deadlineRemaining(expiresAt, 10000),
+  });
   const items = Array.isArray(mainVal?.items) ? [...mainVal.items] : [];
   let text = mainVal?.text || '';
   let overlay = mainVal?.overlay ?? null;
@@ -526,7 +541,7 @@ async function doView(tab, opts = {}, expiresAt) {
     try {
       await ensureVisibleForShot(tab);
       if (hideCursor) {
-        await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser?.cursor?.dismiss?.(true)').catch(() => {});
+        await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser?.cursor?.dismiss?.(true)', { timeoutMs: 1500 }).catch(() => {});
       }
       const shot = await cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 85, fromSurface: true });
       screenshotB64 = shot?.data || null;
@@ -536,7 +551,7 @@ async function doView(tab, opts = {}, expiresAt) {
       if (hideCursor && st.cursorActive) {
         await evalFrame(tab.id, null, st.mainFrameId, st.cursor
           ? `__novaBrowser?.cursor?.show?.(${st.cursor[0]},${st.cursor[1]})`
-          : '__novaBrowser?.cursor?.show?.()').catch(() => {});
+          : '__novaBrowser?.cursor?.show?.()', { timeoutMs: 1500 }).catch(() => {});
       }
     }
   }
@@ -612,14 +627,14 @@ function parseKeySpec(name) {
 async function moveCursor(tabId, x, y, durationMs) {
   const st = getState(tabId);
   st.cursorActive = true;
-  await evalFrame(tabId, null, st.mainFrameId, `__novaBrowser.cursor.moveTo(${x.toFixed(1)},${y.toFixed(1)},${durationMs})`).catch(() => {});
+  await evalFrame(tabId, null, st.mainFrameId, `__novaBrowser.cursor.moveTo(${x.toFixed(1)},${y.toFixed(1)},${durationMs})`, { timeoutMs: Math.max(1500, durationMs + 1000) }).catch(() => {});
   st.cursor = [x, y];
   await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
 }
 
 async function clickPoint(tabId, x, y, button = 'left', clicks = 1) {
   const st = getState(tabId);
-  await evalFrame(tabId, null, st.mainFrameId, `__novaBrowser.cursor.click(${x.toFixed(1)},${y.toFixed(1)})`).catch(() => {});
+  await evalFrame(tabId, null, st.mainFrameId, `__novaBrowser.cursor.click(${x.toFixed(1)},${y.toFixed(1)})`, { timeoutMs: 1500 }).catch(() => {});
   const count = Math.max(1, Math.min(2, clicks));
   for (let n = 1; n <= count; n++) {
     await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: n });
@@ -633,7 +648,7 @@ async function pressKey(tabId, keyName, showBadge = true) {
   const st = getState(tabId);
   if (showBadge && st.mainFrameId) {
     const expr = `__novaBrowser.cursor.badge(${JSON.stringify(keyName)})`;
-    await evalFrame(tabId, null, st.mainFrameId, expr).catch(() => {});
+    await evalFrame(tabId, null, st.mainFrameId, expr, { timeoutMs: 1500 }).catch(() => {});
   }
   const down = { type: 'keyDown', key: spec.key, code: spec.code, windowsVirtualKeyCode: spec.vk, modifiers: spec.modifiers };
   if (spec.command) down.commands = [spec.command];
@@ -1162,7 +1177,18 @@ async function executeCommand(op, args = {}, meta = {}) {
   if (op === 'act') return doAct(tab, args, expiresAt);
   if (op === 'eval') {
     const st = await attach(tab, expiresAt);
-    const res = await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.evalCode(${JSON.stringify(args.code)})`);
+    const evalBudget = Math.min(6000, deadlineRemaining(expiresAt, 6000));
+    const res = await evalFrame(
+      tab.id,
+      null,
+      st.mainFrameId,
+      `__novaBrowser.evalCode(${JSON.stringify(args.code)}, ${evalBudget})`,
+      {
+        timeoutMs: Math.min(evalBudget + 1500, deadlineRemaining(expiresAt, 7500)),
+        cdpTimeoutMs: evalBudget,
+        terminateOnTimeout: true,
+      },
+    );
     const out = res?.ok ? { ok: true, value: res.value } : { ok: false, error: res?.error || '脚本执行失败' };
     if (args.withView) out.view = await doView(tab, args.viewOpts || {}, expiresAt).catch(() => null);
     return out;

@@ -165,7 +165,7 @@
   },
   {
     "name": "browser_eval",
-    "description": "在页面隔离环境执行 JavaScript（共享 DOM、不污染网页全局变量，支持 Promise，限时 6 秒），适合一次性批量读取表格、链接、属性或复杂结构化数据。默认只返回 JSON value（极速，不重复截图）；需要顺带看画面时设 view=true。点击、填写用 browser_act，不要用脚本模拟。",
+    "description": "在页面隔离环境执行 JavaScript（共享 DOM、不污染网页全局变量，支持 Promise，限时 6 秒），适合一次性批量读取表格、链接、属性或复杂结构化数据。默认只返回 JSON value（极速，不重复截图）；需要顺带看画面时设 view=true。避免并发下载大 JS bundle 或对压缩大文本运行带前导通配符（如 .{0,100}term）的全局正则，搜索大文本请用 indexOf/slice 定位片段。点击、填写用 browser_act，不要用脚本模拟。",
     "parameters": {
       "type": "object",
       "properties": {

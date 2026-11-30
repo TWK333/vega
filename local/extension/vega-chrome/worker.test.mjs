@@ -739,3 +739,75 @@ test('open with viewOpts attaches before waitContent and forwards loadingState f
   assert.ok(evaluated.some(e => e.includes('__novaBrowser.waitContent(')), 'open must attach and invoke waitContent before final view');
   assert.deepEqual(opened.view.loadingState, { readyState: 'complete', skeleton: true, blank: true, textChars: 0, skeletonNodes: 6 });
 });
+
+test('eval bounds execution with CDP timeout and terminates wedged renderer scripts on timeout', async () => {
+  let evalAttempt = 0;
+  const terminated = [];
+  const evalParams = [];
+  const { scope } = createHarness({
+    onCdp: async (method, params) => {
+      if (method === 'Runtime.terminateExecution') {
+        terminated.push(params);
+        return {};
+      }
+      if (method === 'Runtime.evaluate' && String(params?.expression || '').includes('__novaBrowser.evalCode(')) {
+        evalParams.push(params);
+        evalAttempt++;
+        if (evalAttempt === 1) {
+          // Simulate a post-await backtracking regex wedging the renderer main thread until terminated.
+          return new Promise(() => {});
+        }
+        if (evalAttempt === 2) {
+          return { exceptionDetails: { text: 'Uncaught', exception: { description: 'Execution was terminated' } } };
+        }
+        return { result: { value: { ok: true, value: { recovered: true } } } };
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+
+  // 1) Hung eval hits tight deadline, invokes Runtime.terminateExecution, and does not leave the tab wedged.
+  await assert.rejects(
+    scope.__exec('eval', { tabTag: tabs[0].tag, code: '1+1' }, { expiresAt: Date.now() + 80 }),
+    /脚本执行超时并已中止/,
+  );
+  assert.equal(terminated.length, 1, 'timed-out eval must send Runtime.terminateExecution to free the main thread');
+  assert.ok(evalParams[0].timeout > 0 && evalParams[0].timeout <= 80, 'CDP Runtime.evaluate must carry a bounded timeout');
+  assert.match(evalParams[0].expression, /__novaBrowser\.evalCode\("1\+1", \d+\)/);
+
+  // 2) Synchronous V8 timeout surfaces a clear error without retrying.
+  await assert.rejects(
+    scope.__exec('eval', { tabTag: tabs[0].tag, code: 'while(true){}' }, { expiresAt: Date.now() + 6000 }),
+    /脚本执行超时并已中止/,
+  );
+  assert.equal(evalParams[1].timeout <= 6000, true);
+
+  // 3) Subsequent eval recovers immediately in a fresh isolated world.
+  const ok = await scope.__exec('eval', { tabTag: tabs[0].tag, code: '({recovered:true})' }, { expiresAt: Date.now() + 6000 });
+  assert.deepEqual(JSON.parse(JSON.stringify(ok)), { ok: true, value: { recovered: true } });
+});
+
+test('page_runtime evalCode times out hung async promises cleanly', async () => {
+  const runtimeSrc = await readFile(new URL('../../../server/assets/browser/page_runtime.js', import.meta.url), 'utf8');
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    devicePixelRatio: 1,
+    scrollX: 0,
+    scrollY: 0,
+    setTimeout,
+    clearTimeout,
+    document: { readyState: 'complete', documentElement: {}, body: null },
+  };
+  win.window = win;
+  win.globalThis = win;
+  runInNewContext(runtimeSrc, win);
+  const timedOut = await win.__novaBrowser.evalCode('new Promise(() => {})', 40);
+  assert.equal(timedOut.ok, false);
+  assert.match(timedOut.error, /超时/);
+  const ok = await win.__novaBrowser.evalCode('Promise.resolve({ n: 42 })', 500);
+  assert.deepEqual(JSON.parse(JSON.stringify(ok)), { ok: true, value: { n: 42 } });
+});
