@@ -97,7 +97,14 @@ export type Task = Obj & TaskChainFields & {
   waitingAssist?: TaskAssist;
   waitStreak?: number;
   backgroundWait?: { token: string; session: string; ready?: boolean };
+  /** True once the task has ever undergone recovery; prevents fresh-task shortcut even after the active recovery cycle clears. */
+  hadRecovery?: boolean;
 };
+export type RecoveryKind = "fault" | "restart";
+const FAULT_RECOVERY_LIMIT = 3;
+const FAULT_RECOVERY_WINDOW_MS = 30 * 60000;
+const RESTART_RECOVERY_LIMIT = 3;
+const RESTART_RECOVERY_WINDOW_MS = 10 * 60000;
 type LiveSuspension = { session: string; token: string; wait: TaskSuspension; ready?: { text?: string } };
 type WorkspaceWriter = { taskId: string; hold: boolean; until?: Promise<void>; release?: boolean };
 /** Who said something in a group chat: a user or an employee. */
@@ -493,6 +500,8 @@ export type EmployeeRuntime = {
   run: (session: string, text: string, signal?: AbortSignal, input?: Message["taskInput"], attach?: Pick<Message, "images" | "files">) => Promise<void | TaskSuspension>;
   cancel: (session: string) => void;
   isRunning: (session: string) => boolean;
+  /** Settle unclosed tool calls / turnInProgress when a crashed session moves to waiting without auto-resuming. */
+  recoverSession?: (session: string, reason?: "restart" | "error" | "stopped") => Promise<void>;
   /** Queue a user message on a running session; the current tool or model output finishes first. */
   steer?: (session: string, message: Message) => void;
   taskFinished?: (taskId: string) => void;
@@ -540,6 +549,8 @@ export class Employee {
   draining = false;
   rerun = false;
   cursor = 0;
+  /** Root startup recovery is running across employees; defer scheduler ticks until every employee finishes start(). */
+  starting = false;
   stopping = false;
   deleting = false;
   /** 正在重置热心市民时，调度器不启动新任务，直到清空任务列表。 */
@@ -736,7 +747,7 @@ export class Employee {
   }
   wake(at: number) {
     const root = this.root || this;
-    if (root.closed || at >= root.wakeAt) return;
+    if (root.closed || root.starting || at >= root.wakeAt) return;
     clearTimeout(root.timer);
     root.wakeAt = at;
     // The scheduler never runs inside the transaction of whoever woke it.
@@ -750,7 +761,7 @@ export class Employee {
     root.timer.unref?.();
   }
   async drain() {
-    if (this.draining) { this.rerun = true; return; }
+    if (this.draining || this.starting) { this.rerun = true; return; }
     this.draining = true;
     try {
       const employees = await this.all();
@@ -828,35 +839,79 @@ export class Employee {
     }
     if (released) this.schedule();
   }
-  recover(t: Task, reason: string, now = Date.now(), waitClient?: string) {
+  private clearRecovery(t: Task) {
+    if (!t.recovery) return;
+    t.hadRecovery = true;
+    delete t.recovery;
+  }
+  recover(t: Task, reason: string, now = Date.now(), waitClient?: string, kind: RecoveryKind = "fault"): "recovering" | "waiting" {
     const recovery = t.recovery ||= { attempts: 0, startedAt: now, history: [] };
+    const prevKind = recovery.kind as RecoveryKind | undefined;
     delete recovery.stalled;
     delete recovery.evidence;
     delete recovery.waitClient;
-    recovery.attempts++;
+    recovery.kind = kind;
+    recovery.lastAt = now;
     recovery.reason = clip(String(reason), 2000);
-    recovery.history.push({ at: now, reason: recovery.reason });
-    recovery.history = recovery.history.slice(-5);
+    recovery.history = [...(recovery.history || []), { at: now, reason: recovery.reason, kind }].slice(-8);
     t.result = recovery.reason;
-    const expired = now - recovery.startedAt > 30 * 60000;
-    if (recovery.attempts > 3 || expired) {
+    t.hadRecovery = true;
+    if (kind === "restart") {
+      // 服务重启/发版中断使用独立的防重启风暴滑动窗口，不消耗任务自身故障预算；
+      // 距上次重启中断超过 10 分钟说明已稳定跨过窗口期，重新开始计数。
+      const staleRestart = !recovery.restartStartedAt || now - (recovery.restartLastAt || recovery.restartStartedAt) > RESTART_RECOVERY_WINDOW_MS;
+      if (staleRestart) {
+        recovery.restartAttempts = 0;
+        recovery.restartStartedAt = now;
+      }
+      recovery.restartAttempts = (recovery.restartAttempts || 0) + 1;
+      recovery.restartLastAt = now;
+      recovery.attempts = recovery.restartAttempts;
+      recovery.startedAt ||= now;
+      if (recovery.restartAttempts > RESTART_RECOVERY_LIMIT) {
+        t.status = "waiting";
+        t.nextCheckAt = 0;
+        t.settlePreferred = true;
+        t.waiting = `自动恢复已达上限（10 分钟内连续服务中断恢复次数用尽）：${recovery.reason}\n` + unfinishedText(unfinishedSteps(t.plan)) + SETTLE_CHOICE;
+        t.waitingAssist = settleAssist("自动恢复已达上限，请选择处理方式");
+        return "waiting";
+      }
+      t.status = "recovering";
+      if (waitClient) recovery.waitClient = waitClient;
+      t.nextCheckAt = recovery.restartAttempts <= 1 ? now : now + 30000 * 2 ** (recovery.restartAttempts - 2);
+      t.checkpoint ||= "恢复原任务：检查错误与外部状态，诊断、最小修复并验证；不重复发送/提交，不扩大授权。";
+      return "recovering";
+    }
+    const prevFaultAttempts = typeof recovery.faultAttempts === "number"
+      ? recovery.faultAttempts
+      : (prevKind === "restart" ? 0 : (recovery.attempts || 0));
+    const faultStartedAt = typeof recovery.faultStartedAt === "number"
+      ? recovery.faultStartedAt
+      : (prevFaultAttempts > 0 && recovery.startedAt ? recovery.startedAt : now);
+    recovery.faultAttempts = prevFaultAttempts + 1;
+    recovery.faultStartedAt = faultStartedAt;
+    recovery.attempts = recovery.faultAttempts;
+    recovery.startedAt = faultStartedAt;
+    const expired = now - faultStartedAt > FAULT_RECOVERY_WINDOW_MS;
+    if (recovery.faultAttempts > FAULT_RECOVERY_LIMIT || expired) {
       t.status = "waiting";
       t.nextCheckAt = 0;
       t.settlePreferred = true;
       t.waiting = `自动恢复已达上限（${expired ? "距首次中断已超过 30 分钟" : "恢复次数用尽"}）：${recovery.reason}\n` + unfinishedText(unfinishedSteps(t.plan)) + SETTLE_CHOICE;
       t.waitingAssist = settleAssist("自动恢复已达上限，请选择处理方式");
-      return;
+      return "waiting";
     }
     t.status = "recovering";
     // 断连的设备：等它自己回连再由调度器续做，不在别处执行，等待期间也不消耗恢复次数。
     if (waitClient) recovery.waitClient = waitClient;
     // First recovery resumes immediately; later attempts back off 30s, 60s, 120s…
-    t.nextCheckAt = recovery.attempts <= 1 ? now : now + 30000 * 2 ** (recovery.attempts - 2);
+    t.nextCheckAt = recovery.faultAttempts <= 1 ? now : now + 30000 * 2 ** (recovery.faultAttempts - 2);
     t.checkpoint ||= "恢复原任务：检查错误与外部状态，诊断、最小修复并验证；不重复发送/提交，不扩大授权。";
+    return "recovering";
   }
   /** Simple fresh tasks (no plan, no prior revision/recovery) may deliver directly with real evidence. */
   private planOptional(t: Task) {
-    return !t.plan?.length && !t.baselinePlan?.length && !t.outlineReviewRequired && !(t.revision || 0) && !t.recovery?.attempts;
+    return !t.plan?.length && !t.baselinePlan?.length && !t.outlineReviewRequired && !(t.revision || 0) && !t.recovery?.attempts && !t.hadRecovery;
   }
   /** Soft nudge instead of recover: model wrote a delivery-looking reply but forgot task_complete. */
   private canSettleNudge(t: Task, result: string) {
@@ -980,45 +1035,99 @@ export class Employee {
     this.store.afterCommit(() => { void this.emitChanged(); this.schedule(); });
     return result;
   }
+  /** When start()/tick() exhausts recovery and moves a task to waiting directly, settle its interrupted session and notify user/chat. */
+  private async notifyRecoveryLimit(taskIds: string[]) {
+    if (!taskIds.length || this.closed || this.deleting || this.deleted) return;
+    const state = await this.state({ runs: false });
+    for (const taskId of taskIds) {
+      const task = state.tasks.find((item) => item.id === taskId);
+      if (!task || task.status !== "waiting" || !task.waiting) continue;
+      const session = task.side === "computer" ? task.computerSession : task.workSession;
+      if (session) {
+        await this.runtime.recoverSession?.(session, "restart").catch(() => {});
+        const existing = await this.store.session(session).catch(() => undefined);
+        if (existing) {
+          const conclusion = "需要你处理：" + task.waiting;
+          const last = await this.store.lastMessage(session);
+          if (last?.text !== conclusion) {
+            const saved = await this.store.append(session, { role: "assistant", text: conclusion, error: true });
+            this.runtime.emit("message_end", saved, session);
+            this.runtime.emit("employee_changed", { employeeId: this.employeeId });
+          }
+        }
+      }
+      if (state.chatSession || task.group) {
+        const heading = task.group ? "需要处理" : "需要你处理";
+        const body = String(task.waiting || "需要处理。");
+        const quote = !task.group && task.chatSource?.session === state.chatSession && await this.store.message(state.chatSession!, task.chatSource.seq)
+          ? await this.store.quote(state.chatSession!, task.chatSource.seq)
+          : undefined;
+        const message: Message = {
+          role: "assistant",
+          text: "**" + heading + "**\n\n" + body,
+          quote,
+          delivery: true,
+          tasks: [{ id: task.id, title: task.title || task.text.slice(0, 80), status: task.status }],
+        };
+        await this.toChat(state.chatSession, task.group, message, true);
+      }
+    }
+  }
   async start() {
-    this.closed = false;
-    this.stopping = false;
-    if (!await this.store.get("employee:default-deleted", false) || this.root) await this.update(async (s) => {
-          // 只迁移旧版自动生成的名称；不改自定义名称，也不占用已有的同名成员。
-          const legacyRoot = this.employeeId === "default" && s.name === LEGACY_ROOT_NAME;
-          if (s.ownerId && (legacyRoot || s.name.endsWith(LEGACY_NAME_SUFFIX))) {
-            const owner = await this.store.one("SELECT username FROM web_users WHERE id=?", s.ownerId);
-            if (owner && (legacyRoot || s.name === owner.username + LEGACY_NAME_SUFFIX)) {
-              const name = defaultEmployeeName(owner.username);
-              try {
-                await assertNameFree(this.root || this, name, s);
-                await this.runtime.groups?.checkName(this.employeeId, name);
-                s.name = name;
-              } catch (error) {
-                console.warn("[Vega] 未能更新默认热心市民的名称：", error);
+    const root = this.root || this;
+    const ownBoot = !this.root;
+    if (ownBoot) root.starting = true;
+    const cappedWaiting: string[] = [];
+    try {
+      this.closed = false;
+      this.stopping = false;
+      if (!await this.store.get("employee:default-deleted", false) || this.root) await this.update(async (s) => {
+            // 只迁移旧版自动生成的名称；不改自定义名称，也不占用已有的同名成员。
+            const legacyRoot = this.employeeId === "default" && s.name === LEGACY_ROOT_NAME;
+            if (s.ownerId && (legacyRoot || s.name.endsWith(LEGACY_NAME_SUFFIX))) {
+              const owner = await this.store.one("SELECT username FROM web_users WHERE id=?", s.ownerId);
+              if (owner && (legacyRoot || s.name === owner.username + LEGACY_NAME_SUFFIX)) {
+                const name = defaultEmployeeName(owner.username);
+                try {
+                  await assertNameFree(this.root || this, name, s);
+                  await this.runtime.groups?.checkName(this.employeeId, name);
+                  s.name = name;
+                } catch (error) {
+                  console.warn("[Vega] 未能更新默认热心市民的名称：", error);
+                }
               }
             }
-          }
-          for (const t of s.tasks) {
-            if (t.backgroundWait && !t.backgroundWait.ready && !this.suspensions.has(t.id)) {
-              delete t.backgroundWait;
-              if (!ended(t.status)) {
-                const due = t.nextCheckAt || 0;
-                this.recover(t, "服务中断，原后台结果句柄已失效。原会话续做，先核对实际状态，不自动重跑已启动的操作。");
-                if (t.status === "recovering") t.nextCheckAt = Math.max(t.nextCheckAt, due);
+            const now = Date.now();
+            for (const t of s.tasks) {
+              if (t.backgroundWait && !t.backgroundWait.ready && !this.suspensions.has(t.id)) {
+                delete t.backgroundWait;
+                if (!ended(t.status)) {
+                  const due = t.nextCheckAt || 0;
+                  const before = t.status;
+                  const nextStatus = this.recover(t, "服务中断，原后台结果句柄已失效。原会话续做，先核对实际状态，不自动重跑已启动的操作。", now, undefined, "restart");
+                  if (nextStatus === "recovering") t.nextCheckAt = Math.max(t.nextCheckAt, due);
+                  else if (nextStatus === "waiting" && before !== "waiting") cappedWaiting.push(t.id);
+                }
+              } else if (t.status === "running") {
+                const session = t.side === "computer" ? t.computerSession : t.workSession;
+                if (!this.busy.has(t.id) && !this.runtime.isRunning(session)) {
+                  const nextStatus = this.recover(t, "服务中断：原会话续做，先检查外部状态；中断不代表提交/发送未执行。", now, undefined, "restart");
+                  if (nextStatus === "waiting") cappedWaiting.push(t.id);
+                }
               }
-            } else if (t.status === "running") {
-              this.recover(t, "服务中断：原会话续做，先检查外部状态；中断不代表提交/发送未执行。");
             }
-          }
-          for (const r of s.runs)
-            if (r.status === "running") {
-              r.status = "stopped";
-              r.ended = Date.now();
-            }
-        });
-    if (!this.root) for (const employee of (await this.all()).filter((employee) => employee !== this)) await employee.start();
-    this.schedule();
+            for (const r of s.runs)
+              if (r.status === "running" && !this.busy.has(r.taskId)) {
+                r.status = "stopped";
+                r.ended = now;
+              }
+          });
+      if (cappedWaiting.length) await this.notifyRecoveryLimit(cappedWaiting);
+      if (ownBoot) for (const employee of (await this.all()).filter((employee) => employee !== this)) await employee.start();
+    } finally {
+      if (ownBoot) root.starting = false;
+    }
+    if (!root.starting) this.schedule();
   }
   close() {
     this.closed = true;
@@ -1070,7 +1179,7 @@ export class Employee {
     emit.call(runtime, "employee_changed", { employeeId: this.employeeId, ...counts });
   }
   schedule() {
-    if (this.closed) return;
+    if (this.closed || (this.root || this).starting) return;
     const root = this.root || this;
     // Prefer this employee on the next drain so a new dispatch starts without scanning everyone first.
     root.priority.add(this.employeeId);
@@ -1781,6 +1890,7 @@ export class Employee {
                 return { ok: true, toldUser: true, ...reviewHint, next: nextHint };
               }
               if (action === "ask") {
+                this.clearRecovery(t);
                 delete t.partialDelivery;
                 delete t.waitStreak;
                 t.status = "approval";
@@ -1790,6 +1900,7 @@ export class Employee {
               if (action === "help") {
                 const archive = { employeeId: this.employeeId, taskId: t.id };
                 const resolvedText = await this.store.files.resolveTaskScreenshots(archive, content);
+                this.clearRecovery(t);
                 delete t.waitStreak;
                 delete t.deliverableNeeded;
                 t.status = "waiting";
@@ -1818,6 +1929,7 @@ export class Employee {
                   ? requestedTime({ nextAt: a.nextAt }, now)
                   : now + (waitMinutes = nextTaskWaitMinutes(t.waitStreak || 0)) * 60000;
                 assert(at, "task_wait requires a future resume time");
+                this.clearRecovery(t);
                 t.nextCheckAt = at;
                 t.checkpoint = content;
                 t.status = "deferred";
@@ -2454,6 +2566,7 @@ export class Employee {
                 ["stopped", "failed"].includes(t.status),
                 "Only stopped/failed tasks may continue",
               );
+              this.clearRecovery(t);
               t.status = "queued";
               t.nextCheckAt = 0;
               t.finishedAt = 0;
@@ -3040,7 +3153,7 @@ export class Employee {
     task.checkpoint = `用户要求按这个周期重复：${schedule.request}。下一拍 ${beijingDateTime(upcoming)}，只做这一件。`;
   }
   async tick(now = Date.now()) {
-    if (this.closed || this.deleting || this.deleted || this.resetting) return;
+    if (this.closed || this.deleting || this.deleted || this.resetting || (this.root || this).starting) return;
     // Tasks-only probe: decide whether desktop presence is needed without loading run history.
     const initial = await this.state({ runs: false });
     let desk: Presence | undefined;
@@ -3067,6 +3180,7 @@ export class Employee {
         await this.emitChanged();
     }
     const jobs: Task[] = [];
+    const cappedWaiting: string[] = [];
     let next = Infinity,
       changed = false;
     const limits = schedulerLimits(await this.runtime.config());
@@ -3091,7 +3205,8 @@ export class Employee {
             });
           }
           if (task.status === "running" && !this.busy.has(task.id) && !this.runtime.isRunning(session)) {
-            this.recover(task, "执行者已退出，修复遗留运行状态；续做前检查外部操作。", now);
+            const nextStatus = this.recover(task, "执行者已退出，修复遗留运行状态；续做前检查外部操作。", now, undefined, "restart");
+            if (nextStatus === "waiting") cappedWaiting.push(task.id);
             changed = true;
           }
         }
@@ -3205,6 +3320,7 @@ export class Employee {
       throw error;
     }
     if (changed) await this.emitChanged();
+    if (cappedWaiting.length) await this.notifyRecoveryLimit(cappedWaiting);
     if (Number.isFinite(next)) this.wake(next);
     for (const job of jobs) void this.run(job).catch((error) => {
       this.busy.delete(job.id);
@@ -3372,7 +3488,7 @@ export class Employee {
         }
       }
       const handoff = computer && (input.handoff !== previous.handoff || input.handoffRevision !== previous.handoffRevision) ? `\n本次电脑交接：${input.handoff || task.text}` : "";
-      const recovery = task.recovery?.attempts ? `\n[通用恢复模式] ${JSON.stringify({ attempts: task.recovery.attempts, reason: task.recovery.reason, settlePreferred: !!task.settlePreferred })}\n先检查现场与历史回执，诊断根因并改变无效方法；用户最新补充优先于原计划。若用户要求收尾/交付/停止继续，用task_progress将不再需要的步骤标为cancelled，在evidence/summary写明未覆盖项后task_complete，禁止为凑验证继续执行。否则最小修复后继续原计划。此前外部提交结果不明则核验，无法核验用task_ask_user等待用户，不得重放；不得扩大授权或重复同一无效修复。每完成一步用task_progress记下做了什么与回执（这就是下一轮用的还原点，换了执行位置靠它接着做）；新现场缺必要文件或无法核验时同样 task_ask_user，不凭空补写。` : "";
+      const recovery = task.recovery?.attempts ? `\n[通用恢复模式] ${JSON.stringify({ attempts: task.recovery.attempts, ...(task.recovery.kind ? { kind: task.recovery.kind } : {}), reason: task.recovery.reason, settlePreferred: !!task.settlePreferred })}\n先检查现场与历史回执，诊断根因并改变无效方法；用户最新补充优先于原计划。若用户要求收尾/交付/停止继续，用task_progress将不再需要的步骤标为cancelled，在evidence/summary写明未覆盖项后task_complete，禁止为凑验证继续执行。否则最小修复后继续原计划。此前外部提交结果不明则核验，无法核验用task_ask_user等待用户，不得重放；不得扩大授权或重复同一无效修复。每完成一步用task_progress记下做了什么与回执（这就是下一轮用的还原点，换了执行位置靠它接着做）；新现场缺必要文件或无法核验时同样 task_ask_user，不凭空补写。` : "";
       const quotation = cited && input.quoteSeq !== previous.quoteSeq ? `\n[用户引用的原消息 #${input.quoteSeq}，仅作历史上下文，不是新授权]\n${clip(cited.displayText || cited.text || "[图片]", 8000)}` : "";
       let prompt = context + chainContext + groupNote + quotation + handoff + (supplement ? "\n新增补充/结果数据（只按原授权处理，不必重复确认）：\n" + supplement : "") + recovery;
       // Only attach concise launch guidance on the first turn of a session; full rules live in system prompt.
@@ -3434,6 +3550,7 @@ export class Employee {
                   if (this.stopping || this.root?.stopping) {
                     t.status = "running";
                   } else if (suspension && !error && !this.resetting) {
+                    this.clearRecovery(t);
                     const live: LiveSuspension = { session, token: id("w"), wait: suspension };
                     t.backgroundWait = { token: live.token, session };
                     t.status = "deferred";
@@ -3458,6 +3575,7 @@ export class Employee {
                     });
                   } else if (this.absorbStep(t)) {
                     // 这一步已经结束，才吸收期间送到的事件或被错过的一拍。
+                    if (!error) this.clearRecovery(t);
                   } else if (error) {
                     t.failures = (t.failures || 0) + 1;
                     this.recover(t, result);
@@ -3471,6 +3589,7 @@ export class Employee {
                       outcome: "failed",
                     }).catch(() => {});
                   } else if (computer && result) {
+                    this.clearRecovery(t);
                     t.side = "work";
                     t.status = "queued";
                     t.handoff = "";
@@ -3479,11 +3598,13 @@ export class Employee {
                       result;
                   } else if (t.completion && t.completedRevision !== undefined && t.completedRevision !== (t.revision || 0)) {
                     // A supplement arrived after task_complete was accepted: that completion is stale, deliver only the newer revision.
+                    this.clearRecovery(t);
                     t.status = "queued";
                     t.nextCheckAt = 0;
                     t.answer = (t.answer ? t.answer + "\n" : "") +
                       "上一轮已调用 task_complete，但之后收到新补充，未交付；在已验证结果基础上只做新增部分，再按最新要求交付，不要重做已完成步骤。";
                   } else if (t.completion) {
+                    this.clearRecovery(t);
                     t.status = "done";
                     result = t.deliverable ? t.deliverable + "\n\n---\n\n**验证证据**\n\n" + t.completion : t.completion;
                     t.result = result;
@@ -3492,6 +3613,7 @@ export class Employee {
                     delete t.settleNudges;
                     if (t.schedule?.repeat) repeatDelivered = true;
                   } else if (t.schedule?.repeat) {
+                    this.clearRecovery(t);
                     t.result = result;
                     this.armSchedule(t, Date.now());
                   } else if (t.settlePreferred) {

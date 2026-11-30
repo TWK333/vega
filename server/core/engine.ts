@@ -394,6 +394,7 @@ export class Engine {
       run: (s, text, signal, taskInput, attach) => this.run(s, !text ? undefined : { role: "user", text, taskInput, images: attach?.images?.length ? attach.images : undefined, files: attach?.files?.length ? attach.files : undefined }, undefined, signal, true),
       cancel: (s) => this.cancel(s),
       isRunning: (s) => this.active.has(s),
+      recoverSession: (s, reason) => this.settleInterruptedSession(s, reason),
       steer: (session, message) => this.steer(session, message),
       taskFinished: (id) => this.taskTabs.finish(id),
       holdTaskCleanup: (id) => this.taskTabs.hold(id),
@@ -1128,6 +1129,17 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const cause = reason === "stopped" ? "用户或系统请求停止" : reason === "error" ? "执行出错" : "进程或服务中断";
       await this.store.append(session, { role: "system", runtime: "turn_aborted", text:
         `<turn_aborted>\n上一轮因${cause}而中断，并非已完成。工具可能只执行了一部分；先检查现场和历史回执，不得自动重放发送、提交、上传或结果不确定的操作。除非用户明确改变目标，原任务仍然有效；仅在收到继续指令或任务调度器续做时接着完成，停止或审批等待不授权自动重启。\n</turn_aborted>` });
+    }
+  }
+  /** Settle pending tool calls / turnInProgress for a session that crashed and will wait for user input instead of auto-resuming. */
+  async settleInterruptedSession(key: string, reason: "restart" | "error" | "stopped" = "restart") {
+    if (!key || this.active.has(key)) return;
+    const session = await this.store.session(key).catch(() => undefined);
+    if (!session) return;
+    await this.recoverPending(key, session.turnInProgress ? reason : undefined);
+    if (session.turnInProgress) {
+      session.turnInProgress = false;
+      await this.store.saveSession(session);
     }
   }
   async run(key: string, input?: Message, onStart?: () => void, signal?: AbortSignal): Promise<void>;
