@@ -7,6 +7,7 @@ import Icon from "./Icon.vue";
 import StageFlowTree from "./StageFlowTree.vue";
 import { CHAT_PAGE_SIZE, mergeMessages } from "./chat-history.js";
 import { filesArchiveBase } from "./markdown.js";
+import { formatToolText, formatToolValue } from "./tool-format.js";
 const props = defineProps({
   api: Function,
   sessionId: String,
@@ -271,7 +272,7 @@ onBeforeUnmount(() => { version++; });
     >
       <details v-if="message.role === 'tool'" class="tool-block">
         <summary>{{ message.error ? "⚠" : "✓" }} {{ message.name }}</summary>
-        <pre>{{ message.text }}</pre>
+        <pre>{{ formatToolText(message.text) }}</pre>
         <img
           v-for="(image, n) in message.images || []"
           :key="n"
@@ -296,7 +297,7 @@ onBeforeUnmount(() => { version++; });
         <div class="message-text">
           {{ debug ? message.text : message.displayText || message.text }}
         </div>
-        <details v-if="debug && message.calls?.length" class="tool-block"><summary>原始工具参数</summary><pre>{{ JSON.stringify(message.calls, null, 2) }}</pre></details>
+        <details v-if="debug && message.calls?.length" class="tool-block"><summary>原始工具参数</summary><pre>{{ formatToolValue(message.calls) }}</pre></details>
         <div v-else-if="message.calls?.length" class="calls">
           <span v-for="call in message.calls" :key="call.id"
             >↳ {{ call.name }}</span
