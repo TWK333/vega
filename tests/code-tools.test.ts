@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { mutate } from "../server/core/tools";
 import { Tools } from "../server/core/tools";
 import { Store } from "../server/core/store";
-import { Engine } from "../server/core/engine";
+import { Engine, EffortGovernor } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
@@ -15,6 +15,30 @@ import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Vault } from "../server/core/vault";
 import { textMultiSlice } from "../server/core/file-read";
 import { runGlob, runGrep, extractOutline } from "../server/core/code-search";
+import {
+  polarisThinkingOffModel,
+  rejectsThinkingOff,
+  resetPolarisThinkingCache,
+  runPolaris,
+  sanitizeJsonObject,
+  truncateBriefOnBoundary,
+} from "../server/core/polaris";
+import { compactBrowserResult, governToolText } from "../server/core/history";
+import { Context, formatContextToolText } from "../server/core/context";
+import { RepetitionGuard } from "../server/core/provider";
+import { completeBashJob, createBashJob, resetBashJobs, takeFinishedBashAll } from "../server/core/bash-jobs";
+import {
+  agentPath,
+  beginAgent,
+  cancelSessionAgents,
+  finishAgent,
+  interruptAgent,
+  reserveAgent,
+  resetAgents,
+  resumeSessionAgents,
+  takeReadyAgents,
+} from "../server/core/spawn-agent";
+import { buildCodeCheckpointLedger, extractPhaseEvidence } from "../server/core/agent-phase";
 import { timelineOf, processLiveLines, toolKind, toolCaption, groupToolSteps } from "../web/src/conversation.js";
 
 test("edit preserves BOM and CRLF, supports fuzzy matching without altering untouched lines, and returns unified context diff", async () => {
@@ -314,4 +338,477 @@ test("UI conversation helpers recognize polaris/grep/glob and annotate multi-cal
     { role: "tool", name: "read", active: true, arguments: { path: "/repo/a.ts" } },
   ]);
   assert.match(live[0], /并发进行中 \(2 项\)/);
+});
+
+test("Nova-aligned plain-text tool outcomes, 3MiB polaris inline budget, and 60/40 .txt archive governance", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-text-parity-"));
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  const redact = { text: (s: string) => s, value: <T>(v: T) => v } as any;
+  try {
+    const file = join(dir, "demo.ts");
+    await writeFile(file, "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n", "utf8");
+    const cfg: any = {
+      scenes: { lightweight: ["fixture/light"], coding: ["fixture/light"] },
+      provider: {
+        fixture: {
+          api: "openai-completions",
+          baseURL: "http://127.0.0.1:1",
+          models: { light: { limit: { context: 128000, output: 4096 }, modalities: { input: ["text"] } } },
+        },
+      },
+    };
+    await store.put("config", cfg);
+    const session = await store.newSession({ cwd: dir, scene: "coding", model: "fixture/light" });
+    const tools = await Tools.create(engine, session, cfg, new AbortController().signal, () => {});
+    const model = await engine.catalog.resolve(cfg, "fixture/light");
+
+    // 1. glob/grep are not exposed as standalone LLM tools (Nova parity: use polaris + bash rg); read/write/edit/bash emit plain text
+    const defs = await tools.definitions(model);
+    assert(!defs.some((d) => d.name === "glob" || d.name === "grep"), "glob/grep should not be exposed in tool definitions");
+    assert(defs.some((d) => d.name === "polaris"));
+
+    const rOut = await tools.execute({ id: "t-read", name: "read", arguments: { path: file, offset: 1, limit: 2 } }, model);
+    assert.equal(typeof rOut.text, "string");
+    assert.match(rOut.text!, /^1\|export const a = 1;\n2\|export const b = 2;/);
+    assert.match(rOut.text!, /2 more lines in file\. Use offset=3 to continue\./);
+
+    const wPath = join(dir, "created.txt");
+    const wOut = await tools.execute({ id: "t-write", name: "write", arguments: { path: wPath, content: "hello\nworld\n" } }, model);
+    assert.match(wOut.text!, /^已写入 .*created\.txt（12 字节）$/);
+
+    const eOut = await tools.execute(
+      { id: "t-edit", name: "edit", arguments: { path: wPath, edits: [{ oldText: "world", newText: "vega" }] } },
+      model,
+    );
+    assert.match(eOut.text!, /^Successfully replaced 1 block\(s\) in .*created\.txt\./);
+    assert.match(eOut.text!, /-2 world/);
+    assert.match(eOut.text!, /\+2 vega/);
+
+    const bOut = await tools.execute({ id: "t-bash", name: "bash", arguments: { command: "echo hi-plain" } }, model);
+    assert.equal(typeof bOut.text, "string");
+    assert.match(bOut.text!, /hi-plain/);
+    assert(!bOut.text!.trim().startsWith("{"), "bash output must be plain text, not JSON");
+
+    // 2. Engine.outcome persists plain text verbatim & keeps 40KiB polaris inline (not archived at 32KiB)
+    const bigPolaris = "Polaris 耗时：50ms（轮次=1，文件=1，片段=1）\n" + "line\n".repeat(9000); // ~45 KiB > 32 KiB
+    await engine.outcome(session.id, { id: "c-pol", name: "polaris", arguments: { root: dir, task: "big" } }, { value: { root: dir }, text: bigPolaris }, () => {}, redact, false);
+    const msgs1 = await store.messages(session.id);
+    const polMsg = msgs1.find((m) => m.callId === "c-pol");
+    assert.equal(polMsg?.text, bigPolaris, "polaris > 32KiB must remain inline within POLARIS_OUTPUT_MAX_BYTES");
+
+    // 3. Ordinary plain-text tool > 32KiB archives to .txt with 60%/40% head+tail and is readable via tools.read
+    const headMarker = "HEAD_MARKER_ALPHA\n";
+    const tailMarker = "\nTAIL_MARKER_OMEGA";
+    const bigBash = headMarker + "middle-line-payload\n".repeat(2500) + tailMarker;
+    await engine.outcome(session.id, { id: "c-bigbash", name: "bash", arguments: { command: "big" } }, { value: { exitCode: 0, output: bigBash }, text: bigBash }, () => {}, redact, false);
+    const msgs2 = await store.messages(session.id);
+    const bashMsg = msgs2.find((m) => m.callId === "c-bigbash");
+    assert(bashMsg?.text?.includes("HEAD_MARKER_ALPHA"), "60% head preserved");
+    assert(bashMsg?.text?.includes("TAIL_MARKER_OMEGA"), "40% tail preserved");
+    const archiveMatch = /archived at ([^;]+);/.exec(bashMsg?.text || "");
+    assert(archiveMatch, `expected archive path notice, got: ${bashMsg?.text?.slice(0, 300)}`);
+    assert(archiveMatch[1].endsWith(".txt"), "plain-text tool archive should use .txt extension");
+    const readBack = await tools.read({ path: archiveMatch[1], offset: 1, limit: 2 });
+    assert.match(readBack.text!, /1\|HEAD_MARKER_ALPHA/);
+
+    // 4. Structured tools (context_budget / acp_status / workspace_probe) remain valid JSON
+    const cbOut = await tools.execute({ id: "t-cb", name: "context_budget", arguments: {} }, model);
+    assert.equal(cbOut.text, undefined);
+    await engine.outcome(session.id, { id: "c-cb", name: "context_budget", arguments: {} }, cbOut, () => {}, redact, false);
+    const cbMsg = (await store.messages(session.id)).find((m) => m.callId === "c-cb");
+    assert.equal(typeof JSON.parse(cbMsg?.text || "null"), "object");
+
+    // 5. ACP text formatting helpers
+    assert.match(
+      formatContextToolText("compress", { blocks: [{ id: "b1", start: 2, end: 5, tier: 1 }], status: { used: 100, window: 1000 } })!,
+      /Compressed 1 block\(s\): b1 \(m2-m5, 4 messages, T1\)/,
+    );
+    assert.match(
+      formatContextToolText("decompress", { restored: "b1", messages: 4, reactivated: ["b0"] })!,
+      /Restored b1: 4 messages are visible again\. Its earlier blocks are active again: b0\./,
+    );
+    assert.equal(formatContextToolText("context_budget", {}), undefined);
+    assert.equal(formatContextToolText("acp_status", {}), undefined);
+
+    // 6. governToolText UTF-8 safety on multi-byte Chinese characters
+    const cjk = "你好世界测试文本\n".repeat(500);
+    const governed = governToolText(cjk, 400, "/tmp/out.txt");
+    assert(Buffer.byteLength(governed, "utf8") <= 400);
+    assert(!governed.includes("\uFFFD"), "UTF-8 truncation must never split multi-byte characters");
+  } finally {
+    await engine.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Polaris sanitizer preserves strings, strips comments/trailing commas, retries invalid JSON, and preserves partial selections on error", async () => {
+  // 1. String-aware comment and trailing comma repair
+  const parsed = sanitizeJsonObject(`结果如下：
+\`\`\`json
+{
+  // line comment
+  "grep": [{"q": "a, b, } // keep", "path": "src",}], /* block comment */
+  "select": ["src/a.ts:10-20",],
+  "done": true,
+}
+\`\`\``);
+  assert(parsed);
+  assert.equal(parsed.grep[0].q, "a, b, } // keep");
+  assert.deepEqual(parsed.select, ["src/a.ts:10-20"]);
+  assert.equal(parsed.done, true);
+
+  // 2. Parse retry on turn 1 + partial selection recovery when turn 2 errors
+  const dir = await mkdtemp(join(tmpdir(), "vega-polaris-recover-"));
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  let calls = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    calls++;
+    if (calls === 1) {
+      // Invalid non-JSON -> triggers single parse retry
+      res.setHeader("Content-Type", "text/event-stream");
+      res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "not json at all" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+      return;
+    }
+    if (calls === 2) {
+      // Valid turn with shorthand select + probe (done=false)
+      const payload = JSON.stringify({
+        select: ["src/core.ts:1-3"],
+        grep: ["coreFn"],
+        done: false,
+      });
+      res.setHeader("Content-Type", "text/event-stream");
+      res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: payload }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+      return;
+    }
+    // Turn 2 errors -> Polaris should still return turn 1's accumulated selection
+    res.statusCode = 500;
+    res.end(JSON.stringify({ error: { message: "transient upstream error" } }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as any).port}`;
+  try {
+    await mkdir(join(dir, "src"), { recursive: true });
+    const coreFile = join(dir, "src", "core.ts");
+    await writeFile(coreFile, "export function coreFn() {\n  return 42;\n}\n", "utf8");
+    const cfg: any = {
+      scenes: { lightweight: ["fixture/light"], coding: ["fixture/light"] },
+      provider: {
+        fixture: {
+          api: "openai-completions",
+          baseURL: url,
+          models: { light: { limit: { context: 128000, output: 4096 }, modalities: { input: ["text"] } } },
+        },
+      },
+    };
+    await store.put("config", cfg);
+    const session = await store.newSession({ cwd: dir, scene: "coding", model: "fixture/light" });
+    const tools = await Tools.create(engine, session, cfg, new AbortController().signal, () => {});
+    const model = await engine.catalog.resolve(cfg, "fixture/light");
+
+    const out = await tools.execute({ id: "p-rec", name: "polaris", arguments: { root: dir, task: "find coreFn" } }, model);
+    assert.equal(out.error, undefined);
+    assert.equal(calls, 3);
+    assert.deepEqual(out.value.files, [coreFile]);
+    assert.match(out.text!, /Polaris 耗时/);
+    assert.match(out.text!, /1\|export function coreFn\(\)/);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await engine.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("spawn-agent finishAgent guards against stale child identity and agent-phase parses plain-text bash receipts", () => {
+  resetAgents();
+  try {
+    const parent = "p-race";
+    reserveAgent(parent, "worker", "first");
+    beginAgent(parent, { name: "worker", sessionId: "s-old", path: agentPath("worker"), status: "running", running: true, cancelled: false });
+    // Stale sessionId cannot finish or evict the active child
+    finishAgent(parent, agentPath("worker"), "completed", "stale", "s-other");
+    assert.equal(takeReadyAgents(parent).length, 0);
+
+    // Invalid target prefix like /rootworker is rejected cleanly
+    assert.throws(() => interruptAgent(parent, "/rootworker"), /无效的分身名称/);
+
+    // Cancel marks running child discarded so resuming does not leak its stale completion
+    cancelSessionAgents(parent);
+    resumeSessionAgents(parent);
+    finishAgent(parent, agentPath("worker"), "interrupted", "late", "s-old");
+    assert.equal(takeReadyAgents(parent).length, 0);
+  } finally {
+    resetAgents();
+  }
+
+  // agent-phase extracts evidence and checkpoint ledger from plain-text bash/edit messages
+  const stageMessages: any[] = [
+    {
+      role: "assistant",
+      calls: [
+        { id: "e1", name: "edit", arguments: { path: "/repo/src/a.ts", edits: [] } },
+        { id: "b1", name: "bash", arguments: { command: "npm test" } },
+        { id: "b2", name: "bash", arguments: { command: "npm run build" } },
+      ],
+    },
+    { role: "tool", callId: "e1", name: "edit", text: "Successfully replaced 1 block(s) in /repo/src/a.ts.\n+1 ok" },
+    { role: "tool", callId: "b1", name: "bash", text: "all 10 tests passed" },
+    { role: "tool", callId: "b2", name: "bash", text: "TS2322 type error\n[exit code: 2]", error: true },
+  ];
+  const ev = extractPhaseEvidence("code_agent", stageMessages);
+  const codeEv = ev.evidence as any;
+  assert.deepEqual(codeEv.filesChanged, ["/repo/src/a.ts"]);
+  assert.equal(codeEv.failedCommands, 1);
+  assert.equal(codeEv.commands[0].exitCode, 0);
+  assert.equal(codeEv.commands[1].exitCode, 2);
+
+  const ledger = buildCodeCheckpointLedger(stageMessages);
+  assert.equal(ledger.filesChanged.length, 1);
+  assert.equal(ledger.passedChecks.length, 1);
+  assert.equal(ledger.failedChecks.length, 1);
+  assert.match(ledger.failedChecks[0], /exit=2/);
+});
+
+test("Polaris thinking-off probe caches rejection, expands 1-hop helpers, falls back to preflight, and supports compact delivery", async () => {
+  assert.equal(rejectsThinkingOff('HTTP 400: Unsupported value "none" for reasoning_effort'), true);
+  assert.equal(rejectsThinkingOff("CodeBuddy 模型不支持此思考档位"), true);
+  assert.equal(rejectsThinkingOff("HTTP 429 Too Many Requests: reasoning_effort"), false);
+  assert.equal(rejectsThinkingOff("HTTP 503 Service Unavailable"), false);
+
+  const brief = "1. 入口：src/a.ts:1-10。\n\n2. 主链路：src/b.ts:20-40 负责调度。\n3. 尾部：未读 c.ts。";
+  const cut = truncateBriefOnBoundary(brief, 85);
+  assert(Buffer.byteLength(cut, "utf8") <= 85);
+  assert(cut.endsWith("。"), `expected clean sentence cut, got: ${cut}`);
+
+  resetPolarisThinkingCache();
+  const dir = await mkdtemp(join(tmpdir(), "vega-polaris-adv-"));
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  const seenBodies: any[] = [];
+  let mode: "probe" | "preflight" | "compact" = "probe";
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    seenBodies.push(body);
+    if (mode === "probe" && seenBodies.length === 1) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: { message: "Unsupported value: 'none' for reasoning_effort" } }));
+      return;
+    }
+    res.setHeader("Content-Type", "text/event-stream");
+    const payload =
+      mode === "probe"
+        ? JSON.stringify({ select: [{ file: "src/main.ts", symbols: ["computeMain"] }], brief: "Located computeMain.", done: true })
+        : mode === "preflight"
+          ? JSON.stringify({ select: [], brief: "", done: true })
+          : JSON.stringify({
+              select: [
+                { file: "tests/noise.test.ts", full: true },
+                { file: "src/main.ts", symbols: ["computeMain"] },
+              ],
+              brief: "Compact brief结论。",
+              done: true,
+            });
+    res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: payload }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as any).port}`;
+  try {
+    await mkdir(join(dir, "src"), { recursive: true });
+    await mkdir(join(dir, "tests"), { recursive: true });
+    const mainFile = join(dir, "src", "main.ts");
+    await writeFile(
+      mainFile,
+      [
+        "export function helperNormalize(v: number) {",
+        "  return Math.max(0, v);",
+        "}",
+        "",
+        ...Array.from({ length: 20 }, (_, i) => `// spacer ${i}`),
+        "",
+        "export function computeMain(x: number) {",
+        "  return helperNormalize(x) * 2;",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(join(dir, "tests", "noise.test.ts"), "test('x', () => { computeMain(1); });\n".repeat(120), "utf8");
+    const cfg: any = {
+      scenes: { lightweight: ["fixture/reason"], coding: ["fixture/reason"] },
+      provider: {
+        fixture: {
+          api: "openai-completions",
+          baseURL: url,
+          models: {
+            reason: {
+              reasoning: true,
+              limit: { context: 128000, output: 4096 },
+              modalities: { input: ["text"] },
+              options: { reasoningEffort: "high" },
+            },
+          },
+        },
+      },
+    };
+    await store.put("config", cfg);
+    const model = await engine.catalog.resolve(cfg, "fixture/reason");
+    assert.equal(polarisThinkingOffModel(model)?.options?.reasoningEffort, "none");
+
+    // 1. Thinking-off rejected once -> retried & cached; 1-hop auto-expands helperNormalize
+    const res1 = await runPolaris({
+      engine,
+      config: cfg,
+      currentModel: model,
+      cwd: dir,
+      root: dir,
+      task: "find `computeMain` implementation",
+      signal: new AbortController().signal,
+    });
+    assert.equal(seenBodies.length, 2);
+    assert.equal(seenBodies[0].reasoning_effort, "none");
+    assert.equal(seenBodies[1].reasoning_effort, "high");
+    assert.match(res1.content, /export function computeMain/);
+    assert.match(res1.content, /export function helperNormalize/, "1-hop same-file helper must be auto-expanded");
+
+    // 2. Subsequent query skips thinking-off probe (cached) and falls back to preflight anchor hits when model returns empty select
+    mode = "preflight";
+    const res2 = await runPolaris({
+      engine,
+      config: cfg,
+      currentModel: model,
+      cwd: dir,
+      root: dir,
+      task: "inspect `computeMain` behavior",
+      signal: new AbortController().signal,
+    });
+    assert.equal(seenBodies.length, 3, "cached thinking-off rejection must not re-probe");
+    assert.equal(seenBodies[2].reasoning_effort, "high");
+    assert.deepEqual(res2.files, [mainFile]);
+
+    // 3. Compact mode excludes test files and stays within 10 KiB
+    mode = "compact";
+    const res3 = await runPolaris({
+      engine,
+      config: cfg,
+      currentModel: model,
+      cwd: dir,
+      root: dir,
+      task: "分析 src/main.ts 的核心逻辑",
+      signal: new AbortController().signal,
+      compact: true,
+    });
+    assert(!res3.files.some((f: string) => f.includes("noise.test.ts")), "compact mode excludes tests when task does not ask for tests");
+    assert(Buffer.byteLength(res3.content, "utf8") < 10 * 1024);
+  } finally {
+    resetPolarisThinkingCache();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await engine.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("takeFinishedBashAll drains all finished jobs non-blockingly while leaving running jobs for cooperative yielding", () => {
+  resetBashJobs();
+  try {
+    const j1 = createBashJob({ session: "s-bg", waitable: true, timeoutSecs: 60, kill: () => {} });
+    const j2 = createBashJob({ session: "s-bg", waitable: true, timeoutSecs: 60, kill: () => {} });
+    const j3 = createBashJob({ session: "s-bg", waitable: true, timeoutSecs: 60, kill: () => {} });
+    completeBashJob(j1, { exitCode: 0, output: "first done", truncated: false });
+    completeBashJob(j2, { exitCode: 1, output: "second failed", truncated: false });
+    // j3 is still running!
+    const batch = takeFinishedBashAll("s-bg");
+    assert(batch);
+    assert.match(batch, /后台任务 1 已完成/);
+    assert.match(batch, /first done/);
+    assert.match(batch, /后台任务 2 执行失败/);
+    assert.match(batch, /还有 1 个后台任务仍在运行/);
+    assert.equal(takeFinishedBashAll("s-bg"), undefined, "running j3 must not block or drain early");
+  } finally {
+    resetBashJobs();
+  }
+});
+
+test("RepetitionGuard, EffortGovernor, ACP emergency LLM summary, distinct context_budget, and compactBrowserResult", async () => {
+  // 1. RepetitionGuard catches 8 KiB exact cycle loops and allows normal text
+  const g1 = new RepetitionGuard();
+  assert.equal(g1.push("Normal varied prose and code lines.\n".repeat(400)), true); // exact 36-byte cycle > 8 KiB!
+  const g2 = new RepetitionGuard();
+  const varied = Array.from({ length: 400 }, (_, i) => `line ${i}: value=${i * 17}\n`).join("");
+  assert.equal(g2.push(varied), false);
+
+  // 2. EffortGovernor demotes after 3 quiet heavy tool rounds and resets on explanation/error
+  const gov = new EffortGovernor();
+  const m: any = { selection: "p/m", reasoning: true, api: "openai-completions", options: { reasoningEffort: "high" } };
+  assert.equal(gov.observe(1500, true, false), false);
+  assert.equal(gov.observe(1500, true, false), false);
+  assert.equal(gov.observe(1500, true, false), true);
+  assert.equal(gov.apply(m).options.reasoningEffort, "medium");
+  assert.equal(gov.observe(1500, true, false), false);
+  assert.equal(gov.observe(1500, true, false), false);
+  assert.equal(gov.observe(1500, true, false), true);
+  assert.equal(gov.apply(m).options.reasoningEffort, "low");
+  gov.observe(1500, false, false); // non-quiet explanation resets immediately
+  assert.equal(gov.apply(m).options.reasoningEffort, "high");
+
+  // 3. ACP emergency LLM summary preflight + distinct context_budget breakdown
+  const store = await Store.open(":memory:");
+  try {
+    const session = await store.newSession();
+    const ctx = await Context.open(store, session.id);
+    await ctx.configure(12000, 1000, 500, "p/m", 200);
+    await store.append(session.id, { role: "user", text: "Goal" });
+    for (let i = 0; i < 6; i++) {
+      await store.append(session.id, { role: "assistant", calls: [{ id: `c${i}`, name: "read", arguments: { path: `/f${i}` } }] });
+      await store.append(session.id, { role: "tool", callId: `c${i}`, name: "read", text: `short-${i}` });
+      await store.append(session.id, { role: "assistant", text: `long analysis ${i} ` + "detail ".repeat(400) });
+    }
+    await store.append(session.id, { role: "user", text: "latest turn" });
+
+    const budget: any = await ctx.tool("context_budget", {});
+    const status: any = await ctx.tool("acp_status", {});
+    assert(budget.breakdown && typeof budget.breakdown.assistantMessages === "number", "context_budget must include detailed breakdown");
+    assert.equal(status.breakdown, undefined, "acp_status stays focused on ACP blocks/ranges");
+
+    const receipt = await ctx.emergency(true, async () => "Verified LLM emergency summary preserving exact paths, findings, and open steps without hallucination.");
+    assert.equal(receipt.status, "applied");
+    assert.equal(receipt.mechanical, false, "LLM summary preflight should produce a non-mechanical block");
+    assert.match(receipt.reason, /Emergency LLM summary/);
+  } finally {
+    await store.close();
+  }
+
+  // 4. compactBrowserResult keeps valid JSON, metadata, and accurate table counts under 32 KiB
+  const hugeBrowser = {
+    snapshotId: "snap-1",
+    status: "executed",
+    tabTag: "T1",
+    images: [{ imageId: "snap-1-0", pixelWidth: 1600, pixelHeight: 900 }],
+    pages: [
+      {
+        text: "Revenue data row ".repeat(4000),
+        items: Array.from({ length: 200 }, (_, i) => ({ ref: i, name: "item-".repeat(40) + i })),
+        tables: [{ headers: ["Units"], returnedRows: 20, totalRows: 100, rows: Array.from({ length: 20 }, () => Array(12).fill("12345")) }],
+      },
+    ],
+  };
+  const compactedText = compactBrowserResult(hugeBrowser, 32 * 1024, "/tmp/out.json");
+  assert(Buffer.byteLength(compactedText, "utf8") <= 32 * 1024);
+  const compacted = JSON.parse(compactedText);
+  assert.equal(compacted.contextCompacted, true);
+  assert.equal(compacted.snapshotId, "snap-1");
+  assert.equal(compacted.archivePath, "/tmp/out.json");
+  assert.deepEqual(compacted.images, hugeBrowser.images);
+  assert.equal(compacted.pages[0].tables[0].totalRows, 100);
+  assert.equal(compacted.pages[0].tables[0].returnedRows, compacted.pages[0].tables[0].rows.length);
 });

@@ -220,7 +220,7 @@ test("distinct new files, remote localAgent files, bash_poll jobs, and spawn_age
   }
 });
 
-test("glob/grep/polaris/task_progress run in parallel and emit tool_parallel while staying ordered with mutations", async () => {
+test("polaris/read/task_progress run in parallel and emit tool_parallel while staying ordered with mutations", async () => {
   const events: any[] = [];
   const engine = { emit: (e: any) => events.push(e) } as any;
   let active = 0;
@@ -241,17 +241,17 @@ test("glob/grep/polaris/task_progress run in parallel and emit tool_parallel whi
     tools,
     [
       call("p", "task_progress", { plan: [] }),
-      call("g1", "grep", { path: "/repo", pattern: "a" }),
-      call("g2", "glob", { path: "/repo", pattern: "*.ts" }),
+      call("r1", "read", { path: "/repo/a.ts" }),
+      call("r2", "read", { path: "/repo/b.ts" }),
       call("pol", "polaris", { root: "/repo", task: "find" }),
     ],
     {} as any,
-    new Set(["task_progress", "grep", "glob", "polaris"]),
+    new Set(["task_progress", "read", "polaris"]),
   );
-  assert.equal(peak, 4, "task_progress, grep, glob, and polaris must overlap concurrently");
+  assert.equal(peak, 4, "task_progress, read, and polaris must overlap concurrently");
   assert(events.some((e) => e.type === "tool_parallel" && Array.isArray(e.data?.ids) && e.data.ids.length >= 2));
 
-  // Search tools must still serialize with file mutations so searches never observe half-written edits.
+  // Search tools (polaris) must still serialize with file mutations so searches never observe half-written edits.
   const order: string[] = [];
   const orderedTools = {
     session: { id: "s-ord", cwd: process.cwd(), localAgent: true },
@@ -268,10 +268,10 @@ test("glob/grep/polaris/task_progress run in parallel and emit tool_parallel whi
     orderedTools,
     [
       call("e1", "edit", { path: "/repo/a.ts", edits: [] }),
-      call("g1", "grep", { path: "/repo", pattern: "foo" }),
+      call("pol1", "polaris", { root: "/repo", task: "find foo" }),
     ],
     {} as any,
-    new Set(["edit", "grep"]),
+    new Set(["edit", "polaris"]),
   );
-  assert.deepEqual(order, ["e1:start", "e1:end", "g1:start", "g1:end"]);
+  assert.deepEqual(order, ["e1:start", "e1:end", "pol1:start", "pol1:end"]);
 });

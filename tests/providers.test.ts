@@ -452,13 +452,14 @@ test("oversized Chrome results stay prunable after archiving", () => {
   assert.equal(archived.tabTag, "C1");
   assert.deepEqual([archived.status, archived.inputAttempted, archived.completedActions], ["needs_review", true, 1]);
   assert.equal(archived.archivePath, "/files/output-big.json");
-  assert(archived.preview.length < 33000 && archived.preview.includes("big big"));
+  assert.equal(archived.contextCompacted, true);
+  assert(rows[1].text!.length <= 32768 && archived.pages[0].text.includes("big big"));
   assert.equal(archived.images[0].frameStream, "C1:viewport");
   assert(JSON.parse(archivedResult("read", { x: "y".repeat(40000) }, "z".repeat(40000), "/files/output-r.json")).preview);
   for (const id of ["a", "b"]) observe(id, false);
   const projected = promptHistory(rows);
   const old = JSON.parse(projected[1].text!);
-  assert.equal(old.preview, undefined);
+  assert.equal(old.pages, undefined);
   assert(old.domOmitted && old.imagesOmitted);
   assert.equal(old.archivePath, "/files/output-big.json");
   assert.deepEqual(projected.flatMap(m => (m.images || []).map(image => image.path)), ["a", "b"]);

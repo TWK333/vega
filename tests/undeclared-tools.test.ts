@@ -50,7 +50,7 @@ test("undeclared tools become error receipts; a session corrects itself without 
     for (const [id, name] of [["bad-one", "switch_scene"], ["bad-two", "switch_scene"], ["bad-three", "unlisted_tool"]]) {
       const receipt = history.find((message) => message.role === "tool" && message.callId === id);
       assert.equal(receipt?.error, true);
-      assert.equal(JSON.parse(receipt?.text || "{}").error, `当前会话未授权工具：${name}；本步未执行`);
+      assert.equal(receipt?.text, `当前会话未授权工具：${name}；本步未执行`);
       assert(bodies.some((body) => body.messages.some((message: any) => message.role === "tool" && message.tool_call_id === id && message.content.includes("未授权工具"))), "the model sees the rejected call");
     }
     assert.match(history.find((message) => message.callId === "dependent")?.text || "", /prerequisite failed/);

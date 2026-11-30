@@ -40,6 +40,39 @@ function parseJSON(text?: string): Obj | undefined {
   }
 }
 
+/** Extract bash/bash_poll metadata from either legacy JSON or Nova-aligned plain-text tool outputs. */
+function parseBashToolMeta(text: string | undefined, parsed: Obj | undefined): {
+  running: boolean;
+  jobId?: number;
+  exitCode?: number;
+  errorText?: string;
+} {
+  if (parsed) {
+    return {
+      running: Boolean(parsed.running),
+      jobId: typeof parsed.jobId === "number" ? parsed.jobId : undefined,
+      exitCode: typeof parsed.exitCode === "number" ? parsed.exitCode : undefined,
+      errorText: typeof parsed.error === "string" ? parsed.error : typeof parsed.output === "string" ? parsed.output : undefined,
+    };
+  }
+  const raw = String(text || "");
+  const runningJob =
+    /(?:已转到后台|长驻任务启动|按事件等待)[^0-9]*job_id=(\d+)/.exec(raw) ||
+    /^\[job (\d+) running\]/m.exec(raw);
+  if (runningJob) {
+    return { running: true, jobId: Number(runningJob[1]) };
+  }
+  const killed = /^\[job (\d+) killed; exit code: (-?\d+)\]/m.exec(raw);
+  if (killed) {
+    return { running: false, jobId: Number(killed[1]), exitCode: Number(killed[2]), errorText: raw };
+  }
+  const exitMatch = /\[exit code: (-?\d+)(?:;\s*([^\]]+))?\]\s*$/.exec(raw);
+  if (exitMatch) {
+    return { running: false, exitCode: Number(exitMatch[1]), errorText: exitMatch[2] || raw };
+  }
+  return { running: false, exitCode: 0 };
+}
+
 function clean(value: unknown, max: number, redact?: Redactor): string {
   const raw = typeof value === "string" ? value : String(value ?? "");
   const safe = redact ? redact.text(raw) : raw;
@@ -93,13 +126,14 @@ export function extractPhaseEvidence(
 
       if (name === "bash") {
         const cmd = clean(args.command || "", 240, redact);
-        if (parsed?.running && typeof parsed.jobId === "number") {
-          jobCommand.set(parsed.jobId, cmd);
+        const meta = parseBashToolMeta(m.text, parsed);
+        if (meta.running && typeof meta.jobId === "number") {
+          jobCommand.set(meta.jobId, cmd);
           addStep("后台命令", cmd);
           continue;
         }
-        const exitCode = typeof parsed?.exitCode === "number" ? parsed.exitCode : undefined;
-        const err = m.error ? clean(parsed?.error || parsed?.output || m.text || "failed", 200, redact) : undefined;
+        const exitCode = meta.exitCode;
+        const err = m.error ? clean(meta.errorText || m.text || "failed", 200, redact) : undefined;
         if (m.error || (exitCode !== undefined && exitCode !== 0)) failedCommands++;
         if (commands.length < 30 && cmd) commands.push({ command: cmd, ...(exitCode !== undefined ? { exitCode } : {}), ...(err ? { error: err } : {}) });
         addStep("命令", cmd || name, exitCode);
@@ -107,10 +141,12 @@ export function extractPhaseEvidence(
       }
 
       if (name === "bash_poll") {
-        if (parsed?.running) continue;
-        const cmd = (typeof parsed?.jobId === "number" ? jobCommand.get(parsed.jobId) : undefined) || `job#${args.job_id ?? parsed?.jobId ?? "?"}`;
-        const exitCode = typeof parsed?.exitCode === "number" ? parsed.exitCode : undefined;
-        const err = m.error || parsed?.error ? clean(parsed?.error || m.text || "failed", 200, redact) : undefined;
+        const meta = parseBashToolMeta(m.text, parsed);
+        if (meta.running) continue;
+        const jobId = meta.jobId ?? (typeof args.job_id === "number" ? args.job_id : undefined);
+        const cmd = (typeof jobId === "number" ? jobCommand.get(jobId) : undefined) || `job#${jobId ?? "?"}`;
+        const exitCode = meta.exitCode;
+        const err = m.error || parsed?.error ? clean(meta.errorText || m.text || "failed", 200, redact) : undefined;
         if (m.error || (exitCode !== undefined && exitCode !== 0)) failedCommands++;
         if (commands.length < 30) commands.push({ command: cmd, ...(exitCode !== undefined ? { exitCode } : {}), ...(err ? { error: err } : {}) });
         addStep("后台结果", cmd, exitCode);
@@ -1156,18 +1192,19 @@ export function buildCodeCheckpointLedger(
     }
 
     if (name === "bash" || name === "bash_poll") {
-      if (parsed?.running) {
-        if (name === "bash" && typeof parsed.jobId === "number") {
+      const meta = parseBashToolMeta(m.text, parsed);
+      if (meta.running) {
+        if (name === "bash" && typeof meta.jobId === "number") {
           const rawCmd = String(args.command || "");
-          if (rawCmd) jobCommand.set(parsed.jobId, rawCmd);
+          if (rawCmd) jobCommand.set(meta.jobId, rawCmd);
         }
         continue;
       }
+      const resolvedJobId = meta.jobId ?? (typeof args.job_id === "number" ? args.job_id : undefined);
       const rawCmd = name === "bash"
         ? String(args.command || "")
-        : (typeof parsed?.jobId === "number" ? jobCommand.get(parsed.jobId) : undefined) ||
-          (typeof args.job_id === "number" ? jobCommand.get(args.job_id) : undefined) ||
-          `job#${args.job_id ?? parsed?.jobId ?? "?"}`;
+        : (typeof resolvedJobId === "number" ? jobCommand.get(resolvedJobId) : undefined) ||
+          `job#${resolvedJobId ?? "?"}`;
       const cmdSummary = summarizeShellCommand(rawCmd, 120, redact);
       const outcomeVal = parsed ?? m.text;
       const oomLine = extractOomSignal(name, { value: outcomeVal, error: m.error });
@@ -1179,11 +1216,11 @@ export function buildCodeCheckpointLedger(
         continue;
       }
       if (!isCheckCommand(rawCmd)) continue;
-      const exitCode = typeof parsed?.exitCode === "number" ? parsed.exitCode : undefined;
+      const exitCode = meta.exitCode;
       if (!m.error && (exitCode === 0 || exitCode === undefined)) {
         if (cmdSummary && passedSet.size < 10) passedSet.add(cmdSummary);
       } else if (failedSet.size < 6) {
-        const errText = clean(parsed?.error || parsed?.output || parsed?.preview || "", 80, redact);
+        const errText = clean(meta.errorText || parsed?.preview || m.text || "", 80, redact);
         const entry = `${summarizeShellCommand(rawCmd, 90, redact)} (exit=${exitCode ?? "err"}${errText ? `: ${errText}` : ""})`;
         failedSet.add(entry);
       }

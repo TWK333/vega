@@ -140,3 +140,24 @@ export function archiveSlice(value: unknown, offset?: number, limit?: number) {
   });
   return { ...textSlice(lines.join("\n"), offset, limit, 12 * 1024), wrappedAt: ARCHIVE_WRAP };
 }
+
+/** Format a single-range `textSlice` result into Nova Lyra plain text with continuation hint. */
+export function formatReadText(
+  slice: ReturnType<typeof textSlice>,
+  offset = 1,
+  maxBytes = 50 * 1024,
+): string {
+  if ((slice as any).firstLineExceedsLimit || !slice.hasMore) return slice.text;
+  const startLine = Math.max(1, offset);
+  const endLine = slice.nextOffset - 1;
+  if (slice.truncated) {
+    return `${slice.text}\n\n[Showing lines ${startLine}-${endLine} of ${slice.totalLines} (${Math.round(maxBytes / 1024)}KB limit). Use offset=${slice.nextOffset} to continue.]`;
+  }
+  return `${slice.text}\n\n[${slice.totalLines - endLine} more lines in file. Use offset=${slice.nextOffset} to continue.]`;
+}
+
+/** Format a multi-range `textMultiSlice` result into plain text. */
+export function formatMultiReadText(multi: ReturnType<typeof textMultiSlice>, maxBytes = 50 * 1024): string {
+  if (!multi.truncated) return multi.text;
+  return `${multi.text}\n\n[Output truncated at ${Math.round(maxBytes / 1024)}KB limit (${multi.totalLines} lines total).]`;
+}

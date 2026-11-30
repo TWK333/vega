@@ -81,6 +81,7 @@ export type AgentChild = {
   message?: string;
   running: boolean;
   cancelled: boolean;
+  discarded?: boolean;
   stageId?: string;
   abort?: AbortController;
 };
@@ -195,22 +196,31 @@ export function beginAgent(parentId: string, child: AgentChild) {
   notify(entry);
 }
 
-export function finishAgent(parentId: string, path: string, status: string, message?: string) {
-  const entry = registry(parentId);
-  const child = entry.agents.get(path);
-  if (child) {
+export function finishAgent(
+  parentId: string,
+  path: string,
+  status: string,
+  message?: string,
+  expectedSessionId?: string,
+) {
+  const entry = registries.get(parentId);
+  const child = entry?.agents.get(path);
+  if (child && (!expectedSessionId || child.sessionId === expectedSessionId)) {
     child.status = status;
     child.message = message;
-    entry.agents.delete(path);
-    if (!entry.stopped) entry.results.push(rowOf(child));
+    entry!.agents.delete(path);
+    if (!entry!.stopped && !child.discarded) entry!.results.push(rowOf(child));
     child.running = false;
   }
-  notify(entry);
+  if (entry) notify(entry);
 }
 
 export function interruptAgent(parentId: string, target: string) {
   const entry = registry(parentId);
-  const path = target.startsWith(SUBAGENT_ROOT) ? target : agentPath(target);
+  const trimmed = target.trim();
+  const name = trimmed.startsWith(`${SUBAGENT_ROOT}/`) ? trimmed.slice(SUBAGENT_ROOT.length + 1) : trimmed;
+  if (!validTaskName(name)) throw new Error(`无效的分身名称：${target}`);
+  const path = agentPath(name);
   const child = entry.agents.get(path);
   if (!child) throw new Error(`没有名为 ${target} 的分身`);
   child.cancelled = true;
@@ -226,6 +236,7 @@ export function cancelSessionAgents(parentId: string) {
   entry.stopped = true;
   for (const child of entry.agents.values()) {
     child.cancelled = true;
+    child.discarded = true;
     child.abort?.abort();
   }
   entry.results.length = 0;

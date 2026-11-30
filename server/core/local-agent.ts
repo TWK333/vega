@@ -8,8 +8,10 @@ import {
   consumeBashJob,
   completeBashJob,
   createBashJob,
+  formatBashText,
   retainRemoteBashExecution,
 } from "./bash-jobs";
+import { formatMutateText } from "./file-edit";
 import type { Auth, Principal } from "./auth";
 
 export const CLIENT_HEARTBEAT_TIMEOUT = 30000;
@@ -283,7 +285,11 @@ export async function localShell(hub: LocalAgents, agent: Agent, cwd: string, a:
   const detach = a.detach === true;
   if (!agent.backgroundBash || !session) {
     const r = await hub.request(agent, "exec", { cwd, command: a.command, timeout }, signal);
-    return { value: r, error: Number(r.exitCode) !== 0 || !!r.error };
+    return {
+      value: r,
+      text: formatBashText({ output: r.output, exitCode: r.exitCode, error: r.error, truncated: r.truncated }),
+      error: Number(r.exitCode) !== 0 || !!r.error,
+    };
   }
   const job = createBashJob({
     session,
@@ -304,19 +310,25 @@ export async function localShell(hub: LocalAgents, agent: Agent, cwd: string, a:
   if (r.running) {
     retainRemoteBashExecution(job);
     appendBashOutput(job, String(r.output || ""), !!r.truncated);
+    const message = backgroundBashMessage(job.id, timeout, detach, String(r.output || "").slice(-4000));
     return {
       value: {
         jobId: job.id,
         running: true,
         output: r.output,
         truncated: r.truncated,
-        message: backgroundBashMessage(job.id, timeout, detach, String(r.output || "").slice(-4000)),
+        message,
       },
+      text: message,
     };
   }
   completeBashJob(job, { exitCode: Number(r.exitCode ?? 0), error: r.error ? String(r.error) : undefined, output: String(r.output || ""), truncated: !!r.truncated });
   consumeBashJob(job);
-  return { value: r, error: Number(r.exitCode) !== 0 || !!r.error };
+  return {
+    value: r,
+    text: formatBashText({ output: r.output, exitCode: r.exitCode, error: r.error, truncated: r.truncated }),
+    error: Number(r.exitCode) !== 0 || !!r.error,
+  };
 }
 export async function localShellPoll(hub: LocalAgents, agent: Agent, jobId: string, wait: number, signal: AbortSignal) {
   const r = await hub.request(agent, "exec_poll", { jobId, wait }, signal);
@@ -336,13 +348,13 @@ export async function localWrite(hub: LocalAgents, agent: Agent, cwd: string, a:
   assert(typeof a.path === "string" && a.path && typeof a.content === "string", "path/content required");
   const r = await hub.request(agent, "file", { op: "write", cwd, path: a.path, content: Buffer.from(a.content).toString("base64") }, signal);
   assert(!r.error, r.error);
-  return { value: r };
+  return { value: r, text: formatMutateText("write", r) };
 }
 export async function localEdit(hub: LocalAgents, agent: Agent, cwd: string, a: Obj, signal: AbortSignal) {
   assert(typeof a.path === "string" && a.path && Array.isArray(a.edits) && a.edits.length, "path/edits required");
   const r = await hub.request(agent, "file", { op: "edit", cwd, path: a.path, edits: a.edits }, signal);
   assert(!r.error, r.error);
-  return { value: r };
+  return { value: r, text: formatMutateText("edit", r) };
 }
 export async function localCwdExists(hub: LocalAgents, agent: Agent, cwd: string, path: string, signal: AbortSignal) {
   const r = await hub.request(agent, "file", { op: "stat", cwd, path }, signal);

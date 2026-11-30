@@ -675,3 +675,34 @@ export async function readSmallText(path: string, fs = { stat, readFile }): Prom
     return undefined;
   }
 }
+
+export function formatGlobText(res: GlobResult): string {
+  if (!res.files.length) {
+    return `${res.root}: 未匹配到文件${res.pattern ? `（pattern: ${res.pattern}）` : ""}`;
+  }
+  const head = `${res.root}${res.pattern ? ` (${res.pattern})` : ""}（共 ${res.total} 项${res.truncated ? "，已截断" : ""}）`;
+  return `${head}\n${res.files.join("\n")}`;
+}
+
+export function formatGrepText(res: GrepResult): string {
+  if (!res.matches.length) {
+    return `${res.root}: 未命中 "${res.pattern}"`;
+  }
+  const lines: string[] = [
+    `${res.root} 搜索 "${res.pattern}"（共 ${res.total} 处命中${res.truncated ? "，已截断" : ""}）`,
+  ];
+  const hasContext = res.matches.some((m) => m.before?.length || m.after?.length);
+  for (let i = 0; i < res.matches.length; i++) {
+    const m = res.matches[i];
+    if (hasContext && i > 0) lines.push("--");
+    if (m.before?.length) {
+      const start = m.line - m.before.length;
+      m.before.forEach((b, idx) => lines.push(`${m.path}-${start + idx}-${b}`));
+    }
+    lines.push(`${m.path}:${m.line}: ${m.text}`);
+    if (m.after?.length) {
+      m.after.forEach((a, idx) => lines.push(`${m.path}-${m.line + 1 + idx}-${a}`));
+    }
+  }
+  return lines.join("\n");
+}

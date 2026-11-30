@@ -641,7 +641,10 @@ export class Context {
     await this.clearAnchor();
     return true;
   }
-  async emergency(force = false) {
+  async emergency(
+    force = false,
+    summarize?: (system: string, transcript: string) => Promise<string>,
+  ) {
     const rows = await this.messages(),
       used = await this.promptTokens(),
       target = this.window * 0.75,
@@ -710,9 +713,34 @@ export class Context {
         const start = stretch[0].start,
           end = stretch.at(-1)!.end,
           span = rows.filter((m) => m.seq! >= start && m.seq! <= end),
-          lines = [
-            "(Mechanically compressed because context was nearly full; this is an incomplete outline, not a semantic summary or success proof. Decompress for original details.)",
-          ];
+          spanView = await this.view(span),
+          spanTokens = estimate(spanView);
+
+        let llmSummary = "";
+        if (summarize) {
+          try {
+            const transcript = spanView
+              .map((m) => {
+                const body = m.text ? short(m.text, 1200) : "";
+                const calls = m.calls?.length ? " calls=" + short(JSON.stringify(m.calls), 400) : "";
+                return `[${refName(m.seq || 0)} ${m.role}${m.name ? "/" + m.name : ""}] ${body}${calls}`.trim();
+              })
+              .join("\n");
+            const candidate = (
+              await summarize(
+                "Summarize this completed conversation span for emergency context recovery. Keep exact file paths, symbol names, errors, commands, verified facts, decisions, and remaining work. Never invent unverified success or infer new authorization. Output concise plain text only.",
+                short(transcript, 24000),
+              )
+            ).trim();
+            if (candidate.length >= 40) llmSummary = candidate;
+          } catch {
+            llmSummary = "";
+          }
+        }
+
+        const lines = [
+          "(Mechanically compressed because context was nearly full; this is an incomplete outline, not a semantic summary or success proof. Decompress for original details.)",
+        ];
         for (const m of span) {
           if (m.role === "assistant" && m.text)
             lines.push("- assistant: " + short(m.text, 200));
@@ -726,30 +754,57 @@ export class Context {
           if (m.role === "tool" && m.error)
             lines.push("- " + m.name + " failed: " + short(m.text || "", 160));
         }
-        const fold: Fold = {
-          id: await this.nextID(s),
-          start,
-          end,
-          summary: lines.slice(0, 80).join("\n"),
-          active: true,
-          children: [],
-          tier: 1,
-          mechanical: true,
-          hash: hash(span),
-          at: Date.now(),
-        };
-        if (estimate(this.block(fold, rows)) < estimate(await this.view(span))) {
-          await this.commit(fold, [], s);
-          receipt.mechanical = true;
-          receipt.block = fold.id;
+
+        const foldId = await this.nextID(s);
+        let chosenFold: Fold | undefined;
+        if (llmSummary) {
+          const llmFold: Fold = {
+            id: foldId,
+            start,
+            end,
+            summary: llmSummary,
+            active: true,
+            children: [],
+            tier: 1,
+            mechanical: false,
+            hash: hash(span),
+            at: Date.now(),
+          };
+          if (estimate(this.block(llmFold, rows)) < spanTokens) {
+            chosenFold = llmFold;
+          }
+        }
+        if (!chosenFold) {
+          const mechFold: Fold = {
+            id: foldId,
+            start,
+            end,
+            summary: lines.slice(0, 80).join("\n"),
+            active: true,
+            children: [],
+            tier: 1,
+            mechanical: true,
+            hash: hash(span),
+            at: Date.now(),
+          };
+          if (estimate(this.block(mechFold, rows)) < spanTokens) {
+            chosenFold = mechFold;
+          }
+        }
+        if (chosenFold) {
+          await this.commit(chosenFold, [], s);
+          receipt.mechanical = !!chosenFold.mechanical;
+          receipt.block = chosenFold.id;
         }
       }
     }
     receipt.resultTokens = await this.promptTokens();
     receipt.savedTokens = Math.max(0, used - receipt.resultTokens);
     receipt.status = receipt.savedTokens > 0 ? "applied" : "rejected";
-    receipt.reason = receipt.mechanical
-      ? "Mechanically degraded outline; originals preserved"
+    receipt.reason = receipt.block
+      ? receipt.mechanical
+        ? "Mechanically degraded outline; originals preserved"
+        : "Emergency LLM summary block; originals preserved"
       : receipt.truncated
         ? "Old tool outputs shortened; originals preserved"
         : "No finished content outside protected tail";
@@ -837,6 +892,59 @@ export class Context {
       truncatedToolResults: s.truncated.length,
       trimImages: s.trimImages,
       lastReceipt: s.lastReceipt,
+    };
+  }
+  /** Detailed token-budget breakdown for `context_budget` (distinct from `acp_status`, matches Nova context.rs). */
+  async budgetReport() {
+    const rows = await this.messages(),
+      s = await this.state(),
+      view = await this.promptView(rows),
+      status = await this.computeStatus(rows, s);
+    let userTokens = 0,
+      assistantTokens = 0,
+      toolResultTokens = 0,
+      blockTokens = 0;
+    for (const m of view) {
+      const t = estimate(m);
+      if (m.role === "tool") toolResultTokens += t;
+      else if (m.role === "assistant") assistantTokens += t;
+      else if (m.text?.includes("<acp-block")) blockTokens += t;
+      else userTokens += t;
+    }
+    const fixedPromptAndTools = Math.max(0, this.overhead - this.dynamicTokens);
+    const inputBudgetExhausted = this.window > 0 && this.overhead + this.reserved >= this.window;
+    const triggerTokens =
+      this.mode === "acp"
+        ? Math.min(this.window * 0.92, this.window - this.reserved - 256)
+        : Math.min(this.window * 0.85, this.window - this.reserved);
+    return {
+      estimated: status.estimated,
+      method: status.method,
+      contextWindow: this.window,
+      window: this.window,
+      reservedOutput: this.reserved,
+      used: status.used,
+      usedTokens: status.usedTokens,
+      usedPercent: status.usedPercent,
+      remaining: status.remaining,
+      automaticCompaction: this.window > 0 && !inputBudgetExhausted,
+      inputBudgetExhausted,
+      triggerTokens,
+      recallBudgetTokens: Math.max(2000, Math.floor(this.window * 0.1)),
+      calibration: status.calibration,
+      lastActualUsage: status.lastActualUsage,
+      generation: status.generation,
+      activeBlocks: status.blocks.length,
+      truncatedToolResults: status.truncatedToolResults,
+      breakdown: {
+        fixedPromptAndTools,
+        dynamicPrompt: this.dynamicTokens,
+        userMessages: userTokens,
+        assistantMessages: assistantTokens,
+        toolResults: toolResultTokens,
+        compressedBlocks: blockTokens,
+        rawMessagesTotal: userTokens + assistantTokens + toolResultTokens + blockTokens,
+      },
     };
   }
   async search(args: Obj) {
@@ -973,6 +1081,7 @@ export class Context {
       return await this.decompress(args.block ?? args.blockId ?? args.id);
     if (name === "search_context") return await this.search(args);
     if (name === "recall") return await this.recall(args);
+    if (name === "context_budget") return await this.budgetReport();
     return await this.status();
   }
   async stage() {
@@ -1001,6 +1110,76 @@ export class Context {
     );
   }
 }
+export function formatContextToolText(name: string, result: Obj): string | undefined {
+  if (name === "compress") {
+    const blocks: Obj[] = Array.isArray(result?.blocks) ? result.blocks : [];
+    const summary = blocks
+      .map((b) => `${b.id} (m${b.start}-m${b.end}, ${b.end - b.start + 1} messages, T${b.tier})`)
+      .join("; ");
+    const parts = [`Compressed ${blocks.length} block(s): ${summary}.`];
+    if (Array.isArray(result?.rejected) && result.rejected.length) {
+      parts.push(
+        "Rejected ranges:\n" +
+          result.rejected.map((r: Obj) => `- range ${r.range}: ${r.error}`).join("\n"),
+      );
+    }
+    if (result?.status && typeof result.status.used === "number") {
+      parts.push(`Context: ~${result.status.used}/${result.status.window || 0} tokens.`);
+    }
+    return parts.join("\n");
+  }
+  if (name === "decompress") {
+    const nested =
+      Array.isArray(result?.reactivated) && result.reactivated.length
+        ? ` Its earlier blocks are active again: ${result.reactivated.join(", ")}.`
+        : "";
+    return `Restored ${result?.restored}: ${result?.messages ?? 0} messages are visible again.${nested}`;
+  }
+  if (name === "search_context") {
+    const hits: Obj[] = Array.isArray(result?.hits) ? result.hits : [];
+    if (!hits.length) return "No matches in compressed blocks.";
+    const lines = hits.map((h) => `${h.block} (${h.ref}): …${h.snippet}…`);
+    if (result?.moreAvailable) lines.push("(more matches not shown; narrow the query)");
+    return lines.join("\n");
+  }
+  if (name === "recall") {
+    const parts: string[] = [];
+    const blocks: Obj[] = Array.isArray(result?.blocks) ? result.blocks : [];
+    if (blocks.length) {
+      parts.push(
+        "Matched blocks:\n" +
+          blocks.map((b) => `- ${b.id}: ${b.summary}`).join("\n"),
+      );
+    }
+    const messages: Message[] = Array.isArray(result?.messages) ? result.messages : [];
+    if (messages.length) {
+      parts.push(
+        messages
+          .map((m) => {
+            const head = `[${refName(m.seq || 0)}] (${m.role}${m.name ? `/${m.name}` : ""})`;
+            const body =
+              m.text ||
+              (m.calls?.length ? JSON.stringify(m.calls) : "(empty)");
+            return `${head}\n${body}`;
+          })
+          .join("\n\n"),
+      );
+    } else if (!blocks.length) {
+      parts.push("No matching messages found.");
+    }
+    if (result?.moreAvailable) {
+      const paths: Obj[] = Array.isArray(result?.archivePaths) ? result.archivePaths : [];
+      parts.push(
+        `[More messages omitted due to recall budget.${paths.length ? ` Full messages readable via read(${paths.map((p) => p.path).join(", ")}).` : ""}]`,
+      );
+    }
+    if (result?.notice) parts.push(`[${result.notice}]`);
+    return parts.join("\n\n");
+  }
+  // context_budget & acp_status stay structured JSON (matches Nova Lyra context.rs & acp.rs).
+  return undefined;
+}
+
 export function parseStage(input: string) {
   const m = /(^|\s)\/stage(\d*)(?:[ \t]+|(?=\r?\n)|$)/i.exec(input);
   if (!m) return null;

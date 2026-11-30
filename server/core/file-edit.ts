@@ -508,3 +508,17 @@ export async function mutateFile(cwd: string, name: string, a: Obj, fs = filesys
     };
   });
 }
+
+export function formatMutateText(name: string, res: Obj): string {
+  if (name === "write") {
+    const bytes = typeof res.bytes === "number" ? `（${res.bytes} 字节）` : "";
+    return `已写入 ${res.path || ""}${bytes}`;
+  }
+  const head =
+    typeof res.message === "string" && res.message.trim()
+      ? res.message.trim()
+      : `Successfully edited ${res.path || "file"}.`;
+  const fuzzy = res.fuzzyMatched ? " (fuzzy matched)" : "";
+  const diff = typeof res.diff === "string" && res.diff.trim() ? `\n${res.diff}` : "";
+  return `${head}${fuzzy}${diff}`;
+}

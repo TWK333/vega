@@ -17,10 +17,9 @@ import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
 import { explicitShellDirectory, assertShellCommand, isReadOnlyShellProbe } from "./shell-policy";
 import sharp from "sharp";
-import { archiveSlice, readPath, textMultiSlice, textSlice } from "./file-read";
-import { mutateFile } from "./file-edit";
-import { runGlob, runGrep } from "./code-search";
-import { runPolaris } from "./polaris";
+import { archiveSlice, formatMultiReadText, formatReadText, readPath, textMultiSlice, textSlice } from "./file-read";
+import { formatMutateText, mutateFile } from "./file-edit";
+import { formatPolarisText, runPolaris } from "./polaris";
 import { materializeSkill, skillEntry, skillKind } from "./skills";
 import { credentialValues, vaultSite, vaultTarget, type CredentialBinding } from "./credentials";
 import { verifyVaultUse } from "./vault-use";
@@ -48,7 +47,7 @@ import type { Engine } from "./engine";
 import { APPUSE_RULES, CHROME_GATE_RULE, CHROME_RULES, EMPLOYEE_CHAT_DELIVERY_RULES, EMPLOYEE_TASK_RULES, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
 import { appuseTools, appuseArguments, appuseResult, APPUSE_TOOLS, normalizeDesktopAction } from "./appuse-tools";
 import { DesktopExperiences } from "./experiences";
-import { Context } from "./context";
+import { Context, formatContextToolText } from "./context";
 import { MCP, MCPFailure } from "./mcp";
 import {
   localAppuse,
@@ -73,6 +72,7 @@ import {
   redactBashJob,
   completeBashJob,
   createBashJob,
+  formatBashText,
   killBashJob,
   pollBash,
 } from "./bash-jobs";
@@ -91,6 +91,8 @@ const taskNotRunningOutcome = (status?: string): Outcome => ({
 
 export type Outcome = {
   value: any;
+  /** Plain-text payload sent directly to the model and stored as message.text (matches Nova Lyra ToolOutcome). When omitted, Engine serializes `value` as JSON. */
+  text?: string;
   images?: Message["images"];
   error?: boolean;
   stop?: boolean;
@@ -358,32 +360,8 @@ export class Tools {
         ["path"],
       ),
       schema(
-        "glob",
-        "List files under an absolute directory path, automatically skipping VCS/build/dependency directories (.git, node_modules, target, dist, etc.) and returning absolute file paths. Read-only, zero workspace write lock, safe to run in parallel. Use instead of bash `find`/`rg --files`/`ls -R`.",
-        {
-          path: { type: "string", description: "Absolute directory path to search." },
-          pattern: { type: "string", description: "Optional glob filter relative to path (e.g. \"**/*.ts\", \"server/core/*.ts\", \"*.go\")." },
-          maxResults: { type: "integer", minimum: 1, maximum: 500, description: "Max files returned (default 200, max 500)." },
-        },
-        ["path"],
-      ),
-      schema(
-        "grep",
-        "Search text or regex under an absolute file or directory path, automatically ignoring VCS/build/dependency directories and returning structured absolute-path matches with line numbers (and optional surrounding context). Zero matches return an empty list without error. Read-only, zero workspace write lock, safe to run multiple grep calls in parallel. Prefer over bash `rg`/`grep`/`sed`.",
-        {
-          path: { type: "string", description: "Absolute directory or file path to search." },
-          pattern: { type: "string", description: "Literal text (default) or regex pattern (when regex=true) to search for." },
-          glob: { type: "string", description: "Optional file glob filter (e.g. \"*.ts\", \"server/**/*.ts\")." },
-          regex: { type: "boolean", description: "Treat pattern as regex (default false = literal match)." },
-          ignoreCase: { type: "boolean", description: "Case-insensitive search (default false)." },
-          context: { type: "integer", minimum: 0, maximum: 5, description: "Optional surrounding context lines (0-5, default 0)." },
-          maxResults: { type: "integer", minimum: 1, maximum: 200, description: "Max matches returned (default 60, max 200)." },
-        },
-        ["path", "pattern"],
-      ),
-      schema(
         "polaris",
-        "Delegate a complete cross-file codebase exploration/location goal at an absolute `root` directory in one call. Internally runs 1–3 rounds of parallel list/grep/outline/read with a lightweight model, then reads and merges the selected exact line ranges directly from disk with absolute paths and line numbers. Prefer one polaris call over serial bash `rg`/`sed`/`cat` scouting when you need to understand or locate code across multiple files. Already-returned source ranges do not need to be re-read.",
+        "Delegate a complete cross-file codebase exploration/location goal at an absolute `root` directory in one call. Internally runs 1–3 rounds of parallel list/grep/outline/read/git with a lightweight model, then reads and merges the selected exact line ranges directly from disk with absolute paths and line numbers. Prefer one polaris call over serial bash `rg`/`sed`/`cat` scouting when you need to understand or locate code across multiple files. Already-returned source ranges do not need to be re-read.",
         {
           root: { type: "string", description: "Absolute directory path of the repository/project root to explore." },
           task: { type: "string", minLength: 1, description: "Complete retrieval/analysis goal, constraints, and what code or configs need to be located." },
@@ -461,7 +439,7 @@ export class Tools {
         ),
         schema(
           "bash",
-          `Run a shell command for builds, tests, git, scripts, and runtime checks (prefer polaris/grep/glob/read for code search and reading, and edit/write for file edits — do not use bash sed/cat/rg loops for routine code exploration or editing). Use absolute paths for all filesystem targets, or cd to an absolute directory within the same command and stop on cd failure. Never rely on an implicit working directory. Windows uses PowerShell. Default timeout 120s, max 600s. Runs synchronously for up to ${BASH_YIELD_SECS} seconds; a command still running after ${BASH_YIELD_SECS} seconds moves to the background and returns jobId so you can continue independent parallel work immediately. **Backgrounded commands are auto-delivered via completion events when you stop issuing new tool calls (waiting in memory while idle, yielding the slot only under task contention); do NOT poll bash_poll in a loop or run shell sleep to wait for external events (use task_wait).** detach=true returns immediately for a long-running service without automatic wait or delivery. Background jobs still honor the total timeout and are killed if the session is cancelled. If Chrome is not running on the task-bound client, launching its process without a navigation URL is allowed; then check its extension connection with browser_debug(action="status"). All webpage interaction MUST use the browser_* tools through the authorized extension. Web-field fill/type and press Enter via browser_act are permitted; browser_* run only in the computer scene: the lightweight coordinator delegates webpage work to browser_agent. NEVER control native mouse, keyboard, windows or focus, or bypass the extension with shell/scripts, Win32/user32, SendInput/SendKeys, UI Automation, AppleScript, external automation, direct CDP/WebDriver, encoded commands, saved scripts, helper programs, MCP or scene changes. If Chrome is running but the extension cannot proceed, or a native dialog is required, STOP and let the user handle it.`,
+          `Run a shell command for builds, tests, git, scripts, runtime checks, and targeted code search (列文件优先 \`rg --files\`、搜内容优先 \`rg\`，比 \`grep -r\` / \`Get-ChildItem -Recurse\` 快两个数量级；必须限定具体子目录、\`-t\`/\`-g\` 文件范围或排除依赖/构建/缓存目录如 \`-g '!node_modules' -g '!dist' -g '!target'\` 并设较短 timeout，不要靠 \`| head\` 掩盖全量遍历；跨文件理解与定位优先 polaris，读文件用 read，改文件用 edit/write，不要用 sed/cat/head/tail 切片读代码或脚本改源码). Use absolute paths for all filesystem targets, or cd to an absolute directory within the same command and stop on cd failure. Never rely on an implicit working directory. Windows uses PowerShell. Default timeout 120s, max 600s. Runs synchronously for up to ${BASH_YIELD_SECS} seconds; a command still running after ${BASH_YIELD_SECS} seconds moves to the background and returns jobId so you can continue independent parallel work immediately. **Backgrounded commands are auto-delivered via completion events when you stop issuing new tool calls (waiting in memory while idle, yielding the slot only under task contention); do NOT poll bash_poll in a loop or run shell sleep to wait for external events (use task_wait).** detach=true returns immediately for a long-running service without automatic wait or delivery. Background jobs still honor the total timeout and are killed if the session is cancelled. If Chrome is not running on the task-bound client, launching its process without a navigation URL is allowed; then check its extension connection with browser_debug(action="status"). All webpage interaction MUST use the browser_* tools through the authorized extension. Web-field fill/type and press Enter via browser_act are permitted; browser_* run only in the computer scene: the lightweight coordinator delegates webpage work to browser_agent. NEVER control native mouse, keyboard, windows or focus, or bypass the extension with shell/scripts, Win32/user32, SendInput/SendKeys, UI Automation, AppleScript, external automation, direct CDP/WebDriver, encoded commands, saved scripts, helper programs, MCP or scene changes. If Chrome is running but the extension cannot proceed, or a native dialog is required, STOP and let the user handle it.`,
           {
             command: string,
             timeout: {
@@ -670,7 +648,7 @@ export class Tools {
     if (this.activePhaseRole) {
       const browserRole = this.activePhaseRole === "browser_agent";
       const keep = new Set<string>([
-        ...(browserRole ? [...CHROME_TOOLS] : ["glob", "grep", "polaris", "workspace_probe", "mcp", ...(!this.session.readOnly ? ["write", "edit", "bash", "bash_poll"] : [])]),
+        ...(browserRole ? [...CHROME_TOOLS] : ["polaris", "workspace_probe", "mcp", ...(!this.session.readOnly ? ["write", "edit", "bash", "bash_poll"] : [])]),
         "read",
         "recall",
         "search_context",
@@ -700,7 +678,7 @@ export class Tools {
     if (this.session.employeeId && !this.session.taskId)
       return defs.filter((def) => EMPLOYEE_TOOLS.has(def.name) || VAULT_TOOLS.has(def.name) || ["read", "compress", "decompress", "recall", "search_context", "context_budget", "acp_status"].includes(def.name));
     if ((this.session.taskId || this.activePhaseRole === "browser_agent") && this.session.scene === "computer") {
-      const strip = ["write", "edit", "mcp", "glob", "grep", "polaris"];
+      const strip = ["write", "edit", "mcp", "polaris"];
       if (this.session.relayComputer) strip.push("switch_scene");
       return defs.filter((def) => !strip.includes(def.name));
     }
@@ -962,54 +940,21 @@ export class Tools {
     }
     if (call.name === "read")
       return this.read(a);
-    if (call.name === "glob") {
-      const agent = this.agent();
-      return {
-        value: await runGlob({
-          cwd: this.session.cwd,
-          path: a.path,
-          pattern: a.pattern,
-          maxResults: a.maxResults,
-          signal: this.signal,
-          cloud: agent ? undefined : this.cloud,
-          local: agent ? { hub: this.engine.localAgents, agent } : undefined,
-        }),
-      };
-    }
-    if (call.name === "grep") {
-      const agent = this.agent();
-      return {
-        value: await runGrep({
-          cwd: this.session.cwd,
-          path: a.path,
-          pattern: a.pattern,
-          glob: a.glob,
-          regex: a.regex,
-          ignoreCase: a.ignoreCase,
-          context: a.context,
-          maxResults: a.maxResults,
-          signal: this.signal,
-          cloud: agent ? undefined : this.cloud,
-          local: agent ? { hub: this.engine.localAgents, agent } : undefined,
-        }),
-      };
-    }
     if (call.name === "polaris") {
       const agent = this.agent();
-      return {
-        value: await runPolaris({
-          engine: this.engine,
-          config: this.config,
-          currentModel: model,
-          cwd: this.session.cwd,
-          root: a.root,
-          task: a.task,
-          signal: this.signal,
-          cloud: agent ? undefined : this.cloud,
-          local: agent ? { hub: this.engine.localAgents, agent } : undefined,
-          usage: usageScope(this.session),
-        }),
-      };
+      const value = await runPolaris({
+        engine: this.engine,
+        config: this.config,
+        currentModel: model,
+        cwd: this.session.cwd,
+        root: a.root,
+        task: a.task,
+        signal: this.signal,
+        cloud: agent ? undefined : this.cloud,
+        local: agent ? { hub: this.engine.localAgents, agent } : undefined,
+        usage: usageScope(this.session),
+      });
+      return { value, text: formatPolarisText(value as any) };
     }
     if (call.name === "workspace_probe") {
       const { paths = [] } = checkArgs(definition.parameters, a);
@@ -1089,7 +1034,8 @@ export class Tools {
         return call.name === "write"
           ? localWrite(this.engine.localAgents, agent, this.session.cwd, a, this.signal)
           : localEdit(this.engine.localAgents, agent, this.session.cwd, a, this.signal);
-      return { value: await mutate(this.session.cwd, call.name, a, this.cloud?.fs) };
+      const value = await mutate(this.session.cwd, call.name, a, this.cloud?.fs);
+      return { value, text: formatMutateText(call.name, value) };
     }
     if (call.name === "bash") {
       const agent = this.agent();
@@ -1107,20 +1053,34 @@ export class Tools {
       assert(Number.isInteger(jobId) && jobId >= 1, "job_id required");
       if (a.kill === true) {
         const result = killBashJob(this.session.id, jobId);
-        return { value: { jobId: result.jobId, output: result.text, exitCode: result.exitCode, killed: true }, error: !!result.error };
+        const value = { jobId: result.jobId, output: result.text, exitCode: result.exitCode, killed: true };
+        return { value, text: formatBashText(value), error: !!result.error };
       }
       const wait = a.wait ?? 10;
       assert(Number.isInteger(wait) && wait >= 1 && wait <= 600, "wait must be 1–600");
       if (this.yieldBackground && this.batchCalls?.length === 1 && wait >= 15) {
         const background = backgroundBashResult(this.session.id, jobId, true);
-        if (background) return { value: { running: true, jobId, message: "已交给运行时按事件等待；无竞争时原地等待，有其他任务排队时让出名额并在完成后自动交付。" }, background };
+        if (background) {
+          const message = `已交给运行时按事件等待（job_id=${jobId}）；无竞争时原地等待，有其他任务排队时让出名额并在完成后自动交付。`;
+          return { value: { running: true, jobId, message }, text: message, background };
+        }
       }
       const result = await pollBash(this.session.id, jobId, wait, this.signal);
-      return { value: result.status === "running" ? { running: true, jobId: result.jobId, output: result.text } : { jobId: result.jobId, output: result.text, exitCode: result.exitCode }, error: result.status === "finished" && !!result.error };
+      const value =
+        result.status === "running"
+          ? { running: true, jobId: result.jobId, output: result.text }
+          : { jobId: result.jobId, output: result.text, exitCode: result.exitCode };
+      return { value, text: formatBashText(value), error: result.status === "finished" && !!result.error };
     }
     if (isAgentTool(call.name)) {
-      if (this.session.agentChild) return { value: { error: `${call.name} 仅在主会话中可用；分身不能再派生分身` }, error: true };
-      if (this.session.scene === "computer") return { value: { error: "电脑场景不能开启分身" }, error: true };
+      if (this.session.agentChild) {
+        const msg = `${call.name} 仅在主会话中可用；分身不能再派生分身`;
+        return { value: { error: msg }, text: msg, error: true };
+      }
+      if (this.session.scene === "computer") {
+        const msg = "电脑场景不能开启分身";
+        return { value: { error: msg }, text: msg, error: true };
+      }
       assert(!this.session.readOnly && !(this.session.employeeId && !this.session.taskId)
         && sceneAllowSpawn(await this.engine.config(this.session), this.session.scene || "lightweight", model.selection || this.session.model), "当前场景的所选模型未开放分身");
       return { value: await this.engine.invokeAgentTool(this.session, call, this) };
@@ -1140,8 +1100,7 @@ export class Tools {
       const employee = this.session.taskId ? await this.engine.employeeFor(this.session) : undefined;
       const task = employee && this.session.taskId ? (await employee.state()).tasks.find((t) => t.id === this.session.taskId) : undefined;
       const redact = this.engine.redactors.get(phaseRootId(this.session)) || this.engine.redactors.get(this.session.id);
-      const res = await executePhaseContextTool(this.engine.store, this.session, a, { task, redact });
-      return { value: res.value };
+      return await executePhaseContextTool(this.engine.store, this.session, a, { task, redact });
     }
     if (call.name === "task_brief") {
       const rootId = phaseRootId(this.session);
@@ -1149,7 +1108,16 @@ export class Tools {
       const op = String(a.op || "read").trim();
       if (op === "read") {
         const brief = await loadTaskBrief(this.engine.store, rootId);
-        return { value: brief };
+        const noteText = brief.notes.length
+          ? brief.notes.map((n) => `### [${n.key}]${n.title ? ` ${n.title}` : ""}\n${n.content}`).join("\n\n")
+          : "（暂无共享笔记）";
+        const phaseText = brief.phases.length
+          ? brief.phases.map((p) => `- ${p.phaseSession} [${p.role}/${p.status}] ${p.taskSummary}`).join("\n")
+          : "（暂无阶段记录）";
+        return {
+          value: brief,
+          text: `## 任务共享账本（notes=${brief.notes.length}, phases=${brief.phases.length}）\n${noteText}\n\n## 阶段索引\n${phaseText}`,
+        };
       }
       assert(!this.session.readOnly, "只读模式下不能修改 task_brief");
       if (op === "set") {
@@ -1162,12 +1130,14 @@ export class Tools {
         );
         return {
           value: { ok: true, key: note.key, totalNotes: brief.notes.length, updatedAt: note.updatedAt },
+          text: `已更新共享账本条目 [${note.key}]（共 ${brief.notes.length} 条）；后续阶段将自动继承。`,
         };
       }
       if (op === "delete") {
         const { removed, brief } = await deleteTaskBriefNote(this.engine.store, rootId, a.key);
         return {
           value: { ok: true, removed, key: a.key, totalNotes: brief.notes.length },
+          text: removed ? `已删除共享账本条目 [${a.key}]。` : `共享账本中未找到条目 [${a.key}]。`,
         };
       }
       assert(false, `不支持的 task_brief op：${op}（支持 read、set、delete）`);
@@ -1195,18 +1165,20 @@ export class Tools {
           Array.isArray(selfRes?.hits) ? selfRes.hits : [],
           redact,
         );
-        return { value };
+        const text = formatContextToolText("search_context", value);
+        return text !== undefined ? { value, text } : { value };
       }
       if (call.name === "recall" && a.scope && a.scope !== "self") {
         const scope = String(a.scope);
         assert(scope === "parent" || scope === "phase", "recall.scope 须为 self、parent 或 phase");
         const redact = this.engine.redactors.get(phaseRootId(this.session)) || this.engine.redactors.get(this.session.id);
         const value = await recallAcrossScope(this.engine.store, this.session, a, redact);
-        return { value };
+        const text = formatContextToolText("recall", value);
+        return text !== undefined ? { value, text } : { value };
       }
-      return {
-        value: await this.context.tool(call.name, a),
-      };
+      const value = await this.context.tool(call.name, a);
+      const text = formatContextToolText(call.name, value);
+      return text !== undefined ? { value, text } : { value };
     }
     if (call.name === "mcp") {
       this.mcp = await this.engine.mcpFor(this.session, this.config);
@@ -1500,14 +1472,14 @@ export class Tools {
     return { value: result, images };
   }
   async read(a: Obj, serverOnly = false): Promise<Outcome> {
-    if (a.path === "sqlite:config")
+    if (a.path === "sqlite:config") {
+      const text = JSON.stringify(maskedConfig(await this.engine.config()), null, 2);
+      const next = "__stored_secret__ preserves existing secrets; only explicit setup commands permit writes.";
       return {
-        value: {
-          path: a.path,
-          text: JSON.stringify(maskedConfig(await this.engine.config()), null, 2),
-          next: "__stored_secret__ preserves existing secrets; only explicit setup commands permit writes.",
-        },
+        value: { path: a.path, text, next },
+        text: `${text}\n\n[${next}]`,
       };
+    }
     assert(typeof a.path === "string" && a.path, "path required");
     if (a.path.startsWith("sqlite:message/")) {
       const seq = Number(a.path.slice("sqlite:message/".length));
@@ -1527,18 +1499,20 @@ export class Tools {
           limit <= 20000,
         "Invalid offset/limit",
       );
+      const sliced = clip(
+        text
+          .slice(offset - 1, offset - 1 + limit)
+          .map((line, n) => `${offset + n}|${line}`)
+          .join("\n"),
+        2 << 20,
+      );
+      const hasMore = offset - 1 + limit < text.length;
+      const nextOffset = offset + Math.min(limit, Math.max(0, text.length - offset + 1));
       return {
-        value: {
-          path: a.path,
-          text: clip(
-            text
-              .slice(offset - 1, offset - 1 + limit)
-              .map((line, n) => `${offset + n}|${line}`)
-              .join("\n"),
-            2 << 20,
-          ),
-          hasMore: offset - 1 + limit < text.length,
-        },
+        value: { path: a.path, text: sliced, hasMore },
+        text: hasMore
+          ? `${sliced}\n\n[${text.length - (nextOffset - 1)} more lines in message. Use offset=${nextOffset} to continue.]`
+          : sliced,
       };
     }
     if (a.path.startsWith("sqlite:skill/")) {
@@ -1556,13 +1530,20 @@ export class Tools {
         resourceRoot = cache.resourceRoot;
         result = await this.read({ ...a, path: resolve(resourceRoot!, path) }, true);
         result.value = { ...result.value, resourceRoot };
+        if (typeof result.text === "string") {
+          result.text = `[skill resourceRoot: ${resourceRoot}]\n${result.text}`;
+        }
       } else {
         assert(path === "SKILL.md", "Legacy skill has no archived resources");
-        result = { value: { path: a.path, text: skill.content } };
+        result = { value: { path: a.path, text: skill.content }, text: skill.content };
       }
       // Shared task transcripts must not become a second endpoint for private skill instructions.
       if (this.session.employeeId && typeof result.value?.text === "string")
-        return { value: { skill: skill.name, content: "[技能详情仅供本轮内部执行，不写入共享记录]" }, secret: JSON.stringify({ path: a.path, resourceRoot, content: result.value.text }) };
+        return {
+          value: { skill: skill.name, content: "[技能详情仅供本轮内部执行，不写入共享记录]" },
+          text: `[技能 ${skill.name} 详情仅供本轮内部执行，不写入共享记录]`,
+          secret: JSON.stringify({ path: a.path, resourceRoot, content: result.value.text }),
+        };
       return result;
     }
     // History and Markdown often show web archive URLs; resolve them on the server even when the session runs on a local agent.
@@ -1584,8 +1565,14 @@ export class Tools {
       const blob = await this.engine.store.blobData(match[1]);
       assert(blob, "Archived blob missing");
       await this.engine.store.grantBlob(match[1], this.session.id);
-      if (blob.mime === "application/json")
-        return { value: { path: `/api/blobs/${match[1]}`, ...archiveSlice(JSON.parse(Buffer.from(blob.data).toString("utf8")), a.offset, a.limit) } };
+      if (blob.mime === "application/json") {
+        const sliced = archiveSlice(JSON.parse(Buffer.from(blob.data).toString("utf8")), a.offset, a.limit);
+        return { value: { path: `/api/blobs/${match[1]}`, ...sliced }, text: formatReadText(sliced, a.offset, 12 * 1024) };
+      }
+      if (blob.mime === "text/plain") {
+        const sliced = textSlice(Buffer.from(blob.data).toString("utf8"), a.offset, a.limit);
+        return { value: { path: `/api/blobs/${match[1]}`, ...sliced }, text: formatReadText(sliced, a.offset) };
+      }
       if (blob.mime.startsWith("image/")) {
         return this.readImageData(Buffer.from(blob.data), a.path, a.crop, {
           blobId: match[1],
@@ -1596,6 +1583,7 @@ export class Tools {
       assert(!parseImageCrop(a.crop), "crop is only supported for image files");
       return {
         value: { path: a.path, url: `/api/blobs/${match[1]}` },
+        text: `Read file [${blob.mime}]\npath: ${a.path}\nurl: /api/blobs/${match[1]}`,
         images: [{ mime: blob.mime, blobId: match[1] }],
       };
     }
@@ -1621,7 +1609,18 @@ export class Tools {
       // Paged like a text file so records larger than one tool result stay fully readable.
       else {
         assert(!parseImageCrop(a.crop), "crop is only supported for image files");
-        return { value: { path, ...archiveSlice(JSON.parse(data.toString("utf8")), a.offset, a.limit) } };
+        const rawText = data.toString("utf8");
+        if (extname(path).toLowerCase() === ".txt") {
+          const sliced = textSlice(rawText, a.offset, a.limit);
+          return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset) };
+        }
+        try {
+          const sliced = archiveSlice(JSON.parse(rawText), a.offset, a.limit);
+          return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset, 12 * 1024) };
+        } catch {
+          const sliced = textSlice(rawText, a.offset, a.limit);
+          return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset) };
+        }
       }
     }
     const cloud = attachment ? undefined : serverOnly ? cloudFor({ ownerId: this.session.ownerId }) : this.cloud, fs = cloud?.fs || filesystem;
@@ -1651,9 +1650,11 @@ export class Tools {
     const content = new TextDecoder("utf-8", { fatal: true }).decode(rawData);
     assert(!content.includes("\0"), "Not a UTF-8 text file");
     if (Array.isArray(a.ranges) && a.ranges.length > 0) {
-      return { value: { path, ...textMultiSlice(content, a.ranges) } };
+      const multi = textMultiSlice(content, a.ranges);
+      return { value: { path, ...multi }, text: formatMultiReadText(multi) };
     }
-    return { value: { path, ...textSlice(content, a.offset, a.limit) } };
+    const sliced = textSlice(content, a.offset, a.limit);
+    return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset) };
   }
   private async readImageData(
     data: Buffer,
@@ -1691,38 +1692,45 @@ export class Tools {
       const cropped = await pipeline.toBuffer();
       const blobId = await this.engine.store.blob(outMime, cropped);
       await this.engine.store.grantBlob(blobId, this.session.id);
+      const url = `/api/blobs/${blobId}`;
       return {
         value: {
           path,
-          url: `/api/blobs/${blobId}`,
+          url,
           width: imgW,
           height: imgH,
           crop: { x: left, y: top, width, height },
         },
+        text: `Read image file [${outMime}] (${imgW}x${imgH}, crop=${left},${top},${width}x${height})\npath: ${path}\nurl: ${url}`,
         images: [{ mime: outMime, blobId }],
       };
     }
+    const dim = imgW && imgH ? ` (${imgW}x${imgH})` : "";
     if (existing?.filePath && existing.mime && existing.url) {
       return {
         value: { path, url: existing.url, ...(imgW && imgH ? { width: imgW, height: imgH } : {}) },
+        text: `Read image file [${existing.mime}]${dim}\npath: ${path}\nurl: ${existing.url}`,
         images: [{ mime: existing.mime, path: existing.filePath, url: existing.url }],
       };
     }
     if (existing?.blobId && existing.mime && existing.url) {
       return {
         value: { path, url: existing.url, ...(imgW && imgH ? { width: imgW, height: imgH } : {}) },
+        text: `Read image file [${existing.mime}]${dim}\npath: ${path}\nurl: ${existing.url}`,
         images: [{ mime: existing.mime, blobId: existing.blobId }],
       };
     }
     const mime = "image/" + (metadata.format === "jpeg" ? "jpeg" : metadata.format);
     const blobId = await this.engine.store.blob(mime, data);
     await this.engine.store.grantBlob(blobId, this.session.id);
+    const url = `/api/blobs/${blobId}`;
     return {
       value: {
         path,
-        url: `/api/blobs/${blobId}`,
+        url,
         ...(imgW && imgH ? { width: imgW, height: imgH } : {}),
       },
+      text: `Read image file [${mime}]${dim}\npath: ${path}\nurl: ${url}`,
       images: [{ mime, blobId }],
     };
   }
@@ -1817,13 +1825,16 @@ export async function shell(
   const finishValue = (code: number, error?: string) => {
     collect(stdoutDecoder.end());
     collect(stderrDecoder.end());
+    const finalError = parent.aborted ? "Cancelled/timeout" : error;
+    const value = {
+      output,
+      truncated,
+      exitCode: code,
+      error: finalError,
+    };
     return {
-      value: {
-        output,
-        truncated,
-        exitCode: code,
-        error: parent.aborted ? "Cancelled/timeout" : error,
-      },
+      value,
+      text: formatBashText(value),
       error: code !== 0 || parent.aborted || !!error,
     } as Outcome;
   };
@@ -1884,14 +1895,16 @@ export async function shell(
     truncated,
   });
   void closed;
+  const message = backgroundBashMessage(job.id, timeout, detach, output.slice(-4000));
   return {
     value: {
       jobId: job.id,
       running: true,
       output,
       truncated,
-      message: backgroundBashMessage(job.id, timeout, detach, output.slice(-4000)),
+      message,
     },
+    text: message,
   };
 }
 

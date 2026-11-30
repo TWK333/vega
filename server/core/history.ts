@@ -195,13 +195,148 @@ export function promptHistory(
   return historyImages(rows, options);
 }
 
-/** Text kept in context for an oversized result. Chrome results keep the fields history pruning relies on. */
+export const TOOL_OUTPUT_CONTEXT_MAX_BYTES = 32 * 1024;
+/** Polaris assembles disk-verified multi-file source; match Nova Lyra's 3 MiB budget instead of truncating at 32 KiB. */
+export const POLARIS_OUTPUT_MAX_BYTES = 3 * 1024 * 1024;
+
+function truncateUtf8Head(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function truncateUtf8Tail(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  let start = Math.max(0, buf.length - maxBytes);
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString("utf8");
+}
+
+/** Govern oversized plain-text tool output (Nova Lyra parity: 60% head + 40% tail + archive path). */
+export function governToolText(raw: string, maxBytes: number, archivePath?: string, warning?: string): string {
+  const originalBytes = Buffer.byteLength(raw, "utf8");
+  if (originalBytes <= maxBytes) return raw;
+  const location = archivePath
+    ? ` archived at ${archivePath}; use read with offset/limit to inspect it`
+    : "";
+  const warn = warning ? `; ${warning}` : "";
+  const notice = `\n\n…[elided tool result — ${originalBytes} bytes${location}${warn}]\n\n`;
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(notice, "utf8"));
+  const headBudget = Math.floor((budget * 3) / 5);
+  const tailBudget = Math.max(0, budget - headBudget);
+  return `${truncateUtf8Head(raw, headBudget)}${notice}${truncateUtf8Tail(raw, tailBudget)}`;
+}
+
+const COMPACT_FALLBACK_KEYS = [
+  "status", "ok", "tab", "url", "title", "snapshotId", "basedOnSnapshotId", "documentPath",
+  "archivePath", "archivedToolOutput", "archiveWarning", "truncated", "images", "coordinateSpace",
+  "tabTag", "browserId", "completed", "completedActions", "actions", "verification", "vision",
+  "steps", "altairRun", "overlay", "scrollHint", "reason", "inputAttempted", "error", "observationError",
+  "nextCall", "nextArguments", "nextTool",
+] as const;
+
+function boundBrowserValue(value: any, limit: number, key: string): any {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    if (key === "elements" && value.length > limit) {
+      let kept = "";
+      for (const line of value.split("\n")) {
+        if (kept && kept.length + line.length + 1 > limit) break;
+        kept += (kept ? "\n" : "") + line;
+        if (kept.length >= limit) break;
+      }
+      return `${kept}\n…[compacted]`;
+    }
+    if (["text", "name", "region", "action", "evidence"].includes(key) && value.length > limit) {
+      return `${value.slice(0, limit)}…[compacted]`;
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const count =
+      key === "items" || key === "headings" || key === "canvases"
+        ? Math.max(1, Math.floor(limit / 100))
+        : key === "rows"
+          ? Math.max(1, Math.floor(limit / 400))
+          : value.length;
+    const childKey = key === "rows" ? "cells" : key;
+    return value.slice(0, count).map((v) => boundBrowserValue(v, limit, childKey));
+  }
+  if (typeof value === "object") {
+    const out: Obj = {};
+    let inlineTruncated = false;
+    for (const [k, v] of Object.entries(value)) {
+      const next = boundBrowserValue(v, limit, k);
+      out[k] = next;
+      if (["items", "text", "headings", "elements"].includes(k) && next !== v) {
+        if (Array.isArray(v) && Array.isArray(next) ? next.length < v.length : JSON.stringify(next) !== JSON.stringify(v)) {
+          inlineTruncated = true;
+        }
+      }
+    }
+    if (Array.isArray(value.rows) && Array.isArray(out.rows) && value.rows.length > out.rows.length) {
+      out.returnedRows = out.rows.length;
+      out.previewTruncated = true;
+    }
+    if (inlineTruncated) out.inlineTruncated = true;
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Structured browser/desktop result compaction (Nova tools.rs::compact_browser_result parity):
+ * keeps valid JSON under `maxBytes`, progressively shrinking DOM text/items/rows before metadata/IDs/decisions.
+ */
+export function compactBrowserResult(
+  value: Obj,
+  maxBytes = TOOL_OUTPUT_CONTEXT_MAX_BYTES,
+  archivePath?: string,
+  warning?: string,
+): string {
+  const nextRead =
+    "Bounded preview: missing targets or rows are not absent. Use browser_view(query=...), appuse_view, documentPath or archivePath with read(offset/limit) for exact evidence.";
+  let limit = 4000;
+  for (;;) {
+    const compact: Obj = boundBrowserValue(value, limit, "");
+    compact.contextCompacted = true;
+    compact.truncated = true;
+    if (archivePath) {
+      compact.archivePath = archivePath;
+      compact.archivedToolOutput = archivePath;
+    }
+    if (warning) compact.archiveWarning = warning;
+    compact.nextRead = nextRead;
+    const text = JSON.stringify(compact);
+    if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+    if (limit <= 125) {
+      const fallback: Obj = {
+        contextCompacted: true,
+        evidenceOmitted: true,
+        truncated: true,
+        ...(archivePath ? { archivePath, archivedToolOutput: archivePath } : {}),
+        ...(warning ? { archiveWarning: warning } : {}),
+        nextRead: "Read archivePath/documentPath before judging task completion.",
+      };
+      for (const k of COMPACT_FALLBACK_KEYS) {
+        if (compact[k] !== undefined) fallback[k] = compact[k];
+      }
+      return JSON.stringify(fallback);
+    }
+    limit = Math.floor(limit / 2);
+  }
+}
+
+/** Text kept in context for an oversized JSON result. Browser/desktop results use structured compaction. */
 export function archivedResult(name: string, value: Obj, raw: string, archivePath: string, warning?: string) {
+  if ((isBrowserToolName(name) || isAppuseToolName(name)) && value && typeof value === "object") {
+    return compactBrowserResult(value, TOOL_OUTPUT_CONTEXT_MAX_BYTES, archivePath, warning);
+  }
   const tail = { archivePath, truncated: true, ...(warning ? { archiveWarning: warning } : {}), next: "完整结果已保存于 archivePath，用 read 按 offset/limit 分页读，hasMore 时从 nextOffset 继续" };
-  if (!isBrowserToolName(name) || !value || typeof value !== "object") return JSON.stringify({ ...receiptFields(value), preview: clip(raw, 32000), ...tail });
-  const { tab, tabTag, snapshotId, images, documentPath, ...rest } = value,
-    head = { ...receiptFields(value), ...(tab !== undefined ? { tab } : {}), ...(tabTag !== undefined ? { tabTag } : {}), snapshotId, images, documentPath };
-  return JSON.stringify({ ...head, preview: clip(JSON.stringify(rest), Math.max(4000, 32000 - JSON.stringify(head).length)), ...tail });
+  return JSON.stringify({ ...receiptFields(value), preview: clip(raw, 32000), ...tail });
 }
 
 /**

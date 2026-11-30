@@ -397,6 +397,44 @@ function waitForTerminal(job: BashJob, signal?: AbortSignal, interrupted?: () =>
   });
 }
 
+/** Non-blocking drain of ALL already-finished waitable bash jobs for a session (proactive batch delivery). */
+export function takeFinishedBashAll(session: string): string | undefined {
+  const allIds = pendingBashAll(session);
+  if (!allIds.length) return undefined;
+  const now = Date.now();
+  const ready: BashJob[] = [];
+  for (const id of allIds) {
+    const job = jobs.get(id);
+    if (!job || job.dropped) continue;
+    if (!job.done && !job.cancelled && !job.expired && now >= job.deadline) expireJob(job);
+    if (job.done || job.cancelled || job.expired) ready.push(job);
+  }
+  if (!ready.length) return undefined;
+  const remaining = allIds.length - ready.length;
+  const note = remaining > 0 ? `（还有 ${remaining} 个后台任务仍在运行）` : "";
+  const blocks: string[] = [];
+  for (let i = 0; i < ready.length; i++) {
+    const job = ready[i];
+    const safe = job.redact || ((text: string) => text);
+    const text = job.cancelled
+      ? cancelText(job)
+      : job.expired
+        ? timeoutText(job)
+        : job.error && !job.output
+          ? job.error
+          : formatOutput(job);
+    const error = job.cancelled || job.expired || !!job.error || (job.exitCode != null && job.exitCode !== 0);
+    consumeBashJob(job);
+    const tailNote = i === ready.length - 1 ? note : "";
+    blocks.push(
+      error && job.exitCode === undefined
+        ? `[后台任务 ${job.id} 未能取回结果]${tailNote} ${safe(text)}`
+        : `[后台任务 ${job.id} ${error ? "执行失败" : "已完成"}] exit=${job.exitCode ?? (error ? -1 : 0)}${tailNote}\n${safe(text)}`,
+    );
+  }
+  return blocks.join("\n\n");
+}
+
 /** End-of-turn delivery: wait for the earliest waitable job via completion events (no polling for local jobs). */
 export async function awaitPendingBash(
   session: string,
@@ -473,6 +511,35 @@ export function backgroundBashMessage(id: number, timeoutSecs: number, detach: b
   text += `后台仍受 timeout=${timeoutSecs}s 限制，到点强杀，会话被取消时同样被杀。`;
   if (tail.trim()) text += "\n--- 已有输出尾部 ---\n" + tail;
   return text;
+}
+
+/** Format bash / bash_poll outcome into Nova Lyra plain text. */
+export function formatBashText(res: {
+  output?: string;
+  exitCode?: number;
+  error?: string;
+  truncated?: boolean;
+  running?: boolean;
+  jobId?: number;
+  message?: string;
+  killed?: boolean;
+}): string {
+  const output = typeof res.output === "string" ? res.output : "";
+  if (res.running) {
+    if (typeof res.message === "string" && res.message.trim()) return res.message;
+    return `[job ${res.jobId ?? "?"} running]${output ? `\n${output}` : ""}`;
+  }
+  if (res.killed) {
+    return `[job ${res.jobId ?? "?"} killed; exit code: ${res.exitCode ?? -1}]${output ? `\n${output}` : ""}`;
+  }
+  const parts: string[] = [];
+  if (output) parts.push(output);
+  if (res.truncated) parts.push("[output truncated]");
+  if ((typeof res.exitCode === "number" && res.exitCode !== 0) || res.error) {
+    const code = typeof res.exitCode === "number" ? res.exitCode : -1;
+    parts.push(`[exit code: ${code}${res.error ? `; ${res.error}` : ""}]`);
+  }
+  return parts.length ? parts.join("\n") : "(no output)";
 }
 
 /** Test helper: drop every job. */

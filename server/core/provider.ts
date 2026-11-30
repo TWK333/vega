@@ -37,12 +37,40 @@ export function normalizeUsage(api: string, u: Obj) {
     totalTokens: u.total_tokens ?? input + output + cacheRead + cacheWrite,
   };
 }
+export const REPETITIVE_OUTPUT_ERROR =
+  "检测到模型输出长段机械重复，已停止本轮；请切换模型或从异常输出前分叉后继续。";
+// Require 8 KiB and at least 32 exact cycles (period <= 256B); ordinary fences and short repeats pass.
+const REPETITION_WINDOW = 8192;
+const MAX_REPETITION_PERIOD = REPETITION_WINDOW / 32;
+
+export class RepetitionGuard {
+  private tail: Buffer = Buffer.alloc(0);
+  push(delta: string): boolean {
+    if (!delta) return false;
+    const incoming = Buffer.from(delta, "utf8");
+    for (let off = 0; off < incoming.length; off += REPETITION_WINDOW) {
+      const slice = incoming.subarray(off, Math.min(incoming.length, off + REPETITION_WINDOW));
+      this.tail = this.tail.length ? Buffer.concat([this.tail, slice]) : Buffer.from(slice);
+      if (this.tail.length < REPETITION_WINDOW) continue;
+      if (this.tail.length > REPETITION_WINDOW) {
+        this.tail = this.tail.subarray(this.tail.length - REPETITION_WINDOW);
+      }
+      for (let period = 1; period <= MAX_REPETITION_PERIOD; period++) {
+        if (this.tail.subarray(period).equals(this.tail.subarray(0, REPETITION_WINDOW - period))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+}
+
 export type Emit = (type: string, data?: any) => void;
 export class ProviderError extends Error {
   constructor(
     message: string,
     public status = 0,
-    public kind?: "length" | "empty",
+    public kind?: "length" | "empty" | "repetitive",
   ) {
     super(message);
   }
@@ -800,8 +828,16 @@ export class Providers {
     let complete = false,
       finish = "",
       responseID = "";
+    const textGuard = new RepetitionGuard(),
+      thinkingGuard = new RepetitionGuard();
     const delta = (kind: string, value: string) => {
       if (!value) return;
+      const hit = kind === "thinking_delta" ? thinkingGuard.push(value) : textGuard.push(value);
+      if (hit) {
+        if (session) this.reset(session);
+        void response.body?.cancel().catch(() => {});
+        throw new ProviderError(REPETITIVE_OUTPUT_ERROR, 0, "repetitive");
+      }
       if (kind === "thinking_delta") result.thinking += value;
       else result.text += value;
       emit(kind, value);
