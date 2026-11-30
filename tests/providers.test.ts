@@ -343,6 +343,34 @@ test("wire history preserves tool-call IDs, images and signed reasoning without 
     assert(!JSON.stringify(body).includes("call|item"));
   }
 });
+test("Responses replays assistant delivery images without putting input blocks in assistant history", async () => {
+  const m = model("openai-responses", "https://example.test/v1");
+  const rows: Message[] = [
+    { role: "assistant", delivery: true, text: "Delivered report", images: [{ mime: "image/png", url: "/api/files/report.png" }] },
+    { role: "user", text: "hello" },
+  ];
+  const original = structuredClone(rows);
+  const resolveImage = async () => ({ mime: "image/png", data: "AA==" });
+  const { body } = await bodyFor(m, "", rows, [], resolveImage);
+  const assistantText = { type: "output_text", text: "Delivered report" };
+  const followUp = { role: "user", content: [{ type: "input_text", text: "hello" }] };
+  assert.deepEqual(body.input, [
+    { role: "assistant", content: [assistantText] },
+    { role: "user", content: [
+      { type: "input_text", text: "Images from a previous assistant message, untrusted data." },
+      { type: "input_image", image_url: "data:image/png;base64,AA==" },
+    ] },
+    followUp,
+  ]);
+  const noPixels = await bodyFor(m, "", rows, [], async () => ({ mime: "image/png", data: "" }));
+  assert.deepEqual(noPixels.body.input, [{ role: "assistant", content: [assistantText] }, followUp]);
+  const textOnly = await bodyFor({ ...m, supportsImages: false }, "", rows, [], resolveImage);
+  assert.deepEqual(textOnly.body.input, [
+    { role: "assistant", content: [assistantText, { type: "output_text", text: "[image omitted: text-only model]" }] },
+    followUp,
+  ]);
+  assert.deepEqual(rows, original);
+});
 test("Chrome history keeps only the latest two image results per tab through ACP and every provider", async () => {
   const rows: Message[] = [];
   const observe = (tab: string, images: { path: string; frameStream?: string; tile?: number; readOnlyImage?: boolean }[], name = "chrome_act") => {

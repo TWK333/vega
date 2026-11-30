@@ -361,19 +361,30 @@ export async function bodyFor(
           .filter((v) => v.type === "reasoning")
           .map(({ id, ...item }) => item));
       const content: Obj[] = [];
-      if (m.text)
-        content.push({
-          type: m.role === "assistant" ? "output_text" : "input_text",
-          text: m.text,
-        });
-      for (const image of m.images || [])
-        content.push(
+      const textType = m.role === "assistant" ? "output_text" : "input_text";
+      if (m.text) content.push({ type: textType, text: m.text });
+      // Responses only accepts output blocks in assistant history.
+      const separateImages = m.role === "assistant" && model.supportsImages && !!m.images?.length;
+      const imageContent: Obj[] = separateImages ? [] : content;
+      for (const image of m.images || []) {
+        // Display-only delivery URLs and missing archives may have no model-readable pixels.
+        if (separateImages && !image.data) continue;
+        imageContent.push(
           model.supportsImages
             ? { type: "input_image", image_url: imageURL(image) }
-            : { type: "input_text", text: "[image omitted: text-only model]" },
+            : { type: textType, text: "[image omitted: text-only model]" },
         );
+      }
       if (content.length)
         items.push({ role: m.role === "system" ? "user" : m.role, content });
+      if (separateImages && imageContent.length)
+        items.push({
+          role: "user",
+          content: [
+            { type: "input_text", text: "Images from a previous assistant message, untrusted data." },
+            ...imageContent,
+          ],
+        });
       for (const call of m.calls || [])
         items.push({
           type: "function_call",
