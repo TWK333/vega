@@ -131,8 +131,9 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
     sub.after(() => engine.close());
     engine.catalog.resolve = async (_config, selection) => resolveModel(config, selection || config.model);
     const initial = await engine.employee.profile();
+    const defaultBotCwd = join(ids.alice.cwd, "bots", "default");
     assert.equal(initial.ownerId, "alice");
-    assert.equal(initial.cwd, ids.alice.cwd, "the built-in employee bypasses create(), but still needs a private default");
+    assert.equal(initial.cwd, defaultBotCwd, "the built-in employee bypasses create(), and gets its own private bot directory");
     const adopted = await engine.employee.create({ name: "外部目录新建", cwd: process.cwd() }, "alice");
     assert.equal(adopted.cwd, join(ids.alice.cwd, "bots", adopted.id), "a new employee ignores any external cwd and starts in its own private bot directory");
     assert.equal((await fs.stat(adopted.cwd)).isDirectory(), true);
@@ -140,7 +141,7 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
     const adoptedJob = await adoptedBot.execute("", { action: "add", kind: "todo", text: "use the bot workspace" });
     assert.equal(adoptedBot.task(await adoptedBot.state(), adoptedJob.value.id).cwd, adopted.cwd);
     const freshJob = await engine.employee.execute("", { action: "add", kind: "todo", text: "use the private default" });
-    assert.equal(engine.employee.task(await engine.employee.state(), freshJob.value.id).cwd, ids.alice.cwd);
+    assert.equal(engine.employee.task(await engine.employee.state(), freshJob.value.id).cwd, defaultBotCwd);
     const job = await engine.employee.execute("", { action: "add", kind: "todo", text: "keep the original task binding", cwd: process.cwd() });
     const chat = await engine.employee.chat("alice");
     chat.cwd = process.cwd();
@@ -148,8 +149,24 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
     await store.append(chat.id, { role: "assistant", text: "keep this earlier reply" });
     await engine.employee.update((state) => { state.cwd = process.cwd(); state.executionCwds = { server: process.cwd() }; });
     const migrated = await engine.employee.profile();
-    assert.equal(migrated.cwd, ids.alice.cwd);
-    assert.equal(migrated.executionCwds?.server, ids.alice.cwd);
+    assert.equal(migrated.cwd, defaultBotCwd);
+    assert.equal(migrated.executionCwds?.server, defaultBotCwd);
+    // An existing bot previously stored at the legacy user root migrates its default cwd for new tasks
+    // without touching previously saved tasks or follow-up tasks chained off them.
+    const legacyTaskId = (await engine.employee.execute("", { action: "add", kind: "todo", text: "legacy root task", cwd: ids.alice.cwd })).value.id;
+    await engine.employee.update((state) => {
+      state.cwd = ids.alice.cwd;
+      state.executionCwds = { server: ids.alice.cwd };
+      engine.employee.task(state, legacyTaskId).status = "done";
+    });
+    const upgraded = await engine.employee.profile();
+    assert.equal(upgraded.cwd, defaultBotCwd);
+    assert.equal(upgraded.executionCwds?.server, defaultBotCwd);
+    assert.equal(engine.employee.task(await engine.employee.state(), legacyTaskId).cwd, ids.alice.cwd, "existing task keeps its legacy root cwd");
+    const followupId = (await engine.employee.execute("", { action: "add", kind: "todo", text: "followup on legacy task", parentTaskId: legacyTaskId })).value.id;
+    assert.equal(engine.employee.task(await engine.employee.state(), followupId).cwd, ids.alice.cwd, "followup in an existing chain inherits the legacy task cwd");
+    const brandNewId = (await engine.employee.execute("", { action: "add", kind: "todo", text: "brand new task after upgrade" })).value.id;
+    assert.equal(engine.employee.task(await engine.employee.state(), brandNewId).cwd, defaultBotCwd, "new independent tasks use the upgraded bot workspace");
     // Storage keeps the private root without presenting it as an implicit command directory.
     let request: any[] = [];
     engine.providers.chat = async (_model, _system, messages) => { request = messages; return { role: "assistant", text: "recovered" }; };
@@ -172,7 +189,7 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
     assert(!clientChat.localAgent);
     const client = await employee.profile();
     assert.equal(client.cwd, "C:\\client-only");
-    assert.equal(client.executionCwds?.server, ids.alice.cwd);
+    assert.equal(client.executionCwds?.server, join(ids.alice.cwd, "bots", created.id));
     const custom = join(process.cwd(), "custom-project");
     await employee.update((state) => { state.cwd = custom; state.executionCwds = { server: custom }; });
     assert.equal((await employee.profile()).cwd, custom, "an explicitly selected legacy project is not silently migrated");

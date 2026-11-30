@@ -8,6 +8,7 @@ export const cloudEnabled = () => process.env.VEGA_CLOUD_ISOLATION === "1";
 const socketPath = () => process.env.VEGA_CLOUD_SOCKET || "/run/vega/cloud.sock";
 export const cloudHealthy = () => cloudRequest(socketPath(), { kind: "health" });
 const identities = new Map<string, Promise<CloudIdentity>>();
+const rootCwds = new Map<string, Promise<string>>();
 const methods = ["access", "readFile", "writeFile", "stat", "lstat", "mkdir", "rm", "realpath", "rename", "unlink", "chmod", "readdir", "cp", "mkdtemp", "readlink"];
 function entry(value: any) {
   return { ...value, isFile: () => value.file, isDirectory: () => value.directory, isSymbolicLink: () => value.symlink };
@@ -48,6 +49,16 @@ export class CloudRuntime {
     const actual = await this.fs.realpath(path);
     if (!within(identity.cwd, actual) || !(await this.fs.stat(actual)).isDirectory()) throw Error("云端工作目录越界或不存在");
     return actual;
+  }
+  rootCwd() {
+    const key = socketPath() + ":" + this.owner;
+    let pending = rootCwds.get(key);
+    if (!pending) {
+      pending = this.cwd();
+      rootCwds.set(key, pending);
+      pending.catch(() => rootCwds.delete(key));
+    }
+    return pending;
   }
   /** 在用户私有工作区内逐级创建子目录，拒绝链接与越界路径；用于新建 bot 等隔离目录。 */
   async ensureDir(rel: string) {
