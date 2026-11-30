@@ -33,6 +33,7 @@ export type ExplicitScheduleLike = {
   repeat?: ScheduleRepeat;
   request: string;
   queuedFire?: { at: number; eventId: string };
+  byOwner?: boolean;
 };
 
 export type ScheduledTaskLike = {

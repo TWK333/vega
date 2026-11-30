@@ -2665,9 +2665,10 @@ export class Employee {
     return value;
   }
   /** 用户在对话里说清了时刻或周期时记下，到点由现有调度器续做同一条。认不出就什么都不建。 */
-  async acceptUserSchedule(text: string, now = Date.now()) {
+  async acceptUserSchedule(text: string, now = Date.now(), byOwner = true) {
     const event = explicitScheduleEvent(text, now);
     if (!event) return;
+    if (!byOwner && event.schedule) event.schedule.byOwner = false;
     return this.intake(event, now);
   }
   /** 日历月视图轻量摘要：仅返回日期范围内的计数与状态标记，不展开各日详情。 */
@@ -3035,7 +3036,7 @@ export class Employee {
         nextCheckAt: plan.nextCheckAt,
         plan: [],
         progress: [],
-        schedule: event.schedule ? { dueAt: event.schedule.dueAt, repeat: event.schedule.repeat, request: event.schedule.request } : undefined,
+        schedule: event.schedule ? { dueAt: event.schedule.dueAt, repeat: event.schedule.repeat, request: event.schedule.request, ...(event.schedule.byOwner === false ? { byOwner: false } : {}) } : undefined,
         wake: wakeFrom(event),
         proactive: !event.userInitiated,
         seenEvents: [event.id],
@@ -3065,7 +3066,7 @@ export class Employee {
       nextCheckAt: plan.nextCheckAt,
       plan: [],
       progress: [],
-      schedule: event.schedule ? { dueAt: event.schedule.dueAt, repeat: event.schedule.repeat, request: event.schedule.request } : undefined,
+      schedule: event.schedule ? { dueAt: event.schedule.dueAt, repeat: event.schedule.repeat, request: event.schedule.request, ...(event.schedule.byOwner === false ? { byOwner: false } : {}) } : undefined,
       wake: wakeFrom(event),
       proactive: !event.userInitiated,
       seenEvents: [event.id],
@@ -3084,7 +3085,7 @@ export class Employee {
   }
   private writeEvent(task: Task, event: WorkEvent, status: string, nextCheckAt: number, reason: string) {
     if (event.schedule) {
-      task.schedule = { dueAt: event.schedule.dueAt, repeat: event.schedule.repeat, request: event.schedule.request };
+      task.schedule = { dueAt: event.schedule.dueAt, repeat: event.schedule.repeat, request: event.schedule.request, ...(event.schedule.byOwner === false ? { byOwner: false } : {}) };
       if (event.text) task.text = event.text;
     }
     const note = [event.text, event.evidence].filter(Boolean).join("\n");
@@ -3424,12 +3425,17 @@ export class Employee {
       state = await this.update((s) => { this.task(s, job.id).recalledMemoryIds = recalled; return s; });
       task = this.task(state, job.id);
       const memoryBlock = formatMemoriesForPrompt(memories);
+      const ownerSchedule = !!task.schedule && task.schedule.byOwner !== false && (!task.group || task.group.byOwner);
       const scheduleNote = task.schedule
-        ? "\n这是用户点名的定时，只做这一件已经记下的事，不要另找工作。缺少必要文件、遇到合并冲突、下一步会对外发送或提交、或授权范围会扩大时，停下来问用户，不要自行扩大授权。"
+        ? "\n这是用户设定的定时任务，只做这一件已经记下的事，不要另找工作。" +
+          (ownerSchedule
+            ? "若本条定时说明或当前工作原则已明确长期授权特定操作（如按规则修复代码、提交推送开发分支、或向指定群/测试群/接口发送通知且无需询问确认），在明确授权的目标与范围内直接执行并推进，不要因历史会话曾询问过或通用对外发送提醒而反复调用 task_request_approval / task_ask_user。"
+            : "") +
+          "仅当缺少必要文件、遇到合并冲突、下一步将执行未授权或超出授权范围的对外发送/提交/不可逆操作时，停下来问用户，不要自行扩大授权。"
         : "";
       const context = continuing
         ? `[热心市民任务 ${task.id} · 续做，不是新派单]\n沿用原会话历史和已执行的工具结果，不重复开场或确认已收到，不从头重做。\n原始任务：${task.text}${scheduleNote}\n当前计划和恢复点：${snapshot}`
-        : `[热心市民任务 ${task.id}]\n原始任务（不是新授权）：${task.text}${scheduleNote}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}${memoryBlock}`;
+        : `[热心市民任务 ${task.id}]\n${ownerSchedule ? "定时任务（按其中明确授权与当前工作原则执行）" : "原始任务（不是新授权）"}：${task.text}${scheduleNote}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}${memoryBlock}`;
       const groupNote = task.group && !computer ? await this.groupTaskNote(task.group) : "";
       let chainContext = "";
       if (!continuing && !computer && (task.chainId || task.parentId || task.retryOf)) {

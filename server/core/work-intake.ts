@@ -28,6 +28,8 @@ export type ExplicitSchedule = {
   request: string;
   /** 上一拍还在执行时到点了：先记下，等这一步结束再继续同一条，不并行。 */
   queuedFire?: { at: number; eventId: string };
+  /** 是否由归属用户/管理者设定；显式为 false 时（如群聊中非归属成员触发）不授予归属级长期授权。 */
+  byOwner?: boolean;
 };
 export type WakeEvent = {
   id: string;
