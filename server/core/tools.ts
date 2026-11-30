@@ -31,6 +31,15 @@ import { AttachmentFiles, ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, 
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
 import { cliEvidence, phaseReceiptNext } from "./agent-phase";
+import {
+  deleteTaskBriefNote,
+  executePhaseContextTool,
+  loadTaskBrief,
+  phaseRootId,
+  recallAcrossScope,
+  searchAcrossScope,
+  upsertTaskBriefNote,
+} from "./phase-context";
 import { externalCoding, sceneAvailable, sceneModels, sceneAllowSpawn, maskedConfig, mergeSecrets } from "./config";
 import { omitPlaceholders } from "./tool-args";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
@@ -392,13 +401,21 @@ export class Tools {
       ),
       schema(
         "recall",
-        "Read original compressed messages by positions or query.",
-        { positions: { type: "array", items: integer }, query: string },
+        "Read original messages by positions or query. Defaults to current session compressed/truncated history; specialists and coordinators can pass scope='parent' (parent coordinator session) or scope='phase' + phaseSession (a sibling/prior phase session) to inspect prior facts without re-fetching.",
+        {
+          positions: { type: "array", items: integer },
+          query: string,
+          scope: { type: "string", enum: ["self", "parent", "phase"] },
+          phaseSession: string,
+        },
       ),
       schema(
         "search_context",
-        "Search compressed summaries and original text.",
-        { query: string },
+        "Search compressed summaries and original text. Pass scope='parent'|'phases'|'all' to search the coordinator session and/or sibling/prior code_agent & browser_agent phases for already-fetched specs, IDs, files, or findings.",
+        {
+          query: string,
+          scope: { type: "string", enum: ["self", "parent", "phases", "all"] },
+        },
         ["query"],
       ),
       schema(
@@ -581,13 +598,36 @@ export class Tools {
     if (!this.session.readOnly && !this.activePhaseRole) defs.push(...agentTools());
     if (this.offersPhaseTools) {
       let offeredPhase = false;
+      const resumePhaseProp = {
+        type: "string",
+        description:
+          "可选：要续做的同角色前序阶段 phaseSession ID（必须来自本会话已结束的同角色阶段）。传入后直接复用该阶段的完整历史上下文与缓存继续执行，避免重新查需求、摸源码或重开页面；中断/blocked/queued 后续做或同一模块继续推进时优先使用。",
+      };
+      const contextRefsProp = {
+        type: "array",
+        maxItems: 12,
+        items: { type: "string", minLength: 1, maxLength: 200 },
+        description:
+          "可选：由宿主原样挂载给子阶段的上下文引用（无需主控手工复述），支持：'phase:<phaseSession>'（完整阶段结论）、'msg:<seq>'（主控消息原文，如 TAPD MCP 返回）、'brief:<key>'（任务共享账本条目）、'step:<N>'（第 N 步步骤产物正文）。",
+      };
       for (const [scene, name, desc] of [
-        ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。子阶段历史隔离，task 须完整内联目标、绝对路径、基线 SHA、前段已改文件/restorePoint、授权边界与验收标准（不含凭据）；跨仓库/前后端按独立模块拆成 2–3 个可并发子阶段，勿把已授权流程按恢复只读/仅改不交/仅交不推逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
-        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成真实网页渲染观察、点击/切面板/填表、登录与截图取证。子阶段历史隔离，task 须完整内联目标 URL（带时效签名的临时链过期前先刷新）、tabTag、具体操作与要核实的完整清单（不含凭据）；小范围或前后依赖的同页连贯操作在单次调用中一气呵成，跨站点或同站点下多个互不依赖的独立页面/大模块可同批并发 2–3 个 browser_agent（各自新开独立标签并行执行）；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
+        ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅完整原文；需要续做同一领域或从中断/blocked/queued 恢复时优先传 resumePhase 复用原会话，需要把前序阶段结论/TAPD 原文/步骤产物直接带入时传 contextRefs，并在 task 中写清本轮目标、授权边界与验收标准（不含凭据）；跨仓库/前后端按独立模块拆成 2–3 个可并发子阶段，勿把已授权流程按恢复只读/仅改不交/仅交不推逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
+        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成真实网页渲染观察、点击/切面板/填表、登录与截图取证。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序结论；续做同一组页面/验收清单时优先传 resumePhase 复用原会话，需原样带入前序文档/截图解读或需求正文时传 contextRefs，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、具体操作与要核实的完整清单（不含凭据）；小范围或前后依赖的同页连贯操作在单次调用中一气呵成，跨站点或同站点下多个互不依赖的独立页面/大模块可同批并发 2–3 个 browser_agent（各自新开独立标签并行执行）；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
       ] as const) {
         if (!sceneAvailable(this.config, scene)) continue;
         if (this.session.readOnly && (scene === "computer" || externalCoding(this.config))) continue;
-        defs.push(schema(name, desc, { task: { type: "string", minLength: 1, maxLength: 8000 } }, ["task"]));
+        defs.push(
+          schema(
+            name,
+            desc,
+            {
+              task: { type: "string", minLength: 1, maxLength: 8000 },
+              resumePhase: resumePhaseProp,
+              contextRefs: contextRefsProp,
+            },
+            ["task"],
+          ),
+        );
         offeredPhase = true;
       }
       // Hide legacy switch_scene on coordinators that use code_agent / browser_agent (or employee lightweight coordinators) to avoid overlapping dispatch tools.
@@ -596,6 +636,37 @@ export class Tools {
         if (idx >= 0) defs.splice(idx, 1);
       }
     }
+    if (this.offersPhaseTools || this.activePhaseRole) {
+      defs.push(
+        schema(
+          "phase_context",
+          "Read-only cross-phase context inspector. Use op='list' to see all prior phases & shared brief keys; op='read_phase' with phaseSession & section='result'|'evidence'|'transcript' to read a prior code_agent/browser_agent's full output; op='read_parent' with kind='mcp'|'step_outputs'|'user_messages' or positions/query to read coordinator messages (e.g. already-fetched TAPD specs or reports) without re-fetching.",
+          {
+            op: { type: "string", enum: ["list", "read_phase", "read_parent"] },
+            phaseSession: string,
+            section: { type: "string", enum: ["result", "evidence", "transcript"] },
+            kind: { type: "string", enum: ["mcp", "step_outputs", "user_messages"] },
+            positions: { type: "array", items: integer },
+            query: string,
+            step: integer,
+            offset: integer,
+            limit: integer,
+          },
+          ["op"],
+        ),
+        schema(
+          "task_brief",
+          "Shared structured fact blackboard across coordinator, code_agent, and browser_agent for this task. Store settled requirements, event/ID tables, repo/branch/baseline maps, and verified test matrices (never credentials) so later phases inherit them automatically instead of re-investigating. op='read' returns all notes & phase index; op='set' upserts by key; op='delete' removes an obsolete key.",
+          {
+            op: { type: "string", enum: this.session.readOnly ? ["read"] : ["read", "set", "delete"] },
+            key: { type: "string", description: "Short stable key like requirement, ogdb_rules, repo_map, test_matrix" },
+            title: string,
+            content: string,
+          },
+          ["op"],
+        ),
+      );
+    }
     if (this.activePhaseRole) {
       const browserRole = this.activePhaseRole === "browser_agent";
       const keep = new Set<string>([
@@ -603,6 +674,8 @@ export class Tools {
         "read",
         "recall",
         "search_context",
+        "phase_context",
+        "task_brief",
         "context_budget",
         "acp_status",
         "compress",
@@ -1063,6 +1136,42 @@ export class Tools {
         "Credentials cannot be written to persistent context summaries",
       );
     }
+    if (call.name === "phase_context") {
+      const employee = this.session.taskId ? await this.engine.employeeFor(this.session) : undefined;
+      const task = employee && this.session.taskId ? (await employee.state()).tasks.find((t) => t.id === this.session.taskId) : undefined;
+      const redact = this.engine.redactors.get(phaseRootId(this.session)) || this.engine.redactors.get(this.session.id);
+      const res = await executePhaseContextTool(this.engine.store, this.session, a, { task, redact });
+      return { value: res.value };
+    }
+    if (call.name === "task_brief") {
+      const rootId = phaseRootId(this.session);
+      const redact = this.engine.redactors.get(rootId) || this.engine.redactors.get(this.session.id);
+      const op = String(a.op || "read").trim();
+      if (op === "read") {
+        const brief = await loadTaskBrief(this.engine.store, rootId);
+        return { value: brief };
+      }
+      assert(!this.session.readOnly, "只读模式下不能修改 task_brief");
+      if (op === "set") {
+        const source = this.activePhaseRole ? `${this.activePhaseRole}:${this.session.id}` : "coordinator";
+        const { note, brief } = await upsertTaskBriefNote(
+          this.engine.store,
+          rootId,
+          { key: a.key, title: a.title, content: a.content, source, taskId: this.session.taskId },
+          redact,
+        );
+        return {
+          value: { ok: true, key: note.key, totalNotes: brief.notes.length, updatedAt: note.updatedAt },
+        };
+      }
+      if (op === "delete") {
+        const { removed, brief } = await deleteTaskBriefNote(this.engine.store, rootId, a.key);
+        return {
+          value: { ok: true, removed, key: a.key, totalNotes: brief.notes.length },
+        };
+      }
+      assert(false, `不支持的 task_brief op：${op}（支持 read、set、delete）`);
+    }
     if (
       [
         "compress",
@@ -1072,10 +1181,33 @@ export class Tools {
         "context_budget",
         "acp_status",
       ].includes(call.name)
-    )
+    ) {
+      if (call.name === "search_context" && a.scope && a.scope !== "self") {
+        const scope = String(a.scope) as "parent" | "phases" | "all";
+        assert(["parent", "phases", "all"].includes(scope), "search_context.scope 须为 self、parent、phases 或 all");
+        const selfRes = scope === "all" ? (await this.context.tool("search_context", { query: a.query })) as Obj : undefined;
+        const redact = this.engine.redactors.get(phaseRootId(this.session)) || this.engine.redactors.get(this.session.id);
+        const value = await searchAcrossScope(
+          this.engine.store,
+          this.session,
+          a.query,
+          scope,
+          Array.isArray(selfRes?.hits) ? selfRes.hits : [],
+          redact,
+        );
+        return { value };
+      }
+      if (call.name === "recall" && a.scope && a.scope !== "self") {
+        const scope = String(a.scope);
+        assert(scope === "parent" || scope === "phase", "recall.scope 须为 self、parent 或 phase");
+        const redact = this.engine.redactors.get(phaseRootId(this.session)) || this.engine.redactors.get(this.session.id);
+        const value = await recallAcrossScope(this.engine.store, this.session, a, redact);
+        return { value };
+      }
       return {
         value: await this.context.tool(call.name, a),
       };
+    }
     if (call.name === "mcp") {
       this.mcp = await this.engine.mcpFor(this.session, this.config);
       const shownRef = a.op === "call" && a.definitionRef === undefined ? this.offeredMcpRefs.get(JSON.stringify([a.server, a.tool])) : undefined;

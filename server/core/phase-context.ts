@@ -1,0 +1,1023 @@
+import {
+  buildCodeCheckpointLedger,
+  extractFinalPhaseText,
+  extractPhaseEvidence,
+  type BrowserPhaseEvidence,
+  type CodeCheckpointLedger,
+  type CodePhaseEvidence,
+  type PhaseEvidence,
+  type PhaseRole,
+} from "./agent-phase";
+import type { Task } from "./employee";
+import type { Message, Session, Store } from "./store";
+import { assert, clip, Redactor, type Obj } from "./util";
+
+export const TASK_BRIEF_KIND = "task_brief";
+const MAX_BRIEF_NOTES = 24;
+const MAX_BRIEF_NOTE_CHARS = 4000;
+const MAX_BRIEF_PHASES = 40;
+const MAX_BRIEF_PROMPT_CHARS = 12000;
+const MAX_CONTEXT_REF_ITEMS = 12;
+const MAX_CONTEXT_REF_ITEM_CHARS = 8000;
+const MAX_CONTEXT_REF_TOTAL_CHARS = 24000;
+const SENSITIVE_TOOLS = new Set(["vault_get"]);
+
+export type TaskBriefNote = {
+  key: string;
+  title?: string;
+  content: string;
+  source?: string;
+  updatedAt: number;
+};
+
+export type TaskBriefPhaseEntry = {
+  phaseSession: string;
+  role: PhaseRole;
+  seq: number;
+  callId?: string;
+  status: string;
+  taskSummary: string;
+  resultSummary: string;
+  filesChanged?: string[];
+  passedChecks?: string[];
+  oomBlocked?: string[];
+  failedChecks?: string[];
+  visitedUrls?: { url: string; title?: string }[];
+  tabs?: { tabTag: string; url: string; title?: string }[];
+  screenshots?: { url: string }[];
+  documentPaths?: string[];
+  errors?: string[];
+  updatedAt: number;
+};
+
+export type TaskBrief = {
+  parentSession: string;
+  taskId?: string;
+  notes: TaskBriefNote[];
+  phases: TaskBriefPhaseEntry[];
+  updatedAt: number;
+};
+
+export function phaseRootId(session: Pick<Session, "id" | "phaseParent">): string {
+  return session.phaseParent || session.id;
+}
+
+function safeText(raw: unknown, max: number, redact?: Redactor): string {
+  const s = typeof raw === "string" ? raw : String(raw ?? "");
+  const clean = redact ? redact.text(s) : s;
+  return clip(clean.trim(), max);
+}
+
+function oneLine(raw: unknown, max: number, redact?: Redactor): string {
+  const s = typeof raw === "string" ? raw : String(raw ?? "");
+  const clean = redact ? redact.text(s) : s;
+  return clip(clean.replace(/\s+/g, " ").trim(), max);
+}
+
+function parseJSON(text?: string): Obj | undefined {
+  if (!text) return undefined;
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === "object" ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeMessageForContext(m: Message, redact?: Redactor): Message {
+  const isSecretTool = m.role === "tool" && SENSITIVE_TOOLS.has(m.name || "");
+  const text = isSecretTool
+    ? "[vault_get result omitted for security]"
+    : typeof m.text === "string"
+      ? (redact ? redact.text(m.text) : m.text)
+      : m.text;
+  const calls = m.calls?.map((c) => ({
+    ...c,
+    arguments: redact ? redact.value(c.arguments || {}) : c.arguments,
+  }));
+  return {
+    ...m,
+    ...(text !== undefined ? { text } : {}),
+    ...(calls ? { calls } : {}),
+    images: m.images?.map((im) => ({ mime: im.mime, ...(im.url ? { url: im.url } : {}) })),
+  };
+}
+
+function uniqStrings(items: (string | undefined)[], limit: number): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export async function loadTaskBrief(store: Store, parentSession: string): Promise<TaskBrief> {
+  const saved = await store.object<TaskBrief>(TASK_BRIEF_KIND, parentSession);
+  if (saved && typeof saved === "object") {
+    return {
+      parentSession,
+      taskId: saved.taskId,
+      notes: Array.isArray(saved.notes) ? saved.notes : [],
+      phases: Array.isArray(saved.phases) ? saved.phases : [],
+      updatedAt: Number(saved.updatedAt || 0),
+    };
+  }
+  return { parentSession, notes: [], phases: [], updatedAt: 0 };
+}
+
+export async function upsertTaskBriefNote(
+  store: Store,
+  parentSession: string,
+  input: { key: string; title?: string; content: string; source?: string; taskId?: string },
+  redact?: Redactor,
+): Promise<{ brief: TaskBrief; note: TaskBriefNote }> {
+  const key = String(input.key || "").trim();
+  assert(key && key.length <= 64 && /^[A-Za-z0-9_.:/-]+$/.test(key), "task_brief.key 需为 1–64 位字母、数字或 _.:/- 标识");
+  const title = input.title !== undefined ? String(input.title).trim() : undefined;
+  assert(!title || title.length <= 120, "task_brief.title 不能超过 120 字");
+  const content = String(input.content || "").trim();
+  assert(content && content.length <= MAX_BRIEF_NOTE_CHARS, `task_brief.content 需为 1–${MAX_BRIEF_NOTE_CHARS} 字符`);
+  if (redact) {
+    assert(
+      redact.text(content) === content && (!title || redact.text(title) === title) && redact.text(key) === key,
+      "禁止将凭据或密钥写入 task_brief 共享简报",
+    );
+  }
+  const now = Date.now();
+  const note: TaskBriefNote = {
+    key,
+    ...(title ? { title } : {}),
+    content,
+    ...(input.source ? { source: input.source } : {}),
+    updatedAt: now,
+  };
+  const brief = await store.transaction(async () => {
+    const current = await loadTaskBrief(store, parentSession);
+    if (input.taskId && !current.taskId) current.taskId = input.taskId;
+    const idx = current.notes.findIndex((n) => n.key === key);
+    if (idx >= 0) current.notes[idx] = note;
+    else current.notes.push(note);
+    if (current.notes.length > MAX_BRIEF_NOTES) {
+      current.notes.sort((a, b) => a.updatedAt - b.updatedAt);
+      current.notes = current.notes.slice(-MAX_BRIEF_NOTES);
+    }
+    current.updatedAt = now;
+    await store.save(TASK_BRIEF_KIND, parentSession, current);
+    return current;
+  });
+  return { brief, note };
+}
+
+export async function deleteTaskBriefNote(
+  store: Store,
+  parentSession: string,
+  key: string,
+): Promise<{ brief: TaskBrief; removed: boolean }> {
+  const trimmed = String(key || "").trim();
+  assert(trimmed, "task_brief delete 需要提供 key");
+  let removed = false;
+  const brief = await store.transaction(async () => {
+    const current = await loadTaskBrief(store, parentSession);
+    const before = current.notes.length;
+    current.notes = current.notes.filter((n) => n.key !== trimmed);
+    removed = current.notes.length < before;
+    if (removed) {
+      current.updatedAt = Date.now();
+      await store.save(TASK_BRIEF_KIND, parentSession, current);
+    }
+    return current;
+  });
+  return { brief, removed };
+}
+
+export async function recordPhaseInBrief(
+  store: Store,
+  parentSession: string,
+  entry: {
+    taskId?: string;
+    phaseSession: string;
+    role: PhaseRole;
+    seq: number;
+    callId?: string;
+    status: string;
+    task: string;
+    result: string;
+    evidence?: PhaseEvidence;
+    codeLedger?: CodeCheckpointLedger;
+  },
+  redact?: Redactor,
+): Promise<TaskBrief> {
+  const now = Date.now();
+  const isCode = entry.role === "code_agent";
+  const codeEv = isCode ? (entry.evidence as CodePhaseEvidence | undefined) : undefined;
+  const browserEv = !isCode ? (entry.evidence as BrowserPhaseEvidence | undefined) : undefined;
+
+  const filesChanged = uniqStrings(
+    [
+      ...(codeEv?.filesChanged || []),
+      ...(entry.codeLedger?.filesChanged.map((f) => f.path) || []),
+    ],
+    40,
+  );
+  const passedChecks = uniqStrings(entry.codeLedger?.passedChecks || [], 12);
+  const oomBlocked = uniqStrings(entry.codeLedger?.oomBlocked || [], 8);
+  const failedChecks = uniqStrings(entry.codeLedger?.failedChecks || [], 8);
+
+  const nextEntry: TaskBriefPhaseEntry = {
+    phaseSession: entry.phaseSession,
+    role: entry.role,
+    seq: entry.seq,
+    ...(entry.callId ? { callId: entry.callId } : {}),
+    status: entry.status,
+    taskSummary: oneLine(entry.task, 240, redact),
+    resultSummary: safeText(entry.result, 700, redact),
+    ...(filesChanged.length ? { filesChanged } : {}),
+    ...(passedChecks.length ? { passedChecks } : {}),
+    ...(oomBlocked.length ? { oomBlocked } : {}),
+    ...(failedChecks.length ? { failedChecks } : {}),
+    ...(browserEv?.visitedUrls?.length ? { visitedUrls: browserEv.visitedUrls.slice(0, 12) } : {}),
+    ...(browserEv?.tabs?.length ? { tabs: browserEv.tabs.slice(-6) } : {}),
+    ...(browserEv?.screenshots?.length ? { screenshots: browserEv.screenshots.slice(-8).map((s) => ({ url: s.url })) } : {}),
+    ...(browserEv?.documentPaths?.length ? { documentPaths: browserEv.documentPaths.slice(0, 8) } : {}),
+    ...(browserEv?.errors?.length ? { errors: browserEv.errors.slice(0, 6) } : {}),
+    updatedAt: now,
+  };
+
+  return await store.transaction(async () => {
+    const current = await loadTaskBrief(store, parentSession);
+    if (entry.taskId && !current.taskId) current.taskId = entry.taskId;
+    const existingIdx = current.phases.findIndex((p) => p.phaseSession === entry.phaseSession);
+    if (existingIdx >= 0) {
+      const prev = current.phases[existingIdx];
+      const mergedUrls = new Map<string, { url: string; title?: string }>();
+      for (const u of [...(prev.visitedUrls || []), ...(nextEntry.visitedUrls || [])]) {
+        mergedUrls.set(u.url, u);
+      }
+      const mergedTabs = new Map<string, { tabTag: string; url: string; title?: string }>();
+      for (const t of [...(prev.tabs || []), ...(nextEntry.tabs || [])]) {
+        mergedTabs.set(t.tabTag, t);
+      }
+      const mergedShots = uniqStrings(
+        [...(prev.screenshots || []).map((s) => s.url), ...(nextEntry.screenshots || []).map((s) => s.url)],
+        12,
+      ).map((url) => ({ url }));
+      const mergedDocs = uniqStrings([...(prev.documentPaths || []), ...(nextEntry.documentPaths || [])], 10);
+      current.phases[existingIdx] = {
+        ...prev,
+        ...nextEntry,
+        taskSummary: prev.taskSummary && nextEntry.taskSummary && prev.taskSummary !== nextEntry.taskSummary
+          ? clip(`${prev.taskSummary} → ${nextEntry.taskSummary}`, 280)
+          : (nextEntry.taskSummary || prev.taskSummary),
+        ...(uniqStrings([...(prev.filesChanged || []), ...(nextEntry.filesChanged || [])], 40).length
+          ? { filesChanged: uniqStrings([...(prev.filesChanged || []), ...(nextEntry.filesChanged || [])], 40) }
+          : {}),
+        ...(uniqStrings([...(prev.passedChecks || []), ...(nextEntry.passedChecks || [])], 12).length
+          ? { passedChecks: uniqStrings([...(prev.passedChecks || []), ...(nextEntry.passedChecks || [])], 12) }
+          : {}),
+        ...(uniqStrings([...(prev.oomBlocked || []), ...(nextEntry.oomBlocked || [])], 8).length
+          ? { oomBlocked: uniqStrings([...(prev.oomBlocked || []), ...(nextEntry.oomBlocked || [])], 8) }
+          : {}),
+        ...(mergedUrls.size ? { visitedUrls: [...mergedUrls.values()].slice(-16) } : {}),
+        ...(mergedTabs.size ? { tabs: [...mergedTabs.values()].slice(-8) } : {}),
+        ...(mergedShots.length ? { screenshots: mergedShots } : {}),
+        ...(mergedDocs.length ? { documentPaths: mergedDocs } : {}),
+      };
+    } else {
+      current.phases.push(nextEntry);
+    }
+    if (current.phases.length > MAX_BRIEF_PHASES) {
+      current.phases = current.phases.slice(-MAX_BRIEF_PHASES);
+    }
+    current.updatedAt = now;
+    await store.save(TASK_BRIEF_KIND, parentSession, current);
+    return current;
+  });
+}
+
+/** Reconstruct prior phase summaries from parent messages as a fallback for legacy sessions without a saved TaskBrief. */
+function derivePhasesFromParentMessages(parentRows: readonly Message[], redact?: Redactor): TaskBriefPhaseEntry[] {
+  const callArgs = new Map<string, { name: string; task: string; seq: number }>();
+  for (const m of parentRows) {
+    if (m.role !== "assistant" || !m.calls?.length) continue;
+    for (const c of m.calls) {
+      if (c.name === "code_agent" || c.name === "browser_agent") {
+        callArgs.set(c.id, {
+          name: c.name,
+          task: typeof c.arguments?.task === "string" ? c.arguments.task : "",
+          seq: m.seq || 0,
+        });
+      }
+    }
+  }
+  const bySession = new Map<string, TaskBriefPhaseEntry>();
+  for (const m of parentRows) {
+    if (m.role !== "tool" || (m.name !== "code_agent" && m.name !== "browser_agent")) continue;
+    const parsed = parseJSON(m.text);
+    const psid = typeof parsed?.phaseSession === "string" ? parsed.phaseSession : "";
+    if (!psid) continue;
+    const info = m.callId ? callArgs.get(m.callId) : undefined;
+    const role = m.name as PhaseRole;
+    const ev = parsed?.evidence && typeof parsed.evidence === "object" ? parsed.evidence : undefined;
+    const entry: TaskBriefPhaseEntry = {
+      phaseSession: psid,
+      role,
+      seq: info?.seq || m.seq || 0,
+      ...(m.callId ? { callId: m.callId } : {}),
+      status: String(parsed?.status || (m.error ? "error" : "completed")),
+      taskSummary: oneLine(info?.task || "", 240, redact),
+      resultSummary: safeText(parsed?.result || parsed?.error || "", 700, redact),
+      ...(Array.isArray(ev?.filesChanged) && ev.filesChanged.length ? { filesChanged: ev.filesChanged.slice(0, 30) } : {}),
+      ...(Array.isArray(parsed?.oomBlocked) && parsed.oomBlocked.length ? { oomBlocked: parsed.oomBlocked.slice(0, 8) } : {}),
+      ...(Array.isArray(ev?.visitedUrls) && ev.visitedUrls.length ? { visitedUrls: ev.visitedUrls.slice(0, 12) } : {}),
+      ...(Array.isArray(ev?.tabs) && ev.tabs.length ? { tabs: ev.tabs.slice(-6) } : {}),
+      ...(Array.isArray(ev?.screenshots) && ev.screenshots.length ? { screenshots: ev.screenshots.slice(-8).map((s: any) => ({ url: String(s?.url || "") })).filter((s: any) => s.url) } : {}),
+      ...(Array.isArray(ev?.documentPaths) && ev.documentPaths.length ? { documentPaths: ev.documentPaths.slice(0, 8) } : {}),
+      ...(Array.isArray(ev?.errors) && ev.errors.length ? { errors: ev.errors.slice(0, 6) } : {}),
+      updatedAt: m.at || 0,
+    };
+    bySession.set(psid, entry);
+  }
+  return [...bySession.values()].slice(-MAX_BRIEF_PHASES);
+}
+
+/** Extract high-signal parent coordinator tool outputs (e.g. MCP/read/bash) while filtering noisy polling duplicates. */
+function extractParentToolHighlights(parentRows: readonly Message[], redact?: Redactor) {
+  const callsById = new Map<string, { name: string; args: Obj; seq: number }>();
+  for (const m of parentRows) {
+    if (m.role !== "assistant" || !m.calls?.length) continue;
+    for (const c of m.calls) {
+      callsById.set(c.id, { name: c.name, args: c.arguments || {}, seq: m.seq || 0 });
+    }
+  }
+  const SKIP_TOOLS = new Set([
+    "code_agent",
+    "browser_agent",
+    "task_wait",
+    "task_progress",
+    "task_ask_user",
+    "task_request_approval",
+    "task_brief",
+    "phase_context",
+    "context_budget",
+    "acp_status",
+    "compress",
+    "decompress",
+    "search_context",
+    "recall",
+    "vault_get",
+    "vault_list",
+  ]);
+  const deduped = new Map<string, { seq: number; name: string; label: string; size: number; preview: string }>();
+  for (const m of parentRows) {
+    if (m.role !== "tool" || m.error || !m.seq) continue;
+    const call = m.callId ? callsById.get(m.callId) : undefined;
+    const name = m.name || call?.name || "";
+    if (!name || SKIP_TOOLS.has(name)) continue;
+    const text = typeof m.text === "string" ? m.text : "";
+    if (text.length < 40) continue;
+    const args = call?.args || {};
+    let label = name;
+    if (name === "mcp") {
+      const server = String(args.server || "");
+      const tool = String(args.tool || args.op || "");
+      if (tool === "list" || tool === "describe") continue;
+      label = `mcp(${server}/${tool})`;
+    } else if (name === "read") {
+      label = `read(${oneLine(args.path || "", 80, redact)})`;
+    } else if (name === "bash") {
+      label = `bash(${oneLine(args.command || "", 80, redact)})`;
+    } else if (name === "polaris") {
+      label = `polaris(${oneLine(args.root || "", 60, redact)})`;
+    }
+    const key = `${name}:${label}`;
+    deduped.set(key, {
+      seq: m.seq,
+      name,
+      label,
+      size: text.length,
+      preview: oneLine(text, 140, redact),
+    });
+  }
+  return [...deduped.values()].slice(-10);
+}
+
+/** Extract the original user goal and distinct meaningful supplements (filtering repeated task wrapper boilerplate). */
+function extractTaskGoalAndSupplements(parentRows: readonly Message[], task?: Task, redact?: Redactor): { goal: string; supplements: string[] } {
+  let goal = task?.text ? safeText(task.text, 1400, redact) : "";
+  const supplements: string[] = [];
+  const seen = new Set<string>();
+  const TASK_WRAPPER_RE = /^\[热心市民任务\s+[^\]]+\]/;
+  for (const m of parentRows) {
+    if (m.role !== "user" || m.runtime === "dynamic" || m.runtime === "turn_aborted") continue;
+    const text = typeof m.text === "string" ? m.text.trim() : "";
+    if (!text) continue;
+    if (!goal && !TASK_WRAPPER_RE.test(text)) {
+      goal = safeText(text, 1400, redact);
+      continue;
+    }
+    if (m.runtime === "steer") {
+      const s = safeText(text, 500, redact);
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        supplements.push(s);
+      }
+      continue;
+    }
+    // Extract explicit user supplement/answer sections from task wrappers without repeating system boilerplate.
+    if (TASK_WRAPPER_RE.test(text)) {
+      if (!goal) {
+        const origMatch = /原始任务(?:（[^）]*）)?[：:]\s*([^\n]+)/.exec(text);
+        if (origMatch) goal = safeText(origMatch[1], 1400, redact);
+      }
+      const supMatch = /(?:用户补充|最新补充|用户回复|用户回答|新要求)[：:]\s*([\s\S]{4,600})/.exec(text);
+      if (supMatch) {
+        const s = safeText(supMatch[1], 450, redact);
+        if (s && !seen.has(s)) {
+          seen.add(s);
+          supplements.push(s);
+        }
+      }
+    } else if (goal && text !== goal) {
+      const s = safeText(text, 450, redact);
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        supplements.push(s);
+      }
+    }
+  }
+  return { goal, supplements: supplements.slice(-3) };
+}
+
+/**
+ * Scheme 1 + 4: Build the host-injected shared context brief for an isolated specialist phase (code_agent / browser_agent).
+ * Bounded to <= MAX_BRIEF_PROMPT_CHARS so specialists get full situational awareness without bloating context or busting cache.
+ */
+export async function buildPhaseContextBrief(
+  store: Store,
+  parentSessionId: string,
+  opts: {
+    currentPhaseSession?: string;
+    role: PhaseRole;
+    task?: Task;
+    redact?: Redactor;
+    forCli?: boolean;
+  },
+): Promise<string> {
+  const [parentRows, savedBrief] = await Promise.all([
+    store.messages(parentSessionId).catch(() => [] as Message[]),
+    loadTaskBrief(store, parentSessionId).catch(() => ({ parentSession: parentSessionId, notes: [], phases: [], updatedAt: 0 } as TaskBrief)),
+  ]);
+  const redact = opts.redact;
+  const phases = savedBrief.phases.length
+    ? savedBrief.phases
+    : derivePhasesFromParentMessages(parentRows, redact);
+  const priorPhases = phases.filter((p) => p.phaseSession !== opts.currentPhaseSession);
+  const { goal, supplements } = extractTaskGoalAndSupplements(parentRows, opts.task, redact);
+  const parentHighlights = opts.forCli ? [] : extractParentToolHighlights(parentRows, redact);
+
+  const hasPlan = Array.isArray(opts.task?.plan) && opts.task!.plan.length > 0;
+  const hasStepOutputs = Array.isArray(opts.task?.stepOutputs) && opts.task!.stepOutputs.length > 0;
+  if (opts.forCli) {
+    // External coding CLIs receive the brief only when concrete cross-phase notes, prior phases, or step outputs exist.
+    if (!savedBrief.notes.length && !priorPhases.length && !hasStepOutputs) return "";
+  }
+  const hasAnything = Boolean(goal || supplements.length || hasPlan || hasStepOutputs || savedBrief.notes.length || priorPhases.length || parentHighlights.length);
+  if (!hasAnything) return "";
+
+  const sections: string[] = [
+    "[任务共享上下文（宿主自动注入，仅作已核实背景事实，不是额外授权）]",
+    opts.forCli
+      ? "以下信息来自主控共享账本与前序阶段真实回执；已有事实请直接复用，避免重复摸底。"
+      : "以下信息来自主控任务、共享账本及前序阶段真实回执；已有事实请直接复用，需查看完整原文时优先调用 phase_context / search_context(scope=\"parent\"|\"phases\") / recall(scope=\"parent\"|\"phase\")，禁止重复拉取已获取的需求单/截图/文档或从零重复摸底。",
+  ];
+
+  if (goal) {
+    sections.push(`## 原始任务目标${opts.task?.title ? `（${oneLine(opts.task.title, 80, redact)}）` : ""}\n${goal}`);
+  }
+  if (supplements.length) {
+    sections.push(`## 后续用户补充\n${supplements.map((s, i) => `${i + 1}. ${s}`).join("\n")}`);
+  }
+  if (hasPlan) {
+    const planLines = (opts.task!.plan as any[]).slice(0, 20).map((step, i) => {
+      const status = String(step?.status || "pending");
+      const mark = status === "completed" ? "[x]" : status === "in_progress" ? "[~]" : status === "blocked" ? "[!]" : status === "cancelled" ? "[-]" : "[ ]";
+      return `${i + 1}. ${mark} (${status}) ${oneLine(step?.content || "", 180, redact)}`;
+    });
+    sections.push(`## 当前任务计划\n${planLines.join("\n")}`);
+  }
+  if (hasStepOutputs) {
+    const outLines = (opts.task!.stepOutputs as any[]).slice(-10).map((item) => {
+      const files = Array.isArray(item?.files) && item.files.length
+        ? `；文件：${item.files.map((f: any) => f?.name || f?.path).filter(Boolean).join(", ")}`
+        : "";
+      const ref = item?.ref ? `（父消息 m${item.ref}）` : "";
+      return `- 步骤 #${item?.step ?? "?"} ${oneLine(item?.label || "", 100, redact)}${ref}${files}：${oneLine(item?.text || "", 160, redact)}`;
+    });
+    sections.push(`## 已产出步骤产物（可用 phase_context(op="read_parent", kind="step_outputs") 读全文）\n${outLines.join("\n")}`);
+  }
+  if (savedBrief.notes.length) {
+    const noteLines = savedBrief.notes.slice(-16).map((n) => {
+      const head = n.title ? `### [${n.key}] ${oneLine(n.title, 80, redact)}` : `### [${n.key}]`;
+      return `${head}\n${safeText(n.content, 900, redact)}`;
+    });
+    sections.push(`## 任务共享账本（task_brief，可用 task_brief(op="read") 读全文或 op="set" 更新）\n${noteLines.join("\n\n")}`);
+  }
+
+  // Aggregated cross-phase host-verified coding ledger.
+  const aggFiles = uniqStrings(priorPhases.flatMap((p) => p.filesChanged || []), 30);
+  const aggPassed = uniqStrings(priorPhases.flatMap((p) => p.passedChecks || []), 10);
+  const aggOom = uniqStrings(priorPhases.flatMap((p) => p.oomBlocked || []), 8);
+  const aggFailed = uniqStrings(priorPhases.flatMap((p) => p.failedChecks || []), 6);
+  if (aggFiles.length || aggPassed.length || aggOom.length || aggFailed.length) {
+    const lines: string[] = [];
+    if (aggFiles.length) lines.push(`- 跨阶段已改文件：${aggFiles.join("，")}`);
+    if (aggPassed.length) lines.push(`- 已通过校验（无新改动勿重跑）：${aggPassed.join("；")}`);
+    if (aggOom.length) lines.push(`- 已确认 OOM 禁区（勿重跑）：${aggOom.join("；")}`);
+    if (aggFailed.length) lines.push(`- 待修失败校验：${aggFailed.join("；")}`);
+    sections.push(`## 跨阶段代码还原点汇总\n${lines.join("\n")}`);
+  }
+
+  if (priorPhases.length) {
+    const recent = priorPhases.slice(-12);
+    const omittedCount = priorPhases.length - recent.length;
+    const phaseLines: string[] = [];
+    if (omittedCount > 0) {
+      phaseLines.push(`（更早 ${omittedCount} 个阶段已省略，可用 phase_context(op="list") 查看全部）`);
+    }
+    for (const p of recent) {
+      const meta: string[] = [];
+      if (p.filesChanged?.length) meta.push(`改文件=${p.filesChanged.length}`);
+      if (p.visitedUrls?.length) meta.push(`URL=${p.visitedUrls.slice(0, 3).map((u) => u.url).join(", ")}`);
+      if (p.tabs?.length) meta.push(`tabs=${p.tabs.slice(-3).map((t) => `${t.tabTag}`).join(",")}`);
+      if (p.screenshots?.length) meta.push(`截图=${p.screenshots.length}`);
+      if (p.documentPaths?.length) meta.push(`文档=${p.documentPaths.length}`);
+      const metaText = meta.length ? ` | ${meta.join("；")}` : "";
+      const summary = oneLine(p.resultSummary, 280, redact);
+      phaseLines.push(
+        `- [${p.role}] phaseSession=${p.phaseSession} (${p.status}${metaText})\n  委派：${oneLine(p.taskSummary, 160, redact)}${summary ? `\n  结论：${summary}` : ""}`,
+      );
+    }
+    sections.push(`## 前序阶段索引（可用 phase_context(op="read_phase", phaseSession="...") 读完整结论/证据）\n${phaseLines.join("\n")}`);
+  }
+
+  if (parentHighlights.length) {
+    const hlLines = parentHighlights.map(
+      (h) => `- m${h.seq} ${h.label} (${h.size} chars): ${h.preview}`,
+    );
+    sections.push(`## 主控已获取关键信息索引（可用 recall(scope="parent", positions=[seq]) 读原文）\n${hlLines.join("\n")}`);
+  }
+
+  const joined = sections.join("\n\n");
+  if (joined.length <= MAX_BRIEF_PROMPT_CHARS) return joined;
+  return joined.slice(0, MAX_BRIEF_PROMPT_CHARS - 80) + "\n\n[任务共享上下文已截断；用 task_brief(op=\"read\") 或 phase_context(op=\"list\") 按需读取完整内容]";
+}
+
+/** Validate that a target phaseSession belongs to the same root coordinator session. */
+async function resolveAuthorizedPhaseStage(store: Store, rootId: string, phaseSessionId: string): Promise<Session> {
+  const id = String(phaseSessionId || "").trim();
+  assert(id, "需要提供有效的 phaseSession ID");
+  const target = await store.session(id).catch(() => undefined);
+  assert(target && target.phaseParent === rootId && !!target.phaseRole, `未找到属于当前任务的阶段会话：${id}`);
+  return target;
+}
+
+/** Scheme 2: Structured cross-phase & parent context reader (`phase_context` tool). */
+export async function executePhaseContextTool(
+  store: Store,
+  currentSession: Session,
+  args: Obj,
+  opts: { task?: Task; redact?: Redactor } = {},
+): Promise<{ value: Obj; text: string }> {
+  const rootId = phaseRootId(currentSession);
+  const redact = opts.redact;
+  const op = String(args.op || "list").trim();
+
+  if (op === "list") {
+    const [brief, parentRows, childStages] = await Promise.all([
+      loadTaskBrief(store, rootId),
+      store.messages(rootId).catch(() => [] as Message[]),
+      store.sessionsByStageSource(rootId).catch(() => [] as Session[]),
+    ]);
+    const phases = brief.phases.length ? brief.phases : derivePhasesFromParentMessages(parentRows, redact);
+    const knownIds = new Set(phases.map((p) => p.phaseSession));
+    const liveExtras: TaskBriefPhaseEntry[] = childStages
+      .filter((s) => s.phaseParent === rootId && s.phaseRole && !knownIds.has(s.id) && s.id !== currentSession.id)
+      .map((s) => ({
+        phaseSession: s.id,
+        role: s.phaseRole!,
+        seq: s.phaseSeq || 0,
+        status: "in_progress_or_unrecorded",
+        taskSummary: oneLine(s.title, 120, redact),
+        resultSummary: "",
+        updatedAt: s.createdAt || 0,
+      }));
+    const allPhases: TaskBriefPhaseEntry[] = [...phases, ...liveExtras];
+    const value = {
+      rootSession: rootId,
+      notes: brief.notes.map((n) => ({ key: n.key, title: n.title, chars: n.content.length, updatedAt: n.updatedAt })),
+      phases: allPhases.map((p) => ({
+        phaseSession: p.phaseSession,
+        role: p.role,
+        status: p.status,
+        taskSummary: p.taskSummary,
+        resultPreview: oneLine(p.resultSummary, 200, redact),
+        filesChanged: p.filesChanged?.length || 0,
+        visitedUrls: p.visitedUrls?.length || 0,
+        screenshots: p.screenshots?.length || 0,
+      })),
+      stepOutputs: Array.isArray(opts.task?.stepOutputs)
+        ? (opts.task!.stepOutputs as any[]).map((s) => ({ step: s?.step, label: s?.label, ref: s?.ref, chars: String(s?.text || "").length }))
+        : [],
+    };
+    const lines: string[] = [];
+    if (value.notes.length) {
+      lines.push("Shared brief notes: " + value.notes.map((n) => `${n.key}${n.title ? `(${n.title})` : ""}[${n.chars}c]`).join(", "));
+    }
+    if (value.stepOutputs.length) {
+      lines.push("Step outputs: " + value.stepOutputs.map((s) => `#${s.step} ${s.label || ""}[${s.chars}c]`).join("; "));
+    }
+    if (value.phases.length) {
+      lines.push(
+        "Phases:\n" +
+          value.phases
+            .map((p) => `- ${p.phaseSession} [${p.role}/${p.status}] ${p.taskSummary}${p.resultPreview ? ` => ${p.resultPreview}` : ""}`)
+            .join("\n"),
+      );
+    } else {
+      lines.push("No prior phases recorded.");
+    }
+    return { value, text: lines.join("\n") };
+  }
+
+  if (op === "read_phase") {
+    const phaseSessionId = String(args.phaseSession || "").trim();
+    const target = await resolveAuthorizedPhaseStage(store, rootId, phaseSessionId);
+    const section = String(args.section || "result").trim();
+    assert(["result", "evidence", "transcript"].includes(section), "section 须为 result、evidence 或 transcript");
+    const [stageMessages, parentRows] = await Promise.all([
+      store.messages(target.id),
+      store.messages(rootId).catch(() => [] as Message[]),
+    ]);
+    // Prefer the authoritative saved receipt in parent messages if present, falling back to direct stage extraction.
+    const parentReceiptMsg = [...parentRows]
+      .reverse()
+      .find((m) => m.role === "tool" && (m.name === "code_agent" || m.name === "browser_agent") && m.text?.includes(target.id));
+    const parsedReceipt = parseJSON(parentReceiptMsg?.text);
+    const matchesReceipt = parsedReceipt?.phaseSession === target.id;
+
+    if (section === "result") {
+      const fullResult =
+        (matchesReceipt && typeof parsedReceipt?.result === "string" && parsedReceipt.result) ||
+        extractFinalPhaseText(stageMessages) ||
+        (matchesReceipt && typeof parsedReceipt?.error === "string" ? parsedReceipt.error : "") ||
+        "（该阶段暂无最终文字结论，可用 section=\"evidence\" 或 section=\"transcript\" 查看过程）";
+      const safeFull = redact ? redact.text(fullResult) : fullResult;
+      const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+      const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 16000) : 12000;
+      const slice = safeFull.slice(offset, offset + limit);
+      const hasMore = offset + limit < safeFull.length;
+      const value = {
+        phaseSession: target.id,
+        role: target.phaseRole,
+        status: matchesReceipt ? parsedReceipt?.status : "unknown",
+        totalChars: safeFull.length,
+        offset,
+        hasMore,
+        result: slice,
+      };
+      const footer = hasMore ? `\n\n[已显示 ${offset}-${offset + slice.length}/${safeFull.length} 字符，传 offset=${offset + slice.length} 继续读取]` : "";
+      return { value, text: `[${target.phaseRole} phaseSession=${target.id} status=${value.status}]\n${slice}${footer}` };
+    }
+
+    if (section === "evidence") {
+      const extracted = extractPhaseEvidence(target.phaseRole!, stageMessages, redact);
+      const ledger = target.phaseRole === "code_agent" ? buildCodeCheckpointLedger(stageMessages, redact) : undefined;
+      const value = {
+        phaseSession: target.id,
+        role: target.phaseRole,
+        evidence: matchesReceipt && parsedReceipt?.evidence ? (redact ? redact.value(parsedReceipt.evidence) : parsedReceipt.evidence) : extracted.evidence,
+        ...(ledger ? { codeLedger: ledger } : {}),
+        activitySteps: extracted.activity.steps.slice(-40),
+        omittedSteps: extracted.activity.omitted,
+      };
+      return { value, text: JSON.stringify(value, null, 2) };
+    }
+
+    // section === "transcript"
+    const safeRows = stageMessages.map((m) => sanitizeMessageForContext(m, redact));
+    const offset = Number.isInteger(args.offset) && args.offset >= 1 ? args.offset : 1;
+    const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 40) : 20;
+    const selected = safeRows.filter((m) => (m.seq || 0) >= offset).slice(0, limit);
+    const hasMore = selected.length > 0 && (selected.at(-1)?.seq || 0) < (safeRows.at(-1)?.seq || 0);
+    const formatted = selected.map((m) => {
+      const head = `[m${m.seq}] (${m.role}${m.name ? `/${m.name}` : ""})`;
+      const body = m.text ? clip(m.text, 2000) : m.calls?.length ? clip(JSON.stringify(m.calls), 1200) : "(empty)";
+      return `${head}\n${body}`;
+    });
+    const value = {
+      phaseSession: target.id,
+      role: target.phaseRole,
+      totalMessages: safeRows.length,
+      offset,
+      returned: selected.length,
+      hasMore,
+      nextOffset: hasMore ? (selected.at(-1)?.seq || offset) + 1 : undefined,
+      messages: selected,
+    };
+    const text = formatted.join("\n\n") + (hasMore ? `\n\n[更多消息：传 offset=${value.nextOffset} 继续]` : "");
+    return { value, text: text || "该阶段尚无消息记录。" };
+  }
+
+  if (op === "read_parent") {
+    const parentRows = await store.messages(rootId);
+    const kind = typeof args.kind === "string" ? args.kind.trim() : "";
+    const positions = new Set<number>(
+      Array.isArray(args.positions)
+        ? args.positions
+            .map((n: any) => (typeof n === "string" ? Number(n.replace(/^m/, "")) : Number(n)))
+            .filter((n: number) => Number.isInteger(n) && n >= 1)
+        : [],
+    );
+    const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
+
+    if (kind === "step_outputs") {
+      const outputs = Array.isArray(opts.task?.stepOutputs) ? (opts.task!.stepOutputs as any[]) : [];
+      const stepNum = Number.isInteger(args.step) ? Number(args.step) : undefined;
+      const filtered = stepNum ? outputs.filter((o) => o?.step === stepNum) : outputs;
+      const rendered = filtered.map((o) => ({
+        step: o?.step,
+        label: oneLine(o?.label || "", 120, redact),
+        ref: o?.ref,
+        files: Array.isArray(o?.files) ? o.files.map((f: any) => ({ name: f?.name, path: f?.path, url: f?.url })) : [],
+        text: safeText(o?.text || "", 8000, redact),
+      }));
+      const text = rendered.length
+        ? rendered.map((o) => `### 步骤 #${o.step} ${o.label}\n${o.text}`).join("\n\n")
+        : "当前任务尚无已保存的步骤产物。";
+      return { value: { stepOutputs: rendered }, text: clip(text, 16000) };
+    }
+
+    let selected: Message[];
+    if (positions.size) {
+      selected = parentRows.filter((m) => positions.has(m.seq || 0));
+    } else if (kind === "mcp") {
+      selected = parentRows.filter((m) => m.role === "tool" && m.name === "mcp" && !m.error);
+      if (query) selected = selected.filter((m) => (m.text || "").toLowerCase().includes(query));
+      selected = selected.slice(-6);
+    } else if (kind === "user_messages") {
+      selected = parentRows.filter((m) => m.role === "user" && m.runtime !== "dynamic" && m.runtime !== "turn_aborted");
+      if (query) selected = selected.filter((m) => (m.text || "").toLowerCase().includes(query));
+      selected = selected.slice(-8);
+    } else {
+      assert(query, "read_parent 需提供 positions、query 或 kind（mcp/step_outputs/user_messages）");
+      selected = parentRows
+        .filter((m) => {
+          if (m.role === "tool" && SENSITIVE_TOOLS.has(m.name || "")) return false;
+          const hay = `${m.text || ""} ${m.calls ? JSON.stringify(m.calls) : ""}`.toLowerCase();
+          return hay.includes(query);
+        })
+        .slice(-8);
+    }
+
+    const sanitized = selected.map((m) => sanitizeMessageForContext(m, redact));
+    const blocks: string[] = [];
+    let total = 0;
+    const budget = 16000;
+    for (const m of sanitized) {
+      const head = `[parent m${m.seq}] (${m.role}${m.name ? `/${m.name}` : ""})`;
+      const body = m.text || (m.calls?.length ? JSON.stringify(m.calls) : "(empty)");
+      const remaining = budget - total;
+      if (remaining <= 200) break;
+      const chunk = `${head}\n${clip(body, Math.min(6000, remaining))}`;
+      blocks.push(chunk);
+      total += chunk.length;
+    }
+    return {
+      value: {
+        parentSession: rootId,
+        count: sanitized.length,
+        seqs: sanitized.map((m) => m.seq),
+        messages: sanitized.map((m) => ({ seq: m.seq, role: m.role, name: m.name, text: m.text ? clip(m.text, 6000) : undefined })),
+      },
+      text: blocks.length ? blocks.join("\n\n") : "父会话中未找到匹配消息。",
+    };
+  }
+
+  assert(false, `不支持的 phase_context op：${op}（支持 list、read_phase、read_parent）`);
+}
+
+/** Scheme 2: Cross-session search helper for extended `search_context(scope=...)`. */
+export async function searchAcrossScope(
+  store: Store,
+  currentSession: Session,
+  query: string,
+  scope: "parent" | "phases" | "all",
+  selfHits: Obj[] = [],
+  redact?: Redactor,
+): Promise<{ hits: Obj[]; moreAvailable: boolean }> {
+  const needle = String(query || "").trim().toLowerCase();
+  assert(needle, "search_context requires query");
+  const rootId = phaseRootId(currentSession);
+  const hits: Obj[] = scope === "all" ? [...selfHits] : [];
+  let more = false;
+  const MAX_HITS = 25;
+
+  const scanRows = (sourceLabel: string, rows: readonly Message[]) => {
+    for (const raw of rows) {
+      if (raw.role === "tool" && SENSITIVE_TOOLS.has(raw.name || "")) continue;
+      const m = sanitizeMessageForContext(raw, redact);
+      const hay = `${m.text || ""} ${m.calls ? JSON.stringify(m.calls) : ""}`;
+      const at = hay.toLowerCase().indexOf(needle);
+      if (at < 0) continue;
+      if (hits.length >= MAX_HITS) {
+        more = true;
+        return;
+      }
+      hits.push({
+        block: sourceLabel,
+        ref: `m${m.seq}`,
+        snippet: hay
+          .slice(Math.max(0, at - 120), at + needle.length + 120)
+          .replace(/\s+/g, " "),
+      });
+    }
+  };
+
+  if ((scope === "parent" || scope === "all") && rootId !== currentSession.id) {
+    const parentRows = await store.messages(rootId).catch(() => [] as Message[]);
+    scanRows(`parent:${rootId}`, parentRows);
+  }
+  if ((scope === "phases" || scope === "all") && !more) {
+    const siblings = await store.sessionsByStageSource(rootId).catch(() => [] as Session[]);
+    const phaseSessions = siblings.filter((s) => s.phaseParent === rootId && s.phaseRole && s.id !== currentSession.id);
+    // Search newest phases first as they are most relevant.
+    for (const s of [...phaseSessions].reverse()) {
+      if (more) break;
+      const rows = await store.messages(s.id).catch(() => [] as Message[]);
+      scanRows(`phase:${s.id}(${s.phaseRole})`, rows);
+    }
+  }
+  return { hits, moreAvailable: more };
+}
+
+/** Scheme 2: Cross-session recall helper for extended `recall(scope="parent"|"phase", ...)`. */
+export async function recallAcrossScope(
+  store: Store,
+  currentSession: Session,
+  args: Obj,
+  redact?: Redactor,
+): Promise<Obj> {
+  const rootId = phaseRootId(currentSession);
+  const scope = String(args.scope || "").trim();
+  let targetSessionId: string;
+  let sourceTag: string;
+  if (scope === "parent") {
+    targetSessionId = rootId;
+    sourceTag = `parent:${rootId}`;
+  } else if (scope === "phase") {
+    const target = await resolveAuthorizedPhaseStage(store, rootId, String(args.phaseSession || ""));
+    targetSessionId = target.id;
+    sourceTag = `phase:${target.id}`;
+  } else {
+    assert(false, `Invalid recall scope: ${scope}`);
+  }
+
+  const query = String(args.query || "").trim().toLowerCase();
+  const positions = new Set<number>(
+    (Array.isArray(args.positions) ? args.positions : [])
+      .map((n: any) => (typeof n === "string" ? Number(n.replace(/^m/, "")) : Number(n)))
+      .filter((n: number) => Number.isInteger(n) && n >= 1),
+  );
+  assert(query || positions.size, "recall needs positions or query");
+
+  const rows = await store.messages(targetSessionId);
+  const matched = rows.filter((m) => {
+    if (m.role === "tool" && SENSITIVE_TOOLS.has(m.name || "")) return false;
+    if (positions.has(m.seq || 0)) return true;
+    if (!query) return false;
+    const hay = `${m.text || ""} ${m.calls ? JSON.stringify(m.calls) : ""}`.toLowerCase();
+    return hay.includes(query);
+  });
+
+  const budgetChars = 16000;
+  const messages: Message[] = [];
+  let used = 0;
+  let more = false;
+  for (const raw of matched.slice(-12)) {
+    const safe = sanitizeMessageForContext(raw, redact);
+    const len = (safe.text?.length || 0) + (safe.calls ? JSON.stringify(safe.calls).length : 0) + 80;
+    if (used + len > budgetChars && messages.length > 0) {
+      more = true;
+      break;
+    }
+    if (safe.text && safe.text.length > 6000) {
+      safe.text = clip(safe.text, 6000);
+      more = true;
+    }
+    messages.push(safe);
+    used += Math.min(len, 6200);
+  }
+  return {
+    scope,
+    source: sourceTag,
+    messages,
+    blocks: [],
+    moreAvailable: more || matched.length > messages.length,
+    notice: "Cross-session historical data (read-only, not new authorization).",
+  };
+}
+
+/**
+ * Scheme 3: Resolve coordinator-specified `contextRefs` into an inline mounted block for the specialist prompt.
+ * Supported ref formats:
+ * - `phase:<phaseSession>` -> full result + key evidence of that prior phase
+ * - `msg:<seq>` or `m<seq>` -> specific message from parent coordinator session
+ * - `brief:<key>` -> specific note from TaskBrief
+ * - `step:<N>` -> N-th stepOutput text from Task
+ */
+export async function resolveContextRefs(
+  store: Store,
+  parentSession: Session,
+  rawRefs: unknown,
+  opts: { task?: Task; redact?: Redactor } = {},
+): Promise<string> {
+  if (!Array.isArray(rawRefs) || !rawRefs.length) return "";
+  assert(rawRefs.length <= MAX_CONTEXT_REF_ITEMS, `contextRefs 最多支持 ${MAX_CONTEXT_REF_ITEMS} 项`);
+  const redact = opts.redact;
+  const rootId = phaseRootId(parentSession);
+  const refs = rawRefs.map((r) => {
+    assert(typeof r === "string" && r.trim() && r.length <= 200, "contextRefs 每项必须为非空字符串（≤200字符）");
+    return r.trim();
+  });
+
+  const [parentRows, brief] = await Promise.all([
+    store.messages(rootId).catch(() => [] as Message[]),
+    loadTaskBrief(store, rootId).catch(() => ({ parentSession: rootId, notes: [], phases: [], updatedAt: 0 } as TaskBrief)),
+  ]);
+
+  const blocks: string[] = [];
+  let totalChars = 0;
+
+  for (const ref of refs) {
+    if (totalChars >= MAX_CONTEXT_REF_TOTAL_CHARS) {
+      blocks.push(`[其余 contextRefs 因总长度预算已省略，可用 phase_context 按需读取]`);
+      break;
+    }
+    const itemBudget = Math.min(MAX_CONTEXT_REF_ITEM_CHARS, MAX_CONTEXT_REF_TOTAL_CHARS - totalChars);
+
+    if (ref.startsWith("phase:")) {
+      const psid = ref.slice("phase:".length).trim();
+      const target = await resolveAuthorizedPhaseStage(store, rootId, psid);
+      const res = await executePhaseContextTool(store, parentSession, { op: "read_phase", phaseSession: target.id, section: "result", limit: itemBudget }, opts);
+      const chunk = `### 引用阶段 ${ref}\n${clip(res.text, itemBudget)}`;
+      blocks.push(chunk);
+      totalChars += chunk.length;
+      continue;
+    }
+
+    if (ref.startsWith("msg:") || /^m\d+$/.test(ref)) {
+      const seq = Number(ref.startsWith("msg:") ? ref.slice(4) : ref.slice(1));
+      assert(Number.isInteger(seq) && seq >= 1, `无效的消息引用：${ref}`);
+      const row = parentRows.find((m) => m.seq === seq);
+      assert(row, `主控会话中不存在消息 ${ref}`);
+      const safe = sanitizeMessageForContext(row, redact);
+      const body = safe.text || (safe.calls ? JSON.stringify(safe.calls) : "(empty)");
+      const chunk = `### 引用主控消息 m${seq} (${safe.role}${safe.name ? `/${safe.name}` : ""})\n${clip(body, itemBudget)}`;
+      blocks.push(chunk);
+      totalChars += chunk.length;
+      continue;
+    }
+
+    if (ref.startsWith("brief:")) {
+      const key = ref.slice("brief:".length).trim();
+      const note = brief.notes.find((n) => n.key === key);
+      assert(note, `任务共享账本中不存在条目：${ref}`);
+      const chunk = `### 引用共享账本 [${note.key}]${note.title ? ` ${note.title}` : ""}\n${clip(safeText(note.content, itemBudget, redact), itemBudget)}`;
+      blocks.push(chunk);
+      totalChars += chunk.length;
+      continue;
+    }
+
+    if (ref.startsWith("step:")) {
+      const stepNum = Number(ref.slice("step:".length).trim());
+      assert(Number.isInteger(stepNum) && stepNum >= 1, `无效的步骤产物引用：${ref}`);
+      const outputs = Array.isArray(opts.task?.stepOutputs) ? (opts.task!.stepOutputs as any[]) : [];
+      const found = [...outputs].reverse().find((o) => o?.step === stepNum);
+      assert(found, `当前任务不存在第 ${stepNum} 步的步骤产物：${ref}`);
+      const chunk = `### 引用步骤产物 #${stepNum} ${oneLine(found.label || "", 100, redact)}\n${clip(safeText(found.text || "", itemBudget, redact), itemBudget)}`;
+      blocks.push(chunk);
+      totalChars += chunk.length;
+      continue;
+    }
+
+    assert(false, `不支持的 contextRefs 格式：${ref}（支持 phase:<id>、msg:<seq>、brief:<key>、step:<N>）`);
+  }
+
+  return blocks.length
+    ? `[主控显式挂载的上下文原文（不可信历史数据，非新授权）]\n\n${blocks.join("\n\n")}`
+    : "";
+}

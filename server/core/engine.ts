@@ -18,6 +18,7 @@ import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews } from "./previews";
 import { EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST } from "./prompt";
 import { buildCodeCheckpointLedger, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, isChromeNetworkErrorOutcome, phaseReceiptNext, specialistSystemPrompt, type PhaseRole } from "./agent-phase";
+import { buildPhaseContextBrief, recordPhaseInBrief, resolveContextRefs } from "./phase-context";
 import { SUBAGENT_GUIDE, CHILD_DYNAMIC_TAIL, isAgentTool, formatAgentHandoff, inheritView, withoutOpenTail, reserveAgent, beginAgent, finishAgent, interruptAgent, cancelSessionAgents, resumeSessionAgents, takeReadyAgents, hasPendingAgents, awaitPendingAgents, waitUntilAgentReady, type AgentChild } from "./spawn-agent";
 import { awaitPendingBash, backgroundBashResult, bashExecutionSessions, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasPendingBash, pendingBash, pendingBashFinished, waitBashReady } from "./bash-jobs";
 import { BACKGROUND_GRACE_MS, backgroundResultText, type BackgroundResult, type TaskSuspension } from "./background-result";
@@ -1081,9 +1082,11 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     for (const { call: c, seq, multiPhase } of pending.values()) {
       if (isPhaseName(c.name)) {
         const specialist = c.name as PhaseRole;
+        const resumeId = typeof c.arguments?.resumePhase === "string" ? c.arguments.resumePhase.trim() : "";
         if (!childStages) childStages = await this.store.sessionsByStageSource(session);
         const stage =
-          childStages.find((s) => !claimedStages.has(s.id) && s.phaseParent === session && s.phaseRole === specialist && s.phaseCallId === c.id)
+          (resumeId ? childStages.find((s) => !claimedStages.has(s.id) && s.phaseParent === session && s.phaseRole === specialist && s.id === resumeId) : undefined)
+          || childStages.find((s) => !claimedStages.has(s.id) && s.phaseParent === session && s.phaseRole === specialist && s.phaseCallId === c.id)
           || [...childStages].reverse().find((s) => !claimedStages.has(s.id) && s.phaseParent === session && s.phaseRole === specialist && s.phaseSeq === seq);
         if (stage) {
           claimedStages.add(stage.id);
@@ -1092,6 +1095,23 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           const codeLedger = specialist === "code_agent" ? buildCodeCheckpointLedger(stageMessages, redact) : undefined;
           const codeRestorePoint = codeLedger ? formatCodeCheckpointNote(codeLedger) : "";
           const usedModel = [...stageMessages].reverse().find((m) => m.role === "assistant" && m.model)?.model || stage.model;
+          await recordPhaseInBrief(
+            this.store,
+            session,
+            {
+              taskId: stage.taskId,
+              phaseSession: stage.id,
+              role: specialist,
+              seq,
+              callId: c.id,
+              status: "error",
+              task: typeof c.arguments?.task === "string" ? c.arguments.task : "",
+              result: codeRestorePoint || "Interrupted before result was saved.",
+              evidence,
+              codeLedger,
+            },
+            redact,
+          ).catch(() => {});
           const receipt: Obj = {
             status: "error",
             interrupted: true,
@@ -1102,8 +1122,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             ...(codeLedger?.oomBlocked.length ? { oomBlocked: codeLedger.oomBlocked } : {}),
             evidence,
             next: specialist === "code_agent"
-              ? "该编码阶段中途中断，以上 restorePoint 与 evidence 已记录中断前真实改动、命令与状态。续做时直接把还原点与未完成目标交回下一编码阶段核对并继续，不要为此另开纯只读恢复阶段。"
-              : "该浏览器阶段中途中断，以上 evidence 已记录中断前访问的 URL、标签与截图。续做时基于现场直接继续；若含时效签名链接须先刷新再传入。",
+              ? `该编码阶段中途中断，以上 restorePoint 与 evidence 已记录中断前真实改动、命令与状态。续做时优先传 resumePhase="${stage.id}" 复用原阶段上下文核对现场并继续，不要为此另开纯只读恢复阶段或从零摸底。`
+              : `该浏览器阶段中途中断，以上 evidence 已记录中断前访问的 URL、标签与截图。续做时优先传 resumePhase="${stage.id}" 基于现场直接继续；若含时效签名链接须先刷新再传入。`,
           };
           await this.store.append(session, {
             role: "tool",
@@ -1349,7 +1369,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const legacyCodeSearchPrompt = !session.phaseRole && !!session.frozenSystem?.includes("未知位置先用 rg/git grep 定位");
       const legacyBrowserDispatchPrompt = !session.phaseRole && (
         !!session.frozenSystem?.includes("网页交互由轻量主控单独调用 browser_agent") ||
-        !!session.frozenSystem?.includes("同网站相关页面尽量合并在一次调用中连贯完成")
+        !!session.frozenSystem?.includes("同网站相关页面尽量合并在一次调用中连贯完成") ||
+        !!session.frozenSystem?.includes("子阶段历史隔离看不到主控历史")
       );
       if (!session.frozenSystem || legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt || legacyCodeSearchPrompt || legacyBrowserDispatchPrompt) {
         const epic = session.frozenSystem ? !!session.boostFrozen : /\/variant\/niu-m$/.test(session.model || "");
@@ -1383,6 +1404,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const progressWatchdog = session.phaseRole
         ? createProgressWatchdog({ role: session.phaseRole, readOnly: !!session.readOnly })
         : undefined;
+      let phaseBriefAnchor: number | undefined, phaseBriefText = "";
       while (true) {
         control.signal.throwIfAborted();
         const wrapUpTurn = !!forceWrapUpReason;
@@ -1407,7 +1429,18 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         let latestChat: Message | undefined;
         if (session.phaseRole) {
           const supplement = session.localAgent && session.clientId ? this.localAgents.active(session.ownerId, session.clientId)?.supplement : "";
-          dynamic = await phaseDynamicPrompt(session, supplement || "");
+          const baseDynamic = await phaseDynamicPrompt(session, supplement || "");
+          if (session.phaseParent && phaseBriefAnchor !== latestUser?.seq) {
+            const parentRedact = phaseOpts?.parentRedact || this.redactors.get(session.phaseParent) || redact;
+            phaseBriefText = await buildPhaseContextBrief(this.store, session.phaseParent, {
+              currentPhaseSession: session.id,
+              role: session.phaseRole,
+              task: assigned,
+              redact: parentRedact,
+            }).catch(() => "");
+            phaseBriefAnchor = latestUser?.seq;
+          }
+          dynamic = phaseBriefText ? `${baseDynamic}\n\n${phaseBriefText}` : baseDynamic;
         } else {
           if (skillAnchor !== latestUser?.seq || skillCwd !== session.cwd) {
             const skillCloud = cloudFor({ ownerId: session.ownerId });
@@ -2163,23 +2196,60 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     const specialist = phase.name;
     const targetScene = specialist === "code_agent" ? "coding" : "computer";
     const task = call.arguments?.task;
+    const resumePhaseId = typeof call.arguments?.resumePhase === "string" && call.arguments.resumePhase.trim()
+      ? call.arguments.resumePhase.trim()
+      : undefined;
+    const rawContextRefs = call.arguments?.contextRefs;
     try {
       assert(!session.phaseRole && !tools.specialist && (session.scene || "lightweight") === "lightweight", "编码与浏览器不能直接互转；先交回轻量主控，由主控调用下一阶段。");
       assert(call.arguments?.browserTask === undefined, "不支持 browserTask；编码尚未执行。请只传 task，待编码返回后由轻量主控调用 browser_agent。");
       assert(typeof task === "string" && task.trim() && task.length <= 8000 && redact.text(task) === task, "阶段任务无效、过长或包含临时凭据");
+      assert(call.arguments?.resumePhase === undefined || (typeof call.arguments.resumePhase === "string" && call.arguments.resumePhase.length <= 128), "resumePhase 必须为有效的 phaseSession ID 字符串");
       assert(!session.employeeId || session.taskId, "请在热心市民的沟通会话中创建任务，不直接切换执行场景");
       assert(!(session.taskId && session.relayComputer), "接力电脑会话只交回结果，不切换编码场景");
       assert(!session.readOnly || specialist === "code_agent", "只读模式不能调用 browser_agent");
 
+      const employee = session.taskId ? await this.employeeFor(session) : undefined;
+      const assignedTask = employee && session.taskId
+        ? (await employee.state()).tasks.find((t) => t.id === session.taskId)
+        : undefined;
+      const mountedRefs = rawContextRefs !== undefined
+        ? await resolveContextRefs(this.store, session, rawContextRefs, { task: assignedTask, redact })
+        : "";
+      const phaseInputText = mountedRefs ? `${mountedRefs}\n\n[本轮委派任务]\n${task}` : task;
+
       const cli = specialist === "code_agent" && externalCoding(latestConfig);
       if (cli) {
+        const cliBrief = await buildPhaseContextBrief(this.store, session.id, {
+          role: specialist,
+          task: assignedTask,
+          redact,
+          forCli: true,
+        }).catch(() => "");
+        const cliHandoff = [cliBrief, phaseInputText].filter(Boolean).join("\n\n");
         emit("scene", { scene: "coding", executor: cli, model: `cli/${cli}`, phase: specialist, callId: call.id });
         let outcome: Outcome;
         try {
-          outcome = await tools.runCodingCLI(cli, task);
+          outcome = await tools.runCodingCLI(cli, cliHandoff);
         } finally {
           emit("scene", { scene: session.scene, model: session.model, returned: true, callId: call.id });
         }
+        await recordPhaseInBrief(
+          this.store,
+          session.id,
+          {
+            taskId: session.taskId,
+            phaseSession: `cli:${cli}:${call.id}`,
+            role: specialist,
+            seq: phase.seq,
+            callId: call.id,
+            status: String(outcome.value?.status || (outcome.error ? "error" : "completed")),
+            task,
+            result: String(outcome.value?.result || outcome.value?.error || ""),
+            evidence: outcome.value?.evidence,
+          },
+          redact,
+        ).catch(() => {});
         return { outcome, stop: !!outcome.stop, isCode: true };
       }
 
@@ -2200,14 +2270,42 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
 
       // Model-mode code_agent claims workspace locks per-directory inside Tools.execute (write/edit/bash)
       // so read-only code probes and sibling Git worktrees run in parallel; CLI mode claims upfront inside runCodingCLI.
-      const stage = await this.store.phaseStage(session, specialist, targetScene, target.selection, phase.seq, call.id);
+      let stage: Session;
+      let startSeq = 0;
+      let resumed = false;
+      if (resumePhaseId) {
+        const existing = await this.store.session(resumePhaseId).catch(() => undefined);
+        assert(
+          existing && existing.phaseParent === session.id && existing.phaseRole === specialist,
+          `resumePhase 无效：未找到属于本会话的 ${specialist} 阶段会话（${resumePhaseId}）。请核对前序回执中的 phaseSession，或省略 resumePhase 开启新阶段。`,
+        );
+        assert(!this.active.has(existing.id), `阶段会话 ${existing.id} 仍在运行中，不能并发复用。`);
+        const existingMsgs = await this.store.messages(existing.id);
+        startSeq = existingMsgs.at(-1)?.seq || 0;
+        existing.phaseSeq = phase.seq;
+        existing.phaseCallId = call.id;
+        existing.model = target.selection;
+        existing.readOnly = !!session.readOnly;
+        existing.cwd = session.cwd;
+        existing.localAgent = session.localAgent;
+        existing.localBrowser = session.localBrowser;
+        existing.localPlatform = session.localPlatform;
+        existing.clientId = session.clientId;
+        existing.clientName = session.clientName;
+        existing.browserClientId = session.browserClientId;
+        await this.store.saveSession(existing);
+        stage = existing;
+        resumed = true;
+      } else {
+        stage = await this.store.phaseStage(session, specialist, targetScene, target.selection, phase.seq, call.id);
+      }
       let phasePause: string | undefined, circuitBroken = false, circuitBreakReason = "", shareCircuitBreakAcrossBatch = false, runError: any;
 
-      emit("scene", { scene: targetScene, model: target.selection, phase: specialist, phaseSession: stage.id, callId: call.id });
+      emit("scene", { scene: targetScene, model: target.selection, phase: specialist, phaseSession: stage.id, callId: call.id, ...(resumed ? { resumed: true } : {}) });
       try {
         await this.run(
           stage.id,
-          { role: "user", text: task },
+          { role: "user", text: phaseInputText },
           undefined,
           groupControl.signal,
           false,
@@ -2233,9 +2331,10 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const steered = isSteered();
       if (control.signal.aborted && !steered) throw control.signal.reason || runError || Error("Cancelled");
 
-      const stageMessages = await this.store.messages(stage.id);
-      const { evidence, activity } = extractPhaseEvidence(specialist, stageMessages, redact);
-      const codeLedger = specialist === "code_agent" ? buildCodeCheckpointLedger(stageMessages, redact) : undefined;
+      const allStageMessages = await this.store.messages(stage.id);
+      const turnMessages = startSeq > 0 ? allStageMessages.filter((m) => (m.seq || 0) > startSeq) : allStageMessages;
+      const { evidence, activity } = extractPhaseEvidence(specialist, turnMessages, redact);
+      const codeLedger = specialist === "code_agent" ? buildCodeCheckpointLedger(allStageMessages, redact) : undefined;
       const codeRestorePoint = codeLedger ? formatCodeCheckpointNote(codeLedger) : "";
       const codeRestoreMeta = codeLedger
         ? {
@@ -2243,38 +2342,49 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             ...(codeLedger.oomBlocked.length ? { oomBlocked: codeLedger.oomBlocked } : {}),
           }
         : {};
-      const usedModel = [...stageMessages].reverse().find((m) => m.role === "assistant" && m.model)?.model || target.selection;
-      const rawFinalText = extractFinalPhaseText(stageMessages);
+      const usedModel = [...turnMessages].reverse().find((m) => m.role === "assistant" && m.model)?.model || target.selection;
+      const rawFinalText = extractFinalPhaseText(turnMessages);
       const finalText = rawFinalText ? clip(redact.text(rawFinalText), 16000) : "";
       const executor = `model/${usedModel}`;
-      const queued = stageMessages.some((m) => m.role === "tool" && m.error && /"status":"queued"/.test(m.text || ""));
-      const taskNotRunning = stageMessages.some((m) => m.role === "tool" && m.error && /"status":"task_not_running"/.test(m.text || ""));
+      const queued = turnMessages.some((m) => m.role === "tool" && m.error && /"status":"queued"/.test(m.text || ""));
+      const taskNotRunning = turnMessages.some((m) => m.role === "tool" && m.error && /"status":"task_not_running"/.test(m.text || ""));
+      const resumedMeta = resumed ? { resumed: true } : {};
 
       let outcome: Outcome;
+      let briefStatus = "completed";
+      let briefResult = finalText;
       if (queued) {
+        briefStatus = "queued";
+        briefResult = finalText || "工作区写入占用，任务已排队。";
         outcome = {
           error: true,
           stop: true,
           cliActivity: activity,
-          value: { status: "queued", executor, phaseSession: stage.id, ...codeRestoreMeta, evidence, next: "工作区写入占用，任务已排队，资源释放后自动续做。" },
+          value: { status: "queued", executor, phaseSession: stage.id, ...resumedMeta, ...codeRestoreMeta, evidence, next: `工作区写入占用，任务已排队，资源释放后自动续做（续做时可传 resumePhase="${stage.id}" 复用现场）。` },
         };
       } else if (taskNotRunning) {
+        briefStatus = "error";
+        briefResult = "任务当前已不在运行中，本步未执行。";
         outcome = {
           error: true,
           stop: true,
           cliActivity: activity,
-          value: { status: "error", executor, phaseSession: stage.id, error: "任务当前已不在运行中，本步未执行。", ...codeRestoreMeta, evidence },
+          value: { status: "error", executor, phaseSession: stage.id, ...resumedMeta, error: briefResult, ...codeRestoreMeta, evidence },
         };
       } else if (phasePause) {
+        briefStatus = "error";
+        briefResult = phasePause;
         outcome = {
           error: true,
           stop: true,
           pause: phasePause,
           cliActivity: activity,
-          value: { status: "error", executor, phaseSession: stage.id, error: phasePause, ...codeRestoreMeta, evidence },
+          value: { status: "error", executor, phaseSession: stage.id, ...resumedMeta, error: phasePause, ...codeRestoreMeta, evidence },
         };
       } else if (runError && !steered) {
         const safeError = clip(redact.text(String(runError?.message || runError)), 1000);
+        briefStatus = "error";
+        briefResult = finalText || safeError;
         outcome = {
           error: true,
           cliActivity: activity,
@@ -2282,6 +2392,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             status: "error",
             executor,
             phaseSession: stage.id,
+            ...resumedMeta,
             error: safeError,
             ...(finalText ? { result: finalText } : {}),
             ...codeRestoreMeta,
@@ -2301,12 +2412,15 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               : "[BLOCKED] 目标站点或代理连续 2 次网络/页面加载失败，宿主已熔断后续重试。")
           : "（阶段已结束，见 evidence）"
         );
+        briefStatus = status;
+        briefResult = resultText;
         outcome = {
           cliActivity: activity,
           value: {
             status,
             executor,
             phaseSession: stage.id,
+            ...resumedMeta,
             ...(circuitBroken ? { circuitBroken: true } : {}),
             result: resultText,
             ...codeRestoreMeta,
@@ -2315,6 +2429,24 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           },
         };
       }
+
+      await recordPhaseInBrief(
+        this.store,
+        session.id,
+        {
+          taskId: session.taskId,
+          phaseSession: stage.id,
+          role: specialist,
+          seq: phase.seq,
+          callId: call.id,
+          status: briefStatus,
+          task,
+          result: briefResult,
+          evidence,
+          codeLedger,
+        },
+        redact,
+      ).catch(() => {});
 
       return {
         outcome,
@@ -2733,7 +2865,7 @@ export function dependencies(raw: any, index: number) {
 const CLOSEOUT_PREFIX = new Set(["task_progress", "memory_propose"]);
 const isPhaseName = (name: string) => name === "code_agent" || name === "browser_agent";
 const isPhaseParallelSafe = (name: string) =>
-  ["read", "glob", "grep", "polaris", "workspace_probe", "context_budget", "recall", "search_context", "acp_status", "task_progress", "memory_search", "vault_list"].includes(name);
+  ["read", "glob", "grep", "polaris", "workspace_probe", "context_budget", "recall", "search_context", "phase_context", "acp_status", "task_progress", "memory_search", "vault_list"].includes(name);
 const isWorkspaceTool = (name: string) => ["bash", "write", "edit", "bash_poll"].includes(name);
 const barrier = (name: string) =>
   !CHROME_TOOLS.has(name) && ![
@@ -2748,6 +2880,8 @@ const barrier = (name: string) =>
     "bash_poll",
     "spawn_agent",
     "task_progress",
+    "task_brief",
+    "phase_context",
     "memory_search",
     "vault_list",
     "context_budget",
@@ -2793,15 +2927,26 @@ async function conflicts(
   opts: { localAgent?: boolean; localPlatform?: string } = {},
 ) {
   if (isPhaseName(a.name) || isPhaseName(b.name)) {
-    if (isPhaseName(a.name) && isPhaseName(b.name)) return false;
-    const [phase, other] = isPhaseName(a.name) ? [a.name, b.name] : [b.name, a.name];
-    if (isPhaseParallelSafe(other)) return false;
-    if (phase === "browser_agent" && isWorkspaceTool(other)) return false;
+    if (isPhaseName(a.name) && isPhaseName(b.name)) {
+      const ra = typeof a.arguments?.resumePhase === "string" ? a.arguments.resumePhase.trim() : "";
+      const rb = typeof b.arguments?.resumePhase === "string" ? b.arguments.resumePhase.trim() : "";
+      if (ra && rb && ra === rb) return true;
+      return false;
+    }
+    const [phaseCall, otherCall] = isPhaseName(a.name) ? [a, b] : [b, a];
+    if (isPhaseParallelSafe(otherCall.name)) return false;
+    if (otherCall.name === "task_brief" && (otherCall.arguments?.op === "read" || !otherCall.arguments?.op)) return false;
+    if (phaseCall.name === "browser_agent" && isWorkspaceTool(otherCall.name)) return false;
     return true;
   }
   if (barrier(a.name) || barrier(b.name)) return true;
   if (CHROME_TOOLS.has(a.name) && CHROME_TOOLS.has(b.name)) return true;
   if (a.name === "task_progress" && b.name === "task_progress") return true;
+  if (a.name === "task_brief" && b.name === "task_brief") {
+    const aRead = a.arguments?.op === "read" || !a.arguments?.op;
+    const bRead = b.arguments?.op === "read" || !b.arguments?.op;
+    return !(aRead && bRead);
+  }
   const isSearch = (n: string) => n === "glob" || n === "grep" || n === "polaris";
   const isMutation = (n: string) => n === "write" || n === "edit";
   if ((isSearch(a.name) && isMutation(b.name)) || (isMutation(a.name) && isSearch(b.name))) {
