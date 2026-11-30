@@ -253,9 +253,9 @@ const matchPartialDeliveryOption = (assist: TaskAssist | undefined, answerText: 
   const trimmed = answerText.trim();
   if (!trimmed) return undefined;
   const matched = assist.options.filter((opt) => {
-    const value = opt.value?.trim();
-    const label = opt.label.trim();
-    return (!!value && trimmed === value) || trimmed === label;
+    const value = typeof opt?.value === "string" ? opt.value.trim() : "";
+    const label = typeof opt?.label === "string" ? opt.label.trim() : "";
+    return (!!value && trimmed === value) || (!!label && trimmed === label);
   });
   if (matched.length !== 1) return undefined;
   const opt = matched[0]!;
@@ -2540,10 +2540,14 @@ export class Employee {
     }
     // A reply typed in the chat window is already visible there; only replies made elsewhere (task detail, work panel) are echoed as a quoted bubble.
     if (chatReply && echoChatReply) {
-      const state = await this.state();
-      const delivery = await this.latestTaskDelivery(state.chatSession, chatReply.taskId);
-      if (await this.appendChatReply(state.chatSession, delivery, chatReply.text))
-        this.runtime.emit("employee_changed", { employeeId: this.employeeId });
+      try {
+        const state = await this.state();
+        const delivery = await this.latestTaskDelivery(state.chatSession, chatReply.taskId);
+        if (await this.appendChatReply(state.chatSession, delivery, chatReply.text))
+          this.runtime.emit("employee_changed", { employeeId: this.employeeId });
+      } catch (e) {
+        console.warn("[Vega] 回显任务答复到聊天区失败：", e);
+      }
     }
     return value;
   }

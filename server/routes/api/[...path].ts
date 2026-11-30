@@ -283,7 +283,7 @@ export default defineEventHandler(async (event) => {
     }
     if (path[0] === "employees") {
       if (path.length === 1) {
-        if (method === "GET") return Promise.all((await filterAsync(await engine.employee.all(), (employee) => employee.accessible(user))).map(async (employee) => {
+        if (method === "GET") return await Promise.all((await filterAsync(await engine.employee.all(), (employee) => employee.accessible(user))).map(async (employee) => {
           const s = await employee.state();
           return { id: s.id, name: s.name, avatar: s.avatar || "", instruction: s.instruction, ownerId: s.ownerId, mine: s.ownerId === user.id, chatSession: s.chatSession || "", unread: s.chatSession ? await store.unread(user.id, s.chatSession) : 0, canManage: await employee.manageable(user), activeTasks: s.tasks.filter((t) => !ended(t.status)).length, runningTasks: s.tasks.filter((t) => t.status === "running").length, inProgressTasks: s.tasks.filter((t) => ["running", "recovering"].includes(t.status)).length, attentionTasks: s.tasks.filter((task) => ["waiting", "approval"].includes(task.status)).length, waitingTasks: s.tasks.filter((t) => !ended(t.status) && !["running", "recovering", "waiting", "approval"].includes(t.status)).length };
         }));
@@ -382,7 +382,7 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "handoff" && path.length === 3 && method === "POST") {
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以配置接力");
-        return engine.handoffs.configure(employee.employeeId, a);
+        return await engine.handoffs.configure(employee.employeeId, a);
       }
       if (path.length === 2 && method === "DELETE") {
         check(await employee.manageable(user), 403, "只有管理者可以删除这位热心市民");
@@ -489,18 +489,18 @@ export default defineEventHandler(async (event) => {
         }
         const browser = await engine.browsers.get(profileKey);
         check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
-        if (path[3] === "tabs" && method === "GET") return browserTabs(browser);
-        if (path[3] === "live" && method === "POST") return (await employeeLive(employee.employeeId)).ticket(who, a.tabTag);
-        if (path[3] === "screenshot" && method === "POST") return browserScreenshot(browser, "employee-view:" + user.id, a.tabTag);
-        if (path[3] === "control" && method === "POST") return browserControl(browser, "employee-view:" + user.id, a);
-        if (path[3] === "tool" && method === "POST") return browser.execute("employee-view:" + user.id, state.cwd, a);
+        if (path[3] === "tabs" && method === "GET") return await browserTabs(browser);
+        if (path[3] === "live" && method === "POST") return await (await employeeLive(employee.employeeId)).ticket(who, a.tabTag);
+        if (path[3] === "screenshot" && method === "POST") return await browserScreenshot(browser, "employee-view:" + user.id, a.tabTag);
+        if (path[3] === "control" && method === "POST") return await browserControl(browser, "employee-view:" + user.id, a);
+        if (path[3] === "tool" && method === "POST") return await browser.execute("employee-view:" + user.id, state.cwd, a);
         if (path.length === 3) return browser.bridge.status();
         check(false, 404, "Browser route not found");
       }
       if (path[2] === "control" && method === "POST") {
         if (a.action === "settings") check(await employee.manageable(user), 403, "只有热心市民的管理者可以修改设置");
         if (a.action === "fire") check(false, 400, "职责配置已移除");
-        return employee.control(a);
+        return await employee.control(a);
       }
       if (path[2] === "transcript" && method === "POST") return await employee.transcript(a.threadId);
       if (path.length === 2 && method === "GET") {
@@ -704,7 +704,7 @@ export default defineEventHandler(async (event) => {
       };
     }
     if (path[0] === "config" && method === "PUT")
-      return engine.saveConfig(a as any);
+      return await engine.saveConfig(a as any);
     if (path[0] === "providers") {
       if (path[1] === "discover" && method === "POST") {
         check(
@@ -723,14 +723,14 @@ export default defineEventHandler(async (event) => {
       }
       if (path[1] === "presets") return presets;
       if (path[1] === "models")
-        return engine.catalog.list(
+        return await engine.catalog.list(
           await engine.config(),
           a.force === true ||
             getRequestURL(event).searchParams.get("force") === "true",
         );
       if (path[1] === "login") {
         if (a.action === "start")
-          return engine.catalog.auth.loginStart(a.source, a.site, {
+          return await engine.catalog.auth.loginStart(a.source, a.site, {
             callbackOrigin: a.manual === true ? undefined : publicSiteURL(event),
             owner: user.id,
           });
@@ -839,7 +839,7 @@ export default defineEventHandler(async (event) => {
       const cloud = cloudFor({ ownerId: user.id });
       const browser = cloud ? await engine.browsers.get(engine.browserProfileKey(user.id)) : engine.chrome;
       if (path.length === 2 && path[1] === "tabs" && method === "GET")
-        return browserTabs(browser);
+        return await browserTabs(browser);
       if (path.length === 2 && path[1] === "screenshot" && method === "POST") {
         check(
           Object.keys(a).every((key) => key === "tabTag"),
@@ -859,7 +859,7 @@ export default defineEventHandler(async (event) => {
           a,
         );
       if (path[1] === "tool")
-        return browser.execute("browser-view:" + user.id, cloud ? await cloud.cwd(a.cwd) : a.cwd || process.cwd(), a);
+        return await browser.execute("browser-view:" + user.id, cloud ? await cloud.cwd(a.cwd) : a.cwd || process.cwd(), a);
       if (a.operation === "close") {
         if (cloud) await engine.browsers.stop(engine.browserProfileKey(user.id));
         else browser.bridge.close();
@@ -870,7 +870,7 @@ export default defineEventHandler(async (event) => {
     }
     if (path[0] === "experiences" && method === "GET") {
       const employees = await filterAsync(await engine.employee.all(), async (employee) => (await employee.profile()).ownerId === user.id);
-      return userExperienceGraph(store, user.id, employees.map((employee) => employee.employeeId));
+      return await userExperienceGraph(store, user.id, employees.map((employee) => employee.employeeId));
     }
     throw createError({
       statusCode: 404,

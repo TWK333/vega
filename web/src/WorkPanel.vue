@@ -65,7 +65,7 @@ function brief(text, max = 72) {
             <button v-for="(opt, idx) in quickOptions(task)" :key="idx" type="button" class="sm" :class="{ primary: opt.recommended }" :disabled="!!busy" @click="run(task, 'answer', opt.value || opt.label)">{{ opt.label }}</button>
           </div>
           <div v-else-if="!readonly && task.status === 'waiting' && defaultQuickActions(task.waitingAssist).length" class="assist-panel-choices">
-            <button v-for="(actItem, idx) in defaultQuickActions(task.waitingAssist).slice(0, 2)" :key="idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(task, 'answer', actItem.reply)">{{ actItem.label }}</button>
+            <button v-for="(actItem, idx) in defaultQuickActions(task.waitingAssist).slice(0, 2)" :key="idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>
           </div>
           <div v-if="!readonly && task.status === 'approval' && !task.partialDelivery" class="actions"><button type="button" class="primary sm" :disabled="!!busy" @click="run(task, 'approve')"><Icon name="check" :size="14" />批准执行</button><button type="button" class="sm" :disabled="!!busy" @click="run(task, 'reject')">驳回</button></div>
           <form v-else-if="!readonly && task.status === 'waiting'" class="answer" @submit.prevent="run(task, 'answer')"><textarea v-model="answers[task.id]" rows="2" maxlength="8000" required :aria-label="'回复：' + task.text" placeholder="补充信息后，热心市民会继续处理原任务"></textarea><button class="primary sm" :disabled="!!busy || !answers[task.id]?.trim()">回复并继续</button></form>
