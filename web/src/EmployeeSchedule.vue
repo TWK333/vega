@@ -10,13 +10,30 @@ import {
   beijingWeekdayOfDate,
   buildMonthGrid,
   formatRepeatLabel,
-  pad2,
   parseDateKey,
+  repeatWeekdays,
   shiftDateKey,
   shiftMonth,
 } from "../../shared/schedule-calendar";
 
 const DAY_BATCH_SIZE = 20;
+const WORKDAYS = [1, 2, 3, 4, 5];
+const WEEKENDS = [0, 6];
+const WEEKDAY_CHOICES = [
+  { value: 1, label: "周一" },
+  { value: 2, label: "周二" },
+  { value: 3, label: "周三" },
+  { value: 4, label: "周四" },
+  { value: 5, label: "周五" },
+  { value: 6, label: "周六" },
+  { value: 0, label: "周日" },
+];
+const REPEAT_MODES = [
+  ["once", "仅一次"],
+  ["daily", "每天"],
+  ["weekly", "每周"],
+  ["interval", "按间隔重复"],
+];
 
 const props = defineProps({
   api: Function,
@@ -59,9 +76,16 @@ const form = ref({
   date: todayKey.value,
   time: "09:00",
   repeatKind: "once",
-  weekday: 1,
+  // 生效范围：forever(每天一直重复) | workdays(工作日) | weekends(周末) | custom_weekdays(自定义星期) | single_day(仅某一天内) | date_range(指定起止日期)
+  scopeMode: "forever",
+  weekdays: [1],
+  startDate: "",
+  endDate: "",
   intervalValue: 30,
   intervalUnit: "minutes",
+  windowMode: "all_day",
+  windowStart: "09:00",
+  windowEnd: "18:00",
   enabled: true,
 });
 
@@ -81,7 +105,13 @@ const selectedDateTitle = computed(() => {
   return `${p.year}年${p.month}月${p.day}日 · ${wd}`;
 });
 
-const selectedDaySummary = computed(() => summary.value.days?.[selectedDate.value] || null);
+const previewRuleText = computed(() => {
+  if (form.value.repeatKind === "once") {
+    return form.value.date && form.value.time ? `单次执行：${form.value.date} ${form.value.time}` : "单次执行";
+  }
+  const rep = buildRepeatPayload();
+  return rep ? `规则预览：${formatRepeatLabel(rep)}` : "";
+});
 
 function defaultFutureSlot(dateKey) {
   const now = Date.now();
@@ -92,7 +122,6 @@ function defaultFutureSlot(dateKey) {
     return { date: beijingDateKey(next), time: beijingTimeKey(next) };
   }
   if (dateKey === today) {
-    // 默认取当前时间之后最近的 15 分钟刻度（至少晚 10 分钟）
     const candidate = Math.ceil((now + 10 * 60_000) / (15 * 60_000)) * (15 * 60_000);
     return { date: beijingDateKey(candidate), time: beijingTimeKey(candidate) };
   }
@@ -153,16 +182,21 @@ async function loadSelectedDay(dateKey, { force = false, silent = false } = {}) 
 function selectDate(dateKey) {
   const parsed = parseDateKey(dateKey);
   if (!parsed) return;
-  const monthChanged = parsed.year !== viewYear.value || parsed.month !== viewMonth.value;
-  if (monthChanged) {
+  if (parsed.year !== viewYear.value || parsed.month !== viewMonth.value) {
     viewYear.value = parsed.year;
     viewMonth.value = parsed.month;
   }
   selectedDate.value = dateKey;
   if (formOpen.value && !editingTaskId.value) {
     form.value.date = dateKey;
+    if (form.value.scopeMode === "single_day") {
+      form.value.startDate = dateKey;
+      form.value.endDate = dateKey;
+    }
     const wd = beijingWeekdayOfDate(dateKey);
-    if (wd >= 0) form.value.weekday = wd;
+    if (form.value.repeatKind === "weekly" && wd >= 0 && form.value.weekdays.length <= 1) {
+      form.value.weekdays = [wd];
+    }
   }
 }
 
@@ -192,6 +226,52 @@ function loadMoreItems() {
   renderedLimit.value += DAY_BATCH_SIZE;
 }
 
+function setRepeatKind(kind) {
+  form.value.repeatKind = kind;
+  if (kind === "daily") {
+    if (form.value.scopeMode === "single_day") form.value.scopeMode = "forever";
+  } else if (kind === "weekly") {
+    if (!["forever", "date_range"].includes(form.value.scopeMode)) form.value.scopeMode = "forever";
+    if (!form.value.weekdays.length) {
+      const wd = beijingWeekdayOfDate(form.value.date || selectedDate.value);
+      form.value.weekdays = [wd >= 0 ? wd : 1];
+    }
+  } else if (kind === "interval") {
+    if (form.value.scopeMode === "weekends") form.value.scopeMode = "forever";
+    if (form.value.scopeMode === "single_day" && !form.value.date) {
+      form.value.date = selectedDate.value >= todayKey.value ? selectedDate.value : todayKey.value;
+    }
+  }
+}
+
+function setScopeMode(mode) {
+  form.value.scopeMode = mode;
+  const fallbackDate = selectedDate.value >= todayKey.value ? selectedDate.value : todayKey.value;
+  if (mode === "single_day") {
+    const target = form.value.date && form.value.date >= todayKey.value ? form.value.date : fallbackDate;
+    form.value.date = target;
+    form.value.startDate = target;
+    form.value.endDate = target;
+  } else if (mode === "date_range") {
+    if (!form.value.startDate) form.value.startDate = fallbackDate;
+    if (!form.value.endDate || form.value.endDate < form.value.startDate) {
+      form.value.endDate = shiftDateKey(form.value.startDate, 7);
+    }
+  } else if (mode === "custom_weekdays" && !form.value.weekdays.length) {
+    form.value.weekdays = [...WORKDAYS];
+  }
+}
+
+function toggleWeekday(day) {
+  const current = form.value.weekdays || [];
+  if (current.includes(day)) {
+    if (current.length <= 1) return;
+    form.value.weekdays = current.filter((d) => d !== day);
+  } else {
+    form.value.weekdays = [...current, day].sort((a, b) => a - b);
+  }
+}
+
 function openCreateForm() {
   const slot = defaultFutureSlot(selectedDate.value);
   const wd = beijingWeekdayOfDate(slot.date);
@@ -203,9 +283,15 @@ function openCreateForm() {
     date: slot.date,
     time: slot.time,
     repeatKind: "once",
-    weekday: wd >= 0 ? wd : 1,
+    scopeMode: "forever",
+    weekdays: [wd >= 0 ? wd : 1],
+    startDate: "",
+    endDate: "",
     intervalValue: 30,
     intervalUnit: "minutes",
+    windowMode: "all_day",
+    windowStart: "09:00",
+    windowEnd: "18:00",
     enabled: true,
   };
   formOpen.value = true;
@@ -216,35 +302,69 @@ function openEditForm(item) {
   const dueTime = item.dueAt ? beijingTimeKey(item.dueAt) : item.time || "09:00";
   const repeat = item.repeat;
   let repeatKind = "once";
-  let weekday = beijingWeekdayOfDate(dueDate);
-  if (weekday < 0) weekday = 1;
+  let scopeMode = "forever";
+  let weekdays = [Math.max(0, beijingWeekdayOfDate(dueDate))];
+  let startDate = repeat?.startDate || "";
+  let endDate = repeat?.endDate || "";
   let intervalValue = 30;
   let intervalUnit = "minutes";
-  if (repeat?.kind === "daily") repeatKind = "daily";
-  else if (repeat?.kind === "weekly") {
-    repeatKind = "weekly";
-    weekday = repeat.weekday;
-  } else if (repeat?.kind === "interval") {
-    repeatKind = "interval";
-    if (repeat.everyMinutes >= 60 && repeat.everyMinutes % 60 === 0) {
-      intervalValue = repeat.everyMinutes / 60;
-      intervalUnit = "hours";
+  let windowMode = "all_day";
+  let windowStart = "09:00";
+  let windowEnd = "18:00";
+
+  if (repeat) {
+    repeatKind = repeat.kind;
+    const wds = repeatWeekdays(repeat);
+    if (wds?.length) weekdays = [...wds];
+    const singleDay = !!(startDate && endDate && startDate === endDate);
+    if (repeat.kind === "weekly") {
+      scopeMode = startDate || endDate ? "date_range" : "forever";
+    } else if (singleDay && repeat.kind === "interval") {
+      scopeMode = "single_day";
+    } else if (startDate || endDate) {
+      scopeMode = "date_range";
+    } else if (wds?.join(",") === "1,2,3,4,5") {
+      scopeMode = "workdays";
+    } else if (wds?.join(",") === "0,6") {
+      scopeMode = "weekends";
+    } else if (wds?.length) {
+      scopeMode = "custom_weekdays";
     } else {
-      intervalValue = repeat.everyMinutes;
-      intervalUnit = "minutes";
+      scopeMode = "forever";
+    }
+    if (repeat.kind === "interval") {
+      if (repeat.everyMinutes >= 60 && repeat.everyMinutes % 60 === 0) {
+        intervalValue = repeat.everyMinutes / 60;
+        intervalUnit = "hours";
+      } else {
+        intervalValue = repeat.everyMinutes;
+        intervalUnit = "minutes";
+      }
+      if (repeat.windowStart || repeat.windowEnd) {
+        windowMode = "window";
+        windowStart = repeat.windowStart || "09:00";
+        windowEnd = repeat.windowEnd || "18:00";
+      }
     }
   }
+
   editingTaskId.value = item.taskId;
   formError.value = "";
   form.value = {
     title: item.title === item.text ? "" : item.title || "",
     text: item.text || "",
-    date: dueDate,
+    date: startDate && endDate && startDate === endDate ? startDate : dueDate,
     time: repeat?.kind === "daily" || repeat?.kind === "weekly" ? repeat.time : dueTime,
     repeatKind,
-    weekday,
+    scopeMode,
+    weekdays,
+    startDate,
+    endDate,
     intervalValue,
     intervalUnit,
+    windowMode,
+    windowStart,
+    windowEnd,
     enabled: !item.paused,
   };
   formOpen.value = true;
@@ -256,21 +376,65 @@ function closeForm() {
   formError.value = "";
 }
 
-function onFormDateChange() {
-  if (form.value.repeatKind === "weekly") {
-    const wd = beijingWeekdayOfDate(form.value.date);
-    if (wd >= 0) form.value.weekday = wd;
+function buildScopePayload() {
+  const kind = form.value.repeatKind;
+  const mode = form.value.scopeMode;
+  const out = {};
+  if (kind === "weekly") {
+    const list = [...new Set((form.value.weekdays || []).map(Number))].sort((a, b) => a - b);
+    if (list.length) out.weekdays = list;
+    if (mode === "date_range") {
+      if (form.value.startDate) out.startDate = form.value.startDate;
+      if (form.value.endDate) out.endDate = form.value.endDate;
+    }
+    return out;
   }
+  if (mode === "workdays") out.weekdays = [...WORKDAYS];
+  else if (mode === "weekends") out.weekdays = [...WEEKENDS];
+  else if (mode === "custom_weekdays") {
+    const list = [...new Set((form.value.weekdays || []).map(Number))].sort((a, b) => a - b);
+    if (list.length && list.length < 7) out.weekdays = list;
+  } else if (mode === "single_day") {
+    const target = form.value.date || selectedDate.value;
+    if (target) {
+      out.startDate = target;
+      out.endDate = target;
+    }
+  } else if (mode === "date_range") {
+    if (form.value.startDate) out.startDate = form.value.startDate;
+    if (form.value.endDate) out.endDate = form.value.endDate;
+  }
+  return out;
 }
 
 function buildRepeatPayload() {
   const kind = form.value.repeatKind;
   if (kind === "once") return null;
-  if (kind === "daily") return { kind: "daily", time: form.value.time };
-  if (kind === "weekly") return { kind: "weekly", weekday: Number(form.value.weekday), time: form.value.time };
+  const scope = buildScopePayload();
+  if (kind === "daily") {
+    return { kind: "daily", time: form.value.time, ...scope };
+  }
+  if (kind === "weekly") {
+    const list = scope.weekdays?.length ? scope.weekdays : [1];
+    return {
+      kind: "weekly",
+      weekday: list[0],
+      ...(list.length > 1 ? { weekdays: list } : {}),
+      time: form.value.time,
+      ...(scope.startDate ? { startDate: scope.startDate } : {}),
+      ...(scope.endDate ? { endDate: scope.endDate } : {}),
+    };
+  }
   const raw = Math.round(Number(form.value.intervalValue) || 0);
   const everyMinutes = form.value.intervalUnit === "hours" ? raw * 60 : raw;
-  return { kind: "interval", everyMinutes };
+  return {
+    kind: "interval",
+    everyMinutes,
+    ...scope,
+    ...(form.value.windowMode === "window"
+      ? { windowStart: form.value.windowStart, windowEnd: form.value.windowEnd }
+      : {}),
+  };
 }
 
 async function submitForm() {
@@ -281,12 +445,12 @@ async function submitForm() {
     formError.value = "请输入定时会话的内容";
     return;
   }
+  const repeat = buildRepeatPayload();
   const payload = {
     title: form.value.title.trim(),
     text,
-    date: form.value.date,
-    time: form.value.time,
-    repeat: buildRepeatPayload(),
+    ...(repeat ? {} : { date: form.value.date, time: form.value.time }),
+    repeat,
     ...(editingTaskId.value ? { enabled: !!form.value.enabled } : {}),
   };
   saving.value = true;
@@ -298,7 +462,7 @@ async function submitForm() {
     const isEdit = !!editingTaskId.value;
     closeForm();
     dayCache.clear();
-    const targetDate = result?.dateKey || form.value.date;
+    const targetDate = result?.dateKey || form.value.date || selectedDate.value;
     const parsed = parseDateKey(targetDate);
     const monthChanged = !!(parsed && (parsed.year !== viewYear.value || parsed.month !== viewMonth.value));
     const dateChanged = selectedDate.value !== targetDate;
@@ -459,304 +623,461 @@ onBeforeUnmount(() => {
         <button type="button" class="sm ghost" @click="goToday">今天</button>
       </div>
 
-      <div class="calendar-weekdays" aria-hidden="true">
-        <span v-for="wd in CALENDAR_WEEKDAYS" :key="wd">{{ wd }}</span>
-      </div>
+      <div class="calendar-body">
+        <div class="calendar-weekdays" aria-hidden="true">
+          <span v-for="wd in CALENDAR_WEEKDAYS" :key="wd">{{ wd }}</span>
+        </div>
 
-      <div class="calendar-grid" role="grid" :aria-label="monthLabel + ' 日历'" :aria-busy="summaryLoading">
-        <button
-          v-for="cell in gridCells"
-          :key="cell.dateKey"
-          type="button"
-          class="day-cell"
-          :data-date="cell.dateKey"
-          :class="{
-            outside: !cell.inMonth,
-            today: cell.dateKey === todayKey,
-            selected: cell.dateKey === selectedDate,
-            'has-items': !!dayMarker(cell.dateKey),
-          }"
-          :aria-label="cellAriaLabel(cell)"
-          :aria-pressed="cell.dateKey === selectedDate"
-          :aria-current="cell.dateKey === selectedDate ? 'date' : undefined"
-          @click="selectDate(cell.dateKey)"
-        >
-          <span class="day-num">{{ cell.day }}</span>
-          <span v-if="dayMarker(cell.dateKey)" class="day-marks">
-            <span v-if="dayMarker(cell.dateKey).attention" class="mark warn" title="待处理"></span>
-            <span v-if="dayMarker(cell.dateKey).active" class="mark info" title="待触发 / 进行中"></span>
-            <span v-if="dayMarker(cell.dateKey).executed" class="mark ok" title="已有执行记录"></span>
-            <span v-if="dayMarker(cell.dateKey).paused" class="mark muted" title="已暂停"></span>
-            <span v-if="dayMarker(cell.dateKey).total > 1" class="day-count">{{ dayMarker(cell.dateKey).total > 9 ? '9+' : dayMarker(cell.dateKey).total }}</span>
-          </span>
-        </button>
-      </div>
+        <div class="calendar-grid" role="grid" :aria-label="monthLabel + ' 日历'" :aria-busy="summaryLoading">
+          <button
+            v-for="cell in gridCells"
+            :key="cell.dateKey"
+            type="button"
+            class="day-cell"
+            :data-date="cell.dateKey"
+            :class="{
+              outside: !cell.inMonth,
+              today: cell.dateKey === todayKey,
+              selected: cell.dateKey === selectedDate,
+              'has-items': !!dayMarker(cell.dateKey),
+            }"
+            :aria-label="cellAriaLabel(cell)"
+            :aria-pressed="cell.dateKey === selectedDate"
+            :aria-current="cell.dateKey === selectedDate ? 'date' : undefined"
+            @click="selectDate(cell.dateKey)"
+          >
+            <span class="day-num">{{ cell.day }}</span>
+            <span v-if="dayMarker(cell.dateKey)" class="day-marks">
+              <span v-if="dayMarker(cell.dateKey).attention" class="mark warn" title="待处理"></span>
+              <span v-if="dayMarker(cell.dateKey).active" class="mark info" title="待触发 / 进行中"></span>
+              <span v-if="dayMarker(cell.dateKey).executed" class="mark ok" title="已有执行记录"></span>
+              <span v-if="dayMarker(cell.dateKey).paused" class="mark muted" title="已暂停"></span>
+              <span v-if="dayMarker(cell.dateKey).total > 1" class="day-count">{{ dayMarker(cell.dateKey).total > 9 ? '9+' : dayMarker(cell.dateKey).total }}</span>
+            </span>
+          </button>
+        </div>
 
-      <div class="calendar-legend" aria-hidden="true">
-        <span><i class="mark info"></i>待触发</span>
-        <span><i class="mark ok"></i>已执行</span>
-        <span><i class="mark warn"></i>需处理</span>
-        <span><i class="mark muted"></i>已暂停</span>
-      </div>
+        <div class="calendar-legend" aria-hidden="true">
+          <span><i class="mark info"></i>待触发</span>
+          <span><i class="mark ok"></i>已执行</span>
+          <span><i class="mark warn"></i>需处理</span>
+          <span><i class="mark muted"></i>已暂停</span>
+        </div>
 
-      <div class="schedule-stats">
-        <div class="stat-pill"><strong>{{ summary.stats?.active || 0 }}</strong><span>生效中</span></div>
-        <div class="stat-pill"><strong>{{ summary.stats?.repeating || 0 }}</strong><span>周期规则</span></div>
-        <div class="stat-pill"><strong>{{ summary.stats?.paused || 0 }}</strong><span>已暂停</span></div>
-      </div>
+        <div class="schedule-stats">
+          <div class="stat-pill"><strong>{{ summary.stats?.active || 0 }}</strong><span>生效中</span></div>
+          <div class="stat-pill"><strong>{{ summary.stats?.repeating || 0 }}</strong><span>周期规则</span></div>
+          <div class="stat-pill"><strong>{{ summary.stats?.paused || 0 }}</strong><span>已暂停</span></div>
+        </div>
 
-      <section v-if="summary.upcoming?.length" class="upcoming-box" aria-label="近期定时规则">
-        <header class="upcoming-head">
-          <h4>已设定时速览</h4>
-          <span class="hint">点击跳到对应日期</span>
-        </header>
-        <ul class="upcoming-list">
-          <li v-for="entry in summary.upcoming" :key="entry.taskId">
-            <button
-              type="button"
-              class="upcoming-item"
-              :class="{ selected: entry.dateKey === selectedDate, paused: entry.paused }"
-              @click="selectDate(entry.dateKey)"
-            >
-              <span :class="['dot', entry.paused ? 'neutral' : 'info']" aria-hidden="true"></span>
-              <span class="upcoming-main">
-                <strong class="truncate">{{ entry.title }}</strong>
-                <span class="upcoming-meta">
-                  <span>{{ entry.dateKey }} {{ entry.time }}</span>
-                  <span>{{ formatRepeatLabel(entry.repeat) }}</span>
-                  <span v-if="entry.paused">已暂停</span>
+        <section v-if="summary.upcoming?.length" class="upcoming-box" aria-label="近期定时规则">
+          <header class="upcoming-head">
+            <h4>已设定时速览</h4>
+            <span class="hint">点击跳到对应日期</span>
+          </header>
+          <ul class="upcoming-list">
+            <li v-for="entry in summary.upcoming" :key="entry.taskId">
+              <button
+                type="button"
+                class="upcoming-item"
+                :class="{ selected: entry.dateKey === selectedDate, paused: entry.paused }"
+                @click="selectDate(entry.dateKey)"
+              >
+                <span :class="['dot', entry.paused ? 'neutral' : 'info']" aria-hidden="true"></span>
+                <span class="upcoming-main">
+                  <strong class="truncate">{{ entry.title }}</strong>
+                  <span class="upcoming-meta">
+                    <span>{{ entry.dateKey }} {{ entry.time }}</span>
+                    <span>{{ formatRepeatLabel(entry.repeat) }}</span>
+                    <span v-if="entry.paused">已暂停</span>
+                  </span>
                 </span>
-              </span>
-              <Icon name="right" :size="14" />
-            </button>
-          </li>
-        </ul>
-      </section>
+                <Icon name="right" :size="14" />
+              </button>
+            </li>
+          </ul>
+        </section>
+      </div>
     </aside>
 
     <section class="day-pane" aria-label="当日定时会话">
       <header class="day-head">
-        <div class="day-title-group">
-          <div class="day-steppers">
-            <button type="button" class="icon sm" aria-label="前一天" title="前一天" @click="stepDay(-1)">
-              <Icon name="back" :size="14" />
+        <div class="day-head-inner">
+          <div class="day-title-group">
+            <div class="day-steppers">
+              <button type="button" class="icon sm" aria-label="前一天" title="前一天" @click="stepDay(-1)">
+                <Icon name="back" :size="14" />
+              </button>
+              <button type="button" class="icon sm" aria-label="后一天" title="后一天" @click="stepDay(1)">
+                <Icon name="right" :size="14" />
+              </button>
+            </div>
+            <div class="day-title-text">
+              <h3>
+                <span>{{ selectedDateTitle }}</span>
+                <span v-if="selectedDate === todayKey" class="badge info">今天</span>
+              </h3>
+              <p class="hint">
+                <template v-if="dayLoading">正在按需加载当日定时会话…</template>
+                <template v-else-if="activeItems.length">共 {{ activeItems.length }} 项定时会话（切换日期时按需渲染）</template>
+                <template v-else>当天暂无定时会话记录（北京时间）</template>
+              </p>
+            </div>
+          </div>
+          <div class="day-actions">
+            <button type="button" class="sm" :disabled="dayLoading || summaryLoading" title="刷新日程" @click="refreshAll()">
+              <Icon name="refresh" :size="14" />
+              <span class="hide-mobile">刷新</span>
             </button>
-            <button type="button" class="icon sm" aria-label="后一天" title="后一天" @click="stepDay(1)">
-              <Icon name="right" :size="14" />
+            <button v-if="canManage" type="button" class="primary sm" @click="openCreateForm">
+              <Icon name="plus" :size="14" />
+              <span>设定定时会话</span>
             </button>
           </div>
-          <div class="day-title-text">
-            <h3>
-              <span>{{ selectedDateTitle }}</span>
-              <span v-if="selectedDate === todayKey" class="badge info">今天</span>
-            </h3>
-            <p class="hint">
-              <template v-if="dayLoading">正在按需加载当日定时会话…</template>
-              <template v-else-if="activeItems.length">共 {{ activeItems.length }} 项定时会话（切换日期时按需渲染）</template>
-              <template v-else>当天暂无定时会话记录（北京时间）</template>
-            </p>
-          </div>
-        </div>
-        <div class="day-actions">
-          <button type="button" class="sm" :disabled="dayLoading || summaryLoading" title="刷新日程" @click="refreshAll()">
-            <Icon name="refresh" :size="14" />
-            <span class="hide-mobile">刷新</span>
-          </button>
-          <button v-if="canManage" type="button" class="primary sm" @click="openCreateForm">
-            <Icon name="plus" :size="14" />
-            <span>设定定时会话</span>
-          </button>
         </div>
       </header>
 
       <div class="day-scroll">
-        <form v-if="formOpen && canManage" class="card schedule-form" @submit.prevent="submitForm">
-          <div class="form-head">
-            <h4>{{ editingTaskId ? "编辑定时会话" : "设定定时会话" }}</h4>
-            <button type="button" class="icon sm" aria-label="关闭表单" @click="closeForm">
-              <Icon name="close" :size="14" />
-            </button>
-          </div>
-
-          <p v-if="formError" class="banner error" role="alert">{{ formError }}</p>
-
-          <div class="form-grid two">
-            <label class="span-2">
-              标题（可选）
-              <input v-model="form.title" maxlength="80" placeholder="例如：每日构建巡检、周报整理" />
-            </label>
-
-            <label>
-              日期（北京时间）
-              <input v-model="form.date" type="date" required @change="onFormDateChange" />
-            </label>
-
-            <label>
-              时间（北京时间）
-              <input v-model="form.time" type="time" required />
-            </label>
-
-            <label :class="{ 'span-2': form.repeatKind === 'once' || form.repeatKind === 'daily' }">
-              重复方式
-              <select v-model="form.repeatKind">
-                <option value="once">仅一次</option>
-                <option value="daily">每天</option>
-                <option value="weekly">每周</option>
-                <option value="interval">按间隔重复</option>
-              </select>
-            </label>
-
-            <label v-if="form.repeatKind === 'weekly'">
-              星期
-              <select v-model.number="form.weekday">
-                <option v-for="(label, idx) in WEEKDAY_FULL" :key="idx" :value="idx">{{ label }}</option>
-              </select>
-            </label>
-
-            <div v-if="form.repeatKind === 'interval'" class="field">
-              <label>间隔周期</label>
-              <div class="interval-row">
-                <input v-model.number="form.intervalValue" type="number" min="1" :max="form.intervalUnit === 'hours' ? 168 : 10080" step="1" required />
-                <select v-model="form.intervalUnit" aria-label="间隔单位">
-                  <option value="minutes">分钟</option>
-                  <option value="hours">小时</option>
-                </select>
-              </div>
+        <div class="day-content">
+          <form v-if="formOpen && canManage" class="card schedule-form" @submit.prevent="submitForm">
+            <div class="form-head">
+              <h4>{{ editingTaskId ? "编辑定时会话" : "设定定时会话" }}</h4>
+              <button type="button" class="icon sm" aria-label="关闭表单" @click="closeForm">
+                <Icon name="close" :size="14" />
+              </button>
             </div>
 
-            <label class="span-2">
-              定时会话内容
-              <textarea
-                v-model="form.text"
-                rows="3"
-                maxlength="8000"
-                required
-                placeholder="到点后要让这位热心市民执行什么？例如：检查今日线上告警并整理摘要发给我。"
-              ></textarea>
-            </label>
+            <p v-if="formError" class="banner error" role="alert">{{ formError }}</p>
 
-            <label v-if="editingTaskId" class="check span-2">
-              <input v-model="form.enabled" type="checkbox" />
-              <span>启用该定时会话（取消勾选则暂停触发）</span>
-            </label>
-          </div>
+            <div class="sched-form-grid">
+              <label class="sched-field span-2">
+                <span>标题（可选）</span>
+                <input v-model="form.title" maxlength="80" placeholder="例如：每日构建巡检、周报整理" />
+              </label>
 
-          <div class="actions end form-footer">
-            <button type="button" class="ghost sm" @click="closeForm">取消</button>
-            <button type="submit" class="primary sm" :disabled="saving">
-              <Icon name="check" :size="14" />
-              <span>{{ saving ? "保存中…" : editingTaskId ? "保存修改" : "保存定时会话" }}</span>
-            </button>
-          </div>
-        </form>
-
-        <p v-if="dayError" class="banner error" role="alert">
-          <span>{{ dayError }}</span>
-          <button type="button" class="sm" @click="loadSelectedDay(selectedDate, { force: true })">重试</button>
-        </p>
-
-        <div v-if="dayLoading && !visibleItems.length" class="day-loading" role="status">
-          <span class="spinner"></span>
-          <span>正在渲染 {{ selectedDate }} 的定时会话…</span>
-        </div>
-
-        <div v-else-if="visibleItems.length" :key="selectedDate" class="agenda-list" role="list">
-          <article
-            v-for="item in visibleItems"
-            :key="item.id"
-            role="listitem"
-            class="agenda-card"
-            :class="[item.kind, { paused: item.paused, attention: item.status === 'waiting' || item.status === 'approval' }]"
-          >
-            <div class="agenda-time">
-              <time>{{ item.time }}</time>
-              <span class="kind-tag">{{ itemKindLabel(item) }}</span>
-            </div>
-
-            <div class="agenda-body">
-              <div class="agenda-top">
-                <strong class="agenda-title">{{ item.title }}</strong>
-                <div class="agenda-badges">
-                  <span :class="['badge', itemStatusTone(item)]">
-                    <span v-if="item.status === 'running'" class="dot info pulse" aria-hidden="true"></span>
-                    {{ itemStatusLabel(item) }}
-                  </span>
-                  <span class="pill repeat-pill">
-                    <Icon :name="item.repeat ? 'repeat' : 'clock'" :size="11" />
-                    {{ formatRepeatLabel(item.repeat) }}
-                  </span>
+              <div class="sched-field span-2">
+                <span class="field-label">重复方式</span>
+                <div class="mode-segment" role="group" aria-label="重复方式">
+                  <button
+                    v-for="[id, label] in REPEAT_MODES"
+                    :key="id"
+                    type="button"
+                    :class="{ selected: form.repeatKind === id }"
+                    :aria-pressed="form.repeatKind === id"
+                    @click="setRepeatKind(id)"
+                  >{{ label }}</button>
                 </div>
               </div>
 
-              <p v-if="item.text && item.text !== item.title" class="agenda-text">{{ item.text }}</p>
-              <p v-if="intervalSampleText(item)" class="agenda-slots">{{ intervalSampleText(item) }}</p>
-              <p v-if="item.attentionText" class="agenda-attention">{{ item.attentionText }}</p>
-              <p v-if="item.result" class="agenda-result">{{ item.result }}</p>
+              <!-- 仅一次：日期 + 时间 -->
+              <template v-if="form.repeatKind === 'once'">
+                <label class="sched-field">
+                  <span>日期（北京时间）</span>
+                  <input v-model="form.date" type="date" required />
+                </label>
+                <label class="sched-field">
+                  <span>时间（北京时间）</span>
+                  <input v-model="form.time" type="time" required />
+                </label>
+              </template>
 
-              <div class="agenda-actions">
-                <button v-if="item.sessionId" type="button" class="sm" @click="emit('inspect', item.sessionId)">
-                  <Icon name="chat" :size="13" />
-                  <span>查看会话</span>
-                </button>
-                <button type="button" class="sm ghost" @click="emit('open-task', item.taskId)">
-                  <Icon name="tasks" :size="13" />
-                  <span>查看任务</span>
-                </button>
-                <template v-if="canManage && item.canEdit">
-                  <button type="button" class="sm ghost" :disabled="busyTaskId === item.taskId || item.taskStatus === 'running'" @click="openEditForm(item)">
-                    <Icon name="edit" :size="13" />
-                    <span>编辑</span>
-                  </button>
-                  <button
-                    v-if="item.paused || !['done', 'cancelled', 'sealed'].includes(item.taskStatus)"
-                    type="button"
-                    class="sm ghost"
-                    :disabled="busyTaskId === item.taskId"
-                    @click="toggleEnabled(item)"
-                  >
-                    <Icon :name="item.paused ? 'play' : 'pause'" :size="13" />
-                    <span>{{ item.paused ? "启用" : "暂停" }}</span>
-                  </button>
-                  <button
-                    v-if="item.taskStatus !== 'running' && item.taskStatus !== 'sealed'"
-                    type="button"
-                    class="sm ghost"
-                    :disabled="busyTaskId === item.taskId"
-                    @click="runNow(item)"
-                  >
-                    <Icon name="zap" :size="13" />
-                    <span>立即执行</span>
-                  </button>
-                  <button
-                    v-if="item.taskStatus !== 'running'"
-                    type="button"
-                    class="sm danger-text"
-                    :disabled="busyTaskId === item.taskId"
-                    @click="removeSchedule(item)"
-                  >
-                    <Icon name="trash" :size="13" />
-                    <span>删除</span>
-                  </button>
+              <!-- 每天：时间 + 生效范围 -->
+              <template v-else-if="form.repeatKind === 'daily'">
+                <label class="sched-field">
+                  <span>触发时间（北京时间）</span>
+                  <input v-model="form.time" type="time" required />
+                </label>
+                <label class="sched-field">
+                  <span>生效范围</span>
+                  <select :value="form.scopeMode" @change="setScopeMode($event.target.value)">
+                    <option value="forever">每天一直重复</option>
+                    <option value="workdays">仅工作日（周一至周五）</option>
+                    <option value="weekends">仅周末（周六、周日）</option>
+                    <option value="custom_weekdays">自定义星期</option>
+                    <option value="date_range">指定起止日期</option>
+                  </select>
+                </label>
+                <div v-if="form.scopeMode === 'custom_weekdays'" class="sched-field span-2">
+                  <span class="field-label">生效星期（可多选）</span>
+                  <div class="weekday-pills">
+                    <button
+                      v-for="wd in WEEKDAY_CHOICES"
+                      :key="wd.value"
+                      type="button"
+                      class="weekday-pill"
+                      :class="{ selected: form.weekdays.includes(wd.value) }"
+                      :aria-pressed="form.weekdays.includes(wd.value)"
+                      @click="toggleWeekday(wd.value)"
+                    >{{ wd.label }}</button>
+                  </div>
+                </div>
+                <template v-if="form.scopeMode === 'date_range'">
+                  <label class="sched-field">
+                    <span>开始日期（可选）</span>
+                    <input v-model="form.startDate" type="date" />
+                  </label>
+                  <label class="sched-field">
+                    <span>结束日期（留空表示一直重复）</span>
+                    <input v-model="form.endDate" type="date" :min="form.startDate || undefined" />
+                  </label>
                 </template>
+              </template>
+
+              <!-- 每周：时间 + 有效期 + 多选星期 -->
+              <template v-else-if="form.repeatKind === 'weekly'">
+                <label class="sched-field">
+                  <span>触发时间（北京时间）</span>
+                  <input v-model="form.time" type="time" required />
+                </label>
+                <label class="sched-field">
+                  <span>有效期</span>
+                  <select :value="form.scopeMode" @change="setScopeMode($event.target.value)">
+                    <option value="forever">一直重复</option>
+                    <option value="date_range">指定起止日期</option>
+                  </select>
+                </label>
+                <div class="sched-field span-2">
+                  <span class="field-label">生效星期（可多选）</span>
+                  <div class="weekday-pills">
+                    <button
+                      v-for="wd in WEEKDAY_CHOICES"
+                      :key="wd.value"
+                      type="button"
+                      class="weekday-pill"
+                      :class="{ selected: form.weekdays.includes(wd.value) }"
+                      :aria-pressed="form.weekdays.includes(wd.value)"
+                      @click="toggleWeekday(wd.value)"
+                    >{{ wd.label }}</button>
+                  </div>
+                </div>
+                <template v-if="form.scopeMode === 'date_range'">
+                  <label class="sched-field">
+                    <span>开始日期（可选）</span>
+                    <input v-model="form.startDate" type="date" />
+                  </label>
+                  <label class="sched-field">
+                    <span>结束日期（留空表示一直重复）</span>
+                    <input v-model="form.endDate" type="date" :min="form.startDate || undefined" />
+                  </label>
+                </template>
+              </template>
+
+              <!-- 按间隔重复：间隔周期 + 生效范围 + 每日生效时段 -->
+              <template v-else>
+                <div class="sched-field">
+                  <span class="field-label">间隔周期</span>
+                  <div class="interval-row">
+                    <input
+                      v-model.number="form.intervalValue"
+                      type="number"
+                      min="1"
+                      :max="form.intervalUnit === 'hours' ? 168 : 10080"
+                      step="1"
+                      required
+                    />
+                    <select v-model="form.intervalUnit" aria-label="间隔单位">
+                      <option value="minutes">分钟</option>
+                      <option value="hours">小时</option>
+                    </select>
+                  </div>
+                </div>
+                <label class="sched-field">
+                  <span>生效范围</span>
+                  <select :value="form.scopeMode" @change="setScopeMode($event.target.value)">
+                    <option value="forever">每天一直重复</option>
+                    <option value="workdays">仅工作日（周一至周五）</option>
+                    <option value="custom_weekdays">自定义星期</option>
+                    <option value="single_day">仅某一天内重复</option>
+                    <option value="date_range">指定起止日期</option>
+                  </select>
+                </label>
+
+                <div v-if="form.scopeMode === 'custom_weekdays'" class="sched-field span-2">
+                  <span class="field-label">生效星期（可多选）</span>
+                  <div class="weekday-pills">
+                    <button
+                      v-for="wd in WEEKDAY_CHOICES"
+                      :key="wd.value"
+                      type="button"
+                      class="weekday-pill"
+                      :class="{ selected: form.weekdays.includes(wd.value) }"
+                      :aria-pressed="form.weekdays.includes(wd.value)"
+                      @click="toggleWeekday(wd.value)"
+                    >{{ wd.label }}</button>
+                  </div>
+                </div>
+
+                <label v-if="form.scopeMode === 'single_day'" class="sched-field span-2">
+                  <span>生效日期（仅在这一天内按间隔重复）</span>
+                  <input v-model="form.date" type="date" required />
+                </label>
+
+                <template v-if="form.scopeMode === 'date_range'">
+                  <label class="sched-field">
+                    <span>开始日期（可选）</span>
+                    <input v-model="form.startDate" type="date" />
+                  </label>
+                  <label class="sched-field">
+                    <span>结束日期（留空表示一直重复）</span>
+                    <input v-model="form.endDate" type="date" :min="form.startDate || undefined" />
+                  </label>
+                </template>
+
+                <label class="sched-field" :class="{ 'span-2': form.windowMode === 'all_day' }">
+                  <span>每日生效时段</span>
+                  <select v-model="form.windowMode">
+                    <option value="all_day">全天生效（00:00–24:00）</option>
+                    <option value="window">指定每日时间段</option>
+                  </select>
+                </label>
+
+                <div v-if="form.windowMode === 'window'" class="sched-field">
+                  <span class="field-label">时间段（北京时间）</span>
+                  <div class="window-row">
+                    <input v-model="form.windowStart" type="time" required aria-label="开始时间" />
+                    <span class="window-sep">至</span>
+                    <input v-model="form.windowEnd" type="time" required aria-label="结束时间" />
+                  </div>
+                </div>
+              </template>
+
+              <label class="sched-field span-2">
+                <span>定时会话内容</span>
+                <textarea
+                  v-model="form.text"
+                  rows="3"
+                  maxlength="8000"
+                  required
+                  placeholder="到点后要让这位热心市民执行什么？例如：检查今日线上告警并整理摘要发给我。"
+                ></textarea>
+              </label>
+
+              <label v-if="editingTaskId" class="check span-2">
+                <input v-model="form.enabled" type="checkbox" />
+                <span>启用该定时会话（取消勾选则暂停触发）</span>
+              </label>
+            </div>
+
+            <div class="form-footer">
+              <span class="rule-preview">{{ previewRuleText }}</span>
+              <div class="actions">
+                <button type="button" class="ghost sm" @click="closeForm">取消</button>
+                <button type="submit" class="primary sm" :disabled="saving">
+                  <Icon name="check" :size="14" />
+                  <span>{{ saving ? "保存中…" : editingTaskId ? "保存修改" : "保存定时会话" }}</span>
+                </button>
               </div>
             </div>
-          </article>
+          </form>
 
-          <div v-if="remainingCount > 0" class="load-more-row">
-            <button type="button" class="sm" @click="loadMoreItems">
-              显示更多（还有 {{ remainingCount }} 项）
+          <p v-if="dayError" class="banner error" role="alert">
+            <span>{{ dayError }}</span>
+            <button type="button" class="sm" @click="loadSelectedDay(selectedDate, { force: true })">重试</button>
+          </p>
+
+          <div v-if="dayLoading && !visibleItems.length" class="day-loading" role="status">
+            <span class="spinner"></span>
+            <span>正在渲染 {{ selectedDate }} 的定时会话…</span>
+          </div>
+
+          <div v-else-if="visibleItems.length" :key="selectedDate" class="agenda-list" role="list">
+            <article
+              v-for="item in visibleItems"
+              :key="item.id"
+              role="listitem"
+              class="agenda-card"
+              :class="[item.kind, { paused: item.paused, attention: item.status === 'waiting' || item.status === 'approval' }]"
+            >
+              <div class="agenda-time">
+                <time>{{ item.time }}</time>
+                <span class="kind-tag">{{ itemKindLabel(item) }}</span>
+              </div>
+
+              <div class="agenda-body">
+                <div class="agenda-top">
+                  <strong class="agenda-title">{{ item.title }}</strong>
+                  <div class="agenda-badges">
+                    <span :class="['badge', itemStatusTone(item)]">
+                      <span v-if="item.status === 'running'" class="dot info pulse" aria-hidden="true"></span>
+                      {{ itemStatusLabel(item) }}
+                    </span>
+                    <span class="pill repeat-pill">
+                      <Icon :name="item.repeat ? 'repeat' : 'clock'" :size="11" />
+                      {{ formatRepeatLabel(item.repeat) }}
+                    </span>
+                  </div>
+                </div>
+
+                <p v-if="item.text && item.text !== item.title" class="agenda-text">{{ item.text }}</p>
+                <p v-if="intervalSampleText(item)" class="agenda-slots">{{ intervalSampleText(item) }}</p>
+                <p v-if="item.attentionText" class="agenda-attention">{{ item.attentionText }}</p>
+                <p v-if="item.result" class="agenda-result">{{ item.result }}</p>
+
+                <div class="agenda-actions">
+                  <button v-if="item.sessionId" type="button" class="sm" @click="emit('inspect', item.sessionId)">
+                    <Icon name="chat" :size="13" />
+                    <span>查看会话</span>
+                  </button>
+                  <button type="button" class="sm ghost" @click="emit('open-task', item.taskId)">
+                    <Icon name="tasks" :size="13" />
+                    <span>查看任务</span>
+                  </button>
+                  <template v-if="canManage && item.canEdit">
+                    <button type="button" class="sm ghost" :disabled="busyTaskId === item.taskId || item.taskStatus === 'running'" @click="openEditForm(item)">
+                      <Icon name="edit" :size="13" />
+                      <span>编辑</span>
+                    </button>
+                    <button
+                      v-if="item.paused || !['done', 'cancelled', 'sealed'].includes(item.taskStatus)"
+                      type="button"
+                      class="sm ghost"
+                      :disabled="busyTaskId === item.taskId"
+                      @click="toggleEnabled(item)"
+                    >
+                      <Icon :name="item.paused ? 'play' : 'pause'" :size="13" />
+                      <span>{{ item.paused ? "启用" : "暂停" }}</span>
+                    </button>
+                    <button
+                      v-if="item.taskStatus !== 'running' && item.taskStatus !== 'sealed'"
+                      type="button"
+                      class="sm ghost"
+                      :disabled="busyTaskId === item.taskId"
+                      @click="runNow(item)"
+                    >
+                      <Icon name="zap" :size="13" />
+                      <span>立即执行</span>
+                    </button>
+                    <button
+                      v-if="item.taskStatus !== 'running'"
+                      type="button"
+                      class="sm danger-text"
+                      :disabled="busyTaskId === item.taskId"
+                      @click="removeSchedule(item)"
+                    >
+                      <Icon name="trash" :size="13" />
+                      <span>删除</span>
+                    </button>
+                  </template>
+                </div>
+              </div>
+            </article>
+
+            <div v-if="remainingCount > 0" class="load-more-row">
+              <button type="button" class="sm" @click="loadMoreItems">
+                显示更多（还有 {{ remainingCount }} 项）
+              </button>
+            </div>
+          </div>
+
+          <div v-else-if="!dayError && !formOpen" class="empty-state schedule-empty">
+            <Icon name="calendar" :size="30" />
+            <strong>{{ selectedDate }} 暂无定时会话</strong>
+            <span>可以在此直接设定一次性或周期定时会话，也可以在对话里直接说（例如「每天 9 点汇报进度」）。</span>
+            <button v-if="canManage" type="button" class="primary sm" @click="openCreateForm">
+              <Icon name="plus" :size="14" />
+              <span>在这一天设定定时</span>
             </button>
           </div>
-        </div>
-
-        <div v-else-if="!dayError && !formOpen" class="empty-state schedule-empty">
-          <Icon name="calendar" :size="30" />
-          <strong>{{ selectedDate }} 暂无定时会话</strong>
-          <span>可以在此直接设定一次性或周期定时会话，也可以在对话里直接说（例如「每天 9 点汇报进度」）。</span>
-          <button v-if="canManage" type="button" class="primary sm" @click="openCreateForm">
-            <Icon name="plus" :size="14" />
-            <span>在这一天设定定时</span>
-          </button>
         </div>
       </div>
     </section>
@@ -766,7 +1087,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .schedule-layout {
   display: grid;
-  grid-template-columns: minmax(310px, 368px) minmax(0, 1fr);
+  grid-template-columns: minmax(312px, 360px) minmax(0, 1fr);
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -775,19 +1096,29 @@ onBeforeUnmount(() => {
 .calendar-pane {
   display: flex;
   flex-direction: column;
-  gap: 12px;
   min-height: 0;
-  overflow-y: auto;
-  padding: 14px;
   border-right: 1px solid var(--border);
   background: var(--surface);
-  scrollbar-width: thin;
 }
 .calendar-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex: none;
+  min-height: 58px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.calendar-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+  scrollbar-width: thin;
 }
 .month-nav {
   display: flex;
@@ -875,24 +1206,24 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 .calendar-legend {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 2px 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 2px 0;
   color: var(--muted);
   font-size: 11px;
 }
 .calendar-legend span {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
 }
 .schedule-stats {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
-  padding-top: 8px;
+  padding-top: 10px;
   border-top: 1px solid var(--border);
 }
 .stat-pill {
@@ -915,7 +1246,7 @@ onBeforeUnmount(() => {
 .upcoming-box {
   display: grid;
   gap: 8px;
-  padding-top: 8px;
+  padding-top: 10px;
   border-top: 1px solid var(--border);
 }
 .upcoming-head {
@@ -993,14 +1324,22 @@ onBeforeUnmount(() => {
   background: var(--bg);
 }
 .day-head {
+  flex: none;
+  min-height: 58px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+}
+.day-head-inner {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  flex: none;
-  padding: 12px 18px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
 }
 .day-title-group {
   display: flex;
@@ -1023,6 +1362,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   flex-wrap: wrap;
   font-size: 15px;
+  line-height: 1.3;
 }
 .day-actions {
   display: flex;
@@ -1031,20 +1371,25 @@ onBeforeUnmount(() => {
   flex: none;
 }
 .day-scroll {
-  display: grid;
-  align-content: start;
-  gap: 12px;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px 18px 24px;
+  padding: 18px 20px 36px;
   scrollbar-width: thin;
+}
+.day-content {
+  display: grid;
+  align-content: start;
+  gap: 14px;
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
 }
 .schedule-form {
   display: grid;
-  gap: 12px;
-  max-width: 780px;
-  padding: 14px 16px;
+  gap: 14px;
+  width: 100%;
+  padding: 16px 18px;
   border: 1px solid var(--border-strong);
   border-radius: var(--r-lg);
   background: var(--surface);
@@ -1058,14 +1403,122 @@ onBeforeUnmount(() => {
 .form-head h4 {
   font-size: 14px;
 }
+.sched-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+  align-items: start;
+}
+.sched-form-grid .span-2 {
+  grid-column: 1 / -1;
+}
+.sched-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.sched-field > span,
+.field-label {
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.sched-field input:not([type="checkbox"]),
+.sched-field select {
+  width: 100%;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 10px;
+}
+.sched-field select {
+  padding-right: 28px;
+}
+.sched-field textarea {
+  width: 100%;
+  padding: 8px 10px;
+}
+.mode-segment {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+.mode-segment button {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.mode-segment button:hover:not(:disabled) {
+  color: var(--text);
+  background: rgb(255 255 255 / 60%);
+}
+.mode-segment button.selected {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--accent-text);
+  box-shadow: var(--sh-xs);
+}
+.weekday-pills {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+.weekday-pill {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.weekday-pill.selected {
+  border-color: var(--accent);
+  background: var(--accent-softer);
+  color: var(--accent-text);
+}
 .interval-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 92px;
+  grid-template-columns: minmax(0, 1fr) 96px;
   gap: 8px;
+  align-items: center;
+}
+.window-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+.window-sep {
+  color: var(--muted);
+  font-size: 12px;
 }
 .form-footer {
-  padding-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 12px;
   border-top: 1px solid var(--border);
+}
+.rule-preview {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
 }
 .day-loading {
   display: flex;
@@ -1079,13 +1532,13 @@ onBeforeUnmount(() => {
 .agenda-list {
   display: grid;
   gap: 10px;
-  max-width: 820px;
+  width: 100%;
 }
 .agenda-card {
   display: grid;
   grid-template-columns: 76px minmax(0, 1fr);
-  gap: 14px;
-  padding: 13px 15px;
+  gap: 16px;
+  padding: 14px 16px;
   border: 1px solid var(--border);
   border-radius: var(--r-lg);
   background: var(--surface);
@@ -1093,7 +1546,6 @@ onBeforeUnmount(() => {
 }
 .agenda-card.projected {
   border-style: dashed;
-  background: var(--surface);
 }
 .agenda-card.paused {
   opacity: 0.78;
@@ -1106,7 +1558,7 @@ onBeforeUnmount(() => {
   align-content: start;
   justify-items: start;
   gap: 4px;
-  padding-right: 10px;
+  padding-right: 12px;
   border-right: 1px solid var(--border);
 }
 .agenda-time time {
@@ -1129,29 +1581,40 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 10px;
 }
 .agenda-title {
+  display: -webkit-box;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
   font-size: 14px;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.45;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow-wrap: anywhere;
 }
 .agenda-badges {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
   flex-wrap: wrap;
+  flex: none;
+  max-width: 48%;
 }
 .repeat-pill {
   gap: 4px;
 }
 .agenda-text {
+  display: -webkit-box;
+  overflow: hidden;
   color: var(--text-2);
-  font-size: 13px;
+  font-size: 12.5px;
   line-height: 1.55;
-  white-space: pre-wrap;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
   overflow-wrap: anywhere;
 }
 .agenda-slots {
@@ -1168,12 +1631,16 @@ onBeforeUnmount(() => {
   line-height: 1.5;
 }
 .agenda-result {
+  display: -webkit-box;
+  overflow: hidden;
   padding: 6px 10px;
   border-radius: var(--r-sm);
   background: var(--surface-2);
   color: var(--text-2);
   font-size: 12px;
   line-height: 1.5;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
   overflow-wrap: anywhere;
 }
 .agenda-actions {
@@ -1212,24 +1679,37 @@ onBeforeUnmount(() => {
     overflow-y: auto;
   }
   .calendar-pane {
-    overflow: visible;
     border-right: 0;
     border-bottom: 1px solid var(--border);
+  }
+  .calendar-body {
+    overflow: visible;
   }
   .day-pane {
     overflow: visible;
   }
   .day-scroll {
     overflow: visible;
-    padding: 12px;
+    padding: 12px 12px 28px;
   }
   .day-head {
     padding: 10px 12px;
   }
 }
 @media (max-width: 639px) {
-  .form-grid.two {
+  .sched-form-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .mode-segment {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .agenda-top {
+    flex-direction: column;
+    gap: 6px;
+  }
+  .agenda-badges {
+    justify-content: flex-start;
+    max-width: 100%;
   }
   .agenda-card {
     grid-template-columns: minmax(0, 1fr);

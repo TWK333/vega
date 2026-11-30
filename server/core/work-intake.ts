@@ -7,6 +7,7 @@
  */
 import { createHash } from "node:crypto";
 import { beijingDateTime, beijingParts, beijingTimestamp } from "../../shared/time";
+import { nextRepeatDue, type ScheduleRepeat } from "../../shared/schedule-calendar";
 
 /** 「几」没有写明具体数字时，按一个很短的明确周期：3 分钟。这是用户要求的重复，不是找活的轮询。 */
 export const FEW_MINUTES = 3;
@@ -19,10 +20,7 @@ export type WorkKind = "issue" | "ci" | "thread" | "schedule" | "mention" | "ass
 export type WorkItem = { kind: WorkKind; id: string };
 export type WorkEventKind = "mention" | "assignment" | "message" | "ci" | "comment" | "schedule";
 export type Hold = "missing-files" | "merge-conflict" | "outbound" | "scope";
-export type Repeat =
-  | { kind: "interval"; everyMinutes: number }
-  | { kind: "daily"; time: string }
-  | { kind: "weekly"; weekday: number; time: string };
+export type Repeat = ScheduleRepeat;
 export type ExplicitSchedule = {
   dueAt: number;
   repeat?: Repeat;
@@ -91,6 +89,8 @@ export function nextClock(after: number, hour: number, minute: number, weekday?:
 }
 
 export function nextDue(repeat: Repeat, after: number) {
+  const next = nextRepeatDue(repeat, after);
+  if (next !== null) return next;
   if (repeat.kind === "interval") return after + repeat.everyMinutes * MINUTE;
   const [hour, minute] = repeat.time.split(":").map(Number);
   return repeat.kind === "daily" ? nextClock(after, hour, minute) : nextClock(after, hour, minute, repeat.weekday);

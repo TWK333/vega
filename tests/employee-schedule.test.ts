@@ -8,6 +8,7 @@ import { beijingTimestamp } from "../shared/time";
 import {
   buildMonthGrid,
   formatRepeatLabel,
+  nextRepeatDue,
   parseDateKey,
   parseMonthKey,
   parseTimeKey,
@@ -48,9 +49,19 @@ test("schedule calendar helpers validate dates, build 6x7 Monday-first grids, an
 
   assert.equal(formatRepeatLabel(null), "仅一次");
   assert.equal(formatRepeatLabel({ kind: "daily", time: "09:00" }), "每天 09:00");
+  assert.equal(formatRepeatLabel({ kind: "daily", time: "09:00", weekdays: [1, 2, 3, 4, 5] }), "工作日 09:00");
   assert.equal(formatRepeatLabel({ kind: "weekly", weekday: 3, time: "18:30" }), "每周三 18:30");
-  assert.equal(formatRepeatLabel({ kind: "interval", everyMinutes: 15 }), "每 15 分钟");
-  assert.equal(formatRepeatLabel({ kind: "interval", everyMinutes: 120 }), "每 2 小时");
+  assert.equal(formatRepeatLabel({ kind: "weekly", weekday: 1, weekdays: [1, 3, 5], time: "09:00" }), "每周一、三、五 09:00");
+  assert.equal(formatRepeatLabel({ kind: "interval", everyMinutes: 15 }), "每天 · 每 15 分钟");
+  assert.equal(formatRepeatLabel({ kind: "interval", everyMinutes: 120 }), "每天 · 每 2 小时");
+  assert.equal(
+    formatRepeatLabel({ kind: "interval", everyMinutes: 30, weekdays: [1, 2, 3, 4, 5], windowStart: "09:00", windowEnd: "18:00" }),
+    "工作日 09:00–18:00 · 每 30 分钟",
+  );
+  assert.equal(
+    formatRepeatLabel({ kind: "interval", everyMinutes: 30, startDate: "2026-12-01", endDate: "2026-12-01", windowStart: "09:00", windowEnd: "12:00" }),
+    "2026-12-01 当日 09:00–12:00 · 每 30 分钟",
+  );
 });
 
 test("projectScheduleDay projects one-time, repeating, interval, paused, and historical runs per single date", () => {
@@ -107,10 +118,11 @@ test("projectScheduleDay projects one-time, repeating, interval, paused, and his
     },
   ];
 
-  // 2026-11-30: only the historical run for t-daily (no future projection before dueAt)
+  // 2026-11-30: only the historical run for t-daily (no future projection before dueAt); completed deferred run normalizes to done
   const nov30 = projectScheduleDay(tasks, runs, "2026-11-30");
   assert.equal(nov30.length, 1);
   assert.equal(nov30[0].kind, "run");
+  assert.equal(nov30[0].status, "done");
   assert.equal(nov30[0].sessionId, "s-run-1");
   assert.equal(nov30[0].time, "09:00");
 
@@ -223,6 +235,80 @@ test("Employee schedule CRUD integrates with calendar summary, day query, chat i
     // Run immediately queues the task for execution
     const triggered = await employee.runScheduleNow(created.id, now);
     assert.equal(triggered.status, "queued");
+  } finally {
+    employee.close();
+    store.close();
+  }
+});
+
+test("flexible repeat rules support always-on daily/workday/window intervals and single-day repeat bounds", async () => {
+  const { employee, store } = await makeEmployee();
+  try {
+    // 2026-12-04 is Friday 17:45 Beijing time
+    const fridayLate = beijingTimestamp(2026, 11, 4, 17, 45);
+
+    // 1) Interval repeating every day (no date required!), with daily window 09:00-18:00
+    const dailyWindow = await employee.createSchedule(
+      {
+        title: "工作时段巡检",
+        text: "每 30 分钟检查告警",
+        repeat: { kind: "interval", everyMinutes: 30, weekdays: [1, 2, 3, 4, 5], windowStart: "09:00", windowEnd: "18:00" },
+      },
+      { name: "alice" },
+      fridayLate,
+    );
+    // Next slot after Fri 17:45 with window 09:00-18:00 (step 30m) is Mon 2026-12-07 09:00!
+    assert.equal(dailyWindow.dateKey, "2026-12-07");
+    assert.equal(dailyWindow.schedule?.dueAt, beijingTimestamp(2026, 11, 7, 9, 0));
+
+    // Saturday & Sunday must NOT show workday rule; Monday shows 19 slots (09:00..18:00)
+    const sat = await employee.scheduleDay("2026-12-05");
+    assert.equal(sat.items.some((i) => i.taskId === dailyWindow.id), false);
+    const mon = await employee.scheduleDay("2026-12-07");
+    const monItem = mon.items.find((i) => i.taskId === dailyWindow.id);
+    assert.ok(monItem);
+    assert.equal(monItem.occurrenceCount, 19);
+    assert.equal(monItem.sampleTimes?.[0], "09:00");
+    assert.equal(monItem.sampleTimes?.at(-1), "18:00");
+
+    // 2) Single-day interval repeat (only on 2026-12-06 between 10:00 and 12:00 every 30 minutes)
+    const singleDay = await employee.createSchedule(
+      {
+        title: "周日压测巡检",
+        text: "压测监控",
+        repeat: { kind: "interval", everyMinutes: 30, startDate: "2026-12-06", endDate: "2026-12-06", windowStart: "10:00", windowEnd: "12:00" },
+      },
+      { name: "alice" },
+      fridayLate,
+    );
+    assert.equal(singleDay.dateKey, "2026-12-06");
+    assert.equal(singleDay.schedule?.dueAt, beijingTimestamp(2026, 11, 6, 10, 0));
+    const sun = await employee.scheduleDay("2026-12-06");
+    assert.equal(sun.items.find((i) => i.taskId === singleDay.id)?.occurrenceCount, 5); // 10:00, 10:30, 11:00, 11:30, 12:00
+    // Must NOT project onto Monday 2026-12-07!
+    const monAfter = await employee.scheduleDay("2026-12-07");
+    assert.equal(monAfter.items.some((i) => i.taskId === singleDay.id), false);
+    // Past endDate returns null from nextRepeatDue
+    assert.equal(
+      nextRepeatDue(singleDay.schedule!.repeat!, beijingTimestamp(2026, 11, 6, 12, 0)),
+      null,
+    );
+
+    // 3) Multi-weekday weekly schedule (Mon/Wed/Fri at 09:30, no date required!)
+    const multiWeek = await employee.createSchedule(
+      {
+        title: "一三五站会",
+        text: "汇总进展",
+        repeat: { kind: "weekly", weekday: 1, weekdays: [1, 3, 5], time: "09:30" },
+      },
+      { name: "alice" },
+      fridayLate,
+    );
+    assert.equal(multiWeek.dateKey, "2026-12-07");
+    const tue = await employee.scheduleDay("2026-12-08");
+    const wed = await employee.scheduleDay("2026-12-09");
+    assert.equal(tue.items.some((i) => i.taskId === multiWeek.id), false);
+    assert.equal(wed.items.some((i) => i.taskId === multiWeek.id && i.time === "09:30"), true);
   } finally {
     employee.close();
     store.close();

@@ -1,9 +1,32 @@
 import { beijingParts, beijingTimestamp } from "./time";
 
+export type ScheduleRepeatScope = {
+  /** 生效星期（0=周日..6=周六）；省略或为空表示每天都生效。 */
+  weekdays?: number[];
+  /** 可选开始日期（YYYY-MM-DD，包含当天）；省略表示立即可生效。 */
+  startDate?: string;
+  /** 可选结束日期（YYYY-MM-DD，包含当天）；省略表示一直重复；与 startDate 相同时即“仅某一天内重复”。 */
+  endDate?: string;
+};
+
 export type ScheduleRepeat =
-  | { kind: "interval"; everyMinutes: number }
-  | { kind: "daily"; time: string }
-  | { kind: "weekly"; weekday: number; time: string };
+  | (ScheduleRepeatScope & {
+      kind: "interval";
+      everyMinutes: number;
+      /** 每日生效起始时间（HH:mm，可选）。 */
+      windowStart?: string;
+      /** 每日生效结束时间（HH:mm，可选，包含端点）。 */
+      windowEnd?: string;
+    })
+  | (ScheduleRepeatScope & {
+      kind: "daily";
+      time: string;
+    })
+  | (ScheduleRepeatScope & {
+      kind: "weekly";
+      weekday: number;
+      time: string;
+    });
 
 export type ExplicitScheduleLike = {
   dueAt: number;
@@ -215,13 +238,145 @@ export function buildMonthGrid(year: number, month: number): CalendarGridCell[] 
   return cells;
 }
 
+export function repeatWeekdays(repeat?: ScheduleRepeat | null): number[] | null {
+  if (!repeat) return null;
+  if (Array.isArray(repeat.weekdays) && repeat.weekdays.length) {
+    const clean = [...new Set(repeat.weekdays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))].sort((a, b) => a - b);
+    if (clean.length === 7) return null;
+    if (clean.length > 0) return clean;
+  }
+  if (repeat.kind === "weekly" && Number.isInteger(repeat.weekday) && repeat.weekday >= 0 && repeat.weekday <= 6) {
+    return [repeat.weekday];
+  }
+  return null;
+}
+
+function formatWeekdaysScope(weekdays: number[] | null) {
+  if (!weekdays || weekdays.length === 7) return "每天";
+  const key = weekdays.join(",");
+  if (key === "1,2,3,4,5") return "工作日";
+  if (key === "0,6") return "周末";
+  if (weekdays.length === 1) return `每${WEEKDAY_FULL[weekdays[0]] || "周"}`;
+  // 按周一..周日顺序展示更符合中文习惯
+  const ordered = [...weekdays].sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7));
+  return `每周${ordered.map((d) => WEEKDAY_SHORT[d]).join("、")}`;
+}
+
+function formatDateBoundSuffix(repeat: ScheduleRepeat) {
+  const start = repeat.startDate;
+  const end = repeat.endDate;
+  if (start && end && start === end) return `${start} 当日`;
+  if (start && end) return `${start} 至 ${end}`;
+  if (start) return `${start} 起`;
+  if (end) return `至 ${end}`;
+  return "";
+}
+
 export function formatRepeatLabel(repeat?: ScheduleRepeat | null) {
   if (!repeat) return "仅一次";
-  if (repeat.kind === "daily") return `每天 ${repeat.time}`;
-  if (repeat.kind === "weekly") return `每${WEEKDAY_FULL[repeat.weekday] || "周"} ${repeat.time}`;
+  const singleDay = !!(repeat.startDate && repeat.endDate && repeat.startDate === repeat.endDate);
+  const scopeText = singleDay ? `${repeat.startDate} 当日` : formatWeekdaysScope(repeatWeekdays(repeat));
+  const dateNote = singleDay ? "" : formatDateBoundSuffix(repeat);
+  if (repeat.kind === "daily" || repeat.kind === "weekly") {
+    const core = `${scopeText} ${repeat.time}`;
+    return dateNote ? `${core}（${dateNote}）` : core;
+  }
   const mins = repeat.everyMinutes;
-  if (mins >= 60 && mins % 60 === 0) return `每 ${mins / 60} 小时`;
-  return `每 ${mins} 分钟`;
+  const step = mins >= 60 && mins % 60 === 0 ? `每 ${mins / 60} 小时` : `每 ${mins} 分钟`;
+  const win = repeat.windowStart || repeat.windowEnd
+    ? ` ${repeat.windowStart || "00:00"}–${repeat.windowEnd || "23:59"}`
+    : "";
+  const core = `${scopeText}${win} · ${step}`;
+  return dateNote ? `${core}（${dateNote}）` : core;
+}
+
+export function isRepeatAllowedOnDate(repeat: ScheduleRepeat, dateKey: string) {
+  if (repeat.startDate && dateKey < repeat.startDate) return false;
+  if (repeat.endDate && dateKey > repeat.endDate) return false;
+  const allowed = repeatWeekdays(repeat);
+  if (allowed && !allowed.includes(beijingWeekdayOfDate(dateKey))) return false;
+  return true;
+}
+
+function intervalDayWindow(
+  repeat: Extract<ScheduleRepeat, { kind: "interval" }>,
+  dateKey: string,
+  dayStart: number,
+  dayEnd: number,
+): { winStart: number; winEnd: number; hasWindow: boolean } | null {
+  const parsed = parseDateKey(dateKey);
+  if (!parsed) return null;
+  const startClock = repeat.windowStart ? parseTimeKey(repeat.windowStart) : null;
+  const endClock = repeat.windowEnd ? parseTimeKey(repeat.windowEnd) : null;
+  const winStart = startClock
+    ? beijingTimestamp(parsed.year, parsed.month - 1, parsed.day, startClock.hour, startClock.minute)
+    : dayStart;
+  const winEnd = endClock
+    ? beijingTimestamp(parsed.year, parsed.month - 1, parsed.day, endClock.hour, endClock.minute)
+    : dayEnd - 1;
+  if (winEnd < winStart) return null;
+  return { winStart, winEnd, hasWindow: !!(startClock || endClock) };
+}
+
+/**
+ * Compute the next trigger timestamp (ms) for a repeat rule after `after`.
+ * Returns `null` when the repeat has an `endDate` and no further valid slot exists.
+ */
+export function nextRepeatDue(
+  repeat: ScheduleRepeat,
+  after: number,
+  opts: { inclusive?: boolean } = {},
+): number | null {
+  const minTs = opts.inclusive ? after : after + 1;
+  const startDayKey = beijingDateKey(after);
+  const effectiveStartDay = repeat.startDate && repeat.startDate > startDayKey ? repeat.startDate : startDayKey;
+  const startRange = beijingDayRange(effectiveStartDay);
+  if (!startRange) return null;
+
+  if (repeat.kind === "interval") {
+    const stepMs = Math.max(1, repeat.everyMinutes) * MINUTE_MS;
+    const unconstrained = !repeatWeekdays(repeat) && !repeat.windowStart && !repeat.windowEnd && !repeat.startDate && !repeat.endDate;
+    if (unconstrained) {
+      return opts.inclusive ? after : after + stepMs;
+    }
+    const maxDays = 400;
+    for (let i = 0; i < maxDays; i++) {
+      const dayStart = startRange.start + i * DAY_MS;
+      const dayEnd = dayStart + DAY_MS;
+      const dayKey = beijingDateKey(dayStart);
+      if (repeat.endDate && dayKey > repeat.endDate) return null;
+      if (!isRepeatAllowedOnDate(repeat, dayKey)) continue;
+      const win = intervalDayWindow(repeat, dayKey, dayStart, dayEnd);
+      if (!win) continue;
+      if (repeat.windowStart) {
+        const floor = !opts.inclusive && after >= win.winStart && after <= win.winEnd ? after + stepMs : minTs;
+        const lower = Math.max(win.winStart, floor);
+        const k = Math.max(0, Math.ceil((lower - win.winStart) / stepMs));
+        const slot = win.winStart + k * stepMs;
+        if (slot <= win.winEnd) return slot;
+      } else {
+        const floor = !opts.inclusive && dayKey === startDayKey ? after + stepMs : minTs;
+        const slot = Math.max(win.winStart, floor);
+        if (slot <= win.winEnd) return slot;
+      }
+    }
+    return null;
+  }
+
+  const clock = parseTimeKey(repeat.time);
+  if (!clock) return null;
+  const maxDays = 400;
+  for (let i = 0; i < maxDays; i++) {
+    const dayStart = startRange.start + i * DAY_MS;
+    const dayKey = beijingDateKey(dayStart);
+    if (repeat.endDate && dayKey > repeat.endDate) return null;
+    if (!isRepeatAllowedOnDate(repeat, dayKey)) continue;
+    const parsed = parseDateKey(dayKey);
+    if (!parsed) continue;
+    const at = beijingTimestamp(parsed.year, parsed.month - 1, parsed.day, clock.hour, clock.minute);
+    if (at >= minTs) return at;
+  }
+  return null;
 }
 
 export function formatScheduleRequest(repeat: ScheduleRepeat | undefined, dueAt: number, text: string) {
@@ -242,13 +397,23 @@ function excerptText(value: string | undefined, max = 220) {
   return chars.length > max ? chars.slice(0, max).join("") + "…" : clean;
 }
 
-function intervalSlotsOnDay(anchor: number, everyMinutes: number, dayStart: number, dayEnd: number) {
-  const stepMs = Math.max(1, everyMinutes) * MINUTE_MS;
-  if (dayEnd <= anchor) return null;
-  const kStart = Math.max(0, Math.ceil((dayStart - anchor) / stepMs));
+function intervalSlotsOnDay(
+  repeat: Extract<ScheduleRepeat, { kind: "interval" }>,
+  dueAt: number,
+  dateKey: string,
+  dayStart: number,
+  dayEnd: number,
+) {
+  if (!isRepeatAllowedOnDate(repeat, dateKey)) return null;
+  const win = intervalDayWindow(repeat, dateKey, dayStart, dayEnd);
+  if (!win || win.winEnd < dueAt) return null;
+  const stepMs = Math.max(1, repeat.everyMinutes) * MINUTE_MS;
+  const anchor = repeat.windowStart ? win.winStart : dueAt;
+  const lower = Math.max(win.winStart, dueAt);
+  const kStart = Math.max(0, Math.ceil((lower - anchor) / stepMs));
   const firstAt = anchor + kStart * stepMs;
-  if (firstAt >= dayEnd) return null;
-  const occurrenceCount = Math.floor((dayEnd - 1 - firstAt) / stepMs) + 1;
+  if (firstAt > win.winEnd) return null;
+  const occurrenceCount = Math.floor((win.winEnd - firstAt) / stepMs) + 1;
   const sampleTimes: string[] = [];
   const headCount = Math.min(occurrenceCount, 6);
   for (let i = 0; i < headCount; i++) {
@@ -268,14 +433,14 @@ function occurrenceOnDate(
   dayStart: number,
   dayEnd: number,
 ): { at: number; occurrenceCount?: number; sampleTimes?: string[] } | null {
+  if (!isRepeatAllowedOnDate(repeat, dateKey)) return null;
   if (repeat.kind === "interval") {
-    const slots = intervalSlotsOnDay(dueAt, repeat.everyMinutes, dayStart, dayEnd);
+    const slots = intervalSlotsOnDay(repeat, dueAt, dateKey, dayStart, dayEnd);
     return slots ? { at: slots.firstAt, occurrenceCount: slots.occurrenceCount, sampleTimes: slots.sampleTimes } : null;
   }
   const time = parseTimeKey(repeat.time);
   const parsed = parseDateKey(dateKey);
   if (!time || !parsed) return null;
-  if (repeat.kind === "weekly" && beijingWeekdayOfDate(dateKey) !== repeat.weekday) return null;
   const at = beijingTimestamp(parsed.year, parsed.month - 1, parsed.day, time.hour, time.minute);
   if (at < dayStart || at >= dayEnd || at < dueAt) return null;
   return { at };
@@ -382,7 +547,7 @@ export function projectScheduleDay(
 
     // Active repeating schedule: exact due date or future projected date
     if (dueAt >= dayStart && dueAt < dayEnd) {
-      const interval = repeat.kind === "interval" ? intervalSlotsOnDay(dueAt, repeat.everyMinutes, dayStart, dayEnd) : null;
+      const interval = repeat.kind === "interval" ? intervalSlotsOnDay(repeat, dueAt, dateKey, dayStart, dayEnd) : null;
       items.push({
         id: `scheduled:${task.id}:${dueAt}`,
         kind: "scheduled",
@@ -434,6 +599,9 @@ export function projectScheduleDay(
     if (consumedRuns.has(run)) continue;
     const task = allTasksById.get(run.taskId);
     const repeat = task?.schedule?.repeat || null;
+    // 周期任务执行完毕后 armSchedule 会把任务重设为 deferred，此时历史 run 本身已完成。
+    const rawRunStatus = run.status || task?.status || "done";
+    const runStatus = rawRunStatus === "deferred" && run.ended ? "done" : rawRunStatus;
     items.push({
       id: `run:${run.taskId}:${run.at}:${run.session || ""}`,
       kind: "run",
@@ -441,8 +609,8 @@ export function projectScheduleDay(
       title: task ? taskTitleOf(task) : excerptText(run.wake?.text, 80) || "定时会话记录",
       text: task?.text || run.wake?.text || "",
       request: task?.schedule?.request || task?.text || run.wake?.text || "",
-      status: run.status || task?.status || "done",
-      taskStatus: task?.status || run.status || "done",
+      status: runStatus,
+      taskStatus: task?.status || runStatus,
       at: run.at,
       time: beijingTimeKey(run.at),
       endedAt: run.ended || undefined,

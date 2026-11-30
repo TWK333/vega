@@ -55,9 +55,9 @@ import {
 import {
   beijingDateKey,
   beijingMonthKey,
-  beijingWeekdayOfDate,
   buildMonthGrid,
   formatScheduleRequest,
+  nextRepeatDue,
   parseDateKey,
   parseMonthKey,
   parseTimeKey,
@@ -2486,36 +2486,102 @@ export class Employee {
     const items = projectScheduleDay(s.tasks, s.runs as ScheduleRunLike[], dateKey);
     return { date: dateKey, items, total: items.length };
   }
+  private parseScheduleScopeInput(raw: Obj) {
+    let weekdays: number[] | undefined;
+    if (Array.isArray(raw.weekdays) && raw.weekdays.length) {
+      const clean = [...new Set(raw.weekdays.map(Number))];
+      assert(clean.every((d) => Number.isInteger(d) && d >= 0 && d <= 6), "生效星期需为 0–6 的整数");
+      clean.sort((a, b) => a - b);
+      if (clean.length < 7) weekdays = clean;
+    }
+    const rawStart = typeof raw.startDate === "string" ? raw.startDate.trim() : "";
+    const rawEnd = typeof raw.endDate === "string" ? raw.endDate.trim() : "";
+    let startDate: string | undefined;
+    let endDate: string | undefined;
+    if (rawStart) {
+      assert(parseDateKey(rawStart), "生效开始日期格式无效（应为 YYYY-MM-DD）");
+      startDate = rawStart;
+    }
+    if (rawEnd) {
+      assert(parseDateKey(rawEnd), "生效结束日期格式无效（应为 YYYY-MM-DD）");
+      endDate = rawEnd;
+    }
+    if (startDate && endDate) {
+      assert(endDate >= startDate, "生效结束日期不能早于开始日期");
+    }
+    return {
+      ...(weekdays ? { weekdays } : {}),
+      ...(startDate ? { startDate } : {}),
+      ...(endDate ? { endDate } : {}),
+    };
+  }
   private parseScheduleRepeatInput(raw: any): Repeat | undefined {
     if (raw === undefined || raw === null || raw === "") return undefined;
     assert(typeof raw === "object", "无效的重复周期配置");
     if (raw.kind === "none" || raw.kind === "once") return undefined;
+    const scope = this.parseScheduleScopeInput(raw);
     if (raw.kind === "daily") {
       const time = parseTimeKey(String(raw.time || ""));
       assert(time, "每日重复需要有效时间（HH:mm）");
-      return { kind: "daily", time: time.normalized };
+      return { kind: "daily", time: time.normalized, ...scope };
     }
     if (raw.kind === "weekly") {
-      const weekday = Number(raw.weekday);
       const time = parseTimeKey(String(raw.time || ""));
-      assert(Number.isInteger(weekday) && weekday >= 0 && weekday <= 6, "每周重复需要有效的星期（0–6）");
       assert(time, "每周重复需要有效时间（HH:mm）");
-      return { kind: "weekly", weekday, time: time.normalized };
+      const list = scope.weekdays?.length ? scope.weekdays : [Number(raw.weekday)];
+      assert(list.length > 0 && list.every((d) => Number.isInteger(d) && d >= 0 && d <= 6), "每周重复请至少选择一个星期");
+      return {
+        kind: "weekly",
+        weekday: list[0],
+        ...(list.length > 1 ? { weekdays: list } : {}),
+        time: time.normalized,
+        ...(scope.startDate ? { startDate: scope.startDate } : {}),
+        ...(scope.endDate ? { endDate: scope.endDate } : {}),
+      };
     }
     if (raw.kind === "interval") {
       const everyMinutes = Number(raw.everyMinutes);
       assert(Number.isInteger(everyMinutes) && everyMinutes >= 1 && everyMinutes <= 10080, "间隔分钟数需在 1–10080 之间");
-      return { kind: "interval", everyMinutes };
+      const rawWinStart = typeof raw.windowStart === "string" ? raw.windowStart.trim() : "";
+      const rawWinEnd = typeof raw.windowEnd === "string" ? raw.windowEnd.trim() : "";
+      let windowStart: string | undefined;
+      let windowEnd: string | undefined;
+      if (rawWinStart) {
+        const parsed = parseTimeKey(rawWinStart);
+        assert(parsed, "生效开始时段格式无效（应为 HH:mm）");
+        windowStart = parsed.normalized;
+      }
+      if (rawWinEnd) {
+        const parsed = parseTimeKey(rawWinEnd);
+        assert(parsed, "生效结束时段格式无效（应为 HH:mm）");
+        windowEnd = parsed.normalized;
+      }
+      if (windowStart && windowEnd) {
+        assert(windowEnd >= windowStart, "每日生效结束时间不能早于开始时间");
+      }
+      return {
+        kind: "interval",
+        everyMinutes,
+        ...scope,
+        ...(windowStart ? { windowStart } : {}),
+        ...(windowEnd ? { windowEnd } : {}),
+      };
     }
     assert(false, "不支持的重复周期类型");
   }
-  private parseScheduleTimestampInput(a: Obj): number | undefined {
-    if (a.date !== undefined || a.time !== undefined) {
-      const d = parseDateKey(String(a.date || ""));
-      const t = parseTimeKey(String(a.time || ""));
+  private parseScheduleTimestampInput(a: Obj, requireDateTime = true): number | undefined {
+    const rawDate = typeof a.date === "string" ? a.date.trim() : "";
+    const rawTime = typeof a.time === "string" ? a.time.trim() : "";
+    if (rawDate && rawTime) {
+      const d = parseDateKey(rawDate);
+      const t = parseTimeKey(rawTime);
       assert(d, "请选择有效日期（YYYY-MM-DD）");
       assert(t, "请选择有效时间（HH:mm）");
       return beijingTimestamp(d.year, d.month - 1, d.day, t.hour, t.minute);
+    }
+    if (requireDateTime && (a.date !== undefined || a.time !== undefined)) {
+      assert(parseDateKey(rawDate), "请选择有效日期（YYYY-MM-DD）");
+      assert(parseTimeKey(rawTime), "请选择有效时间（HH:mm）");
     }
     if (a.dueAt !== undefined && a.dueAt !== null) {
       const dueAt = Number(a.dueAt);
@@ -2530,15 +2596,12 @@ export class Employee {
       assert(requestedAt > now, "一次性定时会话的执行时间必须晚于当前时间");
       return requestedAt;
     }
-    if (requestedAt !== undefined && requestedAt > now) {
-      if (repeat.kind === "weekly") {
-        const dKey = beijingDateKey(requestedAt);
-        if (beijingWeekdayOfDate(dKey) === repeat.weekday) return requestedAt;
-        return nextDue(repeat, requestedAt - 1);
-      }
-      return requestedAt;
-    }
-    return nextDue(repeat, now);
+    const anchor = requestedAt !== undefined && requestedAt > now ? requestedAt : now;
+    const due = requestedAt !== undefined && requestedAt > now
+      ? nextRepeatDue(repeat, anchor, { inclusive: true })
+      : nextRepeatDue(repeat, now);
+    assert(due !== null, "当前设定的生效日期或时段内已无未来的触发时间，请调整日期或时段");
+    return due;
   }
   /** 从日程表新建定时会话，直接接入现有任务调度器。 */
   async createSchedule(a: Obj, owner: { name?: string } = {}, now = Date.now()) {
@@ -2547,7 +2610,7 @@ export class Employee {
     const text = a.text.trim();
     const title = typeof a.title === "string" && a.title.trim() ? a.title.trim() : undefined;
     const repeat = this.parseScheduleRepeatInput(a.repeat);
-    const requestedAt = this.parseScheduleTimestampInput(a);
+    const requestedAt = this.parseScheduleTimestampInput(a, !repeat);
     const dueAt = this.resolveScheduleDueAt(repeat, requestedAt, now);
     const request = formatScheduleRequest(repeat, dueAt, text);
     return this.update((s) => {
@@ -2622,20 +2685,24 @@ export class Employee {
       const repeat = "repeat" in a ? this.parseScheduleRepeatInput(a.repeat) : t.schedule.repeat;
       const hasTimeInput = a.date !== undefined || a.time !== undefined || a.dueAt !== undefined;
       let dueAt = t.schedule.dueAt;
-      if (hasTimeInput) {
-        const requestedAt = this.parseScheduleTimestampInput(a);
+      if (hasTimeInput || "repeat" in a) {
+        const requestedAt = hasTimeInput ? this.parseScheduleTimestampInput(a, !repeat) : undefined;
         if (a.enabled === false && !repeat && requestedAt !== undefined) {
           dueAt = requestedAt;
+        } else if (a.enabled === false && repeat) {
+          const next = nextRepeatDue(repeat, requestedAt && requestedAt > now ? requestedAt : now, { inclusive: !!(requestedAt && requestedAt > now) });
+          dueAt = next ?? requestedAt ?? dueAt;
         } else {
           dueAt = this.resolveScheduleDueAt(repeat, requestedAt, now);
         }
       } else if (a.enabled === true) {
         if (dueAt <= now) {
-          if (repeat) dueAt = nextDue(repeat, now);
-          else assert(false, "一次性定时会话已过期，请修改为未来的时间后再启用");
+          if (repeat) {
+            const next = nextRepeatDue(repeat, now);
+            assert(next !== null, "该重复规则的生效日期范围已结束，请延长结束日期后再启用");
+            dueAt = next;
+          } else assert(false, "一次性定时会话已过期，请修改为未来的时间后再启用");
         }
-      } else if ("repeat" in a && repeat && dueAt <= now) {
-        dueAt = nextDue(repeat, now);
       }
       t.schedule = {
         dueAt,
@@ -2864,13 +2931,20 @@ export class Employee {
   private armSchedule(task: Task, now: number) {
     const schedule = task.schedule;
     if (!schedule?.repeat) return;
-    if (!schedule.dueAt || schedule.dueAt <= now) schedule.dueAt = nextDue(schedule.repeat, now);
+    const upcoming = schedule.dueAt > now ? schedule.dueAt : nextRepeatDue(schedule.repeat, now);
     delete schedule.queuedFire;
+    if (!upcoming) {
+      task.status = "done";
+      task.nextCheckAt = 0;
+      task.finishedAt = now;
+      return;
+    }
+    schedule.dueAt = upcoming;
     task.status = "deferred";
-    task.nextCheckAt = schedule.dueAt;
+    task.nextCheckAt = upcoming;
     task.finishedAt = 0;
     task.completion = "";
-    task.checkpoint = `用户要求按这个周期重复：${schedule.request}。下一拍 ${beijingDateTime(schedule.dueAt)}，只做这一件。`;
+    task.checkpoint = `用户要求按这个周期重复：${schedule.request}。下一拍 ${beijingDateTime(upcoming)}，只做这一件。`;
   }
   async tick(now = Date.now()) {
     if (this.closed || this.deleting || this.deleted || this.resetting) return;
@@ -3016,8 +3090,13 @@ export class Employee {
             };
             t.proactive = true;
             if (t.schedule.repeat) {
-              t.schedule.dueAt = nextDue(t.schedule.repeat, now);
-              next = Math.min(next, t.schedule.dueAt);
+              const upcoming = nextRepeatDue(t.schedule.repeat, now);
+              if (upcoming) {
+                t.schedule.dueAt = upcoming;
+                next = Math.min(next, upcoming);
+              } else {
+                t.schedule.dueAt = now;
+              }
             }
             delete t.schedule.queuedFire;
           }
