@@ -11,6 +11,34 @@ export function vaultSite(value: unknown): string {
   return url.origin;
 }
 
+/**
+ * Normalize an optional `vault_get` target URL for condition verification.
+ * Accepts HTTP(S) URLs (strict origin via `vaultSite`) and SSH / Git SSH endpoints
+ * (`ssh://git@host/repo`, `git+ssh://...`, `git@host:org/repo.git`) without passwords or wildcards.
+ */
+export function vaultTarget(value: unknown): string {
+  assert(typeof value === "string" && value.length <= 2048, "服务地址必须是 2048 字符以内的字符串");
+  const text = value.trim();
+  if (!text) return "";
+  const scp = /^([a-zA-Z0-9._-]+)@(\[[^\]]+\]|[a-zA-Z0-9.-]+):([^\s?#]+)$/.exec(text);
+  if (scp && !/^[a-z][a-z\d+.-]*:\/\//i.test(text)) {
+    let url: URL;
+    try { url = new URL(`ssh://${scp[1]}@${scp[2]}/${scp[3].replace(/^\/+/, "")}`); }
+    catch { throw Error("SSH 服务地址无效，请检查主机名与仓库路径"); }
+    assert(!url.password && !!url.hostname && !url.hostname.includes("*"), "SSH 服务地址不能包含密码或通配符");
+    return `ssh://${url.hostname}${url.pathname === "/" ? "" : url.pathname}`;
+  }
+  if (/^(?:ssh|git\+ssh):\/\//i.test(text)) {
+    let url: URL;
+    try { url = new URL(text.replace(/^git\+ssh:\/\//i, "ssh://")); }
+    catch { throw Error("SSH 服务地址无效，请检查主机名与路径"); }
+    assert(url.protocol === "ssh:" && !url.password && !!url.hostname && !url.hostname.includes("*"), "SSH 服务地址不能包含密码或通配符");
+    const host = url.port ? `${url.hostname}:${url.port}` : url.hostname;
+    return `ssh://${host}${url.pathname === "/" ? "" : url.pathname}`;
+  }
+  return vaultSite(text);
+}
+
 export function assertCredentialInput(text: unknown) {
   assert(typeof text !== "string" || !/\[(?:credential )?redacted\]|\[withheld from transcript[^\]]*\]|__stored_secret__/i.test(text), "输入含脱敏占位符，不是真实凭据；本次未输入。请针对当前登录页面重新读取密码本，不能从历史记录复制占位符。");
 }

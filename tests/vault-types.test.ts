@@ -13,6 +13,7 @@ import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { KeyFiles, gitSshCommand, keyDir } from "../server/core/key-files";
 import { Redactor } from "../server/core/util";
+import { vaultTarget } from "../server/core/credentials";
 import { vaultCall } from "./public-call";
 
 const pem = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string;
@@ -99,4 +100,61 @@ test("on a local client the key file is written and removed by the client", asyn
   assert.deepEqual(calls[1], { job: "key", op: "remove", path });
   const old = new KeyFiles("/unused", { request: async () => ({ error: "Unknown operation" }) } as any);
   await assert.rejects(old.write("KEY\n", agent, new AbortController().signal), /版本过旧/);
+});
+
+test("vault_get accepts SSH and SCP-style Git URLs for ssh_key verification while rejecting passwords and wildcards", async () => {
+  assert.equal(
+    vaultTarget("ssh://git@git.tencent.com/databrain/front/intelligence-pc-v2.git"),
+    "ssh://git.tencent.com/databrain/front/intelligence-pc-v2.git",
+  );
+  assert.equal(
+    vaultTarget("git@git.tencent.com:databrain/front/intelligence-pc-v2.git"),
+    "ssh://git.tencent.com/databrain/front/intelligence-pc-v2.git",
+  );
+  assert.equal(
+    vaultTarget("git+ssh://git@github.com:22/org/repo.git?x=1#top"),
+    "ssh://github.com:22/org/repo.git",
+  );
+  assert.equal(vaultTarget("https://git.tencent.com/org/repo"), "https://git.tencent.com");
+  assert.throws(() => vaultTarget("ssh://git:secret@git.tencent.com/org/repo.git"), /密码/);
+  assert.throws(() => vaultTarget("ssh://git@*.tencent.com/org/repo.git"), /通配符/);
+  assert.throws(() => vaultTarget("ftp://git.tencent.com/org/repo.git"), /HTTP\(S\)/);
+
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  await store.put("config", { scenes: { lightweight: ["fixture/light"], coding: ["fixture/light"], computer: ["fixture/light"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { light: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } } } } } });
+  engine.catalog.resolve = async () => ({ selection: "fixture/light" } as any);
+  const seenUrls: string[] = [];
+  engine.providers.chat = async (_model, _system, messages) => {
+    const input = JSON.parse(messages[0].text!);
+    if (input.url) seenUrls.push(input.url);
+    return { role: "assistant", calls: [{ id: "check", name: "check_credential_use", arguments: { allowed: true, reason: "符合 SSH 仓库条件" } }] };
+  };
+  const employee = await engine.employee.for((await engine.employee.create({ name: "A" }, "alice")).id);
+  try {
+    const entry = await employee.vault.save({ type: "ssh_key", name: "tencent-git", condition: "拉取 git.tencent.com 仓库", content: pem });
+    const job = (await employee.execute("", { action: "add", kind: "todo", text: "clone intelligence-pc-v2" })).value.id;
+    await employee.update((state) => { state.tasks[0].status = "running"; });
+    const session = await store.newSession({ cwd: ".", scene: "coding", employeeId: employee.employeeId, taskId: job });
+    employee.busy.set(job, { session: session.id, computer: false });
+    engine.redactors.set(session.id, new Redactor());
+    const tools = await Tools.create(engine, session, await engine.config(session), new AbortController().signal, () => {});
+    for (const url of [
+      "ssh://git@git.tencent.com/databrain/front/intelligence-pc-v2.git",
+      "git@git.tencent.com:databrain/front/intelligence-pc-v2.git",
+    ]) {
+      const got = await tools.execute(
+        { id: "get", ...vaultCall({ action: "get", id: entry.id, text: "克隆仓库", url }) },
+        { supportsImages: true } as any,
+      );
+      assert.equal(got.secret, undefined);
+      assert.equal(got.value.GIT_SSH_COMMAND, gitSshCommand(got.value.keyFile));
+    }
+    assert.deepEqual(seenUrls, [
+      "ssh://git.tencent.com/databrain/front/intelligence-pc-v2.git",
+      "ssh://git.tencent.com/databrain/front/intelligence-pc-v2.git",
+    ]);
+    await tools.close();
+  } finally { employee.busy.clear(); await engine.close(); await store.close(); }
 });

@@ -39,5 +39,6 @@ export async function verifyVaultUse(engine: Engine, entry: { name: string; cond
   assert(decision.allowed, "当前条件不适合取用这条凭据：" + decision.reason.slice(0, 300));
   const pageUrl = decision.pageUrl || (context.pages.length === 1 ? context.pages[0].url : undefined);
   if (context.pages.length) assert(context.pages.some((page) => page.url === pageUrl), "未能确认凭据适用的当前页面，未读取凭据");
-  return pageUrl || context.url ? vaultSite(pageUrl || context.url) : "";
+  const target = pageUrl || context.url;
+  return target && /^https?:\/\//i.test(target) ? vaultSite(target) : "";
 }

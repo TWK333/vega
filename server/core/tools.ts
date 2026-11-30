@@ -19,7 +19,7 @@ import { explicitShellDirectory, assertShellCommand, isReadOnlyShellProbe } from
 import sharp from "sharp";
 import { archiveSlice, readPath, textSlice } from "./file-read";
 import { materializeSkill, skillEntry, skillKind } from "./skills";
-import { credentialValues, vaultSite, type CredentialBinding } from "./credentials";
+import { credentialValues, vaultSite, vaultTarget, type CredentialBinding } from "./credentials";
 import { verifyVaultUse } from "./vault-use";
 import { VAULT_USAGE } from "./vault";
 import { KeyFiles, gitSshCommand, keyDir } from "./key-files";
@@ -657,7 +657,7 @@ export class Tools {
     });
     const previousUse = typeof entry.usedFor === "string" && entry.usedFor.trim() ? entry.usedFor.trim().slice(0, 200) : undefined;
     const updatedAfterLastUse = typeof entry.updatedAt === "number" && (!entry.usedAt || entry.updatedAt > entry.usedAt);
-    const scope = await verifyVaultUse(this.engine, { name: entry.name, condition: entry.condition }, { purpose: a.text || (""), task, ...(a.url ? { url: vaultSite(a.url) } : {}), ...(previousUse ? { previousUse } : {}), ...(updatedAfterLastUse ? { updatedAfterLastUse: true } : {}), pages }, this.signal, usageScope(this.session));
+    const scope = await verifyVaultUse(this.engine, { name: entry.name, condition: entry.condition }, { purpose: a.text || (""), task, ...(a.url ? { url: vaultTarget(a.url) } : {}), ...(previousUse ? { previousUse } : {}), ...(updatedAfterLastUse ? { updatedAfterLastUse: true } : {}), pages }, this.signal, usageScope(this.session));
     this.signal.throwIfAborted();
     const latest = (await vault.list()).find((item) => item.id === entry.id);
     assert(latest?.name === entry.name && latest?.condition === entry.condition, "凭据使用条件已变化，请重新核对");
