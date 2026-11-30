@@ -20,7 +20,7 @@ export type EventsOptions = {
   replayEvents?: number;
 };
 /** Only the conversation(s) a page shows need token streams and per-tool detail. */
-const STREAM = new Set(["text_delta", "thinking_delta", "tool_start", "context_budget"]);
+const STREAM = new Set(["text_delta", "thinking_delta", "tool_start", "tool_parallel", "context_budget"]);
 const DELTAS = new Set(["text_delta", "thinking_delta"]);
 const SOFT_BUFFER = 1 << 20,
   HARD_BUFFER = 8 << 20;

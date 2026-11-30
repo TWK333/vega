@@ -48,6 +48,7 @@ const caption = (item) => toolCaption(item);
           <span class="step-icon" aria-hidden="true">{{ icon(m) }}</span>
           <span class="step-name" :title="caption(m)">{{ caption(m) }}</span>
           <span v-if="m.active" class="spinner" role="status" aria-label="进行中"></span>
+          <span v-if="m.batchSize > 1" class="step-parallel" :title="`同轮并发 ${m.batchSize} 项`">并发×{{ m.batchSize }}</span>
           <span v-else class="hint">结果未确认</span>
         </div>
         <details v-else class="tool-step" :class="{ failed: m.error }">
@@ -55,6 +56,7 @@ const caption = (item) => toolCaption(item);
             <span class="step-icon" aria-hidden="true">{{ icon(m) }}</span>
             <span class="step-name" :title="caption(m)">{{ caption(m) }}</span>
             <span v-if="m.error" class="step-failed" role="img" aria-label="失败"></span>
+            <span v-if="m.batchSize > 1" class="step-parallel" :title="`同轮并发 ${m.batchSize} 项`">并发×{{ m.batchSize }}</span>
             <span v-if="hasBody(m)" class="step-chevron" aria-hidden="true">▸</span>
           </summary>
           <pre v-if="m.text">{{ m.text }}</pre>

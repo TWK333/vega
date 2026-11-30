@@ -2593,6 +2593,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     tools.batchCalls = calls;
     tools.batchOutcomes = output;
     const done: Promise<void>[] = [];
+    const activeIds = new Set<string>();
     const needsSlot = (name: string) => !["spawn_agent", "interrupt_agent", "bash_poll", "code_agent", "browser_agent"].includes(name);
     for (const [i, c] of calls.entries()) {
       done.push(
@@ -2626,9 +2627,17 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               );
               const isPhaseCall = !!runPhase && offered.has(c.name) && (c.name === "code_agent" || c.name === "browser_agent") && !Object.hasOwn(c.arguments, "__invalidJson");
               if (!isPhaseCall) {
+                activeIds.add(c.id);
                 this.emit({ type: "tool_start", session: tools.session.id, data: c });
+                if (activeIds.size >= 2) {
+                  this.emit({ type: "tool_parallel", session: tools.session.id, data: { ids: [...activeIds] } });
+                }
               }
-              output[i] = isPhaseCall ? await runPhase!(c, i) : offered.has(c.name) ? await tools.execute(c, model) : denied(c.name);
+              try {
+                output[i] = isPhaseCall ? await runPhase!(c, i) : offered.has(c.name) ? await tools.execute(c, model) : denied(c.name);
+              } finally {
+                activeIds.delete(c.id);
+              }
               onSettled?.(i, output[i]);
             } finally {
               if (needsSlot(c.name)) release();
@@ -2712,17 +2721,23 @@ export function dependencies(raw: any, index: number) {
 const CLOSEOUT_PREFIX = new Set(["task_progress", "memory_propose"]);
 const isPhaseName = (name: string) => name === "code_agent" || name === "browser_agent";
 const isPhaseParallelSafe = (name: string) =>
-  ["read", "workspace_probe", "context_budget", "recall", "search_context", "acp_status", "task_progress"].includes(name);
+  ["read", "glob", "grep", "polaris", "workspace_probe", "context_budget", "recall", "search_context", "acp_status", "task_progress", "memory_search", "vault_list"].includes(name);
 const isWorkspaceTool = (name: string) => ["bash", "write", "edit", "bash_poll"].includes(name);
 const barrier = (name: string) =>
   !CHROME_TOOLS.has(name) && ![
     "read",
+    "glob",
+    "grep",
+    "polaris",
     "workspace_probe",
     "write",
     "edit",
     "bash",
     "bash_poll",
     "spawn_agent",
+    "task_progress",
+    "memory_search",
+    "vault_list",
     "context_budget",
     "recall",
     "search_context",
@@ -2774,6 +2789,12 @@ async function conflicts(
   }
   if (barrier(a.name) || barrier(b.name)) return true;
   if (CHROME_TOOLS.has(a.name) && CHROME_TOOLS.has(b.name)) return true;
+  if (a.name === "task_progress" && b.name === "task_progress") return true;
+  const isSearch = (n: string) => n === "glob" || n === "grep" || n === "polaris";
+  const isMutation = (n: string) => n === "write" || n === "edit";
+  if ((isSearch(a.name) && isMutation(b.name)) || (isMutation(a.name) && isSearch(b.name))) {
+    return true;
+  }
   if (
     ["read", "write", "edit"].includes(a.name) &&
     ["read", "write", "edit"].includes(b.name) &&

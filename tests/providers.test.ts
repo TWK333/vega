@@ -995,7 +995,12 @@ test("parallel tool calls enable parallel_tool_calls on Responses and keep tool 
   const compModel = model("openai-completions", "https://example.test/v1");
   compModel.supportsImages = true;
   const compReq = await bodyFor(compModel, "sys", rows, [tool]);
+  assert.equal(compReq.body.parallel_tool_calls, true);
   const roles = compReq.body.messages.map((m: any) => m.role);
   assert.deepEqual(roles, ["system", "user", "assistant", "tool", "tool", "user"]);
   assert.equal(compReq.body.messages.at(-1).content.filter((c: any) => c.type === "image_url").length, 2);
+
+  const cbModel = model("codebuddy", "https://example.test/v1");
+  const cbReq = await bodyFor(cbModel, "sys", rows, [tool]);
+  assert.equal(cbReq.body.parallel_tool_calls, undefined);
 });

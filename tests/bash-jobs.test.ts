@@ -26,8 +26,8 @@ import { shell } from "../server/core/tools";
 
 afterEach(() => resetBashJobs());
 
-test("bash yield is 60s and finished jobs stay pending until delivered", async () => {
-  assert.equal(BASH_YIELD_SECS, 60);
+test("bash yield is 15s and finished jobs stay pending until delivered", async () => {
+  assert.equal(BASH_YIELD_SECS, 15);
   assert.equal(BASH_JOB_KEEP_MS, 60_000);
   const session = "s1";
   const job = createBashJob({ session, waitable: true, timeoutSecs: 120, kill: () => {} });

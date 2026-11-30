@@ -148,12 +148,22 @@ export function timelineOf(messages, modelState = {}) {
   const groups = [];
   const completedCalls = new Set(messages.filter((message) => message.role === "tool").map((message) => message.callId));
   const callById = new Map();
-  for (const message of messages)
-    for (const call of message.calls || [])
-      if (call?.id) callById.set(call.id, call);
+  const batchByCallId = new Map();
+  for (const message of messages) {
+    const count = message.calls?.length || 0;
+    for (const call of message.calls || []) {
+      if (call?.id) {
+        callById.set(call.id, call);
+        if (count > 1) batchByCallId.set(call.id, count);
+      }
+    }
+  }
   let previousRole = "";
-  const withArgs = (item, call) =>
-    call?.arguments != null && item.arguments == null ? { ...item, arguments: call.arguments } : item;
+  const withArgs = (item, call) => {
+    const batchSize = batchByCallId.get(item.callId || item.id);
+    const next = call?.arguments != null && item.arguments == null ? { ...item, arguments: call.arguments } : item;
+    return batchSize > 1 ? { ...next, batchSize } : next;
+  };
   const addProcess = (item) => {
     const last = groups.at(-1);
     if (last?.kind === "process") last.items.push(item);
@@ -185,7 +195,7 @@ export function timelineOf(messages, modelState = {}) {
       }
       for (const call of m.calls || [])
         if (!completedCalls.has(call.id))
-          addProcess({ role: "tool", id: call.id, name: call.name, arguments: call.arguments, pending: true });
+          addProcess({ role: "tool", id: call.id, name: call.name, arguments: call.arguments, pending: true, ...(m.calls.length > 1 ? { batchSize: m.calls.length } : {}) });
     }
     previousRole = m.role;
   }
@@ -246,7 +256,7 @@ export function toolKind(name = "") {
   if (/^(?:read|read_file|read_image)$/.test(base)) return "read";
   if (/^(?:edit|write|apply_patch|multi_edit)$/.test(base)) return "edit";
   if (/^(?:delete|remove|delete_file)$/.test(base)) return "delete";
-  if (/^(?:search|grep|glob|find|list_files)$/.test(base)) return "search";
+  if (/^(?:search|grep|glob|find|list_files|polaris)$/.test(base)) return "search";
   if (/^(?:bash|shell|execute|exec)$/.test(base)) return "execute";
   if (/^(?:think|thinking)$/.test(base)) return "think";
   if (/^(?:fetch|web_fetch|http_fetch)$/.test(base)) return "fetch";
@@ -258,7 +268,7 @@ const DETAIL_KEYS = {
   read: ["path", "file", "target"],
   edit: ["path", "file"],
   delete: ["path", "file"],
-  search: ["pattern", "query", "glob", "path"],
+  search: ["task", "pattern", "query", "glob", "path", "root"],
   fetch: ["url", "uri", "href"],
   tool: ["command", "path", "query", "url", "prompt"],
 };
@@ -341,6 +351,11 @@ export function processSummary(items) {
 }
 
 export function processLiveLines(items, wrap = (text) => text.split("\n")) {
+  const activeTools = items.filter((item) => item.role === "tool" && item.active);
+  if (activeTools.length >= 2) {
+    const names = activeTools.slice(-2).map((item) => toolCaption(item, 64));
+    return [`并发进行中 (${activeTools.length} 项) · ${names.join(" | ")}`];
+  }
   let lines = [];
   for (let i = items.length - 1; i >= 0 && lines.length < 2; i--) {
     const item = items[i];

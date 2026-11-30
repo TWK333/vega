@@ -219,3 +219,59 @@ test("distinct new files, remote localAgent files, bash_poll jobs, and spawn_age
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("glob/grep/polaris/task_progress run in parallel and emit tool_parallel while staying ordered with mutations", async () => {
+  const events: any[] = [];
+  const engine = { emit: (e: any) => events.push(e) } as any;
+  let active = 0;
+  let peak = 0;
+  const tools = {
+    session: { id: "s-par", cwd: process.cwd(), localAgent: true },
+    signal: new AbortController().signal,
+    execute: async () => {
+      peak = Math.max(peak, ++active);
+      await new Promise((r) => setTimeout(r, 15));
+      active--;
+      return { value: {} };
+    },
+  } as any;
+
+  await Engine.prototype.batch.call(
+    engine,
+    tools,
+    [
+      call("p", "task_progress", { plan: [] }),
+      call("g1", "grep", { path: "/repo", pattern: "a" }),
+      call("g2", "glob", { path: "/repo", pattern: "*.ts" }),
+      call("pol", "polaris", { root: "/repo", task: "find" }),
+    ],
+    {} as any,
+    new Set(["task_progress", "grep", "glob", "polaris"]),
+  );
+  assert.equal(peak, 4, "task_progress, grep, glob, and polaris must overlap concurrently");
+  assert(events.some((e) => e.type === "tool_parallel" && Array.isArray(e.data?.ids) && e.data.ids.length >= 2));
+
+  // Search tools must still serialize with file mutations so searches never observe half-written edits.
+  const order: string[] = [];
+  const orderedTools = {
+    session: { id: "s-ord", cwd: process.cwd(), localAgent: true },
+    signal: new AbortController().signal,
+    execute: async (c: Call) => {
+      order.push(c.id + ":start");
+      await new Promise((r) => setTimeout(r, 10));
+      order.push(c.id + ":end");
+      return { value: {} };
+    },
+  } as any;
+  await Engine.prototype.batch.call(
+    { emit: () => {} } as any,
+    orderedTools,
+    [
+      call("e1", "edit", { path: "/repo/a.ts", edits: [] }),
+      call("g1", "grep", { path: "/repo", pattern: "foo" }),
+    ],
+    {} as any,
+    new Set(["edit", "grep"]),
+  );
+  assert.deepEqual(order, ["e1:start", "e1:end", "g1:start", "g1:end"]);
+});

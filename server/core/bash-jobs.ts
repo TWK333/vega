@@ -1,7 +1,7 @@
-/** Background bash jobs: 10s yield, explicit polls and automatic result delivery. */
+/** Background bash jobs: 15s yield, explicit polls and automatic result delivery. */
 import type { BackgroundResult } from "./background-result";
 
-export const BASH_YIELD_SECS = 60;
+export const BASH_YIELD_SECS = 15;
 export const BASH_JOB_KEEP_MS = 60_000;
 
 export type BashPoll =

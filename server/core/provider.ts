@@ -506,7 +506,7 @@ export async function bodyFor(
   body.stream_options = { include_usage: true };
   if (api === "openai-completions" && new URL(model.baseURL).origin === "https://openrouter.ai")
     body.usage = { ...object(body.usage), include: true };
-  if (tools.length)
+  if (tools.length) {
     body.tools = tools.map((t) => ({
       type: "function",
       function: {
@@ -515,6 +515,10 @@ export async function bodyFor(
         parameters: t.parameters,
       },
     }));
+    if (api !== "codebuddy" && body.parallel_tool_calls === undefined) {
+      body.parallel_tool_calls = true;
+    }
+  }
   if (api === "codebuddy") {
     body.max_tokens = budget;
     delete body.max_completion_tokens;

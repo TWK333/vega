@@ -1123,6 +1123,15 @@ function handleEvent(event) {
     case "tool_start":
       activeTools.value.push(event.data);
       break;
+    case "tool_parallel": {
+      const ids = new Set(event.data?.ids || []);
+      if (ids.size >= 2) {
+        activeTools.value = activeTools.value.map((t) =>
+          ids.has(t.id) ? { ...t, parallel: true, batchSize: Math.max(t.batchSize || 0, ids.size) } : t,
+        );
+      }
+      break;
+    }
     case "tool_end":
       activeTools.value = activeTools.value.filter(
         (t) => t.id !== event.data.call.id,
