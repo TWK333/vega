@@ -44,7 +44,7 @@ function createHarness(overrides = {}) {
   let tab = { id: 11, windowId: 5, url: 'https://example.com', title: 'Example', active: true, status: 'complete', groupId: -1, incognito: false };
   let win = { id: 5, state: 'normal', incognito: false };
   const chrome = {
-    downloads: { search: async () => [] },
+    downloads: { search: async () => [], ...overrides.downloads },
     extension: { isAllowedIncognitoAccess: async () => true },
     storage: { session: { get: async () => ({}), set: async () => {} }, local: { get: async () => ({}), set: async () => {} } },
     tabs: {
@@ -954,4 +954,147 @@ test('serial cursor animations are deducted from command timeout budget and noti
   assert.ok(totalExtended >= 130, `expected onExtend credit >= 130ms, got ${totalExtended}`);
   assert.ok(cursorOrder.indexOf('moveTo:end') < cursorOrder.indexOf('clickAnim:start'), 'cursor animations remain serial');
   assert.ok(cursorOrder.indexOf('clickAnim:end') < cursorOrder.indexOf('mousePressed'), 'cursor click animation completes before mousePressed');
+});
+
+test('concurrent view screenshots in the same window overlap DOM observe but serialize tab activation + captureScreenshot', async () => {
+  const tabsList = [
+    { id: 11, windowId: 5, url: 'https://a.example', title: 'A', active: true, status: 'complete', groupId: -1, incognito: false },
+    { id: 12, windowId: 5, url: 'https://b.example', title: 'B', active: false, status: 'complete', groupId: -1, incognito: false },
+  ];
+  let activeObserves = 0, peakObserves = 0;
+  let activeShots = 0, peakShots = 0;
+  let releaseObserves;
+  const bothObserving = new Promise(resolve => { releaseObserves = resolve; });
+  const shotActiveMatches = [];
+
+  const { scope } = createHarness({
+    tabs: {
+      query: async () => tabsList.map(t => ({ ...t })),
+      get: async id => ({ ...tabsList.find(t => t.id === id) }),
+      update: async (id, props) => {
+        if (props.active) {
+          for (const t of tabsList) t.active = t.id === id;
+        }
+        const target = tabsList.find(t => t.id === id);
+        Object.assign(target, props);
+        return { ...target };
+      },
+    },
+    onCdp: async (method, params) => {
+      const expr = String(params?.expression || '');
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.observe(')) {
+        activeObserves++;
+        peakObserves = Math.max(peakObserves, activeObserves);
+        if (peakObserves >= 2) releaseObserves();
+        await Promise.race([bothObserving, new Promise(r => setTimeout(r, 80))]);
+        activeObserves--;
+        return { result: { value: { url: 'https://example', title: 'T', readyState: 'complete', viewport: [1280, 800, 1], scroll: [0, 0, 1280, 800], items: [], text: 'ok', observeMs: 5 } } };
+      }
+      if (method === 'Page.captureScreenshot') {
+        activeShots++;
+        peakShots = Math.max(peakShots, activeShots);
+        const activeTab = tabsList.find(t => t.active);
+        const beforeActiveId = activeTab?.id;
+        await new Promise(r => setTimeout(r, 40));
+        const afterActiveId = tabsList.find(t => t.active)?.id;
+        shotActiveMatches.push(beforeActiveId === afterActiveId);
+        activeShots--;
+        return { data: `shot-${beforeActiveId}` };
+      }
+      return undefined;
+    },
+  });
+
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  assert.equal(tabs.length, 2);
+
+  const [viewA, viewB] = await Promise.all([
+    scope.__exec('view', { tabTag: tabs[0].tag, viewOpts: { screenshot: true } }),
+    scope.__exec('view', { tabTag: tabs[1].tag, viewOpts: { screenshot: true } }),
+  ]);
+
+  assert.equal(peakObserves, 2, 'DOM observe on different tabs must overlap in parallel');
+  assert.equal(peakShots, 1, 'same-window screenshots must serialize so tabs do not steal active focus mid-capture');
+  assert.deepEqual(shotActiveMatches, [true, true], 'active tab must stay unchanged throughout captureScreenshot');
+  assert.equal(viewA.screenshotB64, 'shot-11');
+  assert.equal(viewB.screenshotB64, 'shot-12');
+});
+
+test('download op uses chrome.downloads.download silently, waits via onChanged, and validates inputs', async () => {
+  const started = [];
+  const items = new Map();
+  const onChanged = {
+    listeners: [],
+    addListener(fn) { this.listeners.push(fn); },
+    removeListener(fn) { this.listeners = this.listeners.filter(f => f !== fn); },
+    emit(...args) { for (const fn of [...this.listeners]) fn(...args); },
+  };
+  let nextId = 70;
+  const { scope } = createHarness({
+    downloads: {
+      download: async opts => {
+        const id = ++nextId;
+        started.push(opts);
+        const rec = {
+          id,
+          url: opts.url,
+          finalUrl: opts.url,
+          filename: `/tmp/downloads/${opts.filename || 'proto.jpg'}`,
+          state: 'in_progress',
+          bytesReceived: 128,
+          totalBytes: 4096,
+          startTime: new Date().toISOString(),
+          endTime: '',
+          error: '',
+          paused: false,
+          canResume: false,
+          exists: true,
+          danger: 'safe',
+          mime: 'image/jpeg',
+          incognito: false,
+        };
+        items.set(id, rec);
+        if (!opts.url.includes('slow')) {
+          setTimeout(() => {
+            rec.state = 'complete';
+            rec.bytesReceived = 4096;
+            rec.endTime = new Date().toISOString();
+            onChanged.emit({ id, state: { current: 'complete' } });
+          }, 20);
+        }
+        return id;
+      },
+      search: async q => (q.id !== undefined ? (items.has(q.id) ? [{ ...items.get(q.id) }] : []) : [...items.values()]),
+      onChanged,
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+
+  const ok = await scope.__exec('download', { url: 'https://tapd.example/img/proto', filename: 'proto.jpg', waitMs: 2000 });
+  assert.equal(ok.downloadId, '71');
+  assert.equal(ok.download.state, 'complete');
+  assert.equal(ok.download.path, '/tmp/downloads/proto.jpg');
+  assert.equal(ok.downloads.length, 1);
+  assert.equal(ok.timedOut, undefined);
+  assert.deepEqual({ ...started[0] }, {
+    url: 'https://tapd.example/img/proto',
+    filename: 'proto.jpg',
+    saveAs: false,
+    conflictAction: 'uniquify',
+  });
+  assert.equal(onChanged.listeners.length, 0, 'onChanged listener cleaned up after completion');
+
+  const slow = await scope.__exec('download', { url: 'https://tapd.example/img/slow', waitMs: 60 });
+  assert.equal(slow.downloadId, '72');
+  assert.equal(slow.download.state, 'in_progress');
+  assert.equal(slow.timedOut, true);
+  assert.match(slow.notice, /browser_debug/);
+  assert.equal(onChanged.listeners.length, 0, 'onChanged listener cleaned up after timeout');
+
+  await assert.rejects(scope.__exec('download', { url: 'file:///etc/passwd' }), /HTTP\(S\)/);
+  await assert.rejects(scope.__exec('download', { url: 'https://tapd.example/a', filename: '../evil.jpg' }), /安全文件名/);
+  await assert.rejects(scope.__exec('download', { url: 'https://tapd.example/a', filename: 'sub/a.jpg' }), /安全文件名/);
 });

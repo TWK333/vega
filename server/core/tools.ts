@@ -104,6 +104,43 @@ const schema = (
 const string = { type: "string" },
   integer = { type: "integer" },
   positive = { type: "integer", minimum: 1 };
+
+type ImageCrop = { x: number; y: number; width: number; height: number };
+
+function parseImageCrop(raw: unknown): ImageCrop | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  assert(typeof raw === "object" && !Array.isArray(raw), "crop must be an object {x, y, width, height}");
+  const obj = raw as Obj;
+  const keys = Object.keys(obj);
+  if (!keys.length) return undefined;
+  if (
+    (obj.x === undefined || obj.x === null || obj.x === 0)
+    && (obj.y === undefined || obj.y === null || obj.y === 0)
+    && (obj.width === undefined || obj.width === null || obj.width === 0)
+    && (obj.height === undefined || obj.height === null || obj.height === 0)
+  ) {
+    return undefined;
+  }
+  const { x, y, width, height } = obj;
+  assert(
+    Number.isInteger(x) && x >= 0
+      && Number.isInteger(y) && y >= 0
+      && Number.isInteger(width) && width >= 1
+      && Number.isInteger(height) && height >= 1,
+    "crop requires integer x>=0, y>=0, width>=1, height>=1",
+  );
+  return { x, y, width, height };
+}
+
+function sniffImageBytes(data: Buffer): boolean {
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return true; // JPEG
+  if (data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a) return true; // PNG
+  if (data.length >= 6 && (data.subarray(0, 6).toString("ascii") === "GIF87a" || data.subarray(0, 6).toString("ascii") === "GIF89a")) return true; // GIF
+  if (data.length >= 12 && data.subarray(0, 4).toString("ascii") === "RIFF" && data.subarray(8, 12).toString("ascii") === "WEBP") return true; // WebP
+  if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) return true; // BMP
+  return false;
+}
+
 export class Tools {
 
   mcpPrompt = "";
@@ -280,7 +317,7 @@ export class Tools {
       ...(browser ? structuredClone(CHROME_TOOL_DEFINITIONS) : []),
       schema(
         "read",
-        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels. Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
+        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts. Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
         {
           path: string,
           offset: positive,
@@ -295,6 +332,18 @@ export class Tools {
               properties: { offset: positive, limit: positive },
               required: ["offset"],
             },
+          },
+          crop: {
+            type: "object",
+            description: "Optional pixel region to crop when reading an image (e.g. reading panels/small text of a large prototype image); coordinates are in the original image's pixel space (see width/height returned by read). Right/bottom edges beyond image bounds are clamped.",
+            properties: {
+              x: { type: "integer", minimum: 0 },
+              y: { type: "integer", minimum: 0 },
+              width: positive,
+              height: positive,
+            },
+            required: ["x", "y", "width", "height"],
+            additionalProperties: false,
           },
         },
         ["path"],
@@ -534,7 +583,7 @@ export class Tools {
       let offeredPhase = false;
       for (const [scene, name, desc] of [
         ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。子阶段历史隔离，task 须完整内联目标、绝对路径、基线 SHA、前段已改文件/restorePoint、授权边界与验收标准（不含凭据）；跨仓库/前后端按独立模块拆成 2–3 个可并发子阶段，勿把已授权流程按恢复只读/仅改不交/仅交不推逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
-        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成真实网页渲染观察、点击/切面板/填表、登录与截图取证。子阶段历史隔离，task 须完整内联目标 URL（带时效签名的临时链过期前先刷新）、tabTag、具体操作与要核实的事实（不含凭据）；同站点多页调研尽量单次连贯完成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
+        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成真实网页渲染观察、点击/切面板/填表、登录与截图取证。子阶段历史隔离，task 须完整内联目标 URL（带时效签名的临时链过期前先刷新）、tabTag、具体操作与要核实的完整清单（不含凭据）；小范围或前后依赖的同页连贯操作在单次调用中一气呵成，跨站点或同站点下多个互不依赖的独立页面/大模块可同批并发 2–3 个 browser_agent（各自新开独立标签并行执行）；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
       ] as const) {
         if (!sceneAvailable(this.config, scene)) continue;
         if (this.session.readOnly && (scene === "computer" || externalCoding(this.config))) continue;
@@ -572,7 +621,7 @@ export class Tools {
         items: { type: "integer", minimum: 1 },
         maxItems: 64,
         description:
-          "可选：必须先成功完成的本轮更早工具调用序号（从 1 开始）。无依赖时请直接省略（不要传空数组），独立调用会自动并行执行（最多同时 8 项；同文件写冲突、浏览器和互斥资源自动保序）。参数已知的依赖步骤可同轮提交；前置失败则本项自动跳过。UI/agent/MCP 结果须由模型审阅，不能作为自动前置。",
+          "可选：必须先成功完成的本轮更早工具调用序号（从 1 开始）。无依赖时请直接省略（不要传空数组），独立调用会自动并行执行（最多同时 8 项；多个 browser_agent 可跨独立标签并行，仅同文件写冲突、同一标签内 browser_* 和互斥资源自动保序）。参数已知的依赖步骤可同轮提交；前置失败则本项自动跳过。UI/agent/MCP 结果须由模型审阅，不能作为自动前置。",
       };
     }
     if (this.session.employeeId && !this.session.taskId)
@@ -1405,6 +1454,14 @@ export class Tools {
       await this.engine.store.grantBlob(match[1], this.session.id);
       if (blob.mime === "application/json")
         return { value: { path: `/api/blobs/${match[1]}`, ...archiveSlice(JSON.parse(Buffer.from(blob.data).toString("utf8")), a.offset, a.limit) } };
+      if (blob.mime.startsWith("image/")) {
+        return this.readImageData(Buffer.from(blob.data), a.path, a.crop, {
+          blobId: match[1],
+          mime: blob.mime,
+          url: `/api/blobs/${match[1]}`,
+        });
+      }
+      assert(!parseImageCrop(a.crop), "crop is only supported for image files");
       return {
         value: { path: a.path, url: `/api/blobs/${match[1]}` },
         images: [{ mime: blob.mime, blobId: match[1] }],
@@ -1420,11 +1477,20 @@ export class Tools {
       const path = files.readable(this.session, a.path), mime = files.mime(path);
       let data: Buffer;
       try { data = await files.read(path); } catch { throw Error("存档文件不存在（可能已随重置或清空聊天删除）：" + a.path); }
-      if (mime) return { value: { path, url: files.url(path) }, images: [{ mime, path, url: files.url(path) }] };
+      if (mime) {
+        return this.readImageData(data, path, a.crop, {
+          mime,
+          url: files.url(path),
+          filePath: path,
+        });
+      }
       // An attached file (server copy) reads like any server file below.
       if (files.attachment(path)) attachment = path;
       // Paged like a text file so records larger than one tool result stay fully readable.
-      else return { value: { path, ...archiveSlice(JSON.parse(data.toString("utf8")), a.offset, a.limit) } };
+      else {
+        assert(!parseImageCrop(a.crop), "crop is only supported for image files");
+        return { value: { path, ...archiveSlice(JSON.parse(data.toString("utf8")), a.offset, a.limit) } };
+      }
     }
     const cloud = attachment ? undefined : serverOnly ? cloudFor({ ownerId: this.session.ownerId }) : this.cloud, fs = cloud?.fs || filesystem;
     const agent = serverOnly || attachment ? undefined : this.agent();
@@ -1434,41 +1500,99 @@ export class Tools {
       st = local ? { size: local.data.length, isFile: () => true } : await fs.stat(path);
     assert(st.isFile(), "Regular file required");
     const extension = extname(path).toLowerCase();
-    if (
-      [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(extension)
-    ) {
+    const isImageExt = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".jfif"].includes(extension);
+    if (isImageExt) {
       assert(st.size <= 25 << 20, "Image exceeds25MiB");
-      const data = local?.data || await fs.readFile(path),
-        metadata = await sharp(data, { limitInputPixels: 64000000 }).metadata();
-      const blobId = await this.engine.store.blob(
-              "image/" + (metadata.format === "jpeg" ? "jpeg" : metadata.format),
-              data,
-            );
-      await this.engine.store.grantBlob(blobId, this.session.id);
-      return {
-        value: { path, url: `/api/blobs/${blobId}` },
-        images: [
-          {
-            mime:
-              "image/" +
-              (metadata.format === "jpeg" ? "jpeg" : metadata.format),
-            blobId,
-          },
-        ],
-      };
+      const data = local?.data || await fs.readFile(path);
+      return this.readImageData(data, path, a.crop);
     }
     assert(
       st.size <= 32 << 20,
       "Text file exceeds32MiB; use bounded shell extraction",
     );
-    const content = new TextDecoder("utf-8", { fatal: true }).decode(
-      local?.data || await fs.readFile(path),
-    );
+    const rawData = local?.data || await fs.readFile(path);
+    if (sniffImageBytes(rawData)) {
+      assert(st.size <= 25 << 20, "Image exceeds25MiB");
+      return this.readImageData(rawData, path, a.crop);
+    }
+    assert(!parseImageCrop(a.crop), "crop is only supported for image files");
+    const content = new TextDecoder("utf-8", { fatal: true }).decode(rawData);
     assert(!content.includes("\0"), "Not a UTF-8 text file");
     if (Array.isArray(a.ranges) && a.ranges.length > 0) {
       return { value: { path, ...textMultiSlice(content, a.ranges) } };
     }
     return { value: { path, ...textSlice(content, a.offset, a.limit) } };
+  }
+  private async readImageData(
+    data: Buffer,
+    path: string,
+    cropArg: unknown,
+    existing?: { blobId?: string; mime?: string; url?: string; filePath?: string },
+  ): Promise<Outcome> {
+    const crop = parseImageCrop(cropArg);
+    let metadata: { format?: string; width?: number; height?: number } = {};
+    try {
+      metadata = await sharp(data, { limitInputPixels: 128000000 }).metadata();
+    } catch (error) {
+      if (crop || !existing) throw error;
+    }
+    const imgW = Number(metadata.width) || 0;
+    const imgH = Number(metadata.height) || 0;
+    if (crop) {
+      assert(imgW > 0 && imgH > 0, "Image dimensions unavailable for crop");
+      assert(crop.x < imgW && crop.y < imgH, `crop origin (${crop.x},${crop.y}) exceeds image bounds (${imgW}x${imgH})`);
+      const left = crop.x;
+      const top = crop.y;
+      const width = Math.min(crop.width, imgW - left);
+      const height = Math.min(crop.height, imgH - top);
+      let pipeline = sharp(data, { limitInputPixels: 128000000 }).extract({ left, top, width, height });
+      let outMime = "image/png";
+      if (metadata.format === "jpeg") {
+        pipeline = pipeline.jpeg({ quality: 92 });
+        outMime = "image/jpeg";
+      } else if (metadata.format === "webp") {
+        pipeline = pipeline.webp({ quality: 92 });
+        outMime = "image/webp";
+      } else {
+        pipeline = pipeline.png();
+      }
+      const cropped = await pipeline.toBuffer();
+      const blobId = await this.engine.store.blob(outMime, cropped);
+      await this.engine.store.grantBlob(blobId, this.session.id);
+      return {
+        value: {
+          path,
+          url: `/api/blobs/${blobId}`,
+          width: imgW,
+          height: imgH,
+          crop: { x: left, y: top, width, height },
+        },
+        images: [{ mime: outMime, blobId }],
+      };
+    }
+    if (existing?.filePath && existing.mime && existing.url) {
+      return {
+        value: { path, url: existing.url, ...(imgW && imgH ? { width: imgW, height: imgH } : {}) },
+        images: [{ mime: existing.mime, path: existing.filePath, url: existing.url }],
+      };
+    }
+    if (existing?.blobId && existing.mime && existing.url) {
+      return {
+        value: { path, url: existing.url, ...(imgW && imgH ? { width: imgW, height: imgH } : {}) },
+        images: [{ mime: existing.mime, blobId: existing.blobId }],
+      };
+    }
+    const mime = "image/" + (metadata.format === "jpeg" ? "jpeg" : metadata.format);
+    const blobId = await this.engine.store.blob(mime, data);
+    await this.engine.store.grantBlob(blobId, this.session.id);
+    return {
+      value: {
+        path,
+        url: `/api/blobs/${blobId}`,
+        ...(imgW && imgH ? { width: imgW, height: imgH } : {}),
+      },
+      images: [{ mime, blobId }],
+    };
   }
   async close(workspaceIdle?: Promise<void>) {
     try {

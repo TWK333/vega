@@ -7,7 +7,7 @@ import { assert, id, type Obj } from "./util";
 const EXTENSION_ID = "bhiemmbmefifaloapbcopihahhckolce";
 
 const LONG_OPS = new Set([
-  "view", "act", "open", "new_tab", "goto", "reload", "eval",
+  "view", "act", "open", "new_tab", "goto", "reload", "eval", "download",
   "cookies_export", "cookies_import", "apply_storage",
 ]);
 const MED_OPS = new Set([

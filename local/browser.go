@@ -441,7 +441,7 @@ func (b *browserBridge) releaseConnection(connection context.Context, retained .
 
 func browserOperationTimeout(op string) time.Duration {
 	switch op {
-	case "view", "act", "open", "new_tab", "goto", "reload", "eval", "cookies_export", "cookies_import", "apply_storage":
+	case "view", "act", "open", "new_tab", "goto", "reload", "eval", "download", "cookies_export", "cookies_import", "apply_storage":
 		return 25 * time.Second
 	case "cdp", "devtools", "debug", "select_tab", "close_tab", "back", "forward", "stop", "downloads", "cursor_hide", "reload_ext", "set_proxy":
 		return 10 * time.Second
@@ -532,7 +532,7 @@ func (b *browserBridge) execute(connection, ctx context.Context, j job) map[stri
 		return map[string]any{"result": r}
 	}
 	switch req.Operation {
-	case "tabs", "downloads", "open", "new_tab", "select_tab", "close_tab",
+	case "tabs", "downloads", "download", "open", "new_tab", "select_tab", "close_tab",
 		"goto", "back", "forward", "reload", "reload_ext", "stop",
 		"view", "act", "eval", "debug", "devtools", "cursor_hide",
 		"set_proxy", "cookies_export", "cookies_import", "apply_storage", "cdp":

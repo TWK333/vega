@@ -190,6 +190,35 @@
     }
   },
   {
+    "name": "browser_download",
+    "description": "通过授权 Chrome 携带当前浏览器登录态/Cookie 静默下载指定 http(s) 原文件（如原图、PDF、附件等）到浏览器下载目录，等待完成后返回实际保存路径与状态（可直接用 read 查看，超大图可传 read.crop 局部裁剪看细节）。网址只用用户给的或页面观察里已有的链接，不猜。若大文件在等待窗口内未下完，会返回 downloadId 和当前进度，稍后用 browser_debug(kind=\"downloads\", downloadId=...) 查询进度，不要重复发起下载。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192,
+          "description": "要下载的 http(s) 原文件直链（不含凭据）"
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180,
+          "description": "可选：建议保存的文件名（仅单个文件名，不含路径分隔符或 ..；省略时由浏览器/服务端响应头决定）"
+        },
+        "waitMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20000,
+          "description": "可选：发起下载后最多等待完成的毫秒数，默认 15000；超时未完成不会取消下载"
+        }
+      },
+      "required": ["url"],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "browser_debug",
     "description": "只读查询浏览器的扩展连接状态（status）、console 日志、network 请求（含响应体）或 downloads 下载列表。status 无需 tab，可在开启无头模式时直接检测真实 Chrome 扩展连接、版本、无痕权限及已连接浏览器；首次查询 console/network 时自动开始录制；需要完整网络记录可先调用一次再 reload。",
     "parameters": {

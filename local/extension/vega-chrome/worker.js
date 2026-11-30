@@ -11,6 +11,7 @@ const attached = new Set();
 const tabState = new Map(); // tabId -> { mainFrameId, contexts: Map, loading, loadWaiters: [], cursor, cursorActive, childFrames: Map, frameRoutes: Map, overlayFrame, scrollFrame, devtools }
 const navigationOpeners = new Map();
 const groupLocks = new Map(); // windowId -> Promise
+const shotLocks = new Map(); // windowId -> Promise (serializes active-tab switch + Page.captureScreenshot per window)
 const idleTimers = new Map();
 let tabMutationSeq = 0;
 const IDLE_DETACH_MS = 300000;
@@ -111,6 +112,86 @@ function checkUrl(value) {
     throw Error('只允许不含凭据的 HTTP(S) 地址');
   }
   return url.href;
+}
+
+function checkDownloadFilename(value) {
+  if (typeof value !== 'string') throw Error('filename 必须为字符串');
+  const name = value.trim();
+  if (!name || name.length > 180) throw Error('filename 长度须在 1–180 个字符之间');
+  if (name === '.' || name === '..' || name.includes('..') || /[\\/:*?"<>|\x00-\x1f\x7f]/.test(name)) {
+    throw Error('filename 只能为单个安全文件名，不能包含路径分隔符、.. 或特殊控制字符');
+  }
+  return name;
+}
+
+function mapDownloadItem(d) {
+  return {
+    id: String(d.id),
+    url: d.url?.slice(0, 4096),
+    finalUrl: d.finalUrl?.slice(0, 4096),
+    urlTruncated: (d.url?.length || 0) > 4096 || (d.finalUrl?.length || 0) > 4096,
+    path: d.filename,
+    state: d.state,
+    bytesReceived: d.bytesReceived,
+    totalBytes: d.totalBytes,
+    startTime: d.startTime,
+    endTime: d.endTime,
+    error: d.error || null,
+    paused: d.paused,
+    canResume: d.canResume,
+    exists: d.exists,
+    danger: d.danger,
+    mime: d.mime,
+    incognito: d.incognito,
+  };
+}
+
+async function waitDownloadDone(downloadId, waitMs) {
+  const queryOne = async () => {
+    const items = await chrome.downloads.search({ id: downloadId });
+    return items?.[0] || null;
+  };
+  let item = await queryOne();
+  if (!waitMs || waitMs <= 0 || item?.state === 'complete' || item?.state === 'interrupted') {
+    return { item, timedOut: item?.state !== 'complete' && item?.state !== 'interrupted' };
+  }
+  return await new Promise(resolve => {
+    let settled = false;
+    let timer = null;
+    let poll = null;
+    const finish = async (timedOut = false) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (poll) clearInterval(poll);
+      try { chrome.downloads.onChanged?.removeListener?.(onChanged); } catch {}
+      try {
+        const latest = await queryOne();
+        resolve({ item: latest, timedOut: timedOut && latest?.state !== 'complete' && latest?.state !== 'interrupted' });
+      } catch {
+        resolve({ item, timedOut });
+      }
+    };
+    const onChanged = delta => {
+      if (!delta || delta.id !== downloadId) return;
+      const nextState = delta.state?.current;
+      if (nextState === 'complete' || nextState === 'interrupted') {
+        void finish(false);
+      }
+    };
+    try { chrome.downloads.onChanged?.addListener?.(onChanged); } catch {}
+    poll = setInterval(async () => {
+      if (settled) return;
+      try {
+        const cur = await queryOne();
+        if (cur) item = cur;
+        if (cur?.state === 'complete' || cur?.state === 'interrupted') {
+          void finish(false);
+        }
+      } catch {}
+    }, 250);
+    timer = setTimeout(() => { void finish(true); }, waitMs);
+  });
 }
 
 const MAX_CURSOR_CREDIT_MS = 10000;
@@ -519,6 +600,22 @@ async function ensureVisibleForShot(tab) {
   if (!fresh.active) await chrome.tabs.update(fresh.id, { active: true });
 }
 
+async function runWindowShot(tab, fn) {
+  const key = tab?.windowId ?? (await chrome.tabs.get(tab.id).catch(() => null))?.windowId ?? 0;
+  const prev = shotLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const tail = prev.then(() => gate);
+  shotLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (shotLocks.get(key) === tail) shotLocks.delete(key);
+  }
+}
+
 async function doView(tab, opts = {}, budgetOrExpiresAt) {
   const budget = asBudget(budgetOrExpiresAt);
   const st = await attach(tab, budget);
@@ -642,20 +739,24 @@ async function doView(tab, opts = {}, budgetOrExpiresAt) {
   if (opts.screenshot !== false) {
     const hideCursor = opts.clean === true && st.cursorActive;
     try {
-      await ensureVisibleForShot(tab);
-      if (hideCursor) {
-        await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser?.cursor?.dismiss?.(true)', { timeoutMs: 1500, budget }).catch(() => {}));
-      }
-      const shot = await cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 85, fromSurface: true });
-      screenshotB64 = shot?.data || null;
+      screenshotB64 = await runWindowShot(tab, async () => {
+        await ensureVisibleForShot(tab);
+        if (hideCursor) {
+          await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser?.cursor?.dismiss?.(true)', { timeoutMs: 1500, budget }).catch(() => {}));
+        }
+        try {
+          const shot = await cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 85, fromSurface: true });
+          return shot?.data || null;
+        } finally {
+          if (hideCursor && st.cursorActive) {
+            await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, st.cursor
+              ? `__novaBrowser?.cursor?.show?.(${st.cursor[0]},${st.cursor[1]})`
+              : '__novaBrowser?.cursor?.show?.()', { timeoutMs: 1500, budget }).catch(() => {}));
+          }
+        }
+      });
     } catch (err) {
       screenshotError = String(err?.message || err);
-    } finally {
-      if (hideCursor && st.cursorActive) {
-        await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, st.cursor
-          ? `__novaBrowser?.cursor?.show?.(${st.cursor[0]},${st.cursor[1]})`
-          : '__novaBrowser?.cursor?.show?.()', { timeoutMs: 1500, budget }).catch(() => {}));
-      }
     }
   }
 
@@ -1238,26 +1339,41 @@ async function executeCommand(op, args = {}, meta = {}) {
       limit: 100,
       downloads: items
         .filter(d => args.incognito === undefined || d.incognito === args.incognito)
-        .map(d => ({
-          id: String(d.id),
-          url: d.url?.slice(0, 4096),
-          finalUrl: d.finalUrl?.slice(0, 4096),
-          urlTruncated: (d.url?.length || 0) > 4096 || (d.finalUrl?.length || 0) > 4096,
-          path: d.filename,
-          state: d.state,
-          bytesReceived: d.bytesReceived,
-          totalBytes: d.totalBytes,
-          startTime: d.startTime,
-          endTime: d.endTime,
-          error: d.error || null,
-          paused: d.paused,
-          canResume: d.canResume,
-          exists: d.exists,
-          danger: d.danger,
-          mime: d.mime,
-          incognito: d.incognito,
-        })),
+        .map(mapDownloadItem),
       notice: 'Chrome 下载记录为浏览器范围，不能按 tabTag 归属；按时间、URL、文件名确认目标。空列表不代表导出失败，网页可能尚在生成文件。只有 state=complete 才表示下载完成。',
+    };
+  }
+  if (op === 'download') {
+    if (!chrome.downloads?.download) throw Error('主动下载需要 Vega Chrome，请更新并重新加载扩展');
+    const url = checkUrl(args.url);
+    const options = { url, saveAs: false, conflictAction: 'uniquify' };
+    if (args.filename !== undefined && args.filename !== null && args.filename !== '') {
+      options.filename = checkDownloadFilename(args.filename);
+    }
+    const requestedWait = args.waitMs === undefined || args.waitMs === null ? 15000 : Number(args.waitMs);
+    if (!Number.isFinite(requestedWait) || requestedWait < 0 || requestedWait > 20000) {
+      throw Error('waitMs 须为 0–20000 之间的数字');
+    }
+    const downloadId = await chrome.downloads.download(options);
+    if (!Number.isSafeInteger(downloadId)) throw Error('Chrome 未返回有效的下载 ID');
+    const effectiveWait = requestedWait === 0
+      ? 0
+      : Math.min(Math.round(requestedWait), Math.max(0, budget.remaining(Math.round(requestedWait), 1500)));
+    const { item, timedOut } = await waitDownloadDone(downloadId, effectiveWait);
+    const mapped = item ? mapDownloadItem(item) : null;
+    const notice = mapped?.state === 'complete'
+      ? '下载已完成，可直接用 read 读取保存路径。'
+      : mapped?.state === 'interrupted'
+        ? `下载中断：${mapped.error || '未知错误'}`
+        : '下载仍在进行中；请稍后用 browser_debug(kind="downloads", downloadId=...) 查询进度，不要重复发起下载。';
+    return {
+      scope: 'browser',
+      queriedAt: Date.now(),
+      downloadId: String(downloadId),
+      download: mapped,
+      downloads: mapped ? [mapped] : [],
+      ...(timedOut ? { timedOut: true } : {}),
+      notice,
     };
   }
   if (op === 'open' || op === 'new_tab') {
@@ -1397,20 +1513,24 @@ async function executeCommand(op, args = {}, meta = {}) {
       }
       return { targetInfos: [...st.childFrames.values()].map(value => value.targetInfo) };
     }
-    if (args.method === 'Page.captureScreenshot') {
-      await ensureVisibleForShot(tab);
-    }
     if (args.method === 'Target.attachToTarget') {
       const child = st.childFrames.get(args.params?.targetId);
       if (!child) throw Error('子框架已变化，请重新观察');
       return { sessionId: child.sessionId };
     }
+    const sendCdp = () => debuggerCall({ expiresAt }, () => chrome.debugger.sendCommand(
+      { tabId: tab.id, ...(args.sessionId ? { sessionId: args.sessionId } : {}) },
+      args.method,
+      args.params || {},
+    ));
     try {
-      return await debuggerCall({ expiresAt }, () => chrome.debugger.sendCommand(
-        { tabId: tab.id, ...(args.sessionId ? { sessionId: args.sessionId } : {}) },
-        args.method,
-        args.params || {},
-      ));
+      if (args.method === 'Page.captureScreenshot') {
+        return await runWindowShot(tab, async () => {
+          await ensureVisibleForShot(tab);
+          return await sendCdp();
+        });
+      }
+      return await sendCdp();
     } catch (error) {
       throw Error(`${args.method}: ${error?.message || error}`);
     }

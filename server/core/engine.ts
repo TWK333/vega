@@ -1347,12 +1347,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         session.frozenSystem?.includes("appuse_screenshot")
       );
       const legacyCodeSearchPrompt = !session.phaseRole && !!session.frozenSystem?.includes("未知位置先用 rg/git grep 定位");
-      if (!session.frozenSystem || legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt || legacyCodeSearchPrompt) {
+      const legacyBrowserDispatchPrompt = !session.phaseRole && (
+        !!session.frozenSystem?.includes("网页交互由轻量主控单独调用 browser_agent") ||
+        !!session.frozenSystem?.includes("同网站相关页面尽量合并在一次调用中连贯完成")
+      );
+      if (!session.frozenSystem || legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt || legacyCodeSearchPrompt || legacyBrowserDispatchPrompt) {
         const epic = session.frozenSystem ? !!session.boostFrozen : /\/variant\/niu-m$/.test(session.model || "");
         if (epic) stable += "\n\n" + BOOST;
         session.frozenSystem = stable;
         session.boostFrozen = epic;
-        if (legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt || legacyCodeSearchPrompt) this.providers.reset(key);
+        if (legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt || legacyCodeSearchPrompt || legacyBrowserDispatchPrompt) this.providers.reset(key);
         await this.store.saveSession(session);
       }
       stable = session.frozenSystem + (!session.phaseRole && employee && !session.taskId ? "\n" + EMPLOYEE_CONTINUITY_RULES : "");
@@ -1862,10 +1866,14 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           const limits = schedulerLimits(latest);
           const otherBusy = Math.max(0, this.employee.busyTotal() - (session.taskId ? 1 : 0));
           const maxPhaseConcurrent = Math.max(2, Math.min(8, limits.global - otherBusy + 1));
-          let activePhases = 0;
+          const maxBrowserConcurrent = Math.min(3, maxPhaseConcurrent);
+          let activePhases = 0, activeBrowserPhases = 0;
           const phaseQueue: (() => void)[] = [];
+          const browserPhaseQueue: (() => void)[] = [];
           const acquirePhase = async () => activePhases >= maxPhaseConcurrent ? await new Promise<void>((r) => phaseQueue.push(r)) : void activePhases++;
           const releasePhase = () => { const next = phaseQueue.shift(); if (next) next(); else activePhases--; };
+          const acquireBrowserPhase = async () => activeBrowserPhases >= maxBrowserConcurrent ? await new Promise<void>((r) => browserPhaseQueue.push(r)) : void activeBrowserPhases++;
+          const releaseBrowserPhase = () => { const next = browserPhaseQueue.shift(); if (next) next(); else activeBrowserPhases--; };
           const groupControl = new AbortController();
           const onParentAbort = () => groupControl.abort(control.signal.reason);
           control.signal.addEventListener("abort", onParentAbort, { once: true });
@@ -1877,26 +1885,30 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           cleanupPhase = () => { control.signal.removeEventListener("abort", onParentAbort); state.wakeBackground = previousWake; };
           runPhase = async (call, index) => {
             const phase = phaseMeta.get(index)!;
-            await acquirePhase();
+            const isBrowser = phase.name === "browser_agent";
+            if (isBrowser) await acquireBrowserPhase();
             try {
-              if (phase.name === "browser_agent" && browserCircuitBreakReason) {
-                return {
-                  value: {
-                    status: "blocked",
-                    executor: "host/circuit_breaker",
-                    circuitBroken: true,
-                    result: `[BLOCKED] 同批前序 browser_agent 已因网络/代理连续加载失败触发熔断（${browserCircuitBreakReason}），本项已短路跳过，不再重复探测。`,
-                    evidence: { visitedUrls: [], tabs: [], screenshots: [], documentPaths: [], errors: [browserCircuitBreakReason] },
-                    next: phaseReceiptNext("browser_agent", "blocked"),
-                  },
-                };
-              }
-              const res = await this.executeSinglePhase(session!, call, phase, latest, tools!, emit, redact, control, groupControl, () => steered, browserPhaseCount > 1);
-              if (phase.name === "browser_agent" && res.circuitBroken && res.shareCircuitBreakAcrossBatch !== false) browserCircuitBreakReason = res.circuitBreakReason || "连续网络/页面加载失败";
-              if (res.checkReturnModel) checkReturnModel = true;
-              if (res.isCode && res.stageId) codeStages.push(res.stageId);
-              return res.outcome;
-            } finally { releasePhase(); }
+              await acquirePhase();
+              try {
+                if (isBrowser && browserCircuitBreakReason) {
+                  return {
+                    value: {
+                      status: "blocked",
+                      executor: "host/circuit_breaker",
+                      circuitBroken: true,
+                      result: `[BLOCKED] 同批前序 browser_agent 已因网络/代理连续加载失败触发熔断（${browserCircuitBreakReason}），本项已短路跳过，不再重复探测。`,
+                      evidence: { visitedUrls: [], tabs: [], screenshots: [], documentPaths: [], errors: [browserCircuitBreakReason] },
+                      next: phaseReceiptNext("browser_agent", "blocked"),
+                    },
+                  };
+                }
+                const res = await this.executeSinglePhase(session!, call, phase, latest, tools!, emit, redact, control, groupControl, () => steered, browserPhaseCount > 1);
+                if (isBrowser && res.circuitBroken && res.shareCircuitBreakAcrossBatch !== false) browserCircuitBreakReason = res.circuitBreakReason || "连续网络/页面加载失败";
+                if (res.checkReturnModel) checkReturnModel = true;
+                if (res.isCode && res.stageId) codeStages.push(res.stageId);
+                return res.outcome;
+              } finally { releasePhase(); }
+            } finally { if (isBrowser) releaseBrowserPhase(); }
           };
         }
         let outcomes: Outcome[];

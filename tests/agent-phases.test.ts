@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { agentPhases, phaseIndex } from '../web/src/agent-phases.js';
 import { codexActivity } from '../server/core/coding-cli';
 import { buildCodeCheckpointLedger, classifyPhaseStatus, cliEvidence, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, normalizeErrorText, specialistSystemPrompt, summarizeShellCommand } from '../server/core/agent-phase';
-import { CHROME_RULES, EMPLOYEE_SCENE_RULES, IMAGE_MARKDOWN_RULES } from '../server/core/prompt';
+import { CHROME_GATE_RULE, CHROME_RULES, CODING_RULES, EMPLOYEE_SCENE_RULES, IMAGE_MARKDOWN_RULES } from '../server/core/prompt';
 import { Redactor } from '../server/core/util';
 
 const phase = { name: 'browser_agent', seq: 1 };
@@ -479,4 +479,15 @@ test('createProgressWatchdog allows unbounded genuine progress and catches stall
   assert.equal(sameView().action, 'nudge'); // noProgressTurns=3 -> nudge
   assert.equal(sameView().action, 'ok'); // noProgressTurns=4
   assert.equal(sameView().action, 'break'); // noProgressTurns=5 -> break
+});
+
+test('browser_agent and coordinator prompts prevent premature partial handoffs and enable parallel multi-page dispatch', () => {
+  const browserPrompt = specialistSystemPrompt('browser_agent');
+  assert(browserPrompt.includes('完成委派清单中的全部项后再交回'));
+  assert(browserPrompt.includes('不得仅完成其中几项就自行以“部分完成/未完成”提前交回'));
+  assert(browserPrompt.includes('合并进单次 browser_act(steps=[...])'));
+  assert(!CODING_RULES.includes('单独调用 browser_agent'));
+  assert(EMPLOYEE_SCENE_RULES.includes('拆成 2–3 个可并发的 browser_agent 同批发出'));
+  assert(!EMPLOYEE_SCENE_RULES.includes('同网站相关页面尽量合并在一次调用中连贯完成'));
+  assert(CHROME_GATE_RULE.includes('可多个 browser_agent 围绕不同独立页面/站点或与 code_agent 同批并发'));
 });

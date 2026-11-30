@@ -1440,3 +1440,56 @@ test("recoverPending preserves child phaseSession, evidence, and code restorePoi
     await store.close();
   }
 });
+
+test("same-turn parallel browser_agent calls run concurrently with isolation notice, cap per-batch browser concurrency at 3, and clarify parallel tool descriptions", async () => {
+  const { store, engine, add, segment } = await fixture();
+  let activeBrowsers = 0, peakBrowsers = 0, completedBrowsers = 0;
+  let releaseWave!: () => void;
+  const waveReady = new Promise<void>((resolve) => { releaseWave = resolve; });
+  const noticesSeen: boolean[] = [];
+
+  try {
+    let coordinatorTurn = 0;
+    engine.providers.chat = async (model, _sys, rows, defs) => {
+      if (model.selection === "p/light") {
+        coordinatorTurn++;
+        if (coordinatorTurn === 1) {
+          const browserDef = defs.find((d) => d.name === "browser_agent")!;
+          assert(browserDef.description.includes("同批并发 2–3 个 browser_agent"));
+          assert(browserDef.parameters.properties._after.description.includes("多个 browser_agent 可跨独立标签并行"));
+          return {
+            role: "assistant",
+            calls: [1, 2, 3, 4, 5].map((n) => ({
+              id: `b-${n}`,
+              name: "browser_agent",
+              arguments: { task: `检查独立页面 #${n}` },
+            })),
+          };
+        }
+        const receipts = rows.filter((r) => r.role === "tool" && r.name === "browser_agent").map((r) => JSON.parse(r.text!));
+        assert.equal(receipts.length, 5);
+        assert(receipts.every((r) => r.status === "completed"));
+        return coordinatorTurn === 2 ? verified() : completed();
+      }
+      assert.equal(model.selection, "p/vision");
+      noticesSeen.push(rows.some((r) => r.runtime === "dynamic" && r.text?.includes("[并发标签隔离]")));
+      activeBrowsers++;
+      peakBrowsers = Math.max(peakBrowsers, activeBrowsers);
+      if (peakBrowsers >= 3) releaseWave();
+      await Promise.race([waveReady, new Promise((r) => setTimeout(r, 80))]);
+      await new Promise((r) => setTimeout(r, 25));
+      activeBrowsers--;
+      completedBrowsers++;
+      return { role: "assistant", text: `done #${completedBrowsers}` };
+    };
+
+    const done = await segment(await add("parallel multi-page browser checks"));
+    assert.equal(done.status, "done");
+    assert.equal(completedBrowsers, 5);
+    assert.equal(peakBrowsers, 3, "same-batch browser_agent concurrency must overlap up to 3 without overloading a single Chrome");
+    assert.deepEqual(noticesSeen, [true, true, true, true, true]);
+  } finally {
+    await engine.close();
+    await store.close();
+  }
+});

@@ -208,6 +208,35 @@ export class Chrome {
     const result = await this.bridge.request("downloads", query, signal);
     return this.downloadReceipt ? this.downloadReceipt(result, query.downloadId) : result;
   }
+  private async download(args: Obj, signal: AbortSignal) {
+    assert(typeof args.url === "string" && args.url.trim(), "download 需要有效的 http(s) url");
+    const url = httpURL(args.url).href;
+    const payload: Obj = { url };
+    if (args.filename !== undefined && args.filename !== null && args.filename !== "") {
+      const name = String(args.filename).trim();
+      assert(
+        name.length >= 1 && name.length <= 180 && name !== "." && name !== ".." && !name.includes("..") && !/[\\/:*?"<>|\x00-\x1f\x7f]/.test(name),
+        "filename 只能为单个安全文件名，不能包含路径分隔符、.. 或特殊控制字符",
+      );
+      payload.filename = name;
+    }
+    if (args.waitMs !== undefined && args.waitMs !== null) {
+      const waitMs = Number(args.waitMs);
+      assert(Number.isFinite(waitMs) && waitMs >= 0 && waitMs <= 20000, "waitMs 须在 0–20000 之间");
+      payload.waitMs = Math.round(waitMs);
+    }
+    let result: Obj;
+    try {
+      result = await this.bridge.request("download", payload, signal);
+    } catch (error: any) {
+      const msg = String(error?.message || error || "");
+      if (msg.includes("未知 Chrome 操作：download") || msg.includes("Unknown browser operation")) {
+        throw Error("当前已连接的 Vega Chrome 扩展或客户端尚未支持主动下载（download），请更新并重新加载扩展后再试");
+      }
+      throw error;
+    }
+    return this.downloadReceipt ? this.downloadReceipt(result, result?.downloadId) : result;
+  }
   constructor(
     public store: Store,
     public bridge: ChromeBridge,
@@ -1632,7 +1661,7 @@ export class Chrome {
     if (scrollHint) out.scrollHint = scrollHint;
     if (raw?.loadingState && (raw.loadingState.skeleton || raw.loadingState.blank || raw.loadingState.readyState !== "complete")) {
       out.loadingHint = raw.loadingState.media === true
-        ? `媒体/图片资源仍在加载中（contentType=${raw.loadingState.contentType || "media"}，readyState=${raw.loadingState.readyState || "loading"}）。请等待加载完成或交由主控用 bash 下载原文件后 read 查看，不要反复 goto/reload 打断传输。`
+        ? `媒体/图片资源仍在加载中（contentType=${raw.loadingState.contentType || "media"}，readyState=${raw.loadingState.readyState || "loading"}）。可直接用 browser_download(url=...) 携带当前浏览器登录态下载原文件后用 read 查看（超大图可用 read.crop 分幅裁剪看细节），或等待加载完成；不要反复 goto/reload 打断传输。`
         : `页面疑似仍处于加载中或空骨架屏（readyState=${raw.loadingState.readyState || "unknown"}，正文约 ${Number(raw.loadingState.textChars) || 0} 字）。可先用 browser_act(steps=[{op:"wait", ms:3000}]) 等待后观察，不要立刻 reload 打断加载；若等待后仍为空骨架，请先调用 browser_debug(kind="all") 开启网络与控制台捕获后再 reload 一次，核查是否有 401/SSO 登录失效、接口/JS 加载失败或代理超时。`;
     } else if (raw?.media && typeof raw.media === "object") {
       out.mediaReady = {
@@ -1918,6 +1947,14 @@ export class Chrome {
         });
       }
 
+      if (toolName === "browser_download") {
+        return await this.download({
+          url: args.url,
+          filename: args.filename,
+          waitMs: args.waitMs,
+        }, signal);
+      }
+
       if (toolName === "browser_debug") {
         if (args.kind === "status") {
           const base = typeof (this.bridge as any).status === "function" ? (this.bridge as any).status() : { connected: false };
@@ -1978,7 +2015,7 @@ export class Chrome {
       this.bridge.hideCursor();
       return { stopped: true };
     }
-    if (["browser_tabs", "browser_view", "browser_act", "browser_eval", "browser_debug", "browser_experience"].includes(String(args.operation || ""))) {
+    if (["browser_tabs", "browser_view", "browser_act", "browser_eval", "browser_download", "browser_debug", "browser_experience"].includes(String(args.operation || ""))) {
       return this.execBrowserTool(owner, cwd, args, parent, credentials, hooks);
     }
     const { notes, ...input } = args;

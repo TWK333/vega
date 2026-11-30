@@ -58,6 +58,7 @@ test("every public tool maps onto the unchanged internal executor arguments", ()
     }],
     ["browser_eval", { tab: "C1", code: "1", view: false }, { operation: "browser_eval", tab: "C1", code: "1", view: false }],
     ["browser_eval", { tab: "C1", code: "document.title" }, { operation: "browser_eval", tab: "C1", code: "document.title" }],
+    ["browser_download", { url: "https://a.test/proto.jpg", filename: "proto.jpg", waitMs: 5000 }, { operation: "browser_download", url: "https://a.test/proto.jpg", filename: "proto.jpg", waitMs: 5000 }],
     ["browser_debug", { kind: "console", tab: "C1", level: "error", limit: 50 }, { operation: "browser_debug", kind: "console", tab: "C1", level: "error", limit: 50 }],
     ["browser_debug", { kind: "network", tab: "C1", requestId: "r1" }, { operation: "browser_debug", kind: "network", tab: "C1", requestId: "r1" }],
     ["browser_debug", { kind: "downloads", since: 0 }, { operation: "browser_debug", kind: "downloads", since: 0 }],
@@ -183,7 +184,7 @@ test("visible tools and branches follow session, scene and permission like the o
   for (const name of ["task_request_approval", "task_ask_user", "task_wait", "task_relay_computer", "task_complete"]) assert(STANDALONE_TOOLS.has(name));
 });
 
-test("browser definitions are a leading block of 6 tools only in eligible computer scenes; ineligible sessions get none", async (t) => {
+test("browser definitions are a leading block of 7 tools only in eligible computer scenes; ineligible sessions get none", async (t) => {
   const store = await Store.open(":memory:");
   t.after(async () => await store.close());
   const engine = { store, vault: new Vault(store), mcpFor: () => ({}), employeeFor: async () => { throw new Error("no employee"); } } as any;
@@ -191,7 +192,7 @@ test("browser definitions are a leading block of 6 tools only in eligible comput
   const defs = async (session: any) => (await Tools.create(engine, session, config, new AbortController().signal, () => {})).definitions();
   const chrome = (list: any[]) => list.filter((d) => BROWSER_TOOLS.has(d.name));
   const expected = JSON.stringify(chrome(await defs(await store.newSession({ scene: "computer" }))));
-  assert.equal(JSON.parse(expected).length, 6);
+  assert.equal(JSON.parse(expected).length, 7);
   assert.deepEqual(JSON.parse(expected).map((d: any) => d.name), CHROME_TOOL_DEFINITIONS.map((d) => d.name));
   for (const extra of [{}, { employeeId: "e", taskId: "task" }])
     for (const scene of ["lightweight", "coding", "computer"]) {
