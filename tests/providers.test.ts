@@ -412,10 +412,11 @@ test("Chrome history keeps only the latest two image results per tab through ACP
   assert.equal(old.completedActions, 1);
   assert.equal(old.documentPath, "/files/shot-0.json");
   assert.equal(old.domOmitted, "[DOM 已移出上下文：/files/shot-0.json，需要时用 read 分页读回]");
-  // Omitted screenshots are replaced by their paths; metadata goes with them.
-  assert.equal(old.images, undefined);
-  assert.equal(old.imagesOmitted, "[截图已移出上下文：view-old，需要时用 read 读回；看页面现状请重新截图]");
+  // Omitted screenshots drop pixels from the request payload while keeping compact evidence refs in tool JSON.
+  assert.deepEqual(old.images, [{ path: "view-old" }]);
+  assert.equal(old.imagesOmitted, "[截图已移出上下文：view-old，保留的 images 引用仍可直接用于证据交付；需回看画面用 read 读回，看页面现状请重新截图]");
   const tiles = JSON.parse(projected[3].text!.replace(/^\[m\d+\]\s*/, ""));
+  assert.deepEqual(tiles.images, [{ path: "tile0", tile: 0 }, { path: "tile1", tile: 1 }]);
   assert.match(tiles.imagesOmitted, /截图已移出上下文：tile0，tile1，/);
   for (const api of ["openai-completions", "openai-responses", "anthropic-messages"]) {
     for (const history of [rows, projected]) {

@@ -477,8 +477,8 @@ export class Tools {
     if (this.offersPhaseTools) {
       let offeredPhase = false;
       for (const [scene, name, desc] of [
-        ["coding", "code_agent", "委派隔离的编码专家完成代码修改、排错、审查、构建测试或多轮数据抓取/解析脚本。跨仓库/前后端或实现+测试体量较大的需求，按清晰边界拆成 2–3 个子阶段委派（独立仓库/worktree 可同批并发；后继阶段在 task 中带上前段已改文件、还原点与验收命令）；task 写清目标、路径、约束与验收标准（不含凭据）；完成后返回结论与宿主核验的文件/命令 evidence。"],
-        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成真实网页渲染观察、点击/切面板/填表、登录与截图取证。task 写清目标 URL/tabTag、具体操作与要核实的事实（不含凭据）；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
+        ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。子阶段历史隔离，task 须完整内联目标、绝对路径、基线 SHA、前段已改文件/restorePoint、授权边界与验收标准（不含凭据）；跨仓库/前后端按独立模块拆成 2–3 个可并发子阶段，勿把已授权流程按恢复只读/仅改不交/仅交不推逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
+        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成真实网页渲染观察、点击/切面板/填表、登录与截图取证。子阶段历史隔离，task 须完整内联目标 URL（带时效签名的临时链过期前先刷新）、tabTag、具体操作与要核实的事实（不含凭据）；同站点多页调研尽量单次连贯完成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
       ] as const) {
         if (!sceneAvailable(this.config, scene)) continue;
         if (this.session.readOnly && (scene === "computer" || externalCoding(this.config))) continue;

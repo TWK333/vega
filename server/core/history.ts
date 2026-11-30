@@ -78,7 +78,11 @@ export function sceneHistory(rows: Message[], scene?: string): Message[] {
       const parsed = resultBody(row)?.value;
       const receipt = receiptFields(parsed);
       for (const k of ["tab", "tabTag", "documentPath", "archivePath"]) if (typeof parsed?.[k] === "string") receipt[k] = parsed[k];
-      const files = row.images?.slice(-8).map(im => im.url || im.path || im.blobId).filter(Boolean);
+      const parsedImages = Array.isArray(parsed?.images) ? parsed.images : [];
+      const files = (parsedImages.length ? parsedImages : row.images || [])
+        .slice(-8)
+        .map((im: any) => im.url || im.path || im.blobId)
+        .filter(Boolean);
       return { ...row, images: undefined, text: `[Scene receipt #${row.seq}; original: recall(positions:[${row.seq}]); do not replay] ` +
         JSON.stringify({ ...receipt, ...(files?.length ? { files } : {}), ...(row.error || !Object.keys(receipt).length ? { excerpt: text.slice(0, 180) } : {}) }) };
     }
@@ -201,11 +205,24 @@ export function archivedResult(name: string, value: Obj, raw: string, archivePat
 }
 
 /**
- * Chrome & appuse images show a page/desktop state that later operations make stale: per stream only the images of the latest two
- * image-bearing results stay (all images of one result together, duplicate frames counted once); the rest become
- * their file paths, readable with read. Other tools' images
- * may stay useful and are only trimmed beyond two when trimImages is set.
+ * Chrome & appuse images show a page/desktop state that later operations make stale: per stream only the image pixels of
+ * the latest two image-bearing results stay on the wire (all images of one result together, duplicate frames counted once)
+ * to keep request payloads small; compact evidence references (url/path/snapshotId) remain in tool JSON so earlier
+ * screenshots stay citable as evidence, and pixels remain readable with read. Other tools' images may stay useful and are
+ * only trimmed beyond two when trimImages is set.
  */
+function compactImageRef(im: unknown): Obj | undefined {
+  if (!im || typeof im !== "object") return undefined;
+  const src = im as Obj;
+  const ref: Obj = {};
+  if (typeof src.imageId === "string" && src.imageId) ref.imageId = src.imageId;
+  if (typeof src.snapshotId === "string" && src.snapshotId) ref.snapshotId = src.snapshotId;
+  if (typeof src.url === "string" && src.url) ref.url = src.url;
+  if (typeof src.path === "string" && src.path) ref.path = src.path;
+  if (typeof src.tile === "number") ref.tile = src.tile;
+  return Object.keys(ref).length ? ref : undefined;
+}
+
 export function historyImages(
   input: Message[],
   options: { trimImages?: boolean } = {},
@@ -249,18 +266,24 @@ export function historyImages(
       }
     } else if (otherImages++ >= 2 && options.trimImages) keep.fill(false);
     if (keep.every(Boolean)) continue;
-    const omitted = m.images.filter((_, j) => !keep[j]).map((image) => image.path).filter((path, j, all) => path && all.indexOf(path) === j);
+    const valueImages = Array.isArray(parsed?.value.images) ? parsed.value.images : undefined;
+    const omitted = m.images
+      .map((image, j) => (!keep[j] ? (typeof valueImages?.[j]?.path === "string" && valueImages[j].path ? valueImages[j].path : image.path) : undefined))
+      .filter((path, j, all): path is string => Boolean(path) && all.indexOf(path) === j);
     const notice = chrome
-      ? `[截图已移出上下文：${omitted.join("，")}，需要时用 read 读回；看页面现状请重新截图]`
+      ? `[截图已移出上下文：${omitted.join("，")}，保留的 images 引用仍可直接用于证据交付；需回看画面用 read 读回，看页面现状请重新截图]`
       : appuse
-        ? `[桌面截图已移出上下文：${omitted.join("，")}，需要时用 read 或 appuse_recall 读回；看桌面现状请重新观察]`
+        ? `[桌面截图已移出上下文：${omitted.join("，")}，保留的 images 引用仍可直接用于证据交付；需回看画面用 read 或 appuse_recall 读回，看桌面现状请重新观察]`
         : "Older tool images omitted from model view; original images/metadata remain archived.";
+    const preservedImages = keep.some(Boolean)
+      ? valueImages
+      : valueImages?.map(compactImageRef).filter((ref): ref is Obj => Boolean(ref));
     rows[i] = {
       ...m,
       images: m.images.filter((_, j) => keep[j]),
       text: parsed
-        // The notice stands in for the images; their metadata is dropped with them when none is left.
-        ? parsed.prefix + JSON.stringify({ ...parsed.value, images: keep.some(Boolean) ? parsed.value.images : undefined, imagesOmitted: notice })
+        // Pixels leave the request payload, while compact evidence refs (url/path/snapshotId) remain citable in tool JSON.
+        ? parsed.prefix + JSON.stringify({ ...parsed.value, images: preservedImages?.length ? preservedImages : undefined, imagesOmitted: notice })
         : (m.text || "") + "\n[" + notice + "]",
     };
   }

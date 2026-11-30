@@ -1362,3 +1362,81 @@ test("code_agent applies 3-tier OOM stop-loss (remind -> ban retries -> circuit 
     await store.close();
   }
 });
+
+test("recoverPending preserves child phaseSession, evidence, and code restorePoint when phases are interrupted", async () => {
+  const { store, engine } = await fixture();
+  try {
+    const parent = await store.newSession({ cwd: process.cwd(), scene: "lightweight", model: "p/light", title: "父会话" });
+    await store.append(parent.id, { role: "user", text: "开发并调研" });
+    const callMsg = await store.append(parent.id, {
+      role: "assistant",
+      toolScene: "lightweight",
+      calls: [
+        { id: "call-code-1", name: "code_agent", arguments: { task: "实现后端改动" } },
+        { id: "call-browser-1", name: "browser_agent", arguments: { task: "调研页面" } },
+      ],
+    });
+
+    const codeStage = await store.phaseStage(parent, "code_agent", "coding", "p/code", callMsg.seq!, "call-code-1");
+    await store.append(codeStage.id, { role: "user", text: "实现后端改动" });
+    await store.append(codeStage.id, {
+      role: "assistant",
+      model: "p/code",
+      calls: [
+        { id: "ed-1", name: "edit", arguments: { path: "/repo/be/service.go" } },
+        { id: "sh-1", name: "bash", arguments: { command: "cd /repo/be && go test ./..." } },
+      ],
+    });
+    await store.append(codeStage.id, { role: "tool", callId: "ed-1", name: "edit", text: JSON.stringify({ path: "/repo/be/service.go", changes: 1 }) });
+    await store.append(codeStage.id, { role: "tool", callId: "sh-1", name: "bash", text: JSON.stringify({ exitCode: 0, output: "ok" }) });
+
+    const browserStage = await store.phaseStage(parent, "browser_agent", "computer", "p/vision", callMsg.seq!, "call-browser-1");
+    await store.append(browserStage.id, { role: "user", text: "调研页面" });
+    await store.append(browserStage.id, {
+      role: "assistant",
+      model: "p/vision",
+      calls: [{ id: "nav-1", name: "browser_tabs", arguments: { action: "open", url: "https://example.test/chart" } }],
+    });
+    await store.append(browserStage.id, {
+      role: "tool",
+      callId: "nav-1",
+      name: "browser_tabs",
+      text: JSON.stringify({
+        tab: "C1-abc",
+        tabs: [{ tag: "C1-abc", url: "https://example.test/chart", title: "Chart", active: true }],
+        images: [{ url: "/api/files/employees/e/t/shot-interrupted.jpg", path: "/data/shot-interrupted.jpg" }],
+      }),
+    });
+
+    await engine.recoverPending(parent.id, "stopped");
+
+    const rows = await store.messages(parent.id);
+    const codeTool = rows.find((m) => m.role === "tool" && m.callId === "call-code-1")!;
+    const browserTool = rows.find((m) => m.role === "tool" && m.callId === "call-browser-1")!;
+    assert.equal(codeTool.error, true);
+    assert.equal(browserTool.error, true);
+
+    const codeReceipt = JSON.parse(codeTool.text!);
+    assert.equal(codeReceipt.interrupted, true);
+    assert.equal(codeReceipt.phaseSession, codeStage.id);
+    assert.equal(codeReceipt.executor, "model/p/code");
+    assert.deepEqual(codeReceipt.evidence.filesChanged, ["/repo/be/service.go"]);
+    assert(typeof codeReceipt.restorePoint === "string" && codeReceipt.restorePoint.includes("be/service.go"));
+    assert.match(codeReceipt.next, /不要为此另开纯只读恢复阶段/);
+
+    const browserReceipt = JSON.parse(browserTool.text!);
+    assert.equal(browserReceipt.interrupted, true);
+    assert.equal(browserReceipt.phaseSession, browserStage.id);
+    assert.equal(browserReceipt.evidence.screenshots[0].url, "/api/files/employees/e/t/shot-interrupted.jpg");
+    assert.equal(browserReceipt.evidence.tabs[0].tabTag, "C1-abc");
+
+    const indexed = phaseIndex(rows);
+    assert.deepEqual(indexed.map((p) => [p.name, p.status, p.phaseSession]), [
+      ["code_agent", "error", codeStage.id],
+      ["browser_agent", "error", browserStage.id],
+    ]);
+  } finally {
+    await engine.close();
+    await store.close();
+  }
+});

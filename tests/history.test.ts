@@ -107,7 +107,7 @@ test("promptHistory rolls off old browser elements/text and appuse controls/imag
   assert.equal(oldBrowser.elements, undefined);
   assert.equal(oldBrowser.text, undefined);
   assert.equal(oldBrowser.domOmitted, "该标签仅保留最近两次 DOM；旧观察正文已省略。");
-  assert.equal(oldBrowser.images, undefined);
+  assert.deepEqual(oldBrowser.images, [{ path: "b1.jpg" }]);
   assert.match(oldBrowser.imagesOmitted, /截图已移出上下文：b1\.jpg/);
   assert.equal(projected[1].images?.length, 0);
 
@@ -118,7 +118,7 @@ test("promptHistory rolls off old browser elements/text and appuse controls/imag
   const oldAppuse = JSON.parse(projected[7].text!);
   assert.equal(oldAppuse.elements, undefined);
   assert.equal(oldAppuse.elementsOmitted, "仅保留最近两次桌面控件清单；旧控件列表已省略。");
-  assert.equal(oldAppuse.images, undefined);
+  assert.deepEqual(oldAppuse.images, [{ imageId: "monitor-0", path: "a1.jpg" }]);
   assert.match(oldAppuse.imagesOmitted, /桌面截图已移出上下文：a1\.jpg/);
   assert.equal(projected[7].images?.length, 0);
 
@@ -183,5 +183,66 @@ test("historyImages retains up to 6 distinct mediaReady URLs in one tab while pr
   const projected = promptHistory(rows);
   const kept = projected.flatMap((m) => (m.images || []).map((im) => im.path));
   assert.deepEqual(kept, ["m-1.jpg", "m-2.jpg", "m-3.jpg", "p-2.jpg", "p-3.jpg"]);
+  assert.deepEqual(promptHistory(projected), projected);
+});
+
+test("historyImages drops older browser pixels from payload while preserving clean evidence url/path refs", () => {
+  const rows: Message[] = [];
+  for (let i = 1; i <= 4; i++) {
+    const id = `snap000000000000000000000000000${i}`;
+    rows.push(
+      { role: "assistant", calls: [{ id: `act-${i}`, name: "browser_act", arguments: {} }] },
+      {
+        role: "tool",
+        name: "browser_act",
+        callId: `act-${i}`,
+        text: JSON.stringify({
+          tab: "C1-abc",
+          snapshotId: id,
+          url: `http://databrain-dev.test/page-${i}`,
+          images: [{
+            imageId: `${id}-0`,
+            snapshotId: id,
+            path: `/device/files/employees/e/t/${id}.jpg`,
+            url: `/api/files/employees/e/t/${id}.jpg`,
+            mime: "image/jpeg",
+            pixelWidth: 1445,
+            pixelHeight: 796,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1057,
+            frameStream: "C1-abc:viewport",
+          }],
+        }),
+        images: [{
+          mime: "image/jpeg",
+          path: `/device/files/employees/e/t/${id}-som.jpg`,
+          url: `/api/files/employees/e/t/${id}-som.jpg`,
+        }],
+      },
+    );
+  }
+
+  const projected = promptHistory(rows);
+  // Request body still carries only the latest 2 pixel attachments.
+  assert.deepEqual(
+    projected.flatMap((m) => (m.images || []).map((im) => im.path)),
+    [
+      "/device/files/employees/e/t/snap0000000000000000000000000003-som.jpg",
+      "/device/files/employees/e/t/snap0000000000000000000000000004-som.jpg",
+    ],
+  );
+  // Older frames keep compact clean evidence refs (url/path/snapshotId/imageId) without bloated layout metadata.
+  const first = JSON.parse(projected[1].text!);
+  assert.equal(projected[1].images?.length, 0);
+  assert.deepEqual(first.images, [{
+    imageId: "snap0000000000000000000000000001-0",
+    snapshotId: "snap0000000000000000000000000001",
+    url: "/api/files/employees/e/t/snap0000000000000000000000000001.jpg",
+    path: "/device/files/employees/e/t/snap0000000000000000000000000001.jpg",
+  }]);
+  assert.match(first.imagesOmitted, /snap0000000000000000000000000001\.jpg/);
+  assert.doesNotMatch(first.imagesOmitted, /-som\.jpg/);
   assert.deepEqual(promptHistory(projected), projected);
 });

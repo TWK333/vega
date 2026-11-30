@@ -136,6 +136,7 @@ export type Session = {
   phaseParent?: string;
   phaseRole?: "code_agent" | "browser_agent";
   phaseSeq?: number;
+  phaseCallId?: string;
   createdAt: number;
 };
 export type AgentPhase = { seq: number; name: "code_agent" | "browser_agent"; callId?: string };
@@ -618,6 +619,7 @@ export class Store {
     scene: "coding" | "computer",
     model: string,
     seq: number,
+    callId?: string,
   ) {
     const label = role === "code_agent" ? "编码阶段" : "浏览器阶段";
     return await this.newSession({
@@ -627,6 +629,7 @@ export class Store {
       phaseParent: source.id,
       phaseRole: role,
       phaseSeq: seq,
+      ...(callId ? { phaseCallId: callId } : {}),
       ownerId: source.ownerId,
       employeeId: source.employeeId,
       taskId: source.taskId,

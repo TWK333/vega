@@ -85,6 +85,31 @@ test('isolated phase evidence extraction captures host-verified code/browser pro
   assert.equal(classifyPhaseStatus('browser_agent', '[BLOCKED] 代理无法打开 cursor.com', browser.evidence), 'blocked');
   assert.equal(classifyPhaseStatus('browser_agent', '', browser.evidence, { steered: true }), 'interrupted_by_steer');
 
+  // Earlier evidence screenshots cited in the phase handover must not be evicted by the 12-shot rolling cap.
+  const manyShotsRows: any[] = [];
+  for (let i = 1; i <= 16; i++) {
+    const id = `shot-${String(i).padStart(2, '0')}`;
+    const shotName = `abcdef012345678900000000000000${String(i).padStart(2, '0')}.jpg`;
+    manyShotsRows.push(
+      { seq: i * 2 - 1, role: 'assistant', calls: [{ id, name: 'browser_act', arguments: { notes: `step ${i}` } }] },
+      { seq: i * 2, role: 'tool', callId: id, name: 'browser_act', text: JSON.stringify({
+        tab: 'C1',
+        images: [{ url: `/api/files/employees/e/t/${shotName}`, path: `/data/${shotName}` }],
+      }) },
+    );
+  }
+  manyShotsRows.push({
+    seq: 33,
+    role: 'assistant',
+    text: '排行榜证据：![包含佣金](/api/files/employees/e/t/abcdef01234567890000000000000001.jpg) 与 ![剔除佣金](abcdef01234567890000000000000002.jpg)',
+  });
+  const manyEvidence = extractPhaseEvidence('browser_agent', manyShotsRows, redact).evidence as any;
+  const manyUrls = manyEvidence.screenshots.map((s: any) => s.url);
+  assert(manyUrls.includes('/api/files/employees/e/t/abcdef01234567890000000000000001.jpg'));
+  assert(manyUrls.includes('/api/files/employees/e/t/abcdef01234567890000000000000002.jpg'));
+  assert(manyUrls.includes('/api/files/employees/e/t/abcdef01234567890000000000000016.jpg'));
+  assert.equal(manyUrls.length, 14);
+
   const parentRows: any[] = [
     { seq: 4, role: 'assistant', toolScene: 'lightweight', calls: [{ id: 'p1', name: 'browser_agent', arguments: { task: 'open pricing' } }] },
     { seq: 5, role: 'tool', callId: 'p1', name: 'browser_agent', agentPhase: { seq: 4, name: 'browser_agent' },
