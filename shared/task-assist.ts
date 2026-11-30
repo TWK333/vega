@@ -33,7 +33,29 @@ export type TaskAssistOption = {
   recommended?: boolean;
   tone?: "default" | "primary" | "danger";
   needsDetail?: boolean;
+  /** Marks this single-select option as authorizing partial delivery for the task's displayed unmet steps. */
+  partialDelivery?: boolean;
+  /** Server-resolved list of unmet step contents waived when this partialDelivery option is chosen. */
+  waiveSteps?: string[];
 };
+
+const PARTIAL_DELIVERY_LABEL_RE =
+  /^(?:接受|同意)(?:按)?(?:当前(?:已有)?(?:结果|成果|结论)|现有(?:结果|成果|结论)|部分)(?:并)?(?:直接|作为最终)?交付$/u;
+
+/** Conservative check for whether a single-select option explicitly represents partial delivery acceptance. */
+export function looksLikePartialDeliveryOption(option: {
+  label?: string;
+  value?: string;
+  needsDetail?: boolean;
+  partialDelivery?: boolean;
+}): boolean {
+  if (option.needsDetail === true) return false;
+  if (option.partialDelivery === true) return true;
+  const val = typeof option.value === "string" ? option.value.trim().toLowerCase() : "";
+  if (val === "partial_delivery") return true;
+  const label = typeof option.label === "string" ? option.label.trim() : "";
+  return !!label && PARTIAL_DELIVERY_LABEL_RE.test(label);
+}
 
 export type TaskAssistField = {
   key: string;

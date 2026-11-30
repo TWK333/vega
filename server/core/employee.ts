@@ -29,6 +29,7 @@ import {
   ASSIST_SETTINGS_ROUTES,
   extractMarkdownImageUrls,
   inferAssistFromText,
+  looksLikePartialDeliveryOption,
   safeExternalUrl,
   type BrowserAssistContext,
   type TaskAssist,
@@ -225,6 +226,41 @@ const matchesApprovedPartial = (t: Task, steps: { content: string }[]) => {
   } catch {
     return false;
   }
+};
+const resolvePartialDeliverySteps = (t: Task, rawWaiveSteps: unknown): string[] => {
+  if (Array.isArray(rawWaiveSteps)) {
+    const explicit = [...new Set(
+      rawWaiveSteps
+        .map((v) => (typeof v === "string" ? v.trim() : ""))
+        .filter((v) => v && v.length <= 500),
+    )].slice(0, 50);
+    if (explicit.length) return explicit;
+  }
+  const unfinished = unfinishedSteps(t.plan).map((step) => step.content.trim()).filter(Boolean);
+  if (unfinished.length) return [...new Set(unfinished)];
+  const lastUnmet = Array.isArray(t.lastUnmet)
+    ? t.lastUnmet.map((step: Obj) => (typeof step?.content === "string" ? step.content.trim() : "")).filter(Boolean)
+    : [];
+  if (lastUnmet.length) return [...new Set(lastUnmet)];
+  const refs = Array.isArray(t.outlineReferences)
+    ? t.outlineReferences.map((step: unknown) => (typeof step === "string" ? step.trim() : "")).filter(Boolean)
+    : [];
+  if (refs.length) return [...new Set(refs)];
+  return [];
+};
+const matchPartialDeliveryOption = (assist: TaskAssist | undefined, answerText: string): TaskAssistOption | undefined => {
+  if (!assist?.options?.length || assist.multiSelect) return undefined;
+  const trimmed = answerText.trim();
+  if (!trimmed) return undefined;
+  const matched = assist.options.filter((opt) => {
+    const value = opt.value?.trim();
+    const label = opt.label.trim();
+    return (!!value && trimmed === value) || trimmed === label;
+  });
+  if (matched.length !== 1) return undefined;
+  const opt = matched[0]!;
+  if (opt.partialDelivery !== true || opt.needsDetail === true || !opt.waiveSteps?.length) return undefined;
+  return opt;
 };
 const outlineSteps = (t: Task, unfinished = unfinishedSteps(t.plan)) =>
   [...new Set<string>([...(t.outlineReferences || []), ...unfinished.map((step) => step.content.trim())])];
@@ -865,16 +901,20 @@ export class Employee {
         await this.save(state);
       }
     }
-    // 未指定或等于服务端启动目录的 cwd 视为旧默认值：云模式下迁到用户私有工作区（客户端优先不改变这个基准）。
-    const defaultCwd = !state.cwd || state.cwd === process.cwd();
-    const savedDefaultCwd = state.executionCwds?.server === process.cwd();
-    if (state.ownerId && (defaultCwd || savedDefaultCwd)) {
-      const cloud = cloudFor({ ownerId: state.ownerId });
-      if (cloud) {
-        const cwd = await cloud.cwd();
-        // Only the old implicit server default changes; custom projects and task snapshots are not migrated.
-        if (defaultCwd) state.cwd = cwd;
-        if (savedDefaultCwd) state.executionCwds = { ...state.executionCwds, server: cwd };
+    // 未指定、等于服务端启动目录或仍停留在旧版用户公共根目录的 cwd 视为旧默认值：
+    // 云模式下升级到该 bot 的独立子目录（bots/<employeeId>）；只影响后续新任务，存量任务与旧任务链（继承 base.cwd）保持原目录不变。
+    const cloud = state.ownerId ? cloudFor({ ownerId: state.ownerId }) : undefined;
+    if (cloud) {
+      const identity = await cloud.identity();
+      const rootCwd = await cloud.rootCwd();
+      const isLegacyDefault = (dir?: string) => dir === process.cwd() || dir === identity.cwd || dir === rootCwd;
+      const defaultCwd = !state.cwd || isLegacyDefault(state.cwd);
+      const savedDefaultCwd = isLegacyDefault(state.executionCwds?.server);
+      if (defaultCwd || savedDefaultCwd) {
+        const botCwd = await cloud.ensureDir(`bots/${this.employeeId}`);
+        // Only implicit defaults change; custom projects and existing task snapshots are not migrated.
+        if (defaultCwd) state.cwd = botCwd;
+        if (savedDefaultCwd) state.executionCwds = { ...state.executionCwds, server: botCwd };
         await this.save(state);
       }
     }
@@ -1439,6 +1479,7 @@ export class Employee {
               // One refusal names every problem, so a single retry fixes summary, citation and outlineReview together.
               assert(!summaryError && !cited.error && !outlineError,
                 [summaryError, cited.error && "尚未交付：" + cited.error, outlineError].filter(Boolean).join("\n另外：") + bodySavedHint);
+              if (!cited.error) delete t.deliverableNeeded;
               if ((t.outlineReviewRequired || unfinished.length) && !review) {
                 return {
                   ok: false, code: "outline_review_required",
@@ -1465,6 +1506,7 @@ export class Employee {
               const unmet = (review || []).flatMap((item: Obj, index: number) => item.status === "unmet" ? [{ index: index + 1, content: item.requirement }] : []);
               const accepted = unmet.length > 0 && matchesApprovedPartial(t, unmet);
               if (unmet.length && !unfinished.length && !accepted) {
+                t.lastUnmet = unmet;
                 return { ok: false, code: "outline_unmet", unmet, next: "大纲要求尚未完成；先按授权继续、澄清或等待。确需请求部分交付时将对应步骤标为 cancelled。" };
               }
               if (unmet.length && !accepted) {
@@ -1472,12 +1514,14 @@ export class Employee {
                 t.approval = "任务大纲仍有未完成要求，是否接受现有成果并放弃这些要求？拒绝后继续原任务。\n当前成果：" + (summary?.trim() || clip(evidence, 400)) + "\n" + unfinishedText(unmet);
                 t.partialDelivery = partialKey(t, unmet);
                 delete t.approvedPartial;
+                delete t.lastUnmet;
                 this.note(s, t, "confirm", "系统", t.approval);
                 stop = true;
                 return { ok: true, status: "approval", next: "未完成的用户要求须经交代人确认，任务尚未交付；结束本轮等待批准。" };
               }
               delete t.partialDelivery;
               delete t.approvedPartial;
+              delete t.lastUnmet;
               if (review) t.outlineReview = review;
               delete t.outlineReviewRequired;
               delete t.outlineReferences;
@@ -1558,6 +1602,7 @@ export class Employee {
               assert(content, "text required");
               if (action === "progress") {
                 const prevPlan = JSON.stringify(t.plan || []);
+                const prevPlanRevision = t.planRevision;
                 assert([...content].length <= 400, "task_progress.message is at most 400 chars");
                 if (a.title !== undefined) t.title = cleanTaskTitleArg(a.title);
                 if (a.plan) {
@@ -1616,6 +1661,7 @@ export class Employee {
                   if (run?.outlineDraft && JSON.stringify(t.plan) !== JSON.stringify(a.plan)) delete run.outlineDraft;
                   t.plan = a.plan;
                   t.planRevision = t.revision || 0;
+                  if (unfinishedSteps(t.plan).length) delete t.lastUnmet;
                   for (const step of a.plan) {
                     if (
                       step.status === "completed" &&
@@ -1639,7 +1685,8 @@ export class Employee {
                   ? { outlineReviewRequired: true, changedSteps: outlineSteps(t) }
                   : {};
                 // After a failed task_complete (bad deliverableRefs), block no-progress progress loops.
-                if (t.deliverableNeeded && !a.stepOutput && !planUnresolved(t.plan).length && t.plan?.length) {
+                if (t.deliverableNeeded && !a.stepOutput && !planUnresolved(t.plan).length && t.plan?.length &&
+                  JSON.stringify(t.plan || []) === prevPlan && prevPlanRevision === t.planRevision) {
                   const rows = t.workSession ? (await this.store.sharedMessages(t.workSession)).rows : [];
                   const { list } = candidateList(rows);
                   const refs = (Array.isArray(t.deliverableNeeded.suggested) ? t.deliverableNeeded.suggested : [])
@@ -1744,9 +1791,23 @@ export class Employee {
                 const archive = { employeeId: this.employeeId, taskId: t.id };
                 const resolvedText = await this.store.files.resolveTaskScreenshots(archive, content);
                 delete t.waitStreak;
+                delete t.deliverableNeeded;
                 t.status = "waiting";
-                t.waiting = resolvedText;
                 const assist = await this.buildWaitingAssist(t, a.assist, resolvedText, now);
+                const waived = [
+                  ...new Set(
+                    assist?.options?.flatMap((opt) => (opt.partialDelivery && opt.waiveSteps?.length ? opt.waiveSteps : [])) || [],
+                  ),
+                ];
+                let waitingText = resolvedText;
+                if (waived.some((step) => !resolvedText.includes(step))) {
+                  const numbered = waived.map((step, i) => {
+                    const planIdx = (t.plan || []).findIndex((p: Obj) => typeof p?.content === "string" && p.content.trim() === step);
+                    return { index: planIdx >= 0 ? planIdx + 1 : i + 1, content: step };
+                  });
+                  waitingText = `${resolvedText.trimEnd()}\n\n${unfinishedText(numbered).trimEnd()}`;
+                }
+                t.waiting = waitingText;
                 if (assist) t.waitingAssist = assist;
                 else delete t.waitingAssist;
                 this.note(s, t, "help", "热心市民", t.waiting);
@@ -1972,6 +2033,7 @@ export class Employee {
     const hint = cleanStr(raw?.hint, 400);
 
     const options: TaskAssistOption[] = [];
+    const isMulti = raw?.multiSelect === true;
     if (Array.isArray(raw?.options)) {
       for (const item of raw.options.slice(0, 12)) {
         if (!item || typeof item !== "object") continue;
@@ -1980,13 +2042,23 @@ export class Employee {
         const value = cleanStr(item.value, 200);
         const description = cleanStr(item.description, 240);
         const tone = ["default", "primary", "danger"].includes(item.tone) ? item.tone : undefined;
+        const needsDetail = item.needsDetail === true;
+        const waiveSteps = !isMulti && !needsDetail && looksLikePartialDeliveryOption({
+          label,
+          value,
+          needsDetail,
+          partialDelivery: item.partialDelivery === true,
+        })
+          ? resolvePartialDeliverySteps(t, item.waiveSteps)
+          : [];
         options.push({
           label,
           ...(value ? { value } : {}),
           ...(description ? { description } : {}),
           ...(item.recommended === true ? { recommended: true } : {}),
           ...(tone ? { tone } : {}),
-          ...(item.needsDetail === true ? { needsDetail: true } : {}),
+          ...(needsDetail ? { needsDetail: true } : {}),
+          ...(waiveSteps.length ? { partialDelivery: true, waiveSteps } : {}),
         });
       }
     }
@@ -2234,6 +2306,8 @@ export class Employee {
               if (wantsSettle(t)) t.settlePreferred = true;
               t.lastSupplementSource = supplementSource;
               delete t.waitStreak;
+              delete t.deliverableNeeded;
+              delete t.lastUnmet;
             }
             t.lastSupplement = text;
             if (t.backgroundWait && !t.backgroundWait.ready)
@@ -2288,6 +2362,7 @@ export class Employee {
               this.clearBackgroundWait(t);
               delete t.partialDelivery;
               delete t.approvedPartial;
+              delete t.lastUnmet;
               t.result = "用户停止：续做前核对外部操作，不要重放。";
               for (const session of new Set([this.busy.get(t.id)?.session, t.workSession, t.computerSession].filter(Boolean)))
                 this.runtime.cancel(session);
@@ -2311,13 +2386,23 @@ export class Employee {
                 typeof a.text === "string" && a.text.trim(),
                 "Answer required",
               );
+              const answerText = a.text.trim();
               const unfinished = unfinishedSteps(t.plan);
-              const chosePartial = a.text.trim() === "1" && t.waiting?.includes(SETTLE_CHOICE);
-              const accepted = chosePartial && unfinished.length > 0 && t.waiting.includes(unfinishedText(unfinished));
+              const choseSettle = answerText === "1" && !!t.waiting?.includes(SETTLE_CHOICE);
+              const settleAccepted = choseSettle && unfinished.length > 0 && t.waiting.includes(unfinishedText(unfinished));
+              const assistPartialOpt = !choseSettle ? matchPartialDeliveryOption(t.waitingAssist, answerText) : undefined;
+              const assistPartialSteps = assistPartialOpt?.waiveSteps?.length &&
+                assistPartialOpt.waiveSteps.every((step) => t.waiting?.includes(step))
+                ? assistPartialOpt.waiveSteps.map((content, index) => ({ index: index + 1, content }))
+                : [];
+              const chosePartial = choseSettle || !!assistPartialOpt;
+              const approvedSteps = settleAccepted ? unfinished : assistPartialSteps;
               t.revision = (t.revision || 0) + 1;
               delete t.approvedPartial;
+              delete t.deliverableNeeded;
+              delete t.lastUnmet;
               if (chosePartial) {
-                if (accepted) t.approvedPartial = partialKey(t, unfinished);
+                if (approvedSteps.length) t.approvedPartial = partialKey(t, approvedSteps);
                 t.settlePreferred = true;
               } else {
                 t.settlePreferred = false;
@@ -2330,11 +2415,12 @@ export class Employee {
               t.status = "queued";
               t.nextCheckAt = 0;
               this.note(s, t, "answer", owner.name || "用户", a.text);
-              chatReply = { text: a.text.trim(), taskId: t.id };
+              chatReply = { text: answerText, taskId: t.id };
               break;
             }
             case "approve":
               assert(t.status === "approval", "Task not awaiting approval");
+              delete t.lastUnmet;
               if (a.approved === true) {
                 if (t.partialDelivery) t.approvedPartial = t.partialDelivery;
                 delete t.partialDelivery;

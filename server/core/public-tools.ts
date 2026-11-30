@@ -213,6 +213,8 @@ export function employeeTools(ctx: ToolContext): Tool[] {
             recommended: { type: "boolean", description: "true 表示推荐该项" },
             tone: str("可选样式", { enum: ["default", "primary", "danger"] }),
             needsDetail: { type: "boolean", description: "true 表示选此项时需补充说明" },
+            partialDelivery: { type: "boolean", description: "true 表示选中此单选选项即授权按当前已有成果部分交付（放弃展示的未完成步骤），用户选中后无需再次弹确认卡；不能与 multiSelect 或 needsDetail 同用" },
+            waiveSteps: { type: "array", minItems: 1, maxItems: 50, items: str("要放弃的计划步骤或大纲要求原文，1–500 字", { minLength: 1, maxLength: 500 }), description: "可选：仅在 partialDelivery=true 且需显式指定放弃哪些步骤原文时填写；省略时自动采用当前计划中的未完成步骤" },
           }, ["label"]),
         },
         multiSelect: { type: "boolean", description: "可选：options 是否允许复选，默认 false（单选）" },

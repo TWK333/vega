@@ -20,7 +20,7 @@ async function run(task, action, replyText) {
 function quickOptions(task) {
   const assist = task?.waitingAssist;
   if (!assist?.options?.length || assist.multiSelect || assist.fields?.length || assist.options.length > 4) return [];
-  if (assist.options.some((opt) => opt.needsDetail)) return [];
+  if (assist.options.some((opt) => opt.needsDetail || opt.partialDelivery)) return [];
   return assist.options;
 }
 function openBrowser(task) {
@@ -50,7 +50,7 @@ function brief(text, max = 72) {
         <article v-for="task in attention" :key="task.id" class="attention-card" :aria-busy="busy === task.id">
           <button type="button" class="task-title" :title="task.text" @click="emit('open', task.id)">{{ brief(taskDisplayTitle(task)) }}</button>
           <p class="attention-text" :title="task.status === 'approval' ? task.approval : task.waiting"><strong>{{ task.status === 'approval' ? '需要确认' : '需要补充' }}：</strong>{{ brief(task.status === 'approval' ? task.approval : task.waiting, 96) }}</p>
-          <button type="button" class="link detail" @click="emit('open', task.id)">{{ task.partialDelivery ? '查看详情并决定部分交付' : '查看详情' }}</button>
+          <button type="button" class="link detail" @click="emit('open', task.id)">{{ task.partialDelivery || task.waitingAssist?.options?.some((opt) => opt.partialDelivery) ? '查看详情并决定部分交付' : '查看详情' }}</button>
           <div v-if="task.status === 'waiting' && task.waitingAssist?.images?.length" class="assist-thumb-row">
             <button type="button" class="assist-thumb-btn" title="查看详情大图" @click="emit('open', task.id)">
               <img :src="task.waitingAssist.images[0].url" :alt="task.waitingAssist.images[0].caption || '协助截图'" loading="lazy" />

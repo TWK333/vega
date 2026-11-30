@@ -287,6 +287,7 @@ onBeforeUnmount(() => {
             <span class="option-title">
               <strong>{{ opt.label }}</strong>
               <span v-if="opt.recommended" class="badge ok">推荐</span>
+              <span v-if="opt.partialDelivery" class="badge warn-pill">接受部分交付</span>
               <span v-if="opt.needsDetail" class="badge">需补充说明</span>
             </span>
             <span v-if="opt.description" class="option-desc">{{ opt.description }}</span>

@@ -8,7 +8,7 @@ import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { ArgumentError, checkArgs, employeeTools, toInternal, type ToolContext } from "../server/core/public-tools";
-import { formatAssistAnswer, inferAssistFromText, safeExternalUrl, type TaskAssist } from "../shared/task-assist";
+import { formatAssistAnswer, inferAssistFromText, looksLikePartialDeliveryOption, safeExternalUrl, type TaskAssist } from "../shared/task-assist";
 
 const taskCtx: ToolContext = { kind: "task" };
 const askSchema = () => employeeTools(taskCtx).find((t) => t.name === "task_ask_user")!.parameters;
@@ -112,6 +112,24 @@ test("task_ask_user schema preserves plain question mapping and validates struct
   assert.equal(rich.args.assist.options.length, 2);
   assert.equal(rich.args.assist.browser.tabTag, "tab-1");
   assert.equal(rich.args.assist.settingsRoute, "vault");
+
+  const withPartial = toInternal("task_ask_user", checkArgs(askSchema(), {
+    question: "导出读取受阻，请选择处理方式。",
+    kind: "choice",
+    options: [
+      { label: "协助提供文件", value: "assist", needsDetail: true },
+      { label: "接受当前结果交付", value: "partial_delivery", partialDelivery: true, waiveSteps: ["按测试用例逐场景验证并截图"] },
+    ],
+  }), taskCtx);
+  assert.equal(withPartial.args.assist.options[1].partialDelivery, true);
+  assert.deepEqual(withPartial.args.assist.options[1].waiveSteps, ["按测试用例逐场景验证并截图"]);
+
+  assert.equal(looksLikePartialDeliveryOption({ label: "任意文案", partialDelivery: true }), true);
+  assert.equal(looksLikePartialDeliveryOption({ label: "接受当前结果交付", value: "partial_delivery" }), true);
+  assert.equal(looksLikePartialDeliveryOption({ label: "接受部分交付" }), true);
+  assert.equal(looksLikePartialDeliveryOption({ label: "接受当前结果交付", needsDetail: true, partialDelivery: true }), false);
+  assert.equal(looksLikePartialDeliveryOption({ label: "不接受部分交付" }), false);
+  assert.equal(looksLikePartialDeliveryOption({ label: "继续完成剩余步骤", value: "continue" }), false);
 
   assert.throws(
     () => checkArgs(askSchema(), { question: "hi", kind: "unknown_kind" }),

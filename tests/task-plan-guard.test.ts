@@ -461,3 +461,181 @@ test("删去步骤末尾 task_complete 动作字样不触发假 outlineReview；
     );
   } finally { employee.close(); await store.close(); }
 });
+
+test("task_ask_user 含部分交付选项时自动展示未完成步骤，用户选中后 task_complete 直接交付不再二次确认", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    await running(employee, id);
+    const partialPlan = [
+      plan[0],
+      { ...plan[1], status: "completed" },
+      { ...plan[2], status: "completed" },
+      { ...plan[3], status: "in_progress" },
+    ];
+    await employee.execute(id, { action: "progress", text: "核心验证完成，导出文件读取受阻", plan: partialPlan });
+    await employee.execute(id, {
+      action: "help",
+      text: "导出文件读取受阻，请提供文件，或直接接受当前结果交付。",
+      assist: {
+        kind: "choice",
+        options: [
+          { label: "协助提供导出文件", value: "assist_export", needsDetail: true },
+          { label: "接受当前结果交付", value: "partial_delivery", partialDelivery: true },
+        ],
+      },
+    });
+    const waiting = (await employee.state()).tasks[0];
+    assert.equal(waiting.status, "waiting");
+    assert.match(waiting.waiting, /未完成步骤：\n4\. 构建并测试/);
+    assert.equal(waiting.waitingAssist?.options?.[1]?.partialDelivery, true);
+    assert.deepEqual(waiting.waitingAssist?.options?.[1]?.waiveSteps, [plan[3].content]);
+
+    employee.busy.delete(id);
+    await employee.control({ action: "answer", id, text: "partial_delivery" });
+    const answered = (await employee.state()).tasks[0];
+    assert.equal(answered.settlePreferred, true);
+    assert.ok(answered.approvedPartial, "selecting partial_delivery option authorizes partial delivery");
+
+    await running(employee, id);
+    await employee.execute(id, {
+      action: "progress",
+      text: "按用户确认放弃剩余步骤",
+      plan: [...partialPlan.slice(0, 3), { ...plan[3], status: "cancelled" }],
+    });
+    const done = await employee.execute(id, { ...delivery, outlineReview: unmet(plan[3]) });
+    assert.equal(done.value.status, undefined, "should deliver directly without a second approval prompt");
+    assert.equal(done.stop, true);
+    assert.equal((await employee.state()).tasks[0].completion, delivery.text);
+  } finally { employee.close(); await store.close(); }
+});
+
+test("outline_unmet 后发起 task_ask_user（无显式 partialDelivery 标记且步骤曾误标 completed）仍可识别并一次放行，且不残留 deliverableNeeded", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    const work = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: id });
+    const report = await store.append(work.id, { role: "assistant", model: "p/light", text: "验证报告正文。".repeat(80) });
+    await employee.update((state) => Object.assign(employee.task(state, id), { status: "running", workSession: work.id }));
+    employee.busy.set(id, { computer: false, session: work.id });
+
+    const allDone = plan.map((step) => ({ ...step, status: "completed" }));
+    await employee.execute(id, { action: "progress", text: "误标全部完成", plan: allDone });
+    // First complete fails due to deliverableRef: [] while a written body exists (sets deliverableNeeded)
+    await assert.rejects(
+      employee.execute(id, { action: "complete", text: "证据", summary: "摘要", deliverableRef: [], outlineReview: unmet(plan[3]) }),
+      /deliverableRefs/,
+    );
+    assert.ok((await employee.state()).tasks[0].deliverableNeeded);
+    // Second complete cites valid report -> deliverableNeeded cleared, returns outline_unmet (records lastUnmet)
+    const unmetRes = await employee.execute(id, {
+      action: "complete",
+      text: "证据",
+      summary: "摘要",
+      deliverableRef: [report.seq!],
+      outlineReview: unmet(plan[3]),
+    });
+    assert.equal(unmetRes.value.code, "outline_unmet");
+    assert.equal((await employee.state()).tasks[0].deliverableNeeded, undefined);
+
+    // Model asks user with value="partial_delivery" without explicit partialDelivery boolean
+    await employee.execute(id, {
+      action: "help",
+      text: "导出文件读取受阻，请选择继续协助或接受当前结果交付。",
+      assist: {
+        kind: "choice",
+        options: [
+          { label: "协助读取导出文件", value: "assist_export", needsDetail: true },
+          { label: "接受当前结果交付", value: "partial_delivery" },
+        ],
+      },
+    });
+    const waiting = (await employee.state()).tasks[0];
+    assert.match(waiting.waiting, /未完成步骤：\n4\. 构建并测试/);
+    assert.equal(waiting.waitingAssist?.options?.[1]?.partialDelivery, true);
+    assert.deepEqual(waiting.waitingAssist?.options?.[1]?.waiveSteps, [plan[3].content]);
+
+    employee.busy.delete(id);
+    await employee.control({ action: "answer", id, text: "partial_delivery" });
+    await running(employee, id);
+    const prog = await employee.execute(id, {
+      action: "progress",
+      text: "用户同意部分交付，取消第4步",
+      plan: [...allDone.slice(0, 3), { ...plan[3], status: "cancelled" }],
+    });
+    assert.equal(prog.value.ok, true, "task_progress should succeed cleanly without stale deliverableNeeded rejection");
+    const done = await employee.execute(id, {
+      action: "complete",
+      text: "按用户确认部分交付",
+      summary: "已按用户确认部分交付",
+      deliverableRef: [report.seq!],
+      outlineReview: unmet(plan[3]),
+    });
+    assert.equal(done.value.status, undefined);
+    assert.equal(done.stop, true);
+    assert.equal((await employee.state()).tasks[0].completion, "按用户确认部分交付");
+  } finally { employee.close(); await store.close(); }
+});
+
+test("task_ask_user 部分交付安全边界：选其他项/附加自定义说明/多选/新增未展示缺口均不得绕过确认", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    await running(employee, id);
+    const partialPlan = [plan[0], { ...plan[1], status: "completed" }, { ...plan[2], status: "completed" }, { ...plan[3], status: "in_progress" }];
+    await employee.execute(id, { action: "progress", text: "进度", plan: partialPlan });
+
+    // 1. Custom supplement attached to partial_delivery option must NOT auto-authorize
+    await employee.execute(id, {
+      action: "help",
+      text: "导出受阻",
+      assist: {
+        kind: "choice",
+        options: [
+          { label: "协助处理", value: "assist" },
+          { label: "接受当前结果交付", value: "partial_delivery", partialDelivery: true },
+        ],
+      },
+    });
+    employee.busy.delete(id);
+    await employee.control({ action: "answer", id, text: "选择：接受当前结果交付 (partial_delivery)\n补充说明：请先补测导出" });
+    assert.equal((await employee.state()).tasks[0].approvedPartial, undefined);
+
+    // 2. Selecting partial_delivery only authorizes the displayed step, not an extra newly-cancelled step
+    await running(employee, id);
+    await employee.execute(id, {
+      action: "help",
+      text: "导出受阻",
+      assist: {
+        kind: "choice",
+        options: [
+          { label: "协助处理", value: "assist" },
+          { label: "接受当前结果交付", value: "partial_delivery", partialDelivery: true },
+        ],
+      },
+    });
+    employee.busy.delete(id);
+    await employee.control({ action: "answer", id, text: "partial_delivery" });
+    await running(employee, id);
+    await employee.execute(id, {
+      action: "progress",
+      text: "额外取消第3步",
+      plan: [plan[0], { ...plan[1], status: "completed" }, { ...plan[2], status: "cancelled" }, { ...plan[3], status: "cancelled" }],
+    });
+    const extraBlocked = await employee.execute(id, { ...delivery, outlineReview: unmet(plan[2], plan[3]) });
+    assert.equal(extraBlocked.value.status, "approval", "unshown extra unmet step must still require approval");
+    assert.match((await employee.state()).tasks[0].approval, /开发和合并/);
+
+    // 3. multiSelect option never gets partialDelivery flag
+    employee.busy.delete(id);
+    await employee.control({ action: "approve", id, approved: false });
+    await running(employee, id);
+    await employee.execute(id, {
+      action: "help",
+      text: "多选测试",
+      assist: {
+        kind: "choice",
+        multiSelect: true,
+        options: [{ label: "接受当前结果交付", value: "partial_delivery", partialDelivery: true }],
+      },
+    });
+    assert.equal((await employee.state()).tasks[0].waitingAssist?.options?.[0]?.partialDelivery, undefined);
+  } finally { employee.close(); await store.close(); }
+});
