@@ -224,10 +224,11 @@ test("turn and process keys preserve mounted folds through refresh, tool complet
 });
 
 test("stage flow tree adapts left-to-right vs top-to-bottom and groups concurrent stages with fork/merge edges", () => {
-  assert.equal(resolveFlowDirection(320, "auto"), "vertical");
-  assert.equal(resolveFlowDirection(HORIZONTAL_THRESHOLD, "auto"), "horizontal");
-  assert.equal(resolveFlowDirection(320, "horizontal"), "horizontal");
-  assert.equal(resolveFlowDirection(700, "vertical"), "vertical");
+  assert.equal(resolveFlowDirection(320, 900, "auto"), "vertical");
+  assert.equal(resolveFlowDirection(560, 900, "auto"), "vertical", "tall right sidebar stays vertical");
+  assert.equal(resolveFlowDirection(HORIZONTAL_THRESHOLD, 420, "auto"), "horizontal");
+  assert.equal(resolveFlowDirection(320, 900, "horizontal"), "horizontal");
+  assert.equal(resolveFlowDirection(700, 420, "vertical"), "vertical");
 
   const stages = [
     { id: "main", title: "主控任务", kind: "main", status: "running", current: false },

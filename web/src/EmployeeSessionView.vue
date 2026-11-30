@@ -254,6 +254,7 @@ onBeforeUnmount(() => { version++; });
       :aria-busy="busy || loadingOlder"
       @scroll.passive="onScroll"
     >
+    <div class="session-inner">
     <p class="callout info session-note"><Icon name="lock" :size="14" /><span>只读执行记录；如需补充、审批或续做，请返回这位热心市民的工作区。这里不能输入或重放操作。<template v-if="debug || admin">导出该会话截至导出时的全部原始消息、阶段索引、工具参数与本地路径，分享前请脱敏；图片仅保留引用。</template></span></p>
     <dl v-if="debug && session" class="debug-metadata"><dt>Session ID</dt><dd>{{ session.id }}</dd><dt>热心市民 / 任务</dt><dd>{{ session.employeeId }} / {{ session.taskId || '沟通会话' }}</dd><dt>会话场景</dt><dd>{{ session.scene || 'lightweight' }}</dd><dt>执行位置</dt><dd>{{ session.localAgent ? (session.clientName || session.clientId) : '服务端' }} · {{ session.cwd }}</dd></dl>
     <p v-if="error" class="banner error" role="alert">{{ error }}</p>
@@ -316,6 +317,7 @@ onBeforeUnmount(() => { version++; });
     <p v-if="!busy && !messages.length && !error" class="empty-card">
       还没有执行记录
     </p>
+    </div>
     </section>
     <StageFlowTree
       v-if="stages.length > 1"
@@ -328,11 +330,12 @@ onBeforeUnmount(() => { version++; });
 </template>
 <style scoped>
 .session-body { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
-.employee-session { flex: 1; min-width: 0; background: var(--surface); overflow-anchor: none; }
+.employee-session { flex: 1; min-width: 0; padding: 20px 24px; background: var(--surface); overflow-anchor: none; }
+.session-inner { max-width: var(--read-w, 760px); width: 100%; margin: 0 auto; }
 .stage-badge { padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.session-note { max-width: 820px; margin: 0 auto 12px; }
+.session-note { margin: 0 0 12px; }
 .load-older { display: flex; align-items: center; justify-content: center; height: 32px; margin: 0 auto 12px; color: var(--muted); }
-.debug-metadata { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; max-width: 820px; margin: 0 auto 16px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); font-size: 12px; }
+.debug-metadata { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; margin: 0 0 16px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); font-size: 12px; }
 .debug-metadata dt { color: var(--muted); }
 .debug-metadata dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
 @media (max-width: 960px) {
@@ -346,5 +349,6 @@ onBeforeUnmount(() => { version++; });
     box-shadow: var(--sh-lg, 0 12px 32px rgba(15, 23, 42, 0.16));
   }
 }
+@media (max-width: 767px) { .employee-session { padding: 12px; } }
 @media (max-width: 600px) { .debug-metadata { grid-template-columns: 1fr; gap: 5px; } }
 </style>

@@ -46,8 +46,20 @@ function orderCompare(a, b) {
   return a._index - b._index;
 }
 
-export function resolveFlowDirection(width, requested = "auto") {
+/**
+ * @param {number} width
+ * @param {number} [height]
+ * @param {'auto' | 'horizontal' | 'vertical'} [requested]
+ */
+export function resolveFlowDirection(width, height = 0, requested = "auto") {
   if (requested === "horizontal" || requested === "vertical") return requested;
+  // Switch to left-to-right only when the panel is both wide enough and landscape-proportioned;
+  // tall right-hand sidebars stay top-to-bottom so the flow fills vertical space cleanly.
+  if (height > 0) {
+    return Number(width) >= HORIZONTAL_THRESHOLD && Number(width) >= height * 0.85
+      ? "horizontal"
+      : "vertical";
+  }
   return Number(width) >= HORIZONTAL_THRESHOLD ? "horizontal" : "vertical";
 }
 
@@ -672,7 +684,7 @@ function layoutHorizontal(built, viewportWidth, viewportHeight) {
 export function layoutStageFlow(rawStages, opts = {}) {
   const viewportWidth = Math.max(260, Number(opts.width) || 308);
   const viewportHeight = Math.max(180, Number(opts.height) || 420);
-  const direction = resolveFlowDirection(viewportWidth, opts.direction || "auto");
+  const direction = resolveFlowDirection(viewportWidth, viewportHeight, opts.direction || "auto");
   const built = buildWaves(rawStages);
   if (!built) {
     return {

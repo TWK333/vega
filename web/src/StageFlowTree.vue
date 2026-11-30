@@ -890,7 +890,7 @@ watch(() => props.open, (isOpen) => {
   display: flex;
   flex-direction: column;
   flex: none;
-  width: clamp(300px, 34%, 560px);
+  width: clamp(296px, 24%, 360px);
   min-width: 268px;
   min-height: 0;
   border-left: 1px solid var(--border);
