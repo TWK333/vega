@@ -12,6 +12,7 @@ import { HeadlessBrowser, headlessArguments } from "../server/core/headless";
 import type { CloudRuntime } from "../server/core/cloud";
 import type { Obj } from "../server/core/util";
 import { join, resolve } from "node:path";
+import { WebSocket } from "ws";
 
 async function fixture(t: TestContext, networkProxy?: (id: string) => Promise<string | undefined>, isolation?: (id: string) => Promise<CloudRuntime | undefined>) {
   const store = await Store.open(":memory:"), browsers = new EmployeeBrowsers(store, "", networkProxy, isolation);
@@ -214,6 +215,61 @@ test("bridge request timeouts give navigation and probes at least 10s headroom",
   const id = queued.id;
   bridge.pending.get(id)!.resolve({ tabs: [] });
   await pending;
+});
+
+test("bridge extends pending command deadline on cursor animation credit with an upper cap", async (t) => {
+  const bridge = new ChromeBridge(true);
+  t.after(() => bridge.close());
+  await bridge.start();
+  const ws = new WebSocket(
+    `ws://127.0.0.1:${bridge.port}/ws?token=${encodeURIComponent(bridge.token)}&clientId=${encodeURIComponent(crypto.randomUUID())}`,
+    { headers: { Origin: "chrome-extension://bhiemmbmefifaloapbcopihahhckolce" } },
+  );
+  await new Promise<void>((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", reject);
+  });
+  t.after(() => { try { ws.close(); } catch {} });
+
+  // Wait for hello and primary registration.
+  for (let i = 0; i < 40 && !bridge.primaryID; i++) await new Promise((r) => setTimeout(r, 15));
+  assert(bridge.primaryID, "WebSocket client must register as primary");
+
+  const received = new Promise<any>((resolve) => {
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString());
+      if (msg.type === "cmd") resolve(msg);
+    });
+  });
+  const req = bridge.request("act", { steps: [] });
+  const cmd = await received;
+  const entry = bridge.pending.get(cmd.id)!;
+  const beforeTimer = entry.timer;
+
+  // Send cursor credit extend message -> server refreshes timer without resolving/rejecting.
+  ws.send(JSON.stringify({ type: "extend", id: cmd.id, ms: 600 }));
+  for (let i = 0; i < 40 && bridge.pending.get(cmd.id)?.timer === beforeTimer; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const afterFirst = bridge.pending.get(cmd.id)?.timer;
+  assert.notEqual(afterFirst, beforeTimer, "extend message must re-arm pending timeout timer");
+
+  // Saturate the 10s credit cap, then verify further extends are ignored.
+  ws.send(JSON.stringify({ type: "extend", id: cmd.id, ms: 20000 }));
+  for (let i = 0; i < 40 && bridge.pending.get(cmd.id)?.timer === afterFirst; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const atCap = bridge.pending.get(cmd.id)?.timer;
+  assert.notEqual(atCap, afterFirst);
+  ws.send(JSON.stringify({ type: "extend", id: cmd.id, ms: 500 }));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(bridge.pending.get(cmd.id)?.timer, atCap, "credit cap must prevent unbounded timeout extension");
+
+  // Resolve cleanly.
+  ws.send(JSON.stringify({ type: "reply", id: cmd.id, result: { ok: true, completed: 0, executed: false } }));
+  const result = await req;
+  assert.equal(result.ok, true);
+  assert.equal(result.executed, false);
 });
 
 test("dynamic proxy live-switches a running private browser between direct and same-account SOCKS without restart", async (t) => {

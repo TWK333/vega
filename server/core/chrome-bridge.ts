@@ -30,6 +30,8 @@ function browserNameFromUA(ua: string) {
   return "unknown";
 }
 
+const MAX_CURSOR_CREDIT_MS = 10_000;
+
 export class ChromeBridge {
   server?: Server;
   wss?: WebSocketServer;
@@ -45,6 +47,7 @@ export class ChromeBridge {
       resolve: (value: any) => void;
       reject: (reason: any) => void;
       timer: ReturnType<typeof setTimeout>;
+      extend: (ms: number) => void;
     }
   >();
   queued = new EventEmitter();
@@ -155,6 +158,14 @@ export class ChromeBridge {
           try { ws.send('{"type":"pong"}'); } catch {}
           return;
         }
+        if (msg.type === "extend" && msg.id) {
+          const pending = this.pending.get(msg.id);
+          const ms = Number(msg.ms);
+          if (pending && pending.client === clientId && Number.isFinite(ms) && ms > 0) {
+            pending.extend(ms);
+          }
+          return;
+        }
         if (msg.type === "reply" && msg.id) {
           const pending = this.pending.get(msg.id);
           if (pending && pending.client === clientId) {
@@ -243,11 +254,13 @@ export class ChromeBridge {
     );
     signal?.throwIfAborted();
     const key = id(),
-      timeout = requestTimeout(operation),
-      expiresAt = Date.now() + timeout;
+      timeout = requestTimeout(operation);
+    let expiresAt = Date.now() + timeout;
+    let creditedMs = 0;
     return await new Promise((resolve, reject) => {
       const queue = this.queues.get(client!) || [];
       assert(queue.length < 128, "Chrome command queue is full");
+      let timer: ReturnType<typeof setTimeout>;
       const cleanup = () => {
         clearTimeout(timer);
         this.pending.delete(key);
@@ -261,14 +274,25 @@ export class ChromeBridge {
           ),
         );
       };
-      const timer = setTimeout(() => {
+      const onTimeout = () => {
         cleanup();
         reject(
           Error(
             "Chrome response timeout; operation may have executed, do not replay",
           ),
         );
-      }, timeout);
+      };
+      timer = setTimeout(onTimeout, timeout);
+      const extend = (ms: number) => {
+        const grant = Math.min(Math.round(ms), Math.max(0, MAX_CURSOR_CREDIT_MS - creditedMs));
+        if (grant <= 0) return;
+        creditedMs += grant;
+        expiresAt += grant;
+        clearTimeout(timer);
+        timer = setTimeout(onTimeout, Math.max(1, expiresAt - Date.now()));
+        const entry = this.pending.get(key);
+        if (entry) entry.timer = timer;
+      };
       this.pending.set(key, {
         client: client!,
         resolve: (v) => {
@@ -280,6 +304,7 @@ export class ChromeBridge {
           reject(e);
         },
         timer,
+        extend,
       });
       signal?.addEventListener("abort", abort, { once: true });
 

@@ -811,3 +811,147 @@ test('page_runtime evalCode times out hung async promises cleanly', async () => 
   const ok = await win.__novaBrowser.evalCode('Promise.resolve({ n: 42 })', 500);
   assert.deepEqual(JSON.parse(JSON.stringify(ok)), { ok: true, value: { n: 42 } });
 });
+
+test('act retries transient read-only resolveElement timeout within grace period and succeeds without failing', async () => {
+  let resolveAttempts = 0;
+  const { scope, cdpCalls } = createHarness({
+    onCdp: async (method, params) => {
+      const expr = String(params?.expression || '');
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.resolve(9,"click")')) {
+        resolveAttempts++;
+        if (resolveAttempts === 1) {
+          // Simulate main-thread busy stall exceeding Attempt 1 timeout.
+          return new Promise(() => {});
+        }
+        return { result: { value: { x: 340, y: 322, rect: [300, 300, 80, 44], name: '指标 15', editable: false } } };
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+
+  const res = await scope.__exec(
+    'act',
+    { tabTag: tabs[0].tag, steps: [{ op: 'click', id: 9 }], viewOpts: { screenshot: false } },
+    { expiresAt: Date.now() + 260 },
+  );
+  assert.equal(res.ok, true, 'grace retry should recover transparently once main thread unblocks');
+  assert.equal(res.completed, 1);
+  assert.equal(resolveAttempts, 2);
+  assert.equal(res.actions[0], 'clicked [9] "指标 15"');
+  assert.ok(cdpCalls.some(([m, p]) => m === 'Input.dispatchMouseEvent' && p.type === 'mouseReleased' && p.x === 340 && p.y === 322));
+});
+
+test('act distinguishes exhausted read-only resolve timeout (executed=false) from semantic errors and post-dispatch timeouts', async () => {
+  let mode = 'timeout';
+  let resolveCalls = 0;
+  const { scope, cdpCalls } = createHarness({
+    onCdp: async (method, params) => {
+      const expr = String(params?.expression || '');
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.resolve(9,"click")')) {
+        resolveCalls++;
+        if (mode === 'timeout') return new Promise(() => {});
+        if (mode === 'stale') {
+          return { exceptionDetails: { text: 'Uncaught', exception: { description: 'Error: 元素 [9] 已消失或页面已变化，请重新查看视图' } } };
+        }
+        return { result: { value: { x: 340, y: 322, rect: [300, 300, 80, 44], name: '指标 15', editable: false } } };
+      }
+      if (mode === 'post_dispatch' && method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+        throw Error('Chrome 调试命令响应超时；结果可能已执行，请先观察，不要重放动作 (Input.dispatchMouseEvent)');
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const tag = tabs[0].tag;
+
+  // 1) Exhausted read-only resolve timeout -> reports executed=false, retries > 1, never dispatches click.
+  const timedOut = await scope.__exec(
+    'act',
+    { tabTag: tag, steps: [{ op: 'click', id: 9 }], viewOpts: { screenshot: false } },
+    { expiresAt: Date.now() + 220 },
+  );
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.completed, 0);
+  assert.equal(timedOut.executed, false);
+  assert.ok(resolveCalls >= 2, `expected at least 2 resolve attempts, got ${resolveCalls}`);
+  assert.match(timedOut.error, /动作尚未执行/);
+  assert.match(timedOut.error, /已自动重试/);
+  assert.ok(!timedOut.error.includes('结果可能已执行'), 'must not claim read-only lookup may have executed');
+  assert.equal(cdpCalls.some(([m]) => m === 'Input.dispatchMouseEvent'), false);
+  assert.ok(timedOut.view, 'still attaches fresh view after read-only timeout');
+
+  // 2) Semantic stale-element error -> fails immediately without retrying.
+  mode = 'stale';
+  resolveCalls = 0;
+  const stale = await scope.__exec(
+    'act',
+    { tabTag: tag, steps: [{ op: 'click', id: 9 }], viewOpts: { screenshot: false } },
+    { expiresAt: Date.now() + 500 },
+  );
+  assert.equal(stale.ok, false);
+  assert.equal(resolveCalls, 1, 'semantic stale-element error must not retry');
+  assert.match(stale.error, /已消失或页面已变化/);
+
+  // 3) Post-dispatch timeout -> preserves strict "may have executed" safety warning and never sets executed=false.
+  mode = 'post_dispatch';
+  const post = await scope.__exec(
+    'act',
+    { tabTag: tag, steps: [{ op: 'click', id: 9 }], viewOpts: { screenshot: false } },
+    { expiresAt: Date.now() + 500 },
+  );
+  assert.equal(post.ok, false);
+  assert.equal(post.executed, undefined);
+  assert.match(post.error, /结果可能已执行，请先观察，不要重放动作/);
+});
+
+test('serial cursor animations are deducted from command timeout budget and notify onExtend', async () => {
+  const extensions = [];
+  const cursorOrder = [];
+  const { scope } = createHarness({
+    onCdp: async (method, params) => {
+      const expr = String(params?.expression || '');
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.cursor.moveTo(')) {
+        cursorOrder.push('moveTo:start');
+        await new Promise(r => setTimeout(r, 90));
+        cursorOrder.push('moveTo:end');
+        return { result: { value: [240, 120] } };
+      }
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.cursor.click(')) {
+        cursorOrder.push('clickAnim:start');
+        await new Promise(r => setTimeout(r, 60));
+        cursorOrder.push('clickAnim:end');
+        return { result: { value: true } };
+      }
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mousePressed') {
+        cursorOrder.push('mousePressed');
+      }
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.resolve(2,"click")')) {
+        // Takes 70ms; without cursor credit (90+60=150ms already spent), a 180ms total budget would starve step 2.
+        await new Promise(r => setTimeout(r, 70));
+        return { result: { value: { x: 260, y: 140, rect: [220, 120, 80, 40], name: 'Next', editable: false } } };
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+
+  const res = await scope.__exec(
+    'act',
+    { tabTag: tabs[0].tag, steps: [{ op: 'click', id: 1 }, { op: 'click', id: 2 }], viewOpts: { screenshot: false } },
+    { expiresAt: Date.now() + 260, onExtend: ms => extensions.push(ms) },
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.completed, 2);
+  assert.ok(res.cursorMs >= 130, `expected tracked cursorMs >= 130, got ${res.cursorMs}`);
+  const totalExtended = extensions.reduce((a, b) => a + b, 0);
+  assert.ok(totalExtended >= 130, `expected onExtend credit >= 130ms, got ${totalExtended}`);
+  assert.ok(cursorOrder.indexOf('moveTo:end') < cursorOrder.indexOf('clickAnim:start'), 'cursor animations remain serial');
+  assert.ok(cursorOrder.indexOf('clickAnim:end') < cursorOrder.indexOf('mousePressed'), 'cursor click animation completes before mousePressed');
+});

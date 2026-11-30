@@ -1868,6 +1868,7 @@ export class Chrome {
             actions: Array.isArray(res.actions) ? res.actions : [],
             actionMs: Number(res.actionMs) || 0,
           };
+          if (res.executed === false) out.executed = false;
           if (res.error) out.error = res.error;
           if (args.notes !== undefined) out.notes = args.notes;
           if (openedVisible.length) out.openedTabs = compactBrowserTabs(openedVisible);

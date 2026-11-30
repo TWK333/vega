@@ -113,9 +113,106 @@ function checkUrl(value) {
   return url.href;
 }
 
-function deadlineRemaining(expiresAt, fallbackMs = 10000) {
-  if (!expiresAt) return fallbackMs;
-  return Math.max(1, Math.min(fallbackMs, expiresAt - Date.now()));
+const MAX_CURSOR_CREDIT_MS = 10000;
+
+function createCommandBudget(expiresAt, onExtend = null) {
+  let effectiveExpiresAt = expiresAt || 0;
+  let cursorMs = 0;
+  let creditedMs = 0;
+  return {
+    get expiresAt() { return effectiveExpiresAt; },
+    get cursorMs() { return cursorMs; },
+    get creditedMs() { return creditedMs; },
+    remaining(fallbackMs = 10000, reserveMs = 0) {
+      if (!effectiveExpiresAt) return fallbackMs;
+      return Math.max(1, Math.min(fallbackMs, effectiveExpiresAt - Date.now() - reserveMs));
+    },
+    async trackCursor(fn) {
+      const t0 = Date.now();
+      try {
+        return await fn();
+      } finally {
+        const dt = Math.max(0, Date.now() - t0);
+        if (dt > 0) {
+          cursorMs += dt;
+          const grant = Math.min(dt, Math.max(0, MAX_CURSOR_CREDIT_MS - creditedMs));
+          if (grant > 0) {
+            creditedMs += grant;
+            if (effectiveExpiresAt) effectiveExpiresAt += grant;
+            onExtend?.(grant);
+          }
+        }
+      }
+    },
+  };
+}
+
+function asBudget(budgetOrExpiresAt) {
+  if (budgetOrExpiresAt && typeof budgetOrExpiresAt === 'object' && typeof budgetOrExpiresAt.remaining === 'function') {
+    return budgetOrExpiresAt;
+  }
+  return createCommandBudget(typeof budgetOrExpiresAt === 'number' ? budgetOrExpiresAt : 0);
+}
+
+function deadlineRemaining(budgetOrExpiresAt, fallbackMs = 10000, reserveMs = 0) {
+  if (budgetOrExpiresAt && typeof budgetOrExpiresAt === 'object' && typeof budgetOrExpiresAt.remaining === 'function') {
+    return budgetOrExpiresAt.remaining(fallbackMs, reserveMs);
+  }
+  if (!budgetOrExpiresAt) return fallbackMs;
+  return Math.max(1, Math.min(fallbackMs, budgetOrExpiresAt - Date.now() - reserveMs));
+}
+
+function isTransientReadOnlyError(err) {
+  const msg = String(err?.message || err);
+  return /响应超时|timeout|Cannot find context|Execution context was destroyed/i.test(msg);
+}
+
+function extractTimeoutMethod(err) {
+  const msg = String(err?.message || err);
+  const m = /\(([^()]+)\)\s*$/.exec(msg);
+  return m ? m[1] : '';
+}
+
+async function runReadOnlyWithGrace(budget, run, { reserveMs = 0, maxAttempts = 3 } = {}) {
+  const b = asBudget(budget);
+  let lastErr = null;
+  let attempts = 0;
+
+  while (attempts < maxAttempts) {
+    attempts++;
+    const rawLeft = b.expiresAt ? (b.expiresAt - Date.now()) : 18000;
+    const effectiveReserve = b.expiresAt ? Math.min(reserveMs, Math.max(0, Math.floor(rawLeft * 0.25))) : 0;
+    const usable = b.expiresAt ? Math.max(25, rawLeft - effectiveReserve) : 18000;
+
+    let attemptTimeout;
+    if (attempts === 1 && maxAttempts > 1) {
+      attemptTimeout = usable >= 12000 ? 10000 : Math.max(25, Math.floor(usable * 0.55));
+    } else {
+      attemptTimeout = Math.min(10000, usable);
+    }
+
+    try {
+      return await run(attemptTimeout);
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientReadOnlyError(err)) throw err;
+      if (attempts >= maxAttempts) break;
+      const afterLeft = b.expiresAt ? (b.expiresAt - Date.now() - effectiveReserve) : 8000;
+      if (afterLeft <= 30) break;
+      const backoff = Math.min(350, Math.max(15, Math.floor(afterLeft * 0.15)));
+      await sleep(backoff);
+    }
+  }
+
+  const msg = String(lastErr?.message || lastErr);
+  if (/响应超时|timeout/i.test(msg)) {
+    throw Object.assign(Error(msg), {
+      readOnlyTimeout: true,
+      method: extractTimeoutMethod(lastErr) || 'Runtime.evaluate',
+      attempts,
+    });
+  }
+  throw lastErr;
 }
 
 async function cdp(tabId, method, params = {}, sessionId = null, timeoutMs = 10000) {
@@ -233,7 +330,8 @@ async function attach(tab, expiresAt, shouldMark = true) {
   st.mainFrameId = tree?.frameTree?.frame?.id || '';
 
   // Bounded fast settle for Chrome's debugging infobar resize (max 220ms), skipped if command budget is tight.
-  const left = expiresAt ? expiresAt - Date.now() : 1000;
+  const exp = typeof expiresAt === 'object' ? expiresAt?.expiresAt : expiresAt;
+  const left = exp ? exp - Date.now() : 1000;
   if (left > 280) {
     const resizeExpr = `new Promise(done=>{let t;const fin=()=>{clearTimeout(t);clearTimeout(c);removeEventListener('resize',onR);done(1)};` +
       `const onR=()=>{clearTimeout(t);t=setTimeout(fin,80)};const c=setTimeout(fin,220);addEventListener('resize',onR);t=setTimeout(fin,140)})`;
@@ -242,21 +340,23 @@ async function attach(tab, expiresAt, shouldMark = true) {
   return st;
 }
 
-async function ensureWorld(tabId, cdpSessionId, frameId) {
+async function ensureWorld(tabId, cdpSessionId, frameId, opts = {}) {
   const st = getState(tabId);
   const key = `${cdpSessionId || ''}:${frameId}`;
   if (st.contexts.has(key)) return st.contexts.get(key);
-  const created = await cdp(tabId, 'Page.createIsolatedWorld', { frameId, worldName: 'vega' }, cdpSessionId);
+  const worldTimeout = opts.timeoutMs ?? 10000;
+  const created = await cdp(tabId, 'Page.createIsolatedWorld', { frameId, worldName: 'vega' }, cdpSessionId, worldTimeout);
   const ctx = created?.executionContextId;
   if (!ctx) throw Error('无法创建页面隔离上下文');
   if (pageRuntime) {
-    await cdp(tabId, 'Runtime.evaluate', { expression: pageRuntime, contextId: ctx, returnByValue: false }, cdpSessionId);
+    await cdp(tabId, 'Runtime.evaluate', { expression: pageRuntime, contextId: ctx, returnByValue: false }, cdpSessionId, worldTimeout);
   }
   if (!cdpSessionId && frameId === st.mainFrameId && (st.cursorActive || st.cursor)) {
     const expr = st.cursorActive
       ? (st.cursor ? `__novaBrowser.cursor.show(${st.cursor[0]},${st.cursor[1]})` : '__novaBrowser.cursor.show()')
       : `__novaBrowser.cursor.sync(${st.cursor[0]},${st.cursor[1]})`;
-    await cdp(tabId, 'Runtime.evaluate', { expression: expr, contextId: ctx }, null, 1500).catch(() => {});
+    const runCursor = () => cdp(tabId, 'Runtime.evaluate', { expression: expr, contextId: ctx }, null, 1500).catch(() => {});
+    await (opts.budget ? opts.budget.trackCursor(runCursor) : runCursor());
   }
   st.contexts.set(key, ctx);
   return ctx;
@@ -269,7 +369,7 @@ async function evalFrame(tabId, cdpSessionId, frameId, expression, opts = {}) {
   const cdpTimeoutMs = opts.cdpTimeoutMs;
   const terminateOnTimeout = Boolean(opts.terminateOnTimeout);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const ctx = await ensureWorld(tabId, cdpSessionId, frameId);
+    const ctx = await ensureWorld(tabId, cdpSessionId, frameId, { budget: opts.budget, timeoutMs });
     try {
       const res = await cdp(tabId, 'Runtime.evaluate', {
         expression,
@@ -310,7 +410,8 @@ async function evalFrame(tabId, cdpSessionId, frameId, expression, opts = {}) {
 
 async function waitForLoad(tabId, budgetMs = 7000, expiresAt) {
   const st = getState(tabId);
-  const hardCap = expiresAt ? Math.max(Date.now() + 500, expiresAt - 5000) : Date.now() + budgetMs;
+  const exp = typeof expiresAt === 'object' ? expiresAt?.expiresAt : expiresAt;
+  const hardCap = exp ? Math.max(Date.now() + 500, exp - 5000) : Date.now() + budgetMs;
   const deadline = Math.min(Date.now() + budgetMs, hardCap);
   const navDeadline = Math.min(deadline, Date.now() + Math.max(1500, Math.floor(budgetMs * 0.65)));
   while (Date.now() < navDeadline) {
@@ -394,12 +495,12 @@ function collectChildFrames(node, cdpSid, parentChain, out) {
   }
 }
 
-async function resolveElement(tabId, id, actionKind = '') {
+async function resolveElement(tabId, id, actionKind = '', opts = {}) {
   const st = getState(tabId);
   const route = st.frameRoutes.get(Number(id));
   const expr = `__novaBrowser.resolve(${Number(id)},${JSON.stringify(actionKind)})`;
   if (route) {
-    const val = await evalFrame(tabId, route.sessionId, route.frameId, expr);
+    const val = await evalFrame(tabId, route.sessionId, route.frameId, expr, opts);
     const [ox, oy, sx, sy] = await iframeTransform(tabId, route.chain);
     val.x = ox + val.x * sx;
     val.y = oy + val.y * sy;
@@ -408,7 +509,7 @@ async function resolveElement(tabId, id, actionKind = '') {
     }
     return val;
   }
-  return evalFrame(tabId, null, st.mainFrameId, expr);
+  return evalFrame(tabId, null, st.mainFrameId, expr, opts);
 }
 
 async function ensureVisibleForShot(tab) {
@@ -418,21 +519,22 @@ async function ensureVisibleForShot(tab) {
   if (!fresh.active) await chrome.tabs.update(fresh.id, { active: true });
 }
 
-async function doView(tab, opts = {}, expiresAt) {
-  const st = await attach(tab, expiresAt);
+async function doView(tab, opts = {}, budgetOrExpiresAt) {
+  const budget = asBudget(budgetOrExpiresAt);
+  const st = await attach(tab, budget);
   st.cursorActive = true;
   if (!st.mainFrameId) {
     const tree = await cdp(tab.id, 'Page.getFrameTree', {});
     st.mainFrameId = tree?.frameTree?.frame?.id || '';
   }
-  await evalFrame(tab.id, null, st.mainFrameId, st.cursor
+  await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, st.cursor
     ? `__novaBrowser?.cursor?.show?.(${st.cursor[0]},${st.cursor[1]})`
-    : '__novaBrowser?.cursor?.show?.()', { timeoutMs: 1500 }).catch(() => {});
+    : '__novaBrowser?.cursor?.show?.()', { timeoutMs: 1500, budget }).catch(() => {}));
 
   let zoomCss = opts.zoomRect || null;
   if (opts.zoomId !== undefined && opts.zoomId !== null) {
     try {
-      const r = await resolveElement(tab.id, opts.zoomId);
+      const r = await resolveElement(tab.id, opts.zoomId, '', { timeoutMs: budget.remaining(10000), budget });
       if (Array.isArray(r?.rect) && r.rect.length === 4) zoomCss = r.rect;
     } catch {}
   }
@@ -445,7 +547,8 @@ async function doView(tab, opts = {}, expiresAt) {
     idOffset: 0,
   });
   const mainVal = await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.observe(${obsArg})`, {
-    timeoutMs: deadlineRemaining(expiresAt, 10000),
+    timeoutMs: budget.remaining(10000),
+    budget,
   });
   const items = Array.isArray(mainVal?.items) ? [...mainVal.items] : [];
   let text = mainVal?.text || '';
@@ -541,7 +644,7 @@ async function doView(tab, opts = {}, expiresAt) {
     try {
       await ensureVisibleForShot(tab);
       if (hideCursor) {
-        await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser?.cursor?.dismiss?.(true)', { timeoutMs: 1500 }).catch(() => {});
+        await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser?.cursor?.dismiss?.(true)', { timeoutMs: 1500, budget }).catch(() => {}));
       }
       const shot = await cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 85, fromSurface: true });
       screenshotB64 = shot?.data || null;
@@ -549,9 +652,9 @@ async function doView(tab, opts = {}, expiresAt) {
       screenshotError = String(err?.message || err);
     } finally {
       if (hideCursor && st.cursorActive) {
-        await evalFrame(tab.id, null, st.mainFrameId, st.cursor
+        await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, st.cursor
           ? `__novaBrowser?.cursor?.show?.(${st.cursor[0]},${st.cursor[1]})`
-          : '__novaBrowser?.cursor?.show?.()', { timeoutMs: 1500 }).catch(() => {});
+          : '__novaBrowser?.cursor?.show?.()', { timeoutMs: 1500, budget }).catch(() => {}));
       }
     }
   }
@@ -624,17 +727,19 @@ function parseKeySpec(name) {
   return { key, code, vk, modifiers, command };
 }
 
-async function moveCursor(tabId, x, y, durationMs) {
+async function moveCursor(tabId, x, y, durationMs, budget) {
   const st = getState(tabId);
   st.cursorActive = true;
-  await evalFrame(tabId, null, st.mainFrameId, `__novaBrowser.cursor.moveTo(${x.toFixed(1)},${y.toFixed(1)},${durationMs})`, { timeoutMs: Math.max(1500, durationMs + 1000) }).catch(() => {});
+  const runAnim = () => evalFrame(tabId, null, st.mainFrameId, `__novaBrowser.cursor.moveTo(${x.toFixed(1)},${y.toFixed(1)},${durationMs})`, { timeoutMs: Math.max(1500, durationMs + 1000), budget }).catch(() => {});
+  await (budget ? budget.trackCursor(runAnim) : runAnim());
   st.cursor = [x, y];
   await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
 }
 
-async function clickPoint(tabId, x, y, button = 'left', clicks = 1) {
+async function clickPoint(tabId, x, y, button = 'left', clicks = 1, budget) {
   const st = getState(tabId);
-  await evalFrame(tabId, null, st.mainFrameId, `__novaBrowser.cursor.click(${x.toFixed(1)},${y.toFixed(1)})`, { timeoutMs: 1500 }).catch(() => {});
+  const runAnim = () => evalFrame(tabId, null, st.mainFrameId, `__novaBrowser.cursor.click(${x.toFixed(1)},${y.toFixed(1)})`, { timeoutMs: 1500, budget }).catch(() => {});
+  await (budget ? budget.trackCursor(runAnim) : runAnim());
   const count = Math.max(1, Math.min(2, clicks));
   for (let n = 1; n <= count; n++) {
     await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: n });
@@ -642,13 +747,14 @@ async function clickPoint(tabId, x, y, button = 'left', clicks = 1) {
   }
 }
 
-async function pressKey(tabId, keyName, showBadge = true) {
+async function pressKey(tabId, keyName, showBadge = true, budget) {
   const spec = parseKeySpec(keyName);
   if (!spec) throw Error(`不支持的按键：${keyName}`);
   const st = getState(tabId);
   if (showBadge && st.mainFrameId) {
     const expr = `__novaBrowser.cursor.badge(${JSON.stringify(keyName)})`;
-    await evalFrame(tabId, null, st.mainFrameId, expr, { timeoutMs: 1500 }).catch(() => {});
+    const runAnim = () => evalFrame(tabId, null, st.mainFrameId, expr, { timeoutMs: 1500, budget }).catch(() => {});
+    await (budget ? budget.trackCursor(runAnim) : runAnim());
   }
   const down = { type: 'keyDown', key: spec.key, code: spec.code, windowsVirtualKeyCode: spec.vk, modifiers: spec.modifiers };
   if (spec.command) down.commands = [spec.command];
@@ -657,9 +763,10 @@ async function pressKey(tabId, keyName, showBadge = true) {
   await cdp(tabId, 'Input.dispatchKeyEvent', up);
 }
 
-async function doAct(tab, args, expiresAt) {
+async function doAct(tab, args, budgetOrExpiresAt) {
   const started = Date.now();
-  const st = await attach(tab, expiresAt);
+  const budget = asBudget(budgetOrExpiresAt);
+  const st = await attach(tab, budget);
   const steps = Array.isArray(args.steps) ? args.steps : [];
   let seenMutationSeq = tabMutationSeq;
   const beforeTabs = await inventory();
@@ -667,24 +774,33 @@ async function doAct(tab, args, expiresAt) {
   const sourceTag = args.tabTag;
   const isMac = navigator.userAgent.includes('Macintosh');
   const glideMs = steps.length > 2 ? 90 : 140;
+  const viewReserveMs = args.viewOpts ? 4500 : 500;
 
   const actions = [];
   let completed = 0;
   let error = null;
   let mayNavigate = false;
+  let anyDispatched = false;
+  let executed;
 
   for (const step of steps) {
+    let stepDispatched = false;
     try {
       if (step.op === 'click') {
         mayNavigate = true;
         let x = step.x, y = step.y, desc = 'target';
         if (step.id !== undefined && step.id !== null) {
-          const r = await resolveElement(tab.id, step.id, 'click');
+          const r = await runReadOnlyWithGrace(
+            budget,
+            timeoutMs => resolveElement(tab.id, step.id, 'click', { timeoutMs, budget }),
+            { reserveMs: viewReserveMs },
+          );
           x = r.x; y = r.y;
           desc = `[${step.id}] "${r.name || ''}"`;
         }
-        await moveCursor(tab.id, x, y, glideMs);
-        await clickPoint(tab.id, x, y, step.button || 'left', step.clicks || 1);
+        stepDispatched = true; anyDispatched = true;
+        await moveCursor(tab.id, x, y, glideMs, budget);
+        await clickPoint(tab.id, x, y, step.button || 'left', step.clicks || 1, budget);
         actions.push(`clicked ${desc}`);
       } else if (step.op === 'type') {
         let targetDesc = 'focused';
@@ -693,29 +809,36 @@ async function doAct(tab, args, expiresAt) {
         const targetSid = route ? route.sessionId : null;
         const targetFid = route ? route.frameId : st.mainFrameId;
         if (step.id !== undefined && step.id !== null) {
-          const r = await resolveElement(tab.id, step.id, 'type');
+          const r = await runReadOnlyWithGrace(
+            budget,
+            timeoutMs => resolveElement(tab.id, step.id, 'type', { timeoutMs, budget }),
+            { reserveMs: viewReserveMs },
+          );
           isSelect = r?.tag === 'select';
-          await moveCursor(tab.id, r.x, r.y, glideMs);
+          stepDispatched = true; anyDispatched = true;
+          await moveCursor(tab.id, r.x, r.y, glideMs, budget);
           if (!isSelect) {
-            await clickPoint(tab.id, r.x, r.y, 'left', 1);
+            await clickPoint(tab.id, r.x, r.y, 'left', 1, budget);
             await sleep(15);
-            await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.focusEditableTarget(${Number(step.id)})`).catch(() => {});
+            await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.focusEditableTarget(${Number(step.id)})`, { budget }).catch(() => {});
           }
           targetDesc = `[${step.id}]`;
         } else if (typeof step.x === 'number' && typeof step.y === 'number') {
-          await moveCursor(tab.id, step.x, step.y, glideMs);
-          await clickPoint(tab.id, step.x, step.y, 'left', 1);
+          stepDispatched = true; anyDispatched = true;
+          await moveCursor(tab.id, step.x, step.y, glideMs, budget);
+          await clickPoint(tab.id, step.x, step.y, 'left', 1, budget);
           await sleep(15);
           targetDesc = 'target';
         }
+        stepDispatched = true; anyDispatched = true;
         if (isSelect) {
-          const sel = await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.selectOption(${Number(step.id)},${JSON.stringify(step.text || '')})`);
+          const sel = await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.selectOption(${Number(step.id)},${JSON.stringify(step.text || '')})`, { budget });
           actions.push(`selected "${sel?.selected || step.text || ''}" in ${targetDesc}`);
         } else {
           if (step.clear !== false) {
-            await pressKey(tab.id, isMac ? 'Meta+A' : 'Ctrl+A', false);
-            await pressKey(tab.id, 'Backspace', false);
-            await evalFrame(tab.id, targetSid, targetFid, '__novaBrowser.ensureCleared()').catch(() => {});
+            await pressKey(tab.id, isMac ? 'Meta+A' : 'Ctrl+A', false, budget);
+            await pressKey(tab.id, 'Backspace', false, budget);
+            await evalFrame(tab.id, targetSid, targetFid, '__novaBrowser.ensureCleared()', { budget }).catch(() => {});
           }
           if (step.text) {
             await cdp(tab.id, 'Input.insertText', { text: step.text });
@@ -723,35 +846,41 @@ async function doAct(tab, args, expiresAt) {
           if (step.submit === true) {
             mayNavigate = true;
             await sleep(15);
-            await pressKey(tab.id, 'Enter', true);
+            await pressKey(tab.id, 'Enter', true, budget);
           }
           actions.push(`typed "${String(step.text || '').slice(0, 40)}" into ${targetDesc}${step.submit ? ' + Enter' : ''}`);
         }
       } else if (step.op === 'hover') {
         let x = step.x, y = step.y, desc = 'target';
         if (step.id !== undefined && step.id !== null) {
-          const r = await resolveElement(tab.id, step.id, 'hover');
+          const r = await runReadOnlyWithGrace(
+            budget,
+            timeoutMs => resolveElement(tab.id, step.id, 'hover', { timeoutMs, budget }),
+            { reserveMs: viewReserveMs },
+          );
           x = r.x; y = r.y; desc = `[${step.id}]`;
         }
-        await moveCursor(tab.id, x, y, glideMs);
+        stepDispatched = true; anyDispatched = true;
+        await moveCursor(tab.id, x, y, glideMs, budget);
         actions.push(`hovered ${desc}`);
       } else if (step.op === 'drag') {
         const dur = Math.max(80, Math.min(1500, step.durationMs || 240));
         const segs = Math.max(6, Math.min(28, Math.round(dur / 16)));
-        await moveCursor(tab.id, step.x1, step.y1, glideMs);
-        await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.drag('start',${step.x1.toFixed(1)},${step.y1.toFixed(1)})`).catch(() => {});
+        stepDispatched = true; anyDispatched = true;
+        await moveCursor(tab.id, step.x1, step.y1, glideMs, budget);
+        await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.drag('start',${step.x1.toFixed(1)},${step.y1.toFixed(1)})`, { budget }).catch(() => {}));
         await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: step.x1, y: step.y1, button: 'left', buttons: 1, clickCount: 1 });
         for (let i = 1; i <= segs; i++) {
           const t = i / segs;
           const ease = t * t * (3 - 2 * t);
           const nx = step.x1 + (step.x2 - step.x1) * ease;
           const ny = step.y1 + (step.y2 - step.y1) * ease;
-          await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.drag('move',${nx.toFixed(1)},${ny.toFixed(1)})`).catch(() => {});
+          await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.drag('move',${nx.toFixed(1)},${ny.toFixed(1)})`, { budget }).catch(() => {}));
           await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: nx, y: ny, button: 'left', buttons: 1 });
           await sleep(Math.round(dur / segs));
         }
         await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: step.x2, y: step.y2, button: 'left', clickCount: 1 });
-        await evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.drag('end',${step.x2.toFixed(1)},${step.y2.toFixed(1)})`).catch(() => {});
+        await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.drag('end',${step.x2.toFixed(1)},${step.y2.toFixed(1)})`, { budget }).catch(() => {}));
         st.cursor = [step.x2, step.y2];
         actions.push('dragged');
       } else if (step.op === 'scroll') {
@@ -763,7 +892,11 @@ async function doAct(tab, args, expiresAt) {
           : (typeof step.x !== 'number' && typeof step.y !== 'number' ? st.scrollFrame : null);
         const targetSid = route ? route.sessionId : null;
         const targetFid = route ? route.frameId : st.mainFrameId;
-        const info = await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.scrollTarget(${targetId === null ? 'null' : targetId})`).catch(() => null);
+        const info = await runReadOnlyWithGrace(
+          budget,
+          timeoutMs => evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.scrollTarget(${targetId === null ? 'null' : targetId})`, { timeoutMs, budget }),
+          { reserveMs: viewReserveMs },
+        ).catch(() => null);
         let x = typeof step.x === 'number' ? step.x : (info?.x ?? 640);
         let y = typeof step.y === 'number' ? step.y : (info?.y ?? 400);
         if (route && info && typeof step.x !== 'number' && typeof step.y !== 'number') {
@@ -771,16 +904,21 @@ async function doAct(tab, args, expiresAt) {
           x = ox + x * sx;
           y = oy + y * sy;
         } else if (targetId !== null && !info) {
-          const r = await resolveElement(tab.id, targetId);
+          const r = await runReadOnlyWithGrace(
+            budget,
+            timeoutMs => resolveElement(tab.id, targetId, '', { timeoutMs, budget }),
+            { reserveMs: viewReserveMs },
+          );
           x = r.x; y = r.y;
         }
         const beforeTop = Number(info?.top ?? 0);
         const beforeLeft = Number(info?.left ?? 0);
-        await moveCursor(tab.id, x, y, 60);
+        stepDispatched = true; anyDispatched = true;
+        await moveCursor(tab.id, x, y, 60, budget);
         await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: dx, deltaY: dy });
         await sleep(60);
         const after = await evalFrame(tab.id, targetSid, targetFid,
-          `__novaBrowser.verifyOrFallbackScroll(${targetId === null ? 'null' : targetId},${dx},${dy},${beforeTop},${beforeLeft})`).catch(() => null);
+          `__novaBrowser.verifyOrFallbackScroll(${targetId === null ? 'null' : targetId},${dx},${dy},${beforeTop},${beforeLeft})`, { budget }).catch(() => null);
         if (after && Number.isFinite(after.afterTop)) {
           actions.push(`scrolled y: ${after.beforeTop} -> ${after.afterTop}/${after.maxY}`);
         } else {
@@ -788,14 +926,23 @@ async function doAct(tab, args, expiresAt) {
         }
       } else if (step.op === 'press') {
         if (String(step.key || '').toLowerCase() === 'enter') mayNavigate = true;
-        await pressKey(tab.id, step.key, true);
+        stepDispatched = true; anyDispatched = true;
+        await pressKey(tab.id, step.key, true, budget);
         actions.push(`pressed ${step.key}`);
       } else if (step.op === 'dismiss') {
         mayNavigate = true;
         let ovRoute = null;
-        let ov = await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser.overlayState()').catch(() => ({ open: false }));
+        let ov = await runReadOnlyWithGrace(
+          budget,
+          timeoutMs => evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser.overlayState()', { timeoutMs, budget }),
+          { reserveMs: viewReserveMs, maxAttempts: 2 },
+        ).catch(() => ({ open: false }));
         if (!ov?.open && st.overlayFrame) {
-          const fov = await evalFrame(tab.id, st.overlayFrame.sessionId, st.overlayFrame.frameId, '__novaBrowser.overlayState()').catch(() => null);
+          const fov = await runReadOnlyWithGrace(
+            budget,
+            timeoutMs => evalFrame(tab.id, st.overlayFrame.sessionId, st.overlayFrame.frameId, '__novaBrowser.overlayState()', { timeoutMs, budget }),
+            { reserveMs: viewReserveMs, maxAttempts: 2 },
+          ).catch(() => null);
           if (fov?.open) {
             ovRoute = st.overlayFrame;
             const [ox, oy, sx, sy] = await iframeTransform(tab.id, ovRoute.chain).catch(() => [0, 0, 1, 1]);
@@ -808,37 +955,45 @@ async function doAct(tab, args, expiresAt) {
         const pt = (ov?.open && Array.isArray(ov.outsidePoint) && ov.outsidePoint.length === 2)
           ? ov.outsidePoint
           : (Array.isArray(ov?.safeBlankPoint) && ov.safeBlankPoint.length === 2 ? ov.safeBlankPoint : null);
+        stepDispatched = true; anyDispatched = true;
         if (pt) {
           const [ox, oy] = pt;
-          await moveCursor(tab.id, ox, oy, glideMs);
-          await clickPoint(tab.id, ox, oy, 'left', 1);
+          await moveCursor(tab.id, ox, oy, glideMs, budget);
+          await clickPoint(tab.id, ox, oy, 'left', 1, budget);
           await sleep(140);
           const checkSid = ovRoute ? ovRoute.sessionId : null;
           const checkFid = ovRoute ? ovRoute.frameId : st.mainFrameId;
-          const after = await evalFrame(tab.id, checkSid, checkFid, '__novaBrowser.overlayState()').catch(() => ({ open: false }));
+          const after = await evalFrame(tab.id, checkSid, checkFid, '__novaBrowser.overlayState()', { timeoutMs: budget.remaining(10000, viewReserveMs), budget }).catch(() => ({ open: false }));
           if (ov?.open && after?.open) {
-            await pressKey(tab.id, 'Escape', true);
+            await pressKey(tab.id, 'Escape', true, budget);
             await sleep(80);
             actions.push('dismissed overlay (clicked blank space + Escape)');
           } else {
             actions.push('dismissed overlay by clicking blank space');
           }
         } else {
-          await pressKey(tab.id, 'Escape', true);
+          await pressKey(tab.id, 'Escape', true, budget);
           await sleep(80);
           actions.push('pressed Escape to dismiss overlay');
         }
       } else if (step.op === 'wait') {
-        await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser?.cursor?.keepAlive?.()').catch(() => {});
+        await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser?.cursor?.keepAlive?.()', { budget }).catch(() => {}));
         await sleep(Math.min(10000, Math.max(0, Number(step.ms) || 250)));
         actions.push(`waited ${step.ms || 250}ms`);
       } else if (step.op === 'upload') {
-        const ctx = await ensureWorld(tab.id, null, st.mainFrameId);
         const expr = `(()=>{const ns=document.querySelectorAll(${JSON.stringify(step.selector)});if(ns.length!==1)throw Error('selector必须唯一匹配file input');const el=ns[0];if(!(el instanceof HTMLInputElement)||el.type!=='file'||el.disabled)throw Error('目标不是可用的file input');return el;})()`;
-        const rep = await cdp(tab.id, 'Runtime.evaluate', { expression: expr, contextId: ctx, returnByValue: false });
+        const rep = await runReadOnlyWithGrace(
+          budget,
+          async timeoutMs => {
+            const ctx = await ensureWorld(tab.id, null, st.mainFrameId, { budget, timeoutMs });
+            return cdp(tab.id, 'Runtime.evaluate', { expression: expr, contextId: ctx, returnByValue: false }, null, timeoutMs);
+          },
+          { reserveMs: viewReserveMs },
+        );
         if (rep?.exceptionDetails) throw Error(rep.exceptionDetails.exception?.description || '上传校验失败');
         const objectId = rep?.result?.objectId;
         if (!objectId) throw Error('未取得 file input');
+        stepDispatched = true; anyDispatched = true;
         try {
           await cdp(tab.id, 'DOM.setFileInputFiles', { objectId, files: step.files });
         } finally {
@@ -850,7 +1005,18 @@ async function doAct(tab, args, expiresAt) {
       }
       completed++;
     } catch (err) {
-      error = String(err?.message || err);
+      if (!stepDispatched && err?.readOnlyTimeout) {
+        const suffix = err.method ? ` (${err.method})` : '';
+        const retryNote = err.attempts > 1 ? `，已自动重试 ${err.attempts - 1} 次` : '';
+        if (completed === 0 && !anyDispatched) {
+          executed = false;
+          error = `页面主线程繁忙，定位目标超时（动作尚未执行${retryNote}）；请根据最新视图继续${suffix}`;
+        } else {
+          error = `页面主线程繁忙，定位第 ${completed + 1} 步目标超时（当前步骤尚未执行${retryNote}）；请先核对前 ${completed} 步结果与最新视图${suffix}`;
+        }
+      } else {
+        error = String(err?.message || err);
+      }
       break;
     }
     if (completed < steps.length && seenMutationSeq !== tabMutationSeq) {
@@ -866,9 +1032,9 @@ async function doAct(tab, args, expiresAt) {
       await sleep(30);
       const freshTab = await chrome.tabs.get(tab.id).catch(() => null);
       if (st.loading || freshTab?.status !== 'complete' || freshTab?.pendingUrl) {
-        await waitForLoad(tab.id, 4500, expiresAt);
+        await waitForLoad(tab.id, 4500, budget);
       } else if (st.mainFrameId) {
-        await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser.waitQuiet(80, 600)').catch(() => {});
+        await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser.waitQuiet(80, 600)', { timeoutMs: budget.remaining(4500, viewReserveMs), budget }).catch(() => {});
       }
     } else {
       await sleep(15);
@@ -881,15 +1047,25 @@ async function doAct(tab, args, expiresAt) {
   if (openedTabs.length === 1 && openedTabs[0].controllable) {
     try {
       targetTab = await resolveTag(openedTabs[0].tag);
-      await waitForLoad(targetTab.id, 4500, expiresAt);
+      await waitForLoad(targetTab.id, 4500, budget);
     } catch {}
   }
 
   let view = null;
   if (args.viewOpts) {
-    view = await doView(targetTab, args.viewOpts, expiresAt).catch(() => null);
+    view = await doView(targetTab, args.viewOpts, budget).catch(() => null);
   }
-  return { ok: !error, completed, error, actions, openedTabs, view, actionMs: Date.now() - started };
+  return {
+    ok: !error,
+    completed,
+    ...(executed === false ? { executed: false } : {}),
+    error,
+    actions,
+    openedTabs,
+    view,
+    actionMs: Date.now() - started,
+    ...(budget.cursorMs > 0 ? { cursorMs: budget.cursorMs } : {}),
+  };
 }
 
 // -------------------- DevTools Ring Buffer --------------------
@@ -987,6 +1163,7 @@ async function doDebug(tab, args, expiresAt) {
 async function executeCommand(op, args = {}, meta = {}) {
   const expiresAt = meta?.expiresAt;
   if (expiresAt && Date.now() > expiresAt) throw Error('命令已过期，未执行');
+  const budget = createCommandBudget(expiresAt, meta?.onExtend);
 
   if (op === 'status') {
     return {
@@ -1109,10 +1286,10 @@ async function executeCommand(op, args = {}, meta = {}) {
       await chrome.tabs.update(tab.id, { active: true });
       await chrome.windows.update(tab.windowId, { focused: true });
     }
-    if (url !== 'about:blank' && args.viewOpts) await waitForLoad(tab.id, 7000, expiresAt);
+    if (url !== 'about:blank' && args.viewOpts) await waitForLoad(tab.id, 7000, budget);
     const tabs = await inventory();
     const tabTag = model.tabs[tab.id]?.tag;
-    const view = args.viewOpts ? await doView(tab, args.viewOpts, expiresAt).catch(() => null) : null;
+    const view = args.viewOpts ? await doView(tab, args.viewOpts, budget).catch(() => null) : null;
     return { tabTag, tabs, ...(view !== null ? { view } : {}) };
   }
   if (op === 'cookies_export') {
@@ -1141,7 +1318,7 @@ async function executeCommand(op, args = {}, meta = {}) {
   if (op === 'select_tab') {
     await chrome.tabs.update(tab.id, { active: true });
     await chrome.windows.update(tab.windowId, { focused: true });
-    const view = args.viewOpts ? await doView(tab, args.viewOpts, expiresAt).catch(() => null) : null;
+    const view = args.viewOpts ? await doView(tab, args.viewOpts, budget).catch(() => null) : null;
     return { tabTag: args.tabTag, tabs: await inventory(), ...(view !== null ? { view } : {}) };
   }
   if (op === 'close_tab') {
@@ -1155,8 +1332,8 @@ async function executeCommand(op, args = {}, meta = {}) {
     const st = getState(tab.id);
     st.loading = true; st.contexts.clear();
     await chrome.tabs.update(tab.id, { url: checkUrl(args.url) });
-    if (args.viewOpts) await waitForLoad(tab.id, 7000, expiresAt);
-    const view = args.viewOpts ? await doView(tab, args.viewOpts, expiresAt).catch(() => null) : null;
+    if (args.viewOpts) await waitForLoad(tab.id, 7000, budget);
+    const view = args.viewOpts ? await doView(tab, args.viewOpts, budget).catch(() => null) : null;
     return { tabTag: args.tabTag, tabs: await inventory(), ...(view !== null ? { view } : {}) };
   }
   if (op === 'back' || op === 'forward' || op === 'reload') {
@@ -1165,32 +1342,33 @@ async function executeCommand(op, args = {}, meta = {}) {
     if (op === 'back') await chrome.tabs.goBack(tab.id);
     else if (op === 'forward') await chrome.tabs.goForward(tab.id);
     else await chrome.tabs.reload(tab.id);
-    if (args.viewOpts) await waitForLoad(tab.id, 7000, expiresAt);
-    const view = args.viewOpts ? await doView(tab, args.viewOpts, expiresAt).catch(() => null) : null;
+    if (args.viewOpts) await waitForLoad(tab.id, 7000, budget);
+    const view = args.viewOpts ? await doView(tab, args.viewOpts, budget).catch(() => null) : null;
     return { tabTag: args.tabTag, tabs: await inventory(), ...(view !== null ? { view } : {}) };
   }
   if (op === 'stop') {
     await detach(tab.id);
     return { tabTag: args.tabTag, tabs: await inventory(), stopped: true };
   }
-  if (op === 'view') return doView(tab, args.viewOpts || {}, expiresAt);
-  if (op === 'act') return doAct(tab, args, expiresAt);
+  if (op === 'view') return doView(tab, args.viewOpts || {}, budget);
+  if (op === 'act') return doAct(tab, args, budget);
   if (op === 'eval') {
-    const st = await attach(tab, expiresAt);
-    const evalBudget = Math.min(6000, deadlineRemaining(expiresAt, 6000));
+    const st = await attach(tab, budget);
+    const evalBudget = Math.min(6000, budget.remaining(6000));
     const res = await evalFrame(
       tab.id,
       null,
       st.mainFrameId,
       `__novaBrowser.evalCode(${JSON.stringify(args.code)}, ${evalBudget})`,
       {
-        timeoutMs: Math.min(evalBudget + 1500, deadlineRemaining(expiresAt, 7500)),
+        timeoutMs: Math.min(evalBudget + 1500, budget.remaining(7500)),
         cdpTimeoutMs: evalBudget,
         terminateOnTimeout: true,
+        budget,
       },
     );
     const out = res?.ok ? { ok: true, value: res.value } : { ok: false, error: res?.error || '脚本执行失败' };
-    if (args.withView) out.view = await doView(tab, args.viewOpts || {}, expiresAt).catch(() => null);
+    if (args.withView) out.view = await doView(tab, args.viewOpts || {}, budget).catch(() => null);
     return out;
   }
   if (op === 'debug' || op === 'devtools') return doDebug(tab, args, expiresAt);
@@ -1346,7 +1524,12 @@ function runWsTransport(origin, token) {
         return;
       }
       if (msg.type === 'cmd' && msg.id) {
-        const task = commands.then(() => executeCommand(msg.op, msg.args || {}, { expiresAt: msg.expiresAt }));
+        const onExtend = ms => {
+          if (ws.readyState === WebSocket.OPEN && ms > 0) {
+            try { ws.send(JSON.stringify({ type: 'extend', id: msg.id, ms })); } catch {}
+          }
+        };
+        const task = commands.then(() => executeCommand(msg.op, msg.args || {}, { expiresAt: msg.expiresAt, onExtend }));
         commands = task.catch(() => {});
         let reply;
         try { reply = { type: 'reply', id: msg.id, result: await task }; }
@@ -1432,12 +1615,25 @@ async function connect(origin, attempt = 0, healthMethod = 'GET') {
       if (!command) continue;
       let reply;
       let deadline;
+      let deadlineAt = (command.expiresAt || Date.now() + 25000) + 500;
+      let rejectDeadline = null;
+      const armDeadline = () => {
+        clearTimeout(deadline);
+        deadline = setTimeout(() => rejectDeadline?.(Error('Chrome 未在时限内完成该命令（页面可能卡在加载或无响应）；结果可能已执行，请先用 browser_tabs 观察再决定，不要直接重放')), Math.max(0, deadlineAt - Date.now()));
+      };
+      const onExtend = ms => {
+        if (ms > 0) {
+          deadlineAt += ms;
+          armDeadline();
+        }
+      };
       const result = Promise.race([
-        commands.then(() => execute(command)),
+        commands.then(() => executeCommand(command.operation, command.args || {}, { expiresAt: command.expiresAt, onExtend })),
         new Promise((_, reject) => {
-          deadline = setTimeout(() => reject(Error('Chrome 未在时限内完成该命令（页面可能卡在加载或无响应）；结果可能已执行，请先用 browser_tabs 观察再决定，不要直接重放')), Math.max(0, (command.expiresAt || Date.now() + 25000) - Date.now()) + 500);
+          rejectDeadline = reject;
+          armDeadline();
         }),
-      ]).finally(() => clearTimeout(deadline));
+      ]).finally(() => { rejectDeadline = null; clearTimeout(deadline); });
       commands = result.catch(() => {});
       try { reply = { id: command.id, result: await result }; }
       catch (error) { reply = { id: command.id, error: String(error?.message || error) }; }
