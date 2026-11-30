@@ -229,18 +229,26 @@ test("task handoff uses the selected client's id and is only offered to managers
 
 test("work panel attention cards summarize long briefs and leave full detail to the opened task", () => {
   const panel = readFileSync("web/src/WorkPanel.vue", "utf8");
-  assert(panel.includes("function brief(") && panel.includes("brief(taskDisplayTitle(task))"), "titles must be summarized");
-  assert(panel.includes("brief(task.status === 'approval' ? task.approval : task.waiting"), "approval/waiting bodies must be summarized");
-  assert(panel.includes('查看详情') && panel.includes("emit('open', task.id)"), "users open the task for the full brief");
+  assert(panel.includes("function brief(") && /brief\(taskDisplayTitle\((?:group\.)?task\)\)/.test(panel), "titles must be summarized");
+  assert(/brief\((?:group\.)?task\.status === 'approval' \? (?:group\.)?task\.approval : (?:group\.)?task\.waiting/.test(panel), "approval/waiting bodies must be summarized");
+  assert(panel.includes('查看详情') && (panel.includes("selectTask(group.task.id)") || panel.includes("emit('open', task.id)")), "users open the task for the full brief");
   assert(panel.includes("-webkit-line-clamp: 2") && panel.includes("-webkit-line-clamp: 3"), "CSS clamps keep cards scannable");
   assert(!panel.match(/attention-text[^}]*white-space:\s*pre-wrap/), "pre-wrap would expand the whole brief in the panel");
+});
+
+test("work panel aligns with group work panel filters, card grid, chain tree and inline detail", () => {
+  const panel = readFileSync("web/src/WorkPanel.vue", "utf8");
+  assert(panel.includes('class="work-filters"') && panel.includes("全部") && panel.includes("进行中") && panel.includes("待我处理") && panel.includes("等待中") && panel.includes("已结束"));
+  assert(panel.includes('class="task-grid"') && panel.includes("groupTasksByChain(") && panel.includes('class="group-chain-card"'));
+  assert(panel.includes("<TaskDetail") && panel.includes('aria-label="返回任务列表"') && panel.includes("emit('open', selected.id)"));
+  assert(source.includes('@toggle-work="toggleWorkPanel"') && source.includes(':history="historyTasks"'));
 });
 
 test("partial delivery approval requires the full task detail and clearly offers continue", () => {
   const panel = readFileSync("web/src/WorkPanel.vue", "utf8");
   const detail = readFileSync("web/src/TaskDetail.vue", "utf8");
-  assert(panel.includes("task.status === 'approval' && !task.partialDelivery"), "truncated cards cannot approve partial delivery");
-  assert(panel.includes("task.status === 'waiting'"), "an approval must not show the answer form");
+  assert(/(?:group\.)?task\.status === 'approval' && !(?:group\.)?task\.partialDelivery/.test(panel), "truncated cards cannot approve partial delivery");
+  assert(/(?:group\.)?task\.status === 'waiting'/.test(panel), "an approval must not show the answer form");
   assert(detail.includes("task.partialDelivery ? '接受部分交付' : '批准执行'"));
   assert(detail.includes("task.partialDelivery ? '继续原任务' : '驳回'"));
 });

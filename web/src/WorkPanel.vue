@@ -1,13 +1,76 @@
 <script setup vapor>
-import { ref } from "vue";
+import { computed, ref, watch } from "vue";
 import Icon from "./Icon.vue";
-import { taskLabel, taskTone, planProgress, shortTime } from "./task-status";
+import TaskDetail from "./TaskDetail.vue";
+import { taskLabel, taskTone, planProgress, shortTime, isEnded, needsAttention } from "./task-status";
 import { taskDisplayTitle } from "./conversation.js";
-import { chainEdgeLabel } from "../../shared/task-chain";
+import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
 import { defaultQuickActions, defaultSettingsLabel } from "../../shared/task-assist";
-const props = defineProps({ attention: Array, running: Array, waiting: Array, readonly: Boolean, act: Function, overlay: Boolean, canOpenBrowser: Boolean });
-const emit = defineEmits(["open", "all", "close", "open-browser", "open-settings"]);
-const answers = ref({}), busy = ref("");
+const PANEL_ENDED_LIMIT = 20;
+const props = defineProps({
+  attention: { type: Array, default: () => [] },
+  running: { type: Array, default: () => [] },
+  waiting: { type: Array, default: () => [] },
+  history: { type: Array, default: () => [] },
+  employeeId: String,
+  readonly: Boolean,
+  act: Function,
+  clients: { type: Array, default: () => [] },
+  handoff: Function,
+  saveMemory: Function,
+  overlay: Boolean,
+  canOpenBrowser: Boolean,
+});
+const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings"]);
+const answers = ref({}), busy = ref(""), filter = ref("all"), selectedId = ref(""), toggledChains = ref(new Map());
+const openTasks = computed(() => [...props.attention, ...props.running, ...props.waiting]);
+const fullAllTasks = computed(() => [...openTasks.value, ...props.history]);
+const selectedHistory = computed(() => {
+  const keptDone = props.history.slice(0, PANEL_ENDED_LIMIT);
+  const keptSet = new Set([...openTasks.value, ...keptDone]);
+  const activeChains = new Set([...keptSet].map((task) => task.chainId).filter(Boolean));
+  return props.history.filter((task) => keptSet.has(task) || (!!task.chainId && activeChains.has(task.chainId)));
+});
+const endedHidden = computed(() => Math.max(0, props.history.length - selectedHistory.value.length));
+const visibleTasks = computed(() =>
+  filter.value === "active" ? props.running
+    : filter.value === "attention" ? props.attention
+    : filter.value === "waiting" ? props.waiting
+    : filter.value === "ended" ? selectedHistory.value
+    : [...openTasks.value, ...selectedHistory.value],
+);
+const grouped = computed(() => groupTasksByChain(visibleTasks.value, fullAllTasks.value));
+const selected = computed(() => selectedId.value ? fullAllTasks.value.find((task) => task.id === selectedId.value) || null : null);
+const selectedChainTasks = computed(() => selected.value?.chainId ? chainTasks(fullAllTasks.value, selected.value.chainId) : []);
+const emptyText = computed(() =>
+  filter.value === "active" ? "当前没有进行中的任务。"
+    : filter.value === "attention" ? "当前没有需要你处理的任务。"
+    : filter.value === "waiting" ? "当前没有等待中的任务。"
+    : filter.value === "ended" ? "还没有已结束的任务。"
+    : "手头很清爽。交代一个目标，进度会更新在这里。",
+);
+const isExpanded = (group) => toggledChains.value.has(group.chainId) ? toggledChains.value.get(group.chainId) : (group.hasActive || group.hasAttention);
+function toggleChain(chainId, current) {
+  const next = new Map(toggledChains.value);
+  next.set(chainId, !current);
+  toggledChains.value = next;
+}
+const edgeText = (node) => {
+  const label = chainEdgeLabel(node.edgeKind);
+  if (!label) return "";
+  return node.retryOfSeq ? `${label} #${node.retryOfSeq}` : label;
+};
+const note = (task) => task.status === "waiting" ? task.waiting : task.status === "approval" ? task.approval : task.summary || task.progress?.at(-1)?.text || task.queueReason || task.checkpoint || "";
+function taskMeta(task) {
+  const where = task.execution?.localAgent ? task.execution.clientName || "客户端" : "服务端";
+  return task.group?.name ? `群聊「${task.group.name}」 · ${where}` : where;
+}
+function selectTask(taskId) {
+  selectedId.value = taskId || "";
+}
+function showAllTasks() {
+  emit("all", filter.value === "ended" ? "history" : filter.value === "all" ? "" : filter.value);
+}
 async function run(task, action, replyText) {
   if (busy.value) return;
   busy.value = task.id;
@@ -40,71 +103,137 @@ function brief(text, max = 72) {
   const value = String(text || "").replace(/\s+/g, " ").trim();
   return value.length > max ? value.slice(0, max - 1) + "…" : value;
 }
+watch(selected, (task) => { if (selectedId.value && !task) selectedId.value = ""; });
+watch(() => props.employeeId, () => { selectedId.value = ""; filter.value = "all"; toggledChains.value = new Map(); });
 </script>
 <template>
   <aside class="work-panel" :class="{ overlay }" aria-label="工作面板">
-    <header class="panel-head"><h3>工作面板</h3><button type="button" class="link" @click="emit('all')">全部任务</button><button type="button" class="icon sm" aria-label="收起工作面板" @click="emit('close')"><Icon name="close" :size="16" /></button></header>
-    <div class="panel-scroll">
-      <section v-if="attention.length" class="panel-section">
-        <h4><span class="dot warn" aria-hidden="true"></span>待你处理<span class="count warn">{{ attention.length }}</span></h4>
-        <article v-for="task in attention" :key="task.id" class="attention-card" :aria-busy="busy === task.id">
-          <button type="button" class="task-title" :title="task.text" @click="emit('open', task.id)">{{ brief(taskDisplayTitle(task)) }}</button>
-          <p class="attention-text" :title="task.status === 'approval' ? task.approval : task.waiting"><strong>{{ task.status === 'approval' ? '需要确认' : '需要补充' }}：</strong>{{ brief(task.status === 'approval' ? task.approval : task.waiting, 96) }}</p>
-          <button type="button" class="link detail" @click="emit('open', task.id)">{{ task.partialDelivery || task.waitingAssist?.options?.some((opt) => opt.partialDelivery) ? '查看详情并决定部分交付' : '查看详情' }}</button>
-          <div v-if="task.status === 'waiting' && task.waitingAssist?.images?.length" class="assist-thumb-row">
-            <button type="button" class="assist-thumb-btn" title="查看详情大图" @click="emit('open', task.id)">
-              <img :src="task.waitingAssist.images[0].url" :alt="task.waitingAssist.images[0].caption || '协助截图'" loading="lazy" />
+    <header class="panel-head">
+      <button v-if="selected" type="button" class="icon sm" aria-label="返回任务列表" @click="selectedId = ''"><Icon name="back" :size="16" /></button>
+      <h3>工作面板</h3>
+      <button v-if="selected" type="button" class="link" @click="emit('open', selected.id)">打开任务页</button>
+      <button v-else type="button" class="link" @click="showAllTasks">全部任务</button>
+      <button type="button" class="icon sm" aria-label="收起工作面板" @click="emit('close')"><Icon name="close" :size="16" /></button>
+    </header>
+    <div v-if="selected" class="panel-scroll detail">
+      <TaskDetail
+        :key="selected.id"
+        :task="selected"
+        :chain-tasks="selectedChainTasks"
+        :employee-id="employeeId"
+        :readonly="readonly"
+        :act="(action, answer) => act(selected, action, answer)"
+        :clients="clients"
+        :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined"
+        :save-memory="saveMemory"
+        :can-open-browser="canOpenBrowser"
+        @inspect="emit('inspect', $event)"
+        @select-task="selectTask"
+        @quote-task="emit('quote-task', $event)"
+        @open-browser="emit('open-browser', $event)"
+        @open-settings="emit('open-settings', $event)"
+      />
+    </div>
+    <div v-else class="panel-scroll">
+      <div v-if="fullAllTasks.length" class="work-filters" role="tablist" aria-label="任务筛选">
+        <button type="button" role="tab" :aria-selected="filter === 'all'" @click="filter = 'all'">全部<span>{{ fullAllTasks.length }}</span></button>
+        <button type="button" role="tab" :aria-selected="filter === 'active'" @click="filter = 'active'">进行中<span>{{ running.length }}</span></button>
+        <button type="button" role="tab" :aria-selected="filter === 'attention'" @click="filter = 'attention'">待我处理<span>{{ attention.length }}</span></button>
+        <button type="button" role="tab" :aria-selected="filter === 'waiting'" @click="filter = 'waiting'">等待中<span>{{ waiting.length }}</span></button>
+        <button type="button" role="tab" :aria-selected="filter === 'ended'" @click="filter = 'ended'">已结束<span>{{ history.length }}</span></button>
+      </div>
+      <p v-if="!grouped.length" class="panel-empty"><Icon v-if="filter === 'all'" name="check" :size="16" />{{ emptyText }}</p>
+      <div v-else class="task-grid">
+        <template v-for="group in grouped" :key="group.kind === 'single' ? group.task.id : group.chainId">
+          <article v-if="group.kind === 'single' && needsAttention(group.task.status)" class="attention-card" :data-task-id="group.task.id" :aria-busy="busy === group.task.id">
+            <span class="task-row-head">
+              <span class="task-state warn"><i class="state-dot" aria-hidden="true"></i>{{ taskLabel(group.task.status) }}</span>
+              <time>{{ shortTime(group.task.createdAt) }}</time>
+            </span>
+            <button type="button" class="task-title" :title="group.task.text" @click="selectTask(group.task.id)">{{ brief(taskDisplayTitle(group.task)) }}</button>
+            <p class="attention-text" :title="group.task.status === 'approval' ? group.task.approval : group.task.waiting"><strong>{{ group.task.status === 'approval' ? '需要确认' : '需要补充' }}：</strong>{{ brief(group.task.status === 'approval' ? group.task.approval : group.task.waiting, 96) }}</p>
+            <button type="button" class="link detail" @click="selectTask(group.task.id)">{{ group.task.partialDelivery || group.task.waitingAssist?.options?.some((opt) => opt.partialDelivery) ? '查看详情并决定部分交付' : '查看详情' }}</button>
+            <div v-if="group.task.status === 'waiting' && group.task.waitingAssist?.images?.length" class="assist-thumb-row">
+              <button type="button" class="assist-thumb-btn" title="查看详情大图" @click="selectTask(group.task.id)">
+                <img :src="group.task.waitingAssist.images[0].url" :alt="group.task.waitingAssist.images[0].caption || '协助截图'" loading="lazy" />
+              </button>
+              <span v-if="group.task.waitingAssist.kind === 'qr_login'" class="assist-thumb-note">因时效原因，如扫码失效可前往标签页操作</span>
+            </div>
+            <div v-if="group.task.status === 'waiting' && (group.task.waitingAssist?.browser || (group.task.waitingAssist?.settingsRoute && !readonly))" class="assist-panel-links">
+              <button v-if="group.task.waitingAssist?.browser && !group.task.execution?.localBrowser && canOpenBrowser" type="button" class="sm" :disabled="!!busy" @click="openBrowser(group.task)"><Icon name="external" :size="13" />前往标签页</button>
+              <button v-if="group.task.waitingAssist?.settingsRoute && !readonly" type="button" class="sm" :disabled="!!busy" @click="emit('open-settings', group.task.waitingAssist.settingsRoute)"><Icon name="settings" :size="13" />{{ group.task.waitingAssist.settingsLabel || defaultSettingsLabel(group.task.waitingAssist.settingsRoute) }}</button>
+            </div>
+            <div v-if="!readonly && group.task.status === 'waiting' && quickOptions(group.task).length" class="assist-panel-choices">
+              <button v-for="(opt, idx) in quickOptions(group.task)" :key="idx" type="button" class="sm" :class="{ primary: opt.recommended }" :disabled="!!busy" @click="run(group.task, 'answer', opt.value || opt.label)">{{ opt.label }}</button>
+            </div>
+            <div v-else-if="!readonly && group.task.status === 'waiting' && defaultQuickActions(group.task.waitingAssist).length" class="assist-panel-choices">
+              <button v-for="(actItem, idx) in defaultQuickActions(group.task.waitingAssist).slice(0, 2)" :key="idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(group.task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>
+            </div>
+            <div v-if="!readonly && group.task.status === 'approval' && !group.task.partialDelivery" class="actions"><button type="button" class="primary sm" :disabled="!!busy" @click="run(group.task, 'approve')"><Icon name="check" :size="14" />批准执行</button><button type="button" class="sm" :disabled="!!busy" @click="run(group.task, 'reject')">驳回</button></div>
+            <form v-else-if="!readonly && group.task.status === 'waiting'" class="answer" @submit.prevent="run(group.task, 'answer')"><textarea v-model="answers[group.task.id]" rows="2" maxlength="8000" required :aria-label="'回复：' + group.task.text" placeholder="补充信息后，热心市民会继续处理原任务"></textarea><button class="primary sm" :disabled="!!busy || !answers[group.task.id]?.trim()">回复并继续</button></form>
+          </article>
+          <button v-else-if="group.kind === 'single'" type="button" class="task-row" :class="[taskTone(group.task.status), { ended: isEnded(group.task.status) }]" :data-task-id="group.task.id" :title="group.task.text" @click="selectTask(group.task.id)">
+            <span class="task-row-head">
+              <span class="task-state"><i class="state-dot" aria-hidden="true"></i>{{ taskLabel(group.task.status) }}</span>
+              <time>{{ shortTime(group.task.createdAt) }}</time>
+            </span>
+            <strong>{{ taskDisplayTitle(group.task) }}</strong>
+            <span v-if="note(group.task)" class="task-row-note">{{ note(group.task) }}</span>
+            <span class="task-row-foot">
+              <span class="task-row-meta">{{ taskMeta(group.task) }}</span>
+              <span v-if="!isEnded(group.task.status) && planProgress(group.task.plan)" class="task-step-count">{{ planProgress(group.task.plan).done }}/{{ planProgress(group.task.plan).total }}</span>
+            </span>
+            <span v-if="!isEnded(group.task.status) && planProgress(group.task.plan)" class="mini-progress" :title="`计划 ${planProgress(group.task.plan).done}/${planProgress(group.task.plan).total}`"><span :style="{ width: planProgress(group.task.plan).percent + '%' }"></span></span>
+          </button>
+          <div v-else class="group-chain-card" :class="{ attention: group.hasAttention }">
+            <button type="button" class="group-chain-head" :aria-expanded="isExpanded(group)" @click="toggleChain(group.chainId, isExpanded(group))">
+              <span class="chain-head-title">
+                <span :class="['state-dot', taskTone(group.headTask.status)]" aria-hidden="true"></span>
+                <strong>{{ taskDisplayTitle(group.headTask) }}</strong>
+              </span>
+              <span class="chain-head-meta">
+                <span class="chain-pill-tag">任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></span>
+                <Icon :name="isExpanded(group) ? 'down' : 'right'" :size="13" />
+              </span>
             </button>
-            <span v-if="task.waitingAssist.kind === 'qr_login'" class="assist-thumb-note">因时效原因，如扫码失效可前往标签页操作</span>
+            <div v-if="isExpanded(group)" class="group-chain-nodes">
+              <div v-for="node in group.nodes" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled', missing: node.missing }">
+                <span v-for="(open, gi) in node.guides" :key="gi" class="guide" :class="{ open }" aria-hidden="true"></span>
+                <span v-if="node.depth > 0" class="branch-join" :class="{ last: node.isLast }" aria-hidden="true"></span>
+                <button v-if="!node.missing" type="button" class="chain-node-item" :data-task-id="node.id" :title="node.task.text" @click="selectTask(node.id)">
+                  <span :class="['state-dot', taskTone(node.task.status)]" aria-hidden="true"></span>
+                  <span v-if="node.task.chainSeq" class="chain-seq">#{{ node.task.chainSeq }}</span>
+                  <span v-if="edgeText(node)" class="chain-edge" :class="node.edgeKind">{{ edgeText(node) }}</span>
+                  <span class="chain-node-title">{{ taskDisplayTitle(node.task) }}</span>
+                  <span class="chain-node-status">{{ taskLabel(node.task.status) }}</span>
+                </button>
+                <span v-else class="chain-missing-node">已删除的前置任务</span>
+              </div>
+            </div>
           </div>
-          <div v-if="task.status === 'waiting' && (task.waitingAssist?.browser || (task.waitingAssist?.settingsRoute && !readonly))" class="assist-panel-links">
-            <button v-if="task.waitingAssist?.browser && !task.execution?.localBrowser && canOpenBrowser" type="button" class="sm" :disabled="!!busy" @click="openBrowser(task)"><Icon name="external" :size="13" />前往标签页</button>
-            <button v-if="task.waitingAssist?.settingsRoute && !readonly" type="button" class="sm" :disabled="!!busy" @click="emit('open-settings', task.waitingAssist.settingsRoute)"><Icon name="settings" :size="13" />{{ task.waitingAssist.settingsLabel || defaultSettingsLabel(task.waitingAssist.settingsRoute) }}</button>
-          </div>
-          <div v-if="!readonly && task.status === 'waiting' && quickOptions(task).length" class="assist-panel-choices">
-            <button v-for="(opt, idx) in quickOptions(task)" :key="idx" type="button" class="sm" :class="{ primary: opt.recommended }" :disabled="!!busy" @click="run(task, 'answer', opt.value || opt.label)">{{ opt.label }}</button>
-          </div>
-          <div v-else-if="!readonly && task.status === 'waiting' && defaultQuickActions(task.waitingAssist).length" class="assist-panel-choices">
-            <button v-for="(actItem, idx) in defaultQuickActions(task.waitingAssist).slice(0, 2)" :key="idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>
-          </div>
-          <div v-if="!readonly && task.status === 'approval' && !task.partialDelivery" class="actions"><button type="button" class="primary sm" :disabled="!!busy" @click="run(task, 'approve')"><Icon name="check" :size="14" />批准执行</button><button type="button" class="sm" :disabled="!!busy" @click="run(task, 'reject')">驳回</button></div>
-          <form v-else-if="!readonly && task.status === 'waiting'" class="answer" @submit.prevent="run(task, 'answer')"><textarea v-model="answers[task.id]" rows="2" maxlength="8000" required :aria-label="'回复：' + task.text" placeholder="补充信息后，热心市民会继续处理原任务"></textarea><button class="primary sm" :disabled="!!busy || !answers[task.id]?.trim()">回复并继续</button></form>
-        </article>
-      </section>
-      <section v-if="running.length || (!attention.length && !waiting.length)" class="panel-section">
-        <h4><span class="dot info" aria-hidden="true"></span>进行中<span class="count">{{ running.length }}</span></h4>
-        <p v-if="!running.length" class="panel-empty"><Icon name="check" :size="16" />手头很清爽。交代一个目标，进度会更新在这里。</p>
-        <button v-for="task in running.slice(0, 8)" :key="task.id" type="button" class="task-row" :title="task.text" @click="emit('open', task.id)">
-          <span class="task-row-head"><span class="task-row-badges"><span :class="['badge', taskTone(task.status)]">{{ taskLabel(task.status) }}</span><span v-if="task.chainSeq" class="chain-tag">#{{ task.chainSeq }}<template v-if="task.edgeKind"> {{ chainEdgeLabel(task.edgeKind) }}</template></span></span><time>{{ shortTime(task.createdAt) }}</time></span>
-          <strong>{{ taskDisplayTitle(task) }}</strong>
-          <span v-if="task.progress?.length || task.queueReason || task.checkpoint" class="task-row-note">{{ task.progress?.at(-1)?.text || task.queueReason || task.checkpoint }}</span>
-          <span v-if="planProgress(task.plan)" class="mini-progress" :title="`计划 ${planProgress(task.plan).done}/${planProgress(task.plan).total}`"><span :style="{ width: planProgress(task.plan).percent + '%' }"></span></span>
-        </button>
-        <button v-if="running.length > 8" type="button" class="link more" @click="emit('all', 'active')">还有 {{ running.length - 8 }} 项 →</button>
-      </section>
-      <section v-if="waiting.length" class="panel-section">
-        <h4><span class="dot" aria-hidden="true"></span>等待中<span class="count">{{ waiting.length }}</span></h4>
-        <button v-for="task in waiting.slice(0, 8)" :key="task.id" type="button" class="task-row" :title="task.text" @click="emit('open', task.id)">
-          <span class="task-row-head"><span class="task-row-badges"><span :class="['badge', taskTone(task.status)]">{{ taskLabel(task.status) }}</span><span v-if="task.chainSeq" class="chain-tag">#{{ task.chainSeq }}<template v-if="task.edgeKind"> {{ chainEdgeLabel(task.edgeKind) }}</template></span></span><time>{{ shortTime(task.createdAt) }}</time></span>
-          <strong>{{ taskDisplayTitle(task) }}</strong>
-          <span v-if="task.progress?.length || task.queueReason || task.checkpoint" class="task-row-note">{{ task.progress?.at(-1)?.text || task.queueReason || task.checkpoint }}</span>
-          <span v-if="planProgress(task.plan)" class="mini-progress" :title="`计划 ${planProgress(task.plan).done}/${planProgress(task.plan).total}`"><span :style="{ width: planProgress(task.plan).percent + '%' }"></span></span>
-        </button>
-        <button v-if="waiting.length > 8" type="button" class="link more" @click="emit('all', 'waiting')">还有 {{ waiting.length - 8 }} 项 →</button>
-      </section>
+        </template>
+      </div>
+      <p v-if="(filter === 'all' || filter === 'ended') && endedHidden" class="panel-empty">更早结束的 {{ endedHidden }} 个任务未显示。<button type="button" class="link" @click="emit('all', 'history')">查看全部</button></p>
     </div>
   </aside>
 </template>
 <style scoped>
-.work-panel { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(320px, 26vw, 480px); border-left: 1px solid var(--border); background: var(--bg); }
-.work-panel.overlay { position: absolute; top: 0; right: 0; bottom: 0; z-index: 20; width: min(340px, 92%); box-shadow: var(--sh-lg); animation: rise-in .15s ease; }
+.work-panel { display: flex; flex-direction: column; flex: none; min-height: 0; width: min(clamp(340px, 30vw, 560px), 50vw); border-left: 1px solid var(--border); background: var(--bg); }
+.work-panel:has(.detail) { width: min(clamp(500px, 38vw, 680px), 50vw); }
+.work-panel.overlay { position: absolute; top: 0; right: 0; bottom: 0; z-index: 20; width: min(460px, 92%); box-shadow: var(--sh-lg); animation: rise-in .15s ease; }
+.work-panel.overlay:has(.detail) { width: min(460px, 100%); }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
 .panel-head .link { font-size: 12px; }
-.panel-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px 16px; scrollbar-width: thin; }
-.panel-section h4 { display: flex; align-items: center; gap: 8px; margin: 12px 4px 8px; color: var(--text-2); font-size: 12px; }
-.panel-section h4 .count { margin-left: auto; }
-.attention-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 8px; padding: 10px 12px; border: 1px solid var(--warn-border); border-left: 3px solid var(--warn); border-radius: var(--r-md); background: var(--surface); }
+.panel-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 16px; scrollbar-width: thin; }
+.panel-scroll.detail { display: flex; flex-direction: column; padding: 0; }
+.work-filters { display: flex; align-items: center; gap: 2px; margin: 0 0 8px; padding: 3px; border-radius: var(--r-md); background: var(--surface-2); overflow-x: auto; scrollbar-width: none; }
+.work-filters button { flex: 1 0 auto; min-width: 0; justify-content: center; gap: 3px; min-height: 26px; padding: 0 5px; border: 0; border-radius: calc(var(--r-md) - 2px); background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.work-filters button span { font-size: 11px; opacity: .75; font-variant-numeric: tabular-nums; }
+.work-filters button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: var(--sh-sm); }
+.task-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(205px, 100%), 1fr)); gap: 8px; }
+.attention-card { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 10px 11px; border: 1px solid var(--warn-border, var(--border)); border-left: 3px solid var(--warn); border-radius: var(--r-lg, 10px); background: color-mix(in srgb, var(--warn) 4%, var(--surface)); }
+.attention-card time { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .task-title { display: -webkit-box; height: auto; min-height: 0; padding: 0; overflow: hidden; border: 0; background: transparent; color: var(--text); font-weight: 600; line-height: 1.45; text-align: left; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .task-title:hover:not(:disabled) { background: transparent; color: var(--accent-text); }
 .attention-text { display: -webkit-box; overflow: hidden; color: var(--text-2); font-size: 12px; line-height: 1.55; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
@@ -119,17 +248,69 @@ function brief(text, max = 72) {
 .answer { display: grid; gap: 6px; }
 .answer textarea { width: 100%; font-size: 12px; }
 .answer button { justify-self: end; }
-.task-row { display: grid; grid-template-columns: minmax(0, 1fr); justify-content: stretch; gap: 4px; width: 100%; height: auto; margin-bottom: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; }
-.task-row:hover:not(:disabled) { border-color: var(--border-strong); background: var(--surface); box-shadow: var(--sh-sm); }
-.task-row-head { display: flex; align-items: center; justify-content: space-between; }
-.task-row-badges { display: inline-flex; align-items: center; gap: 5px; }
-.chain-tag { padding: 0 5px; border-radius: 4px; background: var(--surface-2); color: var(--muted); font-size: 10.5px; font-weight: 500; font-variant-numeric: tabular-nums; }
-.task-row time { color: var(--muted); font-size: 11px; }
-.task-row strong { display: -webkit-box; overflow: hidden; color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.45; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.task-row-note { display: -webkit-box; overflow: hidden; color: var(--muted); font-size: 12px; line-height: 1.5; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.mini-progress { display: block; height: 3px; margin-top: 2px; overflow: hidden; border-radius: 2px; background: var(--surface-3); }
+.task-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: auto; min-width: 0; padding: 10px 11px; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; transition: border-color .14s, box-shadow .14s, transform .14s; }
+.task-row:hover:not(:disabled) { border-color: var(--accent); background: var(--surface); box-shadow: var(--sh-sm); transform: translateY(-1px); }
+.task-row.info { border-left: 3px solid var(--accent); }
+.task-row.danger { border-left: 3px solid var(--danger); }
+.task-row.ended { background: color-mix(in srgb, var(--surface) 76%, var(--bg)); }
+.task-row.ended:hover:not(:disabled) { background: var(--surface); }
+.task-row-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.task-state { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; color: var(--text-2); }
+.state-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex: none; }
+.state-dot.info { background: var(--accent); }
+.state-dot.warn { background: var(--warn); }
+.state-dot.ok { background: var(--ok); opacity: .75; }
+.state-dot.danger { background: var(--danger); }
+.task-state.warn { color: var(--warn); }
+.task-state.warn .state-dot { background: var(--warn); }
+.task-row.info .task-state { color: var(--accent-text); }
+.task-row.info .state-dot { background: var(--accent); }
+.task-row.warn .task-state { color: var(--warn); }
+.task-row.warn .state-dot { background: var(--warn); }
+.task-row.ok .task-state { color: var(--muted); font-weight: 500; }
+.task-row.ok .state-dot { background: var(--ok); opacity: .75; }
+.task-row.danger .task-state { color: var(--danger); }
+.task-row.danger .state-dot { background: var(--danger); }
+.task-row time, .task-row-meta { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.task-row strong { display: -webkit-box; overflow: hidden; color: var(--text); font-size: 12.5px; font-weight: 500; line-height: 1.45; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.task-row.ended strong { color: var(--text-2); }
+.task-row-note { display: -webkit-box; overflow: hidden; color: var(--muted); font-size: 11.5px; line-height: 1.45; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.task-row.ended .task-row-note { -webkit-line-clamp: 1; opacity: .88; }
+.task-row-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: auto; padding-top: 2px; }
+.task-row-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-step-count { flex: none; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.mini-progress { display: block; height: 2px; overflow: hidden; border-radius: 2px; background: var(--surface-3); }
 .mini-progress span { display: block; height: 100%; border-radius: 2px; background: var(--accent); }
-.panel-empty { display: flex; gap: 8px; padding: 12px; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.panel-empty { display: flex; align-items: center; gap: 8px; padding: 8px 4px; color: var(--muted); font-size: 12px; line-height: 1.55; }
 .panel-empty .icon-svg { color: var(--ok); }
-.more { margin: 4px; font-size: 12px; }
+.panel-empty .link { font-size: 12px; }
+.group-chain-card { grid-column: 1 / -1; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); overflow: hidden; }
+.group-chain-card.attention { border-color: var(--warn-border, var(--border)); }
+.group-chain-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; height: auto; padding: 8px 10px; border: 0; border-radius: 0; background: var(--surface-2); text-align: left; white-space: normal; }
+.group-chain-head:hover:not(:disabled) { background: var(--surface-3); }
+.chain-head-title { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.chain-head-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 500; color: var(--text); }
+.chain-head-meta { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--muted); }
+.chain-pill-tag { padding: 0 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 10.5px; font-weight: 500; }
+.group-chain-nodes { padding: 4px 6px 6px; border-top: 1px solid var(--border); }
+.chain-node-row { display: flex; align-items: stretch; }
+.chain-node-row.cancelled .chain-node-item { opacity: .66; }
+.guide { position: relative; flex: none; width: 14px; }
+.guide.open::before { content: ""; position: absolute; top: 0; bottom: 0; left: 6px; border-left: 1.5px solid var(--border-strong); }
+.branch-join { position: relative; flex: none; width: 14px; }
+.branch-join::before { content: ""; position: absolute; top: 0; bottom: 0; left: 6px; border-left: 1.5px solid var(--border-strong); }
+.branch-join.last::before { bottom: 50%; }
+.branch-join::after { content: ""; position: absolute; top: 50%; left: 6px; right: 2px; border-top: 1.5px solid var(--border-strong); }
+.chain-node-item { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; height: auto; min-height: 26px; padding: 4px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--text-2); font-size: 12px; font-weight: 400; text-align: left; }
+.chain-node-item:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+.chain-seq { flex: none; color: var(--muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.chain-edge { flex: none; padding: 0 4px; border-radius: 4px; background: var(--surface-3); color: var(--text-2); font-size: 10px; font-weight: 500; }
+.chain-edge.follow_up { background: var(--accent-soft); color: var(--accent-text); }
+.chain-edge.retry { background: var(--warn-soft); color: var(--warn); }
+.chain-node-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chain-node-status { flex: none; color: var(--muted); font-size: 11px; }
+.chain-missing-node { padding: 4px 6px; color: var(--muted); font-size: 11px; font-style: italic; }
+.panel-scroll.detail :deep(.task-detail) { flex: 1 0 auto; padding: 12px 16px 0; min-height: 0; }
+.panel-scroll.detail :deep(.detail-foot) { position: sticky; bottom: 0; z-index: 1; margin-inline: -16px; padding: 10px 16px max(10px, env(safe-area-inset-bottom, 0px)); background: var(--bg); }
+.panel-scroll.detail :deep(.detail-foot:not(:has(button, .hint))) { display: none; }
 </style>

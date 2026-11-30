@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -46,6 +47,94 @@ test("work panel keeps long task titles, requests and reply controls inside narr
     assert.equal(results.length, 6);
     for (const result of results) assert.deepEqual(result.overflow, [], JSON.stringify(result));
   } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test("work panel mounts filters, grid cards, chain tree and inline task detail in Vue Vapor", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 45000 }, async () => {
+  const [{ createServer }, { default: vue }] = await Promise.all([import("vite"), import("@vitejs/plugin-vue")]);
+  const dir = await mkdtemp(join(tmpdir(), "vega-work-panel-vapor-"));
+  const now = Date.now();
+  const fixture = {
+    attention: [{ id: "t-att", text: "确认上线窗口", status: "approval", approval: "需要确认是否现在发布", createdAt: now }],
+    running: [{ id: "t-run", text: "修复筛选器埋点", status: "running", createdAt: now - 1000, progress: [{ text: "正在验证指标" }], plan: [{ text: "调研", status: "completed" }, { text: "实现", status: "in_progress" }] }],
+    waiting: [{ id: "t-wait", text: "排队中的任务", status: "queued", createdAt: now - 2000, queueReason: "等待前序完成" }],
+    history: [
+      { id: "t-c1", text: "链条父任务", status: "done", createdAt: now - 5000, summary: "已完成第一阶段", chainId: "c-1", chainSeq: 1 },
+      { id: "t-c2", text: "链条续做任务", status: "done", createdAt: now - 4000, summary: "已完成第二阶段", chainId: "c-1", chainSeq: 2, parentTaskId: "t-c1", edgeKind: "follow_up" },
+    ],
+  };
+  const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <div id="app" style="height:600px;display:flex"></div><pre id="result"></pre>
+    <script type="module">
+      import { createApp, h, nextTick, vaporInteropPlugin } from 'vue';
+      import WorkPanel from '/src/WorkPanel.vue';
+      import '/src/style.css';
+      const data = ${JSON.stringify(fixture)};
+      const opened = [];
+      const host = document.querySelector('#app');
+      createApp({ render: () => h(WorkPanel, { ...data, employeeId: 'emp-1', act: async () => true, onOpen: (id) => opened.push(id) }) }).use(vaporInteropPlugin).mount(host);
+      try {
+        await nextTick();
+        const tabs = [...host.querySelectorAll('.work-filters [role="tab"]')].map((el) => el.textContent);
+        const initialAttention = host.querySelectorAll('.attention-card').length;
+        const initialRows = host.querySelectorAll('.task-row').length;
+        const initialChains = host.querySelectorAll('.group-chain-card').length;
+        host.querySelector('.group-chain-head').click();
+        await nextTick();
+        const expandedChainNodes = host.querySelectorAll('.chain-node-item').length;
+        host.querySelectorAll('.work-filters [role="tab"]')[1].click();
+        await nextTick();
+        const activeOnlyRows = host.querySelectorAll('.task-row').length;
+        const activeOnlyAttention = host.querySelectorAll('.attention-card').length;
+        host.querySelector('.task-row[data-task-id="t-run"]').click();
+        await nextTick();
+        const detailOpen = host.querySelector('.task-detail')?.dataset.taskId || '';
+        const openPageBtn = [...host.querySelectorAll('.panel-head button')].find((b) => b.textContent.includes('打开任务页'));
+        openPageBtn?.click();
+        await nextTick();
+        host.querySelector('[aria-label="返回任务列表"]').click();
+        await nextTick();
+        const backToList = !host.querySelector('.task-detail') && !!host.querySelector('.work-filters');
+        document.querySelector('#result').textContent = JSON.stringify({ tabs, initialAttention, initialRows, initialChains, expandedChainNodes, activeOnlyRows, activeOnlyAttention, detailOpen, opened, backToList });
+      } catch (error) {
+        document.querySelector('#result').textContent = JSON.stringify({ error: String(error?.stack || error) });
+      }
+    </script>`;
+  const vite = await createServer({
+    configFile: false,
+    root: "web",
+    plugins: [vue(), {
+      name: "work-panel-fixture",
+      configureServer(server) {
+        server.middlewares.use(async (req, res, next) => {
+          if (req.url !== "/work-panel-fixture.html") { next(); return; }
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.end(await server.transformIndexHtml(req.url, html));
+        });
+      },
+    }],
+    server: { port: 0, host: "127.0.0.1" },
+    logLevel: "silent",
+  });
+  try {
+    await vite.listen();
+    const { port } = vite.httpServer!.address() as any;
+    const { stdout: output } = await promisify(execFile)(process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe", ["--headless=new", "--no-first-run", "--no-default-browser-check", "--no-sandbox", "--disable-gpu", "--user-data-dir=" + join(dir, "profile"), "--virtual-time-budget=5000", "--dump-dom", `http://127.0.0.1:${port}/work-panel-fixture.html`], { encoding: "utf8", timeout: 30000, windowsHide: true });
+    const parsed = JSON.parse(output.match(/<pre id="result">([\s\S]*?)<\/pre>/)![1]);
+    assert.equal(parsed.error, undefined, parsed.error);
+    assert.deepEqual(parsed.tabs, ["全部5", "进行中1", "待我处理1", "等待中1", "已结束2"]);
+    assert.equal(parsed.initialAttention, 1);
+    assert.equal(parsed.initialRows, 2);
+    assert.equal(parsed.initialChains, 1);
+    assert.equal(parsed.expandedChainNodes, 2);
+    assert.equal(parsed.activeOnlyRows, 1);
+    assert.equal(parsed.activeOnlyAttention, 0);
+    assert.equal(parsed.detailOpen, "t-run");
+    assert.deepEqual(parsed.opened, ["t-run"]);
+    assert.equal(parsed.backToList, true);
+  } finally {
+    await vite.close();
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
