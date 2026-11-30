@@ -46,6 +46,7 @@ import { Triggers } from "./triggers";
 import { assert, clip, Redactor, sleep, type Obj } from "./util";
 import { usageScope } from "./request-usage";
 import { buildHiddenToneHint, observeUserMessage } from "./soul";
+import { EmployeeThoughts } from "./thoughts";
 
 /**
  * Model for a session about to run. Task sessions always follow the scene's current primary
@@ -168,6 +169,7 @@ export class Engine {
   triggers: Triggers;
   /** Group chats: users and their employees working together (groups.ts). */
   groups: Groups;
+  thoughts: EmployeeThoughts;
   fire: Fire;
   localAgents = new LocalAgents((value) => {
     const eventType = (value as Obj)?.type;
@@ -448,6 +450,7 @@ export class Engine {
         this.active.get(session)?.control.abort(Error("Fire paused")),
       (type: string, data: any, session?: string) => this.emit({ type, data, session }),
     );
+    this.thoughts = new EmployeeThoughts(this);
     this.handoffs = new TaskHandoffs({
       store,
       employees: () => this.employee.all(),
@@ -717,6 +720,7 @@ export class Engine {
   async close() {
     this.closing = true;
     this.employee.close();
+    this.thoughts.close();
     await this.taskTabs.close();
     this.localAgents.close();
     await this.fire.close();
@@ -762,6 +766,7 @@ export class Engine {
                 }
                 const name = (await employee.profile()).name;
                 await employee.forget();
+                await this.thoughts.deleteEmployee(key);
                 await removeEmployeePreviews(this.store, key);
                 // Its group memberships go with it.
                 await this.groups.dropEmployee(key, name);
@@ -801,6 +806,7 @@ export class Engine {
                   this.providers.reset(session.id);
                 }
                 await employee.clearWork();
+                await this.thoughts.clearEmployee(key);
                 await removeEmployeePreviews(this.store, key);
               });
       // Screenshots, DOM records and archived results of every task and the chat go with them.

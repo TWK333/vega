@@ -40,6 +40,7 @@ export async function initialize(pageScript: string, livePageScript: string) {
   store.db.onLockLost = (reason) => {
     console.error("[Vega] 数据库单活锁已丢失，已停止本实例任务调度以防止与新实例冲突：", reason);
     engine.employee.close();
+    engine.thoughts.close();
   };
   catalog.refreshPrices = true;
   void catalog.modelMetadata(true);
@@ -75,6 +76,7 @@ export async function initialize(pageScript: string, livePageScript: string) {
     await bridge.start();
   }
   await engine.employee.start();
+  await engine.thoughts.start();
   await engine.taskTabs.restore();
   engine.statusPush = (userId, clientId) => void application!.clientSockets.pushStatus(userId, clientId);
   engine.runtimePush = (userId) => void application!.clientSockets.pushRuntime(userId);

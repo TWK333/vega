@@ -16,6 +16,7 @@ import { markSeen, seenSeq } from "./seen.js";
 import EmployeeHeader from "./EmployeeHeader.vue";
 import EmployeeTasks from "./EmployeeTasks.vue";
 import EmployeeSchedule from "./EmployeeSchedule.vue";
+import EmployeeThoughts from "./EmployeeThoughts.vue";
 import EmployeeMemories from "./EmployeeMemories.vue";
 import EmployeeSettings from "./EmployeeSettings.vue";
 import GroupChat from "./GroupChat.vue";
@@ -231,6 +232,7 @@ const employee = ref({
   newEmployeeInstruction = ref(""),
   employeeSession = ref(""),
   employeeSessionVersion = ref(0),
+  thoughtsRevision = ref(0),
   employeeError = ref(""),
   taskText = ref(""),
   memoryText = ref(""),
@@ -339,7 +341,7 @@ const employeeStatus = computed(() =>
     : waitingTasks.value.length ? "等待中"
     : "随时待命",
 );
-const employeeTabs = computed(() => [['chat', '对话'], ['tasks', '任务'], ['schedule', '日程表'], ...(employee.value.canManage ? [['browser', '浏览器']] : []), ['memories', '记忆'], ['capabilities', '技能 / MCP'], ...(employee.value.canManage ? [['settings', '设置']] : [])]);
+const employeeTabs = computed(() => [['chat', '对话'], ['tasks', '任务'], ['schedule', '日程表'], ['thoughts', '思绪'], ...(employee.value.canManage ? [['browser', '浏览器']] : []), ['memories', '记忆'], ['capabilities', '技能 / MCP'], ...(employee.value.canManage ? [['settings', '设置']] : [])]);
 const employeeTone = computed(() =>
   attentionTasks.value.length ? "warn"
     : runningTasks.value.length ? "info"
@@ -932,7 +934,7 @@ function background(promise) {
 const refreshCurrentSoon = coalesced(() => refreshCurrent()),
   bootstrapSoon = coalesced(() => bootstrap()),
   loadGroupsSoon = coalesced(() => loadGroups()),
-  refreshEmployeeSoon = coalesced(() => refreshEmployee());
+  refreshEmployeeSoon = coalesced(() => refreshEmployee(true));
 /** Streamed tokens are buffered and painted once per frame (hidden tabs: every 250ms). */
 let pendingLive = "", pendingThinking = "", liveFrame = 0, liveTimer, liveEpoch = 0;
 function nearBottom() {
@@ -1052,6 +1054,10 @@ function handleEvent(event) {
   }
   const selected = event.session === current.value?.id;
   if (event.type === "started") running.value[event.session] = true;
+  if (event.type === "employee_thoughts") {
+    if (!event.data?.employeeId || event.data.employeeId === selectedEmployee.value) thoughtsRevision.value++;
+    return;
+  }
   if (event.type === "employee_changed") {
     // Another page reset this employee: its cached chat and any open task session are gone.
     if (event.data?.reset) {
@@ -1164,7 +1170,7 @@ function prepareEmployee(id) {
   if (employee.value.id !== id)
     employee.value = { ...entry, canManage: false, tasks: undefined, memories: [], runs: [] };
 }
-async function loadEmployee() {
+async function loadEmployee(passive = false) {
   if (!user.value) return;
   const owner = user.value.id, request = ++employeeLoadVersion, includeOutputs = employeeTab.value === "tasks";
   const list = await api("/employees");
@@ -1180,7 +1186,10 @@ async function loadEmployee() {
     return;
   }
   prepareEmployee(id);
-  const data = await api(`/employees/${id}${includeOutputs ? "" : "?stepSummaries=1"}`);
+  const params = [];
+  if (!includeOutputs) params.push("stepSummaries=1");
+  if (passive) params.push("passive=1");
+  const data = await api(`/employees/${id}${params.length ? "?" + params.join("&") : ""}`);
   if (user.value?.id !== owner || selectedEmployee.value !== id || request !== employeeLoadVersion || includeOutputs !== (employeeTab.value === "tasks")) return;
   employeeSessionVersion.value++;
   if (employeeTab.value !== "settings" || employee.value.id !== id) employee.value = data;
@@ -1278,6 +1287,16 @@ async function handoffTask(task, clientId) {
     if (selectedEmployee.value === owner) { await loadEmployee(); toast("任务已交到所选客户端；已停止的任务需要手动继续"); }
     return true;
   });
+}
+function chatFromThought(thought) {
+  const id = selectedEmployee.value;
+  if (!id || !thought?.text) return;
+  prepareEmployee(id);
+  const composer = employeeComposers.value[id];
+  const starter = thought.promptHint || `看你刚才在想「${thought.text}」，来聊聊？`;
+  composer.text = composer.text?.trim() ? `${composer.text.trim()}\n${starter}` : starter;
+  composer.focusTick = (composer.focusTick || 0) + 1;
+  employeeTab.value = "chat";
 }
 function quoteTaskInChat({ task, intent }) {
   const id = selectedEmployee.value;
@@ -1394,9 +1413,9 @@ function openEmployee(session = "") {
   closeNavigation();
   if (!session) void refreshEmployee();
 }
-async function refreshEmployee() {
+async function refreshEmployee(passive = false) {
   try {
-    await loadEmployee();
+    await loadEmployee(passive);
   } catch (e) {
     if (!e.network) employeeError.value = e.message;
   }
@@ -1406,7 +1425,7 @@ function queueEmployeeRefresh() {
   if (view.value !== "employee" || employeeSession.value) return;
   employeeRefreshTimer = setTimeout(() => {
     if (view.value === "employee" && !employeeSession.value)
-      void refreshEmployee();
+      void refreshEmployee(true);
   }, 150);
 }
 async function employeeAction(data) {
@@ -1725,6 +1744,22 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
             @open-task="openEmployeeTask"
             @inspect="openEmployee($event)"
             @changed="refreshEmployee()"
+            @error="employeeError = $event"
+            @notice="toast"
+          />
+          <EmployeeThoughts
+            v-if="employeeTab === 'thoughts' && selectedEmployee"
+            :key="selectedEmployee"
+            :api="api"
+            :employee-id="selectedEmployee"
+            :name="employee.name"
+            :avatar="employee.avatar"
+            :can-manage="!!employee.canManage"
+            :readonly="!canExecute"
+            :working="activeTasks.some((task) => task.status === 'running')"
+            :revision="thoughtsRevision"
+            @chat="chatFromThought"
+            @open-task="openEmployeeTask"
             @error="employeeError = $event"
             @notice="toast"
           />

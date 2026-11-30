@@ -1,5 +1,6 @@
 import { updateEmployeeAvatar, updateUserAvatar } from "../../core/employee-avatar";
 import { employeeMoodWeather } from "../../core/soul";
+import { isThoughtKind } from "../../../shared/thoughts";
 import { userExperienceGraph } from "../../core/experience-access";
 import { chatHistory, withoutStepOutputs } from "../../core/chat-page";
 import { canConfigureEmployee, employeeCapabilities } from "../../core/employee-capabilities";
@@ -301,6 +302,33 @@ export default defineEventHandler(async (event) => {
       if (method !== "GET") check(user.role !== "viewer", 403, "只读账号不能执行操作");
       if (["capabilities", "skills", "mcp"].includes(path[2]))
         return await employeeCapabilities(employee, user, method, path.slice(2), a);
+      if (path[2] === "thoughts") {
+        setHeader(event, "Cache-Control", "no-store");
+        const query = getRequestURL(event).searchParams;
+        if (path.length === 3 && method === "GET") {
+          const passive = query.get("passive") === "1";
+          const result = await engine.thoughts.view(employee.employeeId, user.id, { touch: !passive });
+          if (!passive && !result.thoughts.length && user.role !== "viewer" && query.get("seed") !== "0") {
+            engine.thoughts.triggerInitialIfEmpty(employee.employeeId, user.id);
+          }
+          return result;
+        }
+        if (path.length === 4 && path[3] === "generate" && method === "POST") {
+          return await engine.thoughts.poke(employee.employeeId, {
+            userId: user.id,
+            hint: isThoughtKind(a.hint) ? a.hint : undefined,
+          });
+        }
+        check(await employee.manageable(user), 403, "只有热心市民的管理者可以调整思绪设置");
+        if (path.length === 3 && method === "PATCH") {
+          check(typeof a.autoEnabled === "boolean", 400, "autoEnabled 必须是布尔值");
+          return await engine.thoughts.setAutoEnabled(employee.employeeId, a.autoEnabled, user.id);
+        }
+        if (path.length === 4 && method === "DELETE") {
+          return await engine.thoughts.removeThought(employee.employeeId, decodeURIComponent(path[3]), user.id);
+        }
+        check(false, 404, "Thoughts route not found");
+      }
       if (path[2] === "schedules") {
         setHeader(event, "Cache-Control", "no-store");
         const query = getRequestURL(event).searchParams;
@@ -378,9 +406,11 @@ export default defineEventHandler(async (event) => {
         return await engine.clearEmployeeChat(employee.employeeId);
       }
       if (path[2] === "chat" && method === "GET") {
+        const query = getRequestURL(event).searchParams;
+        if (!query.has("after")) void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
         const session = await employee.chat(user.id);
         const moodWeather = await employeeMoodWeather(store, employee.employeeId, state.ownerId, user.id).catch(() => undefined);
-        return { session, ...await chatHistory(store, session.id, getRequestURL(event).searchParams), running: engine.active.has(session.id), ...(moodWeather ? { moodWeather } : {}) };
+        return { session, ...await chatHistory(store, session.id, query), running: engine.active.has(session.id), ...(moodWeather ? { moodWeather } : {}) };
       }
       if (path[2] === "messages" && method === "POST") {
         check(a.clientMessageId === undefined || (typeof a.clientMessageId === "string" && /^[a-zA-Z0-9_-]{16,80}$/.test(a.clientMessageId)), 400, "Invalid message ID");
@@ -438,6 +468,7 @@ export default defineEventHandler(async (event) => {
           clientMessageHash: a.clientMessageId ? createHash("sha256").update(JSON.stringify([a.text || "", a.images || [], a.files || [], a.quoteSeq ?? null, taskRefs?.map((r) => [r.id, r.intent || ""]) || []])).digest("hex") : undefined,
         };
         check(!employee.deleting && !employee.resetting, 409, "正在删除或重置这位热心市民，请稍候");
+        void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
         await engine.submitChat(session.id, message);
         return { id: session.id };
       }
@@ -472,8 +503,10 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "transcript" && method === "POST") return await employee.transcript(a.threadId);
       if (path.length === 2 && method === "GET") {
+        const query = getRequestURL(event).searchParams;
+        if (query.get("passive") !== "1") void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
         const { enabled, workStart, workEnd, ...visible } = state;
-        const tasks = getRequestURL(event).searchParams.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks;
+        const tasks = query.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks;
         return { ...visible, tasks, canManage: await employee.manageable(user), canConfigure: await canConfigureEmployee(employee, user), executionClients: await employee.manageable(user) ? engine.localAgents.list(state.ownerId || user.id) : [], busy: [...employee.busy.keys()], chatRunning: !!state.chatSession && engine.active.has(state.chatSession) };
       }
       if (path.length === 2 && method === "POST") {
@@ -903,6 +936,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       assert(employee && await employee.accessible(user), "Employee not found");
       const session = await employee.chat(user.id);
       if (receiptFor !== undefined) return receipt(session.id, receiptFor);
+      if (a.after === undefined) void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
       const page = await chatHistory(store, session.id, query);
       // 待确认气泡里的任务状态会随作答翻转：返回前把它刷成当前值，面板按它决定还能不能点。
       const live = new Map((await employee.state()).tasks.map((task) => [task.id, task.status]));
@@ -951,6 +985,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       assert(employee && await employee.accessible(user), "Employee not found");
       const session = await employee.chat(user.id);
       check(!employee.deleting && !employee.resetting, 409, "正在删除或重置这位热心市民，请稍候");
+      void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
       await engine.submitChat(session.id, {
         role: "user", text, actorId: user.id, clientMessageId,
         clientMessageHash: clientMessageId ? createHash("sha256").update(JSON.stringify([text, [], [], null])).digest("hex") : undefined,
