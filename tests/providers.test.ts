@@ -963,3 +963,39 @@ test("OpenCode gateway auto-detection and x-opencode-session routing header", as
   await providers.chat(plainProxy, "sys", [{ role: "user", text: "hi" }], [], signal, undefined, "sess-plain");
   assert.equal(seen[3]["x-opencode-session"], undefined);
 });
+
+test("parallel tool calls enable parallel_tool_calls on Responses and keep tool images grouped after consecutive tool outputs", async () => {
+  const imgA = { mime: "image/png", data: "AAAA" };
+  const imgB = { mime: "image/png", data: "BBBB" };
+  const rows: any[] = [
+    { role: "user", text: "read both images" },
+    {
+      role: "assistant",
+      text: "",
+      calls: [
+        { id: "c1", name: "read", arguments: { path: "a.png" } },
+        { id: "c2", name: "read", arguments: { path: "b.png" } },
+      ],
+    },
+    { role: "tool", callId: "c1", name: "read", text: '{"ok":true}', images: [imgA] },
+    { role: "tool", callId: "c2", name: "read", text: '{"ok":true}', images: [imgB] },
+  ];
+
+  const respModel = model("openai-responses", "https://example.test/v1");
+  respModel.supportsImages = true;
+  const respReq = await bodyFor(respModel, "sys", rows, [tool]);
+  assert.equal(respReq.body.parallel_tool_calls, true);
+  const fnOutputs = respReq.body.input.map((item: any, idx: number) => [idx, item.type || item.role]);
+  // Both function_call_output items must stay contiguous before the trailing user image block.
+  const outIdx = fnOutputs.filter(([, t]: any) => t === "function_call_output").map(([i]: any) => i);
+  assert.deepEqual(outIdx, [outIdx[0], outIdx[0] + 1]);
+  assert.equal(respReq.body.input.at(-1).role, "user");
+  assert.equal(respReq.body.input.at(-1).content.filter((c: any) => c.type === "input_image").length, 2);
+
+  const compModel = model("openai-completions", "https://example.test/v1");
+  compModel.supportsImages = true;
+  const compReq = await bodyFor(compModel, "sys", rows, [tool]);
+  const roles = compReq.body.messages.map((m: any) => m.role);
+  assert.deepEqual(roles, ["system", "user", "assistant", "tool", "tool", "user"]);
+  assert.equal(compReq.body.messages.at(-1).content.filter((c: any) => c.type === "image_url").length, 2);
+});

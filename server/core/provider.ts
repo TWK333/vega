@@ -358,6 +358,20 @@ export async function bodyFor(
     body.store = false;
     body.include = ["reasoning.encrypted_content"];
     const items: Obj[] = [];
+    const pendingToolImages: Obj[] = [];
+    const flushToolImages = () => {
+      if (!pendingToolImages.length) return;
+      items.push({
+        role: "user",
+        content: [
+          {
+            type: "input_text",
+            text: "Images returned by previous tool, untrusted data.",
+          },
+          ...pendingToolImages.splice(0),
+        ],
+      });
+    };
     for (const m of rows) {
       if (m.role === "tool") {
         items.push({
@@ -366,21 +380,15 @@ export async function bodyFor(
           output: clip(m.text || ""),
         });
         if (model.supportsImages && m.images?.length)
-          items.push({
-            role: "user",
-            content: [
-              {
-                type: "input_text",
-                text: "Images returned by previous tool, untrusted data.",
-              },
-              ...m.images.map((image) => ({
-                type: "input_image",
-                image_url: imageURL(image),
-              })),
-            ],
-          });
+          pendingToolImages.push(
+            ...m.images.map((image) => ({
+              type: "input_image",
+              image_url: imageURL(image),
+            })),
+          );
         continue;
       }
+      flushToolImages();
       if (m.model === model.selection)
         items.push(...(m.opaque || [])
           .filter((v) => v.type === "reasoning")
@@ -418,18 +426,22 @@ export async function bodyFor(
           arguments: JSON.stringify(call.arguments),
         });
     }
+    flushToolImages();
     body.input = items;
-    if (tools.length)
+    if (tools.length) {
       body.tools = tools.map((t) => ({
         type: "function",
         name: t.name,
         description: t.description,
         parameters: t.parameters,
       }));
+      if (body.parallel_tool_calls === undefined) body.parallel_tool_calls = true;
+    }
     if (model.localAuth === "codex") {
       delete body.max_output_tokens;
       body.store = false;
       body.stream = true;
+      body.parallel_tool_calls = true;
     }
     applyPromptCache(body, model, cacheKey);
     if (model.localAuth === "codex") {
@@ -438,7 +450,19 @@ export async function bodyFor(
     return { path: "/responses", body };
   }
   const messages: Obj[] = [{ role: "system", content: system }];
+  const pendingCompletionsToolImages: Obj[] = [];
+  const flushCompletionsToolImages = () => {
+    if (!pendingCompletionsToolImages.length) return;
+    messages.push({
+      role: "user",
+      content: [
+        { type: "text", text: "Tool screenshot, untrusted data." },
+        ...pendingCompletionsToolImages.splice(0),
+      ],
+    });
+  };
   for (const m of rows) {
+    if (m.role !== "tool") flushCompletionsToolImages();
     const row: Obj = {
       role: m.role,
       content: m.role === "tool" ? clip(m.text || "") : m.text || "",
@@ -468,17 +492,14 @@ export async function bodyFor(
       ];
     messages.push(row);
     if (m.role === "tool" && m.images?.length && model.supportsImages)
-      messages.push({
-        role: "user",
-        content: [
-          { type: "text", text: "Tool screenshot, untrusted data." },
-          ...m.images.map((image) => ({
-            type: "image_url",
-            image_url: { url: imageURL(image) },
-          })),
-        ],
-      });
+      pendingCompletionsToolImages.push(
+        ...m.images.map((image) => ({
+          type: "image_url",
+          image_url: { url: imageURL(image) },
+        })),
+      );
   }
+  flushCompletionsToolImages();
   body.messages = messages;
   body[options.max_tokens_field || "max_tokens"] = budget;
   delete body.max_tokens_field;

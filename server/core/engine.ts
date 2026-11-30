@@ -17,14 +17,14 @@ import { units, refName, archivedResult } from "./history";
 import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews } from "./previews";
 import { EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST } from "./prompt";
-import { buildCodeCheckpointLedger, classifyPhaseStatus, createBrowserLoopGuard, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, isChromeNetworkErrorOutcome, phaseReceiptNext, specialistSystemPrompt, type PhaseRole } from "./agent-phase";
+import { buildCodeCheckpointLedger, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, isChromeNetworkErrorOutcome, phaseReceiptNext, specialistSystemPrompt, type PhaseRole } from "./agent-phase";
 import { SUBAGENT_GUIDE, CHILD_DYNAMIC_TAIL, isAgentTool, formatAgentHandoff, inheritView, withoutOpenTail, reserveAgent, beginAgent, finishAgent, interruptAgent, cancelSessionAgents, resumeSessionAgents, takeReadyAgents, hasPendingAgents, awaitPendingAgents, waitUntilAgentReady, type AgentChild } from "./spawn-agent";
 import { awaitPendingBash, backgroundBashResult, bashExecutionSessions, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasPendingBash, pendingBash, pendingBashFinished, waitBashReady } from "./bash-jobs";
 import { BACKGROUND_GRACE_MS, backgroundResultText, type BackgroundResult, type TaskSuspension } from "./background-result";
 import { EventEmitter } from "node:events";
 import { rm, stat } from "node:fs/promises";
 import { keyDir } from "./key-files";
-import { resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import type { Store, Session, Message, Call, SceneFrame } from "./store";
 import type { Config, Model } from "./config";
 import type { Chrome } from "./chrome";
@@ -1359,7 +1359,6 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         (await this.store.messages(key)).findLast((m) => m.role === "user")?.seq || 0;
       let forceWrapUpReason = "", consecutiveChromeNetErrors = 0, codeOomKills = 0;
       let pendingLoopNotice = "", coordinatorLoopNudges = 0;
-      let phaseToolTurns = 0, phaseInputTokens = 0;
       const recordCodeOom = (detail: string) => {
         codeOomKills++;
         if (codeOomKills === 1) {
@@ -1376,6 +1375,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         : session.phaseRole === "code_agent"
           ? createToolLoopGuard({ browserNav: false, threshold: 4 })
           : createToolLoopGuard({ browserNav: false, threshold: 5 });
+      const progressWatchdog = session.phaseRole
+        ? createProgressWatchdog({ role: session.phaseRole, readOnly: !!session.readOnly })
+        : undefined;
       while (true) {
         control.signal.throwIfAborted();
         const wrapUpTurn = !!forceWrapUpReason;
@@ -1680,9 +1682,6 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         }
         assert(reply, "Provider retry exhausted");
         await tools.context.recordUsage(view, reply.usage || {}, canonicalView);
-        if (session.phaseRole && reply.usage) {
-          phaseInputTokens += (reply.usage.input || 0) + (reply.usage.cacheRead || 0) + (reply.usage.cacheWrite || 0);
-        }
         if (session.taskId && reply.text) reply.text = await this.store.files.resolveTaskScreenshots(session, reply.text);
         const savedReply = await this.store.append(key, { ...redactMessage(reply, redact), agentPhase: state.phase, ...(reply.calls?.length ? { toolScene: session.scene } : {}) });
         if (session.employeeId && !session.taskId && !session.groupId) this.employeeMessage(session.employeeId, key, savedReply);
@@ -1937,7 +1936,6 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             throw Error(`阶段结论已保存；无法返回轻量主控（场景「${session.scene || "lightweight"}」未配置模型）。恢复主控模型后继续，不重跑该阶段。`);
           }
         }
-        if (session.phaseRole) phaseToolTurns++;
         if (session.phaseRole === "browser_agent" && !forceWrapUpReason) {
           for (const [i, outcome] of outcomes.entries()) {
             const name = reply.calls[i].name;
@@ -1955,9 +1953,14 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             if (stallReason) {
               forceWrapUpReason = `[宿主熔断] 浏览器阶段${stallReason}，宿主已熔断后续重试，本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇报已获取的真实事实、当前状态与阻碍并交回主控；若目标是图片或静态文件直链，建议主控改用 bash 下载原文件后 read 查看。`;
               phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
-            } else if (phaseToolTurns >= 120 || phaseInputTokens >= 25_000_000) {
-              forceWrapUpReason = `[宿主熔断] 浏览器阶段已达到安全护栏上限（${phaseToolTurns} 轮 / ~${Math.round(phaseInputTokens / 1000)}k tokens），本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇总当前已核实的事实、截图与未完成项交回主控。`;
-              phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
+            } else if (progressWatchdog) {
+              const verdict = progressWatchdog.observe(reply.calls, outcomes);
+              if (verdict.action === "nudge") {
+                pendingLoopNotice = `[宿主进度提醒] 浏览器阶段${verdict.reason}。`;
+              } else if (verdict.action === "break") {
+                forceWrapUpReason = `[宿主熔断] 浏览器阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇总当前已核实的事实、截图与未完成项交回主控。`;
+                phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
+              }
             }
           }
         } else if (session.phaseRole === "code_agent" && !forceWrapUpReason) {
@@ -1971,9 +1974,14 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             if (stallReason) {
               forceWrapUpReason = `[宿主熔断] 编码阶段${stallReason}，宿主已熔断后续重试，本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇报已完成改动、报错与阻塞原因并交回主控。`;
               phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
-            } else if (phaseToolTurns >= 200 || phaseInputTokens >= 50_000_000) {
-              forceWrapUpReason = `[宿主熔断] 编码阶段已达到安全护栏上限（${phaseToolTurns} 轮 / ~${Math.round(phaseInputTokens / 1000)}k tokens），本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇报已完成改动、验证情况与未完成项交回主控。`;
-              phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
+            } else if (progressWatchdog) {
+              const verdict = progressWatchdog.observe(reply.calls, outcomes);
+              if (verdict.action === "nudge") {
+                pendingLoopNotice = `[宿主进度提醒] 编码阶段${verdict.reason}。`;
+              } else if (verdict.action === "break") {
+                forceWrapUpReason = `[宿主熔断] 编码阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇报已完成改动、验证情况与未完成项交回主控。`;
+                phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
+              }
             }
           }
         } else if (!session.phaseRole && !stop && !forceWrapUpReason) {
@@ -2602,7 +2610,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               );
             }
             for (let j = 0; j < i; j++)
-              if (await conflicts(tools.session.cwd, calls[j], c))
+              if (await conflicts(tools.session.cwd, calls[j], c, { localAgent: !!tools.session.localAgent, localPlatform: tools.session.localPlatform }))
                 await done[j];
             // 确知的共享资源按出现顺序执行；其余并行，上限 8；业务依赖由模型用 _after 声明。
             // spawn_agent / interrupt_agent 立即返回，不占用并发槽；阶段工具使用自身调度容量池。
@@ -2712,12 +2720,50 @@ const barrier = (name: string) =>
     "write",
     "edit",
     "bash",
+    "bash_poll",
+    "spawn_agent",
     "context_budget",
     "recall",
     "search_context",
     "acp_status",
   ].includes(name);
-async function conflicts(cwd: string, a: Call, b: Call) {
+
+async function fileIdentityKey(
+  cwd: string,
+  rawPath: unknown,
+  opts: { localAgent?: boolean; localPlatform?: string } = {},
+): Promise<string | null> {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return null;
+  const caseInsensitive = opts.localAgent ? opts.localPlatform === "windows" : process.platform === "win32";
+  const normalizeStr = (s: string) => {
+    const slash = s.replace(/\\/g, "/");
+    return caseInsensitive ? slash.toLowerCase() : slash;
+  };
+  const abs = resolve(cwd || ".", rawPath.trim());
+  if (opts.localAgent) {
+    // Client-side files are not on the server filesystem: compare normalized absolute paths so distinct remote files run in parallel.
+    return `path:${normalizeStr(abs)}`;
+  }
+  try {
+    const st = await stat(abs);
+    return `ino:${st.dev}:${st.ino}`;
+  } catch {
+    // New file: resolve parent directory identity + filename so creating distinct sibling files runs in parallel while preserving symlink safety.
+    try {
+      const parent = await stat(dirname(abs));
+      return `parent:${parent.dev}:${parent.ino}/${normalizeStr(basename(abs))}`;
+    } catch {
+      return `path:${normalizeStr(abs)}`;
+    }
+  }
+}
+
+async function conflicts(
+  cwd: string,
+  a: Call,
+  b: Call,
+  opts: { localAgent?: boolean; localPlatform?: string } = {},
+) {
   if (isPhaseName(a.name) || isPhaseName(b.name)) {
     if (isPhaseName(a.name) && isPhaseName(b.name)) return false;
     const [phase, other] = isPhaseName(a.name) ? [a.name, b.name] : [b.name, a.name];
@@ -2732,19 +2778,21 @@ async function conflicts(cwd: string, a: Call, b: Call) {
     ["read", "write", "edit"].includes(b.name) &&
     [a.name, b.name].some((n) => n === "write" || n === "edit")
   ) {
-    try {
-      const [x, y] = await Promise.all([
-        stat(resolve(cwd, a.arguments.path)),
-        stat(resolve(cwd, b.arguments.path)),
-      ]);
-      return x.dev === y.dev && x.ino === y.ino;
-    } catch {
-      return true;
-    }
+    const [x, y] = await Promise.all([
+      fileIdentityKey(cwd, a.arguments.path, opts),
+      fileIdentityKey(cwd, b.arguments.path, opts),
+    ]);
+    if (!x || !y) return true;
+    return x === y;
   }
-  return (
-    a.name === "bash" &&
-    b.name === "bash" &&
-    a.arguments.command === b.arguments.command
-  );
+  if (a.name === "bash" && b.name === "bash") {
+    return a.arguments.command === undefined || b.arguments.command === undefined || a.arguments.command === b.arguments.command;
+  }
+  if (a.name === "bash_poll" && b.name === "bash_poll") {
+    return a.arguments.job_id === undefined || b.arguments.job_id === undefined || a.arguments.job_id === b.arguments.job_id;
+  }
+  if (a.name === "spawn_agent" && b.name === "spawn_agent") {
+    return !a.arguments.task_name || !b.arguments.task_name || a.arguments.task_name === b.arguments.task_name;
+  }
+  return false;
 }

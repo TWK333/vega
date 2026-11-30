@@ -126,3 +126,96 @@ test("cancellation and a suspended call run nothing further", async () => {
   );
   assert.match(stop[1].value.error, /suspended/);
 });
+
+test("distinct new files, remote localAgent files, bash_poll jobs, and spawn_agent tasks run in parallel while same-target calls stay ordered", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-batch-par-"));
+  try {
+    // 1. Server-side creation of two distinct brand-new files in the same directory runs in parallel.
+    let active = 0, peak = 0;
+    const serverTools = (exec: (call: Call) => Promise<any>) =>
+      ({ session: { id: "s", cwd: dir, localAgent: false }, signal: new AbortController().signal, execute: exec }) as any;
+    await Engine.prototype.batch.call(
+      { emit: () => {} } as any,
+      serverTools(async () => {
+        peak = Math.max(peak, ++active);
+        await new Promise((yes) => setTimeout(yes, 15));
+        active--;
+        return { value: {} };
+      }),
+      [
+        call("w1", "write", { path: "brand-new-a.ts", content: "a" }),
+        call("w2", "write", { path: "brand-new-b.ts", content: "b" }),
+      ],
+      {} as any,
+      new Set(["write"]),
+    );
+    assert.equal(peak, 2, "distinct brand-new files must run in parallel on server");
+
+    // 2. Creating the exact same brand-new file twice stays strictly ordered.
+    const sameNewOrder: string[] = [];
+    await Engine.prototype.batch.call(
+      { emit: () => {} } as any,
+      serverTools(async (c) => {
+        sameNewOrder.push(c.id + ":start");
+        await new Promise((yes) => setTimeout(yes, 10));
+        sameNewOrder.push(c.id + ":end");
+        return { value: {} };
+      }),
+      [
+        call("w1", "write", { path: "same-new.ts", content: "a" }),
+        call("w2", "write", { path: "same-new.ts", content: "b" }),
+      ],
+      {} as any,
+      new Set(["write"]),
+    );
+    assert.deepEqual(sameNewOrder, ["w1:start", "w1:end", "w2:start", "w2:end"]);
+
+    // 3. Remote localAgent edits on distinct paths run in parallel even when paths don't exist on server disk.
+    active = 0;
+    peak = 0;
+    await run(
+      [
+        call("e1", "edit", { path: "/remote/only/fileA.ts", edits: [] }),
+        call("e2", "edit", { path: "/remote/only/fileB.ts", edits: [] }),
+      ],
+      async () => {
+        peak = Math.max(peak, ++active);
+        await new Promise((yes) => setTimeout(yes, 15));
+        active--;
+        return { value: {} };
+      },
+      dir,
+    );
+    assert.equal(peak, 2, "distinct localAgent files must run in parallel");
+
+    // 4. Distinct bash_poll job_ids run in parallel, same job_id stays ordered.
+    active = 0;
+    peak = 0;
+    await run(
+      [call("p1", "bash_poll", { job_id: 1 }), call("p2", "bash_poll", { job_id: 2 })],
+      async () => {
+        peak = Math.max(peak, ++active);
+        await new Promise((yes) => setTimeout(yes, 15));
+        active--;
+        return { value: {} };
+      },
+      dir,
+    );
+    assert.equal(peak, 2, "distinct bash_poll jobs must run in parallel");
+
+    const samePollOrder: string[] = [];
+    await run(
+      [call("p1", "bash_poll", { job_id: 7 }), call("p2", "bash_poll", { job_id: 7 })],
+      async (c) => {
+        samePollOrder.push(c.id + ":start");
+        await new Promise((yes) => setTimeout(yes, 8));
+        samePollOrder.push(c.id + ":end");
+        return { value: {} };
+      },
+      dir,
+    );
+    assert.deepEqual(samePollOrder, ["p1:start", "p1:end", "p2:start", "p2:end"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

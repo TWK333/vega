@@ -521,7 +521,7 @@ export class Tools {
         items: { type: "integer", minimum: 1 },
         maxItems: 64,
         description:
-          "Earlier successful calls in this batch (1-based). Omit when independent: independent calls run concurrently, up to 8 at a time (browser, unknown and side-effecting calls stay ordered). UI/agent/MCP results require review and cannot be prerequisites.",
+          "可选：必须先成功完成的本轮更早工具调用序号（从 1 开始）。无依赖时请直接省略（不要传空数组），独立调用会自动并行执行（最多同时 8 项；同文件写冲突、浏览器和互斥资源自动保序）。参数已知的依赖步骤可同轮提交；前置失败则本项自动跳过。UI/agent/MCP 结果须由模型审阅，不能作为自动前置。",
       };
     }
     if (this.session.employeeId && !this.session.taskId)

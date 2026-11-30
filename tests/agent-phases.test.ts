@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { agentPhases, phaseIndex } from '../web/src/agent-phases.js';
 import { codexActivity } from '../server/core/coding-cli';
-import { buildCodeCheckpointLedger, classifyPhaseStatus, cliEvidence, createBrowserLoopGuard, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, specialistSystemPrompt, summarizeShellCommand } from '../server/core/agent-phase';
+import { buildCodeCheckpointLedger, classifyPhaseStatus, cliEvidence, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, normalizeErrorText, specialistSystemPrompt, summarizeShellCommand } from '../server/core/agent-phase';
 import { CHROME_RULES, EMPLOYEE_SCENE_RULES, IMAGE_MARKDOWN_RULES } from '../server/core/prompt';
 import { Redactor } from '../server/core/util';
 
@@ -371,5 +371,112 @@ test('OOM detection, shell command summarization, and code checkpoint ledger tra
   const codePrompt = specialistSystemPrompt('code_agent');
   assert(codePrompt.includes('禁止开启 set -e'));
   assert(codePrompt.includes('signal: killed / OOM'));
+  assert(codePrompt.includes('减少模型往返、真正并发'));
+  assert(codePrompt.includes('不同文件同轮并行 edit/write'));
   assert(EMPLOYEE_SCENE_RULES.includes('拆成 2–3 个小阶段'));
+});
+
+test('createToolLoopGuard catches normalized volatile errors and interleaved high-error-density stalls', () => {
+  assert.equal(
+    normalizeErrorText("fatal: Unable to create '/tmp/integration-112042.bLpfWy/index.lock' pid=30299 at 17:28:13 line 42"),
+    normalizeErrorText("fatal: Unable to create '/tmp/integration-112042.xYz987/index.lock' pid=41002 at 17:29:01 line 99"),
+  );
+
+  // 1. Consecutive errors with changing random temp dirs / line numbers still trip at threshold=4.
+  const normErrGuard = createToolLoopGuard({ threshold: 4 });
+  for (let i = 0; i < 3; i++) {
+    assert.equal(
+      normErrGuard.observe(
+        [{ name: 'bash', arguments: { command: `git worktree add /tmp/integration-112.${i}abcde` } }],
+        [{ error: true, value: { exitCode: 128, output: `fatal: lock exists at /tmp/integration-112.${i}abcde/index.lock pid=${1000 + i}` } }],
+      ),
+      null,
+    );
+  }
+  const tripped = normErrGuard.observe(
+    [{ name: 'bash', arguments: { command: 'git worktree add /tmp/integration-112.9zzzzz' } }],
+    [{ error: true, value: { exitCode: 128, output: 'fatal: lock exists at /tmp/integration-112.9zzzzz/index.lock pid=9999' } }],
+  );
+  assert.match(String(tripped), /触发相同工具错误/);
+
+  // 2. Interleaved read-only probes do not hide high error density (8 errors in 12 turns with no file mutation).
+  const denseGuard = createToolLoopGuard({ threshold: 4 });
+  let denseHit: string | null = null;
+  for (let turn = 0; turn < 12; turn++) {
+    const isProbe = turn % 3 === 1;
+    denseHit = denseGuard.observe(
+      [{ name: 'bash', arguments: { command: isProbe ? `git status --short #${turn}` : `npm run build --step=${turn}` } }],
+      [isProbe ? { value: { exitCode: 0, output: `clean-${turn}` } } : { error: true, value: { exitCode: 2, output: `unique-failure-${turn}` } }],
+    );
+  }
+  assert.match(String(denseHit), /工具报错且无有效代码变更进展/);
+});
+
+test('createProgressWatchdog allows unbounded genuine progress and catches stalls, thrashing, and read-only spinning', () => {
+  // 1. Large coding task with genuine progress runs well past legacy 200-turn cap without tripping.
+  const bigCode = createProgressWatchdog({ role: 'code_agent' });
+  for (let turn = 0; turn < 260; turn++) {
+    const verdict = turn % 5 === 0
+      ? bigCode.observe([{ name: 'edit', arguments: { path: `/repo/f${turn}.ts`, edits: [{ oldText: 'a', newText: `b${turn}` }] } }], [{ value: { path: `/repo/f${turn}.ts`, diff: `+b${turn}` } }])
+      : bigCode.observe([{ name: 'read', arguments: { path: `/repo/f${turn}.ts`, offset: 1, limit: 80 } }], [{ value: { path: `/repo/f${turn}.ts` } }]);
+    assert.equal(verdict.action, 'ok', `genuine progress turn ${turn} must not trip`);
+  }
+
+  // 2. Zero-progress coding turns nudge once, then circuit-break.
+  const stalledCode = createProgressWatchdog({ role: 'code_agent', nudgeAfter: 4, breakAfterNudge: 3 });
+  assert.equal(stalledCode.observe([{ name: 'read', arguments: { path: '/repo/a.ts', offset: 1, limit: 50 } }], [{ value: { path: '/repo/a.ts' } }]).action, 'ok');
+  for (let i = 0; i < 3; i++) {
+    assert.equal(stalledCode.observe([{ name: 'read', arguments: { path: '/repo/a.ts', offset: 1, limit: 50 } }], [{ value: { path: '/repo/a.ts' } }]).action, 'ok');
+  }
+  const nudged = stalledCode.observe([{ name: 'read', arguments: { path: '/repo/a.ts', offset: 1, limit: 50 } }], [{ value: { path: '/repo/a.ts' } }]);
+  assert.equal(nudged.action, 'nudge');
+  for (let i = 0; i < 2; i++) {
+    assert.equal(stalledCode.observe([{ name: 'read', arguments: { path: '/repo/a.ts', offset: 1, limit: 50 } }], [{ value: { path: '/repo/a.ts' } }]).action, 'ok');
+  }
+  const broken = stalledCode.observe([{ name: 'read', arguments: { path: '/repo/a.ts', offset: 1, limit: 50 } }], [{ value: { path: '/repo/a.ts' } }]);
+  assert.equal(broken.action, 'break');
+
+  // 3. File edit-revert thrashing breaks immediately on repeated reversion.
+  const thrash = createProgressWatchdog({ role: 'code_agent' });
+  const editState = (val: string) => thrash.observe(
+    [{ name: 'write', arguments: { path: '/repo/osc.ts', content: val } }],
+    [{ value: { path: '/repo/osc.ts' } }],
+  );
+  assert.equal(editState('version-A').action, 'ok');
+  assert.equal(editState('version-B').action, 'ok');
+  assert.equal(editState('version-A').action, 'ok'); // 1st revert
+  const thrashBreak = editState('version-B'); // 2nd revert -> thrashing
+  assert.equal(thrashBreak.action, 'break');
+  assert.match(thrashBreak.reason, /反复修改并回退震荡/);
+
+  // 4. Writable code_agent nudges after long read-only exploration, while readOnly mode never nudges on novel reads.
+  const roWritable = createProgressWatchdog({ role: 'code_agent', readOnly: false, readOnlyNudgeAfter: 6, nudgeAfter: 4, breakAfterNudge: 2 });
+  for (let i = 0; i < 5; i++) {
+    assert.equal(roWritable.observe([{ name: 'read', arguments: { path: `/repo/doc${i}.ts` } }], [{ value: { path: `/repo/doc${i}.ts` } }]).action, 'ok');
+  }
+  const roNudge = roWritable.observe([{ name: 'read', arguments: { path: '/repo/doc5.ts' } }], [{ value: { path: '/repo/doc5.ts' } }]);
+  assert.equal(roNudge.action, 'nudge');
+
+  const roStrict = createProgressWatchdog({ role: 'code_agent', readOnly: true, readOnlyNudgeAfter: 6 });
+  for (let i = 0; i < 20; i++) {
+    assert.equal(roStrict.observe([{ name: 'read', arguments: { path: `/repo/doc${i}.ts` } }], [{ value: { path: `/repo/doc${i}.ts` } }]).action, 'ok');
+  }
+
+  // 5. Browser phase runs well past legacy 120-turn cap when visiting new pages, and breaks when stalled.
+  const browserDog = createProgressWatchdog({ role: 'browser_agent', nudgeAfter: 3, breakAfterNudge: 2 });
+  for (let i = 0; i < 150; i++) {
+    assert.equal(
+      browserDog.observe([{ name: 'browser_tabs', arguments: { action: 'goto', url: `https://example.test/page/${i}` } }], [{ value: { url: `https://example.test/page/${i}`, text: `body-${i}` } }]).action,
+      'ok',
+    );
+  }
+  const sameView = () => browserDog.observe(
+    [{ name: 'browser_view', arguments: { tab: 'C1' } }],
+    [{ value: { url: 'https://example.test/page/149', text: 'body-149' } }],
+  );
+  assert.equal(sameView().action, 'ok'); // noProgressTurns=1
+  assert.equal(sameView().action, 'ok'); // noProgressTurns=2
+  assert.equal(sameView().action, 'nudge'); // noProgressTurns=3 -> nudge
+  assert.equal(sameView().action, 'ok'); // noProgressTurns=4
+  assert.equal(sameView().action, 'break'); // noProgressTurns=5 -> break
 });
