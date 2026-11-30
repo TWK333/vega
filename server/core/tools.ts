@@ -347,7 +347,12 @@ export class Tools {
           "Use absolute paths for all filesystem targets, or cd to an absolute directory within the same command and stop on cd failure. Never rely on an implicit working directory. Windows uses PowerShell. Default timeout 120s, max 600s. Runs synchronously for up to 60 seconds so normal scripts/builds/tests return directly; a command still running after 60 seconds moves to the background and returns jobId. **Backgrounded commands are auto-delivered via completion events when you stop issuing new tool calls (waiting in memory while idle, yielding the slot only under task contention); do NOT poll bash_poll in a loop or run shell sleep to wait for external events (use task_wait).** detach=true returns immediately for a long-running service without automatic wait or delivery. Background jobs still honor the total timeout and are killed if the session is cancelled. For exploratory read-only batches (rg/grep/sed/cat), do not use `set -e` (or append `|| true` to rg/grep) so a zero-match exit code 1 does not abort the rest of the batch. If Chrome is not running on the task-bound client, launching its process without a navigation URL is allowed; then check its extension connection with browser_debug(action=\"status\"). All webpage interaction MUST use the browser_* tools through the authorized extension. Web-field fill/type and press Enter via browser_act are permitted; browser_* run only in the computer scene: the lightweight coordinator delegates webpage work to browser_agent. NEVER control native mouse, keyboard, windows or focus, or bypass the extension with shell/scripts, Win32/user32, SendInput/SendKeys, UI Automation, AppleScript, external automation, direct CDP/WebDriver, encoded commands, saved scripts, helper programs, MCP or scene changes. If Chrome is running but the extension cannot proceed, or a native dialog is required, STOP and let the user handle it.",
           {
             command: string,
-            timeout: positive,
+            timeout: {
+              type: "integer",
+              minimum: 1,
+              maximum: 600,
+              description: "seconds (default 120; 1-600)",
+            },
             detach: { type: "boolean", description: "true = long-running service, returns immediately with jobId, no automatic wait or delivery; by default commands run synchronously up to 60s and then auto-deliver via events" },
           },
           ["command"],
@@ -731,8 +736,12 @@ export class Tools {
       else internal = toInternal(call.name, validated, await this.toolContext());
     }
     const a = internal ? internal.args : omitPlaceholders({ ...call.arguments }, (definition as any).parameters);
-    const waiting = this.session.employeeId && this.session.taskId && (await (await this.engine.employeeFor(this.session)).findTask(this.session.taskId))?.workspaceWait;
-    if (waiting) return { value: { status: "queued", reason: "工作区写入占用，任务已暂停，本步未执行；资源释放后自动续做。" }, error: true, stop: true };
+    const waiting = this.activePhaseRole !== "browser_agent"
+      && !CHROME_TOOLS.has(call.name)
+      && this.session.employeeId
+      && this.session.taskId
+      && (await (await this.engine.employeeFor(this.session)).findTask(this.session.taskId))?.workspaceWait;
+    if (waiting) return { value: { status: "queued", reason: "同任务其他写入操作正等待工作区锁，任务已暂停，本步未执行；资源释放后自动续做。" }, error: true, stop: true };
     if (internal) {
       const result = internal.tool === "chrome" ? await this.chrome(a) : await this.employee(internal, call.name, rest);
       if (result.secret && a.action === "vault_get") {
@@ -1473,7 +1482,7 @@ export async function shell(
   const timeout = a.timeout ?? 120;
   assert(
     Number.isInteger(timeout) && timeout >= 1 && timeout <= 600,
-    "timeout must be1–600",
+    "timeout must be 1–600 seconds",
   );
   const detach = a.detach === true;
   const hardMs = timeout * 1000;

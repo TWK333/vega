@@ -279,7 +279,7 @@ export class LocalAgents {
 export async function localShell(hub: LocalAgents, agent: Agent, cwd: string, a: Obj, signal: AbortSignal, session?: string, emit?: (type: string, data: any) => void) {
   assert(typeof a.command === "string" && a.command.trim(), "command required");
   const timeout = a.timeout ?? 120;
-  assert(Number.isInteger(timeout) && timeout >= 1 && timeout <= 600, "Invalid timeout");
+  assert(Number.isInteger(timeout) && timeout >= 1 && timeout <= 600, "timeout must be 1–600 seconds");
   const detach = a.detach === true;
   if (!agent.backgroundBash || !session) {
     const r = await hub.request(agent, "exec", { cwd, command: a.command, timeout }, signal);

@@ -49,6 +49,31 @@ export class CloudRuntime {
     if (!within(identity.cwd, actual) || !(await this.fs.stat(actual)).isDirectory()) throw Error("云端工作目录越界或不存在");
     return actual;
   }
+  /** 在用户私有工作区内逐级创建子目录，拒绝链接与越界路径；用于新建 bot 等隔离目录。 */
+  async ensureDir(rel: string) {
+    const identity = await this.identity();
+    const parts = rel.split("/").filter(Boolean);
+    if (!parts.length || parts.some((part) => part === "." || part === ".." || part.includes("\\")))
+      throw Error("云端工作目录路径无效");
+    let current = identity.cwd;
+    for (const part of parts) {
+      current = resolve(current, part);
+      if (!within(identity.cwd, current)) throw Error("云端工作目录越界");
+      let info: any;
+      try {
+        info = await this.fs.lstat(current);
+      } catch (error: any) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+      if (!info) {
+        try { await this.fs.mkdir(current, { mode: 0o700 }); }
+        catch (error: any) { if (error?.code !== "EEXIST") throw error; }
+        info = await this.fs.lstat(current);
+      }
+      if (info.isSymbolicLink() || !info.isDirectory()) throw Error("云端工作目录越界或不存在");
+    }
+    return this.cwd(current);
+  }
   launch(command: string, args: string[], cwd: string, env: Record<string, string> = {}, pipes = false) {
     return {
       command: process.execPath,

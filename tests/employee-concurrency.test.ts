@@ -183,3 +183,111 @@ test("a sibling Git worktree and read-only probes run in parallel; an overlappin
     await store.close();
   }
 });
+
+test("browser_agent in a parallel batch is not blocked by a sibling code_agent hitting workspaceWait", { timeout: 15000 }, async (t) => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "vega-browser-lock-")));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const store = await Store.open(":memory:"), chrome = new Chrome(store, new ChromeBridge(), "");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), chrome);
+  engine.employee.closed = true;
+  await store.put("config", {
+    model: "p/light",
+    scenes: { lightweight: ["p/light"], coding: ["p/code"], computer: ["p/vision"] },
+    provider: {
+      p: {
+        api: "openai-completions",
+        baseURL: "https://unused.test",
+        models: {
+          light: { limit: { context: 128000, output: 8192 } },
+          code: { limit: { context: 128000, output: 8192 } },
+          vision: { limit: { context: 128000, output: 8192 }, modalities: { input: ["text", "image"] } },
+        },
+      },
+    },
+  });
+  const employee = await engine.employee.for((await engine.employee.create({ name: "Browser batch employee", cwd }, "owner")).id);
+  let browserExecutions = 0;
+  (engine as any).chromeFor = async () => ({
+    execute: async (_sessionId: string, _cwd: string, args: any) => {
+      browserExecutions++;
+      return { action: args.action, tabs: [{ id: 1, url: "https://example.test/dashboard", title: "Dashboard", active: true }] };
+    },
+  });
+  let releaseWriter!: () => void, writerLocked = false, codeQueued = false;
+  const writerGate = new Promise<void>((resolve) => { releaseWriter = resolve; });
+  const until = async (condition: () => unknown, description: string) => {
+    for (let index = 0; index < 500; index++) { if (await condition()) return; await sleep(5); }
+    throw Error("Condition not reached: " + description);
+  };
+  let writerId = "", mixedId = "";
+  engine.providers.chat = async (model, _system, messages, _definitions, signal, _emit, sessionId) => {
+    const session = await store.session(sessionId!), id = session.taskId!;
+    const receipts = messages.filter((m) => m.role === "tool");
+    const successful = (name: string) => receipts.some((m) => m.name === name && !m.error);
+    if (id === writerId) {
+      if (model.selection === "p/light") {
+        if (!successful("code_agent")) return call("w-code", "code_agent", { task: "hold workspace lock" });
+      } else {
+        if (!successful("write")) return call("w-write", "write", { path: join(cwd, "lock.txt"), content: "locked" });
+        writerLocked = true;
+        await Promise.race([writerGate, new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))]);
+        return { role: "assistant", text: "writer finished" };
+      }
+    } else if (id === mixedId) {
+      if (model.selection === "p/light") {
+        if (!receipts.some((m) => m.name === "browser_agent")) {
+          return {
+            role: "assistant",
+            calls: [
+              { id: "m-code", name: "code_agent", arguments: { task: "write after lock" } },
+              { id: "m-browser", name: "browser_agent", arguments: { task: "inspect dashboard tabs" } },
+            ],
+          };
+        }
+        if (!successful("code_agent")) return call("m-code-retry", "code_agent", { task: "write after lock" });
+      } else if (session.phaseRole === "code_agent") {
+        if (!successful("write")) return call("m-write", "write", { path: join(cwd, "after.txt"), content: "ok" });
+        return { role: "assistant", text: "code done" };
+      } else if (session.phaseRole === "browser_agent") {
+        // Wait until sibling code_agent has already set task.workspaceWait before calling browser_tabs.
+        await until(async () => (await employee.findTask(mixedId))?.workspaceWait, "sibling code_agent sets workspaceWait");
+        codeQueued = true;
+        if (!successful("browser_tabs")) return call("m-tabs", "browser_tabs", { action: "list" });
+        return { role: "assistant", text: "browser inspected https://example.test/dashboard" };
+      }
+    }
+    const task = employee.task(await employee.state(), id);
+    return task.plan?.length
+      ? call(id + "-done", "employee", { action: "complete", deliverableRef: [], text: "done", summary: "完成" })
+      : call(id + "-plan", "employee", { action: "progress", text: "done", plan: [{ content: "finish", status: "completed" }] });
+  };
+  try {
+    writerId = (await employee.execute("", { action: "add", kind: "todo", text: "hold lock" })).value.id;
+    engine.employee.closed = false; await engine.employee.drain();
+    await until(() => writerLocked, "writer holds workspace lock");
+
+    mixedId = (await employee.execute("", { action: "add", kind: "todo", text: "parallel code and browser" })).value.id;
+    await engine.employee.drain();
+    await until(async () => codeQueued && !employee.busy.has(mixedId) && (await employee.findTask(mixedId))?.status === "queued", "mixed task finishes browser phase and queues for workspace");
+
+    assert.equal(browserExecutions, 1, "browser_tabs must execute instead of being blocked by sibling workspaceWait");
+    const mixedTask = employee.task(await employee.state(), mixedId);
+    const parentMsgs = await store.messages(mixedTask.workSession!);
+    const browserReceipt = parentMsgs.find((m) => m.role === "tool" && m.name === "browser_agent");
+    assert.ok(browserReceipt && !browserReceipt.error, "browser_agent completes with evidence while code_agent queues");
+    assert.match(browserReceipt!.text || "", /browser inspected/);
+    const codeReceipt = parentMsgs.find((m) => m.role === "tool" && m.name === "code_agent");
+    assert.ok(codeReceipt?.error && codeReceipt.text?.includes('"status":"queued"'));
+
+    releaseWriter();
+    await until(async () => {
+      const state = await employee.state();
+      return [writerId, mixedId].every((id) => employee.task(state, id).status === "done") && !employee.busy.size;
+    }, "both tasks finish after lock release");
+    assert.equal(await readFile(join(cwd, "after.txt"), "utf8"), "ok");
+  } finally {
+    engine.employee.closed = true; releaseWriter(); await engine.close();
+    for (let index = 0; index < 100 && employee.busy.size; index++) await sleep(5);
+    await store.close();
+  }
+});

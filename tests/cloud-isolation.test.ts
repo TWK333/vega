@@ -134,7 +134,11 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
     assert.equal(initial.ownerId, "alice");
     assert.equal(initial.cwd, ids.alice.cwd, "the built-in employee bypasses create(), but still needs a private default");
     const adopted = await engine.employee.create({ name: "外部目录新建", cwd: process.cwd() }, "alice");
-    assert.equal(adopted.cwd, ids.alice.cwd, "a new employee ignores any external cwd and starts in the private workspace");
+    assert.equal(adopted.cwd, join(ids.alice.cwd, "bots", adopted.id), "a new employee ignores any external cwd and starts in its own private bot directory");
+    assert.equal((await fs.stat(adopted.cwd)).isDirectory(), true);
+    const adoptedBot = await engine.employee.for(adopted.id);
+    const adoptedJob = await adoptedBot.execute("", { action: "add", kind: "todo", text: "use the bot workspace" });
+    assert.equal(adoptedBot.task(await adoptedBot.state(), adoptedJob.value.id).cwd, adopted.cwd);
     const freshJob = await engine.employee.execute("", { action: "add", kind: "todo", text: "use the private default" });
     assert.equal(engine.employee.task(await engine.employee.state(), freshJob.value.id).cwd, ids.alice.cwd);
     const job = await engine.employee.execute("", { action: "add", kind: "todo", text: "keep the original task binding", cwd: process.cwd() });
@@ -172,6 +176,51 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
     const custom = join(process.cwd(), "custom-project");
     await employee.update((state) => { state.cwd = custom; state.executionCwds = { server: custom }; });
     assert.equal((await employee.profile()).cwd, custom, "an explicitly selected legacy project is not silently migrated");
+  });
+  await t.test("cloud workspace locks are isolated per owner and new bots of the same owner do not contend on distinct bot directories", async (sub) => {
+    const config = { model: "fixture/model", provider: { fixture: { baseURL: "https://unused.test", models: { model: {} } } }, scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] } };
+    await store.put("config", config);
+    const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store)), new Chrome(store, new ChromeBridge(), ""));
+    engine.employee.closed = true;
+    sub.after(() => engine.close());
+    const aliceBotAProfile = await engine.employee.create({ name: "alice-bot-a" }, "alice");
+    const aliceBotBProfile = await engine.employee.create({ name: "alice-bot-b" }, "alice");
+    const bobBotProfile = await engine.employee.create({ name: "bob-bot" }, "bob");
+    assert.equal(aliceBotAProfile.cwd, join(ids.alice.cwd, "bots", aliceBotAProfile.id));
+    assert.equal(aliceBotBProfile.cwd, join(ids.alice.cwd, "bots", aliceBotBProfile.id));
+    assert.equal(bobBotProfile.cwd, join(ids.bob.cwd, "bots", bobBotProfile.id));
+    assert.notEqual(aliceBotAProfile.cwd, aliceBotBProfile.cwd);
+
+    const aliceBotA = await engine.employee.for(aliceBotAProfile.id);
+    const aliceBotB = await engine.employee.for(aliceBotBProfile.id);
+    const bobBot = await engine.employee.for(bobBotProfile.id);
+    const taskAId = (await aliceBotA.execute("", { action: "add", kind: "todo", text: "alice a" })).value.id;
+    const taskBId = (await aliceBotB.execute("", { action: "add", kind: "todo", text: "alice b" })).value.id;
+    const taskBobId = (await bobBot.execute("", { action: "add", kind: "todo", text: "bob" })).value.id;
+    for (const [emp, tid] of [[aliceBotA, taskAId], [aliceBotB, taskBId], [bobBot, taskBobId]] as const) {
+      await emp.update((state) => { emp.task(state, tid).status = "running"; });
+    }
+    const sessionA = await store.newSession({ ownerId: "alice", employeeId: aliceBotAProfile.id, taskId: taskAId, cwd: aliceBotAProfile.cwd });
+    const sessionB = await store.newSession({ ownerId: "alice", employeeId: aliceBotBProfile.id, taskId: taskBId, cwd: aliceBotBProfile.cwd });
+    const sessionBob = await store.newSession({ ownerId: "bob", employeeId: bobBotProfile.id, taskId: taskBobId, cwd: bobBotProfile.cwd });
+
+    // Same user, different bots writing to their own isolated bot directories run concurrently.
+    assert.equal(await aliceBotA.claimWorkspace(sessionA, true, aliceBotAProfile.cwd), true);
+    assert.equal(await aliceBotB.claimWorkspace(sessionB, true, aliceBotBProfile.cwd), true);
+    aliceBotA.releaseWorkspace(taskAId);
+    aliceBotB.releaseWorkspace(taskBId);
+
+    // Cross-user isolation: even an opaque device-level shell lock (directory=null) for Alice does not block Bob.
+    assert.equal(await aliceBotA.claimWorkspace(sessionA, true, null), true);
+    assert.equal(await bobBot.claimWorkspace(sessionBob, true, null), true);
+    assert.equal(await bobBot.claimWorkspace(sessionBob, true, bobBotProfile.cwd), true);
+
+    // Same user: Alice's opaque lock (directory=null) still conservatively blocks Alice's sibling bot.
+    assert.equal(await aliceBotB.claimWorkspace(sessionB, true, aliceBotBProfile.cwd), false);
+    assert.ok((await aliceBotB.findTask(taskBId))?.workspaceWait);
+
+    aliceBotA.releaseWorkspace(taskAId);
+    bobBot.releaseWorkspace(taskBobId);
   });
   assert.equal(await fs.readFile(protectedFile, "utf8"), "must not be read directly");
   for (const socket of sockets) socket.destroy();

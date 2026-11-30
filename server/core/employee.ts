@@ -128,13 +128,14 @@ export type EmployeeState = {
 };
 /** The employee record alone (tasks and runs are rows, loaded by state()). */
 export type EmployeeProfile = Omit<EmployeeState, "tasks" | "runs">;
-// Opaque shell commands may write anywhere on their execution device.
+// Opaque shell commands may write anywhere on their execution device (or within the owner's isolated cloud workspace).
 const workspaceKey = async (session: Session, directory: string | null) => {
-  const scope = (session.localAgent ? "client:" + session.clientId : "server") + "\0";
+  const cloud = cloudFor(session);
+  const scope = (session.localAgent ? "client:" + session.clientId : cloud ? "server:" + cloud.owner : "server") + "\0";
   if (directory === null) return scope;
   const windows = ["win32", "windows"].includes(session.localAgent ? session.localPlatform || process.platform : process.platform);
   let path = (windows ? win32 : posix).resolve(directory);
-  if (!session.localAgent) try { path = await realpath(path); } catch {}
+  if (!session.localAgent) try { path = await (cloud ? cloud.fs.realpath(path) : realpath(path)); } catch {}
   return scope + (windows ? path.toLowerCase() : path);
 };
 function workspaceBusy(writers: ReadonlyMap<string, { taskId: string }>, key: string, taskId: string) {
@@ -582,9 +583,10 @@ export class Employee {
       avatar = available[Math.floor(Math.random() * available.length)];
     }
     const cloud = cloudFor({ ownerId });
-    // 云模式下新建的热心市民没有历史文件，一律落在用户私有工作区，不采用客户端/页面传来的目录。
-    const cwd = cloud ? await cloud.cwd() : a.cwd || process.cwd();
     const key = id("e"), employee = new Employee(this.store, this.vaults, this.runtime, key, this.root || this);
+    await assertNameFree(this, a.name, { id: key, ownerId });
+    // 云模式下新建的热心市民没有历史文件，一律落在用户私有工作区下的独立子目录，减少多 bot 间的目录与写锁冲突；存量 bot 保持原目录兼容。
+    const cwd = cloud ? await cloud.ensureDir(`bots/${key}`) : a.cwd || process.cwd();
     const s = await this.store.transaction(async () => {
       await assertNameFree(this, a.name, { id: key, ownerId });
       const s = await employee.profile();
@@ -1068,11 +1070,12 @@ export class Employee {
   authorize(s: EmployeeState, caller: string, a: Obj) {
     if (!caller) return undefined;
     const t = this.task(s, caller);
+    const action = a.action;
+    const allowedWhileWorkspaceWait = t.status === "queued" && !!t.workspaceWait && (action === "vault_list" || action === "vault_get");
     assert(
-      t.status === "running" && this.busy.has(caller),
+      (t.status === "running" || allowedWhileWorkspaceWait) && this.busy.has(caller),
       "Task is no longer running",
     );
-    const action = a.action;
     if (
       [
         "list",
