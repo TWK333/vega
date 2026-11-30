@@ -350,17 +350,23 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .steps-live-line { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
 .steps-live-chevron { margin-left: 6px; }
 .tool-steps-body { padding-left: 2px; }
+.tool-parallel-group { margin: 5px 0; padding: 4px 4px 4px 6px; border: 1px solid color-mix(in srgb, var(--accent) 12%, var(--border)); border-left: 2.5px solid color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius: var(--r-md); background: color-mix(in srgb, var(--accent-softer) 42%, var(--surface)); }
+.tool-parallel-group.active { border-left-color: var(--accent); }
+.tool-parallel-head { display: flex; align-items: center; gap: 6px; padding: 0 6px 3px; }
+.tool-parallel-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 10.5px; font-weight: 500; line-height: 15px; }
+.tool-parallel-icon { width: 11px; height: 11px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .tool-step { padding: 1px 0; color: var(--text-2); font-size: 12px; }
-.tool-step summary, .tool-step.active { display: flex; align-items: center; gap: 8px; min-height: 24px; padding: 2px 6px; border-radius: var(--r-sm); font-family: var(--mono); list-style: none; }
+.tool-step summary, .tool-step.active, .tool-step.pending { display: flex; align-items: center; gap: 8px; min-height: 24px; padding: 2px 6px; border-radius: var(--r-sm); font-family: var(--mono); list-style: none; }
 .tool-step summary:hover { background: var(--surface-2); }
+.tool-parallel-group .tool-step summary:hover { background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface-2)); }
 .tool-step summary::-webkit-details-marker { display: none; }
 .step-icon { display: inline-flex; justify-content: center; flex: none; width: 14px; color: var(--faint); }
 .step-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-step.failed .step-name { color: var(--danger); }
-.step-parallel { flex: none; padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 10px; line-height: 16px; }
 .step-failed { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
 .tool-step[open] .step-chevron { transform: rotate(90deg); }
 .tool-step pre { max-height: 320px; overflow: auto; overscroll-behavior: contain; margin: 2px 0 6px 20px; padding: 8px 10px; border-radius: var(--r-md); background: var(--surface-2); color: var(--text-2); font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.tool-parallel-group .tool-step pre { background: var(--surface); border: 1px solid var(--border); }
 .tool-step img { max-width: 100%; margin: 2px 0 6px 20px; border-radius: var(--r-sm); }
 .tool-thought pre { margin-left: 2px; }
 

@@ -1126,8 +1126,10 @@ function handleEvent(event) {
     case "tool_parallel": {
       const ids = new Set(event.data?.ids || []);
       if (ids.size >= 2) {
+        const existingBatchId = activeTools.value.find((t) => ids.has(t.id) && t.batchId)?.batchId;
+        const batchId = existingBatchId || `live-${[...ids].sort().join(",")}`;
         activeTools.value = activeTools.value.map((t) =>
-          ids.has(t.id) ? { ...t, parallel: true, batchSize: Math.max(t.batchSize || 0, ids.size) } : t,
+          ids.has(t.id) ? { ...t, parallel: true, batchId, batchSize: Math.max(t.batchSize || 0, ids.size) } : t,
         );
       }
       break;

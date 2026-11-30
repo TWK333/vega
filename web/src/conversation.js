@@ -149,20 +149,22 @@ export function timelineOf(messages, modelState = {}) {
   const completedCalls = new Set(messages.filter((message) => message.role === "tool").map((message) => message.callId));
   const callById = new Map();
   const batchByCallId = new Map();
+  let batchSeq = 0;
   for (const message of messages) {
     const count = message.calls?.length || 0;
+    const batchId = count > 1 ? (message.seq != null ? `batch-${message.seq}` : `batch-i${batchSeq++}`) : "";
     for (const call of message.calls || []) {
       if (call?.id) {
         callById.set(call.id, call);
-        if (count > 1) batchByCallId.set(call.id, count);
+        if (count > 1) batchByCallId.set(call.id, { batchId, batchSize: count });
       }
     }
   }
   let previousRole = "";
   const withArgs = (item, call) => {
-    const batchSize = batchByCallId.get(item.callId || item.id);
+    const batch = batchByCallId.get(item.callId || item.id);
     const next = call?.arguments != null && item.arguments == null ? { ...item, arguments: call.arguments } : item;
-    return batchSize > 1 ? { ...next, batchSize } : next;
+    return batch ? { ...next, batchId: batch.batchId, batchSize: batch.batchSize } : next;
   };
   const addProcess = (item) => {
     const last = groups.at(-1);
@@ -194,8 +196,17 @@ export function timelineOf(messages, modelState = {}) {
         });
       }
       for (const call of m.calls || [])
-        if (!completedCalls.has(call.id))
-          addProcess({ role: "tool", id: call.id, name: call.name, arguments: call.arguments, pending: true, ...(m.calls.length > 1 ? { batchSize: m.calls.length } : {}) });
+        if (!completedCalls.has(call.id)) {
+          const batch = batchByCallId.get(call.id);
+          addProcess({
+            role: "tool",
+            id: call.id,
+            name: call.name,
+            arguments: call.arguments,
+            pending: true,
+            ...(batch ? { batchId: batch.batchId, batchSize: batch.batchSize } : m.calls.length > 1 ? { batchSize: m.calls.length } : {}),
+          });
+        }
     }
     previousRole = m.role;
   }
@@ -368,6 +379,46 @@ export function processLiveLines(items, wrap = (text) => text.split("\n")) {
     lines = [...wrap(text).filter((line) => line.trim()).slice(-(2 - lines.length)), ...lines];
   }
   return lines;
+}
+
+/** Group contiguous tool steps from the same concurrent batch so UI shows one indicator per group. */
+export function groupToolSteps(items) {
+  const groups = [];
+  const usedKeys = new Set();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const itemKey = `${item.role}-${item.callId || item.id || item.seq || i}`;
+    const batchSize = item.role === "tool" && item.batchSize > 1 ? item.batchSize : 0;
+    if (!batchSize) {
+      groups.push({ parallel: false, key: `single-${itemKey}`, items: [item] });
+      continue;
+    }
+    const batchId = item.batchId || "";
+    const last = groups.at(-1);
+    const sameBatch = last?.parallel && (
+      batchId
+        ? last.batchId === batchId
+        : !last.batchId && last.batchSize === batchSize && last.items.length < last.batchSize
+    );
+    if (sameBatch) {
+      last.items.push(item);
+      last.batchSize = Math.max(last.batchSize, batchSize, last.items.length);
+      if (item.active) last.active = true;
+    } else {
+      const baseKey = `parallel-${batchId || itemKey}`;
+      const key = usedKeys.has(baseKey) ? `${baseKey}-${i}` : baseKey;
+      usedKeys.add(key);
+      groups.push({
+        parallel: true,
+        key,
+        batchId,
+        batchSize,
+        active: !!item.active,
+        items: [item],
+      });
+    }
+  }
+  return groups;
 }
 
 const finite = (value) => typeof value === "number" && Number.isFinite(value) ? value : 0;

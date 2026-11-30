@@ -15,7 +15,7 @@ import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Vault } from "../server/core/vault";
 import { textMultiSlice } from "../server/core/file-read";
 import { runGlob, runGrep, extractOutline } from "../server/core/code-search";
-import { timelineOf, processLiveLines, toolKind, toolCaption } from "../web/src/conversation.js";
+import { timelineOf, processLiveLines, toolKind, toolCaption, groupToolSteps } from "../web/src/conversation.js";
 
 test("edit preserves BOM and CRLF, supports fuzzy matching without altering untouched lines, and returns unified context diff", async () => {
   const dir = await mkdtemp(join(tmpdir(), "vega-edit-parity-"));
@@ -262,11 +262,52 @@ test("UI conversation helpers recognize polaris/grep/glob and annotate multi-cal
     },
     { seq: 2, role: "tool", callId: "c1", name: "grep", text: "{}" },
     { seq: 3, role: "tool", callId: "c2", name: "glob", text: "{}" },
+    {
+      seq: 4,
+      role: "assistant",
+      calls: [
+        { id: "c3", name: "read", arguments: { path: "/repo/a.ts" } },
+        { id: "c4", name: "read", arguments: { path: "/repo/b.ts" } },
+      ],
+    },
+    { seq: 5, role: "tool", callId: "c3", name: "read", text: "a" },
+    { seq: 6, role: "tool", callId: "c4", name: "read", text: "b" },
+    {
+      seq: 7,
+      role: "assistant",
+      calls: [{ id: "c5", name: "bash", arguments: { command: "git status" } }],
+    },
+    { seq: 8, role: "tool", callId: "c5", name: "bash", text: "clean" },
   ]);
   const proc: any = groups.find((g) => g.kind === "process");
   assert(proc);
   assert.equal(proc.items[0].batchSize, 2);
   assert.equal(proc.items[1].batchSize, 2);
+  assert.equal(proc.items[0].batchId, proc.items[1].batchId);
+  assert.notEqual(proc.items[0].batchId, proc.items[2].batchId, "consecutive same-size batches must keep distinct batchId");
+  assert.equal(proc.items[2].batchId, proc.items[3].batchId);
+  assert.equal(proc.items[4].batchSize, undefined);
+
+  const grouped = groupToolSteps(proc.items);
+  assert.equal(grouped.length, 3);
+  assert.equal(grouped[0].parallel, true);
+  assert.equal(grouped[0].batchSize, 2);
+  assert.equal(grouped[0].items.length, 2);
+  assert.equal(grouped[1].parallel, true);
+  assert.equal(grouped[1].batchSize, 2);
+  assert.equal(grouped[1].items.length, 2);
+  assert.equal(grouped[2].parallel, false);
+  assert.equal(grouped[2].items.length, 1);
+
+  const legacyGrouped = groupToolSteps([
+    { role: "tool", id: "l1", name: "read", batchSize: 2, active: true },
+    { role: "tool", id: "l2", name: "read", batchSize: 2 },
+    { role: "tool", id: "l3", name: "read", batchSize: 2 },
+    { role: "tool", id: "l4", name: "read", batchSize: 2 },
+  ]);
+  assert.equal(legacyGrouped.length, 2);
+  assert.equal(legacyGrouped[0].active, true);
+  assert.equal(legacyGrouped[1].active, false);
 
   const live = processLiveLines([
     { role: "tool", name: "grep", active: true, arguments: { pattern: "foo" } },
