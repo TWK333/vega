@@ -166,10 +166,15 @@ const authenticated = ref(false),
   notice = ref(""),
   view = ref("employee");
 watch(view, closeNavigation);
-let noticeTimer;
+const ALERT_DISMISS_MS = 6000;
+let noticeTimer, errorTimer, employeeErrorTimer;
 watch(notice, (text) => {
   clearTimeout(noticeTimer);
-  if (text) noticeTimer = setTimeout(() => { if (notice.value === text) notice.value = ""; }, 6000);
+  if (text) noticeTimer = setTimeout(() => { if (notice.value === text) notice.value = ""; }, ALERT_DISMISS_MS);
+});
+watch(error, (text) => {
+  clearTimeout(errorTimer);
+  if (text && authenticated.value) errorTimer = setTimeout(() => { if (error.value === text) error.value = ""; }, ALERT_DISMISS_MS);
 });
 const sessions = ref([]),
   current = ref(null),
@@ -242,6 +247,13 @@ const employee = ref({
 watch(selectedEmployee, () => { workRailOpen.value = false; });
 watch(employeeTab, (tab, previous) => {
   if (user.value && selectedEmployee.value && (tab === "tasks") !== (previous === "tasks")) void refreshEmployee();
+});
+watch(employeeError, (text) => {
+  clearTimeout(employeeErrorTimer);
+  if (text) employeeErrorTimer = setTimeout(() => { if (employeeError.value === text) employeeError.value = ""; }, ALERT_DISMISS_MS);
+});
+watch([employeeTab, selectedEmployee, view, creatingEmployee, employeeSession], () => {
+  employeeError.value = "";
 });
 
 let eventsSocket,
@@ -1518,6 +1530,9 @@ async function saveEmployeeSettings() {
 onBeforeUnmount(() => {
   closed = true;
   eventGeneration++;
+  clearTimeout(noticeTimer);
+  clearTimeout(errorTimer);
+  clearTimeout(employeeErrorTimer);
   clearTimeout(eventReconnect);
   clearTimeout(eventsWatchdog);
   eventsSocket?.close();
@@ -1535,6 +1550,9 @@ const routePath = computed(() => user.value ? formatRoute({
   session: view.value === "employee" ? employeeSession.value : current.value?.id, group: selectedGroup.value, groupTask: selectedGroupTask.value, sub: pageSub.value,
 }) : "");
 let routeReady = false, routing = 0;
+watch([view, pageSub, employeeTab, selectedEmployee], () => {
+  if (authenticated.value && routeReady) error.value = "";
+});
 function syncRoute(replace) {
   if (clientAuthorization.value) return;
   const path = routePath.value;

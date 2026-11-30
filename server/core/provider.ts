@@ -69,6 +69,31 @@ export function codebuddyRequestHeaders(session?: string) {
   }
   return headers;
 }
+/**
+ * OpenCode gateways (Console Go / Zen) require `x-opencode-session` for routing; missing it returns
+ * HTTP 400 MissingSessionID. Applied after custom headers; one-shot calls without a session fall back
+ * to a generated UUID unless `x-opencode-session` was already provided explicitly.
+ */
+export function applyOpencodeSessionHeader(
+  headers: Obj,
+  model: Model,
+  session?: string,
+) {
+  const needsOpencodeHeader =
+    model.options.thinkingFormat === "opencode" ||
+    (!!model.opencodeGateway && model.options.thinkingFormat === "anthropic");
+  if (!needsOpencodeHeader) return;
+  const existingKey = Object.keys(headers).find(
+    (k) => k.toLowerCase() === "x-opencode-session",
+  );
+  if (session) {
+    if (existingKey && existingKey !== "x-opencode-session")
+      delete headers[existingKey];
+    headers["x-opencode-session"] = session;
+  } else if (!existingKey) {
+    headers["x-opencode-session"] = crypto.randomUUID();
+  }
+}
 function applyPromptCache(body: Obj, model: Model, cacheKey?: string) {
   if (model.api === "codebuddy" || model.api === "anthropic-messages" || model.api === "devin") return;
   const key = clampPromptCacheKey(cacheKey);
@@ -612,6 +637,7 @@ export class Providers {
     if (model.api === "codebuddy") Object.assign(headers, codebuddyRequestHeaders(promptCacheKey || session || undefined));
     else if (model.options.sendSessionAffinityHeaders && session)
       headers["X-Session-ID"] = session;
+    applyOpencodeSessionHeader(headers, model, session || undefined);
     if (model.id.endsWith("[1m]") && model.api === "anthropic-messages") {
       const key =
         Object.keys(headers).find(

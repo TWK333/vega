@@ -8,7 +8,7 @@ import { gzipSync } from "node:zlib";
 import { Store, type Message } from "../server/core/store";
 import { promptHistory, archivedResult } from "../server/core/history";
 import { Providers, ProviderError, bodyFor, type Tool } from "../server/core/provider";
-import { resolveModel } from "../server/core/config";
+import { resolveModel, wireOptions } from "../server/core/config";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Catalog } from "../server/core/catalog";
 import {
@@ -761,4 +761,204 @@ test("Devin login callback requires matching state and PKCE is persisted only as
   await good.text();
   assert.equal(auth.pending.get(start.state)?.code, "good");
   assert(!JSON.stringify(await s.objects("model-cache")).includes("code_verifier"));
+});
+
+test("custom provider/model headers merge key-by-key, expand env, stringify primitives, and delete on null", () => {
+  const prev = process.env.VEGA_TEST_CUSTOM_HEADER;
+  process.env.VEGA_TEST_CUSTOM_HEADER = "sess-from-env";
+  cleanup.push(() => {
+    if (prev === undefined) delete process.env.VEGA_TEST_CUSTOM_HEADER;
+    else process.env.VEGA_TEST_CUSTOM_HEADER = prev;
+  });
+  const config: any = {
+    model: "custom/gpt",
+    provider: {
+      custom: {
+        api: "openai-completions",
+        options: {
+          baseURL: "http://127.0.0.1:8317/v1",
+          apiKey: "key",
+          thinking_format: "deepseek",
+          headers: {
+            "x-opencode-session": "{env:VEGA_TEST_CUSTOM_HEADER}",
+            "x-shared": "provider",
+            "x-dropped": "gone",
+            "x-count": 42,
+          },
+        },
+        models: {
+          inherit: {},
+          gpt: {
+            options: {
+              headers: {
+                "x-shared": "model",
+                "x-dropped": null,
+                "x-flag": true,
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  const inherit = resolveModel(config, "custom/inherit");
+  assert.equal(inherit.headers["x-opencode-session"], "sess-from-env");
+  assert.equal(inherit.headers["x-shared"], "provider");
+  assert.equal(inherit.headers["x-count"], "42");
+  assert.equal(inherit.options.thinkingFormat, "deepseek");
+  const gpt = resolveModel(config, "custom/gpt");
+  assert.equal(gpt.headers["x-opencode-session"], "sess-from-env");
+  assert.equal(gpt.headers["x-shared"], "model");
+  assert.equal(gpt.headers["x-flag"], "true");
+  assert.equal(gpt.headers["x-dropped"], undefined);
+  assert.equal("x-dropped" in gpt.headers, false);
+  const wired = wireOptions(gpt);
+  assert.equal(wired.headers, undefined);
+  assert.equal(wired.thinkingFormat, undefined);
+  assert.equal(wired.thinking_format, undefined);
+});
+
+test("OpenCode gateway auto-detection and x-opencode-session routing header", async () => {
+  const config: any = {
+    model: "oc/gpt",
+    provider: {
+      oc: {
+        api: "openai-completions",
+        options: { baseURL: "https://api.opencode.ai/v1", apiKey: "sk-test" },
+        models: { gpt: { reasoning: true } },
+      },
+      proxy: {
+        api: "openai-completions",
+        options: { baseURL: "https://my-opencode.example.com/v1", apiKey: "sk-test" },
+        models: { gpt: { reasoning: true } },
+      },
+      explicit: {
+        api: "openai-completions",
+        options: {
+          baseURL: "https://my-opencode.example.com/v1",
+          apiKey: "sk-test",
+          thinking_format: "opencode",
+        },
+        models: { gpt: { reasoning: true } },
+      },
+      presetGo: {
+        preset: "opencode-go",
+        api: "openai-completions",
+        options: { baseURL: "https://example.test/v1", apiKey: "sk-test" },
+        models: { gpt: { reasoning: true } },
+      },
+      presetZen: {
+        preset: "opencode",
+        api: "anthropic-messages",
+        options: { baseURL: "https://example.test/v1", apiKey: "sk-test" },
+        models: {
+          "claude-opus-4-6": {
+            reasoning: true,
+            options: { thinkingFormat: "anthropic" },
+          },
+        },
+      },
+    },
+  };
+  assert.equal(resolveModel(config, "oc/gpt").options.thinkingFormat, "opencode");
+  assert.equal(resolveModel(config, "proxy/gpt").options.thinkingFormat, undefined);
+  assert.equal(resolveModel(config, "explicit/gpt").options.thinkingFormat, "opencode");
+  assert.equal(resolveModel(config, "presetGo/gpt").options.thinkingFormat, "opencode");
+  const zenClaude = resolveModel(config, "presetZen/claude-opus-4-6");
+  assert.equal(zenClaude.options.thinkingFormat, "anthropic");
+  assert.equal(zenClaude.opencodeGateway, true);
+
+  const seen: Record<string, string | string[] | undefined>[] = [];
+  const server = createServer((req, res) => {
+    seen.push({ ...req.headers });
+    req.resume();
+    res.setHeader("Content-Type", "text/event-stream");
+    if (req.url?.includes("/messages")) {
+      res.end(
+        'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1}}}\n\n' +
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n' +
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n' +
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n' +
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      );
+      return;
+    }
+    res.end(
+      'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    );
+  });
+  await new Promise<void>((yes) => server.listen(0, "127.0.0.1", yes));
+  cleanup.push(
+    () =>
+      new Promise<void>((yes) => {
+        server.closeAllConnections();
+        server.close(() => yes());
+      }),
+  );
+  const baseURL = `http://127.0.0.1:${(server.address() as any).port}/v1`;
+  const providers = new Providers();
+  const signal = AbortSignal.timeout(5000);
+
+  // OpenCode preset sends session id as x-opencode-session, overriding any case-variant custom header.
+  const goModel = resolveModel(
+    {
+      model: "p/m",
+      provider: {
+        p: {
+          preset: "opencode-go",
+          api: "openai-completions",
+          options: { baseURL, apiKey: "k", headers: { "X-Opencode-Session": "static-fallback", "x-extra": "1" } },
+          models: { m: {} },
+        },
+      },
+    },
+    "p/m",
+  );
+  await providers.chat(goModel, "sys", [{ role: "user", text: "hi" }], [], signal, undefined, "sess-123");
+  assert.equal(seen[0]["x-opencode-session"], "sess-123");
+  assert.equal(seen[0]["x-extra"], "1");
+
+  // One-shot request without session falls back to a generated UUID when no custom header is configured.
+  const oneShotModel = resolveModel(
+    {
+      model: "p/m",
+      provider: {
+        p: { preset: "opencode", api: "openai-completions", options: { baseURL, apiKey: "k" }, models: { m: {} } },
+      },
+    },
+    "p/m",
+  );
+  await providers.chat(oneShotModel, "sys", [{ role: "user", text: "hi" }], [], signal);
+  assert.match(String(seen[1]["x-opencode-session"] || ""), /^[0-9a-f-]{36}$/i);
+
+  // Anthropic-protocol Claude model on OpenCode Zen keeps adaptive thinkingFormat and still sends x-opencode-session.
+  const claudeZen = resolveModel(
+    {
+      model: "p/claude-opus-4-6",
+      provider: {
+        p: {
+          preset: "opencode",
+          api: "anthropic-messages",
+          options: { baseURL, apiKey: "k" },
+          models: { "claude-opus-4-6": { reasoning: true, options: { thinkingFormat: "anthropic" } } },
+        },
+      },
+    },
+    "p/claude-opus-4-6",
+  );
+  await providers.chat(claudeZen, "sys", [{ role: "user", text: "hi" }], [], signal, undefined, "sess-zen");
+  assert.equal(seen[2]["x-opencode-session"], "sess-zen");
+
+  // Non-opencode proxy without explicit thinkingFormat does not emit x-opencode-session.
+  const plainProxy = resolveModel(
+    {
+      model: "p/m",
+      provider: {
+        p: { api: "openai-completions", options: { baseURL, apiKey: "k" }, models: { m: {} } },
+      },
+    },
+    "p/m",
+  );
+  await providers.chat(plainProxy, "sys", [{ role: "user", text: "hi" }], [], signal, undefined, "sess-plain");
+  assert.equal(seen[3]["x-opencode-session"], undefined);
 });

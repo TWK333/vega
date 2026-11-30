@@ -299,3 +299,87 @@ test("openEmployeeTask routes running, attention, waiting and ended tasks into m
     assert.equal(context.employeeTab.value, "tasks");
   }
 });
+
+test("transient employee and toast error banners auto-dismiss and clear on tab switches", async () => {
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let nextId = 1;
+  const authenticated = ref(true),
+    error = ref(""),
+    notice = ref(""),
+    employeeError = ref(""),
+    employeeTab = ref("thoughts"),
+    selectedEmployee = ref("ea"),
+    view = ref("employee"),
+    creatingEmployee = ref(false),
+    employeeSession = ref(""),
+    pageSub = ref("providers");
+  const context: any = {
+    watch,
+    authenticated,
+    error,
+    notice,
+    employeeError,
+    employeeTab,
+    selectedEmployee,
+    view,
+    creatingEmployee,
+    employeeSession,
+    pageSub,
+    user: ref({ id: "alice" }),
+    workRailOpen: ref(false),
+    refreshEmployee: async () => {},
+    setTimeout: (fn: () => void, ms: number) => {
+      const id = nextId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id: number) => {
+      timers.delete(id);
+    },
+  };
+  const snippet =
+    between("const ALERT_DISMISS_MS =", "const sessions = ref") +
+    "\n" +
+    between("watch(selectedEmployee, () => { workRailOpen.value = false; });", "let eventsSocket,") +
+    "\n" +
+    between("let routeReady = false, routing = 0;", "function syncRoute(") +
+    "\n({ setReady: (v) => { routeReady = v; } })";
+  const ctrl = vm.runInNewContext(snippet, context);
+  ctrl.setReady(true);
+
+  // Employee banner clears immediately when switching tabs (e.g. 思绪 -> 浏览器).
+  employeeError.value = "正在发呆想点什么，请稍等几秒…";
+  await nextTick();
+  assert.equal(timers.size, 1);
+  employeeTab.value = "browser";
+  await nextTick();
+  assert.equal(employeeError.value, "");
+  assert.equal(timers.size, 0);
+
+  // Employee banner also auto-dismisses when staying on the same tab.
+  employeeError.value = "临时错误";
+  await nextTick();
+  assert.equal(timers.size, 1);
+  const [entry] = [...timers.values()];
+  assert.equal(entry.ms, 6000);
+  entry.fn();
+  assert.equal(employeeError.value, "");
+
+  // Authenticated global error toast clears on tab switch and auto-dismisses; unauthenticated login error stays.
+  error.value = "全局错误";
+  await nextTick();
+  assert.equal(timers.size, 1);
+  pageSub.value = "models";
+  await nextTick();
+  assert.equal(error.value, "");
+  authenticated.value = false;
+  error.value = "密码错误";
+  await nextTick();
+  assert.equal(timers.size, 0, "login form errors should not auto-dismiss while unauthenticated");
+
+  // Chat components also auto-dismiss their local error banners.
+  const empChat = readFileSync("web/src/EmployeeChat.vue", "utf8");
+  const grpChat = readFileSync("web/src/GroupChat.vue", "utf8");
+  assert(empChat.includes("let errorTimer;") && empChat.includes("watch(error,"));
+  assert(grpChat.includes("let errorTimer;") && grpChat.includes("watch([viewMode, historyKey], () => { error.value = \"\"; });"));
+});

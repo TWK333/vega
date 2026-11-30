@@ -50,8 +50,62 @@ export type Model = {
   supportsImages: boolean;
   reasoning?: boolean;
   localAuth?: string;
+  opencodeGateway?: boolean;
   options: Obj;
 };
+
+/**
+ * OpenCode gateways (Zen / Go) require `x-opencode-session` per request; missing it returns HTTP 400.
+ * Match only explicit OpenCode presets or `opencode.ai` hosts so unrelated proxies are not misclassified.
+ */
+export function isOpencodeGateway(provider: Obj, baseURL: string) {
+  if (provider?.preset === "opencode" || provider?.preset === "opencode-go")
+    return true;
+  try {
+    const host = new URL(baseURL).hostname.toLowerCase();
+    return host === "opencode.ai" || host.endsWith(".opencode.ai");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve custom HTTP headers by merging scopes key-by-key (`model` > `provider`).
+ * Values expand `{env:NAME}`, numbers/booleans serialize to literal text, and `null` removes inherited headers.
+ */
+export function resolveHeaders(
+  provider: Obj,
+  model?: Obj,
+  variant?: string,
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const scope of [
+    provider?.headers,
+    provider?.options?.headers,
+    model?.options?.headers,
+    variant ? model?.variants?.[variant]?.headers : undefined,
+    model?.headers,
+  ]) {
+    if (!scope || typeof scope !== "object" || Array.isArray(scope)) continue;
+    for (const [k, v] of Object.entries(scope)) {
+      if (v === null) {
+        delete headers[k];
+        continue;
+      }
+      if (v === undefined) continue;
+      if (typeof v === "boolean" || typeof v === "number") {
+        headers[k] = String(v);
+        continue;
+      }
+      assert(
+        typeof v === "string" && !/[\r\n]/.test(v),
+        "Invalid provider headers",
+      );
+      headers[k] = expand(v);
+    }
+  }
+  return headers;
+}
 export function modelEntries(models: Obj, prefix = ""): Record<string, Obj> {
   const result: Record<string, Obj> = {};
   for (const [key, v] of Object.entries(models || {})) {
@@ -174,21 +228,19 @@ export function resolveModel(config: Config, selection = config.model): Model {
       maxOutputTokens >= 1,
     "Invalid model token limits",
   );
-  const headers: Record<string, string> = {};
-  for (const [k, v] of Object.entries({
-    ...p.headers,
-    ...p.options?.headers,
-    ...m.options?.headers,
-    ...m.variants?.[variant || ""]?.headers,
-    ...m.headers,
-  })) {
-    if (v === null) continue;
-    assert(
-      typeof v === "string" && !/[\r\n]/.test(v),
-      "Invalid provider headers",
-    );
-    headers[k] = expand(v);
-  }
+  const headers = resolveHeaders(p, m, variant);
+  const opencodeGateway = isOpencodeGateway(p, baseURL);
+  const explicitThinkingFormat = [
+    m.variants?.[variant || ""],
+    m.options,
+    p.options,
+  ].reduce<string | undefined>((found, scope) => {
+    if (found) return found;
+    const raw = scope?.thinkingFormat ?? scope?.thinking_format;
+    return typeof raw === "string" && raw ? raw : undefined;
+  }, undefined);
+  if (explicitThinkingFormat) opts.thinkingFormat = explicitThinkingFormat;
+  else if (opencodeGateway) opts.thinkingFormat = "opencode";
   return {
     selection,
     provider,
@@ -203,6 +255,7 @@ export function resolveModel(config: Config, selection = config.model): Model {
     supportsImages:
       m.supportsImages ?? m.modalities?.input?.includes("image") ?? false,
     localAuth: p.localAuth,
+    opencodeGateway,
     options: opts,
   };
 }
@@ -279,6 +332,7 @@ const clientKeys = new Set([
   "apiKey",
   "headers",
   "thinkingFormat",
+  "thinking_format",
   "clearThinking",
   "supportsReasoningEffort",
   "supportsThinkingToggle",

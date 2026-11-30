@@ -207,6 +207,18 @@ onBeforeUnmount(() => { version++; });
     <button v-if="debug || admin" type="button" class="sm" :disabled="busy || !record" title="导出该会话的全部记录（JSON）" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span class="hide-mobile">导出会话</span></button>
     <button type="button" class="sm" :disabled="busy" title="刷新记录" @click="refresh"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新记录</span></button>
   </PageHeader>
+  <nav v-if="stages.length > 1" class="session-stages" aria-label="会话与分身">
+    <button
+      v-for="item in stages"
+      :key="item.id"
+      type="button"
+      class="sm"
+      :class="{ active: item.current }"
+      :aria-current="item.current ? 'page' : undefined"
+      :disabled="item.current"
+      @click="emit('open', item.id)"
+    >{{ item.kind === 'main' ? item.title : item.title }}<span v-if="item.status === 'running' || item.status === 'working'" class="dot info pulse"></span></button>
+  </nav>
   <section
     ref="transcript"
     class="transcript employee-session"
@@ -214,18 +226,6 @@ onBeforeUnmount(() => { version++; });
     :aria-busy="busy || loadingOlder"
     @scroll.passive="onScroll"
   >
-    <nav v-if="stages.length > 1" class="session-stages" aria-label="会话与分身">
-      <button
-        v-for="item in stages"
-        :key="item.id"
-        type="button"
-        class="sm"
-        :class="{ active: item.current }"
-        :aria-current="item.current ? 'page' : undefined"
-        :disabled="item.current"
-        @click="emit('open', item.id)"
-      >{{ item.kind === 'main' ? item.title : item.title }}<span v-if="item.status === 'running' || item.status === 'working'" class="dot info pulse"></span></button>
-    </nav>
     <p class="callout info session-note"><Icon name="lock" :size="14" /><span>只读执行记录；如需补充、审批或续做，请返回这位热心市民的工作区。这里不能输入或重放操作。<template v-if="debug || admin">导出该会话截至导出时的全部原始消息、阶段索引、工具参数与本地路径，分享前请脱敏；图片仅保留引用。</template></span></p>
     <dl v-if="debug && session" class="debug-metadata"><dt>Session ID</dt><dd>{{ session.id }}</dd><dt>热心市民 / 任务</dt><dd>{{ session.employeeId }} / {{ session.taskId || '沟通会话' }}</dd><dt>会话场景</dt><dd>{{ session.scene || 'lightweight' }}</dd><dt>执行位置</dt><dd>{{ session.localAgent ? (session.clientName || session.clientId) : '服务端' }} · {{ session.cwd }}</dd></dl>
     <p v-if="error" class="banner error" role="alert">{{ error }}</p>
@@ -294,11 +294,12 @@ onBeforeUnmount(() => { version++; });
 .employee-session { background: var(--surface); overflow-anchor: none; }
 .session-note { max-width: 820px; margin: 0 auto 12px; }
 .load-older { display: flex; align-items: center; justify-content: center; height: 32px; margin: 0 auto 12px; color: var(--muted); }
-.session-stages { display: flex; flex-wrap: wrap; gap: 6px; max-width: 820px; margin: 0 auto 12px; }
+.session-stages { flex: none; display: flex; flex-wrap: wrap; gap: 6px; max-height: 120px; overflow-y: auto; scrollbar-width: thin; padding: 10px max(20px, calc((100% - var(--read-w)) / 2)); border-bottom: 1px solid var(--border); background: var(--surface); }
 .session-stages .sm.active { background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border-strong, var(--border)); }
 .session-stages .dot { margin-left: 6px; }
 .debug-metadata { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; max-width: 820px; margin: 0 auto 16px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); font-size: 12px; }
 .debug-metadata dt { color: var(--muted); }
 .debug-metadata dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
+@media (max-width: 767px) { .session-stages { padding: 8px 12px; } }
 @media (max-width: 600px) { .debug-metadata { grid-template-columns: 1fr; gap: 5px; } }
 </style>

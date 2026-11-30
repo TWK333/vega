@@ -8,7 +8,7 @@ import presets from "../../shared/provider-presets.json";
 import snapshot from "../../shared/devin-models.json";
 import type { Store } from "./store";
 import type { Config, Model } from "./config";
-import { isDeepseekFlash, modelEntries, resolveModel } from "./config";
+import { isDeepseekFlash, modelEntries, resolveHeaders, resolveModel } from "./config";
 import { catalogContextModels, modelContext, validateContextRules } from "../../shared/context-rules";
 import { Subscriptions } from "./subscriptions";
 import {
@@ -273,7 +273,7 @@ export class Catalog {
     } else {
       let base = expand(p.options?.baseURL || p.baseURL || ""),
         key = expand(p.options?.apiKey || p.apiKey || ""),
-        headers = { ...p.headers, ...p.options?.headers };
+        headers: Obj = resolveHeaders(p);
       if (p.localAuth) {
         const auth = await this.auth.credentials(p.localAuth);
         key = auth.key;

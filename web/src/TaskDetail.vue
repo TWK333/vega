@@ -213,7 +213,8 @@ async function run(action) {
   </article>
 </template>
 <style scoped>
-.task-detail { display: flex; flex-direction: column; gap: 16px; min-height: 100%; padding: 20px 24px; outline: none; overflow-wrap: anywhere; }
+.task-detail { display: flex; flex-direction: column; gap: 16px; min-height: 100%; padding: 20px 24px 0; outline: none; overflow-wrap: anywhere; }
+.task-detail:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: 20px; }
 .detail-back { align-self: flex-start; margin: -8px 0 -6px -8px; color: var(--text-2); }
 .detail-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .detail-title { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.4; }
@@ -257,10 +258,13 @@ async function run(action) {
 .meta-list { gap: 4px; }
 .meta-list p { display: flex; align-items: flex-start; gap: 6px; color: var(--muted); font-size: 12px; line-height: 1.55; }
 .meta-list .icon-svg { margin-top: 2px; }
-.detail-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: auto; padding-top: 14px; border-top: 1px solid var(--border); }
+.detail-foot { position: sticky; bottom: 0; z-index: 1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: auto; margin-inline: -24px; padding: 12px 24px max(12px, env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border); background: var(--surface); }
+.detail-foot:not(:has(button, .hint)) { display: none; }
 .detail-foot .spacer { flex: 1; }
 @media (max-width: 767px) {
-  .task-detail { padding: 14px 14px max(16px, env(safe-area-inset-bottom, 0px)); gap: 14px; }
+  .task-detail { padding: 14px 14px 0; gap: 14px; }
+  .task-detail:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: max(16px, env(safe-area-inset-bottom, 0px)); }
+  .detail-foot { margin-inline: -14px; padding: 10px 14px max(12px, env(safe-area-inset-bottom, 0px)); }
   .detail-foot .spacer { display: none; }
   .detail-foot .hint { flex-basis: 100%; }
 }

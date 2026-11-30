@@ -15,6 +15,11 @@ import { avatarBubble } from "../../shared/employee-avatars";
 const props = defineProps({ api: Function, userId: String, employeeId: String, name: String, avatar: String, revision: Number, event: Object, composer: Object, readonly: Boolean, tasks: Array, remember: Function });
 const emit = defineEmits(["task"]);
 const messages = ref([]), running = ref(false), hasMore = ref(false), loadingOlder = ref(false), error = ref(""), transcript = ref(null), fileInput = ref(null), input = ref(null), moodWeather = ref("");
+let errorTimer;
+watch(error, (text) => {
+  clearTimeout(errorTimer);
+  if (text) errorTimer = setTimeout(() => { if (error.value === text) error.value = ""; }, 6000);
+});
 const artifactSession = ref("");
 const draft = computed({ get: () => props.composer.text, set: (text) => props.composer.text = text });
 const files = computed({ get: () => props.composer.attachments, set: (items) => props.composer.attachments = items });
@@ -257,7 +262,7 @@ watch(() => props.revision, () => refresh());
 // the last of them, so every event is handled synchronously as it is assigned.
 watch(() => props.event, handleEvent, { flush: "sync" });
 onMounted(load);
-onBeforeUnmount(() => { disposed = true; history.dispose(); });
+onBeforeUnmount(() => { disposed = true; clearTimeout(errorTimer); history.dispose(); });
 </script>
 <template>
   <section class="employee-chat">

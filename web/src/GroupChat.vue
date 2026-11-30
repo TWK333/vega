@@ -22,6 +22,11 @@ const emit = defineEmits(["changed", "created", "closed", "open-employee", "open
 // Work panel: side-by-side from 768px (GroupWork stops overlaying); drawers stay closed until opened.
 const roomy = () => typeof matchMedia === "function" && matchMedia("(min-width: 768px)").matches;
 const group = ref(null), error = ref(""), sending = ref(false), panel = ref(false), work = ref(roomy()), workMembers = ref([]), workLoading = ref(false), transcript = ref(null), input = ref(null), fileInput = ref(null);
+let errorTimer;
+watch(error, (text) => {
+  clearTimeout(errorTimer);
+  if (text) errorTimer = setTimeout(() => { if (error.value === text) error.value = ""; }, 6000);
+});
 const topic = computed(() => props.selectedTask), topicTitle = ref(""), viewMode = ref("main"), history = shallowRef(null), historyLoading = ref(false);
 const requestedTopic = computed(() => viewMode.value === "topic" ? topic.value : null);
 const historyKey = computed(() => requestedTopic.value?.taskId || "");
@@ -386,7 +391,9 @@ watch(work, (open) => { if (!open) exitTask(); });
 watch([work, () => props.groupId], () => { if (props.groupId) void run(loadWork); }, { immediate: true });
 watch(() => props.revision, () => { void run(load); void run(loadWork); });
 watch(panel, (open) => { if (open && !directory.value.length) void loadDirectory(); });
+watch([viewMode, historyKey], () => { error.value = ""; });
 onMounted(() => { if (props.groupId) void run(load); else void loadDirectory(); });
+onBeforeUnmount(() => { clearTimeout(errorTimer); });
 </script>
 <template>
   <section class="group-workspace">
