@@ -17,7 +17,10 @@ import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
 import { explicitShellDirectory, assertShellCommand, isReadOnlyShellProbe } from "./shell-policy";
 import sharp from "sharp";
-import { archiveSlice, readPath, textSlice } from "./file-read";
+import { archiveSlice, readPath, textMultiSlice, textSlice } from "./file-read";
+import { mutateFile } from "./file-edit";
+import { runGlob, runGrep } from "./code-search";
+import { runPolaris } from "./polaris";
 import { materializeSkill, skillEntry, skillKind } from "./skills";
 import { credentialValues, vaultSite, vaultTarget, type CredentialBinding } from "./credentials";
 import { verifyVaultUse } from "./vault-use";
@@ -239,7 +242,7 @@ export class Tools {
         : "[MCP] 当前热心市民没有已启用的外部服务；请区分「技能 / MCP」与「对外 MCP」，不要猜服务名或借用其他热心市民的配置。");
       else if (servers.length) parts.push("[MCP] 当前热心市民已配置外部 MCP，但电脑场景不提供 mcp。任务明确需要 MCP 时，先完成当前浏览器步骤，再回主任务的轻量或编码场景；不在壳命令里绕过场景限制。");
     }
-    if (this.yieldBackground && names.has("bash")) parts.push("[后台结果] bash 默认前台同步等待 60s（常规命令直接返回，detach=true 立即转长驻后台）。超时转后台的命令若无其他独立工作，直接结束本拍即可由运行时按事件自动等待并交付（无其他任务抢槽时原地等待、有竞争才让出名额），不要循环 bash_poll；卡死可用 bash_poll(kill=true) 终止。无运行时句柄的外部等待用 task_wait，禁止在 bash 里用 sleep 轮询。");
+    if (this.yieldBackground && names.has("bash")) parts.push(`[后台结果] bash 默认前台同步等待 ${BASH_YIELD_SECS}s（短命令直接返回，detach=true 立即转长驻后台）。超时转后台的命令可先同轮继续其他独立工作；无其他独立工作时直接结束本拍即可由运行时按事件自动等待并交付（无其他任务抢槽时原地等待、有竞争才让出名额），不要循环 bash_poll；卡死可用 bash_poll(kill=true) 终止。无运行时句柄的外部等待用 task_wait，禁止在 bash 里用 sleep 轮询。`);
     if (names.has("workspace_probe")) parts.push("[工作区] workspace_probe 核对执行端平台和绝对路径是否为目录，不占写锁。涉及文件或项目目录的命令使用绝对路径，或在同一条命令中先 cd 到绝对路径且失败即停止；切目录不会延续到下一次调用。");
     if (ctx.kind !== "chat" && !this.session.readOnly && !this.session.agentChild && this.session.scene === "lightweight" && !sceneModels(this.config, "computer").length)
       parts.push("[电脑场景未配置] 设置里没有为 computer 场景选择模型，所以本会话无法进入电脑场景，不能派发浏览器阶段。需要网页/浏览器操作时如实说明“computer 场景未配置模型（需选择支持图片的模型，可与其他场景共用同一个）”，请用户到设置里补上（任务中用 task_ask_user）；这不是浏览器扩展连接问题，不要让用户重连扩展，也不要用 bash 或脚本绕行。");
@@ -277,9 +280,57 @@ export class Tools {
       ...(browser ? structuredClone(CHROME_TOOL_DEFINITIONS) : []),
       schema(
         "read",
-        "Read an absolute file path or archive reference using 1-based offset/limit; images return their pixels. Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
-        { path: string, offset: positive, limit: positive },
+        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels. Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
+        {
+          path: string,
+          offset: positive,
+          limit: positive,
+          ranges: {
+            type: "array",
+            minItems: 1,
+            maxItems: 20,
+            description: "Optional non-contiguous 1-based line slices to read in one call instead of multiple reads or shell sed.",
+            items: {
+              type: "object",
+              properties: { offset: positive, limit: positive },
+              required: ["offset"],
+            },
+          },
+        },
         ["path"],
+      ),
+      schema(
+        "glob",
+        "List files under an absolute directory path, automatically skipping VCS/build/dependency directories (.git, node_modules, target, dist, etc.) and returning absolute file paths. Read-only, zero workspace write lock, safe to run in parallel. Use instead of bash `find`/`rg --files`/`ls -R`.",
+        {
+          path: { type: "string", description: "Absolute directory path to search." },
+          pattern: { type: "string", description: "Optional glob filter relative to path (e.g. \"**/*.ts\", \"server/core/*.ts\", \"*.go\")." },
+          maxResults: { type: "integer", minimum: 1, maximum: 500, description: "Max files returned (default 200, max 500)." },
+        },
+        ["path"],
+      ),
+      schema(
+        "grep",
+        "Search text or regex under an absolute file or directory path, automatically ignoring VCS/build/dependency directories and returning structured absolute-path matches with line numbers (and optional surrounding context). Zero matches return an empty list without error. Read-only, zero workspace write lock, safe to run multiple grep calls in parallel. Prefer over bash `rg`/`grep`/`sed`.",
+        {
+          path: { type: "string", description: "Absolute directory or file path to search." },
+          pattern: { type: "string", description: "Literal text (default) or regex pattern (when regex=true) to search for." },
+          glob: { type: "string", description: "Optional file glob filter (e.g. \"*.ts\", \"server/**/*.ts\")." },
+          regex: { type: "boolean", description: "Treat pattern as regex (default false = literal match)." },
+          ignoreCase: { type: "boolean", description: "Case-insensitive search (default false)." },
+          context: { type: "integer", minimum: 0, maximum: 5, description: "Optional surrounding context lines (0-5, default 0)." },
+          maxResults: { type: "integer", minimum: 1, maximum: 200, description: "Max matches returned (default 60, max 200)." },
+        },
+        ["path", "pattern"],
+      ),
+      schema(
+        "polaris",
+        "Delegate a complete cross-file codebase exploration/location goal at an absolute `root` directory in one call. Internally runs 1–3 rounds of parallel list/grep/outline/read with a lightweight model, then reads and merges the selected exact line ranges directly from disk with absolute paths and line numbers. Prefer one polaris call over serial bash `rg`/`sed`/`cat` scouting when you need to understand or locate code across multiple files. Already-returned source ranges do not need to be re-read.",
+        {
+          root: { type: "string", description: "Absolute directory path of the repository/project root to explore." },
+          task: { type: "string", minLength: 1, description: "Complete retrieval/analysis goal, constraints, and what code or configs need to be located." },
+        },
+        ["root", "task"],
       ),
       schema("workspace_probe", "Read the execution platform and test absolute directory paths. Does not run a shell or take a workspace write lock.", {
         paths: { type: "array", maxItems: 8, items: { type: "string", minLength: 1, maxLength: 4096 } },
@@ -327,7 +378,7 @@ export class Tools {
         ),
         schema(
           "edit",
-          "At an absolute file path apply unique, non-overlapping exact replacements against ORIGINAL text atomically. Never partially apply a failing batch.",
+          "At an absolute file path apply unique, non-overlapping replacements against ORIGINAL text atomically (never partially applies a failing batch). Automatically preserves BOM and CRLF/LF, supports fuzzy fallback for trailing whitespace/typographic punctuation while preserving untouched lines, returns a unified diff with 4 lines of context (do not re-read after editing), and on failure reports the closest existing line excerpt or duplicate line numbers so you can fix oldText once without re-reading the whole file.",
           {
             path: string,
             edits: {
@@ -344,7 +395,7 @@ export class Tools {
         ),
         schema(
           "bash",
-          "Use absolute paths for all filesystem targets, or cd to an absolute directory within the same command and stop on cd failure. Never rely on an implicit working directory. Windows uses PowerShell. Default timeout 120s, max 600s. Runs synchronously for up to 60 seconds so normal scripts/builds/tests return directly; a command still running after 60 seconds moves to the background and returns jobId. **Backgrounded commands are auto-delivered via completion events when you stop issuing new tool calls (waiting in memory while idle, yielding the slot only under task contention); do NOT poll bash_poll in a loop or run shell sleep to wait for external events (use task_wait).** detach=true returns immediately for a long-running service without automatic wait or delivery. Background jobs still honor the total timeout and are killed if the session is cancelled. For exploratory read-only batches (rg/grep/sed/cat), do not use `set -e` (or append `|| true` to rg/grep) so a zero-match exit code 1 does not abort the rest of the batch. If Chrome is not running on the task-bound client, launching its process without a navigation URL is allowed; then check its extension connection with browser_debug(action=\"status\"). All webpage interaction MUST use the browser_* tools through the authorized extension. Web-field fill/type and press Enter via browser_act are permitted; browser_* run only in the computer scene: the lightweight coordinator delegates webpage work to browser_agent. NEVER control native mouse, keyboard, windows or focus, or bypass the extension with shell/scripts, Win32/user32, SendInput/SendKeys, UI Automation, AppleScript, external automation, direct CDP/WebDriver, encoded commands, saved scripts, helper programs, MCP or scene changes. If Chrome is running but the extension cannot proceed, or a native dialog is required, STOP and let the user handle it.",
+          `Run a shell command for builds, tests, git, scripts, and runtime checks (prefer polaris/grep/glob/read for code search and reading, and edit/write for file edits — do not use bash sed/cat/rg loops for routine code exploration or editing). Use absolute paths for all filesystem targets, or cd to an absolute directory within the same command and stop on cd failure. Never rely on an implicit working directory. Windows uses PowerShell. Default timeout 120s, max 600s. Runs synchronously for up to ${BASH_YIELD_SECS} seconds; a command still running after ${BASH_YIELD_SECS} seconds moves to the background and returns jobId so you can continue independent parallel work immediately. **Backgrounded commands are auto-delivered via completion events when you stop issuing new tool calls (waiting in memory while idle, yielding the slot only under task contention); do NOT poll bash_poll in a loop or run shell sleep to wait for external events (use task_wait).** detach=true returns immediately for a long-running service without automatic wait or delivery. Background jobs still honor the total timeout and are killed if the session is cancelled. If Chrome is not running on the task-bound client, launching its process without a navigation URL is allowed; then check its extension connection with browser_debug(action="status"). All webpage interaction MUST use the browser_* tools through the authorized extension. Web-field fill/type and press Enter via browser_act are permitted; browser_* run only in the computer scene: the lightweight coordinator delegates webpage work to browser_agent. NEVER control native mouse, keyboard, windows or focus, or bypass the extension with shell/scripts, Win32/user32, SendInput/SendKeys, UI Automation, AppleScript, external automation, direct CDP/WebDriver, encoded commands, saved scripts, helper programs, MCP or scene changes. If Chrome is running but the extension cannot proceed, or a native dialog is required, STOP and let the user handle it.`,
           {
             command: string,
             timeout: {
@@ -353,13 +404,13 @@ export class Tools {
               maximum: 600,
               description: "seconds (default 120; 1-600)",
             },
-            detach: { type: "boolean", description: "true = long-running service, returns immediately with jobId, no automatic wait or delivery; by default commands run synchronously up to 60s and then auto-deliver via events" },
+            detach: { type: "boolean", description: `true = long-running service, returns immediately with jobId, no automatic wait or delivery; by default commands run synchronously up to ${BASH_YIELD_SECS}s and then auto-deliver via events` },
           },
           ["command"],
         ),
         schema(
           "bash_poll",
-          "Inspect output or explicitly terminate a background bash job. Most commands finish synchronously within 60s and backgrounded non-detach jobs are auto-delivered by completion events when you end the turn, so use bash_poll only to peek at a detach service/running output (short wait, default 10s) or to kill a stuck job (kill=true). Never poll back-to-back.",
+          `Inspect output or explicitly terminate a background bash job. Short commands finish synchronously within ${BASH_YIELD_SECS}s and backgrounded non-detach jobs are auto-delivered by completion events when you end the turn, so use bash_poll only to peek at a detach service/running output (short wait, default 10s) or to kill a stuck job (kill=true). Never poll back-to-back.`,
           {
             job_id: { type: "integer", description: "jobId returned by bash" },
             wait: { type: "integer", description: "seconds to peek (default 10; 1-600); avoid long waits when you can simply end the turn for event-driven delivery" },
@@ -499,7 +550,7 @@ export class Tools {
     if (this.activePhaseRole) {
       const browserRole = this.activePhaseRole === "browser_agent";
       const keep = new Set<string>([
-        ...(browserRole ? [...CHROME_TOOLS] : ["workspace_probe", "mcp", ...(!this.session.readOnly ? ["write", "edit", "bash", "bash_poll"] : [])]),
+        ...(browserRole ? [...CHROME_TOOLS] : ["glob", "grep", "polaris", "workspace_probe", "mcp", ...(!this.session.readOnly ? ["write", "edit", "bash", "bash_poll"] : [])]),
         "read",
         "recall",
         "search_context",
@@ -527,7 +578,7 @@ export class Tools {
     if (this.session.employeeId && !this.session.taskId)
       return defs.filter((def) => EMPLOYEE_TOOLS.has(def.name) || VAULT_TOOLS.has(def.name) || ["read", "compress", "decompress", "recall", "search_context", "context_budget", "acp_status"].includes(def.name));
     if ((this.session.taskId || this.activePhaseRole === "browser_agent") && this.session.scene === "computer") {
-      const strip = ["write", "edit", "mcp"];
+      const strip = ["write", "edit", "mcp", "glob", "grep", "polaris"];
       if (this.session.relayComputer) strip.push("switch_scene");
       return defs.filter((def) => !strip.includes(def.name));
     }
@@ -789,6 +840,55 @@ export class Tools {
     }
     if (call.name === "read")
       return this.read(a);
+    if (call.name === "glob") {
+      const agent = this.agent();
+      return {
+        value: await runGlob({
+          cwd: this.session.cwd,
+          path: a.path,
+          pattern: a.pattern,
+          maxResults: a.maxResults,
+          signal: this.signal,
+          cloud: agent ? undefined : this.cloud,
+          local: agent ? { hub: this.engine.localAgents, agent } : undefined,
+        }),
+      };
+    }
+    if (call.name === "grep") {
+      const agent = this.agent();
+      return {
+        value: await runGrep({
+          cwd: this.session.cwd,
+          path: a.path,
+          pattern: a.pattern,
+          glob: a.glob,
+          regex: a.regex,
+          ignoreCase: a.ignoreCase,
+          context: a.context,
+          maxResults: a.maxResults,
+          signal: this.signal,
+          cloud: agent ? undefined : this.cloud,
+          local: agent ? { hub: this.engine.localAgents, agent } : undefined,
+        }),
+      };
+    }
+    if (call.name === "polaris") {
+      const agent = this.agent();
+      return {
+        value: await runPolaris({
+          engine: this.engine,
+          config: this.config,
+          currentModel: model,
+          cwd: this.session.cwd,
+          root: a.root,
+          task: a.task,
+          signal: this.signal,
+          cloud: agent ? undefined : this.cloud,
+          local: agent ? { hub: this.engine.localAgents, agent } : undefined,
+          usage: usageScope(this.session),
+        }),
+      };
+    }
     if (call.name === "workspace_probe") {
       const { paths = [] } = checkArgs(definition.parameters, a);
       assert(paths.every((path: string) => !path.includes("\0")), "Invalid directory path");
@@ -1365,6 +1465,9 @@ export class Tools {
       local?.data || await fs.readFile(path),
     );
     assert(!content.includes("\0"), "Not a UTF-8 text file");
+    if (Array.isArray(a.ranges) && a.ranges.length > 0) {
+      return { value: { path, ...textMultiSlice(content, a.ranges) } };
+    }
     return { value: { path, ...textSlice(content, a.offset, a.limit) } };
   }
   async close(workspaceIdle?: Promise<void>) {
@@ -1379,93 +1482,7 @@ export class Tools {
   }
 }
 export async function mutate(cwd: string, name: string, a: Obj, fs = filesystem) {
-  const { realpath, stat, mkdir, readFile, writeFile, rename, unlink } = fs;
-  assert(typeof a.path === "string" && a.path, "path required");
-  let path = resolve(cwd, a.path),
-    mode = fs === filesystem ? 0o644 : 0o600;
-  try {
-    path = await realpath(path);
-    const st = await stat(path);
-    assert(st.isFile(), "Regular file required");
-    mode = st.mode;
-  } catch (e: any) {
-    if (e.code !== "ENOENT") throw e;
-  }
-  let value: string;
-  const changes: Obj[] = [];
-  if (name === "write") {
-    assert(typeof a.content === "string", "content required");
-    value = a.content;
-    await mkdir(dirname(path), { recursive: true });
-  } else {
-    const bytes = await readFile(path);
-    assert(bytes.length <= 32 << 20, "Edit file exceeds32MiB");
-    value = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      bytes,
-    );
-    assert(Array.isArray(a.edits) && a.edits.length > 0, "edits required");
-    const ranges = a.edits
-      .map((e: Obj) => {
-        assert(
-          typeof e.oldText === "string" &&
-            e.oldText &&
-            typeof e.newText === "string",
-          "Exact nonempty oldText/newText required",
-        );
-        const start = value.indexOf(e.oldText);
-        const lines = value.split(/\r?\n/),
-          anchor =
-            e.oldText
-              .split(/\r?\n/)
-              .find((line: string) => line.trim())
-              ?.trim() || "",
-          closest = lines.findIndex(
-            (line) =>
-              line.trim() === anchor ||
-              (anchor.length >= 12 && line.includes(anchor.slice(0, 40))),
-          );
-        assert(
-          start >= 0 && value.indexOf(e.oldText, start + 1) < 0,
-          "oldText must match exactly one region; no file changed." +
-            (closest >= 0
-              ? " Closest content:\n" +
-                lines
-                  .slice(Math.max(0, closest - 1), closest + 8)
-                  .map(
-                    (line, index) =>
-                      `${Math.max(0, closest - 1) + index + 1}|${line}`,
-                  )
-                  .join("\n")
-              : ""),
-        );
-        changes.push({
-          line: value.slice(0, start).split("\n").length,
-          oldText: e.oldText,
-          newText: e.newText,
-        });
-        return { start, end: start + e.oldText.length, text: e.newText };
-      })
-      .sort((a: Obj, b: Obj) => a.start - b.start);
-    for (let i = 1; i < ranges.length; i++)
-      assert(
-        ranges[i].start >= ranges[i - 1].end,
-        "Overlapping edits; no file changed",
-      );
-    for (const r of ranges.reverse())
-      value = value.slice(0, r.start) + r.text + value.slice(r.end);
-  }
-  const temp = resolve(dirname(path), ".vega-" + id());
-  try {
-    await writeFile(temp, value, { flag: "wx", mode });
-    await rename(temp, path);
-  } finally {
-    await unlink(temp).catch(() => {});
-  }
-  return {
-    path,
-    bytes: Buffer.byteLength(value),
-    ...(changes.length ? { changes } : {}),
-  };
+  return mutateFile(cwd, name, a, fs);
 }
 export async function shell(
   cwd: string,

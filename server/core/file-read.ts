@@ -67,6 +67,65 @@ export function textSlice(content: string, offset = 1, limit = 2000, maxBytes = 
   };
 }
 
+export type ReadRange = { offset: number; limit?: number };
+
+/** Read multiple non-contiguous line slices of one UTF-8 text file in a single call (eliminates `sed -n` scripts). */
+export function textMultiSlice(content: string, ranges: ReadRange[], maxBytes = 50 * 1024) {
+  assert(Array.isArray(ranges) && ranges.length >= 1 && ranges.length <= 20, "ranges must contain 1–20 slices");
+  const lines = content.split(/\r?\n/);
+  const blocks: string[] = [];
+  const slices: Array<{ offset: number; endLine: number; truncated: boolean }> = [];
+  let bytes = 0;
+  let truncated = false;
+  for (const r of ranges) {
+    assert(r && typeof r === "object", "Invalid range entry");
+    const offset = r.offset;
+    const limit = r.limit ?? 200;
+    assert(
+      Number.isInteger(offset) && offset >= 1 && Number.isInteger(limit) && limit >= 1 && limit <= 20000,
+      "Invalid range offset/limit",
+    );
+    assert(offset <= lines.length, `Offset ${offset} is beyond end of file (${lines.length} lines total)`);
+    const end = Math.min(lines.length, offset - 1 + limit, offset - 1 + 2000);
+    const header = ranges.length > 1 ? `--- lines ${offset}-${end} ---` : "";
+    const chunk: string[] = [];
+    if (header) {
+      const hSize = Buffer.byteLength(header) + 1;
+      if (bytes + hSize > maxBytes && blocks.length > 0) {
+        truncated = true;
+        break;
+      }
+      chunk.push(header);
+      bytes += hSize;
+    }
+    let lastIncluded = offset - 1;
+    let sliceTruncated = false;
+    for (let at = offset - 1; at < end; at++) {
+      const line = `${at + 1}|${lines[at]}`;
+      const size = Buffer.byteLength(line) + 1;
+      if (bytes + size > maxBytes && (chunk.length > (header ? 1 : 0) || blocks.length > 0)) {
+        sliceTruncated = true;
+        truncated = true;
+        break;
+      }
+      chunk.push(line);
+      bytes += size;
+      lastIncluded = at + 1;
+    }
+    if (lastIncluded >= offset) {
+      blocks.push(chunk.join("\n"));
+      slices.push({ offset, endLine: lastIncluded, truncated: sliceTruncated });
+    }
+    if (truncated) break;
+  }
+  return {
+    text: blocks.join("\n\n"),
+    slices,
+    totalLines: lines.length,
+    truncated,
+  };
+}
+
 /** Archive lines longer than this are split across consecutive numbered lines. */
 export const ARCHIVE_WRAP = 2000;
 /**

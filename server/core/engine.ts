@@ -1346,12 +1346,13 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         session.frozenSystem?.includes("只通过 Vega 扩展授权的 chrome_* 工具") ||
         session.frozenSystem?.includes("appuse_screenshot")
       );
-      if (!session.frozenSystem || legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt) {
+      const legacyCodeSearchPrompt = !session.phaseRole && !!session.frozenSystem?.includes("未知位置先用 rg/git grep 定位");
+      if (!session.frozenSystem || legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt || legacyCodeSearchPrompt) {
         const epic = session.frozenSystem ? !!session.boostFrozen : /\/variant\/niu-m$/.test(session.model || "");
         if (epic) stable += "\n\n" + BOOST;
         session.frozenSystem = stable;
         session.boostFrozen = epic;
-        if (legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt) this.providers.reset(key);
+        if (legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt || legacyCodeSearchPrompt) this.providers.reset(key);
         await this.store.saveSession(session);
       }
       stable = session.frozenSystem + (!session.phaseRole && employee && !session.taskId ? "\n" + EMPLOYEE_CONTINUITY_RULES : "");

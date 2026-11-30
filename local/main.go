@@ -12,11 +12,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -438,6 +436,12 @@ type fileReq struct {
 	Content      string     `json:"content"`
 	ExpectedHash string     `json:"expectedHash"`
 	Edits        []fileEdit `json:"edits"`
+	Pattern      string     `json:"pattern"`
+	Glob         string     `json:"glob"`
+	Regex        bool       `json:"regex"`
+	IgnoreCase   bool       `json:"ignoreCase"`
+	Context      int        `json:"context"`
+	MaxResults   int        `json:"maxResults"`
 }
 type fileEdit struct {
 	OldText string `json:"oldText"`
@@ -554,6 +558,10 @@ func fileOperation(req fileReq) map[string]any {
 		return map[string]any{"path": path, "bytes": len(data)}
 	case "edit":
 		return editFile(path, req.Edits)
+	case "glob":
+		return globFiles(path, req.Pattern, req.MaxResults)
+	case "grep":
+		return grepFiles(path, req.Pattern, req.Glob, req.Regex, req.IgnoreCase, req.Context, req.MaxResults)
 	}
 	return failure("Unknown file operation")
 }
@@ -585,64 +593,6 @@ func writeAtomic(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(f.Name(), path)
-}
-func editFile(path string, edits []fileEdit) map[string]any {
-	if len(edits) == 0 {
-		return failure("edits required")
-	}
-	st, err := os.Lstat(path)
-	if err != nil {
-		return failure(err.Error())
-	}
-	if !st.Mode().IsRegular() || st.Size() > 32<<20 {
-		return failure("Regular text file required, max32MiB")
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return failure(err.Error())
-	}
-	if !utf8.Valid(b) || bytes.ContainsRune(b, 0) {
-		return failure("Not a UTF-8 text file")
-	}
-	value := string(b)
-	crlf := strings.Contains(value, "\r\n")
-	type replacement struct {
-		start, end int
-		text       string
-	}
-	ranges := make([]replacement, 0, len(edits))
-	for _, e := range edits {
-		if e.OldText == "" {
-			return failure("Exact nonempty oldText required")
-		}
-		old := e.OldText
-		start := strings.Index(value, old)
-		if start < 0 && crlf {
-			old = strings.ReplaceAll(strings.ReplaceAll(old, "\r\n", "\n"), "\n", "\r\n")
-			start = strings.Index(value, old)
-		}
-		if start < 0 || strings.Index(value[start+1:], old) >= 0 {
-			return failure("oldText must match exactly one region; no file changed")
-		}
-		ranges = append(ranges, replacement{start, start + len(old), e.NewText})
-	}
-	sort.Slice(ranges, func(i, j int) bool { return ranges[i].start < ranges[j].start })
-	for i := 1; i < len(ranges); i++ {
-		if ranges[i].start < ranges[i-1].end {
-			return failure("Overlapping edits; no file changed")
-		}
-	}
-	for i := len(ranges) - 1; i >= 0; i-- {
-		r := ranges[i]
-		value = value[:r.start] + r.text + value[r.end:]
-	}
-	if len(value) > 32<<20 {
-		return failure("Edited file exceeds32MiB")
-	}
-	if err = writeAtomic(path, []byte(value)); err != nil {
-		return failure(err.Error())
-	}
-	return map[string]any{"path": path, "bytes": len(value)}
 }
 func must(err error) {
 	if err != nil {

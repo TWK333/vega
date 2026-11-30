@@ -57,7 +57,7 @@ function resultBody(m: Message): { prefix: string; value: Obj } | undefined {
     return;
   }
 }
-const privateTools = new Set(["bash", "bash_poll", "read", "write", "edit", "mcp", "polaris", "recall", "search_context"]);
+const privateTools = new Set(["bash", "bash_poll", "read", "glob", "grep", "write", "edit", "mcp", "polaris", "recall", "search_context"]);
 // Keep partial/uncertain outcomes even when the full result is archived before projection.
 function receiptFields(value: Obj | undefined) {
   const fields: Obj = {};
