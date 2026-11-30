@@ -44,12 +44,27 @@ import {
   explicitScheduleEvent,
   nextDue,
   planIntake,
+  scheduleIdentity,
   wakeFrom,
   workKey,
   type ExplicitSchedule,
+  type Repeat,
   type WakeEvent,
   type WorkEvent,
 } from "./work-intake";
+import {
+  beijingDateKey,
+  beijingMonthKey,
+  beijingWeekdayOfDate,
+  buildMonthGrid,
+  formatScheduleRequest,
+  parseDateKey,
+  parseMonthKey,
+  parseTimeKey,
+  projectScheduleDay,
+  summarizeScheduleRange,
+  type ScheduleRunLike,
+} from "../../shared/schedule-calendar";
 
 export type Execution = Pick<Session, "localAgent" | "localBrowser" | "clientId" | "clientName" | "browserClientId" | "localPlatform" | "ownerId"> & { browserClientName?: string };
 export type Owner = { token: string; name: string };
@@ -2448,6 +2463,240 @@ export class Employee {
     const event = explicitScheduleEvent(text, now);
     if (!event) return;
     return this.intake(event, now);
+  }
+  /** 日历月视图轻量摘要：仅返回日期范围内的计数与状态标记，不展开各日详情。 */
+  async scheduleSummary(opts: { month?: string; from?: string; to?: string } = {}, now = Date.now()) {
+    const s = await this.state();
+    let from = opts.from || "", to = opts.to || "";
+    if (!from || !to) {
+      const parsed = parseMonthKey(opts.month || beijingMonthKey(now));
+      assert(parsed, "无效的月份格式，应为 YYYY-MM");
+      const grid = buildMonthGrid(parsed.year, parsed.month);
+      from = grid[0].dateKey;
+      to = grid[grid.length - 1].dateKey;
+    } else {
+      assert(parseDateKey(from) && parseDateKey(to), "无效的日期格式，应为 YYYY-MM-DD");
+    }
+    return summarizeScheduleRange(s.tasks, s.runs as ScheduleRunLike[], from, to);
+  }
+  /** 单日定时会话详情：按需只计算并返回所选日期的定时会话与执行记录。 */
+  async scheduleDay(dateKey: string) {
+    assert(parseDateKey(dateKey), "无效的日期格式，应为 YYYY-MM-DD");
+    const s = await this.state();
+    const items = projectScheduleDay(s.tasks, s.runs as ScheduleRunLike[], dateKey);
+    return { date: dateKey, items, total: items.length };
+  }
+  private parseScheduleRepeatInput(raw: any): Repeat | undefined {
+    if (raw === undefined || raw === null || raw === "") return undefined;
+    assert(typeof raw === "object", "无效的重复周期配置");
+    if (raw.kind === "none" || raw.kind === "once") return undefined;
+    if (raw.kind === "daily") {
+      const time = parseTimeKey(String(raw.time || ""));
+      assert(time, "每日重复需要有效时间（HH:mm）");
+      return { kind: "daily", time: time.normalized };
+    }
+    if (raw.kind === "weekly") {
+      const weekday = Number(raw.weekday);
+      const time = parseTimeKey(String(raw.time || ""));
+      assert(Number.isInteger(weekday) && weekday >= 0 && weekday <= 6, "每周重复需要有效的星期（0–6）");
+      assert(time, "每周重复需要有效时间（HH:mm）");
+      return { kind: "weekly", weekday, time: time.normalized };
+    }
+    if (raw.kind === "interval") {
+      const everyMinutes = Number(raw.everyMinutes);
+      assert(Number.isInteger(everyMinutes) && everyMinutes >= 1 && everyMinutes <= 10080, "间隔分钟数需在 1–10080 之间");
+      return { kind: "interval", everyMinutes };
+    }
+    assert(false, "不支持的重复周期类型");
+  }
+  private parseScheduleTimestampInput(a: Obj): number | undefined {
+    if (a.date !== undefined || a.time !== undefined) {
+      const d = parseDateKey(String(a.date || ""));
+      const t = parseTimeKey(String(a.time || ""));
+      assert(d, "请选择有效日期（YYYY-MM-DD）");
+      assert(t, "请选择有效时间（HH:mm）");
+      return beijingTimestamp(d.year, d.month - 1, d.day, t.hour, t.minute);
+    }
+    if (a.dueAt !== undefined && a.dueAt !== null) {
+      const dueAt = Number(a.dueAt);
+      assert(Number.isFinite(dueAt) && dueAt > 0, "无效的触发时间");
+      return Math.round(dueAt);
+    }
+    return undefined;
+  }
+  private resolveScheduleDueAt(repeat: Repeat | undefined, requestedAt: number | undefined, now: number) {
+    if (!repeat) {
+      assert(requestedAt !== undefined, "请指定定时触发的日期与时间");
+      assert(requestedAt > now, "一次性定时会话的执行时间必须晚于当前时间");
+      return requestedAt;
+    }
+    if (requestedAt !== undefined && requestedAt > now) {
+      if (repeat.kind === "weekly") {
+        const dKey = beijingDateKey(requestedAt);
+        if (beijingWeekdayOfDate(dKey) === repeat.weekday) return requestedAt;
+        return nextDue(repeat, requestedAt - 1);
+      }
+      return requestedAt;
+    }
+    return nextDue(repeat, now);
+  }
+  /** 从日程表新建定时会话，直接接入现有任务调度器。 */
+  async createSchedule(a: Obj, owner: { name?: string } = {}, now = Date.now()) {
+    assert(typeof a.text === "string" && a.text.trim() && a.text.length <= 8000, "请输入定时会话内容（1–8000 字）");
+    assert(a.title === undefined || (typeof a.title === "string" && a.title.length <= 80), "标题长度不能超过 80 字");
+    const text = a.text.trim();
+    const title = typeof a.title === "string" && a.title.trim() ? a.title.trim() : undefined;
+    const repeat = this.parseScheduleRepeatInput(a.repeat);
+    const requestedAt = this.parseScheduleTimestampInput(a);
+    const dueAt = this.resolveScheduleDueAt(repeat, requestedAt, now);
+    const request = formatScheduleRequest(repeat, dueAt, text);
+    return this.update((s) => {
+      assert(s.tasks.filter((task) => !ended(task.status)).length < 100, "Active task capacity reached");
+      const bound = this.bindExecution(s);
+      const itemKey = workKey({ kind: "schedule", id: `${scheduleIdentity(text)}-${id("s").slice(-6)}` });
+      const task: Task = {
+        id: id("t"),
+        ...(title ? { title } : {}),
+        text,
+        status: "deferred",
+        createdAt: now,
+        profile: "lightweight",
+        cwd: bound.cwd || s.cwd,
+        owner: { token: s.ownerId || "", name: owner.name || "" },
+        employeeId: this.employeeId,
+        execution: bound.execution,
+        key: itemKey,
+        nextCheckAt: dueAt,
+        plan: [],
+        progress: [],
+        schedule: { dueAt, ...(repeat ? { repeat } : {}), request },
+        wake: {
+          id: `schedule:ui:${now}`,
+          kind: "schedule",
+          at: now,
+          text: [...text].slice(0, 200).join(""),
+          item: itemKey,
+          userInitiated: true,
+        },
+        proactive: false,
+        seenEvents: [],
+        seenEvidence: [],
+        inbox: [],
+        waiting: "",
+      };
+      s.tasks.push(task);
+      return { id: task.id, status: task.status, schedule: task.schedule, dateKey: beijingDateKey(dueAt) };
+    });
+  }
+  /** 编辑、暂停或重新启用一条定时会话。 */
+  async updateSchedule(taskId: string, a: Obj, now = Date.now()) {
+    return this.update((s) => {
+      const t = this.task(s, taskId);
+      assert(!!t.schedule, "该任务不是定时会话");
+      assert(t.status !== "sealed", SEALED_MESSAGE);
+      const hasEdits = "title" in a || "text" in a || "repeat" in a || a.date !== undefined || a.time !== undefined || a.dueAt !== undefined;
+      if (a.enabled === false && !hasEdits) {
+        if (!ended(t.status)) {
+          t.status = "stopped";
+          t.nextCheckAt = 0;
+          delete t.waitingAssist;
+          delete t.waitStreak;
+          this.clearBackgroundWait(t);
+          for (const session of new Set([this.busy.get(t.id)?.session, t.workSession, t.computerSession].filter(Boolean)))
+            this.runtime.cancel(session);
+          if (!this.busy.has(t.id)) t.finishedAt = now;
+        }
+        return { id: t.id, status: t.status, schedule: t.schedule, dateKey: beijingDateKey(t.schedule.dueAt) };
+      }
+      assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行，请先停止后再修改");
+      if ("title" in a) {
+        assert(a.title === undefined || a.title === null || (typeof a.title === "string" && a.title.length <= 80), "标题长度不能超过 80 字");
+        const nextTitle = typeof a.title === "string" ? a.title.trim() : "";
+        if (nextTitle) t.title = nextTitle;
+        else delete t.title;
+      }
+      if ("text" in a) {
+        assert(typeof a.text === "string" && a.text.trim() && a.text.length <= 8000, "请输入定时会话内容（1–8000 字）");
+        t.text = a.text.trim();
+      }
+      const repeat = "repeat" in a ? this.parseScheduleRepeatInput(a.repeat) : t.schedule.repeat;
+      const hasTimeInput = a.date !== undefined || a.time !== undefined || a.dueAt !== undefined;
+      let dueAt = t.schedule.dueAt;
+      if (hasTimeInput) {
+        const requestedAt = this.parseScheduleTimestampInput(a);
+        if (a.enabled === false && !repeat && requestedAt !== undefined) {
+          dueAt = requestedAt;
+        } else {
+          dueAt = this.resolveScheduleDueAt(repeat, requestedAt, now);
+        }
+      } else if (a.enabled === true) {
+        if (dueAt <= now) {
+          if (repeat) dueAt = nextDue(repeat, now);
+          else assert(false, "一次性定时会话已过期，请修改为未来的时间后再启用");
+        }
+      } else if ("repeat" in a && repeat && dueAt <= now) {
+        dueAt = nextDue(repeat, now);
+      }
+      t.schedule = {
+        dueAt,
+        ...(repeat ? { repeat } : {}),
+        request: formatScheduleRequest(repeat, dueAt, t.text),
+      };
+      if (a.enabled === false) {
+        t.status = "stopped";
+        t.nextCheckAt = 0;
+        t.finishedAt = now;
+        delete t.waitingAssist;
+        delete t.waitStreak;
+      } else if (a.enabled === true || !ended(t.status)) {
+        t.status = "deferred";
+        t.nextCheckAt = dueAt;
+        t.finishedAt = 0;
+        t.waiting = "";
+        delete t.waitingAssist;
+        delete t.waitStreak;
+      }
+      return { id: t.id, status: t.status, schedule: t.schedule, dateKey: beijingDateKey(dueAt) };
+    });
+  }
+  /** 立即触发一条定时会话。 */
+  async runScheduleNow(taskId: string, now = Date.now()) {
+    return this.update((s) => {
+      const t = this.task(s, taskId);
+      assert(!!t.schedule, "该任务不是定时会话");
+      assert(t.status !== "sealed", SEALED_MESSAGE);
+      assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行中");
+      t.status = "queued";
+      t.nextCheckAt = 0;
+      t.finishedAt = 0;
+      t.waiting = "";
+      delete t.waitingAssist;
+      delete t.waitStreak;
+      t.wake = {
+        id: `schedule:manual:${now}`,
+        kind: "schedule",
+        at: now,
+        text: [...String(t.schedule.request || t.text || "")].slice(0, 200).join(""),
+        item: String(t.key || t.id),
+        userInitiated: true,
+      };
+      return { id: t.id, status: t.status, dateKey: beijingDateKey(now) };
+    });
+  }
+  /** 删除一条非运行中的定时会话（支持直接删除未触发的定时会话）。 */
+  async deleteSchedule(taskId: string) {
+    return this.update(async (s) => {
+      const t = this.task(s, taskId);
+      assert(!!t.schedule, "该任务不是定时会话");
+      assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行，请先停止后再删除");
+      this.clearBackgroundWait(t);
+      s.tasks = s.tasks.filter((v) => v.id !== t.id);
+      s.runs = s.runs.filter((r) => r.taskId !== t.id);
+      await removeTaskPreviews(this.store, this.employeeId, t.id);
+      await this.store.files.remove(this.store.files.task(this.employeeId, t.id));
+      this.store.afterCommit(() => this.runtime.taskFinished?.(t.id));
+      return { ok: true, id: t.id };
+    });
   }
   /** 外部事件（点名、CI、评论、到点）接入已有任务。不新建执行器，也不轮询找活。 */
   async intake(event: WorkEvent, now = event.at || Date.now()) {

@@ -15,6 +15,7 @@ import { mergeMessages } from "./chat-history.js";
 import { markSeen, seenSeq } from "./seen.js";
 import EmployeeHeader from "./EmployeeHeader.vue";
 import EmployeeTasks from "./EmployeeTasks.vue";
+import EmployeeSchedule from "./EmployeeSchedule.vue";
 import EmployeeMemories from "./EmployeeMemories.vue";
 import EmployeeSettings from "./EmployeeSettings.vue";
 import GroupChat from "./GroupChat.vue";
@@ -338,14 +339,17 @@ const employeeStatus = computed(() =>
     : waitingTasks.value.length ? "等待中"
     : "随时待命",
 );
-const employeeTabs = computed(() => [['chat', '对话'], ['tasks', '任务'], ...(employee.value.canManage ? [['browser', '浏览器']] : []), ['memories', '记忆'], ['capabilities', '技能 / MCP'], ...(employee.value.canManage ? [['settings', '设置']] : [])]);
+const employeeTabs = computed(() => [['chat', '对话'], ['tasks', '任务'], ['schedule', '日程表'], ...(employee.value.canManage ? [['browser', '浏览器']] : []), ['memories', '记忆'], ['capabilities', '技能 / MCP'], ...(employee.value.canManage ? [['settings', '设置']] : [])]);
 const employeeTone = computed(() =>
   attentionTasks.value.length ? "warn"
     : runningTasks.value.length ? "info"
     : waitingTasks.value.length ? "idle"
     : "ok",
 );
-const employeeCounts = computed(() => ({ tasks: attentionTasks.value.length || activeTasks.value.length, attention: attentionTasks.value.length, memories: employee.value.memories?.length || 0 }));
+const scheduledTaskCount = computed(() =>
+  (employee.value.tasks || []).filter((t) => !!t.schedule && !ended(t.status)).length,
+);
+const employeeCounts = computed(() => ({ tasks: attentionTasks.value.length || activeTasks.value.length, attention: attentionTasks.value.length, schedule: scheduledTaskCount.value, memories: employee.value.memories?.length || 0 }));
 const workPanelVisible = computed(() => wide.value ? !workPanelHidden.value : workRailOpen.value);
 function toggleWorkPanel() {
   if (wide.value) workPanelHidden.value = !workPanelHidden.value;
@@ -1710,6 +1714,19 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
             @quote-task="quoteTaskInChat"
             @open-browser="openAssistBrowser"
             @open-settings="openAssistSettings"
+          />
+          <EmployeeSchedule
+            v-if="employeeTab === 'schedule' && selectedEmployee"
+            :key="selectedEmployee"
+            :api="api"
+            :employee-id="selectedEmployee"
+            :can-manage="!!employee.canManage && canExecute"
+            :revision="employeeSessionVersion"
+            @open-task="openEmployeeTask"
+            @inspect="openEmployee($event)"
+            @changed="refreshEmployee()"
+            @error="employeeError = $event"
+            @notice="toast"
           />
           <div v-if="employeeTab === 'memories'" class="page-scroll"><EmployeeMemories :key="selectedEmployee" :memories="employee.memories || []" :can-manage="employee.canManage" :save="saveMemory" :forget="forgetMemory" :resolve="resolveMemory" :pin="pinMemory" :search="memorySearch" /></div>
           <EmployeeCapabilities v-if="employeeTab === 'capabilities'" :key="user.id + ':' + selectedEmployee" :api="api" :employee-id="selectedEmployee" @error="employeeError = $event" @notice="toast" />

@@ -301,6 +301,32 @@ export default defineEventHandler(async (event) => {
       if (method !== "GET") check(user.role !== "viewer", 403, "只读账号不能执行操作");
       if (["capabilities", "skills", "mcp"].includes(path[2]))
         return await employeeCapabilities(employee, user, method, path.slice(2), a);
+      if (path[2] === "schedules") {
+        setHeader(event, "Cache-Control", "no-store");
+        const query = getRequestURL(event).searchParams;
+        if (path[3] === "summary" && path.length === 4 && method === "GET") {
+          return await employee.scheduleSummary({
+            month: query.get("month") || undefined,
+            from: query.get("from") || undefined,
+            to: query.get("to") || undefined,
+          });
+        }
+        if (path[3] === "day" && path.length === 4 && method === "GET") {
+          const date = query.get("date") || "";
+          check(!!date, 400, "缺少 date 参数（YYYY-MM-DD）");
+          return await employee.scheduleDay(date);
+        }
+        check(await employee.manageable(user), 403, "只有热心市民的管理者可以管理定时会话");
+        if (path.length === 3 && method === "POST")
+          return await employee.createSchedule(a, { name: user.username });
+        if (path.length === 4 && method === "PATCH")
+          return await employee.updateSchedule(path[3], a);
+        if (path.length === 4 && method === "DELETE")
+          return await employee.deleteSchedule(path[3]);
+        if (path.length === 5 && path[4] === "run" && method === "POST")
+          return await employee.runScheduleNow(path[3]);
+        check(false, 404, "Schedule route not found");
+      }
       if (path[2] === "avatar") {
         if (method === "GET") {
           check(/^blob-[a-f\d]{32}$/.test(state.avatar || ""), 404, "Avatar not found");
