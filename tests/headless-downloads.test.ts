@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { prepareHeadlessDownloads } from "../shared/headless-downloads.mjs";
 import { privateDownloadReceipt } from "../server/core/private-downloads";
 import { exportCopyScript, HeadlessBrowser } from "../server/core/headless";
+import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { sleep } from "../server/core/util";
 
@@ -35,6 +36,23 @@ test("automatic downloads preserve existing preferences, fail closed on corrupti
   record.downloads[0].path = prefs;
   assert.equal((await check(record, "13")).saved, false);
   assert.match((await check({ downloads: [] })).notice, /未检测到/);
+});
+
+test("browser_debug downloads drops empty downloadId placeholder before reaching the extension bridge", async () => {
+  const seen: any[] = [];
+  const bridge = {
+    request: async (op: string, args: any) => {
+      seen.push({ op, args });
+      return { downloads: [] };
+    },
+  } as any;
+  const chrome = new Chrome({} as any, bridge, "");
+  await chrome.execute("s1", "/tmp", { operation: "browser_debug", kind: "downloads", downloadId: "", since: 0 });
+  await chrome.execute("s1", "/tmp", { operation: "browser_debug", kind: "downloads", downloadId: "42" });
+  assert.deepEqual(seen, [
+    { op: "downloads", args: { since: 0 } },
+    { op: "downloads", args: { downloadId: "42" } },
+  ]);
 });
 
 test("picker compatibility is off by default and scoped to exact trusted origins including port", () => {

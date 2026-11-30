@@ -202,8 +202,11 @@ export class Chrome {
   workspaceFile = workspaceFile;
   downloadReceipt?: (result: Obj, id: unknown) => Promise<Obj>;
   private async downloads(args: Obj, signal: AbortSignal) {
-    const result = await this.bridge.request("downloads", args, signal);
-    return this.downloadReceipt ? this.downloadReceipt(result, args.downloadId) : result;
+    const query: Obj = { ...args };
+    if (query.downloadId === "" || query.downloadId == null) delete query.downloadId;
+    if (query.since == null) delete query.since;
+    const result = await this.bridge.request("downloads", query, signal);
+    return this.downloadReceipt ? this.downloadReceipt(result, query.downloadId) : result;
   }
   constructor(
     public store: Store,

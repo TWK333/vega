@@ -135,7 +135,8 @@ test("schema errors catch invalid browser arguments before any browser work", ()
 });
 
 test("narrow fallback: only null or an empty value its own bound rejects counts as omitted; legal '' and 0 are kept", () => {
-  assert.deepEqual(map("browser_debug", { kind: "downloads", downloadId: "", since: 0 }).args, { operation: "browser_debug", kind: "downloads", downloadId: "", since: 0 });
+  assert.deepEqual(map("browser_debug", { kind: "downloads", downloadId: "", since: 0 }).args, { operation: "browser_debug", kind: "downloads", since: 0 });
+  assert.deepEqual(map("browser_debug", { kind: "console", query: "" }).args, { operation: "browser_debug", kind: "console", query: "" });
   assert.deepEqual(map("browser_view", { tab: "C1", query: null, maxItems: 0 }).args, { operation: "browser_view", tab: "C1" });
   assert.deepEqual(map("memory_propose", { claim: "c", evidence: "" }, chat).args.evidence, "");
   const act = map("browser_act", { tab: "C1", steps: [{ op: "scroll", x: 0, y: 0, dy: 0 }] }).args;
