@@ -5,6 +5,7 @@ import EmployeeAvatar from "./EmployeeAvatar.vue";
 import MoodWeather from "./MoodWeather.vue";
 import { formatBeijing } from "../../shared/time";
 import {
+  THOUGHT_ACTIONS,
   THOUGHT_KIND_IDS,
   THOUGHT_KINDS,
   formatThoughtAgo,
@@ -21,7 +22,7 @@ const props = defineProps({
   working: Boolean,
   revision: Number,
 });
-const emit = defineEmits(["chat", "open-task", "error", "notice"]);
+const emit = defineEmits(["chat", "action", "open-task", "error", "notice"]);
 
 const state = ref({
   thoughts: [],
@@ -98,6 +99,24 @@ const statusLine = computed(() => {
 
 function kindMeta(kind) {
   return THOUGHT_KINDS[kind] || THOUGHT_KINDS.daydream;
+}
+
+function actionMeta(item) {
+  const target = item?.actionTarget;
+  if (!target || target === "chat") return null;
+  const meta = THOUGHT_ACTIONS[target];
+  if (!meta) return null;
+  return {
+    target,
+    icon: meta.icon,
+    label: item.actionLabel || meta.label,
+  };
+}
+
+function chatButtonLabel(item) {
+  if (item?.actionTarget === "chat" && item.actionLabel) return item.actionLabel;
+  if (kindMeta(item?.kind).useful && item?.promptHint) return "按这个聊聊";
+  return "顺着聊两句";
 }
 
 function previewText(text, maxChars = 28) {
@@ -316,11 +335,25 @@ onBeforeUnmount(() => {
               </div>
               <p class="bubble-text">{{ activeThought.text }}</p>
               <div class="bubble-actions">
+                <button
+                  v-if="actionMeta(activeThought)"
+                  type="button"
+                  class="bubble-action-btn"
+                  @click="emit('action', activeThought)"
+                >
+                  <Icon :name="actionMeta(activeThought).icon" :size="14" />
+                  <span>{{ actionMeta(activeThought).label }}</span>
+                </button>
                 <button v-if="!readonly" type="button" class="bubble-chat-btn" @click="emit('chat', activeThought)">
                   <Icon name="chat" :size="14" />
-                  <span>顺着聊两句</span>
+                  <span>{{ chatButtonLabel(activeThought) }}</span>
                 </button>
-                <button v-if="activeThought.taskId" type="button" class="ghost sm" @click="emit('open-task', activeThought.taskId)">
+                <button
+                  v-if="activeThought.taskId && actionMeta(activeThought)?.target !== 'tasks'"
+                  type="button"
+                  class="ghost sm"
+                  @click="emit('open-task', activeThought.taskId)"
+                >
                   <Icon name="tasks" :size="14" />
                   <span>查看相关任务</span>
                 </button>
@@ -411,8 +444,9 @@ onBeforeUnmount(() => {
             </div>
             <p class="card-text">{{ item.text }}</p>
             <div class="card-foot" @click.stop>
+              <button v-if="actionMeta(item)" type="button" class="link sm" @click="emit('action', item)">{{ actionMeta(item).label }}</button>
               <button v-if="!readonly" type="button" class="link sm" @click="emit('chat', item)">顺着聊</button>
-              <button v-if="item.taskId" type="button" class="link sm" @click="emit('open-task', item.taskId)">看任务</button>
+              <button v-if="item.taskId && actionMeta(item)?.target !== 'tasks'" type="button" class="link sm" @click="emit('open-task', item.taskId)">看任务</button>
               <button
                 v-if="canManage && !readonly"
                 type="button"
@@ -775,6 +809,23 @@ onBeforeUnmount(() => {
   gap: 8px;
   flex-wrap: wrap;
   padding-top: 2px;
+}
+.bubble-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 13px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+}
+.bubble-action-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 .bubble-chat-btn {
   display: inline-flex;

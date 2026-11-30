@@ -7,9 +7,9 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
-import { EmployeeThoughts, THOUGHTS_KIND, pickThoughtDirection } from "../server/core/thoughts";
+import { EmployeeThoughts, THOUGHTS_KIND, VEGA_SYSTEM_CAPABILITIES, pickThoughtDirection } from "../server/core/thoughts";
 import { EMPLOYEE_TABS, formatRoute, parseRoute } from "../web/src/router.js";
-import { THOUGHT_KIND_IDS, formatThoughtAgo, formatThoughtDuration } from "../shared/thoughts";
+import { THOUGHT_ACTION_TARGETS, THOUGHT_KIND_IDS, formatThoughtAgo, formatThoughtDuration } from "../shared/thoughts";
 
 async function createFixture() {
   const store = await Store.open(":memory:");
@@ -160,7 +160,11 @@ test("thoughts: manual poke, cooldown, taskId validation, plain-text fallback, t
 
     let clock = Date.parse("2026-11-30T11:00:00+08:00");
     let mode: "tool_valid" | "tool_bad_task" | "plain_text" = "tool_valid";
-    (engine.providers as any).chat = async () => {
+    let capturedSystem = "";
+    let capturedUser = "";
+    (engine.providers as any).chat = async (_model: any, system: string, messages: any[]) => {
+      capturedSystem = system;
+      capturedUser = String(messages[0]?.text || "");
       if (mode === "tool_valid") {
         return {
           role: "assistant",
@@ -171,6 +175,8 @@ test("thoughts: manual poke, cooldown, taskId validation, plain-text fallback, t
               kind: "upcoming",
               text: "下午三点还要做发版检查，要不要提前十分钟先瞄一眼清单？",
               promptHint: "发版检查清单我们可以现在先过一遍",
+              actionTarget: "schedule",
+              actionLabel: "去日程表核对",
               taskId: createdTask.id,
             },
           }],
@@ -184,7 +190,9 @@ test("thoughts: manual poke, cooldown, taskId validation, plain-text fallback, t
             name: "emit_thought",
             arguments: {
               kind: "suggestion",
-              text: "喝口温水活动下肩膀吧，盯屏幕好久啦。",
+              text: "可以把常用部署凭据放进密码本并授权给我，下次就不用手动贴了。",
+              actionTarget: "not-a-real-page",
+              actionLabel: "假入口",
               taskId: "non-existent-task-id",
             },
           }],
@@ -205,11 +213,15 @@ test("thoughts: manual poke, cooldown, taskId validation, plain-text fallback, t
     });
     await thoughts.start();
 
-    // 1) Valid taskId preserved on manual poke
+    // 1) Valid taskId & actionTarget preserved on manual poke; system prompt includes Vega capabilities & self snapshot
     const r1 = await thoughts.poke(e1.id, { userId: "u1", hint: "upcoming" });
     assert.equal(r1.thought.kind, "upcoming");
     assert.equal(r1.thought.taskId, createdTask.id);
+    assert.equal(r1.thought.actionTarget, "schedule");
+    assert.equal(r1.thought.actionLabel, "去日程表核对");
     assert.equal(r1.thought.source, "manual");
+    assert(capturedSystem.includes("日程表(schedule)") && capturedSystem.includes("密码本(vault)") && capturedSystem.includes("触发器(triggers)"));
+    assert(capturedUser.includes("自身现状") && capturedUser.includes("定时日程"));
     assert(r1.thought.weather, "mood weather snapshot attached without exposing soul internals");
     assert.equal("personality" in (r1.thought as any), false);
     assert.equal("affinity" in (r1.view as any), false);
@@ -217,11 +229,13 @@ test("thoughts: manual poke, cooldown, taskId validation, plain-text fallback, t
     // 2) Cooldown blocks immediate rapid poke
     await assert.rejects(() => thoughts.poke(e1.id, { userId: "u1" }), /秒后再戳我吧/);
 
-    // 3) Invalid taskId is stripped
+    // 3) Invalid taskId & invalid actionTarget are stripped
     clock += 11_000;
     mode = "tool_bad_task";
     const r2 = await thoughts.poke(e1.id, { userId: "u1", hint: "suggestion" });
     assert.equal(r2.thought.taskId, undefined);
+    assert.equal(r2.thought.actionTarget, undefined);
+    assert.equal(r2.thought.actionLabel, undefined);
     assert.equal(r2.thought.kind, "suggestion");
 
     // 4) Plain-text fallback when model skips tool call
@@ -301,8 +315,10 @@ test("thoughts: direction picker mixes useful and playful kinds and UI/router/AP
 
   assert(header.includes('thoughts: "thought"'));
   assert(icon.includes("thought:"));
-  assert(app.includes("['thoughts', '思绪']") && app.includes("<EmployeeThoughts") && app.includes("employee_thoughts"));
+  assert(app.includes("['thoughts', '思绪']") && app.includes("<EmployeeThoughts") && app.includes("employee_thoughts") && app.includes("openThoughtAction"));
   assert(app.includes('params.push("passive=1")'), "background SSE refreshes mark passive=1 so idle bots can sleep");
-  assert(thoughtsVue.includes("dream-bubble") && thoughtsVue.includes("dream-trail") && thoughtsVue.includes("floating-orbit"));
+  assert(thoughtsVue.includes("dream-bubble") && thoughtsVue.includes("dream-trail") && thoughtsVue.includes("floating-orbit") && thoughtsVue.includes("bubble-action-btn"));
   assert(apiRoute.includes('path[2] === "thoughts"') && apiRoute.includes('path[3] === "generate"'));
+  assert(THOUGHT_ACTION_TARGETS.includes("schedule") && THOUGHT_ACTION_TARGETS.includes("capabilities") && THOUGHT_ACTION_TARGETS.includes("vault") && THOUGHT_ACTION_TARGETS.includes("triggers"));
+  assert(VEGA_SYSTEM_CAPABILITIES.includes("技能与MCP") && VEGA_SYSTEM_CAPABILITIES.includes("群聊(group)"));
 });

@@ -1298,6 +1298,49 @@ function chatFromThought(thought) {
   composer.focusTick = (composer.focusTick || 0) + 1;
   employeeTab.value = "chat";
 }
+function openThoughtAction(thought) {
+  const target = thought?.actionTarget;
+  if (!target || target === "chat") return chatFromThought(thought);
+  if (target === "tasks") {
+    if (thought.taskId) return void openEmployeeTask(thought.taskId);
+    return showTasks();
+  }
+  if (["schedule", "memories", "capabilities"].includes(target)) {
+    employeeTab.value = target;
+    return;
+  }
+  if (target === "browser" || target === "settings") {
+    if (!employee.value.canManage) {
+      toast("只有热心市民的管理者可以打开该页面");
+      return;
+    }
+    employeeTab.value = target;
+    return;
+  }
+  if (["principles", "vault", "external-mcp"].includes(target)) {
+    openAssistSettings(target);
+    return;
+  }
+  if (target === "triggers") {
+    if (!canExecute.value) {
+      toast("只读账号不能配置触发器");
+      return;
+    }
+    openAssistSettings("triggers");
+    return;
+  }
+  if (target === "experiences") {
+    view.value = "experiences";
+    return;
+  }
+  if (target === "group") {
+    if (!canExecute.value) {
+      toast("只读账号不能创建群聊");
+      return;
+    }
+    openGroup("");
+  }
+}
 function quoteTaskInChat({ task, intent }) {
   const id = selectedEmployee.value;
   if (!id || !task?.id) return;
@@ -1759,6 +1802,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
             :working="activeTasks.some((task) => task.status === 'running')"
             :revision="thoughtsRevision"
             @chat="chatFromThought"
+            @action="openThoughtAction"
             @open-task="openEmployeeTask"
             @error="employeeError = $event"
             @notice="toast"
