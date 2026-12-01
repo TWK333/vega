@@ -42,7 +42,7 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
     <div class="sidebar-brand">
       <button type="button" class="icon rail-only" data-nav-trigger aria-label="展开导航" title="展开导航" @click="emit('expand')"><Icon name="menu" /></button>
       <span class="brand-mark" aria-hidden="true">V</span>
-      <strong class="nav-label">Vega织女星计划</strong>
+      <strong class="nav-label">Vega · 织女星计划</strong>
       <button type="button" class="icon close-navigation" aria-label="关闭导航" @click="emit('close')"><Icon name="close" /></button>
     </div>
 

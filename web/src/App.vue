@@ -1650,7 +1650,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
   <div v-if="authChecking" class="auth-splash" aria-busy="true"></div>
   <main v-else-if="!authenticated" class="login">
     <aside class="login-aside" aria-hidden="true">
-      <div class="login-brand"><span class="brand-mark">V</span>Vega织女星计划</div>
+      <div class="login-brand"><span class="brand-mark">V</span>Vega · 织女星计划</div>
       <div class="login-pitch">
         <h1>把目标交给热心市民，<br />你只处理需要决定的事。</h1>
         <ul>
@@ -1659,13 +1659,13 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
           <li><Icon name="globe" />独立的浏览器与记忆，随时可以接手查看。</li>
         </ul>
       </div>
-      <p class="login-foot">Vega织女星计划</p>
+      <p class="login-foot">Vega · 织女星计划</p>
     </aside>
     <div class="login-main">
       <form class="login-card" @submit.prevent="login">
         <header>
           <span class="brand-mark">V</span>
-          <h2>{{ setupRequired ? "创建管理员账号" : "登录 Vega织女星计划" }}</h2>
+          <h2>{{ setupRequired ? "创建管理员账号" : "登录 Vega · 织女星计划" }}</h2>
           <p>{{ setupRequired ? "首次使用：用初始化令牌创建第一个管理员。" : "登录你的工作台" }}</p>
         </header>
         <label v-if="setupRequired" for="setup-token">初始化令牌<input id="setup-token" v-model="setupToken" type="password" required minlength="16" autocomplete="off" placeholder="服务端日志或 VEGA_TOKEN 中的初始化令牌" /><span class="hint">令牌只用于创建首个管理员，创建后不能替代账号登录。</span></label>
