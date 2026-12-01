@@ -44,7 +44,7 @@ watch(() => props.messages.at(-1)?.seq || 0, (seq) => {
 }, { immediate: true });
 </script>
 <template>
-  <section v-for="(turn, index) in turns" :key="turn.key" class="conversation-turn">
+  <section v-for="(turn, index) in turns" :key="turn.key" class="conversation-turn" :data-start-seq="turn.user?.seq || turn.body[0]?.seq || 0">
     <p v-if="newAt > 0 && index === newAt" :class="markGone ? 'chat-new gone' : 'chat-new'" role="separator" aria-label="新消息"><span>新</span></p>
     <article v-if="turn.user" class="message user">
       <UserMessage v-if="turn.user.text" :text="turn.user.displayText || turn.user.text" />

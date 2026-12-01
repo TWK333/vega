@@ -9,6 +9,7 @@ import { filesArchiveBase } from "../web/src/markdown.js";
 import {
   HORIZONTAL_THRESHOLD,
   buildStageList,
+  expandPhaseRuns,
   filterStages,
   hitTestStageNode,
   layoutStageFlow,
@@ -380,4 +381,84 @@ test("stage flow filtering, history folding, compact density, list view, and sta
   assert(!treeSource.includes("animScrollTarget"), "no animated scroll easing loop");
   assert(treeSource.includes("buildStageList") && treeSource.includes("filterStages"));
   assert(treeSource.includes("collapseHistory") && treeSource.includes("newestFirst"));
+  assert(treeSource.includes("expandPhaseRuns") && treeSource.includes("onlyResumed"));
+});
+
+test("resumed stages preserve chronological dispatch interleaving, resume lineage, and peer-session selection", () => {
+  const rawStages = [
+    { id: "root", title: "主控任务", kind: "main", status: "idle", current: false, updated: 1000 },
+    {
+      id: "code-A",
+      title: "编码 #30",
+      kind: "code_agent",
+      phaseSeq: 30,
+      status: "running",
+      current: true,
+      updated: 2000,
+      phaseRuns: [
+        { seq: 10, callId: "c1", taskSummary: "实现后端接口", startedAt: 2000, resumed: false, startMsgSeq: 1 },
+        { seq: 22, callId: "c2", taskSummary: "修复单测并补充边界", startedAt: 4000, resumed: true, startMsgSeq: 19 },
+        { seq: 30, callId: "c3", taskSummary: "通过最终构建核验", startedAt: 6000, resumed: true, startMsgSeq: 35 },
+      ],
+    },
+    {
+      id: "browser-B",
+      title: "浏览器 #15",
+      kind: "browser_agent",
+      phaseSeq: 15,
+      taskSummary: "页面回归抓包",
+      status: "idle",
+      current: false,
+      updated: 3000,
+      phaseRuns: [
+        { seq: 15, callId: "b1", taskSummary: "页面回归抓包", startedAt: 3000, resumed: false, startMsgSeq: 1 },
+      ],
+    },
+  ];
+
+  // Expand without explicit selectedRunId -> latest run (#30) is active & running, earlier runs are completed peers
+  const expanded = expandPhaseRuns(rawStages);
+  const vert = layoutStageFlow(expanded, { width: 320, height: 600, direction: "vertical", collapseHistory: false });
+  const childNodes = vert.nodes.filter((n: any) => n.kind !== "main");
+  assert.deepEqual(childNodes.map((n: any) => n.seq), [10, 15, 22, 30], "interleaved dispatch order #10 -> #15 -> #22 -> #30 is preserved");
+  assert.deepEqual(childNodes.map((n: any) => n.sessionId), ["code-A", "browser-B", "code-A", "code-A"]);
+
+  const run1 = childNodes[0] as any;
+  const run2 = childNodes[2] as any;
+  const run3 = childNodes[3] as any;
+  assert.equal(run1.resumed, false);
+  assert.equal(run1.runIndex, 1);
+  assert.equal(run1.runCount, 3);
+  assert.equal(run1.running, false, "completed earlier run must not show running");
+  assert.equal(run1.current, false);
+  assert.equal(run1.sameSession, true);
+  assert.equal(run1.summary, "实现后端接口");
+
+  assert.equal(run2.resumed, true);
+  assert.equal(run2.resumedFromSeq, 10);
+  assert.equal(run2.runIndex, 2);
+  assert.equal(run2.startMsgSeq, 19);
+  assert.equal(run2.summary, "修复单测并补充边界");
+
+  assert.equal(run3.resumed, true);
+  assert.equal(run3.resumedFromSeq, 22);
+  assert.equal(run3.runIndex, 3);
+  assert.equal(run3.current, true);
+  assert.equal(run3.running, true);
+  assert.deepEqual(run3.runSeqs, [10, 22, 30]);
+
+  // Explicit selectedRunId lets the user focus an earlier run (#22) of the same session
+  const focusedRun2 = expandPhaseRuns(rawStages, { selectedRunId: "code-A::run:1" });
+  const activeRun = focusedRun2.find((s: any) => s.current) as any;
+  assert.equal(activeRun.id, "code-A::run:1");
+  assert.equal(activeRun.phaseSeq, 22);
+  assert.equal(activeRun.startMsgSeq, 19);
+
+  // onlyResumed keeps the entire resume lineage (#10, #22, #30) and hides non-resumed stages (#15)
+  const resumedOnly = filterStages(expanded, { onlyResumed: true });
+  assert.deepEqual(resumedOnly.filter((s: any) => s.kind !== "main").map((s: any) => s.phaseSeq), [10, 22, 30]);
+
+  // Searching #10 matches run 1 cleanly without losing its original summary
+  const searchFirst = filterStages(expanded, { query: "#10" });
+  assert.deepEqual(searchFirst.filter((s: any) => s.kind !== "main").map((s: any) => s.phaseSeq), [10]);
 });

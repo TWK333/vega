@@ -30,12 +30,67 @@ const session = ref(null),
   loadingOlder = ref(false),
   error = ref("");
 const transcript = ref(null);
+const selectedRunId = ref("");
 let version = 0, refreshVersion = 0, activeSession = "", ready = false;
+let pendingJumpSession = "", pendingJumpSeq = 0;
 const OLDER_THRESHOLD = 600;
 const nearBottom = () => !transcript.value || transcript.value.scrollHeight - transcript.value.scrollTop - transcript.value.clientHeight < 80;
+async function jumpToMessageSeq(targetSeq, reqVersion = version) {
+  if (!Number.isFinite(targetSeq) || targetSeq <= 0) return;
+  let pages = 0;
+  while (
+    reqVersion === version
+    && hasMore.value
+    && pages < 20
+    && (messages.value[0]?.seq ?? Infinity) > targetSeq
+  ) {
+    const first = messages.value[0]?.seq;
+    await loadOlder();
+    pages++;
+    if (messages.value[0]?.seq === first) break;
+  }
+  await nextTick();
+  if (reqVersion !== version || !transcript.value) return;
+  const el = transcript.value;
+  if (typeof el.querySelectorAll !== "function") return;
+  const nodes = Array.from(el.querySelectorAll("[data-start-seq], [data-msg-seq]"));
+  if (!nodes.length) return;
+  let target = null;
+  for (const node of nodes) {
+    const seq = Number(node.getAttribute("data-start-seq") || node.getAttribute("data-msg-seq") || 0);
+    if (seq >= targetSeq) {
+      target = node;
+      break;
+    }
+    if (seq > 0) target = node;
+  }
+  if (target && typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({ block: "start", behavior: "auto" });
+  }
+}
+function onOpenStage(sessionId, meta) {
+  const targetSession = sessionId || meta?.sessionId;
+  if (!targetSession) return;
+  selectedRunId.value = meta?.runId || "";
+  const seq = Number.isFinite(meta?.startMsgSeq) && meta.startMsgSeq > 0 ? meta.startMsgSeq : 0;
+  if (targetSession === props.sessionId) {
+    pendingJumpSession = "";
+    pendingJumpSeq = 0;
+    if (seq > 0) void jumpToMessageSeq(seq, version);
+    return;
+  }
+  pendingJumpSession = targetSession;
+  pendingJumpSeq = seq;
+  emit("open", targetSession);
+}
 async function refresh() {
   if (activeSession !== props.sessionId) {
     activeSession = props.sessionId;
+    if (pendingJumpSession !== props.sessionId) {
+      selectedRunId.value = "";
+      pendingJumpSession = "";
+      pendingJumpSeq = 0;
+    }
     version++;
     ready = false;
     loadingOlder.value = false;
@@ -73,8 +128,15 @@ async function refresh() {
     running.value = !!result.running;
     await nextTick();
     if (current !== version || request !== refreshVersion) return;
-    if (follow && transcript.value) transcript.value.scrollTop = transcript.value.scrollHeight;
-    if (initial) await fillViewport(current);
+    if (initial && pendingJumpSession === props.sessionId && pendingJumpSeq > 0) {
+      const targetSeq = pendingJumpSeq;
+      pendingJumpSession = "";
+      pendingJumpSeq = 0;
+      await jumpToMessageSeq(targetSeq, current);
+    } else {
+      if (follow && transcript.value) transcript.value.scrollTop = transcript.value.scrollHeight;
+      if (initial) await fillViewport(current);
+    }
     if (current === version) ready = true;
   } catch (e) {
     if (current === version && request === refreshVersion) {
@@ -217,6 +279,15 @@ const stages = computed(() => {
       || (agent.phaseCallId ? callTaskById.get(agent.phaseCallId) : "")
       || (agent.phaseRole && Number.isFinite(agent.phaseSeq) ? callTaskBySeq.get(`${role}:${agent.phaseSeq}`) : "")
       || "";
+    const phaseRuns = Array.isArray(agent.phaseRuns) && agent.phaseRuns.length
+      ? agent.phaseRuns.map((run) => ({
+          ...run,
+          taskSummary: run.taskSummary
+            || (run.callId ? callTaskById.get(run.callId) : "")
+            || (agent.phaseRole && Number.isFinite(run.seq) ? callTaskBySeq.get(`${role}:${run.seq}`) : "")
+            || "",
+        }))
+      : undefined;
     items.push({
       id: agent.id,
       title: label,
@@ -224,6 +295,7 @@ const stages = computed(() => {
       taskSummary,
       resultSummary: agent.resultSummary || "",
       phaseStatus: agent.phaseStatus || "",
+      ...(phaseRuns ? { phaseRuns } : {}),
       kind: role,
       phaseSeq: Number.isFinite(agent.phaseSeq) ? agent.phaseSeq : null,
       parentId: agent.parentId || null,
@@ -241,6 +313,7 @@ const stages = computed(() => {
       title: label,
       fullTitle: current.title || label,
       taskSummary: current.phaseTask || "",
+      ...(Array.isArray(current.phaseRuns) && current.phaseRuns.length ? { phaseRuns: current.phaseRuns } : {}),
       kind: current.phaseRole || "agent",
       phaseSeq: Number.isFinite(current.phaseSeq) ? current.phaseSeq : null,
       parentId: current.spawnParent || current.phaseParent || current.stageSource || null,
@@ -294,6 +367,7 @@ onBeforeUnmount(() => { version++; });
       v-for="(message, i) in messages"
       :key="sessionId + '-' + (message.seq || i)"
       :class="['message', message.role]"
+      :data-msg-seq="message.seq || 0"
     >
       <details v-if="message.role === 'tool'" class="tool-block">
         <summary>{{ message.error ? "⚠" : "✓" }} {{ message.name }}</summary>
@@ -349,7 +423,8 @@ onBeforeUnmount(() => { version++; });
       v-if="stages.length > 1"
       :stages="stages"
       :open="flowOpen"
-      @open="emit('open', $event)"
+      :selected-run-id="selectedRunId"
+      @open="onOpenStage"
       @close="flowOpen = false"
     />
   </div>

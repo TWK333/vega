@@ -138,7 +138,17 @@ export type Session = {
   phaseSeq?: number;
   phaseCallId?: string;
   phaseTask?: string;
+  /** Chronological dispatch history when a phase session is invoked once or resumed multiple times. */
+  phaseRuns?: PhaseRun[];
   createdAt: number;
+};
+export type PhaseRun = {
+  seq: number;
+  callId?: string;
+  taskSummary?: string;
+  startedAt: number;
+  resumed?: boolean;
+  startMsgSeq?: number;
 };
 export type AgentPhase = { seq: number; name: "code_agent" | "browser_agent"; callId?: string };
 export type SceneFrame = { scene?: string; model?: string; resume?: string; agent?: AgentPhase["name"]; phase?: AgentPhase };
@@ -625,6 +635,7 @@ export class Store {
   ) {
     const label = role === "code_agent" ? "编码阶段" : "浏览器阶段";
     const summary = typeof taskSummary === "string" ? taskSummary.replace(/\s+/g, " ").trim().slice(0, 160) : "";
+    const startedAt = Date.now();
     return await this.newSession({
       cwd: source.cwd,
       title: summary ? `[${label}] ${summary}` : `[${label}] ${source.title}`,
@@ -634,6 +645,14 @@ export class Store {
       phaseSeq: seq,
       ...(callId ? { phaseCallId: callId } : {}),
       ...(summary ? { phaseTask: summary } : {}),
+      phaseRuns: [{
+        seq,
+        ...(callId ? { callId } : {}),
+        ...(summary ? { taskSummary: summary } : {}),
+        startedAt,
+        resumed: false,
+        startMsgSeq: 1,
+      }],
       ownerId: source.ownerId,
       employeeId: source.employeeId,
       taskId: source.taskId,

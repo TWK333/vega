@@ -106,27 +106,131 @@ export function resolveFlowDirection(width, height = 0, requested = "auto") {
 }
 
 /**
- * Filter stages by role kind, running state, parallel wave membership, and text/#seq query.
+ * Expand stages that have multi-run `phaseRuns` history into chronological dispatch run items,
+ * preserving each run's own `phaseSeq`, `taskSummary`, `startedAt`, `startMsgSeq`, and resume lineage.
+ * Already-expanded items (carrying `runIndex` / `runCount`) or single-run stages pass through normalized.
+ * @param {Array<object>} rawStages
+ * @param {{ selectedRunId?: string }} [opts]
+ */
+export function expandPhaseRuns(rawStages, opts = {}) {
+  const selectedRunId = String(opts.selectedRunId || "");
+  const out = [];
+  for (const s of rawStages || []) {
+    if (!s) continue;
+    const sessionId = s.sessionId || s.id;
+    // Already expanded by caller
+    if (Number.isFinite(s.runCount) && s.runCount >= 1 && Number.isFinite(s.runIndex)) {
+      out.push({
+        ...s,
+        sessionId,
+        resumed: Boolean(s.resumed || s.runIndex > 1),
+        resumedFromSeq: Number.isFinite(s.resumedFromSeq) ? s.resumedFromSeq : null,
+        firstSeq: Number.isFinite(s.firstSeq) ? s.firstSeq : (Number.isFinite(s.phaseSeq) ? s.phaseSeq : null),
+        runSeqs: Array.isArray(s.runSeqs) ? s.runSeqs : (Number.isFinite(s.phaseSeq) ? [s.phaseSeq] : []),
+        startMsgSeq: Number.isFinite(s.startMsgSeq) ? s.startMsgSeq : null,
+        sameSession: Boolean(s.sameSession || s.current),
+      });
+      continue;
+    }
+
+    const runs = Array.isArray(s.phaseRuns) && s.phaseRuns.length ? s.phaseRuns : null;
+    if (!runs || runs.length <= 1) {
+      const onlyRun = runs?.[0];
+      const seq = Number.isFinite(onlyRun?.seq) ? onlyRun.seq : (Number.isFinite(s.phaseSeq) ? s.phaseSeq : null);
+      out.push({
+        ...s,
+        sessionId,
+        phaseSeq: seq,
+        taskSummary: onlyRun?.taskSummary || s.taskSummary || "",
+        updated: Number(onlyRun?.startedAt) || Number(s.updated) || 0,
+        runIndex: 1,
+        runCount: 1,
+        resumed: Boolean(onlyRun?.resumed),
+        resumedFromSeq: null,
+        firstSeq: seq,
+        runSeqs: seq !== null ? [seq] : [],
+        startMsgSeq: Number.isFinite(onlyRun?.startMsgSeq) ? onlyRun.startMsgSeq : null,
+        sameSession: Boolean(s.current || s.sameSession),
+      });
+      continue;
+    }
+
+    const runSeqs = runs.map((r) => r?.seq).filter((n) => Number.isFinite(n));
+    const firstSeq = runSeqs.length ? runSeqs[0] : null;
+    const isSessionCurrent = Boolean(s.current);
+    const isSessionRunning = isRunning(s);
+    const kind = stageKind(s);
+    const rolePrefix = kind === "code_agent" ? "编码" : kind === "browser_agent" ? "浏览器" : "分身";
+    const runIds = runs.map((_, idx) => (idx === 0 ? sessionId : `${sessionId}::run:${idx}`));
+    const hasExplicitSelected = isSessionCurrent && selectedRunId && runIds.includes(selectedRunId);
+
+    for (let idx = 0; idx < runs.length; idx++) {
+      const run = runs[idx] || {};
+      const isLast = idx === runs.length - 1;
+      const runId = runIds[idx];
+      const seq = Number.isFinite(run.seq) ? run.seq : (isLast && Number.isFinite(s.phaseSeq) ? s.phaseSeq : null);
+      const prevSeq = idx > 0 && Number.isFinite(runs[idx - 1]?.seq) ? runs[idx - 1].seq : null;
+      const runCurrent = isSessionCurrent
+        ? (hasExplicitSelected ? runId === selectedRunId : isLast)
+        : false;
+      const runRunning = isLast ? isSessionRunning : false;
+      out.push({
+        ...s,
+        id: runId,
+        sessionId,
+        title: seq !== null && (kind === "code_agent" || kind === "browser_agent")
+          ? `${rolePrefix} #${seq}`
+          : s.title,
+        phaseSeq: seq,
+        phaseCallId: run.callId || (isLast ? s.phaseCallId : undefined),
+        taskSummary: run.taskSummary || (isLast ? s.taskSummary : "") || "",
+        resultSummary: isLast ? (s.resultSummary || "") : "",
+        phaseStatus: isLast ? (s.phaseStatus || "") : "done",
+        status: runRunning ? "running" : "idle",
+        running: runRunning,
+        updated: Number(run.startedAt) || Number(s.updated) || 0,
+        current: runCurrent,
+        sameSession: isSessionCurrent || Boolean(s.sameSession),
+        runIndex: idx + 1,
+        runCount: runs.length,
+        resumed: idx > 0 || Boolean(run.resumed),
+        resumedFromSeq: prevSeq,
+        firstSeq,
+        runSeqs,
+        startMsgSeq: Number.isFinite(run.startMsgSeq) ? run.startMsgSeq : (idx === 0 ? 1 : null),
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Filter stages by role kind, running state, parallel wave membership, resume lineage, and text/#seq query.
  * Always keeps the root (`main`) stage and ancestor chains of matched nested sub-agents.
  * @param {Array<object>} rawStages
- * @param {{ kind?: string, query?: string, onlyParallel?: boolean, onlyRunning?: boolean }} [criteria]
+ * @param {{ kind?: string, query?: string, onlyParallel?: boolean, onlyRunning?: boolean, onlyResumed?: boolean }} [criteria]
  */
 export function filterStages(rawStages, criteria = {}) {
-  const list = rawStages || [];
+  const list = expandPhaseRuns(rawStages || []);
   if (!list.length) return [];
   const kind = String(criteria.kind || "").trim();
   const query = String(criteria.query || "").trim().toLowerCase();
   const onlyParallel = Boolean(criteria.onlyParallel);
   const onlyRunning = Boolean(criteria.onlyRunning);
-  if (!kind && !query && !onlyParallel && !onlyRunning) return list;
+  const onlyResumed = Boolean(criteria.onlyResumed);
+  if (!kind && !query && !onlyParallel && !onlyRunning && !onlyResumed) return list;
 
   const root = list.find((s) => stageKind(s) === "main") || list[0];
   const byId = new Map(list.map((s) => [s.id, s]));
 
   // Detect parallel phaseSeqs among top-level (non-nested) children
   const seqCounts = new Map();
+  const resumedSessionIds = new Set();
   for (const s of list) {
     if (s.id === root.id) continue;
+    if (s.resumed || (Number.isFinite(s.runCount) && s.runCount > 1)) {
+      resumedSessionIds.add(s.sessionId || s.id);
+    }
     if (s.parentId && s.parentId !== root.id && byId.has(s.parentId)) continue;
     if (Number.isFinite(s.phaseSeq)) {
       seqCounts.set(s.phaseSeq, (seqCounts.get(s.phaseSeq) || 0) + 1);
@@ -150,9 +254,15 @@ export function filterStages(rawStages, criteria = {}) {
     if (onlyParallel) {
       if (!Number.isFinite(s.phaseSeq) || !parallelSeqs.has(s.phaseSeq)) return false;
     }
+    if (onlyResumed) {
+      if (!resumedSessionIds.has(s.sessionId || s.id)) return false;
+    }
     if (query) {
       const seqStr = Number.isFinite(s.phaseSeq) ? String(s.phaseSeq) : "";
-      if (queryNum !== null && Number.isFinite(s.phaseSeq) && s.phaseSeq === queryNum) return true;
+      if (queryNum !== null) {
+        if (Number.isFinite(s.phaseSeq) && (s.phaseSeq === queryNum || seqStr.includes(String(queryNum)))) return true;
+        return false;
+      }
       const haystack = [
         s.title,
         s.fullTitle,
@@ -161,6 +271,8 @@ export function filterStages(rawStages, criteria = {}) {
         ROLE_SEARCH_LABELS[k] || ROLE_SEARCH_LABELS.agent,
         seqStr ? `#${seqStr}` : "",
         seqStr,
+        s.resumed ? "续做 resume" : "",
+        Number.isFinite(s.resumedFromSeq) ? `续 #${s.resumedFromSeq} 续#${s.resumedFromSeq}` : "",
         formatStageTime(s.updated),
       ]
         .filter(Boolean)
@@ -188,12 +300,22 @@ export function filterStages(rawStages, criteria = {}) {
 }
 
 function buildWaves(rawStages) {
-  const stages = (rawStages || []).map((s, i) => ({
+  const expanded = expandPhaseRuns(rawStages || []);
+  const stages = expanded.map((s, i) => ({
     ...s,
     _index: i,
+    sessionId: s.sessionId || s.id,
     kind: stageKind(s),
     running: isRunning(s),
     current: Boolean(s.current),
+    sameSession: Boolean(s.sameSession || s.current),
+    runIndex: Number.isFinite(s.runIndex) ? s.runIndex : 1,
+    runCount: Number.isFinite(s.runCount) ? s.runCount : 1,
+    resumed: Boolean(s.resumed),
+    resumedFromSeq: Number.isFinite(s.resumedFromSeq) ? s.resumedFromSeq : null,
+    firstSeq: Number.isFinite(s.firstSeq) ? s.firstSeq : (Number.isFinite(s.phaseSeq) ? s.phaseSeq : null),
+    runSeqs: Array.isArray(s.runSeqs) ? s.runSeqs : (Number.isFinite(s.phaseSeq) ? [s.phaseSeq] : []),
+    startMsgSeq: Number.isFinite(s.startMsgSeq) ? s.startMsgSeq : null,
     label: shortTitle(s),
     fullTitle: String(s.fullTitle || s.title || "").trim(),
   }));
@@ -437,6 +559,20 @@ export function buildStageList(rawStages, opts = {}) {
   };
 }
 
+function resumeFields(item) {
+  return {
+    sessionId: item.sessionId || item.id,
+    sameSession: Boolean(item.sameSession || item.current),
+    runIndex: Number.isFinite(item.runIndex) ? item.runIndex : 1,
+    runCount: Number.isFinite(item.runCount) ? item.runCount : 1,
+    resumed: Boolean(item.resumed),
+    resumedFromSeq: Number.isFinite(item.resumedFromSeq) ? item.resumedFromSeq : null,
+    firstSeq: Number.isFinite(item.firstSeq) ? item.firstSeq : null,
+    runSeqs: Array.isArray(item.runSeqs) ? item.runSeqs : [],
+    startMsgSeq: Number.isFinite(item.startMsgSeq) ? item.startMsgSeq : null,
+  };
+}
+
 function layoutVertical(built, viewportWidth, opts = {}) {
   const { rootStage, nestedByParent, currentId, activeWaveIndex, containsCurrent } = built;
   const { entries, foldableWaveCount, collapsedStageCount, collapsedChunks } = foldHistoricalWaves(built, opts);
@@ -468,6 +604,7 @@ function layoutVertical(built, viewportWidth, opts = {}) {
     seq: null,
     running: rootStage.running,
     current: rootStage.current,
+    ...resumeFields(rootStage),
     x: PAD_X,
     y: PAD_Y,
     w: rootW,
@@ -498,6 +635,7 @@ function layoutVertical(built, viewportWidth, opts = {}) {
         seq: Number.isFinite(child.phaseSeq) ? child.phaseSeq : null,
         running: child.running,
         current: child.current,
+        ...resumeFields(child),
         x,
         y,
         w,
@@ -623,6 +761,7 @@ function layoutVertical(built, viewportWidth, opts = {}) {
         seq: Number.isFinite(item.phaseSeq) ? item.phaseSeq : null,
         running: item.running,
         current: item.current,
+        ...resumeFields(item),
         x: contentLeft,
         y,
         w: maxCardW,
@@ -724,6 +863,7 @@ function layoutVertical(built, viewportWidth, opts = {}) {
           seq: Number.isFinite(item.phaseSeq) ? item.phaseSeq : null,
           running: item.running,
           current: item.current,
+          ...resumeFields(item),
           x,
           y,
           w: colW,
@@ -861,6 +1001,7 @@ function layoutHorizontal(built, viewportWidth, viewportHeight, opts = {}) {
     seq: null,
     running: rootStage.running,
     current: rootStage.current,
+    ...resumeFields(rootStage),
     x: PAD_X,
     y: Math.round(spineY - ROOT_H / 2),
     w: H_ROOT_W,
@@ -949,6 +1090,7 @@ function layoutHorizontal(built, viewportWidth, viewportHeight, opts = {}) {
         seq: Number.isFinite(item.phaseSeq) ? item.phaseSeq : null,
         running: item.running,
         current: item.current,
+        ...resumeFields(item),
         x,
         y,
         w: hNodeW,
@@ -999,6 +1141,7 @@ function layoutHorizontal(built, viewportWidth, viewportHeight, opts = {}) {
             seq: Number.isFinite(child.phaseSeq) ? child.phaseSeq : null,
             running: child.running,
             current: child.current,
+            ...resumeFields(child),
             x: node.x + 12,
             y: subY,
             w: hNodeW - 12,
@@ -1069,6 +1212,7 @@ function layoutHorizontal(built, viewportWidth, viewportHeight, opts = {}) {
           seq: Number.isFinite(item.phaseSeq) ? item.phaseSeq : null,
           running: item.running,
           current: item.current,
+          ...resumeFields(item),
           x: cardX,
           y,
           w: cardW,

@@ -2342,6 +2342,27 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         assert(!this.active.has(existing.id), `阶段会话 ${existing.id} 仍在运行中，不能并发复用。`);
         const existingMsgs = await this.store.messages(existing.id);
         startSeq = existingMsgs.at(-1)?.seq || 0;
+        const priorRuns = Array.isArray(existing.phaseRuns) && existing.phaseRuns.length
+          ? [...existing.phaseRuns]
+          : (Number.isFinite(existing.phaseSeq)
+            ? [{
+                seq: existing.phaseSeq!,
+                ...(existing.phaseCallId ? { callId: existing.phaseCallId } : {}),
+                ...(existing.phaseTask ? { taskSummary: existing.phaseTask } : {}),
+                startedAt: existing.createdAt,
+                resumed: false,
+                startMsgSeq: 1,
+              }]
+            : []);
+        priorRuns.push({
+          seq: phase.seq,
+          ...(call.id ? { callId: call.id } : {}),
+          ...(phaseTaskSummary ? { taskSummary: phaseTaskSummary } : {}),
+          startedAt: Date.now(),
+          resumed: true,
+          startMsgSeq: startSeq + 1,
+        });
+        existing.phaseRuns = priorRuns;
         existing.phaseSeq = phase.seq;
         existing.phaseCallId = call.id;
         if (phaseTaskSummary) existing.phaseTask = phaseTaskSummary;

@@ -389,6 +389,19 @@ test("end-to-end: auto brief injection, cross-phase phase_context, task_brief, c
   assert.equal(indexed[2].phaseSession, codeStageId);
   assert.equal(indexed[2].status, "returned");
 
+  // Verify persisted phaseRuns preserves full chronological dispatch order across resumePhase
+  const codeSession = await store.session(codeStageId);
+  assert.equal(codeSession.phaseRuns?.length, 2, "resumed phaseSession must keep both initial and resumed runs");
+  assert.equal(codeSession.phaseRuns![0].resumed, false);
+  assert.equal(codeSession.phaseRuns![0].callId, "cd1");
+  assert(codeSession.phaseRuns![0].taskSummary?.includes("写第一段代码"));
+  assert.equal(codeSession.phaseRuns![0].startMsgSeq, 1);
+  assert.equal(codeSession.phaseRuns![1].resumed, true);
+  assert.equal(codeSession.phaseRuns![1].callId, "cd2");
+  assert(codeSession.phaseRuns![1].taskSummary?.includes("继续写第二段代码"));
+  assert(codeSession.phaseRuns![1].seq > codeSession.phaseRuns![0].seq, "resumed run seq must advance strictly after initial run");
+  assert((codeSession.phaseRuns![1].startMsgSeq || 0) > 1, "resumed run must record its starting message seq for UI jump");
+
   // Verify prompt rules expose the new collaboration capabilities
   assert(EMPLOYEE_SCENE_RULES.includes("resumePhase"));
   assert(EMPLOYEE_SCENE_RULES.includes("contextRefs"));

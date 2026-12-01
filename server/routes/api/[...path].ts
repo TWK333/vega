@@ -79,6 +79,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
       phaseRole: item.phaseRole,
       phaseSeq: item.phaseSeq,
       phaseCallId: item.phaseCallId,
+      ...(Array.isArray(item.phaseRuns) && item.phaseRuns.length ? { phaseRuns: item.phaseRuns } : {}),
       ...(taskSummary ? { taskSummary } : {}),
       ...(resultSummary ? { resultSummary } : {}),
       ...(briefEntry?.status && !isActive ? { phaseStatus: briefEntry.status } : {}),

@@ -5,6 +5,7 @@ import { formatBeijing } from "../../shared/time";
 import {
   HORIZONTAL_THRESHOLD,
   buildStageList,
+  expandPhaseRuns,
   filterStages,
   formatStageTime,
   hitTestStageNode,
@@ -15,6 +16,7 @@ const props = defineProps({
   stages: { type: Array, default: () => [] },
   open: { type: Boolean, default: true },
   overlay: { type: Boolean, default: false },
+  selectedRunId: { type: String, default: "" },
 });
 const emit = defineEmits(["open", "close"]);
 
@@ -40,6 +42,8 @@ const searchQuery = ref("");
 const filterKind = ref(""); // '' | 'browser_agent' | 'code_agent' | 'agent'
 const onlyParallel = ref(false);
 const onlyRunning = ref(false);
+const onlyResumed = ref(false);
+const hoveredListSessionId = ref("");
 
 // Canvas viewport state
 const zoom = ref(1);
@@ -70,14 +74,16 @@ const PHASE_STATUS_META = {
 };
 const phaseStatusLabel = (status) => PHASE_STATUS_META[status]?.label || "";
 
-const rootStage = computed(() => props.stages.find((s) => s.kind === "main") || props.stages[0] || null);
+const expandedStages = computed(() => expandPhaseRuns(props.stages, { selectedRunId: props.selectedRunId }));
+const rootStage = computed(() => expandedStages.value.find((s) => s.kind === "main") || expandedStages.value[0] || null);
 const rootId = computed(() => rootStage.value?.id || "");
-const currentStageId = computed(() => props.stages.find((s) => s.current)?.id || rootId.value);
-const totalChildCount = computed(() => Math.max(0, props.stages.length - (rootStage.value ? 1 : 0)));
+const currentStageId = computed(() => expandedStages.value.find((s) => s.current)?.id || rootId.value);
+const currentSessionId = computed(() => expandedStages.value.find((s) => s.current)?.sessionId || rootId.value);
+const totalChildCount = computed(() => Math.max(0, expandedStages.value.length - (rootStage.value ? 1 : 0)));
 
 const counts = computed(() => {
-  const c = { browser_agent: 0, code_agent: 0, agent: 0, running: 0, parallelWaves: 0 };
-  const list = props.stages || [];
+  const c = { browser_agent: 0, code_agent: 0, agent: 0, running: 0, parallelWaves: 0, resumed: 0 };
+  const list = expandedStages.value || [];
   const root = rootStage.value;
   const byId = new Map(list.map((s) => [s.id, s]));
   const seqCounts = new Map();
@@ -86,6 +92,7 @@ const counts = computed(() => {
     else if (s.kind === "code_agent") c.code_agent++;
     else if (s.kind !== "main") c.agent++;
     if (s.status === "running" || s.status === "working" || s.running) c.running++;
+    if (s.resumed) c.resumed++;
     if (root && s.id !== root.id && !(s.parentId && s.parentId !== root.id && byId.has(s.parentId))) {
       if (Number.isFinite(s.phaseSeq)) {
         seqCounts.set(s.phaseSeq, (seqCounts.get(s.phaseSeq) || 0) + 1);
@@ -99,15 +106,16 @@ const counts = computed(() => {
 });
 
 const hasActiveFilter = computed(
-  () => Boolean(searchQuery.value.trim() || filterKind.value || onlyParallel.value || onlyRunning.value),
+  () => Boolean(searchQuery.value.trim() || filterKind.value || onlyParallel.value || onlyRunning.value || onlyResumed.value),
 );
 
 const filteredStages = computed(() =>
-  filterStages(props.stages, {
+  filterStages(expandedStages.value, {
     kind: filterKind.value,
     query: searchQuery.value,
     onlyParallel: onlyParallel.value,
     onlyRunning: onlyRunning.value,
+    onlyResumed: onlyResumed.value,
   }),
 );
 
@@ -199,11 +207,46 @@ function toggleHistoryFold() {
   });
 }
 
+function resumeBadgeText(item, short = false) {
+  if (!item || !item.runCount || item.runCount <= 1) {
+    if (item?.resumed) return short ? "↻续" : "↻ 续做";
+    return "";
+  }
+  if (item.resumed) {
+    if (short) return `↻${item.runIndex}/${item.runCount}`;
+    return item.resumedFromSeq !== null && item.resumedFromSeq !== undefined
+      ? `↻ 续 #${item.resumedFromSeq}`
+      : `↻ ${item.runIndex}/${item.runCount}`;
+  }
+  return short ? `1/${item.runCount}` : `第1/${item.runCount}轮`;
+}
+
+function resumeChainText(item) {
+  if (!item?.runSeqs || item.runSeqs.length <= 1) return "";
+  return item.runSeqs.map((s) => `#${s}`).join(" → ");
+}
+
+function isPeerSession(item) {
+  if (!item || item.current || !item.runCount || item.runCount <= 1) return false;
+  const focus = hoveredListSessionId.value || currentSessionId.value;
+  return Boolean(focus && item.sessionId === focus);
+}
+
+function stageItemTitle(item) {
+  const parts = [];
+  const base = item.summary || item.fullTitle || item.label;
+  if (base) parts.push(base);
+  const chain = resumeChainText(item);
+  if (chain) parts.push(`同会话调度：${chain}（第 ${item.runIndex}/${item.runCount} 轮）`);
+  return parts.join("\n");
+}
+
 function clearFilters() {
   searchQuery.value = "";
   filterKind.value = "";
   onlyParallel.value = false;
   onlyRunning.value = false;
+  onlyResumed.value = false;
   hovered.value = null;
 }
 
@@ -259,13 +302,18 @@ function onSearchEnter() {
   if (target.current) {
     centerOnCurrent();
   } else {
-    emit("open", target.id);
+    openStage(target);
   }
 }
 
 function openStage(stage) {
   if (!stage || stage.current) return;
-  emit("open", stage.id);
+  const sid = stage.sessionId || stage.id;
+  emit("open", sid, {
+    runId: stage.id,
+    sessionId: sid,
+    startMsgSeq: Number.isFinite(stage.startMsgSeq) ? stage.startMsgSeq : null,
+  });
 }
 
 function clampScroll() {
@@ -535,6 +583,9 @@ function draw() {
   const sy = scrollY.value;
   const graph = layout.value;
   const hoverId = hovered.value?.id || "";
+  const focusSessionId = hovered.value && hovered.value.kind !== "collapsed" && hovered.value.runCount > 1
+    ? hovered.value.sessionId
+    : (graph.currentNode && graph.currentNode.runCount > 1 ? graph.currentNode.sessionId : "");
 
   ctx.save();
   ctx.scale(dpr, dpr);
@@ -705,11 +756,12 @@ function draw() {
 
     const meta = roleOf(node.kind);
     const isActive = node.current;
+    const isPeer = !isActive && Boolean(focusSessionId && node.sessionId === focusSessionId);
 
     ctx.save();
-    if (isActive || isHover) {
-      ctx.shadowColor = isActive ? meta.accent + "30" : "rgba(15, 23, 42, 0.1)";
-      ctx.shadowBlur = isActive ? 10 : 8;
+    if (isActive || isHover || isPeer) {
+      ctx.shadowColor = isActive ? meta.accent + "30" : isPeer ? meta.accent + "22" : "rgba(15, 23, 42, 0.1)";
+      ctx.shadowBlur = isActive ? 10 : 7;
       ctx.shadowOffsetY = isActive ? 2 : 1;
     } else {
       ctx.shadowColor = "rgba(15, 23, 42, 0.04)";
@@ -718,16 +770,20 @@ function draw() {
     }
 
     roundedRect(ctx, node.x, node.y, node.w, node.h, 9);
-    ctx.fillStyle = isActive ? meta.soft : theme.surface;
+    ctx.fillStyle = isActive ? meta.soft : isPeer ? meta.soft : theme.surface;
+    if (isPeer) ctx.globalAlpha = 0.72;
     ctx.fill();
+    ctx.globalAlpha = 1;
 
     ctx.shadowColor = "transparent";
     ctx.shadowBlur = 0;
     ctx.shadowOffsetY = 0;
 
-    ctx.strokeStyle = isActive || isHover ? meta.accent : theme.border;
-    ctx.lineWidth = isActive ? 1.7 : isHover ? 1.35 : 1;
+    if (isPeer && !isHover) ctx.setLineDash([4, 2.5]);
+    ctx.strokeStyle = isActive || isHover || isPeer ? meta.accent : theme.border;
+    ctx.lineWidth = isActive ? 1.7 : isHover || isPeer ? 1.35 : 1;
     ctx.stroke();
+    ctx.setLineDash([]);
 
     // Left colored accent strip
     ctx.save();
@@ -770,7 +826,9 @@ function draw() {
       ctx.font = "600 11px system-ui, -apple-system, 'Segoe UI', sans-serif";
       ctx.fillStyle = isActive ? meta.accent : theme.text;
       ctx.textBaseline = "middle";
-      const titleText = node.seq !== null ? `${meta.label} #${node.seq}` : node.label;
+      const rBadge = resumeBadgeText(node, true);
+      const baseTitle = node.seq !== null ? `${meta.label} #${node.seq}` : node.label;
+      const titleText = rBadge ? `${baseTitle} ${rBadge}` : baseTitle;
       ctx.fillText(clipText(ctx, titleText, availW), textX, node.y + node.h * 0.36);
 
       ctx.font = "400 10px system-ui, -apple-system, 'Segoe UI', sans-serif";
@@ -790,13 +848,41 @@ function draw() {
         ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
         seqPillW = Math.ceil(ctx.measureText(seqLabel).width) + 12;
       }
+      const rBadge = resumeBadgeText(node, false);
+      let resumePillW = 0;
+      if (rBadge) {
+        ctx.font = "600 9.5px system-ui, -apple-system, 'Segoe UI', sans-serif";
+        resumePillW = Math.ceil(ctx.measureText(rBadge).width) + 10;
+      }
       ctx.font = dense
         ? "600 11.5px system-ui, -apple-system, 'Segoe UI', sans-serif"
         : "600 12px system-ui, -apple-system, 'Segoe UI', sans-serif";
       const primaryLine = node.kind === "browser_agent" || node.kind === "code_agent"
         ? `${meta.label}阶段`
         : (node.summary || node.label);
-      ctx.fillText(clipText(ctx, primaryLine, Math.max(40, availW - seqPillW - 6)), textX, node.y + node.h * 0.36);
+      const topRightUsed = seqPillW + (resumePillW ? resumePillW + 4 : 0);
+      const clippedPrimary = clipText(ctx, primaryLine, Math.max(40, availW - topRightUsed - 6));
+      ctx.fillText(clippedPrimary, textX, node.y + node.h * 0.36);
+
+      if (rBadge) {
+        const primaryW = Math.ceil(ctx.measureText(clippedPrimary).width);
+        const rx = textX + primaryW + 5;
+        const maxRx = node.x + node.w - rightReserve - seqPillW - resumePillW - 4;
+        if (rx <= maxRx + 2) {
+          const ry = node.y + node.h * 0.36 - 7.5;
+          roundedRect(ctx, rx, ry, resumePillW, 15, 7.5);
+          ctx.fillStyle = node.resumed ? "#fffbeb" : theme.surface2;
+          ctx.fill();
+          ctx.strokeStyle = node.resumed ? "#f59e0b" : theme.borderStrong;
+          ctx.lineWidth = 0.75;
+          ctx.stroke();
+          ctx.font = "600 9.5px system-ui, -apple-system, 'Segoe UI', sans-serif";
+          ctx.fillStyle = node.resumed ? "#b45309" : theme.muted;
+          ctx.textAlign = "center";
+          ctx.fillText(rBadge, rx + resumePillW / 2, ry + 8);
+          ctx.textAlign = "left";
+        }
+      }
 
       ctx.font = "400 10.5px system-ui, -apple-system, 'Segoe UI', sans-serif";
       ctx.fillStyle = theme.muted;
@@ -837,6 +923,64 @@ function draw() {
     }
 
     ctx.restore();
+  }
+
+  // 3.5) Static dashed resume-chain arc connecting visible runs of the hovered or active multi-run session
+  if (focusSessionId) {
+    const chainNodes = graph.nodes.filter((n) => n.kind !== "collapsed" && n.sessionId === focusSessionId);
+    if (chainNodes.length >= 2) {
+      const meta = roleOf(chainNodes[0].kind);
+      ctx.save();
+      ctx.strokeStyle = meta.accent;
+      ctx.fillStyle = meta.accent;
+      ctx.globalAlpha = 0.85;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([4, 3]);
+      for (let i = 0; i < chainNodes.length - 1; i++) {
+        const a = chainNodes[i];
+        const b = chainNodes[i + 1];
+        if (graph.direction === "horizontal") {
+          const x1 = a.x + a.w / 2;
+          const y1 = a.y + a.h;
+          const x2 = b.x + b.w / 2;
+          const y2 = b.y + b.h;
+          const bendY = Math.max(y1, y2) + 22;
+          ctx.beginPath();
+          ctx.moveTo(x1, y1 + 1);
+          ctx.bezierCurveTo(x1, bendY, x2, bendY, x2, y2 + 3);
+          ctx.stroke();
+          // Static arrowhead pointing up into target card
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(x2, y2 + 1);
+          ctx.lineTo(x2 - 3.2, y2 + 6.5);
+          ctx.lineTo(x2 + 3.2, y2 + 6.5);
+          ctx.closePath();
+          ctx.fill();
+          ctx.setLineDash([4, 3]);
+        } else {
+          const x1 = a.x + a.w;
+          const y1 = a.y + a.h / 2;
+          const x2 = b.x + b.w;
+          const y2 = b.y + b.h / 2;
+          const bendX = Math.max(x1, x2) + 11;
+          ctx.beginPath();
+          ctx.moveTo(x1 + 1, y1);
+          ctx.bezierCurveTo(bendX, y1, bendX, y2, x2 + 3, y2);
+          ctx.stroke();
+          // Static arrowhead pointing left into resumed card
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(x2 + 1, y2);
+          ctx.lineTo(x2 + 6.5, y2 - 3.2);
+          ctx.lineTo(x2 + 6.5, y2 + 3.2);
+          ctx.closePath();
+          ctx.fill();
+          ctx.setLineDash([4, 3]);
+        }
+      }
+      ctx.restore();
+    }
   }
 
   ctx.restore();
@@ -1001,7 +1145,7 @@ function onPointerUp(e) {
       if (hit.kind === "collapsed") {
         expandChunk(hit.chunkKey);
       } else if (!hit.current) {
-        emit("open", hit.id);
+        openStage(hit);
       }
     }
   }
@@ -1128,7 +1272,7 @@ watch(() => props.open, (isOpen) => {
       <div class="flow-title">
         <Icon name="graph" :size="15" />
         <strong>执行流程</strong>
-        <span class="flow-count">{{ hasActiveFilter ? `${matchedChildCount}/${totalChildCount}` : stages.length }}</span>
+        <span class="flow-count">{{ hasActiveFilter ? `${matchedChildCount}/${totalChildCount}` : expandedStages.length }}</span>
       </div>
       <div class="flow-actions">
         <div class="mode-seg" role="tablist" aria-label="视图模式">
@@ -1208,6 +1352,14 @@ watch(() => props.open, (isOpen) => {
         title="仅看同一序号并发执行的阶段"
         @click="onlyParallel = !onlyParallel"
       >并发 {{ counts.parallelWaves }}</button>
+      <button
+        v-if="counts.resumed"
+        type="button"
+        class="legend-pill resumed"
+        :class="{ active: onlyResumed }"
+        title="仅看含续做（resume）的阶段调度链"
+        @click="onlyResumed = !onlyResumed"
+      >↻ 续做 {{ counts.resumed }}</button>
       <button
         v-if="counts.running"
         type="button"
@@ -1313,11 +1465,13 @@ watch(() => props.open, (isOpen) => {
             <span class="tooltip-role" :style="{ color: roleOf(hovered.kind).accent }">{{ roleOf(hovered.kind).label }}</span>
             <span v-if="hovered.seq !== null" class="tooltip-seq">#{{ hovered.seq }}</span>
             <span v-if="hovered.parallel" class="tooltip-par">并发</span>
+            <span v-if="resumeBadgeText(hovered)" class="tooltip-resume" :class="{ resumed: hovered.resumed }">{{ resumeBadgeText(hovered) }}</span>
             <span v-if="hovered.running" class="tooltip-live">执行中</span>
             <span v-else-if="hovered.current" class="tooltip-cur">当前查看</span>
             <span v-else-if="phaseStatusLabel(hovered.stage.phaseStatus)" class="tooltip-status">{{ phaseStatusLabel(hovered.stage.phaseStatus) }}</span>
           </div>
           <p class="tooltip-title">{{ hovered.summary || hovered.fullTitle || hovered.label }}</p>
+          <p v-if="resumeChainText(hovered)" class="tooltip-chain">同会话调度：{{ resumeChainText(hovered) }}（第 {{ hovered.runIndex }}/{{ hovered.runCount }} 轮）</p>
           <p v-if="hovered.stage.resultSummary" class="tooltip-result">{{ hovered.stage.resultSummary }}</p>
           <time v-if="hovered.stage.updated" class="tooltip-time">{{ formatBeijing(hovered.stage.updated) }}</time>
         </template>
@@ -1381,15 +1535,18 @@ watch(() => props.open, (isOpen) => {
                 <button
                   type="button"
                   class="list-stage-btn"
-                  :class="[item.kind, { current: item.current, running: item.running }]"
+                  :class="[item.kind, { current: item.current, running: item.running, 'same-session': isPeerSession(item) }]"
                   :data-current="item.current ? 'true' : undefined"
-                  :title="item.summary || item.fullTitle"
+                  :title="stageItemTitle(item)"
+                  @mouseenter="hoveredListSessionId = item.runCount > 1 ? item.sessionId : ''"
+                  @mouseleave="hoveredListSessionId = ''"
                   @click="openStage(item)"
                 >
                   <span class="list-accent" :style="{ background: roleOf(item.kind).accent }" aria-hidden="true"></span>
                   <div class="list-stage-body">
                     <div class="list-row-top">
                       <span class="list-role-tag" :style="{ color: roleOf(item.kind).accent }">{{ roleOf(item.kind).label }}</span>
+                      <span v-if="resumeBadgeText(item)" class="list-resume-tag" :class="{ resumed: item.resumed }">{{ resumeBadgeText(item) }}</span>
                       <span v-if="item.running" class="list-state live">执行中</span>
                       <span v-else-if="item.current" class="list-state cur">当前</span>
                       <span v-else-if="phaseStatusLabel(item.phaseStatus)" class="list-state muted">{{ phaseStatusLabel(item.phaseStatus) }}</span>
@@ -1430,9 +1587,11 @@ watch(() => props.open, (isOpen) => {
               <button
                 type="button"
                 class="list-stage-btn"
-                :class="[item.kind, { current: item.current, running: item.running }]"
+                :class="[item.kind, { current: item.current, running: item.running, 'same-session': isPeerSession(item) }]"
                 :data-current="item.current ? 'true' : undefined"
-                :title="item.summary || item.fullTitle"
+                :title="stageItemTitle(item)"
+                @mouseenter="hoveredListSessionId = item.runCount > 1 ? item.sessionId : ''"
+                @mouseleave="hoveredListSessionId = ''"
                 @click="openStage(item)"
               >
                 <span class="list-accent" :style="{ background: roleOf(item.kind).accent }" aria-hidden="true"></span>
@@ -1440,6 +1599,7 @@ watch(() => props.open, (isOpen) => {
                   <div class="list-row-top">
                     <span class="list-role-tag" :style="{ color: roleOf(item.kind).accent }">{{ roleOf(item.kind).label }}</span>
                     <span v-if="item.phaseSeq !== null && item.phaseSeq !== undefined" class="list-seq">#{{ item.phaseSeq }}</span>
+                    <span v-if="resumeBadgeText(item)" class="list-resume-tag" :class="{ resumed: item.resumed }">{{ resumeBadgeText(item) }}</span>
                     <span v-if="item.running" class="list-state live">执行中</span>
                     <span v-else-if="item.current" class="list-state cur">当前</span>
                     <span v-else-if="phaseStatusLabel(item.phaseStatus)" class="list-state muted">{{ phaseStatusLabel(item.phaseStatus) }}</span>
@@ -1479,12 +1639,12 @@ watch(() => props.open, (isOpen) => {
 
     <nav class="sr-only" aria-label="会话与分身">
       <button
-        v-for="item in stages"
+        v-for="item in expandedStages"
         :key="item.id"
         type="button"
         :aria-current="item.current ? 'page' : undefined"
         :disabled="item.current"
-        @click="emit('open', item.id)"
+        @click="openStage(item)"
       >{{ item.title }}</button>
     </nav>
   </aside>
@@ -1656,10 +1816,12 @@ watch(() => props.open, (isOpen) => {
 .legend-pill.agent i { background: #7c3aed; }
 .legend-pill.live i { background: #10b981; }
 .legend-pill.parallel { border-style: dashed; }
+.legend-pill.resumed { border-color: #fcd34d; color: #b45309; }
 .legend-pill.active.browser { border-color: #0284c7; background: #e0f2fe; color: #0369a1; }
 .legend-pill.active.code { border-color: #059669; background: #ecfdf5; color: #047857; }
 .legend-pill.active.agent { border-color: #7c3aed; background: #f5f3ff; color: #6d28d9; }
 .legend-pill.active.parallel { border-color: #6366f1; background: #eef2ff; color: #4338ca; border-style: solid; }
+.legend-pill.active.resumed { border-color: #d97706; background: #fffbeb; color: #b45309; }
 .legend-pill.active.live { border-color: #10b981; background: #ecfdf5; color: #047857; }
 .filter-reset {
   margin-left: auto;
@@ -1784,9 +1946,18 @@ watch(() => props.open, (isOpen) => {
 }
 .tooltip-seq { color: var(--muted); font-family: var(--mono); }
 .tooltip-par { padding: 0 5px; border-radius: 4px; background: #eef2ff; color: #4f46e5; font-size: 10px; }
+.tooltip-resume { padding: 0 5px; border-radius: 4px; background: var(--surface-2); color: var(--muted); font-size: 10px; }
+.tooltip-resume.resumed { background: #fffbeb; color: #b45309; border: 1px solid #fcd34d; }
 .tooltip-live { margin-left: auto; color: var(--ok); }
 .tooltip-cur { margin-left: auto; color: var(--accent); }
 .tooltip-status { margin-left: auto; color: var(--muted); font-weight: 500; }
+.tooltip-chain {
+  margin: 4px 0 0;
+  color: #b45309;
+  font-size: 10.5px;
+  font-family: var(--mono);
+  line-height: 1.35;
+}
 .tooltip-title {
   margin: 0;
   color: var(--text);
@@ -1927,6 +2098,10 @@ watch(() => props.open, (isOpen) => {
 .list-stage-btn.browser_agent.current { border-color: #0284c7; background: #e0f2fe; }
 .list-stage-btn.code_agent.current { border-color: #059669; background: #ecfdf5; }
 .list-stage-btn.agent.current { border-color: #7c3aed; background: #f5f3ff; }
+.list-stage-btn.same-session { border-style: dashed; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 4%, var(--surface)); }
+.list-stage-btn.browser_agent.same-session { border-color: #0284c7; background: #f0f9ff; }
+.list-stage-btn.code_agent.same-session { border-color: #059669; background: #f0fdf4; }
+.list-stage-btn.agent.same-session { border-color: #7c3aed; background: #faf5ff; }
 .list-accent {
   position: absolute;
   top: 0;
@@ -1946,6 +2121,20 @@ watch(() => props.open, (isOpen) => {
   font-weight: 600;
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
+}
+.list-resume-tag {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.list-resume-tag.resumed {
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #b45309;
 }
 .list-state {
   padding: 0 5px;
