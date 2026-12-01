@@ -586,11 +586,11 @@ export class Tools {
         maxItems: 12,
         items: { type: "string", minLength: 1, maxLength: 200 },
         description:
-          "可选：由宿主原样挂载给子阶段的上下文引用（无需主控手工复述），支持：'phase:<phaseSession>'（完整阶段结论）、'msg:<seq>'（主控消息原文，如 TAPD MCP 返回）、'brief:<key>'（任务共享账本条目）、'step:<N>'（第 N 步步骤产物正文）。",
+          "可选（但前置步骤已产出方案、规范或条目清单且本阶段需据此执行时必填）：由宿主原样挂载给子阶段的上下文引用（禁止手写笼统摘要替代），支持：'step:<N>'（第 N 步步骤产物正文）、'brief:<key>'（任务共享账本条目）、'phase:<phaseSession>'（完整阶段结论）、'msg:<seq>'（主控消息原文）。",
       };
       for (const [scene, name, desc] of [
-        ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅完整原文；需要续做同一领域或从中断/blocked/queued 恢复时优先传 resumePhase 复用原会话，需要把前序阶段结论/TAPD 原文/步骤产物直接带入时传 contextRefs，并在 task 中写清本轮目标、授权边界与验收标准（不含凭据）；跨仓库/前后端按独立模块拆成 2–3 个可并发子阶段，勿把已授权流程按恢复只读/仅改不交/仅交不推逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
-        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成真实网页渲染观察、点击/切面板/填表、登录与截图取证。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序结论；续做同一组页面/验收清单时优先传 resumePhase 复用原会话，需原样带入前序文档/截图解读或需求正文时传 contextRefs，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、具体操作与要核实的完整清单（不含凭据）；小范围或前后依赖的同页连贯操作在单次调用中一气呵成，跨站点或同站点下多个互不依赖的独立页面/大模块可同批并发 2–3 个 browser_agent（各自新开独立标签并行执行）；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
+        ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅完整原文；需要续做同一领域或从中断/blocked/queued 恢复时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）挂载原文，并在 task 中写清本轮目标、条目范围、授权边界与校验标准（不含凭据）；跨仓库/前后端按独立模块拆成 2–3 个可并发子阶段，勿把已授权流程逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
+        ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成真实网页渲染观察、点击/切面板/填表、登录与截图取证。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序原文；续做同一现场时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/条目清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）原样挂载，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、本批负责条目与逐项核实要求（禁止用笼统概括替代已定清单，不含凭据）；多组互不依赖的页面、子模块或可在独立标签互不干扰并行执行的条目分组，直接同批并发 2–3 个 browser_agent（各自新开独立标签并行），禁止探路式逐批串行切片；仅前后强依赖的同标签操作在单次调用中一气呵成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
       ] as const) {
         if (!sceneAvailable(this.config, scene)) continue;
         if (this.session.readOnly && (scene === "computer" || externalCoding(this.config))) continue;

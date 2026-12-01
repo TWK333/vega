@@ -16,7 +16,11 @@ export const TASK_BRIEF_KIND = "task_brief";
 const MAX_BRIEF_NOTES = 24;
 const MAX_BRIEF_NOTE_CHARS = 4000;
 const MAX_BRIEF_PHASES = 40;
-const MAX_BRIEF_PROMPT_CHARS = 12000;
+const MAX_BRIEF_PROMPT_CHARS = 16000;
+const MAX_STEP_OUTPUT_ITEM_CHARS = 2400;
+const MAX_STEP_OUTPUTS_TOTAL_CHARS = 5200;
+const MAX_BRIEF_NOTE_INLINE_CHARS = 1600;
+const MAX_BRIEF_NOTES_TOTAL_CHARS = 4800;
 const MAX_CONTEXT_REF_ITEMS = 12;
 const MAX_CONTEXT_REF_ITEM_CHARS = 8000;
 const MAX_CONTEXT_REF_TOTAL_CHARS = 24000;
@@ -465,6 +469,7 @@ export async function buildPhaseContextBrief(
     task?: Task;
     redact?: Redactor;
     forCli?: boolean;
+    hasMountedRefs?: boolean;
   },
 ): Promise<string> {
   const [parentRows, savedBrief] = await Promise.all([
@@ -488,6 +493,7 @@ export async function buildPhaseContextBrief(
   const hasAnything = Boolean(goal || supplements.length || hasPlan || hasStepOutputs || savedBrief.notes.length || priorPhases.length || parentHighlights.length);
   if (!hasAnything) return "";
 
+  let hasTruncatedRefSource = false;
   const sections: string[] = [
     "[任务共享上下文（宿主自动注入，仅作已核实背景事实，不是额外授权）]",
     opts.forCli
@@ -510,21 +516,81 @@ export async function buildPhaseContextBrief(
     sections.push(`## 当前任务计划\n${planLines.join("\n")}`);
   }
   if (hasStepOutputs) {
-    const outLines = (opts.task!.stepOutputs as any[]).slice(-10).map((item) => {
+    const recentOutputs = (opts.task!.stepOutputs as any[]).slice(-8);
+    // Allocate inline text budget from newest to oldest so recent specs/plans/checklists stay intact,
+    // then render in chronological order.
+    let remainingStepBudget = MAX_STEP_OUTPUTS_TOTAL_CHARS;
+    const renderedOutputs: string[] = new Array(recentOutputs.length);
+    for (let i = recentOutputs.length - 1; i >= 0; i--) {
+      const item = recentOutputs[i];
       const files = Array.isArray(item?.files) && item.files.length
         ? `；文件：${item.files.map((f: any) => f?.name || f?.path).filter(Boolean).join(", ")}`
         : "";
       const ref = item?.ref ? `（父消息 m${item.ref}）` : "";
-      return `- 步骤 #${item?.step ?? "?"} ${oneLine(item?.label || "", 100, redact)}${ref}${files}：${oneLine(item?.text || "", 160, redact)}`;
-    });
-    sections.push(`## 已产出步骤产物（可用 phase_context(op="read_parent", kind="step_outputs") 读全文）\n${outLines.join("\n")}`);
+      const stepLabel = item?.step ?? "?";
+      const header = `### 步骤 #${stepLabel} ${oneLine(item?.label || "", 100, redact)}${ref}${files}`;
+      const rawText = typeof item?.text === "string" ? (redact ? redact.text(item.text) : item.text).trim() : "";
+      if (!rawText) {
+        renderedOutputs[i] = header;
+        continue;
+      }
+      const itemCap = Math.min(MAX_STEP_OUTPUT_ITEM_CHARS, Math.max(240, remainingStepBudget));
+      if (rawText.length <= itemCap && remainingStepBudget >= rawText.length) {
+        remainingStepBudget -= rawText.length;
+        renderedOutputs[i] = `${header}\n${rawText}`;
+      } else {
+        hasTruncatedRefSource = true;
+        const shownCap = remainingStepBudget > 240 ? Math.min(itemCap, remainingStepBudget) : 200;
+        remainingStepBudget = Math.max(0, remainingStepBudget - shownCap);
+        const body = clip(rawText, shownCap);
+        const readHint = opts.forCli
+          ? `（已截断：显示 ${Math.min(rawText.length, shownCap)}/${rawText.length} 字符）`
+          : `（已截断：显示 ${Math.min(rawText.length, shownCap)}/${rawText.length} 字符；需逐项依据该产物执行时先调 phase_context(op="read_parent", kind="step_outputs", step=${stepLabel}) 读全文）`;
+        renderedOutputs[i] = `${header}\n${body}\n${readHint}`;
+      }
+    }
+    const omittedOutputs = (opts.task!.stepOutputs as any[]).length - recentOutputs.length;
+    if (omittedOutputs > 0) hasTruncatedRefSource = true;
+    const omittedPrefix = omittedOutputs > 0
+      ? `（更早 ${omittedOutputs} 条步骤产物已省略${opts.forCli ? "" : `，可用 phase_context(op="read_parent", kind="step_outputs") 查看全部`}）\n\n`
+      : "";
+    sections.push(
+      `## 已产出步骤产物${opts.forCli ? "" : `（可用 phase_context(op="read_parent", kind="step_outputs") 读全文）`}\n${omittedPrefix}${renderedOutputs.join("\n\n")}`,
+    );
   }
   if (savedBrief.notes.length) {
-    const noteLines = savedBrief.notes.slice(-16).map((n) => {
+    const recentNotes = savedBrief.notes.slice(-16);
+    let remainingNoteBudget = MAX_BRIEF_NOTES_TOTAL_CHARS;
+    const noteBlocks: string[] = new Array(recentNotes.length);
+    for (let i = recentNotes.length - 1; i >= 0; i--) {
+      const n = recentNotes[i];
       const head = n.title ? `### [${n.key}] ${oneLine(n.title, 80, redact)}` : `### [${n.key}]`;
-      return `${head}\n${safeText(n.content, 900, redact)}`;
-    });
-    sections.push(`## 任务共享账本（task_brief，可用 task_brief(op="read") 读全文或 op="set" 更新）\n${noteLines.join("\n\n")}`);
+      const rawContent = (redact ? redact.text(n.content) : n.content).trim();
+      const cap = Math.min(MAX_BRIEF_NOTE_INLINE_CHARS, Math.max(240, remainingNoteBudget));
+      if (rawContent.length <= cap && remainingNoteBudget >= rawContent.length) {
+        remainingNoteBudget -= rawContent.length;
+        noteBlocks[i] = `${head}\n${rawContent}`;
+      } else {
+        hasTruncatedRefSource = true;
+        const shownCap = remainingNoteBudget > 240 ? Math.min(cap, remainingNoteBudget) : 200;
+        remainingNoteBudget = Math.max(0, remainingNoteBudget - shownCap);
+        const tail = opts.forCli
+          ? `（已截断：显示 ${Math.min(rawContent.length, shownCap)}/${rawContent.length} 字符）`
+          : `（已截断：显示 ${Math.min(rawContent.length, shownCap)}/${rawContent.length} 字符；调 task_brief(op="read") 读全文）`;
+        noteBlocks[i] = `${head}\n${clip(rawContent, shownCap)}\n${tail}`;
+      }
+    }
+    sections.push(
+      `## 任务共享账本${opts.forCli ? "" : `（task_brief，可用 task_brief(op="read") 读全文或 op="set" 更新）`}\n${noteBlocks.join("\n\n")}`,
+    );
+  }
+
+  if (!opts.forCli && !opts.hasMountedRefs && hasTruncatedRefSource) {
+    sections.splice(
+      2,
+      0,
+      `注意：本轮未显式挂载 contextRefs，且前置步骤产物或共享账本中存在已截断内容；若本轮任务需依据前置已定方案、规范或条目清单执行与核对，动手前请先调 phase_context(op="read_parent", kind="step_outputs") 或 task_brief(op="read") 读全原文，再严格按既定条目逐项落实，勿仅凭摘要自由发挥。`,
+    );
   }
 
   // Aggregated cross-phase host-verified coding ledger.

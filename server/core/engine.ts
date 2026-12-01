@@ -150,6 +150,7 @@ type TurnState = { control: AbortController; steer: Message[]; context?: Context
 type RunPhaseOptions = {
   parentRedact?: Redactor;
   notice?: string;
+  hasMountedRefs?: boolean;
   onPause?: (reason: string) => void;
   onCircuitBreak?: (reason: string, opts?: { shareAcrossBatch?: boolean }) => void;
 };
@@ -1399,7 +1400,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const legacyBrowserDispatchPrompt = !session.phaseRole && (
         !!session.frozenSystem?.includes("网页交互由轻量主控单独调用 browser_agent") ||
         !!session.frozenSystem?.includes("同网站相关页面尽量合并在一次调用中连贯完成") ||
-        !!session.frozenSystem?.includes("子阶段历史隔离看不到主控历史")
+        !!session.frozenSystem?.includes("子阶段历史隔离看不到主控历史") ||
+        !!session.frozenSystem?.includes("不把无关大清单全塞进单次调用后再串行补跑")
       );
       if (!session.frozenSystem || legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt || legacyCodeSearchPrompt || legacyBrowserDispatchPrompt) {
         const epic = session.frozenSystem ? !!session.boostFrozen : /\/variant\/niu-m$/.test(session.model || "");
@@ -1466,6 +1468,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               role: session.phaseRole,
               task: assigned,
               redact: parentRedact,
+              hasMountedRefs: phaseOpts?.hasMountedRefs,
             }).catch(() => "");
             phaseBriefAnchor = latestUser?.seq;
           }
@@ -2329,6 +2332,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       let stage: Session;
       let startSeq = 0;
       let resumed = false;
+      const phaseTaskSummary = clip(redact.text(task).replace(/\s+/g, " ").trim(), 160);
       if (resumePhaseId) {
         const existing = await this.store.session(resumePhaseId).catch(() => undefined);
         assert(
@@ -2340,6 +2344,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         startSeq = existingMsgs.at(-1)?.seq || 0;
         existing.phaseSeq = phase.seq;
         existing.phaseCallId = call.id;
+        if (phaseTaskSummary) existing.phaseTask = phaseTaskSummary;
         existing.model = target.selection;
         existing.readOnly = !!session.readOnly;
         existing.cwd = session.cwd;
@@ -2353,7 +2358,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         stage = existing;
         resumed = true;
       } else {
-        stage = await this.store.phaseStage(session, specialist, targetScene, target.selection, phase.seq, call.id);
+        stage = await this.store.phaseStage(session, specialist, targetScene, target.selection, phase.seq, call.id, phaseTaskSummary);
       }
       let phasePause: string | undefined, circuitBroken = false, circuitBreakReason = "", shareCircuitBreakAcrossBatch = false, runError: any;
 
@@ -2367,6 +2372,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           false,
           {
             parentRedact: redact,
+            hasMountedRefs: Boolean(mountedRefs),
             notice: specialist === "browser_agent" && concurrentBrowser
               ? "[并发标签隔离] 当前有多个 browser_agent 并发共用同一浏览器，宿主已按会话强制隔离标签归属：请直接用 browser_tabs(action=\"open\") 新开独立标签并只操作自己打开的 tab，不要复用或关闭其他并发会话的标签。"
               : undefined,

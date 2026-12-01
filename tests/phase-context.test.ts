@@ -504,3 +504,71 @@ test("resumePhase rejects mismatched role/foreign session and legacy parent mess
   assert.match(badResumeErr, /resumePhase 无效/);
   assert.equal(searchHitParent, true, "code_agent search_context(scope='all') must find sibling browser_agent output");
 });
+
+test("buildPhaseContextBrief preserves structured stepOutputs, signals truncation when contextRefs omitted, and suppresses reminder when mounted", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "vega-brief-stepout-"));
+  t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const store = await Store.open(":memory:");
+  try {
+    const parent = await store.newSession({ cwd, title: "Multi-step task", scene: "lightweight" });
+    await store.append(parent.id, { role: "user", text: "按前序步骤产出清单逐项执行" });
+
+    const conciseChecklist = [
+      "- ITEM-1: 核对 A 维度默认状态与变更回执",
+      "- ITEM-2: 核对 B 维度组合边界与空态",
+      "- ITEM-3: 核对 C 维度导出字段与排序",
+    ].join("\n");
+    const longSpec = Array.from({ length: 120 }, (_, i) => `- SPEC-${i + 1}: 详细条目规则与预期输出校验条件 ${"x".repeat(25)}`).join("\n");
+
+    const baseTask: any = {
+      id: "t-step",
+      title: "通用多步任务",
+      text: "制定清单并逐项执行",
+      status: "running",
+      createdAt: Date.now(),
+      profile: "p",
+      cwd,
+      owner: { token: "o", name: "owner" },
+      plan: [
+        { content: "梳理范围", status: "completed" },
+        { content: "制定执行清单", status: "completed" },
+        { content: "分批执行", status: "in_progress" },
+      ],
+    };
+
+    // 1. Concise multi-line stepOutput is preserved verbatim (not flattened/chopped at 160 chars)
+    const briefConcise = await buildPhaseContextBrief(store, parent.id, {
+      role: "browser_agent",
+      task: { ...baseTask, stepOutputs: [{ step: 2, label: "执行清单", ref: 4, text: conciseChecklist }] },
+      hasMountedRefs: false,
+    });
+    assert(briefConcise.includes("- ITEM-1: 核对 A 维度默认状态与变更回执"));
+    assert(briefConcise.includes("- ITEM-3: 核对 C 维度导出字段与排序"));
+    assert(!briefConcise.includes("存在已截断内容"), "non-truncated stepOutput should not emit truncation warning");
+
+    // 2. Oversized stepOutput truncates with exact step read hint + unmounted reminder
+    const briefTruncated = await buildPhaseContextBrief(store, parent.id, {
+      role: "browser_agent",
+      task: { ...baseTask, stepOutputs: [{ step: 2, label: "完整清单", ref: 5, text: longSpec }] },
+      hasMountedRefs: false,
+    });
+    assert(briefTruncated.includes('kind="step_outputs", step=2'), "must provide exact step read call on truncation");
+    assert(briefTruncated.includes("本轮未显式挂载 contextRefs"), "must warn specialist to read full artifact when contextRefs omitted");
+
+    // 3. When coordinator already mounted contextRefs, suppress redundant unmounted warning
+    const briefMounted = await buildPhaseContextBrief(store, parent.id, {
+      role: "browser_agent",
+      task: { ...baseTask, stepOutputs: [{ step: 2, label: "完整清单", ref: 5, text: longSpec }] },
+      hasMountedRefs: true,
+    });
+    assert(!briefMounted.includes("本轮未显式挂载 contextRefs"), "must not emit unmounted reminder when contextRefs were mounted");
+
+    // 4. General delegation rules (domain-agnostic)
+    assert(EMPLOYEE_SCENE_RULES.includes("禁止探路式地先派 1 个只做少量项"));
+    assert(EMPLOYEE_SCENE_RULES.includes("必须通过 contextRefs"));
+    assert(specialistSystemPrompt("browser_agent").includes("严格按既定条目编号与口径逐项执行和回报"));
+    assert(specialistSystemPrompt("code_agent").includes("严格按既定条目与口径逐项落实"));
+  } finally {
+    await store.close();
+  }
+});
