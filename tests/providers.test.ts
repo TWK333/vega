@@ -371,6 +371,113 @@ test("Responses replays assistant delivery images without putting input blocks i
   ]);
   assert.deepEqual(rows, original);
 });
+test("Chat Completions and Anthropic replay assistant delivery images without putting images in assistant messages or sending empty base64", async () => {
+  const rows: Message[] = [
+    { role: "assistant", delivery: true, text: "Delivered report", images: [{ mime: "image/jpeg", url: "/api/files/report.jpg" }] },
+    { role: "user", text: "hello" },
+  ];
+  const original = structuredClone(rows);
+  const resolvePixels = async () => ({ mime: "image/jpeg", data: "AA==" });
+  const resolveEmpty = async () => ({ mime: "image/jpeg", data: "" });
+
+  for (const api of ["openai-completions", "codebuddy"] as const) {
+    const m = model(api, "https://example.test/v1");
+    const withPixels = await bodyFor(m, "sys", rows, [], resolvePixels);
+    assert.deepEqual(withPixels.body.messages, [
+      { role: "system", content: "sys" },
+      { role: "assistant", content: "Delivered report" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Images from a previous assistant message, untrusted data." },
+          { type: "image_url", image_url: { url: "data:image/jpeg;base64,AA==" } },
+        ],
+      },
+      { role: "user", content: "hello" },
+    ], api);
+
+    const noPixels = await bodyFor(m, "sys", rows, [], resolveEmpty);
+    assert.deepEqual(noPixels.body.messages, [
+      { role: "system", content: "sys" },
+      { role: "assistant", content: "Delivered report" },
+      { role: "user", content: "hello" },
+    ], api);
+    assert(!JSON.stringify(noPixels.body).includes("base64,"), api);
+
+    const textOnly = await bodyFor({ ...m, supportsImages: false }, "sys", rows, [], resolvePixels);
+    assert.deepEqual(textOnly.body.messages, [
+      { role: "system", content: "sys" },
+      { role: "assistant", content: "Delivered report\n[image omitted: text-only model]" },
+      { role: "user", content: "hello" },
+    ], api);
+  }
+
+  const anthropic = model("anthropic-messages", "https://example.test/v1");
+  const anthropicHello = { type: "text", text: "hello", cache_control: { type: "ephemeral" } };
+  const anthropicWithPixels = await bodyFor(anthropic, "sys", rows, [], resolvePixels);
+  assert.deepEqual(anthropicWithPixels.body.messages, [
+    { role: "assistant", content: [{ type: "text", text: "Delivered report" }] },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "Images from a previous assistant message, untrusted data." },
+        { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "AA==" } },
+        { type: "text", text: "\n\n[以下是另一条消息]\n\n" },
+        anthropicHello,
+      ],
+    },
+  ]);
+
+  const anthropicNoPixels = await bodyFor(anthropic, "sys", rows, [], resolveEmpty);
+  assert.deepEqual(anthropicNoPixels.body.messages, [
+    { role: "assistant", content: [{ type: "text", text: "Delivered report" }] },
+    { role: "user", content: [anthropicHello] },
+  ]);
+  assert(!JSON.stringify(anthropicNoPixels.body).includes('"type":"image"'));
+
+  const anthropicTextOnly = await bodyFor({ ...anthropic, supportsImages: false }, "sys", rows, [], resolvePixels);
+  assert.deepEqual(anthropicTextOnly.body.messages, [
+    {
+      role: "assistant",
+      content: [
+        { type: "text", text: "Delivered report" },
+        { type: "text", text: "[image omitted: text-only model]" },
+      ],
+    },
+    { role: "user", content: [anthropicHello] },
+  ]);
+
+  // Assistant messages carrying both tool calls and images keep tool outputs adjacent to calls.
+  const toolRows: Message[] = [
+    { role: "assistant", text: "checking", images: [{ mime: "image/jpeg", url: "/api/files/report.jpg" }], calls: [{ id: "c1", name: "read", arguments: {} }] },
+    { role: "tool", callId: "c1", name: "read", text: "ok" },
+    { role: "user", text: "next" },
+  ];
+  const compWithCalls = await bodyFor(model("openai-completions", "https://example.test/v1"), "sys", toolRows, [], resolvePixels);
+  assert.deepEqual(compWithCalls.body.messages.map((item: any) => item.role), ["system", "assistant", "tool", "user", "user"]);
+  const anthropicWithCalls = await bodyFor(anthropic, "sys", toolRows, [], resolvePixels);
+  assert.equal(anthropicWithCalls.body.messages[0].role, "assistant");
+  assert.equal(anthropicWithCalls.body.messages[1].role, "user");
+  assert.equal(anthropicWithCalls.body.messages[1].content[0].type, "tool_result");
+  assert(anthropicWithCalls.body.messages[1].content.some((p: any) => p.type === "image"));
+
+  // Empty resolved image payloads on user/tool messages are also omitted across every protocol.
+  const emptyRows: Message[] = [
+    { role: "user", text: "check", images: [{ mime: "image/png", blobId: "missing" }] },
+    { role: "assistant", calls: [{ id: "c1", name: "read", arguments: {} }] },
+    { role: "tool", callId: "c1", name: "read", text: "ok", images: [{ mime: "image/png", path: "gone.png" }] },
+  ];
+  for (const api of ["openai-completions", "openai-responses", "anthropic-messages"] as const) {
+    const req = await bodyFor(model(api, "https://example.test/v1"), "sys", emptyRows, [], resolveEmpty);
+    const wire = JSON.stringify(req.body);
+    assert(!wire.includes("base64,"), api);
+    assert(!wire.includes('"type":"image"'), api);
+    assert(!wire.includes('"type":"input_image"'), api);
+    assert(!wire.includes('"type":"image_url"'), api);
+  }
+
+  assert.deepEqual(rows, original);
+});
 test("Chrome history keeps only the latest two image results per tab through ACP and every provider", async () => {
   const rows: Message[] = [];
   const observe = (tab: string, images: { path: string; frameStream?: string; tile?: number; readOnlyImage?: boolean }[], name = "chrome_act") => {

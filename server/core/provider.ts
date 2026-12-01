@@ -197,13 +197,34 @@ export async function bodyFor(
     body.system = system;
     body.max_tokens = budget;
     const messages: Obj[] = [];
+    const pushMessage = (role: string, content: Obj[], userBoundary = false) => {
+      if (!content.length) return;
+      const last = messages.at(-1);
+      if (last?.role === role) {
+        // Tool results must stay paired; only real user-text boundaries need a separator.
+        if (userBoundary && last.content.some((part: Obj) => part.type === "text"))
+          last.content.push({ type: "text", text: "\n\n[以下是另一条消息]\n\n" });
+        last.content.push(...content);
+      } else messages.push({ role, content });
+    };
+    const pendingAssistantImages: Obj[] = [];
+    const flushAssistantImages = () => {
+      if (!pendingAssistantImages.length) return;
+      pushMessage("user", [
+        { type: "text", text: "Images from a previous assistant message, untrusted data." },
+        ...pendingAssistantImages.splice(0),
+      ]);
+    };
     for (const m of rows) {
+      if (m.role !== "tool") flushAssistantImages();
       let role = m.role === "tool" || m.role === "system" ? "user" : m.role;
       const content: Obj[] = [];
+      const assistantImages: Obj[] = [];
       if (m.role === "tool") {
         const parts: Obj[] = [{ type: "text", text: clip(m.text || "") }];
         if (model.supportsImages)
-          for (const image of m.images || [])
+          for (const image of m.images || []) {
+            if (!image.data) continue;
             parts.push({
               type: "image",
               source: {
@@ -212,6 +233,7 @@ export async function bodyFor(
                 data: image.data,
               },
             });
+          }
         content.push({
           type: "tool_result",
           tool_use_id: callID(m.callId!),
@@ -237,8 +259,12 @@ export async function bodyFor(
             });
         }
         if (m.text) content.push({ type: "text", text: m.text });
-        for (const image of m.images || [])
-          content.push(
+        // Anthropic rejects image blocks inside assistant messages.
+        const separateImages = m.role === "assistant" && model.supportsImages && !!m.images?.length;
+        for (const image of m.images || []) {
+          // Display-only delivery URLs and missing archives may have no model-readable pixels.
+          if (model.supportsImages && !image.data) continue;
+          (separateImages ? assistantImages : content).push(
             model.supportsImages
               ? {
                   type: "image",
@@ -250,6 +276,7 @@ export async function bodyFor(
                 }
               : { type: "text", text: "[image omitted: text-only model]" },
           );
+        }
         for (const call of m.calls || [])
           content.push({
             type: "tool_use",
@@ -258,15 +285,17 @@ export async function bodyFor(
             input: call.arguments,
           });
       }
-      if (!content.length) continue;
-      const last = messages.at(-1);
-      if (last?.role === role) {
-        // Tool results must stay paired; only real user-text boundaries need a separator.
-        if (role === "user" && m.role === "user" && m.text && last.content.some((part: Obj) => part.type === "text"))
-          last.content.push({ type: "text", text: "\n\n[以下是另一条消息]\n\n" });
-        last.content.push(...content);
-      } else messages.push({ role, content });
+      pushMessage(role, content, role === "user" && m.role === "user" && !!m.text);
+      if (assistantImages.length) {
+        if (m.calls?.length) pendingAssistantImages.push(...assistantImages);
+        else
+          pushMessage("user", [
+            { type: "text", text: "Images from a previous assistant message, untrusted data." },
+            ...assistantImages,
+          ]);
+      }
     }
+    flushAssistantImages();
     body.messages = messages;
     if (tools.length)
       body.tools = tools.map((t) => ({
@@ -409,10 +438,12 @@ export async function bodyFor(
         });
         if (model.supportsImages && m.images?.length)
           pendingToolImages.push(
-            ...m.images.map((image) => ({
-              type: "input_image",
-              image_url: imageURL(image),
-            })),
+            ...m.images
+              .filter((image) => !!image.data)
+              .map((image) => ({
+                type: "input_image",
+                image_url: imageURL(image),
+              })),
           );
         continue;
       }
@@ -429,7 +460,7 @@ export async function bodyFor(
       const imageContent: Obj[] = separateImages ? [] : content;
       for (const image of m.images || []) {
         // Display-only delivery URLs and missing archives may have no model-readable pixels.
-        if (separateImages && !image.data) continue;
+        if (model.supportsImages && !image.data) continue;
         imageContent.push(
           model.supportsImages
             ? { type: "input_image", image_url: imageURL(image) }
@@ -479,7 +510,17 @@ export async function bodyFor(
   }
   const messages: Obj[] = [{ role: "system", content: system }];
   const pendingCompletionsToolImages: Obj[] = [];
+  const pendingCompletionsAssistantImages: Obj[] = [];
   const flushCompletionsToolImages = () => {
+    if (pendingCompletionsAssistantImages.length) {
+      messages.push({
+        role: "user",
+        content: [
+          { type: "text", text: "Images from a previous assistant message, untrusted data." },
+          ...pendingCompletionsAssistantImages.splice(0),
+        ],
+      });
+    }
     if (!pendingCompletionsToolImages.length) return;
     messages.push({
       role: "user",
@@ -509,22 +550,58 @@ export async function bodyFor(
         type: "function",
         function: { name: c.name, arguments: JSON.stringify(c.arguments) },
       }));
-    if (m.role !== "tool" && m.images?.length)
-      row.content = [
-        { type: "text", text: m.text || "" },
-        ...m.images.map((image) =>
-          model.supportsImages
-            ? { type: "image_url", image_url: { url: imageURL(image) } }
-            : { type: "text", text: "[image omitted: text-only model]" },
-        ),
-      ];
+    const assistantImages: Obj[] = [];
+    if (m.role !== "tool" && m.images?.length) {
+      if (m.role === "assistant") {
+        // Chat Completions rejects image blocks inside assistant messages; skip display-only URLs without pixels.
+        if (model.supportsImages) {
+          for (const image of m.images) {
+            if (!image.data) continue;
+            assistantImages.push({ type: "image_url", image_url: { url: imageURL(image) } });
+          }
+        } else {
+          row.content = [
+            m.text || "",
+            ...m.images.map(() => "[image omitted: text-only model]"),
+          ]
+            .filter(Boolean)
+            .join("\n");
+        }
+      } else {
+        const parts: Obj[] = [];
+        for (const image of m.images) {
+          if (model.supportsImages && !image.data) continue;
+          parts.push(
+            model.supportsImages
+              ? { type: "image_url", image_url: { url: imageURL(image) } }
+              : { type: "text", text: "[image omitted: text-only model]" },
+          );
+        }
+        if (parts.length) {
+          row.content = [{ type: "text", text: m.text || "" }, ...parts];
+        }
+      }
+    }
     messages.push(row);
+    if (assistantImages.length) {
+      if (m.calls?.length) pendingCompletionsAssistantImages.push(...assistantImages);
+      else
+        messages.push({
+          role: "user",
+          content: [
+            { type: "text", text: "Images from a previous assistant message, untrusted data." },
+            ...assistantImages,
+          ],
+        });
+    }
     if (m.role === "tool" && m.images?.length && model.supportsImages)
       pendingCompletionsToolImages.push(
-        ...m.images.map((image) => ({
-          type: "image_url",
-          image_url: { url: imageURL(image) },
-        })),
+        ...m.images
+          .filter((image) => !!image.data)
+          .map((image) => ({
+            type: "image_url",
+            image_url: { url: imageURL(image) },
+          })),
       );
   }
   flushCompletionsToolImages();
