@@ -18,6 +18,7 @@ import { windowsShell } from "./presence";
 import { explicitShellDirectory, assertShellCommand, isReadOnlyShellProbe } from "./shell-policy";
 import sharp from "sharp";
 import { archiveSlice, formatMultiReadText, formatReadText, readPath, textMultiSlice, textSlice } from "./file-read";
+import { formatXlsxMarkdown, isXlsxExtension, isZipBuffer, parseXlsxBuffer, type MaterializedXlsxImage } from "./xlsx";
 import { formatMutateText, mutateFile } from "./file-edit";
 import { formatPolarisText, runPolaris } from "./polaris";
 import { materializeSkill, skillEntry, skillKind } from "./skills";
@@ -336,11 +337,15 @@ export class Tools {
       ...(browser ? structuredClone(CHROME_TOOL_DEFINITIONS) : []),
       schema(
         "read",
-        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts. Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
+        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts; .xlsx/.xlsm workbooks are parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to read one worksheet, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
         {
           path: string,
           offset: positive,
           limit: positive,
+          sheet: {
+            type: "string",
+            description: "Optional worksheet name or 1-based sheet index when reading an .xlsx/.xlsm spreadsheet.",
+          },
           ranges: {
             type: "array",
             minItems: 1,
@@ -1590,6 +1595,17 @@ export class Tools {
           url: `/api/blobs/${match[1]}`,
         });
       }
+      if (
+        blob.mime === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ||
+        blob.mime === "application/vnd.ms-excel.sheet.macroEnabled.12" ||
+        ((blob.mime === "application/zip" || blob.mime === "application/octet-stream") && isZipBuffer(blob.data))
+      ) {
+        try {
+          return await this.readXlsxData(Buffer.from(blob.data), `/api/blobs/${match[1]}`, a);
+        } catch (err) {
+          if (blob.mime !== "application/zip" && blob.mime !== "application/octet-stream") throw err;
+        }
+      }
       assert(!parseImageCrop(a.crop), "crop is only supported for image files");
       return {
         value: { path: a.path, url: `/api/blobs/${match[1]}` },
@@ -1643,6 +1659,7 @@ export class Tools {
     const extension = extname(path).toLowerCase();
     const isImageExt = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".jfif"].includes(extension);
     const MAX_IMAGE_FILE_BYTES = 128 << 20;
+    const MAX_XLSX_FILE_BYTES = 100 << 20;
     if (isImageExt) {
       assert(st.size <= MAX_IMAGE_FILE_BYTES, "Image exceeds 128MiB");
       if (!local && !cloud && st.size > (25 << 20)) {
@@ -1650,6 +1667,11 @@ export class Tools {
       }
       const data = local?.data || await fs.readFile(path);
       return this.readImageData(data, path, a.crop);
+    }
+    if (isXlsxExtension(extension)) {
+      assert(st.size <= MAX_XLSX_FILE_BYTES, "XLSX workbook exceeds 100MiB");
+      const data = local?.data || await fs.readFile(path);
+      return this.readXlsxData(data, path, a);
     }
     if (st.size > (32 << 20)) {
       if (st.size <= MAX_IMAGE_FILE_BYTES && !cloud) {
@@ -1676,6 +1698,11 @@ export class Tools {
     if (sniffImageBytes(rawData)) {
       return this.readImageData(rawData, path, a.crop);
     }
+    if (isZipBuffer(rawData)) {
+      try {
+        return await this.readXlsxData(rawData, path, a);
+      } catch {}
+    }
     assert(!parseImageCrop(a.crop), "crop is only supported for image files");
     const content = new TextDecoder("utf-8", { fatal: true }).decode(rawData);
     assert(!content.includes("\0"), "Not a UTF-8 text file");
@@ -1685,6 +1712,104 @@ export class Tools {
     }
     const sliced = textSlice(content, a.offset, a.limit);
     return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset) };
+  }
+  private async readXlsxData(
+    data: Buffer | Uint8Array,
+    path: string,
+    a: Obj,
+  ): Promise<Outcome> {
+    assert(!parseImageCrop(a.crop), "crop is only supported for image files; inspect an extracted /api/blobs/... image ref instead");
+    const wb = parseXlsxBuffer(data);
+    const sheetQuery = typeof a.sheet === "string" ? a.sheet.trim() : "";
+
+    // Select media keys to materialize (only needed sheets when `sheet` is specified).
+    let neededMediaKeys: string[];
+    if (sheetQuery) {
+      const lower = sheetQuery.toLowerCase();
+      const matched =
+        wb.sheets.filter((s) => s.name === sheetQuery) ||
+        [];
+      const resolved = matched.length
+        ? matched
+        : wb.sheets.filter((s) => s.name.toLowerCase() === lower).length
+          ? wb.sheets.filter((s) => s.name.toLowerCase() === lower)
+          : /^\d+$/.test(sheetQuery) && wb.sheets.some((s) => s.index === Number(sheetQuery))
+            ? wb.sheets.filter((s) => s.index === Number(sheetQuery))
+            : wb.sheets.filter((s) => s.name.toLowerCase().includes(lower));
+      if (!resolved.length) {
+        const names = wb.sheets.map((s) => `${s.index}:${s.name}`).join(", ");
+        throw Error(`Worksheet "${sheetQuery}" not found. Available sheets: ${names}`);
+      }
+      const keySet = new Set<string>();
+      for (const s of resolved) {
+        for (const im of s.images) keySet.add(im.mediaPath.toLowerCase());
+      }
+      neededMediaKeys = [...keySet];
+    } else {
+      neededMediaKeys = [...wb.media.keys()];
+    }
+
+    const imagesByMedia = new Map<string, MaterializedXlsxImage>();
+    const BATCH = 8;
+    for (let i = 0; i < neededMediaKeys.length; i += BATCH) {
+      const chunk = neededMediaKeys.slice(i, i + BATCH);
+      await Promise.all(
+        chunk.map(async (key) => {
+          const entry = wb.media.get(key);
+          if (!entry) return;
+          const buf = Buffer.from(entry.data);
+          let width: number | undefined;
+          let height: number | undefined;
+          try {
+            const meta = await sharp(buf, { limitInputPixels: 512_000_000, sequentialRead: true }).metadata();
+            if (meta.width && meta.height) {
+              width = meta.width;
+              height = meta.height;
+            }
+          } catch {}
+          const blobId = await this.engine.store.blob(entry.mime, buf);
+          await this.engine.store.grantBlob(blobId, this.session.id);
+          imagesByMedia.set(key, {
+            url: `/api/blobs/${blobId}`,
+            mime: entry.mime,
+            width,
+            height,
+          });
+        }),
+      );
+    }
+
+    const formatted = formatXlsxMarkdown(wb, {
+      path,
+      sheet: sheetQuery || undefined,
+      imagesByMedia,
+    });
+    if (Array.isArray(a.ranges) && a.ranges.length > 0) {
+      const multi = textMultiSlice(formatted.text, a.ranges);
+      return {
+        value: {
+          path,
+          format: "xlsx",
+          sheets: formatted.allSheets,
+          selectedSheets: formatted.selectedSheets,
+          imageCount: formatted.imageCount,
+          ...multi,
+        },
+        text: formatMultiReadText(multi),
+      };
+    }
+    const sliced = textSlice(formatted.text, a.offset, a.limit);
+    return {
+      value: {
+        path,
+        format: "xlsx",
+        sheets: formatted.allSheets,
+        selectedSheets: formatted.selectedSheets,
+        imageCount: formatted.imageCount,
+        ...sliced,
+      },
+      text: formatReadText(sliced, a.offset),
+    };
   }
   private async readImageData(
     input: Buffer | { filePath: string; fileSize: number },

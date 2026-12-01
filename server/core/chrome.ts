@@ -1345,15 +1345,66 @@ export class Chrome {
       if (kind === "type")
         await this.cdp(tag, "Input.insertText", { text: a.text });
       else {
+        const isCopy = /^(Ctrl|Control|Meta|Cmd)\+C$/i.test(a.key);
+        if (isCopy) {
+          let origin: string | undefined;
+          try {
+            const u = new URL(o.pages[0]?.url || "");
+            if (u.protocol === "http:" || u.protocol === "https:") origin = u.origin;
+          } catch {}
+          if (origin) {
+            await this.cdp(tag, "Browser.grantPermissions", {
+              permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+              origin,
+            }).catch(() => {});
+          }
+        }
         await this.key(tag, a.key);
-        if (/^(Ctrl|Control)\+C$/.test(a.key)) {
+        if (isCopy) {
           try {
             const copied = await this.evaluate(
               tag,
               o.frames[progress.focus?.frame || 0],
-              `navigator.clipboard.readText()`,
+              `(async () => {
+                let text = "";
+                const htmlImages = [];
+                let ok = false;
+                if (navigator.clipboard?.read) {
+                  try {
+                    const items = await navigator.clipboard.read();
+                    for (const item of items) {
+                      if (!text && item.types.includes("text/plain")) {
+                        text = await (await item.getType("text/plain")).text();
+                        ok = true;
+                      }
+                      if (item.types.includes("text/html")) {
+                        const html = await (await item.getType("text/html")).text();
+                        const re = /<img\\b[^>]*\\bsrc\\s*=\\s*(?:"([^"]+)"|'([^']+)')/gi;
+                        let m;
+                        while ((m = re.exec(html)) && htmlImages.length < 60) {
+                          const raw = (m[1] || m[2] || "").trim();
+                          if (!raw || raw.startsWith("data:image/gif;base64,R0lGOD")) continue;
+                          try {
+                            const resolved = new URL(raw, location.href).href;
+                            if (/^https?:\\/\\//i.test(resolved) && !htmlImages.includes(resolved)) htmlImages.push(resolved);
+                          } catch {}
+                        }
+                        ok = true;
+                      }
+                    }
+                  } catch {}
+                }
+                if (!ok) text = await navigator.clipboard.readText();
+                const MAX = 128 * 1024;
+                const truncated = text.length > MAX;
+                return {
+                  text: truncated ? text.slice(0, MAX) : text,
+                  ...(truncated ? { truncated: true, totalChars: text.length } : {}),
+                  ...(htmlImages.length ? { htmlImages } : {}),
+                };
+              })()`,
             );
-            progress.clipboard = { text: copied };
+            progress.clipboard = copied && typeof copied === "object" ? copied : { text: String(copied ?? "") };
           } catch {
             progress.clipboard = {
               unavailable: true,
@@ -1996,11 +2047,25 @@ export class Chrome {
           if (res.error) out.error = res.error;
           if (args.notes !== undefined) out.notes = args.notes;
           if (openedVisible.length) out.openedTabs = compactBrowserTabs(openedVisible);
-          if (res.ok && mappedSteps.some((s) => s.op === "press" && /^(Ctrl|Control|Meta|Cmd)\+C$/i.test(String(s.key || "")))) {
+          if (res.clipboard && typeof res.clipboard === "object") {
+            out.clipboard = res.clipboard;
+          } else if (res.ok && mappedSteps.some((s) => s.op === "press" && /^(Ctrl|Control|Meta|Cmd)\+C$/i.test(String(s.key || "")))) {
             try {
               const clipRes = await this.bridge.request("eval", { tabTag: finalTag, code: "navigator.clipboard.readText()", withView: false }, AbortSignal.timeout(1500));
-              if (clipRes?.ok && typeof clipRes.value === "string") out.clipboard = { text: clipRes.value };
-            } catch {}
+              if (clipRes?.ok && typeof clipRes.value === "string") {
+                out.clipboard = { text: clipRes.value };
+              } else {
+                out.clipboard = {
+                  unavailable: true,
+                  notice: `剪贴板读取失败（${clipRes?.error || "permission denied"}）；若为在线表格，请优先通过菜单导出为 .xlsx 后用 read 读取`,
+                };
+              }
+            } catch (e: any) {
+              out.clipboard = {
+                unavailable: true,
+                notice: `剪贴板读取失败（${String(e?.message || e || "timeout")}）；若为在线表格，请优先通过菜单导出为 .xlsx 后用 read 读取`,
+              };
+            }
           }
 
           const trail = mappedSteps

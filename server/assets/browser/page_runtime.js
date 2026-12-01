@@ -1,4 +1,4 @@
-// Nova Browser Page Runtime v7 (CDP Isolated World "nova", zero page globals).
+// Nova Browser Page Runtime v8 (CDP Isolated World "nova", zero page globals).
 // Provides:
 //   - Sleek Obsidian Cyber-Blade virtual mouse cursor (appears as soon as a session begins
 //     operating, stays continuously visible across clicks/waits/screenshots/navigations with zero blink,
@@ -10,7 +10,7 @@
 //     + safe blank outsidePoint finder (works in top frame AND nested iframes)
 //   - SPA primary scroll-container detector + guaranteed-effective scroll helper (top frame & iframes)
 (() => {
-  if (globalThis.__novaBrowser?.v === 7) return;
+  if (globalThis.__novaBrowser?.v === 8) return;
 
   const IGNORE = '[data-nova-ignore]';
   const isTop = window.top === window;
@@ -825,6 +825,26 @@
     return { el: se, rect: [0, 0, vw, vh], isDocument: true };
   }
 
+  function findPrimaryCanvas(vw, vh) {
+    let best = null;
+    let bestArea = 0;
+    const canvases = document.querySelectorAll('canvas');
+    for (const cv of canvases) {
+      if (isIgnored(cv)) continue;
+      const r = cv.getBoundingClientRect();
+      const l = clamp(r.left, 0, vw), t = clamp(r.top, 0, vh);
+      const ri = clamp(r.right, 0, vw), b = clamp(r.bottom, 0, vh);
+      const w = ri - l, h = b - t;
+      if (w < vw * 0.4 || h < vh * 0.35) continue;
+      const area = w * h;
+      if (area > bestArea) {
+        bestArea = area;
+        best = { x: Math.round((l + ri) * 0.5), y: Math.round((t + b) * 0.5), width: Math.round(w), height: Math.round(h) };
+      }
+    }
+    return best;
+  }
+
   function scrollTarget(id) {
     const vw = innerWidth || 1, vh = innerHeight || 1;
     let el = id !== undefined && id !== null ? nodes.get(Number(id))?.ref?.deref() : primaryScrollerRef?.deref();
@@ -849,7 +869,14 @@
       el = findPrimaryScroller(scrollables, vw, vh).el;
     }
     if (!el || el === document.scrollingElement || el === document.documentElement || el === document.body) {
-      return { x: Math.round(vw * 0.5), y: Math.round(vh * 0.5), top: Math.round(scrollY), left: Math.round(scrollX), maxY: Math.max(0, Math.round((document.scrollingElement?.scrollHeight || vh) - vh)) };
+      const maxY = Math.max(0, Math.round((document.scrollingElement?.scrollHeight || vh) - vh));
+      if (maxY === 0 && (id === undefined || id === null)) {
+        const canvas = findPrimaryCanvas(vw, vh);
+        if (canvas) {
+          return { x: canvas.x, y: canvas.y, top: Math.round(scrollY), left: Math.round(scrollX), maxY: 0, canvasScroll: true };
+        }
+      }
+      return { x: Math.round(vw * 0.5), y: Math.round(vh * 0.5), top: Math.round(scrollY), left: Math.round(scrollX), maxY };
     }
     const r = el.getBoundingClientRect();
     const l = clamp(r.left, 0, vw), t = clamp(r.top, 0, vh);
@@ -877,7 +904,78 @@
       else el.scrollBy({ top: dy, left: dx, behavior: 'instant' });
       [curTop, curLeft, maxY] = readPos();
     }
-    return { beforeTop, afterTop: curTop, beforeLeft, afterLeft: curLeft, maxY };
+    const canvasScroll = isDoc && maxY === 0 && (id === undefined || id === null) && !!findPrimaryCanvas(innerWidth || 1, innerHeight || 1);
+    return { beforeTop, afterTop: curTop, beforeLeft, afterLeft: curLeft, maxY, ...(canvasScroll ? { canvasScroll: true } : {}) };
+  }
+
+  function extractHtmlImages(html) {
+    if (!html || typeof html !== 'string') return [];
+    const seen = new Set();
+    const urls = [];
+    const re = /<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+    let m;
+    while ((m = re.exec(html)) && urls.length < 60) {
+      const raw = (m[1] || m[2] || '').trim();
+      if (!raw || raw.startsWith('data:image/gif;base64,R0lGOD')) continue;
+      let resolved = raw;
+      if (!/^https?:\/\//i.test(resolved) && !/^data:/i.test(resolved)) {
+        try { resolved = new URL(raw, location.href).href; } catch { continue; }
+      }
+      if (!/^https?:\/\//i.test(resolved)) continue;
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        urls.push(resolved);
+      }
+    }
+    return urls;
+  }
+
+  async function readClipboardPayload() {
+    let text = '';
+    let htmlImages = [];
+    let readOk = false;
+    let errMsg = '';
+    if (navigator.clipboard?.read) {
+      try {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          if (!text && item.types.includes('text/plain')) {
+            const blob = await item.getType('text/plain');
+            text = await blob.text();
+            readOk = true;
+          }
+          if (item.types.includes('text/html')) {
+            const blob = await item.getType('text/html');
+            const html = await blob.text();
+            const imgs = extractHtmlImages(html);
+            for (const u of imgs) {
+              if (!htmlImages.includes(u) && htmlImages.length < 60) htmlImages.push(u);
+            }
+            readOk = true;
+          }
+        }
+      } catch (e) {
+        errMsg = String(e?.message || e);
+      }
+    }
+    if (!readOk && navigator.clipboard?.readText) {
+      try {
+        text = await navigator.clipboard.readText();
+        readOk = true;
+      } catch (e) {
+        if (!errMsg) errMsg = String(e?.message || e);
+      }
+    }
+    if (!readOk) return { ok: false, error: errMsg || 'clipboard unavailable' };
+    const MAX_TEXT = 128 * 1024;
+    const totalChars = text.length;
+    const truncated = totalChars > MAX_TEXT;
+    return {
+      ok: true,
+      text: truncated ? text.slice(0, MAX_TEXT) : text,
+      ...(truncated ? { truncated: true, totalChars } : {}),
+      ...(htmlImages.length ? { htmlImages } : {}),
+    };
   }
 
   function observe(opts = {}) {
@@ -1504,7 +1602,7 @@
   }
 
   const api = {
-    v: 7,
+    v: 8,
     observe,
     resolve,
     selectOption,
@@ -1514,6 +1612,7 @@
     overlayState,
     scrollTarget,
     verifyOrFallbackScroll,
+    readClipboardPayload,
     waitQuiet,
     detectSkeleton,
     waitContent,

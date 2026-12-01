@@ -924,6 +924,7 @@ async function doAct(tab, args, budgetOrExpiresAt) {
   let mayNavigate = false;
   let anyDispatched = false;
   let executed;
+  let clipboard;
 
   for (const step of steps) {
     let stepDispatched = false;
@@ -1061,16 +1062,54 @@ async function doAct(tab, args, budgetOrExpiresAt) {
         await sleep(60);
         const after = await evalFrame(tab.id, targetSid, targetFid,
           `__novaBrowser.verifyOrFallbackScroll(${targetId === null ? 'null' : targetId},${dx},${dy},${beforeTop},${beforeLeft})`, { budget }).catch(() => null);
-        if (after && Number.isFinite(after.afterTop)) {
+        if ((after?.canvasScroll || info?.canvasScroll) && Number(after?.maxY ?? info?.maxY ?? 0) === 0) {
+          actions.push(`scrolled canvas dx=${dx} dy=${dy} (canvas manages viewport; check screenshot or use export/name-box/PageDown)`);
+        } else if (after && Number.isFinite(after.afterTop)) {
           actions.push(`scrolled y: ${after.beforeTop} -> ${after.afterTop}/${after.maxY}`);
         } else {
           actions.push(`scrolled dx=${dx} dy=${dy}`);
         }
       } else if (step.op === 'press') {
         if (String(step.key || '').toLowerCase() === 'enter') mayNavigate = true;
+        const isCopy = /^(Ctrl|Control|Meta|Cmd)\+C$/i.test(String(step.key || '').trim());
+        if (isCopy) {
+          let origin;
+          try {
+            const u = new URL(tab.url || '');
+            if (u.protocol === 'http:' || u.protocol === 'https:') origin = u.origin;
+          } catch {}
+          if (origin) {
+            await cdp(tab.id, 'Browser.grantPermissions', {
+              permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
+              origin,
+            }).catch(() => {});
+          }
+        }
         stepDispatched = true; anyDispatched = true;
         await pressKey(tab.id, step.key, true, budget);
         actions.push(`pressed ${step.key}`);
+        if (isCopy && st.mainFrameId) {
+          await sleep(120);
+          const clipVal = await evalFrame(
+            tab.id,
+            null,
+            st.mainFrameId,
+            '__novaBrowser.readClipboardPayload ? __novaBrowser.readClipboardPayload() : navigator.clipboard.readText().then(text => ({ ok: true, text })).catch(e => ({ ok: false, error: String(e?.message || e) }))',
+            { timeoutMs: Math.min(2000, budget.remaining(2000, viewReserveMs)), budget },
+          ).catch(err => ({ ok: false, error: String(err?.message || err) }));
+          if (clipVal && clipVal.ok) {
+            clipboard = {
+              text: typeof clipVal.text === 'string' ? clipVal.text : '',
+              ...(clipVal.truncated ? { truncated: true, totalChars: clipVal.totalChars } : {}),
+              ...(Array.isArray(clipVal.htmlImages) && clipVal.htmlImages.length ? { htmlImages: clipVal.htmlImages } : {}),
+            };
+          } else {
+            clipboard = {
+              unavailable: true,
+              notice: `剪贴板读取失败（${clipVal?.error || 'permission denied'}）；若为在线表格，请优先通过菜单导出为 .xlsx 后用 read 读取`,
+            };
+          }
+        }
       } else if (step.op === 'dismiss') {
         mayNavigate = true;
         let ovRoute = null;
@@ -1205,6 +1244,7 @@ async function doAct(tab, args, budgetOrExpiresAt) {
     actions,
     openedTabs,
     view,
+    ...(clipboard !== undefined ? { clipboard } : {}),
     actionMs: Date.now() - started,
     ...(budget.cursorMs > 0 ? { cursorMs: budget.cursorMs } : {}),
   };

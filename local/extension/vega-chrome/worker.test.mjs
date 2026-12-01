@@ -1365,3 +1365,68 @@ test('ws transport executes different-tab commands and concurrent opens in paral
   fakeWs.close();
   await transportDone;
 });
+
+test('worker press Ctrl+C grants clipboard permissions and returns TSV text + htmlImages', async () => {
+  const { scope, cdpCalls } = createHarness({
+    onCdp: async (method, params) => {
+      const expr = String(params?.expression || '');
+      if (method === 'Browser.grantPermissions') {
+        return {};
+      }
+      if (method === 'Runtime.evaluate' && expr.includes('readClipboardPayload')) {
+        return {
+          result: {
+            value: {
+              ok: true,
+              text: '组件类型\t问题描述\t优先级\n可视化图表\thover态不统一\tP0',
+              htmlImages: ['https://doc.weixin.qq.com/img/row18.png'],
+            },
+          },
+        };
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const res = await scope.__exec('act', {
+    tabTag: tabs[0].tag,
+    steps: [{ op: 'press', key: 'Ctrl+C' }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(res.ok, true);
+  assert.ok(
+    cdpCalls.some(([m, p]) => m === 'Browser.grantPermissions' && p.permissions?.includes('clipboardReadWrite')),
+    'Ctrl+C must grant clipboardReadWrite permission before reading clipboard',
+  );
+  assert.equal(res.clipboard?.text, '组件类型\t问题描述\t优先级\n可视化图表\thover态不统一\tP0');
+  assert.deepEqual(res.clipboard?.htmlImages, ['https://doc.weixin.qq.com/img/row18.png']);
+});
+
+test('worker scroll reports canvasScroll guidance instead of misleading 0 -> 0/0 on canvas-dominated pages', async () => {
+  const { scope, cdpCalls } = createHarness({
+    onCdp: async (method, params) => {
+      const expr = String(params?.expression || '');
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.scrollTarget(')) {
+        return { result: { value: { x: 700, y: 450, top: 0, left: 0, maxY: 0, canvasScroll: true } } };
+      }
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.verifyOrFallbackScroll(')) {
+        return { result: { value: { beforeTop: 0, afterTop: 0, beforeLeft: 0, afterLeft: 0, maxY: 0, canvasScroll: true } } };
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const res = await scope.__exec('act', {
+    tabTag: tabs[0].tag,
+    steps: [{ op: 'scroll', dy: 480 }],
+    viewOpts: { screenshot: false },
+  });
+  assert.equal(res.ok, true);
+  assert.match(res.actions[0], /scrolled canvas dx=0 dy=480/);
+  assert.ok(!res.actions[0].includes('0 -> 0/0'), 'must not report misleading DOM 0 -> 0/0 for canvas scroll');
+  assert.ok(cdpCalls.some(([m, p]) => m === 'Input.dispatchMouseEvent' && p.type === 'mouseWheel' && p.x === 700 && p.y === 450 && p.deltaY === 480));
+});
