@@ -220,6 +220,7 @@ const employee = ref({
   employeeTaskFilter = ref("active"),
   employeeTaskFocus = ref(""),
   employeeSaving = ref(false),
+  employeeSleepSaving = ref(false),
   employeeDeleting = ref(false), employeeResetting = ref(""),
   workRailOpen = ref(false),
   employeeMenu = ref(null),
@@ -350,14 +351,16 @@ const visibleEmployeeTasks = computed(() =>
     : runningTasks.value,
 );
 const employeeStatus = computed(() =>
-  attentionTasks.value.length ? "需要你处理"
+  employee.value.sleeping ? "睡眠中"
+    : attentionTasks.value.length ? "需要你处理"
     : runningTasks.value.length ? "正在工作"
     : waitingTasks.value.length ? "等待中"
     : "随时待命",
 );
 const employeeTabs = computed(() => [['chat', '对话'], ['tasks', '任务'], ['schedule', '日程表'], ['thoughts', '思绪'], ...(employee.value.canManage ? [['browser', '浏览器']] : []), ['memories', '记忆'], ['capabilities', '技能 / MCP'], ...(employee.value.canManage ? [['settings', '设置']] : [])]);
 const employeeTone = computed(() =>
-  attentionTasks.value.length ? "warn"
+  employee.value.sleeping ? "idle"
+    : attentionTasks.value.length ? "warn"
     : runningTasks.value.length ? "info"
     : waitingTasks.value.length ? "idle"
     : "ok",
@@ -1090,6 +1093,7 @@ function handleEvent(event) {
           inProgressTasks: event.data.inProgressTasks ?? entry.inProgressTasks,
           attentionTasks: event.data.attentionTasks ?? entry.attentionTasks,
           waitingTasks: event.data.waitingTasks ?? entry.waitingTasks,
+          ...(typeof event.data.sleeping === "boolean" ? { sleeping: event.data.sleeping } : {}),
         });
       }
       activeTaskCount.value = employees.value.reduce((count, e) => count + (e.activeTasks || 0), 0);
@@ -1268,7 +1272,7 @@ function finishSummon(openSettings = false) {
 async function deleteEmployee() {
   if (employeeDeleting.value || !employee.value.id) return;
   const id = employee.value.id, name = employee.value.name, owner = user.value.id;
-  if (!confirm(`永久删除「${name}」？\n\n将删除这位热心市民的记忆、所有任务和执行会话，并清除浏览器登录数据；「设置 → 密码本」里仅授权给这位热心市民的条目也会删除。项目文件不会删除；已提交的外部作业不会自动取消。此操作不可撤销。`)) return;
+  if (!confirm(`永久删除「${name}」？\n\n将彻底清理这位热心市民的定时任务、思绪、任务、会话、记忆、技能/MCP，以及「设置 → 密码本」里仅授权给这位热心市民的条目；历史 Token 统计记录会保留。项目文件不会删除；已提交的外部作业不会自动取消。此操作不可撤销。`)) return;
   employeeDeleting.value = true;
   try {
     await api(`/employees/${id}?confirmed=true`, "DELETE");
@@ -1567,6 +1571,20 @@ async function saveEmployeeSettings() {
     if (selectedEmployee.value === id) employee.value = updated;
   }); } finally { employeeSaving.value = false; }
 }
+async function toggleEmployeeSleep(next) {
+  if (employeeSleepSaving.value || employeeDeleting.value || !employee.value.id) return;
+  const id = employee.value.id;
+  employeeSleepSaving.value = true;
+  try { await attempt(async () => {
+    await control({ action: "settings", sleeping: !!next });
+    const entry = employees.value.find((e) => e.id === id);
+    if (entry) entry.sleeping = !!next;
+    const updated = await api(`/employees/${id}?stepSummaries=1`);
+    if (selectedEmployee.value === id) employee.value = updated;
+    thoughtsRevision.value++;
+    toast(next ? "已开启睡眠模式，所有功能已暂停" : "已关闭睡眠模式，热心市民已唤醒");
+  }); } finally { employeeSleepSaving.value = false; }
+}
 
 onBeforeUnmount(() => {
   closed = true;
@@ -1788,7 +1806,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
             :employee="employee"
             :status="employeeStatus"
             :tone="employeeTone"
-            :working="activeTasks.some((task) => task.status === 'running')"
+            :working="!employee.sleeping && activeTasks.some((task) => task.status === 'running')"
             :tabs="employeeTabs"
             :tab="employeeTab"
             :counts="employeeCounts"
@@ -1807,7 +1825,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
               <button v-if="attentionTasks.length && !workPanelVisible" type="button" class="attention-strip" @click="attentionTasks.length === 1 ? openEmployeeTask(attentionTasks[0].id) : showTasks('attention')">
                 <Icon name="hand" :size="16" /><span><strong>{{ attentionTasks.length }} 项需要你处理</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
               </button>
-              <EmployeeChat :key="user.id + ':' + selectedEmployee" :api="api" :user-id="user.id" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" :readonly="!canExecute" :composer="employeeComposers[selectedEmployee]" :revision="employeeSessionVersion" :event="employeeEvent" :tasks="employee.tasks" :remember="employee.canManage ? saveMemory : undefined" @task="openEmployeeTask" />
+              <EmployeeChat :key="user.id + ':' + selectedEmployee" :api="api" :user-id="user.id" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" :readonly="!canExecute" :sleeping="!!employee.sleeping" :can-manage="!!employee.canManage" :composer="employeeComposers[selectedEmployee]" :revision="employeeSessionVersion" :event="employeeEvent" :tasks="employee.tasks" :remember="employee.canManage ? saveMemory : undefined" @task="openEmployeeTask" @open-settings="employeeTab = 'settings'" />
             </div>
             <button v-if="workPanelVisible && !wide" type="button" class="panel-backdrop" aria-label="关闭当前工作" tabindex="-1" @click="workRailOpen = false"></button>
             <WorkPanel v-if="workPanelVisible" :key="selectedEmployee" :employee-id="selectedEmployee" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :overlay="!wide" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @close="wide ? (workPanelHidden = true) : (workRailOpen = false)" />
@@ -1843,6 +1861,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
             :api="api"
             :employee-id="selectedEmployee"
             :can-manage="!!employee.canManage && canExecute"
+            :sleeping="!!employee.sleeping"
             :revision="employeeSessionVersion"
             @open-task="openEmployeeTask"
             @inspect="openEmployee($event)"
@@ -1859,7 +1878,8 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
             :avatar="employee.avatar"
             :can-manage="!!employee.canManage"
             :readonly="!canExecute"
-            :working="activeTasks.some((task) => task.status === 'running')"
+            :sleeping="!!employee.sleeping"
+            :working="!employee.sleeping && activeTasks.some((task) => task.status === 'running')"
             :revision="thoughtsRevision"
             @chat="chatFromThought"
             @action="openThoughtAction"
@@ -1874,9 +1894,11 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
             :employee="employee"
             :api="api"
             :saving="employeeSaving"
+            :sleep-saving="employeeSleepSaving"
             :deleting="employeeDeleting"
             :resetting="employeeResetting"
             @save="saveEmployeeSettings"
+            @toggle-sleep="toggleEmployeeSleep"
             @delete="deleteEmployee"
             @reset="resetEmployee"
             @avatar="selectedEmployee === $event.employeeId && (employee.avatar = $event.avatar)"

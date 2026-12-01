@@ -40,11 +40,11 @@ export async function installBrowserExtension(
   const path = extensionPath(input.path);
   const mine = await filterAsync(
     await deps.engine.employee.all(),
-    async (employee) => !employee.deleting && await employee.manageable(owner),
+    async (employee) => !employee.deleting && !(await (employee.profile ? employee.profile() : employee.state()))?.sleeping && await employee.manageable(owner),
   );
   assert(
     mine.length,
-    "没有可用的热心市民：请在「热心市民」里新建一位，或等删除操作完成，再点一次「更新浏览器扩展」。",
+    "没有可用的热心市民：请在「热心市民」里新建一位、关闭睡眠模式，或等删除操作完成，再点一次「更新浏览器扩展」。",
   );
   const employee = mine[0];
   const name = async () => (await employee.state()).name;

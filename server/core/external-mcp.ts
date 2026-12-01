@@ -195,6 +195,20 @@ export async function externalMcpApi(engine: Engine, user: User, method: string,
   check(false, 404, "配置不存在");
 }
 
+/** 删除热心市民时清理对外 MCP 配置中残留的绑定 ID。 */
+export async function dropEmployeeExternalMcp(store: Store, ownerId: string, employeeId: string) {
+  if (!employeeId) return;
+  for (const record of await store.objects<ExternalMcpRecord>(KIND)) {
+    if (ownerId && record.ownerId !== ownerId) continue;
+    if (!record.employees?.includes(employeeId)) continue;
+    await store.save(KIND, record.id, {
+      ...record,
+      employees: record.employees.filter((id) => id !== employeeId),
+      updatedAt: Date.now(),
+    });
+  }
+}
+
 /** Header token only. Query strings are ignored so the secret is not part of the URL. */
 export function tokenFromHeaders(headers: Headers) {
   const authorization = headers.get("authorization") || "";
@@ -329,6 +343,7 @@ export async function sendExternalMessage(engine: Engine, user: User, record: Ex
   }
   const employee = (await engine.employee.all()).find((item) => item.employeeId === target.id);
   check(employee && await employee.accessible(user) && !employee.deleting && !employee.resetting, 404, "热心市民不存在");
+  const sleeping = Boolean((await employee.profile()).sleeping);
   const session = await employee.chat(user.id);
   const before = await engine.store.lastSeq(session.id);
   const clientMessageId = id("m");
@@ -342,7 +357,10 @@ export async function sendExternalMessage(engine: Engine, user: User, record: Ex
   }
   return {
     ok: true,
-    summary: `已把消息发给热心市民「${target.name}」。用 read_reply 查看回复。`,
+    ...(sleeping ? { sleeping: true } : {}),
+    summary: sleeping
+      ? `热心市民「${target.name}」正在睡眠中，消息已送达但不会触发回复。`
+      : `已把消息发给热心市民「${target.name}」。用 read_reply 查看回复。`,
     target, sentSeq: sentSeq ?? null, afterSeq: sentSeq ?? before,
   };
 }

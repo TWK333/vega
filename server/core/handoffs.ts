@@ -126,6 +126,31 @@ export class TaskHandoffs {
   async record(taskId: string) {
     return this.deps.store.object<HandoffRecord>(RECORD, taskId);
   }
+  /** 删除热心市民时移除其全部任务接力记录，返回待清理的云端目录清单。 */
+  async dropEmployee(employeeId: string, taskIds: string[] = []): Promise<HandoffRecord[]> {
+    const ids = new Set(taskIds.filter(Boolean));
+    const dropped: HandoffRecord[] = [];
+    for (const record of (await this.deps.store.objects<HandoffRecord>(RECORD)) || []) {
+      if (record.employeeId !== employeeId && !ids.has(record.taskId)) continue;
+      await this.deps.store.remove(RECORD, record.taskId);
+      dropped.push(record);
+    }
+    return dropped;
+  }
+  /** 提交后清理已删除热心市民的云端接力工作区与影子检查点目录。 */
+  async cleanupCloud(records: HandoffRecord[]) {
+    for (const record of records) {
+      const cloud = record.ownerId ? this.deps.cloud(record.ownerId) : undefined;
+      if (!cloud) continue;
+      for (const dir of [record.cloudCwd, record.shadowCwd]) {
+        if (!dir) continue;
+        const normalized = dir.replaceAll("\\", "/");
+        if (normalized.includes(`/${CLOUD_ROOT}/`) || normalized.includes(`/${CHECKPOINT_ROOT}/`)) {
+          await cloud.removeDir(dir).catch(() => {});
+        }
+      }
+    }
+  }
   async policy(employeeId: string): Promise<HandoffPolicy> {
     const employee = await this.deps.employeeFor(employeeId);
     const state = await employee.state({ runs: false });
@@ -384,7 +409,7 @@ export class TaskHandoffs {
   async backHome(ownerId?: string) {
     for (const employee of await this.deps.employees()) {
       const state = await employee.state({ runs: false });
-      if (ownerId && state.ownerId !== ownerId) continue;
+      if ((ownerId && state.ownerId !== ownerId) || state.sleeping) continue;
       for (const task of state.tasks) {
         if (ended(task.status)) continue;
         const record = await this.record(task.id);
@@ -404,7 +429,7 @@ export class TaskHandoffs {
     const employees = await this.deps.employees();
     for (const employee of employees) {
       const state = await employee.state({ runs: false });
-      if (ownerId && state.ownerId !== ownerId) continue;
+      if ((ownerId && state.ownerId !== ownerId) || state.sleeping) continue;
       for (const task of state.tasks) {
         if (ended(task.status)) continue;
         const record = await this.record(task.id);
@@ -526,7 +551,7 @@ export class TaskHandoffs {
     const employees = await this.deps.employees();
     for (const employee of employees) {
       const state = await employee.state({ runs: false });
-      if (ownerId && state.ownerId !== ownerId) continue;
+      if ((ownerId && state.ownerId !== ownerId) || state.sleeping) continue;
       const policy = await this.policy(employee.employeeId);
       // 默认接管：客户端退出或改到服务端优先后就在云端继续，不需要先配置开关。
       if (policy.auto === false || policy.enabled === false) continue;

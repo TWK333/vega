@@ -39,6 +39,7 @@ const props = defineProps({
   api: Function,
   employeeId: String,
   canManage: Boolean,
+  sleeping: Boolean,
   revision: Number,
 });
 const emit = defineEmits(["open-task", "inspect", "changed", "error", "notice"]);
@@ -701,6 +702,7 @@ onBeforeUnmount(() => {
     </aside>
 
     <section class="day-pane" aria-label="当日定时会话">
+      <p v-if="sleeping" class="sleep-notice" role="status">当前处于睡眠模式，所有定时任务在睡眠期间不会启动。</p>
       <header class="day-head">
         <div class="day-head-inner">
           <div class="day-title-group">
@@ -1041,7 +1043,8 @@ onBeforeUnmount(() => {
                       v-if="item.taskStatus !== 'running' && item.taskStatus !== 'sealed'"
                       type="button"
                       class="sm ghost"
-                      :disabled="busyTaskId === item.taskId"
+                      :disabled="busyTaskId === item.taskId || sleeping"
+                      :title="sleeping ? '热心市民正在睡眠中，暂不可触发' : undefined"
                       @click="runNow(item)"
                     >
                       <Icon name="zap" :size="13" />
@@ -1322,6 +1325,14 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 0;
   background: var(--bg);
+}
+.sleep-notice {
+  flex: none;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
 }
 .day-head {
   flex: none;

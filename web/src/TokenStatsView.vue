@@ -150,7 +150,7 @@ onMounted(load);
             </small>
           </span>
           <span v-if="isAdmin" class="truncate" role="cell">{{ row.userName }}</span>
-          <span class="truncate" role="cell">{{ row.employeeName || "—" }}</span>
+          <span class="truncate" role="cell">{{ row.employeeName || (row.employee ? "热心市民已删除" : "—") }}</span>
           <span class="num" role="cell">{{ formatTokens(row.n) }}</span>
           <span class="num strong" role="cell">{{ formatTokens(row.total) }}</span>
           <span class="num optional" role="cell">{{ formatTokens(row.input) }}</span>

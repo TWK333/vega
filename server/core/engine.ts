@@ -3,7 +3,8 @@ import { NEW_SESSION_NOTICE, NEW_TASK_NOTICE } from "./new-session";
 import { Fire } from "./fire";
 import { Groups } from "./groups";
 import { LocalAgents, LocalAgentUnavailable, localCwdExists } from "./local-agent";
-import { TaskHandoffs } from "./handoffs";
+import { TaskHandoffs, type HandoffRecord } from "./handoffs";
+import { dropEmployeeExternalMcp } from "./external-mcp";
 import { builtinCommand, expandBuiltin } from "./builtins";
 import { externalCoding, sceneAvailable, validateCodingExecutor, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
 import { effectiveWorkPrinciples, getWorkPrinciples, migrateWorkPrinciples } from "./work-principles";
@@ -19,7 +20,7 @@ import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews } from "./previews";
 import { EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST } from "./prompt";
 import { buildCodeCheckpointLedger, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, isChromeNetworkErrorOutcome, phaseReceiptNext, specialistSystemPrompt, type PhaseRole } from "./agent-phase";
-import { buildPhaseContextBrief, recordPhaseInBrief, resolveContextRefs } from "./phase-context";
+import { buildPhaseContextBrief, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND } from "./phase-context";
 import { SUBAGENT_GUIDE, CHILD_DYNAMIC_TAIL, isAgentTool, formatAgentHandoff, inheritView, withoutOpenTail, reserveAgent, beginAgent, finishAgent, interruptAgent, cancelSessionAgents, resumeSessionAgents, takeReadyAgents, hasPendingAgents, awaitPendingAgents, waitUntilAgentReady, type AgentChild } from "./spawn-agent";
 import { awaitPendingBash, backgroundBashResult, bashExecutionSessions, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasPendingBash, pendingBash, pendingBashFinished, takeFinishedBashAll, waitBashReady } from "./bash-jobs";
 import { BACKGROUND_GRACE_MS, backgroundResultText, type BackgroundResult, type TaskSuspension } from "./background-result";
@@ -570,6 +571,19 @@ export class Engine {
       holdTaskCleanup: (id) => this.taskTabs.hold(id),
       emit: (type, data, session?) => this.emit({ type, data, session }),
       message: (employeeId, sessionId, message) => this.employeeMessage(employeeId, sessionId, message),
+      onSleepChanged: (employeeId, sleeping) => {
+        void this.thoughts.onSleepChanged(employeeId, sleeping).catch(() => {});
+        if (sleeping) {
+          void this.store.sessionsBy("employee", employeeId).then((sessions) => {
+            for (const session of sessions) this.cancel(session.id, "热心市民已进入睡眠模式");
+          }).catch(() => {});
+        }
+        void this.groups.all().then((groups) => {
+          for (const g of groups) {
+            if (g.employees.some((member) => member.id === employeeId)) this.groups.changed(g.id);
+          }
+        }).catch(() => {});
+      },
       config: () => this.config(),
       isolated: true,
       // 指定 clientId 时返回那台已连接的客户端；不传则返回任一在线客户端（若在线）。
@@ -734,6 +748,7 @@ export class Engine {
         const stored = await this.store.message(sessionId, message.seq!);
         if (!stored || stored.at !== message.at || stored.text !== message.text || stored.author?.id !== message.author?.id) return;
         const profile = await (await this.employee.for(employeeId)).profile();
+        if (profile.sleeping) return;
         if (group) {
           const current = await this.groups.get(group.id);
           if (!current?.users.includes(profile.ownerId) || !current.employees.some((member) => member.id === employeeId)) return;
@@ -866,6 +881,18 @@ export class Engine {
   }
   async submitChat(session: string, message: Message, senderClientId?: string) {
     const send = async () => {
+      const target = await this.store.session(session);
+      if (target.employeeId) {
+        const employee = await this.employee.for(target.employeeId).catch(() => undefined);
+        if (employee && (await employee.profile()).sleeping) {
+          // 睡眠模式开启时：私聊消息仅保存不触发回复（不调用模型、不解析定时、不触发任何功能）；群聊/任务会话静默跳过。
+          if (!target.groupId && !target.taskId && (message.text || message.images?.length || message.files?.length)) {
+            const saved = await this.store.append(session, { ...message, role: "user" });
+            this.emit({ type: "user", session, data: saved });
+          }
+          return;
+        }
+      }
       const chatClientId = await this.chatExecutionClient(session, message, senderClientId);
       const input = { ...message, chatClientId };
       if (this.active.has(session)) this.steer(session, input);
@@ -910,7 +937,26 @@ export class Engine {
   }
   async removeEmployee(key: string, beforeRemove: () => Promise<void> = async () => {}) {
     const employee = await this.employee.for(key);
-    const sessions = await this.store.sessionsBy("employee", key), ownerId = (await employee.profile()).ownerId;
+    const initial = await employee.state({ runs: false });
+    const ownerId = initial.ownerId;
+    const taskIds = initial.tasks.map((task) => task.id);
+    // 收集与这位热心市民相关的全部会话：私聊、群内会话、任务会话以及派生的分身/阶段子会话。
+    const sessionMap = new Map<string, Session>();
+    const collect = async (list: Session[]) => {
+      for (const session of list) {
+        if (sessionMap.has(session.id)) continue;
+        sessionMap.set(session.id, session);
+        for (const child of await this.store.sessionFamily(session.id).catch(() => [])) {
+          sessionMap.set(child.id, child);
+        }
+      }
+    };
+    await collect(await this.store.sessionsBy("employee", key));
+    for (const taskId of taskIds) await collect(await this.store.sessionsBy("task", taskId));
+    if (initial.chatSession && !sessionMap.has(initial.chatSession) && await this.store.hasSession(initial.chatSession)) {
+      await collect([await this.store.session(initial.chatSession)]);
+    }
+    const sessions = [...sessionMap.values()];
     assert(!employee.deleting, "这位热心市民正在删除，请勿重复操作");
     assert(!employee.busy.size && !sessions.some((session) => this.active.has(session.id)), "这位热心市民还在工作，请先停止任务和当前对话，再删除");
     // 每个账号至少保留一位；旧版未归属任何账号的热心市民不占名额。
@@ -929,20 +975,39 @@ export class Engine {
         await this.releaseSession(session.id);
       }
       // Browser profile is per owner; deleting one employee must not wipe siblings' shared Chromium.
+      // 注意：token_usage 表刻意不清理，保留历史 Token 统计与费用账单。
+      let droppedHandoffs: HandoffRecord[] = [];
       await this.store.transaction(async () => {
                 for (const session of sessions) {
+                  this.store.clearRowCache(session.id);
                   await this.store.run("DELETE FROM sessions WHERE id=?", session.id);
                   await this.store.remove("context-state", session.id);
+                  await this.store.remove(TASK_BRIEF_KIND, session.id);
+                  await this.store.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + session.id);
                   this.providers.reset(session.id);
                 }
                 const name = (await employee.profile()).name;
                 await employee.forget();
                 await this.thoughts.deleteEmployee(key);
                 await removeEmployeePreviews(this.store, key);
+                droppedHandoffs = await this.handoffs.dropEmployee(key, taskIds);
+                if (ownerId) await this.triggers.dropEmployee(ownerId, key);
+                await dropEmployeeExternalMcp(this.store, ownerId, key);
                 // Its group memberships go with it.
                 await this.groups.dropEmployee(key, name);
               });
       await this.store.files.remove(this.store.files.employee(key));
+      for (const session of sessions) {
+        const dir = this.store.files.dir(session);
+        if (!this.store.files.inside(dir, this.store.files.employee(key))) {
+          await this.store.files.remove(dir).catch(() => {});
+        }
+      }
+      await this.taskTabs.dropEmployee(key, taskIds);
+      await this.handoffs.cleanupCloud(droppedHandoffs);
+      if (cloudEnabled() && ownerId) {
+        await cloudFor({ ownerId })?.removeDir(`bots/${key}/chains`).catch(() => {});
+      }
       this.employee.schedule();
     } catch (error) { employee.deleting = false; throw error; }
   }

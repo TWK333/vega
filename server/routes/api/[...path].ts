@@ -332,7 +332,7 @@ export default defineEventHandler(async (event) => {
       if (path.length === 1) {
         if (method === "GET") return await Promise.all((await filterAsync(await engine.employee.all(), (employee) => employee.accessible(user))).map(async (employee) => {
           const s = await employee.state();
-          return { id: s.id, name: s.name, avatar: s.avatar || "", instruction: s.instruction, ownerId: s.ownerId, mine: s.ownerId === user.id, chatSession: s.chatSession || "", unread: s.chatSession ? await store.unread(user.id, s.chatSession) : 0, canManage: await employee.manageable(user), activeTasks: s.tasks.filter((t) => !ended(t.status)).length, runningTasks: s.tasks.filter((t) => t.status === "running").length, inProgressTasks: s.tasks.filter((t) => ["running", "recovering"].includes(t.status)).length, attentionTasks: s.tasks.filter((task) => ["waiting", "approval"].includes(task.status)).length, waitingTasks: s.tasks.filter((t) => !ended(t.status) && !["running", "recovering", "waiting", "approval"].includes(t.status)).length };
+          return { id: s.id, name: s.name, avatar: s.avatar || "", instruction: s.instruction, ownerId: s.ownerId, mine: s.ownerId === user.id, sleeping: Boolean(s.sleeping), chatSession: s.chatSession || "", unread: s.chatSession ? await store.unread(user.id, s.chatSession) : 0, canManage: await employee.manageable(user), activeTasks: s.tasks.filter((t) => !ended(t.status)).length, runningTasks: s.tasks.filter((t) => t.status === "running").length, inProgressTasks: s.tasks.filter((t) => ["running", "recovering"].includes(t.status)).length, attentionTasks: s.tasks.filter((task) => ["waiting", "approval"].includes(task.status)).length, waitingTasks: s.tasks.filter((t) => !ended(t.status) && !["running", "recovering", "waiting", "approval"].includes(t.status)).length };
         }));
         if (method === "POST") {
           check(user.role !== "viewer", 403, "Execution permission required");
@@ -520,9 +520,10 @@ export default defineEventHandler(async (event) => {
           clientMessageHash: a.clientMessageId ? createHash("sha256").update(JSON.stringify([a.text || "", a.images || [], a.files || [], a.quoteSeq ?? null, taskRefs?.map((r) => [r.id, r.intent || ""]) || []])).digest("hex") : undefined,
         };
         check(!employee.deleting && !employee.resetting, 409, "正在删除或重置这位热心市民，请稍候");
+        const sleeping = Boolean((await employee.profile()).sleeping);
         await engine.submitChat(session.id, message);
-        void engine.thoughts.touchVisit(employee.employeeId, user.id, { interacted: true }).catch(() => {});
-        return { id: session.id };
+        if (!sleeping) void engine.thoughts.touchVisit(employee.employeeId, user.id, { interacted: true }).catch(() => {});
+        return { id: session.id, ...(sleeping ? { sleeping: true } : {}) };
       }
       if (path[2] === "cancel" && method === "POST") {
         if (state.chatSession) engine.cancel(state.chatSession);
@@ -957,7 +958,7 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       const s = await employee.state(), last = s.chatSession ? await store.lastMessage(s.chatSession) : undefined;
       const unread = s.chatSession ? await store.unread(user.id, s.chatSession) : 0, lastAt = last?.at || 0;
       return {
-        thread: "employee:" + s.id, kind: "employee", id: s.id, name: s.name, avatar: s.avatar || "", mine: s.ownerId === user.id,
+        thread: "employee:" + s.id, kind: "employee", id: s.id, name: s.name, avatar: s.avatar || "", mine: s.ownerId === user.id, sleeping: Boolean(s.sleeping),
         unread, lastViewedAt: s.chatSession ? await store.lastViewedAt(user.id, s.chatSession, lastAt, unread) : lastAt,
         running: !!s.chatSession && engine.active.has(s.chatSession),
         runningTasks: s.tasks.filter((task) => task.status === "running").length,
@@ -1039,12 +1040,13 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       assert(employee && await employee.accessible(user), "Employee not found");
       const session = await employee.chat(user.id);
       check(!employee.deleting && !employee.resetting, 409, "正在删除或重置这位热心市民，请稍候");
+      const sleeping = Boolean((await employee.profile()).sleeping);
       await engine.submitChat(session.id, {
         role: "user", text, actorId: user.id, clientMessageId,
         clientMessageHash: clientMessageId ? createHash("sha256").update(JSON.stringify([text, [], [], null])).digest("hex") : undefined,
       }, clientId);
-      void engine.thoughts.touchVisit(employee.employeeId, user.id, { interacted: true }).catch(() => {});
-      return { ok: true };
+      if (!sleeping) void engine.thoughts.touchVisit(employee.employeeId, user.id, { interacted: true }).catch(() => {});
+      return { ok: true, ...(sleeping ? { sleeping: true } : {}) };
     }
     return { ok: true, ...await engine.groups.send(user, id, { text, clientMessageId }) };
   }

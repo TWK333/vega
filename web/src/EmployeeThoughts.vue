@@ -19,6 +19,7 @@ const props = defineProps({
   avatar: String,
   canManage: Boolean,
   readonly: Boolean,
+  sleeping: Boolean,
   working: Boolean,
   revision: Number,
 });
@@ -82,6 +83,7 @@ const kindCounts = computed(() => {
 });
 
 const busy = computed(() => poking.value || state.value.generating);
+const isSleeping = computed(() => Boolean(props.sleeping || state.value.sleeping));
 const maxThoughts = computed(() => Math.max(1, Number(state.value.maxThoughts) || 6));
 const atLimit = computed(() => Boolean(state.value.atLimit) || thoughts.value.length >= maxThoughts.value);
 const intervalMinutes = computed(() => Math.max(1, Math.round((state.value.intervalMs || 1800000) / 60_000)));
@@ -92,6 +94,7 @@ const windowHours = computed(() => {
 
 const statusLine = computed(() => {
   const now = nowTick.value;
+  if (isSleeping.value) return "睡眠模式已开启，思绪不会自动或手动生成（请前往「设置」关闭睡眠模式）";
   if (!state.value.hasModel) return "尚未配置可用模型，配置后即可自动冒出思绪";
   if (atLimit.value) {
     return `已有 ${thoughts.value.length} 条待处理思绪（已达上限 ${maxThoughts.value} 条），处理或吹散后再生成新念头`;
@@ -165,7 +168,7 @@ async function fetchThoughts({ passive = false, silent = false } = {}) {
 }
 
 async function pokeThought(hint = "") {
-  if (poking.value || props.readonly || !props.employeeId || atLimit.value) return;
+  if (poking.value || props.readonly || !props.employeeId || atLimit.value || isSleeping.value) return;
   poking.value = true;
   try {
     const result = await props.api(
@@ -272,7 +275,7 @@ onBeforeUnmount(() => {
         <div class="thoughts-title">
           <h3>思绪 <small>{{ thoughts.length }} / {{ maxThoughts }} 条待处理</small></h3>
           <p class="status-line">
-            <span :class="['dot', state.active && state.autoEnabled && state.hasModel && !atLimit ? 'ok pulse' : '']" aria-hidden="true"></span>
+            <span :class="['dot', !isSleeping && state.active && state.autoEnabled && state.hasModel && !atLimit ? 'ok pulse' : '']" aria-hidden="true"></span>
             <span>{{ statusLine }}</span>
           </p>
         </div>
@@ -292,18 +295,18 @@ onBeforeUnmount(() => {
             v-if="!readonly"
             type="button"
             class="primary sm"
-            :disabled="busy || !state.hasModel || atLimit"
-            :title="atLimit ? `待处理思绪已达上限（${maxThoughts} 条），请先处理或吹散` : undefined"
+            :disabled="busy || !state.hasModel || atLimit || isSleeping"
+            :title="isSleeping ? '热心市民正在睡眠中，暂不生成思绪' : atLimit ? `待处理思绪已达上限（${maxThoughts} 条），请先处理或吹散` : undefined"
             @click="pokeThought()"
           >
             <span v-if="busy" class="spinner light"></span>
             <Icon v-else name="thought" :size="14" />
-            <span>{{ busy ? "正在浮现…" : atLimit ? "思绪已满" : "戳一下想想" }}</span>
+            <span>{{ isSleeping ? "睡眠中" : busy ? "正在浮现…" : atLimit ? "思绪已满" : "戳一下想想" }}</span>
           </button>
         </div>
       </header>
 
-      <section class="dream-stage" :class="{ sleepy: !state.active || !state.autoEnabled || atLimit }" aria-label="美梦气泡舞台">
+      <section class="dream-stage" :class="{ sleepy: isSleeping || !state.active || !state.autoEnabled || atLimit }" aria-label="美梦气泡舞台">
         <div class="dream-backdrop" aria-hidden="true">
           <span class="glow glow-a"></span>
           <span class="glow glow-b"></span>
@@ -406,7 +409,7 @@ onBeforeUnmount(() => {
               <template v-else>
                 <p class="bubble-text empty-copy">此刻脑袋空空，还没有飘出思绪气泡。</p>
                 <p class="hint">可以是惦记接下来的日程、推荐你做点什么，也可以是毫无用处的白日发呆。</p>
-                <button v-if="!readonly && state.hasModel" type="button" class="bubble-chat-btn" @click="pokeThought()">
+                <button v-if="!readonly && state.hasModel && !isSleeping" type="button" class="bubble-chat-btn" @click="pokeThought()">
                   <Icon name="thought" :size="14" />
                   <span>戳一下，看看在想啥</span>
                 </button>
@@ -415,7 +418,7 @@ onBeforeUnmount(() => {
           </article>
         </div>
 
-        <div v-if="!readonly && state.hasModel" class="nudge-bar" aria-label="引导思绪方向">
+        <div v-if="!readonly && state.hasModel && !isSleeping" class="nudge-bar" aria-label="引导思绪方向">
           <span class="nudge-label">{{ atLimit ? `待处理思绪已满（${thoughts.length}/${maxThoughts}），处理或吹散后再生成` : "想听点什么？" }}</span>
           <template v-if="!atLimit">
             <button type="button" class="nudge-chip" :disabled="busy" @click="pokeThought()">随便飘一条</button>

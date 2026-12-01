@@ -152,6 +152,22 @@ export class Triggers {
   async remove(userId: string, key: string) {
     await this.store.transaction(async () => { await this.owned(userId, key); await this.store.remove(kind(userId), key); });
   }
+  /** 删除热心市民时从用户触发器范围里剔除它；若该触发器不再包含任何对象则停用（绝不退化为全员范围）。 */
+  async dropEmployee(userId: string, employeeId: string) {
+    if (!userId || !employeeId) return;
+    for (const record of await this.store.objects<Trigger>(kind(userId))) {
+      if (!record.scope?.employees?.includes(employeeId)) continue;
+      const employees = record.scope.employees.filter((id) => id !== employeeId);
+      const groups = record.scope.groups || [];
+      const enabled = employees.length > 0 || groups.length > 0 ? record.enabled : false;
+      await this.store.save(kind(userId), record.id, {
+        ...record,
+        enabled,
+        scope: { employees, groups },
+        updatedAt: Date.now(),
+      });
+    }
+  }
   /** Best effort after commit; never delay a chat or replay a possibly executed webhook. */
   fire(userId: string, event: EmployeeMessage) {
     if (this.pending.size >= MAX_PENDING) {

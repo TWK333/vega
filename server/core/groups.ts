@@ -39,7 +39,7 @@ export type Group = {
   newSessionAt?: number;
 };
 type Viewer = { id: string; role: string };
-type Person = { kind: "user" | "employee"; id: string; name: string; avatar: string; ownerId?: string };
+type Person = { kind: "user" | "employee"; id: string; name: string; avatar: string; ownerId?: string; sleeping?: boolean };
 
 export const GROUP_NAME_MAX = 40, GROUP_BULLETIN_MAX = 4000, GROUP_USERS_MAX = 20, GROUP_EMPLOYEES_MAX = 20;
 /** Employee turns handed on by @mentions after one user message before the relay stops for a human to step in. */
@@ -114,7 +114,7 @@ export class Groups {
       const employee = await this.employee(entry.id);
       if (!employee) continue;
       const p = await employee.profile();
-      out.push({ kind: "employee", id: p.id, name: p.name, avatar: p.avatar || "", ownerId: entry.ownerId });
+      out.push({ kind: "employee", id: p.id, name: p.name, avatar: p.avatar || "", ownerId: entry.ownerId, sleeping: Boolean(p.sleeping) });
     }
     return out;
   }
@@ -122,13 +122,14 @@ export class Groups {
     const people = await this.people(group), names = new Map(people.filter((p) => p.kind === "user").map((p) => [p.id, p.name]));
     const last = await this.store.lastMessage(group.session);
     const employees = await Promise.all(
-      people.filter((p) => p.kind === "employee").map(async ({ id, name, avatar, ownerId }) => ({
+      people.filter((p) => p.kind === "employee").map(async ({ id, name, avatar, ownerId, sleeping }) => ({
         id,
         name,
         avatar,
         ownerId,
         ownerName: names.get(ownerId!) || "",
         mine: ownerId === viewer.id,
+        sleeping: Boolean(sleeping),
         moodWeather: await employeeMoodWeather(this.store, id, ownerId, viewer.id).catch(() => undefined),
       })),
     );
@@ -666,7 +667,7 @@ export class Groups {
       } else if (quoted?.kind === "employee" && people.some((p) => p.kind === "employee" && p.id === quoted.id)) targets.add(quoted.id);
       else return await this.route(group, people, message);
     }
-    const members = people.filter((p) => p.kind === "employee" && targets.has(p.id));
+    const members = people.filter((p) => p.kind === "employee" && targets.has(p.id) && !p.sleeping);
     if (!members.length) return;
     if ((message.hop || 0) >= GROUP_HOPS_MAX) {
       await this.notice(groupId, `热心市民已连续接力 ${GROUP_HOPS_MAX} 轮，自动接力已暂停（未通知 ${members.map((m) => "@" + m.name).join(" ")}）。要继续，请在群里 @ 相应成员。`);
@@ -679,8 +680,8 @@ export class Groups {
   }
   /** 旁白: route a user message without @ to the members it is for (as if they were mentioned), or to nobody. */
   private async route(group: Group, people: Person[], message: Message) {
-    const employees = people.filter((p) => p.kind === "employee");
-    if (!employees.length) { console.info(`[Vega] 旁白 ${group.id} #${message.seq}：群里没有热心市民，跳过`); return; }
+    const employees = people.filter((p) => p.kind === "employee" && !p.sleeping);
+    if (!employees.length) { console.info(`[Vega] 旁白 ${group.id} #${message.seq}：群里没有可响应的热心市民，跳过`); return; }
     // One judgement at a time per group, so its session stays append-only and in message order.
     const previous = this.narrating.get(group.id) || Promise.resolve();
     // Any failure is visible: a log line and a one-line group notice.
@@ -764,6 +765,8 @@ export class Groups {
     });
   }
   private async turn(group: Group, member: Person, trigger: Message, routed?: string, topic?: { employeeId: string; task: Task }) {
+    const emp = await this.employee(member.id);
+    if (!emp || (await emp.profile()).sleeping) return;
     const session = await this.memberSession(group.id, member);
     // Topic turns get recent messages on this task, even if the member has since read unrelated group chat.
     const floor = group.newSessionAt || 0;

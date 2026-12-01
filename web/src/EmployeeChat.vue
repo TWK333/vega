@@ -12,8 +12,8 @@ import { createChatHistory, loadStepOutput } from "./chat-history.js";
 import { createChatCache } from "./chat-cache.js";
 import { markSeen, seenSeq } from "./seen.js";
 import { avatarBubble } from "../../shared/employee-avatars";
-const props = defineProps({ api: Function, userId: String, employeeId: String, name: String, avatar: String, revision: Number, event: Object, composer: Object, readonly: Boolean, tasks: Array, remember: Function });
-const emit = defineEmits(["task"]);
+const props = defineProps({ api: Function, userId: String, employeeId: String, name: String, avatar: String, revision: Number, event: Object, composer: Object, readonly: Boolean, sleeping: Boolean, canManage: Boolean, tasks: Array, remember: Function });
+const emit = defineEmits(["task", "open-settings"]);
 const messages = ref([]), running = ref(false), hasMore = ref(false), loadingOlder = ref(false), error = ref(""), transcript = ref(null), fileInput = ref(null), input = ref(null), moodWeather = ref("");
 let errorTimer;
 watch(error, (text) => {
@@ -267,6 +267,10 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(errorTimer); history.dispo
 <template>
   <section class="employee-chat">
     <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
+    <p v-if="sleeping" class="sleep-strip" role="status">
+      <span>当前处于睡眠模式，发送消息不会回复，定时任务与思绪均已暂停。</span>
+      <button v-if="canManage" type="button" class="link sm" @click="emit('open-settings')">前往设置唤醒</button>
+    </p>
     <div ref="transcript" class="chat-scroll" aria-live="polite" @scroll.passive="onScroll">
       <div class="chat-column">
         <div v-if="hasMore" class="chat-older" :aria-busy="loadingOlder"><span v-if="loadingOlder" class="spinner" aria-label="正在加载更早的消息"></span><span v-else>上滑查看更早的消息</span></div>
@@ -312,6 +316,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(errorTimer); history.dispo
 <style scoped>
 .employee-chat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--surface); }
 .employee-chat > .banner { flex: none; }
+.sleep-strip { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; flex: none; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); font-size: 12px; }
 .chat-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; scrollbar-width: thin; }
 .chat-column { max-width: 820px; margin: 0 auto; padding: 16px 24px 8px; }
 .chat-welcome { display: grid; gap: 8px; padding: 32px 0 24px; }

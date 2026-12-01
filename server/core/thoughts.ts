@@ -443,6 +443,7 @@ export class EmployeeThoughts {
   private readonly clock: () => number;
   private active = new Map<string, ActiveEntry>();
   private inFlight = new Set<string>();
+  private inFlightAbort = new Map<string, AbortController>();
   private timer?: ReturnType<typeof setTimeout>;
   private ticking = false;
   closed = false;
@@ -472,12 +473,23 @@ export class EmployeeThoughts {
     return lastVisitedAt > 0 && now - lastVisitedAt < this.opts.activeWindowMs;
   }
 
+  private async employeeStatus(employeeId: string): Promise<{ exists: boolean; sleeping: boolean; ownerId?: string }> {
+    const employee = await this.engine.employee.for(employeeId).catch(() => undefined);
+    if (!employee || employee.deleting || employee.deleted || employee.resetting) {
+      return { exists: false, sleeping: false };
+    }
+    const profile = await employee.profile().catch(() => undefined);
+    if (!profile) return { exists: false, sleeping: false };
+    return { exists: true, sleeping: Boolean(profile.sleeping), ownerId: profile.ownerId };
+  }
+
   /** 判断热心市民是否已有至少一次用户互动或配置（避免全新未使用的默认 Bot 空耗 Token）。 */
   private async hasInteraction(employeeId: string, state: EmployeeThoughtsState): Promise<boolean> {
     if (state.lastManualAt > 0 || state.thoughts.some((t) => t.source === "manual")) return true;
     const employee = await this.engine.employee.for(employeeId).catch(() => undefined);
-    if (!employee || employee.deleting || employee.resetting) return false;
+    if (!employee || employee.deleting || employee.deleted || employee.resetting) return false;
     const empState = await employee.state({ runs: false });
+    if (empState.sleeping) return false;
     if (String(empState.instruction || "").trim()) return true;
     if (empState.tasks.length > 0) return true;
     if ((empState.memories || []).length > 0) return true;
@@ -503,6 +515,8 @@ export class EmployeeThoughts {
       let parsed: EmployeeThoughtsState | undefined;
       try { parsed = JSON.parse(String(row.data || "")); } catch { continue; }
       const state = normalizeState(employeeId, parsed);
+      const status = await this.employeeStatus(employeeId);
+      if (!status.exists || status.sleeping) continue;
       if (!state.autoEnabled || !this.isWithinWindow(state.lastVisitedAt, now) || this.isAtLimit(state)) continue;
       if (!await this.hasInteraction(employeeId, state)) continue;
       const baseNext = state.nextDueAt > now
@@ -524,6 +538,8 @@ export class EmployeeThoughts {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.active.clear();
+    for (const ctrl of this.inFlightAbort.values()) ctrl.abort();
+    this.inFlightAbort.clear();
   }
 
   /** 供监控与测试查看当前正在运行定时思绪的 Bot 集合。 */
@@ -550,6 +566,11 @@ export class EmployeeThoughts {
    */
   async touchVisit(employeeId: string, userId?: string, opts: { interacted?: boolean } = {}): Promise<void> {
     if (this.closed || !employeeId) return;
+    const status = await this.employeeStatus(employeeId);
+    if (!status.exists || status.sleeping) {
+      if (this.active.delete(employeeId)) this.armTimer();
+      return;
+    }
     const now = this.now();
     const existing = this.active.get(employeeId);
     if (existing) {
@@ -601,19 +622,20 @@ export class EmployeeThoughts {
     if (opts.touch) await this.touchVisit(employeeId, viewerUserId);
     const now = this.now();
     const state = await this.load(employeeId);
-    const live = this.active.get(employeeId);
+    const status = await this.employeeStatus(employeeId);
+    const sleeping = status.sleeping;
+    const live = sleeping ? undefined : this.active.get(employeeId);
     const lastVisitedAt = Math.max(state.lastVisitedAt, live?.lastVisitedAt || 0);
     const withinWindow = this.isWithinWindow(lastVisitedAt, now);
-    const interacted = await this.hasInteraction(employeeId, state);
-    const active = state.autoEnabled && interacted && withinWindow;
+    const interacted = !sleeping && await this.hasInteraction(employeeId, state);
+    const active = !sleeping && state.autoEnabled && interacted && withinWindow;
     const atLimit = this.isAtLimit(state);
-    const needsInteraction = state.autoEnabled && !interacted;
+    const needsInteraction = !sleeping && state.autoEnabled && !interacted;
     const today = beijingDate(now);
     const dailyAutoCount = state.dailyDate === today ? state.dailyAutoCount : 0;
     const config = await this.engine.config();
     const hasModel = thoughtModelSelections(config).length > 0;
-    const employee = await this.engine.employee.for(employeeId).catch(() => undefined);
-    const ownerId = employee ? (await employee.profile().catch(() => undefined))?.ownerId : undefined;
+    const ownerId = status.ownerId;
     const moodWeather = await employeeMoodWeather(this.engine.store, employeeId, ownerId, viewerUserId, now).catch(() => undefined);
 
     return {
@@ -631,6 +653,7 @@ export class EmployeeThoughts {
       atLimit,
       generating: this.inFlight.has(employeeId),
       needsInteraction,
+      sleeping,
       ...(moodWeather ? { moodWeather } : {}),
       hasModel,
     };
@@ -638,7 +661,8 @@ export class EmployeeThoughts {
 
   async setAutoEnabled(employeeId: string, enabled: boolean, userId?: string): Promise<EmployeeThoughtsView> {
     const now = this.now();
-    const eligible = enabled ? await this.hasInteraction(employeeId, await this.load(employeeId)) : false;
+    const status = await this.employeeStatus(employeeId);
+    const eligible = enabled && status.exists && !status.sleeping ? await this.hasInteraction(employeeId, await this.load(employeeId)) : false;
     let armed: ActiveEntry | undefined;
     await this.engine.store.transaction(async () => {
       const state = await this.load(employeeId);
@@ -674,7 +698,8 @@ export class EmployeeThoughts {
   ): Promise<EmployeeThoughtsView> {
     const now = this.now();
     const snapshot = await this.load(employeeId);
-    const eligible = await this.hasInteraction(employeeId, snapshot);
+    const status = await this.employeeStatus(employeeId);
+    const eligible = status.exists && !status.sleeping && await this.hasInteraction(employeeId, snapshot);
     const live = this.active.get(employeeId);
     let armed: ActiveEntry | undefined;
     let shouldDisarm = false;
@@ -731,8 +756,28 @@ export class EmployeeThoughts {
     this.emitChanged(employeeId, undefined);
   }
 
-  /** 删除热心市民时彻底清除思绪数据与定时。 */
+  /** 睡眠模式切换：进入睡眠立即取消定时并中止进行中的思绪生成，唤醒时通知前端刷新状态。 */
+  async onSleepChanged(employeeId: string, sleeping: boolean) {
+    if (sleeping) {
+      this.inFlightAbort.get(employeeId)?.abort();
+      this.active.delete(employeeId);
+      this.armTimer();
+      await this.engine.store.transaction(async () => {
+        const raw = await this.engine.store.object<EmployeeThoughtsState>(THOUGHTS_KIND, employeeId);
+        if (!raw) return;
+        const state = normalizeState(employeeId, raw);
+        if (state.nextDueAt) {
+          state.nextDueAt = 0;
+          await this.engine.store.save(THOUGHTS_KIND, employeeId, state);
+        }
+      }).catch(() => {});
+    }
+    this.emitChanged(employeeId, undefined);
+  }
+
+  /** 删除热心市民时彻底清除思绪数据与定时，并中止进行中的思绪生成。 */
   async deleteEmployee(employeeId: string) {
+    this.inFlightAbort.get(employeeId)?.abort();
     this.active.delete(employeeId);
     this.armTimer();
     await this.engine.store.remove(THOUGHTS_KIND, employeeId);
@@ -743,6 +788,9 @@ export class EmployeeThoughts {
     employeeId: string,
     opts: { userId?: string; hint?: ThoughtKind; ignoreCooldown?: boolean } = {},
   ): Promise<{ thought: BotThought; view: EmployeeThoughtsView }> {
+    const status = await this.employeeStatus(employeeId);
+    assert(status.exists, "热心市民不存在");
+    assert(!status.sleeping, "热心市民正在睡眠中，暂不生成思绪，请先在设置中关闭睡眠模式");
     const now = this.now();
     await this.touchVisit(employeeId, opts.userId);
     const state = await this.load(employeeId);
@@ -769,6 +817,8 @@ export class EmployeeThoughts {
     if (this.closed || this.inFlight.has(employeeId)) return;
     void (async () => {
       try {
+        const status = await this.employeeStatus(employeeId);
+        if (!status.exists || status.sleeping) return;
         const state = await this.load(employeeId);
         if (state.thoughts.length > 0 || !state.autoEnabled) return;
         if (!await this.hasInteraction(employeeId, state)) return;
@@ -813,6 +863,21 @@ export class EmployeeThoughts {
         }
         if (this.inFlight.has(employeeId)) {
           entry.nextDueAt = now + Math.min(30_000, this.opts.intervalMs);
+          continue;
+        }
+
+        const status = await this.employeeStatus(employeeId);
+        if (!status.exists || status.sleeping) {
+          this.active.delete(employeeId);
+          if (status.exists) {
+            await this.engine.store.transaction(async () => {
+              const latest = await this.load(employeeId);
+              if (latest.nextDueAt) {
+                latest.nextDueAt = 0;
+                await this.engine.store.save(THOUGHTS_KIND, employeeId, latest);
+              }
+            }).catch(() => {});
+          }
           continue;
         }
 
@@ -902,15 +967,25 @@ export class EmployeeThoughts {
   ): Promise<BotThought | undefined> {
     if (this.closed || this.inFlight.has(employeeId)) return undefined;
     this.inFlight.add(employeeId);
+    const abortCtrl = new AbortController();
+    this.inFlightAbort.set(employeeId, abortCtrl);
     try {
       const employee = await this.engine.employee.for(employeeId).catch(() => undefined);
-      if (!employee || employee.deleting || employee.resetting) return undefined;
+      if (!employee || employee.deleting || employee.deleted || employee.resetting) return undefined;
       const config = await this.engine.config();
       const selections = thoughtModelSelections(config);
       if (!selections.length) return undefined;
 
       const now = this.now();
       const empState = await employee.state({ runs: false });
+      if (empState.sleeping) {
+        this.active.delete(employeeId);
+        this.armTimer();
+        if (opts.source === "manual") {
+          assert(false, "热心市民正在睡眠中，暂不生成思绪，请先在设置中关闭睡眠模式");
+        }
+        return undefined;
+      }
       const prevState = await this.load(employeeId);
       if (this.isAtLimit(prevState)) {
         this.active.delete(employeeId);
@@ -1049,7 +1124,7 @@ export class EmployeeThoughts {
       };
 
       const callModel = async (payload: Obj): Promise<{ reply?: Message; failure?: unknown }> => {
-        const abort = AbortSignal.timeout(25_000);
+        const abort = AbortSignal.any([abortCtrl.signal, AbortSignal.timeout(25_000)]);
         let reply: Message | undefined;
         let failure: unknown;
         for (const selection of selections) {
@@ -1140,7 +1215,13 @@ export class EmployeeThoughts {
       let newlyArmed: ActiveEntry | undefined;
       let reachedLimit = false;
       let skippedReason = "";
+      let droppedDuringFlight = false;
       await this.engine.store.transaction(async () => {
+        const liveStatus = await this.employeeStatus(employeeId);
+        if (!liveStatus.exists || liveStatus.sleeping || abortCtrl.signal.aborted) {
+          droppedDuringFlight = true;
+          return;
+        }
         const state = await this.load(employeeId);
         if (this.isAtLimit(state)) {
           state.nextDueAt = 0;
@@ -1191,6 +1272,11 @@ export class EmployeeThoughts {
         }
         await this.engine.store.save(THOUGHTS_KIND, employeeId, state);
       });
+      if (droppedDuringFlight) {
+        this.active.delete(employeeId);
+        this.armTimer();
+        return undefined;
+      }
       if (reachedLimit) this.active.delete(employeeId);
       else if (newlyArmed && !this.closed) this.active.set(employeeId, newlyArmed);
 
@@ -1202,6 +1288,7 @@ export class EmployeeThoughts {
       this.emitChanged(employeeId, thought);
       return thought;
     } finally {
+      this.inFlightAbort.delete(employeeId);
       this.inFlight.delete(employeeId);
     }
   }

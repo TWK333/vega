@@ -483,8 +483,8 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
             <h3>热心市民 · {{ group.employees.length }}</h3>
             <ul class="member-list">
               <li v-for="e in group.employees" :key="e.id"><span class="member-avatar" title="长按 @ 它"><PressMention :name="e.name" :disabled="readonly" @press="mentionMember"><EmployeeAvatar :employee-id="e.id" :name="e.name" :avatar="e.avatar" /></PressMention></span>
-                <button v-if="e.mine" type="button" class="link member-name truncate" :title="'打开 ' + e.name" @click="emit('open-employee', e.id)">{{ e.name }}<small>我的</small></button>
-                <span v-else class="member-name truncate">{{ e.name }}<small>{{ e.ownerName || '其他用户' }}的</small></span>
+                <button v-if="e.mine" type="button" class="link member-name truncate" :title="'打开 ' + e.name" @click="emit('open-employee', e.id)">{{ e.name }}<small>{{ e.sleeping ? '我的 · 睡眠中' : '我的' }}</small></button>
+                <span v-else class="member-name truncate">{{ e.name }}<small>{{ (e.ownerName || '其他用户') + '的' + (e.sleeping ? ' · 睡眠中' : '') }}</small></span>
                 <button v-if="(e.mine || group.isCreator) && !readonly" type="button" class="icon sm" :aria-label="'移出 ' + e.name" title="移出群聊" @click="removeEmployee(e)"><Icon name="close" :size="14" /></button></li>
             </ul>
             <div v-if="!readonly" class="add-row"><select v-model="bring" aria-label="邀请我的热心市民" :disabled="!available.length"><option value="">{{ available.length ? "邀请我的热心市民…" : noEmployeesHint }}</option><option v-for="e in available" :key="e.id" :value="e.id">{{ e.name }}</option></select><button type="button" class="sm" :disabled="!bring" @click="addEmployee">邀请</button></div>

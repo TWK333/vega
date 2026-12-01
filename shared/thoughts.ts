@@ -131,6 +131,7 @@ export type EmployeeThoughtsView = {
   atLimit: boolean;
   generating: boolean;
   needsInteraction?: boolean;
+  sleeping?: boolean;
   moodWeather?: MoodWeatherId;
   hasModel: boolean;
 };

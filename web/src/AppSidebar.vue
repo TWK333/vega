@@ -28,8 +28,9 @@ const roleLabel = { admin: "管理员", operator: "操作用户", viewer: "只�
 const adminNav = [["debug", "调试会话", "code"]];
 const runningOf = (entry) => entry.inProgressTasks ?? entry.runningTasks ?? 0;
 const waitingOf = (entry) => entry.waitingTasks ?? Math.max(0, (entry.activeTasks || 0) - (entry.attentionTasks || 0) - runningOf(entry));
-function employeeTone(entry) { return entry.attentionTasks ? "warn" : runningOf(entry) ? "info" : waitingOf(entry) ? "idle" : ""; }
+function employeeTone(entry) { return entry.sleeping ? "idle" : entry.attentionTasks ? "warn" : runningOf(entry) ? "info" : waitingOf(entry) ? "idle" : ""; }
 function employeeLine(entry) {
+  if (entry.sleeping) return "睡眠中";
   if (entry.attentionTasks) return `${entry.attentionTasks} 项待你处理`;
   if (runningOf(entry)) return `${runningOf(entry)} 项进行中`;
   if (waitingOf(entry)) return `${waitingOf(entry)} 项等待中`;
@@ -63,7 +64,7 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
           :title="entry.name + ' · ' + employeeLine(entry)"
           @click="emit('choose', entry.id)"
         >
-          <span class="nav-avatar"><EmployeeAvatar :employee-id="entry.id" :name="entry.name" :avatar="entry.avatar" :animate="!!entry.runningTasks" /><span v-if="employeeTone(entry)" :class="['avatar-dot', employeeTone(entry)]" aria-hidden="true"></span></span>
+          <span class="nav-avatar"><EmployeeAvatar :employee-id="entry.id" :name="entry.name" :avatar="entry.avatar" :animate="!entry.sleeping && !!entry.runningTasks" /><span v-if="employeeTone(entry)" :class="['avatar-dot', employeeTone(entry)]" aria-hidden="true"></span></span>
           <span class="nav-text nav-label"><strong class="truncate">{{ entry.name }}</strong><small :class="employeeTone(entry)">{{ employeeLine(entry) }}</small></span>
           <span v-if="entry.unread" class="unread" :aria-label="entry.unread + ' 条未读消息'">{{ unreadLabel(entry.unread) }}</span>
           <span v-if="entry.attentionTasks" class="count warn nav-label">{{ entry.attentionTasks }}</span>

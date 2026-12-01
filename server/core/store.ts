@@ -297,6 +297,16 @@ export class Store {
   async blobData(key: string) {
     return (await this.one("SELECT mime,data FROM blobs WHERE id=?", key)) as { mime: string; data: Uint8Array } | undefined;
   }
+  /** Remove an unreferenced blob (e.g. a deleted employee's custom avatar). */
+  async dropOrphanBlob(key: string) {
+    if (!/^blob-[a-f\d]{32}$/.test(key)) return;
+    const linked = await this.one("SELECT 1 FROM blob_access WHERE blob_id=? LIMIT 1", key)
+      || await this.one("SELECT 1 FROM blob_user_access WHERE blob_id=? LIMIT 1", key);
+    if (!linked) await this.run("DELETE FROM blobs WHERE id=?", key);
+  }
+  clearRowCache(key: string) {
+    this.rowCache.delete(key);
+  }
   // Resolve an image reference ({mime,blobId}, {mime,path} or inline {mime,data}) to the {mime,data:base64} the model
   // providers expect. Central lazy materialization point: only images that survive history trimming reach here.
   async imageData(image: { mime: string; data?: string; blobId?: string; path?: string }): Promise<{ mime: string; data: string }> {

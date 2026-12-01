@@ -179,6 +179,32 @@ export class TaskBrowserTabs {
     this.running.set(taskId, work);
   }
   retry() { if (!this.stopped) for (const taskId of this.pending) this.finish(taskId); }
+  async dropEmployee(employeeId: string, taskIds: string[] = []) {
+    const targets = new Set(taskIds.filter(Boolean));
+    for (const tab of await this.store.objects<OwnedTab>(TABS)) {
+      if (tab.session?.employeeId === employeeId && tab.taskId) targets.add(tab.taskId);
+    }
+    for (const taskId of targets) {
+      this.pending.delete(taskId);
+      const index = await this.store.object<{ taskId: string; tags: string[] }>(INDEX, taskId);
+      for (const tag of index?.tags || []) {
+        const tab = await this.store.object<OwnedTab>(TABS, tag);
+        if (tab && tab.taskId === taskId && !tab.shared && !tab.closing) {
+          let chrome: Chrome | undefined;
+          try {
+            chrome = await this.browser(tab.session);
+            if (chrome && chrome.bridge.status().connected) {
+              const signal = AbortSignal.timeout(5000);
+              await chrome.inner(tab.session.id, tab.session.cwd, { operation: "close_tab", tabTag: tag }, signal).catch(() => {});
+            }
+          } catch { /* best effort when browser is offline */ }
+          finally { if (chrome) await this.release(tab.session).catch(() => {}); }
+        }
+        await this.forget(taskId, tag);
+      }
+      await this.store.remove(INDEX, taskId);
+    }
+  }
   async restore() {
     for (const index of await this.store.objects<{ taskId: string }>(INDEX)) this.finish(index.taskId);
   }

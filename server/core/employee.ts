@@ -133,6 +133,8 @@ export type EmployeeState = {
   handoffPolicy?: Obj;
   chatSession?: string;
   enabled: boolean;
+  /** 睡眠模式：开启后不回复任何私聊/群聊消息、不启动定时与待办任务、不生成思绪。 */
+  sleeping?: boolean;
   public: boolean;
   workStart: string;
   workEnd: string;
@@ -521,6 +523,7 @@ export type EmployeeRuntime = {
   holdTaskCleanup?: (taskId: string) => Promise<() => void>;
   emit: (type: string, data?: any, session?: string) => void;
   message?: (employeeId: string, sessionId: string, message: Message) => void;
+  onSleepChanged?: (employeeId: string, sleeping: boolean) => void;
   config: () => Obj | Promise<Obj>;
   isolated?: boolean;
   presence?: () => Promise<Presence>;
@@ -651,7 +654,7 @@ export class Employee {
     const s = await this.store.transaction(async () => {
       await assertNameFree(this, a.name, { id: key, ownerId });
       const s = await employee.profile();
-      Object.assign(s, { name: a.name.trim(), avatar, instruction: a.instruction || "", ownerId, cwd, enabled: true, workStart: "00:00", workEnd: "00:00" });
+      Object.assign(s, { name: a.name.trim(), avatar, instruction: a.instruction || "", ownerId, cwd, enabled: true, sleeping: false, workStart: "00:00", workEnd: "00:00" });
       await employee.save(s);
       await initEmployeeSoul(this.store, key, ownerId);
       (this.root || this).members.set(key, employee);
@@ -677,20 +680,26 @@ export class Employee {
   async forget() {
     assert(this.deleting && !this.busy.size, "Employee deletion requires an idle employee");
     const state = await this.state();
+    const taskIds = state.tasks.map((task) => task.id);
     await this.store.transaction(async () => {
       await this.vaults.book(state.ownerId || this.employeeId).dropEmployee(this.employeeId);
       for (const kind of ["experience:" + this.employeeId, "skill:" + this.employeeId]) await this.store.removeKind(kind);
       await this.store.dropEmployeeRows(this.employeeId);
       await this.store.remove("employee-capabilities", this.employeeId);
       await deleteEmployeeSoul(this.store, this.employeeId);
+      if (state.avatar) await this.store.dropOrphanBlob(state.avatar);
       if (this.employeeId === "default") {
         await this.store.unset("employee");
         await this.store.put("employee:default-deleted", true);
       } else await this.store.remove("employee", this.employeeId);
     });
     this.deleted = true;
+    for (const taskId of taskIds) this.releaseWorkspace(taskId);
     this.takeovers.clear();
-    (this.root || this).members.delete(this.employeeId);
+    const root = this.root || this;
+    root.priority.delete(this.employeeId);
+    root.contendedEmployees.delete(this.employeeId);
+    root.members.delete(this.employeeId);
     this.runtime.emit("employee_changed", { employeeId: this.employeeId, deleted: true, ownerId: state.ownerId });
   }
   /** Reset wipes tasks and runs. 工作原则、记忆和设置留下。不保留职责配置。 */
@@ -955,6 +964,7 @@ export class Employee {
       instruction: "",
       ownerId: "",
       enabled: true,
+      sleeping: false,
       public: false,
       workStart: "00:00",
       workEnd: "00:00",
@@ -997,6 +1007,7 @@ export class Employee {
     }
     // Legacy availability fields no longer gate employees. Due work is an explicit schedule on a task.
     state.enabled = true;
+    state.sleeping = Boolean(state.sleeping);
     state.workStart = state.workEnd = "00:00";
     Object.assign(state, { id: this.employeeId, name: state.name || fallback.name, instruction: state.instruction || "", ownerId: state.ownerId || "" });
     const droppedDuties = "duties" in state;
@@ -1121,6 +1132,7 @@ export class Employee {
   async createLocalTask(text: string, clientId: string, owner: Owner) {
     const state = await this.state({ runs: false });
     assert(!this.deleting && !this.resetting && owner.token === state.ownerId, "只能为你名下的热心市民创建本机任务");
+    assert(!state.sleeping, "热心市民正在睡眠中，请先在设置中关闭睡眠模式后再创建任务");
     const client = clientId && this.runtime.client?.(state.ownerId, clientId);
     assert(client && client.clientId === clientId, "指定客户端未在线，无法创建本机任务");
     return this.execute("", { action: "add", kind: "todo", text }, owner, {
@@ -1294,8 +1306,12 @@ export class Employee {
   async emitChanged() {
     const runtime = this.runtime, emit = runtime.emit; // the listener at the time of the change
     let counts: { activeTasks: number; runningTasks: number; inProgressTasks: number; attentionTasks: number; waitingTasks: number };
-    try { counts = await this.store.employeeTaskCounts(this.employeeId); } catch { return; }
-    emit.call(runtime, "employee_changed", { employeeId: this.employeeId, ...counts });
+    let sleeping = false;
+    try {
+      counts = await this.store.employeeTaskCounts(this.employeeId);
+      sleeping = Boolean((await this.profile()).sleeping);
+    } catch { return; }
+    emit.call(runtime, "employee_changed", { employeeId: this.employeeId, sleeping, ...counts });
   }
   schedule() {
     if (this.closed || (this.root || this).starting) return;
@@ -2526,7 +2542,8 @@ export class Employee {
           pendingSteer.current = undefined;
           if (a.action === "settings") {
             assert(!owner.token, "Only host user can change employee settings");
-            for (const k of ["public"])
+            const wasSleeping = Boolean(s.sleeping);
+            for (const k of ["public", "sleeping"])
               if (k in a) {
                 assert(typeof a[k] === "boolean", "Boolean setting required");
                 (s as any)[k] = a[k];
@@ -2554,7 +2571,37 @@ export class Employee {
               await this.runtime.groups?.checkName(this.employeeId, a.name.trim());
             }
             for (const key of ["name", "instruction", "cwd"] as const) if (key in a) s[key] = a[key].trim();
-            return { ok: true };
+            const nowSleeping = Boolean(s.sleeping);
+            if (wasSleeping !== nowSleeping) {
+              if (nowSleeping) {
+                this.takeovers.clear();
+                this.cancelSuspensions();
+              } else {
+                // 唤醒时跳过睡眠期间错过的重复定时拍次，直接排到下一次未来触发时间（不补跑错过的每一拍）。
+                const now = Date.now();
+                for (const t of s.tasks) {
+                  if (!t.schedule?.repeat || ["stopped", "cancelled", "sealed", "done"].includes(t.status)) continue;
+                  const due = Math.min(t.schedule.dueAt || Infinity, t.nextCheckAt || Infinity);
+                  if (due <= now) {
+                    const upcoming = nextRepeatDue(t.schedule.repeat, now);
+                    delete t.schedule.queuedFire;
+                    if (upcoming) {
+                      t.schedule.dueAt = upcoming;
+                      if (t.status === "deferred" || t.status === "failed") {
+                        t.status = "deferred";
+                        t.nextCheckAt = upcoming;
+                      }
+                    } else if (t.status === "deferred" || t.status === "failed") {
+                      t.status = "done";
+                      t.nextCheckAt = 0;
+                      t.finishedAt = now;
+                    }
+                  }
+                }
+              }
+              this.store.afterCommit(() => this.runtime.onSleepChanged?.(this.employeeId, nowSleeping));
+            }
+            return { ok: true, sleeping: nowSleeping };
           }
           if (a.action === "fire") assert(false, "职责配置已移除");
           const t = this.task(s, a.id);
@@ -2843,6 +2890,7 @@ export class Employee {
   }
   /** 用户在对话里说清了时刻或周期时记下，到点由现有调度器续做同一条。认不出就什么都不建。 */
   async acceptUserSchedule(text: string, now = Date.now(), byOwner = true) {
+    if ((await this.profile()).sleeping) return;
     const event = explicitScheduleEvent(text, now);
     if (!event) return;
     if (!byOwner && event.schedule) event.schedule.byOwner = false;
@@ -3116,6 +3164,7 @@ export class Employee {
   /** 立即触发一条定时会话。 */
   async runScheduleNow(taskId: string, now = Date.now()) {
     return this.update((s) => {
+      assert(!s.sleeping, "热心市民正在睡眠中，请先在设置中关闭睡眠模式后再执行");
       const t = this.task(s, taskId);
       assert(!!t.schedule, "该任务不是定时会话");
       assert(t.status !== "sealed", SEALED_MESSAGE);
@@ -3165,6 +3214,7 @@ export class Employee {
     return this.update((s) => this.applyEvent(s, event, now));
   }
   private applyEvent(s: EmployeeState, event: WorkEvent, now: number) {
+    if (s.sleeping) return { action: "ignore" as const, reason: "sleeping" };
     const views = s.tasks.map((task) => ({
       id: task.id,
       key: task.key || "",
@@ -3358,6 +3408,7 @@ export class Employee {
     if (this.closed || this.deleting || this.deleted || this.resetting || (this.root || this).starting) return;
     // Tasks-only probe: decide whether desktop presence is needed without loading run history.
     const initial = await this.state({ runs: false });
+    if (initial.sleeping) return;
     let desk: Presence | undefined;
     if (
       (initial.desktopAskAfter || 0) <= now &&
@@ -3390,7 +3441,7 @@ export class Employee {
     try {
       await this.store.transaction(async () => {
         const s = await this.state();
-        if (this.deleting || this.deleted || this.resetting) return;
+        if (this.deleting || this.deleted || this.resetting || s.sleeping) return;
         for (const task of s.tasks) {
           const session = task.side === "computer" ? task.computerSession : task.workSession;
           const marker = task.backgroundWait, live = this.suspensions.get(task.id);
@@ -3542,7 +3593,7 @@ export class Employee {
         planned = this.task(initial, job.id),
         computer = planned.side === "computer",
         cfg = await this.runtime.config();
-      if (planned.status !== "running") return;
+      if (initial.sleeping || planned.status !== "running") return;
       if (!planned.execution?.localAgent && planned.workspaceId && isChainWorkspace(planned.cwd, this.employeeId)) {
         const cloud = cloudFor({ ownerId: planned.execution?.ownerId || initial.ownerId });
         if (cloud) {
