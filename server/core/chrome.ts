@@ -6,6 +6,7 @@ import sharp from "sharp";
 import type { Store } from "./store";
 import { ChromeBridge } from "./chrome-bridge";
 import { Experiences } from "./experiences";
+import { rangeDownload, type BrowserCookie, type RangeDownloadFs } from "./range-download";
 
 function sanitizedStepName(s: string) {
   return s.replace(/\s+/g, " ").trim().replace(/\b\d{4,}\b/g, "#").slice(0, 48);
@@ -206,6 +207,11 @@ export class Chrome {
   protectTab?: (tag: string) => Promise<void>;
   workspaceFile = workspaceFile;
   downloadReceipt?: (result: Obj, id: unknown) => Promise<Obj>;
+  downloadTarget?: {
+    directory: string;
+    fs?: RangeDownloadFs;
+    proxy?: () => Promise<string | undefined>;
+  };
   private async downloads(args: Obj, signal: AbortSignal) {
     const query: Obj = { ...args };
     if (query.downloadId === "" || query.downloadId == null) delete query.downloadId;
@@ -213,10 +219,33 @@ export class Chrome {
     const result = await this.bridge.request("downloads", query, signal);
     return this.downloadReceipt ? this.downloadReceipt(result, query.downloadId) : result;
   }
-  private async download(args: Obj, signal: AbortSignal) {
-    assert(typeof args.url === "string" && args.url.trim(), "download 需要有效的 http(s) url");
-    const url = httpURL(args.url).href;
-    const payload: Obj = { url };
+  private async resolveDownloadReferer(owner: string, tabArg: unknown, signal: AbortSignal): Promise<string | undefined> {
+    const tag = typeof tabArg === "string" && tabArg.trim() ? tabArg.trim() : this.activeTabs.get(owner);
+    if (!tag) return undefined;
+    const cached = this.snapshots.get(`${owner}:${tag}`)?.url || this.observations.get(`${owner}:${tag}`)?.pages?.[0]?.url;
+    if (typeof cached === "string" && /^https?:\/\//i.test(cached)) return cached;
+    try {
+      const res = await this.bridge.request("tabs", {}, AbortSignal.any([AbortSignal.timeout(2000), signal]));
+      const found = Array.isArray(res?.tabs) ? res.tabs.find((t: Obj) => t?.tag === tag) : undefined;
+      if (typeof found?.url === "string" && /^https?:\/\//i.test(found.url)) return found.url;
+    } catch {}
+    return undefined;
+  }
+  private async download(owner: string, args: Obj, signal: AbortSignal) {
+    const hasDownloadId = args.downloadId !== undefined && args.downloadId !== null && String(args.downloadId).trim() !== "";
+    const hasUrl = typeof args.url === "string" && args.url.trim().length > 0;
+    assert(hasUrl || hasDownloadId, "download 需要有效的 http(s) url 或 downloadId");
+    const payload: Obj = {};
+    let url: string | undefined;
+    if (hasUrl) {
+      url = httpURL(args.url).href;
+      payload.url = url;
+    }
+    if (hasDownloadId) {
+      const idStr = String(args.downloadId).trim();
+      assert(/^\d+$/.test(idStr) && Number.isSafeInteger(Number(idStr)) && Number(idStr) > 0, "downloadId 必须为正整数字符串");
+      payload.downloadId = idStr;
+    }
     if (args.filename !== undefined && args.filename !== null && args.filename !== "") {
       const name = String(args.filename).trim();
       assert(
@@ -240,6 +269,70 @@ export class Chrome {
       }
       throw error;
     }
+
+    // Automatic HTTP Range chunked fallback when Chrome download fails (canResume=false or auto-resumes exhausted).
+    const dl = result?.download;
+    const fallbackUrl =
+      url ||
+      (typeof dl?.url === "string" && /^https?:\/\//i.test(dl.url) ? dl.url : undefined) ||
+      (typeof dl?.finalUrl === "string" && /^https?:\/\//i.test(dl.finalUrl) ? dl.finalUrl : undefined);
+    if (dl?.state === "interrupted" && this.downloadTarget?.directory && fallbackUrl) {
+      try {
+        const [cookieRes, referer, proxy] = await Promise.all([
+          this.bridge
+            .request("cookies_export", {}, AbortSignal.any([AbortSignal.timeout(5000), signal]))
+            .catch(() => ({ cookies: [] })),
+          this.resolveDownloadReferer(owner, args.tab, signal),
+          this.downloadTarget.proxy ? this.downloadTarget.proxy().catch(() => undefined) : Promise.resolve(undefined),
+        ]);
+        const cookies: BrowserCookie[] = Array.isArray(cookieRes?.cookies) ? cookieRes.cookies : [];
+        const rangeRes = await rangeDownload({
+          url: fallbackUrl,
+          directory: this.downloadTarget.directory,
+          filename: payload.filename,
+          cookies,
+          referer,
+          proxy,
+          signal,
+          fs: this.downloadTarget.fs,
+        });
+        const downloadId = String(result.downloadId || dl.id || `range-${id()}`);
+        const mapped = {
+          id: downloadId,
+          url: rangeRes.url,
+          finalUrl: rangeRes.finalUrl,
+          path: rangeRes.savedPath,
+          state: "complete",
+          bytesReceived: rangeRes.bytesReceived,
+          totalBytes: rangeRes.totalBytes,
+          error: null,
+          canResume: false,
+          exists: true,
+          mime: rangeRes.mime,
+        };
+        const fallbackResult: Obj = {
+          scope: "browser",
+          queriedAt: Date.now(),
+          downloadId,
+          download: mapped,
+          downloads: [mapped],
+          downloadMode: "range_fallback",
+          chunkCount: rangeRes.chunkCount,
+          chunkRetries: rangeRes.chunkRetries,
+          urlRefreshes: rangeRes.urlRefreshes,
+          resumeAttempts: Number(result.resumeAttempts) || 0,
+          previousChromeError: dl.error || null,
+          notice: "Chrome 单流下载中断，已自动通过 HTTP Range 分片兜底完成下载，可直接用 read 读取保存路径。",
+        };
+        return this.downloadReceipt ? this.downloadReceipt(fallbackResult, downloadId) : fallbackResult;
+      } catch (fallbackErr: any) {
+        result = {
+          ...result,
+          rangeFallbackError: String(fallbackErr?.message || fallbackErr),
+        };
+      }
+    }
+
     return this.downloadReceipt ? this.downloadReceipt(result, result?.downloadId) : result;
   }
   constructor(
@@ -1950,8 +2043,10 @@ export class Chrome {
       }
 
       if (toolName === "browser_download") {
-        return await this.download({
+        return await this.download(owner, {
           url: args.url,
+          downloadId: args.downloadId,
+          tab: args.tab,
           filename: args.filename,
           waitMs: args.waitMs,
         }, signal);

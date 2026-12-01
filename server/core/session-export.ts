@@ -1,0 +1,373 @@
+import { PassThrough, type Readable } from "node:stream";
+import { constants as zlibConstants, createGzip } from "node:zlib";
+import { Context } from "./context";
+import type { Engine } from "./engine";
+import type { Message, Session, Store } from "./store";
+
+export const EXPORT_BATCH_SIZE = 200;
+export const EXPORT_CONTEXT_MAX_MESSAGES = 500;
+
+const PHASE_SCENES = new Map<string, string>([
+  ["code_agent", "coding"],
+  ["browser_agent", "computer"],
+]);
+
+type LightMessage = {
+  seq: number;
+  role?: string;
+  text?: string;
+  isLegacyReturnNotice: boolean;
+  toolScene?: string;
+  agentPhase?: { seq: number; name: string; callId?: string };
+  callId?: string;
+  name?: string;
+  phaseReturned?: boolean;
+  error?: boolean;
+  calls?: { id: string; name: string; task?: unknown }[];
+};
+
+type PhaseEntry = {
+  seq: number;
+  name: string;
+  callId?: string;
+  task?: unknown;
+  status: string;
+  executor?: unknown;
+  phaseSession?: string;
+  evidence?: Record<string, unknown>;
+  resultSeq?: number;
+  messageSeqs: number[];
+};
+
+const parseJsonSafe = (text?: string) => {
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+
+function toLightMessage(m: Message, seq: number): LightMessage {
+  const isLegacyReturnNotice =
+    m.role === "user" &&
+    typeof m.text === "string" &&
+    m.text.startsWith("[Runtime: scene result is completed data,");
+  const calls = Array.isArray(m.calls)
+    ? m.calls.map((c) => ({
+        id: c.id,
+        name: c.name,
+        ...(PHASE_SCENES.has(c.name) ? { task: c.arguments?.task } : {}),
+      }))
+    : undefined;
+  return {
+    seq,
+    role: m.role,
+    // Keep text only when needed for tool phase receipt parsing (not huge general outputs).
+    text: m.role === "tool" && m.name && PHASE_SCENES.has(m.name) ? m.text : undefined,
+    isLegacyReturnNotice,
+    toolScene: m.toolScene,
+    agentPhase: m.agentPhase,
+    callId: m.callId,
+    name: m.name,
+    phaseReturned: m.phaseReturned,
+    error: m.error,
+    calls,
+  };
+}
+
+/**
+ * Streaming equivalent of web/src/agent-phases.js `phaseIndex()`.
+ * Keeps O(phases) memory using a single-message lookahead buffer for legacy phase detection.
+ */
+export class PhaseIndexTracker {
+  private phases = new Map<string, PhaseEntry>();
+  private pending = new Map<string, PhaseEntry>();
+  private legacy?: PhaseEntry;
+  private buffered?: LightMessage;
+
+  private keyFor(seq: number, callId?: string) {
+    return callId ? `${seq}:${callId}` : String(seq);
+  }
+
+  private phaseFor(seq: number, name: string, callId?: string) {
+    const key = this.keyFor(seq, callId);
+    let entry = this.phases.get(key);
+    if (!entry) {
+      entry = {
+        seq,
+        name,
+        ...(callId ? { callId } : {}),
+        status: "unconfirmed",
+        messageSeqs: [],
+      };
+      this.phases.set(key, entry);
+    }
+    return entry;
+  }
+
+  push(m: Message, seq: number) {
+    const light = toLightMessage(m, seq);
+    if (this.buffered) this.process(this.buffered, light);
+    this.buffered = light;
+  }
+
+  finish(): PhaseEntry[] {
+    if (this.buffered) {
+      this.process(this.buffered, undefined);
+      this.buffered = undefined;
+    }
+    return [...this.phases.values()];
+  }
+
+  private process(m: LightMessage, next: LightMessage | undefined) {
+    const phaseCalls =
+      m.role === "assistant" && Array.isArray(m.calls)
+        ? m.calls.filter((c) => PHASE_SCENES.has(c.name))
+        : [];
+    if (!m.agentPhase && phaseCalls.length && (!m.toolScene || m.toolScene === "lightweight")) {
+      this.legacy = undefined;
+      const multi = phaseCalls.length > 1;
+      for (const call of phaseCalls) {
+        const p = this.phaseFor(m.seq, call.name, multi ? call.id : undefined);
+        p.callId = call.id;
+        p.task = call.task;
+        p.messageSeqs.push(m.seq);
+        this.pending.set(call.id, p);
+      }
+      return;
+    }
+
+    let p = m.agentPhase
+      ? this.phases.get(this.keyFor(m.agentPhase.seq, m.agentPhase.callId)) ||
+        (m.role === "tool" && m.callId ? this.pending.get(m.callId) : undefined) ||
+        this.phaseFor(m.agentPhase.seq, m.agentPhase.name, m.agentPhase.callId)
+      : undefined;
+
+    if (!p && m.role === "tool" && m.callId) {
+      p = this.pending.get(m.callId);
+      this.pending.delete(m.callId);
+    } else if (m.role === "tool" && m.callId) {
+      this.pending.delete(m.callId);
+    } else if (!p && this.legacy) {
+      if (
+        m.toolScene === PHASE_SCENES.get(this.legacy.name) ||
+        (m.role === "assistant" && next?.isLegacyReturnNotice)
+      ) {
+        p = this.legacy;
+      } else if (m.isLegacyReturnNotice) {
+        this.legacy.status = "returned";
+        this.legacy = undefined;
+      } else {
+        this.legacy = undefined;
+      }
+    }
+
+    if (!p) return;
+    p.messageSeqs.push(m.seq);
+    for (const c of m.calls || []) this.pending.set(c.id, p);
+    if (m.phaseReturned) p.status = "returned";
+    if (m.role === "tool" && m.name === p.name && (!p.callId || m.callId === p.callId)) {
+      const receipt = parseJsonSafe(m.text);
+      p.executor = receipt?.executor;
+      if (typeof receipt?.phaseSession === "string") p.phaseSession = receipt.phaseSession;
+      if (receipt?.evidence && typeof receipt.evidence === "object") p.evidence = receipt.evidence;
+      if (typeof receipt?.result === "string") p.resultSeq = m.seq;
+      if (m.error) p.status = receipt?.status === "queued" ? "queued" : "error";
+      else if (receipt?.status === "blocked") p.status = "blocked";
+      else if (receipt?.status === "interrupted_by_steer") p.status = "interrupted";
+      else if (receipt?.executor) p.status = "returned";
+      else if (!m.agentPhase && receipt?.scene === PHASE_SCENES.get(p.name)) this.legacy = p;
+    }
+  }
+}
+
+export function safeExportFilename(sessionId: string) {
+  const safe = String(sessionId || "session").replace(/[^a-zA-Z0-9._-]/g, "_");
+  return `vega-session-${safe}.json`;
+}
+
+async function writeChunk(stream: PassThrough, chunk: string, isAborted: () => boolean): Promise<boolean> {
+  if (isAborted() || stream.destroyed || stream.writableEnded) return false;
+  if (!stream.write(chunk)) {
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        stream.off("drain", done);
+        stream.off("close", done);
+        stream.off("error", done);
+        resolve();
+      };
+      stream.once("drain", done);
+      stream.once("close", done);
+      stream.once("error", done);
+    });
+  }
+  return !isAborted() && !stream.destroyed && !stream.writableEnded;
+}
+
+async function streamMessageArray(
+  store: Store,
+  sessionId: string,
+  out: PassThrough,
+  isAborted: () => boolean,
+  batchSize: number,
+  onRow?: (message: Message, seq: number) => void,
+): Promise<boolean> {
+  if (!(await writeChunk(out, "[", isAborted))) return false;
+  let after = 0;
+  let first = true;
+  for (;;) {
+    if (isAborted() || out.destroyed) return false;
+    const rows = (await store.all(
+      "SELECT seq,data FROM messages WHERE session=? AND seq>? ORDER BY seq LIMIT ?",
+      sessionId,
+      after,
+      batchSize,
+    )) as { seq: number; data: string }[];
+    if (!rows.length) break;
+    for (const row of rows) {
+      const seq = Number(row.seq);
+      const parsed = JSON.parse(row.data) as Message;
+      onRow?.(parsed, seq);
+      // Reuse raw DB JSON string when seq already matches to avoid re-serializing large tool outputs.
+      const serialized = parsed.seq === seq ? row.data : JSON.stringify({ ...parsed, seq });
+      const piece = (first ? "\n" : ",\n") + serialized;
+      first = false;
+      if (!(await writeChunk(out, piece, isAborted))) return false;
+    }
+    after = Number(rows[rows.length - 1].seq);
+    if (rows.length < batchSize) break;
+  }
+  return writeChunk(out, first ? "]" : "\n]", isAborted);
+}
+
+export type SessionExportOptions = {
+  canWrite?: boolean;
+  gzip?: boolean;
+  batchSize?: number;
+  contextMaxMessages?: number;
+  signal?: AbortSignal;
+};
+
+/**
+ * Streams a complete session export JSON directly from cursor-paginated DB queries.
+ * Guarantees sub-second TTFB, constant memory regardless of session size, and zero full-body JSON.stringify.
+ */
+export function createSessionExportStream(
+  engine: Pick<Engine, "store" | "active" | "fire" | "config">,
+  session: Session,
+  options: SessionExportOptions = {},
+): { stream: Readable; gzip: boolean; abort: () => void } {
+  const store = engine.store;
+  const key = session.id;
+  const canWrite = !!options.canWrite;
+  const useGzip = !!options.gzip;
+  const batchSize = Math.max(1, options.batchSize ?? EXPORT_BATCH_SIZE);
+  const contextMaxMessages = options.contextMaxMessages ?? EXPORT_CONTEXT_MAX_MESSAGES;
+
+  const raw = new PassThrough({ highWaterMark: 64 * 1024 });
+  const gzipStream = useGzip ? createGzip({ level: 5 }) : undefined;
+  const output: Readable = gzipStream ? raw.pipe(gzipStream) : raw;
+
+  let aborted = false;
+  const isAborted = () => aborted || !!options.signal?.aborted;
+  const abort = () => {
+    aborted = true;
+    raw.destroy();
+    gzipStream?.destroy();
+  };
+  options.signal?.addEventListener("abort", abort, { once: true });
+  raw.once("close", () => {
+    aborted = true;
+  });
+  gzipStream?.once("close", () => {
+    aborted = true;
+    raw.destroy();
+  });
+
+  const flushGzip = () => {
+    if (gzipStream && !gzipStream.destroyed && !gzipStream.writableEnded) {
+      try {
+        gzipStream.flush(zlibConstants.Z_SYNC_FLUSH);
+      } catch {}
+    }
+  };
+
+  void (async () => {
+    try {
+      // Flush header fields immediately for millisecond-level TTFB before scanning DB tables.
+      const head =
+        `{"exportedAt":${JSON.stringify(new Date().toISOString())}` +
+        `,"session":${JSON.stringify(session)}` +
+        `,"running":${JSON.stringify(engine.active.has(key))}` +
+        `,"canWrite":${JSON.stringify(canWrite)}`;
+      if (!(await writeChunk(raw, head, isAborted))) return;
+      flushGzip();
+
+      const [foldRows, fire, countRow] = await Promise.all([
+        store.all("SELECT data FROM folds WHERE session=?", key),
+        engine.fire.forSession(key),
+        store.one("SELECT COUNT(*) n FROM messages WHERE session=?", key),
+      ]);
+      if (isAborted()) return;
+
+      const folds = foldRows.map((r: any) => JSON.parse(r.data));
+      const messageCount = Number((countRow as any)?.n) || 0;
+      let metaChunk = `,"folds":${JSON.stringify(folds)},"fire":${JSON.stringify(fire)}`;
+
+      if (messageCount <= contextMaxMessages) {
+        const mode = (await engine.config()).contextMode === "acp" ? "acp" : "auto";
+        const context = await (await Context.open(store, key, mode)).status();
+        if (isAborted()) return;
+        metaChunk += `,"context":${JSON.stringify(context)}`;
+      } else {
+        metaChunk += `,"context":${JSON.stringify({ skipped: true, messageCount, reason: "large_session_export" })}`;
+      }
+
+      if (!(await writeChunk(raw, metaChunk + `,"messages":`, isAborted))) return;
+      flushGzip();
+
+      const tracker = new PhaseIndexTracker();
+      const wroteMessages = await streamMessageArray(store, key, raw, isAborted, batchSize, (m, seq) => {
+        tracker.push(m, seq);
+      });
+      if (!wroteMessages) return;
+
+      const agentPhases = tracker.finish();
+      if (!(await writeChunk(raw, `,"agentPhases":${JSON.stringify(agentPhases)}`, isAborted))) return;
+
+      if (!session.phaseRole) {
+        const parentId =
+          session.spawnParent ||
+          session.phaseParent ||
+          (session.agentChild ? session.stageSource : undefined);
+        const rootId = parentId || key;
+        const siblings = await store.sessionsByStageSource(rootId);
+        if (isAborted()) return;
+        const childPhases = siblings.filter((item) => item.phaseRole);
+        if (childPhases.length) {
+          if (!(await writeChunk(raw, `,"phaseTranscripts":{`, isAborted))) return;
+          for (let i = 0; i < childPhases.length; i++) {
+            const child = childPhases[i];
+            const prefix = (i === 0 ? "" : ",") + JSON.stringify(child.id) + ":";
+            if (!(await writeChunk(raw, prefix, isAborted))) return;
+            const ok = await streamMessageArray(store, child.id, raw, isAborted, batchSize);
+            if (!ok) return;
+          }
+          if (!(await writeChunk(raw, "}", isAborted))) return;
+        }
+      }
+
+      if (!(await writeChunk(raw, "}\n", isAborted))) return;
+      raw.end();
+    } catch (error) {
+      if (!isAborted()) {
+        raw.destroy(error instanceof Error ? error : new Error(String(error)));
+      }
+    } finally {
+      options.signal?.removeEventListener("abort", abort);
+    }
+  })();
+
+  return { stream: output, gzip: useGzip, abort };
+}

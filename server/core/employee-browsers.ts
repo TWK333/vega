@@ -133,7 +133,14 @@ export class EmployeeBrowsers {
             profile: current.profile, port: current.chrome.bridge.port, token: current.chrome.bridge.token, proxy: await this.networkProxy?.(id),
           }, current.cloud);
           const directory = current.browser.downloadDirectory;
-          if (directory) current.chrome.downloadReceipt = (result, id) => privateDownloadReceipt(result, id, directory, current.cloud?.fs);
+          if (directory) {
+            current.chrome.downloadReceipt = (result, id) => privateDownloadReceipt(result, id, directory, current.cloud?.fs);
+            current.chrome.downloadTarget = {
+              directory,
+              fs: current.cloud?.fs,
+              proxy: () => (this.dynamicProxy ? this.dynamicProxy(id) : this.networkProxy ? this.networkProxy(id) : Promise.resolve(undefined)),
+            };
+          }
         } catch (error) {
           if (this.closed || current.stopping) throw error;
           const message = error instanceof Error ? error.message : String(error);

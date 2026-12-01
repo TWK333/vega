@@ -497,3 +497,44 @@ test("parallel direct probes immediately fail over when a sibling probe fails ov
   assert(Date.now() - started < 500, "sibling probe must fail over immediately via cached route");
   assert.equal(jobs, 2);
 });
+
+test("upstream relay frames with monotonic seq deduplicate retries and evict failed fallback route cache", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const f = await fixture(t);
+  await f.relay.configure(grant, [], true);
+  let directLookups = 0;
+  f.relay.resolveHost = async () => {
+    directLookups++;
+    throw Object.assign(Error("ENOTFOUND"), { code: "ENOTFOUND" });
+  };
+  let command: any, peer: any;
+  f.onCommand((job) => {
+    command = job;
+    peer = tunnel(job.id);
+    f.relay.open(peer, grant, job.id);
+    // seq=1 readiness frame, sent twice to simulate client retry after proxy 502/EOF.
+    f.relay.incoming(job.id, grant, upstream([2, 1]), 1);
+    f.relay.incoming(job.id, grant, upstream([2, 1]), 1);
+  });
+
+  const proxy = await f.relay.proxy("alice");
+  const s1 = await socks(proxy, "flaky.cdn.example", 443, t);
+  assert.equal((await read(s1, 10))[1], 0);
+  assert.equal(directLookups, 1);
+
+  // seq=2 data frame delivered once even if retried twice by the client.
+  const chunk = Buffer.from("HELLO-SEQ");
+  f.relay.incoming(command.id, grant, upstream(Buffer.concat([Buffer.from([0]), chunk])), 2);
+  f.relay.incoming(command.id, grant, upstream(Buffer.concat([Buffer.from([0]), chunk])), 2);
+  assert.equal((await read(s1, chunk.length)).toString(), "HELLO-SEQ");
+
+  // Out-of-order sequence gap terminates the flow cleanly and evicts the fallback route cache.
+  const closed = once(s1, "close");
+  assert.throws(() => f.relay.incoming(command.id, grant, upstream([0, 65]), 9), /sequence gap/i);
+  await closed;
+
+  // Next connection to the same domain must re-probe direct instead of staying pinned to client relay.
+  const s2 = await socks(proxy, "flaky.cdn.example", 443, t);
+  assert.equal((await read(s2, 10))[1], 0);
+  assert.equal(directLookups, 2, "failed fallback tunnel must evict cached route so direct is re-probed");
+});

@@ -1097,6 +1097,113 @@ test('download op uses chrome.downloads.download silently, waits via onChanged, 
   await assert.rejects(scope.__exec('download', { url: 'file:///etc/passwd' }), /HTTP\(S\)/);
   await assert.rejects(scope.__exec('download', { url: 'https://tapd.example/a', filename: '../evil.jpg' }), /安全文件名/);
   await assert.rejects(scope.__exec('download', { url: 'https://tapd.example/a', filename: 'sub/a.jpg' }), /安全文件名/);
+  await assert.rejects(scope.__exec('download', {}), /url 或 downloadId/);
+  await assert.rejects(scope.__exec('download', { downloadId: 'bad-id' }), /正整数/);
+});
+
+test('download op auto-resumes recoverable interruptions with backoff and supports explicit downloadId resume', async () => {
+  const items = new Map();
+  const resumeCalls = [];
+  const downloadCalls = [];
+  const onChanged = {
+    listeners: [],
+    addListener(fn) { this.listeners.push(fn); },
+    removeListener(fn) { this.listeners = this.listeners.filter(f => f !== fn); },
+    emit(...args) { for (const fn of [...this.listeners]) fn(...args); },
+  };
+  let nextId = 100;
+  const { scope } = createHarness({
+    downloads: {
+      download: async opts => {
+        const id = ++nextId;
+        downloadCalls.push(opts);
+        const rec = {
+          id,
+          url: opts.url,
+          finalUrl: opts.url,
+          filename: `/tmp/downloads/${opts.filename || 'big.png'}`,
+          state: 'in_progress',
+          bytesReceived: 1024,
+          totalBytes: 4096,
+          error: '',
+          paused: false,
+          canResume: opts.url.includes('no-resume') ? false : true,
+          exists: false,
+          mime: 'image/png',
+          incognito: false,
+        };
+        items.set(id, rec);
+        setTimeout(() => {
+          rec.state = 'interrupted';
+          rec.error = 'NETWORK_FAILED';
+          onChanged.emit({ id, state: { current: 'interrupted' } });
+        }, 15);
+        return id;
+      },
+      resume: async id => {
+        resumeCalls.push(id);
+        const rec = items.get(id);
+        if (!rec) throw Error('missing');
+        rec.state = 'in_progress';
+        rec.error = '';
+        const count = resumeCalls.filter(x => x === id).length;
+        setTimeout(() => {
+          if (count === 1 && rec.url.includes('flaky')) {
+            // First resume fails again; second resume succeeds.
+            rec.state = 'interrupted';
+            rec.error = 'NETWORK_TIMEOUT';
+            rec.bytesReceived = 2048;
+            onChanged.emit({ id, state: { current: 'interrupted' } });
+          } else {
+            rec.state = 'complete';
+            rec.bytesReceived = rec.totalBytes;
+            rec.exists = true;
+            onChanged.emit({ id, state: { current: 'complete' } });
+          }
+        }, 15);
+      },
+      search: async q => (q.id !== undefined ? (items.has(q.id) ? [{ ...items.get(q.id) }] : []) : [...items.values()]),
+      onChanged,
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+
+  // 1. Auto-resume recovers after 2 transient interruptions (NETWORK_FAILED -> NETWORK_TIMEOUT -> complete).
+  const recovered = await scope.__exec('download', { url: 'https://tapd.example/flaky.png', waitMs: 5000 });
+  assert.equal(recovered.download.state, 'complete');
+  assert.equal(recovered.resumeAttempts, 2);
+  assert.equal(resumeCalls.filter(x => x === 101).length, 2);
+
+  // 2. Non-resumable interruption does NOT call resume and returns structured diagnostics.
+  const nonResumable = await scope.__exec('download', { url: 'https://tapd.example/no-resume.png', waitMs: 1000 });
+  assert.equal(nonResumable.download.state, 'interrupted');
+  assert.equal(nonResumable.download.canResume, false);
+  assert.equal(nonResumable.resumeAttempts, 0);
+  assert.equal(resumeCalls.filter(x => x === 102).length, 0);
+
+  // 3. Explicit downloadId resumes an existing interrupted download without calling chrome.downloads.download.
+  items.set(555, {
+    id: 555,
+    url: 'https://tapd.example/manual.png',
+    finalUrl: 'https://tapd.example/manual.png',
+    filename: '/tmp/downloads/manual.png',
+    state: 'interrupted',
+    bytesReceived: 1500,
+    totalBytes: 4096,
+    error: 'NETWORK_DISCONNECTED',
+    paused: false,
+    canResume: true,
+    exists: false,
+    mime: 'image/png',
+    incognito: false,
+  });
+  const beforeDownloads = downloadCalls.length;
+  const resumed = await scope.__exec('download', { downloadId: '555', waitMs: 2000 });
+  assert.equal(downloadCalls.length, beforeDownloads, 'explicit downloadId must not start a new download');
+  assert.equal(resumed.downloadId, '555');
+  assert.equal(resumed.download.state, 'complete');
+  assert.equal(resumed.resumeAttempts, 1);
 });
 
 test('ws transport executes different-tab commands and concurrent opens in parallel while serializing same-tab commands', async () => {

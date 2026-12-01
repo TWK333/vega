@@ -21,6 +21,7 @@ type Flow = {
   window: number;
   maxFrame: number;
   inFlight: number;
+  lastUpstreamSeq: number;
   incomingQueue: Buffer[];
   draining: boolean;
   timer: ReturnType<typeof setTimeout>;
@@ -86,7 +87,7 @@ export class NetworkRelay {
   private closed = false;
   // 同一个地址最近从客户端走通过就不用再探：否则每个连接都要先直连失败或超时一次。
   private routes = new Map<string, number>();
-  static ROUTE_TTL_MS = 10 * 60_000;
+  static ROUTE_TTL_MS = 3 * 60_000;
   static DIRECT_FALLBACK_TIMEOUT_MS = 2000;
   static DIRECT_ONLY_TIMEOUT_MS = 12000;
   static DIRECT_STAGGER_MS = 300;
@@ -388,8 +389,8 @@ export class NetworkRelay {
         tip: flow.ready ? undefined : "客户端未在时限内就绪：检查本机客户端在线、目标是否在流量中继规则中、反代是否转发 /api/local-agent/relay 与 X-Vega-Relay，以及客户端日志中的 relay 失败原因。" });
       this.flows.delete(id);
       clearTimeout(flow.timer);
-      // 没就绪就断了，说明这条客户端路由此刻走不通：下次重新判断这个地址。
-      if (!flow.ready) this.routes.delete(this.routeKey(record.userId, host, port));
+      // 没就绪或兜底通道异常中断，及时清掉缓存路由并允许下次重新探测直连。
+      if (!flow.ready || (fallback && reason)) this.routes.delete(this.routeKey(record.userId, host, port));
       if (flow.peer) { this.peers.delete(flow.peer.id); flow.peer.close(1000, "Relay closed"); }
       socket.destroy();
     };
@@ -401,6 +402,7 @@ export class NetworkRelay {
       window: 1,
       maxFrame: FRAME,
       inFlight: 0,
+      lastUpstreamSeq: 0,
       incomingQueue: [],
       draining: false,
       timer: setTimeout(() => finish("Client readiness timed out"), 15000),
@@ -496,10 +498,19 @@ export class NetworkRelay {
     const flow = this.flows.get(this.peers.get(id) || "");
     flow?.finish(flow.ready ? undefined : "Client tunnel closed before target connection was ready");
   }
-  /** One upstream frame posted by the client; the tunnel's byte order must never be reordered. */
-  incoming(id: string, grant: Grant, text: unknown) {
+  /** One upstream frame posted by the client; optional monotonic `seq` enables idempotent retry deduplication. */
+  incoming(id: string, grant: Grant, text: unknown, seq?: unknown) {
     const flow = this.flows.get(id);
     assert(flow?.peer && flow.grant.hash === grant.hash && flow.grant.userId === grant.userId && flow.grant.clientId === grant.clientId, "Invalid or expired relay connection");
+    if (seq !== undefined && seq !== null) {
+      assert(typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 1, "Invalid relay sequence");
+      if (seq <= flow.lastUpstreamSeq) return;
+      if (seq !== flow.lastUpstreamSeq + 1) {
+        flow.finish("Relay frame sequence gap");
+        throw Error("Relay frame sequence gap");
+      }
+      flow.lastUpstreamSeq = seq;
+    }
     this.message(flow.peer, decodeFrame(text));
   }
   async close() {

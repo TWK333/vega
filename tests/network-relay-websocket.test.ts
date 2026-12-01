@@ -30,6 +30,7 @@ async function route(file: string, application: unknown) {
   new Function("require", "module", "exports", code)((name: string) => {
     if (name === "h3") return { defineEventHandler, getHeader, setHeader, createError };
     if (name === "../../../core/application") return { app: () => application };
+    if (name === "../../../core/network-relay") return { NetworkRelay };
     if (name === "../../../core/sse") return { laneParams, openStream, wire, wireRequest };
     if (name === "../../../core/http-auth-routes") return { bodyJSON };
     throw Error("Unexpected route dependency: " + name);
@@ -95,10 +96,17 @@ async function fixture(t: TestContext) {
       const headers = { authorization: "Bearer relay-test-credential", "x-vega-relay": job.id };
       const state = { frames: [] as any[], stop: false };
       clients.push(state);
+      let seq = 0;
       const post = async (frame: Buffer) => {
-        const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify({ data: encodeFrame(frame) }) });
+        const currentSeq = ++seq;
+        const body = JSON.stringify({ data: encodeFrame(frame), seq: currentSeq });
+        const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
         assert.equal(response.status, 200);
         assert.deepEqual(await response.json(), { ok: true });
+        // Simulate an idempotent duplicate retry of the same seq frame via the real POST route.
+        const dup = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
+        assert.equal(dup.status, 200);
+        assert.deepEqual(await dup.json(), { ok: true });
       };
       void (async () => {
         const response = await fetch(url, { headers });

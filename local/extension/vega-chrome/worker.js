@@ -139,6 +139,22 @@ function checkUrl(value) {
   return url.href;
 }
 
+const RECOVERABLE_DOWNLOAD_ERRORS = new Set([
+  'NETWORK_FAILED',
+  'NETWORK_TIMEOUT',
+  'NETWORK_DISCONNECTED',
+  'NETWORK_SERVER_DOWN',
+  'SERVER_FAILED',
+]);
+const DOWNLOAD_RESUME_BACKOFF_MS = [500, 1500, 3000];
+
+function checkDownloadId(value) {
+  if (typeof value !== 'string' || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) {
+    throw Error('downloadId 必须为正整数字符串');
+  }
+  return Number(value);
+}
+
 function checkDownloadFilename(value) {
   if (typeof value !== 'string') throw Error('filename 必须为字符串');
   const name = value.trim();
@@ -1370,26 +1386,86 @@ async function executeCommand(op, args = {}, meta = {}) {
   }
   if (op === 'download') {
     if (!chrome.downloads?.download) throw Error('主动下载需要 Vega Chrome，请更新并重新加载扩展');
-    const url = checkUrl(args.url);
-    const options = { url, saveAs: false, conflictAction: 'uniquify' };
-    if (args.filename !== undefined && args.filename !== null && args.filename !== '') {
-      options.filename = checkDownloadFilename(args.filename);
-    }
+    const hasDownloadId = args.downloadId !== undefined && args.downloadId !== null && args.downloadId !== '';
+    const hasUrl = typeof args.url === 'string' && args.url.trim().length > 0;
+    if (!hasDownloadId && !hasUrl) throw Error('download 需要提供 url 或 downloadId');
     const requestedWait = args.waitMs === undefined || args.waitMs === null ? 15000 : Number(args.waitMs);
     if (!Number.isFinite(requestedWait) || requestedWait < 0 || requestedWait > 20000) {
       throw Error('waitMs 须为 0–20000 之间的数字');
     }
-    const downloadId = await chrome.downloads.download(options);
-    if (!Number.isSafeInteger(downloadId)) throw Error('Chrome 未返回有效的下载 ID');
     const effectiveWait = requestedWait === 0
       ? 0
       : Math.min(Math.round(requestedWait), Math.max(0, budget.remaining(Math.round(requestedWait), 1500)));
-    const { item, timedOut } = await waitDownloadDone(downloadId, effectiveWait);
-    const mapped = item ? mapDownloadItem(item) : null;
+    const waitDeadline = Date.now() + effectiveWait;
+
+    let downloadId;
+    let resumeAttempts = 0;
+    let skipWait = false;
+    let currentItem = null;
+
+    if (hasDownloadId) {
+      downloadId = checkDownloadId(args.downloadId);
+      const found = await chrome.downloads.search({ id: downloadId });
+      currentItem = found?.[0] || null;
+      if (!currentItem) throw Error(`未找到下载记录：${downloadId}`);
+      if (currentItem.state === 'complete') {
+        skipWait = true;
+      } else if (currentItem.state === 'interrupted' || currentItem.paused) {
+        if (currentItem.canResume && typeof chrome.downloads.resume === 'function') {
+          await chrome.downloads.resume(downloadId);
+          resumeAttempts++;
+        } else {
+          skipWait = true;
+        }
+      }
+    } else {
+      const url = checkUrl(args.url);
+      const options = { url, saveAs: false, conflictAction: 'uniquify' };
+      if (args.filename !== undefined && args.filename !== null && args.filename !== '') {
+        options.filename = checkDownloadFilename(args.filename);
+      }
+      downloadId = await chrome.downloads.download(options);
+      if (!Number.isSafeInteger(downloadId)) throw Error('Chrome 未返回有效的下载 ID');
+    }
+
+    let timedOut = false;
+    if (!skipWait) {
+      const firstWait = await waitDownloadDone(downloadId, Math.max(0, waitDeadline - Date.now()));
+      currentItem = firstWait.item;
+      timedOut = firstWait.timedOut;
+
+      let autoResumes = 0;
+      while (
+        currentItem?.state === 'interrupted' &&
+        currentItem?.canResume === true &&
+        RECOVERABLE_DOWNLOAD_ERRORS.has(currentItem.error) &&
+        typeof chrome.downloads.resume === 'function' &&
+        autoResumes < DOWNLOAD_RESUME_BACKOFF_MS.length
+      ) {
+        const remainingMs = waitDeadline - Date.now();
+        if (remainingMs <= 80) break;
+        const delayMs = Math.min(DOWNLOAD_RESUME_BACKOFF_MS[autoResumes], Math.max(0, remainingMs - 50));
+        if (delayMs > 0) await sleep(delayMs);
+        autoResumes++;
+        resumeAttempts++;
+        try {
+          await chrome.downloads.resume(downloadId);
+        } catch {
+          const latest = await chrome.downloads.search({ id: downloadId }).catch(() => []);
+          if (latest?.[0]) currentItem = latest[0];
+          break;
+        }
+        const nextWait = await waitDownloadDone(downloadId, Math.max(0, waitDeadline - Date.now()));
+        currentItem = nextWait.item;
+        timedOut = nextWait.timedOut;
+      }
+    }
+
+    const mapped = currentItem ? mapDownloadItem(currentItem) : null;
     const notice = mapped?.state === 'complete'
       ? '下载已完成，可直接用 read 读取保存路径。'
       : mapped?.state === 'interrupted'
-        ? `下载中断：${mapped.error || '未知错误'}`
+        ? `下载中断：${mapped.error || '未知错误'}（已接收 ${mapped.bytesReceived ?? 0}/${mapped.totalBytes ?? -1} 字节，canResume=${Boolean(mapped.canResume)}，已自动续传 ${resumeAttempts} 次）`
         : '下载仍在进行中；请稍后用 browser_debug(kind="downloads", downloadId=...) 查询进度，不要重复发起下载。';
     return {
       scope: 'browser',
@@ -1397,6 +1473,7 @@ async function executeCommand(op, args = {}, meta = {}) {
       downloadId: String(downloadId),
       download: mapped,
       downloads: mapped ? [mapped] : [],
+      resumeAttempts,
       ...(timedOut ? { timedOut: true } : {}),
       notice,
     };

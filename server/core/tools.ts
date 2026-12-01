@@ -1632,18 +1632,38 @@ export class Tools {
     assert(st.isFile(), "Regular file required");
     const extension = extname(path).toLowerCase();
     const isImageExt = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".jfif"].includes(extension);
+    const MAX_IMAGE_FILE_BYTES = 128 << 20;
     if (isImageExt) {
-      assert(st.size <= 25 << 20, "Image exceeds25MiB");
+      assert(st.size <= MAX_IMAGE_FILE_BYTES, "Image exceeds 128MiB");
+      if (!local && !cloud && st.size > (25 << 20)) {
+        return this.readImageData({ filePath: path, fileSize: st.size }, path, a.crop);
+      }
       const data = local?.data || await fs.readFile(path);
       return this.readImageData(data, path, a.crop);
     }
-    assert(
-      st.size <= 32 << 20,
-      "Text file exceeds32MiB; use bounded shell extraction",
-    );
+    if (st.size > (32 << 20)) {
+      if (st.size <= MAX_IMAGE_FILE_BYTES && !cloud) {
+        let head: Buffer | undefined;
+        if (local?.data) {
+          head = local.data.subarray(0, 16);
+        } else {
+          const fh = await filesystem.open(path, "r");
+          try {
+            const buf = Buffer.alloc(16);
+            const { bytesRead } = await fh.read(buf, 0, 16, 0);
+            head = buf.subarray(0, bytesRead);
+          } finally {
+            await fh.close();
+          }
+        }
+        if (head && sniffImageBytes(head)) {
+          return this.readImageData(local?.data || { filePath: path, fileSize: st.size }, path, a.crop);
+        }
+      }
+      assert(false, "Text file exceeds32MiB; use bounded shell extraction");
+    }
     const rawData = local?.data || await fs.readFile(path);
     if (sniffImageBytes(rawData)) {
-      assert(st.size <= 25 << 20, "Image exceeds25MiB");
       return this.readImageData(rawData, path, a.crop);
     }
     assert(!parseImageCrop(a.crop), "crop is only supported for image files");
@@ -1657,15 +1677,22 @@ export class Tools {
     return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset) };
   }
   private async readImageData(
-    data: Buffer,
+    input: Buffer | { filePath: string; fileSize: number },
     path: string,
     cropArg: unknown,
     existing?: { blobId?: string; mime?: string; url?: string; filePath?: string },
   ): Promise<Outcome> {
+    const INLINE_IMAGE_BYTES = 25 << 20;
+    const DIRECT_IMAGE_PIXELS = 128_000_000;
+    const MAX_IMAGE_PIXELS = 512_000_000;
+    const OVERVIEW_MAX_EDGE = 2048;
+
     const crop = parseImageCrop(cropArg);
+    const source = Buffer.isBuffer(input) ? input : input.filePath;
+    const fileBytes = Buffer.isBuffer(input) ? input.length : input.fileSize;
     let metadata: { format?: string; width?: number; height?: number } = {};
     try {
-      metadata = await sharp(data, { limitInputPixels: 128000000 }).metadata();
+      metadata = await sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true }).metadata();
     } catch (error) {
       if (crop || !existing) throw error;
     }
@@ -1678,7 +1705,7 @@ export class Tools {
       const top = crop.y;
       const width = Math.min(crop.width, imgW - left);
       const height = Math.min(crop.height, imgH - top);
-      let pipeline = sharp(data, { limitInputPixels: 128000000 }).extract({ left, top, width, height });
+      let pipeline = sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true }).extract({ left, top, width, height });
       let outMime = "image/png";
       if (metadata.format === "jpeg") {
         pipeline = pipeline.jpeg({ quality: 92 });
@@ -1689,7 +1716,11 @@ export class Tools {
       } else {
         pipeline = pipeline.png();
       }
-      const cropped = await pipeline.toBuffer();
+      let cropped = await pipeline.toBuffer();
+      if (cropped.length > INLINE_IMAGE_BYTES) {
+        cropped = await sharp(cropped, { limitInputPixels: MAX_IMAGE_PIXELS }).jpeg({ quality: 88 }).toBuffer();
+        outMime = "image/jpeg";
+      }
       const blobId = await this.engine.store.blob(outMime, cropped);
       await this.engine.store.grantBlob(blobId, this.session.id);
       const url = `/api/blobs/${blobId}`;
@@ -1705,6 +1736,33 @@ export class Tools {
         images: [{ mime: outMime, blobId }],
       };
     }
+
+    const oversized = fileBytes > INLINE_IMAGE_BYTES || (imgW > 0 && imgH > 0 && imgW * imgH > DIRECT_IMAGE_PIXELS);
+    if (oversized) {
+      const overview = await sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true })
+        .resize({ width: OVERVIEW_MAX_EDGE, height: OVERVIEW_MAX_EDGE, fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 85 })
+        .toBuffer({ resolveWithObject: true });
+      const blobId = await this.engine.store.blob("image/jpeg", overview.data);
+      await this.engine.store.grantBlob(blobId, this.session.id);
+      const url = `/api/blobs/${blobId}`;
+      const sizeMiB = (fileBytes / (1 << 20)).toFixed(1);
+      return {
+        value: {
+          path,
+          url,
+          width: imgW,
+          height: imgH,
+          fileBytes,
+          overview: true,
+          overviewWidth: overview.info.width,
+          overviewHeight: overview.info.height,
+        },
+        text: `Read oversized image overview [image/jpeg] (original ${imgW}x${imgH}, ${sizeMiB}MiB; overview ${overview.info.width}x${overview.info.height})\npath: ${path}\nurl: ${url}\nUse read(path=..., crop={x, y, width, height}) with original pixel coordinates (0..${imgW}, 0..${imgH}) to inspect full-resolution details.`,
+        images: [{ mime: "image/jpeg", blobId }],
+      };
+    }
+
     const dim = imgW && imgH ? ` (${imgW}x${imgH})` : "";
     if (existing?.filePath && existing.mime && existing.url) {
       return {
@@ -1720,6 +1778,7 @@ export class Tools {
         images: [{ mime: existing.mime, blobId: existing.blobId }],
       };
     }
+    const data = Buffer.isBuffer(input) ? input : await filesystem.readFile(input.filePath);
     const mime = "image/" + (metadata.format === "jpeg" ? "jpeg" : metadata.format);
     const blobId = await this.engine.store.blob(mime, data);
     await this.engine.store.grantBlob(blobId, this.session.id);

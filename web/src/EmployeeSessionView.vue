@@ -1,6 +1,5 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
-import { phaseIndex } from './agent-phases.js';
 import ConversationTimeline from "./ConversationTimeline.vue";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
@@ -19,7 +18,8 @@ const props = defineProps({
 const emit = defineEmits(["back", "open"]);
 const sessionPath = () => (props.debug ? "/debug/sessions/" : "/sessions/") + encodeURIComponent(props.sessionId);
 const canExport = () => !!(props.debug || props.admin);
-const exportPath = () => "/debug/sessions/" + encodeURIComponent(props.sessionId);
+const exportUrl = (sessionId = props.sessionId) => "/api/debug/sessions/" + encodeURIComponent(sessionId) + "/export";
+const safeExportName = (sessionId = props.sessionId) => "vega-session-" + String(sessionId || "session").replace(/[^a-zA-Z0-9._-]/g, "_") + ".json";
 const raw = ref(false);
 const record = ref(null);
 const session = ref(null),
@@ -27,6 +27,7 @@ const session = ref(null),
   running = ref(false),
   hasMore = ref(false),
   busy = ref(false),
+  exporting = ref(false),
   loadingOlder = ref(false),
   error = ref("");
 const transcript = ref(null);
@@ -196,39 +197,33 @@ function onScroll() {
   void loadOlder().then(() => { if (current === version && messages.value[0]?.seq !== first) onScroll(); });
 }
 async function exportSession() {
-  if (!canExport() || busy.value || !record.value) return;
+  if (!canExport() || exporting.value || !record.value) return;
+  const sessionId = props.sessionId;
+  if (!sessionId || record.value.session?.id !== sessionId) return;
   error.value = "";
-  busy.value = true;
+  exporting.value = true;
   const link = document.createElement("a");
-  let url;
   try {
-    // Export always pulls the full transcript once (display stays paginated).
-    const sessionId = props.sessionId;
-    const full = await props.api(exportPath());
-    if (full.session?.id !== sessionId || !Array.isArray(full.messages) || full.hasMore) throw Error("未能获取完整会话记录");
-    const json = JSON.stringify({
-      exportedAt: new Date().toISOString(),
-      session: full.session,
-      agentPhases: phaseIndex(full.messages),
-      ...(full.phaseTranscripts ? { phaseTranscripts: full.phaseTranscripts } : {}),
-      messages: full.messages,
-      folds: full.folds,
-      fire: full.fire,
-      running: full.running,
-      context: full.context,
-      canWrite: full.canWrite,
-    }, null, 2);
-    url = URL.createObjectURL(new Blob([json + "\n"], { type: "application/json;charset=utf-8" }));
+    const url = exportUrl(sessionId);
+    // Lightweight HEAD pre-check validates auth & session existence without buffering or timing out the stream.
+    const head = await fetch(url, { method: "HEAD", credentials: "same-origin" });
+    if (!head.ok) {
+      const reason =
+        head.status === 401 ? "登录状态已失效，请重新登录"
+          : head.status === 403 ? "需要管理员权限"
+            : head.status === 404 ? "未找到该会话记录"
+              : head.statusText || ("HTTP " + head.status);
+      throw Error(reason);
+    }
     link.href = url;
-    link.download = "vega-session-" + full.session.id + ".json";
+    link.download = safeExportName(sessionId);
     document.body.append(link);
     link.click();
   } catch (e) {
-    error.value = "导出失败：" + e.message;
+    error.value = "导出失败：" + (e?.message || "网络暂时不可用，请稍后重试");
   } finally {
     link.remove();
-    busy.value = false;
-    setTimeout(() => { if (url) URL.revokeObjectURL(url); }, 1000);
+    exporting.value = false;
   }
 }
 
@@ -342,7 +337,7 @@ onBeforeUnmount(() => { version++; });
     <template #title-extra><span :class="['badge', running ? 'info' : '']"><span v-if="running" class="dot info pulse"></span>{{ running ? "执行中" : "执行记录" }}</span></template>
     <button v-if="stages.length > 1" type="button" class="sm" :aria-pressed="flowOpen" title="切换右侧执行流程树" @click="flowOpen = !flowOpen"><Icon name="graph" :size="14" /><span class="hide-mobile">流程树</span><span class="stage-badge">{{ stages.length }}</span></button>
     <button v-if="debug" type="button" class="sm" :aria-pressed="raw" @click="raw = !raw"><Icon name="code" :size="14" /><span class="hide-mobile">{{ raw ? '整理视图' : '原始消息' }}</span></button>
-    <button v-if="debug || admin" type="button" class="sm" :disabled="busy || !record" title="导出该会话的全部记录（JSON）" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span class="hide-mobile">导出会话</span></button>
+    <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" title="导出该会话的全部记录（JSON）" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span class="hide-mobile">{{ exporting ? '导出中…' : '导出会话' }}</span></button>
     <button type="button" class="sm" :disabled="busy" title="刷新记录" @click="refresh"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新记录</span></button>
   </PageHeader>
   <div class="session-body">

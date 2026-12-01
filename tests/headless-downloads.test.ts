@@ -4,8 +4,10 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
+import { createHash, randomBytes } from "node:crypto";
 import { prepareHeadlessDownloads } from "../shared/headless-downloads.mjs";
 import { privateDownloadReceipt } from "../server/core/private-downloads";
+import { rangeDownload } from "../server/core/range-download";
 import { exportCopyScript, HeadlessBrowser } from "../server/core/headless";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
@@ -163,6 +165,245 @@ test("read supports image dimensions, crop tiling (with right/bottom clamping), 
   // Out-of-bounds crop origin and crop on text files are rejected.
   await assert.rejects(tools.read({ path: imgPath, crop: { x: 400, y: 0, width: 50, height: 50 } }), /exceeds image bounds/);
   await assert.rejects(tools.read({ path: txtPath, crop: { x: 0, y: 0, width: 50, height: 50 } }), /only supported for image/);
+});
+
+test("privateDownloadReceipt surfaces structured interruption diagnostics and actionable guidance", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vega-dl-diag-")), dir = join(root, "downloads");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(dir, { recursive: true });
+  const resumable = await privateDownloadReceipt(
+    {
+      downloadId: "17",
+      resumeAttempts: 3,
+      downloads: [{ id: "17", state: "interrupted", error: "NETWORK_FAILED", bytesReceived: 4096, totalBytes: 10240, canResume: true }],
+    },
+    "17",
+    dir,
+  );
+  assert.equal(resumable.saved, undefined);
+  assert.equal(resumable.error, "NETWORK_FAILED");
+  assert.equal(resumable.bytesReceived, 4096);
+  assert.equal(resumable.totalBytes, 10240);
+  assert.equal(resumable.canResume, true);
+  assert.equal(resumable.resumeAttempts, 3);
+  assert.match(resumable.notice, /downloadId="17"/);
+
+  const nonResumable = await privateDownloadReceipt(
+    {
+      downloadId: "18",
+      resumeAttempts: 0,
+      rangeFallbackError: "HTTP 403",
+      downloads: [{ id: "18", state: "interrupted", error: "SERVER_FORBIDDEN", bytesReceived: 0, totalBytes: -1, canResume: false }],
+    },
+    "18",
+    dir,
+  );
+  assert.equal(nonResumable.canResume, false);
+  assert.match(nonResumable.notice, /登录态|权限/);
+  assert.match(nonResumable.notice, /HTTP 403/);
+});
+
+test("rangeDownload recovers from mid-chunk TCP drops and 302 signed URL expiration with exact byte hash", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vega-range-dl-")), dir = join(root, "downloads");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(dir, { recursive: true });
+
+  const payload = randomBytes(2.5 * 1024 * 1024); // 2.5 MiB (> 2 default 1 MiB Range chunks)
+  const expectedSha = createHash("sha256").update(payload).digest("hex");
+
+  let tokenVersion = 1;
+  let droppedAt30 = false;
+  let droppedAt70 = false;
+  let expiredOnce = false;
+  const seenAuth: { cookie?: string; referer?: string; path?: string }[] = [];
+
+  const server = createServer((req, res) => {
+    const url = req.url || "/";
+    seenAuth.push({ cookie: req.headers.cookie, referer: req.headers.referer, path: url });
+
+    // TAPD attachment endpoint: requires Cookie + Referer, redirects to short-lived signed COS URL.
+    if (url === "/tapd/attachment/proto.png") {
+      if (req.headers.cookie !== "tapd_sid=secret-cookie" || req.headers.referer !== "https://tapd.example/story/123") {
+        res.writeHead(403);
+        res.end("forbidden");
+        return;
+      }
+      res.writeHead(302, { Location: `/cos/signed/proto.png?sig=v${tokenVersion}` });
+      res.end();
+      return;
+    }
+
+    if (url.startsWith("/cos/signed/proto.png")) {
+      const m = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range || ""));
+      if (!m) {
+        res.writeHead(400);
+        res.end("range required");
+        return;
+      }
+      const start = Number(m[1]);
+      const end = Math.min(payload.length - 1, Number(m[2]));
+      const slice = payload.subarray(start, end + 1);
+
+      // Simulate TCP drop at ~30% progress (mid-chunk premature socket destroy).
+      if (!droppedAt30 && start >= Math.floor(payload.length * 0.25)) {
+        droppedAt30 = true;
+        res.writeHead(206, {
+          "Content-Type": "image/png",
+          "Accept-Ranges": "bytes",
+          "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+          "Content-Length": String(slice.length),
+        });
+        res.write(slice.subarray(0, Math.floor(slice.length / 2)));
+        res.socket?.destroy();
+        return;
+      }
+
+      // Simulate temporary signed URL expiring with 403 at ~60% progress -> requires 302 refresh to v2!
+      if (!expiredOnce && url.includes("sig=v1") && start >= Math.floor(payload.length * 0.5)) {
+        expiredOnce = true;
+        tokenVersion = 2;
+        res.writeHead(403);
+        res.end("signature expired");
+        return;
+      }
+
+      // Simulate another TCP drop at ~75% progress.
+      if (!droppedAt70 && start >= Math.floor(payload.length * 0.7)) {
+        droppedAt70 = true;
+        res.writeHead(503);
+        res.end("transient upstream error");
+        return;
+      }
+
+      res.writeHead(206, {
+        "Content-Type": "image/png",
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": 'attachment; filename="prototype-full.png"',
+        "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+        "Content-Length": String(slice.length),
+      });
+      res.end(slice);
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>(yes => server.listen(0, "127.0.0.1", yes));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+  const result = await rangeDownload({
+    url: `${origin}/tapd/attachment/proto.png`,
+    directory: dir,
+    cookies: [{ name: "tapd_sid", value: "secret-cookie", domain: "127.0.0.1", path: "/tapd" }],
+    referer: "https://tapd.example/story/123",
+    chunkBytes: 32 * 1024,
+    retryBaseMs: 10,
+  });
+
+  assert.equal(result.usedRange, true);
+  assert.equal(result.bytesReceived, payload.length);
+  assert.equal(result.totalBytes, payload.length);
+  assert.equal(result.urlRefreshes, 1, "must refresh 302 signed URL once on 403");
+  assert.ok(result.chunkRetries >= 2, "must retry dropped chunks");
+  assert.ok(result.savedPath.endsWith("prototype-full.png"));
+  const actualBytes = await readFile(result.savedPath);
+  assert.equal(createHash("sha256").update(actualBytes).digest("hex"), expectedSha);
+
+  // Also test Chrome.execute("browser_download") automatic fallback when Chrome reports canResume=false interruption.
+  tokenVersion = 1;
+  droppedAt30 = false;
+  droppedAt70 = false;
+  expiredOnce = false;
+  const bridge = {
+    request: async (op: string, args: any) => {
+      if (op === "download") {
+        return {
+          downloadId: "301",
+          resumeAttempts: 0,
+          download: { id: "301", url: args.url, state: "interrupted", error: "SERVER_CONTENT_LENGTH_MISMATCH", canResume: false, bytesReceived: 12000, totalBytes: payload.length },
+          downloads: [{ id: "301", url: args.url, state: "interrupted", error: "SERVER_CONTENT_LENGTH_MISMATCH", canResume: false, bytesReceived: 12000, totalBytes: payload.length }],
+        };
+      }
+      if (op === "cookies_export") {
+        return { cookies: [{ name: "tapd_sid", value: "secret-cookie", domain: "127.0.0.1", path: "/tapd" }] };
+      }
+      if (op === "tabs") {
+        return { tabs: [{ tag: "C1-tapd", url: "https://tapd.example/story/123" }] };
+      }
+      return {};
+    },
+  } as any;
+  const chrome = new Chrome({} as any, bridge, "");
+  chrome.downloadReceipt = (res, id) => privateDownloadReceipt(res, id, dir);
+  chrome.downloadTarget = { directory: dir };
+
+  const fallbackRes = await chrome.execute("s1", root, {
+    operation: "browser_download",
+    url: `${origin}/tapd/attachment/proto.png`,
+    tab: "C1-tapd",
+    filename: "fallback-proto.png",
+  });
+  assert.equal(fallbackRes.saved, true);
+  assert.equal(fallbackRes.downloadMode, "range_fallback");
+  assert.equal(fallbackRes.urlRefreshes, 1);
+  assert.equal(createHash("sha256").update(await readFile(fallbackRes.savedPath)).digest("hex"), expectedSha);
+});
+
+test("read gracefully degrades oversized >25MiB or >128M-pixel prototype images to overview + full-res crop", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vega-read-huge-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const store = await Store.open(":memory:");
+  t.after(async () => await store.close());
+  const session = await store.newSession({ cwd: root, scene: "computer" });
+  const engine = { store, vault: new Vault(store), mcpFor: () => ({}) } as any;
+  const tools = await Tools.create(engine, session, { model: "", provider: {} } as any, new AbortController().signal, () => {});
+
+  // 1. Image exceeding 128M pixels (16000 x 8500 = 136,000,000 pixels) with a distinct red marker patch at (15000, 8000).
+  const hugePixelPath = join(root, "huge-pixels.png");
+  const redPatch = await sharp({
+    create: { width: 200, height: 200, channels: 3, background: { r: 220, g: 20, b: 20 } },
+  }).png().toBuffer();
+  await sharp({
+    create: { width: 16000, height: 8500, channels: 3, background: { r: 240, g: 240, b: 240 } },
+    limitInputPixels: 512_000_000,
+  })
+    .composite([{ input: redPatch, left: 15000, top: 8000 }])
+    .png({ compressionLevel: 1 })
+    .toFile(hugePixelPath);
+
+  const overview = await tools.read({ path: hugePixelPath });
+  assert.equal(overview.value.overview, true);
+  assert.equal(overview.value.width, 16000);
+  assert.equal(overview.value.height, 8500);
+  assert.ok(overview.value.overviewWidth <= 2048 && overview.value.overviewHeight <= 2048);
+  assert.match(overview.text || "", /crop=/);
+  assert.equal(overview.images?.length, 1);
+
+  const cropped = await tools.read({ path: hugePixelPath, crop: { x: 15000, y: 8000, width: 200, height: 200 } });
+  assert.equal(cropped.value.width, 16000);
+  assert.equal(cropped.value.height, 8500);
+  assert.deepEqual(cropped.value.crop, { x: 15000, y: 8000, width: 200, height: 200 });
+  const cropBlob = await store.blobData(cropped.images![0].blobId!);
+  const stats = await sharp(Buffer.from(cropBlob!.data)).stats();
+  assert.ok(stats.channels[0].mean > 200 && stats.channels[1].mean < 40, "cropped region must preserve exact red patch pixels");
+
+  // 2. Image file exceeding 25 MiB on disk (>26 MiB uncompressed PNG) also degrades cleanly without failing.
+  const hugeFilePath = join(root, "huge-bytes.png");
+  const noise = randomBytes(3200 * 3000 * 3); // ~28.8 MiB raw RGB, incompressible
+  await sharp(noise, { raw: { width: 3200, height: 3000, channels: 3 } })
+    .png({ compressionLevel: 0 })
+    .toFile(hugeFilePath);
+  const fileOverview = await tools.read({ path: hugeFilePath });
+  assert.equal(fileOverview.value.overview, true);
+  assert.equal(fileOverview.value.width, 3200);
+  assert.equal(fileOverview.value.height, 3000);
+  assert.ok(fileOverview.value.fileBytes > 25 << 20);
+  const fileCrop = await tools.read({ path: hugeFilePath, crop: { x: 100, y: 100, width: 256, height: 256 } });
+  assert.deepEqual(fileCrop.value.crop, { x: 100, y: 100, width: 256, height: 256 });
 });
 
 test("picker compatibility is off by default and scoped to exact trusted origins including port", () => {

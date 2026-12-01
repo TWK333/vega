@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -37,6 +38,11 @@ var (
 	errReadTimeout  = errors.New("realtime channel read deadline exceeded")
 	errWriteTimeout = errors.New("realtime channel write deadline exceeded")
 	errClosed       = errors.New("realtime channel closed")
+
+	// 放宽开流参数协商等待，避免高延迟链路下偶发退化到 32KiB / window=1。
+	relayParamsTimeout = 3 * time.Second
+	// 中继上行帧瞬时网络抖动重试退避（与服务端 seq 幂等去重配套）。
+	relayPostRetryBackoff = []time.Duration{150 * time.Millisecond, 400 * time.Millisecond}
 )
 
 // CloseError 是对端给出的关闭码：服务端结束通道时会先发 {"type":"closed","code":..}。
@@ -95,9 +101,10 @@ type Conn struct {
 	writeDeadline time.Time
 	readLimit     int64
 
-	writeMu sync.Mutex
-	laneMu  sync.Mutex
-	lanes   map[int]context.CancelFunc
+	writeMu     sync.Mutex
+	upstreamSeq int64
+	laneMu      sync.Mutex
+	lanes       map[int]context.CancelFunc
 
 	errMu sync.Mutex
 	err   error
@@ -302,11 +309,13 @@ func (conn *Conn) setChannel(id string, maxFrame, window int) {
 }
 
 func (conn *Conn) RelayParams(ctx context.Context) (maxFrame, window int) {
+	timer := time.NewTimer(relayParamsTimeout)
+	defer timer.Stop()
 	select {
 	case <-conn.ready:
 	case <-conn.done:
 	case <-ctx.Done():
-	case <-time.After(500 * time.Millisecond):
+	case <-timer.C:
 	}
 	conn.channelMu.Lock()
 	defer conn.channelMu.Unlock()
@@ -423,31 +432,34 @@ func (conn *Conn) WriteJSON(value any) error {
 	return conn.WriteMessage(TextMessage, data)
 }
 
-// WriteMessage 把一条消息 POST 回服务端：文本带通道 id，二进制（中继帧）只带 data。
+// WriteMessage 把一条消息 POST 回服务端：文本带通道 id，二进制（中继帧）带 data 与递增 seq（支持幂等重试）。
 func (conn *Conn) WriteMessage(kind int, data []byte) error {
-	var body []byte
 	if kind == BinaryMessage {
-		// 中继隧道只有一个车道，上行只认 {"data":"<base64 帧>"}。
-		encoded, err := json.Marshal(map[string]string{"data": base64.StdEncoding.EncodeToString(data)})
-		if err != nil {
-			return err
-		}
-		body = encoded
-	} else {
-		channel, err := conn.waitChannel()
-		if err != nil {
-			return err
-		}
+		conn.writeMu.Lock()
+		defer conn.writeMu.Unlock()
+		conn.upstreamSeq++
+		seq := conn.upstreamSeq
 		encoded, err := json.Marshal(struct {
-			Channel string          `json:"channel"`
-			Message json.RawMessage `json:"message"`
-		}{Channel: channel, Message: json.RawMessage(data)})
+			Data string `json:"data"`
+			Seq  int64  `json:"seq"`
+		}{Data: base64.StdEncoding.EncodeToString(data), Seq: seq})
 		if err != nil {
 			return err
 		}
-		body = encoded
+		return conn.postLocked(encoded, true)
 	}
-	return conn.post(body)
+	channel, err := conn.waitChannel()
+	if err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(struct {
+		Channel string          `json:"channel"`
+		Message json.RawMessage `json:"message"`
+	}{Channel: channel, Message: json.RawMessage(data)})
+	if err != nil {
+		return err
+	}
+	return conn.post(encoded)
 }
 
 // waitChannel：通道 id 在下行第一条消息里，上行要等它到，不能拿空的 id 发。
@@ -469,30 +481,94 @@ func (conn *Conn) waitChannel() (string, error) {
 	}
 }
 
+func isTransientRelayStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func isTransientRelayError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "closed network connection")
+}
+
 func (conn *Conn) post(body []byte) error {
 	conn.writeMu.Lock()
 	defer conn.writeMu.Unlock()
+	return conn.postLocked(body, false)
+}
+
+func (conn *Conn) postLocked(body []byte, retryable bool) error {
 	if conn.ctx.Err() != nil {
 		return conn.closeError()
 	}
-	ctx, cancel := context.WithDeadline(conn.ctx, conn.writeDeadlineAt())
+	deadline := conn.writeDeadlineAt()
+	ctx, cancel := context.WithDeadline(conn.ctx, deadline)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, conn.address, bytes.NewReader(body))
-	if err != nil {
-		return err
+	maxAttempts := 1
+	if retryable {
+		maxAttempts = 1 + len(relayPostRetryBackoff)
 	}
-	copyHeader(request.Header, conn.header)
-	request.Header.Set("Content-Type", "application/json")
-	response, err := conn.client.Do(request)
-	if err != nil {
-		return err
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			wait := relayPostRetryBackoff[attempt-1]
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				if lastErr != nil {
+					return lastErr
+				}
+				return ctx.Err()
+			}
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, conn.address, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		copyHeader(request.Header, conn.header)
+		request.Header.Set("Content-Type", "application/json")
+		response, err := conn.client.Do(request)
+		if err != nil {
+			lastErr = err
+			if retryable && attempt+1 < maxAttempts && ctx.Err() == nil && isTransientRelayError(err) {
+				continue
+			}
+			return err
+		}
+		detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		_ = response.Body.Close()
+		if response.StatusCode/100 == 2 {
+			return nil
+		}
+		lastErr = fmt.Errorf("realtime upstream rejected: HTTP %d %s", response.StatusCode, strings.TrimSpace(string(detail)))
+		if retryable && attempt+1 < maxAttempts && ctx.Err() == nil && isTransientRelayStatus(response.StatusCode) {
+			continue
+		}
+		return lastErr
 	}
-	defer response.Body.Close()
-	detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-	if response.StatusCode/100 != 2 {
-		return fmt.Errorf("realtime upstream rejected: HTTP %d %s", response.StatusCode, strings.TrimSpace(string(detail)))
-	}
-	return nil
+	return lastErr
 }
 
 func (conn *Conn) writeDeadlineAt() time.Time {

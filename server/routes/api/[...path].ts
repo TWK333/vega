@@ -38,6 +38,7 @@ import { CLIENT_BODY_LIMIT } from "../../core/client-socket";
 import { installBrowserExtension } from "../../core/local-extension";
 import { assert, filterAsync, object, type Obj } from "../../core/util";
 import { parseStage, Context } from "../../core/context";
+import { createSessionExportStream, safeExportFilename } from "../../core/session-export";
 import { loadTaskBrief } from "../../core/phase-context";
 import { maskedConfig, mergeSecrets, modelEntries } from "../../core/config";
 import type { Session } from "../../core/store";
@@ -207,8 +208,34 @@ export default defineEventHandler(async (event) => {
       check(user.role === "admin", 403, "Administrator permission required");
     if (path[0] === "debug") {
       check(user.role === "admin", 403, "Administrator permission required");
-      check(method === "GET" && path[1] === "sessions" && (path.length === 2 || path.length === 3), 404, "Debug route not found");
+      const isExport = path[1] === "sessions" && path.length === 4 && path[3] === "export";
+      check(
+        (isExport && (method === "GET" || method === "HEAD")) ||
+          (method === "GET" && path[1] === "sessions" && (path.length === 2 || path.length === 3)),
+        404,
+        "Debug route not found",
+      );
       setHeader(event, "Cache-Control", "no-store");
+      if (isExport) {
+        const session = await store.session(path[2]).catch(() => undefined);
+        check(session, 404, "Debug session not found");
+        const narrator = session.groupId && !session.employeeId && !session.taskId
+          ? (await engine.groups.get(session.groupId))?.narrator?.session : undefined;
+        check(session.employeeId || session.taskId || narrator === session.id, 404, "Debug session not found");
+        setHeader(event, "Content-Type", "application/json; charset=utf-8");
+        setHeader(event, "Content-Disposition", `attachment; filename="${safeExportFilename(session.id)}"`);
+        setHeader(event, "X-Accel-Buffering", "no");
+        if (method === "HEAD") return "";
+        const acceptEncoding = String(getRequestHeaders(event)["accept-encoding"] || "");
+        const useGzip = /\bgzip\b/i.test(acceptEncoding);
+        if (useGzip) {
+          setHeader(event, "Content-Encoding", "gzip");
+          setHeader(event, "Vary", "Accept-Encoding");
+        }
+        const exported = createSessionExportStream(engine, session, { canWrite: false, gzip: useGzip });
+        event.node.res.once("close", () => exported.abort());
+        return exported.stream;
+      }
       if (path.length === 3) {
         const session = await store.session(path[2]).catch(() => undefined);
         check(session, 404, "Debug session not found");

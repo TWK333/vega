@@ -191,7 +191,7 @@
   },
   {
     "name": "browser_download",
-    "description": "通过授权 Chrome 携带当前浏览器登录态/Cookie 静默下载指定 http(s) 原文件（如原图、PDF、附件等）到浏览器下载目录，等待完成后返回实际保存路径与状态（可直接用 read 查看，超大图可传 read.crop 局部裁剪看细节）。网址只用用户给的或页面观察里已有的链接，不猜。若大文件在等待窗口内未下完，会返回 downloadId 和当前进度，稍后用 browser_debug(kind=\"downloads\", downloadId=...) 查询进度，不要重复发起下载。",
+    "description": "通过授权 Chrome 携带当前浏览器登录态/Cookie 静默下载指定 http(s) 原文件（如原图、PDF、附件等）到浏览器下载目录，支持瞬时断网自动断点续传、显式传入 downloadId 续传已中断/暂停任务，以及不可续传时的 HTTP Range 分片兜底；等待完成后返回实际保存路径与状态（可直接用 read 查看，超大图可传 read.crop 局部裁剪看细节）。网址只用用户给的或页面观察里已有的链接，不猜。若大文件在等待窗口内未下完，会返回 downloadId 和当前进度，稍后用 browser_debug(kind=\"downloads\", downloadId=...) 查询进度，不要重复发起下载。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -199,7 +199,18 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 8192,
-          "description": "要下载的 http(s) 原文件直链（不含凭据）"
+          "description": "要下载的 http(s) 原文件直链（不含凭据）；若仅续传已有 downloadId 可省略，同时传入可在无法续传时触发 Range 分片兜底"
+        },
+        "downloadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "可选：续传已中断或暂停的下载任务 ID（优先续传已有进度，而不是从 0 重新下载）"
+        },
+        "tab": {
+          "type": "string",
+          "minLength": 1,
+          "description": "可选：来源标签标识（用于关联来源页 Referer 与 Cookie 上下文，协助分片兜底与防盗链下载）"
         },
         "filename": {
           "type": "string",
@@ -211,10 +222,10 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 20000,
-          "description": "可选：发起下载后最多等待完成的毫秒数，默认 15000；超时未完成不会取消下载"
+          "description": "可选：发起或续传下载后最多等待完成的毫秒数，默认 15000；超时未完成不会取消下载"
         }
       },
-      "required": ["url"],
+      "required": [],
       "additionalProperties": false
     }
   },

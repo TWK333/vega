@@ -326,3 +326,131 @@ func TestRelayFastWindowNegotiationAndHappyEyeballs(t *testing.T) {
 	}
 	_ = strconv.Itoa(livePort)
 }
+
+func TestRelayUpstreamRetryAndHandshakeWait(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	// 1. Verify RelayParams waits past 500ms (up to 3s) without degrading to legacy 32KiB/window=1.
+	oldBackoff := relayPostRetryBackoff
+	relayPostRetryBackoff = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+	defer func() { relayPostRetryBackoff = oldBackoff }()
+
+	local, target := net.Pipe()
+	defer local.Close()
+	defer target.Close()
+
+	up := make(chan []byte, 64)
+	down := make(chan []byte, 64)
+	var closed atomic.Bool
+	var postCount atomic.Int32
+	var lastSeq atomic.Int64
+	var injected502 atomic.Bool
+	var injectedEOF atomic.Bool
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			n := postCount.Add(1)
+			body, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+			var env struct {
+				Data *string `json:"data"`
+				Seq  int64   `json:"seq"`
+			}
+			if json.Unmarshal(body, &env) != nil || env.Data == nil || env.Seq <= 0 {
+				http.Error(w, "bad", http.StatusBadRequest)
+				return
+			}
+			// Inject HTTP 502 on the 2nd POST (after processing seq=1 readiness).
+			if n == 2 && injected502.CompareAndSwap(false, true) {
+				http.Error(w, "bad gateway", http.StatusBadGateway)
+				return
+			}
+			// Inject abrupt TCP EOF (hijack & close) on the 4th POST AFTER deduplication check.
+			if n == 4 && injectedEOF.CompareAndSwap(false, true) {
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+			}
+			// Server-side idempotent seq deduplication.
+			if env.Seq > lastSeq.Load() {
+				lastSeq.Store(env.Seq)
+				raw, err := base64.StdEncoding.DecodeString(*env.Data)
+				if err != nil {
+					http.Error(w, "bad64", http.StatusBadRequest)
+					return
+				}
+				up <- raw
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		flush := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		// Delay channel handshake by 650ms (> old 500ms timeout) to prove 3s timeout avoids degradation.
+		time.Sleep(650 * time.Millisecond)
+		writeEvent(w, flush, fmt.Sprintf(`{"type":"channel","channel":"retry-1","window":8,"maxFrame":%d}`, relayFastFrame))
+		for !closed.Load() {
+			select {
+			case msg := <-down:
+				encoded, _ := json.Marshal(map[string]string{"type": "relay", "data": base64.StdEncoding.EncodeToString(msg)})
+				if !writeEvent(w, flush, string(encoded)) {
+					return
+				}
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}))
+	defer func() { closed.Store(true); backend.Close() }()
+
+	ws, _, err := DialContext(ctx, "http"+strings.TrimPrefix(backend.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	done := make(chan struct{})
+	go func() { pumpRelay(ctx, local, ws); close(done) }()
+
+	// Must negotiate fast readiness [2, 1] despite 650ms handshake delay.
+	ready := <-up
+	if !bytes.Equal(ready, []byte{2, 1}) {
+		t.Fatalf("expected fast readiness [2, 1] after 650ms handshake, got %v", ready)
+	}
+
+	// Send 3 chunks; 2nd POST gets 502 and 4th POST gets abrupt EOF — client must retry and deliver all bytes intact!
+	expected := bytes.Repeat([]byte("TAPDDATA"), 12*1024) // 96 KiB
+	go func() {
+		for off := 0; off < len(expected); off += 32 * 1024 {
+			end := off + 32*1024
+			if end > len(expected) {
+				end = len(expected)
+			}
+			_, _ = target.Write(expected[off:end])
+		}
+	}()
+
+	var got []byte
+	for len(got) < len(expected) {
+		select {
+		case frame := <-up:
+			if frame[0] != 0 {
+				t.Fatalf("unexpected frame type %d", frame[0])
+			}
+			got = append(got, frame[1:]...)
+			down <- []byte{1}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for retried frames (got %d/%d bytes)", len(got), len(expected))
+		}
+	}
+	if !bytes.Equal(got, expected) {
+		t.Fatal("payload corrupted across 502/EOF retries")
+	}
+	if !injected502.Load() || !injectedEOF.Load() {
+		t.Fatalf("expected both 502 (%v) and EOF (%v) retries to trigger", injected502.Load(), injectedEOF.Load())
+	}
+}

@@ -9,7 +9,7 @@ export default defineEventHandler(async (event) => {
     { clientSockets, engine } = app();
   try {
     const grant = await clientSockets.authorize(wireRequest(event));
-    engine.relay.incoming(getHeader(event, "x-vega-relay") || "", grant, body.data);
+    engine.relay.incoming(getHeader(event, "x-vega-relay") || "", grant, body.data, body.seq);
     return { ok: true };
   } catch (error: any) {
     throw createError({ statusCode: 403, statusMessage: String(error?.message || "Invalid relay connection").slice(0, 300) });
