@@ -71,10 +71,10 @@ function createHarness(overrides = {}) {
     debugger: {
       attach: async () => {},
       detach: async () => {},
-      sendCommand: async (_target, method, params) => {
+      sendCommand: async (target, method, params) => {
         cdpCalls.push([method, params]);
         if (overrides.onCdp) {
-          const out = await overrides.onCdp(method, params, chrome);
+          const out = await overrides.onCdp(method, params, chrome, target);
           if (out !== undefined) return out;
         }
         if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main-frame' } } };
@@ -1097,4 +1097,164 @@ test('download op uses chrome.downloads.download silently, waits via onChanged, 
   await assert.rejects(scope.__exec('download', { url: 'file:///etc/passwd' }), /HTTP\(S\)/);
   await assert.rejects(scope.__exec('download', { url: 'https://tapd.example/a', filename: '../evil.jpg' }), /安全文件名/);
   await assert.rejects(scope.__exec('download', { url: 'https://tapd.example/a', filename: 'sub/a.jpg' }), /安全文件名/);
+});
+
+test('ws transport executes different-tab commands and concurrent opens in parallel while serializing same-tab commands', async () => {
+  const tabsList = [
+    { id: 11, windowId: 5, url: 'https://a.example', title: 'A', active: true, status: 'complete', groupId: -1, incognito: false },
+    { id: 12, windowId: 5, url: 'https://b.example', title: 'B', active: false, status: 'complete', groupId: -1, incognito: false },
+  ];
+  let nextTabId = 20;
+  const createdActiveFlags = [];
+  let activeObserves = 0, peakObserves = 0;
+  let activeShots = 0, peakShots = 0;
+  let releaseBothObserves;
+  const bothObservesEntered = new Promise(resolve => { releaseBothObserves = resolve; });
+
+  let activeOpenObserves = 0, peakOpenObserves = 0;
+  let releaseBothOpenObserves;
+  const bothOpenObservesEntered = new Promise(resolve => { releaseBothOpenObserves = resolve; });
+
+  const sameTabEvents = [];
+
+  const { scope } = createHarness({
+    tabs: {
+      query: async () => tabsList.map(t => ({ ...t })),
+      get: async id => ({ ...tabsList.find(t => t.id === id) }),
+      create: async props => {
+        createdActiveFlags.push(props.active);
+        const tab = {
+          id: nextTabId++,
+          windowId: props.windowId ?? 5,
+          url: props.url || 'about:blank',
+          title: props.url || '',
+          active: props.active !== false,
+          status: 'complete',
+          groupId: -1,
+          incognito: false,
+        };
+        if (tab.active) for (const t of tabsList) t.active = false;
+        tabsList.push(tab);
+        return { ...tab };
+      },
+      update: async (id, props) => {
+        if (props.active) for (const t of tabsList) t.active = t.id === id;
+        const target = tabsList.find(t => t.id === id);
+        Object.assign(target, props);
+        return { ...target };
+      },
+    },
+    onCdp: async (method, params, _chrome, target) => {
+      const expr = String(params?.expression || '');
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.observe(')) {
+        if (target.tabId >= 20) {
+          activeOpenObserves++;
+          peakOpenObserves = Math.max(peakOpenObserves, activeOpenObserves);
+          if (peakOpenObserves >= 2) releaseBothOpenObserves();
+          await Promise.race([bothOpenObservesEntered, new Promise(r => setTimeout(r, 120))]);
+          activeOpenObserves--;
+        } else {
+          activeObserves++;
+          peakObserves = Math.max(peakObserves, activeObserves);
+          if (peakObserves >= 2) releaseBothObserves();
+          await Promise.race([bothObservesEntered, new Promise(r => setTimeout(r, 120))]);
+          activeObserves--;
+        }
+        return { result: { value: { url: `https://tab-${target.tabId}.example`, title: 'T', readyState: 'complete', viewport: [1280, 800, 1], scroll: [0, 0, 1280, 800], items: [], text: 'ok', observeMs: 5 } } };
+      }
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.evalCode(')) {
+        const tag = expr.includes('first') ? '1' : '2';
+        sameTabEvents.push(`start:${tag}`);
+        await new Promise(r => setTimeout(r, tag === '1' ? 35 : 5));
+        sameTabEvents.push(`end:${tag}`);
+        return { result: { value: { ok: true, value: tag } } };
+      }
+      if (method === 'Page.captureScreenshot') {
+        activeShots++;
+        peakShots = Math.max(peakShots, activeShots);
+        await new Promise(r => setTimeout(r, 25));
+        activeShots--;
+        return { data: `shot-${target.tabId}` };
+      }
+      return undefined;
+    },
+  });
+
+  const sent = [];
+  const replies = new Map();
+  let fakeWs;
+  class FakeWebSocket {
+    static OPEN = 1;
+    constructor() {
+      this.readyState = 1;
+      fakeWs = this;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      sent.push(msg);
+      if (msg.type === 'reply' && replies.has(msg.id)) {
+        const { resolve, reject } = replies.get(msg.id);
+        replies.delete(msg.id);
+        if (msg.error) reject(Error(msg.error));
+        else resolve(msg.result);
+      }
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.({ code: 1000 });
+    }
+  }
+  scope.WebSocket = FakeWebSocket;
+  scope.chrome.windows = {
+    getAll: async () => [{ id: 5, incognito: false, state: 'normal' }],
+    get: async () => ({ id: 5, state: 'normal' }),
+    update: async () => ({}),
+    create: async () => ({ id: 6, tabs: [] }),
+  };
+
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__runWs = runWsTransport; globalThis.__ready = ready;', scope);
+  await scope.__ready();
+  const transportDone = scope.__runWs('http://127.0.0.1:47753', 't'.repeat(32));
+  await new Promise(r => setTimeout(r, 10));
+
+  const sendCmd = (id, op, args) => new Promise((resolve, reject) => {
+    replies.set(id, { resolve, reject });
+    fakeWs.onmessage({ data: JSON.stringify({ type: 'cmd', id, op, args, expiresAt: Date.now() + 10000 }) });
+  });
+
+  const { tabs } = await sendCmd('tabs-1', 'tabs', {});
+  assert.equal(tabs.length, 2);
+
+  // 1) Different tabs over WebSocket run DOM observe in parallel, only screenshot serializes per window.
+  const [vA, vB] = await Promise.all([
+    sendCmd('view-a', 'view', { tabTag: tabs[0].tag, viewOpts: { screenshot: true } }),
+    sendCmd('view-b', 'view', { tabTag: tabs[1].tag, viewOpts: { screenshot: true } }),
+  ]);
+  assert.equal(peakObserves, 2, 'WS commands for different tabs must overlap in parallel');
+  assert.equal(peakShots, 1, 'same-window screenshots must still serialize');
+  assert.equal(vA.screenshotB64, 'shot-11');
+  assert.equal(vB.screenshotB64, 'shot-12');
+
+  // 2) Same tab commands over WebSocket remain strictly FIFO serialized.
+  const [e1, e2] = await Promise.all([
+    sendCmd('eval-1', 'eval', { tabTag: tabs[0].tag, code: '"first"' }),
+    sendCmd('eval-2', 'eval', { tabTag: tabs[0].tag, code: '"second"' }),
+  ]);
+  assert.equal(e1.value, '1');
+  assert.equal(e2.value, '2');
+  assert.deepEqual(sameTabEvents, ['start:1', 'end:1', 'start:2', 'end:2'], 'same-tab commands must not interleave');
+
+  // 3) Concurrent open with viewOpts creates tabs with active:false and loads/observes both in parallel.
+  const [o1, o2] = await Promise.all([
+    sendCmd('open-1', 'open', { url: 'https://open-a.example', viewOpts: { screenshot: false } }),
+    sendCmd('open-2', 'open', { url: 'https://open-b.example', viewOpts: { screenshot: false } }),
+  ]);
+  assert.notEqual(o1.tabTag, o2.tabTag);
+  assert.deepEqual(createdActiveFlags, [false, false], 'background open must not steal active focus');
+  assert.equal(peakOpenObserves, 2, 'concurrent open commands must observe in parallel after fast creation');
+
+  fakeWs.close();
+  await transportDone;
 });

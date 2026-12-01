@@ -166,6 +166,11 @@ export class Chrome {
       !taskHolder,
       `标签 ${tag} 正由另一个未完成/等待中的任务（${taskHolder}）占用，不能跨任务抢占；请用 browser_tabs(action="open") 新开你自己的独立标签，或只操作本任务已打开的标签。`,
     );
+    const latestHolder = this.tabOwners.get(tag);
+    assert(
+      !latestHolder || latestHolder === owner,
+      `标签 ${tag} 正由另一个并行会话占用，不能跨会话操作；请用 browser_tabs(action="open") 新开你自己的独立标签，或只操作你已打开的标签。`,
+    );
     if (exclusive) this.tabOwners.set(tag, owner);
   }
   releaseTabs(owner: string) {
@@ -1743,23 +1748,20 @@ export class Chrome {
         }
         if (action === "open") {
           const url = args.url ? httpURL(args.url).href : undefined;
-          let openedTag = "";
-          const res = await this.gate.run(() =>
-            this.visualGate.run(async () => {
-              const r = await this.bridge.request("open", {
-                url,
-                incognito: args.incognito,
-                ...(withView && url ? { viewOpts } : {}),
-              }, signal);
-              openedTag = String(r.tabTag || r.tab || "");
-              if (openedTag) {
-                await this.claimTab(owner, openedTag, !!hooks?.exclusive, hooks);
-                await recordOpened(hooks, openedTag);
-                this.activeTabs.set(owner, openedTag);
-              }
-              return r;
-            }),
-          );
+          // Do not hold global gate/visualGate across waitForLoad + doView:
+          // the extension serializes fast tab/window creation (global:open) and per-window screenshots (shotLocks),
+          // allowing concurrent browser_agent sessions to open and load different pages in parallel.
+          const res = await this.bridge.request("open", {
+            url,
+            incognito: args.incognito,
+            ...(withView && url ? { viewOpts } : {}),
+          }, signal);
+          const openedTag = String(res.tabTag || res.tab || "");
+          if (openedTag) {
+            await this.claimTab(owner, openedTag, !!hooks?.exclusive, hooks);
+            await recordOpened(hooks, openedTag);
+            this.activeTabs.set(owner, openedTag);
+          }
           const tabs = await this.visibleTabs(owner, res.tabs, hooks) || [];
           const out: Obj = { tab: openedTag, tabs: compactBrowserTabs(tabs) };
           if (res.view) Object.assign(out, await this.formatView(owner, openedTag, res.view, true));

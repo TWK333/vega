@@ -4,8 +4,31 @@ let model, loading;
 const sockets = new Map(); // origin -> { origin, ws, open, callHost }
 const loops = new Set(), connections = new Set(), reconnects = new Map();
 const instances = new Map(); // origin -> authenticated HTTP post (fallback / miniapp)
-let commands = Promise.resolve();
+const commandQueues = new Map(); // laneKey -> Promise (serializes per-tab or scoped global ops without blocking other tabs)
 let pageRuntime = '';
+
+function enqueueLane(lane, fn) {
+  const prev = commandQueues.get(lane) || Promise.resolve();
+  const task = prev.then(fn);
+  const tail = task.catch(() => {});
+  commandQueues.set(lane, tail);
+  void tail.finally(() => {
+    if (commandQueues.get(lane) === tail) commandQueues.delete(lane);
+  });
+  return task;
+}
+
+function commandLane(op, args = {}) {
+  if (typeof args?.tabTag === 'string' && args.tabTag) return `tab:${args.tabTag}`;
+  if (op === 'cookies_export' || op === 'cookies_import' || op === 'set_proxy' || op === 'reload_ext') return 'global:browser';
+  return null;
+}
+
+function dispatchCommand(op, args = {}, meta = {}) {
+  const lane = commandLane(op, args);
+  const run = () => executeCommand(op, args || {}, meta);
+  return lane ? enqueueLane(lane, run) : run();
+}
 
 const attached = new Set();
 const tabState = new Map(); // tabId -> { mainFrameId, contexts: Map, loading, loadWaiters: [], cursor, cursorActive, childFrames: Map, frameRoutes: Map, overlayFrame, scrollFrame, devtools }
@@ -72,18 +95,20 @@ async function inventory() {
       dirty = true;
     }
   }
+  const tagById = new Map();
   for (const tab of tabs) {
     if (!model.tabs[tab.id]) {
       model.tabs[tab.id] = { tag: `C${model.next++}-${model.clientId.replaceAll('-', '').slice(0, 8)}` };
       dirty = true;
     }
+    tagById.set(tab.id, model.tabs[tab.id].tag);
   }
   if (dirty) await save();
   return tabs.map(tab => {
     const openerId = navigationOpeners.get(tab.id) ?? tab.openerTabId;
     const url = tab.url || tab.pendingUrl || '';
     return {
-      tag: model.tabs[tab.id].tag,
+      tag: tagById.get(tab.id),
       title: tab.title || '',
       url,
       active: Boolean(tab.active),
@@ -91,7 +116,7 @@ async function inventory() {
       windowId: tab.windowId,
       allowed: true,
       controllable: permittedUrl(url),
-      openerTag: model.tabs[openerId]?.tag ?? null,
+      openerTag: tagById.get(openerId) ?? model.tabs[openerId]?.tag ?? null,
       status: tab.status || 'unknown',
       loading: tab.status !== 'complete' || Boolean(tab.pendingUrl),
     };
@@ -1379,34 +1404,44 @@ async function executeCommand(op, args = {}, meta = {}) {
   if (op === 'open' || op === 'new_tab') {
     if (args.incognito !== undefined && typeof args.incognito !== 'boolean') throw Error('incognito必须为boolean');
     const url = args.url ? checkUrl(args.url) : 'about:blank';
-    let tab;
-    if (args.incognito === true) {
-      if (!await chrome.extension.isAllowedIncognitoAccess()) {
-        throw Error('请在 chrome://extensions 中打开 Vega Chrome 详情，开启“允许在无痕模式下运行”，然后重试；未创建普通窗口');
+    const { tab, tabTag, tabs: initialTabs } = await enqueueLane('global:open', async () => {
+      let created;
+      if (args.incognito === true) {
+        if (!await chrome.extension.isAllowedIncognitoAccess()) {
+          throw Error('请在 chrome://extensions 中打开 Vega Chrome 详情，开启“允许在无痕模式下运行”，然后重试；未创建普通窗口');
+        }
+        const win = await chrome.windows.create({ url, incognito: true });
+        [created] = win.tabs || await chrome.tabs.query({ windowId: win.id });
+      } else {
+        const normalWindows = (await chrome.windows.getAll({ windowTypes: ['normal'] })).filter(w => !w.incognito);
+        let normal = normalWindows[0];
+        if (normalWindows.length > 1 && chrome.tabGroups?.query) {
+          const vegaGroups = await chrome.tabGroups.query({ title: 'Vega' }).catch(() => []);
+          const groupedWin = normalWindows.find(w => vegaGroups.some(g => g.windowId === w.id));
+          if (groupedWin) normal = groupedWin;
+        }
+        if (normal) created = await chrome.tabs.create({ url, windowId: normal.id, active: args.focus === true });
+        else { const win = await chrome.windows.create({ url, incognito: false }); [created] = win.tabs || await chrome.tabs.query({ windowId: win.id }); }
       }
-      const win = await chrome.windows.create({ url, incognito: true });
-      [tab] = win.tabs || await chrome.tabs.query({ windowId: win.id });
-    } else {
-      const normalWindows = (await chrome.windows.getAll({ windowTypes: ['normal'] })).filter(w => !w.incognito);
-      let normal = normalWindows[0];
-      if (normalWindows.length > 1 && chrome.tabGroups?.query) {
-        const vegaGroups = await chrome.tabGroups.query({ title: 'Vega' }).catch(() => []);
-        const groupedWin = normalWindows.find(w => vegaGroups.some(g => g.windowId === w.id));
-        if (groupedWin) normal = groupedWin;
+      if (!created) throw Error('窗口已创建但未取得标签，请用 browser_tabs 观察，不要重复创建');
+      if (args.focus === true) {
+        await runWindowShot(created, async () => {
+          await chrome.tabs.update(created.id, { active: true });
+          await chrome.windows.update(created.windowId, { focused: true });
+        });
       }
-      if (normal) tab = await chrome.tabs.create({ url, windowId: normal.id });
-      else { const win = await chrome.windows.create({ url, incognito: false }); [tab] = win.tabs || await chrome.tabs.query({ windowId: win.id }); }
-    }
-    if (!tab) throw Error('窗口已创建但未取得标签，请用 browser_tabs 观察，不要重复创建');
-    if (args.focus === true) {
-      await chrome.tabs.update(tab.id, { active: true });
-      await chrome.windows.update(tab.windowId, { focused: true });
-    }
-    if (url !== 'about:blank' && args.viewOpts) await waitForLoad(tab.id, 7000, budget);
-    const tabs = await inventory();
-    const tabTag = model.tabs[tab.id]?.tag;
-    const view = args.viewOpts ? await doView(tab, args.viewOpts, budget).catch(() => null) : null;
-    return { tabTag, tabs, ...(view !== null ? { view } : {}) };
+      const tabs = await inventory();
+      const tag = model.tabs[created.id]?.tag;
+      return { tab: created, tabTag: tag, tabs };
+    });
+    if (!args.viewOpts) return { tabTag, tabs: initialTabs };
+    const finishOpen = async () => {
+      if (url !== 'about:blank') await waitForLoad(tab.id, 7000, budget);
+      const tabs = await inventory();
+      const view = await doView(tab, args.viewOpts, budget).catch(() => null);
+      return { tabTag, tabs, ...(view !== null ? { view } : {}) };
+    };
+    return tabTag ? await enqueueLane(`tab:${tabTag}`, finishOpen) : await finishOpen();
   }
   if (op === 'cookies_export') {
     const tabs = await chrome.tabs.query({});
@@ -1432,8 +1467,10 @@ async function executeCommand(op, args = {}, meta = {}) {
 
   const tab = await resolveTag(args.tabTag);
   if (op === 'select_tab') {
-    await chrome.tabs.update(tab.id, { active: true });
-    await chrome.windows.update(tab.windowId, { focused: true });
+    await runWindowShot(tab, async () => {
+      await chrome.tabs.update(tab.id, { active: true });
+      await chrome.windows.update(tab.windowId, { focused: true });
+    });
     const view = args.viewOpts ? await doView(tab, args.viewOpts, budget).catch(() => null) : null;
     return { tabTag: args.tabTag, tabs: await inventory(), ...(view !== null ? { view } : {}) };
   }
@@ -1649,8 +1686,7 @@ function runWsTransport(origin, token) {
             try { ws.send(JSON.stringify({ type: 'extend', id: msg.id, ms })); } catch {}
           }
         };
-        const task = commands.then(() => executeCommand(msg.op, msg.args || {}, { expiresAt: msg.expiresAt, onExtend }));
-        commands = task.catch(() => {});
+        const task = dispatchCommand(msg.op, msg.args || {}, { expiresAt: msg.expiresAt, onExtend });
         let reply;
         try { reply = { type: 'reply', id: msg.id, result: await task }; }
         catch (err) { reply = { type: 'reply', id: msg.id, error: String(err?.message || err) }; }
@@ -1748,13 +1784,12 @@ async function connect(origin, attempt = 0, healthMethod = 'GET') {
         }
       };
       const result = Promise.race([
-        commands.then(() => executeCommand(command.operation, command.args || {}, { expiresAt: command.expiresAt, onExtend })),
+        dispatchCommand(command.operation, command.args || {}, { expiresAt: command.expiresAt, onExtend }),
         new Promise((_, reject) => {
           rejectDeadline = reject;
           armDeadline();
         }),
       ]).finally(() => { rejectDeadline = null; clearTimeout(deadline); });
-      commands = result.catch(() => {});
       try { reply = { id: command.id, result: await result }; }
       catch (error) { reply = { id: command.id, error: String(error?.message || error) }; }
       const delivered = await post('/reply', reply);

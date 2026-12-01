@@ -630,3 +630,64 @@ test("page_runtime.js detectSkeleton handles standalone media docs and visual HT
   assert.equal(visualHtml.blank, false);
   assert.equal(visualHtml.stillLoading, false);
 });
+
+test("concurrent browser_tabs(action=\"open\") from distinct sessions overlap and claim exclusive tabs", async (t: TestContext) => {
+  const store = await Store.open(":memory:");
+  t.after(async () => await store.close());
+  await store.saveSession({ id: "session-a", title: "", cwd: ".", createdAt: 0 });
+  await store.saveSession({ id: "session-b", title: "", cwd: ".", createdAt: 0 });
+
+  let seq = 1;
+  let activeOpens = 0, peakOpens = 0;
+  let releaseBoth!: () => void;
+  const bothEntered = new Promise<void>((r) => { releaseBoth = r; });
+  const tabs: Obj[] = [];
+
+  const bridge = {
+    async request(op: string, args: Obj) {
+      if (op === "open") {
+        activeOpens++;
+        peakOpens = Math.max(peakOpens, activeOpens);
+        if (peakOpens >= 2) releaseBoth();
+        await Promise.race([bothEntered, new Promise((r) => setTimeout(r, 150))]);
+        const tag = `C${seq++}-test`;
+        tabs.push({ tag, active: false, url: args.url, title: args.url });
+        activeOpens--;
+        return {
+          tabTag: tag,
+          tabs: tabs.map((x) => ({ ...x })),
+          view: {
+            url: args.url,
+            title: args.url,
+            readyState: "complete",
+            viewport: [1280, 800, 1],
+            scroll: [0, 0, 1280, 800],
+            items: [],
+            text: `loaded ${args.url}`,
+          },
+        };
+      }
+      if (op === "tabs") return { tabs: tabs.map((x) => ({ ...x })) };
+      return {};
+    },
+    hideCursor() {},
+    close() {},
+  };
+
+  const chrome = new Chrome(store, bridge as any, "");
+  const hooks = { used: async () => {}, opened: async () => {}, exclusive: true };
+
+  const [resA, resB] = await Promise.all([
+    chrome.execute("session-a", ".", { operation: "browser_tabs", action: "open", url: "https://a.example/", view: true }, undefined, [], hooks),
+    chrome.execute("session-b", ".", { operation: "browser_tabs", action: "open", url: "https://b.example/", view: true }, undefined, [], hooks),
+  ]);
+
+  assert.equal(peakOpens, 2, "concurrent browser_tabs(open) calls must not be serialized by global gate/visualGate");
+  assert.notEqual(resA.tab, resB.tab);
+  assert.equal(chrome.tabOwners.get(resA.tab), "session-a");
+  assert.equal(chrome.tabOwners.get(resB.tab), "session-b");
+
+  const listA = await chrome.execute("session-a", ".", { operation: "browser_tabs", action: "list", view: false }, undefined, [], hooks);
+  assert(listA.tabs.some((tab: Obj) => tab.tag === resA.tab));
+  assert(!listA.tabs.some((tab: Obj) => tab.tag === resB.tab), "session-a must not see session-b's exclusive tab");
+});
