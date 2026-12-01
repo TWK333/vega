@@ -32,7 +32,15 @@ import type { Config, Model } from "./config";
 import type { Chrome } from "./chrome";
 import { Catalog } from "./catalog";
 import { Providers, ProviderError, type Emit } from "./provider";
-import { isInvalidImageError, sanitizeImageBuffer } from "./image-sanitize";
+import {
+  isInvalidImageError,
+  isOversizedImageError,
+  RECOVERY_COMPACT_MAX_EDGE,
+  RECOVERY_COMPACT_MAX_PIXELS,
+  RECOVERY_DOWNSCALE_MAX_EDGE,
+  RECOVERY_DOWNSCALE_MAX_PIXELS,
+  sanitizeImageBuffer,
+} from "./image-sanitize";
 import { Tools, type Outcome } from "./tools";
 import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
@@ -245,7 +253,11 @@ export class Engine {
       text: notice && !(m.text || "").includes(notice.trim()) ? (m.text || "") + notice : m.text,
     };
   }
-  private async recoverInvalidImages(sessionId: string, rows: Message[], dropAll: boolean): Promise<boolean> {
+  private async recoverInvalidImages(
+    sessionId: string,
+    rows: Message[],
+    mode: "repair" | "downscale" | "compact" | "drop",
+  ): Promise<"repaired" | "downscaled" | "compact" | "dropped" | false> {
     const entries: Array<{ im: NonNullable<Message["images"]>[number]; cacheKey: string }> = [];
     const seen = new Set<string>();
     for (const m of rows) {
@@ -253,20 +265,27 @@ export class Engine {
       for (const im of m.images) {
         const cacheKey = this.imageOverrideKey(sessionId, im);
         if (!cacheKey || seen.has(cacheKey)) continue;
+        if (this.sanitizedImages.has(cacheKey) && this.sanitizedImages.get(cacheKey) === null) continue;
         seen.add(cacheKey);
         entries.push({ im, cacheKey });
       }
     }
     if (!entries.length) return false;
-    if (dropAll) {
+    if (mode === "drop") {
       for (const { cacheKey } of entries) this.rememberImageOverride(cacheKey, null);
-      return true;
+      return "dropped";
     }
     let foundBroken = false;
-    const resolved: Array<{ im: NonNullable<Message["images"]>[number]; cacheKey: string; buf: Buffer }> = [];
+    const resolved: Array<{
+      im: NonNullable<Message["images"]>[number];
+      cacheKey: string;
+      currentMime: string;
+      buf: Buffer;
+    }> = [];
     for (const { im, cacheKey } of entries) {
       const existing = this.sanitizedImages.get(cacheKey);
       let rawB64 = existing?.data ?? im.data;
+      const currentMime = existing?.mime ?? im.mime;
       if (!rawB64) {
         const loaded = await this.providers.resolveImage(im);
         rawB64 = loaded.data;
@@ -276,25 +295,64 @@ export class Engine {
         foundBroken = true;
         continue;
       }
-      const buf = Buffer.from(rawB64, "base64");
-      resolved.push({ im, cacheKey, buf });
-      try {
-        const clean = await sanitizeImageBuffer(buf);
-        if (clean.repaired || clean.transcoded || clean.mime !== im.mime) {
-          this.rememberImageOverride(cacheKey, {
-            mime: clean.mime,
-            data: clean.data.toString("base64"),
-          });
-          foundBroken = true;
-        }
-      } catch {
-        this.rememberImageOverride(cacheKey, null);
-        foundBroken = true;
-      }
+      resolved.push({ im, cacheKey, currentMime, buf: Buffer.from(rawB64, "base64") });
     }
-    if (foundBroken) return true;
-    // All images passed local strict validation yet upstream still rejected one: force-normalize
-    // every image in the active view to standard 8-bit sRGB PNG/JPEG (or drop if re-encode fails).
+
+    const runPass = async (options?: Parameters<typeof sanitizeImageBuffer>[1]) => {
+      let changed = foundBroken;
+      for (const { cacheKey, currentMime, buf } of resolved) {
+        try {
+          const clean = await sanitizeImageBuffer(buf, options);
+          if (clean.repaired || clean.transcoded || clean.resized || clean.mime !== currentMime) {
+            this.rememberImageOverride(cacheKey, {
+              mime: clean.mime,
+              data: clean.data.toString("base64"),
+            });
+            changed = true;
+          }
+        } catch {
+          this.rememberImageOverride(cacheKey, null);
+          changed = true;
+        }
+      }
+      return changed;
+    };
+
+    if (mode === "downscale") {
+      if (
+        await runPass({
+          maxOutputPixels: RECOVERY_DOWNSCALE_MAX_PIXELS,
+          maxOutputEdge: RECOVERY_DOWNSCALE_MAX_EDGE,
+        })
+      ) {
+        return "downscaled";
+      }
+      if (
+        await runPass({
+          maxOutputPixels: RECOVERY_COMPACT_MAX_PIXELS,
+          maxOutputEdge: RECOVERY_COMPACT_MAX_EDGE,
+        })
+      ) {
+        return "compact";
+      }
+      return false;
+    }
+
+    if (mode === "compact") {
+      if (
+        await runPass({
+          maxOutputPixels: RECOVERY_COMPACT_MAX_PIXELS,
+          maxOutputEdge: RECOVERY_COMPACT_MAX_EDGE,
+        })
+      ) {
+        return "compact";
+      }
+      return false;
+    }
+
+    if (await runPass()) return "repaired";
+    // All images passed local strict validation and default pixel caps yet upstream still rejected one:
+    // force-normalize every image in the active view to standard 8-bit sRGB PNG/JPEG (or drop if re-encode fails).
     let normalizedAny = false;
     for (const { cacheKey, buf } of resolved) {
       try {
@@ -309,7 +367,7 @@ export class Engine {
         normalizedAny = true;
       }
     }
-    return normalizedAny;
+    return normalizedAny ? "repaired" : false;
   }
   async mcpFor(session: Session, config: Config) {
     if (session.employeeId) config = await this.config(session);
@@ -1759,7 +1817,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         let outputRecovery: Model | undefined,
           outputRecovered = false,
           emptyRecovered = false,
-          imageRecoveryStage = 0;
+          imageRepairAttempted = false,
+          imageDownscaleStage = 0,
+          imageDropped = false;
         for (let attempt = 0; attempt <= 5; attempt++) {
           emit("message_start", {
             model: model.selection,
@@ -1816,23 +1876,38 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               });
               continue;
             }
-            if (
-              imageRecoveryStage < 2 &&
-              e.status === 400 &&
-              isInvalidImageError(e.message) &&
-              await this.recoverInvalidImages(key, canonicalView, imageRecoveryStage === 1)
-            ) {
-              const dropped = imageRecoveryStage === 1;
-              imageRecoveryStage++;
-              this.providers.reset(key);
-              view = await projectView();
-              emit("retry", {
-                contextRecovery: true,
-                reason: dropped
-                  ? "Upstream rejected image after re-encoding; retrying without historical image pixels"
-                  : "Corrupted or unsupported image detected in history; repaired/normalized and retrying",
-              });
-              continue;
+            if (e.status === 400 && isInvalidImageError(e.message) && !imageDropped) {
+              const oversizedError = isOversizedImageError(e.message);
+              let outcome: "repaired" | "downscaled" | "compact" | "dropped" | false = false;
+              if (oversizedError && imageDownscaleStage < 2) {
+                outcome = await this.recoverInvalidImages(
+                  key,
+                  canonicalView,
+                  imageDownscaleStage === 0 ? "downscale" : "compact",
+                );
+                imageDownscaleStage = outcome === "downscaled" ? 1 : 2;
+              } else if (!oversizedError && !imageRepairAttempted) {
+                imageRepairAttempted = true;
+                outcome = await this.recoverInvalidImages(key, canonicalView, "repair");
+              }
+              if (!outcome) {
+                imageDropped = true;
+                outcome = await this.recoverInvalidImages(key, canonicalView, "drop");
+              }
+              if (outcome) {
+                this.providers.reset(key);
+                view = await projectView();
+                emit("retry", {
+                  contextRecovery: true,
+                  reason:
+                    outcome === "dropped"
+                      ? "Upstream rejected image after repair/downscale; retrying without historical image pixels"
+                      : outcome === "downscaled" || outcome === "compact"
+                        ? "Oversized image detected in history; downscaled and retrying"
+                        : "Corrupted or unsupported image detected in history; repaired/normalized and retrying",
+                });
+                continue;
+              }
             }
             if (
               !outputRecovered &&
@@ -1883,7 +1958,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             outputRecovery = undefined;
             outputRecovered = false;
             emptyRecovered = false;
-            imageRecoveryStage = 0;
+            imageRepairAttempted = false;
+            imageDownscaleStage = 0;
+            imageDropped = false;
             overflowRecoveries = 0;
             effortGovernor.reset();
             model = await this.catalog.resolve(config, next);

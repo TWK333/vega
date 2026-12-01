@@ -17,7 +17,13 @@ import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
 import { explicitShellDirectory, assertShellCommand, isReadOnlyShellProbe } from "./shell-policy";
 import sharp from "sharp";
-import { sanitizeImageBuffer } from "./image-sanitize";
+import {
+  DEFAULT_MAX_IMAGE_PIXELS,
+  DEFAULT_MODEL_MAX_EDGE,
+  DEFAULT_MODEL_MAX_PIXELS,
+  fitImageDimensions,
+  sanitizeImageBuffer,
+} from "./image-sanitize";
 import { archiveSlice, formatMultiReadText, formatReadText, readPath, textMultiSlice, textSlice } from "./file-read";
 import { formatXlsxMarkdown, isXlsxExtension, isZipBuffer, parseXlsxBuffer, type MaterializedXlsxImage } from "./xlsx";
 import { formatMutateText, mutateFile } from "./file-edit";
@@ -1871,8 +1877,9 @@ export class Tools {
     existing?: { blobId?: string; mime?: string; url?: string; filePath?: string },
   ): Promise<Outcome> {
     const INLINE_IMAGE_BYTES = 25 << 20;
-    const DIRECT_IMAGE_PIXELS = 128_000_000;
-    const MAX_IMAGE_PIXELS = 512_000_000;
+    const DIRECT_IMAGE_PIXELS = DEFAULT_MODEL_MAX_PIXELS;
+    const DIRECT_IMAGE_MAX_EDGE = DEFAULT_MODEL_MAX_EDGE;
+    const MAX_IMAGE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS;
     const OVERVIEW_MAX_EDGE = 2048;
 
     const crop = parseImageCrop(cropArg);
@@ -1893,6 +1900,8 @@ export class Tools {
         const transcoded = await sanitizeImageBuffer(maybeBmp, {
           maxPixels: MAX_IMAGE_PIXELS,
           maxBytes: INLINE_IMAGE_BYTES,
+          maxOutputPixels: 0,
+          maxOutputEdge: 0,
         });
         source = transcoded.data;
         fileBytes = transcoded.data.length;
@@ -1915,8 +1924,17 @@ export class Tools {
       const top = crop.y;
       const width = Math.min(crop.width, imgW - left);
       const height = Math.min(crop.height, imgH - top);
+      const cropResize = fitImageDimensions(width, height, DIRECT_IMAGE_PIXELS, DIRECT_IMAGE_MAX_EDGE);
       const runCrop = async (failOn: "truncated" | "none") => {
         let pipeline = sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true, failOn }).extract({ left, top, width, height });
+        if (cropResize) {
+          pipeline = pipeline.resize({
+            width: cropResize.width,
+            height: cropResize.height,
+            fit: "inside",
+            withoutEnlargement: true,
+          });
+        }
         let outMime = "image/png";
         if (metadata.format === "jpeg") {
           pipeline = pipeline.jpeg({ quality: 92 });
@@ -1927,23 +1945,33 @@ export class Tools {
         } else {
           pipeline = pipeline.png();
         }
-        let cropped = await pipeline.toBuffer();
-        if (cropped.length > INLINE_IMAGE_BYTES) {
-          cropped = await sharp(cropped, { limitInputPixels: MAX_IMAGE_PIXELS }).jpeg({ quality: 88 }).toBuffer();
+        let cropped = await pipeline.toBuffer({ resolveWithObject: true });
+        if (cropped.data.length > INLINE_IMAGE_BYTES) {
+          cropped = await sharp(cropped.data, { limitInputPixels: MAX_IMAGE_PIXELS })
+            .jpeg({ quality: 88 })
+            .toBuffer({ resolveWithObject: true });
           outMime = "image/jpeg";
         }
-        return { cropped, outMime };
+        return {
+          cropped: cropped.data,
+          outMime,
+          outWidth: cropped.info.width,
+          outHeight: cropped.info.height,
+        };
       };
-      let cropped: Buffer, outMime: string, repaired = false;
+      let cropped: Buffer, outMime: string, outWidth: number, outHeight: number, repaired = false;
       try {
-        ({ cropped, outMime } = await runCrop("truncated"));
+        ({ cropped, outMime, outWidth, outHeight } = await runCrop("truncated"));
       } catch {
-        ({ cropped, outMime } = await runCrop("none"));
+        ({ cropped, outMime, outWidth, outHeight } = await runCrop("none"));
         repaired = true;
       }
       const blobId = await this.engine.store.blob(outMime, cropped);
       await this.engine.store.grantBlob(blobId, this.session.id);
       const url = `/api/blobs/${blobId}`;
+      const scaleNote = cropResize
+        ? `\n[Note: cropped region (${width}x${height}) exceeded model pixel limits and was scaled to ${outWidth}x${outHeight}; request a smaller crop for 1:1 full-resolution details]`
+        : "";
       const repairNote = repaired
         ? `\n[Warning: source image was truncated or partially corrupted and was leniently decoded before cropping; part of the image may be missing]`
         : "";
@@ -1954,14 +1982,19 @@ export class Tools {
           width: imgW,
           height: imgH,
           crop: { x: left, y: top, width, height },
+          ...(cropResize ? { resized: true, outputWidth: outWidth, outputHeight: outHeight } : {}),
           ...(repaired ? { repaired: true } : {}),
         },
-        text: `Read image file [${outMime}] (${imgW}x${imgH}, crop=${left},${top},${width}x${height})\npath: ${path}\nurl: ${url}${repairNote}`,
+        text: `Read image file [${outMime}] (${imgW}x${imgH}, crop=${left},${top},${width}x${height})\npath: ${path}\nurl: ${url}${scaleNote}${repairNote}`,
         images: [{ mime: outMime, blobId }],
       };
     }
 
-    const oversized = fileBytes > INLINE_IMAGE_BYTES || (imgW > 0 && imgH > 0 && imgW * imgH > DIRECT_IMAGE_PIXELS);
+    const oversized =
+      fileBytes > INLINE_IMAGE_BYTES ||
+      (imgW > 0 &&
+        imgH > 0 &&
+        (imgW * imgH > DIRECT_IMAGE_PIXELS || Math.max(imgW, imgH) > DIRECT_IMAGE_MAX_EDGE));
     if (oversized) {
       const runOverview = (failOn: "truncated" | "none") =>
         sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true, failOn })
@@ -2027,16 +2060,19 @@ export class Tools {
           height: imgH || undefined,
           repaired: false,
           transcoded: true,
+          resized: false,
         }
       : await sanitizeImageBuffer(rawData, {
           maxPixels: MAX_IMAGE_PIXELS,
           maxBytes: INLINE_IMAGE_BYTES,
+          maxOutputPixels: DIRECT_IMAGE_PIXELS,
+          maxOutputEdge: DIRECT_IMAGE_MAX_EDGE,
         });
     const outW = sanitized.width || imgW;
     const outH = sanitized.height || imgH;
     const outDim = outW && outH ? ` (${outW}x${outH})` : "";
 
-    if (!sanitized.repaired && !sanitized.transcoded) {
+    if (!sanitized.repaired && !sanitized.transcoded && !sanitized.resized) {
       if (existing?.filePath && existing.mime === sanitized.mime && existing.url) {
         return {
           value: { path, url: existing.url, ...(outW && outH ? { width: outW, height: outH } : {}) },

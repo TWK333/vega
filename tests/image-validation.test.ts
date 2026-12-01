@@ -4,7 +4,14 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
-import { sanitizeImageBuffer, isInvalidImageError } from "../server/core/image-sanitize";
+import {
+  DEFAULT_MODEL_MAX_EDGE,
+  DEFAULT_MODEL_MAX_PIXELS,
+  fitImageDimensions,
+  isInvalidImageError,
+  isOversizedImageError,
+  sanitizeImageBuffer,
+} from "../server/core/image-sanitize";
 import { storeAttachments } from "../server/core/attachments";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
@@ -362,15 +369,241 @@ test("Engine Stage-2 HTTP 400 invalid-image recovery strips images when upstream
   }
 });
 
-test("isInvalidImageError matches image-rejection 400s without matching unrelated 400s", () => {
+test("isInvalidImageError and isOversizedImageError match image-rejection 400s without matching unrelated 400s", () => {
+  const pixelLimitErr =
+    '{"error":{"type":"server_error","message":"Upstream request failed: [InvalidParameter] Invalid request: image exceeds maximum allowed total pixels trace_id: 90b773ef046ee0e7934f7b078ceb1ebb"}} HTTP 400';
+  assert.equal(isOversizedImageError(pixelLimitErr), true);
+  assert.equal(isInvalidImageError(pixelLimitErr), true);
+
+  assert.equal(
+    isOversizedImageError("At least one of the image dimensions exceed max allowed size: 8000 pixels"),
+    true,
+  );
+  assert.equal(
+    isOversizedImageError("image dimensions exceed max allowed size for many-image requests: 2000 pixels"),
+    true,
+  );
+  assert.equal(isOversizedImageError("image exceeds 5 MB maximum: 6291456 bytes > 5242880 bytes"), true);
+  assert.equal(isOversizedImageError("Image is too large"), true);
+
   assert.equal(
     isInvalidImageError(
       '{"error":{"message":"Upstream request failed: [invalid_request_error] .messages[38].image[0]: You have uploaded an unsupported image."}} HTTP 400',
     ),
     true,
   );
+  assert.equal(isOversizedImageError("You have uploaded an unsupported image."), false);
   assert.equal(isInvalidImageError("Could not process image"), true);
   assert.equal(isInvalidImageError("Invalid base64 image data"), true);
   assert.equal(isInvalidImageError("Invalid tool call schema"), false);
   assert.equal(isInvalidImageError("context_length_exceeded"), false);
+  assert.equal(isOversizedImageError("context_length_exceeded"), false);
+  assert.equal(isOversizedImageError("request body too large"), false);
+});
+
+test("sanitizeImageBuffer downscales images exceeding pixel or edge limits and repairs truncated oversized JPEGs", async () => {
+  assert.equal(fitImageDimensions(3840, 2160, DEFAULT_MODEL_MAX_PIXELS, DEFAULT_MODEL_MAX_EDGE), undefined);
+  const fitHuge = fitImageDimensions(12120, 6412, DEFAULT_MODEL_MAX_PIXELS, DEFAULT_MODEL_MAX_EDGE);
+  assert(fitHuge);
+  assert.ok(fitHuge.width * fitHuge.height <= DEFAULT_MODEL_MAX_PIXELS);
+  assert.ok(Math.max(fitHuge.width, fitHuge.height) <= DEFAULT_MODEL_MAX_EDGE);
+
+  // 5000x4000 = 20M pixels (> 16M default) is resized proportionally.
+  const hugeJpg = await sharp({
+    create: { width: 5000, height: 4000, channels: 3, background: { r: 60, g: 120, b: 180 } },
+  })
+    .jpeg({ quality: 80 })
+    .toBuffer();
+  const shrunk = await sanitizeImageBuffer(hugeJpg);
+  assert.equal(shrunk.resized, true);
+  assert.equal(shrunk.repaired, false);
+  assert.equal(shrunk.mime, "image/jpeg");
+  assert(shrunk.width && shrunk.height);
+  assert.ok(shrunk.width * shrunk.height <= DEFAULT_MODEL_MAX_PIXELS);
+  await sharp(shrunk.data, { failOn: "truncated" }).stats();
+
+  // Wide strip 9000x400 = 3.6M pixels (< 16M) still exceeds DEFAULT_MODEL_MAX_EDGE (7680) and is resized.
+  const widePng = await sharp({
+    create: { width: 9000, height: 400, channels: 3, background: { r: 100, g: 150, b: 200 } },
+  })
+    .png({ compressionLevel: 1 })
+    .toBuffer();
+  const shrunkWide = await sanitizeImageBuffer(widePng);
+  assert.equal(shrunkWide.resized, true);
+  assert(shrunkWide.width && shrunkWide.height);
+  assert.ok(Math.max(shrunkWide.width, shrunkWide.height) <= DEFAULT_MODEL_MAX_EDGE);
+
+  // Truncated + oversized JPEG is both repaired AND downscaled in one pass.
+  const truncatedHugeJpg = hugeJpg.subarray(0, Math.floor(hugeJpg.length * 0.8));
+  const repairedAndShrunk = await sanitizeImageBuffer(truncatedHugeJpg);
+  assert.equal(repairedAndShrunk.repaired, true);
+  assert.equal(repairedAndShrunk.resized, true);
+  assert(repairedAndShrunk.width && repairedAndShrunk.height);
+  assert.ok(repairedAndShrunk.width * repairedAndShrunk.height <= DEFAULT_MODEL_MAX_PIXELS);
+  await sharp(repairedAndShrunk.data, { failOn: "truncated" }).stats();
+});
+
+test("Tools.read degrades >16M-pixel prototype images to overview and caps oversized crops", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vega-img-huge-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = await Store.open(":memory:");
+  t.after(async () => await store.close());
+  const session = await store.newSession({ cwd: root, scene: "lightweight" });
+  const engine = { store, vault: new Vault(store), mcpFor: () => ({}) } as any;
+  const tools = await Tools.create(
+    engine,
+    session,
+    { model: "", provider: {} } as any,
+    new AbortController().signal,
+    () => {},
+  );
+
+  // 6000x3600 = 21.6M pixels (< 128M old limit, > 16M new limit) must degrade to overview instead of raw pass-through.
+  const protoPath = join(root, "p1.png");
+  await sharp({
+    create: { width: 6000, height: 3600, channels: 3, background: { r: 230, g: 235, b: 245 } },
+  })
+    .jpeg({ quality: 80 })
+    .toFile(protoPath);
+
+  const overview = await tools.read({ path: protoPath });
+  assert.equal(overview.value.overview, true);
+  assert.equal(overview.value.width, 6000);
+  assert.equal(overview.value.height, 3600);
+  assert.ok(overview.value.overviewWidth <= 2048 && overview.value.overviewHeight <= 2048);
+
+  // Oversized crop (6000x3600 = 21.6M pixels) is capped to safe model pixel limits.
+  const hugeCrop = await tools.read({ path: protoPath, crop: { x: 0, y: 0, width: 6000, height: 3600 } });
+  assert.equal(hugeCrop.value.resized, true);
+  assert.ok(hugeCrop.value.outputWidth * hugeCrop.value.outputHeight <= DEFAULT_MODEL_MAX_PIXELS);
+  const cropBlob = await store.blobData(hugeCrop.images![0].blobId!);
+  const cropMeta = await sharp(Buffer.from(cropBlob!.data)).metadata();
+  assert.ok((cropMeta.width || 0) * (cropMeta.height || 0) <= DEFAULT_MODEL_MAX_PIXELS);
+});
+
+test("Engine recovers from truncated oversized historical image followed by HTTP 400 total-pixel rejection by downscaling", async () => {
+  const { store, engine, close } = await makeFixture();
+  try {
+    const session = await store.newSession({ scene: "lightweight" });
+    // Create a 5000x4000 (20M pixels) truncated JPEG simulating the historical p1.png blob.
+    const validHugeJpg = await sharp({
+      create: { width: 5000, height: 4000, channels: 3, background: { r: 40, g: 90, b: 140 } },
+    })
+      .jpeg({ quality: 80 })
+      .toBuffer();
+    const truncatedHugeJpg = validHugeJpg.subarray(0, Math.floor(validHugeJpg.length * 0.8));
+    const badBlobId = await store.blob("image/jpeg", truncatedHugeJpg);
+    await store.grantBlob(badBlobId, session.id);
+
+    await store.append(session.id, { role: "user", text: "Inspect prototype" });
+    await store.append(session.id, {
+      role: "assistant",
+      text: "",
+      calls: [{ id: "call-read-p1", name: "read", arguments: { path: "/tmp/proto/p1.png" } }],
+    });
+    await store.append(session.id, {
+      role: "tool",
+      callId: "call-read-p1",
+      name: "read",
+      text: `Read image file [image/jpeg] (5000x4000)\npath: /tmp/proto/p1.png\nurl: /api/blobs/${badBlobId}`,
+      images: [{ mime: "image/jpeg", blobId: badBlobId }],
+    });
+
+    const seenPixels: number[] = [];
+    let calls = 0;
+    engine.providers.chat = (async (_model: any, _system: string, messages: any[]) => {
+      calls++;
+      const toolMsg = messages.find((m) => m.role === "tool" && m.callId === "call-read-p1");
+      assert.equal(toolMsg?.images?.length, 1, "image should be preserved via downscaling, not dropped");
+      const im = toolMsg.images[0];
+      const rawB64 = im.data || (await engine.providers.resolveImage(im)).data;
+      const buf = Buffer.from(rawB64, "base64");
+      try {
+        await sharp(buf, { failOn: "truncated" }).stats();
+      } catch {
+        throw new ProviderError(
+          '{"error":{"type":"invalid_request_error","message":"Upstream request failed: [invalid_request_error] .messages[86].content[2]: You have uploaded an invalid image. The image data is corrupted or truncated and could not be decoded."}} HTTP 400',
+          400,
+        );
+      }
+      const meta = await sharp(buf).metadata();
+      const pixels = (meta.width || 0) * (meta.height || 0);
+      seenPixels.push(pixels);
+      // Simulate strict upstream rejecting images over 4M total pixels.
+      if (pixels > 4_000_000) {
+        throw new ProviderError(
+          '{"error":{"type":"server_error","message":"Upstream request failed: [InvalidParameter] Invalid request: image exceeds maximum allowed total pixels trace_id: 90b773ef046ee0e7934f7b078ceb1ebb"}} HTTP 400',
+          400,
+        );
+      }
+      return { role: "assistant", text: `ok-${calls}` };
+    }) as any;
+
+    // Attempt 1: truncated -> 400 corrupted -> repaired+capped to <=16M.
+    // Attempt 2: valid <=16M -> 400 exceeds max total pixels -> downscaled to <=4M / 2000px.
+    // Attempt 3: succeeds with image preserved!
+    await engine.run(session.id, { role: "user", text: "Continue" });
+    const reply1 = (await store.messages(session.id)).findLast((m) => m.role === "assistant");
+    assert.equal(reply1?.text, "ok-3");
+    assert.equal(calls, 3);
+    assert.equal(seenPixels.length, 2);
+    assert.ok(seenPixels[0] <= DEFAULT_MODEL_MAX_PIXELS && seenPixels[0] > 4_000_000);
+    assert.ok(seenPixels[1] <= 4_000_000);
+
+    // Next turn reuses the cached downscaled image with zero retries.
+    await engine.run(session.id, { role: "user", text: "Follow up" });
+    const reply2 = (await store.messages(session.id)).findLast((m) => m.role === "assistant");
+    assert.equal(reply2?.text, "ok-4");
+    assert.equal(calls, 4);
+  } finally {
+    await close();
+  }
+});
+
+test("Engine falls back to compact downscale and finally image stripping when upstream keeps rejecting pixel count", async () => {
+  const { store, engine, close } = await makeFixture();
+  try {
+    const session = await store.newSession({ scene: "lightweight" });
+    // 1600x1200 (1.92M pixels) is already under 2000px/4M px; tests compact fallback (1024px/1M) then drop.
+    const img = await sharp({
+      create: { width: 1600, height: 1200, channels: 3, background: { r: 20, g: 60, b: 100 } },
+    })
+      .png()
+      .toBuffer();
+
+    const observed: Array<{ count: number; maxEdge: number }> = [];
+    engine.providers.chat = (async (_model: any, _system: string, messages: any[]) => {
+      const imgs = messages.flatMap((m) => m.images || []);
+      let maxEdge = 0;
+      for (const im of imgs) {
+        const rawB64 = im.data || (await engine.providers.resolveImage(im)).data;
+        const meta = await sharp(Buffer.from(rawB64, "base64")).metadata();
+        maxEdge = Math.max(maxEdge, meta.width || 0, meta.height || 0);
+      }
+      observed.push({ count: imgs.length, maxEdge });
+      if (imgs.length > 0) {
+        throw new ProviderError(
+          '{"error":{"type":"server_error","message":"Upstream request failed: [InvalidParameter] Invalid request: image exceeds maximum allowed total pixels"}} HTTP 400',
+          400,
+        );
+      }
+      return { role: "assistant", text: "recovered-after-compact-and-drop" };
+    }) as any;
+
+    await engine.run(session.id, {
+      role: "user",
+      text: "Check image",
+      images: [{ mime: "image/png", data: img.toString("base64") }],
+    });
+    const reply = (await store.messages(session.id)).findLast((m) => m.role === "assistant");
+    assert.equal(reply?.text, "recovered-after-compact-and-drop");
+    // Attempt 1: 1600px -> Attempt 2: compact 1024px -> Attempt 3: dropped (0 images).
+    assert.deepEqual(observed, [
+      { count: 1, maxEdge: 1600 },
+      { count: 1, maxEdge: 1024 },
+      { count: 0, maxEdge: 0 },
+    ]);
+  } finally {
+    await close();
+  }
 });

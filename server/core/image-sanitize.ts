@@ -4,6 +4,14 @@ export const MODEL_IMAGE_FORMATS = new Set(["png", "jpeg", "webp", "gif"]);
 export const MODEL_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 export const DEFAULT_MAX_IMAGE_PIXELS = 512_000_000;
 export const DEFAULT_INLINE_IMAGE_BYTES = 25 << 20;
+/** Conservative default per-image limits safe for mainstream LLM vision APIs (allows 4K/5K untouched, caps giant boards). */
+export const DEFAULT_MODEL_MAX_PIXELS = 16_000_000;
+export const DEFAULT_MODEL_MAX_EDGE = 7680;
+/** Downscale targets used when an upstream API rejects an image for exceeding pixel/dimension limits. */
+export const RECOVERY_DOWNSCALE_MAX_PIXELS = 4_000_000;
+export const RECOVERY_DOWNSCALE_MAX_EDGE = 2000;
+export const RECOVERY_COMPACT_MAX_PIXELS = 1_000_000;
+export const RECOVERY_COMPACT_MAX_EDGE = 1024;
 
 export type SanitizedImage = {
   data: Buffer;
@@ -12,7 +20,33 @@ export type SanitizedImage = {
   height?: number;
   repaired: boolean;
   transcoded: boolean;
+  resized: boolean;
 };
+
+/**
+ * Compute proportional target dimensions so width*height <= maxOutputPixels and max(width, height) <= maxOutputEdge.
+ * Returns undefined when the image already fits within the limits (or limits are disabled / dimensions unknown).
+ */
+export function fitImageDimensions(
+  width?: number,
+  height?: number,
+  maxOutputPixels?: number,
+  maxOutputEdge?: number,
+): { width: number; height: number } | undefined {
+  if (!(width && height && width > 0 && height > 0)) return undefined;
+  let scale = 1;
+  if (maxOutputEdge && Number.isFinite(maxOutputEdge) && maxOutputEdge > 0 && Math.max(width, height) > maxOutputEdge) {
+    scale = Math.min(scale, maxOutputEdge / Math.max(width, height));
+  }
+  if (maxOutputPixels && Number.isFinite(maxOutputPixels) && maxOutputPixels > 0 && width * height > maxOutputPixels) {
+    scale = Math.min(scale, Math.sqrt(maxOutputPixels / (width * height)));
+  }
+  if (scale >= 1) return undefined;
+  const outW = Math.max(1, Math.floor(width * scale));
+  const outH = Math.max(1, Math.floor(height * scale));
+  if (outW >= width && outH >= height) return undefined;
+  return { width: outW, height: outH };
+}
 
 /** Normalize sharp format string to canonical MIME type for LLM vision APIs. */
 export function modelImageMime(format?: string): string | undefined {
@@ -85,32 +119,44 @@ async function encodeValidModelImage(
 }
 
 /**
- * Validate an image buffer for LLM vision APIs (must decode cleanly with no truncation, and use
- * webp/png/jpeg/gif). Valid supported images are returned untouched (zero re-encoding). Truncated
- * or unsupported-format images (e.g. BMP/TIFF/AVIF/SVG) are leniently repaired or transcoded into
- * a verified valid PNG/JPEG. Completely unreadable data throws an error.
+ * Validate an image buffer for LLM vision APIs (must decode cleanly with no truncation, fit within
+ * model pixel/edge limits, and use webp/png/jpeg/gif). Valid supported images within limits are
+ * returned untouched (zero re-encoding). Truncated, oversized, or unsupported-format images
+ * (e.g. BMP/TIFF/AVIF/SVG) are leniently repaired, resized, or transcoded into a verified valid
+ * PNG/JPEG. Completely unreadable data throws an error.
  */
 export async function sanitizeImageBuffer(
   data: Buffer,
   options: {
     maxPixels?: number;
     maxBytes?: number;
+    maxOutputPixels?: number;
+    maxOutputEdge?: number;
     forceReencode?: boolean;
   } = {},
 ): Promise<SanitizedImage> {
   const maxPixels = options.maxPixels ?? DEFAULT_MAX_IMAGE_PIXELS;
   const maxBytes = options.maxBytes ?? DEFAULT_INLINE_IMAGE_BYTES;
+  const maxOutputPixels =
+    options.maxOutputPixels === undefined ? DEFAULT_MODEL_MAX_PIXELS : options.maxOutputPixels;
+  const maxOutputEdge =
+    options.maxOutputEdge === undefined ? DEFAULT_MODEL_MAX_EDGE : options.maxOutputEdge;
 
   // Handle uncompressed BMP explicitly because sharp does not bundle ImageMagick.
   const bmp = decodeUncompressedBmp(data);
   if (bmp) {
-    const encoded = await encodeValidModelImage(
-      sharp(bmp.raw, { raw: { width: bmp.width, height: bmp.height, channels: 4 } }),
-      false,
-      maxBytes,
-      maxPixels,
-    );
-    return { ...encoded, repaired: false, transcoded: true };
+    const bmpResize = fitImageDimensions(bmp.width, bmp.height, maxOutputPixels, maxOutputEdge);
+    let pipeline = sharp(bmp.raw, { raw: { width: bmp.width, height: bmp.height, channels: 4 } });
+    if (bmpResize) {
+      pipeline = pipeline.resize({
+        width: bmpResize.width,
+        height: bmpResize.height,
+        fit: "inside",
+        withoutEnlargement: true,
+      });
+    }
+    const encoded = await encodeValidModelImage(pipeline, false, maxBytes, maxPixels);
+    return { ...encoded, repaired: false, transcoded: true, resized: Boolean(bmpResize) };
   }
 
   let metadata: Metadata;
@@ -122,8 +168,9 @@ export async function sanitizeImageBuffer(
 
   const supportedMime = modelImageMime(metadata.format);
   const preferJpeg = supportedMime === "image/jpeg";
+  const resizeTarget = fitImageDimensions(metadata.width, metadata.height, maxOutputPixels, maxOutputEdge);
 
-  if (!options.forceReencode && supportedMime) {
+  if (!options.forceReencode && supportedMime && !resizeTarget) {
     try {
       // Streaming decode check: catches truncated IDAT/missing IEND, premature JPEG EOF, bad WebP/GIF streams.
       await sharp(data, { limitInputPixels: maxPixels, sequentialRead: true, failOn: "truncated" }).stats();
@@ -134,6 +181,7 @@ export async function sanitizeImageBuffer(
         height: metadata.height,
         repaired: false,
         transcoded: false,
+        resized: false,
       };
     } catch {
       // Truncated or partially corrupted image: attempt lenient decode + strict re-encode.
@@ -144,15 +192,15 @@ export async function sanitizeImageBuffer(
           maxBytes,
           maxPixels,
         );
-        return { ...encoded, repaired: true, transcoded: encoded.mime !== supportedMime };
+        return { ...encoded, repaired: true, transcoded: encoded.mime !== supportedMime, resized: false };
       } catch (repairError: any) {
         throw new Error(`Corrupted or truncated image could not be decoded: ${repairError?.message || repairError}`);
       }
     }
   }
 
-  // Either forceReencode (e.g. normalizing to clean 8-bit sRGB after upstream rejection)
-  // or an unsupported container format (e.g. tiff, heif/avif, svg) that sharp can transcode.
+  // Either resizeTarget (exceeds model pixel/edge limits), forceReencode (e.g. normalizing to clean
+  // 8-bit sRGB after upstream rejection), or an unsupported container format (e.g. tiff, heif/avif, svg).
   let repaired = false;
   if (supportedMime) {
     try {
@@ -163,22 +211,42 @@ export async function sanitizeImageBuffer(
   }
   try {
     let pipeline = sharp(data, { limitInputPixels: maxPixels, sequentialRead: true, failOn: "none" });
+    if (resizeTarget) {
+      pipeline = pipeline.resize({
+        width: resizeTarget.width,
+        height: resizeTarget.height,
+        fit: "inside",
+        withoutEnlargement: true,
+      });
+    }
     if (options.forceReencode) pipeline = pipeline.toColorspace("srgb");
     const encoded = await encodeValidModelImage(pipeline, preferJpeg, maxBytes, maxPixels);
     return {
       ...encoded,
       repaired,
       transcoded: !supportedMime || encoded.mime !== supportedMime,
+      resized: Boolean(resizeTarget),
     };
   } catch (error: any) {
     throw new Error(`Unsupported or corrupted image could not be transcoded: ${error?.message || error}`);
   }
 }
 
-/** Match HTTP 400 upstream errors caused by an unsupported, invalid, or corrupted image in the request. */
+/** Match HTTP 400 upstream errors caused by image pixel, dimension, resolution, or per-image size limits. */
+export function isOversizedImageError(message: string | undefined): boolean {
+  if (!message) return false;
+  return (
+    /image.*(?:exceeds?|over|above|too (?:large|big|many)).*(?:pixel|dimension|resolution|size|width|height|mb|mib|bytes)/i.test(message) ||
+    /(?:pixel|dimension|resolution|width|height).*(?:exceeds?|too (?:large|big|many)).*image/i.test(message) ||
+    /(?:maximum|max) allowed (?:total )?pixels|too many pixels|image (?:is )?too (?:large|big)/i.test(message)
+  );
+}
+
+/** Match HTTP 400 upstream errors caused by an unsupported, invalid, corrupted, or oversized image in the request. */
 export function isInvalidImageError(message: string | undefined): boolean {
   if (!message) return false;
   return (
+    isOversizedImageError(message) ||
     /unsupported image/i.test(message) ||
     /invalid[_ ]image|image.*(?:is )?invalid|corrupt(?:ed)?.*image|image.*corrupt/i.test(message) ||
     /(?:could not|cannot|unable to|failed to) (?:process|decode|parse|load) (?:the )?image/i.test(message) ||
