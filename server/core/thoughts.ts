@@ -26,6 +26,7 @@ import type { Message } from "./store";
  * - 隐式性格与心情仅在内存态参与语感，不写入思绪存储字段或暴露给前端。
  */
 export const THOUGHTS_KIND = "employee-thoughts";
+export const THOUGHTS_USAGE_TASK = "__thoughts__";
 
 export type EmployeeThoughtsState = {
   version: 1;
@@ -314,7 +315,23 @@ export class EmployeeThoughts {
     return lastVisitedAt > 0 && now - lastVisitedAt < this.opts.activeWindowMs;
   }
 
-  /** 启动时仅恢复仍在活跃访问窗口内且开启自动思绪的 Bot，超时 Bot 不启定时。 */
+  /** 判断热心市民是否已有至少一次用户互动或配置（避免全新未使用的默认 Bot 空耗 Token）。 */
+  private async hasInteraction(employeeId: string, state: EmployeeThoughtsState): Promise<boolean> {
+    if (state.lastManualAt > 0 || state.thoughts.some((t) => t.source === "manual")) return true;
+    const employee = await this.engine.employee.for(employeeId).catch(() => undefined);
+    if (!employee || employee.deleting || employee.resetting) return false;
+    const empState = await employee.state({ runs: false });
+    if (String(empState.instruction || "").trim()) return true;
+    if (empState.tasks.length > 0) return true;
+    if ((empState.memories || []).length > 0) return true;
+    if (empState.chatSession) {
+      const page = await this.engine.store.messagePage(empState.chatSession, { limit: 1 }).catch(() => ({ messages: [] }));
+      if ((page.messages || []).length > 0) return true;
+    }
+    return false;
+  }
+
+  /** 启动时仅恢复仍在活跃访问窗口内、已有互动且开启自动思绪的 Bot，超时或空白 Bot 不启定时。 */
   async start() {
     this.closed = false;
     const now = this.now();
@@ -326,6 +343,7 @@ export class EmployeeThoughts {
       try { parsed = JSON.parse(String(row.data || "")); } catch { continue; }
       const state = normalizeState(employeeId, parsed);
       if (!state.autoEnabled || !this.isWithinWindow(state.lastVisitedAt, now)) continue;
+      if (!await this.hasInteraction(employeeId, state)) continue;
       const baseNext = state.nextDueAt > now
         ? state.nextDueAt
         : Math.max(now + Math.min(60_000, this.opts.intervalMs), (state.lastGeneratedAt || now) + this.opts.intervalMs);
@@ -367,9 +385,9 @@ export class EmployeeThoughts {
 
   /**
    * 记录一次真实访问（打开某 Bot、切到思绪/对话、发送消息等），唤醒该 Bot 的定时思绪并续期活跃窗口。
-   * 仅访问过的 Bot 会进入定时；超过 activeWindowMs 无访问自动停掉。
+   * 仅访问过且已有互动的 Bot 会进入定时；超过 activeWindowMs 无访问自动停掉。
    */
-  async touchVisit(employeeId: string, userId?: string): Promise<void> {
+  async touchVisit(employeeId: string, userId?: string, opts: { interacted?: boolean } = {}): Promise<void> {
     if (this.closed || !employeeId) return;
     const now = this.now();
     const existing = this.active.get(employeeId);
@@ -390,12 +408,14 @@ export class EmployeeThoughts {
       return;
     }
 
+    const snapshot = await this.load(employeeId);
+    const eligible = opts.interacted || await this.hasInteraction(employeeId, snapshot);
     let armed: ActiveEntry | undefined;
     await this.engine.store.transaction(async () => {
       const state = await this.load(employeeId);
       state.lastVisitedAt = now;
       if (userId) state.lastVisitorId = userId;
-      if (state.autoEnabled) {
+      if (state.autoEnabled && eligible) {
         const nextDueAt = Math.max(now + this.opts.intervalMs, (state.lastGeneratedAt || 0) + this.opts.intervalMs) + this.jitter();
         state.nextDueAt = nextDueAt;
         armed = {
@@ -423,7 +443,9 @@ export class EmployeeThoughts {
     const live = this.active.get(employeeId);
     const lastVisitedAt = Math.max(state.lastVisitedAt, live?.lastVisitedAt || 0);
     const withinWindow = this.isWithinWindow(lastVisitedAt, now);
-    const active = state.autoEnabled && withinWindow;
+    const interacted = await this.hasInteraction(employeeId, state);
+    const active = state.autoEnabled && interacted && withinWindow;
+    const needsInteraction = state.autoEnabled && !interacted;
     const today = beijingDate(now);
     const dailyAutoCount = state.dailyDate === today ? state.dailyAutoCount : 0;
     const config = await this.engine.config();
@@ -437,13 +459,14 @@ export class EmployeeThoughts {
       autoEnabled: state.autoEnabled,
       active,
       lastVisitedAt,
-      activeUntil: lastVisitedAt > 0 ? lastVisitedAt + this.opts.activeWindowMs : 0,
+      activeUntil: active && lastVisitedAt > 0 ? lastVisitedAt + this.opts.activeWindowMs : 0,
       nextDueAt: active ? (live?.nextDueAt || state.nextDueAt || 0) : 0,
       intervalMs: this.opts.intervalMs,
       activeWindowMs: this.opts.activeWindowMs,
       dailyAutoCount,
       dailyAutoLimit: this.opts.dailyAutoLimit,
       generating: this.inFlight.has(employeeId),
+      needsInteraction,
       ...(moodWeather ? { moodWeather } : {}),
       hasModel,
     };
@@ -451,13 +474,14 @@ export class EmployeeThoughts {
 
   async setAutoEnabled(employeeId: string, enabled: boolean, userId?: string): Promise<EmployeeThoughtsView> {
     const now = this.now();
+    const eligible = enabled ? await this.hasInteraction(employeeId, await this.load(employeeId)) : false;
     let armed: ActiveEntry | undefined;
     await this.engine.store.transaction(async () => {
       const state = await this.load(employeeId);
       state.autoEnabled = !!enabled;
       state.lastVisitedAt = now;
       if (userId) state.lastVisitorId = userId;
-      if (state.autoEnabled) {
+      if (state.autoEnabled && eligible) {
         const nextDueAt = Math.max(now + this.opts.intervalMs, (state.lastGeneratedAt || 0) + this.opts.intervalMs) + this.jitter();
         state.nextDueAt = nextDueAt;
         armed = {
@@ -539,6 +563,7 @@ export class EmployeeThoughts {
       try {
         const state = await this.load(employeeId);
         if (state.thoughts.length > 0 || !state.autoEnabled) return;
+        if (!await this.hasInteraction(employeeId, state)) return;
         const now = this.now();
         if (state.lastGeneratedAt && now - state.lastGeneratedAt < this.opts.manualCooldownMs) return;
         const config = await this.engine.config();
@@ -584,7 +609,7 @@ export class EmployeeThoughts {
         }
 
         const state = await this.load(employeeId);
-        if (!state.autoEnabled || !this.isWithinWindow(state.lastVisitedAt, now)) {
+        if (!state.autoEnabled || !this.isWithinWindow(state.lastVisitedAt, now) || !await this.hasInteraction(employeeId, state)) {
           this.active.delete(employeeId);
           continue;
         }
@@ -780,7 +805,7 @@ export class EmployeeThoughts {
             undefined,
             undefined,
             false,
-            { userId: empState.ownerId || userId, employee: employeeId },
+            { userId: empState.ownerId || userId, employee: employeeId, task: THOUGHTS_USAGE_TASK },
           );
           break;
         } catch (error) {
@@ -815,6 +840,7 @@ export class EmployeeThoughts {
 
       const today = beijingDate(now);
       let nextDueAt = 0;
+      let newlyArmed: ActiveEntry | undefined;
       await this.engine.store.transaction(async () => {
         const state = await this.load(employeeId);
         state.thoughts = [thought, ...state.thoughts].slice(0, this.opts.maxThoughts);
@@ -833,11 +859,22 @@ export class EmployeeThoughts {
           nextDueAt = now + this.opts.intervalMs + this.jitter();
           live.nextDueAt = nextDueAt;
           state.nextDueAt = nextDueAt;
+        } else if (opts.source === "manual" && state.autoEnabled && this.isWithinWindow(state.lastVisitedAt, now)) {
+          nextDueAt = now + this.opts.intervalMs + this.jitter();
+          state.nextDueAt = nextDueAt;
+          newlyArmed = {
+            employeeId,
+            lastVisitedAt: state.lastVisitedAt,
+            lastVisitorId: opts.userId || state.lastVisitorId,
+            nextDueAt,
+            persistedVisitAt: state.lastVisitedAt,
+          };
         } else {
           state.nextDueAt = 0;
         }
         await this.engine.store.save(THOUGHTS_KIND, employeeId, state);
       });
+      if (newlyArmed && !this.closed) this.active.set(employeeId, newlyArmed);
 
       this.armTimer();
       this.emitChanged(employeeId, thought);

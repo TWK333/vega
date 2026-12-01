@@ -128,6 +128,7 @@ export type EmployeeThoughtsView = {
   dailyAutoCount: number;
   dailyAutoLimit: number;
   generating: boolean;
+  needsInteraction?: boolean;
   moodWeather?: MoodWeatherId;
   hasModel: boolean;
 };

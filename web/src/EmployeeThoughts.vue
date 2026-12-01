@@ -36,6 +36,7 @@ const state = ref({
   dailyAutoCount: 0,
   dailyAutoLimit: 12,
   generating: false,
+  needsInteraction: false,
   moodWeather: "",
   hasModel: true,
 });
@@ -88,6 +89,7 @@ const statusLine = computed(() => {
   const now = nowTick.value;
   if (!state.value.hasModel) return "尚未配置可用模型，配置后即可自动冒出思绪";
   if (!state.value.autoEnabled) return "定时思绪已关闭（省 Token），随时可手动戳一下";
+  if (state.value.needsInteraction) return "待首次互动后自动开启 · 可先手动戳一下或聊一句";
   if (!state.value.active) return `休眠省 Token 中 · 访问即自动唤醒`;
   const nextRem = state.value.nextDueAt > now ? formatThoughtDuration(state.value.nextDueAt - now) : "即将";
   const sleepRem = state.value.activeUntil > now ? formatThoughtDuration(state.value.activeUntil - now) : "";
@@ -133,7 +135,8 @@ async function fetchThoughts({ passive = false, silent = false } = {}) {
   const req = ++loadReq;
   if (!silent) loading.value = true;
   try {
-    const query = passive ? "?passive=1&seed=0" : "";
+    const isVisit = !passive && (typeof document === "undefined" || document.visibilityState === "visible");
+    const query = isVisit ? "?visit=1" : "?passive=1&seed=0";
     const data = await props.api(`/employees/${encodeURIComponent(props.employeeId)}/thoughts${query}`);
     if (disposed || req !== loadReq) return;
     if (data) {

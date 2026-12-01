@@ -7,7 +7,7 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
-import { EmployeeThoughts, THOUGHTS_KIND, VEGA_SYSTEM_CAPABILITIES, pickThoughtDirection } from "../server/core/thoughts";
+import { EmployeeThoughts, THOUGHTS_KIND, THOUGHTS_USAGE_TASK, VEGA_SYSTEM_CAPABILITIES, pickThoughtDirection } from "../server/core/thoughts";
 import { EMPLOYEE_TABS, formatRoute, parseRoute } from "../web/src/router.js";
 import { THOUGHT_ACTION_TARGETS, THOUGHT_KIND_IDS, formatThoughtAgo, formatThoughtDuration } from "../shared/thoughts";
 
@@ -49,9 +49,9 @@ test("thoughts: only recently visited bots run periodic thoughts, and stop after
     const e2 = await engine.employee.create({ name: "摸鱼狗", instruction: "帮忙写周报" }, "u1");
 
     let clock = Date.parse("2026-11-30T10:00:00+08:00");
-    const calls: Array<{ employee?: string; model: string; userPayload: string }> = [];
+    const calls: Array<{ employee?: string; task?: string; model: string; userPayload: string }> = [];
     (engine.providers as any).chat = async (model: any, _system: string, messages: any[], _tools: any, _signal: any, _emit: any, _session: any, _cacheKey: any, _defer: any, usage: any) => {
-      calls.push({ employee: usage?.employee, model: model.selection, userPayload: String(messages[0]?.text || "") });
+      calls.push({ employee: usage?.employee, task: usage?.task, model: model.selection, userPayload: String(messages[0]?.text || "") });
       return {
         role: "assistant",
         calls: [{
@@ -98,6 +98,7 @@ test("thoughts: only recently visited bots run periodic thoughts, and stop after
     await thoughts.tick();
     assert.equal(calls.length, 1);
     assert.equal(calls[0].employee, e1.id);
+    assert.equal(calls[0].task, THOUGHTS_USAGE_TASK);
     assert.equal(calls[0].model, "fixture/light");
 
     const v1 = await thoughts.view(e1.id, "u1");
@@ -317,8 +318,102 @@ test("thoughts: direction picker mixes useful and playful kinds and UI/router/AP
   assert(icon.includes("thought:"));
   assert(app.includes("['thoughts', '思绪']") && app.includes("<EmployeeThoughts") && app.includes("employee_thoughts") && app.includes("openThoughtAction"));
   assert(app.includes('params.push("passive=1")'), "background SSE refreshes mark passive=1 so idle bots can sleep");
+  assert(app.includes('params.push("visit=1")') && app.includes('document.visibilityState === "visible"'), "only active visible visits opt in to waking thoughts");
+  assert(app.includes('if (view.value === "employee" && !employeeSession.value) await loadEmployee(true);'), "SSE reconnect reload must be passive");
   assert(thoughtsVue.includes("dream-bubble") && thoughtsVue.includes("dream-trail") && thoughtsVue.includes("floating-orbit") && thoughtsVue.includes("bubble-action-btn"));
+  assert(thoughtsVue.includes("?visit=1") && thoughtsVue.includes('document.visibilityState === "visible"') && thoughtsVue.includes("needsInteraction"));
   assert(apiRoute.includes('path[2] === "thoughts"') && apiRoute.includes('path[3] === "generate"'));
+  assert(apiRoute.includes('query.get("visit") === "1"') && apiRoute.includes("a.visit === true") && apiRoute.includes("THOUGHTS_USAGE_TASK"));
   assert(THOUGHT_ACTION_TARGETS.includes("schedule") && THOUGHT_ACTION_TARGETS.includes("capabilities") && THOUGHT_ACTION_TARGETS.includes("vault") && THOUGHT_ACTION_TARGETS.includes("triggers"));
   assert(VEGA_SYSTEM_CAPABILITIES.includes("技能与MCP") && VEGA_SYSTEM_CAPABILITIES.includes("群聊(group)"));
+});
+
+test("thoughts: untouched default bots without any interaction do not auto-run thoughts until first interaction", async () => {
+  const { store, engine } = await createFixture();
+  try {
+    const fresh = await engine.employee.create({ name: "热心市民小新用户" }, "u1");
+    const chatBot = await engine.employee.create({ name: "热心市民小聊天" }, "u1");
+
+    let clock = Date.parse("2026-12-01T10:00:00+08:00");
+    const calls: string[] = [];
+    (engine.providers as any).chat = async (_model: any, _system: string, _messages: any[], _tools: any, _signal: any, _emit: any, _session: any, _cacheKey: any, _defer: any, usage: any) => {
+      calls.push(`${usage?.employee}:${usage?.task}`);
+      return {
+        role: "assistant",
+        calls: [{
+          id: "c1",
+          name: "emit_thought",
+          arguments: { kind: "chatter", text: "刚和主人搭上话，感觉今天状态不错。" },
+        }],
+      };
+    };
+
+    const thoughts = new EmployeeThoughts(engine, {
+      intervalMs: 30 * 60_000,
+      activeWindowMs: 2 * 60 * 60_000,
+      jitterMs: 0,
+      manualCooldownMs: 10_000,
+      now: () => clock,
+    });
+    await thoughts.start();
+
+    // Visiting a brand-new default bot (no instruction/tasks/memories/messages) must NOT arm auto thoughts.
+    await thoughts.touchVisit(fresh.id, "u1");
+    assert.equal(thoughts.isArmed(fresh.id), false);
+    assert.deepEqual(thoughts.activeEmployeeIds(), []);
+
+    const initialView = await thoughts.view(fresh.id, "u1");
+    assert.equal(initialView.active, false);
+    assert.equal(initialView.needsInteraction, true);
+    assert.equal(initialView.nextDueAt, 0);
+    assert.equal(initialView.activeUntil, 0);
+
+    // Initial auto-seed & periodic tick must both make 0 LLM calls.
+    thoughts.triggerInitialIfEmpty(fresh.id, "u1");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    clock += 45 * 60_000;
+    await thoughts.tick();
+    assert.equal(calls.length, 0);
+
+    // Server restart recovery must also skip un-interacted bots even if lastVisitedAt is recent.
+    thoughts.close();
+    const restarted = new EmployeeThoughts(engine, {
+      intervalMs: 30 * 60_000,
+      activeWindowMs: 2 * 60 * 60_000,
+      jitterMs: 0,
+      manualCooldownMs: 10_000,
+      now: () => clock,
+    });
+    await restarted.start();
+    assert.deepEqual(restarted.activeEmployeeIds(), []);
+
+    // Manual poke always works on a brand-new bot, and unlocks periodic thoughts afterwards.
+    const poked = await restarted.poke(fresh.id, { userId: "u1" });
+    assert.equal(poked.thought.source, "manual");
+    assert.equal(poked.view.needsInteraction, false);
+    assert.equal(poked.view.active, true);
+    assert.equal(restarted.isArmed(fresh.id), true);
+    assert.deepEqual(calls, [`${fresh.id}:${THOUGHTS_USAGE_TASK}`]);
+
+    // First real chat message also unlocks periodic thoughts on another untouched bot.
+    await restarted.touchVisit(chatBot.id, "u1");
+    assert.equal(restarted.isArmed(chatBot.id), false);
+    const emp = await engine.employee.for(chatBot.id);
+    const session = await emp.chat("u1");
+    await store.append(session.id, { role: "user", text: "你好" });
+    await restarted.touchVisit(chatBot.id, "u1", { interacted: true });
+    assert.equal(restarted.isArmed(chatBot.id), true);
+    const afterChat = await restarted.view(chatBot.id, "u1");
+    assert.equal(afterChat.needsInteraction, false);
+    assert.equal(afterChat.active, true);
+
+    clock += 31 * 60_000;
+    await restarted.tick();
+    assert.equal(calls.length, 2);
+
+    restarted.close();
+  } finally {
+    await engine.close();
+    await store.close();
+  }
 });

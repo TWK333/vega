@@ -536,7 +536,7 @@ function openEventSocket(url, generation) {
           await bootstrap();
           if (generation !== eventGeneration) return;
           if (current.value) await refreshCurrent();
-          if (view.value === "employee" && !employeeSession.value) await loadEmployee();
+          if (view.value === "employee" && !employeeSession.value) await loadEmployee(true);
           employeeSessionVersion.value++;
         })().catch((e) => {
           if (generation !== eventGeneration) return;
@@ -1212,6 +1212,7 @@ async function loadEmployee(passive = false) {
   const params = [];
   if (!includeOutputs) params.push("stepSummaries=1");
   if (passive) params.push("passive=1");
+  else if (typeof document === "undefined" || document.visibilityState === "visible") params.push("visit=1");
   const data = await api(`/employees/${id}${params.length ? "?" + params.join("&") : ""}`);
   if (user.value?.id !== owner || selectedEmployee.value !== id || request !== employeeLoadVersion || includeOutputs !== (employeeTab.value === "tasks")) return;
   employeeSessionVersion.value++;
