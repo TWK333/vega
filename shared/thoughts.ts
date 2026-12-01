@@ -127,6 +127,8 @@ export type EmployeeThoughtsView = {
   activeWindowMs: number;
   dailyAutoCount: number;
   dailyAutoLimit: number;
+  maxThoughts: number;
+  atLimit: boolean;
   generating: boolean;
   needsInteraction?: boolean;
   moodWeather?: MoodWeatherId;

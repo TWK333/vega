@@ -373,6 +373,9 @@ export default defineEventHandler(async (event) => {
           check(typeof a.autoEnabled === "boolean", 400, "autoEnabled 必须是布尔值");
           return await engine.thoughts.setAutoEnabled(employee.employeeId, a.autoEnabled, user.id);
         }
+        if (path.length === 3 && method === "DELETE") {
+          return await engine.thoughts.clearThoughts(employee.employeeId, user.id);
+        }
         if (path.length === 4 && method === "DELETE") {
           return await engine.thoughts.removeThought(employee.employeeId, decodeURIComponent(path[3]), user.id);
         }

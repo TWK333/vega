@@ -35,6 +35,8 @@ const state = ref({
   activeWindowMs: 2 * 60 * 60_000,
   dailyAutoCount: 0,
   dailyAutoLimit: 12,
+  maxThoughts: 6,
+  atLimit: false,
   generating: false,
   needsInteraction: false,
   moodWeather: "",
@@ -45,6 +47,7 @@ const loading = ref(false);
 const poking = ref(false);
 const toggling = ref(false);
 const deletingId = ref("");
+const clearing = ref(false);
 const selectedId = ref("");
 const filter = ref("all");
 const nowTick = ref(Date.now());
@@ -79,6 +82,8 @@ const kindCounts = computed(() => {
 });
 
 const busy = computed(() => poking.value || state.value.generating);
+const maxThoughts = computed(() => Math.max(1, Number(state.value.maxThoughts) || 6));
+const atLimit = computed(() => Boolean(state.value.atLimit) || thoughts.value.length >= maxThoughts.value);
 const intervalMinutes = computed(() => Math.max(1, Math.round((state.value.intervalMs || 1800000) / 60_000)));
 const windowHours = computed(() => {
   const h = (state.value.activeWindowMs || 7200000) / 3_600_000;
@@ -88,6 +93,9 @@ const windowHours = computed(() => {
 const statusLine = computed(() => {
   const now = nowTick.value;
   if (!state.value.hasModel) return "尚未配置可用模型，配置后即可自动冒出思绪";
+  if (atLimit.value) {
+    return `已有 ${thoughts.value.length} 条待处理思绪（已达上限 ${maxThoughts.value} 条），处理或吹散后再生成新念头`;
+  }
   if (!state.value.autoEnabled) return "定时思绪已关闭（省 Token），随时可手动戳一下";
   if (state.value.needsInteraction) return "待首次互动后自动开启 · 可先手动戳一下或聊一句";
   if (!state.value.active) return `休眠省 Token 中 · 访问即自动唤醒`;
@@ -157,7 +165,7 @@ async function fetchThoughts({ passive = false, silent = false } = {}) {
 }
 
 async function pokeThought(hint = "") {
-  if (poking.value || props.readonly || !props.employeeId) return;
+  if (poking.value || props.readonly || !props.employeeId || atLimit.value) return;
   poking.value = true;
   try {
     const result = await props.api(
@@ -196,7 +204,7 @@ async function toggleAuto() {
 }
 
 async function removeThought(item) {
-  if (deletingId.value || !props.canManage || props.readonly || !props.employeeId || !item?.id) return;
+  if (deletingId.value || clearing.value || !props.canManage || props.readonly || !props.employeeId || !item?.id) return;
   deletingId.value = item.id;
   try {
     const data = await props.api(
@@ -212,6 +220,22 @@ async function removeThought(item) {
     if (!disposed && !e?.network) emit("error", e.message);
   } finally {
     if (!disposed) deletingId.value = "";
+  }
+}
+
+async function clearAllThoughts() {
+  if (clearing.value || deletingId.value || !props.canManage || props.readonly || !props.employeeId || !thoughts.value.length) return;
+  clearing.value = true;
+  try {
+    const data = await props.api(`/employees/${encodeURIComponent(props.employeeId)}/thoughts`, "DELETE");
+    if (disposed) return;
+    if (data) state.value = { ...state.value, ...data };
+    selectedId.value = "";
+    emit("notice", "已吹散全部待处理思绪");
+  } catch (e) {
+    if (!disposed && !e?.network) emit("error", e.message);
+  } finally {
+    if (!disposed) clearing.value = false;
   }
 }
 
@@ -246,9 +270,9 @@ onBeforeUnmount(() => {
     <div class="thoughts-inner">
       <header class="thoughts-head">
         <div class="thoughts-title">
-          <h3>思绪 <small>{{ thoughts.length }} 条念头</small></h3>
+          <h3>思绪 <small>{{ thoughts.length }} / {{ maxThoughts }} 条待处理</small></h3>
           <p class="status-line">
-            <span :class="['dot', state.active && state.autoEnabled && state.hasModel ? 'ok pulse' : '']" aria-hidden="true"></span>
+            <span :class="['dot', state.active && state.autoEnabled && state.hasModel && !atLimit ? 'ok pulse' : '']" aria-hidden="true"></span>
             <span>{{ statusLine }}</span>
           </p>
         </div>
@@ -268,17 +292,18 @@ onBeforeUnmount(() => {
             v-if="!readonly"
             type="button"
             class="primary sm"
-            :disabled="busy || !state.hasModel"
+            :disabled="busy || !state.hasModel || atLimit"
+            :title="atLimit ? `待处理思绪已达上限（${maxThoughts} 条），请先处理或吹散` : undefined"
             @click="pokeThought()"
           >
             <span v-if="busy" class="spinner light"></span>
             <Icon v-else name="thought" :size="14" />
-            <span>{{ busy ? "正在浮现…" : "戳一下想想" }}</span>
+            <span>{{ busy ? "正在浮现…" : atLimit ? "思绪已满" : "戳一下想想" }}</span>
           </button>
         </div>
       </header>
 
-      <section class="dream-stage" :class="{ sleepy: !state.active || !state.autoEnabled }" aria-label="美梦气泡舞台">
+      <section class="dream-stage" :class="{ sleepy: !state.active || !state.autoEnabled || atLimit }" aria-label="美梦气泡舞台">
         <div class="dream-backdrop" aria-hidden="true">
           <span class="glow glow-a"></span>
           <span class="glow glow-b"></span>
@@ -355,7 +380,7 @@ onBeforeUnmount(() => {
                   v-if="activeThought.taskId && actionMeta(activeThought)?.target !== 'tasks'"
                   type="button"
                   class="ghost sm"
-                  @click="emit('open-task', activeThought.taskId)"
+                  @click="emit('open-task', activeThought.taskId, activeThought)"
                 >
                   <Icon name="tasks" :size="14" />
                   <span>查看相关任务</span>
@@ -391,17 +416,28 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="!readonly && state.hasModel" class="nudge-bar" aria-label="引导思绪方向">
-          <span class="nudge-label">想听点什么？</span>
-          <button type="button" class="nudge-chip" :disabled="busy" @click="pokeThought()">随便飘一条</button>
+          <span class="nudge-label">{{ atLimit ? `待处理思绪已满（${thoughts.length}/${maxThoughts}），处理或吹散后再生成` : "想听点什么？" }}</span>
+          <template v-if="!atLimit">
+            <button type="button" class="nudge-chip" :disabled="busy" @click="pokeThought()">随便飘一条</button>
+            <button
+              v-for="kind in THOUGHT_KIND_IDS"
+              :key="kind"
+              type="button"
+              :class="['nudge-chip', 'tone-' + kindMeta(kind).tone]"
+              :disabled="busy"
+              @click="pokeThought(kind)"
+            >
+              {{ kindMeta(kind).label }}
+            </button>
+          </template>
           <button
-            v-for="kind in THOUGHT_KIND_IDS"
-            :key="kind"
+            v-else-if="canManage"
             type="button"
-            :class="['nudge-chip', 'tone-' + kindMeta(kind).tone]"
-            :disabled="busy"
-            @click="pokeThought(kind)"
+            class="nudge-chip"
+            :disabled="clearing"
+            @click="clearAllThoughts"
           >
-            {{ kindMeta(kind).label }}
+            {{ clearing ? "吹散中…" : "全部吹散" }}
           </button>
         </div>
       </section>
@@ -409,20 +445,31 @@ onBeforeUnmount(() => {
       <section class="thoughts-history">
         <div class="history-head">
           <h4>飘过的思绪</h4>
-          <div class="filter-pills" role="tablist" aria-label="筛选思绪类型">
-            <button type="button" role="tab" :aria-selected="filter === 'all'" :class="{ on: filter === 'all' }" @click="filter = 'all'">
-              全部 <span class="pill-count">{{ kindCounts.all }}</span>
-            </button>
+          <div class="history-tools">
+            <div class="filter-pills" role="tablist" aria-label="筛选思绪类型">
+              <button type="button" role="tab" :aria-selected="filter === 'all'" :class="{ on: filter === 'all' }" @click="filter = 'all'">
+                全部 <span class="pill-count">{{ kindCounts.all }}</span>
+              </button>
+              <button
+                v-for="kind in THOUGHT_KIND_IDS"
+                :key="kind"
+                type="button"
+                role="tab"
+                :aria-selected="filter === kind"
+                :class="{ on: filter === kind }"
+                @click="filter = kind"
+              >
+                {{ kindMeta(kind).shortLabel }} <span v-if="kindCounts[kind]" class="pill-count">{{ kindCounts[kind] }}</span>
+              </button>
+            </div>
             <button
-              v-for="kind in THOUGHT_KIND_IDS"
-              :key="kind"
+              v-if="canManage && !readonly && thoughts.length > 1"
               type="button"
-              role="tab"
-              :aria-selected="filter === kind"
-              :class="{ on: filter === kind }"
-              @click="filter = kind"
+              class="ghost sm clear-all-btn"
+              :disabled="clearing"
+              @click="clearAllThoughts"
             >
-              {{ kindMeta(kind).shortLabel }} <span v-if="kindCounts[kind]" class="pill-count">{{ kindCounts[kind] }}</span>
+              {{ clearing ? "吹散中…" : "全部吹散" }}
             </button>
           </div>
         </div>
@@ -449,7 +496,7 @@ onBeforeUnmount(() => {
             <div class="card-foot" @click.stop>
               <button v-if="actionMeta(item)" type="button" class="link sm" @click="emit('action', item)">{{ actionMeta(item).label }}</button>
               <button v-if="!readonly" type="button" class="link sm" @click="emit('chat', item)">顺着聊</button>
-              <button v-if="item.taskId && actionMeta(item)?.target !== 'tasks'" type="button" class="link sm" @click="emit('open-task', item.taskId)">看任务</button>
+              <button v-if="item.taskId && actionMeta(item)?.target !== 'tasks'" type="button" class="link sm" @click="emit('open-task', item.taskId, item)">看任务</button>
               <button
                 v-if="canManage && !readonly"
                 type="button"
@@ -464,7 +511,7 @@ onBeforeUnmount(() => {
         </ul>
 
         <p class="token-note">
-          省 Token 机制：仅近期访问过的热心市民会每 {{ intervalMinutes }} 分钟通过轻量模型自动浮现一条思绪（每日上限 {{ state.dailyAutoLimit }} 条）；超过 {{ windowHours }} 小时未访问将自动停止定时，不消耗任何 Token。
+          省 Token 机制：仅近期访问过的热心市民会每 {{ intervalMinutes }} 分钟通过轻量模型自动浮现一条不重复的新思绪（每日上限 {{ state.dailyAutoLimit }} 条）；最多积攒 {{ maxThoughts }} 条待处理思绪，未处理或吹散前将暂停新生成；超过 {{ windowHours }} 小时未访问将自动休眠，不消耗任何 Token。
         </p>
       </section>
     </div>
@@ -925,6 +972,18 @@ onBeforeUnmount(() => {
 }
 .history-head h4 {
   font-size: 14px;
+}
+.history-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.clear-all-btn {
+  color: var(--muted);
+}
+.clear-all-btn:hover:not(:disabled) {
+  color: var(--danger);
 }
 .filter-pills {
   display: flex;

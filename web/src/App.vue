@@ -1312,6 +1312,11 @@ async function handoffTask(task, clientId) {
     return true;
   });
 }
+function consumeThought(thought) {
+  const id = selectedEmployee.value;
+  if (!id || !thought?.id || !employee.value.canManage || !canExecute.value) return;
+  void api(`/employees/${encodeURIComponent(id)}/thoughts/${encodeURIComponent(thought.id)}`, "DELETE").catch(() => {});
+}
 function chatFromThought(thought) {
   const id = selectedEmployee.value;
   if (!id || !thought?.text) return;
@@ -1321,15 +1326,23 @@ function chatFromThought(thought) {
   composer.text = composer.text?.trim() ? `${composer.text.trim()}\n${starter}` : starter;
   composer.focusTick = (composer.focusTick || 0) + 1;
   employeeTab.value = "chat";
+  consumeThought(thought);
+}
+function openThoughtTask(taskId, thought) {
+  if (!taskId) return;
+  consumeThought(thought);
+  void openEmployeeTask(taskId);
 }
 function openThoughtAction(thought) {
   const target = thought?.actionTarget;
   if (!target || target === "chat") return chatFromThought(thought);
   if (target === "tasks") {
+    consumeThought(thought);
     if (thought.taskId) return void openEmployeeTask(thought.taskId);
     return showTasks();
   }
   if (["schedule", "memories", "capabilities"].includes(target)) {
+    consumeThought(thought);
     employeeTab.value = target;
     return;
   }
@@ -1338,10 +1351,12 @@ function openThoughtAction(thought) {
       toast("只有热心市民的管理者可以打开该页面");
       return;
     }
+    consumeThought(thought);
     employeeTab.value = target;
     return;
   }
   if (["principles", "vault", "external-mcp"].includes(target)) {
+    consumeThought(thought);
     openAssistSettings(target);
     return;
   }
@@ -1350,10 +1365,12 @@ function openThoughtAction(thought) {
       toast("只读账号不能配置触发器");
       return;
     }
+    consumeThought(thought);
     openAssistSettings("triggers");
     return;
   }
   if (target === "experiences") {
+    consumeThought(thought);
     view.value = "experiences";
     return;
   }
@@ -1362,6 +1379,7 @@ function openThoughtAction(thought) {
       toast("只读账号不能创建群聊");
       return;
     }
+    consumeThought(thought);
     openGroup("");
   }
 }
@@ -1834,7 +1852,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
             :revision="thoughtsRevision"
             @chat="chatFromThought"
             @action="openThoughtAction"
-            @open-task="openEmployeeTask"
+            @open-task="openThoughtTask"
             @error="employeeError = $event"
             @notice="toast"
           />
