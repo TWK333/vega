@@ -293,6 +293,8 @@ type OutlineDraft = {
 /** Model-authored reply text in a task session that complete() may cite as the deliverable body. */
 /** task_progress tellUser: key milestones only; at most 12 times per task (no time gap). */
 const TELL_USER_MAX = 12;
+/** Intermediate plan steps whose wording clearly declares a standalone report/test-case/step artifact. */
+const STEP_ARTIFACT_HINT = /(?:产出|输出|撰写|编写|提交|交付|生成|导出).{0,20}(?:调研报告|分析报告|测试报告|验收报告|设计报告|报告|测试用例|用例设计|设计文档|方案文档|步骤产物|阶段产物)|(?:本步骤产物|步骤产物|阶段产物)/;
 const authored = (m: Message | undefined) => !!m && m.role === "assistant" && !!m.model && !m.error && !!String(m.text || "").trim();
 const preview = (m: Message) => {
   const text = String(m.text).trim().replace(/\s+/g, " ");
@@ -1840,7 +1842,8 @@ export class Employee {
               assert(t, "Action requires a running task");
               assert(content, "text required");
               if (action === "progress") {
-                const prevPlan = JSON.stringify(t.plan || []);
+                const prevPlanRows: Obj[] = Array.isArray(t.plan) ? t.plan : [];
+                const prevPlan = JSON.stringify(prevPlanRows);
                 const prevPlanRevision = t.planRevision;
                 assert([...content].length <= 400, "task_progress.message is at most 400 chars");
                 if (a.title !== undefined) t.title = cleanTaskTitleArg(a.title);
@@ -2001,11 +2004,38 @@ export class Employee {
                     next: (duplicate ? "相同产物已交付，本次未重复发送；继续剩余步骤，最终单独调用 task_complete。" : "Step output saved; continue the remaining work, then complete the task separately.") + previewHint };
                 }
                 const settled = !!t.plan?.length && !planUnresolved(t.plan).length;
+                let stepOutputHint = "";
+                if (a.plan && !settled) {
+                  const publishedSteps = new Set((t.stepOutputs || []).map((item: Obj) => item?.step));
+                  const newlyCompletedArtifact: number[] = [];
+                  let latestNewlyCompleted = -1;
+                  for (let i = 0; i < t.plan.length; i++) {
+                    const step = t.plan[i];
+                    if (step?.status !== "completed") continue;
+                    const prev = prevPlanRows[i];
+                    if (prev && prev.status === "completed" && prev.content === step.content) continue;
+                    latestNewlyCompleted = i;
+                    if (!publishedSteps.has(i + 1) && STEP_ARTIFACT_HINT.test(step.content)) newlyCompletedArtifact.push(i + 1);
+                  }
+                  const skippedArtifact: number[] = [];
+                  if (latestNewlyCompleted > 0) {
+                    for (let i = 0; i < latestNewlyCompleted; i++) {
+                      const step = t.plan[i];
+                      if (!step || (step.status !== "pending" && step.status !== "in_progress")) continue;
+                      if (!publishedSteps.has(i + 1) && STEP_ARTIFACT_HINT.test(step.content)) skippedArtifact.push(i + 1);
+                    }
+                  }
+                  if (newlyCompletedArtifact.length) {
+                    stepOutputHint = ` 提醒：第 ${newlyCompletedArtifact.join("、")} 步已标为 completed 但尚未提交 stepOutput；若工作原则或任务要求该步骤产出独立报告/测试用例/文档，请立即补调 task_progress(stepOutput={ step, text }) 输出（含站内截图的 Markdown 报告用 text，勿只写本地 .md 文件拖到最终交付）。`;
+                  } else if (skippedArtifact.length) {
+                    stepOutputHint = ` 提醒：更早的第 ${skippedArtifact.join("、")} 步尚未通过 stepOutput 输出阶段产物，而后续步骤已标为 completed；请尽快完成并用 task_progress(stepOutput={ step, text }) 输出，勿拖到最终交付。`;
+                  }
+                }
                 const nextHint = settled
                   ? (reviewHint.outlineReviewRequired
                     ? "所有计划步骤已结束。请直接单独调用 task_complete 交付，并用 outlineReview（可用 changedStep 序号）核对 changedSteps，不要再重复调用 task_progress。"
                     : "所有计划步骤已结束。请直接单独调用 task_complete 交付，不要再重复调用 task_progress。")
-                  : "Continue the current step";
+                  : `Continue the current step${stepOutputHint}`;
                 if (a.tellUser !== true) return { ok: true, toldUser: false, ...reviewHint, next: nextHint };
                 // Key milestones only; progress is saved either way. Ordinary progress has no task card;
                 // waiting/approval and final delivery attach the bound task (see complete()).
@@ -2013,7 +2043,7 @@ export class Employee {
                 const skipped = !s.chatSession && !t.group ? "没有沟通会话"
                   : told.length >= TELL_USER_MAX ? `本任务已告知 ${TELL_USER_MAX} 次，不再发送`
                   : "";
-                if (skipped) return { ok: true, toldUser: false, tellUserSkipped: skipped, ...reviewHint, next: settled ? nextHint : "Progress saved; continue the current step" };
+                if (skipped) return { ok: true, toldUser: false, tellUserSkipped: skipped, ...reviewHint, next: settled ? nextHint : `Progress saved; continue the current step${stepOutputHint}` };
                 t.toldUserAt = [...told, now];
                 const quote = !t.group && t.chatSource?.session === s.chatSession && await this.store.message(s.chatSession!, t.chatSource.seq) ? await this.store.quote(s.chatSession!, t.chatSource.seq) : undefined;
                 pendingTell = { session: s.chatSession || "", message: { role: "assistant", text: content, quote, progress: true, topicTaskId: t.group ? t.id : undefined }, group: t.group };

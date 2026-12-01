@@ -10,7 +10,7 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
-import { Tools } from "../server/core/tools";
+import { Tools, markdownHasInternalImages } from "../server/core/tools";
 import { Auth } from "../server/core/auth";
 import { ATTACHMENT_BYTES } from "../server/core/attachments";
 import { Redactor } from "../server/core/util";
@@ -238,4 +238,42 @@ test("云端隔离允许上传用户 home/tmp 内交付文件，task_complete.fi
   assert.deepEqual(Buffer.from((await f.store.blobData(task.deliverableFiles[0].blobId))!.data), zipBytes);
   assert(await f.auth.canBlob(owner, task.deliverableFiles[0].blobId));
   assert(!await f.auth.canBlob(outsider, task.deliverableFiles[0].blobId));
+});
+
+test("含站内截图或任务截图文件名的 Markdown 报告禁止作为 files/paths 附件交付，普通 Markdown 与代码样例不受影响", async (t) => {
+  const f = await fixture(t);
+  assert.equal(markdownHasInternalImages("report.md", Buffer.from("![图](/api/files/employees/e/t/a.jpg)")), true);
+  assert.equal(markdownHasInternalImages("report.markdown", Buffer.from("![图](</api/blobs/blob-1234>)")), true);
+  assert.equal(markdownHasInternalImages("report.md", Buffer.from("![图](sqlite:blob/blob-1234)")), true);
+  assert.equal(markdownHasInternalImages("report.md", Buffer.from("![图](8f188f21cac741d7bacd76f5a91c121d.jpg)")), true);
+  assert.equal(markdownHasInternalImages("report.md", Buffer.from('<img src="/api/files/employees/e/t/a.png" />')), true);
+  assert.equal(markdownHasInternalImages("report.md", Buffer.from("![外链](https://example.com/a.png)\n![本地](./arch.png)")), false);
+  assert.equal(markdownHasInternalImages("report.md", Buffer.from("示例：`![图](/api/files/employees/e/t/a.jpg)`\n```md\n![图](/api/files/employees/e/t/a.jpg)\n```")), false);
+  assert.equal(markdownHasInternalImages("notes.txt", Buffer.from("![图](/api/files/employees/e/t/a.jpg)")), false);
+
+  const badStepMd = join(f.cwd, "01-调研报告.md");
+  await writeFile(badStepMd, "# 调研\n![现状](/api/files/employees/e/t/8f188f21cac741d7bacd76f5a91c121d.jpg)\n");
+  await assert.rejects(f.invoke({ step: 1, paths: [badStepMd] }), /stepOutput\.text/);
+
+  const badCompleteMd = join(f.cwd, "02-验收报告.md");
+  await writeFile(badCompleteMd, "# 验收\n![验收图](8f188f21cac741d7bacd76f5a91c121d.jpg)\n");
+  await f.employee.update((state) => {
+    const task = f.employee.task(state, f.job);
+    task.plan = [{ content: "验证并交付", status: "completed" }];
+  });
+  await assert.rejects(
+    f.tools.execute({
+      id: "complete-bad-md",
+      name: "task_complete",
+      arguments: { evidence: "已验证", summary: "完成", deliverableRefs: [], files: [badCompleteMd] },
+    }, {} as any),
+    /回复正文/,
+  );
+
+  const plainMd = join(f.cwd, "plain.md");
+  await writeFile(plainMd, "# 说明\n纯文本与外部链接 ![logo](https://example.com/logo.png)\n");
+  const ok = await f.invoke({ step: 1, paths: [plainMd] });
+  assert.equal(ok.result.value.ok, true);
+  assert.equal((await f.employee.findTask(f.job))!.stepOutputs.length, 1);
+  assert.equal((await f.employee.findTask(f.job))!.stepOutputs[0].files[0].name, "plain.md");
 });

@@ -63,6 +63,41 @@ import {
 import { absoluteFilePath, assert, clip, id, workspaceFile, type Obj } from "./util";
 import { collectStaticDirectory, type CollectedPreview } from "./previews";
 import { usageScope } from "./request-usage";
+
+const MARKDOWN_DELIVERABLE_EXT = /\.(?:md|markdown)$/i;
+const MARKDOWN_IMG_FAST_NEEDLES = [
+  Buffer.from("!["),
+  Buffer.from("/api/files/"),
+  Buffer.from("/api/blobs/"),
+  Buffer.from("sqlite:blob/"),
+];
+const MARKDOWN_INLINE_IMG = /(`+)[^\n]*?\1|\\!|!\[[^\]\n]*\]\([ \t]*(<[^<>\r\n]+>|[^()<>\s]+)/g;
+const MARKDOWN_HTML_INTERNAL_IMG = /<img\b[^>]*\bsrc=["']\s*(?:\/api\/(?:files|blobs)\/|sqlite:blob\/)/i;
+const INTERNAL_IMG_DEST = /^(?:\/api\/(?:files|blobs)\/|sqlite:blob\/|[a-f\d]{32}(?:-\d+)?(?:-som)?\.(?:webp|png|jpe?g)$|appuse-[\w.-]+-som\.(?:webp|png|jpe?g)$)/i;
+
+/** Detect platform-internal/task-scoped image links in downloadable .md files (which break offline without login). */
+export function markdownHasInternalImages(name: string, data: Buffer): boolean {
+  if (!MARKDOWN_DELIVERABLE_EXT.test(name)) return false;
+  if (!MARKDOWN_IMG_FAST_NEEDLES.some((needle) => data.includes(needle))) return false;
+  let fence = "";
+  for (const line of data.toString("utf8").split("\n")) {
+    const mark = /^[ \t]*(`{3,}|~{3,})(.*)/.exec(line);
+    if (fence) {
+      if (mark && mark[1][0] === fence[0] && mark[1].length >= fence.length && !mark[2].trim()) fence = "";
+      continue;
+    }
+    if (mark) { fence = mark[1]; continue; }
+    if (MARKDOWN_HTML_INTERNAL_IMG.test(line)) return true;
+    if (!line.includes("![")) continue;
+    for (const match of line.matchAll(MARKDOWN_INLINE_IMG)) {
+      const raw = match[2];
+      if (!raw) continue;
+      const dest = raw.startsWith("<") && raw.endsWith(">") ? raw.slice(1, -1) : raw;
+      if (INTERNAL_IMG_DEST.test(dest)) return true;
+    }
+  }
+  return false;
+}
 import type { Config, Model } from "./config";
 import type { Tool } from "./provider";
 import {
@@ -1264,7 +1299,7 @@ export class Tools {
     });
   }
   // shortcut: server/cloud path validation and the later read can race on a hostile shared machine; use handle-relative reads there.
-  private async deliverableFiles(paths: string[]) {
+  private async deliverableFiles(paths: string[], channel: "step" | "complete" = "complete") {
     assert(Array.isArray(paths) && paths.length > 0 && paths.length <= ATTACHMENTS_MAX, `交付产物最多 ${ATTACHMENTS_MAX} 个文件`);
     const forbidden = /(^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh|\.aws|\.npmrc|\.netrc|id_rsa[^\\/]*)(?:[\\/]|$)|\.(?:pem|key|pfx|p12|keystore)$/i;
     const agent = this.agent(), fs = this.cloud?.fs || filesystem, files: { name: string; data: Buffer }[] = [];
@@ -1297,7 +1332,16 @@ export class Tools {
       assert(data.length <= ATTACHMENT_BYTES && total <= ATTACHMENTS_BYTES, "交付产物文件超出限制：单个不超过 25MiB，合计不超过 64MiB");
       for (const secret of this.engine.redactors.get(this.session.id)?.values || [])
         assert(!secret || !data.includes(Buffer.from(secret)), "交付产物文件含有本轮凭据，不能交付");
-      files.push({ name: safeFileName(path), data });
+      const name = safeFileName(path);
+      if (markdownHasInternalImages(name, data)) {
+        assert(
+          false,
+          channel === "step"
+            ? `Markdown 文件「${name}」包含站内图片链接（/api/files/、/api/blobs/ 或任务截图文件名），作为附件下载后无登录态无法显示图片；请直接把该 Markdown 正文填到 task_progress.stepOutput.text（无需传 paths），界面会直接渲染图片并支持带图导出 HTML/PDF。`
+            : `Markdown 文件「${name}」包含站内图片链接（/api/files/、/api/blobs/ 或任务截图文件名），作为附件下载后无登录态无法显示图片；请改为把阶段报告通过 task_progress.stepOutput.text 输出、把最终报告直接写进回复正文交付（界面会直接渲染图片并支持带图导出 HTML/PDF），不要把含站内截图的 .md 放进 files。`,
+        );
+      }
+      files.push({ name, data });
     }
     return files;
   }
@@ -1377,10 +1421,10 @@ export class Tools {
       const task = employee.authorize(await employee.state(), this.session.taskId || "", a);
       assert(task && (task.workSession === this.session.id || task.computerSession === this.session.id), "只能交付当前任务会话的产物");
       if (a.action === "progress") {
-        if (a.stepOutput?.paths) stepFiles = await this.deliverableFiles(a.stepOutput.paths);
+        if (a.stepOutput?.paths) stepFiles = await this.deliverableFiles(a.stepOutput.paths, "step");
         if (a.stepOutput?.preview) preview = await this.collectPreview(a.stepOutput.preview);
       } else {
-        if (a.files) stepFiles = await this.deliverableFiles(a.files);
+        if (a.files) stepFiles = await this.deliverableFiles(a.files, "complete");
         if (a.preview) preview = await this.collectPreview(a.preview);
       }
       this.signal.throwIfAborted();

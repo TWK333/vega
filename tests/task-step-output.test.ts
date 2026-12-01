@@ -287,10 +287,13 @@ test("公开工具接收步骤产物参数，缺失步骤或非法引用不会�
   const schema = employeeTools(context).find((tool) => tool.name === "task_progress")!.parameters;
   assert.match(schema.properties.stepOutput.description, /可核对的证据/);
   assert.match(schema.properties.stepOutput.description, /用户明确要求单独导出/);
+  assert.match(schema.properties.stepOutput.description, /stepOutput\.text/);
+  assert.match(schema.properties.stepOutput.properties.paths.description, /stepOutput\.text/);
   const args = checkArgs(schema, { message: "已设计", stepOutput: { step: 1, text: "产物", paths: ["dist/app.zip"] } });
   assert.deepEqual(toInternal("task_progress", args, context).args, { action: "progress", text: "已设计", stepOutput: { step: 1, text: "产物", paths: ["dist/app.zip"] } });
   const complete = employeeTools(context).find((tool) => tool.name === "task_complete")!;
   assert.match(complete.description, /步骤产物不会自动算作最终正文/);
+  assert.match(complete.parameters.properties.files.description, /stepOutput\.text/);
   assert.throws(() => checkArgs(schema, { message: "已设计", stepOutput: {} }), /step/);
   assert.throws(() => checkArgs(schema, { message: "已设计", stepOutput: { step: 1, ref: "bad" } }), /ref/);
 });
@@ -339,5 +342,49 @@ test("群聊成员能看到步骤产物但不能取得私有会话引用，产�
     assert.equal(detail.stepOutputs[0].text, body.text);
     assert.equal((await call(["tasks"], guest)).members[0].tasks[0].stepOutputs[0].text, body.text, "the original API stays compatible");
     await assert.rejects(call(["messages"], { id: "outsider", role: "operator" }, "stepSummaries=1"));
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("含阶段报告/测试用例的步骤未交 stepOutput 即推进或完成时，task_progress 给出轻量提醒；已交或普通步骤不打扰", async () => {
+  const { store, engine, employee } = await fixture();
+  try {
+    const created = await employee.execute("", { action: "add", kind: "todo", text: "需求全流程" });
+    const session = await store.newSession({ employeeId: employee.employeeId, taskId: created.value.id, ownerId: "u1", cwd: process.cwd() });
+    await employee.update((state) => { Object.assign(state.tasks[0], { status: "running", workSession: session.id }); });
+    employee.busy.set(created.value.id, { computer: false, session: session.id });
+
+    const basePlan = [
+      { content: "读取需求并确认范围", status: "completed" },
+      { content: "产出详版调研报告与测试用例设计", status: "pending" },
+      { content: "开发并合并代码", status: "pending" },
+      { content: "环境验收并交付", status: "pending" },
+    ];
+    const r0 = await employee.execute(created.value.id, { action: "progress", text: "已读完需求", plan: basePlan });
+    assert.equal(r0.value.next, "Continue the current step", "非产物步骤完成不打扰");
+
+    // 跳过第 2 步直接完成第 3 步：给出轻量提醒
+    const skippedPlan = basePlan.map((s, idx) => idx === 1 ? { ...s, status: "in_progress" } : idx === 2 ? { ...s, status: "completed" } : s);
+    const r1 = await employee.execute(created.value.id, { action: "progress", text: "已完成开发", plan: skippedPlan });
+    assert.match(r1.value.next, /第 2 步尚未通过 stepOutput 输出阶段产物/);
+
+    // 第 2 步直接标 completed 却没交 stepOutput：给出补交提醒
+    const completedWithoutOutput = skippedPlan.map((s, idx) => idx === 1 ? { ...s, status: "completed" } : s);
+    const r2 = await employee.execute(created.value.id, { action: "progress", text: "补标报告完成", plan: completedWithoutOutput });
+    assert.match(r2.value.next, /第 2 步已标为 completed 但尚未提交 stepOutput/);
+
+    // 补交第 2 步 stepOutput 后，再次推进不再重复提醒
+    await store.append(session.id, {
+      role: "assistant",
+      model: "fixture/model",
+      text: "",
+      calls: [{ id: "step-2", name: "task_progress", arguments: { message: "补交调研报告", stepOutput: { step: 2, text: "# 调研报告" } } }],
+    });
+    await employee.execute(created.value.id, { action: "progress", text: "补交调研报告", stepOutput: { step: 2, text: "# 调研报告" } });
+    const r3 = await employee.execute(created.value.id, {
+      action: "progress",
+      text: "进入验收",
+      plan: completedWithoutOutput.map((s, idx) => idx === 3 ? { ...s, status: "in_progress" } : s),
+    });
+    assert.equal(r3.value.next, "Continue the current step");
   } finally { await engine.close(); await store.close(); }
 });
