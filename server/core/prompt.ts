@@ -6,7 +6,7 @@ import {
 } from "./skills";
 export { skillMetadata } from "./skills";
 import { readFile, stat, readdir } from "node:fs/promises";
-import { cloudFor, type CloudRuntime } from "./cloud";
+import { botWorkspaceFromChain, cloudFor, type CloudRuntime } from "./cloud";
 import { resolve, dirname, join, basename } from "node:path";
 import type { Config } from "./config";
 import type { Message, Session, Store } from "./store";
@@ -74,12 +74,13 @@ async function regular(path: string, max: number, cloud?: CloudRuntime) {
   }
 }
 export async function loadSkills(config: Config, store: Store, cwd: string, cloud?: CloudRuntime) {
+  const skillBase = botWorkspaceFromChain(cwd) || cwd;
   const skills: Obj[] = [];
   for (const { id, name, description } of await store.objects<Obj>(skillKind(config.employeeId)))
     skills.push({ id, name, description, path: "sqlite:skill/" + id });
   for (const item of config.skills || []) {
     if (item.path) {
-      const path = resolve(cwd, item.path),
+      const path = resolve(skillBase, item.path),
         text = await regular(path, 128 << 10, cloud);
       if (text) skills.push({ ...skillMetadata(text, path), ...item, path });
     }
@@ -90,7 +91,7 @@ export async function loadSkills(config: Config, store: Store, cwd: string, clou
       ? [config.skillsDirectory || process.env.VEGA_SKILLS_DIR!]
       : cloud ? [] : legacySkillDirectories();
   for (const root of roots) {
-    const directory = resolve(cwd, root);
+    const directory = resolve(skillBase, root);
     let entries: any[] = [];
     try {
       entries = await (cloud?.fs || { readdir }).readdir(directory, { withFileTypes: true });

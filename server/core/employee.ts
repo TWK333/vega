@@ -8,7 +8,7 @@ import { systemPresence, type Presence } from "./presence";
 import type { Store, Session, Message } from "./store";
 import { outsideTransaction } from "./db";
 import { backgroundResultText, type TaskSuspension } from "./background-result";
-import { resolve, posix, win32 } from "node:path";
+import { join, resolve, posix, win32 } from "node:path";
 import { realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { taskTabsFinished } from "./task-browser-tabs";
@@ -22,7 +22,16 @@ import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
 import { loadRows, baseRecord, saveRows } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
 import { assertNameFree } from "./names";
-import { cloudFor } from "./cloud";
+import {
+  CHAIN_TMP_DIR,
+  CHAIN_WORKSPACE_GC_DAYS,
+  botWorkspaceFromChain,
+  chainWorkspaceRel,
+  cloudEnabled,
+  cloudFor,
+  isBotWorkspace,
+  isChainWorkspace,
+} from "./cloud";
 import { sortChainTasks, type TaskChainFields, type TaskEdgeKind } from "../../shared/task-chain";
 import {
   ASSIST_KINDS,
@@ -77,6 +86,8 @@ export type Task = Obj & TaskChainFields & {
   createdAt: number;
   profile: string;
   cwd: string;
+  /** Cloud task-chain workspace id (root task id). Inherited across follow_up/retry/fork/subtask; undefined for legacy/local/custom tasks. */
+  workspaceId?: string;
   owner: Owner;
   /** A task whose input explicitly refers to the originating device's files; no automatic cloud handoff. */
   deviceOnly?: boolean;
@@ -560,6 +571,7 @@ export class Employee {
   closed = false;
   takeovers = new Map<string, { until: number; accepted: boolean }>();
   lastActivity = Date.now();
+  lastWorkspaceGcAt = 0;
   locked = false;
   nativePresence?: Presence;
   /** 创建者的密码本，只看适用于这位热心市民的条目；`vaults` 只持有共享密钥。 */
@@ -682,17 +694,20 @@ export class Employee {
   /** Reset wipes tasks and runs. 工作原则、记忆和设置留下。不保留职责配置。 */
   async clearWork() {
     assert(this.resetting && !this.busy.size, "Reset requires an idle employee");
-    const taskIds = await this.update((s) => {
+    const { ids: taskIds, ownerId } = await this.update((s) => {
           const ids = s.tasks.map((task) => task.id);
           s.tasks = [];
           s.runs = [];
           delete (s as Obj).duties;
-          return ids;
+          return { ids, ownerId: s.ownerId };
         });
     for (const taskId of taskIds) {
       this.releaseWorkspace(taskId);
     }
     this.takeovers.clear();
+    if (cloudEnabled() && ownerId) {
+      await cloudFor({ ownerId })?.removeDir(`bots/${this.employeeId}/chains`).catch(() => {});
+    }
   }
   async chat(ownerId: string) {
     assert(!this.deleting, "Employee is being deleted");
@@ -785,6 +800,11 @@ export class Employee {
         .filter((employee) => !preferredIds.includes(employee.employeeId));
       // Remaining employees in parallel; shared DB writer + in-memory busy keep slot claims coherent.
       await Promise.all(ordered.map((employee) => tickOne(employee)));
+      const now = Date.now();
+      if (cloudEnabled() && now - this.lastWorkspaceGcAt >= 6 * 3600_000) {
+        this.lastWorkspaceGcAt = now;
+        void Promise.all(employees.map((employee) => employee.gcChainWorkspaces(now).catch(() => {})));
+      }
     } finally {
       this.draining = false;
       if (this.rerun) { this.rerun = false; this.schedule(); }
@@ -997,6 +1017,103 @@ export class Employee {
         ownerId: state.ownerId,
       },
     };
+  }
+  /**
+   * Resolve initial `{ cwd, workspaceId }` for a newly created task:
+   * - Chained tasks (`follow_up`, `retry`, `fork`, `subtask`) inherit their chain workspace from `base || source`
+   *   when staying on the same execution side (preserving legacy task directories seamlessly).
+   * - Standalone cloud tasks on a managed bot workspace (`bots/<employeeId>`) allocate `bots/<employeeId>/chains/<taskId>`
+   *   (materialized lazily before first cloud execution).
+   * - Explicit `cwd`, custom project dirs, local client tasks, and non-cloud mode remain untouched.
+   */
+  private resolveTaskWorkspace(
+    s: EmployeeState,
+    opts: {
+      taskId: string;
+      execution: Execution;
+      source?: Task;
+      base?: Task;
+      boundCwd?: string;
+      explicitCwd?: string;
+      callerTask?: Task;
+    },
+  ): { cwd: string; workspaceId?: string } {
+    const { taskId, execution, source, base, boundCwd, explicitCwd, callerTask } = opts;
+    const anchor = base || source;
+    if (anchor) {
+      const sameSide = !!execution.localAgent === !!anchor.execution?.localAgent;
+      if (sameSide) {
+        return {
+          cwd: boundCwd || anchor.cwd || s.cwd,
+          ...(anchor.workspaceId ? { workspaceId: anchor.workspaceId } : {}),
+        };
+      }
+    }
+    if (callerTask?.cwd) {
+      return {
+        cwd: callerTask.cwd,
+        ...(callerTask.workspaceId ? { workspaceId: callerTask.workspaceId } : {}),
+      };
+    }
+    if (boundCwd || explicitCwd) {
+      return { cwd: boundCwd || explicitCwd || s.cwd };
+    }
+    if (!execution.localAgent && cloudEnabled() && isBotWorkspace(s.cwd, this.employeeId)) {
+      return {
+        cwd: join(s.cwd, "chains", taskId),
+        workspaceId: taskId,
+      };
+    }
+    return { cwd: s.cwd };
+  }
+  /** Remove a chain workspace directory only when no remaining task still references it. */
+  private async removeUnreferencedChainDir(ownerId: string | undefined, candidateCwd: string | undefined, remainingTasks: readonly Task[]) {
+    if (!ownerId || !candidateCwd || !cloudEnabled() || !isChainWorkspace(candidateCwd, this.employeeId)) return false;
+    if (remainingTasks.some((other) => other.cwd === candidateCwd)) return false;
+    return await cloudFor({ ownerId })?.removeDir(candidateCwd).catch(() => false) || false;
+  }
+  /** Reclaim expired ended chain workspaces under `bots/<employeeId>/chains` without touching active/scheduled/recent chains or deliverables. */
+  async gcChainWorkspaces(now = Date.now(), retentionMs = CHAIN_WORKSPACE_GC_DAYS * 86400_000) {
+    if (!cloudEnabled() || this.deleting || this.deleted || this.resetting) return { removed: [] as string[] };
+    const state = await this.state({ runs: false });
+    if (!state.ownerId) return { removed: [] as string[] };
+    const cloud = cloudFor({ ownerId: state.ownerId });
+    if (!cloud) return { removed: [] as string[] };
+    const chainsDir = join(await cloud.rootCwd(), "bots", this.employeeId, "chains");
+    let entries: any[];
+    try {
+      entries = await cloud.fs.readdir(chainsDir, { withFileTypes: true });
+    } catch (error: any) {
+      if (["ENOENT", "ENOTDIR"].includes(error?.code)) return { removed: [] as string[] };
+      throw error;
+    }
+    const protectedIds = new Set<string>();
+    const cutoff = now - retentionMs;
+    for (const task of state.tasks) {
+      const keep = !ended(task.status) || !!task.schedule || this.busy.has(task.id) || (task.finishedAt || task.createdAt || 0) > cutoff;
+      if (!keep) continue;
+      if (task.workspaceId) protectedIds.add(task.workspaceId);
+      if (isChainWorkspace(task.cwd, this.employeeId)) {
+        const seg = task.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1);
+        if (seg) protectedIds.add(seg);
+      }
+    }
+    const removed: string[] = [];
+    for (const entry of entries) {
+      const name = String(entry?.name || "");
+      if (!name || protectedIds.has(name) || entry.isSymbolicLink?.() || !entry.isDirectory?.()) continue;
+      const fullPath = join(chainsDir, name);
+      if (!isChainWorkspace(fullPath, this.employeeId)) continue;
+      try {
+        const info: any = await cloud.fs.lstat(fullPath);
+        if (info?.isSymbolicLink?.() || !info?.isDirectory?.()) continue;
+        if (typeof info?.mtimeMs === "number" && info.mtimeMs > cutoff) continue;
+      } catch {
+        continue;
+      }
+      if (await cloud.removeDir(fullPath).catch(() => false)) removed.push(name);
+    }
+    return { removed };
   }
   /** A device-authorized request can bind its new task before the scheduler sees it. */
   async createLocalTask(text: string, clientId: string, owner: Owner) {
@@ -1383,27 +1500,39 @@ export class Employee {
               );
               const chainMeta = source ? this.attachToChain(s, source, relation!, a.branchLabel) : undefined;
               const base = chainMeta?.parentId ? s.tasks.find((item) => item.id === chainMeta.parentId) : undefined;
+              const anchor = base || source;
               let bound: { execution: Execution; cwd?: string; note?: string } | undefined = t ? undefined : boundExecution;
               let switchedNote = "";
               if (!bound && !t) {
-                if (relation !== "retry" && base) {
-                  if (base.execution?.localAgent && base.execution.clientId) {
-                    const online = this.runtime.client?.(s.ownerId, base.execution.clientId);
-                    if (online && online.clientId === base.execution.clientId) {
-                      bound = { execution: { ...base.execution, ownerId: s.ownerId }, cwd: base.cwd || online.cwd };
+                if (anchor) {
+                  if (anchor.execution?.localAgent && anchor.execution.clientId) {
+                    const online = this.runtime.client?.(s.ownerId, anchor.execution.clientId);
+                    if (online && online.clientId === anchor.execution.clientId) {
+                      bound = { execution: { ...anchor.execution, ownerId: s.ownerId }, cwd: anchor.cwd || online.cwd };
                     } else {
                       bound = this.bindExecution(s);
                       switchedNote = "前置任务原执行客户端当前离线，本次已改按当前默认执行位置运行；先核对文件与环境，不跨端假定旧路径存在。";
                     }
                   } else {
-                    bound = { execution: { ...(base.execution || this.bindExecution(s).execution), ownerId: s.ownerId }, cwd: base.cwd || s.cwd };
+                    bound = { execution: { ...(anchor.execution || this.bindExecution(s).execution), ownerId: s.ownerId }, cwd: anchor.cwd || s.cwd };
                   }
                 } else {
                   bound = this.bindExecution(s);
                 }
               }
+              const taskId = id("t");
+              const execution = t ? { ...(t.execution || {}) } : bound!.execution;
+              const workspace = this.resolveTaskWorkspace(s, {
+                taskId,
+                execution,
+                source,
+                base,
+                boundCwd: bound?.cwd,
+                explicitCwd: a.cwd,
+                callerTask: t,
+              });
               const task: Task = {
-                id: id("t"),
+                id: taskId,
                 ...(a.title !== undefined ? { title: cleanTaskTitleArg(a.title) } : {}),
                 text: content,
                 status: "queued",
@@ -1411,10 +1540,11 @@ export class Employee {
                 profile: p,
                 // 执行位置决定目录基准：客户端优先且有在线客户端时，任务必须落在客户端目录，
                 // 不能沿用调用方会话（可能是云端）的 cwd，否则会在客户端读云端路径。
-                cwd: t?.cwd || bound?.cwd || a.cwd || s.cwd,
+                cwd: workspace.cwd,
+                ...(workspace.workspaceId ? { workspaceId: workspace.workspaceId } : {}),
                 owner: t?.owner || owner,
                 employeeId: this.employeeId,
-                execution: t ? { ...(t.execution || {} ) } : bound!.execution,
+                execution,
                 deviceOnly: t?.deviceOnly || boundExecution?.deviceOnly,
                 key: a.key || "",
                 origin: source?.id || t?.id || "",
@@ -1986,7 +2116,7 @@ export class Employee {
                   claim,
                   kind: a.memoryKind || a.kind,
                   evidence: a.evidence,
-                  scope: a.scope || (t?.cwd ? t.cwd : "global"),
+                  scope: a.scope || (t?.cwd ? (botWorkspaceFromChain(t.cwd) || t.cwd) : "global"),
                   tags: a.tags,
                   scene: a.memoryScene || a.scene || (t ? (t.side === "computer" || t.profile === "computer" ? "computer" : "coding") : "chat"),
                   id: a.id,
@@ -2357,6 +2487,7 @@ export class Employee {
   }
   async control(a: Obj, owner: Owner = { token: "", name: "" }, echoChatReply = true, supplementSource?: string) {
     let chatReply: { text: string; taskId: string } | undefined;
+    let cleanupChain: { ownerId?: string; cwd?: string; remaining: Task[] } | undefined;
     const pendingSteer: { current?: { session: string; text: string; answer: string } } = {};
     const releaseCleanup = a.action === "resume" && typeof a.id === "string" ? await this.runtime.holdTaskCleanup?.(a.id) : undefined;
     let value: any;
@@ -2587,12 +2718,21 @@ export class Employee {
               const base = chainMeta.parentId ? s.tasks.find((item) => item.id === chainMeta.parentId) : undefined;
               const bound = this.bindExecution(s);
               const nextText = typeof a.text === "string" && a.text.trim() ? a.text.trim() : t.text;
+              const copyId = id("t");
+              const workspace = this.resolveTaskWorkspace(s, {
+                taskId: copyId,
+                execution: bound.execution,
+                source: t,
+                base,
+                boundCwd: bound.cwd,
+              });
               const copy: Task = {
-                id: id("t"),
+                id: copyId,
                 text: nextText,
                 status: "queued",
                 profile: t.profile,
-                cwd: (relation !== "retry" && base?.cwd) || bound.cwd || s.cwd,
+                cwd: workspace.cwd,
+                ...(workspace.workspaceId ? { workspaceId: workspace.workspaceId } : {}),
                 owner: t.owner,
                 employeeId: this.employeeId,
                 execution: bound.execution,
@@ -2615,19 +2755,26 @@ export class Employee {
                 }).filter(([, v]) => v !== undefined)),
               };
             }
-            case "remove":
+            case "remove": {
               assert(ended(t.status), "Only ended task records may be deleted");
+              const removedCwd = t.cwd;
+              const ownerId = s.ownerId;
               s.tasks = s.tasks.filter((v) => v.id !== t.id);
+              cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
               await removeTaskPreviews(this.store, this.employeeId, t.id);
               await this.store.files.remove(this.store.files.task(this.employeeId, t.id));
               this.store.afterCommit(() => this.runtime.taskFinished?.(t.id));
               break;
+            }
             default:
               throw Error("Unknown task control");
           }
           return { ok: true };
         });
     } finally { releaseCleanup?.(); }
+    if (cleanupChain) {
+      await this.removeUnreferencedChainDir(cleanupChain.ownerId, cleanupChain.cwd, cleanupChain.remaining);
+    }
     const steered = pendingSteer.current;
     if (steered && this.runtime.steer && this.runtime.isRunning(steered.session)) {
       try {
@@ -2824,14 +2971,17 @@ export class Employee {
       assert(s.tasks.filter((task) => !ended(task.status)).length < 100, "Active task capacity reached");
       const bound = this.bindExecution(s);
       const itemKey = workKey({ kind: "schedule", id: `${scheduleIdentity(text)}-${id("s").slice(-6)}` });
+      const taskId = id("t");
+      const workspace = this.resolveTaskWorkspace(s, { taskId, execution: bound.execution, boundCwd: bound.cwd });
       const task: Task = {
-        id: id("t"),
+        id: taskId,
         ...(title ? { title } : {}),
         text,
         status: "deferred",
         createdAt: now,
         profile: "lightweight",
-        cwd: bound.cwd || s.cwd,
+        cwd: workspace.cwd,
+        ...(workspace.workspaceId ? { workspaceId: workspace.workspaceId } : {}),
         owner: { token: s.ownerId || "", name: owner.name || "" },
         employeeId: this.employeeId,
         execution: bound.execution,
@@ -2959,18 +3109,26 @@ export class Employee {
   }
   /** 删除一条非运行中的定时会话（支持直接删除未触发的定时会话）。 */
   async deleteSchedule(taskId: string) {
-    return this.update(async (s) => {
+    let cleanupChain: { ownerId?: string; cwd?: string; remaining: Task[] } | undefined;
+    const out = await this.update(async (s) => {
       const t = this.task(s, taskId);
       assert(!!t.schedule, "该任务不是定时会话");
       assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行，请先停止后再删除");
+      const removedCwd = t.cwd;
+      const ownerId = s.ownerId;
       this.clearBackgroundWait(t);
       s.tasks = s.tasks.filter((v) => v.id !== t.id);
+      cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
       s.runs = s.runs.filter((r) => r.taskId !== t.id);
       await removeTaskPreviews(this.store, this.employeeId, t.id);
       await this.store.files.remove(this.store.files.task(this.employeeId, t.id));
       this.store.afterCommit(() => this.runtime.taskFinished?.(t.id));
       return { ok: true, id: t.id };
     });
+    if (cleanupChain) {
+      await this.removeUnreferencedChainDir(cleanupChain.ownerId, cleanupChain.cwd, cleanupChain.remaining);
+    }
+    return out;
   }
   /** 外部事件（点名、CI、评论、到点）接入已有任务。不新建执行器，也不轮询找活。 */
   async intake(event: WorkEvent, now = event.at || Date.now()) {
@@ -3022,16 +3180,26 @@ export class Employee {
       this.rememberEvent(parent, event, true);
       const chainMeta = this.attachToChain(s, parent, "follow_up");
       const bound = this.bindExecution(s);
+      const childId = id("t");
+      const childExecution = parent.execution || bound.execution;
+      const childWorkspace = this.resolveTaskWorkspace(s, {
+        taskId: childId,
+        execution: childExecution,
+        source: parent,
+        base: parent,
+        boundCwd: bound.cwd,
+      });
       const child: Task = {
-        id: id("t"),
+        id: childId,
         text: event.text || parent.text,
         status: plan.status,
         createdAt: now,
         profile: parent.profile || "lightweight",
-        cwd: parent.cwd || bound.cwd || s.cwd,
+        cwd: childWorkspace.cwd,
+        ...(childWorkspace.workspaceId ? { workspaceId: childWorkspace.workspaceId } : {}),
         owner: parent.owner || { token: s.ownerId || "", name: "" },
         employeeId: this.employeeId,
-        execution: parent.execution || bound.execution,
+        execution: childExecution,
         key: workKey(event.item),
         nextCheckAt: plan.nextCheckAt,
         plan: [],
@@ -3052,13 +3220,16 @@ export class Employee {
     }
     assert(s.tasks.filter((task) => !ended(task.status)).length < 100, "Active task capacity reached");
     const bound = this.bindExecution(s);
+    const taskId = id("t");
+    const workspace = this.resolveTaskWorkspace(s, { taskId, execution: bound.execution, boundCwd: bound.cwd });
     const task: Task = {
-      id: id("t"),
+      id: taskId,
       text: event.text,
       status: plan.status,
       createdAt: now,
       profile: "lightweight",
-      cwd: bound.cwd || s.cwd,
+      cwd: workspace.cwd,
+      ...(workspace.workspaceId ? { workspaceId: workspace.workspaceId } : {}),
       owner: { token: s.ownerId || "", name: "" },
       employeeId: this.employeeId,
       execution: bound.execution,
@@ -3342,6 +3513,15 @@ export class Employee {
         computer = planned.side === "computer",
         cfg = await this.runtime.config();
       if (planned.status !== "running") return;
+      if (!planned.execution?.localAgent && planned.workspaceId && isChainWorkspace(planned.cwd, this.employeeId)) {
+        const cloud = cloudFor({ ownerId: planned.execution?.ownerId || initial.ownerId });
+        if (cloud) {
+          const rel = chainWorkspaceRel(this.employeeId, planned.workspaceId);
+          const ensured = await cloud.ensureDir(rel);
+          await cloud.ensureDir(`${rel}/${CHAIN_TMP_DIR}`);
+          if (planned.cwd !== ensured) planned.cwd = ensured;
+        }
+      }
       let scene = computer ? "computer" : "lightweight";
       const notes: string[] = [];
       let lostSession = "";
@@ -3418,7 +3598,7 @@ export class Employee {
       const memoryQuery = [task.text, task.progress?.at(-1)?.text, task.checkpoint, supplement, continuing ? "续做" : ""].filter(Boolean).join("\n");
       const memories = recallMemories(state.memories as MemoryRecord[], memoryQuery, {
         scene: memoryScene,
-        scope: task.cwd || state.cwd || "global",
+        scope: (task.cwd ? botWorkspaceFromChain(task.cwd) || task.cwd : undefined) || state.cwd || "global",
         touchUsed: false,
       });
       const recalled = memories.map((m) => m.id);
@@ -3504,6 +3684,9 @@ export class Employee {
           : "\n简单一步任务可直接执行并带真实 evidence 调用 task_complete 交付（无需为形式建计划）；多步骤、复杂或涉及多方验证的任务先用 task_progress 登记覆盖原始任务与工作原则的计划（可与首拍查询或阶段专家同批发出，不把 task_complete 列入计划）。产出物正文直接写在回复里，可同拍按序调用 task_progress/memory_propose + task_complete 一次交付；仅缺少无法自行查得的必要信息或确需用户处理的阻碍才task_ask_user。";
         prompt += "\n用户明确要求 worktree 时按要求创建或复用，未要求时不得自建；强推、共享分支历史改写、删分支、生产发布须单独授权。";
         if (!computer) prompt += "\nGit 并发开发：建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；轻量主控可直接用单条只读 bash 解析并用 task_progress 记录，也可交由 code_agent 在阶段内解析建分支后带回完整基线 SHA 再由主控登记，勿仅为记录 SHA 单独冷启动一个只读编码阶段。";
+        if (!computer && !task.execution?.localAgent && task.workspaceId && isChainWorkspace(task.cwd, this.employeeId)) {
+          prompt += "\n工作区隔离：当前任务链独占默认工作目录（可用 pwd 查看绝对路径，同链的后续/重做任务共用此目录，临时文件写入 $TMPDIR 也会自动隔离）；如需跨任务长期复用大型代码仓库，可放到同 bot 下的 shared/ 目录并用 git worktree 挂载到当前链目录。";
+        }
       } else if (task.checkpoint) {
         prompt += "\n提交过的作业和同一轮澄清只检查原结果、不重复发送；有新疑点可发新一轮澄清并保存新回执。";
       }

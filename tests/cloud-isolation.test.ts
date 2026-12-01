@@ -69,7 +69,9 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
           if (!within(identity.home, resolve(arg))) throw Object.assign(Error("permission denied"), { code: "EACCES" });
         }
         let value = await (fs as any)[request.method](...request.args);
-        if (["stat", "lstat"].includes(request.method)) value = { size: value.size, mode: value.mode, file: value.isFile(), directory: value.isDirectory(), symlink: value.isSymbolicLink() };
+        const describe = (item: any) => ({ name: item.name, size: item.size, mode: item.mode, mtimeMs: item.mtimeMs, file: item.isFile(), directory: item.isDirectory(), symlink: item.isSymbolicLink() });
+        if (["stat", "lstat"].includes(request.method)) value = describe(value);
+        if (request.method === "readdir" && request.args[1]?.withFileTypes) value = value.map(describe);
         send(socket, { fd: 1, data: Buffer.from(JSON.stringify({ value: encode(value) })).toString("base64") }); send(socket, { exit: 0 }); socket.end();
       })().catch((error) => { send(socket, { error: error.message, code: error.code }); socket.end(); });
     });
@@ -139,9 +141,13 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
     assert.equal((await fs.stat(adopted.cwd)).isDirectory(), true);
     const adoptedBot = await engine.employee.for(adopted.id);
     const adoptedJob = await adoptedBot.execute("", { action: "add", kind: "todo", text: "use the bot workspace" });
-    assert.equal(adoptedBot.task(await adoptedBot.state(), adoptedJob.value.id).cwd, adopted.cwd);
+    const adoptedTask = adoptedBot.task(await adoptedBot.state(), adoptedJob.value.id);
+    assert.equal(adoptedTask.cwd, join(adopted.cwd, "chains", adoptedTask.id));
+    assert.equal(adoptedTask.workspaceId, adoptedTask.id);
     const freshJob = await engine.employee.execute("", { action: "add", kind: "todo", text: "use the private default" });
-    assert.equal(engine.employee.task(await engine.employee.state(), freshJob.value.id).cwd, defaultBotCwd);
+    const freshTask = engine.employee.task(await engine.employee.state(), freshJob.value.id);
+    assert.equal(freshTask.cwd, join(defaultBotCwd, "chains", freshTask.id));
+    assert.equal(freshTask.workspaceId, freshTask.id);
     const job = await engine.employee.execute("", { action: "add", kind: "todo", text: "keep the original task binding", cwd: process.cwd() });
     const chat = await engine.employee.chat("alice");
     chat.cwd = process.cwd();
@@ -166,7 +172,13 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
     const followupId = (await engine.employee.execute("", { action: "add", kind: "todo", text: "followup on legacy task", parentTaskId: legacyTaskId })).value.id;
     assert.equal(engine.employee.task(await engine.employee.state(), followupId).cwd, ids.alice.cwd, "followup in an existing chain inherits the legacy task cwd");
     const brandNewId = (await engine.employee.execute("", { action: "add", kind: "todo", text: "brand new task after upgrade" })).value.id;
-    assert.equal(engine.employee.task(await engine.employee.state(), brandNewId).cwd, defaultBotCwd, "new independent tasks use the upgraded bot workspace");
+    const brandNewTask = engine.employee.task(await engine.employee.state(), brandNewId);
+    assert.equal(brandNewTask.cwd, join(defaultBotCwd, "chains", brandNewId), "new independent tasks allocate a task-chain workspace under the upgraded bot");
+    assert.equal(brandNewTask.workspaceId, brandNewId);
+    const legacyRetryId = (await engine.employee.execute("", { action: "add", kind: "todo", text: "retry legacy root task", parentTaskId: legacyTaskId, relation: "retry" })).value.id;
+    const legacyRetryTask = engine.employee.task(await engine.employee.state(), legacyRetryId);
+    assert.equal(legacyRetryTask.cwd, ids.alice.cwd, "retrying a legacy root task preserves its legacy cwd");
+    assert.equal(legacyRetryTask.workspaceId, undefined);
     // Storage keeps the private root without presenting it as an implicit command directory.
     let request: any[] = [];
     engine.providers.chat = async (_model, _system, messages) => { request = messages; return { role: "assistant", text: "recovered" }; };
@@ -238,6 +250,107 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
 
     aliceBotA.releaseWorkspace(taskAId);
     bobBot.releaseWorkspace(taskBobId);
+  });
+  await t.test("task-chain isolation: independent chains isolate dirs/locks/TMPDIR, chained edges inherit, memories stay bot-scoped, and cleanup/GC is ref-counted", async (sub) => {
+    const config = { model: "fixture/model", provider: { fixture: { baseURL: "https://unused.test", models: { model: {} } } }, scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] } };
+    await store.put("config", config);
+    const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store)), new Chrome(store, new ChromeBridge(), ""));
+    engine.employee.closed = true;
+    sub.after(() => engine.close());
+    const botProfile = await engine.employee.create({ name: "chain-bot" }, "alice");
+    const bot = await engine.employee.for(botProfile.id);
+
+    // Two independent tasks on the same bot get distinct chain workspaces and do not contend on locks.
+    const t1Id = (await bot.execute("", { action: "add", kind: "todo", text: "chain one" })).value.id;
+    const t2Id = (await bot.execute("", { action: "add", kind: "todo", text: "chain two" })).value.id;
+    const t1 = bot.task(await bot.state(), t1Id);
+    const t2 = bot.task(await bot.state(), t2Id);
+    assert.equal(t1.cwd, join(botProfile.cwd, "chains", t1Id));
+    assert.equal(t2.cwd, join(botProfile.cwd, "chains", t2Id));
+    assert.notEqual(t1.cwd, t2.cwd);
+    assert.equal(t1.workspaceId, t1Id);
+    assert.equal(t2.workspaceId, t2Id);
+    // Lazy creation: directories are not created until first cloud execution.
+    await assert.rejects(fs.stat(t1.cwd), { code: "ENOENT" });
+
+    // Schedule tasks also receive their own isolated chain dir.
+    const sched = await bot.createSchedule({ text: "daily report", repeat: { kind: "daily", time: "09:00" } }, { name: "alice" });
+    const schedTask = bot.task(await bot.state(), sched.id);
+    assert.equal(schedTask.cwd, join(botProfile.cwd, "chains", sched.id));
+    assert.equal(schedTask.workspaceId, sched.id);
+
+    // Chained edges (follow_up, retry of root, fork, subtask, redispatch) all inherit chain dir & workspaceId.
+    await bot.update((s) => { bot.task(s, t1Id).status = "done"; });
+    const followId = (await bot.execute("", { action: "add", kind: "todo", text: "follow up", parentTaskId: t1Id, relation: "follow_up" })).value.id;
+    const retryRootId = (await bot.execute("", { action: "add", kind: "todo", text: "retry root", parentTaskId: t1Id, relation: "retry" })).value.id;
+    const forkId = (await bot.execute("", { action: "add", kind: "todo", text: "fork branch", parentTaskId: t1Id, relation: "fork" })).value.id;
+    const redispatchId = (await bot.control({ action: "redispatch", id: t1Id, confirmed: true })).id;
+    const afterChainState = await bot.state();
+    for (const cid of [followId, retryRootId, forkId, redispatchId]) {
+      const child = bot.task(afterChainState, cid);
+      assert.equal(child.cwd, t1.cwd, `${cid} inherits chain cwd`);
+      assert.equal(child.workspaceId, t1Id, `${cid} inherits workspaceId`);
+    }
+
+    // Materialize both chain workspaces and verify concurrent locking & per-chain TMPDIR injection.
+    const cloud = new CloudRuntime("alice");
+    const t1Dir = await cloud.ensureDir(`bots/${botProfile.id}/chains/${t1Id}`);
+    const t2Dir = await cloud.ensureDir(`bots/${botProfile.id}/chains/${t2Id}`);
+    await bot.update((s) => {
+      bot.task(s, t1Id).status = "running";
+      bot.task(s, t2Id).status = "running";
+    });
+    const s1 = await store.newSession({ ownerId: "alice", employeeId: botProfile.id, taskId: t1Id, cwd: t1Dir });
+    const s2 = await store.newSession({ ownerId: "alice", employeeId: botProfile.id, taskId: t2Id, cwd: t2Dir });
+    assert.equal(await bot.claimWorkspace(s1, true, t1Dir), true);
+    assert.equal(await bot.claimWorkspace(s2, true, t2Dir), true);
+    bot.releaseWorkspace(t1Id);
+    bot.releaseWorkspace(t2Id);
+
+    // Bash inside a chain workspace injects chain-scoped TMPDIR into cloud exec env.
+    const beforeExecs = calls.length;
+    const t1Tools = await Tools.create(engine, s1, config as any, new AbortController().signal, () => {});
+    const bashRes = await t1Tools.execute({ id: "b1", name: "bash", arguments: { command: "echo hi", timeout: 5 } }, {} as any);
+    assert.equal(bashRes.error, false);
+    const execReq = calls.slice(beforeExecs).find((r) => r.kind === "exec");
+    assert.equal(execReq?.env?.TMPDIR, join(t1Dir, ".tmp"));
+    assert.equal((await fs.stat(join(t1Dir, ".tmp"))).isDirectory(), true);
+
+    // Memory proposed inside chain 1 anchors scope to the bot workspace so chain 2 can recall it.
+    bot.busy.set(t1Id, { computer: false, session: s1.id });
+    try {
+      await bot.execute(t1Id, { action: "memory_propose", claim: "项目构建统一使用 pnpm", kind: "environment" });
+    } finally {
+      bot.busy.delete(t1Id);
+    }
+    const savedMem = (await bot.state()).memories.find((m: any) => String(m.claim).includes("pnpm"));
+    assert.equal(savedMem?.scope, botProfile.cwd, "memory scope anchors to bot workspace rather than transient chain dir");
+
+    // Reference-counted cleanup on remove: deleting one node keeps the chain dir until the last node is deleted.
+    await bot.update((s) => {
+      for (const id_ of [t1Id, followId, retryRootId, forkId, redispatchId, t2Id]) {
+        const task = bot.task(s, id_);
+        task.status = "done";
+        task.finishedAt = Date.now() - 20 * 86400_000;
+      }
+    });
+    await bot.control({ action: "remove", id: followId });
+    assert.equal((await fs.stat(t1Dir)).isDirectory(), true, "chain dir stays while other chain nodes remain");
+    for (const id_ of [t1Id, retryRootId, forkId, redispatchId]) {
+      await bot.control({ action: "remove", id: id_ });
+    }
+    await assert.rejects(fs.stat(t1Dir), { code: "ENOENT" }, "chain dir is removed once the last node in the chain is deleted");
+
+    // Expired chain GC removes old ended chain dirs (t2) while preserving shared/ and scheduled/active chains.
+    const sharedDir = await cloud.ensureDir(`bots/${botProfile.id}/shared`);
+    const schedDir = await cloud.ensureDir(`bots/${botProfile.id}/chains/${sched.id}`);
+    const oldTime = new Date(Date.now() - 20 * 86400_000);
+    await fs.utimes(t2Dir, oldTime, oldTime);
+    const gc = await bot.gcChainWorkspaces(Date.now(), 14 * 86400_000);
+    assert.ok(gc.removed.includes(t2Id), "expired ended chain dir is reclaimed by GC");
+    await assert.rejects(fs.stat(t2Dir), { code: "ENOENT" });
+    assert.equal((await fs.stat(sharedDir)).isDirectory(), true, "shared/ directory is never touched by GC");
+    assert.equal((await fs.stat(schedDir)).isDirectory(), true, "scheduled task chain dir is protected from GC");
   });
   assert.equal(await fs.readFile(protectedFile, "utf8"), "must not be read directly");
   for (const socket of sockets) socket.destroy();

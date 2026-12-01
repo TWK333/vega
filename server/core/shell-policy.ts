@@ -12,10 +12,13 @@ const desktopAutomation = new RegExp([
   String.raw`-(?:enc|encodedcommand|encodedarguments)\b`,
 ].join("|"), "i");
 
+const SAFE_READONLY_ABS_PREFIXES = ["/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/"];
+
 // Extracts an explicit leading target directory for workspace locking and rejects relative/wrong-platform
 // directory changes (`cd` / `Set-Location` / `git -C`). Pathless, piped, and compound commands return null
-// and fall back to device-scoped locking.
-export function explicitShellDirectory(command: string, windows: boolean): string | null {
+// and fall back to device-scoped locking — unless `chainCwd` is supplied for a cloud-isolated task chain
+// and the command is provably confined to `chainCwd` (no `..`, `~`, external paths, or mid-command `cd`).
+export function explicitShellDirectory(command: string, windows: boolean, chainCwd?: string): string | null {
   const script = command.trim().replace(/^set(?:[ \t]+(?:-[a-z]+(?:[ \t]+[a-z]+)?))+[ \t]*(?:&&|;|\r?\n)\s*/, "");
   const absolute = windows ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i : /^\//;
   const error = "切换目录（cd / Set-Location / git -C）必须使用执行端的绝对路径，不依赖隐式当前目录。本步未执行";
@@ -36,6 +39,21 @@ export function explicitShellDirectory(command: string, windows: boolean): strin
         if (absRefs.length > 0 && absRefs.every((p) => p === "/tmp" || p.startsWith("/tmp/") || p === "/dev/null")) {
           return tmpDir;
         }
+      }
+    }
+    const base = chainCwd?.replace(/\/+$/, "");
+    if (base && base.startsWith("/") && base.length > 1) {
+      const withoutUrls = script.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"`]+/gi, " ");
+      const hasTraversal = /(?:^|[/\s'"=])\.\.(?:$|[/\s'"])/.test(withoutUrls);
+      const hasHome = /(?:^|[\s'"=<>])~(?:\/|[\s'"`]|$)/.test(withoutUrls);
+      const hasMidDirChange = /(?:^|[;&|(\r\n])[ \t]*(?:cd|pushd|git[ \t]+-C)\b/i.test(withoutUrls);
+      if (!hasTraversal && !hasHome && !hasMidDirChange) {
+        const insideBase = (p: string) => p === base || p.startsWith(base + "/");
+        const redirects = [...withoutUrls.matchAll(/>+?[ \t]*['"]?(\/[^\s'"`;|&)]+)/g)].map((m) => m[1]);
+        const redirectsSafe = redirects.every((p) => p === "/dev/null" || insideBase(p));
+        const absRefs = [...withoutUrls.matchAll(/(?:^|[\s'"=<>])(\/[^\s'"`;|&)]+)/g)].map((m) => m[1]);
+        const refsSafe = absRefs.every((p) => p === "/dev/null" || insideBase(p) || SAFE_READONLY_ABS_PREFIXES.some((pre) => p.startsWith(pre)));
+        if (redirectsSafe && refsSafe) return base;
       }
     }
   }

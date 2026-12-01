@@ -10,8 +10,8 @@ import {
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
-import { cloudFor, type CloudRuntime } from "./cloud";
-import { resolve, dirname, extname, win32, posix } from "node:path";
+import { CHAIN_TMP_DIR, cloudFor, isChainWorkspace, type CloudRuntime } from "./cloud";
+import { join, resolve, dirname, extname, win32, posix } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
@@ -220,6 +220,14 @@ export class Tools {
     const relay = await this.relayEnvironment(), keys = /ssh|git/i.test(command) ? await this.localSshKeys() : "";
     if (!keys) return relay;
     return { ...relay, GIT_SSH_COMMAND: `${relay?.GIT_SSH_COMMAND || "ssh"} ${keys} -o StrictHostKeyChecking=accept-new -o BatchMode=yes` };
+  }
+  /** 服务端任务链工作区自动隔离 TMPDIR，避免同用户并行任务在共享 tmp 中撞名。 */
+  private async shellEnvironment(command: string) {
+    const ssh = await this.sshEnvironment(command);
+    if (!this.cloud || !isChainWorkspace(this.session.cwd)) return ssh;
+    const tmp = join(this.session.cwd, CHAIN_TMP_DIR);
+    await this.cloud.fs.mkdir(tmp, { recursive: true, mode: 0o700 }).catch(() => {});
+    return { ...ssh, TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   }
   private localSshKeys(): Promise<string> {
     if (!this.localSsh) {
@@ -695,7 +703,8 @@ export class Tools {
       assert(!side || side === (agent ? "local" : "cloud"), "CLI 与任务执行位置不一致");
       let claimed: boolean;
       try {
-        claimed = await employee.claimWorkspace(this.session, true, null);
+        const cliLockDir = !agent && this.cloud && isChainWorkspace(this.session.cwd) ? this.session.cwd : null;
+        claimed = await employee.claimWorkspace(this.session, true, cliLockDir);
       } catch (e: any) {
         if (e instanceof TaskNotRunningError || e?.code === "TASK_NOT_RUNNING")
           return taskNotRunningOutcome(e.taskStatus);
@@ -706,7 +715,7 @@ export class Tools {
     this.signal.throwIfAborted();
     const args = { command, timeout: 600 };
     const result = agent ? await localShell(this.engine.localAgents, agent, this.session.cwd, args, this.signal, this.session.id)
-      : await shell(this.session.cwd, args, this.signal, () => {}, this.cloud);
+      : await shell(this.session.cwd, args, this.signal, () => {}, this.cloud, await this.shellEnvironment(command));
     let { output, exitCode, truncated, error } = result.value;
     if (result.value.running) {
       for (;;) {
@@ -1002,7 +1011,8 @@ export class Tools {
       assert(typeof a.command === "string" && a.command.trim(), "command required");
       assertShellCommand(a.command);
       const agent = this.agent();
-      shellDirectory = explicitShellDirectory(a.command, agent ? agent.platform === "windows" : process.platform === "win32");
+      const chainCwd = !agent && this.cloud && isChainWorkspace(this.session.cwd) ? this.session.cwd : undefined;
+      shellDirectory = explicitShellDirectory(a.command, agent ? agent.platform === "windows" : process.platform === "win32", chainCwd);
       // A command rejected by the execution binding is not a write attempt on this side.
       if (this.session.employeeId) {
         const side = await this.engine.handoffs.commandSide(this.session.employeeId, a.command);
@@ -1041,7 +1051,7 @@ export class Tools {
       const agent = this.agent();
       const outcome = agent
         ? await localShell(this.engine.localAgents, agent, this.session.cwd, a, this.signal, this.session.id, this.emit)
-        : await shell(this.session.cwd, a, this.signal, this.emit, this.cloud, await this.sshEnvironment(String(a.command)), this.session.id);
+        : await shell(this.session.cwd, a, this.signal, this.emit, this.cloud, await this.shellEnvironment(String(a.command)), this.session.id);
       if (outcome.value?.running) {
         const redact = this.engine.redactors.get(this.session.id);
         if (redact) redactBashJob(this.session.id, outcome.value.jobId, text => redact.text(text));

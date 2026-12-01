@@ -233,3 +233,19 @@ test("explicitShellDirectory scopes isolated /tmp download scripts without locki
     null,
   );
 });
+
+test("explicitShellDirectory narrows chain-confined commands to chainCwd without weakening external-path safety", () => {
+  const chainCwd = "/workspace/.vega-users/alice/workspace/bots/e1/chains/t1";
+  assert.equal(explicitShellDirectory("python3 analyze.py", false, chainCwd), chainCwd);
+  assert.equal(explicitShellDirectory("npm test && node check.mjs 2>/dev/null", false, chainCwd), chainCwd);
+  assert.equal(explicitShellDirectory("curl -fsSL https://example.test/a.json -o data.json", false, chainCwd), chainCwd);
+  assert.equal(explicitShellDirectory(`/usr/bin/python3 ${chainCwd}/script.py > ${chainCwd}/out.txt`, false, chainCwd), chainCwd);
+  // Explicit leading cd still locks the target directory directly.
+  assert.equal(explicitShellDirectory("cd /workspace/.vega-users/alice/workspace/bots/e1/shared/repo && git status", false, chainCwd), "/workspace/.vega-users/alice/workspace/bots/e1/shared/repo");
+  // External paths, traversals, home refs, mid-command cd, and unsafe redirects conservatively fall back to null.
+  assert.equal(explicitShellDirectory("rm -rf ../other/file", false, chainCwd), null);
+  assert.equal(explicitShellDirectory("cat ~/.bashrc > out.txt", false, chainCwd), null);
+  assert.equal(explicitShellDirectory("echo ok && cd /tmp && touch a", false, chainCwd), null);
+  assert.equal(explicitShellDirectory("touch /workspace/.vega-users/alice/workspace/bots/e1/shared/x", false, chainCwd), null);
+  assert.equal(explicitShellDirectory("echo bad > /usr/bin/evil", false, chainCwd), null);
+});

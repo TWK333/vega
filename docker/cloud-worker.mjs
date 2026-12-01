@@ -23,7 +23,7 @@ try {
     if (!Number.isInteger(args[0]) || args[0] === 0 || ![0, "SIGTERM", "SIGKILL"].includes(args[1])) throw Error("Invalid process signal");
     value = process.kill(args[0], args[1]);
   } else value = await fs[method](...args);
-  const describe = (entry) => ({ name: entry.name, size: entry.size, mode: entry.mode, uid: entry.uid, gid: entry.gid,
+  const describe = (entry) => ({ name: entry.name, size: entry.size, mode: entry.mode, uid: entry.uid, gid: entry.gid, mtimeMs: entry.mtimeMs,
     file: entry.isFile(), directory: entry.isDirectory(), symlink: entry.isSymbolicLink() });
   if (method === "stat" || method === "lstat") value = describe(value);
   if (method === "readdir" && args[1]?.withFileTypes) value = value.map(describe);

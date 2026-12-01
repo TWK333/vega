@@ -4,7 +4,41 @@ import { cloudRequest } from "../../shared/cloud-wire.mjs";
 import type { Session } from "./store";
 
 export type CloudIdentity = { owner: string; uid: number; name: string; home: string; cwd: string; tmp: string };
+export const CHAIN_TMP_DIR = ".tmp";
+export const CHAIN_WORKSPACE_GC_DAYS = 14;
 export const cloudEnabled = () => process.env.VEGA_CLOUD_ISOLATION === "1";
+const SAFE_SEGMENT = /^[a-zA-Z0-9_-]{1,100}$/;
+export function botWorkspaceRel(employeeId: string) {
+  if (!SAFE_SEGMENT.test(employeeId || "")) throw Error("Invalid employee workspace id");
+  return `bots/${employeeId}`;
+}
+export function chainWorkspaceRel(employeeId: string, workspaceId: string) {
+  if (!SAFE_SEGMENT.test(employeeId || "") || !SAFE_SEGMENT.test(workspaceId || ""))
+    throw Error("Invalid chain workspace id");
+  return `bots/${employeeId}/chains/${workspaceId}`;
+}
+const normSlashes = (dir: string) => dir.replaceAll("\\", "/").replace(/\/+$/, "");
+export function isBotWorkspace(dir: string | undefined, employeeId: string) {
+  if (!dir || !SAFE_SEGMENT.test(employeeId || "")) return false;
+  return normSlashes(dir).endsWith(`/bots/${employeeId}`);
+}
+export function isChainWorkspace(dir: string | undefined, employeeId?: string) {
+  if (!dir) return false;
+  const normalized = normSlashes(dir);
+  if (employeeId) {
+    if (!SAFE_SEGMENT.test(employeeId)) return false;
+    const match = /\/bots\/([a-zA-Z0-9_-]{1,100})\/chains\/([a-zA-Z0-9_-]{1,100})$/.exec(normalized);
+    return !!match && match[1] === employeeId;
+  }
+  return /\/bots\/[a-zA-Z0-9_-]{1,100}\/chains\/[a-zA-Z0-9_-]{1,100}$/.test(normalized);
+}
+/** If `dir` is `<botDir>/chains/<workspaceId>`, return `<botDir>`; otherwise undefined. */
+export function botWorkspaceFromChain(dir: string | undefined): string | undefined {
+  if (!dir) return undefined;
+  const trimmed = dir.replace(/[\\/]+$/, "");
+  const match = /^(.*[\\/]bots[\\/][a-zA-Z0-9_-]{1,100})[\\/]chains[\\/][a-zA-Z0-9_-]{1,100}$/.exec(trimmed);
+  return match ? match[1] : undefined;
+}
 const socketPath = () => process.env.VEGA_CLOUD_SOCKET || "/run/vega/cloud.sock";
 export const cloudHealthy = () => cloudRequest(socketPath(), { kind: "health" });
 const identities = new Map<string, Promise<CloudIdentity>>();
@@ -84,6 +118,26 @@ export class CloudRuntime {
       if (info.isSymbolicLink() || !info.isDirectory()) throw Error("云端工作目录越界或不存在");
     }
     return this.cwd(current);
+  }
+  /** 安全移除用户私有工作区内的子目录（拒绝删除根目录自身、符号链接及越界路径）。 */
+  async removeDir(pathOrRel: string) {
+    const identity = await this.identity();
+    const target = resolve(identity.cwd, pathOrRel);
+    if (target === resolve(identity.cwd) || !within(identity.cwd, target))
+      throw Error("云端工作目录越界");
+    let info: any;
+    try {
+      info = await this.fs.lstat(target);
+    } catch (error: any) {
+      if (error?.code === "ENOENT") return false;
+      throw error;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) return false;
+    const actual = await this.fs.realpath(target);
+    if (actual === resolve(identity.cwd) || !within(identity.cwd, actual))
+      throw Error("云端工作目录越界");
+    await this.fs.rm(actual, { recursive: true, force: true });
+    return true;
   }
   launch(command: string, args: string[], cwd: string, env: Record<string, string> = {}, pipes = false) {
     return {
