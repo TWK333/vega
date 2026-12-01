@@ -4,6 +4,7 @@ import type { Agent, LocalAgents } from "./local-agent";
 import type { Message, Session, Store } from "./store";
 import { assert, type Obj } from "./util";
 import { cloudFor } from "./cloud";
+import { sanitizeImageBuffer } from "./image-sanitize";
 
 /** A file attached to a message: the bytes live in the blobs table, readable by whoever can read the conversation. */
 export type FileRef = { name: string; mime: string; size: number; blobId: string };
@@ -37,9 +38,16 @@ export async function storeAttachments(store: Store, session: string, input: { i
   };
   for (const image of images) {
     assert(IMAGE_MIMES.includes(image?.mime), "Invalid image");
-    const blobId = await store.blob(image.mime, bytes(image, "image"));
+    const raw = bytes(image, "image");
+    let sanitized;
+    try {
+      sanitized = await sanitizeImageBuffer(raw, { maxBytes: ATTACHMENT_BYTES });
+    } catch {
+      assert(false, "Invalid image");
+    }
+    const blobId = await store.blob(sanitized.mime, sanitized.data);
     await store.grantBlob(blobId, session);
-    out.images.push({ mime: image.mime, blobId });
+    out.images.push({ mime: sanitized.mime, blobId });
   }
   for (const file of files) {
     const data = bytes(file, "file"), mime = typeof file.mime === "string" && MIME.test(file.mime) && file.mime.length <= 100 ? file.mime.toLowerCase() : "application/octet-stream";

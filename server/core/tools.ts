@@ -17,6 +17,7 @@ import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
 import { explicitShellDirectory, assertShellCommand, isReadOnlyShellProbe } from "./shell-policy";
 import sharp from "sharp";
+import { sanitizeImageBuffer } from "./image-sanitize";
 import { archiveSlice, formatMultiReadText, formatReadText, readPath, textMultiSlice, textSlice } from "./file-read";
 import { formatXlsxMarkdown, isXlsxExtension, isZipBuffer, parseXlsxBuffer, type MaterializedXlsxImage } from "./xlsx";
 import { formatMutateText, mutateFile } from "./file-edit";
@@ -1241,13 +1242,21 @@ export class Tools {
       const images: Outcome["images"] = [];
       for (const part of result.content || [])
         if (part.type === "image") {
-          const blobId = await this.engine.store.blob(
-                      part.mimeType,
-                      Buffer.from(part.data, "base64"),
-                    );
-          await this.engine.store.grantBlob(blobId, this.session.id);
-          images.push({ mime: part.mimeType, blobId });
-          part.data = "[image attached]";
+          try {
+            const raw = Buffer.from(part.data, "base64");
+            const sanitized = await sanitizeImageBuffer(raw);
+            const blobId = await this.engine.store.blob(
+              sanitized.mime,
+              sanitized.data,
+            );
+            await this.engine.store.grantBlob(blobId, this.session.id);
+            images.push({ mime: sanitized.mime, blobId });
+            part.data = sanitized.repaired
+              ? "[image attached; source was truncated and re-encoded]"
+              : "[image attached]";
+          } catch {
+            part.data = "[image omitted: invalid or unsupported image data]";
+          }
         }
       return { value: result, images, error: result.isError };
     }
@@ -1867,13 +1876,35 @@ export class Tools {
     const OVERVIEW_MAX_EDGE = 2048;
 
     const crop = parseImageCrop(cropArg);
-    const source = Buffer.isBuffer(input) ? input : input.filePath;
-    const fileBytes = Buffer.isBuffer(input) ? input.length : input.fileSize;
+    let source: Buffer | string = Buffer.isBuffer(input) ? input : input.filePath;
+    let fileBytes = Buffer.isBuffer(input) ? input.length : input.fileSize;
     let metadata: { format?: string; width?: number; height?: number } = {};
+    let bmpTranscoded = false;
     try {
       metadata = await sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true }).metadata();
     } catch (error) {
-      if (crop || !existing) throw error;
+      // Uncompressed BMPs are not natively decoded by sharp; transcode them to PNG before continuing.
+      const maybeBmp = Buffer.isBuffer(input)
+        ? input
+        : fileBytes <= INLINE_IMAGE_BYTES
+          ? await filesystem.readFile(input.filePath)
+          : undefined;
+      if (maybeBmp && maybeBmp.length >= 2 && maybeBmp[0] === 0x42 && maybeBmp[1] === 0x4d) {
+        const transcoded = await sanitizeImageBuffer(maybeBmp, {
+          maxPixels: MAX_IMAGE_PIXELS,
+          maxBytes: INLINE_IMAGE_BYTES,
+        });
+        source = transcoded.data;
+        fileBytes = transcoded.data.length;
+        metadata = {
+          format: transcoded.mime === "image/jpeg" ? "jpeg" : "png",
+          width: transcoded.width,
+          height: transcoded.height,
+        };
+        bmpTranscoded = true;
+      } else if (crop || !existing) {
+        throw error;
+      }
     }
     const imgW = Number(metadata.width) || 0;
     const imgH = Number(metadata.height) || 0;
@@ -1884,25 +1915,38 @@ export class Tools {
       const top = crop.y;
       const width = Math.min(crop.width, imgW - left);
       const height = Math.min(crop.height, imgH - top);
-      let pipeline = sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true }).extract({ left, top, width, height });
-      let outMime = "image/png";
-      if (metadata.format === "jpeg") {
-        pipeline = pipeline.jpeg({ quality: 92 });
-        outMime = "image/jpeg";
-      } else if (metadata.format === "webp") {
-        pipeline = pipeline.webp({ quality: 92 });
-        outMime = "image/webp";
-      } else {
-        pipeline = pipeline.png();
-      }
-      let cropped = await pipeline.toBuffer();
-      if (cropped.length > INLINE_IMAGE_BYTES) {
-        cropped = await sharp(cropped, { limitInputPixels: MAX_IMAGE_PIXELS }).jpeg({ quality: 88 }).toBuffer();
-        outMime = "image/jpeg";
+      const runCrop = async (failOn: "truncated" | "none") => {
+        let pipeline = sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true, failOn }).extract({ left, top, width, height });
+        let outMime = "image/png";
+        if (metadata.format === "jpeg") {
+          pipeline = pipeline.jpeg({ quality: 92 });
+          outMime = "image/jpeg";
+        } else if (metadata.format === "webp") {
+          pipeline = pipeline.webp({ quality: 92 });
+          outMime = "image/webp";
+        } else {
+          pipeline = pipeline.png();
+        }
+        let cropped = await pipeline.toBuffer();
+        if (cropped.length > INLINE_IMAGE_BYTES) {
+          cropped = await sharp(cropped, { limitInputPixels: MAX_IMAGE_PIXELS }).jpeg({ quality: 88 }).toBuffer();
+          outMime = "image/jpeg";
+        }
+        return { cropped, outMime };
+      };
+      let cropped: Buffer, outMime: string, repaired = false;
+      try {
+        ({ cropped, outMime } = await runCrop("truncated"));
+      } catch {
+        ({ cropped, outMime } = await runCrop("none"));
+        repaired = true;
       }
       const blobId = await this.engine.store.blob(outMime, cropped);
       await this.engine.store.grantBlob(blobId, this.session.id);
       const url = `/api/blobs/${blobId}`;
+      const repairNote = repaired
+        ? `\n[Warning: source image was truncated or partially corrupted and was leniently decoded before cropping; part of the image may be missing]`
+        : "";
       return {
         value: {
           path,
@@ -1910,22 +1954,34 @@ export class Tools {
           width: imgW,
           height: imgH,
           crop: { x: left, y: top, width, height },
+          ...(repaired ? { repaired: true } : {}),
         },
-        text: `Read image file [${outMime}] (${imgW}x${imgH}, crop=${left},${top},${width}x${height})\npath: ${path}\nurl: ${url}`,
+        text: `Read image file [${outMime}] (${imgW}x${imgH}, crop=${left},${top},${width}x${height})\npath: ${path}\nurl: ${url}${repairNote}`,
         images: [{ mime: outMime, blobId }],
       };
     }
 
     const oversized = fileBytes > INLINE_IMAGE_BYTES || (imgW > 0 && imgH > 0 && imgW * imgH > DIRECT_IMAGE_PIXELS);
     if (oversized) {
-      const overview = await sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true })
-        .resize({ width: OVERVIEW_MAX_EDGE, height: OVERVIEW_MAX_EDGE, fit: "inside", withoutEnlargement: true })
-        .jpeg({ quality: 85 })
-        .toBuffer({ resolveWithObject: true });
+      const runOverview = (failOn: "truncated" | "none") =>
+        sharp(source, { limitInputPixels: MAX_IMAGE_PIXELS, sequentialRead: true, failOn })
+          .resize({ width: OVERVIEW_MAX_EDGE, height: OVERVIEW_MAX_EDGE, fit: "inside", withoutEnlargement: true })
+          .jpeg({ quality: 85 })
+          .toBuffer({ resolveWithObject: true });
+      let overview: Awaited<ReturnType<typeof runOverview>>, repaired = false;
+      try {
+        overview = await runOverview("truncated");
+      } catch {
+        overview = await runOverview("none");
+        repaired = true;
+      }
       const blobId = await this.engine.store.blob("image/jpeg", overview.data);
       await this.engine.store.grantBlob(blobId, this.session.id);
       const url = `/api/blobs/${blobId}`;
       const sizeMiB = (fileBytes / (1 << 20)).toFixed(1);
+      const repairNote = repaired
+        ? `\n[Warning: source image was truncated or partially corrupted and was leniently decoded for the overview; part of the image may be missing]`
+        : "";
       return {
         value: {
           path,
@@ -1936,40 +1992,83 @@ export class Tools {
           overview: true,
           overviewWidth: overview.info.width,
           overviewHeight: overview.info.height,
+          ...(repaired ? { repaired: true } : {}),
         },
-        text: `Read oversized image overview [image/jpeg] (original ${imgW}x${imgH}, ${sizeMiB}MiB; overview ${overview.info.width}x${overview.info.height})\npath: ${path}\nurl: ${url}\nUse read(path=..., crop={x, y, width, height}) with original pixel coordinates (0..${imgW}, 0..${imgH}) to inspect full-resolution details.`,
+        text: `Read oversized image overview [image/jpeg] (original ${imgW}x${imgH}, ${sizeMiB}MiB; overview ${overview.info.width}x${overview.info.height})\npath: ${path}\nurl: ${url}\nUse read(path=..., crop={x, y, width, height}) with original pixel coordinates (0..${imgW}, 0..${imgH}) to inspect full-resolution details.${repairNote}`,
         images: [{ mime: "image/jpeg", blobId }],
       };
     }
 
     const dim = imgW && imgH ? ` (${imgW}x${imgH})` : "";
-    if (existing?.filePath && existing.mime && existing.url) {
-      return {
-        value: { path, url: existing.url, ...(imgW && imgH ? { width: imgW, height: imgH } : {}) },
-        text: `Read image file [${existing.mime}]${dim}\npath: ${path}\nurl: ${existing.url}`,
-        images: [{ mime: existing.mime, path: existing.filePath, url: existing.url }],
-      };
+    // Existing archived blob/file whose header could not be parsed (e.g. non-image test fixtures): preserve prior reference.
+    if (existing && !metadata.format) {
+      if (existing.filePath && existing.mime && existing.url) {
+        return {
+          value: { path, url: existing.url },
+          text: `Read image file [${existing.mime}]${dim}\npath: ${path}\nurl: ${existing.url}`,
+          images: [{ mime: existing.mime, path: existing.filePath, url: existing.url }],
+        };
+      }
+      if (existing.blobId && existing.mime && existing.url) {
+        return {
+          value: { path, url: existing.url },
+          text: `Read image file [${existing.mime}]${dim}\npath: ${path}\nurl: ${existing.url}`,
+          images: [{ mime: existing.mime, blobId: existing.blobId }],
+        };
+      }
     }
-    if (existing?.blobId && existing.mime && existing.url) {
-      return {
-        value: { path, url: existing.url, ...(imgW && imgH ? { width: imgW, height: imgH } : {}) },
-        text: `Read image file [${existing.mime}]${dim}\npath: ${path}\nurl: ${existing.url}`,
-        images: [{ mime: existing.mime, blobId: existing.blobId }],
-      };
+
+    const rawData = Buffer.isBuffer(source) ? source : await filesystem.readFile(source);
+    const sanitized = bmpTranscoded
+      ? {
+          data: rawData,
+          mime: metadata.format === "jpeg" ? "image/jpeg" : "image/png",
+          width: imgW || undefined,
+          height: imgH || undefined,
+          repaired: false,
+          transcoded: true,
+        }
+      : await sanitizeImageBuffer(rawData, {
+          maxPixels: MAX_IMAGE_PIXELS,
+          maxBytes: INLINE_IMAGE_BYTES,
+        });
+    const outW = sanitized.width || imgW;
+    const outH = sanitized.height || imgH;
+    const outDim = outW && outH ? ` (${outW}x${outH})` : "";
+
+    if (!sanitized.repaired && !sanitized.transcoded) {
+      if (existing?.filePath && existing.mime === sanitized.mime && existing.url) {
+        return {
+          value: { path, url: existing.url, ...(outW && outH ? { width: outW, height: outH } : {}) },
+          text: `Read image file [${existing.mime}]${outDim}\npath: ${path}\nurl: ${existing.url}`,
+          images: [{ mime: existing.mime, path: existing.filePath, url: existing.url }],
+        };
+      }
+      if (existing?.blobId && existing.mime === sanitized.mime && existing.url) {
+        return {
+          value: { path, url: existing.url, ...(outW && outH ? { width: outW, height: outH } : {}) },
+          text: `Read image file [${existing.mime}]${outDim}\npath: ${path}\nurl: ${existing.url}`,
+          images: [{ mime: existing.mime, blobId: existing.blobId }],
+        };
+      }
     }
-    const data = Buffer.isBuffer(input) ? input : await filesystem.readFile(input.filePath);
-    const mime = "image/" + (metadata.format === "jpeg" ? "jpeg" : metadata.format);
-    const blobId = await this.engine.store.blob(mime, data);
+
+    const blobId = await this.engine.store.blob(sanitized.mime, sanitized.data);
     await this.engine.store.grantBlob(blobId, this.session.id);
     const url = `/api/blobs/${blobId}`;
+    const repairNote = sanitized.repaired
+      ? `\n[Warning: source image was truncated or partially corrupted and was re-encoded as a valid ${sanitized.mime}; part of the image may be missing — re-download if full content is needed]`
+      : "";
     return {
       value: {
         path,
         url,
-        ...(imgW && imgH ? { width: imgW, height: imgH } : {}),
+        ...(outW && outH ? { width: outW, height: outH } : {}),
+        ...(sanitized.repaired ? { repaired: true } : {}),
+        ...(sanitized.transcoded ? { transcoded: true } : {}),
       },
-      text: `Read image file [${mime}]${dim}\npath: ${path}\nurl: ${url}`,
-      images: [{ mime, blobId }],
+      text: `Read image file [${sanitized.mime}]${outDim}\npath: ${path}\nurl: ${url}${repairNote}`,
+      images: [{ mime: sanitized.mime, blobId }],
     };
   }
   async close(workspaceIdle?: Promise<void>) {

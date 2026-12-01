@@ -32,6 +32,7 @@ import type { Config, Model } from "./config";
 import type { Chrome } from "./chrome";
 import { Catalog } from "./catalog";
 import { Providers, ProviderError, type Emit } from "./provider";
+import { isInvalidImageError, sanitizeImageBuffer } from "./image-sanitize";
 import { Tools, type Outcome } from "./tools";
 import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
@@ -202,6 +203,114 @@ export class Engine {
   executionSwitches = new Set<string>();
   desktopObservations = new DesktopObservations();
   mcpSessions = new Map<string, { key: string; client: MCP }>();
+  // Session-scoped overrides for historical images repaired or omitted after HTTP 400 invalid-image errors.
+  private sanitizedImages = new Map<string, { mime: string; data: string } | null>();
+  private imageOverrideKey(sessionId: string, im: { blobId?: string; path?: string; data?: string }) {
+    if (im.blobId) return `${sessionId}:blob:${im.blobId}`;
+    if (im.path) return `${sessionId}:path:${im.path}`;
+    if (typeof im.data === "string" && im.data.length)
+      return `${sessionId}:inline:${createHash("sha256").update(im.data).digest("hex").slice(0, 24)}`;
+    return undefined;
+  }
+  private rememberImageOverride(cacheKey: string | undefined, value: { mime: string; data: string } | null) {
+    if (!cacheKey) return;
+    this.sanitizedImages.delete(cacheKey);
+    this.sanitizedImages.set(cacheKey, value);
+    if (this.sanitizedImages.size > 256)
+      this.sanitizedImages.delete(this.sanitizedImages.keys().next().value!);
+  }
+  private applyImageOverrides(sessionId: string, m: Message): Message {
+    if (!m.images?.length || !this.sanitizedImages.size) return m;
+    let changed = false;
+    let omitted = false;
+    const kept: NonNullable<Message["images"]> = [];
+    for (const im of m.images) {
+      const cacheKey = this.imageOverrideKey(sessionId, im);
+      if (!cacheKey || !this.sanitizedImages.has(cacheKey)) {
+        kept.push(im);
+        continue;
+      }
+      changed = true;
+      const override = this.sanitizedImages.get(cacheKey);
+      if (override) kept.push({ ...im, mime: override.mime, data: override.data });
+      else omitted = true;
+    }
+    if (!changed) return m;
+    const notice = omitted
+      ? "\n[部分历史图片因损坏或格式不受当前模型支持已从请求中略过；原始文件/引用保留]"
+      : "";
+    return {
+      ...m,
+      images: kept.length ? kept : undefined,
+      text: notice && !(m.text || "").includes(notice.trim()) ? (m.text || "") + notice : m.text,
+    };
+  }
+  private async recoverInvalidImages(sessionId: string, rows: Message[], dropAll: boolean): Promise<boolean> {
+    const entries: Array<{ im: NonNullable<Message["images"]>[number]; cacheKey: string }> = [];
+    const seen = new Set<string>();
+    for (const m of rows) {
+      if (!m.images?.length) continue;
+      for (const im of m.images) {
+        const cacheKey = this.imageOverrideKey(sessionId, im);
+        if (!cacheKey || seen.has(cacheKey)) continue;
+        seen.add(cacheKey);
+        entries.push({ im, cacheKey });
+      }
+    }
+    if (!entries.length) return false;
+    if (dropAll) {
+      for (const { cacheKey } of entries) this.rememberImageOverride(cacheKey, null);
+      return true;
+    }
+    let foundBroken = false;
+    const resolved: Array<{ im: NonNullable<Message["images"]>[number]; cacheKey: string; buf: Buffer }> = [];
+    for (const { im, cacheKey } of entries) {
+      const existing = this.sanitizedImages.get(cacheKey);
+      let rawB64 = existing?.data ?? im.data;
+      if (!rawB64) {
+        const loaded = await this.providers.resolveImage(im);
+        rawB64 = loaded.data;
+      }
+      if (!rawB64) {
+        this.rememberImageOverride(cacheKey, null);
+        foundBroken = true;
+        continue;
+      }
+      const buf = Buffer.from(rawB64, "base64");
+      resolved.push({ im, cacheKey, buf });
+      try {
+        const clean = await sanitizeImageBuffer(buf);
+        if (clean.repaired || clean.transcoded || clean.mime !== im.mime) {
+          this.rememberImageOverride(cacheKey, {
+            mime: clean.mime,
+            data: clean.data.toString("base64"),
+          });
+          foundBroken = true;
+        }
+      } catch {
+        this.rememberImageOverride(cacheKey, null);
+        foundBroken = true;
+      }
+    }
+    if (foundBroken) return true;
+    // All images passed local strict validation yet upstream still rejected one: force-normalize
+    // every image in the active view to standard 8-bit sRGB PNG/JPEG (or drop if re-encode fails).
+    let normalizedAny = false;
+    for (const { cacheKey, buf } of resolved) {
+      try {
+        const clean = await sanitizeImageBuffer(buf, { forceReencode: true });
+        this.rememberImageOverride(cacheKey, {
+          mime: clean.mime,
+          data: clean.data.toString("base64"),
+        });
+        normalizedAny = true;
+      } catch {
+        this.rememberImageOverride(cacheKey, null);
+        normalizedAny = true;
+      }
+    }
+    return normalizedAny;
+  }
   async mcpFor(session: Session, config: Config) {
     if (session.employeeId) config = await this.config(session);
     const key = JSON.stringify({ cwd: session.cwd, ownerId: session.ownerId, employeeId: session.employeeId,
@@ -1614,6 +1723,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           canonicalView = await tools!.context.promptView();
           return Promise.all(canonicalView.map(async (m) => {
             if (m.cliActivity) { const { cliActivity, ...rest } = m; m = rest; }
+            if (m.images?.length) m = this.applyImageOverrides(key, m);
             if (m.role === "tool" && secrets.has(m.callId!)) return { ...m, text: secrets.get(m.callId!) };
             if (m.role !== "user") return m;
             let text = m.group ? m.text || "" : (m.seq! >= tools!.context.completedBefore && expandBuiltin(m)) || m.text || "";
@@ -1648,7 +1758,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         let reply: Message | undefined, offered = new Set<string>();
         let outputRecovery: Model | undefined,
           outputRecovered = false,
-          emptyRecovered = false;
+          emptyRecovered = false,
+          imageRecoveryStage = 0;
         for (let attempt = 0; attempt <= 5; attempt++) {
           emit("message_start", {
             model: model.selection,
@@ -1706,6 +1817,24 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               continue;
             }
             if (
+              imageRecoveryStage < 2 &&
+              e.status === 400 &&
+              isInvalidImageError(e.message) &&
+              await this.recoverInvalidImages(key, canonicalView, imageRecoveryStage === 1)
+            ) {
+              const dropped = imageRecoveryStage === 1;
+              imageRecoveryStage++;
+              this.providers.reset(key);
+              view = await projectView();
+              emit("retry", {
+                contextRecovery: true,
+                reason: dropped
+                  ? "Upstream rejected image after re-encoding; retrying without historical image pixels"
+                  : "Corrupted or unsupported image detected in history; repaired/normalized and retrying",
+              });
+              continue;
+            }
+            if (
               !outputRecovered &&
               (e.kind === "length" ||
                 /output (?:length|token).*exhaust|max_output_tokens/i.test(
@@ -1754,6 +1883,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             outputRecovery = undefined;
             outputRecovered = false;
             emptyRecovered = false;
+            imageRecoveryStage = 0;
             overflowRecoveries = 0;
             effortGovernor.reset();
             model = await this.catalog.resolve(config, next);
