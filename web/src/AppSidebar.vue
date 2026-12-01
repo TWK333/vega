@@ -42,14 +42,14 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
     <div class="sidebar-brand">
       <button type="button" class="icon rail-only" data-nav-trigger aria-label="展开导航" title="展开导航" @click="emit('expand')"><Icon name="menu" /></button>
       <span class="brand-mark" aria-hidden="true">V</span>
-      <strong class="nav-label">Vega</strong>
+      <strong class="nav-label">Vega织女星计划</strong>
       <button type="button" class="icon close-navigation" aria-label="关闭导航" @click="emit('close')"><Icon name="close" /></button>
     </div>
 
     <div class="sidebar-scroll">
       <div class="sidebar-section-head">
         <span class="nav-label">热心市民</span>
-        <button v-if="canExecute" type="button" class="icon sm add-employee" :class="{ active: creating }" aria-label="创建热心市民" title="创建热心市民" @click="emit('create')"><Icon name="plus" :size="16" /></button>
+        <button v-if="canExecute" type="button" class="icon sm add-employee" :class="{ active: creating }" aria-label="召唤热心市民" title="召唤热心市民" @click="emit('create')"><Icon name="plus" :size="16" /></button>
       </div>
       <template v-for="group in groups" :key="group.key">
         <div v-if="groups.length > 1" class="sidebar-group nav-label">{{ group.label }}</div>
