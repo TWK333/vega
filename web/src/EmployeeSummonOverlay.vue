@@ -27,7 +27,7 @@ const replaySeq = ref(0);
 
 const profile = computed(() => resolveSummonProfile(props.employee));
 const roleClips = computed(() => getPixelSprite(profile.value.roleId).animations);
-const isCinematic = computed(() => phase.value === "descent" || phase.value === "gold" || phase.value === "impact");
+const isCinematic = computed(() => ["descent", "tease", "gold", "impact"].includes(phase.value));
 const showStage = computed(() => phase.value === "silhouette" || phase.value === "reveal");
 const reducedMotion = () => typeof window !== "undefined" && typeof window.matchMedia === "function"
   && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -36,7 +36,7 @@ let renderer = null;
 let audio = null;
 let rafId = 0;
 let startTime = 0;
-let audioCues = { descent: false, gold: false, impact: false, stars: false };
+let audioCues = { descent: false, tease: false, gold: false, impact: false, snap: false, stars: false };
 const starTimers = [];
 let closeTimer = 0;
 
@@ -66,13 +66,20 @@ function tick(now) {
 
   if (nextPhase !== phase.value) {
     phase.value = nextPhase;
-    if (nextPhase === "gold" && !audioCues.gold) {
+    if (nextPhase === "tease" && !audioCues.tease) {
+      audioCues.tease = true;
+      audio?.playTease();
+    } else if (nextPhase === "gold" && !audioCues.gold) {
       audioCues.gold = true;
       audio?.playTurnGold();
     } else if (nextPhase === "impact" && !audioCues.impact) {
       audioCues.impact = true;
       audio?.playImpact();
     } else if (nextPhase === "reveal") {
+      if (!audioCues.snap) {
+        audioCues.snap = true;
+        audio?.playRevealSnap();
+      }
       if (!audioCues.stars) {
         audioCues.stars = true;
         scheduleStarTicks();
@@ -91,7 +98,7 @@ function startCinematic() {
   audio?.stop();
   selectedClip.value = "";
   playingAction.value = "";
-  audioCues = { descent: false, gold: false, impact: false, stars: false };
+  audioCues = { descent: false, tease: false, gold: false, impact: false, snap: false, stars: false };
 
   const reduced = reducedMotion();
   renderer?.reset();
@@ -116,7 +123,7 @@ function skipToReveal() {
   audio?.stop();
   clearStarTimers();
   phase.value = "reveal";
-  audioCues = { descent: true, gold: true, impact: true, stars: true };
+  audioCues = { descent: true, tease: true, gold: true, impact: true, snap: true, stars: true };
   if (!reduced) {
     startTime = performance.now() - (SUMMON_TIMELINE.REVEAL_AT + 120);
     renderer?.triggerBurst();
@@ -141,6 +148,7 @@ function toggleMute() {
 
 function toggleClip(id) {
   selectedClip.value = selectedClip.value === id ? "" : id;
+  audio?.playClipTap();
 }
 
 function finish(eventName) {
@@ -217,6 +225,14 @@ onBeforeUnmount(() => {
   >
     <canvas ref="canvasRef" class="summon-canvas" aria-hidden="true"></canvas>
 
+    <!-- Subtle widescreen letterbox bars during the opening cutscene -->
+    <div :class="['letterbox top', { open: !isCinematic }]" aria-hidden="true"></div>
+    <div :class="['letterbox bottom', { open: !isCinematic }]" aria-hidden="true"></div>
+
+    <!-- Brief violet tease rim glow & golden ignition flash -->
+    <div v-if="phase === 'tease'" class="tease-rim" aria-hidden="true"></div>
+    <div v-if="phase === 'gold'" class="gold-ignition-flash" aria-hidden="true"></div>
+
     <!-- Full-screen blinding golden-white flash on impact -->
     <div v-if="phase === 'impact' || phase === 'silhouette'" class="summon-flash" aria-hidden="true"></div>
 
@@ -266,8 +282,9 @@ onBeforeUnmount(() => {
     </header>
 
     <!-- Cinematic captions during meteor flight -->
-    <div v-if="phase === 'descent' || phase === 'gold'" class="cinematic-caption" aria-live="polite">
-      <p v-if="phase === 'descent'" class="caption-main">星芒划破夜空，正在回应你的召唤…</p>
+    <div v-if="phase === 'descent' || phase === 'tease' || phase === 'gold'" class="cinematic-caption" aria-live="polite">
+      <p v-if="phase === 'descent'" class="caption-main">星芒划破云海，正在回应你的召唤…</p>
+      <p v-else-if="phase === 'tease'" class="caption-main violet">✦ 紫芒震荡 · 命星异变 ✦</p>
       <p v-else class="caption-main gold">✦ 星辉转金 · 五星热心市民降临 ✦</p>
       <span class="caption-hint">点击任意处或按 Esc 跳过</span>
     </div>
@@ -422,14 +439,48 @@ onBeforeUnmount(() => {
   display: block;
 }
 
-/* Blinding white-gold impact flash */
-.summon-flash {
+/* Cinematic letterbox bars during opening */
+.letterbox {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 5;
+  height: 28px;
+  background: linear-gradient(180deg, rgba(2, 5, 14, 0.92), rgba(2, 5, 14, 0.72));
+  pointer-events: none;
+  transition: transform .55s cubic-bezier(.16, 1, .3, 1), opacity .45s ease;
+}
+.letterbox.top { top: 0; }
+.letterbox.bottom { bottom: 0; background: linear-gradient(0deg, rgba(2, 5, 14, 0.92), rgba(2, 5, 14, 0.72)); }
+.letterbox.top.open { transform: translateY(-100%); opacity: 0; }
+.letterbox.bottom.open { transform: translateY(100%); opacity: 0; }
+
+/* Electric violet tease vignette & golden ignition screen bloom */
+.tease-rim {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  background: radial-gradient(circle at 68% 24%, rgba(212, 122, 255, 0.34) 0%, rgba(132, 58, 255, 0.14) 38%, rgba(40, 12, 92, 0.32) 100%);
+  animation: tease-pulse .24s ease-out both;
+}
+.gold-ignition-flash {
   position: absolute;
   inset: 0;
   z-index: 4;
   pointer-events: none;
-  background: radial-gradient(circle at 50% 48%, #ffffff 0%, #fff6cf 26%, rgba(255, 206, 86, 0.72) 56%, rgba(255, 168, 42, 0) 100%);
-  animation: impact-flash .66s cubic-bezier(.16, 1, .3, 1) forwards;
+  background: radial-gradient(circle at 70% 26%, rgba(255, 252, 224, 0.92) 0%, rgba(255, 210, 82, 0.48) 32%, rgba(255, 142, 26, 0) 72%);
+  animation: gold-ignition .56s cubic-bezier(.16, 1, .3, 1) forwards;
+}
+
+/* Blinding white-gold impact flash */
+.summon-flash {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+  background: radial-gradient(circle at 50% 48%, #ffffff 0%, #fff7d4 28%, rgba(255, 206, 86, 0.76) 58%, rgba(255, 168, 42, 0) 100%);
+  animation: impact-flash .68s cubic-bezier(.16, 1, .3, 1) forwards;
 }
 
 /* Top HUD */
@@ -524,11 +575,18 @@ onBeforeUnmount(() => {
   text-shadow: 0 2px 16px rgba(34, 118, 255, 0.65);
   animation: caption-rise .45s ease-out both;
 }
-.caption-main.gold {
-  font-size: 17px;
+.caption-main.violet {
+  font-size: 16px;
   font-weight: 600;
-  color: #ffe89e;
-  text-shadow: 0 0 18px rgba(255, 198, 64, 0.92), 0 0 36px rgba(255, 148, 28, 0.65);
+  color: #f0c8ff;
+  text-shadow: 0 0 18px rgba(198, 108, 255, 0.92), 0 0 32px rgba(132, 56, 255, 0.7);
+  animation: gold-caption-pop .22s ease-out both;
+}
+.caption-main.gold {
+  font-size: 18px;
+  font-weight: 700;
+  color: #fff0b4;
+  text-shadow: 0 0 20px rgba(255, 204, 68, 0.96), 0 0 42px rgba(255, 144, 24, 0.75);
   animation: gold-caption-pop .42s cubic-bezier(.16, 1, .3, 1) both;
 }
 .caption-hint {
@@ -857,6 +915,8 @@ onBeforeUnmount(() => {
   margin-top: 8px;
 }
 .wish-primary-btn {
+  position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -872,6 +932,15 @@ onBeforeUnmount(() => {
   letter-spacing: 0.04em;
   box-shadow: 0 8px 28px rgba(247, 178, 42, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.75);
   transition: transform .15s ease, box-shadow .16s ease, filter .15s ease;
+}
+.wish-primary-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 22%, rgba(255, 255, 255, 0.55) 48%, transparent 74%);
+  transform: translateX(-130%);
+  animation: btn-sheen 3.2s ease-in-out 0.8s infinite;
+  pointer-events: none;
 }
 .wish-primary-btn:hover:not(:disabled) {
   background: linear-gradient(135deg, #fff5cb 0%, #ffc954 52%, #f19e22 100%);
@@ -923,6 +992,20 @@ onBeforeUnmount(() => {
 @keyframes overlay-in {
   from { opacity: 0; }
   to { opacity: 1; }
+}
+@keyframes tease-pulse {
+  0% { opacity: 0; }
+  55% { opacity: 1; }
+  100% { opacity: 0.72; }
+}
+@keyframes gold-ignition {
+  0% { opacity: 0; transform: scale(0.8); }
+  18% { opacity: 1; transform: scale(1.02); }
+  100% { opacity: 0; transform: scale(1.16); }
+}
+@keyframes btn-sheen {
+  0%, 72%, 100% { transform: translateX(-130%); }
+  45% { transform: translateX(130%); }
 }
 @keyframes impact-flash {
   0% { opacity: 0; transform: scale(0.75); }

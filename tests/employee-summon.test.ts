@@ -35,7 +35,9 @@ test("every pixel citizen role defines unique summon epithet, constellation and 
 
 test("summonPhaseAt progresses through Genshin wish phases and short-circuits for reduced motion", () => {
   assert.equal(summonPhaseAt(0), "descent");
-  assert.equal(summonPhaseAt(SUMMON_TIMELINE.GOLD_START - 1), "descent");
+  assert.equal(summonPhaseAt(SUMMON_TIMELINE.TEASE_START - 1), "descent");
+  assert.equal(summonPhaseAt(SUMMON_TIMELINE.TEASE_START), "tease");
+  assert.equal(summonPhaseAt(SUMMON_TIMELINE.GOLD_START - 1), "tease");
   assert.equal(summonPhaseAt(SUMMON_TIMELINE.GOLD_START), "gold");
   assert.equal(summonPhaseAt(SUMMON_TIMELINE.IMPACT_AT - 1), "gold");
   assert.equal(summonPhaseAt(SUMMON_TIMELINE.IMPACT_AT), "impact");
@@ -82,9 +84,13 @@ test("createSummonAudio degrades safely without Web Audio and honors mute state"
   assert.equal(audio.isMuted(), true);
   assert.doesNotThrow(() => {
     audio.playDescent();
+    audio.playTease();
     audio.playTurnGold();
     audio.playImpact();
+    audio.playRevealSnap();
     audio.playStarTick(0);
+    audio.playStarTick(4);
+    audio.playClipTap();
     audio.stop();
     audio.dispose();
   });

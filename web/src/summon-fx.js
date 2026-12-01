@@ -5,18 +5,20 @@ import {
 } from "../../shared/employee-avatars";
 
 /**
- * Genshin-inspired summoning timeline (milliseconds).
- * Act 1 (0..1200): Blue starfall meteor gliding across cosmic clouds.
- * Act 2 (1200..2350): Iconic "turn gold!" burst & roaring 5-star meteor plunge.
- * Act 3 (2350..2680): Blinding golden-white 4-point starburst impact.
- * Act 4a (2680..3020): Dramatic dark silhouette slam with accent rim light.
- * Act 4b (3020+): Full luminous pixel-citizen reveal & 5-star cascade.
+ * Genshin-inspired 5-star wish timeline (milliseconds).
+ * Act 1  (0..1280):    3D cloud sea rush + blue-cyan meteor shower formation.
+ * Act 1b (1280..1520): Brief electric violet 4-star tease flicker building suspense.
+ * Act 2  (1520..2680): Iconic "TURNING GOLD!" ignition, golden cloud sea & meteor camera-dive.
+ * Act 3  (2680..3120): Blinding 4-point Primogem starburst & prismatic shockwave flash.
+ * Act 4a (3120..3560): Dramatic silhouette slam with diagonal light slashes & star crest.
+ * Act 4b (3560+):      Full luminous pixel-citizen reveal & 5-star cascade.
  */
 export const SUMMON_TIMELINE = Object.freeze({
-  GOLD_START: 1200,
-  IMPACT_AT: 2350,
-  SILHOUETTE_AT: 2680,
-  REVEAL_AT: 3020,
+  TEASE_START: 1280,
+  GOLD_START: 1520,
+  IMPACT_AT: 2680,
+  SILHOUETTE_AT: 3120,
+  REVEAL_AT: 3560,
   STAR_STEP_MS: 95,
 });
 
@@ -127,7 +129,8 @@ export const ROLE_SUMMON_META = Object.freeze({
 export function summonPhaseAt(elapsedMs, reducedMotion = false) {
   if (reducedMotion) return "reveal";
   const t = Math.max(0, Number(elapsedMs) || 0);
-  if (t < SUMMON_TIMELINE.GOLD_START) return "descent";
+  if (t < SUMMON_TIMELINE.TEASE_START) return "descent";
+  if (t < SUMMON_TIMELINE.GOLD_START) return "tease";
   if (t < SUMMON_TIMELINE.IMPACT_AT) return "gold";
   if (t < SUMMON_TIMELINE.SILHOUETTE_AT) return "impact";
   if (t < SUMMON_TIMELINE.REVEAL_AT) return "silhouette";
@@ -173,13 +176,40 @@ export function resolveSummonProfile(employee) {
 }
 
 /**
- * Lightweight Web Audio synthesizer for the wish animation (zero external assets).
- * Produces airy starfall wind, rising crystalline "turn gold" harmonic swell,
- * radiant golden celesta/harp impact chord, and 5-star bell ticks.
+ * Build a synthetic lush stereo hall impulse response for celestial reverb (zero external audio files).
+ */
+function buildCelestialImpulse(audioCtx, seconds = 2.1, decay = 2.8) {
+  const rate = audioCtx.sampleRate;
+  const length = Math.max(1, Math.floor(rate * seconds));
+  const buffer = audioCtx.createBuffer(2, length, rate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = buffer.getChannelData(ch);
+    let lp = 0;
+    for (let i = 0; i < length; i++) {
+      const progress = i / length;
+      const env = Math.pow(1 - progress, decay);
+      // Gentle pre-delay + smooth warm tail damping
+      const pre = i < rate * 0.018 ? (i / (rate * 0.018)) * 0.35 : 1;
+      const white = Math.random() * 2 - 1;
+      lp = lp * 0.62 + white * 0.38;
+      data[i] = lp * env * pre;
+    }
+  }
+  return buffer;
+}
+
+/**
+ * Multi-layered orchestral-celestial Web Audio synthesizer for the Genshin-inspired wish animation.
+ * Layers: stereo hall reverb bus, warm Lydian choir/string pads, FM crystal bells, stereo-panned
+ * harp glissandos, 3D cloud-wind whooshes, pre-impact riser, cinema sub-boom, and 5-star fanfare.
  */
 export function createSummonAudio() {
   let ctx = null;
   let master = null;
+  let dryBus = null;
+  let wetBus = null;
+  let compressor = null;
+  let noiseBuf = null;
   let muted = false;
   const activeNodes = new Set();
 
@@ -190,9 +220,43 @@ export function createSummonAudio() {
     try {
       if (!ctx) {
         ctx = new AudioCtx();
+        compressor = ctx.createDynamicsCompressor();
+        compressor.threshold.value = -14;
+        compressor.knee.value = 18;
+        compressor.ratio.value = 4;
+        compressor.attack.value = 0.006;
+        compressor.release.value = 0.22;
+
         master = ctx.createGain();
-        master.gain.value = 0.28;
+        master.gain.value = 0.42;
+
+        dryBus = ctx.createGain();
+        dryBus.gain.value = 0.78;
+        dryBus.connect(compressor);
+
+        wetBus = ctx.createGain();
+        wetBus.gain.value = 0.56;
+        try {
+          const convolver = ctx.createConvolver();
+          convolver.buffer = buildCelestialImpulse(ctx, 2.1, 2.6);
+          const wetFilter = ctx.createBiquadFilter();
+          wetFilter.type = "highpass";
+          wetFilter.frequency.value = 190;
+          wetBus.connect(convolver);
+          convolver.connect(wetFilter);
+          wetFilter.connect(compressor);
+        } catch {
+          wetBus.connect(compressor);
+        }
+
+        compressor.connect(master);
         master.connect(ctx.destination);
+
+        // Shared 2.5s white-noise buffer for wind/risers/cymbals
+        const len = Math.floor(ctx.sampleRate * 2.5);
+        noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
+        const ch = noiseBuf.getChannelData(0);
+        for (let i = 0; i < len; i++) ch[i] = Math.random() * 2 - 1;
       }
       if (ctx.state === "suspended") {
         void ctx.resume().catch(() => {});
@@ -215,51 +279,146 @@ export function createSummonAudio() {
     return node;
   }
 
-  function tone(audioCtx, { freq, endFreq, type = "sine", start = 0, duration = 0.6, gain = 0.16, attack = 0.015 }) {
-    const now = audioCtx.currentTime + start;
-    const osc = track(audioCtx.createOscillator());
-    const env = audioCtx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, now);
-    if (endFreq && endFreq !== freq) {
-      osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
+  function makePanner(audioCtx, pan = 0, wet = 0.5) {
+    const out = audioCtx.createGain();
+    let dest = out;
+    if (typeof audioCtx.createStereoPanner === "function") {
+      const panner = audioCtx.createStereoPanner();
+      panner.pan.value = Math.max(-1, Math.min(1, pan));
+      panner.connect(out);
+      dest = panner;
     }
-    env.gain.setValueAtTime(0.0001, now);
-    env.gain.linearRampToValueAtTime(gain, now + Math.min(attack, duration * 0.4));
-    env.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-    osc.connect(env);
-    env.connect(master);
-    osc.start(now);
-    osc.stop(now + duration + 0.03);
+    out.connect(dryBus);
+    if (wet > 0) {
+      const send = audioCtx.createGain();
+      send.gain.value = wet;
+      out.connect(send);
+      send.connect(wetBus);
+    }
+    return { input: dest, panNode: dest !== out ? dest : null };
   }
 
-  function noiseSweep(audioCtx, { start = 0, duration = 1.1, freqStart = 320, freqEnd = 1800, gain = 0.14, q = 1.6 }) {
-    const sampleRate = audioCtx.sampleRate;
-    const length = Math.max(1, Math.floor(sampleRate * duration));
-    const buffer = audioCtx.createBuffer(1, length, sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
+  /** Rich FM crystal celesta / glass harp pluck with sparkling harmonic shimmer. */
+  function bell(audioCtx, { freq, start = 0, duration = 0.9, gain = 0.12, pan = 0, modRatio = 3, modIndex = 1.6, wet = 0.8 }) {
+    const now = audioCtx.currentTime + start;
+    const carrier = track(audioCtx.createOscillator());
+    const mod = track(audioCtx.createOscillator());
+    const modGain = audioCtx.createGain();
+    const env = audioCtx.createGain();
 
+    carrier.type = "sine";
+    carrier.frequency.setValueAtTime(freq, now);
+
+    mod.type = "sine";
+    mod.frequency.setValueAtTime(freq * modRatio, now);
+    modGain.gain.setValueAtTime(freq * modIndex * 0.45, now);
+    modGain.gain.exponentialRampToValueAtTime(0.01, now + Math.min(0.28, duration * 0.55));
+
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(gain, now + 0.008);
+    env.gain.exponentialRampToValueAtTime(gain * 0.28, now + duration * 0.25);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    const { input } = makePanner(audioCtx, pan, wet);
+    mod.connect(modGain);
+    modGain.connect(carrier.frequency);
+    carrier.connect(env);
+    env.connect(input);
+
+    carrier.start(now);
+    mod.start(now);
+    carrier.stop(now + duration + 0.04);
+    mod.stop(now + duration + 0.04);
+  }
+
+  /** Warm lush detuned orchestral string/choir pad voice through a sweeping low-pass filter. */
+  function padVoice(audioCtx, { freq, endFreq, start = 0, duration = 1.4, gain = 0.06, pan = 0, cutoffStart = 700, cutoffEnd = 2400, attack = 0.25, wet = 0.85 }) {
+    const now = audioCtx.currentTime + start;
+    const oscA = track(audioCtx.createOscillator());
+    const oscB = track(audioCtx.createOscillator());
+    const filter = audioCtx.createBiquadFilter();
+    const env = audioCtx.createGain();
+
+    oscA.type = "sawtooth";
+    oscB.type = "triangle";
+    oscA.frequency.setValueAtTime(freq * 0.996, now);
+    oscB.frequency.setValueAtTime(freq * 1.004, now);
+    if (endFreq && endFreq !== freq) {
+      oscA.frequency.exponentialRampToValueAtTime(endFreq * 0.996, now + duration);
+      oscB.frequency.exponentialRampToValueAtTime(endFreq * 1.004, now + duration);
+    }
+
+    filter.type = "lowpass";
+    filter.Q.value = 1.4;
+    filter.frequency.setValueAtTime(cutoffStart, now);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(120, cutoffEnd), now + duration * 0.72);
+
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(gain, now + Math.min(attack, duration * 0.5));
+    env.gain.setValueAtTime(gain * 0.92, now + Math.max(attack, duration * 0.65));
+    env.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    const { input } = makePanner(audioCtx, pan, wet);
+    oscA.connect(filter);
+    oscB.connect(filter);
+    filter.connect(env);
+    env.connect(input);
+
+    oscA.start(now);
+    oscB.start(now);
+    oscA.stop(now + duration + 0.04);
+    oscB.stop(now + duration + 0.04);
+  }
+
+  /** Filtered stereo noise sweep for cloud-rush wind, golden comet roar, risers & cymbal wash. */
+  function noiseSweep(audioCtx, { start = 0, duration = 1.1, freqStart = 320, freqEnd = 2200, gain = 0.12, q = 1.5, filterType = "bandpass", panStart = -0.5, panEnd = 0.5, peakAt = 0.5, wet = 0.55 }) {
+    if (!noiseBuf) return;
+    const now = audioCtx.currentTime + start;
     const src = track(audioCtx.createBufferSource());
-    src.buffer = buffer;
+    src.buffer = noiseBuf;
+    src.loop = true;
 
     const filter = audioCtx.createBiquadFilter();
-    filter.type = "bandpass";
+    filter.type = filterType;
     filter.Q.value = q;
-    const now = audioCtx.currentTime + start;
-    filter.frequency.setValueAtTime(freqStart, now);
-    filter.frequency.exponentialRampToValueAtTime(freqEnd, now + duration);
+    filter.frequency.setValueAtTime(Math.max(40, freqStart), now);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(40, freqEnd), now + duration);
 
     const env = audioCtx.createGain();
     env.gain.setValueAtTime(0.0001, now);
-    env.gain.linearRampToValueAtTime(gain, now + duration * 0.45);
+    env.gain.linearRampToValueAtTime(gain, now + duration * peakAt);
     env.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    const { input, panNode } = makePanner(audioCtx, panStart, wet);
+    if (panNode) {
+      panNode.pan.setValueAtTime(panStart, now);
+      panNode.pan.linearRampToValueAtTime(panEnd, now + duration);
+    }
 
     src.connect(filter);
     filter.connect(env);
-    env.connect(master);
+    env.connect(input);
     src.start(now);
-    src.stop(now + duration + 0.03);
+    src.stop(now + duration + 0.04);
+  }
+
+  /** Punchy cinema sub-bass impact drop. */
+  function subDrop(audioCtx, { freqStart = 128, freqEnd = 36, start = 0, duration = 0.85, gain = 0.34 }) {
+    const now = audioCtx.currentTime + start;
+    const osc = track(audioCtx.createOscillator());
+    const env = audioCtx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(freqStart, now);
+    osc.frequency.exponentialRampToValueAtTime(freqEnd, now + duration * 0.72);
+
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(gain, now + 0.01);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    osc.connect(env);
+    env.connect(dryBus);
+    osc.start(now);
+    osc.stop(now + duration + 0.04);
   }
 
   return {
@@ -270,56 +429,180 @@ export function createSummonAudio() {
       muted = !!next;
       if (master && ctx) {
         try {
-          master.gain.setTargetAtTime(muted ? 0 : 0.28, ctx.currentTime, 0.02);
+          master.gain.setTargetAtTime(muted ? 0 : 0.42, ctx.currentTime, 0.02);
         } catch {
           // ignore
         }
       }
     },
+    /** Act 1: Starry cloud-rush wind + dreamy Lydian pad + ascending crystal harp motif. */
     playDescent() {
       const audioCtx = ensureContext();
       if (!audioCtx) return;
-      // Ethereal starfall wind & high crystalline twinkle
-      noiseSweep(audioCtx, { duration: 1.25, freqStart: 280, freqEnd: 1350, gain: 0.13, q: 1.9 });
-      tone(audioCtx, { freq: 523.25, endFreq: 659.25, type: "sine", duration: 1.1, gain: 0.08, attack: 0.2 });
-      tone(audioCtx, { freq: 1046.5, type: "triangle", start: 0.18, duration: 0.55, gain: 0.05 });
-      tone(audioCtx, { freq: 1318.5, type: "sine", start: 0.48, duration: 0.55, gain: 0.045 });
-    },
-    playTurnGold() {
-      const audioCtx = ensureContext();
-      if (!audioCtx) return;
-      // Iconic golden transformation swell!
-      noiseSweep(audioCtx, { duration: 1.15, freqStart: 700, freqEnd: 3400, gain: 0.18, q: 1.3 });
-      tone(audioCtx, { freq: 587.33, endFreq: 880, type: "triangle", duration: 0.9, gain: 0.12, attack: 0.06 });
-      tone(audioCtx, { freq: 880, endFreq: 1760, type: "sine", start: 0.04, duration: 1.0, gain: 0.11, attack: 0.05 });
-      tone(audioCtx, { freq: 1318.51, type: "sine", start: 0.1, duration: 0.85, gain: 0.09, attack: 0.03 });
-      tone(audioCtx, { freq: 1975.53, type: "sine", start: 0.25, duration: 0.75, gain: 0.06, attack: 0.02 });
-    },
-    playImpact() {
-      const audioCtx = ensureContext();
-      if (!audioCtx) return;
-      // Warm luminous bloom + radiant golden major-9th celesta chord
-      tone(audioCtx, { freq: 164.81, endFreq: 55, type: "sine", duration: 0.75, gain: 0.26, attack: 0.008 });
-      noiseSweep(audioCtx, { duration: 0.55, freqStart: 2200, freqEnd: 520, gain: 0.14, q: 0.8 });
-      const chord = [523.25, 659.25, 783.99, 987.77, 1174.66, 1567.98];
-      chord.forEach((freq, idx) => {
-        tone(audioCtx, {
+      // Wide stereo cloud-rush wind sweeping left -> right
+      noiseSweep(audioCtx, { duration: 1.35, freqStart: 240, freqEnd: 1500, gain: 0.14, q: 1.8, panStart: -0.75, panEnd: 0.45, peakAt: 0.6 });
+      // Ethereal G Lydian / D major celestial string-choir pad
+      [293.66, 440.0, 554.37, 659.25].forEach((freq, idx) => {
+        padVoice(audioCtx, {
           freq,
-          type: idx % 2 === 0 ? "triangle" : "sine",
-          start: idx * 0.045,
-          duration: 1.35 - idx * 0.08,
-          gain: 0.085 - idx * 0.006,
-          attack: 0.012,
+          start: idx * 0.04,
+          duration: 1.5,
+          gain: 0.042,
+          pan: (idx - 1.5) * 0.35,
+          cutoffStart: 500,
+          cutoffEnd: 1900,
+          attack: 0.32,
+        });
+      });
+      // Sparkling ascending glass-harp meteor shower notes
+      const notes = [587.33, 739.99, 880.0, 1108.73, 1174.66, 1479.98, 1760.0];
+      notes.forEach((freq, i) => {
+        bell(audioCtx, {
+          freq,
+          start: 0.06 + i * 0.145,
+          duration: 0.72,
+          gain: 0.068,
+          pan: -0.65 + (i / (notes.length - 1)) * 1.3,
+          modRatio: 2,
+          modIndex: 1.2,
         });
       });
     },
+    /** Act 1b: Brief electric violet suspense flicker right before turning gold! */
+    playTease() {
+      const audioCtx = ensureContext();
+      if (!audioCtx) return;
+      noiseSweep(audioCtx, { duration: 0.28, freqStart: 950, freqEnd: 2900, gain: 0.14, q: 2.2, panStart: -0.2, panEnd: 0.2, peakAt: 0.85 });
+      bell(audioCtx, { freq: 1108.73, start: 0, duration: 0.42, gain: 0.095, pan: -0.25, modRatio: 3.5, modIndex: 2.4 });
+      bell(audioCtx, { freq: 1318.51, start: 0.08, duration: 0.42, gain: 0.105, pan: 0.25, modRatio: 3.5, modIndex: 2.4 });
+    },
+    /** Act 2: Iconic GOLDEN IGNITION + soaring 5-star harmonic swell + pre-impact dive riser! */
+    playTurnGold() {
+      const audioCtx = ensureContext();
+      if (!audioCtx) return;
+      // Crisp golden ignition punch & crystal flash
+      subDrop(audioCtx, { freqStart: 120, freqEnd: 48, duration: 0.42, gain: 0.25 });
+      bell(audioCtx, { freq: 1174.66, start: 0, duration: 0.95, gain: 0.14, pan: -0.35, modRatio: 3, modIndex: 2.8 });
+      bell(audioCtx, { freq: 1760.0, start: 0.02, duration: 1.05, gain: 0.13, pan: 0.35, modRatio: 2, modIndex: 2.1 });
+      bell(audioCtx, { freq: 2349.32, start: 0.06, duration: 0.9, gain: 0.09, pan: 0, modRatio: 4, modIndex: 1.8 });
+
+      // Heroic rising golden orchestral swell (D major 9 ascending!)
+      const swellNotes = [
+        [293.66, 587.33, -0.55],
+        [440.0, 739.99, -0.18],
+        [587.33, 880.0, 0.18],
+        [739.99, 1174.66, 0.55],
+      ];
+      swellNotes.forEach(([f0, f1, pan]) => {
+        padVoice(audioCtx, {
+          freq: f0,
+          endFreq: f1,
+          start: 0.02,
+          duration: 1.15,
+          gain: 0.056,
+          pan,
+          cutoffStart: 900,
+          cutoffEnd: 4600,
+          attack: 0.16,
+          wet: 0.9,
+        });
+      });
+
+      // Cascading golden sparkles swirling L <-> R during the dive
+      const cascade = [1174.66, 1318.51, 1479.98, 1760.0, 1975.53, 2349.32, 2637.02, 2959.96];
+      cascade.forEach((freq, i) => {
+        bell(audioCtx, {
+          freq,
+          start: 0.12 + i * 0.11,
+          duration: 0.55,
+          gain: 0.058 + i * 0.004,
+          pan: Math.sin(i * 1.15) * 0.72,
+          modRatio: 2,
+          modIndex: 1.5,
+        });
+      });
+
+      // Dramatic reverse-cymbal / comet roar riser peaking right at impact!
+      noiseSweep(audioCtx, {
+        start: 0.18,
+        duration: 0.98,
+        freqStart: 480,
+        freqEnd: 5200,
+        gain: 0.22,
+        q: 1.1,
+        panStart: 0.3,
+        panEnd: 0,
+        peakAt: 0.95,
+        wet: 0.7,
+      });
+    },
+    /** Act 3: Blinding impact boom + shimmering cymbal wash + sweeping 12-note golden harp glissando! */
+    playImpact() {
+      const audioCtx = ensureContext();
+      if (!audioCtx) return;
+      // Deep theatrical sub-boom + shimmering airy cymbal bloom
+      subDrop(audioCtx, { freqStart: 145, freqEnd: 34, duration: 0.95, gain: 0.36 });
+      noiseSweep(audioCtx, { duration: 0.85, freqStart: 3800, freqEnd: 900, gain: 0.16, q: 0.7, filterType: "highpass", panStart: -0.2, panEnd: 0.2, peakAt: 0.05, wet: 0.95 });
+
+      // Lush radiant 5-star celestial choir bloom (Dmaj9)
+      [293.66, 440.0, 554.37, 659.25, 739.99].forEach((freq, i) => {
+        padVoice(audioCtx, {
+          freq,
+          start: 0.03,
+          duration: 2.0,
+          gain: 0.044,
+          pan: (i - 2) * 0.34,
+          cutoffStart: 2800,
+          cutoffEnd: 1100,
+          attack: 0.08,
+          wet: 1.0,
+        });
+      });
+
+      // Sweeping 12-note golden harp glissando across the stereo field!
+      const gliss = [587.33, 659.25, 739.99, 880.0, 987.77, 1174.66, 1318.51, 1479.98, 1760.0, 1975.53, 2349.32, 2959.96];
+      gliss.forEach((freq, i) => {
+        bell(audioCtx, {
+          freq,
+          start: 0.02 + i * 0.034,
+          duration: 1.45 - i * 0.05,
+          gain: 0.075 - i * 0.0025,
+          pan: -0.78 + (i / (gliss.length - 1)) * 1.56,
+          modRatio: 2,
+          modIndex: 1.4,
+          wet: 0.95,
+        });
+      });
+    },
+    /** Act 4a->4b: Crisp crystalline flash as silhouette snaps into vibrant pixel citizen. */
+    playRevealSnap() {
+      const audioCtx = ensureContext();
+      if (!audioCtx) return;
+      noiseSweep(audioCtx, { duration: 0.32, freqStart: 2400, freqEnd: 800, gain: 0.09, q: 1.2, panStart: 0, panEnd: 0, peakAt: 0.08, wet: 0.7 });
+      [880.0, 1174.66, 1479.98, 1760.0].forEach((freq, i) => {
+        bell(audioCtx, { freq, start: i * 0.018, duration: 0.75, gain: 0.072, pan: (i - 1.5) * 0.32, modRatio: 3, modIndex: 1.9 });
+      });
+    },
+    /** Act 4b: Five-star cascade musical chime motif panning L -> R with golden finale on star 5. */
     playStarTick(index = 0) {
       const audioCtx = ensureContext();
       if (!audioCtx) return;
-      const scale = [1046.5, 1174.66, 1318.51, 1567.98, 2093.0];
-      const freq = scale[Math.min(scale.length - 1, Math.max(0, index))];
-      tone(audioCtx, { freq, type: "sine", duration: 0.34, gain: 0.065, attack: 0.008 });
-      tone(audioCtx, { freq: freq * 2, type: "sine", duration: 0.22, gain: 0.025, attack: 0.006 });
+      const scale = [1174.66, 1318.51, 1479.98, 1760.0, 2349.32];
+      const clamped = Math.min(scale.length - 1, Math.max(0, index));
+      const freq = scale[clamped];
+      const pan = -0.5 + (clamped / 4) * 1.0;
+      bell(audioCtx, { freq, duration: clamped === 4 ? 1.15 : 0.48, gain: clamped === 4 ? 0.11 : 0.078, pan, modRatio: 2, modIndex: 1.5 });
+      if (clamped === 4) {
+        // Triumphant golden 5th-star octave & fifth sparkle chord
+        bell(audioCtx, { freq: 1174.66, start: 0.015, duration: 1.1, gain: 0.075, pan: -0.25, modRatio: 3, modIndex: 1.2 });
+        bell(audioCtx, { freq: 1760.0, start: 0.03, duration: 1.05, gain: 0.068, pan: 0.25, modRatio: 2, modIndex: 1.3 });
+      }
+    },
+    /** Crisp subtle chime when previewing a signature action clip. */
+    playClipTap() {
+      const audioCtx = ensureContext();
+      if (!audioCtx) return;
+      bell(audioCtx, { freq: 1479.98, duration: 0.28, gain: 0.055, pan: 0, modRatio: 2, modIndex: 1.1, wet: 0.55 });
     },
     stop() {
       for (const node of activeNodes) {
@@ -341,6 +624,10 @@ export function createSummonAudio() {
         }
         ctx = null;
         master = null;
+        dryBus = null;
+        wetBus = null;
+        compressor = null;
+        noiseBuf = null;
       }
     },
   };
