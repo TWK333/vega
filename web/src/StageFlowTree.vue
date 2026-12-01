@@ -1,8 +1,15 @@
 <script setup vapor>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { formatBeijing } from "../../shared/time";
-import { HORIZONTAL_THRESHOLD, hitTestStageNode, layoutStageFlow } from "./stage-flow.js";
+import {
+  HORIZONTAL_THRESHOLD,
+  buildStageList,
+  filterStages,
+  formatStageTime,
+  hitTestStageNode,
+  layoutStageFlow,
+} from "./stage-flow.js";
 
 const props = defineProps({
   stages: { type: Array, default: () => [] },
@@ -14,14 +21,30 @@ const emit = defineEmits(["open", "close"]);
 const asideEl = ref(null);
 const canvasEl = ref(null);
 const viewportEl = ref(null);
+const listWrapEl = ref(null);
+
 const panelWidth = ref(0); // 0 = adaptive default width from CSS / available container space
 const viewWidth = ref(304);
 const viewHeight = ref(480);
+
+// View & navigation state (100% static rendering, zero animations)
+const viewMode = ref("flow"); // 'flow' | 'list'
 const directionMode = ref("auto"); // 'auto' | 'horizontal' | 'vertical'
+const compactOverride = ref(null); // null = auto compact when many stages, boolean = user override
+const newestFirst = ref(true); // list view defaults to newest-first so latest/running stages appear at top
+const collapseHistory = ref(true); // auto-fold older historical waves into clickable buckets
+const expandedChunks = ref(new Set());
+
+// Real filtering & search state
+const searchQuery = ref("");
+const filterKind = ref(""); // '' | 'browser_agent' | 'code_agent' | 'agent'
+const onlyParallel = ref(false);
+const onlyRunning = ref(false);
+
+// Canvas viewport state
 const zoom = ref(1);
 const scrollY = ref(0);
 const scrollX = ref(0);
-const filterKind = ref("");
 const hovered = ref(null);
 const tooltipPos = ref({ x: 0, y: 0 });
 const dragging = ref(false);
@@ -32,33 +55,104 @@ const ROLE_META = {
   browser_agent: { label: "浏览器", accent: "#0284c7", soft: "#e0f2fe", border: "#bae6fd" },
   code_agent: { label: "编码", accent: "#059669", soft: "#ecfdf5", border: "#a7f3d0" },
   agent: { label: "分身", accent: "#7c3aed", soft: "#f5f3ff", border: "#ddd6fe" },
+  collapsed: { label: "已折叠", accent: "#64748b", soft: "#f1f5f9", border: "#cbd5e1" },
 };
 const roleOf = (kind) => ROLE_META[kind] || ROLE_META.agent;
 
+const PHASE_STATUS_META = {
+  done: { label: "已完成", tone: "ok" },
+  completed: { label: "已完成", tone: "ok" },
+  blocked: { label: "受阻", tone: "warn" },
+  failed: { label: "失败", tone: "err" },
+  error: { label: "失败", tone: "err" },
+  queued: { label: "排队中", tone: "muted" },
+  interrupted: { label: "已中断", tone: "warn" },
+};
+const phaseStatusLabel = (status) => PHASE_STATUS_META[status]?.label || "";
+
+const rootStage = computed(() => props.stages.find((s) => s.kind === "main") || props.stages[0] || null);
+const rootId = computed(() => rootStage.value?.id || "");
+const currentStageId = computed(() => props.stages.find((s) => s.current)?.id || rootId.value);
+const totalChildCount = computed(() => Math.max(0, props.stages.length - (rootStage.value ? 1 : 0)));
+
 const counts = computed(() => {
   const c = { browser_agent: 0, code_agent: 0, agent: 0, running: 0, parallelWaves: 0 };
-  for (const s of props.stages) {
+  const list = props.stages || [];
+  const root = rootStage.value;
+  const byId = new Map(list.map((s) => [s.id, s]));
+  const seqCounts = new Map();
+  for (const s of list) {
     if (s.kind === "browser_agent") c.browser_agent++;
     else if (s.kind === "code_agent") c.code_agent++;
     else if (s.kind !== "main") c.agent++;
     if (s.status === "running" || s.status === "working" || s.running) c.running++;
+    if (root && s.id !== root.id && !(s.parentId && s.parentId !== root.id && byId.has(s.parentId))) {
+      if (Number.isFinite(s.phaseSeq)) {
+        seqCounts.set(s.phaseSeq, (seqCounts.get(s.phaseSeq) || 0) + 1);
+      }
+    }
   }
-  c.parallelWaves = layout.value.parallelGroups?.length || 0;
+  for (const n of seqCounts.values()) {
+    if (n > 1) c.parallelWaves++;
+  }
   return c;
 });
 
+const hasActiveFilter = computed(
+  () => Boolean(searchQuery.value.trim() || filterKind.value || onlyParallel.value || onlyRunning.value),
+);
+
+const filteredStages = computed(() =>
+  filterStages(props.stages, {
+    kind: filterKind.value,
+    query: searchQuery.value,
+    onlyParallel: onlyParallel.value,
+    onlyRunning: onlyRunning.value,
+  }),
+);
+
+const matchedChildCount = computed(() => {
+  const root = rootStage.value;
+  if (!root) return filteredStages.value.length;
+  return filteredStages.value.filter((s) => s.id !== root.id).length;
+});
+
+const effectiveCompact = computed(() =>
+  compactOverride.value !== null ? compactOverride.value : filteredStages.value.length >= 16,
+);
+
+const effectiveCollapse = computed(() => collapseHistory.value && !hasActiveFilter.value);
+
 const layout = computed(() =>
-  layoutStageFlow(props.stages, {
+  layoutStageFlow(filteredStages.value, {
     width: Math.max(264, viewWidth.value),
     height: Math.max(180, viewHeight.value),
     direction: directionMode.value,
+    collapseHistory: effectiveCollapse.value,
+    expandedChunks: expandedChunks.value,
+    compact: effectiveCompact.value,
   }),
+);
+
+const stageList = computed(() =>
+  buildStageList(filteredStages.value, {
+    newestFirst: newestFirst.value,
+    collapseHistory: effectiveCollapse.value,
+    expandedChunks: expandedChunks.value,
+  }),
+);
+
+const foldableWaveCount = computed(() =>
+  viewMode.value === "list" ? stageList.value.foldableWaveCount : layout.value.foldableWaveCount,
+);
+const collapsedStageCount = computed(() =>
+  viewMode.value === "list" ? stageList.value.collapsedStageCount : layout.value.collapsedStageCount,
 );
 
 const effectiveDirection = computed(() => layout.value.direction);
 const directionLabel = computed(() =>
   directionMode.value === "auto"
-    ? (effectiveDirection.value === "horizontal" ? "自动·横" : "自动·竖")
+    ? (effectiveDirection.value === "horizontal" ? "横排" : "竖排")
     : directionMode.value === "horizontal" ? "横排 →" : "竖排 ↓",
 );
 
@@ -67,18 +161,111 @@ const asideStyle = computed(() => {
   return { width: panelWidth.value + "px" };
 });
 
+function formatChunkMeta(chunk) {
+  const parts = [];
+  if (chunk.seqStart !== null && chunk.seqEnd !== null) {
+    parts.push(chunk.seqStart === chunk.seqEnd ? `#${chunk.seqStart}` : `#${chunk.seqStart}–#${chunk.seqEnd}`);
+  }
+  const kinds = chunk.kinds || {};
+  if (kinds.browser_agent) parts.push(`浏览器 ${kinds.browser_agent}`);
+  if (kinds.code_agent) parts.push(`编码 ${kinds.code_agent}`);
+  if (kinds.agent) parts.push(`分身 ${kinds.agent}`);
+  if (chunk.parallelWaves) parts.push(`含 ${chunk.parallelWaves} 组并发`);
+  const t1 = formatStageTime(chunk.timeStart);
+  const t2 = formatStageTime(chunk.timeEnd);
+  if (t1 && t2) parts.push(t1 === t2 ? t1 : `${t1}–${t2}`);
+  return parts.join(" · ");
+}
+
+function expandChunk(chunkKey) {
+  if (!chunkKey) return;
+  const next = new Set(expandedChunks.value);
+  next.add(chunkKey);
+  expandedChunks.value = next;
+  hovered.value = null;
+}
+
+function toggleHistoryFold() {
+  if (collapsedStageCount.value > 0) {
+    collapseHistory.value = false;
+  } else {
+    expandedChunks.value = new Set();
+    collapseHistory.value = true;
+  }
+  hovered.value = null;
+  nextTick(() => {
+    clampScroll();
+    scheduleDraw();
+  });
+}
+
+function clearFilters() {
+  searchQuery.value = "";
+  filterKind.value = "";
+  onlyParallel.value = false;
+  onlyRunning.value = false;
+  hovered.value = null;
+}
+
+function toggleFilter(kind) {
+  filterKind.value = filterKind.value === kind ? "" : kind;
+}
+
+function toggleCompact() {
+  compactOverride.value = !effectiveCompact.value;
+}
+
+function setViewMode(mode) {
+  if (viewMode.value === mode) return;
+  viewMode.value = mode;
+  hovered.value = null;
+  if (mode === "flow") {
+    nextTick(() => {
+      syncViewportSize();
+      centerOnCurrent();
+      scheduleDraw();
+    });
+  } else {
+    nextTick(() => scrollListToCurrent());
+  }
+}
+
 function cycleDirection() {
   const order = ["auto", "horizontal", "vertical"];
   const next = order[(order.indexOf(directionMode.value) + 1) % order.length];
   directionMode.value = next;
-  // When user explicitly picks horizontal while sidebar is narrow, widen gently if room allows.
   if (next === "horizontal" && !props.overlay && viewWidth.value < HORIZONTAL_THRESHOLD) {
     const parentW = asideEl.value?.parentElement?.getBoundingClientRect()?.width || 0;
     if (parentW >= 1040) {
       panelWidth.value = Math.min(Math.round(parentW * 0.48), Math.max(HORIZONTAL_THRESHOLD + 40, 560));
     }
   }
-  centerOnCurrent(true);
+  nextTick(() => {
+    syncViewportSize();
+    centerOnCurrent();
+  });
+}
+
+function onSearchEnter() {
+  const q = searchQuery.value.trim();
+  if (!q) return;
+  const root = rootStage.value;
+  const candidates = filteredStages.value.filter((s) => !root || s.id !== root.id);
+  if (!candidates.length) return;
+  const seqMatch = /^#?(\d+)$/.exec(q);
+  const seqNum = seqMatch ? Number(seqMatch[1]) : null;
+  const target = (seqNum !== null ? candidates.find((s) => s.phaseSeq === seqNum) : null) || candidates[0];
+  if (!target) return;
+  if (target.current) {
+    centerOnCurrent();
+  } else {
+    emit("open", target.id);
+  }
+}
+
+function openStage(stage) {
+  if (!stage || stage.current) return;
+  emit("open", stage.id);
 }
 
 function clampScroll() {
@@ -89,23 +276,72 @@ function clampScroll() {
   scrollX.value = Math.max(0, Math.min(maxX, scrollX.value));
 }
 
-function centerOnCurrent(instant = false) {
-  const cur = layout.value.currentNode;
-  if (!cur) return;
+function centerOnNode(node) {
+  if (!node) return;
   const z = zoom.value;
   const maxX = Math.max(0, layout.value.width * z - viewWidth.value);
   const maxY = Math.max(0, layout.value.height * z - viewHeight.value);
-  const targetX = Math.max(0, Math.min(maxX, (cur.x + cur.w / 2) * z - viewWidth.value * 0.45));
-  const targetY = Math.max(0, Math.min(maxY, (cur.y + cur.h / 2) * z - viewHeight.value * 0.45));
-  if (instant || (Math.abs(targetX - scrollX.value) < 2 && Math.abs(targetY - scrollY.value) < 2)) {
-    scrollX.value = targetX;
-    scrollY.value = targetY;
-    clampScroll();
-    scheduleDraw();
+  scrollX.value = Math.max(0, Math.min(maxX, (node.x + node.w / 2) * z - viewWidth.value * 0.45));
+  scrollY.value = Math.max(0, Math.min(maxY, (node.y + node.h / 2) * z - viewHeight.value * 0.45));
+  clampScroll();
+  scheduleDraw();
+}
+
+function scrollListToCurrent() {
+  const el = listWrapEl.value;
+  if (!el) return;
+  const activeEl = el.querySelector("[data-current='true']");
+  if (activeEl && typeof activeEl.scrollIntoView === "function") {
+    activeEl.scrollIntoView({ block: "nearest", behavior: "auto" });
+  }
+}
+
+function centerOnCurrent() {
+  if (viewMode.value === "list") {
+    scrollListToCurrent();
     return;
   }
-  animScrollTarget = { x: targetX, y: targetY };
-  ensureLoop();
+  centerOnNode(layout.value.currentNode);
+}
+
+function jumpToLatest() {
+  if (viewMode.value === "list") {
+    const el = listWrapEl.value;
+    if (!el) return;
+    el.scrollTop = newestFirst.value ? 0 : el.scrollHeight;
+    return;
+  }
+  const nodes = layout.value.nodes || [];
+  let target = null;
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    if (nodes[i].running) {
+      target = nodes[i];
+      break;
+    }
+  }
+  if (!target) {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      if (nodes[i].kind !== "collapsed") {
+        target = nodes[i];
+        break;
+      }
+    }
+  }
+  centerOnNode(target || nodes[nodes.length - 1]);
+}
+
+function jumpToRoot() {
+  const root = rootStage.value;
+  if (!root) return;
+  if (!root.current) {
+    emit("open", root.id);
+    return;
+  }
+  if (viewMode.value === "list") {
+    if (listWrapEl.value) listWrapEl.value.scrollTop = 0;
+  } else {
+    centerOnNode(layout.value.nodes?.[0]);
+  }
 }
 
 function setZoom(next) {
@@ -123,12 +359,7 @@ function setZoom(next) {
 
 function resetView() {
   zoom.value = 1;
-  centerOnCurrent(true);
-}
-
-function toggleFilter(kind) {
-  filterKind.value = filterKind.value === kind ? "" : kind;
-  scheduleDraw();
+  centerOnCurrent();
 }
 
 // ---------- Resize handle (drag left edge to widen into horizontal LR flow) ----------
@@ -159,7 +390,7 @@ function onResizeUp(e) {
   e.currentTarget?.releasePointerCapture?.(e.pointerId);
 }
 
-// ---------- Canvas drawing helpers ----------
+// ---------- Static Canvas drawing helpers ----------
 function roundedRect(ctx, x, y, w, h, r) {
   const rr = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
@@ -171,16 +402,6 @@ function roundedRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function bezierPoint(p0, p1, p2, p3, t) {
-  const mt = 1 - t;
-  const mt2 = mt * mt;
-  const t2 = t * t;
-  return {
-    x: mt2 * mt * p0.x + 3 * mt2 * t * p1.x + 3 * mt * t2 * p2.x + t2 * t * p3.x,
-    y: mt2 * mt * p0.y + 3 * mt2 * t * p1.y + 3 * mt * t2 * p2.y + t2 * t * p3.y,
-  };
-}
-
 function drawRoleGlyph(ctx, kind, cx, cy, color) {
   ctx.save();
   ctx.strokeStyle = color;
@@ -190,39 +411,46 @@ function drawRoleGlyph(ctx, kind, cx, cy, color) {
   ctx.lineJoin = "round";
   if (kind === "main") {
     ctx.beginPath();
-    ctx.arc(cx, cy, 4.8, 0, Math.PI * 2);
+    ctx.arc(cx, cy, 4.6, 0, Math.PI * 2);
     ctx.stroke();
     ctx.beginPath();
-    ctx.arc(cx, cy, 2, 0, Math.PI * 2);
+    ctx.arc(cx, cy, 1.9, 0, Math.PI * 2);
     ctx.fill();
   } else if (kind === "browser_agent") {
     ctx.beginPath();
-    ctx.arc(cx, cy, 5.2, 0, Math.PI * 2);
+    ctx.arc(cx, cy, 5, 0, Math.PI * 2);
     ctx.stroke();
     ctx.beginPath();
-    ctx.moveTo(cx - 5, cy);
-    ctx.lineTo(cx + 5, cy);
+    ctx.moveTo(cx - 4.8, cy);
+    ctx.lineTo(cx + 4.8, cy);
     ctx.stroke();
     ctx.beginPath();
-    ctx.ellipse(cx, cy, 2.4, 5.2, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx, cy, 2.3, 5, 0, 0, Math.PI * 2);
     ctx.stroke();
   } else if (kind === "code_agent") {
     ctx.beginPath();
-    ctx.moveTo(cx - 2.3, cy - 3.6);
-    ctx.lineTo(cx - 5.3, cy);
-    ctx.lineTo(cx - 2.3, cy + 3.6);
-    ctx.moveTo(cx + 2.3, cy - 3.6);
-    ctx.lineTo(cx + 5.3, cy);
-    ctx.lineTo(cx + 2.3, cy + 3.6);
-    ctx.moveTo(cx + 0.9, cy - 4.2);
-    ctx.lineTo(cx - 0.9, cy + 4.2);
+    ctx.moveTo(cx - 2.2, cy - 3.4);
+    ctx.lineTo(cx - 5, cy);
+    ctx.lineTo(cx - 2.2, cy + 3.4);
+    ctx.moveTo(cx + 2.2, cy - 3.4);
+    ctx.lineTo(cx + 5, cy);
+    ctx.lineTo(cx + 2.2, cy + 3.4);
+    ctx.moveTo(cx + 0.8, cy - 4);
+    ctx.lineTo(cx - 0.8, cy + 4);
+    ctx.stroke();
+  } else if (kind === "collapsed") {
+    ctx.beginPath();
+    ctx.moveTo(cx - 3.6, cy);
+    ctx.lineTo(cx + 3.6, cy);
+    ctx.moveTo(cx, cy - 3.6);
+    ctx.lineTo(cx, cy + 3.6);
     ctx.stroke();
   } else {
     ctx.beginPath();
-    ctx.moveTo(cx, cy - 5.2);
-    ctx.lineTo(cx + 4.2, cy);
-    ctx.lineTo(cx, cy + 5.2);
-    ctx.lineTo(cx - 4.2, cy);
+    ctx.moveTo(cx, cy - 4.8);
+    ctx.lineTo(cx + 4, cy);
+    ctx.lineTo(cx, cy + 4.8);
+    ctx.lineTo(cx - 4, cy);
     ctx.closePath();
     ctx.stroke();
   }
@@ -260,13 +488,33 @@ function readTheme() {
   };
 }
 
-let rafId = 0;
-let needsRedraw = false;
-let animScrollTarget = null;
+function getScrollMetrics() {
+  const W = Math.max(1, Math.floor(viewWidth.value));
+  const H = Math.max(1, Math.floor(viewHeight.value));
+  const z = zoom.value;
+  const contentW = layout.value.width * z;
+  const contentH = layout.value.height * z;
+  const hasV = contentH > H + 2;
+  const hasH = contentW > W + 2;
+  const pad = 6;
+  const vTrack = H - pad * 2 - (hasH ? 10 : 0);
+  const vThumb = hasV ? Math.max(28, (H / contentH) * vTrack) : 0;
+  const vMax = Math.max(1, contentH - H);
+  const vY = pad + (scrollY.value / vMax) * Math.max(0, vTrack - vThumb);
 
-function draw(now = performance.now()) {
-  rafId = 0;
-  needsRedraw = false;
+  const hTrack = W - pad * 2 - (hasV ? 10 : 0);
+  const hThumb = hasH ? Math.max(28, (W / contentW) * hTrack) : 0;
+  const hMax = Math.max(1, contentW - W);
+  const hX = pad + (scrollX.value / hMax) * Math.max(0, hTrack - hThumb);
+
+  return { W, H, hasV, hasH, pad, vTrack, vThumb, vMax, vY, hTrack, hThumb, hMax, hX };
+}
+
+let drawFrameId = 0;
+
+function draw() {
+  drawFrameId = 0;
+  if (viewMode.value !== "flow") return;
   const canvas = canvasEl.value;
   if (!canvas) return;
   const W = Math.max(1, Math.floor(viewWidth.value));
@@ -281,29 +529,12 @@ function draw(now = performance.now()) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
 
-  if (animScrollTarget !== null) {
-    const dx = animScrollTarget.x - scrollX.value;
-    const dy = animScrollTarget.y - scrollY.value;
-    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) {
-      scrollX.value = animScrollTarget.x;
-      scrollY.value = animScrollTarget.y;
-      animScrollTarget = null;
-    } else {
-      scrollX.value += dx * 0.24;
-      scrollY.value += dy * 0.24;
-    }
-    clampScroll();
-  }
-
   const theme = readTheme();
   const z = zoom.value;
   const sx = scrollX.value;
   const sy = scrollY.value;
   const graph = layout.value;
-  const filter = filterKind.value;
   const hoverId = hovered.value?.id || "";
-  const pulse = (Math.sin(now / 360) + 1) / 2;
-  const flowT = (now % 1600) / 1600;
 
   ctx.save();
   ctx.scale(dpr, dpr);
@@ -330,20 +561,19 @@ function draw(now = performance.now()) {
   // 0) Concurrent / parallel group containers
   for (const grp of graph.parallelGroups || []) {
     ctx.save();
-    roundedRect(ctx, grp.x, grp.y, grp.w, grp.h, 12);
+    roundedRect(ctx, grp.x, grp.y, grp.w, grp.h, 11);
     ctx.fillStyle = grp.running
-      ? "rgba(79, 70, 229, 0.075)"
+      ? "rgba(79, 70, 229, 0.065)"
       : grp.active
-        ? "rgba(79, 70, 229, 0.055)"
-        : "rgba(99, 102, 241, 0.035)";
+        ? "rgba(79, 70, 229, 0.05)"
+        : "rgba(99, 102, 241, 0.03)";
     ctx.fill();
     ctx.setLineDash([4, 3]);
     ctx.strokeStyle = grp.running || grp.active ? "#818cf8" : theme.borderStrong;
-    ctx.lineWidth = grp.running ? 1.5 : 1.15;
+    ctx.lineWidth = grp.running ? 1.4 : 1.1;
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Parallel badge at top-left of the group frame
     const badge = `并发 ×${grp.count}${grp.seq !== null ? " · #" + grp.seq : ""}`;
     ctx.font = "600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
     const bw = Math.ceil(ctx.measureText(badge).width) + 12;
@@ -359,53 +589,41 @@ function draw(now = performance.now()) {
     ctx.restore();
   }
 
-  // 1) Edges (inactive first, then active/running on top)
+  // 1) Static edges (inactive first, active/running on top — no animated particles)
   const sortedEdges = [...graph.edges].sort((a, b) => Number(a.active || a.running) - Number(b.active || b.running));
   for (const edge of sortedEdges) {
     const meta = roleOf(edge.kind);
-    const dimmed = filter && edge.kind !== "main" && edge.kind !== filter && !edge.active;
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(edge.from.x, edge.from.y);
     ctx.bezierCurveTo(edge.c1.x, edge.c1.y, edge.c2.x, edge.c2.y, edge.to.x, edge.to.y);
 
-    if (edge.type === "spine-faint") {
+    if (edge.type === "spine-faint" || edge.kind === "collapsed") {
       ctx.setLineDash([3, 4]);
       ctx.strokeStyle = edge.active ? meta.accent : theme.borderStrong;
-      ctx.globalAlpha = edge.active ? 0.55 : 0.45;
+      ctx.globalAlpha = edge.active ? 0.55 : 0.6;
       ctx.lineWidth = 1.25;
       ctx.stroke();
     } else if (edge.running) {
       ctx.strokeStyle = meta.accent;
-      ctx.globalAlpha = 0.25;
-      ctx.lineWidth = 5;
-      ctx.stroke();
-      ctx.globalAlpha = 0.95;
-      ctx.lineWidth = 1.9;
-      ctx.stroke();
-
-      const pt = bezierPoint(edge.from, edge.c1, edge.c2, edge.to, flowT);
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 3.2, 0, Math.PI * 2);
-      ctx.fillStyle = meta.accent;
-      ctx.globalAlpha = 0.95;
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
-      ctx.globalAlpha = 0.24;
-      ctx.fill();
-    } else if (edge.active) {
-      ctx.strokeStyle = edge.kind === "main" ? theme.accent : meta.accent;
-      ctx.globalAlpha = 0.22;
+      ctx.globalAlpha = 0.2;
       ctx.lineWidth = 4.5;
       ctx.stroke();
-      ctx.globalAlpha = 0.9;
-      ctx.lineWidth = 1.85;
+      ctx.globalAlpha = 0.92;
+      ctx.lineWidth = 1.9;
+      ctx.stroke();
+    } else if (edge.active) {
+      ctx.strokeStyle = edge.kind === "main" ? theme.accent : meta.accent;
+      ctx.globalAlpha = 0.18;
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.globalAlpha = 0.88;
+      ctx.lineWidth = 1.8;
       ctx.stroke();
     } else {
       ctx.strokeStyle = theme.borderStrong;
-      ctx.globalAlpha = dimmed ? 0.3 : 0.85;
-      ctx.lineWidth = 1.35;
+      ctx.globalAlpha = 0.85;
+      ctx.lineWidth = 1.3;
       ctx.stroke();
     }
     ctx.restore();
@@ -421,11 +639,11 @@ function draw(now = performance.now()) {
       ctx.fillStyle = j.active || j.running ? meta.accent : theme.surface;
       ctx.strokeStyle = j.active || j.running ? meta.accent : theme.borderStrong;
       ctx.lineWidth = 1.5;
-      ctx.fillRect(-3.8, -3.8, 7.6, 7.6);
-      ctx.strokeRect(-3.8, -3.8, 7.6, 7.6);
+      ctx.fillRect(-3.6, -3.6, 7.2, 7.2);
+      ctx.strokeRect(-3.6, -3.6, 7.2, 7.2);
     } else {
       ctx.beginPath();
-      ctx.arc(j.x, j.y, j.active ? 3.8 : 2.8, 0, Math.PI * 2);
+      ctx.arc(j.x, j.y, j.active ? 3.6 : 2.7, 0, Math.PI * 2);
       ctx.fillStyle = j.active || j.running ? meta.accent : theme.surface;
       ctx.strokeStyle = j.active || j.running ? meta.accent : theme.borderStrong;
       ctx.lineWidth = 1.5;
@@ -435,27 +653,71 @@ function draw(now = performance.now()) {
     ctx.restore();
   }
 
-  // 3) Stage nodes
+  // 3) Stage nodes (including collapsible history buckets)
   for (const node of graph.nodes) {
-    const meta = roleOf(node.kind);
     const isHover = node.id === hoverId;
+
+    if (node.kind === "collapsed") {
+      ctx.save();
+      roundedRect(ctx, node.x, node.y, node.w, node.h, 8);
+      ctx.fillStyle = isHover ? theme.surface : theme.surface2;
+      ctx.fill();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = isHover ? theme.accent : theme.borderStrong;
+      ctx.lineWidth = isHover ? 1.35 : 1.1;
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const iconSize = 18;
+      const iconX = node.x + 8;
+      const iconY = node.y + (node.h - iconSize) / 2;
+      roundedRect(ctx, iconX, iconY, iconSize, iconSize, 5);
+      ctx.fillStyle = isHover ? "#eef2ff" : theme.surface;
+      ctx.fill();
+      drawRoleGlyph(ctx, "collapsed", iconX + iconSize / 2, iconY + iconSize / 2, isHover ? theme.accent : theme.muted);
+
+      const textX = iconX + iconSize + 7;
+      const rangeText = node.seqStart !== null && node.seqEnd !== null
+        ? (node.seqStart === node.seqEnd ? `#${node.seqStart}` : `#${node.seqStart}–#${node.seqEnd}`)
+        : "展开";
+      ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const pillW = Math.ceil(ctx.measureText(rangeText).width) + 12;
+      const availW = Math.max(36, node.x + node.w - textX - pillW - 14);
+
+      ctx.font = "500 11px system-ui, -apple-system, 'Segoe UI', sans-serif";
+      ctx.fillStyle = isHover ? theme.text : theme.text2;
+      ctx.textBaseline = "middle";
+      ctx.fillText(clipText(ctx, node.label, availW), textX, node.y + node.h / 2 + 0.5);
+
+      const px = node.x + node.w - pillW - 8;
+      const py = node.y + (node.h - 17) / 2;
+      roundedRect(ctx, px, py, pillW, 17, 8.5);
+      ctx.fillStyle = theme.surface;
+      ctx.fill();
+      ctx.font = "600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = isHover ? theme.accent : theme.muted;
+      ctx.textAlign = "center";
+      ctx.fillText(rangeText, px + pillW / 2, py + 9);
+      ctx.textAlign = "left";
+      ctx.restore();
+      continue;
+    }
+
+    const meta = roleOf(node.kind);
     const isActive = node.current;
-    const isMatch = !filter || node.kind === "main" || node.kind === filter;
 
     ctx.save();
-    if (!isMatch && !isActive && !isHover) ctx.globalAlpha = 0.32;
-
     if (isActive || isHover) {
-      ctx.shadowColor = isActive ? meta.accent + "38" : "rgba(15, 23, 42, 0.12)";
-      ctx.shadowBlur = isActive ? 14 : 10;
-      ctx.shadowOffsetY = isActive ? 3 : 2;
+      ctx.shadowColor = isActive ? meta.accent + "30" : "rgba(15, 23, 42, 0.1)";
+      ctx.shadowBlur = isActive ? 10 : 8;
+      ctx.shadowOffsetY = isActive ? 2 : 1;
     } else {
       ctx.shadowColor = "rgba(15, 23, 42, 0.04)";
-      ctx.shadowBlur = 4;
+      ctx.shadowBlur = 3;
       ctx.shadowOffsetY = 1;
     }
 
-    roundedRect(ctx, node.x, node.y, node.w, node.h, 10);
+    roundedRect(ctx, node.x, node.y, node.w, node.h, 9);
     ctx.fillStyle = isActive ? meta.soft : theme.surface;
     ctx.fill();
 
@@ -464,29 +726,30 @@ function draw(now = performance.now()) {
     ctx.shadowOffsetY = 0;
 
     ctx.strokeStyle = isActive || isHover ? meta.accent : theme.border;
-    ctx.lineWidth = isActive ? 1.8 : isHover ? 1.4 : 1;
+    ctx.lineWidth = isActive ? 1.7 : isHover ? 1.35 : 1;
     ctx.stroke();
 
     // Left colored accent strip
     ctx.save();
-    roundedRect(ctx, node.x, node.y, node.w, node.h, 10);
+    roundedRect(ctx, node.x, node.y, node.w, node.h, 9);
     ctx.clip();
     ctx.fillStyle = meta.accent;
-    ctx.globalAlpha = (isMatch || isActive || isHover ? 1 : 0.32) * (isActive ? 1 : 0.72);
+    ctx.globalAlpha = isActive ? 1 : 0.72;
     ctx.fillRect(node.x, node.y, 3.5, node.h);
     ctx.restore();
 
-    const compact = node.w < 165;
-    const iconBgX = node.x + (compact ? 10 : 12);
-    const iconSize = compact ? 20 : 24;
+    const narrow = node.w < 165;
+    const dense = node.h <= 38;
+    const iconBgX = node.x + (narrow ? 9 : 11);
+    const iconSize = narrow || dense ? 20 : 23;
     const iconBgY = node.y + (node.h - iconSize) / 2;
-    roundedRect(ctx, iconBgX, iconBgY, iconSize, iconSize, 7);
+    roundedRect(ctx, iconBgX, iconBgY, iconSize, iconSize, 6.5);
     ctx.fillStyle = isActive ? theme.surface : meta.soft;
     ctx.fill();
     drawRoleGlyph(ctx, node.kind, iconBgX + iconSize / 2, iconBgY + iconSize / 2, meta.accent);
 
-    const textX = iconBgX + iconSize + (compact ? 6 : 8);
-    const rightReserve = node.running ? 18 : 8;
+    const textX = iconBgX + iconSize + (narrow ? 6 : 8);
+    const rightReserve = node.running ? 17 : 8;
     const availW = node.x + node.w - textX - rightReserve;
 
     if (node.kind === "main") {
@@ -497,22 +760,28 @@ function draw(now = performance.now()) {
 
       ctx.font = "500 10.5px system-ui, -apple-system, 'Segoe UI', sans-serif";
       ctx.fillStyle = meta.accent;
-      const sub = node.running ? "主控 · 执行中" : `主控 · ${props.stages.length - 1} 阶段`;
+      const sub = node.running
+        ? `主控 · 执行中 · ${totalChildCount.value} 阶段`
+        : hasActiveFilter.value
+          ? `主控 · 命中 ${matchedChildCount.value}/${totalChildCount.value} 阶段`
+          : `主控 · ${totalChildCount.value} 阶段`;
       ctx.fillText(clipText(ctx, sub, availW), textX, node.y + node.h * 0.71);
-    } else if (compact) {
-      ctx.font = "600 11.5px system-ui, -apple-system, 'Segoe UI', sans-serif";
+    } else if (narrow) {
+      ctx.font = "600 11px system-ui, -apple-system, 'Segoe UI', sans-serif";
       ctx.fillStyle = isActive ? meta.accent : theme.text;
       ctx.textBaseline = "middle";
       const titleText = node.seq !== null ? `${meta.label} #${node.seq}` : node.label;
-      ctx.fillText(clipText(ctx, titleText, availW), textX, node.y + node.h * 0.37);
+      ctx.fillText(clipText(ctx, titleText, availW), textX, node.y + node.h * 0.36);
 
-      ctx.font = "500 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "400 10px system-ui, -apple-system, 'Segoe UI', sans-serif";
       ctx.fillStyle = theme.muted;
-      const timeStr = node.stage.updated ? formatBeijing(node.stage.updated).slice(11, 19) : "";
-      const sub = node.running ? "运行中" : node.parallel ? (timeStr || "并发分支") : (timeStr || meta.label);
+      const timeStr = formatStageTime(node.stage.updated);
+      const sub = node.summary || (node.running ? "运行中" : timeStr || (node.parallel ? "并发分支" : meta.label));
       ctx.fillText(clipText(ctx, sub, availW), textX, node.y + node.h * 0.72);
     } else {
-      ctx.font = "600 12px system-ui, -apple-system, 'Segoe UI', sans-serif";
+      ctx.font = dense
+        ? "600 11.5px system-ui, -apple-system, 'Segoe UI', sans-serif"
+        : "600 12px system-ui, -apple-system, 'Segoe UI', sans-serif";
       ctx.fillStyle = isActive ? meta.accent : theme.text;
       ctx.textBaseline = "middle";
       const seqLabel = node.seq !== null ? `#${node.seq}` : "";
@@ -521,43 +790,48 @@ function draw(now = performance.now()) {
         ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
         seqPillW = Math.ceil(ctx.measureText(seqLabel).width) + 12;
       }
-      ctx.font = "600 12px system-ui, -apple-system, 'Segoe UI', sans-serif";
-      const cleaned = node.fullTitle.replace(/^\[(?:浏览器|编码)阶段\]\s*/, "") || node.label;
+      ctx.font = dense
+        ? "600 11.5px system-ui, -apple-system, 'Segoe UI', sans-serif"
+        : "600 12px system-ui, -apple-system, 'Segoe UI', sans-serif";
       const primaryLine = node.kind === "browser_agent" || node.kind === "code_agent"
         ? `${meta.label}阶段`
-        : cleaned;
-      ctx.fillText(clipText(ctx, primaryLine, Math.max(40, availW - seqPillW - 6)), textX, node.y + node.h * 0.37);
+        : (node.summary || node.label);
+      ctx.fillText(clipText(ctx, primaryLine, Math.max(40, availW - seqPillW - 6)), textX, node.y + node.h * 0.36);
 
       ctx.font = "400 10.5px system-ui, -apple-system, 'Segoe UI', sans-serif";
       ctx.fillStyle = theme.muted;
-      const timeStr = node.stage.updated ? formatBeijing(node.stage.updated).slice(11, 19) : "";
-      const subText = node.running ? `执行中${timeStr ? " · " + timeStr : ""}` : (timeStr || cleaned);
+      const timeStr = formatStageTime(node.stage.updated);
+      const prefix = node.running ? "执行中" : timeStr;
+      const subText = node.summary
+        ? (prefix ? `${prefix} · ${node.summary}` : node.summary)
+        : (node.running ? `执行中${timeStr ? " · " + timeStr : ""}` : (timeStr || node.label));
       ctx.fillText(clipText(ctx, subText, Math.max(40, availW - seqPillW - 6)), textX, node.y + node.h * 0.72);
 
       if (seqLabel) {
         const px = node.x + node.w - rightReserve - seqPillW;
-        const py = node.y + (node.h - 18) / 2;
-        roundedRect(ctx, px, py, seqPillW, 18, 9);
+        const py = node.y + (node.h - 17) / 2;
+        roundedRect(ctx, px, py, seqPillW, 17, 8.5);
         ctx.fillStyle = isActive ? theme.surface : theme.surface2;
         ctx.fill();
         ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
         ctx.fillStyle = isActive ? meta.accent : theme.muted;
         ctx.textAlign = "center";
-        ctx.fillText(seqLabel, px + seqPillW / 2, py + 9.5);
+        ctx.fillText(seqLabel, px + seqPillW / 2, py + 9);
         ctx.textAlign = "left";
       }
     }
 
+    // Static running indicator dot (no pulsing animation)
     if (node.running) {
-      const dx = node.x + node.w - 11;
+      const dx = node.x + node.w - 10;
       const dy = node.y + node.h / 2;
       ctx.beginPath();
-      ctx.arc(dx, dy, 3.5 + pulse * 4.2, 0, Math.PI * 2);
+      ctx.arc(dx, dy, 5.2, 0, Math.PI * 2);
       ctx.fillStyle = meta.accent;
-      ctx.globalAlpha = 0.28 * (1 - pulse * 0.6);
+      ctx.globalAlpha = 0.2;
       ctx.fill();
       ctx.beginPath();
-      ctx.arc(dx, dy, 3.2, 0, Math.PI * 2);
+      ctx.arc(dx, dy, 3, 0, Math.PI * 2);
       ctx.globalAlpha = 1;
       ctx.fill();
     }
@@ -567,48 +841,30 @@ function draw(now = performance.now()) {
 
   ctx.restore();
 
-  // 4) Minimalist scrollbar indicators (vertical and/or horizontal)
-  const contentW = graph.width * z;
-  const contentH = graph.height * z;
-  if (contentH > H + 2) {
-    const pad = 6;
-    const trackH = H - pad * 2 - (contentW > W + 2 ? 8 : 0);
-    const thumbH = Math.max(26, (H / contentH) * trackH);
-    const ratio = sy / Math.max(1, contentH - H);
-    roundedRect(ctx, W - 7, pad + ratio * (trackH - thumbH), 4, thumbH, 2);
+  // 4) Interactive static scrollbar indicators
+  const sm = getScrollMetrics();
+  if (sm.hasV) {
+    roundedRect(ctx, W - 8, sm.vY, 5, sm.vThumb, 2.5);
     ctx.fillStyle = theme.faint;
-    ctx.globalAlpha = dragging.value ? 0.65 : 0.35;
+    ctx.globalAlpha = dragging.value ? 0.7 : 0.42;
     ctx.fill();
   }
-  if (contentW > W + 2) {
-    const pad = 6;
-    const trackW = W - pad * 2 - (contentH > H + 2 ? 8 : 0);
-    const thumbW = Math.max(26, (W / contentW) * trackW);
-    const ratio = sx / Math.max(1, contentW - W);
-    roundedRect(ctx, pad + ratio * (trackW - thumbW), H - 7, thumbW, 4, 2);
+  if (sm.hasH) {
+    roundedRect(ctx, sm.hX, H - 8, sm.hThumb, 5, 2.5);
     ctx.fillStyle = theme.faint;
-    ctx.globalAlpha = dragging.value ? 0.65 : 0.35;
+    ctx.globalAlpha = dragging.value ? 0.7 : 0.42;
     ctx.fill();
   }
 
   ctx.restore();
-
-  if (graph.hasRunning || animScrollTarget !== null) {
-    ensureLoop();
-  }
 }
 
 function scheduleDraw() {
-  if (rafId || needsRedraw) return;
-  needsRedraw = true;
-  rafId = requestAnimationFrame(draw);
+  if (drawFrameId || viewMode.value !== "flow") return;
+  drawFrameId = requestAnimationFrame(draw);
 }
 
-function ensureLoop() {
-  if (!rafId) rafId = requestAnimationFrame(draw);
-}
-
-// ---------- Pointer & wheel interaction ----------
+// ---------- Pointer & wheel interaction (canvas pan + direct scrollbar scrub) ----------
 let pointerState = null;
 
 function eventToGraph(e) {
@@ -626,9 +882,60 @@ function eventToGraph(e) {
 
 function onPointerDown(e) {
   if (e.button !== 0) return;
-  animScrollTarget = null;
+  const { lx, ly } = eventToGraph(e);
+  const sm = getScrollMetrics();
+
+  // Direct vertical scrollbar click / drag
+  if (sm.hasV && lx >= sm.W - 14 && ly >= sm.pad && ly <= sm.pad + sm.vTrack) {
+    const insideThumb = ly >= sm.vY && ly <= sm.vY + sm.vThumb;
+    const ratio = Math.max(0, Math.min(1, (ly - sm.pad - sm.vThumb / 2) / Math.max(1, sm.vTrack - sm.vThumb)));
+    if (!insideThumb) {
+      scrollY.value = ratio * sm.vMax;
+      clampScroll();
+      scheduleDraw();
+    }
+    dragging.value = true;
+    hovered.value = null;
+    pointerState = {
+      id: e.pointerId,
+      mode: "vscroll",
+      startY: e.clientY,
+      startScrollY: scrollY.value,
+      trackSpan: Math.max(1, sm.vTrack - sm.vThumb),
+      maxScroll: sm.vMax,
+      moved: true,
+    };
+    canvasEl.value?.setPointerCapture?.(e.pointerId);
+    return;
+  }
+
+  // Direct horizontal scrollbar click / drag
+  if (sm.hasH && ly >= sm.H - 14 && lx >= sm.pad && lx <= sm.pad + sm.hTrack) {
+    const insideThumb = lx >= sm.hX && lx <= sm.hX + sm.hThumb;
+    const ratio = Math.max(0, Math.min(1, (lx - sm.pad - sm.hThumb / 2) / Math.max(1, sm.hTrack - sm.hThumb)));
+    if (!insideThumb) {
+      scrollX.value = ratio * sm.hMax;
+      clampScroll();
+      scheduleDraw();
+    }
+    dragging.value = true;
+    hovered.value = null;
+    pointerState = {
+      id: e.pointerId,
+      mode: "hscroll",
+      startX: e.clientX,
+      startScrollX: scrollX.value,
+      trackSpan: Math.max(1, sm.hTrack - sm.hThumb),
+      maxScroll: sm.hMax,
+      moved: true,
+    };
+    canvasEl.value?.setPointerCapture?.(e.pointerId);
+    return;
+  }
+
   pointerState = {
     id: e.pointerId,
+    mode: "pan",
     startX: e.clientX,
     startY: e.clientY,
     startScrollX: scrollX.value,
@@ -640,6 +947,20 @@ function onPointerDown(e) {
 
 function onPointerMove(e) {
   if (pointerState && pointerState.id === e.pointerId) {
+    if (pointerState.mode === "vscroll") {
+      const dy = e.clientY - pointerState.startY;
+      scrollY.value = pointerState.startScrollY + (dy / pointerState.trackSpan) * pointerState.maxScroll;
+      clampScroll();
+      scheduleDraw();
+      return;
+    }
+    if (pointerState.mode === "hscroll") {
+      const dx = e.clientX - pointerState.startX;
+      scrollX.value = pointerState.startScrollX + (dx / pointerState.trackSpan) * pointerState.maxScroll;
+      clampScroll();
+      scheduleDraw();
+      return;
+    }
     const dx = e.clientX - pointerState.startX;
     const dy = e.clientY - pointerState.startY;
     if (!pointerState.moved && Math.hypot(dx, dy) > 4) {
@@ -662,20 +983,27 @@ function onPointerMove(e) {
     scheduleDraw();
   }
   if (hit) {
-    tooltipPos.value = { x: lx, y: Math.max(76, Math.min(viewHeight.value - 10, ly - 10)) };
+    tooltipPos.value = { x: lx, y: Math.max(82, Math.min(viewHeight.value - 10, ly - 10)) };
   }
 }
 
 function onPointerUp(e) {
   if (!pointerState || pointerState.id !== e.pointerId) return;
   const moved = pointerState.moved;
+  const mode = pointerState.mode;
   pointerState = null;
   dragging.value = false;
   canvasEl.value?.releasePointerCapture?.(e.pointerId);
-  if (!moved) {
+  if (mode === "pan" && !moved) {
     const { gx, gy } = eventToGraph(e);
     const hit = hitTestStageNode(layout.value, gx, gy);
-    if (hit && !hit.current) emit("open", hit.id);
+    if (hit) {
+      if (hit.kind === "collapsed") {
+        expandChunk(hit.chunkKey);
+      } else if (!hit.current) {
+        emit("open", hit.id);
+      }
+    }
   }
   scheduleDraw();
 }
@@ -688,7 +1016,6 @@ function onPointerLeave() {
 }
 
 function onWheel(e) {
-  animScrollTarget = null;
   if (e.ctrlKey || e.metaKey) {
     e.preventDefault();
     setZoom(zoom.value + (e.deltaY < 0 ? 0.1 : -0.1));
@@ -703,7 +1030,6 @@ function onWheel(e) {
   } else if (effectiveDirection.value === "horizontal" && e.shiftKey) {
     scrollX.value += e.deltaY;
   } else if (effectiveDirection.value === "horizontal" && canScrollX && Math.abs(e.deltaX) === 0) {
-    // In horizontal LR mode, vertical wheel pans smoothly along the primary left-to-right flow axis.
     scrollX.value += e.deltaY;
   } else {
     scrollY.value += e.deltaY;
@@ -713,56 +1039,65 @@ function onWheel(e) {
   scheduleDraw();
 }
 
+function syncViewportSize() {
+  const el = viewportEl.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  if (rect.width > 0 && rect.height > 0) {
+    const prevDir = effectiveDirection.value;
+    viewWidth.value = rect.width;
+    viewHeight.value = rect.height;
+    clampScroll();
+    if (effectiveDirection.value !== prevDir) centerOnCurrent();
+    scheduleDraw();
+  }
+}
+
 let ro;
 onMounted(() => {
   const el = viewportEl.value;
   if (el) {
-    const syncSize = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        const prevDir = effectiveDirection.value;
-        viewWidth.value = rect.width;
-        viewHeight.value = rect.height;
-        clampScroll();
-        if (effectiveDirection.value !== prevDir) centerOnCurrent(true);
-        scheduleDraw();
-      }
-    };
-    syncSize();
+    syncViewportSize();
     if (typeof ResizeObserver === "function") {
-      ro = new ResizeObserver(syncSize);
+      ro = new ResizeObserver(syncViewportSize);
       ro.observe(el);
     }
   }
-  centerOnCurrent(true);
+  centerOnCurrent();
   scheduleDraw();
 });
 
 onBeforeUnmount(() => {
   ro?.disconnect();
-  if (rafId) cancelAnimationFrame(rafId);
-  rafId = 0;
+  if (drawFrameId) cancelAnimationFrame(drawFrameId);
+  drawFrameId = 0;
 });
 
-watch(
-  () => props.stages.map((s) => `${s.id}:${s.current}:${s.status}:${s.phaseSeq}`).join("|"),
-  (_next, prev) => {
+watch(rootId, (next, prev) => {
+  if (prev && next !== prev) {
+    clearFilters();
+    expandedChunks.value = new Set();
+    collapseHistory.value = true;
+  }
+});
+
+watch(currentStageId, () => {
+  nextTick(() => {
     clampScroll();
-    if (!prev) centerOnCurrent(true);
-    else centerOnCurrent(false);
-    scheduleDraw();
-  },
-);
+    centerOnCurrent();
+  });
+});
+
+watch(layout, () => {
+  clampScroll();
+  scheduleDraw();
+});
 
 watch(() => props.open, (isOpen) => {
   if (isOpen) {
     setTimeout(() => {
-      const rect = viewportEl.value?.getBoundingClientRect();
-      if (rect && rect.width > 0 && rect.height > 0) {
-        viewWidth.value = rect.width;
-        viewHeight.value = rect.height;
-      }
-      centerOnCurrent(true);
+      syncViewportSize();
+      centerOnCurrent();
       scheduleDraw();
     }, 0);
   }
@@ -792,20 +1127,53 @@ watch(() => props.open, (isOpen) => {
     <header class="flow-head">
       <div class="flow-title">
         <Icon name="graph" :size="15" />
-        <strong>执行流程树</strong>
-        <span class="flow-count">{{ stages.length }}</span>
+        <strong>执行流程</strong>
+        <span class="flow-count">{{ hasActiveFilter ? `${matchedChildCount}/${totalChildCount}` : stages.length }}</span>
       </div>
       <div class="flow-actions">
-        <button
-          type="button"
-          class="dir-btn"
-          :title="directionMode === 'auto' ? '自适应方向（宽屏从左到右，窄栏从上到下）；点击手动切换' : '点击切换方向（自动 / 横排 / 竖排）'"
-          @click="cycleDirection"
-        >{{ directionLabel }}</button>
-        <button type="button" class="icon sm" title="定位到当前节点" aria-label="定位到当前节点" @click="centerOnCurrent(false)"><Icon name="maximize" :size="13" /></button>
-        <button type="button" class="icon sm" title="收起流程树" aria-label="收起流程树" @click="emit('close')"><Icon name="close" :size="14" /></button>
+        <div class="mode-seg" role="tablist" aria-label="视图模式">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="viewMode === 'list'"
+            :class="{ active: viewMode === 'list' }"
+            title="紧凑目录列表（支持最新在前与快速筛选）"
+            @click="setViewMode('list')"
+          >列表</button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="viewMode === 'flow'"
+            :class="{ active: viewMode === 'flow' }"
+            title="可视化执行流程树（支持并发分叉视图）"
+            @click="setViewMode('flow')"
+          >树图</button>
+        </div>
+        <button type="button" class="icon sm" title="收起流程面板" aria-label="收起流程面板" @click="emit('close')"><Icon name="close" :size="14" /></button>
       </div>
     </header>
+
+    <div class="flow-search-bar">
+      <label class="search-box">
+        <Icon name="search" :size="13" />
+        <input
+          v-model="searchQuery"
+          type="search"
+          aria-label="搜索阶段或序号"
+          placeholder="搜任务摘要或 #序号，回车直达…"
+          autocomplete="off"
+          @keydown.enter.prevent="onSearchEnter"
+        />
+        <button
+          v-if="searchQuery"
+          type="button"
+          class="search-clear"
+          title="清空搜索"
+          aria-label="清空搜索"
+          @click="searchQuery = ''"
+        ><Icon name="close" :size="11" /></button>
+      </label>
+    </div>
 
     <div class="flow-legend">
       <button
@@ -813,6 +1181,7 @@ watch(() => props.open, (isOpen) => {
         type="button"
         class="legend-pill browser"
         :class="{ active: filterKind === 'browser_agent' }"
+        title="仅看浏览器阶段"
         @click="toggleFilter('browser_agent')"
       ><i aria-hidden="true"></i>浏览器 {{ counts.browser_agent }}</button>
       <button
@@ -820,6 +1189,7 @@ watch(() => props.open, (isOpen) => {
         type="button"
         class="legend-pill code"
         :class="{ active: filterKind === 'code_agent' }"
+        title="仅看编码阶段"
         @click="toggleFilter('code_agent')"
       ><i aria-hidden="true"></i>编码 {{ counts.code_agent }}</button>
       <button
@@ -827,20 +1197,86 @@ watch(() => props.open, (isOpen) => {
         type="button"
         class="legend-pill agent"
         :class="{ active: filterKind === 'agent' }"
+        title="仅看分身阶段"
         @click="toggleFilter('agent')"
       ><i aria-hidden="true"></i>分身 {{ counts.agent }}</button>
-      <span v-if="counts.parallelWaves" class="legend-parallel" title="同一序号并发执行的阶段">并发 {{ counts.parallelWaves }}</span>
-      <span class="zoom-controls">
-        <button type="button" class="zoom-btn" title="缩小" aria-label="缩小" @click="setZoom(zoom - 0.15)">−</button>
-        <button type="button" class="zoom-reset" title="重置视图" @click="resetView">{{ Math.round(zoom * 100) }}%</button>
-        <button type="button" class="zoom-btn" title="放大" aria-label="放大" @click="setZoom(zoom + 0.15)">+</button>
-      </span>
+      <button
+        v-if="counts.parallelWaves"
+        type="button"
+        class="legend-pill parallel"
+        :class="{ active: onlyParallel }"
+        title="仅看同一序号并发执行的阶段"
+        @click="onlyParallel = !onlyParallel"
+      >并发 {{ counts.parallelWaves }}</button>
+      <button
+        v-if="counts.running"
+        type="button"
+        class="legend-pill live"
+        :class="{ active: onlyRunning }"
+        title="仅看正在执行中的阶段"
+        @click="onlyRunning = !onlyRunning"
+      ><i aria-hidden="true"></i>执行中 {{ counts.running }}</button>
+      <button
+        v-if="hasActiveFilter"
+        type="button"
+        class="filter-reset"
+        @click="clearFilters"
+      >清空</button>
     </div>
 
+    <div class="flow-subbar">
+      <div class="subbar-group">
+        <button type="button" class="tool-chip" title="回到主控会话" @click="jumpToRoot">主控</button>
+        <button type="button" class="tool-chip" title="定位到当前查看的阶段" @click="centerOnCurrent">当前</button>
+        <button type="button" class="tool-chip" title="定位到最新阶段" @click="jumpToLatest">最新</button>
+        <button
+          v-if="foldableWaveCount > 0 && !hasActiveFilter"
+          type="button"
+          class="tool-chip"
+          :class="{ highlight: collapsedStageCount > 0 }"
+          :title="collapsedStageCount > 0 ? '展开所有已折叠的历史阶段' : '折叠较早的历史阶段，仅保留最近阶段与当前上下文'"
+          @click="toggleHistoryFold"
+        >{{ collapsedStageCount > 0 ? `展开 +${collapsedStageCount}` : "折叠历史" }}</button>
+      </div>
+
+      <div v-if="viewMode === 'flow'" class="subbar-group right">
+        <button
+          type="button"
+          class="tool-chip"
+          :class="{ active: effectiveCompact }"
+          title="切换紧凑/标准卡片间距"
+          @click="toggleCompact"
+        >紧凑</button>
+        <button
+          type="button"
+          class="tool-chip"
+          :title="directionMode === 'auto' ? '自适应方向（宽屏横排，窄栏竖排）；点击切换' : '点击切换方向（自动 / 横排 / 竖排）'"
+          @click="cycleDirection"
+        >{{ directionLabel }}</button>
+        <span class="zoom-controls">
+          <button type="button" class="zoom-btn" title="缩小" aria-label="缩小" @click="setZoom(zoom - 0.15)">−</button>
+          <button type="button" class="zoom-reset" title="重置缩放" @click="resetView">{{ Math.round(zoom * 100) }}%</button>
+          <button type="button" class="zoom-btn" title="放大" aria-label="放大" @click="setZoom(zoom + 0.15)">+</button>
+        </span>
+      </div>
+
+      <div v-else class="subbar-group right">
+        <button
+          type="button"
+          class="tool-chip"
+          :class="{ active: newestFirst }"
+          title="切换列表排序（最新在前 / 时间正序）"
+          @click="newestFirst = !newestFirst"
+        >{{ newestFirst ? "最新在前 ↓" : "时间正序 ↑" }}</button>
+      </div>
+    </div>
+
+    <!-- Flow Canvas View (Static, Zero Animation) -->
     <div
+      v-show="viewMode === 'flow'"
       ref="viewportEl"
       class="flow-canvas-wrap"
-      :class="{ dragging, hovering: !!hovered && !hovered.current }"
+      :class="{ dragging, hovering: !!hovered && (hovered.kind === 'collapsed' || !hovered.current) }"
     >
       <canvas
         ref="canvasEl"
@@ -853,21 +1289,191 @@ watch(() => props.open, (isOpen) => {
         @wheel="onWheel"
       ></canvas>
 
+      <div v-if="hasActiveFilter && matchedChildCount === 0" class="flow-empty-overlay">
+        <p>没有匹配的阶段</p>
+        <button type="button" class="tool-chip" @click="clearFilters">清空筛选</button>
+      </div>
+
       <div
         v-if="hovered"
         class="flow-tooltip"
         :style="{ top: tooltipPos.y + 'px' }"
         role="tooltip"
       >
-        <div class="tooltip-head">
-          <span class="tooltip-role" :style="{ color: roleOf(hovered.kind).accent }">{{ roleOf(hovered.kind).label }}</span>
-          <span v-if="hovered.seq !== null" class="tooltip-seq">#{{ hovered.seq }}</span>
-          <span v-if="hovered.parallel" class="tooltip-par">并发</span>
-          <span v-if="hovered.running" class="tooltip-live">运行中</span>
-          <span v-else-if="hovered.current" class="tooltip-cur">当前查看</span>
+        <template v-if="hovered.kind === 'collapsed'">
+          <div class="tooltip-head">
+            <span class="tooltip-role">历史分组</span>
+            <span class="tooltip-cur">点击展开</span>
+          </div>
+          <p class="tooltip-title">{{ hovered.fullTitle || hovered.label }}</p>
+          <p class="tooltip-sub">{{ formatChunkMeta(hovered) }}</p>
+        </template>
+        <template v-else>
+          <div class="tooltip-head">
+            <span class="tooltip-role" :style="{ color: roleOf(hovered.kind).accent }">{{ roleOf(hovered.kind).label }}</span>
+            <span v-if="hovered.seq !== null" class="tooltip-seq">#{{ hovered.seq }}</span>
+            <span v-if="hovered.parallel" class="tooltip-par">并发</span>
+            <span v-if="hovered.running" class="tooltip-live">执行中</span>
+            <span v-else-if="hovered.current" class="tooltip-cur">当前查看</span>
+            <span v-else-if="phaseStatusLabel(hovered.stage.phaseStatus)" class="tooltip-status">{{ phaseStatusLabel(hovered.stage.phaseStatus) }}</span>
+          </div>
+          <p class="tooltip-title">{{ hovered.summary || hovered.fullTitle || hovered.label }}</p>
+          <p v-if="hovered.stage.resultSummary" class="tooltip-result">{{ hovered.stage.resultSummary }}</p>
+          <time v-if="hovered.stage.updated" class="tooltip-time">{{ formatBeijing(hovered.stage.updated) }}</time>
+        </template>
+      </div>
+    </div>
+
+    <!-- Compact Directory / List View -->
+    <div v-show="viewMode === 'list'" ref="listWrapEl" class="flow-list-wrap">
+      <button
+        v-if="stageList.root"
+        type="button"
+        class="list-root-card"
+        :class="{ current: stageList.root.current }"
+        :data-current="stageList.root.current ? 'true' : undefined"
+        :title="stageList.root.fullTitle"
+        @click="openStage(stageList.root)"
+      >
+        <span class="list-role-dot main" aria-hidden="true"></span>
+        <div class="list-root-body">
+          <div class="list-row-top">
+            <strong class="list-root-title">{{ stageList.root.label }}</strong>
+            <span v-if="stageList.root.running" class="list-state live">执行中</span>
+            <span v-else-if="stageList.root.current" class="list-state cur">当前</span>
+          </div>
+          <span class="list-root-meta">主控会话 · 共 {{ totalChildCount }} 个阶段</span>
         </div>
-        <p class="tooltip-title">{{ hovered.fullTitle || hovered.label }}</p>
-        <time v-if="hovered.stage.updated" class="tooltip-time">{{ formatBeijing(hovered.stage.updated) }}</time>
+      </button>
+
+      <div v-if="hasActiveFilter && stageList.waves.length === 0" class="list-empty">
+        <p>没有匹配的阶段</p>
+        <button type="button" class="tool-chip" @click="clearFilters">清空筛选</button>
+      </div>
+
+      <div v-else class="list-waves">
+        <template v-for="wave in stageList.waves" :key="wave.key">
+          <button
+            v-if="wave.collapsed"
+            type="button"
+            class="list-fold-btn"
+            :title="`点击展开这 ${wave.stageCount} 个较早阶段`"
+            @click="expandChunk(wave.chunkKey)"
+          >
+            <span class="fold-plus" aria-hidden="true">+</span>
+            <span class="fold-body">
+              <strong>展开更早的 {{ wave.stageCount }} 个阶段</strong>
+              <small>{{ formatChunkMeta(wave) }}</small>
+            </span>
+          </button>
+
+          <div
+            v-else-if="wave.parallel"
+            class="list-parallel-group"
+            :class="{ running: wave.running, active: wave.hasCurrent }"
+          >
+            <div class="list-parallel-head">
+              <span>并发 ×{{ wave.items.length }}</span>
+              <span v-if="wave.seq !== null" class="list-seq">#{{ wave.seq }}</span>
+            </div>
+            <div class="list-parallel-items">
+              <template v-for="item in wave.items" :key="item.id">
+                <button
+                  type="button"
+                  class="list-stage-btn"
+                  :class="[item.kind, { current: item.current, running: item.running }]"
+                  :data-current="item.current ? 'true' : undefined"
+                  :title="item.summary || item.fullTitle"
+                  @click="openStage(item)"
+                >
+                  <span class="list-accent" :style="{ background: roleOf(item.kind).accent }" aria-hidden="true"></span>
+                  <div class="list-stage-body">
+                    <div class="list-row-top">
+                      <span class="list-role-tag" :style="{ color: roleOf(item.kind).accent }">{{ roleOf(item.kind).label }}</span>
+                      <span v-if="item.running" class="list-state live">执行中</span>
+                      <span v-else-if="item.current" class="list-state cur">当前</span>
+                      <span v-else-if="phaseStatusLabel(item.phaseStatus)" class="list-state muted">{{ phaseStatusLabel(item.phaseStatus) }}</span>
+                      <time v-if="item.updated" class="list-time">{{ formatStageTime(item.updated) }}</time>
+                    </div>
+                    <p v-if="item.summary" class="list-summary">{{ item.summary }}</p>
+                  </div>
+                </button>
+                <div v-if="item.children?.length" class="list-nested">
+                  <button
+                    v-for="child in item.children"
+                    :key="child.id"
+                    type="button"
+                    class="list-stage-btn nested"
+                    :class="[child.kind, { current: child.current, running: child.running }]"
+                    :data-current="child.current ? 'true' : undefined"
+                    :title="child.summary || child.fullTitle"
+                    @click="openStage(child)"
+                  >
+                    <span class="list-accent" :style="{ background: roleOf(child.kind).accent }" aria-hidden="true"></span>
+                    <div class="list-stage-body">
+                      <div class="list-row-top">
+                        <span class="list-role-tag" :style="{ color: roleOf(child.kind).accent }">{{ child.label }}</span>
+                        <span v-if="child.running" class="list-state live">执行中</span>
+                        <span v-else-if="child.current" class="list-state cur">当前</span>
+                        <time v-if="child.updated" class="list-time">{{ formatStageTime(child.updated) }}</time>
+                      </div>
+                      <p v-if="child.summary" class="list-summary">{{ child.summary }}</p>
+                    </div>
+                  </button>
+                </div>
+              </template>
+            </div>
+          </div>
+
+          <div v-else class="list-single-wave">
+            <template v-for="item in wave.items" :key="item.id">
+              <button
+                type="button"
+                class="list-stage-btn"
+                :class="[item.kind, { current: item.current, running: item.running }]"
+                :data-current="item.current ? 'true' : undefined"
+                :title="item.summary || item.fullTitle"
+                @click="openStage(item)"
+              >
+                <span class="list-accent" :style="{ background: roleOf(item.kind).accent }" aria-hidden="true"></span>
+                <div class="list-stage-body">
+                  <div class="list-row-top">
+                    <span class="list-role-tag" :style="{ color: roleOf(item.kind).accent }">{{ roleOf(item.kind).label }}</span>
+                    <span v-if="item.phaseSeq !== null && item.phaseSeq !== undefined" class="list-seq">#{{ item.phaseSeq }}</span>
+                    <span v-if="item.running" class="list-state live">执行中</span>
+                    <span v-else-if="item.current" class="list-state cur">当前</span>
+                    <span v-else-if="phaseStatusLabel(item.phaseStatus)" class="list-state muted">{{ phaseStatusLabel(item.phaseStatus) }}</span>
+                    <time v-if="item.updated" class="list-time">{{ formatStageTime(item.updated) }}</time>
+                  </div>
+                  <p v-if="item.summary" class="list-summary">{{ item.summary }}</p>
+                </div>
+              </button>
+              <div v-if="item.children?.length" class="list-nested">
+                <button
+                  v-for="child in item.children"
+                  :key="child.id"
+                  type="button"
+                  class="list-stage-btn nested"
+                  :class="[child.kind, { current: child.current, running: child.running }]"
+                  :data-current="child.current ? 'true' : undefined"
+                  :title="child.summary || child.fullTitle"
+                  @click="openStage(child)"
+                >
+                  <span class="list-accent" :style="{ background: roleOf(child.kind).accent }" aria-hidden="true"></span>
+                  <div class="list-stage-body">
+                    <div class="list-row-top">
+                      <span class="list-role-tag" :style="{ color: roleOf(child.kind).accent }">{{ child.label }}</span>
+                      <span v-if="child.running" class="list-state live">执行中</span>
+                      <span v-else-if="child.current" class="list-state cur">当前</span>
+                      <time v-if="child.updated" class="list-time">{{ formatStageTime(child.updated) }}</time>
+                    </div>
+                    <p v-if="child.summary" class="list-summary">{{ child.summary }}</p>
+                  </div>
+                </button>
+              </div>
+            </template>
+          </div>
+        </template>
       </div>
     </div>
 
@@ -890,8 +1496,8 @@ watch(() => props.open, (isOpen) => {
   display: flex;
   flex-direction: column;
   flex: none;
-  width: clamp(296px, 24%, 360px);
-  min-width: 268px;
+  width: clamp(304px, 25%, 376px);
+  min-width: 276px;
   min-height: 0;
   border-left: 1px solid var(--border);
   background: var(--bg);
@@ -903,7 +1509,7 @@ watch(() => props.open, (isOpen) => {
   right: 0;
   bottom: 0;
   z-index: 25;
-  width: min(360px, 92vw);
+  width: min(372px, 92vw);
   box-shadow: var(--sh-lg, 0 12px 32px rgba(15, 23, 42, 0.16));
 }
 .flow-resizer {
@@ -914,24 +1520,24 @@ watch(() => props.open, (isOpen) => {
   z-index: 10;
   width: 6px;
   cursor: col-resize;
-  transition: background .15s;
 }
 .flow-resizer:hover, .stage-flow-aside.resizing .flow-resizer { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+
 .flow-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   flex: none;
-  height: 44px;
-  padding: 0 8px 0 14px;
+  height: 42px;
+  padding: 0 8px 0 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
 .flow-title {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
   color: var(--text);
   font-size: 13px;
@@ -946,27 +1552,85 @@ watch(() => props.open, (isOpen) => {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-.flow-actions { display: flex; align-items: center; gap: 3px; flex: none; }
-.dir-btn {
-  height: 24px;
-  min-height: 24px;
-  padding: 0 7px;
+.flow-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.mode-seg {
+  display: inline-flex;
+  padding: 2px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--surface-2);
-  color: var(--text-2);
+}
+.mode-seg button {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
   font-size: 11px;
   font-weight: 500;
-  white-space: nowrap;
 }
-.dir-btn:hover { background: var(--surface); border-color: var(--border-strong, var(--border)); color: var(--text); }
+.mode-seg button:hover { color: var(--text); }
+.mode-seg button.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.flow-search-bar {
+  flex: none;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.search-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--muted);
+}
+.search-box:focus-within { border-color: var(--accent); background: var(--surface); }
+.search-box input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+.search-box input::placeholder { color: var(--faint); }
+.search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.search-clear:hover { color: var(--text); background: var(--border); }
+
 .flow-legend {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
   flex: none;
-  padding: 7px 10px;
+  padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
@@ -985,31 +1649,73 @@ watch(() => props.open, (isOpen) => {
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
+.legend-pill:hover { border-color: var(--border-strong, var(--border)); color: var(--text); }
 .legend-pill i { width: 6px; height: 6px; border-radius: 50%; }
 .legend-pill.browser i { background: #0284c7; }
 .legend-pill.code i { background: #059669; }
 .legend-pill.agent i { background: #7c3aed; }
+.legend-pill.live i { background: #10b981; }
+.legend-pill.parallel { border-style: dashed; }
 .legend-pill.active.browser { border-color: #0284c7; background: #e0f2fe; color: #0369a1; }
 .legend-pill.active.code { border-color: #059669; background: #ecfdf5; color: #047857; }
 .legend-pill.active.agent { border-color: #7c3aed; background: #f5f3ff; color: #6d28d9; }
-.legend-parallel {
-  padding: 0 6px;
+.legend-pill.active.parallel { border-color: #6366f1; background: #eef2ff; color: #4338ca; border-style: solid; }
+.legend-pill.active.live { border-color: #10b981; background: #ecfdf5; color: #047857; }
+.filter-reset {
+  margin-left: auto;
   height: 20px;
-  line-height: 20px;
-  border-radius: 999px;
-  border: 1px dashed #a5b4fc;
-  background: #eef2ff;
-  color: #4f46e5;
-  font-size: 10.5px;
-  font-weight: 600;
+  min-height: 20px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
 }
+.filter-reset:hover { background: var(--surface-2); }
+
+.flow-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: none;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+.subbar-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.subbar-group.right { margin-left: auto; }
+.tool-chip {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.tool-chip:hover { border-color: var(--border-strong, var(--border)); color: var(--text); }
+.tool-chip.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); color: var(--accent); }
+.tool-chip.highlight { border-color: #818cf8; background: #eef2ff; color: #4338ca; }
+
 .zoom-controls {
   display: inline-flex;
   align-items: center;
-  margin-left: auto;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: var(--surface-2);
+  background: var(--surface);
   overflow: hidden;
 }
 .zoom-btn, .zoom-reset {
@@ -1023,7 +1729,9 @@ watch(() => props.open, (isOpen) => {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
-.zoom-btn:hover, .zoom-reset:hover { background: var(--surface); color: var(--text); }
+.zoom-btn:hover, .zoom-reset:hover { background: var(--surface-2); color: var(--text); }
+
+/* Flow Canvas */
 .flow-canvas-wrap {
   position: relative;
   flex: 1;
@@ -1036,6 +1744,23 @@ watch(() => props.open, (isOpen) => {
 .flow-canvas-wrap.dragging { cursor: grabbing; }
 .flow-canvas-wrap.hovering { cursor: pointer; }
 .flow-canvas { display: block; width: 100%; height: 100%; }
+
+.flow-empty-overlay {
+  position: absolute;
+  inset: 76px 16px auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 16px;
+  border: 1px dashed var(--border-strong, var(--border));
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+}
+.flow-empty-overlay p { margin: 0; }
+
 .flow-tooltip {
   position: absolute;
   left: 10px;
@@ -1045,8 +1770,7 @@ watch(() => props.open, (isOpen) => {
   padding: 8px 10px;
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 9px;
-  background: color-mix(in srgb, var(--surface) 95%, transparent);
-  backdrop-filter: blur(6px);
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
   box-shadow: 0 6px 20px rgba(15, 23, 42, 0.12);
   transform: translateY(-100%);
 }
@@ -1062,6 +1786,7 @@ watch(() => props.open, (isOpen) => {
 .tooltip-par { padding: 0 5px; border-radius: 4px; background: #eef2ff; color: #4f46e5; font-size: 10px; }
 .tooltip-live { margin-left: auto; color: var(--ok); }
 .tooltip-cur { margin-left: auto; color: var(--accent); }
+.tooltip-status { margin-left: auto; color: var(--muted); font-weight: 500; }
 .tooltip-title {
   margin: 0;
   color: var(--text);
@@ -1073,5 +1798,199 @@ watch(() => props.open, (isOpen) => {
   overflow: hidden;
   overflow-wrap: anywhere;
 }
+.tooltip-sub {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.tooltip-result {
+  margin: 4px 0 0;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+  color: var(--text-2);
+  font-size: 10.5px;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
 .tooltip-time { display: block; margin-top: 4px; color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+
+/* Compact Directory / List View */
+.flow-list-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.list-root-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  text-align: left;
+  flex: none;
+}
+.list-root-card:hover { border-color: #818cf8; }
+.list-root-card.current { border-color: #4f46e5; background: #eef2ff; }
+.list-role-dot.main {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #4f46e5;
+  flex: none;
+}
+.list-root-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.list-root-title { font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list-root-meta { font-size: 10.5px; color: var(--muted); }
+
+.list-waves { display: flex; flex-direction: column; gap: 5px; }
+.list-single-wave { display: flex; flex-direction: column; gap: 4px; }
+
+.list-fold-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px dashed var(--border-strong, var(--border));
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  text-align: left;
+}
+.list-fold-btn:hover { border-color: var(--accent); background: var(--surface); color: var(--text); }
+.fold-plus {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--muted);
+  font-weight: 700;
+  font-size: 13px;
+  flex: none;
+}
+.fold-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.fold-body strong { font-size: 11.5px; font-weight: 600; }
+.fold-body small { font-size: 10.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.list-parallel-group {
+  padding: 6px;
+  border: 1px dashed var(--border-strong, var(--border));
+  border-radius: 9px;
+  background: rgba(99, 102, 241, 0.035);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.list-parallel-group.running,
+.list-parallel-group.active { border-color: #818cf8; background: rgba(79, 70, 229, 0.055); }
+.list-parallel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #4f46e5;
+}
+.list-parallel-items { display: flex; flex-direction: column; gap: 4px; }
+
+.list-stage-btn {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  padding: 6px 9px 6px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  overflow: hidden;
+}
+.list-stage-btn:hover { border-color: var(--border-strong, var(--border)); }
+.list-stage-btn.current { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+.list-stage-btn.browser_agent.current { border-color: #0284c7; background: #e0f2fe; }
+.list-stage-btn.code_agent.current { border-color: #059669; background: #ecfdf5; }
+.list-stage-btn.agent.current { border-color: #7c3aed; background: #f5f3ff; }
+.list-accent {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 3px;
+}
+.list-stage-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.list-row-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.list-role-tag { font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.list-seq {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.list-state {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.list-state.live { background: #dcfce7; color: #15803d; }
+.list-state.cur { background: var(--surface); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
+.list-state.muted { background: var(--surface-2); color: var(--muted); font-weight: 500; }
+.list-time {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.list-summary {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.list-nested {
+  margin-left: 14px;
+  padding-left: 8px;
+  border-left: 1.5px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.list-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 24px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 9px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.list-empty p { margin: 0; }
 </style>

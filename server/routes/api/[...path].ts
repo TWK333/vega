@@ -37,6 +37,7 @@ import { CLIENT_BODY_LIMIT } from "../../core/client-socket";
 import { installBrowserExtension } from "../../core/local-extension";
 import { assert, filterAsync, object, type Obj } from "../../core/util";
 import { parseStage, Context } from "../../core/context";
+import { loadTaskBrief } from "../../core/phase-context";
 import { maskedConfig, mergeSecrets, modelEntries } from "../../core/config";
 import type { Session } from "../../core/store";
 import type { ChatTaskRef } from "../../../shared/chat-quote";
@@ -57,19 +58,36 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
   const store = engine.store, key = session.id;
   const history = await chatHistory(store, key, query);
   const parentId = session.spawnParent || session.phaseParent || (session.agentChild || session.phaseRole ? session.stageSource : undefined);
+  const rootId = parentId || key;
   const parent = parentId && parentId !== key ? await store.session(parentId).catch(() => undefined) : undefined;
-  const siblings = await store.sessionsByStageSource(parentId || key);
-  const agentSessions = siblings.filter((item) => item.agentChild || item.phaseRole).map((item) => ({
-    id: item.id,
-    title: item.title,
-    agentName: item.agentName,
-    phaseRole: item.phaseRole,
-    phaseSeq: item.phaseSeq,
-    parentId: item.spawnParent || item.phaseParent || item.stageSource,
-    status: engine.active.has(item.id) ? "running" : "idle",
-    running: engine.active.has(item.id),
-    updated: item.createdAt,
-  }));
+  const [siblings, brief] = await Promise.all([
+    store.sessionsByStageSource(rootId),
+    loadTaskBrief(store, rootId).catch(() => undefined),
+  ]);
+  const briefBySession = new Map((brief?.phases || []).map((entry) => [entry.phaseSession, entry]));
+  const agentSessions = siblings.filter((item) => item.agentChild || item.phaseRole).map((item) => {
+    const isActive = engine.active.has(item.id);
+    const briefEntry = briefBySession.get(item.id);
+    const taskSummary = item.phaseTask || briefEntry?.taskSummary || "";
+    const resultSummary = briefEntry?.resultSummary
+      ? briefEntry.resultSummary.replace(/\s+/g, " ").trim().slice(0, 200)
+      : "";
+    return {
+      id: item.id,
+      title: item.title,
+      agentName: item.agentName,
+      phaseRole: item.phaseRole,
+      phaseSeq: item.phaseSeq,
+      phaseCallId: item.phaseCallId,
+      ...(taskSummary ? { taskSummary } : {}),
+      ...(resultSummary ? { resultSummary } : {}),
+      ...(briefEntry?.status && !isActive ? { phaseStatus: briefEntry.status } : {}),
+      parentId: item.spawnParent || item.phaseParent || item.stageSource,
+      status: isActive ? "running" : "idle",
+      running: isActive,
+      updated: item.createdAt,
+    };
+  });
   // Full session export (unpaginated): include isolated child phase transcripts alongside the coordinator transcript.
   const fullExport = !query.has("limit") && !query.has("before") && !query.has("after");
   const childPhases = fullExport && !session.phaseRole ? siblings.filter((item) => item.phaseRole) : [];

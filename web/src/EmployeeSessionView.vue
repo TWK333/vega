@@ -178,6 +178,22 @@ const stages = computed(() => {
   const current = rec.session;
   const parent = rec.parentSession;
   const agents = rec.agentSessions || [];
+  const callTaskById = new Map();
+  const callTaskBySeq = new Map();
+  for (const m of messages.value || []) {
+    if (m?.role === "assistant" && Array.isArray(m.calls)) {
+      for (const c of m.calls) {
+        if ((c?.name === "code_agent" || c?.name === "browser_agent") && typeof c.arguments?.task === "string") {
+          const summary = c.arguments.task.replace(/\s+/g, " ").trim().slice(0, 160);
+          if (!summary) continue;
+          if (c.id) callTaskById.set(c.id, summary);
+          if (Number.isFinite(m.seq) && !callTaskBySeq.has(`${c.name}:${m.seq}`)) {
+            callTaskBySeq.set(`${c.name}:${m.seq}`, summary);
+          }
+        }
+      }
+    }
+  }
   const items = [];
   const main = parent || (current.agentChild || current.phaseRole ? null : current);
   if (main) {
@@ -195,12 +211,20 @@ const stages = computed(() => {
   }
   for (const agent of agents) {
     if (items.some((item) => item.id === agent.id)) continue;
+    const role = agent.phaseRole || "agent";
     const label = agent.phaseRole ? `${agent.phaseRole === "code_agent" ? "编码" : "浏览器"} #${agent.phaseSeq || ""}` : (agent.title || agent.agentName || "分身");
+    const taskSummary = agent.taskSummary
+      || (agent.phaseCallId ? callTaskById.get(agent.phaseCallId) : "")
+      || (agent.phaseRole && Number.isFinite(agent.phaseSeq) ? callTaskBySeq.get(`${role}:${agent.phaseSeq}`) : "")
+      || "";
     items.push({
       id: agent.id,
       title: label,
       fullTitle: agent.title || label,
-      kind: agent.phaseRole || "agent",
+      taskSummary,
+      resultSummary: agent.resultSummary || "",
+      phaseStatus: agent.phaseStatus || "",
+      kind: role,
       phaseSeq: Number.isFinite(agent.phaseSeq) ? agent.phaseSeq : null,
       parentId: agent.parentId || null,
       status: agent.id === current.id ? (running.value ? "running" : agent.status) : agent.status,
@@ -216,6 +240,7 @@ const stages = computed(() => {
       id: current.id,
       title: label,
       fullTitle: current.title || label,
+      taskSummary: current.phaseTask || "",
       kind: current.phaseRole || "agent",
       phaseSeq: Number.isFinite(current.phaseSeq) ? current.phaseSeq : null,
       parentId: current.spawnParent || current.phaseParent || current.stageSource || null,

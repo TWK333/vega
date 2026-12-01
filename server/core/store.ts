@@ -137,6 +137,7 @@ export type Session = {
   phaseRole?: "code_agent" | "browser_agent";
   phaseSeq?: number;
   phaseCallId?: string;
+  phaseTask?: string;
   createdAt: number;
 };
 export type AgentPhase = { seq: number; name: "code_agent" | "browser_agent"; callId?: string };
@@ -620,16 +621,19 @@ export class Store {
     model: string,
     seq: number,
     callId?: string,
+    taskSummary?: string,
   ) {
     const label = role === "code_agent" ? "编码阶段" : "浏览器阶段";
+    const summary = typeof taskSummary === "string" ? taskSummary.replace(/\s+/g, " ").trim().slice(0, 160) : "";
     return await this.newSession({
       cwd: source.cwd,
-      title: `[${label}] ${source.title}`,
+      title: summary ? `[${label}] ${summary}` : `[${label}] ${source.title}`,
       stageSource: source.id,
       phaseParent: source.id,
       phaseRole: role,
       phaseSeq: seq,
       ...(callId ? { phaseCallId: callId } : {}),
+      ...(summary ? { phaseTask: summary } : {}),
       ownerId: source.ownerId,
       employeeId: source.employeeId,
       taskId: source.taskId,

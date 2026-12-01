@@ -6,7 +6,15 @@ import { computed, nextTick, reactive, ref } from "vue";
 import { CHAT_PAGE_SIZE, mergeMessages } from "../web/src/chat-history.js";
 import { conversationTurns } from "../web/src/conversation.js";
 import { filesArchiveBase } from "../web/src/markdown.js";
-import { HORIZONTAL_THRESHOLD, hitTestStageNode, layoutStageFlow, resolveFlowDirection } from "../web/src/stage-flow.js";
+import {
+  HORIZONTAL_THRESHOLD,
+  buildStageList,
+  filterStages,
+  hitTestStageNode,
+  layoutStageFlow,
+  resolveFlowDirection,
+  stageSummaryText,
+} from "../web/src/stage-flow.js";
 
 const source = readFileSync("web/src/EmployeeSessionView.vue", "utf8");
 function mount(api: any) {
@@ -269,4 +277,107 @@ test("stage flow tree adapts left-to-right vs top-to-bottom and groups concurren
   assert.equal(horiz.currentNode?.id, "c29");
   assert.equal(horiz.hasRunning, true);
   assert(source.includes("<StageFlowTree"));
+});
+
+test("stage flow filtering, history folding, compact density, list view, and static rendering handle large sessions cleanly", () => {
+  const manyStages: any[] = [
+    { id: "root", title: "大型发布核查任务", kind: "main", status: "idle", current: false, updated: 1000 },
+  ];
+  for (let i = 1; i <= 40; i++) {
+    const seq = 900 + i * 2;
+    const isCode = i % 3 === 0;
+    manyStages.push({
+      id: `s-${i}`,
+      title: `${isCode ? "编码" : "浏览器"} #${seq}`,
+      fullTitle: `[${isCode ? "编码阶段" : "浏览器阶段"}] 大型发布核查任务`,
+      taskSummary: isCode ? `修复模块 ${i} 的单测失败` : `检查页面 ${i} 登录态与数据渲染`,
+      resultSummary: i === 25 ? "已定位到接口超时根因" : "",
+      kind: isCode ? "code_agent" : "browser_agent",
+      phaseSeq: seq,
+      status: i === 40 ? "running" : "idle",
+      updated: 1_700_000_000_000 + i * 60_000,
+      current: i === 40,
+    });
+  }
+  // Add a concurrent sibling on #930 (i = 15) and a nested sub-agent under s-39
+  manyStages.push({
+    id: "s-15-par",
+    title: "浏览器 #930",
+    taskSummary: "并发抓包核对控制台报错",
+    kind: "browser_agent",
+    phaseSeq: 930,
+    status: "idle",
+    updated: 1_700_000_000_000 + 15 * 60_000 + 500,
+  });
+  manyStages.push({
+    id: "sub-39",
+    title: "子分身校验",
+    taskSummary: "核对截图产物",
+    kind: "agent",
+    parentId: "s-39",
+    status: "idle",
+    updated: 1_700_000_000_000 + 39 * 60_000 + 500,
+  });
+
+  // 1) Real filtering by role, seq, keyword, parallel, running, and nested ancestor preservation
+  const onlyCode = filterStages(manyStages, { kind: "code_agent" });
+  assert(onlyCode.some((s: any) => s.id === "root"), "root stays anchored");
+  assert(onlyCode.filter((s: any) => s.id !== "root").every((s: any) => s.kind === "code_agent"));
+
+  const bySeq = filterStages(manyStages, { query: "#950" });
+  assert.deepEqual(bySeq.map((s: any) => s.id), ["root", "s-25"]);
+
+  const byResult = filterStages(manyStages, { query: "接口超时" });
+  assert.deepEqual(byResult.map((s: any) => s.id), ["root", "s-25"]);
+
+  const byNested = filterStages(manyStages, { query: "截图产物" });
+  assert.deepEqual(byNested.map((s: any) => s.id), ["root", "s-39", "sub-39"], "matching nested stage retains its parent chain");
+
+  const parOnly = filterStages(manyStages, { onlyParallel: true });
+  assert.deepEqual(parOnly.map((s: any) => s.id), ["root", "s-15", "s-15-par"]);
+
+  const runOnly = filterStages(manyStages, { onlyRunning: true });
+  assert.deepEqual(runOnly.map((s: any) => s.id), ["root", "s-40"]);
+
+  // 2) History folding + selective chunk expansion + compact density dramatically reduce height
+  const fullVert = layoutStageFlow(manyStages, { width: 320, height: 600, direction: "vertical", collapseHistory: false, compact: false });
+  const compactVert = layoutStageFlow(manyStages, { width: 320, height: 600, direction: "vertical", collapseHistory: false, compact: true });
+  const foldedVert = layoutStageFlow(manyStages, { width: 320, height: 600, direction: "vertical", collapseHistory: true, compact: true });
+
+  assert(compactVert.height < fullVert.height, "compact layout reduces total canvas height");
+  assert(foldedVert.height < compactVert.height * 0.45, "folding historical waves dramatically eliminates endless scrolling");
+  assert(foldedVert.collapsedStageCount >= 25, "older historical stages are folded");
+  const collapsedNodes = foldedVert.nodes.filter((n: any) => n.kind === "collapsed");
+  assert(collapsedNodes.length >= 2, "large history splits into manageable chunks");
+  assert(foldedVert.nodes.some((n: any) => n.id === "s-40"), "running/tail stage stays visible");
+
+  // Expanding a single collapsed chunk reveals its stages while leaving other chunks folded
+  const firstChunk: any = collapsedNodes[0];
+  const partiallyExpanded = layoutStageFlow(manyStages, {
+    width: 320,
+    height: 600,
+    direction: "vertical",
+    collapseHistory: true,
+    expandedChunks: new Set([firstChunk.chunkKey]),
+    compact: true,
+  });
+  assert(partiallyExpanded.collapsedStageCount < foldedVert.collapsedStageCount);
+  assert(partiallyExpanded.collapsedStageCount > 0, "remaining history chunks stay folded");
+
+  // 3) Directory/list view supports newest-first ordering and history folding
+  const listView = buildStageList(manyStages, { newestFirst: true, collapseHistory: true });
+  assert.equal(listView.root?.id, "root");
+  assert.equal(listView.waves[0].collapsed, false);
+  assert.equal(listView.waves[0].items[0].id, "s-40", "newestFirst puts the latest/running stage at the very top");
+  assert(listView.waves.some((w: any) => w.collapsed), "list view also folds historical chunks");
+  assert.equal(stageSummaryText(manyStages[1], "大型发布核查任务"), "检查页面 1 登录态与数据渲染");
+
+  // 4) StageFlowTree.vue is purely static (no animation loops/pulses) and exposes large-session controls
+  const treeSource = readFileSync("web/src/StageFlowTree.vue", "utf8");
+  assert(!treeSource.includes("ensureLoop"), "no continuous animation loop");
+  assert(!treeSource.includes("Math.sin"), "no pulsing glow animation");
+  assert(!treeSource.includes("flowT"), "no moving edge-particle animation");
+  assert(!treeSource.includes("animScrollTarget"), "no animated scroll easing loop");
+  assert(treeSource.includes("buildStageList") && treeSource.includes("filterStages"));
+  assert(treeSource.includes("collapseHistory") && treeSource.includes("newestFirst"));
 });

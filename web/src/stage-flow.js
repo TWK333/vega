@@ -1,21 +1,30 @@
 /**
- * Pure adaptive execution-flow tree layout for Canvas rendering.
- * - Supports `"auto"` (switches to left-to-right when width >= HORIZONTAL_THRESHOLD, otherwise top-to-bottom),
+ * Pure adaptive execution-flow tree layout and filtering/list helpers.
+ * - Supports `"auto"` (switches to left-to-right when width >= HORIZONTAL_THRESHOLD and landscape),
  *   `"horizontal"` (LR), and `"vertical"` (TB).
  * - Represents concurrent stages (sharing the same `phaseSeq`) as explicit fork/merge parallel groups
  *   (side-by-side in TB mode, stacked vertically in LR mode) with dashed group bounds.
  * - Nests child sub-agents underneath their parent stage.
+ * - Supports real stage filtering/search, compact density, and collapsible historical wave buckets
+ *   so large sessions with dozens/hundreds of stages stay easy to navigate without endless scrolling.
  */
 
 export const NODE_H = 44;
+export const COMPACT_NODE_H = 38;
+export const COLLAPSED_NODE_H = 32;
 export const ROOT_H = 50;
+export const COMPACT_ROOT_H = 44;
 export const PAD_X = 16;
-export const PAD_Y = 18;
+export const PAD_Y = 16;
 export const WAVE_GAP = 22;
+export const COMPACT_WAVE_GAP = 10;
 export const FORK_GAP = 10;
 export const MERGE_DROP = 18;
+export const COMPACT_MERGE_DROP = 12;
 export const SPINE_X = 24;
 export const HORIZONTAL_THRESHOLD = 520;
+export const DEFAULT_KEEP_TAIL = 8;
+export const DEFAULT_FOLD_CHUNK = 20;
 
 // Horizontal (LR) metrics
 const H_NODE_W = 158;
@@ -26,14 +35,47 @@ const H_FORK_LEAD = 22;
 const H_MERGE_TRAIL = 22;
 const H_ROW_GAP = 12;
 
+const ROLE_SEARCH_LABELS = {
+  main: "主控",
+  browser_agent: "浏览器",
+  code_agent: "编码",
+  agent: "分身",
+};
+
 function isRunning(stage) {
   return stage?.status === "running" || stage?.status === "working" || stage?.running === true;
 }
 
+function stageKind(stage) {
+  return stage?.kind || stage?.phaseRole || "agent";
+}
+
 function shortTitle(stage) {
   const raw = String(stage.title || "").trim();
-  if (stage.kind === "main") return raw || "主控会话";
-  return raw || (stage.kind === "code_agent" ? "编码" : stage.kind === "browser_agent" ? "浏览器" : "分身");
+  const kind = stageKind(stage);
+  if (kind === "main") return raw || "主控会话";
+  return raw || (kind === "code_agent" ? "编码" : kind === "browser_agent" ? "浏览器" : "分身");
+}
+
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/** Format a timestamp as Beijing HH:MM:SS reliably without locale padding quirks. */
+export function formatStageTime(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  return new Date(n + BEIJING_OFFSET_MS).toISOString().slice(11, 19);
+}
+
+/** Extract meaningful task caption from a stage, preferring explicit `taskSummary` and stripping redundant prefixes. */
+export function stageSummaryText(stage, rootTitle = "") {
+  const explicit = String(stage?.taskSummary || "").replace(/\s+/g, " ").trim();
+  if (explicit) return explicit;
+  const full = String(stage?.fullTitle || stage?.title || "").replace(/\s+/g, " ").trim();
+  const cleaned = full.replace(/^\[(?:浏览器|编码)阶段\]\s*/, "").trim();
+  if (!cleaned) return "";
+  if (/^(?:浏览器|编码|分身)(?:阶段)?(?:\s*#?\d+)?$/.test(cleaned)) return "";
+  if (rootTitle && cleaned === String(rootTitle).replace(/\s+/g, " ").trim()) return "";
+  return cleaned;
 }
 
 function orderCompare(a, b) {
@@ -63,11 +105,93 @@ export function resolveFlowDirection(width, height = 0, requested = "auto") {
   return Number(width) >= HORIZONTAL_THRESHOLD ? "horizontal" : "vertical";
 }
 
+/**
+ * Filter stages by role kind, running state, parallel wave membership, and text/#seq query.
+ * Always keeps the root (`main`) stage and ancestor chains of matched nested sub-agents.
+ * @param {Array<object>} rawStages
+ * @param {{ kind?: string, query?: string, onlyParallel?: boolean, onlyRunning?: boolean }} [criteria]
+ */
+export function filterStages(rawStages, criteria = {}) {
+  const list = rawStages || [];
+  if (!list.length) return [];
+  const kind = String(criteria.kind || "").trim();
+  const query = String(criteria.query || "").trim().toLowerCase();
+  const onlyParallel = Boolean(criteria.onlyParallel);
+  const onlyRunning = Boolean(criteria.onlyRunning);
+  if (!kind && !query && !onlyParallel && !onlyRunning) return list;
+
+  const root = list.find((s) => stageKind(s) === "main") || list[0];
+  const byId = new Map(list.map((s) => [s.id, s]));
+
+  // Detect parallel phaseSeqs among top-level (non-nested) children
+  const seqCounts = new Map();
+  for (const s of list) {
+    if (s.id === root.id) continue;
+    if (s.parentId && s.parentId !== root.id && byId.has(s.parentId)) continue;
+    if (Number.isFinite(s.phaseSeq)) {
+      seqCounts.set(s.phaseSeq, (seqCounts.get(s.phaseSeq) || 0) + 1);
+    }
+  }
+  const parallelSeqs = new Set([...seqCounts.entries()].filter(([, n]) => n > 1).map(([seq]) => seq));
+
+  const querySeqMatch = /^#?(\d+)$/.exec(query);
+  const queryNum = querySeqMatch ? Number(querySeqMatch[1]) : null;
+
+  const matchesStage = (s) => {
+    const k = stageKind(s);
+    if (kind) {
+      if (kind === "agent") {
+        if (k === "main" || k === "browser_agent" || k === "code_agent") return false;
+      } else if (k !== kind) {
+        return false;
+      }
+    }
+    if (onlyRunning && !isRunning(s)) return false;
+    if (onlyParallel) {
+      if (!Number.isFinite(s.phaseSeq) || !parallelSeqs.has(s.phaseSeq)) return false;
+    }
+    if (query) {
+      const seqStr = Number.isFinite(s.phaseSeq) ? String(s.phaseSeq) : "";
+      if (queryNum !== null && Number.isFinite(s.phaseSeq) && s.phaseSeq === queryNum) return true;
+      const haystack = [
+        s.title,
+        s.fullTitle,
+        s.taskSummary,
+        s.resultSummary,
+        ROLE_SEARCH_LABELS[k] || ROLE_SEARCH_LABELS.agent,
+        seqStr ? `#${seqStr}` : "",
+        seqStr,
+        formatStageTime(s.updated),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(query)) return false;
+    }
+    return true;
+  };
+
+  const keptIds = new Set([root.id]);
+  for (const s of list) {
+    if (s.id === root.id) continue;
+    if (!matchesStage(s)) continue;
+    let cur = s;
+    const guard = new Set();
+    while (cur && !guard.has(cur.id)) {
+      guard.add(cur.id);
+      keptIds.add(cur.id);
+      cur = cur.parentId ? byId.get(cur.parentId) : null;
+    }
+  }
+
+  return list.filter((s) => keptIds.has(s.id));
+}
+
 function buildWaves(rawStages) {
   const stages = (rawStages || []).map((s, i) => ({
     ...s,
     _index: i,
-    kind: s.kind || (s.phaseRole || "agent"),
+    kind: stageKind(s),
     running: isRunning(s),
     current: Boolean(s.current),
     label: shortTitle(s),
@@ -107,6 +231,9 @@ function buildWaves(rawStages) {
   const currentId = stages.find((s) => s.current)?.id || rootStage.id;
   const containsCurrent = (item) =>
     item.id === currentId || (nestedByParent.get(item.id) || []).some(containsCurrent);
+  const containsRunning = (item) =>
+    item.running || (nestedByParent.get(item.id) || []).some(containsRunning);
+
   let activeWaveIndex = -1;
   for (let wi = 0; wi < waves.length; wi++) {
     if (waves[wi].items.some(containsCurrent)) {
@@ -115,11 +242,212 @@ function buildWaves(rawStages) {
     }
   }
 
-  return { stages, rootStage, nestedByParent, waves, currentId, activeWaveIndex, containsCurrent };
+  return { stages, rootStage, nestedByParent, waves, currentId, activeWaveIndex, containsCurrent, containsRunning };
 }
 
-function layoutVertical(built, viewportWidth) {
-  const { rootStage, nestedByParent, waves, currentId, activeWaveIndex, containsCurrent } = built;
+function countNestedStages(item, nestedByParent) {
+  const children = nestedByParent.get(item.id) || [];
+  let total = 1;
+  for (const c of children) total += countNestedStages(c, nestedByParent);
+  return total;
+}
+
+function collectKinds(item, nestedByParent, tally) {
+  if (item.kind === "browser_agent") tally.browser_agent++;
+  else if (item.kind === "code_agent") tally.code_agent++;
+  else if (item.kind !== "main") tally.agent++;
+  for (const c of nestedByParent.get(item.id) || []) collectKinds(c, nestedByParent, tally);
+}
+
+/**
+ * Partition waves into expanded waves and collapsible historical chunks when `collapseHistory` is enabled.
+ */
+function foldHistoricalWaves(built, opts) {
+  const { waves, activeWaveIndex, nestedByParent, containsRunning } = built;
+  const collapseHistory = Boolean(opts.collapseHistory);
+  const keepTail = Math.max(2, Number(opts.keepTail) || DEFAULT_KEEP_TAIL);
+  const chunkSize = Math.max(5, Number(opts.chunkSize) || DEFAULT_FOLD_CHUNK);
+  const expandedSet = opts.expandedChunks instanceof Set
+    ? opts.expandedChunks
+    : new Set(Array.isArray(opts.expandedChunks) ? opts.expandedChunks : []);
+
+  // Determine which wave indices can be folded (outside tail, not running, not adjacent to current wave)
+  const foldableFlags = waves.map((wave, wi) => {
+    if (wi >= waves.length - keepTail) return false;
+    if (wave.items.some(containsRunning)) return false;
+    if (activeWaveIndex >= 0 && Math.abs(wi - activeWaveIndex) <= 1) return false;
+    return true;
+  });
+
+  // Count how many waves belong to runs of >= 3 foldable waves
+  let foldableWaveCount = 0;
+  let runStart = -1;
+  const foldableRuns = [];
+  for (let wi = 0; wi <= waves.length; wi++) {
+    if (wi < waves.length && foldableFlags[wi]) {
+      if (runStart < 0) runStart = wi;
+    } else if (runStart >= 0) {
+      const len = wi - runStart;
+      if (len >= 3) {
+        foldableWaveCount += len;
+        foldableRuns.push([runStart, wi]);
+      }
+      runStart = -1;
+    }
+  }
+
+  if (!collapseHistory || !foldableRuns.length) {
+    return {
+      entries: waves.map((wave, wi) => ({ collapsed: false, wave, origIndex: wi })),
+      foldableWaveCount,
+      collapsedStageCount: 0,
+      collapsedChunks: [],
+    };
+  }
+
+  const runByStart = new Map(foldableRuns.map(([start, end]) => [start, end]));
+  const entries = [];
+  const collapsedChunks = [];
+  let collapsedStageCount = 0;
+
+  let wi = 0;
+  while (wi < waves.length) {
+    const runEnd = runByStart.get(wi);
+    if (runEnd == null) {
+      entries.push({ collapsed: false, wave: waves[wi], origIndex: wi });
+      wi++;
+      continue;
+    }
+
+    for (let cStart = wi; cStart < runEnd; ) {
+      const remaining = runEnd - cStart;
+      const cEnd = remaining <= chunkSize + 3 ? runEnd : cStart + chunkSize;
+      const slice = waves.slice(cStart, cEnd);
+      const firstItem = slice[0].items[0];
+      const lastWave = slice[slice.length - 1];
+      const lastItem = lastWave.items[lastWave.items.length - 1];
+      const chunkKey = `${firstItem.id}:${lastItem.id}`;
+
+      if (expandedSet.has(chunkKey)) {
+        for (let k = cStart; k < cEnd; k++) {
+          entries.push({ collapsed: false, wave: waves[k], origIndex: k });
+        }
+        cStart = cEnd;
+        continue;
+      }
+
+      let stageCount = 0;
+      let seqStart = null;
+      let seqEnd = null;
+      let timeStart = 0;
+      let timeEnd = 0;
+      let parallelWaves = 0;
+      const kinds = { browser_agent: 0, code_agent: 0, agent: 0 };
+      for (const w of slice) {
+        if (w.items.length > 1) parallelWaves++;
+        for (const item of w.items) {
+          stageCount += countNestedStages(item, nestedByParent);
+          collectKinds(item, nestedByParent, kinds);
+          if (Number.isFinite(item.phaseSeq)) {
+            if (seqStart === null || item.phaseSeq < seqStart) seqStart = item.phaseSeq;
+            if (seqEnd === null || item.phaseSeq > seqEnd) seqEnd = item.phaseSeq;
+          }
+          const ts = Number(item.updated || 0);
+          if (ts > 0) {
+            if (!timeStart || ts < timeStart) timeStart = ts;
+            if (!timeEnd || ts > timeEnd) timeEnd = ts;
+          }
+        }
+      }
+
+      collapsedStageCount += stageCount;
+      const chunkInfo = {
+        collapsed: true,
+        chunkKey,
+        id: `fold-${chunkKey}`,
+        origStart: cStart,
+        origEnd: cEnd - 1,
+        waveCount: slice.length,
+        stageCount,
+        seqStart,
+        seqEnd,
+        timeStart,
+        timeEnd,
+        parallelWaves,
+        kinds,
+      };
+      entries.push(chunkInfo);
+      collapsedChunks.push(chunkInfo);
+      cStart = cEnd;
+    }
+
+    wi = runEnd;
+  }
+
+  return { entries, foldableWaveCount, collapsedStageCount, collapsedChunks };
+}
+
+/**
+ * Structured wave list for compact directory/list view (mirrors flow wave grouping, nesting & optional history folding).
+ * @param {Array<object>} rawStages
+ * @param {{ newestFirst?: boolean, collapseHistory?: boolean, keepTail?: number, chunkSize?: number, expandedChunks?: Set<string> | string[] }} [opts]
+ */
+export function buildStageList(rawStages, opts = {}) {
+  const built = buildWaves(rawStages);
+  if (!built) return { root: null, waves: [], foldableWaveCount: 0, collapsedStageCount: 0 };
+  const { rootStage, nestedByParent, containsCurrent, containsRunning } = built;
+  const { entries, foldableWaveCount, collapsedStageCount } = foldHistoricalWaves(built, opts);
+
+  const attachChildren = (item) => ({
+    ...item,
+    summary: stageSummaryText(item, rootStage.fullTitle),
+    children: (nestedByParent.get(item.id) || []).map(attachChildren),
+  });
+
+  const listWaves = entries.map((entry) => {
+    if (entry.collapsed) {
+      return {
+        ...entry,
+        key: entry.id,
+      };
+    }
+    const { wave, origIndex } = entry;
+    const items = wave.items.map(attachChildren);
+    return {
+      collapsed: false,
+      key: `wave-${wave.seq ?? origIndex}-${items[0]?.id || origIndex}`,
+      seq: wave.seq,
+      parallel: items.length > 1,
+      running: wave.items.some(containsRunning),
+      hasCurrent: wave.items.some(containsCurrent),
+      items,
+    };
+  });
+
+  if (opts.newestFirst) listWaves.reverse();
+
+  return {
+    root: {
+      ...rootStage,
+      summary: stageSummaryText(rootStage),
+    },
+    waves: listWaves,
+    foldableWaveCount,
+    collapsedStageCount,
+  };
+}
+
+function layoutVertical(built, viewportWidth, opts = {}) {
+  const { rootStage, nestedByParent, currentId, activeWaveIndex, containsCurrent } = built;
+  const { entries, foldableWaveCount, collapsedStageCount, collapsedChunks } = foldHistoricalWaves(built, opts);
+
+  const compact = Boolean(opts.compact);
+  const nodeH = compact ? COMPACT_NODE_H : NODE_H;
+  const rootH = compact ? COMPACT_ROOT_H : ROOT_H;
+  const waveGap = compact ? COMPACT_WAVE_GAP : WAVE_GAP;
+  const mergeDrop = compact ? COMPACT_MERGE_DROP : MERGE_DROP;
+  const nestedGap = compact ? 6 : 10;
+
   const nodes = [];
   const edges = [];
   const junctions = [];
@@ -136,20 +464,21 @@ function layoutVertical(built, viewportWidth) {
     kind: rootStage.kind,
     label: rootStage.label,
     fullTitle: rootStage.fullTitle,
+    summary: stageSummaryText(rootStage),
     seq: null,
     running: rootStage.running,
     current: rootStage.current,
     x: PAD_X,
     y: PAD_Y,
     w: rootW,
-    h: ROOT_H,
+    h: rootH,
     depth: 0,
     parallel: false,
   };
   nodes.push(rootNode);
   nodeById.set(rootNode.id, rootNode);
 
-  let cursorY = rootNode.y + rootNode.h + WAVE_GAP;
+  let cursorY = rootNode.y + rootNode.h + waveGap;
   let lastSpineY = rootNode.y + rootNode.h;
   let maxX = rootNode.x + rootNode.w + PAD_X;
 
@@ -165,13 +494,14 @@ function layoutVertical(built, viewportWidth) {
         kind: child.kind,
         label: child.label,
         fullTitle: child.fullTitle,
+        summary: stageSummaryText(child, rootStage.fullTitle),
         seq: Number.isFinite(child.phaseSeq) ? child.phaseSeq : null,
         running: child.running,
         current: child.current,
         x,
         y,
         w,
-        h: NODE_H - 4,
+        h: Math.max(32, nodeH - 4),
         depth,
         parallel: false,
       };
@@ -194,14 +524,88 @@ function layoutVertical(built, viewportWidth) {
         to: { x: toX, y: toY },
       });
 
-      cursorY += node.h + 10;
+      cursorY += node.h + nestedGap;
       const grandChildren = nestedByParent.get(child.id);
       if (grandChildren?.length) placeNested(node, grandChildren, depth + 1);
     }
   };
 
-  for (let wi = 0; wi < waves.length; wi++) {
-    const wave = waves[wi];
+  for (let ei = 0; ei < entries.length; ei++) {
+    const entry = entries[ei];
+
+    if (entry.collapsed) {
+      const onActivePath = activeWaveIndex >= 0 && entry.origEnd <= activeWaveIndex;
+      const y = cursorY;
+      const node = {
+        id: entry.id,
+        stage: entry,
+        kind: "collapsed",
+        chunkKey: entry.chunkKey,
+        waveCount: entry.waveCount,
+        stageCount: entry.stageCount,
+        seqStart: entry.seqStart,
+        seqEnd: entry.seqEnd,
+        timeStart: entry.timeStart,
+        timeEnd: entry.timeEnd,
+        parallelWaves: entry.parallelWaves,
+        kinds: entry.kinds,
+        label: `已折叠 ${entry.stageCount} 个较早阶段`,
+        fullTitle: entry.seqStart !== null
+          ? `展开较早的 ${entry.stageCount} 个阶段（#${entry.seqStart} ~ #${entry.seqEnd}）`
+          : `展开较早的 ${entry.stageCount} 个阶段`,
+        summary: "",
+        seq: entry.seqStart,
+        running: false,
+        current: false,
+        x: contentLeft,
+        y,
+        w: maxCardW,
+        h: COLLAPSED_NODE_H,
+        depth: 1,
+        parallel: false,
+      };
+      nodes.push(node);
+      nodeById.set(node.id, node);
+      maxX = Math.max(maxX, node.x + node.w + PAD_X);
+
+      const midY = node.y + node.h / 2;
+      edges.push({
+        kind: "main",
+        type: "spine-faint",
+        active: onActivePath,
+        running: false,
+        from: { x: SPINE_X, y: lastSpineY },
+        c1: { x: SPINE_X, y: (lastSpineY + midY) / 2 },
+        c2: { x: SPINE_X, y: (lastSpineY + midY) / 2 },
+        to: { x: SPINE_X, y: midY },
+      });
+      edges.push({
+        kind: "collapsed",
+        type: "branch",
+        active: false,
+        running: false,
+        from: { x: SPINE_X, y: midY },
+        c1: { x: SPINE_X + 8, y: midY },
+        c2: { x: node.x - 8, y: midY },
+        to: { x: node.x, y: midY },
+      });
+      junctions.push({
+        x: SPINE_X,
+        y: midY,
+        kind: "main",
+        active: onActivePath,
+        running: false,
+        fork: false,
+        seq: null,
+      });
+
+      lastSpineY = midY;
+      cursorY = node.y + node.h + waveGap;
+      continue;
+    }
+
+    const wave = entry.wave;
+    const wi = entry.origIndex;
     const onActivePath = activeWaveIndex >= 0 && wi <= activeWaveIndex;
     const isParallel = wave.items.length > 1;
     const waveHasRunning = wave.items.some((i) => i.running);
@@ -215,13 +619,14 @@ function layoutVertical(built, viewportWidth) {
         kind: item.kind,
         label: item.label,
         fullTitle: item.fullTitle,
+        summary: stageSummaryText(item, rootStage.fullTitle),
         seq: Number.isFinite(item.phaseSeq) ? item.phaseSeq : null,
         running: item.running,
         current: item.current,
         x: contentLeft,
         y,
         w: maxCardW,
-        h: NODE_H,
+        h: nodeH,
         depth: 1,
         parallel: false,
       };
@@ -234,7 +639,7 @@ function layoutVertical(built, viewportWidth) {
         kind: "main",
         type: "spine",
         active: onActivePath,
-        running: waveHasRunning && wi === waves.length - 1,
+        running: waveHasRunning && ei === entries.length - 1,
         from: { x: SPINE_X, y: lastSpineY },
         c1: { x: SPINE_X, y: (lastSpineY + midY) / 2 },
         c2: { x: SPINE_X, y: (lastSpineY + midY) / 2 },
@@ -263,16 +668,16 @@ function layoutVertical(built, viewportWidth) {
       });
 
       lastSpineY = midY;
-      cursorY = node.y + node.h + WAVE_GAP;
+      cursorY = node.y + node.h + waveGap;
 
       const sub = nestedByParent.get(item.id);
       if (sub?.length) {
-        cursorY -= WAVE_GAP - 10;
+        cursorY -= Math.max(0, waveGap - nestedGap);
         placeNested(node, sub, 2);
-        cursorY += WAVE_GAP - 10;
+        cursorY += Math.max(0, waveGap - nestedGap);
       }
     } else {
-      const forkY = cursorY - 4;
+      const forkY = cursorY - 2;
       edges.push({
         kind: "main",
         type: "spine",
@@ -299,7 +704,7 @@ function layoutVertical(built, viewportWidth) {
       const groupPadBottom = 8;
       const innerW = Math.max(180, maxCardW - groupPadX * 2);
       const colW = Math.max(88, Math.floor((innerW - FORK_GAP * (cols - 1)) / cols));
-      const groupTop = forkY + 12;
+      const groupTop = forkY + 10;
       const rowTop = groupTop + groupPadTop;
       const placedInWave = [];
 
@@ -308,20 +713,21 @@ function layoutVertical(built, viewportWidth) {
         const col = idx % cols;
         const row = Math.floor(idx / cols);
         const x = contentLeft + groupPadX + col * (colW + FORK_GAP);
-        const y = rowTop + row * (NODE_H + 10);
+        const y = rowTop + row * (nodeH + 8);
         const node = {
           id: item.id,
           stage: item,
           kind: item.kind,
           label: item.label,
           fullTitle: item.fullTitle,
+          summary: stageSummaryText(item, rootStage.fullTitle),
           seq: Number.isFinite(item.phaseSeq) ? item.phaseSeq : null,
           running: item.running,
           current: item.current,
           x,
           y,
           w: colW,
-          h: NODE_H,
+          h: nodeH,
           depth: 1,
           parallel: true,
         };
@@ -358,7 +764,7 @@ function layoutVertical(built, viewportWidth) {
         active: wave.items.some(containsCurrent),
       });
 
-      const mergeY = groupBottom + MERGE_DROP;
+      const mergeY = groupBottom + mergeDrop;
       for (const node of placedInWave) {
         const fromX = node.x + node.w / 2;
         const fromY = node.y + node.h;
@@ -396,7 +802,7 @@ function layoutVertical(built, viewportWidth) {
       });
 
       lastSpineY = mergeY;
-      cursorY = mergeY + WAVE_GAP;
+      cursorY = mergeY + waveGap;
 
       for (const node of placedInWave) {
         const sub = nestedByParent.get(node.id);
@@ -415,22 +821,30 @@ function layoutVertical(built, viewportWidth) {
     parallelGroups,
     currentNode: nodeById.get(currentId) || rootNode,
     hasRunning: nodes.some((n) => n.running),
+    foldableWaveCount,
+    collapsedStageCount,
+    collapsedChunks,
   };
 }
 
-function layoutHorizontal(built, viewportWidth, viewportHeight) {
-  const { rootStage, nestedByParent, waves, currentId, activeWaveIndex, containsCurrent } = built;
+function layoutHorizontal(built, viewportWidth, viewportHeight, opts = {}) {
+  const { rootStage, nestedByParent, currentId, activeWaveIndex, containsCurrent } = built;
+  const { entries, foldableWaveCount, collapsedStageCount, collapsedChunks } = foldHistoricalWaves(built, opts);
+  const compact = Boolean(opts.compact);
+  const hNodeW = compact ? 142 : H_NODE_W;
+  const hWaveGap = compact ? 22 : H_WAVE_GAP;
+
   const nodes = [];
   const edges = [];
   const junctions = [];
   const parallelGroups = [];
   const nodeById = new Map();
 
-  // Compute maximum lane height across waves so the center spine sits nicely inside the viewport.
+  // Compute maximum lane height across expanded waves so the center spine sits nicely inside the viewport.
   let maxStackH = ROOT_H;
-  for (const wave of waves) {
-    if (wave.items.length > 1) {
-      const h = wave.items.length * H_NODE_H + (wave.items.length - 1) * H_ROW_GAP + 34;
+  for (const entry of entries) {
+    if (!entry.collapsed && entry.wave.items.length > 1) {
+      const h = entry.wave.items.length * H_NODE_H + (entry.wave.items.length - 1) * H_ROW_GAP + 34;
       if (h > maxStackH) maxStackH = h;
     }
   }
@@ -443,6 +857,7 @@ function layoutHorizontal(built, viewportWidth, viewportHeight) {
     kind: rootStage.kind,
     label: rootStage.label,
     fullTitle: rootStage.fullTitle,
+    summary: stageSummaryText(rootStage),
     seq: null,
     running: rootStage.running,
     current: rootStage.current,
@@ -459,15 +874,70 @@ function layoutHorizontal(built, viewportWidth, viewportHeight) {
   let cursorX = rootNode.x + rootNode.w;
   let maxY = rootNode.y + rootNode.h + PAD_Y;
 
-  for (let wi = 0; wi < waves.length; wi++) {
-    const wave = waves[wi];
+  for (let ei = 0; ei < entries.length; ei++) {
+    const entry = entries[ei];
+
+    if (entry.collapsed) {
+      const onActivePath = activeWaveIndex >= 0 && entry.origEnd <= activeWaveIndex;
+      const x = cursorX + hWaveGap;
+      const y = Math.round(spineY - COLLAPSED_NODE_H / 2);
+      const node = {
+        id: entry.id,
+        stage: entry,
+        kind: "collapsed",
+        chunkKey: entry.chunkKey,
+        waveCount: entry.waveCount,
+        stageCount: entry.stageCount,
+        seqStart: entry.seqStart,
+        seqEnd: entry.seqEnd,
+        timeStart: entry.timeStart,
+        timeEnd: entry.timeEnd,
+        parallelWaves: entry.parallelWaves,
+        kinds: entry.kinds,
+        label: `已折叠 ${entry.stageCount} 阶段`,
+        fullTitle: entry.seqStart !== null
+          ? `展开较早的 ${entry.stageCount} 个阶段（#${entry.seqStart} ~ #${entry.seqEnd}）`
+          : `展开较早的 ${entry.stageCount} 个阶段`,
+        summary: "",
+        seq: entry.seqStart,
+        running: false,
+        current: false,
+        x,
+        y,
+        w: hNodeW,
+        h: COLLAPSED_NODE_H,
+        depth: 1,
+        parallel: false,
+      };
+      nodes.push(node);
+      nodeById.set(node.id, node);
+
+      const midX = (cursorX + x) / 2;
+      edges.push({
+        kind: "main",
+        type: "spine-faint",
+        active: onActivePath,
+        running: false,
+        from: { x: cursorX, y: spineY },
+        c1: { x: midX, y: spineY },
+        c2: { x: midX, y: spineY },
+        to: { x: node.x, y: spineY },
+      });
+
+      cursorX = node.x + node.w;
+      maxY = Math.max(maxY, node.y + node.h + PAD_Y);
+      continue;
+    }
+
+    const wave = entry.wave;
+    const wi = entry.origIndex;
     const onActivePath = activeWaveIndex >= 0 && wi <= activeWaveIndex;
     const isParallel = wave.items.length > 1;
     const waveHasRunning = wave.items.some((i) => i.running);
 
     if (!isParallel) {
       const item = wave.items[0];
-      const x = cursorX + H_WAVE_GAP;
+      const x = cursorX + hWaveGap;
       const y = Math.round(spineY - H_NODE_H / 2);
       const node = {
         id: item.id,
@@ -475,12 +945,13 @@ function layoutHorizontal(built, viewportWidth, viewportHeight) {
         kind: item.kind,
         label: item.label,
         fullTitle: item.fullTitle,
+        summary: stageSummaryText(item, rootStage.fullTitle),
         seq: Number.isFinite(item.phaseSeq) ? item.phaseSeq : null,
         running: item.running,
         current: item.current,
         x,
         y,
-        w: H_NODE_W,
+        w: hNodeW,
         h: H_NODE_H,
         depth: 1,
         parallel: false,
@@ -524,12 +995,13 @@ function layoutHorizontal(built, viewportWidth, viewportHeight) {
             kind: child.kind,
             label: child.label,
             fullTitle: child.fullTitle,
+            summary: stageSummaryText(child, rootStage.fullTitle),
             seq: Number.isFinite(child.phaseSeq) ? child.phaseSeq : null,
             running: child.running,
             current: child.current,
             x: node.x + 12,
             y: subY,
-            w: H_NODE_W - 12,
+            w: hNodeW - 12,
             h: H_NODE_H - 4,
             depth: 2,
             parallel: false,
@@ -581,7 +1053,7 @@ function layoutHorizontal(built, viewportWidth, viewportHeight) {
       const groupX = forkX + 24;
       const groupY = Math.max(PAD_Y, Math.round(spineY - groupH / 2));
       const cardX = groupX + groupPadX;
-      const cardW = H_NODE_W;
+      const cardW = hNodeW;
       const placedInWave = [];
 
       for (let idx = 0; idx < wave.items.length; idx++) {
@@ -593,6 +1065,7 @@ function layoutHorizontal(built, viewportWidth, viewportHeight) {
           kind: item.kind,
           label: item.label,
           fullTitle: item.fullTitle,
+          summary: stageSummaryText(item, rootStage.fullTitle),
           seq: Number.isFinite(item.phaseSeq) ? item.phaseSeq : null,
           running: item.running,
           current: item.current,
@@ -673,13 +1146,25 @@ function layoutHorizontal(built, viewportWidth, viewportHeight) {
     parallelGroups,
     currentNode: nodeById.get(currentId) || rootNode,
     hasRunning: nodes.some((n) => n.running),
+    foldableWaveCount,
+    collapsedStageCount,
+    collapsedChunks,
   };
 }
 
 /**
  * Compute adaptive layout nodes, Bezier edges, parallel groups, and junction dots.
  * @param {Array<object>} rawStages
- * @param {{ width?: number, height?: number, direction?: 'auto' | 'horizontal' | 'vertical' }} [opts]
+ * @param {{
+ *   width?: number,
+ *   height?: number,
+ *   direction?: 'auto' | 'horizontal' | 'vertical',
+ *   collapseHistory?: boolean,
+ *   keepTail?: number,
+ *   chunkSize?: number,
+ *   expandedChunks?: Set<string> | string[],
+ *   compact?: boolean,
+ * }} [opts]
  */
 export function layoutStageFlow(rawStages, opts = {}) {
   const viewportWidth = Math.max(260, Number(opts.width) || 308);
@@ -697,11 +1182,13 @@ export function layoutStageFlow(rawStages, opts = {}) {
       parallelGroups: [],
       currentNode: null,
       hasRunning: false,
+      foldableWaveCount: 0,
+      collapsedStageCount: 0,
     };
   }
   return direction === "horizontal"
-    ? layoutHorizontal(built, viewportWidth, viewportHeight)
-    : layoutVertical(built, viewportWidth);
+    ? layoutHorizontal(built, viewportWidth, viewportHeight, opts)
+    : layoutVertical(built, viewportWidth, opts);
 }
 
 /**
