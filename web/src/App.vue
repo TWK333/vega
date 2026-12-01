@@ -19,6 +19,7 @@ import EmployeeSchedule from "./EmployeeSchedule.vue";
 import EmployeeThoughts from "./EmployeeThoughts.vue";
 import EmployeeMemories from "./EmployeeMemories.vue";
 import EmployeeSettings from "./EmployeeSettings.vue";
+import EmployeeSummonOverlay from "./EmployeeSummonOverlay.vue";
 import GroupChat from "./GroupChat.vue";
 import EmployeeCapabilities from "./EmployeeCapabilities.vue";
 import WorkPanel from "./WorkPanel.vue";
@@ -233,6 +234,7 @@ const employee = ref({
   employeeEvent = ref(null),
   employeeComposers = ref({}),
   creatingEmployee = ref(false),
+  summonedEmployee = ref(null),
   newEmployeeName = ref(""),
   newEmployeeInstruction = ref(""),
   employeeSession = ref(""),
@@ -687,6 +689,7 @@ function resetLogin() {
     sessionStorage.removeItem("vega:session:" + user.value?.id);
   } catch {}
   closeNavigation();
+  summonedEmployee.value = null;
   clientListReady.value = false;
   stopPresence();
   clearTimeout(employeeRefreshTimer);
@@ -1251,8 +1254,16 @@ async function createEmployee() {
     const created = await api("/employees", "POST", { name: newEmployeeName.value, instruction: newEmployeeInstruction.value, cwd: project.value });
     newEmployeeName.value = "";
     newEmployeeInstruction.value = "";
+    summonedEmployee.value = created;
     await chooseEmployee(created.id);
   }); } finally { employeeSaving.value = false; }
+}
+function finishSummon(openSettings = false) {
+  const targetId = summonedEmployee.value?.id;
+  summonedEmployee.value = null;
+  if (openSettings && targetId && selectedEmployee.value === targetId && employee.value.canManage) {
+    employeeTab.value = "settings";
+  }
 }
 async function deleteEmployee() {
   if (employeeDeleting.value || !employee.value.id) return;
@@ -1768,7 +1779,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
                 <li><Icon name="check" :size="14" />创建后即可接活，无需设置启用或工作时间</li>
                 <li><Icon name="check" :size="14" />独立的记忆、任务列表和浏览器会自动准备</li>
               </ul>
-              <div class="actions end"><button v-if="employees.length" type="button" class="ghost" @click="creatingEmployee = false">取消</button><button class="primary" :disabled="employeeSaving">{{ employeeSaving ? '正在创建…' : '创建热心市民' }}</button></div>
+              <div class="actions end"><button v-if="employees.length" type="button" class="ghost" @click="creatingEmployee = false">取消</button><button class="primary summon-submit-btn" :disabled="employeeSaving"><span v-if="!employeeSaving" class="summon-btn-star" aria-hidden="true">✦</span>{{ employeeSaving ? '正在召唤…' : '召唤热心市民' }}</button></div>
             </form>
           </div>
         </template>
@@ -1883,6 +1894,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
       <div v-if="error" class="toast error" role="alert"><Icon name="alert" :size="16" /><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭错误" @click="error = ''"><Icon name="close" :size="14" /></button></div>
       <div v-if="notice" class="toast notice" role="status"><Icon name="check" :size="16" /><span>{{ notice }}</span><button type="button" class="icon" aria-label="关闭提示" @click="notice = ''"><Icon name="close" :size="14" /></button></div>
     </div>
+    <EmployeeSummonOverlay v-if="summonedEmployee" :employee="summonedEmployee" @close="finishSummon(false)" @customize="finishSummon(true)" />
   </div>
 </template>
 
@@ -1908,6 +1920,9 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
 .create-facts { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; color: var(--text-2); font-size: 12px; }
 .create-facts li { display: flex; align-items: center; gap: 8px; }
 .create-facts .icon-svg { color: var(--ok); }
+.summon-submit-btn { position: relative; gap: 6px; padding: 0 16px; background: linear-gradient(135deg, #2b64e8 0%, #3878fb 55%, #5b5ef0 100%); border-color: #2b64e8; box-shadow: 0 2px 10px rgb(40 96 225 / 26%); }
+.summon-submit-btn:hover:not(:disabled) { background: linear-gradient(135deg, #2155cf 0%, #2f6ae8 55%, #4e51df 100%); border-color: #2155cf; box-shadow: 0 4px 16px rgb(40 96 225 / 34%); }
+.summon-btn-star { color: #ffe48a; font-size: 13px; line-height: 1; }
 .create-page .empty-state { width: 100%; max-width: 600px; }
 @media (max-width: 767px) {
   .employee-workspace > .page-scroll { padding: 12px; }
