@@ -1,6 +1,7 @@
 <script setup vapor>
 import SettingsView from "./SettingsView.vue";
 import ResourcesView from "./ResourcesView.vue";
+import WorkspaceFilesView from "./WorkspaceFilesView.vue";
 import ClientAuthorization from "./ClientAuthorization.vue";
 import TokenStatsView from "./TokenStatsView.vue";
 import { SseSocket } from "./sse-socket.js";
@@ -63,6 +64,7 @@ const mobileTitles = {
   browser: "浏览器",
   experiences: "经验图谱",
   account: "账号",
+  workspace: "文件管理",
   resources: "资源",
   usage: "Token 统计",
   settings: "设置",
@@ -1906,6 +1908,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
           />
         </template>
       </section>
+      <WorkspaceFilesView v-else-if="view === 'workspace'" :api="api" :csrf="csrfToken" :can-execute="canExecute" :user-id="user.id" @error="error = $event" @notice="notice = $event" />
       <ResourcesView v-else-if="view === 'resources'" />
       <TokenStatsView v-else-if="view === 'usage'" :api="api" :admin="isAdmin" :self-id="user.id" />
       <BrowserView v-else-if="view === 'browser' && isAdmin" :api="api" :csrf="csrfToken" />

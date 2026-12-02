@@ -130,6 +130,15 @@ export async function gate(event: H3Event, path: string) {
   if (path === "/api/me/work-principles" && ["GET", "PUT"].includes(event.method)) return;
   // 每人自己的对外 MCP：任何已登录账号都能管理自己的配置，管不了别人的，也不因此获得管理权限。
   if (/^\/api\/me\/external-mcp(?:\/|$)/.test(path)) return;
+  // 每人自己的工作区文件：非只读账号可读写，只读账号仅允许浏览、预览、下载与打包导出。
+  if (
+    /^\/api\/me\/workspace(?:\/|$)/.test(path) &&
+    (role === "operator" ||
+      event.method === "GET" ||
+      event.method === "HEAD" ||
+      (path === "/api/me/workspace/zip" && event.method === "POST"))
+  )
+    return;
   if (role === "operator" && /^\/api\/me\/triggers(?:\/|$)/.test(path)) return;
   if (path === "/api/me/avatar" && event.method === "POST") return;
   if (/^\/api\/avatars\/users\/[^/]+$/.test(path) && event.method === "GET") return;

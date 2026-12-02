@@ -104,6 +104,7 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
     </div>
 
     <nav class="sidebar-nav" aria-label="主导航">
+      <button type="button" class="nav-item" :class="{ active: view === 'workspace' }" :aria-current="view === 'workspace' ? 'page' : undefined" title="文件管理" @click="emit('navigate', 'workspace')"><span class="nav-icon"><Icon name="folder" /></span><span class="nav-label">文件管理</span></button>
       <button type="button" class="nav-item" :class="{ active: view === 'resources' }" :aria-current="view === 'resources' ? 'page' : undefined" title="资源" @click="emit('navigate', 'resources')"><span class="nav-icon"><Icon name="laptop" /></span><span class="nav-label">资源</span></button>
       <button type="button" class="nav-item" :class="{ active: view === 'usage' }" :aria-current="view === 'usage' ? 'page' : undefined" title="Token 统计" @click="emit('navigate', 'usage')"><span class="nav-icon"><Icon name="graph" /></span><span class="nav-label">Token 统计</span></button>
       <button type="button" class="nav-item" :class="{ active: view === 'experiences' }" :aria-current="view === 'experiences' ? 'page' : undefined" title="经验图谱" @click="emit('navigate', 'experiences')"><span class="nav-icon"><Icon name="graph" /></span><span class="nav-label">经验图谱</span></button>

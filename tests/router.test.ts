@@ -59,7 +59,7 @@ function app(href: string, { admin = false, employees = ["ea", "eb"], groups = [
   } };
   const c: any = {
     ref, computed, watch, nextTick, window, ADMIN_PAGES, parseRoute, formatRoute,
-    user: ref({ id: "alice" }), isAdmin: ref(admin), canExecute: ref(true), view: ref("employee"),
+    user: ref({ id: "alice" }), authenticated: ref(true), error: ref(""), isAdmin: ref(admin), canExecute: ref(true), view: ref("employee"),
     clientAuthorization: ref(location.searchParams.get("client_authorization") || ""),
     selectedEmployee: ref("ea"), creatingEmployee: ref(false), employeeTab: ref("chat"), employeeTaskFocus: ref(""), employeeSession: ref(""),
     selectedGroup: ref(""), selectedGroupTask: ref(null), current: ref(null), sessions: ref([{ id: "s1" }]), employee: ref({ id: "ea" }),
@@ -192,4 +192,19 @@ test("personal experiences are accessible to every role outside the admin naviga
   const sidebar = readFileSync("web/src/AppSidebar.vue", "utf8");
   assert(sidebar.indexOf('title="经验图谱"') < sidebar.indexOf('<template v-if="isAdmin">'));
   assert(!source.includes("view === 'experiences' && isAdmin"));
+});
+
+test("workspace file manager is accessible to every role outside the admin navigation", async () => {
+  assert(!ADMIN_PAGES.includes("workspace"));
+  assert.equal(formatRoute(parseRoute("/workspace")), "/workspace");
+  assert(spaPage("GET", "/workspace"));
+  for (const canExecute of [true, false]) {
+    const s = app("https://vega.test/workspace");
+    s.c.canExecute.value = canExecute;
+    await s.c.applyRoute(parseRoute(s.location.href));
+    assert.equal(s.c.view.value, "workspace");
+  }
+  const sidebar = readFileSync("web/src/AppSidebar.vue", "utf8");
+  assert(sidebar.indexOf('title="文件管理"') < sidebar.indexOf('<template v-if="isAdmin">'));
+  assert(!source.includes("view === 'workspace' && isAdmin"));
 });

@@ -13,6 +13,21 @@ import {
 } from "../../core/browser-preview";
 import { externalMcpApi } from "../../core/external-mcp";
 import { triggersApi } from "../../core/triggers";
+import {
+  createWorkspaceFile,
+  createWorkspaceFolder,
+  createWorkspaceZip,
+  deleteWorkspaceEntries,
+  listWorkspaceDir,
+  moveOrCopyWorkspaceEntries,
+  readWorkspaceDownload,
+  readWorkspaceText,
+  renameWorkspaceEntry,
+  resolveWorkspace,
+  saveWorkspaceText,
+  searchWorkspace,
+  uploadWorkspaceFiles,
+} from "../../core/workspace-files";
 import { publicOrigin, publicSiteURL, principal } from "../../core/http-auth";
 import { authRoute, bodyJSON } from "../../core/http-auth-routes";
 import { AuthError, check } from "../../core/auth";
@@ -576,6 +591,75 @@ export default defineEventHandler(async (event) => {
       if (method === "GET") return { workPrinciples: await getWorkPrinciples(store, user.id) };
       check(method === "PUT", 405, "GET or PUT required");
       return { workPrinciples: await setWorkPrinciples(store, user.id, a.workPrinciples) };
+    }
+    if (path[0] === "me" && path[1] === "workspace") {
+      setHeader(event, "Cache-Control", "no-store");
+      const query = getRequestURL(event).searchParams;
+      const ownedEmployees = await Promise.all(
+        (await engine.employee.all()).map(async (emp) => {
+          const p = await emp.profile();
+          return p.ownerId === user.id ? { id: p.id, name: p.name, cwd: p.cwd } : null;
+        }),
+      );
+      const ctx = await resolveWorkspace(user, {
+        employees: ownedEmployees.filter((item): item is NonNullable<typeof item> => !!item),
+      });
+      const sub = path[2] || "list";
+      const asciiFallback = (name: string) => name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "file";
+      if ((sub === "list" || path.length === 2) && method === "GET") {
+        return await listWorkspaceDir(ctx, query.get("path") || "", { showHidden: query.get("showHidden") === "1" });
+      }
+      if (sub === "search" && method === "GET") {
+        return await searchWorkspace(ctx, query.get("q") || "", query.get("path") || "", { showHidden: query.get("showHidden") === "1" });
+      }
+      if (sub === "content" && method === "GET") {
+        return await readWorkspaceText(ctx, query.get("path") || "");
+      }
+      if (sub === "content" && method === "PUT") {
+        return await saveWorkspaceText(ctx, a.path, a.content);
+      }
+      if (sub === "download" && (method === "GET" || method === "HEAD")) {
+        const downloaded = await readWorkspaceDownload(ctx, query.get("path") || "", query.get("inline") === "1");
+        setHeader(event, "X-Content-Type-Options", "nosniff");
+        setHeader(event, "Content-Type", downloaded.mime);
+        setHeader(
+          event,
+          "Content-Disposition",
+          `${downloaded.inline ? "inline" : "attachment"}; filename="${asciiFallback(downloaded.name)}"; filename*=UTF-8''${encodeURIComponent(downloaded.name)}`,
+        );
+        return method === "HEAD" ? "" : send(event, downloaded.data);
+      }
+      if (sub === "zip" && method === "POST") {
+        const archive = await createWorkspaceZip(ctx, a.paths);
+        setHeader(event, "X-Content-Type-Options", "nosniff");
+        setHeader(event, "Content-Type", "application/zip");
+        setHeader(
+          event,
+          "Content-Disposition",
+          `attachment; filename="${asciiFallback(archive.name)}"; filename*=UTF-8''${encodeURIComponent(archive.name)}`,
+        );
+        return send(event, archive.data);
+      }
+      if (sub === "mkdir" && method === "POST") {
+        return await createWorkspaceFolder(ctx, a.path, a.name);
+      }
+      if (sub === "file" && method === "POST") {
+        return await createWorkspaceFile(ctx, a.path, a.name, a.content, a.overwrite === true);
+      }
+      if (sub === "upload" && method === "POST") {
+        const conflict = a.conflict === "overwrite" || a.conflict === "error" ? a.conflict : "rename";
+        return await uploadWorkspaceFiles(ctx, a.dir, a.files, { conflict });
+      }
+      if (sub === "rename" && method === "POST") {
+        return await renameWorkspaceEntry(ctx, a.path, a.newName);
+      }
+      if (sub === "move" && method === "POST") {
+        return await moveOrCopyWorkspaceEntries(ctx, a.paths, a.destDir, { copy: a.copy === true, overwrite: a.overwrite === true });
+      }
+      if (sub === "delete" && method === "POST") {
+        return await deleteWorkspaceEntries(ctx, a.paths);
+      }
+      check(false, 404, "Workspace route not found");
     }
     if (path[0] === "me" && path[1] === "external-mcp")
       return await externalMcpApi(engine, user, method, path.slice(2), a, publicOrigin(event));
