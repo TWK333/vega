@@ -24,8 +24,6 @@ import {
   readWorkspaceText,
   renameWorkspaceEntry,
   resolveWorkspace,
-  runStartupWorkspaceMigrationOnce,
-  runWorkspaceMigration,
   saveWorkspaceText,
   searchWorkspace,
   uploadWorkspaceFiles,
@@ -241,14 +239,11 @@ test("workspace-files: escaping symlinks cannot be read or downloaded", async (t
   assert.equal(await fs.readFile(join(outer, "secret.txt"), "utf8"), "top-secret");
 });
 
-test("workspace-files: missing bot dirs self-heal on list, chains get readable labels, and standardized migration cleans legacy dirs", async (t) => {
-  const outer = await fs.mkdtemp(join(tmpdir(), "vega-ws-migrate-"));
+test("workspace-files: missing bot dirs self-heal on list and chains get readable labels", async (t) => {
+  const outer = await fs.mkdtemp(join(tmpdir(), "vega-ws-bots-"));
   const root = join(outer, "workspace");
   const homeDir = join(outer, "home");
   await fs.mkdir(root, { recursive: true });
-  await fs.mkdir(join(homeDir, "Downloads"), { recursive: true });
-  await fs.writeFile(join(homeDir, "Downloads", "invoice.pdf"), "pdf-bytes");
-  await fs.writeFile(join(root, "loose-note.txt"), "old root note");
   t.after(() => fs.rm(outer, { recursive: true, force: true }));
 
   const adminUser: User = { ...operatorUser, id: "u_admin", username: "admin", role: "admin" };
@@ -280,129 +275,6 @@ test("workspace-files: missing bot dirs self-heal on list, chains get readable l
   await fs.mkdir(join(botDir, "chains", "t_01"), { recursive: true });
   const chainsListed = await listWorkspaceDir(ctx, "bots/e_chen/chains");
   assert.equal(chainsListed.items[0]?.employeeName, "重构网盘文件管理");
-
-  // 3. Standardized migration moves ~/Downloads -> downloads/, runs legacy cloud migrator, organizes loose root -> legacy/, creates shared/
-  let migratedOwner = "";
-  const receipt = await runWorkspaceMigration(ctx, adminUser, {
-    migrateLegacyCloud: true,
-    targetUserId: adminUser.id,
-    organizeRoot: true,
-    legacyMigrator: async (owner) => {
-      migratedOwner = owner;
-      return {
-        owner,
-        movedWorkspace: [{ from: "old-repo", to: "legacy/old-repo" }],
-        movedDownloads: [{ from: "report.xlsx", to: "downloads/report.xlsx" }],
-      };
-    },
-  });
-  assert.equal(migratedOwner, adminUser.id);
-  assert.equal(receipt.migratedHomeDownloads.length, 1);
-  assert.equal(receipt.migratedLegacyWorkspace.length, 1);
-  assert.equal(receipt.migratedLegacyDownloads.length, 1);
-  assert.equal(receipt.organizedRoot.length, 1);
-
-  assert.equal(await fs.readFile(join(root, "downloads", "invoice.pdf"), "utf8"), "pdf-bytes");
-  assert.equal(await fs.readFile(join(root, "legacy", "loose-note.txt"), "utf8"), "old root note");
-  assert.equal((await fs.stat(join(botDir, "shared"))).isDirectory(), true);
-  await assert.rejects(() => fs.stat(join(homeDir, "Downloads")), { code: "ENOENT" });
-
-  // Viewer cannot run migration
-  const viewerCtx = await resolveWorkspace(viewerUser, { root, homeDir, isolated: true });
-  await assert.rejects(() => runWorkspaceMigration(viewerCtx, viewerUser), { statusCode: 403 });
-});
-
-test("workspace-files: startup one-time auto-migration runs strictly once before schedulers start", async (t) => {
-  const outer = await fs.mkdtemp(join(tmpdir(), "vega-ws-startup-"));
-  const adminRoot = join(outer, "admin", "workspace");
-  const adminHome = join(outer, "admin", "home");
-  const opRoot = join(outer, "op", "workspace");
-  const opHome = join(outer, "op", "home");
-  await fs.mkdir(adminRoot, { recursive: true });
-  await fs.mkdir(join(adminHome, "Downloads"), { recursive: true });
-  await fs.writeFile(join(adminHome, "Downloads", "a.txt"), "admin-dl");
-  await fs.mkdir(opRoot, { recursive: true });
-  await fs.mkdir(join(opHome, "Downloads"), { recursive: true });
-  await fs.writeFile(join(opHome, "Downloads", "b.txt"), "op-dl");
-
-  const store = await Store.open(":memory:");
-  t.after(async () => {
-    await store.close();
-    await fs.rm(outer, { recursive: true, force: true });
-  });
-
-  const auth = new Auth(store, "startup-migration-token-123456");
-  const admin = (await auth.setup({ setupToken: "startup-migration-token-123456", username: "admin", password: "startup-password-123" })).principal.user;
-  const op = await auth.add({ username: "operator", password: "startup-password-123", role: "operator" });
-  await auth.add({ username: "viewer", password: "startup-password-123", role: "viewer" });
-
-  let legacyMigrateCalls = 0;
-  const mockEngine = {
-    employee: {
-      async all() {
-        return [
-          { profile: async () => ({ id: "default", name: "热心市民小陈", ownerId: admin.id, cwd: join(adminRoot, "bots", "default") }) },
-          { profile: async () => ({ id: "e_op1", name: "助手一号", ownerId: op.id, cwd: join(opRoot, "bots", "e_op1") }) },
-        ];
-      },
-    },
-  };
-
-  const resolveForUser = async (user: User, employees: any[]) =>
-    resolveWorkspace(user, {
-      root: user.id === admin.id ? adminRoot : opRoot,
-      homeDir: user.id === admin.id ? adminHome : opHome,
-      isolated: true,
-      employees,
-    });
-
-  const first = await runStartupWorkspaceMigrationOnce(store, mockEngine, {
-    cloudMode: true,
-    legacyScanner: async () => ({
-      supported: true,
-      workspace: [{ name: "old-proj", kind: "dir", size: 0, mtimeMs: 1 }],
-      downloads: [{ name: "old.zip", kind: "file", size: 10, mtimeMs: 1 }],
-    }),
-    legacyMigrator: async (owner) => {
-      legacyMigrateCalls++;
-      assert.equal(owner, admin.id);
-      return {
-        owner,
-        movedWorkspace: [{ from: "old-proj", to: "legacy/old-proj" }],
-        movedDownloads: [{ from: "old.zip", to: "downloads/old.zip" }],
-      };
-    },
-    resolveForUser,
-  });
-
-  assert.equal(first.ran, true);
-  assert.equal(first.adminId, admin.id);
-  assert.equal(first.usersProcessed, 2);
-  assert.equal(first.ensuredBots, 2);
-  assert.equal(first.migratedHomeDownloads, 2);
-  assert.equal(first.migratedLegacyWorkspace, 1);
-  assert.equal(first.migratedLegacyDownloads, 1);
-  assert.equal(legacyMigrateCalls, 1);
-  assert.equal(await fs.readFile(join(adminRoot, "downloads", "a.txt"), "utf8"), "admin-dl");
-  assert.equal(await fs.readFile(join(opRoot, "downloads", "b.txt"), "utf8"), "op-dl");
-  assert.equal((await fs.stat(join(adminRoot, "bots", "default", "shared"))).isDirectory(), true);
-  assert.equal((await fs.stat(join(opRoot, "bots", "e_op1", "shared"))).isDirectory(), true);
-
-  // Second boot skips completely without scanning or migrating again
-  const second = await runStartupWorkspaceMigrationOnce(store, mockEngine, {
-    cloudMode: true,
-    legacyScanner: async () => { throw Error("should not scan again"); },
-    legacyMigrator: async () => { throw Error("should not migrate again"); },
-    resolveForUser,
-  });
-  assert.deepEqual(second, { ran: false, skipped: "already-migrated" });
-
-  // Verify application.ts strictly awaits startup migration BEFORE starting any scheduler
-  const appSource = await fs.readFile("server/core/application.ts", "utf8");
-  const migIdx = appSource.indexOf("await runStartupWorkspaceMigrationOnce(store, engine)");
-  const empStartIdx = appSource.indexOf("await engine.employee.start()");
-  const thoughtsStartIdx = appSource.indexOf("await engine.thoughts.start()");
-  assert(migIdx > 0 && empStartIdx > migIdx && thoughtsStartIdx > empStartIdx, "migration must complete strictly before schedulers start");
 });
 
 test("workspace previews: per-user listing, ZIP export, deletion, and strict owner isolation", async (t) => {

@@ -20,7 +20,11 @@ const INLINE_IMAGE = /(`+)[^\n]*?\1|\\!|(!\[[^\]\n]*\]\([ \t]*)(<[^<>\r\n]+>|[^(
  * signed-in user's browser view. A session may read anything under its employee (or owner) directory.
  */
 export class Files {
-  constructor(readonly root: string) {}
+  readonly fallbackRoots: readonly string[];
+  constructor(readonly root: string, fallbackRoots: readonly string[] = []) {
+    const primary = resolve(root);
+    this.fallbackRoots = [...new Set(fallbackRoots.map((dir) => resolve(dir)).filter((dir) => dir !== primary))];
+  }
   private user(id?: string) { return join(this.root, "users", id || "_"); }
   employee(id: string) { return join(this.root, "employees", id); }
   task(employeeId: string, taskId: string) { return join(this.employee(employeeId), taskId); }
@@ -43,6 +47,20 @@ export class Files {
   }
   /** The web address of a file under root. */
   url(path: string) { return "/api/files/" + relative(this.root, path).split(sep).map(encodeURIComponent).join("/"); }
+  /** Locate a regular file in `root` or read-only legacy fallback roots without following symlinks. */
+  private async existingFile(path: string): Promise<string | undefined> {
+    if (await lstat(path).then((file) => file.isFile(), () => false)) return path;
+    if (!this.fallbackRoots.length) return undefined;
+    const primary = resolve(this.root), full = resolve(path);
+    if (!full.startsWith(primary + sep)) return undefined;
+    const rel = relative(primary, full);
+    for (const fallback of this.fallbackRoots) {
+      const alt = resolve(fallback, rel);
+      if (!alt.startsWith(fallback + sep)) continue;
+      if (await lstat(alt).then((file) => file.isFile(), () => false)) return alt;
+    }
+    return undefined;
+  }
   private async taskShotUrl(employeeId: string, taskId: string, value: string) {
     const link = TASK_SHOT_URL.exec(value), rawName = link ? link[3] : value;
     const som = SOM_SHOT.exec(rawName);
@@ -51,17 +69,18 @@ export class Files {
       if (link && link[1] === encodeURIComponent(employeeId)) {
         const targetTaskId = link[2] || taskId;
         const cleanPath = join(this.task(employeeId, targetTaskId), name);
-        if (await lstat(cleanPath).then((file) => file.isFile(), () => false)) return this.url(cleanPath) + (link[4] || "");
+        if (await this.existingFile(cleanPath)) return this.url(cleanPath) + (link[4] || "");
       } else if (!link) {
         const cleanPath = join(this.task(employeeId, taskId), name);
-        if (await lstat(cleanPath).then((file) => file.isFile(), () => false)) return this.url(cleanPath);
+        if (await this.existingFile(cleanPath)) return this.url(cleanPath);
       }
       return;
     }
     if (!TASK_SHOT.test(name) || (link && (link[1] !== encodeURIComponent(employeeId) || link[2] === taskId))) return;
     const path = join(this.task(employeeId, taskId), name);
-    if (!await lstat(path).then((file) => file.isFile(), () => false)) return;
+    if (!await this.existingFile(path)) return;
     // An explicit link to another real archive wins. Only fix missing targets using this task's actual file.
+    if (link && await this.existingFile(join(this.task(employeeId, link[2]), name))) return;
     if (link && await lstat(join(this.task(employeeId, link[2]), name)).then(() => true,
       (e: NodeJS.ErrnoException) => e.code !== "ENOENT" && e.code !== "ENOTDIR")) return;
     return this.url(path) + (link?.[4] || "");
@@ -80,7 +99,7 @@ export class Files {
       return value;
     }
     const own = this.own(value);
-    if (own && this.mime(own) && await lstat(own).then((file) => file.isFile(), () => false)) {
+    if (own && this.mime(own) && await this.existingFile(own)) {
       return this.url(own);
     }
     return undefined;
@@ -128,7 +147,16 @@ export class Files {
     assert(full && this.inside(full, this.scope(session)), "只能读取当前热心市民的存档文件（普通会话只能读本人的存档）");
     return full;
   }
-  read(path: string) { return readFile(path); }
+  async read(path: string) {
+    try {
+      return await readFile(path);
+    } catch (error: any) {
+      if ((error?.code !== "ENOENT" && error?.code !== "ENOTDIR") || !this.fallbackRoots.length) throw error;
+      const alt = await this.existingFile(path);
+      if (alt && alt !== path) return await readFile(alt);
+      throw error;
+    }
+  }
   /** A message attachment saved for a run (attachments.ts): read like an ordinary file, not as an archive record. */
   attachment(path: string) { return relative(this.root, path).split(sep).includes("attachments"); }
   mime(path: string) { return IMAGE_TYPES[extname(path).toLowerCase()]; }

@@ -43,6 +43,7 @@ export async function supervise() {
     VEGA_CHROME_PORT: "47753",
     VEGA_BROWSER_MODE: "isolated",
     VEGA_CHROMIUM_EXTERNAL: "1",
+    ...(process.env.VEGA_DB?.trim() ? {} : { VEGA_DB: "/data/vega.db" }),
   };
   const address = apiAddress(env);
   const profile = "/data/chromium",

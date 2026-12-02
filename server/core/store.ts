@@ -195,6 +195,42 @@ function schema(d: Dialect) {
 }
 
 /**
+ * Resolve the default database path. When VEGA_DB is unset, fall back to VEGA_DATA_DIR/vega.db
+ * so archived files stay under the data directory instead of drifting into the workspace CWD.
+ */
+export function defaultDbPath(env: NodeJS.ProcessEnv = process.env) {
+  const explicit = env.VEGA_DB?.trim();
+  if (explicit) return explicit;
+  const dataDir = env.VEGA_DATA_DIR?.trim();
+  return dataDir ? join(dataDir, "vega.db") : "vega.db";
+}
+
+/**
+ * Read-only fallback `files/` roots for deployments whose VEGA_DB / VEGA_DATA_DIR / VEGA_WORKSPACE_DIR
+ * changed across upgrades (so older archived screenshots still resolve without 404).
+ */
+export function legacyFilesRoots(primaryRoot: string, env: NodeJS.ProcessEnv = process.env) {
+  const seen = new Set([resolve(primaryRoot)]);
+  const roots: string[] = [];
+  const add = (dir?: string) => {
+    const trimmed = dir?.trim();
+    if (!trimmed) return;
+    const candidate = resolve(trimmed, "files");
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      roots.push(candidate);
+    }
+  };
+  add(env.VEGA_DATA_DIR);
+  add(env.VEGA_WORKSPACE_DIR);
+  if (env.VEGA_CLOUD_ISOLATION === "1" && process.platform === "linux") {
+    add("/data");
+    add("/workspace");
+  }
+  return roots;
+}
+
+/**
  * All persistent state. Every method is async: SQLite runs in a worker thread and MySQL over a pool, so the event loop
  * never waits on the database. Read-modify-write sequences belong in `transaction` (see Db).
  */
@@ -202,16 +238,17 @@ export class Store {
   /** Screenshots, DOM records and oversized tool results live in files next to the database (see Files). */
   files: Files;
   private rowCache = new Map<string, { max: number; rows: Readonly<Message>[] }>();
-  private constructor(readonly db: Db, files: string, private temporary: boolean) {
-    this.files = new Files(files);
+  private constructor(readonly db: Db, files: string, private temporary: boolean, fallbackFiles: readonly string[] = []) {
+    this.files = new Files(files, fallbackFiles);
   }
   /**
    * Open the configured database: DB_TYPE=sqlite (default, file VEGA_DB or `target`) or DB_TYPE=mysql (see mysql.ts).
    * ":memory:" is a throwaway database (and file directory) removed on close, on either backend.
    */
-  static async open(target = process.env.VEGA_DB || "vega.db") {
+  static async open(target = defaultDbPath()) {
     const temporary = target === ":memory:";
     const files = temporary ? await mkdtemp(join(tmpdir(), "vega-files-")) : join(dirname(resolve(target)), "files");
+    const fallbackFiles = temporary ? [] : legacyFilesRoots(files);
     let db: Db;
     if ((process.env.DB_TYPE || "sqlite") === "mysql") {
       const { Mysql } = await import("./mysql");
@@ -220,7 +257,7 @@ export class Store {
       if (!temporary) await mkdir(dirname(resolve(target)), { recursive: true, mode: 0o700 });
       db = new Sqlite(target);
     }
-    const store = new Store(db, files, temporary);
+    const store = new Store(db, files, temporary, fallbackFiles);
     try {
       await store.prepareSchema();
       if (db.dialect === "sqlite" && !temporary) await chmod(target, 0o600);

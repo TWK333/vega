@@ -1,9 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import sharp from "sharp";
-import { Store } from "../server/core/store";
+import { defaultDbPath, legacyFilesRoots, Store } from "../server/core/store";
+import { Files } from "../server/core/files";
 import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
@@ -228,4 +231,40 @@ test("delivery Markdown shows archived screenshots by their url and never a path
   assert.match(renderMarkdown(`留底（${shot}）`, { archiveBase: filesArchiveBase("e1", "t1") }).html, new RegExp(`src="/api/files/employees/e1/t1/${shot}"`));
   for (const bad of ["/api/files/../vega.db.webp", "/api/files/employees/./x.webp", "/api/files/a/b.json"])
     assert.doesNotMatch(renderInline(`![x](${bad})`), /<img/);
+});
+
+test("defaultDbPath and Files fallbackRoots keep archived screenshots readable across VEGA_DATA_DIR / VEGA_DB shifts", async () => {
+  assert.equal(defaultDbPath({}), "vega.db");
+  assert.equal(defaultDbPath({ VEGA_DATA_DIR: "/device/data" }), join("/device/data", "vega.db"));
+  assert.equal(defaultDbPath({ VEGA_DATA_DIR: "/device/data", VEGA_DB: "/custom/state.db" }), "/custom/state.db");
+
+  const dir = await mkdtemp(join(tmpdir(), "vega-files-fallback-"));
+  try {
+    const primary = join(dir, "data", "files");
+    const legacy = join(dir, "workspace", "files");
+    const roots = legacyFilesRoots(primary, { VEGA_DATA_DIR: join(dir, "data"), VEGA_WORKSPACE_DIR: join(dir, "workspace") });
+    assert.deepEqual(roots, [resolve(legacy)]);
+
+    const files = new Files(primary, roots);
+    const shotName = "c".repeat(32) + ".jpg";
+    const legacyShot = join(legacy, "employees", "e1", "t1", shotName);
+    await mkdir(dirname(legacyShot), { recursive: true });
+    await writeFile(legacyShot, "legacy-jpeg-bytes");
+
+    const requested = files.fromUrl(["employees", "e1", "t1", shotName]);
+    assert.equal(requested, join(primary, "employees", "e1", "t1", shotName));
+    assert.equal((await files.read(requested)).toString("utf8"), "legacy-jpeg-bytes");
+    assert.equal(
+      await files.resolveTaskScreenshots({ employeeId: "e1", taskId: "t1" }, `![旧图](${shotName})`),
+      `![旧图](</api/files/employees/e1/t1/${shotName}>)`,
+    );
+
+    // New writes always land in the primary root, never the legacy fallback.
+    const written = await files.write({ id: "s1", employeeId: "e1", taskId: "t2", cwd: dir } as Session, shotName, "new-bytes");
+    assert.equal(written, join(primary, "employees", "e1", "t2", shotName));
+    assert.equal((await files.read(written)).toString("utf8"), "new-bytes");
+    assert(!existsSync(join(legacy, "employees", "e1", "t2", shotName)));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

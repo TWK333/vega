@@ -1,6 +1,6 @@
 import { timingSafeEqual, randomBytes } from "node:crypto";
 import { Auth } from "./auth";
-import { Store } from "./store";
+import { defaultDbPath, Store } from "./store";
 import { Subscriptions } from "./subscriptions";
 import { Catalog } from "./catalog";
 import { ChromeBridge } from "./chrome-bridge";
@@ -8,7 +8,6 @@ import { Chrome } from "./chrome";
 import { Engine } from "./engine";
 import { HeadlessBrowser } from "./headless";
 import { cloudEnabled } from "./cloud";
-import { runStartupWorkspaceMigrationOnce } from "./workspace-files";
 import { BrowserLive } from "./browser-live";
 import { EventsSocket } from "./events-socket";
 import { ClientSockets } from "./client-socket";
@@ -71,16 +70,10 @@ export async function initialize(pageScript: string, livePageScript: string) {
     headless: new HeadlessBrowser(),
     previewTokens: new PreviewTokens(),
   };
-  const dbPath = process.env.VEGA_DB || "vega.db";
+  const dbPath = defaultDbPath();
   if (!cloudEnabled()) {
     await application.headless.start(dbPath);
     await bridge.start();
-  }
-  // 严格在热心市民与思绪调度启动之前完成一次性标准化迁移，避免迁移与任务调度并发冲突。
-  try {
-    await runStartupWorkspaceMigrationOnce(store, engine);
-  } catch (error: any) {
-    console.error("[Vega] 启动期工作区标准化迁移失败（将在下次启动重试）：", error?.message || error);
   }
   await engine.employee.start();
   await engine.thoughts.start();

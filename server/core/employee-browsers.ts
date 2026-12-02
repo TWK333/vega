@@ -1,6 +1,6 @@
 import { dirname, join, resolve } from "node:path";
 import { rm } from "node:fs/promises";
-import type { Store } from "./store";
+import { defaultDbPath, type Store } from "./store";
 import { Chrome } from "./chrome";
 import { ChromeBridge } from "./chrome-bridge";
 import { HeadlessBrowser } from "./headless";
@@ -63,7 +63,7 @@ export class EmployeeBrowsers {
   ) {}
   profile(id: string) {
     assert(/^(default|e[a-zA-Z0-9_-]+|user_[a-zA-Z0-9_-]+)$/.test(id), "Invalid browser profile ID");
-    return join(dirname(resolve(process.env.VEGA_DB || "vega.db")), "employee-browsers", id);
+    return join(dirname(resolve(defaultDbPath())), "employee-browsers", id);
   }
   peek(id: string) { return this.entries.get(id)?.chrome; }
   touch(id: string, now = Date.now()) {
@@ -190,7 +190,7 @@ export class EmployeeBrowsers {
           current.profile = ident ? join(ident.home, "browsers", id) : this.profile(id);
           if (current.cloud) current.chrome.workspaceFile = (cwd, file) => workspaceFile(cwd, file, current.cloud!.fs, [ident!.cwd, ident!.home, ident!.tmp]);
           await current.chrome.bridge.start();
-          await current.browser.start(process.env.VEGA_DB || "vega.db", {
+          await current.browser.start(defaultDbPath(), {
             profile: current.profile, port: current.chrome.bridge.port, token: current.chrome.bridge.token, proxy: await this.networkProxy?.(id),
           }, current.cloud);
           const directory = current.browser.downloadDirectory;
