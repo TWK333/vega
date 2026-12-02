@@ -219,7 +219,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
   </aside>
 </template>
 <style scoped>
-.group-work { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(360px, 54%, 980px); border-left: 1px solid var(--border); background: var(--bg); }
+.group-work { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(324px, 48%, 880px); border-left: 1px solid var(--border); background: var(--bg); }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
 .panel-search-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text-2); font-size: 12px; font-weight: 500; }
@@ -227,8 +227,8 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
 .shortcut-kbd { padding: 1px 4px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--muted); font-size: 10px; line-height: 1.2; }
 .panel-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 16px; scrollbar-width: thin; }
 .panel-scroll.detail { display: flex; flex-direction: column; padding: 0; }
-.work-filters { display: flex; align-items: center; gap: 2px; margin: 0 0 8px; padding: 3px; border-radius: var(--r-md); background: var(--surface-2); }
-.work-filters button { flex: 1; min-width: 0; justify-content: center; gap: 3px; min-height: 26px; padding: 0 5px; border: 0; border-radius: calc(var(--r-md) - 2px); background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.work-filters { display: flex; align-items: center; gap: 2px; margin: 0 0 8px; padding: 3px; border-radius: var(--r-md); background: var(--surface-2); overflow-x: auto; scrollbar-width: none; }
+.work-filters button { flex: 1 0 auto; min-width: 0; justify-content: center; gap: 3px; min-height: 26px; padding: 0 5px; border: 0; border-radius: calc(var(--r-md) - 2px); background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; }
 .work-filters button span { font-size: 11px; opacity: .75; font-variant-numeric: tabular-nums; }
 .work-filters button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: var(--sh-sm); }
 .member-section h4 { display: flex; align-items: center; gap: 8px; margin: 10px 2px 8px; color: var(--text-2); font-size: 12px; }
@@ -296,5 +296,5 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
 .panel-scroll.detail :deep(.detail-foot:not(:has(button, .hint))) { display: none; }
 .access-note { align-items: center; margin: 0; padding: 10px 16px 0; }
 @media (max-width: 960px) { .shortcut-kbd { display: none; } }
-@media (max-width: 767px) { .group-work { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; width: min(520px, 100%); box-shadow: var(--sh-lg); } }
+@media (max-width: 767px) { .group-work { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; width: min(468px, 100%); box-shadow: var(--sh-lg); } }
 </style>

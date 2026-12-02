@@ -252,8 +252,8 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
   </aside>
 </template>
 <style scoped>
-.work-panel { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(360px, 54%, 980px); max-width: 100%; border-left: 1px solid var(--border); background: var(--bg); }
-.work-panel.overlay { position: absolute; top: 0; right: 0; bottom: 0; z-index: 20; width: min(520px, 100%); box-shadow: var(--sh-lg); animation: rise-in .15s ease; }
+.work-panel { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(324px, 48%, 880px); max-width: 100%; border-left: 1px solid var(--border); background: var(--bg); }
+.work-panel.overlay { position: absolute; top: 0; right: 0; bottom: 0; z-index: 20; width: min(468px, 100%); box-shadow: var(--sh-lg); animation: rise-in .15s ease; }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
 .panel-head .link { font-size: 12px; }

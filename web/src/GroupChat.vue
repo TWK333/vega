@@ -517,7 +517,7 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
 .group-notice { margin: 0 auto 14px; max-width: 80%; color: var(--muted); font-size: 11px; text-align: center; }
 .chat-typing { display: flex; align-items: flex-start; gap: var(--chat-gap); margin: 0 0 16px; }
 .chat-typing .chat-avatar { display: grid; place-items: center; flex: none; width: var(--chat-avatar); height: var(--chat-avatar); border-radius: 12px; background: var(--accent-soft); }
-.chat-typing .chat-content { display: grid; gap: 4px; }
+.chat-typing .chat-content { display: grid; gap: 4px; min-width: 0; max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 76%, 580px); }
 .chat-typing .chat-heading { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 11px; }
 .chat-typing .chat-heading strong { color: var(--text-2); font-size: 12px; font-weight: 600; }
 .chat-typing .chat-bubble { justify-self: start; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--surface-2); }

@@ -204,10 +204,12 @@ async function runPreview() {
 .chat-avatar { display: grid; place-items: center; flex: none; width: var(--chat-avatar); height: var(--chat-avatar); overflow: hidden; border-radius: 12px; background: var(--accent-soft); color: var(--accent-text); font-size: 16px; font-weight: 600; }
 .avatar-weather { position: absolute; right: -5px; bottom: -5px; z-index: 2; }
 /* One shrinkable column: grid items default to an automatic minimum of their min-content width, so a single
-   nowrap child (a long task title, URL or code line) would otherwise widen the track past the screen. */
-.chat-content { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 680px); }
+   nowrap child (a long task title, URL or code line) would otherwise widen the track past the screen.
+   Leave breathing room on the opposite side so long replies never stretch edge-to-edge. */
+.chat-content { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 76%, 580px); }
 .chat-content > * { min-width: 0; }
-.user .chat-content { justify-items: end; max-width: min(85%, 620px); }
+.user .chat-content { justify-items: end; max-width: min(82%, 580px); }
+.user.authored .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 76%, 580px); }
 .user .chat-content > * { max-width: 100%; }
 .chat-heading { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 11px; }
 .chat-message.continued .chat-heading { position: absolute; top: -13px; left: 8px; z-index: 2; min-height: 0; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); box-shadow: var(--sh-sm); line-height: 18px; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity .12s; }
@@ -298,7 +300,9 @@ async function runPreview() {
 @media (max-width: 767px) {
   .chat-message { margin-bottom: 16px; }
   .chat-message.continued { margin-top: -12px; }
-  .user .chat-content { max-width: 88%; }
+  .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 78%); }
+  .user .chat-content { max-width: 84%; }
+  .user.authored .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 78%); }
   .chat-reply { min-height: 28px; padding: 0 6px; }
 }
 </style>
