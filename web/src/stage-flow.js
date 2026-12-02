@@ -39,6 +39,7 @@ const ROLE_SEARCH_LABELS = {
   main: "主控",
   browser_agent: "浏览器",
   code_agent: "编码",
+  ui_polish_agent: "UI 精调",
   agent: "分身",
 };
 
@@ -54,7 +55,7 @@ function shortTitle(stage) {
   const raw = String(stage.title || "").trim();
   const kind = stageKind(stage);
   if (kind === "main") return raw || "主控会话";
-  return raw || (kind === "code_agent" ? "编码" : kind === "browser_agent" ? "浏览器" : "分身");
+  return raw || (kind === "code_agent" ? "编码" : kind === "browser_agent" ? "浏览器" : kind === "ui_polish_agent" ? "UI 精调" : "分身");
 }
 
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -71,9 +72,9 @@ export function stageSummaryText(stage, rootTitle = "") {
   const explicit = String(stage?.taskSummary || "").replace(/\s+/g, " ").trim();
   if (explicit) return explicit;
   const full = String(stage?.fullTitle || stage?.title || "").replace(/\s+/g, " ").trim();
-  const cleaned = full.replace(/^\[(?:浏览器|编码)阶段\]\s*/, "").trim();
+  const cleaned = full.replace(/^\[(?:浏览器|编码|UI\s*精调)阶段\]\s*/, "").trim();
   if (!cleaned) return "";
-  if (/^(?:浏览器|编码|分身)(?:阶段)?(?:\s*#?\d+)?$/.test(cleaned)) return "";
+  if (/^(?:浏览器|编码|UI\s*精调|分身)(?:阶段)?(?:\s*#?\d+)?$/.test(cleaned)) return "";
   if (rootTitle && cleaned === String(rootTitle).replace(/\s+/g, " ").trim()) return "";
   return cleaned;
 }
@@ -160,7 +161,7 @@ export function expandPhaseRuns(rawStages, opts = {}) {
     const isSessionCurrent = Boolean(s.current);
     const isSessionRunning = isRunning(s);
     const kind = stageKind(s);
-    const rolePrefix = kind === "code_agent" ? "编码" : kind === "browser_agent" ? "浏览器" : "分身";
+    const rolePrefix = kind === "code_agent" ? "编码" : kind === "browser_agent" ? "浏览器" : kind === "ui_polish_agent" ? "UI 精调" : "分身";
     const runIds = runs.map((_, idx) => (idx === 0 ? sessionId : `${sessionId}::run:${idx}`));
     const hasExplicitSelected = isSessionCurrent && selectedRunId && runIds.includes(selectedRunId);
 
@@ -178,7 +179,7 @@ export function expandPhaseRuns(rawStages, opts = {}) {
         ...s,
         id: runId,
         sessionId,
-        title: seq !== null && (kind === "code_agent" || kind === "browser_agent")
+        title: seq !== null && (kind === "code_agent" || kind === "browser_agent" || kind === "ui_polish_agent")
           ? `${rolePrefix} #${seq}`
           : s.title,
         phaseSeq: seq,
@@ -245,7 +246,7 @@ export function filterStages(rawStages, criteria = {}) {
     const k = stageKind(s);
     if (kind) {
       if (kind === "agent") {
-        if (k === "main" || k === "browser_agent" || k === "code_agent") return false;
+        if (k === "main" || k === "browser_agent" || k === "code_agent" || k === "ui_polish_agent") return false;
       } else if (k !== kind) {
         return false;
       }
@@ -377,6 +378,7 @@ function countNestedStages(item, nestedByParent) {
 function collectKinds(item, nestedByParent, tally) {
   if (item.kind === "browser_agent") tally.browser_agent++;
   else if (item.kind === "code_agent") tally.code_agent++;
+  else if (item.kind === "ui_polish_agent") tally.ui_polish_agent++;
   else if (item.kind !== "main") tally.agent++;
   for (const c of nestedByParent.get(item.id) || []) collectKinds(c, nestedByParent, tally);
 }
@@ -464,7 +466,7 @@ function foldHistoricalWaves(built, opts) {
       let timeStart = 0;
       let timeEnd = 0;
       let parallelWaves = 0;
-      const kinds = { browser_agent: 0, code_agent: 0, agent: 0 };
+      const kinds = { browser_agent: 0, code_agent: 0, ui_polish_agent: 0, agent: 0 };
       for (const w of slice) {
         if (w.items.length > 1) parallelWaves++;
         for (const item of w.items) {

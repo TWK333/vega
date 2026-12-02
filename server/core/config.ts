@@ -140,7 +140,10 @@ export const protocols = [
   "devin",
 ];
 
-export const SCENE_KEYS = ["lightweight", "coding", "computer"] as const;
+export const SCENE_KEYS = ["lightweight", "coding", "computer", "ui_polish"] as const;
+export function isVisionRequiredScene(scene: string) {
+  return scene === "computer" || scene === "ui_polish";
+}
 export function isDeepseekFlash(modelId: string) {
   const id = String(modelId || "").toLowerCase();
   return id.includes("deepseek") && id.includes("flash");
@@ -153,7 +156,7 @@ export function sceneModelSelection(row: SceneModelRow | null | undefined, scene
   if (row == null) return;
   const model = typeof row === "string" ? row.trim() : String((row as any).model || "").trim();
   if (!model) return;
-  const allowSpawn = scene !== "computer" && typeof row === "object" && !!(row as any).allowSpawn;
+  const allowSpawn = !isVisionRequiredScene(scene || "") && typeof row === "object" && !!(row as any).allowSpawn;
   return { model, allowSpawn };
 }
 export function sceneModelRows(config: Config | { scenes?: Record<string, SceneModelRow[]> } | null | undefined, scene: string): SceneModelSelection[] {
@@ -163,6 +166,39 @@ export function sceneModelRows(config: Config | { scenes?: Record<string, SceneM
 export function sceneModels(config: Config, scene: string): string[] {
   return sceneModelRows(config, scene).map((row) => row.model);
 }
+/**
+ * Ordered candidate model selections for `ui_polish`:
+ * 1) explicitly configured `scenes.ui_polish` models;
+ * 2) fallback to `scenes.coding` models (filtered to image-capable at resolve time);
+ * 3) fallback to `scenes.computer` models (always image-capable).
+ */
+export function uiPolishCandidateModels(config: Config): string[] {
+  return [
+    ...new Set([
+      ...sceneModels(config, "ui_polish"),
+      ...sceneModels(config, "coding"),
+      ...sceneModels(config, "computer"),
+    ]),
+  ];
+}
+/**
+ * Resolve the primary image-capable model selection for `ui_polish`:
+ * 1) explicitly configured `scenes.ui_polish[0]`;
+ * 2) first `scenes.coding` model that supports images;
+ * 3) `scenes.computer[0]`.
+ */
+export function uiPolishPrimaryModel(config: Config): string | undefined {
+  const explicit = sceneModels(config, "ui_polish")[0];
+  if (explicit) return explicit;
+  for (const id of sceneModels(config, "coding")) {
+    try {
+      if (resolveModel(config, id).supportsImages) return id;
+    } catch {
+      // Dynamic/catalog-only models are checked again during catalog.resolve.
+    }
+  }
+  return sceneModels(config, "computer")[0];
+}
 export function validateCodingExecutor(value: unknown) {
   assert(value === undefined || value === "model" || value === "codex" || value === "antigravity", "Invalid coding executor");
 }
@@ -171,10 +207,13 @@ export function externalCoding(config: Config) {
   return config.codingExecutor === "model" ? undefined : config.codingExecutor;
 }
 export function sceneAvailable(config: Config, scene: string) {
+  if (scene === "ui_polish") {
+    return !!uiPolishPrimaryModel(config) || !!sceneModels(config, "ui_polish").length || !!sceneModels(config, "computer").length;
+  }
   return (scene === "coding" && !!externalCoding(config)) || !!sceneModels(config, scene).length;
 }
 export function sceneAllowSpawn(config: Config, scene: string, selection?: string) {
-  if (scene === "computer") return false;
+  if (isVisionRequiredScene(scene)) return false;
   const rows = sceneModelRows(config, scene);
   const row = selection ? rows.find((item) => item.model === selection) : rows[0];
   return !!row?.allowSpawn;
@@ -273,21 +312,21 @@ export function validateConfig(c: Config) {
   );
   for (const [scene, models] of Object.entries(c.scenes || {})) {
     assert(
-      ["lightweight", "coding", "computer"].includes(scene) &&
+      ["lightweight", "coding", "computer", "ui_polish"].includes(scene) &&
         Array.isArray(models),
       "Invalid scene",
     );
     for (const row of models) {
       assert(
-        scene !== "computer" || typeof row !== "object" || !row || !(row as any).allowSpawn,
-        "Computer scene cannot enable 分身",
+        !isVisionRequiredScene(scene) || typeof row !== "object" || !row || !(row as any).allowSpawn,
+        scene === "computer" ? "Computer scene cannot enable 分身" : "UI polish scene cannot enable 分身",
       );
       const selection = sceneModelSelection(row, scene);
       if (!selection) continue;
       const m = resolveModel(c, selection.model);
       assert(
-        scene !== "computer" || m.supportsImages,
-        "Computer scene must support images",
+        !isVisionRequiredScene(scene) || m.supportsImages,
+        scene === "computer" ? "Computer scene must support images" : "UI polish scene must support images",
       );
     }
   }

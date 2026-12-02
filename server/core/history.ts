@@ -4,6 +4,7 @@ import { clip, type Obj } from "./util";
 
 const isBrowserToolName = (name: string) => CHROME_TOOLS.has(name) || LEGACY_CHROME_TOOLS.has(name);
 const isAppuseToolName = (name: string) => name.startsWith("appuse_") || name.startsWith("jianlai_");
+const isUiPolishVisualToolName = (name: string) => name === "ui_capture_element" || name === "ui_visual_diff";
 export type Unit = { start: number; end: number; ref?: number; open: boolean };
 export const refName = (seq: number) => "m" + String(seq).padStart(5, "0");
 export function units(rows: Message[]): Unit[] {
@@ -369,17 +370,20 @@ export function historyImages(
     if (m.role !== "tool" || !m.images?.length) continue;
     const chrome = isBrowserToolName(m.name || ""),
       appuse = !chrome && isAppuseToolName(m.name || ""),
-      parsed = chrome || appuse ? resultBody(m) : undefined;
+      uiVisual = !chrome && !appuse && isUiPolishVisualToolName(m.name || ""),
+      parsed = chrome || appuse || uiVisual ? resultBody(m) : undefined;
     const keep = m.images.map(() => true);
-    if (chrome || appuse) {
+    if (chrome || appuse || uiVisual) {
       const key = chrome
         ? `browser:${String(parsed?.value.tabTag ?? parsed?.value.tab ?? "")}`
-        : `appuse:${String(
-            parsed?.value.images?.[0]?.frameStream ??
-              (m.images[0] as Obj)?.frameStream ??
-              parsed?.value.images?.[0]?.imageId ??
-              (parsed?.value.windowId != null ? `win-${parsed.value.windowId}` : "desktop"),
-          )}`;
+        : uiVisual
+          ? `ui:${m.name}`
+          : `appuse:${String(
+              parsed?.value.images?.[0]?.frameStream ??
+                (m.images[0] as Obj)?.frameStream ??
+                parsed?.value.images?.[0]?.imageId ??
+                (parsed?.value.windowId != null ? `win-${parsed.value.windowId}` : "desktop"),
+            )}`;
       let tab = tabs.get(key);
       if (!tab) tabs.set(key, tab = { results: 0, paths: new Set(), mediaUrls: new Set() });
       const mediaUrl =
@@ -394,7 +398,8 @@ export function historyImages(
         paths.forEach((path, j) => { if (keep[j] && path) tab.paths.add(path); });
         if (keep.some(Boolean)) tab.mediaUrls.add(mediaUrl);
       } else {
-        const full = tab.results >= 2;
+        const limit = uiVisual ? 3 : 2;
+        const full = tab.results >= limit;
         paths.forEach((path, j) => { keep[j] = !full && !(path && tab.paths.has(path)); });
         paths.forEach((path, j) => { if (keep[j] && path) tab.paths.add(path); });
         if (keep.some(Boolean)) tab.results++;

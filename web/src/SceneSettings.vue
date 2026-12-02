@@ -5,12 +5,15 @@ const props = defineProps({ api: Function, config: Object, models: Array });
 const emit = defineEmits(["saved", "error", "notice"]);
 const executor = ref("model");
 const busy = ref(false),
-  choices = ref({ lightweight: [], coding: [], computer: [] });
+  choices = ref({ lightweight: [], coding: [], computer: [], ui_polish: [] });
 const scenes = [
   ["lightweight", "沟通与任务起步"],
   ["coding", "编码"],
   ["computer", "浏览器操作"],
+  ["ui_polish", "UI 视觉精调"],
 ];
+const visionOnlyScene = (key) => key === "computer" || key === "ui_polish";
+const optionalScene = (key) => key === "ui_polish";
 const variantName = (v) => (v === "niu-m" ? "Epic" : v);
 function asRow(item) {
   if (!item) return { model: "", allowSpawn: false };
@@ -36,13 +39,17 @@ const entries = computed(
 );
 function matchingEntries(key, query) {
   const search = (query || "").trim().toLowerCase();
-  return entries.value.filter((m) => (key !== "computer" || m.images) && (!search || m.name.toLowerCase().includes(search) || m.id.toLowerCase().includes(search)));
+  const needsImages = key === "computer" || key === "ui_polish";
+  return entries.value.filter((m) => (!needsImages || m.images) && (!search || m.name.toLowerCase().includes(search) || m.id.toLowerCase().includes(search)));
 }
 function selectedLabel(key, model) {
-  return entries.value.find((m) => m.id === model && (key !== "computer" || m.images))?.name || model + "（暂不可用）";
+  const needsImages = key === "computer" || key === "ui_polish";
+  return entries.value.find((m) => m.id === model && (!needsImages || m.images))?.name || model + "（暂不可用）";
 }
 const incomplete = computed(() =>
-  scenes.filter(([key]) => !(key === "coding" && executor.value !== "model") && !choices.value[key].some((row) => row.model)).map(([, label]) => label),
+  scenes
+    .filter(([key]) => !optionalScene(key) && !(key === "coding" && executor.value !== "model") && !choices.value[key].some((row) => row.model))
+    .map(([, label]) => label),
 );
 watch(
   () => props.config,
@@ -65,7 +72,7 @@ function setModel(key, n, model) {
   choices.value[key] = list;
 }
 function setAllowSpawn(key, n, allowSpawn) {
-  if (key === "computer") return;
+  if (visionOnlyScene(key)) return;
   const list = [...choices.value[key]];
   list[n] = { ...list[n], allowSpawn: !!allowSpawn };
   choices.value[key] = list;
@@ -79,7 +86,7 @@ async function save() {
     next.scenes = Object.fromEntries(
       scenes.map(([key]) => [
         key,
-        [...new Map(choices.value[key].filter((row) => row.model).map((row) => [row.model, key === "computer" || !row.allowSpawn ? row.model : { model: row.model, allowSpawn: true }])).values()],
+        [...new Map(choices.value[key].filter((row) => row.model).map((row) => [row.model, visionOnlyScene(key) || !row.allowSpawn ? row.model : { model: row.model, allowSpawn: true }])).values()],
       ]),
     );
     if (incomplete.value.length) {
@@ -102,10 +109,11 @@ async function save() {
     <p v-if="!entries.length" class="callout info"><Icon name="alert" :size="14" /><span>先添加服务商并获取模型。</span></p>
     <div class="scene-grid">
       <article v-for="[key, label] in scenes" :key="key" class="scene-item">
-        <header><h4>{{ label }}</h4><span class="hint">{{ key === 'coding' && executor !== 'model' ? '外部 CLI' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个模型' : '未配置' }}</span></header>
+        <header><h4>{{ label }}</h4><span class="hint">{{ key === 'coding' && executor !== 'model' ? '外部 CLI' : choices[key].filter((row) => row.model).length ? choices[key].filter((row) => row.model).length + ' 个模型' : (key === 'ui_polish' ? '自动回退' : '未配置') }}</span></header>
         <p v-if="key === 'lightweight'" class="hint">新任务与沟通会话从这里起步；留空则无法运行。</p>
         <p v-else-if="key === 'coding'" class="hint">实际进入编码工作时才升级；后续按需求继续编码或回到轻量，原任务历史不变。</p>
         <p v-else-if="key === 'computer'" class="hint">仅显示支持图片的模型；留空则无法启动浏览器执行。电脑场景不能开启分身。</p>
+        <p v-else-if="key === 'ui_polish'" class="hint">可选：用于设计稿 1:1 样式还原与视觉精调（仅显示支持图片的模型，不能开启分身）；留空时自动回退到支持图片的编码模型或浏览器模型。</p>
         <label v-if="key === 'coding'">执行方式 <select v-model="executor"><option value="model">Vega 模型</option><option value="codex">Codex CLI</option><option value="antigravity">Antigravity CLI（反重力）</option></select></label>
         <p v-if="key === 'coding' && executor !== 'model'" class="hint">请在工作区所在机器安装并登录 {{ executor === 'codex' ? 'codex' : 'agy' }}，加入执行账号的 PATH。编码交接会发送给该 CLI；不会自动切换设备或回退到模型。</p>
         <ol v-if="key !== 'coding' || executor === 'model'" class="scene-rows">
@@ -120,7 +128,7 @@ async function save() {
                 <option v-for="m in matchingEntries(key, selection.query)" :key="m.id" :value="m.id">{{ m.name }}</option>
               </select>
             </div>
-            <label v-if="key !== 'computer'" class="spawn-toggle"><input type="checkbox" :checked="selection.allowSpawn" @change="setAllowSpawn(key, n, $event.target.checked)" />允许开启分身</label>
+            <label v-if="!visionOnlyScene(key)" class="spawn-toggle"><input type="checkbox" :checked="selection.allowSpawn" @change="setAllowSpawn(key, n, $event.target.checked)" />允许开启分身</label>
             <span class="row-actions">
               <button type="button" class="icon sm" :disabled="n === 0" :aria-label="'上移' + label + '模型'" @click="move(key, n, -1)"><Icon name="down" :size="14" class="flip" /></button>
               <button type="button" class="icon sm" :disabled="n === choices[key].length - 1" :aria-label="'下移' + label + '模型'" @click="move(key, n, 1)"><Icon name="down" :size="14" /></button>

@@ -139,9 +139,9 @@ export type Session = {
   spawnParent?: string;
   agentName?: string;
   agentChild?: boolean;
-  /** Parent session id when this is an isolated code_agent / browser_agent phase session. */
+  /** Parent session id when this is an isolated code_agent / browser_agent / ui_polish_agent phase session. */
   phaseParent?: string;
-  phaseRole?: "code_agent" | "browser_agent";
+  phaseRole?: "code_agent" | "browser_agent" | "ui_polish_agent";
   phaseSeq?: number;
   phaseCallId?: string;
   phaseTask?: string;
@@ -157,7 +157,7 @@ export type PhaseRun = {
   resumed?: boolean;
   startMsgSeq?: number;
 };
-export type AgentPhase = { seq: number; name: "code_agent" | "browser_agent"; callId?: string };
+export type AgentPhase = { seq: number; name: "code_agent" | "browser_agent" | "ui_polish_agent"; callId?: string };
 export type SceneFrame = { scene?: string; model?: string; resume?: string; agent?: AgentPhase["name"]; phase?: AgentPhase };
 /** Schema version kept in settings; a database of another version is refused (no migrations). */
 const SCHEMA = 6;
@@ -708,17 +708,17 @@ export class Store {
       readOnly: false,
     });
   }
-  /** Isolated specialist phase session (code_agent / browser_agent), sharing task files, tabs and workspace lock with its coordinator. */
+  /** Isolated specialist phase session (code_agent / browser_agent / ui_polish_agent), sharing task files, tabs and workspace lock with its coordinator. */
   async phaseStage(
     source: Session,
-    role: "code_agent" | "browser_agent",
-    scene: "coding" | "computer",
+    role: "code_agent" | "browser_agent" | "ui_polish_agent",
+    scene: "coding" | "computer" | "ui_polish",
     model: string,
     seq: number,
     callId?: string,
     taskSummary?: string,
   ) {
-    const label = role === "code_agent" ? "编码阶段" : "浏览器阶段";
+    const label = role === "code_agent" ? "编码阶段" : role === "ui_polish_agent" ? "UI 精调阶段" : "浏览器阶段";
     const summary = typeof taskSummary === "string" ? taskSummary.replace(/\s+/g, " ").trim().slice(0, 160) : "";
     const startedAt = Date.now();
     return await this.newSession({

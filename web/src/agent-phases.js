@@ -1,5 +1,5 @@
 // A phase is a view of existing, permission-filtered transcript rows, not another session.
-const scenes = new Map([["code_agent", "coding"], ["browser_agent", "computer"]]);
+const scenes = new Map([["code_agent", "coding"], ["browser_agent", "computer"], ["ui_polish_agent", "ui_polish"]]);
 const parse = (text) => { try { return JSON.parse(text); } catch { return null; } };
 export function agentPhases(messages) {
   const phases = new Map(), pending = new Map();

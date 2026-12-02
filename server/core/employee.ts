@@ -2263,7 +2263,7 @@ export class Employee {
           const raw = JSON.parse(String(m.text || ""));
           if (raw && typeof raw === "object") parsed = raw;
         } catch {}
-        if (m.name === "browser_agent" && parsed?.evidence && typeof parsed.evidence === "object") {
+        if ((m.name === "browser_agent" || m.name === "ui_polish_agent") && parsed?.evidence && typeof parsed.evidence === "object") {
           const ev = parsed.evidence as Obj;
           if (Array.isArray(ev.tabs) && ev.tabs.length) {
             const lastTab = ev.tabs.at(-1) as Obj;

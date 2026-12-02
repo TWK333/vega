@@ -240,7 +240,7 @@ const stages = computed(() => {
   for (const m of messages.value || []) {
     if (m?.role === "assistant" && Array.isArray(m.calls)) {
       for (const c of m.calls) {
-        if ((c?.name === "code_agent" || c?.name === "browser_agent") && typeof c.arguments?.task === "string") {
+        if ((c?.name === "code_agent" || c?.name === "browser_agent" || c?.name === "ui_polish_agent") && typeof c.arguments?.task === "string") {
           const summary = c.arguments.task.replace(/\s+/g, " ").trim().slice(0, 160);
           if (!summary) continue;
           if (c.id) callTaskById.set(c.id, summary);
@@ -269,7 +269,8 @@ const stages = computed(() => {
   for (const agent of agents) {
     if (items.some((item) => item.id === agent.id)) continue;
     const role = agent.phaseRole || "agent";
-    const label = agent.phaseRole ? `${agent.phaseRole === "code_agent" ? "编码" : "浏览器"} #${agent.phaseSeq || ""}` : (agent.title || agent.agentName || "分身");
+    const roleLabel = agent.phaseRole === "code_agent" ? "编码" : agent.phaseRole === "ui_polish_agent" ? "UI 精调" : "浏览器";
+    const label = agent.phaseRole ? `${roleLabel} #${agent.phaseSeq || ""}` : (agent.title || agent.agentName || "分身");
     const taskSummary = agent.taskSummary
       || (agent.phaseCallId ? callTaskById.get(agent.phaseCallId) : "")
       || (agent.phaseRole && Number.isFinite(agent.phaseSeq) ? callTaskBySeq.get(`${role}:${agent.phaseSeq}`) : "")
@@ -300,8 +301,9 @@ const stages = computed(() => {
     });
   }
   if ((current.agentChild || current.phaseRole) && !items.some((item) => item.id === current.id)) {
+    const currentRoleLabel = current.phaseRole === "code_agent" ? "编码" : current.phaseRole === "ui_polish_agent" ? "UI 精调" : "浏览器";
     const label = current.phaseRole
-      ? `${current.phaseRole === "code_agent" ? "编码" : "浏览器"} #${current.phaseSeq || ""}`
+      ? `${currentRoleLabel} #${current.phaseSeq || ""}`
       : (current.title || current.agentName || "分身");
     items.push({
       id: current.id,

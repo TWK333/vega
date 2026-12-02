@@ -39,7 +39,7 @@ const expandedChunks = ref(new Set());
 
 // Real filtering & search state
 const searchQuery = ref("");
-const filterKind = ref(""); // '' | 'browser_agent' | 'code_agent' | 'agent'
+const filterKind = ref(""); // '' | 'browser_agent' | 'code_agent' | 'ui_polish_agent' | 'agent'
 const onlyParallel = ref(false);
 const onlyRunning = ref(false);
 const onlyResumed = ref(false);
@@ -58,6 +58,7 @@ const ROLE_META = {
   main: { label: "主控", accent: "#4f46e5", soft: "#eef2ff", border: "#c7d2fe" },
   browser_agent: { label: "浏览器", accent: "#0284c7", soft: "#e0f2fe", border: "#bae6fd" },
   code_agent: { label: "编码", accent: "#059669", soft: "#ecfdf5", border: "#a7f3d0" },
+  ui_polish_agent: { label: "UI 精调", accent: "#db2777", soft: "#fdf2f8", border: "#fbcfe8" },
   agent: { label: "分身", accent: "#7c3aed", soft: "#f5f3ff", border: "#ddd6fe" },
   collapsed: { label: "已折叠", accent: "#64748b", soft: "#f1f5f9", border: "#cbd5e1" },
 };
@@ -82,7 +83,7 @@ const currentSessionId = computed(() => expandedStages.value.find((s) => s.curre
 const totalChildCount = computed(() => Math.max(0, expandedStages.value.length - (rootStage.value ? 1 : 0)));
 
 const counts = computed(() => {
-  const c = { browser_agent: 0, code_agent: 0, agent: 0, running: 0, parallelWaves: 0, resumed: 0 };
+  const c = { browser_agent: 0, code_agent: 0, ui_polish_agent: 0, agent: 0, running: 0, parallelWaves: 0, resumed: 0 };
   const list = expandedStages.value || [];
   const root = rootStage.value;
   const byId = new Map(list.map((s) => [s.id, s]));
@@ -90,6 +91,7 @@ const counts = computed(() => {
   for (const s of list) {
     if (s.kind === "browser_agent") c.browser_agent++;
     else if (s.kind === "code_agent") c.code_agent++;
+    else if (s.kind === "ui_polish_agent") c.ui_polish_agent++;
     else if (s.kind !== "main") c.agent++;
     if (s.status === "running" || s.status === "working" || s.running) c.running++;
     if (s.resumed) c.resumed++;
@@ -177,6 +179,7 @@ function formatChunkMeta(chunk) {
   const kinds = chunk.kinds || {};
   if (kinds.browser_agent) parts.push(`浏览器 ${kinds.browser_agent}`);
   if (kinds.code_agent) parts.push(`编码 ${kinds.code_agent}`);
+  if (kinds.ui_polish_agent) parts.push(`UI 精调 ${kinds.ui_polish_agent}`);
   if (kinds.agent) parts.push(`分身 ${kinds.agent}`);
   if (chunk.parallelWaves) parts.push(`含 ${chunk.parallelWaves} 组并发`);
   const t1 = formatStageTime(chunk.timeStart);
@@ -486,6 +489,18 @@ function drawRoleGlyph(ctx, kind, cx, cy, color) {
     ctx.moveTo(cx + 0.8, cy - 4);
     ctx.lineTo(cx - 0.8, cy + 4);
     ctx.stroke();
+  } else if (kind === "ui_polish_agent") {
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 5);
+    ctx.quadraticCurveTo(cx, cy, cx + 5, cy);
+    ctx.quadraticCurveTo(cx, cy, cx, cy + 5);
+    ctx.quadraticCurveTo(cx, cy, cx - 5, cy);
+    ctx.quadraticCurveTo(cx, cy, cx, cy - 5);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 1.2, 0, Math.PI * 2);
+    ctx.fill();
   } else if (kind === "collapsed") {
     ctx.beginPath();
     ctx.moveTo(cx - 3.6, cy);
@@ -857,7 +872,7 @@ function draw() {
       ctx.font = dense
         ? "600 11.5px system-ui, -apple-system, 'Segoe UI', sans-serif"
         : "600 12px system-ui, -apple-system, 'Segoe UI', sans-serif";
-      const primaryLine = node.kind === "browser_agent" || node.kind === "code_agent"
+      const primaryLine = node.kind === "browser_agent" || node.kind === "code_agent" || node.kind === "ui_polish_agent"
         ? `${meta.label}阶段`
         : (node.summary || node.label);
       const topRightUsed = seqPillW + (resumePillW ? resumePillW + 4 : 0);
@@ -1337,6 +1352,14 @@ watch(() => props.open, (isOpen) => {
         @click="toggleFilter('code_agent')"
       ><i aria-hidden="true"></i>编码 {{ counts.code_agent }}</button>
       <button
+        v-if="counts.ui_polish_agent"
+        type="button"
+        class="legend-pill ui-polish"
+        :class="{ active: filterKind === 'ui_polish_agent' }"
+        title="仅看 UI 精调阶段"
+        @click="toggleFilter('ui_polish_agent')"
+      ><i aria-hidden="true"></i>UI 精调 {{ counts.ui_polish_agent }}</button>
+      <button
         v-if="counts.agent"
         type="button"
         class="legend-pill agent"
@@ -1813,12 +1836,14 @@ watch(() => props.open, (isOpen) => {
 .legend-pill i { width: 6px; height: 6px; border-radius: 50%; }
 .legend-pill.browser i { background: #0284c7; }
 .legend-pill.code i { background: #059669; }
+.legend-pill.ui-polish i { background: #db2777; }
 .legend-pill.agent i { background: #7c3aed; }
 .legend-pill.live i { background: #10b981; }
 .legend-pill.parallel { border-style: dashed; }
 .legend-pill.resumed { border-color: var(--warn-border); color: var(--warn); }
 .legend-pill.active.browser { border-color: #38bdf8; background: color-mix(in srgb, #0284c7 16%, var(--surface)); color: #38bdf8; }
 .legend-pill.active.code { border-color: #34d399; background: color-mix(in srgb, #059669 16%, var(--surface)); color: #34d399; }
+.legend-pill.active.ui-polish { border-color: #f472b6; background: color-mix(in srgb, #db2777 16%, var(--surface)); color: #f472b6; }
 .legend-pill.active.agent { border-color: #a78bfa; background: color-mix(in srgb, #7c3aed 16%, var(--surface)); color: #a78bfa; }
 .legend-pill.active.parallel { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); border-style: solid; }
 .legend-pill.active.resumed { border-color: var(--warn-border); background: var(--warn-soft); color: var(--warn); }
@@ -2097,10 +2122,12 @@ watch(() => props.open, (isOpen) => {
 .list-stage-btn.current { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
 .list-stage-btn.browser_agent.current { border-color: #0284c7; background: color-mix(in srgb, #0284c7 14%, var(--surface)); }
 .list-stage-btn.code_agent.current { border-color: #059669; background: color-mix(in srgb, #059669 14%, var(--surface)); }
+.list-stage-btn.ui_polish_agent.current { border-color: #db2777; background: color-mix(in srgb, #db2777 14%, var(--surface)); }
 .list-stage-btn.agent.current { border-color: #7c3aed; background: color-mix(in srgb, #7c3aed 14%, var(--surface)); }
 .list-stage-btn.same-session { border-style: dashed; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
 .list-stage-btn.browser_agent.same-session { border-color: #0284c7; background: color-mix(in srgb, #0284c7 8%, var(--surface)); }
 .list-stage-btn.code_agent.same-session { border-color: #059669; background: color-mix(in srgb, #059669 8%, var(--surface)); }
+.list-stage-btn.ui_polish_agent.same-session { border-color: #db2777; background: color-mix(in srgb, #db2777 8%, var(--surface)); }
 .list-stage-btn.agent.same-session { border-color: #7c3aed; background: color-mix(in srgb, #7c3aed 8%, var(--surface)); }
 .list-accent {
   position: absolute;

@@ -10,6 +10,7 @@ export const EXPORT_CONTEXT_MAX_MESSAGES = 500;
 const PHASE_SCENES = new Map<string, string>([
   ["code_agent", "coding"],
   ["browser_agent", "computer"],
+  ["ui_polish_agent", "ui_polish"],
 ]);
 
 type LightMessage = {

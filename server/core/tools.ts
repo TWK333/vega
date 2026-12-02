@@ -65,7 +65,11 @@ import { relayShellEnvironment } from "./relay-proxy";
 import { AttachmentFiles, ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, safeFileName } from "./attachments";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
-import { cliEvidence, phaseReceiptNext } from "./agent-phase";
+import { cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS, type PhaseRole } from "./agent-phase";
+import { UI_POLISH_TOOL_DEFINITIONS } from "./ui-polish-tools";
+import { captureElement, inspectStyles, runSpecCheck, runStylePatch, type StylePatchCompileEnv } from "./ui-polish";
+import { computeVisualDiff, type VisualDiffOutputKind } from "./ui-visual-diff";
+import { runSnapshotSandbox } from "./ui-snapshot-sandbox";
 import {
   deleteTaskBriefNote,
   executePhaseContextTool,
@@ -242,7 +246,7 @@ export class Tools {
   /** 本机 SSH 密钥只取一次（每次运行）。 */
   private localSsh?: Promise<string>;
   sceneStack: string[] = [];
-  specialist?: "code_agent" | "browser_agent";
+  specialist?: PhaseRole;
   private get activePhaseRole() {
     return this.session.phaseRole || this.specialist;
   }
@@ -373,7 +377,7 @@ export class Tools {
     if (names.has("workspace_probe")) parts.push("[工作区] 每个用户、热心市民与任务链拥有各自隔离的工作区，严禁猜测或照搬 /root/... 等旧环境/他人路径；调用 polaris 或读写项目前若目录未在本会话核实，先用 workspace_probe 或单条 pwd/列目录命令确认当前工作区内的真实绝对目录路径。workspace_probe 核对执行端平台和绝对路径是否为目录，不占写锁。涉及文件或项目目录的命令使用绝对路径，或在同一条命令中先 cd 到绝对路径且失败即停止；切目录不会延续到下一次调用。");
     if (ctx.kind !== "chat" && !this.session.readOnly && !this.session.agentChild && this.session.scene === "lightweight" && !sceneModels(this.config, "computer").length)
       parts.push("[电脑场景未配置] 设置里没有为 computer 场景选择模型，所以本会话无法进入电脑场景，不能派发浏览器阶段。需要网页/浏览器操作时如实说明“computer 场景未配置模型（需选择支持图片的模型，可与其他场景共用同一个）”，请用户到设置里补上（任务中用 task_ask_user）；这不是浏览器扩展连接问题，不要让用户重连扩展，也不要用 bash 或脚本绕行。");
-    if (names.has("code_agent") || names.has("browser_agent")) {
+    if (names.has("code_agent") || names.has("browser_agent") || names.has("ui_polish_agent")) {
       parts.push("[阶段委派] 阶段专家隔离执行并返回宿主核验的 evidence；可与其他独立阶段及互不冲突的主控工具同批并发发出，主控以 evidence 为据推进。");
       const cli = externalCoding(this.config);
       if (cli && names.has("code_agent")) parts.push(`[编码执行器] code_agent 交由 ${cli} CLI。task 写明编码目标、约束、分支与验收条件；不传秘密或全部历史；完成后先核对 evidence，再按需调用 browser_agent 验收，失败不自动重试或改用模型开发。`);
@@ -402,9 +406,11 @@ export class Tools {
     return parts.length ? "\n" + parts.join("\n") : "";
   }
   async definitions(_model?: Model) {
-    const browser = this.session.scene === "computer" && !this.session.agentChild && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
+    const uiPolish = this.activePhaseRole === "ui_polish_agent" && !this.session.agentChild && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
+    const browser = (this.session.scene === "computer" || uiPolish) && !this.session.agentChild && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
     const defs: Tool[] = [
       ...(browser ? structuredClone(CHROME_TOOL_DEFINITIONS) : []),
+      ...(uiPolish ? structuredClone(UI_POLISH_TOOL_DEFINITIONS) : []),
       schema(
         "read",
         "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts; animated GIF/WebP files return a labeled multi-frame contact sheet overview by default and accept `frame` (1-based, combinable with `crop`) to inspect any frame at full resolution; video files (.mp4/.mov/.webm/.mkv/.avi, etc.) return metadata plus a timestamped keyframe contact sheet overview by default, and accept `timestamps` (seconds array, 1–8) or `startSec`/`endSec` (with optional `maxFrames`) to extract high-resolution frames; .xlsx/.xlsm workbooks (up to 512MiB) are selectively parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to extract only that worksheet and its images without decompressing unrelated tabs, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
@@ -719,9 +725,10 @@ export class Tools {
       for (const [scene, name, desc] of [
         ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅完整原文；需要续做同一领域或从中断/blocked/queued 恢复时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）挂载原文，并在 task 中写清本轮目标、条目范围、授权边界与校验标准（不含凭据）；跨仓库/前后端按独立模块拆成 2–3 个可并发子阶段，勿把已授权流程逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
         ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成真实网页渲染观察、点击/切面板/填表、登录与截图取证。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序原文；续做同一现场时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/条目清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）原样挂载，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、本批负责条目与逐项核实要求（禁止用笼统概括替代已定清单，不含凭据）；多组互不依赖的页面、子模块或可在独立标签互不干扰并行执行的条目分组，直接同批并发 2–3 个 browser_agent（各自新开独立标签并行），禁止探路式逐批串行切片；仅前后强依赖的同标签操作在单次调用中一气呵成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
+        ["ui_polish", "ui_polish_agent", "委派融合型 UI 视觉精调专家完成设计稿 1:1 样式还原、Figma 布局/字号/色值对齐、遮挡与溢出排查及视觉验收。单阶段同时拥有代码读写/SCSS 编译（read/edit/write/bash/polaris/mcp）、基础浏览器操控（browser_tabs/view/act/debug）及 6 个独占 UI 量化工具（ui_capture_element 无损 2x PNG 抓图、ui_visual_diff 宿主 sharp 并排/50%叠图/热区与抗文案差异指标、ui_style_patch 秒级 Live CSS 热注入与安全回滚、ui_inspect_styles CDP 级联归因与遮挡/溢出自动体检、ui_spec_check Figma/Spec 自动断言与硬墙预检、ui_snapshot_sandbox 重页面离线 DOM+CSS+静态资源快照沙箱）。适合所有 CSS/UI 精细还原类任务，避免 code_agent 与 browser_agent 往返盲改等 CI；task 中写清目标页面 URL/状态、设计稿路径或 Figma 节点、本地源码目录及允许修改边界，前置清单用 contextRefs 原样挂载。"],
       ] as const) {
         if (!sceneAvailable(this.config, scene)) continue;
-        if (this.session.readOnly && (scene === "computer" || externalCoding(this.config))) continue;
+        if (this.session.readOnly && (scene === "computer" || scene === "ui_polish" || externalCoding(this.config))) continue;
         defs.push(
           schema(
             name,
@@ -775,8 +782,23 @@ export class Tools {
     }
     if (this.activePhaseRole) {
       const browserRole = this.activePhaseRole === "browser_agent";
+      const uiPolishRole = this.activePhaseRole === "ui_polish_agent";
       const keep = new Set<string>([
-        ...(browserRole ? [...CHROME_TOOLS] : ["polaris", "workspace_probe", "mcp", ...(!this.session.readOnly ? ["write", "edit", "bash", "bash_poll"] : [])]),
+        ...(browserRole
+          ? [...CHROME_TOOLS]
+          : uiPolishRole
+            ? [
+                "polaris",
+                "workspace_probe",
+                "mcp",
+                ...(!this.session.readOnly ? ["write", "edit", "bash", "bash_poll"] : []),
+                "browser_tabs",
+                "browser_view",
+                "browser_act",
+                "browser_debug",
+                ...UI_POLISH_TOOLS,
+              ]
+            : ["polaris", "workspace_probe", "mcp", ...(!this.session.readOnly ? ["write", "edit", "bash", "bash_poll"] : [])]),
         "read",
         "recall",
         "search_context",
@@ -1030,6 +1052,11 @@ export class Tools {
       }
       return result;
     }
+    if (isUiPolishToolName(call.name)) {
+      const { _after, ...publicArgs } = call.arguments || {};
+      const validated = checkArgs(definition.parameters, publicArgs);
+      return await this.executeUiPolishTool(call.name, validated);
+    }
     if (call.name === "appuse" || appuseArgs) {
       const agent = this.agent();
       assert(agent, "桌面工具只能在本机客户端会话执行；当前会话没有绑定客户端，本步未执行任何操作。");
@@ -1149,7 +1176,7 @@ export class Tools {
       const directory = call.name === "bash" ? shellDirectory : paths.dirname(a.path);
       let claimed: boolean;
       try {
-        claimed = await employee.claimWorkspace(this.session, this.session.scene === "coding" || call.name !== "bash", directory ?? null);
+        claimed = await employee.claimWorkspace(this.session, this.session.scene === "coding" || this.session.scene === "ui_polish" || call.name !== "bash", directory ?? null);
       } catch (e: any) {
         if (e instanceof TaskNotRunningError || e?.code === "TASK_NOT_RUNNING")
           return taskNotRunningOutcome(e.taskStatus);
@@ -1545,11 +1572,206 @@ export class Tools {
   /** Guard the driver as well as the tool list; never connect on behalf of another scene. */
   private assertBrowserScene(tool = "browser_*") {
     if (this.session.agentChild) throw new Error("分身不能占用浏览器，也不能抢占父会话的 Chrome 会话；不要调用 browser_*。");
-    if (this.session.scene === "computer") return;
+    if (this.session.scene === "computer" || this.session.scene === "ui_polish") return;
     const configured = sceneModels(this.config, "computer").length > 0;
     throw new Error(configured
       ? `${tool} 只能在 computer 场景执行，当前场景是 ${this.session.scene || "未设置"}，本次未连接浏览器、未执行任何操作。网页操作须由轻量主控调用 browser_agent。这不是浏览器扩展故障。`
       : `${tool} 只能在 computer 场景执行，但 computer 场景未配置模型，本次未执行任何操作。请如实告知用户需在设置里为 computer 场景选择支持图片的模型（可与其他场景共用）；这不是浏览器扩展故障，不要让用户重连扩展。`);
+  }
+  /** Resolve a design/screenshot image reference (workspace file, local agent file, /api/files/, /api/blobs/, sqlite:blob/) into a Buffer on the host. */
+  private async resolveUiImageBuffer(rawRef: string, label: string): Promise<Buffer> {
+    let ref = String(rawRef || "").trim();
+    assert(ref, `${label} 图片路径或引用不能为空`);
+    const absUrl = /^https?:\/\/[^/?#]+(\/api\/(?:files|blobs)\/[^?#]*)/i.exec(ref);
+    if (absUrl) ref = absUrl[1];
+
+    if (ref.startsWith("/api/blobs/") || ref.startsWith("sqlite:blob/")) {
+      const blobId = ref.startsWith("/api/blobs/")
+        ? decodeURIComponent(ref.slice("/api/blobs/".length).split("/")[0] || "")
+        : ref.slice("sqlite:blob/".length);
+      assert(blobId && !blobId.includes("..") && !blobId.includes("\\"), `${label} 无效的 blob 引用`);
+      const rootId = phaseRootId(this.session);
+      const granted = await this.engine.store.one(
+        "SELECT 1 AS allowed FROM blob_access a JOIN sessions s ON s.id=a.session WHERE a.blob_id=? AND (s.id=? OR s.id=? OR s.owner=?) LIMIT 1",
+        blobId,
+        this.session.id,
+        rootId,
+        this.session.ownerId || "",
+      );
+      let attached = !!granted;
+      if (!attached) {
+        const checkSessions = rootId === this.session.id ? [this.session.id] : [this.session.id, rootId];
+        for (const sid of checkSessions) {
+          const msgs = await this.engine.store.messages(sid).catch(() => []);
+          if (msgs.some((m) => [...(m.images || []), ...(m.files || [])].some((f) => f.blobId === blobId))) {
+            attached = true;
+            break;
+          }
+        }
+      }
+      assert(attached, `${label} blob 无权访问`);
+      const blob = await this.engine.store.blobData(blobId);
+      assert(blob, `${label} blob 不存在`);
+      return Buffer.from(blob.data);
+    }
+
+    const files = this.engine.store.files;
+    if (ref.startsWith("/api/files/")) {
+      ref = files.fromUrl(ref.slice("/api/files/".length).split("/").filter(Boolean));
+    }
+    if (files.own(ref)) {
+      const safePath = files.readable(this.session, ref);
+      return await files.read(safePath);
+    }
+
+    this.absolutePath(ref);
+    const agent = this.agent();
+    if (agent) {
+      const local = await localRead(this.engine.localAgents, agent, this.session.cwd, ref, this.signal, true);
+      return local.data;
+    }
+    const fs = this.cloud?.fs || filesystem;
+    const full = resolve(this.session.cwd, ref);
+    const st = await fs.stat(full);
+    assert(st.isFile() && st.size <= ATTACHMENT_BYTES, `${label} 必须是有效图片文件（≤25MiB）`);
+    return await fs.readFile(full);
+  }
+  private uiCompileEnv(): StylePatchCompileEnv {
+    const agent = this.agent();
+    const isWindows = agent ? agent.platform === "windows" : process.platform === "win32";
+    return {
+      cwd: this.session.cwd,
+      isWindows,
+      readText: async (filePath: string) => {
+        this.absolutePath(filePath, isWindows);
+        if (agent) {
+          const res = await localRead(this.engine.localAgents, agent, this.session.cwd, filePath, this.signal, true);
+          return res.data.toString("utf8");
+        }
+        const fs = this.cloud?.fs || filesystem;
+        return await fs.readFile(resolve(this.session.cwd, filePath), "utf8");
+      },
+      runCommand: async (command: string, timeoutSecs = 45) => {
+        const args = { command, timeout: timeoutSecs };
+        const res = agent
+          ? await localShell(this.engine.localAgents, agent, this.session.cwd, args, this.signal, this.session.id)
+          : await shell(this.session.cwd, args, this.signal, () => {}, this.cloud, await this.shellEnvironment(command));
+        let { output = "", exitCode = 0, error } = res.value || {};
+        if (res.value?.running && typeof res.value.jobId === "number") {
+          for (;;) {
+            this.signal.throwIfAborted();
+            const poll = await pollBash(this.session.id, res.value.jobId, 20, this.signal);
+            if (poll.status === "finished") {
+              output = poll.text;
+              exitCode = poll.exitCode ?? 0;
+              error = poll.error;
+              break;
+            }
+          }
+        }
+        return { output: String(output || ""), exitCode: Number(exitCode ?? 0), error: error ? String(error) : undefined };
+      },
+    };
+  }
+  private async uiChromeContext(toolName: string) {
+    this.assertBrowserScene(toolName);
+    if (this.session.taskId) {
+      try { await this.engine.handoffs.ensureBrowserState(this.session); }
+      catch (error: any) { console.warn("[Vega] browser login state sync skipped", { session: this.session.id, reason: String(error?.message || error).slice(0, 200) }); }
+    }
+    const browser = await this.engine.chromeFor(this.session, this.signal);
+    this.usedBrowsers.add(browser);
+    const hooks = {
+      used: (tag: string) => this.engine.taskTabs.used(this.session, tag),
+      opened: (tag: string) => this.engine.taskTabs.opened(this.session, tag),
+      blockedBy: (tag: string) => this.engine.taskTabs.ownerOf?.(tag, this.session.taskId),
+      blockedTags: (tags: string[]) => this.engine.taskTabs.blockedTags?.(tags, this.session.taskId) ?? Promise.resolve(new Set<string>()),
+      closed: (tag: string) => this.engine.taskTabs.closed?.(this.session.taskId, tag),
+      exclusive: !!this.engine.active?.has(this.session.id),
+    };
+    return { browser, hooks };
+  }
+  private async executeUiPolishTool(name: string, a: Obj): Promise<Outcome> {
+    assert(this.activePhaseRole === "ui_polish_agent", `${name} 仅在 ui_polish_agent 阶段可用`);
+
+    if (name === "ui_visual_diff") {
+      const [designBuf, actualBuf] = await Promise.all([
+        this.resolveUiImageBuffer(a.design, "design"),
+        this.resolveUiImageBuffer(a.actual, "actual"),
+      ]);
+      const computed = await computeVisualDiff(designBuf, actualBuf, {
+        designCrop: a.designCrop,
+        actualCrop: a.actualCrop,
+        alignMode: a.alignMode,
+        pixelThreshold: a.pixelThreshold,
+        gridCols: a.gridCols,
+        gridRows: a.gridRows,
+        topK: a.topK,
+        regions: a.regions,
+        outputs: a.outputs,
+      });
+      const files = this.engine.store.files;
+      const runTag = id().slice(0, 12);
+      const outputs: Record<string, { path: string; url: string; mime: string }> = {};
+      const images: NonNullable<Outcome["images"]> = [];
+      const order: VisualDiffOutputKind[] = ["sideBySide", "onionSkin", "diffHeatmap"];
+      for (const kind of order) {
+        const buf = computed.buffers[kind];
+        if (!buf) continue;
+        const path = await files.write(this.session, `ui-diff-${runTag}-${kind}.png`, buf);
+        const url = files.url(path);
+        outputs[kind] = { path, url, mime: "image/png" };
+        // Attach sideBySide and onionSkin (or diffHeatmap if explicitly requested alone) to model context.
+        if (kind !== "diffHeatmap" || (Array.isArray(a.outputs) && a.outputs.length === 1)) {
+          images.push({ mime: "image/png", path, url });
+        }
+      }
+      const value = {
+        metrics: computed.metrics,
+        hotspots: computed.hotspots,
+        ...(computed.regionMetrics.length ? { regionMetrics: computed.regionMetrics } : {}),
+        diagnosis: computed.diagnosis,
+        outputs,
+        images: Object.values(outputs),
+      };
+      return { value, images };
+    }
+
+    const { browser, hooks } = await this.uiChromeContext(name);
+
+    if (name === "ui_capture_element") {
+      const res = await captureElement(browser, this.session, a, this.signal, hooks);
+      return { value: res.value, images: res.images };
+    }
+    if (name === "ui_style_patch") {
+      const value = await runStylePatch(this.engine.uiPatches, browser, this.session, a, this.uiCompileEnv(), this.signal, hooks);
+      return { value };
+    }
+    if (name === "ui_inspect_styles") {
+      const value = await inspectStyles(browser, this.session, a, this.signal, hooks);
+      return { value };
+    }
+    if (name === "ui_spec_check") {
+      const value = await runSpecCheck(browser, this.session, a, this.signal, hooks);
+      return { value };
+    }
+    if (name === "ui_snapshot_sandbox") {
+      const proxyResolver = this.session.ownerId && !this.session.localAgent
+        ? async () => (await this.engine.relay.enabled(this.session.ownerId!)) ? await this.engine.relay.proxy(this.session.ownerId!) : undefined
+        : undefined;
+      const value = await runSnapshotSandbox(
+        this.engine.uiSnapshots,
+        browser,
+        this.session,
+        a,
+        this.uiCompileEnv(),
+        this.signal,
+        hooks,
+        proxyResolver,
+      );
+      return { value };
+    }
+    throw Error("Unknown UI polish tool: " + name);
   }
   private async chrome(a: Obj): Promise<Outcome> {
     this.assertBrowserScene();
@@ -2536,6 +2758,7 @@ export class Tools {
   }
   async close(workspaceIdle?: Promise<void>) {
     try {
+      await this.engine.uiPatches.clearSession(this.session.id).catch(() => {});
       if (workspaceIdle) void workspaceIdle.then(() => this.keys.clear()).catch(() => {});
       else await this.keys.clear();
     } finally {

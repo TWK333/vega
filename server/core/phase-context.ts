@@ -216,9 +216,10 @@ export async function recordPhaseInBrief(
   redact?: Redactor,
 ): Promise<TaskBrief> {
   const now = Date.now();
-  const isCode = entry.role === "code_agent";
-  const codeEv = isCode ? (entry.evidence as CodePhaseEvidence | undefined) : undefined;
-  const browserEv = !isCode ? (entry.evidence as BrowserPhaseEvidence | undefined) : undefined;
+  const hasCode = entry.role === "code_agent" || entry.role === "ui_polish_agent";
+  const hasBrowser = entry.role === "browser_agent" || entry.role === "ui_polish_agent";
+  const codeEv = hasCode ? (entry.evidence as CodePhaseEvidence | undefined) : undefined;
+  const browserEv = hasBrowser ? (entry.evidence as BrowserPhaseEvidence | undefined) : undefined;
 
   const filesChanged = uniqStrings(
     [
@@ -308,7 +309,7 @@ function derivePhasesFromParentMessages(parentRows: readonly Message[], redact?:
   for (const m of parentRows) {
     if (m.role !== "assistant" || !m.calls?.length) continue;
     for (const c of m.calls) {
-      if (c.name === "code_agent" || c.name === "browser_agent") {
+      if (c.name === "code_agent" || c.name === "browser_agent" || c.name === "ui_polish_agent") {
         callArgs.set(c.id, {
           name: c.name,
           task: typeof c.arguments?.task === "string" ? c.arguments.task : "",
@@ -319,7 +320,7 @@ function derivePhasesFromParentMessages(parentRows: readonly Message[], redact?:
   }
   const bySession = new Map<string, TaskBriefPhaseEntry>();
   for (const m of parentRows) {
-    if (m.role !== "tool" || (m.name !== "code_agent" && m.name !== "browser_agent")) continue;
+    if (m.role !== "tool" || (m.name !== "code_agent" && m.name !== "browser_agent" && m.name !== "ui_polish_agent")) continue;
     const parsed = parseJSON(m.text);
     const psid = typeof parsed?.phaseSession === "string" ? parsed.phaseSession : "";
     if (!psid) continue;
@@ -360,6 +361,7 @@ function extractParentToolHighlights(parentRows: readonly Message[], redact?: Re
   const SKIP_TOOLS = new Set([
     "code_agent",
     "browser_agent",
+    "ui_polish_agent",
     "task_wait",
     "task_progress",
     "task_ask_user",
@@ -731,7 +733,7 @@ export async function executePhaseContextTool(
     // Prefer the authoritative saved receipt in parent messages if present, falling back to direct stage extraction.
     const parentReceiptMsg = [...parentRows]
       .reverse()
-      .find((m) => m.role === "tool" && (m.name === "code_agent" || m.name === "browser_agent") && m.text?.includes(target.id));
+      .find((m) => m.role === "tool" && (m.name === "code_agent" || m.name === "browser_agent" || m.name === "ui_polish_agent") && m.text?.includes(target.id));
     const parsedReceipt = parseJSON(parentReceiptMsg?.text);
     const matchesReceipt = parsedReceipt?.phaseSession === target.id;
 
@@ -761,7 +763,7 @@ export async function executePhaseContextTool(
 
     if (section === "evidence") {
       const extracted = extractPhaseEvidence(target.phaseRole!, stageMessages, redact);
-      const ledger = target.phaseRole === "code_agent" ? buildCodeCheckpointLedger(stageMessages, redact) : undefined;
+      const ledger = target.phaseRole === "code_agent" || target.phaseRole === "ui_polish_agent" ? buildCodeCheckpointLedger(stageMessages, redact) : undefined;
       const value = {
         phaseSession: target.id,
         role: target.phaseRole,
