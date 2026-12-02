@@ -1,10 +1,23 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { assert, expand, id, object, clip, sleep, type Obj } from "./util";
 import type { CloudRuntime } from "./cloud";
+import type { McpOAuthRuntime } from "./mcp-oauth";
+
+export type McpServerTestResult = {
+  name: string;
+  status: "connected" | "auth_required" | "disabled" | "failed";
+  toolCount?: number;
+  tools?: string[];
+  elapsedMs: number;
+  kind?: string;
+  httpStatus?: number;
+  message: string;
+};
 
 type Operation = "list" | "describe" | "call";
 type Step = { stage: "initialize" | "revalidate" | Operation; cursor?: boolean; sent?: boolean };
@@ -38,11 +51,13 @@ const connectFailedCodes = new Set(["ECONNREFUSED", "EAI_AGAIN", "ENOTFOUND", "E
 const transportCodes = new Set(["ECONNRESET", "ECONNABORTED", "EPIPE", "ETIMEDOUT", "UND_ERR_SOCKET", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"]);
 function classify(error: any, aborted: boolean): { kind: string; status?: number; transient: boolean; unsent?: boolean; causeCode?: string } {
   if (aborted) return { kind: "cancelled", transient: false };
+  if (error instanceof UnauthorizedError) return { kind: "auth_required", status: 401, transient: false };
   if (error instanceof StreamableHTTPError && error.code && error.code >= 100 && error.code <= 599)
-    return { kind: "http_status", status: error.code, transient: [408, 429, 500, 502, 503, 504].includes(error.code) };
+    return { kind: error.code === 401 ? "auth_required" : "http_status", status: error.code, transient: [408, 429, 500, 502, 503, 504].includes(error.code) };
   if (error?.name === "TimeoutError" || (error instanceof McpError && error.code === ErrorCode.RequestTimeout))
     return { kind: "timeout", transient: true };
   const code = typeof error?.cause?.code === "string" ? error.cause.code : typeof error?.code === "string" ? error.code : undefined;
+  if (code === "ENOENT") return { kind: "command_not_found", transient: false, unsent: true, causeCode: code };
   if (code && connectTimeoutCodes.has(code)) return { kind: "connect_timeout", transient: true, unsent: true, causeCode: code };
   if (code && connectFailedCodes.has(code)) return { kind: "connect_failed", transient: true, unsent: true, causeCode: code };
   if (error instanceof McpError && error.code === ErrorCode.ConnectionClosed)
@@ -78,17 +93,22 @@ export class MCP {
     }
   }
   private readonly lifetime = new AbortController();
-  private readonly mask?: RegExp;
+  private readonly secrets = new Set<string>();
+  private mask?: RegExp;
   constructor(
     private readonly config: Record<string, Obj> = {},
     private readonly cwd: string,
     private readonly cloud?: CloudRuntime,
+    private readonly oauth?: McpOAuthRuntime,
   ) {
     const secrets = new Set<string>();
     for (const cfg of Object.values(config)) {
       // URL query values can serve as credentials too; diagnostics never quote the endpoint itself.
       const url = typeof cfg.url === "string" ? URL.parse(cfg.url) : null;
       if (url) for (const value of url.searchParams.values()) if (value) secrets.add(value);
+      if (cfg.oauth && typeof cfg.oauth === "object" && typeof cfg.oauth.clientSecret === "string" && cfg.oauth.clientSecret) {
+        secrets.add(cfg.oauth.clientSecret);
+      }
       for (const fields of [cfg.headers, cfg.env]) {
         for (const [key, template] of Object.entries(object(fields))) {
           if (typeof template !== "string") continue;
@@ -107,8 +127,21 @@ export class MCP {
         }
       }
     }
-    if (secrets.size) this.mask = new RegExp([...secrets].sort((a, b) => b.length - a.length)
-      .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+    this.addSecrets(secrets);
+  }
+
+  private addSecrets(values: Iterable<string>) {
+    let changed = false;
+    for (const value of values) {
+      if (value && !this.secrets.has(value)) {
+        this.secrets.add(value);
+        changed = true;
+      }
+    }
+    if (changed && this.secrets.size) {
+      this.mask = new RegExp([...this.secrets].sort((a, b) => b.length - a.length)
+        .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+    }
   }
 
   private text(value: string) { return this.mask ? value.replace(this.mask, "[credential redacted]") : value; }
@@ -214,9 +247,11 @@ export class MCP {
     client.setNotificationHandler(ToolListChangedNotificationSchema, () => { this.invalidateCatalog(client); });
     const expanded = (values: Obj) => Object.fromEntries(Object.entries(values || {}).map(([key, value]) => [key, this.cloud ? String(value) : expand(String(value))]));
     const launch = !cfg.url && this.cloud?.launch(cfg.command, cfg.args || [], cfg.cwd || this.cwd || (await this.cloud.identity()).cwd, expanded(cfg.env));
+    const authProvider = cfg.url ? await this.oauth?.providerFor(name, cfg, (values) => this.addSecrets(values)) : undefined;
     startup.throwIfAborted();
     const transport = cfg.url
       ? new StreamableHTTPClientTransport(new URL(cfg.url), {
+          ...(authProvider ? { authProvider } : {}),
           requestInit: { headers: expanded(cfg.headers), redirect: "manual" },
           reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 },
         })
@@ -293,7 +328,8 @@ export class MCP {
         const kind = cancel.aborted ? "cancelled" : issue.kind;
         const detail = issue.status ? `HTTP ${issue.status}` : kind;
         const sent = !!step.sent && !issue.unsent;
-        throw failure(`MCP ${step.stage} failed (${detail}); URL, headers and upstream error text withheld.` +
+        const authHint = kind === "auth_required" ? " OAuth authorization or valid credentials required." : "";
+        throw failure(`MCP ${step.stage} failed (${detail}); URL, headers and upstream error text withheld.` + authHint +
           (sent ? " The call may have executed; never retry automatically." : ""), kind, attempt, step.stage, sent, issue.status, issue.causeCode);
       }
     }
@@ -441,5 +477,71 @@ export class MCP {
       this.pages.set(nextCursor, page);
     }
     return { tools, nextCursor, moreAvailable: !!nextCursor };
+  }
+
+  async testServer(name: string, signal?: AbortSignal): Promise<McpServerTestResult> {
+    const started = Date.now();
+    const cfg = Object.hasOwn(this.config, name) ? this.config[name] : undefined;
+    const safeName = this.text(name);
+    if (!cfg) {
+      return { name: safeName, status: "failed", elapsedMs: 0, kind: "unknown_or_disabled", message: "MCP 配置不存在" };
+    }
+    if (cfg.enabled === false) {
+      return { name: safeName, status: "disabled", elapsedMs: 0, message: "已禁用" };
+    }
+    try {
+      const list = await this.operation(name, "list", true, signal, (client, options) => client.listTools({}, options));
+      const elapsedMs = Date.now() - started;
+      const toolCount = list.tools.length;
+      const tools = list.tools.slice(0, 12).map((tool) => this.text(tool.name));
+      return {
+        name: safeName,
+        status: "connected",
+        toolCount,
+        tools,
+        elapsedMs,
+        message: toolCount ? `已连接，共 ${toolCount} 个工具` : "已连接（未暴露工具）",
+      };
+    } catch (error) {
+      const elapsedMs = Date.now() - started;
+      if (!(error instanceof MCPFailure)) throw error;
+      const d = error.diagnostic || {};
+      if (d.kind === "auth_required" || d.status === 401) {
+        return {
+          name: safeName,
+          status: "auth_required",
+          elapsedMs,
+          kind: "auth_required",
+          httpStatus: 401,
+          message: "需要 OAuth 授权或有效的认证凭据",
+        };
+      }
+      let message = `连接失败（${d.kind || "unknown"}）`;
+      if (d.kind === "command_not_found") {
+        message = `服务端找不到命令「${this.text(String(cfg.command || ""))}」（stdio MCP 在 Vega 服务端执行；跨平台请直接使用 npx 而非 cmd /c）`;
+      } else if (d.kind === "timeout") {
+        message = `启动或连接超时（${timeout(cfg.startupTimeoutMs, 10000)}ms）；如使用 npx 首次运行较慢，请在配置中增大 startupTimeoutMs`;
+      } else if (d.kind === "connect_failed") {
+        message = `无法连接到服务端（${d.causeCode || "connect_failed"}）`;
+      } else if (d.kind === "connect_timeout") {
+        message = "建立网络连接超时";
+      } else if (d.kind === "http_status" && d.status) {
+        message = `服务端返回 HTTP ${d.status}`;
+      } else if (d.kind === "unresolved_environment") {
+        message = error.message;
+      } else if (d.kind === "connection_lost") {
+        message = cfg.command
+          ? "MCP 进程提前退出或命令无法启动（请检查命令是否存在、参数、依赖或环境变量；跨平台建议直接使用 npx 而非 cmd /c）"
+          : "与远程 MCP 的连接意外断开";
+      }
+      return {
+        name: safeName,
+        status: "failed",
+        elapsedMs,
+        kind: typeof d.kind === "string" ? d.kind : undefined,
+        httpStatus: typeof d.status === "number" ? d.status : undefined,
+        message,
+      };
+    }
   }
 }

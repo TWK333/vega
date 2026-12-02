@@ -14,6 +14,7 @@ import { employeeConfig, migrateEmployeeCapabilities } from "./employee-capabili
 import { credentialValues } from "./credentials";
 import { createHash } from "node:crypto";
 import { MCP } from "./mcp";
+import { createMcpOAuthRuntime, McpOAuthManager } from "./mcp-oauth";
 import { units, refName, archivedResult, governToolText, TOOL_OUTPUT_CONTEXT_MAX_BYTES, POLARIS_OUTPUT_MAX_BYTES } from "./history";
 import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
@@ -225,7 +226,9 @@ export class Engine {
   runtimePush?: (userId: string) => void;
   executionSwitches = new Set<string>();
   desktopObservations = new DesktopObservations();
-  mcpSessions = new Map<string, { key: string; client: MCP }>();
+  mcpSessions = new Map<string, { key: string; employeeId?: string; client: MCP }>();
+  private mcpOAuthVersions = new Map<string, number>();
+  mcpOAuth: McpOAuthManager;
   // Session-scoped overrides for historical images repaired or omitted after HTTP 400 invalid-image errors.
   private sanitizedImages = new Map<string, { mime: string; data: string } | null>();
   // Cached contact-sheet projections for animated GIF/WebP blobs/files (null = static single-frame image).
@@ -519,17 +522,28 @@ export class Engine {
     }
     return normalizedAny ? "repaired" : false;
   }
+  invalidateEmployeeMcp(employeeId: string) {
+    if (!employeeId) return;
+    this.mcpOAuthVersions.set(employeeId, (this.mcpOAuthVersions.get(employeeId) || 0) + 1);
+    for (const [sessionId, entry] of this.mcpSessions) {
+      if (entry.employeeId !== employeeId) continue;
+      this.mcpSessions.delete(sessionId);
+      void entry.client.close().catch(() => {});
+    }
+  }
   async mcpFor(session: Session, config: Config) {
     if (session.employeeId) config = await this.config(session);
+    const oauthVersion = session.employeeId ? (this.mcpOAuthVersions.get(session.employeeId) || 0) : 0;
     const key = JSON.stringify({ cwd: session.cwd, ownerId: session.ownerId, employeeId: session.employeeId,
-      localAgent: !!session.localAgent, config: config.mcp || {} }),
+      localAgent: !!session.localAgent, oauthVersion, config: config.mcp || {} }),
       existing = this.mcpSessions.get(session.id);
     if (existing?.key === key) return existing.client;
     if (existing) void existing.client.close();
     const cloud = cloudFor({ ownerId: session.ownerId });
     const cwd = cloud && session.localAgent ? "" : session.cwd;
-    const client = new MCP(config.mcp, cwd, cloud);
-    this.mcpSessions.set(session.id, { key, client });
+    const oauth = session.employeeId ? createMcpOAuthRuntime(this.store, session.employeeId) : undefined;
+    const client = new MCP(config.mcp, cwd, cloud, oauth);
+    this.mcpSessions.set(session.id, { key, employeeId: session.employeeId, client });
     return client;
   }
   async clientInUse(clientId: string) {
@@ -700,6 +714,7 @@ export class Engine {
       await this.store.recordTokenUsage({ ...usage, estimatedNanos });
     };
     this.events.setMaxListeners(256);
+    this.mcpOAuth = new McpOAuthManager(store, (employeeId) => this.invalidateEmployeeMcp(employeeId));
     this.vault = new Vault(store);
     this.triggers = new Triggers(store, this.vault, async (userId, scope) => {
       const employees = await this.employee.all();
@@ -1093,6 +1108,7 @@ export class Engine {
     await Promise.all(
       [...this.mcpSessions.keys()].map((key) => this.releaseSession(key)),
     );
+    this.mcpOAuth.close();
     this.catalog.auth.close();
     this.chrome.bridge.close();
     await this.browsers.close();

@@ -688,7 +688,7 @@ export class Employee {
     const taskIds = state.tasks.map((task) => task.id);
     await this.store.transaction(async () => {
       await this.vaults.book(state.ownerId || this.employeeId).dropEmployee(this.employeeId);
-      for (const kind of ["experience:" + this.employeeId, "skill:" + this.employeeId]) await this.store.removeKind(kind);
+      for (const kind of ["experience:" + this.employeeId, "skill:" + this.employeeId, "mcp-oauth:" + this.employeeId]) await this.store.removeKind(kind);
       await this.store.dropEmployeeRows(this.employeeId);
       await this.store.remove("employee-capabilities", this.employeeId);
       await deleteEmployeeSoul(this.store, this.employeeId);

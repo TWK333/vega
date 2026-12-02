@@ -307,9 +307,13 @@ export function maskedConfig(config: Config) {
     for (const h of [p.headers, p.options?.headers])
       if (h) for (const k in h) h[k] = mask(h[k]);
   }
-  for (const m of Object.values(copy.mcp || {}))
+  for (const m of Object.values(copy.mcp || {})) {
     for (const h of [m.env, m.headers])
       if (h) for (const k in h) h[k] = mask(h[k]);
+    if (m.oauth && typeof m.oauth === "object" && m.oauth.clientSecret !== undefined) {
+      m.oauth.clientSecret = mask(m.oauth.clientSecret);
+    }
+  }
   return copy;
 }
 export function mergeSecrets(next: any, old: any) {

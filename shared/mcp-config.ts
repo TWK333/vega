@@ -64,6 +64,17 @@ export function validateMcpServer(config: any, name: string) {
   if (config.cwd !== undefined) check(text(config.cwd), "cwd 必须为非空字符串");
   if (config.enabled !== undefined) check(typeof config.enabled === "boolean", "enabled 必须为布尔值");
   if (config.startupTimeoutMs !== undefined) check(Number.isSafeInteger(config.startupTimeoutMs) && config.startupTimeoutMs > 0, "startupTimeoutMs 必须为正整数");
+  if (config.requestTimeoutMs !== undefined) check(Number.isSafeInteger(config.requestTimeoutMs) && config.requestTimeoutMs > 0, "requestTimeoutMs 必须为正整数");
+  if (config.oauth !== undefined) {
+    check(config.url !== undefined, "oauth 仅适用于远程 HTTP(S) MCP（url）");
+    if (typeof config.oauth !== "boolean") {
+      check(isPlainObject(config.oauth), "oauth 必须为布尔值或 JSON 对象");
+      if (config.oauth.enabled !== undefined) check(typeof config.oauth.enabled === "boolean", "oauth.enabled 必须为布尔值");
+      if (config.oauth.clientId !== undefined) check(text(config.oauth.clientId), "oauth.clientId 必须为非空字符串");
+      if (config.oauth.clientSecret !== undefined) check(typeof config.oauth.clientSecret === "string", "oauth.clientSecret 必须为字符串");
+      if (config.oauth.scope !== undefined) check(typeof config.oauth.scope === "string", "oauth.scope 必须为字符串");
+    }
+  }
 }
 
 export function buildMcpConfig(items: McpDraftItem[]): Record<string, any> {
@@ -94,6 +105,19 @@ export function buildMcpConfig(items: McpDraftItem[]): Record<string, any> {
     let config: any;
     try { config = JSON.parse(text); }
     catch { throw Error(`MCP「${name}」的 JSON 格式无效`); }
+    if (!looksLikeServerConfig(config)) {
+      const extracted = extractMcpEntries(text);
+      if (extracted?.kind === "entries") {
+        if (extracted.entries.length === 1) {
+          addEntry(name, extracted.entries[0][1], items[i]?.savedName);
+        } else {
+          for (const [entryName, entryConfig] of extracted.entries) {
+            addEntry(entryName, entryConfig, entryName === items[i]?.savedName ? items[i]?.savedName : undefined);
+          }
+        }
+        continue;
+      }
+    }
     addEntry(name, config, items[i]?.savedName);
   }
   if (Object.keys(next).length > 50) throw Error("MCP 配置最多 50 项");

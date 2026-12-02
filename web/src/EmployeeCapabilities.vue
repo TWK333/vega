@@ -7,17 +7,21 @@ const emit = defineEmits(["error", "notice"]);
 const MCP_PLACEHOLDER = '{\n  "url": "https://example.com/mcp"\n}';
 const MCP_TEMPLATES = {
   remote: '{\n  "url": "https://example.com/mcp",\n  "headers": {}\n}',
-  local: '{\n  "command": "npx",\n  "args": ["-y", "package-name"],\n  "env": {}\n}',
+  oauth: '{\n  "url": "https://mcp.figma.com/mcp",\n  "oauth": true\n}',
+  local: '{\n  "command": "npx",\n  "args": ["-y", "package-name"],\n  "env": {},\n  "startupTimeoutMs": 60000\n}',
 };
 let mcpSeq = 0;
-const blankMcp = (name = "", json = "", savedName = "") => ({ id: ++mcpSeq, name, json, savedName });
-const canEdit = ref(false), skills = ref([]), servers = ref([]), mcpItems = ref([blankMcp()]), busy = ref(false), upload = ref(null), replace = ref(false), detail = ref(null);
+const blankMcp = (name = "", json = "", savedName = "", oauth = null) => ({ id: ++mcpSeq, name, json, savedName, savedJson: savedName ? json : "", oauth });
+const canEdit = ref(false), skills = ref([]), servers = ref([]), mcpItems = ref([blankMcp()]), busy = ref(false), testingAll = ref(false), upload = ref(null), replace = ref(false), detail = ref(null);
+const mcpStates = ref({});
+const oauthPending = ref({});
+const oauthTimers = new Map();
 const base = `/employees/${props.employeeId}`;
 let disposed = false;
 const confirm = window.confirm.bind(window);
 function loadMcp(entries) {
   mcpItems.value = entries.length
-    ? entries.map((entry) => blankMcp(entry.name, JSON.stringify(entry.config, null, 2), entry.name))
+    ? entries.map((entry) => blankMcp(entry.name, JSON.stringify(entry.config, null, 2), entry.name, entry.oauth || null))
     : [blankMcp()];
 }
 async function run(fn) {
@@ -81,6 +85,17 @@ async function saveMcp() {
     loadMcp(value.mcp);
     emit("notice", "这位热心市民的 MCP 配置已保存");
   });
+}
+async function saveMcpAndTest() {
+  await saveMcp();
+  if (disposed) return;
+  const savedNames = new Set(mcpItems.value.map((item) => item.savedName).filter(Boolean));
+  const nextStates = {};
+  for (const name of savedNames) {
+    if (mcpStates.value[name]) nextStates[name] = mcpStates.value[name];
+  }
+  mcpStates.value = nextStates;
+  if (savedNames.size) void testAllMcp({ silent: true });
 }
 function addMcp(name = "", json = "") {
   if (!canEdit.value) return;
@@ -150,11 +165,206 @@ function onMcpPaste(item, field, event) {
     emit("notice", `已自动识别并填入 ${extracted.entries.length} 项 MCP 配置`);
   }
 }
-onMounted(() => void run(async () => {
+function parsedConfig(item) {
+  const text = String(item?.json || "").trim();
+  if (!text) return null;
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+function isItemDirty(item) {
+  if (!item.savedName) return true;
+  return item.name.trim() !== item.savedName || item.json !== item.savedJson;
+}
+function isRemoteItem(item) {
+  const cfg = parsedConfig(item);
+  return Boolean(cfg && typeof cfg.url === "string" && cfg.url.trim());
+}
+function isOAuthConfigured(item) {
+  const cfg = parsedConfig(item);
+  return Boolean(cfg && (cfg.oauth === true || (cfg.oauth && typeof cfg.oauth === "object" && cfg.oauth.enabled !== false)));
+}
+function hasSavedMcp() {
+  return mcpItems.value.some((item) => Boolean(item.savedName));
+}
+function itemState(item) {
+  if (!item.savedName || isItemDirty(item)) return null;
+  return mcpStates.value[item.savedName] || null;
+}
+function itemOAuthPending(item) {
+  if (!item.savedName || isItemDirty(item)) return null;
+  return oauthPending.value[item.savedName] || null;
+}
+function itemBadge(item) {
+  if (!item.savedName && !item.name.trim() && !item.json.trim()) return null;
+  if (isItemDirty(item)) return { tone: "muted", label: "未保存" };
+  if (itemOAuthPending(item)) return { tone: "info", label: "等待 OAuth 授权…" };
+  const state = itemState(item);
+  if (state?.status === "testing") return { tone: "info", label: "检测中…" };
+  if (state?.status === "connected") {
+    const suffix = typeof state.toolCount === "number" ? ` · ${state.toolCount} 个工具` : "";
+    return { tone: "ok", label: `已连接${suffix}` };
+  }
+  if (state?.status === "auth_required") return { tone: "warn", label: "需 OAuth 授权" };
+  if (state?.status === "disabled") return { tone: "muted", label: "已禁用" };
+  if (state?.status === "failed") return { tone: "danger", label: "连接失败" };
+  if (item.oauth?.authorized) return { tone: "ok", label: "已授权" };
+  if (isOAuthConfigured(item)) return { tone: "warn", label: "需 OAuth 授权" };
+  return { tone: "muted", label: "未检测" };
+}
+function itemDetailText(item) {
+  const pending = itemOAuthPending(item);
+  if (pending) return "已打开授权窗口，请在新窗口中完成登录授权…";
+  const state = itemState(item);
+  if (!state || state.status === "testing") return "";
+  if (state.status === "connected") {
+    const toolsText = state.tools?.length ? `：${state.tools.join("、")}${state.toolCount > state.tools.length ? "…" : ""}` : "";
+    return `连接成功（${state.elapsedMs}ms），共 ${state.toolCount ?? 0} 个工具${toolsText}`;
+  }
+  return state.message || "";
+}
+function showOAuthControls(item) {
+  if (!item.savedName || isItemDirty(item) || !isRemoteItem(item)) return false;
+  return Boolean(item.oauth?.authorized || isOAuthConfigured(item) || itemState(item)?.status === "auth_required" || itemOAuthPending(item));
+}
+async function testSingleMcp(name, { silent = false } = {}) {
+  if (!canEdit.value || !name) return;
+  mcpStates.value = { ...mcpStates.value, [name]: { status: "testing", message: "正在检测连接…" } };
+  try {
+    const res = await props.api(base + "/mcp/test", "POST", { name });
+    if (disposed) return;
+    const result = res?.results?.[name];
+    if (result) {
+      mcpStates.value = { ...mcpStates.value, [name]: result };
+    }
+  } catch (e) {
+    if (disposed) return;
+    mcpStates.value = { ...mcpStates.value, [name]: { status: "failed", message: e.message || "检测失败" } };
+    if (!silent) emit("error", e.message);
+  }
+}
+async function testAllMcp({ silent = false } = {}) {
+  if (!canEdit.value || testingAll.value) return;
+  const names = mcpItems.value.filter((item) => item.savedName && !isItemDirty(item)).map((item) => item.savedName);
+  if (!names.length) return;
+  testingAll.value = true;
+  const next = { ...mcpStates.value };
+  for (const name of names) next[name] = { status: "testing", message: "正在检测连接…" };
+  mcpStates.value = next;
+  try {
+    const res = await props.api(base + "/mcp/test", "POST", {});
+    if (disposed) return;
+    mcpStates.value = { ...mcpStates.value, ...(res?.results || {}) };
+  } catch (e) {
+    if (disposed) return;
+    const failed = { ...mcpStates.value };
+    for (const name of names) {
+      if (failed[name]?.status === "testing") failed[name] = { status: "failed", message: e.message || "检测失败" };
+    }
+    mcpStates.value = failed;
+    if (!silent) emit("error", e.message);
+  } finally {
+    testingAll.value = false;
+  }
+}
+function stopOAuthPoll(name) {
+  const timer = oauthTimers.get(name);
+  if (timer) {
+    clearInterval(timer);
+    oauthTimers.delete(name);
+  }
+  if (oauthPending.value[name]) {
+    const next = { ...oauthPending.value };
+    delete next[name];
+    oauthPending.value = next;
+  }
+}
+async function syncOAuthEntry(name) {
   const value = await refreshSkills();
-  if (value?.canEdit) loadMcp(value.mcp);
-}));
-onBeforeUnmount(() => { disposed = true; });
+  if (!value || disposed) return;
+  const fresh = value.mcp.find((entry) => entry.name === name);
+  if (!fresh) return;
+  mcpItems.value = mcpItems.value.map((row) => row.savedName === name ? { ...row, oauth: fresh.oauth || null } : row);
+}
+async function pollOAuthOnce(name, state) {
+  try {
+    const res = await props.api(base + "/mcp/oauth/status/" + encodeURIComponent(state));
+    if (disposed) return;
+    if (res.status === "completed") {
+      stopOAuthPoll(name);
+      await syncOAuthEntry(name);
+      emit("notice", `MCP「${name}」已完成 OAuth 授权`);
+      void testSingleMcp(name, { silent: true });
+    } else if (res.status === "failed" || res.status === "expired") {
+      stopOAuthPoll(name);
+      const reason = res.error || (res.status === "expired" ? "授权链接已过期，请重新发起" : "OAuth 授权失败");
+      mcpStates.value = { ...mcpStates.value, [name]: { status: "failed", message: reason } };
+      emit("error", `MCP「${name}」OAuth 授权未完成：${reason}`);
+    }
+  } catch { /* 轮询短暂网络抖动忽略，下一次继续 */ }
+}
+async function startOAuth(item, force = false) {
+  const name = item.savedName;
+  if (!canEdit.value || !name || isItemDirty(item)) return;
+  stopOAuthPoll(name);
+  mcpStates.value = { ...mcpStates.value, [name]: { status: "testing", message: "正在初始化 OAuth 授权…" } };
+  try {
+    const res = await props.api(base + "/mcp/oauth/start", "POST", { name, force });
+    if (disposed) return;
+    if (res.status === "authorized") {
+      await syncOAuthEntry(name);
+      emit("notice", `MCP「${name}」已通过认证`);
+      void testSingleMcp(name, { silent: true });
+      return;
+    }
+    if (res.status === "redirect" && res.authorizationUrl && res.state) {
+      oauthPending.value = { ...oauthPending.value, [name]: { state: res.state, authorizationUrl: res.authorizationUrl } };
+      const opened = window.open(res.authorizationUrl, "_blank", "noopener");
+      if (!opened) emit("notice", "浏览器拦截了弹窗，请点击下方「打开授权页」继续");
+      const timer = setInterval(() => void pollOAuthOnce(name, res.state), 1500);
+      oauthTimers.set(name, timer);
+    }
+  } catch (e) {
+    if (disposed) return;
+    mcpStates.value = { ...mcpStates.value, [name]: { status: "failed", message: e.message || "无法发起 OAuth 授权" } };
+    emit("error", e.message);
+  }
+}
+async function revokeOAuth(item) {
+  const name = item.savedName;
+  if (!canEdit.value || !name || !confirm(`清除 MCP「${name}」已保存的 OAuth 授权令牌？`)) return;
+  stopOAuthPoll(name);
+  await run(async () => {
+    await props.api(base + "/mcp/oauth/" + encodeURIComponent(name), "DELETE");
+    if (disposed) return;
+    await syncOAuthEntry(name);
+    const next = { ...mcpStates.value };
+    delete next[name];
+    mcpStates.value = next;
+    emit("notice", `已清除 MCP「${name}」的 OAuth 授权`);
+  });
+}
+function onWindowFocus() {
+  for (const [name, pending] of Object.entries(oauthPending.value)) {
+    if (pending?.state) void pollOAuthOnce(name, pending.state);
+  }
+}
+onMounted(() => {
+  window.addEventListener("focus", onWindowFocus);
+  void run(async () => {
+    const value = await refreshSkills();
+    if (value?.canEdit) loadMcp(value.mcp);
+  });
+});
+onBeforeUnmount(() => {
+  disposed = true;
+  window.removeEventListener("focus", onWindowFocus);
+  for (const timer of oauthTimers.values()) clearInterval(timer);
+  oauthTimers.clear();
+});
 </script>
 <template>
   <div class="page-scroll capabilities">
@@ -172,28 +382,48 @@ onBeforeUnmount(() => { disposed = true; });
       <section v-if="canEdit && detail" class="skill-detail"><div class="card-head row"><h4>{{ detail.name }}</h4><button type="button" class="icon sm" aria-label="关闭技能详情" @click="detail = null"><Icon name="close" :size="14" /></button></div><p class="hint">文件：{{ detail.files.join('、') }}</p><pre>{{ detail.content }}</pre></section>
     </section>
     <section class="card">
-      <div class="card-head row"><div><h3>MCP 客户端</h3><p class="hint">这位热心市民可以调用的外部 MCP 服务。要让外部客户端与热心市民或群聊对话，请使用设置里的「对外 MCP」。</p></div><button v-if="canEdit" class="primary sm" :disabled="busy" @click="saveMcp">保存 MCP</button></div>
+      <div class="card-head row">
+        <div><h3>MCP 客户端</h3><p class="hint">这位热心市民可以调用的外部 MCP 服务。要让外部客户端与热心市民或群聊对话，请使用设置里的「对外 MCP」。</p></div>
+        <div v-if="canEdit" class="card-head-actions">
+          <button v-if="hasSavedMcp()" type="button" class="sm" :disabled="busy || testingAll" @click="testAllMcp()"><Icon name="refresh" :size="14" />{{ testingAll ? "检测中…" : "检测全部" }}</button>
+          <button class="primary sm" :disabled="busy" @click="saveMcpAndTest">保存 MCP</button>
+        </div>
+      </div>
       <template v-if="canEdit">
-        <p class="hint">保存后，这位热心市民的新任务会读取最新配置；已开始的 MCP 操作不会重放。每项配置一个 JSON 对象：远程服务使用 url / headers，服务端进程使用 command / args / env，也支持直接粘贴包含 mcpServers 的完整 JSON。保留 __stored_secret__ 可保留已有密钥。</p>
+        <p class="hint">保存后会自动检测连通性，热心市民的新任务会读取最新配置。远程服务使用 url / headers（支持 OAuth 2.1，可配置 "oauth": true 或检测返回 401 后一键授权），服务端进程使用 command / args / env，也支持直接粘贴包含 mcpServers 的完整 JSON。保留 __stored_secret__ 可保留已有密钥。</p>
         <div class="mcp-list">
           <div v-for="(item, index) in mcpItems" :key="item.id" class="mcp-item">
             <div class="mcp-item-head">
               <input :id="'mcp-name-' + item.id" v-model="item.name" class="mcp-name" placeholder="服务名称，如 github" :aria-label="'第 ' + (index + 1) + ' 项 MCP 名称'" :disabled="busy" @paste="onMcpPaste(item, 'name', $event)" />
+              <span v-if="itemBadge(item)" class="mcp-status-pill" :class="'tone-' + itemBadge(item).tone">
+                <span class="mcp-status-dot"></span>
+                {{ itemBadge(item).label }}
+              </span>
               <div class="mcp-item-actions">
                 <template v-if="!item.json.trim()">
                   <button type="button" class="sm ghost" :disabled="busy" @click="applyMcpTemplate(item, 'remote')">远程模板</button>
+                  <button type="button" class="sm ghost" :disabled="busy" @click="applyMcpTemplate(item, 'oauth')">OAuth 模板</button>
                   <button type="button" class="sm ghost" :disabled="busy" @click="applyMcpTemplate(item, 'local')">进程模板</button>
                 </template>
-                <button v-else type="button" class="sm ghost" :disabled="busy" @click="formatMcpItem(item)">格式化</button>
+                <template v-else>
+                  <button v-if="item.savedName" type="button" class="sm" :disabled="busy || isItemDirty(item) || itemState(item)?.status === 'testing'" :title="isItemDirty(item) ? '请先保存修改后再测试连接' : '测试连接'" @click="testSingleMcp(item.savedName)">测试连接</button>
+                  <button v-if="showOAuthControls(item)" type="button" class="sm" :disabled="busy || Boolean(itemOAuthPending(item))" @click="startOAuth(item, Boolean(item.oauth?.authorized))"><Icon name="key" :size="13" />{{ item.oauth?.authorized ? "重新授权" : "OAuth 授权" }}</button>
+                  <button v-if="item.savedName && !isItemDirty(item) && item.oauth?.authorized" type="button" class="sm ghost danger-text" :disabled="busy" @click="revokeOAuth(item)">清除授权</button>
+                  <button type="button" class="sm ghost" :disabled="busy" @click="formatMcpItem(item)">格式化</button>
+                </template>
                 <button type="button" class="icon sm" :disabled="busy || (mcpItems.length === 1 && !item.name.trim() && !item.json.trim())" :aria-label="'移除 ' + (item.name.trim() || '第 ' + (index + 1) + ' 项 MCP')" @click="removeMcp(item.id)"><Icon name="trash" :size="15" /></button>
               </div>
             </div>
             <textarea v-model="item.json" rows="7" spellcheck="false" :placeholder="MCP_PLACEHOLDER" :aria-label="(item.name.trim() || '第 ' + (index + 1) + ' 项 MCP') + ' JSON配置'" :disabled="busy" @paste="onMcpPaste(item, 'json', $event)"></textarea>
+            <div v-if="itemDetailText(item)" class="mcp-status-detail" :class="'tone-' + (itemBadge(item)?.tone || 'muted')">
+              <span>{{ itemDetailText(item) }}</span>
+              <a v-if="itemOAuthPending(item)?.authorizationUrl" :href="itemOAuthPending(item).authorizationUrl" target="_blank" rel="noopener noreferrer" class="mcp-oauth-link">打开授权页 <Icon name="external" :size="12" /></a>
+            </div>
           </div>
         </div>
         <div class="mcp-footer">
           <button type="button" class="sm" :disabled="busy" @click="addMcp()"><Icon name="plus" :size="14" />添加一项</button>
-          <button v-if="mcpItems.length > 1" class="primary sm" :disabled="busy" @click="saveMcp">保存 MCP</button>
+          <button v-if="mcpItems.length > 1" class="primary sm" :disabled="busy" @click="saveMcpAndTest">保存 MCP</button>
         </div>
       </template>
       <template v-else><p v-if="!servers.length" class="empty-state">尚未配置 MCP</p><ul v-else class="item-list"><li v-for="server in servers" :key="server.name">{{ server.name }}</li></ul></template>
@@ -205,7 +435,7 @@ onBeforeUnmount(() => { disposed = true; });
 .capabilities > * { width: 100%; max-width: 1000px; }
 .card-head { display: grid; gap: 4px; margin-bottom: 12px; }
 .card-head.row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.card-head.row > button { flex: none; }
+.card-head.row > button, .card-head-actions { flex: none; display: flex; align-items: center; gap: 8px; }
 .upload-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 12px 0; }
 .upload-row input[type="file"] { flex: 1; min-width: 160px; }
 .item-list { list-style: none; margin: 0; padding: 0; }
@@ -218,7 +448,29 @@ onBeforeUnmount(() => { disposed = true; });
 .mcp-item { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
 .mcp-item-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mcp-name { flex: 1; min-width: 160px; font-weight: 500; }
-.mcp-item-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.mcp-item-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; flex-wrap: wrap; }
 .mcp-item textarea { width: 100%; min-width: 0; font-family: var(--mono); }
 .mcp-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
+.mcp-status-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; line-height: 1.5; white-space: nowrap;
+  border: 1px solid transparent;
+}
+.mcp-status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+.mcp-status-pill.tone-ok { color: var(--ok); background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 25%, transparent); }
+.mcp-status-pill.tone-warn { color: var(--warn); background: var(--warn-soft); border-color: var(--warn-border); }
+.mcp-status-pill.tone-danger { color: var(--danger); background: var(--danger-soft); border-color: var(--danger-border); }
+.mcp-status-pill.tone-info { color: var(--info); background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 25%, transparent); }
+.mcp-status-pill.tone-muted { color: var(--muted); background: var(--surface-3); border-color: var(--border); }
+.mcp-status-detail {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  padding: 6px 10px; border-radius: var(--r-sm); font-size: 12px; line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.mcp-status-detail.tone-ok { color: var(--ok); background: var(--ok-soft); }
+.mcp-status-detail.tone-warn { color: var(--warn); background: var(--warn-soft); }
+.mcp-status-detail.tone-danger { color: var(--danger); background: var(--danger-soft); }
+.mcp-status-detail.tone-info { color: var(--info); background: var(--info-soft); }
+.mcp-status-detail.tone-muted { color: var(--text-2); background: var(--surface-3); }
+.mcp-oauth-link { display: inline-flex; align-items: center; gap: 4px; font-weight: 500; white-space: nowrap; }
 </style>

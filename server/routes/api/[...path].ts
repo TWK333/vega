@@ -442,7 +442,11 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "chat" && path[3] === "read" && path.length === 4 && method === "POST") return { seq: state.chatSession ? await store.markRead(user.id, state.chatSession) : 0 };
       if (method !== "GET") check(user.role !== "viewer", 403, "只读账号不能执行操作");
       if (["capabilities", "skills", "mcp"].includes(path[2]))
-        return await employeeCapabilities(employee, user, method, path.slice(2), a);
+        return await employeeCapabilities(employee, user, method, path.slice(2), a, {
+          origin: publicOrigin(event),
+          oauth: engine.mcpOAuth,
+          onMcpChanged: (employeeId) => engine.invalidateEmployeeMcp(employeeId),
+        });
       if (path[2] === "thoughts") {
         setHeader(event, "Cache-Control", "no-store");
         const query = getRequestURL(event).searchParams;

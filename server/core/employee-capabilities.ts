@@ -6,7 +6,22 @@ import { check } from "./auth";
 import { validateMcpServer } from "../../shared/mcp-config";
 import { uploadSkill } from "./skill-upload";
 import { skillKind } from "./skills";
+import { cloudEnabled, cloudFor } from "./cloud";
+import { MCP, type McpServerTestResult } from "./mcp";
+import {
+  createMcpOAuthRuntime,
+  listMcpOAuthRecords,
+  McpOAuthManager,
+  pruneMcpOAuthRecords,
+  toPublicOAuthStatus,
+} from "./mcp-oauth";
 import { type Obj } from "./util";
+
+export type EmployeeCapabilitiesOptions = {
+  origin?: string;
+  oauth?: McpOAuthManager;
+  onMcpChanged?: (employeeId: string) => void;
+};
 
 export async function migrateEmployeeCapabilities(store: Store) {
   if (await store.get("employee-capabilities:migrated", false) || await store.get("employee:default-deleted", false)) return;
@@ -37,7 +52,14 @@ export async function canConfigureEmployee(employee: Employee, user: { id: strin
   return !!user.id && (await employee.state()).ownerId === user.id && user.role !== "viewer";
 }
 
-export async function employeeCapabilities(employee: Employee, user: { id: string; role: string }, method: string, path: string[], body: Obj = {}) {
+export async function employeeCapabilities(
+  employee: Employee,
+  user: { id: string; role: string },
+  method: string,
+  path: string[],
+  body: Obj = {},
+  options: EmployeeCapabilitiesOptions = {},
+) {
   await migrateEmployeeCapabilities(employee.store);
   check(await employee.accessible(user), 404, "Employee not found");
   check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
@@ -45,12 +67,17 @@ export async function employeeCapabilities(employee: Employee, user: { id: strin
   const config = await store.object<Obj>("employee-capabilities", id) || {};
   if (method === "GET" && path[0] === "capabilities" && path.length === 1) {
     const masked = canEdit ? maskedConfig({ model: "", provider: {}, mcp: config.mcp || {} }).mcp : undefined;
+    const oauthRecords = canEdit ? await listMcpOAuthRecords(store, id) : undefined;
     return {
       canEdit,
       skills: (await store.objects<Obj>(skillKind(id))).map((skill) => canEdit
         ? { id: skill.id, name: skill.name, description: skill.description, files: skill.assets?.map((asset: Obj) => asset.path) || ["SKILL.md"] }
         : { name: skill.name }),
-      mcp: Object.keys(config.mcp || {}).map((name) => canEdit ? { name, config: masked![name] } : { name }),
+      mcp: Object.keys(config.mcp || {}).map((name) => {
+        if (!canEdit) return { name };
+        const oauth = toPublicOAuthStatus(oauthRecords?.get(name), config.mcp?.[name]?.url);
+        return { name, config: masked![name], ...(oauth ? { oauth } : {}) };
+      }),
     };
   }
   check(canEdit, 403, "只有这位热心市民的创建者可以查看或修改 Skill / MCP 配置详情");
@@ -64,6 +91,61 @@ export async function employeeCapabilities(employee: Employee, user: { id: strin
       validateMcpServer(value, name);
     }
     await store.save("employee-capabilities", id, { ...config, mcp: next });
+    await pruneMcpOAuthRecords(store, id, next);
+    options.onMcpChanged?.(id);
+  } else if (path[0] === "mcp" && path[1] === "test" && path.length === 2 && method === "POST") {
+    const saved: Record<string, Obj> = config.mcp || {};
+    let names: string[];
+    if (body.name !== undefined && body.name !== "") {
+      check(typeof body.name === "string" && Object.hasOwn(saved, body.name), 404, "未找到已保存的 MCP 配置，请先保存");
+      names = [body.name];
+    } else {
+      names = Object.keys(saved);
+    }
+    const state = await employee.state();
+    const cloud = cloudFor({ ownerId: state.ownerId || user.id, localAgent: false });
+    const cwd = cloud ? "" : process.cwd();
+    const oauthRuntime = createMcpOAuthRuntime(store, id, () => options.onMcpChanged?.(id));
+    const results: Record<string, McpServerTestResult> = {};
+    const queue = [...names];
+    const concurrency = Math.min(4, Math.max(1, queue.length));
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+      while (queue.length) {
+        const name = queue.shift()!;
+        const client = new MCP({ [name]: saved[name] }, cwd, cloud, oauthRuntime);
+        try {
+          results[name] = await client.testServer(name);
+        } finally {
+          await client.close().catch(() => {});
+        }
+      }
+    }));
+    return { results };
+  } else if (path[0] === "mcp" && path[1] === "oauth" && path[2] === "start" && path.length === 3 && method === "POST") {
+    check(options.oauth && options.origin, 500, "当前环境未启用 MCP OAuth 服务");
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const saved: Record<string, Obj> = config.mcp || {};
+    check(name && Object.hasOwn(saved, name), 404, "请先保存该 MCP 配置后再发起 OAuth 授权");
+    const cfg = saved[name];
+    check(typeof cfg?.url === "string" && cfg.url.trim(), 400, "只有远程 HTTP(S) MCP 支持 OAuth 授权");
+    return await options.oauth!.startAuthorization({
+      employeeId: id,
+      ownerId: user.id,
+      server: name,
+      config: cfg,
+      origin: options.origin!,
+      cloud: cloudEnabled(),
+      force: Boolean(body.force),
+    });
+  } else if (path[0] === "mcp" && path[1] === "oauth" && path[2] === "status" && path.length === 4 && method === "GET") {
+    check(options.oauth, 500, "当前环境未启用 MCP OAuth 服务");
+    return options.oauth!.getFlowStatus(decodeURIComponent(path[3]), id, user.id);
+  } else if (path[0] === "mcp" && path[1] === "oauth" && path.length === 3 && method === "DELETE") {
+    check(options.oauth, 500, "当前环境未启用 MCP OAuth 服务");
+    const name = decodeURIComponent(path[2]);
+    await options.oauth!.revoke(id, name);
+    await employee.emitChanged();
+    return { ok: true };
   } else if (path[0] === "skills" && path[1] === "upload" && path.length === 2 && method === "POST") {
     const result = await uploadSkill(store, body, id);
     await employee.emitChanged();
