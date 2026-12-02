@@ -1,13 +1,25 @@
 <script setup vapor>
-import { onMounted, onBeforeUnmount, ref } from "vue";
-import { validateMcpServer } from "../../shared/mcp-config";
+import { nextTick, onMounted, onBeforeUnmount, ref } from "vue";
+import { buildMcpConfig, extractMcpEntries } from "../../shared/mcp-config";
 import Icon from "./Icon.vue";
 const props = defineProps({ api: Function, employeeId: String });
 const emit = defineEmits(["error", "notice"]);
-const canEdit = ref(false), skills = ref([]), servers = ref([]), mcp = ref({}), mcpName = ref(""), busy = ref(false), upload = ref(null), replace = ref(false), detail = ref(null);
+const MCP_PLACEHOLDER = '{\n  "url": "https://example.com/mcp"\n}';
+const MCP_TEMPLATES = {
+  remote: '{\n  "url": "https://example.com/mcp",\n  "headers": {}\n}',
+  local: '{\n  "command": "npx",\n  "args": ["-y", "package-name"],\n  "env": {}\n}',
+};
+let mcpSeq = 0;
+const blankMcp = (name = "", json = "", savedName = "") => ({ id: ++mcpSeq, name, json, savedName });
+const canEdit = ref(false), skills = ref([]), servers = ref([]), mcpItems = ref([blankMcp()]), busy = ref(false), upload = ref(null), replace = ref(false), detail = ref(null);
 const base = `/employees/${props.employeeId}`;
 let disposed = false;
 const confirm = window.confirm.bind(window);
+function loadMcp(entries) {
+  mcpItems.value = entries.length
+    ? entries.map((entry) => blankMcp(entry.name, JSON.stringify(entry.config, null, 2), entry.name))
+    : [blankMcp()];
+}
 async function run(fn) {
   if (busy.value) return;
   busy.value = true;
@@ -21,7 +33,7 @@ async function refreshSkills() {
   canEdit.value = value.canEdit;
   skills.value = value.skills;
   servers.value = value.mcp;
-  if (!value.canEdit) { mcp.value = {}; detail.value = null; }
+  if (!value.canEdit) { mcpItems.value = []; detail.value = null; }
   return value;
 }
 async function importSkill() {
@@ -62,39 +74,90 @@ async function removeSkill(skill) {
 async function saveMcp() {
   if (!canEdit.value) return;
   await run(async () => {
-    const next = Object.fromEntries(Object.entries(mcp.value).map(([name, text]) => {
-      let config;
-      try { config = JSON.parse(text); }
-      catch { throw Error(`MCP「${name}」的 JSON 格式无效`); }
-      validateMcpServer(config, name);
-      return [name, config];
-    }));
+    const next = buildMcpConfig(mcpItems.value);
     await props.api(base + "/mcp", "PUT", { mcp: next });
     const value = await refreshSkills();
     if (!value || disposed) return;
-    mcp.value = Object.fromEntries(value.mcp.map((entry) => [entry.name, JSON.stringify(entry.config, null, 2)]));
+    loadMcp(value.mcp);
     emit("notice", "这位热心市民的 MCP 配置已保存");
   });
 }
-function addMcp() {
+function addMcp(name = "", json = "") {
   if (!canEdit.value) return;
-  const key = mcpName.value.trim();
-  if (!key) return;
-  // 名称框被粘进整段 JSON 时不要建出一个存不下的名字（服务端同样拒绝，这里先就地拦住）。
-  if (key.length > 100 || /[\x00-\x1f]/.test(key)) return emit("error", "MCP 名称最多 100 个字符、不能换行；JSON 配置写在右侧内容框里");
-  if (Object.hasOwn(mcp.value, key)) return emit("error", "MCP名称已存在");
-  mcp.value = { ...mcp.value, [key]: '{\n  "url": "https://example.com/mcp"\n}' };
-  mcpName.value = "";
+  const row = blankMcp(name, json);
+  mcpItems.value = [...mcpItems.value, row];
+  if (typeof document !== "undefined") void nextTick(() => document.getElementById("mcp-name-" + row.id)?.focus());
+}
+function removeMcp(id) {
+  if (!canEdit.value) return;
+  const remaining = mcpItems.value.filter((item) => item.id !== id);
+  mcpItems.value = remaining.length ? remaining : [blankMcp()];
+}
+function applyMcpTemplate(item, kind) {
+  if (!canEdit.value) return;
+  item.json = MCP_TEMPLATES[kind] || MCP_PLACEHOLDER;
+}
+function applyExtractedEntries(target, entries) {
+  const index = mcpItems.value.findIndex((row) => row.id === target.id);
+  if (index < 0) return;
+  const rows = entries.map(([name, config], offset) => {
+    const json = JSON.stringify(config, null, 2);
+    if (offset === 0) return { ...target, name, json, savedName: target.savedName === name ? target.savedName : "" };
+    return blankMcp(name, json);
+  });
+  mcpItems.value = [...mcpItems.value.slice(0, index), ...rows, ...mcpItems.value.slice(index + 1)];
+}
+function formatMcpItem(item) {
+  const text = item.json.trim();
+  if (!text) return;
+  try {
+    if (!item.name.trim()) {
+      const extracted = extractMcpEntries(text);
+      if (extracted?.kind === "entries") {
+        applyExtractedEntries(item, extracted.entries);
+        emit("notice", `已自动识别并填入 ${extracted.entries.length} 项 MCP 配置`);
+        return;
+      }
+    }
+    item.json = JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    emit("error", `MCP「${item.name.trim() || "未命名"}」的 JSON 格式无效`);
+  }
+}
+function onMcpPaste(item, field, event) {
+  const text = event.clipboardData?.getData("text")?.trim();
+  if (!text || !text.startsWith("{")) return;
+  const extracted = extractMcpEntries(text);
+  if (!extracted) return;
+  if (field === "name") {
+    event.preventDefault();
+    if (extracted.kind === "entries") {
+      applyExtractedEntries(item, extracted.entries);
+      emit("notice", `已自动识别并填入 ${extracted.entries.length} 项 MCP 配置`);
+    } else if (!item.json.trim()) {
+      item.json = JSON.stringify(extracted.config, null, 2);
+      emit("notice", "已将 JSON 填入下方配置框，请补充服务名称");
+    } else {
+      emit("error", "这里填写 MCP 名称，JSON 配置请粘贴在下方配置框里");
+    }
+    return;
+  }
+  const target = event.target;
+  const replacingAll = !item.json.trim() || (target && target.selectionStart === 0 && target.selectionEnd === target.value.length);
+  if (replacingAll && extracted.kind === "entries") {
+    event.preventDefault();
+    applyExtractedEntries(item, extracted.entries);
+    emit("notice", `已自动识别并填入 ${extracted.entries.length} 项 MCP 配置`);
+  }
 }
 onMounted(() => void run(async () => {
   const value = await refreshSkills();
-  if (value?.canEdit) mcp.value = Object.fromEntries(value.mcp.map((entry) => [entry.name, JSON.stringify(entry.config, null, 2)]));
+  if (value?.canEdit) loadMcp(value.mcp);
 }));
 onBeforeUnmount(() => { disposed = true; });
 </script>
 <template>
   <div class="page-scroll capabilities">
-    <p class="callout capabilities-warning"><Icon name="alert" :size="14" /><span>本系统设计架构不推荐使用 Skill 或 MCP，后续有可能会移除相关支持，请谨慎使用。</span></p>
     <section class="card">
       <div class="card-head"><h3>技能</h3><p v-if="canEdit" class="hint">上传 ZIP 技能包；勾选覆盖可更新这位热心市民的同名技能。</p></div>
       <div v-if="canEdit" class="upload-row">
@@ -111,10 +174,27 @@ onBeforeUnmount(() => { disposed = true; });
     <section class="card">
       <div class="card-head row"><div><h3>MCP 客户端</h3><p class="hint">这位热心市民可以调用的外部 MCP 服务。要让外部客户端与热心市民或群聊对话，请使用设置里的「对外 MCP」。</p></div><button v-if="canEdit" class="primary sm" :disabled="busy" @click="saveMcp">保存 MCP</button></div>
       <template v-if="canEdit">
-        <p class="hint">保存后，这位热心市民的新任务会读取最新配置；已开始的 MCP 操作不会重放。每项配置一个 JSON 对象：远程服务使用 url / headers，服务端进程使用 command / args / env。保留 __stored_secret__ 可保留已有密钥。</p>
-        <p v-if="!Object.keys(mcp).length" class="empty-state">尚未配置 MCP</p>
-        <div v-for="(json, key) in mcp" :key="key" class="mcp-row"><strong>{{ key }}</strong><textarea v-model="mcp[key]" rows="8" spellcheck="false" :aria-label="key + ' JSON配置'" :disabled="busy"></textarea><button type="button" class="icon sm" :disabled="busy" :aria-label="'移除 ' + key" @click="{ const next = { ...mcp }; delete next[key]; mcp = next; }"><Icon name="trash" :size="15" /></button></div>
-        <div class="mcp-add"><input v-model="mcpName" placeholder="名称" aria-label="MCP名称" :disabled="busy" /><button type="button" class="sm" :disabled="busy" @click="addMcp">添加 MCP</button></div>
+        <p class="hint">保存后，这位热心市民的新任务会读取最新配置；已开始的 MCP 操作不会重放。每项配置一个 JSON 对象：远程服务使用 url / headers，服务端进程使用 command / args / env，也支持直接粘贴包含 mcpServers 的完整 JSON。保留 __stored_secret__ 可保留已有密钥。</p>
+        <div class="mcp-list">
+          <div v-for="(item, index) in mcpItems" :key="item.id" class="mcp-item">
+            <div class="mcp-item-head">
+              <input :id="'mcp-name-' + item.id" v-model="item.name" class="mcp-name" placeholder="服务名称，如 github" :aria-label="'第 ' + (index + 1) + ' 项 MCP 名称'" :disabled="busy" @paste="onMcpPaste(item, 'name', $event)" />
+              <div class="mcp-item-actions">
+                <template v-if="!item.json.trim()">
+                  <button type="button" class="sm ghost" :disabled="busy" @click="applyMcpTemplate(item, 'remote')">远程模板</button>
+                  <button type="button" class="sm ghost" :disabled="busy" @click="applyMcpTemplate(item, 'local')">进程模板</button>
+                </template>
+                <button v-else type="button" class="sm ghost" :disabled="busy" @click="formatMcpItem(item)">格式化</button>
+                <button type="button" class="icon sm" :disabled="busy || (mcpItems.length === 1 && !item.name.trim() && !item.json.trim())" :aria-label="'移除 ' + (item.name.trim() || '第 ' + (index + 1) + ' 项 MCP')" @click="removeMcp(item.id)"><Icon name="trash" :size="15" /></button>
+              </div>
+            </div>
+            <textarea v-model="item.json" rows="7" spellcheck="false" :placeholder="MCP_PLACEHOLDER" :aria-label="(item.name.trim() || '第 ' + (index + 1) + ' 项 MCP') + ' JSON配置'" :disabled="busy" @paste="onMcpPaste(item, 'json', $event)"></textarea>
+          </div>
+        </div>
+        <div class="mcp-footer">
+          <button type="button" class="sm" :disabled="busy" @click="addMcp()"><Icon name="plus" :size="14" />添加一项</button>
+          <button v-if="mcpItems.length > 1" class="primary sm" :disabled="busy" @click="saveMcp">保存 MCP</button>
+        </div>
       </template>
       <template v-else><p v-if="!servers.length" class="empty-state">尚未配置 MCP</p><ul v-else class="item-list"><li v-for="server in servers" :key="server.name">{{ server.name }}</li></ul></template>
     </section>
@@ -123,9 +203,9 @@ onBeforeUnmount(() => { disposed = true; });
 <style scoped>
 .capabilities { display: grid; align-content: start; gap: 16px; }
 .capabilities > * { width: 100%; max-width: 1000px; }
-.capabilities-warning { color: var(--danger); background: var(--danger-soft); border-color: var(--danger-border); }
 .card-head { display: grid; gap: 4px; margin-bottom: 12px; }
-.card-head.row { display: flex; align-items: center; justify-content: space-between; }
+.card-head.row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.card-head.row > button { flex: none; }
 .upload-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 12px 0; }
 .upload-row input[type="file"] { flex: 1; min-width: 160px; }
 .item-list { list-style: none; margin: 0; padding: 0; }
@@ -134,10 +214,11 @@ onBeforeUnmount(() => { disposed = true; });
 .item-text small { color: var(--muted); }
 .skill-detail { margin-top: 12px; }
 .skill-detail pre { max-height: 420px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono); }
-.mcp-row { display: grid; grid-template-columns: 140px minmax(0, 1fr) auto; align-items: start; gap: 8px; margin-top: 12px; }
-.mcp-row strong { overflow-wrap: anywhere; }
-.mcp-row textarea { min-width: 0; font-family: var(--mono); }
-.mcp-add { display: flex; gap: 8px; margin-top: 12px; }
-.mcp-add input { flex: 1; min-width: 0; }
-@media (max-width: 767px) { .mcp-row { grid-template-columns: minmax(0, 1fr) auto; } .mcp-row strong { grid-column: 1 / -1; } }
+.mcp-list { display: grid; gap: 12px; margin-top: 12px; }
+.mcp-item { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
+.mcp-item-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mcp-name { flex: 1; min-width: 160px; font-weight: 500; }
+.mcp-item-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.mcp-item textarea { width: 100%; min-width: 0; font-family: var(--mono); }
+.mcp-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
 </style>

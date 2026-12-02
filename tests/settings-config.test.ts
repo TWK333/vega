@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { validateMcpServer } from "../shared/mcp-config";
+import { buildMcpConfig, extractMcpEntries, validateMcpServer } from "../shared/mcp-config";
 import { catalogContextModels, modelContext, serializeContextRules } from "../shared/context-rules";
 import { maskedConfig, mergeSecrets } from "../server/core/config";
 import { Vault } from "../server/core/vault";
@@ -18,7 +18,7 @@ function vaultFunction(name: string, scope: any) {
   return runInNewContext(`(${source})`, scope);
 }
 function settingsFunction(name: string, scope: any) {
-  const source = (["provider", "discover", "limitValue", "moveContextRule", "contextPreview"].includes(name) ? providers : ["saveMcp", "addMcp"].includes(name) ? capabilities : settings).match(new RegExp(`(?:async )?function ${name}\\([^]*?\\n}`))?.[0];
+  const source = (["provider", "discover", "limitValue", "moveContextRule", "contextPreview"].includes(name) ? providers : ["saveMcp", "addMcp", "removeMcp", "loadMcp", "onMcpPaste", "applyExtractedEntries"].includes(name) ? capabilities : settings).match(new RegExp(`(?:async )?function ${name}\\([^]*?\\n}`))?.[0];
   assert(source, name);
   return runInNewContext(`(${source})`, scope);
 }
@@ -109,25 +109,107 @@ test("each MCP JSON keeps its complete config and stored secrets", async () => {
   const original = { model: "", provider: {}, mcp: { remote: { url: "https://example.com/mcp", headers: { Authorization: "Bearer secret" } }, local: { command: "node", args: ["service.mjs"], env: { TOKEN: "secret" }, cwd: "C:\\project", enabled: false } } };
   const masked = maskedConfig(original);
   let saved: any;
-  const scope = { canEdit: { value: true }, base: "/employees/fixture", disposed: false, props: { api: async (path: string, method: string, next: any) => { assert.equal(path, "/employees/fixture/mcp"); assert.equal(method, "PUT"); saved = next; return {}; } }, mcp: { value: Object.fromEntries(Object.entries(masked.mcp!).map(([key, config]) => [key, JSON.stringify(config)])) }, refreshSkills: async () => ({ mcp: Object.entries(saved.mcp).map(([name, config]) => ({ name, config })) }), run: async (fn: any) => fn(), validateMcpServer, emit: () => {} };
+  let seq = 0;
+  const blankMcp = (name = "", json = "", savedName = "") => ({ id: ++seq, name, json, savedName });
+  const scope: any = {
+    canEdit: { value: true },
+    base: "/employees/fixture",
+    disposed: false,
+    blankMcp,
+    nextTick: () => Promise.resolve(),
+    props: { api: async (path: string, method: string, next: any) => { assert.equal(path, "/employees/fixture/mcp"); assert.equal(method, "PUT"); saved = next; return {}; } },
+    mcpItems: { value: Object.entries(masked.mcp!).map(([name, config]) => blankMcp(name, JSON.stringify(config), name)) },
+    refreshSkills: async () => ({ mcp: Object.entries(saved.mcp).map(([name, config]) => ({ name, config })) }),
+    run: async (fn: any) => fn(),
+    buildMcpConfig,
+    extractMcpEntries,
+    emit: () => {},
+  };
+  scope.loadMcp = settingsFunction("loadMcp", scope);
   await settingsFunction("saveMcp", scope)();
   mergeSecrets(saved, original);
   assert.deepEqual(JSON.parse(JSON.stringify(saved.mcp)), original.mcp);
-  scope.mcp.value.remote = "{invalid";
+  assert.equal(scope.mcpItems.value[0].savedName, "remote");
+
+  // Renaming an entry that still holds __stored_secret__ must be rejected so secrets are not silently cleared.
+  scope.mcpItems.value[0].name = "remote-renamed";
+  saved = undefined;
+  await assert.rejects(settingsFunction("saveMcp", scope)(), /重命名.*__stored_secret__/);
+  assert.equal(saved, undefined);
+  scope.mcpItems.value[0].name = "remote";
+
+  scope.mcpItems.value[0].json = "{invalid";
   saved = undefined;
   await assert.rejects(settingsFunction("saveMcp", scope)(), /remote.*JSON/);
   assert.equal(saved, undefined, "invalid JSON must not partially save other services");
-  scope.mcp.value.remote = "[]";
+
+  scope.mcpItems.value[0].json = "[]";
   await assert.rejects(settingsFunction("saveMcp", scope)(), /JSON 对象/);
-  const duplicate = { value: "local" }, events: any[] = [];
-  settingsFunction("addMcp", { canEdit: { value: true }, mcpName: duplicate, mcp: scope.mcp, emit: (...args: any[]) => events.push(args) })();
-  assert.match(events[0][1], /已存在/);
-  assert.equal(JSON.parse(scope.mcp.value.local).command, "node");
+  scope.mcpItems.value[0].json = JSON.stringify(masked.mcp!.remote);
+
+  // Adding an item opens a blank editable row immediately; duplicate names are rejected on save without overwriting existing rows.
+  settingsFunction("addMcp", scope)();
+  assert.equal(scope.mcpItems.value.length, 3);
+  assert.equal(scope.mcpItems.value[2].name, "");
+  assert.equal(scope.mcpItems.value[2].json, "");
+  scope.mcpItems.value[2].name = "local";
+  scope.mcpItems.value[2].json = '{"url":"https://dup.example/mcp"}';
+  await assert.rejects(settingsFunction("saveMcp", scope)(), /重复/);
+  assert.equal(JSON.parse(scope.mcpItems.value[1].json).command, "node");
+
+  // Removing all items leaves one blank editable row, and saving it clears MCP config cleanly.
+  const removeMcp = settingsFunction("removeMcp", scope);
+  for (const row of [...scope.mcpItems.value]) removeMcp(row.id);
+  assert.equal(scope.mcpItems.value.length, 1);
+  assert.equal(scope.mcpItems.value[0].name, "");
+  assert.equal(scope.mcpItems.value[0].json, "");
+  await settingsFunction("saveMcp", scope)();
+  assert.deepEqual(saved!.mcp, {});
+  assert.equal(scope.mcpItems.value.length, 1);
+
+  // Smart paste unpacks mcpServers JSON (both in JSON box and when pasted into name box) and moves single config pasted into name box.
+  const notices: any[] = [];
+  scope.emit = (...args: any[]) => notices.push(args);
+  scope.applyExtractedEntries = settingsFunction("applyExtractedEntries", scope);
+  const onMcpPaste = settingsFunction("onMcpPaste", scope);
+  const pasteEvent = (text: string) => {
+    let prevented = false;
+    return {
+      clipboardData: { getData: () => text },
+      target: { selectionStart: 0, selectionEnd: 0, value: "" },
+      preventDefault: () => { prevented = true; },
+      get prevented() { return prevented; },
+    };
+  };
+  const wrapped = JSON.stringify({ mcpServers: { alpha: { url: "https://a.example/mcp" }, beta: { command: "npx", args: ["-y", "demo"] } } });
+  const ev1 = pasteEvent(wrapped);
+  onMcpPaste(scope.mcpItems.value[0], "json", ev1);
+  assert.equal(ev1.prevented, true);
+  assert.equal(scope.mcpItems.value.map((r: any) => r.name).join(","), "alpha,beta");
+  assert.equal(JSON.parse(scope.mcpItems.value[0].json).url, "https://a.example/mcp");
+  assert.equal(JSON.parse(scope.mcpItems.value[1].json).command, "npx");
+
+  // Unpacking mcpServers also works directly in buildMcpConfig when name is left blank.
+  assert.deepEqual(buildMcpConfig([{ name: "", json: wrapped }]), {
+    alpha: { url: "https://a.example/mcp" },
+    beta: { command: "npx", args: ["-y", "demo"] },
+  });
+  assert.equal(extractMcpEntries('{"Authorization":"Bearer secret"}'), null);
+
+  scope.mcpItems.value = [blankMcp()];
+  const ev2 = pasteEvent('{"url":"https://single.example/mcp"}');
+  onMcpPaste(scope.mcpItems.value[0], "name", ev2);
+  assert.equal(ev2.prevented, true);
+  assert.equal(scope.mcpItems.value[0].name, "");
+  assert.equal(JSON.parse(scope.mcpItems.value[0].json).url, "https://single.example/mcp");
+  assert.match(notices.at(-1)[1], /配置框/);
 });
 
 test("the vault belongs to every account's settings; MCP and skill editors stay with the employee", () => {
   assert.match(settings, /<PageHeader :title="admin \? '系统设置' : '设置'"/);
-  assert.match(capabilities, /v-model="mcp\[key\]"[^>]*:aria-label="key \+ ' JSON配置'"/);
+  assert.match(capabilities, /v-model="item\.json"[^>]*JSON配置/);
+  assert.match(capabilities, /v-model="item\.name"/);
+  assert(!capabilities.includes("不推荐使用 Skill 或 MCP") && !capabilities.includes("capabilities-warning"));
   assert(!settings.includes("saveMcp") && !settings.includes("/skills/upload"));
   assert(capabilities.includes('v-if="canEdit"') && capabilities.includes("v-else") && capabilities.includes("尚未配置 MCP"));
   assert.match(settings, /props\.admin \? ADMIN_SECTIONS : PERSONAL_SECTIONS/);
