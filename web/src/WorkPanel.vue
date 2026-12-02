@@ -1,7 +1,8 @@
 <script setup vapor>
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
+import TaskSearchModal from "./TaskSearchModal.vue";
 import { taskLabel, taskTone, planProgress, shortTime, isEnded, needsAttention } from "./task-status";
 import { taskDisplayTitle } from "./conversation.js";
 import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
@@ -13,6 +14,7 @@ const props = defineProps({
   waiting: { type: Array, default: () => [] },
   history: { type: Array, default: () => [] },
   employeeId: String,
+  api: Function,
   readonly: Boolean,
   act: Function,
   clients: { type: Array, default: () => [] },
@@ -22,9 +24,10 @@ const props = defineProps({
   canOpenBrowser: Boolean,
 });
 const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings"]);
-const answers = ref({}), busy = ref(""), filter = ref("all"), selectedId = ref(""), toggledChains = ref(new Map());
+const answers = ref({}), busy = ref(""), filter = ref("all"), selectedId = ref(""), toggledChains = ref(new Map()), searchOpen = ref(false);
 const openTasks = computed(() => [...props.attention, ...props.running, ...props.waiting]);
 const fullAllTasks = computed(() => [...openTasks.value, ...props.history]);
+const searchEntries = computed(() => fullAllTasks.value.map((task) => ({ task })));
 const selectedHistory = computed(() => {
   const keptDone = props.history.slice(0, PANEL_ENDED_LIMIT);
   const keptSet = new Set([...openTasks.value, ...keptDone]);
@@ -103,14 +106,37 @@ function brief(text, max = 72) {
   const value = String(text || "").replace(/\s+/g, " ").trim();
   return value.length > max ? value.slice(0, max - 1) + "…" : value;
 }
+async function searchRemote(q, status) {
+  if (!props.api || !props.employeeId) return null;
+  const params = new URLSearchParams({ q, status: status || "all" });
+  return await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/search?${params.toString()}`);
+}
+function selectFromSearch(hit) {
+  if (!hit?.taskId) return;
+  if (fullAllTasks.value.some((t) => t.id === hit.taskId)) selectTask(hit.taskId);
+  else emit("open", hit.taskId);
+}
+function onGlobalKeydown(event) {
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    searchOpen.value = !searchOpen.value;
+  }
+}
 watch(selected, (task) => { if (selectedId.value && !task) selectedId.value = ""; });
-watch(() => props.employeeId, () => { selectedId.value = ""; filter.value = "all"; toggledChains.value = new Map(); });
+watch(() => props.employeeId, () => { selectedId.value = ""; filter.value = "all"; toggledChains.value = new Map(); searchOpen.value = false; });
+onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
+onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); });
 </script>
 <template>
   <aside class="work-panel" :class="{ overlay }" aria-label="工作面板">
     <header class="panel-head">
       <button v-if="selected" type="button" class="icon sm" aria-label="返回任务列表" @click="selectedId = ''"><Icon name="back" :size="16" /></button>
       <h3>工作面板</h3>
+      <button type="button" class="panel-search-btn" title="搜索任务与内容 (Ctrl+K)" aria-label="搜索任务" @click="searchOpen = true">
+        <Icon name="search" :size="13" />
+        <span>搜索</span>
+        <kbd class="shortcut-kbd">Ctrl K</kbd>
+      </button>
       <button v-if="selected" type="button" class="link" @click="emit('open', selected.id)">打开任务页</button>
       <button v-else type="button" class="link" @click="showAllTasks">全部任务</button>
       <button type="button" class="icon sm" aria-label="收起工作面板" @click="emit('close')"><Icon name="close" :size="16" /></button>
@@ -215,23 +241,32 @@ watch(() => props.employeeId, () => { selectedId.value = ""; filter.value = "all
       </div>
       <p v-if="(filter === 'all' || filter === 'ended') && endedHidden" class="panel-empty">更早结束的 {{ endedHidden }} 个任务未显示。<button type="button" class="link" @click="emit('all', 'history')">查看全部</button></p>
     </div>
+    <TaskSearchModal
+      :open="searchOpen"
+      :entries="searchEntries"
+      :search-remote="api && employeeId ? searchRemote : undefined"
+      :initial-filter="filter"
+      @close="searchOpen = false"
+      @select="selectFromSearch"
+    />
   </aside>
 </template>
 <style scoped>
-.work-panel { display: flex; flex-direction: column; flex: none; min-height: 0; width: min(clamp(340px, 30vw, 560px), 50vw); border-left: 1px solid var(--border); background: var(--bg); }
-.work-panel:has(.detail) { width: min(clamp(500px, 38vw, 680px), 50vw); }
-.work-panel.overlay { position: absolute; top: 0; right: 0; bottom: 0; z-index: 20; width: min(460px, 92%); box-shadow: var(--sh-lg); animation: rise-in .15s ease; }
-.work-panel.overlay:has(.detail) { width: min(460px, 100%); }
+.work-panel { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(360px, 54%, 980px); max-width: 100%; border-left: 1px solid var(--border); background: var(--bg); }
+.work-panel.overlay { position: absolute; top: 0; right: 0; bottom: 0; z-index: 20; width: min(520px, 100%); box-shadow: var(--sh-lg); animation: rise-in .15s ease; }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
 .panel-head .link { font-size: 12px; }
+.panel-search-btn { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text-2); font-size: 12px; font-weight: 500; }
+.panel-search-btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--surface-2); color: var(--text); }
+.shortcut-kbd { padding: 1px 4px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--muted); font-size: 10px; line-height: 1.2; }
 .panel-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 16px; scrollbar-width: thin; }
 .panel-scroll.detail { display: flex; flex-direction: column; padding: 0; }
 .work-filters { display: flex; align-items: center; gap: 2px; margin: 0 0 8px; padding: 3px; border-radius: var(--r-md); background: var(--surface-2); overflow-x: auto; scrollbar-width: none; }
 .work-filters button { flex: 1 0 auto; min-width: 0; justify-content: center; gap: 3px; min-height: 26px; padding: 0 5px; border: 0; border-radius: calc(var(--r-md) - 2px); background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; }
 .work-filters button span { font-size: 11px; opacity: .75; font-variant-numeric: tabular-nums; }
 .work-filters button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: var(--sh-sm); }
-.task-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(205px, 100%), 1fr)); gap: 8px; }
+.task-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 8px; }
 .attention-card { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 10px 11px; border: 1px solid var(--warn-border, var(--border)); border-left: 3px solid var(--warn); border-radius: var(--r-lg, 10px); background: color-mix(in srgb, var(--warn) 4%, var(--surface)); }
 .attention-card time { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .task-title { display: -webkit-box; height: auto; min-height: 0; padding: 0; overflow: hidden; border: 0; background: transparent; color: var(--text); font-weight: 600; line-height: 1.45; text-align: left; white-space: normal; overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
@@ -248,8 +283,8 @@ watch(() => props.employeeId, () => { selectedId.value = ""; filter.value = "all
 .answer { display: grid; gap: 6px; }
 .answer textarea { width: 100%; font-size: 12px; }
 .answer button { justify-self: end; }
-.task-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: auto; min-width: 0; padding: 10px 11px; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; transition: border-color .14s, box-shadow .14s, transform .14s; }
-.task-row:hover:not(:disabled) { border-color: var(--accent); background: var(--surface); box-shadow: var(--sh-sm); transform: translateY(-1px); }
+.task-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: auto; min-width: 0; padding: 10px 11px; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; transition: border-color .14s, box-shadow .14s; }
+.task-row:hover:not(:disabled) { border-color: var(--accent); background: var(--surface); box-shadow: var(--sh-sm); }
 .task-row.info { border-left: 3px solid var(--accent); }
 .task-row.danger { border-left: 3px solid var(--danger); }
 .task-row.ended { background: color-mix(in srgb, var(--surface) 76%, var(--bg)); }
@@ -313,4 +348,5 @@ watch(() => props.employeeId, () => { selectedId.value = ""; filter.value = "all
 .panel-scroll.detail :deep(.task-detail) { flex: 1 0 auto; padding: 12px 16px 0; min-height: 0; }
 .panel-scroll.detail :deep(.detail-foot) { position: sticky; bottom: 0; z-index: 1; margin-inline: -16px; padding: 10px 16px max(10px, env(safe-area-inset-bottom, 0px)); background: var(--bg); }
 .panel-scroll.detail :deep(.detail-foot:not(:has(button, .hint))) { display: none; }
+@media (max-width: 960px) { .shortcut-kbd { display: none; } }
 </style>

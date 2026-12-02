@@ -8,6 +8,7 @@ import { ATTACHMENTS_MAX } from "./attachments";
 import { narrate, narratorSetup, NARRATOR } from "./narrator";
 import { createHash } from "node:crypto";
 import { quoteOf, type ChatTaskRef } from "../../shared/chat-quote";
+import { searchTasks as searchTaskEntries, type TaskSearchEntry, type TaskSearchStatusFilter } from "../../shared/task-search";
 import { NEW_TASK_NOTICE, newCommand } from "./new-session";
 import { employeeMoodWeather, observeUserMessage } from "./soul";
 
@@ -568,6 +569,39 @@ export class Groups {
       members.push({ id: person.id, name: person.name, avatar: person.avatar, mine, tasks, endedHidden: Math.max(0, done.length - selectedDone.length) });
     }
     return { members };
+  }
+  /** Full-content search across all tasks in this group (including older ended tasks and step outputs). */
+  async searchTasks(
+    viewer: Viewer,
+    groupId: string,
+    query: string,
+    options: { status?: TaskSearchStatusFilter; memberId?: string; limit?: number } = {},
+  ) {
+    const group = await this.mine(viewer, groupId);
+    const entries: TaskSearchEntry[] = [];
+    for (const person of (await this.people(group)).filter((p) => p.kind === "employee")) {
+      if (options.memberId && person.id !== options.memberId) continue;
+      const employee = await this.employee(person.id);
+      if (!employee) continue;
+      const mine = person.ownerId === viewer.id;
+      const all = (await employee.state({ runs: false })).tasks.filter((t) => t.group?.groupId === group.id);
+      for (const task of all) {
+        entries.push({
+          task: this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task)),
+          memberId: person.id,
+          memberName: person.name,
+        });
+      }
+    }
+    const hits = searchTaskEntries(entries, query, {
+      status: options.status,
+      memberId: options.memberId,
+      limit: Math.min(Math.max(1, options.limit || 50), 100),
+    });
+    return {
+      total: entries.length,
+      hits: hits.map(({ task: _task, ...hit }) => hit),
+    };
   }
   /** Live status of the tasks linked from these group messages (a card's stored status is only a snapshot). */
   async taskStatus(messages: Message[]) {

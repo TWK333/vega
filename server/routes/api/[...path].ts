@@ -4,6 +4,7 @@ import { isThoughtKind } from "../../../shared/thoughts";
 import { THOUGHTS_USAGE_TASK } from "../../core/thoughts";
 import { userExperienceGraph } from "../../core/experience-access";
 import { chatHistory, withoutStepOutputs } from "../../core/chat-page";
+import { searchTasks as searchTaskEntries, type TaskSearchStatusFilter } from "../../../shared/task-search";
 import { canConfigureEmployee, employeeCapabilities } from "../../core/employee-capabilities";
 import { getWorkPrinciples, setWorkPrinciples } from "../../core/work-principles";
 import {
@@ -513,6 +514,23 @@ export default defineEventHandler(async (event) => {
           return await updateEmployeeAvatar(employee, a);
         }
         check(false, 405, "Method not allowed");
+      }
+      // 任务搜索：检索该热心市民全部任务（含交付结果、步骤产出与历史任务）。
+      if (path[2] === "tasks" && path[3] === "search" && path.length === 4 && method === "GET") {
+        const query = getRequestURL(event).searchParams;
+        const q = String(query.get("q") || "");
+        const rawStatus = String(query.get("status") || "all");
+        const status = (["all", "active", "attention", "waiting", "ended"].includes(rawStatus) ? rawStatus : "all") as TaskSearchStatusFilter;
+        const limit = Math.min(Math.max(1, Number(query.get("limit")) || 50), 100);
+        const hits = searchTaskEntries(
+          state.tasks.map((task) => ({ task })),
+          q,
+          { status, limit },
+        );
+        return {
+          total: state.tasks.length,
+          hits: hits.map(({ task: _task, ...hit }) => hit),
+        };
       }
       // 任务执行权：同一个任务同一时刻只在一个位置跑，交接是唯一改变它的方式。
       if (path[2] === "tasks" && path[4] === "handoff" && method === "POST") {
@@ -1317,6 +1335,14 @@ async function groupRoute(path: string[], method: string, a: Obj, user: { id: st
   if (path[2] === "tasks" && path.length === 3 && method === "GET") {
     const result = await groups.tasks(user, id);
     return query.get("stepSummaries") === "1" ? { ...result, members: result.members.map((member) => ({ ...member, tasks: member.tasks.map(withoutStepOutputs) })) } : result;
+  }
+  if (path[2] === "tasks" && path[3] === "search" && path.length === 4 && method === "GET") {
+    const q = String(query.get("q") || "");
+    const rawStatus = String(query.get("status") || "all");
+    const status = (["all", "active", "attention", "waiting", "ended"].includes(rawStatus) ? rawStatus : "all") as TaskSearchStatusFilter;
+    const memberId = String(query.get("memberId") || "") || undefined;
+    const limit = Math.min(Math.max(1, Number(query.get("limit")) || 50), 100);
+    return await groups.searchTasks(user, id, q, { status, memberId, limit });
   }
   if (path[2] === "tasks" && path.length === 5) {
     if (method === "GET") return await groups.task(user, id, path[3], path[4]);

@@ -1,0 +1,104 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { highlightParts, searchTasks } from "../shared/task-search";
+
+test("searchTasks matches titles, full result content, stepOutputs, deliverables, and supports multi-term + status filters", () => {
+  const now = Date.now();
+  const entries = [
+    {
+      memberId: "emp-1",
+      memberName: "情报开发测试",
+      task: {
+        id: "t-following",
+        title: "【PC情报】Following 指标支持管理端配置",
+        text: "需求：支持下载表头按 metric_display_titles 导出",
+        status: "done",
+        createdAt: now - 5000,
+        finishedAt: now - 1000,
+        summary: "前端与后端均已合入 develop",
+        result: "导出 xlsx 表头已改为管理端配置文案，留存项无管理端记录仍回退。",
+        stepOutputs: [
+          { step: 1, label: "后端接口改造", text: "在 services/v3 新增 metric_display_titles 字段映射" },
+        ],
+        deliverableFiles: [{ name: "Following_pc_2026-10-29.xlsx" }],
+        requester: { kind: "user", id: "u1", name: "admin" },
+      },
+    },
+    {
+      memberId: "emp-1",
+      memberName: "情报开发测试",
+      task: {
+        id: "t-tooltip",
+        title: "修复 TAPD 缺陷 1020427644167005582",
+        text: "中文态即将发布游戏发布时间 tooltip 文案缺失",
+        status: "running",
+        createdAt: now - 2000,
+        progress: [{ text: "正在核对 Learn More 跳转链接" }],
+        requester: { kind: "user", id: "u2", name: "chen.lv" },
+      },
+    },
+    {
+      memberId: "emp-2",
+      memberName: "设计助手",
+      task: {
+        id: "t-icon",
+        title: "替换五角星图标为 home 仓 SvgIcon",
+        text: "按设计稿还原搜索框并替换图标",
+        status: "waiting",
+        waiting: "请确认 Confirm/Cancel 按钮是否全部移除",
+        createdAt: now - 1000,
+        requester: { kind: "user", id: "u1", name: "admin" },
+      },
+    },
+  ];
+
+  // 1. Content match inside result
+  const resHits = searchTasks(entries, "xlsx 留存项");
+  assert.equal(resHits.length, 1);
+  assert.equal(resHits[0].id, "t-following");
+  assert.equal(resHits[0].hitField, "交付结果");
+  assert.match(resHits[0].snippet, /xlsx/);
+
+  // 2. Content match inside stepOutputs
+  const stepHits = searchTasks(entries, "services/v3");
+  assert.equal(stepHits.length, 1);
+  assert.equal(stepHits[0].id, "t-following");
+  assert.equal(stepHits[0].hitField, "步骤产出");
+
+  // 3. Content match inside progress
+  const progHits = searchTasks(entries, "Learn More");
+  assert.equal(progHits.length, 1);
+  assert.equal(progHits[0].id, "t-tooltip");
+  assert.equal(progHits[0].hitField, "进度动态");
+
+  // 4. Content match inside waiting prompt + status filter
+  const waitHits = searchTasks(entries, "Confirm/Cancel", { status: "attention" });
+  assert.equal(waitHits.length, 1);
+  assert.equal(waitHits[0].id, "t-icon");
+  assert.equal(waitHits[0].hitField, "待处理");
+  assert.equal(searchTasks(entries, "Confirm/Cancel", { status: "ended" }).length, 0);
+
+  // 5. Member filter
+  assert.equal(searchTasks(entries, "", { memberId: "emp-2" }).length, 1);
+});
+
+test("highlightParts splits case-insensitive query tokens safely", () => {
+  const parts = highlightParts("导出 XLSX 表头支持 metric_display_titles", "xlsx display");
+  assert.deepEqual(
+    parts.filter((p) => p.match).map((p) => p.text),
+    ["XLSX", "display"],
+  );
+  assert.equal(parts.map((p) => p.text).join(""), "导出 XLSX 表头支持 metric_display_titles");
+});
+
+test("GroupWork and WorkPanel share a unified wide width without detail-switch flicker and wire TaskSearchModal", () => {
+  for (const file of ["web/src/GroupWork.vue", "web/src/WorkPanel.vue"]) {
+    const src = readFileSync(file, "utf8");
+    assert(!src.includes(":has(.detail)"), `${file} should not change width when toggling detail view`);
+    assert(src.includes("import TaskSearchModal from \"./TaskSearchModal.vue\""), `${file} should mount TaskSearchModal`);
+    assert(src.includes("<TaskSearchModal"), `${file} should render TaskSearchModal`);
+    assert(src.includes('aria-label="搜索任务"'), `${file} should offer a task search button`);
+    assert(!src.includes("transform: translateY(-1px)"), `${file} should not float cards on hover`);
+  }
+});

@@ -1,8 +1,9 @@
 <script setup vapor>
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import TaskDetail from "./TaskDetail.vue";
+import TaskSearchModal from "./TaskSearchModal.vue";
 import { taskLabel, taskTone, planProgress, shortTime, isEnded, needsAttention, isRunningTask, isWaitingTask } from "./task-status";
 import { taskDisplayTitle } from "./conversation.js";
 import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
@@ -10,11 +11,13 @@ import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task
 // Task details stay beside the chat; owners can explicitly open their execution workspace.
 const props = defineProps({ members: Array, loading: Boolean, api: Function, groupId: String, focus: Object });
 const emit = defineEmits(["select", "exit", "title", "open", "inspect", "close", "changed", "quote-task", "open-browser", "open-settings"]);
-const selectedKey = computed(() => props.focus || null), selected = ref(null), detailLoading = ref(false), error = ref(""), filter = ref("all");
+const selectedKey = computed(() => props.focus || null), selected = ref(null), detailLoading = ref(false), error = ref(""), filter = ref("all"), searchOpen = ref(false);
 const owned = () => props.members?.some((member) => member.mine && member.id === selectedKey.value?.member);
 const requester = (task) => task.requester?.kind === "employee" ? `热心市民「${task.requester.name}」` : task.requester?.name || "";
 const note = (task) => task.status === "waiting" ? task.waiting : task.status === "approval" ? task.approval : task.summary || task.progress?.at(-1)?.text || task.queueReason || "";
 const allTasks = computed(() => (props.members || []).flatMap((member) => member.tasks || []));
+const searchEntries = computed(() => (props.members || []).flatMap((member) => (member.tasks || []).map((task) => ({ task, memberId: member.id, memberName: member.name }))));
+const searchMembers = computed(() => (props.members || []).map((member) => ({ id: member.id, name: member.name })));
 const runningCount = computed(() => allTasks.value.filter((task) => isRunningTask(task.status)).length);
 const attentionCount = computed(() => allTasks.value.filter((task) => needsAttention(task.status)).length);
 const waitingCount = computed(() => allTasks.value.filter((task) => isWaitingTask(task.status)).length);
@@ -93,15 +96,48 @@ async function control(action, text) {
     return true;
   } catch (e) { if (selectedKey.value === key) error.value = e.message; return false; }
 }
-watch(selectedKey, (key, previous) => { if (key?.task !== previous?.task || key?.member !== previous?.member) selected.value = null; void loadDetail(); }, { immediate: true });
+function findLoadedTask(key) {
+  if (!key) return null;
+  const member = (props.members || []).find((m) => m.id === key.member);
+  return member?.tasks?.find((t) => t.id === key.task) || null;
+}
+async function searchRemote(q, status, memberId) {
+  if (!props.api || !props.groupId) return null;
+  const params = new URLSearchParams({ q, status: status || "all" });
+  if (memberId) params.set("memberId", memberId);
+  return await props.api(`/groups/${encodeURIComponent(props.groupId)}/tasks/search?${params.toString()}`);
+}
+function selectFromSearch(hit) {
+  const memberId = hit.memberId || (props.members || []).find((m) => (m.tasks || []).some((t) => t.id === hit.taskId))?.id || props.members?.[0]?.id;
+  if (!memberId) return;
+  open({ id: memberId }, { id: hit.taskId, title: hit.title, text: hit.task?.text || hit.title });
+}
+function onGlobalKeydown(event) {
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    searchOpen.value = !searchOpen.value;
+  }
+}
+watch(selectedKey, (key, previous) => {
+  if (key?.task !== previous?.task || key?.member !== previous?.member) {
+    selected.value = findLoadedTask(key);
+  }
+  void loadDetail();
+}, { immediate: true });
 watch(() => props.members, () => { if (selectedKey.value) void loadDetail(); });
-onBeforeUnmount(() => { version++; });
+onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
+onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGlobalKeydown); });
 </script>
 <template>
   <aside class="group-work" aria-label="工作面板">
     <header class="panel-head">
       <button v-if="selectedKey" type="button" class="icon sm" aria-label="返回任务列表" @click="emit('exit')"><Icon name="back" :size="16" /></button>
       <h3>工作面板</h3>
+      <button type="button" class="panel-search-btn" title="搜索任务与内容 (Ctrl+K)" aria-label="搜索任务" @click="searchOpen = true">
+        <Icon name="search" :size="13" />
+        <span>搜索任务</span>
+        <kbd class="shortcut-kbd">Ctrl K</kbd>
+      </button>
       <button type="button" class="icon sm" aria-label="收起工作面板" @click="emit('close')"><Icon name="close" :size="16" /></button>
     </header>
     <p v-if="error" class="banner error" role="alert">{{ error }}</p>
@@ -168,15 +204,27 @@ onBeforeUnmount(() => { version++; });
             </div>
           </template>
         </div>
-        <p v-if="(filter === 'all' || filter === 'ended') && member.endedHidden" class="panel-empty">更早结束的 {{ member.endedHidden }} 个任务未显示。</p>
+        <p v-if="(filter === 'all' || filter === 'ended') && member.endedHidden" class="panel-empty">更早结束的 {{ member.endedHidden }} 个任务未显示。<button type="button" class="link" @click="searchOpen = true">搜索全部任务</button></p>
       </section>
     </div>
+    <TaskSearchModal
+      :open="searchOpen"
+      :entries="searchEntries"
+      :members="searchMembers"
+      :search-remote="api && groupId ? searchRemote : undefined"
+      :initial-filter="filter"
+      @close="searchOpen = false"
+      @select="selectFromSearch"
+    />
   </aside>
 </template>
 <style scoped>
-.group-work { display: flex; flex-direction: column; flex: none; min-height: 0; width: min(clamp(340px, 30vw, 560px), 50%); border-left: 1px solid var(--border); background: var(--bg); }
+.group-work { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(360px, 54%, 980px); border-left: 1px solid var(--border); background: var(--bg); }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
+.panel-search-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text-2); font-size: 12px; font-weight: 500; }
+.panel-search-btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--surface-2); color: var(--text); }
+.shortcut-kbd { padding: 1px 4px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--muted); font-size: 10px; line-height: 1.2; }
 .panel-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 16px; scrollbar-width: thin; }
 .panel-scroll.detail { display: flex; flex-direction: column; padding: 0; }
 .work-filters { display: flex; align-items: center; gap: 2px; margin: 0 0 8px; padding: 3px; border-radius: var(--r-md); background: var(--surface-2); }
@@ -187,9 +235,9 @@ onBeforeUnmount(() => { version++; });
 .member-section h4 small { color: var(--muted); font-weight: 400; }
 .member-section h4 .count { margin-left: auto; }
 .member-avatar { display: inline-grid; width: 22px; height: 22px; }
-.task-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(205px, 1fr)); gap: 8px; }
-.task-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: auto; min-width: 0; padding: 10px 11px; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; transition: border-color .14s, box-shadow .14s, transform .14s; }
-.task-row:hover:not(:disabled) { border-color: var(--accent); background: var(--surface); box-shadow: var(--sh-sm); transform: translateY(-1px); }
+.task-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 8px; }
+.task-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: auto; min-width: 0; padding: 10px 11px; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; transition: border-color .14s, box-shadow .14s; }
+.task-row:hover:not(:disabled) { border-color: var(--accent); background: var(--surface); box-shadow: var(--sh-sm); }
 .task-row.attention { grid-column: 1 / -1; border-color: var(--warn-border, var(--border)); border-left: 3px solid var(--warn); background: color-mix(in srgb, var(--warn) 4%, var(--surface)); }
 .task-row.info { border-left: 3px solid var(--accent); }
 .task-row.danger { border-left: 3px solid var(--danger); }
@@ -243,10 +291,10 @@ onBeforeUnmount(() => { version++; });
 .chain-node-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chain-node-status { flex: none; color: var(--muted); font-size: 11px; }
 .chain-missing-node { padding: 4px 6px; color: var(--muted); font-size: 11px; font-style: italic; }
-.group-work:has(.detail) { width: min(clamp(500px, 38vw, 680px), 50%); }
 .panel-scroll.detail :deep(.task-detail) { flex: 1 0 auto; padding: 12px 16px 0; min-height: 0; }
 .panel-scroll.detail :deep(.detail-foot) { position: sticky; bottom: 0; z-index: 1; margin-inline: -16px; padding: 10px 16px max(10px, env(safe-area-inset-bottom, 0px)); background: var(--bg); }
 .panel-scroll.detail :deep(.detail-foot:not(:has(button, .hint))) { display: none; }
 .access-note { align-items: center; margin: 0; padding: 10px 16px 0; }
-@media (max-width: 767px) { .group-work, .group-work:has(.detail) { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; width: min(460px, 100%); box-shadow: var(--sh-lg); } }
+@media (max-width: 960px) { .shortcut-kbd { display: none; } }
+@media (max-width: 767px) { .group-work { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; width: min(520px, 100%); box-shadow: var(--sh-lg); } }
 </style>
