@@ -351,6 +351,7 @@ onBeforeUnmount(() => {
   animation: rise-in .14s ease;
 }
 .search-input-row {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -391,6 +392,7 @@ onBeforeUnmount(() => {
   flex: none;
 }
 .search-filters {
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -452,16 +454,20 @@ onBeforeUnmount(() => {
   color: var(--faint);
 }
 .search-item {
+  flex: none;
   display: flex;
   flex-direction: column;
   align-items: stretch;
+  justify-content: flex-start;
   gap: 4px;
   width: 100%;
   height: auto;
+  min-height: auto;
   padding: 10px 12px;
   border: 1px solid transparent;
   border-radius: 10px;
   background: transparent;
+  font-weight: 400;
   text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -566,6 +572,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 .search-foot {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
