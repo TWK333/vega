@@ -66,7 +66,7 @@ function close(target) { if (target.value) target.value.open = false; }
 .employee-tabs button .icon-svg { color: var(--muted); }
 .employee-tabs button.selected { color: var(--text); }
 .employee-tabs button.selected .icon-svg { color: var(--accent); }
-.employee-tabs button.selected::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent); }
+.employee-tabs button.selected::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent); box-shadow: var(--tab-glow, none); }
 .header-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .popover { position: relative; }
 .popover[open] > summary { background: var(--surface-3); }

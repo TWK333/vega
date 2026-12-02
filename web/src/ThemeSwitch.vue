@@ -89,7 +89,7 @@ const tip = computed(() => (isDark.value ? "深色模式 · 点击切换浅色" 
   transform: scale(0.92);
 }
 
-/* Dark mode: Neutral Graphite surface + hairline */
+/* Dark mode: Vega Starlight surface + hairline */
 .vega-theme-btn.is-dark {
   border-color: var(--border-light);
   background: var(--surface);
@@ -98,8 +98,11 @@ const tip = computed(() => (isDark.value ? "深色模式 · 点击切换浅色" 
 
 .vega-theme-btn.is-dark:hover:not(:disabled) {
   background: var(--card-surface-hover);
-  border-color: color-mix(in srgb, var(--accent) 40%, var(--border-light));
-  box-shadow: var(--sh-sm), var(--inset-hi);
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--border-light));
+  box-shadow:
+    var(--sh-sm),
+    0 0 12px color-mix(in srgb, var(--accent) 24%, transparent),
+    var(--inset-hi);
   transform: translateY(-0.5px);
 }
 

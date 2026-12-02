@@ -16,7 +16,7 @@ function applyThemeToDom(mode) {
   if (typeof document === "undefined") return;
   document.documentElement.dataset.theme = mode;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute("content", mode === "ink-light" ? "#ffffff" : "#111113");
+  if (meta) meta.setAttribute("content", mode === "ink-light" ? "#ffffff" : "#0e1220");
 }
 
 export function initTheme() {

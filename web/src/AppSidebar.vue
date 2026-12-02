@@ -146,7 +146,7 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
 .nav-item { position: relative; display: flex; align-items: center; justify-content: flex-start; gap: 10px; width: 100%; min-height: 36px; height: auto; padding: 6px 8px; border: 0; border-radius: var(--r-md); background: transparent; color: var(--text-2); font-weight: 500; text-align: left; }
 .nav-item:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
 .nav-item.active { background: var(--nav-active-bg, var(--surface)); color: var(--text); box-shadow: var(--nav-active-shadow, var(--sh-sm)); }
-.nav-item.active::after { content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 3px; border-radius: 999px; background: var(--accent); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 52%, transparent); opacity: var(--nav-bar-on, 0); pointer-events: none; }
+.nav-item.active::after { content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 3px; border-radius: 999px; background: var(--nav-bar-bg, var(--accent)); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 52%, transparent); opacity: var(--nav-bar-on, 0); pointer-events: none; }
 .employee-item { min-height: 44px; margin: 1px 0; }
 .nav-avatar, .nav-icon { position: relative; display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 8px; }
 .nav-avatar { background: var(--accent-soft); color: var(--accent-text); font-size: 12px; font-weight: 600; }
