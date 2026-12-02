@@ -254,3 +254,14 @@ export function isInvalidImageError(message: string | undefined): boolean {
     /invalid base64 image|image_url.*(?:invalid|unsupported)|(?:invalid|unsupported).*image_url/i.test(message)
   );
 }
+
+/** Match HTTP 400 upstream errors caused by unsupported or rejected native video_url inputs. */
+export function isInvalidVideoError(message: string | undefined): boolean {
+  if (!message) return false;
+  return (
+    /video_url/i.test(message) ||
+    /unsupported video|video.*(?:not supported|unsupported|invalid|too (?:large|big|long))/i.test(message) ||
+    /(?:does not|doesn't|not) support.*video|invalid.*video|unknown.*type.*video/i.test(message) ||
+    /(?:could not|cannot|unable to|failed to) (?:process|decode|parse|load) (?:the )?video/i.test(message)
+  );
+}

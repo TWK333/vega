@@ -151,12 +151,16 @@ export function outputBudget(
   const plain = JSON.stringify([
     system,
     tools,
-    rows.map(({ images, ...m }) => ({
+    rows.map(({ images, videos, ...m }) => ({
       ...m,
       images: images?.map(() => ({ imageTokens: 1600 })),
+      ...(videos?.length ? { videos: videos.map(() => ({ videoTokens: 4000 })) } : {}),
     })),
   ]);
-  let tokens = rows.reduce((n, m) => n + (m.images?.length || 0) * 1600, 0);
+  let tokens = rows.reduce(
+    (n, m) => n + (m.images?.length || 0) * 1600 + (m.videos?.length || 0) * 4000,
+    0,
+  );
   for (const c of plain) tokens += c.charCodeAt(0) > 127 ? 1 : 0.25;
   const available = Math.floor(model.contextWindow - tokens - 256);
   assert(available >= 32, "Context window input leaves no output budget");
@@ -176,16 +180,28 @@ export async function bodyFor(
 ) {
   const trimmed = historyImages(input),
     rows = resolveImage
-      ? await Promise.all(trimmed.map(async (m) =>
-          m.images?.length
-            ? {
-                ...m,
-                images: await Promise.all(m.images.map((im) =>
-                  im.data ? { mime: im.mime, data: im.data } : resolveImage(im),
-                )),
-              }
-            : m,
-        ))
+      ? await Promise.all(trimmed.map(async (m) => {
+          const needImages = Boolean(m.images?.length);
+          const needVideos = Boolean(m.videos?.length && model.supportsVideo && model.api === "openai-completions");
+          if (!needImages && !needVideos) return m;
+          return {
+            ...m,
+            ...(needImages
+              ? {
+                  images: await Promise.all(m.images!.map((im) =>
+                    im.data ? { mime: im.mime, data: im.data } : resolveImage(im),
+                  )),
+                }
+              : {}),
+            ...(needVideos
+              ? {
+                  videos: await Promise.all(m.videos!.map((v) =>
+                    v.data ? { mime: v.mime, data: v.data } : resolveImage(v),
+                  )),
+                }
+              : {}),
+          };
+        }))
       : trimmed,
     options = wireOptions(model),
     body: Obj = { ...options, model: model.id, stream: true };
@@ -551,15 +567,16 @@ export async function bodyFor(
         function: { name: c.name, arguments: JSON.stringify(c.arguments) },
       }));
     const assistantImages: Obj[] = [];
-    if (m.role !== "tool" && m.images?.length) {
+    const hasVideos = Boolean(m.role !== "tool" && m.role !== "assistant" && m.videos?.length);
+    if (m.role !== "tool" && (m.images?.length || hasVideos)) {
       if (m.role === "assistant") {
         // Chat Completions rejects image blocks inside assistant messages; skip display-only URLs without pixels.
         if (model.supportsImages) {
-          for (const image of m.images) {
+          for (const image of m.images || []) {
             if (!image.data) continue;
             assistantImages.push({ type: "image_url", image_url: { url: imageURL(image) } });
           }
-        } else {
+        } else if (m.images?.length) {
           row.content = [
             m.text || "",
             ...m.images.map(() => "[image omitted: text-only model]"),
@@ -569,13 +586,23 @@ export async function bodyFor(
         }
       } else {
         const parts: Obj[] = [];
-        for (const image of m.images) {
+        for (const image of m.images || []) {
           if (model.supportsImages && !image.data) continue;
           parts.push(
             model.supportsImages
               ? { type: "image_url", image_url: { url: imageURL(image) } }
               : { type: "text", text: "[image omitted: text-only model]" },
           );
+        }
+        if (api === "openai-completions" && m.videos?.length) {
+          for (const video of m.videos) {
+            if (model.supportsVideo) {
+              if (!video.data) continue;
+              parts.push({ type: "video_url", video_url: { url: imageURL(video) } });
+            } else {
+              parts.push({ type: "text", text: "[video omitted: model does not support native video]" });
+            }
+          }
         }
         if (parts.length) {
           row.content = [{ type: "text", text: m.text || "" }, ...parts];

@@ -24,6 +24,25 @@ import {
   fitImageDimensions,
   sanitizeImageBuffer,
 } from "./image-sanitize";
+import {
+  buildAnimatedOverview,
+  buildVideoOverview,
+  DEFAULT_ANIMATED_OVERVIEW_FRAMES,
+  extractAnimatedFrame,
+  extractVideoFrames,
+  formatMediaTime,
+  formatVideoMetadataSummary,
+  inspectAnimatedImage,
+  isVideoExtension,
+  isVideoMime,
+  MAX_VIDEO_DETAIL_FRAMES,
+  MAX_VIDEO_FILE_BYTES,
+  probeVideo,
+  sampleVideoTimestamps,
+  sniffVideoBytes,
+  videoMimeForPath,
+  withTempVideoFile,
+} from "./media";
 import { archiveSlice, formatMultiReadText, formatReadText, readPath, textMultiSlice, textSlice } from "./file-read";
 import { formatXlsxMarkdown, isXlsxExtension, isZipBuffer, parseXlsxBuffer, type MaterializedXlsxImage } from "./xlsx";
 import { formatMutateText, mutateFile } from "./file-edit";
@@ -379,7 +398,7 @@ export class Tools {
       ...(browser ? structuredClone(CHROME_TOOL_DEFINITIONS) : []),
       schema(
         "read",
-        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts; .xlsx/.xlsm workbooks are parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to read one worksheet, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
+        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts; animated GIF/WebP files return a labeled multi-frame contact sheet overview by default and accept `frame` (1-based, combinable with `crop`) to inspect any frame at full resolution; video files (.mp4/.mov/.webm/.mkv/.avi, etc.) return metadata plus a timestamped keyframe contact sheet overview by default, and accept `timestamps` (seconds array, 1–8) or `startSec`/`endSec` (with optional `maxFrames`) to extract high-resolution frames; .xlsx/.xlsm workbooks are parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to read one worksheet, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
         {
           path: string,
           offset: positive,
@@ -401,7 +420,7 @@ export class Tools {
           },
           crop: {
             type: "object",
-            description: "Optional pixel region to crop when reading an image (e.g. reading panels/small text of a large prototype image); coordinates are in the original image's pixel space (see width/height returned by read). Right/bottom edges beyond image bounds are clamped.",
+            description: "Optional pixel region to crop when reading an image or a single animated/video frame (coordinates in original pixel space). Right/bottom edges beyond bounds are clamped.",
             properties: {
               x: { type: "integer", minimum: 0 },
               y: { type: "integer", minimum: 0 },
@@ -410,6 +429,34 @@ export class Tools {
             },
             required: ["x", "y", "width", "height"],
             additionalProperties: false,
+          },
+          frame: {
+            type: "integer",
+            minimum: 1,
+            description: "Optional 1-based frame index to extract at full resolution from an animated GIF/WebP (combinable with crop).",
+          },
+          timestamps: {
+            type: "array",
+            minItems: 1,
+            maxItems: MAX_VIDEO_DETAIL_FRAMES,
+            description: "Optional timestamps in seconds (1–8 values) to extract full-resolution frames from a video file (combinable with crop when requesting 1 timestamp).",
+            items: { type: "number", minimum: 0 },
+          },
+          startSec: {
+            type: "number",
+            minimum: 0,
+            description: "Optional start timestamp in seconds for extracting a video frame sequence.",
+          },
+          endSec: {
+            type: "number",
+            minimum: 0,
+            description: "Optional end timestamp in seconds for extracting a video frame sequence.",
+          },
+          maxFrames: {
+            type: "integer",
+            minimum: 1,
+            maximum: 12,
+            description: "Optional maximum number of frames to sample for an animated GIF/WebP overview or video time window.",
           },
         },
         ["path"],
@@ -1652,6 +1699,12 @@ export class Tools {
           blobId: match[1],
           mime: blob.mime,
           url: `/api/blobs/${match[1]}`,
+        }, { frame: a.frame, maxFrames: a.maxFrames });
+      }
+      if (isVideoMime(blob.mime) || sniffVideoBytes(Buffer.from(blob.data))) {
+        return this.readVideoData(Buffer.from(blob.data), a.path, a, {
+          mime: isVideoMime(blob.mime) ? blob.mime : sniffVideoBytes(Buffer.from(blob.data)) || "video/mp4",
+          url: `/api/blobs/${match[1]}`,
         });
       }
       if (
@@ -1687,7 +1740,7 @@ export class Tools {
           mime,
           url: files.url(path),
           filePath: path,
-        });
+        }, { frame: a.frame, maxFrames: a.maxFrames });
       }
       // An attached file (server copy) reads like any server file below.
       if (files.attachment(path)) attachment = path;
@@ -1722,10 +1775,18 @@ export class Tools {
     if (isImageExt) {
       assert(st.size <= MAX_IMAGE_FILE_BYTES, "Image exceeds 128MiB");
       if (!local && !cloud && st.size > (25 << 20)) {
-        return this.readImageData({ filePath: path, fileSize: st.size }, path, a.crop);
+        return this.readImageData({ filePath: path, fileSize: st.size }, path, a.crop, undefined, { frame: a.frame, maxFrames: a.maxFrames });
       }
       const data = local?.data || await fs.readFile(path);
-      return this.readImageData(data, path, a.crop);
+      return this.readImageData(data, path, a.crop, undefined, { frame: a.frame, maxFrames: a.maxFrames });
+    }
+    if (isVideoExtension(extension)) {
+      assert(st.size <= MAX_VIDEO_FILE_BYTES, "Video exceeds 512MiB");
+      if (!local && !cloud) {
+        return this.readVideoData({ filePath: path, fileSize: st.size }, path, a, { mime: videoMimeForPath(path) });
+      }
+      const data = local?.data || await fs.readFile(path);
+      return this.readVideoData(data, path, a, { mime: videoMimeForPath(path) });
     }
     if (isXlsxExtension(extension)) {
       assert(st.size <= MAX_XLSX_FILE_BYTES, "XLSX workbook exceeds 100MiB");
@@ -1733,29 +1794,37 @@ export class Tools {
       return this.readXlsxData(data, path, a);
     }
     if (st.size > (32 << 20)) {
-      if (st.size <= MAX_IMAGE_FILE_BYTES && !cloud) {
+      if (st.size <= MAX_VIDEO_FILE_BYTES && !cloud) {
         let head: Buffer | undefined;
         if (local?.data) {
-          head = local.data.subarray(0, 16);
+          head = local.data.subarray(0, 64);
         } else {
           const fh = await filesystem.open(path, "r");
           try {
-            const buf = Buffer.alloc(16);
-            const { bytesRead } = await fh.read(buf, 0, 16, 0);
+            const buf = Buffer.alloc(64);
+            const { bytesRead } = await fh.read(buf, 0, 64, 0);
             head = buf.subarray(0, bytesRead);
           } finally {
             await fh.close();
           }
         }
-        if (head && sniffImageBytes(head)) {
-          return this.readImageData(local?.data || { filePath: path, fileSize: st.size }, path, a.crop);
+        if (head && st.size <= MAX_IMAGE_FILE_BYTES && sniffImageBytes(head)) {
+          return this.readImageData(local?.data || { filePath: path, fileSize: st.size }, path, a.crop, undefined, { frame: a.frame, maxFrames: a.maxFrames });
+        }
+        const sniffedVideo = head ? sniffVideoBytes(head) : undefined;
+        if (sniffedVideo) {
+          return this.readVideoData(local?.data || { filePath: path, fileSize: st.size }, path, a, { mime: sniffedVideo });
         }
       }
       assert(false, "Text file exceeds32MiB; use bounded shell extraction");
     }
     const rawData = local?.data || await fs.readFile(path);
     if (sniffImageBytes(rawData)) {
-      return this.readImageData(rawData, path, a.crop);
+      return this.readImageData(rawData, path, a.crop, undefined, { frame: a.frame, maxFrames: a.maxFrames });
+    }
+    const sniffedVideo = sniffVideoBytes(rawData);
+    if (sniffedVideo) {
+      return this.readVideoData(rawData, path, a, { mime: sniffedVideo });
     }
     if (isZipBuffer(rawData)) {
       try {
@@ -1875,6 +1944,7 @@ export class Tools {
     path: string,
     cropArg: unknown,
     existing?: { blobId?: string; mime?: string; url?: string; filePath?: string },
+    options?: { frame?: unknown; maxFrames?: unknown },
   ): Promise<Outcome> {
     const INLINE_IMAGE_BYTES = 25 << 20;
     const DIRECT_IMAGE_PIXELS = DEFAULT_MODEL_MAX_PIXELS;
@@ -1883,6 +1953,14 @@ export class Tools {
     const OVERVIEW_MAX_EDGE = 2048;
 
     const crop = parseImageCrop(cropArg);
+    const frameArg = options?.frame;
+    if (frameArg !== undefined) {
+      assert(Number.isInteger(frameArg) && (frameArg as number) >= 1, "frame must be an integer >= 1");
+    }
+    const maxFramesArg = options?.maxFrames;
+    if (maxFramesArg !== undefined) {
+      assert(Number.isInteger(maxFramesArg) && (maxFramesArg as number) >= 1 && (maxFramesArg as number) <= 12, "maxFrames must be an integer between 1 and 12");
+    }
     let source: Buffer | string = Buffer.isBuffer(input) ? input : input.filePath;
     let fileBytes = Buffer.isBuffer(input) ? input.length : input.fileSize;
     let metadata: { format?: string; width?: number; height?: number } = {};
@@ -1911,9 +1989,84 @@ export class Tools {
           height: transcoded.height,
         };
         bmpTranscoded = true;
-      } else if (crop || !existing) {
+      } else if (crop || frameArg !== undefined || !existing) {
         throw error;
       }
+    }
+
+    // Animated GIF / WebP multi-frame handling (contact sheet overview by default, or exact 1-based frame extraction).
+    if (!bmpTranscoded && (metadata.format === "gif" || metadata.format === "webp")) {
+      const animated = await inspectAnimatedImage(source);
+      if (animated?.isAnimated) {
+        if (frameArg !== undefined) {
+          const extracted = await extractAnimatedFrame(source, frameArg as number, {
+            info: animated,
+            crop,
+            maxBytes: INLINE_IMAGE_BYTES,
+          });
+          const blobId = await this.engine.store.blob(extracted.mime, extracted.data);
+          await this.engine.store.grantBlob(blobId, this.session.id);
+          const url = `/api/blobs/${blobId}`;
+          const timeStr = formatMediaTime(extracted.timestampMs / 1000);
+          const cropDesc = extracted.crop
+            ? `, crop=${extracted.crop.x},${extracted.crop.y},${extracted.crop.width}x${extracted.crop.height}`
+            : "";
+          return {
+            value: {
+              path,
+              url,
+              animated: true,
+              format: animated.format,
+              frame: extracted.frame,
+              totalFrames: extracted.totalFrames,
+              timestampMs: extracted.timestampMs,
+              width: extracted.originalWidth,
+              height: extracted.originalHeight,
+              outputWidth: extracted.width,
+              outputHeight: extracted.height,
+              ...(extracted.crop ? { crop: extracted.crop } : {}),
+              ...(extracted.resized ? { resized: true } : {}),
+            },
+            text: `Read animated ${animated.format.toUpperCase()} frame #${extracted.frame}/${extracted.totalFrames} at ${timeStr} [${extracted.mime}] (${extracted.originalWidth}x${extracted.originalHeight}${cropDesc})\npath: ${path}\nurl: ${url}`,
+            images: [{ mime: extracted.mime, blobId }],
+          };
+        }
+        if (!crop) {
+          const overview = await buildAnimatedOverview(source, {
+            info: animated,
+            maxFrames: (maxFramesArg as number | undefined) ?? DEFAULT_ANIMATED_OVERVIEW_FRAMES,
+          });
+          const blobId = await this.engine.store.blob(overview.contactSheet.mime, overview.contactSheet.data);
+          await this.engine.store.grantBlob(blobId, this.session.id);
+          const url = `/api/blobs/${blobId}`;
+          const durSec = Math.round((animated.totalDurationMs / 1000) * 100) / 100;
+          const sampledDesc = overview.sampledFrames
+            .map((f) => `#${f.frame} (${formatMediaTime(f.timestampMs / 1000)})`)
+            .join(", ");
+          return {
+            value: {
+              path,
+              url,
+              animated: true,
+              overview: true,
+              format: animated.format,
+              width: animated.width,
+              height: animated.height,
+              frames: animated.pages,
+              durationMs: animated.totalDurationMs,
+              durationSec: durSec,
+              sampledFrames: overview.sampledFrames,
+              grid: { cols: overview.contactSheet.cols, rows: overview.contactSheet.rows },
+            },
+            text: `Read animated ${animated.format.toUpperCase()} contact sheet [${overview.contactSheet.mime}] (${animated.width}x${animated.height}, ${animated.pages} frames, duration=${formatMediaTime(durSec)} / ${durSec}s; grid ${overview.contactSheet.cols}x${overview.contactSheet.rows})\nSampled frames: ${sampledDesc}\npath: ${path}\nurl: ${url}\nUse read(path=..., frame=N) (1..${animated.pages}, optionally with crop={x,y,width,height}) to inspect any individual frame at full resolution.`,
+            images: [{ mime: overview.contactSheet.mime, blobId }],
+          };
+        }
+      } else if (frameArg !== undefined && (frameArg as number) > 1) {
+        assert(false, `Image has only 1 frame (requested frame=${frameArg})`);
+      }
+    } else if (frameArg !== undefined && (frameArg as number) > 1) {
+      assert(false, `Image has only 1 frame (requested frame=${frameArg})`);
     }
     const imgW = Number(metadata.width) || 0;
     const imgH = Number(metadata.height) || 0;
@@ -2106,6 +2259,134 @@ export class Tools {
       text: `Read image file [${sanitized.mime}]${outDim}\npath: ${path}\nurl: ${url}${repairNote}`,
       images: [{ mime: sanitized.mime, blobId }],
     };
+  }
+  private async readVideoData(
+    input: Buffer | { filePath: string; fileSize: number },
+    path: string,
+    a: Obj,
+    meta: { mime: string; url?: string },
+  ): Promise<Outcome> {
+    const crop = parseImageCrop(a.crop);
+    const hasTimestamps = Array.isArray(a.timestamps) && a.timestamps.length > 0;
+    const hasWindow = a.startSec !== undefined || a.endSec !== undefined;
+    if (hasTimestamps) {
+      assert(a.timestamps.length >= 1 && a.timestamps.length <= MAX_VIDEO_DETAIL_FRAMES, `timestamps must contain 1–${MAX_VIDEO_DETAIL_FRAMES} values`);
+      for (const t of a.timestamps) {
+        assert(typeof t === "number" && Number.isFinite(t) && t >= 0, "Each timestamp must be a finite number >= 0");
+      }
+    }
+    if (a.startSec !== undefined) {
+      assert(typeof a.startSec === "number" && Number.isFinite(a.startSec) && a.startSec >= 0, "startSec must be a finite number >= 0");
+    }
+    if (a.endSec !== undefined) {
+      assert(typeof a.endSec === "number" && Number.isFinite(a.endSec) && a.endSec >= 0, "endSec must be a finite number >= 0");
+    }
+    if (a.startSec !== undefined && a.endSec !== undefined) {
+      assert(a.endSec >= a.startSec, "endSec must be >= startSec");
+    }
+    if (a.maxFrames !== undefined) {
+      assert(Number.isInteger(a.maxFrames) && a.maxFrames >= 1 && a.maxFrames <= 12, "maxFrames must be an integer between 1 and 12");
+    }
+    if (crop) {
+      assert(hasTimestamps && a.timestamps.length === 1, "crop on a video is only supported when requesting a single timestamp via timestamps=[sec]");
+    }
+
+    const runOnFile = async (filePath: string): Promise<Outcome> => {
+      if (hasTimestamps || hasWindow) {
+        const probe = await probeVideo(filePath, this.signal);
+        const requestedTimestamps: number[] = hasTimestamps
+          ? (a.timestamps as number[]).map((t) => Math.min(Math.max(0, t), Math.max(0, probe.durationSec)))
+          : sampleVideoTimestamps(
+              probe.durationSec,
+              Math.min(MAX_VIDEO_DETAIL_FRAMES, (a.maxFrames as number | undefined) ?? 6),
+              { startSec: a.startSec as number | undefined, endSec: a.endSec as number | undefined },
+            );
+        const extracted = await extractVideoFrames(filePath, requestedTimestamps, {
+          durationSec: probe.durationSec,
+          maxEdge: crop ? undefined : 1920,
+          signal: this.signal,
+        });
+        assert(extracted.length > 0, "Failed to extract frames at the requested timestamps");
+
+        const images: NonNullable<Message["images"]> = [];
+        const frameRecords: Array<{ timestampSec: number; time: string; url: string; width?: number; height?: number }> = [];
+        for (const frame of extracted) {
+          let frameData = frame.buffer;
+          if (crop) {
+            const fm = await sharp(frameData, { limitInputPixels: DEFAULT_MAX_IMAGE_PIXELS }).metadata();
+            const fw = Number(fm.width) || 0;
+            const fh = Number(fm.height) || 0;
+            assert(fw > 0 && fh > 0 && crop.x < fw && crop.y < fh, `crop origin (${crop.x},${crop.y}) exceeds video frame bounds (${fw}x${fh})`);
+            const w = Math.min(crop.width, fw - crop.x);
+            const h = Math.min(crop.height, fh - crop.y);
+            frameData = await sharp(frameData, { limitInputPixels: DEFAULT_MAX_IMAGE_PIXELS })
+              .extract({ left: crop.x, top: crop.y, width: w, height: h })
+              .png()
+              .toBuffer();
+          }
+          const sanitized = await sanitizeImageBuffer(frameData, {
+            maxPixels: DEFAULT_MAX_IMAGE_PIXELS,
+            maxBytes: 25 << 20,
+            maxOutputPixels: DEFAULT_MODEL_MAX_PIXELS,
+            maxOutputEdge: DEFAULT_MODEL_MAX_EDGE,
+          });
+          const blobId = await this.engine.store.blob(sanitized.mime, sanitized.data);
+          await this.engine.store.grantBlob(blobId, this.session.id);
+          const url = `/api/blobs/${blobId}`;
+          images.push({ mime: sanitized.mime, blobId });
+          frameRecords.push({
+            timestampSec: frame.timestampSec,
+            time: formatMediaTime(frame.timestampSec),
+            url,
+            width: sanitized.width,
+            height: sanitized.height,
+          });
+        }
+        const list = frameRecords.map((f, i) => `#${i + 1} ${f.time} (${f.timestampSec}s) -> ${f.url}`).join("\n");
+        return {
+          value: {
+            path,
+            mime: meta.mime,
+            video: true,
+            probe,
+            frames: frameRecords,
+            ...(crop ? { crop } : {}),
+          },
+          text: `Read video frames [${meta.mime}] (${formatVideoMetadataSummary(probe)})\npath: ${path}\nExtracted ${frameRecords.length} frame(s):\n${list}`,
+          images,
+        };
+      }
+
+      const overview = await buildVideoOverview(filePath, {
+        maxFrames: a.maxFrames as number | undefined,
+        signal: this.signal,
+      });
+      const blobId = await this.engine.store.blob(overview.contactSheet.mime, overview.contactSheet.data);
+      await this.engine.store.grantBlob(blobId, this.session.id);
+      const url = `/api/blobs/${blobId}`;
+      const sampledDesc = overview.sampledTimestamps
+        .map((t) => `${formatMediaTime(t)} (${t}s)`)
+        .join(", ");
+      return {
+        value: {
+          path,
+          url,
+          mime: meta.mime,
+          video: true,
+          overview: true,
+          probe: overview.probe,
+          sampledTimestamps: overview.sampledTimestamps,
+          grid: { cols: overview.contactSheet.cols, rows: overview.contactSheet.rows },
+        },
+        text: `Read video contact sheet [${meta.mime}] (${formatVideoMetadataSummary(overview.probe)}; grid ${overview.contactSheet.cols}x${overview.contactSheet.rows})\nSampled timestamps: ${sampledDesc}\npath: ${path}\noverview url: ${url}\nUse read(path=..., timestamps=[sec, ...]) (1–${MAX_VIDEO_DETAIL_FRAMES} values, combinable with crop for a single timestamp) or read(path=..., startSec=..., endSec=..., maxFrames=...) to inspect full-resolution frames.`,
+        images: [{ mime: overview.contactSheet.mime, blobId }],
+      };
+    };
+
+    if (Buffer.isBuffer(input)) {
+      return withTempVideoFile(input, extname(path) || ".mp4", runOnFile);
+    }
+    return runOnFile(input.filePath);
   }
   async close(workspaceIdle?: Promise<void>) {
     try {

@@ -48,6 +48,7 @@ export type Model = {
   contextWindow: number;
   maxOutputTokens: number;
   supportsImages: boolean;
+  supportsVideo?: boolean;
   reasoning?: boolean;
   localAuth?: string;
   opencodeGateway?: boolean;
@@ -123,6 +124,7 @@ export function modelEntries(models: Obj, prefix = ""): Record<string, Obj> {
         "contextWindow",
         "contextSource",
         "supportsImages",
+        "supportsVideo",
       ].some((k) => k in row)
     )
       result[prefix + key] = row;
@@ -254,6 +256,8 @@ export function resolveModel(config: Config, selection = config.model): Model {
     reasoning: m.reasoning ?? Object.keys(m.variants || {}).length > 0,
     supportsImages:
       m.supportsImages ?? m.modalities?.input?.includes("image") ?? false,
+    supportsVideo:
+      m.supportsVideo ?? m.modalities?.input?.includes("video") ?? false,
     localAuth: p.localAuth,
     opencodeGateway,
     options: opts,
@@ -340,6 +344,7 @@ const clientKeys = new Set([
   "requiresReasoningContentOnAssistantMessages",
   "sendSessionAffinityHeaders",
   "supportsImages",
+  "supportsVideo",
   "cacheRetention",
   "codebuddySource",
   "codebuddyModel",

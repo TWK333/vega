@@ -243,12 +243,17 @@ export function convertCatalog(
         ...(context ? { context } : {}),
         ...(output ? { output } : {}),
       };
-    const images =
+    const inputModalities =
       entry.architecture?.input_modalities ||
       entry.input_modalities ||
       info?.modalities?.input;
-    if (images?.includes("image"))
-      model.modalities = { input: ["text", "image"] };
+    if (Array.isArray(inputModalities)) {
+      const supported: string[] = ["text"];
+      if (inputModalities.includes("image")) supported.push("image");
+      if (inputModalities.includes("video")) supported.push("video");
+      if (supported.length > 1)
+        model.modalities = { input: supported };
+    }
     const reasoningInfo =
       info ||
       catalogModel(

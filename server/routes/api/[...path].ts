@@ -31,7 +31,7 @@ import {
 import { publicOrigin, publicSiteURL, principal } from "../../core/http-auth";
 import { authRoute, bodyJSON } from "../../core/http-auth-routes";
 import { AuthError, check } from "../../core/auth";
-import { sep } from "node:path";
+import { extname, sep } from "node:path";
 import { readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import {
@@ -41,11 +41,13 @@ import {
   readBody,
   createError,
   setHeader,
+  setResponseStatus,
   send,
 } from "h3";
 import { app, employeeLive } from "../../core/application";
 import { ended } from "../../core/employee";
-import { ATTACHMENT_BYTES, safeFileName, storeAttachments } from "../../core/attachments";
+import { ATTACHMENT_BYTES, safeFileName, storeAttachments, VIDEO_UPLOAD_MAX_BYTES } from "../../core/attachments";
+import { isVideoExtension, isVideoMime, sniffVideoBytes, videoMimeForPath } from "../../core/media";
 import { cloudFor, cloudEnabled, cloudHealthy } from "../../core/cloud";
 import { newCommand } from "../../core/new-session";
 import { clientBaseName, clientPackage } from "../../core/client-package";
@@ -63,12 +65,13 @@ async function inputMessage(
   a: Obj,
   store: ReturnType<typeof app>["store"],
   sessionId: string,
+  ownerId?: string,
 ) {
   assert(typeof a.text === "string" || Array.isArray(a.images) || Array.isArray(a.files), "Message required");
   assert((a.text || "").trim() || a.images?.length || a.files?.length, "Empty message");
   assert((a.text || "").length <= 2 << 20, "Message too large");
   const quote = a.quoteSeq === undefined ? undefined : await store.quote(sessionId, a.quoteSeq);
-  const { images, files } = await storeAttachments(store, sessionId, a);
+  const { images, files } = await storeAttachments(store, sessionId, a, ownerId);
   return { role: "user" as const, text: a.text || "", images, files: files.length ? files : undefined, quote };
 }
 async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: Session, query: URLSearchParams, canWrite: boolean) {
@@ -197,6 +200,52 @@ export default defineEventHandler(async (event) => {
   }
   const who = principal(event),
     user = who.user;
+  // Raw binary streaming upload for large attachments (e.g. videos up to 256MiB) without JSON base64 overhead.
+  if (path[0] === "uploads" && path.length === 1 && method === "POST") {
+    try {
+      check(user.role !== "viewer", 403, "只读账号不能上传附件");
+      const headers = getRequestHeaders(event);
+      let rawName = String(headers["x-file-name"] || getRequestURL(event).searchParams.get("name") || "file");
+      try { rawName = decodeURIComponent(rawName); } catch {}
+      const name = safeFileName(rawName);
+      const headerMime = String(headers["x-file-mime"] || headers["content-type"] || "")
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+      const validMime = /^[a-z0-9][\w.+-]*\/[\w.+-]+$/i.test(headerMime) && headerMime.length <= 100
+        ? headerMime
+        : "";
+      const isVideoHint = isVideoMime(validMime) || isVideoExtension(extname(name));
+      const maxBytes = isVideoHint ? VIDEO_UPLOAD_MAX_BYTES : ATTACHMENT_BYTES;
+      const declaredLength = Number(headers["content-length"] || 0);
+      check(!declaredLength || declaredLength <= maxBytes, 413, `附件超出限制：单个不超过 ${Math.round(maxBytes / (1 << 20))}MiB`);
+      const direct = (event.node.req as any).body;
+      const chunks: Buffer[] = direct == null ? [] : [Buffer.isBuffer(direct) ? direct : Buffer.from(direct)];
+      let bytes = chunks[0]?.length || 0;
+      check(bytes <= maxBytes, 413, `附件超出限制：单个不超过 ${Math.round(maxBytes / (1 << 20))}MiB`);
+      if (direct == null) {
+        for await (const c of event.node.req) {
+          const chunk = Buffer.isBuffer(c) ? c : Buffer.from(c);
+          bytes += chunk.length;
+          check(bytes <= maxBytes, 413, `附件超出限制：单个不超过 ${Math.round(maxBytes / (1 << 20))}MiB`);
+          chunks.push(chunk);
+        }
+      }
+      const data = Buffer.concat(chunks);
+      const sniffedVideo = sniffVideoBytes(data);
+      const mime =
+        validMime && validMime !== "application/octet-stream"
+          ? validMime
+          : sniffedVideo || (isVideoExtension(extname(name)) ? videoMimeForPath(name) : "application/octet-stream");
+      const blobId = await store.blob(mime, data);
+      await store.grantBlobUser(blobId, user.id);
+      setHeader(event, "Cache-Control", "no-store");
+      return { blobId, name, mime, size: data.length };
+    } catch (e: any) {
+      if (e instanceof AuthError) throw createError({ statusCode: e.statusCode, statusMessage: e.message });
+      throw createError({ statusCode: e.statusCode || 400, statusMessage: String(e.message || e).slice(0, 500) });
+    }
+  }
   const principlesRoute = path[0] === "me" && path[1] === "work-principles" && path.length === 2;
   let a: Obj = {};
   if (["POST", "PUT", "PATCH"].includes(method))
@@ -335,13 +384,40 @@ export default defineEventHandler(async (event) => {
       const blob = await store.blobData(path[1]);
       assert(blob, "Blob not found");
       setHeader(event, "X-Content-Type-Options", "nosniff");
-      // Only known image types render inline; any other attachment is a download, never same-origin HTML or script.
-      if (/^image\/[\w.+-]+$/.test(blob.mime) && !blob.mime.startsWith("image/svg")) setHeader(event, "Content-Type", blob.mime);
-      else {
-        setHeader(event, "Content-Type", "application/octet-stream");
-        setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(safeFileName(getRequestURL(event).searchParams.get("name")))}`);
+      const url = getRequestURL(event);
+      const data = Buffer.from(blob.data);
+      // Only known image types (and explicitly requested inline videos) render inline; any other attachment downloads safely.
+      if (/^image\/[\w.+-]+$/.test(blob.mime) && !blob.mime.startsWith("image/svg")) {
+        setHeader(event, "Content-Type", blob.mime);
+        return send(event, data);
       }
-      return send(event, Buffer.from(blob.data));
+      if (url.searchParams.get("inline") === "1" && isVideoMime(blob.mime)) {
+        setHeader(event, "Content-Type", blob.mime);
+        setHeader(event, "Accept-Ranges", "bytes");
+        const range = String(getRequestHeaders(event).range || "");
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+        if (match && data.length > 0) {
+          let start = match[1] ? Number(match[1]) : 0;
+          let end = match[2] ? Number(match[2]) : data.length - 1;
+          if (!match[1] && match[2]) {
+            const suffix = Number(match[2]);
+            start = Math.max(0, data.length - suffix);
+            end = data.length - 1;
+          }
+          if (start >= 0 && start < data.length && end >= start) {
+            end = Math.min(end, data.length - 1);
+            setResponseStatus(event, 206);
+            setHeader(event, "Content-Range", `bytes ${start}-${end}/${data.length}`);
+            setHeader(event, "Content-Length", end - start + 1);
+            return send(event, data.subarray(start, end + 1));
+          }
+        }
+        setHeader(event, "Content-Length", data.length);
+        return send(event, data);
+      }
+      setHeader(event, "Content-Type", "application/octet-stream");
+      setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(safeFileName(url.searchParams.get("name")))}`);
+      return send(event, data);
     }
     if (path[0] === "employees") {
       if (path.length === 1) {
@@ -528,7 +604,7 @@ export default defineEventHandler(async (event) => {
           if (hydrated.length) taskRefs = hydrated;
         }
         const message = {
-          ...await inputMessage(a, store, session.id), actorId: user.id,
+          ...await inputMessage(a, store, session.id, user.id), actorId: user.id,
           ...(newTask ? { newTask: true } : {}),
           ...(taskRefs ? { taskRefs } : {}),
           clientMessageId: a.clientMessageId,
@@ -756,7 +832,7 @@ export default defineEventHandler(async (event) => {
       if (["messages", "steer"].includes(path[2]) && method === "POST") {
         assert(!session.agentChild && !session.phaseRole, "分身或阶段子记录只读，不能继续发消息");
         assert(!session.taskId, "Use employee controls to resume tasks");
-        const message = await inputMessage(a, store, key);
+        const message = await inputMessage(a, store, key, user.id);
         if (path[2] === "steer") {
           engine.steer(key, message);
           return { ok: true };
@@ -1164,7 +1240,7 @@ async function groupRoute(path: string[], method: string, a: Obj, user: { id: st
       return { ...page, group: await groups.view(group, user), taskStatus, taskMeta };
     }
     if (method === "POST") {
-      const input = await inputMessage({ text: typeof a.text === "string" ? a.text : "", images: a.images, files: a.files, quoteSeq: a.quoteSeq }, store, group.session);
+      const input = await inputMessage({ text: typeof a.text === "string" ? a.text : "", images: a.images, files: a.files, quoteSeq: a.quoteSeq }, store, group.session, user.id);
       return await groups.send(user, id, { ...input, clientMessageId: a.clientMessageId, topicTaskId: a.topicTaskId, taskRefs: a.taskRefs });
     }
   }

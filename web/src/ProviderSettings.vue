@@ -163,6 +163,7 @@ function flatten(models, prefix = "") {
         "modalities",
         "reasoning",
         "supportsImages",
+        "supportsVideo",
         "contextWindow",
         "contextSource",
       ].some((k) => k in v)
@@ -309,12 +310,22 @@ function contextPreview(key, model) {
     return `${value.context.toLocaleString()} tokens（${source}）`;
   } catch { return "请先完成上下文规则"; }
 }
+function syncModalities(key, patch) {
+  const m = modelMap.value[key];
+  const hasImage = patch.image ?? Boolean(m.supportsImages || m.modalities?.input?.includes("image"));
+  const hasVideo = patch.video ?? Boolean(m.supportsVideo || m.modalities?.input?.includes("video"));
+  m.supportsImages = hasImage;
+  m.supportsVideo = hasVideo;
+  const input = ["text"];
+  if (hasImage) input.push("image");
+  if (hasVideo) input.push("video");
+  m.modalities = { ...m.modalities, input };
+}
 function imageValue(key, enabled) {
-  modelMap.value[key].supportsImages = enabled;
-  modelMap.value[key].modalities = {
-    ...modelMap.value[key].modalities,
-    input: enabled ? ["text", "image"] : ["text"],
-  };
+  syncModalities(key, { image: enabled });
+}
+function videoValue(key, enabled) {
+  syncModalities(key, { video: enabled });
 }
 async function finishLogin(attempt) {
   const result = await props.api("/providers/import", "POST", {
@@ -509,6 +520,7 @@ onBeforeUnmount(() => {
             <div v-for="[key, m] in visibleModels" :key="key" class="model-row" :class="{ open: editingModel === key }">
               <button type="button" class="model-name" :aria-expanded="editingModel === key" @click="editingModel = editingModel === key ? '' : key"><Icon name="right" :size="12" class="chev" /><span><strong>{{ m.name || key }}</strong><small>{{ key }}</small></span></button>
               <span v-if="m.supportsImages || m.modalities?.input?.includes('image')" class="badge info">图片</span>
+              <span v-if="m.supportsVideo || m.modalities?.input?.includes('video')" class="badge info">视频</span>
               <span v-if="m.reasoning" class="badge">思考</span>
               <button type="button" class="icon sm" :aria-label="'移除 ' + key" title="移除" @click="{ const next = { ...modelMap }; delete next[key]; modelMap = next; }"><Icon name="close" :size="14" /></button>
               <div v-if="editingModel === key" class="model-edit">
@@ -516,7 +528,7 @@ onBeforeUnmount(() => {
                 <label>上下文长度<input :value="m.limit?.context || m.contextWindow || 200000" type="number" min="1024" @change="limitValue(key, 'context', $event.target.value)" /></label>
                 <label>输出上限<input :value="m.limit?.output || m.maxOutputTokens || 32000" type="number" min="32" @change="limitValue(key, 'output', $event.target.value)" /></label>
                 <div class="context-preview"><span class="hint">生效：{{ contextPreview(key, m) }}</span><button v-if="m.contextSource !== 'catalog' && (m.limit?.context || m.contextWindow)" type="button" class="sm ghost" :aria-label="'允许规则覆盖 ' + key" title="保留当前窗口为回退值，允许服务商规则覆盖；再次编辑窗口即恢复手动优先。" @click="m.contextSource = 'catalog'">允许规则覆盖</button></div>
-                <div class="model-flags"><label class="check"><input :checked="m.supportsImages || m.modalities?.input?.includes('image')" type="checkbox" @change="imageValue(key, $event.target.checked)" />支持图片</label><label class="check"><input v-model="m.reasoning" type="checkbox" />支持思考</label></div>
+                <div class="model-flags"><label class="check"><input :checked="m.supportsImages || m.modalities?.input?.includes('image')" type="checkbox" @change="imageValue(key, $event.target.checked)" />支持图片</label><label class="check"><input :checked="m.supportsVideo || m.modalities?.input?.includes('video')" type="checkbox" @change="videoValue(key, $event.target.checked)" />支持视频</label><label class="check"><input v-model="m.reasoning" type="checkbox" />支持思考</label></div>
               </div>
             </div>
           </div>

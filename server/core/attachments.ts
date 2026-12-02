@@ -1,17 +1,19 @@
 import { access, mkdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import type { Agent, LocalAgents } from "./local-agent";
 import type { Message, Session, Store } from "./store";
 import { assert, type Obj } from "./util";
 import { cloudFor } from "./cloud";
 import { sanitizeImageBuffer } from "./image-sanitize";
+import { isVideoExtension, isVideoMime, VIDEO_UPLOAD_MAX_BYTES } from "./media";
 
 /** A file attached to a message: the bytes live in the blobs table, readable by whoever can read the conversation. */
 export type FileRef = { name: string; mime: string; size: number; blobId: string };
 export type Attachments = { images: NonNullable<Message["images"]>; files: FileRef[] };
 
-/** Per message: at most 16 attachments (images and files together), 25MiB each, 64MiB in total. */
+/** Per message: at most 16 attachments (images and files together), 25MiB each, 64MiB in total (pre-uploaded videos up to 256MiB). */
 export const ATTACHMENTS_MAX = 16, ATTACHMENT_BYTES = 25 << 20, ATTACHMENTS_BYTES = 64 << 20;
+export { VIDEO_UPLOAD_MAX_BYTES };
 /** Images the models read as pixels; any other type is a file. */
 export const IMAGE_MIMES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"];
 
@@ -22,9 +24,15 @@ export function safeFileName(value: unknown) {
   return name || "file";
 }
 const MIME = /^[a-z0-9][\w.+-]*\/[\w.+-]+$/i;
+const BLOB_ID = /^blob-[a-f\d]{32}$/;
 
-/** Validate and store a message's uploaded images and files (base64 `data`), granting them to the conversation. */
-export async function storeAttachments(store: Store, session: string, input: { images?: unknown; files?: unknown }): Promise<Attachments> {
+/** Validate and store a message's uploaded images and files (base64 `data` or pre-uploaded `blobId`), granting them to the conversation. */
+export async function storeAttachments(
+  store: Store,
+  session: string,
+  input: { images?: unknown; files?: unknown },
+  ownerId?: string,
+): Promise<Attachments> {
   const images = Array.isArray(input.images) ? input.images as Obj[] : [], files = Array.isArray(input.files) ? input.files as Obj[] : [];
   assert(images.length + files.length <= ATTACHMENTS_MAX, `每条消息最多 ${ATTACHMENTS_MAX} 个附件`);
   const out: Attachments = { images: [], files: [] };
@@ -50,6 +58,27 @@ export async function storeAttachments(store: Store, session: string, input: { i
     out.images.push({ mime: sanitized.mime, blobId });
   }
   for (const file of files) {
+    // Support pre-uploaded blobs (e.g. large videos uploaded via binary POST /api/uploads).
+    if (file && typeof file.blobId === "string" && file.data === undefined) {
+      assert(BLOB_ID.test(file.blobId), "Invalid file");
+      const allowedByUser = ownerId
+        ? Boolean(await store.one("SELECT 1 AS ok FROM blob_user_access WHERE blob_id=? AND user=? LIMIT 1", file.blobId, ownerId))
+        : false;
+      const allowedBySession = !allowedByUser
+        ? Boolean(await store.one("SELECT 1 AS ok FROM blob_access WHERE blob_id=? AND session=? LIMIT 1", file.blobId, session))
+        : false;
+      assert(allowedByUser || allowedBySession, "附件不存在或无权限使用");
+      const meta = await store.one("SELECT mime, LENGTH(data) AS size FROM blobs WHERE id=?", file.blobId) as { mime: string; size: number } | undefined;
+      assert(meta, "附件已不存在");
+      const size = Number(meta.size) || 0;
+      const name = safeFileName(file.name);
+      const mime = typeof meta.mime === "string" && MIME.test(meta.mime) ? meta.mime.toLowerCase() : "application/octet-stream";
+      const maxSize = isVideoMime(mime) || isVideoExtension(extname(name)) ? VIDEO_UPLOAD_MAX_BYTES : ATTACHMENT_BYTES;
+      assert(size <= maxSize, "附件超出限制");
+      await store.grantBlob(file.blobId, session);
+      out.files.push({ name, mime, size, blobId: file.blobId });
+      continue;
+    }
     const data = bytes(file, "file"), mime = typeof file.mime === "string" && MIME.test(file.mime) && file.mime.length <= 100 ? file.mime.toLowerCase() : "application/octet-stream";
     const blobId = await store.blob(mime, data);
     await store.grantBlob(blobId, session);

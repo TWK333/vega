@@ -80,6 +80,8 @@ export type Message = {
   name?: string;
   /** blobId: attachments and normal tool images in SQLite; path/url: a Chrome screenshot file (see Files). */
   images?: { mime: string; data?: string; blobId?: string; path?: string; url?: string }[];
+  /** Native video references injected transiently into model request views when the target model supports video. */
+  videos?: { mime: string; data?: string; blobId?: string; path?: string; name?: string; size?: number }[];
   /** Attached non-image files (stored as blobs; see attachments.ts for how a run gets them on disk). */
   files?: FileRef[];
   error?: boolean;

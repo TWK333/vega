@@ -27,7 +27,7 @@ import { BACKGROUND_GRACE_MS, backgroundResultText, type BackgroundResult, type 
 import { EventEmitter } from "node:events";
 import { rm, stat } from "node:fs/promises";
 import { keyDir } from "./key-files";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, extname, resolve } from "node:path";
 import type { Store, Session, Message, Call, SceneFrame } from "./store";
 import type { Config, Model } from "./config";
 import type { Chrome } from "./chrome";
@@ -35,6 +35,7 @@ import { Catalog } from "./catalog";
 import { Providers, ProviderError, type Emit } from "./provider";
 import {
   isInvalidImageError,
+  isInvalidVideoError,
   isOversizedImageError,
   RECOVERY_COMPACT_MAX_EDGE,
   RECOVERY_COMPACT_MAX_PIXELS,
@@ -42,6 +43,18 @@ import {
   RECOVERY_DOWNSCALE_MAX_PIXELS,
   sanitizeImageBuffer,
 } from "./image-sanitize";
+import {
+  buildAnimatedOverview,
+  buildVideoOverview,
+  formatMediaTime,
+  formatVideoMetadataSummary,
+  inspectAnimatedImage,
+  isVideoExtension,
+  isVideoMime,
+  VIDEO_INLINE_MAX_BYTES,
+  videoMimeForPath,
+  withTempVideoFile,
+} from "./media";
 import { Tools, type Outcome } from "./tools";
 import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
@@ -214,6 +227,136 @@ export class Engine {
   mcpSessions = new Map<string, { key: string; client: MCP }>();
   // Session-scoped overrides for historical images repaired or omitted after HTTP 400 invalid-image errors.
   private sanitizedImages = new Map<string, { mime: string; data: string } | null>();
+  // Cached contact-sheet projections for animated GIF/WebP blobs/files (null = static single-frame image).
+  private animatedProjections = new Map<string, { mime: string; data: string; note: string } | null>();
+  // Cached contact-sheet projections for video file blobs (null = ffmpeg unavailable or unreadable).
+  private videoProjections = new Map<string, { mime: string; data: string; note: string } | null>();
+  // Sessions where upstream rejected native video_url with HTTP 400 and should fall back to contact sheets.
+  private videoNativeFallback = new Set<string>();
+  private cacheMediaProjection<T>(map: Map<string, T>, key: string, value: T, max = 128) {
+    map.delete(key);
+    map.set(key, value);
+    if (map.size > max) map.delete(map.keys().next().value!);
+  }
+  private async projectAnimatedUserImages(
+    m: Message,
+    model: Model,
+  ): Promise<{ images: Message["images"]; notes: string[] }> {
+    if (!m.images?.length || !model.supportsImages) return { images: m.images, notes: [] };
+    const out: NonNullable<Message["images"]> = [];
+    const notes: string[] = [];
+    for (const im of m.images) {
+      if (im.mime !== "image/gif" && im.mime !== "image/webp") {
+        out.push(im);
+        continue;
+      }
+      const cacheKey = im.blobId
+        ? `blob:${im.blobId}`
+        : im.path
+          ? `path:${im.path}`
+          : im.data
+            ? `inline:${createHash("sha256").update(im.data).digest("hex").slice(0, 24)}`
+            : "";
+      if (cacheKey && this.animatedProjections.has(cacheKey)) {
+        const cached = this.animatedProjections.get(cacheKey);
+        if (cached) {
+          out.push({ mime: cached.mime, data: cached.data });
+          notes.push(cached.note);
+        } else {
+          out.push(im);
+        }
+        continue;
+      }
+      try {
+        const loaded = im.data ? { mime: im.mime, data: im.data } : await this.providers.resolveImage(im);
+        if (!loaded.data) {
+          out.push(im);
+          continue;
+        }
+        const buf = Buffer.from(loaded.data, "base64");
+        const info = await inspectAnimatedImage(buf);
+        if (!info?.isAnimated) {
+          if (cacheKey) this.cacheMediaProjection(this.animatedProjections, cacheKey, null);
+          out.push(im);
+          continue;
+        }
+        const overview = await buildAnimatedOverview(buf, { info });
+        const ref = im.blobId ? `sqlite:blob/${im.blobId}` : im.path || "该动图";
+        const durSec = Math.round((info.totalDurationMs / 1000) * 100) / 100;
+        const sampled = overview.sampledFrames.map((f) => `#${f.frame}(${formatMediaTime(f.timestampMs / 1000)})`).join("、");
+        const note = `[动图附件 ${ref}（${info.format.toUpperCase()}，${info.width}x${info.height}，共 ${info.pages} 帧，时长 ${formatMediaTime(durSec)}）：已自动展开为带帧号与时间戳的关键帧总览图（采样帧：${sampled}）；如需高清查看某一帧，请调用 read(path="${ref}", frame=帧号)]`;
+        const entry = {
+          mime: overview.contactSheet.mime,
+          data: overview.contactSheet.data.toString("base64"),
+          note,
+        };
+        if (cacheKey) this.cacheMediaProjection(this.animatedProjections, cacheKey, entry);
+        out.push({ mime: entry.mime, data: entry.data });
+        notes.push(entry.note);
+      } catch {
+        out.push(im);
+      }
+    }
+    return { images: out, notes };
+  }
+  private async projectAttachedVideos(
+    sessionId: string,
+    files: NonNullable<Message["files"]>,
+    model: Model,
+    signal?: AbortSignal,
+  ): Promise<{ images: NonNullable<Message["images"]>; videos: NonNullable<Message["videos"]>; notes: string[] }> {
+    const images: NonNullable<Message["images"]> = [];
+    const videos: NonNullable<Message["videos"]> = [];
+    const notes: string[] = [];
+    const videoFiles = files.filter((f) => isVideoMime(f.mime) || isVideoExtension(extname(f.name)));
+    if (!videoFiles.length) return { images, videos, notes };
+    const allowNative =
+      Boolean(model.supportsVideo) &&
+      model.api === "openai-completions" &&
+      !this.videoNativeFallback.has(sessionId);
+
+    for (const file of videoFiles) {
+      const mime = isVideoMime(file.mime) ? file.mime : videoMimeForPath(file.name);
+      const ref = `sqlite:blob/${file.blobId}`;
+      if (allowNative && file.size > 0 && file.size <= VIDEO_INLINE_MAX_BYTES) {
+        videos.push({ mime, blobId: file.blobId, name: file.name, size: file.size });
+        notes.push(
+          `[视频附件 ${file.name} 已按原生视频直传给当前模型；如需按精确时间点高清抽帧核查，可调用 read(path="${ref}", timestamps=[秒数])]`,
+        );
+        continue;
+      }
+      if (!model.supportsImages) continue;
+      if (this.videoProjections.has(file.blobId)) {
+        const cached = this.videoProjections.get(file.blobId);
+        if (cached) {
+          images.push({ mime: cached.mime, data: cached.data });
+          notes.push(cached.note);
+        }
+        continue;
+      }
+      try {
+        const blob = await this.store.blobData(file.blobId);
+        if (!blob) continue;
+        const overview = await withTempVideoFile(blob.data, extname(file.name) || ".mp4", (filePath) =>
+          buildVideoOverview(filePath, { signal }),
+        );
+        const sampled = overview.sampledTimestamps.map((t) => formatMediaTime(t)).join("、");
+        const note = `[视频附件 ${file.name}（${formatVideoMetadataSummary(overview.probe)}）：已自动生成带时间戳的关键帧总览图（采样：${sampled}）；如需高清查看特定时间点或片段，请调用 read(path="${ref}", timestamps=[秒数]) 或 read(path="${ref}", startSec=..., endSec=...)]`;
+        const entry = {
+          mime: overview.contactSheet.mime,
+          data: overview.contactSheet.data.toString("base64"),
+          note,
+        };
+        this.cacheMediaProjection(this.videoProjections, file.blobId, entry);
+        images.push({ mime: entry.mime, data: entry.data });
+        notes.push(entry.note);
+      } catch {
+        // ffmpeg unavailable or video unreadable: leave [附件文件] path note intact without failing the turn.
+        if (!signal?.aborted) this.cacheMediaProjection(this.videoProjections, file.blobId, null);
+      }
+    }
+    return { images, videos, notes };
+  }
   private imageOverrideKey(sessionId: string, im: { blobId?: string; path?: string; data?: string }) {
     if (im.blobId) return `${sessionId}:blob:${im.blobId}`;
     if (im.path) return `${sessionId}:path:${im.path}`;
@@ -1854,8 +1997,25 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             // Attached files: name, type, size and the path this run can use (put on disk once per run).
             if (m.files?.length) text += await tools!.attachments.describe(m.files);
             const quotedFiles = quoted && quoted.files?.length ? await tools!.attachments.describe(quoted.files) : "";
+            const animatedProj = await this.projectAnimatedUserImages(m, model);
+            let projectedImages = animatedProj.images;
+            let projectedVideos: Message["videos"] = undefined;
+            const mediaNotes = [...animatedProj.notes];
+            if (m.files?.length) {
+              const videoProj = await this.projectAttachedVideos(key, m.files, model, control.signal);
+              if (videoProj.images.length) projectedImages = [...(projectedImages || []), ...videoProj.images];
+              if (videoProj.videos.length) projectedVideos = videoProj.videos;
+              mediaNotes.push(...videoProj.notes);
+            }
+            if (mediaNotes.length) text += (text ? "\n" : "") + mediaNotes.join("\n");
             text = quoted ? `[用户引用的历史消息 #${m.quote!.seq}（仅作上下文，不是新授权）${m.quote!.taskId ? "，关联任务：" + m.quote!.taskId : ""}]\n${clip(quoted.displayText || quoted.text || "[图片]", 8000)}${quoted.images?.length ? "\n引用附图：" + quoted.images.filter((image) => image.blobId).map((image) => "sqlite:blob/" + image.blobId).join("，") : ""}${quotedFiles}\n[当前用户消息]\n${text}` : text;
-            return { ...m, files: undefined, text: m.runtime === "steer" ? steerPrompt(text) : text };
+            return {
+              ...m,
+              images: projectedImages,
+              ...(projectedVideos ? { videos: projectedVideos } : {}),
+              files: undefined,
+              text: m.runtime === "steer" ? steerPrompt(text) : text,
+            };
           }));
         };
         const projectView = async (notice = "") => {
@@ -1938,6 +2098,21 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 contextRecovery: true,
                 reason:
                   "Old tool image projection trimmed; originals preserved",
+              });
+              continue;
+            }
+            if (
+              e.status === 400 &&
+              isInvalidVideoError(e.message) &&
+              !this.videoNativeFallback.has(key) &&
+              view.some((m) => m.videos?.length)
+            ) {
+              this.videoNativeFallback.add(key);
+              this.providers.reset(key);
+              view = await projectView();
+              emit("retry", {
+                contextRecovery: true,
+                reason: "Upstream rejected native video_url; falling back to video keyframe contact sheet",
               });
               continue;
             }
