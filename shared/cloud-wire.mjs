@@ -51,6 +51,7 @@ export function cloudRequest(socketPath, request) {
       if (message.error) return done(Object.assign(Error(message.error), { code: message.code }));
       if (message.healthy !== undefined) return done(undefined, message.healthy);
       if (message.identity) return done(undefined, message.identity);
+      if (message.legacy !== undefined) return done(undefined, message.legacy);
       if (message.fd === 1) {
         const part = Buffer.from(message.data, "base64"); size += part.length;
         if (size > MAX_FRAME) return done(Error("Cloud result too large"));

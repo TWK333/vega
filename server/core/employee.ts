@@ -26,6 +26,7 @@ import {
   CHAIN_TMP_DIR,
   CHAIN_WORKSPACE_GC_DAYS,
   botWorkspaceFromChain,
+  botWorkspaceRel,
   chainWorkspaceRel,
   cloudEnabled,
   cloudFor,
@@ -118,6 +119,10 @@ const RESTART_RECOVERY_LIMIT = 3;
 const RESTART_RECOVERY_WINDOW_MS = 10 * 60000;
 type LiveSuspension = { session: string; token: string; wait: TaskSuspension; ready?: { text?: string } };
 type WorkspaceWriter = { taskId: string; hold: boolean; until?: Promise<void>; release?: boolean };
+const ensuredBotWorkspaces = new Set<string>();
+function ensuredBotKey(ownerId: string, employeeId: string) {
+  return `${process.env.VEGA_CLOUD_SOCKET || "/run/vega/cloud.sock"}:${ownerId}:${employeeId}`;
+}
 /** Who said something in a group chat: a user or an employee. */
 export type GroupAuthor = { kind: "user" | "employee"; id: string; name: string };
 /** byOwner: the request came from this employee's owner (anyone else may only work with tasks, never memories; the vault is always the employee's own). */
@@ -994,15 +999,24 @@ export class Employee {
     if (cloud) {
       const identity = await cloud.identity();
       const rootCwd = await cloud.rootCwd();
-      const isLegacyDefault = (dir?: string) => dir === process.cwd() || dir === identity.cwd || dir === rootCwd;
+      const isLegacyDefault = (dir?: string) => dir === process.cwd() || dir === "/workspace" || dir === identity.cwd || dir === rootCwd;
       const defaultCwd = !state.cwd || isLegacyDefault(state.cwd);
       const savedDefaultCwd = isLegacyDefault(state.executionCwds?.server);
+      const key = ensuredBotKey(state.ownerId || "", this.employeeId);
       if (defaultCwd || savedDefaultCwd) {
-        const botCwd = await cloud.ensureDir(`bots/${this.employeeId}`);
+        const botCwd = await cloud.ensureDir(botWorkspaceRel(this.employeeId));
+        ensuredBotWorkspaces.add(key);
         // Only implicit defaults change; custom projects and existing task snapshots are not migrated.
         if (defaultCwd) state.cwd = botCwd;
         if (savedDefaultCwd) state.executionCwds = { ...state.executionCwds, server: botCwd };
         await this.save(state);
+      } else if (
+        !ensuredBotWorkspaces.has(key) &&
+        (isBotWorkspace(state.cwd, this.employeeId) || isBotWorkspace(state.executionCwds?.server, this.employeeId))
+      ) {
+        // 容器重建或新挂空 /workspace 卷时，库中虽已记录 bots/<id>，磁盘目录可能缺失；启动后自动补建一次。
+        await cloud.ensureDir(botWorkspaceRel(this.employeeId));
+        ensuredBotWorkspaces.add(key);
       }
     }
     // Legacy availability fields no longer gate employees. Due work is an explicit schedule on a task.

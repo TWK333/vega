@@ -1,8 +1,8 @@
 import { createServer } from "node:net";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, chmod, chown, lstat, readdir, rm } from "node:fs/promises";
+import { mkdir, chmod, chown, cp, lstat, readdir, rename, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
-import { dirname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { frames, send, decode, encode } from "../shared/cloud-wire.mjs";
 
@@ -45,6 +45,57 @@ async function directory(path, uid, gid, mode) {
   await chown(path, uid, gid); await chmod(path, mode);
   const locked = await lstat(path);
   if (locked.uid !== uid || locked.gid !== gid || (locked.mode & 0o777) !== mode) throw Error("Cloud volumes must enforce POSIX ownership and permissions: " + path);
+}
+async function chownTree(rootPath, uid, gid) {
+  const st = await lstat(rootPath);
+  if (st.isSymbolicLink()) return;
+  await chown(rootPath, uid, gid);
+  if (st.isDirectory()) {
+    await chmod(rootPath, 0o700);
+    for (const name of await readdir(rootPath)) {
+      await chownTree(join(rootPath, name), uid, gid);
+    }
+  } else if (st.isFile()) {
+    await chmod(rootPath, (st.mode & 0o100) ? 0o700 : 0o600);
+  }
+}
+async function uniqueDestPath(dir, name) {
+  const exists = async (p) => lstat(p).then(() => true, () => false);
+  let target = join(dir, name);
+  if (!(await exists(target))) return { name, path: target };
+  const ext = extname(name);
+  const stem = ext && name !== ext ? name.slice(0, -ext.length) : name;
+  for (let i = 1; i < 1000; i++) {
+    const candidate = `${stem} (${i})${ext}`;
+    target = join(dir, candidate);
+    if (!(await exists(target))) return { name: candidate, path: target };
+  }
+  throw Error("Too many name collisions during legacy migration: " + name);
+}
+async function moveIntoDir(src, destDir, name, uid, gid) {
+  const { name: finalName, path: dest } = await uniqueDestPath(destDir, name);
+  try {
+    await rename(src, dest);
+  } catch (error) {
+    if (error.code !== "EXDEV") throw error;
+    await cp(src, dest, { recursive: true, dereference: false, errorOnExist: true });
+    await rm(src, { recursive: true, force: true });
+  }
+  await chownTree(dest, uid, gid);
+  return finalName;
+}
+async function scanLegacyDir(dir, exclude = new Set()) {
+  const items = [];
+  let names = [];
+  try { names = await readdir(dir); } catch { return items; }
+  for (const name of names) {
+    if (exclude.has(name)) continue;
+    let st;
+    try { st = await lstat(join(dir, name)); } catch { continue; }
+    if (st.isSymbolicLink() || ![0, 1000].includes(st.uid)) continue;
+    items.push({ name, kind: st.isDirectory() ? "dir" : "file", size: st.isFile() ? Number(st.size) || 0 : 0, mtimeMs: Number(st.mtimeMs) || 0 });
+  }
+  return items;
 }
 
 export class CloudSupervisor {
@@ -123,6 +174,39 @@ export class CloudSupervisor {
     task.catch(() => this.ready.delete(owner));
     return task;
   }
+  async scanLegacy() {
+    const workspace = await scanLegacyDir(this.workspace, new Set([".vega-users"]));
+    const downloads = await scanLegacyDir(join(this.data, "downloads"));
+    return { workspace, downloads };
+  }
+  async migrateLegacy(owner) {
+    const identity = await this.ensure(owner);
+    const task = this.tail.then(async () => {
+      const legacyWorkspace = await scanLegacyDir(this.workspace, new Set([".vega-users"]));
+      const legacyDownloads = await scanLegacyDir(join(this.data, "downloads"));
+      const movedWorkspace = [];
+      const movedDownloads = [];
+      if (legacyWorkspace.length) {
+        const destDir = join(identity.cwd, "legacy");
+        await directory(destDir, identity.uid, identity.uid, 0o700);
+        for (const item of legacyWorkspace) {
+          const moved = await moveIntoDir(join(this.workspace, item.name), destDir, item.name, identity.uid, identity.uid);
+          movedWorkspace.push({ from: item.name, to: `legacy/${moved}` });
+        }
+      }
+      if (legacyDownloads.length) {
+        const destDir = join(identity.cwd, "downloads");
+        await directory(destDir, identity.uid, identity.uid, 0o700);
+        for (const item of legacyDownloads) {
+          const moved = await moveIntoDir(join(this.data, "downloads", item.name), destDir, item.name, identity.uid, identity.uid);
+          movedDownloads.push({ from: item.name, to: `downloads/${moved}` });
+        }
+      }
+      return { owner, movedWorkspace, movedDownloads };
+    });
+    this.tail = task.catch(() => {});
+    return task;
+  }
   accept(socket) {
     this.sockets.add(socket);
     let requested = false, child, identity, executing = false, cleaned = false;
@@ -150,6 +234,8 @@ export class CloudSupervisor {
       void (async () => {
         const request = decode(message);
         if (request.kind === "health") { send(socket, { healthy: true }); return socket.end(); }
+        if (request.kind === "legacy-scan") { send(socket, { legacy: await this.scanLegacy() }); return socket.end(); }
+        if (request.kind === "legacy-migrate") { send(socket, { legacy: await this.migrateLegacy(request.owner) }); return socket.end(); }
         identity = await this.ensure(request.owner);
         if (socket.destroyed) return;
         if (request.kind === "ensure") { send(socket, { identity }); return socket.end(); }

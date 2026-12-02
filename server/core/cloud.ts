@@ -41,6 +41,26 @@ export function botWorkspaceFromChain(dir: string | undefined): string | undefin
 }
 const socketPath = () => process.env.VEGA_CLOUD_SOCKET || "/run/vega/cloud.sock";
 export const cloudHealthy = () => cloudRequest(socketPath(), { kind: "health" });
+export type LegacyCloudEntry = { name: string; kind: "dir" | "file"; size: number; mtimeMs: number };
+export type LegacyCloudScan = { workspace: LegacyCloudEntry[]; downloads: LegacyCloudEntry[]; supported: boolean };
+export type LegacyCloudMigration = { owner: string; movedWorkspace: { from: string; to: string }[]; movedDownloads: { from: string; to: string }[] };
+export async function cloudLegacyScan(): Promise<LegacyCloudScan> {
+  if (!cloudEnabled()) return { workspace: [], downloads: [], supported: false };
+  try {
+    const result = await cloudRequest(socketPath(), { kind: "legacy-scan" }) as { workspace?: LegacyCloudEntry[]; downloads?: LegacyCloudEntry[] };
+    return {
+      workspace: Array.isArray(result?.workspace) ? result.workspace : [],
+      downloads: Array.isArray(result?.downloads) ? result.downloads : [],
+      supported: true,
+    };
+  } catch {
+    return { workspace: [], downloads: [], supported: false };
+  }
+}
+export async function cloudLegacyMigrate(owner: string): Promise<LegacyCloudMigration> {
+  if (!cloudEnabled()) throw Error("仅云端隔离模式支持跨目录旧数据迁移");
+  return await cloudRequest(socketPath(), { kind: "legacy-migrate", owner }) as LegacyCloudMigration;
+}
 const identities = new Map<string, Promise<CloudIdentity>>();
 const rootCwds = new Map<string, Promise<string>>();
 const methods = ["access", "readFile", "writeFile", "stat", "lstat", "mkdir", "rm", "realpath", "rename", "unlink", "chmod", "readdir", "cp", "mkdtemp", "readlink"];

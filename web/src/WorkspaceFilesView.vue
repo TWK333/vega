@@ -92,11 +92,18 @@ const editorDirty = ref(false);
 const editorSaving = ref(false);
 
 // Modals
-const modal = ref(null); // { type: 'mkdir' | 'newfile' | 'rename' | 'move' | 'delete', ... }
+const modal = ref(null); // { type: 'mkdir' | 'newfile' | 'rename' | 'move' | 'delete' | 'migrate', ... }
 const modalInput = ref("");
 const modalContent = ref("");
 const modalBusy = ref(false);
 const modalError = ref("");
+
+// Workspace standardization & legacy migration state
+const migrationInfo = ref(null);
+const migrationDismissed = ref(false);
+const migrateLegacyCloud = ref(true);
+const migrateTargetUserId = ref("");
+const migrateOrganizeRoot = ref(false);
 
 // Folder picker state for move/copy modal
 const pickerPath = ref("");
@@ -575,6 +582,27 @@ async function refreshCurrent() {
   else await loadDir(currentPath.value);
 }
 
+async function loadMigrationInfo() {
+  try {
+    const info = await props.api("/me/workspace/migration");
+    if (disposed) return;
+    migrationInfo.value = info;
+    if (!migrateTargetUserId.value) migrateTargetUserId.value = info.selfId || props.userId || "";
+    const hasLegacyCloud = Boolean((info.legacyCloud?.workspace?.length || 0) + (info.legacyCloud?.downloads?.length || 0));
+    migrateLegacyCloud.value = hasLegacyCloud;
+  } catch {
+    // Non-fatal: keep file browsing working even if migration probe is unavailable.
+  }
+}
+
+async function openMigrateModal() {
+  if (!canWrite.value) return;
+  modalError.value = "";
+  migrateOrganizeRoot.value = false;
+  modal.value = { type: "migrate" };
+  await loadMigrationInfo();
+}
+
 // Modals
 function openMkdirModal() {
   if (!canWrite.value) return;
@@ -697,6 +725,25 @@ async function submitModal() {
         editorDirty.value = false;
       }
       await refreshCurrent();
+    } else if (type === "migrate") {
+      const hasLegacyCloud = Boolean(
+        migrationInfo.value?.canMigrateLegacyCloud &&
+          ((migrationInfo.value?.legacyCloud?.workspace?.length || 0) + (migrationInfo.value?.legacyCloud?.downloads?.length || 0) > 0),
+      );
+      const res = await props.api("/me/workspace/migrate", "POST", {
+        migrateLegacyCloud: hasLegacyCloud && migrateLegacyCloud.value,
+        targetUserId: migrateTargetUserId.value || props.userId,
+        organizeRoot: migrateOrganizeRoot.value,
+      });
+      modal.value = null;
+      const summary = [];
+      if (res.ensuredBots?.length) summary.push(`补建 ${res.ensuredBots.length} 个热心市民目录`);
+      if (res.migratedLegacyWorkspace?.length) summary.push(`迁移旧工作区 ${res.migratedLegacyWorkspace.length} 项到 legacy/`);
+      if (res.migratedLegacyDownloads?.length) summary.push(`迁移旧下载 ${res.migratedLegacyDownloads.length} 项到 downloads/`);
+      if (res.migratedHomeDownloads?.length) summary.push(`迁移 ~/Downloads ${res.migratedHomeDownloads.length} 项到 downloads/`);
+      if (res.organizedRoot?.length) summary.push(`归整根目录 ${res.organizedRoot.length} 项到 legacy/`);
+      emit("notice", summary.length ? `工作区标准化完成：${summary.join("，")}` : "工作区已处于标准化结构，无需额外迁移");
+      await Promise.all([loadDir(currentPath.value), loadMigrationInfo()]);
     }
   } catch (e) {
     modalError.value = e.message || "操作失败";
@@ -728,12 +775,16 @@ watch(() => props.userId, () => {
   previewItem.value = null;
   modal.value = null;
   uploadTasks.value = [];
+  migrationDismissed.value = false;
+  migrateTargetUserId.value = props.userId || "";
   void loadDir("");
+  void loadMigrationInfo();
 });
 
 onMounted(() => {
   window.addEventListener("keydown", onGlobalKeydown);
   void loadDir("");
+  void loadMigrationInfo();
 });
 
 onBeforeUnmount(() => {
@@ -822,6 +873,10 @@ onBeforeUnmount(() => {
           <div><dt>文件体积</dt><dd>{{ formatBytes(stats.totalSize) }}</dd></div>
         </dl>
         <p v-if="canWrite" class="rail-tip">支持将本地文件或整个文件夹直接拖入右侧区域上传。</p>
+        <button v-if="canWrite" type="button" class="sm ghost rail-migrate-btn" @click="openMigrateModal">
+          <Icon name="layers" :size="13" />
+          <span>{{ migrationInfo?.needsAttention ? `旧数据迁移 (${migrationInfo.legacyTotal})` : "工作区目录标准化" }}</span>
+        </button>
       </div>
     </aside>
 
@@ -911,6 +966,18 @@ onBeforeUnmount(() => {
               <Icon name="grid" :size="14" />
             </button>
           </div>
+        </div>
+      </div>
+
+      <!-- 旧数据标准化迁移提示条 -->
+      <div v-if="canWrite && migrationInfo?.needsAttention && !migrationDismissed" class="migration-strip">
+        <Icon name="layers" :size="15" />
+        <span class="migration-text">
+          检测到 <strong>{{ migrationInfo.legacyTotal }}</strong> 项旧版工作区数据或未初始化目录，可一键执行标准化迁移（不留历史包袱）。
+        </span>
+        <div class="actions">
+          <button type="button" class="primary sm" @click="openMigrateModal">查看并一键迁移</button>
+          <button type="button" class="icon sm" aria-label="忽略提示" @click="migrationDismissed = true"><Icon name="close" :size="13" /></button>
         </div>
       </div>
 
@@ -1273,7 +1340,7 @@ onBeforeUnmount(() => {
 
   <!-- 通用弹窗：新建文件夹 / 新建文件 / 重命名 / 移动复制 / 删除确认 -->
   <div v-if="modal" class="modal-backdrop" @click="closeModal">
-    <form class="modal-card" :class="{ wide: modal.type === 'move' || modal.type === 'newfile' }" role="dialog" @click.stop @submit.prevent="submitModal">
+    <form class="modal-card" :class="{ wide: modal.type === 'move' || modal.type === 'newfile' || modal.type === 'migrate' }" role="dialog" @click.stop @submit.prevent="submitModal">
       <header class="modal-head">
         <h3>
           <template v-if="modal.type === 'mkdir'">新建文件夹</template>
@@ -1281,6 +1348,7 @@ onBeforeUnmount(() => {
           <template v-else-if="modal.type === 'rename'">重命名</template>
           <template v-else-if="modal.type === 'move'">{{ modal.copy ? "复制到…" : "移动到…" }}</template>
           <template v-else-if="modal.type === 'delete'">确认删除</template>
+          <template v-else-if="modal.type === 'migrate'">工作区标准化与旧数据迁移</template>
         </h3>
         <button type="button" class="icon sm" aria-label="关闭" @click="closeModal"><Icon name="close" :size="15" /></button>
       </header>
@@ -1358,6 +1426,72 @@ onBeforeUnmount(() => {
             <li v-if="modal.items.length > 6" class="hint">…以及其他 {{ modal.items.length - 6 }} 项</li>
           </ul>
         </template>
+
+        <template v-else-if="modal.type === 'migrate'">
+          <div class="migrate-schema">
+            <strong>标准工作区结构</strong>
+            <pre class="mono">bots/&lt;热心市民&gt;/shared/   长期共享项目与代码库
+bots/&lt;热心市民&gt;/chains/   各任务链独立工作目录
+downloads/               浏览器下载文件
+legacy/                  从旧版本迁移归档的历史文件</pre>
+          </div>
+
+          <div v-if="migrationInfo" class="migrate-groups">
+            <div v-if="migrationInfo.missingBots?.length" class="migrate-item">
+              <div class="migrate-item-head">
+                <strong>补建热心市民目录</strong>
+                <span class="badge info">{{ migrationInfo.missingBots.length }} 项</span>
+              </div>
+              <p class="hint">自动补建 {{ migrationInfo.missingBots.map((b) => b.name).join("、") }} 的 <code>bots/</code> 与 <code>shared/</code> 目录。</p>
+            </div>
+
+            <div v-if="migrationInfo.homeDownloads?.length" class="migrate-item">
+              <div class="migrate-item-head">
+                <strong>旧版 <code>~/Downloads</code> 下载文件</strong>
+                <span class="badge warn">{{ migrationInfo.homeDownloads.length }} 项</span>
+              </div>
+              <p class="hint">将移入当前工作区的 <code>downloads/</code> 并清理旧空目录。</p>
+            </div>
+
+            <div v-if="migrationInfo.canMigrateLegacyCloud && ((migrationInfo.legacyCloud?.workspace?.length || 0) + (migrationInfo.legacyCloud?.downloads?.length || 0) > 0)" class="migrate-item highlight">
+              <div class="migrate-item-head">
+                <strong>旧版全局目录遗留数据（开启隔离前）</strong>
+                <span class="badge warn">{{ (migrationInfo.legacyCloud.workspace.length || 0) + (migrationInfo.legacyCloud.downloads.length || 0) }} 项</span>
+              </div>
+              <p class="hint">
+                旧 <code>/workspace</code> 有 {{ migrationInfo.legacyCloud.workspace.length }} 项（将迁入 <code>legacy/</code>），旧 <code>/data/downloads</code> 有 {{ migrationInfo.legacyCloud.downloads.length }} 项（将迁入 <code>downloads/</code>），并自动修正文件属主权限。
+              </p>
+              <label class="check">
+                <input v-model="migrateLegacyCloud" type="checkbox" />
+                <span>迁移上述旧版全局遗留数据并清空历史目录</span>
+              </label>
+              <label v-if="migrateLegacyCloud && migrationInfo.users?.length" class="field">
+                <span>归属目标账号</span>
+                <select v-model="migrateTargetUserId">
+                  <option v-for="u in migrationInfo.users" :key="u.id" :value="u.id">
+                    {{ u.username }}{{ u.id === migrationInfo.selfId ? "（当前账号）" : "" }}
+                  </option>
+                </select>
+              </label>
+            </div>
+
+            <div v-if="migrationInfo.looseRootItems?.length" class="migrate-item">
+              <div class="migrate-item-head">
+                <strong>工作区根目录散落项（可选归整）</strong>
+                <span class="badge">{{ migrationInfo.looseRootItems.length }} 项</span>
+              </div>
+              <label class="check">
+                <input v-model="migrateOrganizeRoot" type="checkbox" />
+                <span>将根目录中不属于 <code>bots/</code>、<code>downloads/</code>、<code>legacy/</code> 的 {{ migrationInfo.looseRootItems.length }} 项统一收拢到 <code>legacy/</code></span>
+              </label>
+            </div>
+
+            <p v-if="!migrationInfo.needsAttention && !migrationInfo.looseRootItems?.length" class="callout info">
+              <Icon name="check" :size="14" />
+              <span>当前工作区已完全符合标准目录结构，没有发现待迁移的历史文件；执行仍会确保每个热心市民的 <code>shared/</code> 目录就绪。</span>
+            </p>
+          </div>
+        </template>
       </div>
 
       <footer class="modal-foot">
@@ -1373,6 +1507,7 @@ onBeforeUnmount(() => {
           <template v-else-if="modal.type === 'rename'">保存名称</template>
           <template v-else-if="modal.type === 'move'">{{ modal.copy ? "复制到此处" : "移动到此处" }}</template>
           <template v-else-if="modal.type === 'delete'">确认删除</template>
+          <template v-else-if="modal.type === 'migrate'">开始标准化迁移</template>
         </button>
       </footer>
     </form>
@@ -1449,6 +1584,44 @@ onBeforeUnmount(() => {
 .rail-metrics dt { color: var(--muted); }
 .rail-metrics dd { margin: 0; color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
 .rail-tip { color: var(--muted); font-size: 11px; line-height: 1.5; }
+.rail-migrate-btn { width: 100%; justify-content: flex-start; margin-top: 2px; border: 1px solid var(--border); color: var(--text-2); }
+.migration-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12.5px;
+}
+.migration-text { flex: 1; min-width: 0; color: var(--text); }
+.migrate-schema {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+.migrate-schema pre {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+.migrate-groups { display: grid; gap: 10px; }
+.migrate-item {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+.migrate-item.highlight { border-color: var(--warn-border); background: var(--warn-soft); }
+.migrate-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 
 /* 右侧主区 */
 .drive-main {

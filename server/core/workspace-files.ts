@@ -3,7 +3,19 @@ import { basename, dirname, extname, join, relative, resolve, sep } from "node:p
 import { zipSync } from "fflate";
 import { AuthError, check, type User } from "./auth";
 import { safeFileName } from "./attachments";
-import { cloudEnabled, cloudFor, within } from "./cloud";
+import type { Store } from "./store";
+import {
+  botWorkspaceRel,
+  cloudEnabled,
+  cloudFor,
+  cloudLegacyMigrate,
+  cloudLegacyScan,
+  isBotWorkspace,
+  within,
+  type LegacyCloudEntry,
+  type LegacyCloudMigration,
+  type LegacyCloudScan,
+} from "./cloud";
 import type { Obj } from "./util";
 
 export type WorkspaceFs = Pick<
@@ -11,14 +23,23 @@ export type WorkspaceFs = Pick<
   "access" | "readFile" | "writeFile" | "stat" | "lstat" | "mkdir" | "rm" | "realpath" | "rename" | "unlink" | "readdir" | "cp"
 >;
 
+export type WorkspaceEmployeeTaskInfo = {
+  id: string;
+  title?: string;
+  text?: string;
+  workspaceId?: string;
+};
+
 export type WorkspaceEmployeeInfo = {
   id: string;
   name: string;
   cwd?: string;
+  tasks?: WorkspaceEmployeeTaskInfo[];
 };
 
 export type WorkspaceContext = {
   root: string;
+  homeDir?: string;
   fs: WorkspaceFs;
   isolated: boolean;
   readonly: boolean;
@@ -199,14 +220,16 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 /** Resolve the authenticated user's workspace root and filesystem adapter. */
 export async function resolveWorkspace(
   user: User,
-  opts?: { root?: string; fs?: WorkspaceFs; isolated?: boolean; employees?: WorkspaceEmployeeInfo[] },
+  opts?: { root?: string; homeDir?: string; fs?: WorkspaceFs; isolated?: boolean; employees?: WorkspaceEmployeeInfo[] },
 ): Promise<WorkspaceContext> {
   const employees = opts?.employees || [];
   if (opts?.root) {
     const fs = opts.fs || filesystem;
     const root = await fs.realpath(resolve(opts.root));
+    const homeDir = opts.homeDir ? await fs.realpath(resolve(opts.homeDir)).catch(() => resolve(opts.homeDir!)) : undefined;
     return {
       root,
+      homeDir,
       fs,
       isolated: Boolean(opts.isolated),
       readonly: user.role === "viewer",
@@ -217,9 +240,10 @@ export async function resolveWorkspace(
   if (cloudEnabled()) {
     const cloud = cloudFor({ ownerId: user.id });
     check(cloud, 500, "无法解析用户云端工作区");
-    const root = await cloud.rootCwd();
+    const [root, identity] = await Promise.all([cloud.rootCwd(), cloud.identity()]);
     return {
       root,
+      homeDir: identity.home,
       fs: cloud.fs,
       isolated: true,
       readonly: user.role === "viewer",
@@ -346,22 +370,69 @@ async function uniqueNameInDir(ctx: WorkspaceContext, dirAbs: string, desired: s
   throw new AuthError(409, "同名文件过多，请先重命名");
 }
 
+const CANONICAL_TOP_DIRS = new Set(["bots", "downloads", "legacy"]);
+
+function compactTaskLabel(task: WorkspaceEmployeeTaskInfo) {
+  const raw = String(task.title || task.text || "").replace(/\s+/g, " ").trim();
+  if (!raw) return "";
+  return raw.length > 28 ? raw.slice(0, 28) + "…" : raw;
+}
+
+/** Ensure managed bot directories exist on disk (e.g. after container rebuild / fresh workspace volume). */
+export async function ensureManagedBotDirs(ctx: WorkspaceContext, opts?: { withShared?: boolean }): Promise<string[]> {
+  if (ctx.readonly) return [];
+  const created: string[] = [];
+  for (const emp of ctx.employees) {
+    if (!emp.cwd || !isBotWorkspace(emp.cwd, emp.id)) continue;
+    const rel = botWorkspaceRel(emp.id);
+    const botAbs = resolve(ctx.root, ...rel.split("/"));
+    if (!within(ctx.root, botAbs)) continue;
+    const existed = await existsAt(ctx, botAbs);
+    if (!existed) {
+      await ensureNestedDir(ctx, "", rel.split("/"));
+      created.push(rel);
+    }
+    if (opts?.withShared) {
+      const sharedAbs = resolve(botAbs, "shared");
+      if (!(await existsAt(ctx, sharedAbs))) {
+        await ensureNestedDir(ctx, rel, ["shared"]);
+      }
+    }
+  }
+  return created;
+}
+
 async function buildShortcuts(ctx: WorkspaceContext) {
-  const shortcuts: { id: string; name: string; path: string }[] = [];
-  const labelByPath = new Map<string, string>();
+  const shortcuts: { id: string; name: string; path: string; kind?: "employee" | "downloads" | "legacy" }[] = [];
+  const labelByPath = new Map<string, string>([
+    ["bots", "热心市民工作区"],
+    ["downloads", "浏览器下载"],
+    ["legacy", "旧版迁移数据"],
+  ]);
   for (const emp of ctx.employees) {
     if (!emp.cwd) continue;
     let resolvedCwd: string;
+    let exists = true;
     try {
       resolvedCwd = await ctx.fs.realpath(emp.cwd);
     } catch {
+      exists = false;
       resolvedCwd = resolve(emp.cwd);
     }
     if (!within(ctx.root, resolvedCwd) || resolvedCwd === ctx.root) continue;
     const rel = toPosix(relative(ctx.root, resolvedCwd));
     if (!rel || rel.startsWith("..")) continue;
-    shortcuts.push({ id: emp.id, name: emp.name, path: rel });
     labelByPath.set(rel, emp.name);
+    labelByPath.set(`${rel}/shared`, "共享项目");
+    labelByPath.set(`${rel}/chains`, "任务工作区");
+    for (const task of emp.tasks || []) {
+      const wsId = task.workspaceId || task.id;
+      const label = compactTaskLabel(task);
+      if (wsId && label) labelByPath.set(`${rel}/chains/${wsId}`, label);
+    }
+    if (exists) {
+      shortcuts.push({ id: emp.id, name: emp.name, path: rel, kind: "employee" });
+    }
   }
   return { shortcuts, labelByPath };
 }
@@ -426,6 +497,10 @@ async function makeEntry(
 }
 
 export async function listWorkspaceDir(ctx: WorkspaceContext, rawPath: unknown, opts?: { showHidden?: boolean }) {
+  const relRequested = normalizeRelPath(rawPath);
+  if (!ctx.readonly && (!relRequested || relRequested === "bots" || relRequested.startsWith("bots/"))) {
+    await ensureManagedBotDirs(ctx).catch(() => {});
+  }
   const dir = await resolveExisting(ctx, rawPath, { allowRoot: true });
   check(dir.stat.isDirectory(), 400, "指定路径不是目录");
   const { shortcuts, labelByPath } = await buildShortcuts(ctx);
@@ -843,4 +918,288 @@ export async function deleteWorkspaceEntries(ctx: WorkspaceContext, rawPaths: un
     deleted.push(target.rel);
   }
   return { deleted };
+}
+
+async function listHomeDownloads(ctx: WorkspaceContext): Promise<LegacyCloudEntry[]> {
+  if (!ctx.homeDir) return [];
+  const downloadsAbs = resolve(ctx.homeDir, "Downloads");
+  let names: string[] = [];
+  try {
+    const st = await ctx.fs.lstat(downloadsAbs);
+    if (st.isSymbolicLink() || !st.isDirectory()) return [];
+    names = await ctx.fs.readdir(downloadsAbs);
+  } catch {
+    return [];
+  }
+  const items: LegacyCloudEntry[] = [];
+  for (const name of names) {
+    try {
+      const st = await ctx.fs.lstat(join(downloadsAbs, name));
+      if (st.isSymbolicLink()) continue;
+      items.push({
+        name,
+        kind: st.isDirectory() ? "dir" : "file",
+        size: st.isFile() ? Number(st.size) || 0 : 0,
+        mtimeMs: Number(st.mtimeMs) || 0,
+      });
+    } catch {}
+  }
+  return items;
+}
+
+export async function inspectWorkspaceMigration(
+  ctx: WorkspaceContext,
+  user: User,
+  opts?: { legacyScanner?: () => Promise<LegacyCloudScan> },
+) {
+  const missingBots: { id: string; name: string; path: string }[] = [];
+  for (const emp of ctx.employees) {
+    if (!emp.cwd || !isBotWorkspace(emp.cwd, emp.id)) continue;
+    const rel = botWorkspaceRel(emp.id);
+    const botAbs = resolve(ctx.root, ...rel.split("/"));
+    if (within(ctx.root, botAbs) && !(await existsAt(ctx, botAbs))) {
+      missingBots.push({ id: emp.id, name: emp.name, path: rel });
+    }
+  }
+
+  const homeDownloads = await listHomeDownloads(ctx);
+
+  const looseRootItems: LegacyCloudEntry[] = [];
+  try {
+    for (const name of await ctx.fs.readdir(ctx.root)) {
+      if (name.startsWith(".") || CANONICAL_TOP_DIRS.has(name)) continue;
+      try {
+        const st = await ctx.fs.lstat(join(ctx.root, name));
+        if (st.isSymbolicLink()) continue;
+        looseRootItems.push({
+          name,
+          kind: st.isDirectory() ? "dir" : "file",
+          size: st.isFile() ? Number(st.size) || 0 : 0,
+          mtimeMs: Number(st.mtimeMs) || 0,
+        });
+      } catch {}
+    }
+  } catch {}
+
+  const legacyCloud: LegacyCloudScan =
+    user.role === "admin" && ctx.isolated
+      ? await (opts?.legacyScanner ? opts.legacyScanner() : cloudLegacyScan())
+      : { workspace: [], downloads: [], supported: false };
+
+  const legacyTotal =
+    missingBots.length +
+    homeDownloads.length +
+    legacyCloud.workspace.length +
+    legacyCloud.downloads.length;
+
+  return {
+    isolated: ctx.isolated,
+    readonly: ctx.readonly,
+    canMigrateLegacyCloud: user.role === "admin" && ctx.isolated && legacyCloud.supported,
+    needsAttention: legacyTotal > 0,
+    legacyTotal,
+    missingBots,
+    homeDownloads,
+    looseRootItems,
+    legacyCloud,
+  };
+}
+
+export async function runWorkspaceMigration(
+  ctx: WorkspaceContext,
+  user: User,
+  opts?: {
+    migrateLegacyCloud?: boolean;
+    targetUserId?: string;
+    organizeRoot?: boolean;
+    legacyMigrator?: (owner: string) => Promise<LegacyCloudMigration>;
+  },
+) {
+  check(!ctx.readonly, 403, "只读账号不能执行工作区迁移");
+
+  // 1. Ensure canonical bot directories and shared/ subdirs exist.
+  const ensuredBots = await ensureManagedBotDirs(ctx, { withShared: true });
+
+  // 2. Migrate legacy per-user ~/Downloads -> workspace/downloads.
+  const migratedHomeDownloads: { from: string; to: string }[] = [];
+  if (ctx.homeDir) {
+    const homeDownloads = await listHomeDownloads(ctx);
+    if (homeDownloads.length) {
+      const destDir = await ensureNestedDir(ctx, "", ["downloads"]);
+      const srcBase = resolve(ctx.homeDir, "Downloads");
+      for (const item of homeDownloads) {
+        const srcAbs = join(srcBase, item.name);
+        const destName = await uniqueNameInDir(ctx, destDir.abs, item.name, false);
+        const destAbs = resolve(destDir.abs, destName);
+        check(within(ctx.root, destAbs), 403, "目标路径超出工作区范围");
+        await ctx.fs.rename(srcAbs, destAbs);
+        migratedHomeDownloads.push({ from: item.name, to: `downloads/${destName}` });
+      }
+      // Remove empty ~/Downloads directory once drained.
+      try {
+        const remaining = await ctx.fs.readdir(srcBase);
+        if (!remaining.length) await ctx.fs.rm(srcBase, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
+  // 3. Optional: admin migrates pre-isolation legacy /workspace/* and /data/downloads/*.
+  let migratedLegacyWorkspace: { from: string; to: string }[] = [];
+  let migratedLegacyDownloads: { from: string; to: string }[] = [];
+  if (opts?.migrateLegacyCloud) {
+    check(user.role === "admin", 403, "只有管理员可以迁移旧版全局工作区数据");
+    check(ctx.isolated, 400, "当前未开启云端隔离模式，无需执行跨目录迁移");
+    const targetOwner = typeof opts.targetUserId === "string" && opts.targetUserId.trim() ? opts.targetUserId.trim() : user.id;
+    const migrated = await (opts.legacyMigrator ? opts.legacyMigrator(targetOwner) : cloudLegacyMigrate(targetOwner));
+    migratedLegacyWorkspace = migrated.movedWorkspace || [];
+    migratedLegacyDownloads = migrated.movedDownloads || [];
+  }
+
+  // 4. Optional: organize loose top-level root items into legacy/.
+  const organizedRoot: { from: string; to: string }[] = [];
+  if (opts?.organizeRoot) {
+    const names = await ctx.fs.readdir(ctx.root);
+    const loose = names.filter((name) => !name.startsWith(".") && !CANONICAL_TOP_DIRS.has(name));
+    if (loose.length) {
+      const legacyDir = await ensureNestedDir(ctx, "", ["legacy"]);
+      for (const name of loose) {
+        const srcAbs = join(ctx.root, name);
+        const st = await ctx.fs.lstat(srcAbs);
+        if (st.isSymbolicLink()) continue;
+        const destName = await uniqueNameInDir(ctx, legacyDir.abs, name, false);
+        const destAbs = resolve(legacyDir.abs, destName);
+        check(within(ctx.root, destAbs), 403, "目标路径超出工作区范围");
+        await ctx.fs.rename(srcAbs, destAbs);
+        organizedRoot.push({ from: name, to: `legacy/${destName}` });
+      }
+    }
+  }
+
+  return {
+    ensuredBots,
+    migratedHomeDownloads,
+    migratedLegacyWorkspace,
+    migratedLegacyDownloads,
+    organizedRoot,
+  };
+}
+
+export const WORKSPACE_MIGRATION_VERSION = 1;
+const WORKSPACE_MIGRATION_KEY = "workspace-migration";
+
+export type StartupWorkspaceMigrationEngine = {
+  employee: {
+    all(): Promise<{ profile(): Promise<{ id: string; name: string; ownerId?: string; cwd?: string }> }[]>;
+  };
+};
+
+export type StartupWorkspaceMigrationResult = {
+  ran: boolean;
+  skipped?: "non-cloud" | "already-migrated" | "no-admin";
+  adminId?: string;
+  usersProcessed?: number;
+  ensuredBots?: number;
+  migratedHomeDownloads?: number;
+  migratedLegacyWorkspace?: number;
+  migratedLegacyDownloads?: number;
+};
+
+/**
+ * One-time startup standardization migration for cloud-isolated workspaces.
+ * Must be awaited strictly BEFORE employee/thought schedulers start, and persists a sentinel
+ * in `store` so it runs only once across future restarts.
+ */
+export async function runStartupWorkspaceMigrationOnce(
+  store: Store,
+  engine: StartupWorkspaceMigrationEngine,
+  opts?: {
+    cloudMode?: boolean;
+    legacyScanner?: () => Promise<LegacyCloudScan>;
+    legacyMigrator?: (owner: string) => Promise<LegacyCloudMigration>;
+    resolveForUser?: (user: User, employees: WorkspaceEmployeeInfo[]) => Promise<WorkspaceContext>;
+  },
+): Promise<StartupWorkspaceMigrationResult> {
+  const isCloud = opts?.cloudMode ?? cloudEnabled();
+  if (!isCloud) return { ran: false, skipped: "non-cloud" };
+
+  const saved = await store.get<{ version?: number }>(WORKSPACE_MIGRATION_KEY, {});
+  if ((saved?.version || 0) >= WORKSPACE_MIGRATION_VERSION) {
+    return { ran: false, skipped: "already-migrated" };
+  }
+
+  const rows = await store.all(
+    "SELECT id, username, role, disabled, createdAt, lastLogin FROM web_users ORDER BY createdAt, id",
+  );
+  const users: User[] = rows.map((row) => ({
+    id: String(row.id),
+    username: String(row.username),
+    role: String(row.role) as User["role"],
+    disabled: Boolean(row.disabled),
+    createdAt: Number(row.createdAt) || 0,
+    lastLogin: Number(row.lastLogin) || 0,
+  }));
+  const admin = users.find((u) => u.role === "admin" && !u.disabled) || users.find((u) => u.role === "admin");
+  if (!admin) return { ran: false, skipped: "no-admin" };
+
+  const startedAt = Date.now();
+  let migratedLegacyWorkspace = 0;
+  let migratedLegacyDownloads = 0;
+  let ensuredBots = 0;
+  let migratedHomeDownloads = 0;
+  let usersProcessed = 0;
+
+  // 1. Migrate pre-isolation global legacy /workspace/* and /data/downloads/* to the first admin.
+  const scan = await (opts?.legacyScanner ? opts.legacyScanner() : cloudLegacyScan());
+  if (scan.supported && (scan.workspace.length > 0 || scan.downloads.length > 0)) {
+    const moved = await (opts?.legacyMigrator ? opts.legacyMigrator(admin.id) : cloudLegacyMigrate(admin.id));
+    migratedLegacyWorkspace = moved.movedWorkspace?.length || 0;
+    migratedLegacyDownloads = moved.movedDownloads?.length || 0;
+  }
+
+  // 2. Normalize every employee's profile cwd -> bots/<id> before schedulers start.
+  const employeesByOwner = new Map<string, WorkspaceEmployeeInfo[]>();
+  for (const emp of await engine.employee.all()) {
+    const profile = await emp.profile();
+    if (!profile.ownerId) continue;
+    const list = employeesByOwner.get(profile.ownerId) || [];
+    list.push({ id: profile.id, name: profile.name, cwd: profile.cwd });
+    employeesByOwner.set(profile.ownerId, list);
+  }
+
+  // 3. Standardize each active non-viewer user's workspace (bots/<id>/shared + ~/Downloads -> downloads/).
+  for (const user of users) {
+    if (user.disabled || user.role === "viewer") continue;
+    const owned = employeesByOwner.get(user.id) || [];
+    if (user.id !== admin.id && !owned.length) continue;
+    const ctx = opts?.resolveForUser
+      ? await opts.resolveForUser(user, owned)
+      : await resolveWorkspace(user, { employees: owned });
+    const receipt = await runWorkspaceMigration(ctx, user, {
+      migrateLegacyCloud: false,
+      organizeRoot: false,
+    });
+    usersProcessed++;
+    ensuredBots += receipt.ensuredBots.length;
+    migratedHomeDownloads += receipt.migratedHomeDownloads.length;
+  }
+
+  const result: StartupWorkspaceMigrationResult = {
+    ran: true,
+    adminId: admin.id,
+    usersProcessed,
+    ensuredBots,
+    migratedHomeDownloads,
+    migratedLegacyWorkspace,
+    migratedLegacyDownloads,
+  };
+  await store.put(WORKSPACE_MIGRATION_KEY, {
+    version: WORKSPACE_MIGRATION_VERSION,
+    completedAt: Date.now(),
+    elapsedMs: Date.now() - startedAt,
+    ...result,
+  });
+  console.info(
+    `[Vega] 工作区一次性标准化迁移完成（${Date.now() - startedAt}ms）：处理 ${usersProcessed} 位用户，补建 ${ensuredBots} 个热心市民目录，迁移旧工作区 ${migratedLegacyWorkspace} 项、旧全局下载 ${migratedLegacyDownloads} 项、旧 ~/Downloads ${migratedHomeDownloads} 项。`,
+  );
+  return result;
 }
