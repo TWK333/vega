@@ -13,6 +13,7 @@ import {
 } from "../../core/browser-preview";
 import { externalMcpApi } from "../../core/external-mcp";
 import { triggersApi } from "../../core/triggers";
+import { deleteUserPreview, listUserPreviews, zipUserPreview } from "../../core/previews";
 import {
   createWorkspaceFile,
   createWorkspaceFolder,
@@ -671,6 +672,43 @@ export default defineEventHandler(async (event) => {
     if (path[0] === "me" && path[1] === "workspace") {
       setHeader(event, "Cache-Control", "no-store");
       const query = getRequestURL(event).searchParams;
+      const sub = path[2] || "list";
+      const asciiFallback = (name: string) => name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "file";
+      if (sub === "previews") {
+        if (path.length === 5 && path[4] === "zip" && (method === "GET" || method === "HEAD")) {
+          const archive = await zipUserPreview(store, user.id, decodeURIComponent(path[3]));
+          setHeader(event, "X-Content-Type-Options", "nosniff");
+          setHeader(event, "Content-Type", "application/zip");
+          setHeader(
+            event,
+            "Content-Disposition",
+            `attachment; filename="${asciiFallback(archive.name)}"; filename*=UTF-8''${encodeURIComponent(archive.name)}`,
+          );
+          return method === "HEAD" ? "" : send(event, archive.data);
+        }
+        if (path.length === 4 && method === "DELETE") {
+          check(user.role !== "viewer", 403, "只读账号不能删除网页预览");
+          return await deleteUserPreview(store, user.id, decodeURIComponent(path[3]));
+        }
+        if (path.length === 3 && method === "GET") {
+          const employeeNames = new Map<string, string>();
+          const taskTitles = new Map<string, string>();
+          await Promise.all(
+            (await engine.employee.all()).map(async (emp) => {
+              const p = await emp.profile();
+              if (p.ownerId !== user.id) return;
+              employeeNames.set(p.id, p.name);
+              const s = await emp.state({ runs: false });
+              for (const task of s.tasks) {
+                const label = String(task.title || task.text || "").replace(/\s+/g, " ").trim();
+                if (label) taskTitles.set(task.id, label.length > 60 ? label.slice(0, 60) + "…" : label);
+              }
+            }),
+          );
+          return await listUserPreviews(store, user.id, { employeeNames, taskTitles });
+        }
+        check(false, 404, "Preview route not found");
+      }
       const ownedEmployees = await Promise.all(
         (await engine.employee.all()).map(async (emp) => {
           const p = await emp.profile();
@@ -687,8 +725,6 @@ export default defineEventHandler(async (event) => {
       const ctx = await resolveWorkspace(user, {
         employees: ownedEmployees.filter((item): item is NonNullable<typeof item> => !!item),
       });
-      const sub = path[2] || "list";
-      const asciiFallback = (name: string) => name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "file";
       if ((sub === "list" || path.length === 2) && method === "GET") {
         return await listWorkspaceDir(ctx, query.get("path") || "", { showHidden: query.get("showHidden") === "1" });
       }

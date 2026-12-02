@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
 import * as filesystem from "node:fs/promises";
-import { basename, extname, posix, resolve, win32 } from "node:path";
-import type { Auth } from "./auth";
+import { basename, extname, join, posix, resolve, win32 } from "node:path";
+import { zipSync } from "fflate";
+import { AuthError, check, type Auth } from "./auth";
+import { safeFileName } from "./attachments";
 import { localRead, type Agent, type LocalAgents } from "./local-agent";
 import type { Store } from "./store";
 import { absoluteFilePath, assert, id, Redactor, withinRoot } from "./util";
@@ -258,6 +260,95 @@ export async function removeEmployeePreviews(store: Store, employeeId: string) {
       await store.remove("preview", row.id);
     }
   }
+}
+
+export type UserPreviewSummary = PreviewRecord & {
+  employeeName: string;
+  taskTitle: string;
+  exists: boolean;
+};
+
+export async function listUserPreviews(
+  store: Store,
+  ownerId: string,
+  meta?: {
+    employeeNames?: ReadonlyMap<string, string>;
+    taskTitles?: ReadonlyMap<string, string>;
+  },
+): Promise<{ previews: UserPreviewSummary[]; totalBytes: number; totalCount: number }> {
+  const rows = (await store.objects<PreviewRecord>("preview"))
+    .filter((row) => row.ownerId === ownerId)
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+  const previews = await Promise.all(
+    rows.map(async (row) => {
+      const baseDir = store.files.preview(row.employeeId, row.taskId, row.id);
+      const exists = await filesystem.stat(baseDir).then((s) => s.isDirectory(), () => false);
+      return {
+        ...row,
+        employeeName: meta?.employeeNames?.get(row.employeeId) || "",
+        taskTitle: meta?.taskTitles?.get(row.taskId) || "",
+        exists,
+      };
+    }),
+  );
+
+  let totalBytes = 0;
+  for (const item of previews) totalBytes += Number(item.totalBytes) || 0;
+  return { previews, totalBytes, totalCount: previews.length };
+}
+
+export async function zipUserPreview(store: Store, ownerId: string, previewId: string): Promise<{ name: string; data: Buffer }> {
+  check(PREVIEW_ID_RE.test(previewId), 404, "网页预览不存在");
+  const record = await store.object<PreviewRecord>("preview", previewId);
+  check(record && record.ownerId === ownerId, 404, "网页预览不存在");
+  const baseDir = store.files.preview(record.employeeId, record.taskId, record.id);
+  let baseReal: string;
+  try {
+    baseReal = await filesystem.realpath(baseDir);
+  } catch {
+    throw new AuthError(404, "网页预览文件已不存在");
+  }
+
+  const archive: Record<string, Uint8Array> = {};
+  let totalFiles = 0;
+  let totalBytes = 0;
+
+  async function walk(absDir: string, relPrefix: string, depth: number) {
+    if (depth > PREVIEW_MAX_DEPTH) return;
+    for (const name of await filesystem.readdir(absDir)) {
+      const childAbs = join(absDir, name);
+      const st = await filesystem.lstat(childAbs);
+      if (st.isSymbolicLink()) continue;
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      if (st.isDirectory()) {
+        await walk(childAbs, rel, depth + 1);
+      } else if (st.isFile()) {
+        totalFiles++;
+        check(totalFiles <= PREVIEW_MAX_FILES, 413, "网页预览文件数超出打包上限");
+        totalBytes += Number(st.size) || 0;
+        check(totalBytes <= PREVIEW_MAX_TOTAL_BYTES, 413, "网页预览总大小超出打包上限");
+        const real = await filesystem.realpath(childAbs);
+        check(withinRoot(baseReal, real), 403, "网页预览路径无效");
+        archive[rel] = new Uint8Array(await filesystem.readFile(real));
+      }
+    }
+  }
+
+  await walk(baseReal, "", 0);
+  const zipped = zipSync(archive, { level: 6 });
+  const label = safeFileName(record.title || record.id);
+  return { name: `${label}.zip`, data: Buffer.from(zipped) };
+}
+
+export async function deleteUserPreview(store: Store, ownerId: string, previewId: string) {
+  check(PREVIEW_ID_RE.test(previewId), 404, "网页预览不存在");
+  const record = await store.object<PreviewRecord>("preview", previewId);
+  check(record && record.ownerId === ownerId, 404, "网页预览不存在");
+  const baseDir = store.files.preview(record.employeeId, record.taskId, record.id);
+  await store.files.remove(baseDir).catch(() => {});
+  await store.remove("preview", record.id);
+  return { ok: true, id: record.id };
 }
 
 export async function resolvePreviewAsset(

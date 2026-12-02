@@ -45,6 +45,13 @@ function savedViewMode() {
   }
 }
 
+const activeSection = ref("files"); // "files" | "previews"
+const previews = ref([]);
+const previewsTotalBytes = ref(0);
+const previewsLoading = ref(false);
+const previewsError = ref("");
+const previewFilter = ref("");
+
 const currentPath = ref("");
 const breadcrumbs = ref([]);
 const items = ref([]);
@@ -147,7 +154,20 @@ const selectedItems = computed(() => {
   return selected.value.map((p) => byPath.get(p)).filter(Boolean);
 });
 
+const filteredPreviews = computed(() => {
+  const q = previewFilter.value.trim().toLowerCase();
+  if (!q) return previews.value;
+  return previews.value.filter((p) =>
+    [p.title, p.employeeName, p.taskTitle, p.entry, p.id].some((v) => String(v || "").toLowerCase().includes(q)),
+  );
+});
+
 const headerSubtitle = computed(() => {
+  if (activeSection.value === "previews") {
+    return previews.value.length
+      ? `我的网页预览 · 共 ${previews.value.length} 个已发布快照 · ${formatBytes(previewsTotalBytes.value)}`
+      : "我的网页预览 · 集中管理热心市民发布的静态网页快照";
+  }
   const scope = isolated.value ? "私有隔离工作区" : `工作区 · ${rootLabel.value}`;
   if (searchActive.value) return `${scope} · 搜索「${searchQuery.value}」找到 ${searchResults.value.length} 项`;
   const parts = [];
@@ -264,8 +284,41 @@ function clearSearch() {
 }
 
 function navigateTo(path) {
+  activeSection.value = "files";
   activeCategory.value = "all";
   void loadDir(path);
+}
+
+function selectCategory(categoryId) {
+  activeSection.value = "files";
+  activeCategory.value = categoryId;
+}
+
+async function loadPreviews() {
+  previewsLoading.value = true;
+  previewsError.value = "";
+  try {
+    const res = await props.api("/me/workspace/previews");
+    if (disposed) return;
+    previews.value = res.previews || [];
+    previewsTotalBytes.value = Number(res.totalBytes) || 0;
+  } catch (e) {
+    if (!disposed) previewsError.value = e.message || "加载网页预览失败";
+  } finally {
+    if (!disposed) previewsLoading.value = false;
+  }
+}
+
+function openPreviewsSection() {
+  activeSection.value = "previews";
+  selected.value = [];
+  void loadPreviews();
+}
+
+function openDeletePreviewModal(item) {
+  if (!canWrite.value || !item) return;
+  modal.value = { type: "delete-preview", item };
+  modalError.value = "";
 }
 
 function goUp() {
@@ -571,6 +624,10 @@ async function onDrop(event) {
 }
 
 async function refreshCurrent() {
+  if (activeSection.value === "previews") {
+    await loadPreviews();
+    return;
+  }
   if (searchActive.value) await runSearch(searchQuery.value);
   else await loadDir(currentPath.value);
 }
@@ -697,6 +754,12 @@ async function submitModal() {
         editorDirty.value = false;
       }
       await refreshCurrent();
+    } else if (type === "delete-preview") {
+      const item = modal.value.item;
+      await props.api(`/me/workspace/previews/${encodeURIComponent(item.id)}`, "DELETE");
+      modal.value = null;
+      emit("notice", `已删除网页预览「${item.title || item.id}」`);
+      await loadPreviews();
     }
   } catch (e) {
     modalError.value = e.message || "操作失败";
@@ -725,15 +788,20 @@ function onGlobalKeydown(event) {
 }
 
 watch(() => props.userId, () => {
+  activeSection.value = "files";
   previewItem.value = null;
   modal.value = null;
   uploadTasks.value = [];
+  previews.value = [];
+  previewFilter.value = "";
   void loadDir("");
+  void loadPreviews();
 });
 
 onMounted(() => {
   window.addEventListener("keydown", onGlobalKeydown);
   void loadDir("");
+  void loadPreviews();
 });
 
 onBeforeUnmount(() => {
@@ -747,19 +815,21 @@ onBeforeUnmount(() => {
   <PageHeader title="文件管理" :subtitle="headerSubtitle">
     <input ref="fileInput" type="file" multiple hidden @change="onFilePicked" />
     <input ref="folderInput" type="file" multiple webkitdirectory directory hidden @change="onFolderPicked" />
-    <button v-if="canWrite" type="button" class="primary sm" :disabled="uploading" @click="fileInput?.click()">
-      <Icon name="upload" :size="15" /><span>上传文件</span>
-    </button>
-    <button v-if="canWrite" type="button" class="sm hide-mobile" :disabled="uploading" title="上传整个文件夹（保留目录结构）" @click="folderInput?.click()">
-      <Icon name="folder" :size="15" /><span>上传文件夹</span>
-    </button>
-    <button v-if="canWrite" type="button" class="sm" title="新建文件夹" @click="openMkdirModal">
-      <Icon name="folder-plus" :size="15" /><span class="hide-mobile">新建文件夹</span>
-    </button>
-    <button v-if="canWrite" type="button" class="sm hide-mobile" title="新建空白文本或代码文件" @click="openNewFileModal">
-      <Icon name="plus" :size="15" /><span>新建文件</span>
-    </button>
-    <button type="button" class="icon sm" title="刷新目录" aria-label="刷新目录" :disabled="loading" @click="refreshCurrent">
+    <template v-if="activeSection === 'files'">
+      <button v-if="canWrite" type="button" class="primary sm" :disabled="uploading" @click="fileInput?.click()">
+        <Icon name="upload" :size="15" /><span>上传文件</span>
+      </button>
+      <button v-if="canWrite" type="button" class="sm hide-mobile" :disabled="uploading" title="上传整个文件夹（保留目录结构）" @click="folderInput?.click()">
+        <Icon name="folder" :size="15" /><span>上传文件夹</span>
+      </button>
+      <button v-if="canWrite" type="button" class="sm" title="新建文件夹" @click="openMkdirModal">
+        <Icon name="folder-plus" :size="15" /><span class="hide-mobile">新建文件夹</span>
+      </button>
+      <button v-if="canWrite" type="button" class="sm hide-mobile" title="新建空白文本或代码文件" @click="openNewFileModal">
+        <Icon name="plus" :size="15" /><span>新建文件</span>
+      </button>
+    </template>
+    <button type="button" class="icon sm" :title="activeSection === 'previews' ? '刷新预览列表' : '刷新目录'" aria-label="刷新" :disabled="loading || previewsLoading" @click="refreshCurrent">
       <Icon name="refresh" :size="15" />
     </button>
   </PageHeader>
@@ -772,11 +842,21 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="rail-item"
-          :class="{ selected: currentPath === '' && !searchActive && activeCategory === 'all' }"
+          :class="{ selected: activeSection === 'files' && currentPath === '' && !searchActive && activeCategory === 'all' }"
           @click="navigateTo('')"
         >
           <Icon name="home" :size="16" />
           <span class="truncate">全部文件</span>
+        </button>
+        <button
+          type="button"
+          class="rail-item"
+          :class="{ selected: activeSection === 'previews' }"
+          @click="openPreviewsSection"
+        >
+          <Icon name="globe" :size="16" />
+          <span class="truncate">网页预览</span>
+          <span v-if="previews.length" class="rail-count">{{ previews.length }}</span>
         </button>
       </div>
 
@@ -787,8 +867,8 @@ onBeforeUnmount(() => {
           :key="cat.id"
           type="button"
           class="rail-item"
-          :class="{ selected: activeCategory === cat.id && (cat.id !== 'all' || currentPath !== '' || searchActive) }"
-          @click="activeCategory = cat.id"
+          :class="{ selected: activeSection === 'files' && activeCategory === cat.id && (cat.id !== 'all' || currentPath !== '' || searchActive) }"
+          @click="selectCategory(cat.id)"
         >
           <Icon :name="cat.icon" :size="15" />
           <span class="truncate">{{ cat.label }}</span>
@@ -803,7 +883,7 @@ onBeforeUnmount(() => {
           :key="sc.id"
           type="button"
           class="rail-item"
-          :class="{ selected: currentPath === sc.path || currentPath.startsWith(sc.path + '/') }"
+          :class="{ selected: activeSection === 'files' && (currentPath === sc.path || currentPath.startsWith(sc.path + '/')) }"
           :title="'/' + sc.path"
           @click="navigateTo(sc.path)"
         >
@@ -825,8 +905,127 @@ onBeforeUnmount(() => {
       </div>
     </aside>
 
+    <!-- 右侧主区：我的网页预览 -->
+    <section v-if="activeSection === 'previews'" class="drive-main">
+      <div class="drive-toolbar">
+        <div class="crumb-bar">
+          <span class="preview-section-title">
+            <Icon name="globe" :size="15" />
+            <strong>我的网页预览</strong>
+          </span>
+          <span class="pill hide-mobile">安全静态快照 · 独立存档</span>
+        </div>
+        <div class="toolbar-right">
+          <div class="search-box">
+            <Icon name="search" :size="14" />
+            <input
+              v-model="previewFilter"
+              type="search"
+              placeholder="筛选预览标题或热心市民…"
+              aria-label="筛选网页预览"
+            />
+            <button v-if="previewFilter" type="button" class="icon sm search-clear" aria-label="清除筛选" @click="previewFilter = ''">
+              <Icon name="close" :size="13" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="drive-body">
+        <div v-if="previewsError" class="callout warn drive-alert" role="alert">
+          <Icon name="alert" :size="16" />
+          <div class="drive-alert-text">
+            <strong>无法加载网页预览</strong>
+            <p>{{ previewsError }}</p>
+          </div>
+          <button type="button" class="sm" @click="loadPreviews">重试</button>
+        </div>
+
+        <div v-else-if="previewsLoading && !previews.length" class="drive-loading">
+          <span class="spinner"></span>
+          <span>正在加载网页预览列表…</span>
+        </div>
+
+        <div v-else-if="!filteredPreviews.length" class="drive-empty">
+          <div class="empty-illustration">
+            <Icon name="globe" :size="34" />
+          </div>
+          <strong>{{ previewFilter ? "没有匹配的网页预览" : "还没有发布过网页预览" }}</strong>
+          <p class="hint">
+            {{ previewFilter ? "换个关键词试试，或清空筛选查看全部。" : "热心市民在任务中生成的交互式静态网页快照会自动归档到这里，不会受任务链 14 天清理影响。" }}
+          </p>
+          <div v-if="previewFilter" class="actions">
+            <button type="button" class="sm" @click="previewFilter = ''">清空筛选</button>
+          </div>
+        </div>
+
+        <div v-else class="preview-grid" aria-label="已发布的网页预览">
+          <article v-for="item in filteredPreviews" :key="item.id" class="preview-card">
+            <div class="preview-card-head">
+              <span class="file-tile tone-doc">
+                <Icon name="globe" :size="18" />
+              </span>
+              <div class="preview-card-title-wrap">
+                <h3 class="preview-card-title" :title="item.title">{{ item.title || item.id }}</h3>
+                <div class="preview-card-meta">
+                  <span v-if="item.employeeName">{{ item.employeeName }}</span>
+                  <span v-if="item.employeeName">·</span>
+                  <span>{{ formatFileTime(item.createdAt) }}</span>
+                  <span v-if="item.groupId" class="badge info">群聊</span>
+                  <span v-if="!item.exists" class="badge danger">文件已缺失</span>
+                </div>
+              </div>
+            </div>
+
+            <p v-if="item.taskTitle" class="preview-task-note truncate" :title="item.taskTitle">
+              来源任务：{{ item.taskTitle }}
+            </p>
+
+            <div class="preview-stats-row">
+              <span class="pill mono">{{ item.entry || "index.html" }}</span>
+              <span class="pill">{{ item.fileCount }} 个文件</span>
+              <span class="pill">{{ formatBytes(item.totalBytes) }}</span>
+            </div>
+
+            <div class="preview-card-actions">
+              <a
+                v-if="item.exists"
+                class="button-link sm preview-open-btn"
+                :href="item.url"
+                target="_blank"
+                rel="noopener"
+              >
+                <Icon name="external" :size="14" /><span>打开预览</span>
+              </a>
+              <span v-else class="hint">快照文件已不存在</span>
+              <a
+                v-if="item.exists"
+                class="button-link sm"
+                :href="'/api/me/workspace/previews/' + encodeURIComponent(item.id) + '/zip'"
+                :download="(item.title || item.id) + '.zip'"
+                title="打包下载全部静态文件 (ZIP)"
+              >
+                <Icon name="download" :size="14" /><span>下载源码</span>
+              </a>
+              <button
+                v-if="canWrite"
+                type="button"
+                class="icon sm danger-text preview-del-btn"
+                title="删除该网页预览"
+                aria-label="删除网页预览"
+                @click="openDeletePreviewModal(item)"
+              >
+                <Icon name="trash" :size="14" />
+              </button>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
     <!-- 右侧网盘主区域 -->
     <section
+      v-else
       class="drive-main"
       :class="{ dragging }"
       @dragenter="onDragEnter"
@@ -1281,6 +1480,7 @@ onBeforeUnmount(() => {
           <template v-else-if="modal.type === 'rename'">重命名</template>
           <template v-else-if="modal.type === 'move'">{{ modal.copy ? "复制到…" : "移动到…" }}</template>
           <template v-else-if="modal.type === 'delete'">确认删除</template>
+          <template v-else-if="modal.type === 'delete-preview'">删除网页预览</template>
         </h3>
         <button type="button" class="icon sm" aria-label="关闭" @click="closeModal"><Icon name="close" :size="15" /></button>
       </header>
@@ -1358,13 +1558,23 @@ onBeforeUnmount(() => {
             <li v-if="modal.items.length > 6" class="hint">…以及其他 {{ modal.items.length - 6 }} 项</li>
           </ul>
         </template>
+
+        <template v-else-if="modal.type === 'delete-preview'">
+          <p>
+            确定要永久删除网页预览 <strong>「{{ modal.item.title || modal.item.id }}」</strong> 吗？
+          </p>
+          <p class="callout">
+            <Icon name="alert" :size="14" />
+            <span>删除后将同时清理存档文件与数据库索引，历史对话中指向该预览的卡片将无法再打开。</span>
+          </p>
+        </template>
       </div>
 
       <footer class="modal-foot">
         <button type="button" class="ghost" :disabled="modalBusy" @click="closeModal">取消</button>
         <button
           type="submit"
-          :class="modal.type === 'delete' ? 'danger' : 'primary'"
+          :class="modal.type === 'delete' || modal.type === 'delete-preview' ? 'danger' : 'primary'"
           :disabled="modalBusy"
         >
           <span v-if="modalBusy" class="spinner"></span>
@@ -1372,7 +1582,7 @@ onBeforeUnmount(() => {
           <template v-else-if="modal.type === 'newfile'">创建文件</template>
           <template v-else-if="modal.type === 'rename'">保存名称</template>
           <template v-else-if="modal.type === 'move'">{{ modal.copy ? "复制到此处" : "移动到此处" }}</template>
-          <template v-else-if="modal.type === 'delete'">确认删除</template>
+          <template v-else-if="modal.type === 'delete' || modal.type === 'delete-preview'">确认删除</template>
         </button>
       </footer>
     </form>
@@ -2115,6 +2325,96 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
 }
 .delete-list li { display: flex; align-items: center; gap: 8px; min-width: 0; }
+
+/* 我的网页预览 */
+.preview-section-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  color: var(--text);
+}
+.preview-section-title .icon-svg { color: var(--accent); }
+.preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr));
+  gap: 14px;
+}
+.preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: var(--surface);
+  transition: border-color .14s, box-shadow .14s, transform .14s;
+}
+.preview-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--sh-sm);
+  transform: translateY(-1px);
+}
+.preview-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+}
+.preview-card-title-wrap {
+  display: grid;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+.preview-card-title {
+  font-size: 14px;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.preview-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.preview-task-note {
+  padding: 6px 9px;
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.preview-stats-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.preview-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+.preview-open-btn {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+.preview-open-btn:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: #fff;
+}
+.preview-del-btn { margin-left: auto; }
 
 /* 响应式 */
 @media (max-width: 960px) {

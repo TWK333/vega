@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { unzipSync } from "fflate";
 import { Auth, type User } from "../server/core/auth";
+import { deleteUserPreview, listUserPreviews, materializePreview, zipUserPreview } from "../server/core/previews";
 import { Store } from "../server/core/store";
 import { sleep } from "../server/core/util";
 import {
@@ -404,6 +405,67 @@ test("workspace-files: startup one-time auto-migration runs strictly once before
   assert(migIdx > 0 && empStartIdx > migIdx && thoughtsStartIdx > empStartIdx, "migration must complete strictly before schedulers start");
 });
 
+test("workspace previews: per-user listing, ZIP export, deletion, and strict owner isolation", async (t) => {
+  const dir = await fs.mkdtemp(join(tmpdir(), "vega-ws-previews-"));
+  const store = await Store.open(join(dir, "previews.db"));
+  t.after(async () => {
+    await store.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  const pvAlice = await materializePreview(store, {
+    employeeId: "e_a",
+    taskId: "t_a",
+    ownerId: "u_alice",
+    collected: {
+      title: "季度营收看板",
+      entry: "index.html",
+      totalBytes: 24,
+      files: [
+        { relPath: "index.html", data: Buffer.from("<h1>Dashboard</h1>") },
+        { relPath: "app.js", data: Buffer.from("console.log(1)") },
+      ],
+    },
+  });
+  const pvBob = await materializePreview(store, {
+    employeeId: "e_b",
+    taskId: "t_b",
+    ownerId: "u_bob",
+    collected: {
+      title: "Bob Private",
+      entry: "index.html",
+      totalBytes: 10,
+      files: [{ relPath: "index.html", data: Buffer.from("<h1>B</h1>") }],
+    },
+  });
+
+  const aliceList = await listUserPreviews(store, "u_alice", {
+    employeeNames: new Map([["e_a", "研发助手"]]),
+    taskTitles: new Map([["t_a", "制作季度营收页面"]]),
+  });
+  assert.equal(aliceList.totalCount, 1);
+  assert.equal(aliceList.previews[0]!.id, pvAlice.id);
+  assert.equal(aliceList.previews[0]!.employeeName, "研发助手");
+  assert.equal(aliceList.previews[0]!.taskTitle, "制作季度营收页面");
+  assert.equal(aliceList.previews[0]!.exists, true);
+
+  // Alice can zip her own preview, cannot zip or delete Bob's
+  const zip = await zipUserPreview(store, "u_alice", pvAlice.id);
+  const unpacked = unzipSync(new Uint8Array(zip.data));
+  assert.equal(Buffer.from(unpacked["index.html"]!).toString("utf8"), "<h1>Dashboard</h1>");
+  assert.equal(Buffer.from(unpacked["app.js"]!).toString("utf8"), "console.log(1)");
+
+  await assert.rejects(() => zipUserPreview(store, "u_alice", pvBob.id), { statusCode: 404 });
+  await assert.rejects(() => deleteUserPreview(store, "u_alice", pvBob.id), { statusCode: 404 });
+
+  // Alice deletes her own preview: removes both DB record and disk directory
+  const pvDir = store.files.preview("e_a", "t_a", pvAlice.id);
+  await deleteUserPreview(store, "u_alice", pvAlice.id);
+  await assert.rejects(() => fs.stat(pvDir), { code: "ENOENT" });
+  assert.equal((await listUserPreviews(store, "u_alice")).totalCount, 0);
+  assert.equal((await listUserPreviews(store, "u_bob")).totalCount, 1);
+});
+
 test(
   "deployed workspace files HTTP API: SPA fallback, RBAC, CSRF, upload/edit/download/zip/delete",
   { timeout: 60000, skip: process.env.VEGA_TEST_DEPLOYED !== "1" },
@@ -416,8 +478,19 @@ test(
     try {
       const store = await Store.open(db), auth = new Auth(store, token);
       await auth.setup({ setupToken: token, username: "admin", password });
-      await auth.add({ username: "operator", password, role: "operator" });
+      const opUser = await auth.add({ username: "operator", password, role: "operator" });
       await auth.add({ username: "viewer", password, role: "viewer" });
+      const seededPreview = await materializePreview(store, {
+        employeeId: "e_http",
+        taskId: "t_http",
+        ownerId: opUser.id,
+        collected: {
+          title: "HTTP 预览测试",
+          entry: "index.html",
+          totalBytes: 15,
+          files: [{ relPath: "index.html", data: Buffer.from("<h1>Preview</h1>") }],
+        },
+      });
       await store.close();
 
       const reserve = createServer();
@@ -545,6 +618,34 @@ test(
         body: JSON.stringify({ paths: ["项目文档"] }),
       });
       assert.equal(delRes.status, 200);
+
+      // Preview management via /api/me/workspace/previews: owner lists/zips/deletes; viewer cannot see or delete
+      const pvListOp = await fetch(base + "/api/me/workspace/previews", { headers: { Cookie: op.cookie } });
+      assert.equal(pvListOp.status, 200);
+      assert.equal((await pvListOp.json() as any).previews.length, 1);
+
+      const pvZipOp = await fetch(base + `/api/me/workspace/previews/${seededPreview.id}/zip`, { headers: { Cookie: op.cookie } });
+      assert.equal(pvZipOp.status, 200);
+      const pvUnpacked = unzipSync(new Uint8Array(await pvZipOp.arrayBuffer()));
+      assert.equal(Buffer.from(pvUnpacked["index.html"]!).toString("utf8"), "<h1>Preview</h1>");
+
+      const pvListVw = await fetch(base + "/api/me/workspace/previews", { headers: { Cookie: vw.cookie } });
+      assert.equal(pvListVw.status, 200);
+      assert.equal((await pvListVw.json() as any).previews.length, 0);
+
+      const pvDelVw = await fetch(base + `/api/me/workspace/previews/${seededPreview.id}`, {
+        method: "DELETE",
+        headers: { Cookie: vw.cookie, "X-CSRF-Token": vw.csrf },
+      });
+      assert.equal(pvDelVw.status, 403);
+
+      const pvDelOp = await fetch(base + `/api/me/workspace/previews/${seededPreview.id}`, {
+        method: "DELETE",
+        headers: { Cookie: op.cookie, "X-CSRF-Token": op.csrf },
+      });
+      assert.equal(pvDelOp.status, 200);
+      const pvListAfter = await fetch(base + "/api/me/workspace/previews", { headers: { Cookie: op.cookie } });
+      assert.equal((await pvListAfter.json() as any).previews.length, 0);
     } finally {
       if (child && child.exitCode === null) {
         child.kill();
