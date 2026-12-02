@@ -947,64 +947,6 @@ async function listHomeDownloads(ctx: WorkspaceContext): Promise<LegacyCloudEntr
   return items;
 }
 
-export async function inspectWorkspaceMigration(
-  ctx: WorkspaceContext,
-  user: User,
-  opts?: { legacyScanner?: () => Promise<LegacyCloudScan> },
-) {
-  const missingBots: { id: string; name: string; path: string }[] = [];
-  for (const emp of ctx.employees) {
-    if (!emp.cwd || !isBotWorkspace(emp.cwd, emp.id)) continue;
-    const rel = botWorkspaceRel(emp.id);
-    const botAbs = resolve(ctx.root, ...rel.split("/"));
-    if (within(ctx.root, botAbs) && !(await existsAt(ctx, botAbs))) {
-      missingBots.push({ id: emp.id, name: emp.name, path: rel });
-    }
-  }
-
-  const homeDownloads = await listHomeDownloads(ctx);
-
-  const looseRootItems: LegacyCloudEntry[] = [];
-  try {
-    for (const name of await ctx.fs.readdir(ctx.root)) {
-      if (name.startsWith(".") || CANONICAL_TOP_DIRS.has(name)) continue;
-      try {
-        const st = await ctx.fs.lstat(join(ctx.root, name));
-        if (st.isSymbolicLink()) continue;
-        looseRootItems.push({
-          name,
-          kind: st.isDirectory() ? "dir" : "file",
-          size: st.isFile() ? Number(st.size) || 0 : 0,
-          mtimeMs: Number(st.mtimeMs) || 0,
-        });
-      } catch {}
-    }
-  } catch {}
-
-  const legacyCloud: LegacyCloudScan =
-    user.role === "admin" && ctx.isolated
-      ? await (opts?.legacyScanner ? opts.legacyScanner() : cloudLegacyScan())
-      : { workspace: [], downloads: [], supported: false };
-
-  const legacyTotal =
-    missingBots.length +
-    homeDownloads.length +
-    legacyCloud.workspace.length +
-    legacyCloud.downloads.length;
-
-  return {
-    isolated: ctx.isolated,
-    readonly: ctx.readonly,
-    canMigrateLegacyCloud: user.role === "admin" && ctx.isolated && legacyCloud.supported,
-    needsAttention: legacyTotal > 0,
-    legacyTotal,
-    missingBots,
-    homeDownloads,
-    looseRootItems,
-    legacyCloud,
-  };
-}
-
 export async function runWorkspaceMigration(
   ctx: WorkspaceContext,
   user: User,

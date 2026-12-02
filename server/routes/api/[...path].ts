@@ -18,14 +18,12 @@ import {
   createWorkspaceFolder,
   createWorkspaceZip,
   deleteWorkspaceEntries,
-  inspectWorkspaceMigration,
   listWorkspaceDir,
   moveOrCopyWorkspaceEntries,
   readWorkspaceDownload,
   readWorkspaceText,
   renameWorkspaceEntry,
   resolveWorkspace,
-  runWorkspaceMigration,
   saveWorkspaceText,
   searchWorkspace,
   uploadWorkspaceFiles,
@@ -693,26 +691,6 @@ export default defineEventHandler(async (event) => {
       const asciiFallback = (name: string) => name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "file";
       if ((sub === "list" || path.length === 2) && method === "GET") {
         return await listWorkspaceDir(ctx, query.get("path") || "", { showHidden: query.get("showHidden") === "1" });
-      }
-      if (sub === "migration" && method === "GET") {
-        const info = await inspectWorkspaceMigration(ctx, user);
-        const users = user.role === "admin"
-          ? (await auth.users()).filter((u) => !u.disabled).map((u) => ({ id: u.id, username: u.username, role: u.role }))
-          : [];
-        return { ...info, users, selfId: user.id };
-      }
-      if (sub === "migrate" && method === "POST") {
-        let targetUserId = user.id;
-        if (a.migrateLegacyCloud && user.role === "admin" && typeof a.targetUserId === "string" && a.targetUserId.trim()) {
-          const target = await auth.user(a.targetUserId.trim());
-          check(target && !target.disabled, 400, "目标用户不存在或已禁用");
-          targetUserId = target.id;
-        }
-        return await runWorkspaceMigration(ctx, user, {
-          migrateLegacyCloud: a.migrateLegacyCloud === true,
-          targetUserId,
-          organizeRoot: a.organizeRoot === true,
-        });
       }
       if (sub === "search" && method === "GET") {
         return await searchWorkspace(ctx, query.get("q") || "", query.get("path") || "", { showHidden: query.get("showHidden") === "1" });

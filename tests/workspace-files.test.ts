@@ -16,7 +16,6 @@ import {
   createWorkspaceFolder,
   createWorkspaceZip,
   deleteWorkspaceEntries,
-  inspectWorkspaceMigration,
   listWorkspaceDir,
   moveOrCopyWorkspaceEntries,
   normalizeRelPath,
@@ -268,21 +267,7 @@ test("workspace-files: missing bot dirs self-heal on list, chains get readable l
     ],
   });
 
-  // 1. Inspect before listing detects missing bot dir, ~/Downloads, loose root file, and pre-isolation legacy cloud data
-  const mockLegacyScan = async () => ({
-    supported: true,
-    workspace: [{ name: "old-repo", kind: "dir" as const, size: 0, mtimeMs: 1 }],
-    downloads: [{ name: "report.xlsx", kind: "file" as const, size: 42, mtimeMs: 2 }],
-  });
-  const before = await inspectWorkspaceMigration(ctx, adminUser, { legacyScanner: mockLegacyScan });
-  assert.equal(before.needsAttention, true);
-  assert.equal(before.missingBots.length, 1);
-  assert.equal(before.homeDownloads.length, 1);
-  assert.equal(before.looseRootItems.length, 1);
-  assert.equal(before.legacyCloud.workspace.length, 1);
-  assert.equal(before.legacyCloud.downloads.length, 1);
-
-  // 2. Listing root auto-heals missing bots/e_chen so clicking the shortcut never 404s
+  // 1. Listing root auto-heals missing bots/e_chen so clicking the shortcut never 404s
   const listed = await listWorkspaceDir(ctx, "");
   assert(listed.items.some((i) => i.name === "bots" && i.employeeName === "热心市民工作区"));
   assert.equal(listed.shortcuts.length, 1);
