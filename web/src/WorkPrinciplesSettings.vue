@@ -39,5 +39,5 @@ onMounted(() => void sync());
 </template>
 <style scoped>
 .principles { display: grid; gap: 8px; font-size: 13px; font-weight: 500; }
-.principles textarea { width: 100%; min-height: 180px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; font-weight: 400; line-height: 1.5; resize: vertical; }
+.principles textarea { width: 100%; min-height: 180px; padding: 10px 12px; border: 1px solid var(--input-border, var(--border)); border-radius: 8px; background-color: var(--input-bg, var(--surface)); color: var(--text); font: inherit; font-weight: 400; line-height: 1.5; resize: vertical; }
 </style>

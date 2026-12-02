@@ -47,7 +47,7 @@ function brief(text, max = 72) {
   </aside>
 </template>
 <style scoped>
-.work-panel { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(320px, 26vw, 480px); border-left: 1px solid var(--border); background: var(--bg); }
+.work-panel { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(320px, 26vw, 480px); border-left: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
 .work-panel.overlay { position: absolute; top: 0; right: 0; bottom: 0; z-index: 20; width: min(340px, 92%); box-shadow: var(--sh-lg); animation: rise-in .15s ease; }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
@@ -65,7 +65,7 @@ function brief(text, max = 72) {
 .answer textarea { width: 100%; font-size: 12px; }
 .answer button { justify-self: end; }
 .task-row { display: grid; grid-template-columns: minmax(0, 1fr); justify-content: stretch; gap: 4px; width: 100%; height: auto; margin-bottom: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; }
-.task-row:hover:not(:disabled) { border-color: var(--border-strong); background: var(--surface); box-shadow: var(--sh-sm); }
+.task-row:hover:not(:disabled) { border-color: var(--border-strong); background: var(--card-surface-hover, var(--surface)); box-shadow: var(--sh-sm); }
 .task-row-head { display: flex; align-items: center; justify-content: space-between; }
 .task-row time { color: var(--muted); font-size: 11px; }
 .task-row strong { display: -webkit-box; overflow: hidden; color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.45; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }

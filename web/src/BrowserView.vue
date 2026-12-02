@@ -979,8 +979,8 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.browser-view { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--bg); }
-.browser-toolbar { display: flex; align-items: center; gap: 8px; flex: none; min-height: 44px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.browser-view { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--page-bg, var(--bg)); }
+.browser-toolbar { display: flex; align-items: center; gap: 8px; flex: none; min-height: 44px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--titlebar-bg, var(--surface)); }
 .browser-heading { flex: none; margin-right: 8px; font-size: 15px; }
 .browser-tabstrip { display: flex; flex: 1; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .browser-tabstrip::-webkit-scrollbar { display: none; }
@@ -997,7 +997,7 @@ onBeforeUnmount(() => {
 .conn.ok { color: var(--ok); }
 .browser-view > .banner { flex: none; }
 .browser-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.browser-address { display: flex; align-items: center; gap: 12px; flex: none; min-height: 48px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.browser-address { display: flex; align-items: center; gap: 12px; flex: none; min-height: 48px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--titlebar-bg, var(--surface)); }
 .address-text { display: grid; flex: 1; min-width: 0; }
 .address-text strong { font-size: 13px; font-weight: 600; }
 .browser-url summary { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; color: var(--muted); font-size: 11px; cursor: pointer; list-style: none; }
@@ -1009,18 +1009,18 @@ onBeforeUnmount(() => {
 .icon-link:hover { background: var(--surface-3); }
 .browser-stage { position: relative; display: flex; flex: 1; min-height: 0; }
 .browser-capture { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; margin: 0; }
-.browser-image { position: relative; flex: 1; min-height: 0; overflow: hidden; background: #e9ebf0; touch-action: none; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; cursor: grab; }
+.browser-image { position: relative; flex: 1; min-height: 0; overflow: hidden; background: var(--browser-canvas-bg, #e9ebf0); touch-action: none; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; cursor: grab; }
 .browser-image:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.browser-image img { position: absolute; inset: 12px; display: block; max-width: calc(100% - 24px); max-height: calc(100% - 24px); width: auto; height: auto; margin: auto; border-radius: 6px; background: #fff; box-shadow: 0 1px 2px rgb(16 24 40 / 8%), 0 8px 24px rgb(16 24 40 / 10%); -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; transform-origin: 0 0; pointer-events: none; -webkit-user-drag: none; }
+.browser-image img { position: absolute; inset: 12px; display: block; max-width: calc(100% - 24px); max-height: calc(100% - 24px); width: auto; height: auto; margin: auto; border-radius: 6px; background: var(--browser-frame-bg, #fff); box-shadow: var(--browser-frame-shadow, 0 1px 2px rgb(16 24 40 / 8%), 0 8px 24px rgb(16 24 40 / 10%)); -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; transform-origin: 0 0; pointer-events: none; -webkit-user-drag: none; }
 .browser-image:active { cursor: grabbing; }
 .browser-image.remote-active { cursor: crosshair; box-shadow: inset 0 0 0 2px var(--accent); }
-.browser-capture figcaption { display: flex; align-items: center; gap: 6px; flex: none; padding: 5px 12px; border-top: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; }
+.browser-capture figcaption { display: flex; align-items: center; gap: 6px; flex: none; padding: 5px 12px; border-top: 1px solid var(--border); background: var(--titlebar-bg, var(--surface)); color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; }
 .browser-placeholder { display: grid; align-content: center; justify-items: center; gap: 8px; flex: 1; padding: 32px 20px; color: var(--muted); text-align: center; font-size: 13px; }
 .browser-placeholder strong { color: var(--text); font-size: 15px; }
 .browser-placeholder p { max-width: 420px; line-height: 1.6; }
 .browser-placeholder .icon-svg { color: var(--faint); }
-.remote-idle { display: flex; align-items: center; gap: 6px; flex: none; padding: 8px 12px; border-top: 1px solid var(--border); background: var(--surface); }
-.remote-controls { display: grid; gap: 6px; flex: none; padding: 8px 12px max(8px, env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border); background: var(--surface); }
+.remote-idle { display: flex; align-items: center; gap: 6px; flex: none; padding: 8px 12px; border-top: 1px solid var(--border); background: var(--titlebar-bg, var(--surface)); }
+.remote-controls { display: grid; gap: 6px; flex: none; padding: 8px 12px max(8px, env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border); background: var(--titlebar-bg, var(--surface)); }
 .remote-row { display: flex; align-items: center; gap: 8px; }
 .remote-toolbar { display: flex; gap: 4px; flex: none; }
 .flip { transform: rotate(180deg); }

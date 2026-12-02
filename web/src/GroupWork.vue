@@ -115,7 +115,7 @@ onBeforeUnmount(() => { version++; });
   </aside>
 </template>
 <style scoped>
-.group-work { display: flex; flex-direction: column; flex: none; min-height: 0; width: min(clamp(340px, 30vw, 560px), 50%); border-left: 1px solid var(--border); background: var(--bg); }
+.group-work { display: flex; flex-direction: column; flex: none; min-height: 0; width: min(clamp(340px, 30vw, 560px), 50%); border-left: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
 .panel-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 16px; scrollbar-width: thin; }

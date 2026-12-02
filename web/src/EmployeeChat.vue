@@ -9,7 +9,7 @@ import { employeeChatMessages, continuesPrevious, chatCardVisibility } from "./c
 import { createChatHistory, loadStepOutput } from "./chat-history.js";
 import { createChatCache } from "./chat-cache.js";
 import { markSeen, seenSeq } from "./seen.js";
-import { avatarBubble } from "../../shared/employee-avatars";
+import { avatarBubble, resolvePixelAvatar } from "../../shared/employee-avatars";
 const props = defineProps({ api: Function, userId: String, employeeId: String, name: String, avatar: String, revision: Number, event: Object, composer: Object, readonly: Boolean, tasks: Array, remember: Function });
 const emit = defineEmits(["task"]);
 const messages = ref([]), running = ref(false), hasMore = ref(false), loadingOlder = ref(false), error = ref(""), transcript = ref(null), fileInput = ref(null), input = ref(null), moodWeather = ref("");
@@ -53,7 +53,17 @@ watch(lastSeq, (seq) => { if (settled && seq > baseSeq) markGone.value = true; }
 watch(visible, (rows) => markSeen(props.userId, props.employeeId, rows.at(-1)?.seq));
 const typingContinued = computed(() => continuesPrevious(displayed.value.at(-1)?.message, { role: "assistant" }));
 // 我发出的消息跟随对方的头像色，让每位热心市民的对话各有辨识度。
-const selfTint = computed(() => { const color = avatarBubble(props.avatar, props.employeeId); return { background: color.fill, color: color.ink }; });
+const selfTint = computed(() => {
+  const pixel = resolvePixelAvatar(props.avatar, props.employeeId);
+  const color = avatarBubble(props.avatar, props.employeeId);
+  return {
+    "--bubble-tint-bg": color.fill,
+    "--bubble-tint-ink": color.ink,
+    "--bubble-tint-hex": pixel.color === "black" ? "#ffffff" : pixel.hex,
+    "--bubble-tint-mix": pixel.color === "black" ? "10%" : "24%",
+    "--bubble-tint-ring": pixel.color === "black" ? "18%" : "42%",
+  };
+});
 const history = createChatHistory({ api: (path, ...args) => props.api(path + "&stepSummaries=1", ...args), path: () => `/employees/${props.employeeId}/chat`, messages, running, hasMore, moodWeather, cache: createChatCache(props.userId, props.employeeId) });
 // 天气小图标固定在热心市民最后一次发言所在气泡组的头像旁。
 const lastBotAvatarIndex = computed(() => {
@@ -297,12 +307,12 @@ onBeforeUnmount(() => { disposed = true; history.dispose(); });
   </section>
 </template>
 <style scoped>
-.employee-chat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--surface); }
+.employee-chat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--chat-surface, var(--surface)); }
 .employee-chat > .banner { flex: none; }
 .chat-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; scrollbar-width: thin; }
 .chat-column { max-width: 820px; margin: 0 auto; padding: 16px 24px 8px; }
 .chat-welcome { display: grid; gap: 8px; padding: 32px 0 24px; }
-.chat-welcome h3 { font-size: 20px; }
+.chat-welcome h3 { font-size: 20px; background: var(--hero-title-bg, none); -webkit-background-clip: text; background-clip: text; color: var(--hero-title-color, inherit); }
 .chat-welcome p { color: var(--text-2); }
 .welcome-prompts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .welcome-prompts .icon-svg { color: var(--accent); }
@@ -316,7 +326,7 @@ onBeforeUnmount(() => { disposed = true; history.dispose(); });
 .chat-typing .chat-content { display: grid; gap: 4px; min-width: 0; max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 680px); }
 .chat-typing .chat-heading { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 11px; }
 .chat-typing .chat-heading strong { color: var(--text-2); font-size: 12px; font-weight: 600; }
-.chat-typing .chat-bubble { justify-self: start; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--surface-2); line-height: 1.65; }
+.chat-typing .chat-bubble { justify-self: start; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--assistant-bubble-bg, var(--surface-2)); box-shadow: var(--assistant-bubble-shadow, none); line-height: 1.65; }
 .typing-dots { display: flex; align-items: center; gap: 4px; height: 23px; }
 .typing-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: typing 1.2s ease-in-out infinite; }
 .typing-dots i:nth-child(2) { animation-delay: .15s; }
@@ -324,10 +334,11 @@ onBeforeUnmount(() => { disposed = true; history.dispose(); });
 @media (prefers-reduced-motion: reduce) { .typing-dots i { animation: none; opacity: .7; } }
 @keyframes typing { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-2px); } }
 .readonly-note { display: flex; align-items: center; justify-content: center; gap: 6px; flex: none; padding: 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
-.chat-composer { flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 12px; padding: 6px; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--surface); box-shadow: var(--sh-sm); }
-.chat-composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+.chat-composer { position: relative; flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 12px; padding: 6px; border: 1px solid var(--border-light, var(--border-strong)); border-radius: var(--composer-radius, 14px); background: var(--composer-veil, var(--surface)); box-shadow: var(--composer-shadow, var(--sh-sm)); }
+.chat-composer::before { content: ""; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; background: var(--composer-hairline, none); }
+.chat-composer:focus-within { border-color: var(--composer-focus-border, var(--accent)); box-shadow: var(--composer-focus-shadow, 0 0 0 3px var(--accent-ring)); }
 .composer-row { display: flex; align-items: flex-end; gap: 4px; }
-.composer-row textarea { flex: 1; min-height: 36px; padding: 8px 4px; border: 0; box-shadow: none; resize: none; font-size: 14px; line-height: 1.45; }
+.composer-row textarea { flex: 1; min-height: 36px; padding: 8px 4px; border: 0; background: transparent; box-shadow: none; resize: none; font-size: 14px; line-height: 1.45; }
 .composer-row textarea:focus, .composer-row textarea:focus-visible { box-shadow: none; outline: none; }
 .attach { width: 36px; min-height: 36px; color: var(--muted); }
 .send { width: 36px; min-height: 36px; padding: 0; border-radius: 10px; }

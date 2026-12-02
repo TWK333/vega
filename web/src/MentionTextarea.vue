@@ -71,7 +71,7 @@ defineExpose({ focus: () => box.value?.focus(), mention: mentionMember });
 </template>
 <style scoped>
 .mention-wrap { position: relative; display: grid; }
-.mention-menu { position: absolute; z-index: 30; min-width: 200px; max-width: 320px; margin: 0; padding: 4px; list-style: none; background: var(--surface, #fff); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 20px rgba(0, 0, 0, .12); }
+.mention-menu { position: absolute; z-index: 30; min-width: 200px; max-width: 320px; margin: 0; padding: 4px; list-style: none; background: var(--bg-float, var(--surface, #fff)); border: 1px solid var(--border-light, var(--border)); border-radius: var(--menu-radius, 8px); box-shadow: var(--card-shadow, 0 6px 20px rgba(0, 0, 0, .12)); }
 .mention-menu li { display: grid; gap: 1px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
 .mention-menu li.active { background: var(--accent-softer); }
 .mention-menu strong { font-weight: 500; font-size: 13px; }

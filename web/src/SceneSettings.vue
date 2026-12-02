@@ -144,7 +144,7 @@ async function save() {
 .scene-rank { display: grid; place-items: center; flex: none; width: 20px; height: 20px; border-radius: 50%; background: var(--surface-3); color: var(--muted); font-size: 11px; font-weight: 600; }
 .model-picker { display: flex; flex: 1 1 250px; gap: 6px; min-width: 0; }
 .model-picker input { flex: 1 1 120px; width: 0; min-width: 0; }
-.model-picker select { flex: 2 1 200px; min-width: 0; background-color: var(--surface); }
+.model-picker select { flex: 2 1 200px; min-width: 0; background-color: var(--input-bg, var(--surface)); }
 .row-actions { display: flex; flex: none; }
 .row-actions .icon { color: var(--muted); }
 .flip { transform: rotate(180deg); }

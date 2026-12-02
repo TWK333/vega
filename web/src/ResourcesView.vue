@@ -51,8 +51,8 @@ const clients = [
 .resource-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 16px; margin: 20px 0; }
 .resource-grid .card { margin: 0; }
 .resource-grid h3 { margin: 0; }
-.client-download { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 8px 16px; border-radius: 8px; background: var(--accent); color: white; text-decoration: none; }
-.client-download:hover { opacity: .88; }
+.client-download { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 8px 16px; border-radius: 8px; background: var(--primary-bg, var(--accent)); color: white; box-shadow: var(--primary-shadow, none); text-decoration: none; transition: background .12s, box-shadow .12s, opacity .12s; }
+.client-download:hover { background: var(--primary-hover-bg, var(--accent)); box-shadow: var(--primary-hover-shadow, none); opacity: .94; }
 li { margin: 12px 0; line-height: 1.8; }
 code { overflow-wrap: anywhere; }
 </style>

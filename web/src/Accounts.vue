@@ -158,7 +158,7 @@ onMounted(() => void run(refresh));
 .card-head.row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .card-head h3 { display: flex; align-items: center; gap: 6px; font-size: 15px; }
 .me-head { display: flex; align-items: center; gap: 12px; padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--border); }
-.me-avatar { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: var(--text); color: #fff; font-size: 18px; font-weight: 600; }
+.me-avatar { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: var(--accent-2, var(--text)); color: #fff; font-size: 18px; font-weight: 600; }
 .me-head h3 { font-size: 16px; }
 .me-avatar { overflow: hidden; flex: none; }
 .me-head .avatar-actions { display: flex; gap: 6px; margin-left: auto; }

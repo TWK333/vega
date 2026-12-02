@@ -131,7 +131,7 @@ async function upload(event) {
 .clip-pill:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-text); }
 .clip-pill.selected { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); font-weight: 500; }
 .color-row { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 6px 4px; margin: 14px 0 12px; }
-.swatch { justify-self: center; width: 28px; height: 28px; min-height: 0; padding: 0; border: 0; border-radius: 50%; background: var(--swatch); box-shadow: inset 0 0 0 1px rgb(0 0 0 / .08); }
+.swatch { justify-self: center; width: 28px; height: 28px; min-height: 0; padding: 0; border: 0; border-radius: 50%; background: var(--swatch); box-shadow: inset 0 0 0 1px var(--swatch-ring, rgb(0 0 0 / .08)); }
 .swatch.selected { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--swatch); }
 .gender-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
 .gender-tab { display: inline-flex; align-items: center; gap: 5px; height: 28px; min-height: 0; padding: 0 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-2); font-size: 12px; font-weight: 500; }

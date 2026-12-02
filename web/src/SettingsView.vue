@@ -53,11 +53,12 @@ watch(section, (id) => { if (id !== (props.tab || first.value)) emit("tab", id =
   </div>
 </template>
 <style scoped>
-.settings-layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); flex: 1; min-height: 0; background: var(--bg); }
+.settings-layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); flex: 1; min-height: 0; background: var(--page-bg, var(--bg)); }
 .settings-nav { display: grid; align-content: start; gap: 2px; padding: 16px 8px; border-right: 1px solid var(--border); }
-.settings-nav button { justify-content: flex-start; gap: 10px; width: 100%; min-height: 36px; padding: 0 10px; border: 0; background: transparent; color: var(--text-2); font-weight: 500; }
+.settings-nav button { position: relative; justify-content: flex-start; gap: 10px; width: 100%; min-height: 36px; padding: 0 10px; border: 0; background: transparent; color: var(--text-2); font-weight: 500; }
 .settings-nav button:hover:not(:disabled) { background: var(--surface-3); }
-.settings-nav button.selected { background: var(--surface); color: var(--text); box-shadow: var(--sh-sm); }
+.settings-nav button.selected { background: var(--nav-active-bg, var(--surface)); color: var(--text); box-shadow: var(--nav-active-shadow, var(--sh-sm)); }
+.settings-nav button.selected::before { content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 3px; border-radius: 999px; background: var(--accent); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 50%, transparent); opacity: var(--nav-bar-on, 0); pointer-events: none; }
 .settings-nav button .icon-svg { color: var(--muted); }
 .settings-nav button.selected .icon-svg { color: var(--accent); }
 .settings-content { min-width: 0; min-height: 0; overflow-y: auto; padding: 20px 24px 40px; scrollbar-width: thin; }

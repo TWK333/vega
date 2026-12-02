@@ -4,6 +4,7 @@ import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import GroupAvatar from "./GroupAvatar.vue";
 import UserAvatar from "./UserAvatar.vue";
+import ThemeSwitch from "./ThemeSwitch.vue";
 const props = defineProps({
   user: Object,
   isAdmin: Boolean,
@@ -123,6 +124,7 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
           <span class="account-avatar" aria-hidden="true"><UserAvatar :user-id="user?.id" :name="user?.username" :avatar="user?.avatar" /></span>
           <span class="nav-label nav-text"><strong class="truncate">{{ user?.username }}</strong><small>{{ roleLabel[user?.role] }} · 账号与安全</small></span>
         </button>
+        <ThemeSwitch size="sm" class="footer-theme-btn" />
         <button type="button" class="icon nav-label" aria-label="退出登录" title="退出登录" @click="emit('logout')"><Icon name="logout" :size="17" /></button>
       </div>
     </footer>
@@ -141,9 +143,10 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
 .sidebar-group { padding: 8px 8px 2px; color: var(--faint); font-size: 11px; }
 .add-employee { color: var(--muted); }
 .add-employee.active { background: var(--accent-soft); color: var(--accent); }
-.nav-item { display: flex; align-items: center; justify-content: flex-start; gap: 10px; width: 100%; min-height: 36px; height: auto; padding: 6px 8px; border: 0; border-radius: var(--r-md); background: transparent; color: var(--text-2); font-weight: 500; text-align: left; }
+.nav-item { position: relative; display: flex; align-items: center; justify-content: flex-start; gap: 10px; width: 100%; min-height: 36px; height: auto; padding: 6px 8px; border: 0; border-radius: var(--r-md); background: transparent; color: var(--text-2); font-weight: 500; text-align: left; }
 .nav-item:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
-.nav-item.active { background: var(--surface); color: var(--text); box-shadow: var(--sh-sm); }
+.nav-item.active { background: var(--nav-active-bg, var(--surface)); color: var(--text); box-shadow: var(--nav-active-shadow, var(--sh-sm)); }
+.nav-item.active::after { content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 3px; border-radius: 999px; background: var(--accent); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 52%, transparent); opacity: var(--nav-bar-on, 0); pointer-events: none; }
 .employee-item { min-height: 44px; margin: 1px 0; }
 .nav-avatar, .nav-icon { position: relative; display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 8px; }
 .nav-avatar { background: var(--accent-soft); color: var(--accent-text); font-size: 12px; font-weight: 600; }
@@ -164,18 +167,18 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
 .sidebar-empty { padding: 8px; color: var(--muted); font-size: 12px; }
 .session-row { display: flex; align-items: center; gap: 2px; }
 .session-row .nav-item { min-height: 32px; font-weight: 400; }
-.session-row.active .nav-item { background: var(--surface); color: var(--text); }
+.session-row.active .nav-item { background: var(--nav-active-bg, var(--surface)); color: var(--text); box-shadow: var(--nav-active-shadow, none); }
 .sidebar-nav { flex: none; padding: 0 8px 6px; }
 .sidebar-footer { flex: none; padding: 6px 8px 10px; border-top: 1px solid var(--border); }
 .client-status { position: relative; }
 .client-status .nav-item { min-height: 32px; }
 .client-text { flex: 1; min-width: 0; overflow: hidden; color: var(--text-2); font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.client-popover { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 50; display: grid; gap: 8px; width: 280px; padding: 12px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--sh-lg); animation: rise-in .15s ease; }
+.client-popover { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 50; display: grid; gap: 8px; width: 280px; padding: 12px; border: 1px solid var(--border-light, var(--border)); border-radius: var(--r-lg); background: var(--bg-float, var(--surface)); box-shadow: var(--sh-lg), var(--inset-hi, 0 0 0 transparent); animation: rise-in .15s ease; }
 .client-popover ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .client-popover li { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 .client-popover li small { margin-left: auto; color: var(--muted); }
 .client-popover .pairing { padding-top: 6px; border-top: 1px solid var(--border); }
-.account-row { display: flex; align-items: center; gap: 2px; margin-top: 2px; }
+.account-row { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
 .account-item { flex: 1; min-width: 0; }
-.account-avatar { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--text); color: #fff; font-size: 12px; font-weight: 600; }
+.account-avatar { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--accent-2, var(--text)); color: #fff; font-size: 12px; font-weight: 600; }
 </style>

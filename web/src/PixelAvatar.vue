@@ -128,6 +128,7 @@ onBeforeUnmount(() => {
   <svg
     ref="root"
     :class="['pixel-avatar', { animate: playing }]"
+    :style="{ '--pixel-hex': color }"
     :data-playing="playing ? '' : undefined"
     :data-role="sprite.id"
     :data-gender="sprite.gender"
@@ -138,7 +139,7 @@ onBeforeUnmount(() => {
     role="img"
     aria-hidden="true"
   >
-    <rect x="0" y="0" :width="PIXEL_GRID_SIZE" :height="PIXEL_GRID_SIZE" :rx="PIXEL_GRID_SIZE * 0.2125" :fill="frame.bg" />
+    <rect class="pixel-avatar-bg" x="0" y="0" :width="PIXEL_GRID_SIZE" :height="PIXEL_GRID_SIZE" :rx="PIXEL_GRID_SIZE * 0.2125" :fill="frame.bg" />
     <g shape-rendering="crispEdges">
       <path v-for="layer in frame.layers" :key="layer.key" :d="layer.d" :fill="layer.fill" />
     </g>

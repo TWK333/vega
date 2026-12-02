@@ -195,7 +195,7 @@ async function run(action) {
 .handoff select { width: auto; min-width: 160px; }
 .attention-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px 16px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); }
 .attention-block h3 { display: flex; align-items: center; gap: 6px; color: var(--warn); font-size: 13px; }
-.attention-block textarea { width: 100%; background: var(--surface); }
+.attention-block textarea { width: 100%; background-color: var(--input-bg, var(--surface)); }
 .detail-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .detail-section h3 { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: .02em; }
 .plan-count { color: var(--text-2); font-weight: 500; }
