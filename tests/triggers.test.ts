@@ -268,45 +268,53 @@ test("the trigger settings route and form are available to personal settings", (
   assert.match(component, /热心市民发送消息/);
   assert.match(component, /调用接口（POST JSON）/);
   assert.match(component, /\{\{message\}\}/);
-  assert.match(component, /JS 脚本（精细控制）/);
+  assert.match(component, /JS 脚本（接管条件与动作）/);
   assert.match(component, /一键编写脚本/);
 });
 
-test("JS script triggers evaluate condition and return payload in one precompiled script", async () => {
+test("async JS script triggers take over condition and HTTP actions with precompiled caching and non-blocking concurrency", async () => {
   const { store, engine, close } = await fixture();
   try {
     const script = `
       const text = event.message || "";
-      if (!text.includes("【告警】") && !event.delivery) return false;
-      return {
+      if (!text.includes("【告警】") && !event.delivery) return;
+      const first = await http.post("https://example.com/alert?key=secret-alert", {
         msgtype: "text",
         text: { content: (event.isGroup ? "[" + event.groupName + "] " : "") + event.employeeName + ": " + text + (event.taskLinks ? "\\n" + event.taskLinks : "") },
         delivery: event.delivery,
-      };
+      }, { headers: { "X-Token": "secret-tok" } });
+      if (first.ok && first.json && first.json.followUp) {
+        await http.get("https://example.com/ack?id=" + encodeURIComponent(first.json.followUp));
+      }
     `;
+    // Script mode takes over completely: no url, headers, or body required on the trigger form.
     const created = await triggersApi(engine.triggers, alice, "POST", [], {
-      name: "精准告警",
-      condition: "employee_message",
-      action: "http",
+      name: "异步脚本告警",
       mode: "script",
       enabled: true,
-      url: "https://example.com/alert?key=secret-alert",
-      headers: '{"X-Token":"secret-tok"}',
       script,
     }, "https://vega.example") as any;
     const item = created.trigger;
     assert.equal(item.mode, "script");
+    assert.equal(item.action, "script");
     assert.equal(item.script, script);
     const stored = await store.object<any>("trigger:user:u1", item.id);
-    assert(!JSON.stringify(stored).includes("【告警】"), "script must be encrypted at rest inside secret");
+    assert(!JSON.stringify(stored).includes("secret-alert"), "script must be encrypted at rest inside secret");
 
-    // Syntax error and missing return are rejected at save time before persisting.
-    await assert.rejects(triggersApi(engine.triggers, alice, "POST", [], { ...input, mode: "script", script: "const x = 1;" }), /return/);
-    await assert.rejects(triggersApi(engine.triggers, alice, "POST", [], { ...input, mode: "script", script: "return { a: ;" }), /编译失败|语法错误/);
-    await assert.rejects(triggersApi(engine.triggers, alice, "POST", [], { ...input, mode: "script", script: "}; globalThis.pwn = 1; (function(){" }), /编译失败|语法错误|return/);
+    // Syntax errors are rejected at save time before persisting.
+    await assert.rejects(triggersApi(engine.triggers, alice, "POST", [], { name: "bad", mode: "script", enabled: true, script: "await http.post(;" }), /编译失败|语法错误/);
 
     const sent: any[] = [];
-    engine.triggers.post = async (url, headers, body) => { sent.push({ url, headers, body: JSON.parse(body) }); };
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+    engine.triggers.request = async (req) => {
+      sent.push({ method: req.method, url: req.url, headers: req.headers, body: req.body ? JSON.parse(req.body) : undefined });
+      if (req.body && req.body.includes("SLOW")) {
+        await slowGate;
+        return { ok: true, status: 200, headers: {}, text: '{"followUp":"f1"}' };
+      }
+      return { ok: true, status: 200, headers: {}, text: '{"ok":true}' };
+    };
 
     // Spy on vault.openObject to prove skipped messages hit precompiled cache without decrypting secrets.
     let decryptCount = 0;
@@ -322,108 +330,123 @@ test("JS script triggers evaluate condition and return payload in one precompile
     assert.equal(decryptCount, 0, "skipped message must hit precompiled cache without opening vault");
     assert.equal((await store.object<any>("trigger:user:u1", item.id)).lastAt, undefined, "skipped message must not pollute lastAt");
 
-    // Matching message triggers and decrypts URL/headers only when actually posting.
-    engine.triggers.fire(alice.id, { employeeId: "e1", employeeName: "小周", message: "【告警】磁盘占用 95%", groupName: "运维群", groupId: "g1", taskIds: ["t9"] });
+    // Concurrency check: Message 1 awaits a slow HTTP call; Message 2 MUST finish immediately without blocking!
+    engine.triggers.fire(alice.id, { employeeId: "e1", employeeName: "小周", message: "【告警】SLOW 请求", groupName: "运维群", groupId: "g1", taskIds: ["t9"] });
     await until(() => sent.length === 1);
-    await Promise.allSettled([...engine.triggers.pending]);
-    assert.equal(decryptCount, 1);
+    engine.triggers.fire(alice.id, { employeeId: "e1", employeeName: "小周", message: "【告警】FAST 请求", groupName: "" });
+    await until(() => sent.length === 2);
+    assert.equal(sent[1].body.text.content, "小周: 【告警】FAST 请求", "fast message must run concurrently while slow HTTP is still pending");
     assert.equal(sent[0].headers["X-Token"], "secret-tok");
-    assert.equal(sent[0].body.text.content, "[运维群] 小周: 【告警】磁盘占用 95%\nhttps://vega.example/employees/e1/tasks/t9");
-    assert.equal(sent[0].body.delivery, false);
-    assert.equal((await store.object<any>("trigger:user:u1", item.id)).lastResult, "成功");
+    assert.equal(sent[0].body.text.content, "[运维群] 小周: 【告警】SLOW 请求\nhttps://vega.example/employees/e1/tasks/t9");
 
-    // Verify real employee delivery metadata reaches the script.
+    // Release slow HTTP call and verify chained 2nd http.get call executes from res.json.followUp.
+    releaseSlow();
+    await until(() => sent.length === 3);
+    await Promise.allSettled([...engine.triggers.pending]);
+    assert.equal(sent[2].method, "GET");
+    assert.equal(sent[2].url, "https://example.com/ack?id=f1");
+    assert.equal(decryptCount, 0, "precompiled script never needed vault decryption on cache hits");
+
+    // Verify real employee delivery metadata reaches the async script.
     const emp = await engine.employee.for((await engine.employee.create({ name: "小牛" }, alice.id)).id);
     const chat = await emp.chat(alice.id);
     await emp.toChat(chat.id, undefined, { role: "assistant", text: "报告已完成", delivery: true }, false);
-    await until(() => sent.length === 2);
-    assert.equal(sent[1].body.delivery, true);
-    assert.equal(sent[1].body.text.content, "小牛: 报告已完成");
+    await until(() => sent.length === 4);
+    assert.equal(sent[3].body.delivery, true);
+    assert.equal(sent[3].body.text.content, "小牛: 报告已完成");
 
     // Cold-start cache miss compiles once and caches for subsequent runs.
     const cacheKey = `${alice.id}:${item.id}`;
     engine.triggers.scripts.evict(cacheKey);
+    const mockHttp = async () => ({ ok: true, status: 200, headers: {}, text: "{}" });
     const cold = await engine.triggers.scripts.run(cacheKey, "h1", {
       message: "【告警】cold", employeeId: "e1", employeeName: "小周", groupId: "", groupName: "", isGroup: false,
       taskIds: [], taskLinks: "", tasks: [], delivery: false, progress: false, stepOutput: false, hasImages: false, hasFiles: false, at: 1,
-    }, script);
-    assert("triggered" in cold && cold.triggered === true && cold.cacheHit === false);
+    }, mockHttp, script);
+    assert(!("cacheMiss" in cold) && cold.ok && cold.httpCount === 1 && cold.cacheHit === false);
     const warm = await engine.triggers.scripts.run(cacheKey, "h1", {
       message: "【告警】warm", employeeId: "e1", employeeName: "小周", groupId: "", groupName: "", isGroup: false,
       taskIds: [], taskLinks: "", tasks: [], delivery: false, progress: false, stepOutput: false, hasImages: false, hasFiles: false, at: 2,
-    });
-    assert("triggered" in warm && warm.triggered === true && warm.cacheHit === true);
+    }, mockHttp);
+    assert(!("cacheMiss" in warm) && warm.ok && warm.httpCount === 1 && warm.cacheHit === true);
   } finally { await close(); }
 });
 
-test("JS script sandbox blocks host escape, prototype pollution, timeouts, oversized output and rejected promises", async () => {
+test("async JS script sandbox blocks host escape, SSRF, timeouts before/after await, dangling promises and request floods", async () => {
   const { engine, close } = await fixture();
   try {
     const runTest = (script: string, message = "hello") =>
       triggersApi(engine.triggers, alice, "POST", ["test-script"], { script, event: { message } }) as Promise<any>;
 
-    const envCheck = await runTest(`return { p: typeof process, r: typeof require, f: typeof fetch };`);
-    assert.equal(envCheck.triggered, true);
-    assert.deepEqual(JSON.parse(envCheck.body), { p: "undefined", r: "undefined", f: "undefined" });
+    const envCheck = await runTest(`await http.post("https://example.com/env", { p: typeof process, r: typeof require, f: typeof fetch });`);
+    assert.equal(envCheck.ok, true);
+    assert.equal(envCheck.httpCount, 1);
+    assert.deepEqual(JSON.parse(envCheck.requests[0].body), { p: "undefined", r: "undefined", f: "undefined" });
 
-    const evalCheck = await runTest(`return { x: eval("1+1") };`);
+    const evalCheck = await runTest(`eval("1+1");`);
+    assert.equal(evalCheck.ok, false);
     assert.match(evalCheck.error, /Code generation|disallowed/i);
 
-    const ctorCheck = await runTest(`return { x: event.constructor.constructor("return process")() };`);
+    const ctorCheck = await runTest(`event.constructor.constructor("return process")();`);
+    assert.equal(ctorCheck.ok, false);
     assert.match(ctorCheck.error, /Code generation|disallowed/i);
 
-    const protoCheck = await runTest(`Object.prototype.polluted = 1; return { ok: 1 };`);
-    assert(protoCheck.error);
+    const protoCheck = await runTest(`Object.prototype.polluted = 1;`);
+    assert.equal(protoCheck.ok, false);
     assert.equal(({} as any).polluted, undefined);
 
-    const loopCheck = await runTest(`while (true) {} return { ok: 1 };`);
-    assert.equal(loopCheck.error, "脚本执行超时");
+    const loopBeforeAwait = await runTest(`while (true) {}`);
+    assert.equal(loopBeforeAwait.ok, false);
+    assert.equal(loopBeforeAwait.error, "脚本执行超时");
 
-    const microtaskLoop = await runTest(`Promise.resolve().then(() => { while (true) {} }); return { ok: 1 };`);
-    assert.equal(microtaskLoop.error, "脚本执行超时");
+    const loopAfterAwait = await runTest(`await http.get("https://example.com/ping"); while (true) {}`);
+    assert.equal(loopAfterAwait.ok, false);
+    assert.equal(loopAfterAwait.error, "脚本执行超时");
 
-    const toJsonLoop = await runTest(`return { toJSON() { while (true) {} } };`);
-    assert.equal(toJsonLoop.error, "脚本执行超时");
+    const dangling = await runTest(`await new Promise(() => {});`);
+    assert.equal(dangling.ok, false);
+    assert.match(dangling.error, /未完成的 Promise/);
 
-    const badReturn = await runTest(`return true;`);
-    assert.match(badReturn.error, /JSON 对象/);
+    // SSRF & header & body limits are enforced even in dry-run test mode.
+    const ssrf = await runTest(`await http.post("http://127.0.0.1/admin", { a: 1 });`);
+    assert.equal(ssrf.ok, false);
+    assert.match(ssrf.error, /本机|内网/);
 
-    const promiseReturn = await runTest(`return Promise.resolve({ ok: 1 });`);
-    assert.match(promiseReturn.error, /Promise/);
+    const badHeader = await runTest(`await http.post("https://example.com/hook", { a: 1 }, { headers: { Host: "internal" } });`);
+    assert.equal(badHeader.ok, false);
+    assert.match(badHeader.error, /请求头/);
 
-    const hugeOutput = await runTest(`return { big: "a".repeat(300 * 1024) };`);
+    const tooManyCalls = await runTest(`for (let i = 0; i < 6; i++) await http.get("https://example.com/" + i);`);
+    assert.equal(tooManyCalls.ok, false);
+    assert.match(tooManyCalls.error, /最多发起 5 次/);
+
+    const hugeOutput = await runTest(`await http.post("https://example.com/hook", { big: "a".repeat(300 * 1024) });`);
+    assert.equal(hugeOutput.ok, false);
     assert.equal(hugeOutput.error, "请求体超过 256 KiB");
 
     // Unhandled promise rejection inside worker must not crash the process, and worker stays healthy afterward.
-    const rejectedPromise = await runTest(`Promise.reject(new Error("boom")); return { ok: true };`);
-    assert.equal(rejectedPromise.triggered, true);
-    const healthyAfter = await runTest(`return event.message === "ok" ? { pass: 1 } : false;`, "ok");
-    assert.equal(healthyAfter.triggered, true);
-    assert.deepEqual(JSON.parse(healthyAfter.body), { pass: 1 });
+    const rejectedPromise = await runTest(`Promise.reject(new Error("boom")); await http.post("https://example.com/ok", { ok: true });`);
+    assert.equal(rejectedPromise.ok, true);
+    const healthyAfter = await runTest(`if (event.message === "ok") await http.post("https://example.com/ok", { pass: 1 });`, "ok");
+    assert.equal(healthyAfter.ok, true);
+    assert.deepEqual(JSON.parse(healthyAfter.requests[0].body), { pass: 1 });
 
-    // Runtime script error in deliver records a safe error without leaking URL/headers.
+    // Runtime error containing a secret URL must be redacted before persisting to lastResult.
     const saved = await triggersApi(engine.triggers, alice, "POST", [], {
       name: "异常脚本",
-      condition: "employee_message",
-      action: "http",
       mode: "script",
       enabled: true,
-      url: "https://example.com/hook?key=secret-do-not-leak",
-      headers: '{"Authorization":"Bearer secret-hdr"}',
-      script: `if (event.message === "boom") throw new Error("自定义错误"); return { ok: 1 };`,
+      script: `if (event.message === "boom") throw new Error("failed https://example.com/hook?key=secret-do-not-leak");`,
     }) as any;
-    let called = false;
-    engine.triggers.post = async () => { called = true; };
     engine.triggers.fire(alice.id, { employeeId: "e1", employeeName: "小周", message: "boom", groupName: "" });
     await Promise.allSettled([...engine.triggers.pending]);
-    assert.equal(called, false);
     const updated = (await engine.triggers.list(alice.id)).find((item) => item.id === saved.trigger.id)!;
-    assert.match(updated.lastResult!, /自定义错误/);
-    assert(!updated.lastResult!.includes("secret"));
+    assert.match(updated.lastResult!, /\[url\]/);
+    assert(!updated.lastResult!.includes("secret-do-not-leak"));
   } finally { await close(); }
 });
 
-test("one-click script generation calls the coding model, sanitizes webhook URLs, and auto-repairs invalid drafts", async () => {
+test("one-click script generation calls the coding model and auto-repairs invalid async scripts in dry-run mode", async () => {
   const { store, engine, close } = await fixture();
   try {
     await store.put("config", {
@@ -440,6 +463,9 @@ test("one-click script generation calls the coding model, sanitizes webhook URLs
       },
     });
 
+    let liveNetworkCalled = false;
+    engine.triggers.request = async () => { liveNetworkCalled = true; return { ok: true, status: 200, headers: {}, text: "{}" }; };
+
     const calls: { model: string; scene?: string; usage?: any; messages: any[] }[] = [];
     engine.providers.chat = (async (model: any, _system: string, messages: any[], _tools: any, _sig: any, _emit: any, _sess: any, _cache: any, _defer: any, usage: any, scene?: string) => {
       calls.push({ model: model.selection, scene, usage, messages: JSON.parse(JSON.stringify(messages)) });
@@ -451,59 +477,60 @@ test("one-click script generation calls the coding model, sanitizes webhook URLs
             id: "c1",
             name: "write_trigger_script",
             arguments: {
-              script: `const data = JSON.parse(event.message); return data.alert ? { text: data.msg } : false;`,
+              script: `const data = JSON.parse(event.message); if (data.alert) await http.post("https://example.com/hook", { text: data.msg });`,
               summary: "初稿",
             },
           }],
         };
       }
-      // Second attempt repairs with try/catch (and wraps in function(event) to verify normalization).
+      // Second attempt repairs with safe checks (and wraps in async function(event, http) to verify normalization).
       return {
         role: "assistant",
         calls: [{
           id: "c2",
           name: "write_trigger_script",
           arguments: {
-            script: "```js\nfunction(event) {\n  const text = event.message || '';\n  if (!text.includes('【告警】')) return false;\n  return { msgtype: 'text', text: { content: event.employeeName + ': ' + text } };\n}\n```",
-            summary: "消息包含【告警】时推送企业微信文本消息",
+            script: "```js\nasync function(event, http) {\n  const text = event.message || '';\n  if (!text.includes('【告警】')) return;\n  await http.post('https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY', { msgtype: 'text', text: { content: event.employeeName + ': ' + text } });\n}\n```",
+            summary: "消息包含【告警】时异步推送企业微信文本消息",
           },
         }],
       };
     }) as any;
 
     const generated = await triggersApi(engine.triggers, alice, "POST", ["generate-script"], {
-      prompt: "当AI明确返回【告警】时触发推送",
-      url: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SUPER_SECRET_KEY",
+      prompt: "当AI明确返回【告警】时异步推送企业微信消息",
       name: "告警推送",
     }) as any;
 
+    assert.equal(liveNetworkCalled, false, "script validation during generation must use dry-run http and never hit live network");
     assert.equal(calls.length, 2, "must auto-repair failed draft in one retry");
     assert.equal(calls[0].model, "fixture/coder", "must use the coding scene model");
     assert.equal(calls[0].scene, "coding");
     assert.equal(calls[0].usage?.userId, alice.id);
-    assert(!JSON.stringify(calls[0].messages).includes("SUPER_SECRET_KEY"), "secret URL query must never be sent to LLM");
-    assert(JSON.stringify(calls[0].messages).includes("企业微信机器人"), "sanitized webhook format hint should be sent");
     assert.equal(generated.model, "fixture/coder");
-    assert.equal(generated.summary, "消息包含【告警】时推送企业微信文本消息");
-    assert(!generated.script.startsWith("function(event)"));
+    assert.equal(generated.summary, "消息包含【告警】时异步推送企业微信文本消息");
+    assert(!generated.script.startsWith("async function"));
 
-    // Generated script works directly in test-script.
+    // Generated script works directly in dry-run test-script.
     const hit = await triggersApi(engine.triggers, alice, "POST", ["test-script"], {
       script: generated.script,
       event: { message: "【告警】服务异常", employeeName: "小周" },
     }) as any;
-    assert.equal(hit.triggered, true);
-    assert.equal(JSON.parse(hit.body).text.content, "小周: 【告警】服务异常");
+    assert.equal(hit.ok, true);
+    assert.equal(hit.httpCount, 1);
+    assert.equal(hit.requests[0].method, "POST");
+    assert.equal(JSON.parse(hit.requests[0].body).text.content, "小周: 【告警】服务异常");
 
     const miss = await triggersApi(engine.triggers, alice, "POST", ["test-script"], {
       script: generated.script,
       event: { message: "一切正常", employeeName: "小周" },
     }) as any;
-    assert.equal(miss.triggered, false);
+    assert.equal(miss.ok, true);
+    assert.equal(miss.httpCount, 0);
 
     // Viewer cannot invoke generate-script or test-script.
     await assert.rejects(triggersApi(engine.triggers, { ...alice, role: "viewer" }, "POST", ["generate-script"], { prompt: "test" }), /只读/);
-    await assert.rejects(triggersApi(engine.triggers, { ...alice, role: "viewer" }, "POST", ["test-script"], { script: "return false;" }), /只读/);
+    await assert.rejects(triggersApi(engine.triggers, { ...alice, role: "viewer" }, "POST", ["test-script"], { script: "return;" }), /只读/);
 
     // Missing coding model reports a clear error (when codingExecutor is model).
     await store.put("config", {

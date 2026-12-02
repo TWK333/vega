@@ -37,9 +37,9 @@ test("personal trigger settings can create, edit, disable and delete a webhook",
         if (path === '/me/triggers' && method === 'POST') {
           rows = [{ id: 'tr1', name: data.name, enabled: data.enabled, condition: data.condition, action: data.action, mode: data.mode || 'template', scope: data.scope, url: data.url || rows[0]?.url, body: data.body, script: data.script || '', hasUrl: true, hasHeaders: true }];
         } else if (path === '/me/triggers/generate-script' && method === 'POST') {
-          return { script: 'if (!event.message.includes("【告警】")) return false;\\nreturn { text: event.message };', summary: '包含【告警】时触发', model: 'fixture/coder' };
+          return { script: 'if (!event.message.includes("【告警】")) return;\\nawait http.post("https://example.com/hook", { text: event.message });', summary: '包含【告警】时异步推送', model: 'fixture/coder' };
         } else if (path === '/me/triggers/test-script' && method === 'POST') {
-          return { triggered: true, body: '{"text":"【告警】测试"}', durationMs: 0.2 };
+          return { ok: true, httpCount: 1, requests: [{ method: 'POST', url: 'https://example.com/hook', headers: {}, body: '{"text":"【告警】测试"}', status: 200, ok: true, dryRun: true }], durationMs: 0.2 };
         } else if (method === 'PATCH') rows[0].enabled = data.enabled;
         else if (method === 'DELETE') rows = [];
         return { ok: true };
@@ -84,17 +84,17 @@ test("personal trigger settings can create, edit, disable and delete a webhook",
         check(requests[2].method === 'PATCH' && requests[2].data.enabled === false, 'disable did not save');
         document.querySelectorAll('.item-list li button')[2].click(); await settle();
         check(requests[3].method === 'DELETE' && !document.querySelector('.item-list li'), 'delete did not update the list');
-        // Test JS script mode + one-click AI generation + save + overflow check.
+        // Test JS script full-takeover mode + one-click AI generation + save without webhook URL + overflow check.
         form = document.querySelector('.trigger-form');
         form.querySelector('button[name=trigger-mode-script]').click(); await settle();
-        input(form.querySelector('textarea[name=trigger-script-prompt]'), '当AI返回【告警】时触发'); await settle();
+        check(!form.querySelector('input[name=trigger-webhook-url]'), 'webhook URL field must be hidden in full script takeover mode');
+        input(form.querySelector('textarea[name=trigger-script-prompt]'), '当AI返回【告警】时异步推送'); await settle();
         form.querySelector('button[name=trigger-script-generate]').click(); await settle();
-        check(form.querySelector('textarea[name=trigger-script]').value.includes('【告警】'), 'generated script was not applied');
+        check(form.querySelector('textarea[name=trigger-script]').value.includes('await http.post'), 'generated async script was not applied');
         check(document.documentElement.scrollWidth <= innerWidth + 1, 'script mode overflows on a narrow screen');
         input(form.querySelector('input[name=trigger-name]'), '脚本告警');
-        input(form.querySelector('input[name=trigger-webhook-url]'), 'https://example.com/script-hook');
         form.requestSubmit(); await settle();
-        check(requests.at(-1).data.mode === 'script' && requests.at(-1).data.script.includes('【告警】'), 'script trigger was not submitted');
+        check(requests.at(-1).data.mode === 'script' && requests.at(-1).data.script.includes('await http.post'), 'script trigger was not submitted');
         check(document.querySelector('.item-list li')?.textContent.includes('JS 脚本'), 'script badge missing from list');
         check(document.documentElement.scrollWidth <= innerWidth + 1, 'settings overflow on a narrow screen');
         result.textContent = 'ok';

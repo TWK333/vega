@@ -7,10 +7,15 @@ import type { Store } from "./store";
 import type { Vault } from "./vault";
 import { httpURL, id, type Obj } from "./util";
 import {
+  MAX_TRIGGER_BODY_BYTES,
   SCRIPT_MAX_CHARS,
   TriggerScriptRuntime,
+  redactScriptError,
   scriptHash,
   validateScriptSource,
+  type TriggerHttpHandler,
+  type TriggerHttpRequest,
+  type TriggerHttpResponse,
   type TriggerScriptEvent,
   type TriggerScriptGenerateInput,
   type TriggerScriptGenerateResult,
@@ -18,11 +23,25 @@ import {
 } from "./trigger-script";
 
 const MAX_TRIGGERS = 20, MAX_PENDING = 100, MAX_IN_FLIGHT = 100, MAX_SCRIPT_META = 2000;
+const SCRIPT_HTTP_MAX_RESPONSE_BYTES = 64 * 1024;
+const ALLOWED_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
 const kind = (userId: string) => "trigger:user:" + userId;
 export type TriggerMode = "template" | "script";
 type Secret = { url: string; headers: string; body: string; script?: string; siteOrigin?: string };
 type TriggerScope = { employees: string[]; groups: string[] };
-type Trigger = { id: string; name: string; enabled: boolean; condition: "employee_message"; action: "http"; mode?: TriggerMode; scope?: TriggerScope; secret: string; updatedAt: number; lastAt?: number; lastResult?: string };
+type Trigger = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  condition: "employee_message";
+  action: "http" | "script";
+  mode?: TriggerMode;
+  scope?: TriggerScope;
+  secret: string;
+  updatedAt: number;
+  lastAt?: number;
+  lastResult?: string;
+};
 export type EmployeeMessage = {
   employeeId: string;
   employeeName: string;
@@ -42,6 +61,7 @@ export type TriggerScriptGenerator = (
   userId: string,
   input: TriggerScriptGenerateInput,
   runtime: TriggerScriptRuntime,
+  dryRunHttp: TriggerHttpHandler,
 ) => Promise<TriggerScriptGenerateResult>;
 
 // Only public destinations: validate every resolved address and pin the actual connection to one of them.
@@ -63,17 +83,20 @@ function endpoint(value: unknown) {
   check(!isIP(host) || publicAddress(host), 400, "接口地址不能指向本机、内网或保留地址");
   return url;
 }
-function headersOf(raw: string) {
-  let value: unknown;
-  try { value = JSON.parse(raw || "{}"); } catch { throw Error("请求头必须是 JSON 对象"); }
+function validateHeaderMap(value: unknown) {
   check(value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length <= 30, 400, "请求头必须是最多 30 项的 JSON 对象");
   const headers: Record<string, string> = {};
-  for (const [name, content] of Object.entries(value)) {
+  for (const [name, content] of Object.entries(value as Obj)) {
     check(typeof content === "string" && content.length <= 8192 && !/^(host|content-length|transfer-encoding|connection|proxy-authorization)$/i.test(name), 400, "请求头名称或内容无效");
     try { validateHeaderName(name); validateHeaderValue(name, content); } catch { throw Error("请求头名称或内容无效"); }
     headers[name] = content;
   }
   return headers;
+}
+function headersOf(raw: string) {
+  let value: unknown;
+  try { value = JSON.parse(raw || "{}"); } catch { throw Error("请求头必须是 JSON 对象"); }
+  return validateHeaderMap(value);
 }
 function taskLinksOf(event: Pick<EmployeeMessage, "employeeId" | "taskIds">, siteOrigin = "") {
   return siteOrigin ? [...new Set(event.taskIds || [])].map((taskId) => `${siteOrigin}/employees/${encodeURIComponent(event.employeeId)}/tasks/${encodeURIComponent(taskId)}`).join("\n") : "";
@@ -83,7 +106,7 @@ function bodyOf(template: string, event: EmployeeMessage, siteOrigin = "") {
   const values: Record<string, string> = { message: event.message, employeeName: event.employeeName, employeeId: event.employeeId, groupName: event.groupName, taskLinks };
   const text = template.replace(/\{\{(message|employeeName|employeeId|groupName|taskLinks)\}\}/g, (_, name: string) => JSON.stringify(values[name]).slice(1, -1));
   try { JSON.parse(text); } catch { throw Error("请求体必须是有效 JSON，变量须放在 JSON 字符串内"); }
-  check(Buffer.byteLength(text) <= 256 * 1024, 400, "请求体超过 256 KiB");
+  check(Buffer.byteLength(text) <= MAX_TRIGGER_BODY_BYTES, 400, "请求体超过 256 KiB");
   return text;
 }
 function buildScriptEvent(event: EmployeeMessage, siteOrigin = ""): TriggerScriptEvent {
@@ -108,9 +131,90 @@ function buildScriptEvent(event: EmployeeMessage, siteOrigin = ""): TriggerScrip
   };
 }
 function formatScriptError(message: string) {
-  const clean = String(message || "脚本执行出错").replace(/[\r\n]+/g, " ").trim().slice(0, 140);
-  if (/^(脚本|请求体)/.test(clean)) return clean;
+  const clean = redactScriptError(message);
+  if (/^(脚本|请求体|接口)/.test(clean)) return clean;
   return "脚本执行失败：" + clean;
+}
+
+function validateScriptHttpRequest(req: TriggerHttpRequest) {
+  const method = String(req.method || (req.body !== undefined ? "POST" : "GET")).trim().toUpperCase();
+  check(ALLOWED_HTTP_METHODS.has(method), 400, "不支持的 HTTP 方法：" + method.slice(0, 16));
+  const url = endpoint(req.url);
+  const headers = validateHeaderMap(req.headers || {});
+  let body: string | undefined;
+  if (req.body !== undefined && req.body !== "") {
+    check(method !== "GET" && method !== "HEAD", 400, "GET/HEAD 请求不能包含请求体");
+    check(typeof req.body === "string", 400, "请求体必须是字符串或可序列化对象");
+    check(Buffer.byteLength(req.body, "utf8") <= MAX_TRIGGER_BODY_BYTES, 400, "请求体超过 256 KiB");
+    body = req.body;
+    if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+      headers["Content-Type"] = "application/json";
+    }
+  }
+  const rawTimeout = typeof req.timeoutMs === "number" && Number.isFinite(req.timeoutMs) ? Math.round(req.timeoutMs) : 10_000;
+  const timeoutMs = Math.max(500, Math.min(15_000, rawTimeout));
+  return { url, method, headers, body, timeoutMs };
+}
+
+export const dryRunTriggerHttp: TriggerHttpHandler = async (req) => {
+  validateScriptHttpRequest(req);
+  return {
+    ok: true,
+    status: 200,
+    headers: { "content-type": "application/json" },
+    text: '{"ok":true,"errcode":0,"dryRun":true}',
+  };
+};
+
+/** General SSRF-safe HTTP request for async trigger scripts: public IP only, DNS pinned, no redirects, 64 KiB response cap. */
+export async function sendTriggerHttp(req: TriggerHttpRequest, parentSignal?: AbortSignal): Promise<TriggerHttpResponse> {
+  const { url, method, headers, body, timeoutMs } = validateScriptHttpRequest(req);
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = parentSignal ? AbortSignal.any([parentSignal, timeoutSignal]) : timeoutSignal;
+  const addresses = isIP(host) ? [{ address: host, family: isIP(host) }] : await Promise.race([
+    lookup(host, { all: true, verbatim: true }),
+    new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(Error("接口请求超时")), { once: true })),
+  ]);
+  check(addresses.length && addresses.every((entry) => publicAddress(entry.address)), 400, "接口解析到本机、内网或保留地址，已阻止调用");
+  const chosen = addresses[0];
+  return await new Promise<TriggerHttpResponse>((resolve, reject) => {
+    const out = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
+      method, signal, agent: false, headers,
+      lookup: ((_host: string, options: any, callback: any) => options.all ? callback(null, [chosen]) : callback(null, chosen.address, chosen.family)) as any,
+    }, (response) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      response.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > SCRIPT_HTTP_MAX_RESPONSE_BYTES) response.destroy(Error("接口响应超过 64 KiB"));
+        else chunks.push(chunk);
+      });
+      response.on("error", reject);
+      response.on("end", () => {
+        const status = response.statusCode || 0;
+        const respHeaders: Record<string, string> = {};
+        let count = 0;
+        for (const [k, v] of Object.entries(response.headers || {})) {
+          if (count >= 50 || v === undefined) continue;
+          respHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : String(v);
+          count++;
+        }
+        resolve({
+          ok: status >= 200 && status < 300,
+          status,
+          headers: respHeaders,
+          text: Buffer.concat(chunks).toString("utf8"),
+        });
+      });
+    });
+    out.on("error", (err: any) => {
+      const msg = String(err?.message || "");
+      reject(Error(err?.name === "AbortError" || /timeout|abort/i.test(msg) ? "接口请求超时" : (msg.includes("接口响应超过") ? msg : "接口调用失败，请检查地址、网络和请求配置")));
+    });
+    if (body !== undefined) out.end(body);
+    else out.end();
+  });
 }
 
 /** One POST, no redirects or automatic retry. Never return the URL or response body in an error. */
@@ -159,6 +263,7 @@ export class Triggers {
   private scriptMeta = new Map<string, { ciphertext: string; scriptHash: string; siteOrigin: string }>();
   private inFlight = 0;
   post = postTrigger;
+  request: TriggerHttpHandler = sendTriggerHttp;
   constructor(
     private store: Store,
     private vault: Vault,
@@ -199,9 +304,14 @@ export class Triggers {
       const old = input.id ? await this.owned(userId, String(input.id)) : undefined;
       check(old || (await this.store.objects(kind(userId))).length < MAX_TRIGGERS, 400, "最多创建 20 个触发器");
       check(typeof input.name === "string" && input.name.trim() && input.name.length <= 80 && !/[\x00-\x1f]/.test(input.name), 400, "名称需要 1–80 字，不能换行");
-      check(input.condition === "employee_message" && input.action === "http" && typeof input.enabled === "boolean", 400, "触发条件或动作无效");
       const mode: TriggerMode = input.mode === undefined ? (old?.mode || "template") : (input.mode as TriggerMode);
       check(mode === "template" || mode === "script", 400, "触发方式无效");
+      check(typeof input.enabled === "boolean", 400, "请选择启用或停用");
+      if (mode === "template") {
+        check(input.condition === "employee_message" && input.action === "http", 400, "触发条件或动作无效");
+      } else {
+        check((input.condition === undefined || input.condition === "employee_message" || input.condition === "script") && (input.action === undefined || input.action === "http" || input.action === "script"), 400, "触发条件或动作无效");
+      }
       const selected = input.scope === undefined ? old?.scope : input.scope;
       let scope: TriggerScope | undefined;
       if (selected != null) {
@@ -213,13 +323,17 @@ export class Triggers {
         if (input.scope !== undefined) check(await this.canScope(userId, scope), 400, "只能选择你名下的热心市民或已加入的群聊");
       }
       const previous: Secret | undefined = old && await this.vault.openObject(old.secret, this.aad(userId, old.id));
-      check(input.url === undefined || typeof input.url === "string", 400, "接口地址无效");
-      check(input.headers === undefined || (typeof input.headers === "string" && input.headers.length <= 16000), 400, "请求头过长");
-      const rawBody = input.body === undefined ? previous?.body : input.body;
+      let url = "";
+      let headers = "{}";
       let body = "";
       let script = "";
       if (mode === "template") {
+        check(input.url === undefined || typeof input.url === "string", 400, "接口地址无效");
+        check(input.headers === undefined || (typeof input.headers === "string" && input.headers.length <= 16000), 400, "请求头过长");
+        const rawBody = input.body === undefined ? previous?.body : input.body;
         check(typeof rawBody === "string" && rawBody.length <= 16000, 400, "请求体需要 JSON，最多 16000 字符");
+        url = input.url?.trim() || previous?.url || "";
+        headers = input.headers?.trim() || previous?.headers || "{}";
         body = rawBody;
         if (input.script !== undefined) {
           check(typeof input.script === "string" && input.script.length <= SCRIPT_MAX_CHARS, 400, "JS 脚本不能超过 16000 字符");
@@ -227,23 +341,22 @@ export class Triggers {
         } else {
           script = previous?.script || "";
         }
+        endpoint(url);
+        headersOf(headers);
+        bodyOf(body, { message: '消息"\n\\', employeeName: "热心市民", employeeId: "id", groupName: "群聊" });
       } else {
         script = validateScriptSource(input.script === undefined ? previous?.script : input.script);
-        check(rawBody === undefined || (typeof rawBody === "string" && rawBody.length <= 16000), 400, "请求体过长");
-        body = typeof rawBody === "string" ? rawBody : "";
+        url = previous?.url || "";
+        headers = previous?.headers || "{}";
+        body = previous?.body || "";
       }
       const secret: Secret = {
-        url: input.url?.trim() || previous?.url || "",
-        headers: input.headers?.trim() || previous?.headers || "{}",
+        url,
+        headers,
         body,
         ...(script ? { script } : {}),
         siteOrigin: siteOrigin ? httpURL(siteOrigin, true).origin : previous?.siteOrigin || "",
       };
-      endpoint(secret.url);
-      headersOf(secret.headers);
-      if (mode === "template") {
-        bodyOf(secret.body, { message: '消息"\n\\', employeeName: "热心市民", employeeId: "id", groupName: "群聊" });
-      }
       const key = old?.id || id("tr");
       let compiledHash = "";
       if (mode === "script") {
@@ -256,7 +369,7 @@ export class Triggers {
         name: input.name.trim(),
         enabled: input.enabled,
         condition: "employee_message",
-        action: "http",
+        action: mode === "script" ? "script" : "http",
         mode,
         scope,
         secret: await this.vault.sealObject(secret, this.aad(userId, key)),
@@ -310,17 +423,15 @@ export class Triggers {
       at: typeof raw.at === "number" ? raw.at : Date.now(),
     };
     const origin = siteOrigin ? httpURL(siteOrigin, true).origin : "";
-    return await this.scripts.test(script, buildScriptEvent(sample, origin));
+    return await this.scripts.test(script, buildScriptEvent(sample, origin), dryRunTriggerHttp);
   }
   async generateScript(userId: string, input: Obj): Promise<TriggerScriptGenerateResult> {
     check(this.scriptGenerator, 503, "当前服务未启用脚本一键编写");
     return await this.scriptGenerator(userId, {
       prompt: typeof input.prompt === "string" ? input.prompt : "",
       currentScript: typeof input.currentScript === "string" ? input.currentScript : undefined,
-      body: typeof input.body === "string" ? input.body : undefined,
-      url: typeof input.url === "string" ? input.url : undefined,
       name: typeof input.name === "string" ? input.name : undefined,
-    }, this.scripts);
+    }, this.scripts, dryRunTriggerHttp);
   }
   /** 删除热心市民时从用户触发器范围里剔除它；若该触发器不再包含任何对象则停用（绝不退化为全员范围）。 */
   async dropEmployee(userId: string, employeeId: string) {
@@ -343,7 +454,7 @@ export class Triggers {
     this.scriptMeta.clear();
     await this.scripts.close();
   }
-  /** Best effort after commit; never delay a chat or replay a possibly executed webhook. */
+  /** Best effort after commit; never delay a chat or block earlier/later triggers. */
   fire(userId: string, event: EmployeeMessage) {
     if (this.pending.size >= MAX_PENDING) {
       this.dropped.set(userId, Date.now());
@@ -362,47 +473,58 @@ export class Triggers {
       }
     });
   }
+  private createLiveHttpHandler(): TriggerHttpHandler {
+    return async (req, signal) => {
+      if (this.inFlight >= MAX_IN_FLIGHT) throw Error("接口调用过多，本次跳过");
+      this.inFlight++;
+      try {
+        return await this.request(req, signal);
+      } finally {
+        this.inFlight--;
+      }
+    };
+  }
   private async deliver(userId: string, event: EmployeeMessage) {
     const account = await this.store.one("SELECT disabled,role FROM web_users WHERE id=?", userId);
     if (!account || account.disabled || account.role === "viewer") return;
     const entries = (await this.store.objects<Trigger>(kind(userId))).filter((item) => item.enabled && (!item.scope || item.scope.employees.includes(event.employeeId) || (!!event.groupId && item.scope.groups.includes(event.groupId))));
     await Promise.all(entries.map(async (entry) => {
-      let secret: Secret | undefined;
-      const openSecret = async (): Promise<Secret> => {
-        if (!secret) secret = await this.vault.openObject(entry.secret, this.aad(userId, entry.id));
-        return secret!;
-      };
-      let payloadBody: string | undefined;
       if ((entry.mode || "template") === "script") {
         const cacheKey = this.scriptKey(userId, entry.id);
         const cached = this.scriptMeta.get(cacheKey);
+        const httpHandler = this.createLiveHttpHandler();
         let outcome: TriggerScriptRunResult | { cacheMiss: true };
         if (cached && cached.ciphertext === entry.secret) {
-          outcome = await this.scripts.run(cacheKey, cached.scriptHash, buildScriptEvent(event, cached.siteOrigin));
+          outcome = await this.scripts.run(cacheKey, cached.scriptHash, buildScriptEvent(event, cached.siteOrigin), httpHandler);
           if ("cacheMiss" in outcome) {
-            const opened = await openSecret();
+            const opened: Secret = await this.vault.openObject(entry.secret, this.aad(userId, entry.id));
             const script = opened.script || "";
             const hash = scriptHash(script);
-            outcome = await this.scripts.run(cacheKey, hash, buildScriptEvent(event, opened.siteOrigin || ""), script);
+            outcome = await this.scripts.run(cacheKey, hash, buildScriptEvent(event, opened.siteOrigin || ""), httpHandler, script);
             this.rememberScript(userId, entry.id, { ciphertext: entry.secret, scriptHash: hash, siteOrigin: opened.siteOrigin || "" });
           }
         } else {
-          const opened = await openSecret();
+          const opened: Secret = await this.vault.openObject(entry.secret, this.aad(userId, entry.id));
           const script = opened.script || "";
           const hash = scriptHash(script);
-          outcome = await this.scripts.run(cacheKey, hash, buildScriptEvent(event, opened.siteOrigin || ""), script);
+          outcome = await this.scripts.run(cacheKey, hash, buildScriptEvent(event, opened.siteOrigin || ""), httpHandler, script);
           this.rememberScript(userId, entry.id, { ciphertext: entry.secret, scriptHash: hash, siteOrigin: opened.siteOrigin || "" });
         }
         if ("cacheMiss" in outcome) {
           await this.recordResult(userId, entry, "脚本执行失败：脚本引擎缓存未就绪");
           return;
         }
-        if ("error" in outcome) {
-          await this.recordResult(userId, entry, formatScriptError(outcome.error));
+        if (!outcome.ok) {
+          await this.recordResult(userId, entry, formatScriptError(outcome.error || "脚本执行出错"));
           return;
         }
-        if (!outcome.triggered) return;
-        payloadBody = outcome.body;
+        if (outcome.httpCount === 0) return;
+        const failedReq = outcome.requests.find((r) => r.error || r.ok === false);
+        const statusText = !failedReq
+          ? (outcome.httpCount === 1 ? "成功" : `成功（发送 ${outcome.httpCount} 次请求）`)
+          : (failedReq.status ? `已完成（发送 ${outcome.httpCount} 次请求，含 HTTP ${failedReq.status}）` : `已完成（发送 ${outcome.httpCount} 次请求，部分失败）`);
+        await this.recordResult(userId, entry, statusText);
+        return;
       }
 
       let result = "成功";
@@ -410,9 +532,8 @@ export class Triggers {
       else {
         this.inFlight++;
         try {
-          const opened = await openSecret();
-          const body = payloadBody !== undefined ? payloadBody : bodyOf(opened.body, event, opened.siteOrigin);
-          await this.post(opened.url, headersOf(opened.headers), body);
+          const opened: Secret = await this.vault.openObject(entry.secret, this.aad(userId, entry.id));
+          await this.post(opened.url, headersOf(opened.headers), bodyOf(opened.body, event, opened.siteOrigin));
         } catch (error: any) {
           // DNS/network exceptions can contain the secret URL: persist only vetted error categories.
           const message = String(error?.message || "");

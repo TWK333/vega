@@ -709,7 +709,7 @@ export class Engine {
       }
       for (const id of scope.groups) if (!(await this.groups.get(id))?.users.includes(userId)) return false;
       return true;
-    }, (userId, input, runtime) => generateTriggerScript(this, userId, input, runtime));
+    }, (userId, input, runtime, dryRunHttp) => generateTriggerScript(this, userId, input, runtime, dryRunHttp));
     const runtime: EmployeeRuntime = {
       run: (s, text, signal, taskInput, attach) => this.run(s, !text ? undefined : { role: "user", text, taskInput, images: attach?.images?.length ? attach.images : undefined, files: attach?.files?.length ? attach.files : undefined }, undefined, signal, true),
       cancel: (s) => this.cancel(s),
