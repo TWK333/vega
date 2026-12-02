@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import type { Message, Call } from "./store";
+import type { Message, Call, Store } from "./store";
 import { historyImages } from "./history";
 import type { Model } from "./config";
 import { wireOptions } from "./config";
-import { attachDynamic, clampPromptCacheKey } from "./prompt";
+import { attachDynamic, clampPromptCacheKey, type DynamicPromptMeta } from "./prompt";
 import {
   assert,
   clip,
@@ -712,20 +712,70 @@ type Checkpoint = {
   owner: string;
   disabled: boolean;
 };
+type DynamicEntry = {
+  at: number;
+  snapshots: Map<string, Message[]>;
+  meta: DynamicPromptMeta;
+  hydrated: boolean;
+  savedJson?: string;
+};
 export class Providers {
   checkpoints = new Map<string, Checkpoint>();
-  // Retain only runtime insertions, not canonical history or tool results; resets also refresh the current snapshot.
-  private dynamics = new Map<string, { at: number; snapshots: Map<string, Message[]> }>();
-  dynamicPrompt(session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string) {
+  // In-memory LRU cache of runtime dynamic snapshots; write-through persisted in Store via dynamicPromptPersisted().
+  private dynamics = new Map<string, DynamicEntry>();
+  private getDynamicEntry(session: string): DynamicEntry {
     const now = performance.now();
     for (const [key, value] of this.dynamics) if (now - value.at > 1800000) this.dynamics.delete(key);
     let current = this.dynamics.get(session);
-    if (!current) {
-      this.dynamics.set(session, current = { at: now, snapshots: new Map() });
+    if (current) {
+      this.dynamics.delete(session);
+      this.dynamics.set(session, current);
+    } else {
+      current = { at: now, snapshots: new Map(), meta: {}, hydrated: false };
+      this.dynamics.set(session, current);
       if (this.dynamics.size > 64) this.dynamics.delete(this.dynamics.keys().next().value!);
     }
     current.at = now;
-    return attachDynamic(messages, text, current.snapshots, notice, mcpCatalog);
+    return current;
+  }
+  dynamicPrompt(session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string) {
+    const current = this.getDynamicEntry(session);
+    return attachDynamic(messages, text, current.snapshots, notice, mcpCatalog, current.meta);
+  }
+  async dynamicPromptPersisted(store: Store, session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string) {
+    const current = this.getDynamicEntry(session);
+    if (!current.hydrated) {
+      const persisted = await store.dynamicPrompts(session);
+      if (!current.hydrated) {
+        if (persisted?.snapshots && typeof persisted.snapshots === "object") {
+          for (const [key, rows] of Object.entries(persisted.snapshots)) {
+            if (!current.snapshots.has(key) && Array.isArray(rows) && rows.length) {
+              current.snapshots.set(key, rows);
+            }
+          }
+        }
+        if (typeof persisted?.latest === "string" && persisted.latest && !current.meta.latest) {
+          current.meta.latest = persisted.latest;
+        }
+        current.hydrated = true;
+        current.savedJson = JSON.stringify({
+          snapshots: Object.fromEntries(current.snapshots),
+          ...(current.meta.latest ? { latest: current.meta.latest } : {}),
+        });
+      }
+    }
+    const result = this.dynamicPrompt(session, messages, text, notice, mcpCatalog);
+    const updated = this.dynamics.get(session) || current;
+    const record = {
+      snapshots: Object.fromEntries(updated.snapshots),
+      ...(updated.meta.latest ? { latest: updated.meta.latest } : {}),
+    };
+    const nextJson = JSON.stringify(record);
+    if (nextJson !== updated.savedJson && (updated.snapshots.size > 0 || updated.meta.latest)) {
+      updated.savedJson = nextJson;
+      await store.saveDynamicPrompts(session, record);
+    }
+    return result;
   }
   // Injected by the engine: resolves {mime,blobId|path} -> {mime,data:base64} lazily,
   // only for images that survived history trimming.
@@ -738,10 +788,13 @@ export class Providers {
     mime: im.mime,
     data: im.data || "",
   });
-  reset(session: string) {
-    for (const key of this.dynamics.keys()) if (key === session || key.startsWith(session + ":")) this.dynamics.delete(key);
+  resetCheckpoints(session: string) {
     for (const key of this.checkpoints.keys())
       if (key.startsWith(session + ":")) this.checkpoints.delete(key);
+  }
+  reset(session: string) {
+    for (const key of this.dynamics.keys()) if (key === session || key.startsWith(session + ":")) this.dynamics.delete(key);
+    this.resetCheckpoints(session);
   }
   onRequestUsage?: UsageSink;
   async chat(

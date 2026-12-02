@@ -1,7 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { Store, type Message } from "../server/core/store";
 import { Providers } from "../server/core/provider";
+import { Engine } from "../server/core/engine";
+import { Catalog } from "../server/core/catalog";
+import { Subscriptions } from "../server/core/subscriptions";
+import { Chrome } from "../server/core/chrome";
+import { ChromeBridge } from "../server/core/chrome-bridge";
 import {
   BOOST,
   attachDynamic,
@@ -123,4 +129,183 @@ test("boostPrompts freezes BOOST in the system segment and keeps the per-turn re
   assert.equal(off.dynamic, "DYN");
   assert.equal(isDeepseekFlash("DeepSeek-Flash-V2"), true);
   assert.equal(isDeepseekFlash("deepseek-chat"), false);
+});
+
+test("persisted dynamic snapshots survive restarts, TTL/LRU eviction, and never leak into canonical messages", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const session = await store.newSession({ cwd: process.cwd(), title: "persist-dynamic" });
+    const key = `${session.id}:coding`;
+    const m1 = await store.append(session.id, { role: "user", text: "turn 1" });
+    const m2 = await store.append(session.id, { role: "assistant", text: "reply 1" });
+
+    const p1 = new Providers();
+    const first = await p1.dynamicPromptPersisted(store, key, [m1], "DYN-TURN-1\n\n" + BOOST);
+    assert.deepEqual(first.map((m) => [m.role, m.runtime, m.text]), [
+      ["user", undefined, "turn 1"],
+      ["user", "dynamic", "DYN-TURN-1\n\n" + BOOST],
+    ]);
+
+    // Simulate process restart / >30m TTL eviction / >64-session LRU eviction with a brand-new Providers instance.
+    const m3 = await store.append(session.id, { role: "user", text: "turn 2 after restart" });
+    const p2 = new Providers();
+    const second = await p2.dynamicPromptPersisted(store, key, [m1, m2, m3], "DYN-TURN-2");
+    assert.deepEqual(second.map((m) => [m.role, m.runtime, m.text]), [
+      ["user", undefined, "turn 1"],
+      ["user", "dynamic", "DYN-TURN-1\n\n" + BOOST],
+      ["assistant", undefined, "reply 1"],
+      ["user", undefined, "turn 2 after restart"],
+      ["user", "dynamic", "DYN-TURN-2"],
+    ]);
+
+    // Canonical messages in SQLite remain clean (no dynamic snapshot or hidden hint written into messages table).
+    const canonical = await store.messages(session.id);
+    assert.equal(canonical.length, 3);
+    assert.equal(canonical.some((m) => m.runtime === "dynamic" || JSON.stringify(m).includes("DYN-TURN-1")), false);
+
+    // resetCheckpoints preserves dynamics while clearing checkpoints; retries do not duplicate the same notice.
+    p2.checkpoints.set(`${session.id}:openai`, { response: "r1", count: 1, prefix: "p", at: 1, owner: "o", disabled: false });
+    p2.resetCheckpoints(session.id);
+    assert.equal(p2.checkpoints.size, 0);
+    const withNotice1 = await p2.dynamicPromptPersisted(store, key, [m1, m2, m3], "DYN-IGNORED", "budget notice");
+    const withNotice2 = await p2.dynamicPromptPersisted(store, key, [m1, m2, m3], "DYN-IGNORED", "budget notice");
+    assert.deepEqual(withNotice2, withNotice1);
+    assert.equal(withNotice2.filter((m) => m.text === "budget notice").length, 1);
+
+    // Fork copies persisted dynamic snapshots; clearSessionHistory and deleteSession remove them.
+    const forked = await store.fork(session.id);
+    const forkedRecord = await store.dynamicPrompts(`${forked.id}:coding`);
+    assert(forkedRecord && Object.keys(forkedRecord.snapshots).length === 2);
+    await store.clearSessionHistory(session.id);
+    assert.equal(await store.dynamicPrompts(key), undefined);
+    await store.deleteSession(forked.id);
+    assert.equal(await store.dynamicPrompts(`${forked.id}:coding`), undefined);
+  } finally {
+    await store.close();
+  }
+});
+
+test("ACP folding preserves the latest persisted dynamic snapshot onto the fold block when its anchor is folded away", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const session = await store.newSession({ cwd: process.cwd(), title: "fold-dynamic" });
+    const key = `${session.id}:coding`;
+    const m1 = await store.append(session.id, { role: "user", text: "start task" });
+    const m2 = await store.append(session.id, { role: "assistant", calls: [{ id: "c1", name: "read", arguments: {} }] });
+    const m3 = await store.append(session.id, { role: "tool", callId: "c1", name: "read", text: "ok" });
+
+    const p1 = new Providers();
+    await p1.dynamicPromptPersisted(store, key, [m1, m2, m3], "DYN-ORIGINAL-EPIC");
+
+    // Case 1: m1..m2 folded into <acp-block id="b1">, no newer user turn yet (mid-turn tool loop).
+    // Even after a restart, b1 inherits DYN-ORIGINAL-EPIC verbatim instead of losing or replacing it.
+    const block1: Message = { role: "user", text: '<acp-block id="b1" messages="2" tier="1">\nsummary\n</acp-block>', at: 100 };
+    const p2 = new Providers();
+    const afterFold = await p2.dynamicPromptPersisted(store, key, [block1, m3], "DYN-SHOULD-NOT-REPLACE");
+    assert.deepEqual(afterFold.map((m) => [m.role, m.runtime, m.text]), [
+      ["user", undefined, block1.text],
+      ["user", "dynamic", "DYN-ORIGINAL-EPIC"],
+      ["tool", undefined, "ok"],
+    ]);
+
+    // Case 2: Turn 2 arrives -> b1 keeps DYN-ORIGINAL-EPIC and m4 gets DYN-TURN-2.
+    const m4 = await store.append(session.id, { role: "user", text: "turn 2" });
+    const turn2 = await p2.dynamicPromptPersisted(store, key, [block1, m3, m4], "DYN-TURN-2");
+    assert.deepEqual(turn2.map((m) => [m.role, m.runtime, m.text]), [
+      ["user", undefined, block1.text],
+      ["user", "dynamic", "DYN-ORIGINAL-EPIC"],
+      ["tool", undefined, "ok"],
+      ["user", undefined, "turn 2"],
+      ["user", "dynamic", "DYN-TURN-2"],
+    ]);
+
+    // Case 3: Fold earlier span into b2 while m4 (with DYN-TURN-2) survives -> b2 does NOT duplicate DYN-TURN-2.
+    const block2: Message = { role: "user", text: '<acp-block id="b2" messages="3" tier="2">\nsummary 2\n</acp-block>', at: 200 };
+    const p3 = new Providers();
+    const afterSecondFold = await p3.dynamicPromptPersisted(store, key, [block2, m4], "DYN-UNUSED");
+    assert.deepEqual(afterSecondFold.map((m) => [m.role, m.runtime, m.text]), [
+      ["user", undefined, block2.text],
+      ["user", undefined, "turn 2"],
+      ["user", "dynamic", "DYN-TURN-2"],
+    ]);
+  } finally {
+    await store.close();
+  }
+});
+
+test("Engine preserves byte-identical serialized prefix (including Epic BOOST dynamic snapshot) across full Engine restart", { timeout: 15000 }, async (t) => {
+  const store = await Store.open(":memory:");
+  const requests: any[] = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()));
+    res.setHeader("Content-Type", "text/event-stream");
+    res.end(
+      "data: " +
+        JSON.stringify({
+          choices: [{ index: 0, delta: { content: "reply-" + requests.length }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 1000, completion_tokens: 10 },
+        }) +
+        "\n\ndata: [DONE]\n\n",
+    );
+  });
+  let engine1: Engine | undefined;
+  let engine2: Engine | undefined;
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    await engine2?.close();
+    await engine1?.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await store.close();
+  });
+
+  const port = (server.address() as any).port;
+  const makeConfig = (systemSuffix = ""): any => ({
+    contextMode: "acp",
+    scenes: {
+      lightweight: ["p/deepseek-v4-flash/variant/niu-m"],
+      coding: ["p/deepseek-v4-flash/variant/niu-m"],
+      computer: ["p/deepseek-v4-flash/variant/niu-m"],
+    },
+    provider: {
+      p: {
+        api: "openai-completions",
+        baseURL: `http://127.0.0.1:${port}`,
+        models: {
+          "deepseek-v4-flash": {
+            reasoning: true,
+            modalities: { input: ["text", "image"] },
+            limit: { context: 128000, output: 8192 },
+            variants: { max: { reasoningEffort: "max" } },
+          },
+        },
+      },
+    },
+    ...(systemSuffix ? { systemPrompt: systemSuffix } : {}),
+  });
+  await store.put("config", makeConfig());
+  const session = await store.newSession({ cwd: process.cwd(), scene: "lightweight", model: "p/deepseek-v4-flash/variant/niu-m", ownerId: "owner" });
+
+  // Engine 1 executes Turn 1 with Epic BOOST enabled.
+  engine1 = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine1.employee.closed = true;
+  await engine1.run(session.id, { role: "user", text: "turn one" });
+  await engine1.close();
+  engine1 = undefined;
+
+  // Simulate full process restart: brand-new Engine + Providers sharing the same SQLite store.
+  engine2 = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine2.employee.closed = true;
+  await engine2.run(session.id, { role: "user", text: "turn two after restart" });
+
+  assert.equal(requests.length, 2);
+  // Turn 1's entire message prefix (system + turn 1 user + turn 1 dynamic snapshot with BOOST) must remain byte-identical in Turn 2!
+  assert.deepEqual(requests[1].messages.slice(0, requests[0].messages.length), requests[0].messages);
+  assert.equal(requests[1].prompt_cache_key, requests[0].prompt_cache_key);
+  assert.match(requests[0].messages[0].content, new RegExp(BOOST));
+  assert.match(requests[0].messages[2].content, new RegExp(BOOST));
+  assert.match(requests[1].messages[2].content, new RegExp(BOOST));
+  assert.match(requests[1].messages[5].content, new RegExp(BOOST));
 });

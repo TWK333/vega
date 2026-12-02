@@ -19,7 +19,7 @@ import { units, refName, archivedResult, governToolText, TOOL_OUTPUT_CONTEXT_MAX
 import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews } from "./previews";
-import { EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST } from "./prompt";
+import { EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, dynamicAnchor, BOOST } from "./prompt";
 import { buildCodeCheckpointLedger, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, isChromeNetworkErrorOutcome, phaseReceiptNext, specialistSystemPrompt, type PhaseRole } from "./agent-phase";
 import { buildPhaseContextBrief, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND } from "./phase-context";
 import { SUBAGENT_GUIDE, CHILD_DYNAMIC_TAIL, isAgentTool, formatAgentHandoff, inheritView, withoutOpenTail, reserveAgent, beginAgent, finishAgent, interruptAgent, cancelSessionAgents, resumeSessionAgents, takeReadyAgents, hasPendingAgents, awaitPendingAgents, waitUntilAgentReady, type AgentChild } from "./spawn-agent";
@@ -682,7 +682,7 @@ export class Engine {
       session.clientName = agent?.name;
       if (agent) session.ownerId ||= agent.userId;
       await this.store.saveSession(session);
-      this.providers.reset(key);
+      this.providers.resetCheckpoints(key);
       this.emit({ type: "execution_changed", session: key, data: session });
       return session;
     } finally {
@@ -1166,6 +1166,7 @@ export class Engine {
                   this.store.clearRowCache(session.id);
                   await this.store.run("DELETE FROM sessions WHERE id=?", session.id);
                   await this.store.remove("context-state", session.id);
+                  await this.store.deleteDynamicPrompts(session.id);
                   await this.store.remove(TASK_BRIEF_KIND, session.id);
                   await this.store.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + session.id);
                   this.providers.reset(session.id);
@@ -1223,6 +1224,7 @@ export class Engine {
                 for (const session of work) {
                   await this.store.run("DELETE FROM sessions WHERE id=?", session.id);
                   await this.store.remove("context-state", session.id);
+                  await this.store.deleteDynamicPrompts(session.id);
                   this.providers.reset(session.id);
                 }
                 await employee.clearWork();
@@ -1251,6 +1253,7 @@ export class Engine {
       const current = await this.store.session(session);
       current.turnInProgress = false;
       await this.store.saveSession(current);
+      await this.store.deleteDynamicPrompts(session);
       return this.store.append(session, { ...mark, role: "assistant", notice: true, newSession: true, text: NEW_SESSION_NOTICE });
     });
     this.providers.reset(session);
@@ -1314,7 +1317,7 @@ export class Engine {
   }
   async compact(tools: Tools, model: Model, system: string, force = false, dynamic = "") {
     const ctx = tools.context,
-      runtime = this.providers.dynamicPrompt(ctx.dynamicKey, await ctx.promptView(), dynamic, "", tools.mcpPrompt);
+      runtime = await this.providers.dynamicPromptPersisted(this.store, ctx.dynamicKey, await ctx.promptView(), dynamic, "", tools.mcpPrompt);
     await ctx.configure(
             model.contextWindow,
             Math.min(model.maxOutputTokens, model.contextWindow / 4),
@@ -1363,7 +1366,7 @@ export class Engine {
       };
       const receipt = await ctx.emergency(force, summarize);
       if (receipt.status === "applied") {
-        this.providers.reset(tools.session.id);
+        this.providers.resetCheckpoints(tools.session.id);
         this.emit({
           type: "compacted",
           session: tools.session.id,
@@ -1492,7 +1495,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 topic: "automatic checkpoint",
               },
             ]);
-      this.providers.reset(tools.session.id);
+      this.providers.resetCheckpoints(tools.session.id);
       this.emit({
         type: "compacted",
         session: tools.session.id,
@@ -1503,7 +1506,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       tools.signal.throwIfAborted();
       const receipt = await ctx.emergency(true);
       if (receipt.status !== "applied") throw error;
-      this.providers.reset(tools.session.id);
+      this.providers.resetCheckpoints(tools.session.id);
       this.emit({
         type: "compacted",
         session: tools.session.id,
@@ -1824,7 +1827,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         if (epic) stable += "\n\n" + BOOST;
         session.frozenSystem = stable;
         session.boostFrozen = epic;
-        if (legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt || legacyCodeSearchPrompt || legacyBrowserDispatchPrompt) this.providers.reset(key);
+        if (legacyPrinciples || legacyEmployeePrompt || legacyChromePrompt || legacyCodeSearchPrompt || legacyBrowserDispatchPrompt) this.providers.resetCheckpoints(key);
         await this.store.saveSession(session);
       }
       stable = session.frozenSystem + (!session.phaseRole && employee && !session.taskId ? "\n" + EMPLOYEE_CONTINUITY_RULES : "");
@@ -1963,7 +1966,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           config = latest;
           session.model = primary;
           failed.clear();
-          this.providers.reset(key);
+          this.providers.resetCheckpoints(key);
           await this.store.saveSession(session);
           emit("scene", { scene: session.scene, model: primary, reconfigured: true });
         } else if (seen === undefined && !sceneModels(latest, session.scene!).includes(session.model!) && primary) {
@@ -2059,9 +2062,12 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             };
           }));
         };
+        let phaseNoticeSent = false;
         const projectView = async (notice = "") => {
-          const combinedNotice = [phaseNotice, notice].filter(Boolean).join("\n");
-          const rows = this.providers.dynamicPrompt(dynamicKey, await prepareView(), dynamic, combinedNotice, tools!.mcpPrompt);
+          const extraNotice = !phaseNoticeSent ? phaseNotice : "";
+          const combinedNotice = [extraNotice, notice].filter(Boolean).join("\n");
+          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, await prepareView(), dynamic, combinedNotice, tools!.mcpPrompt);
+          if (extraNotice) phaseNoticeSent = true;
           if (session!.employeeId) for (const row of rows) {
             if (row.runtime !== "dynamic") continue;
             for (const match of (row.text || "").matchAll(/已载入正文，不要再读取同一 SKILL\.md：\n<skill>\n([\s\S]*?)\n<\/skill>/g)) redact.add(match[1]);
@@ -2119,7 +2125,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             if (e.kind === "empty" && !emptyRecovered) {
               emptyRecovered = true;
               outputRecovery ||= recoveryModel(model);
-              this.providers.reset(key);
+              this.providers.resetCheckpoints(key);
               view = await projectView();
               emit("retry", { reason: "模型未返回正文或工具调用，正在恢复一次；不会重放历史工具操作", attempt: attempt + 1 });
               continue;
@@ -2133,7 +2139,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               await tools.context.trimOldImages()
             ) {
               trimRecovered = true;
-              this.providers.reset(key);
+              this.providers.resetCheckpoints(key);
               view = await projectView();
               emit("retry", {
                 contextRecovery: true,
@@ -2149,7 +2155,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               view.some((m) => m.videos?.length)
             ) {
               this.videoNativeFallback.add(key);
-              this.providers.reset(key);
+              this.providers.resetCheckpoints(key);
               view = await projectView();
               emit("retry", {
                 contextRecovery: true,
@@ -2176,7 +2182,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 outcome = await this.recoverInvalidImages(key, canonicalView, "drop");
               }
               if (outcome) {
-                this.providers.reset(key);
+                this.providers.resetCheckpoints(key);
                 view = await projectView();
                 emit("retry", {
                   contextRecovery: true,
@@ -2200,7 +2206,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               outputRecovered = true;
               outputRecovery = recoveryModel(model);
               if (outputRecovery) {
-                this.providers.reset(key);
+                this.providers.resetCheckpoints(key);
                 view = await projectView();
                 emit("retry", {
                   reason:
@@ -2246,7 +2252,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             effortGovernor.reset();
             model = await this.catalog.resolve(config, next);
             await this.compact(tools, model, system, false, dynamic);
-            this.providers.reset(key);
+            this.providers.resetCheckpoints(key);
             view = await projectView();
             emit("scene", {
               scene: session.scene,
@@ -3251,8 +3257,29 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       abort: new AbortController(),
     };
     beginAgent(session.id, child);
-    for (const row of [...view, ...suffix])
+    const parentDynamics = view.length ? await this.store.dynamicPrompts(tools.context.dynamicKey) : undefined;
+    const childSnapshots: Record<string, Message[]> = {};
+    let childLatest: string | undefined;
+    for (let i = 0; i < view.length; i++) {
+      const row = view[i];
+      const oldAnchor = dynamicAnchor(row, i);
+      const saved = await this.store.append(stage.id, { ...row, seq: undefined, at: undefined });
+      const inherited = parentDynamics?.snapshots?.[oldAnchor];
+      if (inherited?.length) {
+        childSnapshots[dynamicAnchor(saved, i)] = structuredClone(inherited);
+        const primary = inherited.find((m) => m.runtime === "dynamic" && !m.name && typeof m.text === "string" && m.text.length > 0)?.text;
+        if (primary) childLatest = primary;
+      }
+    }
+    for (const row of suffix)
       await this.store.append(stage.id, { ...row, seq: undefined, at: undefined });
+    if (Object.keys(childSnapshots).length) {
+      const childDynamicKey = stage.scene ? `${stage.id}:${stage.scene}` : stage.id;
+      await this.store.saveDynamicPrompts(childDynamicKey, {
+        snapshots: childSnapshots,
+        ...(childLatest ? { latest: childLatest } : {}),
+      });
+    }
     void this.runSpawned(session.id, child, message);
     return { path: child.path, status: "pending_init", sessionId: stage.id };
   }

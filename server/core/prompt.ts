@@ -171,19 +171,77 @@ export function boostPrompts(system: string, dynamic: string, frozen: boolean, c
   return { system, dynamic };
 }
 
+export type DynamicPromptMeta = {
+  /** Latest non-empty primary dynamic prompt text (preserved onto fold blocks like Nova context.rs:704-710). */
+  latest?: string;
+};
+
+/** Stable per-message anchor key for dynamic snapshots (`seq:at`, or ACP fold block ID). */
+export function dynamicAnchor(m: Message, index: number): string {
+  if (m.seq !== undefined) return `${m.seq}:${m.at ?? ""}`;
+  const blockId = /^<acp-block\s+id="([^"]+)"/.exec(m.text || "")?.[1];
+  if (blockId) return `block:${blockId}`;
+  return "position:" + index;
+}
+
+function primaryDynamicText(rows?: Message[]): string | undefined {
+  return rows?.find((m) => m.runtime === "dynamic" && !m.name && typeof m.text === "string" && m.text.length > 0)?.text;
+}
+
 /** Pin runtime snapshots after their user turn; notices append, and canonical history stays untouched. */
-export function attachDynamic(messages: Message[], text: string, snapshots = new Map<string, Message[]>(), notice = "", mcpCatalog?: string): Message[] {
-  const anchors = messages.map((m, i) => m.seq === undefined ? "position:" + i : `${m.seq}:${m.at ?? ""}`);
+export function attachDynamic(
+  messages: Message[],
+  text: string,
+  snapshots = new Map<string, Message[]>(),
+  notice = "",
+  mcpCatalog?: string,
+  meta?: DynamicPromptMeta,
+): Message[] {
+  const anchors = messages.map((m, i) => dynamicAnchor(m, i));
   const live = new Set(anchors.length ? anchors : ["empty"]);
-  for (const key of snapshots.keys()) if (!live.has(key)) snapshots.delete(key);
   // Scene rules change at the committed switch, not retroactively at the original user message.
   const boundary = messages.findLastIndex(m => (m.role === "user" && m.runtime !== "dynamic" && m.runtime !== "turn_aborted") ||
     (m.role === "tool" && ["switch_scene", "code_agent", "browser_agent"].includes(m.name || "") && !m.error));
   const anchor = anchors[boundary < 0 ? messages.length - 1 : boundary] ?? "empty";
-  if (text && !snapshots.has(anchor)) snapshots.set(anchor, [{ role: "user", text, runtime: "dynamic" }]);
+  // Preserve the latest dynamic prompt onto the last fold block if folding removed its original anchor (Nova context.rs:704-710).
+  let latestKnown = meta?.latest;
+  if (!latestKnown) {
+    for (const rows of snapshots.values()) {
+      const candidate = primaryDynamicText(rows);
+      if (candidate) latestKnown = candidate;
+    }
+  }
+  if (latestKnown) {
+    let latestSurviving: string | undefined;
+    for (const key of anchors) {
+      const candidate = primaryDynamicText(snapshots.get(key));
+      if (candidate) latestSurviving = candidate;
+    }
+    const lastBlockIndex = anchors.findLastIndex((key) => key.startsWith("block:"));
+    const newerTurnWillAttach = boundary > lastBlockIndex && !!text && !snapshots.has(anchor);
+    if (latestSurviving !== latestKnown && lastBlockIndex >= 0 && !newerTurnWillAttach) {
+      const blockKey = anchors[lastBlockIndex];
+      const existing = snapshots.get(blockKey) || [];
+      if (!primaryDynamicText(existing)) {
+        snapshots.set(blockKey, [{ role: "user", text: latestKnown, runtime: "dynamic" }, ...existing]);
+      }
+    }
+  }
+  for (const key of snapshots.keys()) if (!live.has(key)) snapshots.delete(key);
+  if (text && !snapshots.has(anchor)) {
+    snapshots.set(anchor, [{ role: "user", text, runtime: "dynamic" }]);
+    if (meta) meta.latest = text;
+  } else if (meta && !meta.latest && latestKnown) {
+    meta.latest = latestKnown;
+  }
   const last = anchors.at(-1) ?? "empty";
   const append = (message: Message) => snapshots.set(last, [...(snapshots.get(last) || []), message]);
-  if (notice) append({ role: "user", text: notice, runtime: "dynamic" });
+  if (notice) {
+    const existing = snapshots.get(last) || [];
+    if (!existing.some((m) => m.runtime === "dynamic" && !m.name && m.text === notice)) {
+      append({ role: "user", text: notice, runtime: "dynamic" });
+    }
+  }
   if (mcpCatalog !== undefined) {
     // Append catalog revisions at the tail; replacing the user anchor would break Responses continuation.
     const previous = [...live].flatMap(key => snapshots.get(key) || []).findLast(m => m.name === "mcp_catalog")?.text;

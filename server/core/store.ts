@@ -25,6 +25,11 @@ const usageTotals = (row: Obj) => ({
 });
 /** Unread counts stop here (the badge shows 99+). */
 export const UNREAD_MAX = 100;
+export const DYNAMIC_PROMPTS_KIND = "dynamic-prompts";
+export type DynamicPromptRecord = {
+  snapshots: Record<string, Message[]>;
+  latest?: string;
+};
 export type Part = { type: string; [key: string]: any };
 export type Message = {
   seq?: number;
@@ -322,6 +327,34 @@ export class Store {
   }
   async remove(kind: string, key: string) { await this.run("DELETE FROM objects WHERE kind=? AND id=?", kind, key); }
   async removeKind(kind: string) { await this.run("DELETE FROM objects WHERE kind=?", kind); }
+  async dynamicPrompts(key: string): Promise<DynamicPromptRecord | undefined> {
+    return this.object<DynamicPromptRecord>(DYNAMIC_PROMPTS_KIND, key);
+  }
+  async saveDynamicPrompts(key: string, record: DynamicPromptRecord) {
+    await this.save(DYNAMIC_PROMPTS_KIND, key, record);
+  }
+  async deleteDynamicPrompts(session: string) {
+    await this.run("DELETE FROM objects WHERE kind=? AND (id=? OR id LIKE ?)", DYNAMIC_PROMPTS_KIND, session, session + ":%");
+  }
+  async copyDynamicPrompts(fromSession: string, toSession: string, rewrite?: (text: string) => string) {
+    const rows = (await this.all(
+      "SELECT id,data FROM objects WHERE kind=? AND (id=? OR id LIKE ?)",
+      DYNAMIC_PROMPTS_KIND,
+      fromSession,
+      fromSession + ":%",
+    )) as { id: string; data: string }[];
+    for (const row of rows) {
+      if (row.id !== fromSession && !row.id.startsWith(fromSession + ":")) continue;
+      const targetId = toSession + row.id.slice(fromSession.length);
+      const data = rewrite ? rewrite(row.data) : row.data;
+      await this.run(
+        "INSERT INTO objects VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",
+        DYNAMIC_PROMPTS_KIND,
+        targetId,
+        data,
+      );
+    }
+  }
   async blob(mime: string, data: Uint8Array) {
     const key = id("blob-");
     await this.run("INSERT INTO blobs VALUES(?,?,?,?)", key, mime, data, Date.now());
@@ -407,6 +440,7 @@ export class Store {
   async deleteSession(key: string) {
     for (const s of await this.sessionFamily(key)) {
       this.rowCache.delete(s.id);
+      await this.deleteDynamicPrompts(s.id);
       await this.run("DELETE FROM sessions WHERE id=?", s.id);
       await this.files.remove(this.files.dir(s));
     }
@@ -422,6 +456,7 @@ export class Store {
       // 已读位置是按 seq 记的：新历史从 1 重新数，旧位置留着会让以后的未读永远算成 0。
       await this.run("DELETE FROM objects WHERE kind='read' AND id LIKE ?", "%/" + key);
       await this.remove("context-state", key);
+      await this.deleteDynamicPrompts(key);
       const session = await this.session(key);
       session.turnInProgress = false;
       await this.saveSession(session);
@@ -614,6 +649,7 @@ export class Store {
       for (const m of await this.messages(key)) await this.append(copy.id, JSON.parse(moved(JSON.stringify(m))));
       await this.run("INSERT INTO blob_access SELECT blob_id,? FROM blob_access WHERE session=?", copy.id, key);
       await this.run("INSERT INTO folds SELECT ?,id,data FROM folds WHERE session=?", copy.id, key);
+      await this.copyDynamicPrompts(key, copy.id, moved);
       const state = await this.object<any>("context-state", key);
       if (state)
         await this.save("context-state", copy.id, { ...state, model: "", anchor: undefined, calibration: 1, lastUsage: undefined, baseline: 0, nudgeShown: 0, shownByTier: [0, 0, 0, 0] });
