@@ -931,12 +931,12 @@ onBeforeUnmount(() => {
     <!-- 右侧主区：我的网页预览 -->
     <section v-if="activeSection === 'previews'" class="drive-main">
       <div class="drive-toolbar">
-        <div class="crumb-bar">
+        <div class="crumb-bar preview-crumb-bar">
           <span class="preview-section-title">
             <Icon name="globe" :size="15" />
             <strong>我的网页预览</strong>
           </span>
-          <span class="pill hide-mobile">安全静态快照 · 独立存档</span>
+          <span class="pill preview-section-pill">安全静态快照 · 独立存档</span>
         </div>
         <div class="toolbar-right">
           <div class="search-box">
@@ -1009,59 +1009,61 @@ onBeforeUnmount(() => {
               来源任务：{{ item.taskTitle || group.taskTitle }}
             </p>
 
-            <!-- 多版本切换器 -->
-            <div v-if="group.versions.length > 1" class="preview-version-bar">
-              <label class="version-label">
-                <span>版本（共 {{ group.versions.length }} 个）</span>
-                <select
-                  class="version-select"
-                  :value="item.id"
-                  aria-label="切换预览版本"
-                  @change="selectPreviewVersion(group.key, $event.target.value)"
+            <div class="preview-card-foot">
+              <!-- 多版本切换器 -->
+              <div v-if="group.versions.length > 1" class="preview-version-bar">
+                <label class="version-label">
+                  <span>版本（共 {{ group.versions.length }} 个）</span>
+                  <select
+                    class="version-select"
+                    :value="item.id"
+                    aria-label="切换预览版本"
+                    @change="selectPreviewVersion(group.key, $event.target.value)"
+                  >
+                    <option v-for="ver in group.versions" :key="ver.id" :value="ver.id">
+                      v{{ ver.version }}{{ ver.id === group.latestId ? "（最新）" : "" }} · {{ formatFileTime(ver.createdAt) }}{{ ver.title && ver.title !== item.title ? " · " + ver.title : "" }}
+                    </option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="preview-stats-row">
+                <span class="pill mono">{{ item.entry || "index.html" }}</span>
+                <span class="pill">{{ item.fileCount }} 个文件</span>
+                <span class="pill">{{ formatBytes(item.totalBytes) }}</span>
+              </div>
+
+              <div class="preview-card-actions">
+                <a
+                  v-if="item.exists"
+                  class="button-link sm preview-open-btn"
+                  :href="item.url"
+                  target="_blank"
+                  rel="noopener"
                 >
-                  <option v-for="ver in group.versions" :key="ver.id" :value="ver.id">
-                    v{{ ver.version }}{{ ver.id === group.latestId ? "（最新）" : "" }} · {{ formatFileTime(ver.createdAt) }} · {{ ver.title }}
-                  </option>
-                </select>
-              </label>
-            </div>
-
-            <div class="preview-stats-row">
-              <span class="pill mono">{{ item.entry || "index.html" }}</span>
-              <span class="pill">{{ item.fileCount }} 个文件</span>
-              <span class="pill">{{ formatBytes(item.totalBytes) }}</span>
-            </div>
-
-            <div class="preview-card-actions">
-              <a
-                v-if="item.exists"
-                class="button-link sm preview-open-btn"
-                :href="item.url"
-                target="_blank"
-                rel="noopener"
-              >
-                <Icon name="external" :size="14" /><span>打开预览</span>
-              </a>
-              <span v-else class="hint">快照文件已不存在</span>
-              <a
-                v-if="item.exists"
-                class="button-link sm"
-                :href="'/api/me/workspace/previews/' + encodeURIComponent(item.id) + '/zip'"
-                :download="(item.title || item.id) + '.zip'"
-                title="打包下载当前所选版本的静态文件 (ZIP)"
-              >
-                <Icon name="download" :size="14" /><span>下载源码</span>
-              </a>
-              <button
-                v-if="canWrite"
-                type="button"
-                class="icon sm danger-text preview-del-btn"
-                :title="group.versions.length > 1 ? `删除当前版本 (v${item.version})` : '删除该网页预览'"
-                aria-label="删除网页预览"
-                @click="openDeletePreviewModal(item)"
-              >
-                <Icon name="trash" :size="14" />
-              </button>
+                  <Icon name="external" :size="14" /><span>打开预览</span>
+                </a>
+                <span v-else class="hint">快照文件已不存在</span>
+                <a
+                  v-if="item.exists"
+                  class="button-link sm"
+                  :href="'/api/me/workspace/previews/' + encodeURIComponent(item.id) + '/zip'"
+                  :download="(item.title || item.id) + '.zip'"
+                  title="打包下载当前所选版本的静态文件 (ZIP)"
+                >
+                  <Icon name="download" :size="14" /><span>下载源码</span>
+                </a>
+                <button
+                  v-if="canWrite"
+                  type="button"
+                  class="icon sm danger-text preview-del-btn"
+                  :title="group.versions.length > 1 ? `删除当前版本 (v${item.version})` : '删除该网页预览'"
+                  aria-label="删除网页预览"
+                  @click="openDeletePreviewModal(item)"
+                >
+                  <Icon name="trash" :size="14" />
+                </button>
+              </div>
             </div>
           </article>
         </div>
@@ -1983,12 +1985,11 @@ onBeforeUnmount(() => {
   background: var(--surface);
   overflow: hidden;
   cursor: pointer;
-  transition: border-color .14s, box-shadow .14s, transform .14s;
+  transition: border-color .14s, box-shadow .14s;
 }
 .grid-card:hover {
   border-color: var(--border-strong);
   box-shadow: var(--sh-sm);
-  transform: translateY(-1px);
 }
 .grid-card.selected, .grid-card.active {
   border-color: var(--accent);
@@ -2372,6 +2373,9 @@ onBeforeUnmount(() => {
 .delete-list li { display: flex; align-items: center; gap: 8px; min-width: 0; }
 
 /* 我的网页预览 */
+.preview-crumb-bar {
+  gap: 10px;
+}
 .preview-section-title {
   display: inline-flex;
   align-items: center;
@@ -2380,6 +2384,12 @@ onBeforeUnmount(() => {
   color: var(--text);
 }
 .preview-section-title .icon-svg { color: var(--accent); }
+.preview-section-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+}
 .preview-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr));
@@ -2393,12 +2403,11 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border);
   border-radius: 13px;
   background: var(--surface);
-  transition: border-color .14s, box-shadow .14s, transform .14s;
+  transition: border-color .14s, box-shadow .14s;
 }
 .preview-card:hover {
   border-color: var(--border-strong);
   box-shadow: var(--sh-sm);
-  transform: translateY(-1px);
 }
 .preview-card-head {
   display: flex;
@@ -2426,22 +2435,35 @@ onBeforeUnmount(() => {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.preview-card-foot {
+  display: grid;
+  gap: 10px;
+  margin-top: auto;
+  min-width: 0;
+}
 .preview-version-bar {
   display: grid;
   gap: 4px;
+  min-width: 0;
 }
 .version-label {
   display: grid;
-  gap: 4px;
+  gap: 5px;
+  min-width: 0;
   font-size: 11.5px;
   color: var(--muted);
 }
 .version-select {
   width: 100%;
-  min-height: 30px;
-  padding: 4px 28px 4px 9px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 30px 4px 10px;
   font-size: 12px;
   background-color: var(--bg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .preview-card-meta {
   display: flex;
@@ -2468,8 +2490,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: auto;
-  padding-top: 4px;
+  padding-top: 12px;
   border-top: 1px solid var(--border);
 }
 .preview-open-btn {
@@ -2521,6 +2542,9 @@ onBeforeUnmount(() => {
   .list-head, .list-row { grid-template-columns: 32px minmax(0, 1fr) 80px 120px; }
   .col-time { display: none; }
   .col-ops { opacity: 1; }
+}
+@media (max-width: 767px) {
+  .preview-section-pill { display: none; }
 }
 @media (max-width: 640px) {
   .drive-toolbar { padding: 8px 12px; }

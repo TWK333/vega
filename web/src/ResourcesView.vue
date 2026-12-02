@@ -39,45 +39,29 @@ async function copyExtensionsUrl() {
 </script>
 
 <template>
-  <PageHeader title="资源" subtitle="牵牛星计划（Altair）本地客户端与 Chrome 扩展下载" />
+  <PageHeader title="资源" subtitle="牵牛星计划 · 客户端与 Chrome 扩展" />
   <div class="page-scroll resources-page">
     <div class="resources-container">
       <!-- 牵牛星计划 Hero -->
       <section class="altair-hero" aria-labelledby="altair-heading">
-        <div class="hero-constellation" aria-hidden="true">
-          <svg viewBox="0 0 320 180" fill="none">
-            <defs>
-              <linearGradient id="altair-bridge" x1="48" y1="128" x2="272" y2="52" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stop-color="#9cc0ff" stop-opacity="0.2" />
-                <stop offset="50%" stop-color="#ffffff" stop-opacity="0.9" />
-                <stop offset="100%" stop-color="#ffd999" stop-opacity="0.95" />
-              </linearGradient>
-            </defs>
-            <path d="M48 128 Q 160 44 272 52" stroke="url(#altair-bridge)" stroke-width="1.6" stroke-dasharray="4 4" />
-            <circle cx="48" cy="128" r="14" fill="#7aa7ff" fill-opacity="0.16" />
-            <circle cx="48" cy="128" r="4.5" fill="#d9e7ff" />
-            <circle cx="272" cy="52" r="20" fill="#ffd999" fill-opacity="0.16" />
-            <circle cx="272" cy="52" r="5.5" fill="#fff0cc" />
-            <circle cx="118" cy="76" r="1.5" fill="#ffffff" fill-opacity="0.55" />
-            <circle cx="204" cy="126" r="1.8" fill="#ffffff" fill-opacity="0.45" />
-            <circle cx="240" cy="108" r="1.2" fill="#ffffff" fill-opacity="0.4" />
-            <circle cx="88" cy="40" r="1.3" fill="#ffffff" fill-opacity="0.35" />
-            <text x="48" y="156" text-anchor="middle" fill="#b7ccf8" font-size="11" font-weight="500">Vega · 织女星</text>
-            <text x="272" y="84" text-anchor="middle" fill="#ffe7ba" font-size="11" font-weight="600">Altair · 牵牛星</text>
-          </svg>
-        </div>
+        <div class="hero-ambient" aria-hidden="true"></div>
 
         <div class="hero-content">
           <div class="hero-kicker">
             <span class="kicker-star" aria-hidden="true">✦</span>
-            <span>Altair · 牵牛星计划</span>
-            <span class="kicker-sep" aria-hidden="true">·</span>
-            <span>织女星本地执行端</span>
+            <span>VEGA</span>
+            <span class="kicker-line" aria-hidden="true"></span>
+            <span>ALTAIR</span>
           </div>
-          <h1 id="altair-heading">牵牛星计划客户端</h1>
-          <p class="hero-desc">
-            配合「Vega · 织女星计划」打造。在需要执行任务的电脑上运行牵牛星客户端，即可安全连接该电脑的文件、终端与浏览器；手机和平板通过网页选择已授权的在线电脑，无需安装客户端。
-          </p>
+
+          <h1 id="altair-heading">牵牛星计划</h1>
+
+          <blockquote class="hero-poem">
+            <p class="poem-lines">迢迢牵牛星，皎皎河汉女。</p>
+            <footer class="poem-source">——《古诗十九首》</footer>
+          </blockquote>
+
+          <p class="hero-tagline">织女居云端，牵牛守本机，隔汉相通。</p>
 
           <div class="hero-actions">
             <a
@@ -86,17 +70,150 @@ async function copyExtensionsUrl() {
               :download="recommended.file + '.zip'"
               :aria-label="'推荐下载 ' + recommended.name + ' ' + recommended.arch + ' 牵牛星客户端安装包'"
             >
-              <Icon name="download" :size="16" />
-              <span>下载推荐版本 · {{ recommended.name }} ({{ recommended.arch }})</span>
+              <Icon name="download" :size="15" />
+              <span>下载牵牛星 · {{ recommended.name }} ({{ recommended.arch }})</span>
             </a>
-            <a class="hero-ghost-btn" href="#all-platforms">查看全部平台</a>
+            <a class="hero-ghost-btn" href="#all-platforms">全部平台</a>
           </div>
+        </div>
 
-          <ul class="hero-highlights">
-            <li><Icon name="check" :size="14" />本机文件、终端与桌面直连</li>
-            <li><Icon name="check" :size="14" />云端与各客户端共享浏览器登录态</li>
-            <li><Icon name="check" :size="14" />独立站点包 · 网页一键设备授权</li>
-          </ul>
+        <div class="hero-constellation" aria-hidden="true">
+          <svg viewBox="0 0 480 260" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <!-- 银汉柔光 -->
+              <linearGradient id="milky-band" x1="88" y1="254" x2="396" y2="8" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#8bb4f8" stop-opacity="0" />
+                <stop offset="28%" stop-color="#b8d0ff" stop-opacity="0.18" />
+                <stop offset="54%" stop-color="#e5ecff" stop-opacity="0.25" />
+                <stop offset="80%" stop-color="#f2ddb4" stop-opacity="0.16" />
+                <stop offset="100%" stop-color="#f2ddb4" stop-opacity="0" />
+              </linearGradient>
+
+              <!-- 双星渡汉弧光 -->
+              <linearGradient id="star-bridge" x1="124" y1="96" x2="354" y2="158" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#9dc4ff" stop-opacity="0.96" />
+                <stop offset="48%" stop-color="#ffffff" stop-opacity="0.96" />
+                <stop offset="100%" stop-color="#f6d28b" stop-opacity="0.98" />
+              </linearGradient>
+              <linearGradient id="star-bridge-soft" x1="124" y1="96" x2="354" y2="158" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#9dc4ff" stop-opacity="0.16" />
+                <stop offset="50%" stop-color="#e6eeff" stop-opacity="0.46" />
+                <stop offset="100%" stop-color="#f6d28b" stop-opacity="0.2" />
+              </linearGradient>
+
+              <!-- 织女月白光晕 -->
+              <radialGradient id="vega-halo" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#eef5ff" stop-opacity="0.96" />
+                <stop offset="28%" stop-color="#9cc4ff" stop-opacity="0.48" />
+                <stop offset="65%" stop-color="#6fa3f7" stop-opacity="0.13" />
+                <stop offset="100%" stop-color="#6fa3f7" stop-opacity="0" />
+              </radialGradient>
+
+              <!-- 牵牛鎏金光晕 -->
+              <radialGradient id="altair-halo" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#fff9eb" stop-opacity="0.98" />
+                <stop offset="28%" stop-color="#f6d186" stop-opacity="0.5" />
+                <stop offset="65%" stop-color="#e6b05c" stop-opacity="0.15" />
+                <stop offset="100%" stop-color="#e6b05c" stop-opacity="0" />
+              </radialGradient>
+
+              <filter id="milky-blur" x="-20%" y="-20%" width="140%" height="140%">
+                <feGaussianBlur stdDeviation="15" />
+              </filter>
+            </defs>
+
+            <!-- 浑天星轨底纹 -->
+            <circle cx="240" cy="130" r="112" stroke="#c8dcff" stroke-opacity="0.09" stroke-width="0.75" stroke-dasharray="2 6" />
+            <circle cx="240" cy="130" r="72" stroke="#e4d6b8" stroke-opacity="0.08" stroke-width="0.7" />
+            <path d="M24 206 Q 238 118 456 46" stroke="#c8dcff" stroke-opacity="0.06" stroke-width="0.75" />
+
+            <!-- 银汉（银河斜贯两星之间） -->
+            <g filter="url(#milky-blur)">
+              <path d="M106 256 C 192 190, 266 116, 372 4" stroke="url(#milky-band)" stroke-width="64" stroke-linecap="round" />
+            </g>
+            <g fill="#e6efff">
+              <circle cx="164" cy="216" r="0.9" fill-opacity="0.48" />
+              <circle cx="188" cy="192" r="1.2" fill-opacity="0.54" />
+              <circle cx="206" cy="172" r="0.8" fill-opacity="0.4" />
+              <circle cx="220" cy="148" r="1.1" fill-opacity="0.5" />
+              <circle cx="234" cy="136" r="0.7" fill-opacity="0.38" />
+              <circle cx="252" cy="120" r="1.3" fill-opacity="0.56" />
+              <circle cx="268" cy="98" r="0.9" fill-opacity="0.44" />
+              <circle cx="288" cy="82" r="1.1" fill-opacity="0.48" />
+              <circle cx="310" cy="58" r="0.8" fill-opacity="0.42" />
+              <circle cx="336" cy="34" r="1.2" fill-opacity="0.46" />
+              <circle cx="176" cy="176" r="0.7" fill-opacity="0.34" />
+              <circle cx="246" cy="156" r="0.8" fill-opacity="0.36" />
+              <circle cx="276" cy="118" r="0.7" fill-opacity="0.36" />
+              <circle cx="298" cy="64" r="0.7" fill-opacity="0.34" />
+              <circle cx="48" cy="48" r="1.1" fill-opacity="0.38" />
+              <circle cx="24" cy="124" r="0.9" fill-opacity="0.32" />
+              <circle cx="62" cy="198" r="0.9" fill-opacity="0.3" />
+              <circle cx="426" cy="88" r="1.1" fill-opacity="0.38" />
+              <circle cx="436" cy="218" r="0.9" fill-opacity="0.32" />
+            </g>
+            <text x="252" y="142" text-anchor="middle" fill="#dbe6ff" fill-opacity="0.28" font-size="11.5" letter-spacing="5" class="svg-serif">银 汉</text>
+
+            <!-- 鹊桥星轨 -->
+            <path d="M124 96 C 202 54, 286 88, 354 158" stroke="url(#star-bridge)" stroke-width="5.5" stroke-opacity="0.15" stroke-linecap="round" />
+            <path d="M124 96 C 202 54, 286 88, 354 158" stroke="url(#star-bridge)" stroke-width="1.3" stroke-opacity="0.88" stroke-linecap="round" />
+            <path d="M124 96 C 192 148, 276 180, 354 158" stroke="url(#star-bridge-soft)" stroke-width="0.95" stroke-dasharray="2.5 5" stroke-linecap="round" />
+            <g class="bridge-motes">
+              <circle cx="178" cy="79" r="1.5" fill="#d9e8ff" fill-opacity="0.88" />
+              <circle cx="232" cy="80" r="2" fill="#ffffff" fill-opacity="0.94" />
+              <circle cx="284" cy="100" r="1.6" fill="#ffebc2" fill-opacity="0.9" />
+              <circle cx="324" cy="129" r="1.4" fill="#f7d58f" fill-opacity="0.85" />
+            </g>
+
+            <!-- 天琴座 · 织女伴星 -->
+            <g stroke="#9dc4ff" stroke-opacity="0.36" stroke-width="0.85">
+              <line x1="124" y1="96" x2="96" y2="73" />
+              <line x1="124" y1="96" x2="110" y2="117" />
+              <line x1="110" y1="117" x2="79" y2="134" />
+              <line x1="79" y1="134" x2="100" y2="149" />
+              <line x1="100" y1="149" x2="129" y2="130" />
+              <line x1="129" y1="130" x2="110" y2="117" />
+            </g>
+            <g fill="#cfe2ff">
+              <circle cx="96" cy="73" r="1.6" fill-opacity="0.74" />
+              <circle cx="110" cy="117" r="1.7" fill-opacity="0.78" />
+              <circle cx="79" cy="134" r="1.9" fill-opacity="0.8" />
+              <circle cx="100" cy="149" r="1.8" fill-opacity="0.78" />
+              <circle cx="129" cy="130" r="1.5" fill-opacity="0.7" />
+            </g>
+
+            <!-- 织女星 · Vega -->
+            <g class="star-vega">
+              <circle cx="124" cy="96" r="38" fill="url(#vega-halo)" />
+              <path d="M124 77 L125.8 94.2 L143 96 L125.8 97.8 L124 115 L122.2 97.8 L105 96 L122.2 94.2 Z" fill="#eef5ff" fill-opacity="0.92" />
+              <circle cx="124" cy="96" r="3.6" fill="#ffffff" />
+            </g>
+            <text x="124" y="42" text-anchor="middle" fill="#f0f6ff" font-size="16" letter-spacing="4" class="svg-serif">织女</text>
+            <text x="124" y="59" text-anchor="middle" fill="#aec9f7" font-size="10.5" letter-spacing="1.5" class="svg-caption">VEGA · 云端</text>
+
+            <!-- 天鹰座 · 河鼓三星（扁担星） -->
+            <g stroke="#f5cf86" stroke-opacity="0.48" stroke-width="0.9">
+              <line x1="322" y1="141" x2="354" y2="158" />
+              <line x1="354" y1="158" x2="383" y2="178" />
+              <line x1="354" y1="158" x2="408" y2="135" stroke-opacity="0.22" />
+              <line x1="322" y1="141" x2="296" y2="184" stroke-opacity="0.2" />
+            </g>
+            <g fill="#fce2ad">
+              <circle cx="322" cy="141" r="2.3" fill-opacity="0.88" />
+              <circle cx="383" cy="178" r="2" fill-opacity="0.84" />
+              <circle cx="408" cy="135" r="1.4" fill-opacity="0.48" />
+              <circle cx="296" cy="184" r="1.4" fill-opacity="0.44" />
+            </g>
+
+            <!-- 牵牛星 · Altair -->
+            <g class="star-altair">
+              <circle cx="354" cy="158" r="42" fill="url(#altair-halo)" />
+              <path d="M354 137 L356 156 L375 158 L356 160 L354 179 L352 160 L333 158 L352 156 Z" fill="#fff4d8" fill-opacity="0.95" />
+              <circle cx="354" cy="158" r="4" fill="#fffdf7" />
+            </g>
+            <text x="354" y="216" text-anchor="middle" fill="#fff0d2" font-size="16" letter-spacing="4" class="svg-serif">牵牛</text>
+            <text x="354" y="233" text-anchor="middle" fill="#e9cc92" font-size="10.5" letter-spacing="1.5" class="svg-caption">ALTAIR · 本机</text>
+          </svg>
         </div>
       </section>
 
@@ -105,7 +222,7 @@ async function copyExtensionsUrl() {
         <div class="block-head">
           <div>
             <h2 id="clients-heading">全平台安装包</h2>
-            <p class="hint">选择与目标电脑系统及处理器架构匹配的牵牛星计划客户端，下载 ZIP 后解压运行即可。</p>
+            <p class="hint">按目标电脑的系统与架构下载 ZIP，解压即可运行。</p>
           </div>
           <span class="pill">共 {{ clients.length }} 个平台包</span>
         </div>
@@ -269,72 +386,114 @@ async function copyExtensionsUrl() {
 
 /* 牵牛星计划 Hero */
 .altair-hero {
+  --hero-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "KaiTi", "FangSong", Georgia, serif;
   position: relative;
   overflow: hidden;
-  padding: 28px 32px;
-  border-radius: 16px;
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(340px, 1.08fr);
+  align-items: center;
+  gap: 20px;
+  padding: 36px 40px;
+  border: 1px solid rgb(214 228 255 / 12%);
+  border-radius: 18px;
   color: #edf2ff;
-  background: radial-gradient(120% 110% at 0% 0%, #2c5ed8 0%, #1a306b 55%, #111a37 100%);
-  box-shadow: 0 10px 28px rgb(20 38 92 / 18%);
+  background:
+    radial-gradient(58% 85% at 62% 28%, rgb(138 180 255 / 15%), transparent 68%),
+    radial-gradient(54% 78% at 90% 82%, rgb(245 206 132 / 15%), transparent 68%),
+    linear-gradient(128deg, #0b1121 0%, #111c36 52%, #18233e 100%);
+  box-shadow: 0 14px 36px rgb(12 22 48 / 22%), inset 0 1px 0 rgb(255 255 255 / 8%);
 }
-.altair-hero::after {
-  content: "";
+.hero-ambient {
   position: absolute;
-  inset: -60px -80px auto auto;
-  width: 340px;
-  height: 340px;
-  border-radius: 50%;
-  background: radial-gradient(circle, rgb(255 224 166 / 16%), transparent 70%);
-  pointer-events: none;
-}
-.hero-constellation {
-  position: absolute;
-  top: 12px;
-  right: 18px;
-  width: 310px;
-  opacity: .92;
+  inset: 0;
+  background-image:
+    radial-gradient(1px 1px at 14% 22%, rgb(255 255 255 / 45%), transparent),
+    radial-gradient(1px 1px at 28% 78%, rgb(202 222 255 / 35%), transparent),
+    radial-gradient(1.2px 1.2px at 42% 18%, rgb(255 236 196 / 42%), transparent),
+    radial-gradient(1px 1px at 36% 48%, rgb(214 230 255 / 36%), transparent),
+    radial-gradient(1.1px 1.1px at 49% 34%, rgb(255 255 255 / 40%), transparent),
+    radial-gradient(1px 1px at 8% 64%, rgb(255 255 255 / 30%), transparent),
+    radial-gradient(1px 1px at 47% 82%, rgb(210 226 255 / 34%), transparent),
+    radial-gradient(1px 1px at 54% 62%, rgb(255 234 190 / 30%), transparent);
   pointer-events: none;
 }
 .hero-content {
   position: relative;
   z-index: 1;
   display: grid;
-  gap: 14px;
-  max-width: 660px;
+  gap: 16px;
+  max-width: 520px;
 }
 .hero-kicker {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 10px;
   width: fit-content;
-  padding: 4px 11px;
-  border: 1px solid rgb(255 255 255 / 18%);
-  border-radius: 999px;
-  background: rgb(255 255 255 / 10%);
-  color: #e6eeff;
-  font-size: 12px;
+  color: rgb(214 226 250 / 78%);
+  font-size: 11px;
   font-weight: 500;
-  backdrop-filter: blur(4px);
+  letter-spacing: 0.22em;
 }
-.kicker-star { color: #ffe199; }
-.kicker-sep { opacity: .45; }
+.kicker-star {
+  color: #f4d28c;
+  font-size: 12px;
+  letter-spacing: 0;
+}
+.kicker-line {
+  width: 24px;
+  height: 1px;
+  background: linear-gradient(90deg, rgb(157 196 255 / 55%), rgb(246 210 139 / 65%));
+}
 .altair-hero h1 {
-  font-size: 26px;
+  font-family: var(--hero-serif);
+  font-size: 32px;
+  font-weight: 400;
   line-height: 1.25;
-  color: #fff;
-  letter-spacing: -0.02em;
+  color: #f8faff;
+  letter-spacing: 0.14em;
 }
-.hero-desc {
-  color: #cad8f8;
-  font-size: 13.5px;
+.hero-poem {
+  position: relative;
+  margin: 2px 0 0;
+  padding: 2px 0 2px 16px;
+  display: grid;
+  gap: 6px;
+}
+.hero-poem::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 0;
+  width: 1.5px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, rgb(157 196 255 / 72%), rgb(246 210 139 / 82%));
+}
+.poem-lines {
+  font-family: var(--hero-serif);
+  font-size: 19px;
+  line-height: 1.55;
+  letter-spacing: 0.14em;
+  color: #f7e8ca;
+}
+.poem-source {
+  font-family: var(--hero-serif);
+  font-size: 12px;
+  letter-spacing: 0.12em;
+  color: rgb(194 210 242 / 64%);
+}
+.hero-tagline {
+  color: rgb(206 219 245 / 80%);
+  font-size: 13px;
   line-height: 1.7;
+  letter-spacing: 0.08em;
 }
 .hero-actions {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  margin-top: 2px;
+  margin-top: 6px;
 }
 .hero-primary-btn {
   display: inline-flex;
@@ -344,56 +503,85 @@ async function copyExtensionsUrl() {
   min-height: 40px;
   padding: 0 18px;
   border-radius: 10px;
-  background: #fff;
-  color: #193b94;
-  font-size: 13.5px;
+  background: linear-gradient(135deg, #fffcf6 0%, #f4e6ca 100%);
+  color: #142240;
+  font-size: 13px;
   font-weight: 600;
+  letter-spacing: 0.02em;
   text-decoration: none;
-  box-shadow: 0 4px 14px rgb(9 18 48 / 26%);
-  transition: transform .12s, box-shadow .12s, background .12s;
+  box-shadow: 0 6px 18px rgb(6 12 30 / 34%);
+  transition: box-shadow .15s, filter .15s;
 }
 .hero-primary-btn:hover {
-  background: #f4f7ff;
+  filter: brightness(1.03);
   text-decoration: none;
-  transform: translateY(-1px);
-  box-shadow: 0 6px 18px rgb(9 18 48 / 32%);
+  box-shadow: 0 8px 22px rgb(6 12 30 / 42%);
 }
 .hero-ghost-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-height: 40px;
-  padding: 0 14px;
-  border: 1px solid rgb(255 255 255 / 24%);
+  padding: 0 15px;
+  border: 1px solid rgb(224 235 255 / 22%);
   border-radius: 10px;
-  color: #e9f0ff;
+  background: rgb(255 255 255 / 4%);
+  color: #dce7ff;
   font-size: 13px;
   font-weight: 500;
+  letter-spacing: 0.04em;
   text-decoration: none;
-  transition: background .12s, border-color .12s;
+  transition: background .15s, border-color .15s;
 }
 .hero-ghost-btn:hover {
-  background: rgb(255 255 255 / 12%);
-  border-color: rgb(255 255 255 / 38%);
+  background: rgb(255 255 255 / 11%);
+  border-color: rgb(224 235 255 / 40%);
   text-decoration: none;
 }
-.hero-highlights {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-  margin: 2px 0 0;
-  padding: 0;
-  list-style: none;
-  color: #bcd0f7;
-  font-size: 12px;
+
+/* 织女牵牛双星图 */
+.hero-constellation {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 520px;
+  justify-self: end;
+  pointer-events: none;
 }
-.hero-highlights li {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+.hero-constellation svg {
+  display: block;
+  width: 100%;
+  height: auto;
 }
-.hero-highlights .icon-svg { color: #7ee2b8; }
+.svg-serif {
+  font-family: var(--hero-serif);
+  font-weight: 400;
+}
+.svg-caption {
+  font-family: var(--font);
+  font-weight: 500;
+}
+.star-vega,
+.star-altair {
+  animation: star-breathe 5.5s ease-in-out infinite;
+}
+.star-altair {
+  animation-delay: -2.7s;
+}
+.bridge-motes {
+  animation: mote-shimmer 4.8s ease-in-out infinite;
+}
+@keyframes star-breathe {
+  0%, 100% { opacity: 0.92; }
+  50% { opacity: 1; }
+}
+@keyframes mote-shimmer {
+  0%, 100% { opacity: 0.72; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .star-vega, .star-altair, .bridge-motes { animation: none; }
+}
 
 /* 区块标题 */
 .section-block { display: grid; gap: 14px; }
@@ -420,12 +608,11 @@ async function copyExtensionsUrl() {
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--surface);
-  transition: border-color .14s, box-shadow .14s, transform .14s;
+  transition: border-color .14s, box-shadow .14s;
 }
 .platform-card:hover {
   border-color: var(--border-strong);
   box-shadow: var(--sh-sm);
-  transform: translateY(-1px);
 }
 .platform-card.recommended {
   border-color: #bfd3fb;
@@ -600,13 +787,22 @@ code {
 
 /* 响应式 */
 @media (max-width: 960px) {
-  .hero-constellation { display: none; }
+  .altair-hero {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 28px 26px;
+    gap: 18px;
+  }
+  .hero-constellation {
+    justify-self: center;
+    max-width: 400px;
+  }
   .lower-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 767px) {
   .resources-page { padding: 12px 12px 32px; }
-  .altair-hero { padding: 20px 18px; }
-  .altair-hero h1 { font-size: 21px; }
+  .altair-hero { padding: 22px 18px; }
+  .altair-hero h1 { font-size: 25px; }
+  .poem-lines { font-size: 16px; }
   .guide-card, .ext-card { padding: 16px; }
 }
 </style>
