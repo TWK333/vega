@@ -59,6 +59,6 @@ async function save() {
 <style scoped>
 .slot-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
 .slot-field { display: grid; gap: 6px; font-size: 13px; font-weight: 500; }
-.slot-field input { width: 100%; min-height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; }
+.slot-field input { width: 100%; min-height: 36px; padding: 0 10px; border: 1px solid var(--input-border, var(--border)); border-radius: 8px; background-color: var(--input-bg, var(--surface)); color: var(--text); font: inherit; }
 @media (max-width: 699px) { .slot-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

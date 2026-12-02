@@ -68,10 +68,10 @@ onBeforeUnmount(() => { disposed = true; version++; });
 </template>
 <style scoped>
 .debug-layout { display: grid; grid-template-columns: minmax(0, 400px) minmax(0, 1fr); flex: 1; min-height: 0; min-width: 0; }
-.debug-list-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--border); background: var(--bg); }
-.debug-detail-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
+.debug-list-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
+.debug-detail-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--chat-surface, var(--surface)); }
 .debug-filters { display: flex; gap: 8px; flex: none; padding: 12px 14px 0; }
-.debug-filters select { flex: 0 1 116px; min-width: 0; }
+.debug-filters select { flex: 0 1 136px; min-width: 124px; }
 .search { position: relative; display: flex; align-items: center; flex: 1; min-width: 0; }
 .search .icon-svg { position: absolute; left: 9px; color: var(--muted); pointer-events: none; }
 .search input { width: 100%; padding-left: 28px; }

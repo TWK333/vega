@@ -26,6 +26,7 @@ import EmployeeCapabilities from "./EmployeeCapabilities.vue";
 import WorkPanel from "./WorkPanel.vue";
 import AppSidebar from "./AppSidebar.vue";
 import PageHeader from "./PageHeader.vue";
+import ThemeSwitch from "./ThemeSwitch.vue";
 import Icon from "./Icon.vue";
 import DebugSessions from "./DebugSessions.vue";
 import BrowserView from "./BrowserView.vue";
@@ -1684,6 +1685,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
       <p class="login-foot">Vega · 织女星计划</p>
     </aside>
     <div class="login-main">
+      <ThemeSwitch size="md" class="login-theme-toggle" />
       <form class="login-card" @submit.prevent="login">
         <header>
           <span class="brand-mark">V</span>

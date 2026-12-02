@@ -94,7 +94,7 @@ onMounted(() => void refresh());
 </template>
 <style scoped>
 .experience-layout { display: grid; grid-template-columns: minmax(300px, 360px) minmax(0, 1fr); flex: 1; min-height: 0; }
-.experience-list-pane { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--bg); }
+.experience-list-pane { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
 .experience-filters { display: flex; gap: 6px; flex: none; padding: 12px; }
 .experience-filters select { flex: 0 1 130px; min-width: 0; }
 .search { position: relative; display: flex; align-items: center; flex: 1; min-width: 0; }
@@ -110,7 +110,7 @@ onMounted(() => void refresh());
 .route-text strong { color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.45; overflow-wrap: anywhere; }
 .route-text small { color: var(--muted); font-size: 11px; }
 .route-chevron { display: none; color: var(--faint); }
-.experience-detail { min-width: 0; min-height: 0; overflow-y: auto; padding: 24px 32px 40px; background: var(--surface); scrollbar-width: thin; }
+.experience-detail { min-width: 0; min-height: 0; overflow-y: auto; padding: 24px 32px 40px; background: var(--chat-surface, var(--surface)); scrollbar-width: thin; }
 .detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; max-width: 720px; margin-bottom: 20px; }
 .detail-head h3 { font-size: 18px; line-height: 1.4; }
 .detail-head p { display: flex; align-items: center; gap: 4px; margin-top: 4px; color: var(--muted); font-size: 12px; }

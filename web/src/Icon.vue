@@ -70,6 +70,8 @@ const PATHS = {
   save: "M5 3h11l3 3v15H5ZM8 3v5h7V3M8 21v-7h8v7",
   "arrow-up": "M12 19V5M5 12l7-7 7 7",
   "sort": "M8 6h12M8 12h8M8 18h4M4 6v12M2 15l2 3 2-3",
+  sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41",
+  moon: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z",
 };
 const props = defineProps({ name: String, size: { type: [Number, String], default: 18 } });
 const d = computed(() => PATHS[props.name] || "");

@@ -46,10 +46,10 @@ const info = computed(() => MOOD_WEATHERS[props.weather]);
   place-items: center;
   width: 18px;
   height: 18px;
-  border: 1.5px solid var(--surface);
+  border: 1.5px solid var(--mw-border, var(--surface));
   border-radius: 50%;
-  background: var(--surface);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+  background: var(--mw-bg, var(--surface));
+  box-shadow: var(--mw-shadow, 0 1px 3px rgba(15, 23, 42, 0.14));
   line-height: 1;
   user-select: none;
 }
@@ -58,14 +58,14 @@ const info = computed(() => MOOD_WEATHERS[props.weather]);
   width: 13px;
   height: 13px;
 }
-.mood-weather.is-sparkle_sun { color: #f59e0b; background: #fffbeb; }
-.mood-weather.is-sun { color: #ea8c00; background: #fffcf0; }
-.mood-weather.is-partly_cloudy { color: #64748b; background: #f8fafc; }
+.mood-weather.is-sparkle_sun { color: var(--mw-sparkle-fg, #f59e0b); background: var(--mw-sparkle-bg, #fffbeb); }
+.mood-weather.is-sun { color: var(--mw-sun-fg, #ea8c00); background: var(--mw-sun-bg, #fffcf0); }
+.mood-weather.is-partly_cloudy { color: var(--mw-partly-fg, #64748b); background: var(--mw-partly-bg, #f8fafc); }
 .mood-weather.is-partly_cloudy .mw-sun { color: #f59e0b; }
-.mood-weather.is-breeze { color: #0ea5a4; background: #f0fdfa; }
-.mood-weather.is-cloudy { color: #64748b; background: #f1f5f9; }
-.mood-weather.is-drizzle { color: #3b82f6; background: #eff6ff; }
-.mood-weather.is-rain { color: #4f46e5; background: #eef2ff; }
-.mood-weather.is-thunder { color: #475569; background: #f1f5f9; }
+.mood-weather.is-breeze { color: var(--mw-breeze-fg, #0ea5a4); background: var(--mw-breeze-bg, #f0fdfa); }
+.mood-weather.is-cloudy { color: var(--mw-cloudy-fg, #64748b); background: var(--mw-cloudy-bg, #f1f5f9); }
+.mood-weather.is-drizzle { color: var(--mw-drizzle-fg, #3b82f6); background: var(--mw-drizzle-bg, #eff6ff); }
+.mood-weather.is-rain { color: var(--mw-rain-fg, #4f46e5); background: var(--mw-rain-bg, #eef2ff); }
+.mood-weather.is-thunder { color: var(--mw-thunder-fg, #475569); background: var(--mw-thunder-bg, #f1f5f9); }
 .mood-weather.is-thunder .mw-bolt { color: #f59e0b; }
 </style>

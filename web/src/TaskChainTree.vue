@@ -74,7 +74,7 @@ const edgeText = (node) => {
 .branch-join::after { content: ""; position: absolute; top: 50%; left: 7px; right: 2px; border-top: 1.5px solid var(--border-strong); }
 .chain-node-btn { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; height: auto; min-height: 28px; padding: 3px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--text-2); font-size: 12px; font-weight: 400; text-align: left; }
 .chain-node-btn:hover:not(:disabled) { background: var(--surface); border-color: var(--border); }
-.chain-row.active .chain-node-btn { border-color: #cbd9fb; background: var(--surface); color: var(--text); font-weight: 500; }
+.chain-row.active .chain-node-btn { border-color: color-mix(in srgb, var(--accent) 34%, var(--border)); background: var(--surface); color: var(--text); font-weight: 500; }
 .chain-row.cancelled .chain-node-btn { opacity: .66; }
 .chain-node-btn .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chain-node-btn .state, .chain-node-btn time { flex: none; color: var(--muted); font-size: 11px; }

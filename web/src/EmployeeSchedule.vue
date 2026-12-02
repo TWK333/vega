@@ -1286,7 +1286,7 @@ onBeforeUnmount(() => {
   background: var(--surface-3);
 }
 .upcoming-item.selected {
-  border-color: #cbd9fb;
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
   background: var(--accent-softer);
 }
 .upcoming-item.paused {

@@ -499,7 +499,7 @@ onBeforeUnmount(() => {
 .assist-manual-fold[open] summary { margin-bottom: 8px; }
 
 .assist-lightbox { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 20px; background: rgb(15 20 30 / 68%); }
-.assist-lightbox-card { position: relative; max-width: min(92vw, 720px); max-height: 90vh; padding: 12px; border-radius: var(--r-lg); background: #fff; box-shadow: var(--sh-lg); }
+.assist-lightbox-card { position: relative; max-width: min(92vw, 720px); max-height: 90vh; padding: 12px; border-radius: var(--r-lg); background: var(--bg-float, #fff); box-shadow: var(--sh-lg); }
 .assist-lightbox-card img { display: block; max-width: 100%; max-height: calc(90vh - 24px); object-fit: contain; }
 .assist-lightbox-close { position: absolute; top: 8px; right: 8px; background: var(--surface); box-shadow: var(--sh-sm); }
 </style>

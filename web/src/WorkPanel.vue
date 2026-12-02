@@ -252,7 +252,7 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
   </aside>
 </template>
 <style scoped>
-.work-panel { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(324px, 48%, 880px); max-width: 100%; border-left: 1px solid var(--border); background: var(--bg); }
+.work-panel { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(324px, 48%, 880px); max-width: 100%; border-left: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
 .work-panel.overlay { position: absolute; top: 0; right: 0; bottom: 0; z-index: 20; width: min(468px, 100%); box-shadow: var(--sh-lg); animation: rise-in .15s ease; }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
@@ -284,7 +284,7 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
 .answer textarea { width: 100%; font-size: 12px; }
 .answer button { justify-self: end; }
 .task-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: auto; min-width: 0; padding: 10px 11px; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; transition: border-color .14s, box-shadow .14s; }
-.task-row:hover:not(:disabled) { border-color: var(--accent); background: var(--surface); box-shadow: var(--sh-sm); }
+.task-row:hover:not(:disabled) { border-color: var(--accent); background: var(--card-surface-hover, var(--surface)); box-shadow: var(--sh-sm); }
 .task-row.info { border-left: 3px solid var(--accent); }
 .task-row.danger { border-left: 3px solid var(--danger); }
 .task-row.ended { background: color-mix(in srgb, var(--surface) 76%, var(--bg)); }

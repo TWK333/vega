@@ -503,7 +503,7 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
 .group-workspace { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .header-avatar { display: inline-grid; width: 24px; height: 24px; border-radius: 6px; overflow: hidden; }
 .group-body { display: flex; flex: 1; min-height: 0; }
-.group-chat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--surface); }
+.group-chat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--chat-surface, var(--surface)); }
 .group-chat-tabs { display: flex; flex: none; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); }
 .group-chat-tabs button { min-height: 28px; padding: 0 8px; border-color: transparent; background: transparent; font-size: 12px; }
 .group-chat-tabs button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
@@ -520,7 +520,7 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
 .chat-typing .chat-content { display: grid; gap: 4px; min-width: 0; max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 76%, 580px); }
 .chat-typing .chat-heading { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 11px; }
 .chat-typing .chat-heading strong { color: var(--text-2); font-size: 12px; font-weight: 600; }
-.chat-typing .chat-bubble { justify-self: start; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--surface-2); }
+.chat-typing .chat-bubble { justify-self: start; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--assistant-bubble-bg, var(--surface-2)); box-shadow: var(--assistant-bubble-shadow, none); }
 .stop-reply { min-height: 22px; padding: 0 6px; color: var(--danger); font-size: 11px; }
 .typing-dots { display: flex; align-items: center; gap: 4px; height: 23px; }
 .typing-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: typing 1.2s ease-in-out infinite; }
@@ -529,18 +529,19 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
 @media (prefers-reduced-motion: reduce) { .typing-dots i { animation: none; opacity: .7; } }
 @keyframes typing { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-2px); } }
 .readonly-note { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
-.chat-composer { flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 12px; padding: 6px; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--surface); box-shadow: var(--sh-sm); }
-.chat-composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+.chat-composer { position: relative; flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 12px; padding: 6px; border: 1px solid var(--border-light, var(--border-strong)); border-radius: var(--composer-radius, 14px); background: var(--composer-veil, var(--surface)); box-shadow: var(--composer-shadow, var(--sh-sm)); }
+.chat-composer::before { content: ""; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; background: var(--composer-hairline, none); }
+.chat-composer:focus-within { border-color: var(--composer-focus-border, var(--accent)); box-shadow: var(--composer-focus-shadow, 0 0 0 3px var(--accent-ring)); }
 .composer-row { display: flex; align-items: flex-end; gap: 4px; }
 .composer-input { flex: 1; min-width: 0; }
-.composer-input :deep(textarea) { min-height: 36px; padding: 8px 6px; border: 0; box-shadow: none; resize: none; font-size: 14px; line-height: 1.45; }
+.composer-input :deep(textarea) { min-height: 36px; padding: 8px 6px; border: 0; background: transparent; box-shadow: none; resize: none; font-size: 14px; line-height: 1.45; }
 .composer-input :deep(textarea:focus), .composer-input :deep(textarea:focus-visible) { box-shadow: none; outline: none; }
 .send { width: 36px; min-height: 36px; padding: 0; border-radius: 10px; }
 .attach { width: 36px; min-height: 36px; color: var(--muted); }
 .attachments { padding: 2px 4px 6px; }
 .attachments button { gap: 4px; }
 .composer-hint { padding: 0 8px; color: var(--faint); font-size: 11px; }
-.group-panel { display: grid; align-content: start; gap: 18px; flex: none; width: 300px; padding: 16px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--surface); }
+.group-panel { display: grid; align-content: start; gap: 18px; flex: none; width: 300px; padding: 16px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--panel-veil, var(--surface)); }
 .group-panel h3 { margin: 0 0 8px; font-size: 13px; }
 .bulletin-text { white-space: pre-wrap; color: var(--text-2); font-size: 12px; }
 .member-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }

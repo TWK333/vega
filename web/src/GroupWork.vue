@@ -219,7 +219,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
   </aside>
 </template>
 <style scoped>
-.group-work { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(324px, 48%, 880px); border-left: 1px solid var(--border); background: var(--bg); }
+.group-work { display: flex; flex-direction: column; flex: none; min-height: 0; width: clamp(324px, 48%, 880px); border-left: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
 .panel-search-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text-2); font-size: 12px; font-weight: 500; }
@@ -237,7 +237,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
 .member-avatar { display: inline-grid; width: 22px; height: 22px; }
 .task-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 8px; }
 .task-row { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; height: auto; min-width: 0; padding: 10px 11px; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; transition: border-color .14s, box-shadow .14s; }
-.task-row:hover:not(:disabled) { border-color: var(--accent); background: var(--surface); box-shadow: var(--sh-sm); }
+.task-row:hover:not(:disabled) { border-color: var(--accent); background: var(--card-surface-hover, var(--surface)); box-shadow: var(--sh-sm); }
 .task-row.attention { grid-column: 1 / -1; border-color: var(--warn-border, var(--border)); border-left: 3px solid var(--warn); background: color-mix(in srgb, var(--warn) 4%, var(--surface)); }
 .task-row.info { border-left: 3px solid var(--accent); }
 .task-row.danger { border-left: 3px solid var(--danger); }

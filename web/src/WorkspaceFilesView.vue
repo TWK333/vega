@@ -1824,7 +1824,7 @@ onBeforeUnmount(() => {
   gap: 10px;
   flex-wrap: wrap;
   padding: 8px 16px;
-  border-bottom: 1px solid #d5e2fc;
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border));
   background: var(--accent-softer);
   animation: rise-in .14s ease;
 }
@@ -1884,16 +1884,16 @@ onBeforeUnmount(() => {
 }
 .file-tile { width: 34px; height: 34px; }
 .grid-icon-badge { width: 56px; height: 56px; border-radius: 14px; }
-.tone-folder { background: #fff3d6; color: #d4820a; }
-.tone-image { background: #e3f7ee; color: #12805c; }
-.tone-doc { background: #e8f1ff; color: #2463eb; }
-.tone-pdf { background: #feeceb; color: #d6362c; }
-.tone-sheet { background: #e6f6ec; color: #15803d; }
-.tone-slide { background: #fff0e5; color: #d95d16; }
-.tone-code { background: #efeaff; color: #6338e0; }
-.tone-archive { background: #fef0e1; color: #c45d0e; }
-.tone-video { background: #f3e8ff; color: #7e22ce; }
-.tone-audio { background: #fce7f3; color: #be185d; }
+.tone-folder { background: color-mix(in srgb, #f59e0b 16%, var(--surface)); color: #e59a24; }
+.tone-image { background: color-mix(in srgb, #10b981 16%, var(--surface)); color: #28b885; }
+.tone-doc { background: color-mix(in srgb, #3b82f6 16%, var(--surface)); color: #5490ff; }
+.tone-pdf { background: color-mix(in srgb, #ef4444 16%, var(--surface)); color: #f0655c; }
+.tone-sheet { background: color-mix(in srgb, #22c55e 16%, var(--surface)); color: #36c46d; }
+.tone-slide { background: color-mix(in srgb, #f97316 16%, var(--surface)); color: #f08238; }
+.tone-code { background: color-mix(in srgb, #8b5cf6 16%, var(--surface)); color: #9c7bff; }
+.tone-archive { background: color-mix(in srgb, #d97706 16%, var(--surface)); color: #e28d38; }
+.tone-video { background: color-mix(in srgb, #a855f7 16%, var(--surface)); color: #b57bff; }
+.tone-audio { background: color-mix(in srgb, #ec4899 16%, var(--surface)); color: #f06aa8; }
 .tone-other { background: var(--surface-2); color: var(--text-2); }
 
 /* 列表视图 */
@@ -2224,7 +2224,7 @@ onBeforeUnmount(() => {
   max-height: calc(100vh - 180px);
   border-radius: var(--r-md);
   border: 1px solid var(--border);
-  background: repeating-conic-gradient(#eceef2 0 25%, #ffffff 0 50%) 50% / 16px 16px;
+  background: repeating-conic-gradient(var(--checker-a, #eceef2) 0 25%, var(--checker-b, #ffffff) 0 50%) 50% / 16px 16px;
   box-shadow: var(--sh-sm);
 }
 .video-player { max-width: 100%; max-height: 75vh; border-radius: var(--r-md); background: #000; }
@@ -2258,7 +2258,7 @@ onBeforeUnmount(() => {
   flex: 1;
   margin: 0;
   padding: 16px 20px;
-  background: #fafbfc;
+  background: var(--bg-code, #fafbfc);
   color: var(--text);
   font-family: var(--mono);
   font-size: 12.5px;

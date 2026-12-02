@@ -38,7 +38,7 @@ function close(target) { if (target.value) target.value.open = false; }
     </nav>
     <div class="header-actions">
       <button v-if="showWork" type="button" class="ghost work-toggle" :aria-pressed="workOpen" :title="workOpen ? '收起工作面板' : '展开工作面板'" @click="emit('toggle-work')"><Icon name="panel" :size="16" /><span class="work-label">工作面板</span><span v-if="workCount" class="count warn">{{ workCount }}</span></button>
-      <details v-if="employee.canManage" ref="menu" class="popover">
+      <details v-if="employee.canManage" ref="menu" class="popover" @keydown.escape="close(menu)">
         <summary class="icon-summary" aria-label="热心市民的更多操作" title="更多"><Icon name="more" /></summary>
         <div class="popover-panel" role="menu">
           <p class="popover-meta">{{ employee.instruction || '把目标交给我，任务由我安排。' }}</p>
@@ -50,7 +50,7 @@ function close(target) { if (target.value) target.value.open = false; }
   </header>
 </template>
 <style scoped>
-.employee-header { display: flex; align-items: center; gap: 4px 16px; flex: none; min-height: 56px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.employee-header { display: flex; align-items: center; gap: 4px 16px; flex: none; min-height: 56px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--border); background: var(--titlebar-bg, var(--surface)); }
 .identity { display: flex; align-items: center; gap: 10px; flex: 0 1 auto; min-width: 0; max-width: 420px; }
 .header-menu { display: none; margin-left: -6px; }
 .identity-avatar { display: grid; place-items: center; flex: none; width: 36px; height: 36px; overflow: hidden; border-radius: 10px; background: var(--accent-soft); color: var(--accent-text); font-size: 15px; font-weight: 600; }
@@ -66,14 +66,14 @@ function close(target) { if (target.value) target.value.open = false; }
 .employee-tabs button .icon-svg { color: var(--muted); }
 .employee-tabs button.selected { color: var(--text); }
 .employee-tabs button.selected .icon-svg { color: var(--accent); }
-.employee-tabs button.selected::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent); }
+.employee-tabs button.selected::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent); box-shadow: var(--tab-glow, none); }
 .header-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .popover { position: relative; }
 .popover[open] > summary { background: var(--surface-3); }
 .icon-summary { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-md); color: var(--text-2); list-style: none; }
 .icon-summary::-webkit-details-marker { display: none; }
 .icon-summary:hover { background: var(--surface-3); }
-.popover-panel { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; display: grid; gap: 2px; width: 280px; padding: 6px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--sh-lg); animation: rise-in .14s ease; }
+.popover-panel { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; display: grid; gap: 2px; width: 280px; padding: 6px; border: 1px solid var(--border-light, var(--border)); border-radius: var(--r-lg); background: var(--bg-float, var(--surface)); box-shadow: var(--sh-lg), var(--inset-hi, 0 0 0 transparent); animation: rise-in .14s ease; }
 .popover-meta { padding: 6px 8px 8px; margin-bottom: 2px; border-bottom: 1px solid var(--border); color: var(--text-2); font-size: 12px; line-height: 1.55; }
 .popover-panel button { justify-content: flex-start; gap: 10px; width: 100%; height: auto; min-height: 36px; padding: 6px 8px; border: 0; background: transparent; font-weight: 400; text-align: left; white-space: normal; }
 .popover-panel button:hover:not(:disabled) { background: var(--surface-2); }

@@ -670,13 +670,15 @@ async function copyExtensionsUrl() {
   text-decoration: none;
 }
 .client-download.primary {
-  border-color: var(--accent);
-  background: var(--accent);
+  border-color: var(--primary-border, var(--accent));
+  background: var(--primary-bg, var(--accent));
   color: #fff;
+  box-shadow: var(--primary-shadow, none);
 }
 .client-download.primary:hover {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+  background: var(--primary-hover-bg, var(--accent-hover));
+  border-color: var(--primary-border, var(--accent-hover));
+  box-shadow: var(--primary-hover-shadow, none);
   color: #fff;
 }
 

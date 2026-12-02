@@ -582,7 +582,7 @@ onBeforeUnmount(() => {
   transition: background 0.16s ease;
 }
 .switch-track.on {
-  background: var(--accent);
+  background: var(--primary-bg, var(--accent));
 }
 .switch-thumb {
   width: 12px;
@@ -607,20 +607,24 @@ onBeforeUnmount(() => {
   gap: 18px;
   overflow: hidden;
   padding: 24px 24px 18px;
-  border: 1px solid #dfe7fb;
+  border: 1px solid var(--dream-stage-border, #dfe7fb);
   border-radius: 22px;
-  background:
+  background: var(
+    --dream-stage-bg,
     radial-gradient(circle at 14% 18%, rgb(255 255 255 / 92%) 0%, transparent 45%),
     radial-gradient(circle at 86% 14%, rgb(232 238 255 / 85%) 0%, transparent 46%),
     radial-gradient(circle at 72% 88%, rgb(254 242 248 / 72%) 0%, transparent 50%),
-    linear-gradient(155deg, #f4f7ff 0%, #f8f5ff 52%, #fdf9f4 100%);
-  box-shadow: 0 8px 28px rgb(40 96 225 / 6%), inset 0 1px 0 rgb(255 255 255 / 90%);
+    linear-gradient(155deg, #f4f7ff 0%, #f8f5ff 52%, #fdf9f4 100%)
+  );
+  box-shadow: var(--dream-stage-shadow, 0 8px 28px rgb(40 96 225 / 6%), inset 0 1px 0 rgb(255 255 255 / 90%));
 }
 .dream-stage.sleepy {
   border-color: var(--border);
-  background:
+  background: var(
+    --dream-stage-sleepy-bg,
     radial-gradient(circle at 18% 20%, rgb(255 255 255 / 88%) 0%, transparent 45%),
-    linear-gradient(155deg, #f4f6fa 0%, #f7f7fb 100%);
+    linear-gradient(155deg, #f4f6fa 0%, #f7f7fb 100%)
+  );
 }
 .dream-backdrop {
   position: absolute;
@@ -638,20 +642,20 @@ onBeforeUnmount(() => {
   right: 12%;
   width: 180px;
   height: 120px;
-  background: #dbe8ff;
+  background: var(--dream-glow-a, #dbe8ff);
 }
 .glow-b {
   bottom: -44px;
   left: 16%;
   width: 210px;
   height: 110px;
-  background: #f5defa;
+  background: var(--dream-glow-b, #f5defa);
 }
 .star {
   position: absolute;
-  color: #9bb4f0;
+  color: var(--dream-star, #9bb4f0);
   font-size: 13px;
-  opacity: 0.55;
+  opacity: 0.65;
   animation: twinkle 4.5s ease-in-out infinite;
 }
 .star-1 { top: 18px; right: 26px; }
@@ -674,9 +678,9 @@ onBeforeUnmount(() => {
   max-width: 230px;
   min-height: 30px;
   padding: 5px 12px;
-  border: 1px solid rgb(255 255 255 / 92%);
+  border: 1px solid var(--dream-mini-border, rgb(255 255 255 / 92%));
   border-radius: 999px;
-  background: rgb(255 255 255 / 78%);
+  background: var(--dream-mini-bg, rgb(255 255 255 / 78%));
   backdrop-filter: blur(8px);
   color: var(--text-2);
   font-size: 12px;
@@ -685,9 +689,9 @@ onBeforeUnmount(() => {
   animation: dream-float 5.6s ease-in-out infinite;
 }
 .mini-dream:hover:not(:disabled) {
-  background: #fff;
+  background: var(--dream-mini-hover-bg, #fff);
   color: var(--text);
-  border-color: #c8d8fc;
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
   transform: translateY(-2px);
 }
 .mini-dream.slot-1 { animation-delay: 0.9s; }
@@ -732,8 +736,8 @@ onBeforeUnmount(() => {
   height: 72px;
   padding: 4px;
   border-radius: 22px;
-  background: rgb(255 255 255 / 92%);
-  box-shadow: 0 8px 22px rgb(40 96 225 / 12%);
+  background: var(--dream-ring-bg, rgb(255 255 255 / 92%));
+  box-shadow: var(--dream-ring-shadow, 0 8px 22px rgb(40 96 225 / 12%));
 }
 .dream-avatar {
   display: grid;
@@ -783,8 +787,8 @@ onBeforeUnmount(() => {
 .trail-dot {
   display: block;
   border-radius: 50%;
-  background: rgb(255 255 255 / 94%);
-  border: 1.5px solid rgb(209 222 252 / 85%);
+  background: var(--dream-dot-bg, rgb(255 255 255 / 94%));
+  border: 1.5px solid var(--dream-dot-border, rgb(209 222 252 / 85%));
   box-shadow: 0 3px 10px rgb(40 96 225 / 10%);
   animation: dream-bob 4.2s ease-in-out infinite;
 }
@@ -798,21 +802,23 @@ onBeforeUnmount(() => {
   display: grid;
   gap: 12px;
   padding: 20px 22px 18px;
-  border: 2px solid rgb(255 255 255 / 96%);
+  border: 1.5px solid var(--dream-bubble-border, rgb(255 255 255 / 96%));
   border-radius: 28px 28px 28px 18px;
-  background: rgb(255 255 255 / 92%);
+  background: var(--dream-bubble-bg, rgb(255 255 255 / 92%));
   backdrop-filter: blur(12px);
-  box-shadow:
+  box-shadow: var(
+    --dream-bubble-shadow,
     0 14px 36px rgb(40 96 225 / 10%),
     0 2px 8px rgb(15 23 42 / 5%),
-    inset 0 2px 0 rgb(255 255 255 / 95%);
+    inset 0 2px 0 rgb(255 255 255 / 95%)
+  );
   animation: dream-float 6.8s ease-in-out infinite;
 }
-.dream-bubble.tone-info { border-color: #d6e4ff; }
-.dream-bubble.tone-ok { border-color: #cdeed9; }
-.dream-bubble.tone-warm { border-color: #fae1b8; }
-.dream-bubble.tone-accent { border-color: #e2d8fe; }
-.dream-bubble.tone-dream { border-color: #f3d6f0; }
+.dream-bubble.tone-info { border-color: var(--dream-tone-info-border, #d6e4ff); }
+.dream-bubble.tone-ok { border-color: var(--dream-tone-ok-border, #cdeed9); }
+.dream-bubble.tone-warm { border-color: var(--dream-tone-warm-border, #fae1b8); }
+.dream-bubble.tone-accent { border-color: var(--dream-tone-accent-border, #e2d8fe); }
+.dream-bubble.tone-dream { border-color: var(--dream-tone-dream-border, #f3d6f0); }
 
 .bubble-meta {
   display: flex;
@@ -829,11 +835,11 @@ onBeforeUnmount(() => {
   font-size: 11px;
   font-weight: 600;
 }
-.kind-pill.tone-info { background: #e8f0ff; color: #1d4ed8; }
-.kind-pill.tone-ok { background: #e5f7ed; color: #15803d; }
-.kind-pill.tone-warm { background: #fff3de; color: #b45309; }
-.kind-pill.tone-accent { background: #f1ebff; color: #6d28d9; }
-.kind-pill.tone-dream { background: #fcebf8; color: #a21caf; }
+.kind-pill.tone-info { background: var(--dream-pill-info-bg, #e8f0ff); color: var(--dream-pill-info-fg, #1d4ed8); }
+.kind-pill.tone-ok { background: var(--dream-pill-ok-bg, #e5f7ed); color: var(--dream-pill-ok-fg, #15803d); }
+.kind-pill.tone-warm { background: var(--dream-pill-warm-bg, #fff3de); color: var(--dream-pill-warm-fg, #b45309); }
+.kind-pill.tone-accent { background: var(--dream-pill-accent-bg, #f1ebff); color: var(--dream-pill-accent-fg, #6d28d9); }
+.kind-pill.tone-dream { background: var(--dream-pill-dream-bg, #fcebf8); color: var(--dream-pill-dream-fg, #a21caf); }
 
 .bubble-time, .bubble-source {
   color: var(--muted);
@@ -869,16 +875,17 @@ onBeforeUnmount(() => {
   gap: 6px;
   min-height: 30px;
   padding: 0 13px;
-  border: 1px solid var(--accent);
+  border: 1px solid var(--primary-border, var(--accent));
   border-radius: 999px;
-  background: var(--accent);
+  background: var(--primary-bg, var(--accent));
   color: #fff;
+  box-shadow: var(--primary-shadow, none);
   font-size: 12px;
   font-weight: 600;
 }
 .bubble-action-btn:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+  background: var(--primary-hover-bg, var(--accent-hover));
+  border-color: var(--primary-border, var(--accent-hover));
 }
 .bubble-chat-btn {
   display: inline-flex;
@@ -886,7 +893,7 @@ onBeforeUnmount(() => {
   gap: 6px;
   min-height: 30px;
   padding: 0 12px;
-  border: 1px solid #cbd9fb;
+  border: 1px solid var(--dream-chat-btn-border, #cbd9fb);
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-text);
@@ -894,8 +901,8 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 .bubble-chat-btn:hover:not(:disabled) {
-  background: #dce7ff;
-  border-color: #a9c1fa;
+  background: var(--dream-chat-btn-hover, #dce7ff);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 .icon-only {
   margin-left: auto;
@@ -938,7 +945,7 @@ onBeforeUnmount(() => {
   gap: 6px;
   flex-wrap: wrap;
   padding-top: 6px;
-  border-top: 1px dashed rgb(180 196 232 / 45%);
+  border-top: 1px dashed var(--dream-nudge-border, rgb(180 196 232 / 45%));
 }
 .nudge-label {
   margin-right: 4px;
@@ -948,15 +955,15 @@ onBeforeUnmount(() => {
 .nudge-chip {
   min-height: 26px;
   padding: 0 10px;
-  border: 1px solid rgb(206 216 238 / 85%);
+  border: 1px solid var(--dream-chip-border, rgb(206 216 238 / 85%));
   border-radius: 999px;
-  background: rgb(255 255 255 / 78%);
+  background: var(--dream-chip-bg, rgb(255 255 255 / 78%));
   color: var(--text-2);
   font-size: 12px;
   font-weight: 500;
 }
 .nudge-chip:hover:not(:disabled) {
-  background: #fff;
+  background: var(--dream-chip-hover-bg, #fff);
   border-color: var(--accent);
   color: var(--accent-text);
 }
@@ -1037,13 +1044,13 @@ onBeforeUnmount(() => {
   transition: border-color 0.14s ease, box-shadow 0.14s ease, transform 0.14s ease;
 }
 .thought-card:hover {
-  border-color: #c3d4fb;
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
   box-shadow: var(--sh-sm);
   transform: translateY(-1px);
 }
 .thought-card.selected {
   border-color: var(--accent);
-  background: var(--accent-softer);
+  background: var(--dream-card-selected-bg, var(--accent-softer));
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
 .card-top {

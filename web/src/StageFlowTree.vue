@@ -1816,13 +1816,13 @@ watch(() => props.open, (isOpen) => {
 .legend-pill.agent i { background: #7c3aed; }
 .legend-pill.live i { background: #10b981; }
 .legend-pill.parallel { border-style: dashed; }
-.legend-pill.resumed { border-color: #fcd34d; color: #b45309; }
-.legend-pill.active.browser { border-color: #0284c7; background: #e0f2fe; color: #0369a1; }
-.legend-pill.active.code { border-color: #059669; background: #ecfdf5; color: #047857; }
-.legend-pill.active.agent { border-color: #7c3aed; background: #f5f3ff; color: #6d28d9; }
-.legend-pill.active.parallel { border-color: #6366f1; background: #eef2ff; color: #4338ca; border-style: solid; }
-.legend-pill.active.resumed { border-color: #d97706; background: #fffbeb; color: #b45309; }
-.legend-pill.active.live { border-color: #10b981; background: #ecfdf5; color: #047857; }
+.legend-pill.resumed { border-color: var(--warn-border); color: var(--warn); }
+.legend-pill.active.browser { border-color: #38bdf8; background: color-mix(in srgb, #0284c7 16%, var(--surface)); color: #38bdf8; }
+.legend-pill.active.code { border-color: #34d399; background: color-mix(in srgb, #059669 16%, var(--surface)); color: #34d399; }
+.legend-pill.active.agent { border-color: #a78bfa; background: color-mix(in srgb, #7c3aed 16%, var(--surface)); color: #a78bfa; }
+.legend-pill.active.parallel { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); border-style: solid; }
+.legend-pill.active.resumed { border-color: var(--warn-border); background: var(--warn-soft); color: var(--warn); }
+.legend-pill.active.live { border-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
 .filter-reset {
   margin-left: auto;
   height: 20px;
@@ -1870,7 +1870,7 @@ watch(() => props.open, (isOpen) => {
 }
 .tool-chip:hover { border-color: var(--border-strong, var(--border)); color: var(--text); }
 .tool-chip.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); color: var(--accent); }
-.tool-chip.highlight { border-color: #818cf8; background: #eef2ff; color: #4338ca; }
+.tool-chip.highlight { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }
 
 .zoom-controls {
   display: inline-flex;
@@ -1945,15 +1945,15 @@ watch(() => props.open, (isOpen) => {
   font-weight: 600;
 }
 .tooltip-seq { color: var(--muted); font-family: var(--mono); }
-.tooltip-par { padding: 0 5px; border-radius: 4px; background: #eef2ff; color: #4f46e5; font-size: 10px; }
+.tooltip-par { padding: 0 5px; border-radius: 4px; background: var(--accent-soft); color: var(--accent-text); font-size: 10px; }
 .tooltip-resume { padding: 0 5px; border-radius: 4px; background: var(--surface-2); color: var(--muted); font-size: 10px; }
-.tooltip-resume.resumed { background: #fffbeb; color: #b45309; border: 1px solid #fcd34d; }
+.tooltip-resume.resumed { background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-border); }
 .tooltip-live { margin-left: auto; color: var(--ok); }
 .tooltip-cur { margin-left: auto; color: var(--accent); }
 .tooltip-status { margin-left: auto; color: var(--muted); font-weight: 500; }
 .tooltip-chain {
   margin: 4px 0 0;
-  color: #b45309;
+  color: var(--warn);
   font-size: 10.5px;
   font-family: var(--mono);
   line-height: 1.35;
@@ -2013,7 +2013,7 @@ watch(() => props.open, (isOpen) => {
   flex: none;
 }
 .list-root-card:hover { border-color: #818cf8; }
-.list-root-card.current { border-color: #4f46e5; background: #eef2ff; }
+.list-root-card.current { border-color: var(--accent); background: var(--accent-softer); }
 .list-role-dot.main {
   width: 8px;
   height: 8px;
@@ -2095,13 +2095,13 @@ watch(() => props.open, (isOpen) => {
 }
 .list-stage-btn:hover { border-color: var(--border-strong, var(--border)); }
 .list-stage-btn.current { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
-.list-stage-btn.browser_agent.current { border-color: #0284c7; background: #e0f2fe; }
-.list-stage-btn.code_agent.current { border-color: #059669; background: #ecfdf5; }
-.list-stage-btn.agent.current { border-color: #7c3aed; background: #f5f3ff; }
-.list-stage-btn.same-session { border-style: dashed; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 4%, var(--surface)); }
-.list-stage-btn.browser_agent.same-session { border-color: #0284c7; background: #f0f9ff; }
-.list-stage-btn.code_agent.same-session { border-color: #059669; background: #f0fdf4; }
-.list-stage-btn.agent.same-session { border-color: #7c3aed; background: #faf5ff; }
+.list-stage-btn.browser_agent.current { border-color: #0284c7; background: color-mix(in srgb, #0284c7 14%, var(--surface)); }
+.list-stage-btn.code_agent.current { border-color: #059669; background: color-mix(in srgb, #059669 14%, var(--surface)); }
+.list-stage-btn.agent.current { border-color: #7c3aed; background: color-mix(in srgb, #7c3aed 14%, var(--surface)); }
+.list-stage-btn.same-session { border-style: dashed; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
+.list-stage-btn.browser_agent.same-session { border-color: #0284c7; background: color-mix(in srgb, #0284c7 8%, var(--surface)); }
+.list-stage-btn.code_agent.same-session { border-color: #059669; background: color-mix(in srgb, #059669 8%, var(--surface)); }
+.list-stage-btn.agent.same-session { border-color: #7c3aed; background: color-mix(in srgb, #7c3aed 8%, var(--surface)); }
 .list-accent {
   position: absolute;
   top: 0;
@@ -2132,9 +2132,9 @@ watch(() => props.open, (isOpen) => {
   white-space: nowrap;
 }
 .list-resume-tag.resumed {
-  background: #fffbeb;
-  border: 1px solid #fcd34d;
-  color: #b45309;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--warn);
 }
 .list-state {
   padding: 0 5px;
@@ -2143,7 +2143,7 @@ watch(() => props.open, (isOpen) => {
   font-weight: 600;
   white-space: nowrap;
 }
-.list-state.live { background: #dcfce7; color: #15803d; }
+.list-state.live { background: var(--ok-soft); color: var(--ok); }
 .list-state.cur { background: var(--surface); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
 .list-state.muted { background: var(--surface-2); color: var(--muted); font-weight: 500; }
 .list-time {

@@ -45,8 +45,8 @@ async function decide(approved) {
   </main>
 </template>
 <style scoped>
-.authorize-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--bg); }
-.authorize-card { width: min(100%, 520px); padding: 28px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); }
+.authorize-page { position: relative; z-index: 1; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--page-bg, var(--bg)); }
+.authorize-card { width: min(100%, 520px); padding: 28px; border: 1px solid var(--border-light, var(--border)); border-radius: var(--r-lg); background: var(--composer-veil, var(--surface)); box-shadow: var(--card-shadow, none); }
 .authorize-card h1 { margin: 0 0 16px; font-size: 22px; }
 .authorize-card p { line-height: 1.7; overflow-wrap: anywhere; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0; }

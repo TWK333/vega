@@ -212,7 +212,7 @@ async function runPreview() {
 .user.authored .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 76%, 580px); }
 .user .chat-content > * { max-width: 100%; }
 .chat-heading { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 11px; }
-.chat-message.continued .chat-heading { position: absolute; top: -13px; left: 8px; z-index: 2; min-height: 0; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); box-shadow: var(--sh-sm); line-height: 18px; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity .12s; }
+.chat-message.continued .chat-heading { position: absolute; top: -13px; left: 8px; z-index: 2; min-height: 0; padding: 0 6px; border: 1px solid var(--border-light, var(--border)); border-radius: 999px; background: var(--bg-float, var(--surface)); box-shadow: var(--sh-sm); line-height: 18px; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity .12s; }
 .chat-message.user.continued .chat-heading { left: auto; right: 8px; }
 .chat-message.continued:hover .chat-heading, .chat-message.continued:focus-within .chat-heading { opacity: 1; pointer-events: auto; }
 .chat-message.continued .chat-heading:empty { display: none; }
@@ -225,7 +225,7 @@ async function runPreview() {
 .chat-reply { gap: 3px; min-height: 20px; padding: 0 4px; border: 0; background: transparent; color: var(--muted); font-size: 11px; font-weight: 400; opacity: 0; }
 .chat-message:hover .chat-reply, .chat-message:focus-within .chat-reply, .chat-reply:focus-visible { opacity: 1; }
 .chat-reply:hover:not(:disabled) { background: var(--surface-2); color: var(--accent); }
-.chat-bubble { justify-self: start; min-width: 0; max-width: 100%; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--surface-2); line-height: 1.65; overflow-wrap: anywhere; }
+.chat-bubble { justify-self: start; min-width: 0; max-width: 100%; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--assistant-bubble-bg, var(--surface-2)); box-shadow: var(--assistant-bubble-shadow, none); line-height: 1.65; overflow-wrap: anywhere; }
 .chat-bubble.has-topic { border-radius: 6px 14px 14px 6px; box-shadow: inset 3px 0 var(--topic-color); }
 /* Stacked bubbles keep large rounding only on the group's outer corners so the inner edge reads as one straight column. */
 .chat-message:not(.continued):has(+ .chat-message.continued) .chat-bubble { border-radius: 4px 14px 6px 2px; }
@@ -234,7 +234,8 @@ async function runPreview() {
 .chat-message:not(.continued):has(+ .chat-message.continued) .chat-bubble.has-topic { border-radius: 6px 14px 6px 0; }
 .chat-message.continued:has(+ .chat-message.continued) .chat-bubble.has-topic { border-radius: 0 6px 6px 0; }
 .chat-message.continued:not(:has(+ .chat-message.continued)) .chat-bubble.has-topic { border-radius: 0 6px 14px 6px; }
-.user .chat-bubble { justify-self: end; border-radius: 14px 4px 14px 14px; background: var(--accent-soft); color: #13254f; }
+.user .chat-bubble { justify-self: end; border-radius: 14px 4px 14px 14px; background: var(--bubble-bg, var(--accent-soft)); color: var(--user-bubble-text, #13254f); box-shadow: var(--user-bubble-shadow, none); }
+.user .chat-bubble.tinted { background: var(--bubble-tint-bg); color: var(--bubble-tint-ink); box-shadow: none; }
 .user .chat-bubble.has-topic { border-radius: 14px 6px 6px 14px; box-shadow: inset -3px 0 var(--topic-color); }
 .chat-message.user:not(.continued):has(+ .chat-message.user.continued) .chat-bubble { border-radius: 14px 4px 2px 6px; }
 .chat-message.user.continued:has(+ .chat-message.user.continued) .chat-bubble { border-radius: 6px 2px 2px 6px; }
@@ -254,8 +255,8 @@ async function runPreview() {
 .chat-topic-header > .icon-svg:last-child { color: var(--faint); }
 .topic-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; }
 .user .chat-topic-header { color: inherit; }
-.user .chat-topic-header:not(:last-child) { border-bottom-color: rgb(19 37 79 / 12%); }
-.user .chat-topic-header:hover:not(:disabled) { background: rgb(19 37 79 / 6%); color: inherit; }
+.user .chat-topic-header:not(:last-child) { border-bottom-color: var(--user-bubble-divider, rgb(19 37 79 / 12%)); }
+.user .chat-topic-header:hover:not(:disabled) { background: var(--user-bubble-hover, rgb(19 37 79 / 6%)); color: inherit; }
 .chat-message:focus .chat-bubble { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chat-bubble :deep(.message-text) { font-size: 14px; }
 .chat-bubble :deep(.code-block) { margin-left: -4px; margin-right: -4px; }
