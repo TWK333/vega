@@ -284,7 +284,7 @@ export class Engine {
         const ref = im.blobId ? `sqlite:blob/${im.blobId}` : im.path || "该动图";
         const durSec = Math.round((info.totalDurationMs / 1000) * 100) / 100;
         const sampled = overview.sampledFrames.map((f) => `#${f.frame}(${formatMediaTime(f.timestampMs / 1000)})`).join("、");
-        const note = `[动图附件 ${ref}（${info.format.toUpperCase()}，${info.width}x${info.height}，共 ${info.pages} 帧，时长 ${formatMediaTime(durSec)}）：已自动展开为带帧号与时间戳的关键帧总览图（采样帧：${sampled}）；如需高清查看某一帧，请调用 read(path="${ref}", frame=帧号)]`;
+        const note = `[动图附件 ${ref}（${info.format.toUpperCase()}，${info.width}x${info.height}，共 ${info.pages} 帧，时长 ${formatMediaTime(durSec)}）：已按画面变化自动挑选 ${overview.sampledFrames.length} 个关键帧并展开为清晰总览图（采样帧：${sampled}）。若总览图已能看清变化与文字请直接回答，避免多余工具调用；仅当有极小文字看不清或需补看未采样区间时，一次性调用 read(path="${ref}", frames=[帧号列表]) 批量查看]`;
         const entry = {
           mime: overview.contactSheet.mime,
           data: overview.contactSheet.data.toString("base64"),

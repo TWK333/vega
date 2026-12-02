@@ -261,6 +261,54 @@ test("Tools.read renders contact sheet for animated GIFs and extracts exact fram
 
   // Out-of-bounds frame rejects cleanly.
   await assert.rejects(tools.read({ path: gifPath, frame: 4 }), /between 1 and 3/);
+
+  // Batch frame read (`frames: [...]`) returns multiple frames in one call.
+  const batch = await tools.read({ path: gifPath, frames: [1, 3] });
+  assert.equal(batch.images?.length, 2);
+  assert.equal(batch.value.frames.length, 2);
+  assert.deepEqual(batch.value.frames.map((f: any) => f.frame), [1, 3]);
+});
+
+test("change-aware GIF keyframe selection catches brief local UI annotations ('1' and '2') instead of wasting slots on static holds", async () => {
+  // Simulate a 30-frame 332x285 screen recording:
+  // - Most frames are a static white-on-gray canvas
+  // - Frame 14 draws a small red box ("1") at (60, 80, 28x28)
+  // - Frame 24 draws a second small red box ("2") at (210, 160, 28x28)
+  // - Frame 30 returns to clean canvas
+  const w = 332, h = 285, total = 30;
+  const drawRect = (buf: Buffer, rx: number, ry: number, rw: number, rh: number, r: number, g: number, b: number) => {
+    for (let y = ry; y < ry + rh; y++) {
+      for (let x = rx; x < rx + rw; x++) {
+        const o = (y * w + x) * 4;
+        buf[o] = r; buf[o + 1] = g; buf[o + 2] = b; buf[o + 3] = 255;
+      }
+    }
+  };
+  const frames: Buffer[] = [];
+  for (let i = 1; i <= total; i++) {
+    const f = Buffer.alloc(w * h * 4);
+    for (let p = 0; p < w * h; p++) {
+      f[p * 4] = 245; f[p * 4 + 1] = 245; f[p * 4 + 2] = 245; f[p * 4 + 3] = 255;
+    }
+    // Slight subtle cursor/pixel tick so GIF encoder keeps every frame distinct
+    drawRect(f, (i * 4) % 40, 4, 2, 2, 180, 180, 180);
+    if (i >= 14 && i <= 16) drawRect(f, 60, 80, 28, 28, 235, 30, 30); // "1"
+    if (i >= 24 && i <= 25) drawRect(f, 210, 160, 28, 28, 235, 30, 30); // "2"
+    frames.push(f);
+  }
+  const gif = await sharp(Buffer.concat(frames), {
+    raw: { width: w, height: h * total, channels: 4, pageHeight: h },
+  })
+    .gif({ delay: Array(total).fill(150), interFrameMaxError: 0 })
+    .toBuffer();
+
+  const overview = await buildAnimatedOverview(gif, { maxFrames: 8 });
+  assert.equal(overview.selectionMode, "change-aware");
+  const picked = overview.sampledFrames.map((f) => f.frame);
+  assert(picked.includes(1), "includes first frame");
+  assert(picked.includes(overview.info.pages), "includes last frame");
+  assert(picked.some((f) => f >= 14 && f <= 16), `must catch first local edit ("1"), picked=${JSON.stringify(picked)}`);
+  assert(picked.some((f) => f >= 24 && f <= 25), `must catch brief second local edit ("2"), picked=${JSON.stringify(picked)}`);
 });
 
 test("Tools.read supports video overview contact sheet, timestamps, startSec/endSec, and single-frame crop", async (t) => {
@@ -423,7 +471,7 @@ test("Engine projects uploaded animated GIF as contact sheet while keeping origi
     assert(modelUser);
     assert.equal(modelUser.images?.[0].mime, "image/jpeg");
     assert(modelUser.images?.[0].data, "contact sheet pixels projected inline");
-    assert.match(modelUser.text, /动图附件.*共 3 帧.*frame=帧号/);
+    assert.match(modelUser.text, /动图附件.*共 3 帧.*frames=\[帧号列表\]/);
   } finally {
     await close();
   }

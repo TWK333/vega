@@ -61,12 +61,16 @@ export const VIDEO_INLINE_MAX_BYTES = 20 << 20;
 export const VIDEO_UPLOAD_MAX_BYTES = 256 << 20;
 /** Max video file size accepted by the `read` tool. */
 export const MAX_VIDEO_FILE_BYTES = 512 << 20;
-/** Default max frames sampled into an animated GIF/WebP contact sheet. */
-export const DEFAULT_ANIMATED_OVERVIEW_FRAMES = 9;
+/** Default max frames sampled into an animated GIF/WebP contact sheet (up to 16 for compact UI GIFs). */
+export const DEFAULT_ANIMATED_OVERVIEW_FRAMES = 16;
+/** Max frames allowed in a single animated/video contact sheet. */
+export const MAX_OVERVIEW_FRAMES = 16;
 /** Default max frames sampled into a video contact sheet. */
 export const DEFAULT_VIDEO_OVERVIEW_FRAMES = 12;
-/** Max individual frames returned by a single targeted `read(timestamps/startSec..endSec)` call. */
+/** Max individual frames returned by a single targeted `read(frames/timestamps/startSec..endSec)` call. */
 export const MAX_VIDEO_DETAIL_FRAMES = 8;
+/** Pixel budget for single-pass all-frame raw GIF/WebP decoding (~64M pixels ≈ 256MB peak RGBA). */
+const MAX_SINGLE_PASS_ANIMATED_PIXELS = 64_000_000;
 
 export function isVideoExtension(ext: string): boolean {
   return VIDEO_EXTENSIONS.has(ext.toLowerCase());
@@ -202,7 +206,8 @@ function renderLabelBadge(text: string, scale = 2): { raw: Buffer; width: number
 }
 
 export type ContactSheetTile = {
-  buffer: Buffer;
+  buffer?: Buffer;
+  raw?: { data: Buffer; width: number; height: number; channels: 3 | 4 };
   label: string;
 };
 
@@ -219,9 +224,9 @@ export type ContactSheetResult = {
 };
 
 /**
- * Compose an ordered sequence of frame images into a single labeled contact sheet JPEG.
- * Each tile keeps its aspect ratio (letterboxed inside uniform cells) with a crisp
- * top-left label badge so models can correlate frame indices/timestamps accurately.
+ * Compose an ordered sequence of frame images into a single labeled contact sheet JPEG
+ * with 4:4:4 chroma (preserving crisp red/blue UI annotations and small text).
+ * Accepts either encoded image buffers or pre-decoded raw RGBA tiles (zero re-encoding).
  */
 export async function renderContactSheet(
   tiles: ContactSheetTile[],
@@ -232,12 +237,20 @@ export async function renderContactSheet(
   const cols = options.cols ?? (count <= 2 ? count : count <= 4 ? 2 : count <= 9 ? 3 : 4);
   const rows = Math.ceil(count / cols);
   const gap = 8;
-  const maxSheetEdge = options.maxSheetEdge ?? 1920;
+  const maxSheetEdge = options.maxSheetEdge ?? 2048;
 
   // Measure first frame to match aspect ratio cleanly.
-  const firstMeta = await sharp(tiles[0].buffer, { limitInputPixels: DEFAULT_MAX_IMAGE_PIXELS }).metadata();
-  const srcW = Math.max(1, firstMeta.width || 320);
-  const srcH = Math.max(1, firstMeta.height || 240);
+  let srcW = 320;
+  let srcH = 240;
+  if (tiles[0].raw) {
+    srcW = Math.max(1, tiles[0].raw.width);
+    srcH = Math.max(1, tiles[0].raw.height);
+  } else {
+    assert(tiles[0].buffer, "Contact sheet tile missing buffer/raw");
+    const firstMeta = await sharp(tiles[0].buffer, { limitInputPixels: DEFAULT_MAX_IMAGE_PIXELS }).metadata();
+    srcW = Math.max(1, firstMeta.width || 320);
+    srcH = Math.max(1, firstMeta.height || 240);
+  }
   const aspect = srcW / srcH;
 
   const maxTileW = Math.floor((maxSheetEdge - gap * (cols + 1)) / cols);
@@ -263,24 +276,45 @@ export async function renderContactSheet(
     const row = Math.floor(i / cols);
     const left = gap + col * (tileW + gap);
     const top = gap + row * (tileH + gap);
+    const tile = tiles[i];
 
-    const tileBuf = await sharp(tiles[i].buffer, {
-      limitInputPixels: DEFAULT_MAX_IMAGE_PIXELS,
-      failOn: "none",
-    })
-      .resize({
-        width: tileW,
-        height: tileH,
-        fit: "contain",
-        background: { r: 24, g: 26, b: 32, alpha: 1 },
-      })
-      .png()
-      .toBuffer();
+    if (tile.raw && tile.raw.width === tileW && tile.raw.height === tileH) {
+      composites.push({
+        input: tile.raw.data,
+        raw: { width: tile.raw.width, height: tile.raw.height, channels: tile.raw.channels },
+        left,
+        top,
+      });
+    } else {
+      const pipeline = tile.raw
+        ? sharp(tile.raw.data, {
+            raw: { width: tile.raw.width, height: tile.raw.height, channels: tile.raw.channels },
+          })
+        : sharp(tile.buffer!, {
+            limitInputPixels: DEFAULT_MAX_IMAGE_PIXELS,
+            failOn: "none",
+          });
+      const tileRaw = await pipeline
+        .resize({
+          width: tileW,
+          height: tileH,
+          fit: "contain",
+          background: { r: 24, g: 26, b: 32, alpha: 1 },
+        })
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
 
-    composites.push({ input: tileBuf, left, top });
+      composites.push({
+        input: tileRaw.data,
+        raw: { width: tileRaw.info.width, height: tileRaw.info.height, channels: tileRaw.info.channels },
+        left,
+        top,
+      });
+    }
 
-    if (tiles[i].label) {
-      const badge = renderLabelBadge(tiles[i].label, badgeScale);
+    if (tile.label) {
+      const badge = renderLabelBadge(tile.label, badgeScale);
       const bx = left + 4;
       const by = top + 4;
       if (badge.width <= tileW - 4 && badge.height <= tileH - 4) {
@@ -303,7 +337,8 @@ export async function renderContactSheet(
     },
   })
     .composite(composites)
-    .jpeg({ quality: 86 })
+    // 4:4:4 chroma prevents red/blue UI text and annotation boxes from blurring.
+    .jpeg({ quality: 92, chromaSubsampling: "4:4:4" })
     .toBuffer({ resolveWithObject: true });
 
   return {
@@ -396,7 +431,143 @@ export type AnimatedOverviewResult = {
   info: AnimatedImageInfo;
   contactSheet: ContactSheetResult;
   sampledFrames: Array<{ frame: number; timestampMs: number }>;
+  selectionMode?: "change-aware" | "uniform";
 };
+
+const PATCH_GRID = 16;
+const PATCH_COUNT = PATCH_GRID * PATCH_GRID;
+
+/**
+ * Compute a compact 16x16 spatial RGB signature for every frame in a single decoded RGBA strip.
+ * Using a 16x16 grid makes even tiny local UI edits (e.g. a small red "2" annotation) produce
+ * a strong per-patch delta without being drowned out by the unchanged background.
+ */
+function computeFramePatchSignatures(
+  strip: Buffer,
+  width: number,
+  frameHeight: number,
+  pages: number,
+): Float32Array[] {
+  const frameStride = width * frameHeight * 4;
+  const stepX = Math.max(1, Math.floor(width / 64));
+  const stepY = Math.max(1, Math.floor(frameHeight / 64));
+  const sigs: Float32Array[] = new Array(pages);
+  const counts = new Uint32Array(PATCH_COUNT);
+
+  for (let p = 0; p < pages; p++) {
+    const base = p * frameStride;
+    const sig = new Float32Array(PATCH_COUNT * 3);
+    counts.fill(0);
+    for (let y = 0; y < frameHeight; y += stepY) {
+      const py = Math.min(PATCH_GRID - 1, Math.floor((y * PATCH_GRID) / frameHeight));
+      const rowOff = base + y * width * 4;
+      for (let x = 0; x < width; x += stepX) {
+        const px = Math.min(PATCH_GRID - 1, Math.floor((x * PATCH_GRID) / width));
+        const pi = py * PATCH_GRID + px;
+        const off = rowOff + x * 4;
+        sig[pi * 3] += strip[off];
+        sig[pi * 3 + 1] += strip[off + 1];
+        sig[pi * 3 + 2] += strip[off + 2];
+        counts[pi]++;
+      }
+    }
+    for (let pi = 0; pi < PATCH_COUNT; pi++) {
+      const c = counts[pi];
+      if (c > 0) {
+        sig[pi * 3] /= c;
+        sig[pi * 3 + 1] /= c;
+        sig[pi * 3 + 2] /= c;
+      }
+    }
+    sigs[p] = sig;
+  }
+  return sigs;
+}
+
+function patchSignatureDistance(a: Float32Array, b: Float32Array): number {
+  let maxPatch = 0;
+  let sumPatch = 0;
+  for (let pi = 0; pi < PATCH_COUNT; pi++) {
+    const o = pi * 3;
+    const d =
+      (Math.abs(a[o] - b[o]) + Math.abs(a[o + 1] - b[o + 1]) + Math.abs(a[o + 2] - b[o + 2])) / 3;
+    if (d > maxPatch) maxPatch = d;
+    sumPatch += d;
+  }
+  const globalMean = sumPatch / PATCH_COUNT;
+  return Math.max(maxPatch, globalMean * 2.5);
+}
+
+/**
+ * Select up to `maxFrames` 1-based keyframes using farthest-point diversity over 16x16 spatial
+ * patch signatures. Always includes frame 1 and the last frame, skips near-duplicate static holds,
+ * and prioritizes frames introducing distinct local or global visual changes (such as new text/boxes).
+ */
+export function selectAnimatedKeyframes(
+  strip: Buffer,
+  width: number,
+  frameHeight: number,
+  pages: number,
+  maxFrames: number,
+): number[] {
+  if (pages <= 0) return [];
+  if (pages === 1 || maxFrames <= 1) return [1];
+  const sigs = computeFramePatchSignatures(strip, width, frameHeight, pages);
+  const budget = Math.min(pages, Math.max(2, maxFrames));
+
+  if (pages <= budget) {
+    // Keep every visually distinct frame (always keeping first and last).
+    const kept: number[] = [0];
+    for (let i = 1; i < pages - 1; i++) {
+      if (patchSignatureDistance(sigs[i], sigs[kept.at(-1)!]) >= 1.5) {
+        kept.push(i);
+      }
+    }
+    if (kept.at(-1) !== pages - 1) kept.push(pages - 1);
+    return kept.map((i) => i + 1);
+  }
+
+  const selected = new Set<number>([0, pages - 1]);
+  const minDist = new Float32Array(pages);
+  for (let i = 0; i < pages; i++) {
+    minDist[i] = Math.min(
+      patchSignatureDistance(sigs[i], sigs[0]),
+      patchSignatureDistance(sigs[i], sigs[pages - 1]),
+    );
+  }
+
+  while (selected.size < budget) {
+    let bestIdx = -1;
+    let bestScore = -1;
+    let bestVisual = 0;
+    for (let i = 1; i < pages - 1; i++) {
+      if (selected.has(i)) continue;
+      // Small temporal coverage bonus breaks ties when visual differences are similar.
+      let nearestTime = pages;
+      for (const s of selected) {
+        const dt = Math.abs(i - s);
+        if (dt < nearestTime) nearestTime = dt;
+      }
+      const visual = minDist[i];
+      const score = visual + (nearestTime / pages) * 4.0;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+        bestVisual = visual;
+      }
+    }
+    if (bestIdx < 0 || bestVisual < 2.0) break;
+    selected.add(bestIdx);
+    const chosenSig = sigs[bestIdx];
+    for (let i = 1; i < pages - 1; i++) {
+      if (selected.has(i)) continue;
+      const d = patchSignatureDistance(sigs[i], chosenSig);
+      if (d < minDist[i]) minDist[i] = d;
+    }
+  }
+
+  return [...selected].sort((a, b) => a - b).map((i) => i + 1);
+}
 
 /** Build a labeled contact sheet summarizing an animated GIF or WebP. */
 export async function buildAnimatedOverview(
@@ -405,7 +576,48 @@ export async function buildAnimatedOverview(
 ): Promise<AnimatedOverviewResult> {
   const info = options.info ?? (await inspectAnimatedImage(source));
   assert(info && info.isAnimated, "Image is not animated");
-  const indices = sampleFrameIndices(info.pages, options.maxFrames ?? DEFAULT_ANIMATED_OVERVIEW_FRAMES);
+  const defaultBudget = Math.max(info.width, info.height) <= 640 ? DEFAULT_ANIMATED_OVERVIEW_FRAMES : 12;
+  const maxFrames = Math.min(MAX_OVERVIEW_FRAMES, options.maxFrames ?? defaultBudget);
+  const totalPixels = info.width * info.height * info.pages;
+
+  // Fast path: decode all frames in a single pass (O(N)) and select change-aware keyframes.
+  if (totalPixels > 0 && totalPixels <= MAX_SINGLE_PASS_ANIMATED_PIXELS) {
+    const decoded = await sharp(source, {
+      animated: true,
+      limitInputPixels: MAX_SINGLE_PASS_ANIMATED_PIXELS,
+      failOn: "none",
+    })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const frameW = decoded.info.width;
+    const frameH = Math.floor(decoded.info.height / info.pages);
+    if (frameW > 0 && frameH > 0 && frameH * info.pages === decoded.info.height) {
+      const indices = selectAnimatedKeyframes(decoded.data, frameW, frameH, info.pages, maxFrames);
+      const frameStride = frameW * frameH * 4;
+      const tiles: ContactSheetTile[] = [];
+      const sampledFrames: Array<{ frame: number; timestampMs: number }> = [];
+      for (const frame of indices) {
+        const timestampMs = frameTimestampMs(info.delaysMs, frame);
+        const start = (frame - 1) * frameStride;
+        tiles.push({
+          raw: {
+            data: decoded.data.subarray(start, start + frameStride),
+            width: frameW,
+            height: frameH,
+            channels: 4,
+          },
+          label: `#${frame} ${formatMediaTime(timestampMs / 1000)}`,
+        });
+        sampledFrames.push({ frame, timestampMs });
+      }
+      const contactSheet = await renderContactSheet(tiles);
+      return { info, contactSheet, sampledFrames, selectionMode: "change-aware" };
+    }
+  }
+
+  // Fallback for gigantic animated files (>64M total pixels): uniform per-page sampling.
+  const indices = sampleFrameIndices(info.pages, maxFrames);
   const tiles: ContactSheetTile[] = [];
   const sampledFrames: Array<{ frame: number; timestampMs: number }> = [];
 
@@ -427,7 +639,93 @@ export async function buildAnimatedOverview(
   }
 
   const contactSheet = await renderContactSheet(tiles);
-  return { info, contactSheet, sampledFrames };
+  return { info, contactSheet, sampledFrames, selectionMode: "uniform" };
+}
+
+/** Batch-extract multiple 1-based frames from an animated GIF/WebP in a single pass when possible. */
+export async function extractAnimatedFrames(
+  source: Buffer | string,
+  frames1Based: number[],
+  options: {
+    info?: AnimatedImageInfo;
+    crop?: { x: number; y: number; width: number; height: number };
+    maxBytes?: number;
+  } = {},
+): Promise<ExtractedAnimatedFrame[]> {
+  const info = options.info ?? (await inspectAnimatedImage(source));
+  assert(info && info.pages >= 1, "Animated image metadata unavailable");
+  assert(frames1Based.length >= 1 && frames1Based.length <= MAX_VIDEO_DETAIL_FRAMES, `frames must contain 1–${MAX_VIDEO_DETAIL_FRAMES} integers`);
+  for (const f of frames1Based) {
+    assert(Number.isInteger(f) && f >= 1 && f <= info.pages, `frame must be an integer between 1 and ${info.pages}`);
+  }
+  const uniqueFrames = [...new Set(frames1Based)];
+  const totalPixels = info.width * info.height * info.pages;
+
+  if (uniqueFrames.length > 1 && totalPixels > 0 && totalPixels <= MAX_SINGLE_PASS_ANIMATED_PIXELS) {
+    const decoded = await sharp(source, {
+      animated: true,
+      limitInputPixels: MAX_SINGLE_PASS_ANIMATED_PIXELS,
+      failOn: "none",
+    })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const frameW = decoded.info.width;
+    const frameH = Math.floor(decoded.info.height / info.pages);
+    if (frameW > 0 && frameH > 0 && frameH * info.pages === decoded.info.height) {
+      const frameStride = frameW * frameH * 4;
+      const maxBytes = options.maxBytes ?? (25 << 20);
+      const results: ExtractedAnimatedFrame[] = [];
+      for (const frame of uniqueFrames) {
+        const start = (frame - 1) * frameStride;
+        const slice = decoded.data.subarray(start, start + frameStride);
+        let pipeline = sharp(slice, { raw: { width: frameW, height: frameH, channels: 4 } });
+        let regionW = frameW;
+        let regionH = frameH;
+        let appliedCrop: { x: number; y: number; width: number; height: number } | undefined;
+        if (options.crop) {
+          const { x, y, width, height } = options.crop;
+          assert(x < frameW && y < frameH, `crop origin (${x},${y}) exceeds frame bounds (${frameW}x${frameH})`);
+          const w = Math.min(width, frameW - x);
+          const h = Math.min(height, frameH - y);
+          pipeline = pipeline.extract({ left: x, top: y, width: w, height: h });
+          regionW = w;
+          regionH = h;
+          appliedCrop = { x, y, width: w, height: h };
+        }
+        const resize = fitImageDimensions(regionW, regionH, DEFAULT_MODEL_MAX_PIXELS, DEFAULT_MODEL_MAX_EDGE);
+        if (resize) {
+          pipeline = pipeline.resize({ width: resize.width, height: resize.height, fit: "inside", withoutEnlargement: true });
+        }
+        let outMime = "image/png";
+        let out = await pipeline.png().toBuffer({ resolveWithObject: true });
+        if (out.data.length > maxBytes) {
+          out = await sharp(out.data, { limitInputPixels: DEFAULT_MAX_IMAGE_PIXELS })
+            .jpeg({ quality: 90, chromaSubsampling: "4:4:4" })
+            .toBuffer({ resolveWithObject: true });
+          outMime = "image/jpeg";
+        }
+        results.push({
+          data: out.data,
+          mime: outMime,
+          width: out.info.width,
+          height: out.info.height,
+          originalWidth: frameW,
+          originalHeight: frameH,
+          frame,
+          totalFrames: info.pages,
+          timestampMs: frameTimestampMs(info.delaysMs, frame),
+          resized: Boolean(resize),
+          crop: appliedCrop,
+        });
+      }
+      return results;
+    }
+  }
+
+  return Promise.all(
+    uniqueFrames.map((frame) => extractAnimatedFrame(source, frame, { ...options, info })),
+  );
 }
 
 export type ExtractedAnimatedFrame = {
