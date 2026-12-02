@@ -68,6 +68,7 @@ import { LocalBrowsers } from "./local-browsers";
 import { TaskBrowserTabs } from "./task-browser-tabs";
 import { Vault, migrateVaultOwnership } from "./vault";
 import { Triggers } from "./triggers";
+import { generateTriggerScript } from "./trigger-script";
 import { assert, clip, Redactor, sleep, type Obj } from "./util";
 import { usageScope } from "./request-usage";
 import { buildHiddenToneHint, observeUserMessage } from "./soul";
@@ -708,7 +709,7 @@ export class Engine {
       }
       for (const id of scope.groups) if (!(await this.groups.get(id))?.users.includes(userId)) return false;
       return true;
-    });
+    }, (userId, input, runtime) => generateTriggerScript(this, userId, input, runtime));
     const runtime: EmployeeRuntime = {
       run: (s, text, signal, taskInput, attach) => this.run(s, !text ? undefined : { role: "user", text, taskInput, images: attach?.images?.length ? attach.images : undefined, files: attach?.files?.length ? attach.files : undefined }, undefined, signal, true),
       cancel: (s) => this.cancel(s),
@@ -901,7 +902,21 @@ export class Engine {
           const current = await this.groups.get(group.id);
           if (!current?.users.includes(profile.ownerId) || !current.employees.some((member) => member.id === employeeId)) return;
         }
-        if (profile.ownerId && !this.closing) this.triggers.fire(profile.ownerId, { employeeId, employeeName: profile.name, message: text, groupName: group?.name || "", groupId: group?.id, taskIds: (message.tasks || []).map((task) => task.id) });
+        if (profile.ownerId && !this.closing) this.triggers.fire(profile.ownerId, {
+          employeeId,
+          employeeName: profile.name,
+          message: text,
+          groupName: group?.name || "",
+          groupId: group?.id,
+          taskIds: (message.tasks || []).map((task) => task.id),
+          tasks: (message.tasks || []).map((task) => ({ id: task.id, title: task.title, status: task.status })),
+          delivery: Boolean(message.delivery),
+          progress: Boolean(message.progress),
+          stepOutput: Boolean(message.stepOutput),
+          hasImages: Boolean(message.images?.length),
+          hasFiles: Boolean(message.files?.length),
+          at: message.at,
+        });
       })().catch(() => {});
     });
   }
@@ -1074,6 +1089,7 @@ export class Engine {
       run.control.abort(Error("Server shutting down"));
     while (this.active.size) await sleep(25);
     await Promise.allSettled([...this.triggers.pending]);
+    await this.triggers.close();
     await Promise.all(
       [...this.mcpSessions.keys()].map((key) => this.releaseSession(key)),
     );

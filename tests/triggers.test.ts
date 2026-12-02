@@ -268,4 +268,248 @@ test("the trigger settings route and form are available to personal settings", (
   assert.match(component, /热心市民发送消息/);
   assert.match(component, /调用接口（POST JSON）/);
   assert.match(component, /\{\{message\}\}/);
+  assert.match(component, /JS 脚本（精细控制）/);
+  assert.match(component, /一键编写脚本/);
+});
+
+test("JS script triggers evaluate condition and return payload in one precompiled script", async () => {
+  const { store, engine, close } = await fixture();
+  try {
+    const script = `
+      const text = event.message || "";
+      if (!text.includes("【告警】") && !event.delivery) return false;
+      return {
+        msgtype: "text",
+        text: { content: (event.isGroup ? "[" + event.groupName + "] " : "") + event.employeeName + ": " + text + (event.taskLinks ? "\\n" + event.taskLinks : "") },
+        delivery: event.delivery,
+      };
+    `;
+    const created = await triggersApi(engine.triggers, alice, "POST", [], {
+      name: "精准告警",
+      condition: "employee_message",
+      action: "http",
+      mode: "script",
+      enabled: true,
+      url: "https://example.com/alert?key=secret-alert",
+      headers: '{"X-Token":"secret-tok"}',
+      script,
+    }, "https://vega.example") as any;
+    const item = created.trigger;
+    assert.equal(item.mode, "script");
+    assert.equal(item.script, script);
+    const stored = await store.object<any>("trigger:user:u1", item.id);
+    assert(!JSON.stringify(stored).includes("【告警】"), "script must be encrypted at rest inside secret");
+
+    // Syntax error and missing return are rejected at save time before persisting.
+    await assert.rejects(triggersApi(engine.triggers, alice, "POST", [], { ...input, mode: "script", script: "const x = 1;" }), /return/);
+    await assert.rejects(triggersApi(engine.triggers, alice, "POST", [], { ...input, mode: "script", script: "return { a: ;" }), /编译失败|语法错误/);
+    await assert.rejects(triggersApi(engine.triggers, alice, "POST", [], { ...input, mode: "script", script: "}; globalThis.pwn = 1; (function(){" }), /编译失败|语法错误|return/);
+
+    const sent: any[] = [];
+    engine.triggers.post = async (url, headers, body) => { sent.push({ url, headers, body: JSON.parse(body) }); };
+
+    // Spy on vault.openObject to prove skipped messages hit precompiled cache without decrypting secrets.
+    let decryptCount = 0;
+    const origOpen = engine.vault.openObject.bind(engine.vault);
+    engine.vault.openObject = (async (...args: Parameters<typeof origOpen>) => {
+      decryptCount++;
+      return await origOpen(...args);
+    }) as any;
+
+    engine.triggers.fire(alice.id, { employeeId: "e1", employeeName: "小周", message: "普通消息，不需要推送", groupName: "" });
+    await Promise.allSettled([...engine.triggers.pending]);
+    assert.equal(sent.length, 0);
+    assert.equal(decryptCount, 0, "skipped message must hit precompiled cache without opening vault");
+    assert.equal((await store.object<any>("trigger:user:u1", item.id)).lastAt, undefined, "skipped message must not pollute lastAt");
+
+    // Matching message triggers and decrypts URL/headers only when actually posting.
+    engine.triggers.fire(alice.id, { employeeId: "e1", employeeName: "小周", message: "【告警】磁盘占用 95%", groupName: "运维群", groupId: "g1", taskIds: ["t9"] });
+    await until(() => sent.length === 1);
+    await Promise.allSettled([...engine.triggers.pending]);
+    assert.equal(decryptCount, 1);
+    assert.equal(sent[0].headers["X-Token"], "secret-tok");
+    assert.equal(sent[0].body.text.content, "[运维群] 小周: 【告警】磁盘占用 95%\nhttps://vega.example/employees/e1/tasks/t9");
+    assert.equal(sent[0].body.delivery, false);
+    assert.equal((await store.object<any>("trigger:user:u1", item.id)).lastResult, "成功");
+
+    // Verify real employee delivery metadata reaches the script.
+    const emp = await engine.employee.for((await engine.employee.create({ name: "小牛" }, alice.id)).id);
+    const chat = await emp.chat(alice.id);
+    await emp.toChat(chat.id, undefined, { role: "assistant", text: "报告已完成", delivery: true }, false);
+    await until(() => sent.length === 2);
+    assert.equal(sent[1].body.delivery, true);
+    assert.equal(sent[1].body.text.content, "小牛: 报告已完成");
+
+    // Cold-start cache miss compiles once and caches for subsequent runs.
+    const cacheKey = `${alice.id}:${item.id}`;
+    engine.triggers.scripts.evict(cacheKey);
+    const cold = await engine.triggers.scripts.run(cacheKey, "h1", {
+      message: "【告警】cold", employeeId: "e1", employeeName: "小周", groupId: "", groupName: "", isGroup: false,
+      taskIds: [], taskLinks: "", tasks: [], delivery: false, progress: false, stepOutput: false, hasImages: false, hasFiles: false, at: 1,
+    }, script);
+    assert("triggered" in cold && cold.triggered === true && cold.cacheHit === false);
+    const warm = await engine.triggers.scripts.run(cacheKey, "h1", {
+      message: "【告警】warm", employeeId: "e1", employeeName: "小周", groupId: "", groupName: "", isGroup: false,
+      taskIds: [], taskLinks: "", tasks: [], delivery: false, progress: false, stepOutput: false, hasImages: false, hasFiles: false, at: 2,
+    });
+    assert("triggered" in warm && warm.triggered === true && warm.cacheHit === true);
+  } finally { await close(); }
+});
+
+test("JS script sandbox blocks host escape, prototype pollution, timeouts, oversized output and rejected promises", async () => {
+  const { engine, close } = await fixture();
+  try {
+    const runTest = (script: string, message = "hello") =>
+      triggersApi(engine.triggers, alice, "POST", ["test-script"], { script, event: { message } }) as Promise<any>;
+
+    const envCheck = await runTest(`return { p: typeof process, r: typeof require, f: typeof fetch };`);
+    assert.equal(envCheck.triggered, true);
+    assert.deepEqual(JSON.parse(envCheck.body), { p: "undefined", r: "undefined", f: "undefined" });
+
+    const evalCheck = await runTest(`return { x: eval("1+1") };`);
+    assert.match(evalCheck.error, /Code generation|disallowed/i);
+
+    const ctorCheck = await runTest(`return { x: event.constructor.constructor("return process")() };`);
+    assert.match(ctorCheck.error, /Code generation|disallowed/i);
+
+    const protoCheck = await runTest(`Object.prototype.polluted = 1; return { ok: 1 };`);
+    assert(protoCheck.error);
+    assert.equal(({} as any).polluted, undefined);
+
+    const loopCheck = await runTest(`while (true) {} return { ok: 1 };`);
+    assert.equal(loopCheck.error, "脚本执行超时");
+
+    const microtaskLoop = await runTest(`Promise.resolve().then(() => { while (true) {} }); return { ok: 1 };`);
+    assert.equal(microtaskLoop.error, "脚本执行超时");
+
+    const toJsonLoop = await runTest(`return { toJSON() { while (true) {} } };`);
+    assert.equal(toJsonLoop.error, "脚本执行超时");
+
+    const badReturn = await runTest(`return true;`);
+    assert.match(badReturn.error, /JSON 对象/);
+
+    const promiseReturn = await runTest(`return Promise.resolve({ ok: 1 });`);
+    assert.match(promiseReturn.error, /Promise/);
+
+    const hugeOutput = await runTest(`return { big: "a".repeat(300 * 1024) };`);
+    assert.equal(hugeOutput.error, "请求体超过 256 KiB");
+
+    // Unhandled promise rejection inside worker must not crash the process, and worker stays healthy afterward.
+    const rejectedPromise = await runTest(`Promise.reject(new Error("boom")); return { ok: true };`);
+    assert.equal(rejectedPromise.triggered, true);
+    const healthyAfter = await runTest(`return event.message === "ok" ? { pass: 1 } : false;`, "ok");
+    assert.equal(healthyAfter.triggered, true);
+    assert.deepEqual(JSON.parse(healthyAfter.body), { pass: 1 });
+
+    // Runtime script error in deliver records a safe error without leaking URL/headers.
+    const saved = await triggersApi(engine.triggers, alice, "POST", [], {
+      name: "异常脚本",
+      condition: "employee_message",
+      action: "http",
+      mode: "script",
+      enabled: true,
+      url: "https://example.com/hook?key=secret-do-not-leak",
+      headers: '{"Authorization":"Bearer secret-hdr"}',
+      script: `if (event.message === "boom") throw new Error("自定义错误"); return { ok: 1 };`,
+    }) as any;
+    let called = false;
+    engine.triggers.post = async () => { called = true; };
+    engine.triggers.fire(alice.id, { employeeId: "e1", employeeName: "小周", message: "boom", groupName: "" });
+    await Promise.allSettled([...engine.triggers.pending]);
+    assert.equal(called, false);
+    const updated = (await engine.triggers.list(alice.id)).find((item) => item.id === saved.trigger.id)!;
+    assert.match(updated.lastResult!, /自定义错误/);
+    assert(!updated.lastResult!.includes("secret"));
+  } finally { await close(); }
+});
+
+test("one-click script generation calls the coding model, sanitizes webhook URLs, and auto-repairs invalid drafts", async () => {
+  const { store, engine, close } = await fixture();
+  try {
+    await store.put("config", {
+      scenes: { lightweight: ["fixture/light"], coding: ["fixture/coder"] },
+      provider: {
+        fixture: {
+          api: "openai-completions",
+          baseURL: "https://unused.test",
+          models: {
+            light: { limit: { context: 128000, output: 8192 } },
+            coder: { limit: { context: 128000, output: 8192 } },
+          },
+        },
+      },
+    });
+
+    const calls: { model: string; scene?: string; usage?: any; messages: any[] }[] = [];
+    engine.providers.chat = (async (model: any, _system: string, messages: any[], _tools: any, _sig: any, _emit: any, _sess: any, _cache: any, _defer: any, usage: any, scene?: string) => {
+      calls.push({ model: model.selection, scene, usage, messages: JSON.parse(JSON.stringify(messages)) });
+      // First attempt intentionally returns an unguarded JSON.parse that fails dry-run on plain text!
+      if (calls.length === 1) {
+        return {
+          role: "assistant",
+          calls: [{
+            id: "c1",
+            name: "write_trigger_script",
+            arguments: {
+              script: `const data = JSON.parse(event.message); return data.alert ? { text: data.msg } : false;`,
+              summary: "初稿",
+            },
+          }],
+        };
+      }
+      // Second attempt repairs with try/catch (and wraps in function(event) to verify normalization).
+      return {
+        role: "assistant",
+        calls: [{
+          id: "c2",
+          name: "write_trigger_script",
+          arguments: {
+            script: "```js\nfunction(event) {\n  const text = event.message || '';\n  if (!text.includes('【告警】')) return false;\n  return { msgtype: 'text', text: { content: event.employeeName + ': ' + text } };\n}\n```",
+            summary: "消息包含【告警】时推送企业微信文本消息",
+          },
+        }],
+      };
+    }) as any;
+
+    const generated = await triggersApi(engine.triggers, alice, "POST", ["generate-script"], {
+      prompt: "当AI明确返回【告警】时触发推送",
+      url: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SUPER_SECRET_KEY",
+      name: "告警推送",
+    }) as any;
+
+    assert.equal(calls.length, 2, "must auto-repair failed draft in one retry");
+    assert.equal(calls[0].model, "fixture/coder", "must use the coding scene model");
+    assert.equal(calls[0].scene, "coding");
+    assert.equal(calls[0].usage?.userId, alice.id);
+    assert(!JSON.stringify(calls[0].messages).includes("SUPER_SECRET_KEY"), "secret URL query must never be sent to LLM");
+    assert(JSON.stringify(calls[0].messages).includes("企业微信机器人"), "sanitized webhook format hint should be sent");
+    assert.equal(generated.model, "fixture/coder");
+    assert.equal(generated.summary, "消息包含【告警】时推送企业微信文本消息");
+    assert(!generated.script.startsWith("function(event)"));
+
+    // Generated script works directly in test-script.
+    const hit = await triggersApi(engine.triggers, alice, "POST", ["test-script"], {
+      script: generated.script,
+      event: { message: "【告警】服务异常", employeeName: "小周" },
+    }) as any;
+    assert.equal(hit.triggered, true);
+    assert.equal(JSON.parse(hit.body).text.content, "小周: 【告警】服务异常");
+
+    const miss = await triggersApi(engine.triggers, alice, "POST", ["test-script"], {
+      script: generated.script,
+      event: { message: "一切正常", employeeName: "小周" },
+    }) as any;
+    assert.equal(miss.triggered, false);
+
+    // Viewer cannot invoke generate-script or test-script.
+    await assert.rejects(triggersApi(engine.triggers, { ...alice, role: "viewer" }, "POST", ["generate-script"], { prompt: "test" }), /只读/);
+    await assert.rejects(triggersApi(engine.triggers, { ...alice, role: "viewer" }, "POST", ["test-script"], { script: "return false;" }), /只读/);
+
+    // Missing coding model reports a clear error (when codingExecutor is model).
+    await store.put("config", {
+      scenes: { lightweight: ["fixture/light"], coding: [] },
+      provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { light: { limit: { context: 128000, output: 8192 } } } } },
+    });
+    await assert.rejects(triggersApi(engine.triggers, alice, "POST", ["generate-script"], { prompt: "test" }), /编码模型/);
+  } finally { await close(); }
 });

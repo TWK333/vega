@@ -30,11 +30,16 @@ test("personal trigger settings can create, edit, disable and delete a webhook",
       const api = async (path, method = 'GET', data) => {
         if (path === '/me/vault') return { entries: [] };
         if (path === '/me/external-mcp') return { configs: [] };
+        if (path === '/me/work-principles') return { workPrinciples: '' };
         if (path === '/groups') return [{ id: 'g1', name: '项目群' }];
         if (path === '/me/triggers' && method === 'GET') return { triggers: rows, droppedAt: null };
         requests.push({ path, method, data: data && JSON.parse(JSON.stringify(data)) });
         if (path === '/me/triggers' && method === 'POST') {
-          rows = [{ id: 'tr1', name: data.name, enabled: data.enabled, condition: data.condition, action: data.action, scope: data.scope, url: data.url || rows[0]?.url, body: data.body, hasUrl: true, hasHeaders: true }];
+          rows = [{ id: 'tr1', name: data.name, enabled: data.enabled, condition: data.condition, action: data.action, mode: data.mode || 'template', scope: data.scope, url: data.url || rows[0]?.url, body: data.body, script: data.script || '', hasUrl: true, hasHeaders: true }];
+        } else if (path === '/me/triggers/generate-script' && method === 'POST') {
+          return { script: 'if (!event.message.includes("【告警】")) return false;\\nreturn { text: event.message };', summary: '包含【告警】时触发', model: 'fixture/coder' };
+        } else if (path === '/me/triggers/test-script' && method === 'POST') {
+          return { triggered: true, body: '{"text":"【告警】测试"}', durationMs: 0.2 };
         } else if (method === 'PATCH') rows[0].enabled = data.enabled;
         else if (method === 'DELETE') rows = [];
         return { ok: true };
@@ -79,6 +84,18 @@ test("personal trigger settings can create, edit, disable and delete a webhook",
         check(requests[2].method === 'PATCH' && requests[2].data.enabled === false, 'disable did not save');
         document.querySelectorAll('.item-list li button')[2].click(); await settle();
         check(requests[3].method === 'DELETE' && !document.querySelector('.item-list li'), 'delete did not update the list');
+        // Test JS script mode + one-click AI generation + save + overflow check.
+        form = document.querySelector('.trigger-form');
+        form.querySelector('button[name=trigger-mode-script]').click(); await settle();
+        input(form.querySelector('textarea[name=trigger-script-prompt]'), '当AI返回【告警】时触发'); await settle();
+        form.querySelector('button[name=trigger-script-generate]').click(); await settle();
+        check(form.querySelector('textarea[name=trigger-script]').value.includes('【告警】'), 'generated script was not applied');
+        check(document.documentElement.scrollWidth <= innerWidth + 1, 'script mode overflows on a narrow screen');
+        input(form.querySelector('input[name=trigger-name]'), '脚本告警');
+        input(form.querySelector('input[name=trigger-webhook-url]'), 'https://example.com/script-hook');
+        form.requestSubmit(); await settle();
+        check(requests.at(-1).data.mode === 'script' && requests.at(-1).data.script.includes('【告警】'), 'script trigger was not submitted');
+        check(document.querySelector('.item-list li')?.textContent.includes('JS 脚本'), 'script badge missing from list');
         check(document.documentElement.scrollWidth <= innerWidth + 1, 'settings overflow on a narrow screen');
         result.textContent = 'ok';
       } catch (error) { result.textContent = error.stack || String(error); }
