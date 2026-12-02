@@ -67,6 +67,9 @@ export class CloudRuntime {
   signal(pid: number, signal: number | NodeJS.Signals) {
     return cloudRequest(socketPath(), { kind: "fs", owner: this.owner, method: "signal", args: [pid, signal] });
   }
+  readRange(path: string, offset: number, length: number): Promise<Buffer> {
+    return cloudRequest(socketPath(), { kind: "fs", owner: this.owner, method: "readRange", args: [path, offset, length] }) as Promise<Buffer>;
+  }
   identity() {
     const key = socketPath() + ":" + this.owner;
     let pending = identities.get(key);

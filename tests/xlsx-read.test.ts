@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { strToU8, zipSync } from "fflate";
 import sharp from "sharp";
-import { parseXlsxBuffer } from "../server/core/xlsx";
+import { createBufferXlsxSource, formatXlsxMarkdown, parseXlsxBuffer, parseXlsxSource, type XlsxByteSource } from "../server/core/xlsx";
 import { Tools } from "../server/core/tools";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
@@ -13,7 +13,7 @@ import { Catalog } from "../server/core/catalog";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
-import { createProgressWatchdog } from "../server/core/agent-phase";
+import { createProgressWatchdog, specialistSystemPrompt } from "../server/core/agent-phase";
 
 async function makePng(width: number, height: number, r: number, g: number, b: number): Promise<Uint8Array> {
   const buf = await sharp({
@@ -325,4 +325,144 @@ test("browser_agent progress guard recognizes reading distinct sheets/crops of t
     [{ value: { path: "/api/blobs/img1" } }],
   );
   assert.equal(r4.action, "ok");
+});
+
+test("parseXlsxSource selectively reads only target sheet and skips huge unrelated sheets' media", async () => {
+  const smallPng = await makePng(32, 16, 20, 120, 220);
+  // 256 KiB stored pseudo-image payload on an unrelated sheet (valid PNG header + large trailing chunk)
+  const hugePng = new Uint8Array(256 * 1024);
+  hugePng.set(smallPng, 0);
+
+  const files: Record<string, Uint8Array> = {
+    "xl/workbook.xml": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="历史月度走查" sheetId="1" r:id="rId1"/>
+    <sheet name="Top charts走查单" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>`),
+    "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>`),
+    "xl/worksheets/sheet1.xml": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+           xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>历史记录</t></is></c></row></sheetData>
+  <drawing r:id="rIdD1"/>
+</worksheet>`),
+    "xl/worksheets/_rels/sheet1.xml.rels": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdD1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+</Relationships>`),
+    "xl/drawings/drawing1.xml": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>1</xdr:col><xdr:row>0</xdr:row></xdr:from>
+    <xdr:to><xdr:col>2</xdr:col><xdr:row>1</xdr:row></xdr:to>
+    <xdr:pic><xdr:nvPicPr><xdr:cNvPr id="1" name="Huge"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdHuge"/></xdr:blipFill></xdr:pic>
+  </xdr:twoCellAnchor>
+</xdr:wsDr>`),
+    "xl/drawings/_rels/drawing1.xml.rels": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdHuge" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/huge.png"/>
+</Relationships>`),
+    "xl/worksheets/sheet2.xml": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+           xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>Segment</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>无需换行</t></is></c>
+    </row>
+  </sheetData>
+  <drawing r:id="rIdD2"/>
+</worksheet>`),
+    "xl/worksheets/_rels/sheet2.xml.rels": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdD2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing2.xml"/>
+</Relationships>`),
+    "xl/drawings/drawing2.xml": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <xdr:twoCellAnchor>
+    <xdr:from><xdr:col>2</xdr:col><xdr:row>0</xdr:row></xdr:from>
+    <xdr:to><xdr:col>3</xdr:col><xdr:row>1</xdr:row></xdr:to>
+    <xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Target"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdSmall"/></xdr:blipFill></xdr:pic>
+  </xdr:twoCellAnchor>
+</xdr:wsDr>`),
+    "xl/drawings/_rels/drawing2.xml.rels": strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdSmall" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/small.png"/>
+</Relationships>`),
+    // Put huge.png first (stored) and small.png later so we also verify ZIP stored (method=0) & selective skipping.
+    "xl/media/huge.png": hugePng,
+    "xl/media/small.png": smallPng,
+  };
+
+  // Store with level=0 to keep huge.png truly 256 KiB in the archive
+  const archive = zipSync(files, { level: 0 });
+  const rawSource = createBufferXlsxSource(archive);
+  let bytesRead = 0;
+  const trackingSource: XlsxByteSource = {
+    size: rawSource.size,
+    async read(offset: number, length: number) {
+      const chunk = await rawSource.read(offset, length);
+      bytesRead += chunk.byteLength;
+      return chunk;
+    },
+  };
+
+  // 1) Selecting only "Top charts走查单" succeeds even with a tight 64 KiB extraction budget
+  // and skips reading the 256 KiB image from "历史月度走查".
+  const wbSelected = await parseXlsxSource(trackingSource, {
+    sheet: "Top charts走查单",
+    maxExtractedBytes: 64 * 1024,
+  });
+  assert.equal(wbSelected.sheets.length, 2);
+  assert.equal(wbSelected.sheets[0].loaded, false);
+  assert.equal(wbSelected.sheets[1].loaded, true);
+  assert.equal(wbSelected.sheets[1].images.length, 1);
+  assert.equal(wbSelected.sheets[1].images[0].mediaPath, "xl/media/small.png");
+  assert.equal(wbSelected.media.size, 1);
+  assert.ok(wbSelected.media.has("xl/media/small.png"));
+  assert.ok(!wbSelected.media.has("xl/media/huge.png"));
+  assert.ok(bytesRead < archive.byteLength / 2, `expected selective read (< ${archive.byteLength / 2}B), got ${bytesRead}B`);
+
+  const mdSelected = formatXlsxMarkdown(wbSelected, {
+    path: "/tmp/big.xlsx",
+    sheet: "Top charts走查单",
+    imagesByMedia: new Map([["xl/media/small.png", { url: "/api/blobs/b1", mime: "image/png", width: 32, height: 16 }]]),
+  });
+  assert.match(mdSelected.text, /\[1\] 历史月度走查 \(not loaded\)/);
+  assert.match(mdSelected.text, /\[img: \/api\/blobs\/b1 32x16\]/);
+
+  // 2) Reading without `sheet` when total media exceeds budget gracefully defers media instead of throwing,
+  // preserving text & image anchors across all sheets and guiding caller to pass `sheet`.
+  const wbDeferred = await parseXlsxSource(createBufferXlsxSource(archive), {
+    maxExtractedBytes: 64 * 1024,
+  });
+  assert.equal(wbDeferred.mediaDeferred, true);
+  assert.equal(wbDeferred.media.size, 0);
+  assert.equal(wbDeferred.sheets[0].images.length, 1);
+  assert.equal(wbDeferred.sheets[1].images.length, 1);
+  assert.ok(wbDeferred.warnings.some((w) => w.includes("sheet=")));
+
+  const mdDeferred = formatXlsxMarkdown(wbDeferred, {
+    path: "/tmp/big.xlsx",
+    imagesByMedia: new Map(),
+  });
+  assert.match(mdDeferred.text, /pass sheet="Top charts走查单" to load/);
+  assert.match(mdDeferred.text, /无需换行/);
+});
+
+test("browser_agent prompt forbids CSV fallback for sheets with images and requires re-checking downloads", () => {
+  const prompt = specialistSystemPrompt("browser_agent", {});
+  assert.match(prompt, /严禁改选导出 `\.csv`/);
+  assert.match(prompt, /必须再次调用 `browser_debug\(kind="downloads"\)` 复查/);
 });

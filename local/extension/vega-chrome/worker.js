@@ -1211,7 +1211,7 @@ async function doAct(tab, args, budgetOrExpiresAt) {
           } else {
             clipboard = {
               unavailable: true,
-              notice: `剪贴板读取失败（${clipVal?.error || 'permission denied'}）；若为在线表格，请优先通过菜单导出为 .xlsx 后用 read 读取`,
+              notice: `剪贴板读取失败（${clipVal?.error || 'permission denied'}）；若为在线表格且含图片，请通过菜单导出为 .xlsx（勿导出 .csv，CSV 会丢图）后用 read(path="...xlsx", sheet=...) 按页签读取`,
             };
           }
         }

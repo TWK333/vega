@@ -45,7 +45,15 @@ import {
   withTempVideoFile,
 } from "./media";
 import { archiveSlice, formatMultiReadText, formatReadText, readPath, textMultiSlice, textSlice } from "./file-read";
-import { formatXlsxMarkdown, isXlsxExtension, isZipBuffer, parseXlsxBuffer, type MaterializedXlsxImage } from "./xlsx";
+import {
+  createBufferXlsxSource,
+  formatXlsxMarkdown,
+  isXlsxExtension,
+  isZipBuffer,
+  parseXlsxSource,
+  type MaterializedXlsxImage,
+  type XlsxByteSource,
+} from "./xlsx";
 import { formatMutateText, mutateFile } from "./file-edit";
 import { formatPolarisText, runPolaris } from "./polaris";
 import { materializeSkill, skillEntry, skillKind } from "./skills";
@@ -399,7 +407,7 @@ export class Tools {
       ...(browser ? structuredClone(CHROME_TOOL_DEFINITIONS) : []),
       schema(
         "read",
-        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts; animated GIF/WebP files return a labeled multi-frame contact sheet overview by default and accept `frame` (1-based, combinable with `crop`) to inspect any frame at full resolution; video files (.mp4/.mov/.webm/.mkv/.avi, etc.) return metadata plus a timestamped keyframe contact sheet overview by default, and accept `timestamps` (seconds array, 1–8) or `startSec`/`endSec` (with optional `maxFrames`) to extract high-resolution frames; .xlsx/.xlsm workbooks are parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to read one worksheet, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
+        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts; animated GIF/WebP files return a labeled multi-frame contact sheet overview by default and accept `frame` (1-based, combinable with `crop`) to inspect any frame at full resolution; video files (.mp4/.mov/.webm/.mkv/.avi, etc.) return metadata plus a timestamped keyframe contact sheet overview by default, and accept `timestamps` (seconds array, 1–8) or `startSec`/`endSec` (with optional `maxFrames`) to extract high-resolution frames; .xlsx/.xlsm workbooks (up to 512MiB) are selectively parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to extract only that worksheet and its images without decompressing unrelated tabs, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
         {
           path: string,
           offset: positive,
@@ -1789,7 +1797,7 @@ export class Tools {
     const extension = extname(path).toLowerCase();
     const isImageExt = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".jfif"].includes(extension);
     const MAX_IMAGE_FILE_BYTES = 128 << 20;
-    const MAX_XLSX_FILE_BYTES = 100 << 20;
+    const MAX_XLSX_FILE_BYTES = 512 << 20;
     if (isImageExt) {
       assert(st.size <= MAX_IMAGE_FILE_BYTES, "Image exceeds 128MiB");
       if (!local && !cloud && st.size > (25 << 20)) {
@@ -1807,9 +1815,57 @@ export class Tools {
       return this.readVideoData(data, path, a, { mime: videoMimeForPath(path) });
     }
     if (isXlsxExtension(extension)) {
-      assert(st.size <= MAX_XLSX_FILE_BYTES, "XLSX workbook exceeds 100MiB");
-      const data = local?.data || await fs.readFile(path);
-      return this.readXlsxData(data, path, a);
+      assert(st.size <= MAX_XLSX_FILE_BYTES, "XLSX workbook exceeds 512MiB");
+      if (local?.data) {
+        return this.readXlsxData(local.data, path, a);
+      }
+      if (!cloud) {
+        const fh = await filesystem.open(path, "r");
+        try {
+          const source: XlsxByteSource = {
+            size: st.size,
+            async read(offset: number, length: number): Promise<Uint8Array> {
+              const avail = Math.max(0, Math.min(length, st.size - offset));
+              if (!avail) return new Uint8Array(0);
+              const buf = Buffer.allocUnsafe(avail);
+              let filled = 0;
+              while (filled < avail) {
+                const { bytesRead } = await fh.read(buf, filled, avail - filled, offset + filled);
+                if (!bytesRead) break;
+                filled += bytesRead;
+              }
+              return filled === avail ? buf : buf.subarray(0, filled);
+            },
+          };
+          return await this.readXlsxSource(source, path, a);
+        } finally {
+          await fh.close();
+        }
+      }
+      // Cloud-isolated workspace: use bounded range reads so workbooks > 64MiB never exceed single-frame RPC limits.
+      let fallbackBuf: Buffer | undefined;
+      const cloudSource: XlsxByteSource = {
+        size: st.size,
+        async read(offset: number, length: number): Promise<Uint8Array> {
+          if (fallbackBuf) {
+            const start = Math.max(0, Math.min(fallbackBuf.byteLength, offset));
+            const end = Math.max(start, Math.min(fallbackBuf.byteLength, start + length));
+            return fallbackBuf.subarray(start, end);
+          }
+          try {
+            return await cloud.readRange(path, offset, length);
+          } catch (err: any) {
+            if (st.size <= (64 << 20) && /Unsupported filesystem operation/i.test(String(err?.message || ""))) {
+              fallbackBuf = await cloud.fs.readFile(path);
+              const start = Math.max(0, Math.min(fallbackBuf.byteLength, offset));
+              const end = Math.max(start, Math.min(fallbackBuf.byteLength, start + length));
+              return fallbackBuf.subarray(start, end);
+            }
+            throw err;
+          }
+        },
+      };
+      return this.readXlsxSource(cloudSource, path, a);
     }
     if (st.size > (32 << 20)) {
       if (st.size <= MAX_VIDEO_FILE_BYTES && !cloud) {
@@ -1864,31 +1920,27 @@ export class Tools {
     path: string,
     a: Obj,
   ): Promise<Outcome> {
+    return this.readXlsxSource(createBufferXlsxSource(data), path, a);
+  }
+  private async readXlsxSource(
+    source: XlsxByteSource,
+    path: string,
+    a: Obj,
+  ): Promise<Outcome> {
     assert(!parseImageCrop(a.crop), "crop is only supported for image files; inspect an extracted /api/blobs/... image ref instead");
-    const wb = parseXlsxBuffer(data);
     const sheetQuery = typeof a.sheet === "string" ? a.sheet.trim() : "";
+    const wb = await parseXlsxSource(source, { sheet: sheetQuery || undefined });
 
-    // Select media keys to materialize (only needed sheets when `sheet` is specified).
+    // Only materialize media keys already selected & decompressed for this query.
     let neededMediaKeys: string[];
     if (sheetQuery) {
-      const lower = sheetQuery.toLowerCase();
-      const matched =
-        wb.sheets.filter((s) => s.name === sheetQuery) ||
-        [];
-      const resolved = matched.length
-        ? matched
-        : wb.sheets.filter((s) => s.name.toLowerCase() === lower).length
-          ? wb.sheets.filter((s) => s.name.toLowerCase() === lower)
-          : /^\d+$/.test(sheetQuery) && wb.sheets.some((s) => s.index === Number(sheetQuery))
-            ? wb.sheets.filter((s) => s.index === Number(sheetQuery))
-            : wb.sheets.filter((s) => s.name.toLowerCase().includes(lower));
-      if (!resolved.length) {
-        const names = wb.sheets.map((s) => `${s.index}:${s.name}`).join(", ");
-        throw Error(`Worksheet "${sheetQuery}" not found. Available sheets: ${names}`);
-      }
       const keySet = new Set<string>();
-      for (const s of resolved) {
-        for (const im of s.images) keySet.add(im.mediaPath.toLowerCase());
+      for (const s of wb.sheets) {
+        if (s.loaded === false) continue;
+        for (const im of s.images) {
+          const k = im.mediaPath.toLowerCase();
+          if (wb.media.has(k)) keySet.add(k);
+        }
       }
       neededMediaKeys = [...keySet];
     } else {

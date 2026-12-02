@@ -5,7 +5,7 @@ import type { Obj } from "./util";
 // Lists are browser-wide. Only verify the exact record requested, never guess which click created it.
 export async function privateDownloadReceipt(result: Obj, id: unknown, directory: string, fs = filesystem): Promise<Obj> {
   const receipt = { ...result, directory };
-  if (!result.downloads?.length) return { ...receipt, notice: "未检测到匹配的下载记录；页面可能仍在生成文件，或使用了不走下载管理器的保存方式。不要重复点击导出。" };
+  if (!result.downloads?.length) return { ...receipt, notice: "未检测到匹配的下载记录；大表格/大文件页面可能仍在服务端打包生成（常需 10–30 秒），请先 wait 数秒后再次调用 browser_debug(kind=\"downloads\") 复查，切勿重复点击导出或过早放弃。" };
   const item = id && result.downloads.find((row: Obj) => row.id === id);
   if (!item) return { ...receipt, notice: `${result.notice || ""} 按时间和文件名确认后，用 downloadId 核实文件是否仍在私有目录。` };
   if (item.state === "interrupted") {
