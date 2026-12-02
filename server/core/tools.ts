@@ -443,6 +443,16 @@ export class Tools {
             description: "Optional list of 1-based frame indices (1–8) to batch-extract at full resolution from an animated GIF/WebP in a single call.",
             items: { type: "integer", minimum: 1 },
           },
+          startFrame: {
+            type: "integer",
+            minimum: 1,
+            description: "Optional 1-based start frame index for rendering a focused contact sheet over a sub-range of an animated GIF/WebP.",
+          },
+          endFrame: {
+            type: "integer",
+            minimum: 1,
+            description: "Optional 1-based end frame index for rendering a focused contact sheet over a sub-range of an animated GIF/WebP.",
+          },
           timestamps: {
             type: "array",
             minItems: 1,
@@ -464,7 +474,7 @@ export class Tools {
             type: "integer",
             minimum: 1,
             maximum: MAX_OVERVIEW_FRAMES,
-            description: "Optional maximum number of frames to sample for an animated GIF/WebP overview (up to 16) or video time window.",
+            description: `Optional maximum number of frames to sample for an animated GIF/WebP overview (up to ${MAX_OVERVIEW_FRAMES}) or video time window.`,
           },
         },
         ["path"],
@@ -1707,7 +1717,7 @@ export class Tools {
           blobId: match[1],
           mime: blob.mime,
           url: `/api/blobs/${match[1]}`,
-        }, { frame: a.frame, frames: a.frames, maxFrames: a.maxFrames });
+        }, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
       }
       if (isVideoMime(blob.mime) || sniffVideoBytes(Buffer.from(blob.data))) {
         return this.readVideoData(Buffer.from(blob.data), a.path, a, {
@@ -1748,7 +1758,7 @@ export class Tools {
           mime,
           url: files.url(path),
           filePath: path,
-        }, { frame: a.frame, frames: a.frames, maxFrames: a.maxFrames });
+        }, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
       }
       // An attached file (server copy) reads like any server file below.
       if (files.attachment(path)) attachment = path;
@@ -1783,10 +1793,10 @@ export class Tools {
     if (isImageExt) {
       assert(st.size <= MAX_IMAGE_FILE_BYTES, "Image exceeds 128MiB");
       if (!local && !cloud && st.size > (25 << 20)) {
-        return this.readImageData({ filePath: path, fileSize: st.size }, path, a.crop, undefined, { frame: a.frame, frames: a.frames, maxFrames: a.maxFrames });
+        return this.readImageData({ filePath: path, fileSize: st.size }, path, a.crop, undefined, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
       }
       const data = local?.data || await fs.readFile(path);
-      return this.readImageData(data, path, a.crop, undefined, { frame: a.frame, frames: a.frames, maxFrames: a.maxFrames });
+      return this.readImageData(data, path, a.crop, undefined, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
     }
     if (isVideoExtension(extension)) {
       assert(st.size <= MAX_VIDEO_FILE_BYTES, "Video exceeds 512MiB");
@@ -1817,7 +1827,7 @@ export class Tools {
           }
         }
         if (head && st.size <= MAX_IMAGE_FILE_BYTES && sniffImageBytes(head)) {
-          return this.readImageData(local?.data || { filePath: path, fileSize: st.size }, path, a.crop, undefined, { frame: a.frame, frames: a.frames, maxFrames: a.maxFrames });
+          return this.readImageData(local?.data || { filePath: path, fileSize: st.size }, path, a.crop, undefined, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
         }
         const sniffedVideo = head ? sniffVideoBytes(head) : undefined;
         if (sniffedVideo) {
@@ -1828,7 +1838,7 @@ export class Tools {
     }
     const rawData = local?.data || await fs.readFile(path);
     if (sniffImageBytes(rawData)) {
-      return this.readImageData(rawData, path, a.crop, undefined, { frame: a.frame, frames: a.frames, maxFrames: a.maxFrames });
+      return this.readImageData(rawData, path, a.crop, undefined, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
     }
     const sniffedVideo = sniffVideoBytes(rawData);
     if (sniffedVideo) {
@@ -1952,7 +1962,7 @@ export class Tools {
     path: string,
     cropArg: unknown,
     existing?: { blobId?: string; mime?: string; url?: string; filePath?: string },
-    options?: { frame?: unknown; frames?: unknown; maxFrames?: unknown },
+    options?: { frame?: unknown; frames?: unknown; startFrame?: unknown; endFrame?: unknown; maxFrames?: unknown },
   ): Promise<Outcome> {
     const INLINE_IMAGE_BYTES = 25 << 20;
     const DIRECT_IMAGE_PIXELS = DEFAULT_MODEL_MAX_PIXELS;
@@ -1979,6 +1989,17 @@ export class Tools {
         assert(framesArg.length === 1, "crop is only supported when reading a single frame");
       }
       batchFrames = framesArg as number[];
+    }
+    const startFrameArg = options?.startFrame;
+    if (startFrameArg !== undefined) {
+      assert(Number.isInteger(startFrameArg) && (startFrameArg as number) >= 1, "startFrame must be an integer >= 1");
+    }
+    const endFrameArg = options?.endFrame;
+    if (endFrameArg !== undefined) {
+      assert(Number.isInteger(endFrameArg) && (endFrameArg as number) >= 1, "endFrame must be an integer >= 1");
+    }
+    if (startFrameArg !== undefined && endFrameArg !== undefined) {
+      assert((endFrameArg as number) >= (startFrameArg as number), "endFrame must be >= startFrame");
     }
     const maxFramesArg = options?.maxFrames;
     if (maxFramesArg !== undefined) {
@@ -2094,6 +2115,8 @@ export class Tools {
         if (!crop) {
           const overview = await buildAnimatedOverview(source, {
             info: animated,
+            startFrame: startFrameArg as number | undefined,
+            endFrame: endFrameArg as number | undefined,
             maxFrames: maxFramesArg as number | undefined,
           });
           const blobId = await this.engine.store.blob(overview.contactSheet.mime, overview.contactSheet.data);
@@ -2103,6 +2126,12 @@ export class Tools {
           const sampledDesc = overview.sampledFrames
             .map((f) => `#${f.frame} (${formatMediaTime(f.timestampMs / 1000)})`)
             .join(", ");
+          const rangeDesc = overview.frameRange
+            ? `, range=#${overview.frameRange.start}..#${overview.frameRange.end}`
+            : "";
+          const omittedDesc = overview.omittedRanges?.length
+            ? `\nOmitted active ranges: ${overview.omittedRanges.map((r) => (r.start === r.end ? `#${r.start}` : `#${r.start}-#${r.end}`)).join(", ")}`
+            : "";
           return {
             value: {
               path,
@@ -2117,9 +2146,13 @@ export class Tools {
               durationMs: animated.totalDurationMs,
               durationSec: durSec,
               sampledFrames: overview.sampledFrames,
+              ...(overview.distinctFrameCount !== undefined ? { distinctFrameCount: overview.distinctFrameCount } : {}),
+              ...(overview.allDistinctShown !== undefined ? { allDistinctShown: overview.allDistinctShown } : {}),
+              ...(overview.omittedRanges?.length ? { omittedRanges: overview.omittedRanges } : {}),
+              ...(overview.frameRange ? { frameRange: overview.frameRange } : {}),
               grid: { cols: overview.contactSheet.cols, rows: overview.contactSheet.rows },
             },
-            text: `Read animated ${animated.format.toUpperCase()} contact sheet [${overview.contactSheet.mime}] (${animated.width}x${animated.height}, ${animated.pages} frames, duration=${formatMediaTime(durSec)} / ${durSec}s; grid ${overview.contactSheet.cols}x${overview.contactSheet.rows}, selection=${overview.selectionMode || "change-aware"})\nSampled keyframes: ${sampledDesc}\npath: ${path}\nurl: ${url}\nIf the contact sheet is already clear enough, answer directly without extra read calls; only call read(path=..., frame=N) or read(path=..., frames=[...]) (1..${animated.pages}) in one batch if tiny text or an unsampled gap needs verification.`,
+            text: `Read animated ${animated.format.toUpperCase()} contact sheet [${overview.contactSheet.mime}] (${animated.width}x${animated.height}, ${animated.pages} frames${rangeDesc}, duration=${formatMediaTime(durSec)} / ${durSec}s; grid ${overview.contactSheet.cols}x${overview.contactSheet.rows}, selection=${overview.selectionMode || "change-aware"}${overview.allDistinctShown ? ", all distinct frames shown" : ""})\nSampled keyframes: ${sampledDesc}${omittedDesc}\npath: ${path}\nurl: ${url}\nInspect every tile chronologically; if clear enough, answer directly without extra read calls. Use read(path=..., startFrame=A, endFrame=B) to zoom an unsampled interval, or read(path=..., frame=N, crop=...) / read(path=..., frames=[...]) (1..${animated.pages}) for tiny text.`,
             images: [{ mime: overview.contactSheet.mime, blobId }],
           };
         }

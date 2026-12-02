@@ -284,7 +284,12 @@ export class Engine {
         const ref = im.blobId ? `sqlite:blob/${im.blobId}` : im.path || "该动图";
         const durSec = Math.round((info.totalDurationMs / 1000) * 100) / 100;
         const sampled = overview.sampledFrames.map((f) => `#${f.frame}(${formatMediaTime(f.timestampMs / 1000)})`).join("、");
-        const note = `[动图附件 ${ref}（${info.format.toUpperCase()}，${info.width}x${info.height}，共 ${info.pages} 帧，时长 ${formatMediaTime(durSec)}）：已按画面变化自动挑选 ${overview.sampledFrames.length} 个关键帧并展开为清晰总览图（采样帧：${sampled}）。若总览图已能看清变化与文字请直接回答，避免多余工具调用；仅当有极小文字看不清或需补看未采样区间时，一次性调用 read(path="${ref}", frames=[帧号列表]) 批量查看]`;
+        const omittedHint = overview.omittedRanges?.length
+          ? `；未完整展开的变化区间：${overview.omittedRanges.map((r) => (r.start === r.end ? `#${r.start}` : `#${r.start}-#${r.end}`)).join("、")}`
+          : "";
+        const note = overview.allDistinctShown
+          ? `[动图附件 ${ref}（${info.format.toUpperCase()}，${info.width}x${info.height}，共 ${info.pages} 帧，时长 ${formatMediaTime(durSec)}）：已完整展开全部 ${overview.sampledFrames.length} 个视觉变化帧（其余为静止重复帧，采样帧：${sampled}）。请逐格按时间顺序仔细核对每一帧中的操作、标注、数字与文字变化后直接回答，避免遗漏靠后帧；仅当局部文字极小看不清时一次性调用 read(path="${ref}", frames=[帧号列表]) 或 read(path="${ref}", frame=帧号, crop=...) 放大]`
+          : `[动图附件 ${ref}（${info.format.toUpperCase()}，${info.width}x${info.height}，共 ${info.pages} 帧，时长 ${formatMediaTime(durSec)}）：已按时间分层与画面变化挑选 ${overview.sampledFrames.length}${overview.distinctFrameCount ? `/${overview.distinctFrameCount}` : ""} 个关键变化帧并展开为清晰总览图（采样帧：${sampled}${omittedHint}）。请逐格按时间顺序仔细核对所有帧中的操作、标注、数字与文字；若总览图已能完整回答请直接作答，若需补看未采样区间或局部细节请调用 read(path="${ref}", startFrame=起始帧, endFrame=结束帧) 或 read(path="${ref}", frames=[帧号列表])]`;
         const entry = {
           mime: overview.contactSheet.mime,
           data: overview.contactSheet.data.toString("base64"),

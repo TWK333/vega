@@ -311,6 +311,122 @@ test("change-aware GIF keyframe selection catches brief local UI annotations ('1
   assert(picked.some((f) => f >= 24 && f <= 25), `must catch brief second local edit ("2"), picked=${JSON.stringify(picked)}`);
 });
 
+test("stratified change-aware GIF selection catches thin-stroke '1' and '2' edits amidst heavy box-drag and magnifier motion, and supports startFrame/endFrame zoom", async (t) => {
+  // Faithful 43-frame 332x285 screenshot-annotation scenario:
+  // - Frames 1-6: moving dark color-picker popup over gray mask (huge RGB deltas)
+  // - Frames 7-18: dragging/resizing white selection box over gray mask (huge RGB deltas)
+  // - Frames 19-22: thin 2px-stroke red "1" typed inside white selection
+  // - Frames 23-28: thin 2px-stroke red "2" added inside white selection (followed by re-select reset!)
+  // - Frames 29-43: re-selecting & dragging selection box again (more huge RGB deltas)
+  const w = 332, h = 285, total = 43;
+  const fillRect = (buf: Buffer, rx: number, ry: number, rw: number, rh: number, r: number, g: number, b: number) => {
+    const x1 = Math.max(0, rx), y1 = Math.max(0, ry);
+    const x2 = Math.min(w, rx + rw), y2 = Math.min(h, ry + rh);
+    for (let y = y1; y < y2; y++) {
+      for (let x = x1; x < x2; x++) {
+        const o = (y * w + x) * 4;
+        buf[o] = r; buf[o + 1] = g; buf[o + 2] = b; buf[o + 3] = 255;
+      }
+    }
+  };
+  const drawDigit = (buf: Buffer, glyph: string[], ox: number, oy: number) => {
+    for (let gy = 0; gy < glyph.length; gy++) {
+      for (let gx = 0; gx < glyph[gy].length; gx++) {
+        if (glyph[gy][gx] === "1") fillRect(buf, ox + gx * 2, oy + gy * 2, 2, 2, 235, 30, 30);
+      }
+    }
+  };
+  const glyph1 = ["00100", "01100", "00100", "00100", "00100", "00100", "01110"];
+  const glyph2 = ["01110", "10001", "00001", "00110", "01000", "10000", "11111"];
+
+  const frames: Buffer[] = [];
+  for (let i = 1; i <= total; i++) {
+    const f = Buffer.alloc(w * h * 4);
+    fillRect(f, 0, 0, w, h, 145, 145, 145); // dark gray screenshot mask
+    // 1px subtle corner tick keeps all 43 frames separate in GIF encoding (mimicking real capture jitter).
+    fillRect(f, i % 16, 0, 1, 1, 140, 140, 140);
+    if (i <= 6) {
+      // Moving dark magnifier/color-picker panel + small initial selection
+      fillRect(f, 20, 40, 40 + i * 8, 30 + i * 5, 255, 255, 255);
+      fillRect(f, 80 + i * 16, 90 + i * 10, 96, 110, 28, 30, 34);
+      fillRect(f, 88 + i * 16, 98 + i * 10, 80, 52, 250, 250, 250);
+    } else if (i <= 18) {
+      // Continuous selection-box dragging / resizing (12 frames of big gray<->white diffs)
+      const prog = i - 6;
+      const bx = 24, by = 44;
+      const bw = 90 + prog * 16;
+      const bh = 70 + prog * 9;
+      fillRect(f, bx, by, bw, bh, 255, 255, 255);
+      fillRect(f, bx, by, bw, 2, 50, 120, 240);
+      fillRect(f, bx, by + bh - 2, bw, 2, 50, 120, 240);
+    } else if (i <= 28) {
+      // Settled white selection box with thin red "1" (19..22) and then thin red "2" (23..28)
+      fillRect(f, 24, 44, 280, 180, 255, 255, 255);
+      fillRect(f, 24, 44, 280, 2, 50, 120, 240);
+      fillRect(f, 24, 222, 280, 2, 50, 120, 240);
+      drawDigit(f, glyph1, 110, 118);
+      if (i >= 23) drawDigit(f, glyph2, 185, 132);
+    } else {
+      // Re-selecting / dragging selection box again (15 frames of big gray<->white diffs)
+      const prog = i - 28;
+      const bx = 18 + prog * 3;
+      const by = 40 + prog * 2;
+      const bw = 270 - prog * 10;
+      const bh = 185 - prog * 5;
+      fillRect(f, bx, by, bw, bh, 255, 255, 255);
+      fillRect(f, bx, by, bw, 2, 50, 120, 240);
+    }
+    frames.push(f);
+  }
+
+  const gif = await sharp(Buffer.concat(frames), {
+    raw: { width: w, height: h * total, channels: 4, pageHeight: h },
+  })
+    .gif({ delay: Array(total).fill(180), interFrameMaxError: 0 })
+    .toBuffer();
+
+  // Verify the encoded GIF really has all 43 frames (none pre-collapsed by GIF encoder).
+  const info = await inspectAnimatedImage(gif);
+  assert.equal(info?.pages, 43);
+
+  // 1) Default compact overview (up to 25 frames at 1:1 native tile resolution, non-occluding headers).
+  const fullOverview = await buildAnimatedOverview(gif);
+  assert.equal(fullOverview.selectionMode, "change-aware");
+  assert.equal(fullOverview.contactSheet.tileWidth, w, "compact UI GIF keeps 1:1 native tile width");
+  assert.equal(fullOverview.contactSheet.tileHeight, h, "compact UI GIF keeps 1:1 native tile height");
+  assert(
+    fullOverview.contactSheet.height > fullOverview.contactSheet.rows * h + (fullOverview.contactSheet.rows + 1) * 8,
+    "contact sheet includes dedicated non-occluding header bar above each tile",
+  );
+  const fullPicked = fullOverview.sampledFrames.map((f) => f.frame);
+  assert(fullPicked.some((f) => f >= 19 && f <= 22), `default overview must catch "1" (19..22), picked=${JSON.stringify(fullPicked)}`);
+  assert(fullPicked.some((f) => f >= 23 && f <= 28), `default overview must catch "2" (23..28), picked=${JSON.stringify(fullPicked)}`);
+
+  // 2) Even under a tight 12-frame budget, temporal stratification + local-edit/pre-reset scoring catches "2"!
+  const tightOverview = await buildAnimatedOverview(gif, { maxFrames: 12 });
+  const tightPicked = tightOverview.sampledFrames.map((f) => f.frame);
+  assert(tightPicked.some((f) => f >= 23 && f <= 28), `tight 12-frame overview must catch "1"+"2" state (23..28), picked=${JSON.stringify(tightPicked)}`);
+
+  // 3) Tools.read supports startFrame/endFrame sub-range zoom into frames 19..28.
+  const root = await mkdtemp(join(tmpdir(), "vega-gif-range-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = await Store.open(":memory:");
+  t.after(async () => await store.close());
+  const session = await store.newSession({ cwd: root, scene: "lightweight" });
+  const engine = { store, vault: new Vault(store), mcpFor: () => ({}) } as any;
+  const tools = await Tools.create(engine, session, { model: "", provider: {} } as any, new AbortController().signal, () => {});
+  const gifPath = join(root, "drag-and-type.gif");
+  await writeFile(gifPath, gif);
+
+  const zoomed = await tools.read({ path: gifPath, startFrame: 19, endFrame: 28 });
+  assert.equal(zoomed.value.animated, true);
+  assert.deepEqual(zoomed.value.frameRange, { start: 19, end: 28 });
+  const zoomFrames = zoomed.value.sampledFrames.map((f: any) => f.frame);
+  assert(zoomFrames.every((f: number) => f >= 19 && f <= 28), `zoomed frames stayed inside 19..28: ${JSON.stringify(zoomFrames)}`);
+  assert(zoomFrames.some((f: number) => f >= 19 && f <= 22), `zoomed range includes "1": ${JSON.stringify(zoomFrames)}`);
+  assert(zoomFrames.some((f: number) => f >= 23 && f <= 28), `zoomed range includes "2": ${JSON.stringify(zoomFrames)}`);
+});
+
 test("Tools.read supports video overview contact sheet, timestamps, startSec/endSec, and single-frame crop", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "vega-vid-read-"));
   t.after(() => rm(root, { recursive: true, force: true }));

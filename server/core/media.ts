@@ -61,10 +61,10 @@ export const VIDEO_INLINE_MAX_BYTES = 20 << 20;
 export const VIDEO_UPLOAD_MAX_BYTES = 256 << 20;
 /** Max video file size accepted by the `read` tool. */
 export const MAX_VIDEO_FILE_BYTES = 512 << 20;
-/** Default max frames sampled into an animated GIF/WebP contact sheet (up to 16 for compact UI GIFs). */
-export const DEFAULT_ANIMATED_OVERVIEW_FRAMES = 16;
+/** Default max frames sampled into a compact animated GIF/WebP contact sheet (up to 25 for <=420px UI GIFs). */
+export const DEFAULT_ANIMATED_OVERVIEW_FRAMES = 25;
 /** Max frames allowed in a single animated/video contact sheet. */
-export const MAX_OVERVIEW_FRAMES = 16;
+export const MAX_OVERVIEW_FRAMES = 25;
 /** Default max frames sampled into a video contact sheet. */
 export const DEFAULT_VIDEO_OVERVIEW_FRAMES = 12;
 /** Max individual frames returned by a single targeted `read(frames/timestamps/startSec..endSec)` call. */
@@ -164,35 +164,43 @@ const FONT_5X7: Record<string, string[]> = {
   T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
 };
 
-function renderLabelBadge(text: string, scale = 2): { raw: Buffer; width: number; height: number } {
+function renderHeaderBar(
+  text: string,
+  width: number,
+  height: number,
+  scale = 2,
+): { raw: Buffer; width: number; height: number } {
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
   const upper = text.toUpperCase();
   const charW = 5 * scale;
   const charH = 7 * scale;
   const gap = scale;
-  const padX = 5 * scale;
-  const padY = 3 * scale;
-  const width = Math.max(1, padX * 2 + upper.length * charW + Math.max(0, upper.length - 1) * gap);
-  const height = Math.max(1, padY * 2 + charH);
-  const raw = Buffer.alloc(width * height * 4);
-  // Semi-opaque dark pill background
-  for (let i = 0; i < width * height; i++) {
-    raw[i * 4] = 16;
-    raw[i * 4 + 1] = 18;
-    raw[i * 4 + 2] = 24;
-    raw[i * 4 + 3] = 215;
+  const padX = Math.max(4, 3 * scale);
+  const padY = Math.max(0, Math.floor((safeH - charH) / 2));
+  const raw = Buffer.alloc(safeW * safeH * 4);
+  // Crisp dark header strip separated from tile pixels (zero image occlusion)
+  for (let i = 0; i < safeW * safeH; i++) {
+    raw[i * 4] = 22;
+    raw[i * 4 + 1] = 24;
+    raw[i * 4 + 2] = 32;
+    raw[i * 4 + 3] = 255;
   }
   for (let idx = 0; idx < upper.length; idx++) {
     const glyph = FONT_5X7[upper[idx]] || FONT_5X7[" "];
     const baseX = padX + idx * (charW + gap);
+    if (baseX + charW > safeW - 2) break;
     for (let gy = 0; gy < 7; gy++) {
       const row = glyph[gy];
       for (let gx = 0; gx < 5; gx++) {
         if (row[gx] !== "1") continue;
         for (let sy = 0; sy < scale; sy++) {
           const y = padY + gy * scale + sy;
+          if (y < 0 || y >= safeH) continue;
           for (let sx = 0; sx < scale; sx++) {
             const x = baseX + gx * scale + sx;
-            const off = (y * width + x) * 4;
+            if (x < 0 || x >= safeW) continue;
+            const off = (y * safeW + x) * 4;
             raw[off] = 255;
             raw[off + 1] = 255;
             raw[off + 2] = 255;
@@ -202,7 +210,7 @@ function renderLabelBadge(text: string, scale = 2): { raw: Buffer; width: number
       }
     }
   }
-  return { raw, width, height };
+  return { raw, width: safeW, height: safeH };
 }
 
 export type ContactSheetTile = {
@@ -225,7 +233,8 @@ export type ContactSheetResult = {
 
 /**
  * Compose an ordered sequence of frame images into a single labeled contact sheet JPEG
- * with 4:4:4 chroma (preserving crisp red/blue UI annotations and small text).
+ * with 4:4:4 chroma (preserving crisp red/blue UI annotations and small text) and
+ * dedicated non-occluding header strips above each frame tile.
  * Accepts either encoded image buffers or pre-decoded raw RGBA tiles (zero re-encoding).
  */
 export async function renderContactSheet(
@@ -234,10 +243,11 @@ export async function renderContactSheet(
 ): Promise<ContactSheetResult> {
   assert(tiles.length > 0, "Contact sheet requires at least one frame");
   const count = tiles.length;
-  const cols = options.cols ?? (count <= 2 ? count : count <= 4 ? 2 : count <= 9 ? 3 : 4);
+  const cols = options.cols ?? (count <= 2 ? count : count <= 4 ? 2 : count <= 9 ? 3 : count <= 16 ? 4 : 5);
   const rows = Math.ceil(count / cols);
   const gap = 8;
   const maxSheetEdge = options.maxSheetEdge ?? 2048;
+  const hasLabels = tiles.some((t) => Boolean(t.label));
 
   // Measure first frame to match aspect ratio cleanly.
   let srcW = 320;
@@ -254,10 +264,14 @@ export async function renderContactSheet(
   const aspect = srcW / srcH;
 
   const maxTileW = Math.floor((maxSheetEdge - gap * (cols + 1)) / cols);
-  const maxTileH = Math.floor((maxSheetEdge - gap * (rows + 1)) / rows);
   const tileEdgeCap = options.maxTileEdge ?? 640;
+  const estTileW = Math.min(tileEdgeCap, maxTileW, Math.max(160, srcW));
+  let badgeScale = estTileW >= 240 ? 2 : 1;
+  let headerH = hasLabels ? (badgeScale === 2 ? 22 : 13) : 0;
 
-  let tileW = Math.min(tileEdgeCap, maxTileW, Math.max(160, srcW));
+  const maxTileH = Math.max(72, Math.floor((maxSheetEdge - gap * (rows + 1) - rows * headerH) / rows));
+
+  let tileW = estTileW;
   let tileH = Math.round(tileW / aspect);
   if (tileH > Math.min(tileEdgeCap, maxTileH)) {
     tileH = Math.min(tileEdgeCap, maxTileH);
@@ -265,25 +279,38 @@ export async function renderContactSheet(
   }
   tileW = Math.max(96, Math.min(maxTileW, tileW));
   tileH = Math.max(72, Math.min(maxTileH, tileH));
+  badgeScale = tileW >= 240 ? 2 : 1;
+  headerH = hasLabels ? (badgeScale === 2 ? 22 : 13) : 0;
 
+  const cellH = headerH + tileH;
   const sheetW = cols * tileW + (cols + 1) * gap;
-  const sheetH = rows * tileH + (rows + 1) * gap;
-  const badgeScale = tileW >= 280 ? 2 : 1;
+  const sheetH = rows * cellH + (rows + 1) * gap;
 
   const composites: OverlayOptions[] = [];
   for (let i = 0; i < count; i++) {
     const col = i % cols;
     const row = Math.floor(i / cols);
     const left = gap + col * (tileW + gap);
-    const top = gap + row * (tileH + gap);
+    const cellTop = gap + row * (cellH + gap);
+    const imgTop = cellTop + headerH;
     const tile = tiles[i];
+
+    if (hasLabels && headerH > 0) {
+      const bar = renderHeaderBar(tile.label || "", tileW, headerH, badgeScale);
+      composites.push({
+        input: bar.raw,
+        raw: { width: bar.width, height: bar.height, channels: 4 },
+        left,
+        top: cellTop,
+      });
+    }
 
     if (tile.raw && tile.raw.width === tileW && tile.raw.height === tileH) {
       composites.push({
         input: tile.raw.data,
         raw: { width: tile.raw.width, height: tile.raw.height, channels: tile.raw.channels },
         left,
-        top,
+        top: imgTop,
       });
     } else {
       const pipeline = tile.raw
@@ -309,22 +336,8 @@ export async function renderContactSheet(
         input: tileRaw.data,
         raw: { width: tileRaw.info.width, height: tileRaw.info.height, channels: tileRaw.info.channels },
         left,
-        top,
+        top: imgTop,
       });
-    }
-
-    if (tile.label) {
-      const badge = renderLabelBadge(tile.label, badgeScale);
-      const bx = left + 4;
-      const by = top + 4;
-      if (badge.width <= tileW - 4 && badge.height <= tileH - 4) {
-        composites.push({
-          input: badge.raw,
-          raw: { width: badge.width, height: badge.height, channels: 4 },
-          left: bx,
-          top: by,
-        });
-      }
     }
   }
 
@@ -337,8 +350,8 @@ export async function renderContactSheet(
     },
   })
     .composite(composites)
-    // 4:4:4 chroma prevents red/blue UI text and annotation boxes from blurring.
-    .jpeg({ quality: 92, chromaSubsampling: "4:4:4" })
+    // 4:4:4 chroma at high quality preserves crisp thin red/blue/black UI text and boxes.
+    .jpeg({ quality: 94, chromaSubsampling: "4:4:4" })
     .toBuffer({ resolveWithObject: true });
 
   return {
@@ -432,76 +445,385 @@ export type AnimatedOverviewResult = {
   contactSheet: ContactSheetResult;
   sampledFrames: Array<{ frame: number; timestampMs: number }>;
   selectionMode?: "change-aware" | "uniform";
+  distinctFrameCount?: number;
+  allDistinctShown?: boolean;
+  omittedRanges?: Array<{ start: number; end: number }>;
+  frameRange?: { start: number; end: number };
 };
 
 const PATCH_GRID = 16;
 const PATCH_COUNT = PATCH_GRID * PATCH_GRID;
+const PATCH_CHANNELS = 5; // meanR, meanG, meanB, sqrt-boosted edgeDensity, sqrt-boosted chromaDensity
+
+type FrameAnalysis = {
+  sigs: Float32Array[];
+  frameChangedRatio: Float32Array;
+  peakPatchChangedRatio: Float32Array;
+};
 
 /**
- * Compute a compact 16x16 spatial RGB signature for every frame in a single decoded RGBA strip.
- * Using a 16x16 grid makes even tiny local UI edits (e.g. a small red "2" annotation) produce
- * a strong per-patch delta without being drowned out by the unchanged background.
+ * Compute rich 16x16 spatial patch signatures (RGB + edge density + chroma density) and exact
+ * consecutive-frame pixel-change ratios in a single linear pass over the decoded RGBA strip.
+ * Scans every pixel for compact/medium UI GIFs (<= ~350k px) so thin 1-2px text strokes (e.g. "2")
+ * are never skipped by subsampling or drowned out by bulk gray/white selection-box drags.
  */
-function computeFramePatchSignatures(
+function analyzeAnimatedStrip(
   strip: Buffer,
   width: number,
   frameHeight: number,
   pages: number,
-): Float32Array[] {
-  const frameStride = width * frameHeight * 4;
-  const stepX = Math.max(1, Math.floor(width / 64));
-  const stepY = Math.max(1, Math.floor(frameHeight / 64));
+): FrameAnalysis {
+  const rowBytes = width * 4;
+  const frameStride = frameHeight * rowBytes;
+  const step = Math.max(1, Math.round(Math.sqrt((width * frameHeight) / 160_000)));
   const sigs: Float32Array[] = new Array(pages);
+  const frameChangedRatio = new Float32Array(pages);
+  const peakPatchChangedRatio = new Float32Array(pages);
   const counts = new Uint32Array(PATCH_COUNT);
+  const edges = new Uint32Array(PATCH_COUNT);
+  const chromas = new Uint32Array(PATCH_COUNT);
+  const patchChanged = new Uint32Array(PATCH_COUNT);
+
+  const pxTable = new Uint8Array(width);
+  for (let x = 0; x < width; x++) {
+    pxTable[x] = Math.min(PATCH_GRID - 1, Math.floor((x * PATCH_GRID) / width));
+  }
+  const pyTable = new Uint8Array(frameHeight);
+  for (let y = 0; y < frameHeight; y++) {
+    pyTable[y] = Math.min(PATCH_GRID - 1, Math.floor((y * PATCH_GRID) / frameHeight));
+  }
 
   for (let p = 0; p < pages; p++) {
     const base = p * frameStride;
-    const sig = new Float32Array(PATCH_COUNT * 3);
+    const prevBase = (p - 1) * frameStride;
+    const sig = new Float32Array(PATCH_COUNT * PATCH_CHANNELS);
     counts.fill(0);
-    for (let y = 0; y < frameHeight; y += stepY) {
-      const py = Math.min(PATCH_GRID - 1, Math.floor((y * PATCH_GRID) / frameHeight));
-      const rowOff = base + y * width * 4;
-      for (let x = 0; x < width; x += stepX) {
-        const px = Math.min(PATCH_GRID - 1, Math.floor((x * PATCH_GRID) / width));
-        const pi = py * PATCH_GRID + px;
-        const off = rowOff + x * 4;
-        sig[pi * 3] += strip[off];
-        sig[pi * 3 + 1] += strip[off + 1];
-        sig[pi * 3 + 2] += strip[off + 2];
+    edges.fill(0);
+    chromas.fill(0);
+    if (p > 0) patchChanged.fill(0);
+    let totalSampled = 0;
+    let totalChanged = 0;
+
+    for (let y = 0; y < frameHeight; y += step) {
+      const pyOffset = pyTable[y] * PATCH_GRID;
+      const rowOff = base + y * rowBytes;
+      const topRowOff = y >= step ? base + (y - step) * rowBytes : -1;
+      const prevRowOff = p > 0 ? prevBase + y * rowBytes : -1;
+
+      for (let x = 0; x < width; x += step) {
+        const pi = pyOffset + pxTable[x];
+        const xOff = x * 4;
+        const off = rowOff + xOff;
+        const r = strip[off];
+        const g = strip[off + 1];
+        const b = strip[off + 2];
+
+        const so = pi * PATCH_CHANNELS;
+        sig[so] += r;
+        sig[so + 1] += g;
+        sig[so + 2] += b;
         counts[pi]++;
+        totalSampled++;
+
+        // Chromatic / ink pixel detector (catches red/blue/green annotations on neutral backgrounds).
+        const maxC = r >= g ? (r >= b ? r : b) : g >= b ? g : b;
+        const minC = r <= g ? (r <= b ? r : b) : g <= b ? g : b;
+        if (maxC - minC >= 40) chromas[pi]++;
+
+        // Crisp local edge detector (catches thin black/gray/colored text strokes on solid fills).
+        let isEdge = false;
+        if (x >= step) {
+          const lo = off - step * 4;
+          if (
+            Math.abs(r - strip[lo]) >= 36 ||
+            Math.abs(g - strip[lo + 1]) >= 36 ||
+            Math.abs(b - strip[lo + 2]) >= 36
+          ) {
+            isEdge = true;
+          }
+        }
+        if (!isEdge && topRowOff >= 0) {
+          const to = topRowOff + xOff;
+          if (
+            Math.abs(r - strip[to]) >= 36 ||
+            Math.abs(g - strip[to + 1]) >= 36 ||
+            Math.abs(b - strip[to + 2]) >= 36
+          ) {
+            isEdge = true;
+          }
+        }
+        if (isEdge) edges[pi]++;
+
+        // Exact consecutive pixel delta against previous frame.
+        if (prevRowOff >= 0) {
+          const po = prevRowOff + xOff;
+          if (
+            Math.abs(r - strip[po]) >= 24 ||
+            Math.abs(g - strip[po + 1]) >= 24 ||
+            Math.abs(b - strip[po + 2]) >= 24
+          ) {
+            patchChanged[pi]++;
+            totalChanged++;
+          }
+        }
       }
     }
+
+    let peakChanged = 0;
     for (let pi = 0; pi < PATCH_COUNT; pi++) {
       const c = counts[pi];
       if (c > 0) {
-        sig[pi * 3] /= c;
-        sig[pi * 3 + 1] /= c;
-        sig[pi * 3 + 2] /= c;
+        const so = pi * PATCH_CHANNELS;
+        sig[so] /= c;
+        sig[so + 1] /= c;
+        sig[so + 2] /= c;
+        // Sqrt-boosted densities give small localized text/ink strokes comparable salience to bulk drags.
+        sig[so + 3] = Math.min(255, Math.sqrt(edges[pi] / c) * 255);
+        sig[so + 4] = Math.min(255, Math.sqrt(chromas[pi] / c) * 255);
+        if (p > 0) {
+          const ratio = patchChanged[pi] / c;
+          if (ratio > peakChanged) peakChanged = ratio;
+        }
       }
     }
     sigs[p] = sig;
+    if (p > 0 && totalSampled > 0) {
+      frameChangedRatio[p] = totalChanged / totalSampled;
+      peakPatchChangedRatio[p] = peakChanged;
+    }
   }
-  return sigs;
+
+  return { sigs, frameChangedRatio, peakPatchChangedRatio };
 }
 
+/**
+ * Perceptually balanced patch-signature distance.
+ * Uses logarithmic compression on bulk RGB mean shifts (preventing huge gray↔white selection drags
+ * from dwarfing small edits by 20x) while preserving full sensitivity to localized edge/chroma edits.
+ */
 function patchSignatureDistance(a: Float32Array, b: Float32Array): number {
   let maxPatch = 0;
   let sumPatch = 0;
   for (let pi = 0; pi < PATCH_COUNT; pi++) {
-    const o = pi * 3;
-    const d =
+    const o = pi * PATCH_CHANNELS;
+    const rgbDiff =
       (Math.abs(a[o] - b[o]) + Math.abs(a[o + 1] - b[o + 1]) + Math.abs(a[o + 2] - b[o + 2])) / 3;
+    const edgeDiff = Math.abs(a[o + 3] - b[o + 3]);
+    const chromaDiff = Math.abs(a[o + 4] - b[o + 4]);
+    if (rgbDiff < 2.0 && edgeDiff < 5.0 && chromaDiff < 5.0) continue;
+    const rgbScore = Math.log1p(rgbDiff / 6) * 24;
+    const d = Math.max(rgbScore, edgeDiff * 1.15, chromaDiff * 1.25);
     if (d > maxPatch) maxPatch = d;
     sumPatch += d;
   }
   const globalMean = sumPatch / PATCH_COUNT;
-  return Math.max(maxPatch, globalMean * 2.5);
+  return maxPatch + globalMean * 0.6;
+}
+
+export type KeyframeSelectionDetail = {
+  indices: number[];
+  distinctFrameCount: number;
+  allDistinctShown: boolean;
+  omittedRanges: Array<{ start: number; end: number }>;
+};
+
+type DistinctState = {
+  frameIdx: number;
+  endIdx: number;
+  dwellMs: number;
+  enterPeakChange: number;
+  enterGlobalChange: number;
+  exitGlobalChange: number;
+};
+
+/**
+ * Select up to `maxFrames` 1-based keyframes using static-hold deduplication, temporal stratification,
+ * localized-edit/dwell/pre-reset salience, and farthest-point diversity.
+ * Guarantees that noisy high-motion drags never starve quiet localized edits (e.g. typing "1" then "2").
+ */
+export function selectAnimatedKeyframesDetailed(
+  strip: Buffer,
+  width: number,
+  frameHeight: number,
+  pages: number,
+  maxFrames: number,
+  delaysMs?: number[],
+): KeyframeSelectionDetail {
+  if (pages <= 0) {
+    return { indices: [], distinctFrameCount: 0, allDistinctShown: true, omittedRanges: [] };
+  }
+  if (pages === 1 || maxFrames <= 1) {
+    return { indices: [1], distinctFrameCount: 1, allDistinctShown: pages === 1, omittedRanges: [] };
+  }
+
+  const { sigs, frameChangedRatio, peakPatchChangedRatio } = analyzeAnimatedStrip(strip, width, frameHeight, pages);
+  const budget = Math.min(pages, Math.max(2, maxFrames));
+  const delayAt = (i: number) => {
+    const d = delaysMs?.[i];
+    return typeof d === "number" && Number.isFinite(d) && d > 0 ? d : 100;
+  };
+
+  // Step 1: Collapse consecutive near-identical static holds into distinct visual states.
+  const distinct: DistinctState[] = [
+    {
+      frameIdx: 0,
+      endIdx: 0,
+      dwellMs: delayAt(0),
+      enterPeakChange: 1,
+      enterGlobalChange: 1,
+      exitGlobalChange: 0,
+    },
+  ];
+  for (let p = 1; p < pages; p++) {
+    const cur = distinct[distinct.length - 1];
+    const isStaticHold =
+      peakPatchChangedRatio[p] < 0.01 &&
+      frameChangedRatio[p] < 0.0012 &&
+      patchSignatureDistance(sigs[p], sigs[cur.frameIdx]) < 4.5;
+    if (isStaticHold) {
+      cur.endIdx = p;
+      cur.dwellMs += delayAt(p);
+    } else {
+      cur.exitGlobalChange = frameChangedRatio[p];
+      distinct.push({
+        frameIdx: p,
+        endIdx: p,
+        dwellMs: delayAt(p),
+        enterPeakChange: peakPatchChangedRatio[p],
+        enterGlobalChange: frameChangedRatio[p],
+        exitGlobalChange: 0,
+      });
+    }
+  }
+
+  // Always anchor the final frame index on the last distinct state (preserving last-frame visibility).
+  if (distinct.length === 1) {
+    return {
+      indices: pages > 1 ? [1, pages] : [1],
+      distinctFrameCount: 1,
+      allDistinctShown: true,
+      omittedRanges: [],
+    };
+  }
+  const lastState = distinct[distinct.length - 1];
+  if (lastState.endIdx === pages - 1 && lastState.frameIdx !== pages - 1) {
+    lastState.frameIdx = pages - 1;
+  }
+
+  const D = distinct.length;
+  if (D <= budget) {
+    return {
+      indices: distinct.map((s) => s.frameIdx + 1),
+      distinctFrameCount: D,
+      allDistinctShown: true,
+      omittedRanges: [],
+    };
+  }
+
+  // Step 2: Semantic priority bonuses for settled dwell states, localized UI/text edits, and pre-reset states.
+  const semanticBonus = new Float32Array(D);
+  for (let k = 0; k < D; k++) {
+    const st = distinct[k];
+    const dwellBonus = Math.min(18, Math.log1p(Math.max(0, st.dwellMs - 100) / 250) * 8);
+    const preResetBonus = st.exitGlobalChange >= 0.08 ? 16 : st.exitGlobalChange >= 0.04 ? 8 : 0;
+    const localEditBonus = st.enterPeakChange >= 0.025 && st.enterGlobalChange <= 0.08 ? 18 : 0;
+    semanticBonus[k] = dwellBonus + preResetBonus + localEditBonus;
+  }
+
+  const selected = new Set<number>([0, D - 1]);
+  const minDist = new Float32Array(D);
+  for (let k = 0; k < D; k++) {
+    minDist[k] = Math.min(
+      patchSignatureDistance(sigs[distinct[k].frameIdx], sigs[distinct[0].frameIdx]),
+      patchSignatureDistance(sigs[distinct[k].frameIdx], sigs[distinct[D - 1].frameIdx]),
+    );
+  }
+  const markSelected = (idx: number) => {
+    selected.add(idx);
+    const chosenSig = sigs[distinct[idx].frameIdx];
+    for (let k = 1; k < D - 1; k++) {
+      if (selected.has(k)) continue;
+      const d = patchSignatureDistance(sigs[distinct[k].frameIdx], chosenSig);
+      if (d < minDist[k]) minDist[k] = d;
+    }
+  };
+
+  // Step 3 (Phase A): Stratified temporal buckets guarantee every timeline segment gets coverage.
+  const interiorCount = D - 2;
+  const bucketCount = Math.min(interiorCount, Math.floor((budget - 2) * 0.5));
+  for (let b = 0; b < bucketCount && selected.size < budget; b++) {
+    const bStart = 1 + Math.floor((b * interiorCount) / bucketCount);
+    const bEnd = 1 + Math.floor(((b + 1) * interiorCount) / bucketCount);
+    let bestIdx = -1;
+    let bestScore = -1;
+    let bestVisual = 0;
+    for (let k = bStart; k < bEnd; k++) {
+      if (selected.has(k)) continue;
+      const visual = minDist[k];
+      const score = visual + semanticBonus[k];
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = k;
+        bestVisual = visual;
+      }
+    }
+    if (bestIdx >= 0 && bestVisual >= 4.0) {
+      markSelected(bestIdx);
+    }
+  }
+
+  // Step 4 (Phase B): Fill remaining budget with global farthest-point diversity + semantic priority.
+  while (selected.size < budget) {
+    let bestIdx = -1;
+    let bestScore = -1;
+    let bestVisual = 0;
+    for (let k = 1; k < D - 1; k++) {
+      if (selected.has(k)) continue;
+      let nearestTime = D;
+      for (const s of selected) {
+        const dt = Math.abs(k - s);
+        if (dt < nearestTime) nearestTime = dt;
+      }
+      const visual = minDist[k];
+      const score = visual + semanticBonus[k] * 0.7 + (nearestTime / D) * 5.0;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = k;
+        bestVisual = visual;
+      }
+    }
+    if (bestIdx < 0 || bestVisual < 3.5) break;
+    markSelected(bestIdx);
+  }
+
+  // Record non-trivial unsampled frame ranges so callers/models know if any active interval was omitted.
+  const omittedRanges: Array<{ start: number; end: number }> = [];
+  for (let k = 1; k < D - 1; k++) {
+    if (selected.has(k) || minDist[k] < 10.0) continue;
+    const f1 = distinct[k].frameIdx + 1;
+    const prev = omittedRanges.at(-1);
+    if (prev && f1 <= prev.end + 3) {
+      prev.end = f1;
+    } else {
+      omittedRanges.push({ start: f1, end: f1 });
+    }
+  }
+
+  const indices = [...selected]
+    .sort((a, b) => a - b)
+    .map((k) => distinct[k].frameIdx + 1);
+
+  return {
+    indices,
+    distinctFrameCount: D,
+    allDistinctShown: omittedRanges.length === 0 && indices.length === D,
+    omittedRanges: omittedRanges.slice(0, 6),
+  };
 }
 
 /**
- * Select up to `maxFrames` 1-based keyframes using farthest-point diversity over 16x16 spatial
- * patch signatures. Always includes frame 1 and the last frame, skips near-duplicate static holds,
- * and prioritizes frames introducing distinct local or global visual changes (such as new text/boxes).
+ * Select up to `maxFrames` 1-based keyframes using static-hold deduplication, temporal stratification,
+ * and farthest-point diversity over 16x16 RGB+edge+chroma patch signatures.
  */
 export function selectAnimatedKeyframes(
   strip: Buffer,
@@ -509,78 +831,38 @@ export function selectAnimatedKeyframes(
   frameHeight: number,
   pages: number,
   maxFrames: number,
+  delaysMs?: number[],
 ): number[] {
-  if (pages <= 0) return [];
-  if (pages === 1 || maxFrames <= 1) return [1];
-  const sigs = computeFramePatchSignatures(strip, width, frameHeight, pages);
-  const budget = Math.min(pages, Math.max(2, maxFrames));
-
-  if (pages <= budget) {
-    // Keep every visually distinct frame (always keeping first and last).
-    const kept: number[] = [0];
-    for (let i = 1; i < pages - 1; i++) {
-      if (patchSignatureDistance(sigs[i], sigs[kept.at(-1)!]) >= 1.5) {
-        kept.push(i);
-      }
-    }
-    if (kept.at(-1) !== pages - 1) kept.push(pages - 1);
-    return kept.map((i) => i + 1);
-  }
-
-  const selected = new Set<number>([0, pages - 1]);
-  const minDist = new Float32Array(pages);
-  for (let i = 0; i < pages; i++) {
-    minDist[i] = Math.min(
-      patchSignatureDistance(sigs[i], sigs[0]),
-      patchSignatureDistance(sigs[i], sigs[pages - 1]),
-    );
-  }
-
-  while (selected.size < budget) {
-    let bestIdx = -1;
-    let bestScore = -1;
-    let bestVisual = 0;
-    for (let i = 1; i < pages - 1; i++) {
-      if (selected.has(i)) continue;
-      // Small temporal coverage bonus breaks ties when visual differences are similar.
-      let nearestTime = pages;
-      for (const s of selected) {
-        const dt = Math.abs(i - s);
-        if (dt < nearestTime) nearestTime = dt;
-      }
-      const visual = minDist[i];
-      const score = visual + (nearestTime / pages) * 4.0;
-      if (score > bestScore) {
-        bestScore = score;
-        bestIdx = i;
-        bestVisual = visual;
-      }
-    }
-    if (bestIdx < 0 || bestVisual < 2.0) break;
-    selected.add(bestIdx);
-    const chosenSig = sigs[bestIdx];
-    for (let i = 1; i < pages - 1; i++) {
-      if (selected.has(i)) continue;
-      const d = patchSignatureDistance(sigs[i], chosenSig);
-      if (d < minDist[i]) minDist[i] = d;
-    }
-  }
-
-  return [...selected].sort((a, b) => a - b).map((i) => i + 1);
+  return selectAnimatedKeyframesDetailed(strip, width, frameHeight, pages, maxFrames, delaysMs).indices;
 }
 
-/** Build a labeled contact sheet summarizing an animated GIF or WebP. */
+/** Build a labeled contact sheet summarizing an animated GIF or WebP (or a `[startFrame, endFrame]` sub-range). */
 export async function buildAnimatedOverview(
   source: Buffer | string,
-  options: { maxFrames?: number; info?: AnimatedImageInfo } = {},
+  options: { maxFrames?: number; startFrame?: number; endFrame?: number; info?: AnimatedImageInfo } = {},
 ): Promise<AnimatedOverviewResult> {
   const info = options.info ?? (await inspectAnimatedImage(source));
   assert(info && info.isAnimated, "Image is not animated");
-  const defaultBudget = Math.max(info.width, info.height) <= 640 ? DEFAULT_ANIMATED_OVERVIEW_FRAMES : 12;
+  const rangeStart = options.startFrame ?? 1;
+  const rangeEnd = options.endFrame ?? info.pages;
+  assert(
+    Number.isInteger(rangeStart) && rangeStart >= 1 && rangeStart <= info.pages,
+    `startFrame must be an integer between 1 and ${info.pages}`,
+  );
+  assert(
+    Number.isInteger(rangeEnd) && rangeEnd >= rangeStart && rangeEnd <= info.pages,
+    `endFrame must be an integer between ${rangeStart} and ${info.pages}`,
+  );
+  const rangeLen = rangeEnd - rangeStart + 1;
+  const hasExplicitRange = options.startFrame !== undefined || options.endFrame !== undefined;
+
+  const maxEdge = Math.max(info.width, info.height);
+  const defaultBudget =
+    maxEdge <= 420 ? DEFAULT_ANIMATED_OVERVIEW_FRAMES : maxEdge <= 640 ? 20 : 16;
   const maxFrames = Math.min(MAX_OVERVIEW_FRAMES, options.maxFrames ?? defaultBudget);
   const totalPixels = info.width * info.height * info.pages;
 
-  // Fast path: decode all frames in a single pass (O(N)) and select change-aware keyframes.
+  // Fast path: decode all frames in a single pass (O(N)) and select stratified change-aware keyframes.
   if (totalPixels > 0 && totalPixels <= MAX_SINGLE_PASS_ANIMATED_PIXELS) {
     const decoded = await sharp(source, {
       animated: true,
@@ -593,8 +875,23 @@ export async function buildAnimatedOverview(
     const frameW = decoded.info.width;
     const frameH = Math.floor(decoded.info.height / info.pages);
     if (frameW > 0 && frameH > 0 && frameH * info.pages === decoded.info.height) {
-      const indices = selectAnimatedKeyframes(decoded.data, frameW, frameH, info.pages, maxFrames);
       const frameStride = frameW * frameH * 4;
+      const rangeStrip = decoded.data.subarray((rangeStart - 1) * frameStride, rangeEnd * frameStride);
+      const rangeDelays = info.delaysMs.slice(rangeStart - 1, rangeEnd);
+      const selection = selectAnimatedKeyframesDetailed(
+        rangeStrip,
+        frameW,
+        frameH,
+        rangeLen,
+        maxFrames,
+        rangeDelays,
+      );
+      const offset = rangeStart - 1;
+      const indices = selection.indices.map((idx) => idx + offset);
+      const omittedRanges = selection.omittedRanges.map((r) => ({
+        start: r.start + offset,
+        end: r.end + offset,
+      }));
       const tiles: ContactSheetTile[] = [];
       const sampledFrames: Array<{ frame: number; timestampMs: number }> = [];
       for (const frame of indices) {
@@ -612,12 +909,21 @@ export async function buildAnimatedOverview(
         sampledFrames.push({ frame, timestampMs });
       }
       const contactSheet = await renderContactSheet(tiles);
-      return { info, contactSheet, sampledFrames, selectionMode: "change-aware" };
+      return {
+        info,
+        contactSheet,
+        sampledFrames,
+        selectionMode: "change-aware",
+        distinctFrameCount: selection.distinctFrameCount,
+        allDistinctShown: selection.allDistinctShown,
+        omittedRanges,
+        ...(hasExplicitRange ? { frameRange: { start: rangeStart, end: rangeEnd } } : {}),
+      };
     }
   }
 
   // Fallback for gigantic animated files (>64M total pixels): uniform per-page sampling.
-  const indices = sampleFrameIndices(info.pages, maxFrames);
+  const indices = sampleFrameIndices(rangeLen, maxFrames).map((idx) => idx + (rangeStart - 1));
   const tiles: ContactSheetTile[] = [];
   const sampledFrames: Array<{ frame: number; timestampMs: number }> = [];
 
@@ -639,7 +945,13 @@ export async function buildAnimatedOverview(
   }
 
   const contactSheet = await renderContactSheet(tiles);
-  return { info, contactSheet, sampledFrames, selectionMode: "uniform" };
+  return {
+    info,
+    contactSheet,
+    sampledFrames,
+    selectionMode: "uniform",
+    ...(hasExplicitRange ? { frameRange: { start: rangeStart, end: rangeEnd } } : {}),
+  };
 }
 
 /** Batch-extract multiple 1-based frames from an animated GIF/WebP in a single pass when possible. */
@@ -794,7 +1106,7 @@ export async function extractAnimatedFrame(
   let out = await pipeline.png().toBuffer({ resolveWithObject: true });
   if (out.data.length > maxBytes) {
     out = await sharp(out.data, { limitInputPixels: DEFAULT_MAX_IMAGE_PIXELS })
-      .jpeg({ quality: 88 })
+      .jpeg({ quality: 90, chromaSubsampling: "4:4:4" })
       .toBuffer({ resolveWithObject: true });
     outMime = "image/jpeg";
   }
