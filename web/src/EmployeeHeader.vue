@@ -41,7 +41,9 @@ function close(target) { if (target.value) target.value.open = false; }
       <details v-if="employee.canManage" ref="menu" class="popover" @keydown.escape="close(menu)">
         <summary class="icon-summary" aria-label="热心市民的更多操作" title="更多"><Icon name="more" /></summary>
         <div class="popover-panel" role="menu">
-          <p class="popover-meta">{{ employee.instruction || '把目标交给我，任务由我安排。' }}</p>
+          <div class="popover-meta" :title="employee.instruction || '把目标交给我，任务由我安排。'">
+            <p class="popover-meta-text">{{ employee.instruction || '把目标交给我，任务由我安排。' }}</p>
+          </div>
           <button type="button" role="menuitem" @click="close(menu); emit('tab', 'settings')"><Icon name="settings" :size="16" /><span>热心市民设置</span></button>
           <button type="button" role="menuitem" class="danger-item" :disabled="deleting" @click="close(menu); emit('delete')"><Icon name="trash" :size="16" /><span>{{ deleting ? '正在删除…' : '删除热心市民' }}</span></button>
         </div>
@@ -73,8 +75,9 @@ function close(target) { if (target.value) target.value.open = false; }
 .icon-summary { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-md); color: var(--text-2); list-style: none; }
 .icon-summary::-webkit-details-marker { display: none; }
 .icon-summary:hover { background: var(--surface-3); }
-.popover-panel { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; display: grid; gap: 2px; width: 280px; padding: 6px; border: 1px solid var(--border-light, var(--border)); border-radius: var(--r-lg); background: var(--bg-float, var(--surface)); box-shadow: var(--sh-lg), var(--inset-hi, 0 0 0 transparent); animation: rise-in .14s ease; }
-.popover-meta { padding: 6px 8px 8px; margin-bottom: 2px; border-bottom: 1px solid var(--border); color: var(--text-2); font-size: 12px; line-height: 1.55; }
+.popover-panel { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; width: 280px; max-height: calc(100vh - 80px); overflow-y: auto; padding: 6px; box-sizing: border-box; border: 1px solid var(--border-light, var(--border)); border-radius: var(--r-lg); background: var(--bg-float, var(--surface)); box-shadow: var(--sh-lg), var(--inset-hi, 0 0 0 transparent); animation: rise-in .14s ease; }
+.popover-meta { min-width: 0; padding: 6px 8px 8px; margin-bottom: 2px; border-bottom: 1px solid var(--border); }
+.popover-meta-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; line-clamp: 4; overflow: hidden; margin: 0; color: var(--text-2); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; word-break: break-word; }
 .popover-panel button { justify-content: flex-start; gap: 10px; width: 100%; height: auto; min-height: 36px; padding: 6px 8px; border: 0; background: transparent; font-weight: 400; text-align: left; white-space: normal; }
 .popover-panel button:hover:not(:disabled) { background: var(--surface-2); }
 .popover-panel button > span { display: grid; flex: 1; }
