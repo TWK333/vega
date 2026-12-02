@@ -224,6 +224,7 @@ export class Engine {
   /** 任务栏状态推送（application 注入 clientSockets.pushStatus）：任务/会话状态一变就下发给在线客户端。 */
   statusPush?: (userId: string, clientId?: string) => void;
   runtimePush?: (userId: string) => void;
+  isBrowserLiveActive?: (profileKey: string) => boolean;
   executionSwitches = new Set<string>();
   desktopObservations = new DesktopObservations();
   mcpSessions = new Map<string, { key: string; employeeId?: string; client: MCP }>();
@@ -780,6 +781,9 @@ export class Engine {
       },
       chrome.livePageScript,
     );
+    // 只看 Chrome 自身是否在用（实时预览连接/票据；标签占用 tabOwners、在途命令 bridge.pending 与最近操作时间由 EmployeeBrowsers 自身判定），
+    // 不把用户正在跑的纯编码/对话会话算作 Chrome 活跃，避免 Chrome 长时间闲置却一直挂在内存里。
+    this.browsers.inUse = (id) => Boolean(this.isBrowserLiveActive?.(id));
     this.relay.onChange = (userId) => {
       if (!userId) return;
       queueMicrotask(() => { void this.browsers.syncProxy(this.browserProfileKey(userId)).catch(() => {}); });

@@ -307,6 +307,9 @@ func (h *headlessChrome) launch(b *browserBridge, ctx context.Context) error {
 		"--no-default-browser-check",
 		// 宽度按常见桌面给、高度拉高：截图一屏能看到更多内容。
 		"--window-size=1440,1800",
+		"--disable-background-timer-throttling",
+		"--disable-backgrounding-occluded-windows",
+		"--disable-renderer-backgrounding",
 		// 只留给本机 CDP 加载扩展用；端口随机且只绑 127.0.0.1。
 		"--remote-debugging-port=0",
 		// Chrome 137+ 不再支持 --load-extension，扩展只能由 CDP 加载；加了 --load-extension /

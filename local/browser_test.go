@@ -457,3 +457,132 @@ func TestBrowserBridgeHealthAndWebSocketHelloAndCommandRoundtrip(t *testing.T) {
 		t.Fatalf("expected cursor_hide on release, got %+v", hideCmd)
 	}
 }
+
+func TestBrowserBridgeWSExtendSupportsCursorAndLockCaps(t *testing.T) {
+	b := newBrowserBridge()
+	server := httptest.NewServer(b)
+	defer server.Close()
+
+	pairReq, _ := http.NewRequest("POST", server.URL+"/pair", nil)
+	pairReq.Header.Set("Origin", extensionOrigin)
+	pairResp, err := http.DefaultClient.Do(pairReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paired map[string]string
+	_ = json.NewDecoder(pairResp.Body).Decode(&paired)
+	pairResp.Body.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	conn, err := net.DialTimeout("tcp", host, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	wsKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	handshake := "GET /ws?clientId=" + browserClient + "&token=" + paired["token"] + " HTTP/1.1\r\n" +
+		"Host: " + host + "\r\n" +
+		"Origin: " + extensionOrigin + "\r\n" +
+		"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + wsKey + "\r\nSec-WebSocket-Version: 13\r\n" +
+		"User-Agent: Mozilla/5.0 Chrome/130.0.0.0\r\n\r\n"
+	if _, err := conn.Write([]byte(handshake)); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	// Consume hello.
+	if _, _, err := readWebSocketFrame(reader); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify command credit accounting and caps directly on WS extend messages.
+	owner, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if r := b.execute(owner, owner, browserJob("acquire", browserSession)); r["error"] != nil {
+		t.Fatal(r)
+	}
+	done := make(chan map[string]any, 1)
+	go func() {
+		done <- b.execute(owner, owner, browserJob("select_tab", browserSession))
+	}()
+	_, cmdPayload, err := readWebSocketFrame(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cmd map[string]any
+	if err := json.Unmarshal(cmdPayload, &cmd); err != nil {
+		t.Fatal(err)
+	}
+	id := cmd["id"].(string)
+
+	// Send lock + cursor extends beyond their respective caps.
+	for _, msg := range []map[string]any{
+		{"type": "extend", "id": id, "ms": 2000, "reason": "cursor"},
+		{"type": "extend", "id": id, "ms": 20000, "reason": "cursor"},
+		{"type": "extend", "id": id, "ms": 15000, "reason": "lock"},
+		{"type": "extend", "id": id, "ms": 90000, "reason": "lock"},
+	} {
+		raw, _ := json.Marshal(msg)
+		if err := writeWebSocketText(conn, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		b.mu.Lock()
+		pending := b.pending[id]
+		ok := pending != nil && pending.cursorCredited == maxCursorCredit && pending.lockCredited == maxLockWaitCredit
+		b.mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	b.mu.Lock()
+	pending := b.pending[id]
+	gotCursor, gotLock := pending.cursorCredited, pending.lockCredited
+	b.mu.Unlock()
+	if gotCursor != maxCursorCredit {
+		t.Fatalf("expected cursorCredited=%v, got %v", maxCursorCredit, gotCursor)
+	}
+	if gotLock != maxLockWaitCredit {
+		t.Fatalf("expected lockCredited=%v, got %v", maxLockWaitCredit, gotLock)
+	}
+
+	// Verify internal() actually survives past its initial timeout when extended by lock credit.
+	replyBytes, _ := json.Marshal(map[string]any{"type": "reply", "id": id, "result": map[string]any{"ok": true}})
+	_ = writeWebSocketText(conn, replyBytes)
+	if r := <-done; r["error"] != nil {
+		t.Fatalf("select_tab failed: %+v", r)
+	}
+
+	internalDone := make(chan error, 1)
+	go func() {
+		_, err := b.internal(browserClient, "select_tab", map[string]any{"tabTag": "C1"}, 80*time.Millisecond)
+		internalDone <- err
+	}()
+	_, intPayload, err := readWebSocketFrame(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var intCmd map[string]any
+	_ = json.Unmarshal(intPayload, &intCmd)
+	intID := intCmd["id"].(string)
+	extBytes, _ := json.Marshal(map[string]any{"type": "extend", "id": intID, "ms": 200, "reason": "lock"})
+	_ = writeWebSocketText(conn, extBytes)
+	time.Sleep(130 * time.Millisecond)
+	intReply, _ := json.Marshal(map[string]any{"type": "reply", "id": intID, "result": map[string]any{"ok": true}})
+	_ = writeWebSocketText(conn, intReply)
+	if err := <-internalDone; err != nil {
+		t.Fatalf("expected lock extend to keep command alive past initial 80ms timeout, got %v", err)
+	}
+}

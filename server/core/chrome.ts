@@ -1892,12 +1892,17 @@ export class Chrome {
         }
         if (action === "open") {
           const url = args.url ? httpURL(args.url).href : undefined;
+          // In headless server browsers, open concurrent/exclusive tabs in dedicated windows so each tab stays
+          // active=true in its own window without competing on per-window shotLocks, stealing focus, or pausing frames.
+          const headless = Boolean((this.bridge as any)?.privateInstance) || process.env.VEGA_BROWSER_MODE === "isolated";
+          const newWindow = headless && args.incognito !== true && (Boolean(hooks?.exclusive) || this.tabOwners.size > 0);
           // Do not hold global gate/visualGate across waitForLoad + doView:
           // the extension serializes fast tab/window creation (global:open) and per-window screenshots (shotLocks),
           // allowing concurrent browser_agent sessions to open and load different pages in parallel.
           const res = await this.bridge.request("open", {
             url,
             incognito: args.incognito,
+            ...(newWindow ? { newWindow: true } : {}),
             ...(withView && url ? { viewOpts } : {}),
           }, signal);
           const openedTag = String(res.tabTag || res.tab || "");

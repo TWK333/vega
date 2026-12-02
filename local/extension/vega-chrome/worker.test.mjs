@@ -1430,3 +1430,228 @@ test('worker scroll reports canvasScroll guidance instead of misleading 0 -> 0/0
   assert.ok(!res.actions[0].includes('0 -> 0/0'), 'must not report misleading DOM 0 -> 0/0 for canvas scroll');
   assert.ok(cdpCalls.some(([m, p]) => m === 'Input.dispatchMouseEvent' && p.type === 'mouseWheel' && p.x === 700 && p.y === 450 && p.deltaY === 480));
 });
+
+test('window activation/shot lock wait is excluded from command timeout budget via incremental lock extend', async () => {
+  const tabsList = [
+    { id: 11, windowId: 5, url: 'https://a.example', title: 'A', active: true, status: 'complete', groupId: -1, incognito: false },
+    { id: 12, windowId: 5, url: 'https://b.example', title: 'B', active: false, status: 'complete', groupId: -1, incognito: false },
+  ];
+  let releaseShotA;
+  const shotAHold = new Promise(resolve => { releaseShotA = resolve; });
+  let shotAStarted;
+  const shotAReady = new Promise(resolve => { shotAStarted = resolve; });
+
+  const { scope } = createHarness({
+    tabs: {
+      query: async () => tabsList.map(t => ({ ...t })),
+      get: async id => ({ ...tabsList.find(t => t.id === id) }),
+      update: async (id, props) => {
+        if (props.active) {
+          for (const t of tabsList) t.active = t.id === id;
+        }
+        const target = tabsList.find(t => t.id === id);
+        Object.assign(target, props);
+        return { ...target };
+      },
+    },
+    onCdp: async (method, params, _chrome, target) => {
+      const tabId = target?.tabId;
+      if (method === 'Page.captureScreenshot') {
+        if (tabId === 11) {
+          shotAStarted();
+          await shotAHold;
+          return { data: 'shot-11' };
+        }
+        await new Promise(r => setTimeout(r, 35));
+        return { data: `shot-${tabId}` };
+      }
+      return undefined;
+    },
+  });
+
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+
+  // Tab A holds the window shot/activation lock for 220ms.
+  const shotA = scope.__exec('view', { tabTag: tabs[0].tag, viewOpts: { screenshot: true } });
+  await shotAReady;
+
+  // Tab B issues cdp Page.captureScreenshot with a tight 140ms budget (< 220ms lock wait).
+  // Incremental lock-wait credits must keep its budget alive while waiting and allow post-lock capture to succeed.
+  const lockExtensions = [];
+  const startB = Date.now();
+  const shotB = scope.__exec(
+    'cdp',
+    { tabTag: tabs[1].tag, method: 'Page.captureScreenshot', params: { format: 'png' } },
+    {
+      expiresAt: startB + 140,
+      onExtend: (ms, reason) => lockExtensions.push({ ms, reason, at: Date.now() - startB }),
+    },
+  );
+
+  await new Promise(r => setTimeout(r, 220));
+  releaseShotA();
+
+  const [resA, resB] = await Promise.all([shotA, shotB]);
+  assert.equal(resA.screenshotB64, 'shot-11');
+  assert.equal(resB.data, 'shot-12');
+  assert.ok(lockExtensions.length >= 2, `expected incremental lock-wait heartbeat extensions, got ${JSON.stringify(lockExtensions)}`);
+  assert.ok(lockExtensions.every(e => e.reason === 'lock'), `expected reason="lock", got ${JSON.stringify(lockExtensions)}`);
+  const totalLockCredit = lockExtensions.reduce((s, e) => s + e.ms, 0);
+  assert.ok(totalLockCredit >= 180, `expected >=180ms lock wait credit, got ${totalLockCredit}`);
+});
+
+test('frozen renderer: keepAlive/show stay bounded without fake cursor credit and act returns executed=false before expiresAt', async () => {
+  const { scope } = createHarness({
+    onCdp: async (method, params) => {
+      const expr = String(params?.expression || '');
+      if (method === 'Runtime.evaluate' && (
+        expr.includes('__novaBrowser?.cursor?.keepAlive') ||
+        expr.includes('__novaBrowser?.cursor?.show') ||
+        expr.includes('__novaBrowser.observe(') ||
+        expr.includes('__novaBrowser.resolve(')
+      )) {
+        // Simulate a completely hung renderer main thread.
+        return new Promise(() => {});
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const tag = tabs[0].tag;
+
+  // 1) wait step: keepAlive must be bounded to budget (not default 10s) and must NOT credit cursor time on timeout.
+  const waitExtensions = [];
+  const waitExp = Date.now() + 260;
+  const waitRes = await scope.__exec(
+    'act',
+    { tabTag: tag, steps: [{ op: 'wait', ms: 30 }], viewOpts: { screenshot: false } },
+    { expiresAt: waitExp, onExtend: (ms, reason) => waitExtensions.push({ ms, reason }) },
+  );
+  assert.equal(waitRes.ok, true);
+  assert.equal(waitRes.completed, 1);
+  assert.equal(waitRes.cursorMs, undefined, 'timed-out keepAlive must not be counted as cursor animation time');
+  assert.equal(waitExtensions.filter(e => e.reason === 'cursor').length, 0, 'timed-out cursor calls must not send cursor extend');
+  assert.ok(Date.now() < waitExp + 120, 'wait on frozen renderer must not stall for 10s keepAlive default timeout');
+
+  // 2) click step with id: readOnlyTimeout must finish BEFORE expiresAt (skipping cosmetic cursor.show) and preserve executed=false.
+  const clickExp = Date.now() + 300;
+  const clickRes = await scope.__exec(
+    'act',
+    { tabTag: tag, steps: [{ op: 'click', id: 5 }], viewOpts: { screenshot: false } },
+    { expiresAt: clickExp },
+  );
+  const finishedAt = Date.now();
+  assert.equal(clickRes.ok, false);
+  assert.equal(clickRes.executed, false);
+  assert.match(clickRes.error, /动作尚未执行/);
+  assert.ok(finishedAt <= clickExp + 40, `act must return before bridge hard timeout (overran by ${finishedAt - clickExp}ms)`);
+});
+
+test('open with newWindow=true creates dedicated sized windows so concurrent screenshots run without shotLocks contention or tab switching', async () => {
+  const windowsList = [{ id: 5, state: 'normal', incognito: false, width: 1920, height: 1200 }];
+  const tabsList = [
+    { id: 11, windowId: 5, url: 'about:blank', title: '', active: true, status: 'complete', groupId: -1, incognito: false },
+  ];
+  let nextWinId = 10;
+  let nextTabId = 20;
+  const createdWindows = [];
+  const activatedTabs = [];
+  let activeShots = 0, peakShots = 0;
+  let releaseBoth;
+  const bothShooting = new Promise(r => { releaseBoth = r; });
+
+  const { scope } = createHarness({
+    windows: {
+      get: async id => ({ ...windowsList.find(w => w.id === id) }),
+      getAll: async () => windowsList.map(w => ({ ...w })),
+      create: async opts => {
+        createdWindows.push(opts);
+        const wid = ++nextWinId;
+        const tid = ++nextTabId;
+        const t = { id: tid, windowId: wid, url: opts.url, title: opts.url, active: true, status: 'complete', groupId: -1, incognito: false };
+        windowsList.push({ id: wid, state: 'normal', incognito: false, width: opts.width, height: opts.height });
+        tabsList.push(t);
+        return { id: wid, state: 'normal', incognito: false, tabs: [t] };
+      },
+    },
+    tabs: {
+      query: async () => tabsList.map(t => ({ ...t })),
+      get: async id => ({ ...tabsList.find(t => t.id === id) }),
+      update: async (id, props) => {
+        if (props.active) activatedTabs.push(id);
+        const t = tabsList.find(x => x.id === id);
+        Object.assign(t, props);
+        return { ...t };
+      },
+    },
+    onCdp: async (method, _params, _chrome, target) => {
+      if (method === 'Page.captureScreenshot') {
+        activeShots++;
+        peakShots = Math.max(peakShots, activeShots);
+        if (peakShots >= 2) releaseBoth();
+        await Promise.race([bothShooting, new Promise(r => setTimeout(r, 80))]);
+        activeShots--;
+        return { data: `shot-${target?.tabId}` };
+      }
+      return undefined;
+    },
+  });
+
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+
+  const openA = await scope.__exec('open', { url: 'https://a.example', newWindow: true });
+  const openB = await scope.__exec('open', { url: 'https://b.example', newWindow: true });
+  assert.equal(createdWindows.length, 2);
+  assert.equal(createdWindows[0].width, 1920);
+  assert.equal(createdWindows[0].height, 1200);
+  assert.equal(createdWindows[0].focused, false);
+
+  const [viewA, viewB] = await Promise.all([
+    scope.__exec('view', { tabTag: openA.tabTag, viewOpts: { screenshot: true } }),
+    scope.__exec('view', { tabTag: openB.tabTag, viewOpts: { screenshot: true } }),
+  ]);
+  assert.equal(peakShots, 2, 'tabs in distinct headless windows must capture screenshots concurrently without shotLocks serialization');
+  assert.equal(activatedTabs.length, 0, 'tabs already active in their own windows must never trigger tabs.update(active=true)');
+  assert.equal(viewA.screenshotB64, 'shot-21');
+  assert.equal(viewB.screenshotB64, 'shot-22');
+});
+
+test('read-only observe and resolveElement forward native CDP timeout and treat Execution was terminated as retryable timeout', async () => {
+  const timeoutsSeen = [];
+  let resolveCalls = 0;
+  const { scope } = createHarness({
+    onCdp: async (method, params) => {
+      const expr = String(params?.expression || '');
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.resolve(5,"click")')) {
+        resolveCalls++;
+        timeoutsSeen.push({ op: 'resolve', timeout: params.timeout });
+        if (resolveCalls === 1) {
+          return { exceptionDetails: { text: 'Uncaught', exception: { description: 'Error: Execution was terminated' } } };
+        }
+        return { result: { value: { x: 100, y: 80, rect: [80, 60, 40, 40], name: 'Btn', editable: false } } };
+      }
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.observe(')) {
+        timeoutsSeen.push({ op: 'observe', timeout: params.timeout });
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+
+  const res = await scope.__exec(
+    'act',
+    { tabTag: tabs[0].tag, steps: [{ op: 'click', id: 5 }], viewOpts: { screenshot: false } },
+    { expiresAt: Date.now() + 5000 },
+  );
+  assert.equal(res.ok, true);
+  assert.equal(resolveCalls, 2, 'V8 Execution was terminated on read-only resolve must be retried by runReadOnlyWithGrace');
+  assert.ok(timeoutsSeen.some(x => x.op === 'resolve' && Number.isFinite(x.timeout) && x.timeout > 0), 'resolve must pass native CDP timeout');
+  assert.ok(timeoutsSeen.some(x => x.op === 'observe' && Number.isFinite(x.timeout) && x.timeout > 0), 'observe must pass native CDP timeout');
+});

@@ -17,6 +17,7 @@ type BrowserEntry = {
   starting?: Promise<Chrome>;
   stopping?: boolean;
   probedAt?: number;
+  lastUsedAt?: number;
   failure?: StartFailure;
   proxyTarget?: string;
   proxySynced?: boolean;
@@ -32,12 +33,23 @@ function parseSocksProxy(proxy?: string) {
   return { scheme: "socks5", host: parsed.hostname, port, bypassList: ["127.0.0.1", "localhost", "[::1]"] };
 }
 
+function defaultIdleReclaimMs() {
+  const raw = Number(process.env.VEGA_BROWSER_IDLE_MS);
+  return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : EmployeeBrowsers.IDLE_RECLAIM_MS;
+}
+
 // One persistent Chromium + profile per owner (user_*). An owner's employees share it so tabs/logins stay in that user's profile only.
 export class EmployeeBrowsers {
   entries = new Map<string, BrowserEntry>();
   static PROBE_TTL_MS = 3000;
+  // Reclaim idle per-user Chromium processes after 15 minutes of inactivity; profile stays on disk so logins survive.
+  static IDLE_RECLAIM_MS = 15 * 60 * 1000;
+  static IDLE_SWEEP_MS = 60 * 1000;
   // After the 2nd consecutive failed launch, wait before respawning so each chrome_* call does not relaunch a dying Chromium.
   static BACKOFF_MS = [5000, 15000, 60000];
+  idleReclaimMs = defaultIdleReclaimMs();
+  inUse?: (id: string) => boolean | Promise<boolean>;
+  private sweepTimer?: ReturnType<typeof setInterval>;
   closed = false;
   removed = new Set<string>();
   constructor(
@@ -54,6 +66,50 @@ export class EmployeeBrowsers {
     return join(dirname(resolve(process.env.VEGA_DB || "vega.db")), "employee-browsers", id);
   }
   peek(id: string) { return this.entries.get(id)?.chrome; }
+  touch(id: string, now = Date.now()) {
+    const entry = this.entries.get(id);
+    if (entry) entry.lastUsedAt = now;
+  }
+  private ensureSweep() {
+    if (this.sweepTimer || this.closed) return;
+    this.sweepTimer = setInterval(() => {
+      void this.reclaimIdle().catch(() => {});
+    }, EmployeeBrowsers.IDLE_SWEEP_MS);
+    this.sweepTimer.unref?.();
+  }
+  /** Reclaim Chromium processes whose owner has been idle past idleReclaimMs without active tabs, pending commands, or live sessions. */
+  async reclaimIdle(now = Date.now()): Promise<string[]> {
+    if (this.closed || this.idleReclaimMs <= 0) return [];
+    const reclaimed: string[] = [];
+    for (const [id, entry] of [...this.entries]) {
+      if (this.closed) break;
+      if (!entry.browser.child || entry.starting || entry.stopping) continue;
+      if (entry.chrome.tabOwners.size > 0 || entry.chrome.bridge.pending.size > 0) continue;
+      const last = entry.lastUsedAt;
+      if (last === undefined || now - last < this.idleReclaimMs) continue;
+      try {
+        if (await this.inUse?.(id)) continue;
+      } catch {
+        continue;
+      }
+      // Re-check after awaiting inUse so a concurrent get()/touch()/command cannot race with reclaim.
+      if (
+        this.closed ||
+        this.entries.get(id) !== entry ||
+        !entry.browser.child ||
+        entry.starting ||
+        entry.stopping ||
+        entry.chrome.tabOwners.size > 0 ||
+        entry.chrome.bridge.pending.size > 0 ||
+        entry.lastUsedAt !== last
+      ) {
+        continue;
+      }
+      await this.stop(id).catch(() => {});
+      reclaimed.push(id);
+    }
+    return reclaimed;
+  }
   /** Last failed private-browser launch (cleared on success), for chrome_connection status. */
   failure(id: string) {
     const failure = this.entries.get(id)?.failure;
@@ -95,10 +151,15 @@ export class EmployeeBrowsers {
       this.profile(id);
       const bridge = new ChromeBridge(true, this.pageScript);
       bridge.onPoll = this.onPoll;
+      bridge.onActivity = () => this.touch(id);
       entry = { chrome: new Chrome(this.store, bridge, this.pageScript, "experience:" + id, this.livePageScript), browser: new HeadlessBrowser() };
       this.entries.set(id, entry);
+    } else if (!entry.chrome.bridge.onActivity) {
+      entry.chrome.bridge.onActivity = () => this.touch(id);
     }
     assert(!entry.stopping, "Employee browser is stopping");
+    entry.lastUsedAt = Date.now();
+    this.ensureSweep();
     if (
       entry.browser.child &&
       entry.chrome.bridge.status().connected &&
@@ -166,6 +227,7 @@ export class EmployeeBrowsers {
               assert(!this.closed && !current.stopping && current.browser.child, "Employee browser stopped while syncing proxy");
             }
             current.probedAt = Date.now();
+            current.lastUsedAt = Date.now();
             return current.chrome;
           } catch (error) {
             current.probedAt = undefined;
@@ -187,7 +249,10 @@ export class EmployeeBrowsers {
     await entry.browser.close();
     entry.chrome.bridge.close();
     entry.chrome.observations.clear();
+    entry.chrome.snapshots.clear();
+    entry.chrome.activeTabs.clear();
     entry.probedAt = undefined;
+    entry.lastUsedAt = undefined;
     entry.proxySynced = false;
     entry.proxyTarget = undefined;
     entry.failure = undefined;
@@ -205,6 +270,10 @@ export class EmployeeBrowsers {
   }
   async close() {
     this.closed = true;
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
     await Promise.all([...this.entries.keys()].map((id) => this.stop(id)));
   }
 }

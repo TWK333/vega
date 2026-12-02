@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"regexp"
@@ -44,10 +45,54 @@ type browserCommand struct {
 	// internal 是客户端自己发的命令（借登录态）：不占用会话租约，没有租约也能被扩展取走。
 	internal bool
 	reply    chan browserReply
+	extendCh chan time.Duration
 	// budget runs from the moment the extension takes the command; pickupBy bounds waiting for a poller.
-	budget   time.Duration
-	pickupBy time.Time
-	picked   chan struct{}
+	budget         time.Duration
+	cursorCredited time.Duration
+	lockCredited   time.Duration
+	pickupBy       time.Time
+	picked         chan struct{}
+}
+
+const (
+	maxCursorCredit   = 10 * time.Second
+	maxLockWaitCredit = 60 * time.Second
+)
+
+func (c *browserCommand) grantExtendLocked(ms float64, reason string) time.Duration {
+	if math.IsNaN(ms) || math.IsInf(ms, 0) || ms <= 0 {
+		return 0
+	}
+	req := time.Duration(math.Round(ms)) * time.Millisecond
+	if req <= 0 {
+		return 0
+	}
+	var grant time.Duration
+	if reason == "lock" {
+		rem := maxLockWaitCredit - c.lockCredited
+		if rem <= 0 {
+			return 0
+		}
+		grant = req
+		if grant > rem {
+			grant = rem
+		}
+		c.lockCredited += grant
+	} else {
+		rem := maxCursorCredit - c.cursorCredited
+		if rem <= 0 {
+			return 0
+		}
+		grant = req
+		if grant > rem {
+			grant = rem
+		}
+		c.cursorCredited += grant
+	}
+	if c.ExpiresAt > 0 {
+		c.ExpiresAt += grant.Milliseconds()
+	}
+	return grant
 }
 
 // Chrome suspends an idle MV3 worker after ~30s and the reconnect alarm wakes it within ~30s more,
@@ -366,7 +411,8 @@ func (b *browserBridge) internal(client, operation string, args map[string]any, 
 	pickup := 20 * time.Second
 	command := &browserCommand{
 		ID: id, Operation: operation, Args: payload, client: client, generation: b.generation, internal: true,
-		reply: make(chan browserReply, 1), budget: timeout, pickupBy: time.Now().Add(pickup), picked: make(chan struct{}),
+		reply: make(chan browserReply, 1), extendCh: make(chan time.Duration, 64),
+		budget: timeout, pickupBy: time.Now().Add(pickup), picked: make(chan struct{}),
 	}
 	b.pending[id] = command
 	hasWS := b.wsConns[client] != nil
@@ -391,14 +437,32 @@ func (b *browserBridge) internal(client, operation string, args map[string]any, 
 			return nil, errors.New("扩展没有取走命令（后台可能被 Chrome 挂起）")
 		}
 	}
-	select {
-	case reply := <-command.reply:
-		if reply.Error != "" {
-			return nil, errors.New(reply.Error)
+	deadline := time.Now().Add(timeout)
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	for {
+		select {
+		case reply := <-command.reply:
+			if reply.Error != "" {
+				return nil, errors.New(reply.Error)
+			}
+			return reply.Result, nil
+		case grant := <-command.extendCh:
+			deadline = deadline.Add(grant)
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				rem = time.Millisecond
+			}
+			timer.Reset(rem)
+		case <-timer.C:
+			return nil, errors.New("扩展响应超时")
 		}
-		return reply.Result, nil
-	case <-time.After(timeout):
-		return nil, errors.New("扩展响应超时")
 	}
 }
 
@@ -545,7 +609,7 @@ func (b *browserBridge) execute(connection, ctx context.Context, j job) map[stri
 		ID: j.ID, Operation: req.Operation, Args: req.Args,
 		ExpiresAt: time.Now().Add(browserPickupWait + timeout).UnixMilli(),
 		client:    b.leaseClient, generation: b.generation,
-		reply: make(chan browserReply, 1), budget: timeout,
+		reply: make(chan browserReply, 1), extendCh: make(chan time.Duration, 64), budget: timeout,
 		pickupBy: time.Now().Add(browserPickupWait), picked: make(chan struct{}),
 	}
 	b.pending[j.ID] = command
@@ -590,18 +654,34 @@ func (b *browserBridge) execute(connection, ctx context.Context, j job) map[stri
 			}
 		}
 	}
-	timer := time.NewTimer(timeout + time.Second)
+	deadline := time.Now().Add(timeout + time.Second)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	select {
-	case response := <-command.reply:
-		if response.Error != "" {
-			return failure(response.Error)
+	for {
+		select {
+		case response := <-command.reply:
+			if response.Error != "" {
+				return failure(response.Error)
+			}
+			return map[string]any{"result": response.Result}
+		case grant := <-command.extendCh:
+			deadline = deadline.Add(grant)
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				rem = time.Millisecond
+			}
+			timer.Reset(rem)
+		case <-ctx.Done():
+			return failure("Browser operation cancelled; it may have executed, do not replay")
+		case <-timer.C:
+			return failure("Local browser response timeout; it may have executed, do not replay")
 		}
-		return map[string]any{"result": response.Result}
-	case <-ctx.Done():
-		return failure("Browser operation cancelled; it may have executed, do not replay")
-	case <-timer.C:
-		return failure("Local browser response timeout; it may have executed, do not replay")
 	}
 }
 
@@ -722,6 +802,8 @@ func (b *browserBridge) serveWS(w http.ResponseWriter, r *http.Request) {
 			ID     string          `json:"id"`
 			Result any             `json:"result"`
 			Error  string          `json:"error"`
+			Ms     float64         `json:"ms"`
+			Reason string          `json:"reason"`
 			Raw    json.RawMessage `json:"raw"`
 		}
 		if json.Unmarshal(data, &msg) != nil {
@@ -736,6 +818,18 @@ func (b *browserBridge) serveWS(w http.ResponseWriter, r *http.Request) {
 			}
 			b.mu.Unlock()
 			_ = ws.sendJSON(map[string]any{"type": "pong"})
+		case "extend":
+			b.mu.Lock()
+			command := b.pending[msg.ID]
+			if command != nil && command.client == clientID {
+				if grant := command.grantExtendLocked(msg.Ms, msg.Reason); grant > 0 && command.extendCh != nil {
+					select {
+					case command.extendCh <- grant:
+					default:
+					}
+				}
+			}
+			b.mu.Unlock()
 		case "reply":
 			b.mu.Lock()
 			command := b.pending[msg.ID]

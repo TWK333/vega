@@ -87,6 +87,16 @@ export async function initialize(pageScript: string, livePageScript: string) {
   await engine.taskTabs.restore();
   engine.statusPush = (userId, clientId) => void application!.clientSockets.pushStatus(userId, clientId);
   engine.runtimePush = (userId) => void application!.clientSockets.pushRuntime(userId);
+  engine.isBrowserLiveActive = (profileKey) => {
+    const live = application?.employeeLives.get(profileKey);
+    if (!live) return false;
+    if (live.sessions.size > 0) return true;
+    const now = Date.now();
+    for (const t of live.tickets.values()) {
+      if (t.until >= now) return true;
+    }
+    return false;
+  };
   application.clientSockets.runtime = {
     view: (userId) => engine.clientsView(userId),
   };

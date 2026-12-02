@@ -690,4 +690,45 @@ test("concurrent browser_tabs(action=\"open\") from distinct sessions overlap an
   const listA = await chrome.execute("session-a", ".", { operation: "browser_tabs", action: "list", view: false }, undefined, [], hooks);
   assert(listA.tabs.some((tab: Obj) => tab.tag === resA.tab));
   assert(!listA.tabs.some((tab: Obj) => tab.tag === resB.tab), "session-a must not see session-b's exclusive tab");
+
+  // Private/headless bridges open exclusive tabs in dedicated windows (newWindow: true); non-headless headed bridges do not.
+  const openPayloads: Obj[] = [];
+  const privBridge = {
+    privateInstance: true,
+    async request(op: string, args: Obj) {
+      if (op === "open") {
+        openPayloads.push(args);
+        return { tabTag: `C${openPayloads.length}-p`, tabs: [{ tag: `C${openPayloads.length}-p`, url: args.url, title: "", active: true, controllable: true }] };
+      }
+      return {};
+    },
+    hideCursor() {},
+    close() {},
+  };
+  const privChrome = new Chrome(store, privBridge as any, "");
+  await privChrome.execute("session-a", ".", { operation: "browser_tabs", action: "open", url: "https://a.example/", view: false }, undefined, [], hooks);
+  assert.equal(openPayloads[0].newWindow, true, "private headless bridge must request dedicated window for exclusive open");
+
+  const headedPayloads: Obj[] = [];
+  const headedBridge = {
+    privateInstance: false,
+    async request(op: string, args: Obj) {
+      if (op === "open") {
+        headedPayloads.push(args);
+        return { tabTag: "C1-h", tabs: [{ tag: "C1-h", url: args.url, title: "", active: true, controllable: true }] };
+      }
+      return {};
+    },
+    hideCursor() {},
+    close() {},
+  };
+  const prevMode = process.env.VEGA_BROWSER_MODE;
+  delete process.env.VEGA_BROWSER_MODE;
+  try {
+    const headedChrome = new Chrome(store, headedBridge as any, "");
+    await headedChrome.execute("session-a", ".", { operation: "browser_tabs", action: "open", url: "https://a.example/", view: false }, undefined, [], hooks);
+    assert.equal(headedPayloads[0].newWindow, undefined, "user headed Chrome must keep single-window tabs");
+  } finally {
+    if (prevMode !== undefined) process.env.VEGA_BROWSER_MODE = prevMode;
+  }
 });

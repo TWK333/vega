@@ -31,6 +31,7 @@ function browserNameFromUA(ua: string) {
 }
 
 const MAX_CURSOR_CREDIT_MS = 10_000;
+const MAX_LOCK_WAIT_CREDIT_MS = 60_000;
 
 export class ChromeBridge {
   server?: Server;
@@ -47,11 +48,12 @@ export class ChromeBridge {
       resolve: (value: any) => void;
       reject: (reason: any) => void;
       timer: ReturnType<typeof setTimeout>;
-      extend: (ms: number) => void;
+      extend: (ms: number, reason?: "cursor" | "lock") => void;
     }
   >();
   queued = new EventEmitter();
   onPoll?: () => void;
+  onActivity?: () => void;
   version = "0.2.9";
 
   constructor(public privateInstance = false, public runtime = "") {}
@@ -161,8 +163,9 @@ export class ChromeBridge {
         if (msg.type === "extend" && msg.id) {
           const pending = this.pending.get(msg.id);
           const ms = Number(msg.ms);
+          const reason = msg.reason === "lock" ? "lock" : "cursor";
           if (pending && pending.client === clientId && Number.isFinite(ms) && ms > 0) {
-            pending.extend(ms);
+            pending.extend(ms, reason);
           }
           return;
         }
@@ -253,10 +256,12 @@ export class ChromeBridge {
       "Chrome extension is not connected; load local/extension/vega-chrome in Chrome",
     );
     signal?.throwIfAborted();
+    if (operation !== "status" && operation !== "set_proxy") this.onActivity?.();
     const key = id(),
       timeout = requestTimeout(operation);
     let expiresAt = Date.now() + timeout;
-    let creditedMs = 0;
+    let cursorCreditedMs = 0;
+    let lockCreditedMs = 0;
     return await new Promise((resolve, reject) => {
       const queue = this.queues.get(client!) || [];
       assert(queue.length < 128, "Chrome command queue is full");
@@ -283,10 +288,13 @@ export class ChromeBridge {
         );
       };
       timer = setTimeout(onTimeout, timeout);
-      const extend = (ms: number) => {
-        const grant = Math.min(Math.round(ms), Math.max(0, MAX_CURSOR_CREDIT_MS - creditedMs));
+      const extend = (ms: number, reason: "cursor" | "lock" = "cursor") => {
+        const grant = reason === "lock"
+          ? Math.min(Math.round(ms), Math.max(0, MAX_LOCK_WAIT_CREDIT_MS - lockCreditedMs))
+          : Math.min(Math.round(ms), Math.max(0, MAX_CURSOR_CREDIT_MS - cursorCreditedMs));
         if (grant <= 0) return;
-        creditedMs += grant;
+        if (reason === "lock") lockCreditedMs += grant;
+        else cursorCreditedMs += grant;
         expiresAt += grant;
         clearTimeout(timer);
         timer = setTimeout(onTimeout, Math.max(1, expiresAt - Date.now()));

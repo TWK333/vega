@@ -19,6 +19,10 @@ test("container Chromium automatically loads the fixed extension in its private 
   assert(args.includes("--load-extension=/app/extension"));
   assert(args.includes("--disable-extensions-except=/app/extension"));
   assert(args.includes("--silent-debugger-extension-api"));
+  assert(args.includes("--disable-dev-shm-usage"));
+  assert(args.includes("--disable-background-timer-throttling"));
+  assert(args.includes("--disable-backgrounding-occluded-windows"));
+  assert(args.includes("--disable-renderer-backgrounding"));
   assert(
     args.includes(
       "--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests",

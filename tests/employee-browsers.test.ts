@@ -254,7 +254,7 @@ test("bridge extends pending command deadline on cursor animation credit with an
   const afterFirst = bridge.pending.get(cmd.id)?.timer;
   assert.notEqual(afterFirst, beforeTimer, "extend message must re-arm pending timeout timer");
 
-  // Saturate the 10s credit cap, then verify further extends are ignored.
+  // Saturate the 10s cursor credit cap, then verify further cursor extends are ignored.
   ws.send(JSON.stringify({ type: "extend", id: cmd.id, ms: 20000 }));
   for (let i = 0; i < 40 && bridge.pending.get(cmd.id)?.timer === afterFirst; i++) {
     await new Promise((r) => setTimeout(r, 15));
@@ -264,6 +264,25 @@ test("bridge extends pending command deadline on cursor animation credit with an
   ws.send(JSON.stringify({ type: "extend", id: cmd.id, ms: 500 }));
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(bridge.pending.get(cmd.id)?.timer, atCap, "credit cap must prevent unbounded timeout extension");
+
+  // Lock-wait extend uses an independent 60s cap even after cursor credit is saturated.
+  ws.send(JSON.stringify({ type: "extend", id: cmd.id, ms: 5000, reason: "lock" }));
+  for (let i = 0; i < 40 && bridge.pending.get(cmd.id)?.timer === atCap; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const afterLock = bridge.pending.get(cmd.id)?.timer;
+  assert.notEqual(afterLock, atCap, "lock-wait extend must re-arm timer independently of cursor credit");
+
+  // Saturate the 60s lock-wait cap, then verify further lock extends are ignored.
+  ws.send(JSON.stringify({ type: "extend", id: cmd.id, ms: 80000, reason: "lock" }));
+  for (let i = 0; i < 40 && bridge.pending.get(cmd.id)?.timer === afterLock; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const atLockCap = bridge.pending.get(cmd.id)?.timer;
+  assert.notEqual(atLockCap, afterLock);
+  ws.send(JSON.stringify({ type: "extend", id: cmd.id, ms: 1000, reason: "lock" }));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(bridge.pending.get(cmd.id)?.timer, atLockCap, "lock-wait cap must prevent unbounded timeout extension");
 
   // Resolve cleanly.
   ws.send(JSON.stringify({ type: "reply", id: cmd.id, result: { ok: true, completed: 0, executed: false } }));
@@ -329,4 +348,46 @@ test("dynamic proxy live-switches a running private browser between direct and s
   const { readFileSync } = await import("node:fs");
   const bundledManifest = JSON.parse(readFileSync(resolve("local/extension/vega-chrome/manifest.json"), "utf8"));
   assert.equal(bundledManifest.permissions.includes("proxy"), false);
+});
+
+test("employee browsers reclaim idle Chromium processes while keeping active/in-use ones alive and restarting cleanly on next get", async (t) => {
+  const f = await fixture(t);
+  f.browsers.idleReclaimMs = 60_000;
+  let busy = false;
+  f.browsers.inUse = async () => busy;
+
+  await f.browsers.get("ea");
+  const entry = f.browsers.entries.get("ea")!;
+  assert.equal(f.start.mock.callCount(), 1);
+  assert.ok(entry.browser.child);
+  const t0 = entry.lastUsedAt!;
+
+  // 1) Not idle yet -> kept alive.
+  assert.deepEqual(await f.browsers.reclaimIdle(t0 + 30_000), []);
+  assert.ok(entry.browser.child);
+
+  // 2) Past idle window, but active tab owner holds a tab -> kept alive.
+  f.chrome.tabOwners.set("C1", "session-1");
+  assert.deepEqual(await f.browsers.reclaimIdle(t0 + 120_000), []);
+  assert.ok(entry.browser.child);
+  f.chrome.tabOwners.clear();
+
+  // 3) Past idle window, but inUse callback reports active session/live-view -> kept alive.
+  busy = true;
+  assert.deepEqual(await f.browsers.reclaimIdle(t0 + 120_000), []);
+  assert.ok(entry.browser.child);
+  busy = false;
+
+  // 4) Past idle window and completely idle -> reclaimed, profile/entry kept, restarts on next get().
+  f.chrome.snapshots.set("session-1:C1", {} as any);
+  assert.deepEqual(await f.browsers.reclaimIdle(t0 + 120_000), ["ea"]);
+  assert.equal(f.close.mock.callCount(), 1);
+  assert.equal(entry.browser.child, undefined);
+  assert.equal(f.chrome.snapshots.size, 0, "reclaim must clear stale snapshots");
+
+  // 5) Next access transparently restarts Chromium with the same persistent profile entry.
+  const restarted = await f.browsers.get("ea");
+  assert.equal(restarted, f.chrome);
+  assert.equal(f.start.mock.callCount(), 2);
+  assert.ok(entry.browser.child);
 });
