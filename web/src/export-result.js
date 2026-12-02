@@ -44,6 +44,9 @@ table{border-collapse:collapse;width:100%;font-size:13px}
 th,td{border:1px solid #d0d5e0;padding:6px 10px;text-align:left;vertical-align:top}
 th{background:#f3f5fa;font-weight:600}
 img{max-width:100%;height:auto;display:block;margin:8px 0;border-radius:8px}
+.markdown-body img{cursor:zoom-in;transition:opacity .15s,box-shadow .15s}
+.markdown-body img:hover{box-shadow:0 0 0 2px rgba(40,96,225,.28)}
+.markdown-body a img{cursor:pointer}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.88em}
 :is(p,li,h3,h4,td,th,blockquote) code{background:#eef0f7;color:#3a3f8f;padding:1px 5px;border-radius:4px}
 pre{background:#1b1f2a;color:#e3e7f2;padding:10px 12px;margin:0;overflow:auto;border-radius:0 0 8px 8px;white-space:pre-wrap}
@@ -56,8 +59,139 @@ blockquote{margin:0 0 8px;padding-left:12px;border-left:3px solid #c5cad8;color:
 .request{margin:0 0 20px;padding:10px 14px;border-left:3px solid #c5cad8;background:#f6f7fb;border-radius:0 8px 8px 0;color:#3b4354}
 .request-label{font-size:12px;font-weight:600;color:#6b7385;margin-bottom:4px}
 .missing-image{display:block;margin:8px 0;padding:8px 10px;border:1px dashed #c5cad8;color:#8a4b00;background:#fff8ec}
-@media print{body{margin:0;padding:0}}
+.img-lightbox{position:fixed;inset:0;z-index:1200;display:grid;grid-template-rows:auto minmax(0,1fr);background:rgba(15,20,30,.84);backdrop-filter:blur(4px);color:#f3f5fa}
+.img-lightbox[hidden],.img-lightbox [hidden]{display:none!important}
+.img-lightbox-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;background:linear-gradient(180deg,rgba(10,14,22,.72),rgba(10,14,22,0))}
+.img-lightbox-meta{display:flex;align-items:center;gap:10px;min-width:0;font-size:13px;color:#d8deec}
+.img-lightbox-count{flex:none;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.14);font-size:12px;font-variant-numeric:tabular-nums}
+.img-lightbox-caption{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.img-lightbox-actions{display:flex;align-items:center;gap:8px;flex:none}
+.img-lightbox-btn{min-height:30px;padding:0 11px;border:1px solid rgba(255,255,255,.22);border-radius:8px;background:rgba(255,255,255,.1);color:#fff;font:500 12px/1 inherit;cursor:pointer}
+.img-lightbox-btn:hover{border-color:rgba(255,255,255,.45);background:rgba(255,255,255,.2)}
+.img-lightbox-close{width:32px;padding:0;font-size:20px;line-height:1}
+.img-lightbox-stage{display:flex;align-items:center;justify-content:center;overflow:auto;padding:12px 56px 24px}
+.img-lightbox-stage.zoomed{align-items:flex-start;justify-content:flex-start;padding:20px}
+.img-lightbox-img{display:block;max-width:min(94vw,1800px);max-height:calc(100vh - 96px);width:auto;height:auto;margin:auto;border-radius:8px;background:#fff;box-shadow:0 16px 48px rgba(0,0,0,.45);object-fit:contain;cursor:zoom-in}
+.img-lightbox-img.zoomed{max-width:none;max-height:none;cursor:zoom-out}
+.img-lightbox-nav{position:fixed;top:50%;transform:translateY(-50%);display:grid;place-items:center;width:40px;height:48px;padding:0;border:1px solid rgba(255,255,255,.2);border-radius:10px;background:rgba(15,20,30,.62);color:#fff;font-size:26px;line-height:1;cursor:pointer}
+.img-lightbox-nav:hover{border-color:rgba(255,255,255,.45);background:rgba(15,20,30,.85)}
+.img-lightbox-nav.prev{left:12px}
+.img-lightbox-nav.next{right:12px}
+@media print{body{margin:0;padding:0}.img-lightbox{display:none!important}}
 `;
+
+const LIGHTBOX_SCRIPT = `(function(){
+var root,countEl,captionEl,zoomBtn,openBtn,closeBtn,stage,imgEl,prevBtn,nextBtn;
+var items=[],current=0,zoomed=false,prevOverflow="",trigger=null,blobUrls=[];
+function dataToBlobUrl(src){
+  var m=/^data:([^;,]+);base64,([A-Za-z0-9+/=]+)$/i.exec(String(src||""));
+  if(!m)return "";
+  try{
+    var raw=atob(m[2]),bytes=new Uint8Array(raw.length);
+    for(var i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+    var u=URL.createObjectURL(new Blob([bytes],{type:m[1]}));
+    blobUrls.push(u);
+    if(blobUrls.length>16){try{URL.revokeObjectURL(blobUrls.shift());}catch(e){}}
+    return u;
+  }catch(e){return "";}
+}
+function ensure(){
+  if(root)return;
+  root=document.createElement("div");
+  root.className="img-lightbox";
+  root.setAttribute("role","dialog");
+  root.setAttribute("aria-modal","true");
+  root.setAttribute("aria-label","查看大图");
+  root.hidden=true;
+  var bar=document.createElement("div");bar.className="img-lightbox-bar";
+  var meta=document.createElement("div");meta.className="img-lightbox-meta";
+  countEl=document.createElement("span");countEl.className="img-lightbox-count";
+  captionEl=document.createElement("span");captionEl.className="img-lightbox-caption";
+  meta.appendChild(countEl);meta.appendChild(captionEl);
+  var actions=document.createElement("div");actions.className="img-lightbox-actions";
+  zoomBtn=document.createElement("button");zoomBtn.type="button";zoomBtn.className="img-lightbox-btn";zoomBtn.textContent="原始尺寸";
+  openBtn=document.createElement("button");openBtn.type="button";openBtn.className="img-lightbox-btn";openBtn.textContent="新窗口打开";
+  closeBtn=document.createElement("button");closeBtn.type="button";closeBtn.className="img-lightbox-btn img-lightbox-close";closeBtn.setAttribute("aria-label","关闭大图预览");closeBtn.title="关闭 (Esc)";closeBtn.textContent="×";
+  actions.appendChild(zoomBtn);actions.appendChild(openBtn);actions.appendChild(closeBtn);
+  bar.appendChild(meta);bar.appendChild(actions);
+  stage=document.createElement("div");stage.className="img-lightbox-stage";
+  imgEl=document.createElement("img");imgEl.className="img-lightbox-img";imgEl.alt="";
+  stage.appendChild(imgEl);
+  prevBtn=document.createElement("button");prevBtn.type="button";prevBtn.className="img-lightbox-nav prev";prevBtn.setAttribute("aria-label","上一张图片");prevBtn.textContent="‹";
+  nextBtn=document.createElement("button");nextBtn.type="button";nextBtn.className="img-lightbox-nav next";nextBtn.setAttribute("aria-label","下一张图片");nextBtn.textContent="›";
+  root.appendChild(bar);root.appendChild(stage);root.appendChild(prevBtn);root.appendChild(nextBtn);
+  closeBtn.addEventListener("click",close);
+  zoomBtn.addEventListener("click",function(){setZoom(!zoomed);});
+  openBtn.addEventListener("click",function(){
+    var item=items[current];if(!item||!item.src)return;
+    var target=/^data:/i.test(item.src)?(dataToBlobUrl(item.src)||item.src):item.src;
+    var w=window.open(target,"_blank","noopener,noreferrer");
+    if(w){try{w.opener=null;}catch(e){}}
+  });
+  prevBtn.addEventListener("click",function(){step(-1);});
+  nextBtn.addEventListener("click",function(){step(1);});
+  imgEl.addEventListener("click",function(){setZoom(!zoomed);});
+  stage.addEventListener("click",function(e){if(e.target===stage)close();});
+  root.addEventListener("click",function(e){if(e.target===root)close();});
+  document.body.appendChild(root);
+}
+function setZoom(next){
+  zoomed=Boolean(next);
+  stage.classList.toggle("zoomed",zoomed);
+  imgEl.classList.toggle("zoomed",zoomed);
+  zoomBtn.textContent=zoomed?"适应屏幕":"原始尺寸";
+  zoomBtn.setAttribute("aria-pressed",String(zoomed));
+}
+function render(){
+  var item=items[current];if(!item)return;
+  imgEl.src=item.src;
+  imgEl.alt=item.alt||"查看大图";
+  captionEl.textContent=item.alt||"";
+  captionEl.hidden=!item.alt;
+  var multi=items.length>1;
+  countEl.textContent=multi?(current+1)+" / "+items.length:"";
+  countEl.hidden=!multi;
+  prevBtn.hidden=!multi;
+  nextBtn.hidden=!multi;
+  setZoom(false);
+  stage.scrollTop=0;stage.scrollLeft=0;
+}
+function step(delta){
+  if(items.length<=1)return;
+  current=(current+delta+items.length)%items.length;
+  render();
+}
+function close(){
+  if(!root||root.hidden)return;
+  root.hidden=true;
+  document.body.style.overflow=prevOverflow;
+  if(trigger&&typeof trigger.focus==="function"&&trigger.isConnected){try{trigger.focus();}catch(e){}}
+  trigger=null;
+}
+document.addEventListener("click",function(e){
+  if(e.ctrlKey||e.metaKey||e.shiftKey)return;
+  var img=e.target&&e.target.closest?e.target.closest(".markdown-body img"):null;
+  if(!img||img.closest("a")||img.closest(".img-lightbox"))return;
+  var src=img.currentSrc||img.getAttribute("src");
+  if(!src)return;
+  var nodes=Array.prototype.slice.call(document.querySelectorAll(".markdown-body img")).filter(function(n){return !n.closest("a")&&(n.currentSrc||n.getAttribute("src"));});
+  items=nodes.map(function(n){return {src:n.currentSrc||n.getAttribute("src"),alt:n.getAttribute("alt")||""};});
+  current=Math.max(0,nodes.indexOf(img));
+  trigger=img;
+  ensure();
+  prevOverflow=document.body.style.overflow;
+  document.body.style.overflow="hidden";
+  root.hidden=false;
+  render();
+  try{closeBtn.focus();}catch(err){}
+});
+document.addEventListener("keydown",function(e){
+  if(!root||root.hidden)return;
+  if(e.key==="Escape"){e.preventDefault();close();}
+  else if(e.key==="ArrowLeft"&&items.length>1){e.preventDefault();step(-1);}
+  else if(e.key==="ArrowRight"&&items.length>1){e.preventDefault();step(1);}
+});
+})();`;
 
 const ARCHIVED_IMG = /<img\b[^>]*\bsrc="(\/api\/(?:blobs|files)\/[^"]+)"[^>]*>/gi;
 
@@ -67,16 +201,36 @@ function base64(bytes) {
   return btoa(text);
 }
 
+const previewUrls = [];
+const MAX_PREVIEW_URLS = 20;
+
+export function canPreviewHtml(markdown) {
+  return Boolean(String(markdown || "").trim());
+}
+
+function createPreviewUrl(doc) {
+  const url = URL.createObjectURL(new Blob([doc], { type: "text/html;charset=utf-8" }));
+  previewUrls.push(url);
+  if (previewUrls.length > MAX_PREVIEW_URLS) {
+    try { URL.revokeObjectURL(previewUrls.shift()); } catch {}
+  }
+  return url;
+}
+
+export function archivedImagePaths(markdown, archiveBase) {
+  const { html } = renderMarkdown(markdown || "", { archiveBase });
+  return [...new Set([...html.matchAll(ARCHIVED_IMG)].map((m) => m[1].replace(/&amp;/g, "&")))];
+}
+
 /**
  * Fetch every archived image (/api/blobs/…, /api/files/…) the result shows, while the signed-in page can still read it.
  * The exported file is opened elsewhere (file://, mail, another browser) where the strict session cookie is not
  * sent, so linked archive images would break; the map holds a data: URI, or null when the image is unavailable.
  */
 export async function fetchArchivedImages(markdown, fetcher = fetch, archiveBase) {
-  const { html } = renderMarkdown(markdown || "", { archiveBase });
-  const paths = new Set([...html.matchAll(ARCHIVED_IMG)].map((m) => m[1].replace(/&amp;/g, "&")));
+  const paths = archivedImagePaths(markdown, archiveBase);
   const images = new Map();
-  await Promise.all([...paths].map(async (path) => {
+  await Promise.all(paths.map(async (path) => {
     try {
       const response = await fetcher(path, { credentials: "same-origin" });
       const mime = (response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
@@ -120,7 +274,7 @@ export function buildResultHtmlDocument({ title, request, markdown, origin, imag
     ? `<section class="request markdown-body"><div class="request-label">原始要求</div>${exportBody(request, images, base, archiveBase)}</section>`
     : "";
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>${heading}</title><style>${PRINT_CSS}</style></head>` +
-    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase)}</main></body></html>`;
+    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase)}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
 }
 
 function downloadBlob(blob, filename) {
@@ -138,6 +292,64 @@ function downloadBlob(blob, filename) {
 export async function downloadHtml({ title, request, markdown, filename, archiveBase } = {}) {
   const doc = buildResultHtmlDocument({ title, request, markdown, archiveBase, images: await fetchArchivedImages(`${request || ""}\n\n${markdown || ""}`, fetch, archiveBase) });
   downloadBlob(new Blob([doc], { type: "text/html;charset=utf-8" }), (filename || exportBasename(title)) + ".html");
+}
+
+/**
+ * Open the rendered HTML export in a new browser window/tab.
+ * When archived images need to be fetched, opens the tab synchronously within the user gesture first so popup
+ * blockers allow it, then navigates it to the rendered Blob document with embedded images.
+ */
+export async function previewHtml(
+  { title, request, markdown, archiveBase, origin } = {},
+  { open = (...args) => window.open(...args), fetcher = fetch } = {},
+) {
+  if (!canPreviewHtml(markdown)) throw Error("当前产物不支持 HTML 预览");
+  const combined = `${request || ""}\n\n${markdown || ""}`;
+  const hasImages = archivedImagePaths(combined, archiveBase).length > 0;
+  if (!hasImages) {
+    const doc = buildResultHtmlDocument({ title, request, markdown, origin, archiveBase });
+    const url = createPreviewUrl(doc);
+    const win = open(url, "_blank");
+    if (!win) {
+      const index = previewUrls.lastIndexOf(url);
+      if (index >= 0) previewUrls.splice(index, 1);
+      try { URL.revokeObjectURL(url); } catch {}
+      throw Error("浏览器拦截了预览窗口，请允许弹出窗口后重试");
+    }
+    try { win.opener = null; } catch {}
+    try { win.focus(); } catch {}
+    return url;
+  }
+  const win = open("", "_blank");
+  if (!win) throw Error("浏览器拦截了预览窗口，请允许弹出窗口后重试");
+  try {
+    const heading = escapeXml(title || "任务结果");
+    win.document.open();
+    win.document.write(
+      `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>${heading}</title>` +
+      `<style>body{font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#5a6275;margin:48px auto;text-align:center}</style>` +
+      `</head><body>正在加载 HTML 预览…</body></html>`,
+    );
+    win.document.close();
+  } catch {}
+  try {
+    const images = await fetchArchivedImages(combined, fetcher, archiveBase);
+    if (win.closed) return "";
+    const doc = buildResultHtmlDocument({ title, request, markdown, origin, archiveBase, images });
+    const url = createPreviewUrl(doc);
+    try { win.opener = null; } catch {}
+    if (win.location?.replace) win.location.replace(url);
+    else {
+      win.document.open();
+      win.document.write(doc);
+      win.document.close();
+    }
+    try { win.focus(); } catch {}
+    return url;
+  } catch (error) {
+    try { if (!win.closed) win.close(); } catch {}
+    throw error;
+  }
 }
 
 export async function printPdf({ title, request, markdown, archiveBase } = {}) {

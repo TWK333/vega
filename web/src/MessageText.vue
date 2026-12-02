@@ -2,6 +2,7 @@
 import { computed, inject, onBeforeUnmount } from "vue";
 import { renderMarkdown } from "./markdown";
 import { useStreamingText } from "./streaming-text.js";
+import { openImageFromEvent } from "./image-lightbox.js";
 const props = defineProps({ text: String, streaming: Boolean, archiveBase: String });
 const text = useStreamingText(() => props.text || "", () => props.streaming, 120, onBeforeUnmount);
 // @名称 of people the reader knows are highlighted; employees the reader can open become links.
@@ -15,18 +16,23 @@ async function copy(event) {
     return;
   }
   const button = event.target.closest?.(".code-copy");
-  if (!button) return;
-  try {
-    await navigator.clipboard.writeText(
-      rendered.value.codes[Number(button.dataset.code)],
-    );
-    button.textContent = "已复制";
-  } catch {
-    button.textContent = "复制失败";
+  if (button) {
+    try {
+      await navigator.clipboard.writeText(
+        rendered.value.codes[Number(button.dataset.code)],
+      );
+      button.textContent = "已复制";
+    } catch {
+      button.textContent = "复制失败";
+    }
+    setTimeout(() => {
+      button.textContent = "复制";
+    }, 1500);
+    return;
   }
-  setTimeout(() => {
-    button.textContent = "复制";
-  }, 1500);
+  if (!event.ctrlKey && !event.metaKey && !event.shiftKey && openImageFromEvent(event, event.currentTarget)) {
+    event.preventDefault();
+  }
 }
 </script>
 <template>
@@ -47,5 +53,9 @@ async function copy(event) {
 .markdown-body :deep(img) {
   max-width: 100%;
   height: auto;
+  cursor: zoom-in;
+}
+.markdown-body :deep(a img) {
+  cursor: pointer;
 }
 </style>

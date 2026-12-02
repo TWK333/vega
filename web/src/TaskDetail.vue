@@ -9,11 +9,11 @@ import TaskAssistCard from "./TaskAssistCard.vue";
 import TaskChainTree from "./TaskChainTree.vue";
 import { formatBeijing } from "../../shared/time";
 import { taskLabel, taskTone, isEnded, planProgress } from "./task-status";
-import { exportResult, exportTitleOf } from "./export-result.js";
+import { canPreviewHtml, exportResult, exportTitleOf, previewHtml } from "./export-result.js";
 import { filesArchiveBase } from "./markdown.js";
 const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, clients: Array, handoff: Function, canOpenBrowser: Boolean });
 const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings"]);
-const busy = ref(false), exportOpen = ref(false), exportError = ref(""), settleSelected = ref([]), settling = ref(false), clientId = ref("");
+const busy = ref(false), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), settleSelected = ref([]), settling = ref(false), clientId = ref("");
 const suggestions = computed(() => props.task.memorySuggestions || []);
 watch(() => props.task.id, () => { exportOpen.value = false; exportError.value = ""; clientId.value = ""; });
 watch(suggestions, (rows) => { settleSelected.value = rows.map((item) => item.id); }, { immediate: true });
@@ -62,13 +62,31 @@ const stepIcon = { completed: "check", in_progress: "play", blocked: "alert" };
 const exportMarkdown = computed(() => String(props.task.result || props.task.completion || props.task.summary || "").trim());
 const archiveBase = computed(() => filesArchiveBase(props.employeeId, props.task?.id));
 const canExport = computed(() => !!exportMarkdown.value);
+const canPreview = computed(() => canPreviewHtml(exportMarkdown.value));
 async function runExport(format) {
+  if (exporting.value) return;
+  exporting.value = true;
   exportError.value = "";
   try {
     await exportResult(format, { title: exportTitleOf(props.task.title || props.task.text), request: props.task.text, markdown: exportMarkdown.value, archiveBase: archiveBase.value });
     exportOpen.value = false;
   } catch (error) {
     exportError.value = error?.message || String(error);
+  } finally {
+    exporting.value = false;
+  }
+}
+async function runPreview() {
+  if (exporting.value || !canPreview.value) return;
+  exporting.value = true;
+  exportError.value = "";
+  try {
+    await previewHtml({ title: exportTitleOf(props.task.title || props.task.text), request: props.task.text, markdown: exportMarkdown.value, archiveBase: archiveBase.value });
+    exportOpen.value = false;
+  } catch (error) {
+    exportError.value = error?.message || String(error);
+  } finally {
+    exporting.value = false;
   }
 }
 async function moveToClient() {
@@ -160,12 +178,13 @@ async function run(action) {
       <div class="result-head">
         <h3>{{ task.status === 'failed' ? '失败原因' : '结果' }}</h3>
         <div v-if="canExport" class="result-export">
-          <button type="button" class="ghost sm" :aria-expanded="exportOpen" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出</button>
+          <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出</button>
+          <button v-if="canPreview" type="button" class="ghost sm result-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>
           <div v-if="exportOpen" class="result-export-menu" role="menu">
-            <button type="button" role="menuitem" @click="runExport('html')">HTML</button>
-            <button type="button" role="menuitem" @click="runExport('pdf')">PDF</button>
-            <button type="button" role="menuitem" @click="runExport('docx')">DOCX</button>
-            <button type="button" role="menuitem" @click="runExport('xlsx')">XLSX</button>
+            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('html')">HTML</button>
+            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('pdf')">PDF</button>
+            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('docx')">DOCX</button>
+            <button type="button" role="menuitem" :disabled="exporting" @click="runExport('xlsx')">XLSX</button>
           </div>
         </div>
       </div>

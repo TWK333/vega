@@ -13,14 +13,15 @@ import { taskLabel, taskTone, shortTime } from "./task-status";
 import { cleanTaskTitle, taskDisplayTitle } from "./conversation";
 import { chainEdgeLabel } from "../../shared/task-chain";
 import PressMention from "./PressMention.vue";
-import { exportResult, exportTitleOf } from "./export-result.js";
+import { canPreviewHtml, exportResult, exportTitleOf, previewHtml } from "./export-result.js";
+import { openImageFromEvent } from "./image-lightbox.js";
 import { filesArchiveBase } from "./markdown.js";
 import { quoteOf } from "../../shared/chat-quote";
 const props = defineProps({ message: Object, name: String, avatar: String, employeeId: String, taskStatus: Object, tasks: Array, hiddenTaskIds: Set, hideStepOutput: Boolean, topicContext: Object, loadStepOutput: Function, quotable: Boolean, rememberable: Boolean, continued: Boolean, viewerId: String, openAuthor: Boolean, mentionAuthor: Boolean, selfTint: Object, moodWeather: String });
 const emit = defineEmits(["quote", "jump", "task", "retry", "remember", "author", "mention"]);
 // In a group, long-pressing an employee's avatar @mentions it in the composer (mentionAuthor); a tap still opens it.
 const pressable = computed(() => props.mentionAuthor && sender.value.kind === "employee");
-const exportOpen = ref(false), exportError = ref("");
+const exportOpen = ref(false), exporting = ref(false), exportError = ref("");
 // Task links show the employee's live task status (the copy stored in the message is a snapshot from when it was written).
 // In a group every message carries its author (a user or an employee, avatar filled in by the group view); only the
 // viewer's own messages sit on the right. A private chat has no authors: user messages are mine, the rest the employee's.
@@ -83,14 +84,32 @@ const exportMarkdown = computed(() => {
 });
 const archiveBase = computed(() => filesArchiveBase(props.employeeId, linkedTask.value?.id || props.message.tasks?.[0]?.id));
 const canExport = computed(() => props.message.delivery && !!exportMarkdown.value);
+const canPreview = computed(() => canExport.value && canPreviewHtml(exportMarkdown.value));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
 async function runExport(format) {
+  if (exporting.value) return;
+  exporting.value = true;
   exportError.value = "";
   try {
     await exportResult(format, { title: exportTitle.value, request: linkedTask.value?.text, markdown: exportMarkdown.value, archiveBase: archiveBase.value });
     exportOpen.value = false;
   } catch (error) {
     exportError.value = error?.message || String(error);
+  } finally {
+    exporting.value = false;
+  }
+}
+async function runPreview() {
+  if (exporting.value || !canPreview.value) return;
+  exporting.value = true;
+  exportError.value = "";
+  try {
+    await previewHtml({ title: exportTitle.value, request: linkedTask.value?.text, markdown: exportMarkdown.value, archiveBase: archiveBase.value });
+    exportOpen.value = false;
+  } catch (error) {
+    exportError.value = error?.message || String(error);
+  } finally {
+    exporting.value = false;
   }
 }
 </script>
@@ -128,7 +147,7 @@ async function runExport(format) {
         </button>
         <UserMessage v-if="message.role === 'user' && message.text" :text="message.displayText || message.text" />
         <MessageText v-else-if="message.text" :text="bodyText" :streaming="message.streaming" :archive-base="archiveBase" />
-        <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" />
+        <img v-for="(image, index) in message.images || []" :key="index" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="消息附图" title="点击查看大图" @click="openImageFromEvent($event, $event.currentTarget.closest('.chat-bubble'))" />
         <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" />
         <PreviewCard v-if="message.preview" :preview="message.preview" />
         <template v-if="showStepLink && stepOutput">
@@ -158,12 +177,15 @@ async function runExport(format) {
         <span v-else>已送达</span>
       </div>
       <div v-if="canExport" class="chat-export">
-        <button type="button" class="chat-export-toggle" :aria-expanded="exportOpen" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出完整结果</button>
+        <div class="chat-export-actions">
+          <button type="button" class="chat-export-toggle" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出完整结果</button>
+          <button v-if="canPreview" type="button" class="chat-export-toggle chat-export-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>
+        </div>
         <div v-if="exportOpen" class="chat-export-menu" role="menu">
-          <button type="button" role="menuitem" @click="runExport('html')">HTML</button>
-          <button type="button" role="menuitem" @click="runExport('pdf')">PDF</button>
-          <button type="button" role="menuitem" @click="runExport('docx')">DOCX</button>
-          <button type="button" role="menuitem" @click="runExport('xlsx')">XLSX</button>
+          <button type="button" role="menuitem" :disabled="exporting" @click="runExport('html')">HTML</button>
+          <button type="button" role="menuitem" :disabled="exporting" @click="runExport('pdf')">PDF</button>
+          <button type="button" role="menuitem" :disabled="exporting" @click="runExport('docx')">DOCX</button>
+          <button type="button" role="menuitem" :disabled="exporting" @click="runExport('xlsx')">XLSX</button>
         </div>
         <p v-if="exportError" class="chat-export-error" role="alert">{{ exportError }}</p>
       </div>
@@ -239,7 +261,7 @@ async function runExport(format) {
 .author-link:hover:not(:disabled) { background: var(--accent-soft); filter: brightness(1.05); }
 .author-name { height: auto; min-height: 0; padding: 0; border: 0; background: transparent; color: var(--text-2); font-size: 12px; font-weight: 600; }
 .author-name:hover:not(:disabled) { background: transparent; color: var(--accent-text); text-decoration: underline; }
-.chat-bubble img { display: block; max-width: 100%; max-height: 360px; margin-top: 6px; border-radius: var(--r-md); }
+.chat-bubble img { display: block; max-width: 100%; max-height: 360px; margin-top: 6px; border-radius: var(--r-md); cursor: zoom-in; }
 .chat-quote { display: flex; justify-content: start; justify-self: start; gap: 5px; max-width: min(100%, 28rem); height: auto; min-height: 24px; padding: 2px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--text-2); font-size: 12px; font-weight: 400; line-height: 18px; text-align: left; white-space: nowrap; }
 .user .chat-quote { justify-self: end; }
 .chat-quote:hover:not(:disabled) { background: var(--surface-2); color: var(--text-2); }
@@ -264,6 +286,7 @@ async function runExport(format) {
 .chat-link-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-step-error { margin: 0; color: var(--danger); font-size: 12px; }
 .chat-export { display: grid; justify-items: start; gap: 4px; width: 100%; }
+.chat-export-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .chat-export-toggle { gap: 6px; min-height: 30px; padding: 0 8px; border-color: var(--border); background: var(--surface); color: var(--text-2); font-size: 12px; font-weight: 500; }
 .chat-export-toggle:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-softer); color: var(--accent); }
 .chat-export-menu { display: flex; flex-wrap: wrap; gap: 4px; }

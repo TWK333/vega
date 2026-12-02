@@ -1,13 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import { unzipSync, strFromU8 } from "fflate";
 import {
   buildDocxBytes,
   buildResultHtmlDocument,
   buildXlsxBytes,
+  canPreviewHtml,
   exportBasename,
   exportTitleOf,
   fetchArchivedImages,
+  previewHtml,
 } from "../web/src/export-result.js";
 
 test("export basename keeps a readable title fragment and timestamp", () => {
@@ -110,4 +117,308 @@ test("HTML export shows the request as a structured quoted block under a short t
   assert.match(html, /\.code-copy\{display:none\}/);
   const doc = strFromU8(unzipSync(buildDocxBytes({ title, request, markdown: "结论" }))["word/document.xml"]);
   assert.match(doc, /原始要求：.*1\. 打开并完整阅读需求单。.*结论/);
+});
+
+test("HTML preview opens a new window directly for plain Markdown and handles popup blocking", async () => {
+  assert.equal(canPreviewHtml(""), false);
+  assert.equal(canPreviewHtml("   \n\t "), false);
+  assert.equal(canPreviewHtml("## 结论"), true);
+
+  const created = new Map<string, Blob>();
+  const revoked: string[] = [];
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  let seq = 0;
+  URL.createObjectURL = (blob: Blob | MediaSource) => {
+    const id = `blob:test-preview-${++seq}`;
+    created.set(id, blob as Blob);
+    return id;
+  };
+  URL.revokeObjectURL = (url: string) => {
+    revoked.push(url);
+  };
+  try {
+    const opened: Array<{ url: string; target: string }> = [];
+    let focused = false;
+    const fakeWin = {
+      opener: {} as unknown,
+      focus() { focused = true; },
+    };
+    const url = await previewHtml(
+      { title: "阶段产物", markdown: "## 总结\n\n- 完成", origin: "https://vega.test" },
+      {
+        open: ((u: string, target: string) => {
+          opened.push({ url: u, target });
+          return fakeWin;
+        }) as any,
+      },
+    );
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].target, "_blank");
+    assert.equal(opened[0].url, url);
+    assert.equal(fakeWin.opener, null);
+    assert.equal(focused, true);
+    const blob = created.get(url);
+    assert(blob);
+    assert(blob.type.startsWith("text/html"));
+    const html = await blob.text();
+    assert.match(html, /<h1 class="doc-title">阶段产物<\/h1>/);
+    assert.match(html, /<h2>总结<\/h2><ul><li>完成<\/li><\/ul>/);
+
+    await assert.rejects(
+      () => previewHtml({ title: "被拦截", markdown: "内容" }, { open: () => null }),
+      /拦截了预览窗口/,
+    );
+    assert.equal(revoked.length, 1, "revokes unused blob URL when popup is blocked");
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
+});
+
+test("HTML preview with archived images opens the window synchronously before fetching images", async () => {
+  const ok = "blob-" + "f".repeat(32);
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVKkAAAAASUVORK5CYII=", "base64");
+  const events: string[] = [];
+  const created = new Map<string, Blob>();
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  let seq = 0;
+  URL.createObjectURL = (blob: Blob | MediaSource) => {
+    const id = `blob:test-img-preview-${++seq}`;
+    created.set(id, blob as Blob);
+    return id;
+  };
+  URL.revokeObjectURL = () => {};
+  try {
+    let written = "";
+    let replacedUrl = "";
+    const fakeWin = {
+      closed: false,
+      opener: {} as unknown,
+      document: {
+        open() { events.push("doc.open"); },
+        write(html: string) { written = html; events.push("doc.write"); },
+        close() { events.push("doc.close"); },
+      },
+      location: {
+        replace(url: string) { replacedUrl = url; events.push("location.replace"); },
+      },
+      focus() { events.push("focus"); },
+      close() { events.push("close"); },
+    };
+    const fetcher = async () => {
+      events.push("fetch");
+      return new Response(png, { headers: { "Content-Type": "image/png" } });
+    };
+    const url = await previewHtml(
+      { title: "带图产物", markdown: `![截图](/api/blobs/${ok})`, origin: "https://vega.test" },
+      {
+        open: ((u: string, target: string) => {
+          events.push(`open:${u}:${target}`);
+          return fakeWin;
+        }) as any,
+        fetcher: fetcher as any,
+      },
+    );
+    assert.equal(events[0], "open::_blank", "must open popup synchronously before awaiting fetch");
+    assert(events.indexOf("open::_blank") < events.indexOf("fetch"));
+    assert.match(written, /正在加载 HTML 预览/);
+    assert.equal(replacedUrl, url);
+    assert.equal(fakeWin.opener, null);
+    const html = await created.get(url)!.text();
+    assert.match(html, /src="data:image\/png;base64,/);
+  } finally {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  }
+});
+
+test("artifact export components expose HTML preview button wired to previewHtml", async () => {
+  for (const file of ["web/src/StepOutput.vue", "web/src/TaskDetail.vue", "web/src/ChatMessage.vue"]) {
+    const source = await readFile(file, "utf8");
+    assert.match(source, /previewHtml/, `${file} should import and call previewHtml`);
+    assert.match(source, /canPreviewHtml/, `${file} should guard preview button with canPreviewHtml`);
+    assert.match(source, /@click="runPreview"[^>]*>.*HTML 预览/, `${file} should render an HTML preview button`);
+  }
+  const msgSource = await readFile("web/src/MessageText.vue", "utf8");
+  assert.match(msgSource, /openImageFromEvent/, "MessageText should open lightbox on image click");
+  const chatSource = await readFile("web/src/ChatMessage.vue", "utf8");
+  assert.match(chatSource, /openImageFromEvent/, "ChatMessage should open lightbox on attached image click");
+});
+
+test("exported and previewed HTML embed click-to-zoom image lightbox hidden on print", () => {
+  const html = buildResultHtmlDocument({
+    title: "带图报告",
+    markdown: "![首屏](https://example.com/1.png)\n\n![次屏](https://example.com/2.png)",
+    origin: "https://vega.test",
+  });
+  assert.match(html, /\.markdown-body img\{cursor:zoom-in/);
+  assert.match(html, /@media print\{[^\n]*\.img-lightbox\{display:none!important\}/);
+  assert.match(html, /<script>\(function\(\)\{[\s\S]*img-lightbox[\s\S]*<\/script><\/body><\/html>$/);
+});
+
+test("in-page artifact images and exported/previewed HTML images open lightbox on click in Chrome", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 60000 }, async () => {
+  const [{ createServer }, { default: vue }, image] = await Promise.all([
+    import("vite"),
+    import("@vitejs/plugin-vue"),
+    readFile("web/public/avatars/zodiac/leo.webp"),
+  ]);
+  const dir = await mkdtemp(join(tmpdir(), "vega-lightbox-"));
+  const url1 = "/api/blobs/blob-" + "1".repeat(32);
+  const url2 = "/api/blobs/blob-" + "2".repeat(32);
+  const task = {
+    id: "lightbox-fixture",
+    status: "done",
+    createdAt: Date.now(),
+    text: "生成验收截图报告",
+    stepOutputs: [{ step: 1, label: "页面截图", text: `![步骤图A](${url1})\n\n![步骤图B](${url2})` }],
+    result: `## 交付结果\n\n![结果图1](${url1})\n\n![结果图2](${url2})`,
+  };
+  let done = false, release: (() => void) | undefined;
+  const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <div id="app"></div><iframe id="exported-frame" style="width:800px;height:600px"></iframe><pre id="result"></pre><img src="/__hold" hidden>
+    <script>
+      addEventListener('error', (e) => { document.querySelector('#result').textContent = JSON.stringify({ error: String(e.error?.stack || e.message || 'script error') }); void fetch('/__done'); }, true);
+      addEventListener('unhandledrejection', (e) => { document.querySelector('#result').textContent = JSON.stringify({ error: String(e.reason?.stack || e.reason) }); void fetch('/__done'); });
+    </script>
+    <script type="module">
+      import { createVaporApp, nextTick, reactive } from 'vue';
+      import TaskDetail from '/src/TaskDetail.vue';
+      import { buildResultHtmlDocument } from '/src/export-result.js';
+      import '/src/style.css';
+      const host = document.querySelector('#app');
+      const task = reactive(${JSON.stringify(task)});
+      createVaporApp(TaskDetail, { task, act: async () => true }).mount(host);
+      try {
+        await nextTick();
+        const resultImgs = [...host.querySelectorAll('.result-box img')];
+        await Promise.all(resultImgs.map((img) => { img.loading = 'eager'; return img.decode(); }));
+        const out = {};
+
+        // 1. Clicking an in-page rendered artifact image opens the lightbox
+        resultImgs[0].click();
+        const lb = document.querySelector('.vega-lightbox');
+        const lbImg = lb?.querySelector('.vega-lightbox-img');
+        out.inPageOpened = !!lb && !!lbImg && lbImg.getAttribute('src')?.endsWith(${JSON.stringify(url1)}) && lb.querySelector('.vega-lightbox-count')?.textContent === '1 / 2';
+        lbImg?.click();
+        out.inPageZoomed = !!lbImg?.classList.contains('zoomed');
+        lb?.querySelector('.vega-lightbox-nav.next')?.click();
+        out.inPageNext = lbImg?.getAttribute('src')?.endsWith(${JSON.stringify(url2)}) && lb?.querySelector('.vega-lightbox-count')?.textContent === '2 / 2';
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        out.inPageClosed = !document.querySelector('.vega-lightbox');
+
+        // 2. Clicking HTML preview button opens a popup and loads the rendered HTML
+        let previewTarget = '';
+        const origOpen = window.open;
+        let replacedUrl = '';
+        window.open = (u, target) => {
+          previewTarget = String(target || '');
+          return {
+            closed: false,
+            opener: window,
+            document: { open() {}, write() {}, close() {} },
+            location: { replace(nextUrl) { replacedUrl = String(nextUrl || ''); } },
+            focus() {},
+            close() {},
+          };
+        };
+        host.querySelector('.result-preview')?.click();
+        for (let i = 0; i < 60 && !replacedUrl; i++) await new Promise((r) => setTimeout(r, 50));
+        window.open = origOpen;
+        out.previewTriggered = previewTarget === '_blank' && replacedUrl.startsWith('blob:');
+
+        // 3. Exported / previewed HTML lightbox works inside the standalone HTML document
+        const dataUri = 'data:image/webp;base64,' + ${JSON.stringify(image.toString("base64"))};
+        const images = new Map([[${JSON.stringify(url1)}, dataUri], [${JSON.stringify(url2)}, dataUri]]);
+        const docHtml = buildResultHtmlDocument({ title: '交付报告', request: task.text, markdown: task.result, images });
+        const frame = document.querySelector('#exported-frame');
+        const loaded = new Promise((resolve) => frame.addEventListener('load', resolve, { once: true }));
+        frame.srcdoc = docHtml;
+        await loaded;
+        const fdoc = frame.contentDocument;
+        const fImgs = [...fdoc.querySelectorAll('.markdown-body img')];
+        fImgs[0].click();
+        const flb = fdoc.querySelector('.img-lightbox');
+        const flbImg = flb?.querySelector('.img-lightbox-img');
+        out.exportOpened = !!flb && !flb.hidden && flbImg?.src === dataUri && flb.querySelector('.img-lightbox-count')?.textContent === '1 / 2';
+        flbImg?.click();
+        out.exportZoomed = !!flbImg?.classList.contains('zoomed');
+        flb?.querySelector('.img-lightbox-nav.next')?.click();
+        out.exportNext = flb?.querySelector('.img-lightbox-count')?.textContent === '2 / 2' && flb?.querySelector('.img-lightbox-caption')?.textContent === '结果图2';
+        fdoc.dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        out.exportClosed = !!flb?.hidden;
+
+        document.querySelector('#result').textContent = JSON.stringify(out);
+      } catch (error) {
+        document.querySelector('#result').textContent = JSON.stringify({ error: String(error?.stack || error) });
+      } finally {
+        void fetch('/__done');
+      }
+    </script>`;
+  const server = await createServer({
+    configFile: false,
+    root: "web",
+    cacheDir: join(dir, "vite-cache"),
+    logLevel: "error",
+    plugins: [vue(), {
+      name: "lightbox-fixture",
+      configureServer(server) {
+        server.middlewares.use(async (req, res, next) => {
+          if (req.url === "/__hold") {
+            const finish = () => {
+              res.setHeader("Content-Type", "image/gif");
+              res.end(Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64"));
+            };
+            if (done) finish(); else release = finish;
+            return;
+          }
+          if (req.url === "/__done") {
+            done = true;
+            release?.();
+            res.end("ok");
+            return;
+          }
+          if (req.url === url1 || req.url === url2) {
+            res.setHeader("Content-Type", "image/webp");
+            res.end(image);
+            return;
+          }
+          if (req.url !== "/lightbox-fixture.html") { next(); return; }
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.end(await server.transformIndexHtml(req.url, html));
+        });
+      },
+    }],
+    server: { host: "127.0.0.1", port: 0 },
+  });
+  const profileDir = join(dir, "profile");
+  try {
+    await server.listen();
+    const address = server.httpServer!.address() as { port: number };
+    const { stdout } = await promisify(execFile)(process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe", [
+      "--headless=new", "--no-first-run", "--no-default-browser-check", "--no-sandbox", "--disable-gpu",
+      "--user-data-dir=" + profileDir, "--virtual-time-budget=12000", "--dump-dom", `http://127.0.0.1:${address.port}/lightbox-fixture.html`,
+    ], { encoding: "utf8", timeout: 40000, maxBuffer: 2 * 1024 * 1024, windowsHide: true });
+    const match = stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/);
+    assert(match?.[1], "fixture must render and report results");
+    const result = JSON.parse(match[1]);
+    assert(!result.error, result.error);
+    for (const key of [
+      "inPageOpened",
+      "inPageZoomed",
+      "inPageNext",
+      "inPageClosed",
+      "previewTriggered",
+      "exportOpened",
+      "exportZoomed",
+      "exportNext",
+      "exportClosed",
+    ]) {
+      assert.equal(result[key], true, `${key} failed: ${JSON.stringify(result)}`);
+    }
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });

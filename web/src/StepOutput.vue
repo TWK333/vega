@@ -1,19 +1,30 @@
 <script setup vapor>
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import Icon from "./Icon.vue";
 import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import MessageText from "./MessageText.vue";
-import { exportResult, exportTitleOf } from "./export-result.js";
+import { canPreviewHtml, exportResult, exportTitleOf, previewHtml } from "./export-result.js";
 
 const props = defineProps({ output: Object, archiveBase: String, initiallyOpen: Boolean });
 const exportOpen = ref(false), exporting = ref(false), contentOpen = ref(props.initiallyOpen), error = ref("");
+const canPreview = computed(() => canPreviewHtml(props.output?.text));
 async function runExport(format) {
   if (exporting.value) return;
   exporting.value = true;
   error.value = "";
   try {
     await exportResult(format, { title: exportTitleOf(props.output.label, "步骤产物"), markdown: props.output.text, archiveBase: props.archiveBase });
+    exportOpen.value = false;
+  } catch (e) { error.value = e.message || String(e); }
+  finally { exporting.value = false; }
+}
+async function runPreview() {
+  if (exporting.value || !canPreview.value) return;
+  exporting.value = true;
+  error.value = "";
+  try {
+    await previewHtml({ title: exportTitleOf(props.output.label, "步骤产物"), markdown: props.output.text, archiveBase: props.archiveBase });
     exportOpen.value = false;
   } catch (e) { error.value = e.message || String(e); }
   finally { exporting.value = false; }
@@ -31,6 +42,7 @@ async function runExport(format) {
     <div v-if="output.files?.length" class="step-output-files"><FileCard v-for="file in output.files" :key="file.blobId" :file="file" /></div>
     <div v-if="output.text" class="step-output-export">
       <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />单独导出</button>
+      <button v-if="canPreview" type="button" class="ghost sm step-output-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>
       <div v-if="exportOpen" class="step-output-menu" role="menu">
         <button type="button" role="menuitem" :disabled="exporting" @click="runExport('html')">HTML</button>
         <button type="button" role="menuitem" :disabled="exporting" @click="runExport('pdf')">PDF</button>
@@ -55,5 +67,5 @@ async function runExport(format) {
 .step-output-export, .step-output-menu { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .step-output-menu button { min-height: 28px; padding: 0 10px; font-size: 12px; }
 .step-output-note { flex-basis: 100%; margin: 2px 0 0; color: var(--muted); font-size: 11px; }
-.step-output-error { margin: 0; color: var(--danger); font-size: 12px; }
+.step-output-error { flex-basis: 100%; margin: 0; color: var(--danger); font-size: 12px; }
 </style>
