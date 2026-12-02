@@ -38,7 +38,8 @@ import {
   resumeSessionAgents,
   takeReadyAgents,
 } from "../server/core/spawn-agent";
-import { buildCodeCheckpointLedger, extractPhaseEvidence } from "../server/core/agent-phase";
+import { buildCodeCheckpointLedger, extractPhaseEvidence, specialistSystemPrompt } from "../server/core/agent-phase";
+import { CODING_RULES, EMPLOYEE_MEMORY_RULES } from "../server/core/prompt";
 import { timelineOf, processLiveLines, toolKind, toolCaption, groupToolSteps } from "../web/src/conversation.js";
 
 test("edit preserves BOM and CRLF, supports fuzzy matching without altering untouched lines, and returns unified context diff", async () => {
@@ -811,4 +812,53 @@ test("RepetitionGuard, EffortGovernor, ACP emergency LLM summary, distinct conte
   assert.deepEqual(compacted.images, hugeBrowser.images);
   assert.equal(compacted.pages[0].tables[0].totalRows, 100);
   assert.equal(compacted.pages[0].tables[0].returnedRows, compacted.pages[0].tables[0].rows.length);
+});
+
+test("Polaris workspace rules forbid unverified /root or cross-user paths and pre-validate root with workspace hints", async () => {
+  // 1. Prompts & schema guide verifying per-user isolated workspace before calling polaris
+  assert.match(CODING_RULES, /独立隔离的工作区/);
+  assert.match(CODING_RULES, /严禁凭猜测或直接照搬 \/root\/\.\.\./);
+  assert.match(EMPLOYEE_MEMORY_RULES, /旧记忆中记录的仓库或目录路径/);
+  const codePrompt = specialistSystemPrompt("code_agent");
+  assert.match(codePrompt, /不同用户\/任务链拥有各自隔离的工作区/);
+  assert.match(codePrompt, /严禁猜测或照搬 \/root\/\.\.\./);
+
+  const dir = await mkdtemp(join(tmpdir(), "vega-polaris-root-check-"));
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  try {
+    const file = join(dir, "only-file.ts");
+    await writeFile(file, "export const x = 1;\n", "utf8");
+    const cfg: any = { scenes: { lightweight: [], coding: [] }, provider: {} };
+    const session = await store.newSession({ cwd: dir, scene: "coding" });
+    const tools = await Tools.create(engine, session, cfg, new AbortController().signal, () => {});
+    const polarisDef = (await tools.definitions()).find((d) => d.name === "polaris");
+    assert(polarisDef);
+    assert.match(polarisDef.description, /isolated workspace/i);
+    assert.match(polarisDef.description, /never guess `\/root\/\.\.\.`/i);
+    assert.match(await tools.rules(), /严禁猜测或照搬 \/root\/\.\.\./);
+
+    // 2. Non-existent root fails fast with ENOENT + current workspace hint
+    const missing = join(dir, "missing-repo");
+    await assert.rejects(
+      () => tools.execute({ id: "p-miss", name: "polaris", arguments: { root: missing, task: "locate code" } }, {} as any),
+      (err: any) => {
+        assert.equal(err.code, "ENOENT");
+        assert.match(err.message, /目标目录不存在/);
+        assert(err.message.includes(dir), `expected current workspace hint ${dir}, got: ${err.message}`);
+        return true;
+      },
+    );
+
+    // 3. File path passed as root fails fast with guidance to pass a directory or use read
+    await assert.rejects(
+      () => tools.execute({ id: "p-file", name: "polaris", arguments: { root: file, task: "locate code" } }, {} as any),
+      /必须是目录绝对路径.*read/,
+    );
+  } finally {
+    await engine.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

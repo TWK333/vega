@@ -104,6 +104,17 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
   const probe = await tools.execute({ id: "probe", name: "workspace_probe", arguments: { paths: [ids.alice.cwd, join(ids.alice.cwd, "unknown")] } }, {} as any);
   assert.deepEqual(probe.value.directories.map((entry: any) => entry.isDir), [true, false]);
   await assert.rejects(tools.execute({ id: "outside-probe", name: "workspace_probe", arguments: { paths: [ids.bob.cwd] } }, {} as any), { code: "EACCES" });
+  const beforePolarisExecs = calls.filter((request) => request.kind === "exec").length;
+  await assert.rejects(
+    tools.execute({ id: "outside-polaris", name: "polaris", arguments: { root: ids.bob.cwd, task: "locate `foo` across repo" } }, {} as any),
+    (err: any) => {
+      assert.equal(err.code, "EACCES");
+      assert.match(err.message, /独立隔离的工作区/);
+      assert(err.message.includes(ids.alice.cwd), `expected alice workspace hint in error: ${err.message}`);
+      return true;
+    },
+  );
+  assert.equal(calls.filter((request) => request.kind === "exec").length, beforePolarisExecs, "blocked polaris root must fail fast before spawning cloud exec probes");
   await store.saveSession({ ...session, id: "bob-archive", ownerId: "bob", cwd: ids.bob.cwd });
   const foreignBlob = await store.blob("image/png", Buffer.from("private-bob-image"));
   await store.grantBlob(foreignBlob, "bob-archive");

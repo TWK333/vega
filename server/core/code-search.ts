@@ -6,7 +6,7 @@
  */
 import { spawn } from "node:child_process";
 import { open, readdir, readFile, stat } from "node:fs/promises";
-import { extname, isAbsolute, join, relative, resolve, posix, win32 } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve, posix, win32 } from "node:path";
 import type { CloudRuntime } from "./cloud";
 import type { Agent, LocalAgents } from "./local-agent";
 import { absoluteFilePath, assert, type Obj } from "./util";
@@ -566,7 +566,8 @@ export async function runGrep(opts: {
     };
   }
 
-  await (opts.cloud?.fs || { stat }).stat(root);
+  const st = await (opts.cloud?.fs || { stat }).stat(root);
+  const execCwd = st.isDirectory() ? root : dirname(root);
 
   const rgArgs = [
     "--json",
@@ -580,7 +581,7 @@ export async function runGrep(opts: {
   if (glob) rgArgs.push("--glob", glob);
   rgArgs.push("-e", opts.pattern, "--", root);
 
-  const launch = opts.cloud?.launch("rg", rgArgs, isAbsolute(root) ? root : opts.cwd);
+  const launch = opts.cloud?.launch("rg", rgArgs, isAbsolute(execCwd) ? execCwd : opts.cwd);
   const res = await runProcess("rg", rgArgs, opts.cwd, opts.signal, 25_000, launch);
   if (!res.enoent && (res.exitCode === 0 || res.exitCode === 1)) {
     const parsed = parseRgJsonOutput(res.stdout, root, windows, maxResults, context);

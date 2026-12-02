@@ -306,7 +306,7 @@ export class Tools {
     if (this.session.phaseRole) {
       if ([...names].some((n) => CHROME_TOOLS.has(n))) parts.push(CHROME_RULES);
       if (names.has("vault_get")) parts.push("[密码本] " + VAULT_USAGE);
-      if (names.has("workspace_probe")) parts.push("[工作区] workspace_probe 核对执行端平台和绝对路径是否为目录，不占写锁。涉及文件或项目目录的命令使用绝对路径，或在同一条命令中先 cd 到绝对路径且失败即停止；切目录不会延续到下一次调用。");
+      if (names.has("workspace_probe")) parts.push("[工作区] 每个用户、热心市民与任务链拥有各自隔离的工作区，严禁猜测或照搬 /root/... 等旧环境/他人路径；调用 polaris 或读写项目前若目录未在本会话核实，先用 workspace_probe 或单条 pwd/列目录命令确认当前工作区内的真实绝对目录路径。workspace_probe 核对执行端平台和绝对路径是否为目录，不占写锁。涉及文件或项目目录的命令使用绝对路径，或在同一条命令中先 cd 到绝对路径且失败即停止；切目录不会延续到下一次调用。");
       if (names.has("mcp") && (this.session.employeeId || this.session.taskId)) {
         this.mcp = await this.engine.mcpFor(this.session, this.config);
         const servers = this.mcp.serviceNames();
@@ -342,7 +342,7 @@ export class Tools {
       else if (servers.length) parts.push("[MCP] 当前热心市民已配置外部 MCP，但电脑场景不提供 mcp。任务明确需要 MCP 时，先完成当前浏览器步骤，再回主任务的轻量或编码场景；不在壳命令里绕过场景限制。");
     }
     if (this.yieldBackground && names.has("bash")) parts.push(`[后台结果] bash 默认前台同步等待 ${BASH_YIELD_SECS}s（短命令直接返回，detach=true 立即转长驻后台）。超时转后台的命令可先同轮继续其他独立工作；无其他独立工作时直接结束本拍即可由运行时按事件自动等待并交付（无其他任务抢槽时原地等待、有竞争才让出名额），不要循环 bash_poll；卡死可用 bash_poll(kill=true) 终止。无运行时句柄的外部等待用 task_wait，禁止在 bash 里用 sleep 轮询。`);
-    if (names.has("workspace_probe")) parts.push("[工作区] workspace_probe 核对执行端平台和绝对路径是否为目录，不占写锁。涉及文件或项目目录的命令使用绝对路径，或在同一条命令中先 cd 到绝对路径且失败即停止；切目录不会延续到下一次调用。");
+    if (names.has("workspace_probe")) parts.push("[工作区] 每个用户、热心市民与任务链拥有各自隔离的工作区，严禁猜测或照搬 /root/... 等旧环境/他人路径；调用 polaris 或读写项目前若目录未在本会话核实，先用 workspace_probe 或单条 pwd/列目录命令确认当前工作区内的真实绝对目录路径。workspace_probe 核对执行端平台和绝对路径是否为目录，不占写锁。涉及文件或项目目录的命令使用绝对路径，或在同一条命令中先 cd 到绝对路径且失败即停止；切目录不会延续到下一次调用。");
     if (ctx.kind !== "chat" && !this.session.readOnly && !this.session.agentChild && this.session.scene === "lightweight" && !sceneModels(this.config, "computer").length)
       parts.push("[电脑场景未配置] 设置里没有为 computer 场景选择模型，所以本会话无法进入电脑场景，不能派发浏览器阶段。需要网页/浏览器操作时如实说明“computer 场景未配置模型（需选择支持图片的模型，可与其他场景共用同一个）”，请用户到设置里补上（任务中用 task_ask_user）；这不是浏览器扩展连接问题，不要让用户重连扩展，也不要用 bash 或脚本绕行。");
     if (names.has("code_agent") || names.has("browser_agent")) {
@@ -416,9 +416,9 @@ export class Tools {
       ),
       schema(
         "polaris",
-        "Delegate a complete cross-file codebase exploration/location goal at an absolute `root` directory in one call. Internally runs 1–3 rounds of parallel list/grep/outline/read/git with a lightweight model, then reads and merges the selected exact line ranges directly from disk with absolute paths and line numbers. Prefer one polaris call over serial bash `rg`/`sed`/`cat` scouting when you need to understand or locate code across multiple files. Already-returned source ranges do not need to be re-read.",
+        "Delegate a complete cross-file codebase exploration/location goal at a verified, accessible absolute `root` directory in one call. Internally runs 1–3 rounds of parallel list/grep/outline/read/git with a lightweight model, then reads and merges the selected exact line ranges directly from disk with absolute paths and line numbers. Because each user, bot, task chain, and execution device has its own isolated workspace, `root` MUST be an already-verified, accessible directory inside the current workspace—never guess `/root/...` or blindly reuse unverified paths from old memories/other users; if the actual repo path on this execution side is not yet confirmed, verify it first via `workspace_probe` or a quick `pwd`/directory listing. Once `root` is confirmed, prefer one polaris call over serial bash `rg`/`sed`/`cat` scouting when you need to understand or locate code across multiple files. Already-returned source ranges do not need to be re-read.",
         {
-          root: { type: "string", description: "Absolute directory path of the repository/project root to explore." },
+          root: { type: "string", description: "Verified, accessible absolute directory path of the repository/project root within the current user's / execution environment's workspace (do not guess /root/... or reuse unverified historical/cross-user paths)." },
           task: { type: "string", minLength: 1, description: "Complete retrieval/analysis goal, constraints, and what code or configs need to be located." },
         },
         ["root", "task"],

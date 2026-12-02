@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as filesystem from "node:fs/promises";
 import { posix, win32 } from "node:path";
-import type { CloudRuntime } from "./cloud";
+import { botWorkspaceFromChain, type CloudRuntime } from "./cloud";
 import { extractOutline, runGlob, runGrep } from "./code-search";
 import { sceneModels, type Config, type Model } from "./config";
 import type { Engine } from "./engine";
@@ -504,6 +504,46 @@ export async function runPolaris(opts: {
   assert(typeof opts.task === "string" && opts.task.trim(), "task required");
   const task = opts.task.trim().slice(0, 6000);
 
+  const workspaceHints = async () => {
+    const ident = opts.cloud ? await opts.cloud.identity().catch(() => undefined) : undefined;
+    const botDir = botWorkspaceFromChain(opts.cwd);
+    const parts = [
+      ...(opts.cwd ? [`当前工作区：${opts.cwd}`] : []),
+      ...(botDir && botDir !== opts.cwd ? [`当前热心市民目录：${botDir}`] : []),
+      ...(ident?.cwd && ident.cwd !== opts.cwd && ident.cwd !== botDir ? [`用户私有工作区根：${ident.cwd}`] : []),
+    ];
+    return parts.join("；");
+  };
+
+  if (!opts.local) {
+    const fs = opts.cloud?.fs || filesystem;
+    let st: any;
+    try {
+      st = await fs.stat(root);
+    } catch (err: any) {
+      const code = err?.code;
+      if (code === "EACCES" || code === "EPERM" || code === "ENOENT" || code === "ENOTDIR") {
+        const hints = await workspaceHints();
+        const hintClause = hints ? `（${hints}）` : "";
+        let message: string;
+        if (code === "EACCES" || code === "EPERM") {
+          message = `Polaris 无法访问目录 "${root}"（${code}: permission denied）。每个用户、热心市民与任务链拥有独立隔离的工作区，无法访问 /root 或其他用户的目录；请先在当前工作区${hintClause}核实真实仓库绝对路径后再调用 polaris。`;
+        } else if (code === "ENOENT") {
+          message = `Polaris 目标目录不存在："${root}"（ENOENT）。不同用户、执行端与任务链的工作区路径各自独立；请先用 workspace_probe 或 pwd/列目录在当前工作区${hintClause}确认实际仓库目录后再调用 polaris，勿直接复用旧记忆或猜测路径。`;
+        } else {
+          message = `Polaris 的 root 必须是已存在的目录绝对路径，当前路径包含非目录组件："${root}"（ENOTDIR）。若要读取单个文件请直接调用 read。`;
+        }
+        const wrapped: any = new Error(message);
+        wrapped.code = code;
+        throw wrapped;
+      }
+      throw err;
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Polaris 的 root 必须是目录绝对路径，当前目标是文件："${root}"。请传入所在项目目录，或直接用 read 读取该文件。`);
+    }
+  }
+
   // Choose the lightweight model first (fast/cheap), falling back to the session's active model.
   let model: Model | undefined;
   for (const sel of sceneModels(opts.config, "lightweight")) {
@@ -580,6 +620,19 @@ export async function runPolaris(opts: {
       signal: opts.signal,
       cloud: opts.cloud,
       local: opts.local,
+    }).catch(async (err: any) => {
+      if (!opts.local) throw err;
+      const msg = String(err?.message || err);
+      if (/\b(?:EACCES|EPERM|ENOENT|ENOTDIR)\b|permission denied|not found|directory required/i.test(msg)) {
+        const hints = await workspaceHints();
+        const hintClause = hints ? `（${hints}）` : "";
+        const wrapped: any = new Error(
+          `Polaris 无法访问目标目录 "${root}"（${msg}）。不同用户与执行端的工作区路径各自独立，请先用 workspace_probe 或在当前工作区${hintClause}确认真实仓库绝对路径后再调用 polaris。`,
+        );
+        if (err?.code) wrapped.code = err.code;
+        throw wrapped;
+      }
+      throw err;
     }),
     Promise.all(commitRevs.map((rev) => safeGitProbe({ rev, diff: false }))),
     Promise.all(
