@@ -47,6 +47,8 @@ function savedViewMode() {
 
 const activeSection = ref("files"); // "files" | "previews"
 const previews = ref([]);
+const previewGroups = ref([]);
+const selectedPreviewVersions = ref({});
 const previewsTotalBytes = ref(0);
 const previewsLoading = ref(false);
 const previewsError = ref("");
@@ -154,18 +156,36 @@ const selectedItems = computed(() => {
   return selected.value.map((p) => byPath.get(p)).filter(Boolean);
 });
 
-const filteredPreviews = computed(() => {
+const filteredPreviewGroups = computed(() => {
   const q = previewFilter.value.trim().toLowerCase();
-  if (!q) return previews.value;
-  return previews.value.filter((p) =>
-    [p.title, p.employeeName, p.taskTitle, p.entry, p.id].some((v) => String(v || "").toLowerCase().includes(q)),
+  if (!q) return previewGroups.value;
+  return previewGroups.value.filter((group) =>
+    group.versions.some((p) =>
+      [p.title, p.employeeName, p.taskTitle, p.entry, p.id].some((v) => String(v || "").toLowerCase().includes(q)),
+    ),
   );
 });
 
+function activePreviewOf(group) {
+  const chosenId = selectedPreviewVersions.value[group.key];
+  return group.versions.find((v) => v.id === chosenId) || group.versions[0];
+}
+
+const filteredPreviewCards = computed(() =>
+  filteredPreviewGroups.value.map((group) => ({
+    group,
+    item: activePreviewOf(group),
+  })),
+);
+
+function selectPreviewVersion(groupKey, previewId) {
+  selectedPreviewVersions.value = { ...selectedPreviewVersions.value, [groupKey]: previewId };
+}
+
 const headerSubtitle = computed(() => {
   if (activeSection.value === "previews") {
-    return previews.value.length
-      ? `我的网页预览 · 共 ${previews.value.length} 个已发布快照 · ${formatBytes(previewsTotalBytes.value)}`
+    return previewGroups.value.length
+      ? `我的网页预览 · ${previewGroups.value.length} 个项目（共 ${previews.value.length} 个版本，${formatBytes(previewsTotalBytes.value)}）`
       : "我的网页预览 · 集中管理热心市民发布的静态网页快照";
   }
   const scope = isolated.value ? "私有隔离工作区" : `工作区 · ${rootLabel.value}`;
@@ -301,6 +321,7 @@ async function loadPreviews() {
     const res = await props.api("/me/workspace/previews");
     if (disposed) return;
     previews.value = res.previews || [];
+    previewGroups.value = res.groups || [];
     previewsTotalBytes.value = Number(res.totalBytes) || 0;
   } catch (e) {
     if (!disposed) previewsError.value = e.message || "加载网页预览失败";
@@ -793,6 +814,8 @@ watch(() => props.userId, () => {
   modal.value = null;
   uploadTasks.value = [];
   previews.value = [];
+  previewGroups.value = [];
+  selectedPreviewVersions.value = {};
   previewFilter.value = "";
   void loadDir("");
   void loadPreviews();
@@ -856,7 +879,7 @@ onBeforeUnmount(() => {
         >
           <Icon name="globe" :size="16" />
           <span class="truncate">网页预览</span>
-          <span v-if="previews.length" class="rail-count">{{ previews.length }}</span>
+          <span v-if="previewGroups.length" class="rail-count">{{ previewGroups.length }}</span>
         </button>
       </div>
 
@@ -946,13 +969,13 @@ onBeforeUnmount(() => {
           <span>正在加载网页预览列表…</span>
         </div>
 
-        <div v-else-if="!filteredPreviews.length" class="drive-empty">
+        <div v-else-if="!filteredPreviewGroups.length" class="drive-empty">
           <div class="empty-illustration">
             <Icon name="globe" :size="34" />
           </div>
           <strong>{{ previewFilter ? "没有匹配的网页预览" : "还没有发布过网页预览" }}</strong>
           <p class="hint">
-            {{ previewFilter ? "换个关键词试试，或清空筛选查看全部。" : "热心市民在任务中生成的交互式静态网页快照会自动归档到这里，不会受任务链 14 天清理影响。" }}
+            {{ previewFilter ? "换个关键词试试，或清空筛选查看全部。" : "热心市民在任务中生成的交互式静态网页快照会自动归档到这里，同任务的多次调整会自动聚合为一个项目的不同版本。" }}
           </p>
           <div v-if="previewFilter" class="actions">
             <button type="button" class="sm" @click="previewFilter = ''">清空筛选</button>
@@ -960,13 +983,18 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-else class="preview-grid" aria-label="已发布的网页预览">
-          <article v-for="item in filteredPreviews" :key="item.id" class="preview-card">
+          <article v-for="{ group, item } in filteredPreviewCards" :key="group.key" class="preview-card">
             <div class="preview-card-head">
               <span class="file-tile tone-doc">
                 <Icon name="globe" :size="18" />
               </span>
               <div class="preview-card-title-wrap">
-                <h3 class="preview-card-title" :title="item.title">{{ item.title || item.id }}</h3>
+                <div class="preview-title-line">
+                  <h3 class="preview-card-title" :title="item.title">{{ item.title || item.id }}</h3>
+                  <span v-if="group.versions.length > 1" class="badge" :class="item.id === group.latestId ? 'ok' : 'warn'">
+                    v{{ item.version }}{{ item.id === group.latestId ? " · 最新" : " · 历史" }}
+                  </span>
+                </div>
                 <div class="preview-card-meta">
                   <span v-if="item.employeeName">{{ item.employeeName }}</span>
                   <span v-if="item.employeeName">·</span>
@@ -977,9 +1005,26 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <p v-if="item.taskTitle" class="preview-task-note truncate" :title="item.taskTitle">
-              来源任务：{{ item.taskTitle }}
+            <p v-if="group.taskTitle || item.taskTitle" class="preview-task-note truncate" :title="item.taskTitle || group.taskTitle">
+              来源任务：{{ item.taskTitle || group.taskTitle }}
             </p>
+
+            <!-- 多版本切换器 -->
+            <div v-if="group.versions.length > 1" class="preview-version-bar">
+              <label class="version-label">
+                <span>版本（共 {{ group.versions.length }} 个）</span>
+                <select
+                  class="version-select"
+                  :value="item.id"
+                  aria-label="切换预览版本"
+                  @change="selectPreviewVersion(group.key, $event.target.value)"
+                >
+                  <option v-for="ver in group.versions" :key="ver.id" :value="ver.id">
+                    v{{ ver.version }}{{ ver.id === group.latestId ? "（最新）" : "" }} · {{ formatFileTime(ver.createdAt) }} · {{ ver.title }}
+                  </option>
+                </select>
+              </label>
+            </div>
 
             <div class="preview-stats-row">
               <span class="pill mono">{{ item.entry || "index.html" }}</span>
@@ -1003,7 +1048,7 @@ onBeforeUnmount(() => {
                 class="button-link sm"
                 :href="'/api/me/workspace/previews/' + encodeURIComponent(item.id) + '/zip'"
                 :download="(item.title || item.id) + '.zip'"
-                title="打包下载全部静态文件 (ZIP)"
+                title="打包下载当前所选版本的静态文件 (ZIP)"
               >
                 <Icon name="download" :size="14" /><span>下载源码</span>
               </a>
@@ -1011,7 +1056,7 @@ onBeforeUnmount(() => {
                 v-if="canWrite"
                 type="button"
                 class="icon sm danger-text preview-del-btn"
-                title="删除该网页预览"
+                :title="group.versions.length > 1 ? `删除当前版本 (v${item.version})` : '删除该网页预览'"
                 aria-label="删除网页预览"
                 @click="openDeletePreviewModal(item)"
               >
@@ -1561,11 +1606,11 @@ onBeforeUnmount(() => {
 
         <template v-else-if="modal.type === 'delete-preview'">
           <p>
-            确定要永久删除网页预览 <strong>「{{ modal.item.title || modal.item.id }}」</strong> 吗？
+            确定要永久删除网页预览 <strong>「{{ modal.item.title || modal.item.id }}」</strong><template v-if="modal.item.versionCount > 1">（v{{ modal.item.version }}）</template>吗？
           </p>
           <p class="callout">
             <Icon name="alert" :size="14" />
-            <span>删除后将同时清理存档文件与数据库索引，历史对话中指向该预览的卡片将无法再打开。</span>
+            <span>删除后将同时清理该版本的存档文件与数据库索引，历史对话中指向此版本的预览卡片将无法再打开<template v-if="modal.item.versionCount > 1">；同一任务的其他版本不受影响</template>。</span>
           </p>
         </template>
       </div>
@@ -2367,6 +2412,12 @@ onBeforeUnmount(() => {
   flex: 1;
   min-width: 0;
 }
+.preview-title-line {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
 .preview-card-title {
   font-size: 14px;
   line-height: 1.4;
@@ -2374,6 +2425,23 @@ onBeforeUnmount(() => {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+.preview-version-bar {
+  display: grid;
+  gap: 4px;
+}
+.version-label {
+  display: grid;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.version-select {
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 28px 4px 9px;
+  font-size: 12px;
+  background-color: var(--bg);
 }
 .preview-card-meta {
   display: flex;

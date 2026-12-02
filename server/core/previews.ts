@@ -266,6 +266,20 @@ export type UserPreviewSummary = PreviewRecord & {
   employeeName: string;
   taskTitle: string;
   exists: boolean;
+  groupKey: string;
+  version: number;
+  versionCount: number;
+};
+
+export type UserPreviewGroup = {
+  key: string;
+  latestId: string;
+  employeeId: string;
+  employeeName: string;
+  taskTitle: string;
+  latestAt: number;
+  totalBytes: number;
+  versions: UserPreviewSummary[];
 };
 
 export async function listUserPreviews(
@@ -274,28 +288,65 @@ export async function listUserPreviews(
   meta?: {
     employeeNames?: ReadonlyMap<string, string>;
     taskTitles?: ReadonlyMap<string, string>;
+    taskGroupKeys?: ReadonlyMap<string, string>;
   },
-): Promise<{ previews: UserPreviewSummary[]; totalBytes: number; totalCount: number }> {
+): Promise<{ previews: UserPreviewSummary[]; groups: UserPreviewGroup[]; totalBytes: number; totalCount: number; groupCount: number }> {
   const rows = (await store.objects<PreviewRecord>("preview"))
     .filter((row) => row.ownerId === ownerId)
     .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
-  const previews = await Promise.all(
+  const hydrated = await Promise.all(
     rows.map(async (row) => {
       const baseDir = store.files.preview(row.employeeId, row.taskId, row.id);
       const exists = await filesystem.stat(baseDir).then((s) => s.isDirectory(), () => false);
+      const groupKey = meta?.taskGroupKeys?.get(`${row.employeeId}:${row.taskId}`) || `${row.employeeId}:task:${row.taskId}`;
       return {
         ...row,
         employeeName: meta?.employeeNames?.get(row.employeeId) || "",
         taskTitle: meta?.taskTitles?.get(row.taskId) || "",
         exists,
+        groupKey,
+        version: 1,
+        versionCount: 1,
       };
     }),
   );
 
+  // Group previews belonging to the same task or task chain; number versions chronologically (v1 = oldest, vN = newest).
+  const byGroup = new Map<string, UserPreviewSummary[]>();
+  for (const item of hydrated) {
+    const list = byGroup.get(item.groupKey) || [];
+    list.push(item);
+    byGroup.set(item.groupKey, list);
+  }
+
+  const groups: UserPreviewGroup[] = [];
+  for (const [key, list] of byGroup) {
+    // Oldest -> newest for version numbering, then reverse so newest is first.
+    const chronological = [...list].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.id.localeCompare(b.id));
+    const count = chronological.length;
+    chronological.forEach((item, index) => {
+      item.version = index + 1;
+      item.versionCount = count;
+    });
+    const versions = chronological.reverse();
+    const latest = versions[0]!;
+    groups.push({
+      key,
+      latestId: latest.id,
+      employeeId: latest.employeeId,
+      employeeName: latest.employeeName,
+      taskTitle: versions.find((v) => v.taskTitle)?.taskTitle || "",
+      latestAt: latest.createdAt || 0,
+      totalBytes: versions.reduce((sum, v) => sum + (Number(v.totalBytes) || 0), 0),
+      versions,
+    });
+  }
+  groups.sort((a, b) => (b.latestAt || 0) - (a.latestAt || 0));
+
   let totalBytes = 0;
-  for (const item of previews) totalBytes += Number(item.totalBytes) || 0;
-  return { previews, totalBytes, totalCount: previews.length };
+  for (const item of hydrated) totalBytes += Number(item.totalBytes) || 0;
+  return { previews: hydrated, groups, totalBytes, totalCount: hydrated.length, groupCount: groups.length };
 }
 
 export async function zipUserPreview(store: Store, ownerId: string, previewId: string): Promise<{ name: string; data: Buffer }> {

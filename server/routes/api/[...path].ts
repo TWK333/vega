@@ -693,19 +693,38 @@ export default defineEventHandler(async (event) => {
         if (path.length === 3 && method === "GET") {
           const employeeNames = new Map<string, string>();
           const taskTitles = new Map<string, string>();
+          const taskGroupKeys = new Map<string, string>();
           await Promise.all(
             (await engine.employee.all()).map(async (emp) => {
               const p = await emp.profile();
               if (p.ownerId !== user.id) return;
               employeeNames.set(p.id, p.name);
               const s = await emp.state({ runs: false });
+              const byId = new Map(s.tasks.map((task) => [task.id, task]));
+              const rootOf = (taskId: string) => {
+                const seen = new Set<string>([taskId]);
+                let cur = byId.get(taskId);
+                while (cur?.parentId && !seen.has(cur.parentId)) {
+                  seen.add(cur.parentId);
+                  const parent = byId.get(cur.parentId);
+                  if (!parent) break;
+                  cur = parent;
+                }
+                return cur?.id || taskId;
+              };
               for (const task of s.tasks) {
                 const label = String(task.title || task.text || "").replace(/\s+/g, " ").trim();
                 if (label) taskTitles.set(task.id, label.length > 60 ? label.slice(0, 60) + "…" : label);
+                const groupKey = task.chainId
+                  ? `${p.id}:chain:${task.chainId}`
+                  : task.workspaceId
+                    ? `${p.id}:ws:${task.workspaceId}`
+                    : `${p.id}:task:${rootOf(task.id)}`;
+                taskGroupKeys.set(`${p.id}:${task.id}`, groupKey);
               }
             }),
           );
-          return await listUserPreviews(store, user.id, { employeeNames, taskTitles });
+          return await listUserPreviews(store, user.id, { employeeNames, taskTitles, taskGroupKeys });
         }
         check(false, 404, "Preview route not found");
       }

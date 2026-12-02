@@ -413,7 +413,7 @@ test("workspace previews: per-user listing, ZIP export, deletion, and strict own
     await fs.rm(dir, { recursive: true, force: true });
   });
 
-  const pvAlice = await materializePreview(store, {
+  const pvAliceV1 = await materializePreview(store, {
     employeeId: "e_a",
     taskId: "t_a",
     ownerId: "u_alice",
@@ -422,8 +422,23 @@ test("workspace previews: per-user listing, ZIP export, deletion, and strict own
       entry: "index.html",
       totalBytes: 24,
       files: [
-        { relPath: "index.html", data: Buffer.from("<h1>Dashboard</h1>") },
+        { relPath: "index.html", data: Buffer.from("<h1>Dashboard v1</h1>") },
         { relPath: "app.js", data: Buffer.from("console.log(1)") },
+      ],
+    },
+  });
+  await sleep(5);
+  const pvAliceV2 = await materializePreview(store, {
+    employeeId: "e_a",
+    taskId: "t_a_followup",
+    ownerId: "u_alice",
+    collected: {
+      title: "季度营收看板（14页）",
+      entry: "index.html",
+      totalBytes: 30,
+      files: [
+        { relPath: "index.html", data: Buffer.from("<h1>Dashboard v2</h1>") },
+        { relPath: "app.js", data: Buffer.from("console.log(2)") },
       ],
     },
   });
@@ -441,28 +456,44 @@ test("workspace previews: per-user listing, ZIP export, deletion, and strict own
 
   const aliceList = await listUserPreviews(store, "u_alice", {
     employeeNames: new Map([["e_a", "研发助手"]]),
-    taskTitles: new Map([["t_a", "制作季度营收页面"]]),
+    taskTitles: new Map([["t_a", "制作季度营收页面"], ["t_a_followup", "制作季度营收页面"]]),
+    taskGroupKeys: new Map([
+      ["e_a:t_a", "e_a:chain:c1"],
+      ["e_a:t_a_followup", "e_a:chain:c1"],
+    ]),
   });
-  assert.equal(aliceList.totalCount, 1);
-  assert.equal(aliceList.previews[0]!.id, pvAlice.id);
-  assert.equal(aliceList.previews[0]!.employeeName, "研发助手");
-  assert.equal(aliceList.previews[0]!.taskTitle, "制作季度营收页面");
-  assert.equal(aliceList.previews[0]!.exists, true);
+  assert.equal(aliceList.totalCount, 2);
+  assert.equal(aliceList.groupCount, 1);
+  assert.equal(aliceList.groups.length, 1);
+  const group = aliceList.groups[0]!;
+  assert.equal(group.latestId, pvAliceV2.id);
+  assert.equal(group.versions.length, 2);
+  assert.equal(group.versions[0]!.id, pvAliceV2.id);
+  assert.equal(group.versions[0]!.version, 2);
+  assert.equal(group.versions[1]!.id, pvAliceV1.id);
+  assert.equal(group.versions[1]!.version, 1);
+  assert.equal(group.employeeName, "研发助手");
+  assert.equal(group.taskTitle, "制作季度营收页面");
 
-  // Alice can zip her own preview, cannot zip or delete Bob's
-  const zip = await zipUserPreview(store, "u_alice", pvAlice.id);
+  // Alice can zip either version, cannot zip or delete Bob's
+  const zip = await zipUserPreview(store, "u_alice", pvAliceV1.id);
   const unpacked = unzipSync(new Uint8Array(zip.data));
-  assert.equal(Buffer.from(unpacked["index.html"]!).toString("utf8"), "<h1>Dashboard</h1>");
+  assert.equal(Buffer.from(unpacked["index.html"]!).toString("utf8"), "<h1>Dashboard v1</h1>");
   assert.equal(Buffer.from(unpacked["app.js"]!).toString("utf8"), "console.log(1)");
 
   await assert.rejects(() => zipUserPreview(store, "u_alice", pvBob.id), { statusCode: 404 });
   await assert.rejects(() => deleteUserPreview(store, "u_alice", pvBob.id), { statusCode: 404 });
 
-  // Alice deletes her own preview: removes both DB record and disk directory
-  const pvDir = store.files.preview("e_a", "t_a", pvAlice.id);
-  await deleteUserPreview(store, "u_alice", pvAlice.id);
-  await assert.rejects(() => fs.stat(pvDir), { code: "ENOENT" });
-  assert.equal((await listUserPreviews(store, "u_alice")).totalCount, 0);
+  // Deleting v1 removes only v1 and keeps v2 intact in the group
+  const pvDirV1 = store.files.preview("e_a", "t_a", pvAliceV1.id);
+  await deleteUserPreview(store, "u_alice", pvAliceV1.id);
+  await assert.rejects(() => fs.stat(pvDirV1), { code: "ENOENT" });
+  const afterDelV1 = await listUserPreviews(store, "u_alice", {
+    taskGroupKeys: new Map([["e_a:t_a_followup", "e_a:chain:c1"]]),
+  });
+  assert.equal(afterDelV1.totalCount, 1);
+  assert.equal(afterDelV1.groupCount, 1);
+  assert.equal(afterDelV1.groups[0]!.latestId, pvAliceV2.id);
   assert.equal((await listUserPreviews(store, "u_bob")).totalCount, 1);
 });
 
