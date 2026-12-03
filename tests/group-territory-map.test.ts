@@ -1,0 +1,341 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { promisify } from "node:util";
+import { createServer } from "vite";
+import vue from "@vitejs/plugin-vue";
+import { Store } from "../server/core/store";
+import { Engine } from "../server/core/engine";
+import { Catalog } from "../server/core/catalog";
+import { Subscriptions } from "../server/core/subscriptions";
+import { Chrome } from "../server/core/chrome";
+import { ChromeBridge } from "../server/core/chrome-bridge";
+import type { Task } from "../server/core/employee";
+import {
+  buildProvinces,
+  capitalNodeId,
+  capitalSeedsForCount,
+  computeGroupRealmLayout,
+  hexDist,
+  mapStateOf,
+  mapStateLabel,
+} from "../web/src/group-map-engine.js";
+
+test("group-map-engine: every bot gets a dedicated 治所 capital at mutual distance >= 2 and tasks grow around core", () => {
+  const seeds3 = capitalSeedsForCount(3);
+  assert.equal(seeds3.length, 3);
+  for (let i = 0; i < seeds3.length; i++) {
+    for (let j = i + 1; j < seeds3.length; j++) {
+      assert.ok(hexDist(seeds3[i], seeds3[j]) >= 2, `capitals ${i} and ${j} should keep room for core rings`);
+    }
+  }
+
+  const provinces = buildProvinces(
+    [
+      { id: "bot-a", name: "情报开发测试", tasks: [] },
+      { id: "bot-b", name: "回归验收助手", tasks: [] },
+      { id: "bot-c", name: "发布运维助手", tasks: [] },
+    ],
+    [
+      { id: "bot-a", name: "情报开发测试", mine: true },
+      { id: "bot-b", name: "回归验收助手", mine: false },
+      { id: "bot-c", name: "发布运维助手", mine: false },
+    ],
+    ["bot-a"],
+  );
+  assert.equal(provinces.length, 3);
+  assert.equal(provinces[0].running, true);
+
+  // Even with 0 tasks, every bot's capital exists on the map
+  const emptyLayout = computeGroupRealmLayout({ provinces, tasks: [] });
+  for (const p of provinces) {
+    const cap = emptyLayout.coords.get(capitalNodeId(p.id));
+    assert.ok(cap, `capital missing for ${p.id}`);
+    assert.equal(cap.kind, "capital");
+  }
+
+  // Add tasks for bot-a and cross-bot delegated task for bot-b
+  const tasks = [
+    { id: "t1", provinceId: "bot-a", status: "done", createdAt: 100, chainId: "ch1", chainSeq: 1 },
+    { id: "t2", provinceId: "bot-a", status: "running", createdAt: 200, chainId: "ch1", chainSeq: 2, parentId: "t1", edgeKind: "follow_up" },
+    { id: "t3", provinceId: "bot-a", status: "stopped", createdAt: 300 },
+    { id: "t4", provinceId: "bot-b", status: "waiting", createdAt: 400, requester: { kind: "employee", id: "bot-a", name: "情报开发测试" } },
+  ];
+  const layout1 = computeGroupRealmLayout({ provinces, tasks, previousCells: emptyLayout.cellAssignments });
+  const capA = layout1.coords.get(capitalNodeId("bot-a"))!;
+  const t1Pos = layout1.coords.get("t1")!;
+  assert.equal(hexDist(capA, t1Pos), 1, "first task should hug its bot capital core");
+  assert.equal(layout1.relays.length, 1, "cross-bot delegation produces a real relay road");
+  assert.equal(layout1.relays[0].fromId, capitalNodeId("bot-a"));
+  assert.equal(layout1.relays[0].toId, "t4");
+
+  // Adding a new task (开疆拓土) preserves existing cities' coordinates
+  const tasksExpanded = [...tasks, { id: "t5", provinceId: "bot-a", status: "queued", createdAt: 500 }];
+  const layout2 = computeGroupRealmLayout({ provinces, tasks: tasksExpanded, previousCells: layout1.cellAssignments });
+  for (const id of ["t1", "t2", "t3", "t4"]) {
+    assert.equal(layout2.coords.get(id)?.key, layout1.coords.get(id)?.key, `existing task ${id} should not jump on expansion`);
+  }
+  assert.ok(layout2.coords.has("t5"), "new task claims a new territory cell");
+
+  // Deleting a task (退疆还雾) removes only that cell while keeping siblings anchored
+  const tasksShrunk = tasksExpanded.filter((t) => t.id !== "t3");
+  const layout3 = computeGroupRealmLayout({ provinces, tasks: tasksShrunk, previousCells: layout2.cellAssignments });
+  assert.equal(layout3.coords.has("t3"), false, "deleted task should vanish into fog");
+  for (const id of ["t1", "t2", "t4", "t5"]) {
+    assert.equal(layout3.coords.get(id)?.key, layout2.coords.get(id)?.key, `remaining task ${id} should stay anchored after deletion`);
+  }
+});
+
+test("group-map-engine: task lifecycle statuses map to distinct territory states", () => {
+  assert.equal(mapStateOf("waiting"), "beacon");
+  assert.equal(mapStateOf("approval"), "beacon");
+  assert.equal(mapStateOf("running"), "marching");
+  assert.equal(mapStateOf("recovering"), "marching");
+  assert.equal(mapStateOf("done"), "captured");
+  assert.equal(mapStateOf("stopped"), "stopped");
+  assert.equal(mapStateOf("cancelled"), "cancelled");
+  assert.equal(mapStateOf("sealed"), "sealed");
+  assert.equal(mapStateOf("failed"), "failed");
+  assert.equal(mapStateOf("queued"), "camped");
+  assert.equal(mapStateLabel("sealed"), "已封存");
+  assert.equal(mapStateLabel("stopped"), "已停止");
+  assert.equal(mapStateLabel("cancelled"), "已取消");
+  assert.equal(mapStateLabel("waiting"), "待补充信息");
+  assert.equal(mapStateLabel("approval"), "待你确认");
+  assert.equal(mapStateLabel("running"), "执行中");
+  assert.equal(mapStateLabel("done"), "已完成");
+});
+
+test("groups.employeeMessages filters all messages related to a bot and excludes unrelated chatter", async () => {
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  try {
+    const owner = { id: "u1", role: "operator" };
+    const peer = { id: "u2", role: "operator" };
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", owner.id, "youbin", "unused", owner.role, 0, Date.now(), 0);
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", peer.id, "colleague", "unused", peer.role, 0, Date.now(), 0);
+    const botA = await engine.employee.for((await engine.employee.create({ name: "开发助手" }, owner.id)).id);
+    const botB = await engine.employee.for((await engine.employee.create({ name: "测试助手" }, owner.id)).id);
+    const groupView = await engine.groups.create(owner, { name: "疆域研发群", users: [peer.id], employees: [botA.employeeId, botB.employeeId] });
+    const group = (await engine.groups.get(groupView.id))!;
+
+    const taskA: Task = {
+      id: "task-a1",
+      text: "实现疆域图",
+      status: "running",
+      createdAt: 100,
+      profile: "lightweight",
+      cwd: process.cwd(),
+      owner: { token: "", name: "youbin" },
+      group: { groupId: group.id, name: group.name, hop: 0, requester: { kind: "user", id: owner.id, name: "youbin" }, byOwner: true },
+    };
+    await botA.update((s) => { s.tasks.push(taskA); });
+
+    // Append mixed group messages
+    const m1 = await store.append(group.session, { role: "user", text: "今天天气不错", author: { kind: "user", id: peer.id, name: "colleague" } });
+    const m2 = await store.append(group.session, { role: "user", text: "@开发助手 请开始实现疆域图", author: { kind: "user", id: owner.id, name: "youbin" } });
+    const m3 = await store.append(group.session, { role: "assistant", text: "收到，马上推进", replyToSeq: m2.seq, topicTaskId: taskA.id, author: { kind: "employee", id: botA.employeeId, name: "开发助手" }, tasks: [{ id: taskA.id, title: taskA.text, status: "running" }] });
+    const m4 = await store.append(group.session, { role: "user", text: "@测试助手 准备一下回归环境", author: { kind: "user", id: peer.id, name: "colleague" } });
+    const m5 = await store.append(group.session, { role: "assistant", text: "回归环境已就绪", replyToSeq: m4.seq, author: { kind: "employee", id: botB.employeeId, name: "测试助手" } });
+    const m6 = await store.append(group.session, { role: "user", text: "补充一个边界条件", author: { kind: "user", id: owner.id, name: "youbin" }, quote: { seq: m3.seq!, role: "assistant", text: "收到，马上推进", author: { kind: "employee", id: botA.employeeId, name: "开发助手" } } });
+    // Narrator-routed prompt without @mention, answered by botA with replyToSeq
+    const m7 = await store.append(group.session, { role: "user", text: "顺便检查下打包体积", author: { kind: "user", id: owner.id, name: "youbin" } });
+    const m8 = await store.append(group.session, { role: "assistant", text: "打包体积正常", replyToSeq: m7.seq, author: { kind: "employee", id: botA.employeeId, name: "开发助手" } });
+
+    const filteredA = await engine.groups.employeeMessages(group, botA.employeeId);
+    const seqsA = new Set(filteredA.map((m) => m.seq));
+    assert.equal(seqsA.has(m1.seq), false, "unrelated user chatter excluded");
+    assert.equal(seqsA.has(m2.seq), true, "@mention to botA included");
+    assert.equal(seqsA.has(m3.seq), true, "botA reply & task card included");
+    assert.equal(seqsA.has(m4.seq), false, "@mention to botB excluded");
+    assert.equal(seqsA.has(m5.seq), false, "botB reply excluded");
+    assert.equal(seqsA.has(m6.seq), true, "user quoting botA included");
+    assert.equal(seqsA.has(m7.seq), true, "narrator-routed prompt replied to by botA included");
+    assert.equal(seqsA.has(m8.seq), true, "botA reply to narrator prompt included");
+
+    await assert.rejects(engine.groups.employeeMessages(group, "non-member"), { statusCode: 404 });
+  } finally {
+    await engine.close();
+    await store.close();
+  }
+});
+
+const execFileAsync = promisify(execFile);
+
+test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter command, existing task topic, lifecycle states", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 90000 }, async () => {
+  const root = process.cwd(), temp = join(root, ".tmp");
+  await mkdir(temp, { recursive: true });
+  const dir = await mkdtemp(join(temp, "group-map-e2e-"));
+  const server = await createServer({ configFile: false, root, plugins: [vue()], server: { host: "127.0.0.1", port: 0, watch: null }, logLevel: "error" });
+  try {
+    await writeFile(
+      join(dir, "index.html"),
+      '<!doctype html><html lang="zh-CN" data-theme="ink-light"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;height:100%}#app{display:flex;height:100vh;min-width:0}#result{display:none}</style><div id="app"></div><pre id="result">pending</pre><script type="module" src="./fixture.js"></script></html>',
+    );
+    await writeFile(join(dir, "fixture.js"), `
+      import { createApp, h, nextTick, reactive, vaporInteropPlugin } from 'vue';
+      import GroupChat from '/web/src/GroupChat.vue';
+      import '/web/src/style.css';
+      const check = (ok, msg) => { if (!ok) throw Error(msg); };
+      const flush = async (n = 10) => { for (let i = 0; i < n; i++) await nextTick(); await new Promise(r => setTimeout(r, 80)); };
+      const input = (el, value) => { el.value = value; el.dispatchEvent(new Event('input', { bubbles: true })); };
+      const state = reactive({ selectedTask: null, revision: 0, user: { id: 'u1', role: 'operator' } });
+      const group = {
+        id: 'g-map', name: 'Databrain 情报研发群', bulletin: '开发负责编码，测试负责回归，运维负责发布。',
+        users: [{ id: 'u1', name: 'youbin' }],
+        employees: [
+          { id: 'bot-dev', name: '情报开发测试', mine: true, avatar: 'bot:round:blue' },
+          { id: 'bot-qa', name: '回归验收助手', mine: false, ownerName: 'chen', avatar: 'bot:round:green' },
+          { id: 'bot-ops', name: '发布运维助手', mine: false, ownerName: 'ops', avatar: 'bot:round:purple' },
+        ],
+        running: ['bot-dev'],
+      };
+      const membersData = [
+        {
+          id: 'bot-dev', name: '情报开发测试', mine: true, tasks: [
+            { id: 'c1', text: 'My Following 导入初版', status: 'done', createdAt: 100, chainId: 'ch1', chainSeq: 1, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+            { id: 'c2', text: '修 Game Selection Bug', status: 'waiting', waiting: 'Figma 链接 403，请补充截图', createdAt: 200, chainId: 'ch1', chainSeq: 2, parentId: 'c1', edgeKind: 'follow_up', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+            { id: 'c3', text: 'SvgIcon 与切换埋点', status: 'running', createdAt: 300, chainId: 'ch1', chainSeq: 3, parentId: 'c2', edgeKind: 'fork', plan: [{ text: '接入图标', status: 'completed' }, { text: '补全埋点', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+            { id: 'c4', text: '旧版导入脚本（已封存）', status: 'sealed', createdAt: 350, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+            { id: 'c5', text: '临时压测（已停止）', status: 'stopped', createdAt: 360, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+          ],
+        },
+        {
+          id: 'bot-qa', name: '回归验收助手', mine: false, tasks: [
+            { id: 'q1', text: '指标配置全量回归', status: 'done', createdAt: 400, requester: { kind: 'employee', id: 'bot-dev', name: '情报开发测试' }, canControl: false },
+            { id: 'q2', text: '手游文案热修验收', status: 'failed', error: '测试环境超时', createdAt: 450, parentId: 'q1', chainId: 'ch2', chainSeq: 2, edgeKind: 'follow_up', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+          ],
+        },
+        {
+          id: 'bot-ops', name: '发布运维助手', mine: false, tasks: [
+            { id: 'o1', text: '合并 Release 审批', status: 'approval', approval: '批准合入 release/12.03？', createdAt: 500, requester: { kind: 'employee', id: 'bot-qa', name: '回归验收助手' }, canControl: true },
+            { id: 'o2', text: '废弃灰度任务', status: 'cancelled', createdAt: 550, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+          ],
+        },
+      ];
+      const allMessages = [
+        { seq: 1, role: 'user', text: '今天先同步一下进度', author: { kind: 'user', id: 'u1', name: 'youbin' } },
+        { seq: 2, role: 'user', text: '@情报开发测试 开始做 My Following', author: { kind: 'user', id: 'u1', name: 'youbin' }, topicTaskId: 'c2' },
+        { seq: 3, role: 'assistant', text: '收到，Figma 链接 403 请补充', author: { kind: 'employee', id: 'bot-dev', name: '情报开发测试' }, topicTaskId: 'c2', tasks: [{ id: 'c2', title: '修 Game Selection Bug', status: 'waiting' }] },
+        { seq: 4, role: 'assistant', text: '回归环境已就绪', author: { kind: 'employee', id: 'bot-qa', name: '回归验收助手' } },
+      ];
+      const sentPayloads = [];
+      const mode = new URLSearchParams(location.search).get('mode') || 'verify';
+      const api = async (path, method = 'GET', body) => {
+        if (path.includes('/messages?')) {
+          const q = new URLSearchParams(path.split('?')[1]);
+          const topicTaskId = q.get('topicTaskId');
+          const employeeId = q.get('employeeId');
+          const scoped = topicTaskId
+            ? allMessages.filter(m => m.topicTaskId === topicTaskId)
+            : employeeId
+              ? allMessages.filter(m => m.author?.id === employeeId || (m.text || '').includes('@情报开发测试'))
+              : allMessages;
+          return { group, messages: scoped, hasMore: false, lastSeq: scoped.at(-1)?.seq || 0, taskStatus: { c2: 'waiting' }, taskMeta: { c2: { id: 'c2', title: '修 Game Selection Bug', status: 'waiting', employeeId: 'bot-dev' } } };
+        }
+        if (path.endsWith('/messages') && method === 'POST') {
+          sentPayloads.push(body);
+          allMessages.push({ seq: allMessages.length + 1, role: 'user', text: body.text, topicTaskId: body.topicTaskId, author: { kind: 'user', id: 'u1', name: 'youbin' } });
+          return {};
+        }
+        if (path.endsWith('/read')) return {};
+        if (path.startsWith('/groups/g-map/tasks?')) return { members: membersData.map(m => ({ ...m, tasks: [...m.tasks] })) };
+        if (path.startsWith('/groups/g-map/tasks/')) {
+          const taskId = path.split('/').at(-1);
+          const found = membersData.flatMap(m => m.tasks).find(t => t.id === taskId);
+          return found || { id: taskId, text: '未知任务', status: 'done', canControl: true };
+        }
+        return {};
+      };
+      const app = createApp({
+        render: () => h(GroupChat, {
+          api, user: state.user, groupId: 'g-map', myEmployees: [], revision: state.revision,
+          selectedTask: state.selectedTask,
+          onTaskChange: (t) => { state.selectedTask = t; },
+        }),
+      }).use(vaporInteropPlugin);
+      try {
+        app.mount('#app');
+        await flush(14);
+        const chatEl = document.querySelector('.group-chat');
+        const mapEl = document.querySelector('.group-work');
+        const svg = document.querySelector('.world-svg');
+        check(!!svg && svg.querySelectorAll('.capital-hit').length === 3, 'all 3 bot capitals render on map');
+        check(svg.querySelectorAll('.city-hit').length === 9, 'all 9 task cities render on map');
+        check(chatEl.getBoundingClientRect().width <= 420 && mapEl.getBoundingClientRect().width >= 900, 'chat is narrowed and territory map takes main screen: chat=' + chatEl.getBoundingClientRect().width + ' map=' + mapEl.getBoundingClientRect().width);
+        if (mode === 'screenshot-main') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
+
+        // Fullscreen toggle collapses chat and expands map to full width
+        const fsBtn = document.querySelector('.primary-toggle');
+        fsBtn.click(); await flush(8);
+        check(getComputedStyle(chatEl).display === 'none', 'fullscreen collapses group chat');
+        check(mapEl.getBoundingClientRect().width >= 1400, 'fullscreen expands map to fill viewport');
+        if (mode === 'screenshot-fullscreen') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
+
+        // Clicking a bot capital exits fullscreen, filters chat to that bot, and auto-@s on send
+        document.querySelector('[data-bot-id="bot-dev"]').click(); await flush(10);
+        check(getComputedStyle(chatEl).display !== 'none', 'clicking capital restores chat');
+        const chatText = document.querySelector('.chat-scroll').textContent;
+        check(chatText.includes('Figma 链接 403') && !chatText.includes('回归环境已就绪'), 'chat filters to bot-dev messages only');
+        input(document.querySelector('.chat-composer textarea'), '检查一下埋点上报'); await flush(4);
+        document.querySelector('.chat-composer .send').click(); await flush(8);
+        check(sentPayloads.length === 1 && sentPayloads[0].text === '@情报开发测试 检查一下埋点上报', 'sending in capital view auto-prefixes @bot: ' + JSON.stringify(sentPayloads));
+
+        // Clicking a city opens existing topic chat + TaskDetail (no prototype city-modal)
+        document.querySelector('[data-task-id="c2"]').click(); await flush(10);
+        check(!document.querySelector('.city-modal'), 'prototype html modal is absent');
+        check(!!document.querySelector('.task-detail') && document.querySelector('.group-chat-tabs').textContent.includes('话题'), 'clicking city opens existing topic chat and TaskDetail');
+        document.querySelector('[aria-label="返回任务列表"]').click(); await flush(10);
+        check(!!document.querySelector('.world-svg'), 'back button returns to territory map');
+
+        // Lifecycle: adding, status-changing (seal), and deleting tasks all trigger jigsaw tile-flip animation
+        const waitFlipCanvas = async () => {
+          for (let i = 0; i < 20; i++) {
+            if (document.querySelector('.jigsaw-flip-canvas')) return true;
+            await new Promise(r => setTimeout(r, 40));
+          }
+          return false;
+        };
+        membersData[0].tasks.push({ id: 'c-new', text: '新增拓土任务', status: 'running', createdAt: 999, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true });
+        state.revision++; await flush(6);
+        check(document.querySelectorAll('.world-svg .city-hit').length === 10, 'new task adds new city tile');
+        check(await waitFlipCanvas(), 'new task triggers jigsaw tile-flip animation');
+
+        // Sealing a task triggers jigsaw tile-flip animation
+        membersData[0].tasks = membersData[0].tasks.map(t => t.id === 'c-new' ? { ...t, status: 'sealed' } : t);
+        state.revision++; await flush(6);
+        check(await waitFlipCanvas(), 'sealing task triggers jigsaw tile-flip animation');
+
+        // Deleting a task triggers jigsaw tile-flip animation and returns that tile to fog
+        membersData[0].tasks = membersData[0].tasks.filter(t => t.id !== 'c5');
+        state.revision++; await flush(6);
+        check(document.querySelectorAll('.world-svg .city-hit').length === 9, 'deleted task removes city tile back to fog');
+        check(await waitFlipCanvas(), 'deleting task triggers jigsaw tile-flip animation');
+
+        document.querySelector('#result').textContent = 'ok';
+      } catch (err) {
+        if (err !== '__STOP__') document.querySelector('#result').textContent = err.stack || String(err);
+      }
+    `);
+    await server.listen();
+    const address = server.httpServer!.address();
+    assert(address && typeof address !== "string");
+    const baseUrl = `http://127.0.0.1:${address.port}/.tmp/${basename(dir)}/index.html`;
+    const browser = process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
+    for (const [mode, shot] of [["verify", "group-map-verify.png"], ["screenshot-main", "group-map-main.png"], ["screenshot-fullscreen", "group-map-fullscreen.png"]] as const) {
+      const { stdout } = await execFileAsync(
+        browser,
+        ["--headless=new", "--no-first-run", "--no-default-browser-check", "--no-sandbox", "--disable-gpu", "--window-size=1440,900", "--user-data-dir=" + join(dir, "profile-" + mode), "--virtual-time-budget=12000", "--screenshot=" + join(temp, shot), "--dump-dom", `${baseUrl}?mode=${mode}`],
+        { timeout: 45000, maxBuffer: 4 << 20, windowsHide: true },
+      );
+      const report = stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1];
+      assert.equal(report, "ok", `${mode}: ${report || "no report"}`);
+    }
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

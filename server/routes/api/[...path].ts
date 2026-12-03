@@ -1494,8 +1494,13 @@ async function groupRoute(path: string[], method: string, a: Obj, user: { id: st
     const group = await groups.mine(user, id);
     if (method === "GET") {
       const topicTaskId = query.get("topicTaskId");
+      const employeeId = query.get("employeeId");
       const fullExport = !query.has("limit") && !query.has("before") && !query.has("after");
-      const scoped = topicTaskId === null ? undefined : await groups.topicMessages(group, topicTaskId);
+      const scoped = topicTaskId !== null
+        ? await groups.topicMessages(group, topicTaskId)
+        : employeeId !== null
+          ? await groups.employeeMessages(group, employeeId)
+          : undefined;
       const page = await chatHistory(store, group.session, query, scoped);
       const [view, taskStatus, taskMeta] = await Promise.all([
         groups.view(group, user),

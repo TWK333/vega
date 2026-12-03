@@ -461,23 +461,25 @@ test("工作面板: the group's tasks by member, open ones first; guests see a p
   } finally { await close(); }
 });
 
-test("工作面板 UI: opening a task keeps the main chat beside its topic and task details", async () => {
+test("工作面板 UI: territory map replaces work list and opening a task keeps the main chat beside its topic and task details", async () => {
   const { readFile } = await import("node:fs/promises");
-  const chat = await readFile("web/src/GroupChat.vue", "utf8"), panel = await readFile("web/src/GroupWork.vue", "utf8");
-  assert.match(chat, /@click="toggleWork"><Icon name="tasks" :size="15" \/><span class="hide-mobile">工作面板<\/span>/);
-  assert.match(chat, /<GroupWork v-if="work && group" :members="workMembers"/);
+  const chat = await readFile("web/src/GroupChat.vue", "utf8"), panel = await readFile("web/src/GroupWork.vue", "utf8"), map = await readFile("web/src/GroupTerritoryMap.vue", "utf8");
+  assert.match(chat, /@click="toggleWork"><Icon name="globe" :size="15" \/><span class="hide-mobile">疆域图<\/span>/);
+  assert.match(chat, /<GroupWork v-if="work && group"[^>]*:members="workMembers"/);
   assert.match(chat, /props\.api\(`\/groups\/\$\{id\}\/tasks(?:\?[^`]+)?`\)/);
   assert.match(chat, /matchMedia\("\(min-width: 768px\)"\)/, "work panel defaults open when it sits beside the chat");
   assert(!/emit\(["']tab["']\)|:tab=|props\.tab/.test(chat) && !/GROUP_PANELS/.test(await readFile("web/src/router.js", "utf8")), "panels stay local; not in the route");
-  assert.match(panel, /emit\("select", \{ employeeId: member\.id, taskId: task\.id, title: task\.text \}\)/);
+  assert.match(panel, /emit\("select", \{ employeeId: member\.id, taskId: task\.id, title: taskDisplayTitle\(task\) \}\)/);
+  assert.match(panel, /<GroupTerritoryMap/);
+  assert.match(map, /emit\("select-bot"/);
+  assert.match(map, /emit\("toggle-fullscreen"\)/);
   assert.match(panel, /v-if="owned\(\)"[^>]+emit\('open'/, "only owners can explicitly leave the group for the task workspace");
   assert.match(panel, /watch\(\(\) => props\.members/, "open detail reloads with live task updates");
   assert.match(panel, /<TaskDetail[^>]*:readonly="!selected\.canControl"/);
-  assert.match(chat, /:focus="taskFocus" @select="selectTopic" @exit="exitTask"/);
+  assert.match(chat, /:focus="taskFocus"[^>]*@select="selectTopic"[^>]*@exit="exitTask"/);
   assert.doesNotMatch(chat, /只有[^。\n]*归属用户[^。\n]*查看详情/, "group members can view task details");
   assert.match(panel, /props\.api\(taskPath\(key\), "POST"/);
   assert.match(panel, /action === "redispatch" && !confirm/);
-  assert.match(panel, /\{\{ requester\((?:task|group\.task)\) \}\} 发起/);
 });
 
 test("group sends deduplicate by sender and message ID, not by the text", async () => {

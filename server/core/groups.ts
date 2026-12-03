@@ -442,6 +442,53 @@ export class Groups {
     check(topic, 404, "群任务话题不存在");
     return await this.topicRows(group, topic);
   }
+  /** All group messages related to a specific bot (its replies, @mentions, tasks, quotes and trigger messages). */
+  async employeeMessages(group: Group, employeeId: unknown) {
+    check(typeof employeeId === "string" && employeeId.length > 0 && employeeId.length <= 128, 400, "无效的成员标识");
+    check(group.employees.some((member) => member.id === employeeId), 404, "这位热心市民不在当前群聊中");
+    const [people, employee, { rows }] = await Promise.all([
+      this.people(group),
+      this.employee(employeeId),
+      this.store.sharedMessages(group.session),
+    ]);
+    const targetPerson = people.find((p) => p.kind === "employee" && p.id === employeeId);
+    const botTasks = employee
+      ? (await employee.state({ runs: false })).tasks.filter((t) => t.group?.groupId === group.id)
+      : [];
+    const botTaskIds = new Set<string>(botTasks.map((t) => t.id));
+    const related = new Set<number>();
+    for (const task of botTasks) {
+      for (const seq of task.group?.sourceSeqs || []) related.add(seq);
+    }
+    const bySeq = new Map<number, Readonly<Message>>();
+    for (const m of rows) if (m.seq) bySeq.set(m.seq, m);
+    for (const m of rows) {
+      if (!m.seq) continue;
+      if (m.notice) {
+        if (targetPerson && m.text?.includes(targetPerson.name)) related.add(m.seq);
+        continue;
+      }
+      const byBot = m.author?.kind === "employee" && m.author.id === employeeId;
+      const inBotTask = (!!m.topicTaskId && botTaskIds.has(m.topicTaskId))
+        || !!m.tasks?.some((card) => botTaskIds.has(card.id))
+        || !!m.taskRefs?.some((ref) => ref.employeeId === employeeId || botTaskIds.has(ref.id));
+      const quotesBot = m.quote?.author?.kind === "employee" && m.quote.author.id === employeeId;
+      const mentionsBot = !!targetPerson && parseMentions(String(m.text || ""), [targetPerson]).length > 0;
+      if (byBot || inBotTask || quotesBot || mentionsBot) related.add(m.seq);
+    }
+    // Pull in direct trigger/quoted messages that this bot responded to (e.g. narrator-routed prompts without @).
+    for (const seq of [...related]) {
+      const m = bySeq.get(seq);
+      if (!m || m.notice) continue;
+      const isBotTurn = m.author?.kind === "employee" && m.author.id === employeeId;
+      if (!isBotTurn) continue;
+      for (const ref of [m.replyToSeq, m.quote?.seq]) {
+        const earlier = ref && ref < seq ? bySeq.get(ref) : undefined;
+        if (earlier && !earlier.notice) related.add(ref!);
+      }
+    }
+    return rows.filter((m) => !!m.seq && related.has(m.seq));
+  }
   private async hydrateTaskRefs(group: Group, raw: unknown): Promise<ChatTaskRef[] | undefined> {
     if (!Array.isArray(raw) || !raw.length) return undefined;
     const out: ChatTaskRef[] = [];

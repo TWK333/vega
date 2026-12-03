@@ -21,17 +21,23 @@ const props = defineProps({ api: Function, user: Object, groupId: String, select
 const emit = defineEmits(["changed", "created", "closed", "open-employee", "open-task", "inspect", "cancel", "read", "task-change", "open-browser", "open-settings"]);
 // Work panel: side-by-side from 768px (GroupWork stops overlaying); drawers stay closed until opened.
 const roomy = () => typeof matchMedia === "function" && matchMedia("(min-width: 768px)").matches;
-const group = ref(null), error = ref(""), sending = ref(false), panel = ref(false), work = ref(roomy()), workMembers = ref([]), workLoading = ref(false), transcript = ref(null), input = ref(null), fileInput = ref(null);
+const group = ref(null), error = ref(""), sending = ref(false), panel = ref(false), work = ref(roomy()), mapFullscreen = ref(false), workMembers = ref([]), workLoading = ref(false), transcript = ref(null), input = ref(null), fileInput = ref(null);
 let errorTimer;
 watch(error, (text) => {
   clearTimeout(errorTimer);
   if (text) errorTimer = setTimeout(() => { if (error.value === text) error.value = ""; }, 6000);
 });
-const topic = computed(() => props.selectedTask), topicTitle = ref(""), viewMode = ref("main"), history = shallowRef(null), historyLoading = ref(false);
+const topic = computed(() => props.selectedTask), topicTitle = ref(""), focusedBotId = ref(""), viewMode = ref("main"), history = shallowRef(null), historyLoading = ref(false);
+const focusedBot = computed(() => (group.value?.employees || []).find((e) => e.id === focusedBotId.value) || null);
 const requestedTopic = computed(() => viewMode.value === "topic" ? topic.value : null);
-const historyKey = computed(() => requestedTopic.value?.taskId || "");
+const requestedBotId = computed(() => viewMode.value === "bot" && focusedBotId.value ? focusedBotId.value : "");
+const historyKey = computed(() => requestedTopic.value?.taskId ? `topic:${requestedTopic.value.taskId}` : requestedBotId.value ? `bot:${requestedBotId.value}` : "");
 const activeTopic = computed(() => history.value?.topic || null);
-const switching = computed(() => historyKey.value !== (activeTopic.value?.taskId || ""));
+const activeBotId = computed(() => history.value?.botId || "");
+const activeBot = computed(() => (group.value?.employees || []).find((e) => e.id === activeBotId.value) || null);
+const activeKey = computed(() => activeTopic.value?.taskId ? `topic:${activeTopic.value.taskId}` : activeBotId.value ? `bot:${activeBotId.value}` : "");
+const switching = computed(() => historyKey.value !== activeKey.value);
+const mapMode = computed(() => work.value && !!group.value && !topic.value && !panel.value);
 const messages = computed(() => history.value?.messages || []), taskStatus = computed(() => history.value?.taskStatus || {}), taskMeta = computed(() => history.value?.taskMeta || {});
 const workTaskLookup = computed(() => {
   const map = new Map();
@@ -46,8 +52,8 @@ function chooseView(mode) {
   else if (switching.value && !historyLoading.value) void run(load);
 }
 const emptyComposer = () => reactive({ text: "", attachments: [], quote: undefined, taskRefs: [] });
-const mainComposer = emptyComposer(), topicDrafts = new Map();
-const composer = computed(() => activeTopic.value ? topicDrafts.get(activeTopic.value.taskId) : mainComposer);
+const mainComposer = emptyComposer(), topicDrafts = new Map(), botDrafts = new Map();
+const composer = computed(() => activeTopic.value ? topicDrafts.get(activeTopic.value.taskId) : activeBotId.value ? botDrafts.get(activeBotId.value) : mainComposer);
 const draft = computed({ get: () => composer.value.text, set: (text) => { composer.value.text = text; } });
 const files = computed(() => composer.value.attachments);
 const quoted = computed({ get: () => composer.value.quote, set: (quote) => { composer.value.quote = quote; } });
@@ -104,7 +110,7 @@ const shown = computed(() => {
 });
 // 「新」分界：进来时上次看到的位置之后是新的；来了新消息就收起（切出再进来也不会再出现）。
 const newFrom = ref(seenSeq(props.user?.id, props.groupId)), markGone = ref(false);
-const newAt = computed(() => !activeTopic.value && newFrom.value > 0 ? shown.value.findIndex(({ message }) => message.seq > newFrom.value) : -1);
+const newAt = computed(() => !activeTopic.value && !activeBotId.value && newFrom.value > 0 ? shown.value.findIndex(({ message }) => message.seq > newFrom.value) : -1);
 // 每位热心市民只在自己最后一次发言的头像旁展示当前天气小图标。
 const lastBotAvatarIndexById = computed(() => {
   const rows = shown.value, map = new Map();
@@ -119,9 +125,9 @@ const lastBotAvatarIndexById = computed(() => {
 });
 const lastSeq = computed(() => messages.value.at(-1)?.seq || 0);
 let settled = false, baseSeq = 0;
-watch(lastSeq, (seq) => { if (!activeTopic.value && settled && seq > baseSeq) markGone.value = true; });
-watch(shown, (rows) => { if (props.groupId && !activeTopic.value) markSeen(props.user?.id, props.groupId, rows.at(-1)?.message.seq); });
-const runningMembers = computed(() => (group.value?.employees || []).filter((e) => group.value.running?.includes(e.id) && (!activeTopic.value || activeTopic.value.employeeId === e.id)));
+watch(lastSeq, (seq) => { if (!activeTopic.value && !activeBotId.value && settled && seq > baseSeq) markGone.value = true; });
+watch(shown, (rows) => { if (props.groupId && !activeTopic.value && !activeBotId.value) markSeen(props.user?.id, props.groupId, rows.at(-1)?.message.seq); });
+const runningMembers = computed(() => (group.value?.employees || []).filter((e) => group.value.running?.includes(e.id) && (!activeTopic.value || activeTopic.value.employeeId === e.id) && (!activeBotId.value || activeBotId.value === e.id)));
 const available = computed(() => (props.myEmployees || []).filter((e) => !group.value?.employees.some((m) => m.id === e.id)));
 const invitable = computed(() => directory.value.filter((u) => !group.value?.users.some((m) => m.id === u.id)));
 // Both add rows always show, so users find them; when empty they say why.
@@ -142,9 +148,16 @@ function nearBottom() {
   return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 120;
 }
 let historyRequest = 0, scrollTop = 0;
-const groupPage = (id, query, taskId) => props.api(`/groups/${id}/messages?${query}${taskId ? `&topicTaskId=${encodeURIComponent(taskId)}` : ""}&stepSummaries=1`);
-// shortcut: keep the main chat and the last loaded topic, add a bounded cache if switching between multiple tasks becomes common.
-let mainHistory, topicHistory;
+const groupPage = (id, query, scope = {}) => {
+  const extra = scope.taskId
+    ? `&topicTaskId=${encodeURIComponent(scope.taskId)}`
+    : scope.employeeId
+      ? `&employeeId=${encodeURIComponent(scope.employeeId)}`
+      : "";
+  return props.api(`/groups/${id}/messages?${query}${extra}&stepSummaries=1`);
+};
+// shortcut: keep the main chat, last loaded topic, and last loaded bot capital view.
+let mainHistory, topicHistory, botHistory;
 function showHistory(page) {
   const previous = history.value, el = transcript.value;
   if (previous === page) return false;
@@ -161,9 +174,14 @@ async function restoreScroll(current, top) {
 }
 async function load(scroll = false) {
   if (!props.groupId) return;
-  const id = props.groupId, selection = requestedTopic.value, key = historyKey.value, request = ++historyRequest;
+  const id = props.groupId, selection = requestedTopic.value, botId = requestedBotId.value, key = historyKey.value, request = ++historyRequest;
+  const scope = selection?.taskId ? { taskId: selection.taskId } : botId ? { employeeId: botId } : {};
   const current = () => props.groupId === id && historyKey.value === key && historyRequest === request;
-  let page = key ? (topicHistory?.topic.taskId === key ? topicHistory : undefined) : mainHistory;
+  let page = selection?.taskId
+    ? (topicHistory?.topic?.taskId === selection.taskId ? topicHistory : undefined)
+    : botId
+      ? (botHistory?.botId === botId ? botHistory : undefined)
+      : mainHistory;
   const showing = () => props.groupId === id && historyKey.value === key && history.value === page;
   historyLoading.value = true;
   try {
@@ -174,15 +192,16 @@ async function load(scroll = false) {
       if (!current()) return;
     }
     const follow = nearBottom(), last = page?.messages.at(-1)?.seq;
-    const result = await groupPage(id, `limit=${CHAT_PAGE_SIZE}`, key);
+    const result = await groupPage(id, `limit=${CHAT_PAGE_SIZE}`, scope);
     if (!current()) return;
     // If more than a page arrived while away, fetch the gap rather than splicing two disjoint windows.
-    const delta = last && result.hasMore && result.messages[0]?.seq > last ? await groupPage(id, `after=${last}`, key) : null;
+    const delta = last && result.hasMore && result.messages[0]?.seq > last ? await groupPage(id, `after=${last}`, scope) : null;
     if (!current()) return;
     const stick = scroll || (follow && nearBottom() && !page?.loadingOlder);
     if (!page) {
-      page = shallowReactive({ topic: selection, messages: [], taskStatus: {}, taskMeta: {}, olderReferences: [], hasMore: false, loadingOlder: false, olderError: "", top: undefined });
-      if (key) topicHistory = page;
+      page = shallowReactive({ topic: selection, botId, messages: [], taskStatus: {}, taskMeta: {}, olderReferences: [], hasMore: false, loadingOlder: false, olderError: "", top: undefined });
+      if (selection?.taskId) topicHistory = page;
+      else if (botId) botHistory = page;
       else mainHistory = page;
     }
     const recent = delta ? mergeMessages(result.messages, delta.messages) : result.messages;
@@ -193,6 +212,10 @@ async function load(scroll = false) {
     page.taskMeta = { ...(prefix.length ? page.taskMeta : {}), ...result.taskMeta, ...delta?.taskMeta };
     group.value = (delta || result).group;
     edit.value = { name: group.value.name, bulletin: group.value.bulletin };
+    if (focusedBotId.value && !group.value.employees.some((e) => e.id === focusedBotId.value)) {
+      focusedBotId.value = "";
+      if (viewMode.value === "bot") viewMode.value = "main";
+    }
     const opened = showHistory(page);
     if (!key) {
       if (!settled) { settled = true; baseSeq = lastSeq.value; }
@@ -201,7 +224,8 @@ async function load(scroll = false) {
     if (opened || stick) await restoreScroll(opened ? showing : current, opened && !scroll ? page.top : undefined);
   } catch (e) {
     if (!current()) return;
-    if (key && [400, 403, 404].includes(e.status)) exitTask(true);
+    if (selection?.taskId && [400, 403, 404].includes(e.status)) exitTask(true);
+    else if (botId && [400, 403, 404].includes(e.status)) exitBot();
     throw e;
   } finally { if (current()) historyLoading.value = false; }
 }
@@ -209,10 +233,11 @@ async function loadOlder() {
   const page = history.value, el = transcript.value, id = props.groupId, before = page?.messages[0]?.seq;
   if (!page?.hasMore || page.loadingOlder || switching.value || !el || !before) return;
   const current = () => props.groupId === id && history.value === page && transcript.value === el && !switching.value;
+  const scope = page.topic?.taskId ? { taskId: page.topic.taskId } : page.botId ? { employeeId: page.botId } : {};
   page.loadingOlder = true;
   page.olderError = "";
   try {
-    const result = await groupPage(id, `before=${before}&limit=${CHAT_PAGE_SIZE}`, page.topic?.taskId);
+    const result = await groupPage(id, `before=${before}&limit=${CHAT_PAGE_SIZE}`, scope);
     if (!current() || page.messages[0]?.seq !== before) return;
     const top = el.getBoundingClientRect().top;
     // Measure at response time; the reader may have moved while the request was in flight.
@@ -241,7 +266,7 @@ function onScroll() {
 let readSeq = 0;
 async function markRead() {
   const id = props.groupId, last = messages.value.at(-1)?.seq || 0;
-  if (!id || activeTopic.value || historyKey.value || document.hidden || last <= readSeq) return;
+  if (!id || activeTopic.value || activeBotId.value || historyKey.value || document.hidden || last <= readSeq) return;
   readSeq = last;
   try { await props.api(`/groups/${id}/read`, "POST", {}); if (props.groupId === id) emit("read", id); } catch { readSeq = 0; }
 }
@@ -287,10 +312,20 @@ const { uploading, upload, paste } = useAttachmentInput(async (picked) => {
     if (props.groupId === id) target.attachments.push(...items);
   });
 });
+function commandTextForBot(text, botName, hasAttachments) {
+  if (!botName) return text;
+  const escaped = botName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (new RegExp(`(?:^|\\s)@${escaped}(?=$|[\\s,，。：:!?！？])`, "i").test(text)) return text;
+  if (/^\/new$/i.test(text) && !hasAttachments) return text;
+  const newPrefix = /^\/new\s+([\s\S]*)$/i.exec(text);
+  if (newPrefix) return `/new @${botName} ${newPrefix[1].trim()}`.trim();
+  return text ? `@${botName} ${text}` : `@${botName}`;
+}
 async function send() {
-  const target = composer.value, id = props.groupId, topicTaskId = activeTopic.value?.taskId;
-  const original = target.text, text = original.trim(), items = [...target.attachments], quote = target.quote, refs = [...(target.taskRefs || [])];
-  if ((!text && !items.length) || readonly.value || sending.value || uploading.value || switching.value) return;
+  const target = composer.value, id = props.groupId, topicTaskId = activeTopic.value?.taskId, targetBot = !topicTaskId ? activeBot.value : null;
+  const original = target.text, rawText = original.trim(), items = [...target.attachments], quote = target.quote, refs = [...(target.taskRefs || [])];
+  if ((!rawText && !items.length) || readonly.value || sending.value || uploading.value || switching.value) return;
+  const text = targetBot ? commandTextForBot(rawText, targetBot.name, items.length > 0) : rawText;
   sending.value = true;
   await run(async () => {
     // getRandomValues also works over LAN HTTP, where randomUUID is unavailable.
@@ -338,6 +373,27 @@ async function create() {
     emit("created", created.id);
   });
 }
+function exitBot() {
+  focusedBotId.value = "";
+  if (viewMode.value === "bot") chooseView("main");
+}
+function selectBot(employeeId) {
+  if (!employeeId) return;
+  if (focusedBotId.value === employeeId && viewMode.value === "bot" && !topic.value) {
+    exitBot();
+    return;
+  }
+  if (topic.value) emit("task-change", null);
+  mapFullscreen.value = false;
+  focusedBotId.value = employeeId;
+  if (!botDrafts.has(employeeId)) botDrafts.set(employeeId, emptyComposer());
+  chooseView("bot");
+  void nextTick(() => input.value?.focus());
+}
+function toggleMapFullscreen() {
+  if (!work.value || topic.value) return;
+  mapFullscreen.value = !mapFullscreen.value;
+}
 function exitTask(replace = false) {
   if (!topic.value) return;
   if (replace && topicHistory?.topic.taskId === topic.value.taskId) {
@@ -348,7 +404,7 @@ function exitTask(replace = false) {
 }
 function selectTopic(selection) {
   const same = topic.value?.taskId === selection.taskId && topic.value?.employeeId === selection.employeeId;
-  if (same) chooseView(viewMode.value === "topic" ? "main" : "topic");
+  if (same) chooseView(viewMode.value === "topic" ? (focusedBotId.value ? "bot" : "main") : "topic");
   else emit("task-change", selection);
 }
 function showTask(selection) {
@@ -357,8 +413,9 @@ function showTask(selection) {
     if (!topicDrafts.has(selection.taskId)) topicDrafts.set(selection.taskId, emptyComposer());
     panel.value = false;
     work.value = true;
+    mapFullscreen.value = false;
   }
-  chooseView(selection ? "topic" : "main");
+  chooseView(selection ? "topic" : (focusedBotId.value ? "bot" : "main"));
 }
 function openTask(message, taskId) {
   const meta = taskMeta.value[taskId] || workTaskLookup.value.get(taskId);
@@ -375,19 +432,24 @@ async function loadWork() {
   try { const result = await props.api(`/groups/${id}/tasks?stepSummaries=1`); if (props.groupId === id) workMembers.value = result.members; }
   finally { workLoading.value = false; }
 }
-function toggleWork() { work.value = !work.value; if (work.value) panel.value = false; }
+function toggleWork() {
+  work.value = !work.value;
+  if (work.value) panel.value = false;
+  else mapFullscreen.value = false;
+}
 watch(topic, showTask, { immediate: true, flush: "sync" });
-watch(panel, (open) => { if (open) work.value = false; });
+watch(panel, (open) => { if (open) { work.value = false; mapFullscreen.value = false; } });
 watch([() => props.groupId, historyKey], ([id], [previousId]) => {
   if (id !== previousId) {
-    historyRequest++; historyLoading.value = false; history.value = mainHistory = topicHistory = null;
+    historyRequest++; historyLoading.value = false; history.value = mainHistory = topicHistory = botHistory = null;
     readSeq = 0; settled = false; baseSeq = 0; newFrom.value = seenSeq(props.user?.id, id); markGone.value = false;
-    group.value = null; panel.value = false; work.value = roomy(); workMembers.value = []; topicDrafts.clear(); showTask(topic.value);
+    group.value = null; panel.value = false; work.value = roomy(); mapFullscreen.value = false; workMembers.value = []; focusedBotId.value = "";
+    topicDrafts.clear(); botDrafts.clear(); showTask(topic.value);
     mainComposer.text = ""; mainComposer.attachments = []; mainComposer.quote = undefined; mainComposer.taskRefs = [];
   }
   if (id) void run(load);
 });
-watch(work, (open) => { if (!open) exitTask(); });
+watch(work, (open) => { if (!open) { mapFullscreen.value = false; exitTask(); } });
 watch([work, () => props.groupId], ([open, id], [, prevId]) => { if (id && (open || id !== prevId)) void run(loadWork); }, { immediate: true });
 watch(() => props.revision, () => { void run(load); void run(loadWork); });
 watch(panel, (open) => { if (open && !directory.value.length) void loadDirectory(); });
@@ -417,20 +479,29 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
       <PageHeader :title="group?.name || '群聊'" :subtitle="group ? `${group.users.length} 位用户 · ${group.employees.length} 位热心市民` : ''">
         <template #title-extra><span v-if="group" class="header-avatar"><GroupAvatar :group="group" /></span></template>
         <button type="button" class="sm" :class="{ active: panel }" :aria-expanded="panel" @click="panel = !panel"><Icon name="users" :size="15" /><span class="hide-mobile">群成员与公告</span></button>
-        <button type="button" class="sm" :class="{ active: work }" :aria-expanded="work" @click="toggleWork"><Icon name="tasks" :size="15" /><span class="hide-mobile">工作面板</span></button>
+        <button type="button" class="sm" :class="{ active: work }" :aria-expanded="work" @click="toggleWork"><Icon name="globe" :size="15" /><span class="hide-mobile">疆域图</span></button>
       </PageHeader>
       <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
       <div class="group-body">
-        <section class="group-chat">
+        <section class="group-chat" :class="{ 'with-map': mapMode, collapsed: mapFullscreen && mapMode }">
           <nav v-if="topic" class="group-chat-tabs" aria-label="群聊视图">
-            <button type="button" :aria-pressed="!activeTopic" :aria-busy="historyLoading && switching && !historyKey" @click="chooseView('main')">{{ historyLoading && switching && !historyKey ? '加载主聊天…' : '主聊天' }}</button>
-            <button type="button" class="topic-tab" :aria-pressed="activeTopic?.taskId === topic.taskId" :aria-busy="historyLoading && switching && !!historyKey" :title="topicTitle" @click="chooseView('topic')"><span>{{ historyLoading && switching && historyKey ? '加载话题…' : '话题' }}</span><span v-if="topicTitle" class="topic-title">{{ topicTitle }}</span></button>
+            <button type="button" :aria-pressed="!activeTopic && !activeBotId" :aria-busy="historyLoading && switching && !historyKey" @click="chooseView('main')">{{ historyLoading && switching && !historyKey ? '加载主聊天…' : '主聊天' }}</button>
+            <button type="button" class="topic-tab" :aria-pressed="activeTopic?.taskId === topic.taskId" :aria-busy="historyLoading && switching && historyKey.startsWith('topic:')" :title="topicTitle" @click="chooseView('topic')"><span>{{ historyLoading && switching && historyKey.startsWith('topic:') ? '加载话题…' : '话题' }}</span><span v-if="topicTitle" class="topic-title">{{ topicTitle }}</span></button>
+          </nav>
+          <nav v-else-if="focusedBot" class="group-chat-tabs bot-filter-tabs" aria-label="治所指令视图">
+            <button type="button" :aria-pressed="!activeBotId" :aria-busy="historyLoading && switching && !historyKey" @click="exitBot">主聊天</button>
+            <button type="button" class="bot-tab" :aria-pressed="activeBotId === focusedBot.id" :aria-busy="historyLoading && switching && historyKey.startsWith('bot:')" @click="chooseView('bot')">
+              <span class="bot-tab-avatar"><EmployeeAvatar :employee-id="focusedBot.id" :name="focusedBot.name" :avatar="focusedBot.avatar" /></span>
+              <span class="topic-title">{{ historyLoading && switching && historyKey.startsWith('bot:') ? '加载治所消息…' : `${focusedBot.name} · 治所` }}</span>
+            </button>
+            <button type="button" class="icon sm bot-tab-close" aria-label="退出治所过滤" title="返回全部群聊" @click="exitBot"><Icon name="close" :size="13" /></button>
           </nav>
           <div ref="transcript" class="chat-scroll" aria-live="polite" :aria-busy="historyLoading && !history" @scroll.passive="onScroll">
             <div class="chat-column">
-              <div v-if="!activeTopic && group?.bulletin" class="group-bulletin"><Icon name="inbox" :size="14" /><div><strong>群公告</strong><p>{{ group.bulletin }}</p></div></div>
+              <div v-if="!activeTopic && !activeBotId && group?.bulletin" class="group-bulletin"><Icon name="inbox" :size="14" /><div><strong>群公告</strong><p>{{ group.bulletin }}</p></div></div>
               <div v-if="history?.hasMore" class="older-messages"><button type="button" class="ghost sm" :disabled="history.loadingOlder || switching" :title="history.olderError || undefined" @click="loadOlder">{{ history.loadingOlder ? '正在加载更早消息…' : history.olderError ? '加载失败，点击重试' : '加载更早消息' }}</button></div>
               <p v-if="activeTopic && !shown.length" class="group-notice">还没有关联消息，可以直接在此开始讨论。</p>
+              <p v-else-if="activeBot && !shown.length" class="group-notice">还没有与「{{ activeBot.name }}」相关的群聊消息，直接在下方输入指令即可发号施令。</p>
               <template v-for="({ message, continued, cards, topicContext }, index) in shown" :key="message.seq">
                 <p v-if="newAt > 0 && index === newAt" :class="markGone ? 'chat-new gone' : 'chat-new'" role="separator" aria-label="新消息"><span>新</span></p>
                 <p v-if="message.notice" class="group-notice" :data-message-seq="message.seq">{{ message.text }}</p>
@@ -447,19 +518,24 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
           </div>
           <p v-if="readonly" class="readonly-note"><Icon name="lock" :size="14" />只读账号只能查看群聊。</p>
           <form v-else class="chat-composer" @paste="paste" @submit.prevent="send">
+            <div v-if="activeBot && !activeTopic" class="bot-command-pill">
+              <span class="bot-command-badge">发令给 @{{ activeBot.name }}</span>
+              <span class="bot-command-tip">已过滤该成员全部消息，发送自动 @</span>
+              <button type="button" class="icon sm" aria-label="取消指定成员" @click="exitBot"><Icon name="close" :size="12" /></button>
+            </div>
             <ComposerTaskRefs :refs="taskRefs" @open="openRefTask" @remove="removeTaskRef" />
             <ComposerQuote v-if="quoted" :quote="quoted" @jump="jumpTo" @remove="quoted = undefined" />
             <div v-if="files.length" class="attachments"><button v-for="(file, index) in files" :key="index" type="button" :title="'移除 ' + file.name" @click="files.splice(index, 1)"><Icon :name="isImage(file) ? 'image' : 'file'" :size="12" />{{ file.name }}<Icon name="close" :size="12" /></button></div>
             <div class="composer-row">
               <input ref="fileInput" type="file" hidden multiple @change="upload" />
               <button type="button" class="icon attach" aria-label="添加附件" title="附件（可粘贴图片）" :disabled="uploading" @click="fileInput.click()"><Icon name="paperclip" /></button>
-              <MentionTextarea ref="input" v-model="draft" class="composer-input" :members="members" :tasks="groupTasks" :auto-grow="true" rows="1" maxlength="20000" :placeholder="activeTopic ? '回复当前任务话题，输入 # 可引用任务…' : '输入消息，可 @ 热心市民或 # 引用任务…'" @keydown="keydown" @pick-task="addTaskRef" />
+              <MentionTextarea ref="input" v-model="draft" class="composer-input" :members="members" :tasks="groupTasks" :auto-grow="true" rows="1" maxlength="20000" :placeholder="activeTopic ? '回复当前任务话题，输入 # 可引用任务…' : activeBot ? `直接对「${activeBot.name}」发号施令…` : '输入消息，可 @ 热心市民或 # 引用任务…'" @keydown="keydown" @pick-task="addTaskRef" />
               <button class="primary send" :disabled="(!draft.trim() && !files.length) || sending || uploading || switching" aria-label="发送" title="发送"><Icon name="send" :size="18" /></button>
             </div>
-            <p class="composer-hint">{{ activeTopic ? '发送到当前任务话题，同步显示在主聊天 · # 引用任务 · /new 用新任务执行' : '回复消息、@ 热心市民或 # 引用任务 · /new 用新任务执行' }} · Enter 发送 · Shift + Enter 换行</p>
+            <p class="composer-hint">{{ activeTopic ? '发送到当前任务话题，同步显示在主聊天 · # 引用任务 · /new 用新任务执行' : activeBot ? `直达「${activeBot.name}」治所 · 发送自动 @ · /new 用新任务执行` : '回复消息、@ 热心市民或 # 引用任务 · /new 用新任务执行' }} · Enter 发送 · Shift + Enter 换行</p>
           </form>
         </section>
-        <GroupWork v-if="work && group" :members="workMembers" :loading="workLoading" :api="api" :group-id="groupId" :focus="taskFocus" @select="selectTopic" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
+        <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :group-id="groupId" :focus="taskFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
         <aside v-if="panel && group" class="group-panel" aria-label="群成员与公告">
           <section>
             <h3>群公告</h3>
@@ -504,9 +580,19 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
 .header-avatar { display: inline-grid; width: 24px; height: 24px; border-radius: 6px; overflow: hidden; }
 .group-body { display: flex; flex: 1; min-height: 0; }
 .group-chat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--chat-surface, var(--surface)); }
+.group-chat.with-map { flex: none; width: clamp(296px, 28vw, 396px); max-width: 42%; }
+.group-chat.with-map .chat-column { padding: 12px 14px 8px; }
+.group-chat.with-map .chat-composer { width: calc(100% - 20px); margin: 0 auto 10px; }
+.group-chat.collapsed { display: none; }
 .group-chat-tabs { display: flex; flex: none; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); }
 .group-chat-tabs button { min-height: 28px; padding: 0 8px; border-color: transparent; background: transparent; font-size: 12px; }
 .group-chat-tabs button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.bot-tab { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 24rem; }
+.bot-tab-avatar { display: inline-grid; flex: none; width: 18px; height: 18px; border-radius: 5px; overflow: hidden; }
+.bot-tab-close { margin-left: auto; color: var(--muted); }
+.bot-command-pill { display: flex; align-items: center; gap: 6px; margin: 0 2px 4px; padding: 3px 6px 3px 8px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-text); font-size: 11px; }
+.bot-command-badge { font-weight: 700; white-space: nowrap; }
+.bot-command-tip { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .topic-tab { justify-content: start; min-width: 0; max-width: 42rem; }
 .topic-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
 .chat-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; }
@@ -562,6 +648,7 @@ legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
   .group-workspace { position: relative; }
 }
 @media (max-width: 767px) {
+  .group-chat.with-map { flex: 1; width: auto; max-width: none; }
   .chat-column { padding: 12px 12px 4px; }
   .chat-composer { width: calc(100% - 16px); margin: 0 8px max(8px, env(safe-area-inset-bottom, 0px)); border-radius: 12px; }
   .composer-input :deep(textarea) { font-size: 16px; }

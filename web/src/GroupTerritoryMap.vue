@@ -1,0 +1,2426 @@
+<script setup vapor>
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import Icon from "./Icon.vue";
+import { theme } from "./theme.js";
+import { taskDisplayTitle } from "./conversation.js";
+import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, shortTime, taskLabel } from "./task-status.js";
+import {
+  SQUARE_SIZE,
+  LIFECYCLE_TERRITORY_TINTS,
+  buildJunColorMap,
+  buildProvinces,
+  capitalNodeId,
+  computeGroupRealmLayout,
+  hash2,
+  indexJigsawCoverage,
+  joint,
+  junIdOf,
+  mapEdgeLabel,
+  mapStateLabel,
+  mapStateOf,
+  pieceOutline,
+} from "./group-map-engine.js";
+
+const props = defineProps({
+  group: Object,
+  members: { type: Array, default: () => [] },
+  loading: Boolean,
+  focusedBotId: { type: String, default: "" },
+  fullscreen: Boolean,
+});
+
+const emit = defineEmits(["select-task", "select-bot", "toggle-fullscreen", "open-search", "close"]);
+
+const stageEl = ref(null);
+const viewportEl = ref(null);
+const svgEl = ref(null);
+const activeFilter = ref("all");
+const focusedChainId = ref("");
+const focusedChainName = ref("");
+const showCuts = ref(true);
+const beaconsExpanded = ref(false);
+const statusNote = ref("");
+const localMode = ref(null); // null -> follows Vega global theme; "light" | "dark" -> manual override
+const mapMode = computed(() => localMode.value || (theme.value === "ink-dark" ? "dark" : "light"));
+
+const tooltip = ref({
+  show: false,
+  x: 0,
+  y: 0,
+  prov: "",
+  stateText: "",
+  stateKind: "",
+  title: "",
+  intel: "",
+  meta: "",
+  hint: "",
+});
+
+const cam = { x: 0, y: 0, scale: 1 };
+let pointerDown = false;
+let dragMoved = false;
+let suppressClickUntil = 0;
+let dragStart = { x: 0, y: 0, camX: 0, camY: 0 };
+let hasFittedOnce = false;
+let lastGroupId = "";
+let previousCells = new Map();
+let previousTaskSnapshot = new Map(); // taskId -> { status, title, d, cx, cy, provinceId }
+let lastLayout = null;
+let lastPieces = [];
+let lastPiecesKey = "";
+let noteTimer;
+let resizeObserver;
+let activeFlipCancel = null;
+let flipToken = 0;
+
+function cancelActiveFlip() {
+  flipToken++;
+  if (activeFlipCancel) {
+    activeFlipCancel();
+    activeFlipCancel = null;
+  }
+}
+
+function svgSnapshotStyles(mode) {
+  const dark = mode === "dark";
+  const vars = dark
+    ? `--rm-bg-void:#0b111c;--rm-bg-fog:rgba(148,163,184,0.028);--rm-ink-border:#05080f;--rm-road-base:#94a3b8;--rm-road-glow:#60a5fa;--rm-road-retry:#fbbf24;--rm-road-relay:#f472b6;--rm-warn:#f59e0b;`
+    : `--rm-bg-void:#e6decb;--rm-bg-fog:rgba(138,121,93,0.05);--rm-ink-border:#2c2620;--rm-road-base:#57534e;--rm-road-glow:#2563eb;--rm-road-retry:#d97706;--rm-road-relay:#be185d;--rm-warn:#c2510c;`;
+  return `
+    svg { ${vars} font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    * { animation: none !important; transition: none !important; }
+    .region-fog { fill: var(--rm-bg-fog); stroke: none; }
+    .region-tile.dimmed, .city-hit.dimmed, .capital-hit.dimmed { opacity: 0.2; }
+    .region-tile.tile-cancelled { opacity: 0.72; }
+    .city-hit.city-cancelled { opacity: 0.78; }
+    .jun-inner-ribbon { fill: none; stroke-width: 11; stroke-linejoin: round; stroke-linecap: round; opacity: 0.24; }
+    .zhou-inner-ribbon { fill: none; stroke-width: 22; stroke-linejoin: round; stroke-linecap: round; opacity: 0.26; }
+    .xian-seam { fill: none; stroke-width: 1.05; stroke-dasharray: 2.5 4.5; stroke-linejoin: round; }
+    .jun-border { fill: none; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+    .zhou-shadow { fill: none; stroke: rgba(0, 0, 0, 0.22); stroke-width: 6.5; stroke-linejoin: round; stroke-linecap: round; }
+    .zhou-ink { fill: none; stroke: var(--rm-ink-border); stroke-width: 4.4; stroke-linejoin: round; stroke-linecap: round; }
+    .zhou-core { fill: none; stroke-linejoin: round; stroke-linecap: round; }
+    .zhou-interstate-dots { fill: none; stroke: #fef9c3; stroke-width: 1.4; stroke-dasharray: 4 5; stroke-linejoin: round; stroke-linecap: round; opacity: 0.94; }
+    .march-road-under { fill: none; stroke: ${dark ? "rgba(0,0,0,0.28)" : "rgba(255,255,255,0.78)"}; stroke-width: 5.2; stroke-linecap: round; }
+    .march-road { fill: none; stroke: var(--rm-road-base); stroke-width: 2.4; stroke-linecap: round; }
+    .march-road.active { stroke: var(--rm-road-glow); stroke-width: 3; stroke-dasharray: 7 5; }
+    .march-road.retry { stroke: var(--rm-road-retry); stroke-dasharray: 4 4; }
+    .march-road.relay { stroke: var(--rm-road-relay); stroke-width: 2.6; stroke-dasharray: 6 4; }
+    .march-road.dimmed { opacity: 0.14; }
+    .beacon-ring { fill: none; stroke: var(--rm-warn); stroke-width: 2.4; opacity: 0.85; }
+    .capital-focus-ring { fill: none; stroke-width: 2.8; stroke-dasharray: 6 4; opacity: 0.92; }
+    .capital-pulse-ring { fill: none; stroke-width: 2.2; opacity: 0.85; }
+  `;
+}
+
+function serializeSvgSnapshot(svg, w, h, mode) {
+  const copy = svg.cloneNode(true);
+  copy.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  copy.setAttribute("width", String(w));
+  copy.setAttribute("height", String(h));
+  copy.removeAttribute("style");
+  const root = copy.querySelector("#worldRoot");
+  if (root) root.removeAttribute("clip-path");
+  copy.prepend(svgNode("style", {}, svgSnapshotStyles(mode)));
+  return new XMLSerializer().serializeToString(copy);
+}
+
+async function rasterizeSvgSnapshot(svgMarkup, w, h, bgColor) {
+  const img = new Image();
+  img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgMarkup);
+  await img.decode();
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return c;
+  ctx.fillStyle = bgColor;
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(img, 0, 0);
+  return c;
+}
+
+async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, origin, w, h, mode }) {
+  const vp = viewportEl.value;
+  if (!vp || !relevantPieces.length) return;
+  const bgColor = mode === "dark" ? "#0b111c" : "#e6decb";
+  let oldBmp, newBmp;
+  try {
+    [oldBmp, newBmp] = await Promise.all([
+      rasterizeSvgSnapshot(oldMarkup, w, h, bgColor),
+      rasterizeSvgSnapshot(newMarkup, w, h, bgColor),
+    ]);
+  } catch {
+    return;
+  }
+  if (token !== flipToken || !vp.isConnected) return;
+
+  const s = cam.scale;
+  const m = new DOMMatrix([s, 0, 0, s, cam.x, cam.y]);
+  const tiles = [];
+  for (const { x, y, d } of relevantPieces) {
+    const cx = cam.x + (x + 0.5) * SQUARE_SIZE * s;
+    const cy = cam.y + (y + 0.5) * SQUARE_SIZE * s;
+    const r = SQUARE_SIZE * s * 0.84;
+    if (cx + r < 0 || cy + r < 0 || cx - r > w || cy - r > h) continue;
+    const path = new Path2D();
+    path.addPath(new Path2D(d), m);
+    const delay = origin
+      ? Math.hypot((x + 0.5) * SQUARE_SIZE - origin.cx, (y + 0.5) * SQUARE_SIZE - origin.cy) * 1.65
+      : 0;
+    tiles.push({ path, cx, cy, r, delay });
+  }
+  if (!tiles.length) return;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  canvas.className = "jigsaw-flip-canvas";
+  canvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:12";
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const face = (img, { path, cx, cy, r }) => {
+    ctx.clip(path);
+    ctx.drawImage(img, cx - r, cy - r, 2 * r, 2 * r, cx - r, cy - r, 2 * r, 2 * r);
+  };
+  for (const tile of tiles) {
+    ctx.save();
+    face(oldBmp, tile);
+    ctx.restore();
+  }
+  vp.appendChild(canvas);
+
+  let rafId = 0;
+  let stopped = false;
+  const cleanup = () => {
+    stopped = true;
+    cancelAnimationFrame(rafId);
+    canvas.remove();
+  };
+  activeFlipCancel = cleanup;
+
+  const duration = 1020;
+  const start = performance.now();
+  const end = Math.max(...tiles.map((v) => v.delay)) + duration;
+  const socketFill = mode === "dark" ? "#262a31" : "#b7aa90";
+  const edgeFill = mode === "dark" ? "#343a46" : "#b5a88c";
+
+  const paint = (now) => {
+    if (stopped || token !== flipToken || !canvas.isConnected) return;
+    const elapsed = now - start;
+    if (elapsed >= end) {
+      cleanup();
+      if (activeFlipCancel === cleanup) activeFlipCancel = null;
+      return;
+    }
+    ctx.clearRect(0, 0, w, h);
+    const airborne = [];
+    for (const tile of tiles) {
+      const t = (elapsed - tile.delay) / duration;
+      if (t >= 1) continue;
+      ctx.save();
+      if (t <= 0) {
+        face(oldBmp, tile);
+      } else {
+        ctx.fillStyle = socketFill;
+        ctx.fill(tile.path);
+        airborne.push([tile, t]);
+      }
+      ctx.restore();
+    }
+    for (const [v, t] of airborne) {
+      const { path, cx, cy } = v;
+      const turn = Math.min(1, Math.max(0, (t - 0.18) / 0.48));
+      const height = Math.min(1, t / 0.18) * (1 - Math.min(1, Math.max(0, (t - 0.7) / 0.19)) ** 2.6);
+      const impact = t > 0.89 ? Math.sin(((t - 0.89) / 0.11) * Math.PI) : 0;
+      ctx.save();
+      ctx.translate(cx, cy - 33 * s * height);
+      ctx.scale(Math.max(0.022, Math.abs(Math.cos(Math.PI * turn))) * (1 + 0.05 * impact), 1 + 0.04 * height - 0.045 * impact);
+      ctx.translate(-cx, -cy);
+      ctx.shadowColor = mode === "dark" ? "rgba(0,0,0,0.62)" : "#49382577";
+      ctx.shadowBlur = 5 * height;
+      ctx.shadowOffsetY = 9 * height;
+      ctx.fillStyle = edgeFill;
+      ctx.fill(path);
+      ctx.shadowColor = "transparent";
+      face(turn < 0.5 ? oldBmp : newBmp, v);
+      ctx.restore();
+    }
+    rafId = requestAnimationFrame(paint);
+  };
+  rafId = requestAnimationFrame(paint);
+}
+
+function groupSeedOffset(groupId) {
+  if (!groupId) return 29;
+  let h = 29;
+  for (let i = 0; i < groupId.length; i++) h = (h * 31 + groupId.charCodeAt(i)) % 997;
+  return h || 29;
+}
+
+function loadPersistedCells(groupId) {
+  const map = new Map();
+  if (!groupId || typeof localStorage === "undefined") return map;
+  try {
+    const raw = JSON.parse(localStorage.getItem(`vega:group-map-cells:${groupId}`) || "null");
+    if (raw && typeof raw === "object") {
+      for (const [k, v] of Object.entries(raw)) {
+        if (v && Number.isInteger(v.q) && Number.isInteger(v.r)) map.set(k, { q: v.q, r: v.r });
+      }
+    }
+  } catch {}
+  return map;
+}
+
+function persistCells(groupId, cells) {
+  if (!groupId || typeof localStorage === "undefined") return;
+  try {
+    const obj = {};
+    for (const [k, v] of cells.entries()) obj[k] = { q: v.q, r: v.r };
+    localStorage.setItem(`vega:group-map-cells:${groupId}`, JSON.stringify(obj));
+  } catch {}
+}
+
+function taskNote(task) {
+  if (task.status === "waiting") return task.waiting || "等待补充信息";
+  if (task.status === "approval") return task.approval || "等待主公确认";
+  if (task.status === "failed") return task.error || task.summary || "执行受挫，点开查看详情";
+  if (task.status === "stopped") return task.summary || "任务已手动停止，可点开续做";
+  if (task.status === "cancelled") return task.summary || "任务已取消";
+  if (task.status === "sealed") return task.summary || "任务已封存归档（只读）";
+  return task.summary || task.progress?.at(-1)?.text || task.queueReason || "点击进入任务话题";
+}
+
+function requesterLabel(task) {
+  if (!task.requester) return "";
+  return task.requester.kind === "employee" ? `热心市民「${task.requester.name}」` : task.requester.name || "";
+}
+
+const provinces = computed(() =>
+  buildProvinces(props.members, props.group?.employees, props.group?.running),
+);
+
+const flatTasks = computed(() => {
+  const out = [];
+  for (const member of props.members || []) {
+    for (const task of member.tasks || []) {
+      const fullTitle = taskDisplayTitle(task);
+      out.push({
+        ...task,
+        provinceId: member.id,
+        fullTitle,
+        shortTitle: fullTitle.length > 13 ? fullTitle.slice(0, 12) + "…" : fullTitle,
+        intel: taskNote(task),
+        mapState: mapStateOf(task.status),
+      });
+    }
+  }
+  return out;
+});
+
+const chainNameById = computed(() => {
+  const map = new Map();
+  const roots = new Map();
+  for (const t of flatTasks.value) {
+    if (!t.chainId) continue;
+    const prev = roots.get(t.chainId);
+    if (!prev || (t.chainSeq ?? 999) < (prev.chainSeq ?? 999)) roots.set(t.chainId, t);
+  }
+  for (const [cid, root] of roots.entries()) {
+    const base = root.fullTitle.length > 10 ? root.fullTitle.slice(0, 9) + "…" : root.fullTitle;
+    map.set(cid, `${base}郡`);
+  }
+  return map;
+});
+
+const junNameOf = (task) => {
+  if (task.chainId && chainNameById.value.has(task.chainId)) return chainNameById.value.get(task.chainId);
+  const base = task.fullTitle.length > 10 ? task.fullTitle.slice(0, 9) + "…" : task.fullTitle;
+  return `${base}郡`;
+};
+
+const stats = computed(() => {
+  let active = 0;
+  let attention = 0;
+  let waiting = 0;
+  let ended = 0;
+  const juns = new Set();
+  for (const t of flatTasks.value) {
+    juns.add(junIdOf(t));
+    if (isRunningTask(t.status)) active++;
+    else if (needsAttention(t.status)) attention++;
+    else if (isWaitingTask(t.status)) waiting++;
+    else if (isEnded(t.status)) ended++;
+  }
+  return {
+    all: flatTasks.value.length,
+    active,
+    attention,
+    waiting,
+    ended,
+    juns: juns.size,
+  };
+});
+
+const beaconTasks = computed(() => {
+  const provById = new Map(provinces.value.map((p) => [p.id, p]));
+  return flatTasks.value
+    .filter((t) => t.mapState === "beacon")
+    .map((t) => ({ task: t, prov: provById.get(t.provinceId) }));
+});
+
+const visibleBeacons = computed(() =>
+  beaconsExpanded.value ? beaconTasks.value : beaconTasks.value.slice(0, 3),
+);
+
+const totalEndedHidden = computed(() =>
+  provinces.value.reduce((sum, p) => sum + (p.endedHidden || 0), 0),
+);
+
+function setTransientNote(text) {
+  clearTimeout(noteTimer);
+  statusNote.value = text;
+  if (text) {
+    noteTimer = setTimeout(() => {
+      if (statusNote.value === text) statusNote.value = "";
+    }, 5200);
+  }
+}
+
+function svgNode(tag, attrs = {}, text = null) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+  if (text !== null) el.textContent = text;
+  return el;
+}
+
+function frameBounds() {
+  const svg = svgEl.value;
+  if (!svg || !svg.clientWidth || !svg.clientHeight) return { x: -600, y: -400, width: 1200, height: 800 };
+  return {
+    x: -cam.x / cam.scale,
+    y: -cam.y / cam.scale,
+    width: svg.clientWidth / cam.scale,
+    height: svg.clientHeight / cam.scale,
+  };
+}
+
+function drawSeams(g, seedOffset) {
+  const b = frameBounds();
+  const x0 = Math.floor(b.x / SQUARE_SIZE) - 1;
+  const x1 = Math.ceil((b.x + b.width) / SQUARE_SIZE) + 1;
+  const y0 = Math.floor(b.y / SQUARE_SIZE) - 1;
+  const y1 = Math.ceil((b.y + b.height) / SQUARE_SIZE) + 1;
+  const span = `${seedOffset}:${x0}:${x1}:${y0}:${y1}`;
+  if (g.dataset.span === span) return;
+  g.dataset.span = span;
+  let d = "";
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const start = `M${x * SQUARE_SIZE} ${y * SQUARE_SIZE}`;
+      d += start + joint(x, y, true, seedOffset) + start + joint(x, y, false, seedOffset);
+    }
+  }
+  for (const p of g.children) p.setAttribute("d", d);
+}
+
+function applyTransform() {
+  const svg = svgEl.value;
+  if (!svg) return;
+  const cuts = svg.querySelector("#squareCuts");
+  if (cuts) drawSeams(cuts, groupSeedOffset(props.group?.id));
+  const root = svg.querySelector("#worldRoot");
+  if (root) {
+    root.setAttribute("transform", `translate(${cam.x.toFixed(1)}, ${cam.y.toFixed(1)}) scale(${cam.scale.toFixed(3)})`);
+  }
+}
+
+function fitCamera(layout) {
+  const vp = viewportEl.value;
+  if (!vp || !layout) return;
+  const rect = vp.getBoundingClientRect();
+  if (rect.width < 40 || rect.height < 40) return;
+  const shapes = [...layout.coords.values()];
+  if (!shapes.length) return;
+  const hasBeacons = beaconTasks.value.length > 0;
+  const leftSafe = hasBeacons && rect.width > 980 ? 310 : 40;
+  const rightSafe = 44;
+  const topSafe = 86;
+  const bottomSafe = 68;
+  const availW = Math.max(240, rect.width - leftSafe - rightSafe);
+  const availH = Math.max(200, rect.height - topSafe - bottomSafe);
+  const xs = shapes.flatMap((s) => s.allPts.map((v) => v.x));
+  const ys = shapes.flatMap((s) => s.allPts.map((v) => v.y));
+  const minX = Math.min(...xs) - 36;
+  const maxX = Math.max(...xs) + 36;
+  const minY = Math.min(...ys) - 62;
+  const maxY = Math.max(...ys) + 52;
+  const w = Math.max(120, maxX - minX);
+  const h = Math.max(120, maxY - minY);
+  const scale = Math.min(1.08, Math.max(0.42, Math.min(availW / w, availH / h)));
+  cam.scale = scale;
+  cam.x = leftSafe + availW / 2 - ((minX + maxX) / 2) * scale;
+  cam.y = topSafe + availH / 2 - ((minY + maxY) / 2) * scale;
+  applyTransform();
+}
+
+function flyTo(x, y, targetScale = 1.15) {
+  const vp = viewportEl.value;
+  if (!vp) return;
+  const rect = vp.getBoundingClientRect();
+  cam.scale = Math.min(2.2, Math.max(0.45, targetScale));
+  cam.x = rect.width / 2 - x * cam.scale;
+  cam.y = rect.height / 2 - y * cam.scale;
+  applyTransform();
+}
+
+function flyToTask(taskId) {
+  const pos = lastLayout?.coords.get(taskId);
+  if (pos) flyTo(pos.cx, pos.cy, Math.max(cam.scale, 1.12));
+}
+
+function openTask(task) {
+  if (performance.now() < suppressClickUntil) return;
+  hideTooltip();
+  emit("select-task", { employeeId: task.provinceId, taskId: task.id, title: task.fullTitle });
+}
+
+function selectBot(provinceId) {
+  if (performance.now() < suppressClickUntil) return;
+  hideTooltip();
+  emit("select-bot", provinceId);
+}
+
+function focusChain(chainId, chainName) {
+  if (!chainId) return;
+  if (focusedChainId.value === chainId) {
+    focusedChainId.value = "";
+    focusedChainName.value = "";
+  } else {
+    focusedChainId.value = chainId;
+    focusedChainName.value = chainName || chainId;
+  }
+  renderWorld({ refit: false });
+}
+
+function exitChainFocus() {
+  focusedChainId.value = "";
+  focusedChainName.value = "";
+  renderWorld({ refit: false });
+}
+
+function showTaskTooltip(task, prov, e) {
+  moveTooltip(e);
+  tooltip.value = {
+    ...tooltip.value,
+    show: true,
+    prov: `${prov?.name || "热心市民"} · ${junNameOf(task)}${task.chainSeq ? ` · #${task.chainSeq}` : ""}`,
+    stateText: mapStateLabel(task.status),
+    stateKind: task.mapState,
+    title: task.fullTitle,
+    intel: task.intel,
+    meta: [requesterLabel(task) ? `${requesterLabel(task)} 发起` : "", shortTime(task.createdAt)].filter(Boolean).join(" · "),
+    hint: "点击打开任务话题 ›",
+  };
+}
+
+function showCapitalTooltip(prov, provTasks, e) {
+  moveTooltip(e);
+  const running = provTasks.filter((t) => isRunningTask(t.status)).length;
+  const attention = provTasks.filter((t) => needsAttention(t.status)).length;
+  const done = provTasks.filter((t) => t.status === "done").length;
+  const isFocused = props.focusedBotId === prov.id;
+  tooltip.value = {
+    ...tooltip.value,
+    show: true,
+    prov: `${prov.name}州 · 治所${prov.mine ? " · 我的" : prov.ownerName ? ` · ${prov.ownerName}的` : ""}`,
+    stateText: prov.sleeping ? "睡眠中" : prov.running ? "正在回复" : isFocused ? "发令中" : "在线",
+    stateKind: prov.sleeping ? "stopped" : prov.running || isFocused ? "marching" : "captured",
+    title: `${prov.name} · 州治所`,
+    intel: provTasks.length
+      ? `管辖 ${provTasks.length} 个任务：进行中 ${running} · 待处理 ${attention} · 已完成 ${done}`
+      : "暂无任务，点击治所即可直接发号施令。",
+    meta: isFocused ? "当前群聊已过滤至该成员相关消息" : "点击将过滤群聊并自动 @ 该成员",
+    hint: isFocused ? "点击退出过滤 ›" : "点击直达发令 ›",
+  };
+}
+
+function moveTooltip(e) {
+  const stage = stageEl.value;
+  if (!stage) return;
+  const rect = stage.getBoundingClientRect();
+  const relX = e.clientX - rect.left;
+  const relY = e.clientY - rect.top;
+  const maxW = Math.max(12, rect.width - 296);
+  const maxH = Math.max(12, rect.height - 178);
+  tooltip.value.x = Math.max(12, Math.min(maxW, relX + 16));
+  tooltip.value.y = Math.max(12, Math.min(maxH, relY + 14));
+}
+
+function hideTooltip() {
+  tooltip.value.show = false;
+}
+
+function matchesFilter(task) {
+  if (focusedChainId.value && task.chainId !== focusedChainId.value) return false;
+  if (activeFilter.value === "all") return true;
+  if (activeFilter.value === "active") return isRunningTask(task.status);
+  if (activeFilter.value === "attention") return needsAttention(task.status);
+  if (activeFilter.value === "waiting") return isWaitingTask(task.status);
+  if (activeFilter.value === "ended") return isEnded(task.status);
+  return true;
+}
+
+function drawPatternDefs(defs, mode) {
+  const addHatch = (id, stroke, opacity, angle = 45, step = 10, cross = false) => {
+    const p = svgNode("pattern", {
+      id,
+      width: step,
+      height: step,
+      patternUnits: "userSpaceOnUse",
+      patternTransform: `rotate(${angle})`,
+    });
+    p.appendChild(svgNode("line", { x1: 0, y1: 0, x2: 0, y2: step, stroke, "stroke-width": 1.6, "stroke-opacity": opacity }));
+    if (cross) {
+      p.appendChild(svgNode("line", { x1: 0, y1: 0, x2: step, y2: 0, stroke, "stroke-width": 1.2, "stroke-opacity": opacity * 0.8 }));
+    }
+    defs.appendChild(p);
+  };
+  addHatch("hatch-stopped", mode === "dark" ? "#94a3b8" : "#64748b", mode === "dark" ? 0.28 : 0.24, 45, 11);
+  addHatch("hatch-cancelled", mode === "dark" ? "#78716c" : "#8c8273", mode === "dark" ? 0.24 : 0.22, -45, 13);
+  addHatch("hatch-sealed", mode === "dark" ? "#475569" : "#3f3a34", mode === "dark" ? 0.34 : 0.28, 45, 11, true);
+  addHatch("hatch-failed", mode === "dark" ? "#f87171" : "#dc2626", mode === "dark" ? 0.28 : 0.22, -45, 10);
+}
+
+function buildTopoFeatures(defs, layout, mode, seedOffset) {
+  const topo = svgNode("g", {
+    id: "watershed",
+    fill: "none",
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+  });
+  for (const [id, shape] of layout.coords.entries()) {
+    const r1 = hash2(`topo-kind:${id}`, seedOffset);
+    const ox = (hash2(`topo-x:${id}`, seedOffset) - 0.5) * 66;
+    const oy = (hash2(`topo-y:${id}`, seedOffset) - 0.5) * 52;
+    const x = shape.cx + ox;
+    const y = shape.cy + oy;
+    if (r1 < 0.36) {
+      const bend = "M-13 5 C-6 6 -5 0 0 -1 S8 0 13 -5";
+      const mark = svgNode("g", { transform: `translate(${x.toFixed(1)} ${y.toFixed(1)})` });
+      mark.appendChild(svgNode("path", { d: bend, stroke: mode === "dark" ? "#65bfc9" : "#60a5b4", "stroke-width": 3.8 }));
+      mark.appendChild(svgNode("path", { d: bend, stroke: "#d4f0e9", "stroke-width": 1 }));
+      topo.appendChild(mark);
+    } else {
+      const s = 0.72 + hash2(`topo-s:${id}`, seedOffset) * 0.36;
+      topo.appendChild(
+        svgNode("path", {
+          transform: `translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(${s.toFixed(2)})`,
+          d: "M-17 9 L-5 -9 L-2 -6 L2 -14 L20 9 M2 -14 L5 -3 L8 -1 L13 7",
+          fill: "currentColor",
+          "fill-opacity": 0.38,
+          stroke: "currentColor",
+          "stroke-width": 1.35,
+        }),
+      );
+    }
+  }
+  defs.appendChild(topo);
+}
+
+function renderWorld({ refit = false } = {}) {
+  const svg = svgEl.value;
+  if (!svg) return;
+
+  const provList = provinces.value;
+  const taskList = flatTasks.value;
+  const mode = mapMode.value;
+  const seedOffset = groupSeedOffset(props.group?.id);
+
+  if (!provList.length) {
+    svg.innerHTML = "";
+    lastLayout = null;
+    return;
+  }
+
+  const layout = computeGroupRealmLayout({
+    provinces: provList,
+    tasks: taskList,
+    seedOffset,
+    previousCells,
+  });
+  lastLayout = layout;
+  previousCells = layout.cellAssignments;
+  persistCells(props.group?.id, previousCells);
+
+  const junColors = buildJunColorMap(taskList, provList);
+  const { byProv, byJun, xianSeams, junBorders, interstate } = layout.borders;
+  const provById = new Map(provList.map((p) => [p.id, p]));
+  const tasksByProv = new Map(provList.map((p) => [p.id, []]));
+  for (const t of taskList) tasksByProv.get(t.provinceId)?.push(t);
+
+  // Re-index jigsaw pieces only when occupied tile keys change
+  const piecesKey = `${seedOffset}|${[...layout.coords.entries()].map(([id, s]) => `${id}:${s.key}`).join(",")}`;
+  if (piecesKey !== lastPiecesKey) {
+    lastPiecesKey = piecesKey;
+    const taskShapes = new Map();
+    for (const [id, s] of layout.coords.entries()) taskShapes.set(id, s);
+    lastPieces = indexJigsawCoverage(taskShapes, seedOffset);
+  }
+
+  svg.innerHTML = "";
+  const defs = svgNode("defs");
+  drawPatternDefs(defs, mode);
+
+  for (const [jid, jb] of byJun.entries()) {
+    const cp = svgNode("clipPath", { id: `clip-jun-${jid.replace(/[^a-zA-Z0-9_-]/g, "_")}` });
+    for (const d of jb.cellPaths) cp.appendChild(svgNode("path", { d }));
+    defs.appendChild(cp);
+  }
+  for (const prov of provList) {
+    const pb = byProv.get(prov.id);
+    if (!pb?.cellPaths.length) continue;
+    const cp = svgNode("clipPath", { id: `clip-zhou-${prov.id.replace(/[^a-zA-Z0-9_-]/g, "_")}` });
+    for (const d of pb.cellPaths) cp.appendChild(svgNode("path", { d }));
+    defs.appendChild(cp);
+  }
+
+  const addMarker = (id, color) => {
+    const m = svgNode("marker", {
+      id,
+      viewBox: "0 0 10 10",
+      refX: 8,
+      refY: 5,
+      markerWidth: 5.5,
+      markerHeight: 5.5,
+      orient: "auto-start-reverse",
+    });
+    m.appendChild(svgNode("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: color }));
+    defs.appendChild(m);
+  };
+  addMarker("arr-base", mode === "dark" ? "#94a3b8" : "#57534e");
+  addMarker("arr-active", mode === "dark" ? "#60a5fa" : "#2563eb");
+  addMarker("arr-retry", mode === "dark" ? "#fbbf24" : "#d97706");
+  addMarker("arr-relay", mode === "dark" ? "#f472b6" : "#be185d");
+  buildTopoFeatures(defs, layout, mode, seedOffset);
+  svg.appendChild(defs);
+
+  const root = svgNode("g", { id: "worldRoot" });
+  svg.appendChild(root);
+
+  if (refit || !hasFittedOnce) {
+    hasFittedOnce = true;
+    fitCamera(layout);
+  } else {
+    applyTransform();
+  }
+
+  // Layer 1: Surrounding Unclaimed Voronoi Hinterland
+  const fogLayer = svgNode("g");
+  for (const f of layout.fogShapes) {
+    fogLayer.appendChild(svgNode("path", { d: f.d, class: "region-fog", opacity: f.fade ? "0.42" : "0.85" }));
+  }
+  root.appendChild(fogLayer);
+
+  // Layer 2: Occupied Territories (Capitals + Task Counties)
+  const tileLayer = svgNode("g", { id: "county-colors" });
+
+  // 2a. Capital tiles (州治直辖区)
+  for (const prov of provList) {
+    const cid = capitalNodeId(prov.id);
+    const shape = layout.coords.get(cid);
+    if (!shape) continue;
+    const pal = prov[mode];
+    const isFocusedBot = props.focusedBotId === prov.id;
+    const dimmed = !!focusedChainId.value;
+    const path = svgNode("path", {
+      d: shape.d,
+      fill: pal.capitalFill,
+      stroke: isFocusedBot ? pal.border : pal.capitalFill,
+      "stroke-width": isFocusedBot ? 1.8 : 0.8,
+      class: `region-tile capital-tile ${dimmed ? "dimmed" : ""} ${isFocusedBot ? "selected-bot" : ""}`,
+    });
+    path.addEventListener("click", () => selectBot(prov.id));
+    path.addEventListener("mouseenter", (e) => showCapitalTooltip(prov, tasksByProv.get(prov.id) || [], e));
+    path.addEventListener("mousemove", moveTooltip);
+    path.addEventListener("mouseleave", hideTooltip);
+    tileLayer.appendChild(path);
+  }
+
+  // 2b. Task county tiles (任务城池)
+  for (const task of taskList) {
+    const shape = layout.coords.get(task.id);
+    if (!shape) continue;
+    const prov = provById.get(task.provinceId);
+    const jPal = junColors.get(junIdOf(task))[mode];
+    const st = task.mapState;
+    const lifecycleTint = LIFECYCLE_TERRITORY_TINTS[st]?.[mode];
+    const fillCol = lifecycleTint ? lifecycleTint.fill : jPal.fill;
+    const dimmed = !matchesFilter(task);
+
+    const path = svgNode("path", {
+      d: shape.d,
+      fill: fillCol,
+      stroke: fillCol,
+      "stroke-width": 0.7,
+      class: `region-tile ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "tile-cancelled" : ""}`,
+    });
+    path.addEventListener("click", () => openTask(task));
+    path.addEventListener("mouseenter", (e) => showTaskTooltip(task, prov, e));
+    path.addEventListener("mousemove", moveTooltip);
+    path.addEventListener("mouseleave", hideTooltip);
+    tileLayer.appendChild(path);
+
+    // Distinct cartographic hatch overlay for stopped / cancelled / sealed / failed territories
+    if (["stopped", "cancelled", "sealed", "failed"].includes(st)) {
+      tileLayer.appendChild(
+        svgNode("path", {
+          d: shape.d,
+          fill: `url(#hatch-${st})`,
+          "pointer-events": "none",
+          opacity: dimmed ? "0.18" : "1",
+        }),
+      );
+    }
+  }
+  root.appendChild(tileLayer);
+
+  // Layer 3: Clipped Inner Border Shading Ribbons (Paradox / Civ VI map feel)
+  const ribbonLayer = svgNode("g", { "pointer-events": "none" });
+  const sealedJunIds = new Set(
+    [...byJun.keys()].filter((jid) => {
+      const members = taskList.filter((t) => junIdOf(t) === jid);
+      return members.length > 0 && members.every((t) => t.mapState === "sealed");
+    }),
+  );
+  for (const [jid, jb] of byJun.entries()) {
+    if (!jb.outer.length || jb.isCapital) continue;
+    const jPal = junColors.get(jid)?.[mode];
+    if (!jPal) continue;
+    const safeId = jid.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const g = svgNode("g", { "clip-path": `url(#clip-jun-${safeId})` });
+    g.appendChild(
+      svgNode("path", {
+        d: jb.outer.join(" "),
+        class: "jun-inner-ribbon",
+        stroke: sealedJunIds.has(jid) ? (mode === "dark" ? "#1e293b" : "#575046") : jPal.ribbon,
+      }),
+    );
+    ribbonLayer.appendChild(g);
+  }
+  for (const prov of provList) {
+    const pb = byProv.get(prov.id);
+    if (!pb?.outer.length) continue;
+    const pal = prov[mode];
+    const safeId = prov.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const g = svgNode("g", { "clip-path": `url(#clip-zhou-${safeId})` });
+    g.appendChild(svgNode("path", { d: pb.outer.join(" "), class: "zhou-inner-ribbon", stroke: pal.ribbon }));
+    ribbonLayer.appendChild(g);
+  }
+  root.appendChild(ribbonLayer);
+
+  // Layer 3b: World-aligned Jigsaw Puzzle Seams
+  const cuts = svgNode("g", {
+    id: "squareCuts",
+    fill: "none",
+    opacity: showCuts.value ? "0.34" : "0",
+    "pointer-events": "none",
+    "aria-hidden": "true",
+  });
+  cuts.append(
+    svgNode("path", {
+      transform: "translate(1.2 1.2)",
+      stroke: "#fff",
+      "stroke-opacity": mode === "dark" ? 0.11 : 0.65,
+      "stroke-width": 1.9,
+    }),
+    svgNode("path", {
+      stroke: mode === "dark" ? "#dce8f6" : "#635744",
+      "stroke-opacity": 0.3,
+      "stroke-width": 1.8,
+    }),
+  );
+  root.appendChild(cuts);
+  drawSeams(cuts, seedOffset);
+
+  // Layer 3c: Conquered Topographic Watershed Inset (for completed tasks)
+  const taskById = new Map(taskList.map((t) => [t.id, t]));
+  const topoLayer = svgNode("g", { "pointer-events": "none" });
+
+  for (const p of lastPieces) {
+    const capturedOwners = p.owners.map((id) => taskById.get(id)).filter((t) => t && t.mapState === "captured");
+    if (!capturedOwners.length) continue;
+
+    const cid = `inset-${p.x}-${p.y}`;
+    const clip = svgNode("clipPath", { id: cid });
+    clip.appendChild(svgNode("path", { d: p.d }));
+    defs.appendChild(clip);
+
+    const inset = svgNode("g", { "clip-path": `url(#${cid})`, "pointer-events": "none", class: "terrain-inset" });
+    for (const task of capturedOwners) {
+      const pal = junColors.get(junIdOf(task))[mode];
+      const tid = `${cid}-${task.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+      const tc = svgNode("clipPath", { id: tid });
+      tc.appendChild(svgNode("path", { d: layout.coords.get(task.id).d }));
+      defs.appendChild(tc);
+      const territory = svgNode("g", { "clip-path": `url(#${tid})`, "data-owner": task.id });
+      territory.appendChild(svgNode("use", { href: "#watershed", color: pal.stroke }));
+      inset.appendChild(territory);
+    }
+    topoLayer.appendChild(inset);
+  }
+  root.appendChild(topoLayer);
+
+  // Layer 4: Crisp 3-Tier Fractal Borders (县界 -> 郡界 -> 州界 + 州际接壤国境)
+  const borderLayer = svgNode("g");
+  for (const s of xianSeams) {
+    const jPal = junColors.get(s.junId)?.[mode];
+    borderLayer.appendChild(
+      svgNode("path", {
+        d: s.pathStr,
+        class: "xian-seam",
+        stroke: jPal?.stroke || (mode === "dark" ? "#94a3b8" : "#78716c"),
+        "stroke-opacity": mode === "dark" ? "0.45" : "0.52",
+      }),
+    );
+  }
+  for (const jbPath of junBorders) {
+    borderLayer.appendChild(
+      svgNode("path", {
+        d: jbPath,
+        class: "jun-border",
+        stroke: mode === "dark" ? "rgba(226, 232, 240, 0.52)" : "rgba(44, 38, 32, 0.45)",
+      }),
+    );
+  }
+  for (const prov of provList) {
+    const pb = byProv.get(prov.id);
+    if (!pb?.outer.length) continue;
+    const pal = prov[mode];
+    const outerD = pb.outer.join(" ");
+    const isFocusedBot = props.focusedBotId === prov.id;
+    borderLayer.appendChild(svgNode("path", { d: outerD, class: "zhou-shadow" }));
+    borderLayer.appendChild(svgNode("path", { d: outerD, class: "zhou-ink" }));
+    borderLayer.appendChild(
+      svgNode("path", {
+        d: outerD,
+        class: "zhou-core",
+        stroke: pal.border,
+        "stroke-width": isFocusedBot ? 3.2 : 2.2,
+      }),
+    );
+  }
+  if (interstate.length) {
+    const interD = interstate.join(" ");
+    borderLayer.appendChild(svgNode("path", { d: interD, class: "zhou-ink" }));
+    borderLayer.appendChild(svgNode("path", { d: interD, class: "zhou-interstate-dots" }));
+  }
+
+  // Province Banners (州印铭牌 — clickable to focus that bot!)
+  for (const prov of provList) {
+    const pb = byProv.get(prov.id);
+    if (!pb || !pb.xs.length) continue;
+    const pal = prov[mode];
+    const avgX = pb.xs.reduce((s, v) => s + v, 0) / pb.xs.length;
+    const labelText = prov.name.length > 9 ? prov.name.slice(0, 8) + "…州" : `${prov.name}州`;
+    const bw = Math.max(126, Math.min(200, labelText.length * 12.5 + 48));
+    const isFocusedBot = props.focusedBotId === prov.id;
+    const by = pb.topY - 22;
+
+    const g = svgNode("g", {
+      transform: `translate(${avgX.toFixed(1)}, ${by.toFixed(1)})`,
+      class: `province-banner ${isFocusedBot ? "focused" : ""}`,
+      style: "cursor:pointer",
+    });
+    g.appendChild(
+      svgNode("rect", {
+        x: -bw / 2,
+        y: -15,
+        width: bw,
+        height: 30,
+        rx: 15,
+        fill: isFocusedBot
+          ? pal.crest
+          : mode === "dark"
+            ? "rgba(12, 18, 30, 0.96)"
+            : "rgba(255, 253, 248, 0.98)",
+        stroke: pal.border,
+        "stroke-width": isFocusedBot ? 2.6 : 2,
+      }),
+    );
+    g.appendChild(svgNode("circle", { cx: -bw / 2 + 18, cy: 0, r: 9.5, fill: isFocusedBot ? "#ffffff" : pal.crest }));
+    g.appendChild(
+      svgNode(
+        "text",
+        {
+          x: -bw / 2 + 18,
+          y: 3.5,
+          "text-anchor": "middle",
+          fill: isFocusedBot ? pal.crest : "#fff",
+          "font-size": 10.5,
+          "font-weight": 800,
+        },
+        prov.short,
+      ),
+    );
+    g.appendChild(
+      svgNode(
+        "text",
+        {
+          x: -bw / 2 + 34,
+          y: 4,
+          fill: isFocusedBot ? "#ffffff" : pal.text,
+          "font-size": 12,
+          "font-weight": 800,
+        },
+        labelText,
+      ),
+    );
+    g.addEventListener("click", () => selectBot(prov.id));
+    g.addEventListener("mouseenter", (e) => showCapitalTooltip(prov, tasksByProv.get(prov.id) || [], e));
+    g.addEventListener("mousemove", moveTooltip);
+    g.addEventListener("mouseleave", hideTooltip);
+    borderLayer.appendChild(g);
+  }
+  root.appendChild(borderLayer);
+
+  // Layer 5: Marching Routes & Cross-Province Relays
+  const roadLayer = svgNode("g");
+  function drawRoad({ from, to, kind, label, active, dimmed, onClick }) {
+    const dx = to.cx - from.cx;
+    const dy = to.cy - from.cy;
+    const dist = Math.hypot(dx, dy) || 1;
+    const x1 = from.cx + (dx / dist) * 32;
+    const y1 = from.cy + (dy / dist) * 32;
+    const x2 = to.cx - (dx / dist) * 38;
+    const y2 = to.cy - (dy / dist) * 38;
+    const mx = (x1 + x2) / 2;
+    const my = (y1 + y2) / 2;
+    const nx = -dy / dist;
+    const ny = dx / dist;
+    const curve = kind === "retry" ? 22 : kind === "relay" ? -20 : 14;
+    const cx = mx + nx * curve;
+    const cy = my + ny * curve;
+    const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    const isRetry = kind === "retry";
+    const isRelay = kind === "relay";
+
+    roadLayer.appendChild(svgNode("path", { d, class: `march-road-under ${dimmed ? "dimmed" : ""}` }));
+    roadLayer.appendChild(
+      svgNode("path", {
+        d,
+        class: `march-road ${isRelay ? "relay" : active ? "active" : ""} ${isRetry ? "retry" : ""} ${dimmed ? "dimmed" : ""}`,
+        "marker-end": isRelay ? "url(#arr-relay)" : isRetry ? "url(#arr-retry)" : active ? "url(#arr-active)" : "url(#arr-base)",
+      }),
+    );
+
+    const lx = 0.25 * x1 + 0.5 * cx + 0.25 * x2;
+    const ly = 0.25 * y1 + 0.5 * cy + 0.25 * y2;
+    const pw = label.length > 2 ? 56 : 40;
+    const pillG = svgNode("g", {
+      transform: `translate(${lx.toFixed(1)}, ${ly.toFixed(1)})`,
+      style: onClick ? "cursor:pointer" : "pointer-events:none",
+      opacity: dimmed ? "0.2" : "1",
+    });
+    const strokeCol = isRelay
+      ? mode === "dark"
+        ? "#f472b6"
+        : "#be185d"
+      : isRetry
+        ? "#d97706"
+        : active
+          ? "#2563eb"
+          : mode === "dark"
+            ? "#94a3b8"
+            : "#57534e";
+    pillG.appendChild(
+      svgNode("rect", {
+        x: -pw / 2,
+        y: -9,
+        width: pw,
+        height: 18,
+        rx: 9,
+        fill: mode === "dark" ? "#0f172a" : "#fffdf8",
+        stroke: strokeCol,
+        "stroke-width": 1.3,
+      }),
+    );
+    pillG.appendChild(
+      svgNode("text", { "text-anchor": "middle", y: 3.5, "font-size": 10, "font-weight": 700, fill: strokeCol }, label),
+    );
+    if (onClick) {
+      pillG.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onClick();
+      });
+    }
+    roadLayer.appendChild(pillG);
+  }
+
+  for (const task of taskList) {
+    if (!task.parentId || !layout.coords.has(task.parentId) || !layout.coords.has(task.id)) continue;
+    const from = layout.coords.get(task.parentId);
+    const to = layout.coords.get(task.id);
+    const st = task.mapState;
+    drawRoad({
+      from,
+      to,
+      kind: task.edgeKind || "follow_up",
+      label: mapEdgeLabel(task.edgeKind),
+      active: st === "marching" || st === "beacon",
+      dimmed: !matchesFilter(task) && !matchesFilter(taskById.get(task.parentId) || task),
+      onClick: task.chainId ? () => focusChain(task.chainId, junNameOf(task)) : null,
+    });
+  }
+  for (const rel of layout.relays) {
+    const from = layout.coords.get(rel.fromId);
+    const to = layout.coords.get(rel.toId);
+    if (!from || !to) continue;
+    const targetTask = taskById.get(rel.toId);
+    drawRoad({
+      from,
+      to,
+      kind: "relay",
+      label: rel.label,
+      active: true,
+      dimmed: !!focusedChainId.value || (targetTask ? !matchesFilter(targetTask) : false),
+    });
+  }
+  root.appendChild(roadLayer);
+
+  // Layer 6: Landmarks — Capitals (治所) & Task Cities (城池)
+  const landmarkLayer = svgNode("g");
+
+  // 6a. Bot State Capitals (治所)
+  for (const prov of provList) {
+    const pos = layout.coords.get(capitalNodeId(prov.id));
+    if (!pos) continue;
+    const pal = prov[mode];
+    const provTasks = tasksByProv.get(prov.id) || [];
+    const isFocusedBot = props.focusedBotId === prov.id;
+    const dimmed = !!focusedChainId.value;
+
+    const g = svgNode("g", {
+      transform: `translate(${pos.cx.toFixed(1)}, ${pos.cy.toFixed(1)})`,
+      class: `capital-hit ${dimmed ? "dimmed" : ""} ${isFocusedBot ? "active" : ""}`,
+      "data-map-bot-id": prov.id,
+    });
+
+    // Active command halo or replying pulse
+    if (isFocusedBot) {
+      g.appendChild(
+        svgNode("circle", {
+          cx: 0,
+          cy: -10,
+          r: 34,
+          class: "capital-focus-ring",
+          stroke: pal.border,
+        }),
+      );
+    } else if (prov.running) {
+      g.appendChild(
+        svgNode("circle", {
+          cx: 0,
+          cy: -10,
+          r: 30,
+          class: "capital-pulse-ring",
+          stroke: pal.border,
+        }),
+      );
+    }
+
+    const glyph = svgNode("g", { class: "city-glyph", transform: "translate(0, -10)" });
+    const strokeCol = mode === "dark" ? "#0f172a" : "#ffffff";
+    const palaceFill = prov.sleeping ? (mode === "dark" ? "#475569" : "#78716c") : pal.crest;
+    const roofAccent = mode === "dark" ? "#fde68a" : "#f59e0b";
+
+    // Shadow base + grand double-eaved state capital citadel (治所大殿)
+    glyph.appendChild(svgNode("ellipse", { cx: 0, cy: 19, rx: 27, ry: 8.5, fill: "rgba(0,0,0,0.24)" }));
+    glyph.appendChild(
+      svgNode("path", {
+        d: "M -25 17 L -25 2 L -20 2 L -20 -4 L -13 -4 L -13 -12 L -17 -12 L 0 -25 L 17 -12 L 13 -12 L 13 -4 L 20 -4 L 20 2 L 25 2 L 25 17 Z",
+        fill: palaceFill,
+        stroke: strokeCol,
+        "stroke-width": 2.2,
+        "stroke-linejoin": "round",
+      }),
+    );
+    // Golden ridge & roof line
+    glyph.appendChild(
+      svgNode("path", {
+        d: "M -15 -12 L 0 -24 L 15 -12",
+        fill: "none",
+        stroke: roofAccent,
+        "stroke-width": 2.4,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+      }),
+    );
+    // Palatial arch gate
+    glyph.appendChild(
+      svgNode("path", {
+        d: "M -5.5 17 L -5.5 7 A 5.5 5.5 0 0 1 5.5 7 L 5.5 17 Z",
+        fill: strokeCol,
+        opacity: 0.85,
+      }),
+    );
+    // Capital star / seal crest atop spire
+    glyph.appendChild(svgNode("circle", { cx: 0, cy: -28, r: 5.5, fill: roofAccent, stroke: strokeCol, "stroke-width": 1.3 }));
+    glyph.appendChild(
+      svgNode(
+        "text",
+        { x: 0, y: -25.2, "text-anchor": "middle", fill: "#1c1917", "font-size": 7.5, "font-weight": 900 },
+        "治",
+      ),
+    );
+    if (prov.sleeping) {
+      glyph.appendChild(svgNode("circle", { cx: 20, cy: -16, r: 7.5, fill: "#64748b", stroke: "#fff", "stroke-width": 1.4 }));
+      glyph.appendChild(
+        svgNode("text", { x: 20, y: -12.8, "text-anchor": "middle", fill: "#fff", "font-size": 8.5, "font-weight": 800 }, "眠"),
+      );
+    } else if (prov.running) {
+      glyph.appendChild(svgNode("circle", { cx: 20, cy: -16, r: 7.5, fill: "#2563eb", stroke: "#fff", "stroke-width": 1.4 }));
+      glyph.appendChild(
+        svgNode("text", { x: 20, y: -12.8, "text-anchor": "middle", fill: "#fff", "font-size": 8.5, "font-weight": 800 }, "令"),
+      );
+    }
+    g.appendChild(glyph);
+
+    // Capital Nameplate
+    const capTitle = prov.name.length > 9 ? prov.name.slice(0, 8) + "…" : prov.name;
+    const plateW = Math.max(122, Math.min(168, capTitle.length * 12 + 54));
+    g.appendChild(
+      svgNode("rect", {
+        x: -plateW / 2,
+        y: 14,
+        width: plateW,
+        height: 28,
+        rx: 8,
+        fill: isFocusedBot
+          ? pal.crest
+          : mode === "dark"
+            ? "rgba(12, 18, 30, 0.96)"
+            : "rgba(255, 252, 244, 0.98)",
+        stroke: pal.border,
+        "stroke-width": isFocusedBot ? 2.2 : 1.7,
+      }),
+    );
+    g.appendChild(
+      svgNode(
+        "text",
+        {
+          x: 0,
+          y: 27,
+          "text-anchor": "middle",
+          fill: isFocusedBot ? "#ffffff" : mode === "dark" ? "#f8fafc" : "#1c1917",
+          "font-size": 11.5,
+          "font-weight": 800,
+        },
+        capTitle,
+      ),
+    );
+    g.appendChild(
+      svgNode(
+        "text",
+        {
+          x: 0,
+          y: 38.5,
+          "text-anchor": "middle",
+          fill: isFocusedBot ? "rgba(255,255,255,0.88)" : pal.text,
+          "font-size": 9,
+          "font-weight": 700,
+        },
+        isFocusedBot ? "已选中 · 发号施令中" : `治所 · ${provTasks.length} 城 · 点击发令`,
+      ),
+    );
+
+    g.addEventListener("click", () => selectBot(prov.id));
+    g.addEventListener("mouseenter", (e) => showCapitalTooltip(prov, provTasks, e));
+    g.addEventListener("mousemove", moveTooltip);
+    g.addEventListener("mouseleave", hideTooltip);
+    landmarkLayer.appendChild(g);
+  }
+
+  // 6b. Task Cities (任务城池)
+  for (const task of taskList) {
+    const pos = layout.coords.get(task.id);
+    if (!pos) continue;
+    const prov = provById.get(task.provinceId);
+    const jPal = junColors.get(junIdOf(task))[mode];
+    const st = task.mapState;
+    const lifecycleTint = LIFECYCLE_TERRITORY_TINTS[st]?.[mode];
+    const dimmed = !matchesFilter(task);
+
+    const g = svgNode("g", {
+      transform: `translate(${pos.cx.toFixed(1)}, ${pos.cy.toFixed(1)})`,
+      class: `city-hit ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "city-cancelled" : ""}`,
+      "data-map-task-id": task.id,
+    });
+
+    if (st === "beacon") {
+      g.appendChild(svgNode("circle", { cx: 0, cy: -10, r: 28, class: "beacon-ring" }));
+    }
+
+    const glyph = svgNode("g", { class: "city-glyph", transform: "translate(0, -10)" });
+    const castleFill = lifecycleTint
+      ? lifecycleTint.castle
+      : st === "camped"
+        ? mode === "dark"
+          ? "#475569"
+          : "#78716c"
+        : jPal.castle;
+    const castleStroke = mode === "dark" ? "#0f172a" : "#ffffff";
+
+    glyph.appendChild(svgNode("ellipse", { cx: 0, cy: 17, rx: 22, ry: 7, fill: "rgba(0,0,0,0.2)" }));
+
+    if (st === "camped") {
+      // War tent (扎营待命)
+      glyph.appendChild(
+        svgNode("path", {
+          d: "M -18 14 L 0 -12 L 18 14 Z",
+          fill: castleFill,
+          stroke: castleStroke,
+          "stroke-width": 2,
+          "stroke-linejoin": "round",
+        }),
+      );
+      glyph.appendChild(svgNode("path", { d: "M -5 14 L 0 2 L 5 14 Z", fill: castleStroke, opacity: 0.55 }));
+    } else if (st === "cancelled") {
+      // Abandoned ruins (撤军弃城)
+      glyph.appendChild(
+        svgNode("path", {
+          d: "M -18 14 L -18 -2 L -11 -2 L -11 4 L -4 -6 L 4 2 L 10 -4 L 18 4 L 18 14 Z",
+          fill: castleFill,
+          stroke: castleStroke,
+          "stroke-width": 1.8,
+          "stroke-linejoin": "round",
+          opacity: 0.78,
+        }),
+      );
+    } else if (st === "stopped") {
+      // Halted camp bastion (休兵停驻)
+      glyph.appendChild(
+        svgNode("path", {
+          d: "M -17 15 L -17 -4 L -10 -4 L -10 -8 L 10 -8 L 10 -4 L 17 -4 L 17 15 Z",
+          fill: castleFill,
+          stroke: castleStroke,
+          "stroke-width": 2,
+          "stroke-linejoin": "round",
+        }),
+      );
+      glyph.appendChild(svgNode("rect", { x: -4.5, y: 3, width: 3.2, height: 8, rx: 1, fill: castleStroke, opacity: 0.85 }));
+      glyph.appendChild(svgNode("rect", { x: 1.3, y: 3, width: 3.2, height: 8, rx: 1, fill: castleStroke, opacity: 0.85 }));
+    } else if (st === "sealed") {
+      // Sealed archive fortress (已封存)
+      glyph.appendChild(
+        svgNode("path", {
+          d: "M -19 15 L -19 -5 L -12 -11 L 12 -11 L 19 -5 L 19 15 Z",
+          fill: castleFill,
+          stroke: mode === "dark" ? "#64748b" : "#d6cec0",
+          "stroke-width": 1.8,
+          "stroke-linejoin": "round",
+        }),
+      );
+      glyph.appendChild(svgNode("rect", { x: -5, y: 3, width: 10, height: 12, rx: 2, fill: mode === "dark" ? "#94a3b8" : "#d6cec0", opacity: 0.55 }));
+    } else if (st === "failed") {
+      // Breached tower (攻城受挫)
+      glyph.appendChild(
+        svgNode("path", {
+          d: "M -18 15 L -18 -7 L -10 -7 L -7 -1 L -2 -10 L 5 -3 L 10 -9 L 18 -4 L 18 15 Z",
+          fill: castleFill,
+          stroke: castleStroke,
+          "stroke-width": 2,
+          "stroke-linejoin": "round",
+        }),
+      );
+      glyph.appendChild(svgNode("path", { d: "M -4 15 L -4 6 A 4 4 0 0 1 4 6 L 4 15 Z", fill: castleStroke, opacity: 0.72 }));
+    } else if (task.chainSeq === 1 || !task.parentId) {
+      // Primary castle (主城)
+      glyph.appendChild(
+        svgNode("path", {
+          d: "M -22 15 L -22 -4 L -16 -4 L -16 -9 L -10 -9 L -10 -4 L -6 -4 L -6 -16 L 6 -16 L 6 -4 L 10 -4 L 10 -9 L 16 -9 L 16 -4 L 22 -4 L 22 15 Z",
+          fill: castleFill,
+          stroke: castleStroke,
+          "stroke-width": 2,
+          "stroke-linejoin": "round",
+        }),
+      );
+      glyph.appendChild(svgNode("path", { d: "M -4 15 L -4 6 A 4 4 0 0 1 4 6 L 4 15 Z", fill: castleStroke, opacity: 0.78 }));
+    } else {
+      // County fortress (分城)
+      glyph.appendChild(
+        svgNode("path", {
+          d: "M -17 15 L -17 -6 L -11 -6 L -11 -11 L -5 -11 L -5 -6 L 5 -6 L 5 -11 L 11 -11 L 11 -6 L 17 -6 L 17 15 Z",
+          fill: castleFill,
+          stroke: castleStroke,
+          "stroke-width": 2,
+          "stroke-linejoin": "round",
+        }),
+      );
+      glyph.appendChild(svgNode("rect", { x: -3.5, y: 4, width: 7, height: 11, rx: 3.5, fill: castleStroke, opacity: 0.75 }));
+    }
+
+    // Status emblem above city
+    if (st === "beacon") {
+      glyph.appendChild(
+        svgNode("path", {
+          d: "M 0 -32 C 4 -26, 8 -23, 8 -18 C 8 -13.5, 4.5 -10, 0 -10 C -4.5 -10, -8 -13.5, -8 -18 C -8 -23, -3 -26, 0 -32 Z",
+          fill: "#ef4444",
+          stroke: "#fef08a",
+          "stroke-width": 1.6,
+        }),
+      );
+    } else if (st === "captured") {
+      glyph.appendChild(
+        svgNode("path", {
+          d: "M 0 -16 L 0 -30 L 13 -25.5 L 0 -21",
+          fill: "#16a34a",
+          stroke: "#fff",
+          "stroke-width": 1.4,
+          "stroke-linejoin": "round",
+        }),
+      );
+    } else if (st === "marching") {
+      glyph.appendChild(svgNode("circle", { cx: 14, cy: -16, r: 7.5, fill: "#2563eb", stroke: "#fff", "stroke-width": 1.6 }));
+      glyph.appendChild(
+        svgNode("text", { x: 14, y: -12.5, "text-anchor": "middle", fill: "#fff", "font-size": 9, "font-weight": 800 }, "攻"),
+      );
+    } else if (st === "sealed") {
+      glyph.appendChild(
+        svgNode("rect", { x: -8.5, y: -28, width: 17, height: 17, rx: 3.5, fill: "#6b1d28", stroke: "#d6c5a3", "stroke-width": 1.3 }),
+      );
+      glyph.appendChild(
+        svgNode("text", { x: 0, y: -16, "text-anchor": "middle", fill: "#f5e6c8", "font-size": 10, "font-weight": 900 }, "封"),
+      );
+    } else if (st === "stopped") {
+      glyph.appendChild(svgNode("circle", { cx: 14, cy: -14, r: 7.5, fill: "#64748b", stroke: "#fff", "stroke-width": 1.5 }));
+      glyph.appendChild(
+        svgNode("text", { x: 14, y: -10.5, "text-anchor": "middle", fill: "#fff", "font-size": 8.8, "font-weight": 800 }, "停"),
+      );
+    } else if (st === "cancelled") {
+      glyph.appendChild(svgNode("circle", { cx: 14, cy: -12, r: 7.5, fill: "#78716c", stroke: "#fff", "stroke-width": 1.4 }));
+      glyph.appendChild(
+        svgNode("text", { x: 14, y: -8.5, "text-anchor": "middle", fill: "#fff", "font-size": 8.8, "font-weight": 800 }, "撤"),
+      );
+    } else if (st === "failed") {
+      glyph.appendChild(svgNode("circle", { cx: 14, cy: -15, r: 8, fill: "#dc2626", stroke: "#fef2f2", "stroke-width": 1.5 }));
+      glyph.appendChild(
+        svgNode("text", { x: 14, y: -11.3, "text-anchor": "middle", fill: "#fff", "font-size": 10.5, "font-weight": 900 }, "!"),
+      );
+    }
+
+    if (task.chainSeq) {
+      glyph.appendChild(
+        svgNode("circle", {
+          cx: -19,
+          cy: -14,
+          r: 9,
+          fill: mode === "dark" ? "#0f172a" : "#fffdf8",
+          stroke: jPal.stroke,
+          "stroke-width": 1.5,
+        }),
+      );
+      glyph.appendChild(
+        svgNode("text", { x: -19, y: -10.5, "text-anchor": "middle", fill: jPal.label, "font-size": 9.5, "font-weight": 800 }, `#${task.chainSeq}`),
+      );
+    }
+    g.appendChild(glyph);
+
+    // City Nameplate
+    const prog = st === "marching" ? planProgress(task.plan) : null;
+    const plateW = 136;
+    const plateH = prog ? 32 : 25;
+    const plateStroke =
+      st === "beacon"
+        ? "#d97706"
+        : st === "marching"
+          ? "#2563eb"
+          : st === "failed"
+            ? "#dc2626"
+            : st === "sealed"
+              ? mode === "dark"
+                ? "#475569"
+                : "#575046"
+              : mode === "dark"
+                ? "rgba(148,163,184,0.34)"
+                : "rgba(120,102,74,0.34)";
+    const plateFill =
+      st === "sealed"
+        ? mode === "dark"
+          ? "rgba(15, 20, 30, 0.94)"
+          : "rgba(232, 226, 214, 0.95)"
+        : mode === "dark"
+          ? "rgba(12, 18, 30, 0.92)"
+          : "rgba(255, 253, 248, 0.96)";
+    g.appendChild(
+      svgNode("rect", {
+        x: -plateW / 2,
+        y: 12,
+        width: plateW,
+        height: plateH,
+        rx: 7,
+        fill: plateFill,
+        stroke: plateStroke,
+        "stroke-width": st === "beacon" || st === "failed" ? 1.6 : 1.1,
+        ...(st === "stopped" || st === "cancelled" ? { "stroke-dasharray": "4 2.5" } : {}),
+      }),
+    );
+    g.appendChild(
+      svgNode(
+        "text",
+        {
+          x: 0,
+          y: 28,
+          "text-anchor": "middle",
+          fill:
+            st === "cancelled" || st === "sealed"
+              ? mode === "dark"
+                ? "#94a3b8"
+                : "#57534e"
+              : mode === "dark"
+                ? "#f8fafc"
+                : "#1c1917",
+          "font-size": 11,
+          "font-weight": 700,
+          ...(st === "cancelled" ? { "text-decoration": "line-through" } : {}),
+        },
+        task.shortTitle,
+      ),
+    );
+
+    if (prog) {
+      const pct = Math.max(12, prog.percent);
+      g.appendChild(svgNode("rect", { x: -46, y: 34, width: 92, height: 4, rx: 2, fill: mode === "dark" ? "#334155" : "#e2e8f0" }));
+      g.appendChild(svgNode("rect", { x: -46, y: 34, width: (92 * pct) / 100, height: 4, rx: 2, fill: "#2563eb" }));
+    }
+
+    if (st === "beacon" && !dimmed) {
+      const brief = task.intel.length > 14 ? task.intel.slice(0, 13) + "…" : task.intel;
+      g.appendChild(
+        svgNode("rect", { x: -68, y: 41, width: 136, height: 19, rx: 9.5, fill: "#f59e0b", stroke: "#fef3c7", "stroke-width": 1.1 }),
+      );
+      g.appendChild(
+        svgNode("text", { x: 0, y: 53.5, "text-anchor": "middle", fill: "#111827", "font-size": 9.8, "font-weight": 800 }, `🔥 ${brief}`),
+      );
+    }
+
+    g.addEventListener("click", () => openTask(task));
+    g.addEventListener("mouseenter", (e) => showTaskTooltip(task, prov, e));
+    g.addEventListener("mousemove", moveTooltip);
+    g.addEventListener("mouseleave", hideTooltip);
+    landmarkLayer.appendChild(g);
+  }
+  root.appendChild(landmarkLayer);
+}
+
+function diffAndRender(refit = false) {
+  const gid = props.group?.id || "";
+  if (gid !== lastGroupId) {
+    cancelActiveFlip();
+    lastGroupId = gid;
+    hasFittedOnce = false;
+    focusedChainId.value = "";
+    focusedChainName.value = "";
+    previousCells = loadPersistedCells(gid);
+    previousTaskSnapshot = new Map();
+    lastPiecesKey = "";
+  }
+
+  const nextTasks = flatTasks.value;
+  const hadBaseline = previousTaskSnapshot.size > 0 || hasFittedOnce;
+  const addedIds = new Set();
+  const capturedIds = new Set();
+  const statusChangedIds = new Set();
+  const removedIds = new Set();
+  const vanishedShapes = [];
+  const nextIds = new Set(nextTasks.map((t) => t.id));
+
+  if (hadBaseline) {
+    for (const t of nextTasks) {
+      const prev = previousTaskSnapshot.get(t.id);
+      if (!prev) {
+        addedIds.add(t.id);
+      } else if (prev.status !== t.status) {
+        if (t.status === "done") capturedIds.add(t.id);
+        else statusChangedIds.add(t.id);
+      }
+    }
+    for (const [oldId, prev] of previousTaskSnapshot.entries()) {
+      if (!nextIds.has(oldId)) {
+        removedIds.add(oldId);
+        vanishedShapes.push(prev);
+      }
+    }
+  }
+
+  const changedIds = new Set([...addedIds, ...capturedIds, ...statusChangedIds, ...removedIds]);
+  const svg = svgEl.value;
+  const mode = mapMode.value;
+  const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const canFlip =
+    hadBaseline &&
+    changedIds.size > 0 &&
+    !refit &&
+    !reducedMotion &&
+    !!svg &&
+    svg.clientWidth > 40 &&
+    svg.clientHeight > 40 &&
+    typeof Path2D !== "undefined" &&
+    typeof DOMMatrix !== "undefined" &&
+    typeof XMLSerializer !== "undefined";
+
+  let oldMarkup = "";
+  let beforePieces = [];
+  let snapW = 0;
+  let snapH = 0;
+  if (canFlip) {
+    cancelActiveFlip();
+    snapW = svg.clientWidth;
+    snapH = svg.clientHeight;
+    beforePieces = [...lastPieces];
+    oldMarkup = serializeSvgSnapshot(svg, snapW, snapH, mode);
+  } else {
+    cancelActiveFlip();
+  }
+
+  renderWorld({ refit: refit || !hasFittedOnce });
+
+  // Trigger unified 3D jigsaw tile-flip transition for ALL territory changes (add, status change, seal, stop, cancel, fail, delete)
+  if (canFlip && oldMarkup && svg) {
+    const relevantMap = new Map();
+    for (const p of [...beforePieces, ...lastPieces]) {
+      if (p.owners.some((id) => changedIds.has(id))) relevantMap.set(p.key, p);
+    }
+    const relevantPieces = [...relevantMap.values()];
+    if (relevantPieces.length) {
+      const firstAddedOrChanged = [...addedIds, ...capturedIds, ...statusChangedIds].find((id) => lastLayout?.coords.has(id));
+      const origin = firstAddedOrChanged
+        ? lastLayout.coords.get(firstAddedOrChanged)
+        : vanishedShapes.find((v) => v.cx || v.cy) || null;
+      const newMarkup = serializeSvgSnapshot(svg, snapW, snapH, mode);
+      const token = ++flipToken;
+      void playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, origin, w: snapW, h: snapH, mode });
+    }
+  }
+
+  // Update snapshot with fresh geometries so future deletions can show vanishing ghost
+  const freshSnap = new Map();
+  for (const t of nextTasks) {
+    const shape = lastLayout?.coords.get(t.id);
+    freshSnap.set(t.id, {
+      status: t.status,
+      title: t.shortTitle,
+      d: shape?.d || "",
+      cx: shape?.cx || 0,
+      cy: shape?.cy || 0,
+      provinceId: t.provinceId,
+    });
+  }
+  previousTaskSnapshot = freshSnap;
+
+  // Announce meaningful territory lifecycle events using clear Vega status labels
+  if (addedIds.size) {
+    const first = nextTasks.find((t) => addedIds.has(t.id));
+    setTransientNote(addedIds.size > 1 ? `新增 ${addedIds.size} 个任务` : `新增任务「${first?.shortTitle || ""}」`);
+  } else if (capturedIds.size) {
+    const first = nextTasks.find((t) => capturedIds.has(t.id));
+    setTransientNote(capturedIds.size > 1 ? `${capturedIds.size} 个任务已完成` : `已完成「${first?.shortTitle || ""}」`);
+  } else if (vanishedShapes.length) {
+    setTransientNote(
+      vanishedShapes.length > 1
+        ? `已删除 ${vanishedShapes.length} 个任务，领地已退还`
+        : `已删除「${vanishedShapes[0].title}」，领地已退还`,
+    );
+  } else if (statusChangedIds.size) {
+    const first = nextTasks.find((t) => statusChangedIds.has(t.id));
+    if (first) setTransientNote(`${taskLabel(first.status)} · 「${first.shortTitle}」`);
+  }
+}
+
+// Pan & Zoom handlers
+function onPointerDown(e) {
+  if (e.button !== 0) return;
+  pointerDown = true;
+  dragMoved = false;
+  dragStart = { x: e.clientX, y: e.clientY, camX: cam.x, camY: cam.y };
+}
+function onPointerMove(e) {
+  if (!pointerDown) return;
+  const dx = e.clientX - dragStart.x;
+  const dy = e.clientY - dragStart.y;
+  if (!dragMoved && Math.hypot(dx, dy) > 5) {
+    dragMoved = true;
+    cancelActiveFlip();
+    hideTooltip();
+    viewportEl.value?.classList.add("dragging");
+  }
+  if (dragMoved) {
+    cam.x = dragStart.camX + dx;
+    cam.y = dragStart.camY + dy;
+    applyTransform();
+  }
+}
+function onPointerUp() {
+  if (pointerDown && dragMoved) suppressClickUntil = performance.now() + 90;
+  pointerDown = false;
+  dragMoved = false;
+  viewportEl.value?.classList.remove("dragging");
+}
+function onWheel(e) {
+  e.preventDefault();
+  cancelActiveFlip();
+  const vp = viewportEl.value;
+  if (!vp) return;
+  const rect = vp.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const next = Math.min(2.3, Math.max(0.38, cam.scale * (e.deltaY < 0 ? 1.1 : 0.9)));
+  cam.x = mx - (mx - cam.x) * (next / cam.scale);
+  cam.y = my - (my - cam.y) * (next / cam.scale);
+  cam.scale = next;
+  applyTransform();
+}
+
+function zoomBy(factor) {
+  cancelActiveFlip();
+  const vp = viewportEl.value;
+  if (!vp) return;
+  const rect = vp.getBoundingClientRect();
+  const mx = rect.width / 2;
+  const my = rect.height / 2;
+  const next = Math.min(2.3, Math.max(0.38, cam.scale * factor));
+  cam.x = mx - (mx - cam.x) * (next / cam.scale);
+  cam.y = my - (my - cam.y) * (next / cam.scale);
+  cam.scale = next;
+  applyTransform();
+}
+
+function resetFit() {
+  cancelActiveFlip();
+  focusedChainId.value = "";
+  focusedChainName.value = "";
+  if (lastLayout) fitCamera(lastLayout);
+  renderWorld({ refit: true });
+}
+
+function toggleMapMode() {
+  localMode.value = mapMode.value === "dark" ? "light" : "dark";
+}
+
+function setFilter(next) {
+  activeFilter.value = next;
+  renderWorld({ refit: false });
+}
+
+watch(
+  [provinces, flatTasks, mapMode, () => props.focusedBotId],
+  () => {
+    diffAndRender(false);
+  },
+  { flush: "post" },
+);
+
+watch(showCuts, (visible) => {
+  const cuts = svgEl.value?.querySelector("#squareCuts");
+  if (cuts) cuts.setAttribute("opacity", visible ? "0.34" : "0");
+});
+
+watch(
+  () => props.fullscreen,
+  () => {
+    // Wait one frame for layout transition then refit so expanded map fills cleanly
+    requestAnimationFrame(() => {
+      if (lastLayout) fitCamera(lastLayout);
+    });
+  },
+);
+
+onMounted(() => {
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("pointerup", onPointerUp);
+  if (viewportEl.value && typeof ResizeObserver !== "undefined") {
+    let prevW = 0;
+    let prevH = 0;
+    resizeObserver = new ResizeObserver((entries) => {
+      const { width, height } = entries[0]?.contentRect || {};
+      if (!width || !height) return;
+      if (Math.abs(width - prevW) > 16 || Math.abs(height - prevH) > 16) {
+        prevW = width;
+        prevH = height;
+        if (lastLayout) fitCamera(lastLayout);
+      }
+    });
+    resizeObserver.observe(viewportEl.value);
+  }
+  diffAndRender(true);
+});
+
+onBeforeUnmount(() => {
+  clearTimeout(noteTimer);
+  cancelActiveFlip();
+  window.removeEventListener("pointermove", onPointerMove);
+  window.removeEventListener("pointerup", onPointerUp);
+  resizeObserver?.disconnect();
+});
+</script>
+
+<template>
+  <div ref="stageEl" class="realm-stage" :data-map-mode="mapMode">
+    <!-- Floating Top HUD -->
+    <header class="hud-top">
+      <div class="hud-group">
+        <div class="hud-glass realm-badge">
+          <span class="realm-crest">图</span>
+          <div class="realm-meta">
+            <div class="realm-name">{{ group?.name || "群聊疆域图" }}</div>
+            <div class="realm-sub">{{ provinces.length }} 州 · {{ stats.juns }} 郡 · {{ stats.all }} 城</div>
+          </div>
+        </div>
+
+        <div v-if="stats.all" class="hud-glass filter-bar" role="tablist" aria-label="任务筛选">
+          <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'all' }" :aria-selected="activeFilter === 'all'" @click="setFilter('all')">
+            全部 <span class="cnt">{{ stats.all }}</span>
+          </button>
+          <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'active' }" :aria-selected="activeFilter === 'active'" @click="setFilter('active')">
+            <i class="dot info"></i>进行中 <span class="cnt">{{ stats.active }}</span>
+          </button>
+          <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'attention' }" :aria-selected="activeFilter === 'attention'" @click="setFilter('attention')">
+            <i class="dot warn"></i>待我处理 <span class="cnt">{{ stats.attention }}</span>
+          </button>
+          <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'waiting' }" :aria-selected="activeFilter === 'waiting'" @click="setFilter('waiting')">
+            <i class="dot muted"></i>等待中 <span class="cnt">{{ stats.waiting }}</span>
+          </button>
+          <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'ended' }" :aria-selected="activeFilter === 'ended'" @click="setFilter('ended')">
+            <i class="dot ok"></i>已结束 <span class="cnt">{{ stats.ended }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="hud-group hud-actions">
+        <button type="button" class="hud-btn" title="搜索任务与内容 (Ctrl+K)" aria-label="搜索任务" @click="emit('open-search')">
+          <Icon name="search" :size="13" />
+          <span class="btn-label">搜索</span>
+          <kbd class="shortcut-kbd">Ctrl K</kbd>
+        </button>
+        <button
+          type="button"
+          class="hud-btn primary-toggle"
+          :class="{ active: fullscreen }"
+          :title="fullscreen ? '展开群聊窗口' : '收起群聊，全屏显示疆域图'"
+          :aria-pressed="fullscreen"
+          @click="emit('toggle-fullscreen')"
+        >
+          <Icon :name="fullscreen ? 'panel' : 'maximize'" :size="13" />
+          <span>{{ fullscreen ? "显示群聊" : "全屏显示" }}</span>
+        </button>
+        <button type="button" class="hud-btn" title="切换宣纸舆图 / 暗夜沙盘" @click="toggleMapMode">
+          <Icon :name="mapMode === 'dark' ? 'sun' : 'moon'" :size="13" />
+          <span class="btn-label">{{ mapMode === "dark" ? "宣纸" : "暗夜" }}</span>
+        </button>
+        <button type="button" class="hud-btn" title="全览居中" aria-label="全览居中" @click="resetFit">
+          <svg class="fit-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="7" />
+            <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+          </svg>
+        </button>
+        <button type="button" class="hud-btn" title="收起工作面板" aria-label="收起工作面板" @click="emit('close')">
+          <Icon name="close" :size="14" />
+        </button>
+      </div>
+    </header>
+
+    <!-- Urgent Tasks (待我处理) -->
+    <div v-if="beaconTasks.length" class="beacon-stack">
+      <div v-for="item in visibleBeacons" :key="item.task.id" class="beacon-toast">
+        <span class="beacon-flame-icon">🔥</span>
+        <div class="beacon-body">
+          <div class="beacon-kicker">{{ item.prov?.name }} · {{ taskLabel(item.task.status) }}</div>
+          <div class="beacon-title">{{ item.task.fullTitle }}</div>
+          <div class="beacon-desc">{{ item.task.intel }}</div>
+        </div>
+        <div class="beacon-actions">
+          <button type="button" class="mini-btn" @click="flyToTask(item.task.id)">定位</button>
+          <button type="button" class="mini-btn primary" @click="openTask(item.task)">查看</button>
+        </div>
+      </div>
+      <button v-if="beaconTasks.length > 3" type="button" class="hud-btn beacon-more" @click="beaconsExpanded = !beaconsExpanded">
+        {{ beaconsExpanded ? "收起多余提醒" : `还有 ${beaconTasks.length - 3} 个待处理任务` }}
+      </button>
+    </div>
+
+    <!-- Focused Chain Banner -->
+    <div v-if="focusedChainId" class="route-banner">
+      <span>进军路线聚焦：{{ focusedChainName }}</span>
+      <button type="button" @click="exitChainFocus">显示全境</button>
+    </div>
+
+    <!-- Main Interactive SVG Viewport -->
+    <div ref="viewportEl" class="map-viewport" @pointerdown="onPointerDown" @wheel="onWheel">
+      <svg ref="svgEl" class="world-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div v-if="loading && !provinces.length" class="map-empty">
+        <span class="spinner" aria-hidden="true"></span>
+        <span>正在测绘疆域版图…</span>
+      </div>
+      <div v-else-if="!provinces.length" class="map-empty">
+        <strong>群里还没有热心市民</strong>
+        <p>请在右上角「群成员与公告」中邀请热心市民加入，每位成员将在此建立州治并开疆拓土。</p>
+      </div>
+    </div>
+
+    <!-- Hover Intel Tooltip -->
+    <div
+      class="intel-tooltip"
+      :class="{ show: tooltip.show }"
+      :style="{ left: tooltip.x + 'px', top: tooltip.y + 'px' }"
+    >
+      <div class="tt-head">
+        <span class="tt-prov">{{ tooltip.prov }}</span>
+        <span class="tt-state" :class="tooltip.stateKind">{{ tooltip.stateText }}</span>
+      </div>
+      <div class="tt-title">{{ tooltip.title }}</div>
+      <div class="tt-intel">{{ tooltip.intel }}</div>
+      <div class="tt-foot">
+        <span>{{ tooltip.meta }}</span>
+        <span class="tt-hint">{{ tooltip.hint }}</span>
+      </div>
+    </div>
+
+    <!-- Right-Bottom Zoom & Legend -->
+    <div class="map-controls">
+      <div class="zoom-box">
+        <button type="button" title="放大" @click="zoomBy(1.16)">+</button>
+        <button type="button" title="缩小" @click="zoomBy(0.86)">−</button>
+        <button type="button" title="重置视角" @click="resetFit">1:1</button>
+      </div>
+      <div class="legend-card">
+        <span v-if="statusNote" class="legend-item status-note" role="status">{{ statusNote }}</span>
+        <span v-else-if="!stats.all && provinces.length" class="legend-item">点击治所发号施令 · 新任务即开疆拓土</span>
+        <label class="legend-item cuts-toggle" title="显示或隐藏方块拼缝">
+          <input v-model="showCuts" type="checkbox" />拼缝
+        </label>
+        <span class="legend-item">🏛 治所</span>
+        <span class="legend-item">━━ 州界</span>
+        <span class="legend-item"><i class="dot warn"></i>待处理</span>
+        <span class="legend-item"><i class="dot relay"></i>跨州委派</span>
+        <button v-if="totalEndedHidden" type="button" class="legend-link" @click="emit('open-search')">
+          另有 {{ totalEndedHidden }} 城已归档
+        </button>
+      </div>
+    </div>
+
+    <!-- Accessible keyboard / DOM triggers for screen readers & automated tests -->
+    <div class="sr-map-index" aria-label="疆域城池索引">
+      <button v-for="p in provinces" :key="'cap-' + p.id" type="button" :data-bot-id="p.id" @click="selectBot(p.id)">
+        {{ p.name }} 治所
+      </button>
+      <button v-for="t in flatTasks" :key="t.id" type="button" :data-task-id="t.id" @click="openTask(t)">
+        {{ t.fullTitle }}
+      </button>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.realm-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  color: var(--rm-text);
+  background:
+    radial-gradient(ellipse at 50% 45%, rgba(255, 252, 244, 0.55), transparent 65%),
+    radial-gradient(ellipse at 50% 50%, transparent 58%, rgba(105, 86, 58, 0.14) 100%),
+    var(--rm-bg-void);
+}
+
+.realm-stage[data-map-mode="light"] {
+  --rm-bg-void: #e6decb;
+  --rm-bg-fog: rgba(138, 121, 93, 0.05);
+  --rm-fog-stroke: rgba(120, 102, 74, 0.14);
+  --rm-hud-bg: rgba(252, 249, 242, 0.92);
+  --rm-hud-solid: #fcf9f2;
+  --rm-hud-border: rgba(120, 102, 74, 0.26);
+  --rm-hud-hover: rgba(120, 102, 74, 0.09);
+  --rm-text: #1c1917;
+  --rm-text-2: #44403c;
+  --rm-muted: #78716c;
+  --rm-shadow: 0 8px 24px rgba(41, 37, 36, 0.14);
+  --rm-accent: #2563eb;
+  --rm-warn: #c2510c;
+  --rm-warn-soft: #fff2de;
+  --rm-warn-border: #e7a955;
+  --rm-ok: #15803d;
+  --rm-ok-soft: #e6f6ec;
+  --rm-road-base: #57534e;
+  --rm-road-glow: #2563eb;
+  --rm-road-retry: #d97706;
+  --rm-road-relay: #be185d;
+  --rm-ink-border: #2c2620;
+}
+
+.realm-stage[data-map-mode="dark"] {
+  --rm-bg-void: #0b111c;
+  --rm-bg-fog: rgba(148, 163, 184, 0.028);
+  --rm-fog-stroke: rgba(148, 163, 184, 0.09);
+  --rm-hud-bg: rgba(15, 22, 36, 0.88);
+  --rm-hud-solid: #131c2e;
+  --rm-hud-border: rgba(148, 163, 184, 0.22);
+  --rm-hud-hover: rgba(255, 255, 255, 0.08);
+  --rm-text: #f1f5f9;
+  --rm-text-2: #cbd5e1;
+  --rm-muted: #8b9bb4;
+  --rm-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+  --rm-accent: #4c8dff;
+  --rm-warn: #f59e0b;
+  --rm-warn-soft: rgba(245, 158, 11, 0.18);
+  --rm-warn-border: rgba(245, 158, 11, 0.58);
+  --rm-ok: #22c55e;
+  --rm-ok-soft: rgba(34, 197, 94, 0.18);
+  --rm-road-base: #94a3b8;
+  --rm-road-glow: #60a5fa;
+  --rm-road-retry: #fbbf24;
+  --rm-road-relay: #f472b6;
+  --rm-ink-border: #05080f;
+  background:
+    radial-gradient(ellipse at 50% 48%, rgba(255, 255, 255, 0.05), transparent 62%),
+    radial-gradient(ellipse at 50% 50%, transparent 55%, rgba(0, 0, 0, 0.18) 100%),
+    var(--rm-bg-void);
+}
+
+.map-viewport {
+  position: absolute;
+  inset: 0;
+  cursor: grab;
+  user-select: none;
+}
+.map-viewport.dragging { cursor: grabbing; }
+.world-svg { width: 100%; height: 100%; display: block; }
+
+.map-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+  color: var(--rm-text-2);
+  pointer-events: none;
+}
+.map-empty p { max-width: 340px; margin: 0; color: var(--rm-muted); font-size: 12.5px; line-height: 1.6; }
+
+/* Floating Top HUD */
+.hud-top {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  right: 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 20;
+}
+.hud-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: auto;
+  flex-wrap: wrap;
+}
+.hud-actions { justify-content: flex-end; }
+.hud-glass {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px;
+  border-radius: 11px;
+  border: 1px solid var(--rm-hud-border);
+  background: var(--rm-hud-bg);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--rm-shadow);
+}
+.realm-badge { padding: 5px 10px; }
+.realm-crest {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: linear-gradient(135deg, #1d4ed8, #0f766e);
+  color: #fff;
+  font-weight: 800;
+  font-size: 12px;
+}
+.realm-meta { min-width: 0; }
+.realm-name { font-size: 12.5px; font-weight: 700; line-height: 1.2; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.realm-sub { font-size: 10.5px; color: var(--rm-muted); white-space: nowrap; }
+
+.filter-bar { gap: 2px; padding: 3px; }
+.filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--rm-text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.filter-btn:hover { background: var(--rm-hud-hover); }
+.filter-btn.active { background: var(--rm-accent); color: #fff; }
+.filter-btn .cnt { font-size: 10.5px; opacity: 0.8; font-variant-numeric: tabular-nums; }
+
+.dot { width: 6.5px; height: 6.5px; border-radius: 50%; flex: none; display: inline-block; }
+.dot.warn { background: var(--rm-warn); box-shadow: 0 0 6px var(--rm-warn); }
+.dot.info { background: var(--rm-accent); }
+.dot.ok { background: var(--rm-ok); }
+.dot.muted { background: var(--rm-muted); }
+.dot.relay { background: var(--rm-road-relay); }
+
+.hud-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--rm-hud-border);
+  border-radius: 9px;
+  background: var(--rm-hud-bg);
+  backdrop-filter: blur(10px);
+  color: var(--rm-text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: var(--rm-shadow);
+  white-space: nowrap;
+}
+.hud-btn:hover { color: var(--rm-text); border-color: var(--rm-accent); }
+.hud-btn.primary-toggle.active {
+  background: var(--rm-accent);
+  border-color: var(--rm-accent);
+  color: #fff;
+}
+.shortcut-kbd {
+  padding: 1px 4px;
+  border: 1px solid var(--rm-hud-border);
+  border-radius: 4px;
+  background: var(--rm-hud-solid);
+  color: var(--rm-muted);
+  font-size: 9.5px;
+  line-height: 1.2;
+}
+
+/* Urgent Beacon Stack */
+.beacon-stack {
+  position: absolute;
+  top: 56px;
+  left: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 300px;
+  z-index: 19;
+}
+.beacon-toast {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--rm-warn-border);
+  border-left: 4px solid var(--rm-warn);
+  background: var(--rm-hud-bg);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--rm-shadow);
+}
+.beacon-flame-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  background: var(--rm-warn-soft);
+  color: var(--rm-warn);
+  flex: none;
+  font-size: 12px;
+}
+.beacon-body { min-width: 0; flex: 1; }
+.beacon-kicker { font-size: 10px; font-weight: 700; color: var(--rm-warn); }
+.beacon-title { font-size: 11.5px; font-weight: 700; color: var(--rm-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.beacon-desc { font-size: 10.5px; color: var(--rm-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.beacon-actions { display: flex; gap: 4px; flex: none; }
+.mini-btn {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--rm-hud-border);
+  background: var(--rm-hud-solid);
+  color: var(--rm-text);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.mini-btn.primary { background: var(--rm-warn); border-color: var(--rm-warn); color: #fff; }
+.beacon-more { align-self: flex-start; height: 26px; min-height: 26px; font-size: 11px; }
+
+/* Campaign Route Banner */
+.route-banner {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--rm-accent);
+  background: var(--rm-hud-bg);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--rm-shadow);
+  z-index: 21;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.route-banner button {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--rm-accent);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+/* Right-Bottom Controls */
+.map-controls {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  z-index: 18;
+  pointer-events: none;
+}
+.zoom-box {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--rm-hud-border);
+  background: var(--rm-hud-bg);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--rm-shadow);
+}
+.zoom-box button {
+  width: 32px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--rm-hud-border);
+  background: transparent;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--rm-text-2);
+}
+.zoom-box button:last-child { border-bottom: 0; font-size: 10.5px; }
+.zoom-box button:hover { background: var(--rm-hud-hover); color: var(--rm-text); }
+
+.legend-card {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--rm-hud-border);
+  background: var(--rm-hud-bg);
+  backdrop-filter: blur(10px);
+  font-size: 10.5px;
+  color: var(--rm-text-2);
+  max-width: calc(100vw - 28px);
+}
+.legend-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.legend-item.status-note { color: var(--rm-accent); font-weight: 700; }
+.cuts-toggle { cursor: pointer; }
+.cuts-toggle input { width: auto; height: auto; margin: 0; }
+.legend-link {
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--rm-accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+/* Hover Tooltip */
+.intel-tooltip {
+  position: absolute;
+  pointer-events: none;
+  width: 276px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--rm-hud-border);
+  background: var(--rm-hud-solid);
+  box-shadow: var(--rm-shadow);
+  z-index: 30;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.12s, transform 0.12s;
+}
+.intel-tooltip.show { opacity: 1; transform: translateY(0); }
+.tt-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+.tt-prov { font-size: 10.5px; font-weight: 700; color: var(--rm-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tt-state { padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; flex: none; }
+.tt-state.beacon { background: var(--rm-warn-soft); color: var(--rm-warn); }
+.tt-state.marching { background: rgba(59, 130, 246, 0.18); color: var(--rm-accent); }
+.tt-state.captured { background: var(--rm-ok-soft); color: var(--rm-ok); }
+.tt-state.camped, .tt-state.stopped, .tt-state.cancelled { background: var(--rm-hud-hover); color: var(--rm-muted); }
+.tt-state.sealed { background: rgba(70, 64, 56, 0.22); color: #464038; }
+.realm-stage[data-map-mode="dark"] .tt-state.sealed { background: rgba(148, 163, 184, 0.16); color: #94a3b8; }
+.tt-state.failed { background: rgba(220, 38, 38, 0.16); color: #dc2626; }
+.tt-title { font-size: 12.5px; font-weight: 700; margin-bottom: 4px; line-height: 1.35; color: var(--rm-text); }
+.tt-intel { font-size: 11px; color: var(--rm-text-2); line-height: 1.48; margin-bottom: 6px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.tt-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10.5px; color: var(--rm-muted); }
+.tt-hint { color: var(--rm-accent); font-weight: 600; flex: none; }
+
+/* Visually hidden accessible index */
+.sr-map-index {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* SVG Cartographic Layers */
+.realm-stage :deep(.region-fog) { fill: var(--rm-bg-fog); stroke: none; }
+.realm-stage :deep(.region-tile) { transition: filter 0.16s, opacity 0.2s; cursor: pointer; }
+.realm-stage :deep(.region-tile:hover) { filter: brightness(1.08); }
+.realm-stage :deep(.region-tile.dimmed) { opacity: 0.2; }
+.realm-stage :deep(.region-tile.tile-cancelled) { opacity: 0.72; }
+.realm-stage :deep(.region-tile.selected-bot) { filter: brightness(1.06); }
+
+.realm-stage :deep(.jun-inner-ribbon) { fill: none; stroke-width: 11; stroke-linejoin: round; stroke-linecap: round; opacity: 0.24; pointer-events: none; }
+.realm-stage :deep(.zhou-inner-ribbon) { fill: none; stroke-width: 22; stroke-linejoin: round; stroke-linecap: round; opacity: 0.26; pointer-events: none; }
+
+.realm-stage :deep(.xian-seam) { fill: none; stroke-width: 1.05; stroke-dasharray: 2.5 4.5; stroke-linejoin: round; pointer-events: none; }
+.realm-stage :deep(.jun-border) { fill: none; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+.realm-stage :deep(.zhou-shadow) { fill: none; stroke: rgba(0, 0, 0, 0.22); stroke-width: 6.5; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+.realm-stage :deep(.zhou-ink) { fill: none; stroke: var(--rm-ink-border); stroke-width: 4.4; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+.realm-stage :deep(.zhou-core) { fill: none; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+.realm-stage :deep(.zhou-interstate-dots) { fill: none; stroke: #fef9c3; stroke-width: 1.4; stroke-dasharray: 4 5; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; opacity: 0.94; }
+
+.realm-stage :deep(.march-road-under) { fill: none; stroke: rgba(0, 0, 0, 0.28); stroke-width: 5.2; stroke-linecap: round; pointer-events: none; }
+.realm-stage[data-map-mode="light"] :deep(.march-road-under) { stroke: rgba(255, 255, 255, 0.78); }
+.realm-stage :deep(.march-road) { fill: none; stroke: var(--rm-road-base); stroke-width: 2.4; stroke-linecap: round; pointer-events: none; }
+.realm-stage :deep(.march-road.active) { stroke: var(--rm-road-glow); stroke-width: 3; stroke-dasharray: 7 5; }
+.realm-stage :deep(.march-road.retry) { stroke: var(--rm-road-retry); stroke-dasharray: 4 4; }
+.realm-stage :deep(.march-road.relay) { stroke: var(--rm-road-relay); stroke-width: 2.6; stroke-dasharray: 6 4; }
+.realm-stage :deep(.march-road.dimmed) { opacity: 0.14; }
+
+.realm-stage :deep(.beacon-ring) { fill: none; stroke: var(--rm-warn); stroke-width: 2.4; opacity: 0.85; }
+.realm-stage :deep(.expand-ring) { fill: none; stroke-width: 2.6; opacity: 0.9; }
+.realm-stage :deep(.capital-focus-ring) { fill: none; stroke-width: 2.8; stroke-dasharray: 6 4; opacity: 0.92; }
+.realm-stage :deep(.capital-pulse-ring) { fill: none; stroke-width: 2.2; opacity: 0.85; }
+
+.realm-stage :deep(.city-hit),
+.realm-stage :deep(.capital-hit) { cursor: pointer; transition: opacity 0.2s; }
+.realm-stage :deep(.city-hit.dimmed),
+.realm-stage :deep(.capital-hit.dimmed) { opacity: 0.2; }
+.realm-stage :deep(.city-hit.city-cancelled) { opacity: 0.78; }
+.realm-stage :deep(.city-hit:hover .city-glyph),
+.realm-stage :deep(.capital-hit:hover .city-glyph) { transform: scale(1.1); }
+.realm-stage :deep(.city-glyph) { transform-box: fill-box; transform-origin: center; transition: transform 0.14s; }
+.realm-stage :deep(.piece-lid.turning) { filter: drop-shadow(2px 4px 2px #48382244); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .realm-stage :deep(.beacon-ring),
+  .realm-stage :deep(.capital-pulse-ring) {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: rm-ring-pulse 2s ease-out infinite;
+  }
+  .realm-stage :deep(.expand-ring) {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: rm-ring-pulse 1.2s ease-out 2 forwards;
+  }
+  .realm-stage :deep(.march-road.active) {
+    animation: rm-march-dash 1.2s steps(24, end) infinite;
+  }
+  .realm-stage :deep(.march-road.relay) {
+    --dash-cycle: 20;
+    animation: rm-march-dash 1.6s steps(32, end) infinite;
+  }
+  .realm-stage :deep(.vanishing-tile) {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: rm-vanish 1.15s ease-out forwards;
+  }
+  .realm-stage :deep(.tile-expanding) {
+    animation: rm-expand-flash 1.2s ease-out;
+  }
+  .realm-stage :deep(.tile-status-shift) {
+    animation: rm-status-pulse 0.9s ease-out;
+  }
+}
+
+@keyframes rm-march-dash {
+  from { stroke-dashoffset: var(--dash-cycle, 24); }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes rm-ring-pulse {
+  0% { transform: scale(0.88); opacity: 0.9; }
+  100% { transform: scale(1.48); opacity: 0; }
+}
+@keyframes rm-vanish {
+  0% { opacity: 0.88; transform: scale(1); }
+  100% { opacity: 0; transform: scale(0.84); }
+}
+@keyframes rm-expand-flash {
+  0% { filter: brightness(1.38); }
+  100% { filter: brightness(1); }
+}
+@keyframes rm-status-pulse {
+  0% { filter: brightness(1.28); }
+  100% { filter: brightness(1); }
+}
+
+@media (max-width: 960px) {
+  .shortcut-kbd, .btn-label { display: none; }
+}
+@media (max-width: 767px) {
+  .beacon-stack { max-width: calc(100% - 24px); }
+  .legend-card { display: none; }
+}
+</style>
