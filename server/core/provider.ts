@@ -143,6 +143,20 @@ const responsesCallID = (value: string) => {
   return id.length <= 64 ? id : "call_" + hash(id).slice(0, 59);
 };
 const imageURL = (image: Obj) => `data:${image.mime};base64,${image.data}`;
+function stripOpaqueCiphertext(opaque: unknown): unknown {
+  if (!Array.isArray(opaque)) return undefined;
+  const stripped = opaque.map((item) => {
+    if (!item || typeof item !== "object") return item;
+    const copy: Obj = { ...(item as Obj) };
+    // Encrypted reasoning ciphertext (Responses API `encrypted_content`) and Anthropic `redacted_thinking.data`
+    // are base64 blobs whose raw byte length vastly overstates real text tokens.
+    if (typeof copy.encrypted_content === "string") copy.encrypted_content = "";
+    if (copy.type === "redacted_thinking" && typeof copy.data === "string") copy.data = "";
+    if (typeof copy.signature === "string") copy.signature = "";
+    return copy;
+  });
+  return stripped.length ? stripped : undefined;
+}
 export function outputBudget(
   model: Model,
   system: string,
@@ -152,8 +166,9 @@ export function outputBudget(
   const plain = JSON.stringify([
     system,
     tools,
-    rows.map(({ images, videos, ...m }) => ({
+    rows.map(({ images, videos, opaque, signature: _sig, seq: _seq, at: _at, usage: _usage, displayText: _dt, ...m }) => ({
       ...m,
+      ...(opaque?.length ? { opaque: stripOpaqueCiphertext(opaque) } : {}),
       images: images?.map(() => ({ imageTokens: 1600 })),
       ...(videos?.length ? { videos: videos.map(() => ({ videoTokens: 4000 })) } : {}),
     })),

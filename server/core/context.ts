@@ -63,11 +63,13 @@ export const estimate = (v: any): number => {
       typeof v.data === "string"
     )
       return 1600;
+    const isRedactedThinking = v.type === "redacted_thinking";
     return (
       Object.entries(v).reduce(
         (n, [k, x]) =>
           n +
-          (["seq", "at", "usage", "displayText"].includes(k)
+          (["seq", "at", "usage", "displayText", "signature", "encrypted_content"].includes(k) ||
+          (isRedactedThinking && k === "data")
             ? 0
             : estimate(k) + estimate(x)),
         0,

@@ -1,6 +1,7 @@
 import { PassThrough, type Readable } from "node:stream";
 import { constants as zlibConstants, createGzip } from "node:zlib";
 import { Context } from "./context";
+import { resolveContextMode } from "./config";
 import type { Engine } from "./engine";
 import type { Message, Session, Store } from "./store";
 
@@ -314,10 +315,10 @@ export function createSessionExportStream(
 
       const folds = foldRows.map((r: any) => JSON.parse(r.data));
       const messageCount = Number((countRow as any)?.n) || 0;
-      let metaChunk = `,"folds":${JSON.stringify(folds)},"fire":${JSON.stringify(fire)}`;
+      let metaChunk = `,"folds":${JSON.stringify(folds)},"fire":${JSON.stringify(fire ?? null)}`;
 
       if (messageCount <= contextMaxMessages) {
-        const mode = (await engine.config()).contextMode === "acp" ? "acp" : "auto";
+        const mode = resolveContextMode(await engine.config());
         const context = await (await Context.open(store, key, mode)).status();
         if (isAborted()) return;
         metaChunk += `,"context":${JSON.stringify(context)}`;

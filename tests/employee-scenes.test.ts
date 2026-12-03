@@ -13,6 +13,8 @@ import { CHROME_TOOL_DEFINITIONS } from "../server/core/public-tools";
 import { phaseIndex } from '../web/src/agent-phases.js';
 import { chromeCall, employeeCall } from "./public-call";
 
+const parseToolJson = (text: string) => JSON.parse(text.replace(/^\[m\d+\]\s*/, ""));
+
 async function fixture() {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
@@ -194,7 +196,7 @@ test("isolated browser and code phases return structured evidence without pollut
         case 4: {
           assert.equal(model.selection, "p/light");
           const receiptRow = rows.findLast(r => r.role === "tool" && r.name === "browser_agent")!;
-          const receipt = JSON.parse(receiptRow.text!);
+          const receipt = parseToolJson(receiptRow.text!);
           assert.equal(receipt.status, "completed");
           assert.equal(receipt.executor, "model/p/vision");
           assert.equal(receipt.result, "browser finding");
@@ -212,7 +214,7 @@ test("isolated browser and code phases return structured evidence without pollut
           return { role: "assistant", text: "coding finding" };
         case 6: {
           assert.equal(model.selection, "p/light");
-          const receipt = JSON.parse(rows.findLast(r => r.role === "tool" && r.name === "code_agent")!.text!);
+          const receipt = parseToolJson(rows.findLast(r => r.role === "tool" && r.name === "code_agent")!.text!);
           assert.equal(receipt.status, "completed");
           assert.equal(receipt.result, "coding finding");
           assert(receipt.phaseSession);
@@ -254,7 +256,7 @@ test("browser_agent fail-fast reports blocked status and error evidence when sit
       if (step === 3) return { role: "assistant", text: "[BLOCKED] Chrome 代理故障无法打开 cursor.com/pricing" };
       if (step === 4) {
         assert.equal(model.selection, "p/light");
-        const receipt = JSON.parse(rows.findLast(r => r.role === "tool" && r.name === "browser_agent")!.text!);
+        const receipt = parseToolJson(rows.findLast(r => r.role === "tool" && r.name === "browser_agent")!.text!);
         assert.equal(receipt.status, "blocked");
         assert(receipt.evidence.errors.some((e: string) => /This site can/.test(e)));
         assert.match(receipt.next, /受阻交回/);
@@ -505,7 +507,7 @@ test("mid-phase user steer interrupts an active browser_agent cleanly and hands 
       return { role: "assistant", text: "unreachable" };
     }
     if (phase === 3) {
-      const receipt = JSON.parse(messages.findLast(m => m.role === "tool" && m.name === "browser_agent")!.text!);
+      const receipt = parseToolJson(messages.findLast(m => m.role === "tool" && m.name === "browser_agent")!.text!);
       assert.equal(receipt.status, "interrupted_by_steer");
       assert(messages.some(m => m.role === "user" && m.text?.includes("改查另一个页面")));
       return verified();
@@ -604,7 +606,7 @@ test("a scene covered by the current preferred model stays reachable: code_agent
     if (phase === 3) {
       const outcome = messages.findLast(message => message.role === "tool" && message.name === "code_agent")!;
       assert(!outcome.error, outcome.text);
-      const receipt = JSON.parse(outcome.text!);
+      const receipt = parseToolJson(outcome.text!);
       assert.equal(receipt.status, "completed");
       assert(receipt.phaseSession);
       return verified();
@@ -670,7 +672,7 @@ test("attached log scenario: lightweight task whose model is shared with compute
       // Back in coordinator
       const outcome = messages.findLast(message => message.role === "tool" && message.name === "browser_agent")!;
       assert(!outcome.error, outcome.text);
-      const receipt = JSON.parse(outcome.text!);
+      const receipt = parseToolJson(outcome.text!);
       assert.equal(receipt.status, "completed");
       assert(receipt.evidence && Array.isArray(receipt.evidence.visitedUrls));
       assert(messages.some(message => message.role === "user" && message.text?.includes("在服务端浏览器打开百度首页")), "task text stays in coordinator history");
@@ -716,7 +718,7 @@ test("lightweight and computer on different models: browser_agent uses vision mo
     }
     assert.equal(model.selection, "p/light");
     assert(definitions.some(tool => tool.name === "task_complete"));
-    const receipt = JSON.parse(messages.findLast(m => m.role === "tool" && m.name === "browser_agent")!.text!);
+    const receipt = parseToolJson(messages.findLast(m => m.role === "tool" && m.name === "browser_agent")!.text!);
     assert.equal(receipt.status, "completed");
     return phase === 3 ? verified() : completed();
   };
@@ -826,8 +828,8 @@ test("Fork-Join phase barrier: mixed coordinator + concurrent code_agent/browser
       if (coordTurn === 3) {
         // Coordinator only resumes after ALL coordinator tools and BOTH specialists finished, in original call order
         const planReceipt = messages.findLast(m => m.role === "tool" && m.callId === "mix-plan")!;
-        const codeReceipt = JSON.parse(messages.findLast(m => m.role === "tool" && m.callId === "par-code")!.text!);
-        const browserReceipt = JSON.parse(messages.findLast(m => m.role === "tool" && m.callId === "par-browser")!.text!);
+        const codeReceipt = parseToolJson(messages.findLast(m => m.role === "tool" && m.callId === "par-code")!.text!);
+        const browserReceipt = parseToolJson(messages.findLast(m => m.role === "tool" && m.callId === "par-browser")!.text!);
         const budgetReceipt = messages.findLast(m => m.role === "tool" && m.callId === "mix-budget")!;
         assert(!planReceipt.error && !budgetReceipt.error);
         assert.equal(codeReceipt.status, "completed");
@@ -885,7 +887,7 @@ test("browser_agent host circuit breaker halts after 2 consecutive ERR_SOCKS err
       coordTurn++;
       if (coordTurn === 1) return call("b-net", "browser_agent", { task: "依次打开 6 个 docs 链接" });
       if (coordTurn === 2) {
-        const receipt = JSON.parse(messages.findLast(m => m.role === "tool" && m.callId === "b-net")!.text!);
+        const receipt = parseToolJson(messages.findLast(m => m.role === "tool" && m.callId === "b-net")!.text!);
         assert.equal(receipt.status, "blocked");
         assert.equal(receipt.circuitBroken, true);
         assert.match(receipt.result, /\[BLOCKED\]/);
@@ -941,8 +943,8 @@ test("queued same-batch browser_agent short-circuits after an earlier phase trip
         ] };
       }
       if (coordTurn === 2) {
-        const r1 = JSON.parse(messages.findLast(m => m.role === "tool" && m.callId === "b-1")!.text!);
-        const r3 = JSON.parse(messages.findLast(m => m.role === "tool" && m.callId === "b-3")!.text!);
+        const r1 = parseToolJson(messages.findLast(m => m.role === "tool" && m.callId === "b-1")!.text!);
+        const r3 = parseToolJson(messages.findLast(m => m.role === "tool" && m.callId === "b-3")!.text!);
         assert.equal(r1.status, "blocked");
         assert.equal(r1.circuitBroken, true);
         assert.equal(r3.status, "blocked");
@@ -1023,8 +1025,8 @@ test("concurrent browser_agent phases run in parallel with runtime per-session t
         ] };
       }
       if (coordTurn === 2) {
-        const rZai = JSON.parse(messages.findLast(m => m.role === "tool" && m.callId === "b-zai")!.text!);
-        const rCn = JSON.parse(messages.findLast(m => m.role === "tool" && m.callId === "b-cn")!.text!);
+        const rZai = parseToolJson(messages.findLast(m => m.role === "tool" && m.callId === "b-zai")!.text!);
+        const rCn = parseToolJson(messages.findLast(m => m.role === "tool" && m.callId === "b-cn")!.text!);
         assert.equal(rZai.status, "completed");
         assert.equal(rCn.status, "completed");
         // Strict per-phase evidence isolation: z.ai never leaks bigmodel.cn and vice versa!
@@ -1035,7 +1037,7 @@ test("concurrent browser_agent phases run in parallel with runtime per-session t
         return call("b-reuse", "browser_agent", { task: `复用 ${zaiTabTag} 复查` });
       }
       if (coordTurn === 3) {
-        const rReuse = JSON.parse(messages.findLast(m => m.role === "tool" && m.callId === "b-reuse")!.text!);
+        const rReuse = parseToolJson(messages.findLast(m => m.role === "tool" && m.callId === "b-reuse")!.text!);
         assert.equal(rReuse.status, "completed");
         assert(rReuse.evidence.visitedUrls.some((u: any) => u.url === "https://z.ai/docs"));
         assert.equal(chrome.tabOwners.size, 0);
@@ -1070,7 +1072,7 @@ test("concurrent browser_agent phases run in parallel with runtime per-session t
         return { role: "assistant", calls: [{ id: "open-zai", name: "browser_tabs", arguments: { action: "open", url: "https://z.ai/pricing" } }] };
       }
       if (turn === 2) {
-        const opened = JSON.parse(messages.findLast((m) => m.role === "tool" && m.callId === "open-zai")!.text!);
+        const opened = parseToolJson(messages.findLast((m) => m.role === "tool" && m.callId === "open-zai")!.text!);
         zaiTabTag = opened.tab || opened.tabTag;
         assert.equal(chrome.tabOwners.get(zaiTabTag), sessionId, "opened tab must be owned by z.ai phase");
         zaiOpened();
@@ -1088,7 +1090,7 @@ test("concurrent browser_agent phases run in parallel with runtime per-session t
         return { role: "assistant", calls: [{ id: "cn-tabs", name: "browser_tabs", arguments: { action: "list" } }] };
       }
       if (turn === 2) {
-        const listed = JSON.parse(messages.findLast((m) => m.role === "tool" && m.callId === "cn-tabs")!.text!);
+        const listed = parseToolJson(messages.findLast((m) => m.role === "tool" && m.callId === "cn-tabs")!.text!);
         assert(!listed.tabs.some((t: any) => t.tag === zaiTabTag), "other concurrent phase's tab must be hidden from browser_tabs");
         // 2. Trying to directly hijack zaiTabTag must be rejected at runtime
         return { role: "assistant", calls: [{ id: "cn-hijack", name: "browser_tabs", arguments: { action: "goto", url: "https://bigmodel.cn/hijack", tab: zaiTabTag } }] };
@@ -1132,7 +1134,7 @@ test("complex browser_agent phase has no artificial turn limit and finishes mult
       coordTurn++;
       if (coordTurn === 1) return call("b-long", "browser_agent", { task: "完整采集多站点与多面板定价" });
       if (coordTurn === 2) {
-        const receipt = JSON.parse(messages.findLast(m => m.role === "tool" && m.callId === "b-long")!.text!);
+        const receipt = parseToolJson(messages.findLast(m => m.role === "tool" && m.callId === "b-long")!.text!);
         assert.equal(receipt.status, "completed");
         assert.equal(receipt.truncatedByTurnLimit, undefined);
         assert.equal(receipt.evidence.visitedUrls[0].url, "https://cursor.com/pricing");
@@ -1189,8 +1191,8 @@ test("browser_agent loop guard trips after repeated stale navigation without sho
         };
       }
       if (coordTurn === 2) {
-        const loopReceipt = JSON.parse(messages.findLast(m => m.role === "tool" && m.callId === "b-loop")!.text!);
-        const sibReceipt = JSON.parse(messages.findLast(m => m.role === "tool" && m.callId === "b-sibling")!.text!);
+        const loopReceipt = parseToolJson(messages.findLast(m => m.role === "tool" && m.callId === "b-loop")!.text!);
+        const sibReceipt = parseToolJson(messages.findLast(m => m.role === "tool" && m.callId === "b-sibling")!.text!);
         assert.equal(loopReceipt.status, "blocked");
         assert.equal(loopReceipt.circuitBroken, true);
         assert.match(loopReceipt.result, /\[BLOCKED\]/);
@@ -1238,7 +1240,7 @@ test("code_agent loop guard trips on repeated identical failing tool calls and f
       coordTurn++;
       if (coordTurn === 1) return call("c-loop", "code_agent", { task: "排查并修复代码" });
       if (coordTurn === 2) {
-        const receipt = JSON.parse(messages.findLast((m) => m.role === "tool" && m.callId === "c-loop")!.text!);
+        const receipt = parseToolJson(messages.findLast((m) => m.role === "tool" && m.callId === "c-loop")!.text!);
         assert.equal(receipt.status, "blocked");
         assert.equal(receipt.circuitBroken, true);
         assert.match(receipt.result, /\[BLOCKED\]/);
@@ -1333,7 +1335,7 @@ test("code_agent applies 3-tier OOM stop-loss (remind -> ban retries -> circuit 
       coordTurn++;
       if (coordTurn === 1) return call("code-oom", "code_agent", { task: "修改文件并运行测试" });
       const receiptMsg = messages.findLast((m) => m.role === "tool" && m.name === "code_agent")!;
-      const receipt = JSON.parse(receiptMsg.text!);
+      const receipt = parseToolJson(receiptMsg.text!);
       assert.equal(receipt.status, "blocked");
       assert.match(receipt.result, /^\[BLOCKED\]/);
       assert(Array.isArray(receipt.oomBlocked) && receipt.oomBlocked.length >= 1);
@@ -1466,7 +1468,7 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
             })),
           };
         }
-        const receipts = rows.filter((r) => r.role === "tool" && r.name === "browser_agent").map((r) => JSON.parse(r.text!));
+        const receipts = rows.filter((r) => r.role === "tool" && r.name === "browser_agent").map((r) => parseToolJson(r.text!));
         assert.equal(receipts.length, 5);
         assert(receipts.every((r) => r.status === "completed"));
         return coordinatorTurn === 2 ? verified() : completed();

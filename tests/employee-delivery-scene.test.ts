@@ -148,7 +148,7 @@ test("export replay: 429 inside isolated browser_agent returns error to lightwei
     if (phase === 6) return { role: "assistant", text: "浏览器勘察完成：7 张截图已保存。" };
     if (phase === 7) {
       assert.equal(model.selection, "p/light", "coordinator receives structured browser receipt");
-      const receipt = JSON.parse(lastTool(messages, "browser_agent").text);
+      const receipt = JSON.parse(lastTool(messages, "browser_agent").text.replace(/^\[m\d+\]\s*/, ""));
       assert.equal(receipt.status, "completed");
       assert(receipt.result.includes("7 张截图已保存"));
       assert(receipt.phaseSession);

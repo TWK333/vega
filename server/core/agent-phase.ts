@@ -1052,7 +1052,25 @@ export function createProgressWatchdog(opts: ProgressWatchdogOptions) {
 
           if (role === "ui_polish_agent" && !failed && v && typeof v === "object") {
             if (isUiPolishToolName(call.name)) {
-              const fp = `ui:${call.name}:${outcomeFingerprint(call, outcome).slice(0, 240)}`;
+              let fp = `ui:${call.name}:${outcomeFingerprint(call, outcome).slice(0, 240)}`;
+              if (call.name === "ui_visual_diff" && v.metrics && typeof v.metrics === "object") {
+                // Ignore random generated sideBySide/diff filenames so repeating the same visual diff metrics does not reset the watchdog.
+                fp = `ui:diff:${stableLoopJson({
+                  design: args.design,
+                  actual: args.actual,
+                  w: v.metrics.width,
+                  h: v.metrics.height,
+                  diff: v.metrics.pixelDiffRatio,
+                  edge: v.metrics.edgeSimilarity,
+                  ssim: v.metrics.structuralSimilarity,
+                }, 240)}`;
+              } else if (call.name === "ui_capture_element") {
+                fp = `ui:capture:${stableLoopJson({
+                  selector: v.selector || args.selector,
+                  url: normLoopUrl(v.pageUrl),
+                  rect: v.rect,
+                }, 240)}`;
+              }
               if (call.name === "ui_style_patch" || call.name === "ui_snapshot_sandbox") {
                 if (rememberTarget(fp) || args.op === "apply" || args.op === "patch") substantiveProgress = true;
               } else if (rememberTarget(fp)) {

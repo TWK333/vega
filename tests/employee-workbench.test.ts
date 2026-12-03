@@ -173,7 +173,7 @@ test("employee chat delegates evidence-dependent questions, follows an existing 
     const last = messages.filter(m => m.runtime !== "dynamic").at(-1)!;
     if (last.role === "user" && last.text?.includes("1+1")) return { role: "assistant", text: "2" };
     if (last.role === "user") return follow("inspect", { action: "list" });
-    const result = JSON.parse(last.text!);
+    const result = JSON.parse(last.text!.replace(/^\[m\d+\]\s*/, ""));
     if (result.tasks) {
       assert(result.tasks.some((task: any) => task.id === source.id && task.result.includes("timed out")));
       const current = result.tasks.find((task: any) => task.dedupeKey === "endpoint-investigation");

@@ -132,7 +132,7 @@ docker run -d --name vega --shm-size=1g \
     }
   },
   "scenes": {"lightweight": ["openai/gpt-4.1"], "coding": ["openai/gpt-4.1"], "computer": ["openai/gpt-4.1"]},
-  "contextMode": "auto",
+  "contextMode": "acp",
   "mcp": {},
   "image": {"baseURL": "", "apiKey": "", "models": []}
 }

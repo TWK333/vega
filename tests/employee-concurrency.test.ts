@@ -126,7 +126,7 @@ test("a sibling Git worktree and read-only probes run in parallel; an overlappin
     } else if (id === jobs.reader) {
       assert.equal(model.selection, "p/code");
       if (!successful("workspace_probe")) return call("probe-in-parallel", "workspace_probe", { paths: [nested, join(cwd, "input.txt"), join(cwd, "missing")] });
-      const probe = JSON.parse(receipts.findLast(message => message.name === "workspace_probe")!.text!);
+      const probe = JSON.parse(receipts.findLast(message => message.name === "workspace_probe")!.text!.replace(/^\[m\d+\]\s*/, ""));
       assert.equal(probe.execution, "server");
       assert.equal(probe.platform, process.platform === "win32" ? "windows" : process.platform);
       assert.equal(probe.cwd, undefined);

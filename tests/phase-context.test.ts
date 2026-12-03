@@ -265,7 +265,7 @@ test("end-to-end: auto brief injection, cross-phase phase_context, task_brief, c
       }
       if (coordinatorTurns === 2) {
         const brTool = messages.findLast((m) => m.role === "tool" && m.name === "browser_agent");
-        const brReceipt = JSON.parse(brTool!.text!);
+        const brReceipt = JSON.parse(brTool!.text!.replace(/^\[m\d+\]\s*/, ""));
         browserStageId = brReceipt.phaseSession;
         assert.equal(brReceipt.status, "completed");
         // Step 2: Dispatch code_agent with a short task — relies on auto-injected brief + phase_context
@@ -273,7 +273,7 @@ test("end-to-end: auto brief injection, cross-phase phase_context, task_brief, c
       }
       if (coordinatorTurns === 3) {
         const cdTool = messages.findLast((m) => m.role === "tool" && m.name === "code_agent");
-        const cdReceipt = JSON.parse(cdTool!.text!);
+        const cdReceipt = JSON.parse(cdTool!.text!.replace(/^\[m\d+\]\s*/, ""));
         codeStageId = cdReceipt.phaseSession;
         assert.equal(cdReceipt.status, "blocked");
         // Step 3: Resume the exact same code_agent phaseSession with contextRefs mounting browser phase + brief
@@ -285,7 +285,7 @@ test("end-to-end: auto brief injection, cross-phase phase_context, task_brief, c
       }
       if (coordinatorTurns === 4) {
         const cdTool2 = messages.findLast((m) => m.role === "tool" && m.name === "code_agent");
-        const cdReceipt2 = JSON.parse(cdTool2!.text!);
+        const cdReceipt2 = JSON.parse(cdTool2!.text!.replace(/^\[m\d+\]\s*/, ""));
         assert.equal(cdReceipt2.phaseSession, codeStageId, "resumed phase must reuse the same phaseSession ID");
         assert.equal(cdReceipt2.resumed, true, "resumed receipt must indicate resumed=true");
         assert.equal(cdReceipt2.status, "completed");
@@ -480,7 +480,7 @@ test("resumePhase rejects mismatched role/foreign session and legacy parent mess
         return call("b1", "browser_agent", { task: "打开目标页" });
       }
       if (coordTurn === 2) {
-        const bRes = JSON.parse(messages.findLast((m) => m.role === "tool" && m.name === "browser_agent")!.text!);
+        const bRes = JSON.parse(messages.findLast((m) => m.role === "tool" && m.name === "browser_agent")!.text!.replace(/^\[m\d+\]\s*/, ""));
         bStage = bRes.phaseSession;
         // Intentionally try to resume a browser_agent phaseSession via code_agent -> must error cleanly!
         return call("bad-resume", "code_agent", { task: "错误跨角色复用", resumePhase: bStage });

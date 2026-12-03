@@ -60,7 +60,7 @@ import { assert, filterAsync, object, type Obj } from "../../core/util";
 import { parseStage, Context } from "../../core/context";
 import { createSessionExportStream, safeExportFilename } from "../../core/session-export";
 import { loadTaskBrief } from "../../core/phase-context";
-import { maskedConfig, mergeSecrets, modelEntries } from "../../core/config";
+import { maskedConfig, mergeSecrets, modelEntries, resolveContextMode } from "../../core/config";
 import type { Session } from "../../core/store";
 import type { ChatTaskRef } from "../../../shared/chat-quote";
 import presets from "../../../shared/provider-presets.json";
@@ -105,7 +105,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
     needFoldsAndFire ? store.all("SELECT data FROM folds WHERE session=?", key) : Promise.resolve([]),
     needFoldsAndFire ? engine.fire.forSession(key) : Promise.resolve(undefined),
     needContext
-      ? engine.config().then((cfg) => Context.open(store, key, cfg.contextMode === "acp" ? "acp" : "auto", session.scene)).then((ctx) => ctx.status())
+      ? engine.config().then((cfg) => Context.open(store, key, resolveContextMode(cfg), session.scene)).then((ctx) => ctx.status())
       : Promise.resolve(undefined),
   ]);
   const briefBySession = new Map((brief?.phases || []).map((entry) => [entry.phaseSession, entry]));

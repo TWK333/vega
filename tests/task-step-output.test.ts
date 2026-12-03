@@ -63,8 +63,8 @@ test("步骤产物可在任务运行中完整交给用户，之后继续任务�
     }
     if (phase === 4) {
       const receipts = messages.filter((message) => message.role === "tool" && message.name === "task_progress");
-      const first = JSON.parse(receipts.at(-2)!.text!).stepOutput;
-      const repeated = JSON.parse(receipts.at(-1)!.text!).stepOutput;
+      const first = JSON.parse(receipts.at(-2)!.text!.replace(/^\[m\d+\]\s*/, "")).stepOutput;
+      const repeated = JSON.parse(receipts.at(-1)!.text!.replace(/^\[m\d+\]\s*/, "")).stepOutput;
       assert.deepEqual(repeated, { step: 1, ref: first.ref, duplicate: true }, "新消息序号也应沿用原产物回执");
       return reply("task_progress", { message: "执行完成", plan: [plan[0], { ...plan[1], status: "completed" }], stepOutput: { step: 2, text: verification } });
     }

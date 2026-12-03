@@ -549,7 +549,16 @@ async function ensureWorld(tabId, cdpSessionId, frameId, opts = {}) {
   const key = `${cdpSessionId || ''}:${frameId}`;
   if (st.contexts.has(key)) return st.contexts.get(key);
   const worldTimeout = opts.timeoutMs ?? 10000;
-  const created = await cdp(tabId, 'Page.createIsolatedWorld', { frameId, worldName: 'vega' }, cdpSessionId, worldTimeout);
+  let created;
+  try {
+    created = await cdp(tabId, 'Page.createIsolatedWorld', { frameId, worldName: 'vega' }, cdpSessionId, worldTimeout);
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (/响应超时/.test(msg)) {
+      throw Error('Chrome 调试命令响应超时（页面渲染主线程繁忙或并发标签过多）；结果可能已执行，请先观察、关闭多余标签或改为单标签串行，不要重放动作 (Page.createIsolatedWorld)');
+    }
+    throw err;
+  }
   const ctx = created?.executionContextId;
   if (!ctx) throw Error('无法创建页面隔离上下文');
   if (pageRuntime) {
@@ -743,6 +752,16 @@ async function runWindowShot(tab, fn, budget = null) {
   } finally {
     release();
     if (shotLocks.get(key) === tail) shotLocks.delete(key);
+  }
+}
+
+async function tryView(tab, viewOpts, budget) {
+  try {
+    const view = await doView(tab, viewOpts, budget);
+    return view !== null ? { view } : {};
+  } catch (err) {
+    const msg = String(err?.message || err);
+    return msg ? { viewError: msg } : {};
   }
 }
 
@@ -1669,8 +1688,8 @@ async function executeCommand(op, args = {}, meta = {}) {
     const finishOpen = async () => {
       if (url !== 'about:blank') await waitForLoad(tab.id, 7000, budget);
       const tabs = await inventory();
-      const view = await doView(tab, args.viewOpts, budget).catch(() => null);
-      return { tabTag, tabs, ...(view !== null ? { view } : {}) };
+      const viewPart = await tryView(tab, args.viewOpts, budget);
+      return { tabTag, tabs, ...viewPart };
     };
     return tabTag ? await enqueueLane(`tab:${tabTag}`, finishOpen, budget) : await finishOpen();
   }
@@ -1702,8 +1721,8 @@ async function executeCommand(op, args = {}, meta = {}) {
       await chrome.tabs.update(tab.id, { active: true });
       await chrome.windows.update(tab.windowId, { focused: true });
     }, budget);
-    const view = args.viewOpts ? await doView(tab, args.viewOpts, budget).catch(() => null) : null;
-    return { tabTag: args.tabTag, tabs: await inventory(), ...(view !== null ? { view } : {}) };
+    const viewPart = args.viewOpts ? await tryView(tab, args.viewOpts, budget) : {};
+    return { tabTag: args.tabTag, tabs: await inventory(), ...viewPart };
   }
   if (op === 'close_tab') {
     await detach(tab.id);
@@ -1717,8 +1736,8 @@ async function executeCommand(op, args = {}, meta = {}) {
     st.loading = true; st.contexts.clear();
     await chrome.tabs.update(tab.id, { url: checkUrl(args.url) });
     if (args.viewOpts) await waitForLoad(tab.id, 7000, budget);
-    const view = args.viewOpts ? await doView(tab, args.viewOpts, budget).catch(() => null) : null;
-    return { tabTag: args.tabTag, tabs: await inventory(), ...(view !== null ? { view } : {}) };
+    const viewPart = args.viewOpts ? await tryView(tab, args.viewOpts, budget) : {};
+    return { tabTag: args.tabTag, tabs: await inventory(), ...viewPart };
   }
   if (op === 'back' || op === 'forward' || op === 'reload') {
     const st = getState(tab.id);
@@ -1727,8 +1746,8 @@ async function executeCommand(op, args = {}, meta = {}) {
     else if (op === 'forward') await chrome.tabs.goForward(tab.id);
     else await chrome.tabs.reload(tab.id);
     if (args.viewOpts) await waitForLoad(tab.id, 7000, budget);
-    const view = args.viewOpts ? await doView(tab, args.viewOpts, budget).catch(() => null) : null;
-    return { tabTag: args.tabTag, tabs: await inventory(), ...(view !== null ? { view } : {}) };
+    const viewPart = args.viewOpts ? await tryView(tab, args.viewOpts, budget) : {};
+    return { tabTag: args.tabTag, tabs: await inventory(), ...viewPart };
   }
   if (op === 'stop') {
     await detach(tab.id);

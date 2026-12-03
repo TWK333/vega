@@ -1655,3 +1655,37 @@ test('read-only observe and resolveElement forward native CDP timeout and treat 
   assert.ok(timeoutsSeen.some(x => x.op === 'resolve' && Number.isFinite(x.timeout) && x.timeout > 0), 'resolve must pass native CDP timeout');
   assert.ok(timeoutsSeen.some(x => x.op === 'observe' && Number.isFinite(x.timeout) && x.timeout > 0), 'observe must pass native CDP timeout');
 });
+
+test('open surfaces viewError with contention hint when Page.createIsolatedWorld times out', async () => {
+  const tabsList = [
+    { id: 1, windowId: 1, url: 'about:blank', title: '', active: true, status: 'complete', groupId: -1, incognito: false },
+  ];
+  const { scope } = createHarness({
+    tabs: {
+      query: async () => tabsList.map(t => ({ ...t })),
+      get: async id => ({ ...tabsList.find(t => t.id === id) }),
+      create: async opts => {
+        const t = { id: 2, windowId: opts.windowId || 1, url: opts.url, title: opts.url, active: true, status: 'complete', groupId: -1, incognito: false };
+        tabsList.push(t);
+        return { ...t };
+      },
+    },
+    onCdp: async (method) => {
+      if (method === 'Page.createIsolatedWorld') {
+        throw Error('Chrome 调试命令响应超时；结果可能已执行，请先观察，不要重放动作 (Page.createIsolatedWorld)');
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const res = await scope.__exec(
+    'open',
+    { url: 'https://heavy.example/charts', viewOpts: { screenshot: false } },
+    { expiresAt: Date.now() + 5000 },
+  );
+  assert.ok(res.tabTag, 'open still returns created tabTag');
+  assert.equal(res.view, undefined);
+  assert.match(res.viewError || '', /Page\.createIsolatedWorld/);
+  assert.match(res.viewError || '', /单标签串行/);
+});

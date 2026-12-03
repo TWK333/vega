@@ -139,6 +139,12 @@ function browserTrailStep(items: Obj[], step: Obj): string | undefined {
 }
 
 export class Chrome {
+  /** Max non-blank controllable tabs kept open in a headless private browser before evicting oldest unowned idle tabs. */
+  static DEFAULT_MAX_HEADLESS_TABS = 4;
+  maxHeadlessTabs = (() => {
+    const raw = Number(process.env.VEGA_MAX_HEADLESS_TABS);
+    return Number.isInteger(raw) && raw >= 1 && raw <= 32 ? raw : Chrome.DEFAULT_MAX_HEADLESS_TABS;
+  })();
   gate = new Mutex();
   /** Short mutex serializing viewport-activating operations (capture, tab open, select_tab) across concurrent tabs. */
   visualGate = new Mutex();
@@ -147,6 +153,10 @@ export class Chrome {
   tabOwners = new Map<string, string>();
   activeTabs = new Map<string, string>();
   snapshots = new Map<string, TabSnapshot>();
+  private tabLastUsed = new Map<string, number>();
+  private humanTouchedTabs = new Set<string>();
+  private closingTabs = new Set<string>();
+  private lastKnownTabs: Obj[] = [];
   tabGate(tag: string) {
     let gate = this.tabGates.get(tag);
     if (!gate) this.tabGates.set(tag, (gate = new Mutex()));
@@ -155,8 +165,95 @@ export class Chrome {
   private isHumanView(owner: string) {
     return owner.startsWith("browser-view:") || owner.startsWith("employee-view:");
   }
+  private touchTab(owner: string, tag: string) {
+    if (!tag) return;
+    this.tabLastUsed.set(tag, Date.now());
+    if (this.isHumanView(owner)) this.humanTouchedTabs.add(tag);
+  }
+  private recordKnownTabs(tabs: Obj[] | undefined) {
+    if (!Array.isArray(tabs)) return;
+    this.lastKnownTabs = tabs;
+    const live = new Set(tabs.map((t) => (typeof t?.tag === "string" ? t.tag : "")).filter(Boolean));
+    for (const tag of this.tabLastUsed.keys()) if (!live.has(tag)) this.tabLastUsed.delete(tag);
+    for (const tag of this.humanTouchedTabs) if (!live.has(tag)) this.humanTouchedTabs.delete(tag);
+  }
+  private async evictIdleHeadlessTabs(
+    currentTabs: Obj[] | undefined,
+    maxContentTabs: number,
+    keepTag: string,
+    hooks: TabHooks | undefined,
+    signal: AbortSignal,
+  ): Promise<Obj[] | undefined> {
+    if (!Array.isArray(currentTabs) || maxContentTabs <= 0) return currentTabs;
+    const contentTabs = currentTabs.filter(
+      (t) =>
+        typeof t?.tag === "string" &&
+        t.tag &&
+        t.controllable !== false &&
+        String(t.url || "").trim() !== "about:blank",
+    );
+    const excess = contentTabs.length - maxContentTabs;
+    if (excess <= 0) return currentTabs;
+
+    const candidates = contentTabs.filter(
+      (t) =>
+        t.tag !== keepTag &&
+        !this.tabOwners.has(t.tag) &&
+        !this.humanTouchedTabs.has(t.tag) &&
+        !this.closingTabs.has(t.tag),
+    );
+    if (!candidates.length) return currentTabs;
+
+    const blocked = hooks?.blockedTags
+      ? await hooks.blockedTags(candidates.map((t) => String(t.tag))).catch(() => new Set<string>())
+      : new Set<string>();
+    const evictable = candidates
+      .filter((t) => !blocked.has(String(t.tag)))
+      .sort((a, b) => (this.tabLastUsed.get(String(a.tag)) ?? 0) - (this.tabLastUsed.get(String(b.tag)) ?? 0))
+      .slice(0, excess);
+    if (!evictable.length) return currentTabs;
+
+    let latestTabs: Obj[] | undefined = currentTabs;
+    const closedTags = new Set<string>();
+    for (const tab of evictable) {
+      const tag = String(tab.tag);
+      if (this.tabOwners.has(tag) || this.humanTouchedTabs.has(tag) || this.closingTabs.has(tag)) continue;
+      this.closingTabs.add(tag);
+      try {
+        const closed = await this.tabGate(tag).run(async () => {
+          if (this.tabOwners.has(tag) || this.humanTouchedTabs.has(tag)) return null;
+          const res = await this.bridge.request(
+            "close_tab",
+            { tabTag: tag },
+            AbortSignal.any([AbortSignal.timeout(4000), signal]),
+          );
+          for (const [k, active] of this.activeTabs) if (active === tag) this.activeTabs.delete(k);
+          for (const k of [...this.snapshots.keys()]) if (k.endsWith(`:${tag}`)) this.snapshots.delete(k);
+          for (const [k, obs] of this.observations) if (obs.tabTag === tag) this.observations.delete(k);
+          this.tabLastUsed.delete(tag);
+          await hooks?.closed?.(tag).catch(() => {});
+          return res;
+        });
+        if (closed) {
+          closedTags.add(tag);
+          if (Array.isArray(closed.tabs)) latestTabs = closed.tabs;
+        }
+      } catch {
+        // Best-effort eviction: never fail the caller's open because an idle tab failed to close.
+      } finally {
+        this.closingTabs.delete(tag);
+      }
+    }
+    if (closedTags.size && Array.isArray(latestTabs)) {
+      latestTabs = latestTabs.filter((t) => typeof t?.tag !== "string" || !closedTags.has(t.tag));
+      this.recordKnownTabs(latestTabs);
+    }
+    return latestTabs;
+  }
   async claimTab(owner: string, tag: string, exclusive = false, hooks?: TabHooks) {
-    if (!tag || this.isHumanView(owner)) return;
+    if (!tag) return;
+    this.touchTab(owner, tag);
+    if (this.isHumanView(owner)) return;
     const holder = this.tabOwners.get(tag);
     assert(
       !holder || holder === owner,
@@ -1871,6 +1968,7 @@ export class Chrome {
         const viewOpts = { screenshot: withView };
         if (action === "list") {
           const res = await this.bridge.request("tabs", { incognito: args.incognito }, signal);
+          this.recordKnownTabs(res.tabs);
           let tabs = await this.visibleTabs(owner, res.tabs, hooks) || [];
           const q = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
           if (q) tabs = tabs.filter((t) => String(t.title || "").toLowerCase().includes(q) || String(t.url || "").toLowerCase().includes(q));
@@ -1896,6 +1994,11 @@ export class Chrome {
           // active=true in its own window without competing on per-window shotLocks, stealing focus, or pausing frames.
           const headless = Boolean((this.bridge as any)?.privateInstance) || process.env.VEGA_BROWSER_MODE === "isolated";
           const newWindow = headless && args.incognito !== true && (Boolean(hooks?.exclusive) || this.tabOwners.size > 0);
+          // Reclaim oldest unowned idle headless tabs BEFORE loading a new page so leaked tabs from completed phases
+          // cannot pile up into 8-9 unthrottled 1920x1200 windows and starve the renderer main thread.
+          if (headless && this.maxHeadlessTabs > 0 && this.lastKnownTabs.length >= this.maxHeadlessTabs) {
+            await this.evictIdleHeadlessTabs(this.lastKnownTabs, Math.max(1, this.maxHeadlessTabs - 1), "", hooks, signal);
+          }
           // Do not hold global gate/visualGate across waitForLoad + doView:
           // the extension serializes fast tab/window creation (global:open) and per-window screenshots (shotLocks),
           // allowing concurrent browser_agent sessions to open and load different pages in parallel.
@@ -1911,9 +2014,14 @@ export class Chrome {
             await recordOpened(hooks, openedTag);
             this.activeTabs.set(owner, openedTag);
           }
-          const tabs = await this.visibleTabs(owner, res.tabs, hooks) || [];
+          this.recordKnownTabs(res.tabs);
+          const finalRawTabs = headless && this.maxHeadlessTabs > 0
+            ? await this.evictIdleHeadlessTabs(res.tabs, this.maxHeadlessTabs, openedTag, hooks, signal)
+            : res.tabs;
+          const tabs = await this.visibleTabs(owner, finalRawTabs, hooks) || [];
           const out: Obj = { tab: openedTag, tabs: compactBrowserTabs(tabs) };
           if (res.view) Object.assign(out, await this.formatView(owner, openedTag, res.view, true));
+          else if (res.viewError) out.viewError = String(res.viewError);
           return out;
         }
         const tag = this.resolveBoundTab(owner, args.tab);
@@ -1929,18 +2037,22 @@ export class Chrome {
           if (action !== "close" && withView) payload.viewOpts = viewOpts;
           const runCmd = () => this.bridge.request(op, payload, signal);
           const res = op === "select_tab" ? await this.visualGate.run(runCmd) : await runCmd();
+          this.recordKnownTabs(res.tabs);
           const tabs = await this.visibleTabs(owner, res.tabs, hooks) || [];
           if (action === "close") {
             if (this.activeTabs.get(owner) === tag) this.activeTabs.delete(owner);
             this.snapshots.delete(`${owner}:${tag}`);
             for (const [key, obs] of this.observations) if (obs.tabTag === tag) this.observations.delete(key);
             if (this.tabOwners.get(tag) === owner) this.tabOwners.delete(tag);
+            this.tabLastUsed.delete(tag);
+            this.humanTouchedTabs.delete(tag);
             await hooks?.closed?.(tag);
             return { closed: tag, tabs: compactBrowserTabs(tabs) };
           }
           this.activeTabs.set(owner, tag);
           const out: Obj = { tab: tag, tabs: compactBrowserTabs(tabs) };
           if (res.view) Object.assign(out, await this.formatView(owner, tag, res.view, true));
+          else if (res.viewError) out.viewError = String(res.viewError);
           return out;
         });
       }
