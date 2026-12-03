@@ -3885,7 +3885,9 @@ export class Employee {
           const guard = abandoned
             ? "本任务为替代原分支的重做分支；请结合原分支取消/失败原因避免重蹈覆辙，执行前先核对工作区与外部状态，不重放不可逆操作。"
             : "前置任务已完成并冻结，不得改动其历史交付物；在其成果基础上完成本次新要求，不重复已完成步骤与已执行的不可逆提交/发送。";
-          chainContext = `\n[前置任务链上下文]（${guard}）\n` + parts.join("\n");
+          const gitChainRule =
+            "代码分支延续规则（硬约束）：任务链涉及代码修改时，优先直接复用前置任务正在使用的原功能分支（及其 worktree）继续开发与提交，不无故另起新分支；动手修改前先 fetch 核对原分支远端是否有新提交，若有更新先安全同步至最新再改（遇本地未提交改动或分叉冲突先核对处理，不盲目覆盖或改写历史）。仅当原分支已合入正式主干/发版分支结束生命周期，或用户明确要求分叉/重开时，才基于原功能分支最新 HEAD 或正式主干/发版基线切出新分支；严禁以多人共享的集成联调/测试分支作为功能分支的切出基线（防止混入他人未发布代码；联调应由功能分支向集成测试分支合并），除非用户或工作原则明确要求。";
+          chainContext = `\n[前置任务链上下文]（${guard} ${gitChainRule}）\n` + parts.join("\n");
         }
       }
       const handoff = computer && (input.handoff !== previous.handoff || input.handoffRevision !== previous.handoffRevision) ? `\n本次电脑交接：${input.handoff || task.text}` : "";
@@ -3898,7 +3900,7 @@ export class Employee {
           ? "\n你在独立的电脑/Chrome会话，只做交接内容，完成后报告实际结果，不调用 task_complete。"
           : "\n简单一步任务可直接执行并带真实 evidence 调用 task_complete 交付（无需为形式建计划）；多步骤、复杂或涉及多方验证的任务先用 task_progress 登记覆盖原始任务与工作原则的计划（可与首拍查询或阶段专家同批发出，不把 task_complete 列入计划）。产出物正文直接写在回复里，可同拍按序调用 task_progress/memory_propose + task_complete 一次交付；仅缺少无法自行查得的必要信息或确需用户处理的阻碍才task_ask_user。";
         prompt += "\n用户明确要求 worktree 时按要求创建或复用，未要求时不得自建；强推、共享分支历史改写、删分支、生产发布须单独授权。";
-        if (!computer) prompt += "\nGit 并发开发：建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；轻量主控可直接用单条只读 bash 解析并用 task_progress 记录，也可交由 code_agent 在阶段内解析建分支后带回完整基线 SHA 再由主控登记，勿仅为记录 SHA 单独冷启动一个只读编码阶段。";
+        if (!computer) prompt += "\nGit 并发开发：动手修改已有分支前，先 fetch 核对对应远端分支是否有更新，若有更新先安全同步至最新再改（遇本地未提交改动或分叉冲突先核对处理，不盲目覆盖或强推）。任务链延续修改优先复用原功能分支（及其 worktree），不无故新开分支；确需新建功能分支时，只基于原功能分支最新 HEAD 或正式主干/发版基线切出，严禁以多人共享的集成联调/测试分支作为功能分支的切出基线（除非用户或工作原则明确要求）。建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；轻量主控可直接用单条只读 bash 解析并用 task_progress 记录，也可交由 code_agent 在阶段内解析建分支后带回完整基线 SHA 再由主控登记，勿仅为记录 SHA 单独冷启动一个只读编码阶段。";
         if (!computer && !task.execution?.localAgent && task.workspaceId && isChainWorkspace(task.cwd, this.employeeId)) {
           prompt += "\n工作区隔离：当前任务链独占默认工作目录（可用 pwd 查看绝对路径，同链的后续/重做任务共用此目录，临时文件写入 $TMPDIR 也会自动隔离）；如需跨任务长期复用大型代码仓库，可放到同 bot 下的 shared/ 目录并用 git worktree 挂载到当前链目录。";
         }
