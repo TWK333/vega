@@ -57,10 +57,21 @@ const tooltip = ref({
 });
 
 const cam = { x: 0, y: 0, scale: 1 };
-let pointerDown = false;
+const activePointers = new Map(); // pointerId -> { x, y, type }
 let dragMoved = false;
+let dragPointerId = null;
+let dragPointerType = "mouse";
 let suppressClickUntil = 0;
+let lastTouchAt = 0;
 let dragStart = { x: 0, y: 0, camX: 0, camY: 0 };
+let pinchStart = null; // { dist, midX, midY, camX, camY, scale }
+let velocity = { vx: 0, vy: 0, lastX: 0, lastY: 0, lastT: 0 };
+let inertiaRaf = 0;
+let transformRaf = 0;
+let pendingSeamUpdate = false;
+let cachedWorldRoot = null;
+let cachedSquareCuts = null;
+let cachedSeamBounds = null; // { seed, x0, x1, y0, y1 }
 let hasFittedOnce = false;
 let lastGroupId = "";
 let previousCells = new Map();
@@ -108,6 +119,8 @@ function svgSnapshotStyles(mode) {
     .march-road.relay { stroke: var(--rm-road-relay); stroke-width: 2.6; stroke-dasharray: 6 4; }
     .march-road.dimmed { opacity: 0.14; }
     .beacon-ring { fill: none; stroke: var(--rm-warn); stroke-width: 2.4; opacity: 0.85; }
+    .marching-ring { fill: none; stroke: var(--rm-road-glow); stroke-width: 2.3; opacity: 0.82; }
+    .marching-ring-inner { fill: none; stroke: var(--rm-road-glow); stroke-width: 1.5; stroke-dasharray: 4 3; opacity: 0.72; }
     .capital-focus-ring { fill: none; stroke-width: 2.8; stroke-dasharray: 6 4; opacity: 0.92; }
     .capital-pulse-ring { fill: none; stroke-width: 2.2; opacity: 0.85; }
   `;
@@ -406,15 +419,30 @@ function frameBounds() {
   };
 }
 
-function drawSeams(g, seedOffset) {
+function drawSeams(g, seedOffset, force = false) {
   const b = frameBounds();
-  const x0 = Math.floor(b.x / SQUARE_SIZE) - 1;
-  const x1 = Math.ceil((b.x + b.width) / SQUARE_SIZE) + 1;
-  const y0 = Math.floor(b.y / SQUARE_SIZE) - 1;
-  const y1 = Math.ceil((b.y + b.height) / SQUARE_SIZE) + 1;
-  const span = `${seedOffset}:${x0}:${x1}:${y0}:${y1}`;
-  if (g.dataset.span === span) return;
-  g.dataset.span = span;
+  const visX0 = Math.floor(b.x / SQUARE_SIZE);
+  const visX1 = Math.ceil((b.x + b.width) / SQUARE_SIZE);
+  const visY0 = Math.floor(b.y / SQUARE_SIZE);
+  const visY1 = Math.ceil((b.y + b.height) / SQUARE_SIZE);
+  // Keep a 3-square overscan buffer so panning doesn't rebuild the seam SVG path on every step.
+  if (
+    !force &&
+    cachedSeamBounds &&
+    cachedSeamBounds.seed === seedOffset &&
+    visX0 >= cachedSeamBounds.x0 + 1 &&
+    visX1 <= cachedSeamBounds.x1 - 1 &&
+    visY0 >= cachedSeamBounds.y0 + 1 &&
+    visY1 <= cachedSeamBounds.y1 - 1
+  ) {
+    return;
+  }
+  const pad = 3;
+  const x0 = visX0 - pad;
+  const x1 = visX1 + pad;
+  const y0 = visY0 - pad;
+  const y1 = visY1 + pad;
+  cachedSeamBounds = { seed: seedOffset, x0, x1, y0, y1 };
   let d = "";
   for (let y = y0; y <= y1; y++) {
     for (let x = x0; x <= x1; x++) {
@@ -425,14 +453,36 @@ function drawSeams(g, seedOffset) {
   for (const p of g.children) p.setAttribute("d", d);
 }
 
-function applyTransform() {
-  const svg = svgEl.value;
-  if (!svg) return;
-  const cuts = svg.querySelector("#squareCuts");
-  if (cuts) drawSeams(cuts, groupSeedOffset(props.group?.id));
-  const root = svg.querySelector("#worldRoot");
+function applyTransform(updateSeams = true) {
+  const root = cachedWorldRoot?.isConnected ? cachedWorldRoot : svgEl.value?.querySelector("#worldRoot");
   if (root) {
+    cachedWorldRoot = root;
     root.setAttribute("transform", `translate(${cam.x.toFixed(1)}, ${cam.y.toFixed(1)}) scale(${cam.scale.toFixed(3)})`);
+  }
+  if (updateSeams && showCuts.value) {
+    const cuts = cachedSquareCuts?.isConnected ? cachedSquareCuts : svgEl.value?.querySelector("#squareCuts");
+    if (cuts) {
+      cachedSquareCuts = cuts;
+      drawSeams(cuts, groupSeedOffset(props.group?.id));
+    }
+  }
+}
+
+function scheduleTransform(updateSeams = false) {
+  if (updateSeams) pendingSeamUpdate = true;
+  if (transformRaf) return;
+  transformRaf = requestAnimationFrame(() => {
+    transformRaf = 0;
+    const withSeams = pendingSeamUpdate;
+    pendingSeamUpdate = false;
+    applyTransform(withSeams);
+  });
+}
+
+function stopInertia() {
+  if (inertiaRaf) {
+    cancelAnimationFrame(inertiaRaf);
+    inertiaRaf = 0;
   }
 }
 
@@ -511,6 +561,7 @@ function exitChainFocus() {
 }
 
 function showTaskTooltip(task, prov, e) {
+  if (performance.now() - lastTouchAt < 650) return;
   moveTooltip(e);
   tooltip.value = {
     ...tooltip.value,
@@ -526,6 +577,7 @@ function showTaskTooltip(task, prov, e) {
 }
 
 function showCapitalTooltip(prov, provTasks, e) {
+  if (performance.now() - lastTouchAt < 650) return;
   moveTooltip(e);
   const running = provTasks.filter((t) => isRunningTask(t.status)).length;
   const attention = provTasks.filter((t) => needsAttention(t.status)).length;
@@ -587,10 +639,30 @@ function drawPatternDefs(defs, mode) {
     }
     defs.appendChild(p);
   };
+  addHatch("hatch-marching", mode === "dark" ? "#60a5fa" : "#2563eb", mode === "dark" ? 0.28 : 0.22, -45, 11);
   addHatch("hatch-stopped", mode === "dark" ? "#94a3b8" : "#64748b", mode === "dark" ? 0.28 : 0.24, 45, 11);
   addHatch("hatch-cancelled", mode === "dark" ? "#78716c" : "#8c8273", mode === "dark" ? 0.24 : 0.22, -45, 13);
   addHatch("hatch-sealed", mode === "dark" ? "#475569" : "#3f3a34", mode === "dark" ? 0.34 : 0.28, 45, 11, true);
   addHatch("hatch-failed", mode === "dark" ? "#f87171" : "#dc2626", mode === "dark" ? 0.28 : 0.22, -45, 10);
+  // Subtle royal diamond pattern for 治所 (capital) tiles so they stand out from surrounding counties
+  const capPat = svgNode("pattern", {
+    id: "hatch-capital",
+    width: 14,
+    height: 14,
+    patternUnits: "userSpaceOnUse",
+    patternTransform: "rotate(45)",
+  });
+  capPat.appendChild(
+    svgNode("rect", {
+      x: 5.5,
+      y: 5.5,
+      width: 2.6,
+      height: 2.6,
+      fill: mode === "dark" ? "#facc15" : "#b45309",
+      "fill-opacity": mode === "dark" ? 0.22 : 0.16,
+    }),
+  );
+  defs.appendChild(capPat);
 }
 
 function buildTopoFeatures(defs, layout, mode, seedOffset) {
@@ -708,12 +780,15 @@ function renderWorld({ refit = false } = {}) {
 
   const root = svgNode("g", { id: "worldRoot" });
   svg.appendChild(root);
+  cachedWorldRoot = root;
+  cachedSquareCuts = null;
+  cachedSeamBounds = null;
 
   if (refit || !hasFittedOnce) {
     hasFittedOnce = true;
     fitCamera(layout);
   } else {
-    applyTransform();
+    applyTransform(false);
   }
 
   // Layer 1: Surrounding Unclaimed Voronoi Hinterland
@@ -737,8 +812,8 @@ function renderWorld({ refit = false } = {}) {
     const path = svgNode("path", {
       d: shape.d,
       fill: pal.capitalFill,
-      stroke: isFocusedBot ? pal.border : pal.capitalFill,
-      "stroke-width": isFocusedBot ? 1.8 : 0.8,
+      stroke: isFocusedBot ? pal.border : pal.capitalStroke,
+      "stroke-width": isFocusedBot ? 2.4 : 1.5,
       class: `region-tile capital-tile ${dimmed ? "dimmed" : ""} ${isFocusedBot ? "selected-bot" : ""}`,
     });
     path.addEventListener("click", () => selectBot(prov.id));
@@ -746,6 +821,14 @@ function renderWorld({ refit = false } = {}) {
     path.addEventListener("mousemove", moveTooltip);
     path.addEventListener("mouseleave", hideTooltip);
     tileLayer.appendChild(path);
+    tileLayer.appendChild(
+      svgNode("path", {
+        d: shape.d,
+        fill: "url(#hatch-capital)",
+        "pointer-events": "none",
+        opacity: dimmed ? "0.18" : "1",
+      }),
+    );
   }
 
   // 2b. Task county tiles (任务城池)
@@ -758,13 +841,15 @@ function renderWorld({ refit = false } = {}) {
     const lifecycleTint = LIFECYCLE_TERRITORY_TINTS[st]?.[mode];
     const fillCol = lifecycleTint ? lifecycleTint.fill : jPal.fill;
     const dimmed = !matchesFilter(task);
+    const isAdvancing = st === "marching";
 
     const path = svgNode("path", {
       d: shape.d,
       fill: fillCol,
       stroke: fillCol,
       "stroke-width": 0.7,
-      class: `region-tile ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "tile-cancelled" : ""}`,
+      "fill-opacity": isAdvancing ? (mode === "dark" ? "0.62" : "0.66") : st === "camped" ? "0.58" : "1",
+      class: `region-tile ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "tile-cancelled" : ""} ${isAdvancing ? "tile-marching" : ""}`,
     });
     path.addEventListener("click", () => openTask(task));
     path.addEventListener("mouseenter", (e) => showTaskTooltip(task, prov, e));
@@ -772,8 +857,29 @@ function renderWorld({ refit = false } = {}) {
     path.addEventListener("mouseleave", hideTooltip);
     tileLayer.appendChild(path);
 
-    // Distinct cartographic hatch overlay for stopped / cancelled / sealed / failed territories
-    if (["stopped", "cancelled", "sealed", "failed"].includes(st)) {
+    // Distinct cartographic hatch overlay for actively marching (under-attack) & ended lifecycle territories
+    if (isAdvancing) {
+      tileLayer.appendChild(
+        svgNode("path", {
+          d: shape.d,
+          fill: "url(#hatch-marching)",
+          "pointer-events": "none",
+          opacity: dimmed ? "0.18" : "1",
+        }),
+      );
+      tileLayer.appendChild(
+        svgNode("path", {
+          d: shape.d,
+          fill: "none",
+          class: "marching-frontier-outline",
+          stroke: mode === "dark" ? "#60a5fa" : "#2563eb",
+          "stroke-width": 2.2,
+          "stroke-dasharray": "6 4",
+          "pointer-events": "none",
+          opacity: dimmed ? "0.18" : "0.88",
+        }),
+      );
+    } else if (["stopped", "cancelled", "sealed", "failed"].includes(st)) {
       tileLayer.appendChild(
         svgNode("path", {
           d: shape.d,
@@ -842,7 +948,8 @@ function renderWorld({ refit = false } = {}) {
     }),
   );
   root.appendChild(cuts);
-  drawSeams(cuts, seedOffset);
+  cachedSquareCuts = cuts;
+  drawSeams(cuts, seedOffset, true);
 
   // Layer 3c: Conquered Topographic Watershed Inset (for completed tasks)
   const taskById = new Map(taskList.map((t) => [t.id, t]));
@@ -1059,19 +1166,36 @@ function renderWorld({ refit = false } = {}) {
   }
 
   for (const task of taskList) {
-    if (!task.parentId || !layout.coords.has(task.parentId) || !layout.coords.has(task.id)) continue;
-    const from = layout.coords.get(task.parentId);
-    const to = layout.coords.get(task.id);
+    if (!layout.coords.has(task.id)) continue;
     const st = task.mapState;
-    drawRoad({
-      from,
-      to,
-      kind: task.edgeKind || "follow_up",
-      label: mapEdgeLabel(task.edgeKind),
-      active: st === "marching" || st === "beacon",
-      dimmed: !matchesFilter(task) && !matchesFilter(taskById.get(task.parentId) || task),
-      onClick: task.chainId ? () => focusChain(task.chainId, junNameOf(task)) : null,
-    });
+    if (task.parentId && layout.coords.has(task.parentId)) {
+      const from = layout.coords.get(task.parentId);
+      const to = layout.coords.get(task.id);
+      drawRoad({
+        from,
+        to,
+        kind: task.edgeKind || "follow_up",
+        label: mapEdgeLabel(task.edgeKind),
+        active: st === "marching" || st === "beacon",
+        dimmed: !matchesFilter(task) && !matchesFilter(taskById.get(task.parentId) || task),
+        onClick: task.chainId ? () => focusChain(task.chainId, junNameOf(task)) : null,
+      });
+    } else if (st === "marching" || st === "beacon" || st === "camped") {
+      // Active root tasks show an animated marching dashed route directly from their bot's 治所 (capital)!
+      const capShape = layout.coords.get(capitalNodeId(task.provinceId));
+      const to = layout.coords.get(task.id);
+      if (capShape && to) {
+        drawRoad({
+          from: capShape,
+          to,
+          kind: st === "beacon" ? "retry" : "attack",
+          label: st === "marching" ? "进攻中" : taskLabel(task.status),
+          active: st === "marching" || st === "beacon",
+          dimmed: !matchesFilter(task),
+          onClick: null,
+        });
+      }
+    }
   }
   for (const rel of layout.relays) {
     const from = layout.coords.get(rel.fromId);
@@ -1260,6 +1384,9 @@ function renderWorld({ refit = false } = {}) {
 
     if (st === "beacon") {
       g.appendChild(svgNode("circle", { cx: 0, cy: -10, r: 28, class: "beacon-ring" }));
+    } else if (st === "marching") {
+      g.appendChild(svgNode("circle", { cx: 0, cy: -10, r: 29, class: "marching-ring" }));
+      g.appendChild(svgNode("circle", { cx: 0, cy: -10, r: 24, class: "marching-ring-inner" }));
     }
 
     const glyph = svgNode("g", { class: "city-glyph", transform: "translate(0, -10)" });
@@ -1275,7 +1402,7 @@ function renderWorld({ refit = false } = {}) {
     glyph.appendChild(svgNode("ellipse", { cx: 0, cy: 17, rx: 22, ry: 7, fill: "rgba(0,0,0,0.2)" }));
 
     if (st === "camped") {
-      // War tent (扎营待命)
+      // War tent (排队中 / 等待外部结果)
       glyph.appendChild(
         svgNode("path", {
           d: "M -18 14 L 0 -12 L 18 14 Z",
@@ -1286,6 +1413,29 @@ function renderWorld({ refit = false } = {}) {
         }),
       );
       glyph.appendChild(svgNode("path", { d: "M -5 14 L 0 2 L 5 14 Z", fill: castleStroke, opacity: 0.55 }));
+    } else if (st === "marching") {
+      // Active siege / under-construction stronghold (进攻中 — visually distinct from completed peaceful castle!)
+      glyph.appendChild(
+        svgNode("path", {
+          d: "M -20 15 L -20 -1 L -13 -1 L -13 -7 L -5 -7 L -5 1 L 5 1 L 5 -7 L 13 -7 L 13 -1 L 20 -1 L 20 15 Z",
+          fill: castleFill,
+          stroke: mode === "dark" ? "#93c5fd" : "#1d4ed8",
+          "stroke-width": 2,
+          "stroke-linejoin": "round",
+          "stroke-dasharray": "4 2",
+        }),
+      );
+      // Animated assault war banner + crossed-spear crest
+      glyph.appendChild(
+        svgNode("path", {
+          d: "M 0 1 L 0 -24 L 15 -19 L 0 -13",
+          fill: "#2563eb",
+          stroke: "#ffffff",
+          "stroke-width": 1.4,
+          "stroke-linejoin": "round",
+        }),
+      );
+      glyph.appendChild(svgNode("path", { d: "M -4 15 L -4 7 A 4 4 0 0 1 4 7 L 4 15 Z", fill: castleStroke, opacity: 0.8 }));
     } else if (st === "cancelled") {
       // Abandoned ruins (撤军弃城)
       glyph.appendChild(
@@ -1430,7 +1580,7 @@ function renderWorld({ refit = false } = {}) {
     // City Nameplate
     const prog = st === "marching" ? planProgress(task.plan) : null;
     const plateW = 136;
-    const plateH = prog ? 32 : 25;
+    const plateH = st === "marching" ? 34 : 25;
     const plateStroke =
       st === "beacon"
         ? "#d97706"
@@ -1489,10 +1639,15 @@ function renderWorld({ refit = false } = {}) {
       ),
     );
 
-    if (prog) {
-      const pct = Math.max(12, prog.percent);
-      g.appendChild(svgNode("rect", { x: -46, y: 34, width: 92, height: 4, rx: 2, fill: mode === "dark" ? "#334155" : "#e2e8f0" }));
-      g.appendChild(svgNode("rect", { x: -46, y: 34, width: (92 * pct) / 100, height: 4, rx: 2, fill: "#2563eb" }));
+    if (st === "marching") {
+      g.appendChild(svgNode("rect", { x: -48, y: 34, width: 96, height: 4.5, rx: 2.25, fill: mode === "dark" ? "#334155" : "#dbeafe" }));
+      if (prog) {
+        const pct = Math.max(14, prog.percent);
+        g.appendChild(svgNode("rect", { x: -48, y: 34, width: (96 * pct) / 100, height: 4.5, rx: 2.25, fill: "#2563eb" }));
+      } else {
+        // Indeterminate advancing bar when task is running without explicit plan steps yet
+        g.appendChild(svgNode("rect", { x: -48, y: 34, width: 42, height: 4.5, rx: 2.25, fill: "#2563eb", class: "marching-bar-slide" }));
+      }
     }
 
     if (st === "beacon" && !dimmed) {
@@ -1638,66 +1793,214 @@ function diffAndRender(refit = false) {
   }
 }
 
-// Pan & Zoom handlers
-function onPointerDown(e) {
-  if (e.button !== 0) return;
-  pointerDown = true;
-  dragMoved = false;
-  dragStart = { x: e.clientX, y: e.clientY, camX: cam.x, camY: cam.y };
+// Pan, Pinch-to-Zoom & Momentum Glide handlers (smooth on both mobile touch and desktop mouse)
+function startPinch() {
+  const pts = [...activePointers.values()];
+  if (pts.length < 2) return;
+  const vp = viewportEl.value;
+  if (!vp) return;
+  const rect = vp.getBoundingClientRect();
+  const [a, b] = pts;
+  pinchStart = {
+    dist: Math.max(12, Math.hypot(b.x - a.x, b.y - a.y)),
+    midX: (a.x + b.x) / 2 - rect.left,
+    midY: (a.y + b.y) / 2 - rect.top,
+    camX: cam.x,
+    camY: cam.y,
+    scale: cam.scale,
+  };
+  dragMoved = true;
+  cancelActiveFlip();
+  stopInertia();
+  hideTooltip();
+  viewportEl.value?.classList.add("dragging");
 }
+
+function startInertia() {
+  stopInertia();
+  const speed = Math.hypot(velocity.vx, velocity.vy);
+  if (speed < 0.16) {
+    applyTransform(true);
+    return;
+  }
+  let vx = Math.max(-2.6, Math.min(2.6, velocity.vx));
+  let vy = Math.max(-2.6, Math.min(2.6, velocity.vy));
+  let prev = performance.now();
+  const step = (now) => {
+    const dt = Math.min(32, Math.max(4, now - prev));
+    prev = now;
+    cam.x += vx * dt;
+    cam.y += vy * dt;
+    const decay = Math.pow(0.915, dt / 16);
+    vx *= decay;
+    vy *= decay;
+    applyTransform(false);
+    if (Math.hypot(vx, vy) < 0.04) {
+      inertiaRaf = 0;
+      applyTransform(true);
+      return;
+    }
+    inertiaRaf = requestAnimationFrame(step);
+  };
+  inertiaRaf = requestAnimationFrame(step);
+}
+
+function onPointerDown(e) {
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  if (e.pointerType === "touch") {
+    lastTouchAt = performance.now();
+    hideTooltip();
+  }
+  stopInertia();
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
+
+  if (activePointers.size === 1) {
+    pinchStart = null;
+    dragPointerId = e.pointerId;
+    dragPointerType = e.pointerType || "mouse";
+    dragMoved = false;
+    dragStart = { x: e.clientX, y: e.clientY, camX: cam.x, camY: cam.y };
+    velocity = { vx: 0, vy: 0, lastX: e.clientX, lastY: e.clientY, lastT: performance.now() };
+  } else if (activePointers.size === 2) {
+    startPinch();
+  }
+}
+
 function onPointerMove(e) {
-  if (!pointerDown) return;
+  if (!activePointers.has(e.pointerId)) return;
+  if (e.pointerType === "touch") lastTouchAt = performance.now();
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
+
+  // Two-finger pinch-to-zoom + pan
+  if (activePointers.size >= 2 && pinchStart) {
+    const vp = viewportEl.value;
+    if (!vp) return;
+    const rect = vp.getBoundingClientRect();
+    const [a, b] = [...activePointers.values()];
+    const curDist = Math.max(12, Math.hypot(b.x - a.x, b.y - a.y));
+    const curMidX = (a.x + b.x) / 2 - rect.left;
+    const curMidY = (a.y + b.y) / 2 - rect.top;
+    const nextScale = Math.min(2.4, Math.max(0.35, pinchStart.scale * (curDist / pinchStart.dist)));
+    const ratio = nextScale / pinchStart.scale;
+    cam.scale = nextScale;
+    cam.x = curMidX - (pinchStart.midX - pinchStart.camX) * ratio;
+    cam.y = curMidY - (pinchStart.midY - pinchStart.camY) * ratio;
+    applyTransform(false);
+    return;
+  }
+
+  // Single-finger / mouse pan
+  if (e.pointerId !== dragPointerId) return;
   const dx = e.clientX - dragStart.x;
   const dy = e.clientY - dragStart.y;
-  if (!dragMoved && Math.hypot(dx, dy) > 5) {
+  const threshold = dragPointerType === "touch" ? 8 : 5;
+  if (!dragMoved && Math.hypot(dx, dy) > threshold) {
     dragMoved = true;
     cancelActiveFlip();
     hideTooltip();
     viewportEl.value?.classList.add("dragging");
+    try {
+      viewportEl.value?.setPointerCapture?.(e.pointerId);
+    } catch {}
   }
   if (dragMoved) {
+    const now = performance.now();
+    const dt = now - velocity.lastT;
+    if (dt > 0) {
+      const ivx = (e.clientX - velocity.lastX) / dt;
+      const ivy = (e.clientY - velocity.lastY) / dt;
+      velocity.vx = velocity.vx * 0.45 + ivx * 0.55;
+      velocity.vy = velocity.vy * 0.45 + ivy * 0.55;
+      velocity.lastX = e.clientX;
+      velocity.lastY = e.clientY;
+      velocity.lastT = now;
+    }
     cam.x = dragStart.camX + dx;
     cam.y = dragStart.camY + dy;
-    applyTransform();
+    applyTransform(false);
   }
 }
-function onPointerUp() {
-  if (pointerDown && dragMoved) suppressClickUntil = performance.now() + 90;
-  pointerDown = false;
+
+function onPointerUp(e) {
+  if (!activePointers.has(e.pointerId)) return;
+  const wasTouch = activePointers.get(e.pointerId)?.type === "touch";
+  if (wasTouch) lastTouchAt = performance.now();
+  try {
+    if (viewportEl.value?.hasPointerCapture?.(e.pointerId)) {
+      viewportEl.value.releasePointerCapture(e.pointerId);
+    }
+  } catch {}
+  activePointers.delete(e.pointerId);
+
+  if (activePointers.size >= 2) {
+    startPinch();
+    return;
+  }
+
+  // Seamless handoff from 2-finger pinch back to 1-finger pan without jumping
+  if (activePointers.size === 1) {
+    pinchStart = null;
+    const [[remId, rem]] = [...activePointers.entries()];
+    dragPointerId = remId;
+    dragPointerType = rem.type;
+    dragStart = { x: rem.x, y: rem.y, camX: cam.x, camY: cam.y };
+    velocity = { vx: 0, vy: 0, lastX: rem.x, lastY: rem.y, lastT: performance.now() };
+    applyTransform(true);
+    return;
+  }
+
+  const wasPinch = !!pinchStart;
+  const wasDragging = dragMoved;
+  pinchStart = null;
+  dragPointerId = null;
   dragMoved = false;
   viewportEl.value?.classList.remove("dragging");
+
+  if (wasDragging || wasPinch) {
+    suppressClickUntil = performance.now() + 140;
+    const freshVelocity = performance.now() - velocity.lastT < 90;
+    if (wasTouch && !wasPinch && freshVelocity) {
+      startInertia();
+    } else {
+      applyTransform(true);
+    }
+  }
 }
+
 function onWheel(e) {
   e.preventDefault();
   cancelActiveFlip();
+  stopInertia();
   const vp = viewportEl.value;
   if (!vp) return;
   const rect = vp.getBoundingClientRect();
   const mx = e.clientX - rect.left;
   const my = e.clientY - rect.top;
-  const next = Math.min(2.3, Math.max(0.38, cam.scale * (e.deltaY < 0 ? 1.1 : 0.9)));
+  const next = Math.min(2.4, Math.max(0.35, cam.scale * (e.deltaY < 0 ? 1.1 : 0.9)));
   cam.x = mx - (mx - cam.x) * (next / cam.scale);
   cam.y = my - (my - cam.y) * (next / cam.scale);
   cam.scale = next;
-  applyTransform();
+  applyTransform(true);
 }
 
 function zoomBy(factor) {
   cancelActiveFlip();
+  stopInertia();
   const vp = viewportEl.value;
   if (!vp) return;
   const rect = vp.getBoundingClientRect();
   const mx = rect.width / 2;
   const my = rect.height / 2;
-  const next = Math.min(2.3, Math.max(0.38, cam.scale * factor));
+  const next = Math.min(2.4, Math.max(0.35, cam.scale * factor));
   cam.x = mx - (mx - cam.x) * (next / cam.scale);
   cam.y = my - (my - cam.y) * (next / cam.scale);
   cam.scale = next;
-  applyTransform();
+  applyTransform(true);
 }
 
 function resetFit() {
   cancelActiveFlip();
+  stopInertia();
   focusedChainId.value = "";
   focusedChainName.value = "";
   if (lastLayout) fitCamera(lastLayout);
@@ -1736,22 +2039,40 @@ watch(
   },
 );
 
+function onGestureStart(e) {
+  e.preventDefault();
+}
+function onTouchMove(e) {
+  // Extra safeguard for mobile WebViews (e.g. WeChat / older iOS Safari) that may ignore CSS touch-action on SVG children.
+  if (activePointers.size > 0 || e.touches.length >= 2) e.preventDefault();
+}
+
 onMounted(() => {
-  window.addEventListener("pointermove", onPointerMove);
+  const vp = viewportEl.value;
+  if (vp) {
+    vp.addEventListener("pointerdown", onPointerDown);
+    vp.addEventListener("wheel", onWheel, { passive: false });
+    vp.addEventListener("touchmove", onTouchMove, { passive: false });
+    vp.addEventListener("gesturestart", onGestureStart, { passive: false });
+  }
+  window.addEventListener("pointermove", onPointerMove, { passive: true });
   window.addEventListener("pointerup", onPointerUp);
-  if (viewportEl.value && typeof ResizeObserver !== "undefined") {
+  window.addEventListener("pointercancel", onPointerUp);
+  if (vp && typeof ResizeObserver !== "undefined") {
     let prevW = 0;
     let prevH = 0;
     resizeObserver = new ResizeObserver((entries) => {
       const { width, height } = entries[0]?.contentRect || {};
       if (!width || !height) return;
-      if (Math.abs(width - prevW) > 16 || Math.abs(height - prevH) > 16) {
+      const widthChanged = Math.abs(width - prevW) > 24;
+      const majorHeightChanged = Math.abs(height - prevH) > 160 && performance.now() - lastTouchAt > 1000;
+      if (widthChanged || majorHeightChanged) {
         prevW = width;
         prevH = height;
         if (lastLayout) fitCamera(lastLayout);
       }
     });
-    resizeObserver.observe(viewportEl.value);
+    resizeObserver.observe(vp);
   }
   diffAndRender(true);
 });
@@ -1759,8 +2080,18 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearTimeout(noteTimer);
   cancelActiveFlip();
+  stopInertia();
+  if (transformRaf) cancelAnimationFrame(transformRaf);
+  const vp = viewportEl.value;
+  if (vp) {
+    vp.removeEventListener("pointerdown", onPointerDown);
+    vp.removeEventListener("wheel", onWheel);
+    vp.removeEventListener("touchmove", onTouchMove);
+    vp.removeEventListener("gesturestart", onGestureStart);
+  }
   window.removeEventListener("pointermove", onPointerMove);
   window.removeEventListener("pointerup", onPointerUp);
+  window.removeEventListener("pointercancel", onPointerUp);
   resizeObserver?.disconnect();
 });
 </script>
@@ -1856,7 +2187,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Main Interactive SVG Viewport -->
-    <div ref="viewportEl" class="map-viewport" @pointerdown="onPointerDown" @wheel="onWheel">
+    <div ref="viewportEl" class="map-viewport">
       <svg ref="svgEl" class="world-svg" xmlns="http://www.w3.org/2000/svg"></svg>
       <div v-if="loading && !provinces.length" class="map-empty">
         <span class="spinner" aria-hidden="true"></span>
@@ -1930,6 +2261,8 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: none;
   color: var(--rm-text);
   background:
     radial-gradient(ellipse at 50% 45%, rgba(255, 252, 244, 0.55), transparent 65%),
@@ -1996,9 +2329,14 @@ onBeforeUnmount(() => {
   inset: 0;
   cursor: grab;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: none;
+  overscroll-behavior: none;
 }
 .map-viewport.dragging { cursor: grabbing; }
-.world-svg { width: 100%; height: 100%; display: block; }
+.world-svg { width: 100%; height: 100%; display: block; touch-action: none; }
+.realm-stage :deep(#worldRoot) { will-change: transform; }
 
 .map-empty {
   position: absolute;
@@ -2349,6 +2687,8 @@ onBeforeUnmount(() => {
 .realm-stage :deep(.march-road.dimmed) { opacity: 0.14; }
 
 .realm-stage :deep(.beacon-ring) { fill: none; stroke: var(--rm-warn); stroke-width: 2.4; opacity: 0.85; }
+.realm-stage :deep(.marching-ring) { fill: none; stroke: var(--rm-accent); stroke-width: 2.3; opacity: 0.82; }
+.realm-stage :deep(.marching-ring-inner) { fill: none; stroke: var(--rm-accent); stroke-width: 1.5; stroke-dasharray: 4 3; opacity: 0.72; }
 .realm-stage :deep(.expand-ring) { fill: none; stroke-width: 2.6; opacity: 0.9; }
 .realm-stage :deep(.capital-focus-ring) { fill: none; stroke-width: 2.8; stroke-dasharray: 6 4; opacity: 0.92; }
 .realm-stage :deep(.capital-pulse-ring) { fill: none; stroke-width: 2.2; opacity: 0.85; }
@@ -2365,10 +2705,17 @@ onBeforeUnmount(() => {
 
 @media (prefers-reduced-motion: no-preference) {
   .realm-stage :deep(.beacon-ring),
+  .realm-stage :deep(.marching-ring),
   .realm-stage :deep(.capital-pulse-ring) {
     transform-box: fill-box;
     transform-origin: center;
     animation: rm-ring-pulse 2s ease-out infinite;
+  }
+  .realm-stage :deep(.marching-frontier-outline) {
+    animation: rm-march-dash 1.4s steps(20, end) infinite;
+  }
+  .realm-stage :deep(.marching-bar-slide) {
+    animation: rm-bar-slide 1.4s ease-in-out infinite alternate;
   }
   .realm-stage :deep(.expand-ring) {
     transform-box: fill-box;
@@ -2403,6 +2750,10 @@ onBeforeUnmount(() => {
   0% { transform: scale(0.88); opacity: 0.9; }
   100% { transform: scale(1.48); opacity: 0; }
 }
+@keyframes rm-bar-slide {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(54px); }
+}
 @keyframes rm-vanish {
   0% { opacity: 0.88; transform: scale(1); }
   100% { opacity: 0; transform: scale(0.84); }
@@ -2420,7 +2771,12 @@ onBeforeUnmount(() => {
   .shortcut-kbd, .btn-label { display: none; }
 }
 @media (max-width: 767px) {
-  .beacon-stack { max-width: calc(100% - 24px); }
+  .hud-top { top: 8px; left: 8px; right: 8px; gap: 6px; }
+  .realm-badge { padding: 4px 8px; }
+  .realm-name { max-width: 112px; font-size: 12px; }
+  .filter-bar { max-width: calc(100vw - 16px); overflow-x: auto; scrollbar-width: none; }
+  .beacon-stack { top: 96px; left: 8px; max-width: calc(100% - 16px); }
+  .zoom-box button { width: 38px; height: 36px; min-height: 36px; font-size: 16px; }
   .legend-card { display: none; }
 }
 </style>

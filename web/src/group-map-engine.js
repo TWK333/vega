@@ -14,38 +14,44 @@ const DIRS = [
   { q: 0, r: 1 },
 ];
 
+// Royal gilded-ivory capital ground so every bot's 治所 stands out unmistakably from surrounding task colors.
+export const CAPITAL_GROUND = {
+  light: { fill: "#f6e9c6", innerBorder: "#c89b3c" },
+  dark: { fill: "rgba(218, 175, 74, 0.24)", innerBorder: "#eab308" },
+};
+
 export const PROVINCE_PALETTES = [
   {
-    dark: { border: "#60a5fa", ribbon: "#3b82f6", text: "#bfdbfe", crest: "#2563eb", capitalFill: "rgba(37, 99, 235, 0.36)", capitalStroke: "#93c5fd" },
-    light: { border: "#1d4ed8", ribbon: "#2563eb", text: "#1e3a8a", crest: "#1d4ed8", capitalFill: "#bfd6f6", capitalStroke: "#1d4ed8" },
+    dark: { border: "#60a5fa", ribbon: "#3b82f6", text: "#bfdbfe", crest: "#2563eb", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
+    light: { border: "#1d4ed8", ribbon: "#2563eb", text: "#1e3a8a", crest: "#1d4ed8", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
   },
   {
-    dark: { border: "#34d399", ribbon: "#10b981", text: "#a7f3d0", crest: "#059669", capitalFill: "rgba(16, 185, 129, 0.34)", capitalStroke: "#6ee7b7" },
-    light: { border: "#047857", ribbon: "#059669", text: "#064e3b", crest: "#047857", capitalFill: "#bce3cd", capitalStroke: "#047857" },
+    dark: { border: "#34d399", ribbon: "#10b981", text: "#a7f3d0", crest: "#059669", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
+    light: { border: "#047857", ribbon: "#059669", text: "#064e3b", crest: "#047857", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
   },
   {
-    dark: { border: "#c084fc", ribbon: "#8b5cf6", text: "#e9d5ff", crest: "#7c3aed", capitalFill: "rgba(139, 92, 246, 0.34)", capitalStroke: "#d8b4fe" },
-    light: { border: "#6d28d9", ribbon: "#7c3aed", text: "#4c1d95", crest: "#6d28d9", capitalFill: "#d6c6f0", capitalStroke: "#6d28d9" },
+    dark: { border: "#c084fc", ribbon: "#8b5cf6", text: "#e9d5ff", crest: "#7c3aed", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
+    light: { border: "#6d28d9", ribbon: "#7c3aed", text: "#4c1d95", crest: "#6d28d9", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
   },
   {
-    dark: { border: "#fbbf24", ribbon: "#d97706", text: "#fde68a", crest: "#b45309", capitalFill: "rgba(217, 119, 6, 0.34)", capitalStroke: "#fcd34d" },
-    light: { border: "#b45309", ribbon: "#d97706", text: "#78350f", crest: "#b45309", capitalFill: "#eed4a4", capitalStroke: "#b45309" },
+    dark: { border: "#fbbf24", ribbon: "#d97706", text: "#fde68a", crest: "#b45309", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
+    light: { border: "#b45309", ribbon: "#d97706", text: "#78350f", crest: "#b45309", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
   },
   {
-    dark: { border: "#fb7185", ribbon: "#e11d48", text: "#fecdd3", crest: "#be123c", capitalFill: "rgba(225, 29, 72, 0.32)", capitalStroke: "#fda4af" },
-    light: { border: "#be123c", ribbon: "#e11d48", text: "#881337", crest: "#be123c", capitalFill: "#edc3ca", capitalStroke: "#be123c" },
+    dark: { border: "#fb7185", ribbon: "#e11d48", text: "#fecdd3", crest: "#be123c", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
+    light: { border: "#be123c", ribbon: "#e11d48", text: "#881337", crest: "#be123c", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
   },
   {
-    dark: { border: "#22d3ee", ribbon: "#06b6d4", text: "#a5f3fc", crest: "#0891b2", capitalFill: "rgba(6, 182, 212, 0.32)", capitalStroke: "#67e8f9" },
-    light: { border: "#0e7490", ribbon: "#0891b2", text: "#164e63", crest: "#0e7490", capitalFill: "#bce0e6", capitalStroke: "#0e7490" },
+    dark: { border: "#22d3ee", ribbon: "#06b6d4", text: "#a5f3fc", crest: "#0891b2", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
+    light: { border: "#0e7490", ribbon: "#0891b2", text: "#164e63", crest: "#0e7490", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
   },
   {
-    dark: { border: "#a3e635", ribbon: "#65a30d", text: "#d9f99d", crest: "#4d7c0f", capitalFill: "rgba(101, 163, 13, 0.30)", capitalStroke: "#bef264" },
-    light: { border: "#4d7c0f", ribbon: "#65a30d", text: "#365314", crest: "#4d7c0f", capitalFill: "#d2e2b2", capitalStroke: "#4d7c0f" },
+    dark: { border: "#a3e635", ribbon: "#65a30d", text: "#d9f99d", crest: "#4d7c0f", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
+    light: { border: "#4d7c0f", ribbon: "#65a30d", text: "#365314", crest: "#4d7c0f", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
   },
   {
-    dark: { border: "#818cf8", ribbon: "#4f46e5", text: "#c7d2fe", crest: "#4338ca", capitalFill: "rgba(79, 70, 229, 0.34)", capitalStroke: "#a5b4fc" },
-    light: { border: "#4338ca", ribbon: "#4f46e5", text: "#312e81", crest: "#4338ca", capitalFill: "#c8ccf2", capitalStroke: "#4338ca" },
+    dark: { border: "#818cf8", ribbon: "#4f46e5", text: "#c7d2fe", crest: "#4338ca", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
+    light: { border: "#4338ca", ribbon: "#4f46e5", text: "#312e81", crest: "#4338ca", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
   },
 ];
 
@@ -55,8 +61,8 @@ export const JUN_PALETTES = [
     light: { fill: "#cddcf0", ribbon: "#3b82f6", stroke: "#2563eb", castle: "#1d4ed8", label: "#1e40af" },
   },
   {
-    dark: { fill: "rgba(217, 119, 6, 0.25)", ribbon: "#f59e0b", stroke: "#fbbf24", castle: "#d97706", label: "#fcd34d" },
-    light: { fill: "#edd9b4", ribbon: "#d97706", stroke: "#b45309", castle: "#b45309", label: "#92400e" },
+    dark: { fill: "rgba(234, 88, 12, 0.25)", ribbon: "#ea580c", stroke: "#fb923c", castle: "#c2410c", label: "#fdba74" },
+    light: { fill: "#ecc8b4", ribbon: "#ea580c", stroke: "#c2410c", castle: "#c2410c", label: "#9a3412" },
   },
   {
     dark: { fill: "rgba(16, 185, 129, 0.24)", ribbon: "#10b981", stroke: "#34d399", castle: "#059669", label: "#6ee7b7" },

@@ -207,6 +207,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
           id: 'bot-qa', name: '回归验收助手', mine: false, tasks: [
             { id: 'q1', text: '指标配置全量回归', status: 'done', createdAt: 400, requester: { kind: 'employee', id: 'bot-dev', name: '情报开发测试' }, canControl: false },
             { id: 'q2', text: '手游文案热修验收', status: 'failed', error: '测试环境超时', createdAt: 450, parentId: 'q1', chainId: 'ch2', chainSeq: 2, edgeKind: 'follow_up', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+            { id: 'q3', text: '接口冒烟回归', status: 'running', createdAt: 470, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
           ],
         },
         {
@@ -264,9 +265,30 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         const mapEl = document.querySelector('.group-work');
         const svg = document.querySelector('.world-svg');
         check(!!svg && svg.querySelectorAll('.capital-hit').length === 3, 'all 3 bot capitals render on map');
-        check(svg.querySelectorAll('.city-hit').length === 9, 'all 9 task cities render on map');
+        check(svg.querySelectorAll('.city-hit').length === 10, 'all 10 task cities render on map');
+        check(svg.querySelectorAll('.march-road.active').length >= 2, 'active root & chain tasks show animated attacking dashed roads');
+        check(svg.querySelectorAll('.marching-ring').length === 2, 'running tasks render pulsing attacking city rings');
         check(chatEl.getBoundingClientRect().width <= 420 && mapEl.getBoundingClientRect().width >= 900, 'chat is narrowed and territory map takes main screen: chat=' + chatEl.getBoundingClientRect().width + ' map=' + mapEl.getBoundingClientRect().width);
         if (mode === 'screenshot-main') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
+
+        // Touch pan & two-finger pinch-to-zoom verification
+        const vp = document.querySelector('.map-viewport');
+        const rootBefore = document.querySelector('#worldRoot').getAttribute('transform');
+        check(getComputedStyle(vp).touchAction === 'none', 'map viewport disables browser scroll hijack via touch-action: none');
+        vp.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 11, pointerType: 'touch', clientX: 600, clientY: 400 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 11, pointerType: 'touch', clientX: 720, clientY: 460 }));
+        await flush(4);
+        const rootAfterPan = document.querySelector('#worldRoot').getAttribute('transform');
+        check(rootAfterPan !== rootBefore, 'single-finger touch drag pans the map smoothly');
+        // Second finger joins for pinch-to-zoom
+        vp.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 12, pointerType: 'touch', clientX: 820, clientY: 460 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 12, pointerType: 'touch', clientX: 960, clientY: 460 }));
+        await flush(4);
+        const rootAfterPinch = document.querySelector('#worldRoot').getAttribute('transform');
+        check(rootAfterPinch !== rootAfterPan, 'two-finger pinch zooms the map smoothly');
+        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 12, pointerType: 'touch', clientX: 960, clientY: 460 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 11, pointerType: 'touch', clientX: 720, clientY: 460 }));
+        await flush(4);
 
         // Fullscreen toggle collapses chat and expands map to full width
         const fsBtn = document.querySelector('.primary-toggle');
@@ -301,7 +323,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         };
         membersData[0].tasks.push({ id: 'c-new', text: '新增拓土任务', status: 'running', createdAt: 999, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true });
         state.revision++; await flush(6);
-        check(document.querySelectorAll('.world-svg .city-hit').length === 10, 'new task adds new city tile');
+        check(document.querySelectorAll('.world-svg .city-hit').length === 11, 'new task adds new city tile');
         check(await waitFlipCanvas(), 'new task triggers jigsaw tile-flip animation');
 
         // Sealing a task triggers jigsaw tile-flip animation
@@ -312,7 +334,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         // Deleting a task triggers jigsaw tile-flip animation and returns that tile to fog
         membersData[0].tasks = membersData[0].tasks.filter(t => t.id !== 'c5');
         state.revision++; await flush(6);
-        check(document.querySelectorAll('.world-svg .city-hit').length === 9, 'deleted task removes city tile back to fog');
+        check(document.querySelectorAll('.world-svg .city-hit').length === 10, 'deleted task removes city tile back to fog');
         check(await waitFlipCanvas(), 'deleting task triggers jigsaw tile-flip animation');
 
         document.querySelector('#result').textContent = 'ok';
