@@ -254,9 +254,9 @@ test("Tools.read renders contact sheet for animated GIFs and extracts exact fram
   assert.equal(frame2.value.frame, 2);
   assert.equal(frame2.value.totalFrames, 3);
   assert.equal(frame2.images?.length, 1);
-  const blob = await store.blobData(frame2.images![0].blobId!);
-  assert(blob);
-  const stats = await sharp(Buffer.from(blob.data)).stats();
+  const frame2Data = await store.readArchiveFile(frame2.images![0]);
+  assert(frame2Data);
+  const stats = await sharp(frame2Data.data).stats();
   assert(stats.channels[1].mean > 180 && stats.channels[0].mean < 60, "frame 2 should be green");
 
   // Out-of-bounds frame rejects cleanly.
@@ -456,12 +456,12 @@ test("Tools.read supports video overview contact sheet, timestamps, startSec/end
   const detail = await tools.read({ path: videoPath, timestamps: [1, 6, 10] });
   assert.equal(detail.value.video, true);
   assert.equal(detail.images?.length, 3);
-  const b0 = await store.blobData(detail.images![0].blobId!);
-  const b1 = await store.blobData(detail.images![1].blobId!);
-  const b2 = await store.blobData(detail.images![2].blobId!);
-  assert((await sharp(Buffer.from(b0!.data)).stats()).channels[0].mean > 180);
-  assert((await sharp(Buffer.from(b1!.data)).stats()).channels[1].mean > 180);
-  assert((await sharp(Buffer.from(b2!.data)).stats()).channels[2].mean > 180);
+  const b0 = await store.readArchiveFile(detail.images![0]);
+  const b1 = await store.readArchiveFile(detail.images![1]);
+  const b2 = await store.readArchiveFile(detail.images![2]);
+  assert((await sharp(b0!.data).stats()).channels[0].mean > 180);
+  assert((await sharp(b1!.data).stats()).channels[1].mean > 180);
+  assert((await sharp(b2!.data).stats()).channels[2].mean > 180);
 
   // 3) Time range startSec..endSec extracts bounded sequence.
   const range = await tools.read({ path: videoPath, startSec: 5, endSec: 7, maxFrames: 2 });
@@ -480,34 +480,49 @@ test("Tools.read supports video overview contact sheet, timestamps, startSec/end
   assert.equal(cropped.value.frames[0].height, 40);
 });
 
-test("storeAttachments accepts pre-uploaded blobIds only for authorized users", async () => {
+test("storeAttachments accepts pre-uploaded files (url and legacy blobId) only for authorized users", async () => {
   const store = await Store.open(":memory:");
   try {
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "user-owner", "owner", "x", "operator", 0, Date.now(), 0);
     await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "user-stranger", "stranger", "x", "operator", 0, Date.now(), 0);
-    const session = await store.newSession();
+    const session = await store.newSession({ ownerId: "user-owner" });
     const videoData = makeFakeMp4Bytes(2048);
-    const blobId = await store.blob("video/mp4", videoData);
-    await store.grantBlobUser(blobId, "user-owner");
 
-    // Stranger cannot attach another user's blobId.
+    // 1) New pure-file pre-upload flow (POST /api/uploads -> files.writeUpload -> storeAttachments)
+    const uploaded = await store.files.writeUpload("user-owner", "clip.mp4", videoData);
     await assert.rejects(
-      storeAttachments(store, session.id, { files: [{ blobId, name: "clip.mp4" }] }, "user-stranger"),
+      storeAttachments(store, session.id, { files: [{ url: uploaded.url, name: "clip.mp4", mime: "video/mp4" }] }, "user-stranger"),
       /无权限/,
     );
-
-    // Owner succeeds and blob is granted to the session.
     const stored = await storeAttachments(
       store,
       session.id,
-      { files: [{ blobId, name: "clip.mp4" }] },
+      { files: [{ url: uploaded.url, name: "clip.mp4", mime: "video/mp4" }] },
       "user-owner",
     );
     assert.equal(stored.files.length, 1);
-    assert.equal(stored.files[0].blobId, blobId);
+    assert.match(stored.files[0].url || "", /^\/api\/files\/users\/user-owner\//);
     assert.equal(stored.files[0].mime, "video/mp4");
     assert.equal(stored.files[0].size, videoData.length);
-    assert(await store.one("SELECT 1 FROM blob_access WHERE blob_id=? AND session=?", blobId, session.id));
+    assert.equal(Number((await store.one("SELECT count(*) n FROM blobs"))!.n), 0);
+
+    // 2) Legacy pre-uploaded blobId flow still validates ownership and materializes as pure file
+    const blobId = await store.blob("video/mp4", videoData);
+    await store.grantBlobUser(blobId, "user-owner");
+    await assert.rejects(
+      storeAttachments(store, session.id, { files: [{ blobId, name: "legacy.mp4" }] }, "user-stranger"),
+      /无权限/,
+    );
+    const legacyStored = await storeAttachments(
+      store,
+      session.id,
+      { files: [{ blobId, name: "legacy.mp4" }] },
+      "user-owner",
+    );
+    assert.equal(legacyStored.files.length, 1);
+    assert.match(legacyStored.files[0].url || "", /^\/api\/files\/users\/user-owner\//);
+    assert.equal(legacyStored.files[0].mime, "video/mp4");
+    assert.equal(legacyStored.files[0].size, videoData.length);
   } finally {
     await store.close();
   }
@@ -576,11 +591,11 @@ test("Engine projects uploaded animated GIF as contact sheet while keeping origi
 
     await engine.run(session.id, { role: "user", text: "看这个动图", images: stored.images });
 
-    // Stored message preserves original animated GIF blob for web UI playback.
+    // Stored message preserves original animated GIF file for web UI playback.
     const saved = (await store.messages(session.id)).find((m) => m.role === "user");
     assert.equal(saved?.images?.[0].mime, "image/gif");
-    const savedBlob = await store.blobData(saved!.images![0].blobId!);
-    assert.equal((await inspectAnimatedImage(Buffer.from(savedBlob!.data)))?.pages, 3);
+    const savedFile = await store.readArchiveFile(saved!.images![0]);
+    assert.equal((await inspectAnimatedImage(savedFile!.data))?.pages, 3);
 
     // Model view receives synthesized JPEG contact sheet + frame inspection hint.
     const modelUser = seenMessages.find((m) => m.role === "user" && (m.text || "").includes("看这个动图"));

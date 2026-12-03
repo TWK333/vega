@@ -39,7 +39,7 @@ async function runPreview() {
       <MessageText v-if="contentOpen" :text="output.text" :archive-base="archiveBase" />
     </details>
     <PreviewCard v-if="output.preview" :preview="output.preview" />
-    <div v-if="output.files?.length" class="step-output-files"><FileCard v-for="file in output.files" :key="file.blobId" :file="file" /></div>
+    <div v-if="output.files?.length" class="step-output-files"><FileCard v-for="(file, index) in output.files" :key="file.url || file.blobId || index" :file="file" /></div>
     <div v-if="output.text" class="step-output-export">
       <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />单独导出</button>
       <button v-if="canPreview" type="button" class="ghost sm step-output-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>

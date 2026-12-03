@@ -151,7 +151,7 @@ async function runPreview() {
         <FileCard v-for="(file, index) in message.files || []" :key="'f' + index" :file="file" />
         <PreviewCard v-if="message.preview" :preview="message.preview" />
         <template v-if="showStepLink && stepOutput">
-          <FileCard v-for="(file, index) in stepOutput.files || []" :key="'sf' + (file.blobId || index)" :file="file" />
+          <FileCard v-for="(file, index) in stepOutput.files || []" :key="'sf' + (file.url || file.blobId || index)" :file="file" />
           <PreviewCard v-if="stepOutput.preview" :preview="stepOutput.preview" />
         </template>
         <div v-if="hasBubbleLinks" class="chat-bubble-links">

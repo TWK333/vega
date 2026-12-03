@@ -523,9 +523,9 @@ export class Groups {
     const group = await this.get(task.groupId);
     if (!group || !group.employees.some((e) => e.id === employeeId)) return false;
     const saved = await this.store.transaction(async () => {
-      for (const file of message.files || []) await this.store.grantBlob(file.blobId, group.session);
+      for (const file of message.files || []) if (file.blobId && !file.url) await this.store.grantBlob(file.blobId, group.session);
       if (typeof message.stepOutput === "object")
-        for (const file of message.stepOutput.files || []) await this.store.grantBlob(file.blobId, group.session);
+        for (const file of message.stepOutput.files || []) if (file.blobId && !file.url) await this.store.grantBlob(file.blobId, group.session);
       const topicTaskId = message.topicTaskId ?? (message.tasks?.length === 1 ? message.tasks[0].id : undefined);
       return this.append(group, { ...message, quote: undefined, topicTaskId, author: await this.author(employeeId), hop: task.hop });
     });
@@ -853,7 +853,7 @@ export class Groups {
     const lines = (quoted ? `【本条回复引用的历史消息，仅供参考】${line(quoted)}\n` : "") + recent.map(line).join("\n");
     // Bring the explicit reference even if it is older than this turn's unread window.
     const context = quoted ? [quoted, ...recent] : recent;
-    const images = context.flatMap((m) => m.images || []).filter((image) => image.blobId).slice(-ATTACHMENTS_MAX);
+    const images = context.flatMap((m) => m.images || []).filter((image) => image.url || image.path || image.blobId).slice(-ATTACHMENTS_MAX);
     const room = ATTACHMENTS_MAX - images.length, files = room > 0 ? context.flatMap((m) => m.files || []).slice(-room) : [];
     const from = trigger.author || { kind: "user" as const, id: "", name: "系统" };
     const byOwner = from.kind === "user" && from.id === member.ownerId;
@@ -882,7 +882,15 @@ export class Groups {
       role: "user", text, hop: (trigger.hop || 0) + 1,
       ...(trigger.newTask ? { newTask: true } : {}),
       ...(memberTaskRefs?.length ? { taskRefs: memberTaskRefs } : {}),
-      images: images.length ? images.map(({ mime, blobId }) => ({ mime, blobId })) : undefined, files: files.length ? files : undefined,
+      images: images.length
+        ? images.map(({ mime, url, path, blobId }) => ({
+            mime,
+            ...(url ? { url } : {}),
+            ...(path ? { path } : {}),
+            ...(blobId ? { blobId } : {}),
+          }))
+        : undefined,
+      files: files.length ? files : undefined,
       ...(from.kind === "user" ? { actorId: from.id } : {}),
       group: { groupId: group.id, name: group.name, seq: trigger.seq!, from, byOwner, topicTaskId: topic?.task.id },
     });

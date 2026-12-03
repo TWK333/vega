@@ -39,12 +39,12 @@ async function streamUploadFile(file, csrf) {
   return await response.json();
 }
 
-/** Reads picked files into composer items `{ name, size, mime, data }` or pre-uploaded `{ name, size, mime, blobId }`. */
+/** Reads picked files into composer items `{ name, size, mime, data }` or pre-uploaded `{ name, size, mime, url }`. */
 export async function readAttachments(picked, current = [], options = {}) {
   const incoming = [...picked];
   if (current.length + incoming.length > ATTACHMENTS_MAX) throw Error(`每条消息最多 ${ATTACHMENTS_MAX} 个附件`);
   const csrf = options.csrf ?? uploadCsrfToken;
-  let inlineTotal = current.reduce((sum, item) => sum + (item.blobId && item.data === undefined ? 0 : item.size || 0), 0);
+  let inlineTotal = current.reduce((sum, item) => sum + ((item.url || item.blobId) && item.data === undefined ? 0 : item.size || 0), 0);
   const plan = incoming.map((file) => {
     const video = isVideo(file);
     const shouldStream = Boolean(video && (file.size > ATTACHMENT_BYTES || (csrf && file.size > VIDEO_STREAM_THRESHOLD)));
@@ -99,10 +99,12 @@ export function useAttachmentInput(add) {
 export function attachmentPayload(items = []) {
   return {
     images: items.filter(isImage).map(({ mime, data }) => ({ mime, data })),
-    files: items.filter((item) => !isImage(item)).map(({ name, size, mime, data, blobId }) => (
-      blobId && data === undefined
-        ? { name, size, mime, blobId }
-        : { name, size, mime, data }
+    files: items.filter((item) => !isImage(item)).map(({ name, size, mime, data, url, blobId }) => (
+      url && data === undefined
+        ? { name, size, mime, url }
+        : blobId && data === undefined
+          ? { name, size, mime, blobId }
+          : { name, size, mime, data }
     )),
   };
 }
@@ -111,8 +113,21 @@ export function formatSize(bytes = 0) {
   return bytes < 1024 ? `${bytes} B` : bytes < 1 << 20 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / (1 << 20)).toFixed(1)} MB`;
 }
 
-/** Download link of a stored file; the server sends non-image types as an attachment with this name. */
-export const fileUrl = (file) => `/api/blobs/${encodeURIComponent(file.blobId)}?name=${encodeURIComponent(file.name || "file")}`;
+/** Stable key for a stored file attachment (pure-file URL or legacy blobId). */
+export const fileKey = (file) => file?.url || file?.blobId || "";
 
-/** Inline streaming URL for video blobs (supports HTTP Range seeking). */
-export const videoUrl = (file) => `/api/blobs/${encodeURIComponent(file.blobId)}?inline=1`;
+/** Download link of a stored file; the server sends non-image types as an attachment with this name. */
+export const fileUrl = (file) => {
+  const base = file?.url || (file?.blobId ? `/api/blobs/${encodeURIComponent(file.blobId)}` : "");
+  if (!base) return "";
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}name=${encodeURIComponent(file.name || "file")}`;
+};
+
+/** Inline streaming URL for video files (supports HTTP Range seeking). */
+export const videoUrl = (file) => {
+  const base = file?.url || (file?.blobId ? `/api/blobs/${encodeURIComponent(file.blobId)}` : "");
+  if (!base) return "";
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}inline=1`;
+};

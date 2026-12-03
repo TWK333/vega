@@ -6,11 +6,11 @@ import { fileUrl, formatSize, isVideo, videoUrl } from "./attachments.js";
 defineProps({ file: Object });
 </script>
 <template>
-  <div v-if="file.blobId && isVideo(file)" class="file-video-wrap">
+  <div v-if="(file.url || file.blobId) && isVideo(file)" class="file-video-wrap">
     <video class="file-video" controls preload="metadata" :src="videoUrl(file)"></video>
     <a class="file-card" :href="fileUrl(file)" :download="file.name" :title="'下载 ' + file.name"><Icon name="file" :size="18" /><span class="file-name">{{ file.name }}</span><small>{{ formatSize(file.size) }}</small><Icon name="download" :size="14" /></a>
   </div>
-  <a v-else-if="file.blobId" class="file-card" :href="fileUrl(file)" :download="file.name" :title="'下载 ' + file.name"><Icon name="file" :size="18" /><span class="file-name">{{ file.name }}</span><small>{{ formatSize(file.size) }}</small><Icon name="download" :size="14" /></a>
+  <a v-else-if="file.url || file.blobId" class="file-card" :href="fileUrl(file)" :download="file.name" :title="'下载 ' + file.name"><Icon name="file" :size="18" /><span class="file-name">{{ file.name }}</span><small>{{ formatSize(file.size) }}</small><Icon name="download" :size="14" /></a>
   <span v-else class="file-card"><Icon name="file" :size="18" /><span class="file-name">{{ file.name }}</span><small>{{ formatSize(file.size) }}</small></span>
 </template>
 <style scoped>

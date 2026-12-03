@@ -499,7 +499,7 @@ function htmlToDocxParagraphs(markdown) {
           : /^\/api\/(?:blobs|files)\//.test(clean) ? origin + clean : clean;
         return `${alt || "图片"}（${src}）`;
       })
-      .replace(/(^|[\s：:，、,（【])((?:\/api\/blobs\/|sqlite:blob\/)?blob-[a-f\d]{32}|\/api\/files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g))(?=$|[\s，。；！？、）】]|[.,;!?](?=\s|$))/gi, (_, prefix, id) => {
+      .replace(/(^|[\s：:，、,（【])((?:\/api\/blobs\/|sqlite:blob\/)?blob-[a-f\d]{32}|\/api\/files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g|gif|bmp))(?=$|[\s，。；！？、）】]|[.,;!?](?=\s|$))/gi, (_, prefix, id) => {
         const src = /^(?:\/api\/blobs\/|sqlite:blob\/)?blob-/i.test(id)
           ? `${origin}/api/blobs/${id.replace(/^(?:\/api\/blobs\/|sqlite:blob\/)/, "")}`
           : origin + id;

@@ -1575,12 +1575,12 @@ export function formatXlsxMarkdown(wb: XlsxWorkbook, opts: FormatXlsxOptions): {
   }
   if (wb.mediaDeferred) {
     lines.push(
-      `Tip: Images were deferred for this large multi-sheet workbook. Re-call read(path="${opts.path}", sheet="<sheet name or 1-based index>") to extract high-res /api/blobs/... image refs for a specific worksheet.`,
+      `Tip: Images were deferred for this large multi-sheet workbook. Re-call read(path="${opts.path}", sheet="<sheet name or 1-based index>") to extract high-res /api/files/... image refs for a specific worksheet.`,
     );
   } else if (!sheetQuery && wb.sheets.length > 1) {
-    lines.push(`Tip: Pass sheet="<sheet name or 1-based index>" to read a specific worksheet directly, and call read(path="/api/blobs/...") on any image ref below to inspect high-res details.`);
+    lines.push(`Tip: Pass sheet="<sheet name or 1-based index>" to read a specific worksheet directly, and call read(path="/api/files/...") on any image ref below to inspect high-res details.`);
   } else {
-    lines.push(`Tip: Call read(path="/api/blobs/...") on any image ref below to inspect high-res details (supports crop for large images).`);
+    lines.push(`Tip: Call read(path="/api/files/...") on any image ref below to inspect high-res details (supports crop for large images).`);
   }
 
   let totalRenderedImages = 0;
@@ -1651,7 +1651,7 @@ export function formatXlsxMarkdown(wb: XlsxWorkbook, opts: FormatXlsxOptions): {
       lines.push(`### Images in "${sheet.name}" (${sheet.images.length})`);
       if (wb.mediaDeferred) {
         lines.push(
-          `(Deferred ${sheet.images.length} embedded image(s) in this sheet — call read(path="${opts.path}", sheet="${sheet.name}") to load /api/blobs/... refs)`,
+          `(Deferred ${sheet.images.length} embedded image(s) in this sheet — call read(path="${opts.path}", sheet="${sheet.name}") to load /api/files/... refs)`,
         );
       }
       for (const im of sheet.images) {

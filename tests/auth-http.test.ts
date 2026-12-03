@@ -547,7 +547,7 @@ test(
       assert.equal((await ok(`/employees/${team.id}`, "GET", undefined, admin)).instruction, "先核对现有实现，不扩大授权");
       const avatarData = (await sharp({ create: { width: 32, height: 24, channels: 3, background: "#5577bb" } }).png().toBuffer()).toString("base64");
       const customAvatar = await ok(`/employees/${workerA.id}/avatar`, "POST", { mime: "image/png", data: avatarData }, a);
-      assert.match(customAvatar.avatar, /^blob-/);
+      assert.match(customAvatar.avatar, /^avatar-/);
       const ownAvatar = await fetch(base + `/api/employees/${workerA.id}/avatar?v=${customAvatar.avatar}`, { headers: { Cookie: a.cookie } });
       assert.equal(ownAvatar.status, 200); assert.match(ownAvatar.headers.get("content-type")!, /image\/webp/);
       assert.equal((await sharp(Buffer.from(await ownAvatar.arrayBuffer())).metadata()).width, 512);

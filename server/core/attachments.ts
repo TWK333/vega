@@ -1,15 +1,25 @@
-import { access, mkdir, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { dirname, extname, join } from "node:path";
 import type { Agent, LocalAgents } from "./local-agent";
 import type { Message, Session, Store } from "./store";
-import { assert, type Obj } from "./util";
+import { assert, id, type Obj } from "./util";
 import { cloudFor } from "./cloud";
+import { extForMime } from "./files";
 import { sanitizeImageBuffer } from "./image-sanitize";
-import { isVideoExtension, isVideoMime, VIDEO_UPLOAD_MAX_BYTES } from "./media";
+import { isVideoExtension, isVideoMime, sniffVideoBytes, VIDEO_UPLOAD_MAX_BYTES, videoMimeForPath } from "./media";
 
-/** A file attached to a message: the bytes live in the blobs table, readable by whoever can read the conversation. */
-export type FileRef = { name: string; mime: string; size: number; blobId: string };
+/** A file attached to a message: stored directly as a file under the conversation/task directory (legacy rows may carry `blobId`). */
+export type FileRef = { name: string; mime: string; size: number; url?: string; path?: string; blobId?: string };
 export type Attachments = { images: NonNullable<Message["images"]>; files: FileRef[] };
+
+export function fileRefKey(ref: { url?: string; path?: string; blobId?: string } | undefined): string {
+  return ref?.url || ref?.path || ref?.blobId || "";
+}
+function fileRefBucket(file: FileRef): string {
+  if (file.blobId) return file.blobId.replace(/^blob-/, "").slice(0, 12);
+  return createHash("sha256").update(file.url || file.path || file.name).digest("hex").slice(0, 12);
+}
 
 /** Per message: at most 16 attachments (images and files together), 25MiB each, 64MiB in total (pre-uploaded videos up to 256MiB). */
 export const ATTACHMENTS_MAX = 16, ATTACHMENT_BYTES = 25 << 20, ATTACHMENTS_BYTES = 64 << 20;
@@ -26,7 +36,7 @@ export function safeFileName(value: unknown) {
 const MIME = /^[a-z0-9][\w.+-]*\/[\w.+-]+$/i;
 const BLOB_ID = /^blob-[a-f\d]{32}$/;
 
-/** Validate and store a message's uploaded images and files (base64 `data` or pre-uploaded `blobId`), granting them to the conversation. */
+/** Validate and store a message's uploaded images and files as pure files under the session's archive directory. */
 export async function storeAttachments(
   store: Store,
   session: string,
@@ -36,7 +46,7 @@ export async function storeAttachments(
   const images = Array.isArray(input.images) ? input.images as Obj[] : [], files = Array.isArray(input.files) ? input.files as Obj[] : [];
   assert(images.length + files.length <= ATTACHMENTS_MAX, `每条消息最多 ${ATTACHMENTS_MAX} 个附件`);
   const out: Attachments = { images: [], files: [] };
-  const sessionObj = images.length || files.length ? await store.session(session).catch(() => undefined) : undefined;
+  const sessionObj = images.length || files.length ? await store.session(session) : undefined;
   let total = 0;
   const bytes = (item: Obj, label: string) => {
     assert(typeof item?.data === "string" && /^[A-Za-z0-9+/]*={0,2}$/.test(item.data), "Invalid " + label);
@@ -54,12 +64,34 @@ export async function storeAttachments(
     } catch {
       assert(false, "Invalid image");
     }
-    const blobId = await store.blob(sanitized.mime, sanitized.data, { session: sessionObj });
-    await store.grantBlob(blobId, session);
-    out.images.push({ mime: sanitized.mime, blobId });
+    const token = id("att-");
+    const path = await store.files.write(sessionObj!, join("attachments", token, `image${extForMime(sanitized.mime, ".png")}`), sanitized.data);
+    out.images.push({ mime: sanitized.mime, path, url: store.files.url(path) });
   }
   for (const file of files) {
-    // Support pre-uploaded blobs (e.g. large videos uploaded via binary POST /api/uploads).
+    // Support pre-uploaded files (e.g. large videos uploaded via binary POST /api/uploads).
+    if (file && typeof file.url === "string" && file.data === undefined) {
+      const parsed = store.files.parseUrl(file.url);
+      assert(parsed && parsed.parts[0] === "users" && parsed.parts[2] === "uploads" && parsed.parts.length >= 4, "附件不存在或无权限使用");
+      assert(ownerId && parsed.parts[1] === ownerId, "附件不存在或无权限使用");
+      const st = await lstat(parsed.path).catch(() => undefined);
+      assert(st && st.isFile() && !st.isSymbolicLink(), "附件已不存在");
+      const data = await store.files.read(parsed.path);
+      const name = safeFileName(file.name || parsed.parts.at(-1));
+      const hintedMime = typeof file.mime === "string" && MIME.test(file.mime) && file.mime.length <= 100 ? file.mime.toLowerCase() : "";
+      const sniffed = sniffVideoBytes(data);
+      const mime = hintedMime && hintedMime !== "application/octet-stream"
+        ? hintedMime
+        : sniffed || (isVideoExtension(extname(name)) ? videoMimeForPath(name) : "application/octet-stream");
+      const maxSize = isVideoMime(mime) || isVideoExtension(extname(name)) ? VIDEO_UPLOAD_MAX_BYTES : ATTACHMENT_BYTES;
+      assert(data.length <= maxSize, "附件超出限制");
+      const token = id("att-");
+      const target = await store.files.write(sessionObj!, join("attachments", token, name), data);
+      await rm(dirname(parsed.path), { recursive: true, force: true }).catch(() => {});
+      out.files.push({ name, mime, size: data.length, path: target, url: store.files.url(target) });
+      continue;
+    }
+    // Legacy compatibility: pre-uploaded blobId from an older client session -> materialize as pure file.
     if (file && typeof file.blobId === "string" && file.data === undefined) {
       assert(BLOB_ID.test(file.blobId), "Invalid file");
       const allowedByUser = ownerId
@@ -69,21 +101,23 @@ export async function storeAttachments(
         ? Boolean(await store.one("SELECT 1 AS ok FROM blob_access WHERE blob_id=? AND session=? LIMIT 1", file.blobId, session))
         : false;
       assert(allowedByUser || allowedBySession, "附件不存在或无权限使用");
-      const meta = await store.blobMeta(file.blobId);
-      assert(meta, "附件已不存在");
-      const size = Number(meta.size) || 0;
+      const blob = await store.blobData(file.blobId);
+      assert(blob, "附件已不存在");
+      const data = Buffer.from(blob.data);
       const name = safeFileName(file.name);
-      const mime = typeof meta.mime === "string" && MIME.test(meta.mime) ? meta.mime.toLowerCase() : "application/octet-stream";
+      const mime = typeof blob.mime === "string" && MIME.test(blob.mime) ? blob.mime.toLowerCase() : "application/octet-stream";
       const maxSize = isVideoMime(mime) || isVideoExtension(extname(name)) ? VIDEO_UPLOAD_MAX_BYTES : ATTACHMENT_BYTES;
-      assert(size <= maxSize, "附件超出限制");
-      await store.grantBlob(file.blobId, session);
-      out.files.push({ name, mime, size, blobId: file.blobId });
+      assert(data.length <= maxSize, "附件超出限制");
+      const token = id("att-");
+      const target = await store.files.write(sessionObj!, join("attachments", token, name), data);
+      out.files.push({ name, mime, size: data.length, path: target, url: store.files.url(target) });
       continue;
     }
     const data = bytes(file, "file"), mime = typeof file.mime === "string" && MIME.test(file.mime) && file.mime.length <= 100 ? file.mime.toLowerCase() : "application/octet-stream";
-    const blobId = await store.blob(mime, data, { session: sessionObj });
-    await store.grantBlob(blobId, session);
-    out.files.push({ name: safeFileName(file.name), mime, size: data.length, blobId });
+    const name = safeFileName(file.name);
+    const token = id("att-");
+    const target = await store.files.write(sessionObj!, join("attachments", token, name), data);
+    out.files.push({ name, mime, size: data.length, path: target, url: store.files.url(target) });
   }
   return out;
 }
@@ -100,20 +134,27 @@ export function formatSize(bytes: number) {
 export class AttachmentFiles {
   private placed = new Map<string, Promise<string>>();
   constructor(private store: Store, private hub: LocalAgents, private session: () => Session, private agent: () => Agent | undefined, private signal: AbortSignal, private shell: boolean) {}
-  private dir(file: FileRef) { return join(this.store.files.dir(this.session()), "attachments", file.blobId.replace(/^blob-/, "").slice(0, 12)); }
+  private dir(file: FileRef) { return join(this.store.files.dir(this.session()), "attachments", fileRefBucket(file)); }
+  private async readBytes(file: FileRef): Promise<Buffer> {
+    const resolved = await this.store.readArchiveFile(file, this.session().ownerId);
+    assert(resolved, "附件已不存在");
+    return resolved.data;
+  }
   private async server(file: FileRef) {
+    // If the file already lives on the server inside this session's own readable scope, reuse it directly.
+    if (file.path && this.store.files.inside(file.path, this.store.files.scope(this.session())) && await access(file.path).then(() => true, () => false)) {
+      return file.path;
+    }
     const path = join(this.dir(file), safeFileName(file.name));
     if (await access(path).then(() => true, () => false)) return path;
-    const blob = await this.store.blobData(file.blobId);
-    assert(blob, "附件已不存在");
+    const data = await this.readBytes(file);
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    await writeFile(path, blob.data, { mode: 0o600 });
+    await writeFile(path, data, { mode: 0o600 });
     return path;
   }
   private async client(file: FileRef, agent: Agent) {
-    const blob = await this.store.blobData(file.blobId);
-    assert(blob, "附件已不存在");
-    const r = await this.hub.request(agent, "file", { op: "write", cwd: this.session().cwd, path: `.vega-attachments/${file.blobId.replace(/^blob-/, "").slice(0, 12)}/${safeFileName(file.name)}`, content: Buffer.from(blob.data).toString("base64") }, this.signal);
+    const data = await this.readBytes(file);
+    const r = await this.hub.request(agent, "file", { op: "write", cwd: this.session().cwd, path: `.vega-attachments/${fileRefBucket(file)}/${safeFileName(file.name)}`, content: data.toString("base64") }, this.signal);
     assert(!r.error && typeof r.path === "string", "客户端未能写入附件：" + (r.error || "无效结果"));
     return r.path as string;
   }
@@ -122,19 +163,18 @@ export class AttachmentFiles {
     const lines: string[] = [];
     for (const file of files) {
       const head = `- ${file.name}（${file.mime}，${formatSize(file.size)}）`;
+      const key = fileRefKey(file) || file.name;
       try {
-        const key = file.blobId;
         if (!this.placed.has(key)) this.placed.set(key, (async () => {
           let agent: Agent | undefined;
           try { agent = this.shell ? this.agent() : undefined; } catch { agent = undefined; }
           if (!agent) {
             const cloud = cloudFor(this.session());
             if (!cloud) return await this.server(file);
-            const blob = await this.store.blobData(file.blobId);
-            assert(blob, "附件已不存在");
-            const path = join(this.session().cwd, ".vega-attachments", file.blobId.replace(/^blob-/, "").slice(0, 12), safeFileName(file.name));
+            const data = await this.readBytes(file);
+            const path = join(this.session().cwd, ".vega-attachments", fileRefBucket(file), safeFileName(file.name));
             await cloud.fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
-            await cloud.fs.writeFile(path, blob.data, { mode: 0o600 });
+            await cloud.fs.writeFile(path, data, { mode: 0o600 });
             return path;
           }
           const server = await this.server(file);
@@ -143,7 +183,7 @@ export class AttachmentFiles {
         })());
         lines.push(`${head}：${await this.placed.get(key)}`);
       } catch (e: any) {
-        this.placed.delete(file.blobId);
+        this.placed.delete(key);
         lines.push(`${head}：不可用（${String(e?.message || e)}）`);
       }
     }

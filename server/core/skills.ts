@@ -25,7 +25,7 @@ import { homedir, tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { unzipSync } from "fflate";
 import type { Store } from "./store";
-import { assert, Mutex, type Obj } from "./util";
+import { assert, id, Mutex, type Obj } from "./util";
 export const skillKind = (employeeId?: string) => employeeId ? "skill:" + employeeId : "skill";
 export function skillMetadata(text: string, path: string) {
   let name = dirname(path).replaceAll("\\", "/").split("/").at(-1) || "skill",
@@ -230,26 +230,30 @@ export async function importSkill(
   );
   const assets: Obj[] = [],
     digest = createHash("sha256");
-  await store.transaction(async () => {
-        for (const file of files) {
-          digest.update(file.path).update(file.data);
-          assets.push({
-            path: file.path,
-            blob: await store.blob("application/octet-stream", file.data),
-            mode: file.mode,
-          });
-        }
-        await store.save(kind, name, {
-                ...metadata,
-                employeeId,
-                id: name,
-                name,
-                content,
-                sourcePath: source,
-                assets,
-                digest: digest.digest("hex"),
-              });
-      });
+  for (const file of files) {
+    digest.update(file.path).update(file.data);
+    const assetKey = id("skill-");
+    await store.files.writeSkillAsset(assetKey, file.data);
+    assets.push({
+      path: file.path,
+      file: assetKey,
+      mode: file.mode,
+    });
+  }
+  await store.save(kind, name, {
+    ...metadata,
+    employeeId,
+    id: name,
+    name,
+    content,
+    sourcePath: source,
+    assets,
+    digest: digest.digest("hex"),
+  });
+  for (const prev of old?.assets || []) {
+    if (prev?.file) await store.files.removeSkillAsset(prev.file);
+    if (prev?.blob) await store.dropOrphanBlob(prev.blob);
+  }
   return {
     id: name,
     name,
@@ -290,8 +294,11 @@ export async function materializeSkill(store: Store, skill: Obj, cloud?: CloudRu
           !relative(root, target).startsWith(".." + sep),
         "Skill cache escape",
       );
-      const blob = await store.blobData(asset.blob);
-      assert(blob, "Skill resource blob missing");
+      const rawBytes = asset.file
+        ? await store.files.readSkillAsset(asset.file)
+        : (asset.blob ? (await store.blobData(asset.blob))?.data : undefined);
+      assert(rawBytes, "Skill resource blob missing");
+      const assetBytes = Buffer.from(rawBytes);
       let current: Buffer | undefined;
       try {
         const st = await lstat(target);
@@ -299,12 +306,12 @@ export async function materializeSkill(store: Store, skill: Obj, cloud?: CloudRu
           !st.isSymbolicLink(),
           "Refuse symlink in materialized skill cache",
         );
-        if (st.isFile() && st.size === blob.data.length)
+        if (st.isFile() && st.size === assetBytes.length)
           current = await readFile(target);
       } catch (e: any) {
         if (e.code !== "ENOENT") throw e;
       }
-      if (current && current.equals(Buffer.from(blob.data))) continue;
+      if (current && current.equals(assetBytes)) continue;
       const parent = dirname(target);
       await mkdir(parent, { recursive: true, mode: 0o700 });
       const realParent = await realpath(parent),
@@ -315,7 +322,7 @@ export async function materializeSkill(store: Store, skill: Obj, cloud?: CloudRu
       );
       const tmp = target + ".vega-tmp";
       try {
-        await writeFile(tmp, blob.data, {
+        await writeFile(tmp, assetBytes, {
           flag: "wx",
           mode: asset.mode || 0o600,
         });

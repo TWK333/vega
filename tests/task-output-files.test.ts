@@ -61,11 +61,13 @@ test("生成文件作为独立产物保存快照，工作继续且重复回执�
   assert.deepEqual([file.name, file.size, file.mime], ["build.zip", original.length, "application/octet-stream"]);
   const message = (await f.store.messages(f.chat.id)).find((item) => item.stepOutput)!;
   assert.equal(message.text, "产物已生成，继续工作");
-  assert.equal(typeof message.stepOutput === "object" && message.stepOutput.files?.[0].blobId, file.blobId);
-  assert(await f.auth.canBlob(owner, file.blobId));
-  assert(!await f.auth.canBlob(outsider, file.blobId));
+  assert.equal(typeof message.stepOutput === "object" && message.stepOutput.files?.[0].url, file.url);
+  const parsed = f.store.files.parseUrl(file.url)!;
+  assert(await f.auth.canFile(owner, parsed.parts));
+  assert(!await f.auth.canFile(outsider, parsed.parts));
+  assert.equal(Number((await f.store.one("SELECT count(*) n FROM blobs"))!.n), 0);
   await writeFile(path, "later change");
-  assert.deepEqual(Buffer.from((await f.store.blobData(file.blobId))!.data), original, "原文件变化后下载仍是交付时的快照");
+  assert.deepEqual((await f.store.readArchiveFile(file))!.data, original, "原文件变化后下载仍是交付时的快照");
   await writeFile(path, original);
   assert.equal((await f.tools.execute(call, {} as any)).value.stepOutput.duplicate, true);
   assert.equal((await f.employee.findTask(f.job))!.stepOutputs.length, 1);
@@ -118,7 +120,7 @@ test("客户端产物在绑定客户端校验后读取，不静默改用服务�
   assert.deepEqual(operations, ["read_workspace"]);
   const file = (await f.employee.findTask(f.job))!.stepOutputs[0].files[0];
   assert.equal(file.name, "agent.zip");
-  assert.equal(Buffer.from((await f.store.blobData(file.blobId))!.data).toString(), "client bytes");
+  assert.equal((await f.store.readArchiveFile(file))!.data.toString(), "client bytes");
   (f.engine.localAgents as any).request = async () => ({ error: "Unknown file operation" });
   await assert.rejects(f.invoke({ step: 2, paths: [path] }), /升级客户端/);
   assert.equal((await f.employee.findTask(f.job))!.stepOutputs.length, 1, "旧客户端不退回到不安全的两次读取");
@@ -140,7 +142,7 @@ test("云端隔离文件按租户文件系统读取", async (t) => {
   await f.invoke({ step: 1, paths: [join(f.cwd, "artifact.txt")] });
   assert(calls.includes("realpath") && calls.includes("stat") && calls.includes("readFile"));
   const file = (await f.employee.findTask(f.job))!.stepOutputs[0].files[0];
-  assert.equal(Buffer.from((await f.store.blobData(file.blobId))!.data).toString(), "cloud result");
+  assert.equal((await f.store.readArchiveFile(file))!.data.toString(), "cloud result");
 });
 
 test("群成员只取得本群产物文件；原生客户端下载同样校验 blob 权限", async (t) => {
@@ -154,23 +156,24 @@ test("群成员只取得本群产物文件；原生客户端下载同样校验 b
   assert.equal(message.text, "产物已生成，继续工作");
   assert.equal(typeof message.stepOutput === "object" && message.stepOutput.text, "单独说明");
   const file = (message.stepOutput as any).files[0];
-  assert(await f.auth.canBlob(guest, file.blobId));
-  assert(!await f.auth.canBlob(outsider, file.blobId));
+  const parsed = f.store.files.parseUrl(file.url)!;
+  assert(await f.auth.canFile(guest, parsed.parts));
+  assert(!await f.auth.canFile(outsider, parsed.parts));
   const shared = (await f.engine.groups.tasks(guest, group.id)).members.find((m) => m.id === f.employee.employeeId)!.tasks[0] as any;
-  assert.equal(shared.stepOutputs[0].files[0].blobId, file.blobId);
+  assert.equal(shared.stepOutputs[0].files[0].url, file.url);
   assert.equal(shared.stepOutputs[0].session, undefined);
   assert.equal(shared.stepOutputs[0].fingerprint, undefined);
   const source = await readFile("server/routes/api/[...path].ts", "utf8");
   const fragment = source.slice(source.indexOf("async function clientChat("), source.indexOf("/** 群聊 (groups.ts)"));
   const javascript = ts.transpileModule(fragment, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const clientChat = new Function("app", "assert", "ATTACHMENT_BYTES", javascript + "\nreturn clientChat;")(() => ({ engine: f.engine, store: f.store, auth: f.auth }), assert, ATTACHMENT_BYTES);
-  const response = await clientChat("file", { blobId: file.blobId }, guest.id);
+  const response = await clientChat("file", { url: file.url }, guest.id);
   assert.deepEqual(Buffer.from(response.data, "base64"), Buffer.from([1, 2, 255]));
-  await assert.rejects(clientChat("file", { blobId: file.blobId }, outsider.id), /File not found/);
-  await assert.rejects(clientChat("file", { blobId: "../other" }, owner.id), /File not found/);
+  await assert.rejects(clientChat("file", { url: file.url }, outsider.id), /File not found/);
+  await assert.rejects(clientChat("file", { url: "/api/files/../other" }, owner.id), /File not found/);
   await f.engine.groups.removeUser(owner, group.id, guest.id);
-  assert(!await f.auth.canBlob(guest, file.blobId), "退出群聊后不能继续下载群产物");
-  await assert.rejects(clientChat("file", { blobId: file.blobId }, guest.id), /File not found/);
+  assert(!await f.auth.canFile(guest, parsed.parts), "退出群聊后不能继续下载群产物");
+  await assert.rejects(clientChat("file", { url: file.url }, guest.id), /File not found/);
 });
 
 test("云端隔离允许上传用户 home/tmp 内交付文件，task_complete.files 直接生成可下载附件并随交付推送（含 outlineReviewRetry）", async (t) => {
@@ -235,9 +238,11 @@ test("云端隔离允许上传用户 home/tmp 内交付文件，task_complete.fi
   const task = (await f.employee.findTask(f.job))!;
   assert.equal(task.deliverableFiles.length, 2);
   assert.deepEqual(task.deliverableFiles.map((x: any) => x.name), ["finance-quiz.zip", "notes.txt"]);
-  assert.deepEqual(Buffer.from((await f.store.blobData(task.deliverableFiles[0].blobId))!.data), zipBytes);
-  assert(await f.auth.canBlob(owner, task.deliverableFiles[0].blobId));
-  assert(!await f.auth.canBlob(outsider, task.deliverableFiles[0].blobId));
+  assert.deepEqual((await f.store.readArchiveFile(task.deliverableFiles[0]))!.data, zipBytes);
+  const delParsed = f.store.files.parseUrl(task.deliverableFiles[0].url)!;
+  assert(await f.auth.canFile(owner, delParsed.parts));
+  assert(!await f.auth.canFile(outsider, delParsed.parts));
+  assert.equal(Number((await f.store.one("SELECT count(*) n FROM blobs"))!.n), 0);
 });
 
 test("含站内截图或任务截图文件名的 Markdown 报告禁止作为 files/paths 附件交付，普通 Markdown 与代码样例不受影响", async (t) => {

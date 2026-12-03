@@ -33,7 +33,7 @@ import {
 import { publicOrigin, publicSiteURL, principal } from "../../core/http-auth";
 import { authRoute, bodyJSON } from "../../core/http-auth-routes";
 import { AuthError, check } from "../../core/auth";
-import { extname, sep } from "node:path";
+import { basename, extname, relative, resolve, sep } from "node:path";
 import { readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import {
@@ -258,10 +258,9 @@ export default defineEventHandler(async (event) => {
         validMime && validMime !== "application/octet-stream"
           ? validMime
           : sniffedVideo || (isVideoExtension(extname(name)) ? videoMimeForPath(name) : "application/octet-stream");
-      const blobId = await store.blob(mime, data);
-      await store.grantBlobUser(blobId, user.id);
+      const uploaded = await store.files.writeUpload(user.id, name, data);
       setHeader(event, "Cache-Control", "no-store");
-      return { blobId, name, mime, size: data.length };
+      return { url: uploaded.url, name, mime, size: data.length };
     } catch (e: any) {
       if (e instanceof AuthError) throw createError({ statusCode: e.statusCode, statusMessage: e.message });
       throw createError({ statusCode: e.statusCode || 400, statusMessage: String(e.message || e).slice(0, 500) });
@@ -397,18 +396,49 @@ export default defineEventHandler(async (event) => {
       };
     }
     if (path[0] === "files" && method === "GET") {
-      const file = store.files.fromUrl(path.slice(1)), parts = file.slice(store.files.root.length + 1).split(sep), mime = store.files.mime(file);
-      check(mime && await auth.canFile(user, parts), 404, "File not found");
-      let ownerId: string | undefined;
-      if (parts[0] === "users") ownerId = parts[1];
-      else if (parts[0] === "employees") {
-        const employee = parts[1] === "default" ? await store.get<any>("employee", {}) : await store.object<any>("employee", parts[1]);
-        ownerId = employee?.ownerId;
-      }
+      let file: string;
+      try { file = store.files.fromUrl(path.slice(1)); } catch { throw new AuthError(404, "File not found"); }
+      const parts = relative(resolve(store.files.root), file).split(sep);
+      check(store.files.isHttpAccessible(file, parts) && await auth.canFile(user, parts), 404, "File not found");
+      const ownerId = await store.archiveOwnerId(parts);
       let data: Buffer;
       try { data = await store.files.read(file, ownerId); } catch { throw new AuthError(404, "File not found"); }
-      setHeader(event, "Content-Type", mime!);
+      setHeader(event, "X-Content-Type-Options", "nosniff");
       setHeader(event, "Cache-Control", "private, max-age=31536000, immutable");
+      const imageMime = store.files.mime(file);
+      if (imageMime) {
+        setHeader(event, "Content-Type", imageMime);
+        return send(event, data);
+      }
+      const url = getRequestURL(event);
+      const videoMime = isVideoExtension(extname(file)) ? videoMimeForPath(file) : sniffVideoBytes(data);
+      if (url.searchParams.get("inline") === "1" && videoMime) {
+        setHeader(event, "Content-Type", videoMime);
+        setHeader(event, "Accept-Ranges", "bytes");
+        const range = String(getRequestHeaders(event).range || "");
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+        if (match && data.length > 0) {
+          let start = match[1] ? Number(match[1]) : 0;
+          let end = match[2] ? Number(match[2]) : data.length - 1;
+          if (!match[1] && match[2]) {
+            const suffix = Number(match[2]);
+            start = Math.max(0, data.length - suffix);
+            end = data.length - 1;
+          }
+          if (start >= 0 && start < data.length && end >= start) {
+            end = Math.min(end, data.length - 1);
+            setResponseStatus(event, 206);
+            setHeader(event, "Content-Range", `bytes ${start}-${end}/${data.length}`);
+            setHeader(event, "Content-Length", end - start + 1);
+            return send(event, data.subarray(start, end + 1));
+          }
+        }
+        setHeader(event, "Content-Length", data.length);
+        return send(event, data);
+      }
+      setHeader(event, "Content-Type", "application/octet-stream");
+      const downloadName = safeFileName(url.searchParams.get("name") || basename(file));
+      setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(downloadName)}`);
       return send(event, data);
     }
     if (path[0] === "blobs" && method === "GET") {
@@ -542,12 +572,17 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "avatar") {
         if (method === "GET") {
-          check(/^blob-[a-f\d]{32}$/.test(profile.avatar || ""), 404, "Avatar not found");
-          const image = await store.blobData(profile.avatar!);
-          check(image && image.mime === "image/webp", 404, "Avatar not found");
+          const avatarId = profile.avatar || "";
+          check(/^(?:avatar|blob)-[a-f\d]{32}$/.test(avatarId), 404, "Avatar not found");
+          let bytes = await store.files.readAvatar("employees", employee.employeeId, avatarId);
+          if (!bytes && avatarId.startsWith("blob-")) {
+            const legacy = await store.blobData(avatarId);
+            if (legacy && legacy.mime === "image/webp") bytes = Buffer.from(legacy.data);
+          }
+          check(bytes, 404, "Avatar not found");
           setHeader(event, "Content-Type", "image/webp");
           setHeader(event, "Cache-Control", "private, max-age=86400");
-          return send(event, Buffer.from(image.data));
+          return send(event, bytes!);
         }
         if (method === "POST") {
           check(await employee.manageable(user), 403, "只有热心市民的管理者可以修改头像");
@@ -893,12 +928,17 @@ export default defineEventHandler(async (event) => {
       return await updateUserAvatar(store, user.id, a);
     if (path[0] === "avatars" && path[1] === "users" && path.length === 3 && method === "GET") {
       check(path[2] === user.id || await engine.groups.sharesGroup(user.id, { user: path[2] }), 404, "Avatar not found");
-      const blob = (await store.object<{ avatar: string }>("user-avatar", path[2]))?.avatar;
-      const image = blob && await store.blobData(blob);
-      check(image && image.mime === "image/webp", 404, "Avatar not found");
+      const avatarId = (await store.object<{ avatar: string }>("user-avatar", path[2]))?.avatar || "";
+      check(/^(?:avatar|blob)-[a-f\d]{32}$/.test(avatarId), 404, "Avatar not found");
+      let bytes = await store.files.readAvatar("users", path[2], avatarId);
+      if (!bytes && avatarId.startsWith("blob-")) {
+        const legacy = await store.blobData(avatarId);
+        if (legacy && legacy.mime === "image/webp") bytes = Buffer.from(legacy.data);
+      }
+      check(bytes, 404, "Avatar not found");
       setHeader(event, "Content-Type", "image/webp");
       setHeader(event, "Cache-Control", "private, max-age=86400");
-      return send(event, Buffer.from(image.data));
+      return send(event, bytes!);
     }
     if (path[0] === "groups") return await groupRoute(path, method, a, user, getRequestURL(event).searchParams);
     if (path[0] === "runtime") {
@@ -1244,6 +1284,14 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
   const { engine, store } = app(), user = await app().auth.user(userId);
   assert(user, "User not found");
   if (op === "file") {
+    if (typeof a.url === "string" && a.url.startsWith("/api/files/")) {
+      let parsed: { path: string; parts: string[] } | undefined;
+      try { parsed = store.files.parseUrl(a.url); } catch { parsed = undefined; }
+      assert(parsed && store.files.isHttpAccessible(parsed.path, parsed.parts) && await app().auth.canFile(user, parsed.parts), "File not found");
+      const resolved = await store.readArchiveFile({ url: a.url });
+      assert(resolved && resolved.data.length <= ATTACHMENT_BYTES, "File unavailable");
+      return { data: resolved.data.toString("base64") };
+    }
     assert(typeof a.blobId === "string" && /^blob-[a-f\d]{32}$/.test(a.blobId) && await app().auth.canBlob(user, a.blobId), "File not found");
     const blob = await store.blobData(a.blobId);
     assert(blob && blob.data.length <= ATTACHMENT_BYTES, "File unavailable");

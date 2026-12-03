@@ -191,38 +191,38 @@ test("Tools.read repairs truncated PNGs, transcodes BMPs, and rejects corrupted 
   await writeFile(bmpPath, makeBmp24(20, 10, 12, 34, 56));
   await writeFile(fakePngPath, "not actually a png");
 
-  // Direct read of truncated PNG repairs it before storing in blobs and warns in tool text.
+  // Direct read of truncated PNG repairs it before storing as a file and warns in tool text.
   const readTrunc = await tools.read({ path: truncPath });
   assert.equal(readTrunc.value.repaired, true);
   assert.match(readTrunc.text || "", /truncated or partially corrupted/i);
   assert.equal(readTrunc.images?.length, 1);
   assert.equal(readTrunc.images![0].mime, "image/png");
-  const storedTrunc = await store.blobData(readTrunc.images![0].blobId!);
+  const storedTrunc = await store.readArchiveFile(readTrunc.images![0]);
   assert(storedTrunc);
-  await sharp(Buffer.from(storedTrunc.data), { failOn: "truncated" }).stats();
+  await sharp(storedTrunc.data, { failOn: "truncated" }).stats();
 
   // Crop on truncated PNG also succeeds cleanly with a valid output PNG.
   const croppedTrunc = await tools.read({ path: truncPath, crop: { x: 0, y: 0, width: 100, height: 80 } });
   assert.equal(croppedTrunc.value.repaired, true);
-  const storedCrop = await store.blobData(croppedTrunc.images![0].blobId!);
+  const storedCrop = await store.readArchiveFile(croppedTrunc.images![0]);
   assert(storedCrop);
-  await sharp(Buffer.from(storedCrop.data), { failOn: "truncated" }).stats();
+  await sharp(storedCrop.data, { failOn: "truncated" }).stats();
 
-  // Re-reading an existing truncated blob produces a repaired valid PNG blob rather than reusing broken bytes.
+  // Re-reading an existing truncated legacy blob produces a repaired valid PNG file rather than reusing broken bytes.
   const badBlobId = await store.blob("image/png", truncatedPng);
   await store.grantBlob(badBlobId, session.id);
   const readBadBlob = await tools.read({ path: `sqlite:blob/${badBlobId}` });
   assert.equal(readBadBlob.value.repaired, true);
   assert.notEqual(readBadBlob.images![0].blobId, badBlobId);
-  const repairedFromBlob = await store.blobData(readBadBlob.images![0].blobId!);
-  await sharp(Buffer.from(repairedFromBlob!.data), { failOn: "truncated" }).stats();
+  const repairedFromBlob = await store.readArchiveFile(readBadBlob.images![0]);
+  await sharp(repairedFromBlob!.data, { failOn: "truncated" }).stats();
 
   // BMP file is transcoded to model-supported image/png.
   const readBmp = await tools.read({ path: bmpPath });
   assert.equal(readBmp.images![0].mime, "image/png");
   assert.equal(readBmp.value.transcoded, true);
-  const storedBmp = await store.blobData(readBmp.images![0].blobId!);
-  await sharp(Buffer.from(storedBmp!.data), { failOn: "truncated" }).stats();
+  const storedBmp = await store.readArchiveFile(readBmp.images![0]);
+  await sharp(storedBmp!.data, { failOn: "truncated" }).stats();
 
   // Completely corrupted fake PNG fails cleanly.
   await assert.rejects(tools.read({ path: fakePngPath }));
@@ -250,9 +250,9 @@ test("storeAttachments repairs truncated PNG, transcodes BMP, and rejects invali
     assert.equal(stored.images[0].mime, "image/png");
     assert.equal(stored.images[1].mime, "image/png");
     for (const im of stored.images) {
-      const blob = await store.blobData(im.blobId!);
-      assert(blob);
-      await sharp(Buffer.from(blob.data), { failOn: "truncated" }).stats();
+      const file = await store.readArchiveFile(im);
+      assert(file);
+      await sharp(file.data, { failOn: "truncated" }).stats();
     }
 
     await assert.rejects(
@@ -476,8 +476,8 @@ test("Tools.read degrades >16M-pixel prototype images to overview and caps overs
   const hugeCrop = await tools.read({ path: protoPath, crop: { x: 0, y: 0, width: 6000, height: 3600 } });
   assert.equal(hugeCrop.value.resized, true);
   assert.ok(hugeCrop.value.outputWidth * hugeCrop.value.outputHeight <= DEFAULT_MODEL_MAX_PIXELS);
-  const cropBlob = await store.blobData(hugeCrop.images![0].blobId!);
-  const cropMeta = await sharp(Buffer.from(cropBlob!.data)).metadata();
+  const cropFile = await store.readArchiveFile(hugeCrop.images![0]);
+  const cropMeta = await sharp(cropFile!.data).metadata();
   assert.ok((cropMeta.width || 0) * (cropMeta.height || 0) <= DEFAULT_MODEL_MAX_PIXELS);
 });
 

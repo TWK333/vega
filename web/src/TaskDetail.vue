@@ -49,9 +49,10 @@ const mergedStepOutputs = computed(() => {
     const text = [...new Set(parts.map((part) => part.text).filter((text) => text?.trim()))].join("\n\n---\n\n");
     const seen = new Set();
     const files = parts.flatMap((part) => part.files || []).filter((file) => {
-      if (!file.blobId) return true;
-      if (seen.has(file.blobId)) return false;
-      seen.add(file.blobId);
+      const id = file.url || file.blobId;
+      if (!id) return true;
+      if (seen.has(id)) return false;
+      seen.add(id);
       return true;
     });
     const preview = [...parts].reverse().find((part) => part.preview)?.preview;
@@ -170,7 +171,7 @@ async function run(action) {
       <h3>交付产物</h3>
       <div class="deliverable-cards">
         <PreviewCard v-if="task.preview" :preview="task.preview" />
-        <FileCard v-for="file in task.deliverableFiles || []" :key="file.blobId" :file="file" />
+        <FileCard v-for="(file, index) in task.deliverableFiles || []" :key="file.url || file.blobId || index" :file="file" />
       </div>
     </section>
 

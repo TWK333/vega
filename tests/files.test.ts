@@ -117,7 +117,7 @@ test("clipping reports truncation without claiming a database type or successful
   assert.equal(clip("😀😀😀", 2), "😀😀\n[truncated]");
 });
 
-test("failed file archiving saves the full redacted result in the database with a readable, access-controlled reference", async (t) => {
+test("failed file archiving saves the full redacted result to fallback server files with a readable, access-controlled reference (without DB blobs)", async (t) => {
   const { store, engine, a, tools } = await fixture();
   try {
     const work = await store.newSession({ cwd: process.cwd(), taskId: "t-fallback", employeeId: a.employeeId, ownerId: "owner" });
@@ -132,26 +132,25 @@ test("failed file archiving saves the full redacted result in the database with 
     const archived = JSON.parse(receipt.text!);
     assert.match(archived.archiveWarning, /disk full/);
     assert(!receipt.text!.includes("private-token"));
-    assert.match(archived.archivePath, /^\/api\/blobs\/blob-[a-f\d]{32}$/);
-    const blob = await store.blobData(archived.archivePath.split("/").at(-1));
-    assert.equal(blob!.mime, "application/json");
-    assert.deepEqual(JSON.parse(Buffer.from(blob!.data).toString("utf8")), redact.value(value));
+    assert.match(archived.archivePath, /^\/api\/files\/employees\//);
+    assert.equal(Number((await store.one("SELECT count(*) n FROM blobs"))!.n), 0, "fallback must not write into DB blobs table");
+    const resolved = await store.readArchiveFile({ url: archived.archivePath });
+    assert.deepEqual(JSON.parse(resolved!.data.toString("utf8")), redact.value(value));
     const page = await (await tools(work)).read({ path: archived.archivePath, limit: 3 });
-    assert.equal(page.value.path, archived.archivePath);
     assert.match(page.value.text, /^1\|\{/);
     assert.equal(page.value.hasMore, true);
     assert(!page.images, "JSON archives must be paged as text, not treated as images");
-    await assert.rejects((await tools(other)).read({ path: archived.archivePath }), /not accessible/);
+    await assert.rejects((await tools(other)).read({ path: archived.archivePath }), /只能读取当前热心市民/);
   } finally { await engine.close(); await store.close(); }
 });
 
-test("archive failure never claims success when the database fallback also fails", async (t) => {
+test("archive failure never claims success when the fallback archive also fails", async (t) => {
   const { store, engine } = await fixture();
   try {
     const session = await store.newSession({ cwd: process.cwd() });
     t.mock.method(store.files, "write", async () => { throw Error("disk unavailable"); });
-    t.mock.method(store, "blob", async () => { throw Error("database unavailable"); });
-    await assert.rejects(engine.outcome(session.id, { id: "once", name: "bash", arguments: {} }, { value: { out: "x".repeat(40000) } }, () => {}, new Redactor()), /database unavailable/);
+    t.mock.method(store.files, "writeFallback", async () => { throw Error("fallback unavailable"); });
+    await assert.rejects(engine.outcome(session.id, { id: "once", name: "bash", arguments: {} }, { value: { out: "x".repeat(40000) } }, () => {}, new Redactor()), /fallback unavailable/);
     assert.equal((await store.messages(session.id)).length, 0, "no false successful receipt is saved");
   } finally { await engine.close(); await store.close(); }
 });

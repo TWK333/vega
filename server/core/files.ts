@@ -3,9 +3,48 @@ import { cp, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { cloudEnabled, cloudFor, within } from "./cloud";
 import type { Session } from "./store";
-import { assert } from "./util";
+import { assert, id } from "./util";
 
-export const IMAGE_TYPES: Record<string, string> = { ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg" };
+export const IMAGE_TYPES: Record<string, string> = {
+  ".webp": "image/webp",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+};
+
+const MIME_EXTS: Record<string, string> = {
+  "image/webp": ".webp",
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/gif": ".gif",
+  "image/bmp": ".bmp",
+  "video/mp4": ".mp4",
+  "video/webm": ".webm",
+  "video/quicktime": ".mov",
+  "video/x-matroska": ".mkv",
+  "video/x-msvideo": ".avi",
+  "application/json": ".json",
+  "text/plain": ".txt",
+  "text/markdown": ".md",
+  "text/csv": ".csv",
+  "application/pdf": ".pdf",
+  "application/zip": ".zip",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+};
+
+export function extForMime(mime?: string, fallback = ".bin") {
+  const key = String(mime || "").split(";")[0].trim().toLowerCase();
+  return MIME_EXTS[key] || fallback;
+}
+
+const AVATAR_ID = /^(?:avatar|blob)-[a-f\d]{32}$/;
+const SKILL_ASSET_ID = /^skill-[a-f\d]{32}$/;
+const SAFE_SEGMENT = /^[^/\\.\u0000][^/\\\u0000]*$/;
+const USER_FILE_DIRS = new Set(["attachments", "deliverables", "media", "uploads"]);
 
 const TASK_SHOT = /^[a-f\d]{32}(?:-\d+)?\.(?:webp|png|jpe?g)$/i;
 const SOM_SHOT = /^([a-f\d]{32}(?:-\d+)?|appuse-[\w.-]+)-som\.(webp|png|jpe?g)$/i;
@@ -31,16 +70,71 @@ export class Files {
   employee(id: string) { return join(this.root, "employees", id); }
   task(employeeId: string, taskId: string) { return join(this.employee(employeeId), taskId); }
   preview(employeeId: string, taskId: string, previewId: string) { return join(this.task(employeeId, taskId), "previews", previewId); }
+  group(groupId: string) {
+    assert(SAFE_SEGMENT.test(groupId), "Invalid group id");
+    return join(this.root, "groups", groupId);
+  }
+  uploads(userId: string) {
+    assert(SAFE_SEGMENT.test(userId), "Invalid user id");
+    return join(this.user(userId), "uploads");
+  }
+  avatarPath(kind: "employees" | "users", ownerId: string, avatarId: string) {
+    assert(SAFE_SEGMENT.test(ownerId) && AVATAR_ID.test(avatarId), "Invalid avatar path");
+    return join(this.root, "avatars", kind, ownerId, avatarId + ".webp");
+  }
+  async writeAvatar(kind: "employees" | "users", ownerId: string, avatarId: string, data: Uint8Array) {
+    const target = this.avatarPath(kind, ownerId, avatarId);
+    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+    await writeFile(target, data, { mode: 0o600 });
+    return target;
+  }
+  async readAvatar(kind: "employees" | "users", ownerId: string, avatarId: string): Promise<Buffer | undefined> {
+    try { return await this.read(this.avatarPath(kind, ownerId, avatarId)); } catch { return undefined; }
+  }
+  async removeAvatar(kind: "employees" | "users", ownerId: string, avatarId?: string) {
+    if (!avatarId || !AVATAR_ID.test(avatarId)) return;
+    await rm(this.avatarPath(kind, ownerId, avatarId), { force: true }).catch(() => {});
+  }
+  skillAssetPath(assetKey: string) {
+    assert(SKILL_ASSET_ID.test(assetKey), "Invalid skill asset id");
+    return join(this.root, "skills", assetKey);
+  }
+  async writeSkillAsset(assetKey: string, data: Uint8Array) {
+    const target = this.skillAssetPath(assetKey);
+    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+    await writeFile(target, data, { mode: 0o600 });
+    return target;
+  }
+  async readSkillAsset(assetKey: string): Promise<Buffer | undefined> {
+    try { return await this.read(this.skillAssetPath(assetKey)); } catch { return undefined; }
+  }
+  async removeSkillAsset(assetKey?: string) {
+    if (!assetKey || !SKILL_ASSET_ID.test(assetKey)) return;
+    await rm(this.skillAssetPath(assetKey), { force: true }).catch(() => {});
+  }
+  /** Write a user's pre-uploaded file (POST /api/uploads) into server-owned temporary upload space. */
+  async writeUpload(userId: string, safeName: string, data: Uint8Array) {
+    assert(SAFE_SEGMENT.test(safeName), "Invalid upload file name");
+    const token = id("up-");
+    const target = join(this.uploads(userId), token, safeName);
+    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+    await writeFile(target, data, { mode: 0o600 });
+    return { path: target, url: this.url(target) };
+  }
   /** Where a session (or "browser-view:<userId>") writes. */
   dir(owner: Session | string) {
     if (typeof owner === "string") {
       assert(owner.startsWith("browser-view:"), "Unknown file owner");
       return join(this.root, "views", owner.slice("browser-view:".length) || "_");
     }
+    if (owner.groupId && !owner.employeeId) return this.group(owner.groupId);
     return owner.employeeId ? this.task(owner.employeeId, owner.taskId || owner.id) : join(this.user(owner.ownerId), owner.id);
   }
   /** What a session may read back. */
-  scope(session: Session) { return session.employeeId ? this.employee(session.employeeId) : this.user(session.ownerId); }
+  scope(session: Session) {
+    if (session.groupId && !session.employeeId) return this.group(session.groupId);
+    return session.employeeId ? this.employee(session.employeeId) : this.user(session.ownerId);
+  }
   private archiveRel(path: string): string | undefined {
     const full = resolve(path);
     const primary = resolve(this.root);
@@ -50,7 +144,7 @@ export class Files {
     if (idx >= 0) {
       const rel = full.slice(idx + marker.length);
       const parts = rel.split(sep);
-      if (rel && !parts.some((part) => !part || part === "." || part === "..") && ["employees", "users", "views"].includes(parts[0]!)) {
+      if (rel && !parts.some((part) => !part || part === "." || part === "..") && ["employees", "users", "views", "groups"].includes(parts[0]!)) {
         return rel;
       }
     }
@@ -60,8 +154,9 @@ export class Files {
     const normalized = resolve(path).replaceAll("\\", "/");
     return /\/\.vega-users\/([a-zA-Z0-9_-]{1,100})\/workspace\/\.vega-files\//.exec(normalized)?.[1];
   }
-  private async workspaceRoot(owner?: Pick<Session, "ownerId" | "cwd" | "localAgent"> | string): Promise<{ root: string; fs: typeof localFs } | undefined> {
+  private async workspaceRoot(owner?: Pick<Session, "ownerId" | "cwd" | "localAgent" | "groupId" | "employeeId"> | string): Promise<{ root: string; fs: typeof localFs } | undefined> {
     if (!owner || typeof owner === "string" || owner.localAgent) return undefined;
+    if (owner.groupId && !owner.employeeId) return undefined;
     if (cloudEnabled() && owner.ownerId) {
       const cloud = cloudFor(owner);
       if (cloud) return { root: join((await cloud.identity()).cwd, ".vega-files"), fs: cloud.fs };
@@ -87,16 +182,25 @@ export class Files {
     return Buffer.from(await fsApi.readFile(realTarget));
   }
   async write(owner: Session | string, name: string, data: Uint8Array | string) {
-    const dir = this.dir(owner), path = join(dir, name);
+    const dir = resolve(this.dir(owner)), path = resolve(dir, name);
+    assert(path.startsWith(dir + sep), "Invalid archive file name");
     const ws = await this.workspaceRoot(owner);
     if (ws) {
-      const rel = relative(resolve(this.root), resolve(path));
+      const rel = relative(resolve(this.root), path);
       const wsPath = join(ws.root, rel);
       await ws.fs.mkdir(dirname(wsPath), { recursive: true, mode: 0o700 });
       await ws.fs.writeFile(wsPath, data, { mode: 0o600 });
       return wsPath;
     }
-    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await writeFile(path, data, { mode: 0o600 });
+    return path;
+  }
+  /** Write directly into server `files.root` (bypassing user cloud workspace) as an archive fallback without touching DB blobs. */
+  async writeFallback(owner: Session | string, name: string, data: Uint8Array | string) {
+    const dir = resolve(this.dir(owner)), path = resolve(dir, name);
+    assert(path.startsWith(dir + sep), "Invalid archive file name");
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     await writeFile(path, data, { mode: 0o600 });
     return path;
   }
@@ -162,7 +266,7 @@ export class Files {
       const resolved = await this.taskShotUrl(scope.employeeId, scope.taskId, value, scope.ownerId);
       if (resolved) return resolved;
     }
-    if (/^\/api\/files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.slice(11))) {
+    if (/^\/api\/files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g|gif|bmp)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.slice(11))) {
       return value;
     }
     const own = this.own(value);
@@ -208,18 +312,38 @@ export class Files {
   }
   /** Absolute path for a web address segment list, kept inside root. */
   fromUrl(parts: string[]) {
-    const full = resolve(this.root, ...parts.map(decodeURIComponent));
-    assert(full.startsWith(this.root + sep), "Invalid file path");
+    const root = resolve(this.root);
+    const decoded = parts.map((segment) => {
+      const value = decodeURIComponent(segment);
+      assert(value && value !== "." && value !== ".." && !value.includes("/") && !value.includes("\\") && !value.includes("\u0000"), "Invalid file path");
+      return value;
+    });
+    assert(decoded.length > 0, "Invalid file path");
+    const full = resolve(root, ...decoded);
+    assert(full.startsWith(root + sep), "Invalid file path");
     return full;
+  }
+  /** Parse `/api/files/...` (ignoring query/hash) into an absolute path and decoded segments. */
+  parseUrl(raw: string): { path: string; parts: string[] } | undefined {
+    const clean = String(raw || "").split(/[?#]/)[0];
+    if (!clean.startsWith("/api/files/")) return undefined;
+    const rawParts = clean.slice("/api/files/".length).split("/").filter(Boolean);
+    if (!rawParts.length) return undefined;
+    const path = this.fromUrl(rawParts);
+    const parts = relative(resolve(this.root), path).split(sep);
+    return { path, parts };
   }
   inside(path: string, dir: string) { return resolve(path).startsWith(dir + sep); }
   readable(session: Session, path: string) {
     const full = this.own(path);
     const rel = full ? this.archiveRel(full) : undefined;
     const scopeRel = relative(resolve(this.root), resolve(this.scope(session)));
+    const groupRel = session.groupId ? relative(resolve(this.root), resolve(this.group(session.groupId))) : undefined;
     const cloudOwner = full ? this.cloudOwnerFromPath(full) : undefined;
+    const inScope = Boolean(rel && (rel === scopeRel || rel.startsWith(scopeRel + sep)));
+    const inGroup = Boolean(rel && groupRel && (rel === groupRel || rel.startsWith(groupRel + sep)));
     assert(
-      full && rel && (rel === scopeRel || rel.startsWith(scopeRel + sep)) && (!cloudOwner || cloudOwner === session.ownerId),
+      full && (inScope || inGroup) && (!cloudOwner || cloudOwner === session.ownerId),
       "只能读取当前热心市民的存档文件（普通会话只能读本人的存档）",
     );
     return full;
@@ -261,10 +385,14 @@ export class Files {
       throw error;
     }
   }
-  /** A message attachment saved for a run (attachments.ts): read like an ordinary file, not as an archive record. */
+  /** A user-uploaded attachment / deliverable / media file: read like an ordinary file, not as a JSON tool-output archive. */
   attachment(path: string) {
     const rel = this.archiveRel(path) ?? relative(this.root, path);
-    return rel.split(sep).includes("attachments");
+    return rel.split(sep).some((seg) => USER_FILE_DIRS.has(seg));
+  }
+  /** Whether a path under files.root may be served over HTTP GET /api/files/... (images or user/deliverable/media files). */
+  isHttpAccessible(path: string, parts: string[]) {
+    return Boolean(this.mime(path)) || parts.some((seg) => USER_FILE_DIRS.has(seg));
   }
   mime(path: string) { return IMAGE_TYPES[extname(path).toLowerCase()]; }
   async remove(dir: string, ownerId?: string) {

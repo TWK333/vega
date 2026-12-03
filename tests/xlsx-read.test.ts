@@ -257,15 +257,15 @@ test("Tools.read natively parses .xlsx workbooks, filters by sheet, and material
     assert.equal(res.value.format, "xlsx");
     assert.deepEqual(res.value.selectedSheets, ["Top charts走查单"]);
     assert.equal(res.value.imageCount, 3);
-    assert.match(res.value.text, /\| 2 \| 可视化图表 \| 折线图hover态线不统一 ↵ 标准应为实线 \[批注: 设计师重点确认\] \| \[img: \/api\/blobs\/[^\]]+ 64x32\] \| P0 \| 2026-01-01 \|/);
-    assert.match(res.value.text, /\| 3 \| ↳\(可视化图表\) \| X轴字号不一致 \| \[img: \/api\/blobs\/[^\]]+ 48x24\] \| P1 \|/);
-    assert.match(res.value.text, /\| 4 \| 大宽表箭头颜色 \| 箭头统一换黑色 \| \[img: \/api\/blobs\/[^\]]+ 36x18\] \| P0 \|/);
+    assert.match(res.value.text, /\| 2 \| 可视化图表 \| 折线图hover态线不统一 ↵ 标准应为实线 \[批注: 设计师重点确认\] \| \[img: \/api\/files\/[^\]]+ 64x32\] \| P0 \| 2026-01-01 \|/);
+    assert.match(res.value.text, /\| 3 \| ↳\(可视化图表\) \| X轴字号不一致 \| \[img: \/api\/files\/[^\]]+ 48x24\] \| P1 \|/);
+    assert.match(res.value.text, /\| 4 \| 大宽表箭头颜色 \| 箭头统一换黑色 \| \[img: \/api\/files\/[^\]]+ 36x18\] \| P0 \|/);
 
-    // 2) Follow-up read on an extracted image blob returns high-res pixels & dimensions
-    const blobMatch = /\/api\/blobs\/[A-Za-z0-9_-]+/.exec(res.value.text);
-    assert.ok(blobMatch, "extracted image blob URL should be present");
+    // 2) Follow-up read on an extracted image file returns high-res pixels & dimensions
+    const fileMatch = /\/api\/files\/[A-Za-z0-9_./%-]+\.(?:png|jpe?g|webp|gif)/.exec(res.value.text);
+    assert.ok(fileMatch, "extracted image file URL should be present");
     const imgRes = await tools.execute(
-      { id: "r-img", name: "read", arguments: { path: blobMatch[0] } },
+      { id: "r-img", name: "read", arguments: { path: fileMatch[0] } },
       model,
     );
     assert.equal(imgRes.error, undefined);

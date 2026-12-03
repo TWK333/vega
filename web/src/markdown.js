@@ -19,7 +19,7 @@ export function filesArchiveBase(employeeId, taskId) {
 /** Absolute or relative disk path under the files tree → /api/files/… */
 function archivePathURL(value) {
   const normalized = String(value || "").replace(/\\/g, "/");
-  const match = normalized.match(/(?:^|\/)((?:employees|users|views)\/(?:[\w.-]+\/)+[\w.-]+\.(?:webp|png|jpe?g))$/i);
+  const match = normalized.match(/(?:^|\/)((?:employees|users|views|groups)\/(?:[\w.-]+\/)+[\w.-]+\.(?:webp|png|jpe?g|gif|bmp))$/i);
   if (!match || /(^|\/)\.\.?(\/|$)/.test(match[1])) return;
   return "/api/files/" + match[1].split("/").map(encodeURIComponent).join("/");
 }
@@ -37,7 +37,7 @@ function taskScreenshotURL(value) {
 function inlineCodeImageURL(code) {
   const value = String(code || "").trim();
   if (!value || /\s/.test(value)) return;
-  if (/^\/api\/files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.slice(11))) {
+  if (/^\/api\/files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g|gif|bmp)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.slice(11))) {
     return value;
   }
   return archivePathURL(value) || taskScreenshotURL(value);
@@ -49,8 +49,8 @@ function imageURL(value) {
   if (hex) return "/api/blobs/" + hex[1];
   const archived = /^(?:\/api\/blobs\/|sqlite:blob\/)(blob-[\w-]+)$/.exec(value);
   if (archived) return "/api/blobs/" + archived[1];
-  // Archived Chrome screenshots (images[].url of a chrome result).
-  if (/^\/api\/files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.slice(11))) return value;
+  // Archived Chrome screenshots and pure-file images.
+  if (/^\/api\/files\/(?:[\w.%-]+\/)*[\w.%-]+\.(?:webp|png|jpe?g|gif|bmp)$/i.test(value) && !/(^|\/)\.\.?(\/|$)/.test(value.slice(11))) return value;
   const fromPath = archivePathURL(value);
   if (fromPath) return fromPath;
   // Bare Chrome screenshot filename when the page knows the task/session files directory.
@@ -143,8 +143,8 @@ export function renderInline(text) {
       new RegExp(
         `${BEFORE}(` +
           `(?:\\/api\\/blobs\\/|sqlite:blob\\/)?blob-[a-f\\d]{32}` +
-          `|\\/api\\/files\\/(?:[\\w.%-]+\\/)*[\\w.%-]+\\.(?:webp|png|jpe?g)` +
-          `|(?:[A-Za-z]:)?(?:\\/[\\w.-]+)+\\/(?:employees|users|views)\\/(?:[\\w.-]+\\/)+[\\w.-]+\\.(?:webp|png|jpe?g)` +
+          `|\\/api\\/files\\/(?:[\\w.%-]+\\/)*[\\w.%-]+\\.(?:webp|png|jpe?g|gif|bmp)` +
+          `|(?:[A-Za-z]:)?(?:\\/[\\w.-]+)+\\/(?:employees|users|views|groups)\\/(?:[\\w.-]+\\/)+[\\w.-]+\\.(?:webp|png|jpe?g|gif|bmp)` +
           (archiveBase ? `|(?:(?:\\.{3}|…)\\/)?(?:[a-f\\d]{32}(?:-\\d+)?|live-[\\w-]+)\\.(?:webp|png|jpe?g)` : "") +
         `)${AFTER}`,
         "gi",

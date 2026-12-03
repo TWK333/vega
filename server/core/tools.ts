@@ -69,7 +69,8 @@ import { verifyVaultUse } from "./vault-use";
 import { VAULT_USAGE } from "./vault";
 import { KeyFiles, gitSshCommand, keyDir } from "./key-files";
 import { relayShellEnvironment } from "./relay-proxy";
-import { AttachmentFiles, ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, safeFileName } from "./attachments";
+import { AttachmentFiles, ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, fileRefKey, safeFileName } from "./attachments";
+import { extForMime } from "./files";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
 import { cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS, type PhaseRole } from "./agent-phase";
@@ -1425,13 +1426,8 @@ export class Tools {
           try {
             const raw = Buffer.from(part.data, "base64");
             const sanitized = await sanitizeImageBuffer(raw);
-            const blobId = await this.engine.store.blob(
-              sanitized.mime,
-              sanitized.data,
-              { session: this.session },
-            );
-            await this.engine.store.grantBlob(blobId, this.session.id);
-            images.push({ mime: sanitized.mime, blobId });
+            const saved = await this.saveMediaImage(sanitized.mime, sanitized.data);
+            images.push(saved);
             part.data = sanitized.repaired
               ? "[image attached; source was truncated and re-encoded]"
               : "[image attached]";
@@ -1559,10 +1555,24 @@ export class Tools {
         if (existing) return;
         if (replace || !task.chatSource) task.chatSource = { session: this.session.id, seq: source.seq };
         // The message's images and files go with the work (its next run receives the ones it has not seen).
-        const images = (source.images || []).filter((x) => x.blobId), files = source.files || [];
+        const images = (source.images || []).filter((x) => fileRefKey(x)), files = source.files || [];
         if (images.length || files.length) {
-          const known = task.attachments || { images: [], files: [] }, seen = new Set([...known.images, ...known.files].map((x: { blobId?: string }) => x.blobId));
-          task.attachments = { images: [...known.images, ...images.filter((x) => !seen.has(x.blobId)).map(({ mime, blobId }) => ({ mime, blobId }))], files: [...known.files, ...files.filter((x) => !seen.has(x.blobId))] };
+          const known = task.attachments || { images: [], files: [] };
+          const seen = new Set([...known.images, ...known.files].map((x) => fileRefKey(x)).filter(Boolean));
+          task.attachments = {
+            images: [
+              ...known.images,
+              ...images
+                .filter((x) => !seen.has(fileRefKey(x)))
+                .map(({ mime, url, path, blobId }) => ({
+                  mime,
+                  ...(url ? { url } : {}),
+                  ...(path ? { path } : {}),
+                  ...(blobId ? { blobId } : {}),
+                })),
+            ],
+            files: [...known.files, ...files.filter((x) => !seen.has(fileRefKey(x)))],
+          };
         }
       });
       const task = employee.task(await employee.state(), id);
@@ -1692,11 +1702,11 @@ export class Tools {
 
     const files = this.engine.store.files;
     if (ref.startsWith("/api/files/")) {
-      ref = files.fromUrl(ref.slice("/api/files/".length).split("/").filter(Boolean));
+      ref = files.parseUrl(ref)?.path || files.fromUrl(ref.slice("/api/files/".length).split("/").filter(Boolean));
     }
     if (files.own(ref)) {
-      const safePath = files.readable(this.session, ref);
-      return await files.read(safePath, this.session.ownerId);
+      const { path: safePath, ownerId } = await this.resolveAccessibleArchive(ref);
+      return await files.read(safePath, ownerId);
     }
 
     this.absolutePath(ref);
@@ -2051,23 +2061,51 @@ export class Tools {
     }
     const files = this.engine.store.files;
     if (a.path.startsWith("/api/files/")) {
-      a = { ...a, path: files.fromUrl(a.path.slice("/api/files/".length).split("/").filter(Boolean)) };
+      a = { ...a, path: files.parseUrl(a.path)?.path || files.fromUrl(a.path.slice("/api/files/".length).split("/").filter(Boolean)) };
     }
     let attachment: string | undefined;
     if (files.own(a.path)) {
-      // Archived screenshots, DOM records and tool results: only this employee's (or user's) own, on the server.
-      const path = files.readable(this.session, a.path), mime = files.mime(path);
+      // Archived screenshots, DOM records, attachments, deliverables and tool results: verified on the server.
+      const { path, ownerId } = await this.resolveAccessibleArchive(a.path), mime = files.mime(path);
       let data: Buffer;
-      try { data = await files.read(path, this.session.ownerId); } catch { throw Error("存档文件不存在（可能已随重置或清空聊天删除）：" + a.path); }
+      try { data = await files.read(path, ownerId); } catch { throw Error("存档文件不存在（可能已随重置或清空聊天删除）：" + a.path); }
+      const fileUrl = files.url(path);
       if (mime) {
         return this.readImageData(data, path, a.crop, {
           mime,
-          url: files.url(path),
+          url: fileUrl,
           filePath: path,
         }, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
       }
-      // An attached file (server copy) reads like any server file below.
-      if (files.attachment(path)) attachment = path;
+      // An attached / deliverable / media file reads according to its content type (video, xlsx, text, binary).
+      if (files.attachment(path)) {
+        const ext = extname(path).toLowerCase();
+        if (isVideoExtension(ext) || sniffVideoBytes(data)) {
+          return this.readVideoData(data, fileUrl, a, {
+            mime: isVideoExtension(ext) ? videoMimeForPath(path) : sniffVideoBytes(data) || "video/mp4",
+            url: fileUrl,
+          });
+        }
+        if (isXlsxExtension(ext) || isZipBuffer(data)) {
+          try {
+            return await this.readXlsxData(data, fileUrl, a);
+          } catch (err) {
+            if (isXlsxExtension(ext)) throw err;
+          }
+        }
+        if (files.inside(path, files.root)) {
+          attachment = path;
+        } else {
+          assert(!parseImageCrop(a.crop), "crop is only supported for image files");
+          const rawText = data.toString("utf8");
+          if (Array.isArray(a.ranges) && a.ranges.length > 0) {
+            const multi = textMultiSlice(rawText, a.ranges);
+            return { value: { path, url: fileUrl, ...multi }, text: formatMultiReadText(multi) };
+          }
+          const sliced = textSlice(rawText, a.offset, a.limit);
+          return { value: { path, url: fileUrl, ...sliced }, text: formatReadText(sliced, a.offset) };
+        }
+      }
       // Paged like a text file so records larger than one tool result stay fully readable.
       else {
         assert(!parseImageCrop(a.crop), "crop is only supported for image files");
@@ -2213,6 +2251,39 @@ export class Tools {
     const sliced = textSlice(content, a.offset, a.limit);
     return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset) };
   }
+  private async saveMediaImage(mime: string, data: Uint8Array): Promise<{ mime: string; path: string; url: string }> {
+    const ext = extForMime(mime, ".png");
+    const path = await this.engine.store.files.write(this.session, join("media", id("img-") + ext), data);
+    return { mime, path, url: this.engine.store.files.url(path) };
+  }
+  private async resolveAccessibleArchive(rawPath: string): Promise<{ path: string; ownerId?: string }> {
+    const files = this.engine.store.files;
+    const own = files.own(rawPath);
+    assert(own, "只能读取当前热心市民的存档文件（普通会话只能读本人的存档）");
+    try {
+      const path = files.readable(this.session, own);
+      const parsed = files.parseUrl(files.url(path));
+      const ownerId = (parsed ? await this.engine.store.archiveOwnerId(parsed.parts) : undefined) ?? this.session.ownerId;
+      return { path, ownerId };
+    } catch (err) {
+      // Allow files explicitly attached to messages in this session (or its phase root), e.g., group chat files carried into a task.
+      const url = files.url(own);
+      const rootId = phaseRootId(this.session);
+      const checkSessions = rootId === this.session.id ? [this.session.id] : [this.session.id, rootId];
+      for (const sid of checkSessions) {
+        const msgs = await this.engine.store.messages(sid).catch(() => []);
+        const attached = msgs.some((m) =>
+          [...(m.images || []), ...(m.files || [])].some((item) => item.url === url || item.path === own),
+        );
+        if (attached) {
+          const parsed = files.parseUrl(url);
+          const ownerId = (parsed ? await this.engine.store.archiveOwnerId(parsed.parts) : undefined) ?? this.session.ownerId;
+          return { path: own, ownerId };
+        }
+      }
+      throw err;
+    }
+  }
   private async readXlsxData(
     data: Buffer | Uint8Array,
     path: string,
@@ -2263,10 +2334,9 @@ export class Tools {
               height = meta.height;
             }
           } catch {}
-          const blobId = await this.engine.store.blob(entry.mime, buf, { session: this.session });
-          await this.engine.store.grantBlob(blobId, this.session.id);
+          const saved = await this.saveMediaImage(entry.mime, buf);
           imagesByMedia.set(key, {
-            url: `/api/blobs/${blobId}`,
+            url: saved.url,
             mime: entry.mime,
             width,
             height,
@@ -2401,15 +2471,13 @@ export class Tools {
           const images: NonNullable<Message["images"]> = [];
           const records: Array<{ frame: number; timestampMs: number; time: string; url: string; width: number; height: number }> = [];
           for (const item of extracted) {
-            const blobId = await this.engine.store.blob(item.mime, item.data, { session: this.session });
-            await this.engine.store.grantBlob(blobId, this.session.id);
-            const url = `/api/blobs/${blobId}`;
-            images.push({ mime: item.mime, blobId });
+            const saved = await this.saveMediaImage(item.mime, item.data);
+            images.push(saved);
             records.push({
               frame: item.frame,
               timestampMs: item.timestampMs,
               time: formatMediaTime(item.timestampMs / 1000),
-              url,
+              url: saved.url,
               width: item.width,
               height: item.height,
             });
@@ -2435,9 +2503,8 @@ export class Tools {
             crop,
             maxBytes: INLINE_IMAGE_BYTES,
           });
-          const blobId = await this.engine.store.blob(extracted.mime, extracted.data, { session: this.session });
-          await this.engine.store.grantBlob(blobId, this.session.id);
-          const url = `/api/blobs/${blobId}`;
+          const saved = await this.saveMediaImage(extracted.mime, extracted.data);
+          const url = saved.url;
           const timeStr = formatMediaTime(extracted.timestampMs / 1000);
           const cropDesc = extracted.crop
             ? `, crop=${extracted.crop.x},${extracted.crop.y},${extracted.crop.width}x${extracted.crop.height}`
@@ -2459,7 +2526,7 @@ export class Tools {
               ...(extracted.resized ? { resized: true } : {}),
             },
             text: `Read animated ${animated.format.toUpperCase()} frame #${extracted.frame}/${extracted.totalFrames} at ${timeStr} [${extracted.mime}] (${extracted.originalWidth}x${extracted.originalHeight}${cropDesc})\npath: ${path}\nurl: ${url}`,
-            images: [{ mime: extracted.mime, blobId }],
+            images: [saved],
           };
         }
         if (!crop) {
@@ -2469,9 +2536,8 @@ export class Tools {
             endFrame: endFrameArg as number | undefined,
             maxFrames: maxFramesArg as number | undefined,
           });
-          const blobId = await this.engine.store.blob(overview.contactSheet.mime, overview.contactSheet.data, { session: this.session });
-          await this.engine.store.grantBlob(blobId, this.session.id);
-          const url = `/api/blobs/${blobId}`;
+          const saved = await this.saveMediaImage(overview.contactSheet.mime, overview.contactSheet.data);
+          const url = saved.url;
           const durSec = Math.round((animated.totalDurationMs / 1000) * 100) / 100;
           const sampledDesc = overview.sampledFrames
             .map((f) => `#${f.frame} (${formatMediaTime(f.timestampMs / 1000)})`)
@@ -2503,7 +2569,7 @@ export class Tools {
               grid: { cols: overview.contactSheet.cols, rows: overview.contactSheet.rows },
             },
             text: `Read animated ${animated.format.toUpperCase()} contact sheet [${overview.contactSheet.mime}] (${animated.width}x${animated.height}, ${animated.pages} frames${rangeDesc}, duration=${formatMediaTime(durSec)} / ${durSec}s; grid ${overview.contactSheet.cols}x${overview.contactSheet.rows}, selection=${overview.selectionMode || "change-aware"}${overview.allDistinctShown ? ", all distinct frames shown" : ""})\nSampled keyframes: ${sampledDesc}${omittedDesc}\npath: ${path}\nurl: ${url}\nInspect every tile chronologically; if clear enough, answer directly without extra read calls. Use read(path=..., startFrame=A, endFrame=B) to zoom an unsampled interval, or read(path=..., frame=N, crop=...) / read(path=..., frames=[...]) (1..${animated.pages}) for tiny text.`,
-            images: [{ mime: overview.contactSheet.mime, blobId }],
+            images: [saved],
           };
         }
       } else if ((frameArg !== undefined && (frameArg as number) > 1) || batchFrames?.some((f) => f > 1)) {
@@ -2563,9 +2629,8 @@ export class Tools {
         ({ cropped, outMime, outWidth, outHeight } = await runCrop("none"));
         repaired = true;
       }
-      const blobId = await this.engine.store.blob(outMime, cropped, { session: this.session });
-      await this.engine.store.grantBlob(blobId, this.session.id);
-      const url = `/api/blobs/${blobId}`;
+      const saved = await this.saveMediaImage(outMime, cropped);
+      const url = saved.url;
       const scaleNote = cropResize
         ? `\n[Note: cropped region (${width}x${height}) exceeded model pixel limits and was scaled to ${outWidth}x${outHeight}; request a smaller crop for 1:1 full-resolution details]`
         : "";
@@ -2583,7 +2648,7 @@ export class Tools {
           ...(repaired ? { repaired: true } : {}),
         },
         text: `Read image file [${outMime}] (${imgW}x${imgH}, crop=${left},${top},${width}x${height})\npath: ${path}\nurl: ${url}${scaleNote}${repairNote}`,
-        images: [{ mime: outMime, blobId }],
+        images: [saved],
       };
     }
 
@@ -2605,9 +2670,8 @@ export class Tools {
         overview = await runOverview("none");
         repaired = true;
       }
-      const blobId = await this.engine.store.blob("image/jpeg", overview.data, { session: this.session });
-      await this.engine.store.grantBlob(blobId, this.session.id);
-      const url = `/api/blobs/${blobId}`;
+      const saved = await this.saveMediaImage("image/jpeg", overview.data);
+      const url = saved.url;
       const sizeMiB = (fileBytes / (1 << 20)).toFixed(1);
       const repairNote = repaired
         ? `\n[Warning: source image was truncated or partially corrupted and was leniently decoded for the overview; part of the image may be missing]`
@@ -2625,7 +2689,7 @@ export class Tools {
           ...(repaired ? { repaired: true } : {}),
         },
         text: `Read oversized image overview [image/jpeg] (original ${imgW}x${imgH}, ${sizeMiB}MiB; overview ${overview.info.width}x${overview.info.height})\npath: ${path}\nurl: ${url}\nUse read(path=..., crop={x, y, width, height}) with original pixel coordinates (0..${imgW}, 0..${imgH}) to inspect full-resolution details.${repairNote}`,
-        images: [{ mime: "image/jpeg", blobId }],
+        images: [saved],
       };
     }
 
@@ -2686,9 +2750,8 @@ export class Tools {
       }
     }
 
-    const blobId = await this.engine.store.blob(sanitized.mime, sanitized.data, { session: this.session });
-    await this.engine.store.grantBlob(blobId, this.session.id);
-    const url = `/api/blobs/${blobId}`;
+    const saved = await this.saveMediaImage(sanitized.mime, sanitized.data);
+    const url = saved.url;
     const repairNote = sanitized.repaired
       ? `\n[Warning: source image was truncated or partially corrupted and was re-encoded as a valid ${sanitized.mime}; part of the image may be missing — re-download if full content is needed]`
       : "";
@@ -2701,7 +2764,7 @@ export class Tools {
         ...(sanitized.transcoded ? { transcoded: true } : {}),
       },
       text: `Read image file [${sanitized.mime}]${outDim}\npath: ${path}\nurl: ${url}${repairNote}`,
-      images: [{ mime: sanitized.mime, blobId }],
+      images: [saved],
     };
   }
   private async readVideoData(
@@ -2774,14 +2837,12 @@ export class Tools {
             maxOutputPixels: DEFAULT_MODEL_MAX_PIXELS,
             maxOutputEdge: DEFAULT_MODEL_MAX_EDGE,
           });
-          const blobId = await this.engine.store.blob(sanitized.mime, sanitized.data, { session: this.session });
-          await this.engine.store.grantBlob(blobId, this.session.id);
-          const url = `/api/blobs/${blobId}`;
-          images.push({ mime: sanitized.mime, blobId });
+          const saved = await this.saveMediaImage(sanitized.mime, sanitized.data);
+          images.push(saved);
           frameRecords.push({
             timestampSec: frame.timestampSec,
             time: formatMediaTime(frame.timestampSec),
-            url,
+            url: saved.url,
             width: sanitized.width,
             height: sanitized.height,
           });
@@ -2805,9 +2866,8 @@ export class Tools {
         maxFrames: a.maxFrames as number | undefined,
         signal: this.signal,
       });
-      const blobId = await this.engine.store.blob(overview.contactSheet.mime, overview.contactSheet.data, { session: this.session });
-      await this.engine.store.grantBlob(blobId, this.session.id);
-      const url = `/api/blobs/${blobId}`;
+      const saved = await this.saveMediaImage(overview.contactSheet.mime, overview.contactSheet.data);
+      const url = saved.url;
       const sampledDesc = overview.sampledTimestamps
         .map((t) => `${formatMediaTime(t)} (${t}s)`)
         .join(", ");
@@ -2823,7 +2883,7 @@ export class Tools {
           grid: { cols: overview.contactSheet.cols, rows: overview.contactSheet.rows },
         },
         text: `Read video contact sheet [${meta.mime}] (${formatVideoMetadataSummary(overview.probe)}; grid ${overview.contactSheet.cols}x${overview.contactSheet.rows})\nSampled timestamps: ${sampledDesc}\npath: ${path}\noverview url: ${url}\nUse read(path=..., timestamps=[sec, ...]) (1–${MAX_VIDEO_DETAIL_FRAMES} values, combinable with crop for a single timestamp) or read(path=..., startSec=..., endSec=..., maxFrames=...) to inspect full-resolution frames.`,
-        images: [{ mime: overview.contactSheet.mime, blobId }],
+        images: [saved],
       };
     };
 

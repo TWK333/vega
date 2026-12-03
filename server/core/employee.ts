@@ -13,7 +13,7 @@ import { realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { taskTabsFinished } from "./task-browser-tabs";
 import { STEP_OUTPUT_RULE } from "./public-tools";
-import type { FileRef } from "./attachments";
+import { fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRef } from "./previews";
 import { assert, id, clone, clip, sleep, type Obj } from "./util";
 import { Vault, VAULT_USAGE } from "./vault";
@@ -737,7 +737,10 @@ export class Employee {
       await this.store.dropEmployeeRows(this.employeeId);
       await this.store.remove("employee-capabilities", this.employeeId);
       await deleteEmployeeSoul(this.store, this.employeeId);
-      if (state.avatar) await this.store.dropOrphanBlob(state.avatar);
+      if (state.avatar) {
+        await this.store.files.removeAvatar("employees", this.employeeId, state.avatar);
+        await this.store.dropOrphanBlob(state.avatar);
+      }
       if (this.employeeId === "default") {
         await this.store.unset("employee");
         await this.store.put("employee:default-deleted", true);
@@ -1550,6 +1553,7 @@ export class Employee {
     let stop = false,
       pendingTell: { session: string; message: Message; group?: Task["group"] } | undefined,
       refused: { taskId: string; needed: Obj } | undefined;
+    const writtenDeliverables: Array<{ dir: string; ownerId?: string }> = [];
     const workPrinciples = ["list", "complete"].includes(action) ? await getWorkPrinciples(this.store, initial.ownerId) : "";
     const principlesText = (sInstruction: unknown) => effectiveWorkPrinciples(workPrinciples, sInstruction);
     const value = await this.update(async (s) => {
@@ -1946,11 +1950,20 @@ export class Employee {
               pruneMemories(s.memories as MemoryRecord[], now);
               if (files?.length) {
                 const refs: FileRef[] = [];
+                const fileScope = {
+                  id: t.workSession || caller || t.id,
+                  cwd: t.cwd || s.cwd || process.cwd(),
+                  employeeId: this.employeeId,
+                  taskId: t.id,
+                  ownerId: s.ownerId,
+                  localAgent: t.execution?.localAgent,
+                } as Session;
                 for (const file of files) {
-                  const blobId = await this.store.blob("application/octet-stream", file.data);
-                  await this.store.grantBlob(blobId, t.workSession || caller);
-                  if (s.chatSession) await this.store.grantBlob(blobId, s.chatSession);
-                  refs.push({ name: file.name, mime: "application/octet-stream", size: file.data.length, blobId });
+                  const safeName = safeFileName(file.name);
+                  const token = id("del-");
+                  const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
+                  writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: s.ownerId });
+                  refs.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
                 }
                 t.deliverableFiles = refs;
               } else {
@@ -2118,11 +2131,20 @@ export class Employee {
                   if (!duplicate) {
                     assert(outputs.length < 50, "一个任务最多保存 50 条步骤产物");
                     const files: FileRef[] = [];
+                    const fileScope = {
+                      id: session || t.workSession || t.id,
+                      cwd: t.cwd || s.cwd || process.cwd(),
+                      employeeId: this.employeeId,
+                      taskId: t.id,
+                      ownerId: s.ownerId,
+                      localAgent: t.execution?.localAgent,
+                    } as Session;
                     for (const file of stepFiles) {
-                      const blobId = await this.store.blob("application/octet-stream", file.data);
-                      await this.store.grantBlob(blobId, session);
-                      if (s.chatSession) await this.store.grantBlob(blobId, s.chatSession);
-                      files.push({ name: file.name, mime: "application/octet-stream", size: file.data.length, blobId });
+                      const safeName = safeFileName(file.name);
+                      const token = id("step-");
+                      const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
+                      writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: s.ownerId });
+                      files.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
                     }
                     if (preview) {
                       previewRef = await materializePreview(this.store, {
@@ -2341,6 +2363,9 @@ export class Employee {
               throw Error("Unknown employee action " + action);
           }
         }).catch(async (e) => {
+          for (const item of writtenDeliverables) {
+            await this.store.files.remove(item.dir, item.ownerId).catch(() => {});
+          }
           if (refused) {
             const { taskId, needed } = refused;
             await this.update((s) => { const t = s.tasks.find((t) => t.id === taskId); if (t) t.deliverableNeeded = needed; });
@@ -3904,7 +3929,7 @@ export class Employee {
         const abandoned = task.retryOf ? state.tasks.find((item) => item.id === task.retryOf) : undefined;
         if (base?.deliverableFiles?.length) {
           for (const file of base.deliverableFiles) {
-            if (file?.blobId) await this.store.grantBlob(file.blobId, session);
+            if (file?.blobId && !file.url) await this.store.grantBlob(file.blobId, session);
           }
         }
         const parts: string[] = [];
@@ -3932,7 +3957,7 @@ export class Employee {
             summary: base.summary || undefined,
             deliverable: clippedBody || undefined,
             ...(bodyClipped ? { fullHint: `正文已截断，完整内容可用 employee_status(taskId="${base.id}") 查看` } : {}),
-            ...(base.deliverableFiles?.length ? { deliverableFiles: base.deliverableFiles.map((f: FileRef) => ({ name: f.name, url: `/api/blobs/${f.blobId}` })) } : {}),
+            ...(base.deliverableFiles?.length ? { deliverableFiles: base.deliverableFiles.map((f: FileRef) => ({ name: f.name, url: f.url || (f.blobId ? `/api/blobs/${f.blobId}` : "") })) } : {}),
             ...(base.preview ? { preview: { title: base.preview.title, url: base.preview.url } } : {}),
           }));
         }
@@ -3976,9 +4001,12 @@ export class Employee {
       }
       const after = rowsBefore.at(-1)?.seq || 0;
       // Attachments the work session has not been given yet.
-      const given = new Set(rowsBefore.flatMap((m) => [...(m.images || []), ...(m.files || [])].map((x: { blobId?: string }) => x.blobId)));
-      const attach = { images: (task.attachments?.images || []).filter((x) => !given.has(x.blobId)), files: (task.attachments?.files || []).filter((x) => !given.has(x.blobId)) };
-      for (const x of [...attach.images, ...attach.files]) if (x.blobId) await this.store.grantBlob(x.blobId, session);
+      const given = new Set(rowsBefore.flatMap((m) => [...(m.images || []), ...(m.files || [])].map((x) => fileRefKey(x))).filter(Boolean));
+      const attach = {
+        images: (task.attachments?.images || []).filter((x) => { const k = fileRefKey(x); return !k || !given.has(k); }),
+        files: (task.attachments?.files || []).filter((x) => { const k = fileRefKey(x); return !k || !given.has(k); }),
+      };
+      for (const x of [...attach.images, ...attach.files]) if (x.blobId && !x.url) await this.store.grantBlob(x.blobId, session);
       // A supplement that landed while this prompt was built still belongs to this run.
       const live = this.task(await this.state(), job.id);
       if (live.status !== "running") return;

@@ -12,6 +12,7 @@ import { BrowserLive } from "./browser-live";
 import { EventsSocket } from "./events-socket";
 import { ClientSockets } from "./client-socket";
 import { PreviewTokens } from "./previews";
+import { startBackgroundBlobMigration } from "./blob-migration";
 export type Application = {
   store: Store;
   engine: Engine;
@@ -93,6 +94,7 @@ export async function initialize(pageScript: string, livePageScript: string) {
   application.clientSockets.runtime = {
     view: (userId) => engine.clientsView(userId),
   };
+  startBackgroundBlobMigration(store);
   return application;
 }
 export async function employeeLive(employeeId?: string) {

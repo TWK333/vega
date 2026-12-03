@@ -2,7 +2,7 @@ import { test } from "node:test";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
@@ -203,7 +203,11 @@ for (const inGroup of [false, true]) test(`步骤产物与来源${inGroup ? "群
     const input = { action: "progress", text: "报告已准备", stepOutput: { step: 1, ref: body.seq, paths: ["report.txt"] } };
     const submit = () => employee.execute(created.value.id, input, undefined, undefined, [{ name: "report.txt", data: Buffer.from("report contents") }]);
     const blobCount = async () => Number((await store.one("SELECT count(*) AS n FROM blobs"))!.n);
-    const before = await blobCount(), notices: boolean[] = [];
+    const deliverableCount = async () => {
+      const dir = join(store.files.task(employee.employeeId, created.value.id), "deliverables");
+      return await readdir(dir).then((entries) => entries.length, () => 0);
+    };
+    const notices: boolean[] = [];
     engine.events.on("event", (event) => {
       if (event.type === "message_end" && event.session === destination) notices.push(store.db.inTransaction);
     });
@@ -222,7 +226,8 @@ for (const inGroup of [false, true]) test(`步骤产物与来源${inGroup ? "群
       await assert.rejects(submit(), failure === "append" ? /step card append failed/ : /step task save failed/);
       assert.equal((await employee.findTask(created.value.id))!.stepOutputs, undefined, "没有已落库但未交付的产物");
       assert.equal((await store.messages(destination)).filter((message) => message.stepOutput).length, 0, "失败事务不留下产物卡片");
-      assert.equal(await blobCount(), before, "文件快照与授权也随事务回滚");
+      assert.equal(await deliverableCount(), 0, "文件快照也随事务回滚清理");
+      assert.equal(await blobCount(), 0, "不再写入 DB blobs 表");
       assert.deepEqual(notices, [], "回滚时不提前通知来源对话");
     }
     const saved = await submit();
@@ -232,8 +237,9 @@ for (const inGroup of [false, true]) test(`步骤产物与来源${inGroup ? "群
     const cards = (await store.messages(destination)).filter((message) => message.stepOutput);
     assert.equal(outputs.length, 1);
     assert.equal(cards.length, 1);
-    assert.equal(await blobCount(), before + 1);
-    assert.equal(typeof cards[0].stepOutput === "object" && cards[0].stepOutput.files?.[0].blobId, outputs[0].files[0].blobId);
+    assert.equal(await deliverableCount(), 1);
+    assert.equal(await blobCount(), 0);
+    assert.equal(typeof cards[0].stepOutput === "object" && cards[0].stepOutput.files?.[0].url, outputs[0].files[0].url);
     if (!inGroup) assert.deepEqual(notices, [false], "仅在提交后通知一次");
   } finally { await engine.close(); await store.close(); }
 });

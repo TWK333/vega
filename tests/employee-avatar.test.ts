@@ -358,11 +358,12 @@ test("custom avatar uploads are normalized, metadata-free and stored separately 
     const input = await sharp({ create: { width: 300, height: 180, channels: 4, background: "#6699dd" } }).withMetadata({ orientation: 6 }).png().toBuffer();
     const result = await updateEmployeeAvatar(employee, { mime: "image/png", data: input.toString("base64") });
     assert.equal(result.employeeId, employee.employeeId);
-    assert.match(result.avatar, /^blob-[a-f\d]{32}$/);
+    assert.match(result.avatar, /^avatar-[a-f\d]{32}$/);
     assert.equal((await employee.state()).avatar, result.avatar);
-    const image = (await store.blobData(result.avatar))!;
-    assert.equal(image.mime, "image/webp");
-    const metadata = await sharp(image.data).metadata();
+    assert.equal(Number((await store.one("SELECT COUNT(*) count FROM blobs") as any).count), 0, "custom avatars do not write to DB blobs table");
+    const image = (await store.files.readAvatar("employees", employee.employeeId, result.avatar))!;
+    const metadata = await sharp(image).metadata();
+    assert.equal(metadata.format, "webp");
     assert.equal(metadata.width, 512); assert.equal(metadata.height, 512);
     assert.equal(metadata.exif, undefined); assert.equal(metadata.orientation, undefined);
     assert(!JSON.stringify(await employee.state()).includes(input.toString("base64")));

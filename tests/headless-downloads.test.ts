@@ -152,8 +152,8 @@ test("read supports image dimensions, crop tiling (with right/bottom clamping), 
   assert.equal(cropped.value.width, 400);
   assert.equal(cropped.value.height, 200);
   assert.deepEqual(cropped.value.crop, { x: 250, y: 120, width: 150, height: 80 });
-  const blob = await store.blobData(cropped.images![0].blobId!);
-  const meta = await sharp(Buffer.from(blob!.data)).metadata();
+  const cropFile = await store.readArchiveFile(cropped.images![0]);
+  const meta = await sharp(cropFile!.data).metadata();
   assert.equal(meta.width, 150);
   assert.equal(meta.height, 80);
 
@@ -387,8 +387,8 @@ test("read gracefully degrades oversized >25MiB or >128M-pixel prototype images 
   assert.equal(cropped.value.width, 16000);
   assert.equal(cropped.value.height, 8500);
   assert.deepEqual(cropped.value.crop, { x: 15000, y: 8000, width: 200, height: 200 });
-  const cropBlob = await store.blobData(cropped.images![0].blobId!);
-  const stats = await sharp(Buffer.from(cropBlob!.data)).stats();
+  const cropFile = await store.readArchiveFile(cropped.images![0]);
+  const stats = await sharp(cropFile!.data).stats();
   assert.ok(stats.channels[0].mean > 200 && stats.channels[1].mean < 40, "cropped region must preserve exact red patch pixels");
 
   // 2. Image file exceeding 25 MiB on disk (>26 MiB uncompressed PNG) also degrades cleanly without failing.

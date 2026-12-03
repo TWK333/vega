@@ -138,13 +138,13 @@ export function isAvatarPreset(value: unknown): value is string {
 export function employeeAvatarURL(employeeId?: string, avatar?: string) {
   if (!avatar) return "";
   if (avatar.startsWith("zodiac:") && isAvatarPreset(avatar)) return "/avatars/zodiac/" + avatar.slice(7) + ".webp";
-  if (employeeId && /^blob-[a-f\d]{32}$/.test(avatar)) return `/api/employees/${encodeURIComponent(employeeId)}/avatar?v=${avatar}`;
+  if (employeeId && /^(?:avatar|blob)-[a-f\d]{32}$/.test(avatar)) return `/api/employees/${encodeURIComponent(employeeId)}/avatar?v=${avatar}`;
   return "";
 }
 
-/** A user's uploaded avatar (blob id from /bootstrap or a group view); "" shows the initial instead. */
+/** A user's uploaded avatar (avatar/blob id from /bootstrap or a group view); "" shows the initial instead. */
 export function userAvatarURL(userId?: string, avatar?: string) {
-  return userId && avatar && /^blob-[a-f\d]{32}$/.test(avatar) ? `/api/avatars/users/${encodeURIComponent(userId)}?v=${avatar}` : "";
+  return userId && avatar && /^(?:avatar|blob)-[a-f\d]{32}$/.test(avatar) ? `/api/avatars/users/${encodeURIComponent(userId)}?v=${avatar}` : "";
 }
 
 /** 白字盖在这个填色上的对比度（WCAG）。用户气泡不用黑字，亮色只能压暗到白字可读。 */

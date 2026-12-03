@@ -2,17 +2,28 @@ import sharp from "sharp";
 import { isAvatarPreset } from "../../shared/employee-avatars";
 import type { Employee } from "./employee";
 import type { Store } from "./store";
-import { assert, type Obj } from "./util";
+import { assert, id, type Obj } from "./util";
 
 export async function updateEmployeeAvatar(employee: Employee, input: Obj) {
   if (input.preset !== undefined) {
     assert(isAvatarPreset(input.preset), "请选择有效的预设头像或默认头像");
+    const previous = (await employee.state()).avatar;
     await employee.control({ action: "settings", avatar: input.preset });
+    if (previous) {
+      await employee.store.files.removeAvatar("employees", employee.employeeId, previous);
+      await employee.store.dropOrphanBlob(previous);
+    }
   } else {
     const data = await avatarImage(input);
     assert(!employee.deleting && !employee.deleted, "这位热心市民已删除或正在删除");
-    const avatar = await employee.store.blob("image/webp", data);
+    const previous = (await employee.state()).avatar;
+    const avatar = id("avatar-");
+    await employee.store.files.writeAvatar("employees", employee.employeeId, avatar, data);
     await employee.update(state => { state.avatar = avatar; });
+    if (previous && previous !== avatar) {
+      await employee.store.files.removeAvatar("employees", employee.employeeId, previous);
+      await employee.store.dropOrphanBlob(previous);
+    }
   }
   return { employeeId: employee.employeeId, avatar: (await employee.state()).avatar || "" };
 }
@@ -31,7 +42,22 @@ export async function avatarImage(input: Obj) {
 
 /** The user's own avatar (shown in their chat bubbles and group avatars); `clear` goes back to the initial. */
 export async function updateUserAvatar(store: Store, userId: string, input: Obj) {
-  if (input.clear === true) await store.remove("user-avatar", userId);
-  else await store.save("user-avatar", userId, { avatar: await store.blob("image/webp", await avatarImage(input)) });
+  const previous = (await store.object<{ avatar: string }>("user-avatar", userId))?.avatar;
+  if (input.clear === true) {
+    await store.remove("user-avatar", userId);
+    if (previous) {
+      await store.files.removeAvatar("users", userId, previous);
+      await store.dropOrphanBlob(previous);
+    }
+  } else {
+    const data = await avatarImage(input);
+    const avatar = id("avatar-");
+    await store.files.writeAvatar("users", userId, avatar, data);
+    await store.save("user-avatar", userId, { avatar });
+    if (previous && previous !== avatar) {
+      await store.files.removeAvatar("users", userId, previous);
+      await store.dropOrphanBlob(previous);
+    }
+  }
   return { avatar: (await store.object<{ avatar: string }>("user-avatar", userId))?.avatar || "" };
 }

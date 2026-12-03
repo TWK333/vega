@@ -271,13 +271,15 @@ export class Engine {
         out.push(im);
         continue;
       }
-      const cacheKey = im.blobId
-        ? `blob:${im.blobId}`
+      const cacheKey = im.url
+        ? `url:${im.url}`
         : im.path
           ? `path:${im.path}`
-          : im.data
-            ? `inline:${createHash("sha256").update(im.data).digest("hex").slice(0, 24)}`
-            : "";
+          : im.blobId
+            ? `blob:${im.blobId}`
+            : im.data
+              ? `inline:${createHash("sha256").update(im.data).digest("hex").slice(0, 24)}`
+              : "";
       if (cacheKey && this.animatedProjections.has(cacheKey)) {
         const cached = this.animatedProjections.get(cacheKey);
         if (cached) {
@@ -302,7 +304,7 @@ export class Engine {
           continue;
         }
         const overview = await buildAnimatedOverview(buf, { info });
-        const ref = im.blobId ? `sqlite:blob/${im.blobId}` : im.path || "该动图";
+        const ref = im.url || im.path || (im.blobId ? `sqlite:blob/${im.blobId}` : "该动图");
         const durSec = Math.round((info.totalDurationMs / 1000) * 100) / 100;
         const sampled = overview.sampledFrames.map((f) => `#${f.frame}(${formatMediaTime(f.timestampMs / 1000)})`).join("、");
         const omittedHint = overview.omittedRanges?.length
@@ -343,17 +345,25 @@ export class Engine {
 
     for (const file of videoFiles) {
       const mime = isVideoMime(file.mime) ? file.mime : videoMimeForPath(file.name);
-      const ref = `sqlite:blob/${file.blobId}`;
+      const cacheKey = file.url || file.path || file.blobId || file.name;
+      const ref = file.url || file.path || (file.blobId ? `sqlite:blob/${file.blobId}` : file.name);
       if (allowNative && file.size > 0 && file.size <= VIDEO_INLINE_MAX_BYTES) {
-        videos.push({ mime, blobId: file.blobId, name: file.name, size: file.size });
+        videos.push({
+          mime,
+          ...(file.url ? { url: file.url } : {}),
+          ...(file.path ? { path: file.path } : {}),
+          ...(file.blobId ? { blobId: file.blobId } : {}),
+          name: file.name,
+          size: file.size,
+        });
         notes.push(
           `[视频附件 ${file.name} 已按原生视频直传给当前模型；如需按精确时间点高清抽帧核查，可调用 read(path="${ref}", timestamps=[秒数])]`,
         );
         continue;
       }
       if (!model.supportsImages) continue;
-      if (this.videoProjections.has(file.blobId)) {
-        const cached = this.videoProjections.get(file.blobId);
+      if (this.videoProjections.has(cacheKey)) {
+        const cached = this.videoProjections.get(cacheKey);
         if (cached) {
           images.push({ mime: cached.mime, data: cached.data });
           notes.push(cached.note);
@@ -361,9 +371,9 @@ export class Engine {
         continue;
       }
       try {
-        const blob = await this.store.blobData(file.blobId);
-        if (!blob) continue;
-        const overview = await withTempVideoFile(blob.data, extname(file.name) || ".mp4", (filePath) =>
+        const resolved = await this.store.readArchiveFile(file);
+        if (!resolved) continue;
+        const overview = await withTempVideoFile(resolved.data, extname(file.name) || ".mp4", (filePath) =>
           buildVideoOverview(filePath, { signal }),
         );
         const sampled = overview.sampledTimestamps.map((t) => formatMediaTime(t)).join("、");
@@ -373,19 +383,20 @@ export class Engine {
           data: overview.contactSheet.data.toString("base64"),
           note,
         };
-        this.cacheMediaProjection(this.videoProjections, file.blobId, entry);
+        this.cacheMediaProjection(this.videoProjections, cacheKey, entry);
         images.push({ mime: entry.mime, data: entry.data });
         notes.push(entry.note);
       } catch {
         // ffmpeg unavailable or video unreadable: leave [附件文件] path note intact without failing the turn.
-        if (!signal?.aborted) this.cacheMediaProjection(this.videoProjections, file.blobId, null);
+        if (!signal?.aborted) this.cacheMediaProjection(this.videoProjections, cacheKey, null);
       }
     }
     return { images, videos, notes };
   }
-  private imageOverrideKey(sessionId: string, im: { blobId?: string; path?: string; data?: string }) {
-    if (im.blobId) return `${sessionId}:blob:${im.blobId}`;
+  private imageOverrideKey(sessionId: string, im: { blobId?: string; path?: string; url?: string; data?: string }) {
+    if (im.url) return `${sessionId}:url:${im.url}`;
     if (im.path) return `${sessionId}:path:${im.path}`;
+    if (im.blobId) return `${sessionId}:blob:${im.blobId}`;
     if (typeof im.data === "string" && im.data.length)
       return `${sessionId}:inline:${createHash("sha256").update(im.data).digest("hex").slice(0, 24)}`;
     return undefined;
@@ -3206,19 +3217,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     if (Buffer.byteLength(raw) > maxBytes) {
       // Provider IDs can embed long signatures; hash the filename, keeping the original ID in history.
       const ext = isPlainText ? ".txt" : ".json";
-      const mime = isPlainText ? "text/plain" : "application/json";
       const name = "output-" + createHash("sha256").update(call.id).digest("hex") + ext;
       let path: string, warning: string | undefined;
+      const sessionObj = await this.store.session(key);
       try {
-        path = await this.store.files.write(await this.store.session(key), name, raw);
+        path = await this.store.files.write(sessionObj, name, raw);
       } catch (error: any) {
-        // Saving a receipt must not replay an operation that already finished.
-        path = await this.store.transaction(async () => {
-          const blob = await this.store.blob(mime, Buffer.from(raw));
-          await this.store.grantBlob(blob, key);
-          return "/api/blobs/" + blob;
-        });
-        warning = "文件归档失败：" + clip(String(redact.value(error?.message || error)), 1000) + "；完整结果已保存到数据库，使用 read 读取 archivePath，不要重放工具操作。";
+        // Saving a receipt must not replay an operation that already finished: fall back to server files.root (never DB blobs).
+        const fallbackPath = await this.store.files.writeFallback(sessionObj, name, raw);
+        path = this.store.files.url(fallbackPath);
+        warning = "文件归档失败：" + clip(String(redact.value(error?.message || error)), 1000) + "；完整结果已降级保存到服务端归档文件，使用 read 读取 archivePath，不要重放工具操作。";
       }
       text = isPlainText ? governToolText(raw, maxBytes, path, warning) : archivedResult(call.name, value, raw, path, warning);
     }

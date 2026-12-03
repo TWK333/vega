@@ -400,7 +400,7 @@ export class Auth {
       );
     return session;
   }
-  /** A file under Files.root by its path segments (employees/<id>/…, users/<id>/<session>/…, views/<user>/…). */
+  /** A file under Files.root by its path segments (employees/<id>/…, groups/<id>/…, users/<id>/<session|uploads>/…, views/<user>/…). */
   async canFile(user: User, parts: string[]) {
     const [kind, owner, bucket] = parts;
     if (kind === "employees") {
@@ -410,8 +410,14 @@ export class Auth {
       const group = await this.store.object<{ users: string[]; employees: { id: string }[] }>("group", linked.task.group.groupId);
       return !!group?.users.includes(user.id) && group.employees.some((employee) => employee.id === owner);
     }
+    if (kind === "groups") {
+      if (!owner) return false;
+      const group = await this.store.object<{ users: string[] }>("group", owner);
+      return !!group?.users.includes(user.id);
+    }
     if (kind === "views") return owner === user.id;
     if (kind !== "users") return false;
+    if (bucket === "uploads") return owner === user.id;
     try { return await this.canRead(user, await this.store.session(bucket)); } catch { return false; }
   }
   async canBlob(user: User, id: string) {

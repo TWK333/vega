@@ -1,7 +1,7 @@
 import * as localFs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { Db, Sqlite, type Dialect } from "./db";
 import { cloudEnabled, cloudFor, within } from "./cloud";
 import { Files } from "./files";
@@ -87,7 +87,7 @@ export type Message = {
   /** blobId: attachments and normal tool images in SQLite; path/url: a Chrome screenshot file (see Files). */
   images?: { mime: string; data?: string; blobId?: string; path?: string; url?: string }[];
   /** Native video references injected transiently into model request views when the target model supports video. */
-  videos?: { mime: string; data?: string; blobId?: string; path?: string; name?: string; size?: number }[];
+  videos?: { mime: string; data?: string; blobId?: string; path?: string; url?: string; name?: string; size?: number }[];
   /** Attached non-image files (stored as blobs; see attachments.ts for how a run gets them on disk). */
   files?: FileRef[];
   error?: boolean;
@@ -243,10 +243,10 @@ export function legacyFilesRoots(primaryRoot: string, env: NodeJS.ProcessEnv = p
 export type BlobStoreScope = Pick<Session, "id" | "cwd" | "ownerId" | "employeeId" | "taskId" | "localAgent">;
 const BLOB_REF_PREFIX = "vega-blob-ref:v1:";
 const BLOB_WORKSPACE_MAX_BYTES = 60 * 1024 * 1024;
-type BlobDiskRef =
+export type BlobDiskRef =
   | { store: "files"; size: number }
   | { store: "workspace"; path: string; root: string; size: number; owner?: string };
-function parseBlobRef(data: Uint8Array | Buffer | undefined): BlobDiskRef | undefined {
+export function parseBlobRef(data: Uint8Array | Buffer | undefined): BlobDiskRef | undefined {
   if (!data || data.length <= BLOB_REF_PREFIX.length || data.length > 4096) return undefined;
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
   if (!buf.subarray(0, BLOB_REF_PREFIX.length).equals(Buffer.from(BLOB_REF_PREFIX, "utf8"))) return undefined;
@@ -462,20 +462,66 @@ export class Store {
       }
     }
   }
+  /** Remove a blob row and its backing disk file (if any) without checking access tables (used by one-time migration). */
+  async removeBlobRecord(key: string, ref?: BlobDiskRef) {
+    await this.run("DELETE FROM blobs WHERE id=?", key);
+    if (ref?.store === "files") {
+      await rm(this.blobDiskPath(key), { force: true }).catch(() => {});
+    } else if (ref?.store === "workspace") {
+      const fsApi = cloudEnabled() && ref.owner ? cloudFor({ ownerId: ref.owner })?.fs : localFs;
+      if (fsApi && within(resolve(ref.root), resolve(ref.path))) {
+        await fsApi.rm(ref.path, { force: true }).catch(() => {});
+      }
+    }
+  }
+  /** Resolve the cloud workspace ownerId for a path/segments under files.root (employees/<eid>/..., users/<uid>/<sid>/...). */
+  async archiveOwnerId(parts: string[]): Promise<string | undefined> {
+    if (parts[0] === "users" && parts[2] !== "uploads") return parts[1];
+    if (parts[0] === "employees" && parts[1]) {
+      const employee = parts[1] === "default" ? await this.get<any>("employee", {}) : await this.object<any>("employee", parts[1]);
+      return employee?.ownerId;
+    }
+    return undefined;
+  }
+  /** Read bytes of a pure-file archive reference (`url` / `path`) or legacy `blobId`. */
+  async readArchiveFile(ref: { path?: string; url?: string; blobId?: string; mime?: string }, hintOwnerId?: string): Promise<{ data: Buffer; mime: string } | undefined> {
+    if (ref.url && ref.url.startsWith("/api/files/")) {
+      try {
+        const parsed = this.files.parseUrl(ref.url);
+        if (parsed) {
+          const ownerId = (await this.archiveOwnerId(parsed.parts)) ?? hintOwnerId;
+          const data = await this.files.read(parsed.path, ownerId);
+          return { data: Buffer.from(data), mime: ref.mime || this.files.mime(parsed.path) || "application/octet-stream" };
+        }
+      } catch {}
+    }
+    if (ref.path) {
+      try {
+        let ownerId = hintOwnerId;
+        if (!ownerId && ref.path.includes(sep + "employees" + sep)) {
+          const parsed = this.files.parseUrl(this.files.url(ref.path));
+          if (parsed) ownerId = await this.archiveOwnerId(parsed.parts);
+        }
+        const data = await this.files.read(ref.path, ownerId);
+        return { data: Buffer.from(data), mime: ref.mime || this.files.mime(ref.path) || "application/octet-stream" };
+      } catch {}
+    }
+    if (ref.blobId) {
+      const blob = await this.blobData(ref.blobId);
+      if (blob) return { data: Buffer.from(blob.data), mime: blob.mime };
+    }
+    return undefined;
+  }
   clearRowCache(key: string) {
     this.rowCache.delete(key);
   }
-  // Resolve an image reference ({mime,blobId}, {mime,path} or inline {mime,data}) to the {mime,data:base64} the model
+  // Resolve an image/video reference ({mime,url,path}, {mime,blobId}, or inline {mime,data}) to the {mime,data:base64} the model
   // providers expect. Central lazy materialization point: only images that survive history trimming reach here.
-  async imageData(image: { mime: string; data?: string; blobId?: string; path?: string }): Promise<{ mime: string; data: string }> {
+  async imageData(image: { mime: string; data?: string; blobId?: string; path?: string; url?: string }): Promise<{ mime: string; data: string }> {
     if (typeof image.data === "string") return { mime: image.mime, data: image.data };
-    if (image.path) {
-      try { return { mime: image.mime, data: (await this.files.read(image.path)).toString("base64") }; }
-      catch { return { mime: image.mime, data: "" }; }
-    }
-    const blob = image.blobId ? await this.blobData(image.blobId) : undefined;
-    if (!blob) return { mime: image.mime, data: "" };
-    return { mime: blob.mime, data: Buffer.from(blob.data).toString("base64") };
+    const resolved = await this.readArchiveFile(image);
+    if (!resolved) return { mime: image.mime, data: "" };
+    return { mime: image.mime || resolved.mime, data: resolved.data.toString("base64") };
   }
   async newSession(input: Partial<Session> = {}) {
     const cloud = cloudFor(input);
@@ -759,7 +805,7 @@ export class Store {
       const copy = await this.newSession({ ...source, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, fireRoot: undefined, fireRole: undefined });
       // The copy owns its files: the copied history points at its own directory (copied below).
       const from = this.files.dir(source), to = this.files.dir(copy);
-      const pairs: Array<[string, string]> = [[from, to]];
+      const pairs: Array<[string, string]> = [[from, to], [this.files.url(from), this.files.url(to)]];
       if (wsRoot) {
         const wsFrom = join(wsRoot, relative(resolve(this.files.root), resolve(from)));
         const wsTo = join(wsRoot, relative(resolve(this.files.root), resolve(to)));
