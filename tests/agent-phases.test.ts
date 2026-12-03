@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { agentPhases, phaseIndex } from '../web/src/agent-phases.js';
 import { codexActivity } from '../server/core/coding-cli';
-import { buildCodeCheckpointLedger, classifyPhaseStatus, cliEvidence, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, normalizeErrorText, specialistSystemPrompt, summarizeShellCommand } from '../server/core/agent-phase';
+import { buildCodeCheckpointLedger, classifyPhaseStatus, cliEvidence, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isLoginBlockedPhase, normalizeErrorText, phaseReceiptNext, specialistSystemPrompt, summarizeShellCommand } from '../server/core/agent-phase';
 import { CHROME_GATE_RULE, CHROME_RULES, CODING_RULES, EMPLOYEE_SCENE_RULES, IMAGE_MARKDOWN_RULES } from '../server/core/prompt';
 import { Redactor } from '../server/core/util';
 
@@ -490,4 +490,41 @@ test('browser_agent and coordinator prompts prevent premature partial handoffs a
   assert(EMPLOYEE_SCENE_RULES.includes('拆成 2–3 个可并发的 browser_agent 同批发出'));
   assert(!EMPLOYEE_SCENE_RULES.includes('同网站相关页面尽量合并在一次调用中连贯完成'));
   assert(CHROME_GATE_RULE.includes('可多个 browser_agent 围绕不同独立页面/站点或与 code_agent 同批并发'));
+});
+
+test('login-blocked browser_agent phase detects auth pages, formats non-secret vault hints, and balances help vs self-propulsion', () => {
+  const browserPrompt = specialistSystemPrompt('browser_agent');
+  assert(browserPrompt.includes('vault_list'));
+  assert(browserPrompt.includes('账号密码（Password）'));
+
+  const taiEvidence = {
+    visitedUrls: [{ url: 'https://tai.it.tencent.com/odc-login/login?from=databrain', title: 'TAI·太湖' }],
+    tabs: [{ tabTag: 'C2', url: 'https://tai.it.tencent.com/odc-login/login?from=databrain', title: 'TAI·太湖' }],
+    screenshots: [],
+    documentPaths: [],
+    errors: [],
+  };
+  assert.equal(isLoginBlockedPhase('[BLOCKED] 页面停留在二维码', taiEvidence), true);
+  assert.equal(isLoginBlockedPhase('[BLOCKED] ERR_SOCKS_CONNECTION_FAILED', {
+    visitedUrls: [{ url: 'https://example.com/report', title: 'Report' }],
+    tabs: [],
+    screenshots: [],
+    documentPaths: [],
+    errors: ['ERR_SOCKS_CONNECTION_FAILED'],
+  }), false);
+
+  const hint = formatLoginVaultHint([
+    { id: 'v1', type: 'login', name: 'tapd', condition: '用于登录tapd或者太湖或者蓝盾，或者腾讯合作伙伴账号与身份认证中心' },
+    { id: 'v2', type: 'ssh_key', name: 'ssh令牌', condition: '用于git.tencent.com' },
+  ]);
+  assert.ok(hint);
+  assert(hint.includes('「tapd」'));
+  assert(hint.includes('太湖'));
+  assert(!hint.includes('ssh令牌'), 'ssh_key entries should not clutter web login hints');
+  assert.equal(formatLoginVaultHint([{ id: 'v2', type: 'ssh_key', name: 'ssh令牌', condition: '用于git.tencent.com' }]), undefined);
+
+  const next = phaseReceiptNext('browser_agent', 'blocked', { loginVaultHint: hint });
+  assert(next.includes('「tapd」'));
+  assert(next.includes('硬性中断'));
+  assert(next.includes('并不影响主流程'));
 });

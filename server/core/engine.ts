@@ -20,7 +20,7 @@ import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews } from "./previews";
 import { EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, dynamicAnchor, BOOST } from "./prompt";
-import { buildCodeCheckpointLedger, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, isChromeNetworkErrorOutcome, phaseReceiptNext, specialistSystemPrompt, UI_POLISH_TOOLS, type PhaseRole } from "./agent-phase";
+import { buildCodeCheckpointLedger, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isChromeNetworkErrorOutcome, isLoginBlockedPhase, phaseReceiptNext, specialistSystemPrompt, UI_POLISH_TOOLS, type PhaseRole } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
 import { buildPhaseContextBrief, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND } from "./phase-context";
@@ -3166,6 +3166,17 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               : "[BLOCKED] 目标站点或代理连续 2 次网络/页面加载失败，宿主已熔断后续重试。")
           : "（阶段已结束，见 evidence）"
         );
+        let loginVaultHint: string | undefined;
+        if (
+          (specialist === "browser_agent" || specialist === "ui_polish_agent")
+          && status === "blocked"
+          && !circuitBroken
+          && session.employeeId
+          && isLoginBlockedPhase(resultText, evidence)
+        ) {
+          const entries = await (await this.employee.for(session.employeeId)).vault.list().catch(() => []);
+          loginVaultHint = formatLoginVaultHint(entries);
+        }
         briefStatus = status;
         briefResult = resultText;
         outcome = {
@@ -3179,7 +3190,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             result: resultText,
             ...codeRestoreMeta,
             evidence,
-            next: phaseReceiptNext(specialist, status),
+            next: phaseReceiptNext(specialist, status, loginVaultHint ? { loginVaultHint } : undefined),
           },
         };
       }

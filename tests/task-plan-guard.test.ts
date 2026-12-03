@@ -639,3 +639,63 @@ test("task_ask_user 部分交付安全边界：选其他项/附加自定义说�
     assert.equal((await employee.state()).tasks[0].waitingAssist?.options?.[0]?.partialDelivery, undefined);
   } finally { employee.close(); await store.close(); }
 });
+
+test("outline_unmet 后无新实质执行时，标 cancelled 并把原 unmet 改口为 not_applicable 不能绕过部分交付确认", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    const work = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: id });
+    await employee.update((state) => Object.assign(employee.task(state, id), { status: "running", workSession: work.id }));
+    employee.busy.set(id, { computer: false, session: work.id });
+
+    // Record an initial substantive tool call before first task_complete attempt
+    await store.append(work.id, { role: "tool", name: "browser_agent", callId: "c1", text: "[BLOCKED] 登录墙" });
+
+    await employee.execute(id, { action: "progress", text: "开始", plan });
+    await employee.execute(id, { action: "progress", text: "将未完成项标完成尝试交卷", plan: plan.map((s) => ({ ...s, status: "completed" })) });
+    const first = await employee.execute(id, { ...delivery, outlineReview: unmet(plan[3]) });
+    assert.equal(first.value.code, "outline_unmet");
+
+    // Without running any new substantive tool, mark step 4 cancelled and try to relabel the same step as not_applicable
+    await employee.execute(id, {
+      action: "progress",
+      text: "取消第4步",
+      plan: [...plan.slice(0, 3).map((s) => ({ ...s, status: "completed" })), { ...plan[3], status: "cancelled" }],
+    });
+    const bypass = await employee.execute(id, {
+      ...delivery,
+      outlineReview: [{ requirement: plan[3].content, status: "not_applicable", evidence: "改用替代证据，标注未确认" }],
+    });
+    assert.equal(bypass.value.status, "approval", "relabeling a prior unmet step to not_applicable without new substantive work must still require approval");
+    assert.match((await employee.state()).tasks[0].approval, /构建并测试/);
+    assert(!(await employee.state()).tasks[0].completion);
+  } finally { employee.close(); await store.close(); }
+});
+
+test("outline_unmet 后执行了新实质工具获得新证据时，允许重新评估为 not_applicable 自我推进", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    const work = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: id });
+    await employee.update((state) => Object.assign(employee.task(state, id), { status: "running", workSession: work.id }));
+    employee.busy.set(id, { computer: false, session: work.id });
+
+    await store.append(work.id, { role: "tool", name: "browser_agent", callId: "c1", text: "[BLOCKED] 登录页" });
+    await employee.execute(id, { action: "progress", text: "开始", plan });
+    await employee.execute(id, { action: "progress", text: "尝试交卷", plan: plan.map((s) => ({ ...s, status: "completed" })) });
+    const first = await employee.execute(id, { ...delivery, outlineReview: unmet(plan[3]) });
+    assert.equal(first.value.code, "outline_unmet");
+
+    // Substantive follow-up work runs and yields new evidence
+    await store.append(work.id, { role: "tool", name: "bash", callId: "c2", text: "verified via alternative check" });
+    await employee.execute(id, {
+      action: "progress",
+      text: "取消多余步骤",
+      plan: [...plan.slice(0, 3).map((s) => ({ ...s, status: "completed" })), { ...plan[3], status: "cancelled" }],
+    });
+    const res = await employee.execute(id, {
+      ...delivery,
+      outlineReview: [{ requirement: plan[3].content, status: "not_applicable", evidence: "新工具实测确认该步不适用" }],
+    });
+    assert.equal(res.value.status, undefined, "new substantive tool result clears no-progress lock and allows self-propulsion");
+    assert.equal((await employee.state()).tasks[0].completion, delivery.text);
+  } finally { employee.close(); await store.close(); }
+});

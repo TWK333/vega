@@ -334,6 +334,17 @@ const matchPartialDeliveryOption = (assist: TaskAssist | undefined, answerText: 
 };
 const outlineSteps = (t: Task, unfinished = unfinishedSteps(t.plan)) =>
   [...new Set<string>([...(t.outlineReferences || []), ...unfinished.map((step) => step.content.trim())])];
+/** Tools that only manage plan/memory/completion rather than producing new execution evidence. */
+const PLAN_META_TOOLS = new Set(["task_progress", "task_complete", "memory_propose", "memory_search", "memory_manage"]);
+const latestSubstantiveToolSeq = (rows: readonly Readonly<Message>[]) => {
+  let max = 0;
+  for (const row of rows) {
+    if (row.role === "tool" && row.name && !PLAN_META_TOOLS.has(row.name) && (row.seq || 0) > max) {
+      max = row.seq || 0;
+    }
+  }
+  return max;
+};
 /** Strip trailing task_complete action wording so removing the forbidden tool name from a step never triggers a false outlineReview. */
 const stripCompleteActionSuffix = (step: string) =>
   step.trim().replace(/[，,、；;\s]*(?:并|然后|最后)?(?:单独)?(?:调用|使用)?\s*task_complete(?:\s*交付)?\s*$/i, "").trim();
@@ -1892,10 +1903,25 @@ export class Employee {
                 };
               }
               if (run) delete run.outlineDraft;
-              const unmet = (review || []).flatMap((item: Obj, index: number) => item.status === "unmet" ? [{ index: index + 1, content: item.requirement }] : []);
+              const currentToolSeq = latestSubstantiveToolSeq(sessionRows);
+              const priorUnmetSet =
+                Array.isArray(t.lastUnmet) && t.lastUnmet.length > 0 &&
+                t.lastUnmetGuard &&
+                t.lastUnmetGuard.revision === (t.revision || 0) &&
+                currentToolSeq <= (t.lastUnmetGuard.toolSeq || 0)
+                  ? new Set(t.lastUnmet.map((step: Obj) => (typeof step?.content === "string" ? step.content.trim() : "")).filter(Boolean))
+                  : undefined;
+              const unmet = (review || []).flatMap((item: Obj, index: number) => {
+                const req = typeof item.requirement === "string" ? item.requirement.trim() : "";
+                if (item.status === "unmet" || (item.status === "not_applicable" && priorUnmetSet?.has(req))) {
+                  return [{ index: index + 1, content: item.requirement }];
+                }
+                return [];
+              });
               const accepted = unmet.length > 0 && matchesApprovedPartial(t, unmet);
               if (unmet.length && !unfinished.length && !accepted) {
                 t.lastUnmet = unmet;
+                t.lastUnmetGuard = { revision: t.revision || 0, toolSeq: currentToolSeq };
                 return { ok: false, code: "outline_unmet", unmet, next: "大纲要求尚未完成；先按授权继续、澄清或等待。确需请求部分交付时将对应步骤标为 cancelled。" };
               }
               if (unmet.length && !accepted) {
@@ -1904,6 +1930,7 @@ export class Employee {
                 t.partialDelivery = partialKey(t, unmet);
                 delete t.approvedPartial;
                 delete t.lastUnmet;
+                delete t.lastUnmetGuard;
                 this.note(s, t, "confirm", "系统", t.approval);
                 stop = true;
                 return { ok: true, status: "approval", next: "未完成的用户要求须经交代人确认，任务尚未交付；结束本轮等待批准。" };
@@ -1911,6 +1938,7 @@ export class Employee {
               delete t.partialDelivery;
               delete t.approvedPartial;
               delete t.lastUnmet;
+              delete t.lastUnmetGuard;
               if (review) t.outlineReview = review;
               delete t.outlineReviewRequired;
               delete t.outlineReferences;
@@ -2060,7 +2088,6 @@ export class Employee {
                   if (run?.outlineDraft && JSON.stringify(t.plan) !== JSON.stringify(a.plan)) delete run.outlineDraft;
                   t.plan = a.plan;
                   t.planRevision = t.revision || 0;
-                  if (unfinishedSteps(t.plan).length) delete t.lastUnmet;
                   for (const step of a.plan) {
                     if (
                       step.status === "completed" &&
@@ -2782,6 +2809,7 @@ export class Employee {
               delete t.waitStreak;
               delete t.deliverableNeeded;
               delete t.lastUnmet;
+              delete t.lastUnmetGuard;
             }
             t.lastSupplement = text;
             if (t.backgroundWait && !t.backgroundWait.ready)
@@ -2837,6 +2865,7 @@ export class Employee {
               delete t.partialDelivery;
               delete t.approvedPartial;
               delete t.lastUnmet;
+              delete t.lastUnmetGuard;
               t.result = "用户停止：续做前核对外部操作，不要重放。";
               for (const session of new Set([this.busy.get(t.id)?.session, t.workSession, t.computerSession].filter(Boolean)))
                 this.runtime.cancel(session);
@@ -2875,6 +2904,7 @@ export class Employee {
               delete t.approvedPartial;
               delete t.deliverableNeeded;
               delete t.lastUnmet;
+              delete t.lastUnmetGuard;
               if (chosePartial) {
                 if (approvedSteps.length) t.approvedPartial = partialKey(t, approvedSteps);
                 t.settlePreferred = true;
@@ -2895,6 +2925,7 @@ export class Employee {
             case "approve":
               assert(t.status === "approval", "Task not awaiting approval");
               delete t.lastUnmet;
+              delete t.lastUnmetGuard;
               if (a.approved === true) {
                 if (t.partialDelivery) t.approvedPartial = t.partialDelivery;
                 delete t.partialDelivery;
