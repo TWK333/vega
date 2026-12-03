@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import sharp from "sharp";
-import { archiveFilesRoot, defaultDbPath, legacyFilesRoots, Store } from "../server/core/store";
+import { defaultDbPath, legacyFilesRoots, Store } from "../server/core/store";
 import { Files } from "../server/core/files";
 import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
@@ -231,16 +231,6 @@ test("delivery Markdown shows archived screenshots by their url and never a path
   assert.match(renderMarkdown(`留底（${shot}）`, { archiveBase: filesArchiveBase("e1", "t1") }).html, new RegExp(`src="/api/files/employees/e1/t1/${shot}"`));
   for (const bad of ["/api/files/../vega.db.webp", "/api/files/employees/./x.webp", "/api/files/a/b.json"])
     assert.doesNotMatch(renderInline(`![x](${bad})`), /<img/);
-});
-
-test("MySQL archives use the workspace regardless of database path; SQLite archives follow the database", () => {
-  const workspace = resolve("workspace"), db = resolve("data", "custom.db");
-  for (const VEGA_DB of [undefined, db]) {
-    const env = { DB_TYPE: "mysql", VEGA_WORKSPACE_DIR: workspace, VEGA_DATA_DIR: resolve("data"), VEGA_DB };
-    assert.equal(archiveFilesRoot(defaultDbPath(env), env), join(workspace, "files"));
-  }
-  assert.equal(archiveFilesRoot(db, { DB_TYPE: "mysql" }), resolve("files"));
-  assert.equal(archiveFilesRoot(db, { DB_TYPE: "sqlite", VEGA_WORKSPACE_DIR: workspace }), join(dirname(db), "files"));
 });
 
 test("defaultDbPath and Files fallbackRoots keep archived screenshots readable across VEGA_DATA_DIR / VEGA_DB shifts", async () => {

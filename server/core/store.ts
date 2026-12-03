@@ -4,7 +4,6 @@ import { dirname, join, resolve } from "node:path";
 import { Db, Sqlite, type Dialect } from "./db";
 import { cloudFor } from "./cloud";
 import { Files } from "./files";
-import { migrateDataArchives } from "./archive-migration";
 import type { FileRef } from "./attachments";
 import type { PreviewRef } from "./previews";
 import { assert, id, type Obj } from "./util";
@@ -211,12 +210,6 @@ export function defaultDbPath(env: NodeJS.ProcessEnv = process.env) {
   return dataDir ? join(dataDir, "vega.db") : "vega.db";
 }
 
-/** MySQL has no local database file. Keep archives in the service workspace instead. */
-export function archiveFilesRoot(target: string, env: NodeJS.ProcessEnv = process.env) {
-  const dir = env.DB_TYPE === "mysql" ? resolve(env.VEGA_WORKSPACE_DIR?.trim() || ".") : dirname(resolve(target));
-  return join(dir, "files");
-}
-
 /**
  * Read-only fallback `files/` roots for deployments whose VEGA_DB / VEGA_DATA_DIR / VEGA_WORKSPACE_DIR
  * changed across upgrades (so older archived screenshots still resolve without 404).
@@ -259,7 +252,7 @@ export class Store {
    */
   static async open(target = defaultDbPath()) {
     const temporary = target === ":memory:";
-    const files = temporary ? await mkdtemp(join(tmpdir(), "vega-files-")) : archiveFilesRoot(target);
+    const files = temporary ? await mkdtemp(join(tmpdir(), "vega-files-")) : join(dirname(resolve(target)), "files");
     const fallbackFiles = temporary ? [] : legacyFilesRoots(files);
     let db: Db;
     if ((process.env.DB_TYPE || "sqlite") === "mysql") {
@@ -272,9 +265,6 @@ export class Store {
     const store = new Store(db, files, temporary, fallbackFiles);
     try {
       await store.prepareSchema();
-      if (!temporary && db.dialect === "mysql" && process.platform === "linux") {
-        await migrateDataArchives(files).catch((e: NodeJS.ErrnoException) => console.warn("[Vega] Archive migration incomplete; will retry at next startup:", e.code || e.message));
-      }
       if (db.dialect === "sqlite" && !temporary) await chmod(target, 0o600);
     } catch (e) {
       await store.close();
