@@ -1,6 +1,7 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import PageHeader from "./PageHeader.vue";
+import ContainerDirectory from "./ContainerDirectory.vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
 import {
@@ -23,6 +24,7 @@ const props = defineProps({
   api: Function,
   csrf: String,
   canExecute: Boolean,
+  containerAdmin: Boolean,
   userId: String,
 });
 const emit = defineEmits(["error", "notice"]);
@@ -45,6 +47,7 @@ function savedViewMode() {
   }
 }
 
+const containerOpen = ref(false);
 const activeSection = ref("files"); // "files" | "previews"
 const previews = ref([]);
 const previewGroups = ref([]);
@@ -835,10 +838,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <PageHeader title="文件管理" :subtitle="headerSubtitle">
+  <PageHeader title="文件管理" :subtitle="containerAdmin && containerOpen ? '运行中容器 · 目录检查' : headerSubtitle">
+    <button v-if="containerAdmin" type="button" class="sm" @click="containerOpen = !containerOpen">{{ containerOpen ? '返回我的工作区' : '容器目录' }}</button>
     <input ref="fileInput" type="file" multiple hidden @change="onFilePicked" />
     <input ref="folderInput" type="file" multiple webkitdirectory directory hidden @change="onFolderPicked" />
-    <template v-if="activeSection === 'files'">
+    <template v-if="!(containerAdmin && containerOpen) && activeSection === 'files'">
       <button v-if="canWrite" type="button" class="primary sm" :disabled="uploading" @click="fileInput?.click()">
         <Icon name="upload" :size="15" /><span>上传文件</span>
       </button>
@@ -852,12 +856,13 @@ onBeforeUnmount(() => {
         <Icon name="plus" :size="15" /><span>新建文件</span>
       </button>
     </template>
-    <button type="button" class="icon sm" :title="activeSection === 'previews' ? '刷新预览列表' : '刷新目录'" aria-label="刷新" :disabled="loading || previewsLoading" @click="refreshCurrent">
+    <button v-if="!(containerAdmin && containerOpen)" type="button" class="icon sm" :title="activeSection === 'previews' ? '刷新预览列表' : '刷新目录'" aria-label="刷新" :disabled="loading || previewsLoading" @click="refreshCurrent">
       <Icon name="refresh" :size="15" />
     </button>
   </PageHeader>
 
-  <div class="drive-layout">
+  <ContainerDirectory v-if="containerAdmin && containerOpen" :api="api" />
+  <div v-else class="drive-layout">
     <!-- 左侧网盘导航栏 -->
     <aside class="drive-rail" aria-label="工作区快捷导航">
       <div class="rail-group">

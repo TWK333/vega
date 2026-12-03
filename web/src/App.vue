@@ -620,7 +620,7 @@ async function bootstrap() {
   onlineClients.value = b.clients || [];
   clientListReady.value = true;
   config.value = b.config || {};
-  user.value = { ...b.user, avatar: b.avatar || "" };
+  user.value = { ...b.user, avatar: b.avatar || "", cloudIsolated: b.cloudIsolated };
   if (b.cloudError) error.value = b.cloudError;
   if (!project.value || (b.cloudIsolated && project.value !== b.cwd && !project.value.startsWith(b.cwd + "/"))) project.value = b.cwd;
   await loadGroups();
@@ -1912,7 +1912,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
           />
         </template>
       </section>
-      <WorkspaceFilesView v-else-if="view === 'workspace'" :api="api" :csrf="csrfToken" :can-execute="canExecute" :user-id="user.id" @error="error = $event" @notice="notice = $event" />
+      <WorkspaceFilesView v-else-if="view === 'workspace'" :api="api" :csrf="csrfToken" :can-execute="canExecute" :container-admin="isAdmin && user.cloudIsolated" :user-id="user.id" @error="error = $event" @notice="notice = $event" />
       <ResourcesView v-else-if="view === 'resources'" />
       <TokenStatsView v-else-if="view === 'usage'" :api="api" :admin="isAdmin" :self-id="user.id" />
       <BrowserView v-else-if="view === 'browser' && isAdmin" :api="api" :csrf="csrfToken" />

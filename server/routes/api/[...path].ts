@@ -50,6 +50,7 @@ import { app, employeeLive } from "../../core/application";
 import { ended } from "../../core/employee";
 import { ATTACHMENT_BYTES, safeFileName, storeAttachments, VIDEO_UPLOAD_MAX_BYTES } from "../../core/attachments";
 import { isVideoExtension, isVideoMime, sniffVideoBytes, videoMimeForPath } from "../../core/media";
+import { inspectContainer } from "../../core/container-directory";
 import { cloudFor, cloudEnabled, cloudHealthy } from "../../core/cloud";
 import { newCommand } from "../../core/new-session";
 import { clientBaseName, clientPackage } from "../../core/client-package";
@@ -272,6 +273,11 @@ export default defineEventHandler(async (event) => {
   try {
     if (["config", "providers", "skills", "employee"].includes(path[0]))
       check(user.role === "admin", 403, "Administrator permission required");
+    if (path[0] === "container-directory" && path.length === 1) {
+      check(method === "GET", 405, "GET required");
+      setHeader(event, "Cache-Control", "no-store");
+      return await inspectContainer(user, getRequestURL(event).searchParams.get("path") ?? "/", store.files.root);
+    }
     if (path[0] === "debug") {
       check(user.role === "admin", 403, "Administrator permission required");
       const isExport = path[1] === "sessions" && path.length === 4 && path[3] === "export";
