@@ -379,6 +379,8 @@ onBeforeUnmount(() => { version++; });
               : 'data:' + image.mime + ';base64,' + image.data)
           "
           alt="工具返回的图片"
+          loading="lazy"
+          decoding="async"
         />
       </details>
       <template v-else
@@ -409,6 +411,8 @@ onBeforeUnmount(() => { version++; });
               : 'data:' + image.mime + ';base64,' + image.data)
           "
           alt="任务附图"
+          loading="lazy"
+          decoding="async"
       /></template>
     </article></template>
     <p v-if="!busy && !messages.length && !error" class="empty-card">

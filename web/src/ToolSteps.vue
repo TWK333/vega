@@ -87,6 +87,8 @@ const caption = (item) => toolCaption(item);
               :key="n"
               :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)"
               alt="工具返回的图片"
+              loading="lazy"
+              decoding="async"
             />
           </details>
         </template>

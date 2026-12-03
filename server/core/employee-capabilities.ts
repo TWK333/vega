@@ -23,8 +23,14 @@ export type EmployeeCapabilitiesOptions = {
   onMcpChanged?: (employeeId: string) => void;
 };
 
+const migratedStores = new WeakSet<Store>();
+
 export async function migrateEmployeeCapabilities(store: Store) {
-  if (await store.get("employee-capabilities:migrated", false) || await store.get("employee:default-deleted", false)) return;
+  if (migratedStores.has(store)) return;
+  if (await store.get("employee-capabilities:migrated", false) || await store.get("employee:default-deleted", false)) {
+    migratedStores.add(store);
+    return;
+  }
   await store.transaction(async () => {
         // Another request may have migrated while this one was waiting for the DB writer.
         if (await store.get("employee-capabilities:migrated", false) || await store.get("employee:default-deleted", false)) return;
@@ -40,6 +46,7 @@ export async function migrateEmployeeCapabilities(store: Store) {
         await store.put("config", config);
         await store.put("employee-capabilities:migrated", true);
       });
+  migratedStores.add(store);
 }
 
 export async function employeeConfig(store: Store, config: Config, employeeId: string): Promise<Config> {
@@ -49,7 +56,7 @@ export async function employeeConfig(store: Store, config: Config, employeeId: s
 
 // This permission deliberately has no administrator override.
 export async function canConfigureEmployee(employee: Employee, user: { id: string; role: string }) {
-  return !!user.id && (await employee.state()).ownerId === user.id && user.role !== "viewer";
+  return !!user.id && (await employee.profile()).ownerId === user.id && user.role !== "viewer";
 }
 
 export async function employeeCapabilities(

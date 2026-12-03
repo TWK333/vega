@@ -554,6 +554,36 @@ export class Store {
   async employeeTasks(employee: string) {
     return (await this.all("SELECT id,data FROM employee_tasks WHERE employee=? ORDER BY created,seq", employee)) as { id: string; data: string }[];
   }
+  /** Active tasks plus any scheduled (possibly failed) tasks, avoiding ended history during scheduler ticks. */
+  async employeeTickTasks(employee: string) {
+    return (await this.all(
+      "SELECT id,data FROM employee_tasks WHERE employee=? AND (active=1 OR data LIKE ?) ORDER BY created,seq",
+      employee,
+      '%"schedule":%',
+    )) as { id: string; data: string }[];
+  }
+  /** Batch-fetch specific tasks by unique id without loading an employee's full task or run history. */
+  async employeeTasksByIds(ids: readonly string[]): Promise<Map<string, { employee: string; task: any }>> {
+    const unique = [...new Set(ids.filter(Boolean))];
+    const out = new Map<string, { employee: string; task: any }>();
+    if (!unique.length) return out;
+    for (let i = 0; i < unique.length; i += 200) {
+      const chunk = unique.slice(i, i + 200);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = (await this.all(`SELECT id,employee,data FROM employee_tasks WHERE id IN (${placeholders})`, ...chunk)) as { id: string; employee: string; data: string }[];
+      for (const row of rows) out.set(row.id, { employee: row.employee, task: JSON.parse(row.data) });
+    }
+    return out;
+  }
+  /** Tasks belonging to one task chain of an employee, avoiding parsing unrelated historical tasks. */
+  async employeeTasksByChain(employee: string, chainId: string): Promise<any[]> {
+    const rows = (await this.all(
+      "SELECT data FROM employee_tasks WHERE employee=? AND data LIKE ? ORDER BY created,seq",
+      employee,
+      `%"chainId":${JSON.stringify(chainId)}%`,
+    )) as { data: string }[];
+    return rows.map((row) => JSON.parse(row.data)).filter((task) => task?.chainId === chainId);
+  }
   async putEmployeeTask(employee: string, id: string, active: boolean, created: number, data: string) {
     await this.run(
       "INSERT INTO employee_tasks(id,employee,active,created,data) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET employee=excluded.employee,active=excluded.active,data=excluded.data",

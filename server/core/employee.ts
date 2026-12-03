@@ -3534,13 +3534,18 @@ export class Employee {
   }
   async tick(now = Date.now()) {
     if (this.closed || this.deleting || this.deleted || this.resetting || (this.root || this).starting) return;
-    // Tasks-only probe: decide whether desktop presence is needed without loading run history.
-    const initial = await this.state({ runs: false });
-    if (initial.sleeping) return;
+    // Active/scheduled tasks-only probe: skip ended history, run history, and write transactions when idle.
+    const profile = await this.profile();
+    if (profile.sleeping) return;
+    const probeTasks = (await this.store.employeeTickTasks(this.employeeId)).map((row) => JSON.parse(row.data) as Task);
+    if (!probeTasks.length) {
+      this.setSlotContention(false);
+      return;
+    }
     let desk: Presence | undefined;
     if (
-      (initial.desktopAskAfter || 0) <= now &&
-      initial.tasks.some(
+      (profile.desktopAskAfter || 0) <= now &&
+      probeTasks.some(
         (t) =>
           ["queued", "deferred", "recovering"].includes(t.status) &&
           (!t.backgroundWait || t.backgroundWait.ready || this.suspensions.get(t.id)?.ready) &&
@@ -3560,11 +3565,73 @@ export class Employee {
       )
         await this.emitChanged();
     }
+    const limits = schedulerLimits(await this.runtime.config());
+    const root = this.root || this;
+    const globalAvail = limits.global - root.busyTotal();
+    const localAvail = limits.perEmployee - this.busy.size;
+    let probeNext = Infinity,
+      probeSlotContended = false,
+      needsTx = false;
+    for (const task of probeTasks) {
+      const session = task.side === "computer" ? task.computerSession : task.workSession;
+      const marker = task.backgroundWait, live = this.suspensions.get(task.id);
+      if (!ended(task.status) && marker && !marker.ready && marker.session === session && live?.token === marker.token && live.ready) {
+        needsTx = true;
+        break;
+      }
+      if (task.status === "running" && !this.busy.has(task.id) && !this.runtime.isRunning(session)) {
+        needsTx = true;
+        break;
+      }
+      const due = task.schedule?.repeat ? task.schedule.dueAt || 0 : 0;
+      if (due && !["stopped", "cancelled", "sealed", "done"].includes(task.status)) {
+        if (due > now) probeNext = Math.min(probeNext, due);
+        else if ((this.busy.has(task.id) || task.status === "running" || task.backgroundWait) && !task.schedule!.queuedFire) {
+          needsTx = true;
+          break;
+        }
+      }
+      const canStart = ["queued", "deferred", "recovering"].includes(task.status) || (task.status === "failed" && !!task.schedule);
+      if (this.busy.has(task.id) || !canStart || (task.backgroundWait && !task.backgroundWait.ready)) continue;
+      const waitClient = (task.status === "recovering" ? task.recovery?.waitClient : undefined) || (task.deviceOnly && task.execution?.localAgent ? task.execution.clientId : undefined);
+      if (waitClient && this.runtime.client && this.runtime.client(task.execution?.ownerId || profile.ownerId, waitClient)?.clientId !== waitClient) continue;
+      if ((task.nextCheckAt || 0) > now) {
+        probeNext = Math.min(probeNext, task.nextCheckAt);
+        continue;
+      }
+      if (this.runtime.isRunning(session)) {
+        probeNext = Math.min(probeNext, now + 1000);
+        continue;
+      }
+      if (task.workspaceWait && workspaceBusy(root.writers, task.workspaceWait.key, task.id, !!task.workspaceWait.container)) continue;
+      if (globalAvail <= 0 || localAvail <= 0) {
+        probeSlotContended = true;
+        continue;
+      }
+      const computer = task.side === "computer" || task.profile === "computer";
+      if (computer) {
+        if ([...this.busy.values()].some((v) => v.computer)) continue;
+        if (this.locked || !desk?.available || desk.locked) {
+          probeNext = Math.min(probeNext, now + 2000);
+          continue;
+        }
+        if (profile.desktopAskAfter > now) {
+          probeNext = Math.min(probeNext, profile.desktopAskAfter);
+          continue;
+        }
+      }
+      needsTx = true;
+      break;
+    }
+    if (!needsTx) {
+      this.setSlotContention(probeSlotContended);
+      if (Number.isFinite(probeNext)) this.wake(probeNext);
+      return;
+    }
     const jobs: Task[] = [];
     const cappedWaiting: string[] = [];
     let next = Infinity,
       changed = false;
-    const limits = schedulerLimits(await this.runtime.config());
     // One transaction: the snapshot this pass judges (orphans, due schedules, slots) is the one it saves.
     try {
       await this.store.transaction(async () => {

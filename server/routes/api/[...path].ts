@@ -77,15 +77,36 @@ async function inputMessage(
   const { images, files } = await storeAttachments(store, sessionId, a, ownerId);
   return { role: "user" as const, text: a.text || "", images, files: files.length ? files : undefined, quote };
 }
+function slimSession(session: Session) {
+  if (!("frozenSystem" in session)) return session;
+  const { frozenSystem: _frozenSystem, ...rest } = session;
+  return rest;
+}
+function slimMessage(message: Record<string, any>) {
+  if (!("opaque" in message) && !("signature" in message)) return message;
+  const { opaque: _opaque, signature: _signature, ...rest } = message;
+  return rest;
+}
 async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: Session, query: URLSearchParams, canWrite: boolean) {
   const store = engine.store, key = session.id;
-  const history = await chatHistory(store, key, query);
+  // Full session export (unpaginated): include isolated child phase transcripts alongside the coordinator transcript.
+  const fullExport = !query.has("limit") && !query.has("before") && !query.has("after");
+  const isBeforePage = query.has("before");
+  const isWorkSession = Boolean(session.taskId || session.employeeId || session.groupId || session.agentChild || session.phaseRole);
+  const needContext = query.get("context") === "1" || (fullExport || (!query.has("after") && !isBeforePage && !isWorkSession));
+  const needFoldsAndFire = fullExport || (!isBeforePage && !isWorkSession);
   const parentId = session.spawnParent || session.phaseParent || (session.agentChild || session.phaseRole ? session.stageSource : undefined);
   const rootId = parentId || key;
-  const parent = parentId && parentId !== key ? await store.session(parentId).catch(() => undefined) : undefined;
-  const [siblings, brief] = await Promise.all([
-    store.sessionsByStageSource(rootId),
-    loadTaskBrief(store, rootId).catch(() => undefined),
+  const [history, parent, siblings, brief, foldRows, fire, context] = await Promise.all([
+    chatHistory(store, key, query),
+    !isBeforePage && parentId && parentId !== key ? store.session(parentId).catch(() => undefined) : Promise.resolve(undefined),
+    !isBeforePage ? store.sessionsByStageSource(rootId) : Promise.resolve([]),
+    !isBeforePage ? loadTaskBrief(store, rootId).catch(() => undefined) : Promise.resolve(undefined),
+    needFoldsAndFire ? store.all("SELECT data FROM folds WHERE session=?", key) : Promise.resolve([]),
+    needFoldsAndFire ? engine.fire.forSession(key) : Promise.resolve(undefined),
+    needContext
+      ? engine.config().then((cfg) => Context.open(store, key, cfg.contextMode === "acp" ? "acp" : "auto", session.scene)).then((ctx) => ctx.status())
+      : Promise.resolve(undefined),
   ]);
   const briefBySession = new Map((brief?.phases || []).map((entry) => [entry.phaseSession, entry]));
   const agentSessions = siblings.filter((item) => item.agentChild || item.phaseRole).map((item) => {
@@ -112,26 +133,23 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
       updated: item.createdAt,
     };
   });
-  // Full session export (unpaginated): include isolated child phase transcripts alongside the coordinator transcript.
-  const fullExport = !query.has("limit") && !query.has("before") && !query.has("after");
   const childPhases = fullExport && !session.phaseRole ? siblings.filter((item) => item.phaseRole) : [];
   const phaseTranscripts = childPhases.length
     ? Object.fromEntries(await Promise.all(childPhases.map(async (item) => [item.id, await store.messages(item.id)])))
     : undefined;
+  const messages = fullExport ? history.messages : history.messages.map(slimMessage);
   return {
-    session,
+    session: fullExport ? session : slimSession(session),
     parentSession: parent ? { id: parent.id, title: parent.title || "主会话", status: engine.active.has(parent.id) ? "running" : "idle" } : undefined,
     agentSessions,
     ...(phaseTranscripts ? { phaseTranscripts } : {}),
     canWrite,
     ...history,
-    folds: (await store.all("SELECT data FROM folds WHERE session=?", key)).map((r) => JSON.parse(r.data)),
-    fire: await engine.fire.forSession(key),
+    messages,
+    folds: foldRows.map((r) => JSON.parse(r.data)),
+    fire,
     running: engine.active.has(key),
-    // Incremental refreshes (`after`) get the budget from context_budget events instead.
-    ...(query.has("after") && query.get("context") !== "1"
-      ? {}
-      : { context: await (await Context.open(store, key, (await engine.config()).contextMode === "acp" ? "acp" : "auto")).status() }),
+    ...(context !== undefined ? { context } : {}),
   };
 }
 export default defineEventHandler(async (event) => {
@@ -398,6 +416,7 @@ export default defineEventHandler(async (event) => {
       const blob = await store.blobData(path[1]);
       assert(blob, "Blob not found");
       setHeader(event, "X-Content-Type-Options", "nosniff");
+      setHeader(event, "Cache-Control", "private, max-age=31536000, immutable");
       const url = getRequestURL(event);
       const data = Buffer.from(blob.data);
       // Only known image types (and explicitly requested inline videos) render inline; any other attachment downloads safely.
@@ -436,8 +455,13 @@ export default defineEventHandler(async (event) => {
     if (path[0] === "employees") {
       if (path.length === 1) {
         if (method === "GET") return await Promise.all((await filterAsync(await engine.employee.all(), (employee) => employee.accessible(user))).map(async (employee) => {
-          const s = await employee.state();
-          return { id: s.id, name: s.name, avatar: s.avatar || "", instruction: s.instruction, ownerId: s.ownerId, mine: s.ownerId === user.id, sleeping: Boolean(s.sleeping), chatSession: s.chatSession || "", unread: s.chatSession ? await store.unread(user.id, s.chatSession) : 0, canManage: await employee.manageable(user), activeTasks: s.tasks.filter((t) => !ended(t.status)).length, runningTasks: s.tasks.filter((t) => t.status === "running").length, inProgressTasks: s.tasks.filter((t) => ["running", "recovering"].includes(t.status)).length, attentionTasks: s.tasks.filter((task) => ["waiting", "approval"].includes(task.status)).length, waitingTasks: s.tasks.filter((t) => !ended(t.status) && !["running", "recovering", "waiting", "approval"].includes(t.status)).length };
+          const s = await employee.profile();
+          const [counts, unread, canManage] = await Promise.all([
+            store.employeeTaskCounts(employee.employeeId),
+            s.chatSession ? store.unread(user.id, s.chatSession) : Promise.resolve(0),
+            employee.manageable(user),
+          ]);
+          return { id: s.id, name: s.name, avatar: s.avatar || "", instruction: s.instruction, ownerId: s.ownerId, mine: s.ownerId === user.id, sleeping: Boolean(s.sleeping), chatSession: s.chatSession || "", unread, canManage, ...counts };
         }));
         if (method === "POST") {
           check(user.role !== "viewer", 403, "Execution permission required");
@@ -449,9 +473,9 @@ export default defineEventHandler(async (event) => {
       const avatarOnly = path[2] === "avatar" && path.length === 3 && method === "GET" && !!employee && await engine.groups.sharesGroup(user.id, { employee: employee.employeeId });
       check(employee && (avatarOnly || await employee.accessible(user)), 404, "Employee not found");
       check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
-      const state = await employee.state();
+      const profile = await employee.profile();
       // Marking the chat read is reading: read-only accounts may do it.
-      if (path[2] === "chat" && path[3] === "read" && path.length === 4 && method === "POST") return { seq: state.chatSession ? await store.markRead(user.id, state.chatSession) : 0 };
+      if (path[2] === "chat" && path[3] === "read" && path.length === 4 && method === "POST") return { seq: profile.chatSession ? await store.markRead(user.id, profile.chatSession) : 0 };
       if (method !== "GET") check(user.role !== "viewer", 403, "只读账号不能执行操作");
       if (["capabilities", "skills", "mcp"].includes(path[2]))
         return await employeeCapabilities(employee, user, method, path.slice(2), a, {
@@ -518,8 +542,8 @@ export default defineEventHandler(async (event) => {
       }
       if (path[2] === "avatar") {
         if (method === "GET") {
-          check(/^blob-[a-f\d]{32}$/.test(state.avatar || ""), 404, "Avatar not found");
-          const image = await store.blobData(state.avatar!);
+          check(/^blob-[a-f\d]{32}$/.test(profile.avatar || ""), 404, "Avatar not found");
+          const image = await store.blobData(profile.avatar!);
           check(image && image.mime === "image/webp", 404, "Avatar not found");
           setHeader(event, "Content-Type", "image/webp");
           setHeader(event, "Cache-Control", "private, max-age=86400");
@@ -538,13 +562,14 @@ export default defineEventHandler(async (event) => {
         const rawStatus = String(query.get("status") || "all");
         const status = (["all", "active", "attention", "waiting", "ended"].includes(rawStatus) ? rawStatus : "all") as TaskSearchStatusFilter;
         const limit = Math.min(Math.max(1, Number(query.get("limit")) || 50), 100);
+        const tasks = (await employee.state({ runs: false })).tasks;
         const hits = searchTaskEntries(
-          state.tasks.map((task) => ({ task })),
+          tasks.map((task) => ({ task })),
           q,
           { status, limit },
         );
         return {
-          total: state.tasks.length,
+          total: tasks.length,
           hits: hits.map(({ task: _task, ...hit }) => hit),
         };
       }
@@ -564,7 +589,7 @@ export default defineEventHandler(async (event) => {
       if (path.length === 2 && method === "DELETE") {
         check(await employee.manageable(user), 403, "只有管理者可以删除这位热心市民");
         check(getRequestURL(event).searchParams.get("confirmed") === "true", 400, "请确认删除这位热心市民，以及相关任务、会话和浏览器登录数据");
-        check(!employee.busy.size && !(state.chatSession && engine.active.has(state.chatSession)), 409, "请先停止这位热心市民的任务和当前对话，再删除");
+        check(!employee.busy.size && !(profile.chatSession && engine.active.has(profile.chatSession)), 409, "请先停止这位热心市民的任务和当前对话，再删除");
         await engine.removeEmployee(employee.employeeId, async () => {
           // Shared owner browser stays; only drop a live keyed by this employee if any legacy entry exists.
           const live = app().employeeLives.get(employee.employeeId);
@@ -580,15 +605,18 @@ export default defineEventHandler(async (event) => {
       if (path[2] === "chat" && path[3] === "clear" && method === "POST") {
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以清空聊天记录");
         check(getRequestURL(event).searchParams.get("confirmed") === "true", 400, "请确认清空这位热心市民的聊天记录");
-        check(!(state.chatSession && engine.active.has(state.chatSession)), 409, "对话仍在进行，请先停止后再清空聊天记录");
+        check(!(profile.chatSession && engine.active.has(profile.chatSession)), 409, "对话仍在进行，请先停止后再清空聊天记录");
         return await engine.clearEmployeeChat(employee.employeeId);
       }
       if (path[2] === "chat" && method === "GET") {
         const query = getRequestURL(event).searchParams;
         if (query.get("visit") === "1") void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
         const session = await employee.chat(user.id);
-        const moodWeather = await employeeMoodWeather(store, employee.employeeId, state.ownerId, user.id).catch(() => undefined);
-        return { session, ...await chatHistory(store, session.id, query), running: engine.active.has(session.id), ...(moodWeather ? { moodWeather } : {}) };
+        const [history, moodWeather] = await Promise.all([
+          chatHistory(store, session.id, query),
+          employeeMoodWeather(store, employee.employeeId, profile.ownerId, user.id).catch(() => undefined),
+        ]);
+        return { session, ...history, running: engine.active.has(session.id), ...(moodWeather ? { moodWeather } : {}) };
       }
       if (path[2] === "messages" && method === "POST") {
         check(a.clientMessageId === undefined || (typeof a.clientMessageId === "string" && /^[a-zA-Z0-9_-]{16,80}$/.test(a.clientMessageId)), 400, "Invalid message ID");
@@ -614,15 +642,18 @@ export default defineEventHandler(async (event) => {
         }
         let taskRefs: ChatTaskRef[] | undefined;
         if (Array.isArray(a.taskRefs) && a.taskRefs.length) {
-          const tasks = (await employee.state({ runs: false })).tasks;
-          const byId = new Map(tasks.map((item) => [item.id, item]));
+          const refIds = a.taskRefs
+            .map((item) => (typeof item === "string" ? item : typeof item?.id === "string" ? item.id : ""))
+            .filter(Boolean);
+          const foundTasks = await store.employeeTasksByIds(refIds);
           const seen = new Set<string>();
           const hydrated: ChatTaskRef[] = [];
           for (const item of a.taskRefs) {
             const refId = typeof item === "string" ? item : typeof item?.id === "string" ? item.id : "";
             if (!refId || seen.has(refId)) continue;
-            const task = byId.get(refId);
-            if (!task) continue;
+            const found = foundTasks.get(refId);
+            if (!found || found.employee !== employee.employeeId) continue;
+            const task = found.task;
             seen.add(refId);
             const intent = item?.intent && ["follow_up", "retry", "fork"].includes(item.intent) ? item.intent : undefined;
             hydrated.push({
@@ -652,12 +683,12 @@ export default defineEventHandler(async (event) => {
         return { id: session.id, ...(sleeping ? { sleeping: true } : {}) };
       }
       if (path[2] === "cancel" && method === "POST") {
-        if (state.chatSession) engine.cancel(state.chatSession);
+        if (profile.chatSession) engine.cancel(profile.chatSession);
         return { ok: true };
       }
       if (path[2] === "chrome") {
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以查看和控制浏览器登录环境");
-        const profileKey = engine.browserProfileKey(state.ownerId);
+        const profileKey = engine.browserProfileKey(profile.ownerId);
         if (method === "POST" && a.operation === "close") {
           check(!employee.busy.size, 409, "Stop browser tasks first");
           const live = app().employeeLives.get(profileKey);
@@ -671,7 +702,7 @@ export default defineEventHandler(async (event) => {
         if (path[3] === "live" && method === "POST") return await (await employeeLive(employee.employeeId)).ticket(who, a.tabTag);
         if (path[3] === "screenshot" && method === "POST") return await browserScreenshot(browser, "employee-view:" + user.id, a.tabTag);
         if (path[3] === "control" && method === "POST") return await browserControl(browser, "employee-view:" + user.id, a);
-        if (path[3] === "tool" && method === "POST") return await browser.execute("employee-view:" + user.id, state.cwd, a);
+        if (path[3] === "tool" && method === "POST") return await browser.execute("employee-view:" + user.id, profile.cwd, a);
         if (path.length === 3) return browser.bridge.status();
         check(false, 404, "Browser route not found");
       }
@@ -684,9 +715,14 @@ export default defineEventHandler(async (event) => {
       if (path.length === 2 && method === "GET") {
         const query = getRequestURL(event).searchParams;
         if (query.get("visit") === "1" && query.get("passive") !== "1") void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
+        const [state, canManage, canConfigure] = await Promise.all([
+          employee.state(),
+          employee.manageable(user),
+          canConfigureEmployee(employee, user),
+        ]);
         const { enabled, workStart, workEnd, ...visible } = state;
         const tasks = query.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks;
-        return { ...visible, tasks, canManage: await employee.manageable(user), canConfigure: await canConfigureEmployee(employee, user), executionClients: await employee.manageable(user) ? engine.localAgents.list(state.ownerId || user.id) : [], busy: [...employee.busy.keys()], chatRunning: !!state.chatSession && engine.active.has(state.chatSession) };
+        return { ...visible, tasks, canManage, canConfigure, executionClients: canManage ? engine.localAgents.list(state.ownerId || user.id) : [], busy: [...employee.busy.keys()], chatRunning: !!state.chatSession && engine.active.has(state.chatSession) };
       }
       if (path.length === 2 && method === "POST") {
         if (!await employee.manageable(user)) check(a.action === "list" || a.action === "memory_search" || (a.action === "add" && a.kind === "todo"), 403, "只有热心市民的管理者可以修改记忆和凭据");
@@ -1135,9 +1171,13 @@ export default defineEventHandler(async (event) => {
         return { ok: true };
       }
       if (path[1] === "activity") {
+        const wasLocked = engine.employee.locked;
         engine.employee.lastActivity = Date.now() - (Number(a.idleMs) || 0);
         engine.employee.locked = a.locked === true;
-        engine.employee.schedule();
+        // Cloud-isolated browsers never depend on host desktop presence; avoid triggering full-site scheduler sweeps.
+        if (!cloudEnabled() && (wasLocked !== engine.employee.locked || engine.employee.takeovers.size > 0 || (Number(a.idleMs) || 0) >= 60000)) {
+          engine.employee.schedule();
+        }
         return { ok: true };
       }
       if (path[1] === "transcript")
@@ -1211,14 +1251,19 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
   }
   if (op === "threads") {
     const employees = await Promise.all((await filterAsync(await engine.employee.all(), (employee) => employee.accessible(user))).map(async (employee) => {
-      const s = await employee.state(), last = s.chatSession ? await store.lastMessage(s.chatSession) : undefined;
-      const unread = s.chatSession ? await store.unread(user.id, s.chatSession) : 0, lastAt = last?.at || 0;
+      const s = await employee.profile();
+      const [counts, last, unread] = await Promise.all([
+        store.employeeTaskCounts(employee.employeeId),
+        s.chatSession ? store.lastMessage(s.chatSession) : Promise.resolve(undefined),
+        s.chatSession ? store.unread(user.id, s.chatSession) : Promise.resolve(0),
+      ]);
+      const lastAt = last?.at || 0;
       return {
         thread: "employee:" + s.id, kind: "employee", id: s.id, name: s.name, avatar: s.avatar || "", mine: s.ownerId === user.id, sleeping: Boolean(s.sleeping),
         unread, lastViewedAt: s.chatSession ? await store.lastViewedAt(user.id, s.chatSession, lastAt, unread) : lastAt,
         running: !!s.chatSession && engine.active.has(s.chatSession),
-        runningTasks: s.tasks.filter((task) => task.status === "running").length,
-        attention: s.tasks.filter((task) => ["waiting", "approval"].includes(task.status)).length,
+        runningTasks: counts.runningTasks,
+        attention: counts.attentionTasks,
         lastText: last ? String(last.text || "").slice(0, 60) : "", lastAt,
       };
     }));
@@ -1331,9 +1376,13 @@ async function groupRoute(path: string[], method: string, a: Obj, user: { id: st
       const topicTaskId = query.get("topicTaskId");
       const scoped = topicTaskId === null ? undefined : await groups.topicMessages(group, topicTaskId);
       const page = await chatHistory(store, group.session, query, scoped);
-      const [taskStatus, taskMeta] = await Promise.all([groups.taskStatus(page.messages), groups.taskMeta(group, page.messages)]);
+      const [view, taskStatus, taskMeta] = await Promise.all([
+        groups.view(group, user),
+        groups.taskStatus(page.messages),
+        groups.taskMeta(group, page.messages),
+      ]);
       for (const [taskId, info] of Object.entries(taskMeta)) if (!(taskId in taskStatus)) taskStatus[taskId] = info.status;
-      return { ...page, group: await groups.view(group, user), taskStatus, taskMeta };
+      return { ...page, group: view, taskStatus, taskMeta };
     }
     if (method === "POST") {
       const input = await inputMessage({ text: typeof a.text === "string" ? a.text : "", images: a.images, files: a.files, quoteSeq: a.quoteSeq }, store, group.session, user.id);

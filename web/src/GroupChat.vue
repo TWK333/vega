@@ -388,7 +388,7 @@ watch([() => props.groupId, historyKey], ([id], [previousId]) => {
   if (id) void run(load);
 });
 watch(work, (open) => { if (!open) exitTask(); });
-watch([work, () => props.groupId], () => { if (props.groupId) void run(loadWork); }, { immediate: true });
+watch([work, () => props.groupId], ([open, id], [, prevId]) => { if (id && (open || id !== prevId)) void run(loadWork); }, { immediate: true });
 watch(() => props.revision, () => { void run(load); void run(loadWork); });
 watch(panel, (open) => { if (open && !directory.value.length) void loadDirectory(); });
 watch([viewMode, historyKey], () => { error.value = ""; });

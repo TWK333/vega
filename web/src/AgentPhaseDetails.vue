@@ -36,7 +36,7 @@ const statuses = { returned: '已交回', blocked: '受阻交回', interrupted: 
           <template v-if="m.role === 'tool'">
             <MessageText v-if="m.seq === phase.resultSeq" :text="cliResult" :archive-base="archiveBase" />
             <details><summary>#{{ m.seq }} · {{ m.name }} · {{ m.error ? '错误回执' : (m.name === phase.name && !phase.executor ? '委托回执' : '回执') }}</summary><pre>{{ formatToolText(m.text) }}</pre>
-              <img v-for="(im, n) in m.images || []" :key="n" :src="im.url || (im.blobId ? `/api/blobs/${im.blobId}` : `data:${im.mime};base64,${im.data}`)" alt="工具回执附图" />
+              <img v-for="(im, n) in m.images || []" :key="n" :src="im.url || (im.blobId ? `/api/blobs/${im.blobId}` : `data:${im.mime};base64,${im.data}`)" alt="工具回执附图" loading="lazy" decoding="async" />
             </details>
             <ol v-if="m.cliActivity?.steps.length"><li v-for="(s, n) in m.cliActivity.steps" :key="n">{{ s.action }} · <code>{{ s.detail }}</code><template v-if="s.exitCode != null">（退出码 {{ s.exitCode }}）</template></li></ol>
             <p v-if="m.cliActivity?.omitted" class="hint">另有 {{ m.cliActivity.omitted }} 项未记录。</p>

@@ -319,23 +319,45 @@ async function loadModels() {
   catalogModels.value = await api("/providers/models");
 }
 let activityAt = Date.now(),
-  presenceTimer;
+  presenceTimer,
+  presenceActive = false,
+  presenceInFlight = false;
+const PRESENCE_INTERVAL_MS = 30000;
 const userActive = () => (activityAt = Date.now());
+function schedulePresence(delay = PRESENCE_INTERVAL_MS) {
+  clearTimeout(presenceTimer);
+  if (!presenceActive || document.hidden || !authenticated.value || !isAdmin.value || user.value?.cloudIsolated) return;
+  presenceTimer = setTimeout(sendPresence, delay);
+}
+function sendPresence() {
+  if (!presenceActive || presenceInFlight || document.hidden || !authenticated.value || !isAdmin.value || user.value?.cloudIsolated) return;
+  presenceInFlight = true;
+  void api("/employee/activity", "POST", {
+    idleMs: Date.now() - activityAt,
+  }).catch(() => {}).finally(() => {
+    presenceInFlight = false;
+    schedulePresence();
+  });
+}
+function onPresenceVisibility() {
+  if (document.hidden) clearTimeout(presenceTimer);
+  else schedulePresence(1000);
+}
 function stopPresence() {
-  clearInterval(presenceTimer);
+  presenceActive = false;
+  clearTimeout(presenceTimer);
   window.removeEventListener("pointerdown", userActive);
   window.removeEventListener("keydown", userActive);
+  document.removeEventListener("visibilitychange", onPresenceVisibility);
 }
 function startPresence() {
   stopPresence();
+  if (user.value?.cloudIsolated) return;
+  presenceActive = true;
   window.addEventListener("pointerdown", userActive, { passive: true });
   window.addEventListener("keydown", userActive);
-  presenceTimer = setInterval(() => {
-    if (authenticated.value && isAdmin.value)
-      void api("/employee/activity", "POST", {
-        idleMs: Date.now() - activityAt,
-      }).catch(() => {});
-  }, 10000);
+  document.addEventListener("visibilitychange", onPresenceVisibility);
+  schedulePresence();
 }
 onBeforeUnmount(stopPresence);
 const activeTasks = computed(() =>
@@ -421,7 +443,7 @@ function isChatSend(path, method, data) {
 async function httpApi(path, method = "GET", data) {
   let response, result, timer;
   try {
-    const timeout = path === "/events" ? 15000 : (method === "GET" || isChatSend(path, method, data)) ? 30000 : 0;
+    const timeout = path === "/events" ? 15000 : path === "/employee/activity" ? 8000 : (method === "GET" || isChatSend(path, method, data)) ? 30000 : 0;
     // Older mobile WebViews support AbortController but not AbortSignal.timeout.
     const controller = timeout ? new AbortController() : undefined;
     if (controller) timer = setTimeout(() => controller.abort(), timeout);

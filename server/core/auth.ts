@@ -204,11 +204,20 @@ export class Auth {
     };
   }
   async resolveHash(hash: string): Promise<Principal | undefined> {
-    const row = await this.store.one("SELECT userId,csrf,expiresAt FROM web_sessions WHERE hash=?", hash) as any;
-    if (!row || row.expiresAt <= Date.now()) return;
-    const user = await this.user(row.userId);
-    if (!user || user.disabled) return;
-    return { user, hash, csrf: row.csrf, expiresAt: row.expiresAt };
+    const row = await this.store.one(
+      "SELECT s.userId,s.csrf,s.expiresAt,u.username,u.role,u.disabled,u.createdAt,u.lastLogin FROM web_sessions s JOIN web_users u ON u.id=s.userId WHERE s.hash=?",
+      hash,
+    ) as any;
+    if (!row || row.expiresAt <= Date.now() || row.disabled) return;
+    const user: User = {
+      id: row.userId,
+      username: row.username,
+      role: row.role,
+      disabled: false,
+      createdAt: Number(row.createdAt),
+      lastLogin: Number(row.lastLogin),
+    };
+    return { user, hash, csrf: row.csrf, expiresAt: Number(row.expiresAt) };
   }
   async authenticate(token: string | undefined) {
     if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) return;

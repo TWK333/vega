@@ -1,5 +1,6 @@
 import { defineEventHandler, createError } from "h3";
 import { app } from "../../core/application";
+import { principal as eventPrincipal } from "../../core/http-auth";
 import { laneParams, openStream, wire, wireRequest } from "../../core/sse";
 
 const denied = (error: any): never => {
@@ -10,9 +11,10 @@ const denied = (error: any): never => {
 export default defineEventHandler(async (event) => {
   const { eventsSocket } = app(),
     request = wireRequest(event),
+    verified = eventPrincipal(event),
     { lane, channel } = laneParams(event);
   if (lane > 0) {
-    const principal = await eventsSocket.identity(request).catch(denied),
+    const principal = await eventsSocket.identity(request, verified).catch(denied),
       { sink, body } = openStream(event);
     try {
       eventsSocket.channels.owned(channel, principal.hash).attach(lane, sink);
@@ -21,7 +23,7 @@ export default defineEventHandler(async (event) => {
     }
     return body;
   }
-  const { principal } = await eventsSocket.authorize(request, true).catch(denied),
+  const { principal } = await eventsSocket.authorize(request, true, verified).catch(denied),
     { sink, body } = openStream(event);
   let id = "";
   const live = eventsSocket.channels.create(principal.hash, { lanes: 3, ongone: () => eventsSocket.close(id) });

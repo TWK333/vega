@@ -63,8 +63,8 @@ export class EventsSocket {
     this.heartbeat = setInterval(async () => await this.beat(), this.options.heartbeatMs);
     this.heartbeat.unref?.();
   }
-  async ticket(principal: Principal) {
-    assert(await this.auth.resolveHash(principal.hash), "登录已失效");
+  async ticket(principal: Principal, verified = false) {
+    assert(verified || await this.auth.resolveHash(principal.hash), "登录已失效");
     for (const [id, ticket] of this.tickets)
       if (ticket.until < Date.now()) this.tickets.delete(id);
     assert(this.tickets.size < 256, "实时连接票据过多");
@@ -72,7 +72,7 @@ export class EventsSocket {
     this.tickets.set(id, { hash: principal.hash, until: Date.now() + 15000 });
     return { ticket: id };
   }
-  async identity(request: Request) {
+  async identity(request: Request, verified?: Principal) {
     const url = new URL(request.url),
       origin = process.env.VEGA_PUBLIC_URL
         ? new URL(process.env.VEGA_PUBLIC_URL).origin
@@ -85,6 +85,7 @@ export class EventsSocket {
         !["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") || ""),
       "不允许跨站连接",
     );
+    if (verified) return verified;
     const token = (request.headers.get("cookie") || "")
       .split(";")
       .map((v) => v.trim())
@@ -94,8 +95,8 @@ export class EventsSocket {
     assert(principal, "登录已失效");
     return principal;
   }
-  async authorize(request: Request, consume = false) {
-    const principal = await this.identity(request),
+  async authorize(request: Request, consume = false, verified?: Principal) {
+    const principal = await this.identity(request, verified),
       id = new URL(request.url).searchParams.get("ticket") || "",
       ticket = this.tickets.get(id);
     assert(principal && ticket?.hash === principal.hash, "连接票据已失效");
@@ -137,8 +138,11 @@ export class EventsSocket {
         if (this.sessions.has(socket.id)) socket.send(value);
       },
       permitted = async (value: Obj) => {
-        // Session events dominate (token streams); their permission is stable for a few seconds.
-        const key = typeof value.session === "string" && !value.targetUser ? value.session : "";
+        // Session and employee events dominate; their permission is stable for a few seconds.
+        const key = value.targetUser ? ""
+          : typeof value.session === "string" ? "s:" + value.session
+          : typeof value.data?.employeeId === "string" && !value.data.deleted ? "e:" + value.data.employeeId
+          : "";
         const hit = key && allowed.get(key);
         if (hit && hit.until > Date.now()) return hit.ok;
         const ok = await this.allow(principal.user, value);

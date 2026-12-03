@@ -97,9 +97,19 @@ export class Groups {
   // ---- people ------------------------------------------------------------------------------------------------
   private async userRows(ids: string[]) {
     const out = new Map<string, { id: string; name: string; avatar: string; disabled: boolean }>();
-    for (const userId of ids) {
-      const row = await this.store.one("SELECT id,username,disabled FROM web_users WHERE id=?", userId) as any;
-      if (row) out.set(userId, { id: userId, name: row.username, avatar: (await this.store.object<{ avatar: string }>("user-avatar", userId))?.avatar || "", disabled: !!row.disabled });
+    const unique = [...new Set(ids.filter(Boolean))];
+    if (!unique.length) return out;
+    const placeholders = unique.map(() => "?").join(",");
+    const [users, avatars] = await Promise.all([
+      this.store.all(`SELECT id,username,disabled FROM web_users WHERE id IN (${placeholders})`, ...unique) as Promise<any[]>,
+      this.store.all(`SELECT id,data FROM objects WHERE kind='user-avatar' AND id IN (${placeholders})`, ...unique) as Promise<{ id: string; data: string }[]>,
+    ]);
+    const avatarById = new Map<string, string>();
+    for (const row of avatars) {
+      try { avatarById.set(row.id, JSON.parse(row.data)?.avatar || ""); } catch {}
+    }
+    for (const row of users) {
+      out.set(row.id, { id: row.id, name: row.username, avatar: avatarById.get(row.id) || "", disabled: !!row.disabled });
     }
     return out;
   }
@@ -109,19 +119,27 @@ export class Groups {
   }
   /** Everyone in the group, users first (creator first), then employees. */
   async people(group: Group): Promise<Person[]> {
-    const users = await this.userRows(group.users), out: Person[] = [];
+    const [users, allEmployees] = await Promise.all([
+      this.userRows(group.users),
+      group.employees.length ? this.engine.employee.all() : Promise.resolve([]),
+    ]);
+    const out: Person[] = [];
     for (const userId of group.users) { const u = users.get(userId); if (u) out.push({ kind: "user", id: u.id, name: u.name, avatar: u.avatar }); }
-    for (const entry of group.employees) {
-      const employee = await this.employee(entry.id);
-      if (!employee) continue;
-      const p = await employee.profile();
-      out.push({ kind: "employee", id: p.id, name: p.name, avatar: p.avatar || "", ownerId: entry.ownerId, sleeping: Boolean(p.sleeping) });
-    }
+    const byId = new Map(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => [e.employeeId, e]));
+    const profiles = await Promise.all(
+      group.employees.map(async (entry) => {
+        const employee = byId.get(entry.id);
+        if (!employee) return undefined;
+        const p = await employee.profile();
+        return { kind: "employee" as const, id: p.id, name: p.name, avatar: p.avatar || "", ownerId: entry.ownerId, sleeping: Boolean(p.sleeping) };
+      }),
+    );
+    for (const person of profiles) if (person) out.push(person);
     return out;
   }
   async view(group: Group, viewer: Viewer) {
-    const people = await this.people(group), names = new Map(people.filter((p) => p.kind === "user").map((p) => [p.id, p.name]));
-    const last = await this.store.lastMessage(group.session);
+    const [people, last] = await Promise.all([this.people(group), this.store.lastMessage(group.session)]);
+    const names = new Map(people.filter((p) => p.kind === "user").map((p) => [p.id, p.name]));
     const employees = await Promise.all(
       people.filter((p) => p.kind === "employee").map(async ({ id, name, avatar, ownerId, sleeping }) => ({
         id,
@@ -333,12 +351,11 @@ export class Groups {
     if (row?.task?.group?.groupId === group.id && group.employees.some((member) => member.id === row.employee)) return { employeeId: row.employee, task: row.task };
   }
   private async topicRows(group: Group, { employeeId, task }: { employeeId: string; task: Task }) {
-    const state = await (await this.employee(employeeId))?.state({ runs: false });
     const chainIds = new Set<string>([task.id]);
     const seededSeqs = new Set<number>(task.group?.sourceSeqs || []);
-    if (task.chainId && state) {
-      for (const item of state.tasks) {
-        if (item.chainId === task.chainId && item.group?.groupId === group.id) {
+    if (task.chainId) {
+      for (const item of await this.store.employeeTasksByChain(employeeId, task.chainId)) {
+        if (item.group?.groupId === group.id) {
           chainIds.add(item.id);
           for (const seq of item.group?.sourceSeqs || []) seededSeqs.add(seq);
         }
@@ -555,19 +572,22 @@ export class Groups {
   async tasks(viewer: Viewer, groupId: string) {
     const group = await this.mine(viewer, groupId);
     const rank = (status: string) => ["waiting", "approval"].includes(status) ? 0 : ["running", "recovering"].includes(status) ? 1 : ended(status) ? 3 : 2;
-    const members = [];
-    for (const person of (await this.people(group)).filter((p) => p.kind === "employee")) {
-      const employee = (await this.employee(person.id))!, mine = person.ownerId === viewer.id;
-      const all = (await employee.state()).tasks.filter((t) => t.group?.groupId === group.id)
-        .sort((a, b) => rank(a.status) - rank(b.status) || (b.finishedAt || b.createdAt || 0) - (a.finishedAt || a.createdAt || 0));
-      const open = all.filter((t) => !ended(t.status)), done = all.filter((t) => ended(t.status));
-      const keptDone = done.slice(0, GROUP_TASKS_ENDED);
-      const keptSet = new Set([...open, ...keptDone]);
-      const activeChains = new Set([...keptSet].map((t) => t.chainId).filter(Boolean));
-      const selectedDone = done.filter((t) => keptSet.has(t) || (!!t.chainId && activeChains.has(t.chainId)));
-      const tasks = [...open, ...selectedDone].map((task) => this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task)));
-      members.push({ id: person.id, name: person.name, avatar: person.avatar, mine, tasks, endedHidden: Math.max(0, done.length - selectedDone.length) });
-    }
+    const [people, allEmployees] = await Promise.all([this.people(group), this.engine.employee.all()]);
+    const byId = new Map(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => [e.employeeId, e]));
+    const members = await Promise.all(
+      people.filter((p) => p.kind === "employee").map(async (person) => {
+        const employee = byId.get(person.id)!, mine = person.ownerId === viewer.id;
+        const all = (await employee.state({ runs: false })).tasks.filter((t) => t.group?.groupId === group.id)
+          .sort((a, b) => rank(a.status) - rank(b.status) || (b.finishedAt || b.createdAt || 0) - (a.finishedAt || a.createdAt || 0));
+        const open = all.filter((t) => !ended(t.status)), done = all.filter((t) => ended(t.status));
+        const keptDone = done.slice(0, GROUP_TASKS_ENDED);
+        const keptSet = new Set([...open, ...keptDone]);
+        const activeChains = new Set([...keptSet].map((t) => t.chainId).filter(Boolean));
+        const selectedDone = done.filter((t) => keptSet.has(t) || (!!t.chainId && activeChains.has(t.chainId)));
+        const tasks = [...open, ...selectedDone].map((task) => this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task)));
+        return { id: person.id, name: person.name, avatar: person.avatar, mine, tasks, endedHidden: Math.max(0, done.length - selectedDone.length) };
+      }),
+    );
     return { members };
   }
   /** Full-content search across all tasks in this group (including older ended tasks and step outputs). */
@@ -606,13 +626,27 @@ export class Groups {
   /** Live status of the tasks linked from these group messages (a card's stored status is only a snapshot). */
   async taskStatus(messages: Message[]) {
     const status: Record<string, string> = {};
-    const byEmployee = new Map<string, Set<string>>();
-    for (const m of messages) if (m.author?.kind === "employee") for (const t of m.tasks || []) byEmployee.set(m.author.id, (byEmployee.get(m.author.id) || new Set()).add(t.id));
-    for (const [employeeId, ids] of byEmployee) {
-      for (const id of ids) status[id] = "deleted";
-      const employee = await this.employee(employeeId);
-      if (!employee) continue;
-      for (const task of (await employee.state()).tasks) if (ids.has(task.id)) status[task.id] = task.status;
+    const expectedEmployee = new Map<string, Set<string>>();
+    for (const m of messages) {
+      if (m.author?.kind !== "employee") continue;
+      for (const t of m.tasks || []) {
+        status[t.id] = "deleted";
+        let owners = expectedEmployee.get(t.id);
+        if (!owners) expectedEmployee.set(t.id, owners = new Set());
+        owners.add(m.author.id);
+      }
+    }
+    if (!expectedEmployee.size) return status;
+    const [rows, allEmployees] = await Promise.all([
+      this.store.employeeTasksByIds([...expectedEmployee.keys()]),
+      this.engine.employee.all(),
+    ]);
+    const liveEmployees = new Set(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => e.employeeId));
+    for (const [taskId, owners] of expectedEmployee) {
+      const found = rows.get(taskId);
+      if (found && owners.has(found.employee) && liveEmployees.has(found.employee)) {
+        status[taskId] = found.task.status;
+      }
     }
     return status;
   }
@@ -641,27 +675,30 @@ export class Groups {
     }
     const meta: Record<string, { id: string; title: string; status: string; employeeId?: string; chainId?: string; chainSeq?: number; edgeKind?: string; parentId?: string; retryOf?: string }> = {};
     if (!needed.size) return meta;
-    for (const employeeId of employeeIds) {
-      const employee = await this.employee(employeeId);
-      if (!employee) continue;
-      for (const task of (await employee.state()).tasks) {
-        if (!needed.has(task.id)) continue;
-        if (task.group?.groupId !== group.id && !cardIds.has(task.id)) continue;
-        meta[task.id] = {
-          id: task.id,
-          title: cut(String(task.text || "").replace(/\s+/g, " ").trim(), 80),
-          status: task.status,
-          employeeId,
-          ...(task.chainId ? { chainId: task.chainId } : {}),
-          ...(typeof task.chainSeq === "number" ? { chainSeq: task.chainSeq } : {}),
-          ...(task.edgeKind ? { edgeKind: task.edgeKind } : {}),
-          ...(task.parentId ? { parentId: task.parentId } : {}),
-          ...(task.retryOf ? { retryOf: task.retryOf } : {}),
-        };
-      }
-    }
+    const [rows, allEmployees] = await Promise.all([
+      this.store.employeeTasksByIds([...needed]),
+      this.engine.employee.all(),
+    ]);
+    const liveEmployees = new Set(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => e.employeeId));
     for (const taskId of needed) {
-      if (meta[taskId]) continue;
+      const found = rows.get(taskId);
+      if (found && employeeIds.has(found.employee) && liveEmployees.has(found.employee)) {
+        const task = found.task as Task;
+        if (task.group?.groupId === group.id || cardIds.has(task.id)) {
+          meta[task.id] = {
+            id: task.id,
+            title: cut(String(task.text || "").replace(/\s+/g, " ").trim(), 80),
+            status: task.status,
+            employeeId: found.employee,
+            ...(task.chainId ? { chainId: task.chainId } : {}),
+            ...(typeof task.chainSeq === "number" ? { chainSeq: task.chainSeq } : {}),
+            ...(task.edgeKind ? { edgeKind: task.edgeKind } : {}),
+            ...(task.parentId ? { parentId: task.parentId } : {}),
+            ...(task.retryOf ? { retryOf: task.retryOf } : {}),
+          };
+          continue;
+        }
+      }
       const info = fallback.get(taskId);
       meta[taskId] = { id: taskId, title: info?.title || "", status: "deleted", ...(info?.employeeId ? { employeeId: info.employeeId } : {}) };
     }
