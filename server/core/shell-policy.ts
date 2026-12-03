@@ -114,24 +114,10 @@ export function explicitShellDirectory(
   return null;
 }
 
-const VERSION_PROBE_TOOLS = new Set([
-  "node", "npm", "npx", "pnpm", "yarn", "bun",
-  "python", "python3", "pip", "pip3",
-  "go", "rustc", "cargo", "git", "java", "javac", "dotnet",
-  "ruby", "php", "gcc", "clang", "cmake", "make",
-  "docker", "kubectl", "gh", "pwsh", "powershell", "bash", "sh",
-]);
-const SIMPLE_READONLY_CMDS = new Set([
-  "pwd", "whoami", "id", "hostname", "uname",
-  "which", "where", "where.exe", "get-command",
-  "ls", "ll", "dir", "stat", "file", "wc", "head", "tail", "cat", "nl",
-  "cut", "uniq", "tr", "basename", "dirname", "realpath", "readlink",
-  "du", "df", "tree", "echo", "true", "false",
-]);
 const GIT_ALWAYS_READONLY = new Set([
-  "status", "log", "diff", "show", "rev-parse", "ls-files", "ls-tree",
+  "status", "log", "diff", "show", "rev-parse", "ls-files", "ls-tree", "ls-remote",
   "cat-file", "describe", "shortlog", "blame", "merge-base", "for-each-ref",
-  "name-rev", "show-ref", "symbolic-ref", "rev-list", "count-objects",
+  "name-rev", "show-ref", "symbolic-ref", "rev-list", "count-objects", "help",
 ]);
 const GIT_BRANCH_READONLY_FLAGS = new Set([
   "--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
@@ -141,15 +127,51 @@ const GIT_BRANCH_READONLY_FLAGS = new Set([
 const FIND_UNSAFE_FLAGS = new Set([
   "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf",
 ]);
+const ALWAYS_MUTATING_CMDS = new Set([
+  // POSIX file / directory / archive mutation commands
+  "rm", "rmdir", "mv", "cp", "mkdir", "touch", "chmod", "chown", "chgrp",
+  "ln", "install", "dd", "truncate", "patch", "rsync", "scp", "tee",
+  "unzip", "unrar", "7z", "7za", "gunzip", "bunzip2", "unxz", "mktemp", "shred", "unlink",
+  // Windows / PowerShell mutation cmdlets & commands
+  "remove-item", "ri", "del", "erase", "rd", "move-item", "mi", "copy-item", "cpi",
+  "new-item", "ni", "set-content", "sc", "add-content", "ac", "out-file",
+  "clear-content", "clc", "rename-item", "rni", "expand-archive", "compress-archive",
+  "robocopy", "xcopy",
+]);
+const BUILD_TOOL_CMDS = new Set([
+  "make", "cmake", "ninja", "mvn", "gradle", "gradlew", "./gradlew", "bazel", "msbuild",
+]);
+const NODE_PKG_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const NODE_PKG_READONLY_SUBS = new Set([
+  "root", "ls", "list", "view", "info", "show", "outdated", "why", "search",
+  "whoami", "help", "version", "explain", "licenses", "audit",
+]);
+const PY_PKG_MANAGERS = new Set(["pip", "pip3", "uv"]);
+const PY_PKG_READONLY_SUBS = new Set(["list", "show", "freeze", "check", "search", "help", "version"]);
+const CARGO_READONLY_SUBS = new Set(["metadata", "tree", "pkgid", "help", "version", "search", "locate-project"]);
+const GO_READONLY_SUBS = new Set(["version", "env", "list", "doc", "help"]);
+const SHELL_CONTROL_PREFIXES = new Set(["do", "then", "else", "elif", "!"]);
+const VERSION_OR_HELP_FLAGS = new Set(["--version", "-v", "-V", "version", "--help", "-h"]);
+
+function isNullSink(target: string | undefined): boolean {
+  if (!target) return false;
+  const t = target.toLowerCase();
+  return t === "/dev/null" || t === "$null" || t === "nul";
+}
+
+function isSimpleFlagOnly(args: string[]): boolean {
+  return args.length === 0 || args.every((a) => VERSION_OR_HELP_FLAGS.has(a));
+}
 
 /**
- * Quote-aware splitter that splits a shell command into pipeline/list segments while rejecting
- * output redirections (other than harmless stderr/devnull redirects), command/process substitutions,
- * subshells, and background operators.
+ * Quote-aware splitter that splits a shell command into pipeline/list/subshell segments while
+ * detecting non-null output redirections (returns null when a mutating redirect is found).
+ * Supports shell control flow (`for`/`while`/`if`), subshells, and `$(...)` command substitutions
+ * by splitting their inner commands into segments so mutating commands inside them are still caught.
  */
-function parseReadOnlyShellSegments(command: string): string[][] | null {
+function parseShellSegmentsForWriteCheck(command: string): string[][] | null {
   const s = command.trim();
-  if (!s) return null;
+  if (!s) return [];
   const segments: string[][] = [];
   let tokens: string[] = [];
   let buf = "";
@@ -182,16 +204,52 @@ function parseReadOnlyShellSegments(command: string): string[][] | null {
         buf += s[++i];
         continue;
       }
-      if (ch === "`") return null;
-      if (ch === "$" && s[i + 1] === "(") return null;
+      // Inspect $(...) inside double quotes as nested commands so `echo "$(rm -rf x)"` is caught.
+      if (ch === "$" && s[i + 1] === "(") {
+        let depth = 1;
+        let j = i + 2;
+        let innerQ: "" | "'" | '"' = "";
+        while (j < s.length && depth > 0) {
+          const c = s[j];
+          if (innerQ === "'") {
+            if (c === "'") innerQ = "";
+          } else if (innerQ === '"') {
+            if (c === "\\" && j + 1 < s.length) { j += 2; continue; }
+            if (c === '"') innerQ = "";
+          } else {
+            if (c === "\\" && j + 1 < s.length) { j += 2; continue; }
+            if (c === "'" || c === '"') innerQ = c;
+            else if (c === "(") depth++;
+            else if (c === ")") depth--;
+          }
+          j++;
+        }
+        if (depth === 0) {
+          const inner = s.slice(i + 2, j - 1);
+          const nested = parseShellSegmentsForWriteCheck(inner);
+          if (!nested) return null;
+          segments.push(...nested);
+          i = j - 1;
+          continue;
+        }
+      }
+      if (ch === "`") {
+        const end = s.indexOf("`", i + 1);
+        if (end > i) {
+          const nested = parseShellSegmentsForWriteCheck(s.slice(i + 1, end));
+          if (!nested) return null;
+          segments.push(...nested);
+          i = end;
+          continue;
+        }
+      }
       if (ch === '"') { quote = ""; continue; }
       buf += ch;
       continue;
     }
 
     // Outside quotes
-    if (ch === "\\") {
-      if (i + 1 >= s.length) return null;
+    if (ch === "\\" && i + 1 < s.length) {
       inToken = true;
       buf += s[++i];
       continue;
@@ -201,45 +259,59 @@ function parseReadOnlyShellSegments(command: string): string[][] | null {
       inToken = true;
       continue;
     }
-    if (ch === "`") return null;
-    if (ch === "$" && s[i + 1] === "(") return null;
-    if (ch === "(" || ch === ")") return null;
-    if (ch === "<") return null;
+    if (ch === "`") {
+      const end = s.indexOf("`", i + 1);
+      if (end > i) {
+        const nested = parseShellSegmentsForWriteCheck(s.slice(i + 1, end));
+        if (!nested) return null;
+        segments.push(...nested);
+        i = end;
+        continue;
+      }
+    }
+    if (ch === "$" && s[i + 1] === "(") {
+      flushSegment();
+      i++;
+      continue;
+    }
+    if (ch === "(" || ch === ")") {
+      flushSegment();
+      continue;
+    }
 
-    // Allow harmless stderr / fd-dup redirects: 2>/dev/null, 2> /dev/null, 2>$null, 2>&1, 1>&2
-    if ((ch === "2" || ch === "1") && !inToken && s[i + 1] === ">") {
+    // Output redirections: allow harmless redirects to /dev/null / $null / NUL and fd dups (2>&1, 1>&2).
+    if ((ch === "1" || ch === "2" || ch === "&") && !inToken && s[i + 1] === ">") {
       const rest = s.slice(i);
-      const safeRedir = /^(?:2>[ \t]*(?:\/dev\/null|\$null)|2>&1|1>&2)(?=$|[\s;|&)\r\n])/.exec(rest);
+      const safeRedir = /^(?:[12&]>>?\|?[ \t]*(?:\/dev\/null|\$null|nul)|2>&1|1>&2)(?=$|[\s;|&)\r\n])/i.exec(rest);
       if (safeRedir) {
         i += safeRedir[0].length - 1;
         continue;
       }
       return null;
     }
-    if (ch === ">") return null;
+    if (ch === ">") {
+      const rest = s.slice(i);
+      const safeRedir = /^>>?\|?[ \t]*(?:\/dev\/null|\$null|nul)(?=$|[\s;|&)\r\n])/i.exec(rest);
+      if (safeRedir) {
+        i += safeRedir[0].length - 1;
+        continue;
+      }
+      return null;
+    }
 
     if (ch === "\r" || ch === "\n" || ch === ";") {
-      if (ch === ";" && s[i + 1] === ";") return null;
       flushSegment();
       continue;
     }
     if (ch === "|") {
-      if (s[i + 1] === "|") {
-        flushSegment();
-        i++;
-        continue;
-      }
+      if (s[i + 1] === "|") i++;
       flushSegment();
       continue;
     }
     if (ch === "&") {
-      if (s[i + 1] === "&") {
-        flushSegment();
-        i++;
-        continue;
-      }
-      // Standalone '&' backgrounds a job or '&>' redirects.
-      return null;
+      if (s[i + 1] === "&") i++;
+      flushSegment();
+      continue;
     }
     if (ch === " " || ch === "\t") {
       flushToken();
@@ -248,17 +320,16 @@ function parseReadOnlyShellSegments(command: string): string[][] | null {
     inToken = true;
     buf += ch;
   }
-  if (quote) return null;
   flushSegment();
-  return segments.length ? segments : null;
+  return segments;
 }
 
 function isReadOnlyGitSegment(args: string[]): boolean {
   let i = 0;
   while (i < args.length) {
     const a = args[i];
-    if (a === "--version" || a === "-v" || a === "-V" || a === "version") return args.length === 1;
-    if (a === "-C") { i += 2; continue; }
+    if (VERSION_OR_HELP_FLAGS.has(a)) return args.length === 1;
+    if (a === "-C" || a === "-c" || a === "--git-dir" || a === "--work-tree") { i += 2; continue; }
     if (a === "--no-pager" || a === "-P" || a === "--no-optional-locks" || a === "--bare") { i++; continue; }
     if (a.startsWith("-")) return false;
     break;
@@ -293,43 +364,188 @@ function isReadOnlyGitSegment(args: string[]): boolean {
     const hasWriteFlag = rest.some((a) => ["--add", "--unset", "--unset-all", "--replace-all", "--rename-section", "--remove-section", "-e", "--edit"].includes(a));
     if (!hasReadFlag || hasWriteFlag) return false;
     if (rest.includes("--list") || rest.includes("-l")) return true;
-    // `--get <key>` must not pass a second positional value argument.
     const positionals = rest.filter((a) => !a.startsWith("-"));
     return positionals.length === 1;
   }
   return false;
 }
 
-function isReadOnlySegment(tokens: string[]): boolean {
+function stripCommandPrefixes(tokens: string[]): string[] {
+  let i = 0;
+  while (i < tokens.length) {
+    const raw = tokens[i];
+    const lower = raw.toLowerCase();
+    if (SHELL_CONTROL_PREFIXES.has(lower)) { i++; continue; }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) { i++; continue; }
+    if (lower === "nohup" || lower === "time") { i++; continue; }
+    if (lower === "command") {
+      i++;
+      while (i < tokens.length && /^-[pvV]+$/.test(tokens[i])) i++;
+      continue;
+    }
+    if (lower === "env") {
+      i++;
+      while (i < tokens.length && (tokens[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))) i++;
+      continue;
+    }
+    if (lower === "sudo") {
+      i++;
+      while (i < tokens.length && tokens[i].startsWith("-")) {
+        const flag = tokens[i++];
+        if (["-u", "-g", "-C", "-h", "-p", "-r", "-t"].includes(flag) && i < tokens.length) i++;
+      }
+      continue;
+    }
+    if (lower === "timeout") {
+      i++;
+      while (i < tokens.length && tokens[i].startsWith("-")) {
+        const flag = tokens[i++];
+        if (["-k", "-s", "--kill-after", "--signal"].includes(flag) && i < tokens.length) i++;
+      }
+      if (i < tokens.length) i++; // duration argument
+      continue;
+    }
+    if (lower === "nice") {
+      i++;
+      if (i < tokens.length && tokens[i] === "-n") i += 2;
+      else if (i < tokens.length && /^-\d+$/.test(tokens[i])) i++;
+      continue;
+    }
+    if (lower === "stdbuf") {
+      i++;
+      while (i < tokens.length && tokens[i].startsWith("-")) {
+        const flag = tokens[i++];
+        if (["-i", "-o", "-e"].includes(flag) && i < tokens.length) i++;
+      }
+      continue;
+    }
+    break;
+  }
+  return tokens.slice(i);
+}
+
+function isMutatingSegment(rawTokens: string[]): boolean {
+  const tokens = stripCommandPrefixes(rawTokens);
   if (!tokens.length) return false;
-  const rawCmd = tokens[0];
-  const cmd = rawCmd.toLowerCase();
+  const cmd = tokens[0].toLowerCase().replace(/^.*[/\\]/, "");
   const args = tokens.slice(1);
 
-  if (cmd === "set") {
-    return args.length > 0 && args.every((a, idx) => /^-[a-z]+$/.test(a) || (idx > 0 && args[idx - 1] === "-o" && /^[a-z]+$/.test(a)));
+  if (ALWAYS_MUTATING_CMDS.has(cmd)) return true;
+
+  if (cmd === "xargs") {
+    let i = 0;
+    while (i < args.length && args[i].startsWith("-")) {
+      const flag = args[i++];
+      if (["-I", "-L", "-n", "-P", "-d", "-s", "-a", "-E"].includes(flag) && i < args.length) i++;
+    }
+    return i < args.length ? isMutatingSegment(args.slice(i)) : false;
   }
-  if (cmd === "cd" || cmd === "set-location") return args.length >= 1;
-  if (cmd === "command") return args[0] === "-v" && args.length >= 2;
-  if (cmd === "printf") return !args.some((a) => a === "-v");
-  if (SIMPLE_READONLY_CMDS.has(cmd)) return true;
-  if (cmd === "sort") return !args.some((a) => a === "-o" || a.startsWith("-o") && a.length > 2 || a === "--output" || a.startsWith("--output="));
+
+  if (cmd === "sed") {
+    return args.some((a) => a === "-i" || a === "--in-place" || a.startsWith("--in-place=") || /^-i.+/.test(a) || /^-[a-zA-Z]*i[a-zA-Z]*$/.test(a));
+  }
+  if (cmd === "perl") {
+    return args.some((a) => a === "-i" || /^-i.+/.test(a) || /^-[a-zA-Z]*i[a-zA-Z]*$/.test(a));
+  }
+  if (cmd === "find") {
+    return args.some((a) => FIND_UNSAFE_FLAGS.has(a));
+  }
+  if (cmd === "sort") {
+    return args.some((a) => a === "-o" || (a.startsWith("-o") && a.length > 2) || a === "--output" || a.startsWith("--output="));
+  }
   if (cmd === "rg" || cmd === "grep" || cmd === "egrep" || cmd === "fgrep" || cmd === "ag") {
-    return !args.some((a) => a === "--pre" || a.startsWith("--pre=") || a === "--pre-glob" || a.startsWith("--pre-glob="));
+    return args.some((a) => a === "--pre" || a.startsWith("--pre=") || a === "--pre-glob" || a.startsWith("--pre-glob="));
   }
-  if (cmd === "find") return !args.some((a) => FIND_UNSAFE_FLAGS.has(a));
-  if (cmd === "git") return isReadOnlyGitSegment(args);
-  if (cmd === "npm" && args[0] === "root" && args.slice(1).every((a) => a === "-g" || a === "--global")) return true;
-  if (VERSION_PROBE_TOOLS.has(cmd) && args.length === 1 && ["--version", "-v", "-V", "version"].includes(args[0])) return true;
+  if (cmd === "tar") {
+    if (isSimpleFlagOnly(args)) return false;
+    const isListOnly = args.some((a) => a === "-t" || a === "--list" || (/^-?[a-zA-Z]+$/.test(a) && a.includes("t") && !/[xcru]/.test(a)));
+    return !isListOnly;
+  }
+  if (cmd === "curl") {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === "-O" || a === "--remote-name" || a === "--remote-name-all" || a === "-T" || a === "--upload-file" || a.startsWith("--upload-file=")) return true;
+      if (a === "-o" || a === "--output") {
+        const target = args[i + 1];
+        if (target !== "-" && !isNullSink(target)) return true;
+        i++;
+      } else if (a.startsWith("--output=")) {
+        const target = a.slice("--output=".length);
+        if (target !== "-" && !isNullSink(target)) return true;
+      } else if (a.startsWith("-o") && a.length > 2) {
+        const target = a.slice(2);
+        if (target !== "-" && !isNullSink(target)) return true;
+      }
+    }
+    return false;
+  }
+  if (cmd === "wget") {
+    if (isSimpleFlagOnly(args) || args.includes("--spider")) return false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === "-O" || a === "--output-document") {
+        const target = args[i + 1];
+        if (target === "-" || isNullSink(target)) return false;
+      } else if (a.startsWith("--output-document=")) {
+        const target = a.slice("--output-document=".length);
+        if (target === "-" || isNullSink(target)) return false;
+      } else if (/^-[a-zA-Z]*O-$/.test(a)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (cmd === "git") return !isReadOnlyGitSegment(args);
+
+  if (NODE_PKG_MANAGERS.has(cmd)) {
+    if (isSimpleFlagOnly(args)) return false;
+    const sub = args.find((a) => !a.startsWith("-"))?.toLowerCase();
+    if (!sub) return false;
+    if (NODE_PKG_READONLY_SUBS.has(sub)) return false;
+    if (sub === "config") {
+      const sub2 = args.filter((a) => !a.startsWith("-"))[1]?.toLowerCase();
+      return !(sub2 === "get" || sub2 === "list" || sub2 === "ls");
+    }
+    return true;
+  }
+  if (PY_PKG_MANAGERS.has(cmd)) {
+    if (isSimpleFlagOnly(args)) return false;
+    const sub = args.find((a) => !a.startsWith("-"))?.toLowerCase();
+    if (!sub) return false;
+    if (cmd === "uv" && sub === "pip") {
+      const sub2 = args.filter((a) => !a.startsWith("-"))[1]?.toLowerCase();
+      return !(sub2 && PY_PKG_READONLY_SUBS.has(sub2));
+    }
+    return !PY_PKG_READONLY_SUBS.has(sub);
+  }
+  if (cmd === "cargo") {
+    if (isSimpleFlagOnly(args)) return false;
+    const sub = args.find((a) => !a.startsWith("-"))?.toLowerCase();
+    return !(sub && CARGO_READONLY_SUBS.has(sub));
+  }
+  if (cmd === "go") {
+    if (isSimpleFlagOnly(args)) return false;
+    const sub = args.find((a) => !a.startsWith("-"))?.toLowerCase();
+    return !(sub && GO_READONLY_SUBS.has(sub));
+  }
+  if (cmd === "dotnet") {
+    if (isSimpleFlagOnly(args) || args.every((a) => a === "--info" || a.startsWith("--list-"))) return false;
+    return true;
+  }
+  if (BUILD_TOOL_CMDS.has(cmd)) {
+    return !isSimpleFlagOnly(args);
+  }
+
   return false;
 }
 
-// Provably side-effect-free read-only shell probes and inspection commands that never mutate any workspace
-// and therefore do not need to contend on a workspace write lock.
+// Loose write-blacklist check: returns true (no workspace lock needed) unless the command
+// contains an explicit output redirection or known file-mutating / git-write / build command.
 export function isReadOnlyShellProbe(command: string): boolean {
-  const segments = parseReadOnlyShellSegments(command);
+  const segments = parseShellSegmentsForWriteCheck(command);
   if (!segments) return false;
-  return segments.every((seg) => isReadOnlySegment(seg));
+  return !segments.some((seg) => isMutatingSegment(seg));
 }
 
 export function assertShellCommand(command: string) {

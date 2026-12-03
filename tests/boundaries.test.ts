@@ -178,12 +178,23 @@ test("read-only environment probes bypass device-wide workspace locking while mu
     'cd /workspace/home-ai-native-1120427644140165979 && git status --short | head -20',
     `cd /workspace/fe-ai-native-1120427644140165979 && rg -l "operationLog|buttonLog" --glob '!node_modules' --glob '!dist' . | head -30`,
     'cd /workspace && ls validation-1 2>/dev/null; find /workspace -maxdepth 3 -type d -name node_modules 2>/dev/null | head -10',
+    // Real session cases: shell loops, timeout wrapper, git ls-remote, curl GET, jq, node/python one-liners
+    `ls -la /device/workspace/repos/; echo '---'; for d in /device/workspace/repos/*; do echo "== $d"; ls "$d" | head -5; done`,
+    "git --version; echo '---'; timeout 20 git ls-remote --heads https://git.tencent.com/databrain/front/intelligence-pc-v2 2>&1 | head -20",
+    "curl -sS https://example.com/api | jq '.data'",
+    "curl -sS -o /dev/null -w '%{http_code}' https://example.com",
+    "wget -qO- https://example.com/health",
+    "node -e 'console.log(1)'",
+    "python3 -c 'import json; print(json.dumps({\"ok\": True}))'",
+    "node --version $(id)",
+    "ls $(npm root -g)",
+    "echo ok > /dev/null",
+    "tar -tzf archive.tar.gz | head -20",
   ])
     assert.equal(isReadOnlyShellProbe(cmd), true, cmd);
   for (const cmd of [
     "node --version > /tmp/out",
     "pwd && rm -rf /tmp/x",
-    "node -e 'console.log(1)'",
     "mkdir -p /repo/a",
     "git fetch origin develop -q",
     "git commit -m test",
@@ -193,9 +204,18 @@ test("read-only environment probes bypass device-wide workspace locking while mu
     "find /tmp -name '*.log' -delete",
     "rg --pre=sh secret .",
     "sort -o out.txt in.txt",
-    "node --version $(id)",
-    "ls $(npm root -g)",
     "cd /repo; pwd; printf ran > stamp.txt",
+    "echo hi | tee out.txt",
+    "sed -i 's/foo/bar/g' app.ts",
+    "curl -sS -o /tmp/a.png https://example.com/a.png",
+    "wget https://example.com/a.tar.gz",
+    "tar -xzf archive.tar.gz",
+    "npm run build",
+    "pnpm install",
+    "timeout 30 rm -rf /tmp/x",
+    "echo $(rm -rf /tmp/x)",
+    'echo "$(touch /tmp/flag)"',
+    "find . -name '*.tmp' | xargs rm -f",
   ])
     assert.equal(isReadOnlyShellProbe(cmd), false, cmd);
 
@@ -220,7 +240,7 @@ test("read-only environment probes bypass device-wide workspace locking while mu
   const probe = await tools.execute({ id: "probe-1", name: "bash", arguments: { command: "node --version" } }, {} as any);
   assert.equal(probe.error, false, JSON.stringify(probe.value));
   assert.equal(claims.length, 0, "read-only probe must not claim a device-wide write lock");
-  const mut = await tools.execute({ id: "mut-1", name: "bash", arguments: { command: "node -e \"console.log('ok')\"" } }, {} as any);
+  const mut = await tools.execute({ id: "mut-1", name: "bash", arguments: { command: `node --version > "${join(tmpdir(), `vega-lock-test-${Date.now()}.txt`)}"` } }, {} as any);
   assert.equal(mut.error, false, JSON.stringify(mut.value));
   assert.deepEqual(claims, [{ hold: true, directory: null }]);
 });
