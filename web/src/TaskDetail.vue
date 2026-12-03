@@ -11,7 +11,7 @@ import { formatBeijing } from "../../shared/time";
 import { taskLabel, taskTone, isEnded, planProgress } from "./task-status";
 import { canPreviewHtml, exportResult, exportTitleOf, previewHtml } from "./export-result.js";
 import { filesArchiveBase } from "./markdown.js";
-const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, clients: Array, handoff: Function, canOpenBrowser: Boolean });
+const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, clients: Array, handoff: Function, canOpenBrowser: Boolean });
 const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings"]);
 const busy = ref(false), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), settleSelected = ref([]), settling = ref(false), clientId = ref("");
 const suggestions = computed(() => props.task.memorySuggestions || []);
@@ -82,7 +82,15 @@ async function runPreview() {
   exporting.value = true;
   exportError.value = "";
   try {
-    await previewHtml({ title: exportTitleOf(props.task.title || props.task.text), request: props.task.text, markdown: exportMarkdown.value, archiveBase: archiveBase.value });
+    await previewHtml({
+      title: exportTitleOf(props.task.title || props.task.text),
+      request: props.task.text,
+      markdown: exportMarkdown.value,
+      archiveBase: archiveBase.value,
+      employeeId: props.employeeId,
+      taskId: props.task?.id,
+      groupId: props.groupId || props.task?.group?.groupId,
+    });
     exportOpen.value = false;
   } catch (error) {
     exportError.value = error?.message || String(error);
@@ -164,7 +172,7 @@ async function run(action) {
 
     <section v-if="mergedStepOutputs.length" class="detail-section step-outputs">
       <h3>步骤产物</h3>
-      <StepOutput v-for="{ key, output } in mergedStepOutputs" :key="key" :output="output" :archive-base="archiveBase" />
+      <StepOutput v-for="{ key, output } in mergedStepOutputs" :key="key" :output="output" :archive-base="archiveBase" :employee-id="employeeId" :task-id="task?.id" :group-id="groupId || task?.group?.groupId" />
     </section>
 
     <section v-if="task.preview || task.deliverableFiles?.length" class="detail-section deliverable-artifacts">

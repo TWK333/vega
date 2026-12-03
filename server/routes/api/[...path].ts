@@ -14,7 +14,7 @@ import {
 } from "../../core/browser-preview";
 import { externalMcpApi } from "../../core/external-mcp";
 import { triggersApi } from "../../core/triggers";
-import { deleteUserPreview, listUserPreviews, zipUserPreview } from "../../core/previews";
+import { deleteUserPreview, listUserPreviews, materializeHtmlPreview, zipUserPreview } from "../../core/previews";
 import {
   createWorkspaceFile,
   createWorkspaceFolder,
@@ -481,6 +481,23 @@ export default defineEventHandler(async (event) => {
       setHeader(event, "Content-Type", "application/octet-stream");
       setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(safeFileName(url.searchParams.get("name")))}`);
       return send(event, data);
+    }
+    if (path[0] === "previews" && path[1] === "html" && path.length === 2 && method === "POST") {
+      setHeader(event, "Cache-Control", "no-store");
+      const record = await materializeHtmlPreview({ store, auth }, user, {
+        html: typeof a.html === "string" ? a.html : "",
+        title: typeof a.title === "string" ? a.title : undefined,
+        employeeId: typeof a.employeeId === "string" ? a.employeeId : undefined,
+        taskId: typeof a.taskId === "string" ? a.taskId : undefined,
+        groupId: typeof a.groupId === "string" ? a.groupId : undefined,
+      });
+      return {
+        id: record.id,
+        url: record.url,
+        title: record.title,
+        createdAt: record.createdAt,
+        shareExpiresAt: record.shareExpiresAt,
+      };
     }
     if (path[0] === "employees") {
       if (path.length === 1) {

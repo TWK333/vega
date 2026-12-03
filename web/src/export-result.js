@@ -201,20 +201,14 @@ function base64(bytes) {
   return btoa(text);
 }
 
-const previewUrls = [];
-const MAX_PREVIEW_URLS = 20;
+let previewCsrfToken = "";
+
+export function setPreviewCsrf(token) {
+  previewCsrfToken = token || "";
+}
 
 export function canPreviewHtml(markdown) {
   return Boolean(String(markdown || "").trim());
-}
-
-function createPreviewUrl(doc) {
-  const url = URL.createObjectURL(new Blob([doc], { type: "text/html;charset=utf-8" }));
-  previewUrls.push(url);
-  if (previewUrls.length > MAX_PREVIEW_URLS) {
-    try { URL.revokeObjectURL(previewUrls.shift()); } catch {}
-  }
-  return url;
 }
 
 export function archivedImagePaths(markdown, archiveBase) {
@@ -258,23 +252,25 @@ export function exportTitleOf(text, fallback = "任务结果") {
 }
 
 // Exports are static: collapsed code folds open (print would hide them) and archived images are inlined or absolute.
-function exportBody(markdown, images, base, archiveBase) {
+function exportBody(markdown, images, base, archiveBase, relativeArchives = false) {
   const html = renderMarkdown(markdown || "", { archiveBase }).html.replace(/<details class="code-fold">/g, '<details class="code-fold" open>');
-  return images ? inlineArchivedImages(html, images, base) : absoluteBlobSrc(html, base);
+  if (images) return inlineArchivedImages(html, images, base);
+  return relativeArchives ? html : absoluteBlobSrc(html, base);
 }
 
 /**
  * title: a short heading; request: the task's original request (Markdown), shown as a quoted block under it;
- * images: from fetchArchivedImages, to embed archived images; without it they stay absolute links to this server.
+ * images: from fetchArchivedImages, to embed archived images; without it they stay absolute links to this server
+ * (or relative /api/... paths when relativeArchives is true for server-hosted HTML previews).
  */
-export function buildResultHtmlDocument({ title, request, markdown, origin, images, archiveBase } = {}) {
+export function buildResultHtmlDocument({ title, request, markdown, origin, images, archiveBase, relativeArchives } = {}) {
   const base = origin || (typeof location !== "undefined" ? location.origin : "");
   const heading = escapeXml(title || "任务结果");
   const asked = String(request || "").trim()
-    ? `<section class="request markdown-body"><div class="request-label">原始要求</div>${exportBody(request, images, base, archiveBase)}</section>`
+    ? `<section class="request markdown-body"><div class="request-label">原始要求</div>${exportBody(request, images, base, archiveBase, Boolean(relativeArchives))}</section>`
     : "";
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>${heading}</title><style>${PRINT_CSS}</style></head>` +
-    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase)}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
+    `<body><h1 class="doc-title">${heading}</h1>${asked}<main class="markdown-body">${exportBody(markdown, images, base, archiveBase, Boolean(relativeArchives))}</main><script>${LIGHTBOX_SCRIPT}</script></body></html>`;
 }
 
 function downloadBlob(blob, filename) {
@@ -295,31 +291,15 @@ export async function downloadHtml({ title, request, markdown, filename, archive
 }
 
 /**
- * Open the rendered HTML export in a new browser window/tab.
- * When archived images need to be fetched, opens the tab synchronously within the user gesture first so popup
- * blockers allow it, then navigates it to the rendered Blob document with embedded images.
+ * Publish the rendered HTML preview to a shareable server URL (/preview/html/hp-...) and open it in a new tab.
+ * Opens the tab synchronously within the user gesture first so popup blockers allow it, then navigates to the
+ * server-hosted URL (no blob: URL). Non-owner / non-group visitors expire after 30 minutes by default.
  */
 export async function previewHtml(
-  { title, request, markdown, archiveBase, origin } = {},
+  { title, request, markdown, archiveBase, origin, employeeId, taskId, groupId, csrf } = {},
   { open = (...args) => window.open(...args), fetcher = fetch } = {},
 ) {
   if (!canPreviewHtml(markdown)) throw Error("当前产物不支持 HTML 预览");
-  const combined = `${request || ""}\n\n${markdown || ""}`;
-  const hasImages = archivedImagePaths(combined, archiveBase).length > 0;
-  if (!hasImages) {
-    const doc = buildResultHtmlDocument({ title, request, markdown, origin, archiveBase });
-    const url = createPreviewUrl(doc);
-    const win = open(url, "_blank");
-    if (!win) {
-      const index = previewUrls.lastIndexOf(url);
-      if (index >= 0) previewUrls.splice(index, 1);
-      try { URL.revokeObjectURL(url); } catch {}
-      throw Error("浏览器拦截了预览窗口，请允许弹出窗口后重试");
-    }
-    try { win.opener = null; } catch {}
-    try { win.focus(); } catch {}
-    return url;
-  }
   const win = open("", "_blank");
   if (!win) throw Error("浏览器拦截了预览窗口，请允许弹出窗口后重试");
   try {
@@ -328,22 +308,37 @@ export async function previewHtml(
     win.document.write(
       `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>${heading}</title>` +
       `<style>body{font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#5a6275;margin:48px auto;text-align:center}</style>` +
-      `</head><body>正在加载 HTML 预览…</body></html>`,
+      `</head><body>正在生成 HTML 预览…</body></html>`,
     );
     win.document.close();
   } catch {}
   try {
-    const images = await fetchArchivedImages(combined, fetcher, archiveBase);
-    if (win.closed) return "";
-    const doc = buildResultHtmlDocument({ title, request, markdown, origin, archiveBase, images });
-    const url = createPreviewUrl(doc);
+    const doc = buildResultHtmlDocument({ title, request, markdown, origin, archiveBase, relativeArchives: true });
+    const token = csrf ?? previewCsrfToken;
+    const response = await fetcher("/api/previews/html", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { "X-CSRF-Token": token } : {}),
+      },
+      body: JSON.stringify({
+        title: title || "任务结果",
+        html: doc,
+        ...(employeeId ? { employeeId } : {}),
+        ...(taskId ? { taskId } : {}),
+        ...(groupId ? { groupId } : {}),
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.url) {
+      throw Error(data?.statusMessage || data?.message || `生成 HTML 预览失败（${response.status}）`);
+    }
+    const url = String(data.url);
+    if (win.closed) return url;
     try { win.opener = null; } catch {}
     if (win.location?.replace) win.location.replace(url);
-    else {
-      win.document.open();
-      win.document.write(doc);
-      win.document.close();
-    }
+    else if (win.location) win.location.href = url;
     try { win.focus(); } catch {}
     return url;
   } catch (error) {

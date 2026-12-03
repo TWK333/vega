@@ -32,6 +32,7 @@ import DebugSessions from "./DebugSessions.vue";
 import BrowserView from "./BrowserView.vue";
 import Accounts from "./Accounts.vue";
 import { attachmentPayload, isImage, readAttachments, setUploadCsrf, useAttachmentInput } from "./attachments.js";
+import { setPreviewCsrf } from "./export-result.js";
 import { useUnread } from "./unread.js";
 import { ADMIN_PAGES, parseRoute, formatRoute } from "./router.js";
 import {
@@ -669,6 +670,7 @@ async function enter(result) {
   setupRequired.value = false;
   csrfToken.value = result.csrfToken;
   setUploadCsrf(result.csrfToken);
+  setPreviewCsrf(result.csrfToken);
   closed = false;
   authenticated.value = true;
   void connectEvents();
@@ -735,6 +737,7 @@ function resetLogin() {
   user.value = null;
   csrfToken.value = "";
   setUploadCsrf("");
+  setPreviewCsrf("");
   password.value = "";
   setupToken.value = "";
   current.value = null;

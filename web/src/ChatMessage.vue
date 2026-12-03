@@ -17,7 +17,7 @@ import { canPreviewHtml, exportResult, exportTitleOf, previewHtml } from "./expo
 import { openImageFromEvent } from "./image-lightbox.js";
 import { filesArchiveBase } from "./markdown.js";
 import { quoteOf } from "../../shared/chat-quote";
-const props = defineProps({ message: Object, name: String, avatar: String, employeeId: String, taskStatus: Object, tasks: Array, hiddenTaskIds: Set, hideStepOutput: Boolean, topicContext: Object, loadStepOutput: Function, quotable: Boolean, rememberable: Boolean, continued: Boolean, viewerId: String, openAuthor: Boolean, mentionAuthor: Boolean, selfTint: Object, moodWeather: String });
+const props = defineProps({ message: Object, name: String, avatar: String, employeeId: String, groupId: String, taskStatus: Object, tasks: Array, hiddenTaskIds: Set, hideStepOutput: Boolean, topicContext: Object, loadStepOutput: Function, quotable: Boolean, rememberable: Boolean, continued: Boolean, viewerId: String, openAuthor: Boolean, mentionAuthor: Boolean, selfTint: Object, moodWeather: String });
 const emit = defineEmits(["quote", "jump", "task", "retry", "remember", "author", "mention"]);
 // In a group, long-pressing an employee's avatar @mentions it in the composer (mentionAuthor); a tap still opens it.
 const pressable = computed(() => props.mentionAuthor && sender.value.kind === "employee");
@@ -82,7 +82,8 @@ const exportMarkdown = computed(() => {
   if (!task) return "";
   return String(task.result || task.completion || "").trim();
 });
-const archiveBase = computed(() => filesArchiveBase(props.employeeId, linkedTask.value?.id || props.message.tasks?.[0]?.id));
+const linkedTaskId = computed(() => linkedTask.value?.id || props.message.tasks?.[0]?.id);
+const archiveBase = computed(() => filesArchiveBase(props.employeeId, linkedTaskId.value));
 const canExport = computed(() => props.message.delivery && !!exportMarkdown.value);
 const canPreview = computed(() => canExport.value && canPreviewHtml(exportMarkdown.value));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
@@ -104,7 +105,15 @@ async function runPreview() {
   exporting.value = true;
   exportError.value = "";
   try {
-    await previewHtml({ title: exportTitle.value, request: linkedTask.value?.text, markdown: exportMarkdown.value, archiveBase: archiveBase.value });
+    await previewHtml({
+      title: exportTitle.value,
+      request: linkedTask.value?.text,
+      markdown: exportMarkdown.value,
+      archiveBase: archiveBase.value,
+      employeeId: props.employeeId,
+      taskId: linkedTaskId.value,
+      groupId: props.groupId || linkedTask.value?.group?.groupId,
+    });
     exportOpen.value = false;
   } catch (error) {
     exportError.value = error?.message || String(error);
@@ -169,7 +178,7 @@ async function runPreview() {
           </button>
         </div>
       </div>
-      <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :archive-base="archiveBase" :initially-open="!!loadedStep" />
+      <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
       <p v-if="!hideStepOutput && stepError" class="chat-step-error" role="alert">{{ stepError }}</p>
       <div v-if="message.sendStatus" class="chat-send-status" role="status">
         <span v-if="message.sendStatus === 'sending'"><span class="spinner" aria-hidden="true"></span>发送中…</span>

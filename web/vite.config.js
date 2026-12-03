@@ -18,6 +18,6 @@ export default defineConfig({
       writeFileSync(join(directory, "vega-chrome.zip"), archive);
     },
   }],
-  server: { host: "127.0.0.1", proxy: { "/api": "http://127.0.0.1:8080" } },
+  server: { host: "127.0.0.1", proxy: { "/api": "http://127.0.0.1:8080", "/preview": "http://127.0.0.1:8080" } },
   build: { outDir: "dist", emptyOutDir: true },
 });

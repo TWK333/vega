@@ -15,6 +15,7 @@ import {
   exportTitleOf,
   fetchArchivedImages,
   previewHtml,
+  setPreviewCsrf,
 } from "../web/src/export-result.js";
 
 test("export basename keeps a readable title fragment and timestamp", () => {
@@ -119,80 +120,24 @@ test("HTML export shows the request as a structured quoted block under a short t
   assert.match(doc, /原始要求：.*1\. 打开并完整阅读需求单。.*结论/);
 });
 
-test("HTML preview opens a new window directly for plain Markdown and handles popup blocking", async () => {
+test("HTML preview publishes to a shareable server URL without blob: and handles popup blocking", async () => {
   assert.equal(canPreviewHtml(""), false);
   assert.equal(canPreviewHtml("   \n\t "), false);
   assert.equal(canPreviewHtml("## 结论"), true);
 
-  const created = new Map<string, Blob>();
-  const revoked: string[] = [];
+  let blobCreateCalled = false;
   const origCreate = URL.createObjectURL;
-  const origRevoke = URL.revokeObjectURL;
-  let seq = 0;
-  URL.createObjectURL = (blob: Blob | MediaSource) => {
-    const id = `blob:test-preview-${++seq}`;
-    created.set(id, blob as Blob);
-    return id;
+  URL.createObjectURL = () => {
+    blobCreateCalled = true;
+    return "blob:should-not-be-used";
   };
-  URL.revokeObjectURL = (url: string) => {
-    revoked.push(url);
-  };
+  setPreviewCsrf("csrf-token-preview");
   try {
-    const opened: Array<{ url: string; target: string }> = [];
-    let focused = false;
-    const fakeWin = {
-      opener: {} as unknown,
-      focus() { focused = true; },
-    };
-    const url = await previewHtml(
-      { title: "阶段产物", markdown: "## 总结\n\n- 完成", origin: "https://vega.test" },
-      {
-        open: ((u: string, target: string) => {
-          opened.push({ url: u, target });
-          return fakeWin;
-        }) as any,
-      },
-    );
-    assert.equal(opened.length, 1);
-    assert.equal(opened[0].target, "_blank");
-    assert.equal(opened[0].url, url);
-    assert.equal(fakeWin.opener, null);
-    assert.equal(focused, true);
-    const blob = created.get(url);
-    assert(blob);
-    assert(blob.type.startsWith("text/html"));
-    const html = await blob.text();
-    assert.match(html, /<h1 class="doc-title">阶段产物<\/h1>/);
-    assert.match(html, /<h2>总结<\/h2><ul><li>完成<\/li><\/ul>/);
-
-    await assert.rejects(
-      () => previewHtml({ title: "被拦截", markdown: "内容" }, { open: () => null }),
-      /拦截了预览窗口/,
-    );
-    assert.equal(revoked.length, 1, "revokes unused blob URL when popup is blocked");
-  } finally {
-    URL.createObjectURL = origCreate;
-    URL.revokeObjectURL = origRevoke;
-  }
-});
-
-test("HTML preview with archived images opens the window synchronously before fetching images", async () => {
-  const ok = "blob-" + "f".repeat(32);
-  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVKkAAAAASUVORK5CYII=", "base64");
-  const events: string[] = [];
-  const created = new Map<string, Blob>();
-  const origCreate = URL.createObjectURL;
-  const origRevoke = URL.revokeObjectURL;
-  let seq = 0;
-  URL.createObjectURL = (blob: Blob | MediaSource) => {
-    const id = `blob:test-img-preview-${++seq}`;
-    created.set(id, blob as Blob);
-    return id;
-  };
-  URL.revokeObjectURL = () => {};
-  try {
+    const events: string[] = [];
     let written = "";
     let replacedUrl = "";
+    let postedUrl = "";
+    let postedInit: any = null;
     const fakeWin = {
       closed: false,
       opener: {} as unknown,
@@ -207,12 +152,26 @@ test("HTML preview with archived images opens the window synchronously before fe
       focus() { events.push("focus"); },
       close() { events.push("close"); },
     };
-    const fetcher = async () => {
+    const shareUrl = "/preview/html/hp-" + "1".repeat(32);
+    const fetcher = async (url: string, init: any) => {
       events.push("fetch");
-      return new Response(png, { headers: { "Content-Type": "image/png" } });
+      postedUrl = url;
+      postedInit = init;
+      return new Response(JSON.stringify({ id: "hp-" + "1".repeat(32), url: shareUrl }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
     };
+    const ok = "blob-" + "f".repeat(32);
     const url = await previewHtml(
-      { title: "带图产物", markdown: `![截图](/api/blobs/${ok})`, origin: "https://vega.test" },
+      {
+        title: "阶段产物",
+        markdown: `## 总结\n\n- 完成\n\n![截图](/api/blobs/${ok})`,
+        origin: "https://vega.test",
+        employeeId: "emp-1",
+        taskId: "task-1",
+        groupId: "grp-1",
+      },
       {
         open: ((u: string, target: string) => {
           events.push(`open:${u}:${target}`);
@@ -221,16 +180,50 @@ test("HTML preview with archived images opens the window synchronously before fe
         fetcher: fetcher as any,
       },
     );
+    assert.equal(blobCreateCalled, false, "HTML preview must not create blob: URLs");
     assert.equal(events[0], "open::_blank", "must open popup synchronously before awaiting fetch");
     assert(events.indexOf("open::_blank") < events.indexOf("fetch"));
-    assert.match(written, /正在加载 HTML 预览/);
-    assert.equal(replacedUrl, url);
+    assert.match(written, /正在生成 HTML 预览/);
+    assert.equal(postedUrl, "/api/previews/html");
+    assert.equal(postedInit.method, "POST");
+    assert.equal(postedInit.credentials, "same-origin");
+    assert.equal(postedInit.headers["X-CSRF-Token"], "csrf-token-preview");
+    const payload = JSON.parse(postedInit.body);
+    assert.equal(payload.title, "阶段产物");
+    assert.equal(payload.employeeId, "emp-1");
+    assert.equal(payload.taskId, "task-1");
+    assert.equal(payload.groupId, "grp-1");
+    assert.match(payload.html, /<h1 class="doc-title">阶段产物<\/h1>/);
+    assert.match(payload.html, /<h2>总结<\/h2><ul><li>完成<\/li><\/ul>/);
+    assert.match(payload.html, new RegExp(`src="/api/blobs/${ok}"`), "keeps relative /api/ archive paths for server resolution");
+    assert.equal(url, shareUrl);
+    assert.equal(replacedUrl, shareUrl);
     assert.equal(fakeWin.opener, null);
-    const html = await created.get(url)!.text();
-    assert.match(html, /src="data:image\/png;base64,/);
+
+    await assert.rejects(
+      () => previewHtml({ title: "被拦截", markdown: "内容" }, { open: () => null }),
+      /拦截了预览窗口/,
+    );
+
+    let closedOnError = false;
+    await assert.rejects(
+      () => previewHtml(
+        { title: "失败", markdown: "内容" },
+        {
+          open: (() => ({
+            closed: false,
+            document: { open() {}, write() {}, close() {} },
+            close() { closedOnError = true; },
+          })) as any,
+          fetcher: (async () => new Response(JSON.stringify({ statusMessage: "无权限" }), { status: 403 })) as any,
+        },
+      ),
+      /无权限/,
+    );
+    assert.equal(closedOnError, true, "closes blank preview tab when server publish fails");
   } finally {
+    setPreviewCsrf("");
     URL.createObjectURL = origCreate;
-    URL.revokeObjectURL = origRevoke;
   }
 });
 
@@ -326,7 +319,7 @@ test("in-page artifact images and exported/previewed HTML images open lightbox o
         host.querySelector('.result-preview')?.click();
         for (let i = 0; i < 60 && !replacedUrl; i++) await new Promise((r) => setTimeout(r, 50));
         window.open = origOpen;
-        out.previewTriggered = previewTarget === '_blank' && replacedUrl.startsWith('blob:');
+        out.previewTriggered = previewTarget === '_blank' && replacedUrl.startsWith('/preview/html/hp-');
 
         // 3. Exported / previewed HTML lightbox works inside the standalone HTML document
         const dataUri = 'data:image/webp;base64,' + ${JSON.stringify(image.toString("base64"))};
@@ -377,6 +370,11 @@ test("in-page artifact images and exported/previewed HTML images open lightbox o
             done = true;
             release?.();
             res.end("ok");
+            return;
+          }
+          if (req.url === "/api/previews/html" && req.method === "POST") {
+            res.setHeader("Content-Type", "application/json");
+            res.end(JSON.stringify({ id: "hp-" + "a".repeat(32), url: "/preview/html/hp-" + "a".repeat(32) }));
             return;
           }
           if (req.url === url1 || req.url === url2) {

@@ -6,7 +6,7 @@ import PreviewCard from "./PreviewCard.vue";
 import MessageText from "./MessageText.vue";
 import { canPreviewHtml, exportResult, exportTitleOf, previewHtml } from "./export-result.js";
 
-const props = defineProps({ output: Object, archiveBase: String, initiallyOpen: Boolean });
+const props = defineProps({ output: Object, archiveBase: String, employeeId: String, taskId: String, groupId: String, initiallyOpen: Boolean });
 const exportOpen = ref(false), exporting = ref(false), contentOpen = ref(props.initiallyOpen), error = ref("");
 const canPreview = computed(() => canPreviewHtml(props.output?.text));
 async function runExport(format) {
@@ -24,7 +24,14 @@ async function runPreview() {
   exporting.value = true;
   error.value = "";
   try {
-    await previewHtml({ title: exportTitleOf(props.output.label, "步骤产物"), markdown: props.output.text, archiveBase: props.archiveBase });
+    await previewHtml({
+      title: exportTitleOf(props.output.label, "步骤产物"),
+      markdown: props.output.text,
+      archiveBase: props.archiveBase,
+      employeeId: props.employeeId,
+      taskId: props.taskId,
+      groupId: props.groupId,
+    });
     exportOpen.value = false;
   } catch (e) { error.value = e.message || String(e); }
   finally { exporting.value = false; }

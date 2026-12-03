@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
 import * as filesystem from "node:fs/promises";
-import { basename, extname, join, posix, resolve, win32 } from "node:path";
+import { basename, extname, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { zipSync } from "fflate";
-import { AuthError, check, type Auth } from "./auth";
+import { AuthError, check, type Auth, type User } from "./auth";
 import { safeFileName } from "./attachments";
+import { extForMime } from "./files";
 import { localRead, type Agent, type LocalAgents } from "./local-agent";
-import type { Store } from "./store";
+import type { Session, Store } from "./store";
 import { absoluteFilePath, assert, id, Redactor, withinRoot } from "./util";
 
 export type PreviewRef = {
@@ -32,7 +33,32 @@ export type CollectedPreview = {
   totalBytes: number;
 };
 
+export type HtmlPreviewRecord = {
+  id: string;
+  title: string;
+  url: string;
+  ownerId: string;
+  creatorId: string;
+  employeeId?: string;
+  taskId?: string;
+  groupId?: string;
+  hasAssets: boolean;
+  fileCount: number;
+  totalBytes: number;
+  createdAt: number;
+  shareExpiresAt: number;
+};
+
 export const PREVIEW_ID_RE = /^pv-[a-f\d]{32}$/;
+export const HTML_PREVIEW_ID_RE = /^hp-[a-f\d]{32}$/;
+export const HTML_PREVIEW_SHARE_TTL_MS = 30 * 60 * 1000;
+export const HTML_PREVIEW_MAX_HTML_BYTES = 16 << 20;
+const HTML_PREVIEW_MAX_PER_OWNER = 500;
+const SAFE_HTML_IMAGE_MIME = /^image\/(?:png|jpeg|jpg|gif|webp|bmp|avif)$/i;
+const ARCHIVED_IMG_TAG_RE = /<img\b[^>]*\bsrc="(\/api\/(?:blobs|files)\/[^"]+)"[^>]*>/gi;
+const BLOB_ID_RE = /^blob-[a-f\d]{32}$/;
+const ESC_HTML: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+const escapeHtml = (value: string) => String(value ?? "").replace(/[&<>"]/g, (c) => ESC_HTML[c]);
 export const PREVIEW_MAX_FILES = 200;
 export const PREVIEW_MAX_FILE_BYTES = 25 << 20;
 export const PREVIEW_MAX_TOTAL_BYTES = 64 << 20;
@@ -246,10 +272,219 @@ export async function materializePreview(
   return ref;
 }
 
+export async function isPrivilegedHtmlViewer(
+  deps: { store: Store; auth: Auth },
+  user: User,
+  record: HtmlPreviewRecord,
+): Promise<boolean> {
+  if (record.employeeId) {
+    if (record.taskId) {
+      if (await deps.auth.canFile(user, ["employees", record.employeeId, record.taskId])) return true;
+    } else if (await deps.auth.canRead(user, { employeeId: record.employeeId } as Session)) {
+      return true;
+    }
+  }
+  if (record.groupId) {
+    const group = await deps.store.object<{ users: string[]; employees?: { id: string }[] }>("group", record.groupId);
+    if (
+      group?.users.includes(user.id) &&
+      (!record.employeeId || !group.employees || group.employees.some((e) => e.id === record.employeeId))
+    ) {
+      return true;
+    }
+  }
+  if (!record.employeeId && !record.groupId && record.ownerId === user.id) return true;
+  return false;
+}
+
+async function resolveAuthorizedArchiveImage(
+  deps: { store: Store; auth: Auth },
+  user: User,
+  rawPath: string,
+): Promise<{ data: Buffer; mime: string } | undefined> {
+  const clean = rawPath.replace(/&amp;/g, "&").split(/[?#]/)[0];
+  if (clean.startsWith("/api/blobs/")) {
+    const blobId = clean.slice("/api/blobs/".length);
+    if (!BLOB_ID_RE.test(blobId)) return undefined;
+    if (!(await deps.auth.canBlob(user, blobId))) return undefined;
+    const blob = await deps.store.blobData(blobId);
+    if (!blob) return undefined;
+    const mime = String(blob.mime || "").split(";")[0].trim().toLowerCase();
+    if (!SAFE_HTML_IMAGE_MIME.test(mime)) return undefined;
+    return { data: Buffer.from(blob.data), mime };
+  }
+  if (clean.startsWith("/api/files/")) {
+    const segments = clean.slice("/api/files/".length).split("/").filter(Boolean);
+    if (!segments.length) return undefined;
+    let file: string;
+    try { file = deps.store.files.fromUrl(segments); } catch { return undefined; }
+    const parts = relative(resolve(deps.store.files.root), file).split(sep);
+    if (!deps.store.files.isHttpAccessible(file, parts) || !(await deps.auth.canFile(user, parts))) {
+      return undefined;
+    }
+    const mime = (deps.store.files.mime(file) || "").toLowerCase();
+    if (!SAFE_HTML_IMAGE_MIME.test(mime)) return undefined;
+    const ownerId = await deps.store.archiveOwnerId(parts);
+    try {
+      const data = await deps.store.files.read(file, ownerId);
+      return { data, mime };
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+export async function materializeHtmlPreview(
+  deps: { store: Store; auth: Auth },
+  user: User,
+  opts: {
+    html: string;
+    title?: string;
+    employeeId?: string;
+    taskId?: string;
+    groupId?: string;
+    ttlMs?: number;
+    now?: number;
+  },
+): Promise<HtmlPreviewRecord> {
+  check(typeof opts.html === "string" && opts.html.trim().length > 0, 400, "预览内容不能为空");
+  const rawHtmlBytes = Buffer.byteLength(opts.html, "utf8");
+  check(rawHtmlBytes <= HTML_PREVIEW_MAX_HTML_BYTES, 413, "HTML 预览内容过大");
+
+  const employeeIdInput = typeof opts.employeeId === "string" && opts.employeeId.trim() ? opts.employeeId.trim() : undefined;
+  const taskIdInput = typeof opts.taskId === "string" && opts.taskId.trim() ? opts.taskId.trim() : undefined;
+  const groupIdInput = typeof opts.groupId === "string" && opts.groupId.trim() ? opts.groupId.trim() : undefined;
+
+  const employeeOwner = async (empId: string) => {
+    const emp = empId === "default"
+      ? await deps.store.get<any>("employee", {})
+      : await deps.store.object<any>("employee", empId);
+    return typeof emp?.ownerId === "string" && emp.ownerId ? emp.ownerId : undefined;
+  };
+
+  let resolvedEmployeeId: string | undefined;
+  let resolvedTaskId: string | undefined;
+  let resolvedGroupId: string | undefined;
+  let ownerId = user.id;
+
+  const linked = taskIdInput ? await deps.store.employeeTask(taskIdInput) : undefined;
+  if (linked) {
+    check(!employeeIdInput || linked.employee === employeeIdInput, 404, "Task not found");
+    resolvedEmployeeId = linked.employee;
+    check(await deps.auth.canFile(user, ["employees", resolvedEmployeeId, taskIdInput!]), 404, "Task not found");
+    resolvedTaskId = taskIdInput;
+    resolvedGroupId = linked.task.group?.groupId || undefined;
+    ownerId = (await employeeOwner(resolvedEmployeeId)) || user.id;
+  } else if (employeeIdInput) {
+    const canReadEmployee = await deps.auth.canRead(user, { employeeId: employeeIdInput } as Session);
+    const group = groupIdInput
+      ? await deps.store.object<{ users: string[]; employees?: { id: string }[] }>("group", groupIdInput)
+      : undefined;
+    const inGroup = !!group?.users.includes(user.id) &&
+      (!group.employees || group.employees.some((e) => e.id === employeeIdInput));
+    check(canReadEmployee || inGroup, 404, "Employee not found");
+    resolvedEmployeeId = employeeIdInput;
+    if (inGroup) resolvedGroupId = groupIdInput;
+    ownerId = (await employeeOwner(employeeIdInput)) || user.id;
+  } else if (groupIdInput) {
+    check(await deps.auth.canFile(user, ["groups", groupIdInput]), 404, "Group not found");
+    resolvedGroupId = groupIdInput;
+    ownerId = user.id;
+  }
+
+  const previewId = "hp-" + id();
+  const matches = [...opts.html.matchAll(ARCHIVED_IMG_TAG_RE)];
+  const uniquePaths = [...new Set(matches.map((m) => m[1].replace(/&amp;/g, "&")))];
+  const assetMap = new Map<string, string | null>();
+  const assets: { name: string; data: Buffer }[] = [];
+  let totalBytes = rawHtmlBytes;
+
+  for (const path of uniquePaths) {
+    if (assets.length >= PREVIEW_MAX_FILES) {
+      assetMap.set(path, null);
+      continue;
+    }
+    const resolved = await resolveAuthorizedArchiveImage(deps, user, path);
+    if (!resolved || resolved.data.length > PREVIEW_MAX_FILE_BYTES || totalBytes + resolved.data.length > PREVIEW_MAX_TOTAL_BYTES) {
+      assetMap.set(path, null);
+      continue;
+    }
+    const ext = resolved.mime === "image/avif" ? ".avif" : extForMime(resolved.mime, ".bin");
+    if (ext === ".bin") {
+      assetMap.set(path, null);
+      continue;
+    }
+    const fileName = `img-${assets.length + 1}${ext}`;
+    assets.push({ name: fileName, data: resolved.data });
+    totalBytes += resolved.data.length;
+    assetMap.set(path, `/preview/html/${previewId}/assets/${fileName}`);
+  }
+
+  const finalHtml = opts.html.replace(ARCHIVED_IMG_TAG_RE, (tag, rawSrc) => {
+    const key = rawSrc.replace(/&amp;/g, "&");
+    const assetUrl = assetMap.get(key);
+    if (assetUrl) {
+      return tag.replace(`src="${rawSrc}"`, `src="${assetUrl}"`).replace(/\sloading="lazy"/, "");
+    }
+    const alt = /\balt="([^"]*)"/.exec(tag)?.[1] || "图片";
+    return `<span class="missing-image">[图片无法预览：${escapeHtml(alt)}]</span>`;
+  });
+
+  const finalHtmlBuf = Buffer.from(finalHtml, "utf8");
+  const baseDir = deps.store.files.htmlPreview(previewId);
+  await filesystem.mkdir(baseDir, { recursive: true, mode: 0o700 });
+  await filesystem.writeFile(join(baseDir, "index.html"), finalHtmlBuf, { mode: 0o600 });
+  if (assets.length) {
+    const assetsDir = join(baseDir, "assets");
+    await filesystem.mkdir(assetsDir, { recursive: true, mode: 0o700 });
+    for (const asset of assets) {
+      await filesystem.writeFile(join(assetsDir, asset.name), asset.data, { mode: 0o600 });
+    }
+  }
+
+  const createdAt = opts.now ?? Date.now();
+  const ttlMs = typeof opts.ttlMs === "number" && opts.ttlMs > 0 ? opts.ttlMs : HTML_PREVIEW_SHARE_TTL_MS;
+  const title = typeof opts.title === "string" && opts.title.trim() ? opts.title.trim().slice(0, 120) : "任务结果";
+  const record: HtmlPreviewRecord = {
+    id: previewId,
+    title,
+    url: `/preview/html/${previewId}`,
+    ownerId,
+    creatorId: user.id,
+    ...(resolvedEmployeeId ? { employeeId: resolvedEmployeeId } : {}),
+    ...(resolvedTaskId ? { taskId: resolvedTaskId } : {}),
+    ...(resolvedGroupId ? { groupId: resolvedGroupId } : {}),
+    hasAssets: assets.length > 0,
+    fileCount: 1 + assets.length,
+    totalBytes: finalHtmlBuf.length + assets.reduce((sum, a) => sum + a.data.length, 0),
+    createdAt,
+    shareExpiresAt: createdAt + ttlMs,
+  };
+  await deps.store.save("html-preview", previewId, record);
+
+  // Keep disk usage bounded per owner by pruning oldest HTML previews past the generous cap.
+  const owned = (await deps.store.objects<HtmlPreviewRecord>("html-preview"))
+    .filter((row) => row.ownerId === ownerId)
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  for (const stale of owned.slice(HTML_PREVIEW_MAX_PER_OWNER)) {
+    await deps.store.files.remove(deps.store.files.htmlPreview(stale.id)).catch(() => {});
+    await deps.store.remove("html-preview", stale.id);
+  }
+
+  return record;
+}
+
 export async function removeTaskPreviews(store: Store, employeeId: string, taskId: string) {
   for (const row of await store.objects<PreviewRecord>("preview")) {
     if (row.employeeId === employeeId && row.taskId === taskId) {
       await store.remove("preview", row.id);
+    }
+  }
+  for (const row of await store.objects<HtmlPreviewRecord>("html-preview")) {
+    if (row.employeeId === employeeId && row.taskId === taskId) {
+      await store.files.remove(store.files.htmlPreview(row.id)).catch(() => {});
+      await store.remove("html-preview", row.id);
     }
   }
 }
@@ -258,6 +493,12 @@ export async function removeEmployeePreviews(store: Store, employeeId: string) {
   for (const row of await store.objects<PreviewRecord>("preview")) {
     if (row.employeeId === employeeId) {
       await store.remove("preview", row.id);
+    }
+  }
+  for (const row of await store.objects<HtmlPreviewRecord>("html-preview")) {
+    if (row.employeeId === employeeId) {
+      await store.files.remove(store.files.htmlPreview(row.id)).catch(() => {});
+      await store.remove("html-preview", row.id);
     }
   }
 }
@@ -492,15 +733,149 @@ const plain = (status: number, text: string): PreviewResponse => ({
   body: Buffer.from(text, "utf8"),
 });
 
+const htmlStatusPage = (status: number, title: string, message: string, retryHref?: string): PreviewResponse => {
+  const actions = retryHref
+    ? `<div class="actions"><a class="btn primary" href="${escapeHtml(retryHref)}">我是群成员或 Bot 主人，重新验证打开</a><a class="btn" href="/">前往登录</a></div>`
+    : `<div class="actions"><a class="btn" href="/">返回 Vega</a></div>`;
+  const doc = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>` +
+    `body{font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1b1f2a;background:#f7f8fc;margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;box-sizing:border-box}` +
+    `.card{max-width:480px;width:100%;background:#fff;border:1px solid #e3e6ee;border-radius:14px;padding:28px 24px;box-shadow:0 8px 30px rgba(20,27,45,.06)}` +
+    `h1{margin:0 0 10px;font-size:18px;line-height:1.4}p{margin:0;color:#525b70}.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}` +
+    `.btn{display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:0 14px;border-radius:8px;border:1px solid #d0d5e0;color:#1b1f2a;background:#fff;text-decoration:none;font-size:13px;font-weight:500}` +
+    `.btn.primary{background:#2860e1;border-color:#2860e1;color:#fff}.btn:hover{opacity:.92}` +
+    `</style></head><body><main class="card"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p>${actions}</main></body></html>`;
+  return {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "X-Frame-Options": "DENY",
+      "Cache-Control": "no-store",
+    },
+    body: Buffer.from(doc, "utf8"),
+  };
+};
+
+async function handleHtmlPreviewRequest(
+  deps: { store: Store; auth: Auth; previewTokens: PreviewTokens },
+  req: { method: string; rawParts: string[]; sessionCookie?: string; searchParams?: URLSearchParams; now?: number },
+): Promise<PreviewResponse> {
+  const previewId = req.rawParts[1];
+  if (!previewId || !HTML_PREVIEW_ID_RE.test(previewId)) {
+    return htmlStatusPage(404, "预览不存在", "该 HTML 预览链接无效或已被删除。");
+  }
+  const now = req.now ?? Date.now();
+  const record = await deps.store.object<HtmlPreviewRecord>("html-preview", previewId);
+  const isDoc = req.rawParts.length === 2 || (req.rawParts.length === 3 && req.rawParts[2] === "");
+  if (isDoc) {
+    if (!record) return htmlStatusPage(404, "预览不存在", "该 HTML 预览链接不存在或已被删除。");
+    const principal = req.sessionCookie ? await deps.auth.authenticate(req.sessionCookie) : undefined;
+    const privileged = principal ? await isPrivilegedHtmlViewer(deps, principal.user, record) : false;
+    if (!privileged && now > record.shareExpiresAt) {
+      return htmlStatusPage(
+        410,
+        "分享链接已失效",
+        "非群聊成员或 Bot 主人访问的产物 HTML 预览链接默认在 30 分钟后失效。如需继续查看，请联系分享者重新生成，或使用有权限的账号验证打开。",
+        `/preview/html/${previewId}`,
+      );
+    }
+    const docPath = join(deps.store.files.htmlPreview(previewId), "index.html");
+    let rawData: Buffer;
+    try {
+      rawData = await filesystem.readFile(docPath);
+    } catch {
+      return htmlStatusPage(404, "预览不存在", "该 HTML 预览文件已不存在。");
+    }
+    let body = req.method === "HEAD" ? Buffer.alloc(0) : rawData;
+    if (req.method !== "HEAD" && privileged && principal && record.hasAssets) {
+      const token = deps.previewTokens.issue(previewId, principal.hash, principal.user.id);
+      const prefix = `/preview/html/${previewId}/assets/`;
+      const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const rewritten = rawData.toString("utf8").replace(
+        new RegExp(`(src="${escaped}[A-Za-z0-9._-]+)(")`, "g"),
+        `$1?t=${token}$2`,
+      );
+      body = Buffer.from(rewritten, "utf8");
+    }
+    return {
+      status: 200,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+        "Cache-Control": "private, no-store",
+      },
+      body,
+    };
+  }
+
+  if (req.rawParts.length === 4 && req.rawParts[2] === "assets" && req.rawParts[3]) {
+    if (!record) return plain(404, "Asset not found");
+    let allowed = false;
+    const token = req.searchParams?.get("t") || "";
+    if (token) {
+      const tok = deps.previewTokens.verify(token, previewId);
+      if (tok) {
+        const tokPrincipal = await deps.auth.resolveHash(tok.sessionHash);
+        if (tokPrincipal && (await isPrivilegedHtmlViewer(deps, tokPrincipal.user, record))) {
+          allowed = true;
+        }
+      }
+    }
+    if (!allowed && req.sessionCookie) {
+      const principal = await deps.auth.authenticate(req.sessionCookie);
+      if (principal && (await isPrivilegedHtmlViewer(deps, principal.user, record))) {
+        allowed = true;
+      }
+    }
+    if (!allowed && now <= record.shareExpiresAt) {
+      allowed = true;
+    }
+    if (!allowed) return plain(410, "Preview share expired");
+
+    const assetsDir = join(deps.store.files.htmlPreview(previewId), "assets");
+    const resolved = await resolvePreviewAsset(assetsDir, [req.rawParts[3]]);
+    if (!resolved) return plain(404, "Asset not found");
+    const mime = PREVIEW_MIME[resolved.ext] || "";
+    if (!SAFE_HTML_IMAGE_MIME.test(mime)) return plain(404, "Asset not found");
+    const data = req.method === "HEAD" ? Buffer.alloc(0) : await filesystem.readFile(resolved.path);
+    return {
+      status: 200,
+      headers: {
+        "Content-Type": mime,
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "private, no-store",
+        "Cross-Origin-Resource-Policy": "cross-origin",
+      },
+      body: data,
+    };
+  }
+
+  return plain(404, "Preview not found");
+}
+
 export async function handlePreviewRequest(
   deps: { store: Store; auth: Auth; previewTokens: PreviewTokens },
-  req: { method: string; pathname: string; sessionCookie?: string },
+  req: { method: string; pathname: string; sessionCookie?: string; searchParams?: URLSearchParams; now?: number },
 ): Promise<PreviewResponse> {
   if (!["GET", "HEAD"].includes(req.method)) return plain(405, "Method Not Allowed");
   if (!req.pathname.startsWith("/preview/")) return plain(404, "Preview not found");
   const rest = req.pathname.slice("/preview/".length);
   if (!rest) return plain(404, "Preview not found");
   const rawParts = rest.split("/");
+  if (rawParts[0] === "html") {
+    return handleHtmlPreviewRequest(deps, {
+      method: req.method,
+      rawParts,
+      sessionCookie: req.sessionCookie,
+      searchParams: req.searchParams,
+      now: req.now,
+    });
+  }
   const previewId = rawParts[0];
   if (!PREVIEW_ID_RE.test(previewId)) return plain(404, "Preview not found");
 

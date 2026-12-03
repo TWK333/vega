@@ -5,10 +5,10 @@ import { handlePreviewRequest } from "../../core/previews";
 
 export default defineEventHandler(async (event) => {
   const { store, auth, previewTokens } = app();
-  const pathname = getRequestURL(event).pathname;
+  const url = getRequestURL(event);
   const response = await handlePreviewRequest(
     { store, auth, previewTokens },
-    { method: event.method, pathname, sessionCookie: getCookie(event, COOKIE) },
+    { method: event.method, pathname: url.pathname, searchParams: url.searchParams, sessionCookie: getCookie(event, COOKIE) },
   );
   setResponseStatus(event, response.status);
   for (const [key, value] of Object.entries(response.headers)) {

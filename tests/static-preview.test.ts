@@ -12,7 +12,7 @@ import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { Auth } from "../server/core/auth";
 import { Redactor } from "../server/core/util";
-import { PreviewTokens, handlePreviewRequest } from "../server/core/previews";
+import { HTML_PREVIEW_SHARE_TTL_MS, PreviewTokens, handlePreviewRequest, materializeHtmlPreview } from "../server/core/previews";
 import { taskSummary } from "../server/core/employee";
 import { EMPLOYEE_CHAT_DELIVERY_RULES, EMPLOYEE_TASK_RULES, sessionDynamicPrompt } from "../server/core/prompt";
 import { renderInline } from "../web/src/markdown.js";
@@ -325,4 +325,168 @@ test("task_complete 携带空 preview 占位对象时自动忽略，不触发静
   const finished = (await f.employee.findTask(f.job))!;
   assert.equal(finished.completion, "已核实交付完成");
   assert.equal(finished.preview, undefined);
+});
+
+test("产物 HTML 预览支持免 blob 可分享链接：外部/非群成员非 Bot 主人默认 30 分钟失效，主人与群成员永久有效", async (t) => {
+  const f = await fixture(t);
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVKkAAAAASUVORK5CYII=", "base64");
+  const ownerBlobId = await f.store.blob("image/png", png, { session: f.session });
+  await f.store.grantBlob(ownerBlobId, f.session.id);
+  const outsiderSession = await f.store.newSession({ ownerId: outsider.id, cwd: f.cwd, scene: "lightweight" });
+  const secretBlobId = await f.store.blob("image/png", png, { session: outsiderSession });
+  await f.store.grantBlob(secretBlobId, outsiderSession.id);
+  const taskImgPath = join(f.store.files.task(f.employee.employeeId, f.job), "shot.png");
+  await mkdir(f.store.files.task(f.employee.employeeId, f.job), { recursive: true });
+  await writeFile(taskImgPath, png);
+
+  const group = await f.engine.groups.create(owner, { name: "协作群", users: [guest.id], employees: [f.employee.employeeId] });
+  await f.employee.update((state) => {
+    f.employee.task(state, f.job).group = {
+      groupId: group.id,
+      name: "协作群",
+      hop: 0,
+      requester: { kind: "user", id: guest.id, name: "guest" },
+      byOwner: false,
+    };
+  });
+
+  const deps = { store: f.store, auth: f.auth, previewTokens: f.previewTokens };
+  const t0 = 1_700_000_000_000;
+
+  // Outsider cannot forge an HTML preview under another user's task.
+  await assert.rejects(
+    () => materializeHtmlPreview(deps, outsider, {
+      title: "越权尝试",
+      html: "<h1>nope</h1>",
+      employeeId: f.employee.employeeId,
+      taskId: f.job,
+      now: t0,
+    }),
+    /Task not found/,
+  );
+
+  // Owner creates HTML preview referencing authorized blob, authorized task file, and an unauthorized outsider blob.
+  const record = await materializeHtmlPreview(deps, owner, {
+    title: "验收报告",
+    html: `<!DOCTYPE html><html><body><h1>验收报告</h1>` +
+      `<img alt="Blob图" src="/api/blobs/${ownerBlobId}" loading="lazy">` +
+      `<img alt="任务图" src="/api/files/employees/${f.employee.employeeId}/${f.job}/shot.png" loading="lazy">` +
+      `<img alt="越权图" src="/api/blobs/${secretBlobId}"></body></html>`,
+    employeeId: f.employee.employeeId,
+    taskId: f.job,
+    now: t0,
+  });
+
+  assert.match(record.url, /^\/preview\/html\/hp-[a-f\d]{32}$/);
+  assert.equal(record.shareExpiresAt, t0 + HTML_PREVIEW_SHARE_TTL_MS);
+  assert.equal(record.groupId, group.id);
+  assert.equal(record.hasAssets, true);
+  assert.equal(record.fileCount, 3, "index.html + 2 authorized images; unauthorized outsider blob must be excluded");
+
+  const ownerIssued = await f.auth.issue(owner);
+  const guestIssued = await f.auth.issue(guest);
+  const outsiderIssued = await f.auth.issue(outsider);
+
+  // 1. Within 30 minutes: unauthenticated visitor and outsider can both open HTML and its images directly.
+  const within30m = t0 + HTML_PREVIEW_SHARE_TTL_MS - 1000;
+  const anonRes = await handlePreviewRequest(deps, { method: "GET", pathname: record.url, now: within30m });
+  assert.equal(anonRes.status, 200);
+  assert.equal(anonRes.headers["Content-Type"], "text/html; charset=utf-8");
+  assert.match(anonRes.headers["Content-Security-Policy"], /^sandbox allow-scripts/);
+  assert.equal(anonRes.headers["X-Frame-Options"], "DENY");
+  const anonHtml = anonRes.body!.toString("utf8");
+  assert.match(anonHtml, new RegExp(`src="${record.url}/assets/img-1\\.png"`));
+  assert.match(anonHtml, new RegExp(`src="${record.url}/assets/img-2\\.png"`));
+  assert.match(anonHtml, /\[图片无法预览：越权图\]/, "unauthorized blob must not be leaked into shared assets");
+  assert.doesNotMatch(anonHtml, /\/api\/blobs\/|\/api\/files\/|blob:/);
+
+  const anonImg = await handlePreviewRequest(deps, { method: "GET", pathname: `${record.url}/assets/img-1.png`, now: within30m });
+  assert.equal(anonImg.status, 200);
+  assert.equal(anonImg.headers["Content-Type"], "image/png");
+  assert.deepEqual(anonImg.body, png);
+
+  const outsiderWithin = await handlePreviewRequest(deps, { method: "GET", pathname: record.url, sessionCookie: outsiderIssued.token, now: within30m });
+  assert.equal(outsiderWithin.status, 200);
+
+  // 2. After 30 minutes: unauthenticated visitor and outsider (neither group member nor bot owner) expire with 410.
+  const after30m = t0 + HTML_PREVIEW_SHARE_TTL_MS + 1;
+  const anonExpired = await handlePreviewRequest(deps, { method: "GET", pathname: record.url, now: after30m });
+  assert.equal(anonExpired.status, 410);
+  assert.match(anonExpired.body!.toString("utf8"), /30 分钟/);
+  const anonImgExpired = await handlePreviewRequest(deps, { method: "GET", pathname: `${record.url}/assets/img-1.png`, now: after30m });
+  assert.equal(anonImgExpired.status, 410);
+
+  const outsiderExpired = await handlePreviewRequest(deps, { method: "GET", pathname: record.url, sessionCookie: outsiderIssued.token, now: after30m });
+  assert.equal(outsiderExpired.status, 410);
+  const outsiderImgExpired = await handlePreviewRequest(deps, { method: "GET", pathname: `${record.url}/assets/img-1.png`, sessionCookie: outsiderIssued.token, now: after30m });
+  assert.equal(outsiderImgExpired.status, 410);
+
+  // 3. After 30 minutes: bot owner and group member still have full permanent access, including sandboxed assets via ?t= token.
+  const ownerAfter = await handlePreviewRequest(deps, { method: "GET", pathname: record.url, sessionCookie: ownerIssued.token, now: after30m });
+  assert.equal(ownerAfter.status, 200);
+  const ownerHtml = ownerAfter.body!.toString("utf8");
+  const ownerTokenMatch = ownerHtml.match(new RegExp(`${record.url}/assets/img-1\\.png\\?t=([A-Za-z0-9_-]+)`));
+  assert(ownerTokenMatch?.[1], "privileged HTML response must attach asset token for sandboxed image loading");
+  const ownerImgViaToken = await handlePreviewRequest(deps, {
+    method: "GET",
+    pathname: `${record.url}/assets/img-1.png`,
+    searchParams: new URLSearchParams({ t: ownerTokenMatch[1] }),
+    now: after30m,
+  });
+  assert.equal(ownerImgViaToken.status, 200);
+  assert.deepEqual(ownerImgViaToken.body, png);
+  // Direct top-level navigation to asset with session cookie also works without token.
+  const ownerImgViaCookie = await handlePreviewRequest(deps, {
+    method: "GET",
+    pathname: `${record.url}/assets/img-2.png`,
+    sessionCookie: ownerIssued.token,
+    now: after30m,
+  });
+  assert.equal(ownerImgViaCookie.status, 200);
+
+  const guestAfter = await handlePreviewRequest(deps, { method: "GET", pathname: record.url, sessionCookie: guestIssued.token, now: after30m });
+  assert.equal(guestAfter.status, 200);
+  const guestTokenMatch = guestAfter.body!.toString("utf8").match(new RegExp(`${record.url}/assets/img-1\\.png\\?t=([A-Za-z0-9_-]+)`));
+  assert(guestTokenMatch?.[1]);
+  const guestImgViaToken = await handlePreviewRequest(deps, {
+    method: "GET",
+    pathname: `${record.url}/assets/img-1.png`,
+    searchParams: new URLSearchParams({ t: guestTokenMatch[1] }),
+    now: after30m,
+  });
+  assert.equal(guestImgViaToken.status, 200);
+
+  // 4. Removing guest from the group immediately revokes permanent access (both direct and via issued asset token).
+  await f.engine.groups.removeUser(owner, group.id, guest.id);
+  const guestRemovedDoc = await handlePreviewRequest(deps, { method: "GET", pathname: record.url, sessionCookie: guestIssued.token, now: after30m });
+  assert.equal(guestRemovedDoc.status, 410);
+  const guestRemovedAsset = await handlePreviewRequest(deps, {
+    method: "GET",
+    pathname: `${record.url}/assets/img-1.png`,
+    searchParams: new URLSearchParams({ t: guestTokenMatch[1] }),
+    now: after30m,
+  });
+  assert.equal(guestRemovedAsset.status, 410);
+
+  // 5. Logging out immediately revokes owner's issued asset token after 30 minutes.
+  await f.auth.logout(ownerIssued.principal.hash);
+  const ownerLoggedOutAsset = await handlePreviewRequest(deps, {
+    method: "GET",
+    pathname: `${record.url}/assets/img-1.png`,
+    searchParams: new URLSearchParams({ t: ownerTokenMatch[1] }),
+    now: after30m,
+  });
+  assert.equal(ownerLoggedOutAsset.status, 410);
+
+  // 6. Path traversal under assets is rejected with 404.
+  const traversal = await handlePreviewRequest(deps, { method: "GET", pathname: `${record.url}/assets/..%2Findex.html`, now: within30m });
+  assert.equal(traversal.status, 404);
+
+  // 7. Deleting the task cleans up its HTML preview record and files.
+  f.employee.busy.clear();
+  await f.employee.update((state) => { f.employee.task(state, f.job).status = "done"; });
+  await f.employee.control({ action: "remove", id: f.job });
+  const ownerReissued = await f.auth.issue(owner);
+  const afterDelete = await handlePreviewRequest(deps, { method: "GET", pathname: record.url, sessionCookie: ownerReissued.token, now: within30m });
+  assert.equal(afterDelete.status, 404);
 });

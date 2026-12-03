@@ -70,6 +70,10 @@ export class Files {
   employee(id: string) { return join(this.root, "employees", id); }
   task(employeeId: string, taskId: string) { return join(this.employee(employeeId), taskId); }
   preview(employeeId: string, taskId: string, previewId: string) { return join(this.task(employeeId, taskId), "previews", previewId); }
+  htmlPreview(previewId: string) {
+    assert(/^hp-[a-f\d]{32}$/.test(previewId), "Invalid html preview id");
+    return join(this.root, "html-previews", previewId);
+  }
   group(groupId: string) {
     assert(SAFE_SEGMENT.test(groupId), "Invalid group id");
     return join(this.root, "groups", groupId);

@@ -123,6 +123,7 @@ export async function gate(event: H3Event, path: string) {
   )
     return;
   if (/^\/api\/blobs\/[^/]+$/.test(path) && event.method === "GET") return;
+  if (path === "/api/previews/html" && event.method === "POST") return;
   // Group chats check membership (and read-only accounts) themselves; everyone has an avatar of their own.
   if (/^\/api\/groups(?:\/|$)/.test(path)) return;
   // 本人的密码本及个人工作原则：属于账号，不要求管理员权限。
