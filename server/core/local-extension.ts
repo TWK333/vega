@@ -47,7 +47,7 @@ export async function installBrowserExtension(
     "没有可用的热心市民：请在「热心市民」里新建一位、关闭睡眠模式，或等删除操作完成，再点一次「更新浏览器扩展」。",
   );
   const employee = mine[0];
-  const name = async () => (await employee.state()).name;
+  const name = async () => (await (employee.profile ? employee.profile() : employee.state())).name;
   const target = deps.engine.localAgents.active(owner.id, grant.clientId);
   assert(target, "这台电脑当前不在线：请先让这台电脑的客户端上线，再点一次「更新浏览器扩展」。");
   assert(target.platform === "windows", "浏览器扩展自动安装需要 Windows 客户端。");

@@ -600,11 +600,15 @@ export class Engine {
     let waiting: Obj | undefined, running: Obj | undefined, done: Obj | undefined;
     const now = Date.now();
     for (const employee of employees) {
+      let profile;
+      try {
+        profile = await employee.profile();
+      } catch { continue; }
+      if (profile.ownerId !== userId) continue;
       let state;
       try {
         state = await employee.state({ runs: false });
       } catch { continue; }
-      if (state.ownerId !== userId) continue;
       for (const task of state.tasks) {
         // 待确认（approval/waiting）优先级最高。
         if ((task.status === "approval" || task.status === "waiting") && !waiting) {
@@ -793,7 +797,7 @@ export class Engine {
     this.groups = new Groups(this);
     this.employee = new Employee(store, this.vault, runtime);
     this.relay = new NetworkRelay(store, this.localAgents);
-    const browserOwner = async (id: string) => id.startsWith("user_") ? id.slice(5) : (await (await this.employee.for(id)).state()).ownerId;
+    const browserOwner = async (id: string) => id.startsWith("user_") ? id.slice(5) : (await (await this.employee.for(id)).profile()).ownerId;
     // Server-private Chromium launches in native direct mode (no static --proxy-server) and live-switches via chrome.proxy.settings
     // ONLY when that same ownerId has an online borrowable client or explicit relay rules.
     this.browsers = new EmployeeBrowsers(
@@ -998,7 +1002,7 @@ export class Engine {
     const push = (userId?: string, clientId?: string) => userId && this.statusPush?.(userId, clientId);
     if (e.type === "employee_changed") {
       const data = e.data as Obj | undefined;
-      void this.employee?.for(String(data?.employeeId || "")).then((employee) => employee.state({ runs: false })).then((state) => push(state.ownerId)).catch(() => {});
+      void this.employee?.for(String(data?.employeeId || "")).then((employee) => employee.profile()).then((profile) => push(profile.ownerId)).catch(() => {});
       return;
     }
     if (e.type === "clients_changed") {
@@ -1291,7 +1295,7 @@ export class Engine {
     return saved;
   }
   async clearEmployeeChat(key: string) {
-    const employee = await this.employee.for(key), chatId = (await employee.state()).chatSession;
+    const employee = await this.employee.for(key), chatId = (await employee.profile()).chatSession;
     assert(!employee.deleting && !this.closing, "正在删除这位热心市民或停止服务，请稍候");
     if (!chatId) return { ok: true, cleared: false };
     assert(!this.active.has(chatId), "对话仍在进行，请先停止后再清空聊天记录");
@@ -1317,7 +1321,7 @@ export class Engine {
   }
   async browserOwnerId(session: Session) {
     if (session.ownerId) return session.ownerId;
-    if (session.employeeId || session.taskId) return (await (await this.employeeFor(session)).state()).ownerId;
+    if (session.employeeId || session.taskId) return (await (await this.employeeFor(session)).profile()).ownerId;
     return "";
   }
   async chromeFor(session: Session, signal?: AbortSignal) {
@@ -1800,7 +1804,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const MAX_CONTEXT_RECOVERIES = 16;
       const effortGovernor = new EffortGovernor();
       const worker = workspaceOwner = session.employeeId ? await this.employeeFor(session) : undefined;
-      const employee = await worker?.state();
+      const employee = worker
+        ? (!session.phaseRole && !session.taskId ? await worker.state({ runs: false }) : await worker.profile())
+        : undefined;
       // Recall by the last three user turns so a short follow-up ("好的，继续") still carries its topic.
       const recentAsk = async () => (await this.store.messages(key)).filter((message) => message.role === "user").slice(-3)
         .flatMap((message) => [message.text, message.quote?.text]).filter(Boolean).join("\n");
@@ -1808,7 +1814,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const reinforceMemory = async () => {
         if (!worker || session?.taskId || session?.phaseRole) return;
         await this.store.transaction(async () => {
-          const state = await worker.state();
+          const state = await worker.profile();
           recallMemory(state, memoryQuery);
           await worker.save(state);
         });
@@ -1816,17 +1822,18 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       await reinforceMemory();
       let soulObservedSeq: number | undefined;
       const group = !session.phaseRole && worker && session.groupId && !session.taskId ? await this.groups.prompt(session.groupId, worker.employeeId) : "";
+      const employeeTasks: Task[] = employee && "tasks" in employee && Array.isArray(employee.tasks) ? employee.tasks : [];
       const activeTasks = !session.phaseRole && employee && !session.taskId
-        ? (employee.tasks || []).filter((task) => !ended(task.status)).slice(-20).map(taskSummary)
+        ? employeeTasks.filter((task) => !ended(task.status)).slice(-20).map(taskSummary)
         : [];
       const recentDone = !session.phaseRole && employee && !session.taskId
-        ? (employee.tasks || []).filter((task) => task.status === "done" && canChainFrom(task)).slice(-5).map(taskSummary)
+        ? employeeTasks.filter((task) => task.status === "done" && canChainFrom(task)).slice(-5).map(taskSummary)
         : [];
       const followUpDigest = recentDone.length
         ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify(recentDone)}\n已完成任务不可 resume 重启；若用户基于其交付继续或修改，请调用 employee_task_create(parentTaskId=<原任务ID>, relation="follow_up")，不要对 done 任务使用 resume。\n`
         : "";
       const taskDigest = !session.phaseRole && employee && !session.taskId
-        ? followUpDigest + scheduleDigest(employee.tasks) + (activeTasks.length
+        ? followUpDigest + scheduleDigest(employeeTasks) + (activeTasks.length
           ? `\n[当前活跃任务摘要] ${JSON.stringify(activeTasks)}\n先结合用户意图和任务候选判断是否调整原目标；只有新的独立需求才 employee_task_create（建议带 dedupeKey）。摘要不够时用 employee_status 查看完整字段、计划和结果。\n`
           : `\n[当前活跃任务摘要] 无活跃任务；若接续已完成任务或重做已取消/取消后封存的任务，必须传 parentTaskId 在原任务链内新建后续或重做分支（不要脱离任务链建孤立任务），全新独立需求才直接 employee_task_create。\n`)
         : "";
@@ -1922,8 +1929,10 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         }
         const latest = await this.config(session);
         const latestUser = await this.store.lastMessage(key, "user");
-        const employeeState = await worker?.state();
-        const assigned = employeeState?.tasks.find(task => task.id === session!.taskId);
+        const employeeState = !session.phaseRole && worker ? await worker.state({ runs: false }) : undefined;
+        const assigned = session.taskId
+          ? (employeeState ? employeeState.tasks.find(task => task.id === session!.taskId) : (await this.store.employeeTask(session.taskId))?.task)
+          : undefined;
         let dynamic: string;
         let matched: Task[] = [];
         let latestChat: Message | undefined;
@@ -2926,9 +2935,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       assert(!(session.taskId && session.relayComputer), "接力电脑会话只交回结果，不切换编码场景");
       assert(!session.readOnly || specialist === "code_agent", `只读模式不能调用 ${specialist}`);
 
-      const employee = session.taskId ? await this.employeeFor(session) : undefined;
-      const assignedTask = employee && session.taskId
-        ? (await employee.state()).tasks.find((t) => t.id === session.taskId)
+      const assignedTask = session.taskId
+        ? (await this.store.employeeTask(session.taskId))?.task
         : undefined;
       const mountedRefs = rawContextRefs !== undefined
         ? await resolveContextRefs(this.store, session, rawContextRefs, { task: assignedTask, redact })

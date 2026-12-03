@@ -7,7 +7,7 @@ import { assert, id, type Obj } from "./util";
 export async function updateEmployeeAvatar(employee: Employee, input: Obj) {
   if (input.preset !== undefined) {
     assert(isAvatarPreset(input.preset), "请选择有效的预设头像或默认头像");
-    const previous = (await employee.state()).avatar;
+    const previous = (await employee.profile()).avatar;
     await employee.control({ action: "settings", avatar: input.preset });
     if (previous) {
       await employee.store.files.removeAvatar("employees", employee.employeeId, previous);
@@ -16,16 +16,16 @@ export async function updateEmployeeAvatar(employee: Employee, input: Obj) {
   } else {
     const data = await avatarImage(input);
     assert(!employee.deleting && !employee.deleted, "这位热心市民已删除或正在删除");
-    const previous = (await employee.state()).avatar;
+    const previous = (await employee.profile()).avatar;
     const avatar = id("avatar-");
     await employee.store.files.writeAvatar("employees", employee.employeeId, avatar, data);
-    await employee.update(state => { state.avatar = avatar; });
+    await employee.updateProfile(state => { state.avatar = avatar; });
     if (previous && previous !== avatar) {
       await employee.store.files.removeAvatar("employees", employee.employeeId, previous);
       await employee.store.dropOrphanBlob(previous);
     }
   }
-  return { employeeId: employee.employeeId, avatar: (await employee.state()).avatar || "" };
+  return { employeeId: employee.employeeId, avatar: (await employee.profile()).avatar || "" };
 }
 
 /** An uploaded avatar (PNG/JPEG/WebP/GIF, ≤5MiB) as a 512×512 WebP. */

@@ -166,6 +166,16 @@ const SCHEMA = 6;
  * The schema for either backend. Only key/indexed columns are VARCHAR on MySQL (index length limits); JSON documents
  * are LONGTEXT, timestamps BIGINT, and MySQL tables use utf8mb4 with binary (case-sensitive, like SQLite) collation.
  */
+const EXTRA_INDEXES: ReadonlyArray<readonly [name: string, table: string, sql: string]> = [
+  ["sessions_source_updated", "sessions", "CREATE INDEX sessions_source_updated ON sessions(source,updated)"],
+  ["sessions_employee_updated", "sessions", "CREATE INDEX sessions_employee_updated ON sessions(employee,updated)"],
+  ["sessions_task_updated", "sessions", "CREATE INDEX sessions_task_updated ON sessions(task,updated)"],
+  ["sessions_plain_updated", "sessions", "CREATE INDEX sessions_plain_updated ON sessions(employee,task,updated)"],
+  ["employee_tasks_employee_created", "employee_tasks", "CREATE INDEX employee_tasks_employee_created ON employee_tasks(employee,created,seq)"],
+  ["web_sessions_expires", "web_sessions", "CREATE INDEX web_sessions_expires ON web_sessions(expiresAt)"],
+  ["web_sessions_user_created", "web_sessions", "CREATE INDEX web_sessions_user_created ON web_sessions(userId,createdAt)"],
+  ["token_usage_at", "token_usage", "CREATE INDEX token_usage_at ON token_usage(at)"],
+];
 function schema(d: Dialect) {
   const my = d === "mysql", K = my ? "VARCHAR(255)" : "TEXT", T = my ? "LONGTEXT" : "TEXT", I = my ? "BIGINT" : "INTEGER";
   const auto = my ? "BIGINT AUTO_INCREMENT PRIMARY KEY" : "INTEGER PRIMARY KEY", table = my ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" : "";
@@ -197,6 +207,7 @@ function schema(d: Dialect) {
     `CREATE TABLE blob_user_access(blob_id ${K} NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,user ${K} NOT NULL REFERENCES web_users(id) ON DELETE CASCADE,PRIMARY KEY(blob_id,user))`,
     `CREATE TABLE token_usage(id ${auto},user ${K} NOT NULL,at ${I} NOT NULL,data ${T} NOT NULL)`,
     "CREATE INDEX token_usage_user ON token_usage(user,at)",
+    ...EXTRA_INDEXES.map(([, , sql]) => sql),
   ].map((statement) => (statement.startsWith("CREATE TABLE") ? statement + table : statement));
 }
 
@@ -261,6 +272,7 @@ export class Store {
   /** Screenshots, DOM records and oversized tool results live in files next to the database (see Files). */
   files: Files;
   private rowCache = new Map<string, { max: number; rows: Readonly<Message>[] }>();
+  private tokenUsageReady = false;
   private constructor(readonly db: Db, files: string, private temporary: boolean, fallbackFiles: readonly string[] = []) {
     this.files = new Files(files, fallbackFiles);
   }
@@ -298,12 +310,34 @@ export class Store {
       const version = await this.db.get("SELECT value FROM settings WHERE name='schema'").catch(() => undefined);
       assert(version && Number(version.value) === SCHEMA, "Not a supported Vega database; existing data left unchanged");
       await this.ensureTokenUsageTable();
+      await this.ensureIndexes();
       return;
     }
     await this.db.transaction(async () => {
       for (const statement of schema(this.db.dialect)) await this.db.exec(statement);
       await this.db.run("INSERT INTO settings VALUES(?,?)", ["schema", String(SCHEMA)]);
     });
+    this.tokenUsageReady = true;
+  }
+  private async ensureIndexes() {
+    if (this.db.dialect === "sqlite") {
+      for (const [, , sql] of EXTRA_INDEXES) {
+        await this.db.exec(sql.replace(/^CREATE INDEX /, "CREATE INDEX IF NOT EXISTS "));
+      }
+      return;
+    }
+    const tables = [...new Set(EXTRA_INDEXES.map(([, table]) => table))];
+    const placeholders = tables.map(() => "?").join(",");
+    const rows = await this.db.all(
+      `SELECT index_name name FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name IN (${placeholders})`,
+      tables,
+    );
+    const existing = new Set(rows.map((row) => String(row.name || "").toLowerCase()));
+    for (const [name, , sql] of EXTRA_INDEXES) {
+      if (!existing.has(name.toLowerCase())) {
+        await this.db.exec(sql);
+      }
+    }
   }
   async close() {
     await this.db.close();
@@ -339,6 +373,18 @@ export class Store {
   async object<T = any>(kind: string, key: string): Promise<T | undefined> {
     const r = await this.one("SELECT data FROM objects WHERE kind=? AND id=?", kind, key);
     return r ? JSON.parse(r.data) : undefined;
+  }
+  async objectsByIds<T = any>(kind: string, ids: readonly string[]): Promise<Map<string, T>> {
+    const unique = [...new Set(ids.filter(Boolean))];
+    const out = new Map<string, T>();
+    if (!unique.length) return out;
+    for (let i = 0; i < unique.length; i += 200) {
+      const chunk = unique.slice(i, i + 200);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = (await this.all(`SELECT id,data FROM objects WHERE kind=? AND id IN (${placeholders})`, kind, ...chunk)) as { id: string; data: string }[];
+      for (const row of rows) out.set(row.id, JSON.parse(row.data));
+    }
+    return out;
   }
   async save(kind: string, key: string, value: any) {
     await this.run("INSERT INTO objects VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", kind, key, JSON.stringify(value));
@@ -543,6 +589,18 @@ export class Store {
     assert(row, "Session not found");
     return JSON.parse(row.data);
   }
+  async sessionsByIds(ids: readonly string[]): Promise<Map<string, Session>> {
+    const unique = [...new Set(ids.filter(Boolean))];
+    const out = new Map<string, Session>();
+    if (!unique.length) return out;
+    for (let i = 0; i < unique.length; i += 200) {
+      const chunk = unique.slice(i, i + 200);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = (await this.all(`SELECT id,data FROM sessions WHERE id IN (${placeholders})`, ...chunk)) as { id: string; data: string }[];
+      for (const row of rows) out.set(row.id, JSON.parse(row.data));
+    }
+    return out;
+  }
   async hasSession(key: string) { return !!(await this.one("SELECT 1 FROM sessions WHERE id=?", key)); }
   /** Every session, newest first: a full scan, so server paths use the indexed queries below instead. */
   async sessions(): Promise<Session[]> {
@@ -683,9 +741,9 @@ export class Store {
   async readSeq(user: string, session: string) {
     return (await this.object<{ seq: number }>("read", user + "/" + session))?.seq || 0;
   }
-  async lastViewedAt(user: string, session: string, lastAt: number, unread: number) {
+  async lastViewedAt(user: string, session: string, lastAt: number, unread: number, knownReadSeq?: number) {
     if (!unread) return lastAt;
-    const seq = await this.readSeq(user, session);
+    const seq = knownReadSeq ?? await this.readSeq(user, session);
     return seq ? Math.min((await this.message(session, seq))?.at || 0, Math.max(0, lastAt - 1)) : 0;
   }
   async markRead(user: string, session: string, through?: number) {
@@ -696,8 +754,9 @@ export class Store {
       return Math.max(seq, previous);
     });
   }
-  async unread(user: string, session: string) {
-    let after = await this.readSeq(user, session), count = 0;
+  async unread(user: string, session: string, opts?: { lastSeq?: number; readSeq?: number }) {
+    let after = opts?.readSeq ?? await this.readSeq(user, session), count = 0;
+    if (opts?.lastSeq !== undefined && opts.lastSeq <= after) return 0;
     for (;;) {
       const rows = await this.all("SELECT seq,data FROM messages WHERE session=? AND seq>? ORDER BY seq LIMIT 200", session, after) as any[];
       for (const row of rows) {
@@ -931,16 +990,22 @@ export class Store {
     return rows.map((row) => JSON.parse(row.data) as Session);
   }
   private async ensureTokenUsageTable() {
+    if (this.tokenUsageReady) return;
     const dialect = this.db.dialect;
     const exists = dialect === "sqlite"
       ? await this.one("SELECT name FROM sqlite_schema WHERE type='table' AND name='token_usage'")
       : await this.one("SELECT table_name name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='token_usage'");
-    if (exists) return;
+    if (exists) {
+      this.tokenUsageReady = true;
+      return;
+    }
     const my = dialect === "mysql", K = my ? "VARCHAR(255)" : "TEXT", T = my ? "LONGTEXT" : "TEXT", I = my ? "BIGINT" : "INTEGER";
     const auto = my ? "BIGINT AUTO_INCREMENT PRIMARY KEY" : "INTEGER PRIMARY KEY";
     const table = my ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE utf8mb4_bin" : "";
     await this.db.exec(`CREATE TABLE token_usage(id ${auto},user ${K} NOT NULL,at ${I} NOT NULL,data ${T} NOT NULL)${table}`);
     await this.db.exec("CREATE INDEX token_usage_user ON token_usage(user,at)");
+    await this.db.exec("CREATE INDEX token_usage_at ON token_usage(at)");
+    this.tokenUsageReady = true;
   }
   async recordTokenUsage(row: UsageRow | (RequestUsage & { estimatedNanos?: number })) {
     if (!row.userId) return;

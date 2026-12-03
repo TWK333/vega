@@ -342,52 +342,63 @@ export default defineEventHandler(async (event) => {
       const owner = (ownerId = "") => ({ ownerId, ownerName: usernames.get(ownerId) || ownerId });
       // Each group's 旁白 session too (it belongs to no employee).
       const narrators = groups.filter((g) => g.narrator?.session).map((g) => [g.narrator!.session, g.name] as const);
-      const narratorSessions = (await Promise.all(narrators.map(async ([id, name]) => {
-        if (!await store.hasSession(id)) return;
-        const session = await store.session(id);
-        return { ...session, ...owner(session.ownerId), employeeId: "", employeeName: "旁白 · " + name, taskText: "", kind: "narrator", running: false };
-      }))).filter(Boolean);
-      return [...narratorSessions, ...await Promise.all(sessions.filter((session) => !session.phaseRole).map(async (session) => {
-        const linked = session.taskId ? await store.employeeTask(session.taskId) : undefined;
+      const visibleSessions = sessions.filter((session) => !session.phaseRole);
+      const [narratorMap, tasksById] = await Promise.all([
+        store.sessionsByIds(narrators.map(([id]) => id)),
+        store.employeeTasksByIds(visibleSessions.map((session) => session.taskId || "").filter(Boolean)),
+      ]);
+      const narratorSessions = narrators.flatMap(([id, name]) => {
+        const session = narratorMap.get(id);
+        return session ? [{ ...slimSession(session), ...owner(session.ownerId), employeeId: "", employeeName: "旁白 · " + name, taskText: "", kind: "narrator", running: false }] : [];
+      });
+      return [...narratorSessions, ...visibleSessions.map((session) => {
+        const linked = session.taskId ? tasksById.get(session.taskId) : undefined;
         const employeeId = session.employeeId || linked?.employee || "";
         const profile = profiles.get(employeeId);
-        return { ...session, ...owner(profile?.ownerId || session.ownerId), employeeId, employeeName: profile?.name || "未关联热心市民", taskText: linked?.task.text || "", kind: !session.taskId ? (session.groupId ? "group" : "chat") : linked?.task.computerSession === session.id || session.scene === "computer" ? "computer" : "work", running: engine.active.has(session.id), taskStatus: linked?.task.status };
-      }))];
+        return { ...slimSession(session), ...owner(profile?.ownerId || session.ownerId), employeeId, employeeName: profile?.name || "未关联热心市民", taskText: linked?.task.text || "", kind: !session.taskId ? (session.groupId ? "group" : "chat") : linked?.task.computerSession === session.id || session.scene === "computer" ? "computer" : "work", running: engine.active.has(session.id), taskStatus: linked?.task.status };
+      })];
     }
     if (path[0] === "bootstrap" && method === "GET") {
       // 首次进入时自动创建一位热心市民；失败不阻断登录，下次再试。
       if (user.role !== "viewer")
         await engine.employee.ensureOwned(user.id, user.username).catch((error) => console.warn("[Vega] 自动创建热心市民失败：" + error.message));
-      let cwd = "", cloudError = "";
-      if (user.role !== "viewer") {
-        try { cwd = await cloudFor({ ownerId: user.id })?.cwd() || process.cwd(); }
-        catch (error: any) { cloudError = "云端工作区初始化失败，云端执行已禁止：" + String(error.message); }
-      }
+      const activeKeys = [...engine.active.keys()];
+      const [cwdResult, rawSessions, activeSessions, avatarObj, cfg, runtime] = await Promise.all([
+        user.role === "viewer"
+          ? Promise.resolve({ cwd: "", cloudError: "" })
+          : (async () => {
+              try { return { cwd: await cloudFor({ ownerId: user.id })?.cwd() || process.cwd(), cloudError: "" }; }
+              catch (error: any) { return { cwd: "", cloudError: "云端工作区初始化失败，云端执行已禁止：" + String(error.message) }; }
+            })(),
+        user.role === "admin" ? store.plainSessions() : store.sessionsBy("owner", user.id),
+        store.sessionsByIds(activeKeys),
+        store.object<{ avatar: string }>("user-avatar", user.id),
+        engine.config(),
+        engine.clientsView(user.id),
+      ]);
+      const sessions = rawSessions
+        .filter((s) => !s.taskId && !s.employeeId && !s.groupId && (s.ownerId === user.id || (user.role === "admin" && !s.ownerId)))
+        .map(slimSession);
+      const runningEntries = (await Promise.all(activeKeys.map(async (key) => {
+        const session = activeSessions.get(key);
+        if (!session || session.taskId) return undefined;
+        return (await auth.canRead(user, session)) ? ([key, true] as const) : undefined;
+      }))).filter((entry): entry is readonly [string, true] => !!entry);
       return {
         user,
         // Admins also see unowned conversations; everyone else only their own (indexed by owner).
-        sessions: await filterAsync(user.role === "admin" ? await store.plainSessions() : await store.sessionsBy("owner", user.id),
-          async (s) => !s.taskId && !s.employeeId && !s.groupId && await auth.canRead(user, s)),
-        running: Object.fromEntries(
-          (await filterAsync([...engine.active.keys()], async (key) => {
-            try {
-              const session = await store.session(key);
-              return !session.taskId && await auth.canRead(user, session);
-            } catch {
-              return false;
-            }
-          })).map((id) => [id, true]),
-        ),
-        avatar: (await store.object<{ avatar: string }>("user-avatar", user.id))?.avatar || "",
+        sessions,
+        running: Object.fromEntries(runningEntries),
+        avatar: avatarObj?.avatar || "",
         config:
           user.role === "admin"
-            ? maskedConfig(await engine.config())
-            : { model: (await engine.config()).model, provider: {} },
+            ? maskedConfig(cfg)
+            : { model: cfg.model, provider: {} },
         cloudIsolated: cloudEnabled(),
-        cwd,
-        ...(cloudError ? { cloudError } : {}),
+        cwd: cwdResult.cwd,
+        ...(cwdResult.cloudError ? { cloudError: cwdResult.cloudError } : {}),
         clients: engine.localAgents.list(user.id),
-        runtime: await engine.clientsView(user.id),
+        runtime,
         stack: {
           frontend: "Vue 3.6 Vapor",
           backend: "Nitro",
@@ -501,15 +512,28 @@ export default defineEventHandler(async (event) => {
     }
     if (path[0] === "employees") {
       if (path.length === 1) {
-        if (method === "GET") return await Promise.all((await filterAsync(await engine.employee.all(), (employee) => employee.accessible(user))).map(async (employee) => {
-          const s = await employee.profile();
-          const [counts, unread, canManage] = await Promise.all([
-            store.employeeTaskCounts(employee.employeeId),
-            s.chatSession ? store.unread(user.id, s.chatSession) : Promise.resolve(0),
-            employee.manageable(user),
-          ]);
-          return { id: s.id, name: s.name, avatar: s.avatar || "", instruction: s.instruction, ownerId: s.ownerId, mine: s.ownerId === user.id, sleeping: Boolean(s.sleeping), chatSession: s.chatSession || "", unread, canManage, ...counts };
-        }));
+        if (method === "GET") {
+          const allEmployees = await engine.employee.all();
+          const profiles = (await Promise.all(allEmployees.map(async (employee) => {
+            try {
+              const s = await employee.profile();
+              return s.ownerId === user.id ? { employee, s } : undefined;
+            } catch {
+              return undefined;
+            }
+          }))).filter((item): item is NonNullable<typeof item> => !!item);
+          const readKeys = profiles.map(({ s }) => s.chatSession ? user.id + "/" + s.chatSession : "").filter(Boolean);
+          const readMarkers = await store.objectsByIds<{ seq: number }>("read", readKeys);
+          const canManage = user.role !== "viewer";
+          return await Promise.all(profiles.map(async ({ employee, s }) => {
+            const readSeq = s.chatSession ? (readMarkers.get(user.id + "/" + s.chatSession)?.seq || 0) : 0;
+            const [counts, unread] = await Promise.all([
+              store.employeeTaskCounts(employee.employeeId),
+              s.chatSession ? store.unread(user.id, s.chatSession, { readSeq }) : Promise.resolve(0),
+            ]);
+            return { id: s.id, name: s.name, avatar: s.avatar || "", instruction: s.instruction, ownerId: s.ownerId, mine: true, sleeping: Boolean(s.sleeping), chatSession: s.chatSession || "", unread, canManage, ...counts };
+          }));
+        }
         if (method === "POST") {
           check(user.role !== "viewer", 403, "Execution permission required");
           return await engine.employee.create(a, user.id);
@@ -598,7 +622,8 @@ export default defineEventHandler(async (event) => {
           }
           check(bytes, 404, "Avatar not found");
           setHeader(event, "Content-Type", "image/webp");
-          setHeader(event, "Cache-Control", "private, max-age=86400");
+          const versioned = getRequestURL(event).searchParams.get("v") === avatarId;
+          setHeader(event, "Cache-Control", versioned ? "private, max-age=31536000, immutable" : "private, max-age=86400");
           return send(event, bytes!);
         }
         if (method === "POST") {
@@ -664,11 +689,13 @@ export default defineEventHandler(async (event) => {
         const query = getRequestURL(event).searchParams;
         if (query.get("visit") === "1") void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
         const session = await employee.chat(user.id);
+        const fullExport = !query.has("limit") && !query.has("before") && !query.has("after");
         const [history, moodWeather] = await Promise.all([
           chatHistory(store, session.id, query),
           employeeMoodWeather(store, employee.employeeId, profile.ownerId, user.id).catch(() => undefined),
         ]);
-        return { session, ...history, running: engine.active.has(session.id), ...(moodWeather ? { moodWeather } : {}) };
+        const messages = fullExport ? history.messages : history.messages.map(slimMessage);
+        return { session: fullExport ? session : slimSession(session), ...history, messages, running: engine.active.has(session.id), ...(moodWeather ? { moodWeather } : {}) };
       }
       if (path[2] === "messages" && method === "POST") {
         check(a.clientMessageId === undefined || (typeof a.clientMessageId === "string" && /^[a-zA-Z0-9_-]{16,80}$/.test(a.clientMessageId)), 400, "Invalid message ID");
@@ -767,11 +794,9 @@ export default defineEventHandler(async (event) => {
       if (path.length === 2 && method === "GET") {
         const query = getRequestURL(event).searchParams;
         if (query.get("visit") === "1" && query.get("passive") !== "1") void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
-        const [state, canManage, canConfigure] = await Promise.all([
-          employee.state(),
-          employee.manageable(user),
-          canConfigureEmployee(employee, user),
-        ]);
+        const state = await employee.state({ runs: query.get("runs") === "1" });
+        const canManage = user.role !== "viewer" && state.ownerId === user.id;
+        const canConfigure = !!user.id && canManage;
         const { enabled, workStart, workEnd, ...visible } = state;
         const tasks = query.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks;
         return { ...visible, tasks, canManage, canConfigure, executionClients: canManage ? engine.localAgents.list(state.ownerId || user.id) : [], busy: [...employee.busy.keys()], chatRunning: !!state.chatSession && engine.active.has(state.chatSession) };
@@ -954,7 +979,8 @@ export default defineEventHandler(async (event) => {
       }
       check(bytes, 404, "Avatar not found");
       setHeader(event, "Content-Type", "image/webp");
-      setHeader(event, "Cache-Control", "private, max-age=86400");
+      const versioned = getRequestURL(event).searchParams.get("v") === avatarId;
+      setHeader(event, "Cache-Control", versioned ? "private, max-age=31536000, immutable" : "private, max-age=86400");
       return send(event, bytes!);
     }
     if (path[0] === "groups") return await groupRoute(path, method, a, user, getRequestURL(event).searchParams);
@@ -1086,19 +1112,23 @@ export default defineEventHandler(async (event) => {
       const summary = await store.tokenUsageSummary({ userId, from, to }),
         tasks = await store.tokenUsageTasks({ userId, from, to, page: Number(query.get("page")) || 1 });
       // The filter lists account names, not opaque ids; only administrators may see other accounts at all.
-      const names = new Map((await store.all("SELECT id,username FROM web_users")).map((row) => [String(row.id), String(row.username)]));
-      const employeeIds = [...new Set(tasks.tasks.map((row) => row.employee).filter(Boolean))],
-        employees = new Map<string, string>();
-      for (const id of employeeIds)
-        employees.set(id, await engine.employee.for(id).then((item) => item.profile()).then((profile) => profile.name, () => ""));
-      const rows = await Promise.all(tasks.tasks.map(async (row) => ({
+      const employeeIds = [...new Set(tasks.tasks.map((row) => row.employee).filter(Boolean))];
+      const taskIds = [...new Set(tasks.tasks.map((row) => row.task).filter((id) => Boolean(id) && id !== THOUGHTS_USAGE_TASK))];
+      const [userRows, employeeEntries, tasksById] = await Promise.all([
+        store.all("SELECT id,username FROM web_users"),
+        Promise.all(employeeIds.map(async (id) => [id, await engine.employee.for(id).then((item) => item.profile()).then((profile) => profile.name, () => "")] as const)),
+        store.employeeTasksByIds(taskIds),
+      ]);
+      const names = new Map(userRows.map((row) => [String(row.id), String(row.username)]));
+      const employees = new Map<string, string>(employeeEntries);
+      const rows = tasks.tasks.map((row) => ({
         ...row,
         userName: names.get(row.user) || row.user,
         employeeName: employees.get(row.employee) || "",
         text: row.task === THOUGHTS_USAGE_TASK
           ? "思绪"
-          : String(row.task ? (await store.employeeTask(row.task))?.task?.text || "" : "").slice(0, 200),
-      })));
+          : String(row.task ? tasksById.get(row.task)?.task?.text || "" : "").slice(0, 200),
+      }));
       return {
         ...summary,
         users: (user.role === "admin" ? summary.users : [user.id]).map((id) => ({ id, name: names.get(id) || id })),
@@ -1315,24 +1345,37 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
     return { data: Buffer.from(blob.data).toString("base64") };
   }
   if (op === "threads") {
-    const employees = await Promise.all((await filterAsync(await engine.employee.all(), (employee) => employee.accessible(user))).map(async (employee) => {
-      const s = await employee.profile();
-      const [counts, last, unread] = await Promise.all([
+    const [allEmployees, groupList] = await Promise.all([engine.employee.all(), engine.groups.list(user)]);
+    const mine = (await Promise.all(allEmployees.map(async (employee) => {
+      try {
+        const s = await employee.profile();
+        return s.ownerId === user.id ? { employee, s } : undefined;
+      } catch {
+        return undefined;
+      }
+    }))).filter((item): item is NonNullable<typeof item> => !!item);
+    const readMarkers = await store.objectsByIds<{ seq: number }>(
+      "read",
+      mine.map(({ s }) => s.chatSession ? user.id + "/" + s.chatSession : "").filter(Boolean),
+    );
+    const employees = await Promise.all(mine.map(async ({ employee, s }) => {
+      const readSeq = s.chatSession ? (readMarkers.get(user.id + "/" + s.chatSession)?.seq || 0) : 0;
+      const [counts, last] = await Promise.all([
         store.employeeTaskCounts(employee.employeeId),
         s.chatSession ? store.lastMessage(s.chatSession) : Promise.resolve(undefined),
-        s.chatSession ? store.unread(user.id, s.chatSession) : Promise.resolve(0),
       ]);
       const lastAt = last?.at || 0;
+      const unread = s.chatSession ? await store.unread(user.id, s.chatSession, { lastSeq: last?.seq ?? 0, readSeq }) : 0;
       return {
-        thread: "employee:" + s.id, kind: "employee", id: s.id, name: s.name, avatar: s.avatar || "", mine: s.ownerId === user.id, sleeping: Boolean(s.sleeping),
-        unread, lastViewedAt: s.chatSession ? await store.lastViewedAt(user.id, s.chatSession, lastAt, unread) : lastAt,
+        thread: "employee:" + s.id, kind: "employee", id: s.id, name: s.name, avatar: s.avatar || "", mine: true, sleeping: Boolean(s.sleeping),
+        unread, lastViewedAt: s.chatSession ? await store.lastViewedAt(user.id, s.chatSession, lastAt, unread, readSeq) : lastAt,
         running: !!s.chatSession && engine.active.has(s.chatSession),
         runningTasks: counts.runningTasks,
         attention: counts.attentionTasks,
         lastText: last ? String(last.text || "").slice(0, 60) : "", lastAt,
       };
     }));
-    const groups = (await engine.groups.list(user)).map((g) => ({
+    const groups = groupList.map((g) => ({
       thread: "group:" + g.id, kind: "group", id: g.id, name: g.name,
       users: g.users?.length || 0, employees: g.employees?.length || 0,
       unread: g.unread, lastViewedAt: g.lastViewedAt, running: Array.isArray(g.running) && g.running.length > 0,
@@ -1358,24 +1401,36 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
       const session = await employee.chat(user.id);
       if (receiptFor !== undefined) return receipt(session.id, receiptFor);
       if (a.visit === true) void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
-      const page = await chatHistory(store, session.id, query);
+      const [page, profile, readSeq] = await Promise.all([
+        chatHistory(store, session.id, query),
+        employee.profile(),
+        store.readSeq(user.id, session.id),
+      ]);
       // 待确认气泡里的任务状态会随作答翻转：返回前把它刷成当前值，面板按它决定还能不能点。
-      const live = new Map((await employee.state()).tasks.map((task) => [task.id, task.status]));
-      for (const message of page.messages || [])
-        for (const task of message.tasks || [])
-          if (live.has(task.id)) task.status = live.get(task.id)!;
-      const state = await employee.state();
-      return { thread, title: state.name, avatar: state.avatar || "", running: engine.active.has(session.id), readSeq: await store.readSeq(user.id, session.id), ...page };
+      const taskIds = (page.messages || []).flatMap((message) => (message.tasks || []).map((task: { id: string }) => task.id)).filter(Boolean);
+      if (taskIds.length) {
+        const live = await store.employeeTasksByIds(taskIds);
+        for (const message of page.messages || [])
+          for (const task of message.tasks || []) {
+            const found = live.get(task.id);
+            if (found && found.employee === employee.employeeId) task.status = found.task.status;
+          }
+      }
+      return { thread, title: profile.name, avatar: profile.avatar || "", running: engine.active.has(session.id), readSeq, ...page, messages: (page.messages || []).map(slimMessage) };
     }
     const group = await engine.groups.mine(user, id);
     if (receiptFor !== undefined) return receipt(group.session, receiptFor);
     // 群聊作者头像是预设字符串（pixel:role:color 或旧 bot:shape:color），给面板解析成像素小人；key 为 kind:id。
-    const view = await engine.groups.view(group, user);
+    const [view, readSeq, page] = await Promise.all([
+      engine.groups.view(group, user, { includeMoodWeather: false }),
+      store.readSeq(user.id, group.session),
+      chatHistory(store, group.session, query),
+    ]);
     const authors = Object.fromEntries([
       ...(view.employees || []).map((p) => ["employee:" + p.id, { avatar: p.avatar || "" }]),
       ...(view.users || []).map((p) => ["user:" + p.id, { avatar: p.avatar || "" }]),
     ]);
-    return { thread, title: group.name, authors, running: Object.values(group.memberSessions || {}).some((s) => engine.active.has(String(s))), readSeq: await store.readSeq(user.id, group.session), ...await chatHistory(store, group.session, query) };
+    return { thread, title: group.name, authors, running: Object.values(group.memberSessions || {}).some((s) => engine.active.has(String(s))), readSeq, ...page, messages: (page.messages || []).map(slimMessage) };
   }
   if (op === "read") {
     assert(a.through === undefined || Number.isSafeInteger(a.through) && a.through >= 0, "Invalid read cursor");
@@ -1439,6 +1494,7 @@ async function groupRoute(path: string[], method: string, a: Obj, user: { id: st
     const group = await groups.mine(user, id);
     if (method === "GET") {
       const topicTaskId = query.get("topicTaskId");
+      const fullExport = !query.has("limit") && !query.has("before") && !query.has("after");
       const scoped = topicTaskId === null ? undefined : await groups.topicMessages(group, topicTaskId);
       const page = await chatHistory(store, group.session, query, scoped);
       const [view, taskStatus, taskMeta] = await Promise.all([
@@ -1447,7 +1503,8 @@ async function groupRoute(path: string[], method: string, a: Obj, user: { id: st
         groups.taskMeta(group, page.messages),
       ]);
       for (const [taskId, info] of Object.entries(taskMeta)) if (!(taskId in taskStatus)) taskStatus[taskId] = info.status;
-      return { ...page, group: view, taskStatus, taskMeta };
+      const messages = fullExport ? page.messages : page.messages.map(slimMessage);
+      return { ...page, messages, group: view, taskStatus, taskMeta };
     }
     if (method === "POST") {
       const input = await inputMessage({ text: typeof a.text === "string" ? a.text : "", images: a.images, files: a.files, quoteSeq: a.quoteSeq }, store, group.session, user.id);

@@ -637,7 +637,7 @@ function toast(text) {
   notice.value = text;
 }
 async function bootstrap() {
-  const b = await api("/bootstrap");
+  const [b] = await Promise.all([api("/bootstrap"), loadGroups()]);
   sessions.value = (b.sessions || []).filter((session) => !session.taskId);
   running.value = b.running || {};
   onlineClients.value = b.clients || [];
@@ -646,7 +646,6 @@ async function bootstrap() {
   user.value = { ...b.user, avatar: b.avatar || "", cloudIsolated: b.cloudIsolated };
   if (b.cloudError) error.value = b.cloudError;
   if (!project.value || (b.cloudIsolated && project.value !== b.cwd && !project.value.startsWith(b.cwd + "/"))) project.value = b.cwd;
-  await loadGroups();
   return b;
 }
 async function loadGroups() {
@@ -674,13 +673,14 @@ async function enter(result) {
   closed = false;
   authenticated.value = true;
   void connectEvents();
+  const modelsPromise = loadModels();
   await bootstrap();
   if (isAdmin.value) startPresence();
   // Open the page in the address bar: an employee link is checked against the visible list by loadEmployee.
   const route = parseRoute(window.location.href);
   routeReady = false;
   if (route.employee) selectedEmployee.value = route.employee;
-  await Promise.all([loadModels(), refreshEmployee()]);
+  await Promise.all([modelsPromise, refreshEmployee()]);
   await applyRoute(route);
   try {
     const pending = JSON.parse(
@@ -1230,7 +1230,7 @@ function prepareEmployee(id) {
   if (employee.value.id !== id)
     employee.value = { ...entry, canManage: false, tasks: undefined, memories: [], runs: [] };
 }
-async function loadEmployee(passive = false) {
+async function loadEmployee(passive = false, forceReplace = false) {
   if (!user.value) return;
   const owner = user.value.id, request = ++employeeLoadVersion, includeOutputs = employeeTab.value === "tasks";
   const list = await api("/employees");
@@ -1253,7 +1253,7 @@ async function loadEmployee(passive = false) {
   const data = await api(`/employees/${id}${params.length ? "?" + params.join("&") : ""}`);
   if (user.value?.id !== owner || selectedEmployee.value !== id || request !== employeeLoadVersion || includeOutputs !== (employeeTab.value === "tasks")) return;
   employeeSessionVersion.value++;
-  if (employeeTab.value !== "settings" || employee.value.id !== id) employee.value = data;
+  if (forceReplace || employeeTab.value !== "settings" || employee.value.id !== id) employee.value = data;
   else { employee.value.tasks = data.tasks; employee.value.busy = data.busy; employee.value.chatRunning = data.chatRunning; employee.value.executionClients = data.executionClients; employee.value.execution = data.execution; employee.value.avatar = data.avatar; employee.value.runtime = data.runtime; }
 }
 
@@ -1563,9 +1563,9 @@ async function employeeAction(data) {
   await loadEmployee();
   return result;
 }
-async function control(data) {
+async function control(data, opts = {}) {
   await employeeApi("/employee/control", "POST", data);
-  await loadEmployee();
+  await loadEmployee(false, opts.forceReplace === true);
 }
 async function saveMemory(data) {
   return attempt(async () => {
@@ -1588,17 +1588,14 @@ function memorySearch(data) {
 }
 async function saveEmployeeSettings() {
   if (employeeSaving.value) return;
-  const id = employee.value.id;
   employeeSaving.value = true;
   try { await attempt(async () => {
     await control({
       action: "settings",
       name: employee.value.name,
       instruction: employee.value.instruction,
-    });
+    }, { forceReplace: true });
     toast("热心市民的设置已保存");
-    const updated = await api(`/employees/${id}?stepSummaries=1`);
-    if (selectedEmployee.value === id) employee.value = updated;
   }); } finally { employeeSaving.value = false; }
 }
 async function toggleEmployeeSleep(next) {
@@ -1606,11 +1603,9 @@ async function toggleEmployeeSleep(next) {
   const id = employee.value.id;
   employeeSleepSaving.value = true;
   try { await attempt(async () => {
-    await control({ action: "settings", sleeping: !!next });
+    await control({ action: "settings", sleeping: !!next }, { forceReplace: true });
     const entry = employees.value.find((e) => e.id === id);
     if (entry) entry.sleeping = !!next;
-    const updated = await api(`/employees/${id}?stepSummaries=1`);
-    if (selectedEmployee.value === id) employee.value = updated;
     thoughtsRevision.value++;
     toast(next ? "已开启睡眠模式，所有功能已暂停" : "已关闭睡眠模式，热心市民已唤醒");
   }); } finally { employeeSleepSaving.value = false; }

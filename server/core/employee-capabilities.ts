@@ -109,8 +109,8 @@ export async function employeeCapabilities(
     } else {
       names = Object.keys(saved);
     }
-    const state = await employee.state();
-    const cloud = cloudFor({ ownerId: state.ownerId || user.id, localAgent: false });
+    const profile = await employee.profile();
+    const cloud = cloudFor({ ownerId: profile.ownerId || user.id, localAgent: false });
     const cwd = cloud ? "" : process.cwd();
     const oauthRuntime = createMcpOAuthRuntime(store, id, () => options.onMcpChanged?.(id));
     const results: Record<string, McpServerTestResult> = {};

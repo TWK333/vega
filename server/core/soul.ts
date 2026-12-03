@@ -480,6 +480,42 @@ export async function employeeMoodWeather(
   return moodToWeather(mood.id);
 }
 
+/** Batch variant of employeeMoodWeather for group views: fetches souls and bonds in two IN queries instead of 2N queries. */
+export async function employeeMoodWeathers(
+  store: Store,
+  employees: readonly { id: string; ownerId?: string }[],
+  viewerUserId?: string,
+  now = Date.now(),
+): Promise<Map<string, MoodWeatherId>> {
+  const out = new Map<string, MoodWeatherId>();
+  if (!employees.length) return out;
+  const ids = [...new Set(employees.map((e) => e.id).filter(Boolean))];
+  const peerKey = viewerUserId ? peerKeyForUser(viewerUserId) : "";
+  const bondIds = peerKey ? ids.map((id) => bondStorageId(id, peerKey)) : [];
+  const [souls, bonds] = await Promise.all([
+    store.objectsByIds<EmployeeSoul>(SOUL_KIND, ids),
+    bondIds.length ? store.objectsByIds<EmployeeBond>(BOND_KIND, bondIds) : Promise.resolve(new Map<string, EmployeeBond>()),
+  ]);
+  for (const { id: employeeId, ownerId } of employees) {
+    if (!employeeId || out.has(employeeId)) continue;
+    let soul = souls.get(employeeId);
+    if (!soul || soul.version !== 1 || !PERSONALITIES[soul.personality]) {
+      soul = rollSoul(employeeId, now);
+      await store.save(SOUL_KIND, employeeId, soul);
+      souls.set(employeeId, soul);
+    }
+    const bond = peerKey ? bonds.get(bondStorageId(employeeId, peerKey)) : undefined;
+    const effectiveBond = bond?.version === 1 ? bond : undefined;
+    const mood = resolveEffectiveMood(
+      soul,
+      effectiveBond ?? (viewerUserId && ownerId && viewerUserId === ownerId ? createBond(employeeId, viewerUserId, true, now) : undefined),
+      now,
+    );
+    out.set(employeeId, moodToWeather(mood.id));
+  }
+  return out;
+}
+
 const MOOD_CUES: Record<MoodId, { subtle: string; moderate: string; vivid: string }> = {
   excited: {
     subtle: "眼下兴致颇高，语气比平时略微轻快。",

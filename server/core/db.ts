@@ -121,8 +121,15 @@ const SQLITE_WORKER = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { DatabaseSync } = require("node:sqlite");
 const db = new DatabaseSync(workerData.path), statements = new Map();
-db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
-const prepare = (sql) => { let s = statements.get(sql); if (!s) statements.set(sql, s = db.prepare(sql)); return s; };
+db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000");
+const prepare = (sql) => {
+  let s = statements.get(sql);
+  if (s) return s;
+  if (statements.size >= 512) statements.delete(statements.keys().next().value);
+  s = db.prepare(sql);
+  statements.set(sql, s);
+  return s;
+};
 parentPort.on("message", ({ id, op, sql, params }) => {
   try {
     let value;

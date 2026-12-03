@@ -151,10 +151,22 @@ export class TaskHandoffs {
       }
     }
   }
+  private async employeeProfile(employee: Employee) {
+    return typeof employee.profile === "function" ? await employee.profile() : await employee.state({ runs: false });
+  }
+  private async loadTask(employee: Employee, taskId: string): Promise<{ task: Task; ownerId?: string; handoffPolicy?: HandoffPolicy }> {
+    if (typeof employee.findTask === "function" && typeof employee.profile === "function") {
+      const [profile, task] = await Promise.all([employee.profile(), employee.findTask(taskId)]);
+      assert(task, "Task not found");
+      return { task, ownerId: profile.ownerId, handoffPolicy: profile.handoffPolicy as HandoffPolicy | undefined };
+    }
+    const state = await employee.state({ runs: false });
+    return { task: employee.task(state, taskId), ownerId: state.ownerId, handoffPolicy: state.handoffPolicy as HandoffPolicy | undefined };
+  }
   async policy(employeeId: string): Promise<HandoffPolicy> {
     const employee = await this.deps.employeeFor(employeeId);
-    const state = await employee.state({ runs: false });
-    return (state.handoffPolicy as HandoffPolicy) || {};
+    const profile = await this.employeeProfile(employee);
+    return (profile.handoffPolicy as HandoffPolicy) || {};
   }
   async configure(employeeId: string, input: Obj) {
     const current = await this.policy(employeeId);
@@ -174,7 +186,8 @@ export class TaskHandoffs {
     };
     assert(!next.prepare || next.prepare.length <= 2000, "环境准备命令太长（上限 2000 字）");
     const employee = await this.deps.employeeFor(employeeId);
-    await employee.update((state) => {
+    const savePolicy = typeof employee.updateProfile === "function" ? employee.updateProfile.bind(employee) : employee.update.bind(employee);
+    await savePolicy((state: any) => {
       state.handoffPolicy = next;
       return state;
     });
@@ -189,17 +202,15 @@ export class TaskHandoffs {
   }
   async status(employeeId: string, taskId: string) {
     const employee = await this.deps.employeeFor(employeeId);
-    const state = await employee.state({ runs: false });
-    const task = employee.task(state, taskId);
-    const record = await this.record(taskId);
+    const [{ task, ownerId }, record] = await Promise.all([this.loadTask(employee, taskId), this.record(taskId)]);
     const clientId = task.execution?.clientId;
-    const online = !!clientId && !!this.deps.agents.active(state.ownerId, clientId);
+    const online = !!clientId && !!this.deps.agents.active(ownerId, clientId);
     return {
       taskId,
       where: task.execution?.localAgent ? "local" : "cloud",
       clientId,
       clientOnline: online,
-      cloudReady: !!this.deps.cloud(state.ownerId || task.execution?.ownerId || ""),
+      cloudReady: !!this.deps.cloud(ownerId || task.execution?.ownerId || ""),
       record,
       note: record?.note || "",
     };
@@ -208,14 +219,13 @@ export class TaskHandoffs {
   async toCloud(employeeId: string, taskId: string, opts: Obj = {}) {
     return this.exclusive(taskId, async () => {
       const employee = await this.deps.employeeFor(employeeId);
-      let state = await employee.state({ runs: false });
-      const task = employee.task(state, taskId);
+      const { task, ownerId: profileOwnerId, handoffPolicy } = await this.loadTask(employee, taskId);
       assert(!ended(task.status), "任务已结束，不需要交接");
       assert(!this.running(task), "任务这一轮还在执行；等这一步结束或先停止任务再交接");
-      const ownerId = state.ownerId || task.execution?.ownerId || task.owner?.token || "";
+      const ownerId = profileOwnerId || task.execution?.ownerId || task.owner?.token || "";
       const cloud = this.deps.cloud(ownerId);
       assert(cloud, "未启用云端隔离，无法交接到云端");
-      const policy = await this.policy(employeeId);
+      const policy = handoffPolicy || {};
       assert(policy.enabled !== false, "接力未启用");
       const record = (await this.record(taskId)) || this.fresh(taskId, employeeId, ownerId, "manual");
       const clientId = task.execution?.clientId;
@@ -309,7 +319,7 @@ export class TaskHandoffs {
       // 恢复在交接之后：执行权已在云端，页面停在授权站点上，下一次观察直接看到真实结果。
       if (next.browser && next.browserSites?.length) {
         try {
-          const fresh = employee.task(await employee.state({ runs: false }), taskId);
+          const fresh = (await this.loadTask(employee, taskId)).task;
           const remote = await this.browserChrome(fresh, "cloud");
           if (!remote) next.browserNote = browserNote + "；云端浏览器不可用，登录态未恢复";
           else {
@@ -333,13 +343,12 @@ export class TaskHandoffs {
   async toLocal(employeeId: string, taskId: string, opts: Obj = {}) {
     return this.exclusive(taskId, async () => {
       const employee = await this.deps.employeeFor(employeeId);
-      const state = await employee.state({ runs: false });
-      const task = employee.task(state, taskId);
-      assert((await this.policy(employeeId)).enabled !== false, "接力未启用");
+      const { task, ownerId: profileOwnerId, handoffPolicy } = await this.loadTask(employee, taskId);
+      assert((handoffPolicy || {}).enabled !== false, "接力未启用");
       assert(!["done", "sealed"].includes(task.status), "任务已完成或封存，不能交接");
       assert(!task.execution?.localAgent, "任务已经在本机执行");
       assert(!this.running(task) && !employee.busy?.has(taskId), "任务这一轮还在执行；等这一步结束或再交接");
-      const ownerId = state.ownerId || task.execution?.ownerId || task.owner?.token || "";
+      const ownerId = profileOwnerId || task.execution?.ownerId || task.owner?.token || "";
       const record = await this.record(taskId);
       const clientId = String(opts.clientId || record?.clientId || task.execution?.clientId || "");
       const agent = clientId ? this.deps.agents.active(ownerId, clientId) : this.deps.agents.active(ownerId);
@@ -408,8 +417,9 @@ export class TaskHandoffs {
   /** 设备回连：自动接到云端执行的任务，若它的工作区在这台回连的设备上，就搬回本机继续（手动交接的仍由用户决定，运行中的等这一轮结束）。 */
   async backHome(ownerId?: string) {
     for (const employee of await this.deps.employees()) {
+      const profile = await this.employeeProfile(employee);
+      if ((ownerId && profile.ownerId !== ownerId) || profile.sleeping) continue;
       const state = await employee.state({ runs: false });
-      if ((ownerId && state.ownerId !== ownerId) || state.sleeping) continue;
       for (const task of state.tasks) {
         if (ended(task.status)) continue;
         const record = await this.record(task.id);
@@ -428,8 +438,9 @@ export class TaskHandoffs {
   async syncBack(clientId: string, ownerId?: string) {
     const employees = await this.deps.employees();
     for (const employee of employees) {
+      const profile = await this.employeeProfile(employee);
+      if ((ownerId && profile.ownerId !== ownerId) || profile.sleeping) continue;
       const state = await employee.state({ runs: false });
-      if ((ownerId && state.ownerId !== ownerId) || state.sleeping) continue;
       for (const task of state.tasks) {
         if (ended(task.status)) continue;
         const record = await this.record(task.id);
@@ -474,7 +485,7 @@ export class TaskHandoffs {
     const targetLocal = !!session.localBrowser;
     const targetClient = session.browserClientId || session.clientId || "";
     return this.exclusive("browser:" + taskId, async () => {
-      const task = employee.task(await employee.state({ runs: false }), taskId);
+      const { task } = await this.loadTask(employee, taskId);
       if (task.browserSyncedAt && task.browserSyncVersion === 2) return;
       const ownerId = task.execution?.ownerId || task.owner?.token || "";
       const target = await this.browserChrome(task, targetLocal ? "local" : "cloud");
@@ -550,11 +561,12 @@ export class TaskHandoffs {
     const done = { tasks: 0, failed: [] as { taskId: string; error: string }[] };
     const employees = await this.deps.employees();
     for (const employee of employees) {
-      const state = await employee.state({ runs: false });
-      if ((ownerId && state.ownerId !== ownerId) || state.sleeping) continue;
-      const policy = await this.policy(employee.employeeId);
+      const profile = await this.employeeProfile(employee);
+      if ((ownerId && profile.ownerId !== ownerId) || profile.sleeping) continue;
+      const policy = (profile.handoffPolicy as HandoffPolicy) || {};
       // 默认接管：客户端退出或改到服务端优先后就在云端继续，不需要先配置开关。
       if (policy.auto === false || policy.enabled === false) continue;
+      const state = await employee.state({ runs: false });
       for (const task of state.tasks) {
         if (ended(task.status) || task.deviceOnly || task.execution?.localAgent !== true || task.execution?.clientId !== clientId) continue;
         const record = await this.record(task.id);
@@ -590,8 +602,9 @@ export class TaskHandoffs {
     this.settled.set(userId, Date.now());
     const clientIds = new Set<string>();
     for (const employee of await this.deps.employees()) {
+      const profile = await this.employeeProfile(employee);
+      if (profile.ownerId !== userId) continue;
       const state = await employee.state({ runs: false });
-      if (state.ownerId !== userId) continue;
       for (const task of state.tasks) if (task.execution?.clientId) clientIds.add(task.execution.clientId);
     }
     for (const record of (await this.deps.store.objects<HandoffRecord>(RECORD)) || [])
@@ -707,11 +720,10 @@ export class TaskHandoffs {
   async checkpoint(employeeId: string, taskId: string, opts: { note?: string } = {}) {
     return this.exclusive(taskId, async () => {
       const employee = await this.deps.employeeFor(employeeId);
-      const state = await employee.state({ runs: false });
-      const task = employee.task(state, taskId);
+      const { task, ownerId: profileOwnerId } = await this.loadTask(employee, taskId);
       if (["done", "failed", "cancelled", "sealed"].includes(task.status)) return;
       if (task.execution?.localAgent !== true) return;
-      const ownerId = state.ownerId || task.execution?.ownerId || task.owner?.token || "";
+      const ownerId = profileOwnerId || task.execution?.ownerId || task.owner?.token || "";
       const clientId = task.execution?.clientId || "";
       if (!ownerId || !clientId) return;
       const cloud = this.deps.cloud(ownerId);

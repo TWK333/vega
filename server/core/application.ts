@@ -101,7 +101,7 @@ export async function employeeLive(employeeId?: string) {
   const application = app();
   if (!employeeId) return application.browserLive;
   const employee = await application.engine.employee.for(employeeId);
-  const ownerId = (await employee.state()).ownerId;
+  const ownerId = (await employee.profile()).ownerId;
   const profileKey = application.engine.browserProfileKey(ownerId);
   // One live session per owner profile; employees of the same user share it.
   let live = application.employeeLives.get(profileKey);

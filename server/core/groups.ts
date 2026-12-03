@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { quoteOf, type ChatTaskRef } from "../../shared/chat-quote";
 import { searchTasks as searchTaskEntries, type TaskSearchEntry, type TaskSearchStatusFilter } from "../../shared/task-search";
 import { NEW_TASK_NOTICE, newCommand } from "./new-session";
-import { employeeMoodWeather, observeUserMessage } from "./soul";
+import { employeeMoodWeathers, observeUserMessage } from "./soul";
 
 /**
  * 群聊: users and their employees working together. Any user in a group can talk to and @ any employee in it; each
@@ -137,21 +137,23 @@ export class Groups {
     for (const person of profiles) if (person) out.push(person);
     return out;
   }
-  async view(group: Group, viewer: Viewer) {
+  async view(group: Group, viewer: Viewer, opts?: { includeMoodWeather?: boolean }) {
     const [people, last] = await Promise.all([this.people(group), this.store.lastMessage(group.session)]);
     const names = new Map(people.filter((p) => p.kind === "user").map((p) => [p.id, p.name]));
-    const employees = await Promise.all(
-      people.filter((p) => p.kind === "employee").map(async ({ id, name, avatar, ownerId, sleeping }) => ({
-        id,
-        name,
-        avatar,
-        ownerId,
-        ownerName: names.get(ownerId!) || "",
-        mine: ownerId === viewer.id,
-        sleeping: Boolean(sleeping),
-        moodWeather: await employeeMoodWeather(this.store, id, ownerId, viewer.id).catch(() => undefined),
-      })),
-    );
+    const memberEmployees = people.filter((p) => p.kind === "employee");
+    const weathers = opts?.includeMoodWeather === false
+      ? new Map<string, string>()
+      : await employeeMoodWeathers(this.store, memberEmployees, viewer.id).catch(() => new Map<string, string>());
+    const employees = memberEmployees.map(({ id, name, avatar, ownerId, sleeping }) => ({
+      id,
+      name,
+      avatar,
+      ownerId,
+      ownerName: names.get(ownerId!) || "",
+      mine: ownerId === viewer.id,
+      sleeping: Boolean(sleeping),
+      ...(weathers.has(id) ? { moodWeather: weathers.get(id) } : {}),
+    }));
     return {
       id: group.id, name: group.name, bulletin: group.bulletin, creatorId: group.creatorId, isCreator: group.creatorId === viewer.id,
       users: people.filter((p) => p.kind === "user").map(({ id, name, avatar }) => ({ id, name, avatar })),
@@ -163,9 +165,27 @@ export class Groups {
   }
   async list(viewer: Viewer) {
     const mine = (await this.all()).filter((g) => g.users.includes(viewer.id));
+    if (!mine.length) return [];
+    const readMarkers = await this.store.objectsByIds<{ seq: number }>("read", mine.map((g) => viewer.id + "/" + g.session));
     return (await Promise.all(mine.map(async (g) => {
-      const view = await this.view(g, viewer), unread = await this.store.unread(viewer.id, g.session);
-      return { ...view, unread, lastViewedAt: await this.store.lastViewedAt(viewer.id, g.session, view.lastAt, unread) };
+      const [people, last] = await Promise.all([this.people(g), this.store.lastMessage(g.session)]);
+      const names = new Map(people.filter((p) => p.kind === "user").map((p) => [p.id, p.name]));
+      const lastAt = last?.at || g.createdAt;
+      const readSeq = readMarkers.get(viewer.id + "/" + g.session)?.seq || 0;
+      const unread = await this.store.unread(viewer.id, g.session, { lastSeq: last?.seq ?? 0, readSeq });
+      const lastViewedAt = await this.store.lastViewedAt(viewer.id, g.session, lastAt, unread, readSeq);
+      return {
+        id: g.id, name: g.name, bulletin: g.bulletin, creatorId: g.creatorId, isCreator: g.creatorId === viewer.id,
+        users: people.filter((p) => p.kind === "user").map(({ id, name, avatar }) => ({ id, name, avatar })),
+        employees: people.filter((p) => p.kind === "employee").map(({ id, name, avatar, ownerId, sleeping }) => ({
+          id, name, avatar, ownerId, ownerName: names.get(ownerId!) || "", mine: ownerId === viewer.id, sleeping: Boolean(sleeping),
+        })),
+        running: g.employees.filter((e) => g.memberSessions[e.id] && this.engine.active.has(g.memberSessions[e.id])).map((e) => e.id),
+        lastAt,
+        lastText: last ? cut(String(last.text || "") || (last.images?.length ? "[图片]" : last.files?.length ? "[文件]" : ""), 60) : "",
+        unread,
+        lastViewedAt,
+      };
     }))).sort((a, b) => b.lastAt - a.lastAt);
   }
   /** Users who can be invited: every enabled account. */
@@ -426,30 +446,34 @@ export class Groups {
     if (!Array.isArray(raw) || !raw.length) return undefined;
     const out: ChatTaskRef[] = [];
     const seen = new Set<string>();
-    const tasksByEmployee = new Map<string, Task[]>();
-    for (const entry of group.employees) {
-      const emp = await this.employee(entry.id);
-      if (emp) tasksByEmployee.set(entry.id, (await emp.state({ runs: false })).tasks);
-    }
+    const refIds = raw
+      .map((item) => (typeof item === "string" ? item : typeof item?.id === "string" ? item.id : ""))
+      .filter(Boolean);
+    if (!refIds.length) return undefined;
+    const allowedEmployees = new Set(group.employees.map((entry) => entry.id));
+    const [foundTasks, allEmployees] = await Promise.all([
+      this.store.employeeTasksByIds(refIds),
+      this.engine.employee.all(),
+    ]);
+    const liveEmployees = new Set(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => e.employeeId));
     for (const item of raw) {
       const refId = typeof item === "string" ? item : typeof item?.id === "string" ? item.id : "";
       if (!refId || seen.has(refId)) continue;
-      for (const [employeeId, list] of tasksByEmployee) {
-        const task = list.find((t) => t.id === refId && t.group?.groupId === group.id);
-        if (!task) continue;
-        seen.add(refId);
-        const intent = item?.intent && ["follow_up", "retry", "fork"].includes(item.intent) ? item.intent : undefined;
-        out.push({
-          id: task.id,
-          title: cut(String(task.text || "").replace(/\s+/g, " ").trim(), 80),
-          status: task.status,
-          ...(task.chainId ? { chainId: task.chainId } : {}),
-          ...(typeof task.chainSeq === "number" ? { chainSeq: task.chainSeq } : {}),
-          employeeId,
-          ...(intent ? { intent } : {}),
-        });
-        break;
-      }
+      const found = foundTasks.get(refId);
+      if (!found || !allowedEmployees.has(found.employee) || !liveEmployees.has(found.employee)) continue;
+      const task = found.task as Task;
+      if (task.group?.groupId !== group.id) continue;
+      seen.add(refId);
+      const intent = item?.intent && ["follow_up", "retry", "fork"].includes(item.intent) ? item.intent : undefined;
+      out.push({
+        id: task.id,
+        title: cut(String(task.text || "").replace(/\s+/g, " ").trim(), 80),
+        status: task.status,
+        ...(task.chainId ? { chainId: task.chainId } : {}),
+        ...(typeof task.chainSeq === "number" ? { chainSeq: task.chainSeq } : {}),
+        employeeId: found.employee,
+        ...(intent ? { intent } : {}),
+      });
       if (out.length >= 5) break;
     }
     return out.length ? out : undefined;
@@ -598,21 +622,23 @@ export class Groups {
     options: { status?: TaskSearchStatusFilter; memberId?: string; limit?: number } = {},
   ) {
     const group = await this.mine(viewer, groupId);
-    const entries: TaskSearchEntry[] = [];
-    for (const person of (await this.people(group)).filter((p) => p.kind === "employee")) {
-      if (options.memberId && person.id !== options.memberId) continue;
-      const employee = await this.employee(person.id);
-      if (!employee) continue;
-      const mine = person.ownerId === viewer.id;
-      const all = (await employee.state({ runs: false })).tasks.filter((t) => t.group?.groupId === group.id);
-      for (const task of all) {
-        entries.push({
+    const [people, allEmployees] = await Promise.all([this.people(group), this.engine.employee.all()]);
+    const byId = new Map(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => [e.employeeId, e]));
+    const targetPeople = people.filter((p) => p.kind === "employee" && (!options.memberId || p.id === options.memberId));
+    const perMember = await Promise.all(
+      targetPeople.map(async (person) => {
+        const employee = byId.get(person.id);
+        if (!employee) return [] as TaskSearchEntry[];
+        const mine = person.ownerId === viewer.id;
+        const all = (await employee.state({ runs: false })).tasks.filter((t) => t.group?.groupId === group.id);
+        return all.map((task) => ({
           task: this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task)),
           memberId: person.id,
           memberName: person.name,
-        });
-      }
-    }
+        }));
+      }),
+    );
+    const entries = perMember.flat();
     const hits = searchTaskEntries(entries, query, {
       status: options.status,
       memberId: options.memberId,

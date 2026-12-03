@@ -675,11 +675,11 @@ export class Employee {
   }
   /** An employee is private to its owner; administrators get no override. */
   async accessible(user: { id: string; role: string }) {
-    const s = await this.state();
+    const s = await this.profile();
     return s.ownerId === user.id;
   }
   async manageable(user: { id: string; role: string }) {
-    const s = await this.state();
+    const s = await this.profile();
     return user.role !== "viewer" && s.ownerId === user.id;
   }
   async create(a: Obj, ownerId: string) {

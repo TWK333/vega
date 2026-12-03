@@ -232,7 +232,7 @@ export class Mysql extends Db {
       },
     );
     try {
-      instance = new Mysql(createPool(options), undefined, lock);
+      instance = new Mysql(createPool({ ...options, enableKeepAlive: true, keepAliveInitialDelay: 30000 }), undefined, lock);
       return instance;
     } catch (e) {
       await lock.release().catch(() => {});
