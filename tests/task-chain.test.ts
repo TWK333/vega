@@ -186,12 +186,23 @@ test("task chain continues as a retry branch when a cancelled task in the chain 
     assert.match(launchedPrompt, /优先直接复用前置任务正在使用的原功能分支/);
     assert.match(launchedPrompt, /先 fetch 核对.*若有更新先安全同步至最新再改/);
     assert.match(launchedPrompt, /严禁以多人共享的集成联调\/测试分支作为功能分支的切出基线/);
+    assert.match(launchedPrompt, /最终交付报告（正文与 task_complete\.summary）须明确给出交付分支名/);
     const { specialistSystemPrompt } = await import("../server/core/agent-phase");
     assert.match(specialistSystemPrompt("code_agent"), /修改已有分支前先 fetch 核对远端更新/);
     assert.match(specialistSystemPrompt("code_agent"), /优先复用前置任务的原功能分支/);
     assert.match(specialistSystemPrompt("code_agent"), /严禁把多人共享的集成联调\/测试分支作为功能分支的切出基线/);
+    assert.match(specialistSystemPrompt("code_agent"), /明确写明交付分支名/);
     assert.match(specialistSystemPrompt("ui_polish_agent"), /修改已有分支前先 fetch 核对远端更新/);
     assert.match(specialistSystemPrompt("ui_polish_agent"), /优先复用原功能分支/);
+    assert.match(specialistSystemPrompt("ui_polish_agent"), /明确写明交付分支名/);
+    const { CODING_RULES, EMPLOYEE_TASK_RULES } = await import("../server/core/prompt");
+    assert.match(CODING_RULES, /最终报告须明确给出交付分支名/);
+    assert.match(EMPLOYEE_TASK_RULES, /最终报告正文与 task_complete\.summary 均须明确给出交付分支名/);
+    const { employeeTools } = await import("../server/core/public-tools");
+    const completeTool = employeeTools({ kind: "task", computer: false, member: false }).find((t) => t.name === "task_complete");
+    assert(completeTool, "task_complete tool should exist");
+    assert.match(completeTool.description, /最终报告正文与 summary 均须明确写明交付分支名/);
+    assert.match((completeTool.parameters as any).properties.summary.description, /交付分支名/);
   } finally {
     await engine.close();
     await store.close();

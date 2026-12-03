@@ -276,7 +276,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
     if (!ctx.computer) {
       // Browser work uses same-session switch_scene(scene=computer); isolated task_relay_computer is retired.
       out.push(tool("task_complete",
-        "交付并结束当前任务：未建计划的简单一步任务可直接凭真实 evidence 交付；已建计划或有补充/恢复的任务须全部步骤 completed 或 cancelled 且对应最新要求（in_progress 不能自动收尾）。可单独调用，或跟在 task_progress / memory_propose 后同拍按序收尾（不可与执行工具混批），正文可直接写在同一回复里。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 写核心结论/限制（建议 100–150 字，上限 400）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。成功后立即结束本轮。",
+        "交付并结束当前任务：未建计划的简单一步任务可直接凭真实 evidence 交付；已建计划或有补充/恢复的任务须全部步骤 completed 或 cancelled 且对应最新要求（in_progress 不能自动收尾）。可单独调用，或跟在 task_progress / memory_propose 后同拍按序收尾（不可与执行工具混批），正文可直接写在同一回复里。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 写核心结论/限制（建议 100–150 字，上限 400）；若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。成功后立即结束本轮。",
         { evidence: str("完整提交必填：实际结果与验证证据，1–8000 字。补交缺项时省略", { minLength: 1, maxLength: 8000 }),
           outlineReview: { type: "array", minItems: 1, maxItems: 100, description: "计划重写或有 cancelled 步骤时必填：逐项对照原始任务、工作原则和最新要求，并复核 task_progress/回执中的 changedSteps（可直接用 changedStep 序号或填 requirement 原文）。带 outlineReviewRetry 补交时只填该回执缺项。", items: obj({
             requirement: str("一项用户要求、工作原则或 changedSteps 原文；用 changedStep 引用序号时省略", { minLength: 1, maxLength: 500 }),
@@ -285,7 +285,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
             evidence: str("实际回执、验证证据或不适用/未完成的原因", { minLength: 1, maxLength: 2000 }),
           }, ["status", "evidence"]) },
           outlineReviewRetry: str("仅补交缺项时复制最近一次 outline_review_incomplete 的同名字段；只传此字段及缺项 outlineReview，不传 evidence、summary 或 deliverableRefs", { minLength: 1, maxLength: 100 }),
-          summary: str("交付摘要，1–400 字（务必控制在 150 字以内）；只写核心结论、重要限制或需用户处理事项，勿超 400 字、勿写小标题清单", { minLength: 1, maxLength: 400 }),
+          summary: str("交付摘要，1–400 字（务必控制在 150 字以内）；只写核心结论、重要限制或需用户处理事项（若有交付的代码分支，须明确写明交付分支名），勿超 400 字、勿写小标题清单", { minLength: 1, maxLength: 400 }),
           deliverableRefs: { type: "array", maxItems: 20, items: { type: "integer", minimum: 1 }, description: "可选；正文 assistant 消息编号（用回执 textRef 的值）；省略则选用尚未作为步骤产物交出的最新较长正文；仅无单独最终正文时传 []" },
           files: { type: "array", minItems: 1, maxItems: 16, items: str("当前工作区或云端个人目录内的交付文件绝对路径", { minLength: 1, maxLength: 4096 }), description: "可选：最终交付给用户下载的文件列表（如压缩包、表格、PDF/DOCX、构建包等二进制/非 Markdown 报告文件），系统保存快照并在聊天和任务详情提供下载；含站内截图的 Markdown 报告应直接写进最终回复正文或阶段 stepOutput.text，勿写成 .md 附件导致下载后裂图；接受工作区或云端个人目录/临时目录内普通文件，单个 ≤25MiB、合计 ≤64MiB，勿含凭据" },
           preview: previewSpec("纯前端静态网页/应用产物目录（含入口 HTML 与相对路径资源）：系统快照托管为鉴权沙盒预览并在聊天与任务详情提供「新窗口打开」。未指定外部目标主机/平台时，直接用此字段交付或发布静态网页，勿在执行环境自起常驻服务替代") }));
