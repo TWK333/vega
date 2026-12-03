@@ -268,3 +268,52 @@ test("defaultDbPath and Files fallbackRoots keep archived screenshots readable a
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("blobs store binary payloads on disk rather than in the database, and task files/blobs stay in user workspace", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-disk-blobs-"));
+  const wsDir = join(dir, "workspace");
+  const dataDir = join(dir, "data");
+  await mkdir(wsDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  const prevWs = process.env.VEGA_WORKSPACE_DIR;
+  process.env.VEGA_WORKSPACE_DIR = wsDir;
+  t.after(async () => {
+    if (prevWs === undefined) delete process.env.VEGA_WORKSPACE_DIR;
+    else process.env.VEGA_WORKSPACE_DIR = prevWs;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = await Store.open(join(dataDir, "vega.db"));
+  try {
+    const payload = Buffer.alloc(4096, 0x42);
+    const globalId = await store.blob("application/octet-stream", payload);
+    const rawRow = await store.one("SELECT data FROM blobs WHERE id=?", globalId) as { data: Uint8Array };
+    assert(Buffer.from(rawRow.data).length < 256, "DB must store only a small disk reference, not raw bytes");
+    assert(existsSync(join(store.files.root, "blobs", globalId)), "global blob bytes must live on disk");
+    assert.deepEqual(await store.blobMeta(globalId), { mime: "application/octet-stream", size: 4096 });
+    assert.deepEqual(Buffer.from((await store.blobData(globalId))!.data), payload);
+    await store.dropOrphanBlob(globalId);
+    assert(!existsSync(join(store.files.root, "blobs", globalId)), "dropping an orphan blob removes its disk file");
+
+    const session = await store.newSession({ cwd: wsDir, employeeId: "e-ws", taskId: "t-ws", ownerId: "u-ws" });
+    const procBytes = Buffer.from("process-image-bytes-12345");
+    const procBlobId = await store.blob("image/png", procBytes, { session });
+    const procPath = join(wsDir, ".vega-files", "blobs", "employees", "e-ws", "t-ws", procBlobId);
+    assert(existsSync(procPath), "task process blob must be written inside the user workspace");
+    assert.deepEqual(Buffer.from((await store.blobData(procBlobId))!.data), procBytes);
+
+    const shotName = "d".repeat(32) + ".png";
+    const writtenShot = await store.files.write(session, shotName, "ws-shot-bytes");
+    assert.equal(writtenShot, join(wsDir, ".vega-files", "employees", "e-ws", "t-ws", shotName));
+    assert(existsSync(writtenShot));
+    assert.equal(store.files.url(writtenShot), `/api/files/employees/e-ws/t-ws/${shotName}`);
+    const fromUrl = store.files.fromUrl(["employees", "e-ws", "t-ws", shotName]);
+    assert.equal((await store.files.read(fromUrl, session.ownerId)).toString("utf8"), "ws-shot-bytes");
+    assert.equal(store.files.readable(session, writtenShot), writtenShot);
+
+    await store.files.remove(store.files.task("e-ws", "t-ws"), session.ownerId);
+    assert(!existsSync(writtenShot), "removing task files cleans up the workspace archive directory too");
+  } finally {
+    await store.close();
+  }
+});

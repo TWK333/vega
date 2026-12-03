@@ -1,8 +1,9 @@
-import { chmod, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import * as localFs from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Db, Sqlite, type Dialect } from "./db";
-import { cloudFor } from "./cloud";
+import { cloudEnabled, cloudFor, within } from "./cloud";
 import { Files } from "./files";
 import type { FileRef } from "./attachments";
 import type { PreviewRef } from "./previews";
@@ -239,12 +240,29 @@ export function legacyFilesRoots(primaryRoot: string, env: NodeJS.ProcessEnv = p
  * All persistent state. Every method is async: SQLite runs in a worker thread and MySQL over a pool, so the event loop
  * never waits on the database. Read-modify-write sequences belong in `transaction` (see Db).
  */
+export type BlobStoreScope = Pick<Session, "id" | "cwd" | "ownerId" | "employeeId" | "taskId" | "localAgent">;
+const BLOB_REF_PREFIX = "vega-blob-ref:v1:";
+const BLOB_WORKSPACE_MAX_BYTES = 60 * 1024 * 1024;
+type BlobDiskRef =
+  | { store: "files"; size: number }
+  | { store: "workspace"; path: string; root: string; size: number; owner?: string };
+function parseBlobRef(data: Uint8Array | Buffer | undefined): BlobDiskRef | undefined {
+  if (!data || data.length <= BLOB_REF_PREFIX.length || data.length > 4096) return undefined;
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  if (!buf.subarray(0, BLOB_REF_PREFIX.length).equals(Buffer.from(BLOB_REF_PREFIX, "utf8"))) return undefined;
+  try {
+    const parsed = JSON.parse(buf.subarray(BLOB_REF_PREFIX.length).toString("utf8"));
+    if (parsed && (parsed.store === "files" || parsed.store === "workspace") && Number.isFinite(parsed.size)) return parsed;
+  } catch {}
+  return undefined;
+}
+
 export class Store {
   /** Screenshots, DOM records and oversized tool results live in files next to the database (see Files). */
   files: Files;
   private rowCache = new Map<string, { max: number; rows: Readonly<Message>[] }>();
   private constructor(readonly db: Db, files: string, private temporary: boolean, fallbackFiles: readonly string[] = []) {
-    this.files = new Files(files, fallbackFiles);
+    this.files = new Files(files, fallbackFiles, temporary);
   }
   /**
    * Open the configured database: DB_TYPE=sqlite (default, file VEGA_DB or `target`) or DB_TYPE=mysql (see mysql.ts).
@@ -355,9 +373,64 @@ export class Store {
       );
     }
   }
-  async blob(mime: string, data: Uint8Array) {
+  private blobDiskPath(key: string) {
+    assert(/^blob-[\w-]+$/.test(key), "Invalid blob key");
+    return join(this.files.root, "blobs", key);
+  }
+  private async writeBlobToDisk(key: string, bytes: Buffer, session?: BlobStoreScope): Promise<BlobDiskRef> {
+    if (session && !session.localAgent && bytes.length <= BLOB_WORKSPACE_MAX_BYTES) {
+      const bucket = session.employeeId
+        ? join("employees", session.employeeId, session.taskId || session.id)
+        : join("sessions", session.id);
+      if (cloudEnabled() && session.ownerId) {
+        const cloud = cloudFor(session);
+        if (cloud) {
+          const root = join((await cloud.identity()).cwd, ".vega-files");
+          const path = join(root, "blobs", bucket, key);
+          await cloud.fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
+          await cloud.fs.writeFile(path, bytes, { mode: 0o600 });
+          return { store: "workspace", path, root, size: bytes.length, owner: session.ownerId };
+        }
+      }
+      if (!this.temporary) {
+        const wsDir = process.env.VEGA_WORKSPACE_DIR?.trim();
+        if (wsDir && session.cwd && within(resolve(wsDir), resolve(session.cwd))) {
+          const root = join(resolve(wsDir), ".vega-files");
+          const path = join(root, "blobs", bucket, key);
+          await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+          await writeFile(path, bytes, { mode: 0o600 });
+          return { store: "workspace", path, root, size: bytes.length };
+        }
+      }
+    }
+    const target = this.blobDiskPath(key);
+    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+    await writeFile(target, bytes, { mode: 0o600 });
+    return { store: "files", size: bytes.length };
+  }
+  private async readBlobFromRef(key: string, ref: BlobDiskRef): Promise<Buffer | undefined> {
+    try {
+      if (ref.store === "files") {
+        return Buffer.from(await this.files.read(this.blobDiskPath(key)));
+      }
+      const fsApi = cloudEnabled() && ref.owner ? cloudFor({ ownerId: ref.owner })?.fs : localFs;
+      if (!fsApi) return undefined;
+      const st = await fsApi.lstat(ref.path);
+      if (!st.isFile() || st.isSymbolicLink()) return undefined;
+      const realRoot = await fsApi.realpath(ref.root);
+      const realTarget = await fsApi.realpath(ref.path);
+      if (!within(realRoot, realTarget)) return undefined;
+      return Buffer.from(await fsApi.readFile(realTarget));
+    } catch {
+      return undefined;
+    }
+  }
+  async blob(mime: string, data: Uint8Array, options?: { session?: BlobStoreScope }) {
     const key = id("blob-");
-    await this.run("INSERT INTO blobs VALUES(?,?,?,?)", key, mime, data, Date.now());
+    const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    const ref = await this.writeBlobToDisk(key, bytes, options?.session);
+    const marker = Buffer.from(BLOB_REF_PREFIX + JSON.stringify(ref), "utf8");
+    await this.run("INSERT INTO blobs VALUES(?,?,?,?)", key, mime, marker, Date.now());
     return key;
   }
   async grantBlob(blob: string, session: string) {
@@ -366,15 +439,38 @@ export class Store {
   async grantBlobUser(blob: string, userId: string) {
     await this.run("INSERT OR IGNORE INTO blob_user_access VALUES(?,?)", blob, userId);
   }
-  async blobData(key: string) {
-    return (await this.one("SELECT mime,data FROM blobs WHERE id=?", key)) as { mime: string; data: Uint8Array } | undefined;
+  async blobMeta(key: string): Promise<{ mime: string; size: number } | undefined> {
+    const row = (await this.one("SELECT mime,data FROM blobs WHERE id=?", key)) as { mime: string; data: Uint8Array } | undefined;
+    if (!row) return undefined;
+    const ref = parseBlobRef(row.data);
+    return { mime: row.mime, size: ref ? ref.size : Buffer.from(row.data).length };
+  }
+  async blobData(key: string): Promise<{ mime: string; data: Uint8Array } | undefined> {
+    const row = (await this.one("SELECT mime,data FROM blobs WHERE id=?", key)) as { mime: string; data: Uint8Array } | undefined;
+    if (!row) return undefined;
+    const ref = parseBlobRef(row.data);
+    if (!ref) return row;
+    const data = await this.readBlobFromRef(key, ref);
+    if (!data) return undefined;
+    return { mime: row.mime, data };
   }
   /** Remove an unreferenced blob (e.g. a deleted employee's custom avatar). */
   async dropOrphanBlob(key: string) {
     if (!/^blob-[a-f\d]{32}$/.test(key)) return;
     const linked = await this.one("SELECT 1 FROM blob_access WHERE blob_id=? LIMIT 1", key)
       || await this.one("SELECT 1 FROM blob_user_access WHERE blob_id=? LIMIT 1", key);
-    if (!linked) await this.run("DELETE FROM blobs WHERE id=?", key);
+    if (linked) return;
+    const row = (await this.one("SELECT data FROM blobs WHERE id=?", key)) as { data: Uint8Array } | undefined;
+    const ref = parseBlobRef(row?.data);
+    await this.run("DELETE FROM blobs WHERE id=?", key);
+    if (ref?.store === "files") {
+      await rm(this.blobDiskPath(key), { force: true }).catch(() => {});
+    } else if (ref?.store === "workspace") {
+      const fsApi = cloudEnabled() && ref.owner ? cloudFor({ ownerId: ref.owner })?.fs : localFs;
+      if (fsApi && within(resolve(ref.root), resolve(ref.path))) {
+        await fsApi.rm(ref.path, { force: true }).catch(() => {});
+      }
+    }
   }
   clearRowCache(key: string) {
     this.rowCache.delete(key);
@@ -442,12 +538,13 @@ export class Store {
       this.rowCache.delete(s.id);
       await this.deleteDynamicPrompts(s.id);
       await this.run("DELETE FROM sessions WHERE id=?", s.id);
-      await this.files.remove(this.files.dir(s));
+      await this.files.remove(this.files.dir(s), s.ownerId);
     }
   }
   /** Keep the session row; drop messages, folds, blob grants, context ledger and files. */
   async clearSessionHistory(key: string) {
-    await this.files.remove(this.files.dir(await this.session(key)));
+    const existing = await this.session(key);
+    await this.files.remove(this.files.dir(existing), existing.ownerId);
     this.rowCache.delete(key);
     await this.transaction(async () => {
       await this.run("DELETE FROM messages WHERE session=?", key);
@@ -655,7 +752,7 @@ export class Store {
         await this.save("context-state", copy.id, { ...state, model: "", anchor: undefined, calibration: 1, lastUsage: undefined, baseline: 0, nudgeShown: 0, shownByTier: [0, 0, 0, 0] });
       return copy;
     });
-    await this.files.copy(this.files.dir(source), this.files.dir(copy));
+    await this.files.copy(this.files.dir(source), this.files.dir(copy), source.ownerId);
     return copy;
   }
   async stage(key: string, inherit = false) {

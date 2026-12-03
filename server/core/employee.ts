@@ -1911,7 +1911,7 @@ export class Employee {
               delete t.outlineReviewRequired;
               delete t.outlineReferences;
               t.baselinePlan = (t.plan || []).map((step: Obj) => step.content.trim());
-              const archive = { employeeId: this.employeeId, taskId: t.id };
+              const archive = { employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId };
               [t.summary, t.completion, t.deliverable] = await Promise.all(
                 [summary?.trim() || "", evidence, cited.texts.join("\n\n")].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
               );
@@ -2103,7 +2103,7 @@ export class Employee {
                   const rawText = output.text ?? body?.text ?? "";
                   assert([...rawText].length <= 64000, "步骤产物正文最多 64000 字，请分开提交");
                   assert(rawText.trim() || stepFiles.length || preview, "步骤产物需要非空文本、文件或静态预览：只更新进度请省略 stepOutput；要交产物请填写 text、paths、preview 或正文 ref。");
-                  const text = await this.store.files.resolveTaskScreenshots({ employeeId: this.employeeId, taskId: t.id }, rawText);
+                  const text = await this.store.files.resolveTaskScreenshots({ employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId }, rawText);
                   const ref = output.ref ? body!.seq! : source!.seq!;
                   const label = t.plan[output.step - 1].content;
                   const fingerprint = createHash("sha256").update(JSON.stringify([
@@ -2202,7 +2202,7 @@ export class Employee {
                 this.note(s, t, "confirm", owner.name || "热心市民", content);
               }
               if (action === "help") {
-                const archive = { employeeId: this.employeeId, taskId: t.id };
+                const archive = { employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId };
                 const resolvedText = await this.store.files.resolveTaskScreenshots(archive, content);
                 this.clearRecovery(t);
                 delete t.waitStreak;
@@ -2967,7 +2967,7 @@ export class Employee {
               s.tasks = s.tasks.filter((v) => v.id !== t.id);
               cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
               await removeTaskPreviews(this.store, this.employeeId, t.id);
-              await this.store.files.remove(this.store.files.task(this.employeeId, t.id));
+              await this.store.files.remove(this.store.files.task(this.employeeId, t.id), ownerId);
               this.store.afterCommit(() => this.runtime.taskFinished?.(t.id));
               break;
             }
@@ -3328,7 +3328,7 @@ export class Employee {
       cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
       s.runs = s.runs.filter((r) => r.taskId !== t.id);
       await removeTaskPreviews(this.store, this.employeeId, t.id);
-      await this.store.files.remove(this.store.files.task(this.employeeId, t.id));
+      await this.store.files.remove(this.store.files.task(this.employeeId, t.id), ownerId);
       this.store.afterCommit(() => this.runtime.taskFinished?.(t.id));
       return { ok: true, id: t.id };
     });

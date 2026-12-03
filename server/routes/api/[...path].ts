@@ -381,8 +381,14 @@ export default defineEventHandler(async (event) => {
     if (path[0] === "files" && method === "GET") {
       const file = store.files.fromUrl(path.slice(1)), parts = file.slice(store.files.root.length + 1).split(sep), mime = store.files.mime(file);
       check(mime && await auth.canFile(user, parts), 404, "File not found");
+      let ownerId: string | undefined;
+      if (parts[0] === "users") ownerId = parts[1];
+      else if (parts[0] === "employees") {
+        const employee = parts[1] === "default" ? await store.get<any>("employee", {}) : await store.object<any>("employee", parts[1]);
+        ownerId = employee?.ownerId;
+      }
       let data: Buffer;
-      try { data = await store.files.read(file); } catch { throw new AuthError(404, "File not found"); }
+      try { data = await store.files.read(file, ownerId); } catch { throw new AuthError(404, "File not found"); }
       setHeader(event, "Content-Type", mime!);
       setHeader(event, "Cache-Control", "private, max-age=31536000, immutable");
       return send(event, data);

@@ -1428,6 +1428,7 @@ export class Tools {
             const blobId = await this.engine.store.blob(
               sanitized.mime,
               sanitized.data,
+              { session: this.session },
             );
             await this.engine.store.grantBlob(blobId, this.session.id);
             images.push({ mime: sanitized.mime, blobId });
@@ -1695,7 +1696,7 @@ export class Tools {
     }
     if (files.own(ref)) {
       const safePath = files.readable(this.session, ref);
-      return await files.read(safePath);
+      return await files.read(safePath, this.session.ownerId);
     }
 
     this.absolutePath(ref);
@@ -2057,7 +2058,7 @@ export class Tools {
       // Archived screenshots, DOM records and tool results: only this employee's (or user's) own, on the server.
       const path = files.readable(this.session, a.path), mime = files.mime(path);
       let data: Buffer;
-      try { data = await files.read(path); } catch { throw Error("存档文件不存在（可能已随重置或清空聊天删除）：" + a.path); }
+      try { data = await files.read(path, this.session.ownerId); } catch { throw Error("存档文件不存在（可能已随重置或清空聊天删除）：" + a.path); }
       if (mime) {
         return this.readImageData(data, path, a.crop, {
           mime,
@@ -2262,7 +2263,7 @@ export class Tools {
               height = meta.height;
             }
           } catch {}
-          const blobId = await this.engine.store.blob(entry.mime, buf);
+          const blobId = await this.engine.store.blob(entry.mime, buf, { session: this.session });
           await this.engine.store.grantBlob(blobId, this.session.id);
           imagesByMedia.set(key, {
             url: `/api/blobs/${blobId}`,
@@ -2400,7 +2401,7 @@ export class Tools {
           const images: NonNullable<Message["images"]> = [];
           const records: Array<{ frame: number; timestampMs: number; time: string; url: string; width: number; height: number }> = [];
           for (const item of extracted) {
-            const blobId = await this.engine.store.blob(item.mime, item.data);
+            const blobId = await this.engine.store.blob(item.mime, item.data, { session: this.session });
             await this.engine.store.grantBlob(blobId, this.session.id);
             const url = `/api/blobs/${blobId}`;
             images.push({ mime: item.mime, blobId });
@@ -2434,7 +2435,7 @@ export class Tools {
             crop,
             maxBytes: INLINE_IMAGE_BYTES,
           });
-          const blobId = await this.engine.store.blob(extracted.mime, extracted.data);
+          const blobId = await this.engine.store.blob(extracted.mime, extracted.data, { session: this.session });
           await this.engine.store.grantBlob(blobId, this.session.id);
           const url = `/api/blobs/${blobId}`;
           const timeStr = formatMediaTime(extracted.timestampMs / 1000);
@@ -2468,7 +2469,7 @@ export class Tools {
             endFrame: endFrameArg as number | undefined,
             maxFrames: maxFramesArg as number | undefined,
           });
-          const blobId = await this.engine.store.blob(overview.contactSheet.mime, overview.contactSheet.data);
+          const blobId = await this.engine.store.blob(overview.contactSheet.mime, overview.contactSheet.data, { session: this.session });
           await this.engine.store.grantBlob(blobId, this.session.id);
           const url = `/api/blobs/${blobId}`;
           const durSec = Math.round((animated.totalDurationMs / 1000) * 100) / 100;
@@ -2562,7 +2563,7 @@ export class Tools {
         ({ cropped, outMime, outWidth, outHeight } = await runCrop("none"));
         repaired = true;
       }
-      const blobId = await this.engine.store.blob(outMime, cropped);
+      const blobId = await this.engine.store.blob(outMime, cropped, { session: this.session });
       await this.engine.store.grantBlob(blobId, this.session.id);
       const url = `/api/blobs/${blobId}`;
       const scaleNote = cropResize
@@ -2604,7 +2605,7 @@ export class Tools {
         overview = await runOverview("none");
         repaired = true;
       }
-      const blobId = await this.engine.store.blob("image/jpeg", overview.data);
+      const blobId = await this.engine.store.blob("image/jpeg", overview.data, { session: this.session });
       await this.engine.store.grantBlob(blobId, this.session.id);
       const url = `/api/blobs/${blobId}`;
       const sizeMiB = (fileBytes / (1 << 20)).toFixed(1);
@@ -2685,7 +2686,7 @@ export class Tools {
       }
     }
 
-    const blobId = await this.engine.store.blob(sanitized.mime, sanitized.data);
+    const blobId = await this.engine.store.blob(sanitized.mime, sanitized.data, { session: this.session });
     await this.engine.store.grantBlob(blobId, this.session.id);
     const url = `/api/blobs/${blobId}`;
     const repairNote = sanitized.repaired
@@ -2773,7 +2774,7 @@ export class Tools {
             maxOutputPixels: DEFAULT_MODEL_MAX_PIXELS,
             maxOutputEdge: DEFAULT_MODEL_MAX_EDGE,
           });
-          const blobId = await this.engine.store.blob(sanitized.mime, sanitized.data);
+          const blobId = await this.engine.store.blob(sanitized.mime, sanitized.data, { session: this.session });
           await this.engine.store.grantBlob(blobId, this.session.id);
           const url = `/api/blobs/${blobId}`;
           images.push({ mime: sanitized.mime, blobId });
@@ -2804,7 +2805,7 @@ export class Tools {
         maxFrames: a.maxFrames as number | undefined,
         signal: this.signal,
       });
-      const blobId = await this.engine.store.blob(overview.contactSheet.mime, overview.contactSheet.data);
+      const blobId = await this.engine.store.blob(overview.contactSheet.mime, overview.contactSheet.data, { session: this.session });
       await this.engine.store.grantBlob(blobId, this.session.id);
       const url = `/api/blobs/${blobId}`;
       const sampledDesc = overview.sampledTimestamps

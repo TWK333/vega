@@ -36,6 +36,7 @@ export async function storeAttachments(
   const images = Array.isArray(input.images) ? input.images as Obj[] : [], files = Array.isArray(input.files) ? input.files as Obj[] : [];
   assert(images.length + files.length <= ATTACHMENTS_MAX, `每条消息最多 ${ATTACHMENTS_MAX} 个附件`);
   const out: Attachments = { images: [], files: [] };
+  const sessionObj = images.length || files.length ? await store.session(session).catch(() => undefined) : undefined;
   let total = 0;
   const bytes = (item: Obj, label: string) => {
     assert(typeof item?.data === "string" && /^[A-Za-z0-9+/]*={0,2}$/.test(item.data), "Invalid " + label);
@@ -53,7 +54,7 @@ export async function storeAttachments(
     } catch {
       assert(false, "Invalid image");
     }
-    const blobId = await store.blob(sanitized.mime, sanitized.data);
+    const blobId = await store.blob(sanitized.mime, sanitized.data, { session: sessionObj });
     await store.grantBlob(blobId, session);
     out.images.push({ mime: sanitized.mime, blobId });
   }
@@ -68,7 +69,7 @@ export async function storeAttachments(
         ? Boolean(await store.one("SELECT 1 AS ok FROM blob_access WHERE blob_id=? AND session=? LIMIT 1", file.blobId, session))
         : false;
       assert(allowedByUser || allowedBySession, "附件不存在或无权限使用");
-      const meta = await store.one("SELECT mime, LENGTH(data) AS size FROM blobs WHERE id=?", file.blobId) as { mime: string; size: number } | undefined;
+      const meta = await store.blobMeta(file.blobId);
       assert(meta, "附件已不存在");
       const size = Number(meta.size) || 0;
       const name = safeFileName(file.name);
@@ -80,7 +81,7 @@ export async function storeAttachments(
       continue;
     }
     const data = bytes(file, "file"), mime = typeof file.mime === "string" && MIME.test(file.mime) && file.mime.length <= 100 ? file.mime.toLowerCase() : "application/octet-stream";
-    const blobId = await store.blob(mime, data);
+    const blobId = await store.blob(mime, data, { session: sessionObj });
     await store.grantBlob(blobId, session);
     out.files.push({ name: safeFileName(file.name), mime, size: data.length, blobId });
   }
@@ -124,12 +125,11 @@ export class AttachmentFiles {
       try {
         const key = file.blobId;
         if (!this.placed.has(key)) this.placed.set(key, (async () => {
-          const server = await this.server(file);
           let agent: Agent | undefined;
           try { agent = this.shell ? this.agent() : undefined; } catch { agent = undefined; }
           if (!agent) {
             const cloud = cloudFor(this.session());
-            if (!cloud) return server;
+            if (!cloud) return await this.server(file);
             const blob = await this.store.blobData(file.blobId);
             assert(blob, "附件已不存在");
             const path = join(this.session().cwd, ".vega-attachments", file.blobId.replace(/^blob-/, "").slice(0, 12), safeFileName(file.name));
@@ -137,6 +137,7 @@ export class AttachmentFiles {
             await cloud.fs.writeFile(path, blob.data, { mode: 0o600 });
             return path;
           }
+          const server = await this.server(file);
           try { return `${await this.client(file, agent)}（客户端副本，命令行用；服务端存档 ${server} 可用 read 读取）`; }
           catch (e: any) { return `${server}（服务端存档，可用 read 读取；未能复制到客户端：${String(e?.message || e)}）`; }
         })());

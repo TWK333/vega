@@ -1199,11 +1199,11 @@ export class Engine {
                 // Its group memberships go with it.
                 await this.groups.dropEmployee(key, name);
               });
-      await this.store.files.remove(this.store.files.employee(key));
+      await this.store.files.remove(this.store.files.employee(key), ownerId);
       for (const session of sessions) {
         const dir = this.store.files.dir(session);
         if (!this.store.files.inside(dir, this.store.files.employee(key))) {
-          await this.store.files.remove(dir).catch(() => {});
+          await this.store.files.remove(dir, session.ownerId || ownerId).catch(() => {});
         }
       }
       await this.taskTabs.dropEmployee(key, taskIds);
@@ -1233,7 +1233,8 @@ export class Engine {
         assert(Date.now() < deadline, "任务还在停止过程中，请稍后再重置");
         await sleep(25);
       }
-      const chatId = (await employee.state()).chatSession, work = (await sessions()).filter((session) => session.id !== chatId);
+      const employeeState = await employee.state();
+      const chatId = employeeState.chatSession, work = (await sessions()).filter((session) => session.id !== chatId);
       for (const session of work) {
         this.cancel(session.id);
         await this.releaseSession(session.id);
@@ -1250,7 +1251,7 @@ export class Engine {
                 await removeEmployeePreviews(this.store, key);
               });
       // Screenshots, DOM records and archived results of every task and the chat go with them.
-      await this.store.files.remove(this.store.files.employee(key));
+      await this.store.files.remove(this.store.files.employee(key), employeeState.ownerId);
     } finally { employee.resetting = false; }
     await this.clearEmployeeChat(key);
     employee.runtime.emit("employee_changed", { employeeId: key, reset: true, activeTasks: 0, runningTasks: 0, inProgressTasks: 0, attentionTasks: 0, waitingTasks: 0 });
