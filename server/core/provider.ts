@@ -9,6 +9,7 @@ import {
   clip,
   object,
   bounded,
+  readPrefix,
   sse,
   nativeArguments,
   type Obj,
@@ -907,7 +908,7 @@ export class Providers {
       continuation &&
       [400, 404, 409, 422].includes(response.status)
     ) {
-      meter.observeError(await bounded(response, 4096));
+      meter.observeError(await readPrefix(response, 4096));
       delete body.previous_response_id;
       body.input = (await bodyFor(
               model,
@@ -934,7 +935,7 @@ export class Providers {
       model.api === "anthropic-messages" &&
       signedRows
     ) {
-      const bytes = await bounded(response, 4096);
+      const bytes = await readPrefix(response, 4096);
       meter.observeError(bytes);
       if (/invalid.*signature/i.test(bytes.toString())) {
         const unsigned = messages.map((m) => ({
@@ -959,13 +960,13 @@ export class Providers {
         });
     }
     if (!response.ok) {
-      const bytes = await bounded(response, 4096);
+      const bytes = await readPrefix(response, 4096);
       meter.observeError(bytes);
       const data = bytes.toString()
         .split(model.apiKey || "\u0000")
         .join("[redacted]");
       throw new ProviderError(
-        `${model.localAuth || ["codebuddy", "devin"].includes(model.api) ? "Subscription authentication/upstream" : clip(data, 1000)} HTTP ${response.status}`,
+        `${model.localAuth || ["codebuddy", "devin"].includes(model.api) ? "Subscription authentication/upstream" : clip(data, 1000)} HTTP ${response.status}`.trim(),
         response.status,
       );
     }

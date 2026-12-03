@@ -70,6 +70,33 @@ export async function bounded(response: Response, max = 32 * 1024 * 1024) {
     reader.releaseLock();
   }
 }
+export async function readPrefix(response: Response, max = 4096) {
+  if (!response.body || max <= 0) {
+    await response.body?.cancel().catch(() => {});
+    return Buffer.alloc(0);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (size < max) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const remaining = max - size;
+      if (value.length > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        size = max;
+        break;
+      }
+      chunks.push(value);
+      size += value.length;
+    }
+    return Buffer.concat(chunks, size);
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
 export async function request(
   url: string,
   init: RequestInit = {},

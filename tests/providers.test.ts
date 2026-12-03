@@ -8,6 +8,8 @@ import { gzipSync } from "node:zlib";
 import { Store, type Message } from "../server/core/store";
 import { promptHistory, archivedResult } from "../server/core/history";
 import { Providers, ProviderError, bodyFor, type Tool } from "../server/core/provider";
+import { retryable } from "../server/core/engine";
+import { readPrefix } from "../server/core/util";
 import { resolveModel, wireOptions } from "../server/core/config";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Catalog } from "../server/core/catalog";
@@ -1111,4 +1113,109 @@ test("parallel tool calls enable parallel_tool_calls on Responses and keep tool 
   const cbModel = model("codebuddy", "https://example.test/v1");
   const cbReq = await bodyFor(cbModel, "sys", rows, [tool]);
   assert.equal(cbReq.body.parallel_tool_calls, undefined);
+});
+
+test("large or empty upstream error bodies preserve ProviderError status and retryability instead of failing byte limit", async () => {
+  assert.equal((await readPrefix(new Response(null, { status: 502 }), 4096)).length, 0);
+  const chunked = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from("A".repeat(2500)));
+        controller.enqueue(Buffer.from("B".repeat(2500)));
+        controller.close();
+      },
+    }),
+  );
+  const prefix = await readPrefix(chunked, 4096);
+  assert.equal(prefix.length, 4096);
+  assert.equal(prefix.toString("utf8"), "A".repeat(2500) + "B".repeat(1596));
+
+  let mode: "html-524" | "empty-502" | "continuation-400" = "html-524";
+  let requests = 0;
+  const server = createServer((req, res) => {
+    requests++;
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      if (mode === "html-524") {
+        res.statusCode = 524;
+        res.setHeader("Content-Type", "text/html");
+        res.end("<html><title>524: A timeout occurred</title><body>" + "x".repeat(12000) + "</body></html>");
+        return;
+      }
+      if (mode === "empty-502") {
+        res.statusCode = 502;
+        res.end();
+        return;
+      }
+      const payload = JSON.parse(raw || "{}");
+      if (payload.previous_response_id) {
+        res.statusCode = 400;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ error: { message: "stale previous_response_id " + "z".repeat(8000) } }));
+        return;
+      }
+      res.setHeader("Content-Type", "text/event-stream");
+      res.end(
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_ok","output":[{"type":"message","content":[{"type":"output_text","text":"recovered"}]}],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n',
+      );
+    });
+  });
+  await new Promise<void>((yes) => server.listen(0, "127.0.0.1", yes));
+  cleanup.push(
+    () =>
+      new Promise<void>((yes) => {
+        server.closeAllConnections();
+        server.close(() => yes());
+      }),
+  );
+  const baseURL = `http://127.0.0.1:${(server.address() as any).port}/v1`;
+  const providers = new Providers();
+  const signal = AbortSignal.timeout(5000);
+
+  mode = "html-524";
+  await assert.rejects(
+    () => providers.chat(model("openai-completions", baseURL), "sys", [{ role: "user", text: "hi" }], [], signal),
+    (err: any) => {
+      assert(err instanceof ProviderError, `expected ProviderError, got ${err}`);
+      assert.equal(err.status, 524);
+      assert.match(err.message, /524: A timeout occurred/);
+      assert.match(err.message, /HTTP 524$/);
+      assert.equal(retryable(err), true);
+      return true;
+    },
+  );
+
+  mode = "empty-502";
+  await assert.rejects(
+    () => providers.chat(model("openai-completions", baseURL), "sys", [{ role: "user", text: "hi" }], [], signal),
+    (err: any) => {
+      assert(err instanceof ProviderError);
+      assert.equal(err.status, 502);
+      assert.equal(err.message, "HTTP 502");
+      assert.equal(retryable(err), true);
+      return true;
+    },
+  );
+
+  mode = "continuation-400";
+  const respModel = model("openai-responses", baseURL);
+  const first = await providers.chat(respModel, "sys", [{ role: "user", text: "turn 1" }], [], signal, undefined, "sess-cont");
+  assert.equal(first.text, "recovered");
+  requests = 0;
+  const second = await providers.chat(
+    respModel,
+    "sys",
+    [
+      { role: "user", text: "turn 1" },
+      first,
+      { role: "user", text: "turn 2" },
+    ],
+    [],
+    signal,
+    undefined,
+    "sess-cont",
+  );
+  assert.equal(second.text, "recovered");
+  assert.equal(requests, 2, "400 with oversized error body should fall back to full input instead of throwing byte limit");
 });
