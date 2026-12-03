@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
 import { ConnectDecoder, decodeProto, envelope, fieldBytes, fieldNumber } from "../server/core/devin";
+import { bounded, classifyProviderResponse } from "../server/core/util";
 
 // Exercise the actual transport functions with a virtual clock, not a three-minute wall-clock wait.
 function transport() {
@@ -139,4 +140,33 @@ test("user cancellation interrupts a silent stream immediately and cleans up its
     assert.equal(await result, reason);
     assert.equal(state.timers.size, 0);
   } finally { await reader.cancel(); reader.releaseLock(); }
+});
+
+test("bounded and classifyProviderResponse enforce AbortSignal cancellation and idle timeouts", async () => {
+  const controller = new AbortController();
+  const reason = Error("cancelled while buffering");
+  let boundedCancelled = false;
+  const silentForBounded = new Response(
+    new ReadableStream<Uint8Array>({
+      cancel() { boundedCancelled = true; },
+    }),
+    { headers: { "Content-Type": "application/json" } },
+  );
+  const pBounded = bounded(silentForBounded, 1024, controller.signal, 5000);
+  controller.abort(reason);
+  await assert.rejects(() => pBounded, (err: any) => err === reason);
+  assert.equal(boundedCancelled, true);
+
+  let idleCancelled = false;
+  const silentForClassify = new Response(
+    new ReadableStream<Uint8Array>({
+      cancel() { idleCancelled = true; },
+    }),
+    { headers: { "Content-Type": "application/json" } },
+  );
+  await assert.rejects(
+    () => classifyProviderResponse(silentForClassify, undefined, 25),
+    /Stream idle for 25ms/,
+  );
+  assert.equal(idleCancelled, true);
 });

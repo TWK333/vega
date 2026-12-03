@@ -2335,6 +2335,7 @@ export class Employee {
                 action: result.action,
                 claim: result.memory.claim,
                 kind: result.memory.kind,
+                ...(result.note ? { note: result.note } : {}),
               };
             }
             case "memory_resolve": {
@@ -3907,7 +3908,12 @@ export class Employee {
         touchUsed: false,
       });
       const recalled = memories.map((m) => m.id);
-      state = await this.update((s) => { this.task(s, job.id).recalledMemoryIds = recalled; return s; });
+      state = await this.update((s) => {
+        const pruned = pruneMemories(s.memories as MemoryRecord[], Date.now());
+        if (pruned.changed) s.memories = pruned.memories;
+        this.task(s, job.id).recalledMemoryIds = recalled;
+        return s;
+      });
       task = this.task(state, job.id);
       const memoryBlock = formatMemoriesForPrompt(memories);
       const ownerSchedule = !!task.schedule && task.schedule.byOwner !== false && (!task.group || task.group.byOwner);
@@ -4170,6 +4176,13 @@ export class Employee {
                       userId: requesterId,
                       outcome: "done",
                     }).catch(() => {});
+                  } else if (t.status === "failed" && Array.isArray(t.recalledMemoryIds)) {
+                    for (const mid of t.recalledMemoryIds) {
+                      const memory = (s.memories as MemoryRecord[]).find((item) => item.id === mid);
+                      if (memory && !memory.pinned && !memory.lastVerifiedAt && (memory.kind === "procedure" || memory.kind === "environment")) {
+                        applyFeedback(memory, "unused", t.finishedAt);
+                      }
+                    }
                   }
                 }
         });

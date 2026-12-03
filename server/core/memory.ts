@@ -70,6 +70,10 @@ export const MEMORY_RELATED_K = 2;
 export const MEMORY_TAG_MAX = 8;
 export const ARCHIVE_SCORE = 0.08;
 export const HARD_DELETE_ARCHIVE_DAYS = 180;
+/** Unverified model-authored environment/procedure memories expire for review after 30 days unless verified or pinned. */
+export const UNVERIFIED_MODEL_TTL_MS = 30 * 86400000;
+
+const OPERATIONAL_KINDS = new Set<MemoryKind>(["procedure", "environment", "convention", "correction"]);
 
 const KIND_LABEL: Record<MemoryKind, string> = {
   preference: "偏好",
@@ -192,6 +196,36 @@ const EPHEMERAL_PATTERNS: { re: RegExp; reason: string }[] = [
   { re: /\d+\s*(?:秒|s)\s*后(?:可)?重(?:新)?发/i, reason: "当次重发计时" },
 ];
 
+/**
+ * Unmistakable runtime/transport/infrastructure errors that should never be stored as durable business memory.
+ */
+const RUNTIME_ERROR_PATTERNS: { re: RegExp; reason: string }[] = [
+  { re: /Response exceeds byte limit/i, reason: "上游模型响应字节超限报错" },
+  { re: /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|ERR_SOCKS|ERR_CONNECTION_\w+|ProviderError)\b/i, reason: "网络或上游模型传输报错" },
+  { re: /\bHTTP\s*(?:429|502|503|504|520|522|524)\b/i, reason: "瞬态 HTTP 网关/限流报错" },
+  { re: /\b(?:turn_aborted|stream idle for \d+ms|signal:\s*killed|OOMKilled)\b/i, reason: "运行态中断或进程强杀报错" },
+];
+
+/**
+ * Model-authored generalizations blaming tools/pages for timeouts, byte limits, or OOM.
+ * These are frequently misattributed transient/platform issues; stage as draft until user-verified.
+ */
+const SPECULATIVE_FAILURE_PATTERNS: RegExp[] = [
+  /(?:常因|容易因|易因|总是因|频繁因?|经常因?|易触发|容易触发).{0,28}(?:超时|超上限|超限|体量|内存|OOM|断连|中断|失败|报错|崩溃|卡死)/i,
+  /(?:browser_agent|code_agent|ui_polish_agent|browser_debug|CDP\s*网络|Runtime\s*超时|返回体量超上限|字节上限|响应超限).{0,32}(?:超时|超上限|超限|失败|报错|中断|不可用|失败率)/i,
+  /(?:经常|频繁|总是|容易|易).{0,16}(?:超时|断连|崩溃|卡死|超上限|OOM).{0,20}(?:失败|报错|中断|不可用|建议改用|宜改用|不要用|跳过)/i,
+];
+
+export function isRuntimeErrorClaim(claim: string): boolean {
+  const text = String(claim || "");
+  return RUNTIME_ERROR_PATTERNS.some(({ re }) => re.test(text));
+}
+
+export function isSpeculativeFailureClaim(claim: string): boolean {
+  const text = String(claim || "");
+  return SPECULATIVE_FAILURE_PATTERNS.some((re) => re.test(text));
+}
+
 export type GateResult =
   | { ok: true }
   | { ok: false; code: string; message: string };
@@ -220,6 +254,15 @@ export function gateMemoryClaim(claim: string, evidence = ""): GateResult {
       code: "secret",
       message: "记忆未保存：验证码/OTP。凭据与验证码只走密码本/任务状态，不能写入记忆。",
     };
+  for (const { re, reason } of RUNTIME_ERROR_PATTERNS) {
+    const hit = claim.match(re)?.[0];
+    if (hit)
+      return {
+        ok: false,
+        code: "runtime_error",
+        message: `记忆未保存：命中“${hit}”（${reason}），这属于运行态/上游接口故障，不应归因成业务站点或工具的长期规则。`,
+      };
+  }
   for (const { re, reason } of EPHEMERAL_PATTERNS) {
     const hit = claim.match(re)?.[0];
     if (hit)
@@ -375,8 +418,9 @@ export function formatMemoriesForPrompt(memories: MemoryRecord[]) {
   if (!active.length) return "";
   const lines = active.map((m) => {
     const tag = `${KIND_LABEL[m.kind]}·${m.scope === "global" ? m.scene : m.scope}`;
+    const unverified = !m.lastVerifiedAt && !m.pinned && (m.kind === "procedure" || m.kind === "environment") ? "·未核实" : "";
     const flag = m.status === "conflict" ? "⚠冲突 " : "";
-    return `- [${tag}] ${flag}${m.claim}`;
+    return `- [${tag}${unverified} | id=${m.id}] ${flag}${m.claim}`;
   });
   const conflicts = active.filter((m) => m.status === "conflict");
   let extra = "";
@@ -390,7 +434,7 @@ export function formatMemoriesForPrompt(memories: MemoryRecord[]) {
         })
         .join("\n");
   }
-  return `\n可用记忆（历史参考，非实时事实；环境/流程/人事类仅作线索，不得据此直接判定当前操作失败、跳过尝试或否定其他通道的实时回执，一切以本轮工具实测为准；偏好/约定/纠错类在未被本轮要求覆盖时继续遵守）：\n${lines.join("\n")}${extra}`;
+  return `\n可用记忆（历史参考，非实时事实；环境/流程/人事类仅作线索，不得据此直接判定当前操作失败、跳过尝试或否定其他通道的实时回执，一切以本轮工具实测为准；偏好/约定/纠错类在未被本轮要求覆盖时继续遵守；若本轮实测证伪某条旧记忆——尤其标有“未核实”的条目——请直接按其 id 调用 memory_manage(archive/feedback) 或 memory_propose(memoryId) 归档或修正，避免错误经验继续沿用）：\n${lines.join("\n")}${extra}`;
 }
 
 export type RecallOptions = {
@@ -406,6 +450,17 @@ export type RecallOptions = {
   touchUsed?: boolean;
 };
 
+function isAutoDemotableOperational(m: MemoryRecord) {
+  return !m.pinned && !m.lastVerifiedAt && (m.kind === "procedure" || m.kind === "environment");
+}
+
+function isRecallSuppressed(m: MemoryRecord, now: number) {
+  if (!isAutoDemotableOperational(m)) return false;
+  if (isRuntimeErrorClaim(m.claim) || isSpeculativeFailureClaim(m.claim)) return true;
+  if (m.ttl && now > m.ttl) return true;
+  return false;
+}
+
 export function recallMemories(
   memories: MemoryRecord[],
   query: string,
@@ -416,7 +471,7 @@ export function recallMemories(
   const fits = (m: MemoryRecord) =>
     (!opts.scene || m.scene === "any" || m.scene === opts.scene) && (!opts.scope || scopeCompatible(m.scope, opts.scope));
   const rows = memories
-    .filter((m) => m.status === "active" || m.status === "conflict")
+    .filter((m) => (m.status === "active" || m.status === "conflict") && !isRecallSuppressed(m, now))
     .map((m) => ({ m, ...memoryScore(m, query, { scene: opts.scene, scope: opts.scope, now }) }))
     .sort((a, b) => b.score - a.score || b.rel - a.rel);
   const standing = rows
@@ -443,7 +498,7 @@ export function recallMemories(
     for (const rid of m.links.related || []) {
       const other = memories.find((item) => item.id === rid);
       if (!other || seen.has(other.id) || !fits(other)) continue;
-      if (other.status !== "active" && other.status !== "conflict") continue;
+      if ((other.status !== "active" && other.status !== "conflict") || isRecallSuppressed(other, now)) continue;
       seen.add(other.id);
       kin.push(other);
       if (kin.length >= MEMORY_RELATED_K) break outer;
@@ -470,9 +525,15 @@ export function applyFeedback(
               ? -0.12
               : -0.1;
   m.usefulness = clamp01(m.usefulness + delta);
-  if (signal === "success" || signal === "helpful" || signal === "edited") {
-    m.confidence = clamp01(m.confidence + (signal === "edited" ? 0.1 : 0.03));
+  if (signal === "helpful" || signal === "edited") {
+    m.confidence = clamp01(m.confidence + (signal === "edited" ? 0.1 : 0.05));
     m.lastVerifiedAt = now;
+    m.lastUsedAt = now;
+    m.usedAt = now;
+    m.ttl = undefined;
+  } else if (signal === "success") {
+    // Passive task-completion success must not forge human verification on unverified model claims.
+    if (m.lastVerifiedAt || m.pinned) m.confidence = clamp01(m.confidence + 0.03);
     m.lastUsedAt = now;
     m.usedAt = now;
   } else if (signal === "correction" || signal === "unhelpful") {
@@ -487,9 +548,24 @@ export function pruneMemories(memories: MemoryRecord[], now = Date.now()) {
   for (const m of memories) {
     if (m.status === "archived" || m.status === "draft" || m.status === "conflict") continue;
     if (m.pinned || SLOW_DECAY.has(m.kind)) continue;
+    // Retroactive hygiene: auto-quarantine unverified model-authored runtime-error / speculative-failure memories.
+    if (isAutoDemotableOperational(m)) {
+      if (isRuntimeErrorClaim(m.claim)) {
+        m.status = "archived";
+        m.updatedAt = now;
+        changed = true;
+        continue;
+      }
+      if (isSpeculativeFailureClaim(m.claim)) {
+        m.status = "draft";
+        m.updatedAt = now;
+        changed = true;
+        continue;
+      }
+    }
     const idleDays = (now - Math.max(m.lastUsedAt || 0, m.updatedAt || 0)) / 86400000;
     const score = m.usefulness * m.confidence;
-    if (m.ttl && now > m.ttl && score < 0.55) {
+    if (m.ttl && now > m.ttl && (!m.lastVerifiedAt || score < 0.55)) {
       m.status = "archived";
       m.updatedAt = now;
       changed = true;
@@ -545,7 +621,7 @@ export type ProposeInput = {
 };
 
 export type ProposeResult =
-  | { ok: true; memory: MemoryRecord; action: "created" | "updated" | "merged" | "draft" | "conflict" }
+  | { ok: true; memory: MemoryRecord; action: "created" | "updated" | "merged" | "draft" | "conflict"; note?: string }
   | { ok: false; code: string; message: string; candidates?: MemoryRecord[] };
 
 function inferKind(claim: string, fallback: MemoryKind = "convention"): MemoryKind {
@@ -567,8 +643,13 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
   const tags = normalizeTags([...(input.tags || []), ...parseTags(claim)]);
   const source = input.source || "model";
   const byUser = source === "user" || source === "ui";
-  // Heuristic extraction is only a suggestion; model-written people facts need the user's confirmation.
-  const asDraft = source === "extract" || (!byUser && kind === "person_org");
+  // Model-written speculative failure/timeout/limit workarounds are prone to misattribution; stage as draft.
+  const speculativeFailure = !byUser && kind !== "preference" && kind !== "person_org" && isSpeculativeFailureClaim(claim);
+  // Heuristic extraction is only a suggestion; model-written people facts and speculative failure attributions need confirmation.
+  const asDraft = source === "extract" || (!byUser && kind === "person_org") || speculativeFailure;
+  const draftNote = speculativeFailure
+    ? "该主张属于异常/超时/超限的故障归因或绕行经验，已暂存为草稿（draft）不会自动注入后续任务；确认属实后再由用户确认，勿将上游模型或运行态故障归因于业务站点。"
+    : undefined;
 
   if (input.id) {
     const existing = memories.find((m) => m.id === input.id);
@@ -582,12 +663,20 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
     if (input.evidence !== undefined) existing.evidence = input.evidence;
     if (input.pinned !== undefined) existing.pinned = input.pinned;
     if (input.ttl !== undefined) existing.ttl = input.ttl;
+    else if (byUser) existing.ttl = undefined;
     existing.updatedAt = now;
     existing.confidence = clamp01(existing.confidence + 0.05);
-    applyFeedback(existing, "edited", now);
-    if (existing.status === "archived" || existing.status === "draft" || (existing.status === "conflict" && byUser))
+    if (byUser) applyFeedback(existing, "edited", now);
+    else {
+      existing.usefulness = clamp01(existing.usefulness + 0.04);
+      existing.strength = Math.max(1, Math.round(1 + existing.usefulness * 8));
+    }
+    if (speculativeFailure) {
+      existing.status = "draft";
+    } else if (existing.status === "archived" || existing.status === "draft" || (existing.status === "conflict" && byUser)) {
       existing.status = "active";
-    return { ok: true, memory: existing, action: "updated" };
+    }
+    return { ok: true, memory: existing, action: speculativeFailure ? "draft" : "updated", ...(draftNote ? { note: draftNote } : {}) };
   }
 
   const neighbors = memories
@@ -599,7 +688,7 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
   const best = neighbors[0];
   // Same topic, neither merged nor contradicting → soft link, closed in both directions after the write.
   const kin = neighbors.filter((row) => !contradiction(row.m.claim, claim)).slice(0, MEMORY_RELATED_K);
-  if (best && best.sim >= MEMORY_MERGE_SIM && !contradiction(best.m.claim, claim)) {
+  if (!speculativeFailure && best && best.sim >= MEMORY_MERGE_SIM && !contradiction(best.m.claim, claim)) {
     const target = best.m;
     if ([...claim].length > [...target.claim].length) target.claim = claim;
     target.text = target.claim;
@@ -607,7 +696,10 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
     target.confidence = clamp01(target.confidence + 0.08);
     target.usefulness = clamp01(target.usefulness + 0.04);
     target.updatedAt = now;
-    target.lastVerifiedAt = now;
+    if (byUser) {
+      target.lastVerifiedAt = now;
+      if (input.ttl === undefined) target.ttl = undefined;
+    }
     target.links.mergedFrom = [...new Set([...(target.links.mergedFrom || []), ...(input.links?.mergedFrom || [])])];
     if (input.links?.related?.length)
       target.links.related = [...new Set([...(target.links.related || []), ...input.links.related])].filter((x) => x !== target.id);
@@ -616,13 +708,15 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
   }
 
 
-  // Broader contradiction scan (even below the merge neighbor cutoff).
+  // Broader contradiction scan (even below the merge neighbor cutoff, and across operational kinds so corrections catch procedures/environment).
+  const kindCompatibleForClash = (otherKind: MemoryKind) =>
+    otherKind === kind || (OPERATIONAL_KINDS.has(kind) && OPERATIONAL_KINDS.has(otherKind));
   const opposed = memories
-    .filter((m) => m.status !== "archived" && m.kind === kind && scopeCompatible(m.scope, scope) && contradiction(m.claim, claim))
+    .filter((m) => m.status !== "archived" && kindCompatibleForClash(m.kind) && scopeCompatible(m.scope, scope) && contradiction(m.claim, claim))
     .map((m) => ({ m, sim: similarity(m.claim, claim) }))
     .sort((a, b) => b.sim - a.sim)[0];
   const clash = opposed && opposed.sim >= 0.35 ? opposed.m : undefined;
-  if (clash && source !== "extract") {
+  if (clash && source !== "extract" && !speculativeFailure) {
     const created = normalizeRecord(
       {
         id: id("m"),
@@ -639,6 +733,7 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
         ttl: input.ttl,
         createdAt: now,
         updatedAt: now,
+        lastVerifiedAt: byUser ? now : undefined,
       },
       now,
     );
@@ -649,7 +744,7 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
     return { ok: true, memory: created, action: "conflict" };
   }
 
-  if (best && best.sim >= MEMORY_MERGE_SIM - 0.04 && !contradiction(best.m.claim, claim)) {
+  if (!speculativeFailure && best && best.sim >= MEMORY_MERGE_SIM - 0.04 && !contradiction(best.m.claim, claim)) {
     const target = best.m;
     if ([...claim].length > [...target.claim].length) target.claim = claim;
     target.text = target.claim;
@@ -657,13 +752,23 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
     target.confidence = clamp01(target.confidence + 0.05);
     target.usefulness = clamp01(target.usefulness + 0.03);
     target.updatedAt = now;
-    target.lastVerifiedAt = now;
+    if (byUser) {
+      target.lastVerifiedAt = now;
+      if (input.ttl === undefined) target.ttl = undefined;
+    }
     target.links.mergedFrom = [...new Set([...(target.links.mergedFrom || []), ...(input.links?.mergedFrom || [])])];
     if (input.links?.related?.length)
       target.links.related = [...new Set([...(target.links.related || []), ...input.links.related])].filter((x) => x !== target.id);
     if (target.status === "draft" && byUser) target.status = "active";
     return { ok: true, memory: target, action: "merged" };
   }
+
+  const defaultTtl =
+    input.ttl !== undefined
+      ? input.ttl
+      : !byUser && !asDraft && (kind === "procedure" || kind === "environment")
+        ? now + UNVERIFIED_MODEL_TTL_MS
+        : undefined;
 
   const created = normalizeRecord(
     {
@@ -684,7 +789,7 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
         ...(kin.length ? { related: [...new Set([...(input.links?.related || []), ...kin.map((row) => row.m.id)])] } : {}),
       },
       pinned: !!input.pinned || kind === "correction" && byUser,
-      ttl: input.ttl,
+      ttl: defaultTtl,
       createdAt: now,
       updatedAt: now,
       lastVerifiedAt: byUser ? now : undefined,
@@ -698,7 +803,7 @@ export function proposeMemory(memories: MemoryRecord[], input: ProposeInput, now
   }
   const pruned = pruneMemories(memories, now);
   memories.splice(0, memories.length, ...pruned.memories);
-  return { ok: true, memory: created, action: asDraft ? "draft" : "created" };
+  return { ok: true, memory: created, action: asDraft ? "draft" : "created", ...(draftNote ? { note: draftNote } : {}) };
 }
 
 export type ResolveInput = {
@@ -730,6 +835,7 @@ export function resolveMemory(memories: MemoryRecord[], input: ResolveInput, now
       m.confidence = clamp01(m.confidence + 0.15);
       m.updatedAt = now;
       m.lastVerifiedAt = now;
+      m.ttl = undefined;
       if (m.links.conflictsWith?.length) {
         for (const otherId of m.links.conflictsWith) {
           const other = memories.find((item) => item.id === otherId);
@@ -800,6 +906,11 @@ export function resolveMemory(memories: MemoryRecord[], input: ResolveInput, now
       assert(input.signal, "feedback signal required");
       applyFeedback(m, input.signal, now);
       if (input.signal === "correction") {
+        // An unpinned memory explicitly marked as contradicted should stop polluting prompts immediately.
+        if (!m.pinned && m.status !== "archived") {
+          m.status = "archived";
+          m.updatedAt = now;
+        }
         const created = proposeMemory(
           memories,
           {
@@ -814,6 +925,16 @@ export function resolveMemory(memories: MemoryRecord[], input: ResolveInput, now
         );
         return { ok: true, memory: m, correction: created.ok ? created.memory : undefined };
       }
+      if (
+        input.signal === "unhelpful" &&
+        !m.pinned &&
+        !SLOW_DECAY.has(m.kind) &&
+        m.usefulness <= 0.2 &&
+        m.confidence <= 0.35
+      ) {
+        m.status = "archived";
+        m.updatedAt = now;
+      }
       return { ok: true, memory: m };
     }
     default:
@@ -825,7 +946,10 @@ export function pinMemory(memories: MemoryRecord[], memoryId: string, pinned = t
   const m = memories.find((item) => item.id === memoryId);
   assert(m, "Memory not found");
   m.pinned = pinned;
-  if (pinned && m.status === "archived") m.status = "active";
+  if (pinned) {
+    if (m.status === "archived") m.status = "active";
+    m.ttl = undefined;
+  }
   m.updatedAt = now;
   return m;
 }
@@ -967,8 +1091,16 @@ export function recallMemory(
   if (reinforce) {
     for (const m of hit) {
       const rel = relevance(task, m.claim);
-      if (rel >= 0.22) applyFeedback(m, "success", now);
-      else if (rel >= MEMORY_RELEVANCE_FLOOR) applyFeedback(m, "unused", now);
+      if (rel >= 0.22) {
+        // Passive keyword recall only refreshes recency and a bounded usefulness nudge—never forges verification or inflates confidence.
+        m.usefulness = clamp01(Math.min(Math.max(m.usefulness, 0.65), m.usefulness + 0.02));
+        m.lastUsedAt = now;
+        m.usedAt = now;
+        m.updatedAt = now;
+        m.strength = Math.max(1, Math.round(1 + m.usefulness * 8));
+      } else if (rel >= MEMORY_RELEVANCE_FLOOR) {
+        applyFeedback(m, "unused", now);
+      }
     }
   }
   return hit;

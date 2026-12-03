@@ -51,14 +51,21 @@ export function httpURL(raw: string, originOnly = false) {
     assert(!u.search && !u.hash && u.pathname === "/", "URL must be an origin");
   return u;
 }
-export async function bounded(response: Response, max = 32 * 1024 * 1024) {
+export async function bounded(
+  response: Response,
+  max = 32 * 1024 * 1024,
+  signal?: AbortSignal,
+  idleMs?: number,
+) {
   assert(response.body, "Response body missing");
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = signal || idleMs
+        ? await readChunk(reader, signal, idleMs)
+        : await reader.read();
       if (done) break;
       size += value.length;
       assert(size <= max, "Response exceeds byte limit");
@@ -139,7 +146,9 @@ export async function jsonRequest(
 ) {
   const r = await request(url, init, timeout);
   assert(r.ok, `HTTP ${r.status} from ${new URL(url).origin}`);
-  return JSON.parse((await bounded(r)).toString("utf8"));
+  return JSON.parse(
+    (await bounded(r, 32 * 1024 * 1024, init.signal ?? undefined, timeout > 0 ? timeout : undefined)).toString("utf8"),
+  );
 }
 export function nativeArguments(text: string, deferInvalid = false): Obj {
   try {
@@ -275,13 +284,36 @@ export async function* sse(
   maxEventBytes = 8 << 20,
 ) {
   assert(response.body, "Missing stream");
-  const reader = response.body.getReader();
+  yield* sseFromReader(response.body.getReader(), [], signal, idleMs, maxEventBytes);
+}
+
+export function looksLikeSsePrefix(text: string): boolean {
+  const trimmed = text.replace(/^\uFEFF/, "").replace(/^[ \t\r\n]+/, "");
+  if (!trimmed) return false;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) return false;
+  return /^(?:data:|event:|id:|retry:|:)/i.test(trimmed);
+}
+
+async function* sseFromReader(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  prefixChunks: Uint8Array[],
+  signal?: AbortSignal,
+  idleMs = 180000,
+  maxEventBytes = 8 << 20,
+) {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let buffer = "";
+  let prefixIndex = 0;
   try {
     while (true) {
       signal?.throwIfAborted();
-      const { value, done } = await readChunk(reader, signal, idleMs);
+      let value: Uint8Array | undefined;
+      let done = false;
+      if (prefixIndex < prefixChunks.length) {
+        value = prefixChunks[prefixIndex++];
+      } else {
+        ({ value, done } = await readChunk(reader, signal, idleMs));
+      }
       buffer = (buffer + decoder.decode(value, { stream: !done })).replaceAll(
         "\r\n",
         "\n",
@@ -314,5 +346,103 @@ export async function* sse(
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
+  }
+}
+
+export class ResponseByteLimitError extends Error {
+  readonly code = "RESPONSE_BYTE_LIMIT";
+  constructor(
+    public readonly limitBytes: number,
+    public readonly contentType: string,
+    public readonly preview: string,
+  ) {
+    super(
+      `Response exceeds byte limit (${Math.round(limitBytes / (1024 * 1024))}MiB, content-type=${contentType || "unknown"})`,
+    );
+  }
+}
+
+/**
+ * Classify a provider HTTP response as SSE or buffered JSON.
+ * Handles case-insensitive `text/event-stream` and sniffs the first non-whitespace chunk
+ * so gateways/proxies that drop or mislabel `Content-Type` on SSE streams still enter
+ * incremental SSE parsing (with RepetitionGuard and idle timeouts) instead of buffering 32MiB.
+ */
+export async function classifyProviderResponse(
+  response: Response,
+  signal?: AbortSignal,
+  idleMs = 180000,
+  maxJsonBytes = 32 * 1024 * 1024,
+  maxEventBytes = 8 << 20,
+): Promise<
+  | { kind: "sse"; stream: AsyncGenerator<{ event?: string; data: string }> }
+  | { kind: "json"; body: Buffer }
+> {
+  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  if (contentType.includes("text/event-stream")) {
+    return { kind: "sse", stream: sse(response, signal, idleMs, maxEventBytes) };
+  }
+  assert(response.body, "Response body missing");
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  const head: Uint8Array[] = [];
+  let headSize = 0;
+  let size = 0;
+  let sniffed = false;
+  let handedOff = false;
+  const previewText = () =>
+    Buffer.concat(head, headSize)
+      .subarray(0, 240)
+      .toString("utf8")
+      .replace(/\s+/g, " ")
+      .trim();
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      const { value, done } = await readChunk(reader, signal, idleMs);
+      if (done) break;
+      if (!value?.length) continue;
+      if (headSize < 512) {
+        const take = Math.min(value.length, 512 - headSize);
+        head.push(value.subarray(0, take));
+        headSize += take;
+      }
+      size += value.length;
+      if (size > maxJsonBytes) {
+        throw new ResponseByteLimitError(maxJsonBytes, contentType, previewText());
+      }
+      chunks.push(value);
+      if (!sniffed) {
+        const sample = Buffer.concat(chunks, Math.min(size, 4096)).toString("utf8");
+        const trimmed = sample.replace(/^\uFEFF/, "").replace(/^[ \t\r\n]+/, "");
+        // Wait until we have either a clear JSON opener, a complete SSE field prefix, or enough bytes.
+        if (trimmed.length >= 6 || trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith(":") || trimmed.includes("\n") || size >= 4096) {
+          sniffed = true;
+          if (looksLikeSsePrefix(sample)) {
+            handedOff = true;
+            return {
+              kind: "sse",
+              stream: sseFromReader(reader, chunks, signal, idleMs, maxEventBytes),
+            };
+          }
+        }
+      }
+    }
+    if (!sniffed && size > 0) {
+      const sample = Buffer.concat(chunks, Math.min(size, 4096)).toString("utf8");
+      if (looksLikeSsePrefix(sample)) {
+        handedOff = true;
+        return {
+          kind: "sse",
+          stream: sseFromReader(reader, chunks, signal, idleMs, maxEventBytes),
+        };
+      }
+    }
+    return { kind: "json", body: Buffer.concat(chunks, size) };
+  } finally {
+    if (!handedOff) {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
 }

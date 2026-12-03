@@ -8,9 +8,9 @@ import {
   assert,
   clip,
   object,
-  bounded,
+  classifyProviderResponse,
+  ResponseByteLimitError,
   readPrefix,
-  sse,
   nativeArguments,
   type Obj,
 } from "./util";
@@ -1015,13 +1015,40 @@ export class Providers {
       else result.text += value;
       emit(kind, value);
     };
-    if (!response.headers.get("content-type")?.includes("text/event-stream")) {
-      const data = JSON.parse((await bounded(response)).toString());
+    const contentType = (response.headers.get("content-type") || "").toLowerCase();
+    const redactKey = (text: string) =>
+      text.split(model.apiKey || "\u0000").join("[provider key redacted]");
+    let classified: Awaited<ReturnType<typeof classifyProviderResponse>>;
+    try {
+      classified = await classifyProviderResponse(response, signal);
+    } catch (err: any) {
+      if (err instanceof ResponseByteLimitError || err?.code === "RESPONSE_BYTE_LIMIT") {
+        const limitMiB = Math.max(1, Math.round((err.limitBytes || 32 * 1024 * 1024) / (1024 * 1024)));
+        const preview = err.preview ? clip(redactKey(String(err.preview)), 200) : "";
+        throw new ProviderError(
+          `上游模型响应体超过字节上限（Response exceeds byte limit，>${limitMiB}MiB，model=${model.selection}，HTTP ${response.status}，content-type=${contentType || "unknown"}${preview ? `，首段=${preview}` : ""}）；这是模型接口响应超限，不是浏览器或工具返回超限。`,
+          0,
+        );
+      }
+      throw err;
+    }
+    if (classified.kind === "json") {
+      const rawText = classified.body.toString("utf8");
+      let data: Obj;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        const preview = clip(redactKey(rawText.replace(/\s+/g, " ").trim()), 200);
+        throw new ProviderError(
+          `上游模型返回了非 JSON 响应（HTTP ${response.status}，content-type=${contentType || "unknown"}${preview ? `，首段=${preview}` : ""}）`,
+          0,
+        );
+      }
       meter.observe(data.usage ?? data.error?.usage, data.model, true);
       result = this.jsonResult(model, data, deferToolErrors);
       complete = true;
     } else {
-      for await (const frame of sse(response, signal)) {
+      for await (const frame of classified.stream) {
         emit("activity");
         if (!frame.data) continue;
         if (frame.data === "[DONE]") {

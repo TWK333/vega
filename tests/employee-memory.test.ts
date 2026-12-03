@@ -21,7 +21,7 @@ import {
   ACTIVE_MEMORY_CAP,
   type MemoryRecord,
 } from "../server/core/employee";
-import { formatMemoriesForPrompt, parseTags } from "../server/core/memory";
+import { formatMemoriesForPrompt, parseTags, UNVERIFIED_MODEL_TTL_MS } from "../server/core/memory";
 import { EMPLOYEE_MEMORY_RULES } from "../server/core/prompt";
 import { employeeCall } from "./public-call";
 
@@ -443,4 +443,154 @@ test("recalled memory block and rules treat historical environment/procedure clu
   for (const text of [block, EMPLOYEE_MEMORY_RULES]) {
     assert(!/TAPD|notify=1/i.test(text));
   }
+});
+
+test("memory error defense: blocks runtime errors, drafts speculative failure attributions, and retroactively quarantines legacy bad records", () => {
+  const now = Date.now();
+  // 1. Runtime / transport / upstream errors are blocked at gate time.
+  for (const bad of [
+    "接口经常报 Response exceeds byte limit，改用本地脚本",
+    "拉取列表遇到 ECONNRESET，建议跳过",
+    "测试网关返回 HTTP 502，不要再用该工具",
+    "子会话因 turn_aborted 中断，页面不可用",
+    "构建遇到 OOMKilled，禁止再跑单测",
+  ]) {
+    const res = gateMemoryClaim(bad);
+    assert.equal(res.ok, false, `expected gate rejection for: ${bad}`);
+    if (!res.ok) assert.equal(res.code, "runtime_error");
+  }
+
+  // 2. Model-authored speculative failure attributions (including the real Databrain/CDP incident) stage as draft and stay out of recall.
+  const memories: MemoryRecord[] = [];
+  const realWorldMisattribution =
+    "Databrain dev 的榜单 MetricsTable / DataBrainCalibration 页面很重，用 browser_agent 的 CDP 网络记录抓 operationLog 常因返回体量超上限或 Runtime 超时而失败；这类页面复验宜单页单动作、只读最后一条记录，或改用页面侧日志取证。";
+  const staged = proposeMemory(
+    memories,
+    { claim: realWorldMisattribution, kind: "procedure", source: "model", scene: "computer" },
+    now,
+  );
+  assert.equal(staged.ok, true);
+  if (staged.ok) {
+    assert.equal(staged.action, "draft");
+    assert.equal(staged.memory.status, "draft");
+    assert.ok(staged.note && staged.note.includes("草稿"));
+  }
+  assert.equal(recallMemories(memories, "Databrain dev MetricsTable operationLog", { now }).length, 0);
+
+  // Explicit user/UI write can still activate when user intentionally confirms it.
+  const userConfirmed = resolveMemory(memories, { action: "confirm", id: staged.ok ? staged.memory.id : "" }, now);
+  assert.equal(userConfirmed.memory?.status, "active");
+  assert.equal(userConfirmed.memory?.lastVerifiedAt, now);
+
+  // 3. Retroactive hygiene: legacy active unverified bad memories are suppressed at recall and auto-quarantined on prune without manual deletion.
+  const legacyPool: MemoryRecord[] = [
+    {
+      id: "m_bad_speculative",
+      kind: "procedure",
+      claim: realWorldMisattribution,
+      scope: "global",
+      scene: "computer",
+      confidence: 0.55,
+      usefulness: 0.4,
+      status: "active",
+      links: {},
+      createdAt: now - 1000,
+      updatedAt: now - 1000,
+    },
+    {
+      id: "m_bad_runtime",
+      kind: "environment",
+      claim: "访问报表站点报 Response exceeds byte limit 无法抓取",
+      scope: "global",
+      scene: "computer",
+      confidence: 0.55,
+      usefulness: 0.4,
+      status: "active",
+      links: {},
+      createdAt: now - 1000,
+      updatedAt: now - 1000,
+    },
+  ];
+  assert.equal(recallMemories(legacyPool, "Databrain dev MetricsTable Response exceeds byte limit", { now }).length, 0);
+  const pruned = pruneMemories(legacyPool, now);
+  assert.equal(pruned.changed, true);
+  assert.equal(legacyPool.find((m) => m.id === "m_bad_speculative")?.status, "draft");
+  assert.equal(legacyPool.find((m) => m.id === "m_bad_runtime")?.status, "archived");
+});
+
+test("memory error defense: unverified operational memories expire via TTL, resist passive verification forging, and self-archive on correction or unhelpful feedback", () => {
+  const t0 = 1_700_000_000_000;
+  const memories: MemoryRecord[] = [];
+  const created = proposeMemory(
+    memories,
+    { claim: "报表导出入口位于右上角更多菜单中", kind: "procedure", source: "model", scene: "computer" },
+    t0,
+  );
+  assert(created.ok);
+  const mem = created.memory;
+  assert.equal(mem.status, "active");
+  assert.equal(mem.lastVerifiedAt, undefined);
+  assert.equal(mem.ttl, t0 + UNVERIFIED_MODEL_TTL_MS);
+
+  // Prompt exposes unverified badge + id for direct self-correction.
+  const promptBlock = formatMemoriesForPrompt([mem]);
+  assert.match(promptBlock, /流程·computer·未核实 \| id=/);
+  assert.match(promptBlock, new RegExp(`id=${mem.id}`));
+
+  // Passive keyword recall and task-completion 'success' must NOT forge lastVerifiedAt or inflate confidence.
+  const initialConf = mem.confidence;
+  const state = { memories: [mem] };
+  recallMemory(state, "报表导出入口位于右上角更多菜单中", t0 + 1000, true);
+  assert.equal(mem.lastVerifiedAt, undefined);
+  assert.equal(mem.confidence, initialConf);
+  applyFeedback(mem, "success", t0 + 2000);
+  assert.equal(mem.lastVerifiedAt, undefined);
+  assert.equal(mem.confidence, initialConf);
+
+  // After TTL expires, unverified operational memory is suppressed at recall and archived on prune.
+  const expired = t0 + UNVERIFIED_MODEL_TTL_MS + 1000;
+  assert.equal(recallMemories(memories, "报表导出入口", { now: expired }).length, 0);
+  const pruned = pruneMemories(memories, expired);
+  assert.equal(pruned.changed, true);
+  assert.equal(mem.status, "archived");
+
+  // Explicit 'helpful' marks verified and clears TTL so it survives past 30 days.
+  const verifiedPool: MemoryRecord[] = [];
+  const v = proposeMemory(verifiedPool, { claim: "工单系统地址为 https://ticket.internal", kind: "environment", source: "model" }, t0);
+  assert(v.ok);
+  resolveMemory(verifiedPool, { action: "feedback", id: v.memory.id, signal: "helpful" }, t0 + 5000);
+  assert.equal(v.memory.lastVerifiedAt, t0 + 5000);
+  assert.equal(v.memory.ttl, undefined);
+  assert.equal(recallMemories(verifiedPool, "工单系统地址", { now: expired }).length, 1);
+
+  // Correction feedback immediately archives contradicted unpinned memory and records a correction.
+  const corrPool: MemoryRecord[] = [];
+  const wrong = proposeMemory(corrPool, { claim: "审批入口在左侧设置栏", kind: "procedure", source: "model" }, t0);
+  assert(wrong.ok);
+  const resolved = resolveMemory(
+    corrPool,
+    { action: "feedback", id: wrong.memory.id, signal: "correction", claim: "审批入口已迁移到顶部导航栏" },
+    t0 + 10_000,
+  );
+  assert.equal(wrong.memory.status, "archived");
+  assert.equal(resolved.correction?.kind, "correction");
+  assert.equal(resolved.correction?.claim, "审批入口已迁移到顶部导航栏");
+
+  // Repeated unhelpful feedback auto-archives unpinned operational memory once usefulness/confidence drop low.
+  const badPool: MemoryRecord[] = [];
+  const weak = proposeMemory(badPool, { claim: "旧查询接口需要先传 legacy=1", kind: "environment", source: "model" }, t0);
+  assert(weak.ok);
+  for (let i = 0; i < 3; i++) {
+    resolveMemory(badPool, { action: "feedback", id: weak.memory.id, signal: "unhelpful" }, t0 + (i + 1) * 1000);
+  }
+  assert.equal(weak.memory.status, "archived");
+
+  // Cross-kind contradiction detection: correction catches contradicting procedure.
+  const crossPool: MemoryRecord[] = [];
+  const proc = proposeMemory(crossPool, { claim: "发布前直接跳过单测直接部署", kind: "procedure", source: "model" }, t0);
+  assert(proc.ok);
+  const clash = proposeMemory(crossPool, { claim: "发布前不要直接跳过单测直接部署", kind: "correction", source: "user" }, t0 + 1000);
+  assert(clash.ok);
+  assert.equal(clash.action, "conflict");
+  assert.equal(proc.memory.status, "conflict");
 });

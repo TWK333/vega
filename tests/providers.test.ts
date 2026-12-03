@@ -9,7 +9,7 @@ import { Store, type Message } from "../server/core/store";
 import { promptHistory, archivedResult } from "../server/core/history";
 import { Providers, ProviderError, bodyFor, type Tool } from "../server/core/provider";
 import { retryable } from "../server/core/engine";
-import { readPrefix } from "../server/core/util";
+import { readPrefix, classifyProviderResponse, looksLikeSsePrefix, ResponseByteLimitError } from "../server/core/util";
 import { resolveModel, wireOptions } from "../server/core/config";
 import { Subscriptions } from "../server/core/subscriptions";
 import { Catalog } from "../server/core/catalog";
@@ -1218,4 +1218,123 @@ test("large or empty upstream error bodies preserve ProviderError status and ret
   );
   assert.equal(second.text, "recovered");
   assert.equal(requests, 2, "400 with oversized error body should fall back to full input instead of throwing byte limit");
+});
+
+test("SSE sniffing handles case-insensitive or mislabeled Content-Type, preserves RepetitionGuard, and reports diagnostic byte-limit errors", async () => {
+  assert.equal(looksLikeSsePrefix("data: {\"ok\":true}\n\n"), true);
+  assert.equal(looksLikeSsePrefix("\uFEFF  \n: keepalive\n\n"), true);
+  assert.equal(looksLikeSsePrefix("event: message_start\ndata: {}\n\n"), true);
+  assert.equal(looksLikeSsePrefix("  {\"choices\":[]}"), false);
+  assert.equal(looksLikeSsePrefix("  [1,2,3]"), false);
+
+  // Split first chunk ("da" + "ta: ...") with mislabeled Content-Type still sniffs as SSE.
+  const splitSse = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from("da"));
+        controller.enqueue(Buffer.from('ta: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'));
+        controller.close();
+      },
+    }),
+    { headers: { "Content-Type": "text/plain" } },
+  );
+  const classifiedSplit = await classifyProviderResponse(splitSse);
+  assert.equal(classifiedSplit.kind, "sse");
+  const frames: string[] = [];
+  for await (const f of classifiedSplit.stream) if (f.data) frames.push(f.data);
+  assert.deepEqual(frames, ['{"choices":[{"delta":{"content":"hi"}}]}', "[DONE]"]);
+
+  // Oversized first chunk still captures preview in ResponseByteLimitError.
+  const giantFirst = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from("{\"huge\":\"" + "x".repeat(400) + "\"}"));
+        controller.close();
+      },
+    }),
+    { headers: { "Content-Type": "application/json" } },
+  );
+  await assert.rejects(
+    () => classifyProviderResponse(giantFirst, undefined, 5000, 128),
+    (err: any) => {
+      assert(err instanceof ResponseByteLimitError);
+      assert.equal(err.code, "RESPONSE_BYTE_LIMIT");
+      assert.equal(err.contentType, "application/json");
+      assert.match(err.preview, /^\{"huge":"x+/);
+      return true;
+    },
+  );
+
+  // End-to-end HTTP tests via Providers.chat:
+  let mode: "upper-ct" | "mislabeled-octet" | "mislabeled-repetitive" | "non-json-200" = "upper-ct";
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (mode === "upper-ct") {
+        res.setHeader("Content-Type", "Text/Event-Stream; charset=utf-8");
+        res.end(
+          'data: {"choices":[{"delta":{"content":"upper-ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        );
+        return;
+      }
+      if (mode === "mislabeled-octet") {
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.write(": proxy-keepalive\n\n");
+        res.write('data: {"choices":[{"delta":{"content":"sniffed-ok"},"finish_reason":"stop"}]}\n\n');
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      if (mode === "mislabeled-repetitive") {
+        res.setHeader("Content-Type", "text/plain");
+        const chunk = JSON.stringify({ choices: [{ delta: { content: "重复片段".repeat(40) } }] });
+        for (let i = 0; i < 80; i++) res.write(`data: ${chunk}\n\n`);
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.setHeader("Content-Type", "text/html");
+      res.end("<html>proxy error with secret-key-123</html>");
+    });
+  });
+  await new Promise<void>((yes) => server.listen(0, "127.0.0.1", yes));
+  cleanup.push(
+    () =>
+      new Promise<void>((yes) => {
+        server.closeAllConnections();
+        server.close(() => yes());
+      }),
+  );
+  const baseURL = `http://127.0.0.1:${(server.address() as any).port}/v1`;
+  const providers = new Providers();
+  const signal = AbortSignal.timeout(5000);
+  const m = model("openai-completions", baseURL);
+  m.apiKey = "secret-key-123";
+
+  mode = "upper-ct";
+  assert.equal((await providers.chat(m, "sys", [{ role: "user", text: "hi" }], [], signal)).text, "upper-ok");
+
+  mode = "mislabeled-octet";
+  assert.equal((await providers.chat(m, "sys", [{ role: "user", text: "hi" }], [], signal)).text, "sniffed-ok");
+
+  mode = "mislabeled-repetitive";
+  await assert.rejects(
+    () => providers.chat(m, "sys", [{ role: "user", text: "hi" }], [], signal),
+    (err: any) => {
+      assert(err instanceof ProviderError);
+      assert.equal(err.kind, "repetitive", "mislabeled SSE stream must still engage RepetitionGuard instead of buffering 32MiB");
+      return true;
+    },
+  );
+
+  mode = "non-json-200";
+  await assert.rejects(
+    () => providers.chat(m, "sys", [{ role: "user", text: "hi" }], [], signal),
+    (err: any) => {
+      assert(err instanceof ProviderError);
+      assert.match(err.message, /非 JSON 响应/);
+      assert.match(err.message, /content-type=text\/html/);
+      assert.match(err.message, /\[provider key redacted\]/);
+      assert(!err.message.includes("secret-key-123"));
+      return true;
+    },
+  );
 });
