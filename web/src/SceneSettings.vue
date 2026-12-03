@@ -113,7 +113,7 @@ async function save() {
         <p v-if="key === 'lightweight'" class="hint">新任务与沟通会话从这里起步；留空则无法运行。</p>
         <p v-else-if="key === 'coding'" class="hint">实际进入编码工作时才升级；后续按需求继续编码或回到轻量，原任务历史不变。</p>
         <p v-else-if="key === 'computer'" class="hint">仅显示支持图片的模型；留空则无法启动浏览器执行。电脑场景不能开启分身。</p>
-        <p v-else-if="key === 'ui_polish'" class="hint">可选：用于设计稿 1:1 样式还原与视觉精调（仅显示支持图片的模型，不能开启分身）；留空时自动回退到支持图片的编码模型或浏览器模型。</p>
+        <p v-else-if="key === 'ui_polish'" class="hint">可选：用于前端界面样式、布局与视觉调优/核验（仅显示支持图片的模型，不能开启分身）；留空时自动回退到支持图片的编码模型或浏览器模型。</p>
         <label v-if="key === 'coding'">执行方式 <select v-model="executor"><option value="model">Vega 模型</option><option value="codex">Codex CLI</option><option value="antigravity">Antigravity CLI（反重力）</option></select></label>
         <p v-if="key === 'coding' && executor !== 'model'" class="hint">请在工作区所在机器安装并登录 {{ executor === 'codex' ? 'codex' : 'agy' }}，加入执行账号的 PATH。编码交接会发送给该 CLI；不会自动切换设备或回退到模型。</p>
         <ol v-if="key !== 'coding' || executor === 'model'" class="scene-rows">

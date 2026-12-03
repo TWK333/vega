@@ -20,6 +20,7 @@ import {
   extractPhaseEvidence,
   specialistSystemPrompt,
 } from "../server/core/agent-phase";
+import { EMPLOYEE_DECISION_RULES, EMPLOYEE_SCENE_RULES } from "../server/core/prompt";
 import { boundSceneModel, Engine } from "../server/core/engine";
 import { Store } from "../server/core/store";
 import { Catalog } from "../server/core/catalog";
@@ -617,6 +618,11 @@ test("ui_polish_agent: prompt, dual evidence extraction, session-export tracker,
   for (const toolName of UI_POLISH_TOOLS) {
     assert.ok(prompt.includes(toolName), `ui_polish_agent prompt must mention ${toolName}`);
   }
+  // Coordinator routing rules must broadly cover general UI/CSS/layout tasks (not narrowed to "1:1") and exclude browser_agent overlap
+  assert.ok(EMPLOYEE_SCENE_RULES.includes("不用于前端样式/CSS 排查"));
+  assert.ok(EMPLOYEE_SCENE_RULES.includes("与主控共享同一工作区、任务文件目录及 /tmp"));
+  assert.ok(!EMPLOYEE_SCENE_RULES.includes("1:1"), "routing rule should stay general-purpose without narrowing to 1:1 wording");
+  assert.ok(EMPLOYEE_DECISION_RULES.includes("ui_polish_agent"));
 
   const redact = new Redactor();
   const stageRows: any[] = [
