@@ -166,9 +166,37 @@ test("bash executes pathless commands and runs leading cd fallbacks inside the s
 });
 
 test("read-only environment probes bypass device-wide workspace locking while mutating commands still lock", async (t) => {
-  for (const cmd of ["node --version", "pwd", "which node; node --version", "python3 --version && git --version", "Get-Command node"])
+  for (const cmd of [
+    "node --version",
+    "pwd",
+    "which node; node --version",
+    "python3 --version && git --version",
+    "Get-Command node",
+    'pwd; ls -la; echo "---"; ls -la .. 2>/dev/null | head -50',
+    `pwd; echo "--- ls"; ls -la; find / -maxdepth 4 -type d \\( -name 'intelligence-pc-v2*' -o -name 'databrain-pc-home-v2*' \\) 2>/dev/null | head -30`,
+    'cd /workspace/fe-ai-native-1120427644140165979 && echo "=== FE branch"; git branch --show-current; git log --oneline -5; git remote -v; git worktree list',
+    'cd /workspace/home-ai-native-1120427644140165979 && git status --short | head -20',
+    `cd /workspace/fe-ai-native-1120427644140165979 && rg -l "operationLog|buttonLog" --glob '!node_modules' --glob '!dist' . | head -30`,
+    'cd /workspace && ls validation-1 2>/dev/null; find /workspace -maxdepth 3 -type d -name node_modules 2>/dev/null | head -10',
+  ])
     assert.equal(isReadOnlyShellProbe(cmd), true, cmd);
-  for (const cmd of ["node --version > /tmp/out", "pwd && rm -rf /tmp/x", "node -e 'console.log(1)'", "mkdir -p /repo/a", "git status", "node --version $(id)"])
+  for (const cmd of [
+    "node --version > /tmp/out",
+    "pwd && rm -rf /tmp/x",
+    "node -e 'console.log(1)'",
+    "mkdir -p /repo/a",
+    "git fetch origin develop -q",
+    "git commit -m test",
+    "git branch new-branch",
+    "git branch -D old-branch",
+    "git diff --output=/tmp/patch",
+    "find /tmp -name '*.log' -delete",
+    "rg --pre=sh secret .",
+    "sort -o out.txt in.txt",
+    "node --version $(id)",
+    "ls $(npm root -g)",
+    "cd /repo; pwd; printf ran > stamp.txt",
+  ])
     assert.equal(isReadOnlyShellProbe(cmd), false, cmd);
 
   const store = await Store.open(":memory:");
@@ -212,7 +240,7 @@ test("TaskNotRunningError from claimWorkspace returns task_not_running instead o
     new AbortController().signal,
     () => {},
   );
-  const res = await tools.execute({ id: "mut-2", name: "bash", arguments: { command: "git status" } }, {} as any);
+  const res = await tools.execute({ id: "mut-2", name: "bash", arguments: { command: "git fetch origin" } }, {} as any);
   assert.equal(res.error, true);
   assert.equal(res.stop, true);
   assert.equal(res.value.status, "task_not_running");
@@ -248,4 +276,27 @@ test("explicitShellDirectory narrows chain-confined commands to chainCwd without
   assert.equal(explicitShellDirectory("echo ok && cd /tmp && touch a", false, chainCwd), null);
   assert.equal(explicitShellDirectory("touch /workspace/.vega-users/alice/workspace/bots/e1/shared/x", false, chainCwd), null);
   assert.equal(explicitShellDirectory("echo bad > /usr/bin/evil", false, chainCwd), null);
+  // Quoted JSON API paths do not falsely look like external filesystem paths, and leading export precedes cd.
+  assert.equal(
+    explicitShellDirectory(`curl -X POST https://api.test/op -d '{"path":"/api/v1/permission/operationLog"}' -o out.json`, false, chainCwd),
+    chainCwd,
+  );
+  assert.equal(
+    explicitShellDirectory("export NODE_ENV=test && cd /workspace/fe-repo && npm test", false, chainCwd),
+    "/workspace/fe-repo",
+  );
+  // Container root (e.g. legacy user workspace root): extract single child project dir, scope flat commands, fall back on ambiguous subpaths.
+  const userRoot = "/device/workspace/.vega-users/alice/workspace";
+  assert.equal(
+    explicitShellDirectory(`touch ${userRoot}/fe-9648541-r5/stamp.txt`, false, userRoot, { containerRoot: true }),
+    `${userRoot}/fe-9648541-r5`,
+  );
+  assert.equal(
+    explicitShellDirectory("curl -fsSL https://example.test/a.json -o data.json", false, userRoot, { containerRoot: true }),
+    userRoot,
+  );
+  assert.equal(
+    explicitShellDirectory("rm -rf fe-9648541-r5/tmp", false, userRoot, { containerRoot: true }),
+    null,
+  );
 });

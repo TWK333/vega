@@ -1303,7 +1303,7 @@ test("queued task after task_wait writes queueReason instead of stale checkpoint
     if (turn === 1) {
       return { role: "assistant", calls: [{ id: "prog-1", name: "task_progress", arguments: { message: "已收到产品回复，准备修改代码" } }] };
     }
-    return { role: "assistant", calls: [{ id: "mut-1", name: "bash", arguments: { command: "git status" } }] };
+    return { role: "assistant", calls: [{ id: "mut-1", name: "bash", arguments: { command: "git fetch origin" } }] };
   };
 
   try {

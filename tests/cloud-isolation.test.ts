@@ -363,6 +363,64 @@ test("cloud tools route all filesystem access by owner, preserve edits, and fail
     assert.equal((await fs.stat(sharedDir)).isDirectory(), true, "shared/ directory is never touched by GC");
     assert.equal((await fs.stat(schedDir)).isDirectory(), true, "scheduled task chain dir is protected from GC");
   });
+  await t.test("container-root workspace locks do not cascade onto sibling repos/chains and transient root checks preserve active coding leases", async (sub) => {
+    const config = { model: "fixture/model", provider: { fixture: { baseURL: "https://unused.test", models: { model: {} } } }, scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] } };
+    await store.put("config", config);
+    const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store)), new Chrome(store, new ChromeBridge(), ""));
+    engine.employee.closed = true;
+    sub.after(() => engine.close());
+    const botProfile = await engine.employee.create({ name: "repo-bot" }, "alice");
+    const bot = await engine.employee.for(botProfile.id);
+    const cloud = new CloudRuntime("alice");
+    const rootDir = await cloud.rootCwd();
+    const repoA = await cloud.ensureDir("fe-ai-native-1120427644140165979");
+    const repoAUtils = await cloud.ensureDir("fe-ai-native-1120427644140165979/utils");
+    const repoB = await cloud.ensureDir("fe-9648541-r5");
+
+    const tAId = (await bot.execute("", { action: "add", kind: "todo", text: "task A" })).value.id;
+    const tBId = (await bot.execute("", { action: "add", kind: "todo", text: "task B" })).value.id;
+    const tCId = (await bot.execute("", { action: "add", kind: "todo", text: "task C" })).value.id;
+    await bot.update((s) => {
+      for (const tid of [tAId, tBId, tCId]) bot.task(s, tid).status = "running";
+    });
+    const sA = await store.newSession({ ownerId: "alice", employeeId: botProfile.id, taskId: tAId, cwd: rootDir, scene: "coding" });
+    const sB = await store.newSession({ ownerId: "alice", employeeId: botProfile.id, taskId: tBId, cwd: rootDir, scene: "coding" });
+    const sC = await store.newSession({ ownerId: "alice", employeeId: botProfile.id, taskId: tCId, cwd: rootDir, scene: "coding" });
+
+    // Task A locks repoA persistently, then edits repoA/utils (keeps broader repoA lock intact).
+    assert.equal(await bot.claimWorkspace(sA, true, repoA), true);
+    assert.equal(await bot.claimWorkspace(sA, true, repoAUtils), true);
+    assert.equal(engine.employee.writers.size, 1);
+
+    // Task A runs a transient command in the user container root: must NOT evict repoA lock AND must NOT block Task B in repoB.
+    assert.equal(await bot.claimWorkspace(sA, true, rootDir, { transientIfContainer: true }), true);
+    assert.equal(engine.employee.writers.size, 2);
+    assert.equal(await bot.claimWorkspace(sB, true, repoB), true);
+
+    // Releasing transient leases drops only the container root lease while keeping Task A's repoA lock active.
+    bot.releaseWorkspace(tAId, true);
+    assert.equal(engine.employee.writers.size, 2, "repoA and repoB persistent locks stay held");
+
+    // Task C attempting to write inside repoA/utils still contends with Task A's repoA lock and reports conflict info.
+    assert.equal(await bot.claimWorkspace(sC, true, repoAUtils), false);
+    const waitingC = await bot.findTask(tCId);
+    assert.ok(waitingC?.workspaceWait);
+    assert.match(waitingC?.queueReason || "", new RegExp(tAId));
+    assert.match(waitingC?.queueReason || "", /fe-ai-native-1120427644140165979/);
+
+    // Two tasks both directly locking the container root itself still serialize against each other.
+    await bot.update((s) => {
+      const t = bot.task(s, tCId);
+      t.status = "running";
+      delete t.workspaceWait;
+    });
+    assert.equal(await bot.claimWorkspace(sA, true, rootDir, { transientIfContainer: true }), true);
+    assert.equal(await bot.claimWorkspace(sC, true, rootDir, { transientIfContainer: true }), false);
+
+    bot.releaseWorkspace(tAId);
+    bot.releaseWorkspace(tBId);
+    assert.equal(engine.employee.writers.size, 0);
+  });
   assert.equal(await fs.readFile(protectedFile, "utf8"), "must not be read directly");
   for (const socket of sockets) socket.destroy();
   await new Promise<void>((yes) => server.close(() => yes()));

@@ -10,7 +10,7 @@ import {
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
-import { CHAIN_TMP_DIR, cloudFor, isChainWorkspace, type CloudRuntime } from "./cloud";
+import { CHAIN_TMP_DIR, cloudFor, isChainWorkspace, isCloudContainerRoot, type CloudRuntime } from "./cloud";
 import { join, resolve, dirname, extname, win32, posix } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
@@ -1163,8 +1163,21 @@ export class Tools {
       assert(typeof a.command === "string" && a.command.trim(), "command required");
       assertShellCommand(a.command);
       const agent = this.agent();
-      const chainCwd = !agent && this.cloud && isChainWorkspace(this.session.cwd) ? this.session.cwd : undefined;
-      shellDirectory = explicitShellDirectory(a.command, agent ? agent.platform === "windows" : process.platform === "win32", chainCwd);
+      let scopeCwd: string | undefined;
+      let containerRoot = false;
+      if (!agent && this.cloud && this.session.cwd) {
+        scopeCwd = this.session.cwd;
+        if (!isChainWorkspace(scopeCwd)) {
+          const cloudRoot = await this.cloud.rootCwd().catch(() => undefined);
+          containerRoot = isCloudContainerRoot(scopeCwd, cloudRoot);
+        }
+      }
+      shellDirectory = explicitShellDirectory(
+        a.command,
+        agent ? agent.platform === "windows" : process.platform === "win32",
+        scopeCwd,
+        containerRoot ? { containerRoot: true } : undefined,
+      );
       // A command rejected by the execution binding is not a write attempt on this side.
       if (this.session.employeeId) {
         const side = await this.engine.handoffs.commandSide(this.session.employeeId, a.command);
@@ -1181,7 +1194,12 @@ export class Tools {
       const directory = call.name === "bash" ? shellDirectory : paths.dirname(a.path);
       let claimed: boolean;
       try {
-        claimed = await employee.claimWorkspace(this.session, this.session.scene === "coding" || this.session.scene === "ui_polish" || call.name !== "bash", directory ?? null);
+        claimed = await employee.claimWorkspace(
+          this.session,
+          this.session.scene === "coding" || this.session.scene === "ui_polish" || call.name !== "bash",
+          directory ?? null,
+          call.name === "bash" ? { transientIfContainer: true } : undefined,
+        );
       } catch (e: any) {
         if (e instanceof TaskNotRunningError || e?.code === "TASK_NOT_RUNNING")
           return taskNotRunningOutcome(e.taskStatus);

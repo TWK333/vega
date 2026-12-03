@@ -32,6 +32,7 @@ import {
   cloudFor,
   isBotWorkspace,
   isChainWorkspace,
+  isCloudContainerRoot,
 } from "./cloud";
 import { sortChainTasks, type TaskChainFields, type TaskEdgeKind } from "../../shared/task-chain";
 import {
@@ -118,7 +119,7 @@ const FAULT_RECOVERY_WINDOW_MS = 30 * 60000;
 const RESTART_RECOVERY_LIMIT = 3;
 const RESTART_RECOVERY_WINDOW_MS = 10 * 60000;
 type LiveSuspension = { session: string; token: string; wait: TaskSuspension; ready?: { text?: string } };
-type WorkspaceWriter = { taskId: string; hold: boolean; until?: Promise<void>; release?: boolean };
+type WorkspaceWriter = { taskId: string; hold: boolean; until?: Promise<void>; release?: boolean; container?: boolean };
 const ensuredBotWorkspaces = new Set<string>();
 function ensuredBotKey(ownerId: string, employeeId: string) {
   return `${process.env.VEGA_CLOUD_SOCKET || "/run/vega/cloud.sock"}:${ownerId}:${employeeId}`;
@@ -155,25 +156,68 @@ export type EmployeeState = {
 /** The employee record alone (tasks and runs are rows, loaded by state()). */
 export type EmployeeProfile = Omit<EmployeeState, "tasks" | "runs">;
 // Opaque shell commands may write anywhere on their execution device (or within the owner's isolated cloud workspace).
-const workspaceKey = async (session: Session, directory: string | null) => {
+const resolveWorkspaceLock = async (session: Session, directory: string | null): Promise<{ key: string; container: boolean; tempDir: boolean }> => {
   const cloud = cloudFor(session);
   const scope = (session.localAgent ? "client:" + session.clientId : cloud ? "server:" + cloud.owner : "server") + "\0";
-  if (directory === null) return scope;
+  if (directory === null) return { key: scope, container: false, tempDir: false };
   const windows = ["win32", "windows"].includes(session.localAgent ? session.localPlatform || process.platform : process.platform);
   let path = (windows ? win32 : posix).resolve(directory);
   if (!session.localAgent) try { path = await (cloud ? cloud.fs.realpath(path) : realpath(path)); } catch {}
-  return scope + (windows ? path.toLowerCase() : path);
+  const normalized = windows ? path.toLowerCase() : path;
+  let container = false;
+  if (cloud) {
+    try {
+      const root = await cloud.rootCwd();
+      container = isCloudContainerRoot(normalized, windows ? root.toLowerCase() : root);
+    } catch {}
+  }
+  const tempDir = !windows && (normalized === "/tmp" || normalized.startsWith("/tmp/"));
+  return { key: scope + normalized, container, tempDir };
 };
-function workspaceBusy(writers: ReadonlyMap<string, { taskId: string }>, key: string, taskId: string) {
+function workspaceKeyContains(parentKey: string, childKey: string) {
+  const scopeEnd = parentKey.indexOf("\0") + 1;
+  if (scopeEnd <= 0 || !childKey.startsWith(parentKey.slice(0, scopeEnd))) return false;
+  const parent = parentKey.slice(scopeEnd), child = childKey.slice(scopeEnd);
+  if (!parent || !child) return false;
+  const sep = parent.startsWith("/") ? "/" : "\\";
+  return child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+}
+function formatWorkspaceLockLabel(key: string) {
+  const path = key.slice(key.indexOf("\0") + 1);
+  if (!path) return "全局工作区";
+  const norm = path.replaceAll("\\", "/").replace(/\/+$/, "");
+  const chainMatch = /\/bots\/[^/]+\/chains\/([^/]+(?:\/.*)?)$/.exec(norm);
+  if (chainMatch) return `chains/${chainMatch[1]}`;
+  const parts = norm.split("/").filter(Boolean);
+  return parts.length <= 2 ? parts.join("/") || norm : parts.slice(-2).join("/");
+}
+function workspaceConflict(
+  writers: ReadonlyMap<string, Pick<WorkspaceWriter, "taskId" | "container">>,
+  key: string,
+  taskId: string,
+  container = false,
+): { holderTaskId: string; holderKey: string } | undefined {
   const scope = key.slice(0, key.indexOf("\0") + 1), path = key.slice(scope.length);
   const sep = path.startsWith("/") ? "/" : "\\";
   const contains = (parent: string, child: string) => child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
   for (const [other, writer] of writers) {
     if (writer.taskId === taskId || !other.startsWith(scope)) continue;
     const dir = other.slice(scope.length);
-    if (!path || !dir || path === dir || contains(path, dir) || contains(dir, path)) return true;
+    if (!path || !dir || path === dir) return { holderTaskId: writer.taskId, holderKey: other };
+    // Multi-task cloud container roots (e.g. user workspace root / bots/<id>) serialize direct
+    // writes on the container root itself, without cascading locks onto isolated sibling projects/chains.
+    if (contains(path, dir) && !container) return { holderTaskId: writer.taskId, holderKey: other };
+    if (contains(dir, path) && !writer.container) return { holderTaskId: writer.taskId, holderKey: other };
   }
-  return false;
+  return undefined;
+}
+function workspaceBusy(
+  writers: ReadonlyMap<string, Pick<WorkspaceWriter, "taskId" | "container">>,
+  key: string,
+  taskId: string,
+  container = false,
+) {
+  return !!workspaceConflict(writers, key, taskId, container);
 }
 const defaultEmployeeName = (username: string) => "热心市民小" + username;
 const LEGACY_ROOT_NAME = "默认牛马", LEGACY_NAME_SUFFIX = " 的牛马";
@@ -826,31 +870,62 @@ export class Employee {
       if (this.rerun) { this.rerun = false; this.schedule(); }
     }
   }
-  async claimWorkspace(session: Session, hold = false, directory: string | null = session.cwd) {
+  async claimWorkspace(
+    session: Session,
+    hold = false,
+    directory: string | null = session.cwd,
+    opts?: { transientIfContainer?: boolean },
+  ) {
     if (!session.taskId || session.readOnly) return true;
-    const key = await workspaceKey(session, directory);
+    const { key, container, tempDir } = await resolveWorkspaceLock(session, directory);
+    const effectiveHold = hold && !(opts?.transientIfContainer && (container || tempDir));
     const task = this.task(await this.state(), session.taskId);
     if (task.status !== "running") throw new TaskNotRunningError(task.status);
     const writers = (this.root || this).writers, owner = writers.get(key);
-    if (workspaceBusy(writers, key, task.id)) {
+    const conflict = workspaceConflict(writers, key, task.id, container);
+    if (conflict) {
+      const holderLabel = formatWorkspaceLockLabel(conflict.holderKey);
+      console.info("[Vega] workspace lock contention:", {
+        taskId: task.id,
+        holderTaskId: conflict.holderTaskId,
+        requestKey: key,
+        holderKey: conflict.holderKey,
+        container,
+      });
       let notRunning: string | undefined;
       await this.update(state => {
                 const current = this.task(state, task.id);
                 if (current.status !== "running") { notRunning = current.status; return; }
                 current.status = "queued";
                 current.nextCheckAt = 0;
-                current.workspaceWait = { key, hold };
-                current.queueReason = "工作区正由另一任务写入，释放后自动续做；本步未执行，续做先核对最新文件，不重放已完成操作。";
+                current.workspaceWait = { key, hold: effectiveHold, ...(container ? { container: true } : {}) };
+                current.queueReason = `工作区正由另一任务写入，释放后自动续做；本步未执行，续做先核对最新文件，不重放已完成操作。（占用任务：${conflict.holderTaskId}，目录：${holderLabel}）`;
               });
       if (notRunning) throw new TaskNotRunningError(notRunning);
       return false;
     }
+    // If this task already holds a broader non-container persistent lease covering `key`, keep it intact.
+    if (effectiveHold && !container) {
+      for (const [existingKey, lease] of writers) {
+        if (lease.taskId === task.id && lease.hold && !lease.container && existingKey !== key && workspaceKeyContains(existingKey, key)) {
+          delete lease.release;
+          return true;
+        }
+      }
+    }
     let moved = false;
-    for (const [previous, lease] of writers) if (lease.taskId === task.id && previous !== key) { writers.delete(previous); moved = true; }
+    for (const [previous, lease] of writers) {
+      if (lease.taskId !== task.id || previous === key) continue;
+      // Transient container/tmp/lightweight claims must not evict an active persistent project lock.
+      if (!effectiveHold && lease.hold) continue;
+      writers.delete(previous);
+      moved = true;
+    }
     if (owner?.taskId === task.id) {
-      owner.hold ||= hold;
+      owner.hold ||= effectiveHold;
+      if (container) owner.container = true;
       delete owner.release;
-    } else writers.set(key, { taskId: task.id, hold });
+    } else writers.set(key, { taskId: task.id, hold: effectiveHold, ...(container ? { container: true } : {}) });
     if (moved) this.schedule();
     return true;
   }
@@ -3509,7 +3584,7 @@ export class Employee {
           }
           if (this.runtime.isRunning(t.side === "computer" ? t.computerSession : t.workSession)) { next = Math.min(next, now + 1000); continue; }
           const computer = t.side === "computer" || t.profile === "computer";
-          if (t.workspaceWait && workspaceBusy(writers, t.workspaceWait.key, t.id)) continue;
+          if (t.workspaceWait && workspaceBusy(writers, t.workspaceWait.key, t.id, !!t.workspaceWait.container)) continue;
           if (globalSlots <= 0 || localSlots <= 0) { slotContended = true; continue; }
           if (computer) {
             if ([...this.busy.values()].some((v) => v.computer)) continue;
@@ -3546,7 +3621,11 @@ export class Employee {
           globalSlots--;
           localSlots--;
           if (t.workspaceWait) {
-            writers.set(t.workspaceWait.key, { taskId: t.id, hold: !!t.workspaceWait.hold });
+            writers.set(t.workspaceWait.key, {
+              taskId: t.id,
+              hold: !!t.workspaceWait.hold,
+              ...(t.workspaceWait.container ? { container: true } : {}),
+            });
             delete t.workspaceWait;
           }
           t.queueReason = "";

@@ -2577,9 +2577,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         if (control.signal.aborted && !steered) throw control.signal.reason || Error("Cancelled");
         // 工具批次已经结束（含暂停、等待、审批）。只确认文件基线，不切换执行权，也不据此续做。
         if (!session.phaseRole && !outcomes.some((o) => o?.stop)) await this.confirmWorkspace(session, outcomes, control.signal);
-        if (!session.phaseRole && worker && session.taskId) {
-          if (codeStages.length && codeStages.every((id) => !bashRunning(id))) worker.releaseWorkspace(session.taskId);
-          else if (session.scene !== "coding" && !bashRunning(key) && calls.some((call) => ["write", "edit", "bash", "bash_poll"].includes(call.name))) worker.releaseWorkspace(session.taskId, true);
+        if (worker && session.taskId) {
+          if (!session.phaseRole && codeStages.length && codeStages.every((id) => !bashRunning(id))) worker.releaseWorkspace(session.taskId);
+          else if (!bashRunning(key) && calls.some((call) => ["write", "edit", "bash", "bash_poll"].includes(call.name))) worker.releaseWorkspace(session.taskId, true);
         }
         let stop = false;
         for (const [i, outcome] of outcomes.entries()) {

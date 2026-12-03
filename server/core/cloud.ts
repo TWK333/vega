@@ -39,6 +39,24 @@ export function botWorkspaceFromChain(dir: string | undefined): string | undefin
   const match = /^(.*[\\/]bots[\\/][a-zA-Z0-9_-]{1,100})[\\/]chains[\\/][a-zA-Z0-9_-]{1,100}$/.exec(trimmed);
   return match ? match[1] : undefined;
 }
+/**
+ * True when `dir` is a multi-task container root inside a user's cloud workspace
+ * (`<root>`, `<root>/bots`, `<root>/bots/<id>`, or `<root>/bots/<id>/chains`),
+ * rather than an individual project checkout or task-chain workspace.
+ */
+export function isCloudContainerRoot(dir: string | undefined, cloudRoot: string | undefined): boolean {
+  if (!dir || !cloudRoot) return false;
+  const target = normSlashes(dir);
+  const root = normSlashes(cloudRoot);
+  if (target === root) return true;
+  if (!target.startsWith(root + "/")) return false;
+  const rel = target.slice(root.length + 1);
+  return (
+    rel === "bots" ||
+    /^bots\/[a-zA-Z0-9_-]{1,100}$/.test(rel) ||
+    /^bots\/[a-zA-Z0-9_-]{1,100}\/chains$/.test(rel)
+  );
+}
 const socketPath = () => process.env.VEGA_CLOUD_SOCKET || "/run/vega/cloud.sock";
 export const cloudHealthy = () => cloudRequest(socketPath(), { kind: "health" });
 const identities = new Map<string, Promise<CloudIdentity>>();
