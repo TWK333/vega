@@ -1812,7 +1812,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const taskDigest = !session.phaseRole && employee && !session.taskId
         ? followUpDigest + scheduleDigest(employee.tasks) + (activeTasks.length
           ? `\n[当前活跃任务摘要] ${JSON.stringify(activeTasks)}\n先结合用户意图和任务候选判断是否调整原目标；只有新的独立需求才 employee_task_create（建议带 dedupeKey）。摘要不够时用 employee_status 查看完整字段、计划和结果。\n`
-          : `\n[当前活跃任务摘要] 无活跃任务；若接续已完成任务请用 parentTaskId 建链，全新独立需求才直接 employee_task_create。\n`)
+          : `\n[当前活跃任务摘要] 无活跃任务；若接续已完成任务或重做已取消/取消后封存的任务，必须传 parentTaskId 在原任务链内新建后续或重做分支（不要脱离任务链建孤立任务），全新独立需求才直接 employee_task_create。\n`)
         : "";
       const employeeIdentity = !session.phaseRole && employee ? `\n[当前热心市民] ${employee.name}（id=${employee.id}）\n你只管理当前热心市民的任务。用户直接交代工作时可用 employee_task_create 派单，无需“交给热心市民”口令。独立工作放到任务中执行；沟通会话用于回答、派单、补充和恢复任务。行为约束以工作原则为准。用户明确说出的时刻或重复周期会记在同一条任务上，到点只续做这一条；不要另建职责或章程，也不要在空闲时找活。\n${EMPLOYEE_SCENE_RULES}\n${EMPLOYEE_MEMORY_RULES}` : "";
       let stable = session.phaseRole
@@ -1963,21 +1963,53 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           const matchText = groupId ? groupMessage?.text || "" : [latestChat?.text, latestChat?.quote?.text].filter(Boolean).join("\n");
           matched = matchScope && latestChat && !focusedTaskId && !topicTaskId && !explicitRefs.length ? relatedTasks(matchScope, matchText) : [];
           // shortcut: 最多注入20条匹配摘要；更多时按任务ID缩小范围，不按截断结果猜唯一任务。
-          const matchedTasks = matched.length ? `\n[按标识匹配的任务候选] ${JSON.stringify({ total: matched.length, truncated: matched.length > 20, tasks: matched.slice(-20).map((task) => ({ ...taskSummary(task), ...(task.status === "done" ? { chainable: canChainFrom(task) } : {}) })) })}\n匹配仅供定位，不代表授权或目标相同；比较原目标、用户最新意图与任务详情。已完成（done）任务已冻结禁止 resume，需接续时用 employee_task_create(parentTaskId=..., relation="follow_up")；已取消（cancelled）任务不可原地 resume，重做用 relation="retry"；已停止/失败/未完成任务允许 resume 原地继续（除非用户明确指明新任务）。多个候选仍不能区分或列表被截断时先问用户或按任务ID查询。纯粹询问状态不自动执行，不绕过审批或用户停止。\n` : "";
+          const matchedTasks = matched.length ? `\n[按标识匹配的任务候选] ${JSON.stringify({ total: matched.length, truncated: matched.length > 20, tasks: matched.slice(-20).map((task) => ({ ...taskSummary(task), ...(task.status === "done" ? { chainable: canChainFrom(task) } : {}) })) })}\n匹配仅供定位，不代表授权或目标相同；比较原目标、用户最新意图与任务详情。已完成（done）任务已冻结禁止 resume，需接续时用 employee_task_create(parentTaskId=..., relation="follow_up")；已取消（cancelled）或取消/失败后封存（sealed）的任务不可原地 resume，若用户要求继续/重做，用 employee_task_create(parentTaskId=..., relation="retry") 在同一任务链下开分支重做（严禁脱离任务链另建孤立任务）；已停止/失败/未完成任务允许 resume 原地继续（除非用户明确指明新任务）。多个候选仍不能区分或列表被截断时先问用户或按任务ID查询。纯粹询问状态不自动执行，不绕过审批或用户停止。\n` : "";
           const multiRefTasks = explicitRefs.length > 1
-            ? `\n[本次显式引用的多个任务] ${JSON.stringify(explicitRefs.map((ref) => { const found = matchScope?.find((t) => t.id === ref.id); return found ? { ...taskSummary(found), ...(ref.intent ? { intent: ref.intent } : {}) } : { id: ref.id, title: ref.title, status: ref.status || "unavailable", ...(ref.intent ? { intent: ref.intent } : {}) }; }))}\n用户显式引用了以上任务；先结合问题判断意图，禁止对 done/cancelled 任务调用 resume。\n`
+            ? `\n[本次显式引用的多个任务] ${JSON.stringify(explicitRefs.map((ref) => { const found = matchScope?.find((t) => t.id === ref.id); return found ? { ...taskSummary(found), ...(ref.intent ? { intent: ref.intent } : {}) } : { id: ref.id, title: ref.title, status: ref.status || "unavailable", ...(ref.intent ? { intent: ref.intent } : {}) }; }))}\n用户显式引用了以上任务；先结合问题判断意图，禁止对 done/cancelled/sealed 任务调用 resume；接续已完成任务用 follow_up，重做已取消或取消后封存的任务用 relation="retry" 在原任务链内新建分支。\n`
             : "";
-          const taskIndex = employeeState ? "\n当前任务索引（内容已节选；完整内容、进度和结果用employee_status传taskId查看）：" + JSON.stringify(employeeState.tasks.slice(-30).map((task) => ({ id: task.id, text: [...task.text].slice(0, 120).join(""), status: task.status, ...(task.chainId ? { chainId: task.chainId, chainSeq: task.chainSeq } : {}), ...(task.key ? { dedupeKey: task.key } : {}) }))) : "";
+          const taskIndex = employeeState ? "\n当前任务索引（内容已节选；完整内容、进度和结果用employee_status传taskId查看）：" + JSON.stringify(employeeState.tasks.slice(-30).map((task) => ({ id: task.id, text: [...task.text].slice(0, 120).join(""), status: task.status, ...(task.status === "sealed" && task.sealedFrom ? { sealedFrom: task.sealedFrom } : {}), ...(task.chainId ? { chainId: task.chainId, chainSeq: task.chainSeq } : {}), ...(task.parentId ? { parentId: task.parentId } : {}), ...(task.key ? { dedupeKey: task.key } : {}) }))) : "";
+          const focusedChainList = focusedTask?.chainId && matchScope
+            ? sortChainTasks(matchScope.filter((t) => t.chainId === focusedTask.chainId))
+            : [];
+          const findNearestNonSealedAncestor = (task: Task): Task | undefined => {
+            if (!matchScope?.length) return undefined;
+            const visited = new Set<string>([task.id]);
+            let pid = task.parentId;
+            while (pid && !visited.has(pid)) {
+              visited.add(pid);
+              const parent = matchScope.find((item) => item.id === pid);
+              if (!parent) break;
+              if (parent.status !== "sealed" && canChainFrom(parent)) return parent;
+              pid = parent.parentId;
+            }
+            return undefined;
+          };
           let focusedGuidance = "";
           if (focusedTask) {
             if (focusedTask.status === "done") focusedGuidance = `该任务已完成并冻结，严禁调用 resume；若用户要求修改、补充或继续延伸，必须调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="follow_up") 在任务链下新建后续任务${focusedChainable ? "" : "（若为职责任务则不可建链）"}。`;
             else if (focusedTask.status === "cancelled") focusedGuidance = `该任务已取消，不可原地 resume；若用户要求重新做，调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开分支重做。`;
+            else if (focusedTask.status === "sealed") {
+              const ancestor = findNearestNonSealedAncestor(focusedTask);
+              const fallbackNode = ancestor || [...focusedChainList].reverse().find((t) => t.id !== focusedTask.id && t.status !== "sealed" && canChainFrom(t));
+              const canRetryInChain = ["cancelled", "stopped", "failed"].includes(focusedTask.sealedFrom || "") || !!fallbackNode || !!focusedTask.chainId;
+              focusedGuidance = canRetryInChain
+                ? `该任务已封存（原状态：${focusedTask.sealedFrom || "sealed"}），不可原地恢复、续做或重新派发；但它属于需要延续的任务链，若用户明确要求继续或重新执行，严禁脱离任务链另建孤立任务，请调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在同一任务链内新建重做分支（原封存节点保持只读封存不动${ancestor ? `，系统会自动挂在未封存前置节点 ${ancestor.id} 下` : ""}）${fallbackNode && fallbackNode.id !== ancestor?.id ? `，或基于同链未封存节点 ${fallbackNode.id} 建链` : ""}。`
+                : `该任务已封存（原状态：${focusedTask.sealedFrom || "sealed"}），不可原地恢复、续做或重新派发；仅在用户明确要求重新执行时另行处理，不要调用 resume。`;
+            }
+            else if (focusedTask.status === "failed") focusedGuidance = `该任务已失败，默认允许调用 employee_task_manage(resume) 原地继续，或调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开分支重做。`;
             else if (focusedTask.status === "stopped") focusedGuidance = `该任务已停止，默认允许调用 employee_task_manage(resume) 原地继续，除非用户明确指明开新任务或新分支。`;
             else focusedGuidance = `该任务尚未完结，需要调整或补充时优先用 employee_task_manage(resume) 原地处理；纯粹询问状态不自动执行。`;
           }
-          const focusedChainNodes = focusedTask?.chainId && matchScope
-            ? sortChainTasks(matchScope.filter((t) => t.chainId === focusedTask.chainId)).slice(-8).map((t) => ({ id: t.id, seq: t.chainSeq, status: t.status, edgeKind: t.edgeKind, retryOf: t.retryOf, text: [...t.text].slice(0, 60).join("") }))
-            : [];
+          const focusedChainNodes = focusedChainList.slice(-8).map((t) => ({
+            id: t.id,
+            seq: t.chainSeq,
+            status: t.status,
+            ...(t.status === "sealed" && t.sealedFrom ? { sealedFrom: t.sealedFrom } : {}),
+            ...(t.parentId ? { parentId: t.parentId } : {}),
+            edgeKind: t.edgeKind,
+            retryOf: t.retryOf,
+            text: [...t.text].slice(0, 60).join(""),
+          }));
           const focusLabel = topicTask ? "[本次话题关联群任务]" : singleRef ? "[本次 # 显式引用任务]" : "[本次引用关联任务]";
           const focusKind = topicTask ? "话题" : singleRef ? "显式引用" : "引用消息";
           const taskContext = focusedTaskId

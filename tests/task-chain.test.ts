@@ -98,3 +98,82 @@ test("groups route single-employee #taskRefs directly without narrator and aggre
     await store.close();
   }
 });
+
+test("task chain continues as a retry branch when a cancelled task in the chain was sealed, without reviving the sealed node", async () => {
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  try {
+    await store.put("config", {
+      scenes: { lightweight: ["p/m"], coding: ["p/m"], computer: ["p/m"] },
+      model: "p/m",
+      provider: { p: { api: "openai-completions", baseURL: "https://unused.test", models: { m: { limit: { context: 128000, output: 8192 } } } } },
+    });
+    const emp = await engine.employee.for((await engine.employee.create({ name: "校准助手" }, "admin")).id);
+
+    // 1. Chain: t1(done) -> t2(cancelled -> sealed)
+    const t1 = await emp.execute("", { action: "add", kind: "todo", text: "第一轮按设计稿校准" });
+    await emp.update((s) => { emp.task(s, t1.value.id).status = "done"; });
+    const t2 = await emp.execute("", { action: "add", kind: "todo", text: "第二轮校准", parentTaskId: t1.value.id, relation: "follow_up" });
+    await emp.update((s) => { emp.task(s, t2.value.id).status = "cancelled"; });
+    await emp.control({ action: "seal", id: t2.value.id, manual: true });
+    assert.equal(emp.task(await emp.state(), t2.value.id).status, "sealed");
+    assert.equal(emp.task(await emp.state(), t2.value.id).sealedFrom, "cancelled");
+
+    // Sealed node itself still cannot be resumed or redispatched
+    await assert.rejects(emp.control({ action: "resume", id: t2.value.id }), /封存/);
+    await assert.rejects(emp.control({ action: "redispatch", id: t2.value.id, confirmed: true }), /封存/);
+
+    // Continuing via parentTaskId=t2 (retry or default) attaches t3 under non-sealed ancestor t1 in the SAME chain
+    const t3 = await emp.execute("", { action: "add", kind: "todo", text: "重新按设计稿校准", parentTaskId: t2.value.id, relation: "retry" });
+    assert.equal(t3.value.chainId, t2.value.chainId);
+    assert.equal(t3.value.parentId, t1.value.id);
+    assert.equal(t3.value.edgeKind, "retry");
+    assert.equal(t3.value.retryOf, t2.value.id);
+    assert.equal(t3.value.chainSeq, 3);
+    assert.equal(emp.task(await emp.state(), t2.value.id).status, "sealed", "sealed node remains untouched and sealed");
+
+    // 2. Root task cancelled -> sealed: retrying creates a sibling root inside the same chain
+    const rootCancelled = await emp.execute("", { action: "add", kind: "todo", text: "单节点校准任务" });
+    await emp.update((s) => { emp.task(s, rootCancelled.value.id).status = "cancelled"; });
+    await emp.control({ action: "seal", id: rootCancelled.value.id, manual: true });
+    const retriedRoot = await emp.execute("", { action: "add", kind: "todo", text: "重开校准任务", parentTaskId: rootCancelled.value.id, relation: "retry" });
+    const stateAfterRoot = await emp.state();
+    assert.ok(retriedRoot.value.chainId);
+    assert.equal(retriedRoot.value.chainId, emp.task(stateAfterRoot, rootCancelled.value.id).chainId);
+    assert.equal(retriedRoot.value.parentId, undefined);
+    assert.equal(retriedRoot.value.edgeKind, "retry");
+    assert.equal(retriedRoot.value.retryOf, rootCancelled.value.id);
+    assert.equal(retriedRoot.value.chainSeq, 2);
+    assert.equal(emp.task(stateAfterRoot, rootCancelled.value.id).status, "sealed");
+
+    // 3. Standalone done -> sealed task still rejects follow_up
+    const doneSealed = await emp.execute("", { action: "add", kind: "todo", text: "已封存的完成任务" });
+    await emp.update((s) => { emp.task(s, doneSealed.value.id).status = "done"; });
+    await emp.control({ action: "seal", id: doneSealed.value.id, manual: true });
+    await assert.rejects(
+      emp.execute("", { action: "add", kind: "todo", text: "试图 follow_up", parentTaskId: doneSealed.value.id, relation: "follow_up" }),
+      /封存/,
+    );
+
+    // 4. Chat focusedGuidance for a sealed node in a chain guides continuing via retry inside the chain (never "尚未完结")
+    const chat = await emp.chat("admin");
+    let promptSeen = "";
+    engine.providers.chat = async (_model, _sys, msgs) => {
+      promptSeen = msgs.map((m) => String(m.text || "")).join("\n");
+      return { role: "assistant", text: "好的" };
+    };
+    await engine.run(chat.id, {
+      role: "user",
+      text: "请继续，重新根据设计稿进行校准",
+      taskRefs: [{ id: t2.value.id, title: "第二轮校准" }],
+    });
+    assert(!promptSeen.includes("该任务尚未完结"), "sealed task must never be guided as unfinished");
+    assert(promptSeen.includes(`parentTaskId="${t2.value.id}", relation="retry"`), `expected chain retry guidance, got: ${promptSeen}`);
+    assert(promptSeen.includes(t1.value.id), "guidance should mention the non-sealed ancestor in the chain");
+    assert(promptSeen.includes(`"sealedFrom":"cancelled"`), "chain context should expose sealedFrom");
+  } finally {
+    await engine.close();
+    await store.close();
+  }
+});

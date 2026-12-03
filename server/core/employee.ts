@@ -242,6 +242,7 @@ export const taskSummary = (t: Task) =>
     id: t.id,
     title: t.title || undefined,
     status: t.status,
+    sealedFrom: t.status === "sealed" && t.sealedFrom ? t.sealedFrom : undefined,
     dedupeKey: t.key || undefined,
     chainId: t.chainId || undefined,
     parentId: t.parentId || undefined,
@@ -1409,8 +1410,27 @@ export class Employee {
     root.priority.add(this.employeeId);
     root.wake(Date.now());
   }
+  /** Walk parentId upward from `source` to find the nearest non-sealed, non-duty ancestor in the chain. */
+  private nearestNonSealedAncestor(s: EmployeeState, source: Task): Task | undefined {
+    const visited = new Set<string>([source.id]);
+    let pid = source.parentId;
+    while (pid && !visited.has(pid)) {
+      visited.add(pid);
+      const parent = s.tasks.find((item) => item.id === pid);
+      if (!parent) break;
+      if (parent.status !== "sealed" && !parent.dutyId && !parent.fromDuty) return parent;
+      pid = parent.parentId;
+    }
+    return undefined;
+  }
   private attachToChain(s: EmployeeState, source: Task, relation: TaskEdgeKind, branchLabel?: unknown): TaskChainFields {
-    assert(source.status !== "sealed", SEALED_MESSAGE);
+    const sealedAbandoned = source.status === "sealed" && ["cancelled", "stopped", "failed"].includes(source.sealedFrom || "");
+    const nonSealedAncestor = source.status === "sealed" ? this.nearestNonSealedAncestor(s, source) : undefined;
+    const allowSealedRetry =
+      source.status === "sealed" &&
+      relation === "retry" &&
+      (sealedAbandoned || !!nonSealedAncestor || !!source.chainId);
+    assert(source.status !== "sealed" || allowSealedRetry, SEALED_MESSAGE);
     if (!source.chainId) {
       source.chainId = id("ch");
       source.chainSeq ||= 1;
@@ -1418,9 +1438,12 @@ export class Employee {
     const maxSeq = Math.max(0, ...s.tasks.filter((x) => x.chainId === source.chainId).map((x) => x.chainSeq || 0));
     const label = typeof branchLabel === "string" && branchLabel.trim() ? clip(branchLabel.trim(), 80) : undefined;
     if (relation === "retry") {
+      const parentId = source.status === "sealed"
+        ? nonSealedAncestor?.id
+        : (source.parentId ? (this.nearestNonSealedAncestor(s, source)?.id ?? source.parentId) : undefined);
       return {
         chainId: source.chainId,
-        parentId: source.parentId || undefined,
+        parentId: parentId || undefined,
         edgeKind: "retry",
         retryOf: source.id,
         chainSeq: maxSeq + 1,
@@ -1573,9 +1596,25 @@ export class Employee {
               if (a.parentTaskId !== undefined && a.parentTaskId !== "") {
                 assert(typeof a.parentTaskId === "string", "parentTaskId must be a string");
                 source = this.task(s, a.parentTaskId);
-                assert(source.status !== "sealed", SEALED_MESSAGE);
                 assert(!source.dutyId && !source.fromDuty, "职责任务不能作为任务链父节点");
-                relation = a.relation || (source.status === "done" ? "follow_up" : ["cancelled", "stopped", "failed"].includes(source.status) ? "retry" : "fork");
+                const effectiveStatus = source.status === "sealed" ? (source.sealedFrom || "sealed") : source.status;
+                const sealedAbandoned = source.status === "sealed" && ["cancelled", "stopped", "failed"].includes(effectiveStatus);
+                const nonSealedAncestor = source.status === "sealed" ? this.nearestNonSealedAncestor(s, source) : undefined;
+                if (source.status === "sealed") {
+                  // A sealed node itself can never be revived, but a cancelled/failed/stopped sealed node
+                  // (or a sealed branch inside a chain) must not block opening a new retry branch in the same chain.
+                  const requestedRel = a.relation as TaskEdgeKind | undefined;
+                  if (sealedAbandoned || ((requestedRel === "retry" || !requestedRel) && (!!nonSealedAncestor || !!source.chainId))) {
+                    relation = "retry";
+                  } else if (nonSealedAncestor && requestedRel && ["follow_up", "fork", "subtask"].includes(requestedRel)) {
+                    source = nonSealedAncestor;
+                    relation = requestedRel;
+                  } else {
+                    assert(false, SEALED_MESSAGE);
+                  }
+                } else {
+                  relation = a.relation || (source.status === "done" ? "follow_up" : ["cancelled", "stopped", "failed"].includes(source.status) ? "retry" : "fork");
+                }
                 assert(["follow_up", "retry", "fork", "subtask"].includes(relation!), "Invalid relation");
               }
               const sameKey = a.key ? s.tasks.filter((item) => item.key === a.key) : [];
@@ -3807,6 +3846,7 @@ export class Employee {
             seq: n.chainSeq,
             id: n.id,
             status: n.status,
+            ...(n.status === "sealed" && n.sealedFrom ? { sealedFrom: n.sealedFrom } : {}),
             edgeKind: n.edgeKind,
             retryOf: n.retryOf,
             text: excerpt(n.text, 80),
@@ -3834,6 +3874,7 @@ export class Employee {
             id: abandoned.id,
             seq: abandoned.chainSeq,
             status: abandoned.status,
+            ...(abandoned.status === "sealed" && abandoned.sealedFrom ? { sealedFrom: abandoned.sealedFrom } : {}),
             text: abandoned.text,
             reason: clip(String(abandoned.result || abandoned.waiting || abandoned.approval || ""), 1000) || undefined,
             checkpoint: abandoned.checkpoint || undefined,
