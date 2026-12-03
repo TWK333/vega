@@ -4,6 +4,7 @@ import Icon from "./Icon.vue";
 import { theme } from "./theme.js";
 import { taskDisplayTitle } from "./conversation.js";
 import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, shortTime, taskLabel } from "./task-status.js";
+import { PIXEL_GRID_SIZE, renderPixelFrame } from "./pixel-avatar.js";
 import {
   SQUARE_SIZE,
   LIFECYCLE_TERRITORY_TINTS,
@@ -644,25 +645,6 @@ function drawPatternDefs(defs, mode) {
   addHatch("hatch-cancelled", mode === "dark" ? "#78716c" : "#8c8273", mode === "dark" ? 0.24 : 0.22, -45, 13);
   addHatch("hatch-sealed", mode === "dark" ? "#475569" : "#3f3a34", mode === "dark" ? 0.34 : 0.28, 45, 11, true);
   addHatch("hatch-failed", mode === "dark" ? "#f87171" : "#dc2626", mode === "dark" ? 0.28 : 0.22, -45, 10);
-  // Subtle royal diamond pattern for 治所 (capital) tiles so they stand out from surrounding counties
-  const capPat = svgNode("pattern", {
-    id: "hatch-capital",
-    width: 14,
-    height: 14,
-    patternUnits: "userSpaceOnUse",
-    patternTransform: "rotate(45)",
-  });
-  capPat.appendChild(
-    svgNode("rect", {
-      x: 5.5,
-      y: 5.5,
-      width: 2.6,
-      height: 2.6,
-      fill: mode === "dark" ? "#facc15" : "#b45309",
-      "fill-opacity": mode === "dark" ? 0.22 : 0.16,
-    }),
-  );
-  defs.appendChild(capPat);
 }
 
 function buildTopoFeatures(defs, layout, mode, seedOffset) {
@@ -753,9 +735,30 @@ function renderWorld({ refit = false } = {}) {
   for (const prov of provList) {
     const pb = byProv.get(prov.id);
     if (!pb?.cellPaths.length) continue;
-    const cp = svgNode("clipPath", { id: `clip-zhou-${prov.id.replace(/[^a-zA-Z0-9_-]/g, "_")}` });
+    const safeId = prov.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const cp = svgNode("clipPath", { id: `clip-zhou-${safeId}` });
     for (const d of pb.cellPaths) cp.appendChild(svgNode("path", { d }));
     defs.appendChild(cp);
+    // Per-bot subtle diamond texture on its 治所 tile so it harmonizes with the bot's own color
+    const pal = prov[mode];
+    const capPat = svgNode("pattern", {
+      id: `hatch-capital-${safeId}`,
+      width: 14,
+      height: 14,
+      patternUnits: "userSpaceOnUse",
+      patternTransform: "rotate(45)",
+    });
+    capPat.appendChild(
+      svgNode("rect", {
+        x: 5.5,
+        y: 5.5,
+        width: 2.6,
+        height: 2.6,
+        fill: pal.border,
+        "fill-opacity": mode === "dark" ? 0.24 : 0.16,
+      }),
+    );
+    defs.appendChild(capPat);
   }
 
   const addMarker = (id, color) => {
@@ -809,11 +812,12 @@ function renderWorld({ refit = false } = {}) {
     const pal = prov[mode];
     const isFocusedBot = props.focusedBotId === prov.id;
     const dimmed = !!focusedChainId.value;
+    const safeProvId = prov.id.replace(/[^a-zA-Z0-9_-]/g, "_");
     const path = svgNode("path", {
       d: shape.d,
       fill: pal.capitalFill,
       stroke: isFocusedBot ? pal.border : pal.capitalStroke,
-      "stroke-width": isFocusedBot ? 2.4 : 1.5,
+      "stroke-width": isFocusedBot ? 2.4 : 1.4,
       class: `region-tile capital-tile ${dimmed ? "dimmed" : ""} ${isFocusedBot ? "selected-bot" : ""}`,
     });
     path.addEventListener("click", () => selectBot(prov.id));
@@ -824,7 +828,7 @@ function renderWorld({ refit = false } = {}) {
     tileLayer.appendChild(
       svgNode("path", {
         d: shape.d,
-        fill: "url(#hatch-capital)",
+        fill: `url(#hatch-capital-${safeProvId})`,
         "pointer-events": "none",
         opacity: dimmed ? "0.18" : "1",
       }),
@@ -1236,8 +1240,8 @@ function renderWorld({ refit = false } = {}) {
       g.appendChild(
         svgNode("circle", {
           cx: 0,
-          cy: -10,
-          r: 34,
+          cy: -14,
+          r: 36,
           class: "capital-focus-ring",
           stroke: pal.border,
         }),
@@ -1246,67 +1250,60 @@ function renderWorld({ refit = false } = {}) {
       g.appendChild(
         svgNode("circle", {
           cx: 0,
-          cy: -10,
-          r: 30,
+          cy: -14,
+          r: 33,
           class: "capital-pulse-ring",
           stroke: pal.border,
         }),
       );
     }
 
-    const glyph = svgNode("g", { class: "city-glyph", transform: "translate(0, -10)" });
-    const strokeCol = mode === "dark" ? "#0f172a" : "#ffffff";
-    const palaceFill = prov.sleeping ? (mode === "dark" ? "#475569" : "#78716c") : pal.crest;
-    const roofAccent = mode === "dark" ? "#fde68a" : "#f59e0b";
-
-    // Shadow base + grand double-eaved state capital citadel (治所大殿)
-    glyph.appendChild(svgNode("ellipse", { cx: 0, cy: 19, rx: 27, ry: 8.5, fill: "rgba(0,0,0,0.24)" }));
+    // Bot's own 64×64 pixel citizen standing directly on its 治所 territory (no castle behind it)
+    const glyph = svgNode("g", { class: "city-glyph capital-pixel-glyph", transform: "translate(0, -14)" });
     glyph.appendChild(
-      svgNode("path", {
-        d: "M -25 17 L -25 2 L -20 2 L -20 -4 L -13 -4 L -13 -12 L -17 -12 L 0 -25 L 17 -12 L 13 -12 L 13 -4 L 20 -4 L 20 2 L 25 2 L 25 17 Z",
-        fill: palaceFill,
-        stroke: strokeCol,
-        "stroke-width": 2.2,
-        "stroke-linejoin": "round",
+      svgNode("ellipse", {
+        cx: 0,
+        cy: 22,
+        rx: 21,
+        ry: 6.5,
+        fill: "rgba(0,0,0,0.22)",
       }),
     );
-    // Golden ridge & roof line
     glyph.appendChild(
-      svgNode("path", {
-        d: "M -15 -12 L 0 -24 L 15 -12",
+      svgNode("ellipse", {
+        cx: 0,
+        cy: 21,
+        rx: 25,
+        ry: 8.5,
         fill: "none",
-        stroke: roofAccent,
-        "stroke-width": 2.4,
-        "stroke-linecap": "round",
-        "stroke-linejoin": "round",
+        stroke: pal.border,
+        "stroke-width": isFocusedBot ? 2.2 : 1.3,
+        "stroke-opacity": isFocusedBot ? 0.9 : 0.45,
       }),
     );
-    // Palatial arch gate
-    glyph.appendChild(
-      svgNode("path", {
-        d: "M -5.5 17 L -5.5 7 A 5.5 5.5 0 0 1 5.5 7 L 5.5 17 Z",
-        fill: strokeCol,
-        opacity: 0.85,
-      }),
-    );
-    // Capital star / seal crest atop spire
-    glyph.appendChild(svgNode("circle", { cx: 0, cy: -28, r: 5.5, fill: roofAccent, stroke: strokeCol, "stroke-width": 1.3 }));
-    glyph.appendChild(
-      svgNode(
-        "text",
-        { x: 0, y: -25.2, "text-anchor": "middle", fill: "#1c1917", "font-size": 7.5, "font-weight": 900 },
-        "治",
-      ),
-    );
+
+    const spriteSize = 62;
+    const spriteScale = spriteSize / PIXEL_GRID_SIZE;
+    const pixelFrame = renderPixelFrame(prov.pixel?.role, prov.pixel?.hex || prov.hex, 0, "idle");
+    const spriteG = svgNode("g", {
+      transform: `translate(${(-spriteSize / 2).toFixed(2)}, ${(-spriteSize / 2 - 4).toFixed(2)}) scale(${spriteScale.toFixed(5)})`,
+      "shape-rendering": "crispEdges",
+      ...(prov.sleeping ? { opacity: "0.7" } : {}),
+    });
+    for (const layer of pixelFrame.layers) {
+      spriteG.appendChild(svgNode("path", { d: layer.d, fill: layer.fill }));
+    }
+    glyph.appendChild(spriteG);
+
     if (prov.sleeping) {
-      glyph.appendChild(svgNode("circle", { cx: 20, cy: -16, r: 7.5, fill: "#64748b", stroke: "#fff", "stroke-width": 1.4 }));
+      glyph.appendChild(svgNode("circle", { cx: 22, cy: -20, r: 7.5, fill: "#64748b", stroke: "#fff", "stroke-width": 1.4 }));
       glyph.appendChild(
-        svgNode("text", { x: 20, y: -12.8, "text-anchor": "middle", fill: "#fff", "font-size": 8.5, "font-weight": 800 }, "眠"),
+        svgNode("text", { x: 22, y: -16.8, "text-anchor": "middle", fill: "#fff", "font-size": 8.5, "font-weight": 800 }, "眠"),
       );
     } else if (prov.running) {
-      glyph.appendChild(svgNode("circle", { cx: 20, cy: -16, r: 7.5, fill: "#2563eb", stroke: "#fff", "stroke-width": 1.4 }));
+      glyph.appendChild(svgNode("circle", { cx: 22, cy: -20, r: 7.5, fill: pal.crest, stroke: "#fff", "stroke-width": 1.4 }));
       glyph.appendChild(
-        svgNode("text", { x: 20, y: -12.8, "text-anchor": "middle", fill: "#fff", "font-size": 8.5, "font-weight": 800 }, "令"),
+        svgNode("text", { x: 22, y: -16.8, "text-anchor": "middle", fill: "#fff", "font-size": 8.5, "font-weight": 800 }, "令"),
       );
     }
     g.appendChild(glyph);

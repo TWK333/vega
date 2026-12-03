@@ -1,6 +1,7 @@
 // Pure Voronoi + 3-octave fractal shared border + jigsaw puzzle engine for Group Chat Territory Map.
 // Adapted from vega-map-v13-voronoi.html for real Vega group bots (州/治所), task chains (郡) and tasks (县).
 import { taskLabel } from "./task-status.js";
+import { resolvePixelAvatar } from "../../shared/employee-avatars";
 
 export const SPACING = 168;
 export const SQUARE_SIZE = 132;
@@ -14,81 +15,170 @@ const DIRS = [
   { q: 0, r: 1 },
 ];
 
-// Royal gilded-ivory capital ground so every bot's 治所 stands out unmistakably from surrounding task colors.
-export const CAPITAL_GROUND = {
-  light: { fill: "#f6e9c6", innerBorder: "#c89b3c" },
-  dark: { fill: "rgba(218, 175, 74, 0.24)", innerBorder: "#eab308" },
-};
+// =========================================================================
+// Bot-derived Cartographic Color Engine
+// Each bot's 治所 (capital) and surrounding territory harmonize with that bot's own pixel avatar color.
+// =========================================================================
+function hexToRgb(hex) {
+  const m = /^#?([0-9a-fA-F]{6})$/.exec(hex || "");
+  if (!m) return { r: 56, g: 120, b: 251 };
+  const n = parseInt(m[1], 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
 
-export const PROVINCE_PALETTES = [
-  {
-    dark: { border: "#60a5fa", ribbon: "#3b82f6", text: "#bfdbfe", crest: "#2563eb", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
-    light: { border: "#1d4ed8", ribbon: "#2563eb", text: "#1e3a8a", crest: "#1d4ed8", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
-  },
-  {
-    dark: { border: "#34d399", ribbon: "#10b981", text: "#a7f3d0", crest: "#059669", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
-    light: { border: "#047857", ribbon: "#059669", text: "#064e3b", crest: "#047857", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
-  },
-  {
-    dark: { border: "#c084fc", ribbon: "#8b5cf6", text: "#e9d5ff", crest: "#7c3aed", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
-    light: { border: "#6d28d9", ribbon: "#7c3aed", text: "#4c1d95", crest: "#6d28d9", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
-  },
-  {
-    dark: { border: "#fbbf24", ribbon: "#d97706", text: "#fde68a", crest: "#b45309", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
-    light: { border: "#b45309", ribbon: "#d97706", text: "#78350f", crest: "#b45309", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
-  },
-  {
-    dark: { border: "#fb7185", ribbon: "#e11d48", text: "#fecdd3", crest: "#be123c", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
-    light: { border: "#be123c", ribbon: "#e11d48", text: "#881337", crest: "#be123c", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
-  },
-  {
-    dark: { border: "#22d3ee", ribbon: "#06b6d4", text: "#a5f3fc", crest: "#0891b2", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
-    light: { border: "#0e7490", ribbon: "#0891b2", text: "#164e63", crest: "#0e7490", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
-  },
-  {
-    dark: { border: "#a3e635", ribbon: "#65a30d", text: "#d9f99d", crest: "#4d7c0f", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
-    light: { border: "#4d7c0f", ribbon: "#65a30d", text: "#365314", crest: "#4d7c0f", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
-  },
-  {
-    dark: { border: "#818cf8", ribbon: "#4f46e5", text: "#c7d2fe", crest: "#4338ca", capitalFill: CAPITAL_GROUND.dark.fill, capitalStroke: "#eab308" },
-    light: { border: "#4338ca", ribbon: "#4f46e5", text: "#312e81", crest: "#4338ca", capitalFill: CAPITAL_GROUND.light.fill, capitalStroke: "#c89b3c" },
-  },
+function rgbToHex(r, g, b) {
+  const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  return "#" + [clamp(r), clamp(g), clamp(b)].map((v) => v.toString(16).padStart(2, "0")).join("");
+}
+
+function mixHex(hexA, hexB, t) {
+  const a = hexToRgb(hexA);
+  const b = hexToRgb(hexB);
+  return rgbToHex(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t);
+}
+
+function rgbToHsl(r, g, b) {
+  r /= 255;
+  g /= 255;
+  b /= 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  let h = 0;
+  let s = 0;
+  const l = (max + min) / 2;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+    else if (max === g) h = ((b - r) / d + 2) / 6;
+    else h = ((r - g) / d + 4) / 6;
+  }
+  return { h: h * 360, s, l };
+}
+
+function hslToHex(h, s, l) {
+  const hue = (((h % 360) + 360) % 360) / 360;
+  const sat = Math.max(0, Math.min(1, s));
+  const lig = Math.max(0, Math.min(1, l));
+  if (sat === 0) {
+    const v = lig * 255;
+    return rgbToHex(v, v, v);
+  }
+  const q = lig < 0.5 ? lig * (1 + sat) : lig + sat - lig * sat;
+  const p = 2 * lig - q;
+  const k = (t) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  return rgbToHex(k(hue + 1 / 3) * 255, k(hue) * 255, k(hue - 1 / 3) * 255);
+}
+
+function rgbaOf(hex, alpha) {
+  const { r, g, b } = hexToRgb(hex);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+/** Derive light (宣纸) and dark (暗夜) province/capital palettes directly from a bot's signature hex color. */
+export function buildProvincePalette(rawHex) {
+  const { r, g, b } = hexToRgb(rawHex);
+  const hsl = rgbToHsl(r, g, b);
+  const neutral = hsl.s < 0.14;
+  // Normalize very dark or very bright bot colors so borders, text and territory washes stay crisp & legible.
+  const baseLight = neutral ? "#4b5563" : hslToHex(hsl.h, Math.min(0.84, Math.max(0.42, hsl.s)), Math.min(0.48, Math.max(0.32, hsl.l)));
+  const baseDark = neutral ? "#94a3b8" : hslToHex(hsl.h, Math.min(0.88, Math.max(0.55, hsl.s)), Math.min(0.68, Math.max(0.54, hsl.l)));
+  const deepTextLight = neutral ? "#1f2937" : hslToHex(hsl.h, Math.min(0.82, Math.max(0.45, hsl.s)), 0.27);
+  const brightTextDark = neutral ? "#e2e8f0" : hslToHex(hsl.h, Math.min(0.92, Math.max(0.62, hsl.s)), 0.82);
+
+  // Capital ground stays clearly in the bot's own color family, slightly brighter & richer than surrounding task washes.
+  const capitalLightFill = mixHex("#fbf6ea", baseLight, neutral ? 0.16 : 0.14);
+  const capitalDarkFill = rgbaOf(baseDark, neutral ? 0.34 : 0.34);
+
+  return {
+    light: {
+      border: baseLight,
+      ribbon: baseLight,
+      text: deepTextLight,
+      crest: baseLight,
+      capitalFill: capitalLightFill,
+      capitalStroke: baseLight,
+    },
+    dark: {
+      border: baseDark,
+      ribbon: baseDark,
+      text: brightTextDark,
+      crest: mixHex(baseDark, "#0f172a", 0.22),
+      capitalFill: capitalDarkFill,
+      capitalStroke: brightTextDark,
+    },
+  };
+}
+
+// Analogous hue/lightness offsets so each 郡 (task/chain) inside a bot's state stays harmoniously close to the bot's color
+// while remaining visually distinct from neighboring chains AND from the brighter 治所 (capital) tile.
+const JUN_HARMONY_OFFSETS = [
+  { dh: 0, dlLight: 0, mixLight: 0.28, alphaDark: 0.24 },
+  { dh: 18, dlLight: -0.02, mixLight: 0.31, alphaDark: 0.26 },
+  { dh: -18, dlLight: 0.02, mixLight: 0.27, alphaDark: 0.23 },
+  { dh: 30, dlLight: -0.03, mixLight: 0.29, alphaDark: 0.25 },
+  { dh: -28, dlLight: 0.01, mixLight: 0.30, alphaDark: 0.24 },
+  { dh: 10, dlLight: -0.05, mixLight: 0.34, alphaDark: 0.28 },
+  { dh: -10, dlLight: 0.04, mixLight: 0.24, alphaDark: 0.21 },
 ];
 
-export const JUN_PALETTES = [
-  {
-    dark: { fill: "rgba(37, 99, 235, 0.25)", ribbon: "#3b82f6", stroke: "#60a5fa", castle: "#2563eb", label: "#93c5fd" },
-    light: { fill: "#cddcf0", ribbon: "#3b82f6", stroke: "#2563eb", castle: "#1d4ed8", label: "#1e40af" },
-  },
-  {
-    dark: { fill: "rgba(234, 88, 12, 0.25)", ribbon: "#ea580c", stroke: "#fb923c", castle: "#c2410c", label: "#fdba74" },
-    light: { fill: "#ecc8b4", ribbon: "#ea580c", stroke: "#c2410c", castle: "#c2410c", label: "#9a3412" },
-  },
-  {
-    dark: { fill: "rgba(16, 185, 129, 0.24)", ribbon: "#10b981", stroke: "#34d399", castle: "#059669", label: "#6ee7b7" },
-    light: { fill: "#c8e3d2", ribbon: "#10b981", stroke: "#059669", castle: "#047857", label: "#065f46" },
-  },
-  {
-    dark: { fill: "rgba(225, 29, 72, 0.24)", ribbon: "#f43f5e", stroke: "#fb7185", castle: "#e11d48", label: "#fda4af" },
-    light: { fill: "#ebd0d3", ribbon: "#e11d48", stroke: "#be123c", castle: "#be123c", label: "#9f1239" },
-  },
-  {
-    dark: { fill: "rgba(139, 92, 246, 0.25)", ribbon: "#8b5cf6", stroke: "#a78bfa", castle: "#7c3aed", label: "#ddd6fe" },
-    light: { fill: "#dcd2ee", ribbon: "#7c3aed", stroke: "#6d28d9", castle: "#6d28d9", label: "#5b21b6" },
-  },
-  {
-    dark: { fill: "rgba(6, 182, 212, 0.24)", ribbon: "#06b6d4", stroke: "#22d3ee", castle: "#0891b2", label: "#a5f3fc" },
-    light: { fill: "#c6e3e8", ribbon: "#0891b2", stroke: "#0e7490", castle: "#0e7490", label: "#155e75" },
-  },
-  {
-    dark: { fill: "rgba(101, 163, 13, 0.24)", ribbon: "#84cc16", stroke: "#a3e635", castle: "#65a30d", label: "#bef264" },
-    light: { fill: "#d8e4be", ribbon: "#65a30d", stroke: "#4d7c0f", castle: "#4d7c0f", label: "#3f6212" },
-  },
-  {
-    dark: { fill: "rgba(99, 102, 241, 0.24)", ribbon: "#6366f1", stroke: "#818cf8", castle: "#4f46e5", label: "#c7d2fe" },
-    light: { fill: "#d0d4f0", ribbon: "#4f46e5", stroke: "#4338ca", castle: "#4338ca", label: "#3730a3" },
-  },
-];
+export function buildJunPaletteForBot(rawHex, variantIndex = 0) {
+  const { r, g, b } = hexToRgb(rawHex);
+  const hsl = rgbToHsl(r, g, b);
+  const neutral = hsl.s < 0.14;
+  const off = JUN_HARMONY_OFFSETS[variantIndex % JUN_HARMONY_OFFSETS.length];
+
+  if (neutral) {
+    const lightShades = ["#cfd5df", "#c5cdd8", "#d7dbe2", "#bfc8d6", "#d2d6dc", "#c9d0da", "#dadce0"];
+    const darkAlphas = [0.22, 0.26, 0.19, 0.28, 0.23, 0.25, 0.20];
+    return {
+      light: {
+        fill: lightShades[variantIndex % lightShades.length],
+        ribbon: "#64748b",
+        stroke: "#475569",
+        castle: "#334155",
+        label: "#1e293b",
+      },
+      dark: {
+        fill: `rgba(148, 163, 184, ${darkAlphas[variantIndex % darkAlphas.length]})`,
+        ribbon: "#94a3b8",
+        stroke: "#cbd5e1",
+        castle: "#64748b",
+        label: "#e2e8f0",
+      },
+    };
+  }
+
+  const h = hsl.h + off.dh;
+  const s = Math.min(0.84, Math.max(0.42, hsl.s));
+  const toneLight = hslToHex(h, s, Math.min(0.5, Math.max(0.35, hsl.l + off.dlLight)));
+  const toneDark = hslToHex(h, Math.min(0.88, s + 0.06), Math.min(0.66, Math.max(0.52, hsl.l + 0.08)));
+
+  return {
+    light: {
+      fill: mixHex("#efe8d8", toneLight, off.mixLight),
+      ribbon: toneLight,
+      stroke: hslToHex(h, s, 0.38),
+      castle: hslToHex(h, s, 0.36),
+      label: hslToHex(h, s, 0.28),
+    },
+    dark: {
+      fill: rgbaOf(toneDark, off.alphaDark),
+      ribbon: toneDark,
+      stroke: hslToHex(h, Math.min(0.9, s + 0.08), 0.72),
+      castle: hslToHex(h, s, 0.48),
+      label: hslToHex(h, Math.min(0.92, s + 0.08), 0.8),
+    },
+  };
+}
 
 export const LIFECYCLE_TERRITORY_TINTS = {
   stopped: {
@@ -246,12 +336,16 @@ export function buildProvinces(members = [], groupEmployees = [], runningIds = [
     const emp = empById.get(id);
     const mem = memberById.get(id);
     const name = emp?.name || mem?.name || "热心市民";
-    const pal = PROVINCE_PALETTES[idx % PROVINCE_PALETTES.length];
+    const avatar = emp?.avatar || mem?.avatar || "";
+    const pixel = resolvePixelAvatar(avatar, id || name);
+    const pal = buildProvincePalette(pixel.hex);
     return {
       id,
       name,
       short: shortCrest(name),
-      avatar: emp?.avatar || mem?.avatar || "",
+      avatar,
+      pixel,
+      hex: pixel.hex,
       mine: Boolean(emp?.mine ?? mem?.mine),
       ownerName: emp?.ownerName || "",
       sleeping: Boolean(emp?.sleeping),
@@ -267,15 +361,15 @@ export function buildProvinces(members = [], groupEmployees = [], runningIds = [
 
 export function buildJunColorMap(tasks, provinces) {
   const map = new Map();
-  const provIdx = new Map(provinces.map((p, i) => [p.id, i]));
+  const provById = new Map(provinces.map((p) => [p.id, p]));
   const perProvCount = new Map();
   for (const task of tasks) {
     const jid = junIdOf(task);
     if (map.has(jid)) continue;
-    const base = (provIdx.get(task.provinceId) || 0) * 2;
+    const prov = provById.get(task.provinceId);
     const count = perProvCount.get(task.provinceId) || 0;
     perProvCount.set(task.provinceId, count + 1);
-    map.set(jid, JUN_PALETTES[(base + count) % JUN_PALETTES.length]);
+    map.set(jid, buildJunPaletteForBot(prov?.hex || "#3878fb", count));
   }
   return map;
 }

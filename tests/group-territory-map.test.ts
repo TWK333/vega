@@ -187,9 +187,9 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         id: 'g-map', name: 'Databrain 情报研发群', bulletin: '开发负责编码，测试负责回归，运维负责发布。',
         users: [{ id: 'u1', name: 'youbin' }],
         employees: [
-          { id: 'bot-dev', name: '情报开发测试', mine: true, avatar: 'bot:round:blue' },
-          { id: 'bot-qa', name: '回归验收助手', mine: false, ownerName: 'chen', avatar: 'bot:round:green' },
-          { id: 'bot-ops', name: '发布运维助手', mine: false, ownerName: 'ops', avatar: 'bot:round:purple' },
+          { id: 'bot-dev', name: '情报开发测试', mine: true, avatar: 'pixel:coder:blue' },
+          { id: 'bot-qa', name: '回归验收助手', mine: false, ownerName: 'chen', avatar: 'pixel:doctor:green' },
+          { id: 'bot-ops', name: '发布运维助手', mine: false, ownerName: 'ops', avatar: 'pixel:wizard:purple' },
         ],
         running: ['bot-dev'],
       };
@@ -265,6 +265,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         const mapEl = document.querySelector('.group-work');
         const svg = document.querySelector('.world-svg');
         check(!!svg && svg.querySelectorAll('.capital-hit').length === 3, 'all 3 bot capitals render on map');
+        check(svg.querySelectorAll('.capital-pixel-glyph path').length >= 15, 'capitals render each bot pixel character instead of a castle');
         check(svg.querySelectorAll('.city-hit').length === 10, 'all 10 task cities render on map');
         check(svg.querySelectorAll('.march-road.active').length >= 2, 'active root & chain tasks show animated attacking dashed roads');
         check(svg.querySelectorAll('.marching-ring').length === 2, 'running tasks render pulsing attacking city rings');
