@@ -204,7 +204,7 @@ export class SseChannels {
 export function openStream(event: H3Event) {
   setHeader(event, "Content-Type", "text/event-stream; charset=utf-8");
   setHeader(event, "Cache-Control", "no-store");
-  setHeader(event, "Connection", "keep-alive");
+  // HTTP/2 forbids the hop-by-hop Connection header (RFC 9113 §8.2.2); HTTP/1.1 keeps connections alive by default.
   // nginx buffers proxied responses by default; a buffered event stream is not realtime.
   setHeader(event, "X-Accel-Buffering", "no");
   const body = new PassThrough({ highWaterMark: 16 * 1024 });

@@ -96,7 +96,30 @@ test("cancellation marks the interrupted turn without turning it into completion
   const rows = await store.messages(session.id);
   assert.equal(rows.filter(m => m.runtime === "turn_aborted").length, 1);
   assert.match(rows.at(-1)!.text!, /请求停止/);
+  assert.doesNotMatch(rows.at(-1)!.text!, /错误详情：/);
   assert.equal((await store.session(session.id)).turnInProgress, false);
+});
+
+test("provider and cleanup failures record the concrete error detail inside turn_aborted", async (t) => {
+  for (const cleanup of [false, true]) {
+    const { store, engine, session } = await fixture(t);
+    engine.providers.chat = async () => {
+      if (!cleanup) throw new ProviderError("upstream gateway error", 400);
+      return { role: "assistant", text: "done" };
+    };
+    if (cleanup) {
+      const release = engine.localBrowsers.release;
+      engine.localBrowsers.release = async () => {
+        engine.localBrowsers.release = release;
+        throw Error("browser release failed");
+      };
+    }
+    await assert.rejects(engine.run(session.id, { role: "user", text: "work" }));
+    const aborted = (await store.messages(session.id)).find((m) => m.runtime === "turn_aborted");
+    assert(aborted, "turn_aborted marker must be recorded");
+    assert.match(aborted.text!, /执行出错/);
+    assert.match(aborted.text!, cleanup ? /错误详情：browser release failed/ : /错误详情：upstream gateway error/);
+  }
 });
 
 test("fork, history clear and /new do not inherit a pending turn from the old context", async (t) => {

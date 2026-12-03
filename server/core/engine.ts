@@ -1549,7 +1549,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       return receipt;
     }
   }
-  async recoverPending(session: string, reason?: "stopped" | "error" | "restart") {
+  async recoverPending(session: string, reason?: "stopped" | "error" | "restart", detail?: string) {
     const rows = sinceNewSession(await this.store.messages(session)),
       pending = new Map<string, { call: Call; seq: number; multiPhase: boolean }>();
     for (const m of rows) {
@@ -1630,16 +1630,18 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     }
     if ((pending.size || reason) && rows.at(-1)?.runtime !== "turn_aborted") {
       const cause = reason === "stopped" ? "用户或系统请求停止" : reason === "error" ? "执行出错" : "进程或服务中断";
+      const safeDetail = detail ? clip(redact.text(String(detail)).replace(/\s+/g, " ").trim(), 600) : "";
+      const detailLine = safeDetail ? `\n错误详情：${safeDetail}` : "";
       await this.store.append(session, { role: "system", runtime: "turn_aborted", text:
-        `<turn_aborted>\n上一轮因${cause}而中断，并非已完成。工具可能只执行了一部分；先检查现场和历史回执，不得自动重放发送、提交、上传或结果不确定的操作。除非用户明确改变目标，原任务仍然有效；仅在收到继续指令或任务调度器续做时接着完成，停止或审批等待不授权自动重启。\n</turn_aborted>` });
+        `<turn_aborted>\n上一轮因${cause}而中断，并非已完成。工具可能只执行了一部分；先检查现场和历史回执，不得自动重放发送、提交、上传或结果不确定的操作。除非用户明确改变目标，原任务仍然有效；仅在收到继续指令或任务调度器续做时接着完成，停止或审批等待不授权自动重启。${detailLine}\n</turn_aborted>` });
     }
   }
   /** Settle pending tool calls / turnInProgress for a session that crashed and will wait for user input instead of auto-resuming. */
-  async settleInterruptedSession(key: string, reason: "restart" | "error" | "stopped" = "restart") {
+  async settleInterruptedSession(key: string, reason: "restart" | "error" | "stopped" = "restart", detail?: string) {
     if (!key || this.active.has(key)) return;
     const session = await this.store.session(key).catch(() => undefined);
     if (!session) return;
-    await this.recoverPending(key, session.turnInProgress ? reason : undefined);
+    await this.recoverPending(key, session.turnInProgress ? reason : undefined, detail);
     if (session.turnInProgress) {
       session.turnInProgress = false;
       await this.store.saveSession(session);
@@ -2800,8 +2802,10 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const workspaceIdle = scheduled && !session?.phaseRole ? bashWorkspaceIdle(key) : undefined;
       if (workspaceOwner && session?.taskId && !session.phaseRole && workspaceIdle) workspaceOwner.retainWorkspace(session.taskId, workspaceIdle);
       try {
-        if (session && turnStarted && (error || control.signal.aborted))
-          await this.recoverPending(key, control.signal.aborted ? "stopped" : "error");
+        if (session && turnStarted && (error || control.signal.aborted)) {
+          const abortReason = control.signal.aborted ? "stopped" : "error";
+          await this.recoverPending(key, abortReason, abortReason === "error" ? String(error?.message || error || "") : undefined);
+        }
         try { await tools?.close(workspaceIdle); }
         finally { await this.localBrowsers.release(key); this.taskTabs.retry(); }
         if (control.signal.aborted) {
@@ -2825,12 +2829,13 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       } catch (cleanupError: any) {
         suspension?.cancel();
         cancelSessionAgents(key);
+        const cleanupDetail = String(redact.value(cleanupError?.message || cleanupError));
         if (session && turnStarted) {
-          await this.recoverPending(key, "error").catch(() => {});
+          await this.recoverPending(key, "error", String(error?.message || cleanupDetail)).catch(() => {});
           session.turnInProgress = false;
           await this.store.saveSession(session).catch(() => {});
         }
-        error ||= new Error(String(redact.value(cleanupError?.message || cleanupError)));
+        error ||= new Error(cleanupDetail);
         throw error;
       } finally {
         if (session?.employeeId && session.taskId && !session.phaseRole) (await this.employeeFor(session)).releaseWorkspace(session.taskId);

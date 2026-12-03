@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SseChannel, wire, type Sink } from "../server/core/sse";
+import { SseChannel, openStream, wire, type Sink } from "../server/core/sse";
 
 /** A lane sink that keeps every SSE frame and its backlog under the test's control. */
 function lane() {
@@ -147,4 +147,24 @@ test("an idle extra lane is closed again, and the channel reports its whole back
   only.attach(0, page.sink);
   page.state.buffered = 2 << 20;
   assert.equal(wire(only, request).buffered, 2 << 20);
+});
+
+test("openStream sets SSE headers without HTTP/2-forbidden Connection header", () => {
+  const headers = new Map<string, string>();
+  const event: any = {
+    node: {
+      res: {
+        writableLength: 0,
+        setHeader(name: string, value: string) { headers.set(name.toLowerCase(), value); },
+        getHeader(name: string) { return headers.get(name.toLowerCase()); },
+        once() {},
+      },
+    },
+  };
+  const { body } = openStream(event);
+  body.destroy();
+  assert.equal(headers.get("content-type"), "text/event-stream; charset=utf-8");
+  assert.equal(headers.get("cache-control"), "no-store");
+  assert.equal(headers.get("x-accel-buffering"), "no");
+  assert.equal(headers.has("connection"), false, "Connection hop-by-hop header is forbidden under HTTP/2");
 });
