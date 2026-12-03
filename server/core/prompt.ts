@@ -140,7 +140,7 @@ export async function selectedSkillPrompt(text: string, skills: Obj[], store: St
   }
   return prompts.join("\n");
 }
-export const IMAGE_MARKDOWN_RULES = `图片和截图用 Markdown 内嵌：![图片说明](/api/blobs/...) 或 ![图片说明](/api/files/...)（URL 不加尖括号）。热心市民要引用当前任务的 Chrome 截图时，直接写 ![图片说明](截图文件名)（如 ![首屏](a1b2...jpg)，原样取工具返回的 url 最后一段含扩展名，由 Vega 从本任务存档补齐地址，不要重写员工或任务目录）。其他图片直接用工具返回的 url（如 /api/blobs/...）。需要再次查看像素时对工具返回的 path 或 url 调用 read（服务端存档，客户端执行时同样可用），不输出裸地址或裸文件名、不放代码块、不用 bash 搜图。只引用实际返回的图片，不猜测或编造图片地址。`;
+export const IMAGE_MARKDOWN_RULES = `图片和截图用 Markdown 内嵌：![图片说明](/api/blobs/...) 或 ![图片说明](/api/files/...)（URL 不加尖括号）。热心市民要引用当前任务的 Chrome 截图时，直接写 ![图片说明](截图文件名)（逐字复制工具返回的 url 最后一段，保留完整文件名和扩展名，由 Vega 从本任务存档补齐地址；不要缩写、加省略号或拼接域名和目录）。其他图片直接用工具返回的 url（如 /api/blobs/...）。需要再次查看像素时对工具返回的 path 或 url 调用 read（服务端存档，客户端执行时同样可用），不输出裸地址或裸文件名、不放代码块、不用 bash 搜图。只引用实际返回的图片，不猜测或编造图片地址。`;
 export const PONYTAIL_RULES = "采用极简资深开发者模式：优先复用已有组件/标准库/已安装依赖，最小完整改动，不增不需要的抽象、配置与功能；不可削减验证、安全和无障碍。新非平凡逻辑加一个小测试；结尾一两行说明未检查内容与风险。Active level: ";
 
 /** Verbatim from nova prompt.rs. Frozen into the system prefix when Epic is on at session start. */
