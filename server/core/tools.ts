@@ -55,7 +55,14 @@ import {
   type XlsxByteSource,
 } from "./xlsx";
 import { formatMutateText, mutateFile } from "./file-edit";
-import { formatPolarisText, runPolaris } from "./polaris";
+import {
+  formatPolarisText,
+  POLARIS_DISABLED_NOTE,
+  POLARIS_ENABLED_NOTE,
+  resolvePolarisLightweightModel,
+  runPolaris,
+  samePolarisModel,
+} from "./polaris";
 import { materializeSkill, skillEntry, skillKind } from "./skills";
 import { credentialValues, vaultSite, vaultTarget, type CredentialBinding } from "./credentials";
 import { verifyVaultUse } from "./vault-use";
@@ -328,17 +335,47 @@ export class Tools {
       computer: this.session.scene === "computer" && !!this.session.relayComputer,
     };
   }
+  /** Matches Nova turn.rs::sync_polaris_prompt: disable Polaris when lightweight model equals current model. */
+  private async polarisStatus(model?: Model): Promise<"enabled" | "disabled" | undefined> {
+    if (!model?.provider || !model?.id) return undefined;
+    const light = await resolvePolarisLightweightModel(this.engine, this.config);
+    return samePolarisModel(model, light || model) ? "disabled" : "enabled";
+  }
+  /** Collect absolute file paths already read or returned by polaris in this session (excluding subsequently modified files). */
+  private async polarisDeprioritizeFiles(): Promise<string[]> {
+    const msgs = await this.engine.store.messages(this.session.id).catch(() => []);
+    const readPaths = new Set<string>();
+    for (const m of msgs) {
+      if (m.role === "assistant" && Array.isArray(m.calls)) {
+        for (const c of m.calls) {
+          const p = typeof c.arguments?.path === "string" ? c.arguments.path.trim() : "";
+          if (!p) continue;
+          if (c.name === "read") readPaths.add(p);
+          else if (c.name === "edit" || c.name === "write") readPaths.delete(p);
+        }
+      } else if (m.role === "tool" && m.name === "polaris" && typeof m.text === "string" && !m.error) {
+        for (const match of m.text.matchAll(/^=== ([^\n]+) \(lines \d+-\d+ \/ \d+\) ===$/gm)) {
+          readPaths.add(match[1].trim());
+        }
+      }
+    }
+    return [...readPaths];
+  }
   /** Shared rules for the exposed tool families, injected once into the system prompt instead of every description. */
   async rules(model?: Model, mcpRequest = "") {
     const names = new Set((await this.definitions(model)).map((d) => d.name));
     const ctx = await this.toolContext(), parts: string[] = [];
     this.mcpPrompt = "";
     this.offeredMcpRefs.clear();
+    const polarisState = names.has("polaris") ? await this.polarisStatus(model) : undefined;
+    const polarisRule = polarisState === "disabled" ? POLARIS_DISABLED_NOTE : polarisState === "enabled" ? POLARIS_ENABLED_NOTE : "";
+    const workspaceRule = "[工作区] 每个用户、热心市民与任务链拥有各自隔离的工作区，严禁猜测或照搬 /root/... 等旧环境/他人路径；若任务已给出当前工作区内的真实仓库绝对路径（或直接位于当前 cwd），可直接传给 polaris 或文件工具，无需先跑 bash 摸底；仅当路径未确认或来自旧记忆时，才先用 workspace_probe 或单条短命令核实。workspace_probe 核对执行端平台和绝对路径是否为目录，不占写锁。涉及文件或项目目录的命令使用绝对路径，或在同一条命令中先 cd 到绝对路径且失败即停止；切目录不会延续到下一次调用。";
     // Isolated phase specialists receive only the rules for their own scoped tools, never coordinator lifecycle boilerplate.
     if (this.session.phaseRole) {
       if ([...names].some((n) => CHROME_TOOLS.has(n))) parts.push(CHROME_RULES);
       if (names.has("vault_get")) parts.push("[密码本] " + VAULT_USAGE);
-      if (names.has("workspace_probe")) parts.push("[工作区] 每个用户、热心市民与任务链拥有各自隔离的工作区，严禁猜测或照搬 /root/... 等旧环境/他人路径；调用 polaris 或读写项目前若目录未在本会话核实，先用 workspace_probe 或单条 pwd/列目录命令确认当前工作区内的真实绝对目录路径。workspace_probe 核对执行端平台和绝对路径是否为目录，不占写锁。涉及文件或项目目录的命令使用绝对路径，或在同一条命令中先 cd 到绝对路径且失败即停止；切目录不会延续到下一次调用。");
+      if (polarisRule) parts.push(polarisRule);
+      if (names.has("workspace_probe")) parts.push(workspaceRule);
       if (names.has("mcp") && (this.session.employeeId || this.session.taskId)) {
         this.mcp = await this.engine.mcpFor(this.session, this.config);
         const servers = this.mcp.serviceNames();
@@ -374,7 +411,8 @@ export class Tools {
       else if (servers.length) parts.push("[MCP] 当前热心市民已配置外部 MCP，但电脑场景不提供 mcp。任务明确需要 MCP 时，先完成当前浏览器步骤，再回主任务的轻量或编码场景；不在壳命令里绕过场景限制。");
     }
     if (this.yieldBackground && names.has("bash")) parts.push(`[后台结果] bash 默认前台同步等待 ${BASH_YIELD_SECS}s（短命令直接返回，detach=true 立即转长驻后台）。超时转后台的命令可先同轮继续其他独立工作；无其他独立工作时直接结束本拍即可由运行时按事件自动等待并交付（无其他任务抢槽时原地等待、有竞争才让出名额），不要循环 bash_poll；卡死可用 bash_poll(kill=true) 终止。无运行时句柄的外部等待用 task_wait，禁止在 bash 里用 sleep 轮询。`);
-    if (names.has("workspace_probe")) parts.push("[工作区] 每个用户、热心市民与任务链拥有各自隔离的工作区，严禁猜测或照搬 /root/... 等旧环境/他人路径；调用 polaris 或读写项目前若目录未在本会话核实，先用 workspace_probe 或单条 pwd/列目录命令确认当前工作区内的真实绝对目录路径。workspace_probe 核对执行端平台和绝对路径是否为目录，不占写锁。涉及文件或项目目录的命令使用绝对路径，或在同一条命令中先 cd 到绝对路径且失败即停止；切目录不会延续到下一次调用。");
+    if (polarisRule) parts.push(polarisRule);
+    if (names.has("workspace_probe")) parts.push(workspaceRule);
     if (ctx.kind !== "chat" && !this.session.readOnly && !this.session.agentChild && this.session.scene === "lightweight" && !sceneModels(this.config, "computer").length)
       parts.push("[电脑场景未配置] 设置里没有为 computer 场景选择模型，所以本会话无法进入电脑场景，不能派发浏览器阶段。需要网页/浏览器操作时如实说明“computer 场景未配置模型（需选择支持图片的模型，可与其他场景共用同一个）”，请用户到设置里补上（任务中用 task_ask_user）；这不是浏览器扩展连接问题，不要让用户重连扩展，也不要用 bash 或脚本绕行。");
     if (names.has("code_agent") || names.has("browser_agent") || names.has("ui_polish_agent")) {
@@ -416,6 +454,22 @@ export class Tools {
     const defs: Tool[] = [
       ...(browser ? structuredClone(CHROME_TOOL_DEFINITIONS) : []),
       ...(uiPolish ? structuredClone(UI_POLISH_TOOL_DEFINITIONS) : []),
+      schema(
+        "polaris",
+        "Delegate a complete cross-file codebase retrieval/analysis goal in one call. Internally combines repo structure, git commits, and 1–3 rounds of parallel read-only exploration (list/grep/outline/read/git) via a lightweight model, then reads and merges exact verified line ranges directly from disk with absolute paths, line numbers, compact 1-hop helpers, and configs—never hallucinating code. Do not scout first with serial bash `rg`/`grep`/`sed`/`cat` or speculative reads, and do not split one goal into multiple Polaris calls; already-returned source ranges can be used directly for answers or `edit` without re-reading. Defaults `root` to the current workspace cwd; when targeting a sub-repo or another project inside this isolated workspace, pass its verified absolute `root` directory (never guess `/root/...` or reuse unverified cross-user paths).",
+        {
+          root: {
+            type: "string",
+            description: "Optional verified absolute directory path of the repository/project root inside the current isolated workspace (defaults to current cwd; pass explicitly when targeting a sub-repo; never guess `/root/...` or cross-user paths).",
+          },
+          task: {
+            type: "string",
+            minLength: 1,
+            description: "Complete retrieval/analysis goal, constraints, and what code or configs need to be located; do not pre-split into per-file micro-tasks.",
+          },
+        },
+        ["task"],
+      ),
       schema(
         "read",
         "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts; animated GIF/WebP files return a labeled multi-frame contact sheet overview by default and accept `frame` (1-based, combinable with `crop`) to inspect any frame at full resolution; video files (.mp4/.mov/.webm/.mkv/.avi, etc.) return metadata plus a timestamped keyframe contact sheet overview by default, and accept `timestamps` (seconds array, 1–8) or `startSec`/`endSec` (with optional `maxFrames`) to extract high-resolution frames; .xlsx/.xlsm workbooks (up to 512MiB) are selectively parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to extract only that worksheet and its images without decompressing unrelated tabs, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
@@ -498,15 +552,6 @@ export class Tools {
         },
         ["path"],
       ),
-      schema(
-        "polaris",
-        "Delegate a complete cross-file codebase exploration/location goal at a verified, accessible absolute `root` directory in one call. Internally runs 1–3 rounds of parallel list/grep/outline/read/git with a lightweight model, then reads and merges the selected exact line ranges directly from disk with absolute paths and line numbers. Because each user, bot, task chain, and execution device has its own isolated workspace, `root` MUST be an already-verified, accessible directory inside the current workspace—never guess `/root/...` or blindly reuse unverified paths from old memories/other users; if the actual repo path on this execution side is not yet confirmed, verify it first via `workspace_probe` or a quick `pwd`/directory listing. Once `root` is confirmed, prefer one polaris call over serial bash `rg`/`sed`/`cat` scouting when you need to understand or locate code across multiple files. Already-returned source ranges do not need to be re-read.",
-        {
-          root: { type: "string", description: "Verified, accessible absolute directory path of the repository/project root within the current user's / execution environment's workspace (do not guess /root/... or reuse unverified historical/cross-user paths)." },
-          task: { type: "string", minLength: 1, description: "Complete retrieval/analysis goal, constraints, and what code or configs need to be located." },
-        },
-        ["root", "task"],
-      ),
       schema("workspace_probe", "Read the execution platform and test absolute directory paths. Does not run a shell or take a workspace write lock.", {
         paths: { type: "array", maxItems: 8, items: { type: "string", minLength: 1, maxLength: 4096 } },
       }),
@@ -578,7 +623,7 @@ export class Tools {
         ),
         schema(
           "bash",
-          `Run a shell command for builds, tests, git, scripts, runtime checks, and targeted code search (列文件优先 \`rg --files\`、搜内容优先 \`rg\`，比 \`grep -r\` / \`Get-ChildItem -Recurse\` 快两个数量级；必须限定具体子目录、\`-t\`/\`-g\` 文件范围或排除依赖/构建/缓存目录如 \`-g '!node_modules' -g '!dist' -g '!target'\` 并设较短 timeout，不要靠 \`| head\` 掩盖全量遍历；跨文件理解与定位优先 polaris，读文件用 read，改文件用 edit/write，不要用 sed/cat/head/tail 切片读代码或脚本改源码). Use absolute paths for all filesystem targets, or cd to an absolute directory within the same command and stop on cd failure. Never rely on an implicit working directory. Windows uses PowerShell. Default timeout 120s, max 600s. Runs synchronously for up to ${BASH_YIELD_SECS} seconds; a command still running after ${BASH_YIELD_SECS} seconds moves to the background and returns jobId so you can continue independent parallel work immediately. **Backgrounded commands are auto-delivered via completion events when you stop issuing new tool calls (waiting in memory while idle, yielding the slot only under task contention); do NOT poll bash_poll in a loop or run shell sleep to wait for external events (use task_wait).** detach=true returns immediately for a long-running service without automatic wait or delivery. Background jobs still honor the total timeout and are killed if the session is cancelled. If Chrome is not running on the task-bound client, launching its process without a navigation URL is allowed; then check its extension connection with browser_debug(action="status"). All webpage interaction MUST use the browser_* tools through the authorized extension. Web-field fill/type and press Enter via browser_act are permitted; browser_* run only in the computer scene: the lightweight coordinator delegates webpage work to browser_agent. NEVER control native mouse, keyboard, windows or focus, or bypass the extension with shell/scripts, Win32/user32, SendInput/SendKeys, UI Automation, AppleScript, external automation, direct CDP/WebDriver, encoded commands, saved scripts, helper programs, MCP or scene changes. If Chrome is running but the extension cannot proceed, or a native dialog is required, STOP and let the user handle it.`,
+          `Run a shell command for builds, tests, git, scripts, and runtime checks (跨文件代码定位与理解一律优先一次调用 polaris，不要用 bash 反复 grep/rg/sed/cat 摸底；仅在 polaris 不可用或单条精确字面量核对时用限定范围的 \`rg\` / \`rg --files\`，比 \`grep -r\` / \`Get-ChildItem -Recurse\` 快两个数量级且必须限定子目录、\`-t\`/\`-g\` 或排除依赖/构建目录如 \`-g '!node_modules' -g '!dist' -g '!target'\` 并传明确搜索路径；读文件一律用 read，改文件用 edit/write，严禁用 sed -n/cat/head/tail 切片读代码或脚本改源码). Use absolute paths for all filesystem targets, or cd to an absolute directory within the same command and stop on cd failure. Never rely on an implicit working directory. Windows uses PowerShell. Default timeout 120s, max 600s. Runs synchronously for up to ${BASH_YIELD_SECS} seconds; a command still running after ${BASH_YIELD_SECS} seconds moves to the background and returns jobId so you can continue independent parallel work immediately. **Backgrounded commands are auto-delivered via completion events when you stop issuing new tool calls (waiting in memory while idle, yielding the slot only under task contention); do NOT poll bash_poll in a loop or run shell sleep to wait for external events (use task_wait).** detach=true returns immediately for a long-running service without automatic wait or delivery. Background jobs still honor the total timeout and are killed if the session is cancelled. If Chrome is not running on the task-bound client, launching its process without a navigation URL is allowed; then check its extension connection with browser_debug(action="status"). All webpage interaction MUST use the browser_* tools through the authorized extension. Web-field fill/type and press Enter via browser_act are permitted; browser_* run only in the computer scene: the lightweight coordinator delegates webpage work to browser_agent. NEVER control native mouse, keyboard, windows or focus, or bypass the extension with shell/scripts, Win32/user32, SendInput/SendKeys, UI Automation, AppleScript, external automation, direct CDP/WebDriver, encoded commands, saved scripts, helper programs, MCP or scene changes. If Chrome is running but the extension cannot proceed, or a native dialog is required, STOP and let the user handle it.`,
           {
             command: string,
             timeout: {
@@ -1102,7 +1147,12 @@ export class Tools {
     if (call.name === "read")
       return this.read(a);
     if (call.name === "polaris") {
+      if ((await this.polarisStatus(model)) === "disabled") {
+        const text = "轻量模型与当前模型相同（或未配置独立轻量模型），Polaris 不可用；请直接检索代码（有 bash 时可用限定范围的 rg / rg --files，读文件用 read）。";
+        return { error: true, value: { error: text }, text };
+      }
       const agent = this.agent();
+      const deprioritizeFiles = await this.polarisDeprioritizeFiles();
       const value = await runPolaris({
         engine: this.engine,
         config: this.config,
@@ -1114,6 +1164,7 @@ export class Tools {
         cloud: agent ? undefined : this.cloud,
         local: agent ? { hub: this.engine.localAgents, agent } : undefined,
         usage: usageScope(this.session),
+        deprioritizeFiles,
       });
       return { value, text: formatPolarisText(value as any) };
     }

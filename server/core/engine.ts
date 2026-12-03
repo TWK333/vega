@@ -1839,7 +1839,10 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         session.frozenSystem?.includes("只通过 Vega 扩展授权的 chrome_* 工具") ||
         session.frozenSystem?.includes("appuse_screenshot")
       );
-      const legacyCodeSearchPrompt = !session.phaseRole && !!session.frozenSystem?.includes("未知位置先用 rg/git grep 定位");
+      const legacyCodeSearchPrompt =
+        !!session.frozenSystem?.includes("未知位置先用 rg/git grep 定位") ||
+        !!session.frozenSystem?.includes("已知精确关键词、符号或文件模式时，直接用 bash 跑 rg") ||
+        (session.phaseRole === "code_agent" && !!session.frozenSystem?.includes("已知精确关键词或路径模式时用 bash 跑限定范围的 rg"));
       const legacyBrowserDispatchPrompt = !session.phaseRole && (
         !!session.frozenSystem?.includes("网页交互由轻量主控单独调用 browser_agent") ||
         !!session.frozenSystem?.includes("同网站相关页面尽量合并在一次调用中连贯完成") ||

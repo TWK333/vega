@@ -16,10 +16,14 @@ import { Vault } from "../server/core/vault";
 import { textMultiSlice } from "../server/core/file-read";
 import { runGlob, runGrep, extractOutline } from "../server/core/code-search";
 import {
+  MAX_ASSEMBLED_BYTES,
+  POLARIS_DISABLED_NOTE,
+  POLARIS_ENABLED_NOTE,
   polarisThinkingOffModel,
   rejectsThinkingOff,
   resetPolarisThinkingCache,
   runPolaris,
+  samePolarisModel,
   sanitizeJsonObject,
   truncateBriefOnBoundary,
 } from "../server/core/polaris";
@@ -222,19 +226,22 @@ test("polaris runs multi-turn parallel exploration and assembles disk-verified s
       "utf8",
     );
     const cfg: any = {
-      scenes: { lightweight: ["fixture/light"], coding: ["fixture/light"] },
+      scenes: { lightweight: ["fixture/light"], coding: ["fixture/coder"] },
       provider: {
         fixture: {
           api: "openai-completions",
           baseURL: url,
-          models: { light: { limit: { context: 128000, output: 4096 }, modalities: { input: ["text"] } } },
+          models: {
+            light: { limit: { context: 128000, output: 4096 }, modalities: { input: ["text"] } },
+            coder: { limit: { context: 128000, output: 4096 }, modalities: { input: ["text"] } },
+          },
         },
       },
     };
     await store.put("config", cfg);
-    const session = await store.newSession({ cwd: dir, scene: "coding", model: "fixture/light" });
+    const session = await store.newSession({ cwd: dir, scene: "coding", model: "fixture/coder" });
     const tools = await Tools.create(engine, session, cfg, new AbortController().signal, () => {});
-    const model = await engine.catalog.resolve(cfg, "fixture/light");
+    const model = await engine.catalog.resolve(cfg, "fixture/coder");
 
     // Polaris strictly requires absolute root
     await assert.rejects(
@@ -498,19 +505,22 @@ test("Polaris sanitizer preserves strings, strips comments/trailing commas, retr
     const coreFile = join(dir, "src", "core.ts");
     await writeFile(coreFile, "export function coreFn() {\n  return 42;\n}\n", "utf8");
     const cfg: any = {
-      scenes: { lightweight: ["fixture/light"], coding: ["fixture/light"] },
+      scenes: { lightweight: ["fixture/light"], coding: ["fixture/coder"] },
       provider: {
         fixture: {
           api: "openai-completions",
           baseURL: url,
-          models: { light: { limit: { context: 128000, output: 4096 }, modalities: { input: ["text"] } } },
+          models: {
+            light: { limit: { context: 128000, output: 4096 }, modalities: { input: ["text"] } },
+            coder: { limit: { context: 128000, output: 4096 }, modalities: { input: ["text"] } },
+          },
         },
       },
     };
     await store.put("config", cfg);
-    const session = await store.newSession({ cwd: dir, scene: "coding", model: "fixture/light" });
+    const session = await store.newSession({ cwd: dir, scene: "coding", model: "fixture/coder" });
     const tools = await Tools.create(engine, session, cfg, new AbortController().signal, () => {});
-    const model = await engine.catalog.resolve(cfg, "fixture/light");
+    const model = await engine.catalog.resolve(cfg, "fixture/coder");
 
     const out = await tools.execute({ id: "p-rec", name: "polaris", arguments: { root: dir, task: "find coreFn" } }, model);
     assert.equal(out.error, undefined);
@@ -857,6 +867,126 @@ test("Polaris workspace rules forbid unverified /root or cross-user paths and pr
       /必须是目录绝对路径.*read/,
     );
   } finally {
+    await engine.close();
+    await store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Polaris aligns with Nova develop: tool priority, optional root, 220KiB budget, same-model gate, dynamic status, and read-file dedup", async () => {
+  assert.equal(MAX_ASSEMBLED_BYTES, 220 * 1024);
+  assert.equal(
+    samePolarisModel(
+      { provider: "opendesign", id: "deepseek-v4.1-flash", selection: "opendesign/deepseek-v4.1-flash/variant/niu-m" } as any,
+      { provider: "opendesign", id: "deepseek-v4.1-flash", selection: "opendesign/deepseek-v4.1-flash" } as any,
+    ),
+    true,
+    "same provider + id with different variant must still be treated as same model",
+  );
+  assert.equal(
+    samePolarisModel(
+      { provider: "opendesign", id: "deepseek-v4.1-flash" } as any,
+      { provider: "opendesign", id: "gemini-flash-lite" } as any,
+    ),
+    false,
+  );
+
+  const dir = await mkdtemp(join(tmpdir(), "vega-polaris-nova-align-"));
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  let serverCalls = 0;
+  let lastUserPrompt = "";
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    serverCalls++;
+    lastUserPrompt = String(body.messages?.find((m: any) => m.role === "user")?.content || "");
+    const payload = JSON.stringify({
+      // Deliberately list already-read file first and fresh file second to verify assembly reorders fresh files ahead of already-read ones.
+      select: [
+        { file: "src/already.ts", full: true },
+        { file: "src/fresh.ts", full: true },
+      ],
+      done: true,
+    });
+    res.setHeader("Content-Type", "text/event-stream");
+    res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: payload }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as any).port}`;
+  try {
+    await mkdir(join(dir, "src"), { recursive: true });
+    const alreadyFile = join(dir, "src", "already.ts");
+    const freshFile = join(dir, "src", "fresh.ts");
+    await writeFile(alreadyFile, "export const ALREADY = 1;\n", "utf8");
+    await writeFile(freshFile, "export const FRESH = 2;\n", "utf8");
+
+    const cfg: any = {
+      scenes: { lightweight: ["fixture/light"], coding: ["fixture/coder"] },
+      provider: {
+        fixture: {
+          api: "openai-completions",
+          baseURL: url,
+          models: {
+            light: { limit: { context: 128000, output: 4096 }, modalities: { input: ["text"] }, variants: { "niu-m": {} } },
+            coder: { limit: { context: 128000, output: 4096 }, modalities: { input: ["text"] } },
+          },
+        },
+      },
+    };
+    await store.put("config", cfg);
+
+    // 1. Tool priority & optional root schema (Nova polaris-tool.json & tools.rs parity)
+    const phaseSession = await store.newSession({ cwd: dir, scene: "coding", model: "fixture/coder", phaseRole: "code_agent" });
+    const phaseTools = await Tools.create(engine, phaseSession, cfg, new AbortController().signal, () => {});
+    const coderModel = await engine.catalog.resolve(cfg, "fixture/coder");
+    const lightModel = await engine.catalog.resolve(cfg, "fixture/light");
+    const lightEpicModel = await engine.catalog.resolve(cfg, "fixture/light/variant/niu-m");
+
+    const defs = await phaseTools.definitions(coderModel);
+    const polarisIdx = defs.findIndex((d) => d.name === "polaris");
+    const readIdx = defs.findIndex((d) => d.name === "read");
+    assert(polarisIdx >= 0 && readIdx >= 0 && polarisIdx < readIdx, "polaris must appear before read in tool definitions");
+    assert.deepEqual(defs[polarisIdx].parameters.required, ["task"]);
+
+    // 2. Dynamic [Polaris 状态] reflects model comparison in phase sessions too
+    const enabledRules = await phaseTools.rules(coderModel);
+    assert(enabledRules.includes(POLARIS_ENABLED_NOTE), `expected POLARIS_ENABLED_NOTE in rules: ${enabledRules}`);
+    const disabledRules = await phaseTools.rules(lightEpicModel);
+    assert(disabledRules.includes(POLARIS_DISABLED_NOTE), `expected POLARIS_DISABLED_NOTE when same model (different variant): ${disabledRules}`);
+
+    // 3. Same-model gate blocks polaris execution without making any provider request
+    const blocked = await phaseTools.execute({ id: "p-same", name: "polaris", arguments: { task: "locate fresh" } }, lightModel);
+    assert.equal(blocked.error, true);
+    assert.match(blocked.text || "", /轻量模型与当前模型相同/);
+    assert.equal(serverCalls, 0, "same-model gate must short-circuit before calling provider");
+
+    // 4. Omitting root defaults to session.cwd, and already-read files are deprioritized behind fresh files
+    await store.append(phaseSession.id, {
+      role: "assistant",
+      calls: [{ id: "r-old", name: "read", arguments: { path: alreadyFile } }],
+    });
+    const out = await phaseTools.execute({ id: "p-ok", name: "polaris", arguments: { task: "locate fresh implementation" } }, coderModel);
+    assert.equal(out.error, undefined);
+    assert.equal(serverCalls, 1);
+    assert.equal(out.value.root, dir);
+    assert(lastUserPrompt.includes("src/already.ts"), "already-read file hint should be passed to polaris");
+    assert.deepEqual(out.value.files, [freshFile, alreadyFile], "fresh files must be assembled before already-read files");
+
+    // 5. Editing a previously-read file clears its deprioritized status
+    await store.append(phaseSession.id, {
+      role: "assistant",
+      calls: [{ id: "e-mod", name: "edit", arguments: { path: alreadyFile, edits: [] } }],
+    });
+    const out2 = await phaseTools.execute({ id: "p-ok2", name: "polaris", arguments: { task: "re-check after edit" } }, coderModel);
+    assert.equal(out2.error, undefined);
+    assert(!lastUserPrompt.includes("上游会话已读过以下文件"), "edited file should no longer be marked already-read");
+    assert.deepEqual(out2.value.files, [alreadyFile, freshFile]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await engine.close();
     await store.close();
     await rm(dir, { recursive: true, force: true });
