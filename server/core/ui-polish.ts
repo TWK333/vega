@@ -183,18 +183,78 @@ async function evalBounded<T = any>(
   }
 }
 
+const CDP_TIMEOUT_RE = /响应超时|response timeout|timed out|超时/i;
+
+export function isCdpTimeoutError(err: unknown): boolean {
+  return CDP_TIMEOUT_RE.test(String((err as any)?.message || err || ""));
+}
+
+function enhanceCdpTimeoutError(err: unknown, context: string): Error {
+  const msg = String((err as any)?.message || err || "");
+  if (isCdpTimeoutError(err)) {
+    return Error(`${context}（${msg}）。页面渲染主线程繁忙或已阻塞，已快速失败以免连续卡顿；建议改用 ui_snapshot_sandbox 抓离线快照后再测量/调样式，或先确认页面是否仍响应。`);
+  }
+  return err instanceof Error ? err : Error(msg);
+}
+
+/** Enable a CDP domain without swallowing timeout or abort errors (only ignores benign idempotency errors). */
+async function enableCdpDomain(
+  chrome: Chrome,
+  tabTag: string,
+  method: "DOM.enable" | "CSS.enable",
+  signal: AbortSignal,
+): Promise<void> {
+  try {
+    await chrome.cdp(tabTag, method, {}, undefined, signal);
+  } catch (err) {
+    if (signal.aborted || isCdpTimeoutError(err)) {
+      throw enhanceCdpTimeoutError(err, method);
+    }
+    // Non-timeout errors (e.g., domain already enabled or unsupported in mock) are safe to ignore.
+  }
+}
+
+/** Disable leaked DOM/CSS domains after inspection unless a CDP live stylesheet patch depends on them or the tab already timed out. */
+async function cleanupCdpDomains(
+  chrome: Chrome,
+  tabTag: string,
+  opts: { css?: boolean; dom?: boolean; skip?: boolean },
+  signal: AbortSignal,
+): Promise<void> {
+  if (opts.skip || signal.aborted) return;
+  if (opts.css) {
+    await chrome.cdp(tabTag, "CSS.disable", {}, undefined, signal).catch(() => {});
+  }
+  if (opts.dom) {
+    await chrome.cdp(tabTag, "DOM.disable", {}, undefined, signal).catch(() => {});
+  }
+}
+
 /** Query a DOM nodeId via pure CDP DOM domain (bypasses Runtime.evaluate on heavy pages). */
 async function cdpQueryNode(
   chrome: Chrome,
   tabTag: string,
   selector: string,
   signal: AbortSignal,
+  opts: { skipEnable?: boolean } = {},
 ): Promise<{ rootNodeId: number; nodeId: number }> {
-  await chrome.cdp(tabTag, "DOM.enable", {}, undefined, signal).catch(() => {});
-  const doc = await chrome.cdp(tabTag, "DOM.getDocument", { depth: 0, pierce: false }, undefined, signal);
+  if (!opts.skipEnable) {
+    await enableCdpDomain(chrome, tabTag, "DOM.enable", signal);
+  }
+  let doc: any;
+  try {
+    doc = await chrome.cdp(tabTag, "DOM.getDocument", { depth: 0, pierce: false }, undefined, signal);
+  } catch (err) {
+    throw enhanceCdpTimeoutError(err, "DOM.getDocument");
+  }
   const rootNodeId = Number(doc?.root?.nodeId || 0);
   assert(rootNodeId > 0, "无法获取页面 DOM 根节点");
-  const found = await chrome.cdp(tabTag, "DOM.querySelector", { nodeId: rootNodeId, selector }, undefined, signal);
+  let found: any;
+  try {
+    found = await chrome.cdp(tabTag, "DOM.querySelector", { nodeId: rootNodeId, selector }, undefined, signal);
+  } catch (err) {
+    throw enhanceCdpTimeoutError(err, "DOM.querySelector");
+  }
   return { rootNodeId, nodeId: Number(found?.nodeId || 0) };
 }
 
@@ -224,6 +284,7 @@ export async function captureElement(
   args: Obj,
   signal: AbortSignal,
   hooks?: TabHooks,
+  opts?: { hasActiveCdpPatch?: (tabTag: string) => boolean },
 ): Promise<{ value: CaptureElementResult; images: { mime: string; path: string; url: string }[] }> {
   const selector = String(args.selector || "").trim();
   assert(selector, "selector 不能为空（可填 CSS 选择器或 \"viewport\"）");
@@ -260,34 +321,49 @@ export async function captureElement(
     } else {
       // Primary path: pure CDP DOM.querySelector + DOM.getBoxModel (resilient on heavy pages).
       let nodeId = 0;
+      let domEnabled = false;
+      let timedOut = false;
       try {
-        ({ nodeId } = await cdpQueryNode(chrome, tab.tabTag, selector, signal));
-      } catch {
-        nodeId = 0;
-      }
-
-      if (nodeId > 0) {
-        if (scrollIntoView) {
-          await chrome.cdp(tab.tabTag, "DOM.scrollIntoViewIfNeeded", { nodeId }, undefined, signal).catch(() => {});
+        try {
+          await enableCdpDomain(chrome, tab.tabTag, "DOM.enable", signal);
+          domEnabled = true;
+          ({ nodeId } = await cdpQueryNode(chrome, tab.tabTag, selector, signal, { skipEnable: true }));
+        } catch (err) {
+          if (signal.aborted || isCdpTimeoutError(err)) {
+            timedOut = true;
+            throw enhanceCdpTimeoutError(err, `定位元素 "${selector}" 失败`);
+          }
+          nodeId = 0;
         }
-        const [boxRes, freshMetrics] = await Promise.all([
-          chrome.cdp(tab.tabTag, "DOM.getBoxModel", { nodeId }, undefined, signal).catch(() => undefined),
-          chrome.cdp(tab.tabTag, "Page.getLayoutMetrics", {}, undefined, signal).catch(() => metrics),
-        ]);
-        const freshVp = freshMetrics?.cssVisualViewport || freshMetrics?.visualViewport || freshMetrics?.cssLayoutViewport || vp;
-        const fx = Number(freshVp.pageX ?? scrollX) || 0;
-        const fy = Number(freshVp.pageY ?? scrollY) || 0;
-        const borderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
-        if (borderRect && borderRect.width > 0 && borderRect.height > 0) {
-          // CDP DOM.getBoxModel quads are already in page/document coordinates (including scroll offset).
-          docX = borderRect.x;
-          docY = borderRect.y;
-          cssRect = {
-            x: Math.round((borderRect.x - fx) * 100) / 100,
-            y: Math.round((borderRect.y - fy) * 100) / 100,
-            width: borderRect.width,
-            height: borderRect.height,
-          };
+
+        if (nodeId > 0) {
+          if (scrollIntoView) {
+            await chrome.cdp(tab.tabTag, "DOM.scrollIntoViewIfNeeded", { nodeId }, undefined, signal).catch(() => {});
+          }
+          const [boxRes, freshMetrics] = await Promise.all([
+            chrome.cdp(tab.tabTag, "DOM.getBoxModel", { nodeId }, undefined, signal).catch(() => undefined),
+            chrome.cdp(tab.tabTag, "Page.getLayoutMetrics", {}, undefined, signal).catch(() => metrics),
+          ]);
+          const freshVp = freshMetrics?.cssVisualViewport || freshMetrics?.visualViewport || freshMetrics?.cssLayoutViewport || vp;
+          const fx = Number(freshVp.pageX ?? scrollX) || 0;
+          const fy = Number(freshVp.pageY ?? scrollY) || 0;
+          const borderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
+          if (borderRect && borderRect.width > 0 && borderRect.height > 0) {
+            // CDP DOM.getBoxModel quads are already in page/document coordinates (including scroll offset).
+            docX = borderRect.x;
+            docY = borderRect.y;
+            cssRect = {
+              x: Math.round((borderRect.x - fx) * 100) / 100,
+              y: Math.round((borderRect.y - fy) * 100) / 100,
+              width: borderRect.width,
+              height: borderRect.height,
+            };
+          }
+        }
+      } finally {
+        if (domEnabled) {
+          const keepDomains = !!opts?.hasActiveCdpPatch?.(tab.tabTag);
+          await cleanupCdpDomains(chrome, tab.tabTag, { dom: true, skip: timedOut || keepDomains }, signal);
         }
       }
 
@@ -507,6 +583,13 @@ export class UiPatchRegistry {
     return n;
   }
 
+  hasCdpPatch(sessionId: string, tabTag: string): boolean {
+    for (const p of this.patches.values()) {
+      if (p.sessionId === sessionId && p.tabTag === tabTag && p.mode === "cdp_stylesheet") return true;
+    }
+    return false;
+  }
+
   async apply(opts: {
     sessionId: string;
     chrome: Chrome;
@@ -529,8 +612,8 @@ export class UiPatchRegistry {
 
     if (preferred === "cdp_stylesheet") {
       try {
-        await opts.chrome.cdp(opts.tabTag, "DOM.enable", {}, undefined, opts.signal).catch(() => {});
-        await opts.chrome.cdp(opts.tabTag, "CSS.enable", {}, undefined, opts.signal);
+        await enableCdpDomain(opts.chrome, opts.tabTag, "DOM.enable", opts.signal);
+        await enableCdpDomain(opts.chrome, opts.tabTag, "CSS.enable", opts.signal);
         if (existing?.mode === "cdp_stylesheet" && existing.styleSheetId) {
           try {
             await opts.chrome.cdp(
@@ -977,7 +1060,7 @@ export function buildCascadeAttribution(
 }
 
 /** Container-scoped read-only health audit JS expression (strictly bounded, never scans full heavy DOM). */
-function buildHealthAuditExpression(selector: string, maxChildren: number, relativeTo?: string): string {
+function buildHealthAuditExpression(selector: string, maxChildren: number, relativeTo?: string, includeSelectorSources = true): string {
   return `(() => {
     const root = document.querySelector(${JSON.stringify(selector)});
     if (!root) return { found: false };
@@ -1148,35 +1231,37 @@ function buildHealthAuditExpression(selector: string, maxChildren: number, relat
       overflowY: { overflow: root.scrollHeight > root.clientHeight + 2 && root.clientHeight > 0 && (cs0.overflowY === "hidden" || cs0.overflowY === "clip"), scrollHeight: Math.round(root.scrollHeight), clientHeight: Math.round(root.clientHeight) },
     };
 
-    // Lightweight selector -> stylesheet href map for author rule attribution (skips cross-origin SecurityError sheets).
+    // Lightweight selector -> stylesheet href map for author rule attribution (only needed when cascade attribution is enabled).
     const selectorSources = {};
-    try {
-      const sheets = Array.from(document.styleSheets || []);
-      let inspectedRules = 0;
-      for (const sheet of sheets) {
-        if (inspectedRules > 4000) break;
-        const ownerNode = sheet.ownerNode;
-        const href = sheet.href || (ownerNode && ownerNode.getAttribute && ownerNode.getAttribute("data-vega-ui-patch") ? "<live-patch:" + ownerNode.getAttribute("data-vega-ui-patch") + ">" : "<inline-style>");
-        let rules;
-        try { rules = sheet.cssRules; } catch { continue; }
-        if (!rules) continue;
-        const walkRules = (list) => {
-          for (const rule of list) {
-            if (++inspectedRules > 4000) return;
-            if (rule.selectorText) {
-              try {
-                if (root.matches(rule.selectorText)) {
-                  selectorSources[rule.selectorText.replace(/\\s+/g, " ").trim()] = href;
-                }
-              } catch {}
-            } else if (rule.cssRules) {
-              walkRules(rule.cssRules);
+    if (${includeSelectorSources ? "true" : "false"}) {
+      try {
+        const sheets = Array.from(document.styleSheets || []);
+        let inspectedRules = 0;
+        for (const sheet of sheets) {
+          if (inspectedRules > 4000) break;
+          const ownerNode = sheet.ownerNode;
+          const href = sheet.href || (ownerNode && ownerNode.getAttribute && ownerNode.getAttribute("data-vega-ui-patch") ? "<live-patch:" + ownerNode.getAttribute("data-vega-ui-patch") + ">" : "<inline-style>");
+          let rules;
+          try { rules = sheet.cssRules; } catch { continue; }
+          if (!rules) continue;
+          const walkRules = (list) => {
+            for (const rule of list) {
+              if (++inspectedRules > 4000) return;
+              if (rule.selectorText) {
+                try {
+                  if (root.matches(rule.selectorText)) {
+                    selectorSources[rule.selectorText.replace(/\\s+/g, " ").trim()] = href;
+                  }
+                } catch {}
+              } else if (rule.cssRules) {
+                walkRules(rule.cssRules);
+              }
             }
-          }
-        };
-        walkRules(rules);
-      }
-    } catch {}
+          };
+          walkRules(rules);
+        }
+      } catch {}
+    }
 
     return {
       found: true,
@@ -1225,15 +1310,428 @@ export type InspectStylesResult = {
   };
 };
 
+export type InspectStylesBatchResult = {
+  tabTag: string;
+  items: InspectStylesResult[];
+};
+
+type InspectTarget = {
+  selector: string;
+  properties: string[];
+  includeCascade: boolean;
+  includeHealthAudit: boolean;
+  maxChildren: number;
+};
+
+/** Zero-CDP-domain lightweight batch probe (1 Runtime.evaluate round-trip, no DOM.enable / CSS.enable overhead). */
+function buildLightStyleProbeExpression(
+  targets: readonly { selector: string; properties: readonly string[] }[],
+  relativeTo?: string,
+): string {
+  return `(() => {
+    const relEl = ${relativeTo ? `document.querySelector(${JSON.stringify(relativeTo)})` : "null"};
+    const relRect = relEl ? relEl.getBoundingClientRect() : null;
+    const round1 = (v) => Math.round(v * 10) / 10;
+    const num = (v) => { const n = parseFloat(v || "0"); return Number.isFinite(n) ? n : 0; };
+    const targets = ${JSON.stringify(targets)};
+    return targets.map((t) => {
+      let el = null;
+      let matchCount = 0;
+      try {
+        const list = document.querySelectorAll(t.selector);
+        matchCount = list.length;
+        el = list[0] || null;
+      } catch {
+        return { found: false, matchCount: 0 };
+      }
+      if (!el) return { found: false, matchCount: 0 };
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      const visible = r.width > 0 && r.height > 0 && cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity || "1") > 0;
+      const computedStyles = {};
+      for (const prop of t.properties) {
+        const v = cs.getPropertyValue(prop);
+        if (v !== undefined && v !== null) computedStyles[prop] = String(v).trim();
+      }
+      const inlineStyles = {};
+      if (el.style) {
+        for (let i = 0; i < el.style.length; i++) {
+          const name = String(el.style[i] || "").toLowerCase();
+          if (name) inlineStyles[name] = String(el.style.getPropertyValue(name) || "").trim();
+        }
+      }
+      const bl = num(cs.borderLeftWidth), br = num(cs.borderRightWidth), bt = num(cs.borderTopWidth), bb = num(cs.borderBottomWidth);
+      const pl = num(cs.paddingLeft), pr = num(cs.paddingRight), pt = num(cs.paddingTop), pb = num(cs.paddingBottom);
+      const ml = num(cs.marginLeft), mr = num(cs.marginRight), mt = num(cs.marginTop), mb = num(cs.marginBottom);
+      const rect = { x: round1(r.left), y: round1(r.top), width: round1(r.width), height: round1(r.height) };
+      const border = rect;
+      const padding = { x: round1(r.left + bl), y: round1(r.top + bt), width: round1(Math.max(0, r.width - bl - br)), height: round1(Math.max(0, r.height - bt - bb)) };
+      const content = { x: round1(r.left + bl + pl), y: round1(r.top + bt + pt), width: round1(Math.max(0, r.width - bl - br - pl - pr)), height: round1(Math.max(0, r.height - bt - bb - pt - pb)) };
+      const margin = { x: round1(r.left - ml), y: round1(r.top - mt), width: round1(r.width + ml + mr), height: round1(r.height + mt + mb) };
+      return {
+        found: true,
+        matchCount,
+        visible,
+        rect,
+        ...(relRect ? { relativeRect: { x: round1(r.left - relRect.left), y: round1(r.top - relRect.top), width: round1(r.width), height: round1(r.height) } } : {}),
+        boxModel: { content, padding, border, margin },
+        computedStyles,
+        inlineStyles,
+      };
+    });
+  })()`;
+}
+
+function emptyInspectResult(tabTag: string, selector: string): InspectStylesResult {
+  return {
+    tabTag,
+    selector,
+    found: false,
+    matchCount: 0,
+    visible: false,
+    computedStyles: {},
+    inlineStyles: {},
+    inlineBlockedProperties: [],
+    healthSummary: { pass: false, occlusionCount: 0, overflowCount: 0, hardWallCount: 0, ancestorRiskCount: 0 },
+  };
+}
+
+/** Shared batch inspector: uses zero-domain lightweight probe when cascade is off, or single shared DOM+CSS session with guaranteed cleanup when cascade is on. */
+async function inspectTargets(
+  chrome: Chrome,
+  tabTag: string,
+  targets: readonly InspectTarget[],
+  opts: { relativeTo?: string; hasActiveCdpPatch?: boolean },
+  signal: AbortSignal,
+): Promise<InspectStylesResult[]> {
+  const needCascade = targets.some((t) => t.includeCascade);
+  const relativeTo = opts.relativeTo;
+
+  // Fast path: when no target asks for CDP cascade attribution, avoid DOM.enable/CSS.enable completely!
+  if (!needCascade) {
+    let probes: any[];
+    try {
+      probes = await evalBounded<any[]>(
+        chrome,
+        tabTag,
+        buildLightStyleProbeExpression(targets.map((t) => ({ selector: t.selector, properties: t.properties })), relativeTo),
+        signal,
+        4000,
+      );
+    } catch (err) {
+      throw enhanceCdpTimeoutError(err, "轻量样式测量失败");
+    }
+
+    const results: InspectStylesResult[] = [];
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i];
+      const base = Array.isArray(probes) ? probes[i] : undefined;
+      if (!base?.found) {
+        results.push(emptyInspectResult(tabTag, target.selector));
+        continue;
+      }
+      const inlineStyles: Record<string, string> = base.inlineStyles || {};
+      const inlineBlockedProperties = target.properties.filter((p) => p in inlineStyles);
+      let healthAudit: LayoutHealthAudit = { occlusions: [], overflows: [], ancestors: [], hardWalls: [] };
+      let matchCount = Number(base.matchCount) || 1;
+      let visible = Boolean(base.visible);
+      let rect = base.rect;
+      let relativeRect = base.relativeRect;
+      let rootOccludedRatio: number | undefined;
+      let rootOccludedBy: string | undefined;
+      let rootOverflowX: { overflow: boolean; scrollWidth: number; clientWidth: number } | undefined;
+      let rootOverflowY: { overflow: boolean; scrollHeight: number; clientHeight: number } | undefined;
+
+      if (target.includeHealthAudit) {
+        try {
+          const audit = await evalBounded<any>(
+            chrome,
+            tabTag,
+            buildHealthAuditExpression(target.selector, target.maxChildren, relativeTo, false),
+            signal,
+            3500,
+          );
+          if (audit?.found) {
+            matchCount = Number(audit.matchCount) || matchCount;
+            visible = Boolean(audit.visible);
+            if (audit.rect) rect = audit.rect;
+            if (audit.relativeRect) relativeRect = audit.relativeRect;
+            if (typeof audit.rootOccludedRatio === "number") rootOccludedRatio = audit.rootOccludedRatio;
+            if (typeof audit.rootOccludedBy === "string") rootOccludedBy = audit.rootOccludedBy;
+            if (audit.overflowX) rootOverflowX = audit.overflowX;
+            if (audit.overflowY) rootOverflowY = audit.overflowY;
+            if (audit.healthAudit) healthAudit = audit.healthAudit;
+          }
+        } catch (e: any) {
+          healthAudit.skippedReason = String(e?.message || "主线程繁忙，已跳过动态布局体检（基础计算样式已返回）");
+        }
+      }
+
+      for (const prop of inlineBlockedProperties) {
+        if (["width", "height", "top", "left", "transform", "color", "background-color", "font-size", "line-height"].includes(prop)) {
+          healthAudit.hardWalls.push({
+            kind: "INLINE_STYLE_BLOCKED",
+            selector: target.selector,
+            property: prop,
+            detail: `内联样式写死 ${prop}: ${inlineStyles[prop]}（高于普通外层 CSS 选择器）`,
+            recommendation: "核实是否为 JS/组件内联写死；若外层无法覆盖或覆盖风险高，建议改组件 props / 暴露 CSS 变量",
+          });
+        }
+      }
+
+      const healthSummary = {
+        pass: healthAudit.occlusions.length === 0 && healthAudit.overflows.length === 0 && !healthAudit.skippedReason,
+        occlusionCount: healthAudit.occlusions.length,
+        overflowCount: healthAudit.overflows.length,
+        hardWallCount: healthAudit.hardWalls.length,
+        ancestorRiskCount: healthAudit.ancestors.length,
+      };
+
+      results.push({
+        tabTag,
+        selector: target.selector,
+        found: true,
+        matchCount,
+        visible,
+        ...(rect ? { rect } : {}),
+        ...(relativeRect ? { relativeRect } : {}),
+        ...(base.boxModel ? { boxModel: base.boxModel } : {}),
+        computedStyles: base.computedStyles || {},
+        inlineStyles,
+        inlineBlockedProperties,
+        ...(rootOccludedRatio !== undefined ? { rootOccludedRatio } : {}),
+        ...(rootOccludedBy ? { rootOccludedBy } : {}),
+        ...(rootOverflowX ? { rootOverflowX } : {}),
+        ...(rootOverflowY ? { rootOverflowY } : {}),
+        ...(target.includeHealthAudit ? { healthAudit } : {}),
+        healthSummary,
+      });
+    }
+    return results;
+  }
+
+  // Cascade path: enable DOM + CSS ONCE, fetch document & relativeTo ONCE, and clean up domains in finally.
+  let domEnabled = false;
+  let cssEnabled = false;
+  let timedOut = false;
+  try {
+    await enableCdpDomain(chrome, tabTag, "DOM.enable", signal);
+    domEnabled = true;
+    await enableCdpDomain(chrome, tabTag, "CSS.enable", signal);
+    cssEnabled = true;
+
+    let doc: any;
+    try {
+      doc = await chrome.cdp(tabTag, "DOM.getDocument", { depth: 0, pierce: false }, undefined, signal);
+    } catch (err) {
+      throw enhanceCdpTimeoutError(err, "DOM.getDocument");
+    }
+    const rootNodeId = Number(doc?.root?.nodeId || 0);
+    assert(rootNodeId > 0, "无法获取页面 DOM 根节点");
+
+    let relBorderRect: { x: number; y: number; width: number; height: number } | undefined;
+    if (relativeTo) {
+      const relNode = await chrome.cdp(tabTag, "DOM.querySelector", { nodeId: rootNodeId, selector: relativeTo }, undefined, signal).catch((err) => {
+        if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "DOM.querySelector");
+        return undefined;
+      });
+      if (relNode?.nodeId) {
+        const relBoxRes = await chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: relNode.nodeId }, undefined, signal).catch((err) => {
+          if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "DOM.getBoxModel");
+          return undefined;
+        });
+        relBorderRect = quadToRect(relBoxRes?.model?.border || relBoxRes?.model?.content);
+      }
+    }
+
+    const results: InspectStylesResult[] = [];
+    for (const target of targets) {
+      let foundNode: any;
+      try {
+        foundNode = await chrome.cdp(tabTag, "DOM.querySelector", { nodeId: rootNodeId, selector: target.selector }, undefined, signal);
+      } catch (err) {
+        if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "DOM.querySelector");
+        foundNode = undefined;
+      }
+      const nodeId = Number(foundNode?.nodeId || 0);
+      if (!nodeId) {
+        results.push(emptyInspectResult(tabTag, target.selector));
+        continue;
+      }
+
+      const [boxRes, compRes, matchedRes] = await Promise.all([
+        chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId }, undefined, signal).catch((err) => {
+          if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "DOM.getBoxModel");
+          return undefined;
+        }),
+        chrome.cdp(tabTag, "CSS.getComputedStyleForNode", { nodeId }, undefined, signal).catch((err) => {
+          if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "CSS.getComputedStyleForNode");
+          return undefined;
+        }),
+        target.includeCascade
+          ? chrome.cdp(tabTag, "CSS.getMatchedStylesForNode", { nodeId }, undefined, signal).catch((err) => {
+              if (signal.aborted || isCdpTimeoutError(err)) throw enhanceCdpTimeoutError(err, "CSS.getMatchedStylesForNode");
+              return undefined;
+            })
+          : Promise.resolve(undefined),
+      ]);
+
+      const allComputed: Record<string, string> = {};
+      for (const row of compRes?.computedStyle || []) {
+        if (row?.name) allComputed[String(row.name).toLowerCase()] = String(row.value ?? "");
+      }
+      const computedStyles: Record<string, string> = {};
+      for (const prop of target.properties) {
+        if (prop in allComputed) computedStyles[prop] = allComputed[prop];
+      }
+
+      const styleSheetUrls = new Map<string, string>();
+      for (const match of matchedRes?.matchedCSSRules || []) {
+        const sid = match?.rule?.styleSheetId ? String(match.rule.styleSheetId) : "";
+        const url = match?.rule?.origin === "inspector" ? "<live-patch>" : undefined;
+        if (sid && url) styleSheetUrls.set(sid, url);
+      }
+
+      const { inlineStyles, cascade } = buildCascadeAttribution(matchedRes, allComputed, target.properties, styleSheetUrls);
+      const inlineBlockedProperties = Object.values(cascade)
+        .filter((c) => c.blockedByInline)
+        .map((c) => c.property);
+
+      const borderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
+      const cdpRelativeRect =
+        borderRect && relBorderRect
+          ? {
+              x: Math.round((borderRect.x - relBorderRect.x) * 10) / 10,
+              y: Math.round((borderRect.y - relBorderRect.y) * 10) / 10,
+              width: borderRect.width,
+              height: borderRect.height,
+            }
+          : undefined;
+
+      let healthAudit: LayoutHealthAudit = { occlusions: [], overflows: [], ancestors: [], hardWalls: [] };
+      let matchCount = 1;
+      let visible = Boolean(borderRect && borderRect.width > 0 && borderRect.height > 0 && allComputed.display !== "none" && allComputed.visibility !== "hidden");
+      let rect = borderRect;
+      let relativeRect = cdpRelativeRect;
+      let rootOccludedRatio: number | undefined;
+      let rootOccludedBy: string | undefined;
+      let rootOverflowX: { overflow: boolean; scrollWidth: number; clientWidth: number } | undefined;
+      let rootOverflowY: { overflow: boolean; scrollHeight: number; clientHeight: number } | undefined;
+
+      if (target.includeHealthAudit) {
+        try {
+          const probe = await evalBounded<any>(
+            chrome,
+            tabTag,
+            buildHealthAuditExpression(target.selector, target.maxChildren, relativeTo, target.includeCascade),
+            signal,
+            3500,
+          );
+          if (probe?.found) {
+            matchCount = Number(probe.matchCount) || 1;
+            visible = Boolean(probe.visible);
+            if (probe.rect) rect = probe.rect;
+            if (probe.relativeRect) relativeRect = probe.relativeRect;
+            if (typeof probe.rootOccludedRatio === "number") rootOccludedRatio = probe.rootOccludedRatio;
+            if (typeof probe.rootOccludedBy === "string") rootOccludedBy = probe.rootOccludedBy;
+            if (probe.overflowX) rootOverflowX = probe.overflowX;
+            if (probe.overflowY) rootOverflowY = probe.overflowY;
+            if (probe.healthAudit) healthAudit = probe.healthAudit;
+            if (probe.selectorSources && typeof probe.selectorSources === "object") {
+              for (const attr of Object.values(cascade)) {
+                if (!attr.sourceUrl && attr.winnerSource === "author" && attr.selector) {
+                  const norm = attr.selector.replace(/\s+/g, " ").trim();
+                  const found = probe.selectorSources[norm];
+                  if (typeof found === "string" && found) attr.sourceUrl = found;
+                }
+              }
+            }
+          }
+        } catch (e: any) {
+          healthAudit.skippedReason = String(e?.message || "主线程繁忙，已跳过动态布局体检（基础 CDP 样式与级联归因已返回）");
+        }
+      }
+
+      for (const prop of inlineBlockedProperties) {
+        if (["width", "height", "top", "left", "transform", "color", "background-color", "font-size", "line-height"].includes(prop)) {
+          healthAudit.hardWalls.push({
+            kind: "INLINE_STYLE_BLOCKED",
+            selector: target.selector,
+            property: prop,
+            detail: `CDP 级联归因发现内联样式写死 ${prop}: ${inlineStyles[prop]}（高于普通外层 CSS 选择器）`,
+            recommendation: "核实是否为 JS/组件内联写死；若外层无法覆盖或覆盖风险高，建议改组件 props / 暴露 CSS 变量",
+          });
+        }
+      }
+
+      const healthSummary = {
+        pass: healthAudit.occlusions.length === 0 && healthAudit.overflows.length === 0 && !healthAudit.skippedReason,
+        occlusionCount: healthAudit.occlusions.length,
+        overflowCount: healthAudit.overflows.length,
+        hardWallCount: healthAudit.hardWalls.length,
+        ancestorRiskCount: healthAudit.ancestors.length,
+      };
+
+      results.push({
+        tabTag,
+        selector: target.selector,
+        found: true,
+        matchCount,
+        visible,
+        ...(rect ? { rect } : {}),
+        ...(relativeRect ? { relativeRect } : {}),
+        ...(boxRes?.model
+          ? {
+              boxModel: {
+                content: quadToRect(boxRes.model.content),
+                padding: quadToRect(boxRes.model.padding),
+                border: quadToRect(boxRes.model.border),
+                margin: quadToRect(boxRes.model.margin),
+              },
+            }
+          : {}),
+        computedStyles,
+        inlineStyles,
+        inlineBlockedProperties,
+        ...(target.includeCascade ? { cascade } : {}),
+        ...(rootOccludedRatio !== undefined ? { rootOccludedRatio } : {}),
+        ...(rootOccludedBy ? { rootOccludedBy } : {}),
+        ...(rootOverflowX ? { rootOverflowX } : {}),
+        ...(rootOverflowY ? { rootOverflowY } : {}),
+        ...(target.includeHealthAudit ? { healthAudit } : {}),
+        healthSummary,
+      });
+    }
+    return results;
+  } catch (err) {
+    if (isCdpTimeoutError(err)) timedOut = true;
+    throw err;
+  } finally {
+    await cleanupCdpDomains(
+      chrome,
+      tabTag,
+      { css: cssEnabled, dom: domEnabled, skip: timedOut || !!opts.hasActiveCdpPatch },
+      signal,
+    );
+  }
+}
+
 export async function inspectStyles(
   chrome: Chrome,
   session: Session,
   args: Obj,
   signal: AbortSignal,
   hooks?: TabHooks,
-): Promise<InspectStylesResult> {
-  const selector = String(args.selector || "").trim();
-  assert(selector, "selector 不能为空");
+  opts?: { hasActiveCdpPatch?: (tabTag: string) => boolean },
+): Promise<InspectStylesResult | InspectStylesBatchResult> {
+  const rawSelectors = Array.isArray(args.selectors)
+    ? args.selectors.map((s: unknown) => String(s || "").trim()).filter(Boolean)
+    : [];
+  const singleSelector = typeof args.selector === "string" ? args.selector.trim() : "";
+  const isBatch = rawSelectors.length > 0;
+  const selectorList = isBatch ? rawSelectors.slice(0, 20) : singleSelector ? [singleSelector] : [];
+  assert(selectorList.length > 0, "selector 或 selectors 不能为空");
+
   const relativeTo = typeof args.relativeTo === "string" && args.relativeTo.trim() ? args.relativeTo.trim() : undefined;
   const includeCascade = args.includeCascade !== false;
   const includeHealthAudit = args.includeHealthAudit !== false;
@@ -1243,159 +1741,21 @@ export async function inspectStyles(
     : [...DEFAULT_INSPECT_PROPERTIES];
 
   const tab = await resolveUiTab(chrome, session.id, args.tab, signal, hooks);
-
-  // 1. Pure CDP DOM + CSS queries (resilient even when JS main thread is busy).
-  await chrome.cdp(tab.tabTag, "DOM.enable", {}, undefined, signal).catch(() => {});
-  await chrome.cdp(tab.tabTag, "CSS.enable", {}, undefined, signal).catch(() => {});
-
-  const { rootNodeId, nodeId } = await cdpQueryNode(chrome, tab.tabTag, selector, signal);
-  if (!nodeId) {
-    return {
-      tabTag: tab.tabTag,
-      selector,
-      found: false,
-      matchCount: 0,
-      visible: false,
-      computedStyles: {},
-      inlineStyles: {},
-      inlineBlockedProperties: [],
-      healthSummary: { pass: false, occlusionCount: 0, overflowCount: 0, hardWallCount: 0, ancestorRiskCount: 0 },
-    };
-  }
-
-  const [boxRes, compRes, matchedRes, relBoxRes] = await Promise.all([
-    chrome.cdp(tab.tabTag, "DOM.getBoxModel", { nodeId }, undefined, signal).catch(() => undefined),
-    chrome.cdp(tab.tabTag, "CSS.getComputedStyleForNode", { nodeId }, undefined, signal).catch(() => undefined),
-    includeCascade ? chrome.cdp(tab.tabTag, "CSS.getMatchedStylesForNode", { nodeId }, undefined, signal).catch(() => undefined) : Promise.resolve(undefined),
-    relativeTo
-      ? chrome.cdp(tab.tabTag, "DOM.querySelector", { nodeId: rootNodeId, selector: relativeTo }, undefined, signal)
-          .then((r) => (r?.nodeId ? chrome.cdp(tab.tabTag, "DOM.getBoxModel", { nodeId: r.nodeId }, undefined, signal) : undefined))
-          .catch(() => undefined)
-      : Promise.resolve(undefined),
-  ]);
-
-  const allComputed: Record<string, string> = {};
-  for (const row of compRes?.computedStyle || []) {
-    if (row?.name) allComputed[String(row.name).toLowerCase()] = String(row.value ?? "");
-  }
-  const computedStyles: Record<string, string> = {};
-  for (const prop of properties) {
-    if (prop in allComputed) computedStyles[prop] = allComputed[prop];
-  }
-
-  // Collect sourceURL hints from matched rules' stylesheets if present.
-  const styleSheetUrls = new Map<string, string>();
-  for (const match of matchedRes?.matchedCSSRules || []) {
-    const sid = match?.rule?.styleSheetId ? String(match.rule.styleSheetId) : "";
-    const url = match?.rule?.origin === "inspector" ? "<live-patch>" : undefined;
-    if (sid && url) styleSheetUrls.set(sid, url);
-  }
-
-  const { inlineStyles, cascade } = buildCascadeAttribution(matchedRes, allComputed, properties, styleSheetUrls);
-  const inlineBlockedProperties = Object.values(cascade)
-    .filter((c) => c.blockedByInline)
-    .map((c) => c.property);
-
-  const borderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
-  const relBorderRect = quadToRect(relBoxRes?.model?.border || relBoxRes?.model?.content);
-  const cdpRelativeRect =
-    borderRect && relBorderRect
-      ? {
-          x: Math.round((borderRect.x - relBorderRect.x) * 10) / 10,
-          y: Math.round((borderRect.y - relBorderRect.y) * 10) / 10,
-          width: borderRect.width,
-          height: borderRect.height,
-        }
-      : undefined;
-
-  let healthAudit: LayoutHealthAudit = { occlusions: [], overflows: [], ancestors: [], hardWalls: [] };
-  let matchCount = 1;
-  let visible = Boolean(borderRect && borderRect.width > 0 && borderRect.height > 0 && allComputed.display !== "none" && allComputed.visibility !== "hidden");
-  let rect = borderRect;
-  let relativeRect = cdpRelativeRect;
-  let rootOccludedRatio: number | undefined;
-  let rootOccludedBy: string | undefined;
-  let rootOverflowX: { overflow: boolean; scrollWidth: number; clientWidth: number } | undefined;
-  let rootOverflowY: { overflow: boolean; scrollHeight: number; clientHeight: number } | undefined;
-
-  if (includeHealthAudit) {
-    try {
-      const probe = await evalBounded<any>(chrome, tab.tabTag, buildHealthAuditExpression(selector, maxChildren, relativeTo), signal, 3500);
-      if (probe?.found) {
-        matchCount = Number(probe.matchCount) || 1;
-        visible = Boolean(probe.visible);
-        if (probe.rect) rect = probe.rect;
-        if (probe.relativeRect) relativeRect = probe.relativeRect;
-        if (typeof probe.rootOccludedRatio === "number") rootOccludedRatio = probe.rootOccludedRatio;
-        if (typeof probe.rootOccludedBy === "string") rootOccludedBy = probe.rootOccludedBy;
-        if (probe.overflowX) rootOverflowX = probe.overflowX;
-        if (probe.overflowY) rootOverflowY = probe.overflowY;
-        if (probe.healthAudit) healthAudit = probe.healthAudit;
-        if (probe.selectorSources && typeof probe.selectorSources === "object") {
-          for (const attr of Object.values(cascade)) {
-            if (!attr.sourceUrl && attr.winnerSource === "author" && attr.selector) {
-              const norm = attr.selector.replace(/\s+/g, " ").trim();
-              const found = probe.selectorSources[norm];
-              if (typeof found === "string" && found) attr.sourceUrl = found;
-            }
-          }
-        }
-      }
-    } catch (e: any) {
-      healthAudit.skippedReason = String(e?.message || "主线程繁忙，已跳过动态布局体检（基础 CDP 样式与级联归因已返回）");
-    }
-  }
-
-  // Merge inline-style hard walls discovered via CDP CSS.getMatchedStylesForNode.
-  for (const prop of inlineBlockedProperties) {
-    if (["width", "height", "top", "left", "transform", "color", "background-color", "font-size", "line-height"].includes(prop)) {
-      healthAudit.hardWalls.push({
-        kind: "INLINE_STYLE_BLOCKED",
-        selector,
-        property: prop,
-        detail: `CDP 级联归因发现内联样式写死 ${prop}: ${inlineStyles[prop]}（高于普通外层 CSS 选择器）`,
-        recommendation: "核实是否为 JS/组件内联写死；若外层无法覆盖或覆盖风险高，建议改组件 props / 暴露 CSS 变量",
-      });
-    }
-  }
-
-  const healthSummary = {
-    pass: healthAudit.occlusions.length === 0 && healthAudit.overflows.length === 0 && !healthAudit.skippedReason,
-    occlusionCount: healthAudit.occlusions.length,
-    overflowCount: healthAudit.overflows.length,
-    hardWallCount: healthAudit.hardWalls.length,
-    ancestorRiskCount: healthAudit.ancestors.length,
-  };
-
-  return {
-    tabTag: tab.tabTag,
+  const targets: InspectTarget[] = selectorList.map((selector) => ({
     selector,
-    found: true,
-    matchCount,
-    visible,
-    ...(rect ? { rect } : {}),
-    ...(relativeRect ? { relativeRect } : {}),
-    ...(boxRes?.model
-      ? {
-          boxModel: {
-            content: quadToRect(boxRes.model.content),
-            padding: quadToRect(boxRes.model.padding),
-            border: quadToRect(boxRes.model.border),
-            margin: quadToRect(boxRes.model.margin),
-          },
-        }
-      : {}),
-    computedStyles,
-    inlineStyles,
-    inlineBlockedProperties,
-    ...(includeCascade ? { cascade } : {}),
-    ...(rootOccludedRatio !== undefined ? { rootOccludedRatio } : {}),
-    ...(rootOccludedBy ? { rootOccludedBy } : {}),
-    ...(rootOverflowX ? { rootOverflowX } : {}),
-    ...(rootOverflowY ? { rootOverflowY } : {}),
-    ...(includeHealthAudit ? { healthAudit } : {}),
-    healthSummary,
-  };
+    properties,
+    includeCascade,
+    includeHealthAudit,
+    maxChildren,
+  }));
+  const items = await inspectTargets(
+    chrome,
+    tab.tabTag,
+    targets,
+    { relativeTo, hasActiveCdpPatch: !!opts?.hasActiveCdpPatch?.(tab.tabTag) },
+    signal,
+  );
+  return isBatch ? { tabTag: tab.tabTag, items } : items[0];
 }
 
 // ---------- P2: ui_spec_check (Figma -> Spec JSON assertions + Pre-flight hard-wall scan) ----------
@@ -1406,6 +1766,7 @@ export async function runSpecCheck(
   args: Obj,
   signal: AbortSignal,
   hooks?: TabHooks,
+  opts?: { hasActiveCdpPatch?: (tabTag: string) => boolean },
 ): Promise<SpecEvaluationResult & { tabTag: string; spec: DesignSpec; figmaWarnings?: string[] }> {
   const mode = args.mode === "preflight" ? "preflight" : "assert";
   let spec: DesignSpec;
@@ -1431,9 +1792,10 @@ export async function runSpecCheck(
     : spec.rootSelector;
   const tab = await resolveUiTab(chrome, session.id, args.tab, signal, hooks);
 
-  const observed = new Map<string, ObservedElementSpecData>();
-  for (const item of spec.items.slice(0, 40)) {
-    const requestedProps = [
+  const specItems = spec.items.slice(0, 40);
+  const targets: InspectTarget[] = specItems.map((item) => ({
+    selector: item.selector,
+    properties: [
       ...new Set([
         ...Object.keys(item.styles || {}).map(toKebabCase),
         "display",
@@ -1444,23 +1806,24 @@ export async function runSpecCheck(
         "overflow-x",
         "overflow-y",
       ]),
-    ];
-    const inspected = await inspectStyles(
-      chrome,
-      session,
-      {
-        tab: tab.tabTag,
-        selector: item.selector,
-        relativeTo: rootSelector,
-        properties: requestedProps,
-        includeCascade: true,
-        includeHealthAudit: true,
-        maxChildren: 20,
-      },
-      signal,
-      hooks,
-    );
+    ],
+    includeCascade: mode === "preflight" || Boolean(item.styles && Object.keys(item.styles).length > 0),
+    includeHealthAudit: true,
+    maxChildren: 20,
+  }));
 
+  const inspectedList = await inspectTargets(
+    chrome,
+    tab.tabTag,
+    targets,
+    { relativeTo: rootSelector, hasActiveCdpPatch: !!opts?.hasActiveCdpPatch?.(tab.tabTag) },
+    signal,
+  );
+
+  const observed = new Map<string, ObservedElementSpecData>();
+  for (let i = 0; i < specItems.length; i++) {
+    const item = specItems[i];
+    const inspected = inspectedList[i];
     const cascadeWinners: ObservedElementSpecData["cascadeWinners"] = {};
     for (const [k, v] of Object.entries(inspected.cascade || {})) {
       cascadeWinners[k] = {

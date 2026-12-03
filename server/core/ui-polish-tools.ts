@@ -127,11 +127,18 @@ export const UI_POLISH_TOOL_DEFINITIONS: Tool[] = [
   {
     name: "ui_inspect_styles",
     description:
-      "CDP 原生样式级联归因 + 自动布局体检（绕开重页面大段 browser_eval 超时）。一次调用返回：1）精确盒模型与相对容器几何坐标；2）计算样式与 CSS.getMatchedStylesForNode 级联胜出归因（被 JS 内联样式写死的属性直接标注 blockedByInline/INLINE_STYLE_BLOCKED）；3）自动布局体检：遮挡检测（elementFromPoint + 重叠面积%）、意外横向/纵向溢出（scrollWidth > clientWidth）、祖先 transform/zoom/filter/overflow 影响链，以及虚拟列表/内联 SVG 填色/body Portal 等架构硬墙预警。",
+      "样式级联归因 + 自动布局体检（支持单选择器 `selector` 或批量 `selectors` 一次测量多个同页元素，避免连发多条请求压垮重页面）。仅查几何尺寸/计算样式时传 `includeCascade: false` 会走零 CDP 调试域的轻量单次探测；传 `includeCascade: true`（默认）返回 CSS.getMatchedStylesForNode 级联胜出归因（内联样式写死直接标 blockedByInline/INLINE_STYLE_BLOCKED）并在结束后自动释放调试域；`includeHealthAudit: true`（默认）附带遮挡检测、溢出、祖先 transform/overflow 影响链与虚拟列表/内联 SVG/body Portal 硬墙预警。",
     parameters: {
       type: "object",
       properties: {
-        selector: { type: "string", minLength: 1, description: "要审计的目标元素 CSS 选择器" },
+        selector: { type: "string", minLength: 1, description: "要审计的单个目标元素 CSS 选择器（与 selectors 二选一）" },
+        selectors: {
+          type: "array",
+          minItems: 1,
+          maxItems: 20,
+          items: { type: "string", minLength: 1 },
+          description: "可选：批量审计多个 CSS 选择器（1–20 个），同页测多行/多子元素时优先一次传入",
+        },
         tab: { type: "string", description: "可选：目标标签页 tabTag" },
         relativeTo: { type: "string", description: "可选：参考父容器选择器（如整个弹窗面板），返回相对原点的 relativeRect" },
         properties: {
@@ -140,11 +147,10 @@ export const UI_POLISH_TOOL_DEFINITIONS: Tool[] = [
           items: { type: "string" },
           description: "可选：指定要审计的 CSS 属性列表，省略时使用默认布局+排版+视觉完整集合",
         },
-        includeCascade: { type: "boolean", description: "可选：是否返回 CSS.getMatchedStylesForNode 级联归因，默认 true" },
+        includeCascade: { type: "boolean", description: "可选：是否返回 CSS.getMatchedStylesForNode 级联归因，默认 true；仅查尺寸/计算样式时设 false 更快且不开启 CSS 调试域" },
         includeHealthAudit: { type: "boolean", description: "可选：是否运行遮挡/溢出/祖先链/硬墙自动体检，默认 true" },
         maxChildren: { type: "integer", minimum: 1, maximum: 100, description: "可选：容器内体检最大扫描节点数，默认 40" },
       },
-      required: ["selector"],
       additionalProperties: false,
     },
   },

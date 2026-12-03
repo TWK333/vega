@@ -334,6 +334,11 @@ export function extractPhaseEvidence(
         continue;
       }
       if (name === "ui_inspect_styles" && parsed) {
+        if (Array.isArray(parsed.items)) {
+          const okCount = parsed.items.filter((it: any) => it?.found).length;
+          addStep("样式审计", `批量 ${okCount}/${parsed.items.length} 项`);
+          continue;
+        }
         const sel = clean(parsed.selector || args.selector || "", 140, redact);
         const health = parsed.healthSummary;
         const summary = health

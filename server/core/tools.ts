@@ -1812,9 +1812,10 @@ export class Tools {
     }
 
     const { browser, hooks } = await this.uiChromeContext(name);
+    const hasActiveCdpPatch = (tabTag: string) => this.engine.uiPatches.hasCdpPatch(this.session.id, tabTag);
 
     if (name === "ui_capture_element") {
-      const res = await captureElement(browser, this.session, a, this.signal, hooks);
+      const res = await captureElement(browser, this.session, a, this.signal, hooks, { hasActiveCdpPatch });
       return { value: res.value, images: res.images };
     }
     if (name === "ui_style_patch") {
@@ -1822,11 +1823,11 @@ export class Tools {
       return { value };
     }
     if (name === "ui_inspect_styles") {
-      const value = await inspectStyles(browser, this.session, a, this.signal, hooks);
+      const value = await inspectStyles(browser, this.session, a, this.signal, hooks, { hasActiveCdpPatch });
       return { value };
     }
     if (name === "ui_spec_check") {
-      const value = await runSpecCheck(browser, this.session, a, this.signal, hooks);
+      const value = await runSpecCheck(browser, this.session, a, this.signal, hooks, { hasActiveCdpPatch });
       return { value };
     }
     if (name === "ui_snapshot_sandbox") {

@@ -33,6 +33,8 @@ import {
   buildCascadeAttribution,
   buildSassCompileCommand,
   captureElement,
+  inspectStyles,
+  runSpecCheck,
   runStylePatch,
 } from "../server/core/ui-polish";
 import { computeVisualDiff } from "../server/core/ui-visual-diff";
@@ -823,5 +825,155 @@ test("end-to-end Engine: coordinator dispatches ui_polish_agent with fallback vi
   } finally {
     await engine.close();
     await store.close();
+  }
+});
+
+test("P1 ui_inspect_styles & ui_spec_check: zero-domain light batch path, single-session CDP cleanup, patch preservation, and timeout fail-fast", async () => {
+  const session: any = { id: "s-inspect", ownerId: "u1" };
+  const makeChrome = (handler: (method: string, params: any) => any) => {
+    const calls: { method: string; params: any }[] = [];
+    const chrome: any = {
+      activeTabs: new Map([["s-inspect", "T1"]]),
+      tabOwners: new Map(),
+      snapshots: new Map(),
+      bridge: {
+        request: async (op: string) =>
+          op === "tabs" ? { tabs: [{ tag: "T1", url: "https://dev.example.com/panel", title: "Panel", active: true }] } : {},
+      },
+      claimTab: async () => {},
+      cdp: async (_tab: string, method: string, params: any) => {
+        calls.push({ method, params });
+        return await handler(method, params);
+      },
+    };
+    return { chrome, calls };
+  };
+
+  // 1. includeCascade=false with batch selectors -> ZERO DOM.enable / CSS.enable / DOM.getDocument, 1 Runtime.evaluate!
+  {
+    const { chrome, calls } = makeChrome((method) => {
+      if (method === "Runtime.evaluate") {
+        return {
+          result: {
+            value: [
+              {
+                found: true,
+                matchCount: 1,
+                visible: true,
+                rect: { x: 10, y: 20, width: 360, height: 58 },
+                relativeRect: { x: 0, y: 0, width: 360, height: 58 },
+                computedStyles: { height: "58px", top: "0px" },
+                inlineStyles: { height: "58px" },
+              },
+              {
+                found: true,
+                matchCount: 1,
+                visible: true,
+                rect: { x: 10, y: 78, width: 360, height: 58 },
+                relativeRect: { x: 0, y: 58, width: 360, height: 58 },
+                computedStyles: { height: "58px", top: "58px" },
+                inlineStyles: { height: "58px" },
+              },
+            ],
+          },
+        };
+      }
+      return {};
+    });
+    const res: any = await inspectStyles(
+      chrome,
+      session,
+      {
+        selectors: ["tbody tr:nth-child(1)", "tbody tr:nth-child(2)"],
+        relativeTo: ".panel",
+        properties: ["height", "top"],
+        includeCascade: false,
+        includeHealthAudit: false,
+      },
+      new AbortController().signal,
+    );
+    assert.equal(res.tabTag, "T1");
+    assert.equal(res.items.length, 2);
+    assert.equal(res.items[0].computedStyles.height, "58px");
+    assert.equal(res.items[1].relativeRect.y, 58);
+    assert.deepEqual(res.items[0].inlineBlockedProperties, ["height"]);
+    assert.deepEqual(calls.map((c) => c.method), ["Runtime.evaluate"], "lightweight inspect must NOT enable DOM/CSS CDP domains");
+  }
+
+  // 2. includeCascade=true with batch selectors / runSpecCheck -> DOM.enable, CSS.enable, DOM.getDocument ONCE + CSS.disable & DOM.disable cleanup
+  {
+    const { chrome, calls } = makeChrome((method, params) => {
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelector") {
+        if (params.selector === ".panel") return { nodeId: 10 };
+        if (params.selector === ".row-a") return { nodeId: 11 };
+        if (params.selector === ".row-b") return { nodeId: 12 };
+        return { nodeId: 0 };
+      }
+      if (method === "DOM.getBoxModel") return { model: { border: [0, 0, 100, 0, 100, 50, 0, 50] } };
+      if (method === "CSS.getComputedStyleForNode") return { computedStyle: [{ name: "height", value: "50px" }, { name: "display", value: "block" }] };
+      if (method === "CSS.getMatchedStylesForNode") return { inlineStyle: { cssProperties: [] }, matchedCSSRules: [] };
+      if (method === "Runtime.evaluate") return { result: { value: { found: true, matchCount: 1, visible: true } } };
+      return {};
+    });
+    const batchRes: any = await inspectStyles(
+      chrome,
+      session,
+      { selectors: [".row-a", ".row-b"], relativeTo: ".panel", properties: ["height"], includeCascade: true, includeHealthAudit: false },
+      new AbortController().signal,
+      undefined,
+      { hasActiveCdpPatch: () => false },
+    );
+    assert.equal(batchRes.items.length, 2);
+    assert.equal(calls.filter((c) => c.method === "DOM.enable").length, 1);
+    assert.equal(calls.filter((c) => c.method === "CSS.enable").length, 1);
+    assert.equal(calls.filter((c) => c.method === "DOM.getDocument").length, 1);
+    assert.equal(calls.filter((c) => c.method === "CSS.disable").length, 1, "must disable CSS domain when no CDP patch is active");
+    assert.equal(calls.filter((c) => c.method === "DOM.disable").length, 1, "must disable DOM domain when no CDP patch is active");
+
+    // When a CDP live stylesheet patch IS active, CSS.disable/DOM.disable must be skipped so the live patch is preserved.
+    calls.length = 0;
+    await runSpecCheck(
+      chrome,
+      session,
+      {
+        rootSelector: ".panel",
+        spec: {
+          name: "two-rows",
+          items: [
+            { id: "a", selector: ".row-a", styles: { height: "50px" } },
+            { id: "b", selector: ".row-b", styles: { height: "50px" } },
+          ],
+        },
+      },
+      new AbortController().signal,
+      undefined,
+      { hasActiveCdpPatch: () => true },
+    );
+    assert.equal(calls.filter((c) => c.method === "DOM.enable").length, 1, "multi-item spec check shares one DOM.enable");
+    assert.equal(calls.filter((c) => c.method === "CSS.enable").length, 1, "multi-item spec check shares one CSS.enable");
+    assert.equal(calls.filter((c) => c.method === "DOM.getDocument").length, 1, "multi-item spec check shares one DOM.getDocument");
+    assert.equal(calls.filter((c) => c.method === "CSS.disable").length, 0, "must preserve CSS domain when CDP patch is active");
+    assert.equal(calls.filter((c) => c.method === "DOM.disable").length, 0, "must preserve DOM domain when CDP patch is active");
+  }
+
+  // 3. CDP timeout fails fast on the very first call (never swallows DOM.enable/CSS.enable timeouts into 4x10s=40s)
+  {
+    const { chrome, calls } = makeChrome((method) => {
+      throw Error(`${method}: Chrome 调试命令响应超时；结果可能已执行，请先观察，不要重放动作`);
+    });
+    await assert.rejects(
+      inspectStyles(chrome, session, { selector: ".row-a", includeCascade: true, includeHealthAudit: false }, new AbortController().signal),
+      (err: any) => {
+        assert.match(err.message, /DOM\.enable/);
+        assert.match(err.message, /ui_snapshot_sandbox/);
+        return true;
+      },
+    );
+    assert.deepEqual(
+      calls.map((c) => c.method),
+      ["DOM.enable"],
+      "timeout on DOM.enable must fail immediately without cascading into CSS.enable / DOM.getDocument / disable",
+    );
   }
 });
