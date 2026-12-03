@@ -1,7 +1,7 @@
 import * as localFs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { Db, Sqlite, type Dialect } from "./db";
 import { cloudEnabled, cloudFor, within } from "./cloud";
 import { Files } from "./files";
@@ -262,7 +262,7 @@ export class Store {
   files: Files;
   private rowCache = new Map<string, { max: number; rows: Readonly<Message>[] }>();
   private constructor(readonly db: Db, files: string, private temporary: boolean, fallbackFiles: readonly string[] = []) {
-    this.files = new Files(files, fallbackFiles, temporary);
+    this.files = new Files(files, fallbackFiles);
   }
   /**
    * Open the configured database: DB_TYPE=sqlite (default, file VEGA_DB or `target`) or DB_TYPE=mysql (see mysql.ts).
@@ -390,16 +390,6 @@ export class Store {
           await cloud.fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
           await cloud.fs.writeFile(path, bytes, { mode: 0o600 });
           return { store: "workspace", path, root, size: bytes.length, owner: session.ownerId };
-        }
-      }
-      if (!this.temporary) {
-        const wsDir = process.env.VEGA_WORKSPACE_DIR?.trim();
-        if (wsDir && session.cwd && within(resolve(wsDir), resolve(session.cwd))) {
-          const root = join(resolve(wsDir), ".vega-files");
-          const path = join(root, "blobs", bucket, key);
-          await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-          await writeFile(path, bytes, { mode: 0o600 });
-          return { store: "workspace", path, root, size: bytes.length };
         }
       }
     }
@@ -734,14 +724,23 @@ export class Store {
   async fork(key: string) {
     const source = await this.session(key);
     assert(!source.taskId && !source.employeeId, "Employee history must continue through its workspace");
+    const wsRoot = await this.files.workspaceArchiveRoot(source.ownerId);
     const copy = await this.transaction(async () => {
       const copy = await this.newSession({ ...source, turnInProgress: false, title: source.title + "（分叉）", taskId: undefined, fireRoot: undefined, fireRole: undefined });
       // The copy owns its files: the copied history points at its own directory (copied below).
       const from = this.files.dir(source), to = this.files.dir(copy);
+      const pairs: Array<[string, string]> = [[from, to]];
+      if (wsRoot) {
+        const wsFrom = join(wsRoot, relative(resolve(this.files.root), resolve(from)));
+        const wsTo = join(wsRoot, relative(resolve(this.files.root), resolve(to)));
+        pairs.push([wsFrom, wsTo]);
+      }
       // 消息里可能嵌着已序列化的 JSON（工具结果），路径反斜杠会被多层转义：先换最深的一层，再往外换。
       const escaped = (value: string, depth: number) => value.replace(/\\/g, () => "\\".repeat(1 << depth));
       const rules = new Map<string, string>();
-      for (let depth = 3; depth >= 0; depth--) rules.set(escaped(from, depth), escaped(to, depth));
+      for (const [srcDir, dstDir] of pairs) {
+        for (let depth = 3; depth >= 0; depth--) rules.set(escaped(srcDir, depth), escaped(dstDir, depth));
+      }
       const moved = (text: string) => { for (const [a, b] of rules) text = text.replaceAll(a, b); return text; };
       for (const m of await this.messages(key)) await this.append(copy.id, JSON.parse(moved(JSON.stringify(m))));
       await this.run("INSERT INTO blob_access SELECT blob_id,? FROM blob_access WHERE session=?", copy.id, key);

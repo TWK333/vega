@@ -2,8 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { chromiumArguments, supervisorEnv } from "../docker/start.mjs";
+import { chromiumArguments } from "../docker/start.mjs";
 import { connected, apiAddress } from "../docker/healthcheck.mjs";
 import { tenantEnvironment } from "../docker/cloud-supervisor.mjs";
 import { HeadlessBrowser } from "../server/core/headless";
@@ -190,13 +189,6 @@ test("Docker image builds Linux-native artifacts, uses a restricted identity lau
   assert.deepEqual(policy.LocalNetworkAccessAllowedForUrls, ["*"]);
   assert.equal(policy.InsecurePrivateNetworkRequestsAllowed, true);
   assert.equal(policy.DownloadDirectory, undefined, "a machine-wide directory would override per-profile private paths");
-  const startScript = readFileSync("docker/start.mjs", "utf8");
-  assert.match(startScript, /prepareHeadlessDownloads\(profile,\s*join\(dataDir,\s*"downloads"\)\)/);
-  assert.doesNotMatch(startScript, /prepareHeadlessDownloads\([^)]*["']\/data\/downloads["']/);
-  assert.doesNotMatch(startScript, /VEGA_DB:\s*["']\/data\/vega\.db["']/);
-  assert.equal(supervisorEnv({}).env.VEGA_DB, join("/data", "vega.db"));
-  assert.equal(supervisorEnv({ VEGA_DATA_DIR: "/device/data" }).env.VEGA_DB, join("/device/data", "vega.db"));
-  assert.equal(supervisorEnv({ VEGA_DATA_DIR: "/device/data", VEGA_DB: "/custom/state.db" }).env.VEGA_DB, "/custom/state.db");
 });
 
 test("Docker runtime provides target-platform Go and Python 3 on the isolated task PATH", () => {

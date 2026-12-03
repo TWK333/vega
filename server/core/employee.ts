@@ -2208,7 +2208,7 @@ export class Employee {
                 delete t.waitStreak;
                 delete t.deliverableNeeded;
                 t.status = "waiting";
-                const assist = await this.buildWaitingAssist(t, a.assist, resolvedText, now);
+                const assist = await this.buildWaitingAssist(t, a.assist, resolvedText, now, s.ownerId);
                 const waived = [
                   ...new Set(
                     assist?.options?.flatMap((opt) => (opt.partialDelivery && opt.waiveSteps?.length ? opt.waiveSteps : [])) || [],
@@ -2431,7 +2431,7 @@ export class Employee {
     return { tabTag, url, title, screenshotUrl, capturedAt };
   }
 
-  private async buildWaitingAssist(t: Task, rawAssist: unknown, resolvedQuestion: string, now: number): Promise<TaskAssist | undefined> {
+  private async buildWaitingAssist(t: Task, rawAssist: unknown, resolvedQuestion: string, now: number, ownerId?: string): Promise<TaskAssist | undefined> {
     const raw = rawAssist && typeof rawAssist === "object" && !Array.isArray(rawAssist) ? rawAssist as Obj : undefined;
     const browserCtx = await this.recentBrowserAssistContext(t);
     const inferred = inferAssistFromText(resolvedQuestion, browserCtx);
@@ -2520,7 +2520,7 @@ export class Employee {
       }
     }
 
-    const archive = { employeeId: this.employeeId, taskId: t.id };
+    const archive = { employeeId: this.employeeId, taskId: t.id, ownerId };
     const images: TaskAssistImage[] = [];
     const seenUrls = new Set<string>();
     const addImage = async (rawUrl: unknown, caption?: string, volatile?: boolean, at = now) => {

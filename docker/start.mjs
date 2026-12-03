@@ -32,31 +32,21 @@ export function chromiumArguments(profile, extension, sandbox = "0") {
   ];
 }
 
-export function supervisorEnv(baseEnv = process.env) {
-  const dataDir = baseEnv.VEGA_DATA_DIR?.trim() || "/data";
-  const workspaceDir = baseEnv.VEGA_WORKSPACE_DIR?.trim() || "/workspace";
-  return {
-    dataDir,
-    workspaceDir,
-    env: {
-      ...baseEnv,
-      NITRO_HOST: "0.0.0.0",
-      VEGA_CHROME_PORT: "47753",
-      VEGA_BROWSER_MODE: "isolated",
-      VEGA_CHROMIUM_EXTERNAL: "1",
-      ...(baseEnv.VEGA_DB?.trim() ? {} : { VEGA_DB: join(dataDir, "vega.db") }),
-    },
-  };
-}
-
 export async function supervise() {
   if (process.platform !== "linux")
     throw Error("This launcher is for the Linux Docker image");
   process.umask(0o077);
   const app = fileURLToPath(new URL("../", import.meta.url));
-  const { dataDir, workspaceDir, env } = supervisorEnv(process.env);
+  const env = {
+    ...process.env,
+    NITRO_HOST: "0.0.0.0",
+    VEGA_CHROME_PORT: "47753",
+    VEGA_BROWSER_MODE: "isolated",
+    VEGA_CHROMIUM_EXTERNAL: "1",
+    ...(process.env.VEGA_DB?.trim() ? {} : { VEGA_DB: "/data/vega.db" }),
+  };
   const address = apiAddress(env);
-  const profile = join(dataDir, "chromium"),
+  const profile = "/data/chromium",
     extension = join(app, "extension");
   const args = chromiumArguments(
     profile,
@@ -68,7 +58,7 @@ export async function supervise() {
   );
   if (manifest.manifest_version !== 3 || !manifest.key)
     throw Error("Bundled Chrome extension manifest/key missing");
-  for (const path of [dataDir, profile, join(dataDir, "downloads"), workspaceDir]) {
+  for (const path of ["/data", profile, "/data/downloads", "/workspace"]) {
     await mkdir(path, { recursive: true, mode: 0o700 });
     await access(path, constants.W_OK);
   }
@@ -82,7 +72,7 @@ export async function supervise() {
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, requestStop);
   const launch = (name, command, args) => {
     const child = spawn(command, args, {
-      cwd: workspaceDir,
+      cwd: "/workspace",
       env,
       stdio: "inherit",
       detached: true,
@@ -140,7 +130,7 @@ export async function supervise() {
       const result = await Promise.race([stopped, ...children.map((child) => child.done)]);
       return stop.signal.aborted ? 0 : result || 1;
     }
-    await prepareHeadlessDownloads(profile, join(dataDir, "downloads"));
+    await prepareHeadlessDownloads(profile, "/data/downloads");
     launch("Chromium", "/usr/bin/chromium", args);
     let paired = false;
     for (const deadline = Date.now() + 50000; Date.now() < deadline; ) {

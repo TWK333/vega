@@ -23,7 +23,7 @@ const INLINE_IMAGE = /(`+)[^\n]*?\1|\\!|(!\[[^\]\n]*\]\([ \t]*)(<[^<>\r\n]+>|[^(
  */
 export class Files {
   readonly fallbackRoots: readonly string[];
-  constructor(readonly root: string, fallbackRoots: readonly string[] = [], readonly temporary = false) {
+  constructor(readonly root: string, fallbackRoots: readonly string[] = []) {
     const primary = resolve(root);
     this.fallbackRoots = [...new Set(fallbackRoots.map((dir) => resolve(dir)).filter((dir) => dir !== primary))];
   }
@@ -66,13 +66,6 @@ export class Files {
       const cloud = cloudFor(owner);
       if (cloud) return { root: join((await cloud.identity()).cwd, ".vega-files"), fs: cloud.fs };
     }
-    if (!this.temporary) {
-      const wsDir = process.env.VEGA_WORKSPACE_DIR?.trim();
-      if (wsDir && owner.cwd) {
-        const resolvedWs = resolve(wsDir);
-        if (within(resolvedWs, resolve(owner.cwd))) return { root: join(resolvedWs, ".vega-files"), fs: localFs };
-      }
-    }
     return undefined;
   }
   private async workspaceRootByOwner(ownerId?: string): Promise<{ root: string; fs: typeof localFs } | undefined> {
@@ -80,11 +73,10 @@ export class Files {
       const cloud = cloudFor({ ownerId });
       if (cloud) return { root: join((await cloud.identity()).cwd, ".vega-files"), fs: cloud.fs };
     }
-    if (!this.temporary) {
-      const wsDir = process.env.VEGA_WORKSPACE_DIR?.trim();
-      if (wsDir) return { root: join(resolve(wsDir), ".vega-files"), fs: localFs };
-    }
     return undefined;
+  }
+  async workspaceArchiveRoot(ownerId?: string): Promise<string | undefined> {
+    return (await this.workspaceRootByOwner(ownerId))?.root;
   }
   private async readSafeFile(fsApi: typeof localFs, root: string, target: string): Promise<Buffer> {
     const st = await fsApi.lstat(target);
@@ -212,10 +204,6 @@ export class Files {
     if (full.startsWith(primary + sep)) return full;
     if (!this.archiveRel(full)) return undefined;
     if (cloudEnabled() && this.cloudOwnerFromPath(full)) return full;
-    if (!this.temporary) {
-      const wsDir = process.env.VEGA_WORKSPACE_DIR?.trim();
-      if (wsDir && full.startsWith(resolve(wsDir) + sep)) return full;
-    }
     return undefined;
   }
   /** Absolute path for a web address segment list, kept inside root. */
@@ -239,6 +227,7 @@ export class Files {
   async read(path: string, ownerId?: string) {
     const cloudOwner = this.cloudOwnerFromPath(path);
     if (cloudOwner) {
+      assert(!ownerId || cloudOwner === ownerId, "Invalid workspace archive path");
       const ws = await this.workspaceRootByOwner(cloudOwner);
       assert(ws, "Invalid workspace archive path");
       return await this.readSafeFile(ws.fs, ws.root, path);

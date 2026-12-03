@@ -1,10 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import sharp from "sharp";
+import { decode, encode, frames, send } from "../shared/cloud-wire.mjs";
 import { defaultDbPath, legacyFilesRoots, Store } from "../server/core/store";
 import { Files } from "../server/core/files";
 import { Engine } from "../server/core/engine";
@@ -269,17 +273,48 @@ test("defaultDbPath and Files fallbackRoots keep archived screenshots readable a
   }
 });
 
-test("blobs store binary payloads on disk rather than in the database, and task files/blobs stay in user workspace", async (t) => {
+test("blobs store binary payloads on disk rather than in the database, and cloud task files/blobs stay in user workspace", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vega-disk-blobs-"));
-  const wsDir = join(dir, "workspace");
   const dataDir = join(dir, "data");
+  const owner = "u-ws";
+  const guard = join(dir, "workspace", ".vega-users", owner);
+  const wsDir = join(guard, "workspace");
   await mkdir(wsDir, { recursive: true });
   await mkdir(dataDir, { recursive: true });
-  const prevWs = process.env.VEGA_WORKSPACE_DIR;
-  process.env.VEGA_WORKSPACE_DIR = wsDir;
+  const socketPath = process.platform === "win32" ? "\\\\.\\pipe\\vega-files-cloud-" + randomUUID() : join(dir, "cloud.sock");
+  const identity = { owner, uid: 10001, name: "vega_u10001", home: join(guard, "home"), cwd: wsDir, tmp: join(guard, "tmp") };
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    frames(socket, (message: any) => {
+      const request = decode(message);
+      void (async () => {
+        if (request.kind === "ensure") { send(socket, { identity }); return socket.end(); }
+        assert.equal(request.kind, "fs");
+        let value = await (fsPromises as any)[request.method](...request.args);
+        const describe = (item: any) => ({ name: item.name, size: item.size, mode: item.mode, mtimeMs: item.mtimeMs, file: item.isFile(), directory: item.isDirectory(), symlink: item.isSymbolicLink() });
+        if (["stat", "lstat"].includes(request.method)) value = describe(value);
+        if (request.method === "readdir" && request.args[1]?.withFileTypes) value = value.map(describe);
+        send(socket, { fd: 1, data: Buffer.from(JSON.stringify({ value: encode(value) })).toString("base64") });
+        send(socket, { exit: 0 });
+        socket.end();
+      })().catch((error) => { send(socket, { error: error.message, code: error.code }); socket.end(); });
+    });
+  });
+  await new Promise<void>((yes) => server.listen(socketPath, yes));
+  const prevCloud = process.env.VEGA_CLOUD_ISOLATION;
+  const prevSock = process.env.VEGA_CLOUD_SOCKET;
+  process.env.VEGA_CLOUD_ISOLATION = "1";
+  process.env.VEGA_CLOUD_SOCKET = socketPath;
   t.after(async () => {
-    if (prevWs === undefined) delete process.env.VEGA_WORKSPACE_DIR;
-    else process.env.VEGA_WORKSPACE_DIR = prevWs;
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((yes) => server.close(() => yes()));
+    if (prevCloud === undefined) delete process.env.VEGA_CLOUD_ISOLATION;
+    else process.env.VEGA_CLOUD_ISOLATION = prevCloud;
+    if (prevSock === undefined) delete process.env.VEGA_CLOUD_SOCKET;
+    else process.env.VEGA_CLOUD_SOCKET = prevSock;
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -295,7 +330,7 @@ test("blobs store binary payloads on disk rather than in the database, and task 
     await store.dropOrphanBlob(globalId);
     assert(!existsSync(join(store.files.root, "blobs", globalId)), "dropping an orphan blob removes its disk file");
 
-    const session = await store.newSession({ cwd: wsDir, employeeId: "e-ws", taskId: "t-ws", ownerId: "u-ws" });
+    const session = await store.newSession({ cwd: wsDir, employeeId: "e-ws", taskId: "t-ws", ownerId: owner });
     const procBytes = Buffer.from("process-image-bytes-12345");
     const procBlobId = await store.blob("image/png", procBytes, { session });
     const procPath = join(wsDir, ".vega-files", "blobs", "employees", "e-ws", "t-ws", procBlobId);
@@ -310,6 +345,16 @@ test("blobs store binary payloads on disk rather than in the database, and task 
     const fromUrl = store.files.fromUrl(["employees", "e-ws", "t-ws", shotName]);
     assert.equal((await store.files.read(fromUrl, session.ownerId)).toString("utf8"), "ws-shot-bytes");
     assert.equal(store.files.readable(session, writtenShot), writtenShot);
+    await assert.rejects(store.files.read(writtenShot, "other-user"), /Invalid workspace archive path/);
+
+    const chat = await store.newSession({ cwd: wsDir, ownerId: owner });
+    const chatShot = await store.files.write(chat, "chat.png", "chat-shot");
+    await store.append(chat.id, { role: "assistant", text: "see", images: [{ mime: "image/png", path: chatShot }] });
+    const forked = await store.fork(chat.id);
+    const forkedMsgs = await store.messages(forked.id);
+    const forkedShot = forkedMsgs[0]?.images?.[0]?.path || "";
+    assert.equal(forkedShot, join(wsDir, ".vega-files", "users", owner, forked.id, "chat.png"));
+    assert.equal((await store.files.read(forkedShot, owner)).toString("utf8"), "chat-shot");
 
     await store.files.remove(store.files.task("e-ws", "t-ws"), session.ownerId);
     assert(!existsSync(writtenShot), "removing task files cleans up the workspace archive directory too");
