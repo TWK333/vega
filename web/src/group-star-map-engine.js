@@ -9,7 +9,31 @@ import {
   mapEdgeLabel,
   mapStateOf,
   parseCellKey,
+  resolveZoomLod,
 } from "./group-map-engine.js";
+
+// =========================================================================
+// 0. 3-Tier Semantic Zoom LOD ("macro" | "mid" | "micro")
+// =========================================================================
+export const STAR_MACRO_ZOOM_ENTER = 0.58;
+export const STAR_MACRO_ZOOM_EXIT = 0.66;
+
+/**
+ * Resolve 3-tier Stellaris semantic zoom LOD ("macro" | "mid" | "micro") with hysteresis.
+ * Delegates micro/detail hysteresis to group-map-engine's resolveZoomLod.
+ * @param {number} scale
+ * @param {"macro" | "mid" | "micro" | string} [currentLod]
+ * @param {boolean} [forceMicro]
+ * @returns {"macro" | "mid" | "micro"}
+ */
+export function resolveStarZoomLod(scale, currentLod = "mid", forceMicro = false) {
+  if (forceMicro) return "micro";
+  const s = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const baseLod = currentLod === "micro" ? "detail" : "overview";
+  if (resolveZoomLod(s, baseLod, false) === "detail") return "micro";
+  if (currentLod === "macro") return s >= STAR_MACRO_ZOOM_EXIT ? "mid" : "macro";
+  return s < STAR_MACRO_ZOOM_ENTER ? "macro" : "mid";
+}
 
 // =========================================================================
 // 1. Deterministic Star Naming & Spectral Classification
@@ -580,7 +604,10 @@ export function paintSpace(canvas, cam = { x: 0, y: 0, scale: 1 }, layers = null
   const height = Number.isFinite(options?.height) ? options.height : canvas.clientHeight || 0;
   if (width <= 0 || height <= 0) return false;
 
-  const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+  const ctx =
+    typeof canvas.getContext === "function"
+      ? canvas.getContext("2d", { alpha: false }) || canvas.getContext("2d")
+      : null;
   if (!ctx) return false;
 
   const rawDpr = Number.isFinite(options?.dpr)
@@ -608,15 +635,39 @@ export function paintSpace(canvas, cam = { x: 0, y: 0, scale: 1 }, layers = null
   ctx.fillStyle = bgVoid;
   ctx.fillRect(0, 0, width, height);
 
-  // World-anchored spiral dust
+  // World-anchored spiral dust clipped to the visible world-to-source intersection rect
   if (layers.dustLayer && layers.dustBounds && layers.dustLayer.width > 0 && layers.dustLayer.height > 0) {
     const b = layers.dustBounds;
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.scale(scale, scale);
-    ctx.globalAlpha = Number.isFinite(options?.dustAlpha) ? options.dustAlpha : (themePreset.dustAlpha ?? 0.92);
-    ctx.drawImage(layers.dustLayer, b.x, b.y, b.w, b.h);
-    ctx.restore();
+    if (b.w > 0 && b.h > 0) {
+      const visMinX = -cx / scale;
+      const visMaxX = (width - cx) / scale;
+      const visMinY = -cy / scale;
+      const visMaxY = (height - cy) / scale;
+      const ix0 = Math.max(b.x, visMinX);
+      const ix1 = Math.min(b.x + b.w, visMaxX);
+      const iy0 = Math.max(b.y, visMinY);
+      const iy1 = Math.min(b.y + b.h, visMaxY);
+
+      if (ix1 > ix0 && iy1 > iy0) {
+        const dustW = layers.dustLayer.width;
+        const dustH = layers.dustLayer.height;
+        const scaleX = dustW / b.w;
+        const scaleY = dustH / b.h;
+        const sx = Math.max(0, (ix0 - b.x) * scaleX);
+        const sy = Math.max(0, (iy0 - b.y) * scaleY);
+        const sw = Math.min(dustW - sx, (ix1 - ix0) * scaleX);
+        const sh = Math.min(dustH - sy, (iy1 - iy0) * scaleY);
+
+        if (sw > 0 && sh > 0) {
+          const dx = cx + ix0 * scale;
+          const dy = cy + iy0 * scale;
+          const dw = (ix1 - ix0) * scale;
+          const dh = (iy1 - iy0) * scale;
+          ctx.globalAlpha = Number.isFinite(options?.dustAlpha) ? options.dustAlpha : (themePreset.dustAlpha ?? 0.92);
+          ctx.drawImage(layers.dustLayer, sx, sy, sw, sh, dx, dy, dw, dh);
+        }
+      }
+    }
   }
 
   // Tiled parallax starfields
@@ -639,13 +690,28 @@ export function paintSpace(canvas, cam = { x: 0, y: 0, scale: 1 }, layers = null
     }
   }
 
-  // Subtle edge vignette
-  const r0 = Math.min(width, height) * 0.35;
-  const r1 = Math.max(r0 + 1, Math.max(width, height) * 0.78);
-  const vig = ctx.createRadialGradient(width / 2, height / 2, r0, width / 2, height / 2, r1);
-  vig.addColorStop(0, options?.vignetteInner ?? themePreset.vignetteInner ?? "rgba(0,0,0,0)");
-  vig.addColorStop(1, options?.vignetteOuter ?? themePreset.vignetteOuter ?? "rgba(0,0,0,0.55)");
-  ctx.fillStyle = vig;
+  // Subtle edge vignette (cached CanvasGradient per context/size/stops to avoid per-frame allocations)
+  const vigInner = options?.vignetteInner ?? themePreset.vignetteInner ?? "rgba(0,0,0,0)";
+  const vigOuter = options?.vignetteOuter ?? themePreset.vignetteOuter ?? "rgba(0,0,0,0.55)";
+  let vigCache = layers._vigCache;
+  if (
+    !vigCache ||
+    vigCache.ctx !== ctx ||
+    vigCache.width !== width ||
+    vigCache.height !== height ||
+    vigCache.dpr !== dpr ||
+    vigCache.vigInner !== vigInner ||
+    vigCache.vigOuter !== vigOuter
+  ) {
+    const r0 = Math.min(width, height) * 0.35;
+    const r1 = Math.max(r0 + 1, Math.max(width, height) * 0.78);
+    const gradient = ctx.createRadialGradient(width / 2, height / 2, r0, width / 2, height / 2, r1);
+    gradient.addColorStop(0, vigInner);
+    gradient.addColorStop(1, vigOuter);
+    vigCache = { ctx, width, height, dpr, vigInner, vigOuter, gradient };
+    layers._vigCache = vigCache;
+  }
+  ctx.fillStyle = vigCache.gradient;
   ctx.fillRect(0, 0, width, height);
   return true;
 }
@@ -656,6 +722,7 @@ export function paintSpace(canvas, cam = { x: 0, y: 0, scale: 1 }, layers = null
  */
 export function disposeSpaceLayers(layers = null) {
   if (!layers || typeof layers !== "object") return;
+  layers._vigCache = null;
   if (layers.dustLayer) {
     layers.dustLayer.width = 0;
     layers.dustLayer.height = 0;

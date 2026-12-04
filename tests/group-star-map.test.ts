@@ -7,6 +7,8 @@ import { promisify } from "node:util";
 import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
 import {
+  DETAIL_ZOOM_ENTER,
+  DETAIL_ZOOM_EXIT,
   buildProvinces,
   capitalNodeId,
   computeGroupRealmLayout,
@@ -17,6 +19,8 @@ import {
   EMPIRE_STELLARIS_PALETTES,
   SECTOR_STELLARIS_PALETTES,
   STAR_CLASSES,
+  STAR_MACRO_ZOOM_ENTER,
+  STAR_MACRO_ZOOM_EXIT,
   STAR_NAMES,
   STAR_SPACE_THEMES,
   buildHyperlanes,
@@ -29,6 +33,7 @@ import {
   hashStarStr,
   paintSpace,
   resolveEmpireStarPalette,
+  resolveStarZoomLod,
   starMetaForNode,
 } from "../web/src/group-star-map-engine.js";
 
@@ -134,10 +139,12 @@ test("group-star-map-engine: space canvas layers are strictly dark-only, DPR-cap
   assert.equal(paintSpace(null, { x: 0, y: 0, scale: 1 }, null), false);
   disposeSpaceLayers(null);
 
-  // Mock 2D canvas verification
+  // Mock 2D canvas verification (tracks vignette gradient cache & 9-arg dust clipping)
   const makeMockCanvas = () => {
     const ops: string[] = [];
     const fillRectStyles: unknown[] = [];
+    const drawImageArgCounts: number[] = [];
+    let radialGradientCount = 0;
     const ctx = {
       globalAlpha: 1,
       fillStyle: "" as unknown,
@@ -150,11 +157,17 @@ test("group-star-map-engine: space canvas layers are strictly dark-only, DPR-cap
         ops.push("fillRect");
         fillRectStyles.push(ctx.fillStyle);
       },
-      drawImage: () => ops.push("drawImage"),
+      drawImage: (...args: unknown[]) => {
+        ops.push("drawImage");
+        drawImageArgCounts.push(args.length);
+      },
       save: () => ops.push("save"),
       restore: () => ops.push("restore"),
       setTransform: (...args: number[]) => ops.push(`setTransform:${args.join(",")}`),
-      createRadialGradient: () => ({ addColorStop: () => {} }),
+      createRadialGradient: () => {
+        radialGradientCount++;
+        return { addColorStop: () => {} };
+      },
     };
     return {
       width: 0,
@@ -163,6 +176,8 @@ test("group-star-map-engine: space canvas layers are strictly dark-only, DPR-cap
       clientHeight: 0,
       ops,
       fillRectStyles,
+      drawImageArgCounts,
+      getRadialGradientCount: () => radialGradientCount,
       getContext: (kind: string) => (kind === "2d" ? ctx : null),
     };
   };
@@ -191,11 +206,48 @@ test("group-star-map-engine: space canvas layers are strictly dark-only, DPR-cap
   assert.equal(target.height, 900, "DPR capped at 1.5 (600 * 1.5 = 900)");
   assert.equal(target.fillRectStyles[0], "#03060c", "paintSpace always paints dark #03060c void");
   assert.ok(target.ops.some((op) => op.startsWith("setTransform:1.5,0,0,1.5")));
-  assert.ok(target.ops.includes("drawImage"), "draws dust and tiled star layers");
+  assert.ok(target.drawImageArgCounts.includes(9), "clips dustLayer via 9-arg source-rect drawImage");
+  assert.equal(target.getRadialGradientCount(), 1, "creates radial vignette once");
+
+  // Repeated call with identical viewport reuses cached vignette gradient; zoomed-in cam clips cleanly
+  assert.equal(
+    paintSpace(target, { x: 260, y: 180, scale: 1.85 }, layers, { width: 800, height: 600, dpr: 3, theme: "deep" }),
+    true,
+  );
+  assert.equal(target.getRadialGradientCount(), 1, "reuses cached vignette gradient on identical viewport/stops");
+
+  // Far-offscreen camera skips dustLayer draw safely without throwing
+  const drawsBefore = target.drawImageArgCounts.filter((n) => n === 9).length;
+  assert.equal(
+    paintSpace(target, { x: 999999, y: 999999, scale: 1.5 }, layers, { width: 800, height: 600, dpr: 1 }),
+    true,
+  );
+  assert.equal(
+    target.drawImageArgCounts.filter((n) => n === 9).length,
+    drawsBefore,
+    "skips dustLayer draw when completely offscreen",
+  );
 
   disposeSpaceLayers(layers);
   assert.equal(layers.dustLayer, null);
   assert.equal(layers.starLayers.length, 0);
+  assert.equal((layers as Record<string, unknown>)._vigCache, null, "disposeSpaceLayers clears cached vignette");
+});
+
+test("group-star-map-engine: resolveStarZoomLod 3-tier hysteresis (macro / mid / micro)", () => {
+  assert.equal(STAR_MACRO_ZOOM_ENTER, 0.58);
+  assert.equal(STAR_MACRO_ZOOM_EXIT, 0.66);
+  assert.equal(resolveStarZoomLod(0.50, "mid"), "macro", "zooming below 0.58 enters macro");
+  assert.equal(resolveStarZoomLod(0.62, "macro"), "macro", "hysteresis keeps macro between 0.58 and 0.66");
+  assert.equal(resolveStarZoomLod(STAR_MACRO_ZOOM_EXIT, "macro"), "mid", "crossing 0.66 exits macro to mid");
+  assert.equal(resolveStarZoomLod(0.62, "mid"), "mid", "hysteresis keeps mid above 0.58");
+  assert.equal(resolveStarZoomLod(DETAIL_ZOOM_ENTER - 0.01, "mid"), "mid", "below detail enter stays mid");
+  assert.equal(resolveStarZoomLod(DETAIL_ZOOM_ENTER, "mid"), "micro", "reaching detail enter transitions to micro");
+  assert.equal(resolveStarZoomLod(1.10, "micro"), "micro", "hysteresis keeps micro above DETAIL_ZOOM_EXIT");
+  assert.equal(resolveStarZoomLod(DETAIL_ZOOM_EXIT - 0.01, "micro"), "mid", "dropping below DETAIL_ZOOM_EXIT returns to mid");
+  assert.equal(resolveStarZoomLod(1.30, "macro"), "micro", "direct jump from macro to micro succeeds");
+  assert.equal(resolveStarZoomLod(0.45, "micro"), "macro", "direct jump from micro to macro succeeds");
+  assert.equal(resolveStarZoomLod(0.40, "macro", true), "micro", "forceMicro overrides zoom scale");
 });
 
 test("group-star-map-engine: hyperlanes deduplication, task-chain + cross-bot wormhole routes, fit-camera, zero hardcoded c1/ops", () => {
@@ -309,6 +361,12 @@ test("GroupStarMap & shell integration static contracts: Vapor SFC, star-* defs,
   assert.ok(starMap.includes('data-map-mode="dark"'), "GroupStarMap.vue locks data-map-mode='dark'");
   assert.ok(starMap.includes("color-scheme: dark;"), "GroupStarMap.vue isolates dark color-scheme");
 
+  // 60fps smoothness & 3-tier semantic LOD contracts
+  assert.ok(starMap.includes('class="star-pan-layer"'), "wraps SVG in overscanned GPU .star-pan-layer");
+  assert.ok(starMap.includes(':data-star-lod="starLod"'), "exposes 3-tier data-star-lod attribute");
+  assert.ok(!starMap.includes('filter: "url(#star-neon)"'), "avoids expensive feGaussianBlur filter on huge empire/route paths");
+  assert.doesNotMatch(starMap, /\.star-stage\.is-interacting\s+:deep\([^)]*\)\s*\{[^}]*animation-play-state:\s*paused/, "keeps animations live during pan/zoom interaction");
+
   // Namespaced SVG defs (star-*) and root id
   for (const id of [
     "star-neon",
@@ -373,7 +431,7 @@ const execFileAsync = promisify(execFile);
 
 test(
   "GroupChat star map browser E2E: switching, canvas+SVG, pan/zoom/grid/tooltip/filter/chain/detail/bot-filter/fullscreen/live-update/themes",
-  { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 180000 },
+  { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 240000 },
   async () => {
     const root = process.cwd();
     const temp = join(root, ".tmp");
@@ -462,51 +520,105 @@ test(
         };
 
         const mode = new URLSearchParams(location.search).get('mode') || 'verify';
+        const isSingleBotFixture = mode === 'screenshot-mid' || mode === 'verify-single-bot';
         setTheme(mode === 'screenshot-light' ? 'ink-light' : 'ink-dark');
 
-        const state = reactive({ selectedTask: null, revision: 0, user: { id: 'u1', role: 'operator' } });
-        const group = {
-          id: 'g-star',
-          name: '深空联合研发群',
-          bulletin: '研发负责编码，质检负责回归，发布负责上线，文档负责规范。',
-          users: [{ id: 'u1', name: 'youbin' }],
-          employees: [
-            { id: 'bot-dev', name: '星海研发', mine: true, avatar: 'pixel:coder:blue' },
-            { id: 'bot-qa', name: '星轨质检', mine: false, ownerName: 'chen', avatar: 'pixel:doctor:green' },
-            { id: 'bot-rel', name: '深空部署', mine: false, ownerName: 'lin', avatar: 'pixel:wizard:purple' },
-            { id: 'bot-doc', name: '星图文档', mine: false, ownerName: 'wu', avatar: 'pixel:knight:amber' },
-          ],
-          running: ['bot-dev'],
+        const parseTranslateOnly = (el) => {
+          const raw = el?.getAttribute('transform') || '';
+          const m = /translate\\(([-\\d.]+),\\s*([-\\d.]+)\\)/.exec(raw);
+          return m ? { x: parseFloat(m[1]), y: parseFloat(m[2]) } : null;
         };
-        const membersData = [
-          {
-            id: 'bot-dev', name: '星海研发', mine: true, tasks: [
-              { id: 'dev-1', text: '星图着色器与坐标底座', chainTitle: '星空图核心引擎改造', status: 'done', createdAt: 100, chainId: 'ch-star', chainSeq: 1, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-              { id: 'dev-2', text: '超空间航道碰撞优化', chainTitle: '星空图核心引擎改造', status: 'waiting', waiting: '请确认星系命名规则与缩放阈值', createdAt: 200, chainId: 'ch-star', chainSeq: 2, parentId: 'dev-1', edgeKind: 'follow_up', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-              { id: 'dev-3', text: '跃迁舰队动画节流', chainTitle: '星空图核心引擎改造', status: 'running', createdAt: 300, chainId: 'ch-star', chainSeq: 3, parentId: 'dev-2', edgeKind: 'fork', plan: [{ text: '抽离航道层', status: 'completed' }, { text: '接入节流控制', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-              { id: 'dev-4', text: '旧版星云脚本（已封存）', status: 'sealed', createdAt: 350, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-              { id: 'dev-5', text: '临时压测轨道（已停止）', status: 'stopped', createdAt: 360, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-            ],
-          },
-          {
-            id: 'bot-qa', name: '星轨质检', mine: false, tasks: [
-              { id: 'qa-1', text: '星图交互全量回归', status: 'done', createdAt: 400, requester: { kind: 'employee', id: 'bot-dev', name: '星海研发' }, canControl: false },
-              { id: 'qa-2', text: '暗黑主题对比度巡检', status: 'failed', error: '部分边界对比度不足', createdAt: 450, parentId: 'qa-1', chainId: 'ch-qa', chainSeq: 2, edgeKind: 'retry', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-              { id: 'qa-3', text: '双指捏合手势验收', status: 'running', createdAt: 470, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-            ],
-          },
-          {
-            id: 'bot-rel', name: '深空部署', mine: false, tasks: [
-              { id: 'rel-1', text: '灰度集群审批合入', status: 'approval', approval: '批准合入 release/star-map？', createdAt: 500, requester: { kind: 'employee', id: 'bot-qa', name: '星轨质检' }, canControl: true },
-              { id: 'rel-2', text: '废弃旧镜像清理', status: 'cancelled', createdAt: 550, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-            ],
-          },
-          {
-            id: 'bot-doc', name: '星图文档', mine: false, tasks: [
-              { id: 'doc-1', text: '补充星图操作指南', status: 'queued', createdAt: 580, requester: { kind: 'employee', id: 'bot-dev', name: '星海研发' }, canControl: true },
-            ],
-          },
-        ];
+        const rectOverlapArea = (a, b) => {
+          const x = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+          const y = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+          return x * y;
+        };
+        const assertNoNaNTransforms = (svgEl, label) => {
+          for (const el of svgEl.querySelectorAll('[transform], path[d]')) {
+            const tr = el.getAttribute('transform') || '';
+            const d = el.getAttribute('d') || '';
+            check(!tr.includes('NaN') && !d.includes('NaN'), label + ': found NaN in SVG element ' + el.outerHTML.slice(0, 140));
+          }
+          for (const el of svgEl.querySelectorAll('.star-jun-label, .empire-watermark')) {
+            const p = parseTranslateOnly(el);
+            check(!!p && Number.isFinite(p.x) && Number.isFinite(p.y), label + ': invalid translate on ' + el.getAttribute('class') + ': ' + el.getAttribute('transform'));
+          }
+        };
+        const settleLodTransitions = async () => {
+          await flush(2);
+          for (const anim of document.getAnimations?.() || []) {
+            if (anim.effect?.getTiming?.().iterations === 1) {
+              try { anim.finish(); } catch {}
+            }
+          }
+          await flush(2);
+        };
+
+        const state = reactive({ selectedTask: null, revision: 0, user: { id: 'u1', role: 'operator' } });
+        const groupId = isSingleBotFixture ? 'g-single-bot' : 'g-star';
+        const group = isSingleBotFixture
+          ? {
+              id: 'g-single-bot',
+              name: '小陈情报核查群',
+              bulletin: '核查产品改名与公开动态。',
+              users: [{ id: 'u1', name: 'youbin' }],
+              employees: [
+                { id: 'bot-chen', name: '热心市民小陈', mine: true, avatar: 'pixel:coder:blue' },
+              ],
+              running: [],
+            }
+          : {
+              id: 'g-star',
+              name: '深空联合研发群',
+              bulletin: '研发负责编码，质检负责回归，发布负责上线，文档负责规范。',
+              users: [{ id: 'u1', name: 'youbin' }],
+              employees: [
+                { id: 'bot-dev', name: '星海研发', mine: true, avatar: 'pixel:coder:blue' },
+                { id: 'bot-qa', name: '星轨质检', mine: false, ownerName: 'chen', avatar: 'pixel:doctor:green' },
+                { id: 'bot-rel', name: '深空部署', mine: false, ownerName: 'lin', avatar: 'pixel:wizard:purple' },
+                { id: 'bot-doc', name: '星图文档', mine: false, ownerName: 'wu', avatar: 'pixel:knight:amber' },
+              ],
+              running: ['bot-dev'],
+            };
+        const membersData = isSingleBotFixture
+          ? [
+              {
+                id: 'bot-chen', name: '热心市民小陈', mine: true, tasks: [
+                  { id: 'cur-1', text: '查 Cursor 改名情况', status: 'done', createdAt: 100, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                  { id: 'glm-1', text: '智谱 GLM 改名情况核查', chainTitle: '智谱 GLM 改名情况核查', status: 'done', createdAt: 200, chainId: 'ch-glm', chainSeq: 1, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                  { id: 'glm-2', text: '复核智谱 GLM 是否改名', chainTitle: '智谱 GLM 改名情况核查', status: 'done', createdAt: 300, chainId: 'ch-glm', chainSeq: 2, parentId: 'glm-1', edgeKind: 'follow_up', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                ],
+              },
+            ]
+          : [
+              {
+                id: 'bot-dev', name: '星海研发', mine: true, tasks: [
+                  { id: 'dev-1', text: '星图着色器与坐标底座', chainTitle: '星空图核心引擎改造', status: 'done', createdAt: 100, chainId: 'ch-star', chainSeq: 1, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                  { id: 'dev-2', text: '超空间航道碰撞优化', chainTitle: '星空图核心引擎改造', status: 'waiting', waiting: '请确认星系命名规则与缩放阈值', createdAt: 200, chainId: 'ch-star', chainSeq: 2, parentId: 'dev-1', edgeKind: 'follow_up', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                  { id: 'dev-3', text: '跃迁舰队动画节流', chainTitle: '星空图核心引擎改造', status: 'running', createdAt: 300, chainId: 'ch-star', chainSeq: 3, parentId: 'dev-2', edgeKind: 'fork', plan: [{ text: '抽离航道层', status: 'completed' }, { text: '接入节流控制', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                  { id: 'dev-4', text: '旧版星云脚本（已封存）', status: 'sealed', createdAt: 350, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                  { id: 'dev-5', text: '临时压测轨道（已停止）', status: 'stopped', createdAt: 360, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                ],
+              },
+              {
+                id: 'bot-qa', name: '星轨质检', mine: false, tasks: [
+                  { id: 'qa-1', text: '星图交互全量回归', status: 'done', createdAt: 400, requester: { kind: 'employee', id: 'bot-dev', name: '星海研发' }, canControl: false },
+                  { id: 'qa-2', text: '暗黑主题对比度巡检', status: 'failed', error: '部分边界对比度不足', createdAt: 450, parentId: 'qa-1', chainId: 'ch-qa', chainSeq: 2, edgeKind: 'retry', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                  { id: 'qa-3', text: '双指捏合手势验收', status: 'running', createdAt: 470, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                ],
+              },
+              {
+                id: 'bot-rel', name: '深空部署', mine: false, tasks: [
+                  { id: 'rel-1', text: '灰度集群审批合入', status: 'approval', approval: '批准合入 release/star-map？', createdAt: 500, requester: { kind: 'employee', id: 'bot-qa', name: '星轨质检' }, canControl: true },
+                  { id: 'rel-2', text: '废弃旧镜像清理', status: 'cancelled', createdAt: 550, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                ],
+              },
+              {
+                id: 'bot-doc', name: '星图文档', mine: false, tasks: [
+                  { id: 'doc-1', text: '补充星图操作指南', status: 'queued', createdAt: 580, requester: { kind: 'employee', id: 'bot-dev', name: '星海研发' }, canControl: true },
+                ],
+              },
+            ];
 
         const allMessages = [
           { seq: 1, role: 'user', text: '各位同步一下星空图进度', author: { kind: 'user', id: 'u1', name: 'youbin' } },
@@ -541,10 +653,10 @@ test(
             return {};
           }
           if (path.endsWith('/read')) return {};
-          if (path.startsWith('/groups/g-star/tasks?')) {
+          if (path.startsWith('/groups/' + groupId + '/tasks?')) {
             return { members: membersData.map((m) => ({ ...m, tasks: [...m.tasks] })) };
           }
-          if (path.startsWith('/groups/g-star/tasks/')) {
+          if (path.startsWith('/groups/' + groupId + '/tasks/')) {
             const taskId = path.split('/').at(-1);
             if (method === 'POST' && body?.action === 'rename_chain') {
               const target = membersData.flatMap((m) => m.tasks).find((t) => t.id === taskId);
@@ -565,7 +677,7 @@ test(
           render: () => h(GroupChat, {
             api,
             user: state.user,
-            groupId: 'g-star',
+            groupId,
             myEmployees: [],
             revision: state.revision,
             selectedTask: state.selectedTask,
@@ -625,6 +737,49 @@ test(
           const sample = ctx2d.getImageData(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1).data;
           check(sample[3] > 0, 'deep-space canvas is actively painted (alpha=' + sample[3] + ')');
 
+          // Zero NaN anywhere in SVG attributes
+          assertNoNaNTransforms(starSvg, isSingleBotFixture ? 'single-bot star map' : '4-bot star map');
+
+          // Dedicated 1-bot red-box regression check (matches image.png: 1 bot + 1 solo task + 1 two-star chain)
+          if (isSingleBotFixture) {
+            await settleLodTransitions();
+            check(starStage.getAttribute('data-zoom-lod') === 'overview', '1-bot default LOD is overview: ' + starStage.getAttribute('data-zoom-lod'));
+            check(starStage.getAttribute('data-star-lod') === 'mid', '1-bot default star LOD is mid: ' + starStage.getAttribute('data-star-lod'));
+            const glmLabel = starSvg.querySelector('.star-jun-label[data-map-chain-id="ch-glm"]');
+            const curLabel = starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:cur-1"]');
+            check(!!glmLabel && !!curLabel, 'both chain and solo sector labels render in 1-bot mid LOD');
+            check(parseFloat(getComputedStyle(glmLabel).opacity) > 0.85, '2-star chain label is visible in mid LOD');
+            check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'individual star labels fade out in mid LOD');
+            check(getComputedStyle(starSvg.querySelector('.capital-plate-wrap')).opacity === '0', 'capital plate fades out in mid LOD');
+
+            // Verify 2-star chain label world anchor lies strictly inside its own 2-cell sector bounding box
+            const glmAnchor = parseTranslateOnly(glmLabel);
+            const cell1Box = starSvg.querySelector('.star-cell[data-hit-id="glm-1"]').getBBox();
+            const cell2Box = starSvg.querySelector('.star-cell[data-hit-id="glm-2"]').getBBox();
+            const sectorMinX = Math.min(cell1Box.x, cell2Box.x);
+            const sectorMaxX = Math.max(cell1Box.x + cell1Box.width, cell2Box.x + cell2Box.width);
+            const sectorMinY = Math.min(cell1Box.y, cell2Box.y);
+            const sectorMaxY = Math.max(cell1Box.y + cell1Box.height, cell2Box.y + cell2Box.height);
+            check(
+              glmAnchor.x >= sectorMinX && glmAnchor.x <= sectorMaxX && glmAnchor.y >= sectorMinY && glmAnchor.y <= sectorMaxY,
+              '2-star chain label anchor lies strictly inside its own 2-cell sector: anchor=' + JSON.stringify(glmAnchor) + ' sector=' + JSON.stringify({ sectorMinX, sectorMaxX, sectorMinY, sectorMaxY }),
+            );
+
+            // Verify ZERO screen overlap with the capital star glyph and center distance > 90px
+            const capGlyphRect = starSvg.querySelector('.capital-star-hit .star-glyph').getBoundingClientRect();
+            const glmLabelRect = glmLabel.getBoundingClientRect();
+            const overlap = rectOverlapArea(glmLabelRect, capGlyphRect);
+            const dist = Math.hypot(
+              (glmLabelRect.left + glmLabelRect.right) / 2 - (capGlyphRect.left + capGlyphRect.right) / 2,
+              (glmLabelRect.top + glmLabelRect.bottom) / 2 - (capGlyphRect.top + capGlyphRect.bottom) / 2,
+            );
+            check(overlap === 0, '2-star chain label has ZERO overlap with capital star glyph: overlap=' + overlap.toFixed(1) + ' label=' + JSON.stringify(glmLabelRect) + ' cap=' + JSON.stringify(capGlyphRect));
+            check(dist > 90, '2-star chain label stays >90px clear of capital center: dist=' + dist.toFixed(1));
+            check(pageErrors.length === 0 && consoleErrors.length === 0, 'zero errors in 1-bot red-box regression');
+            document.querySelector('#result').textContent = 'ok';
+            throw '__STOP__';
+          }
+
           check(!!starSvg && starSvg.querySelectorAll('.capital-star-hit').length === 4, 'all 4 bot capitals render on star map');
           check(starSvg.querySelectorAll('.star-hit').length === 11, 'all 11 task star systems render on star map');
           check(starSvg.querySelectorAll('.star-cell').length === 15, 'all 15 territory cells render (4 capitals + 11 tasks)');
@@ -633,6 +788,16 @@ test(
           check(starSvg.querySelectorAll('.star-route').length >= 5, 'task-chain + wormhole routes render');
           check(starSvg.querySelectorAll('.star-route.relay').length >= 3, 'all 3 cross-bot wormhole relays render');
           check(starSvg.querySelectorAll('.empire-watermark').length === 4, 'all 4 empire watermarks render');
+          check(starSvg.querySelectorAll('.star-jun-label').length >= 8, 'all junAreas (chains + solos) render wrapped sector labels');
+
+          // Zero-compromise animation & no-blur checks
+          check(starSvg.querySelectorAll('[filter*="star-neon"]').length === 0, 'no huge empire/route paths use expensive url(#star-neon) filter');
+          check(starSvg.querySelectorAll('.star-empire-glow').length >= 12, 'multi-stroke 3-pass luminous empire borders render');
+          check(starSvg.querySelectorAll('.star-route-glow-group .star-route-glow').length >= 10, 'multi-stroke 2-pass luminous route glows render');
+          check(starSvg.querySelectorAll('animateMotion').length >= 3, 'SMIL fleet chevrons animate along active routes');
+          check(getComputedStyle(starSvg.querySelector('.star-pulse-ring')).animationPlayState === 'running', 'beacon pulse rings stay live');
+          check(getComputedStyle(starSvg.querySelector('.star-orbit')).animationPlayState === 'running', 'star orbital rings stay live');
+          check(getComputedStyle(starSvg.querySelector('.star-route.active')).animationPlayState === 'running', 'active routes animate live');
 
           // ZERO prototype topbar / command-dock / city-modal
           const stageText = starStage.textContent || '';
@@ -664,8 +829,31 @@ test(
             throw '__STOP__';
           }
 
-          // 3. Panning starting directly on a territory cell (.star-cell)
+          if (mode === 'screenshot-macro') {
+            const zoomOutBtn = starStage.querySelector('.star-zoom-box button[title="缩小"]');
+            for (let z = 0; z < 8 && parseTransform(starSvg.querySelector('#starWorldRoot')).scale >= 0.50; z++) {
+              zoomOutBtn.click();
+            }
+            await settleLodTransitions();
+            check(starStage.getAttribute('data-star-lod') === 'macro', 'screenshot-macro reached macro LOD: ' + starStage.getAttribute('data-star-lod'));
+            document.querySelector('#result').textContent = 'ok';
+            throw '__STOP__';
+          }
+          if (mode === 'screenshot-micro') {
+            const zoomInBtn = starStage.querySelector('.star-zoom-box button[title="放大"]');
+            for (let z = 0; z < 8 && parseTransform(starSvg.querySelector('#starWorldRoot')).scale < 1.32; z++) {
+              zoomInBtn.click();
+            }
+            await settleLodTransitions();
+            check(starStage.getAttribute('data-star-lod') === 'micro', 'screenshot-micro reached micro LOD: ' + starStage.getAttribute('data-star-lod'));
+            document.querySelector('#result').textContent = 'ok';
+            throw '__STOP__';
+          }
+
+          // 3. GPU-composited Panning (rapid 20-event pointermove burst on a .star-cell) + live animations during pan
           const worldRoot = starSvg.querySelector('#starWorldRoot');
+          const panLayer = starStage.querySelector('.star-pan-layer');
+          check(!!panLayer, 'overscanned GPU .star-pan-layer exists');
           const beforePan = parseTransform(worldRoot);
           check(!!beforePan, 'starWorldRoot has valid initial transform');
           const anyCell = starSvg.querySelector('.star-cell[data-hit-kind="task-cell"]');
@@ -674,17 +862,74 @@ test(
           const startX = cellRect.left + cellRect.width / 2;
           const startY = cellRect.top + cellRect.height / 2;
           anyCell.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1, pointerType: 'mouse', clientX: startX, clientY: startY }));
-          window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, pointerType: 'mouse', clientX: startX + 110, clientY: startY + 65 }));
+          for (let step = 1; step <= 20; step++) {
+            window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, pointerType: 'mouse', clientX: startX + (110 * step) / 20, clientY: startY + (65 * step) / 20 }));
+          }
+          await flush(2);
+          check(starStage.classList.contains('is-interacting'), 'stage marks .is-interacting during drag');
+          check(panLayer.style.transform.includes('translate3d(') && !panLayer.style.transform.includes('translate3d(0px, 0px'), 'GPU .star-pan-layer translates mid-drag without SVG rebake: ' + panLayer.style.transform);
+          check(parseTransform(worldRoot).x === beforePan.x, '#starWorldRoot stays untouched mid-drag for GPU compositing');
+          check(getComputedStyle(starSvg.querySelector('.star-pulse-ring')).animationPlayState === 'running', 'animations remain LIVE during pan interaction');
+          check(getComputedStyle(starSvg.querySelector('.star-orbit')).animationPlayState === 'running', 'orbit animations remain LIVE during pan interaction');
           window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, pointerType: 'mouse', clientX: startX + 110, clientY: startY + 65 }));
           await flush(4);
           const afterPan = parseTransform(worldRoot);
-          check(Math.abs((afterPan.x - beforePan.x) - 110) <= 2 && Math.abs((afterPan.y - beforePan.y) - 65) <= 2, 'dragging on a territory cell pans smoothly: ' + JSON.stringify({ beforePan, afterPan }));
+          check(Math.abs((afterPan.x - beforePan.x) - 110) <= 2 && Math.abs((afterPan.y - beforePan.y) - 65) <= 2, 'dragging on a territory cell commits exact pan delta: ' + JSON.stringify({ beforePan, afterPan }));
           check(!document.querySelector('.task-detail'), 'dragging does not accidentally trigger star click');
 
-          // 4. Zooming (+, -, wheel, 1:1 fit)
+          // 4. Zooming (+, -, rapid 20-event wheel burst, 1:1 fit) + 3-Tier Semantic Zoom LOD (mid / macro / micro / toggle)
           const zoomInBtn = starStage.querySelector('.star-zoom-box button[title="放大"]');
           const zoomOutBtn = starStage.querySelector('.star-zoom-box button[title="缩小"]');
           const fitBtn = starStage.querySelector('.star-zoom-box button[title="重置视角"]');
+          const lodToggleBtn = starStage.querySelector('.star-zoom-box .lod-toggle-btn');
+          check(!!lodToggleBtn, '全览/明细 LOD toggle button renders');
+
+          // 4a. Default fit -> overview LOD (macro or mid depending on galaxy spread)
+          fitBtn.click();
+          await settleLodTransitions();
+          check(starStage.getAttribute('data-zoom-lod') === 'overview', 'default fit enters overview LOD: ' + starStage.getAttribute('data-zoom-lod'));
+          check(['macro', 'mid'].includes(starStage.getAttribute('data-star-lod')), 'default fit is overview star LOD: ' + starStage.getAttribute('data-star-lod'));
+
+          // 4b. Zoom out (< 0.52) -> macro / overview LOD
+          for (let z = 0; z < 8 && parseTransform(worldRoot).scale >= 0.52; z++) zoomOutBtn.click();
+          await settleLodTransitions();
+          check(starStage.getAttribute('data-zoom-lod') === 'overview' && starStage.getAttribute('data-star-lod') === 'macro', 'zooming out enters overview/macro LOD: scale=' + parseTransform(worldRoot).scale + ' lod=' + starStage.getAttribute('data-star-lod'));
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.empire-watermark')).opacity) >= 0.95, 'macro LOD emphasizes empire watermarks');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-chain')).opacity) >= 0.9, 'macro LOD keeps chain sector labels legible');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-single')).opacity) < 0.6, 'macro LOD softens solo sector labels');
+          check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'macro LOD hides star labels');
+
+          // 4c. Zoom to mid range (0.72..1.05) -> mid / overview LOD
+          for (let z = 0; z < 8 && parseTransform(worldRoot).scale < 0.78; z++) zoomInBtn.click();
+          await settleLodTransitions();
+          check(starStage.getAttribute('data-zoom-lod') === 'overview' && starStage.getAttribute('data-star-lod') === 'mid', 'mid-range zoom enters overview/mid LOD: scale=' + parseTransform(worldRoot).scale + ' lod=' + starStage.getAttribute('data-star-lod'));
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-chain')).opacity) > 0.85, 'mid LOD displays chain sector labels');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-single')).opacity) > 0.85, 'mid LOD displays solo sector labels at full opacity');
+          check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'mid LOD fades star labels');
+          check(getComputedStyle(starSvg.querySelector('.capital-plate-wrap')).opacity === '0', 'mid LOD fades capital plate');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.empire-watermark')).opacity) > 0.85, 'mid LOD shows empire watermarks');
+
+          // 4d. Zoom in (>= 1.25) -> micro / detail LOD
+          for (let z = 0; z < 10 && parseTransform(worldRoot).scale < 1.25; z++) zoomInBtn.click();
+          await settleLodTransitions();
+          check(starStage.getAttribute('data-zoom-lod') === 'detail' && starStage.getAttribute('data-star-lod') === 'micro', 'zooming in enters detail/micro LOD: scale=' + parseTransform(worldRoot).scale + ' lod=' + starStage.getAttribute('data-star-lod'));
+          check(getComputedStyle(starSvg.querySelector('.star-jun-label')).opacity === '0', 'micro LOD fades out overview sector labels');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity) > 0.9, 'micro LOD reveals star names & task titles');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.capital-plate-wrap')).opacity) > 0.9, 'micro LOD reveals capital nameplates');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity) > 0.9, 'micro LOD reveals route tags');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.empire-watermark')).opacity) < 0.8, 'micro LOD softens empire watermarks');
+
+          // 4e. Manual 全览/明细 toggle button
+          lodToggleBtn.click();
+          await settleLodTransitions();
+          check(starStage.getAttribute('data-zoom-lod') === 'overview', 'clicking 明细 button returns to overview LOD');
+          lodToggleBtn.click();
+          await settleLodTransitions();
+          check(starStage.getAttribute('data-zoom-lod') === 'detail' && starStage.getAttribute('data-star-lod') === 'micro', 'clicking 全览 button zooms into detail/micro LOD');
+
+          // 4f. +, -, rapid 20-event wheel burst commit within 80ms, and 1:1 reset
+          fitBtn.click();
+          await flush(4);
           const s0 = parseTransform(worldRoot).scale;
           zoomInBtn.click();
           await flush(2);
@@ -696,10 +941,12 @@ test(
           check(s2 < s1, 'zoom - decreases scale: ' + s1 + ' -> ' + s2);
           const vp = starStage.querySelector('.star-viewport');
           const vpRect = vp.getBoundingClientRect();
-          vp.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -120, clientX: vpRect.left + vpRect.width / 2, clientY: vpRect.top + vpRect.height / 2 }));
-          await flush(2);
+          for (let w = 0; w < 20; w++) {
+            vp.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -40, clientX: vpRect.left + vpRect.width / 2, clientY: vpRect.top + vpRect.height / 2 }));
+          }
+          await flush(2); // ~80ms > 55ms wheelCommitTimer
           const s3 = parseTransform(worldRoot).scale;
-          check(s3 > s2, 'wheel up zooms in around cursor: ' + s2 + ' -> ' + s3);
+          check(s3 > s2 * 1.2, 'rapid 20-event wheel burst commits cleanly within 80ms: ' + s2 + ' -> ' + s3);
           fitBtn.click();
           await flush(4);
           const afterFit = parseTransform(worldRoot);
@@ -906,6 +1153,7 @@ test(
           await flush(8);
           check(getComputedStyle(territoryPane).display !== 'none' && getComputedStyle(starPane).display === 'none', 'switches cleanly back to 疆域图');
           check(starStage.classList.contains('is-paused'), 'inactive star map pauses animations');
+          check(getComputedStyle(starSvg.querySelector('.star-pulse-ring')).animationPlayState === 'paused', 'paused state pauses CSS animations cleanly');
           assertNoDuplicateSvgIds('after switching back to territory map');
 
           starBtn.click();
@@ -930,6 +1178,9 @@ test(
 
       const runs = [
         ["verify", "star-map-verify.png"],
+        ["screenshot-mid", "star-map-mid.png"],
+        ["screenshot-macro", "star-map-macro.png"],
+        ["screenshot-micro", "star-map-micro.png"],
         ["screenshot-dark", "star-map-dark.png"],
         ["screenshot-light", "star-map-light.png"],
         ["screenshot-fullscreen", "star-map-fullscreen.png"],
