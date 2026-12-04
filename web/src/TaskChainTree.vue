@@ -1,12 +1,32 @@
 <script setup vapor>
-import { computed } from "vue";
-import { chainEdgeLabel, flattenChainTree, isBranchedChain } from "../../shared/task-chain";
+import { computed, nextTick, ref } from "vue";
+import { chainEdgeLabel, flattenChainTree, isBranchedChain, resolveChainTitle } from "../../shared/task-chain";
 import { taskDisplayTitle } from "./conversation.js";
 import { shortTime, taskLabel, taskTone } from "./task-status.js";
-const props = defineProps({ tasks: { type: Array, default: () => [] }, currentId: String });
-const emit = defineEmits(["select"]);
+const props = defineProps({ tasks: { type: Array, default: () => [] }, currentId: String, canRename: Boolean });
+const emit = defineEmits(["select", "rename"]);
 const nodes = computed(() => flattenChainTree(props.tasks || []));
 const branched = computed(() => isBranchedChain(nodes.value));
+const unifiedTitle = computed(() => resolveChainTitle(props.tasks || [], taskDisplayTitle));
+const editing = ref(false);
+const draft = ref("");
+const renameInput = ref(null);
+async function startRename() {
+  draft.value = unifiedTitle.value || "";
+  editing.value = true;
+  await nextTick();
+  renameInput.value?.focus();
+  renameInput.value?.select();
+}
+function cancelRename() {
+  editing.value = false;
+}
+function submitRename() {
+  const next = String(draft.value || "").replace(/\s+/g, " ").trim();
+  if (!next || [...next].length > 80) return;
+  editing.value = false;
+  if (next !== unifiedTitle.value) emit("rename", next);
+}
 const edgeText = (node) => {
   const label = chainEdgeLabel(node.edgeKind);
   if (!label) return "";
@@ -16,9 +36,18 @@ const edgeText = (node) => {
 <template>
   <section v-if="tasks.length > 1" class="chain-panel" aria-label="任务链">
     <div class="chain-head">
-      <strong>任务链</strong>
+      <div class="chain-head-title">
+        <strong>任务链</strong>
+        <span v-if="unifiedTitle && !editing" class="chain-unified-name" :title="unifiedTitle">· {{ unifiedTitle }}</span>
+        <button v-if="canRename && !editing" type="button" class="chain-rename-link" @click="startRename">改名</button>
+      </div>
       <span>{{ tasks.length }} 个节点{{ branched ? ' · 含分支' : '' }}</span>
     </div>
+    <form v-if="editing" class="chain-rename-form" @submit.prevent="submitRename">
+      <input ref="renameInput" v-model="draft" type="text" maxlength="80" placeholder="输入整条任务链统一需求名称" @keydown.esc.prevent="cancelRename" />
+      <button type="submit" class="sm primary">保存</button>
+      <button type="button" class="sm" @click="cancelRename">取消</button>
+    </form>
     <ol v-if="!branched" class="chain-linear">
       <li v-for="(node, index) in nodes" :key="node.id" class="chain-step-wrap">
         <span v-if="index > 0" class="chain-arrow" aria-hidden="true">→</span>
@@ -51,8 +80,14 @@ const edgeText = (node) => {
 </template>
 <style scoped>
 .chain-panel { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
-.chain-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); }
-.chain-head strong { color: var(--text-2); font-weight: 600; }
+.chain-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
+.chain-head-title { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.chain-head strong { flex: none; color: var(--text-2); font-weight: 600; }
+.chain-unified-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 500; }
+.chain-rename-link { flex: none; height: auto; min-height: 0; padding: 1px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--text-2); font-size: 11px; font-weight: 500; }
+.chain-rename-link:hover { border-color: var(--accent); color: var(--accent-text); }
+.chain-rename-form { display: flex; align-items: center; gap: 6px; }
+.chain-rename-form input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; }
 .chain-linear { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .chain-step-wrap { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; }
 .chain-arrow { color: var(--faint); font-size: 12px; }

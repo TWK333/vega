@@ -5,6 +5,15 @@ import { resolvePixelAvatar } from "../../shared/employee-avatars";
 
 export const SPACING = 168;
 export const SQUARE_SIZE = 132;
+export const DETAIL_ZOOM_ENTER = 0.90;
+export const DETAIL_ZOOM_EXIT = 0.84;
+
+/** Resolve Paradox-style semantic zoom LOD ("overview" shows unified requirement names; "detail" shows concrete tasks). */
+export function resolveZoomLod(scale, currentLod = "overview", forceDetail = false) {
+  if (forceDetail) return "detail";
+  if (currentLod === "detail") return scale < DETAIL_ZOOM_EXIT ? "overview" : "detail";
+  return scale >= DETAIL_ZOOM_ENTER ? "detail" : "overview";
+}
 const SQRT3 = Math.sqrt(3);
 const DIRS = [
   { q: 1, r: 0 },
@@ -871,6 +880,306 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
   }
 
   return { occupied, coords, fogShapes, borders, relays, cellAssignments: nextCells };
+}
+
+function pointInPolygon(px, py, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x;
+    const yi = poly[i].y;
+    const xj = poly[j].x;
+    const yj = poly[j].y;
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function pointInShapes(px, py, shapes) {
+  return shapes.some((s) => s?.poly?.length >= 3 && pointInPolygon(px, py, s.poly));
+}
+
+function charVisualUnits(ch) {
+  const code = ch.codePointAt(0) || 0;
+  if (code <= 0x20) return 0.38;
+  if (code <= 0x7e) return /[A-ZMW]/.test(ch) ? 0.66 : 0.54;
+  return 1;
+}
+
+/** CJK/ASCII-aware 1–2 line wrapper for Paradox-style cartographic territory names. */
+export function wrapCartographicLabel(rawText, maxUnitsPerLine = 9, maxLines = 2) {
+  const text = String(rawText || "").replace(/\s+/g, " ").trim();
+  if (!text) return [];
+  const chars = [...text];
+  const totalUnits = chars.reduce((sum, ch) => sum + charVisualUnits(ch), 0);
+  if (totalUnits <= maxUnitsPerLine || maxLines <= 1) {
+    if (totalUnits <= maxUnitsPerLine) return [text];
+    let acc = 0;
+    let out = "";
+    for (const ch of chars) {
+      const u = charVisualUnits(ch);
+      if (acc + u > maxUnitsPerLine - 0.8) return [out.trimEnd() + "…"];
+      out += ch;
+      acc += u;
+    }
+    return [out];
+  }
+
+  if (maxLines === 2 && totalUnits <= maxUnitsPerLine * 1.9) {
+    // Balanced 2-line split so Chinese titles never leave an awkward 1-character orphan on line 2.
+    const target = totalUnits * 0.52;
+    let bestCut = -1;
+    let bestCost = Infinity;
+    let acc = 0;
+    for (let i = 1; i < chars.length; i++) {
+      acc += charVisualUnits(chars[i - 1]);
+      const right = totalUnits - acc;
+      if (acc > maxUnitsPerLine || right > maxUnitsPerLine) continue;
+      let cost = Math.abs(acc - target);
+      if (/[\s·\-/、，）】\])]/.test(chars[i - 1])) cost -= 0.75;
+      if (/^[（(\[【]/.test(chars[i])) cost -= 0.75;
+      if (/[（(\[【]/.test(chars[i - 1])) cost += 1.4;
+      if (/^[）】\])、，。]/.test(chars[i])) cost += 1.4;
+      if (/[A-Za-z0-9]/.test(chars[i - 1]) && /[A-Za-z0-9]/.test(chars[i])) cost += 2.6;
+      if (cost < bestCost) {
+        bestCost = cost;
+        bestCut = i;
+      }
+    }
+    if (bestCut > 0) {
+      const a = chars.slice(0, bestCut).join("").trim();
+      const b = chars.slice(bestCut).join("").trim();
+      if (a && b) return [a, b];
+    }
+  }
+
+  const lines = [];
+  let idx = 0;
+  while (idx < chars.length && lines.length < maxLines) {
+    const isLastLine = lines.length === maxLines - 1;
+    const budget = isLastLine ? maxUnitsPerLine : maxUnitsPerLine;
+    let acc = 0;
+    let end = idx;
+    let lastGoodBreak = -1;
+    while (end < chars.length) {
+      const ch = chars[end];
+      const u = charVisualUnits(ch);
+      if (acc + u > budget) break;
+      acc += u;
+      end++;
+      if (/[\s·\-/、，】）】\])]/.test(ch) && acc >= budget * 0.48) {
+        lastGoodBreak = end;
+      }
+    }
+    if (end >= chars.length) {
+      const seg = chars.slice(idx).join("").trim();
+      if (seg) lines.push(seg);
+      idx = chars.length;
+      break;
+    }
+    if (!isLastLine) {
+      const cut = lastGoodBreak > idx ? lastGoodBreak : end;
+      lines.push(chars.slice(idx, cut).join("").trim());
+      idx = cut;
+      while (idx < chars.length && chars[idx] === " ") idx++;
+    } else {
+      let trimEnd = end;
+      while (trimEnd > idx + 1) {
+        const used = chars.slice(idx, trimEnd).reduce((s, c) => s + charVisualUnits(c), 0);
+        if (used <= budget - 0.85) break;
+        trimEnd--;
+      }
+      lines.push(chars.slice(idx, trimEnd).join("").trimEnd() + "…");
+      idx = chars.length;
+    }
+  }
+  return lines.filter(Boolean);
+}
+
+/**
+ * Compute Paradox-style territory label anchors, bounding boxes, subtle cartographic angles,
+ * and aggregate lifecycle stats for each 郡 (task chain or standalone task).
+ */
+export function computeJunAreas(layout, tasks = []) {
+  const result = new Map();
+  if (!layout?.coords || !tasks?.length) return result;
+
+  const grouped = new Map();
+  for (const task of tasks) {
+    const shape = layout.coords.get(task.id);
+    if (!shape) continue;
+    const jid = junIdOf(task);
+    if (!grouped.has(jid)) grouped.set(jid, []);
+    grouped.get(jid).push({ task, shape });
+  }
+
+  for (const [jid, items] of grouped.entries()) {
+    items.sort((a, b) => (a.task.chainSeq ?? 9999) - (b.task.chainSeq ?? 9999) || (a.task.createdAt || 0) - (b.task.createdAt || 0));
+    const shapes = items.map((i) => i.shape);
+    const taskList = items.map((i) => i.task);
+
+    // Find connected components by hex adjacency so label always lands inside the largest contiguous region.
+    const visited = new Set();
+    let primary = shapes;
+    let bestComp = [];
+    for (let i = 0; i < shapes.length; i++) {
+      if (visited.has(i)) continue;
+      const comp = [];
+      const queue = [i];
+      visited.add(i);
+      while (queue.length) {
+        const cur = queue.shift();
+        comp.push(shapes[cur]);
+        for (let j = 0; j < shapes.length; j++) {
+          if (!visited.has(j) && hexDist(shapes[cur], shapes[j]) <= 1) {
+            visited.add(j);
+            queue.push(j);
+          }
+        }
+      }
+      if (comp.length > bestComp.length) bestComp = comp;
+    }
+    if (bestComp.length) primary = bestComp;
+
+    // Bounding box across all cells in this jun (used for click-to-zoom framing)
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const s of shapes) {
+      for (const p of s.allPts || s.poly || []) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+    }
+
+    // Interior-guaranteed anchor inside primary component
+    const meanX = primary.reduce((sum, s) => sum + s.cx, 0) / primary.length;
+    const meanY = primary.reduce((sum, s) => sum + s.cy, 0) / primary.length;
+    const candidates = [{ x: meanX, y: meanY, bonus: 18 }];
+    for (let i = 0; i < primary.length; i++) {
+      candidates.push({ x: primary[i].cx, y: primary[i].cy, bonus: 6 });
+      for (let j = i + 1; j < primary.length; j++) {
+        if (hexDist(primary[i], primary[j]) <= 1) {
+          candidates.push({
+            x: (primary[i].cx + primary[j].cx) * 0.5,
+            y: (primary[i].cy + primary[j].cy) * 0.5,
+            bonus: 12,
+          });
+        }
+      }
+    }
+    let anchor = { x: primary[0].cx, y: primary[0].cy };
+    let bestScore = -Infinity;
+    for (const cand of candidates) {
+      if (!pointInShapes(cand.x, cand.y, primary)) continue;
+      const distToMean = Math.hypot(cand.x - meanX, cand.y - meanY);
+      const score = cand.bonus - distToMean * 0.12;
+      if (score > bestScore) {
+        bestScore = score;
+        anchor = { x: cand.x, y: cand.y };
+      }
+    }
+
+    // Subtle cartographic principal-axis slant for elongated multi-cell chains (clamped for crisp Chinese legibility)
+    let angleDeg = 0;
+    if (primary.length >= 2) {
+      let cxx = 0;
+      let cyy = 0;
+      let cxy = 0;
+      for (const s of primary) {
+        const dx = s.cx - meanX;
+        const dy = s.cy - meanY;
+        cxx += dx * dx;
+        cyy += dy * dy;
+        cxy += dx * dy;
+      }
+      const trace = cxx + cyy;
+      const disc = Math.hypot(cxx - cyy, 2 * cxy);
+      const l1 = (trace + disc) * 0.5;
+      const l2 = Math.max(1, (trace - disc) * 0.5);
+      const elongation = Math.sqrt(l1 / l2);
+      if (elongation >= 1.45) {
+        let deg = (0.5 * Math.atan2(2 * cxy, cxx - cyy) * 180) / Math.PI;
+        if (deg > 90) deg -= 180;
+        if (deg < -90) deg += 180;
+        if (Math.abs(deg) <= 32) {
+          angleDeg = Math.max(-14, Math.min(14, Math.round(deg * 0.55)));
+        }
+      }
+    }
+
+    const n = primary.length;
+    const fontSize = n <= 1 ? 17.5 : n === 2 ? 21 : n === 3 ? 24 : Math.min(30, Math.round(22 + Math.sqrt(n) * 2.8));
+    const maxUnitsPerLine = n <= 1 ? 7.2 : n === 2 ? 9.2 : n === 3 ? 10.5 : 11.5;
+
+    let beaconCount = 0;
+    let marchingCount = 0;
+    let campedCount = 0;
+    let capturedCount = 0;
+    let failedCount = 0;
+    let stoppedCount = 0;
+    let cancelledCount = 0;
+    let sealedCount = 0;
+    for (const t of taskList) {
+      const st = t.mapState || mapStateOf(t.status);
+      if (st === "beacon") beaconCount++;
+      else if (st === "marching") marchingCount++;
+      else if (st === "camped") campedCount++;
+      else if (st === "captured") capturedCount++;
+      else if (st === "failed") failedCount++;
+      else if (st === "stopped") stoppedCount++;
+      else if (st === "cancelled") cancelledCount++;
+      else if (st === "sealed") sealedCount++;
+    }
+    const dominantState =
+      beaconCount > 0
+        ? "beacon"
+        : marchingCount > 0
+          ? "marching"
+          : failedCount > 0 && capturedCount < taskList.length
+            ? "failed"
+            : campedCount > 0
+              ? "camped"
+              : sealedCount === taskList.length
+                ? "sealed"
+                : cancelledCount === taskList.length
+                  ? "cancelled"
+                  : stoppedCount > 0 && capturedCount === 0
+                    ? "stopped"
+                    : "captured";
+
+    result.set(jid, {
+      junId: jid,
+      chainId: taskList.find((t) => t.chainId)?.chainId || "",
+      provinceId: taskList[0].provinceId,
+      isChain: taskList.length > 1,
+      tasks: taskList,
+      cellCount: shapes.length,
+      cx: anchor.x,
+      cy: anchor.y,
+      angleDeg,
+      fontSize,
+      maxUnitsPerLine,
+      bounds: { minX, maxX, minY, maxY, width: Math.max(80, maxX - minX), height: Math.max(80, maxY - minY) },
+      counts: {
+        total: taskList.length,
+        beacon: beaconCount,
+        marching: marchingCount,
+        camped: campedCount,
+        captured: capturedCount,
+        failed: failedCount,
+        stopped: stoppedCount,
+        cancelled: cancelledCount,
+        sealed: sealedCount,
+      },
+      dominantState,
+    });
+  }
+
+  return result;
 }
 
 export function classifyGroupBorders(provinces, occupied, coords) {

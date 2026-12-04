@@ -610,7 +610,7 @@ export class Groups {
       (task.group?.requester.kind === "user" && task.group.requester.id === viewer.id));
   }
   private taskView(task: Task, mine: boolean, canControl: boolean): Obj & { canControl: boolean } {
-    const shared = ["id", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "partialDelivery", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles", "preview", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel"];
+    const shared = ["id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "partialDelivery", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles", "preview", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle"];
     return {
       ...(mine ? task : Object.fromEntries(shared.filter((key) => key in task).map((key) => [key, task[key]]))),
       ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: Obj) => ({ step, label, text, files, ...(preview ? { preview } : {}), at })) } : {}),
@@ -641,9 +641,9 @@ export class Groups {
   async controlTask(viewer: Viewer, groupId: string, employeeId: string, taskId: string, input: Obj) {
     const { employee, canControl } = await this.taskAccess(viewer, groupId, employeeId, taskId);
     check(canControl, 403, "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务");
-    check(["stop", "resume", "answer", "approve", "redispatch", "seal", "remove"].includes(input.action), 400, "不支持的群任务操作");
+    check(["stop", "resume", "answer", "approve", "redispatch", "seal", "remove", "rename_chain"].includes(input.action), 400, "不支持的群任务操作");
     const name = (await this.userRows([viewer.id])).get(viewer.id)?.name || "用户";
-    return await employee.control({ id: taskId, action: input.action, text: input.text, approved: input.approved, confirmed: input.confirmed, manual: input.manual }, { token: "", name }, false);
+    return await employee.control({ id: taskId, action: input.action, text: input.text, chainTitle: input.chainTitle, approved: input.approved, confirmed: input.confirmed, manual: input.manual }, { token: "", name }, false);
   }
   /** Group members read shared task details; only the original requester and employee owner may operate them. */
   async tasks(viewer: Viewer, groupId: string) {
@@ -752,7 +752,7 @@ export class Groups {
         fallback.set(t.id, prev);
       }
     }
-    const meta: Record<string, { id: string; title: string; status: string; employeeId?: string; chainId?: string; chainSeq?: number; edgeKind?: string; parentId?: string; retryOf?: string }> = {};
+    const meta: Record<string, { id: string; title: string; status: string; employeeId?: string; chainId?: string; chainSeq?: number; edgeKind?: string; parentId?: string; retryOf?: string; chainTitle?: string }> = {};
     if (!needed.size) return meta;
     const [rows, allEmployees] = await Promise.all([
       this.store.employeeTasksByIds([...needed]),
@@ -766,7 +766,7 @@ export class Groups {
         if (task.group?.groupId === group.id || cardIds.has(task.id)) {
           meta[task.id] = {
             id: task.id,
-            title: cut(String(task.text || "").replace(/\s+/g, " ").trim(), 80),
+            title: cut(String(task.title || task.text || "").replace(/\s+/g, " ").trim(), 80),
             status: task.status,
             employeeId: found.employee,
             ...(task.chainId ? { chainId: task.chainId } : {}),
@@ -774,6 +774,7 @@ export class Groups {
             ...(task.edgeKind ? { edgeKind: task.edgeKind } : {}),
             ...(task.parentId ? { parentId: task.parentId } : {}),
             ...(task.retryOf ? { retryOf: task.retryOf } : {}),
+            ...(task.chainTitle ? { chainTitle: task.chainTitle } : {}),
           };
           continue;
         }

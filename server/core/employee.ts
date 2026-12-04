@@ -249,6 +249,12 @@ function cleanTaskTitleArg(value: unknown): string {
   assert(title.length >= 1 && [...title].length <= 80, "任务标题需要 1–80 字");
   return title;
 }
+function cleanChainTitleArg(value: unknown): string {
+  assert(typeof value === "string", "任务链需求名称必须是字符串");
+  const title = value.replace(/\s+/g, " ").trim();
+  assert(title.length >= 1 && [...title].length <= 80, "任务链需求名称需要 1–80 字");
+  return title;
+}
 const at = (ms: unknown) => (typeof ms === "number" && ms > 0 ? beijingDateTime(ms) : undefined);
 /** One line per task for employee_status: enough to spot duplicates and pick a taskId; the full record is one taskId away. */
 export const taskSummary = (t: Task) =>
@@ -264,6 +270,7 @@ export const taskSummary = (t: Task) =>
     retryOf: t.retryOf || undefined,
     chainSeq: t.chainSeq,
     branchLabel: t.branchLabel || undefined,
+    chainTitle: t.chainTitle || undefined,
     excerpt: excerpt(t.text, 120),
     result: excerpt(t.summary || t.result, 200) || undefined,
     preview: t.preview ? { title: t.preview.title, url: t.preview.url } : undefined,
@@ -1465,7 +1472,17 @@ export class Employee {
     }
     return undefined;
   }
-  private attachToChain(s: EmployeeState, source: Task, relation: TaskEdgeKind, branchLabel?: unknown): TaskChainFields {
+  private syncChainTitle(s: EmployeeState, task: Task, value: unknown): string {
+    const title = cleanChainTitleArg(value);
+    task.chainTitle = title;
+    if (task.chainId) {
+      for (const item of s.tasks) {
+        if (item.chainId === task.chainId) item.chainTitle = title;
+      }
+    }
+    return title;
+  }
+  private attachToChain(s: EmployeeState, source: Task, relation: TaskEdgeKind, branchLabel?: unknown, explicitChainTitle?: unknown): TaskChainFields {
     const sealedAbandoned = source.status === "sealed" && ["cancelled", "stopped", "failed"].includes(source.sealedFrom || "");
     const nonSealedAncestor = source.status === "sealed" ? this.nearestNonSealedAncestor(s, source) : undefined;
     const allowSealedRetry =
@@ -1477,8 +1494,15 @@ export class Employee {
       source.chainId = id("ch");
       source.chainSeq ||= 1;
     }
-    const maxSeq = Math.max(0, ...s.tasks.filter((x) => x.chainId === source.chainId).map((x) => x.chainSeq || 0));
+    const peers = s.tasks.filter((x) => x.chainId === source.chainId);
+    const maxSeq = Math.max(0, ...peers.map((x) => x.chainSeq || 0));
     const label = typeof branchLabel === "string" && branchLabel.trim() ? clip(branchLabel.trim(), 80) : undefined;
+    const existingChainTitle = source.chainTitle?.trim() || [...peers].reverse().find((x) => x.chainTitle?.trim())?.chainTitle?.trim();
+    const resolvedChainTitle = explicitChainTitle !== undefined ? cleanChainTitleArg(explicitChainTitle) : existingChainTitle;
+    if (resolvedChainTitle) {
+      source.chainTitle = resolvedChainTitle;
+      for (const peer of peers) peer.chainTitle = resolvedChainTitle;
+    }
     if (relation === "retry") {
       const parentId = source.status === "sealed"
         ? nonSealedAncestor?.id
@@ -1490,6 +1514,7 @@ export class Employee {
         retryOf: source.id,
         chainSeq: maxSeq + 1,
         ...(label ? { branchLabel: label } : {}),
+        ...(resolvedChainTitle ? { chainTitle: resolvedChainTitle } : {}),
       };
     }
     return {
@@ -1498,6 +1523,7 @@ export class Employee {
       edgeKind: relation,
       chainSeq: maxSeq + 1,
       ...(label ? { branchLabel: label } : {}),
+      ...(resolvedChainTitle ? { chainTitle: resolvedChainTitle } : {}),
     };
   }
   task(s: EmployeeState, key: string) {
@@ -1687,7 +1713,7 @@ export class Employee {
                 s.tasks.filter((t) => !ended(t.status)).length < 100,
                 "Active task capacity reached",
               );
-              const chainMeta = source ? this.attachToChain(s, source, relation!, a.branchLabel) : undefined;
+              const chainMeta = source ? this.attachToChain(s, source, relation!, a.branchLabel, a.chainTitle) : undefined;
               const base = chainMeta?.parentId ? s.tasks.find((item) => item.id === chainMeta.parentId) : undefined;
               const anchor = base || source;
               let bound: { execution: Execution; cwd?: string; note?: string } | undefined = t ? undefined : boundExecution;
@@ -1723,6 +1749,7 @@ export class Employee {
               const task: Task = {
                 id: taskId,
                 ...(a.title !== undefined ? { title: cleanTaskTitleArg(a.title) } : {}),
+                ...(!chainMeta && a.chainTitle !== undefined ? { chainTitle: cleanChainTitleArg(a.chainTitle) } : {}),
                 text: content,
                 status: "queued",
                 createdAt: now,
@@ -1754,12 +1781,20 @@ export class Employee {
                   parentId: chainMeta.parentId,
                   edgeKind: chainMeta.edgeKind,
                   retryOf: chainMeta.retryOf,
-                }).filter(([, v]) => v !== undefined)) : {}),
+                  chainTitle: chainMeta.chainTitle,
+                }).filter(([, v]) => v !== undefined)) : task.chainTitle ? { chainTitle: task.chainTitle } : {}),
               };
             }
             case "update": {
               const task = get();
-              assert(!ended(task.status), "Task has ended");
+              const onlyChainTitle =
+                a.chainTitle !== undefined &&
+                !("text" in a) &&
+                !("profile" in a) &&
+                a.title === undefined &&
+                a.nextAt === undefined &&
+                a.nextCheckInMinutes === undefined;
+              if (!onlyChainTitle) assert(!ended(task.status), "Task has ended");
               if ("text" in a || "profile" in a) {
                 assert(
                   !task.workSession &&
@@ -1782,6 +1817,7 @@ export class Employee {
                 }
               }
               if (a.title !== undefined) task.title = cleanTaskTitleArg(a.title);
+              if (a.chainTitle !== undefined) this.syncChainTitle(s, task, a.chainTitle);
               const at = requestedTime(a, now);
               if (at) {
                 assert(
@@ -1971,6 +2007,7 @@ export class Employee {
               delete t.outlineReviewRequired;
               delete t.outlineReferences;
               t.baselinePlan = (t.plan || []).map((step: Obj) => step.content.trim());
+              if (a.chainTitle !== undefined) this.syncChainTitle(s, t, a.chainTitle);
               const archive = { employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId };
               [t.summary, t.completion, t.deliverable] = await Promise.all(
                 [summary?.trim() || "", evidence, cited.texts.join("\n\n")].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
@@ -2060,6 +2097,7 @@ export class Employee {
                 const prevPlanRevision = t.planRevision;
                 assert([...content].length <= 400, "task_progress.message is at most 400 chars");
                 if (a.title !== undefined) t.title = cleanTaskTitleArg(a.title);
+                if (a.chainTitle !== undefined) this.syncChainTitle(s, t, a.chainTitle);
                 if (a.plan) {
                   assert(
                     Array.isArray(a.plan) &&
@@ -2279,7 +2317,8 @@ export class Employee {
                 this.note(s, t, "confirm", owner.name || "热心市民", content);
               }
               if (action === "help") {
-                const archive = { employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId };
+                if (a.chainTitle !== undefined) this.syncChainTitle(s, t, a.chainTitle);
+              const archive = { employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId };
                 const resolvedText = await this.store.files.resolveTaskScreenshots(archive, content);
                 this.clearRecovery(t);
                 delete t.waitStreak;
@@ -2819,7 +2858,7 @@ export class Employee {
             "Only the assigning member may control this task",
           );
           if (t.status === "sealed")
-            assert(["stop", "remove"].includes(a.action), SEALED_MESSAGE);
+            assert(["stop", "remove", "rename_chain"].includes(a.action), SEALED_MESSAGE);
           if (a.action === "resume" && a.text) {
             assert(typeof a.text === "string" && a.text.length <= 8000 && a.text.trim(), "Invalid task supplement");
             assert(t.status !== "done", "已完成并交付的任务不可重新启动；如需基于此交付继续修改或追问，请用 employee_task_create(parentTaskId=..., relation='follow_up') 创建后续链式任务。");
@@ -2856,7 +2895,7 @@ export class Employee {
             t.finishedAt = 0;
             return { ok: true, duplicate };
           }
-          if (a.action !== "stop")
+          if (!["stop", "rename_chain"].includes(a.action))
             assert(
               !this.busy.has(t.id),
               "Task still executing; wait until slot is released",
@@ -3044,6 +3083,10 @@ export class Employee {
                   retryOf: copy.retryOf,
                 }).filter(([, v]) => v !== undefined)),
               };
+            }
+            case "rename_chain": {
+              const chainTitle = this.syncChainTitle(s, t, a.chainTitle ?? a.text);
+              return { ok: true, ...(t.chainId ? { chainId: t.chainId } : {}), chainTitle };
             }
             case "remove": {
               assert(ended(t.status), "Only ended task records may be deleted");
@@ -3998,6 +4041,12 @@ export class Employee {
           }
         }
         const parts: string[] = [];
+        const currentChainTitle = task.chainTitle?.trim() || [...chainNodes].reverse().find((n) => n.chainTitle?.trim())?.chainTitle?.trim();
+        if (currentChainTitle) {
+          parts.push(`当前任务链统一需求名：${currentChainTitle}（若本轮查明更准确的需求名称或范围有整体调整，可通过 task_progress.chainTitle 或 task_complete.chainTitle 整体更新整条任务链名称）`);
+        } else if (chainNodes.length) {
+          parts.push("当前任务链尚未设置统一需求名：建议在明确需求主题后通过 task_progress.chainTitle（或 task_complete.chainTitle）为整条任务链设置简洁统一的中文/业务需求名，便于疆域图缩小时一眼识别。");
+        }
         if (chainNodes.length) {
           parts.push("任务链脉络：" + JSON.stringify(chainNodes.slice(-12).map((n) => ({
             seq: n.chainSeq,

@@ -128,6 +128,7 @@ function collectBuckets(entry: TaskSearchEntry): SearchBucket[] {
 
   const buckets: SearchBucket[] = [
     { label: "标题", weight: 100, texts: [title] },
+    ...(t.chainTitle ? [{ label: "需求名", weight: 95, texts: [String(t.chainTitle)] }] : []),
     { label: "任务 ID", weight: 90, texts: idTexts },
     { label: "需求内容", weight: 70, texts: [String(t.text || "")] },
     { label: "交付结果", weight: 60, texts: [String(t.summary || ""), String(t.result || ""), String(t.completion || "")] },

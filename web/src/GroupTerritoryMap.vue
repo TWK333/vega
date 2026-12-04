@@ -1,17 +1,20 @@
 <script setup vapor>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { theme } from "./theme.js";
 import { taskDisplayTitle } from "./conversation.js";
+import { resolveChainTitle } from "../../shared/task-chain";
 import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, shortTime, taskLabel } from "./task-status.js";
 import { PIXEL_GRID_SIZE, renderPixelFrame } from "./pixel-avatar.js";
 import {
+  DETAIL_ZOOM_ENTER,
   SQUARE_SIZE,
   LIFECYCLE_TERRITORY_TINTS,
   buildJunColorMap,
   buildProvinces,
   capitalNodeId,
   computeGroupRealmLayout,
+  computeJunAreas,
   hash2,
   indexJigsawCoverage,
   joint,
@@ -20,6 +23,8 @@ import {
   mapStateLabel,
   mapStateOf,
   pieceOutline,
+  resolveZoomLod,
+  wrapCartographicLabel,
 } from "./group-map-engine.js";
 
 const props = defineProps({
@@ -28,6 +33,7 @@ const props = defineProps({
   loading: Boolean,
   focusedBotId: { type: String, default: "" },
   fullscreen: Boolean,
+  renameChain: Function,
 });
 
 const emit = defineEmits(["select-task", "select-bot", "toggle-fullscreen", "open-search", "close"]);
@@ -37,9 +43,12 @@ const viewportEl = ref(null);
 const panLayerEl = ref(null);
 const svgEl = ref(null);
 const tooltipEl = ref(null);
+const renameInputEl = ref(null);
 const activeFilter = ref("all");
 const focusedChainId = ref("");
 const focusedChainName = ref("");
+const zoomLod = ref("overview");
+const renameModal = ref(null);
 const showCuts = ref(true);
 const beaconsExpanded = ref(false);
 const statusNote = ref("");
@@ -60,6 +69,8 @@ let tooltipRaf = 0;
 let tooltipPos = { x: 0, y: 0 };
 let hoveredNodeId = "";
 let hoveredNodes = { tiles: new Map(), hits: new Map() };
+let hoveredJunId = "";
+let hoveredJuns = { tiles: new Map(), labels: new Map() };
 
 const PAN_OVERSCAN = 260;
 const cam = { x: 0, y: 0, scale: 1 };
@@ -100,8 +111,9 @@ function cancelActiveFlip() {
   }
 }
 
-function svgSnapshotStyles(mode) {
+function svgSnapshotStyles(mode, lod = zoomLod.value) {
   const dark = mode === "dark";
+  const overview = lod === "overview";
   const vars = dark
     ? `--rm-bg-void:#0b111c;--rm-bg-fog:rgba(148,163,184,0.028);--rm-ink-border:#05080f;--rm-road-base:#94a3b8;--rm-road-glow:#60a5fa;--rm-road-retry:#fbbf24;--rm-road-relay:#f472b6;--rm-warn:#f59e0b;`
     : `--rm-bg-void:#eef2f7;--rm-bg-fog:rgba(100,116,139,0.055);--rm-ink-border:#1e293b;--rm-road-base:#64748b;--rm-road-glow:#2860e1;--rm-road-retry:#d97706;--rm-road-relay:#be185d;--rm-warn:#c2510c;`;
@@ -109,9 +121,11 @@ function svgSnapshotStyles(mode) {
     svg { ${vars} font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
     * { animation: none !important; transition: none !important; }
     .region-fog { fill: var(--rm-bg-fog); stroke: none; }
-    .region-tile.dimmed, .city-hit.dimmed, .capital-hit.dimmed { opacity: 0.2; }
+    .region-tile.dimmed, .city-hit.dimmed, .capital-hit.dimmed, .jun-label-hit.dimmed { opacity: 0.2; }
     .region-tile.tile-cancelled { opacity: 0.72; }
     .city-hit.city-cancelled { opacity: 0.78; }
+    ${overview ? `.city-hit, .road-detail { opacity: 0 !important; } .xian-seam { opacity: 0.16; } .jun-label-hit { opacity: 1; }` : `.jun-label-hit { opacity: 0 !important; }`}
+    .jun-rename-btn { opacity: 0; }
     .jun-inner-ribbon { fill: none; stroke-width: 11; stroke-linejoin: round; stroke-linecap: round; opacity: 0.24; }
     .zhou-inner-ribbon { fill: none; stroke-width: 22; stroke-linejoin: round; stroke-linecap: round; opacity: 0.26; }
     .xian-seam { fill: none; stroke-width: 1.05; stroke-dasharray: 2.5 4.5; stroke-linejoin: round; }
@@ -550,8 +564,10 @@ const flatTasks = computed(() => {
         createdAt: task.createdAt,
         chainId: task.chainId,
         chainSeq: task.chainSeq,
+        chainTitle: task.chainTitle || "",
         parentId: task.parentId,
         edgeKind: task.edgeKind,
+        canControl: Boolean(task.canControl),
         requester: task.requester && { id: task.requester.id, kind: task.requester.kind, name: task.requester.name },
         progressBar: isRunningTask(task.status) ? planProgress(task.plan) : null,
         provinceId: member.id,
@@ -573,26 +589,40 @@ const topologyKey = computed(() => JSON.stringify([
   flatTasks.value.map(t => [t.id, t.provinceId, t.chainId, t.chainSeq, t.parentId, t.createdAt, t.requester?.kind, t.requester?.id]),
 ]));
 
-const chainNameById = computed(() => {
-  const map = new Map();
-  const roots = new Map();
+const junMetaById = computed(() => {
+  const grouped = new Map();
   for (const t of flatTasks.value) {
-    if (!t.chainId) continue;
-    const prev = roots.get(t.chainId);
-    if (!prev || (t.chainSeq ?? 999) < (prev.chainSeq ?? 999)) roots.set(t.chainId, t);
+    const jid = junIdOf(t);
+    if (!grouped.has(jid)) grouped.set(jid, []);
+    grouped.get(jid).push(t);
   }
-  for (const [cid, root] of roots.entries()) {
-    const base = root.fullTitle.length > 10 ? root.fullTitle.slice(0, 9) + "…" : root.fullTitle;
-    map.set(cid, `${base}郡`);
+  const map = new Map();
+  for (const [jid, list] of grouped.entries()) {
+    const title = resolveChainTitle(list, (t) => t.fullTitle);
+    const explicit = list.some((t) => Boolean(t.chainTitle));
+    const controllableTask = list.find((t) => t.canControl) || null;
+    map.set(jid, {
+      junId: jid,
+      chainId: list.find((t) => t.chainId)?.chainId || "",
+      title,
+      explicit,
+      count: list.length,
+      isChain: list.length > 1,
+      controllableTask,
+    });
   }
   return map;
 });
 
 const junNameOf = (task) => {
-  if (task.chainId && chainNameById.value.has(task.chainId)) return chainNameById.value.get(task.chainId);
-  const base = task.fullTitle.length > 10 ? task.fullTitle.slice(0, 9) + "…" : task.fullTitle;
-  return `${base}郡`;
+  const info = junMetaById.value.get(junIdOf(task));
+  return info?.title || task.fullTitle;
 };
+
+const focusedChainMeta = computed(() => {
+  if (!focusedChainId.value) return null;
+  return junMetaById.value.get(focusedChainId.value) || null;
+});
 
 const stats = computed(() => {
   let active = 0;
@@ -698,8 +728,19 @@ function setInteracting(active) {
   stageEl.value?.classList.toggle("is-interacting", active);
 }
 
+function syncZoomLod() {
+  const next = resolveZoomLod(cam.scale, zoomLod.value, !!focusedChainId.value);
+  if (zoomLod.value !== next) {
+    zoomLod.value = next;
+    clearHoveredNode();
+    clearHoveredJun();
+    hideTooltip();
+  }
+}
+
 /** Commit camera into SVG #worldRoot and reset GPU pan-layer to identity (crisp vector rendering at rest). */
 function applyTransform(updateSeams = true) {
+  syncZoomLod();
   const root = cachedWorldRoot?.isConnected ? cachedWorldRoot : svgEl.value?.querySelector("#worldRoot");
   if (root) {
     cachedWorldRoot = root;
@@ -727,6 +768,7 @@ function applyTransform(updateSeams = true) {
  * Silently rebakes into #worldRoot only when travel approaches the overscan margin or extreme zoom ratio.
  */
 function applyGestureTransform() {
+  syncZoomLod();
   const layer = panLayerEl.value;
   const vp = viewportEl.value;
   if (!layer || !vp) {
@@ -805,6 +847,112 @@ function flyToTask(taskId) {
   if (pos) flyTo(pos.cx, pos.cy, Math.max(cam.scale, 1.12));
 }
 
+function flyToJun(area) {
+  if (performance.now() < suppressClickUntil) return;
+  const vp = viewportEl.value;
+  if (!vp || !area) return;
+  cancelActiveFlip();
+  stopInertia();
+  hideTooltip();
+  clearHoveredJun();
+  const rect = vp.getBoundingClientRect();
+  const pad = 110;
+  const availW = Math.max(220, rect.width - pad * 2);
+  const availH = Math.max(180, rect.height - pad * 2);
+  const fitScale = Math.min(availW / area.bounds.width, availH / area.bounds.height);
+  const targetScale = Math.min(1.65, Math.max(DETAIL_ZOOM_ENTER + 0.16, fitScale));
+  const midX = (area.bounds.minX + area.bounds.maxX) * 0.5;
+  const midY = (area.bounds.minY + area.bounds.maxY) * 0.5;
+  flyTo(midX, midY, targetScale);
+}
+
+function toggleZoomLod() {
+  cancelActiveFlip();
+  stopInertia();
+  const vp = viewportEl.value;
+  if (!vp) return;
+  if (zoomLod.value === "overview") {
+    const rect = vp.getBoundingClientRect();
+    const mx = rect.width / 2;
+    const my = rect.height / 2;
+    const next = Math.max(DETAIL_ZOOM_ENTER + 0.18, cam.scale * 1.35);
+    cam.x = mx - (mx - cam.x) * (next / cam.scale);
+    cam.y = my - (my - cam.y) * (next / cam.scale);
+    cam.scale = Math.min(2.4, next);
+    applyTransform(true);
+  } else {
+    focusedChainId.value = "";
+    focusedChainName.value = "";
+    if (lastLayout) {
+      fitCamera(lastLayout);
+      if (cam.scale >= DETAIL_ZOOM_ENTER) {
+        const rect = vp.getBoundingClientRect();
+        const mx = rect.width / 2;
+        const my = rect.height / 2;
+        const next = 0.72;
+        cam.x = mx - (mx - cam.x) * (next / cam.scale);
+        cam.y = my - (my - cam.y) * (next / cam.scale);
+        cam.scale = next;
+        applyTransform(true);
+      }
+    }
+  }
+}
+
+async function openRenameChainModal(junId) {
+  const meta = junMetaById.value.get(junId);
+  if (!meta?.controllableTask || !props.renameChain) return;
+  hideTooltip();
+  renameModal.value = {
+    junId,
+    chainId: meta.chainId,
+    employeeId: meta.controllableTask.provinceId,
+    taskId: meta.controllableTask.id,
+    count: meta.count,
+    draft: meta.title || "",
+    saving: false,
+    error: "",
+  };
+  await nextTick();
+  renameInputEl.value?.focus();
+  renameInputEl.value?.select();
+}
+
+function closeRenameChainModal() {
+  renameModal.value = null;
+}
+
+async function submitRenameChain() {
+  const modal = renameModal.value;
+  if (!modal || modal.saving || !props.renameChain) return;
+  const nextTitle = String(modal.draft || "").replace(/\s+/g, " ").trim();
+  if (!nextTitle || [...nextTitle].length > 80) {
+    modal.error = "需求名称需要 1–80 字";
+    return;
+  }
+  modal.saving = true;
+  modal.error = "";
+  try {
+    const ok = await props.renameChain({
+      employeeId: modal.employeeId,
+      taskId: modal.taskId,
+      chainId: modal.chainId,
+      chainTitle: nextTitle,
+    });
+    if (ok !== false) {
+      if (focusedChainId.value && focusedChainId.value === modal.chainId) {
+        focusedChainName.value = nextTitle;
+      }
+      renameModal.value = null;
+      setTransientNote(`已统一需求名称「${nextTitle}」`);
+    }
+  } catch (e) {
+    modal.error = e?.message || String(e);
+  } finally {
+    if (renameModal.value) renameModal.value.saving = false;
+  }
+}
+
 function openTask(task) {
   if (performance.now() < suppressClickUntil) return;
   cancelActiveFlip();
@@ -826,14 +974,16 @@ function focusChain(chainId, chainName) {
     focusedChainName.value = "";
   } else {
     focusedChainId.value = chainId;
-    focusedChainName.value = chainName || chainId;
+    focusedChainName.value = chainName || junMetaById.value.get(chainId)?.title || chainId;
   }
+  syncZoomLod();
   renderWorld({ refit: false });
 }
 
 function exitChainFocus() {
   focusedChainId.value = "";
   focusedChainName.value = "";
+  syncZoomLod();
   renderWorld({ refit: false });
 }
 
@@ -852,6 +1002,23 @@ function clearHoveredNode(id) {
   hoveredNodes.tiles.get(target)?.classList.remove("is-hovered");
   hoveredNodes.hits.get(target)?.classList.remove("is-hovered");
   if (hoveredNodeId === target) hoveredNodeId = "";
+}
+
+function setHoveredJun(jid) {
+  if (hoveredJunId === jid) return;
+  if (hoveredJunId) clearHoveredJun(hoveredJunId);
+  hoveredJunId = jid;
+  for (const tile of hoveredJuns.tiles.get(jid) || []) tile.classList.add("is-chain-hovered");
+  hoveredJuns.labels.get(jid)?.classList.add("is-hovered");
+}
+
+function clearHoveredJun(jid) {
+  if (jid && hoveredJunId !== jid) return;
+  const target = jid || hoveredJunId;
+  if (!target) return;
+  for (const tile of hoveredJuns.tiles.get(target) || []) tile.classList.remove("is-chain-hovered");
+  hoveredJuns.labels.get(target)?.classList.remove("is-hovered");
+  if (hoveredJunId === target) hoveredJunId = "";
 }
 
 function commitTooltipTransform() {
@@ -894,6 +1061,44 @@ function showTaskTooltip(task, prov, e) {
     intel: task.intel,
     meta: [requesterLabel(task) ? `${requesterLabel(task)} 发起` : "", shortTime(task.createdAt)].filter(Boolean).join(" · "),
     hint: "点击打开任务话题 ›",
+  };
+}
+
+function junStateLabel(area) {
+  if (area.counts.beacon > 0) return `待处理 ${area.counts.beacon}`;
+  if (area.counts.marching > 0) return `进行中 ${area.counts.marching}`;
+  if (area.dominantState === "failed") return "受挫";
+  if (area.dominantState === "camped") return "等待中";
+  if (area.dominantState === "sealed") return "已封存";
+  if (area.dominantState === "stopped") return "已停止";
+  if (area.dominantState === "cancelled") return "已取消";
+  return area.isChain ? `已完成 ${area.counts.captured}/${area.counts.total}` : "已完成";
+}
+
+function showJunTooltip(area, prov, e) {
+  if (performance.now() - lastTouchAt < 650) return;
+  if (!area.isChain && area.tasks[0]) {
+    showTaskTooltip(area.tasks[0], prov, e);
+    return;
+  }
+  cachedStageRect = stageEl.value?.getBoundingClientRect() || null;
+  positionTooltip(e, true);
+  const title = junMetaById.value.get(area.junId)?.title || area.tasks[0]?.fullTitle || "";
+  const preview = area.tasks
+    .slice(0, 3)
+    .map((t) => `${t.chainSeq ? `#${t.chainSeq} ` : ""}${t.shortTitle}（${mapStateLabel(t.status)}）`)
+    .join("；");
+  const extra = area.tasks.length > 3 ? ` 等共 ${area.tasks.length} 个任务` : "";
+  const latestAt = Math.max(...area.tasks.map((t) => t.createdAt || 0));
+  tooltip.value = {
+    show: true,
+    prov: `${prov?.name || "热心市民"} · 任务链（${area.tasks.length} 城）`,
+    stateText: junStateLabel(area),
+    stateKind: area.dominantState,
+    title,
+    intel: preview + extra,
+    meta: latestAt ? `最近更新 ${shortTime(latestAt)}` : "",
+    hint: `点击放大查看 ${area.tasks.length} 个任务 ›`,
   };
 }
 
@@ -1104,6 +1309,9 @@ function renderWorld({ refit = false } = {}) {
   cachedSeamBounds = null;
   hoveredNodeId = "";
   hoveredNodes = { tiles: new Map(), hits: new Map() };
+  hoveredJunId = "";
+  hoveredJuns = { tiles: new Map(), labels: new Map() };
+  const junAreas = computeJunAreas(layout, taskList);
 
   if (refit || !hasFittedOnce) {
     hasFittedOnce = true;
@@ -1202,15 +1410,28 @@ function renderWorld({ refit = false } = {}) {
       style: `--tile-hover:${hoverFill};--tile-hover-stroke:${hoverStroke};`,
       class: `region-tile ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "tile-cancelled" : ""} ${isAdvancing ? "tile-marching" : ""}`,
     });
+    const jid = junIdOf(task);
+    const area = junAreas.get(jid);
     hoveredNodes.tiles.set(task.id, path);
-    path.addEventListener("click", () => openTask(task));
+    if (!hoveredJuns.tiles.has(jid)) hoveredJuns.tiles.set(jid, []);
+    hoveredJuns.tiles.get(jid).push(path);
+    path.addEventListener("click", () => {
+      if (zoomLod.value === "overview" && area?.isChain) flyToJun(area);
+      else openTask(task);
+    });
     path.addEventListener("mouseenter", (e) => {
-      setHoveredNode(task.id);
-      showTaskTooltip(task, prov, e);
+      if (zoomLod.value === "overview" && area) {
+        setHoveredJun(jid);
+        showJunTooltip(area, prov, e);
+      } else {
+        setHoveredNode(task.id);
+        showTaskTooltip(task, prov, e);
+      }
     });
     path.addEventListener("mousemove", moveTooltip);
     path.addEventListener("mouseleave", () => {
       clearHoveredNode(task.id);
+      clearHoveredJun(jid);
       hideTooltip();
     });
     tileLayer.appendChild(path);
@@ -1387,7 +1608,8 @@ function renderWorld({ refit = false } = {}) {
     borderLayer.appendChild(svgNode("path", { d: interD, class: "zhou-interstate-dots" }));
   }
 
-  // Province Banners (州印铭牌 — clickable to focus that bot!)
+  // Province Banners (州印铭牌 — clickable to focus that bot; appended after labels so banners stay crisp on top)
+  const provinceBannerLayer = svgNode("g", { id: "province-banners", "data-layer": "content" });
   for (const prov of provList) {
     const pb = byProv.get(prov.id);
     if (!pb || !pb.xs.length) continue;
@@ -1451,7 +1673,7 @@ function renderWorld({ refit = false } = {}) {
     g.addEventListener("mouseenter", (e) => showCapitalTooltip(prov, tasksByProv.get(prov.id) || [], e));
     g.addEventListener("mousemove", moveTooltip);
     g.addEventListener("mouseleave", hideTooltip);
-    borderLayer.appendChild(g);
+    provinceBannerLayer.appendChild(g);
   }
   root.appendChild(borderLayer);
 
@@ -1475,12 +1697,13 @@ function renderWorld({ refit = false } = {}) {
     const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
     const isRetry = kind === "retry";
     const isRelay = kind === "relay";
+    const detailCls = isRelay ? "" : "road-detail";
 
-    roadLayer.appendChild(svgNode("path", { d, class: `march-road-under ${dimmed ? "dimmed" : ""}` }));
+    roadLayer.appendChild(svgNode("path", { d, class: `march-road-under ${detailCls} ${dimmed ? "dimmed" : ""}` }));
     roadLayer.appendChild(
       svgNode("path", {
         d,
-        class: `march-road ${isRelay ? "relay" : active ? "active" : ""} ${isRetry ? "retry" : ""} ${dimmed ? "dimmed" : ""}`,
+        class: `march-road ${detailCls} ${isRelay ? "relay" : active ? "active" : ""} ${isRetry ? "retry" : ""} ${dimmed ? "dimmed" : ""}`,
         "marker-end": isRelay ? "url(#arr-relay)" : isRetry ? "url(#arr-retry)" : active ? "url(#arr-active)" : "url(#arr-base)",
       }),
     );
@@ -1490,6 +1713,7 @@ function renderWorld({ refit = false } = {}) {
     const pw = label.length > 2 ? 56 : 40;
     const pillG = svgNode("g", {
       transform: `translate(${lx.toFixed(1)}, ${ly.toFixed(1)})`,
+      class: `road-pill ${detailCls}`,
       style: onClick ? "cursor:pointer" : "pointer-events:none",
       opacity: dimmed ? "0.2" : "1",
     });
@@ -2102,6 +2326,190 @@ function renderWorld({ refit = false } = {}) {
     landmarkLayer.appendChild(g);
   }
   root.appendChild(landmarkLayer);
+
+  // Layer 7: Paradox-Style Cartographic Requirement Labels (visible when zoomed out in Overview LOD)
+  const junLabelLayer = svgNode("g", { id: "jun-labels", "data-layer": "content" });
+  for (const [jid, area] of junAreas.entries()) {
+    const prov = provById.get(area.provinceId);
+    const jPal = junColors.get(jid)?.[mode];
+    if (!jPal) continue;
+    const meta = junMetaById.value.get(jid);
+    const title = meta?.title || area.tasks[0]?.fullTitle || "";
+    const lines = wrapCartographicLabel(title, area.maxUnitsPerLine, 2);
+    if (!lines.length) continue;
+
+    const anyMatch = area.tasks.some((t) => matchesFilter(t));
+    const dimmed = !anyMatch;
+    const st = area.dominantState;
+    const isMutedState = st === "sealed" || st === "cancelled" || st === "stopped";
+    const textFill = isMutedState
+      ? mode === "dark"
+        ? "#cbd5e1"
+        : "#334155"
+      : mode === "dark"
+        ? "#f8fafc"
+        : jPal.label;
+    const haloStroke = mode === "dark" ? "rgba(11, 17, 28, 0.94)" : "rgba(255, 255, 255, 0.94)";
+
+    const g = svgNode("g", {
+      transform: `translate(${area.cx.toFixed(1)}, ${area.cy.toFixed(1)})`,
+      class: `jun-label-hit ${dimmed ? "dimmed" : ""} ${area.isChain ? "is-chain" : "is-single"}`,
+      "data-map-jun-id": jid,
+      ...(area.chainId ? { "data-map-chain-id": area.chainId } : {}),
+    });
+    hoveredJuns.labels.set(jid, g);
+
+    const rotG = area.angleDeg ? svgNode("g", { transform: `rotate(${area.angleDeg})` }) : g;
+    if (rotG !== g) g.appendChild(rotG);
+
+    const lineHeight = area.fontSize * 1.18;
+    const totalTextH = lines.length * lineHeight;
+    const firstY = -totalTextH / 2 + area.fontSize * 0.82 - (area.isChain || st === "beacon" || st === "marching" ? 7 : 0);
+
+    for (let i = 0; i < lines.length; i++) {
+      const y = firstY + i * lineHeight;
+      rotG.appendChild(
+        svgNode(
+          "text",
+          {
+            x: 0,
+            y: y.toFixed(1),
+            "text-anchor": "middle",
+            class: "jun-title-text",
+            fill: textFill,
+            stroke: haloStroke,
+            "stroke-width": (area.fontSize * 0.24).toFixed(1),
+            "stroke-linejoin": "round",
+            "paint-order": "stroke fill",
+            "font-size": area.fontSize,
+            "font-weight": area.isChain ? 800 : 700,
+            "letter-spacing": area.isChain ? "0.05em" : "0.02em",
+            ...(st === "cancelled" ? { "text-decoration": "line-through" } : {}),
+          },
+          lines[i],
+        ),
+      );
+    }
+
+    // Compact cartographic status / city-count pill under multi-task chains or active/urgent single tasks
+    const showBadge = area.isChain || ["beacon", "marching", "failed", "sealed", "stopped"].includes(st);
+    const badgeY = firstY + (lines.length - 1) * lineHeight + Math.round(area.fontSize * 0.65) + 12;
+    const canRename = Boolean(meta?.controllableTask && props.renameChain);
+    if (showBadge) {
+      let badgeText = "";
+      let badgeBg = mode === "dark" ? "rgba(15, 23, 42, 0.88)" : "rgba(255, 255, 255, 0.92)";
+      let badgeStroke = jPal.stroke;
+      let badgeColor = mode === "dark" ? "#e2e8f0" : jPal.label;
+
+      if (area.counts.beacon > 0) {
+        badgeText = area.isChain ? `🔥 ${area.counts.beacon} 待处理 · ${area.counts.total} 城` : "🔥 待处理";
+        badgeBg = "#f59e0b";
+        badgeStroke = "#fef3c7";
+        badgeColor = "#111827";
+      } else if (area.counts.marching > 0) {
+        badgeText = area.isChain ? `⚔ 进行中 · ${area.counts.total} 城` : "⚔ 执行中";
+        badgeBg = mode === "dark" ? "rgba(37, 99, 235, 0.92)" : "#2860e1";
+        badgeStroke = mode === "dark" ? "#93c5fd" : "#dbeafe";
+        badgeColor = "#ffffff";
+      } else if (st === "failed") {
+        badgeText = area.isChain ? `! 受挫 · ${area.counts.total} 城` : "! 受挫";
+        badgeBg = "#dc2626";
+        badgeStroke = "#fee2e2";
+        badgeColor = "#ffffff";
+      } else if (st === "sealed") {
+        badgeText = area.isChain ? `封存 · ${area.counts.total} 城` : "已封存";
+        badgeBg = mode === "dark" ? "rgba(30, 41, 59, 0.92)" : "#e2e8f0";
+        badgeStroke = "#64748b";
+        badgeColor = mode === "dark" ? "#cbd5e1" : "#334155";
+      } else if (st === "stopped") {
+        badgeText = area.isChain ? `已停止 · ${area.counts.total} 城` : "已停止";
+        badgeBg = mode === "dark" ? "rgba(30, 41, 59, 0.9)" : "#f1f5f9";
+        badgeStroke = "#64748b";
+        badgeColor = mode === "dark" ? "#cbd5e1" : "#475569";
+      } else if (area.isChain) {
+        badgeText = `${area.counts.total} 城 · 点击放大`;
+      }
+
+      const bw = Math.max(66, badgeText.length * 10.2 + 22);
+      const bh = 22;
+      const badgeG = svgNode("g", { transform: `translate(0, ${badgeY.toFixed(1)})`, class: "jun-meta-pill" });
+      badgeG.appendChild(
+        svgNode("rect", {
+          x: (-bw / 2).toFixed(1),
+          y: (-bh / 2).toFixed(1),
+          width: bw.toFixed(1),
+          height: bh,
+          rx: bh / 2,
+          fill: badgeBg,
+          stroke: badgeStroke,
+          "stroke-width": 1.4,
+        }),
+      );
+      badgeG.appendChild(
+        svgNode(
+          "text",
+          {
+            x: 0,
+            y: 4,
+            "text-anchor": "middle",
+            fill: badgeColor,
+            "font-size": 11,
+            "font-weight": 800,
+          },
+          badgeText,
+        ),
+      );
+      if (canRename) {
+        const editX = bw / 2 + 15;
+        const editG = svgNode("g", {
+          transform: `translate(${editX.toFixed(1)}, 0)`,
+          class: "jun-rename-btn",
+          "data-rename-jun-id": jid,
+        });
+        editG.appendChild(
+          svgNode("circle", {
+            cx: 0,
+            cy: 0,
+            r: 11,
+            fill: mode === "dark" ? "rgba(15, 23, 42, 0.94)" : "rgba(255, 255, 255, 0.96)",
+            stroke: jPal.stroke,
+            "stroke-width": 1.3,
+          }),
+        );
+        editG.appendChild(
+          svgNode(
+            "text",
+            { x: 0, y: 3.8, "text-anchor": "middle", fill: jPal.label, "font-size": 11, "font-weight": 800 },
+            "✎",
+          ),
+        );
+        editG.appendChild(svgNode("title", {}, "调整统一需求名称"));
+        editG.addEventListener("click", (e) => {
+          e.stopPropagation();
+          void openRenameChainModal(jid);
+        });
+        badgeG.appendChild(editG);
+      }
+      rotG.appendChild(badgeG);
+    }
+
+    g.addEventListener("click", () => {
+      if (area.isChain) flyToJun(area);
+      else if (area.tasks[0]) openTask(area.tasks[0]);
+    });
+    g.addEventListener("mouseenter", (e) => {
+      setHoveredJun(jid);
+      showJunTooltip(area, prov, e);
+    });
+    g.addEventListener("mousemove", moveTooltip);
+    g.addEventListener("mouseleave", () => {
+      clearHoveredJun(jid);
+      hideTooltip();
+    });
+    junLabelLayer.appendChild(g);
+  }
+  root.appendChild(junLabelLayer);
+  root.appendChild(provinceBannerLayer);
 }
 
 function diffAndRender(refit = false) {
@@ -2565,7 +2973,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="stageEl" class="realm-stage" :data-map-mode="mapMode">
+  <div ref="stageEl" class="realm-stage" :data-map-mode="mapMode" :data-zoom-lod="zoomLod">
     <!-- Floating Top HUD & Urgent Beacon Stack (flow-stacked so beacons never collide with wrapped HUD) -->
     <div class="hud-chrome">
       <header class="hud-top">
@@ -2648,9 +3056,39 @@ onBeforeUnmount(() => {
 
     <!-- Focused Chain Banner -->
     <div v-if="focusedChainId" class="route-banner">
-      <span>进军路线聚焦：{{ focusedChainName }}</span>
+      <span>进军路线聚焦：{{ focusedChainMeta?.title || focusedChainName }}</span>
+      <button
+        v-if="focusedChainMeta?.controllableTask && renameChain"
+        type="button"
+        class="route-rename-btn"
+        @click="openRenameChainModal(focusedChainId)"
+      >
+        调整需求名
+      </button>
       <button type="button" @click="exitChainFocus">显示全境</button>
     </div>
+
+    <!-- Rename Chain Unified Requirement Name Dialog -->
+    <form v-if="renameModal" class="rename-chain-card hud-glass" @submit.prevent="submitRenameChain">
+      <div class="rename-head">
+        <strong>调整任务链统一需求名</strong>
+        <button type="button" class="rename-close" aria-label="关闭" @click="closeRenameChainModal">×</button>
+      </div>
+      <p class="rename-hint">保存后将整体同步到该任务链的全部 {{ renameModal.count }} 个任务，缩小全览时优先展示此名称。</p>
+      <div class="rename-row">
+        <input
+          ref="renameInputEl"
+          v-model="renameModal.draft"
+          type="text"
+          maxlength="80"
+          placeholder="输入简洁明确的需求名称（1–80 字）"
+          :disabled="renameModal.saving"
+          @keydown.esc.prevent="closeRenameChainModal"
+        />
+        <button type="submit" class="mini-btn primary" :disabled="renameModal.saving">{{ renameModal.saving ? "保存中…" : "保存" }}</button>
+      </div>
+      <p v-if="renameModal.error" class="rename-error" role="alert">{{ renameModal.error }}</p>
+    </form>
 
     <!-- Main Interactive SVG Viewport -->
     <div ref="viewportEl" class="map-viewport">
@@ -2691,6 +3129,15 @@ onBeforeUnmount(() => {
         <button type="button" title="放大" @click="zoomBy(1.16)">+</button>
         <button type="button" title="缩小" @click="zoomBy(0.86)">−</button>
         <button type="button" title="重置视角" @click="resetFit">1:1</button>
+        <button
+          type="button"
+          class="lod-toggle-btn"
+          :class="{ active: zoomLod === 'overview' }"
+          :title="zoomLod === 'overview' ? '当前：需求全览（点击放大查看具体任务）' : '当前：任务明细（点击缩小查看需求全览）'"
+          @click="toggleZoomLod"
+        >
+          {{ zoomLod === "overview" ? "全览" : "明细" }}
+        </button>
       </div>
       <div class="legend-card">
         <span v-if="statusNote" class="legend-item status-note" role="status">{{ statusNote }}</span>
@@ -3032,6 +3479,67 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
+.route-banner button.route-rename-btn {
+  background: var(--rm-hud-solid);
+  color: var(--rm-text);
+  border: 1px solid var(--rm-hud-border);
+}
+.route-banner button.route-rename-btn:hover {
+  border-color: var(--rm-accent);
+  color: var(--rm-accent);
+}
+
+/* Chain Unified Name Editor */
+.rename-chain-card {
+  position: absolute;
+  top: 60px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: min(390px, calc(100% - 28px));
+  padding: 11px 13px;
+  pointer-events: auto;
+}
+.rename-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--rm-text);
+}
+.rename-close {
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--rm-muted);
+  font-size: 16px;
+  line-height: 1;
+}
+.rename-close:hover { background: var(--rm-hud-hover); color: var(--rm-text); }
+.rename-hint { margin: 0; font-size: 11px; color: var(--rm-muted); line-height: 1.45; }
+.rename-row { display: flex; align-items: center; gap: 6px; }
+.rename-row input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--rm-hud-border);
+  border-radius: 7px;
+  background: var(--rm-hud-solid);
+  color: var(--rm-text);
+  font-size: 12px;
+}
+.rename-row input:focus { outline: none; border-color: var(--rm-accent); }
+.rename-error { margin: 0; font-size: 11px; color: #dc2626; }
+
 /* Right-Bottom Controls */
 .map-controls {
   position: absolute;
@@ -3070,6 +3578,8 @@ onBeforeUnmount(() => {
 }
 .zoom-box button:last-child { border-bottom: 0; font-size: 10.5px; }
 .zoom-box button:hover { background: var(--rm-hud-hover); color: var(--rm-text); }
+.zoom-box button.lod-toggle-btn { font-size: 10px; font-weight: 700; color: var(--rm-accent); }
+.zoom-box button.lod-toggle-btn.active { background: var(--rm-hud-hover); }
 
 .legend-card {
   pointer-events: auto;
@@ -3152,7 +3662,8 @@ onBeforeUnmount(() => {
 .realm-stage :deep(.region-fog) { fill: var(--rm-bg-fog); stroke: none; }
 .realm-stage :deep(.region-tile) { transition: opacity 0.2s; cursor: pointer; }
 .realm-stage :deep(.region-tile:hover),
-.realm-stage :deep(.region-tile.is-hovered) { fill: var(--tile-hover); stroke: var(--tile-hover-stroke); }
+.realm-stage :deep(.region-tile.is-hovered),
+.realm-stage :deep(.region-tile.is-chain-hovered) { fill: var(--tile-hover); stroke: var(--tile-hover-stroke); }
 .realm-stage :deep(.region-tile.dimmed) { opacity: 0.2; }
 .realm-stage :deep(.region-tile.tile-cancelled) { opacity: 0.72; }
 
@@ -3182,9 +3693,27 @@ onBeforeUnmount(() => {
 .realm-stage :deep(.capital-pulse-ring) { fill: none; stroke-width: 2.2; opacity: 0.85; }
 
 .realm-stage :deep(.city-hit),
-.realm-stage :deep(.capital-hit) { cursor: pointer; transition: opacity 0.2s; }
+.realm-stage :deep(.capital-hit),
+.realm-stage :deep(.jun-label-hit) { cursor: pointer; }
+@media (prefers-reduced-motion: no-preference) {
+  .realm-stage :deep(.city-hit),
+  .realm-stage :deep(.capital-hit),
+  .realm-stage :deep(.jun-label-hit),
+  .realm-stage :deep(.road-detail),
+  .realm-stage :deep(.xian-seam) { transition: opacity 0.18s ease; }
+}
 .realm-stage :deep(.city-hit.dimmed),
-.realm-stage :deep(.capital-hit.dimmed) { opacity: 0.2; }
+.realm-stage :deep(.capital-hit.dimmed),
+.realm-stage :deep(.jun-label-hit.dimmed) { opacity: 0.2; }
+.realm-stage :deep(.jun-rename-btn) { opacity: 0; transition: opacity 0.16s ease; cursor: pointer; }
+.realm-stage :deep(.jun-label-hit:hover .jun-rename-btn),
+.realm-stage :deep(.jun-label-hit.is-hovered .jun-rename-btn) { opacity: 1; }
+.realm-stage :deep(.jun-label-hit:hover .jun-title-text),
+.realm-stage :deep(.jun-label-hit.is-hovered .jun-title-text) { filter: brightness(1.06); }
+.realm-stage[data-zoom-lod="overview"] :deep(.city-hit) { opacity: 0 !important; pointer-events: none; }
+.realm-stage[data-zoom-lod="overview"] :deep(.road-detail) { opacity: 0 !important; pointer-events: none; }
+.realm-stage[data-zoom-lod="overview"] :deep(.xian-seam) { opacity: 0.16; }
+.realm-stage[data-zoom-lod="detail"] :deep(.jun-label-hit) { opacity: 0 !important; pointer-events: none; }
 .realm-stage :deep(.city-hit.city-cancelled) { opacity: 0.78; }
 .realm-stage :deep(.city-hit:hover .city-castle),
 .realm-stage :deep(.city-hit.is-hovered .city-castle) { fill: var(--castle-hover); }

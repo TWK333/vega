@@ -82,7 +82,7 @@ async function control(action, text) {
   if (action === "seal" && !confirm("封存此任务？封存后不能再恢复、续做或重新派发，只能查看或删除。")) return false;
   error.value = "";
   try {
-    const result = await props.api(taskPath(key), "POST", { action: action === "reject" ? "approve" : action, ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}), ...(text ? { text } : {}), ...(action === "redispatch" ? { confirmed: true } : {}), ...(action === "seal" ? { manual: true } : {}) });
+    const result = await props.api(taskPath(key), "POST", { action: action === "reject" ? "approve" : action, ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}), ...(action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}), ...(action === "redispatch" ? { confirmed: true } : {}), ...(action === "seal" ? { manual: true } : {}) });
     if (selectedKey.value === key) {
       if (action === "remove") emit("exit", true);
       else if (action === "redispatch" && result.id) open({ id: key.member }, { id: result.id, text: selected.value?.text });
@@ -91,6 +91,12 @@ async function control(action, text) {
     emit("changed");
     return true;
   } catch (e) { if (selectedKey.value === key) error.value = e.message; return false; }
+}
+async function renameChain({ employeeId, taskId, chainTitle }) {
+  if (!props.api || !props.groupId || !employeeId || !taskId) return false;
+  await props.api(taskPath({ member: employeeId, task: taskId }), "POST", { action: "rename_chain", chainTitle });
+  emit("changed");
+  return true;
 }
 function findLoadedTask(key) {
   if (!key) return null;
@@ -155,6 +161,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
       :loading="loading"
       :focused-bot-id="focusedBotId"
       :fullscreen="fullscreen"
+      :rename-chain="renameChain"
       @select-task="emit('select', $event)"
       @select-bot="emit('select-bot', $event)"
       @toggle-fullscreen="emit('toggle-fullscreen')"

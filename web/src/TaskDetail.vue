@@ -183,6 +183,12 @@ async function run(action) {
   try { await props.act(action); }
   finally { busy.value = false; }
 }
+async function renameChainTitle(nextTitle) {
+  if (busy.value || props.readonly || !props.act || !nextTitle) return;
+  busy.value = true;
+  try { await props.act("rename_chain", nextTitle); }
+  finally { busy.value = false; }
+}
 </script>
 <template>
   <article class="task-detail" :class="{ 'browser-mode': activeView === 'browser' && canShowBrowser }" :data-task-id="task.id" tabindex="-1" :aria-busy="busy">
@@ -228,7 +234,7 @@ async function run(action) {
         <span class="detail-note">已开始的任务会复制云端工作区；同名冲突保留两份。已停止的任务需手动继续。</span>
       </div>
     </header>
-    <TaskChainTree v-if="chainTasks.length > 1" :tasks="chainTasks" :current-id="task.id" @select="emit('select-task', $event)" />
+    <TaskChainTree v-if="chainTasks.length > 1" :tasks="chainTasks" :current-id="task.id" :can-rename="!readonly && !!act" @select="emit('select-task', $event)" @rename="renameChainTitle" />
 
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>

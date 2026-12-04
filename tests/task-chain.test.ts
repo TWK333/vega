@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chainAncestors, chainTasks, flattenChainTree, groupTasksByChain, isBranchedChain } from "../shared/task-chain";
+import { chainAncestors, chainTasks, flattenChainTree, groupTasksByChain, isBranchedChain, resolveChainTitle } from "../shared/task-chain";
 import { Store } from "../server/core/store";
 import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
@@ -203,6 +203,77 @@ test("task chain continues as a retry branch when a cancelled task in the chain 
     assert(completeTool, "task_complete tool should exist");
     assert.match(completeTool.description, /最终报告正文与 summary 均须明确写明交付分支名/);
     assert.match((completeTool.parameters as any).properties.summary.description, /交付分支名/);
+  } finally {
+    await engine.close();
+    await store.close();
+  }
+});
+
+test("unified chainTitle propagates across chain creation, task_progress updates, update/rename_chain, and group views", async () => {
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  try {
+    const owner = { id: "u1", role: "operator" };
+    const member = { id: "u2", role: "operator" };
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", owner.id, "alice", "unused", owner.role, 0, Date.now(), 0);
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", member.id, "bob", "unused", member.role, 0, Date.now(), 0);
+    const emp = await engine.employee.for((await engine.employee.create({ name: "开发助手" }, owner.id)).id);
+    const group = await engine.groups.create(owner, { name: "需求群", users: [member.id], employees: [emp.employeeId] });
+
+    // 1. Root task created with chainTitle; follow-up inherits automatically
+    const t1 = await emp.execute("", { action: "add", kind: "todo", text: "初版筛选器实现", title: "筛选器初版", chainTitle: "PC情报详情页筛选器" });
+    await emp.update((s) => {
+      const task = emp.task(s, t1.value.id);
+      task.status = "done";
+      task.group = { groupId: group.id, name: group.name, hop: 0, requester: { kind: "user", id: owner.id, name: "alice" }, byOwner: true };
+    });
+    const t2 = await emp.execute("", { action: "add", kind: "todo", text: "修复筛选器埋点", title: "埋点修复", parentTaskId: t1.value.id, relation: "follow_up" });
+    assert.equal(t2.value.chainTitle, "PC情报详情页筛选器");
+    await emp.update((s) => {
+      const task = emp.task(s, t2.value.id);
+      task.status = "running";
+      task.group = { groupId: group.id, name: group.name, hop: 0, requester: { kind: "user", id: owner.id, name: "alice" }, byOwner: true };
+    });
+
+    // 2. While t2 executes, calling task_progress(chainTitle=...) unifies the whole chain (including already-done t1)
+    emp.busy.set(t2.value.id, { computer: false, session: "s-run" });
+    await emp.execute(t2.value.id, { action: "progress", text: "已定位埋点配置", chainTitle: "详情页筛选器与埋点改造" });
+    emp.busy.delete(t2.value.id);
+    const afterProgress = await emp.state();
+    assert.equal(emp.task(afterProgress, t1.value.id).chainTitle, "详情页筛选器与埋点改造");
+    assert.equal(emp.task(afterProgress, t2.value.id).chainTitle, "详情页筛选器与埋点改造");
+
+    // 3. Creating t3 with a refined chainTitle updates t1, t2 and t3 together
+    await emp.update((s) => { emp.task(s, t2.value.id).status = "done"; });
+    const t3 = await emp.execute("", { action: "add", kind: "todo", text: "跨页验收", parentTaskId: t2.value.id, relation: "follow_up", chainTitle: "PC情报筛选器全量改造" });
+    await emp.update((s) => {
+      emp.task(s, t3.value.id).group = { groupId: group.id, name: group.name, hop: 0, requester: { kind: "user", id: owner.id, name: "alice" }, byOwner: true };
+    });
+    const afterT3 = await emp.state();
+    for (const tid of [t1.value.id, t2.value.id, t3.value.id]) {
+      assert.equal(emp.task(afterT3, tid).chainTitle, "PC情报筛选器全量改造");
+    }
+
+    // 4. Updating chainTitle-only on an ended task succeeds and syncs all chain nodes
+    await emp.execute("", { action: "update", id: t1.value.id, chainTitle: "筛选器最终统一名" });
+    const afterUpdate = await emp.state();
+    for (const tid of [t1.value.id, t2.value.id, t3.value.id]) {
+      assert.equal(emp.task(afterUpdate, tid).chainTitle, "筛选器最终统一名");
+    }
+
+    // 5. Group controlTask(rename_chain) works even while running, and non-owner members receive chainTitle & title
+    await emp.update((s) => { emp.task(s, t3.value.id).status = "running"; });
+    emp.busy.set(t3.value.id, { computer: false, session: "s-run-3" });
+    const renamed = await engine.groups.controlTask(owner, group.id, emp.employeeId, t3.value.id, { action: "rename_chain", chainTitle: "手动统一需求名" });
+    emp.busy.delete(t3.value.id);
+    assert.equal(renamed.chainTitle, "手动统一需求名");
+    const guestView = await engine.groups.tasks(member, group.id);
+    const guestTasks = guestView.members[0].tasks;
+    assert.equal(guestTasks.length, 3);
+    assert.ok(guestTasks.every((task: any) => task.chainTitle === "手动统一需求名"), "non-owner group members see unified chainTitle");
+    assert.equal(guestTasks.find((task: any) => task.id === t1.value.id)?.title, "筛选器初版", "non-owner group members see explicit title");
+    assert.equal(resolveChainTitle(guestTasks as any), "手动统一需求名");
   } finally {
     await engine.close();
     await store.close();

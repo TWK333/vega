@@ -140,6 +140,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       (task ? "；本任务自己的步骤写进 task_progress，不要拆成新任务。" : ctx.group ? "。群聊里只给按群公告归你的工作派单。其他热心市民负责的工作不要派单，直接在回复里 @ 对应成员。" : "。"),
     { instructions: instructions("任务目标、范围、明确约束和可感知的交付效果，保留用户原话；不写工具名/动作名，也不擅自预设未要求的底层实现或自起服务方案"),
       title: str("可选：简短明确的任务标题（1–80 字），例如「PC&Console 指标筛选埋点 (#1120427644140165979)」，便于任务列表和 # 引用快速区分；省略时自动从指令提取", { minLength: 1, maxLength: 80 }),
+      chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），例如「PC情报详情页筛选器」「Compare 游戏对比改造」；建链或传入后会整体同步到该任务链所有节点，用于疆域图缩小全览显示", { minLength: 1, maxLength: 80 }),
       parentTaskId: str("可选：前置或来源任务 ID。对已完成任务做后续修改（follow_up）、对已取消/失败/停止或取消后封存的任务重做（retry）或分叉探索（fork）时传入，将新任务纳入同一任务链", { minLength: 1 }),
       relation: str("可选：与 parentTaskId 的关系：follow_up 基于已完成交付继续、retry 重做（自动挂到其父节点下作兄弟分支）、fork 分叉探索；省略时按来源状态自动推断", { enum: ["follow_up", "retry", "fork"] }),
       branchLabel: str("可选：分支短标签（1–80 字），如“改用方案B”“取消后重做”", { minLength: 1, maxLength: 80 }),
@@ -150,7 +151,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
     const allowed = ctx.kind === "chat" ? (ctx.member ? ["resume", "answer", "stop"] : TASK_COMMANDS) : ["update", "set_instructions", "set_profile", "reschedule", "cancel"];
     out.push(tool("employee_task_manage",
       "管理一条指定任务（taskId），request.command 选一种：" + commands(allowed, [
-        ["update", "一次改多项：instructions、title、profile、runAt 或 delayMinutes 中至少给一项，一起生效（任一项不合法则全部不改；内容和场景只能改尚未开始的任务）"],
+        ["update", "一次改多项：instructions、title、chainTitle、profile、runAt 或 delayMinutes 中至少给一项，一起生效（任一项不合法则全部不改；内容和场景只能改尚未开始的任务；仅改 chainTitle 可整体统一任意任务链的需求名称）"],
         ["set_instructions", "改尚未开始的任务内容"],
         ["set_profile", "改尚未开始的任务的开局场景偏好"],
         ["reschedule", "改执行时间，runAt 或 delayMinutes 二选一"],
@@ -160,7 +161,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         ["stop", "真正停止执行：回执 executionStopped=true 才算已停，false 表示停止请求已发出、正在收尾"],
       ]) + "。",
       { taskId, request: request([
-        obj({ command: one("update"), instructions: instructions("新的任务内容"), title: str("可选：新的简短任务标题（1–80 字）", { minLength: 1, maxLength: 80 }), profile, runAt: beijing("新的执行时间"), delayMinutes: delayMinutes("多久后执行") }, ["command"]),
+        obj({ command: one("update"), instructions: instructions("新的任务内容"), title: str("可选：新的简短任务标题（1–80 字）", { minLength: 1, maxLength: 80 }), chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），会整体同步到该链全部节点", { minLength: 1, maxLength: 80 }), profile, runAt: beijing("新的执行时间"), delayMinutes: delayMinutes("多久后执行") }, ["command"]),
         obj({ command: one("set_instructions"), instructions: instructions("新的任务内容") }, ["command", "instructions"]),
         obj({ command: one("set_profile"), profile }, ["command", "profile"]),
         obj({ command: one("reschedule"), runAt: beijing("新的执行时间"), delayMinutes: delayMinutes("多久后执行") }, ["command"]),
@@ -175,6 +176,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       "保存当前任务进度与计划（message ≤400 字；plan 1–50 步，总计 ≤8000 字，整体替换旧计划）。简单一步任务可不建计划直接交付；多步骤或复杂任务用 plan 追踪，推进时保持已有步骤 content 不变、只改 status，真实验证成功才标 completed，受阻标 blocked，不把 task_complete 列入计划。stepOutput 仅用于需要单独导出的成果。不结束本轮；回执 outlineReviewRequired=true 时交付前逐项复核 changedSteps。",
       { message: str("当前进度，1–400 字", { minLength: 1, maxLength: 400 }),
         title: str("可选：简短明确的任务标题（1–80 字），如在读取需求单/文档真实标题后补充或更新，方便任务列表与 # 引用区分", { minLength: 1, maxLength: 80 }),
+        chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），例如「PC情报详情页筛选器」；执行任一任务链节点时均可整体调整并同步到该链全部节点，便于地图全览展示", { minLength: 1, maxLength: 80 }),
         plan: { type: "array", minItems: 1, maxItems: 50, description: "完整计划，包括未来步骤", items: obj({
           content: str("步骤描述，1–500 字", { minLength: 1, maxLength: 500 }),
           status: str("", { enum: ["pending", "in_progress", "completed", "failed", "blocked", "cancelled"] }),
@@ -286,6 +288,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           }, ["status", "evidence"]) },
           outlineReviewRetry: str("仅补交缺项时复制最近一次 outline_review_incomplete 的同名字段；只传此字段及缺项 outlineReview，不传 evidence、summary 或 deliverableRefs", { minLength: 1, maxLength: 100 }),
           summary: str("交付摘要，1–400 字（务必控制在 150 字以内）；只写核心结论、重要限制或需用户处理事项（若有交付的代码分支，须明确写明交付分支名），勿超 400 字、勿写小标题清单", { minLength: 1, maxLength: 400 }),
+          chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），交付时可整体设定或微调并同步到该链全部节点", { minLength: 1, maxLength: 80 }),
           deliverableRefs: { type: "array", maxItems: 20, items: { type: "integer", minimum: 1 }, description: "可选；正文 assistant 消息编号（用回执 textRef 的值）；省略则选用尚未作为步骤产物交出的最新较长正文；仅无单独最终正文时传 []" },
           files: { type: "array", minItems: 1, maxItems: 16, items: str("当前工作区或云端个人目录内的交付文件绝对路径", { minLength: 1, maxLength: 4096 }), description: "可选：最终交付给用户下载的文件列表（如压缩包、表格、PDF/DOCX、构建包等二进制/非 Markdown 报告文件），系统保存快照并在聊天和任务详情提供下载；含站内截图的 Markdown 报告应直接写进最终回复正文或阶段 stepOutput.text，勿写成 .md 附件导致下载后裂图；接受工作区或云端个人目录/临时目录内普通文件，单个 ≤25MiB、合计 ≤64MiB，勿含凭据" },
           preview: previewSpec("纯前端静态网页/应用产物目录（含入口 HTML 与相对路径资源）：系统快照托管为鉴权沙盒预览并在聊天与任务详情提供「新窗口打开」。未指定外部目标主机/平台时，直接用此字段交付或发布静态网页，勿在执行环境自起常驻服务替代") }));
@@ -373,14 +376,14 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
 
     case "employee_status": return employee(defined({ action: "list", id: a.taskId, key: a.dedupeKey, status: a.status === "all" ? undefined : a.status, query: a.memoryQuery }));
     case "employee_task_create":
-      return employee(defined({ action: "add", kind: "todo", text: a.instructions, title: a.title, key: a.dedupeKey, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile }));
+      return employee(defined({ action: "add", kind: "todo", text: a.instructions, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile }));
     case "employee_task_manage": {
       const r = a.request, id = a.taskId;
       switch (r.command) {
         case "update": {
           const at = r.runAt !== undefined || r.delayMinutes !== undefined ? when(r, ".request") : {};
-          const fields = defined({ text: r.instructions, title: r.title, profile: r.profile, ...at });
-          if (!Object.keys(fields).length) throw new ArgumentError("参数.request 的 update 至少要改一项：instructions、title、profile、runAt 或 delayMinutes");
+          const fields = defined({ text: r.instructions, title: r.title, chainTitle: r.chainTitle, profile: r.profile, ...at });
+          if (!Object.keys(fields).length) throw new ArgumentError("参数.request 的 update 至少要改一项：instructions、title、chainTitle、profile、runAt 或 delayMinutes");
           return employee({ action: "update", id, ...fields }, "task");
         }
         case "set_instructions": return employee({ action: "update", id, text: r.instructions }, "task");
@@ -392,7 +395,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         default: return employee({ action: "stop", id }, "task");
       }
     }
-    case "task_progress": return employee(defined({ action: "progress", text: a.message, title: a.title, plan: a.plan, tellUser: a.tellUser, stepOutput: a.stepOutput }));
+    case "task_progress": return employee(defined({ action: "progress", text: a.message, title: a.title, chainTitle: a.chainTitle, plan: a.plan, tellUser: a.tellUser, stepOutput: a.stepOutput }));
     case "task_reschedule":
       if (!ctx.taskId) throw new ArgumentError("task_reschedule 只能在任务会话中使用");
       return employee({ action: "update", id: ctx.taskId, ...when(a, "") });
@@ -422,7 +425,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
     case "task_relay_computer": return employee({ action: "relay", scene: "computer", text: a.handoff });
     case "task_complete": {
       if (a.evidence === undefined && a.outlineReviewRetry === undefined) throw new ArgumentError("参数 缺少必填字段 evidence（仅补交复核缺项时可省略）");
-      return employee(defined({ action: "complete", text: a.evidence, summary: a.summary, deliverableRef: a.deliverableRefs, outlineReview: a.outlineReview, outlineReviewRetry: a.outlineReviewRetry, files: a.files, preview: a.preview }));
+      return employee(defined({ action: "complete", text: a.evidence, summary: a.summary, chainTitle: a.chainTitle, deliverableRef: a.deliverableRefs, outlineReview: a.outlineReview, outlineReviewRetry: a.outlineReviewRetry, files: a.files, preview: a.preview }));
     }
     case "memory_search": return employee(defined({ action: "memory_search", query: a.query, status: a.status, memoryScene: a.memoryScene }));
     case "memory_propose": return employee(defined({ action: "memory_propose", claim: a.claim, memoryKind: a.memoryKind, scope: a.scope, tags: a.tags, memoryScene: a.memoryScene, evidence: a.evidence, id: a.memoryId, pinned: a.pinned }));

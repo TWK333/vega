@@ -7,10 +7,12 @@ export type TaskChainFields = {
   retryOf?: string;
   chainSeq?: number;
   branchLabel?: string;
+  chainTitle?: string;
 };
 
 export type ChainTaskLike = TaskChainFields & {
   id: string;
+  title?: string;
   text?: string;
   status: string;
   createdAt?: number;
@@ -35,6 +37,7 @@ export type TaskListGroup<T extends ChainTaskLike = ChainTaskLike> =
   | {
       kind: "chain";
       chainId: string;
+      chainTitle?: string;
       headTask: T;
       nodes: ChainNode<T>[];
       count: number;
@@ -58,6 +61,27 @@ const EDGE_LABELS: Record<TaskEdgeKind, string> = {
 /** Human-readable Chinese label for a task chain edge relation. */
 export function chainEdgeLabel(kind?: TaskEdgeKind): string {
   return kind ? EDGE_LABELS[kind] || kind : "";
+}
+
+/** Resolve the unified requirement/chain name for a set of tasks in a chain. */
+export function resolveChainTitle<T extends ChainTaskLike>(
+  tasksInChain: readonly T[],
+  fallbackTitle?: (task: T) => string,
+): string {
+  const ordered = sortChainTasks(tasksInChain);
+  if (!ordered.length) return "";
+  // Prefer explicit chainTitle; if legacy/partial data ever differs, prefer the newest node's value.
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const explicit = typeof ordered[i].chainTitle === "string" ? ordered[i].chainTitle!.replace(/\s+/g, " ").trim() : "";
+    if (explicit) return explicit;
+  }
+  const root = ordered.find((t) => !t.parentId) || ordered[0];
+  if (fallbackTitle) {
+    const computed = fallbackTitle(root).replace(/\s+/g, " ").trim();
+    if (computed) return computed;
+  }
+  const raw = String(root.title || root.text || "").replace(/\s+/g, " ").trim();
+  return raw || root.id;
 }
 
 /** Deterministic order of tasks inside a chain: chainSeq ascending, then createdAt ascending. */
@@ -228,9 +252,11 @@ export function groupTasksByChain<T extends ChainTaskLike>(visibleTasks: readonl
     const branched = isBranchedChain(nodes);
     const parentIds = new Set(nodes.map((n) => n.parentId).filter(Boolean));
     const leafCount = nodes.filter((n) => !n.missing && !parentIds.has(n.id)).length;
+    const explicitChainTitle = resolveChainTitle(members, () => "");
     groups.push({
       kind: "chain",
       chainId: task.chainId,
+      ...(explicitChainTitle ? { chainTitle: explicitChainTitle } : {}),
       headTask: pickHeadTask(byChainVisible.get(task.chainId) || [], members),
       nodes,
       count: members.length,

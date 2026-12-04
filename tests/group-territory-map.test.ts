@@ -14,15 +14,20 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import type { Task } from "../server/core/employee";
 import {
+  DETAIL_ZOOM_ENTER,
+  DETAIL_ZOOM_EXIT,
   buildJunColorMap,
   buildProvinces,
   capitalNodeId,
   capitalSeedsForCount,
   computeGroupRealmLayout,
+  computeJunAreas,
   hexDist,
   junIdOf,
   mapStateOf,
   mapStateLabel,
+  resolveZoomLod,
+  wrapCartographicLabel,
 } from "../web/src/group-map-engine.js";
 
 test("group-map-engine: every bot gets a dedicated 治所 capital at mutual distance >= 2 and tasks grow around core", () => {
@@ -135,6 +140,37 @@ test("group-map-engine: same-chain tasks share color while distinct independent 
   assert.equal(colorsExpanded.get(junIdOf(t3))!.light.fill, colors.get(junIdOf(t3))!.light.fill, "adding new task preserves existing independent task color");
 });
 
+test("group-map-engine: Paradox-style semantic zoom LOD hysteresis, jun area anchors, and CJK label wrapping", () => {
+  assert.equal(resolveZoomLod(0.6, "overview"), "overview");
+  assert.equal(resolveZoomLod(DETAIL_ZOOM_ENTER, "overview"), "detail");
+  assert.equal(resolveZoomLod(0.87, "detail"), "detail", "hysteresis avoids flicker between exit and enter thresholds");
+  assert.equal(resolveZoomLod(DETAIL_ZOOM_EXIT - 0.01, "detail"), "overview");
+  assert.equal(resolveZoomLod(0.5, "overview", true), "detail", "focused chain forces detail mode");
+
+  const wrapped = wrapCartographicLabel("PC情报详情页筛选器与埋点改造", 9, 2);
+  assert.equal(wrapped.length, 2);
+  assert.ok(wrapped[0].length > 0 && wrapped[1].length > 0);
+  assert.deepEqual(wrapCartographicLabel("短需求", 9, 2), ["短需求"]);
+
+  const provinces = buildProvinces([{ id: "bot-a", name: "情报开发测试", tasks: [] }], [{ id: "bot-a", name: "情报开发测试", mine: true }], []);
+  const tasks = [
+    { id: "c1", provinceId: "bot-a", status: "done", createdAt: 100, chainId: "ch1", chainSeq: 1, chainTitle: "Compare 游戏对比改造" },
+    { id: "c2", provinceId: "bot-a", status: "waiting", createdAt: 200, chainId: "ch1", chainSeq: 2, parentId: "c1", chainTitle: "Compare 游戏对比改造" },
+    { id: "c3", provinceId: "bot-a", status: "running", createdAt: 300, chainId: "ch1", chainSeq: 3, parentId: "c2", chainTitle: "Compare 游戏对比改造" },
+    { id: "solo", provinceId: "bot-a", status: "done", createdAt: 400 },
+  ];
+  const layout = computeGroupRealmLayout({ provinces, tasks });
+  const areas = computeJunAreas(layout, tasks);
+  const ch1 = areas.get("ch1")!;
+  assert.ok(ch1, "multi-task chain produces a unified jun area");
+  assert.equal(ch1.isChain, true);
+  assert.equal(ch1.cellCount, 3);
+  assert.equal(ch1.counts.beacon, 1);
+  assert.equal(ch1.counts.marching, 1);
+  assert.equal(ch1.dominantState, "beacon", "urgent beacon surfaces on chain overview");
+  assert.ok(ch1.fontSize > areas.get("jun:solo")!.fontSize, "larger multi-city chains get larger Paradox-style typography");
+});
+
 test("groups.employeeMessages filters all messages related to a bot and excludes unrelated chatter", async () => {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
@@ -224,9 +260,9 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
       const membersData = [
         {
           id: 'bot-dev', name: '情报开发测试', mine: true, tasks: [
-            { id: 'c1', text: 'My Following 导入初版', status: 'done', createdAt: 100, chainId: 'ch1', chainSeq: 1, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-            { id: 'c2', text: '修 Game Selection Bug', status: 'waiting', waiting: 'Figma 链接 403，请补充截图', createdAt: 200, chainId: 'ch1', chainSeq: 2, parentId: 'c1', edgeKind: 'follow_up', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-            { id: 'c3', text: 'SvgIcon 与切换埋点', status: 'running', createdAt: 300, chainId: 'ch1', chainSeq: 3, parentId: 'c2', edgeKind: 'fork', plan: [{ text: '接入图标', status: 'completed' }, { text: '补全埋点', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+            { id: 'c1', text: 'My Following 导入初版', chainTitle: 'My Following 关注列表改造', status: 'done', createdAt: 100, chainId: 'ch1', chainSeq: 1, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+            { id: 'c2', text: '修 Game Selection Bug', chainTitle: 'My Following 关注列表改造', status: 'waiting', waiting: 'Figma 链接 403，请补充截图', createdAt: 200, chainId: 'ch1', chainSeq: 2, parentId: 'c1', edgeKind: 'follow_up', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+            { id: 'c3', text: 'SvgIcon 与切换埋点', chainTitle: 'My Following 关注列表改造', status: 'running', createdAt: 300, chainId: 'ch1', chainSeq: 3, parentId: 'c2', edgeKind: 'fork', plan: [{ text: '接入图标', status: 'completed' }, { text: '补全埋点', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
             { id: 'c4', text: '旧版导入脚本（已封存）', status: 'sealed', createdAt: 350, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
             { id: 'c5', text: '临时压测（已停止）', status: 'stopped', createdAt: 360, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
           ],
@@ -274,6 +310,15 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         if (path.startsWith('/groups/g-map/tasks?')) return { members: membersData.map(m => ({ ...m, tasks: [...m.tasks] })) };
         if (path.startsWith('/groups/g-map/tasks/')) {
           const taskId = path.split('/').at(-1);
+          if (method === 'POST' && body?.action === 'rename_chain') {
+            const target = membersData.flatMap(m => m.tasks).find(t => t.id === taskId);
+            if (target?.chainId) {
+              for (const m of membersData) for (const t of m.tasks) if (t.chainId === target.chainId) t.chainTitle = body.chainTitle;
+            } else if (target) {
+              target.chainTitle = body.chainTitle;
+            }
+            return { ok: true, chainTitle: body.chainTitle };
+          }
           const found = membersData.flatMap(m => m.tasks).find(t => t.id === taskId);
           return found || { id: taskId, text: '未知任务', status: 'done', canControl: true };
         }
@@ -299,6 +344,52 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         check(svg.querySelectorAll('.marching-ring').length === 2, 'running tasks render pulsing attacking city rings');
         check(svg.querySelectorAll('.marching-bar-track').length === 2, 'running tasks render static progress bars');
         check(svg.querySelectorAll('.marching-bar-slide').length === 0, 'progress bar has no sliding animation');
+        check(svg.querySelectorAll('.jun-label-hit').length >= 7, 'Paradox-style requirement labels render for each jun');
+        const ch1Label = svg.querySelector('[data-map-chain-id="ch1"]');
+        check(!!ch1Label && ch1Label.textContent.includes('My Following'), 'chain label renders unified chainTitle');
+        const stage = document.querySelector('.realm-stage');
+        const settleTransition = async () => {
+          await flush(2);
+          void stage.offsetHeight;
+          const probe = svg.querySelector('[data-map-task-id="c1"]');
+          if (probe) void getComputedStyle(probe).opacity;
+          for (const anim of document.getAnimations?.() || []) {
+            if (anim.effect?.getTiming?.().iterations === 1) anim.finish();
+          }
+          await flush(2);
+        };
+        // Zoom out via minus button to guarantee overview LOD, verify tasks hide & requirement labels show
+        const minusBtn = document.querySelector('.zoom-box button[title="缩小"]');
+        for (let z = 0; z < 4; z++) minusBtn.click();
+        await settleTransition();
+        check(stage.getAttribute('data-zoom-lod') === 'overview', 'zooming out enters overview LOD');
+        check(getComputedStyle(svg.querySelector('[data-map-task-id="c1"]')).opacity === '0', 'overview LOD hides individual city details');
+        check(getComputedStyle(ch1Label).opacity === '1', 'overview LOD displays unified chain requirement labels');
+        if (mode === 'screenshot-overview') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
+        // Clicking the multi-task chain in overview LOD smoothly zooms into detail LOD revealing concrete tasks
+        ch1Label.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await settleTransition();
+        check(stage.getAttribute('data-zoom-lod') === 'detail', 'clicking a multi-task chain zooms into detail LOD');
+        const c1El = svg.querySelector('[data-map-task-id="c1"]');
+        const c1Op = getComputedStyle(c1El).opacity;
+        check(parseFloat(c1Op) > 0.9, 'detail LOD reveals individual task cities: op=' + c1Op + ' cls=' + c1El.getAttribute('class') + ' lod=' + stage.getAttribute('data-zoom-lod'));
+        // Test inline chain rename from overview label edit button
+        for (let z = 0; z < 4; z++) minusBtn.click();
+        await settleTransition();
+        const renameBtn = svg.querySelector('[data-rename-jun-id="ch1"]');
+        check(!!renameBtn, 'controllable chain exposes rename trigger');
+        renameBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await flush(4);
+        const renameInput = document.querySelector('.rename-chain-card input');
+        check(!!renameInput, 'rename chain modal opens');
+        input(renameInput, '关注列表全链路升级');
+        await flush(2);
+        document.querySelector('.rename-chain-card button[type="submit"]').click();
+        await flush(8);
+        check(svg.querySelector('[data-map-chain-id="ch1"]').textContent.includes('关注列表全链路升级'), 'renaming chain updates unified requirement label live');
+        // Restore fit before continuing existing assertions
+        document.querySelector('.zoom-box button[title="重置视角"]').click();
+        await flush(4);
         check(!document.querySelector('.hud-actions').textContent.includes('暗夜') && !document.querySelector('.hud-actions').textContent.includes('浅色'), 'map HUD has no standalone theme toggle and follows global system theme');
         // Wait for initial jigsaw drop-in entrance animation to finish cleanly
         for (let i = 0; i < 30 && document.querySelector('.jigsaw-entrance-canvas'); i++) await new Promise(r => setTimeout(r, 40));
@@ -422,7 +513,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
     assert(address && typeof address !== "string");
     const baseUrl = `http://127.0.0.1:${address.port}/.tmp/${basename(dir)}/index.html`;
     const browser = process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
-    for (const [mode, shot] of [["verify", "group-map-verify.png"], ["screenshot-main", "group-map-main.png"], ["screenshot-detail", "group-map-detail.png"], ["screenshot-fullscreen", "group-map-fullscreen.png"]] as const) {
+    for (const [mode, shot] of [["verify", "group-map-verify.png"], ["screenshot-overview", "group-map-overview.png"], ["screenshot-main", "group-map-main.png"], ["screenshot-detail", "group-map-detail.png"], ["screenshot-fullscreen", "group-map-fullscreen.png"]] as const) {
       const { stdout } = await execFileAsync(
         browser,
         ["--headless=new", "--no-first-run", "--no-default-browser-check", "--no-sandbox", "--disable-gpu", "--window-size=1440,900", "--user-data-dir=" + join(dir, "profile-" + mode), "--virtual-time-budget=12000", "--screenshot=" + join(temp, shot), "--dump-dom", `${baseUrl}?mode=${mode}`],

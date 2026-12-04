@@ -74,7 +74,7 @@ function location(task) { return task.execution?.localAgent ? task.execution.cli
             <button type="button" class="chain-group-head" :aria-expanded="isExpanded(group)" @click="toggleChain(group.chainId, isExpanded(group))">
               <span :class="['dot', taskTone(group.headTask.status), { pulse: group.headTask.status === 'running' }]" aria-hidden="true"></span>
               <span class="chain-group-main">
-                <strong>{{ taskDisplayTitle(group.headTask) || group.headTask.text }}</strong>
+                <strong>{{ group.chainTitle || taskDisplayTitle(group.headTask) || group.headTask.text }}</strong>
                 <span class="chain-group-meta">
                   <span class="chain-badge">任务链 · {{ group.count }} 节点<template v-if="group.branched"> · {{ group.branchCount }} 分支</template></span>
                   <span :class="['status-text', taskTone(group.headTask.status)]">{{ taskLabel(group.headTask.status) }}</span>
