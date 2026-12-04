@@ -269,7 +269,24 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         check(svg.querySelectorAll('.city-hit').length === 10, 'all 10 task cities render on map');
         check(svg.querySelectorAll('.march-road.active').length >= 2, 'active root & chain tasks show animated attacking dashed roads');
         check(svg.querySelectorAll('.marching-ring').length === 2, 'running tasks render pulsing attacking city rings');
-        check(chatEl.getBoundingClientRect().width <= 420 && mapEl.getBoundingClientRect().width >= 900, 'chat is narrowed and territory map takes main screen: chat=' + chatEl.getBoundingClientRect().width + ' map=' + mapEl.getBoundingClientRect().width);
+        check(svg.querySelectorAll('.marching-bar-track').length === 2, 'running tasks render static progress bars');
+        check(svg.querySelectorAll('.marching-bar-slide').length === 0, 'progress bar has no sliding animation');
+        const mapWidth = Math.round(mapEl.getBoundingClientRect().width);
+        const chatWidth = Math.round(chatEl.getBoundingClientRect().width);
+        check(chatWidth >= 520 && mapWidth >= 780 && mapWidth <= 920, 'chat and territory map have balanced widths without crowding chat: chat=' + chatWidth + ' map=' + mapWidth);
+        // Hovering a city changes tile & castle color without transform bounce
+        const cityHit = svg.querySelector('[data-map-task-id="c1"]');
+        const cityCastle = cityHit.querySelector('.city-castle');
+        const cityGlyph = cityHit.querySelector('.city-glyph');
+        const fillBefore = getComputedStyle(cityCastle).fill;
+        cityHit.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, clientX: 800, clientY: 400 }));
+        await flush(2);
+        const fillAfter = getComputedStyle(cityCastle).fill;
+        check(cityHit.classList.contains('is-hovered'), 'hovering city adds synchronized is-hovered class');
+        check(fillAfter !== fillBefore, 'hovering city changes castle fill color: ' + fillBefore + ' -> ' + fillAfter);
+        check(getComputedStyle(cityGlyph).transform === 'none' || !getComputedStyle(cityGlyph).transform.includes('1.1'), 'hovering city does not scale/bounce glyph: ' + getComputedStyle(cityGlyph).transform);
+        cityHit.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
+        await flush(2);
         if (mode === 'screenshot-main') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
 
         // Touch pan & two-finger pinch-to-zoom verification (GPU-composited .pan-layer during drag -> #worldRoot commit on release)
@@ -310,10 +327,13 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         document.querySelector('.chat-composer .send').click(); await flush(8);
         check(sentPayloads.length === 1 && sentPayloads[0].text === '@情报开发测试 检查一下埋点上报', 'sending in capital view auto-prefixes @bot: ' + JSON.stringify(sentPayloads));
 
-        // Clicking a city opens existing topic chat + TaskDetail (no prototype city-modal)
+        // Clicking a city opens existing topic chat + TaskDetail with identical panel width as territory map
         document.querySelector('[data-task-id="c2"]').click(); await flush(10);
         check(!document.querySelector('.city-modal'), 'prototype html modal is absent');
         check(!!document.querySelector('.task-detail') && document.querySelector('.group-chat-tabs').textContent.includes('话题'), 'clicking city opens existing topic chat and TaskDetail');
+        const detailWidth = Math.round(mapEl.getBoundingClientRect().width);
+        check(Math.abs(detailWidth - mapWidth) <= 1, 'task detail and territory map have identical width: detail=' + detailWidth + ' map=' + mapWidth);
+        if (mode === 'screenshot-detail') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
         document.querySelector('[aria-label="返回任务列表"]').click(); await flush(10);
         check(!!document.querySelector('.world-svg'), 'back button returns to territory map');
 
@@ -351,7 +371,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
     assert(address && typeof address !== "string");
     const baseUrl = `http://127.0.0.1:${address.port}/.tmp/${basename(dir)}/index.html`;
     const browser = process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
-    for (const [mode, shot] of [["verify", "group-map-verify.png"], ["screenshot-main", "group-map-main.png"], ["screenshot-fullscreen", "group-map-fullscreen.png"]] as const) {
+    for (const [mode, shot] of [["verify", "group-map-verify.png"], ["screenshot-main", "group-map-main.png"], ["screenshot-detail", "group-map-detail.png"], ["screenshot-fullscreen", "group-map-fullscreen.png"]] as const) {
       const { stdout } = await execFileAsync(
         browser,
         ["--headless=new", "--no-first-run", "--no-default-browser-check", "--no-sandbox", "--disable-gpu", "--window-size=1440,900", "--user-data-dir=" + join(dir, "profile-" + mode), "--virtual-time-budget=12000", "--screenshot=" + join(temp, shot), "--dump-dom", `${baseUrl}?mode=${mode}`],

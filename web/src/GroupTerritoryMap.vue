@@ -36,6 +36,7 @@ const stageEl = ref(null);
 const viewportEl = ref(null);
 const panLayerEl = ref(null);
 const svgEl = ref(null);
+const tooltipEl = ref(null);
 const activeFilter = ref("all");
 const focusedChainId = ref("");
 const focusedChainName = ref("");
@@ -47,8 +48,6 @@ const mapMode = computed(() => localMode.value || (theme.value === "ink-dark" ? 
 
 const tooltip = ref({
   show: false,
-  x: 0,
-  y: 0,
   prov: "",
   stateText: "",
   stateKind: "",
@@ -57,6 +56,11 @@ const tooltip = ref({
   meta: "",
   hint: "",
 });
+let cachedStageRect = null;
+let tooltipRaf = 0;
+let tooltipPos = { x: 0, y: 0 };
+let hoveredNodeId = "";
+let hoveredNodes = { tiles: new Map(), hits: new Map() };
 
 const PAN_OVERSCAN = 260;
 const cam = { x: 0, y: 0, scale: 1 };
@@ -99,7 +103,7 @@ function svgSnapshotStyles(mode) {
   const dark = mode === "dark";
   const vars = dark
     ? `--rm-bg-void:#0b111c;--rm-bg-fog:rgba(148,163,184,0.028);--rm-ink-border:#05080f;--rm-road-base:#94a3b8;--rm-road-glow:#60a5fa;--rm-road-retry:#fbbf24;--rm-road-relay:#f472b6;--rm-warn:#f59e0b;`
-    : `--rm-bg-void:#e6decb;--rm-bg-fog:rgba(138,121,93,0.05);--rm-ink-border:#2c2620;--rm-road-base:#57534e;--rm-road-glow:#2563eb;--rm-road-retry:#d97706;--rm-road-relay:#be185d;--rm-warn:#c2510c;`;
+    : `--rm-bg-void:#eef2f7;--rm-bg-fog:rgba(100,116,139,0.055);--rm-ink-border:#1e293b;--rm-road-base:#64748b;--rm-road-glow:#2860e1;--rm-road-retry:#d97706;--rm-road-relay:#be185d;--rm-warn:#c2510c;`;
   return `
     svg { ${vars} font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
     * { animation: none !important; transition: none !important; }
@@ -160,7 +164,7 @@ async function rasterizeSvgSnapshot(svgMarkup, w, h, bgColor) {
 async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, origin, w, h, mode }) {
   const vp = viewportEl.value;
   if (!vp || !relevantPieces.length) return;
-  const bgColor = mode === "dark" ? "#0b111c" : "#e6decb";
+  const bgColor = mode === "dark" ? "#0b111c" : "#eef2f7";
   let oldBmp, newBmp;
   try {
     [oldBmp, newBmp] = await Promise.all([
@@ -220,8 +224,8 @@ async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, ori
   const duration = 1020;
   const start = performance.now();
   const end = Math.max(...tiles.map((v) => v.delay)) + duration;
-  const socketFill = mode === "dark" ? "#262a31" : "#b7aa90";
-  const edgeFill = mode === "dark" ? "#343a46" : "#b5a88c";
+  const socketFill = mode === "dark" ? "#262a31" : "#cfd7e3";
+  const edgeFill = mode === "dark" ? "#343a46" : "#bfc9d8";
 
   const paint = (now) => {
     if (stopped || token !== flipToken || !canvas.isConnected) return;
@@ -255,7 +259,7 @@ async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, ori
       ctx.translate(cx, cy - 33 * s * height);
       ctx.scale(Math.max(0.022, Math.abs(Math.cos(Math.PI * turn))) * (1 + 0.05 * impact), 1 + 0.04 * height - 0.045 * impact);
       ctx.translate(-cx, -cy);
-      ctx.shadowColor = mode === "dark" ? "rgba(0,0,0,0.62)" : "#49382577";
+      ctx.shadowColor = mode === "dark" ? "rgba(0,0,0,0.62)" : "rgba(15, 23, 42, 0.28)";
       ctx.shadowBlur = 5 * height;
       ctx.shadowOffsetY = 9 * height;
       ctx.fillStyle = edgeFill;
@@ -598,11 +602,55 @@ function exitChainFocus() {
   renderWorld({ refit: false });
 }
 
+function setHoveredNode(id) {
+  if (hoveredNodeId === id) return;
+  if (hoveredNodeId) clearHoveredNode(hoveredNodeId);
+  hoveredNodeId = id;
+  hoveredNodes.tiles.get(id)?.classList.add("is-hovered");
+  hoveredNodes.hits.get(id)?.classList.add("is-hovered");
+}
+
+function clearHoveredNode(id) {
+  if (id && hoveredNodeId !== id) return;
+  const target = id || hoveredNodeId;
+  if (!target) return;
+  hoveredNodes.tiles.get(target)?.classList.remove("is-hovered");
+  hoveredNodes.hits.get(target)?.classList.remove("is-hovered");
+  if (hoveredNodeId === target) hoveredNodeId = "";
+}
+
+function commitTooltipTransform() {
+  tooltipRaf = 0;
+  const el = tooltipEl.value;
+  if (el) el.style.transform = `translate3d(${tooltipPos.x}px, ${tooltipPos.y}px, 0)`;
+}
+
+function positionTooltip(e, immediate = false) {
+  const rect = cachedStageRect || stageEl.value?.getBoundingClientRect();
+  if (!rect) return;
+  cachedStageRect = rect;
+  const relX = e.clientX - rect.left;
+  const relY = e.clientY - rect.top;
+  const maxW = Math.max(12, rect.width - 296);
+  const maxH = Math.max(12, rect.height - 178);
+  tooltipPos.x = Math.round(Math.max(12, Math.min(maxW, relX + 16)));
+  tooltipPos.y = Math.round(Math.max(12, Math.min(maxH, relY + 14)));
+  if (immediate) {
+    if (tooltipRaf) {
+      cancelAnimationFrame(tooltipRaf);
+      tooltipRaf = 0;
+    }
+    commitTooltipTransform();
+  } else if (!tooltipRaf) {
+    tooltipRaf = requestAnimationFrame(commitTooltipTransform);
+  }
+}
+
 function showTaskTooltip(task, prov, e) {
   if (performance.now() - lastTouchAt < 650) return;
-  moveTooltip(e);
+  cachedStageRect = stageEl.value?.getBoundingClientRect() || null;
+  positionTooltip(e, true);
   tooltip.value = {
-    ...tooltip.value,
     show: true,
     prov: `${prov?.name || "热心市民"} · ${junNameOf(task)}${task.chainSeq ? ` · #${task.chainSeq}` : ""}`,
     stateText: mapStateLabel(task.status),
@@ -616,13 +664,13 @@ function showTaskTooltip(task, prov, e) {
 
 function showCapitalTooltip(prov, provTasks, e) {
   if (performance.now() - lastTouchAt < 650) return;
-  moveTooltip(e);
+  cachedStageRect = stageEl.value?.getBoundingClientRect() || null;
+  positionTooltip(e, true);
   const running = provTasks.filter((t) => isRunningTask(t.status)).length;
   const attention = provTasks.filter((t) => needsAttention(t.status)).length;
   const done = provTasks.filter((t) => t.status === "done").length;
   const isFocused = props.focusedBotId === prov.id;
   tooltip.value = {
-    ...tooltip.value,
     show: true,
     prov: `${prov.name}州 · 治所${prov.mine ? " · 我的" : prov.ownerName ? ` · ${prov.ownerName}的` : ""}`,
     stateText: prov.sleeping ? "睡眠中" : prov.running ? "正在回复" : isFocused ? "发令中" : "在线",
@@ -637,19 +685,17 @@ function showCapitalTooltip(prov, provTasks, e) {
 }
 
 function moveTooltip(e) {
-  const stage = stageEl.value;
-  if (!stage) return;
-  const rect = stage.getBoundingClientRect();
-  const relX = e.clientX - rect.left;
-  const relY = e.clientY - rect.top;
-  const maxW = Math.max(12, rect.width - 296);
-  const maxH = Math.max(12, rect.height - 178);
-  tooltip.value.x = Math.max(12, Math.min(maxW, relX + 16));
-  tooltip.value.y = Math.max(12, Math.min(maxH, relY + 14));
+  if (!tooltip.value.show) return;
+  positionTooltip(e, false);
 }
 
 function hideTooltip() {
   tooltip.value.show = false;
+  cachedStageRect = null;
+  if (tooltipRaf) {
+    cancelAnimationFrame(tooltipRaf);
+    tooltipRaf = 0;
+  }
 }
 
 function matchesFilter(task) {
@@ -677,11 +723,11 @@ function drawPatternDefs(defs, mode) {
     }
     defs.appendChild(p);
   };
-  addHatch("hatch-marching", mode === "dark" ? "#60a5fa" : "#2563eb", mode === "dark" ? 0.28 : 0.22, -45, 11);
-  addHatch("hatch-stopped", mode === "dark" ? "#94a3b8" : "#64748b", mode === "dark" ? 0.28 : 0.24, 45, 11);
-  addHatch("hatch-cancelled", mode === "dark" ? "#78716c" : "#8c8273", mode === "dark" ? 0.24 : 0.22, -45, 13);
-  addHatch("hatch-sealed", mode === "dark" ? "#475569" : "#3f3a34", mode === "dark" ? 0.34 : 0.28, 45, 11, true);
-  addHatch("hatch-failed", mode === "dark" ? "#f87171" : "#dc2626", mode === "dark" ? 0.28 : 0.22, -45, 10);
+  addHatch("hatch-marching", mode === "dark" ? "#60a5fa" : "#2860e1", mode === "dark" ? 0.28 : 0.2, -45, 11);
+  addHatch("hatch-stopped", mode === "dark" ? "#94a3b8" : "#64748b", mode === "dark" ? 0.28 : 0.22, 45, 11);
+  addHatch("hatch-cancelled", mode === "dark" ? "#78716c" : "#94a3b8", mode === "dark" ? 0.24 : 0.22, -45, 13);
+  addHatch("hatch-sealed", mode === "dark" ? "#475569" : "#475569", mode === "dark" ? 0.34 : 0.24, 45, 11, true);
+  addHatch("hatch-failed", mode === "dark" ? "#f87171" : "#dc2626", mode === "dark" ? 0.28 : 0.2, -45, 10);
 }
 
 function buildTopoFeatures(defs, layout, mode, seedOffset) {
@@ -811,8 +857,8 @@ function renderWorld({ refit = false } = {}) {
     m.appendChild(svgNode("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: color }));
     defs.appendChild(m);
   };
-  addMarker("arr-base", mode === "dark" ? "#94a3b8" : "#57534e");
-  addMarker("arr-active", mode === "dark" ? "#60a5fa" : "#2563eb");
+  addMarker("arr-base", mode === "dark" ? "#94a3b8" : "#64748b");
+  addMarker("arr-active", mode === "dark" ? "#60a5fa" : "#2860e1");
   addMarker("arr-retry", mode === "dark" ? "#fbbf24" : "#d97706");
   addMarker("arr-relay", mode === "dark" ? "#f472b6" : "#be185d");
   buildTopoFeatures(defs, layout, mode, seedOffset);
@@ -823,6 +869,8 @@ function renderWorld({ refit = false } = {}) {
   cachedWorldRoot = root;
   cachedSquareCuts = null;
   cachedSeamBounds = null;
+  hoveredNodeId = "";
+  hoveredNodes = { tiles: new Map(), hits: new Map() };
 
   if (refit || !hasFittedOnce) {
     hasFittedOnce = true;
@@ -855,12 +903,20 @@ function renderWorld({ refit = false } = {}) {
       fill: `url(#grad-capital-${safeProvId})`,
       stroke: isFocusedBot ? pal.border : pal.capitalStroke,
       "stroke-width": isFocusedBot ? 2.4 : 1.4,
+      style: `--tile-hover:${pal.capitalHoverFill};--tile-hover-stroke:${pal.border};`,
       class: `region-tile capital-tile ${dimmed ? "dimmed" : ""} ${isFocusedBot ? "selected-bot" : ""}`,
     });
+    hoveredNodes.tiles.set(cid, path);
     path.addEventListener("click", () => selectBot(prov.id));
-    path.addEventListener("mouseenter", (e) => showCapitalTooltip(prov, tasksByProv.get(prov.id) || [], e));
+    path.addEventListener("mouseenter", (e) => {
+      setHoveredNode(cid);
+      showCapitalTooltip(prov, tasksByProv.get(prov.id) || [], e);
+    });
     path.addEventListener("mousemove", moveTooltip);
-    path.addEventListener("mouseleave", hideTooltip);
+    path.addEventListener("mouseleave", () => {
+      clearHoveredNode(cid);
+      hideTooltip();
+    });
     tileLayer.appendChild(path);
 
     // Sculpted inlaid inner bevel around the 治所 perimeter (clean & refined, zero dots)
@@ -897,23 +953,33 @@ function renderWorld({ refit = false } = {}) {
     const prov = provById.get(task.provinceId);
     const jPal = junColors.get(junIdOf(task))[mode];
     const st = task.mapState;
+    const isAdvancing = st === "marching";
     const lifecycleTint = LIFECYCLE_TERRITORY_TINTS[st]?.[mode];
     const fillCol = lifecycleTint ? lifecycleTint.fill : jPal.fill;
+    const hoverFill = lifecycleTint ? lifecycleTint.hoverFill : jPal.hoverFill;
+    const hoverStroke = isAdvancing ? (mode === "dark" ? "#60a5fa" : "#2860e1") : jPal.stroke;
     const dimmed = !matchesFilter(task);
-    const isAdvancing = st === "marching";
 
     const path = svgNode("path", {
       d: shape.d,
       fill: fillCol,
       stroke: fillCol,
-      "stroke-width": 0.7,
+      "stroke-width": 0.9,
       "fill-opacity": isAdvancing ? (mode === "dark" ? "0.62" : "0.66") : st === "camped" ? "0.58" : "1",
+      style: `--tile-hover:${hoverFill};--tile-hover-stroke:${hoverStroke};`,
       class: `region-tile ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "tile-cancelled" : ""} ${isAdvancing ? "tile-marching" : ""}`,
     });
+    hoveredNodes.tiles.set(task.id, path);
     path.addEventListener("click", () => openTask(task));
-    path.addEventListener("mouseenter", (e) => showTaskTooltip(task, prov, e));
+    path.addEventListener("mouseenter", (e) => {
+      setHoveredNode(task.id);
+      showTaskTooltip(task, prov, e);
+    });
     path.addEventListener("mousemove", moveTooltip);
-    path.addEventListener("mouseleave", hideTooltip);
+    path.addEventListener("mouseleave", () => {
+      clearHoveredNode(task.id);
+      hideTooltip();
+    });
     tileLayer.appendChild(path);
 
     // Distinct cartographic hatch overlay for actively marching (under-attack) & ended lifecycle territories
@@ -931,7 +997,7 @@ function renderWorld({ refit = false } = {}) {
           d: shape.d,
           fill: "none",
           class: "marching-frontier-outline",
-          stroke: mode === "dark" ? "#60a5fa" : "#2563eb",
+          stroke: mode === "dark" ? "#60a5fa" : "#2860e1",
           "stroke-width": 2.2,
           "stroke-dasharray": "6 4",
           "pointer-events": "none",
@@ -969,7 +1035,7 @@ function renderWorld({ refit = false } = {}) {
       svgNode("path", {
         d: jb.outer.join(" "),
         class: "jun-inner-ribbon",
-        stroke: sealedJunIds.has(jid) ? (mode === "dark" ? "#1e293b" : "#575046") : jPal.ribbon,
+        stroke: sealedJunIds.has(jid) ? (mode === "dark" ? "#1e293b" : "#64748b") : jPal.ribbon,
       }),
     );
     ribbonLayer.appendChild(g);
@@ -999,16 +1065,16 @@ function renderWorld({ refit = false } = {}) {
       svgNode("path", {
         transform: "translate(1.2 1.2)",
         stroke: "#fff",
-        "stroke-opacity": mode === "dark" ? 0.11 : 0.65,
-        "stroke-width": 1.9,
+        "stroke-opacity": mode === "dark" ? 0.11 : 0.78,
+        "stroke-width": 1.8,
       }),
     );
   }
   cuts.append(
     svgNode("path", {
-      stroke: mode === "dark" ? "#dce8f6" : "#635744",
-      "stroke-opacity": 0.3,
-      "stroke-width": 1.8,
+      stroke: mode === "dark" ? "#dce8f6" : "#94a3b8",
+      "stroke-opacity": mode === "dark" ? 0.28 : 0.36,
+      "stroke-width": 1.5,
     }),
   );
   root.appendChild(cuts);
@@ -1051,7 +1117,7 @@ function renderWorld({ refit = false } = {}) {
       svgNode("path", {
         d: s.pathStr,
         class: "xian-seam",
-        stroke: jPal?.stroke || (mode === "dark" ? "#94a3b8" : "#78716c"),
+        stroke: jPal?.stroke || (mode === "dark" ? "#94a3b8" : "#64748b"),
         "stroke-opacity": mode === "dark" ? "0.45" : "0.52",
       }),
     );
@@ -1061,7 +1127,7 @@ function renderWorld({ refit = false } = {}) {
       svgNode("path", {
         d: jbPath,
         class: "jun-border",
-        stroke: mode === "dark" ? "rgba(226, 232, 240, 0.52)" : "rgba(44, 38, 32, 0.45)",
+        stroke: mode === "dark" ? "rgba(226, 232, 240, 0.52)" : "rgba(30, 41, 59, 0.38)",
       }),
     );
   }
@@ -1115,7 +1181,7 @@ function renderWorld({ refit = false } = {}) {
           ? pal.crest
           : mode === "dark"
             ? "rgba(12, 18, 30, 0.96)"
-            : "rgba(255, 253, 248, 0.98)",
+            : "rgba(255, 255, 255, 0.96)",
         stroke: pal.border,
         "stroke-width": isFocusedBot ? 2.6 : 2,
       }),
@@ -1201,10 +1267,10 @@ function renderWorld({ refit = false } = {}) {
       : isRetry
         ? "#d97706"
         : active
-          ? "#2563eb"
+          ? "#2860e1"
           : mode === "dark"
             ? "#94a3b8"
-            : "#57534e";
+            : "#64748b";
     pillG.appendChild(
       svgNode("rect", {
         x: -pw / 2,
@@ -1212,7 +1278,7 @@ function renderWorld({ refit = false } = {}) {
         width: pw,
         height: 18,
         rx: 9,
-        fill: mode === "dark" ? "#0f172a" : "#fffdf8",
+        fill: mode === "dark" ? "#0f172a" : "#ffffff",
         stroke: strokeCol,
         "stroke-width": 1.3,
       }),
@@ -1282,7 +1348,8 @@ function renderWorld({ refit = false } = {}) {
 
   // 6a. Bot State Capitals (治所)
   for (const prov of provList) {
-    const pos = layout.coords.get(capitalNodeId(prov.id));
+    const cid = capitalNodeId(prov.id);
+    const pos = layout.coords.get(cid);
     if (!pos) continue;
     const pal = prov[mode];
     const provTasks = tasksByProv.get(prov.id) || [];
@@ -1294,6 +1361,7 @@ function renderWorld({ refit = false } = {}) {
       class: `capital-hit ${dimmed ? "dimmed" : ""} ${isFocusedBot ? "active" : ""}`,
       "data-map-bot-id": prov.id,
     });
+    hoveredNodes.hits.set(cid, g);
 
     // Active command halo or replying pulse
     if (isFocusedBot) {
@@ -1327,7 +1395,7 @@ function renderWorld({ refit = false } = {}) {
         cy: 21,
         rx: 29,
         ry: 10.5,
-        fill: mode === "dark" ? "rgba(15, 23, 42, 0.56)" : "rgba(255, 253, 248, 0.78)",
+        fill: mode === "dark" ? "rgba(15, 23, 42, 0.56)" : "rgba(255, 255, 255, 0.84)",
         stroke: pal.border,
         "stroke-width": isFocusedBot ? 2 : 1.35,
         "stroke-opacity": isFocusedBot ? 0.95 : 0.62,
@@ -1400,11 +1468,12 @@ function renderWorld({ refit = false } = {}) {
         width: plateW,
         height: 28,
         rx: 8,
+        class: `capital-plate ${isFocusedBot ? "focused-plate" : ""}`,
         fill: isFocusedBot
           ? pal.crest
           : mode === "dark"
             ? "rgba(12, 18, 30, 0.96)"
-            : "rgba(255, 252, 244, 0.98)",
+            : "rgba(255, 255, 255, 0.96)",
         stroke: pal.border,
         "stroke-width": isFocusedBot ? 2.2 : 1.7,
       }),
@@ -1416,7 +1485,7 @@ function renderWorld({ refit = false } = {}) {
           x: 0,
           y: 27,
           "text-anchor": "middle",
-          fill: isFocusedBot ? "#ffffff" : mode === "dark" ? "#f8fafc" : "#1c1917",
+          fill: isFocusedBot ? "#ffffff" : mode === "dark" ? "#f8fafc" : "#15181e",
           "font-size": 11.5,
           "font-weight": 800,
         },
@@ -1439,9 +1508,15 @@ function renderWorld({ refit = false } = {}) {
     );
 
     g.addEventListener("click", () => selectBot(prov.id));
-    g.addEventListener("mouseenter", (e) => showCapitalTooltip(prov, provTasks, e));
+    g.addEventListener("mouseenter", (e) => {
+      setHoveredNode(cid);
+      showCapitalTooltip(prov, provTasks, e);
+    });
     g.addEventListener("mousemove", moveTooltip);
-    g.addEventListener("mouseleave", hideTooltip);
+    g.addEventListener("mouseleave", () => {
+      clearHoveredNode(cid);
+      hideTooltip();
+    });
     landmarkLayer.appendChild(g);
   }
 
@@ -1460,6 +1535,7 @@ function renderWorld({ refit = false } = {}) {
       class: `city-hit ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "city-cancelled" : ""}`,
       "data-map-task-id": task.id,
     });
+    hoveredNodes.hits.set(task.id, g);
 
     if (st === "beacon") {
       g.appendChild(svgNode("circle", { cx: 0, cy: -10, r: 28, class: "beacon-ring" }));
@@ -1474,17 +1550,26 @@ function renderWorld({ refit = false } = {}) {
       : st === "camped"
         ? mode === "dark"
           ? "#475569"
-          : "#78716c"
+          : "#64748b"
         : jPal.castle;
+    const castleHoverFill = lifecycleTint
+      ? lifecycleTint.castleHover
+      : st === "camped"
+        ? mode === "dark"
+          ? "#64748b"
+          : "#475569"
+        : jPal.castleHover;
     const castleStroke = mode === "dark" ? "#0f172a" : "#ffffff";
 
-    glyph.appendChild(svgNode("ellipse", { cx: 0, cy: 17, rx: 22, ry: 7, fill: "rgba(0,0,0,0.2)" }));
+    glyph.appendChild(svgNode("ellipse", { cx: 0, cy: 17, rx: 22, ry: 7, fill: "rgba(15,23,42,0.16)" }));
 
     if (st === "camped") {
       // War tent (排队中 / 等待外部结果)
       glyph.appendChild(
         svgNode("path", {
           d: "M -18 14 L 0 -12 L 18 14 Z",
+          class: "city-castle",
+          style: `--castle-hover:${castleHoverFill};`,
           fill: castleFill,
           stroke: castleStroke,
           "stroke-width": 2,
@@ -1497,6 +1582,8 @@ function renderWorld({ refit = false } = {}) {
       glyph.appendChild(
         svgNode("path", {
           d: "M -20 15 L -20 -1 L -13 -1 L -13 -7 L -5 -7 L -5 1 L 5 1 L 5 -7 L 13 -7 L 13 -1 L 20 -1 L 20 15 Z",
+          class: "city-castle",
+          style: `--castle-hover:${castleHoverFill};`,
           fill: castleFill,
           stroke: mode === "dark" ? "#93c5fd" : "#1d4ed8",
           "stroke-width": 2,
@@ -1504,11 +1591,11 @@ function renderWorld({ refit = false } = {}) {
           "stroke-dasharray": "4 2",
         }),
       );
-      // Animated assault war banner + crossed-spear crest
+      // Assault war banner
       glyph.appendChild(
         svgNode("path", {
           d: "M 0 1 L 0 -24 L 15 -19 L 0 -13",
-          fill: "#2563eb",
+          fill: "#2860e1",
           stroke: "#ffffff",
           "stroke-width": 1.4,
           "stroke-linejoin": "round",
@@ -1520,6 +1607,8 @@ function renderWorld({ refit = false } = {}) {
       glyph.appendChild(
         svgNode("path", {
           d: "M -18 14 L -18 -2 L -11 -2 L -11 4 L -4 -6 L 4 2 L 10 -4 L 18 4 L 18 14 Z",
+          class: "city-castle",
+          style: `--castle-hover:${castleHoverFill};`,
           fill: castleFill,
           stroke: castleStroke,
           "stroke-width": 1.8,
@@ -1532,6 +1621,8 @@ function renderWorld({ refit = false } = {}) {
       glyph.appendChild(
         svgNode("path", {
           d: "M -17 15 L -17 -4 L -10 -4 L -10 -8 L 10 -8 L 10 -4 L 17 -4 L 17 15 Z",
+          class: "city-castle",
+          style: `--castle-hover:${castleHoverFill};`,
           fill: castleFill,
           stroke: castleStroke,
           "stroke-width": 2,
@@ -1545,18 +1636,22 @@ function renderWorld({ refit = false } = {}) {
       glyph.appendChild(
         svgNode("path", {
           d: "M -19 15 L -19 -5 L -12 -11 L 12 -11 L 19 -5 L 19 15 Z",
+          class: "city-castle",
+          style: `--castle-hover:${castleHoverFill};`,
           fill: castleFill,
-          stroke: mode === "dark" ? "#64748b" : "#d6cec0",
+          stroke: mode === "dark" ? "#64748b" : "#cbd5e1",
           "stroke-width": 1.8,
           "stroke-linejoin": "round",
         }),
       );
-      glyph.appendChild(svgNode("rect", { x: -5, y: 3, width: 10, height: 12, rx: 2, fill: mode === "dark" ? "#94a3b8" : "#d6cec0", opacity: 0.55 }));
+      glyph.appendChild(svgNode("rect", { x: -5, y: 3, width: 10, height: 12, rx: 2, fill: mode === "dark" ? "#94a3b8" : "#cbd5e1", opacity: 0.55 }));
     } else if (st === "failed") {
       // Breached tower (攻城受挫)
       glyph.appendChild(
         svgNode("path", {
           d: "M -18 15 L -18 -7 L -10 -7 L -7 -1 L -2 -10 L 5 -3 L 10 -9 L 18 -4 L 18 15 Z",
+          class: "city-castle",
+          style: `--castle-hover:${castleHoverFill};`,
           fill: castleFill,
           stroke: castleStroke,
           "stroke-width": 2,
@@ -1569,6 +1664,8 @@ function renderWorld({ refit = false } = {}) {
       glyph.appendChild(
         svgNode("path", {
           d: "M -22 15 L -22 -4 L -16 -4 L -16 -9 L -10 -9 L -10 -4 L -6 -4 L -6 -16 L 6 -16 L 6 -4 L 10 -4 L 10 -9 L 16 -9 L 16 -4 L 22 -4 L 22 15 Z",
+          class: "city-castle",
+          style: `--castle-hover:${castleHoverFill};`,
           fill: castleFill,
           stroke: castleStroke,
           "stroke-width": 2,
@@ -1581,6 +1678,8 @@ function renderWorld({ refit = false } = {}) {
       glyph.appendChild(
         svgNode("path", {
           d: "M -17 15 L -17 -6 L -11 -6 L -11 -11 L -5 -11 L -5 -6 L 5 -6 L 5 -11 L 11 -11 L 11 -6 L 17 -6 L 17 15 Z",
+          class: "city-castle",
+          style: `--castle-hover:${castleHoverFill};`,
           fill: castleFill,
           stroke: castleStroke,
           "stroke-width": 2,
@@ -1611,16 +1710,16 @@ function renderWorld({ refit = false } = {}) {
         }),
       );
     } else if (st === "marching") {
-      glyph.appendChild(svgNode("circle", { cx: 14, cy: -16, r: 7.5, fill: "#2563eb", stroke: "#fff", "stroke-width": 1.6 }));
+      glyph.appendChild(svgNode("circle", { cx: 14, cy: -16, r: 7.5, fill: "#2860e1", stroke: "#fff", "stroke-width": 1.6 }));
       glyph.appendChild(
         svgNode("text", { x: 14, y: -12.5, "text-anchor": "middle", fill: "#fff", "font-size": 9, "font-weight": 800 }, "攻"),
       );
     } else if (st === "sealed") {
       glyph.appendChild(
-        svgNode("rect", { x: -8.5, y: -28, width: 17, height: 17, rx: 3.5, fill: "#6b1d28", stroke: "#d6c5a3", "stroke-width": 1.3 }),
+        svgNode("rect", { x: -8.5, y: -28, width: 17, height: 17, rx: 3.5, fill: "#6b1d28", stroke: "#e2e8f0", "stroke-width": 1.3 }),
       );
       glyph.appendChild(
-        svgNode("text", { x: 0, y: -16, "text-anchor": "middle", fill: "#f5e6c8", "font-size": 10, "font-weight": 900 }, "封"),
+        svgNode("text", { x: 0, y: -16, "text-anchor": "middle", fill: "#f8fafc", "font-size": 10, "font-weight": 900 }, "封"),
       );
     } else if (st === "stopped") {
       glyph.appendChild(svgNode("circle", { cx: 14, cy: -14, r: 7.5, fill: "#64748b", stroke: "#fff", "stroke-width": 1.5 }));
@@ -1628,7 +1727,7 @@ function renderWorld({ refit = false } = {}) {
         svgNode("text", { x: 14, y: -10.5, "text-anchor": "middle", fill: "#fff", "font-size": 8.8, "font-weight": 800 }, "停"),
       );
     } else if (st === "cancelled") {
-      glyph.appendChild(svgNode("circle", { cx: 14, cy: -12, r: 7.5, fill: "#78716c", stroke: "#fff", "stroke-width": 1.4 }));
+      glyph.appendChild(svgNode("circle", { cx: 14, cy: -12, r: 7.5, fill: "#64748b", stroke: "#fff", "stroke-width": 1.4 }));
       glyph.appendChild(
         svgNode("text", { x: 14, y: -8.5, "text-anchor": "middle", fill: "#fff", "font-size": 8.8, "font-weight": 800 }, "撤"),
       );
@@ -1645,7 +1744,7 @@ function renderWorld({ refit = false } = {}) {
           cx: -19,
           cy: -14,
           r: 9,
-          fill: mode === "dark" ? "#0f172a" : "#fffdf8",
+          fill: mode === "dark" ? "#0f172a" : "#ffffff",
           stroke: jPal.stroke,
           "stroke-width": 1.5,
         }),
@@ -1664,24 +1763,24 @@ function renderWorld({ refit = false } = {}) {
       st === "beacon"
         ? "#d97706"
         : st === "marching"
-          ? "#2563eb"
+          ? "#2860e1"
           : st === "failed"
             ? "#dc2626"
             : st === "sealed"
               ? mode === "dark"
                 ? "#475569"
-                : "#575046"
+                : "#64748b"
               : mode === "dark"
                 ? "rgba(148,163,184,0.34)"
-                : "rgba(120,102,74,0.34)";
+                : "rgba(100,116,139,0.3)";
     const plateFill =
       st === "sealed"
         ? mode === "dark"
           ? "rgba(15, 20, 30, 0.94)"
-          : "rgba(232, 226, 214, 0.95)"
+          : "rgba(241, 245, 249, 0.95)"
         : mode === "dark"
           ? "rgba(12, 18, 30, 0.92)"
-          : "rgba(255, 253, 248, 0.96)";
+          : "rgba(255, 255, 255, 0.96)";
     g.appendChild(
       svgNode("rect", {
         x: -plateW / 2,
@@ -1689,6 +1788,7 @@ function renderWorld({ refit = false } = {}) {
         width: plateW,
         height: plateH,
         rx: 7,
+        class: "city-plate",
         fill: plateFill,
         stroke: plateStroke,
         "stroke-width": st === "beacon" || st === "failed" ? 1.6 : 1.1,
@@ -1706,10 +1806,10 @@ function renderWorld({ refit = false } = {}) {
             st === "cancelled" || st === "sealed"
               ? mode === "dark"
                 ? "#94a3b8"
-                : "#57534e"
+                : "#64748b"
               : mode === "dark"
                 ? "#f8fafc"
-                : "#1c1917",
+                : "#15181e",
           "font-size": 11,
           "font-weight": 700,
           ...(st === "cancelled" ? { "text-decoration": "line-through" } : {}),
@@ -1719,13 +1819,30 @@ function renderWorld({ refit = false } = {}) {
     );
 
     if (st === "marching") {
-      g.appendChild(svgNode("rect", { x: -48, y: 34, width: 96, height: 4.5, rx: 2.25, fill: mode === "dark" ? "#334155" : "#dbeafe" }));
-      if (prog) {
-        const pct = Math.max(14, prog.percent);
-        g.appendChild(svgNode("rect", { x: -48, y: 34, width: (96 * pct) / 100, height: 4.5, rx: 2.25, fill: "#2563eb" }));
-      } else {
-        // Indeterminate advancing bar when task is running without explicit plan steps yet
-        g.appendChild(svgNode("rect", { x: -48, y: 34, width: 42, height: 4.5, rx: 2.25, fill: "#2563eb", class: "marching-bar-slide" }));
+      g.appendChild(
+        svgNode("rect", {
+          x: -48,
+          y: 34,
+          width: 96,
+          height: 4.5,
+          rx: 2.25,
+          class: "marching-bar-track",
+          fill: mode === "dark" ? "#2a3750" : "#d6e2f7",
+        }),
+      );
+      const pct = prog ? Math.min(100, Math.max(0, prog.percent)) : 0;
+      if (pct > 0) {
+        g.appendChild(
+          svgNode("rect", {
+            x: -48,
+            y: 34,
+            width: (96 * pct) / 100,
+            height: 4.5,
+            rx: 2.25,
+            class: "marching-bar-fill",
+            fill: mode === "dark" ? "#4c8dff" : "#2860e1",
+          }),
+        );
       }
     }
 
@@ -1740,9 +1857,15 @@ function renderWorld({ refit = false } = {}) {
     }
 
     g.addEventListener("click", () => openTask(task));
-    g.addEventListener("mouseenter", (e) => showTaskTooltip(task, prov, e));
+    g.addEventListener("mouseenter", (e) => {
+      setHoveredNode(task.id);
+      showTaskTooltip(task, prov, e);
+    });
     g.addEventListener("mousemove", moveTooltip);
-    g.addEventListener("mouseleave", hideTooltip);
+    g.addEventListener("mouseleave", () => {
+      clearHoveredNode(task.id);
+      hideTooltip();
+    });
     landmarkLayer.appendChild(g);
   }
   root.appendChild(landmarkLayer);
@@ -2176,6 +2299,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearTimeout(noteTimer);
   clearTimeout(wheelCommitTimer);
+  if (tooltipRaf) cancelAnimationFrame(tooltipRaf);
   cancelActiveFlip();
   stopInertia();
   const vp = viewportEl.value;
@@ -2194,86 +2318,88 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="stageEl" class="realm-stage" :data-map-mode="mapMode">
-    <!-- Floating Top HUD -->
-    <header class="hud-top">
-      <div class="hud-group">
-        <div class="hud-glass realm-badge">
-          <span class="realm-crest">图</span>
-          <div class="realm-meta">
-            <div class="realm-name">{{ group?.name || "群聊疆域图" }}</div>
-            <div class="realm-sub">{{ provinces.length }} 州 · {{ stats.juns }} 郡 · {{ stats.all }} 城</div>
+    <!-- Floating Top HUD & Urgent Beacon Stack (flow-stacked so beacons never collide with wrapped HUD) -->
+    <div class="hud-chrome">
+      <header class="hud-top">
+        <div class="hud-group hud-left">
+          <div class="hud-glass realm-badge">
+            <span class="realm-crest">图</span>
+            <div class="realm-meta">
+              <div class="realm-name">{{ group?.name || "群聊疆域图" }}</div>
+              <div class="realm-sub">{{ provinces.length }} 州 · {{ stats.juns }} 郡 · {{ stats.all }} 城</div>
+            </div>
+          </div>
+
+          <div v-if="stats.all" class="hud-glass filter-bar" role="tablist" aria-label="任务筛选">
+            <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'all' }" :aria-selected="activeFilter === 'all'" @click="setFilter('all')">
+              全部 <span class="cnt">{{ stats.all }}</span>
+            </button>
+            <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'active' }" :aria-selected="activeFilter === 'active'" @click="setFilter('active')">
+              <i class="dot info"></i>进行中 <span class="cnt">{{ stats.active }}</span>
+            </button>
+            <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'attention' }" :aria-selected="activeFilter === 'attention'" @click="setFilter('attention')">
+              <i class="dot warn"></i>待我处理 <span class="cnt">{{ stats.attention }}</span>
+            </button>
+            <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'waiting' }" :aria-selected="activeFilter === 'waiting'" @click="setFilter('waiting')">
+              <i class="dot muted"></i>等待中 <span class="cnt">{{ stats.waiting }}</span>
+            </button>
+            <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'ended' }" :aria-selected="activeFilter === 'ended'" @click="setFilter('ended')">
+              <i class="dot ok"></i>已结束 <span class="cnt">{{ stats.ended }}</span>
+            </button>
           </div>
         </div>
 
-        <div v-if="stats.all" class="hud-glass filter-bar" role="tablist" aria-label="任务筛选">
-          <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'all' }" :aria-selected="activeFilter === 'all'" @click="setFilter('all')">
-            全部 <span class="cnt">{{ stats.all }}</span>
+        <div class="hud-group hud-actions">
+          <button type="button" class="hud-btn" title="搜索任务与内容 (Ctrl+K)" aria-label="搜索任务" @click="emit('open-search')">
+            <Icon name="search" :size="13" />
+            <span class="btn-label">搜索</span>
+            <kbd class="shortcut-kbd">Ctrl K</kbd>
           </button>
-          <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'active' }" :aria-selected="activeFilter === 'active'" @click="setFilter('active')">
-            <i class="dot info"></i>进行中 <span class="cnt">{{ stats.active }}</span>
+          <button
+            type="button"
+            class="hud-btn primary-toggle"
+            :class="{ active: fullscreen }"
+            :title="fullscreen ? '展开群聊窗口' : '收起群聊，全屏显示疆域图'"
+            :aria-pressed="fullscreen"
+            @click="emit('toggle-fullscreen')"
+          >
+            <Icon :name="fullscreen ? 'panel' : 'maximize'" :size="13" />
+            <span>{{ fullscreen ? "显示群聊" : "全屏显示" }}</span>
           </button>
-          <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'attention' }" :aria-selected="activeFilter === 'attention'" @click="setFilter('attention')">
-            <i class="dot warn"></i>待我处理 <span class="cnt">{{ stats.attention }}</span>
+          <button type="button" class="hud-btn" title="切换浅色星图 / 暗夜沙盘" @click="toggleMapMode">
+            <Icon :name="mapMode === 'dark' ? 'sun' : 'moon'" :size="13" />
+            <span class="btn-label">{{ mapMode === "dark" ? "浅色" : "暗夜" }}</span>
           </button>
-          <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'waiting' }" :aria-selected="activeFilter === 'waiting'" @click="setFilter('waiting')">
-            <i class="dot muted"></i>等待中 <span class="cnt">{{ stats.waiting }}</span>
+          <button type="button" class="hud-btn" title="全览居中" aria-label="全览居中" @click="resetFit">
+            <svg class="fit-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="7" />
+              <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+            </svg>
           </button>
-          <button type="button" role="tab" class="filter-btn" :class="{ active: activeFilter === 'ended' }" :aria-selected="activeFilter === 'ended'" @click="setFilter('ended')">
-            <i class="dot ok"></i>已结束 <span class="cnt">{{ stats.ended }}</span>
+          <button type="button" class="hud-btn" title="收起工作面板" aria-label="收起工作面板" @click="emit('close')">
+            <Icon name="close" :size="14" />
           </button>
         </div>
-      </div>
+      </header>
 
-      <div class="hud-group hud-actions">
-        <button type="button" class="hud-btn" title="搜索任务与内容 (Ctrl+K)" aria-label="搜索任务" @click="emit('open-search')">
-          <Icon name="search" :size="13" />
-          <span class="btn-label">搜索</span>
-          <kbd class="shortcut-kbd">Ctrl K</kbd>
-        </button>
-        <button
-          type="button"
-          class="hud-btn primary-toggle"
-          :class="{ active: fullscreen }"
-          :title="fullscreen ? '展开群聊窗口' : '收起群聊，全屏显示疆域图'"
-          :aria-pressed="fullscreen"
-          @click="emit('toggle-fullscreen')"
-        >
-          <Icon :name="fullscreen ? 'panel' : 'maximize'" :size="13" />
-          <span>{{ fullscreen ? "显示群聊" : "全屏显示" }}</span>
-        </button>
-        <button type="button" class="hud-btn" title="切换宣纸舆图 / 暗夜沙盘" @click="toggleMapMode">
-          <Icon :name="mapMode === 'dark' ? 'sun' : 'moon'" :size="13" />
-          <span class="btn-label">{{ mapMode === "dark" ? "宣纸" : "暗夜" }}</span>
-        </button>
-        <button type="button" class="hud-btn" title="全览居中" aria-label="全览居中" @click="resetFit">
-          <svg class="fit-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="7" />
-            <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
-          </svg>
-        </button>
-        <button type="button" class="hud-btn" title="收起工作面板" aria-label="收起工作面板" @click="emit('close')">
-          <Icon name="close" :size="14" />
+      <!-- Urgent Tasks (待我处理) -->
+      <div v-if="beaconTasks.length" class="beacon-stack">
+        <div v-for="item in visibleBeacons" :key="item.task.id" class="beacon-toast">
+          <span class="beacon-flame-icon">🔥</span>
+          <div class="beacon-body">
+            <div class="beacon-kicker">{{ item.prov?.name }} · {{ taskLabel(item.task.status) }}</div>
+            <div class="beacon-title">{{ item.task.fullTitle }}</div>
+            <div class="beacon-desc">{{ item.task.intel }}</div>
+          </div>
+          <div class="beacon-actions">
+            <button type="button" class="mini-btn" @click="flyToTask(item.task.id)">定位</button>
+            <button type="button" class="mini-btn primary" @click="openTask(item.task)">查看</button>
+          </div>
+        </div>
+        <button v-if="beaconTasks.length > 3" type="button" class="hud-btn beacon-more" @click="beaconsExpanded = !beaconsExpanded">
+          {{ beaconsExpanded ? "收起多余提醒" : `还有 ${beaconTasks.length - 3} 个待处理任务` }}
         </button>
       </div>
-    </header>
-
-    <!-- Urgent Tasks (待我处理) -->
-    <div v-if="beaconTasks.length" class="beacon-stack">
-      <div v-for="item in visibleBeacons" :key="item.task.id" class="beacon-toast">
-        <span class="beacon-flame-icon">🔥</span>
-        <div class="beacon-body">
-          <div class="beacon-kicker">{{ item.prov?.name }} · {{ taskLabel(item.task.status) }}</div>
-          <div class="beacon-title">{{ item.task.fullTitle }}</div>
-          <div class="beacon-desc">{{ item.task.intel }}</div>
-        </div>
-        <div class="beacon-actions">
-          <button type="button" class="mini-btn" @click="flyToTask(item.task.id)">定位</button>
-          <button type="button" class="mini-btn primary" @click="openTask(item.task)">查看</button>
-        </div>
-      </div>
-      <button v-if="beaconTasks.length > 3" type="button" class="hud-btn beacon-more" @click="beaconsExpanded = !beaconsExpanded">
-        {{ beaconsExpanded ? "收起多余提醒" : `还有 ${beaconTasks.length - 3} 个待处理任务` }}
-      </button>
     </div>
 
     <!-- Focused Chain Banner -->
@@ -2299,9 +2425,9 @@ onBeforeUnmount(() => {
 
     <!-- Hover Intel Tooltip -->
     <div
+      ref="tooltipEl"
       class="intel-tooltip"
       :class="{ show: tooltip.show }"
-      :style="{ left: tooltip.x + 'px', top: tooltip.y + 'px' }"
     >
       <div class="tt-head">
         <span class="tt-prov">{{ tooltip.prov }}</span>
@@ -2361,36 +2487,40 @@ onBeforeUnmount(() => {
   overflow: hidden;
   overscroll-behavior: none;
   touch-action: none;
+  container-type: inline-size;
   color: var(--rm-text);
   background:
-    radial-gradient(ellipse at 50% 45%, rgba(255, 252, 244, 0.55), transparent 65%),
-    radial-gradient(ellipse at 50% 50%, transparent 58%, rgba(105, 86, 58, 0.14) 100%),
+    radial-gradient(ellipse 74% 64% at 50% 42%, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0) 68%),
+    radial-gradient(ellipse 88% 76% at 16% 12%, rgba(40, 96, 225, 0.05) 0%, transparent 56%),
+    radial-gradient(ellipse 84% 72% at 86% 88%, rgba(99, 102, 241, 0.048) 0%, transparent 58%),
+    radial-gradient(ellipse at 50% 50%, transparent 56%, rgba(100, 116, 139, 0.13) 100%),
     var(--rm-bg-void);
 }
 
 .realm-stage[data-map-mode="light"] {
-  --rm-bg-void: #e6decb;
-  --rm-bg-fog: rgba(138, 121, 93, 0.05);
-  --rm-fog-stroke: rgba(120, 102, 74, 0.14);
-  --rm-hud-bg: rgba(252, 249, 242, 0.92);
-  --rm-hud-solid: #fcf9f2;
-  --rm-hud-border: rgba(120, 102, 74, 0.26);
-  --rm-hud-hover: rgba(120, 102, 74, 0.09);
-  --rm-text: #1c1917;
-  --rm-text-2: #44403c;
-  --rm-muted: #78716c;
-  --rm-shadow: 0 8px 24px rgba(41, 37, 36, 0.14);
-  --rm-accent: #2563eb;
+  --rm-bg-void: #eef2f7;
+  --rm-bg-fog: rgba(100, 116, 139, 0.055);
+  --rm-fog-stroke: rgba(100, 116, 139, 0.14);
+  --rm-hud-bg: rgba(255, 255, 255, 0.88);
+  --rm-hud-solid: #ffffff;
+  --rm-hud-border: rgba(148, 163, 184, 0.34);
+  --rm-hud-hover: rgba(40, 96, 225, 0.07);
+  --rm-plate-hover: #f5f8ff;
+  --rm-text: #15181e;
+  --rm-text-2: #4a5060;
+  --rm-muted: #7a8090;
+  --rm-shadow: 0 6px 20px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --rm-accent: #2860e1;
   --rm-warn: #c2510c;
-  --rm-warn-soft: #fff2de;
-  --rm-warn-border: #e7a955;
+  --rm-warn-soft: #fff4e5;
+  --rm-warn-border: #eab367;
   --rm-ok: #15803d;
   --rm-ok-soft: #e6f6ec;
-  --rm-road-base: #57534e;
-  --rm-road-glow: #2563eb;
+  --rm-road-base: #64748b;
+  --rm-road-glow: #2860e1;
   --rm-road-retry: #d97706;
   --rm-road-relay: #be185d;
-  --rm-ink-border: #2c2620;
+  --rm-ink-border: #1e293b;
 }
 
 .realm-stage[data-map-mode="dark"] {
@@ -2401,6 +2531,7 @@ onBeforeUnmount(() => {
   --rm-hud-solid: #131c2e;
   --rm-hud-border: rgba(148, 163, 184, 0.22);
   --rm-hud-hover: rgba(255, 255, 255, 0.08);
+  --rm-plate-hover: #17233a;
   --rm-text: #f1f5f9;
   --rm-text-2: #cbd5e1;
   --rm-muted: #8b9bb4;
@@ -2458,18 +2589,26 @@ onBeforeUnmount(() => {
 }
 .map-empty p { max-width: 340px; margin: 0; color: var(--rm-muted); font-size: 12.5px; line-height: 1.6; }
 
-/* Floating Top HUD */
-.hud-top {
+/* Floating Top HUD & Flow-Stacked Beacons */
+.hud-chrome {
   position: absolute;
   top: 10px;
   left: 12px;
   right: 12px;
   display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 20;
+}
+.hud-top {
+  width: 100%;
+  display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
   pointer-events: none;
-  z-index: 20;
 }
 .hud-group {
   display: flex;
@@ -2478,7 +2617,8 @@ onBeforeUnmount(() => {
   pointer-events: auto;
   flex-wrap: wrap;
 }
-.hud-actions { justify-content: flex-end; }
+.hud-left { min-width: 0; flex: 1 1 auto; }
+.hud-actions { justify-content: flex-end; flex: none; flex-wrap: nowrap; }
 .hud-glass {
   display: inline-flex;
   align-items: center;
@@ -2498,7 +2638,7 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   flex: none;
-  background: linear-gradient(135deg, #1d4ed8, #0f766e);
+  background: linear-gradient(135deg, #2860e1, #4f46e5);
   color: #fff;
   font-weight: 800;
   font-size: 12px;
@@ -2569,14 +2709,11 @@ onBeforeUnmount(() => {
 
 /* Urgent Beacon Stack */
 .beacon-stack {
-  position: absolute;
-  top: 56px;
-  left: 12px;
   display: flex;
   flex-direction: column;
   gap: 6px;
   max-width: 300px;
-  z-index: 19;
+  pointer-events: auto;
 }
 .beacon-toast {
   display: flex;
@@ -2724,6 +2861,8 @@ onBeforeUnmount(() => {
 /* Hover Tooltip */
 .intel-tooltip {
   position: absolute;
+  top: 0;
+  left: 0;
   pointer-events: none;
   width: 276px;
   padding: 10px 12px;
@@ -2733,10 +2872,10 @@ onBeforeUnmount(() => {
   box-shadow: var(--rm-shadow);
   z-index: 30;
   opacity: 0;
-  transform: translateY(4px);
-  transition: opacity 0.12s, transform 0.12s;
+  will-change: transform, opacity;
+  transition: opacity 0.12s;
 }
-.intel-tooltip.show { opacity: 1; transform: translateY(0); }
+.intel-tooltip.show { opacity: 1; }
 .tt-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
 .tt-prov { font-size: 10.5px; font-weight: 700; color: var(--rm-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tt-state { padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; flex: none; }
@@ -2744,7 +2883,7 @@ onBeforeUnmount(() => {
 .tt-state.marching { background: rgba(59, 130, 246, 0.18); color: var(--rm-accent); }
 .tt-state.captured { background: var(--rm-ok-soft); color: var(--rm-ok); }
 .tt-state.camped, .tt-state.stopped, .tt-state.cancelled { background: var(--rm-hud-hover); color: var(--rm-muted); }
-.tt-state.sealed { background: rgba(70, 64, 56, 0.22); color: #464038; }
+.tt-state.sealed { background: rgba(100, 116, 139, 0.16); color: #475569; }
 .realm-stage[data-map-mode="dark"] .tt-state.sealed { background: rgba(148, 163, 184, 0.16); color: #94a3b8; }
 .tt-state.failed { background: rgba(220, 38, 38, 0.16); color: #dc2626; }
 .tt-title { font-size: 12.5px; font-weight: 700; margin-bottom: 4px; line-height: 1.35; color: var(--rm-text); }
@@ -2767,11 +2906,11 @@ onBeforeUnmount(() => {
 
 /* SVG Cartographic Layers */
 .realm-stage :deep(.region-fog) { fill: var(--rm-bg-fog); stroke: none; }
-.realm-stage :deep(.region-tile) { transition: filter 0.16s, opacity 0.2s; cursor: pointer; }
-.realm-stage :deep(.region-tile:hover) { filter: brightness(1.08); }
+.realm-stage :deep(.region-tile) { transition: opacity 0.2s; cursor: pointer; }
+.realm-stage :deep(.region-tile:hover),
+.realm-stage :deep(.region-tile.is-hovered) { fill: var(--tile-hover); stroke: var(--tile-hover-stroke); }
 .realm-stage :deep(.region-tile.dimmed) { opacity: 0.2; }
 .realm-stage :deep(.region-tile.tile-cancelled) { opacity: 0.72; }
-.realm-stage :deep(.region-tile.selected-bot) { filter: brightness(1.06); }
 
 .realm-stage :deep(.jun-inner-ribbon) { fill: none; stroke-width: 11; stroke-linejoin: round; stroke-linecap: round; opacity: 0.24; pointer-events: none; }
 .realm-stage :deep(.zhou-inner-ribbon) { fill: none; stroke-width: 22; stroke-linejoin: round; stroke-linecap: round; opacity: 0.26; pointer-events: none; }
@@ -2803,10 +2942,13 @@ onBeforeUnmount(() => {
 .realm-stage :deep(.city-hit.dimmed),
 .realm-stage :deep(.capital-hit.dimmed) { opacity: 0.2; }
 .realm-stage :deep(.city-hit.city-cancelled) { opacity: 0.78; }
-.realm-stage :deep(.city-hit:hover .city-glyph),
-.realm-stage :deep(.capital-hit:hover .city-glyph) { transform: scale(1.1); }
-.realm-stage :deep(.city-glyph) { transform-box: fill-box; transform-origin: center; transition: transform 0.14s; }
-.realm-stage :deep(.piece-lid.turning) { filter: drop-shadow(2px 4px 2px #48382244); }
+.realm-stage :deep(.city-hit:hover .city-castle),
+.realm-stage :deep(.city-hit.is-hovered .city-castle) { fill: var(--castle-hover); }
+.realm-stage :deep(.city-hit:hover .city-plate),
+.realm-stage :deep(.city-hit.is-hovered .city-plate) { stroke: var(--rm-accent); fill: var(--rm-plate-hover); }
+.realm-stage :deep(.capital-hit:hover .capital-plate:not(.focused-plate)),
+.realm-stage :deep(.capital-hit.is-hovered .capital-plate:not(.focused-plate)) { fill: var(--rm-plate-hover); }
+.realm-stage :deep(.piece-lid.turning) { filter: drop-shadow(2px 4px 2px rgba(15, 23, 42, 0.22)); }
 
 @media (prefers-reduced-motion: no-preference) {
   .realm-stage :deep(.beacon-ring),
@@ -2818,9 +2960,6 @@ onBeforeUnmount(() => {
   }
   .realm-stage :deep(.marching-frontier-outline) {
     animation: rm-march-dash 1.4s steps(20, end) infinite;
-  }
-  .realm-stage :deep(.marching-bar-slide) {
-    animation: rm-bar-slide 1.4s ease-in-out infinite alternate;
   }
   .realm-stage :deep(.expand-ring) {
     transform-box: fill-box;
@@ -2849,7 +2988,6 @@ onBeforeUnmount(() => {
   .realm-stage.is-interacting :deep(.marching-ring),
   .realm-stage.is-interacting :deep(.capital-pulse-ring),
   .realm-stage.is-interacting :deep(.marching-frontier-outline),
-  .realm-stage.is-interacting :deep(.marching-bar-slide),
   .realm-stage.is-interacting :deep(.march-road) {
     animation-play-state: paused;
   }
@@ -2862,10 +3000,6 @@ onBeforeUnmount(() => {
 @keyframes rm-ring-pulse {
   0% { transform: scale(0.88); opacity: 0.9; }
   100% { transform: scale(1.48); opacity: 0; }
-}
-@keyframes rm-bar-slide {
-  0% { transform: translateX(0); }
-  100% { transform: translateX(54px); }
 }
 @keyframes rm-vanish {
   0% { opacity: 0.88; transform: scale(1); }
@@ -2880,6 +3014,9 @@ onBeforeUnmount(() => {
   100% { filter: brightness(1); }
 }
 
+@container (max-width: 1060px) {
+  .shortcut-kbd, .btn-label { display: none; }
+}
 @media (max-width: 960px) {
   .shortcut-kbd, .btn-label { display: none; }
 }
@@ -2897,11 +3034,11 @@ onBeforeUnmount(() => {
   }
 }
 @media (max-width: 767px) {
-  .hud-top { top: 8px; left: 8px; right: 8px; gap: 6px; }
+  .hud-chrome { top: 8px; left: 8px; right: 8px; gap: 6px; }
   .realm-badge { padding: 4px 8px; }
   .realm-name { max-width: 112px; font-size: 12px; }
   .filter-bar { max-width: calc(100vw - 16px); overflow-x: auto; scrollbar-width: none; }
-  .beacon-stack { top: 96px; left: 8px; max-width: calc(100% - 16px); }
+  .beacon-stack { max-width: 100%; }
   .zoom-box button { width: 38px; height: 36px; min-height: 36px; font-size: 16px; }
   .legend-card { display: none; }
 }

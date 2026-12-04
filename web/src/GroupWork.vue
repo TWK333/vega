@@ -173,9 +173,8 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
   </aside>
 </template>
 <style scoped>
-.group-work { display: flex; flex-direction: column; flex: none; min-width: 0; min-height: 0; width: clamp(340px, 48%, 820px); border-left: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
-.group-work.map-main { flex: 1; width: auto; min-width: 0; }
-.group-work.map-main.fullscreen { flex: 1; width: 100%; border-left: 0; }
+.group-work { display: flex; flex-direction: column; flex: none; min-width: 0; min-height: 0; width: clamp(400px, 58%, 1120px); max-width: calc(100% - 340px); border-left: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
+.group-work.map-main.fullscreen { flex: 1; width: 100%; max-width: none; border-left: 0; }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
 .panel-search-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text-2); font-size: 12px; font-weight: 500; }
@@ -191,6 +190,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
 .panel-scroll.detail :deep(.detail-foot:not(:has(button, .hint))) { display: none; }
 .access-note { flex: none; align-items: center; margin: 0; padding: 10px 16px 0; }
 .panel-scroll.detail:has(.task-detail.browser-mode) .access-note { padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
+@media (min-width: 1100px) { :global(.group-body:has(.group-panel)) .group-work:not(.fullscreen) { max-width: calc(100% - 620px); } }
 @media (max-width: 960px) { .shortcut-kbd { display: none; } }
-@media (max-width: 767px) { .group-work, .group-work.map-main { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; left: 0; width: 100%; border-left: 0; box-shadow: var(--sh-lg); } }
+@media (max-width: 767px) { .group-work, .group-work.map-main { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; left: 0; width: 100%; max-width: none; border-left: 0; box-shadow: var(--sh-lg); } }
 </style>

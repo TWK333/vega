@@ -83,7 +83,7 @@ function rgbaOf(hex, alpha) {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-/** Derive light (宣纸) and dark (暗夜) province/capital palettes directly from a bot's signature hex color. */
+/** Derive light (浅色星图) and dark (暗夜沙盘) province/capital palettes directly from a bot's signature hex color. */
 export function buildProvincePalette(rawHex) {
   const { r, g, b } = hexToRgb(rawHex);
   const hsl = rgbToHsl(r, g, b);
@@ -91,16 +91,18 @@ export function buildProvincePalette(rawHex) {
   // Normalize very dark or very bright bot colors so borders, text and territory washes stay crisp & legible.
   const baseLight = neutral ? "#4b5563" : hslToHex(hsl.h, Math.min(0.84, Math.max(0.42, hsl.s)), Math.min(0.48, Math.max(0.32, hsl.l)));
   const baseDark = neutral ? "#94a3b8" : hslToHex(hsl.h, Math.min(0.88, Math.max(0.55, hsl.s)), Math.min(0.68, Math.max(0.54, hsl.l)));
-  const deepTextLight = neutral ? "#1f2937" : hslToHex(hsl.h, Math.min(0.82, Math.max(0.45, hsl.s)), 0.27);
+  const deepTextLight = neutral ? "#1e293b" : hslToHex(hsl.h, Math.min(0.82, Math.max(0.45, hsl.s)), 0.27);
   const brightTextDark = neutral ? "#e2e8f0" : hslToHex(hsl.h, Math.min(0.92, Math.max(0.62, hsl.s)), 0.82);
 
-  // Capital ground stays clearly in the bot's own color family: a luminous silk core tapering smoothly to a richer edge.
-  const capitalLightFill = mixHex("#fbf6ea", baseLight, neutral ? 0.16 : 0.14);
-  const capitalLightCore = mixHex("#fffdf7", baseLight, neutral ? 0.06 : 0.07);
-  const capitalLightEdge = mixHex("#f2ead8", baseLight, neutral ? 0.28 : 0.32);
+  // Capital ground stays clearly in the bot's own color family on a cool porcelain base harmonized with Vega UI.
+  const capitalLightFill = mixHex("#f8fafc", baseLight, neutral ? 0.14 : 0.12);
+  const capitalLightCore = mixHex("#ffffff", baseLight, neutral ? 0.04 : 0.05);
+  const capitalLightEdge = mixHex("#edf2f7", baseLight, neutral ? 0.24 : 0.28);
+  const capitalLightHover = mixHex("#ffffff", baseLight, neutral ? 0.16 : 0.19);
   const capitalDarkFill = rgbaOf(baseDark, 0.32);
   const capitalDarkCore = rgbaOf(baseDark, 0.42);
   const capitalDarkEdge = rgbaOf(baseDark, 0.14);
+  const capitalDarkHover = rgbaOf(baseDark, 0.46);
 
   return {
     light: {
@@ -111,6 +113,7 @@ export function buildProvincePalette(rawHex) {
       capitalFill: capitalLightFill,
       capitalCore: capitalLightCore,
       capitalEdge: capitalLightEdge,
+      capitalHoverFill: capitalLightHover,
       capitalStroke: baseLight,
     },
     dark: {
@@ -121,6 +124,7 @@ export function buildProvincePalette(rawHex) {
       capitalFill: capitalDarkFill,
       capitalCore: capitalDarkCore,
       capitalEdge: capitalDarkEdge,
+      capitalHoverFill: capitalDarkHover,
       capitalStroke: brightTextDark,
     },
   };
@@ -145,21 +149,27 @@ export function buildJunPaletteForBot(rawHex, variantIndex = 0) {
   const off = JUN_HARMONY_OFFSETS[variantIndex % JUN_HARMONY_OFFSETS.length];
 
   if (neutral) {
-    const lightShades = ["#cfd5df", "#c5cdd8", "#d7dbe2", "#bfc8d6", "#d2d6dc", "#c9d0da", "#dadce0"];
+    const lightShades = ["#dbe2ec", "#d2dbe8", "#e1e7f0", "#cbd5e4", "#dde3ec", "#d6dfe9", "#e4e9f1"];
     const darkAlphas = [0.22, 0.26, 0.19, 0.28, 0.23, 0.25, 0.20];
+    const lightFill = lightShades[variantIndex % lightShades.length];
+    const darkAlpha = darkAlphas[variantIndex % darkAlphas.length];
     return {
       light: {
-        fill: lightShades[variantIndex % lightShades.length],
+        fill: lightFill,
+        hoverFill: mixHex(lightFill, "#ffffff", 0.36),
         ribbon: "#64748b",
         stroke: "#475569",
         castle: "#334155",
+        castleHover: "#2860e1",
         label: "#1e293b",
       },
       dark: {
-        fill: `rgba(148, 163, 184, ${darkAlphas[variantIndex % darkAlphas.length]})`,
+        fill: `rgba(148, 163, 184, ${darkAlpha})`,
+        hoverFill: `rgba(148, 163, 184, ${Math.min(0.46, darkAlpha + 0.14)})`,
         ribbon: "#94a3b8",
         stroke: "#cbd5e1",
         castle: "#64748b",
+        castleHover: "#93c5fd",
         label: "#e2e8f0",
       },
     };
@@ -172,17 +182,21 @@ export function buildJunPaletteForBot(rawHex, variantIndex = 0) {
 
   return {
     light: {
-      fill: mixHex("#efe8d8", toneLight, off.mixLight),
+      fill: mixHex("#f1f5f9", toneLight, off.mixLight),
+      hoverFill: mixHex("#ffffff", toneLight, Math.min(0.44, off.mixLight + 0.1)),
       ribbon: toneLight,
       stroke: hslToHex(h, s, 0.38),
       castle: hslToHex(h, s, 0.36),
+      castleHover: hslToHex(h, Math.min(0.92, s + 0.08), 0.48),
       label: hslToHex(h, s, 0.28),
     },
     dark: {
       fill: rgbaOf(toneDark, off.alphaDark),
+      hoverFill: rgbaOf(toneDark, Math.min(0.48, off.alphaDark + 0.15)),
       ribbon: toneDark,
       stroke: hslToHex(h, Math.min(0.9, s + 0.08), 0.72),
       castle: hslToHex(h, s, 0.48),
+      castleHover: hslToHex(h, Math.min(0.94, s + 0.08), 0.62),
       label: hslToHex(h, Math.min(0.92, s + 0.08), 0.8),
     },
   };
@@ -190,20 +204,20 @@ export function buildJunPaletteForBot(rawHex, variantIndex = 0) {
 
 export const LIFECYCLE_TERRITORY_TINTS = {
   stopped: {
-    light: { fill: "#d7d2c6", castle: "#64748b", badgeBg: "#64748b", badgeText: "#ffffff" },
-    dark: { fill: "rgba(100, 116, 139, 0.22)", castle: "#64748b", badgeBg: "#475569", badgeText: "#e2e8f0" },
+    light: { fill: "#dde3ec", hoverFill: "#e9eef6", castle: "#64748b", castleHover: "#475569", badgeBg: "#64748b", badgeText: "#ffffff" },
+    dark: { fill: "rgba(100, 116, 139, 0.22)", hoverFill: "rgba(148, 163, 184, 0.35)", castle: "#64748b", castleHover: "#94a3b8", badgeBg: "#475569", badgeText: "#e2e8f0" },
   },
   cancelled: {
-    light: { fill: "#dfd9cc", castle: "#8c8273", badgeBg: "#78716c", badgeText: "#ffffff" },
-    dark: { fill: "rgba(120, 113, 108, 0.16)", castle: "#57534e", badgeBg: "#57534e", badgeText: "#d6d3d1" },
+    light: { fill: "#e4e8ef", hoverFill: "#eef1f6", castle: "#8896a8", castleHover: "#64748b", badgeBg: "#64748b", badgeText: "#ffffff" },
+    dark: { fill: "rgba(120, 130, 145, 0.16)", hoverFill: "rgba(148, 163, 184, 0.28)", castle: "#64748b", castleHover: "#94a3b8", badgeBg: "#475569", badgeText: "#cbd5e1" },
   },
   sealed: {
-    light: { fill: "#a69d8e", castle: "#464038", badgeBg: "#6b1d28", badgeText: "#f5e6c8" },
-    dark: { fill: "rgba(22, 27, 38, 0.78)", castle: "#3f4a5c", badgeBg: "#6b1d28", badgeText: "#e7d4b5" },
+    light: { fill: "#cbd5e1", hoverFill: "#dae2ec", castle: "#475569", castleHover: "#334155", badgeBg: "#6b1d28", badgeText: "#f8fafc" },
+    dark: { fill: "rgba(30, 41, 59, 0.78)", hoverFill: "rgba(51, 65, 85, 0.86)", castle: "#475569", castleHover: "#64748b", badgeBg: "#6b1d28", badgeText: "#f1f5f9" },
   },
   failed: {
-    light: { fill: "#ecc8c4", castle: "#b91c1c", badgeBg: "#dc2626", badgeText: "#ffffff" },
-    dark: { fill: "rgba(220, 38, 38, 0.26)", castle: "#dc2626", badgeBg: "#ef4444", badgeText: "#ffffff" },
+    light: { fill: "#f5d4d8", hoverFill: "#fbe3e6", castle: "#dc2626", castleHover: "#ef4444", badgeBg: "#dc2626", badgeText: "#ffffff" },
+    dark: { fill: "rgba(220, 38, 38, 0.26)", hoverFill: "rgba(239, 68, 68, 0.38)", castle: "#dc2626", castleHover: "#f87171", badgeBg: "#ef4444", badgeText: "#ffffff" },
   },
 };
 

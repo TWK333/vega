@@ -483,7 +483,7 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
       </PageHeader>
       <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
       <div class="group-body">
-        <section class="group-chat" :class="{ 'with-map': mapMode, collapsed: mapFullscreen && mapMode }">
+        <section class="group-chat" :class="{ 'with-work': work && !!group && !panel, collapsed: mapFullscreen && mapMode }">
           <nav v-if="topic" class="group-chat-tabs" aria-label="群聊视图">
             <button type="button" :aria-pressed="!activeTopic && !activeBotId" :aria-busy="historyLoading && switching && !historyKey" @click="chooseView('main')">{{ historyLoading && switching && !historyKey ? '加载主聊天…' : '主聊天' }}</button>
             <button type="button" class="topic-tab" :aria-pressed="activeTopic?.taskId === topic.taskId" :aria-busy="historyLoading && switching && historyKey.startsWith('topic:')" :title="topicTitle" @click="chooseView('topic')"><span>{{ historyLoading && switching && historyKey.startsWith('topic:') ? '加载话题…' : '话题' }}</span><span v-if="topicTitle" class="topic-title">{{ topicTitle }}</span></button>
@@ -580,9 +580,8 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
 .header-avatar { display: inline-grid; width: 24px; height: 24px; border-radius: 6px; overflow: hidden; }
 .group-body { display: flex; flex: 1; min-height: 0; }
 .group-chat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--chat-surface, var(--surface)); }
-.group-chat.with-map { flex: none; width: clamp(296px, 28vw, 396px); max-width: 42%; }
-.group-chat.with-map .chat-column { padding: 12px 14px 8px; }
-.group-chat.with-map .chat-composer { width: calc(100% - 20px); margin: 0 auto 10px; }
+.group-chat.with-work .chat-column { padding: 14px 18px 8px; }
+.group-chat.with-work .chat-composer { width: calc(100% - 28px); margin: 0 auto 10px; }
 .group-chat.collapsed { display: none; }
 .group-chat-tabs { display: flex; flex: none; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); }
 .group-chat-tabs button { min-height: 28px; padding: 0 8px; border-color: transparent; background: transparent; font-size: 12px; }
@@ -648,7 +647,6 @@ legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
   .group-workspace { position: relative; }
 }
 @media (max-width: 767px) {
-  .group-chat.with-map { flex: 1; width: auto; max-width: none; }
   .chat-column { padding: 12px 12px 4px; }
   .chat-composer { width: calc(100% - 16px); margin: 0 8px max(8px, env(safe-area-inset-bottom, 0px)); border-radius: 12px; }
   .composer-input :deep(textarea) { font-size: 16px; }
