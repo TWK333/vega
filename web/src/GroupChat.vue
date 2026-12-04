@@ -21,7 +21,7 @@ const props = defineProps({ api: Function, csrf: String, user: Object, groupId: 
 const emit = defineEmits(["changed", "created", "closed", "open-employee", "open-task", "inspect", "cancel", "read", "task-change", "open-browser", "open-settings"]);
 // Work panel: side-by-side from 768px (GroupWork stops overlaying); drawers stay closed until opened.
 const roomy = () => typeof matchMedia === "function" && matchMedia("(min-width: 768px)").matches;
-const group = ref(null), error = ref(""), sending = ref(false), panel = ref(false), work = ref(roomy()), mapFullscreen = ref(false), workMembers = ref([]), workLoading = ref(false), transcript = ref(null), input = ref(null), fileInput = ref(null);
+const group = ref(null), error = ref(""), sending = ref(false), panel = ref(false), work = ref(roomy()), workMode = ref("territory"), mapFullscreen = ref(false), workMembers = ref([]), workLoading = ref(false), transcript = ref(null), input = ref(null), fileInput = ref(null);
 let errorTimer;
 watch(error, (text) => {
   clearTimeout(errorTimer);
@@ -443,9 +443,28 @@ async function loadWork() {
   finally { workLoading.value = false; }
 }
 function toggleWork() {
-  work.value = !work.value;
-  if (work.value) panel.value = false;
-  else mapFullscreen.value = false;
+  if (work.value && workMode.value === "territory") {
+    returnToMapFullscreen = false;
+    work.value = false;
+    mapFullscreen.value = false;
+    return;
+  }
+  workMode.value = "territory";
+  work.value = true;
+  panel.value = false;
+  if (topic.value) exitTask();
+}
+function toggleStarMap() {
+  if (work.value && workMode.value === "star") {
+    returnToMapFullscreen = false;
+    work.value = false;
+    mapFullscreen.value = false;
+    return;
+  }
+  workMode.value = "star";
+  work.value = true;
+  panel.value = false;
+  if (topic.value) exitTask();
 }
 watch(topic, showTask, { immediate: true, flush: "sync" });
 watch(panel, (open) => { if (open) { returnToMapFullscreen = false; work.value = false; mapFullscreen.value = false; } });
@@ -453,7 +472,7 @@ watch([() => props.groupId, historyKey], ([id], [previousId]) => {
   if (id !== previousId) {
     historyRequest++; historyLoading.value = false; history.value = mainHistory = topicHistory = botHistory = null;
     readSeq = 0; settled = false; baseSeq = 0; newFrom.value = seenSeq(props.user?.id, id); markGone.value = false;
-    group.value = null; panel.value = false; work.value = roomy(); returnToMapFullscreen = false; mapFullscreen.value = false; workMembers.value = []; focusedBotId.value = "";
+    group.value = null; panel.value = false; work.value = roomy(); workMode.value = "territory"; returnToMapFullscreen = false; mapFullscreen.value = false; workMembers.value = []; focusedBotId.value = "";
     topicDrafts.clear(); botDrafts.clear(); showTask(topic.value);
     mainComposer.text = ""; mainComposer.attachments = []; mainComposer.quote = undefined; mainComposer.taskRefs = [];
   }
@@ -489,7 +508,8 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
       <PageHeader :title="group?.name || '群聊'" :subtitle="group ? `${group.users.length} 位用户 · ${group.employees.length} 位热心市民` : ''">
         <template #title-extra><span v-if="group" class="header-avatar"><GroupAvatar :group="group" /></span></template>
         <button type="button" class="sm" :class="{ active: panel }" :aria-expanded="panel" @click="panel = !panel"><Icon name="users" :size="15" /><span class="hide-mobile">群成员与公告</span></button>
-        <button type="button" class="sm" :class="{ active: work }" :aria-expanded="work" @click="toggleWork"><Icon name="globe" :size="15" /><span class="hide-mobile">疆域图</span></button>
+        <button type="button" class="sm" :class="{ active: work && workMode === 'territory' }" :aria-expanded="work && workMode === 'territory'" @click="toggleWork"><Icon name="globe" :size="15" /><span class="hide-mobile">疆域图</span></button>
+        <button type="button" class="sm" :class="{ active: work && workMode === 'star' }" :aria-expanded="work && workMode === 'star'" @click="toggleStarMap"><Icon name="sparkles" :size="15" /><span class="hide-mobile">星空图</span></button>
       </PageHeader>
       <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
       <div class="group-body">
@@ -545,7 +565,7 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
             <p class="composer-hint">{{ activeTopic ? '发送到当前任务话题，同步显示在主聊天 · # 引用任务 · /new 用新任务执行' : activeBot ? `直达「${activeBot.name}」治所 · 发送自动 @ · /new 用新任务执行` : '回复消息、@ 热心市民或 # 引用任务 · /new 用新任务执行' }} · Enter 发送 · Shift + Enter 换行</p>
           </form>
         </section>
-        <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
+        <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
         <aside v-if="panel && group" class="group-panel" aria-label="群成员与公告">
           <section>
             <h3>群公告</h3>
@@ -587,6 +607,8 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
 </template>
 <style scoped>
 .group-workspace { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.group-workspace :deep(.page-header .actions button.active) { border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); background: var(--accent-soft); color: var(--accent-text); }
+.group-workspace :deep(.page-header .actions button.active:hover:not(:disabled)) { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 78%, var(--accent) 22%); color: var(--accent-text); }
 .header-avatar { display: inline-grid; width: 24px; height: 24px; border-radius: 6px; overflow: hidden; }
 .group-body { display: flex; flex: 1; min-height: 0; }
 .group-chat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--chat-surface, var(--surface)); }

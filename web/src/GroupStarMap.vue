@@ -1,0 +1,3614 @@
+<script setup vapor>
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import Icon from "./Icon.vue";
+import { taskDisplayTitle } from "./conversation.js";
+import { resolveChainTitle } from "../../shared/task-chain";
+import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, shortTime, taskLabel } from "./task-status.js";
+import {
+  bannerCounterScale,
+  buildProvinces,
+  capitalNodeId,
+  computeGroupRealmLayout,
+  computeJunAreas,
+  computeProvinceBannerAnchors,
+  fitCartographicText,
+  junIdOf,
+  junLabelCounterScale,
+  mapEdgeLabel,
+  mapStateLabel,
+  mapStateOf,
+  resolveZoomLod,
+} from "./group-map-engine.js";
+import {
+  STAR_CLASSES,
+  STAR_SPACE_THEMES,
+  buildHyperlanes,
+  buildSpaceLayers,
+  buildStarJunColorMap,
+  buildStarRoutes,
+  computeStarFitCamera,
+  disposeSpaceLayers,
+  fogSitePosition,
+  paintSpace,
+  resolveEmpireStarPalette,
+  starMetaForNode,
+} from "./group-star-map-engine.js";
+
+const props = defineProps({
+  group: Object,
+  members: { type: Array, default: () => [] },
+  loading: Boolean,
+  focusedBotId: { type: String, default: "" },
+  fullscreen: Boolean,
+  active: { type: Boolean, default: true },
+  renameChain: Function,
+});
+
+const emit = defineEmits(["select-task", "select-bot", "toggle-fullscreen", "open-search", "close"]);
+
+const stageEl = ref(null);
+const spaceCanvasEl = ref(null);
+const viewportEl = ref(null);
+const svgEl = ref(null);
+const tooltipEl = ref(null);
+const renameInputEl = ref(null);
+
+const activeFilter = ref("all");
+const focusedChainId = ref("");
+const focusedChainName = ref("");
+const showGrid = ref(false);
+const beaconsExpanded = ref(false);
+const statusNote = ref("");
+const renameModal = ref(null);
+const zoomLod = ref("detail");
+const isInteracting = ref(false);
+const pageHidden = ref(typeof document !== "undefined" ? Boolean(document.hidden) : false);
+
+const animationsPaused = computed(() => !props.active || pageHidden.value);
+
+const tooltip = ref({
+  show: false,
+  prov: "",
+  stateText: "",
+  stateKind: "",
+  title: "",
+  intel: "",
+  meta: "",
+  hint: "",
+});
+
+// Camera & interaction state (non-reactive for 60fps gestures)
+const cam = { x: 0, y: 0, scale: 1 };
+const activePointers = new Map(); // pointerId -> { x, y, type }
+let dragPointerId = null;
+let dragPointerType = "mouse";
+let dragMoved = false;
+let dragStart = { x: 0, y: 0, camX: 0, camY: 0 };
+let pinchStart = null;
+let velocity = { vx: 0, vy: 0, lastX: 0, lastY: 0, lastT: 0 };
+let suppressClickUntil = 0;
+let lastTouchAt = 0;
+let inertiaRaf = 0;
+let tooltipRaf = 0;
+let tooltipPos = { x: 0, y: 0 };
+let noteTimer = 0;
+let revealTimer = 0;
+let revealToken = 0;
+
+let spaceLayers = null;
+let resizeObserver = null;
+let cachedStageRect = null;
+let cachedViewportRect = null;
+let viewportRectDirty = true;
+let lastObservedSize = { width: 0, height: 0 };
+
+let cachedWorldRoot = null;
+let cachedBannerScalers = [];
+let cachedJunScalers = [];
+let hoveredNodeId = "";
+let hoveredNodes = { cells: new Map(), hits: new Map() };
+let hoveredJunId = "";
+let hoveredJuns = { cells: new Map(), labels: new Map() };
+let activeHoverEl = null;
+
+let hasFittedOnce = false;
+let hasPlayedReveal = false;
+let lastGroupId = "";
+let previousCells = new Map();
+let previousTaskSnapshot = new Map(); // taskId -> { status, title }
+let lastLayout = null;
+let lastTopologyKey = "";
+let pendingRender = false;
+let pendingRefit = false;
+let pendingFocusSync = false;
+
+function createEmptyRenderIndex() {
+  return {
+    provById: new Map(),
+    empPalById: new Map(),
+    tasksByProv: new Map(),
+    taskById: new Map(),
+    junAreas: new Map(),
+    capitals: new Map(),
+    taskCells: new Map(),
+    junLabels: new Map(),
+    lanes: [],
+    routes: [],
+  };
+}
+let renderIndex = createEmptyRenderIndex();
+
+// =========================================================================
+// Helpers: Seeds, Cell Persistence, Task Formatting & Stats
+// =========================================================================
+function safeSvgId(raw) {
+  return String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+function groupSeedOffset(groupId) {
+  if (!groupId) return 29;
+  let h = 29;
+  for (let i = 0; i < groupId.length; i++) h = (h * 31 + groupId.charCodeAt(i)) % 997;
+  return h || 29;
+}
+
+function loadPersistedCells(groupId) {
+  const map = new Map();
+  if (!groupId || typeof localStorage === "undefined") return map;
+  try {
+    const raw = JSON.parse(localStorage.getItem(`vega:group-map-cells:${groupId}`) || "null");
+    if (raw && typeof raw === "object") {
+      for (const [k, v] of Object.entries(raw)) {
+        if (v && Number.isInteger(v.q) && Number.isInteger(v.r)) map.set(k, { q: v.q, r: v.r });
+      }
+    }
+  } catch {}
+  return map;
+}
+
+function persistCells(groupId, cells) {
+  if (!groupId || typeof localStorage === "undefined") return;
+  try {
+    const obj = {};
+    for (const [k, v] of cells.entries()) obj[k] = { q: v.q, r: v.r };
+    localStorage.setItem(`vega:group-map-cells:${groupId}`, JSON.stringify(obj));
+  } catch {}
+}
+
+function taskNote(task) {
+  if (task.status === "waiting") return task.waiting || "等待补充信息";
+  if (task.status === "approval") return task.approval || "等待主公确认";
+  if (task.status === "failed") return task.error || task.summary || "任务受挫，点开查看详情";
+  if (task.status === "stopped") return task.summary || "任务已手动停止，可点开续做";
+  if (task.status === "cancelled") return task.summary || "任务已取消";
+  if (task.status === "sealed") return task.summary || "任务已封存归档（只读）";
+  return task.summary || task.progress?.at(-1)?.text || task.queueReason || "点击进入任务话题";
+}
+
+function requesterLabel(task) {
+  if (!task.requester) return "";
+  return task.requester.kind === "employee" ? `热心市民「${task.requester.name}」` : task.requester.name || "";
+}
+
+function svgNode(tag, attrs = {}, text = null) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v !== undefined && v !== null) el.setAttribute(k, String(v));
+  }
+  if (text !== null) el.textContent = text;
+  return el;
+}
+
+function setTransientNote(text) {
+  clearTimeout(noteTimer);
+  statusNote.value = text;
+  if (text) {
+    noteTimer = setTimeout(() => {
+      if (statusNote.value === text) statusNote.value = "";
+    }, 3800);
+  }
+}
+
+// =========================================================================
+// Reactive Data Derivations (Real Vega Group & Tasks)
+// =========================================================================
+const provinces = computed(() =>
+  buildProvinces(props.members, props.group?.employees, props.group?.running),
+);
+
+const flatTasks = computed(() => {
+  const out = [];
+  for (const member of props.members || []) {
+    for (const task of member.tasks || []) {
+      const fullTitle = taskDisplayTitle(task);
+      const { starName, spectralClass } = starMetaForNode(task.id);
+      out.push({
+        id: task.id,
+        status: task.status,
+        createdAt: task.createdAt,
+        chainId: task.chainId,
+        chainSeq: task.chainSeq,
+        chainTitle: task.chainTitle || "",
+        parentId: task.parentId,
+        edgeKind: task.edgeKind,
+        canControl: Boolean(task.canControl),
+        requester: task.requester && { id: task.requester.id, kind: task.requester.kind, name: task.requester.name },
+        progressBar: isRunningTask(task.status) ? planProgress(task.plan) : null,
+        provinceId: member.id,
+        fullTitle,
+        shortTitle: fullTitle.length > 13 ? fullTitle.slice(0, 12) + "…" : fullTitle,
+        intel: taskNote(task),
+        mapState: mapStateOf(task.status),
+        starName,
+        spectralClass,
+      });
+    }
+  }
+  return out;
+});
+
+// Deduplicate no-op revision bumps so live animations & camera are undisturbed
+const appearanceKey = computed(() => JSON.stringify([provinces.value, flatTasks.value]));
+const topologyKey = computed(() => JSON.stringify([
+  props.group?.id,
+  provinces.value.map((p) => [p.id, p.seed.q, p.seed.r]),
+  flatTasks.value.map((t) => [t.id, t.provinceId, t.chainId, t.chainSeq, t.parentId, t.createdAt, t.requester?.kind, t.requester?.id]),
+]));
+
+const junMetaById = computed(() => {
+  const grouped = new Map();
+  for (const t of flatTasks.value) {
+    const jid = junIdOf(t);
+    if (!grouped.has(jid)) grouped.set(jid, []);
+    grouped.get(jid).push(t);
+  }
+  const map = new Map();
+  for (const [jid, list] of grouped.entries()) {
+    const title = resolveChainTitle(list, (t) => t.fullTitle);
+    const controllableTask = list.find((t) => t.canControl) || null;
+    map.set(jid, {
+      junId: jid,
+      chainId: list.find((t) => t.chainId)?.chainId || "",
+      title,
+      count: list.length,
+      isChain: list.length > 1,
+      controllableTask,
+    });
+  }
+  return map;
+});
+
+const junNameOf = (task) => junMetaById.value.get(junIdOf(task))?.title || task.fullTitle;
+
+const focusedChainMeta = computed(() => {
+  if (!focusedChainId.value) return null;
+  return junMetaById.value.get(focusedChainId.value) || null;
+});
+
+const stats = computed(() => {
+  let active = 0;
+  let attention = 0;
+  let waiting = 0;
+  let ended = 0;
+  const juns = new Set();
+  for (const t of flatTasks.value) {
+    juns.add(junIdOf(t));
+    if (isRunningTask(t.status)) active++;
+    else if (needsAttention(t.status)) attention++;
+    else if (isWaitingTask(t.status)) waiting++;
+    else if (isEnded(t.status)) ended++;
+  }
+  return { all: flatTasks.value.length, active, attention, waiting, ended, juns: juns.size };
+});
+
+const beaconTasks = computed(() => {
+  const provById = new Map(provinces.value.map((p) => [p.id, p]));
+  return flatTasks.value
+    .filter((t) => t.mapState === "beacon")
+    .map((t) => ({ task: t, prov: provById.get(t.provinceId) }));
+});
+
+const visibleBeacons = computed(() => (beaconsExpanded.value ? beaconTasks.value : beaconTasks.value.slice(0, 3)));
+const totalEndedHidden = computed(() => provinces.value.reduce((sum, p) => sum + (p.endedHidden || 0), 0));
+
+// =========================================================================
+// Viewport Measurement, Space Canvas Paint & Camera Transforms
+// =========================================================================
+function measureViewportRect() {
+  const vp = viewportEl.value;
+  if (!vp) return null;
+  const r = vp.getBoundingClientRect();
+  cachedViewportRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+  viewportRectDirty = false;
+  if (stageEl.value) {
+    const sr = stageEl.value.getBoundingClientRect();
+    cachedStageRect = { left: sr.left, top: sr.top, width: sr.width, height: sr.height };
+  }
+  return cachedViewportRect;
+}
+
+function getViewportRect(force = false) {
+  if (force || viewportRectDirty || !cachedViewportRect || cachedViewportRect.width <= 0) {
+    return measureViewportRect();
+  }
+  return cachedViewportRect;
+}
+
+function markViewportRectDirty() {
+  viewportRectDirty = true;
+}
+
+function repaintSpaceCanvas() {
+  const cv = spaceCanvasEl.value;
+  if (!cv || !spaceLayers) return;
+  const rect = getViewportRect();
+  const width = Math.round(rect?.width || cv.clientWidth || 0);
+  const height = Math.round(rect?.height || cv.clientHeight || 0);
+  if (width <= 0 || height <= 0) return;
+
+  let bgVoid = STAR_SPACE_THEMES.deep.bgVoid;
+  if (stageEl.value && typeof getComputedStyle === "function") {
+    const cssBg = getComputedStyle(stageEl.value).getPropertyValue("--star-bg-void").trim();
+    if (cssBg) bgVoid = cssBg;
+  }
+  paintSpace(cv, cam, spaceLayers, { width, height, bgVoid, theme: "deep" });
+}
+
+function syncZoomLod() {
+  const next = resolveZoomLod(cam.scale, zoomLod.value, !!focusedChainId.value);
+  if (next !== zoomLod.value) zoomLod.value = next;
+}
+
+function syncZoomCompensation(scale = cam.scale) {
+  if (cachedBannerScalers.length) {
+    const inv = bannerCounterScale(scale).toFixed(4);
+    for (const item of cachedBannerScalers) {
+      item.el.setAttribute("transform", `scale(${inv}) translate(${item.ox}, ${item.oy})`);
+    }
+  }
+  if (cachedJunScalers.length) {
+    const junScale = junLabelCounterScale(scale).toFixed(4);
+    for (const item of cachedJunScalers) {
+      item.el.setAttribute("transform", `scale(${junScale})`);
+    }
+  }
+}
+
+function applyTransform() {
+  if (cachedWorldRoot?.isConnected) {
+    cachedWorldRoot.setAttribute(
+      "transform",
+      `translate(${cam.x.toFixed(1)}, ${cam.y.toFixed(1)}) scale(${cam.scale.toFixed(4)})`,
+    );
+  }
+  syncZoomLod();
+  syncZoomCompensation(cam.scale);
+  repaintSpaceCanvas();
+}
+
+function stopInertia() {
+  if (inertiaRaf) {
+    cancelAnimationFrame(inertiaRaf);
+    inertiaRaf = 0;
+  }
+}
+
+function syncSvgAnimationPlayback() {
+  const svg = svgEl.value;
+  if (!svg) return;
+  try {
+    if (animationsPaused.value) svg.pauseAnimations?.();
+    else svg.unpauseAnimations?.();
+  } catch {}
+}
+
+function fitCamera(layout) {
+  const rect = getViewportRect(true);
+  if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  const hasBeacons = beaconTasks.value.length > 0;
+  const insets = {
+    top: stats.value.all > 0 ? 64 : 48,
+    right: 64,
+    bottom: rect.width < 768 ? 52 : 68,
+    left: hasBeacons && rect.width > 980 ? 316 : 48,
+    minScale: 0.42,
+    maxScale: 1.06,
+  };
+  const fitted = computeStarFitCamera(layout?.coords, rect.width, rect.height, insets);
+  cam.x = fitted.x;
+  cam.y = fitted.y;
+  cam.scale = fitted.scale;
+  hasFittedOnce = true;
+  applyTransform();
+  return true;
+}
+
+function flyTo(x, y, targetScale = 1.16) {
+  stopInertia();
+  const rect = getViewportRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return;
+  cam.scale = Math.min(2.4, Math.max(0.45, targetScale));
+  cam.x = rect.width / 2 - x * cam.scale;
+  cam.y = rect.height / 2 - y * cam.scale;
+  applyTransform();
+}
+
+function flyToTask(taskId) {
+  const pos = lastLayout?.coords.get(taskId);
+  if (pos) flyTo(pos.cx, pos.cy, Math.max(cam.scale, 1.15));
+}
+
+function zoomBy(factor) {
+  stopInertia();
+  const rect = getViewportRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return;
+  const mx = rect.width / 2;
+  const my = rect.height / 2;
+  const next = Math.min(2.4, Math.max(0.38, cam.scale * factor));
+  cam.x = mx - (mx - cam.x) * (next / cam.scale);
+  cam.y = my - (my - cam.y) * (next / cam.scale);
+  cam.scale = next;
+  applyTransform();
+}
+
+function resetFit() {
+  stopInertia();
+  focusedChainId.value = "";
+  focusedChainName.value = "";
+  if (lastLayout && syncFilterAndFocus()) {
+    fitCamera(lastLayout);
+  } else {
+    renderWorld({ refit: true });
+  }
+}
+
+// =========================================================================
+// Filter, Chain Focus, Rename Chain & Navigation Emits
+// =========================================================================
+function matchesFilter(task) {
+  if (!task) return false;
+  if (focusedChainId.value && task.chainId !== focusedChainId.value) return false;
+  if (activeFilter.value === "all") return true;
+  if (activeFilter.value === "active") return isRunningTask(task.status);
+  if (activeFilter.value === "attention") return needsAttention(task.status);
+  if (activeFilter.value === "waiting") return isWaitingTask(task.status);
+  if (activeFilter.value === "ended") return isEnded(task.status);
+  return true;
+}
+
+function setFilter(next) {
+  if (activeFilter.value === next) return;
+  activeFilter.value = next;
+  if (!syncFilterAndFocus()) renderWorld({ refit: false });
+}
+
+function focusChain(chainId, chainName) {
+  if (!chainId) return;
+  if (focusedChainId.value === chainId) {
+    focusedChainId.value = "";
+    focusedChainName.value = "";
+  } else {
+    focusedChainId.value = chainId;
+    focusedChainName.value = chainName || junMetaById.value.get(chainId)?.title || chainId;
+  }
+  if (!syncFilterAndFocus()) renderWorld({ refit: false });
+}
+
+function exitChainFocus() {
+  if (!focusedChainId.value) return;
+  focusedChainId.value = "";
+  focusedChainName.value = "";
+  if (!syncFilterAndFocus()) renderWorld({ refit: false });
+}
+
+function openTask(task) {
+  if (performance.now() < suppressClickUntil) return;
+  hideTooltip();
+  emit("select-task", { employeeId: task.provinceId, taskId: task.id, title: task.fullTitle });
+}
+
+function selectBot(provinceId) {
+  if (performance.now() < suppressClickUntil) return;
+  hideTooltip();
+  emit("select-bot", provinceId);
+}
+
+function toggleFullscreen() {
+  emit("toggle-fullscreen");
+}
+
+async function openRenameChainModal(junId) {
+  const meta = junMetaById.value.get(junId);
+  if (!meta?.controllableTask || !props.renameChain) return;
+  hideTooltip();
+  renameModal.value = {
+    junId,
+    chainId: meta.chainId,
+    employeeId: meta.controllableTask.provinceId,
+    taskId: meta.controllableTask.id,
+    count: meta.count,
+    draft: meta.title || "",
+    saving: false,
+    error: "",
+  };
+  await nextTick();
+  renameInputEl.value?.focus();
+  renameInputEl.value?.select();
+}
+
+function closeRenameChainModal() {
+  renameModal.value = null;
+}
+
+async function submitRenameChain() {
+  const modal = renameModal.value;
+  if (!modal || modal.saving || !props.renameChain) return;
+  const nextTitle = String(modal.draft || "").replace(/\s+/g, " ").trim();
+  if (!nextTitle || [...nextTitle].length > 80) {
+    modal.error = "需求名称需要 1–80 字";
+    return;
+  }
+  modal.saving = true;
+  modal.error = "";
+  try {
+    const ok = await props.renameChain({
+      employeeId: modal.employeeId,
+      taskId: modal.taskId,
+      chainId: modal.chainId,
+      chainTitle: nextTitle,
+    });
+    if (ok !== false) {
+      if (focusedChainId.value && focusedChainId.value === modal.chainId) {
+        focusedChainName.value = nextTitle;
+      }
+      renameModal.value = null;
+      setTransientNote(`已统一星区名称「${nextTitle}」`);
+    }
+  } catch (e) {
+    modal.error = e?.message || String(e);
+  } finally {
+    if (renameModal.value) renameModal.value.saving = false;
+  }
+}
+
+// Fast in-place visual sync for filters & chain focus (avoids full SVG wipe)
+function syncFilterAndFocus() {
+  syncZoomLod();
+  if (!cachedWorldRoot?.isConnected || !renderIndex.provById.size) return false;
+  const chainDimmed = !!focusedChainId.value;
+  const matchById = new Map();
+
+  for (const [taskId, entry] of renderIndex.taskCells.entries()) {
+    const matched = matchesFilter(entry.task);
+    matchById.set(taskId, matched);
+    entry.cellEl?.classList.toggle("dimmed", !matched);
+    entry.starEl?.classList.toggle("dimmed", !matched);
+  }
+
+  for (const cap of renderIndex.capitals.values()) {
+    cap.cellEl?.classList.toggle("dimmed", chainDimmed);
+    cap.hitEl?.classList.toggle("dimmed", chainDimmed);
+  }
+
+  for (const entry of renderIndex.junLabels.values()) {
+    const anyMatch = entry.area.tasks.some((t) => matchById.get(t.id));
+    entry.g?.classList.toggle("dimmed", !anyMatch);
+  }
+
+  for (const lane of renderIndex.lanes) {
+    let dimmed = false;
+    if (lane.fog) {
+      dimmed = chainDimmed || activeFilter.value !== "all";
+    } else if (chainDimmed || activeFilter.value !== "all") {
+      const mFrom = matchById.get(lane.fromId);
+      const mTo = matchById.get(lane.toId);
+      dimmed = !mFrom && !mTo;
+    }
+    lane.el?.classList.toggle("dimmed", dimmed);
+  }
+
+  for (const route of renderIndex.routes) {
+    let dimmed = false;
+    if (route.isRelay) {
+      const targetMatch = route.taskIds.length ? matchById.get(route.taskIds[0]) : true;
+      dimmed = chainDimmed || !targetMatch;
+    } else {
+      dimmed = route.taskIds.length > 0 && route.taskIds.every((id) => !matchById.get(id));
+    }
+    route.mainEl?.classList.toggle("dimmed", dimmed);
+    if (route.glowEl) route.glowEl.setAttribute("opacity", dimmed ? "0.06" : "0.32");
+    if (route.tagEl) route.tagEl.setAttribute("opacity", dimmed ? "0.16" : "1");
+    if (route.fleetEl) route.fleetEl.setAttribute("display", dimmed ? "none" : "");
+  }
+  return true;
+}
+
+// Fast in-place sync when focusedBotId changes
+function syncFocusedBot() {
+  if (!cachedWorldRoot?.isConnected || !renderIndex.capitals.size) return false;
+  for (const [provId, entry] of renderIndex.capitals.entries()) {
+    const focused = props.focusedBotId === provId;
+    const pal = entry.empPal;
+    entry.cellEl?.classList.toggle("selected-bot", focused);
+    entry.hitEl?.classList.toggle("active", focused);
+    entry.bannerG?.classList.toggle("focused", focused);
+    if (entry.empireCore) {
+      entry.empireCore.setAttribute("stroke-width", focused ? "3.2" : "2.2");
+    }
+    if (entry.focusRing) {
+      entry.focusRing.setAttribute("display", focused ? "" : "none");
+    }
+    if (entry.plateRect) {
+      entry.plateRect.setAttribute("stroke", focused ? "#ffffff" : pal.border);
+      entry.plateRect.setAttribute("stroke-width", focused ? "1.8" : "1.1");
+    }
+    if (entry.plateSub) {
+      entry.plateSub.textContent = focused
+        ? "已选中 · 发号施令中"
+        : `母星 · ${entry.taskCount} 星系 · 点击发令`;
+    }
+  }
+  return true;
+}
+
+// =========================================================================
+// Hover & Tooltip (Container-Relative, XSS-Safe Declarative Rendering)
+// =========================================================================
+function setHoveredNode(id) {
+  if (hoveredNodeId === id) return;
+  if (hoveredNodeId) clearHoveredNode(hoveredNodeId);
+  hoveredNodeId = id;
+  hoveredNodes.cells.get(id)?.classList.add("is-hovered");
+  hoveredNodes.hits.get(id)?.classList.add("is-hovered");
+}
+
+function clearHoveredNode(id = hoveredNodeId) {
+  if (!id) return;
+  hoveredNodes.cells.get(id)?.classList.remove("is-hovered");
+  hoveredNodes.hits.get(id)?.classList.remove("is-hovered");
+  if (hoveredNodeId === id) hoveredNodeId = "";
+}
+
+function setHoveredJun(jid) {
+  if (hoveredJunId === jid) return;
+  if (hoveredJunId) clearHoveredJun(hoveredJunId);
+  hoveredJunId = jid;
+  for (const cell of hoveredJuns.cells.get(jid) || []) cell.classList.add("is-chain-hovered");
+  hoveredJuns.labels.get(jid)?.classList.add("is-hovered");
+}
+
+function clearHoveredJun(jid = hoveredJunId) {
+  if (!jid) return;
+  for (const cell of hoveredJuns.cells.get(jid) || []) cell.classList.remove("is-chain-hovered");
+  hoveredJuns.labels.get(jid)?.classList.remove("is-hovered");
+  if (hoveredJunId === jid) hoveredJunId = "";
+}
+
+function commitTooltipTransform() {
+  tooltipRaf = 0;
+  const el = tooltipEl.value;
+  if (el) el.style.transform = `translate3d(${tooltipPos.x}px, ${tooltipPos.y}px, 0)`;
+}
+
+function positionTooltip(e, immediate = false) {
+  const sr = cachedStageRect || stageEl.value?.getBoundingClientRect();
+  if (!sr || sr.width <= 0 || sr.height <= 0) return;
+  const tw = 286;
+  const th = 162;
+  let x = e.clientX - sr.left + 16;
+  let y = e.clientY - sr.top + 14;
+  if (x + tw > sr.width - 10) x = Math.max(10, e.clientX - sr.left - tw - 16);
+  if (y + th > sr.height - 10) y = Math.max(10, e.clientY - sr.top - th - 14);
+  tooltipPos.x = Math.round(Math.max(10, Math.min(sr.width - tw - 10, x)));
+  tooltipPos.y = Math.round(Math.max(10, Math.min(sr.height - th - 10, y)));
+  if (immediate) {
+    if (tooltipRaf) {
+      cancelAnimationFrame(tooltipRaf);
+      tooltipRaf = 0;
+    }
+    commitTooltipTransform();
+  } else if (!tooltipRaf) {
+    tooltipRaf = requestAnimationFrame(commitTooltipTransform);
+  }
+}
+
+function showTaskTooltip(task, prov, e) {
+  const req = requesterLabel(task);
+  const when = shortTime(task.createdAt);
+  const seqStr = task.chainSeq ? ` · #${task.chainSeq}` : "";
+  tooltip.value = {
+    show: true,
+    prov: `${task.starName} · ${task.spectralClass.cls} · ${prov?.name || "星域"}${seqStr}`,
+    stateText: mapStateLabel(task.status),
+    stateKind: task.mapState,
+    title: task.fullTitle,
+    intel: task.intel,
+    meta: [req ? `${req} 发起` : "", when].filter(Boolean).join(" · ") || "群聊任务",
+    hint: "点击进入任务话题 ›",
+  };
+  positionTooltip(e, true);
+}
+
+function showCapitalTooltip(prov, provTasks, e) {
+  const activeCnt = provTasks.filter((t) => isRunningTask(t.status)).length;
+  const beaconCnt = provTasks.filter((t) => needsAttention(t.status)).length;
+  const isFocused = props.focusedBotId === prov.id;
+  const meta = starMetaForNode(capitalNodeId(prov.id));
+  tooltip.value = {
+    show: true,
+    prov: `${meta.starName}母星 · ${prov.mine ? "我的热心市民" : `${prov.ownerName || "群成员"}的热心市民`}`,
+    stateText: prov.running ? "回复中" : prov.sleeping ? "睡眠中" : "驻守中",
+    stateKind: prov.running ? "marching" : "captured",
+    title: `${prov.name}星域 · 指挥母星`,
+    intel: provTasks.length
+      ? `辖 ${provTasks.length} 座星系（进行中 ${activeCnt}，待处理 ${beaconCnt}）。点击母星可在左侧过滤该成员全部对话并直接发号施令。`
+      : "尚未派发群聊任务。点击母星可直接在左侧对该成员发号施令，开辟首个星系。",
+    meta: isFocused ? "当前已选中该成员" : "点击母星快速筛选对话",
+    hint: isFocused ? "再次点击返回全群 ›" : "点击发号施令 ›",
+  };
+  positionTooltip(e, true);
+}
+
+function showJunTooltip(area, prov, e) {
+  const meta = junMetaById.value.get(area.junId);
+  const title = meta?.title || area.tasks[0]?.fullTitle || "";
+  const parts = [];
+  if (area.counts.beacon) parts.push(`${area.counts.beacon} 待处理`);
+  if (area.counts.marching) parts.push(`${area.counts.marching} 进行中`);
+  if (area.counts.captured) parts.push(`${area.counts.captured} 已完成`);
+  tooltip.value = {
+    show: true,
+    prov: `${prov?.name || "星域"} · 星区 (${area.counts.total} 星系)`,
+    stateText: area.counts.beacon
+      ? "待处理"
+      : area.counts.marching
+        ? "进行中"
+        : area.counts.captured === area.counts.total
+          ? "已完成"
+          : `${area.counts.captured}/${area.counts.total}`,
+    stateKind: area.dominantState,
+    title,
+    intel: parts.length ? `包含 ${area.counts.total} 个关联任务（${parts.join(" · ")}）。` : `包含 ${area.counts.total} 个关联任务。`,
+    meta: "星区任务链",
+    hint: "点击聚焦航道 ›",
+  };
+  positionTooltip(e, true);
+}
+
+function hideTooltip() {
+  if (tooltipRaf) {
+    cancelAnimationFrame(tooltipRaf);
+    tooltipRaf = 0;
+  }
+  if (tooltip.value.show) tooltip.value.show = false;
+}
+
+function resolveHoverEl(target) {
+  if (!(target instanceof Element)) return null;
+  const el = target.closest("[data-hit-kind]");
+  if (!el || !cachedWorldRoot?.contains(el)) return null;
+  const kind = el.getAttribute("data-hit-kind");
+  if (kind === "route-tag" || kind === "jun-rename") return null;
+  return el;
+}
+
+function clearSvgHover() {
+  activeHoverEl = null;
+  clearHoveredNode();
+  clearHoveredJun();
+  hideTooltip();
+}
+
+function activateSvgHover(el, e) {
+  if (el === activeHoverEl) return;
+  activeHoverEl = el;
+  if (!el) {
+    clearHoveredNode();
+    clearHoveredJun();
+    hideTooltip();
+    return;
+  }
+  if (stageEl.value) {
+    const sr = stageEl.value.getBoundingClientRect();
+    cachedStageRect = { left: sr.left, top: sr.top, width: sr.width, height: sr.height };
+  }
+  const kind = el.getAttribute("data-hit-kind");
+  if (kind === "capital-cell" || kind === "capital-star" || kind === "banner") {
+    const provId = el.getAttribute("data-hit-id") || el.getAttribute("data-map-bot-id") || el.getAttribute("data-empire-banner-id");
+    const prov = provId ? renderIndex.provById.get(provId) : null;
+    if (!prov) {
+      clearSvgHover();
+      return;
+    }
+    clearHoveredJun();
+    setHoveredNode(capitalNodeId(prov.id));
+    showCapitalTooltip(prov, renderIndex.tasksByProv.get(prov.id) || [], e);
+    return;
+  }
+  if (kind === "task-cell" || kind === "star-hit") {
+    const taskId = el.getAttribute("data-hit-id") || el.getAttribute("data-map-task-id");
+    const task = taskId ? renderIndex.taskById.get(taskId) : null;
+    if (!task) {
+      clearSvgHover();
+      return;
+    }
+    clearHoveredJun();
+    setHoveredNode(task.id);
+    showTaskTooltip(task, renderIndex.provById.get(task.provinceId), e);
+    return;
+  }
+  if (kind === "jun-label") {
+    const jid = el.getAttribute("data-map-jun-id");
+    const area = jid ? renderIndex.junAreas.get(jid) : null;
+    if (!area) {
+      clearSvgHover();
+      return;
+    }
+    clearHoveredNode();
+    setHoveredJun(jid);
+    showJunTooltip(area, renderIndex.provById.get(area.provinceId), e);
+  }
+}
+
+function onSvgClick(e) {
+  if (performance.now() < suppressClickUntil) return;
+  const el = e.target instanceof Element ? e.target.closest("[data-hit-kind]") : null;
+  if (!el || !cachedWorldRoot?.contains(el)) return;
+  const kind = el.getAttribute("data-hit-kind");
+
+  if (kind === "jun-rename") {
+    e.stopPropagation();
+    const jid = el.getAttribute("data-rename-jun-id");
+    if (jid) void openRenameChainModal(jid);
+    return;
+  }
+  if (kind === "route-tag") {
+    e.stopPropagation();
+    const chainId = el.getAttribute("data-hit-chain-id");
+    const taskId = el.getAttribute("data-hit-task-id");
+    const task = taskId ? renderIndex.taskById.get(taskId) : null;
+    if (chainId) focusChain(chainId, task ? junNameOf(task) : "");
+    return;
+  }
+  if (kind === "capital-cell" || kind === "capital-star" || kind === "banner") {
+    const provId = el.getAttribute("data-hit-id") || el.getAttribute("data-map-bot-id") || el.getAttribute("data-empire-banner-id");
+    if (provId) selectBot(provId);
+    return;
+  }
+  if (kind === "task-cell" || kind === "star-hit") {
+    const taskId = el.getAttribute("data-hit-id") || el.getAttribute("data-map-task-id");
+    const task = taskId ? renderIndex.taskById.get(taskId) : null;
+    if (task) openTask(task);
+    return;
+  }
+  if (kind === "jun-label") {
+    const jid = el.getAttribute("data-map-jun-id");
+    const area = jid ? renderIndex.junAreas.get(jid) : null;
+    if (!area) return;
+    if (area.chainId) focusChain(area.chainId, junMetaById.value.get(jid)?.title || "");
+    else if (area.tasks[0]) openTask(area.tasks[0]);
+  }
+}
+
+function onSvgMouseOver(e) {
+  if (isInteracting.value) return;
+  activateSvgHover(resolveHoverEl(e.target), e);
+}
+
+function onSvgMouseMove(e) {
+  if (!isInteracting.value && activeHoverEl && tooltip.value.show) positionTooltip(e);
+}
+
+function onSvgMouseLeave() {
+  clearSvgHover();
+}
+
+// =========================================================================
+// Core 9-Layer Stellaris SVG Renderer
+// =========================================================================
+function renderWorld({ refit = false, reveal = false, gained = new Set() } = {}) {
+  const svg = svgEl.value;
+  if (!svg) return;
+
+  const provList = provinces.value;
+  const taskList = flatTasks.value;
+  const seedOffset = groupSeedOffset(props.group?.id);
+
+  if (!provList.length) {
+    svg.innerHTML = "";
+    cachedWorldRoot = null;
+    cachedBannerScalers = [];
+    cachedJunScalers = [];
+    activeHoverEl = null;
+    renderIndex = createEmptyRenderIndex();
+    lastLayout = null;
+    lastTopologyKey = "";
+    repaintSpaceCanvas();
+    return;
+  }
+
+  if (!lastLayout || lastTopologyKey !== topologyKey.value) {
+    lastLayout = computeGroupRealmLayout({ provinces: provList, tasks: taskList, seedOffset, previousCells });
+    lastTopologyKey = topologyKey.value;
+    previousCells = lastLayout.cellAssignments;
+    persistCells(props.group?.id, previousCells);
+  }
+  const layout = lastLayout;
+
+  // Deterministic sector color order by earliest createdAt so adding new tasks preserves existing colors
+  const firstByJun = new Map();
+  for (const t of taskList) {
+    const jid = junIdOf(t);
+    const createdAt = t.createdAt || 0;
+    const prev = firstByJun.get(jid);
+    if (!prev || createdAt < prev.createdAt) firstByJun.set(jid, { jid, createdAt });
+  }
+  const orderedJunIds = [...firstByJun.values()]
+    .sort((a, b) => a.createdAt - b.createdAt || String(a.jid).localeCompare(String(b.jid)))
+    .map((item) => item.jid);
+  const junColors = buildStarJunColorMap(orderedJunIds);
+
+  const empPalById = new Map();
+  provList.forEach((prov, idx) => {
+    empPalById.set(prov.id, resolveEmpireStarPalette(prov, idx));
+  });
+
+  const { byProv, byJun, junBorders, interstate } = layout.borders;
+  const provById = new Map(provList.map((p) => [p.id, p]));
+  const tasksByProv = new Map(provList.map((p) => [p.id, []]));
+  const taskById = new Map();
+  for (const t of taskList) {
+    tasksByProv.get(t.provinceId)?.push(t);
+    taskById.set(t.id, t);
+  }
+
+  const junAreas = computeJunAreas(layout, taskList);
+  const bannerAnchors = computeProvinceBannerAnchors(layout, provList);
+
+  hoveredNodes = { cells: new Map(), hits: new Map() };
+  hoveredJuns = { cells: new Map(), labels: new Map() };
+  hoveredNodeId = "";
+  hoveredJunId = "";
+  activeHoverEl = null;
+  cachedBannerScalers = [];
+  cachedJunScalers = [];
+
+  renderIndex = {
+    provById,
+    empPalById,
+    tasksByProv,
+    taskById,
+    junAreas,
+    capitals: new Map(),
+    taskCells: new Map(),
+    junLabels: new Map(),
+    lanes: [],
+    routes: [],
+  };
+
+  svg.innerHTML = "";
+  const defs = svgNode("defs");
+
+  // Namespaced <defs> IDs (star-*) so zero collision with GroupTerritoryMap.vue!
+  const neon = svgNode("filter", { id: "star-neon", x: "-20%", y: "-20%", width: "140%", height: "140%" });
+  neon.appendChild(svgNode("feGaussianBlur", { stdDeviation: "3.2" }));
+  defs.appendChild(neon);
+
+  const tacGrid = svgNode("pattern", { id: "star-tacGrid", width: "84", height: "84", patternUnits: "userSpaceOnUse" });
+  tacGrid.appendChild(svgNode("path", { d: "M84 0H0V84", fill: "none", stroke: "rgba(120,190,255,0.11)", "stroke-width": "1" }));
+  tacGrid.appendChild(svgNode("circle", { cx: "0", cy: "0", r: "1.3", fill: "rgba(120,190,255,0.34)" }));
+  defs.appendChild(tacGrid);
+
+  // Spectral star radial glows
+  for (const sc of STAR_CLASSES) {
+    const rg = svgNode("radialGradient", { id: `star-glow-${sc.code}` });
+    rg.appendChild(svgNode("stop", { offset: "0", "stop-color": sc.body, "stop-opacity": "0.96" }));
+    rg.appendChild(svgNode("stop", { offset: "0.28", "stop-color": sc.glow, "stop-opacity": "0.45" }));
+    rg.appendChild(svgNode("stop", { offset: "1", "stop-color": sc.glow, "stop-opacity": "0" }));
+    defs.appendChild(rg);
+  }
+
+  // Empire capital radial glows & outer clipPaths
+  for (const prov of provList) {
+    const empPal = empPalById.get(prov.id);
+    const safeId = safeSvgId(prov.id);
+    const cg = svgNode("radialGradient", { id: `star-glow-cap-${safeId}` });
+    cg.appendChild(svgNode("stop", { offset: "0", "stop-color": "#ffffff", "stop-opacity": "0.95" }));
+    cg.appendChild(svgNode("stop", { offset: "0.32", "stop-color": empPal.border, "stop-opacity": "0.52" }));
+    cg.appendChild(svgNode("stop", { offset: "1", "stop-color": empPal.glow, "stop-opacity": "0" }));
+    defs.appendChild(cg);
+
+    const pb = byProv.get(prov.id);
+    if (pb?.cellPaths.length) {
+      const cp = svgNode("clipPath", { id: `star-clip-zhou-${safeId}` });
+      for (const d of pb.cellPaths) cp.appendChild(svgNode("path", { d }));
+      defs.appendChild(cp);
+    }
+  }
+
+  // Sector clipPaths
+  for (const [jid, jb] of byJun.entries()) {
+    if (!jb.cellPaths?.length || jb.isCapital) continue;
+    const cp = svgNode("clipPath", { id: `star-clip-jun-${safeSvgId(jid)}` });
+    for (const d of jb.cellPaths) cp.appendChild(svgNode("path", { d }));
+    defs.appendChild(cp);
+  }
+
+  // Arrow markers (namespaced)
+  const addArrow = (id, color) => {
+    const m = svgNode("marker", {
+      id,
+      viewBox: "0 0 10 10",
+      refX: "8",
+      refY: "5",
+      markerWidth: "5",
+      markerHeight: "5",
+      orient: "auto-start-reverse",
+    });
+    m.appendChild(svgNode("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: color }));
+    defs.appendChild(m);
+  };
+  addArrow("star-arr-main", "#7ab0ff");
+  addArrow("star-arr-retry", "#f59e0b");
+  addArrow("star-arr-relay", "#f472b6");
+
+  svg.appendChild(defs);
+
+  const root = svgNode("g", { id: "starWorldRoot" });
+  svg.appendChild(root);
+  cachedWorldRoot = root;
+
+  if (refit || !hasFittedOnce) {
+    if (!fitCamera(layout)) applyTransform();
+  } else {
+    applyTransform();
+  }
+
+  // Compute galactic centroid for radial reveal delays (safe on empty shapes)
+  const allShapes = [...layout.coords.values()];
+  const center = allShapes.length
+    ? {
+        x: allShapes.reduce((s, v) => s + v.cx, 0) / allShapes.length,
+        y: allShapes.reduce((s, v) => s + v.cy, 0) / allShapes.length,
+      }
+    : { x: 0, y: 0 };
+  const delayOf = (x, y) => `${((Math.hypot(x - center.x, y - center.y) / 520) * 0.5).toFixed(2)}s`;
+
+  // ── Layer 0: Tactical Coordinate Grid ───────────────────────────────────
+  root.appendChild(
+    svgNode("rect", {
+      x: -4800,
+      y: -4800,
+      width: 9600,
+      height: 9600,
+      fill: "url(#star-tacGrid)",
+      class: "tac-grid",
+    }),
+  );
+
+  // ── Layer 1: Unsurveyed Frontier Voronoi Fog + Diamond Probes ───────────
+  const fogLayer = svgNode("g", { "data-layer": "fog" });
+  for (const f of layout.fogShapes) {
+    fogLayer.appendChild(
+      svgNode("path", {
+        d: f.d,
+        class: "cell-fog",
+        opacity: f.fade ? "0.48" : "1",
+      }),
+    );
+    if (!f.fade) {
+      const site = fogSitePosition(f, seedOffset);
+      if (site) {
+        fogLayer.appendChild(
+          svgNode("path", {
+            d: "M0 -5L5 0 0 5 -5 0Z",
+            transform: `translate(${site.x.toFixed(1)} ${site.y.toFixed(1)})`,
+            fill: "rgba(8,14,24,0.9)",
+            stroke: "rgba(150,185,225,0.52)",
+            "stroke-width": "1",
+          }),
+        );
+      }
+    }
+  }
+  root.appendChild(fogLayer);
+
+  // ── Layer 2: Territory Cells (Bot Capitals + Sector-Colored Tasks) ──────
+  const cellLayer = svgNode("g", { "data-layer": "cells" });
+  const chainDimmed = !!focusedChainId.value;
+
+  for (const prov of provList) {
+    const cid = capitalNodeId(prov.id);
+    const shape = layout.coords.get(cid);
+    if (!shape) continue;
+    const empPal = empPalById.get(prov.id);
+    const isFocusedBot = props.focusedBotId === prov.id;
+    const cellEl = svgNode("path", {
+      d: shape.d,
+      fill: empPal.fillTint,
+      stroke: empPal.border,
+      "stroke-width": isFocusedBot ? "1.6" : "0.7",
+      "stroke-opacity": isFocusedBot ? "0.85" : "0.35",
+      class: `star-cell capital-cell rv-cell ${chainDimmed ? "dimmed" : ""} ${isFocusedBot ? "selected-bot" : ""}`,
+      style: `--d:${delayOf(shape.cx, shape.cy)}`,
+      "data-hit-kind": "capital-cell",
+      "data-hit-id": prov.id,
+    });
+    hoveredNodes.cells.set(cid, cellEl);
+    cellLayer.appendChild(cellEl);
+    renderIndex.capitals.set(prov.id, {
+      prov,
+      empPal,
+      taskCount: (tasksByProv.get(prov.id) || []).length,
+      cellEl,
+      hitEl: null,
+      focusRing: null,
+      empireCore: null,
+      bannerG: null,
+      plateRect: null,
+      plateSub: null,
+    });
+  }
+
+  for (const task of taskList) {
+    const shape = layout.coords.get(task.id);
+    if (!shape) continue;
+    const jid = junIdOf(task);
+    const jPal = junColors.get(jid) || { fill: "rgba(59, 130, 246, 0.16)", ribbon: "#3b82f6", stroke: "#7ab0ff", star: "#9cc8ff", label: "#cfe4ff" };
+    const st = task.mapState;
+    const dimmed = !matchesFilter(task);
+    const fillCol =
+      st === "failed"
+        ? "rgba(239, 68, 68, 0.18)"
+        : st === "sealed"
+          ? "rgba(51, 65, 85, 0.24)"
+          : st === "stopped" || st === "cancelled"
+            ? "rgba(100, 116, 139, 0.13)"
+            : jPal.fill;
+
+    const cellEl = svgNode("path", {
+      d: shape.d,
+      fill: fillCol,
+      stroke: fillCol,
+      "stroke-width": "0.65",
+      class: `star-cell rv-cell ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "is-dormant" : ""}`,
+      style: `--d:${delayOf(shape.cx, shape.cy)}`,
+      "data-hit-kind": "task-cell",
+      "data-hit-id": task.id,
+    });
+    hoveredNodes.cells.set(task.id, cellEl);
+    if (!hoveredJuns.cells.has(jid)) hoveredJuns.cells.set(jid, []);
+    hoveredJuns.cells.get(jid).push(cellEl);
+    cellLayer.appendChild(cellEl);
+    renderIndex.taskCells.set(task.id, { task, cellEl, starEl: null });
+  }
+  root.appendChild(cellLayer);
+
+  // ── Layer 3: Glowing Clipped Inner Territory Ribbons ────────────────────
+  const ribbonLayer = svgNode("g", { "pointer-events": "none", "data-layer": "ribbons" });
+  for (const [jid, jb] of byJun.entries()) {
+    if (!jb.outer?.length || jb.isCapital) continue;
+    const jPal = junColors.get(jid);
+    if (!jPal) continue;
+    const g = svgNode("g", { "clip-path": `url(#star-clip-jun-${safeSvgId(jid)})` });
+    g.appendChild(svgNode("path", { d: jb.outer.join(" "), class: "jun-ribbon", stroke: jPal.ribbon }));
+    ribbonLayer.appendChild(g);
+  }
+  for (const prov of provList) {
+    const pb = byProv.get(prov.id);
+    if (!pb?.outer?.length) continue;
+    const empPal = empPalById.get(prov.id);
+    const g = svgNode("g", { "clip-path": `url(#star-clip-zhou-${safeSvgId(prov.id)})` });
+    g.appendChild(svgNode("path", { d: pb.outer.join(" "), class: "empire-ribbon", stroke: empPal.ribbon }));
+    ribbonLayer.appendChild(g);
+  }
+  root.appendChild(ribbonLayer);
+
+  // ── Layer 4: Hyperlanes (Voronoi Adjacent Stars & Frontier Probes) ──────
+  const laneLayer = svgNode("g", { "data-layer": "hyperlanes" });
+  const lanes = buildHyperlanes(layout.coords, layout.fogShapes, { seedOffset });
+  for (const lane of lanes) {
+    let dimmed = false;
+    if (lane.fog) {
+      dimmed = chainDimmed || activeFilter.value !== "all";
+    } else if (chainDimmed || activeFilter.value !== "all") {
+      const tFrom = taskById.get(lane.fromId);
+      const tTo = taskById.get(lane.toId);
+      dimmed = (!tFrom || !matchesFilter(tFrom)) && (!tTo || !matchesFilter(tTo));
+    }
+    const el = svgNode("path", {
+      d: `M ${lane.x1.toFixed(1)} ${lane.y1.toFixed(1)} L ${lane.x2.toFixed(1)} ${lane.y2.toFixed(1)}`,
+      class: `star-lane rv-lane ${lane.fog ? "fog" : ""} ${dimmed ? "dimmed" : ""}`,
+      pathLength: "1",
+      style: `--d:${delayOf((lane.x1 + lane.x2) / 2, (lane.y1 + lane.y2) / 2)}`,
+    });
+    laneLayer.appendChild(el);
+    renderIndex.lanes.push({ ...lane, el });
+  }
+  root.appendChild(laneLayer);
+
+  // ── Layer 5: 3-Tier Shared Fractal Borders ──────────────────────────────
+  const borderLayer = svgNode("g", { "data-layer": "borders" });
+  for (const jbPath of junBorders) {
+    borderLayer.appendChild(
+      svgNode("path", {
+        d: jbPath,
+        class: "star-jun-border",
+        stroke: "rgba(200,225,255,0.42)",
+      }),
+    );
+  }
+  for (const prov of provList) {
+    const pb = byProv.get(prov.id);
+    if (!pb?.outer?.length) continue;
+    const empPal = empPalById.get(prov.id);
+    const outerD = pb.outer.join(" ");
+    const isFocusedBot = props.focusedBotId === prov.id;
+    borderLayer.appendChild(
+      svgNode("path", {
+        d: outerD,
+        class: "star-empire-glow",
+        stroke: empPal.border,
+        filter: "url(#star-neon)",
+      }),
+    );
+    const empireCore = svgNode("path", {
+      d: outerD,
+      class: "star-empire-core",
+      stroke: empPal.border,
+      "stroke-width": isFocusedBot ? "3.2" : "2.2",
+    });
+    borderLayer.appendChild(empireCore);
+    const capEntry = renderIndex.capitals.get(prov.id);
+    if (capEntry) capEntry.empireCore = empireCore;
+  }
+  if (interstate.length) {
+    borderLayer.appendChild(svgNode("path", { d: interstate.join(" "), class: "star-inter-dots" }));
+  }
+  root.appendChild(borderLayer);
+
+  // ── Layer 6: Directed Bézier Task-Chain Routes & Cross-Empire Wormholes ─
+  const routeLayer = svgNode("g", { "data-layer": "routes" });
+  const routes = buildStarRoutes(layout.coords, provList, {
+    tasks: taskList,
+    relays: layout.relays,
+    seedOffset,
+  });
+
+  // Also connect active root tasks directly from their bot capital star so single-task jumps animate
+  const routeList = [...routes];
+  for (const task of taskList) {
+    if (task.parentId && layout.coords.has(task.parentId)) continue;
+    if (task.mapState !== "marching" && task.mapState !== "beacon") continue;
+    const cid = capitalNodeId(task.provinceId);
+    const fromPos = layout.coords.get(cid);
+    const toPos = layout.coords.get(task.id);
+    if (!fromPos || !toPos) continue;
+    const dx = toPos.cx - fromPos.cx;
+    const dy = toPos.cy - fromPos.cy;
+    const dist = Math.hypot(dx, dy) || 1;
+    const x1 = fromPos.cx + (dx / dist) * 18;
+    const y1 = fromPos.cy + (dy / dist) * 18;
+    const x2 = toPos.cx - (dx / dist) * 20;
+    const y2 = toPos.cy - (dy / dist) * 20;
+    const mx0 = (x1 + x2) / 2;
+    const my0 = (y1 + y2) / 2;
+    const curve = task.mapState === "beacon" ? 20 : 14;
+    const cpx = mx0 + (-dy / dist) * curve;
+    const cpy = my0 + (dx / dist) * curve;
+    const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${cpx.toFixed(1)} ${cpy.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    routeList.push({
+      id: `launch:${cid}->${task.id}`,
+      fromId: cid,
+      toId: task.id,
+      provinceId: task.provinceId,
+      chainId: task.chainId || "",
+      junId: junIdOf(task),
+      kind: task.mapState === "beacon" ? "retry" : "attack",
+      isRelay: false,
+      active: true,
+      label: task.mapState === "marching" ? "跃迁中" : taskLabel(task.status),
+      taskIds: [task.id],
+      d,
+      mx: 0.25 * x1 + 0.5 * cpx + 0.25 * x2,
+      my: 0.25 * y1 + 0.5 * cpy + 0.25 * y2,
+    });
+  }
+
+  for (const r of routeList) {
+    const isRetry = r.kind === "retry";
+    const isRelay = r.isRelay;
+    const jPal = junColors.get(r.junId);
+    const empPal = empPalById.get(r.provinceId);
+    const stroke = isRelay ? "var(--star-relay)" : isRetry ? "#f59e0b" : jPal?.stroke || empPal?.border || "#7ab0ff";
+    let dimmed = false;
+    if (isRelay) {
+      const targetTask = taskById.get(r.toId);
+      dimmed = chainDimmed || (targetTask ? !matchesFilter(targetTask) : false);
+    } else {
+      dimmed = r.taskIds.length > 0 && r.taskIds.every((id) => !matchesFilter(taskById.get(id)));
+    }
+
+    const glowEl = svgNode("path", {
+      d: r.d,
+      class: "star-route-glow",
+      stroke,
+      filter: "url(#star-neon)",
+      opacity: dimmed ? "0.06" : "0.32",
+    });
+    routeLayer.appendChild(glowEl);
+
+    const mainEl = svgNode("path", {
+      d: r.d,
+      class: `star-route rv-soft ${isRelay ? "relay" : r.active ? "active" : ""} ${isRetry ? "retry" : ""} ${dimmed ? "dimmed" : ""}`,
+      stroke,
+      "marker-end": isRelay ? "url(#star-arr-relay)" : isRetry ? "url(#star-arr-retry)" : "url(#star-arr-main)",
+    });
+    routeLayer.appendChild(mainEl);
+
+    // Moving fleet chevron along active routes
+    let fleetEl = null;
+    if (r.active) {
+      fleetEl = svgNode("g", { class: "star-fleet", ...(dimmed ? { display: "none" } : {}) });
+      fleetEl.appendChild(svgNode("path", { d: "M-5 -3.6L5 0 -5 3.6 -2.4 0Z", fill: stroke }));
+      fleetEl.appendChild(
+        svgNode("animateMotion", {
+          dur: isRelay ? "3.2s" : "2.6s",
+          repeatCount: "indefinite",
+          path: r.d,
+          rotate: "auto",
+        }),
+      );
+      routeLayer.appendChild(fleetEl);
+    }
+
+    const label = r.label || mapEdgeLabel(r.kind);
+    const pw = Math.max(40, label.length * 10.5 + 16);
+    const clickableChain = Boolean(r.chainId);
+    const tagEl = svgNode("g", {
+      transform: `translate(${r.mx.toFixed(1)}, ${r.my.toFixed(1)})`,
+      class: `star-route-tag rv-soft ${clickableChain ? "clickable" : ""}`,
+      opacity: dimmed ? "0.16" : "1",
+      ...(clickableChain
+        ? {
+            "data-hit-kind": "route-tag",
+            "data-hit-chain-id": r.chainId,
+            "data-hit-task-id": r.toId,
+          }
+        : {}),
+    });
+    tagEl.appendChild(
+      svgNode("rect", {
+        x: (-pw / 2).toFixed(1),
+        y: "-9",
+        width: pw.toFixed(1),
+        height: "18",
+        rx: "3",
+        stroke,
+        "stroke-width": "1.15",
+      }),
+    );
+    tagEl.appendChild(
+      svgNode(
+        "text",
+        {
+          "text-anchor": "middle",
+          y: "3.6",
+          "font-size": "9.8",
+          "font-weight": "700",
+          fill: stroke,
+        },
+        label,
+      ),
+    );
+    routeLayer.appendChild(tagEl);
+
+    renderIndex.routes.push({ ...r, glowEl, mainEl, fleetEl, tagEl });
+  }
+  root.appendChild(routeLayer);
+
+  // ── Layer 7: Star Systems & Bot Capital Star Systems ────────────────────
+  const starLayer = svgNode("g", { "data-layer": "stars" });
+
+  // 7a. Bot Capital Star Systems (指挥母星系)
+  for (const prov of provList) {
+    const cid = capitalNodeId(prov.id);
+    const pos = layout.coords.get(cid);
+    if (!pos) continue;
+    const empPal = empPalById.get(prov.id);
+    const provTasks = tasksByProv.get(prov.id) || [];
+    const isFocusedBot = props.focusedBotId === prov.id;
+    const safeId = safeSvgId(prov.id);
+    const capMeta = starMetaForNode(cid);
+
+    const g = svgNode("g", {
+      transform: `translate(${pos.cx.toFixed(1)}, ${pos.cy.toFixed(1)})`,
+      class: `capital-star-hit ${chainDimmed ? "dimmed" : ""} ${isFocusedBot ? "active" : ""}`,
+      "data-map-bot-id": prov.id,
+      "data-hit-kind": "capital-star",
+    });
+    hoveredNodes.hits.set(cid, g);
+
+    const glyph = svgNode("g", { class: "star-glyph rv-star", style: `--d:${delayOf(pos.cx, pos.cy)}` });
+
+    // Capital nebula glow
+    glyph.appendChild(svgNode("circle", { r: "34", fill: `url(#star-glow-cap-${safeId})`, opacity: prov.sleeping ? "0.55" : "0.95" }));
+
+    // Focus selection ring (toggled cleanly by syncFocusedBot)
+    const focusRing = svgNode("circle", {
+      r: "24",
+      fill: "none",
+      stroke: "#ffffff",
+      "stroke-width": "1.8",
+      "stroke-dasharray": "6 4",
+      class: "star-orbit",
+      ...(isFocusedBot ? {} : { display: "none" }),
+    });
+    glyph.appendChild(focusRing);
+
+    // Running pulse ring
+    if (prov.running) {
+      glyph.appendChild(
+        svgNode("circle", {
+          r: "20",
+          fill: "none",
+          stroke: empPal.border,
+          "stroke-width": "2",
+          class: "star-pulse-ring",
+        }),
+      );
+    }
+
+    // Dual astrolabe command ring
+    glyph.appendChild(
+      svgNode("circle", {
+        r: "16",
+        fill: "none",
+        stroke: empPal.border,
+        "stroke-width": "1.2",
+        "stroke-opacity": "0.68",
+        "stroke-dasharray": "4 3",
+        class: "star-orbit rev",
+      }),
+    );
+
+    // Radiant 4-point capital star flare & core
+    glyph.appendChild(
+      svgNode("path", {
+        d: "M0 -22L2.6 -2.6 22 0 2.6 2.6 0 22 -2.6 2.6 -22 0 -2.6 -2.6Z",
+        fill: "#ffffff",
+        opacity: prov.sleeping ? "0.55" : "0.92",
+      }),
+    );
+    glyph.appendChild(
+      svgNode("circle", {
+        r: "7.5",
+        fill: "#ffffff",
+        stroke: empPal.border,
+        "stroke-width": "2.2",
+      }),
+    );
+    glyph.appendChild(
+      svgNode("circle", {
+        r: "3.2",
+        fill: empPal.crest,
+      }),
+    );
+
+    // Status corner pip for sleeping / running bots
+    if (prov.sleeping) {
+      glyph.appendChild(svgNode("circle", { cx: "16", cy: "-14", r: "7.2", fill: "#475569", stroke: "#0b1422", "stroke-width": "1.2" }));
+      glyph.appendChild(svgNode("text", { x: "16", y: "-10.8", "text-anchor": "middle", fill: "#e2e8f0", "font-size": "8.5", "font-weight": "800" }, "眠"));
+    } else if (prov.running) {
+      glyph.appendChild(svgNode("circle", { cx: "16", cy: "-14", r: "7.2", fill: empPal.border, stroke: "#04121a", "stroke-width": "1.2" }));
+      glyph.appendChild(svgNode("text", { x: "16", y: "-10.8", "text-anchor": "middle", fill: "#04121a", "font-size": "8.5", "font-weight": "800" }, "令"));
+    }
+
+    g.appendChild(glyph);
+
+    // Stellaris Capital Nameplate
+    const capTitle = prov.name.length > 9 ? prov.name.slice(0, 8) + "…" : prov.name;
+    const plateW = Math.max(118, Math.min(164, capTitle.length * 11.5 + 48));
+    const plateRect = svgNode("rect", {
+      x: (-plateW / 2).toFixed(1),
+      y: "20",
+      width: plateW.toFixed(1),
+      height: "28",
+      rx: "4",
+      class: "capital-star-plate",
+      fill: "rgba(7, 14, 26, 0.88)",
+      stroke: isFocusedBot ? "#ffffff" : empPal.border,
+      "stroke-width": isFocusedBot ? "1.8" : "1.1",
+    });
+    g.appendChild(plateRect);
+
+    g.appendChild(
+      svgNode(
+        "text",
+        {
+          x: "0",
+          y: "32.5",
+          "text-anchor": "middle",
+          fill: "#f1f7ff",
+          "font-size": "11",
+          "font-weight": "800",
+          "letter-spacing": "0.04em",
+        },
+        `${capMeta.starName} · ${capTitle}`,
+      ),
+    );
+    const plateSub = svgNode(
+      "text",
+      {
+        x: "0",
+        y: "43.5",
+        "text-anchor": "middle",
+        fill: empPal.text,
+        "font-size": "8.6",
+        "font-weight": "700",
+      },
+      isFocusedBot ? "已选中 · 发号施令中" : `母星 · ${provTasks.length} 星系 · 点击发令`,
+    );
+    g.appendChild(plateSub);
+
+    const capEntry = renderIndex.capitals.get(prov.id);
+    if (capEntry) {
+      capEntry.hitEl = g;
+      capEntry.focusRing = focusRing;
+      capEntry.plateRect = plateRect;
+      capEntry.plateSub = plateSub;
+    }
+    starLayer.appendChild(g);
+  }
+
+  // 7b. Task Star Systems (任务星系)
+  for (const task of taskList) {
+    const pos = layout.coords.get(task.id);
+    if (!pos) continue;
+    const empPal = empPalById.get(task.provinceId) || { border: "#5aa9ff" };
+    const jPal = junColors.get(junIdOf(task)) || { stroke: "#7ab0ff", label: "#cfe4ff" };
+    const sc = task.spectralClass;
+    const st = task.mapState;
+    const dimmed = !matchesFilter(task);
+    const fresh = gained.has(task.id);
+    const isDormant = st === "stopped" || st === "cancelled" || st === "sealed";
+    const isRoot = task.chainSeq === 1 || !task.parentId;
+
+    const g = svgNode("g", {
+      transform: `translate(${pos.cx.toFixed(1)}, ${pos.cy.toFixed(1)})`,
+      class: `star-hit ${dimmed ? "dimmed" : ""} ${isDormant ? "is-dormant" : ""}`,
+      "data-map-task-id": task.id,
+      "data-hit-kind": "star-hit",
+    });
+    hoveredNodes.hits.set(task.id, g);
+    const taskEntry = renderIndex.taskCells.get(task.id);
+    if (taskEntry) taskEntry.starEl = g;
+
+    const glyph = svgNode("g", { class: "star-glyph rv-star", style: `--d:${delayOf(pos.cx, pos.cy)}` });
+
+    // Colonization / completion shockwave on live updates
+    if (fresh) {
+      glyph.appendChild(svgNode("circle", { r: "84", fill: "none", stroke: empPal.border, class: "star-shockwave" }));
+      glyph.appendChild(
+        svgNode("circle", { r: "52", fill: "none", stroke: "#ffffff", class: "star-shockwave", style: "animation-delay:.18s" }),
+      );
+    }
+
+    // Spectral star glow & core
+    const glowR = st === "camped" || isDormant ? 16 : 26;
+    const glowOp = st === "camped" ? "0.45" : isDormant ? "0.34" : "1";
+    glyph.appendChild(svgNode("circle", { r: glowR, fill: `url(#star-glow-${sc.code})`, opacity: glowOp }));
+
+    if (st === "camped") {
+      glyph.appendChild(
+        svgNode("circle", { r: "5.2", fill: "none", stroke: "#8aa2bd", "stroke-width": "1.35", "stroke-dasharray": "2 2.4" }),
+      );
+    } else if (isDormant) {
+      glyph.appendChild(
+        svgNode("circle", {
+          r: "4.8",
+          fill: st === "sealed" ? "#64748b" : "#94a3b8",
+          stroke: st === "sealed" ? "#9f1239" : "#475569",
+          "stroke-width": "1.4",
+          opacity: st === "cancelled" ? "0.65" : "0.85",
+        }),
+      );
+    } else {
+      if (isRoot) {
+        glyph.appendChild(
+          svgNode("path", {
+            d: "M0 -17L1.9 -1.9 17 0 1.9 1.9 0 17 -1.9 1.9 -17 0 -1.9 -1.9Z",
+            fill: sc.body,
+            opacity: "0.85",
+          }),
+        );
+      }
+      glyph.appendChild(
+        svgNode("circle", {
+          r: isRoot ? "5.6" : "4.6",
+          fill: sc.body,
+          stroke: st === "failed" ? "#f87171" : jPal.stroke,
+          "stroke-width": "1.45",
+        }),
+      );
+    }
+
+    // Status-specific Stellaris orbitals & badges
+    if (st === "captured") {
+      glyph.appendChild(
+        svgNode("circle", {
+          r: "11.5",
+          fill: "none",
+          stroke: jPal.stroke,
+          "stroke-opacity": "0.52",
+          "stroke-width": "0.9",
+          "stroke-dasharray": "1.5 3",
+        }),
+      );
+      const orbit = svgNode("g", { class: "star-orbit" });
+      orbit.appendChild(svgNode("circle", { cx: "11.5", cy: "0", r: "2.2", fill: "#7fe7c4", stroke: "#04121a", "stroke-width": "0.6" }));
+      glyph.appendChild(orbit);
+      if (isRoot) {
+        glyph.appendChild(svgNode("circle", { r: "17.5", fill: "none", stroke: jPal.stroke, "stroke-opacity": "0.3", "stroke-width": "0.8" }));
+        const orbit2 = svgNode("g", { class: "star-orbit rev" });
+        orbit2.appendChild(svgNode("circle", { cx: "17.5", cy: "0", r: "1.7", fill: "#ffd98a" }));
+        glyph.appendChild(orbit2);
+      }
+    } else if (st === "beacon") {
+      glyph.appendChild(svgNode("circle", { r: "15", fill: "none", stroke: "var(--star-warn)", "stroke-width": "2", class: "star-pulse-ring" }));
+      glyph.appendChild(
+        svgNode("circle", { r: "15", fill: "none", stroke: "var(--star-warn)", "stroke-width": "1.2", class: "star-pulse-ring", style: "animation-delay:.9s" }),
+      );
+      const badge = svgNode("g", { transform: "translate(13 -13)" });
+      badge.appendChild(svgNode("path", { d: "M0 -8L8 0 0 8 -8 0Z", fill: "var(--star-warn)", stroke: "#1a1005", "stroke-width": "1" }));
+      badge.appendChild(svgNode("text", { y: "3.4", "text-anchor": "middle", "font-size": "10", "font-weight": "800", fill: "#1a1005" }, "!"));
+      glyph.appendChild(badge);
+    } else if (st === "marching") {
+      glyph.appendChild(svgNode("circle", { r: "14", fill: "none", stroke: "var(--star-accent)", "stroke-width": "1.5", "stroke-dasharray": "4 3", class: "star-orbit" }));
+      const badge = svgNode("g", { transform: "translate(13 -13)" });
+      badge.appendChild(svgNode("circle", { r: "7.4", fill: "var(--star-accent)", stroke: "#04121a", "stroke-width": "1" }));
+      badge.appendChild(svgNode("text", { y: "3.2", "text-anchor": "middle", "font-size": "9", "font-weight": "800", fill: "#04121a" }, "跃"));
+      glyph.appendChild(badge);
+    } else if (st === "failed") {
+      glyph.appendChild(svgNode("circle", { r: "13", fill: "none", stroke: "#ef4444", "stroke-width": "1.4", "stroke-dasharray": "3 2.5" }));
+      const badge = svgNode("g", { transform: "translate(13 -13)" });
+      badge.appendChild(svgNode("circle", { r: "7.4", fill: "#dc2626", stroke: "#04121a", "stroke-width": "1" }));
+      badge.appendChild(svgNode("text", { y: "3.4", "text-anchor": "middle", "font-size": "10", "font-weight": "900", fill: "#ffffff" }, "!"));
+      glyph.appendChild(badge);
+    } else if (st === "sealed") {
+      const badge = svgNode("g", { transform: "translate(13 -13)" });
+      badge.appendChild(svgNode("rect", { x: "-7", y: "-7", width: "14", height: "14", rx: "2.5", fill: "#6b1d28", stroke: "#cbd5e1", "stroke-width": "1" }));
+      badge.appendChild(svgNode("text", { y: "3.2", "text-anchor": "middle", "font-size": "8.8", "font-weight": "800", fill: "#f8fafc" }, "封"));
+      glyph.appendChild(badge);
+    } else if (st === "stopped") {
+      const badge = svgNode("g", { transform: "translate(13 -13)" });
+      badge.appendChild(svgNode("circle", { r: "7", fill: "#475569", stroke: "#0a1320", "stroke-width": "1" }));
+      badge.appendChild(svgNode("text", { y: "3", "text-anchor": "middle", "font-size": "8.5", "font-weight": "800", fill: "#e2e8f0" }, "停"));
+      glyph.appendChild(badge);
+    } else if (st === "cancelled") {
+      const badge = svgNode("g", { transform: "translate(13 -13)" });
+      badge.appendChild(svgNode("circle", { r: "7", fill: "#475569", stroke: "#0a1320", "stroke-width": "1" }));
+      badge.appendChild(svgNode("text", { y: "3", "text-anchor": "middle", "font-size": "8.5", "font-weight": "800", fill: "#cbd5e1" }, "撤"));
+      glyph.appendChild(badge);
+    }
+
+    // Chain sequence badge (#seq)
+    if (task.chainSeq) {
+      glyph.appendChild(svgNode("circle", { cx: "-14", cy: "-12", r: "8", fill: "#0a1320", stroke: jPal.stroke, "stroke-width": "1.2" }));
+      glyph.appendChild(
+        svgNode("text", { x: "-14", y: "-8.6", "text-anchor": "middle", fill: jPal.label, "font-size": "9", "font-weight": "800" }, `#${task.chainSeq}`),
+      );
+    }
+    g.appendChild(glyph);
+
+    // Deterministic Chinese Star Name + Clean Task Title
+    g.appendChild(
+      svgNode(
+        "text",
+        {
+          y: "25",
+          "text-anchor": "middle",
+          "font-size": "8.8",
+          "font-weight": "700",
+          fill: isDormant ? "rgba(148,163,184,0.62)" : "rgba(160,194,232,0.82)",
+          "letter-spacing": "0.22em",
+          class: "star-map-text rv-soft",
+          style: `--d:${delayOf(pos.cx, pos.cy)}`,
+        },
+        task.starName,
+      ),
+    );
+    g.appendChild(
+      svgNode(
+        "text",
+        {
+          y: "39",
+          "text-anchor": "middle",
+          "font-size": "11.2",
+          "font-weight": "700",
+          fill: st === "camped" || isDormant ? "#9fb4cc" : "#f2f7fd",
+          class: "star-map-text rv-soft",
+          style: `--d:${delayOf(pos.cx, pos.cy)}`,
+          ...(st === "cancelled" ? { "text-decoration": "line-through" } : {}),
+        },
+        task.shortTitle,
+      ),
+    );
+
+    // Progress bar for actively running tasks
+    if (st === "marching") {
+      const pct = task.progressBar ? Math.min(100, Math.max(12, task.progressBar.percent)) : 28;
+      g.appendChild(svgNode("rect", { x: "-30", y: "45", width: "60", height: "3.4", rx: "1.7", fill: "rgba(120,170,220,0.25)" }));
+      g.appendChild(svgNode("rect", { x: "-30", y: "45", width: ((60 * pct) / 100).toFixed(1), height: "3.4", rx: "1.7", fill: "var(--star-accent)" }));
+    }
+
+    // Urgent warning brief pill for waiting/approval stars
+    if (st === "beacon") {
+      const brief = task.intel.length > 14 ? task.intel.slice(0, 13) + "…" : task.intel;
+      const briefG = svgNode("g", { class: "star-beacon-pill" });
+      briefG.appendChild(
+        svgNode("rect", { x: "-66", y: "46", width: "132", height: "18", rx: "2.5", fill: "var(--star-warn)", stroke: "#1a1005", "stroke-width": "1" }),
+      );
+      briefG.appendChild(
+        svgNode("text", { x: "0", y: "58.4", "text-anchor": "middle", fill: "#1a1005", "font-size": "9.6", "font-weight": "800" }, `⚠ ${brief}`),
+      );
+      g.appendChild(briefG);
+    }
+
+    starLayer.appendChild(g);
+  }
+  root.appendChild(starLayer);
+
+  // ── Layer 8: Empire Watermarks (Geometric Anchors) & Sector Chain Labels ─
+  const labelLayer = svgNode("g", { "data-layer": "labels" });
+  const initBannerScale = bannerCounterScale(cam.scale).toFixed(4);
+  const initJunScale = junLabelCounterScale(cam.scale).toFixed(4);
+
+  // Multi-task chain sector overview headers (with optional inline rename trigger)
+  for (const [jid, area] of junAreas.entries()) {
+    if (!area.isChain) continue;
+    const jPal = junColors.get(jid);
+    if (!jPal) continue;
+    const meta = junMetaById.value.get(jid);
+    const title = meta?.title || area.tasks[0]?.fullTitle || "";
+    const { lines } = fitCartographicText(title, area, false);
+    const labelStr = lines.join(" ").slice(0, 18);
+    if (!labelStr) continue;
+    const anyMatch = area.tasks.some((t) => matchesFilter(t));
+    const canRename = Boolean(meta?.controllableTask && props.renameChain);
+
+    // Pick the cleanest sector badge anchor that stays near the sector edge while clearing star/capital glyphs
+    const midX = (area.minX + area.maxX) * 0.5;
+    const candidates = [
+      { x: midX, y: area.minY + 12 },
+      { x: midX, y: area.maxY - 12 },
+      { x: area.cx, y: area.cy - 54 },
+      { x: area.cx, y: area.cy + 58 },
+    ];
+    let bestAnchor = candidates[0];
+    let bestClearance = -Infinity;
+    for (const c of candidates) {
+      let minDist = Infinity;
+      for (const s of allShapes) {
+        const d = Math.hypot(c.x - s.cx, c.y - s.cy);
+        if (d < minDist) minDist = d;
+      }
+      if (minDist > bestClearance) {
+        bestClearance = minDist;
+        bestAnchor = c;
+      }
+    }
+    const anchorX = bestAnchor.x;
+    const anchorY = bestAnchor.y;
+    const g = svgNode("g", {
+      transform: `translate(${anchorX.toFixed(1)}, ${anchorY.toFixed(1)})`,
+      class: `star-jun-label ${!anyMatch ? "dimmed" : ""}`,
+      "data-map-jun-id": jid,
+      "data-hit-kind": "jun-label",
+      ...(area.chainId ? { "data-map-chain-id": area.chainId } : {}),
+    });
+    hoveredJuns.labels.set(jid, g);
+    renderIndex.junLabels.set(jid, { area, g });
+
+    const scaler = svgNode("g", { transform: `scale(${initJunScale})` });
+    cachedJunScalers.push({ el: scaler });
+    g.appendChild(scaler);
+
+    const badgeText = `${labelStr} · ${area.counts.total}星系`;
+    const bw = Math.max(88, Math.min(220, badgeText.length * 8.6 + 24));
+    scaler.appendChild(
+      svgNode("rect", {
+        x: (-bw / 2).toFixed(1),
+        y: "-10",
+        width: bw.toFixed(1),
+        height: "20",
+        rx: "3",
+        fill: "rgba(7, 14, 26, 0.78)",
+        stroke: jPal.stroke,
+        "stroke-opacity": "0.65",
+        "stroke-width": "1",
+      }),
+    );
+    scaler.appendChild(
+      svgNode(
+        "text",
+        {
+          x: "0",
+          y: "3.5",
+          "text-anchor": "middle",
+          fill: jPal.label,
+          "font-size": "9.8",
+          "font-weight": "700",
+          "letter-spacing": "0.06em",
+        },
+        badgeText,
+      ),
+    );
+    if (canRename) {
+      const editG = svgNode("g", {
+        transform: `translate(${(bw / 2 + 12).toFixed(1)}, 0)`,
+        class: "star-jun-rename",
+        "data-rename-jun-id": jid,
+        "data-hit-kind": "jun-rename",
+      });
+      editG.appendChild(svgNode("circle", { r: "8.5", fill: "rgba(9, 17, 29, 0.94)", stroke: jPal.stroke, "stroke-width": "1.1" }));
+      editG.appendChild(svgNode("text", { y: "3.2", "text-anchor": "middle", fill: jPal.label, "font-size": "9.5", "font-weight": "800" }, "✎"));
+      editG.appendChild(svgNode("title", {}, "调整星区统一需求名称"));
+      scaler.appendChild(editG);
+    }
+    labelLayer.appendChild(g);
+  }
+
+  // Empire Watermarks positioned geometrically via computeProvinceBannerAnchors (NO hardcoded "ops")
+  for (const prov of provList) {
+    const anchor = bannerAnchors.get(prov.id);
+    if (!anchor) continue;
+    const empPal = empPalById.get(prov.id);
+    const provTasks = tasksByProv.get(prov.id) || [];
+    const isFocusedBot = props.focusedBotId === prov.id;
+    const { x: bx, y: by, ox, oy } = anchor;
+
+    const g = svgNode("g", {
+      transform: `translate(${bx.toFixed(1)}, ${by.toFixed(1)})`,
+      class: `empire-watermark rv-soft ${isFocusedBot ? "focused" : ""}`,
+      style: "--d:.42s",
+      "data-empire-banner-id": prov.id,
+      "data-hit-kind": "banner",
+    });
+    const scaler = svgNode("g", {
+      transform: `scale(${initBannerScale}) translate(${ox}, ${oy})`,
+    });
+    cachedBannerScalers.push({ el: scaler, ox, oy });
+
+    const empireTitle = prov.name.endsWith("星域") ? prov.name : `${prov.name}星域`;
+    scaler.appendChild(
+      svgNode(
+        "text",
+        {
+          "text-anchor": "middle",
+          "font-size": "18",
+          "font-weight": "800",
+          fill: empPal.border,
+          "fill-opacity": isFocusedBot ? "0.95" : "0.72",
+          "letter-spacing": "0.24em",
+          class: "star-map-text",
+        },
+        empireTitle,
+      ),
+    );
+    scaler.appendChild(
+      svgNode(
+        "text",
+        {
+          y: "14",
+          "text-anchor": "middle",
+          "font-size": "8.8",
+          "font-weight": "700",
+          fill: empPal.text,
+          "fill-opacity": "0.78",
+          "letter-spacing": "0.22em",
+          class: "star-map-text",
+        },
+        `EMPIRE · ${provTasks.length} 星系`,
+      ),
+    );
+    g.appendChild(scaler);
+    const capEntry = renderIndex.capitals.get(prov.id);
+    if (capEntry) capEntry.bannerG = g;
+    labelLayer.appendChild(g);
+  }
+  root.appendChild(labelLayer);
+
+  // Subtle initial scan reveal animation
+  const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reveal && !reducedMotion && !animationsPaused.value) {
+    const token = ++revealToken;
+    clearTimeout(revealTimer);
+    root.classList.add("reveal");
+    revealTimer = setTimeout(() => {
+      if (token === revealToken && root.isConnected) root.classList.remove("reveal");
+    }, 2200);
+  }
+
+  syncZoomCompensation(cam.scale);
+  syncSvgAnimationPlayback();
+}
+
+// =========================================================================
+// Diffing & Live Updates
+// =========================================================================
+function diffAndRender(refit = false) {
+  if (!props.active) {
+    pendingRender = true;
+    if (refit) pendingRefit = true;
+    return;
+  }
+  pendingRender = false;
+  pendingRefit = false;
+  pendingFocusSync = false;
+
+  const gid = props.group?.id || "";
+  if (gid !== lastGroupId) {
+    lastGroupId = gid;
+    hasFittedOnce = false;
+    hasPlayedReveal = false;
+    focusedChainId.value = "";
+    focusedChainName.value = "";
+    renameModal.value = null;
+    previousCells = loadPersistedCells(gid);
+    previousTaskSnapshot = new Map();
+    lastLayout = null;
+    lastTopologyKey = "";
+  }
+
+  const nextTasks = flatTasks.value;
+  const hadBaseline = previousTaskSnapshot.size > 0;
+  const gained = new Set();
+  const addedIds = new Set();
+  const capturedIds = new Set();
+  const statusChangedIds = new Set();
+  let removedCount = 0;
+  let removedTitle = "";
+
+  if (hadBaseline) {
+    const nextIds = new Set(nextTasks.map((t) => t.id));
+    for (const [oldId, oldSnap] of previousTaskSnapshot.entries()) {
+      if (!nextIds.has(oldId)) {
+        removedCount++;
+        if (!removedTitle) removedTitle = oldSnap.title;
+      }
+    }
+    for (const t of nextTasks) {
+      const prev = previousTaskSnapshot.get(t.id);
+      if (!prev) {
+        addedIds.add(t.id);
+        gained.add(t.id);
+      } else if (prev.status !== t.status) {
+        statusChangedIds.add(t.id);
+        if (t.mapState === "captured" && mapStateOf(prev.status) !== "captured") {
+          capturedIds.add(t.id);
+          gained.add(t.id);
+        }
+      }
+    }
+  }
+
+  const shouldReveal = !hasPlayedReveal && provinces.value.length > 0 && (!props.loading || nextTasks.length > 0);
+  if (shouldReveal) hasPlayedReveal = true;
+
+  renderWorld({ refit: refit || !hasFittedOnce, reveal: shouldReveal, gained });
+
+  const freshSnap = new Map();
+  for (const t of nextTasks) {
+    freshSnap.set(t.id, { status: t.status, title: t.shortTitle });
+  }
+  previousTaskSnapshot = freshSnap;
+
+  if (addedIds.size) {
+    const first = nextTasks.find((t) => addedIds.has(t.id));
+    setTransientNote(addedIds.size > 1 ? `已开拓 ${addedIds.size} 座新星系` : `新星系「${first?.shortTitle || ""}」已上线`);
+  } else if (capturedIds.size) {
+    const first = nextTasks.find((t) => capturedIds.has(t.id));
+    setTransientNote(capturedIds.size > 1 ? `${capturedIds.size} 座星系已完成` : `已完成「${first?.shortTitle || ""}」`);
+  } else if (removedCount) {
+    setTransientNote(removedCount > 1 ? `已移除 ${removedCount} 座星系` : `已移除「${removedTitle}」`);
+  } else if (statusChangedIds.size) {
+    const first = nextTasks.find((t) => statusChangedIds.has(t.id));
+    if (first) setTransientNote(`${taskLabel(first.status)} · 「${first.shortTitle}」`);
+  }
+}
+
+// =========================================================================
+// Pointer Pan (Threshold-Based From Anywhere), Pinch-Zoom & Wheel Zoom
+// =========================================================================
+function startPinch() {
+  const pts = [...activePointers.values()];
+  if (pts.length < 2) return;
+  const rect = getViewportRect(true);
+  if (!rect) return;
+  const [a, b] = pts;
+  pinchStart = {
+    dist: Math.max(12, Math.hypot(b.x - a.x, b.y - a.y)),
+    midX: (a.x + b.x) / 2 - rect.left,
+    midY: (a.y + b.y) / 2 - rect.top,
+    camX: cam.x,
+    camY: cam.y,
+    scale: cam.scale,
+    left: rect.left,
+    top: rect.top,
+  };
+  dragMoved = true;
+  stopInertia();
+  hideTooltip();
+  isInteracting.value = true;
+  viewportEl.value?.classList.add("dragging");
+}
+
+function startInertia() {
+  stopInertia();
+  const speed = Math.hypot(velocity.vx, velocity.vy);
+  if (speed < 0.16) {
+    isInteracting.value = false;
+    return;
+  }
+  let vx = Math.max(-2.6, Math.min(2.6, velocity.vx));
+  let vy = Math.max(-2.6, Math.min(2.6, velocity.vy));
+  let prev = performance.now();
+  const step = (now) => {
+    if (!props.active) {
+      stopInertia();
+      isInteracting.value = false;
+      return;
+    }
+    const dt = Math.min(32, Math.max(4, now - prev));
+    prev = now;
+    cam.x += vx * dt;
+    cam.y += vy * dt;
+    const decay = Math.pow(0.915, dt / 16);
+    vx *= decay;
+    vy *= decay;
+    applyTransform();
+    if (Math.hypot(vx, vy) < 0.04) {
+      inertiaRaf = 0;
+      isInteracting.value = false;
+      return;
+    }
+    inertiaRaf = requestAnimationFrame(step);
+  };
+  inertiaRaf = requestAnimationFrame(step);
+}
+
+function onPointerDown(e) {
+  if (!props.active) return;
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  if (e.pointerType === "touch") {
+    lastTouchAt = performance.now();
+    hideTooltip();
+  }
+  stopInertia();
+  if (activePointers.size === 0 && viewportRectDirty) getViewportRect(true);
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
+
+  if (activePointers.size === 1) {
+    pinchStart = null;
+    dragPointerId = e.pointerId;
+    dragPointerType = e.pointerType || "mouse";
+    dragMoved = false;
+    dragStart = { x: e.clientX, y: e.clientY, camX: cam.x, camY: cam.y };
+    velocity = { vx: 0, vy: 0, lastX: e.clientX, lastY: e.clientY, lastT: performance.now() };
+  } else if (activePointers.size === 2) {
+    startPinch();
+  }
+}
+
+function onPointerMove(e) {
+  if (!activePointers.has(e.pointerId)) return;
+  if (e.pointerType === "touch") lastTouchAt = performance.now();
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
+
+  if (activePointers.size >= 2 && pinchStart) {
+    const [a, b] = [...activePointers.values()];
+    const curDist = Math.max(12, Math.hypot(b.x - a.x, b.y - a.y));
+    const curMidX = (a.x + b.x) / 2 - pinchStart.left;
+    const curMidY = (a.y + b.y) / 2 - pinchStart.top;
+    const nextScale = Math.min(2.4, Math.max(0.38, pinchStart.scale * (curDist / pinchStart.dist)));
+    const ratio = nextScale / pinchStart.scale;
+    cam.scale = nextScale;
+    cam.x = curMidX - (pinchStart.midX - pinchStart.camX) * ratio;
+    cam.y = curMidY - (pinchStart.midY - pinchStart.camY) * ratio;
+    applyTransform();
+    return;
+  }
+
+  if (e.pointerId !== dragPointerId) return;
+  const dx = e.clientX - dragStart.x;
+  const dy = e.clientY - dragStart.y;
+  const threshold = dragPointerType === "touch" ? 8 : 4;
+  if (!dragMoved && Math.hypot(dx, dy) > threshold) {
+    dragMoved = true;
+    hideTooltip();
+    isInteracting.value = true;
+    viewportEl.value?.classList.add("dragging");
+    try {
+      viewportEl.value?.setPointerCapture?.(e.pointerId);
+    } catch {}
+  }
+  if (dragMoved) {
+    const now = performance.now();
+    const dt = now - velocity.lastT;
+    if (dt > 0) {
+      const ivx = (e.clientX - velocity.lastX) / dt;
+      const ivy = (e.clientY - velocity.lastY) / dt;
+      velocity.vx = velocity.vx * 0.45 + ivx * 0.55;
+      velocity.vy = velocity.vy * 0.45 + ivy * 0.55;
+      velocity.lastX = e.clientX;
+      velocity.lastY = e.clientY;
+      velocity.lastT = now;
+    }
+    cam.x = dragStart.camX + dx;
+    cam.y = dragStart.camY + dy;
+    applyTransform();
+  }
+}
+
+function onPointerUp(e) {
+  if (!activePointers.has(e.pointerId)) return;
+  const wasTouch = activePointers.get(e.pointerId)?.type === "touch";
+  if (wasTouch) lastTouchAt = performance.now();
+  try {
+    if (viewportEl.value?.hasPointerCapture?.(e.pointerId)) {
+      viewportEl.value.releasePointerCapture(e.pointerId);
+    }
+  } catch {}
+  activePointers.delete(e.pointerId);
+
+  if (activePointers.size >= 2) {
+    startPinch();
+    return;
+  }
+
+  if (activePointers.size === 1) {
+    pinchStart = null;
+    const [[remId, rem]] = [...activePointers.entries()];
+    dragPointerId = remId;
+    dragPointerType = rem.type;
+    dragStart = { x: rem.x, y: rem.y, camX: cam.x, camY: cam.y };
+    velocity = { vx: 0, vy: 0, lastX: rem.x, lastY: rem.y, lastT: performance.now() };
+    return;
+  }
+
+  const wasPinch = !!pinchStart;
+  const wasDragging = dragMoved;
+  pinchStart = null;
+  dragPointerId = null;
+  dragMoved = false;
+  viewportEl.value?.classList.remove("dragging");
+
+  if (wasDragging || wasPinch) {
+    suppressClickUntil = performance.now() + 140;
+    const freshVelocity = performance.now() - velocity.lastT < 90;
+    if (wasTouch && !wasPinch && freshVelocity) {
+      startInertia();
+    } else {
+      isInteracting.value = false;
+    }
+  } else {
+    isInteracting.value = false;
+  }
+}
+
+function onWheel(e) {
+  if (!props.active) return;
+  e.preventDefault();
+  stopInertia();
+  const rect = getViewportRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return;
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const next = Math.min(2.4, Math.max(0.38, cam.scale * (e.deltaY < 0 ? 1.1 : 0.9)));
+  cam.x = mx - (mx - cam.x) * (next / cam.scale);
+  cam.y = my - (my - cam.y) * (next / cam.scale);
+  cam.scale = next;
+  applyTransform();
+}
+
+function onTouchMove(e) {
+  if (activePointers.size > 0 || e.touches.length >= 2) e.preventDefault();
+}
+
+function onGestureStart(e) {
+  e.preventDefault();
+}
+
+function onVisibilityChange() {
+  pageHidden.value = Boolean(document.hidden);
+}
+
+function onKeydown(e) {
+  if (!props.active || e.defaultPrevented) return;
+  if (e.key === "Escape" && focusedChainId.value && !renameModal.value) {
+    const target = e.target instanceof Element ? e.target : document.activeElement;
+    if (target instanceof Element && target.closest("input, textarea, select, [contenteditable]")) return;
+    e.preventDefault();
+    exitChainFocus();
+  }
+}
+
+// =========================================================================
+// Reactive Watchers & Lifecycle
+// =========================================================================
+watch(animationsPaused, () => {
+  syncSvgAnimationPlayback();
+});
+
+watch(
+  [appearanceKey, () => props.focusedBotId, () => props.group?.id, () => props.loading],
+  ([appearance, bot, groupId, loading], [prevAppearance, prevBot, prevGroupId]) => {
+    const structuralChange =
+      appearance !== prevAppearance ||
+      groupId !== prevGroupId ||
+      (!loading && !hasPlayedReveal);
+    if (structuralChange) {
+      diffAndRender(false);
+    } else if (bot !== prevBot) {
+      if (!props.active) {
+        pendingFocusSync = true;
+      } else if (!syncFocusedBot()) {
+        diffAndRender(false);
+      }
+    }
+  },
+  { flush: "post" },
+);
+
+watch(
+  [() => props.active, () => props.fullscreen],
+  ([isActive, isFullscreen], [wasActive, wasFullscreen]) => {
+    if (!isActive) {
+      stopInertia();
+      activePointers.clear();
+      pinchStart = null;
+      dragPointerId = null;
+      dragMoved = false;
+      isInteracting.value = false;
+      viewportEl.value?.classList.remove("dragging");
+      clearSvgHover();
+      return;
+    }
+
+    // Explicit fullscreen toggle while already active: resize canvas & refit immediately after DOM flush
+    if (wasActive && isFullscreen !== wasFullscreen) {
+      viewportRectDirty = true;
+      nextTick(() => {
+        if (!props.active) return;
+        const rect = measureViewportRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          lastObservedSize = { width: rect.width, height: rect.height };
+        }
+        if (lastLayout) fitCamera(lastLayout);
+        else repaintSpaceCanvas();
+      });
+      return;
+    }
+
+    // Returning from hidden/TaskDetail/TerritoryMap: preserve user's camera unless viewport genuinely shifted
+    if (!wasActive) {
+      viewportRectDirty = true;
+      nextTick(() => {
+        if (!props.active) return;
+        const rect = measureViewportRect();
+        const needsRender = pendingRender || (!hasFittedOnce && provinces.value.length > 0);
+        const sizeShifted =
+          !!rect &&
+          rect.width > 0 &&
+          lastObservedSize.width > 0 &&
+          (Math.abs(rect.width - lastObservedSize.width) > 24 || Math.abs(rect.height - lastObservedSize.height) > 160);
+        const needsRefit = pendingRefit || sizeShifted;
+        const needsFocus = pendingFocusSync;
+        pendingRender = false;
+        pendingRefit = false;
+        pendingFocusSync = false;
+        if (rect && rect.width > 0 && rect.height > 0) {
+          lastObservedSize = { width: rect.width, height: rect.height };
+        }
+        if (needsRender) {
+          diffAndRender(needsRefit);
+        } else {
+          if (needsFocus) syncFocusedBot();
+          if (needsRefit && lastLayout) fitCamera(lastLayout);
+          else applyTransform();
+        }
+        syncSvgAnimationPlayback();
+      });
+    }
+  },
+);
+
+onMounted(() => {
+  spaceLayers = buildSpaceLayers({ theme: "deep" });
+
+  const vp = viewportEl.value;
+  if (vp) {
+    vp.addEventListener("pointerdown", onPointerDown);
+    vp.addEventListener("wheel", onWheel, { passive: false });
+    vp.addEventListener("touchmove", onTouchMove, { passive: false });
+    vp.addEventListener("gesturestart", onGestureStart, { passive: false });
+  }
+  const svg = svgEl.value;
+  if (svg) {
+    svg.addEventListener("click", onSvgClick);
+    svg.addEventListener("mouseover", onSvgMouseOver);
+    svg.addEventListener("mousemove", onSvgMouseMove);
+    svg.addEventListener("mouseleave", onSvgMouseLeave);
+  }
+  window.addEventListener("pointermove", onPointerMove, { passive: true });
+  window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("pointercancel", onPointerUp);
+  window.addEventListener("resize", markViewportRectDirty, { passive: true });
+  window.addEventListener("keydown", onKeydown);
+  document.addEventListener("visibilitychange", onVisibilityChange);
+
+  if (vp && typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver((entries) => {
+      const { width, height } = entries[0]?.contentRect || {};
+      if (!width || !height) {
+        viewportRectDirty = true;
+        return;
+      }
+      measureViewportRect();
+      const widthChanged = Math.abs(width - lastObservedSize.width) > 24;
+      const majorHeightChanged =
+        Math.abs(height - lastObservedSize.height) > 160 && performance.now() - lastTouchAt > 1000;
+      if (!props.active) {
+        if (widthChanged || majorHeightChanged) pendingRefit = true;
+        return;
+      }
+      if (widthChanged || majorHeightChanged) {
+        lastObservedSize = { width, height };
+        if (lastLayout) fitCamera(lastLayout);
+        else repaintSpaceCanvas();
+      } else {
+        repaintSpaceCanvas();
+      }
+    });
+    resizeObserver.observe(vp);
+  }
+
+  if (props.active) {
+    const rect = measureViewportRect();
+    if (rect) lastObservedSize = { width: rect.width, height: rect.height };
+    diffAndRender(true);
+  } else {
+    pendingRender = true;
+    pendingRefit = true;
+  }
+});
+
+onBeforeUnmount(() => {
+  clearTimeout(noteTimer);
+  clearTimeout(revealTimer);
+  if (tooltipRaf) cancelAnimationFrame(tooltipRaf);
+  stopInertia();
+
+  const vp = viewportEl.value;
+  if (vp) {
+    vp.removeEventListener("pointerdown", onPointerDown);
+    vp.removeEventListener("wheel", onWheel);
+    vp.removeEventListener("touchmove", onTouchMove);
+    vp.removeEventListener("gesturestart", onGestureStart);
+  }
+  const svg = svgEl.value;
+  if (svg) {
+    svg.removeEventListener("click", onSvgClick);
+    svg.removeEventListener("mouseover", onSvgMouseOver);
+    svg.removeEventListener("mousemove", onSvgMouseMove);
+    svg.removeEventListener("mouseleave", onSvgMouseLeave);
+  }
+  window.removeEventListener("pointermove", onPointerMove);
+  window.removeEventListener("pointerup", onPointerUp);
+  window.removeEventListener("pointercancel", onPointerUp);
+  window.removeEventListener("resize", markViewportRectDirty);
+  window.removeEventListener("keydown", onKeydown);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+  disposeSpaceLayers(spaceLayers);
+  spaceLayers = null;
+});
+</script>
+
+<template>
+  <div
+    ref="stageEl"
+    class="star-stage"
+    :class="{ 'is-paused': animationsPaused, 'is-interacting': isInteracting }"
+    data-map-mode="dark"
+    :data-zoom-lod="zoomLod"
+    :data-grid="showGrid ? '' : undefined"
+  >
+    <!-- Pre-rendered Parallax Starfield & Spiral Nebula Canvas -->
+    <canvas ref="spaceCanvasEl" class="star-space-canvas" aria-hidden="true"></canvas>
+
+    <!-- Minimal Floating HUD (Excludes prototype topbar & bottom command-dock) -->
+    <div class="star-hud-chrome">
+      <div class="star-hud-row">
+        <div class="star-hud-left">
+          <div v-if="stats.all" class="star-filter-strip" role="tablist" aria-label="星系状态筛选">
+            <button type="button" role="tab" class="star-filter-btn" :class="{ active: activeFilter === 'all' }" :aria-selected="activeFilter === 'all'" @click="setFilter('all')">
+              全星域 <span class="cnt">{{ stats.all }}</span>
+            </button>
+            <button type="button" role="tab" class="star-filter-btn" :class="{ active: activeFilter === 'active' }" :aria-selected="activeFilter === 'active'" @click="setFilter('active')">
+              <i class="star-dot info"></i>进行中 <span class="cnt">{{ stats.active }}</span>
+            </button>
+            <button type="button" role="tab" class="star-filter-btn" :class="{ active: activeFilter === 'attention' }" :aria-selected="activeFilter === 'attention'" @click="setFilter('attention')">
+              <i class="star-dot warn"></i>待处理 <span class="cnt">{{ stats.attention }}</span>
+            </button>
+            <button type="button" role="tab" class="star-filter-btn" :class="{ active: activeFilter === 'waiting' }" :aria-selected="activeFilter === 'waiting'" @click="setFilter('waiting')">
+              <i class="star-dot muted"></i>等待中 <span class="cnt">{{ stats.waiting }}</span>
+            </button>
+            <button type="button" role="tab" class="star-filter-btn" :class="{ active: activeFilter === 'ended' }" :aria-selected="activeFilter === 'ended'" @click="setFilter('ended')">
+              <i class="star-dot ok"></i>已结束 <span class="cnt">{{ stats.ended }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="star-hud-actions">
+          <button type="button" class="star-hud-btn" title="搜索任务与内容 (Ctrl+K)" aria-label="搜索任务" @click="emit('open-search')">
+            <Icon name="search" :size="13" />
+            <span class="btn-label">搜索</span>
+            <kbd class="shortcut-kbd">Ctrl K</kbd>
+          </button>
+          <button
+            type="button"
+            class="star-hud-btn primary-toggle"
+            :class="{ active: fullscreen }"
+            :title="fullscreen ? '展开群聊窗口' : '收起群聊，全屏显示星空图'"
+            :aria-pressed="fullscreen"
+            @click="toggleFullscreen"
+          >
+            <Icon :name="fullscreen ? 'panel' : 'maximize'" :size="13" />
+            <span>{{ fullscreen ? "显示群聊" : "全屏显示" }}</span>
+          </button>
+          <button type="button" class="star-hud-btn" title="收起工作面板" aria-label="收起工作面板" @click="emit('close')">
+            <Icon name="close" :size="14" />
+          </button>
+        </div>
+      </div>
+
+      <!-- Urgent Distress Signals Outliner (待我处理) -->
+      <div v-if="beaconTasks.length" class="star-outliner">
+        <div class="star-outliner-head">ALERTS / 待决信号</div>
+        <div v-for="item in visibleBeacons" :key="item.task.id" class="star-alert">
+          <span class="star-alert-icon">!</span>
+          <div class="star-alert-body">
+            <div class="star-alert-kicker">{{ item.task.starName }} · {{ item.prov?.name }} · {{ taskLabel(item.task.status) }}</div>
+            <div class="star-alert-title">{{ item.task.fullTitle }}</div>
+            <div class="star-alert-desc">{{ item.task.intel }}</div>
+          </div>
+          <div class="star-alert-actions">
+            <button type="button" class="star-mini-btn" @click="flyToTask(item.task.id)">定位</button>
+            <button type="button" class="star-mini-btn primary" @click="openTask(item.task)">查看</button>
+          </div>
+        </div>
+        <button v-if="beaconTasks.length > 3" type="button" class="star-hud-btn star-beacon-more" @click="beaconsExpanded = !beaconsExpanded">
+          {{ beaconsExpanded ? "收起多余信号" : `还有 ${beaconTasks.length - 3} 个待决信号` }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Focused Chain Banner -->
+    <div v-if="focusedChainId" class="star-route-banner">
+      <span>航道聚焦：{{ focusedChainMeta?.title || focusedChainName }}</span>
+      <button
+        v-if="focusedChainMeta?.controllableTask && renameChain"
+        type="button"
+        class="star-route-rename-btn"
+        @click="openRenameChainModal(focusedChainId)"
+      >
+        调整需求名
+      </button>
+      <button type="button" @click="exitChainFocus">显示全星域</button>
+    </div>
+
+    <!-- Inline Rename Chain Unified Name Card (matches GroupWork Escape guard class .rename-chain-card) -->
+    <form v-if="renameModal" class="rename-chain-card star-rename-card" @submit.prevent="submitRenameChain" @keydown.esc.prevent.stop="closeRenameChainModal">
+      <div class="rename-head">
+        <strong>调整星区统一需求名</strong>
+        <button type="button" class="rename-close" aria-label="关闭" @click="closeRenameChainModal">×</button>
+      </div>
+      <p class="rename-hint">保存后将整体同步到该任务链的全部 {{ renameModal.count }} 个任务。</p>
+      <div class="rename-row">
+        <input
+          ref="renameInputEl"
+          v-model="renameModal.draft"
+          type="text"
+          maxlength="80"
+          placeholder="输入简洁明确的需求名称（1–80 字）"
+          :disabled="renameModal.saving"
+          @keydown.esc.prevent="closeRenameChainModal"
+        />
+        <button type="submit" class="star-mini-btn primary" :disabled="renameModal.saving">{{ renameModal.saving ? "保存中…" : "保存" }}</button>
+      </div>
+      <p v-if="renameModal.error" class="rename-error" role="alert">{{ renameModal.error }}</p>
+    </form>
+
+    <!-- Main Interactive SVG Viewport -->
+    <div ref="viewportEl" class="star-viewport">
+      <svg ref="svgEl" class="star-world-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div v-if="loading && !provinces.length" class="star-empty">
+        <span class="spinner" aria-hidden="true"></span>
+        <span>正在测绘星域航图…</span>
+      </div>
+      <div v-else-if="!provinces.length" class="star-empty">
+        <strong>星域尚无驻守成员</strong>
+        <p>请在右上角「群成员与公告」中邀请热心市民加入，每位成员将在此建立母星并开辟星系航道。</p>
+      </div>
+    </div>
+
+    <!-- Hover Intel Tooltip (Container-Relative, Escaped Declarative DOM) -->
+    <div ref="tooltipEl" class="intel-tooltip star-intel-tooltip" :class="{ show: tooltip.show }">
+      <div class="tt-head">
+        <span class="tt-prov">{{ tooltip.prov }}</span>
+        <span class="tt-state" :class="tooltip.stateKind">{{ tooltip.stateText }}</span>
+      </div>
+      <div class="tt-title">{{ tooltip.title }}</div>
+      <div class="tt-intel">{{ tooltip.intel }}</div>
+      <div class="tt-foot">
+        <span>{{ tooltip.meta }}</span>
+        <span class="tt-hint">{{ tooltip.hint }}</span>
+      </div>
+    </div>
+
+    <!-- Bottom-Right Zoom, Grid & Legend Controls -->
+    <div class="star-map-controls">
+      <div class="star-zoom-box">
+        <button type="button" title="放大" aria-label="放大" @click="zoomBy(1.16)">+</button>
+        <button type="button" title="缩小" aria-label="缩小" @click="zoomBy(0.86)">−</button>
+        <button type="button" title="重置视角" aria-label="重置视角" @click="resetFit">1:1</button>
+        <button
+          type="button"
+          class="grid-toggle-btn"
+          :class="{ active: showGrid }"
+          :aria-pressed="showGrid"
+          title="切换战术坐标网格"
+          aria-label="切换战术网格"
+          @click="showGrid = !showGrid"
+        >
+          网格
+        </button>
+      </div>
+      <div class="star-legend-card">
+        <span v-if="statusNote" class="star-legend-item status-note" role="status">{{ statusNote }}</span>
+        <span v-else-if="!stats.all && provinces.length" class="star-legend-item">点击母星发号施令 · 新任务自动开拓星系</span>
+        <span class="star-legend-item"><i class="lg-line"></i>帝国疆域</span>
+        <span class="star-legend-item"><i class="lg-line thin"></i>超空间航道</span>
+        <span class="star-legend-item"><i class="lg-line dash"></i>跨星域委派</span>
+        <span class="star-legend-item"><i class="star-dot warn"></i>待处理</span>
+        <button v-if="totalEndedHidden" type="button" class="star-legend-link" @click="emit('open-search')">
+          另有 {{ totalEndedHidden }} 星系已归档
+        </button>
+      </div>
+    </div>
+
+    <!-- Accessible Hidden Index for Keyboard / Automated E2E Testing -->
+    <div class="sr-map-index" aria-label="星空图星系索引">
+      <button v-for="p in provinces" :key="'star-cap-' + p.id" type="button" :data-bot-id="p.id" @click="selectBot(p.id)">
+        {{ p.name }} 母星
+      </button>
+      <button v-for="t in flatTasks" :key="'star-task-' + t.id" type="button" :data-task-id="t.id" @click="openTask(t)">
+        {{ t.fullTitle }}
+      </button>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.star-stage {
+  --star-bg-void: #03060c;
+  --star-hud-bg: rgba(9, 17, 29, 0.84);
+  --star-hud-solid: #0a1320;
+  --star-hud-border: rgba(120, 170, 220, 0.28);
+  --star-hud-border-2: rgba(120, 190, 255, 0.54);
+  --star-hud-hover: rgba(120, 190, 255, 0.14);
+  --star-text: #e8f1fb;
+  --star-text-2: #a9bfd6;
+  --star-muted: #7690ad;
+  --star-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
+  --star-accent: #5ce1e6;
+  --star-accent-2: #3b82f6;
+  --star-warn: #ffb347;
+  --star-warn-soft: rgba(255, 179, 71, 0.14);
+  --star-warn-border: rgba(255, 179, 71, 0.58);
+  --star-ok: #3fe0a8;
+  --star-ok-soft: rgba(63, 224, 168, 0.14);
+  --star-relay: #f472b6;
+  --star-lane: rgba(140, 185, 235, 0.18);
+
+  /* Isolate dark-only Stellaris canvas & controls from Vega's global light-theme tokens */
+  color-scheme: dark;
+  --bg: #03060c;
+  --surface: #0a1320;
+  --surface-2: #0f1b2e;
+  --surface-3: #16253d;
+  --border: rgba(120, 170, 220, 0.24);
+  --border-strong: rgba(120, 170, 220, 0.36);
+  --text: #e8f1fb;
+  --text-2: #a9bfd6;
+  --muted: #7690ad;
+  --faint: #57708d;
+  --accent: #5ce1e6;
+  --accent-ring: rgba(92, 225, 230, 0.28);
+  --btn-bg: var(--star-hud-solid);
+  --btn-border: var(--star-hud-border);
+  --btn-color: var(--star-text-2);
+  --btn-hover-bg: var(--star-hud-hover);
+  --btn-hover-border: var(--star-hud-border-2);
+  --btn-active-bg: rgba(92, 225, 230, 0.2);
+  --input-bg: #060d18;
+  --input-border: var(--star-hud-border);
+  --input-hover-border: var(--star-hud-border-2);
+  --input-focus-border: var(--star-accent);
+  --input-disabled-bg: #0b1424;
+
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: none;
+  container-type: inline-size;
+  color: var(--star-text);
+  background: var(--star-bg-void);
+}
+
+.star-space-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.star-viewport {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: none;
+  overscroll-behavior: none;
+}
+.star-viewport.dragging {
+  cursor: grabbing;
+}
+.star-world-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+}
+
+.star-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  text-align: center;
+  color: var(--star-text);
+  pointer-events: none;
+}
+.star-empty p {
+  max-width: 340px;
+  margin: 0;
+  color: var(--star-text-2);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.star-empty .spinner {
+  border-color: rgba(120, 170, 220, 0.28);
+  border-top-color: var(--star-accent);
+}
+
+/* ── Minimal Floating HUD ───────────────────────────────────────────────── */
+.star-hud-chrome {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  right: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 20;
+}
+.star-hud-row {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+.star-hud-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  pointer-events: auto;
+}
+.star-hud-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: none;
+  flex-wrap: nowrap;
+  pointer-events: auto;
+}
+
+.star-filter-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--star-hud-border);
+  background: var(--star-hud-bg);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--star-shadow);
+  clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
+}
+.star-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--star-text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.star-filter-btn:hover {
+  background: var(--star-hud-hover);
+  color: var(--star-text);
+}
+.star-filter-btn.active {
+  background: linear-gradient(135deg, var(--star-accent), var(--star-accent-2));
+  color: #04121a;
+}
+.star-filter-btn .cnt {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  opacity: 0.85;
+  font-variant-numeric: tabular-nums;
+}
+
+.star-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  flex: none;
+  display: inline-block;
+}
+.star-dot.warn {
+  background: var(--star-warn);
+  box-shadow: 0 0 8px var(--star-warn);
+}
+.star-dot.info {
+  background: var(--star-accent);
+  box-shadow: 0 0 8px var(--star-accent);
+}
+.star-dot.ok {
+  background: var(--star-ok);
+  box-shadow: 0 0 8px var(--star-ok);
+}
+.star-dot.muted {
+  background: var(--star-muted);
+}
+
+.star-hud-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--star-hud-border);
+  border-radius: 5px;
+  background: var(--star-hud-bg);
+  backdrop-filter: blur(10px);
+  color: var(--star-text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: var(--star-shadow);
+  white-space: nowrap;
+}
+.star-hud-btn:hover {
+  color: var(--star-text);
+  border-color: var(--star-hud-border-2);
+  background: var(--star-hud-solid);
+}
+.star-hud-btn.primary-toggle.active {
+  background: linear-gradient(135deg, var(--star-accent), var(--star-accent-2));
+  border-color: var(--star-accent);
+  color: #04121a;
+}
+.shortcut-kbd {
+  padding: 1px 4px;
+  border: 1px solid var(--star-hud-border);
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--star-muted);
+  font-size: 9.5px;
+  line-height: 1.2;
+}
+
+/* ── Outliner Alerts (待决信号) ─────────────────────────────────────────── */
+.star-outliner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(304px, 100%);
+  pointer-events: auto;
+}
+.star-outliner-head {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  letter-spacing: 0.16em;
+  color: var(--star-muted);
+  padding-left: 2px;
+  text-shadow: 0 1px 6px #000;
+}
+.star-alert {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px 7px 12px;
+  border: 1px solid var(--star-warn-border);
+  background: var(--star-hud-bg);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--star-shadow);
+  clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 9px 100%, 0 calc(100% - 9px));
+}
+.star-alert::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--star-warn);
+  box-shadow: 0 0 10px var(--star-warn);
+}
+.star-alert-icon {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--star-warn);
+  color: var(--star-warn);
+  background: var(--star-warn-soft);
+  font-size: 12px;
+  font-weight: 800;
+  clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+}
+.star-alert-body {
+  min-width: 0;
+  flex: 1;
+}
+.star-alert-kicker {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--star-warn);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.star-alert-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--star-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.star-alert-desc {
+  font-size: 10.5px;
+  color: var(--star-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.star-alert-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: none;
+}
+.star-mini-btn {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--star-hud-border);
+  border-radius: 3px;
+  background: var(--star-hud-solid);
+  color: var(--star-text-2);
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.star-mini-btn:hover {
+  border-color: var(--star-accent);
+  color: var(--star-accent);
+}
+.star-mini-btn.primary {
+  background: var(--star-warn);
+  border-color: var(--star-warn);
+  color: #1a1005;
+}
+.star-beacon-more {
+  align-self: flex-start;
+  height: 25px;
+  min-height: 25px;
+  font-size: 11px;
+}
+
+/* ── Route Focus Banner & Rename Card ───────────────────────────────────── */
+.star-route-banner {
+  position: absolute;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 23;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 14px;
+  border: 1px solid var(--star-accent);
+  background: var(--star-hud-bg);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--star-shadow), 0 0 20px rgba(92, 225, 230, 0.18);
+  font-size: 11.5px;
+  font-weight: 600;
+  clip-path: polygon(9px 0, calc(100% - 9px) 0, 100% 50%, calc(100% - 9px) 100%, 9px 100%, 0 50%);
+}
+.star-route-banner button {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 3px;
+  background: var(--star-accent);
+  color: #04121a;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.star-route-banner button.star-route-rename-btn {
+  background: var(--star-hud-solid);
+  color: var(--star-text);
+  border: 1px solid var(--star-hud-border);
+}
+.star-route-banner button.star-route-rename-btn:hover {
+  border-color: var(--star-accent);
+  color: var(--star-accent);
+}
+
+.star-rename-card {
+  position: absolute;
+  top: 58px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(390px, calc(100% - 28px));
+  padding: 11px 13px;
+  border: 1px solid var(--star-hud-border-2);
+  border-radius: 6px;
+  background: var(--star-hud-solid);
+  box-shadow: var(--star-shadow);
+  pointer-events: auto;
+}
+.rename-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--star-text);
+}
+.rename-close {
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--star-muted);
+  font-size: 16px;
+  line-height: 1;
+}
+.rename-close:hover {
+  color: var(--star-text);
+}
+.rename-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--star-muted);
+  line-height: 1.45;
+}
+.rename-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rename-row input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--star-hud-border);
+  border-radius: 4px;
+  background: #060d18;
+  color: var(--star-text);
+  font-size: 12px;
+}
+.rename-row input::placeholder {
+  color: var(--star-muted);
+}
+.rename-row input:focus {
+  outline: none;
+  border-color: var(--star-accent);
+  box-shadow: 0 0 0 2px rgba(92, 225, 230, 0.26);
+}
+.rename-error {
+  margin: 0;
+  font-size: 11px;
+  color: #f87171;
+}
+
+/* ── Hover Intel Tooltip ────────────────────────────────────────────────── */
+.star-intel-tooltip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  width: 286px;
+  padding: 11px 13px;
+  z-index: 30;
+  border: 1px solid var(--star-hud-border-2);
+  background: var(--star-hud-solid);
+  box-shadow: var(--star-shadow);
+  opacity: 0;
+  will-change: transform, opacity;
+  transition: opacity 0.12s;
+  clip-path: polygon(0 0, calc(100% - 11px) 0, 100% 11px, 100% 100%, 11px 100%, 0 calc(100% - 11px));
+}
+.star-intel-tooltip.show {
+  opacity: 1;
+}
+.tt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.tt-prov {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--star-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tt-state {
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  border: 1px solid transparent;
+  flex: none;
+}
+.tt-state.beacon {
+  background: var(--star-warn-soft);
+  color: var(--star-warn);
+  border-color: var(--star-warn-border);
+}
+.tt-state.marching {
+  background: rgba(92, 225, 230, 0.14);
+  color: var(--star-accent);
+  border-color: rgba(92, 225, 230, 0.4);
+}
+.tt-state.captured {
+  background: var(--star-ok-soft);
+  color: var(--star-ok);
+  border-color: rgba(63, 224, 168, 0.4);
+}
+.tt-state.failed {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.45);
+}
+.tt-state.camped,
+.tt-state.stopped,
+.tt-state.cancelled,
+.tt-state.sealed {
+  background: var(--star-hud-hover);
+  color: var(--star-text-2);
+}
+.tt-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  margin-bottom: 4px;
+  line-height: 1.35;
+  color: var(--star-text);
+}
+.tt-intel {
+  font-size: 11px;
+  color: var(--star-text-2);
+  line-height: 1.5;
+  margin-bottom: 7px;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.tt-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--star-muted);
+}
+.tt-hint {
+  color: var(--star-accent);
+  font-weight: 700;
+  flex: none;
+}
+
+/* ── Bottom-Right Map Controls & Legend ─────────────────────────────────── */
+.star-map-controls {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  z-index: 18;
+  pointer-events: none;
+}
+.star-zoom-box {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--star-hud-border);
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--star-hud-bg);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--star-shadow);
+}
+.star-zoom-box button {
+  width: 34px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--star-hud-border);
+  background: transparent;
+  color: var(--star-text-2);
+  font-size: 14px;
+  font-weight: 700;
+}
+.star-zoom-box button:last-child {
+  border-bottom: 0;
+  font-size: 10px;
+}
+.star-zoom-box button:hover {
+  background: var(--star-hud-hover);
+  color: var(--star-accent);
+}
+.star-zoom-box button.grid-toggle-btn.active {
+  background: rgba(92, 225, 230, 0.18);
+  color: var(--star-accent);
+}
+
+.star-legend-card {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  padding: 5px 10px;
+  border: 1px solid var(--star-hud-border);
+  border-radius: 5px;
+  background: var(--star-hud-bg);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--star-shadow);
+  font-size: 10.5px;
+  color: var(--star-text-2);
+  max-width: calc(100cqi - 24px);
+}
+.star-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.star-legend-item.status-note {
+  color: var(--star-accent);
+  font-weight: 700;
+}
+.lg-line {
+  width: 16px;
+  height: 0;
+  border-top: 2px solid var(--star-accent);
+  flex: none;
+}
+.lg-line.thin {
+  border-top-width: 1px;
+  border-color: var(--star-text-2);
+}
+.lg-line.dash {
+  border-top-style: dashed;
+  border-color: var(--star-relay);
+}
+.star-legend-link {
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--star-accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+/* Visually hidden accessible index */
+.sr-map-index {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── Scoped SVG Star Map Layers ─────────────────────────────────────────── */
+.star-stage :deep(.tac-grid) {
+  pointer-events: none;
+}
+.star-stage:not([data-grid]) :deep(.tac-grid) {
+  display: none;
+}
+
+.star-stage :deep(.cell-fog) {
+  fill: rgba(120, 170, 220, 0.018);
+  stroke: rgba(120, 170, 220, 0.085);
+  stroke-width: 0.8;
+  stroke-dasharray: 2 7;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.star-stage :deep(.star-cell) {
+  cursor: pointer;
+  transition: fill-opacity 0.16s, opacity 0.2s;
+}
+.star-stage :deep(.star-cell:hover),
+.star-stage :deep(.star-cell.is-hovered),
+.star-stage :deep(.star-cell.is-chain-hovered) {
+  fill-opacity: 0.36;
+}
+.star-stage :deep(.star-cell.dimmed) {
+  opacity: 0.16;
+}
+.star-stage :deep(.star-cell.is-dormant) {
+  opacity: 0.56;
+}
+
+.star-stage :deep(.jun-ribbon) {
+  fill: none;
+  stroke-width: 12;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  opacity: 0.3;
+  pointer-events: none;
+}
+.star-stage :deep(.empire-ribbon) {
+  fill: none;
+  stroke-width: 28;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  opacity: 0.24;
+  pointer-events: none;
+}
+
+.star-stage :deep(.star-lane) {
+  fill: none;
+  stroke: var(--star-lane);
+  stroke-width: 1;
+  pointer-events: none;
+}
+.star-stage :deep(.star-lane.fog) {
+  stroke-dasharray: 2 6;
+}
+.star-stage :deep(.star-lane.dimmed) {
+  opacity: 0.14;
+}
+
+.star-stage :deep(.star-jun-border) {
+  fill: none;
+  stroke-width: 1.2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  stroke-dasharray: 5 4;
+  pointer-events: none;
+}
+.star-stage :deep(.star-empire-glow) {
+  fill: none;
+  stroke-width: 7;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  opacity: 0.38;
+  pointer-events: none;
+}
+.star-stage :deep(.star-empire-core) {
+  fill: none;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+.star-stage :deep(.star-inter-dots) {
+  fill: none;
+  stroke: #ffffff;
+  stroke-width: 1.3;
+  stroke-dasharray: 3 6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  pointer-events: none;
+  opacity: 0.72;
+}
+
+.star-stage :deep(.star-route-glow) {
+  fill: none;
+  stroke-width: 6;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+.star-stage :deep(.star-route) {
+  fill: none;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+.star-stage :deep(.star-route.retry) {
+  stroke-dasharray: 4 4;
+}
+.star-stage :deep(.star-route.dimmed) {
+  opacity: 0.14;
+}
+.star-stage :deep(.star-route-tag rect) {
+  fill: var(--star-hud-solid);
+}
+.star-stage :deep(.star-route-tag.clickable) {
+  cursor: pointer;
+}
+
+.star-stage :deep(.star-hit),
+.star-stage :deep(.capital-star-hit),
+.star-stage :deep(.empire-watermark),
+.star-stage :deep(.star-jun-label) {
+  cursor: pointer;
+}
+.star-stage :deep(.star-hit.dimmed),
+.star-stage :deep(.capital-star-hit.dimmed),
+.star-stage :deep(.star-jun-label.dimmed) {
+  opacity: 0.16;
+}
+.star-stage :deep(.star-hit.dimmed .star-beacon-pill) {
+  display: none;
+}
+.star-stage :deep(.star-hit.is-dormant) {
+  opacity: 0.72;
+}
+.star-stage :deep(.star-glyph) {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 0.16s ease;
+}
+.star-stage :deep(.star-hit:hover .star-glyph),
+.star-stage :deep(.star-hit.is-hovered .star-glyph),
+.star-stage :deep(.capital-star-hit:hover .star-glyph),
+.star-stage :deep(.capital-star-hit.is-hovered .star-glyph) {
+  transform: scale(1.16);
+}
+.star-stage :deep(.star-map-text) {
+  paint-order: stroke;
+  stroke: #040810;
+  stroke-width: 3.2px;
+  stroke-linejoin: round;
+}
+.star-stage :deep(.star-jun-rename) {
+  opacity: 0;
+  transition: opacity 0.16s ease;
+  cursor: pointer;
+}
+.star-stage :deep(.star-jun-label:hover .star-jun-rename),
+.star-stage :deep(.star-jun-label.is-hovered .star-jun-rename) {
+  opacity: 1;
+}
+
+/* ── Animations (Paused cleanly when inactive, interacting or reduced-motion) ── */
+@media (prefers-reduced-motion: no-preference) {
+  .star-stage :deep(.star-route.active) {
+    stroke-dasharray: 9 6;
+    animation: sm-flow 1.3s linear infinite;
+  }
+  .star-stage :deep(.star-route.relay) {
+    stroke-dasharray: 7 5;
+    stroke-width: 2.1;
+    animation: sm-flow 1.7s linear infinite;
+  }
+  .star-stage :deep(.star-pulse-ring) {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: sm-ring 2.1s ease-out infinite;
+  }
+  .star-stage :deep(.star-orbit) {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: sm-spin 11s linear infinite;
+  }
+  .star-stage :deep(.star-orbit.rev) {
+    animation-duration: 17s;
+    animation-direction: reverse;
+  }
+  .star-stage :deep(.star-shockwave) {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: sm-shock 1.25s cubic-bezier(0.15, 0.8, 0.3, 1) forwards;
+    pointer-events: none;
+  }
+  .star-stage :deep(.reveal .rv-cell) {
+    animation: sm-rv-fade 0.8s ease-out backwards;
+    animation-delay: var(--d, 0s);
+  }
+  .star-stage :deep(.reveal .rv-star) {
+    animation: sm-rv-pop 0.55s cubic-bezier(0.2, 1.45, 0.4, 1) backwards;
+    animation-delay: var(--d, 0s);
+  }
+  .star-stage :deep(.reveal .rv-lane) {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: sm-rv-draw 0.85s ease-out backwards;
+    animation-delay: var(--d, 0s);
+  }
+  .star-stage :deep(.reveal .rv-soft) {
+    animation: sm-rv-fade 0.75s ease-out backwards;
+    animation-delay: var(--d, 0s);
+  }
+  .star-stage.is-paused :deep(*),
+  .star-stage.is-interacting :deep(.star-route),
+  .star-stage.is-interacting :deep(.star-pulse-ring),
+  .star-stage.is-interacting :deep(.star-orbit) {
+    animation-play-state: paused !important;
+  }
+}
+
+.star-stage.is-interacting .star-filter-strip,
+.star-stage.is-interacting .star-hud-btn,
+.star-stage.is-interacting .star-alert,
+.star-stage.is-interacting .star-route-banner,
+.star-stage.is-interacting .star-zoom-box,
+.star-stage.is-interacting .star-legend-card {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: var(--star-hud-solid);
+}
+
+@keyframes sm-flow {
+  from { stroke-dashoffset: 30; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes sm-ring {
+  0% { transform: scale(0.7); opacity: 0.95; }
+  100% { transform: scale(2.25); opacity: 0; }
+}
+@keyframes sm-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes sm-shock {
+  0% { transform: scale(0.2); opacity: 1; stroke-width: 7; }
+  100% { transform: scale(1); opacity: 0; stroke-width: 0.6; }
+}
+@keyframes sm-rv-fade {
+  from { opacity: 0; }
+}
+@keyframes sm-rv-pop {
+  from { opacity: 0; transform: scale(0.15); }
+}
+@keyframes sm-rv-draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+
+@container (max-width: 980px) {
+  .shortcut-kbd,
+  .btn-label {
+    display: none;
+  }
+}
+@media (max-width: 960px) {
+  .shortcut-kbd,
+  .btn-label {
+    display: none;
+  }
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .star-filter-strip,
+  .star-hud-btn,
+  .star-alert,
+  .star-route-banner,
+  .star-zoom-box,
+  .star-legend-card {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--star-hud-solid);
+  }
+}
+@media (max-width: 767px) {
+  .star-hud-chrome {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    gap: 6px;
+  }
+  .star-filter-strip {
+    max-width: calc(100vw - 16px);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .star-outliner {
+    width: 100%;
+  }
+  .star-zoom-box button {
+    width: 38px;
+    height: 36px;
+    min-height: 36px;
+    font-size: 16px;
+  }
+  .star-legend-card {
+    display: none;
+  }
+}
+</style>

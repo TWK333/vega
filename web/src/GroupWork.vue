@@ -1,13 +1,14 @@
 <script setup vapor>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, defineVaporAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
 import GroupTerritoryMap from "./GroupTerritoryMap.vue";
 import { taskDisplayTitle } from "./conversation.js";
 import { chainTasks } from "../../shared/task-chain";
-// The group's 工作面板: Voronoi territory map (州/治所 = bots, 郡 = task chains, 县 = tasks).
-// Clicking any city opens its existing TaskDetail beside the topic chat; clicking a bot's 治所 filters chat to that bot.
+const GroupStarMap = defineVaporAsyncComponent(() => import("./GroupStarMap.vue"));
+// The group's 工作面板: Voronoi territory map (州/治所 = bots, 郡 = task chains, 县 = tasks) & Stellaris star map.
+// Clicking any city/star opens its existing TaskDetail beside the topic chat; clicking a bot's 治所/母星系 filters chat to that bot.
 const props = defineProps({
   group: Object,
   members: Array,
@@ -18,6 +19,7 @@ const props = defineProps({
   focus: Object,
   focusedBotId: { type: String, default: "" },
   fullscreen: Boolean,
+  mapKind: { type: String, default: "territory" },
 });
 const emit = defineEmits([
   "select",
@@ -34,6 +36,9 @@ const emit = defineEmits([
   "open-settings",
 ]);
 const selectedKey = computed(() => props.focus || null);
+const territoryMounted = ref(!props.focus && props.mapKind === "territory");
+const starMounted = ref(!props.focus && props.mapKind === "star");
+const territoryFullscreen = ref(props.fullscreen);
 const selected = ref(null);
 const detailLoading = ref(false);
 const error = ref("");
@@ -122,6 +127,19 @@ function onGlobalKeydown(event) {
     emit("toggle-fullscreen");
   }
 }
+watch(
+  [selectedKey, () => props.mapKind, () => props.fullscreen],
+  ([key, kind, fs]) => {
+    if (!key) {
+      if (kind === "star") starMounted.value = true;
+      else {
+        territoryMounted.value = true;
+        territoryFullscreen.value = fs;
+      }
+    }
+  },
+  { immediate: true },
+);
 watch(selectedKey, (key, previous) => {
   if (key?.task !== previous?.task || key?.member !== previous?.member) {
     selected.value = findLoadedTask(key);
@@ -136,7 +154,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
   <aside class="group-work" :class="{ 'map-main': !selectedKey, fullscreen: fullscreen && !selectedKey }" aria-label="工作面板">
     <template v-if="selectedKey">
       <header class="panel-head">
-        <button type="button" class="icon sm" aria-label="返回任务列表" title="返回疆域图" @click="emit('exit')"><Icon name="back" :size="16" /></button>
+        <button type="button" class="icon sm" aria-label="返回任务列表" :title="mapKind === 'star' ? '返回星空图' : '返回疆域图'" @click="emit('exit')"><Icon name="back" :size="16" /></button>
         <h3>任务详情</h3>
         <button type="button" class="panel-search-btn" title="搜索任务与内容 (Ctrl+K)" aria-label="搜索任务" @click="searchOpen = true">
           <Icon name="search" :size="13" />
@@ -154,20 +172,41 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
         </template>
       </div>
     </template>
-    <GroupTerritoryMap
-      v-else
-      :group="group"
-      :members="members"
-      :loading="loading"
-      :focused-bot-id="focusedBotId"
-      :fullscreen="fullscreen"
-      :rename-chain="renameChain"
-      @select-task="emit('select', $event)"
-      @select-bot="emit('select-bot', $event)"
-      @toggle-fullscreen="emit('toggle-fullscreen')"
-      @open-search="searchOpen = true"
-      @close="emit('close')"
-    />
+    <template v-if="territoryMounted">
+      <div v-show="!selectedKey && mapKind === 'territory'" class="map-pane">
+        <GroupTerritoryMap
+          :group="group"
+          :members="members"
+          :loading="loading"
+          :focused-bot-id="focusedBotId"
+          :fullscreen="territoryFullscreen"
+          :rename-chain="renameChain"
+          @select-task="emit('select', $event)"
+          @select-bot="emit('select-bot', $event)"
+          @toggle-fullscreen="emit('toggle-fullscreen')"
+          @open-search="searchOpen = true"
+          @close="emit('close')"
+        />
+      </div>
+    </template>
+    <template v-if="starMounted">
+      <div v-show="!selectedKey && mapKind === 'star'" class="map-pane">
+        <GroupStarMap
+          :group="group"
+          :members="members"
+          :loading="loading"
+          :focused-bot-id="focusedBotId"
+          :fullscreen="fullscreen"
+          :active="!selectedKey && mapKind === 'star'"
+          :rename-chain="renameChain"
+          @select-task="emit('select', $event)"
+          @select-bot="emit('select-bot', $event)"
+          @toggle-fullscreen="emit('toggle-fullscreen')"
+          @open-search="searchOpen = true"
+          @close="emit('close')"
+        />
+      </div>
+    </template>
     <TaskSearchModal
       :open="searchOpen"
       :entries="searchEntries"
@@ -182,6 +221,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
 <style scoped>
 .group-work { display: flex; flex-direction: column; flex: none; min-width: 0; min-height: 0; width: clamp(440px, 66%, 1280px); max-width: calc(100% - 340px); border-left: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
 .group-work.map-main.fullscreen { flex: 1; width: 100%; max-width: none; border-left: 0; }
+.map-pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
 .panel-search-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text-2); font-size: 12px; font-weight: 500; }
