@@ -1,12 +1,15 @@
 <script setup vapor>
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import ConversationTimeline from "./ConversationTimeline.vue";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
-import StageFlowTree from "./StageFlowTree.vue";
 import { CHAT_PAGE_SIZE, mergeMessages } from "./chat-history.js";
 import { filesArchiveBase } from "./markdown.js";
 import { formatToolText, formatToolValue } from "./tool-format.js";
+import { openImageFromEvent } from "./image-lightbox.js";
+
+const StageFlowTree = defineVaporAsyncComponent(() => import("./StageFlowTree.vue"));
+
 const props = defineProps({
   api: Function,
   sessionId: String,
@@ -16,14 +19,19 @@ const props = defineProps({
   model: String,
 });
 const emit = defineEmits(["back", "open"]);
+const makeShallowRef = typeof shallowRef === "function" ? shallowRef : ref;
 const sessionPath = () => (props.debug ? "/debug/sessions/" : "/sessions/") + encodeURIComponent(props.sessionId);
 const canExport = () => !!(props.debug || props.admin);
 const exportUrl = (sessionId = props.sessionId) => "/api/debug/sessions/" + encodeURIComponent(sessionId) + "/export";
 const safeExportName = (sessionId = props.sessionId) => "vega-session-" + String(sessionId || "session").replace(/[^a-zA-Z0-9._-]/g, "_") + ".json";
 const raw = ref(false);
-const record = ref(null);
-const session = ref(null),
-  messages = ref([]),
+const expandAll = ref(false);
+const expandVersion = ref(0);
+const errorsOnly = ref(false);
+const rawOpened = ref({});
+const record = makeShallowRef(null);
+const session = makeShallowRef(null),
+  messages = makeShallowRef([]),
   running = ref(false),
   hasMore = ref(false),
   busy = ref(false),
@@ -35,7 +43,26 @@ const selectedRunId = ref("");
 let version = 0, refreshVersion = 0, activeSession = "", ready = false;
 let pendingJumpSession = "", pendingJumpSeq = 0;
 const OLDER_THRESHOLD = 600;
+const MAX_FILL_PAGES = 10;
 const nearBottom = () => !transcript.value || transcript.value.scrollHeight - transcript.value.scrollTop - transcript.value.clientHeight < 80;
+const errorCount = computed(() => messages.value.reduce((count, m) => count + (m?.error ? 1 : 0), 0));
+const displayedRawMessages = computed(() => (errorsOnly.value ? messages.value.filter((m) => m?.error) : messages.value));
+const isRawOpen = (key) => (key in rawOpened.value ? rawOpened.value[key] : expandAll.value);
+function onRawToggle(key, isOpen) {
+  if (isRawOpen(key) === isOpen) return;
+  rawOpened.value = { ...rawOpened.value, [key]: isOpen };
+}
+function toggleExpandAll() {
+  expandAll.value = !expandAll.value;
+  expandVersion.value++;
+  rawOpened.value = {};
+}
+function onRawImageClick(event) {
+  if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (openImageFromEvent(event, event.currentTarget?.closest?.(".employee-session"))) {
+    event.preventDefault();
+  }
+}
 async function jumpToMessageSeq(targetSeq, reqVersion = version) {
   if (!Number.isFinite(targetSeq) || targetSeq <= 0) return;
   let pages = 0;
@@ -95,6 +122,10 @@ async function refresh() {
     version++;
     ready = false;
     loadingOlder.value = false;
+    expandAll.value = false;
+    expandVersion.value = 0;
+    errorsOnly.value = false;
+    rawOpened.value = {};
     record.value = null;
     session.value = null;
     messages.value = [];
@@ -181,12 +212,14 @@ async function loadOlder() {
   }
 }
 async function fillViewport(current = version) {
-  // A raw page can collapse into one tool summary; page all roles until the reader can scroll.
-  while (current === version && hasMore.value && transcript.value) {
+  // A raw page can collapse into one tool summary; page all roles until the reader can scroll (bounded by MAX_FILL_PAGES).
+  let pages = 0;
+  while (current === version && hasMore.value && transcript.value && pages < MAX_FILL_PAGES) {
     const el = transcript.value;
     if (el.scrollHeight > el.clientHeight + OLDER_THRESHOLD) break;
     const first = messages.value[0]?.seq;
     await loadOlder();
+    pages++;
     if (messages.value[0]?.seq === first) break;
   }
 }
@@ -343,6 +376,8 @@ onBeforeUnmount(() => { version++; });
 <template>
   <PageHeader :title="session?.title || '热心市民会话记录'" :subtitle="debug ? '调试会话' : (session?.phaseRole ? '阶段子记录' : session?.agentChild ? '分身只读记录' : '只读执行记录')" :back="debug ? '调试会话' : '返回工作区'" @back="emit('back')">
     <template #title-extra><span :class="['badge', running ? 'info' : '']"><span v-if="running" class="dot info pulse"></span>{{ running ? "执行中" : "执行记录" }}</span></template>
+    <button v-if="messages.length" type="button" class="sm" :aria-pressed="expandAll" :title="expandAll ? '收起全部过程与工具步骤' : '展开全部过程与工具步骤'" @click="toggleExpandAll">{{ expandAll ? "全部收起" : "全部展开" }}</button>
+    <button v-if="messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" title="仅显示失败/报错项" @click="errorsOnly = !errorsOnly">仅看错误<span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>
     <button v-if="stages.length > 1" type="button" class="sm" :aria-pressed="flowOpen" title="切换右侧执行流程树" @click="flowOpen = !flowOpen"><Icon name="graph" :size="14" /><span class="hide-mobile">流程树</span><span class="stage-badge">{{ stages.length }}</span></button>
     <button v-if="debug" type="button" class="sm" :aria-pressed="raw" @click="raw = !raw"><Icon name="code" :size="14" /><span class="hide-mobile">{{ raw ? '整理视图' : '原始消息' }}</span></button>
     <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" title="导出该会话的全部记录（JSON）" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" /><span class="hide-mobile">{{ exporting ? '导出中…' : '导出会话' }}</span></button>
@@ -359,68 +394,109 @@ onBeforeUnmount(() => { version++; });
     <div class="session-inner">
     <p class="callout info session-note"><Icon name="lock" :size="14" /><span>只读执行记录；如需补充、审批或续做，请返回这位热心市民的工作区。这里不能输入或重放操作。<template v-if="debug || admin">导出该会话截至导出时的全部原始消息、阶段索引、工具参数与本地路径，分享前请脱敏；图片仅保留引用。</template></span></p>
     <dl v-if="debug && session" class="debug-metadata"><dt>Session ID</dt><dd>{{ session.id }}</dd><dt>热心市民 / 任务</dt><dd>{{ session.employeeId }} / {{ session.taskId || '沟通会话' }}</dd><dt>会话场景</dt><dd>{{ session.scene || 'lightweight' }}</dd><dt>执行位置</dt><dd>{{ session.localAgent ? (session.clientName || session.clientId) : '服务端' }} · {{ session.cwd }}</dd></dl>
-    <p v-if="error" class="banner error" role="alert">{{ error }}</p>
+    <div v-if="error" class="banner error" role="alert">
+      <span>{{ error }}</span>
+      <button type="button" class="sm ghost" :disabled="busy" @click="refresh">重试</button>
+    </div>
     <p v-if="busy && !messages.length" class="context-note" role="status"><span class="spinner"></span>正在加载记录…</p>
     <div v-if="hasMore" class="load-older" :aria-busy="loadingOlder">
       <span v-if="loadingOlder" class="spinner" role="status" aria-label="正在加载更早的记录"></span>
       <button v-else type="button" class="sm ghost" @click="loadOlder">上滑查看更早的记录</button>
     </div>
-    <ConversationTimeline v-if="!raw" :key="sessionId" :messages="messages" :running="running" :model="model" :archive-base="archiveBase" @open="emit('open', $event)" />
-    <template v-else><article
-      v-for="(message, i) in messages"
-      :key="sessionId + '-' + (message.seq || i)"
-      :class="['message', message.role]"
-      :data-msg-seq="message.seq || 0"
-    >
-      <details v-if="message.role === 'tool'" class="tool-block">
-        <summary>{{ message.error ? "⚠" : "✓" }} {{ message.name }}</summary>
-        <pre>{{ formatToolText(message.text) }}</pre>
-        <img
-          v-for="(image, n) in message.images || []"
-          :key="n"
-          :src="
-            image.url ||
-            (image.blobId
-              ? '/api/blobs/' + image.blobId
-              : 'data:' + image.mime + ';base64,' + image.data)
-          "
-          alt="工具返回的图片"
-          loading="lazy"
-          decoding="async"
-        />
-      </details>
-      <template v-else
-        ><div class="message-meta">
-          <span>{{ message.role === "user" ? "任务输入" : "Vega" }}</span
-          ><span>{{ message.model || "" }}</span>
-        </div>
-        <details v-if="message.thinking" class="reasoning">
-          <summary>思考过程</summary>
-          <pre>{{ message.thinking }}</pre>
+    <ConversationTimeline
+      v-if="!raw"
+      :key="sessionId"
+      :messages="messages"
+      :running="running"
+      :model="model"
+      :archive-base="archiveBase"
+      :expand-all="expandAll"
+      :expand-version="expandVersion"
+      :errors-only="errorsOnly"
+      @open="emit('open', $event)"
+    />
+    <template v-else>
+      <article
+        v-for="(message, i) in displayedRawMessages"
+        :key="sessionId + '-' + (message.seq || i)"
+        :class="['message', message.role]"
+        :data-msg-seq="message.seq || 0"
+      >
+        <details
+          v-if="message.role === 'tool'"
+          class="tool-block"
+          :open="isRawOpen('tool-' + (message.seq || i))"
+          @toggle="onRawToggle('tool-' + (message.seq || i), $event.target.open)"
+        >
+          <summary>{{ message.error ? "⚠" : "✓" }} {{ message.name }}</summary>
+          <template v-if="isRawOpen('tool-' + (message.seq || i))">
+            <pre>{{ formatToolText(message.text) }}</pre>
+            <img
+              v-for="(image, n) in message.images || []"
+              :key="n"
+              :src="
+                image.url ||
+                (image.blobId
+                  ? '/api/blobs/' + image.blobId
+                  : 'data:' + image.mime + ';base64,' + image.data)
+              "
+              alt="工具返回的图片"
+              title="点击查看大图"
+              loading="lazy"
+              decoding="async"
+              @click="onRawImageClick"
+            />
+          </template>
         </details>
-        <div class="message-text">
-          {{ debug ? message.text : message.displayText || message.text }}
-        </div>
-        <details v-if="debug && message.calls?.length" class="tool-block"><summary>原始工具参数</summary><pre>{{ formatToolValue(message.calls) }}</pre></details>
-        <div v-else-if="message.calls?.length" class="calls">
-          <span v-for="call in message.calls" :key="call.id"
-            >↳ {{ call.name }}</span
+        <template v-else
+          ><div class="message-meta">
+            <span>{{ message.role === "user" ? "任务输入" : "Vega" }}</span
+            ><span>{{ message.model || "" }}</span>
+          </div>
+          <details
+            v-if="message.thinking"
+            class="reasoning"
+            :open="isRawOpen('think-' + (message.seq || i))"
+            @toggle="onRawToggle('think-' + (message.seq || i), $event.target.open)"
           >
-        </div>
-        <img
-          v-for="(image, n) in message.images || []"
-          :key="n"
-          :src="
-            image.url ||
-            (image.blobId
-              ? '/api/blobs/' + image.blobId
-              : 'data:' + image.mime + ';base64,' + image.data)
-          "
-          alt="任务附图"
-          loading="lazy"
-          decoding="async"
-      /></template>
-    </article></template>
+            <summary>思考过程</summary>
+            <pre v-if="isRawOpen('think-' + (message.seq || i))">{{ message.thinking }}</pre>
+          </details>
+          <div class="message-text">
+            {{ debug ? message.text : message.displayText || message.text }}
+          </div>
+          <details
+            v-if="debug && message.calls?.length"
+            class="tool-block"
+            :open="isRawOpen('calls-' + (message.seq || i))"
+            @toggle="onRawToggle('calls-' + (message.seq || i), $event.target.open)"
+          >
+            <summary>原始工具参数</summary>
+            <pre v-if="isRawOpen('calls-' + (message.seq || i))">{{ formatToolValue(message.calls) }}</pre>
+          </details>
+          <div v-else-if="message.calls?.length" class="calls">
+            <span v-for="call in message.calls" :key="call.id"
+              >↳ {{ call.name }}</span
+            >
+          </div>
+          <img
+            v-for="(image, n) in message.images || []"
+            :key="n"
+            :src="
+              image.url ||
+              (image.blobId
+                ? '/api/blobs/' + image.blobId
+                : 'data:' + image.mime + ';base64,' + image.data)
+            "
+            alt="任务附图"
+            title="点击查看大图"
+            loading="lazy"
+            decoding="async"
+            @click="onRawImageClick"
+        /></template>
+      </article>
+      <p v-if="errorsOnly && messages.length && !displayedRawMessages.length" class="empty-card">当前已加载记录中没有错误项</p>
+    </template>
     <p v-if="!busy && !messages.length && !error" class="empty-card">
       还没有执行记录
     </p>
@@ -441,11 +517,14 @@ onBeforeUnmount(() => { version++; });
 .employee-session { flex: 1; min-width: 0; padding: 20px 24px; background: var(--surface); overflow-anchor: none; }
 .session-inner { max-width: var(--read-w, 760px); width: 100%; margin: 0 auto; }
 .stage-badge { padding: 0 5px; border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.stage-badge.err { background: var(--danger-soft); color: var(--danger); }
+button.sm.active { border-color: var(--danger-border); background: var(--danger-soft); color: var(--danger); }
 .session-note { margin: 0 0 12px; }
 .load-older { display: flex; align-items: center; justify-content: center; height: 32px; margin: 0 auto 12px; color: var(--muted); }
 .debug-metadata { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; margin: 0 0 16px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); font-size: 12px; }
 .debug-metadata dt { color: var(--muted); }
 .debug-metadata dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
+.employee-session img { cursor: zoom-in; }
 @media (max-width: 960px) {
   .session-body :deep(.stage-flow-aside) {
     position: absolute;

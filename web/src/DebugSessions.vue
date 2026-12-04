@@ -1,5 +1,5 @@
 <script setup vapor>
-import { ref, computed, onMounted, onBeforeUnmount, watch } from "vue";
+import { ref, shallowRef, computed, onMounted, onBeforeUnmount, watch } from "vue";
 import EmployeeSessionView from "./EmployeeSessionView.vue";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
@@ -8,38 +8,144 @@ import { taskLabel, taskTone } from "./task-status";
 import { groupDebugSessions, visibleDebugSessions } from "./debug-sessions.js";
 const props = defineProps({ api: Function, revision: Number, tab: String, model: String });
 const emit = defineEmits(["tab"]);
-const sessions = ref([]), selected = ref(""), employee = ref(""), search = ref(""), busy = ref(false), error = ref("");
+const PAGE_SIZE = 200;
+const REFRESH_THROTTLE_MS = 600;
+const sessions = shallowRef([]), selected = ref(""), employee = ref(""), search = ref(""), busy = ref(false), loadingMore = ref(false), error = ref("");
+const limit = ref(PAGE_SIZE), total = ref(0), hasMore = ref(false), loadedPages = ref(1);
+const detailRevision = ref(props.revision || 0);
 const labels = { chat: "沟通", group: "群聊", narrator: "旁白", work: "主执行", computer: "浏览器", ui_polish: "UI 精调" };
 const icons = { chat: "inbox", group: "users", narrator: "inbox", work: "code", computer: "globe", ui_polish: "layers" };
 const employees = computed(() => [...new Map(sessions.value.filter((session) => session.employeeId).map((session) => [session.employeeId, session.employeeName])).entries()]);
 const visible = computed(() => visibleDebugSessions(sessions.value, { employeeId: employee.value, query: search.value }));
 const groups = computed(() => groupDebugSessions(visible.value));
-let disposed = false, version = 0;
-async function refresh() {
-  const current = ++version; busy.value = true; error.value = "";
-  try { const result = await props.api("/debug/sessions"); if (!disposed && current === version) sessions.value = result; }
-  catch (e) { if (!disposed) error.value = e.message; }
-  finally { if (!disposed && current === version) busy.value = false; }
+let disposed = false, version = 0, throttleTimer = 0, lastRefreshAt = 0, pendingWhileHidden = false;
+function parsePage(result) {
+  if (Array.isArray(result)) {
+    return { list: result, total: result.length, hasMore: false };
+  }
+  const list = Array.isArray(result?.sessions)
+    ? result.sessions
+    : Array.isArray(result?.items)
+      ? result.items
+      : [];
+  const totalCount = Number(result?.total ?? list.length) || list.length;
+  const more = typeof result?.hasMore === "boolean" ? result.hasMore : list.length < totalCount;
+  return { list, total: totalCount, hasMore: more };
 }
-watch(() => props.revision, refresh);
-onMounted(refresh);
+async function refresh({ silent = false } = {}) {
+  const current = ++version;
+  lastRefreshAt = Date.now();
+  if (!silent) busy.value = true;
+  error.value = "";
+  try {
+    const result = await props.api(`/debug/sessions?limit=${limit.value}&offset=0`);
+    if (disposed || current !== version) return;
+    const page = parsePage(result);
+    if (loadedPages.value > 1 && sessions.value.length > page.list.length) {
+      const seen = new Set(page.list.map((s) => s.id));
+      const tail = sessions.value.filter((s) => !seen.has(s.id));
+      const merged = [...page.list, ...tail];
+      sessions.value = merged;
+      total.value = Math.max(page.total, merged.length);
+      hasMore.value = merged.length < total.value;
+    } else {
+      loadedPages.value = 1;
+      sessions.value = page.list;
+      total.value = page.total;
+      hasMore.value = page.hasMore;
+    }
+  } catch (e) {
+    if (!disposed && current === version) error.value = e.message || "加载调试会话失败";
+  } finally {
+    if (!disposed && current === version) {
+      busy.value = false;
+      loadingMore.value = false;
+    }
+  }
+}
+async function loadMore() {
+  if (busy.value || loadingMore.value || !hasMore.value) return;
+  const current = ++version;
+  loadingMore.value = true;
+  error.value = "";
+  const offset = sessions.value.length;
+  try {
+    const result = await props.api(`/debug/sessions?limit=${limit.value}&offset=${offset}`);
+    if (disposed || current !== version) return;
+    const page = parsePage(result);
+    const seen = new Set(sessions.value.map((s) => s.id));
+    const appended = page.list.filter((s) => !seen.has(s.id));
+    const merged = appended.length ? [...sessions.value, ...appended] : sessions.value;
+    sessions.value = merged;
+    loadedPages.value += 1;
+    total.value = Math.max(page.total, merged.length);
+    hasMore.value = page.hasMore && appended.length > 0 && merged.length < total.value;
+  } catch (e) {
+    if (!disposed && current === version) error.value = e.message || "加载更多会话失败";
+  } finally {
+    if (!disposed && current === version) loadingMore.value = false;
+  }
+}
+function triggerThrottledRefresh() {
+  if (disposed) return;
+  if (typeof document !== "undefined" && document.hidden) {
+    pendingWhileHidden = true;
+    return;
+  }
+  const elapsed = Date.now() - lastRefreshAt;
+  if (elapsed >= REFRESH_THROTTLE_MS && !throttleTimer) {
+    detailRevision.value = props.revision || 0;
+    void refresh({ silent: true });
+    return;
+  }
+  if (!throttleTimer) {
+    throttleTimer = setTimeout(() => {
+      throttleTimer = 0;
+      if (disposed) return;
+      if (typeof document !== "undefined" && document.hidden) {
+        pendingWhileHidden = true;
+        return;
+      }
+      detailRevision.value = props.revision || 0;
+      void refresh({ silent: true });
+    }, Math.max(50, REFRESH_THROTTLE_MS - elapsed));
+  }
+}
+function onVisibilityChange() {
+  if (!disposed && !document.hidden && pendingWhileHidden) {
+    pendingWhileHidden = false;
+    triggerThrottledRefresh();
+  }
+}
+watch(() => props.revision, (next, prev) => {
+  if (prev !== undefined && next !== prev) triggerThrottledRefresh();
+});
+onMounted(() => {
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  void refresh();
+});
 // The selected session lives in the address (/debug/:session).
 watch(() => props.tab, (id) => { selected.value = id || ""; }, { immediate: true });
 watch(selected, (id) => { if (id !== (props.tab || "")) emit("tab", id); });
-onBeforeUnmount(() => { disposed = true; version++; });
+onBeforeUnmount(() => {
+  disposed = true;
+  version++;
+  clearTimeout(throttleTimer);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+});
 </script>
 <template>
   <div class="debug-layout" :class="{ 'has-selection': !!selected }">
     <section class="debug-list-pane" aria-label="调试会话列表">
       <PageHeader title="调试会话" subtitle="按任务归组，查看各账号的热心市民会话与工具记录">
-        <button type="button" class="sm" :disabled="busy" title="刷新" @click="refresh"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新</span></button>
+        <button type="button" class="sm" :disabled="busy" title="刷新" @click="refresh()"><Icon name="refresh" :size="14" /><span class="hide-mobile">刷新</span></button>
       </PageHeader>
       <div class="debug-filters">
         <select v-model="employee" aria-label="热心市民"><option value="">全部热心市民</option><option v-for="[id, name] in employees" :key="id" :value="id">{{ name }}</option></select>
         <label class="search"><Icon name="search" :size="14" /><input v-model="search" aria-label="按归属用户、任务 ID、任务内容、会话 ID、标题或热心市民查找" placeholder="用户、任务 ID、内容或会话" /></label>
       </div>
-      <p class="debug-count"><span>{{ groups.filter(group => group.taskId).length }} 个任务 · {{ visible.length }} 个会话</span><span><Icon name="lock" :size="11" />只读</span></p>
-      <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span></p>
+      <p class="debug-count"><span>{{ groups.filter(group => group.taskId).length }} 个任务 · {{ visible.length }} 个会话<template v-if="hasMore && total > sessions.length">（共 {{ total }}）</template></span><span><Icon name="lock" :size="11" />只读</span></p>
+      <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="sm" :disabled="busy" @click="refresh()">重试</button></p>
       <div class="debug-list">
         <p v-if="!groups.length" class="empty-state">{{ busy ? '正在读取…' : '没有匹配的热心市民会话' }}</p>
         <section v-for="group in groups" :key="group.key" class="debug-group" :class="{ loose: !group.taskId }" :aria-label="group.taskId ? '任务 ' + group.taskId : group.label">
@@ -58,10 +164,15 @@ onBeforeUnmount(() => { disposed = true; version++; });
             <span class="debug-session-end"><time :title="formatBeijing(session.createdAt)">{{ formatBeijing(session.createdAt).slice(5, 16) }}</time><Icon :name="session.localAgent ? 'laptop' : 'server'" :size="12" :title="session.localAgent ? '客户端 · ' + (session.clientName || session.clientId) : '服务端'" /></span>
           </button>
         </section>
+        <div v-if="hasMore" class="debug-load-more">
+          <button type="button" class="sm" :disabled="busy || loadingMore" @click="loadMore">
+            {{ loadingMore ? "正在加载…" : `加载更多（已显示 ${sessions.length}${total > sessions.length ? " / " + total : ""}）` }}
+          </button>
+        </div>
       </div>
     </section>
     <section class="debug-detail-pane" aria-label="会话记录">
-      <EmployeeSessionView v-if="selected" :key="selected" :api="api" :session-id="selected" :revision="revision" :model="model" debug @back="selected = ''" @open="selected = $event" />
+      <EmployeeSessionView v-if="selected" :key="selected" :api="api" :session-id="selected" :revision="detailRevision" :model="model" debug @back="selected = ''" @open="selected = $event" />
       <div v-else class="debug-placeholder"><Icon name="code" :size="32" /><strong>选择一个会话</strong><span>查看完整消息、工具调用与原始参数。</span></div>
     </section>
   </div>
@@ -106,6 +217,7 @@ onBeforeUnmount(() => { disposed = true; version++; });
 .debug-placeholder { display: grid; align-content: center; justify-items: center; gap: 6px; flex: 1; color: var(--muted); font-size: 12px; }
 .debug-placeholder strong { color: var(--text); font-size: 14px; }
 .debug-placeholder .icon-svg { color: var(--faint); }
+.debug-load-more { display: flex; justify-content: center; padding: 8px 0 4px; }
 @media (max-width: 1099px) {
   .debug-layout { grid-template-columns: minmax(0, 1fr); }
   .debug-list-pane { border-right: 0; }

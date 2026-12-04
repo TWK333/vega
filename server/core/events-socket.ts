@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
-import type { Auth, Principal } from "./auth";
+import { AuthError, check, type Auth, type Principal } from "./auth";
 import type { Engine } from "./engine";
 import { eventAllowed } from "./http-auth";
-import { SseChannels, type Request, type Wire } from "./sse";
+import { SseChannels, sseFrame, type Request, type SendOptions, type Wire } from "./sse";
 import { assert, type Obj } from "./util";
 
 type Socket = Wire;
 type Ticket = { hash: string; until: number };
-type Entry = { seq: number; at: number; value: Obj };
+type Entry = { seq: number; at: number; value: Obj; frame?: string };
 export type EventsOptions = {
   /** Server heartbeat and dead-peer check interval. */
   heartbeatMs?: number;
@@ -134,8 +134,12 @@ export class EventsSocket {
         this.close(socket.id);
         try { socket.close(code, reason); } catch {}
       },
-      send = (value: Obj) => {
-        if (this.sessions.has(socket.id)) socket.send(value);
+      send = (value: Obj, options?: SendOptions) => {
+        if (this.sessions.has(socket.id)) socket.send(value, options);
+      },
+      cacheAllowed = (key: string, ok: boolean) => {
+        if (allowed.size > 256) allowed.clear();
+        allowed.set(key, { ok, until: Date.now() + 5000 });
       },
       permitted = async (value: Obj) => {
         // Session and employee events dominate; their permission is stable for a few seconds.
@@ -146,10 +150,7 @@ export class EventsSocket {
         const hit = key && allowed.get(key);
         if (hit && hit.until > Date.now()) return hit.ok;
         const ok = await this.allow(principal.user, value);
-        if (key) {
-          if (allowed.size > 256) allowed.clear();
-          allowed.set(key, { ok, until: Date.now() + 5000 });
-        }
+        if (key) cacheAllowed(key, ok);
         return ok;
       },
       // Permission checks may read the database; one chain per socket keeps events in order.
@@ -163,7 +164,8 @@ export class EventsSocket {
         if (buffered > HARD_BUFFER) return close(4408, "网络拥堵，实时连接已重置");
         // A slow link sheds token streams first; message_end/done still arrive and trigger a refresh.
         if (buffered > SOFT_BUFFER && data) return;
-        socket.send(entry.value, data ? { data: true, key: entry.value.session } : undefined);
+        const frame = (entry.frame ??= sseFrame(entry.value));
+        socket.send(entry.value, data ? { data: true, key: entry.value.session, frame } : { frame });
       }),
       subscribe = (ids: unknown) => {
         subscribed.clear();
@@ -177,7 +179,54 @@ export class EventsSocket {
       revoke = (userId: string) => {
         if (userId === principal.user.id) close(4401, "账号权限已变化");
       };
-    return { close, send, deliver, ordered, subscribe, logout, revoke, principal, subscribed, get buffered() { return socket.buffered; } };
+    return { close, send, deliver, ordered, subscribe, cacheAllowed, logout, revoke, principal, subscribed, get buffered() { return socket.buffered; } };
+  }
+  /** In-place subscription update for an active SSE channel (verifies channel ownership and per-session read permission). */
+  async subscribeByChannel(channelId: string, principal: Principal, ids: unknown): Promise<string[]> {
+    check(typeof channelId === "string" && channelId.length > 0 && channelId.length <= 128, 400, "Invalid realtime channel");
+    check(Array.isArray(ids), 400, "Invalid sessions list");
+    check(ids.length <= 32, 400, "Too many subscribed sessions");
+    const session = this.sessions.get(channelId);
+    check(session, 404, "实时连接已失效，请重新连接");
+    check(
+      session.principal.hash === principal.hash && session.principal.user.id === principal.user.id,
+      403,
+      "无权操作此实时连接",
+    );
+    if (this.channels.has(channelId)) {
+      try {
+        this.channels.owned(channelId, principal.hash);
+      } catch {
+        throw new AuthError(403, "无权操作此实时连接");
+      }
+    }
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      check(typeof id === "string" && /^[\w-]{1,80}$/.test(id), 400, "Invalid session id");
+      if (!seen.has(id) && unique.length < 16) {
+        seen.add(id);
+        unique.push(id);
+      }
+    }
+    const allowedIds = (
+      await Promise.all(
+        unique.map(async (id) => {
+          let ok = false;
+          try {
+            ok = !!(await this.allow(principal.user, { type: "subscribe", session: id }));
+          } catch {
+            ok = false;
+          }
+          session.cacheAllowed("s:" + id, ok);
+          return ok ? id : undefined;
+        }),
+      )
+    ).filter((id): id is string => typeof id === "string");
+    const live = this.sessions.get(channelId);
+    check(live && live === session && live.principal.hash === principal.hash, 404, "实时连接已失效，请重新连接");
+    live.subscribe(allowedIds);
+    return allowedIds;
   }
   /** Engine event intake: merge token deltas briefly, keep per-session order, number and fan out. */
   ingest = (raw: Obj) => {
@@ -217,8 +266,24 @@ export class EventsSocket {
   }
   /** Re-check logins, drop peers that stopped reading, and give every page a cursor when nothing it may see happened. */
   async beat() {
-    for (const session of [...this.sessions.values()]) {
-      if (!await this.auth.resolveHash(session.principal.hash)) {
+    const sessions = [...this.sessions.values()];
+    if (!sessions.length) return;
+    // Deduplicate by unique login hash and validate concurrently instead of serially per connection.
+    const uniqueHashes = [...new Set(sessions.map((s) => s.principal.hash))];
+    const validity = new Map<string, boolean>();
+    await Promise.all(
+      uniqueHashes.map(async (hash) => {
+        try {
+          validity.set(hash, !!(await this.auth.resolveHash(hash)));
+        } catch {
+          validity.set(hash, false);
+        }
+      }),
+    );
+    const heartbeat = { type: "heartbeat", epoch: this.epoch, seq: this.seq };
+    const frame = sseFrame(heartbeat);
+    for (const session of sessions) {
+      if (!validity.get(session.principal.hash)) {
         session.close(4401, "登录已失效");
         continue;
       }
@@ -226,7 +291,7 @@ export class EventsSocket {
         session.close(4408, "网络拥堵，实时连接已重置");
         continue;
       }
-      session.send({ type: "heartbeat", epoch: this.epoch, seq: this.seq });
+      session.send(heartbeat, { frame });
     }
   }
   close(id: string) {

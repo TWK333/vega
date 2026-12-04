@@ -1,6 +1,91 @@
-import { zipSync, strToU8 } from "fflate";
 import { renderMarkdown } from "./markdown.js";
 import { formatBeijing } from "../../shared/time";
+import { canPreviewHtml, exportTitleOf, getPreviewCsrf, setPreviewCsrf } from "./export-meta.js";
+
+export { canPreviewHtml, exportTitleOf, setPreviewCsrf };
+
+let cachedFflate = null;
+async function loadFflate() {
+  if (!cachedFflate) cachedFflate = await import("fflate");
+  return cachedFflate;
+}
+
+const textEncoder = new TextEncoder();
+const toU8 = (text) => textEncoder.encode(String(text));
+
+let crcTable = null;
+function crc32(bytes) {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTable[i] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) crc = crcTable[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** Tiny standards-compliant ZIP (STORE method 0) fallback for sync callers before fflate is dynamically imported. */
+function zipStoreSync(files) {
+  const entries = Object.entries(files).map(([name, data]) => {
+    const nameBytes = toU8(name);
+    const body = data instanceof Uint8Array ? data : toU8(data);
+    return { nameBytes, body, crc: crc32(body) };
+  });
+  let localTotal = 0;
+  let cdTotal = 0;
+  for (const e of entries) {
+    localTotal += 30 + e.nameBytes.length + e.body.length;
+    cdTotal += 46 + e.nameBytes.length;
+  }
+  const out = new Uint8Array(localTotal + cdTotal + 22);
+  const view = new DataView(out.buffer);
+  let offset = 0;
+  const offsets = [];
+  for (const e of entries) {
+    offsets.push(offset);
+    view.setUint32(offset, 0x04034b50, true);
+    view.setUint16(offset + 4, 20, true);
+    view.setUint16(offset + 6, 0x0800, true);
+    view.setUint16(offset + 8, 0, true);
+    view.setUint32(offset + 14, e.crc, true);
+    view.setUint32(offset + 18, e.body.length, true);
+    view.setUint32(offset + 22, e.body.length, true);
+    view.setUint16(offset + 26, e.nameBytes.length, true);
+    out.set(e.nameBytes, offset + 30);
+    out.set(e.body, offset + 30 + e.nameBytes.length);
+    offset += 30 + e.nameBytes.length + e.body.length;
+  }
+  const cdOffset = offset;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    view.setUint32(offset, 0x02014b50, true);
+    view.setUint16(offset + 4, 20, true);
+    view.setUint16(offset + 6, 20, true);
+    view.setUint16(offset + 8, 0x0800, true);
+    view.setUint16(offset + 10, 0, true);
+    view.setUint32(offset + 16, e.crc, true);
+    view.setUint32(offset + 20, e.body.length, true);
+    view.setUint32(offset + 24, e.body.length, true);
+    view.setUint16(offset + 28, e.nameBytes.length, true);
+    view.setUint32(offset + 42, offsets[i], true);
+    out.set(e.nameBytes, offset + 46);
+    offset += 46 + e.nameBytes.length;
+  }
+  view.setUint32(offset, 0x06054b50, true);
+  view.setUint16(offset + 8, entries.length, true);
+  view.setUint16(offset + 10, entries.length, true);
+  view.setUint32(offset + 12, cdTotal, true);
+  view.setUint32(offset + 16, cdOffset, true);
+  return out;
+}
+
+function packZip(files, fflateMod = cachedFflate) {
+  return fflateMod?.zipSync ? fflateMod.zipSync(files) : zipStoreSync(files);
+}
 
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
 const escapeXml = (value) => String(value ?? "").replace(/[&<>"]/g, (c) => ESC[c]);
@@ -201,16 +286,6 @@ function base64(bytes) {
   return btoa(text);
 }
 
-let previewCsrfToken = "";
-
-export function setPreviewCsrf(token) {
-  previewCsrfToken = token || "";
-}
-
-export function canPreviewHtml(markdown) {
-  return Boolean(String(markdown || "").trim());
-}
-
 export function archivedImagePaths(markdown, archiveBase) {
   const { html } = renderMarkdown(markdown || "", { archiveBase });
   return [...new Set([...html.matchAll(ARCHIVED_IMG)].map((m) => m[1].replace(/&amp;/g, "&")))];
@@ -243,12 +318,6 @@ function inlineArchivedImages(html, images, origin) {
     // Never drop an image silently: say what is missing and where it was.
     return `<span class="missing-image">[图片无法导出：${alt}；原地址 ${escapeXml(origin + path)}]</span>`;
   });
-}
-
-/** A short document title from a task's request: its first line without Markdown markers, at most 60 chars. */
-export function exportTitleOf(text, fallback = "任务结果") {
-  const line = String(text || "").split(/\r?\n/).map((row) => row.replace(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/, "").replace(/[*_`]/g, "").trim()).find(Boolean) || "";
-  return line ? (line.length > 60 ? line.slice(0, 60) + "…" : line) : fallback;
 }
 
 // Exports are static: collapsed code folds open (print would hide them) and archived images are inlined or absolute.
@@ -314,7 +383,7 @@ export async function previewHtml(
   } catch {}
   try {
     const doc = buildResultHtmlDocument({ title, request, markdown, origin, archiveBase, relativeArchives: true });
-    const token = csrf ?? previewCsrfToken;
+    const token = csrf ?? getPreviewCsrf();
     const response = await fetcher("/api/previews/html", {
       method: "POST",
       credentials: "same-origin",
@@ -428,7 +497,8 @@ function colName(index) {
   return s;
 }
 
-export function buildXlsxBytes(markdown) {
+export function buildXlsxBytes(markdown, fflateMod = cachedFflate) {
+  const encode = fflateMod?.strToU8 || toU8;
   const tables = parseMarkdownTables(markdown);
   const rows = tables.length
     ? tables.flatMap((table, index) => {
@@ -447,31 +517,32 @@ export function buildXlsxBytes(markdown) {
     return next;
   });
   const files = {
-    "[Content_Types].xml": strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    "[Content_Types].xml": encode(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
       `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
       `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
       `<Default Extension="xml" ContentType="application/xml"/>` +
       `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
       `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
       `</Types>`),
-    "_rels/.rels": strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    "_rels/.rels": encode(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
       `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
       `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
       `</Relationships>`),
-    "xl/workbook.xml": strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    "xl/workbook.xml": encode(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
       `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
       `<sheets><sheet name="结果" sheetId="1" r:id="rId1"/></sheets></workbook>`),
-    "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    "xl/_rels/workbook.xml.rels": encode(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
       `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
       `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
       `</Relationships>`),
-    "xl/worksheets/sheet1.xml": strToU8(sheetXml(normalized)),
+    "xl/worksheets/sheet1.xml": encode(sheetXml(normalized)),
   };
-  return zipSync(files);
+  return packZip(files, fflateMod);
 }
 
-export function downloadXlsx({ title, markdown, filename } = {}) {
-  const bytes = buildXlsxBytes(markdown);
+export async function downloadXlsx({ title, markdown, filename } = {}) {
+  const fflateMod = await loadFflate();
+  const bytes = buildXlsxBytes(markdown, fflateMod);
   downloadBlob(new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), (filename || exportBasename(title)) + ".xlsx");
 }
 
@@ -505,30 +576,32 @@ function htmlToDocxParagraphs(markdown) {
   return paras.join("");
 }
 
-export function buildDocxBytes({ title, request, markdown } = {}) {
+export function buildDocxBytes({ title, request, markdown } = {}, fflateMod = cachedFflate) {
+  const encode = fflateMod?.strToU8 || toU8;
   const body = (String(request || "").trim() ? htmlToDocxParagraphs(`原始要求：\n${request}\n`) : "") + htmlToDocxParagraphs(markdown);
   const document = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
     `<w:body><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>${escapeXml(title || "任务结果")}</w:t></w:r></w:p>${body}` +
     `<w:sectPr/></w:body></w:document>`;
   const files = {
-    "[Content_Types].xml": strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    "[Content_Types].xml": encode(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
       `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
       `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
       `<Default Extension="xml" ContentType="application/xml"/>` +
       `<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>` +
       `</Types>`),
-    "_rels/.rels": strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    "_rels/.rels": encode(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
       `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
       `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>` +
       `</Relationships>`),
-    "word/document.xml": strToU8(document),
+    "word/document.xml": encode(document),
   };
-  return zipSync(files);
+  return packZip(files, fflateMod);
 }
 
-export function downloadDocx({ title, request, markdown, filename } = {}) {
-  const bytes = buildDocxBytes({ title, request, markdown });
+export async function downloadDocx({ title, request, markdown, filename } = {}) {
+  const fflateMod = await loadFflate();
+  const bytes = buildDocxBytes({ title, request, markdown }, fflateMod);
   downloadBlob(new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }), (filename || exportBasename(title)) + ".docx");
 }
 

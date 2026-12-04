@@ -1,5 +1,5 @@
 <script setup vapor>
-import { ref } from "vue";
+import { onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import GroupAvatar from "./GroupAvatar.vue";
@@ -23,8 +23,32 @@ const props = defineProps({
   running: Object,
   currentRoot: String,
 });
-const emit = defineEmits(["choose", "open-group", "create", "navigate", "logout", "close", "expand", "select-session", "remove-session"]);
+const emit = defineEmits(["choose", "open-tasks", "open-group", "create", "navigate", "logout", "close", "expand", "select-session", "remove-session"]);
 const clientOpen = ref(false);
+const clientStatusRef = ref(null);
+function onClientKeydown(event) {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    clientOpen.value = false;
+  }
+}
+function onClientPointerDown(event) {
+  if (clientStatusRef.value && !clientStatusRef.value.contains(event.target)) {
+    clientOpen.value = false;
+  }
+}
+function bindClientPopover(active) {
+  if (typeof document === "undefined") return;
+  document.removeEventListener("keydown", onClientKeydown, true);
+  document.removeEventListener("pointerdown", onClientPointerDown, true);
+  if (active) {
+    document.addEventListener("keydown", onClientKeydown, true);
+    document.addEventListener("pointerdown", onClientPointerDown, true);
+  }
+}
+watch(clientOpen, (open) => bindClientPopover(open));
+onBeforeUnmount(() => bindClientPopover(false));
 const localClientSettings = typeof window !== "undefined" ? window.__VEGA_LOCAL_CLIENT__?.settingsUrl || "" : "";
 function openLocalSettings() {
   if (!localClientSettings) return;
@@ -74,7 +98,17 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
           <span class="nav-avatar"><EmployeeAvatar :employee-id="entry.id" :name="entry.name" :avatar="entry.avatar" :animate="!entry.sleeping && !!entry.runningTasks" /><span v-if="employeeTone(entry)" :class="['avatar-dot', employeeTone(entry)]" aria-hidden="true"></span></span>
           <span class="nav-text nav-label"><strong class="truncate">{{ entry.name }}</strong><small :class="employeeTone(entry)">{{ employeeLine(entry) }}</small></span>
           <span v-if="entry.unread" class="unread" :aria-label="entry.unread + ' 条未读消息'">{{ unreadLabel(entry.unread) }}</span>
-          <span v-if="entry.attentionTasks" class="count warn nav-label">{{ entry.attentionTasks }}</span>
+          <span
+            v-if="entry.attentionTasks"
+            role="button"
+            tabindex="0"
+            class="count warn nav-label count-action"
+            :title="entry.attentionTasks + ' 项待你处理，点击直达任务'"
+            :aria-label="'查看 ' + entry.name + ' 的 ' + entry.attentionTasks + ' 项待处理任务'"
+            @click.stop="emit('open-tasks', entry.id)"
+            @keydown.enter.stop.prevent="emit('open-tasks', entry.id)"
+            @keydown.space.stop.prevent="emit('open-tasks', entry.id)"
+          >{{ entry.attentionTasks }}</span>
           <span v-else-if="runningOf(entry)" class="count nav-label">{{ runningOf(entry) }}</span>
           <span v-else-if="waitingOf(entry)" class="count nav-label">{{ waitingOf(entry) }}</span>
         </button>
@@ -123,7 +157,7 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
     </nav>
 
     <footer class="sidebar-footer">
-      <div class="client-status">
+      <div ref="clientStatusRef" class="client-status">
         <button type="button" class="nav-item" :aria-expanded="clientOpen" :title="clientStatus" @click="clientOpen = !clientOpen">
           <span class="nav-icon"><Icon name="laptop" /><span :class="['avatar-dot', !clientReady ? '' : clients?.length ? 'ok' : 'idle']" aria-hidden="true"></span></span>
           <span class="nav-label client-text" role="status" :title="clientStatus + ' · 新会话可选择任意在线客户端，已有会话不会自动切换'">{{ clientStatus }}</span>
@@ -148,6 +182,9 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
 </template>
 <style scoped>
 .unread { flex: none; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--danger); color: #fff; font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; }
+.count-action { cursor: pointer; transition: transform .12s ease, filter .12s ease; }
+.count-action:hover { filter: brightness(1.08); transform: scale(1.06); }
+.count-action:focus-visible { outline: 2px solid var(--warn); outline-offset: 2px; }
 .sidebar-inner { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .sidebar-brand { display: flex; align-items: center; gap: 8px; flex: none; height: 52px; padding: 0 10px 0 12px; }
 .sidebar-brand .brand-mark { width: 26px; height: 26px; border-radius: 8px; font-size: 13px; }

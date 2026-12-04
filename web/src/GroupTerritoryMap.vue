@@ -42,6 +42,7 @@ const props = defineProps({
   loading: Boolean,
   focusedBotId: { type: String, default: "" },
   fullscreen: Boolean,
+  active: { type: Boolean, default: true },
   renameChain: Function,
 });
 
@@ -74,6 +75,8 @@ const tooltip = ref({
   hint: "",
 });
 let cachedStageRect = null;
+let cachedViewportRect = null; // { left, top, width, height }
+let viewportRectDirty = true;
 let lastObservedSize = { width: 0, height: 0 };
 let tooltipRaf = 0;
 let tooltipPos = { x: 0, y: 0 };
@@ -81,6 +84,7 @@ let hoveredNodeId = "";
 let hoveredNodes = { tiles: new Map(), hits: new Map() };
 let hoveredJunId = "";
 let hoveredJuns = { tiles: new Map(), labels: new Map() };
+let activeHoverEl = null;
 
 const PAN_OVERSCAN = 260;
 const cam = { x: 0, y: 0, scale: 1 };
@@ -92,10 +96,13 @@ let dragPointerType = "mouse";
 let suppressClickUntil = 0;
 let lastTouchAt = 0;
 let dragStart = { x: 0, y: 0, camX: 0, camY: 0 };
-let pinchStart = null; // { dist, midX, midY, camX, camY, scale }
+let pinchStart = null; // { dist, midX, midY, camX, camY, scale, left, top }
 let velocity = { vx: 0, vy: 0, lastX: 0, lastY: 0, lastT: 0 };
 let inertiaRaf = 0;
 let wheelCommitTimer = 0;
+let pointerInteracting = false;
+let inertiaInteracting = false;
+let wheelInteracting = false;
 let cachedWorldRoot = null;
 let cachedSquareCuts = null;
 let cachedBannerScalers = [];
@@ -110,10 +117,52 @@ let lastLayout = null;
 let lastTopologyKey = "";
 let lastPieces = [];
 let lastPiecesKey = "";
+let pendingRender = false;
+let pendingRefit = false;
+let pendingFocusSync = false;
 let noteTimer;
 let resizeObserver;
 let activeFlipCancel = null;
 let flipToken = 0;
+
+function createEmptyRenderIndex() {
+  return {
+    mode: "light",
+    provById: new Map(),
+    tasksByProv: new Map(),
+    taskById: new Map(),
+    junAreas: new Map(),
+    capitals: new Map(),
+    taskTiles: new Map(),
+    junLabels: new Map(),
+    roads: [],
+  };
+}
+let renderIndex = createEmptyRenderIndex();
+
+function measureViewportRect() {
+  const vp = viewportEl.value;
+  if (!vp) return null;
+  const r = vp.getBoundingClientRect();
+  if (r.width > 0 && r.height > 0) {
+    cachedViewportRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+    cachedStageRect = cachedViewportRect;
+    viewportRectDirty = false;
+    return cachedViewportRect;
+  }
+  return null;
+}
+
+function getViewportRect(force = false) {
+  if (!force && !viewportRectDirty && cachedViewportRect && cachedViewportRect.width > 0 && cachedViewportRect.height > 0) {
+    return cachedViewportRect;
+  }
+  return measureViewportRect() || cachedViewportRect;
+}
+
+function markViewportRectDirty() {
+  viewportRectDirty = true;
+}
 
 function cancelActiveFlip() {
   flipToken++;
@@ -134,6 +183,8 @@ function svgSnapshotStyles(mode, lod = zoomLod.value) {
     * { animation: none !important; transition: none !important; }
     .region-fog { fill: var(--rm-bg-fog); stroke: none; }
     .region-tile.dimmed, .city-hit.dimmed, .capital-hit.dimmed, .jun-label-hit.dimmed { opacity: 0.2; }
+    .capital-bevel.dimmed { opacity: 0.18; }
+    .city-hit.dimmed .beacon-brief-pill { display: none; }
     .region-tile.tile-cancelled { opacity: 0.72; }
     .city-hit.city-cancelled { opacity: 0.78; }
     ${overview ? `.city-hit, .road-detail, .capital-plate-wrap { opacity: 0 !important; } .xian-seam { opacity: 0.14; } .terrain-inset { opacity: 0.32; } .jun-label-hit { opacity: 1; }` : `.jun-label-hit { opacity: 0 !important; }`}
@@ -195,7 +246,7 @@ async function rasterizeSvgSnapshot(svgMarkup, w, h, bgColor) {
 
 async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, origin, w, h, mode }) {
   const vp = viewportEl.value;
-  if (!vp || !relevantPieces.length) return;
+  if (!props.active || !vp || !relevantPieces.length) return;
   const bgColor = mode === "dark" ? "#0b111c" : "#eef2f7";
   let oldBmp, newBmp;
   try {
@@ -206,7 +257,7 @@ async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, ori
   } catch {
     return;
   }
-  if (token !== flipToken || !vp.isConnected) return;
+  if (!props.active || token !== flipToken || !vp.isConnected) return;
 
   const s = cam.scale;
   const m = new DOMMatrix([s, 0, 0, s, cam.x, cam.y]);
@@ -260,7 +311,11 @@ async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, ori
   const edgeFill = mode === "dark" ? "#343a46" : "#bfc9d8";
 
   const paint = (now) => {
-    if (stopped || token !== flipToken || !canvas.isConnected) return;
+    if (stopped || !props.active || token !== flipToken || !canvas.isConnected) {
+      cleanup();
+      if (activeFlipCancel === cleanup) activeFlipCancel = null;
+      return;
+    }
     const elapsed = now - start;
     if (elapsed >= end) {
       cleanup();
@@ -340,7 +395,7 @@ function collectEntrancePieces(pieces, layout, seedOffset) {
 async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h, mode, seedOffset }) {
   const vp = viewportEl.value;
   const svg = svgEl.value;
-  if (!vp || !svg || !pieces.length) return;
+  if (!props.active || !vp || !svg || !pieces.length) return;
   const bgColor = mode === "dark" ? "#0b111c" : "#eef2f7";
   svg.style.visibility = "hidden";
   const restoreSvg = () => {
@@ -358,7 +413,7 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
     restoreSvg();
     return;
   }
-  if (token !== flipToken || !vp.isConnected) {
+  if (!props.active || token !== flipToken || !vp.isConnected) {
     restoreSvg();
     return;
   }
@@ -444,7 +499,7 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
   };
 
   const paint = (now) => {
-    if (stopped || token !== flipToken || !canvas.isConnected) {
+    if (stopped || !props.active || token !== flipToken || !canvas.isConnected) {
       cleanup();
       return;
     }
@@ -551,9 +606,9 @@ function persistCells(groupId, cells) {
 
 function saveViewState(gid = lastGroupId || props.group?.id || "") {
   if (!gid || !hasFittedOnce || !lastLayout) return;
-  const vp = viewportEl.value;
-  const vpW = Math.round(lastObservedSize.width || vp?.clientWidth || 0);
-  const vpH = Math.round(lastObservedSize.height || vp?.clientHeight || 0);
+  const rect = lastObservedSize.width > 0 && lastObservedSize.height > 0 ? lastObservedSize : getViewportRect();
+  const vpW = Math.round(rect?.width || 0);
+  const vpH = Math.round(rect?.height || 0);
   savedGroupViewState.set(gid, {
     x: cam.x,
     y: cam.y,
@@ -574,9 +629,9 @@ function saveViewState(gid = lastGroupId || props.group?.id || "") {
 function restoreViewState(gid) {
   const saved = gid ? savedGroupViewState.get(gid) : null;
   if (!saved) return false;
-  const vp = viewportEl.value;
-  const curW = Math.round(vp?.clientWidth || lastObservedSize.width || 0);
-  const curH = Math.round(vp?.clientHeight || lastObservedSize.height || 0);
+  const rect = getViewportRect();
+  const curW = Math.round(rect?.width || lastObservedSize.width || 0);
+  const curH = Math.round(rect?.height || lastObservedSize.height || 0);
   const dx = saved.vpW > 0 && curW > 0 ? (curW - saved.vpW) / 2 : 0;
   const dy = saved.vpH > 0 && curH > 0 ? (curH - saved.vpH) / 2 : 0;
   cam.x = saved.x + dx;
@@ -744,9 +799,9 @@ function svgNode(tag, attrs = {}, text = null) {
 }
 
 function frameBounds() {
-  const vp = viewportEl.value;
-  const vpW = vp?.clientWidth || svgEl.value?.clientWidth || 1200;
-  const vpH = vp?.clientHeight || svgEl.value?.clientHeight || 800;
+  const rect = getViewportRect();
+  const vpW = rect?.width || 1200;
+  const vpH = rect?.height || 800;
   return {
     x: (-cam.x - PAN_OVERSCAN) / cam.scale,
     y: (-cam.y - PAN_OVERSCAN) / cam.scale,
@@ -788,8 +843,13 @@ function drawSeams(g, seedOffset, force = false) {
   for (const p of g.children) p.setAttribute("d", d);
 }
 
+function syncInteractingClass() {
+  stageEl.value?.classList.toggle("is-interacting", pointerInteracting || inertiaInteracting || wheelInteracting);
+}
+
 function setInteracting(active) {
-  stageEl.value?.classList.toggle("is-interacting", active);
+  pointerInteracting = active;
+  syncInteractingClass();
 }
 
 function syncZoomLod() {
@@ -862,8 +922,9 @@ function applyGestureTransform() {
   const ds = cam.scale / (committedCam.scale || 1);
   const tx = cam.x - committedCam.x * ds + PAN_OVERSCAN * (1 - ds);
   const ty = cam.y - committedCam.y * ds + PAN_OVERSCAN * (1 - ds);
-  const vpW = vp.clientWidth || 1000;
-  const vpH = vp.clientHeight || 700;
+  const rect = getViewportRect();
+  const vpW = rect?.width || 1000;
+  const vpH = rect?.height || 700;
   const margin = 24;
   // Exact 4-edge coverage check: only rebake if an actual overscan edge approaches the visible viewport or zoom ratio gets extreme.
   const left = -PAN_OVERSCAN + tx;
@@ -886,13 +947,17 @@ function stopInertia() {
     cancelAnimationFrame(inertiaRaf);
     inertiaRaf = 0;
   }
+  if (inertiaInteracting) {
+    inertiaInteracting = false;
+    syncInteractingClass();
+  }
 }
 
 function fitCamera(layout) {
   const vp = viewportEl.value;
   if (!vp || !layout) return;
-  const rect = vp.getBoundingClientRect();
-  if (rect.width < 40 || rect.height < 40) return;
+  const rect = getViewportRect(true);
+  if (!rect || rect.width < 40 || rect.height < 40) return;
   lastObservedSize = { width: rect.width, height: rect.height };
   const shapes = [...layout.coords.values()];
   if (!shapes.length) return;
@@ -919,10 +984,9 @@ function fitCamera(layout) {
 }
 
 function flyTo(x, y, targetScale = 1.15) {
-  const vp = viewportEl.value;
-  if (!vp) return;
-  const rect = vp.getBoundingClientRect();
-  if (rect.width > 0 && rect.height > 0) {
+  const rect = getViewportRect();
+  if (!rect) return;
+  if (props.active && rect.width > 0 && rect.height > 0) {
     lastObservedSize = { width: rect.width, height: rect.height };
   }
   cam.scale = Math.min(2.2, Math.max(0.45, targetScale));
@@ -938,13 +1002,12 @@ function flyToTask(taskId) {
 
 function flyToJun(area) {
   if (performance.now() < suppressClickUntil) return;
-  const vp = viewportEl.value;
-  if (!vp || !area) return;
+  const rect = getViewportRect();
+  if (!rect || !area) return;
   cancelActiveFlip();
   stopInertia();
   hideTooltip();
   clearHoveredJun();
-  const rect = vp.getBoundingClientRect();
   const pad = 110;
   const availW = Math.max(220, rect.width - pad * 2);
   const availH = Math.max(180, rect.height - pad * 2);
@@ -958,10 +1021,9 @@ function flyToJun(area) {
 function toggleZoomLod() {
   cancelActiveFlip();
   stopInertia();
-  const vp = viewportEl.value;
-  if (!vp) return;
+  const rect = getViewportRect();
+  if (!rect) return;
   if (zoomLod.value === "overview") {
-    const rect = vp.getBoundingClientRect();
     const mx = rect.width / 2;
     const my = rect.height / 2;
     const next = Math.max(DETAIL_ZOOM_ENTER + 0.16, cam.scale * 1.35);
@@ -972,12 +1034,14 @@ function toggleZoomLod() {
   } else {
     focusedChainId.value = "";
     focusedChainName.value = "";
+    syncFilterAndFocus();
     if (lastLayout) {
       fitCamera(lastLayout);
       if (cam.scale >= DETAIL_ZOOM_EXIT) {
-        const rect = vp.getBoundingClientRect();
-        const mx = rect.width / 2;
-        const my = rect.height / 2;
+        const curRect = getViewportRect();
+        if (!curRect) return;
+        const mx = curRect.width / 2;
+        const my = curRect.height / 2;
         const next = Math.min(0.88, DETAIL_ZOOM_EXIT - 0.14);
         cam.x = mx - (mx - cam.x) * (next / cam.scale);
         cam.y = my - (my - cam.y) * (next / cam.scale);
@@ -1046,9 +1110,17 @@ function openTask(task) {
   if (performance.now() < suppressClickUntil) return;
   cancelActiveFlip();
   stopInertia();
+  if (props.active) {
+    const rect = getViewportRect(true);
+    if (rect && rect.width > 0 && rect.height > 0) {
+      lastObservedSize = { width: rect.width, height: rect.height };
+    }
+  }
   if (wheelCommitTimer) {
     clearTimeout(wheelCommitTimer);
     wheelCommitTimer = 0;
+    wheelInteracting = false;
+    syncInteractingClass();
     if (hasFittedOnce && lastLayout) applyTransform(false);
   } else if (hasFittedOnce) {
     syncZoomLod();
@@ -1070,6 +1142,126 @@ function selectBot(provinceId) {
   emit("select-bot", provinceId);
 }
 
+function toggleFullscreen() {
+  emit("toggle-fullscreen");
+}
+
+function syncFilterAndFocus() {
+  syncZoomLod();
+  if (!cachedWorldRoot?.isConnected || !renderIndex.provById.size) return false;
+  const chainDimmed = !!focusedChainId.value;
+  for (const cap of renderIndex.capitals.values()) {
+    cap.tile?.classList.toggle("dimmed", chainDimmed);
+    cap.bevel?.classList.toggle("dimmed", chainDimmed);
+    cap.hitG?.classList.toggle("dimmed", chainDimmed);
+  }
+  const matchById = new Map();
+  for (const [taskId, entry] of renderIndex.taskTiles.entries()) {
+    const matched = matchesFilter(entry.task);
+    matchById.set(taskId, matched);
+    const dimmed = !matched;
+    entry.tile.classList.toggle("dimmed", dimmed);
+    for (const ov of entry.overlays) {
+      ov.el.setAttribute("opacity", dimmed ? "0.18" : ov.normalOpacity);
+    }
+    entry.cityHit?.classList.toggle("dimmed", dimmed);
+  }
+  for (const road of renderIndex.roads) {
+    let dimmed;
+    if (road.isRelay) {
+      const targetId = road.taskIds[0];
+      dimmed = chainDimmed || (targetId ? !(matchById.get(targetId) ?? false) : false);
+    } else {
+      dimmed = road.taskIds.every((id) => !(matchById.get(id) ?? false));
+    }
+    road.underEl.classList.toggle("dimmed", dimmed);
+    road.roadEl.classList.toggle("dimmed", dimmed);
+    road.pillEl.setAttribute("opacity", dimmed ? "0.2" : "1");
+  }
+  for (const { area, g } of renderIndex.junLabels.values()) {
+    const anyMatch = area.tasks.some((t) => matchById.get(t.id) ?? matchesFilter(t));
+    g.classList.toggle("dimmed", !anyMatch);
+  }
+  return true;
+}
+
+function syncFocusedBot() {
+  if (!cachedWorldRoot?.isConnected || !renderIndex.capitals.size) return false;
+  const mode = renderIndex.mode;
+  for (const [provId, cap] of renderIndex.capitals.entries()) {
+    const isFocusedBot = props.focusedBotId === provId;
+    const { prov, pal, taskCount } = cap;
+    if (cap.tile) {
+      cap.tile.classList.toggle("selected-bot", isFocusedBot);
+      cap.tile.setAttribute("stroke", isFocusedBot ? pal.border : pal.capitalStroke);
+      cap.tile.setAttribute("stroke-width", isFocusedBot ? "2.4" : "1.4");
+    }
+    if (cap.zhouCore) {
+      cap.zhouCore.setAttribute("stroke-width", isFocusedBot ? "3.2" : "2.2");
+    }
+    if (cap.bannerG) {
+      cap.bannerG.classList.toggle("focused", isFocusedBot);
+      cap.bannerRect.setAttribute(
+        "fill",
+        isFocusedBot
+          ? pal.crest
+          : mode === "dark"
+            ? "rgba(12, 18, 30, 0.96)"
+            : "rgba(255, 255, 255, 0.96)",
+      );
+      cap.bannerRect.setAttribute("stroke-width", isFocusedBot ? "2.6" : "2");
+      cap.bannerCircle.setAttribute("fill", isFocusedBot ? "#ffffff" : pal.crest);
+      cap.bannerShort.setAttribute("fill", isFocusedBot ? pal.crest : "#fff");
+      cap.bannerLabel.setAttribute("fill", isFocusedBot ? "#ffffff" : pal.text);
+    }
+    if (cap.hitG) {
+      cap.hitG.classList.toggle("active", isFocusedBot);
+      if (cap.ringEl) {
+        cap.ringEl.remove();
+        cap.ringEl = null;
+      }
+      if (isFocusedBot) {
+        const ring = svgNode("circle", {
+          cx: 0,
+          cy: -14,
+          r: 36,
+          class: "capital-focus-ring",
+          stroke: pal.border,
+        });
+        cap.hitG.insertBefore(ring, cap.ringBefore);
+        cap.ringEl = ring;
+      } else if (prov.running) {
+        const ring = svgNode("circle", {
+          cx: 0,
+          cy: -14,
+          r: 33,
+          class: "capital-pulse-ring",
+          stroke: pal.border,
+        });
+        cap.hitG.insertBefore(ring, cap.ringBefore);
+        cap.ringEl = ring;
+      }
+      cap.daisOuter.setAttribute("stroke-width", isFocusedBot ? "2" : "1.35");
+      cap.daisOuter.setAttribute("stroke-opacity", isFocusedBot ? "0.95" : "0.62");
+      cap.compassTicks.setAttribute("fill-opacity", isFocusedBot ? "0.9" : "0.65");
+      cap.plateRect.classList.toggle("focused-plate", isFocusedBot);
+      cap.plateRect.setAttribute(
+        "fill",
+        isFocusedBot
+          ? pal.crest
+          : mode === "dark"
+            ? "rgba(12, 18, 30, 0.96)"
+            : "rgba(255, 255, 255, 0.96)",
+      );
+      cap.plateRect.setAttribute("stroke-width", isFocusedBot ? "2.2" : "1.7");
+      cap.plateTitle.setAttribute("fill", isFocusedBot ? "#ffffff" : mode === "dark" ? "#f8fafc" : "#15181e");
+      cap.plateSub.setAttribute("fill", isFocusedBot ? "rgba(255,255,255,0.88)" : pal.text);
+      cap.plateSub.textContent = isFocusedBot ? "已选中 · 发号施令中" : `治所 · ${taskCount} 城 · 点击发令`;
+    }
+  }
+  return true;
+}
+
 function focusChain(chainId, chainName) {
   if (!chainId) return;
   if (focusedChainId.value === chainId) {
@@ -1079,16 +1271,14 @@ function focusChain(chainId, chainName) {
     focusedChainId.value = chainId;
     focusedChainName.value = chainName || junMetaById.value.get(chainId)?.title || chainId;
   }
-  syncZoomLod();
-  renderWorld({ refit: false });
+  if (!syncFilterAndFocus()) renderWorld({ refit: false });
   saveViewState();
 }
 
 function exitChainFocus() {
   focusedChainId.value = "";
   focusedChainName.value = "";
-  syncZoomLod();
-  renderWorld({ refit: false });
+  if (!syncFilterAndFocus()) renderWorld({ refit: false });
   saveViewState();
 }
 
@@ -1133,7 +1323,7 @@ function commitTooltipTransform() {
 }
 
 function positionTooltip(e, immediate = false) {
-  const rect = cachedStageRect || stageEl.value?.getBoundingClientRect();
+  const rect = getViewportRect() || cachedStageRect || stageEl.value?.getBoundingClientRect();
   if (!rect) return;
   cachedStageRect = rect;
   const relX = e.clientX - rect.left;
@@ -1155,7 +1345,7 @@ function positionTooltip(e, immediate = false) {
 
 function showTaskTooltip(task, prov, e) {
   if (performance.now() - lastTouchAt < 650) return;
-  cachedStageRect = stageEl.value?.getBoundingClientRect() || null;
+  cachedStageRect = getViewportRect() || stageEl.value?.getBoundingClientRect() || null;
   positionTooltip(e, true);
   tooltip.value = {
     show: true,
@@ -1186,7 +1376,7 @@ function showJunTooltip(area, prov, e) {
     showTaskTooltip(area.tasks[0], prov, e);
     return;
   }
-  cachedStageRect = stageEl.value?.getBoundingClientRect() || null;
+  cachedStageRect = getViewportRect() || stageEl.value?.getBoundingClientRect() || null;
   positionTooltip(e, true);
   const title = junMetaById.value.get(area.junId)?.title || area.tasks[0]?.fullTitle || "";
   const preview = area.tasks
@@ -1209,7 +1399,7 @@ function showJunTooltip(area, prov, e) {
 
 function showCapitalTooltip(prov, provTasks, e) {
   if (performance.now() - lastTouchAt < 650) return;
-  cachedStageRect = stageEl.value?.getBoundingClientRect() || null;
+  cachedStageRect = getViewportRect() || stageEl.value?.getBoundingClientRect() || null;
   positionTooltip(e, true);
   const running = provTasks.filter((t) => isRunningTask(t.status)).length;
   const attention = provTasks.filter((t) => needsAttention(t.status)).length;
@@ -1236,11 +1426,173 @@ function moveTooltip(e) {
 
 function hideTooltip() {
   tooltip.value.show = false;
-  cachedStageRect = null;
   if (tooltipRaf) {
     cancelAnimationFrame(tooltipRaf);
     tooltipRaf = 0;
   }
+}
+
+function resolveHoverEl(target) {
+  if (!(target instanceof Element)) return null;
+  let el = target.closest("[data-hit-kind]");
+  if (!el || !cachedWorldRoot?.contains(el)) return null;
+  if (el.getAttribute("data-hit-kind") === "jun-rename") {
+    el = el.parentElement?.closest('[data-hit-kind="jun-label"]') || null;
+  }
+  if (el && el.getAttribute("data-hit-kind") === "road-pill") return null;
+  return el;
+}
+
+function clearSvgHover() {
+  activeHoverEl = null;
+  clearHoveredNode();
+  clearHoveredJun();
+  hideTooltip();
+}
+
+function activateSvgHover(el, e) {
+  if (!el) {
+    if (activeHoverEl) clearSvgHover();
+    return;
+  }
+  if (el === activeHoverEl) return;
+  clearHoveredNode();
+  clearHoveredJun();
+  activeHoverEl = el;
+  const kind = el.getAttribute("data-hit-kind");
+  if (kind === "capital-tile" || kind === "capital-hit" || kind === "banner") {
+    const provId =
+      kind === "capital-tile"
+        ? el.getAttribute("data-hit-id")
+        : kind === "capital-hit"
+          ? el.getAttribute("data-map-bot-id")
+          : el.getAttribute("data-province-banner-id");
+    const prov = provId ? renderIndex.provById.get(provId) : null;
+    if (!prov) {
+      clearSvgHover();
+      return;
+    }
+    if (kind !== "banner") setHoveredNode(capitalNodeId(provId));
+    showCapitalTooltip(prov, renderIndex.tasksByProv.get(provId) || [], e);
+    return;
+  }
+  if (kind === "task-tile") {
+    const taskId = el.getAttribute("data-hit-id");
+    const task = taskId ? renderIndex.taskById.get(taskId) : null;
+    if (!task) {
+      clearSvgHover();
+      return;
+    }
+    const prov = renderIndex.provById.get(task.provinceId);
+    const jid = junIdOf(task);
+    const area = renderIndex.junAreas.get(jid);
+    if (zoomLod.value === "overview" && area) {
+      setHoveredJun(jid);
+      showJunTooltip(area, prov, e);
+    } else {
+      setHoveredNode(task.id);
+      showTaskTooltip(task, prov, e);
+    }
+    return;
+  }
+  if (kind === "city-hit") {
+    const taskId = el.getAttribute("data-map-task-id");
+    const task = taskId ? renderIndex.taskById.get(taskId) : null;
+    if (!task) {
+      clearSvgHover();
+      return;
+    }
+    const prov = renderIndex.provById.get(task.provinceId);
+    setHoveredNode(task.id);
+    showTaskTooltip(task, prov, e);
+    return;
+  }
+  if (kind === "jun-label") {
+    const jid = el.getAttribute("data-map-jun-id");
+    const area = jid ? renderIndex.junAreas.get(jid) : null;
+    if (!area) {
+      clearSvgHover();
+      return;
+    }
+    const prov = renderIndex.provById.get(area.provinceId);
+    setHoveredJun(jid);
+    showJunTooltip(area, prov, e);
+  }
+}
+
+function onSvgClick(e) {
+  const el = e.target instanceof Element ? e.target.closest("[data-hit-kind]") : null;
+  if (!el || !cachedWorldRoot?.contains(el)) return;
+  const kind = el.getAttribute("data-hit-kind");
+  if (kind === "jun-rename") {
+    e.stopPropagation();
+    const jid = el.getAttribute("data-rename-jun-id");
+    if (jid) void openRenameChainModal(jid);
+    return;
+  }
+  if (kind === "road-pill") {
+    e.stopPropagation();
+    const chainId = el.getAttribute("data-hit-chain-id");
+    const taskId = el.getAttribute("data-hit-task-id");
+    const task = taskId ? renderIndex.taskById.get(taskId) : null;
+    if (chainId) focusChain(chainId, task ? junNameOf(task) : "");
+    return;
+  }
+  if (kind === "capital-tile") {
+    const provId = el.getAttribute("data-hit-id");
+    if (provId) selectBot(provId);
+    return;
+  }
+  if (kind === "capital-hit") {
+    const provId = el.getAttribute("data-map-bot-id");
+    if (provId) selectBot(provId);
+    return;
+  }
+  if (kind === "banner") {
+    const provId = el.getAttribute("data-province-banner-id");
+    if (provId) selectBot(provId);
+    return;
+  }
+  if (kind === "task-tile") {
+    const taskId = el.getAttribute("data-hit-id");
+    const task = taskId ? renderIndex.taskById.get(taskId) : null;
+    if (!task) return;
+    const area = renderIndex.junAreas.get(junIdOf(task));
+    if (zoomLod.value === "overview" && area?.isChain) flyToJun(area);
+    else openTask(task);
+    return;
+  }
+  if (kind === "city-hit") {
+    const taskId = el.getAttribute("data-map-task-id");
+    const task = taskId ? renderIndex.taskById.get(taskId) : null;
+    if (task) openTask(task);
+    return;
+  }
+  if (kind === "jun-label") {
+    const jid = el.getAttribute("data-map-jun-id");
+    const area = jid ? renderIndex.junAreas.get(jid) : null;
+    if (!area) return;
+    if (area.isChain) flyToJun(area);
+    else if (area.tasks[0]) openTask(area.tasks[0]);
+  }
+}
+
+function onSvgMouseOver(e) {
+  activateSvgHover(resolveHoverEl(e.target), e);
+}
+
+function onSvgMouseEnter(e) {
+  if (e.target === svgEl.value) return;
+  const el = resolveHoverEl(e.target);
+  if (el) activateSvgHover(el, e);
+}
+
+function onSvgMouseMove(e) {
+  if (activeHoverEl && tooltip.value.show) moveTooltip(e);
+}
+
+function onSvgMouseLeave() {
+  clearSvgHover();
 }
 
 function matchesFilter(task) {
@@ -1275,13 +1627,14 @@ function drawPatternDefs(defs, mode) {
   addHatch("hatch-failed", mode === "dark" ? "#f87171" : "#dc2626", mode === "dark" ? 0.28 : 0.2, -45, 10);
 }
 
-function buildTopoFeatures(defs, layout, mode, seedOffset) {
+function buildTopoFeatures(defs, layout, mode, seedOffset, taskById, junColors) {
   const topo = svgNode("g", {
     id: "watershed",
     fill: "none",
     "stroke-linecap": "round",
     "stroke-linejoin": "round",
   });
+  const fallbackMountainColor = mode === "dark" ? "#94a3b8" : "#64748b";
   for (const [id, shape] of layout.coords.entries()) {
     const r1 = hash2(`topo-kind:${id}`, seedOffset);
     const ox = (hash2(`topo-x:${id}`, seedOffset) - 0.5) * 66;
@@ -1296,13 +1649,15 @@ function buildTopoFeatures(defs, layout, mode, seedOffset) {
       topo.appendChild(mark);
     } else {
       const s = 0.72 + hash2(`topo-s:${id}`, seedOffset) * 0.36;
+      const task = taskById?.get(id);
+      const mountainColor = (task && junColors?.get(junIdOf(task))?.[mode]?.stroke) || fallbackMountainColor;
       topo.appendChild(
         svgNode("path", {
           transform: `translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(${s.toFixed(2)})`,
           d: "M-17 9 L-5 -9 L-2 -6 L2 -14 L20 9 M2 -14 L5 -3 L8 -1 L13 7",
-          fill: "currentColor",
+          fill: mountainColor,
           "fill-opacity": 0.38,
-          stroke: "currentColor",
+          stroke: mountainColor,
           "stroke-width": 1.35,
         }),
       );
@@ -1322,6 +1677,9 @@ function renderWorld({ refit = false } = {}) {
 
   if (!provList.length) {
     svg.innerHTML = "";
+    cachedWorldRoot = null;
+    activeHoverEl = null;
+    renderIndex = createEmptyRenderIndex();
     lastLayout = null;
     lastPieces = [];
     lastPiecesKey = "";
@@ -1340,7 +1698,11 @@ function renderWorld({ refit = false } = {}) {
   const { byProv, byJun, xianSeams, junBorders, interstate } = layout.borders;
   const provById = new Map(provList.map((p) => [p.id, p]));
   const tasksByProv = new Map(provList.map((p) => [p.id, []]));
-  for (const t of taskList) tasksByProv.get(t.provinceId)?.push(t);
+  const taskById = new Map();
+  for (const t of taskList) {
+    tasksByProv.get(t.provinceId)?.push(t);
+    taskById.set(t.id, t);
+  }
 
   // Re-index jigsaw pieces only when occupied tile keys change
   const piecesKey = `${seedOffset}|${[...layout.coords.entries()].map(([id, s]) => `${id}:${s.key}`).join(",")}`;
@@ -1404,7 +1766,7 @@ function renderWorld({ refit = false } = {}) {
   addMarker("arr-active", mode === "dark" ? "#60a5fa" : "#2860e1");
   addMarker("arr-retry", mode === "dark" ? "#fbbf24" : "#d97706");
   addMarker("arr-relay", mode === "dark" ? "#f472b6" : "#be185d");
-  buildTopoFeatures(defs, layout, mode, seedOffset);
+  buildTopoFeatures(defs, layout, mode, seedOffset, taskById, junColors);
   svg.appendChild(defs);
 
   const root = svgNode("g", { id: "worldRoot" });
@@ -1414,6 +1776,7 @@ function renderWorld({ refit = false } = {}) {
   cachedBannerScalers = [];
   cachedJunScalers = [];
   cachedSeamBounds = null;
+  activeHoverEl = null;
   hoveredNodeId = "";
   hoveredNodes = { tiles: new Map(), hits: new Map() };
   hoveredJunId = "";
@@ -1421,6 +1784,17 @@ function renderWorld({ refit = false } = {}) {
   const junAreas = computeJunAreas(layout, taskList);
   const bannerAnchors = computeProvinceBannerAnchors(layout, provList);
   layout.bannerAnchors = bannerAnchors;
+  renderIndex = {
+    mode,
+    provById,
+    tasksByProv,
+    taskById,
+    junAreas,
+    capitals: new Map(),
+    taskTiles: new Map(),
+    junLabels: new Map(),
+    roads: [],
+  };
 
   if (refit || !hasFittedOnce) {
     hasFittedOnce = true;
@@ -1455,25 +1829,17 @@ function renderWorld({ refit = false } = {}) {
       "stroke-width": isFocusedBot ? 2.4 : 1.4,
       style: `--tile-hover:${pal.capitalHoverFill};--tile-hover-stroke:${pal.border};`,
       class: `region-tile capital-tile ${dimmed ? "dimmed" : ""} ${isFocusedBot ? "selected-bot" : ""}`,
+      "data-hit-kind": "capital-tile",
+      "data-hit-id": prov.id,
     });
     hoveredNodes.tiles.set(cid, path);
-    path.addEventListener("click", () => selectBot(prov.id));
-    path.addEventListener("mouseenter", (e) => {
-      setHoveredNode(cid);
-      showCapitalTooltip(prov, tasksByProv.get(prov.id) || [], e);
-    });
-    path.addEventListener("mousemove", moveTooltip);
-    path.addEventListener("mouseleave", () => {
-      clearHoveredNode(cid);
-      hideTooltip();
-    });
     tileLayer.appendChild(path);
 
     // Sculpted inlaid inner bevel around the 治所 perimeter (clean & refined, zero dots)
     const capBevel = svgNode("g", {
       "clip-path": `url(#clip-capital-${safeProvId})`,
       "pointer-events": "none",
-      opacity: dimmed ? "0.18" : "1",
+      class: `capital-bevel ${dimmed ? "dimmed" : ""}`,
     });
     capBevel.appendChild(
       svgNode("path", {
@@ -1494,13 +1860,33 @@ function renderWorld({ refit = false } = {}) {
       }),
     );
     tileLayer.appendChild(capBevel);
+    renderIndex.capitals.set(prov.id, {
+      prov,
+      pal,
+      taskCount: (tasksByProv.get(prov.id) || []).length,
+      tile: path,
+      bevel: capBevel,
+      zhouCore: null,
+      bannerG: null,
+      bannerRect: null,
+      bannerCircle: null,
+      bannerShort: null,
+      bannerLabel: null,
+      hitG: null,
+      ringEl: null,
+      ringBefore: null,
+      daisOuter: null,
+      compassTicks: null,
+      plateRect: null,
+      plateTitle: null,
+      plateSub: null,
+    });
   }
 
   // 2b. Task county tiles (任务城池)
   for (const task of taskList) {
     const shape = layout.coords.get(task.id);
     if (!shape) continue;
-    const prov = provById.get(task.provinceId);
     const jPal = junColors.get(junIdOf(task))[mode];
     const st = task.mapState;
     const isAdvancing = st === "marching";
@@ -1518,65 +1904,49 @@ function renderWorld({ refit = false } = {}) {
       "fill-opacity": isAdvancing ? (mode === "dark" ? "0.62" : "0.66") : st === "camped" ? "0.58" : "1",
       style: `--tile-hover:${hoverFill};--tile-hover-stroke:${hoverStroke};`,
       class: `region-tile ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "tile-cancelled" : ""} ${isAdvancing ? "tile-marching" : ""}`,
+      "data-hit-kind": "task-tile",
+      "data-hit-id": task.id,
     });
     const jid = junIdOf(task);
-    const area = junAreas.get(jid);
     hoveredNodes.tiles.set(task.id, path);
     if (!hoveredJuns.tiles.has(jid)) hoveredJuns.tiles.set(jid, []);
     hoveredJuns.tiles.get(jid).push(path);
-    path.addEventListener("click", () => {
-      if (zoomLod.value === "overview" && area?.isChain) flyToJun(area);
-      else openTask(task);
-    });
-    path.addEventListener("mouseenter", (e) => {
-      if (zoomLod.value === "overview" && area) {
-        setHoveredJun(jid);
-        showJunTooltip(area, prov, e);
-      } else {
-        setHoveredNode(task.id);
-        showTaskTooltip(task, prov, e);
-      }
-    });
-    path.addEventListener("mousemove", moveTooltip);
-    path.addEventListener("mouseleave", () => {
-      clearHoveredNode(task.id);
-      clearHoveredJun(jid);
-      hideTooltip();
-    });
     tileLayer.appendChild(path);
 
+    const overlays = [];
     // Distinct cartographic hatch overlay for actively marching (under-attack) & ended lifecycle territories
     if (isAdvancing) {
-      tileLayer.appendChild(
-        svgNode("path", {
-          d: shape.d,
-          fill: "url(#hatch-marching)",
-          "pointer-events": "none",
-          opacity: dimmed ? "0.18" : "1",
-        }),
-      );
-      tileLayer.appendChild(
-        svgNode("path", {
-          d: shape.d,
-          fill: "none",
-          class: "marching-frontier-outline",
-          stroke: mode === "dark" ? "#60a5fa" : "#2860e1",
-          "stroke-width": 2.2,
-          "stroke-dasharray": "6 4",
-          "pointer-events": "none",
-          opacity: dimmed ? "0.18" : "0.88",
-        }),
-      );
+      const hatchEl = svgNode("path", {
+        d: shape.d,
+        fill: "url(#hatch-marching)",
+        "pointer-events": "none",
+        opacity: dimmed ? "0.18" : "1",
+      });
+      tileLayer.appendChild(hatchEl);
+      overlays.push({ el: hatchEl, normalOpacity: "1" });
+      const frontierEl = svgNode("path", {
+        d: shape.d,
+        fill: "none",
+        class: "marching-frontier-outline",
+        stroke: mode === "dark" ? "#60a5fa" : "#2860e1",
+        "stroke-width": 2.2,
+        "stroke-dasharray": "6 4",
+        "pointer-events": "none",
+        opacity: dimmed ? "0.18" : "0.88",
+      });
+      tileLayer.appendChild(frontierEl);
+      overlays.push({ el: frontierEl, normalOpacity: "0.88" });
     } else if (["stopped", "cancelled", "sealed", "failed"].includes(st)) {
-      tileLayer.appendChild(
-        svgNode("path", {
-          d: shape.d,
-          fill: `url(#hatch-${st})`,
-          "pointer-events": "none",
-          opacity: dimmed ? "0.18" : "1",
-        }),
-      );
+      const hatchEl = svgNode("path", {
+        d: shape.d,
+        fill: `url(#hatch-${st})`,
+        "pointer-events": "none",
+        opacity: dimmed ? "0.18" : "1",
+      });
+      tileLayer.appendChild(hatchEl);
+      overlays.push({ el: hatchEl, normalOpacity: "1" });
     }
+    renderIndex.taskTiles.set(task.id, { task, tile: path, overlays, cityHit: null });
   }
   root.appendChild(tileLayer);
 
@@ -1644,30 +2014,24 @@ function renderWorld({ refit = false } = {}) {
   cachedSquareCuts = cuts;
   drawSeams(cuts, seedOffset, true);
 
-  // Layer 3c: Conquered Topographic Watershed Inset (for completed tasks)
-  const taskById = new Map(taskList.map((t) => [t.id, t]));
+  // Layer 3c: Conquered Topographic Watershed Inset (single merged clipPath + single <use href="#watershed">)
   const topoLayer = svgNode("g", { "pointer-events": "none", "data-layer": "content" });
-
-  for (const p of lastPieces) {
-    const capturedOwners = p.owners.map((id) => taskById.get(id)).filter((t) => t && t.mapState === "captured");
-    if (!capturedOwners.length) continue;
-
-    const cid = `inset-${p.x}-${p.y}`;
-    const clip = svgNode("clipPath", { id: cid });
-    clip.appendChild(svgNode("path", { d: p.d }));
-    defs.appendChild(clip);
-
-    const inset = svgNode("g", { "clip-path": `url(#${cid})`, "pointer-events": "none", class: "terrain-inset" });
-    for (const task of capturedOwners) {
-      const pal = junColors.get(junIdOf(task))[mode];
-      const tid = `${cid}-${task.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
-      const tc = svgNode("clipPath", { id: tid });
-      tc.appendChild(svgNode("path", { d: layout.coords.get(task.id).d }));
-      defs.appendChild(tc);
-      const territory = svgNode("g", { "clip-path": `url(#${tid})`, "data-owner": task.id });
-      territory.appendChild(svgNode("use", { href: "#watershed", color: pal.stroke }));
-      inset.appendChild(territory);
-    }
+  const capturedPaths = [];
+  for (const task of taskList) {
+    if (task.mapState !== "captured") continue;
+    const shape = layout.coords.get(task.id);
+    if (shape?.d) capturedPaths.push(shape.d);
+  }
+  if (capturedPaths.length) {
+    const mergedClip = svgNode("clipPath", { id: "clip-captured-watershed" });
+    for (const d of capturedPaths) mergedClip.appendChild(svgNode("path", { d }));
+    defs.appendChild(mergedClip);
+    const inset = svgNode("g", {
+      "clip-path": "url(#clip-captured-watershed)",
+      "pointer-events": "none",
+      class: "terrain-inset",
+    });
+    inset.appendChild(svgNode("use", { href: "#watershed" }));
     topoLayer.appendChild(inset);
   }
   root.appendChild(topoLayer);
@@ -1702,14 +2066,15 @@ function renderWorld({ refit = false } = {}) {
     const isFocusedBot = props.focusedBotId === prov.id;
     borderLayer.appendChild(svgNode("path", { d: outerD, class: "zhou-shadow" }));
     borderLayer.appendChild(svgNode("path", { d: outerD, class: "zhou-ink" }));
-    borderLayer.appendChild(
-      svgNode("path", {
-        d: outerD,
-        class: "zhou-core",
-        stroke: pal.border,
-        "stroke-width": isFocusedBot ? 3.2 : 2.2,
-      }),
-    );
+    const zhouCore = svgNode("path", {
+      d: outerD,
+      class: "zhou-core",
+      stroke: pal.border,
+      "stroke-width": isFocusedBot ? 3.2 : 2.2,
+    });
+    borderLayer.appendChild(zhouCore);
+    const capEntry = renderIndex.capitals.get(prov.id);
+    if (capEntry) capEntry.zhouCore = zhouCore;
   }
   if (interstate.length) {
     const interD = interstate.join(" ");
@@ -1731,6 +2096,7 @@ function renderWorld({ refit = false } = {}) {
       transform: `translate(${bx.toFixed(1)}, ${by.toFixed(1)})`,
       class: `province-banner ${isFocusedBot ? "focused" : ""}`,
       "data-province-banner-id": prov.id,
+      "data-hit-kind": "banner",
       style: "cursor:pointer",
     });
     const scaler = svgNode("g", {
@@ -1738,62 +2104,64 @@ function renderWorld({ refit = false } = {}) {
       transform: `scale(${initBannerScale}) translate(${ox}, ${oy})`,
     });
     cachedBannerScalers.push({ el: scaler, ox, oy });
-    scaler.appendChild(
-      svgNode("rect", {
-        x: -bw / 2,
-        y: -15,
-        width: bw,
-        height: 30,
-        rx: 15,
-        fill: isFocusedBot
-          ? pal.crest
-          : mode === "dark"
-            ? "rgba(12, 18, 30, 0.96)"
-            : "rgba(255, 255, 255, 0.96)",
-        stroke: pal.border,
-        "stroke-width": isFocusedBot ? 2.6 : 2,
-      }),
+    const bannerRect = svgNode("rect", {
+      x: -bw / 2,
+      y: -15,
+      width: bw,
+      height: 30,
+      rx: 15,
+      fill: isFocusedBot
+        ? pal.crest
+        : mode === "dark"
+          ? "rgba(12, 18, 30, 0.96)"
+          : "rgba(255, 255, 255, 0.96)",
+      stroke: pal.border,
+      "stroke-width": isFocusedBot ? 2.6 : 2,
+    });
+    scaler.appendChild(bannerRect);
+    const bannerCircle = svgNode("circle", { cx: -bw / 2 + 18, cy: 0, r: 9.5, fill: isFocusedBot ? "#ffffff" : pal.crest });
+    scaler.appendChild(bannerCircle);
+    const bannerShort = svgNode(
+      "text",
+      {
+        x: -bw / 2 + 18,
+        y: 3.5,
+        "text-anchor": "middle",
+        fill: isFocusedBot ? pal.crest : "#fff",
+        "font-size": 10.5,
+        "font-weight": 800,
+      },
+      prov.short,
     );
-    scaler.appendChild(svgNode("circle", { cx: -bw / 2 + 18, cy: 0, r: 9.5, fill: isFocusedBot ? "#ffffff" : pal.crest }));
-    scaler.appendChild(
-      svgNode(
-        "text",
-        {
-          x: -bw / 2 + 18,
-          y: 3.5,
-          "text-anchor": "middle",
-          fill: isFocusedBot ? pal.crest : "#fff",
-          "font-size": 10.5,
-          "font-weight": 800,
-        },
-        prov.short,
-      ),
+    scaler.appendChild(bannerShort);
+    const bannerLabel = svgNode(
+      "text",
+      {
+        x: -bw / 2 + 34,
+        y: 4,
+        fill: isFocusedBot ? "#ffffff" : pal.text,
+        "font-size": 12,
+        "font-weight": 800,
+      },
+      labelText,
     );
-    scaler.appendChild(
-      svgNode(
-        "text",
-        {
-          x: -bw / 2 + 34,
-          y: 4,
-          fill: isFocusedBot ? "#ffffff" : pal.text,
-          "font-size": 12,
-          "font-weight": 800,
-        },
-        labelText,
-      ),
-    );
+    scaler.appendChild(bannerLabel);
     g.appendChild(scaler);
-    g.addEventListener("click", () => selectBot(prov.id));
-    g.addEventListener("mouseenter", (e) => showCapitalTooltip(prov, tasksByProv.get(prov.id) || [], e));
-    g.addEventListener("mousemove", moveTooltip);
-    g.addEventListener("mouseleave", hideTooltip);
+    const capEntry = renderIndex.capitals.get(prov.id);
+    if (capEntry) {
+      capEntry.bannerG = g;
+      capEntry.bannerRect = bannerRect;
+      capEntry.bannerCircle = bannerCircle;
+      capEntry.bannerShort = bannerShort;
+      capEntry.bannerLabel = bannerLabel;
+    }
     provinceBannerLayer.appendChild(g);
   }
   root.appendChild(borderLayer);
 
   // Layer 5: Marching Routes & Cross-Province Relays
   const roadLayer = svgNode("g", { "data-layer": "content" });
-  function drawRoad({ from, to, kind, label, active, dimmed, onClick }) {
+  function drawRoad({ from, to, kind, label, active, dimmed, chainId = "", taskId = "", taskIds = [], isRelayRoad = false }) {
     const dx = to.cx - from.cx;
     const dy = to.cy - from.cy;
     const dist = Math.hypot(dx, dy) || 1;
@@ -1813,24 +2181,30 @@ function renderWorld({ refit = false } = {}) {
     const isRelay = kind === "relay";
     const detailCls = isRelay ? "" : "road-detail";
 
-    roadLayer.appendChild(svgNode("path", { d, class: `march-road-under ${detailCls} ${dimmed ? "dimmed" : ""}` }));
-    roadLayer.appendChild(
-      svgNode("path", {
-        d,
-        class: `march-road ${detailCls} ${isRelay ? "relay" : active ? "active" : ""} ${isRetry ? "retry" : ""} ${dimmed ? "dimmed" : ""}`,
-        "marker-end": isRelay ? "url(#arr-relay)" : isRetry ? "url(#arr-retry)" : active ? "url(#arr-active)" : "url(#arr-base)",
-      }),
-    );
+    const underEl = svgNode("path", { d, class: `march-road-under ${detailCls} ${dimmed ? "dimmed" : ""}` });
+    const roadEl = svgNode("path", {
+      d,
+      class: `march-road ${detailCls} ${isRelay ? "relay" : active ? "active" : ""} ${isRetry ? "retry" : ""} ${dimmed ? "dimmed" : ""}`,
+      "marker-end": isRelay ? "url(#arr-relay)" : isRetry ? "url(#arr-retry)" : active ? "url(#arr-active)" : "url(#arr-base)",
+    });
+    roadLayer.appendChild(underEl);
+    roadLayer.appendChild(roadEl);
 
     const lx = 0.25 * x1 + 0.5 * cx + 0.25 * x2;
     const ly = 0.25 * y1 + 0.5 * cy + 0.25 * y2;
     const pw = label.length > 2 ? 56 : 40;
-    const pillG = svgNode("g", {
+    const pillAttrs = {
       transform: `translate(${lx.toFixed(1)}, ${ly.toFixed(1)})`,
       class: "road-pill road-detail",
-      style: onClick ? "cursor:pointer" : "pointer-events:none",
+      style: chainId ? "cursor:pointer" : "pointer-events:none",
       opacity: dimmed ? "0.2" : "1",
-    });
+    };
+    if (chainId) {
+      pillAttrs["data-hit-kind"] = "road-pill";
+      pillAttrs["data-hit-chain-id"] = chainId;
+      if (taskId) pillAttrs["data-hit-task-id"] = taskId;
+    }
+    const pillG = svgNode("g", pillAttrs);
     const strokeCol = isRelay
       ? mode === "dark"
         ? "#f472b6"
@@ -1857,13 +2231,8 @@ function renderWorld({ refit = false } = {}) {
     pillG.appendChild(
       svgNode("text", { "text-anchor": "middle", y: 3.5, "font-size": 10, "font-weight": 700, fill: strokeCol }, label),
     );
-    if (onClick) {
-      pillG.addEventListener("click", (e) => {
-        e.stopPropagation();
-        onClick();
-      });
-    }
     roadLayer.appendChild(pillG);
+    renderIndex.roads.push({ underEl, roadEl, pillEl: pillG, taskIds, isRelay: isRelayRoad || isRelay });
   }
 
   for (const task of taskList) {
@@ -1879,7 +2248,9 @@ function renderWorld({ refit = false } = {}) {
         label: mapEdgeLabel(task.edgeKind),
         active: st === "marching" || st === "beacon",
         dimmed: !matchesFilter(task) && !matchesFilter(taskById.get(task.parentId) || task),
-        onClick: task.chainId ? () => focusChain(task.chainId, junNameOf(task)) : null,
+        chainId: task.chainId || "",
+        taskId: task.id,
+        taskIds: [task.id, task.parentId],
       });
     } else if (st === "marching" || st === "beacon" || st === "camped") {
       // Active root tasks show an animated marching dashed route directly from their bot's 治所 (capital)!
@@ -1893,7 +2264,7 @@ function renderWorld({ refit = false } = {}) {
           label: st === "marching" ? "进攻中" : taskLabel(task.status),
           active: st === "marching" || st === "beacon",
           dimmed: !matchesFilter(task),
-          onClick: null,
+          taskIds: [task.id],
         });
       }
     }
@@ -1910,6 +2281,8 @@ function renderWorld({ refit = false } = {}) {
       label: rel.label,
       active: true,
       dimmed: !!focusedChainId.value || (targetTask ? !matchesFilter(targetTask) : false),
+      taskIds: targetTask ? [targetTask.id] : [],
+      isRelayRoad: true,
     });
   }
   root.appendChild(roadLayer);
@@ -1931,47 +2304,46 @@ function renderWorld({ refit = false } = {}) {
       transform: `translate(${pos.cx.toFixed(1)}, ${pos.cy.toFixed(1)})`,
       class: `capital-hit ${dimmed ? "dimmed" : ""} ${isFocusedBot ? "active" : ""}`,
       "data-map-bot-id": prov.id,
+      "data-hit-kind": "capital-hit",
     });
     hoveredNodes.hits.set(cid, g);
 
     // Active command halo or replying pulse
+    let ringEl = null;
     if (isFocusedBot) {
-      g.appendChild(
-        svgNode("circle", {
-          cx: 0,
-          cy: -14,
-          r: 36,
-          class: "capital-focus-ring",
-          stroke: pal.border,
-        }),
-      );
+      ringEl = svgNode("circle", {
+        cx: 0,
+        cy: -14,
+        r: 36,
+        class: "capital-focus-ring",
+        stroke: pal.border,
+      });
+      g.appendChild(ringEl);
     } else if (prov.running) {
-      g.appendChild(
-        svgNode("circle", {
-          cx: 0,
-          cy: -14,
-          r: 33,
-          class: "capital-pulse-ring",
-          stroke: pal.border,
-        }),
-      );
+      ringEl = svgNode("circle", {
+        cx: 0,
+        cy: -14,
+        r: 33,
+        class: "capital-pulse-ring",
+        stroke: pal.border,
+      });
+      g.appendChild(ringEl);
     }
 
     // Bot's own 64×64 pixel citizen standing on a refined cartographic compass dais (罗盘御台)
     const glyph = svgNode("g", { class: "city-glyph capital-pixel-glyph", transform: "translate(0, -14)" });
     // Soft dais floor medallion
-    glyph.appendChild(
-      svgNode("ellipse", {
-        cx: 0,
-        cy: 21,
-        rx: 29,
-        ry: 10.5,
-        fill: mode === "dark" ? "rgba(15, 23, 42, 0.56)" : "rgba(255, 255, 255, 0.84)",
-        stroke: pal.border,
-        "stroke-width": isFocusedBot ? 2 : 1.35,
-        "stroke-opacity": isFocusedBot ? 0.95 : 0.62,
-      }),
-    );
+    const daisOuter = svgNode("ellipse", {
+      cx: 0,
+      cy: 21,
+      rx: 29,
+      ry: 10.5,
+      fill: mode === "dark" ? "rgba(15, 23, 42, 0.56)" : "rgba(255, 255, 255, 0.84)",
+      stroke: pal.border,
+      "stroke-width": isFocusedBot ? 2 : 1.35,
+      "stroke-opacity": isFocusedBot ? 0.95 : 0.62,
+    });
+    glyph.appendChild(daisOuter);
     glyph.appendChild(
       svgNode("ellipse", {
         cx: 0,
@@ -1985,13 +2357,12 @@ function renderWorld({ refit = false } = {}) {
       }),
     );
     // Subtle 4-point cardinal compass ticks on the dais rim (E/W/N/S)
-    glyph.appendChild(
-      svgNode("path", {
-        d: "M -34 21 L -28 19.3 L -28 22.7 Z M 34 21 L 28 19.3 L 28 22.7 Z M 0 9 L -2 12 L 2 12 Z M 0 33.5 L -2 30.5 L 2 30.5 Z",
-        fill: pal.border,
-        "fill-opacity": isFocusedBot ? 0.9 : 0.65,
-      }),
-    );
+    const compassTicks = svgNode("path", {
+      d: "M -34 21 L -28 19.3 L -28 22.7 Z M 34 21 L 28 19.3 L 28 22.7 Z M 0 9 L -2 12 L 2 12 Z M 0 33.5 L -2 30.5 L 2 30.5 Z",
+      fill: pal.border,
+      "fill-opacity": isFocusedBot ? 0.9 : 0.65,
+    });
+    glyph.appendChild(compassTicks);
     // Ground contact shadow right beneath the pixel citizen's boots
     glyph.appendChild(
       svgNode("ellipse", {
@@ -2033,63 +2404,61 @@ function renderWorld({ refit = false } = {}) {
     const capTitle = prov.name.length > 9 ? prov.name.slice(0, 8) + "…" : prov.name;
     const plateW = Math.max(126, Math.min(172, capTitle.length * 12 + 56));
     const plateWrap = svgNode("g", { class: "capital-plate-wrap" });
-    plateWrap.appendChild(
-      svgNode("rect", {
-        x: -plateW / 2,
-        y: 14,
-        width: plateW,
-        height: 29,
-        rx: 8,
-        class: `capital-plate ${isFocusedBot ? "focused-plate" : ""}`,
-        fill: isFocusedBot
-          ? pal.crest
-          : mode === "dark"
-            ? "rgba(12, 18, 30, 0.96)"
-            : "rgba(255, 255, 255, 0.96)",
-        stroke: pal.border,
-        "stroke-width": isFocusedBot ? 2.2 : 1.7,
-      }),
+    const plateRect = svgNode("rect", {
+      x: -plateW / 2,
+      y: 14,
+      width: plateW,
+      height: 29,
+      rx: 8,
+      class: `capital-plate ${isFocusedBot ? "focused-plate" : ""}`,
+      fill: isFocusedBot
+        ? pal.crest
+        : mode === "dark"
+          ? "rgba(12, 18, 30, 0.96)"
+          : "rgba(255, 255, 255, 0.96)",
+      stroke: pal.border,
+      "stroke-width": isFocusedBot ? 2.2 : 1.7,
+    });
+    plateWrap.appendChild(plateRect);
+    const plateTitle = svgNode(
+      "text",
+      {
+        x: 0,
+        y: 27,
+        "text-anchor": "middle",
+        fill: isFocusedBot ? "#ffffff" : mode === "dark" ? "#f8fafc" : "#15181e",
+        "font-size": 11.5,
+        "font-weight": 800,
+      },
+      capTitle,
     );
-    plateWrap.appendChild(
-      svgNode(
-        "text",
-        {
-          x: 0,
-          y: 27,
-          "text-anchor": "middle",
-          fill: isFocusedBot ? "#ffffff" : mode === "dark" ? "#f8fafc" : "#15181e",
-          "font-size": 11.5,
-          "font-weight": 800,
-        },
-        capTitle,
-      ),
+    plateWrap.appendChild(plateTitle);
+    const plateSub = svgNode(
+      "text",
+      {
+        x: 0,
+        y: 39,
+        "text-anchor": "middle",
+        fill: isFocusedBot ? "rgba(255,255,255,0.88)" : pal.text,
+        "font-size": 9.5,
+        "font-weight": 700,
+      },
+      isFocusedBot ? "已选中 · 发号施令中" : `治所 · ${provTasks.length} 城 · 点击发令`,
     );
-    plateWrap.appendChild(
-      svgNode(
-        "text",
-        {
-          x: 0,
-          y: 39,
-          "text-anchor": "middle",
-          fill: isFocusedBot ? "rgba(255,255,255,0.88)" : pal.text,
-          "font-size": 9.5,
-          "font-weight": 700,
-        },
-        isFocusedBot ? "已选中 · 发号施令中" : `治所 · ${provTasks.length} 城 · 点击发令`,
-      ),
-    );
+    plateWrap.appendChild(plateSub);
     g.appendChild(plateWrap);
 
-    g.addEventListener("click", () => selectBot(prov.id));
-    g.addEventListener("mouseenter", (e) => {
-      setHoveredNode(cid);
-      showCapitalTooltip(prov, provTasks, e);
-    });
-    g.addEventListener("mousemove", moveTooltip);
-    g.addEventListener("mouseleave", () => {
-      clearHoveredNode(cid);
-      hideTooltip();
-    });
+    const capEntry = renderIndex.capitals.get(prov.id);
+    if (capEntry) {
+      capEntry.hitG = g;
+      capEntry.ringEl = ringEl;
+      capEntry.ringBefore = glyph;
+      capEntry.daisOuter = daisOuter;
+      capEntry.compassTicks = compassTicks;
+      capEntry.plateRect = plateRect;
+      capEntry.plateTitle = plateTitle;
+      capEntry.plateSub = plateSub;
+    }
     landmarkLayer.appendChild(g);
   }
 
@@ -2097,7 +2466,6 @@ function renderWorld({ refit = false } = {}) {
   for (const task of taskList) {
     const pos = layout.coords.get(task.id);
     if (!pos) continue;
-    const prov = provById.get(task.provinceId);
     const jPal = junColors.get(junIdOf(task))[mode];
     const st = task.mapState;
     const lifecycleTint = LIFECYCLE_TERRITORY_TINTS[st]?.[mode];
@@ -2107,8 +2475,11 @@ function renderWorld({ refit = false } = {}) {
       transform: `translate(${pos.cx.toFixed(1)}, ${pos.cy.toFixed(1)})`,
       class: `city-hit ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "city-cancelled" : ""}`,
       "data-map-task-id": task.id,
+      "data-hit-kind": "city-hit",
     });
     hoveredNodes.hits.set(task.id, g);
+    const taskEntry = renderIndex.taskTiles.get(task.id);
+    if (taskEntry) taskEntry.cityHit = g;
 
     if (st === "beacon") {
       g.appendChild(svgNode("circle", { cx: 0, cy: -10, r: 28, class: "beacon-ring" }));
@@ -2419,26 +2790,18 @@ function renderWorld({ refit = false } = {}) {
       }
     }
 
-    if (st === "beacon" && !dimmed) {
+    if (st === "beacon") {
       const brief = task.intel.length > 14 ? task.intel.slice(0, 13) + "…" : task.intel;
-      g.appendChild(
+      const briefG = svgNode("g", { class: "beacon-brief-pill" });
+      briefG.appendChild(
         svgNode("rect", { x: -68, y: 41, width: 136, height: 19, rx: 9.5, fill: "#f59e0b", stroke: "#fef3c7", "stroke-width": 1.1 }),
       );
-      g.appendChild(
+      briefG.appendChild(
         svgNode("text", { x: 0, y: 53.5, "text-anchor": "middle", fill: "#111827", "font-size": 9.8, "font-weight": 800 }, `🔥 ${brief}`),
       );
+      g.appendChild(briefG);
     }
 
-    g.addEventListener("click", () => openTask(task));
-    g.addEventListener("mouseenter", (e) => {
-      setHoveredNode(task.id);
-      showTaskTooltip(task, prov, e);
-    });
-    g.addEventListener("mousemove", moveTooltip);
-    g.addEventListener("mouseleave", () => {
-      clearHoveredNode(task.id);
-      hideTooltip();
-    });
     landmarkLayer.appendChild(g);
   }
   root.appendChild(landmarkLayer);
@@ -2447,7 +2810,6 @@ function renderWorld({ refit = false } = {}) {
   const junLabelLayer = svgNode("g", { id: "jun-labels", "data-layer": "content" });
   const initJunScale = junLabelCounterScale(cam.scale).toFixed(4);
   for (const [jid, area] of junAreas.entries()) {
-    const prov = provById.get(area.provinceId);
     const jPal = junColors.get(jid)?.[mode];
     if (!jPal) continue;
     const meta = junMetaById.value.get(jid);
@@ -2473,9 +2835,11 @@ function renderWorld({ refit = false } = {}) {
       transform: `translate(${area.cx.toFixed(1)}, ${area.cy.toFixed(1)})`,
       class: `jun-label-hit ${dimmed ? "dimmed" : ""} ${area.isChain ? "is-chain" : "is-single"}`,
       "data-map-jun-id": jid,
+      "data-hit-kind": "jun-label",
       ...(area.chainId ? { "data-map-chain-id": area.chainId } : {}),
     });
     hoveredJuns.labels.set(jid, g);
+    renderIndex.junLabels.set(jid, { area, g });
 
     const rotG = svgNode("g", {
       class: "jun-label-scaler",
@@ -2590,6 +2954,7 @@ function renderWorld({ refit = false } = {}) {
           transform: `translate(${editX.toFixed(1)}, 0)`,
           class: "jun-rename-btn",
           "data-rename-jun-id": jid,
+          "data-hit-kind": "jun-rename",
         });
         editG.appendChild(
           svgNode("circle", {
@@ -2609,28 +2974,11 @@ function renderWorld({ refit = false } = {}) {
           ),
         );
         editG.appendChild(svgNode("title", {}, "调整统一需求名称"));
-        editG.addEventListener("click", (e) => {
-          e.stopPropagation();
-          void openRenameChainModal(jid);
-        });
         badgeG.appendChild(editG);
       }
       rotG.appendChild(badgeG);
     }
 
-    g.addEventListener("click", () => {
-      if (area.isChain) flyToJun(area);
-      else if (area.tasks[0]) openTask(area.tasks[0]);
-    });
-    g.addEventListener("mouseenter", (e) => {
-      setHoveredJun(jid);
-      showJunTooltip(area, prov, e);
-    });
-    g.addEventListener("mousemove", moveTooltip);
-    g.addEventListener("mouseleave", () => {
-      clearHoveredJun(jid);
-      hideTooltip();
-    });
     junLabelLayer.appendChild(g);
   }
   root.appendChild(junLabelLayer);
@@ -2639,6 +2987,15 @@ function renderWorld({ refit = false } = {}) {
 }
 
 function diffAndRender(refit = false) {
+  if (!props.active) {
+    pendingRender = true;
+    if (refit) pendingRefit = true;
+    return;
+  }
+  pendingRender = false;
+  pendingRefit = false;
+  pendingFocusSync = false;
+
   const gid = props.group?.id || "";
   let restoredFromSaved = false;
   if (gid !== lastGroupId) {
@@ -2696,8 +3053,9 @@ function diffAndRender(refit = false) {
   const vp = viewportEl.value;
   const mode = mapMode.value;
   const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const vpW = vp?.clientWidth || 0;
-  const vpH = vp?.clientHeight || 0;
+  const vpRect = getViewportRect();
+  const vpW = Math.round(vpRect?.width || vp?.clientWidth || 0);
+  const vpH = Math.round(vpRect?.height || vp?.clientHeight || 0);
   const canCanvas =
     !reducedMotion &&
     !!svg &&
@@ -2801,9 +3159,8 @@ function diffAndRender(refit = false) {
 function startPinch() {
   const pts = [...activePointers.values()];
   if (pts.length < 2) return;
-  const vp = viewportEl.value;
-  if (!vp) return;
-  const rect = vp.getBoundingClientRect();
+  const rect = getViewportRect(true);
+  if (!rect) return;
   const [a, b] = pts;
   pinchStart = {
     dist: Math.max(12, Math.hypot(b.x - a.x, b.y - a.y)),
@@ -2812,6 +3169,8 @@ function startPinch() {
     camX: cam.x,
     camY: cam.y,
     scale: cam.scale,
+    left: rect.left,
+    top: rect.top,
   };
   dragMoved = true;
   cancelActiveFlip();
@@ -2829,11 +3188,17 @@ function startInertia() {
     applyTransform(true);
     return;
   }
-  setInteracting(true);
+  pointerInteracting = false;
+  inertiaInteracting = true;
+  syncInteractingClass();
   let vx = Math.max(-2.6, Math.min(2.6, velocity.vx));
   let vy = Math.max(-2.6, Math.min(2.6, velocity.vy));
   let prev = performance.now();
   const step = (now) => {
+    if (!props.active) {
+      stopInertia();
+      return;
+    }
     const dt = Math.min(32, Math.max(4, now - prev));
     prev = now;
     cam.x += vx * dt;
@@ -2844,7 +3209,8 @@ function startInertia() {
     applyGestureTransform();
     if (Math.hypot(vx, vy) < 0.04) {
       inertiaRaf = 0;
-      setInteracting(false);
+      inertiaInteracting = false;
+      syncInteractingClass();
       applyTransform(true);
       return;
     }
@@ -2854,12 +3220,14 @@ function startInertia() {
 }
 
 function onPointerDown(e) {
+  if (!props.active) return;
   if (e.pointerType === "mouse" && e.button !== 0) return;
   if (e.pointerType === "touch") {
     lastTouchAt = performance.now();
     hideTooltip();
   }
   stopInertia();
+  if (activePointers.size === 0 && viewportRectDirty) getViewportRect(true);
   activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
 
   if (activePointers.size === 1) {
@@ -2879,15 +3247,12 @@ function onPointerMove(e) {
   if (e.pointerType === "touch") lastTouchAt = performance.now();
   activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
 
-  // Two-finger pinch-to-zoom + pan (pure GPU layer transform)
+  // Two-finger pinch-to-zoom + pan (pure GPU layer transform, zero sync layout reads)
   if (activePointers.size >= 2 && pinchStart) {
-    const vp = viewportEl.value;
-    if (!vp) return;
-    const rect = vp.getBoundingClientRect();
     const [a, b] = [...activePointers.values()];
     const curDist = Math.max(12, Math.hypot(b.x - a.x, b.y - a.y));
-    const curMidX = (a.x + b.x) / 2 - rect.left;
-    const curMidY = (a.y + b.y) / 2 - rect.top;
+    const curMidX = (a.x + b.x) / 2 - pinchStart.left;
+    const curMidY = (a.y + b.y) / 2 - pinchStart.top;
     const nextScale = Math.min(2.4, Math.max(0.35, pinchStart.scale * (curDist / pinchStart.dist)));
     const ratio = nextScale / pinchStart.scale;
     cam.scale = nextScale;
@@ -2980,12 +3345,16 @@ function onPointerUp(e) {
 }
 
 function onWheel(e) {
+  if (!props.active) return;
   e.preventDefault();
   cancelActiveFlip();
   stopInertia();
-  const vp = viewportEl.value;
-  if (!vp) return;
-  const rect = vp.getBoundingClientRect();
+  const rect = getViewportRect(!wheelInteracting && viewportRectDirty);
+  if (!rect) return;
+  if (!wheelInteracting) {
+    wheelInteracting = true;
+    syncInteractingClass();
+  }
   const mx = e.clientX - rect.left;
   const my = e.clientY - rect.top;
   const next = Math.min(2.4, Math.max(0.35, cam.scale * (e.deltaY < 0 ? 1.1 : 0.9)));
@@ -2995,6 +3364,9 @@ function onWheel(e) {
   applyGestureTransform();
   clearTimeout(wheelCommitTimer);
   wheelCommitTimer = setTimeout(() => {
+    wheelCommitTimer = 0;
+    wheelInteracting = false;
+    syncInteractingClass();
     applyTransform(true);
   }, 110);
 }
@@ -3002,10 +3374,9 @@ function onWheel(e) {
 function zoomBy(factor) {
   cancelActiveFlip();
   stopInertia();
-  const vp = viewportEl.value;
-  if (!vp) return;
-  const rect = vp.getBoundingClientRect();
-  if (rect.width > 0 && rect.height > 0) {
+  const rect = getViewportRect();
+  if (!rect) return;
+  if (props.active && rect.width > 0 && rect.height > 0) {
     lastObservedSize = { width: rect.width, height: rect.height };
   }
   const mx = rect.width / 2;
@@ -3022,24 +3393,106 @@ function resetFit() {
   stopInertia();
   focusedChainId.value = "";
   focusedChainName.value = "";
-  renderWorld({ refit: true });
+  if (lastLayout && syncFilterAndFocus()) {
+    fitCamera(lastLayout);
+  } else {
+    renderWorld({ refit: true });
+  }
 }
 
 function setFilter(next) {
   if (activeFilter.value === next) return;
   activeFilter.value = next;
-  renderWorld({ refit: false });
+  if (!syncFilterAndFocus()) renderWorld({ refit: false });
   saveViewState();
 }
 
 watch(
   [appearanceKey, mapMode, () => props.focusedBotId, () => props.group?.id, () => props.loading],
   ([appearance, mode, bot, group, loading], [prevAppearance, prevMode, prevBot, prevGroup]) => {
-    if (appearance !== prevAppearance || mode !== prevMode || bot !== prevBot || group !== prevGroup || (!loading && !hasPlayedEntrance)) {
+    const structuralChange =
+      appearance !== prevAppearance ||
+      mode !== prevMode ||
+      group !== prevGroup ||
+      (!loading && !hasPlayedEntrance);
+    if (structuralChange) {
       diffAndRender(false);
+    } else if (bot !== prevBot) {
+      if (!props.active) {
+        pendingFocusSync = true;
+      } else if (!syncFocusedBot()) {
+        diffAndRender(false);
+      }
     }
   },
   { flush: "post" },
+);
+
+watch(
+  [() => props.active, () => props.fullscreen],
+  ([isActive, isFullscreen], [wasActive, wasFullscreen]) => {
+    if (wasActive && !isActive) {
+      cancelActiveFlip();
+      stopInertia();
+      if (wheelCommitTimer) {
+        clearTimeout(wheelCommitTimer);
+        wheelCommitTimer = 0;
+      }
+      pointerInteracting = false;
+      inertiaInteracting = false;
+      wheelInteracting = false;
+      syncInteractingClass();
+      activePointers.clear();
+      pinchStart = null;
+      dragPointerId = null;
+      dragMoved = false;
+      viewportEl.value?.classList.remove("dragging");
+      clearSvgHover();
+      if (hasFittedOnce && lastLayout) applyTransform(false);
+      else saveViewState();
+      return;
+    }
+    if (!wasActive && isActive) {
+      viewportRectDirty = true;
+      nextTick(() => {
+        if (!props.active) return;
+        const prevW = lastObservedSize.width;
+        const prevH = lastObservedSize.height;
+        const rect = measureViewportRect();
+        const needsRender = pendingRender || (!hasFittedOnce && provinces.value.length > 0);
+        const needsFocus = pendingFocusSync;
+        pendingRender = false;
+        pendingRefit = false;
+        pendingFocusSync = false;
+        if (rect) lastObservedSize = { width: rect.width, height: rect.height };
+        if (hasFittedOnce && rect && prevW > 0 && prevH > 0) {
+          const dx = (rect.width - prevW) / 2;
+          const dy = (rect.height - prevH) / 2;
+          if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+            cam.x += dx;
+            cam.y += dy;
+          }
+        }
+        if (needsRender) {
+          diffAndRender(!hasFittedOnce);
+        } else {
+          if (needsFocus) syncFocusedBot();
+          if (lastLayout) applyTransform(true);
+        }
+      });
+      return;
+    }
+    if (wasActive && isActive && isFullscreen !== wasFullscreen) {
+      viewportRectDirty = true;
+      // Wait one frame for explicit fullscreen layout transition then refit cleanly
+      requestAnimationFrame(() => {
+        if (!props.active) return;
+        const rect = measureViewportRect();
+        if (rect) lastObservedSize = { width: rect.width, height: rect.height };
+        if (lastLayout) fitCamera(lastLayout);
+      });
+    }
+  },
 );
 
 watch(showCuts, (visible) => {
@@ -3051,16 +3504,6 @@ watch(showCuts, (visible) => {
 watch(beaconsExpanded, () => {
   saveViewState();
 });
-
-watch(
-  () => props.fullscreen,
-  () => {
-    // Wait one frame for layout transition then refit so expanded map fills cleanly
-    requestAnimationFrame(() => {
-      if (lastLayout) fitCamera(lastLayout);
-    });
-  },
-);
 
 function onGestureStart(e) {
   e.preventDefault();
@@ -3078,35 +3521,56 @@ onMounted(() => {
     vp.addEventListener("touchmove", onTouchMove, { passive: false });
     vp.addEventListener("gesturestart", onGestureStart, { passive: false });
   }
+  const svg = svgEl.value;
+  if (svg) {
+    svg.addEventListener("click", onSvgClick);
+    svg.addEventListener("mouseover", onSvgMouseOver);
+    svg.addEventListener("mouseenter", onSvgMouseEnter);
+    svg.addEventListener("mousemove", onSvgMouseMove);
+    svg.addEventListener("mouseleave", onSvgMouseLeave);
+  }
   window.addEventListener("pointermove", onPointerMove, { passive: true });
   window.addEventListener("pointerup", onPointerUp);
   window.addEventListener("pointercancel", onPointerUp);
+  window.addEventListener("resize", markViewportRectDirty, { passive: true });
   if (vp && typeof ResizeObserver !== "undefined") {
-    if (vp.clientWidth > 0 && vp.clientHeight > 0) {
-      lastObservedSize = { width: vp.clientWidth, height: vp.clientHeight };
-    }
     resizeObserver = new ResizeObserver((entries) => {
       const { width, height } = entries[0]?.contentRect || {};
-      if (!width || !height) return;
-      const oldW = lastObservedSize.width;
-      const oldH = lastObservedSize.height;
-      const widthChanged = Math.abs(width - oldW) > 1;
-      const majorHeightChanged = Math.abs(height - oldH) > 1 && performance.now() - lastTouchAt > 1000;
+      if (!width || !height) {
+        viewportRectDirty = true;
+        return;
+      }
+      if (!props.active) {
+        viewportRectDirty = true;
+        return;
+      }
+      const prevW = lastObservedSize.width;
+      const prevH = lastObservedSize.height;
+      measureViewportRect();
+      const widthChanged = Math.abs(width - prevW) > 1;
+      const majorHeightChanged = Math.abs(height - prevH) > 1 && performance.now() - lastTouchAt > 1000;
       if (!widthChanged && !majorHeightChanged) return;
       lastObservedSize = { width, height };
       if (!lastLayout) return;
       if (!hasFittedOnce) {
         fitCamera(lastLayout);
         hasFittedOnce = true;
-      } else if (oldW > 0 && oldH > 0) {
-        cam.x += (width - oldW) / 2;
-        cam.y += (height - oldH) / 2;
+      } else if (prevW > 0 && prevH > 0) {
+        cam.x += (width - prevW) / 2;
+        cam.y += (height - prevH) / 2;
         applyTransform(true);
       }
     });
     resizeObserver.observe(vp);
   }
-  diffAndRender(true);
+  if (props.active) {
+    const rect = measureViewportRect();
+    if (rect) lastObservedSize = { width: rect.width, height: rect.height };
+    diffAndRender(true);
+  } else {
+    pendingRender = true;
+    pendingRefit = true;
+  }
 });
 
 onBeforeUnmount(() => {
@@ -3126,15 +3590,24 @@ onBeforeUnmount(() => {
     vp.removeEventListener("touchmove", onTouchMove);
     vp.removeEventListener("gesturestart", onGestureStart);
   }
+  const svg = svgEl.value;
+  if (svg) {
+    svg.removeEventListener("click", onSvgClick);
+    svg.removeEventListener("mouseover", onSvgMouseOver);
+    svg.removeEventListener("mouseenter", onSvgMouseEnter);
+    svg.removeEventListener("mousemove", onSvgMouseMove);
+    svg.removeEventListener("mouseleave", onSvgMouseLeave);
+  }
   window.removeEventListener("pointermove", onPointerMove);
   window.removeEventListener("pointerup", onPointerUp);
   window.removeEventListener("pointercancel", onPointerUp);
+  window.removeEventListener("resize", markViewportRectDirty);
   resizeObserver?.disconnect();
 });
 </script>
 
 <template>
-  <div ref="stageEl" class="realm-stage" :data-map-mode="mapMode" :data-zoom-lod="zoomLod">
+  <div ref="stageEl" class="realm-stage" :class="{ 'is-paused': !active }" :data-map-mode="mapMode" :data-zoom-lod="zoomLod">
     <!-- Floating Top HUD & Urgent Beacon Stack (flow-stacked so beacons never collide with wrapped HUD) -->
     <div class="hud-chrome">
       <header class="hud-top">
@@ -3178,7 +3651,7 @@ onBeforeUnmount(() => {
             :class="{ active: fullscreen }"
             :title="fullscreen ? '展开群聊窗口' : '收起群聊，全屏显示疆域图'"
             :aria-pressed="fullscreen"
-            @click="emit('toggle-fullscreen')"
+            @click="toggleFullscreen"
           >
             <Icon :name="fullscreen ? 'panel' : 'maximize'" :size="13" />
             <span>{{ fullscreen ? "显示群聊" : "全屏显示" }}</span>
@@ -3230,7 +3703,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Rename Chain Unified Requirement Name Dialog -->
-    <form v-if="renameModal" class="rename-chain-card hud-glass" @submit.prevent="submitRenameChain">
+    <form v-if="renameModal" class="rename-chain-card hud-glass" @submit.prevent="submitRenameChain" @keydown.esc.prevent.stop="closeRenameChainModal">
       <div class="rename-head">
         <strong>调整任务链统一需求名</strong>
         <button type="button" class="rename-close" aria-label="关闭" @click="closeRenameChainModal">×</button>
@@ -3826,6 +4299,8 @@ onBeforeUnmount(() => {
 .realm-stage :deep(.region-tile.is-hovered),
 .realm-stage :deep(.region-tile.is-chain-hovered) { fill: var(--tile-hover); stroke: var(--tile-hover-stroke); }
 .realm-stage :deep(.region-tile.dimmed) { opacity: 0.2; }
+.realm-stage :deep(.capital-bevel.dimmed) { opacity: 0.18; }
+.realm-stage :deep(.city-hit.dimmed .beacon-brief-pill) { display: none; }
 .realm-stage :deep(.region-tile.tile-cancelled) { opacity: 0.72; }
 
 .realm-stage :deep(.jun-inner-ribbon) { fill: none; stroke-width: 11; stroke-linejoin: round; stroke-linecap: round; opacity: 0.24; pointer-events: none; }
@@ -3925,9 +4400,36 @@ onBeforeUnmount(() => {
   .realm-stage.is-interacting :deep(.marching-ring),
   .realm-stage.is-interacting :deep(.capital-pulse-ring),
   .realm-stage.is-interacting :deep(.marching-frontier-outline),
-  .realm-stage.is-interacting :deep(.march-road) {
+  .realm-stage.is-interacting :deep(.march-road),
+  .realm-stage.is-paused :deep(.beacon-ring),
+  .realm-stage.is-paused :deep(.marching-ring),
+  .realm-stage.is-paused :deep(.capital-pulse-ring),
+  .realm-stage.is-paused :deep(.marching-frontier-outline),
+  .realm-stage.is-paused :deep(.march-road),
+  .realm-stage.is-paused :deep(.expand-ring),
+  .realm-stage.is-paused :deep(.vanishing-tile),
+  .realm-stage.is-paused :deep(.tile-expanding),
+  .realm-stage.is-paused :deep(.tile-status-shift) {
     animation-play-state: paused;
   }
+}
+
+.realm-stage.is-interacting .hud-glass,
+.realm-stage.is-interacting .hud-btn,
+.realm-stage.is-interacting .beacon-toast,
+.realm-stage.is-interacting .route-banner,
+.realm-stage.is-interacting .zoom-box,
+.realm-stage.is-interacting .legend-card {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.realm-stage.is-interacting .hud-glass,
+.realm-stage.is-interacting .hud-btn:not(.active),
+.realm-stage.is-interacting .beacon-toast,
+.realm-stage.is-interacting .route-banner,
+.realm-stage.is-interacting .zoom-box,
+.realm-stage.is-interacting .legend-card {
+  background: var(--rm-hud-solid);
 }
 
 @keyframes rm-march-dash {

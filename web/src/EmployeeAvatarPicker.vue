@@ -16,6 +16,8 @@ import {
 const props = defineProps({ api: Function, employeeId: String, avatar: String, name: String });
 const emit = defineEmits(["change"]);
 const busy = ref(false), error = ref(""), fileInput = ref(null), genderFilter = ref("all"), previewClip = ref(""), playingAction = ref("");
+const hoveredRole = ref(""), focusedRole = ref("");
+const shouldAnimateCard = (roleId) => current.value?.role === roleId || hoveredRole.value === roleId || focusedRole.value === roleId;
 
 // The color row and character grid edit one `pixel:<role>:<color>` preset; start from the current resolved citizen.
 const current = computed(() => parsePixelAvatar(props.avatar));
@@ -102,9 +104,13 @@ async function upload(event) {
         :aria-label="'使用' + role.name + '像素小人'"
         :title="role.name + '（' + (role.gender === 'female' ? '女' : '男') + ' · ' + role.actions.join(' / ') + '）'"
         :disabled="busy"
+        @pointerenter="hoveredRole = role.id"
+        @pointerleave="hoveredRole === role.id && (hoveredRole = '')"
+        @focus="focusedRole = role.id"
+        @blur="focusedRole === role.id && (focusedRole = '')"
         @click="pickRole(role)"
       >
-        <span class="role-sprite" aria-hidden="true"><PixelAvatar :role="role.id" :hex="cardHex(role)" :animate="true" /></span>
+        <span class="role-sprite" aria-hidden="true"><PixelAvatar :role="role.id" :hex="cardHex(role)" :animate="shouldAnimateCard(role.id)" /></span>
         <span class="role-name">{{ role.name }}</span>
         <span class="role-action">{{ role.actions.length }} 组动画</span>
       </button>

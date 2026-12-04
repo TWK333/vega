@@ -1,4 +1,27 @@
-// @mention helpers for the group chat composer (pure; tested in tests/mention.test.ts).
+// @mention, #task and /command helpers for chat composers (pure; tested in tests/mention.test.ts).
+
+/** Default slash commands available in MentionTextarea unless overridden or disabled. */
+export const DEFAULT_SLASH_COMMANDS = Object.freeze([
+  Object.freeze({
+    id: "new",
+    name: "new",
+    command: "/new",
+    label: "/new",
+    description: "用新任务执行（保留当前对话上下文）",
+    insert: "/new ",
+  }),
+]);
+
+/** True when a keyboard event belongs to an active IME composition or its post-compositionend guard window. */
+export function isImeEvent(event, compositionGuardUntil = 0, now = Date.now()) {
+  if (!event) return false;
+  return Boolean(event.isComposing || event.keyCode === 229 || (compositionGuardUntil > 0 && now < compositionGuardUntil));
+}
+
+/** True when Ctrl, Meta (Cmd) or Alt is held down. */
+export function hasActionModifier(event) {
+  return Boolean(event && (event.ctrlKey || event.metaKey || event.altKey));
+}
 
 /** The "@query" being typed right before the caret, or null. "@" right after a letter or digit (an email) does not count. */
 export function mentionQuery(text, caret) {
@@ -20,7 +43,7 @@ export function filterMembers(members, query, limit = 8) {
     const name = key(m.name);
     return !q ? 1 : name.startsWith(q) ? 0 : name.includes(q) ? 1 : -1;
   };
-  return members
+  return (members || [])
     .map((m, index) => ({ m, r: rank(m), index }))
     .filter((x) => x.r >= 0)
     .sort((a, b) => a.r - b.r || a.index - b.index)
@@ -35,9 +58,59 @@ export function insertMention(text, start, caret, name) {
   return { text: value.slice(0, start) + insert + after, caret: start + insert.length };
 }
 
+/** The leading "/query" slash command being typed before the caret, or null. Only triggers at the start of input. */
+export function slashCommandQuery(text, caret) {
+  const before = String(text).slice(0, caret);
+  const match = /^(\s*)\/([^\s\n/]{0,40})$/.exec(before);
+  if (!match) return null;
+  return { start: match[1].length, query: match[2] };
+}
+
+/** Slash commands matching the query: command/name prefix matches first, then substring on label/description/aliases. */
+export function filterCommands(commands, query, limit = 8) {
+  const raw = key(query).replace(/^\/+/, "");
+  const rank = (cmd) => {
+    const command = key(cmd.command || cmd.name).replace(/^\/+/, "");
+    const name = key(cmd.name);
+    const label = key(cmd.label);
+    const desc = key(cmd.description || cmd.hint);
+    const aliases = Array.isArray(cmd.aliases) ? cmd.aliases.map((a) => key(a).replace(/^\/+/, "")) : [];
+    if (!raw) return 1;
+    if (command === raw || name === raw || aliases.includes(raw)) return 0;
+    if (command.startsWith(raw) || name.startsWith(raw) || aliases.some((a) => a.startsWith(raw))) return 1;
+    if (command.includes(raw) || name.includes(raw) || label.includes(raw) || desc.includes(raw) || aliases.some((a) => a.includes(raw))) return 2;
+    return -1;
+  };
+  return (commands || [])
+    .map((cmd, index) => ({ cmd, r: rank(cmd), index }))
+    .filter((x) => x.r >= 0)
+    .sort((a, b) => a.r - b.r || a.index - b.index)
+    .slice(0, limit)
+    .map((x) => x.cmd);
+}
+
+/** Replace "/query" (from start to caret) with the selected command's insert text; returns the new text and caret. */
+export function insertCommand(text, start, caret, command) {
+  const value = String(text);
+  const rawInsert = typeof command === "string"
+    ? (command.startsWith("/") ? command : "/" + command) + " "
+    : (command?.insert ?? ((String(command?.command || command?.name || "").startsWith("/") ? command.command || command.name : "/" + (command?.command || command?.name || "")) + " "));
+  const after = rawInsert.endsWith(" ") ? value.slice(caret).replace(/^ /, "") : value.slice(caret);
+  return { text: value.slice(0, start) + rawInsert + after, caret: start + rawInsert.length };
+}
+
 /** Next highlighted index when moving through `count` items (wraps); -1 when there are none. */
 export function moveActive(count, current, step) {
   return count ? (((current + step) % count) + count) % count : -1;
+}
+
+/** Clamp a popup menu's horizontal `left` offset inside its container so it never overflows the right edge. */
+export function clampMenuLeft(left, containerWidth, menuWidth, padding = 0) {
+  const l = Number.isFinite(left) ? left : 0;
+  const cw = Number.isFinite(containerWidth) ? containerWidth : 0;
+  const mw = Number.isFinite(menuWidth) ? menuWidth : 0;
+  const maxLeft = cw > 0 ? Math.max(0, cw - mw - padding) : Math.max(0, l);
+  return Math.max(0, Math.min(l, maxLeft));
 }
 
 /** The "#query" being typed right before the caret, or null. "#" right after ASCII word/URL chars does not count. */
@@ -87,20 +160,49 @@ export function removeRange(text, start, caret) {
   return { text: before + trimmedAfter, caret: start };
 }
 
-/** Caret position inside a textarea, in pixels relative to the textarea's top-left (mirror-div technique). */
-export function caretOffset(textarea, position) {
-  const style = getComputedStyle(textarea), mirror = document.createElement("div");
-  for (const prop of ["boxSizing", "width", "fontFamily", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth", "tabSize", "wordBreak", "overflowWrap"])
-    mirror.style[prop] = style[prop];
-  Object.assign(mirror.style, { position: "absolute", visibility: "hidden", whiteSpace: "pre-wrap", top: "0", left: "-9999px", overflow: "hidden", height: "auto" });
-  mirror.textContent = textarea.value.slice(0, position);
-  const marker = document.createElement("span");
+const MIRROR_PROPS = [
+  "boxSizing", "width", "fontFamily", "fontSize", "fontWeight", "lineHeight", "letterSpacing",
+  "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+  "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth",
+  "tabSize", "wordBreak", "overflowWrap",
+];
+
+let sharedMirror = null;
+function getMirror(doc) {
+  if (sharedMirror && sharedMirror.doc === doc && sharedMirror.el.isConnected) return sharedMirror;
+  const el = doc.createElement("div");
+  Object.assign(el.style, {
+    position: "fixed",
+    visibility: "hidden",
+    pointerEvents: "none",
+    whiteSpace: "pre-wrap",
+    top: "-9999px",
+    left: "-9999px",
+    overflow: "hidden",
+    height: "auto",
+    contain: "layout style",
+  });
+  el.setAttribute("aria-hidden", "true");
+  const textNode = doc.createTextNode("");
+  const marker = doc.createElement("span");
   marker.textContent = "\u200b";
-  mirror.appendChild(marker);
-  document.body.appendChild(mirror);
-  const top = marker.offsetTop - textarea.scrollTop, left = marker.offsetLeft - textarea.scrollLeft;
+  el.appendChild(textNode);
+  el.appendChild(marker);
+  doc.body.appendChild(el);
+  sharedMirror = { doc, el, textNode, marker };
+  return sharedMirror;
+}
+
+/** Caret position inside a textarea, in pixels relative to the textarea's top-left (reusable offscreen mirror-div). */
+export function caretOffset(textarea, position) {
+  const doc = textarea?.ownerDocument || document;
+  const style = getComputedStyle(textarea);
+  const mirror = getMirror(doc);
+  for (const prop of MIRROR_PROPS) mirror.el.style[prop] = style[prop];
+  mirror.textNode.nodeValue = String(textarea.value || "").slice(0, position);
+  const top = mirror.marker.offsetTop - textarea.scrollTop;
+  const left = mirror.marker.offsetLeft - textarea.scrollLeft;
   const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.4;
-  mirror.remove();
   return { top: top + line, left };
 }
 

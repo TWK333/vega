@@ -1,8 +1,8 @@
 <script setup vapor>
 import Icon from "./Icon.vue";
 import { SseSocket } from "./sse-socket.js";
-import { computed, ref, watch, onMounted, onBeforeUnmount } from "vue";
-const props = defineProps({ api: Function, employeeId: String, taskId: String, csrf: String, targetTab: Object, compact: Boolean, defaultOpenUrl: String, onReturnTask: Function, onCompleteAssist: Function, onDismissTarget: Function, onOpenAllTabs: Function });
+import { computed, ref, watch, onMounted, onActivated, onDeactivated, onBeforeUnmount, onUnmounted } from "vue";
+const props = defineProps({ api: Function, employeeId: String, taskId: String, csrf: String, targetTab: Object, compact: Boolean, defaultOpenUrl: String, active: { type: Boolean, default: true }, onReturnTask: Function, onCompleteAssist: Function, onDismissTarget: Function, onOpenAllTabs: Function }); defineExpose({ disconnect });
 const status = ref(null),
   tabs = ref([]),
   selected = ref(""),
@@ -18,7 +18,9 @@ const status = ref(null),
   operating = ref(false),
   zoom = ref(1),
   panX = ref(0),
-  panY = ref(0);
+  panY = ref(0),
+  stageEl = ref(null),
+  imgEl = ref(null);
 const remote = computed(() => operating.value && liveState.value === "control");
 const stateLabel = computed(
   () =>
@@ -50,7 +52,13 @@ let socket = null,
   suppressClick = false;
 let imageURL = "",
   previousImageURL = "",
-  shownFrame = null;
+  shownFrame = null,
+  frameDecodeSeq = 0,
+  lastImageWidth = 0,
+  lastImageHeight = 0,
+  deactivated = false,
+  everLoaded = false,
+  stageResizeObserver = null;
 function resetInput() {
   clearTimeout(remoteDrag?.timer);
   remoteDrag = null;
@@ -60,11 +68,15 @@ function resetInput() {
   gesture = null;
   touchGesture = null;
   suppressClick = false;
+  finishViewTransform();
 }
 function disconnect() {
+  version++;
+  frameDecodeSeq++;
   operating.value = false;
   resetInput();
   clearTimeout(connectTimer);
+  connectTimer = null;
   clearTimeout(retryTimer);
   retryTimer = null;
   socket?.close();
@@ -77,6 +89,102 @@ function resetView() {
   zoom.value = 1;
   panX.value = 0;
   panY.value = 0;
+  scheduleViewTransform(true);
+}
+let cachedImgEl = null,
+  cachedBaseRect = null,
+  transformRaf = 0,
+  transformDirty = false,
+  willChangeTimer = null;
+function formatViewTransform() {
+  return `translate3d(${panX.value}px, ${panY.value}px, 0) scale(${zoom.value})`;
+}
+function flushViewTransform() {
+  if (!cachedImgEl?.style) return;
+  cachedImgEl.style.transform = formatViewTransform();
+}
+function setWillChange(active, releaseMs = 0) {
+  clearTimeout(willChangeTimer);
+  willChangeTimer = null;
+  if (!cachedImgEl?.style) return;
+  if (active) {
+    if (cachedImgEl.style.willChange !== "transform") cachedImgEl.style.willChange = "transform";
+    if (releaseMs > 0) {
+      willChangeTimer = setTimeout(() => {
+        willChangeTimer = null;
+        if (cachedImgEl?.style && !gesture?.view && !touchGesture?.view) cachedImgEl.style.willChange = "";
+      }, releaseMs);
+    }
+  } else if (cachedImgEl.style.willChange) {
+    cachedImgEl.style.willChange = "";
+  }
+}
+function scheduleViewTransform(immediate = false, releaseMs = 0) {
+  if (!cachedImgEl?.style) return;
+  if (immediate || typeof requestAnimationFrame !== "function") {
+    if (transformRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(transformRaf);
+      transformRaf = 0;
+    }
+    transformDirty = false;
+    flushViewTransform();
+    setWillChange(releaseMs > 0, releaseMs);
+    return;
+  }
+  setWillChange(true, releaseMs);
+  if (!transformRaf) {
+    flushViewTransform();
+    transformRaf = requestAnimationFrame(() => {
+      transformRaf = 0;
+      if (transformDirty) {
+        transformDirty = false;
+        flushViewTransform();
+      }
+    });
+  } else {
+    transformDirty = true;
+  }
+}
+function finishViewTransform() {
+  if (transformRaf && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(transformRaf);
+    transformRaf = 0;
+  }
+  if (transformDirty) {
+    transformDirty = false;
+    flushViewTransform();
+  }
+  setWillChange(false);
+}
+function bindCachedImage(el) {
+  if (cachedImgEl !== el) {
+    if (cachedImgEl?.style) cachedImgEl.style.willChange = "";
+    cachedImgEl = el || null;
+    cachedBaseRect = null;
+    if (cachedImgEl?.style) flushViewTransform();
+  }
+}
+function invalidateImageRect() {
+  cachedBaseRect = null;
+}
+function resolveImageEl(event) {
+  if (cachedImgEl && cachedImgEl.isConnected !== false) return cachedImgEl;
+  const el = event?.currentTarget?.querySelector?.("img") || null;
+  if (el) {
+    cachedImgEl = el;
+    cachedBaseRect = null;
+  }
+  return el;
+}
+function rectFromBase() {
+  if (!cachedBaseRect) return null;
+  const z = zoom.value || 1;
+  return {
+    left: cachedBaseRect.left + panX.value,
+    top: cachedBaseRect.top + panY.value,
+    width: cachedBaseRect.width * z,
+    height: cachedBaseRect.height * z,
+  };
 }
 function zoomView(event, factor) {
   const next = Math.max(0.1, Math.min(4, zoom.value * factor)),
@@ -87,6 +195,7 @@ function zoomView(event, factor) {
   panX.value += (x - rect.left) * (1 - ratio);
   panY.value += (y - rect.top) * (1 - ratio);
   zoom.value = next;
+  scheduleViewTransform(false, 180);
 }
 function requestControl() {
   if (liveState.value !== "view" || !imageReady.value || socket?.readyState !== SseSocket.OPEN) return;
@@ -103,10 +212,61 @@ function releaseControl() {
     socket.send(JSON.stringify({ type: "mode", mode: "view" }));
   }
 }
+function revokeFrameURL(url) {
+  if (url && typeof url === "string" && url.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    URL.revokeObjectURL(url);
+  }
+}
+async function decodeFrameURL(base64) {
+  if (typeof Uint8Array.fromBase64 === "function") {
+    const bytes = Uint8Array.fromBase64(base64);
+    return URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+  }
+  const dataUrl = "data:image/jpeg;base64," + base64;
+  if (typeof fetch === "function") {
+    try {
+      const response = await fetch(dataUrl);
+      if (response.ok) return URL.createObjectURL(await response.blob());
+    } catch {
+      // Safe fallback to direct data URL; Image.decode() still validates JPEG integrity.
+    }
+  }
+  return dataUrl;
+}
+function canStream() {
+  return !disposed && !deactivated && props.active !== false && !document.hidden;
+}
+function suspendLive(reasonText) {
+  if (socket || retryTimer || busy.value) {
+    resumeTab = tabs.value.find((tab) => tab.tag === selected.value) || resumeTab || null;
+  }
+  disconnect();
+  busy.value = false;
+  imageReady.value = false;
+  if (reasonText) info.value = reasonText;
+}
+function resumeLive() {
+  if (!canStream() || socket || busy.value) return;
+  if (resumeTab) {
+    const tab = resumeTab;
+    resumeTab = null;
+    void capture(tab, true);
+  } else if (!everLoaded) {
+    void refresh();
+  }
+}
 function loadedImage() {
   if (previousImageURL) {
-    URL.revokeObjectURL(previousImageURL);
+    revokeFrameURL(previousImageURL);
     previousImageURL = "";
+  }
+  if (imgEl.value && imgEl.value !== cachedImgEl) bindCachedImage(imgEl.value);
+  const w = screenshot.value?.image?.width || 0;
+  const h = screenshot.value?.image?.height || 0;
+  if (w !== lastImageWidth || h !== lastImageHeight) {
+    lastImageWidth = w;
+    lastImageHeight = h;
+    invalidateImageRect();
   }
   imageFailStreak = 0;
   if (!screenshot.value || socket?.readyState !== SseSocket.OPEN) return;
@@ -123,16 +283,9 @@ function loadedImage() {
 }
 function hidden() {
   if (document.hidden) {
-    if (socket || retryTimer) resumeTab = tabs.value.find((tab) => tab.tag === selected.value) || null;
-    version++; // a connection still fetching its ticket must not open in the background
-    disconnect();
-    busy.value = false;
-    imageReady.value = false;
-    info.value = "页面已隐藏，实时连接已释放；回到页面后自动重连。";
-  } else if (resumeTab && !socket) {
-    const tab = resumeTab;
-    resumeTab = null;
-    void capture(tab, true);
+    suspendLive("页面已隐藏，实时连接已释放；回到页面后自动重连。");
+  } else {
+    resumeLive();
   }
 }
 const keys = [
@@ -166,9 +319,9 @@ const viewable = (tab) =>
   tab?.controllable === true && /^(https?:\/\/|about:blank$)/i.test(tab.url);
 /** `resume` reconnects the same tab quietly: the last picture and zoom stay until a fresh frame arrives. */
 async function capture(tab, resume = false) {
-  if (busy.value || !viewable(tab)) return;
-  const request = ++version;
+  if (busy.value || !viewable(tab) || !canStream()) return;
   disconnect();
+  const request = ++version;
   if (!resume) {
     liveRetries = 0;
     resetView();
@@ -186,7 +339,7 @@ async function capture(tab, resume = false) {
     const { ticket } = await props.api("/chrome/live", "POST", {
       tabTag: tab.tag,
     });
-    if (disposed || request !== version) return;
+    if (disposed || request !== version || !canStream()) return;
     const url = new URL("/api/chrome/live", window.location.href);
     url.searchParams.set("ticket", ticket);
     if (props.employeeId) url.searchParams.set("employeeId", props.employeeId);
@@ -206,14 +359,15 @@ async function capture(tab, resume = false) {
     // Don't reclaim a stream deliberately closed by the server, e.g. because another window took over.
     const lost = ({ code, reason }) => {
       if (disposed || request !== version || socket !== ws) return;
-      if (!inflight && !remoteDrag && !serverError && ![1000, 4401, 4403].includes(code) && liveRetries < 3 && !document.hidden) {
+      if (!inflight && !remoteDrag && !serverError && ![1000, 4401, 4403].includes(code) && liveRetries < 3 && canStream()) {
         const delay = 1000 * 2 ** liveRetries++;
         disconnect();
+        const retryVersion = version;
         busy.value = false;
         imageReady.value = false;
         info.value = "实时连接中断，正在自动重连…";
         retryTimer = setTimeout(() => {
-          if (!disposed && request === version) void capture(tab, true);
+          if (!disposed && retryVersion === version && canStream()) void capture(tab, true);
         }, delay);
         return;
       }
@@ -240,6 +394,7 @@ async function capture(tab, resume = false) {
       }
       try {
         if (value.type === "frame" && value.same === true) {
+          frameDecodeSeq++;
           // The picture did not change: keep the shown image, take the fresh frame state, acknowledge at once.
           const image = imageReady.value && screenshot.value?.image;
           if (!image) {
@@ -253,36 +408,40 @@ async function capture(tab, resume = false) {
         } else if (value.type === "frame") {
           if (typeof value.data !== "string" || value.data.length > 6000000)
             throw Error("画面过大");
-          let bytes;
+          const decodeToken = ++frameDecodeSeq;
+          let nextURL;
           try {
-            const binary = atob(value.data);
-            bytes = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+            nextURL = await decodeFrameURL(value.data);
           } catch {
+            if (disposed || request !== version || socket !== ws || decodeToken !== frameDecodeSeq) return;
             imageFailStreak++;
             info.value = "收到损坏画面帧，已跳过";
             if (value.frameId && ws.readyState === SseSocket.OPEN)
               ws.send(JSON.stringify({ type: "frame_ack", frameId: value.frameId, resend: true }));
             return;
           }
-          const nextURL = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+          if (disposed || request !== version || socket !== ws || decodeToken !== frameDecodeSeq) {
+            revokeFrameURL(nextURL);
+            return;
+          }
           const preview = new Image();
           preview.src = nextURL;
           try {
             await preview.decode();
           } catch {
-            URL.revokeObjectURL(nextURL);
+            revokeFrameURL(nextURL);
+            if (disposed || request !== version || socket !== ws || decodeToken !== frameDecodeSeq) return;
             imageFailStreak++;
             info.value = "画面帧无法解码，已跳过";
             if (value.frameId && ws.readyState === SseSocket.OPEN)
               ws.send(JSON.stringify({ type: "frame_ack", frameId: value.frameId, resend: true }));
             return;
           }
-          if (disposed || request !== version || socket !== ws) {
-            URL.revokeObjectURL(nextURL);
+          if (disposed || request !== version || socket !== ws || decodeToken !== frameDecodeSeq) {
+            revokeFrameURL(nextURL);
             return;
           }
-          if (previousImageURL) URL.revokeObjectURL(previousImageURL);
+          if (previousImageURL) revokeFrameURL(previousImageURL);
           previousImageURL = imageURL;
           imageURL = nextURL;
           imageFailStreak = 0;
@@ -333,6 +492,8 @@ async function capture(tab, resume = false) {
 }
 async function stopBrowser() {
   if (busy.value) return;
+  everLoaded = true;
+  resumeTab = null;
   busy.value = true;
   disconnect();
   try {
@@ -400,6 +561,7 @@ function completeAssist() {
 }
 async function refresh() {
   if (busy.value) return;
+  everLoaded = true;
   const request = ++version;
   busy.value = true;
   error.value = "";
@@ -428,14 +590,35 @@ async function refresh() {
   } finally {
     if (!disposed && request === version) busy.value = false;
   }
-  if (!disposed && request === version && target) {
+  if (!disposed && request === version && target && canStream()) {
     await capture(target);
     if (!matched && !info.value) info.value = "未精确匹配到原标签页，已为你打开可用标签页，可手动切换。";
   }
 }
 if (typeof watch === "function") {
   watch(() => props.targetTab?.seq, (seq) => {
-    if (seq && status.value && !busy.value) void refresh();
+    if (seq && status.value && !busy.value && canStream()) void refresh();
+  });
+  watch(() => props.active, (next, prev) => {
+    if (next === false) {
+      suspendLive("浏览器视图已隐藏，实时连接已释放；返回后自动重连。");
+    } else if (prev === false && next !== false) {
+      resumeLive();
+    }
+  });
+  watch([stageEl, imgEl], ([stage, img]) => {
+    bindCachedImage(img);
+    if (stageResizeObserver) {
+      stageResizeObserver.disconnect();
+      stageResizeObserver = null;
+    }
+    if (typeof ResizeObserver === "function" && (stage || img)) {
+      stageResizeObserver = new ResizeObserver(() => {
+        invalidateImageRect();
+      });
+      if (stage) stageResizeObserver.observe(stage);
+      if (img) stageResizeObserver.observe(img);
+    }
   });
 }
 function keyboard(event) {
@@ -592,12 +775,28 @@ function control(action, frameId = shownFrame?.frameId) {
     }),
   );
 }
-function imageRect(event) {
-  return event.currentTarget.querySelector("img").getBoundingClientRect();
+function imageRect(event, refreshRect = false) {
+  const el = resolveImageEl(event);
+  if (!el) return { left: 0, top: 0, width: 0, height: 0 };
+  if (!refreshRect && cachedBaseRect) {
+    const derived = rectFromBase();
+    if (derived && derived.width && derived.height) return derived;
+  }
+  const r = el.getBoundingClientRect();
+  const z = zoom.value || 1;
+  if (r && r.width && r.height) {
+    cachedBaseRect = {
+      left: r.left - panX.value,
+      top: r.top - panY.value,
+      width: r.width / z,
+      height: r.height / z,
+    };
+  }
+  return r;
 }
-function imagePoint(event, clamp = false) {
+function imagePoint(event, clamp = false, rectOverride = null) {
   const image = shownFrame?.image,
-    r = imageRect(event);
+    r = rectOverride || imageRect(event);
   if (!image || !r.width || !r.height) return;
   let x = ((event.clientX - r.left) * image.width) / r.width,
     y = ((event.clientY - r.top) * image.height) / r.height;
@@ -616,7 +815,7 @@ function clickImage(event) {
     suppressClick = false;
     return;
   }
-  const point = imagePoint(event);
+  const point = imagePoint(event, false, imageRect(event, true));
   if (!point || event.detail > 2) return;
   const action = {
     action: "click_at",
@@ -629,7 +828,7 @@ function clickImage(event) {
 function contextImage(event) {
   event.preventDefault();
   if (!remote.value || event.pointerType === "touch" || event.sourceCapabilities?.firesTouchEvents || Date.now() - lastTouchAt < 1000) return;
-  const point = imagePoint(event);
+  const point = imagePoint(event, false, imageRect(event, true));
   if (point)
     void control({ action: "click_at", ...point, button: "right", click_count: 1 });
 }
@@ -638,7 +837,8 @@ function pointerDown(event) {
   lastTouchAt = 0;
   suppressClick = false;
   if (event.button !== 0) return;
-  const point = imagePoint(event);
+  const rect = imageRect(event, true);
+  const point = imagePoint(event, false, rect);
   if (!point) return;
   if (liveState.value === "waiting" || (remote.value && inputBusy.value)) return;
   event.currentTarget.setPointerCapture(event.pointerId);
@@ -646,6 +846,7 @@ function pointerDown(event) {
     view: !remote.value,
     panX: panX.value,
     panY: panY.value,
+    rect,
     id: event.pointerId,
     x: event.clientX,
     y: event.clientY,
@@ -662,9 +863,10 @@ function pointerMove(event) {
     gesture.dragging = true;
     panX.value = gesture.panX + event.clientX - gesture.x;
     panY.value = gesture.panY + event.clientY - gesture.y;
+    scheduleViewTransform(false);
     return;
   }
-  const point = imagePoint(event, true);
+  const point = imagePoint(event, true, gesture.rect);
   if (!point) return;
   if (!gesture.dragging) {
     if (Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) < DRAG_PX)
@@ -677,21 +879,23 @@ function pointerMove(event) {
 }
 function pointerUp(event) {
   if (!gesture || gesture.id !== event.pointerId) return;
-  const { dragging, last, view, frameId } = gesture;
+  const { dragging, last, view, frameId, rect } = gesture;
   gesture = null;
+  if (view) finishViewTransform();
   if (!dragging) return;
   suppressClick = true;
   if (view) return;
   void control({
     action: "pointer",
     phase: "up",
-    ...(imagePoint(event, true) || last),
+    ...(imagePoint(event, true, rect) || last),
   }, frameId);
 }
 function pointerCancel(event) {
   if (!gesture || gesture.id !== event.pointerId) return;
   const { dragging, last, view, frameId } = gesture;
   gesture = null;
+  if (view) finishViewTransform();
   if (dragging) suppressClick = true;
   if (dragging && !view) void control({ action: "pointer", phase: "up", ...last }, frameId);
 }
@@ -706,10 +910,11 @@ function touchStart(event) {
   const points = [...event.touches].slice(0, 2);
   if (!points.length) return;
   const x = points.reduce((sum, p) => sum + p.clientX, 0) / points.length,
-    y = points.reduce((sum, p) => sum + p.clientY, 0) / points.length;
+    y = points.reduce((sum, p) => sum + p.clientY, 0) / points.length,
+    rect = imageRect(event, !previous);
   touchGesture = {
     x, y, zoom: zoom.value, panX: panX.value, panY: panY.value,
-    rect: imageRect(event),
+    rect,
     distance: points.length === 2 ? Math.hypot(points[0].clientX - points[1].clientX, points[0].clientY - points[1].clientY) : 0,
     view: !operating.value,
     multiple: points.length > 1 || !!previous?.multiple,
@@ -717,7 +922,7 @@ function touchStart(event) {
     blocked: !!previous?.blocked,
     at: previous?.at || Date.now(),
     frameId: shownFrame?.frameId,
-    point: imagePoint({ currentTarget: event.currentTarget, clientX: x, clientY: y }),
+    point: imagePoint({ currentTarget: event.currentTarget, clientX: x, clientY: y }, false, rect),
   };
 }
 function touchMove(event) {
@@ -738,7 +943,7 @@ function touchMove(event) {
       g.blocked = true;
       return;
     }
-    const point = imagePoint({ currentTarget: event.currentTarget, clientX: x, clientY: y }, true);
+    const point = imagePoint({ currentTarget: event.currentTarget, clientX: x, clientY: y }, true, g.rect);
     if (!point) return;
     if (!g.dragging) {
       g.dragging = true;
@@ -755,6 +960,7 @@ function touchMove(event) {
   panX.value = g.panX + x - g.x + (g.x - g.rect.left) * (1 - ratio);
   panY.value = g.panY + y - g.y + (g.y - g.rect.top) * (1 - ratio);
   zoom.value = next;
+  scheduleViewTransform(false);
 }
 function touchEnd(event) {
   lastTouchAt = Date.now();
@@ -762,7 +968,7 @@ function touchEnd(event) {
   if (!g) return;
   if (g.dragging) {
     const ended = event.changedTouches?.[0],
-      point = ended && imagePoint({ currentTarget: event.currentTarget, clientX: ended.clientX, clientY: ended.clientY }, true);
+      point = ended && imagePoint({ currentTarget: event.currentTarget, clientX: ended.clientX, clientY: ended.clientY }, true, g.rect);
     g.last = point || g.last;
     touchCancel();
     return;
@@ -772,6 +978,7 @@ function touchEnd(event) {
     return;
   }
   touchGesture = null;
+  if (g.view) finishViewTransform();
   if (g.view || !remote.value || g.multiple || g.moved || Date.now() - g.at >= 500 || !g.point) return;
   void control({ action: "click_at", ...g.point, button: "left", click_count: 1 }, g.frameId);
 }
@@ -779,6 +986,7 @@ function touchCancel() {
   lastTouchAt = Date.now();
   const g = touchGesture;
   touchGesture = null;
+  if (g?.view) finishViewTransform();
   if (g?.dragging) {
     suppressClick = true;
     void control({ action: "pointer", phase: "up", ...g.last }, g.frameId);
@@ -791,10 +999,13 @@ function imageKey(event) {
       event.preventDefault();
       if (event.key === "0") resetView();
       else if (["+", "=", "-"].includes(event.key)) zoomView(event, event.key === "-" ? 1 / 1.2 : 1.2);
-      else if (event.key === "ArrowLeft") panX.value += 40;
-      else if (event.key === "ArrowRight") panX.value -= 40;
-      else if (event.key === "ArrowUp") panY.value += 40;
-      else panY.value -= 40;
+      else {
+        if (event.key === "ArrowLeft") panX.value += 40;
+        else if (event.key === "ArrowRight") panX.value -= 40;
+        else if (event.key === "ArrowUp") panY.value += 40;
+        else panY.value -= 40;
+        scheduleViewTransform(false, 180);
+      }
     }
     return;
   }
@@ -893,18 +1104,44 @@ function failedImage(event) {
   disconnect();
   error.value = "实时画面加载失败，请刷新截图重新连接。";
 }
+function teardown() {
+  disposed = true;
+  disconnect();
+  if (stageResizeObserver) {
+    stageResizeObserver.disconnect();
+    stageResizeObserver = null;
+  }
+  bindCachedImage(null);
+  revokeFrameURL(imageURL);
+  imageURL = "";
+  revokeFrameURL(previousImageURL);
+  previousImageURL = "";
+  document.removeEventListener("visibilitychange", hidden);
+  window.removeEventListener("resize", invalidateImageRect);
+  window.removeEventListener("scroll", invalidateImageRect, true);
+}
 onMounted(() => {
   document.addEventListener("visibilitychange", hidden);
-  void refresh();
+  window.addEventListener("resize", invalidateImageRect, { passive: true });
+  window.addEventListener("scroll", invalidateImageRect, { passive: true, capture: true });
+  if (canStream()) void refresh();
 });
-onBeforeUnmount(() => {
-  disposed = true;
-  version++;
-  disconnect();
-  if (imageURL) URL.revokeObjectURL(imageURL);
-  if (previousImageURL) URL.revokeObjectURL(previousImageURL);
-  document.removeEventListener("visibilitychange", hidden);
-});
+if (typeof onActivated === "function") {
+  onActivated(() => {
+    deactivated = false;
+    resumeLive();
+  });
+}
+if (typeof onDeactivated === "function") {
+  onDeactivated(() => {
+    deactivated = true;
+    suspendLive("已切换离开浏览器视图，实时连接已释放；返回后自动重连。");
+  });
+}
+onBeforeUnmount(teardown);
+if (typeof onUnmounted === "function") {
+  onUnmounted(teardown);
+}
 </script>
 
 <template>
@@ -972,6 +1209,7 @@ onBeforeUnmount(() => {
         <div v-if="busy" class="browser-placeholder" role="status"><span class="spinner"></span>正在读取浏览器…</div>
         <figure v-else-if="!!screenshot" class="browser-capture">
           <div
+            ref="stageEl"
             class="browser-image"
             role="region"
             :class="{ 'remote-active': remote }"
@@ -993,12 +1231,12 @@ onBeforeUnmount(() => {
             @dragstart.prevent
           >
             <img
+              ref="imgEl"
               :src="screenshot.image.url"
               :width="screenshot.image.width"
               :height="screenshot.image.height"
               :alt="'标签页当前截图：' + screenshot.title"
               draggable="false"
-              :style="{ transform: `translate(${panX}px, ${panY}px) scale(${zoom})` }"
               @load="loadedImage"
               @error="failedImage"
             />

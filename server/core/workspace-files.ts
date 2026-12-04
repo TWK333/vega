@@ -1,6 +1,5 @@
 import * as filesystem from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
-import { zipSync } from "fflate";
 import { AuthError, check, type User } from "./auth";
 import { safeFileName } from "./attachments";
 import {
@@ -10,7 +9,7 @@ import {
   isBotWorkspace,
   within,
 } from "./cloud";
-import type { Obj } from "./util";
+import { zipAsync, type Obj } from "./util";
 
 export type WorkspaceFs = Pick<
   typeof filesystem,
@@ -38,6 +37,7 @@ export type WorkspaceContext = {
   isolated: boolean;
   readonly: boolean;
   rootLabel: string;
+  ownerId?: string;
   employees: WorkspaceEmployeeInfo[];
 };
 
@@ -228,6 +228,7 @@ export async function resolveWorkspace(
       isolated: Boolean(opts.isolated),
       readonly: user.role === "viewer",
       rootLabel: opts.isolated ? "我的云端工作区" : basename(root) || root,
+      ownerId: user.id,
       employees,
     };
   }
@@ -242,6 +243,7 @@ export async function resolveWorkspace(
       isolated: true,
       readonly: user.role === "viewer",
       rootLabel: "我的云端工作区",
+      ownerId: user.id,
       employees,
     };
   }
@@ -253,6 +255,7 @@ export async function resolveWorkspace(
     isolated: false,
     readonly: user.role === "viewer",
     rootLabel: basename(root) || root,
+    ownerId: user.id,
     employees,
   };
 }
@@ -674,21 +677,34 @@ export async function saveWorkspaceText(ctx: WorkspaceContext, rawPath: unknown,
   };
 }
 
-export async function readWorkspaceDownload(ctx: WorkspaceContext, rawPath: unknown, inline = false) {
+export async function resolveWorkspaceDownload(ctx: WorkspaceContext, rawPath: unknown, inline = false) {
   const target = await resolveExisting(ctx, rawPath);
   check(target.stat.isFile(), 400, "只能下载普通文件（文件夹请使用打包下载）");
   const size = Number(target.stat.size) || 0;
   check(size <= MAX_DOWNLOAD_BYTES, 413, `单个文件下载不能超过 ${Math.round(MAX_DOWNLOAD_BYTES / (1 << 20))} MiB`);
-  const raw = await ctx.fs.readFile(target.abs);
-  const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
   const name = basename(target.abs);
   const ext = extname(name).toLowerCase();
   const safeInlineMime = inline ? INLINE_MIMES[ext] : undefined;
   return {
     name: safeFileName(name),
-    data,
+    abs: target.abs,
+    size,
     mime: safeInlineMime || "application/octet-stream",
     inline: !!safeInlineMime,
+    isolated: ctx.isolated,
+    ownerId: ctx.ownerId,
+  };
+}
+
+export async function readWorkspaceDownload(ctx: WorkspaceContext, rawPath: unknown, inline = false) {
+  const info = await resolveWorkspaceDownload(ctx, rawPath, inline);
+  const raw = await ctx.fs.readFile(info.abs);
+  const data = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+  return {
+    name: info.name,
+    data,
+    mime: info.mime,
+    inline: info.inline,
   };
 }
 
@@ -742,11 +758,11 @@ export async function createWorkspaceZip(ctx: WorkspaceContext, rawPaths: unknow
     await addPath(item.abs, topName);
   }
 
-  const zipped = zipSync(archive, { level: 6 });
+  const data = await zipAsync(archive, { level: 6 });
   const zipName = resolved.length === 1
     ? `${safeFileName(basename(resolved[0]!.abs))}.zip`
     : `workspace-files-${resolved.length}.zip`;
-  return { name: zipName, data: Buffer.from(zipped) };
+  return { name: zipName, data };
 }
 
 export async function createWorkspaceFolder(ctx: WorkspaceContext, parentRelRaw: unknown, nameRaw: unknown) {

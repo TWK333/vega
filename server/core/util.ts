@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { statSync, readFileSync } from "node:fs";
 import { resolve, relative, isAbsolute, sep } from "node:path";
-import { realpath } from "node:fs/promises";
+import { realpath, readFile, stat } from "node:fs/promises";
+import { zip, type AsyncZipOptions, type AsyncZippable } from "fflate";
 import { fetch as proxyFetch } from "undici";
 import { dispatcher as proxyDispatcher } from "./proxy";
 export type Obj = Record<string, any>;
@@ -166,6 +167,14 @@ export function nativeArguments(text: string, deferInvalid = false): Obj {
     throw error;
   }
 }
+export function zipAsync(files: AsyncZippable, opts: AsyncZipOptions = {}): Promise<Buffer> {
+  return new Promise((resolveZip, rejectZip) => {
+    zip(files, opts, (err, data) => {
+      if (err) rejectZip(err);
+      else resolveZip(Buffer.from(data));
+    });
+  });
+}
 export function localJSON(file: string, optional = false, max = 4 << 20): Obj {
   try {
     const st = statSync(file);
@@ -174,6 +183,19 @@ export function localJSON(file: string, optional = false, max = 4 << 20): Obj {
       "Credential/config file has invalid type or size",
     );
     return object(JSON.parse(readFileSync(file, "utf8")));
+  } catch (e: any) {
+    if (optional && e.code === "ENOENT") return {};
+    throw e;
+  }
+}
+export async function localJSONAsync(file: string, optional = false, max = 4 << 20): Promise<Obj> {
+  try {
+    const st = await stat(file);
+    assert(
+      st.isFile() && st.size <= max,
+      "Credential/config file has invalid type or size",
+    );
+    return object(JSON.parse(await readFile(file, "utf8")));
   } catch (e: any) {
     if (optional && e.code === "ENOENT") return {};
     throw e;
@@ -190,7 +212,7 @@ export function withinRoot(root: string, file: string) {
 export async function workspaceFile(
   cwd: string,
   input: string,
-  fs = { realpath, stat: async (path: string) => statSync(path) },
+  fs = { realpath, stat },
   extraRoots: string[] = [],
 ) {
   absoluteFilePath(input);

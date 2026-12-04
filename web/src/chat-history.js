@@ -37,6 +37,8 @@ export function mergeMessages(current, incoming) {
  */
 export function createChatHistory({ api, path, messages, running, hasMore, moodWeather, pageSize = CHAT_PAGE_SIZE, cache }) {
   let session = "", stream = 0, queue = Promise.resolve(), generation = 0, disposed = false;
+  let pendingNewer = null;
+  let activeNewer = null;
   const enqueue = (job) => { const next = queue.then(job, job); queue = next.catch(() => {}); return next; };
   const lastSeq = () => messages.value.at(-1)?.seq ?? 0;
   const valid = (current) => !disposed && current === generation && (!cache || cache.valid());
@@ -47,6 +49,8 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     catch (error) {
       if (valid(current) && [401, 403, 404].includes(error.status)) {
         reset(); generation++;
+        pendingNewer = null;
+        activeNewer = null;
         void cache?.clear();
       }
       throw error;
@@ -90,6 +94,44 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     apply?.(added);
     return added;
   }
+  /** Coalesce concurrent and queued `newer()` calls so bursts (send + SSE user + revision) issue a single GET. */
+  function scheduleNewer(apply, syncRunning = true) {
+    const wantSync = syncRunning !== false;
+    const hasApply = typeof apply === "function";
+    if (!pendingNewer && activeNewer && activeNewer.generation === generation && !hasApply && activeNewer.stream === stream) {
+      return activeNewer.promise;
+    }
+    if (pendingNewer && pendingNewer.generation === generation) {
+      if (hasApply) pendingNewer.applies.push(apply);
+      pendingNewer.syncRunning = pendingNewer.syncRunning && wantSync;
+      return pendingNewer.promise;
+    }
+    const batch = {
+      generation,
+      applies: hasApply ? [apply] : [],
+      syncRunning: wantSync,
+      promise: null,
+    };
+    const runBatch = async () => {
+      if (pendingNewer === batch) pendingNewer = null;
+      if (!valid(batch.generation)) return [];
+      const run = { generation: batch.generation, stream, promise: null };
+      const combinedApply = batch.applies.length
+        ? (added) => { for (const fn of batch.applies) fn(added); }
+        : undefined;
+      const work = fetchNewer(combinedApply, batch.syncRunning);
+      run.promise = work;
+      activeNewer = run;
+      try {
+        return await work;
+      } finally {
+        if (activeNewer === run) activeNewer = null;
+      }
+    };
+    batch.promise = enqueue(runBatch);
+    pendingNewer = batch;
+    return batch.promise;
+  }
   async function fetchOlder() {
     const first = messages.value[0]?.seq, current = generation;
     if (!hasMore.value || !first || !valid(current)) return [];
@@ -116,6 +158,8 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     load(onCached) {
       const current = ++generation;
       session = "";
+      pendingNewer = null;
+      activeNewer = null;
       return enqueue(async () => {
         if (!valid(current)) return [];
         const saved = await cache?.read(undefined, pageSize);
@@ -132,8 +176,8 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
       });
     },
     /** syncRunning: false for stream-driven fetches: only done (via apply) may end typing. */
-    newer: (apply, syncRunning) => enqueue(() => fetchNewer(apply, syncRunning)),
+    newer: (apply, syncRunning) => scheduleNewer(apply, syncRunning),
     older: () => enqueue(fetchOlder),
-    dispose() { disposed = true; generation++; },
+    dispose() { disposed = true; generation++; pendingNewer = null; activeNewer = null; },
   };
 }

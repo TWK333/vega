@@ -1,13 +1,12 @@
 import { randomBytes } from "node:crypto";
 import * as filesystem from "node:fs/promises";
 import { basename, extname, join, posix, relative, resolve, sep, win32 } from "node:path";
-import { zipSync } from "fflate";
 import { AuthError, check, type Auth, type User } from "./auth";
 import { safeFileName } from "./attachments";
 import { extForMime } from "./files";
 import { localRead, type Agent, type LocalAgents } from "./local-agent";
 import type { Session, Store } from "./store";
-import { absoluteFilePath, assert, id, Redactor, withinRoot } from "./util";
+import { absoluteFilePath, assert, id, Redactor, withinRoot, zipAsync } from "./util";
 
 export type PreviewRef = {
   id: string;
@@ -628,9 +627,9 @@ export async function zipUserPreview(store: Store, ownerId: string, previewId: s
   }
 
   await walk(baseReal, "", 0);
-  const zipped = zipSync(archive, { level: 6 });
+  const data = await zipAsync(archive, { level: 6 });
   const label = safeFileName(record.title || record.id);
-  return { name: `${label}.zip`, data: Buffer.from(zipped) };
+  return { name: `${label}.zip`, data };
 }
 
 export async function deleteUserPreview(store: Store, ownerId: string, previewId: string) {
@@ -647,7 +646,7 @@ export async function resolvePreviewAsset(
   baseDir: string,
   relParts: string[],
   defaultEntry = "index.html",
-): Promise<{ path: string; ext: string } | undefined> {
+): Promise<{ path: string; ext: string; size: number; mtimeMs: number } | undefined> {
   let baseReal: string;
   try {
     baseReal = await filesystem.realpath(baseDir);
@@ -671,10 +670,30 @@ export async function resolvePreviewAsset(
     if (!withinRoot(baseReal, targetReal)) return undefined;
     const finalStat = await filesystem.stat(targetReal);
     if (!finalStat.isFile()) return undefined;
-    return { path: targetReal, ext: extname(targetReal).toLowerCase() };
+    return {
+      path: targetReal,
+      ext: extname(targetReal).toLowerCase(),
+      size: Number(finalStat.size) || 0,
+      mtimeMs: Number(finalStat.mtimeMs) || 0,
+    };
   } catch {
     return undefined;
   }
+}
+
+function previewWeakEtag(mtimeMs: number, size: number): string {
+  return `W/"${Math.trunc(mtimeMs).toString(36)}-${size.toString(36)}"`;
+}
+
+function previewEtagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  const normalize = (tag: string) => tag.trim().replace(/^W\//i, "");
+  const target = normalize(etag);
+  for (const part of ifNoneMatch.split(",")) {
+    const token = part.trim();
+    if (token === "*" || normalize(token) === target) return true;
+  }
+  return false;
 }
 
 type TokenEntry = {
@@ -860,7 +879,7 @@ async function handleHtmlPreviewRequest(
 
 export async function handlePreviewRequest(
   deps: { store: Store; auth: Auth; previewTokens: PreviewTokens },
-  req: { method: string; pathname: string; sessionCookie?: string; searchParams?: URLSearchParams; now?: number },
+  req: { method: string; pathname: string; sessionCookie?: string; searchParams?: URLSearchParams; ifNoneMatch?: string; now?: number },
 ): Promise<PreviewResponse> {
   if (!["GET", "HEAD"].includes(req.method)) return plain(405, "Method Not Allowed");
   if (!req.pathname.startsWith("/preview/")) return plain(404, "Preview not found");
@@ -946,13 +965,15 @@ export async function handlePreviewRequest(
     const baseDir = deps.store.files.preview(record.employeeId, record.taskId, previewId);
     const resolved = await resolvePreviewAsset(baseDir, assetParts, record.entry);
     if (!resolved) return plain(404, "File not found");
-    const data = req.method === "HEAD" ? Buffer.alloc(0) : await filesystem.readFile(resolved.path);
+    const etag = previewWeakEtag(resolved.mtimeMs, resolved.size);
     const mime = PREVIEW_MIME[resolved.ext] || "application/octet-stream";
     const headers: Record<string, string> = {
       "Content-Type": mime,
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
-      "Cache-Control": "private, no-store",
+      // Always revalidate with the server so logout, group removal, or preview deletion takes effect immediately.
+      "Cache-Control": "private, no-cache",
+      ETag: etag,
       "X-Frame-Options": "DENY",
       "Access-Control-Allow-Origin": "*",
       "Cross-Origin-Resource-Policy": "cross-origin",
@@ -960,6 +981,10 @@ export async function handlePreviewRequest(
     if (isSandboxedPreviewMime(resolved.ext)) {
       headers["Content-Security-Policy"] = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads";
     }
+    if (previewEtagMatches(req.ifNoneMatch, etag)) {
+      return { status: 304, headers, body: Buffer.alloc(0) };
+    }
+    const data = req.method === "HEAD" ? Buffer.alloc(0) : await filesystem.readFile(resolved.path);
     return { status: 200, headers, body: data };
   }
 

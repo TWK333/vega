@@ -166,20 +166,65 @@ export class Groups {
   async list(viewer: Viewer) {
     const mine = (await this.all()).filter((g) => g.users.includes(viewer.id));
     if (!mine.length) return [];
-    const readMarkers = await this.store.objectsByIds<{ seq: number }>("read", mine.map((g) => viewer.id + "/" + g.session));
+    const allUserIds = new Set<string>();
+    const allEmployeeIds = new Set<string>();
+    for (const g of mine) {
+      for (const uid of g.users) allUserIds.add(uid);
+      for (const emp of g.employees) {
+        allEmployeeIds.add(emp.id);
+        if (emp.ownerId) allUserIds.add(emp.ownerId);
+      }
+    }
+    const [usersById, allEmployees, readMarkers, lastBySession] = await Promise.all([
+      this.userRows([...allUserIds]),
+      allEmployeeIds.size ? this.engine.employee.all() : Promise.resolve([]),
+      this.store.objectsByIds<{ seq: number }>("read", mine.map((g) => viewer.id + "/" + g.session)),
+      this.store.lastMessages(mine.map((g) => g.session)),
+    ]);
+    const liveEmployees = new Map(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => [e.employeeId, e]));
+    const profileEntries = await Promise.all(
+      [...allEmployeeIds].map(async (empId) => {
+        const emp = liveEmployees.get(empId);
+        if (!emp) return undefined;
+        const p = await emp.profile().catch(() => undefined);
+        return p ? ([empId, p] as const) : undefined;
+      }),
+    );
+    const profileById = new Map(profileEntries.filter((entry): entry is NonNullable<typeof entry> => !!entry));
+
     return (await Promise.all(mine.map(async (g) => {
-      const [people, last] = await Promise.all([this.people(g), this.store.lastMessage(g.session)]);
-      const names = new Map(people.filter((p) => p.kind === "user").map((p) => [p.id, p.name]));
+      const users = g.users.flatMap((uid) => {
+        const u = usersById.get(uid);
+        return u ? [{ id: u.id, name: u.name, avatar: u.avatar }] : [];
+      });
+      const names = new Map(users.map((u) => [u.id, u.name]));
+      const employees = g.employees.flatMap((entry) => {
+        const p = profileById.get(entry.id);
+        if (!p) return [];
+        return [{
+          id: p.id,
+          name: p.name,
+          avatar: p.avatar || "",
+          ownerId: entry.ownerId,
+          ownerName: names.get(entry.ownerId) || usersById.get(entry.ownerId)?.name || "",
+          mine: entry.ownerId === viewer.id,
+          sleeping: Boolean(p.sleeping),
+        }];
+      });
+      const last = lastBySession.get(g.session);
       const lastAt = last?.at || g.createdAt;
+      const lastSeq = last?.seq ?? 0;
       const readSeq = readMarkers.get(viewer.id + "/" + g.session)?.seq || 0;
-      const unread = await this.store.unread(viewer.id, g.session, { lastSeq: last?.seq ?? 0, readSeq });
-      const lastViewedAt = await this.store.lastViewedAt(viewer.id, g.session, lastAt, unread, readSeq);
+      const unread = lastSeq > readSeq
+        ? await this.store.unread(viewer.id, g.session, { lastSeq, readSeq })
+        : 0;
+      const lastViewedAt = unread
+        ? await this.store.lastViewedAt(viewer.id, g.session, lastAt, unread, readSeq)
+        : lastAt;
       return {
         id: g.id, name: g.name, bulletin: g.bulletin, creatorId: g.creatorId, isCreator: g.creatorId === viewer.id,
-        users: people.filter((p) => p.kind === "user").map(({ id, name, avatar }) => ({ id, name, avatar })),
-        employees: people.filter((p) => p.kind === "employee").map(({ id, name, avatar, ownerId, sleeping }) => ({
-          id, name, avatar, ownerId, ownerName: names.get(ownerId!) || "", mine: ownerId === viewer.id, sleeping: Boolean(sleeping),
-        })),
+        users,
+        employees,
         running: g.employees.filter((e) => g.memberSessions[e.id] && this.engine.active.has(g.memberSessions[e.id])).map((e) => e.id),
         lastAt,
         lastText: last ? cut(String(last.text || "") || (last.images?.length ? "[图片]" : last.files?.length ? "[文件]" : ""), 60) : "",
@@ -446,14 +491,15 @@ export class Groups {
   async employeeMessages(group: Group, employeeId: unknown) {
     check(typeof employeeId === "string" && employeeId.length > 0 && employeeId.length <= 128, 400, "无效的成员标识");
     check(group.employees.some((member) => member.id === employeeId), 404, "这位热心市民不在当前群聊中");
-    const [people, employee, { rows }] = await Promise.all([
+    const [people, taskRows, { rows }] = await Promise.all([
       this.people(group),
-      this.employee(employeeId),
+      this.store.employeeGroupTasks(group.id, employeeId),
       this.store.sharedMessages(group.session),
     ]);
     const targetPerson = people.find((p) => p.kind === "employee" && p.id === employeeId);
-    const botTasks = employee
-      ? (await employee.state({ runs: false })).tasks.filter((t) => t.group?.groupId === group.id)
+    const targetList = targetPerson ? [targetPerson] : [];
+    const botTasks = targetPerson
+      ? taskRows.map((row) => JSON.parse(row.data) as Task).filter((t) => t.group?.groupId === group.id)
       : [];
     const botTaskIds = new Set<string>(botTasks.map((t) => t.id));
     const related = new Set<number>();
@@ -469,12 +515,16 @@ export class Groups {
         continue;
       }
       const byBot = m.author?.kind === "employee" && m.author.id === employeeId;
+      if (byBot) { related.add(m.seq); continue; }
       const inBotTask = (!!m.topicTaskId && botTaskIds.has(m.topicTaskId))
         || !!m.tasks?.some((card) => botTaskIds.has(card.id))
         || !!m.taskRefs?.some((ref) => ref.employeeId === employeeId || botTaskIds.has(ref.id));
+      if (inBotTask) { related.add(m.seq); continue; }
       const quotesBot = m.quote?.author?.kind === "employee" && m.quote.author.id === employeeId;
-      const mentionsBot = !!targetPerson && parseMentions(String(m.text || ""), [targetPerson]).length > 0;
-      if (byBot || inBotTask || quotesBot || mentionsBot) related.add(m.seq);
+      if (quotesBot) { related.add(m.seq); continue; }
+      if (targetList.length && typeof m.text === "string" && m.text.includes("@") && parseMentions(m.text, targetList).length > 0) {
+        related.add(m.seq);
+      }
     }
     // Pull in direct trigger/quoted messages that this bot responded to (e.g. narrator-routed prompts without @).
     for (const seq of [...related]) {
@@ -649,22 +699,30 @@ export class Groups {
   async tasks(viewer: Viewer, groupId: string) {
     const group = await this.mine(viewer, groupId);
     const rank = (status: string) => ["waiting", "approval"].includes(status) ? 0 : ["running", "recovering"].includes(status) ? 1 : ended(status) ? 3 : 2;
-    const [people, allEmployees] = await Promise.all([this.people(group), this.engine.employee.all()]);
-    const byId = new Map(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => [e.employeeId, e]));
-    const members = await Promise.all(
-      people.filter((p) => p.kind === "employee").map(async (person) => {
-        const employee = byId.get(person.id)!, mine = person.ownerId === viewer.id;
-        const all = (await employee.state({ runs: false })).tasks.filter((t) => t.group?.groupId === group.id)
-          .sort((a, b) => rank(a.status) - rank(b.status) || (b.finishedAt || b.createdAt || 0) - (a.finishedAt || a.createdAt || 0));
-        const open = all.filter((t) => !ended(t.status)), done = all.filter((t) => ended(t.status));
-        const keptDone = done.slice(0, GROUP_TASKS_ENDED);
-        const keptSet = new Set([...open, ...keptDone]);
-        const activeChains = new Set([...keptSet].map((t) => t.chainId).filter(Boolean));
-        const selectedDone = done.filter((t) => keptSet.has(t) || (!!t.chainId && activeChains.has(t.chainId)));
-        const tasks = [...open, ...selectedDone].map((task) => this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task)));
-        return { id: person.id, name: person.name, avatar: person.avatar, mine, tasks, endedHidden: Math.max(0, done.length - selectedDone.length) };
-      }),
-    );
+    const [people, groupTaskRows] = await Promise.all([
+      this.people(group),
+      this.store.employeeGroupTasks(group.id),
+    ]);
+    const tasksByEmployee = new Map<string, Task[]>();
+    for (const row of groupTaskRows) {
+      const task = JSON.parse(row.data) as Task;
+      if (task.group?.groupId !== group.id) continue;
+      let list = tasksByEmployee.get(row.employee);
+      if (!list) tasksByEmployee.set(row.employee, list = []);
+      list.push(task);
+    }
+    const members = people.filter((p) => p.kind === "employee").map((person) => {
+      const mine = person.ownerId === viewer.id;
+      const all = (tasksByEmployee.get(person.id) || [])
+        .sort((a, b) => rank(a.status) - rank(b.status) || (b.finishedAt || b.createdAt || 0) - (a.finishedAt || a.createdAt || 0));
+      const open = all.filter((t) => !ended(t.status)), done = all.filter((t) => ended(t.status));
+      const keptDone = done.slice(0, GROUP_TASKS_ENDED);
+      const keptSet = new Set([...open, ...keptDone]);
+      const activeChains = new Set([...keptSet].map((t) => t.chainId).filter(Boolean));
+      const selectedDone = done.filter((t) => keptSet.has(t) || (!!t.chainId && activeChains.has(t.chainId)));
+      const tasks = [...open, ...selectedDone].map((task) => this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task)));
+      return { id: person.id, name: person.name, avatar: person.avatar, mine, tasks, endedHidden: Math.max(0, done.length - selectedDone.length) };
+    });
     return { members };
   }
   /** Full-content search across all tasks in this group (including older ended tasks and step outputs). */
@@ -675,23 +733,28 @@ export class Groups {
     options: { status?: TaskSearchStatusFilter; memberId?: string; limit?: number } = {},
   ) {
     const group = await this.mine(viewer, groupId);
-    const [people, allEmployees] = await Promise.all([this.people(group), this.engine.employee.all()]);
-    const byId = new Map(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => [e.employeeId, e]));
-    const targetPeople = people.filter((p) => p.kind === "employee" && (!options.memberId || p.id === options.memberId));
-    const perMember = await Promise.all(
-      targetPeople.map(async (person) => {
-        const employee = byId.get(person.id);
-        if (!employee) return [] as TaskSearchEntry[];
-        const mine = person.ownerId === viewer.id;
-        const all = (await employee.state({ runs: false })).tasks.filter((t) => t.group?.groupId === group.id);
-        return all.map((task) => ({
-          task: this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task)),
-          memberId: person.id,
-          memberName: person.name,
-        }));
-      }),
+    const [people, groupTaskRows] = await Promise.all([
+      this.people(group),
+      this.store.employeeGroupTasks(group.id, options.memberId),
+    ]);
+    const personById = new Map(
+      people
+        .filter((p) => p.kind === "employee" && (!options.memberId || p.id === options.memberId))
+        .map((p) => [p.id, p]),
     );
-    const entries = perMember.flat();
+    const entries: TaskSearchEntry[] = [];
+    for (const row of groupTaskRows) {
+      const person = personById.get(row.employee);
+      if (!person) continue;
+      const task = JSON.parse(row.data) as Task;
+      if (task.group?.groupId !== group.id) continue;
+      const mine = person.ownerId === viewer.id;
+      entries.push({
+        task: this.taskView(task, mine, this.canControlTask(viewer, person.ownerId!, task)),
+        memberId: person.id,
+        memberName: person.name,
+      });
+    }
     const hits = searchTaskEntries(entries, query, {
       status: options.status,
       memberId: options.memberId,
@@ -701,6 +764,78 @@ export class Groups {
       total: entries.length,
       hits: hits.map(({ task: _task, ...hit }) => hit),
     };
+  }
+  /** Combined single-pass taskStatus + taskMeta lookup for GET /groups/:id/messages (avoids duplicate DB queries). */
+  async taskInfo(group: Group, messages: Message[]) {
+    const taskStatus: Record<string, string> = {};
+    const expectedEmployee = new Map<string, Set<string>>();
+    const needed = new Set<string>(), cardIds = new Set<string>(), fallback = new Map<string, { title?: string; employeeId?: string }>();
+    const employeeIds = new Set(group.employees.map((e) => e.id));
+    for (const m of messages) {
+      const empId = m.author?.kind === "employee" ? m.author.id : undefined;
+      if (empId) employeeIds.add(empId);
+      if (m.topicTaskId) {
+        needed.add(m.topicTaskId);
+        const prev = fallback.get(m.topicTaskId) || {};
+        if (empId && !prev.employeeId) prev.employeeId = empId;
+        fallback.set(m.topicTaskId, prev);
+      }
+      for (const t of m.tasks || []) {
+        if (!t.id) continue;
+        needed.add(t.id);
+        cardIds.add(t.id);
+        const prev = fallback.get(t.id) || {};
+        if (t.title && !prev.title) prev.title = t.title;
+        if (empId && !prev.employeeId) prev.employeeId = empId;
+        fallback.set(t.id, prev);
+        if (empId) {
+          taskStatus[t.id] = "deleted";
+          let owners = expectedEmployee.get(t.id);
+          if (!owners) expectedEmployee.set(t.id, owners = new Set());
+          owners.add(empId);
+        }
+      }
+    }
+    const taskMeta: Record<string, { id: string; title: string; status: string; employeeId?: string; chainId?: string; chainSeq?: number; edgeKind?: string; parentId?: string; retryOf?: string; chainTitle?: string }> = {};
+    const allIds = [...new Set([...expectedEmployee.keys(), ...needed])];
+    if (!allIds.length) return { taskStatus, taskMeta };
+    const [rows, allEmployees] = await Promise.all([
+      this.store.employeeTasksByIds(allIds),
+      this.engine.employee.all(),
+    ]);
+    const liveEmployees = new Set(allEmployees.filter((e) => !e.deleting && !e.deleted).map((e) => e.employeeId));
+    for (const [taskId, owners] of expectedEmployee) {
+      const found = rows.get(taskId);
+      if (found && owners.has(found.employee) && liveEmployees.has(found.employee)) {
+        taskStatus[taskId] = found.task.status;
+      }
+    }
+    for (const taskId of needed) {
+      const found = rows.get(taskId);
+      if (found && employeeIds.has(found.employee) && liveEmployees.has(found.employee)) {
+        const task = found.task as Task;
+        if (task.group?.groupId === group.id || cardIds.has(task.id)) {
+          taskMeta[task.id] = {
+            id: task.id,
+            title: cut(String(task.title || task.text || "").replace(/\s+/g, " ").trim(), 80),
+            status: task.status,
+            employeeId: found.employee,
+            ...(task.chainId ? { chainId: task.chainId } : {}),
+            ...(typeof task.chainSeq === "number" ? { chainSeq: task.chainSeq } : {}),
+            ...(task.edgeKind ? { edgeKind: task.edgeKind } : {}),
+            ...(task.parentId ? { parentId: task.parentId } : {}),
+            ...(task.retryOf ? { retryOf: task.retryOf } : {}),
+            ...(task.chainTitle ? { chainTitle: task.chainTitle } : {}),
+          };
+          if (!(task.id in taskStatus)) taskStatus[task.id] = task.status;
+          continue;
+        }
+      }
+      const info = fallback.get(taskId);
+      taskMeta[taskId] = { id: taskId, title: info?.title || "", status: "deleted", ...(info?.employeeId ? { employeeId: info.employeeId } : {}) };
+      if (!(taskId in taskStatus)) taskStatus[taskId] = "deleted";
+    }
+    return { taskStatus, taskMeta };
   }
   /** Live status of the tasks linked from these group messages (a card's stored status is only a snapshot). */
   async taskStatus(messages: Message[]) {

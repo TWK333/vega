@@ -16,7 +16,7 @@ import {
 } from "../../core/browser-preview";
 import { externalMcpApi } from "../../core/external-mcp";
 import { triggersApi } from "../../core/triggers";
-import { deleteUserPreview, listUserPreviews, materializeHtmlPreview, zipUserPreview } from "../../core/previews";
+import { deleteUserPreview, listUserPreviews, materializeHtmlPreview, zipUserPreview, type PreviewRecord } from "../../core/previews";
 import {
   createWorkspaceFile,
   createWorkspaceFolder,
@@ -24,19 +24,23 @@ import {
   deleteWorkspaceEntries,
   listWorkspaceDir,
   moveOrCopyWorkspaceEntries,
-  readWorkspaceDownload,
+  normalizeRelPath,
   readWorkspaceText,
   renameWorkspaceEntry,
   resolveWorkspace,
+  resolveWorkspaceDownload,
   saveWorkspaceText,
   searchWorkspace,
   uploadWorkspaceFiles,
 } from "../../core/workspace-files";
 import { publicOrigin, publicSiteURL, principal } from "../../core/http-auth";
 import { authRoute, bodyJSON } from "../../core/http-auth-routes";
-import { AuthError, check, type Principal } from "../../core/auth";
-import { basename, extname, relative, resolve, sep } from "node:path";
-import { readFile, stat } from "node:fs/promises";
+import { AuthError, check, type Principal, type User } from "../../core/auth";
+import { basename, extname, join, relative, resolve, sep } from "node:path";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdir, open, rename, rm } from "node:fs/promises";
+import { once } from "node:events";
+import { Readable } from "node:stream";
 import { createHash } from "node:crypto";
 import {
   defineEventHandler,
@@ -47,25 +51,213 @@ import {
   setHeader,
   setResponseStatus,
   send,
+  sendStream,
+  type H3Event,
 } from "h3";
 import { app, employeeLive } from "../../core/application";
 import { ended, type Employee, type Task } from "../../core/employee";
 import { ATTACHMENT_BYTES, safeFileName, storeAttachments, VIDEO_UPLOAD_MAX_BYTES } from "../../core/attachments";
 import { isVideoExtension, isVideoMime, sniffVideoBytes, videoMimeForPath } from "../../core/media";
 import { inspectContainer } from "../../core/container-directory";
-import { cloudFor, cloudEnabled, cloudHealthy } from "../../core/cloud";
+import { cloudFor, cloudEnabled, cloudHealthy, type CloudRuntime } from "../../core/cloud";
 import { newCommand } from "../../core/new-session";
 import { clientBaseName, clientPackage } from "../../core/client-package";
 import { CLIENT_BODY_LIMIT } from "../../core/client-socket";
 import { installBrowserExtension } from "../../core/local-extension";
-import { assert, filterAsync, object, type Obj } from "../../core/util";
+import { assert, filterAsync, id, object, type Obj } from "../../core/util";
 import { parseStage, Context } from "../../core/context";
 import { createSessionExportStream, safeExportFilename } from "../../core/session-export";
 import { loadTaskBrief } from "../../core/phase-context";
 import { maskedConfig, mergeSecrets, modelEntries, resolveContextMode } from "../../core/config";
-import type { Session } from "../../core/store";
+import type { BlobStreamSource, FileStreamSource, Session } from "../../core/store";
 import type { ChatTaskRef } from "../../../shared/chat-quote";
 import presets from "../../../shared/provider-presets.json";
+
+const PRESETS_ETAG = '"' + createHash("sha256").update(JSON.stringify(presets)).digest("base64url").slice(0, 16) + '"';
+const CLOUD_STREAM_CHUNK_BYTES = 4 << 20;
+
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  const clean = (tag: string) => tag.trim().replace(/^W\//i, "");
+  const target = clean(etag);
+  for (const part of header.split(",")) {
+    const token = part.trim();
+    if (token === "*" || clean(token) === target) return true;
+  }
+  return false;
+}
+
+function parseByteRange(rangeHeader: string, size: number): { start: number; end: number } | undefined {
+  if (!rangeHeader || size <= 0) return undefined;
+  const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+  if (!match || (!match[1] && !match[2])) return undefined;
+  let start = match[1] ? Number(match[1]) : 0;
+  let end = match[2] ? Number(match[2]) : size - 1;
+  if (!match[1] && match[2]) {
+    const suffix = Number(match[2]);
+    if (!Number.isFinite(suffix) || suffix <= 0) return undefined;
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || end < start) return undefined;
+  return { start, end: Math.min(end, size - 1) };
+}
+
+function cloudRangeStream(cloud: CloudRuntime, filePath: string, start: number, end: number) {
+  return Readable.from((async function* () {
+    let cursor = start;
+    while (cursor <= end) {
+      const length = Math.min(CLOUD_STREAM_CHUNK_BYTES, end - cursor + 1);
+      const chunk = await cloud.readRange(filePath, cursor, length);
+      if (!chunk.length) break;
+      yield chunk;
+      cursor += chunk.length;
+    }
+  })());
+}
+
+async function readSourcePrefix(source: FileStreamSource, maxBytes = 64): Promise<Buffer> {
+  const len = Math.min(maxBytes, source.size);
+  if (len <= 0) return Buffer.alloc(0);
+  if (source.kind === "cloud") {
+    return await source.cloud.readRange(source.path, 0, len);
+  }
+  const fh = await open(source.path, "r");
+  try {
+    const buf = Buffer.allocUnsafe(len);
+    const { bytesRead } = await fh.read(buf, 0, len, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
+}
+
+function sendStreamSource(
+  event: H3Event,
+  source: FileStreamSource | BlobStreamSource,
+  opts?: { allowRange?: boolean; rangeHeader?: string },
+) {
+  const size = source.size;
+  if (size <= 0) {
+    setHeader(event, "Content-Length", 0);
+    return send(event, Buffer.alloc(0));
+  }
+  const parsed = opts?.allowRange ? parseByteRange(opts.rangeHeader || "", size) : undefined;
+  const start = parsed ? parsed.start : 0;
+  const end = parsed ? parsed.end : size - 1;
+  if (parsed) {
+    setResponseStatus(event, 206);
+    setHeader(event, "Content-Range", `bytes ${start}-${end}/${size}`);
+  }
+  setHeader(event, "Content-Length", end - start + 1);
+  if (source.kind === "buffer") {
+    return send(event, parsed ? source.data.subarray(start, end + 1) : source.data);
+  }
+  if (source.kind === "cloud") {
+    return sendStream(event, cloudRangeStream(source.cloud, source.path, start, end));
+  }
+  const stream = parsed ? createReadStream(source.path, { start, end }) : createReadStream(source.path);
+  event.node.res.once("close", () => stream.destroy());
+  return sendStream(event, stream);
+}
+
+async function listOwnedEmployees(
+  engine: ReturnType<typeof app>["engine"],
+  store: ReturnType<typeof app>["store"],
+  user: User,
+  opts?: { ensureOwned?: boolean },
+) {
+  const fetchOwned = async () => {
+    const allEmployees = await engine.employee.all();
+    return (await Promise.all(allEmployees.map(async (employee) => {
+      if (employee.deleting) return undefined;
+      try {
+        const s = await employee.profile();
+        return s.ownerId === user.id ? { employee, s } : undefined;
+      } catch {
+        return undefined;
+      }
+    }))).filter((item): item is NonNullable<typeof item> => !!item);
+  };
+  let profiles = await fetchOwned();
+  if (opts?.ensureOwned && user.role !== "viewer" && !profiles.length) {
+    await engine.employee.ensureOwned(user.id, user.username).catch((error) => console.warn("[Vega] 自动创建热心市民失败：" + error.message));
+    profiles = await fetchOwned();
+  }
+  const readKeys = profiles.map(({ s }) => s.chatSession ? user.id + "/" + s.chatSession : "").filter(Boolean);
+  const chatSessions = profiles.map(({ s }) => s.chatSession || "").filter(Boolean);
+  const employeeIds = profiles.map(({ employee }) => employee.employeeId);
+  const [readMarkers, lastSeqs, countsByEmployee] = await Promise.all([
+    store.objectsByIds<{ seq: number }>("read", readKeys),
+    store.lastSeqs(chatSessions),
+    store.employeeTaskCountsByEmployees(employeeIds),
+  ]);
+  const canManage = user.role !== "viewer";
+  return await Promise.all(profiles.map(async ({ employee, s }) => {
+    const readSeq = s.chatSession ? (readMarkers.get(user.id + "/" + s.chatSession)?.seq || 0) : 0;
+    const lastSeq = s.chatSession ? (lastSeqs.get(s.chatSession) || 0) : 0;
+    const unread = s.chatSession && lastSeq > readSeq
+      ? await store.unread(user.id, s.chatSession, { lastSeq, readSeq })
+      : 0;
+    const counts = countsByEmployee.get(employee.employeeId) || { activeTasks: 0, runningTasks: 0, inProgressTasks: 0, attentionTasks: 0, waitingTasks: 0 };
+    return { id: s.id, name: s.name, avatar: s.avatar || "", instruction: s.instruction, ownerId: s.ownerId, mine: true, sleeping: Boolean(s.sleeping), chatSession: s.chatSession || "", unread, canManage, ...counts };
+  }));
+}
+
+async function buildBootstrap(
+  engine: ReturnType<typeof app>["engine"],
+  store: ReturnType<typeof app>["store"],
+  auth: ReturnType<typeof app>["auth"],
+  user: User,
+  opts?: { skipEnsureOwned?: boolean },
+) {
+  const activeKeys = [...engine.active.keys()];
+  const [, cwdResult, rawSessions, activeSessions, avatarObj, cfg, runtime] = await Promise.all([
+    !opts?.skipEnsureOwned && user.role !== "viewer"
+      ? engine.employee.ensureOwned(user.id, user.username).catch((error) => console.warn("[Vega] 自动创建热心市民失败：" + error.message))
+      : Promise.resolve(),
+    user.role === "viewer"
+      ? Promise.resolve({ cwd: "", cloudError: "" })
+      : (async () => {
+          try { return { cwd: await cloudFor({ ownerId: user.id })?.cwd() || process.cwd(), cloudError: "" }; }
+          catch (error: any) { return { cwd: "", cloudError: "云端工作区初始化失败，云端执行已禁止：" + String(error.message) }; }
+        })(),
+    user.role === "admin" ? store.plainSessions() : store.sessionsBy("owner", user.id),
+    store.sessionsByIds(activeKeys),
+    store.object<{ avatar: string }>("user-avatar", user.id),
+    engine.config(),
+    engine.clientsView(user.id),
+  ]);
+  const sessions = rawSessions
+    .filter((s) => !s.taskId && !s.employeeId && !s.groupId && (s.ownerId === user.id || (user.role === "admin" && !s.ownerId)))
+    .map(slimSession);
+  const runningEntries = (await Promise.all(activeKeys.map(async (key) => {
+    const session = activeSessions.get(key);
+    if (!session || session.taskId) return undefined;
+    return (await auth.canRead(user, session)) ? ([key, true] as const) : undefined;
+  }))).filter((entry): entry is readonly [string, true] => !!entry);
+  return {
+    user,
+    // Admins also see unowned conversations; everyone else only their own (indexed by owner).
+    sessions,
+    running: Object.fromEntries(runningEntries),
+    avatar: avatarObj?.avatar || "",
+    config:
+      user.role === "admin"
+        ? maskedConfig(cfg)
+        : { model: cfg.model, provider: {} },
+    cloudIsolated: cloudEnabled(),
+    cwd: cwdResult.cwd,
+    ...(cwdResult.cloudError ? { cloudError: cwdResult.cloudError } : {}),
+    clients: engine.localAgents.list(user.id),
+    runtime,
+    stack: {
+      frontend: "Vue 3.6 Vapor",
+      backend: "Nitro",
+      storage: "SQLite",
+    },
+  };
+}
 async function inputMessage(
   a: Obj,
   store: ReturnType<typeof app>["store"],
@@ -166,7 +358,24 @@ export default defineEventHandler(async (event) => {
       .filter(Boolean);
   if (path[0] === "health")
     return cloudEnabled() ? { connected: false, ready: await cloudHealthy() === true, isolated: true } : { connected: engine.chrome.bridge.status().connected, ready: true };
-  if (["auth", "users"].includes(path[0])) return authRoute(event, path);
+  if (["auth", "users"].includes(path[0])) {
+    if (path[0] === "auth" && path[1] === "me" && method === "GET" && getRequestURL(event).searchParams.get("bootstrap") === "1") {
+      const me = (await authRoute(event, path)) as any;
+      if (!me?.user) return me;
+      try {
+        const [bootstrap, employees, groups] = await Promise.all([
+          buildBootstrap(engine, store, auth, me.user, { skipEnsureOwned: true }),
+          listOwnedEmployees(engine, store, me.user, { ensureOwned: me.user.role !== "viewer" }),
+          engine.groups.list(me.user),
+        ]);
+        return { ...me, bootstrap, employees, groups };
+      } catch (e: any) {
+        if (e.statusCode) throw e;
+        throw createError({ statusCode: 400, statusMessage: String(e.message || e).slice(0, 1000), data: { error: e.message } });
+      }
+    }
+    return authRoute(event, path);
+  }
   // 客户端安装包仅固定站点，首次启动时由用户在站点授权设备。
   if (path[0] === "clients" && path.length === 2) {
     check(method === "GET", 405, "GET required");
@@ -245,27 +454,55 @@ export default defineEventHandler(async (event) => {
       const maxBytes = isVideoHint ? VIDEO_UPLOAD_MAX_BYTES : ATTACHMENT_BYTES;
       const declaredLength = Number(headers["content-length"] || 0);
       check(!declaredLength || declaredLength <= maxBytes, 413, `附件超出限制：单个不超过 ${Math.round(maxBytes / (1 << 20))}MiB`);
-      const direct = (event.node.req as any).body;
-      const chunks: Buffer[] = direct == null ? [] : [Buffer.isBuffer(direct) ? direct : Buffer.from(direct)];
-      let bytes = chunks[0]?.length || 0;
-      check(bytes <= maxBytes, 413, `附件超出限制：单个不超过 ${Math.round(maxBytes / (1 << 20))}MiB`);
-      if (direct == null) {
-        for await (const c of event.node.req) {
-          const chunk = Buffer.isBuffer(c) ? c : Buffer.from(c);
-          bytes += chunk.length;
-          check(bytes <= maxBytes, 413, `附件超出限制：单个不超过 ${Math.round(maxBytes / (1 << 20))}MiB`);
-          chunks.push(chunk);
+      const token = id("up-");
+      const uploadDir = join(store.files.uploads(user.id), token);
+      const tempPath = join(uploadDir, ".part-" + id());
+      const finalPath = join(uploadDir, name);
+      await mkdir(uploadDir, { recursive: true, mode: 0o700 });
+      const ws = createWriteStream(tempPath, { mode: 0o600 });
+      const wsError = new Promise<never>((_, reject) => ws.once("error", reject));
+      wsError.catch(() => {});
+      const sniffBuf = Buffer.alloc(4096);
+      let sniffLen = 0;
+      let bytes = 0;
+      const writeChunk = async (chunk: Buffer) => {
+        if (!chunk.length) return;
+        bytes += chunk.length;
+        check(bytes <= maxBytes, 413, `附件超出限制：单个不超过 ${Math.round(maxBytes / (1 << 20))}MiB`);
+        if (sniffLen < sniffBuf.length) {
+          const take = Math.min(chunk.length, sniffBuf.length - sniffLen);
+          chunk.copy(sniffBuf, sniffLen, 0, take);
+          sniffLen += take;
         }
+        if (!ws.write(chunk)) await Promise.race([once(ws, "drain"), wsError]);
+      };
+      try {
+        const direct = (event.node.req as any).body;
+        if (direct != null) {
+          await writeChunk(Buffer.isBuffer(direct) ? direct : Buffer.from(direct));
+        } else {
+          for await (const c of event.node.req) {
+            await writeChunk(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          }
+        }
+        ws.end();
+        await Promise.race([once(ws, "close"), wsError]);
+        await rename(tempPath, finalPath);
+      } catch (uploadErr) {
+        if (!ws.closed) {
+          ws.destroy();
+          await once(ws, "close").catch(() => {});
+        }
+        await rm(uploadDir, { recursive: true, force: true }).catch(() => {});
+        throw uploadErr;
       }
-      const data = Buffer.concat(chunks);
-      const sniffedVideo = sniffVideoBytes(data);
+      const sniffedVideo = sniffVideoBytes(sniffBuf.subarray(0, sniffLen));
       const mime =
         validMime && validMime !== "application/octet-stream"
           ? validMime
           : sniffedVideo || (isVideoExtension(extname(name)) ? videoMimeForPath(name) : "application/octet-stream");
-      const uploaded = await store.files.writeUpload(user.id, name, data);
       setHeader(event, "Cache-Control", "no-store");
-      return { url: uploaded.url, name, mime, size: data.length };
+      return { url: store.files.url(finalPath), name, mime, size: bytes };
     } catch (e: any) {
       if (e instanceof AuthError) throw createError({ statusCode: e.statusCode, statusMessage: e.message });
       throw createError({ statusCode: e.statusCode || 400, statusMessage: String(e.message || e).slice(0, 500) });
@@ -338,7 +575,11 @@ export default defineEventHandler(async (event) => {
         check(session.employeeId || session.taskId || narrator === session.id, 404, "Debug session not found");
         return await sessionRecord(engine, session, getRequestURL(event).searchParams, false);
       }
-      const [employees, users, groups, sessions] = await Promise.all([engine.employee.all(), auth.users(), engine.groups.all(), store.employeeSessions()]);
+      const query = getRequestURL(event).searchParams;
+      const paged = query.has("limit") || query.has("offset") || query.get("paged") === "1";
+      const limit = Math.max(1, Math.min(1000, Math.floor(Number(query.get("limit")) || 200)));
+      const offset = Math.max(0, Math.floor(Number(query.get("offset")) || 0));
+      const [employees, users, groups] = await Promise.all([engine.employee.all(), auth.users(), engine.groups.all()]);
       const profiles = new Map(await Promise.all(employees.map(async (employee) => {
         const { id, name, ownerId } = await employee.profile();
         return [id, { name, ownerId }] as const;
@@ -347,69 +588,34 @@ export default defineEventHandler(async (event) => {
       const owner = (ownerId = "") => ({ ownerId, ownerName: usernames.get(ownerId) || ownerId });
       // Each group's 旁白 session too (it belongs to no employee).
       const narrators = groups.filter((g) => g.narrator?.session).map((g) => [g.narrator!.session, g.name] as const);
-      const visibleSessions = sessions.filter((session) => !session.phaseRole);
-      const [narratorMap, tasksById] = await Promise.all([
-        store.sessionsByIds(narrators.map(([id]) => id)),
-        store.employeeTasksByIds(visibleSessions.map((session) => session.taskId || "").filter(Boolean)),
-      ]);
-      const narratorSessions = narrators.flatMap(([id, name]) => {
+      const narratorMap = await store.sessionsByIds(narrators.map(([id]) => id));
+      const allNarratorSessions = narrators.flatMap(([id, name]) => {
         const session = narratorMap.get(id);
         return session ? [{ ...slimSession(session), ...owner(session.ownerId), employeeId: "", employeeName: "旁白 · " + name, taskText: "", kind: "narrator", running: false }] : [];
       });
-      return [...narratorSessions, ...visibleSessions.map((session) => {
+      const narratorCount = allNarratorSessions.length;
+      const narratorSlice = offset < narratorCount ? allNarratorSessions.slice(offset, offset + limit) : [];
+      const empLimit = Math.max(0, limit - narratorSlice.length);
+      const empOffset = Math.max(0, offset - narratorCount);
+      const empPage = empLimit > 0
+        ? await store.employeeSessionsPage({ limit: empLimit, offset: empOffset })
+        : { sessions: [] as Session[], total: (await store.employeeSessionsPage({ limit: 1, offset: 0 })).total, hasMore: false };
+      const tasksById = await store.employeeTasksByIds(empPage.sessions.map((session) => session.taskId || "").filter(Boolean));
+      const mappedEmployeeSessions = empPage.sessions.map((session) => {
         const linked = session.taskId ? tasksById.get(session.taskId) : undefined;
         const employeeId = session.employeeId || linked?.employee || "";
         const profile = profiles.get(employeeId);
         return { ...slimSession(session), ...owner(profile?.ownerId || session.ownerId), employeeId, employeeName: profile?.name || "未关联热心市民", taskText: linked?.task.text || "", kind: !session.taskId ? (session.groupId ? "group" : "chat") : linked?.task.computerSession === session.id || session.scene === "computer" ? "computer" : "work", running: engine.active.has(session.id), taskStatus: linked?.task.status };
-      })];
+      });
+      const items = [...narratorSlice, ...mappedEmployeeSessions];
+      const total = narratorCount + empPage.total;
+      const hasMore = offset + items.length < total;
+      setHeader(event, "X-Total-Count", String(total));
+      setHeader(event, "X-Has-More", hasMore ? "1" : "0");
+      return paged ? { sessions: items, total, hasMore, limit, offset } : items;
     }
     if (path[0] === "bootstrap" && method === "GET") {
-      // 首次进入时自动创建一位热心市民；失败不阻断登录，下次再试。
-      if (user.role !== "viewer")
-        await engine.employee.ensureOwned(user.id, user.username).catch((error) => console.warn("[Vega] 自动创建热心市民失败：" + error.message));
-      const activeKeys = [...engine.active.keys()];
-      const [cwdResult, rawSessions, activeSessions, avatarObj, cfg, runtime] = await Promise.all([
-        user.role === "viewer"
-          ? Promise.resolve({ cwd: "", cloudError: "" })
-          : (async () => {
-              try { return { cwd: await cloudFor({ ownerId: user.id })?.cwd() || process.cwd(), cloudError: "" }; }
-              catch (error: any) { return { cwd: "", cloudError: "云端工作区初始化失败，云端执行已禁止：" + String(error.message) }; }
-            })(),
-        user.role === "admin" ? store.plainSessions() : store.sessionsBy("owner", user.id),
-        store.sessionsByIds(activeKeys),
-        store.object<{ avatar: string }>("user-avatar", user.id),
-        engine.config(),
-        engine.clientsView(user.id),
-      ]);
-      const sessions = rawSessions
-        .filter((s) => !s.taskId && !s.employeeId && !s.groupId && (s.ownerId === user.id || (user.role === "admin" && !s.ownerId)))
-        .map(slimSession);
-      const runningEntries = (await Promise.all(activeKeys.map(async (key) => {
-        const session = activeSessions.get(key);
-        if (!session || session.taskId) return undefined;
-        return (await auth.canRead(user, session)) ? ([key, true] as const) : undefined;
-      }))).filter((entry): entry is readonly [string, true] => !!entry);
-      return {
-        user,
-        // Admins also see unowned conversations; everyone else only their own (indexed by owner).
-        sessions,
-        running: Object.fromEntries(runningEntries),
-        avatar: avatarObj?.avatar || "",
-        config:
-          user.role === "admin"
-            ? maskedConfig(cfg)
-            : { model: cfg.model, provider: {} },
-        cloudIsolated: cloudEnabled(),
-        cwd: cwdResult.cwd,
-        ...(cwdResult.cloudError ? { cloudError: cwdResult.cloudError } : {}),
-        clients: engine.localAgents.list(user.id),
-        runtime,
-        stack: {
-          frontend: "Vue 3.6 Vapor",
-          backend: "Nitro",
-          storage: "SQLite",
-        },
-      };
+      return await buildBootstrap(engine, store, auth, user);
     }
     if (path[0] === "files" && method === "GET") {
       let file: string;
@@ -417,86 +623,51 @@ export default defineEventHandler(async (event) => {
       const parts = relative(resolve(store.files.root), file).split(sep);
       check(store.files.isHttpAccessible(file, parts) && await auth.canFile(user, parts), 404, "File not found");
       const ownerId = await store.archiveOwnerId(parts);
-      let data: Buffer;
-      try { data = await store.files.read(file, ownerId); } catch { throw new AuthError(404, "File not found"); }
+      const source = await store.resolveArchiveFileSource(file, ownerId).catch(() => undefined);
+      if (!source) throw new AuthError(404, "File not found");
       setHeader(event, "X-Content-Type-Options", "nosniff");
       setHeader(event, "Cache-Control", "private, max-age=31536000, immutable");
       const imageMime = store.files.mime(file);
       if (imageMime) {
         setHeader(event, "Content-Type", imageMime);
-        return send(event, data);
+        return sendStreamSource(event, source);
       }
       const url = getRequestURL(event);
-      const videoMime = isVideoExtension(extname(file)) ? videoMimeForPath(file) : sniffVideoBytes(data);
-      if (url.searchParams.get("inline") === "1" && videoMime) {
-        setHeader(event, "Content-Type", videoMime);
-        setHeader(event, "Accept-Ranges", "bytes");
-        const range = String(getRequestHeaders(event).range || "");
-        const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-        if (match && data.length > 0) {
-          let start = match[1] ? Number(match[1]) : 0;
-          let end = match[2] ? Number(match[2]) : data.length - 1;
-          if (!match[1] && match[2]) {
-            const suffix = Number(match[2]);
-            start = Math.max(0, data.length - suffix);
-            end = data.length - 1;
-          }
-          if (start >= 0 && start < data.length && end >= start) {
-            end = Math.min(end, data.length - 1);
-            setResponseStatus(event, 206);
-            setHeader(event, "Content-Range", `bytes ${start}-${end}/${data.length}`);
-            setHeader(event, "Content-Length", end - start + 1);
-            return send(event, data.subarray(start, end + 1));
-          }
+      if (url.searchParams.get("inline") === "1") {
+        const videoMime = isVideoExtension(extname(file))
+          ? videoMimeForPath(file)
+          : sniffVideoBytes(await readSourcePrefix(source, 64));
+        if (videoMime) {
+          setHeader(event, "Content-Type", videoMime);
+          setHeader(event, "Accept-Ranges", "bytes");
+          return sendStreamSource(event, source, { allowRange: true, rangeHeader: String(getRequestHeaders(event).range || "") });
         }
-        setHeader(event, "Content-Length", data.length);
-        return send(event, data);
       }
       setHeader(event, "Content-Type", "application/octet-stream");
       const downloadName = safeFileName(url.searchParams.get("name") || basename(file));
       setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(downloadName)}`);
-      return send(event, data);
+      return sendStreamSource(event, source);
     }
     if (path[0] === "blobs" && method === "GET") {
       check(await auth.canBlob(user, path[1]), 404, "Blob not found");
-      const blob = await store.blobData(path[1]);
+      const blob = await store.blobSource(path[1]);
       assert(blob, "Blob not found");
       setHeader(event, "X-Content-Type-Options", "nosniff");
       setHeader(event, "Cache-Control", "private, max-age=31536000, immutable");
       const url = getRequestURL(event);
-      const data = Buffer.from(blob.data);
       // Only known image types (and explicitly requested inline videos) render inline; any other attachment downloads safely.
       if (/^image\/[\w.+-]+$/.test(blob.mime) && !blob.mime.startsWith("image/svg")) {
         setHeader(event, "Content-Type", blob.mime);
-        return send(event, data);
+        return sendStreamSource(event, blob);
       }
       if (url.searchParams.get("inline") === "1" && isVideoMime(blob.mime)) {
         setHeader(event, "Content-Type", blob.mime);
         setHeader(event, "Accept-Ranges", "bytes");
-        const range = String(getRequestHeaders(event).range || "");
-        const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-        if (match && data.length > 0) {
-          let start = match[1] ? Number(match[1]) : 0;
-          let end = match[2] ? Number(match[2]) : data.length - 1;
-          if (!match[1] && match[2]) {
-            const suffix = Number(match[2]);
-            start = Math.max(0, data.length - suffix);
-            end = data.length - 1;
-          }
-          if (start >= 0 && start < data.length && end >= start) {
-            end = Math.min(end, data.length - 1);
-            setResponseStatus(event, 206);
-            setHeader(event, "Content-Range", `bytes ${start}-${end}/${data.length}`);
-            setHeader(event, "Content-Length", end - start + 1);
-            return send(event, data.subarray(start, end + 1));
-          }
-        }
-        setHeader(event, "Content-Length", data.length);
-        return send(event, data);
+        return sendStreamSource(event, blob, { allowRange: true, rangeHeader: String(getRequestHeaders(event).range || "") });
       }
       setHeader(event, "Content-Type", "application/octet-stream");
       setHeader(event, "Content-Disposition", `attachment; filename="file"; filename*=UTF-8''${encodeURIComponent(safeFileName(url.searchParams.get("name")))}`);
-      return send(event, data);
+      return sendStreamSource(event, blob);
     }
     if (path[0] === "previews" && path[1] === "html" && path.length === 2 && method === "POST") {
       setHeader(event, "Cache-Control", "no-store");
@@ -518,26 +689,7 @@ export default defineEventHandler(async (event) => {
     if (path[0] === "employees") {
       if (path.length === 1) {
         if (method === "GET") {
-          const allEmployees = await engine.employee.all();
-          const profiles = (await Promise.all(allEmployees.map(async (employee) => {
-            try {
-              const s = await employee.profile();
-              return s.ownerId === user.id ? { employee, s } : undefined;
-            } catch {
-              return undefined;
-            }
-          }))).filter((item): item is NonNullable<typeof item> => !!item);
-          const readKeys = profiles.map(({ s }) => s.chatSession ? user.id + "/" + s.chatSession : "").filter(Boolean);
-          const readMarkers = await store.objectsByIds<{ seq: number }>("read", readKeys);
-          const canManage = user.role !== "viewer";
-          return await Promise.all(profiles.map(async ({ employee, s }) => {
-            const readSeq = s.chatSession ? (readMarkers.get(user.id + "/" + s.chatSession)?.seq || 0) : 0;
-            const [counts, unread] = await Promise.all([
-              store.employeeTaskCounts(employee.employeeId),
-              s.chatSession ? store.unread(user.id, s.chatSession, { readSeq }) : Promise.resolve(0),
-            ]);
-            return { id: s.id, name: s.name, avatar: s.avatar || "", instruction: s.instruction, ownerId: s.ownerId, mine: true, sleeping: Boolean(s.sleeping), chatSession: s.chatSession || "", unread, canManage, ...counts };
-          }));
+          return await listOwnedEmployees(engine, store, user);
         }
         if (method === "POST") {
           check(user.role !== "viewer", 403, "Execution permission required");
@@ -806,12 +958,37 @@ export default defineEventHandler(async (event) => {
       if (path.length === 2 && method === "GET") {
         const query = getRequestURL(event).searchParams;
         if (query.get("visit") === "1" && query.get("passive") !== "1") void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
-        const state = await employee.state({ runs: query.get("runs") === "1" });
+        const includeAllTasks = query.get("includeAllTasks") === "1";
+        let state: Awaited<ReturnType<Employee["state"]>>;
+        let totalFinishedTasks = 0;
+        let hasMoreFinishedTasks = false;
+        if (includeAllTasks) {
+          state = await employee.state({ runs: query.get("runs") === "1" });
+          totalFinishedTasks = state.tasks.filter((task) => ended(task.status)).length;
+        } else {
+          const rawLimit = query.get("finishedLimit");
+          const parsedLimit = rawLimit !== null ? Number(rawLimit) : 50;
+          const finishedLimit = Number.isFinite(parsedLimit) ? Math.max(0, Math.min(500, Math.floor(parsedLimit))) : 50;
+          const page = await employee.statePage({ runs: query.get("runs") === "1", finishedLimit });
+          state = page.state;
+          totalFinishedTasks = page.totalFinishedTasks;
+          hasMoreFinishedTasks = page.hasMoreFinishedTasks;
+        }
         const canManage = user.role !== "viewer" && state.ownerId === user.id;
         const canConfigure = !!user.id && canManage;
         const { enabled, workStart, workEnd, ...visible } = state;
         const tasks = query.get("stepSummaries") === "1" ? visible.tasks.map(withoutStepOutputs) : visible.tasks;
-        return { ...visible, tasks, canManage, canConfigure, executionClients: canManage ? engine.localAgents.list(state.ownerId || user.id) : [], busy: [...employee.busy.keys()], chatRunning: !!state.chatSession && engine.active.has(state.chatSession) };
+        return {
+          ...visible,
+          tasks,
+          totalFinishedTasks,
+          hasMoreFinishedTasks,
+          canManage,
+          canConfigure,
+          executionClients: canManage ? engine.localAgents.list(state.ownerId || user.id) : [],
+          busy: [...employee.busy.keys()],
+          chatRunning: !!state.chatSession && engine.active.has(state.chatSession),
+        };
       }
       if (path.length === 2 && method === "POST") {
         if (!await employee.manageable(user)) check(a.action === "list" || a.action === "memory_search" || (a.action === "add" && a.kind === "todo"), 403, "只有热心市民的管理者可以修改记忆和凭据");
@@ -850,62 +1027,74 @@ export default defineEventHandler(async (event) => {
           return await deleteUserPreview(store, user.id, decodeURIComponent(path[3]));
         }
         if (path.length === 3 && method === "GET") {
+          const userPreviews = (await store.objects<PreviewRecord>("preview")).filter((row) => row.ownerId === user.id);
+          if (!userPreviews.length) {
+            return { previews: [], groups: [], totalBytes: 0, totalCount: 0, groupCount: 0 };
+          }
+          const neededEmployeeIds = new Set(userPreviews.map((row) => row.employeeId).filter(Boolean));
           const employeeNames = new Map<string, string>();
           const taskTitles = new Map<string, string>();
           const taskGroupKeys = new Map<string, string>();
           await Promise.all(
-            (await engine.employee.all()).map(async (emp) => {
-              const p = await emp.profile();
-              if (p.ownerId !== user.id) return;
-              employeeNames.set(p.id, p.name);
-              const s = await emp.state({ runs: false });
-              const byId = new Map(s.tasks.map((task) => [task.id, task]));
-              const rootOf = (taskId: string) => {
-                const seen = new Set<string>([taskId]);
-                let cur = byId.get(taskId);
-                while (cur?.parentId && !seen.has(cur.parentId)) {
-                  seen.add(cur.parentId);
-                  const parent = byId.get(cur.parentId);
-                  if (!parent) break;
-                  cur = parent;
+            (await engine.employee.all())
+              .filter((emp) => neededEmployeeIds.has(emp.employeeId))
+              .map(async (emp) => {
+                const p = await emp.profile().catch(() => undefined);
+                if (!p || p.ownerId !== user.id) return;
+                employeeNames.set(p.id, p.name);
+                const s = await emp.state({ runs: false });
+                const byId = new Map(s.tasks.map((task) => [task.id, task]));
+                const rootOf = (taskId: string) => {
+                  const seen = new Set<string>([taskId]);
+                  let cur = byId.get(taskId);
+                  while (cur?.parentId && !seen.has(cur.parentId)) {
+                    seen.add(cur.parentId);
+                    const parent = byId.get(cur.parentId);
+                    if (!parent) break;
+                    cur = parent;
+                  }
+                  return cur?.id || taskId;
+                };
+                for (const task of s.tasks) {
+                  const label = String(task.title || task.text || "").replace(/\s+/g, " ").trim();
+                  if (label) taskTitles.set(task.id, label.length > 60 ? label.slice(0, 60) + "…" : label);
+                  const groupKey = task.chainId
+                    ? `${p.id}:chain:${task.chainId}`
+                    : task.workspaceId
+                      ? `${p.id}:ws:${task.workspaceId}`
+                      : `${p.id}:task:${rootOf(task.id)}`;
+                  taskGroupKeys.set(`${p.id}:${task.id}`, groupKey);
                 }
-                return cur?.id || taskId;
-              };
-              for (const task of s.tasks) {
-                const label = String(task.title || task.text || "").replace(/\s+/g, " ").trim();
-                if (label) taskTitles.set(task.id, label.length > 60 ? label.slice(0, 60) + "…" : label);
-                const groupKey = task.chainId
-                  ? `${p.id}:chain:${task.chainId}`
-                  : task.workspaceId
-                    ? `${p.id}:ws:${task.workspaceId}`
-                    : `${p.id}:task:${rootOf(task.id)}`;
-                taskGroupKeys.set(`${p.id}:${task.id}`, groupKey);
-              }
-            }),
+              }),
           );
           return await listUserPreviews(store, user.id, { employeeNames, taskTitles, taskGroupKeys });
         }
         check(false, 404, "Preview route not found");
       }
-      const ownedEmployees = await Promise.all(
-        (await engine.employee.all()).map(async (emp) => {
-          const p = await emp.profile();
-          if (p.ownerId !== user.id) return null;
-          const s = await emp.state({ runs: false });
-          return {
-            id: p.id,
-            name: p.name,
-            cwd: p.cwd,
-            tasks: s.tasks.map((t) => ({ id: t.id, title: t.title, text: t.text, workspaceId: t.workspaceId })),
-          };
-        }),
-      );
-      const ctx = await resolveWorkspace(user, {
-        employees: ownedEmployees.filter((item): item is NonNullable<typeof item> => !!item),
-      });
       if ((sub === "list" || path.length === 2) && method === "GET") {
-        return await listWorkspaceDir(ctx, query.get("path") || "", { showHidden: query.get("showHidden") === "1" });
+        const rawListPath = query.get("path") || "";
+        let chainsEmpId = "";
+        try {
+          const norm = normalizeRelPath(rawListPath);
+          const match = /^bots\/([^/]+)\/chains(?:\/|$)/.exec(norm);
+          if (match) chainsEmpId = match[1]!;
+        } catch {}
+        const ownedEmployees = (await Promise.all(
+          (await engine.employee.all()).map(async (emp) => {
+            const p = await emp.profile().catch(() => undefined);
+            if (!p || p.ownerId !== user.id) return null;
+            // Only load tasks for the specific employee when browsing its `chains` directory.
+            const tasks = chainsEmpId && p.id === chainsEmpId
+              ? (await emp.state({ runs: false })).tasks.map((t) => ({ id: t.id, title: t.title, text: t.text, workspaceId: t.workspaceId }))
+              : undefined;
+            return { id: p.id, name: p.name, cwd: p.cwd, ...(tasks ? { tasks } : {}) };
+          }),
+        )).filter((item): item is NonNullable<typeof item> => !!item);
+        const ctx = await resolveWorkspace(user, { employees: ownedEmployees });
+        return await listWorkspaceDir(ctx, rawListPath, { showHidden: query.get("showHidden") === "1" });
       }
+      // File operations (content/download/upload/rename/move/delete/zip/search/mkdir/file) never scan employees or tasks.
+      const ctx = await resolveWorkspace(user);
       if (sub === "search" && method === "GET") {
         return await searchWorkspace(ctx, query.get("q") || "", query.get("path") || "", { showHidden: query.get("showHidden") === "1" });
       }
@@ -916,15 +1105,23 @@ export default defineEventHandler(async (event) => {
         return await saveWorkspaceText(ctx, a.path, a.content);
       }
       if (sub === "download" && (method === "GET" || method === "HEAD")) {
-        const downloaded = await readWorkspaceDownload(ctx, query.get("path") || "", query.get("inline") === "1");
+        const downloaded = await resolveWorkspaceDownload(ctx, query.get("path") || "", query.get("inline") === "1");
         setHeader(event, "X-Content-Type-Options", "nosniff");
         setHeader(event, "Content-Type", downloaded.mime);
+        setHeader(event, "Accept-Ranges", "bytes");
         setHeader(
           event,
           "Content-Disposition",
           `${downloaded.inline ? "inline" : "attachment"}; filename="${asciiFallback(downloaded.name)}"; filename*=UTF-8''${encodeURIComponent(downloaded.name)}`,
         );
-        return method === "HEAD" ? "" : send(event, downloaded.data);
+        if (method === "HEAD") {
+          setHeader(event, "Content-Length", downloaded.size);
+          return "";
+        }
+        const source: FileStreamSource = downloaded.isolated
+          ? { kind: "cloud", cloud: cloudFor({ ownerId: downloaded.ownerId || user.id })!, path: downloaded.abs, size: downloaded.size }
+          : { kind: "local", path: downloaded.abs, size: downloaded.size };
+        return sendStreamSource(event, source, { allowRange: true, rangeHeader: String(getRequestHeaders(event).range || "") });
       }
       if (sub === "zip" && method === "POST") {
         const archive = await createWorkspaceZip(ctx, a.paths);
@@ -1120,14 +1317,22 @@ export default defineEventHandler(async (event) => {
       if (user.role !== "admin") check(!requested || requested === user.id, 403, "只能查看自己的用量");
       const from = query.get("from") ? Number(query.get("from")) : undefined;
       const to = query.get("to") ? Number(query.get("to")) : undefined;
-      // Sequential: both statements may create the usage table on a fresh database.
-      const summary = await store.tokenUsageSummary({ userId, from, to }),
-        tasks = await store.tokenUsageTasks({ userId, from, to, page: Number(query.get("page")) || 1 });
+      const [summary, tasks] = await Promise.all([
+        store.tokenUsageSummary({ userId, from, to }),
+        store.tokenUsageTasks({ userId, from, to, page: Number(query.get("page")) || 1 }),
+      ]);
       // The filter lists account names, not opaque ids; only administrators may see other accounts at all.
+      const neededUserIds = [...new Set([
+        user.id,
+        ...(user.role === "admin" ? summary.users : []),
+        ...tasks.tasks.map((row) => row.user),
+      ].filter(Boolean))];
       const employeeIds = [...new Set(tasks.tasks.map((row) => row.employee).filter(Boolean))];
       const taskIds = [...new Set(tasks.tasks.map((row) => row.task).filter((id) => Boolean(id) && id !== THOUGHTS_USAGE_TASK))];
       const [userRows, employeeEntries, tasksById] = await Promise.all([
-        store.all("SELECT id,username FROM web_users"),
+        neededUserIds.length
+          ? store.all(`SELECT id,username FROM web_users WHERE id IN (${neededUserIds.map(() => "?").join(",")})`, ...neededUserIds)
+          : Promise.resolve([]),
         Promise.all(employeeIds.map(async (id) => [id, await engine.employee.for(id).then((item) => item.profile()).then((profile) => profile.name, () => "")] as const)),
         store.employeeTasksByIds(taskIds),
       ]);
@@ -1166,7 +1371,15 @@ export default defineEventHandler(async (event) => {
           models = { ...fetched.models, ...modelEntries(p.models) };
         return { models };
       }
-      if (path[1] === "presets") return presets;
+      if (path[1] === "presets") {
+        setHeader(event, "Cache-Control", "private, max-age=3600");
+        setHeader(event, "ETag", PRESETS_ETAG);
+        if (etagMatches(String(getRequestHeaders(event)["if-none-match"] || ""), PRESETS_ETAG)) {
+          setResponseStatus(event, 304);
+          return send(event, "");
+        }
+        return presets;
+      }
       if (path[1] === "models")
         return await engine.catalog.list(
           await engine.config(),
@@ -1366,21 +1579,27 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
         return undefined;
       }
     }))).filter((item): item is NonNullable<typeof item> => !!item);
-    const readMarkers = await store.objectsByIds<{ seq: number }>(
-      "read",
-      mine.map(({ s }) => s.chatSession ? user.id + "/" + s.chatSession : "").filter(Boolean),
-    );
+    const chatSessions = mine.map(({ s }) => s.chatSession || "").filter(Boolean);
+    const [readMarkers, countsByEmployee, lastBySession] = await Promise.all([
+      store.objectsByIds<{ seq: number }>(
+        "read",
+        mine.map(({ s }) => s.chatSession ? user.id + "/" + s.chatSession : "").filter(Boolean),
+      ),
+      store.employeeTaskCountsByEmployees(mine.map(({ employee }) => employee.employeeId)),
+      store.lastMessages(chatSessions),
+    ]);
     const employees = await Promise.all(mine.map(async ({ employee, s }) => {
       const readSeq = s.chatSession ? (readMarkers.get(user.id + "/" + s.chatSession)?.seq || 0) : 0;
-      const [counts, last] = await Promise.all([
-        store.employeeTaskCounts(employee.employeeId),
-        s.chatSession ? store.lastMessage(s.chatSession) : Promise.resolve(undefined),
-      ]);
+      const counts = countsByEmployee.get(employee.employeeId) || { activeTasks: 0, runningTasks: 0, inProgressTasks: 0, attentionTasks: 0, waitingTasks: 0 };
+      const last = s.chatSession ? lastBySession.get(s.chatSession) : undefined;
       const lastAt = last?.at || 0;
-      const unread = s.chatSession ? await store.unread(user.id, s.chatSession, { lastSeq: last?.seq ?? 0, readSeq }) : 0;
+      const lastSeq = last?.seq ?? 0;
+      const unread = s.chatSession && lastSeq > readSeq
+        ? await store.unread(user.id, s.chatSession, { lastSeq, readSeq })
+        : 0;
       return {
         thread: "employee:" + s.id, kind: "employee", id: s.id, name: s.name, avatar: s.avatar || "", mine: true, sleeping: Boolean(s.sleeping),
-        unread, lastViewedAt: s.chatSession ? await store.lastViewedAt(user.id, s.chatSession, lastAt, unread, readSeq) : lastAt,
+        unread, lastViewedAt: s.chatSession && unread ? await store.lastViewedAt(user.id, s.chatSession, lastAt, unread, readSeq) : lastAt,
         running: !!s.chatSession && engine.active.has(s.chatSession),
         runningTasks: counts.runningTasks,
         attention: counts.attentionTasks,
@@ -1568,12 +1787,10 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
           ? await groups.employeeMessages(group, employeeId)
           : undefined;
       const page = await chatHistory(store, group.session, query, scoped);
-      const [view, taskStatus, taskMeta] = await Promise.all([
+      const [view, { taskStatus, taskMeta }] = await Promise.all([
         groups.view(group, user),
-        groups.taskStatus(page.messages),
-        groups.taskMeta(group, page.messages),
+        groups.taskInfo(group, page.messages),
       ]);
-      for (const [taskId, info] of Object.entries(taskMeta)) if (!(taskId in taskStatus)) taskStatus[taskId] = info.status;
       const messages = fullExport ? page.messages : page.messages.map(slimMessage);
       return { ...page, messages, group: view, taskStatus, taskMeta };
     }

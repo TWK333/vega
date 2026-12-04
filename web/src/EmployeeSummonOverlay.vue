@@ -32,10 +32,13 @@ const showStage = computed(() => phase.value === "silhouette" || phase.value ===
 const reducedMotion = () => typeof window !== "undefined" && typeof window.matchMedia === "function"
   && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+const REVEAL_SETTLE_MS = SUMMON_TIMELINE.REVEAL_AT + 2600;
 let renderer = null;
 let audio = null;
 let rafId = 0;
 let startTime = 0;
+let canvasSettled = false;
+let settledElapsed = 0;
 let audioCues = { descent: false, tease: false, gold: false, impact: false, snap: false, stars: false };
 const starTimers = [];
 let closeTimer = 0;
@@ -89,11 +92,20 @@ function tick(now) {
   }
 
   renderer?.render(elapsed);
+  if (nextPhase === "reveal" && elapsed >= REVEAL_SETTLE_MS) {
+    canvasSettled = true;
+    settledElapsed = elapsed;
+    rafId = 0;
+    return;
+  }
   rafId = requestAnimationFrame(tick);
 }
 
 function startCinematic() {
   cancelAnimationFrame(rafId);
+  rafId = 0;
+  canvasSettled = false;
+  settledElapsed = 0;
   clearStarTimers();
   audio?.stop();
   selectedClip.value = "";
@@ -105,7 +117,9 @@ function startCinematic() {
 
   if (reduced) {
     phase.value = "reveal";
-    renderer?.render(SUMMON_TIMELINE.REVEAL_AT + 400);
+    canvasSettled = true;
+    settledElapsed = SUMMON_TIMELINE.REVEAL_AT + 400;
+    renderer?.render(settledElapsed);
     focusEnter();
     return;
   }
@@ -125,12 +139,16 @@ function skipToReveal() {
   phase.value = "reveal";
   audioCues = { descent: true, tease: true, gold: true, impact: true, snap: true, stars: true };
   if (!reduced) {
+    canvasSettled = false;
     startTime = performance.now() - (SUMMON_TIMELINE.REVEAL_AT + 120);
     renderer?.triggerBurst();
     audio?.playImpact();
     scheduleStarTicks();
+    if (!rafId) rafId = requestAnimationFrame(tick);
   } else {
-    renderer?.render(SUMMON_TIMELINE.REVEAL_AT + 400);
+    canvasSettled = true;
+    settledElapsed = SUMMON_TIMELINE.REVEAL_AT + 400;
+    renderer?.render(settledElapsed);
   }
   focusEnter();
 }
@@ -182,6 +200,18 @@ function onKeydown(event) {
 function onResize() {
   renderer?.resize();
   if (reducedMotion()) renderer?.render(SUMMON_TIMELINE.REVEAL_AT + 400);
+  else if (canvasSettled) renderer?.render(settledElapsed);
+}
+
+function onVisibilityChange() {
+  if (document.hidden) {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  } else if (!canvasSettled && !reducedMotion() && !rafId && renderer) {
+    rafId = requestAnimationFrame(tick);
+  }
 }
 
 watch(() => props.employee?.id, () => {
@@ -199,15 +229,18 @@ onMounted(() => {
   }
   window.addEventListener("resize", onResize);
   window.addEventListener("keydown", onKeydown);
+  document.addEventListener("visibilitychange", onVisibilityChange);
   startCinematic();
 });
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(rafId);
+  rafId = 0;
   clearStarTimers();
   clearTimeout(closeTimer);
   window.removeEventListener("resize", onResize);
   window.removeEventListener("keydown", onKeydown);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
   renderer?.dispose();
   audio?.dispose();
 });
@@ -525,12 +558,10 @@ onBeforeUnmount(() => {
   padding: 0 14px;
   border: 1px solid rgba(255, 238, 194, 0.28);
   border-radius: 999px;
-  background: rgba(11, 18, 36, 0.52);
+  background: rgba(11, 18, 36, 0.78);
   color: #f9f3e3;
   font-size: 12px;
   font-weight: 500;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   transition: background .16s ease, border-color .16s ease, transform .14s ease;
 }
 .hud-btn:hover:not(:disabled) {
@@ -715,11 +746,10 @@ onBeforeUnmount(() => {
   padding: 5px 14px;
   border: 1px solid rgba(255, 232, 170, 0.32);
   border-radius: 999px;
-  background: rgba(12, 20, 42, 0.72);
+  background: rgba(12, 20, 42, 0.84);
   color: rgba(255, 244, 214, 0.9);
   font-size: 12px;
   font-weight: 500;
-  backdrop-filter: blur(8px);
   animation: fade-rise .45s .22s ease-out both;
 }
 .live-dot {
@@ -848,11 +878,10 @@ onBeforeUnmount(() => {
   padding: 12px 15px;
   border-left: 3px solid #ffd56b;
   border-radius: 4px 12px 12px 4px;
-  background: rgba(14, 24, 48, 0.58);
+  background: rgba(14, 24, 48, 0.78);
   color: rgba(245, 241, 228, 0.92);
   font-size: 13px;
   line-height: 1.65;
-  backdrop-filter: blur(8px);
   overflow-wrap: anywhere;
 }
 .quote-label {
@@ -969,9 +998,8 @@ onBeforeUnmount(() => {
 }
 .wish-secondary-btn {
   border: 1px solid rgba(255, 232, 174, 0.42);
-  background: rgba(16, 26, 52, 0.62);
+  background: rgba(16, 26, 52, 0.8);
   color: #fbf4df;
-  backdrop-filter: blur(8px);
 }
 .wish-secondary-btn:hover:not(:disabled) {
   border-color: rgba(255, 224, 138, 0.85);

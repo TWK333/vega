@@ -2,7 +2,7 @@ import sharp from "sharp";
 import { randomBytes } from "node:crypto";
 import type { Auth, Principal } from "./auth";
 import type { Chrome } from "./chrome";
-import { browserTarget, remoteKeys } from "./browser-preview";
+import { assertBrowserConnected, browserTarget, remoteKeys } from "./browser-preview";
 import { normalizeAction } from "./browser-actions";
 import { SseChannels, type Request, type Wire } from "./sse";
 import { assert, httpURL, Mutex, sleep, type Obj } from "./util";
@@ -27,6 +27,34 @@ const stateExpression =
 const ACTIVE_MS = 100, IDLE_MS = 500, IDLE_AFTER = 2000;
 // Keep acknowledged frames long enough for local-agent CDP + WS + decode latency; page stamp still guards real changes.
 const FRAME_HOLD_MS = 10000;
+// Re-verify login/permission every 20s while logout/revoke events disconnect live sessions immediately.
+const VALID_TTL_MS = 20000;
+const MAX_FRAME_WIDTH = 1568, MAX_FRAME_HEIGHT = 1200, MAX_FRAME_PIXELS = 64000000;
+const SOF_MARKERS = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
+
+/** Fast zero-decode JPEG dimension reader from SOF marker; returns undefined if not a valid JPEG. */
+export function jpegDimensions(buf: Buffer): { width: number; height: number } | undefined {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return;
+  let offset = 2;
+  while (offset + 1 < buf.length) {
+    if (buf[offset] !== 0xff) return;
+    while (offset < buf.length && buf[offset] === 0xff) offset++;
+    if (offset >= buf.length) return;
+    const marker = buf[offset++];
+    if (marker === 0xd9 || marker === 0xda) return; // EOI or SOS before SOF
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (offset + 2 > buf.length) return;
+    const length = buf.readUInt16BE(offset);
+    if (length < 2 || offset + length > buf.length) return;
+    if (SOF_MARKERS.has(marker)) {
+      if (length < 7) return;
+      const height = buf.readUInt16BE(offset + 3);
+      const width = buf.readUInt16BE(offset + 5);
+      return width > 0 && height > 0 ? { width, height } : undefined;
+    }
+    offset += length;
+  }
+}
 export class BrowserLive {
   tickets = new Map<string, Ticket>();
   sessions = new Map<string, LiveSession>();
@@ -53,8 +81,9 @@ export class BrowserLive {
       if (s.principal.user.id === userId) void s.close(4401, "账号权限已变化");
   };
   async ticket(principal: Principal, tabTag: unknown) {
+    const current = await this.auth.resolveHash(principal.hash);
     assert(
-      !!await this.auth.resolveHash(principal.hash) && await this.canUse((await this.auth.resolveHash(principal.hash))!),
+      current && await this.canUse(current),
       "无权查看和操作此浏览器",
     );
     const tab = await this.chrome
@@ -121,13 +150,13 @@ export class BrowserLive {
     this.sessions.set(socket.id, session);
     void session.run();
   }
-  async message(socketId: string, value: Obj) {
+  async message(socketId: string, value: Obj, verifiedPrincipal?: Principal) {
     const session = this.sessions.get(socketId);
     if (!session) return;
     // Messages are handled one at a time in arrival order, even though each check awaits storage.
     const handle = async () => {
       try {
-        await session.message(value);
+        await session.message(value, verifiedPrincipal);
       } catch {
         void session.close(4400, "实时操作消息无效，请重新连接");
       }
@@ -135,9 +164,9 @@ export class BrowserLive {
     await (session.inbox = session.inbox.then(handle));
   }
   /** One upstream message posted by the viewer; the channel must belong to the same login. */
-  async messageByChannel(id: string, principal: Principal, value: Obj) {
+  async messageByChannel(id: string, principal: Principal, value: Obj, verified = false) {
     this.channels.owned(id, principal.hash);
-    return await this.message(id, value);
+    return await this.message(id, value, verified ? principal : undefined);
   }
   async close() {
     this.auth.events.off("logout", this.logout);
@@ -174,6 +203,10 @@ class LiveSession {
   lastShot = "";
   lastSize?: { width: number; height: number };
   mouse?: { x: number; y: number; button: string; frame: Frame; seq: number };
+  private validUntil = 0;
+  private canUseOk = false;
+  private canUseUntil = 0;
+  private targetVerified = false;
   constructor(
     public hub: BrowserLive,
     public socket: Socket,
@@ -185,12 +218,42 @@ class LiveSession {
     // The picture is the bulky payload and may take an extra lane; control must stay ordered and immediate.
     this.socket.send(value, value.type === "frame" ? { data: true } : undefined);
   }
-  async valid() {
-    return (
-      this.active &&
-      !!await this.hub.auth.resolveHash(this.principal.hash) &&
-      await this.hub.canUse((await this.hub.auth.resolveHash(this.principal.hash))!)
-    );
+  private notExpired(principal: Principal, now: number) {
+    return typeof principal.expiresAt !== "number" || principal.expiresAt > now;
+  }
+  async valid(force = false) {
+    if (!this.active) return false;
+    const now = Date.now();
+    if (!this.notExpired(this.principal, now)) return false;
+    if (!force && now < this.validUntil && this.canUseOk && now < this.canUseUntil)
+      return true;
+    const current = await this.hub.auth.resolveHash(this.principal.hash);
+    if (!current || !this.notExpired(current, now)) return false;
+    this.principal = current;
+    const ok = await this.hub.canUse(current);
+    this.canUseOk = ok;
+    if (!ok) return false;
+    const until = Date.now() + VALID_TTL_MS;
+    this.validUntil = until;
+    this.canUseUntil = until;
+    return true;
+  }
+  async validFor(verifiedPrincipal: Principal) {
+    if (!this.active) return false;
+    const now = Date.now();
+    if (!this.notExpired(verifiedPrincipal, now)) return false;
+    this.principal = verifiedPrincipal;
+    if (this.canUseOk && now < this.canUseUntil) {
+      if (this.validUntil < this.canUseUntil) this.validUntil = this.canUseUntil;
+      return true;
+    }
+    const ok = await this.hub.canUse(verifiedPrincipal);
+    this.canUseOk = ok;
+    if (!ok) return false;
+    const until = Date.now() + VALID_TTL_MS;
+    this.canUseUntil = until;
+    this.validUntil = until;
+    return true;
   }
   async run() {
     try {
@@ -277,63 +340,90 @@ class LiveSession {
   async capture() {
     if (!this.active || this.stopping) return;
     const chrome = this.hub.chrome;
-    await browserTarget(chrome, this.tabTag);
-    const before = await this.pageState();
-    const shot = await chrome.cdp(this.tabTag, "Page.captureScreenshot", {
-      format: "jpeg",
-      quality: 70,
-      fromSurface: true,
-      captureBeyondViewport: false,
-    });
-    const after = await this.pageState();
-    if (before.stamp !== after.stamp || before.document !== after.document)
-      return;
-    // Identical capture bytes mean an identical picture: skip the re-encode and the image payload.
-    const same = shot.data === this.lastShot && !!this.lastSize;
-    let data: Buffer | undefined;
-    if (!same) {
-      const out = await sharp(Buffer.from(shot.data, "base64"), {
-        limitInputPixels: 64000000,
-      })
-        .resize({
-          width: 1568,
-          height: 1200,
-          fit: "inside",
-          withoutEnlargement: true,
-        })
-        .jpeg({ quality: 70 })
-        .toBuffer({ resolveWithObject: true });
-      data = out.data;
-      this.lastShot = shot.data;
-      this.lastSize = { width: out.info.width, height: out.info.height };
-      this.lastChange = Date.now();
+    // Enumerate browser tabs only on first capture or after an error; bridge connectedness is still checked each frame.
+    if (!this.targetVerified) {
+      await browserTarget(chrome, this.tabTag);
+      this.targetVerified = true;
+    } else {
+      assertBrowserConnected(chrome, this.tabTag);
     }
-    if (!this.active) return;
-    const frame: Frame = {
-      id: ++this.frameNumber,
-      at: Date.now(),
-      width: this.lastSize!.width,
-      height: this.lastSize!.height,
-      state: after,
-      observation: this.observation!,
-    };
-    this.pendingFrame = frame;
-    this.send({
-      type: "frame",
-      frameId: frame.id,
-      inputSeq: this.completedInput,
-      capturedAt: frame.at,
-      tabTag: this.tabTag,
-      title: after.title,
-      url: after.url,
-      editable: after.focus.editable,
-      width: frame.width,
-      height: frame.height,
-      ...(data ? { data: data.toString("base64") } : { same: true }),
-    });
+    try {
+      const before = await this.pageState();
+      const shot = await chrome.cdp(this.tabTag, "Page.captureScreenshot", {
+        format: "jpeg",
+        quality: 70,
+        fromSurface: true,
+        captureBeyondViewport: false,
+      });
+      const after = await this.pageState();
+      if (before.stamp !== after.stamp || before.document !== after.document)
+        return;
+      // Identical capture bytes mean an identical picture: skip the re-encode and the image payload.
+      const same = shot.data === this.lastShot && !!this.lastSize;
+      let encoded: string | undefined;
+      if (!same) {
+        const raw = Buffer.from(shot.data, "base64");
+        const dims = jpegDimensions(raw);
+        if (
+          dims &&
+          dims.width <= MAX_FRAME_WIDTH &&
+          dims.height <= MAX_FRAME_HEIGHT &&
+          dims.width * dims.height <= MAX_FRAME_PIXELS
+        ) {
+          // Fast path: CDP already encoded JPEG within bounds; pass through directly without sharp decode/re-encode.
+          encoded = /\s/.test(shot.data) ? raw.toString("base64") : shot.data;
+          this.lastSize = dims;
+        } else {
+          const out = await sharp(raw, {
+            limitInputPixels: MAX_FRAME_PIXELS,
+          })
+            .resize({
+              width: MAX_FRAME_WIDTH,
+              height: MAX_FRAME_HEIGHT,
+              fit: "inside",
+              withoutEnlargement: true,
+            })
+            .jpeg({ quality: 70 })
+            .toBuffer({ resolveWithObject: true });
+          encoded = out.data.toString("base64");
+          this.lastSize = { width: out.info.width, height: out.info.height };
+        }
+        this.lastShot = shot.data;
+        this.lastChange = Date.now();
+      }
+      if (!this.active) return;
+      const frame: Frame = {
+        id: ++this.frameNumber,
+        at: Date.now(),
+        width: this.lastSize!.width,
+        height: this.lastSize!.height,
+        state: after,
+        observation: this.observation!,
+      };
+      this.pendingFrame = frame;
+      this.send({
+        type: "frame",
+        frameId: frame.id,
+        inputSeq: this.completedInput,
+        capturedAt: frame.at,
+        tabTag: this.tabTag,
+        title: after.title,
+        url: after.url,
+        editable: after.focus.editable,
+        width: frame.width,
+        height: frame.height,
+        ...(encoded ? { data: encoded } : { same: true }),
+      });
+    } catch (error) {
+      this.targetVerified = false;
+      throw error;
+    }
   }
-  async message(message: Obj) {
-    assert(await this.valid(), "登录已失效");
+  async message(message: Obj, verifiedPrincipal?: Principal) {
+    assert(
+      verifiedPrincipal ? await this.validFor(verifiedPrincipal) : await this.valid(),
+      "登录已失效",
+    );
     assert(
       message && typeof message === "object" && !Array.isArray(message),
       "消息无效",

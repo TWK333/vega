@@ -429,8 +429,8 @@ test("task cards in a group show the live task status, and a status change refre
 test("group panel: invite and bring rows always show, with a reason when empty; cards get the live status", async () => {
   const { readFile } = await import("node:fs/promises");
   const source = await readFile("web/src/GroupChat.vue", "utf8");
-  assert.match(source, /<div v-if="!readonly" class="add-row"><select v-model="invite" aria-label="邀请用户" :disabled="!invitable.length">/);
-  assert.match(source, /<div v-if="!readonly" class="add-row"><select v-model="bring" aria-label="邀请我的热心市民" :disabled="!available.length">/);
+  assert.match(source, /<div v-if="!readonly" class="invite-box">[\s\S]*?<legend>邀请用户（可多选）<\/legend>[\s\S]*?v-model="inviteSelected"/);
+  assert.match(source, /<div v-if="!readonly" class="invite-box">[\s\S]*?<legend>邀请我的热心市民（可多选）<\/legend>[\s\S]*?v-model="bringSelected"/);
   assert.match(source, /在左下角「账号与安全」→ 成员里新建账号/);
   assert.match(source, /你名下的热心市民都已在群里/);
   assert.match(source, /其他群成员也可以在这里邀请各自名下的热心市民/);

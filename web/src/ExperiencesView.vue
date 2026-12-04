@@ -1,12 +1,12 @@
 <script setup vapor>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
 const props = defineProps({ api: Function, tab: String });
 const emit = defineEmits(["tab"]);
 const busy = ref(false),
   error = ref(""),
-  routes = ref([]),
+  routes = shallowRef([]),
   scope = ref(""),
   query = ref(""),
   selected = ref(""),
@@ -65,7 +65,7 @@ onMounted(() => void refresh());
         <select v-model="scope" aria-label="经验范围"><option value="">全部范围</option><option v-for="site in scopes" :key="site">{{ site }}</option></select>
         <label class="search"><Icon name="search" :size="14" /><input v-model="query" placeholder="搜索经验" aria-label="搜索经验" /></label>
       </div>
-      <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span></p>
+      <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button type="button" class="sm" :disabled="busy" @click="refresh">重试</button></p>
       <div class="experience-list">
         <p v-if="!visible.length" class="empty-state">{{ busy ? "加载中…" : "暂无经验" }}</p>
         <button v-for="r in visible" :key="r.id" type="button" :class="{ selected: current?.id === r.id && (!stacked || !!selected) }" :aria-current="current?.id === r.id ? 'true' : undefined" @click="choose(r.id)">

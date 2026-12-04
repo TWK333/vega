@@ -1,34 +1,94 @@
 <script setup vapor>
-import { computed, onBeforeUnmount, ref, watch, nextTick } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick } from "vue";
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
-import { taskLabel, taskTone, planProgress, shortTime, needsAttention } from "./task-status";
+import TaskSearchModal from "./TaskSearchModal.vue";
+import { taskLabel, taskTone, planProgress, shortTime, needsAttention, isEnded } from "./task-status";
 import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
 import { taskDisplayTitle } from "./conversation.js";
-const props = defineProps({ running: Array, attention: Array, waiting: Array, history: Array, filter: String, focus: String, readonly: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean });
-const emit = defineEmits(["filter", "select", "inspect", "chat", "quote-task", "open-browser", "open-settings"]);
+const props = defineProps({ running: Array, attention: Array, waiting: Array, history: Array, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean });
+const emit = defineEmits(["filter", "select", "inspect", "chat", "quote-task", "open-browser", "open-settings", "changed", "load-more-history"]);
 const list = ref(null);
 const media = window.matchMedia("(min-width: 1024px)"), twoPane = ref(media.matches);
 const sync = () => { twoPane.value = media.matches; };
 media.addEventListener("change", sync);
-onBeforeUnmount(() => media.removeEventListener("change", sync));
+
+const searchOpen = ref(false);
+const batchMode = ref(false);
+const selectedIds = ref([]);
+const bulkBusy = ref(false);
+const bulkConfirm = ref(""); // "" | "seal" | "remove"
+const bulkFeedback = ref("");
+const bulkFeedbackError = ref(false);
+let bulkFeedbackTimer = 0;
+
+// Optimistic UI overrides & double-click guard
+const optimisticStatus = ref(new Map());
+const optimisticRemoved = ref(new Set());
+const busyTaskIds = ref(new Set());
+
+function applyOptimistic(tasks) {
+  const removed = optimisticRemoved.value;
+  const overrides = optimisticStatus.value;
+  if (!removed.size && !overrides.size) return tasks || [];
+  const out = [];
+  for (const task of tasks || []) {
+    if (removed.has(task.id)) continue;
+    const status = overrides.get(task.id);
+    out.push(status ? { ...task, status } : task);
+  }
+  return out;
+}
+
+const rawAll = computed(() => [...(props.running || []), ...(props.attention || []), ...(props.waiting || []), ...(props.history || [])]);
+watch(rawAll, () => {
+  if (optimisticStatus.value.size) optimisticStatus.value = new Map();
+  if (optimisticRemoved.value.size) {
+    const existingIds = new Set(rawAll.value.map((t) => t.id));
+    const stillRemoved = new Set([...optimisticRemoved.value].filter((id) => existingIds.has(id)));
+    if (stillRemoved.size !== optimisticRemoved.value.size) optimisticRemoved.value = stillRemoved;
+  }
+  const historyIds = new Set((props.history || []).map((t) => t.id));
+  if (selectedIds.value.length) {
+    selectedIds.value = selectedIds.value.filter((id) => historyIds.has(id) && !optimisticRemoved.value.has(id));
+  }
+});
+
+const runningList = computed(() => applyOptimistic(props.running));
+const attentionList = computed(() => applyOptimistic(props.attention));
+const waitingList = computed(() => applyOptimistic(props.waiting));
+const historyList = computed(() => applyOptimistic(props.history));
+
 const filters = computed(() => [
-  ["active", "进行中", props.running.length],
-  ["attention", "待我处理", props.attention.length],
-  ["waiting", "等待中", props.waiting.length],
-  ["history", "已结束", props.history.length],
+  ["active", "进行中", runningList.value.length],
+  ["attention", "待我处理", attentionList.value.length],
+  ["waiting", "等待中", waitingList.value.length],
+  ["history", "已结束", props.totalHistory && props.totalHistory > historyList.value.length ? props.totalHistory : historyList.value.length],
 ]);
 const visible = computed(() =>
-  props.filter === "history" ? props.history
-    : props.filter === "attention" ? props.attention
-    : props.filter === "waiting" ? props.waiting
-    : props.running,
+  props.filter === "history" ? historyList.value
+    : props.filter === "attention" ? attentionList.value
+    : props.filter === "waiting" ? waitingList.value
+    : runningList.value,
 );
-const all = computed(() => [...props.running, ...props.attention, ...props.waiting, ...props.history]);
+const all = computed(() => [...runningList.value, ...attentionList.value, ...waitingList.value, ...historyList.value]);
+const searchEntries = computed(() => all.value.map((task) => ({ task })));
+const searchInitialFilter = computed(() => (props.filter === "history" ? "ended" : props.filter || "all"));
 const grouped = computed(() => groupTasksByChain(visible.value, all.value));
 const selected = computed(() => props.focus ? all.value.find((task) => task.id === props.focus) : (twoPane.value ? visible.value[0] : null));
 const selectedChainTasks = computed(() => selected.value?.chainId ? chainTasks(all.value, selected.value.chainId) : []);
 const toggledChains = ref(new Map());
+const canBatchHistory = computed(() => props.filter === "history" && !props.readonly && historyList.value.length > 0);
+const selectedSet = computed(() => new Set(selectedIds.value));
+const allHistorySelected = computed(() => historyList.value.length > 0 && selectedIds.value.length >= historyList.value.length);
+const sealableSelectedIds = computed(() => {
+  const byId = new Map(historyList.value.map((t) => [t.id, t]));
+  return selectedIds.value.filter((id) => {
+    const t = byId.get(id);
+    return t && t.status !== "sealed" && t.status !== "running";
+  });
+});
+
 function isExpanded(group) {
   if (toggledChains.value.has(group.chainId)) return toggledChains.value.get(group.chainId);
   return group.hasActive || group.hasAttention || selected.value?.chainId === group.chainId;
@@ -43,33 +103,284 @@ const edgeText = (node) => {
   if (!label) return "";
   return node.retryOfSeq ? `${label} #${node.retryOfSeq}` : label;
 };
+
+function exitBatchMode() {
+  batchMode.value = false;
+  selectedIds.value = [];
+  bulkConfirm.value = "";
+}
+function toggleBatchMode() {
+  if (batchMode.value) exitBatchMode();
+  else {
+    batchMode.value = true;
+    selectedIds.value = [];
+    bulkConfirm.value = "";
+  }
+}
+function toggleSelectTask(taskId) {
+  if (bulkBusy.value) return;
+  bulkConfirm.value = "";
+  selectedIds.value = selectedIds.value.includes(taskId)
+    ? selectedIds.value.filter((id) => id !== taskId)
+    : [...selectedIds.value, taskId];
+}
+function toggleSelectAllHistory() {
+  if (bulkBusy.value) return;
+  bulkConfirm.value = "";
+  selectedIds.value = allHistorySelected.value ? [] : historyList.value.map((t) => t.id);
+}
+function setBulkFeedback(msg, isError = false) {
+  bulkFeedback.value = msg;
+  bulkFeedbackError.value = isError;
+  clearTimeout(bulkFeedbackTimer);
+  if (msg) bulkFeedbackTimer = setTimeout(() => { bulkFeedback.value = ""; }, 4500);
+}
+async function runBulk(action) {
+  if (bulkBusy.value || props.readonly) return;
+  const ids = action === "seal" ? [...sealableSelectedIds.value] : [...selectedIds.value];
+  if (!ids.length) {
+    bulkConfirm.value = "";
+    return;
+  }
+  bulkBusy.value = true;
+  bulkConfirm.value = "";
+  const prevRemoved = new Set(optimisticRemoved.value);
+  const prevStatus = new Map(optimisticStatus.value);
+  if (action === "remove") {
+    const nextRemoved = new Set(optimisticRemoved.value);
+    for (const id of ids) nextRemoved.add(id);
+    optimisticRemoved.value = nextRemoved;
+    if (props.focus && ids.includes(props.focus)) emit("select", "");
+  } else if (action === "seal") {
+    const nextStatus = new Map(optimisticStatus.value);
+    for (const id of ids) nextStatus.set(id, "sealed");
+    optimisticStatus.value = nextStatus;
+  }
+  const failedIds = [];
+  try {
+    const CHUNK = 6;
+    const endpoint = props.employeeId ? `/employees/${encodeURIComponent(props.employeeId)}/control` : "";
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const slice = ids.slice(i, i + CHUNK);
+      const settled = await Promise.allSettled(
+        slice.map(async (id) => {
+          if (props.api && endpoint) {
+            await props.api(endpoint, "POST", { id, action, ...(action === "seal" ? { manual: true } : {}) });
+          } else {
+            const task = historyList.value.find((t) => t.id === id) || { id };
+            const ok = await props.act?.(task, action);
+            if (ok === false) throw Error("操作失败");
+          }
+          return id;
+        }),
+      );
+      settled.forEach((res, idx) => {
+        if (res.status === "rejected") failedIds.push(slice[idx]);
+      });
+    }
+    const okCount = ids.length - failedIds.length;
+    if (failedIds.length) {
+      // Roll back only failed items
+      if (action === "remove") {
+        const nextRemoved = new Set(optimisticRemoved.value);
+        for (const id of failedIds) {
+          if (!prevRemoved.has(id)) nextRemoved.delete(id);
+        }
+        optimisticRemoved.value = nextRemoved;
+      } else if (action === "seal") {
+        const nextStatus = new Map(optimisticStatus.value);
+        for (const id of failedIds) {
+          if (prevStatus.has(id)) nextStatus.set(id, prevStatus.get(id));
+          else nextStatus.delete(id);
+        }
+        optimisticStatus.value = nextStatus;
+      }
+      selectedIds.value = failedIds;
+      setBulkFeedback(
+        okCount > 0
+          ? `已${action === "seal" ? "封存" : "删除"} ${okCount} 项，${failedIds.length} 项失败`
+          : `批量${action === "seal" ? "封存" : "删除"}失败，请重试`,
+        true,
+      );
+    } else {
+      selectedIds.value = [];
+      if (action === "remove" && historyList.value.length === 0) batchMode.value = false;
+      setBulkFeedback(`已${action === "seal" ? "封存" : "删除"} ${okCount} 项历史任务`);
+    }
+    if (okCount > 0) emit("changed");
+  } finally {
+    bulkBusy.value = false;
+  }
+}
+
+const OPTIMISTIC_ACTION_STATUS = {
+  approve: "running",
+  reject: "cancelled",
+  stop: "stopped",
+  resume: "running",
+};
+async function handleTaskAction(task, action, answer) {
+  if (!props.act || !task?.id) return false;
+  if (busyTaskIds.value.has(task.id)) return false;
+  const nextBusy = new Set(busyTaskIds.value);
+  nextBusy.add(task.id);
+  busyTaskIds.value = nextBusy;
+  const optimisticNext = OPTIMISTIC_ACTION_STATUS[action];
+  const hadPrev = optimisticStatus.value.has(task.id);
+  const prevStatus = optimisticStatus.value.get(task.id);
+  if (optimisticNext) {
+    const nextMap = new Map(optimisticStatus.value);
+    nextMap.set(task.id, optimisticNext);
+    optimisticStatus.value = nextMap;
+  }
+  try {
+    const ok = await props.act(task, action, answer);
+    if (ok === false && optimisticNext) {
+      const revert = new Map(optimisticStatus.value);
+      if (hadPrev) revert.set(task.id, prevStatus);
+      else revert.delete(task.id);
+      optimisticStatus.value = revert;
+    }
+    return ok;
+  } catch (e) {
+    if (optimisticNext) {
+      const revert = new Map(optimisticStatus.value);
+      if (hadPrev) revert.set(task.id, prevStatus);
+      else revert.delete(task.id);
+      optimisticStatus.value = revert;
+    }
+    throw e;
+  } finally {
+    const doneBusy = new Set(busyTaskIds.value);
+    doneBusy.delete(task.id);
+    busyTaskIds.value = doneBusy;
+  }
+}
+
+async function searchRemote(q, status) {
+  if (!props.api || !props.employeeId) return null;
+  const params = new URLSearchParams({ q, status: status || "all" });
+  return await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/search?${params.toString()}`);
+}
+function selectFromSearch(hit) {
+  if (!hit?.taskId) return;
+  const target = all.value.find((t) => t.id === hit.taskId);
+  if (target) {
+    const nextFilter = isEnded(target.status)
+      ? "history"
+      : needsAttention(target.status)
+        ? "attention"
+        : ["running", "recovering"].includes(target.status)
+          ? "active"
+          : "waiting";
+    if (nextFilter !== props.filter) emit("filter", nextFilter);
+  }
+  emit("select", hit.taskId);
+}
+function onGlobalKeydown(event) {
+  if (event.defaultPrevented) return;
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    searchOpen.value = !searchOpen.value;
+    return;
+  }
+  if (event.key === "Escape" && !searchOpen.value) {
+    if (document.querySelector(".vega-lightbox")) return;
+    if (bulkConfirm.value) {
+      event.preventDefault();
+      bulkConfirm.value = "";
+    } else if (batchMode.value) {
+      event.preventDefault();
+      exitBatchMode();
+    } else if (!twoPane.value && selected.value) {
+      const tag = event.target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return;
+      event.preventDefault();
+      emit("select", "");
+    }
+  }
+}
+
+watch(() => props.filter, (next) => {
+  if (next !== "history" && batchMode.value) exitBatchMode();
+});
+watch(() => props.employeeId, () => {
+  exitBatchMode();
+  searchOpen.value = false;
+  optimisticStatus.value = new Map();
+  optimisticRemoved.value = new Set();
+});
 watch(() => props.focus, async (id) => {
   if (!id) return;
   await nextTick();
   list.value?.querySelector(`[data-row="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" });
 }, { immediate: true });
 function location(task) { return task.execution?.localAgent ? task.execution.clientName || "客户端" : "服务端"; }
+onMounted(() => window.addEventListener("keydown", onGlobalKeydown));
+onBeforeUnmount(() => {
+  clearTimeout(bulkFeedbackTimer);
+  media.removeEventListener("change", sync);
+  window.removeEventListener("keydown", onGlobalKeydown);
+});
 </script>
 <template>
   <div class="tasks-layout" :class="{ 'show-detail': !!selected && !twoPane }">
     <section class="task-list-pane" aria-label="任务列表">
       <div class="task-toolbar">
+        <div class="task-toolbar-top">
+          <button type="button" class="task-search-trigger" title="搜索任务与内容 (Ctrl+K)" aria-label="搜索任务" @click="searchOpen = true">
+            <Icon name="search" :size="14" />
+            <span>搜索任务标题、内容或 ID…</span>
+            <kbd class="shortcut-kbd">Ctrl K</kbd>
+          </button>
+          <button
+            v-if="canBatchHistory"
+            type="button"
+            class="sm"
+            :class="batchMode ? 'primary' : 'ghost'"
+            :disabled="bulkBusy"
+            @click="toggleBatchMode"
+          >
+            {{ batchMode ? "完成" : "批量管理" }}
+          </button>
+        </div>
         <div class="segmented" role="group" aria-label="筛选任务">
           <button v-for="[id, label, count] in filters" :key="id" type="button" :class="{ selected: filter === id }" :aria-pressed="filter === id" @click="emit('filter', id)">{{ label }}<span :class="['count', id === 'attention' && count ? 'warn' : '']">{{ count }}</span></button>
         </div>
+        <div v-if="batchMode && canBatchHistory" class="batch-bar">
+          <label class="batch-check-all">
+            <input type="checkbox" :checked="allHistorySelected" :disabled="bulkBusy" @change="toggleSelectAllHistory" />
+            <span>{{ selectedIds.length ? `已选 ${selectedIds.length} 项` : `全选 (${historyList.length})` }}</span>
+          </label>
+          <div v-if="bulkConfirm" class="batch-confirm" role="alert">
+            <span>{{ bulkConfirm === 'remove' ? `永久删除所选 ${selectedIds.length} 项？` : `封存所选 ${sealableSelectedIds.length} 项？` }}</span>
+            <button type="button" class="sm" :class="bulkConfirm === 'remove' ? 'danger' : 'primary'" :disabled="bulkBusy" @click="runBulk(bulkConfirm)">{{ bulkBusy ? "处理中…" : "确认" }}</button>
+            <button type="button" class="sm ghost" :disabled="bulkBusy" @click="bulkConfirm = ''">取消</button>
+          </div>
+          <div v-else class="batch-actions">
+            <button type="button" class="sm" :disabled="bulkBusy || !sealableSelectedIds.length" title="封存后不可恢复、续做或重派" @click="bulkConfirm = 'seal'"><Icon name="lock" :size="13" />封存 ({{ sealableSelectedIds.length }})</button>
+            <button type="button" class="sm danger-text" :disabled="bulkBusy || !selectedIds.length" @click="bulkConfirm = 'remove'"><Icon name="trash" :size="13" />删除 ({{ selectedIds.length }})</button>
+          </div>
+        </div>
+        <p v-if="bulkFeedback" class="batch-feedback" :class="{ err: bulkFeedbackError }" role="status">{{ bulkFeedback }}</p>
       </div>
       <div ref="list" class="task-list" role="list">
         <template v-for="group in grouped" :key="group.kind === 'single' ? group.task.id : group.chainId">
-          <button v-if="group.kind === 'single'" type="button" role="listitem" class="task-item" :data-row="group.task.id" :class="{ selected: selected?.id === group.task.id, attention: needsAttention(group.task.status) }" :aria-current="selected?.id === group.task.id ? 'true' : undefined" @click="emit('select', group.task.id)">
-            <span :class="['dot', taskTone(group.task.status), { pulse: group.task.status === 'running' }]" aria-hidden="true"></span>
-            <span class="task-main">
-              <strong>{{ taskDisplayTitle(group.task) }}</strong>
-              <span class="task-meta"><span :class="['status-text', taskTone(group.task.status)]">{{ taskLabel(group.task.status) }}</span><span>{{ location(group.task) }}</span><time>{{ shortTime(group.task.createdAt) }}</time></span>
-              <span v-if="needsAttention(group.task.status)" class="task-ask"><span class="clamp">{{ group.task.status === 'approval' ? group.task.approval : group.task.waiting }}</span></span>
-              <span v-else-if="group.task.progress?.length" class="task-note">{{ group.task.progress.at(-1).text }}</span>
-            </span>
-            <span v-if="planProgress(group.task.plan)" class="task-plan" :title="`计划 ${planProgress(group.task.plan).done}/${planProgress(group.task.plan).total}`"><span class="ring" :style="{ '--p': planProgress(group.task.plan).percent }"></span>{{ planProgress(group.task.plan).done }}/{{ planProgress(group.task.plan).total }}</span>
-          </button>
+          <div v-if="group.kind === 'single'" class="task-row-wrap" role="listitem">
+            <label v-if="batchMode && canBatchHistory" class="task-batch-check" @click.stop>
+              <input type="checkbox" :checked="selectedSet.has(group.task.id)" :disabled="bulkBusy" :aria-label="'选择任务 ' + taskDisplayTitle(group.task)" @change="toggleSelectTask(group.task.id)" />
+            </label>
+            <button type="button" class="task-item" :data-row="group.task.id" :class="{ selected: selected?.id === group.task.id, attention: needsAttention(group.task.status), checked: batchMode && selectedSet.has(group.task.id) }" :aria-current="selected?.id === group.task.id ? 'true' : undefined" @click="batchMode && canBatchHistory ? toggleSelectTask(group.task.id) : emit('select', group.task.id)">
+              <span :class="['dot', taskTone(group.task.status), { pulse: group.task.status === 'running' }]" aria-hidden="true"></span>
+              <span class="task-main">
+                <strong>{{ taskDisplayTitle(group.task) }}</strong>
+                <span class="task-meta"><span :class="['status-text', taskTone(group.task.status)]">{{ taskLabel(group.task.status) }}</span><span>{{ location(group.task) }}</span><time>{{ shortTime(group.task.createdAt) }}</time></span>
+                <span v-if="needsAttention(group.task.status)" class="task-ask"><span class="clamp">{{ group.task.status === 'approval' ? group.task.approval : group.task.waiting }}</span></span>
+                <span v-else-if="group.task.progress?.length" class="task-note">{{ group.task.progress.at(-1).text }}</span>
+              </span>
+              <span v-if="planProgress(group.task.plan)" class="task-plan" :title="`计划 ${planProgress(group.task.plan).done}/${planProgress(group.task.plan).total}`"><span class="ring" :style="{ '--p': planProgress(group.task.plan).percent }"></span>{{ planProgress(group.task.plan).done }}/{{ planProgress(group.task.plan).total }}</span>
+            </button>
+          </div>
           <div v-else class="task-chain-group" role="listitem" :class="{ attention: group.hasAttention, expanded: isExpanded(group) }">
             <button type="button" class="chain-group-head" :aria-expanded="isExpanded(group)" @click="toggleChain(group.chainId, isExpanded(group))">
               <span :class="['dot', taskTone(group.headTask.status), { pulse: group.headTask.status === 'running' }]" aria-hidden="true"></span>
@@ -86,7 +397,10 @@ function location(task) { return task.execution?.localAgent ? task.execution.cli
               <div v-for="node in group.nodes" :key="node.id" class="chain-node-row" :class="{ cancelled: node.task?.status === 'cancelled', missing: node.missing }">
                 <span v-for="(open, gi) in node.guides" :key="gi" class="guide" :class="{ open }" aria-hidden="true"></span>
                 <span v-if="node.depth > 0" class="branch-join" :class="{ last: node.isLast }" aria-hidden="true"></span>
-                <button v-if="!node.missing" type="button" class="task-item chain-node" :data-row="node.id" :class="{ selected: selected?.id === node.id, attention: needsAttention(node.task.status) }" :aria-current="selected?.id === node.id ? 'true' : undefined" @click="emit('select', node.id)">
+                <label v-if="!node.missing && batchMode && canBatchHistory && isEnded(node.task.status)" class="task-batch-check chain-check" @click.stop>
+                  <input type="checkbox" :checked="selectedSet.has(node.id)" :disabled="bulkBusy" :aria-label="'选择任务 ' + (taskDisplayTitle(node.task) || node.task.text)" @change="toggleSelectTask(node.id)" />
+                </label>
+                <button v-if="!node.missing" type="button" class="task-item chain-node" :data-row="node.id" :class="{ selected: selected?.id === node.id, attention: needsAttention(node.task.status), checked: batchMode && selectedSet.has(node.id) }" :aria-current="selected?.id === node.id ? 'true' : undefined" @click="batchMode && canBatchHistory && isEnded(node.task.status) ? toggleSelectTask(node.id) : emit('select', node.id)">
                   <span :class="['dot', taskTone(node.task.status), { pulse: node.task.status === 'running' }]" aria-hidden="true"></span>
                   <span class="task-main">
                     <span class="chain-node-line">
@@ -102,6 +416,11 @@ function location(task) { return task.execution?.localAgent ? task.execution.cli
             </div>
           </div>
         </template>
+        <div v-if="filter === 'history' && hasMoreHistory" class="history-load-more">
+          <button type="button" class="sm" :disabled="loadingMoreHistory" @click="emit('load-more-history')">
+            {{ loadingMoreHistory ? "正在加载…" : `加载更多历史任务（已显示 ${historyList.length}${totalHistory ? ' / ' + totalHistory : ''}）` }}
+          </button>
+        </div>
         <div v-if="!visible.length" class="empty-state">
           <Icon name="inbox" :size="28" />
           <strong>{{ filter === 'attention' ? '没有需要你处理的事项' : filter === 'waiting' ? '没有等待中的任务' : filter === 'history' ? '还没有结束的任务' : '暂时没有进行中的任务' }}</strong>
@@ -112,15 +431,39 @@ function location(task) { return task.execution?.localAgent ? task.execution.cli
       <p class="task-tip"><Icon name="zap" :size="13" />新任务先由轻量模型起步，涉及编码再在原会话升级。</p>
     </section>
     <section class="task-detail-pane" aria-label="任务详情">
-      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :back="!twoPane" :act="(action, answer) => act(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" />
+      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :back="!twoPane" :act="(action, answer) => handleTaskAction(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" />
       <div v-else class="detail-empty"><Icon name="tasks" :size="32" /><p>选择左侧任务查看进度、计划与结果</p></div>
     </section>
+    <TaskSearchModal
+      :open="searchOpen"
+      :entries="searchEntries"
+      :search-remote="api && employeeId ? searchRemote : undefined"
+      :initial-filter="searchInitialFilter"
+      @close="searchOpen = false"
+      @select="selectFromSearch"
+    />
   </div>
 </template>
 <style scoped>
 .tasks-layout { display: grid; grid-template-columns: minmax(340px, 420px) minmax(0, 1fr); flex: 1; min-height: 0; }
 .task-list-pane { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--panel-veil, var(--surface)); }
-.task-toolbar { display: grid; gap: 10px; flex: none; padding: 12px; border-bottom: 1px solid var(--border); }
+.task-toolbar { display: grid; gap: 8px; flex: none; padding: 12px; border-bottom: 1px solid var(--border); }
+.task-toolbar-top { display: flex; align-items: center; gap: 6px; }
+.task-search-trigger { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; min-height: 32px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg); color: var(--muted); font-size: 12.5px; font-weight: 400; text-align: left; }
+.task-search-trigger:hover:not(:disabled) { border-color: var(--border-strong); background: var(--surface-2); color: var(--text-2); }
+.task-search-trigger > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shortcut-kbd { flex: none; padding: 1px 4px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface); color: var(--muted); font-size: 10px; line-height: 1.2; }
+.batch-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); font-size: 12px; }
+.batch-check-all { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-weight: 500; cursor: pointer; }
+.batch-actions, .batch-confirm { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.batch-confirm > span { color: var(--warn); font-weight: 500; }
+.batch-feedback { margin: 0; color: var(--ok); font-size: 12px; }
+.batch-feedback.err { color: var(--danger); }
+.task-row-wrap { display: flex; align-items: flex-start; gap: 4px; }
+.task-row-wrap + .task-row-wrap { margin-top: 2px; }
+.task-batch-check { display: inline-flex; align-items: center; justify-content: center; flex: none; padding: 11px 2px 0 4px; cursor: pointer; }
+.task-batch-check.chain-check { padding: 9px 2px 0 2px; }
+.task-item.checked { background: var(--accent-softer); }
 .segmented { display: flex; }
 .segmented > button { flex: 1; min-width: 0; padding: 0 6px; gap: 3px; white-space: nowrap; }
 .task-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; scrollbar-width: thin; }
@@ -144,6 +487,7 @@ function location(task) { return task.execution?.localAgent ? task.execution.cli
 .task-plan { display: inline-flex; align-items: center; gap: 6px; flex: none; margin-top: 2px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .ring { width: 14px; height: 14px; border-radius: 50%; background: conic-gradient(var(--accent) calc(var(--p) * 1%), var(--surface-3) 0); -webkit-mask: radial-gradient(circle, transparent 3.5px, #000 4px); mask: radial-gradient(circle, transparent 3.5px, #000 4px); }
 .task-list .empty-state { margin: 12px 6px; }
+.history-load-more { display: flex; justify-content: center; padding: 10px 6px 4px; }
 .task-chain-group { margin: 4px 0; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); overflow: hidden; }
 .task-chain-group.attention { border-color: var(--warn-border); }
 .chain-group-head { display: flex; align-items: flex-start; gap: 10px; width: 100%; height: auto; padding: 9px 10px; border: 0; border-radius: 0; background: var(--surface-2); font-weight: 400; text-align: left; white-space: normal; }
@@ -186,6 +530,7 @@ function location(task) { return task.execution?.localAgent ? task.execution.cli
 }
 @media (max-width: 767px) {
   .task-toolbar { padding: 10px; }
+  .shortcut-kbd { display: none; }
   .task-item { padding: 12px 10px; }
   .task-tip { display: none; }
 }

@@ -634,22 +634,21 @@ onBeforeUnmount(() => {
 .glow {
   position: absolute;
   border-radius: 50%;
-  filter: blur(24px);
-  opacity: 0.55;
+  opacity: 0.72;
 }
 .glow-a {
-  top: -36px;
-  right: 12%;
-  width: 180px;
-  height: 120px;
-  background: var(--dream-glow-a, #dbe8ff);
+  top: -56px;
+  right: 8%;
+  width: 240px;
+  height: 170px;
+  background: radial-gradient(ellipse at center, var(--dream-glow-a, #dbe8ff) 0%, transparent 70%);
 }
 .glow-b {
-  bottom: -44px;
-  left: 16%;
-  width: 210px;
-  height: 110px;
-  background: var(--dream-glow-b, #f5defa);
+  bottom: -64px;
+  left: 12%;
+  width: 270px;
+  height: 160px;
+  background: radial-gradient(ellipse at center, var(--dream-glow-b, #f5defa) 0%, transparent 70%);
 }
 .star {
   position: absolute;
@@ -680,8 +679,7 @@ onBeforeUnmount(() => {
   padding: 5px 12px;
   border: 1px solid var(--dream-mini-border, rgb(255 255 255 / 92%));
   border-radius: 999px;
-  background: var(--dream-mini-bg, rgb(255 255 255 / 78%));
-  backdrop-filter: blur(8px);
+  background: var(--dream-mini-bg, rgb(255 255 255 / 92%));
   color: var(--text-2);
   font-size: 12px;
   font-weight: 400;
@@ -804,8 +802,7 @@ onBeforeUnmount(() => {
   padding: 20px 22px 18px;
   border: 1.5px solid var(--dream-bubble-border, rgb(255 255 255 / 96%));
   border-radius: 28px 28px 28px 18px;
-  background: var(--dream-bubble-bg, rgb(255 255 255 / 92%));
-  backdrop-filter: blur(12px);
+  background: var(--dream-bubble-bg, rgb(255 255 255 / 96%));
   box-shadow: var(
     --dream-bubble-shadow,
     0 14px 36px rgb(40 96 225 / 10%),

@@ -48,6 +48,9 @@ export const equal = (left: string, right: string) => {
   return a.length === b.length && timingSafeEqual(a, b);
 };
 const TTL = 7 * 24 * 60 * 60 * 1000;
+const RESOLVE_CACHE_TTL_MS = 8000;
+const RESOLVE_CACHE_MAX = 2048;
+const clonePrincipal = (p: Principal): Principal => ({ ...p, user: { ...p.user } });
 /** Consecutive wrong passwords that lock an account, and how long the lock holds. */
 // Shortcut: the lock is per username, so knowing a name is enough to lock it out for a day; an admin password reset unlocks sooner.
 const LOCK = 3,
@@ -115,11 +118,54 @@ export class Auth {
   events = new EventEmitter();
   running = 0;
   attempts = new Map<string, { count: number; expires: number }>();
+  private hashCache = new Map<string, { principal: Principal; until: number }>();
+  private inflightResolve = new Map<string, Promise<Principal | undefined>>();
+  private hashCacheGen = 0;
   constructor(
     public store: Store,
     public setupToken: string,
   ) {
     this.events.setMaxListeners(256);
+    this.events.on("logout", (hash: string) => this.invalidateHash(hash));
+    this.events.on("revoke", (userId: string) => this.invalidateUser(userId));
+    if (typeof store?.run === "function") {
+      const origRun = store.run.bind(store);
+      store.run = (async (sql: string, ...params: unknown[]) => {
+        const res = await origRun(sql, ...params);
+        if (/\b(?:UPDATE|DELETE)\b/i.test(sql) && /\b(?:web_sessions|web_users)\b/i.test(sql)) {
+          if (
+            !/^\s*UPDATE\s+web_users\s+SET\s+lastLogin\s*=/i.test(sql) &&
+            !/^\s*DELETE\s+FROM\s+web_sessions\s+WHERE\s+expiresAt\s*<=/i.test(sql)
+          ) {
+            if (/\bweb_sessions\b/i.test(sql) && /\bWHERE\s+hash\s*=\s*\?/i.test(sql) && typeof params[params.length - 1] === "string") {
+              this.invalidateHash(params[params.length - 1] as string);
+            } else if (/\bWHERE\s+(?:userId|id)\s*=\s*\?/i.test(sql) && typeof params[params.length - 1] === "string") {
+              this.invalidateUser(params[params.length - 1] as string);
+            } else {
+              this.invalidateCache();
+            }
+          }
+        }
+        return res;
+      }) as typeof store.run;
+    }
+  }
+  invalidateHash(hash: string) {
+    this.hashCacheGen++;
+    this.hashCache.delete(hash);
+    this.inflightResolve.delete(hash);
+  }
+  invalidateUser(userId: string) {
+    this.hashCacheGen++;
+    for (const [hash, entry] of this.hashCache) {
+      if (entry.principal.user.id === userId) this.hashCache.delete(hash);
+    }
+    this.inflightResolve.clear();
+  }
+  invalidateCache() {
+    this.hashCacheGen++;
+    this.hashCache.clear();
+    this.inflightResolve.clear();
   }
   async hasUsers() {
     return (
@@ -195,7 +241,10 @@ export class Auth {
     await this.store.run("DELETE FROM web_sessions WHERE expiresAt<=?", Date.now());
     // Keep the newest 19 sessions plus this one.
     const older = await this.store.all("SELECT hash FROM web_sessions WHERE userId=? ORDER BY createdAt DESC", user.id) as { hash: string }[];
-    for (const { hash } of older.slice(19)) await this.store.run("DELETE FROM web_sessions WHERE hash=?", hash);
+    for (const { hash: evicted } of older.slice(19)) {
+      await this.store.run("DELETE FROM web_sessions WHERE hash=?", evicted);
+      this.invalidateHash(evicted);
+    }
     await this.store.run("INSERT INTO web_sessions VALUES(?,?,?,?,?)", hash, user.id, csrf, Date.now(), expiresAt);
     await this.store.run("UPDATE web_users SET lastLogin=? WHERE id=?", Date.now(), user.id);
     return {
@@ -204,32 +253,73 @@ export class Auth {
     };
   }
   async resolveHash(hash: string): Promise<Principal | undefined> {
-    const row = await this.store.one(
-      "SELECT s.userId,s.csrf,s.expiresAt,u.username,u.role,u.disabled,u.createdAt,u.lastLogin FROM web_sessions s JOIN web_users u ON u.id=s.userId WHERE s.hash=?",
-      hash,
-    ) as any;
-    if (!row || row.expiresAt <= Date.now() || row.disabled) return;
-    const user: User = {
-      id: row.userId,
-      username: row.username,
-      role: row.role,
-      disabled: false,
-      createdAt: Number(row.createdAt),
-      lastLogin: Number(row.lastLogin),
-    };
-    return { user, hash, csrf: row.csrf, expiresAt: Number(row.expiresAt) };
+    const now = Date.now();
+    const hit = this.hashCache.get(hash);
+    if (hit) {
+      if (hit.until > now && hit.principal.expiresAt > now) {
+        this.hashCache.delete(hash);
+        this.hashCache.set(hash, hit);
+        return clonePrincipal(hit.principal);
+      }
+      this.hashCache.delete(hash);
+    }
+    const pending = this.inflightResolve.get(hash);
+    if (pending) {
+      const resolved = await pending;
+      return resolved ? clonePrincipal(resolved) : undefined;
+    }
+    const gen = this.hashCacheGen;
+    const promise = (async (): Promise<Principal | undefined> => {
+      const row = await this.store.one(
+        "SELECT s.userId,s.csrf,s.expiresAt,u.username,u.role,u.disabled,u.createdAt,u.lastLogin FROM web_sessions s JOIN web_users u ON u.id=s.userId WHERE s.hash=?",
+        hash,
+      ) as any;
+      const checkedAt = Date.now();
+      if (!row || Number(row.expiresAt) <= checkedAt || row.disabled) return;
+      const user: User = {
+        id: row.userId,
+        username: row.username,
+        role: row.role,
+        disabled: false,
+        createdAt: Number(row.createdAt),
+        lastLogin: Number(row.lastLogin),
+      };
+      const principal: Principal = { user, hash, csrf: row.csrf, expiresAt: Number(row.expiresAt) };
+      if (this.hashCacheGen === gen) {
+        if (this.hashCache.size >= RESOLVE_CACHE_MAX) {
+          const oldest = this.hashCache.keys().next().value;
+          if (oldest !== undefined) this.hashCache.delete(oldest);
+        }
+        this.hashCache.set(hash, {
+          principal,
+          until: Math.min(principal.expiresAt, checkedAt + RESOLVE_CACHE_TTL_MS),
+        });
+      }
+      return principal;
+    })();
+    this.inflightResolve.set(hash, promise);
+    try {
+      const resolved = await promise;
+      return resolved ? clonePrincipal(resolved) : undefined;
+    } finally {
+      if (this.inflightResolve.get(hash) === promise) this.inflightResolve.delete(hash);
+    }
   }
   async authenticate(token: string | undefined) {
     if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) return;
     return await this.resolveHash(digest(token));
   }
   async revoke(id: string) {
+    this.invalidateUser(id);
     await this.store.run("DELETE FROM web_sessions WHERE userId=?", id);
+    this.invalidateUser(id);
     // Listeners may clean up storage too; revocation completes when they have.
     await Promise.all(this.events.listeners("revoke").map((listener) => listener(id)));
   }
   async logout(hash: string) {
+    this.invalidateHash(hash);
     await this.store.run("DELETE FROM web_sessions WHERE hash=?", hash);
+    this.invalidateHash(hash);
     this.events.emit("logout", hash);
   }
   async setup(a: Record<string, any>, ip = "local") {

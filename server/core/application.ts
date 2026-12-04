@@ -113,6 +113,15 @@ export async function employeeLive(employeeId?: string) {
   }
   return live;
 }
+/** Fast lookup for live browser input POSTs: locates an already-active employee hub by channel id without DB lookups. */
+export async function employeeLiveForChannel(channelId: string, employeeId?: string) {
+  const application = app();
+  if (!employeeId) return application.browserLive;
+  for (const live of application.employeeLives.values()) {
+    if (live.sessions.has(channelId)) return live;
+  }
+  return await employeeLive(employeeId);
+}
 export function authenticated(value: string, token: string) {
   const a = Buffer.from(value),
     b = Buffer.from(token);

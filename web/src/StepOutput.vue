@@ -1,19 +1,45 @@
 <script setup vapor>
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import MessageText from "./MessageText.vue";
-import { canPreviewHtml, exportResult, exportTitleOf, previewHtml } from "./export-result.js";
+import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
 
 const props = defineProps({ output: Object, archiveBase: String, employeeId: String, taskId: String, groupId: String, initiallyOpen: Boolean });
-const exportOpen = ref(false), exporting = ref(false), contentOpen = ref(props.initiallyOpen), error = ref("");
+const exportOpen = ref(false), exporting = ref(false), contentOpen = ref(props.initiallyOpen), error = ref(""), exportWrap = ref(null);
 const canPreview = computed(() => canPreviewHtml(props.output?.text));
+
+function onExportOutside(event) {
+  if (exportOpen.value && exportWrap.value && !exportWrap.value.contains(event.target)) {
+    exportOpen.value = false;
+  }
+}
+function onExportEscape(event) {
+  if (event.key === "Escape" && exportOpen.value) {
+    event.preventDefault();
+    exportOpen.value = false;
+  }
+}
+function detachExportListeners() {
+  document.removeEventListener("pointerdown", onExportOutside, true);
+  window.removeEventListener("keydown", onExportEscape, true);
+}
+watch(exportOpen, (open) => {
+  if (open) {
+    document.addEventListener("pointerdown", onExportOutside, true);
+    window.addEventListener("keydown", onExportEscape, true);
+  } else {
+    detachExportListeners();
+  }
+});
+onBeforeUnmount(detachExportListeners);
 async function runExport(format) {
   if (exporting.value) return;
   exporting.value = true;
   error.value = "";
   try {
+    const { exportResult } = await import("./export-result.js");
     await exportResult(format, { title: exportTitleOf(props.output.label, "步骤产物"), markdown: props.output.text, archiveBase: props.archiveBase });
     exportOpen.value = false;
   } catch (e) { error.value = e.message || String(e); }
@@ -24,6 +50,7 @@ async function runPreview() {
   exporting.value = true;
   error.value = "";
   try {
+    const { previewHtml } = await import("./export-result.js");
     await previewHtml({
       title: exportTitleOf(props.output.label, "步骤产物"),
       markdown: props.output.text,
@@ -47,7 +74,7 @@ async function runPreview() {
     </details>
     <PreviewCard v-if="output.preview" :preview="output.preview" />
     <div v-if="output.files?.length" class="step-output-files"><FileCard v-for="(file, index) in output.files" :key="file.url || file.blobId || index" :file="file" /></div>
-    <div v-if="output.text" class="step-output-export">
+    <div v-if="output.text" ref="exportWrap" class="step-output-export">
       <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />单独导出</button>
       <button v-if="canPreview" type="button" class="ghost sm step-output-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>
       <div v-if="exportOpen" class="step-output-menu" role="menu">

@@ -12,7 +12,8 @@ const users = ref([]),
   reset = ref({ id: "", password: "" }),
   currentPassword = ref(""),
   newPassword = ref(""),
-  creating = ref(false);
+  creating = ref(false),
+  loadError = ref("");
 const labels = { admin: "管理员", operator: "操作用户", viewer: "只读用户" };
 // My avatar: shown on my messages and as my tile in group avatars.
 const avatarInput = ref(null), avatarBusy = ref(false);
@@ -41,8 +42,15 @@ async function run(fn) {
   }
 }
 async function refresh() {
-  if (props.user.role === "admin")
-    users.value = (await props.api("/users")).users;
+  if (props.user.role === "admin") {
+    loadError.value = "";
+    try {
+      users.value = (await props.api("/users")).users;
+    } catch (e) {
+      loadError.value = e.message || "加载成员列表失败";
+      throw e;
+    }
+  }
 }
 async function add() {
   await run(async () => {
@@ -53,7 +61,8 @@ async function add() {
     emit("notice", "账号已创建；请通过安全渠道交付初始密码。");
   });
 }
-async function update(u, change) {
+async function update(u, change, selectEl = null) {
+  let applied = false;
   await run(async () => {
     if (
       !confirm(
@@ -62,10 +71,14 @@ async function update(u, change) {
     )
       return;
     await props.api("/users/" + u.id, "PUT", change);
+    applied = true;
     await refresh();
     if (u.id === props.user.id) emit("signed-out");
     else emit("notice", "权限已更新，旧登录会话已撤销。");
   });
+  if (!applied && selectEl) {
+    selectEl.value = u.role;
+  }
 }
 async function resetPassword() {
   await run(async () => {
@@ -118,8 +131,9 @@ onMounted(() => void run(refresh));
           <div><h3>成员 <span class="count">{{ users.length }}</span></h3><p class="hint">管理员可管理网站，操作用户可提交任务，只读用户仅可查看授权内容。</p></div>
           <button type="button" class="sm" :class="creating ? '' : 'primary'" @click="creating = !creating"><Icon :name="creating ? 'close' : 'plus'" :size="14" />{{ creating ? '取消' : '新建账号' }}</button>
         </div>
+        <p v-if="loadError" class="banner error" role="alert"><span>{{ loadError }}</span><button type="button" class="sm" :disabled="busy" @click="run(refresh)">重试</button></p>
         <p class="callout"><Icon name="alert" :size="16" /><span>网站角色控制站点权限，不等于执行沙箱。Docker 镜像按用户系统身份隔离私有目录；非 Docker 默认仍共享系统身份。不要向任务暴露宿主目录或管理凭据。</span></p>
-        <form v-if="creating" class="create-form" @submit.prevent="add">
+        <form v-if="creating" class="create-form" @submit.prevent="add" @keydown.escape="creating = false">
           <div class="form-grid four">
             <label>用户名<input v-model="create.username" required minlength="3" maxlength="64" pattern="[a-zA-Z0-9][a-zA-Z0-9_.\-]{2,63}" autocomplete="off" autocapitalize="none" spellcheck="false" /></label>
             <label>初始密码<input v-model="create.password" type="password" required minlength="12" maxlength="128" autocomplete="new-password" placeholder="至少 12 个字符" /></label>
@@ -132,14 +146,14 @@ onMounted(() => void run(refresh));
           <template v-for="u in users" :key="u.id">
             <div class="member-row" :class="{ disabled: u.disabled }" role="row">
               <span class="member-name" role="cell"><span class="member-avatar" aria-hidden="true">{{ u.username.slice(0, 1).toUpperCase() }}</span><strong class="truncate">{{ u.username }}</strong><span v-if="u.id === user.id" class="badge info">我</span><span v-if="u.disabled" class="badge danger">已停用</span></span>
-              <span role="cell"><select class="role-select" :value="u.role" :aria-label="u.username + '的角色'" @change="update(u, { role: $event.target.value })"><option value="viewer">只读用户</option><option value="operator">操作用户</option><option value="admin">管理员</option></select></span>
+              <span role="cell"><select class="role-select" :value="u.role" :disabled="busy" :aria-label="u.username + '的角色'" @change="update(u, { role: $event.target.value }, $event.target)"><option value="viewer">只读用户</option><option value="operator">操作用户</option><option value="admin">管理员</option></select></span>
               <span class="member-login" role="cell"><Icon name="clock" :size="12" />{{ u.lastLogin ? formatBeijing(u.lastLogin) : "尚未登录" }}</span>
               <span class="member-actions" role="cell">
                 <button type="button" class="sm ghost" :aria-expanded="reset.id === u.id" @click="reset = reset.id === u.id ? { id: '', password: '' } : { id: u.id, password: '' }"><Icon name="key" :size="13" />重置密码</button>
                 <button type="button" class="sm" :class="u.disabled ? '' : 'danger-text'" :disabled="busy" @click="update(u, { disabled: !u.disabled })">{{ u.disabled ? "启用" : "停用" }}</button>
               </span>
             </div>
-            <form v-if="reset.id === u.id" class="reset-row" @submit.prevent="resetPassword">
+            <form v-if="reset.id === u.id" class="reset-row" @submit.prevent="resetPassword" @keydown.escape="reset = { id: '', password: '' }">
               <span class="hint">为 {{ u.username }} 设置新密码，旧登录会全部撤销。</span>
               <input v-model="reset.password" type="password" required minlength="12" maxlength="128" autocomplete="new-password" :aria-label="u.username + '的新密码'" placeholder="新密码（至少12字符）" />
               <button class="primary sm" :disabled="busy">重置并撤销旧登录</button>

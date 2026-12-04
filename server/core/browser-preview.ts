@@ -33,7 +33,7 @@ export const remoteKeys = [
   "Ctrl+Z",
   "Ctrl+Y",
 ];
-export async function browserTarget(chrome: Chrome, tabTag: unknown) {
+export function assertBrowserConnected(chrome: Chrome, tabTag: unknown) {
   assert(
     typeof tabTag === "string" && tabTag.length > 0 && tabTag.length <= 200,
     "请从浏览器列表选择标签页",
@@ -42,6 +42,9 @@ export async function browserTarget(chrome: Chrome, tabTag: unknown) {
     chrome.bridge.status().connected,
     "浏览器扩展已断开，请刷新标签页列表",
   );
+}
+export async function browserTarget(chrome: Chrome, tabTag: unknown) {
+  assertBrowserConnected(chrome, tabTag);
   const { tabs } = await chrome.bridge.request("tabs", {});
   const tab = tabs.find((t: Obj) => t.tag === tabTag);
   assert(tab, "标签页已关闭或浏览器已变化，请刷新列表");

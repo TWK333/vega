@@ -122,10 +122,32 @@ function selectFromSearch(hit) {
   if (fullAllTasks.value.some((t) => t.id === hit.taskId)) selectTask(hit.taskId);
   else emit("open", hit.taskId);
 }
+function onAnswerKeydown(event, task) {
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+    if (!busy.value && answers.value[task.id]?.trim()) {
+      event.preventDefault();
+      void run(task, "answer");
+    }
+  }
+}
 function onGlobalKeydown(event) {
+  if (event.defaultPrevented) return;
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
     event.preventDefault();
     searchOpen.value = !searchOpen.value;
+    return;
+  }
+  if (event.key === "Escape" && !searchOpen.value) {
+    if (document.querySelector(".vega-lightbox")) return;
+    const tag = event.target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return;
+    if (selected.value) {
+      event.preventDefault();
+      selectedId.value = "";
+    } else if (props.overlay) {
+      event.preventDefault();
+      emit("close");
+    }
   }
 }
 watch(selected, (task) => { if (selectedId.value && !task) selectedId.value = ""; });
@@ -190,7 +212,7 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
             <button type="button" class="link detail" @click="selectTask(group.task.id)">{{ group.task.partialDelivery || group.task.waitingAssist?.options?.some((opt) => opt.partialDelivery) ? '查看详情并决定部分交付' : '查看详情' }}</button>
             <div v-if="group.task.status === 'waiting' && group.task.waitingAssist?.images?.length" class="assist-thumb-row">
               <button type="button" class="assist-thumb-btn" title="查看详情大图" @click="selectTask(group.task.id)">
-                <img :src="group.task.waitingAssist.images[0].url" :alt="group.task.waitingAssist.images[0].caption || '协助截图'" loading="lazy" />
+                <img :src="group.task.waitingAssist.images[0].url" :alt="group.task.waitingAssist.images[0].caption || '协助截图'" loading="lazy" decoding="async" />
               </button>
               <span v-if="group.task.waitingAssist.kind === 'qr_login'" class="assist-thumb-note">因时效原因，如扫码失效可前往标签页操作</span>
             </div>
@@ -205,7 +227,7 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
               <button v-for="(actItem, idx) in defaultQuickActions(group.task.waitingAssist).slice(0, 2)" :key="idx" type="button" class="sm" :class="actItem.tone === 'primary' ? 'primary' : ''" :disabled="!!busy" @click="run(group.task, 'answer', actItem.reply || actItem.label)">{{ actItem.label }}</button>
             </div>
             <div v-if="!readonly && group.task.status === 'approval' && !group.task.partialDelivery" class="actions"><button type="button" class="primary sm" :disabled="!!busy" @click="run(group.task, 'approve')"><Icon name="check" :size="14" />批准执行</button><button type="button" class="sm" :disabled="!!busy" @click="run(group.task, 'reject')">驳回</button></div>
-            <form v-else-if="!readonly && group.task.status === 'waiting'" class="answer" @submit.prevent="run(group.task, 'answer')"><textarea v-model="answers[group.task.id]" rows="2" maxlength="8000" required :aria-label="'回复：' + group.task.text" placeholder="补充信息后，热心市民会继续处理原任务"></textarea><button class="primary sm" :disabled="!!busy || !answers[group.task.id]?.trim()">回复并继续</button></form>
+            <form v-else-if="!readonly && group.task.status === 'waiting'" class="answer" @submit.prevent="run(group.task, 'answer')"><textarea v-model="answers[group.task.id]" rows="2" maxlength="8000" required :aria-label="'回复：' + group.task.text" placeholder="补充信息后，热心市民会继续处理原任务（Ctrl+Enter 提交）" @keydown="onAnswerKeydown($event, group.task)"></textarea><button class="primary sm" :disabled="!!busy || !answers[group.task.id]?.trim()">回复并继续</button></form>
           </article>
           <button v-else-if="group.kind === 'single'" type="button" class="task-row" :class="[taskTone(group.task.status), { ended: isEnded(group.task.status) }]" :data-task-id="group.task.id" :title="group.task.text" @click="selectTask(group.task.id)">
             <span class="task-row-head">

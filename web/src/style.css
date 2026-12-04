@@ -165,13 +165,25 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .count { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--surface-3); color: var(--text-2); font-size: 11px; font-weight: 600; line-height: 1; }
 .count.warn, .count.attention { background: var(--warn); color: var(--on-warn, #fff); }
 .count.info { background: var(--accent); color: var(--on-accent, #fff); }
-.dot, .status-dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.dot, .status-dot { position: relative; display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
 .dot.info, .status-dot { background: var(--info); }
 .dot.warn { background: var(--warn); }
 .dot.ok { background: var(--ok); }
 .dot.danger { background: var(--danger); }
-.dot.pulse, .status-dot { box-shadow: 0 0 0 0 var(--accent-ring); animation: pulse 1.8s ease-out infinite; }
-@keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 35%, transparent); } 70%, 100% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 0%, transparent); } }
+.dot.pulse::after, .status-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: inherit;
+  pointer-events: none;
+  animation: pulse-ring 1.8s ease-out infinite;
+  will-change: transform, opacity;
+}
+@keyframes pulse-ring {
+  0% { transform: scale(1); opacity: 0.45; }
+  70%, 100% { transform: scale(2.5); opacity: 0; }
+}
 .spinner { display: inline-block; flex: none; width: 14px; height: 14px; border: 2px solid var(--border-strong); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .cursor { color: var(--accent); animation: blink 1s steps(1) infinite; }
@@ -235,7 +247,7 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .hide-mobile { display: inline; }
 @media (min-width: 768px) and (max-width: 1099px) {
   .shell { padding-left: 64px; }
-  .sidebar { position: fixed; top: var(--app-top, 0px); left: 0; bottom: 0; width: 64px; transition: width .18s ease, box-shadow .18s ease; }
+  .sidebar { position: fixed; top: var(--app-top, 0px); left: 0; bottom: 0; width: 64px; contain: layout style; transition: box-shadow .18s ease; }
   .sidebar.mobile-open { width: 280px; box-shadow: var(--sh-lg); }
   .sidebar:not(.mobile-open) .nav-label, .sidebar:not(.mobile-open) .sidebar-brand .brand-mark { display: none; }
   .sidebar:not(.mobile-open) .rail-only { display: inline-flex; }
@@ -247,8 +259,8 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 }
 @media (max-width: 767px) {
   .hide-mobile { display: none; }
-  .sidebar { position: fixed; top: var(--app-top, 0px); left: 0; bottom: 0; width: min(300px, 86vw); transform: translateX(-102%); visibility: hidden; transition: transform .2s ease, visibility 0s linear .2s; }
-  .sidebar.mobile-open { transform: none; visibility: visible; box-shadow: var(--sh-lg); transition: transform .2s ease; }
+  .sidebar { position: fixed; top: var(--app-top, 0px); left: 0; bottom: 0; width: min(300px, 86vw); contain: layout style; transform: translateX(-102%); visibility: hidden; transition: transform .2s ease, visibility 0s linear .2s; }
+  .sidebar.mobile-open { transform: none; visibility: visible; box-shadow: var(--sh-lg); will-change: transform; transition: transform .2s ease; }
   .sidebar .close-navigation { display: inline-flex; }
 }
 
@@ -472,6 +484,18 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
   *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
 }
 
+/* Skip off-screen layout & paint for long chat, timeline, file, task, memory and debug lists. */
+.chat-message,
+.conversation-turn,
+.list-row,
+.grid-card,
+.task-item,
+.memory-list li,
+.debug-group {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+
 /* One avatar size for chat replies and the typing row, so the typing row turns into the reply without moving. */
 .chat-message { --chat-avatar: 44px; --chat-gap: 10px; }
 @media (max-width: 767px) { .chat-message { --chat-avatar: 40px; --chat-gap: 8px; } }
@@ -640,7 +664,7 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
   --dream-glow-a: rgba(96, 152, 255, 0.32);
   --dream-glow-b: rgba(176, 118, 255, 0.28);
   --dream-star: #a8c4ff;
-  --dream-mini-bg: rgba(24, 32, 56, 0.80);
+  --dream-mini-bg: rgba(24, 32, 56, 0.92);
   --dream-mini-hover-bg: rgba(32, 42, 74, 0.94);
   --dream-mini-border: rgba(154, 180, 255, 0.22);
   --dream-ring-bg: linear-gradient(135deg, rgba(114, 156, 255, 0.34), rgba(167, 120, 255, 0.30));

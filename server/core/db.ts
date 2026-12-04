@@ -116,12 +116,21 @@ export abstract class Db {
   }
 }
 
-/** node:sqlite runs in a worker thread so statements never block the event loop. */
+/** node:sqlite runs in worker threads so statements never block the event loop. */
 const SQLITE_WORKER = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { DatabaseSync } = require("node:sqlite");
-const db = new DatabaseSync(workerData.path), statements = new Map();
-db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000");
+const db = workerData.readOnly
+  ? new DatabaseSync(workerData.path, { readOnly: true })
+  : new DatabaseSync(workerData.path);
+const statements = new Map();
+let lastGen = 0;
+if (workerData.readOnly) {
+  db.exec("PRAGMA query_only=ON; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000");
+} else {
+  db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000");
+}
+parentPort.postMessage({ ready: true });
 const prepare = (sql) => {
   let s = statements.get(sql);
   if (s) return s;
@@ -130,50 +139,140 @@ const prepare = (sql) => {
   statements.set(sql, s);
   return s;
 };
-parentPort.on("message", ({ id, op, sql, params }) => {
+parentPort.on("message", ({ id, op, sql, params, gen }) => {
   try {
+    if (gen && gen !== lastGen) {
+      statements.clear();
+      if (workerData.readOnly) db.exec("PRAGMA table_list");
+      lastGen = gen;
+    }
     let value;
     if (op === "exec") db.exec(sql);
     else if (op === "all") value = prepare(sql).all(...params);
     else if (op === "run") { const r = prepare(sql).run(...params); value = { changes: Number(r.changes), lastId: Number(r.lastInsertRowid) }; }
-    else if (op === "close") db.close();
+    else if (op === "close") { statements.clear(); db.close(); }
     parentPort.postMessage({ id, value });
   } catch (e) { parentPort.postMessage({ id, error: { message: e.message, code: e.code } }); }
 });`;
 
-export class Sqlite extends Db {
-  readonly dialect = "sqlite";
+function stripLeadingSqlComments(sql: string): string {
+  return sql.replace(/^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)+/, "");
+}
+
+function isReadOnlySql(sql: string): boolean {
+  const trimmed = stripLeadingSqlComments(sql);
+  if (/^(?:SELECT|EXPLAIN)\b/i.test(trimmed)) return true;
+  if (/^WITH\b/i.test(trimmed)) {
+    return !/\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|ATTACH|DETACH|VACUUM|REINDEX|PRAGMA)\b/i.test(trimmed);
+  }
+  return false;
+}
+
+function isSchemaSql(sql: string): boolean {
+  return /^(?:CREATE|ALTER|DROP|VACUUM|REINDEX|ATTACH|DETACH)\b/i.test(stripLeadingSqlComments(sql));
+}
+
+class SqliteWorker {
   private worker: Worker;
   private pending = new Map<number, { resolve(v: any): void; reject(e: Error): void }>();
   private next = 0;
-  private conn: Conn = { query: (op, sql, params) => this.send(op, sql, params) };
-  constructor(path: string) {
-    super();
-    this.worker = new Worker(SQLITE_WORKER, { eval: true, workerData: { path } });
+  isReady = false;
+  readonly ready: Promise<void>;
+  constructor(path: string, readOnly: boolean) {
+    this.worker = new Worker(SQLITE_WORKER, { eval: true, workerData: { path, readOnly } });
     this.worker.unref();
-    this.worker.on("message", ({ id, value, error }) => {
-      const call = this.pending.get(id)!;
+    let resolveReady!: () => void;
+    let rejectReady!: (e: Error) => void;
+    this.ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+    // Prevent unhandled rejection if the worker fails before any caller awaits ready.
+    this.ready.catch(() => {});
+    this.worker.on("message", (msg) => {
+      if (msg?.ready) {
+        this.isReady = true;
+        resolveReady();
+        return;
+      }
+      const { id, value, error } = msg;
+      const call = this.pending.get(id);
+      if (!call) return;
       this.pending.delete(id);
       if (!this.pending.size) this.worker.unref();
       if (error) call.reject(Object.assign(new Error(error.message), { code: error.code }));
       else call.resolve(value);
     });
-    this.worker.on("error", (e) => { for (const call of this.pending.values()) call.reject(e); this.pending.clear(); });
+    this.worker.on("error", (e) => {
+      if (!this.isReady) rejectReady(e);
+      for (const call of this.pending.values()) call.reject(e);
+      this.pending.clear();
+    });
+    this.worker.on("exit", (code) => {
+      const err = new Error(`SQLite worker exited unexpectedly (${code})`);
+      if (!this.isReady) rejectReady(err);
+      for (const call of this.pending.values()) call.reject(err);
+      this.pending.clear();
+    });
   }
-  private send(op: string, sql: string, params: unknown[]) {
+  send(op: string, sql: string, params: unknown[], gen: number) {
     return new Promise<any>((resolve, reject) => {
       const id = ++this.next;
       // The worker keeps the process alive only while a statement is in flight.
       if (!this.pending.size) this.worker.ref();
       this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ id, op, sql, params: params.map((p) => (p === undefined ? null : p)) });
+      this.worker.postMessage({ id, op, sql, params: params.map((p) => (p === undefined ? null : p)), gen });
     });
   }
-  // One connection: a statement waits for a running transaction to finish.
-  protected direct(op: Op, sql: string, params: unknown[]) { return this.writer.run(() => this.send(op, sql, params)); }
+  async close() {
+    try {
+      await this.send("close", "", [], 0);
+    } finally {
+      await this.worker.terminate();
+    }
+  }
+}
+
+export class Sqlite extends Db {
+  readonly dialect = "sqlite";
+  private readonly path: string;
+  private readonly canReadSplit: boolean;
+  private main: SqliteWorker;
+  private reader?: SqliteWorker;
+  private schemaGen = 1;
+  private closing?: Promise<void>;
+  private conn: Conn = { query: (op, sql, params) => this.sendWriter(op, sql, params) };
+  constructor(path: string) {
+    super();
+    this.path = path;
+    // File-backed SQLite uses WAL so read-only queries outside transactions run on a dedicated reader connection
+    // without blocking behind `this.writer`; `:memory:` databases stay on a single connection.
+    this.canReadSplit = Boolean(path) && path !== ":memory:" && !/^file::memory:/i.test(path);
+    this.main = new SqliteWorker(path, false);
+  }
+  private sendWriter(op: Op, sql: string, params: unknown[]) {
+    if ((op === "exec" || op === "run") && isSchemaSql(sql)) this.schemaGen++;
+    return this.main.send(op, sql, params, this.schemaGen);
+  }
+  private async sendReader(sql: string, params: unknown[]) {
+    if (!this.main.isReady) await this.main.ready;
+    if (this.closing) throw new Error("Database is closed");
+    if (!this.reader) this.reader = new SqliteWorker(this.path, true);
+    return this.reader.send("all", sql, params, this.schemaGen);
+  }
+  protected direct(op: Op, sql: string, params: unknown[]) {
+    if (this.canReadSplit && !this.closing && op === "all" && isReadOnlySql(sql)) {
+      return this.sendReader(sql, params);
+    }
+    return this.writer.run(() => this.sendWriter(op, sql, params));
+  }
   protected async acquire() { return this.conn; }
   async close() {
-    await this.writer.run(() => this.send("close", "", []));
-    await this.worker.terminate();
+    if (this.closing) return this.closing;
+    this.closing = (async () => {
+      // Close the reader first so the writer is the final handle to checkpoint and clean up WAL files.
+      const reader = this.reader;
+      this.reader = undefined;
+      if (reader) await reader.close();
+      await this.writer.run(() => this.main.close());
+    })();
+    return this.closing;
   }
 }

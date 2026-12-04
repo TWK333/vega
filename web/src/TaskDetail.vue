@@ -1,5 +1,5 @@
 <script setup vapor>
-import { computed, ref, watch } from "vue";
+import { computed, defineVaporAsyncComponent, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
 import StepOutput from "./StepOutput.vue";
@@ -7,15 +7,16 @@ import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import TaskAssistCard from "./TaskAssistCard.vue";
 import TaskChainTree from "./TaskChainTree.vue";
-import BrowserView from "./BrowserView.vue";
 import { safeExternalUrl } from "../../shared/task-assist";
 import { formatBeijing } from "../../shared/time";
 import { taskLabel, taskTone, isEnded, planProgress } from "./task-status";
-import { canPreviewHtml, exportResult, exportTitleOf, previewHtml } from "./export-result.js";
+import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
 import { filesArchiveBase } from "./markdown.js";
+const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
 const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, initialView: { type: String, default: "detail" } });
 const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings"]);
-const busy = ref(false), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), settleSelected = ref([]), settling = ref(false), clientId = ref("");
+const busy = ref(false), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), exportWrap = ref(null), settleSelected = ref([]), settling = ref(false), settledIds = ref([]), settleFeedback = ref(""), settleFeedbackError = ref(false), clientId = ref("");
+let settleNoticeTimer = 0;
 const canShowBrowser = computed(() => !!props.canOpenBrowser && !!props.api && !!props.employeeId);
 const activeView = ref(props.initialView === "browser" && canShowBrowser.value ? "browser" : "detail");
 const browserTarget = ref(null), assistDismissed = ref(false);
@@ -25,6 +26,9 @@ watch(() => props.task.id, () => {
   exportOpen.value = false;
   exportError.value = "";
   clientId.value = "";
+  settledIds.value = [];
+  settleFeedback.value = "";
+  settleFeedbackError.value = false;
   activeView.value = props.initialView === "browser" && canShowBrowser.value ? "browser" : "detail";
   browserTarget.value = null;
   assistDismissed.value = false;
@@ -83,24 +87,112 @@ async function completeTaskAssist({ reply }) {
   assistDismissed.value = true;
   activeView.value = "detail";
 }
-watch(suggestions, (rows) => { settleSelected.value = rows.map((item) => item.id); }, { immediate: true });
+watch(suggestions, (rows) => {
+  const done = new Set(settledIds.value);
+  settleSelected.value = rows.filter((item) => !done.has(item.id)).map((item) => item.id);
+}, { immediate: true });
 function toggleSettle(id) {
   settleSelected.value = settleSelected.value.includes(id) ? settleSelected.value.filter((x) => x !== id) : [...settleSelected.value, id];
 }
 async function settleMemories() {
   if (!props.saveMemory || settling.value || !settleSelected.value.length) return;
+  const targets = suggestions.value.filter((row) => settleSelected.value.includes(row.id));
+  if (!targets.length) return;
   settling.value = true;
+  settleFeedback.value = "";
+  settleFeedbackError.value = false;
+  clearTimeout(settleNoticeTimer);
   try {
-    for (const item of suggestions.value.filter((row) => settleSelected.value.includes(row.id))) {
-      await props.saveMemory({
-        id: item.id,
-        claim: item.claim,
-        memoryKind: item.kind,
-        source: "ui",
-      });
+    let settled = [];
+    if (targets.length > 1 && props.api && props.employeeId && !props.groupId) {
+      const rest = targets.slice(0, -1);
+      const last = targets[targets.length - 1];
+      const basePath = `/employees/${encodeURIComponent(props.employeeId)}`;
+      const headResults = await Promise.allSettled(
+        rest.map((item) =>
+          props.api(basePath, "POST", {
+            action: "memory_propose",
+            source: "ui",
+            id: item.id,
+            claim: item.claim,
+            memoryKind: item.kind,
+          }).then(() => item.id),
+        ),
+      );
+      const tailResult = await Promise.allSettled([
+        Promise.resolve(props.saveMemory({
+          id: last.id,
+          claim: last.claim,
+          memoryKind: last.kind,
+          source: "ui",
+        })).then((ok) => {
+          if (ok === false) throw Error("写入失败");
+          return last.id;
+        }),
+      ]);
+      settled = [...headResults, ...tailResult];
+    } else {
+      settled = await Promise.allSettled(
+        targets.map((item) =>
+          Promise.resolve(props.saveMemory({
+            id: item.id,
+            claim: item.claim,
+            memoryKind: item.kind,
+            source: "ui",
+          })).then((ok) => {
+            if (ok === false) throw Error("写入失败");
+            return item.id;
+          }),
+        ),
+      );
     }
+    const okIds = settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
+    const failCount = settled.length - okIds.length;
+    if (okIds.length) {
+      const done = new Set([...settledIds.value, ...okIds]);
+      settledIds.value = [...done];
+      settleSelected.value = settleSelected.value.filter((id) => !done.has(id));
+    }
+    if (failCount === 0) {
+      settleFeedbackError.value = false;
+      settleFeedback.value = `已成功写入 ${okIds.length} 条记忆`;
+    } else if (okIds.length > 0) {
+      settleFeedbackError.value = true;
+      settleFeedback.value = `已写入 ${okIds.length} 条记忆，${failCount} 条写入失败，可重试`;
+    } else {
+      settleFeedbackError.value = true;
+      settleFeedback.value = "记忆写入失败，请重试";
+    }
+    settleNoticeTimer = setTimeout(() => { settleFeedback.value = ""; }, 4500);
   } finally { settling.value = false; }
 }
+function onExportOutside(event) {
+  if (exportOpen.value && exportWrap.value && !exportWrap.value.contains(event.target)) {
+    exportOpen.value = false;
+  }
+}
+function onExportEscape(event) {
+  if (event.key === "Escape" && exportOpen.value) {
+    event.preventDefault();
+    exportOpen.value = false;
+  }
+}
+function detachExportListeners() {
+  document.removeEventListener("pointerdown", onExportOutside, true);
+  window.removeEventListener("keydown", onExportEscape, true);
+}
+watch(exportOpen, (open) => {
+  if (open) {
+    document.addEventListener("pointerdown", onExportOutside, true);
+    window.addEventListener("keydown", onExportEscape, true);
+  } else {
+    detachExportListeners();
+  }
+});
+onBeforeUnmount(() => {
+  clearTimeout(settleNoticeTimer);
+  detachExportListeners();
+});
 const ended = computed(() => isEnded(props.task.status));
 const resumable = computed(() => ["failed", "stopped"].includes(props.task.status));
 const progress = computed(() => planProgress(props.task.plan));
@@ -136,6 +228,7 @@ async function runExport(format) {
   exporting.value = true;
   exportError.value = "";
   try {
+    const { exportResult } = await import("./export-result.js");
     await exportResult(format, { title: exportTitleOf(props.task.title || props.task.text), request: props.task.text, markdown: exportMarkdown.value, archiveBase: archiveBase.value });
     exportOpen.value = false;
   } catch (error) {
@@ -149,6 +242,7 @@ async function runPreview() {
   exporting.value = true;
   exportError.value = "";
   try {
+    const { previewHtml } = await import("./export-result.js");
     await previewHtml({
       title: exportTitleOf(props.task.title || props.task.text),
       request: props.task.text,
@@ -283,7 +377,7 @@ async function renameChainTitle(nextTitle) {
     <section v-if="task.result" class="detail-section">
       <div class="result-head">
         <h3>{{ task.status === 'failed' ? '失败原因' : '结果' }}</h3>
-        <div v-if="canExport" class="result-export">
+        <div v-if="canExport" ref="exportWrap" class="result-export">
           <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出</button>
           <button v-if="canPreview" type="button" class="ghost sm result-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>
           <div v-if="exportOpen" class="result-export-menu" role="menu">
@@ -303,14 +397,18 @@ async function renameChainTitle(nextTitle) {
       <p class="detail-note">勾选跨任务仍有用的稳定主张，确认后写入记忆库。</p>
       <ul class="settle-list">
         <li v-for="item in suggestions" :key="item.id">
-          <label><input type="checkbox" :checked="settleSelected.includes(item.id)" @change="toggleSettle(item.id)" />
+          <label><input type="checkbox" :checked="settleSelected.includes(item.id)" :disabled="settling || settledIds.includes(item.id)" @change="toggleSettle(item.id)" />
             <span class="settle-kind">{{ item.kind }}</span>
             <span>{{ item.claim }}</span>
-            <em v-if="item.status === 'draft'">待确认</em>
+            <em v-if="settledIds.includes(item.id)" class="settled-ok">已写入</em>
+            <em v-else-if="item.status === 'draft'">待确认</em>
           </label>
         </li>
       </ul>
-      <div class="actions"><button type="button" class="primary sm" :disabled="settling || !settleSelected.length" @click="settleMemories">写入所选记忆</button></div>
+      <div class="actions">
+        <button type="button" class="primary sm" :disabled="settling || !settleSelected.length" @click="settleMemories">{{ settling ? '正在写入…' : `写入所选记忆 (${settleSelected.length})` }}</button>
+        <span v-if="settleFeedback" class="settle-feedback" :class="{ err: settleFeedbackError }" role="status">{{ settleFeedback }}</span>
+      </div>
     </section>
 
     <section v-if="task.recovery?.attempts || task.checkpoint" class="detail-section meta-list">
@@ -407,4 +505,7 @@ async function renameChainTitle(nextTitle) {
 .settle-list label { display: flex; gap: 8px; align-items: flex-start; line-height: 1.5; }
 .settle-kind { flex: none; color: var(--muted); font-size: 12px; }
 .settle em { color: var(--warn); font-style: normal; font-size: 12px; }
+.settle em.settled-ok { color: var(--ok); }
+.settle-feedback { color: var(--ok); font-size: 12px; }
+.settle-feedback.err { color: var(--danger); }
 </style>

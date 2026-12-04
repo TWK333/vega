@@ -10,6 +10,74 @@ const SCREENSHOT_NAME = /^(?:[a-f\d]{32}(?:-\d+)?|live-[\w-]+)\.(?:webp|png|jpe?
 const BEFORE = "(^|[\\s：:，、,（【])";
 const AFTER = "(?=$|[\\s，。；！？、）】]|[.,;!?](?=\\s|$))";
 
+// Hoisted module-level regexes so renderInline() never compiles new RegExp instances per line.
+const ARCHIVE_CORE_PATTERN =
+  `(?:\\/api\\/blobs\\/|sqlite:blob\\/)?blob-[a-f\\d]{32}` +
+  `|\\/api\\/files\\/(?:[\\w.%-]+\\/)*[\\w.%-]+\\.(?:webp|png|jpe?g|gif|bmp)` +
+  `|(?:[A-Za-z]:)?(?:\\/[\\w.-]+)+\\/(?:employees|users|views|groups)\\/(?:[\\w.-]+\\/)+[\\w.-]+\\.(?:webp|png|jpe?g|gif|bmp)`;
+const ARCHIVE_URL_RE = new RegExp(`${BEFORE}(${ARCHIVE_CORE_PATTERN})${AFTER}`, "gi");
+const ARCHIVE_URL_WITH_BASE_RE = new RegExp(
+  `${BEFORE}(${ARCHIVE_CORE_PATTERN}|(?:(?:\\.{3}|…)\\/)?(?:[a-f\\d]{32}(?:-\\d+)?|live-[\\w-]+)\\.(?:webp|png|jpe?g))${AFTER}`,
+  "gi",
+);
+const NEVER_MATCH_MENTION_RE = /(?!)()()/gu;
+
+const MAX_MENTION_CACHE = 64;
+const mentionCache = new Map();
+
+const MAX_MARKDOWN_CACHE = 384;
+const MAX_MARKDOWN_CACHE_CHARS = 80_000;
+const markdownCache = new Map();
+
+/** Deterministic content signature for a mentions people list ({ id, name, link? }) for stable downstream caching. */
+export function mentionSignature(people) {
+  if (!Array.isArray(people) || !people.length) return "";
+  let sig = "";
+  for (let i = 0; i < people.length; i++) {
+    const p = people[i];
+    if (!p?.id) continue;
+    const name = String(p.name || "").trim();
+    if (!name) continue;
+    sig += `${p.id}\x1f${name}\x1f${p.link !== false ? "1" : "0"}\x1e`;
+  }
+  return sig;
+}
+
+function resolveMentions(people, sig) {
+  if (!sig) return { pattern: undefined, ids: undefined };
+  const cached = mentionCache.get(sig);
+  if (cached) {
+    mentionCache.delete(sig);
+    mentionCache.set(sig, cached);
+    return cached;
+  }
+  const ids = new Map();
+  for (let i = 0; i < people.length; i++) {
+    const p = people[i];
+    if (!p?.id) continue;
+    const name = String(p.name || "").trim();
+    if (!name) continue;
+    ids.set(name, { id: String(p.id), link: p.link !== false });
+  }
+  const names = [...ids.keys()]
+    .sort((a, b) => b.length - a.length)
+    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  // Longest name first, so "@研发助手处理" finds 研发助手; "@" right after a letter or digit (an email) does not count.
+  const pattern = names.length ? new RegExp(`(^|[^\\p{L}\\p{N}_])@(${names.join("|")})`, "gu") : undefined;
+  const compiled = { pattern, ids };
+  if (mentionCache.size >= MAX_MENTION_CACHE) {
+    const oldest = mentionCache.keys().next().value;
+    if (oldest !== undefined) mentionCache.delete(oldest);
+  }
+  mentionCache.set(sig, compiled);
+  return compiled;
+}
+
+export function clearMarkdownCache() {
+  markdownCache.clear();
+  mentionCache.clear();
+}
+
 /** Task/session files directory as a web prefix, e.g. /api/files/employees/<id>/<taskId> */
 export function filesArchiveBase(employeeId, taskId) {
   if (!employeeId || !taskId) return;
@@ -71,12 +139,10 @@ function imageURL(value) {
  * a group) renders a highlighted mention only.
  */
 let mentionPattern, mentionIds, archiveBase;
-function useMentions(people) {
-  const named = (people || []).filter((p) => p?.id && String(p.name || "").trim());
-  mentionIds = new Map(named.map((p) => [String(p.name).trim(), { id: String(p.id), link: p.link !== false }]));
-  const names = [...mentionIds.keys()].sort((a, b) => b.length - a.length).map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  // Longest name first, so "@研发助手处理" finds 研发助手; "@" right after a letter or digit (an email) does not count.
-  mentionPattern = names.length ? new RegExp(`(^|[^\\p{L}\\p{N}_])@(${names.join("|")})`, "gu") : undefined;
+function useMentions(people, sig) {
+  const resolved = resolveMentions(people, sig);
+  mentionPattern = resolved.pattern;
+  mentionIds = resolved.ids;
 }
 
 function imgTag(url, alt = "存档图片") {
@@ -123,7 +189,7 @@ export function renderInline(text) {
     fragments.push({ html, plain });
     return MARK + (fragments.length - 1) + MARK;
   };
-  const source = String(text).replace(/\u0000/g, "")
+  let source = String(text).replace(/\u0000/g, "")
     .replace(/`([^`\n]+)`/g, (_, code) => {
       const src = inlineCodeImageURL(code);
       return src ? protect(imgTag(src), code) : protect(`<code>${escape(code)}</code>`, code);
@@ -140,24 +206,18 @@ export function renderInline(text) {
     )
     // Older task reports printed archive URLs / Chrome screenshot names instead of Markdown images.
     .replace(
-      new RegExp(
-        `${BEFORE}(` +
-          `(?:\\/api\\/blobs\\/|sqlite:blob\\/)?blob-[a-f\\d]{32}` +
-          `|\\/api\\/files\\/(?:[\\w.%-]+\\/)*[\\w.%-]+\\.(?:webp|png|jpe?g|gif|bmp)` +
-          `|(?:[A-Za-z]:)?(?:\\/[\\w.-]+)+\\/(?:employees|users|views|groups)\\/(?:[\\w.-]+\\/)+[\\w.-]+\\.(?:webp|png|jpe?g|gif|bmp)` +
-          (archiveBase ? `|(?:(?:\\.{3}|…)\\/)?(?:[a-f\\d]{32}(?:-\\d+)?|live-[\\w-]+)\\.(?:webp|png|jpe?g)` : "") +
-        `)${AFTER}`,
-        "gi",
-      ),
+      archiveBase ? ARCHIVE_URL_WITH_BASE_RE : ARCHIVE_URL_RE,
       (match, prefix, url) => {
         const src = imageURL(url);
         return src ? prefix + protect(imgTag(src), url) : match;
       },
-    )
-    .replace(mentionPattern || /(?!)()()/gu, (match, prefix, name) => {
+    );
+  if (mentionPattern && source.includes("@")) {
+    source = source.replace(mentionPattern || NEVER_MATCH_MENTION_RE, (match, prefix, name) => {
       const { id, link } = mentionIds.get(name);
       return prefix + protect(link ? `<a class="mention" href="/employees/${encodeURIComponent(id)}" data-employee="${escape(id)}">@${escape(name)}</a>` : `<span class="mention">@${escape(name)}</span>`, "@" + name);
     });
+  }
   const escaped = escape(source)
     .replace(
       /\[([^\]\n]+)\]\((https?:\/\/[^\s)\u0000]+|\/preview\/pv-[a-f\d]{32}(?:\/[^\s)\u0000]*)?)\)/g,
@@ -199,13 +259,94 @@ function tableRow(line) {
   if (cells.length) return cells.map((cell) => cell.trim());
 }
 
+/**
+ * Split streaming Markdown into immutable closed prefix blocks and an active tail block.
+ * Every boundary matches renderBlocks() flush points (closed fenced code blocks or blank lines outside fences)
+ * so settled prefix DOM nodes stay mounted while only the active tail updates.
+ */
+export function splitStreamingMarkdown(text) {
+  const normalized = String(text || "").replace(/\r\n?/g, "\n");
+  if (!normalized) return { settled: [], tail: "" };
+  const lines = normalized.split("\n");
+  const settled = [];
+  let blockStart = 0;
+  let inFence = false;
+
+  const pushChunk = (start, end) => {
+    if (end <= start) return;
+    let hasContent = false;
+    for (let k = start; k < end; k++) {
+      if (lines[k].trim()) { hasContent = true; break; }
+    }
+    if (hasContent) settled.push(lines.slice(start, end).join("\n"));
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!inFence) {
+      if (/^\s*```/.test(line)) {
+        if (i < lines.length - 1) {
+          pushChunk(blockStart, i);
+          blockStart = i;
+        }
+        inFence = true;
+        continue;
+      }
+      if (!line.trim() && i < lines.length - 1) {
+        pushChunk(blockStart, i);
+        blockStart = i + 1;
+      }
+    } else if (/^\s*```/.test(line) && i < lines.length - 1) {
+      inFence = false;
+      pushChunk(blockStart, i + 1);
+      blockStart = i + 1;
+    }
+  }
+
+  const tail = lines.slice(blockStart).join("\n");
+  return { settled, tail };
+}
+
 // shortcut: chat-oriented Markdown subset (no raw HTML or reference-style images);
 // upgrade to a full parser if richer message formatting is required.
 export function renderMarkdown(text, options = {}) {
-  useMentions(options.mentions);
-  archiveBase = options.archiveBase || undefined;
-  try { return renderBlocks(text); } finally { useMentions(); archiveBase = undefined; }
+  const str = String(text || "");
+  if (!str) return { html: "", codes: [] };
+  const base = options.archiveBase || "";
+  const sig = typeof options.mentionSig === "string" ? options.mentionSig : mentionSignature(options.mentions);
+  const useCache = !options.streaming && str.length <= MAX_MARKDOWN_CACHE_CHARS;
+  const cacheKey = useCache ? `${sig.length}:${sig}|${base.length}:${base}|${str}` : "";
+
+  if (useCache) {
+    const hit = markdownCache.get(cacheKey);
+    if (hit) {
+      markdownCache.delete(cacheKey);
+      markdownCache.set(cacheKey, hit);
+      return hit;
+    }
+  }
+
+  useMentions(options.mentions, sig);
+  archiveBase = base || undefined;
+  let result;
+  try {
+    result = renderBlocks(str);
+  } finally {
+    mentionPattern = undefined;
+    mentionIds = undefined;
+    archiveBase = undefined;
+  }
+
+  if (useCache) {
+    if (markdownCache.size >= MAX_MARKDOWN_CACHE) {
+      const oldest = markdownCache.keys().next().value;
+      if (oldest !== undefined) markdownCache.delete(oldest);
+    }
+    markdownCache.set(cacheKey, result);
+  }
+  return result;
 }
+
 function renderBlocks(text) {
   const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n"),
     html = [],

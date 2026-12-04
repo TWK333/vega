@@ -1,8 +1,8 @@
 import { readFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
-import { zipSync, strToU8 } from "fflate";
-import { assert } from "./util";
+import { strToU8 } from "fflate";
+import { assert, zipAsync } from "./util";
 
 /**
  * 客户端安装包：站点自带的客户端 exe + 一份 instance.json 打成一个 ZIP。
@@ -50,7 +50,7 @@ export async function clientPackage(name: string, origin: string) {
     try {
       const binary = await readFile(path);
       const instance = JSON.stringify({ origin, downloadedAt: Date.now() }, null, 2) + "\n";
-      const body = Buffer.from(zipSync({ [name]: new Uint8Array(binary), "instance.json": strToU8(instance) }, { level: 1 }));
+      const body = await zipAsync({ [name]: new Uint8Array(binary), "instance.json": strToU8(instance) }, { level: 1 });
       cache.set(key, body);
       while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value!);
       return body;

@@ -14,8 +14,10 @@ let mcpSeq = 0;
 const blankMcp = (name = "", json = "", savedName = "", oauth = null) => ({ id: ++mcpSeq, name, json, savedName, savedJson: savedName ? json : "", oauth });
 const canEdit = ref(false), skills = ref([]), servers = ref([]), mcpItems = ref([blankMcp()]), busy = ref(false), testingAll = ref(false), upload = ref(null), replace = ref(false), detail = ref(null);
 const mcpStates = ref({});
+const OAUTH_POLL_INTERVAL_MS = 1500;
+const OAUTH_POLL_TIMEOUT_MS = 10 * 60 * 1000;
 const oauthPending = ref({});
-const oauthTimers = new Map();
+const oauthTimers = new Map(); // name -> { timer, state, deadline, inFlight }
 const base = `/employees/${props.employeeId}`;
 let disposed = false;
 const confirm = window.confirm.bind(window);
@@ -271,9 +273,9 @@ async function testAllMcp({ silent = false } = {}) {
   }
 }
 function stopOAuthPoll(name) {
-  const timer = oauthTimers.get(name);
-  if (timer) {
-    clearInterval(timer);
+  const entry = oauthTimers.get(name);
+  if (entry) {
+    clearTimeout(entry.timer);
     oauthTimers.delete(name);
   }
   if (oauthPending.value[name]) {
@@ -292,19 +294,60 @@ async function syncOAuthEntry(name) {
 async function pollOAuthOnce(name, state) {
   try {
     const res = await props.api(base + "/mcp/oauth/status/" + encodeURIComponent(state));
-    if (disposed) return;
+    if (disposed) return "stopped";
     if (res.status === "completed") {
       stopOAuthPoll(name);
       await syncOAuthEntry(name);
       emit("notice", `MCP「${name}」已完成 OAuth 授权`);
       void testSingleMcp(name, { silent: true });
+      return "done";
     } else if (res.status === "failed" || res.status === "expired") {
       stopOAuthPoll(name);
       const reason = res.error || (res.status === "expired" ? "授权链接已过期，请重新发起" : "OAuth 授权失败");
       mcpStates.value = { ...mcpStates.value, [name]: { status: "failed", message: reason } };
       emit("error", `MCP「${name}」OAuth 授权未完成：${reason}`);
+      return "done";
     }
-  } catch { /* 轮询短暂网络抖动忽略，下一次继续 */ }
+    return "pending";
+  } catch {
+    /* 轮询短暂网络抖动忽略，下一次继续 */
+    return "pending";
+  }
+}
+function scheduleOAuthPoll(name, delay = OAUTH_POLL_INTERVAL_MS) {
+  const entry = oauthTimers.get(name);
+  if (!entry || disposed) return;
+  clearTimeout(entry.timer);
+  entry.timer = 0;
+  if (Date.now() >= entry.deadline) {
+    stopOAuthPoll(name);
+    const reason = "OAuth 授权等待已超过 10 分钟，请重新发起";
+    mcpStates.value = { ...mcpStates.value, [name]: { status: "failed", message: reason } };
+    emit("error", `MCP「${name}」${reason}`);
+    return;
+  }
+  if (typeof document !== "undefined" && document.hidden) return;
+  entry.timer = setTimeout(() => {
+    entry.timer = 0;
+    void runOAuthPoll(name);
+  }, delay);
+}
+async function runOAuthPoll(name) {
+  const entry = oauthTimers.get(name);
+  if (!entry || disposed || entry.inFlight) return;
+  if (Date.now() >= entry.deadline) {
+    scheduleOAuthPoll(name, 0);
+    return;
+  }
+  entry.inFlight = true;
+  try {
+    const outcome = await pollOAuthOnce(name, entry.state);
+    if (outcome === "pending" && !disposed && oauthTimers.get(name) === entry) {
+      scheduleOAuthPoll(name, OAUTH_POLL_INTERVAL_MS);
+    }
+  } finally {
+    entry.inFlight = false;
+  }
 }
 async function startOAuth(item, force = false) {
   const name = item.savedName;
@@ -324,8 +367,13 @@ async function startOAuth(item, force = false) {
       oauthPending.value = { ...oauthPending.value, [name]: { state: res.state, authorizationUrl: res.authorizationUrl } };
       const opened = window.open(res.authorizationUrl, "_blank", "noopener");
       if (!opened) emit("notice", "浏览器拦截了弹窗，请点击下方「打开授权页」继续");
-      const timer = setInterval(() => void pollOAuthOnce(name, res.state), 1500);
-      oauthTimers.set(name, timer);
+      oauthTimers.set(name, {
+        timer: 0,
+        state: res.state,
+        deadline: Date.now() + OAUTH_POLL_TIMEOUT_MS,
+        inFlight: false,
+      });
+      scheduleOAuthPoll(name, OAUTH_POLL_INTERVAL_MS);
     }
   } catch (e) {
     if (disposed) return;
@@ -347,13 +395,36 @@ async function revokeOAuth(item) {
     emit("notice", `已清除 MCP「${name}」的 OAuth 授权`);
   });
 }
+function resumePendingOAuth() {
+  if (disposed || (typeof document !== "undefined" && document.hidden)) return;
+  for (const [name, entry] of [...oauthTimers.entries()]) {
+    clearTimeout(entry.timer);
+    entry.timer = 0;
+    void runOAuthPoll(name);
+  }
+}
 function onWindowFocus() {
-  for (const [name, pending] of Object.entries(oauthPending.value)) {
-    if (pending?.state) void pollOAuthOnce(name, pending.state);
+  resumePendingOAuth();
+}
+function onVisibilityChange() {
+  if (!document.hidden) resumePendingOAuth();
+  else {
+    for (const entry of oauthTimers.values()) {
+      clearTimeout(entry.timer);
+      entry.timer = 0;
+    }
+  }
+}
+function onWindowKeydown(event) {
+  if (event.key === "Escape" && detail.value && !event.defaultPrevented) {
+    event.preventDefault();
+    detail.value = null;
   }
 }
 onMounted(() => {
   window.addEventListener("focus", onWindowFocus);
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("keydown", onWindowKeydown);
   void run(async () => {
     const value = await refreshSkills();
     if (value?.canEdit) loadMcp(value.mcp);
@@ -362,7 +433,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposed = true;
   window.removeEventListener("focus", onWindowFocus);
-  for (const timer of oauthTimers.values()) clearInterval(timer);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+  window.removeEventListener("keydown", onWindowKeydown);
+  for (const entry of oauthTimers.values()) clearTimeout(entry.timer);
   oauthTimers.clear();
 });
 </script>

@@ -1,8 +1,10 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { promisify } from "node:util";
-import { existsSync } from "node:fs";
+import fs from "node:fs";
 import { resolve } from "node:path";
+
 const exec = promisify(execFile);
+
 export type Presence = {
   available: boolean;
   locked: boolean;
@@ -11,18 +13,31 @@ export type Presence = {
   reason?: string;
   sampledAt?: number;
 };
-export function windowsShell() {
-  return (
-    process.env.VEGA_POWERSHELL ||
-    (process.env.PATH || "")
-      .split(";")
-      .map((path) => resolve(path, "pwsh.exe"))
-      .find(existsSync) ||
-    "powershell.exe"
-  );
+
+let cachedShell: { path: string; bin: string } | undefined;
+
+export function resetWindowsShellCache() {
+  cachedShell = undefined;
 }
+
+export function windowsShell(): string {
+  if (process.env.VEGA_POWERSHELL) return process.env.VEGA_POWERSHELL;
+  const pathEnv = process.env.PATH || "";
+  if (cachedShell && cachedShell.path === pathEnv) return cachedShell.bin;
+  const bin =
+    pathEnv
+      .split(";")
+      .filter(Boolean)
+      .map((dir) => resolve(dir, "pwsh.exe"))
+      .find((candidate) => fs.existsSync(candidate)) || "powershell.exe";
+  cachedShell = { path: pathEnv, bin };
+  return bin;
+}
+
 // Read-only OS metadata. No desktop activation, synthetic input or UI automation.
-const windowsScript = `$ErrorActionPreference='Stop'
+// Persistent line-oriented loop: compiles the small user32.dll P/Invoke wrapper once per worker lifetime
+// and answers each newline-delimited request id with one compact JSON line.
+const windowsLoopScript = `$ErrorActionPreference='Stop'
 Add-Type -TypeDefinition @'
 using System;using System.Runtime.InteropServices;using System.Text;
 public static class VegaPresence {
@@ -35,7 +50,262 @@ public static class VegaPresence {
  public static bool Locked(){var desktop=OpenInputDesktop(0,false,1);if(desktop==IntPtr.Zero)return true;try{var name=new StringBuilder(256);uint needed;if(!GetUserObjectInformation(desktop,2,name,512,out needed))return true;return !String.Equals(name.ToString(),"Default",StringComparison.OrdinalIgnoreCase);}finally{CloseDesktop(desktop);}}
 }
 '@
-$sampled=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();$idle=[VegaPresence]::Idle();[pscustomobject]@{sampledAt=$sampled;available=($idle -ge 0);locked=[VegaPresence]::Locked();idleMs=[Math]::Max(0,$idle);source='win32'}|ConvertTo-Json -Compress`;
+try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ($line -eq 'quit') { break }
+  $sampled=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $idle=[VegaPresence]::Idle()
+  $out=[pscustomobject]@{id=$line;sampledAt=$sampled;available=($idle -ge 0);locked=[VegaPresence]::Locked();idleMs=[Math]::Max(0,$idle);source='win32'}|ConvertTo-Json -Compress
+  [Console]::Out.WriteLine($out)
+  [Console]::Out.Flush()
+}`;
+
+export type PresenceWorkerOptions = {
+  command: () => string;
+  args?: string[];
+  startupTimeoutMs?: number;
+  queryTimeoutMs?: number;
+  idleShutdownMs?: number;
+};
+
+type PendingQuery = {
+  id: string;
+  resolve: (value: Presence) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+export class PersistentPresenceWorker {
+  private child?: ChildProcessWithoutNullStreams;
+  private childCommand = "";
+  private warmed = false;
+  private buffer = "";
+  private nextId = 0;
+  private pending?: PendingQuery;
+  private inflight?: Promise<Presence>;
+  private idleTimer?: ReturnType<typeof setTimeout>;
+  private spawnCount = 0;
+
+  constructor(private options: PresenceWorkerOptions) {}
+
+  get spawns() {
+    return this.spawnCount;
+  }
+
+  get pid() {
+    return this.child?.pid;
+  }
+
+  query(): Promise<Presence> {
+    if (this.inflight) return this.inflight;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+    const run = this.queryWithRetry().finally(() => {
+      if (this.inflight === run) this.inflight = undefined;
+      this.armIdleShutdown();
+    });
+    this.inflight = run;
+    return run;
+  }
+
+  private async queryWithRetry(): Promise<Presence> {
+    const cmd = this.options.command();
+    if (this.child && this.childCommand !== cmd) this.close();
+    const wasWarm = !!this.child && this.warmed;
+    try {
+      return await this.sendOnce(cmd);
+    } catch (error) {
+      this.close();
+      // If a previously healthy resident worker crashed/exited mid-query, respawn once transparently.
+      if (!wasWarm) throw error;
+      return await this.sendOnce(this.options.command());
+    }
+  }
+
+  private ensureChild(cmd: string): ChildProcessWithoutNullStreams {
+    if (
+      this.child &&
+      this.child.exitCode === null &&
+      !this.child.killed &&
+      this.child.stdin.writable
+    ) {
+      return this.child;
+    }
+    this.close();
+    const args = this.options.args ?? [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      windowsLoopScript,
+    ];
+    const child = spawn(cmd, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    this.spawnCount++;
+    this.child = child;
+    this.childCommand = cmd;
+    this.warmed = false;
+    this.buffer = "";
+    // Keep the resident process from blocking clean Node shutdown when idle; active queries hold a ref'd timer.
+    child.unref();
+    (child.stdin as any)?.unref?.();
+    (child.stdout as any)?.unref?.();
+    (child.stderr as any)?.unref?.();
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => this.onStdout(child, chunk));
+    child.stderr.on("data", () => {});
+    child.stdin.on("error", () => {});
+    child.on("error", (err) => this.failChild(child, err instanceof Error ? err : Error(String(err))));
+    child.on("exit", (code, signal) =>
+      this.failChild(child, Error(`Presence worker exited (${code ?? signal ?? "unknown"})`)),
+    );
+    return child;
+  }
+
+  private sendOnce(cmd: string): Promise<Presence> {
+    const child = this.ensureChild(cmd);
+    const id = String(++this.nextId);
+    const timeoutMs = this.warmed
+      ? (this.options.queryTimeoutMs ?? 3000)
+      : (this.options.startupTimeoutMs ?? 6000);
+    return new Promise<Presence>((resolveQuery, rejectQuery) => {
+      const timer = setTimeout(() => {
+        if (this.pending?.id !== id) return;
+        this.pending = undefined;
+        this.close();
+        rejectQuery(Error("Presence worker query timed out"));
+      }, timeoutMs);
+      this.pending = { id, resolve: resolveQuery, reject: rejectQuery, timer };
+      try {
+        child.stdin.write(id + "\n");
+      } catch (err: any) {
+        clearTimeout(timer);
+        if (this.pending?.id === id) this.pending = undefined;
+        this.close();
+        rejectQuery(err instanceof Error ? err : Error(String(err)));
+      }
+    });
+  }
+
+  private onStdout(child: ChildProcessWithoutNullStreams, chunk: string) {
+    if (child !== this.child) return;
+    this.buffer += chunk;
+    if (this.buffer.length > 65536) {
+      this.failChild(child, Error("Presence worker stdout overflow"));
+      return;
+    }
+    let idx: number;
+    while ((idx = this.buffer.indexOf("\n")) >= 0) {
+      const line = this.buffer.slice(0, idx).replace(/\r$/, "").trim();
+      this.buffer = this.buffer.slice(idx + 1);
+      if (!line || !line.startsWith("{")) continue;
+      let parsed: any;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        this.failChild(child, Error("Invalid system presence JSON"));
+        return;
+      }
+      const pending = this.pending;
+      if (!pending) continue;
+      if (parsed.id !== undefined && String(parsed.id) !== pending.id) continue;
+      if (typeof parsed.idleMs !== "number" || typeof parsed.locked !== "boolean") {
+        this.failChild(child, Error("Invalid system presence response"));
+        return;
+      }
+      this.pending = undefined;
+      clearTimeout(pending.timer);
+      this.warmed = true;
+      const presence: Presence = {
+        available: typeof parsed.available === "boolean" ? parsed.available : parsed.idleMs >= 0,
+        locked: parsed.locked,
+        idleMs: Math.max(0, parsed.idleMs),
+        source: typeof parsed.source === "string" ? parsed.source : "win32",
+        ...(typeof parsed.sampledAt === "number" ? { sampledAt: parsed.sampledAt } : {}),
+        ...(typeof parsed.reason === "string" ? { reason: parsed.reason } : {}),
+      };
+      pending.resolve(presence);
+    }
+  }
+
+  private failChild(child: ChildProcessWithoutNullStreams, error: Error) {
+    if (child !== this.child) return;
+    const pending = this.pending;
+    this.pending = undefined;
+    if (pending) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.close();
+  }
+
+  private armIdleShutdown() {
+    const idleMs = this.options.idleShutdownMs ?? 5 * 60 * 1000;
+    if (!this.child || idleMs <= 0) return;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (!this.pending && !this.inflight) this.close();
+    }, idleMs);
+    this.idleTimer.unref?.();
+  }
+
+  close() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+    const pending = this.pending;
+    this.pending = undefined;
+    if (pending) {
+      clearTimeout(pending.timer);
+      pending.reject(Error("Presence worker closed"));
+    }
+    const child = this.child;
+    this.child = undefined;
+    this.childCommand = "";
+    this.warmed = false;
+    this.buffer = "";
+    if (child) {
+      try {
+        if (child.stdin.writable) child.stdin.end("quit\n");
+      } catch {}
+      try {
+        if (child.exitCode === null && !child.killed) child.kill();
+      } catch {}
+    }
+  }
+}
+
+let windowsWorker: PersistentPresenceWorker | undefined;
+let exitHookRegistered = false;
+
+function getWindowsWorker(): PersistentPresenceWorker {
+  if (!windowsWorker) {
+    windowsWorker = new PersistentPresenceWorker({
+      command: windowsShell,
+      startupTimeoutMs: 6000,
+      queryTimeoutMs: 3000,
+      idleShutdownMs: 5 * 60 * 1000,
+    });
+    if (!exitHookRegistered) {
+      exitHookRegistered = true;
+      process.once("exit", () => {
+        windowsWorker?.close();
+      });
+    }
+  }
+  return windowsWorker;
+}
+
+export function closeWindowsPresenceWorker() {
+  windowsWorker?.close();
+  windowsWorker = undefined;
+}
+
 export function linuxPresence(text: string, now = Date.now()): Presence {
   const values = Object.fromEntries(
     text
@@ -61,6 +331,7 @@ export function linuxPresence(text: string, now = Date.now()): Presence {
     source: "loginctl",
   };
 }
+
 export function isolatedBrowserPresence(
   platform: string,
   mode: string | undefined,
@@ -79,6 +350,7 @@ export function isolatedBrowserPresence(
       "Dedicated private browser only; this does not report host desktop state",
   };
 }
+
 export async function systemPresence(): Promise<Presence> {
   const isolated = isolatedBrowserPresence(
     process.platform,
@@ -87,15 +359,7 @@ export async function systemPresence(): Promise<Presence> {
   if (isolated) return isolated;
   try {
     if (process.platform === "win32") {
-      const { stdout } = await exec(
-        windowsShell(),
-        ["-NoProfile", "-NonInteractive", "-Command", windowsScript],
-        { timeout: 6000, maxBuffer: 65536, windowsHide: true },
-      );
-      const value = JSON.parse(stdout);
-      if (typeof value.idleMs !== "number" || typeof value.locked !== "boolean")
-        throw Error("Invalid system presence response");
-      return value;
+      return await getWindowsWorker().query();
     }
     if (process.platform === "darwin") {
       const [idle, lock] = await Promise.all([

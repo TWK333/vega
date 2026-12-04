@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { Db, Sqlite, type Dialect } from "./db";
-import { cloudEnabled, cloudFor, within } from "./cloud";
+import { cloudEnabled, cloudFor, within, type CloudRuntime } from "./cloud";
 import { Files } from "./files";
 import type { FileRef } from "./attachments";
 import type { PreviewRef } from "./previews";
@@ -179,9 +179,16 @@ const EXTRA_INDEXES: ReadonlyArray<readonly [name: string, table: string, sql: s
   ["sessions_task_updated", "sessions", "CREATE INDEX sessions_task_updated ON sessions(task,updated)"],
   ["sessions_plain_updated", "sessions", "CREATE INDEX sessions_plain_updated ON sessions(employee,task,updated)"],
   ["employee_tasks_employee_created", "employee_tasks", "CREATE INDEX employee_tasks_employee_created ON employee_tasks(employee,created,seq)"],
+  ["employee_tasks_employee_active_status", "employee_tasks", "CREATE INDEX employee_tasks_employee_active_status ON employee_tasks(employee,active,status)"],
+  ["employee_tasks_employee_active_created", "employee_tasks", "CREATE INDEX employee_tasks_employee_active_created ON employee_tasks(employee,active,created,seq)"],
+  ["employee_tasks_employee_schedule", "employee_tasks", "CREATE INDEX employee_tasks_employee_schedule ON employee_tasks(employee,has_schedule,created,seq)"],
+  ["employee_tasks_employee_chain", "employee_tasks", "CREATE INDEX employee_tasks_employee_chain ON employee_tasks(employee,chain_id,created,seq)"],
+  ["employee_tasks_group_employee", "employee_tasks", "CREATE INDEX employee_tasks_group_employee ON employee_tasks(group_id,employee,created,seq)"],
   ["web_sessions_expires", "web_sessions", "CREATE INDEX web_sessions_expires ON web_sessions(expiresAt)"],
   ["web_sessions_user_created", "web_sessions", "CREATE INDEX web_sessions_user_created ON web_sessions(userId,createdAt)"],
   ["token_usage_at", "token_usage", "CREATE INDEX token_usage_at ON token_usage(at)"],
+  ["token_usage_user_task_emp", "token_usage", "CREATE INDEX token_usage_user_task_emp ON token_usage(user,at,task,employee)"],
+  ["token_usage_at_user_task_emp", "token_usage", "CREATE INDEX token_usage_at_user_task_emp ON token_usage(at,user,task,employee)"],
 ];
 function schema(d: Dialect) {
   const my = d === "mysql", K = my ? "VARCHAR(255)" : "TEXT", T = my ? "LONGTEXT" : "TEXT", I = my ? "BIGINT" : "INTEGER";
@@ -195,7 +202,7 @@ function schema(d: Dialect) {
     "CREATE INDEX sessions_source ON sessions(source)",
     "CREATE INDEX sessions_updated ON sessions(updated DESC)",
     // seq keeps insertion order for tasks created in the same millisecond.
-    `CREATE TABLE employee_tasks(seq ${auto},id ${K} NOT NULL UNIQUE,employee ${K} NOT NULL,active ${I} NOT NULL,created ${I} NOT NULL,data ${T} NOT NULL)`,
+    `CREATE TABLE employee_tasks(seq ${auto},id ${K} NOT NULL UNIQUE,employee ${K} NOT NULL,active ${I} NOT NULL,created ${I} NOT NULL,data ${T} NOT NULL,status ${K},group_id ${K},chain_id ${K},has_schedule ${I} NOT NULL DEFAULT 0)`,
     "CREATE INDEX employee_tasks_employee ON employee_tasks(employee,active,created)",
     `CREATE TABLE employee_runs(id ${auto},employee ${K} NOT NULL,task ${K} NOT NULL,data ${T} NOT NULL)`,
     "CREATE INDEX employee_runs_employee ON employee_runs(employee,id)",
@@ -212,7 +219,7 @@ function schema(d: Dialect) {
     `CREATE TABLE blob_access(blob_id ${K} NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,session ${K} NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(blob_id,session))`,
     "CREATE INDEX blob_access_session ON blob_access(session)",
     `CREATE TABLE blob_user_access(blob_id ${K} NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,user ${K} NOT NULL REFERENCES web_users(id) ON DELETE CASCADE,PRIMARY KEY(blob_id,user))`,
-    `CREATE TABLE token_usage(id ${auto},user ${K} NOT NULL,at ${I} NOT NULL,data ${T} NOT NULL)`,
+    `CREATE TABLE token_usage(id ${auto},user ${K} NOT NULL,at ${I} NOT NULL,data ${T} NOT NULL,task ${K},employee ${K})`,
     "CREATE INDEX token_usage_user ON token_usage(user,at)",
     ...EXTRA_INDEXES.map(([, , sql]) => sql),
   ].map((statement) => (statement.startsWith("CREATE TABLE") ? statement + table : statement));
@@ -264,6 +271,54 @@ const BLOB_WORKSPACE_MAX_BYTES = 60 * 1024 * 1024;
 export type BlobDiskRef =
   | { store: "files"; size: number }
   | { store: "workspace"; path: string; root: string; size: number; owner?: string };
+export type FileStreamSource =
+  | { kind: "local"; path: string; size: number }
+  | { kind: "cloud"; cloud: CloudRuntime; path: string; size: number };
+export type BlobStreamSource =
+  | (FileStreamSource & { mime: string })
+  | { kind: "buffer"; mime: string; size: number; data: Buffer };
+export type EmployeeTaskMeta = {
+  status?: string;
+  groupId?: string | null;
+  chainId?: string | null;
+  hasSchedule?: boolean;
+};
+export type EmployeeTaskCounts = {
+  activeTasks: number;
+  runningTasks: number;
+  inProgressTasks: number;
+  attentionTasks: number;
+  waitingTasks: number;
+};
+function extractTaskMeta(data: string, meta?: EmployeeTaskMeta) {
+  if (meta) {
+    return {
+      status: typeof meta.status === "string" ? meta.status : "",
+      groupId: meta.groupId || null,
+      chainId: meta.chainId || null,
+      hasSchedule: meta.hasSchedule ? 1 : 0,
+    };
+  }
+  try {
+    const parsed = JSON.parse(data);
+    return {
+      status: typeof parsed?.status === "string" ? parsed.status : "",
+      groupId: typeof parsed?.group?.groupId === "string" && parsed.group.groupId ? parsed.group.groupId : null,
+      chainId: typeof parsed?.chainId === "string" && parsed.chainId ? parsed.chainId : null,
+      hasSchedule: parsed?.schedule ? 1 : 0,
+    };
+  } catch {
+    return { status: "", groupId: null, chainId: null, hasSchedule: 0 };
+  }
+}
+const emptyTaskCounts = (): EmployeeTaskCounts => ({ activeTasks: 0, runningTasks: 0, inProgressTasks: 0, attentionTasks: 0, waitingTasks: 0 });
+function accumulateTaskCount(counts: EmployeeTaskCounts, status: string, n: number) {
+  counts.activeTasks += n;
+  if (status === "running") counts.runningTasks += n;
+  if (status === "running" || status === "recovering") counts.inProgressTasks += n;
+  else if (status === "waiting" || status === "approval") counts.attentionTasks += n;
+  else counts.waitingTasks += n;
+}
 export function parseBlobRef(data: Uint8Array | Buffer | undefined): BlobDiskRef | undefined {
   if (!data || data.length <= BLOB_REF_PREFIX.length || data.length > 4096) return undefined;
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
@@ -280,6 +335,8 @@ export class Store {
   files: Files;
   private rowCache = new Map<string, { max: number; rows: Readonly<Message>[] }>();
   private tokenUsageReady = false;
+  private tokenUsageInit?: Promise<void>;
+  private defaultDeletedCache?: boolean;
   private constructor(readonly db: Db, files: string, private temporary: boolean, fallbackFiles: readonly string[] = []) {
     this.files = new Files(files, fallbackFiles);
   }
@@ -316,6 +373,7 @@ export class Store {
     if (tables) {
       const version = await this.db.get("SELECT value FROM settings WHERE name='schema'").catch(() => undefined);
       assert(version && Number(version.value) === SCHEMA, "Not a supported Vega database; existing data left unchanged");
+      await this.ensureEmployeeTaskColumns();
       await this.ensureTokenUsageTable();
       await this.ensureIndexes();
       return;
@@ -325,6 +383,40 @@ export class Store {
       await this.db.run("INSERT INTO settings VALUES(?,?)", ["schema", String(SCHEMA)]);
     });
     this.tokenUsageReady = true;
+  }
+  private async tableColumns(table: string): Promise<Set<string>> {
+    if (this.db.dialect === "sqlite") {
+      const rows = (await this.db.all(`PRAGMA table_info(${table})`)) as { name: string }[];
+      return new Set(rows.map((r) => String(r.name || "").toLowerCase()));
+    }
+    const rows = (await this.db.all(
+      "SELECT column_name name FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=?",
+      [table],
+    )) as { name: string }[];
+    return new Set(rows.map((r) => String(r.name || "").toLowerCase()));
+  }
+  private async ensureEmployeeTaskColumns() {
+    const cols = await this.tableColumns("employee_tasks");
+    const my = this.db.dialect === "mysql", K = my ? "VARCHAR(255)" : "TEXT", I = my ? "BIGINT" : "INTEGER";
+    if (!cols.has("status")) await this.db.exec(`ALTER TABLE employee_tasks ADD COLUMN status ${K}`);
+    if (!cols.has("group_id")) await this.db.exec(`ALTER TABLE employee_tasks ADD COLUMN group_id ${K}`);
+    if (!cols.has("chain_id")) await this.db.exec(`ALTER TABLE employee_tasks ADD COLUMN chain_id ${K}`);
+    if (!cols.has("has_schedule")) await this.db.exec(`ALTER TABLE employee_tasks ADD COLUMN has_schedule ${I} NOT NULL DEFAULT 0`);
+    // Idempotently backfill legacy rows where status IS NULL (live writes always store a string, "" if absent).
+    for (;;) {
+      const batch = (await this.db.all("SELECT id,data FROM employee_tasks WHERE status IS NULL LIMIT 500")) as { id: string; data: string }[];
+      if (!batch.length) break;
+      await this.db.transaction(async () => {
+        for (const row of batch) {
+          const meta = extractTaskMeta(row.data);
+          await this.db.run(
+            "UPDATE employee_tasks SET status=?,group_id=?,chain_id=?,has_schedule=? WHERE id=?",
+            [meta.status, meta.groupId, meta.chainId, meta.hasSchedule, row.id],
+          );
+        }
+      });
+      if (batch.length < 500) break;
+    }
   }
   private async ensureIndexes() {
     if (this.db.dialect === "sqlite") {
@@ -367,13 +459,39 @@ export class Store {
     return (this.db.dialect === "sqlite" ? "json_array_length" : "JSON_LENGTH") + `(data,'${path}')`;
   }
   async get<T>(key: string, fallback: T): Promise<T> {
+    if (key === "employee:default-deleted" && !this.db.inTransaction && this.defaultDeletedCache !== undefined) {
+      return this.defaultDeletedCache as T;
+    }
     const row = await this.one("SELECT value FROM settings WHERE name=?", key);
-    return row ? JSON.parse(row.value) : structuredClone(fallback);
+    const result = row ? JSON.parse(row.value) : structuredClone(fallback);
+    if (key === "employee:default-deleted" && !this.db.inTransaction) {
+      this.defaultDeletedCache = Boolean(result);
+    }
+    return result;
   }
   async put(key: string, value: any) {
     await this.run("INSERT INTO settings VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", key, JSON.stringify(value));
+    if (key === "employee:default-deleted") {
+      if (this.db.inTransaction) {
+        this.defaultDeletedCache = undefined;
+        const next = Boolean(value);
+        this.afterCommit(() => { this.defaultDeletedCache = next; });
+      } else {
+        this.defaultDeletedCache = Boolean(value);
+      }
+    }
   }
-  async unset(key: string) { await this.run("DELETE FROM settings WHERE name=?", key); }
+  async unset(key: string) {
+    await this.run("DELETE FROM settings WHERE name=?", key);
+    if (key === "employee:default-deleted") {
+      if (this.db.inTransaction) {
+        this.defaultDeletedCache = undefined;
+        this.afterCommit(() => { this.defaultDeletedCache = false; });
+      } else {
+        this.defaultDeletedCache = false;
+      }
+    }
+  }
   async objects<T = any>(kind: string): Promise<T[]> {
     return (await this.all("SELECT data FROM objects WHERE kind=?", kind)).map((r) => JSON.parse(r.data));
   }
@@ -496,6 +614,84 @@ export class Store {
     const data = await this.readBlobFromRef(key, ref);
     if (!data) return undefined;
     return { mime: row.mime, data };
+  }
+  /** Resolve a disk/cloud archive file path + size for streaming Range reads without buffering into memory. */
+  async resolveArchiveFileSource(path: string, ownerId?: string): Promise<FileStreamSource | undefined> {
+    const primary = resolve(this.files.root);
+    const full = resolve(path);
+    const rel = full.startsWith(primary + sep) ? relative(primary, full) : undefined;
+    if (rel && cloudEnabled() && ownerId) {
+      const cloud = cloudFor({ ownerId });
+      if (cloud) {
+        const wsRoot = join((await cloud.identity()).cwd, ".vega-files");
+        const candidate = resolve(wsRoot, rel);
+        if (candidate.startsWith(resolve(wsRoot) + sep)) {
+          try {
+            const st = await cloud.fs.lstat(candidate);
+            if (st.isFile() && !st.isSymbolicLink()) {
+              const realRoot = await cloud.fs.realpath(wsRoot);
+              const realTarget = await cloud.fs.realpath(candidate);
+              if (within(realRoot, realTarget)) {
+                return { kind: "cloud", cloud, path: realTarget, size: Number(st.size) || 0 };
+              }
+            }
+          } catch (error: any) {
+            if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+          }
+        }
+      }
+    }
+    try {
+      const st = await localFs.lstat(full);
+      if (st.isFile()) return { kind: "local", path: full, size: Number(st.size) || 0 };
+    } catch (error: any) {
+      if ((error?.code !== "ENOENT" && error?.code !== "ENOTDIR") || !this.files.fallbackRoots.length) return undefined;
+    }
+    if (rel && this.files.fallbackRoots.length) {
+      for (const fallback of this.files.fallbackRoots) {
+        const alt = resolve(fallback, rel);
+        if (!alt.startsWith(fallback + sep)) continue;
+        try {
+          const st = await localFs.lstat(alt);
+          if (st.isFile()) return { kind: "local", path: alt, size: Number(st.size) || 0 };
+        } catch {}
+      }
+    }
+    return undefined;
+  }
+  /** Resolve a blob into a streaming disk/cloud source (or legacy in-DB Buffer) without loading disk files into RAM. */
+  async blobSource(key: string): Promise<BlobStreamSource | undefined> {
+    const row = (await this.one("SELECT mime,data FROM blobs WHERE id=?", key)) as { mime: string; data: Uint8Array } | undefined;
+    if (!row) return undefined;
+    const ref = parseBlobRef(row.data);
+    if (!ref) {
+      const data = Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data);
+      return { kind: "buffer", mime: row.mime, size: data.length, data };
+    }
+    try {
+      if (ref.store === "files") {
+        const resolved = await this.resolveArchiveFileSource(this.blobDiskPath(key));
+        return resolved ? { ...resolved, mime: row.mime } : undefined;
+      }
+      if (cloudEnabled() && ref.owner) {
+        const cloud = cloudFor({ ownerId: ref.owner });
+        if (!cloud) return undefined;
+        const st = await cloud.fs.lstat(ref.path);
+        if (!st.isFile() || st.isSymbolicLink()) return undefined;
+        const realRoot = await cloud.fs.realpath(ref.root);
+        const realTarget = await cloud.fs.realpath(ref.path);
+        if (!within(realRoot, realTarget)) return undefined;
+        return { kind: "cloud", cloud, path: realTarget, size: Number(st.size) || 0, mime: row.mime };
+      }
+      const st = await localFs.lstat(ref.path);
+      if (!st.isFile() || st.isSymbolicLink()) return undefined;
+      const realRoot = await localFs.realpath(ref.root);
+      const realTarget = await localFs.realpath(ref.path);
+      if (!within(realRoot, realTarget)) return undefined;
+      return { kind: "local", path: realTarget, size: Number(st.size) || 0, mime: row.mime };
+    } catch {
+      return undefined;
+    }
   }
   /** Remove an unreferenced blob (e.g. a deleted employee's custom avatar). */
   async dropOrphanBlob(key: string) {
@@ -628,6 +824,19 @@ export class Store {
   async employeeSessions(): Promise<Session[]> {
     return this.parseSessions(await this.all("SELECT data FROM sessions WHERE employee IS NOT NULL OR task IS NOT NULL ORDER BY updated DESC"));
   }
+  /** Paginated visible (non-phaseRole) employee/task sessions, newest first, for debug inspection. */
+  async employeeSessionsPage(opts: { limit: number; offset?: number }): Promise<{ sessions: Session[]; total: number; hasMore: boolean }> {
+    const limit = Math.max(1, Math.min(1000, Math.floor(opts.limit)));
+    const offset = Math.max(0, Math.floor(opts.offset || 0));
+    const where = `(employee IS NOT NULL OR task IS NOT NULL) AND ${this.json("$.phaseRole")} IS NULL`;
+    const [rows, countRow] = await Promise.all([
+      this.all(`SELECT data FROM sessions WHERE ${where} ORDER BY updated DESC LIMIT ? OFFSET ?`, limit, offset),
+      this.one(`SELECT COUNT(*) n FROM sessions WHERE ${where}`),
+    ]);
+    const sessions = this.parseSessions(rows);
+    const total = Number(countRow?.n) || 0;
+    return { sessions, total, hasMore: offset + sessions.length < total };
+  }
   /** A session and the stage sessions derived from it, transitively. */
   async sessionFamily(key: string): Promise<Session[]> {
     const out = [await this.session(key)];
@@ -661,17 +870,58 @@ export class Store {
       await this.run("UPDATE sessions SET updated=? WHERE id=?", Date.now(), key);
     });
   }
-  // Employee tasks and runs (see employee-rows.ts): plain rows keyed by id, JSON data, indexed by employee.
+  // Employee tasks and runs (see employee-rows.ts): plain rows keyed by id, JSON data, indexed by employee/status/group/chain/schedule.
   async employeeTasks(employee: string) {
     return (await this.all("SELECT id,data FROM employee_tasks WHERE employee=? ORDER BY created,seq", employee)) as { id: string; data: string }[];
   }
-  /** Active tasks plus any scheduled (possibly failed) tasks, avoiding ended history during scheduler ticks. */
+  /** All active tasks plus the most recent `finishedLimit` ended tasks (ordered by created,seq). */
+  async employeeTasksPage(employee: string, finishedLimit: number): Promise<{ rows: { id: string; data: string }[]; totalFinishedTasks: number; hasMoreFinishedTasks: boolean }> {
+    const limit = Math.max(0, Math.floor(finishedLimit));
+    const [activeRows, countRow, finishedRows] = await Promise.all([
+      this.all("SELECT seq,created,id,data FROM employee_tasks WHERE employee=? AND active=1 ORDER BY created,seq", employee) as Promise<{ seq: number; created: number; id: string; data: string }[]>,
+      this.one("SELECT COUNT(*) n FROM employee_tasks WHERE employee=? AND active=0", employee),
+      limit > 0
+        ? (this.all("SELECT seq,created,id,data FROM employee_tasks WHERE employee=? AND active=0 ORDER BY created DESC,seq DESC LIMIT ?", employee, limit) as Promise<{ seq: number; created: number; id: string; data: string }[]>)
+        : Promise.resolve([]),
+    ]);
+    const totalFinishedTasks = Number(countRow?.n) || 0;
+    const merged = [...activeRows, ...finishedRows].sort(
+      (a, b) => (Number(a.created) - Number(b.created)) || (Number(a.seq) - Number(b.seq)),
+    );
+    return {
+      rows: merged.map(({ id, data }) => ({ id, data })),
+      totalFinishedTasks,
+      hasMoreFinishedTasks: totalFinishedTasks > finishedRows.length,
+    };
+  }
+  /** Active tasks plus any scheduled (possibly failed) tasks, avoiding ended history during scheduler ticks via indexed columns. */
   async employeeTickTasks(employee: string) {
     return (await this.all(
-      "SELECT id,data FROM employee_tasks WHERE employee=? AND (active=1 OR data LIKE ?) ORDER BY created,seq",
+      "SELECT id,data FROM (SELECT id,data,created,seq FROM employee_tasks WHERE employee=? AND active=1 UNION ALL SELECT id,data,created,seq FROM employee_tasks WHERE employee=? AND active=0 AND has_schedule=1) t ORDER BY created,seq",
       employee,
-      '%"schedule":%',
+      employee,
     )) as { id: string; data: string }[];
+  }
+  /** Only scheduled tasks of an employee (indexed by has_schedule), avoiding loading regular tasks. */
+  async employeeScheduledTasks(employee: string) {
+    return (await this.all(
+      "SELECT id,data FROM employee_tasks WHERE employee=? AND has_schedule=1 ORDER BY created,seq",
+      employee,
+    )) as { id: string; data: string }[];
+  }
+  /** Tasks belonging to a specific group (optionally scoped to one member employee), via indexed group_id. */
+  async employeeGroupTasks(groupId: string, employee?: string): Promise<{ id: string; employee: string; data: string }[]> {
+    if (employee) {
+      return (await this.all(
+        "SELECT id,employee,data FROM employee_tasks WHERE group_id=? AND employee=? ORDER BY created,seq",
+        groupId,
+        employee,
+      )) as { id: string; employee: string; data: string }[];
+    }
+    return (await this.all(
+      "SELECT id,employee,data FROM employee_tasks WHERE group_id=? ORDER BY created,seq",
+      groupId,
+    )) as { id: string; employee: string; data: string }[];
   }
   /** Batch-fetch specific tasks by unique id without loading an employee's full task or run history. */
   async employeeTasksByIds(ids: readonly string[]): Promise<Map<string, { employee: string; task: any }>> {
@@ -686,19 +936,20 @@ export class Store {
     }
     return out;
   }
-  /** Tasks belonging to one task chain of an employee, avoiding parsing unrelated historical tasks. */
+  /** Tasks belonging to one task chain of an employee, via indexed chain_id (no LONGTEXT LIKE scan). */
   async employeeTasksByChain(employee: string, chainId: string): Promise<any[]> {
     const rows = (await this.all(
-      "SELECT data FROM employee_tasks WHERE employee=? AND data LIKE ? ORDER BY created,seq",
+      "SELECT data FROM employee_tasks WHERE employee=? AND chain_id=? ORDER BY created,seq",
       employee,
-      `%"chainId":${JSON.stringify(chainId)}%`,
+      chainId,
     )) as { data: string }[];
-    return rows.map((row) => JSON.parse(row.data)).filter((task) => task?.chainId === chainId);
+    return rows.map((row) => JSON.parse(row.data));
   }
-  async putEmployeeTask(employee: string, id: string, active: boolean, created: number, data: string) {
+  async putEmployeeTask(employee: string, id: string, active: boolean, created: number, data: string, meta?: EmployeeTaskMeta) {
+    const extracted = extractTaskMeta(data, meta);
     await this.run(
-      "INSERT INTO employee_tasks(id,employee,active,created,data) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET employee=excluded.employee,active=excluded.active,data=excluded.data",
-      id, employee, active ? 1 : 0, created, data,
+      "INSERT INTO employee_tasks(id,employee,active,created,data,status,group_id,chain_id,has_schedule) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET employee=excluded.employee,active=excluded.active,data=excluded.data,status=excluded.status,group_id=excluded.group_id,chain_id=excluded.chain_id,has_schedule=excluded.has_schedule",
+      id, employee, active ? 1 : 0, created, data, extracted.status, extracted.groupId, extracted.chainId, extracted.hasSchedule,
     );
   }
   async deleteEmployeeTask(id: string) { await this.run("DELETE FROM employee_tasks WHERE id=?", id); }
@@ -710,25 +961,67 @@ export class Store {
   async activeTaskCount(employee: string) {
     return Number((await this.one("SELECT count(*) n FROM employee_tasks WHERE employee=? AND active=1", employee))!.n);
   }
-  /** Unfinished tasks whose status is running right now (drives the "working" avatar animation). */
+  /** Unfinished tasks whose status is running right now (drives the "working" avatar animation), via covering index. */
   async runningTaskCount(employee: string) {
-    const rows = await this.all("SELECT data FROM employee_tasks WHERE employee=? AND active=1", employee);
-    return rows.filter((row: any) => JSON.parse(row.data).status === "running").length;
+    return Number((await this.one("SELECT count(*) n FROM employee_tasks WHERE employee=? AND active=1 AND status='running'", employee))!.n);
   }
-  async employeeTaskCounts(employee: string) {
-    const rows = await this.all("SELECT data FROM employee_tasks WHERE employee=? AND active=1", employee);
-    let runningTasks = 0, inProgressTasks = 0, attentionTasks = 0, waitingTasks = 0;
-    for (const row of rows as any[]) {
-      const status = JSON.parse(row.data).status;
-      if (status === "running") runningTasks++;
-      if (status === "running" || status === "recovering") inProgressTasks++;
-      else if (status === "waiting" || status === "approval") attentionTasks++;
-      else waitingTasks++;
+  async employeeTaskCounts(employee: string): Promise<EmployeeTaskCounts> {
+    const rows = (await this.all("SELECT status,COUNT(*) n FROM employee_tasks WHERE employee=? AND active=1 GROUP BY status", employee)) as { status: string; n: number }[];
+    const counts = emptyTaskCounts();
+    for (const row of rows) accumulateTaskCount(counts, String(row.status || ""), Number(row.n) || 0);
+    return counts;
+  }
+  /** Batch active task counts for multiple employees in a single covering-index query. */
+  async employeeTaskCountsByEmployees(employeeIds: readonly string[]): Promise<Map<string, EmployeeTaskCounts>> {
+    const unique = [...new Set(employeeIds.filter(Boolean))];
+    const out = new Map<string, EmployeeTaskCounts>();
+    for (const emp of unique) out.set(emp, emptyTaskCounts());
+    if (!unique.length) return out;
+    for (let i = 0; i < unique.length; i += 200) {
+      const chunk = unique.slice(i, i + 200);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = (await this.all(
+        `SELECT employee,status,COUNT(*) n FROM employee_tasks WHERE active=1 AND employee IN (${placeholders}) GROUP BY employee,status`,
+        ...chunk,
+      )) as { employee: string; status: string; n: number }[];
+      for (const row of rows) {
+        const counts = out.get(String(row.employee));
+        if (counts) accumulateTaskCount(counts, String(row.status || ""), Number(row.n) || 0);
+      }
     }
-    return { activeTasks: rows.length, runningTasks, inProgressTasks, attentionTasks, waitingTasks };
+    return out;
   }
   async employeeRuns(employee: string) {
     return (await this.all("SELECT id,data FROM employee_runs WHERE employee=? ORDER BY id", employee)) as { id: number; data: string }[];
+  }
+  /** Runs relevant to schedule calendar views inside [startMs, endMs), avoiding full run history deserialization. */
+  async employeeScheduleRuns(employee: string, scheduledTaskIds: readonly string[], startMs: number, endMs: number): Promise<any[]> {
+    const atExpr = this.db.dialect === "sqlite"
+      ? "CAST(json_extract(data,'$.at') AS INTEGER)"
+      : "CAST(JSON_UNQUOTE(JSON_EXTRACT(data,'$.at')) AS SIGNED)";
+    const wakeKindExpr = this.json("$.wake.kind");
+    const uniqueIds = [...new Set(scheduledTaskIds.filter(Boolean))];
+    let rows: { task: string; data: string }[];
+    if (!uniqueIds.length) {
+      rows = (await this.all(
+        `SELECT task,data FROM employee_runs WHERE employee=? AND ${atExpr}>=? AND ${atExpr}<? AND ${wakeKindExpr}='schedule' ORDER BY id`,
+        employee, startMs, endMs,
+      )) as { task: string; data: string }[];
+    } else if (uniqueIds.length <= 200) {
+      const placeholders = uniqueIds.map(() => "?").join(",");
+      rows = (await this.all(
+        `SELECT task,data FROM employee_runs WHERE employee=? AND ${atExpr}>=? AND ${atExpr}<? AND (task IN (${placeholders}) OR ${wakeKindExpr}='schedule') ORDER BY id`,
+        employee, startMs, endMs, ...uniqueIds,
+      )) as { task: string; data: string }[];
+    } else {
+      const idSet = new Set(uniqueIds);
+      const allInRange = (await this.all(
+        `SELECT task,data FROM employee_runs WHERE employee=? AND ${atExpr}>=? AND ${atExpr}<? ORDER BY id`,
+        employee, startMs, endMs,
+      )) as { task: string; data: string }[];
+      rows = allInRange.filter((row) => idSet.has(row.task) || row.data.includes('"schedule"'));
+    }
+    return rows.map((row) => JSON.parse(row.data));
   }
   async insertEmployeeRun(employee: string, task: string, data: string) {
     return (await this.run("INSERT INTO employee_runs(employee,task,data) VALUES(?,?,?)", employee, task, data)).lastId;
@@ -802,6 +1095,38 @@ export class Store {
   }
   async lastSeq(key: string) {
     return Number((await this.one("SELECT COALESCE(MAX(seq),0) n FROM messages WHERE session=?", key))!.n);
+  }
+  /** Batch MAX(seq) per session via primary key index, avoiding per-session queries when checking unread=0. */
+  async lastSeqs(sessions: readonly string[]): Promise<Map<string, number>> {
+    const unique = [...new Set(sessions.filter(Boolean))];
+    const out = new Map<string, number>();
+    if (!unique.length) return out;
+    for (let i = 0; i < unique.length; i += 200) {
+      const chunk = unique.slice(i, i + 200);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = (await this.all(
+        `SELECT session,COALESCE(MAX(seq),0) n FROM messages WHERE session IN (${placeholders}) GROUP BY session`,
+        ...chunk,
+      )) as { session: string; n: number }[];
+      for (const row of rows) out.set(String(row.session), Number(row.n) || 0);
+    }
+    return out;
+  }
+  /** Batch newest message per session in one PK join query. */
+  async lastMessages(sessions: readonly string[]): Promise<Map<string, Message>> {
+    const unique = [...new Set(sessions.filter(Boolean))];
+    const out = new Map<string, Message>();
+    if (!unique.length) return out;
+    for (let i = 0; i < unique.length; i += 200) {
+      const chunk = unique.slice(i, i + 200);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = (await this.all(
+        `SELECT m.session,m.seq,m.data FROM messages m INNER JOIN (SELECT session,MAX(seq) max_seq FROM messages WHERE session IN (${placeholders}) GROUP BY session) top ON m.session=top.session AND m.seq=top.max_seq`,
+        ...chunk,
+      )) as { session: string; seq: number; data: string }[];
+      for (const row of rows) out.set(String(row.session), this.parseMessage(row));
+    }
+    return out;
   }
   async message(key: string, seq: number): Promise<Message | undefined> {
     const row = await this.one("SELECT seq,data FROM messages WHERE session=? AND seq=?", key, seq);
@@ -1020,32 +1345,66 @@ export class Store {
   }
   private async ensureTokenUsageTable() {
     if (this.tokenUsageReady) return;
-    const dialect = this.db.dialect;
-    const exists = dialect === "sqlite"
-      ? await this.one("SELECT name FROM sqlite_schema WHERE type='table' AND name='token_usage'")
-      : await this.one("SELECT table_name name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='token_usage'");
-    if (exists) {
+    if (this.tokenUsageInit) return this.tokenUsageInit;
+    const task = (async () => {
+      const dialect = this.db.dialect;
+      const my = dialect === "mysql", K = my ? "VARCHAR(255)" : "TEXT", T = my ? "LONGTEXT" : "TEXT", I = my ? "BIGINT" : "INTEGER";
+      const exists = dialect === "sqlite"
+        ? await this.one("SELECT name FROM sqlite_schema WHERE type='table' AND name='token_usage'")
+        : await this.one("SELECT table_name name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='token_usage'");
+      if (!exists) {
+        const auto = my ? "BIGINT AUTO_INCREMENT PRIMARY KEY" : "INTEGER PRIMARY KEY";
+        const table = my ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE utf8mb4_bin" : "";
+        await this.db.exec(`CREATE TABLE token_usage(id ${auto},user ${K} NOT NULL,at ${I} NOT NULL,data ${T} NOT NULL,task ${K},employee ${K})${table}`);
+        await this.db.exec("CREATE INDEX token_usage_user ON token_usage(user,at)");
+        await this.db.exec("CREATE INDEX token_usage_at ON token_usage(at)");
+        await this.db.exec("CREATE INDEX token_usage_user_task_emp ON token_usage(user,at,task,employee)");
+        await this.db.exec("CREATE INDEX token_usage_at_user_task_emp ON token_usage(at,user,task,employee)");
+        this.tokenUsageReady = true;
+        return;
+      }
+      const cols = await this.tableColumns("token_usage");
+      if (!cols.has("task")) await this.db.exec(`ALTER TABLE token_usage ADD COLUMN task ${K}`);
+      if (!cols.has("employee")) await this.db.exec(`ALTER TABLE token_usage ADD COLUMN employee ${K}`);
+      for (;;) {
+        const batch = (await this.db.all("SELECT id,data FROM token_usage WHERE task IS NULL LIMIT 500")) as { id: number; data: string }[];
+        if (!batch.length) break;
+        await this.db.transaction(async () => {
+          for (const row of batch) {
+            let taskVal = "", empVal = "";
+            try {
+              const parsed = JSON.parse(row.data);
+              taskVal = typeof parsed?.task === "string" ? parsed.task : "";
+              empVal = typeof parsed?.employee === "string" ? parsed.employee : "";
+            } catch {}
+            await this.db.run("UPDATE token_usage SET task=?,employee=? WHERE id=?", [taskVal, empVal, row.id]);
+          }
+        });
+        if (batch.length < 500) break;
+      }
       this.tokenUsageReady = true;
-      return;
+    })();
+    this.tokenUsageInit = task;
+    try {
+      await task;
+    } finally {
+      if (this.tokenUsageInit === task) this.tokenUsageInit = undefined;
     }
-    const my = dialect === "mysql", K = my ? "VARCHAR(255)" : "TEXT", T = my ? "LONGTEXT" : "TEXT", I = my ? "BIGINT" : "INTEGER";
-    const auto = my ? "BIGINT AUTO_INCREMENT PRIMARY KEY" : "INTEGER PRIMARY KEY";
-    const table = my ? " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE utf8mb4_bin" : "";
-    await this.db.exec(`CREATE TABLE token_usage(id ${auto},user ${K} NOT NULL,at ${I} NOT NULL,data ${T} NOT NULL)${table}`);
-    await this.db.exec("CREATE INDEX token_usage_user ON token_usage(user,at)");
-    await this.db.exec("CREATE INDEX token_usage_at ON token_usage(at)");
-    this.tokenUsageReady = true;
   }
   async recordTokenUsage(row: UsageRow | (RequestUsage & { estimatedNanos?: number })) {
     if (!row.userId) return;
     const at = row.at || Date.now();
     const total = row.total ?? (row.input || 0) + (row.output || 0) + (row.cacheRead || 0) + (row.cacheWrite || 0);
     await this.ensureTokenUsageTable();
+    const taskVal = typeof row.task === "string" ? row.task : "";
+    const empVal = typeof row.employee === "string" ? row.employee : "";
     await this.run(
-      "INSERT INTO token_usage(user,at,data) VALUES(?,?,?)",
+      "INSERT INTO token_usage(user,at,data,task,employee) VALUES(?,?,?,?,?)",
       row.userId,
       at,
       JSON.stringify({ ...row, at, total }),
+      taskVal,
+      empVal,
     );
   }
   private usageFilter(opts: { userId?: string; from?: number; to?: number }, withUser = true) {
@@ -1068,22 +1427,36 @@ export class Store {
   async tokenUsageSummary(opts: { userId?: string; from?: number; to?: number } = {}) {
     await this.ensureTokenUsageTable();
     const { filter, params } = this.usageFilter(opts);
-    const row = (await this.one(`SELECT ${this.usageTotalsSql()} FROM token_usage${filter}`, ...params))!;
     const scope = this.usageFilter(opts, false);
-    const users = (await this.all(`SELECT DISTINCT user FROM token_usage${scope.filter} ORDER BY user`, ...scope.params)).map((item) => String(item.user));
-    return { ...usageTotals(row), users };
+    const [row, userRows] = await Promise.all([
+      this.one(`SELECT ${this.usageTotalsSql()} FROM token_usage${filter}`, ...params),
+      this.all(`SELECT DISTINCT user FROM token_usage${scope.filter} ORDER BY user`, ...scope.params),
+    ]);
+    return { ...usageTotals(row!), users: userRows.map((item) => String(item.user)) };
   }
-  /** One page of per-task totals; grouping, ordering and paging all run in SQL. */
+  /** One page of per-task totals; grouping, ordering and paging all run in SQL using indexed task/employee columns. */
   async tokenUsageTasks(opts: { userId?: string; from?: number; to?: number; page?: number; pageSize?: number } = {}) {
     await this.ensureTokenUsageTable();
     const { filter, params } = this.usageFilter(opts);
     const page = Math.max(Math.trunc(opts.page || 1), 1), pageSize = Math.min(Math.max(Math.trunc(opts.pageSize || 20), 1), 100);
-    const task = this.json("$.task"), employee = this.json("$.employee");
-    // Rows from plain chats have no task: group them by user and employee.
-    const keys = ` FROM token_usage${filter} GROUP BY user,${task},${employee}`;
-    const group = `SELECT user,${task} task,${employee} employee,MIN(at) firstAt,MAX(at) lastAt,${this.usageTotalsSql()}${keys}`;
-    const rows = await this.all(`SELECT g.* FROM (${group}) g LEFT JOIN employee_tasks t ON t.id=g.task ORDER BY (t.created IS NULL),t.created DESC,g.lastAt DESC,g.user,g.task,g.employee LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, ...params);
-    const total = Number((await this.one(`SELECT COUNT(*) n FROM (SELECT user,${task} task,${employee} employee${keys}) g`, ...params))!.n);
+    // Rows from plain chats have task='' and group by (user, '', employee) using indexed columns.
+    const keys = ` FROM token_usage${filter} GROUP BY user,task,employee`;
+    const group = `SELECT user,task,employee,MIN(at) firstAt,MAX(at) lastAt,${this.usageTotalsSql()}${keys}`;
+    const pageSql = `SELECT g.* FROM (${group}) g LEFT JOIN employee_tasks t ON g.task!='' AND t.id=g.task ORDER BY (t.created IS NULL),t.created DESC,g.lastAt DESC,g.user,g.task,g.employee LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`;
+    const countSql = `SELECT COUNT(*) n FROM (SELECT user,task,employee${keys}) g`;
+    let rows: any[];
+    let total: number;
+    if (page === 1) {
+      rows = await this.all(pageSql, ...params);
+      total = rows.length < pageSize ? rows.length : Number((await this.one(countSql, ...params))!.n);
+    } else {
+      const [pageRows, countRow] = await Promise.all([
+        this.all(pageSql, ...params),
+        this.one(countSql, ...params),
+      ]);
+      rows = pageRows;
+      total = Number(countRow!.n);
+    }
     return {
       tasks: rows.map((row) => ({
         user: String(row.user), task: row.task ? String(row.task) : "", employee: row.employee ? String(row.employee) : "",

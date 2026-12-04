@@ -1,20 +1,129 @@
 <script setup vapor>
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatarPicker from "./EmployeeAvatarPicker.vue";
-defineProps({ employee: Object, api: Function, saving: Boolean, sleepSaving: Boolean, deleting: Boolean, resetting: String });
-const emit = defineEmits(["save", "toggle-sleep", "delete", "reset", "avatar", "cancel"]);
+const props = defineProps({ employee: Object, api: Function, saving: Boolean, sleepSaving: Boolean, deleting: Boolean, resetting: String });
+const emit = defineEmits(["save", "toggle-sleep", "delete", "reset", "avatar", "cancel", "dirty"]);
+
+const draftName = ref("");
+const draftInstruction = ref("");
+const leaveConfirm = ref(false);
+let savedRef = null;
+
+function syncFromProp() {
+  draftName.value = props.employee?.name ?? "";
+  draftInstruction.value = props.employee?.instruction ?? "";
+  leaveConfirm.value = false;
+}
+
+const dirty = computed(() =>
+  draftName.value !== (props.employee?.name ?? "") ||
+  draftInstruction.value !== (props.employee?.instruction ?? ""),
+);
+
+watch(() => props.employee?.id, () => {
+  savedRef = null;
+  syncFromProp();
+}, { immediate: true });
+
+watch(
+  () => [props.employee, props.employee?.name, props.employee?.instruction],
+  ([emp]) => {
+    if ((savedRef && emp !== savedRef) || !dirty.value) {
+      savedRef = null;
+      syncFromProp();
+    }
+  },
+);
+
+watch(dirty, (val) => {
+  if (!val) leaveConfirm.value = false;
+  emit("dirty", val);
+}, { immediate: true });
+
+function onSave() {
+  if (props.saving) return;
+  leaveConfirm.value = false;
+  const payload = { name: draftName.value, instruction: draftInstruction.value };
+  const emp = props.employee;
+  const prevName = emp?.name;
+  const prevInstruction = emp?.instruction;
+  savedRef = emp;
+  // Synchronously pass through for backward compatibility with legacy App.vue handler,
+  // then immediately restore so props/header are never mutated while in-flight or on error.
+  if (emp) {
+    emp.name = payload.name;
+    emp.instruction = payload.instruction;
+  }
+  try {
+    emit("save", payload);
+  } finally {
+    if (emp) {
+      emp.name = prevName;
+      emp.instruction = prevInstruction;
+    }
+  }
+}
+
+function onCancel() {
+  if (dirty.value) {
+    leaveConfirm.value = true;
+    return;
+  }
+  emit("cancel");
+}
+
+function confirmLeave() {
+  syncFromProp();
+  emit("cancel");
+}
+
+function onBeforeUnload(event) {
+  if (!dirty.value) return;
+  event.preventDefault();
+  event.returnValue = "";
+}
+
+function onKeydown(event) {
+  if (event.key === "Escape" && leaveConfirm.value) {
+    event.preventDefault();
+    leaveConfirm.value = false;
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("beforeunload", onBeforeUnload);
+  window.addEventListener("keydown", onKeydown);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("beforeunload", onBeforeUnload);
+  window.removeEventListener("keydown", onKeydown);
+});
+
+defineExpose({ dirty, reset: syncFromProp });
 </script>
 <template>
   <div class="page-scroll settings-page">
     <div class="settings-grid">
       <div class="main-col">
-        <form class="card profile" @submit.prevent="emit('save')">
-          <div class="card-head"><h3>热心市民资料</h3><p class="hint">专属工作原则仅适用于这位热心市民，会补充在公共工作原则之后，不会替换或隐藏公共内容。保存后，续做、重新派发和新任务均使用当前原则。</p></div>
+        <form class="card profile" @submit.prevent="onSave">
+          <div class="card-head"><h3>热心市民资料 <span v-if="dirty" class="dirty-badge">未保存</span></h3><p class="hint">专属工作原则仅适用于这位热心市民，会补充在公共工作原则之后，不会替换或隐藏公共内容。保存后，续做、重新派发和新任务均使用当前原则。</p></div>
           <div class="form-grid">
-            <label>姓名<input v-model="employee.name" maxlength="80" required /></label>
-            <label>私有工作原则<textarea v-model="employee.instruction" rows="6" maxlength="8000" placeholder="例如：负责项目开发，先检查现有实现，完成后验证并汇报结果。"></textarea></label>
+            <label>姓名<input v-model="draftName" maxlength="80" required /></label>
+            <label>私有工作原则<textarea v-model="draftInstruction" rows="6" maxlength="8000" placeholder="例如：负责项目开发，先检查现有实现，完成后验证并汇报结果。"></textarea></label>
           </div>
-          <div class="actions end form-actions"><button type="button" class="ghost" @click="emit('cancel')">返回对话</button><button class="primary" :disabled="saving">{{ saving ? '保存中…' : '保存修改' }}</button></div>
+          <div v-if="leaveConfirm" class="unsaved-bar" role="alert">
+            <span>你有未保存的修改，确定放弃并返回对话？</span>
+            <div class="unsaved-actions">
+              <button type="button" class="sm ghost" @click="leaveConfirm = false">继续编辑</button>
+              <button type="button" class="sm danger-text" @click="confirmLeave">放弃并返回</button>
+            </div>
+          </div>
+          <div class="actions end form-actions">
+            <button type="button" class="ghost" @click="onCancel">返回对话</button>
+            <button v-if="dirty" type="button" class="ghost" :disabled="saving" @click="syncFromProp">重置</button>
+            <button class="primary" :disabled="saving || !dirty">{{ saving ? '保存中…' : '保存修改' }}</button>
+          </div>
         </form>
         <section class="card sleep-card" :class="{ active: !!employee.sleeping }">
           <div class="sleep-row">
@@ -57,6 +166,9 @@ const emit = defineEmits(["save", "toggle-sleep", "delete", "reset", "avatar", "
 .main-col > .card + .card, .side > .card + .card { margin-top: 0; }
 .card-head { display: grid; gap: 2px; margin-bottom: 14px; }
 .card-head h3 { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.dirty-badge { padding: 1px 7px; border-radius: 999px; background: var(--warn-soft); color: var(--warn); font-size: 11px; font-weight: 500; }
+.unsaved-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; padding: 8px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-md); background: var(--warn-soft); color: var(--warn); font-size: 12px; }
+.unsaved-actions { display: flex; align-items: center; gap: 6px; }
 .form-actions { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
 .sleep-card.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 35%, var(--surface)); }
 .sleep-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }

@@ -1,5 +1,5 @@
 <script setup vapor>
-import { ref } from "vue";
+import { onBeforeUnmount, ref } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 defineProps({
@@ -19,7 +19,32 @@ defineProps({
 const emit = defineEmits(["tab", "delete", "toggle-work", "menu"]);
 const menu = ref(null);
 const icons = { chat: "chat", tasks: "tasks", schedule: "calendar", thoughts: "thought", browser: "globe", memories: "memory", capabilities: "zap", settings: "settings" };
-function close(target) { if (target.value) target.value.open = false; }
+function close(target) { if (target?.value) target.value.open = false; }
+function onDocPointerDown(event) {
+  if (menu.value?.open && !menu.value.contains(event.target)) {
+    menu.value.open = false;
+  }
+}
+function onDocKeydown(event) {
+  if (event.key === "Escape" && menu.value?.open) {
+    event.preventDefault();
+    menu.value.open = false;
+    menu.value.querySelector("summary")?.focus?.();
+  }
+}
+function detachMenuListeners() {
+  document.removeEventListener("pointerdown", onDocPointerDown, true);
+  window.removeEventListener("keydown", onDocKeydown, true);
+}
+function onMenuToggle(event) {
+  if (event.target?.open) {
+    document.addEventListener("pointerdown", onDocPointerDown, true);
+    window.addEventListener("keydown", onDocKeydown, true);
+  } else {
+    detachMenuListeners();
+  }
+}
+onBeforeUnmount(detachMenuListeners);
 </script>
 <template>
   <header class="employee-header">
@@ -38,7 +63,7 @@ function close(target) { if (target.value) target.value.open = false; }
     </nav>
     <div class="header-actions">
       <button v-if="showWork" type="button" class="ghost work-toggle" :aria-pressed="workOpen" :title="workOpen ? '收起工作面板' : '展开工作面板'" @click="emit('toggle-work')"><Icon name="panel" :size="16" /><span class="work-label">工作面板</span><span v-if="workCount" class="count warn">{{ workCount }}</span></button>
-      <details v-if="employee.canManage" ref="menu" class="popover" @keydown.escape="close(menu)">
+      <details v-if="employee.canManage" ref="menu" class="popover" @toggle="onMenuToggle" @keydown.escape.prevent="close(menu)">
         <summary class="icon-summary" aria-label="热心市民的更多操作" title="更多"><Icon name="more" /></summary>
         <div class="popover-panel" role="menu">
           <div class="popover-meta" :title="employee.instruction || '把目标交给我，任务由我安排。'">

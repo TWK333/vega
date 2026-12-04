@@ -204,7 +204,8 @@ test("personal settings expose shared principles to everyone without changing pr
   assert.match(page, /api\("\/me\/work-principles", "PUT"/);
   assert.doesNotMatch(page, /props\.config/);
   assert.match(page, /maxlength="8000"/);
-  assert.match(employee, /v-model="employee\.instruction"/);
+  assert.match(employee, /v-model="(?:employee\.instruction|draftInstruction)"/);
+  assert.match(employee, /props\.employee\?\.instruction/);
   assert.match(employee, /私有工作原则/);
   assert.match(employee, /不会替换或隐藏公共内容/);
 });

@@ -1646,14 +1646,9 @@ export function classifyGroupBorders(provinces, occupied, coords) {
 // =========================================================================
 // Jigsaw Puzzle Seams & Piece Indexing (from vega-map-v13-voronoi.html)
 // =========================================================================
-export function joint(x, y, vertical, seedOffset = 29, reverse = false) {
-  const key = `joint:${x}:${y}:${vertical}:`;
-  const rand = (n) => hash2(key + n, seedOffset);
+function buildJointSegments(h, reverse = false) {
   const c = 0.5;
   const w = 0.105;
-  const h = 0.175 * (rand(3) < 0.5 ? -1 : 1);
-  const pt = (u, v) =>
-    `${((x + (vertical ? v : u)) * SQUARE_SIZE).toFixed(2)} ${((y + (vertical ? u : v)) * SQUARE_SIZE).toFixed(2)}`;
   let segments = [
     [
       [c - 1.45 * w, 0],
@@ -1675,6 +1670,186 @@ export function joint(x, y, vertical, seedOffset = 29, reverse = false) {
     ],
   ];
   if (reverse) segments = segments.reverse().map((s) => s.slice().reverse());
+  return segments;
+}
+
+function sampleJointTemplate(h, reverse = false) {
+  const segments = buildJointSegments(h, reverse);
+  const pts = [[segments[0][0][0], segments[0][0][1]]];
+  for (const [p0, p1, p2, p3] of segments) {
+    for (let step = 1; step <= 4; step++) {
+      const t = step * 0.25;
+      const mt = 1 - t;
+      const mt2 = mt * mt;
+      const t2 = t * t;
+      const b0 = mt2 * mt;
+      const b1 = 3 * mt2 * t;
+      const b2 = 3 * mt * t2;
+      const b3 = t2 * t;
+      pts.push([
+        b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+        b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+      ]);
+    }
+  }
+  pts.push([reverse ? 0 : 1, 0]);
+  return pts;
+}
+
+const JOINT_SAMPLES = {
+  posFwd: sampleJointTemplate(0.175, false),
+  negFwd: sampleJointTemplate(-0.175, false),
+  posRev: sampleJointTemplate(0.175, true),
+  negRev: sampleJointTemplate(-0.175, true),
+};
+
+function appendJointPoints(out, x, y, vertical, seedOffset, reverse = false) {
+  const neg = hash2(`joint:${x}:${y}:${vertical}:3`, seedOffset) < 0.5;
+  const tpl = reverse
+    ? neg
+      ? JOINT_SAMPLES.negRev
+      : JOINT_SAMPLES.posRev
+    : neg
+      ? JOINT_SAMPLES.negFwd
+      : JOINT_SAMPLES.posFwd;
+  for (let i = 0; i < tpl.length; i++) {
+    const u = tpl[i][0];
+    const v = tpl[i][1];
+    out.push({
+      x: (x + (vertical ? v : u)) * SQUARE_SIZE,
+      y: (y + (vertical ? u : v)) * SQUARE_SIZE,
+    });
+  }
+}
+
+function buildPiecePolygon(x, y, seedOffset) {
+  const poly = [];
+  appendJointPoints(poly, x, y, false, seedOffset, false);
+  appendJointPoints(poly, x + 1, y, true, seedOffset, false);
+  appendJointPoints(poly, x, y + 1, false, seedOffset, true);
+  appendJointPoints(poly, x, y, true, seedOffset, true);
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i];
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return {
+    poly,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    cx: (x + 0.5) * SQUARE_SIZE,
+    cy: (y + 0.5) * SQUARE_SIZE,
+  };
+}
+
+function segmentsProperlyIntersect(ax, ay, bx, by, cx, cy, dx, dy) {
+  if (Math.max(ax, bx) < Math.min(cx, dx) || Math.max(cx, dx) < Math.min(ax, bx)) return false;
+  if (Math.max(ay, by) < Math.min(cy, dy) || Math.max(cy, dy) < Math.min(ay, by)) return false;
+  const o1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  const o2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax);
+  if ((o1 >= 0 && o2 >= 0) || (o1 <= 0 && o2 <= 0)) return false;
+  const o3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx);
+  const o4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx);
+  return (o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0);
+}
+
+function polygonsOverlap(cell, piece) {
+  const ix0 = Math.max(cell.l, piece.minX);
+  const ix1 = Math.min(cell.r, piece.maxX);
+  if (ix1 - ix0 < 1) return false;
+  const iy0 = Math.max(cell.t, piece.minY);
+  const iy1 = Math.min(cell.b, piece.maxY);
+  if (iy1 - iy0 < 1) return false;
+
+  const cPoly = cell.poly;
+  const pPoly = piece.poly;
+
+  // Fast path 1: center-point probes resolve most interior overlaps in O(V)
+  if (
+    piece.cx >= cell.l &&
+    piece.cx <= cell.r &&
+    piece.cy >= cell.t &&
+    piece.cy <= cell.b &&
+    pointInPolygon(piece.cx, piece.cy, cPoly)
+  ) {
+    return true;
+  }
+  if (
+    cell.cx >= piece.minX &&
+    cell.cx <= piece.maxX &&
+    cell.cy >= piece.minY &&
+    cell.cy <= piece.maxY &&
+    pointInPolygon(cell.cx, cell.cy, pPoly)
+  ) {
+    return true;
+  }
+
+  // Fast path 2: 3x3 stratified point sampling inside the AABB intersection region
+  const spanX = ix1 - ix0;
+  const spanY = iy1 - iy0;
+  for (let gy = 0; gy < 3; gy++) {
+    const sy = iy0 + (spanY * (gy + 0.5)) / 3;
+    for (let gx = 0; gx < 3; gx++) {
+      const sx = ix0 + (spanX * (gx + 0.5)) / 3;
+      if (pointInPolygon(sx, sy, cPoly) && pointInPolygon(sx, sy, pPoly)) return true;
+    }
+  }
+
+  // Exact fallback 1: any vertex of one polygon strictly inside the other (filtered to overlap AABB)
+  for (let i = 0; i < cPoly.length; i++) {
+    const v = cPoly[i];
+    if (v.x >= ix0 && v.x <= ix1 && v.y >= iy0 && v.y <= iy1 && pointInPolygon(v.x, v.y, pPoly)) {
+      return true;
+    }
+  }
+  for (let i = 0; i < pPoly.length; i++) {
+    const v = pPoly[i];
+    if (v.x >= ix0 && v.x <= ix1 && v.y >= iy0 && v.y <= iy1 && pointInPolygon(v.x, v.y, cPoly)) {
+      return true;
+    }
+  }
+
+  // Exact fallback 2: proper boundary edge crossings inside the overlap AABB
+  const cEdges = [];
+  for (let i = 0, n = cPoly.length; i < n; i++) {
+    const a = cPoly[i];
+    const b = cPoly[(i + 1) % n];
+    if (Math.max(a.x, b.x) < ix0 || Math.min(a.x, b.x) > ix1 || Math.max(a.y, b.y) < iy0 || Math.min(a.y, b.y) > iy1) {
+      continue;
+    }
+    cEdges.push(a.x, a.y, b.x, b.y);
+  }
+  if (!cEdges.length) return false;
+
+  for (let i = 0, n = pPoly.length; i < n; i++) {
+    const c = pPoly[i];
+    const d = pPoly[(i + 1) % n];
+    if (Math.max(c.x, d.x) < ix0 || Math.min(c.x, d.x) > ix1 || Math.max(c.y, d.y) < iy0 || Math.min(c.y, d.y) > iy1) {
+      continue;
+    }
+    for (let j = 0; j < cEdges.length; j += 4) {
+      if (segmentsProperlyIntersect(cEdges[j], cEdges[j + 1], cEdges[j + 2], cEdges[j + 3], c.x, c.y, d.x, d.y)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function joint(x, y, vertical, seedOffset = 29, reverse = false) {
+  const key = `joint:${x}:${y}:${vertical}:`;
+  const h = 0.175 * (hash2(key + 3, seedOffset) < 0.5 ? -1 : 1);
+  const pt = (u, v) =>
+    `${((x + (vertical ? v : u)) * SQUARE_SIZE).toFixed(2)} ${((y + (vertical ? u : v)) * SQUARE_SIZE).toFixed(2)}`;
+  const segments = buildJointSegments(h, reverse);
   return (
     `L${pt(...segments[0][0])}` +
     segments.map((s) => "C" + s.slice(1).map((p) => pt(...p)).join(" ")).join("") +
@@ -1694,71 +1869,64 @@ export function pieceOutline(x, y, seedOffset = 29) {
   );
 }
 
-/** Compute jigsaw pieces overlapping occupied shapes (browser-only, uses OffscreenCanvas/Canvas Path2D). */
+/** Compute jigsaw pieces overlapping occupied shapes using pure 2D polygon geometry (no Canvas/GPU readback). */
 export function indexJigsawCoverage(shapesByTaskId, seedOffset = 29) {
-  if (typeof document === "undefined" || typeof Path2D === "undefined") return [];
+  if (!shapesByTaskId || typeof shapesByTaskId.entries !== "function") return [];
   const cells = [];
-  const xs = [];
-  const ys = [];
+  let minAllX = Infinity;
+  let maxAllX = -Infinity;
+  let minAllY = Infinity;
+  let maxAllY = -Infinity;
   for (const [id, s] of shapesByTaskId.entries()) {
-    if (!s?.allPts?.length) continue;
-    const px = s.allPts.map((v) => v.x);
-    const py = s.allPts.map((v) => v.y);
+    const poly = shapePolygon(s);
+    if (!poly) continue;
+    const b = shapeBounds(s);
+    if (!Number.isFinite(b.minX) || !Number.isFinite(b.maxX)) continue;
+    if (b.minX < minAllX) minAllX = b.minX;
+    if (b.maxX > maxAllX) maxAllX = b.maxX;
+    if (b.minY < minAllY) minAllY = b.minY;
+    if (b.maxY > maxAllY) maxAllY = b.maxY;
     cells.push({
       id,
-      shape: s,
-      path: new Path2D(s.d),
-      l: Math.min(...px),
-      r: Math.max(...px),
-      t: Math.min(...py),
-      b: Math.max(...py),
+      poly,
+      cx: Number.isFinite(s.cx) ? s.cx : (b.minX + b.maxX) * 0.5,
+      cy: Number.isFinite(s.cy) ? s.cy : (b.minY + b.maxY) * 0.5,
+      l: b.minX,
+      r: b.maxX,
+      t: b.minY,
+      b: b.maxY,
     });
-    for (const p of s.allPts) {
-      xs.push(p.x);
-      ys.push(p.y);
-    }
   }
   if (!cells.length) return [];
 
-  const canvas = document.createElement("canvas");
-  const pad = Math.ceil(SQUARE_SIZE * 0.32);
-  canvas.width = canvas.height = SQUARE_SIZE + 2 * pad;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return [];
-
-  const overlap = (a, b) => {
-    ctx.clearRect(-100000, -100000, 200000, 200000);
-    ctx.fill(a);
-    ctx.globalCompositeOperation = "destination-in";
-    ctx.fill(b);
-    ctx.globalCompositeOperation = "source-over";
-    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-    for (let i = 3; i < data.length; i += 4) if (data[i] > 128) return true;
-    return false;
-  };
+  const pad = Math.ceil(SQUARE_SIZE * 0.24);
+  const left = Math.floor((minAllX - pad) / SQUARE_SIZE);
+  const right = Math.floor((maxAllX + pad) / SQUARE_SIZE);
+  const top = Math.floor((minAllY - pad) / SQUARE_SIZE);
+  const bottom = Math.floor((maxAllY + pad) / SQUARE_SIZE);
 
   const pieces = [];
-  const left = Math.floor((Math.min(...xs) - pad) / SQUARE_SIZE);
-  const right = Math.floor((Math.max(...xs) + pad) / SQUARE_SIZE);
-  const top = Math.floor((Math.min(...ys) - pad) / SQUARE_SIZE);
-  const bottom = Math.floor((Math.max(...ys) + pad) / SQUARE_SIZE);
-
   for (let y = top; y <= bottom; y++) {
+    const py0 = y * SQUARE_SIZE - pad;
+    const py1 = (y + 1) * SQUARE_SIZE + pad;
     for (let x = left; x <= right; x++) {
-      const d = pieceOutline(x, y, seedOffset);
-      const p = new Path2D(d);
-      ctx.setTransform(1, 0, 0, 1, pad - x * SQUARE_SIZE, pad - y * SQUARE_SIZE);
-      const owners = cells
-        .filter(
-          (c) =>
-            c.r > x * SQUARE_SIZE - pad &&
-            c.l < (x + 1) * SQUARE_SIZE + pad &&
-            c.b > y * SQUARE_SIZE - pad &&
-            c.t < (y + 1) * SQUARE_SIZE + pad &&
-            overlap(p, c.path),
-        )
-        .map((c) => c.id);
-      if (owners.length) pieces.push({ x, y, d, owners, key: `${x}:${y}` });
+      const px0 = x * SQUARE_SIZE - pad;
+      const px1 = (x + 1) * SQUARE_SIZE + pad;
+      const candidates = [];
+      for (let i = 0; i < cells.length; i++) {
+        const c = cells[i];
+        if (c.r > px0 && c.l < px1 && c.b > py0 && c.t < py1) candidates.push(c);
+      }
+      if (!candidates.length) continue;
+
+      const piece = buildPiecePolygon(x, y, seedOffset);
+      const owners = [];
+      for (let i = 0; i < candidates.length; i++) {
+        if (polygonsOverlap(candidates[i], piece)) owners.push(candidates[i].id);
+      }
+      if (owners.length) {
+        pieces.push({ x, y, d: pieceOutline(x, y, seedOffset), owners, key: `${x}:${y}` });
+      }
     }
   }
   return pieces;

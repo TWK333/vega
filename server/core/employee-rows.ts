@@ -47,7 +47,12 @@ export async function saveRows(store: Store, employee: string, state: Obj, activ
     const data = JSON.stringify(task), before = rows.tasks.get(task.id);
     kept.add(task.id);
     if (before !== data) {
-      await store.putEmployeeTask(employee, task.id, active(task), task.createdAt || Date.now(), data);
+      await store.putEmployeeTask(employee, task.id, active(task), task.createdAt || Date.now(), data, {
+        status: typeof task.status === "string" ? task.status : "",
+        groupId: typeof task.group?.groupId === "string" ? task.group.groupId : null,
+        chainId: typeof task.chainId === "string" ? task.chainId : null,
+        hasSchedule: Boolean(task.schedule),
+      });
       if (before === undefined || JSON.parse(before).status !== task.status) moved.push(task);
     }
     rows.tasks.set(task.id, data);

@@ -1,12 +1,20 @@
 <script setup vapor>
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { formatDuration, formatTokens, turnStats } from "./conversation";
 const props = defineProps({
   messages: { type: Array, default: () => [] },
   startedAt: { type: Number, default: 0 },
   running: { type: Boolean, default: false },
+  expandAll: { type: Boolean, default: undefined },
+  expandVersion: { type: Number, default: 0 },
 });
-const expanded = ref(false);
+const expanded = ref(!!props.expandAll);
+watch(
+  () => [props.expandAll, props.expandVersion],
+  ([next]) => {
+    if (next !== undefined) expanded.value = !!next;
+  },
+);
 const stats = computed(() => turnStats(props.messages, props.startedAt));
 const rate = computed(() => {
   const { outputTokens, durationMs } = stats.value;
@@ -45,8 +53,7 @@ const tokenTitle = computed(() => {
     <span class="turn-fold-chevron" aria-hidden="true">{{ expanded ? "▾" : "▸" }}</span>
   </button>
   <div
-    v-if="messages.length || running"
-    v-show="running || expanded"
+    v-if="(messages.length || running) && (running || expanded)"
     :class="['turn-process', { folded: !running }]"
   >
     <slot></slot>

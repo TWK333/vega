@@ -66,6 +66,7 @@ import {
 } from "./work-intake";
 import {
   beijingDateKey,
+  beijingDayRange,
   beijingMonthKey,
   buildMonthGrid,
   formatScheduleRequest,
@@ -752,10 +753,9 @@ export class Employee {
     const root = this.root || this, running = root.ensuring.get(ownerId);
     if (running) return running;
     const task = (async () => {
-      for (const employee of await root.all()) {
-        if (employee.deleting) continue;
-        if ((await employee.profile()).ownerId === ownerId) return;
-      }
+      const active = (await root.all()).filter((employee) => !employee.deleting);
+      const profiles = await Promise.all(active.map((employee) => employee.profile().catch(() => undefined)));
+      if (profiles.some((p) => p?.ownerId === ownerId)) return;
       await root.create({ name: defaultEmployeeName(username) }, ownerId);
     })().finally(() => root.ensuring.delete(ownerId));
     root.ensuring.set(ownerId, task);
@@ -1084,6 +1084,26 @@ export class Employee {
   /** The employee record with its tasks and runs (rows, see employee-rows.ts). Pass runs:false for a tasks-only probe that must not be saved. */
   async state(opts?: { runs?: boolean }): Promise<EmployeeState> {
     return (await loadRows(this.store, this.employeeId, await this.profile(), opts)) as EmployeeState;
+  }
+  /** Read-only paginated view: all active tasks plus the newest `finishedLimit` ended tasks (avoiding full history scan). */
+  async statePage(opts?: { runs?: boolean; finishedLimit?: number }): Promise<{ state: EmployeeState; totalFinishedTasks: number; hasMoreFinishedTasks: boolean }> {
+    const includeRuns = opts?.runs === true;
+    const finishedLimit = opts?.finishedLimit ?? 50;
+    const [profile, page, runRows] = await Promise.all([
+      this.profile(),
+      this.store.employeeTasksPage(this.employeeId, finishedLimit),
+      includeRuns ? this.store.employeeRuns(this.employeeId) : Promise.resolve([]),
+    ]);
+    const state = {
+      ...profile,
+      tasks: page.rows.map((row) => JSON.parse(row.data)),
+      runs: runRows.map((row) => JSON.parse(row.data)),
+    } as EmployeeState;
+    return {
+      state,
+      totalFinishedTasks: page.totalFinishedTasks,
+      hasMoreFinishedTasks: page.hasMoreFinishedTasks,
+    };
   }
   /** The employee record without its tasks and runs, for callers that need neither. */
   async profile(): Promise<EmployeeProfile> {
@@ -3152,9 +3172,27 @@ export class Employee {
     if (!byOwner && event.schedule) event.schedule.byOwner = false;
     return this.intake(event, now);
   }
+  private async loadScheduleData(startMs: number, endMs: number): Promise<{ tasks: Task[]; runs: ScheduleRunLike[] }> {
+    await this.profile();
+    const scheduledRows = await this.store.employeeScheduledTasks(this.employeeId);
+    const tasks = scheduledRows.map((row) => JSON.parse(row.data) as Task);
+    const scheduledIds = tasks.map((task) => task.id);
+    const runs = startMs < endMs
+      ? ((await this.store.employeeScheduleRuns(this.employeeId, scheduledIds, startMs, endMs)) as ScheduleRunLike[])
+      : [];
+    const known = new Set(scheduledIds);
+    const missingIds = [...new Set(runs.map((run) => run.taskId).filter((id) => Boolean(id) && !known.has(id)))];
+    if (missingIds.length) {
+      const extra = await this.store.employeeTasksByIds(missingIds);
+      for (const taskId of missingIds) {
+        const found = extra.get(taskId);
+        if (found && found.employee === this.employeeId) tasks.push(found.task as Task);
+      }
+    }
+    return { tasks, runs };
+  }
   /** 日历月视图轻量摘要：仅返回日期范围内的计数与状态标记，不展开各日详情。 */
   async scheduleSummary(opts: { month?: string; from?: string; to?: string } = {}, now = Date.now()) {
-    const s = await this.state();
     let from = opts.from || "", to = opts.to || "";
     if (!from || !to) {
       const parsed = parseMonthKey(opts.month || beijingMonthKey(now));
@@ -3165,13 +3203,19 @@ export class Employee {
     } else {
       assert(parseDateKey(from) && parseDateKey(to), "无效的日期格式，应为 YYYY-MM-DD");
     }
-    return summarizeScheduleRange(s.tasks, s.runs as ScheduleRunLike[], from, to);
+    const fromRange = beijingDayRange(from)!;
+    const toRange = beijingDayRange(to)!;
+    const { tasks, runs } = fromRange.start <= toRange.start
+      ? await this.loadScheduleData(fromRange.start, toRange.end)
+      : await this.loadScheduleData(0, 0);
+    return summarizeScheduleRange(tasks, runs, from, to);
   }
   /** 单日定时会话详情：按需只计算并返回所选日期的定时会话与执行记录。 */
   async scheduleDay(dateKey: string) {
-    assert(parseDateKey(dateKey), "无效的日期格式，应为 YYYY-MM-DD");
-    const s = await this.state();
-    const items = projectScheduleDay(s.tasks, s.runs as ScheduleRunLike[], dateKey);
+    const range = beijingDayRange(dateKey);
+    assert(range, "无效的日期格式，应为 YYYY-MM-DD");
+    const { tasks, runs } = await this.loadScheduleData(range.start, range.end);
+    const items = projectScheduleDay(tasks, runs, dateKey);
     return { date: dateKey, items, total: items.length };
   }
   private parseScheduleScopeInput(raw: Obj) {

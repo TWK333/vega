@@ -9,7 +9,7 @@ import { getRequestURL, setHeader, type H3Event } from "h3";
  * a lane is backed up. Lane 0 carries control (ready/mode/results/close), lanes ≥1 carry bulk payloads.
  */
 export type Request = { url: string; headers: Headers };
-export type SendOptions = { data?: boolean; key?: string };
+export type SendOptions = { data?: boolean; key?: string; frame?: string };
 export type Wire = {
   id: string;
   request: Request;
@@ -45,7 +45,8 @@ export type SseOptions = {
   ongone?: () => void;
 };
 
-const frame = (value: unknown) => "data: " + JSON.stringify(value) + "\n\n";
+/** Formats one JSON value into a wire-ready SSE frame so broadcasts can serialize once and reuse across channels. */
+export const sseFrame = (value: unknown) => "data: " + JSON.stringify(value) + "\n\n";
 
 export class SseChannel {
   id = randomBytes(16).toString("base64url");
@@ -96,15 +97,22 @@ export class SseChannel {
   }
   /** Control messages keep their order on lane 0; they are never spread or dropped. */
   control(value: unknown) {
+    this.controlFrame(sseFrame(value));
+  }
+  /** Sends a pre-serialized SSE frame ("data: ...\\n\\n") on lane 0 without re-running JSON.stringify. */
+  controlFrame(text: string) {
     const lane = this.lanes.get(0);
-    if (lane) lane.sink.write(frame(value));
+    if (lane) lane.sink.write(text);
   }
   /** Bulk payloads: sticky by key so one conversation keeps its order, spread across lanes otherwise. */
   data(value: unknown, key?: string) {
+    this.dataFrame(sseFrame(value), key);
+  }
+  /** Sends a pre-serialized SSE frame ("data: ...\\n\\n") on a data lane without re-running JSON.stringify. */
+  dataFrame(text: string, key?: string) {
     const control = this.lanes.get(0);
     if (!control) return;
-    const text = frame(value),
-      data = [...this.lanes.values()].filter((lane) => lane.index > 0);
+    const data = [...this.lanes.values()].filter((lane) => lane.index > 0);
     if (!data.length) {
       // No extra lane yet: the payload still goes on lane 0 so it cannot stall, and once that lane is carrying
       // a full high-water mark the peer is asked for the first data lane. Without this the channel never expands.
@@ -162,9 +170,10 @@ export class SseChannel {
   close(code: number, reason: string) {
     const lanes = [...this.lanes.values()];
     if (!lanes.length) return;
+    const text = sseFrame({ type: "closed", code, reason });
     for (const lane of lanes) {
-      if (lane.index === 0) this.control({ type: "closed", code, reason });
-      else lane.sink.write(frame({ type: "closed", code, reason }));
+      if (lane.index === 0) this.controlFrame(text);
+      else lane.sink.write(text);
       this.detach(lane.index);
       lane.sink.end();
     }
@@ -194,6 +203,9 @@ export class SseChannels {
     const entry = this.entries.get(id);
     if (!entry || entry.owner !== owner) throw Error("实时连接已失效，请重新连接");
     return entry.channel;
+  }
+  has(id: string) {
+    return this.entries.has(id);
   }
   get size() {
     return this.entries.size;
@@ -242,8 +254,13 @@ export function wire(channel: SseChannel, request: Request): Wire {
     id: channel.id,
     request,
     send(value, options) {
-      if (options?.data) channel.data(value, options.key);
-      else channel.control(value);
+      if (options?.data) {
+        if (options.frame !== undefined) channel.dataFrame(options.frame, options.key);
+        else channel.data(value, options.key);
+      } else {
+        if (options?.frame !== undefined) channel.controlFrame(options.frame);
+        else channel.control(value);
+      }
     },
     close: (code, reason) => channel.close(code, reason),
     get buffered() {

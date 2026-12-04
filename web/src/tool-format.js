@@ -1,10 +1,11 @@
 const INDENT = "  ";
 const MAX_PARSE_DEPTH = 3;
 const MAX_FORMAT_DEPTH = 24;
-const MAX_CACHE_ENTRIES = 128;
+const MAX_CACHE_ENTRIES = 256;
 const MAX_CACHE_LENGTH = 100_000;
 
 const cache = new Map();
+const objectCache = new WeakMap();
 
 function normalizeLineEndings(text) {
   return text.replace(/\r\n?/g, "\n");
@@ -108,18 +109,34 @@ function remember(key, value) {
   return value;
 }
 
+function formatObjectCached(value) {
+  if (value !== null && typeof value === "object") {
+    const hit = objectCache.get(value);
+    if (hit !== undefined) return hit;
+    const formatted = formatJsonValue(value, 0, 0, new Set());
+    if (formatted.length <= MAX_CACHE_LENGTH) objectCache.set(value, formatted);
+    return formatted;
+  }
+  return formatJsonValue(value, 0, 0, new Set());
+}
+
 /** Format an arbitrary JS value (such as tool call arguments) as readable JSON with real newlines and tabs. */
 export function formatToolValue(value) {
   if (value === undefined) return "";
   if (typeof value === "string") return formatToolText(value);
-  return formatJsonValue(value, 0, 0, new Set());
+  return formatObjectCached(value);
 }
 
 /** Format a tool result string: pretty-print JSON payloads and render escaped newlines/tabs/carriage returns cleanly. */
 export function formatToolText(raw) {
   if (raw == null || raw === "") return "";
-  if (typeof raw !== "string") return formatJsonValue(raw, 0, 0, new Set());
-  if (cache.has(raw)) return cache.get(raw);
+  if (typeof raw !== "string") return formatObjectCached(raw);
+  if (cache.has(raw)) {
+    const hit = cache.get(raw);
+    cache.delete(raw);
+    cache.set(raw, hit);
+    return hit;
+  }
 
   const normalized = normalizeLineEndings(raw);
   const trimmed = normalized.trim();

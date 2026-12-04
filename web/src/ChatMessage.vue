@@ -8,23 +8,58 @@ import MoodWeather from "./MoodWeather.vue";
 import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import StepOutput from "./StepOutput.vue";
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { taskLabel, taskTone, shortTime } from "./task-status";
 import { cleanTaskTitle, taskDisplayTitle } from "./conversation";
 import { chainEdgeLabel } from "../../shared/task-chain";
 import PressMention from "./PressMention.vue";
-import { canPreviewHtml, exportResult, exportTitleOf, previewHtml } from "./export-result.js";
+import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 import { filesArchiveBase } from "./markdown.js";
 import { quoteOf } from "../../shared/chat-quote";
-const props = defineProps({ message: Object, name: String, avatar: String, employeeId: String, groupId: String, taskStatus: Object, tasks: Array, hiddenTaskIds: Set, hideStepOutput: Boolean, topicContext: Object, loadStepOutput: Function, quotable: Boolean, rememberable: Boolean, continued: Boolean, viewerId: String, openAuthor: Boolean, mentionAuthor: Boolean, selfTint: Object, moodWeather: String });
-const emit = defineEmits(["quote", "jump", "task", "retry", "remember", "author", "mention"]);
+const props = defineProps({
+  message: Object,
+  name: String,
+  avatar: String,
+  avatars: Object,
+  employeeId: String,
+  groupId: String,
+  taskStatus: Object,
+  tasks: Array,
+  taskById: Object,
+  hiddenTaskIds: Set,
+  hideStepOutput: Boolean,
+  topicContext: Object,
+  loadStepOutput: Function,
+  quotable: Boolean,
+  rememberable: Boolean,
+  rememberAction: Function,
+  continued: Boolean,
+  groupPos: String,
+  viewerId: String,
+  openAuthor: Boolean,
+  mentionAuthor: Boolean,
+  selfTint: Object,
+  moodWeather: String,
+});
+const emit = defineEmits(["quote", "jump", "task", "retry", "remember", "author", "mention", "refill"]);
 // In a group, long-pressing an employee's avatar @mentions it in the composer (mentionAuthor); a tap still opens it.
 const pressable = computed(() => props.mentionAuthor && sender.value.kind === "employee");
-const exportOpen = ref(false), exporting = ref(false), exportError = ref("");
+const exportEl = ref(null), exportOpen = ref(false), exporting = ref(false), exportError = ref("");
+const copied = ref(false), rememberState = ref("idle");
+let copyTimer = null, rememberTimer = null;
+
+function lookupAvatar(id, fallback = "") {
+  if (id && props.avatars) {
+    const resolved = props.avatars instanceof Map ? props.avatars.get(id) : props.avatars[id];
+    if (resolved) return resolved;
+  }
+  return fallback || "";
+}
+
 // Task links show the employee's live task status (the copy stored in the message is a snapshot from when it was written).
-// In a group every message carries its author (a user or an employee, avatar filled in by the group view); only the
-// viewer's own messages sit on the right. A private chat has no authors: user messages are mine, the rest the employee's.
+// In a group every message carries its author (a user or an employee, avatar filled in by avatars Map or the author snapshot);
+// only the viewer's own messages sit on the right. A private chat has no authors: user messages are mine, the rest the employee's.
 const mine = computed(() => props.message.role === "user" && (!props.message.author || props.message.author.id === props.viewerId));
 const source = computed(() => props.quotable && quoteOf(props.message));
 const replyLabel = computed(() => props.message.author ? "回复" : "引用");
@@ -39,11 +74,20 @@ const legacyOutput = computed(() => {
 const loadedStep = ref(null), stepLoading = ref(false), stepError = ref("");
 const stepOutput = computed(() => loadedStep.value || (typeof props.message.stepOutput === "object" ? props.message.stepOutput : legacyOutput.value));
 const bodyText = computed(() => legacyOutput.value ? "步骤产物已保存。" : props.message.displayText || props.message.text);
-const sender = computed(() => props.message.author ? { kind: props.message.author.kind, id: props.message.author.id, name: props.message.author.name, avatar: props.message.author.avatar || "" } : { kind: "employee", id: props.employeeId, name: props.name, avatar: props.avatar });
+const copyableText = computed(() => String(props.message.displayText || props.message.text || "").trim());
+const canRefill = computed(() => mine.value && props.quotable && Boolean(copyableText.value || props.message.images?.length || props.message.files?.length));
+const sender = computed(() => props.message.author
+  ? { kind: props.message.author.kind, id: props.message.author.id, name: props.message.author.name, avatar: lookupAvatar(props.message.author.id, props.message.author.avatar) }
+  : { kind: "employee", id: props.employeeId, name: props.name, avatar: lookupAvatar(props.employeeId, props.avatar) });
+const ownAuthorAvatar = computed(() => props.message.author ? lookupAvatar(props.message.author.id, props.message.author.avatar) : "");
 // My own bubbles take the color of the employee I am talking to (the chat view passes it); their replies stay neutral.
 const tint = computed(() => (mine.value && !props.message.error ? props.selfTint : undefined));
 const statusOf = (task) => props.taskStatus?.[task.id] ?? (props.tasks ? "deleted" : task.status);
-const taskInfoOf = (taskId) => (props.tasks || []).find((task) => task.id === taskId);
+const taskInfoOf = (taskId) => {
+  if (!taskId) return undefined;
+  if (props.taskById) return props.taskById instanceof Map ? props.taskById.get(taskId) : props.taskById[taskId];
+  return (props.tasks || []).find((task) => task.id === taskId);
+};
 const attachedTasks = computed(() => (props.message.tasks || []).filter((task) => !props.hiddenTaskIds?.has(task.id)));
 const topicStatus = computed(() => props.topicContext ? (props.taskStatus?.[props.topicContext.id] ?? props.topicContext.status) : "");
 const topicDeleted = computed(() => topicStatus.value === "deleted");
@@ -51,11 +95,22 @@ const topicTitle = computed(() => cleanTaskTitle(props.topicContext?.title) || (
 const showTopicHeader = computed(() => !!props.topicContext && !props.continued);
 const promotedTopicTask = computed(() => showTopicHeader.value && attachedTasks.value.some((task) => task.id === props.topicContext.id));
 const footerTasks = computed(() => promotedTopicTask.value ? attachedTasks.value.filter((task) => task.id !== props.topicContext.id) : attachedTasks.value);
+const resolvedTaskMap = computed(() => {
+  const map = new Map();
+  for (const refItem of props.message.taskRefs || []) {
+    if (refItem?.id && !map.has(refItem.id)) map.set(refItem.id, taskInfoOf(refItem.id));
+  }
+  for (const task of footerTasks.value) {
+    if (task?.id && !map.has(task.id)) map.set(task.id, taskInfoOf(task.id));
+  }
+  return map;
+});
 const bubbleStyle = computed(() => {
   const topicColor = props.topicContext?.color && !props.message.error ? { "--topic-color": props.topicContext.color } : undefined;
   if (!tint.value && !topicColor) return undefined;
   return { ...tint.value, ...topicColor };
 });
+const groupPosClass = computed(() => (props.groupPos ? "pos-" + props.groupPos : ""));
 const stepTask = computed(() => typeof props.message.stepOutput === "object" && !props.message.stepOutput?.legacy ? props.message.tasks?.[0] : undefined);
 const canOpenStep = computed(() => !!stepTask.value && statusOf(stepTask.value) !== "deleted");
 const showStepLink = computed(() => !props.hideStepOutput && !!stepOutput.value && (canOpenStep.value || (stepOutput.value.omitted && !loadedStep.value)));
@@ -71,11 +126,7 @@ async function openStep() {
   }
   finally { stepLoading.value = false; }
 }
-const linkedTask = computed(() => {
-  const id = props.message.tasks?.[0]?.id;
-  return id ? (props.tasks || []).find((task) => task.id === id) : undefined;
-});
-// Delivery bubbles stay brief; export always prefers the live task's full result.
+const linkedTask = computed(() => taskInfoOf(props.message.tasks?.[0]?.id));
 // Bubble text stays brief; export always pulls the live task's full result, never the truncated delivery summary.
 const exportMarkdown = computed(() => {
   const task = linkedTask.value;
@@ -92,6 +143,7 @@ async function runExport(format) {
   exporting.value = true;
   exportError.value = "";
   try {
+    const { exportResult } = await import("./export-result.js");
     await exportResult(format, { title: exportTitle.value, request: linkedTask.value?.text, markdown: exportMarkdown.value, archiveBase: archiveBase.value });
     exportOpen.value = false;
   } catch (error) {
@@ -105,6 +157,7 @@ async function runPreview() {
   exporting.value = true;
   exportError.value = "";
   try {
+    const { previewHtml } = await import("./export-result.js");
     await previewHtml({
       title: exportTitle.value,
       request: linkedTask.value?.text,
@@ -121,9 +174,108 @@ async function runPreview() {
     exporting.value = false;
   }
 }
+
+async function copyMessage() {
+  const text = copyableText.value;
+  if (!text) return;
+  let ok = false;
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch {}
+  if (!ok && typeof document !== "undefined") {
+    try {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;";
+      document.body.appendChild(area);
+      area.select();
+      ok = document.execCommand("copy");
+      area.remove();
+    } catch {}
+  }
+  if (ok) {
+    copied.value = true;
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => { copied.value = false; }, 1800);
+  }
+}
+
+watch(() => [props.message?.seq, props.message?.clientMessageId], () => {
+  clearTimeout(rememberTimer);
+  rememberState.value = "idle";
+});
+
+async function onRememberClick() {
+  if (rememberState.value !== "idle" || !props.message?.text) return;
+  rememberState.value = "saving";
+  const applyResult = async (result) => {
+    try {
+      const value = result && typeof result.then === "function" ? await result : result;
+      rememberState.value = value === false ? "idle" : "saved";
+    } catch {
+      rememberState.value = "idle";
+    }
+  };
+  if (typeof props.rememberAction === "function") {
+    try {
+      await applyResult(props.rememberAction(props.message));
+    } catch {
+      rememberState.value = "idle";
+    }
+    return;
+  }
+  let settled = false;
+  const settle = (result) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(rememberTimer);
+    void applyResult(result);
+  };
+  emit("remember", props.message, settle);
+  if (!settled) {
+    rememberTimer = setTimeout(() => {
+      if (!settled && rememberState.value === "saving") rememberState.value = "saved";
+    }, 240);
+  }
+}
+
+function onExportOutside(event) {
+  if (!exportOpen.value) return;
+  if (exportEl.value && exportEl.value.contains(event.target)) return;
+  exportOpen.value = false;
+}
+function onExportKeydown(event) {
+  if (!exportOpen.value || event.key !== "Escape") return;
+  event.preventDefault();
+  event.stopPropagation();
+  exportOpen.value = false;
+}
+watch(exportOpen, (open) => {
+  if (typeof document === "undefined") return;
+  if (open) {
+    document.addEventListener("pointerdown", onExportOutside, true);
+    document.addEventListener("keydown", onExportKeydown, true);
+  } else {
+    document.removeEventListener("pointerdown", onExportOutside, true);
+    document.removeEventListener("keydown", onExportKeydown, true);
+  }
+});
+
+onBeforeUnmount(() => {
+  clearTimeout(copyTimer);
+  clearTimeout(rememberTimer);
+  if (typeof document !== "undefined") {
+    document.removeEventListener("pointerdown", onExportOutside, true);
+    document.removeEventListener("keydown", onExportKeydown, true);
+  }
+});
 </script>
 <template>
-  <article class="chat-message" :class="[mine ? 'user' : 'assistant', { continued, authored: !!message.author }]" :data-message-seq="message.seq" tabindex="-1">
+  <article class="chat-message" :class="[mine ? 'user' : 'assistant', { continued, authored: !!message.author }, groupPosClass]" :data-message-seq="message.seq" tabindex="-1">
     <span v-if="!mine && continued" class="chat-avatar spacer" aria-hidden="true"></span>
     <span v-else-if="!mine" class="chat-avatar-wrap">
       <button v-if="openAuthor" type="button" class="chat-avatar author-link" :aria-label="'打开和 ' + sender.name + ' 的聊天'" :title="'打开和 ' + sender.name + ' 的聊天'" @click="emit('author', sender.id)"><PressMention :name="sender.name" :disabled="!pressable" @press="emit('mention', $event)"><EmployeeAvatar :employee-id="sender.id" :name="sender.name" :avatar="sender.avatar" /></PressMention></button>
@@ -136,15 +288,17 @@ async function runPreview() {
         <strong v-else-if="!mine && !continued">{{ sender.name }}</strong>
         <span v-if="!mine && !continued && sender.kind === 'user' && message.author" class="author-tag">用户</span>
         <time v-if="message.at">{{ shortTime(message.at) }}</time>
+        <button v-if="copyableText" type="button" class="chat-reply" :class="{ done: copied }" :aria-label="copied ? '已复制' : '复制消息'" :title="copied ? '已复制' : '复制'" @click="copyMessage"><Icon :name="copied ? 'check' : 'copy'" :size="13" /><span class="reply-label">{{ copied ? '已复制' : '复制' }}</span></button>
+        <button v-if="canRefill" type="button" class="chat-reply" aria-label="重新编辑这条消息" title="回填到输入框重新编辑" @click="emit('refill', message)"><Icon name="edit" :size="13" /><span class="reply-label">重新编辑</span></button>
         <button v-if="source" type="button" class="chat-reply" :aria-label="replyLabel + '这条消息'" :title="replyLabel" @click="emit('quote', source)"><Icon name="reply" :size="13" /><span class="reply-label">{{ replyLabel }}</span></button>
-        <button v-if="rememberable && !mine && message.text" type="button" class="chat-reply" aria-label="记住这句" title="记住这句" @click="emit('remember', message)"><Icon name="memory" :size="13" /><span class="reply-label">记住</span></button>
+        <button v-if="rememberable && !mine && message.text" type="button" class="chat-reply" :class="{ done: rememberState === 'saved' }" :disabled="rememberState !== 'idle'" :aria-busy="rememberState === 'saving'" :aria-label="rememberState === 'saved' ? '已记住这句' : '记住这句'" :title="rememberState === 'saved' ? '已记住' : '记住这句'" @click="onRememberClick"><span v-if="rememberState === 'saving'" class="spinner mini-spinner" aria-hidden="true"></span><Icon v-else :name="rememberState === 'saved' ? 'check' : 'memory'" :size="13" /><span class="reply-label">{{ rememberState === 'saving' ? '保存中…' : rememberState === 'saved' ? '已记住' : '记住' }}</span></button>
       </div>
       <button v-if="message.quote" type="button" class="chat-quote" :aria-label="'跳转到 ' + quoteName + ' 的消息：' + message.quote.text" @click="emit('jump', message.quote.seq)"><Icon name="reply" :size="12" /><strong>{{ quoteName }}</strong><span>{{ message.quote.text }}</span></button>
       <div v-if="message.taskRefs?.length" class="chat-task-refs">
         <button v-for="ref in message.taskRefs" :key="ref.id" type="button" class="chat-task-ref" @click="emit('task', ref.id)">
           <Icon name="tasks" :size="12" />
           <span v-if="ref.chainSeq" class="ref-seq">#{{ ref.chainSeq }}</span>
-          <span class="ref-title">{{ taskDisplayTitle(taskInfoOf(ref.id) || ref) || ref.id }}</span>
+          <span class="ref-title">{{ taskDisplayTitle(resolvedTaskMap.get(ref.id) || ref) || ref.id }}</span>
         </button>
       </div>
       <div class="chat-bubble" :class="{ failed: message.error, tinted: !!tint, 'has-topic': !!topicContext?.color && !message.error }" :style="bubbleStyle" :role="message.error ? 'alert' : undefined">
@@ -171,8 +325,8 @@ async function runPreview() {
           </button>
           <button v-for="task in footerTasks" :key="task.id" type="button" class="chat-bubble-link chat-task-link" :data-task-id="task.id" :disabled="statusOf(task) === 'deleted'" :aria-label="(statusOf(task) === 'deleted' ? '任务已删除：' : '查看任务：') + task.title" @click="emit('task', task.id)">
             <Icon name="tasks" :size="13" />
-            <span v-if="taskInfoOf(task.id)?.chainSeq" class="chat-chain-tag">#{{ taskInfoOf(task.id).chainSeq }}<template v-if="taskInfoOf(task.id)?.edgeKind"> {{ chainEdgeLabel(taskInfoOf(task.id).edgeKind) }}</template></span>
-            <span class="chat-link-text">任务：{{ taskDisplayTitle(taskInfoOf(task.id) || task) }}</span>
+            <span v-if="resolvedTaskMap.get(task.id)?.chainSeq" class="chat-chain-tag">#{{ resolvedTaskMap.get(task.id).chainSeq }}<template v-if="resolvedTaskMap.get(task.id)?.edgeKind"> {{ chainEdgeLabel(resolvedTaskMap.get(task.id).edgeKind) }}</template></span>
+            <span class="chat-link-text">任务：{{ taskDisplayTitle(resolvedTaskMap.get(task.id) || task) }}</span>
             <span v-if="statusOf(task)" :class="['badge', taskTone(statusOf(task))]">{{ taskLabel(statusOf(task)) }}</span>
             <Icon v-if="statusOf(task) !== 'deleted'" name="right" :size="13" />
           </button>
@@ -185,7 +339,7 @@ async function runPreview() {
         <button v-else-if="message.sendStatus === 'failed'" type="button" :disabled="!quotable" :title="message.sendError" aria-label="重发这条消息" @click="emit('retry', message)">发送未确认 · 点击重发</button>
         <span v-else>已送达</span>
       </div>
-      <div v-if="canExport" class="chat-export">
+      <div v-if="canExport" ref="exportEl" class="chat-export">
         <div class="chat-export-actions">
           <button type="button" class="chat-export-toggle" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出完整结果</button>
           <button v-if="canPreview" type="button" class="chat-export-toggle chat-export-preview" :disabled="exporting" title="在新窗口打开 HTML 预览" @click="runPreview"><Icon name="external" :size="14" />HTML 预览</button>
@@ -200,7 +354,7 @@ async function runPreview() {
       </div>
     </div>
     <span v-if="mine && message.author && continued" class="chat-avatar spacer" aria-hidden="true"></span>
-    <span v-else-if="mine && message.author" class="chat-avatar" aria-hidden="true"><UserAvatar :user-id="message.author.id" :name="message.author.name" :avatar="message.author.avatar" /></span>
+    <span v-else-if="mine && message.author" class="chat-avatar" aria-hidden="true"><UserAvatar :user-id="message.author.id" :name="message.author.name" :avatar="ownAuthorAvatar" /></span>
   </article>
 </template>
 <style scoped>
@@ -232,26 +386,33 @@ async function runPreview() {
 .chat-send-status .spinner { width: 11px; height: 11px; }
 .chat-send-status button { min-height: 28px; padding: 2px 4px; border: 0; background: transparent; color: var(--danger); font-size: 12px; }
 .chat-reply { gap: 3px; min-height: 20px; padding: 0 4px; border: 0; background: transparent; color: var(--muted); font-size: 11px; font-weight: 400; opacity: 0; }
-.chat-message:hover .chat-reply, .chat-message:focus-within .chat-reply, .chat-reply:focus-visible { opacity: 1; }
+.chat-message:hover .chat-reply, .chat-message:focus-within .chat-reply, .chat-reply:focus-visible, .chat-reply.done { opacity: 1; }
 .chat-reply:hover:not(:disabled) { background: var(--surface-2); color: var(--accent); }
+.chat-reply.done { color: var(--ok); }
+.chat-reply:disabled { opacity: .85; cursor: default; }
+.mini-spinner { width: 11px; height: 11px; border-width: 1.5px; }
 .chat-bubble { justify-self: start; min-width: 0; max-width: 100%; padding: 9px 13px; border-radius: 4px 14px 14px 14px; background: var(--assistant-bubble-bg, var(--surface-2)); box-shadow: var(--assistant-bubble-shadow, none); line-height: 1.65; overflow-wrap: anywhere; }
 .chat-bubble.has-topic { border-radius: 6px 14px 14px 6px; box-shadow: inset 3px 0 var(--topic-color); }
-/* Stacked bubbles keep large rounding only on the group's outer corners so the inner edge reads as one straight column. */
-.chat-message:not(.continued):has(+ .chat-message.continued) .chat-bubble { border-radius: 4px 14px 6px 2px; }
-.chat-message.continued:has(+ .chat-message.continued) .chat-bubble { border-radius: 2px 6px 6px 2px; }
-.chat-message.continued:not(:has(+ .chat-message.continued)) .chat-bubble { border-radius: 2px 6px 14px 14px; }
-.chat-message:not(.continued):has(+ .chat-message.continued) .chat-bubble.has-topic { border-radius: 6px 14px 6px 0; }
-.chat-message.continued:has(+ .chat-message.continued) .chat-bubble.has-topic { border-radius: 0 6px 6px 0; }
-.chat-message.continued:not(:has(+ .chat-message.continued)) .chat-bubble.has-topic { border-radius: 0 6px 14px 6px; }
+/* Stacked bubbles use explicit groupPos classes (pos-first/pos-middle/pos-last) to avoid expensive :has() sibling invalidation. */
+.chat-message.continued:not(.pos-first):not(.pos-middle):not(.pos-last):not(.pos-single) .chat-bubble { border-radius: 2px 6px 14px 14px; }
+.chat-message.continued:not(.pos-first):not(.pos-middle):not(.pos-last):not(.pos-single) .chat-bubble.has-topic { border-radius: 0 6px 14px 6px; }
+.chat-message.pos-first .chat-bubble { border-radius: 4px 14px 6px 2px; }
+.chat-message.pos-middle .chat-bubble { border-radius: 2px 6px 6px 2px; }
+.chat-message.pos-last .chat-bubble { border-radius: 2px 6px 14px 14px; }
+.chat-message.pos-first .chat-bubble.has-topic { border-radius: 6px 14px 6px 0; }
+.chat-message.pos-middle .chat-bubble.has-topic { border-radius: 0 6px 6px 0; }
+.chat-message.pos-last .chat-bubble.has-topic { border-radius: 0 6px 14px 6px; }
 .user .chat-bubble { justify-self: end; border-radius: 14px 4px 14px 14px; background: var(--bubble-bg, var(--accent-soft)); color: var(--user-bubble-text, #13254f); box-shadow: var(--user-bubble-shadow, none); }
 .user .chat-bubble.tinted { background: var(--bubble-tint-bg); color: var(--bubble-tint-ink); box-shadow: none; }
 .user .chat-bubble.has-topic { border-radius: 14px 6px 6px 14px; box-shadow: inset -3px 0 var(--topic-color); }
-.chat-message.user:not(.continued):has(+ .chat-message.user.continued) .chat-bubble { border-radius: 14px 4px 2px 6px; }
-.chat-message.user.continued:has(+ .chat-message.user.continued) .chat-bubble { border-radius: 6px 2px 2px 6px; }
-.chat-message.user.continued:not(:has(+ .chat-message.user.continued)) .chat-bubble { border-radius: 6px 2px 14px 14px; }
-.chat-message.user:not(.continued):has(+ .chat-message.user.continued) .chat-bubble.has-topic { border-radius: 14px 6px 0 6px; }
-.chat-message.user.continued:has(+ .chat-message.user.continued) .chat-bubble.has-topic { border-radius: 6px 0 0 6px; }
-.chat-message.user.continued:not(:has(+ .chat-message.user.continued)) .chat-bubble.has-topic { border-radius: 6px 0 6px 14px; }
+.chat-message.user.continued:not(.pos-first):not(.pos-middle):not(.pos-last):not(.pos-single) .chat-bubble { border-radius: 6px 2px 14px 14px; }
+.chat-message.user.continued:not(.pos-first):not(.pos-middle):not(.pos-last):not(.pos-single) .chat-bubble.has-topic { border-radius: 6px 0 6px 14px; }
+.chat-message.user.pos-first .chat-bubble { border-radius: 14px 4px 2px 6px; }
+.chat-message.user.pos-middle .chat-bubble { border-radius: 6px 2px 2px 6px; }
+.chat-message.user.pos-last .chat-bubble { border-radius: 6px 2px 14px 14px; }
+.chat-message.user.pos-first .chat-bubble.has-topic { border-radius: 14px 6px 0 6px; }
+.chat-message.user.pos-middle .chat-bubble.has-topic { border-radius: 6px 0 0 6px; }
+.chat-message.user.pos-last .chat-bubble.has-topic { border-radius: 6px 0 6px 14px; }
 /* A colored bubble keeps its links and mentions readable instead of accent-blue on the same color. */
 .chat-bubble.tinted :deep(a), .chat-bubble.tinted :deep(.mention) { color: inherit; text-decoration: underline; }
 .chat-bubble.failed { background: var(--danger-soft); box-shadow: inset 3px 0 var(--danger); }

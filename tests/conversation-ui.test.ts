@@ -3,32 +3,45 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
-import { computed, nextTick, reactive, ref, watch } from "vue";
+import { computed, nextTick, reactive, ref, shallowRef, watch } from "vue";
 import { createChatHistory, mergeMessages } from "../web/src/chat-history.js";
 import { employeeChatMessages, continuesPrevious, chatCardVisibility, messageTaskId, taskAccentColor, cleanTaskTitle, taskDisplayTitle } from "../web/src/conversation.js";
-import { attachmentPayload, isImage, useAttachmentInput } from "../web/src/attachments.js";
+import { attachmentPayload, clearAttachments, isImage, useAttachmentInput } from "../web/src/attachments.js";
+import { createOutboxStore, useOutbox } from "../web/src/use-outbox.js";
+import { useStickBottom } from "../web/src/use-stick-bottom.js";
 
 const chat = readFileSync("web/src/EmployeeChat.vue", "utf8");
-const between = (start: string, end: string) => chat.slice(chat.indexOf(start), chat.indexOf(end));
+const between = (start: string, end: string) => {
+  const i = chat.indexOf(start), j = chat.indexOf(end, i >= 0 ? i : 0);
+  if (i < 0 || j < 0) throw Error(`Missing slice markers: ${JSON.stringify(start)} -> ${JSON.stringify(end)}`);
+  return chat.slice(i, j);
+};
 function mount(api: any = async () => ({ messages: [], running: false }), crypto: any = webcrypto) {
-  const messages = ref<any[]>([]), running = ref(false), hasMore = ref(false);
+  const messages = shallowRef<any[]>([]), olderReferences = shallowRef<any[]>([]), running = ref(false), stopping = ref(false), waking = ref(false), hasMore = ref(false);
   const history = createChatHistory({ api, path: () => "/employees/fixture/chat", messages, running, hasMore });
+  const outboxStore = createOutboxStore();
   const context: any = {
-    console, ref, computed, watch, crypto, nextTick, history, messages, running, hasMore, disposed: false, turn: 0, error: ref(""), transcript: ref(null), busy: ref(false), uploading: ref(false), artifactSession: ref(""),
-    props: { employeeId: "fixture", api, composer: reactive({ text: "", attachments: [], quote: undefined }) },
-    employeeChatMessages, continuesPrevious, chatCardVisibility, attachmentPayload, isImage, seenSeq: () => 0, markSeen: () => {},
+    console, ref, shallowRef, computed, watch, crypto, nextTick, setTimeout, clearTimeout, Float64Array,
+    history, messages, olderReferences, running, stopping, waking, hasMore, error: ref(""), notice: ref(""),
+    transcript: ref(null), listEl: ref(null), input: ref(null), busy: ref(false), uploading: ref(false), artifactSession: ref(""),
+    props: { employeeId: "fixture", api, composer: reactive({ text: "", attachments: [], quote: undefined, taskRefs: [] }) },
+    employeeChatMessages, continuesPrevious, chatCardVisibility, attachmentPayload, clearAttachments, isImage, mergeMessages,
+    useOutbox, sharedOutboxStore: outboxStore, useStickBottom, seenSeq: () => 0, markSeen: () => {},
   };
   const methods = vm.runInNewContext([
-    "let turn = 0;",
     between("const draft = computed", "const visible ="),
-    between("const visible =", "const history ="),
-    between("const nearBottom =", "/** Prepend one older page"),
-    between("async function refresh(apply", "const { uploading, upload, paste }"),
+    between("const visible =", "// 我发出的消息"),
+    between("async function refresh(apply", "const {\n  uploading,"),
     between("async function send()", "async function stop()"),
-    between("function handleEvent(event)", "watch(() => props.revision"),
-    "({ refresh, handleEvent, finishTurn, send, retry, outbox, displayed, visible, typingContinued })",
+    between("function handleEvent(event)", "let pendingRevisionRefresh"),
+    "({ refresh, handleEvent, finishTurn, send, retry, outbox, outboxCtrl, stick, displayed, visible, typingContinued, _dispose: () => { disposed = true; stick.dispose(); } })",
   ].join("\n"), context);
-  return { ...context, ...methods, dispose: () => { context.disposed = true; } };
+  return {
+    ...context,
+    ...methods,
+    dispose: () => methods._dispose(),
+    clearAllOutboxes: () => outboxStore.clearAll(),
+  };
 }
 
 test("连续讨论只隐藏较早的相同任务和产物入口，不改原消息", () => {
@@ -107,7 +120,7 @@ test("mobile HTTP contexts without randomUUID can send and retry with the same s
   const calls: any[] = [];
   const state = mount(async (_path: string, method: string, body: any) => {
     if (method !== "POST") return { messages: [], running: true };
-    calls.push(body);
+    calls.push(JSON.parse(JSON.stringify(body)));
     if (calls.length === 1) throw Error("offline");
     return {};
   }, { getRandomValues: webcrypto.getRandomValues.bind(webcrypto) });
@@ -128,8 +141,11 @@ test("mobile HTTP contexts without randomUUID can send and retry with the same s
 test("incoming messages do not pull a reader away from older history", async () => {
   const state = mount(async () => ({ session: { id: "s" }, messages: [{ seq: 1, role: "assistant", text: "reply" }], running: false }));
   const transcript = state.transcript.value = { scrollTop: 100, scrollHeight: 1800, clientHeight: 600 };
+  state.stick.unlock();
   await state.refresh();
   assert.equal(transcript.scrollTop, 100);
+  assert.equal(state.stick.unreadCount.value, 1);
+  assert.equal(state.stick.showJumpButton.value, true);
 });
 
 test("empty revision refreshes do not yank scroll position near the bottom, while new messages still follow", async () => {
@@ -355,7 +371,7 @@ test("offline messages appear immediately; retry preserves ID, attachments and q
   let fail = true, finish!: (value: any) => void;
   const state = mount(async (_path: string, method: string, body: any) => {
     if (method !== "POST") return { session: { id: "s" }, messages: [], running: true };
-    calls.push(body);
+    calls.push(JSON.parse(JSON.stringify(body)));
     if (fail) throw Error("offline");
     return new Promise((resolve) => finish = resolve);
   });
@@ -426,12 +442,12 @@ test("lost history refresh does not turn an acknowledged send into failure", asy
   assert.equal(state.error.value, "");
 });
 
-test("unmount never sends queued messages into another workspace or login", async () => {
+test("tab-switch unmount keeps queued outbox sends alive, while logout clearAllOutboxes cancels them before another login", async () => {
   let finish!: () => void, posts = 0;
   const state = mount(async (_path: string, method: string) => {
     if (method !== "POST") return { messages: [], running: false };
     posts++;
-    await new Promise<void>((resolve) => finish = resolve);
+    if (posts === 1) await new Promise<void>((resolve) => finish = resolve);
     return {};
   });
   state.props.composer.text = "first";
@@ -439,19 +455,39 @@ test("unmount never sends queued messages into another workspace or login", asyn
   state.props.composer.text = "second";
   const second = state.send();
   await new Promise<void>((resolve) => setImmediate(resolve));
+  // Unmounting the chat tab does not abort in-flight or queued sends in sharedOutboxStore.
   state.dispose();
   finish();
   await Promise.all([first, second]);
+  assert.equal(posts, 2);
   assert.equal(state.outbox.value[0].sendStatus, "sent");
-  assert.equal(state.outbox.value[1].sendStatus, "failed");
-  assert.equal(posts, 1);
+  assert.equal(state.outbox.value[1].sendStatus, "sent");
+
+  // Logout / account switch invalidates queued sends via clearAllOutboxes().
+  let finish2!: () => void, posts2 = 0;
+  const state2 = mount(async (_path: string, method: string) => {
+    if (method !== "POST") return { messages: [], running: false };
+    posts2++;
+    await new Promise<void>((resolve) => finish2 = resolve);
+    return {};
+  });
+  state2.props.composer.text = "before logout";
+  const a = state2.send();
+  state2.props.composer.text = "queued before logout";
+  const b = state2.send();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  state2.clearAllOutboxes();
+  finish2();
+  await Promise.all([a, b]);
+  assert.equal(posts2, 1);
+  assert.equal(state2.outbox.value.length, 0);
 });
 
 test("server echoes keep pending bubbles in place and a late failed acknowledgement cannot recreate a delivered message", async () => {
-  let fail!: (error: Error) => void;
+  const rejectors: Array<(error: Error) => void> = [];
   const state = mount(async (_path: string, method: string) => {
     if (method !== "POST") return { messages: [], running: true };
-    return new Promise((_resolve, reject) => fail = reject);
+    return new Promise((_resolve, reject) => rejectors.push(reject));
   });
   state.props.composer.text = "first";
   const first = state.send();
@@ -462,10 +498,12 @@ test("server echoes keep pending bubbles in place and a late failed acknowledgem
   await nextTick();
   assert.deepEqual(Array.from(state.displayed.value, (row: any) => row.message.text), ["first", "second"]);
   assert.equal(state.outbox.value[0].afterSeq, 1);
-  state.dispose();
   await new Promise<void>((resolve) => setImmediate(resolve));
-  fail(Error("acknowledgement lost"));
-  await Promise.all([first, second]);
+  rejectors.shift()!(Error("acknowledgement lost"));
+  await first;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  rejectors.shift()!(Error("offline"));
+  await second;
   assert.equal(state.outbox.value.length, 1);
   assert.equal(state.outbox.value[0].sendStatus, "failed");
 });

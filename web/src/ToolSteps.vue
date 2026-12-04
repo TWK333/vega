@@ -1,13 +1,34 @@
 <script setup vapor>
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { groupToolSteps, processLiveLines, processSummary, toolCaption, toolExecutionTarget, toolKind } from "./conversation";
-import { formatToolText } from "./tool-format";
+import { formatToolText, formatToolValue } from "./tool-format";
+import { openImageFromEvent } from "./image-lightbox.js";
+
 const props = defineProps({
   items: { type: Array, default: () => [] },
   active: { type: Array, default: () => [] },
   live: { type: Boolean, default: false },
+  expandAll: { type: Boolean, default: undefined },
+  expandVersion: { type: Number, default: 0 },
+  errorsOnly: { type: Boolean, default: false },
 });
-const expanded = ref(false);
+
+const expanded = ref(!!props.expandAll);
+const stepsDefaultOpen = ref(!!props.expandAll);
+const stepOverrides = ref({});
+const openArgs = ref({});
+
+watch(
+  () => [props.expandAll, props.expandVersion],
+  ([next]) => {
+    if (next === undefined) return;
+    expanded.value = !!next;
+    stepsDefaultOpen.value = !!next;
+    stepOverrides.value = {};
+    if (!next) openArgs.value = {};
+  },
+);
+
 const allItems = computed(() => [
   ...props.items.map((item) => {
     const liveTool = item.pending ? props.active.find((tool) => tool.id === item.id) : null;
@@ -23,12 +44,54 @@ const allItems = computed(() => [
 ]);
 const summary = computed(() => processSummary(allItems.value));
 const lines = computed(() => processLiveLines(allItems.value));
-const groups = computed(() => groupToolSteps(allItems.value));
-const hasBody = (item) => !!(item.text || item.images?.length);
 const icons = { read: "⌕", edit: "±", delete: "−", search: "⌕", execute: "$", think: "●", fetch: "↗", tool: "⚙" };
-const icon = (item) => icons[toolKind(item.name)];
-const caption = (item) => toolCaption(item);
-const targetOf = (item) => toolExecutionTarget(item);
+
+const hasArguments = (args) => {
+  if (args == null) return false;
+  if (typeof args === "string") return args.trim().length > 0;
+  if (typeof args === "object") return Object.keys(args).length > 0;
+  return true;
+};
+
+// Precompute target / caption / icon once per expanded tool step (eliminates 3x targetOf(m) JSON.parse in template).
+const groups = computed(() => {
+  if (!expanded.value) return [];
+  const visible = props.errorsOnly ? allItems.value.filter((item) => item.error) : allItems.value;
+  return groupToolSteps(visible).map((group) => ({
+    ...group,
+    items: group.items.map((m, i) => {
+      const key = `${m.role}-${m.callId || m.id || m.seq || i}`;
+      const isThought = m.role === "thought";
+      const hasArgs = !isThought && hasArguments(m.arguments);
+      return {
+        ...m,
+        _key: key,
+        _icon: isThought ? icons.think : (icons[toolKind(m.name)] || icons.tool),
+        _caption: isThought ? "思考过程" : toolCaption(m),
+        _target: isThought ? null : toolExecutionTarget(m),
+        _hasArgs: hasArgs,
+        _hasBody: !!(m.text || m.images?.length || hasArgs),
+      };
+    }),
+  }));
+});
+
+const isStepOpen = (key) => (key in stepOverrides.value ? stepOverrides.value[key] : stepsDefaultOpen.value);
+function onStepToggle(key, isOpen) {
+  if (isStepOpen(key) === isOpen) return;
+  stepOverrides.value = { ...stepOverrides.value, [key]: isOpen };
+}
+const isArgsOpen = (key) => !!openArgs.value[key];
+function onArgsToggle(key, isOpen) {
+  if (!!openArgs.value[key] === isOpen) return;
+  openArgs.value = { ...openArgs.value, [key]: isOpen };
+}
+function onImageClick(event) {
+  if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (openImageFromEvent(event, event.currentTarget?.closest?.(".tool-steps-body"))) {
+    event.preventDefault();
+  }
+}
 </script>
 <template>
   <section class="tool-steps" :class="{ open: expanded }">
@@ -50,7 +113,7 @@ const targetOf = (item) => toolExecutionTarget(item);
         </span>
       </span>
     </button>
-    <div v-show="expanded" class="tool-steps-body">
+    <div v-if="expanded" class="tool-steps-body">
       <div
         v-for="group in groups"
         :key="group.key"
@@ -64,38 +127,71 @@ const targetOf = (item) => toolExecutionTarget(item);
             并发 ×{{ group.batchSize }}
           </span>
         </div>
-        <template v-for="(m, i) in group.items" :key="`${m.role}-${m.callId || m.id || m.seq || i}`">
-          <details v-if="m.role === 'thought'" class="reasoning tool-thought">
+        <template v-for="m in group.items" :key="m._key">
+          <details
+            v-if="m.role === 'thought'"
+            class="reasoning tool-thought"
+            :open="isStepOpen(m._key)"
+            @toggle="onStepToggle(m._key, $event.target.open)"
+          >
             <summary>思考过程</summary>
-            <pre>{{ m.text }}</pre>
+            <pre v-if="isStepOpen(m._key)">{{ m.text }}</pre>
           </details>
           <div v-else-if="m.active || m.pending" class="tool-step" :class="{ active: m.active, pending: m.pending && !m.active }">
-            <span class="step-icon" aria-hidden="true">{{ icon(m) }}</span>
-            <span v-if="targetOf(m)" class="step-target" :class="targetOf(m).side">{{ targetOf(m).label }}</span>
-            <span class="step-name" :title="caption(m)">{{ caption(m) }}</span>
+            <span class="step-icon" aria-hidden="true">{{ m._icon }}</span>
+            <span v-if="m._target" class="step-target" :class="m._target.side">{{ m._target.label }}</span>
+            <span class="step-name" :title="m._caption">{{ m._caption }}</span>
             <span v-if="m.active" class="spinner" role="status" aria-label="进行中"></span>
             <span v-else class="hint">结果未确认</span>
           </div>
-          <details v-else class="tool-step" :class="{ failed: m.error }">
+          <details
+            v-else
+            class="tool-step"
+            :class="{ failed: m.error }"
+            :open="isStepOpen(m._key)"
+            @toggle="onStepToggle(m._key, $event.target.open)"
+          >
             <summary>
-              <span class="step-icon" aria-hidden="true">{{ icon(m) }}</span>
-              <span v-if="targetOf(m)" class="step-target" :class="targetOf(m).side">{{ targetOf(m).label }}</span>
-              <span class="step-name" :title="caption(m)">{{ caption(m) }}</span>
+              <span class="step-icon" aria-hidden="true">{{ m._icon }}</span>
+              <span v-if="m._target" class="step-target" :class="m._target.side">{{ m._target.label }}</span>
+              <span class="step-name" :title="m._caption">{{ m._caption }}</span>
               <span v-if="m.error" class="step-failed" role="img" aria-label="失败"></span>
-              <span v-if="hasBody(m)" class="step-chevron" aria-hidden="true">▸</span>
+              <span v-if="m._hasBody" class="step-chevron" aria-hidden="true">▸</span>
             </summary>
-            <pre v-if="m.text">{{ formatToolText(m.text) }}</pre>
-            <img
-              v-for="(image, n) in m.images || []"
-              :key="n"
-              :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)"
-              alt="工具返回的图片"
-              loading="lazy"
-              decoding="async"
-            />
+            <template v-if="isStepOpen(m._key)">
+              <details
+                v-if="m._hasArgs"
+                class="tool-args"
+                :open="isArgsOpen(m._key)"
+                @toggle="onArgsToggle(m._key, $event.target.open)"
+              >
+                <summary>调用参数</summary>
+                <pre v-if="isArgsOpen(m._key)">{{ formatToolValue(m.arguments) }}</pre>
+              </details>
+              <pre v-if="m.text">{{ formatToolText(m.text) }}</pre>
+              <img
+                v-for="(image, n) in m.images || []"
+                :key="n"
+                :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)"
+                alt="工具返回的图片"
+                title="点击查看大图"
+                loading="lazy"
+                decoding="async"
+                @click="onImageClick"
+              />
+            </template>
           </details>
         </template>
       </div>
     </div>
   </section>
 </template>
+<style scoped>
+.tool-args { margin: 2px 0 4px 20px; color: var(--muted); font-size: 11.5px; }
+.tool-args summary { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 1px 6px; border-radius: var(--r-sm); font-family: var(--font); list-style: none; }
+.tool-args summary::-webkit-details-marker { display: none; }
+.tool-args summary::before { content: "▸"; font-size: 10px; color: var(--faint); }
+.tool-args[open] > summary::before { content: "▾"; }
+.tool-args pre { margin: 2px 0 4px; }
+.tool-step img { cursor: zoom-in; }
+</style>

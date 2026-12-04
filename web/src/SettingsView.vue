@@ -1,14 +1,14 @@
 <script setup vapor>
-import { computed, ref, watch } from "vue";
-import ProviderSettings from "./ProviderSettings.vue";
-import SceneSettings from "./SceneSettings.vue";
-import SchedulerSettings from "./SchedulerSettings.vue";
-import WorkPrinciplesSettings from "./WorkPrinciplesSettings.vue";
-import ExternalMcpSettings from "./ExternalMcpSettings.vue";
-import VaultSettings from "./VaultSettings.vue";
-import TriggerSettings from "./TriggerSettings.vue";
+import { computed, defineVaporAsyncComponent, ref, watch } from "vue";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
+const ProviderSettings = defineVaporAsyncComponent(() => import("./ProviderSettings.vue"));
+const SceneSettings = defineVaporAsyncComponent(() => import("./SceneSettings.vue"));
+const SchedulerSettings = defineVaporAsyncComponent(() => import("./SchedulerSettings.vue"));
+const WorkPrinciplesSettings = defineVaporAsyncComponent(() => import("./WorkPrinciplesSettings.vue"));
+const ExternalMcpSettings = defineVaporAsyncComponent(() => import("./ExternalMcpSettings.vue"));
+const VaultSettings = defineVaporAsyncComponent(() => import("./VaultSettings.vue"));
+const TriggerSettings = defineVaporAsyncComponent(() => import("./TriggerSettings.vue"));
 const props = defineProps({
   api: Function,
   config: Object,
@@ -28,11 +28,25 @@ const sections = computed(() => (props.admin ? ADMIN_SECTIONS : PERSONAL_SECTION
 const first = computed(() => props.admin ? "providers" : "vault");
 // The open section lives in the address (/settings/scenes) so refresh keeps it.
 const section = ref("providers");
-watch([() => props.tab, sections], ([tab, list]) => { section.value = list.some(([id]) => id === tab) ? String(tab) : first.value; }, { immediate: true });
-watch(section, (id) => { if (id !== (props.tab || first.value)) emit("tab", id === first.value ? "" : id); });
+const visited = ref(new Set());
+function markVisited(id) {
+  if (!id || visited.value.has(id)) return;
+  const next = new Set(visited.value);
+  next.add(id);
+  visited.value = next;
+}
+watch([() => props.tab, sections], ([tab, list]) => {
+  const next = list.some(([id]) => id === tab) ? String(tab) : first.value;
+  section.value = next;
+  markVisited(next);
+}, { immediate: true });
+watch(section, (id) => {
+  markVisited(id);
+  if (id !== (props.tab || first.value)) emit("tab", id === first.value ? "" : id);
+});
 </script>
 <template>
-  <PageHeader :title="admin ? '系统设置' : '设置'" :subtitle="sections.find((entry) => entry[0] === section)[3]" />
+  <PageHeader :title="admin ? '系统设置' : '设置'" :subtitle="sections.find((entry) => entry[0] === section)?.[3] || ''" />
   <div class="settings-layout">
     <nav class="settings-nav" aria-label="设置分类">
       <button v-for="[id, label, icon] in sections" :key="id" type="button" :class="{ selected: section === id }" :aria-current="section === id ? 'page' : undefined" @click="section = id">
@@ -41,14 +55,14 @@ watch(section, (id) => { if (id !== (props.tab || first.value)) emit("tab", id =
     </nav>
     <div class="settings-content">
       <template v-if="admin">
-        <div :hidden="section !== 'providers'"><ProviderSettings :api="api" :config="config" :user-id="userId" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
-        <div :hidden="section !== 'scenes'"><SceneSettings :api="api" :config="config" :models="models" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
-        <div :hidden="section !== 'scheduler'"><SchedulerSettings :api="api" :config="config" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
+        <div v-if="visited.has('providers')" v-show="section === 'providers'"><ProviderSettings :api="api" :config="config" :user-id="userId" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
+        <div v-if="visited.has('scenes')" v-show="section === 'scenes'"><SceneSettings :api="api" :config="config" :models="models" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
+        <div v-if="visited.has('scheduler')" v-show="section === 'scheduler'"><SchedulerSettings :api="api" :config="config" @saved="emit('saved', $event)" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
       </template>
-      <div :hidden="section !== 'principles'"><WorkPrinciplesSettings :key="userId" :api="api" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
-      <div :hidden="section !== 'external-mcp'"><ExternalMcpSettings :api="api" :employees="employees || []" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
-      <div :hidden="section !== 'vault'"><VaultSettings :api="api" :user-id="userId" :employees="employees || []" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
-      <div v-if="canExecute" :hidden="section !== 'triggers'"><TriggerSettings :api="api" :employees="employees || []" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
+      <div v-if="visited.has('principles')" v-show="section === 'principles'"><WorkPrinciplesSettings :key="userId" :api="api" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
+      <div v-if="visited.has('external-mcp')" v-show="section === 'external-mcp'"><ExternalMcpSettings :api="api" :employees="employees || []" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
+      <div v-if="visited.has('vault')" v-show="section === 'vault'"><VaultSettings :api="api" :user-id="userId" :employees="employees || []" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
+      <div v-if="canExecute && visited.has('triggers')" v-show="section === 'triggers'"><TriggerSettings :api="api" :employees="employees || []" @error="emit('error', $event)" @notice="emit('notice', $event)" /></div>
     </div>
   </div>
 </template>

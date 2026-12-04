@@ -8,6 +8,8 @@ import { agentPhases } from './agent-phases.js';
 import AgentPhaseDetails from './AgentPhaseDetails.vue';
 import FileCard from "./FileCard.vue";
 import { conversationTurns, toolCaption } from "./conversation";
+import { openImageFromEvent } from "./image-lightbox.js";
+
 const props = defineProps({
   messages: { type: Array, default: () => [] },
   running: Boolean,
@@ -18,10 +20,46 @@ const props = defineProps({
   model: String,
   newFrom: { type: Number, default: 0 },
   archiveBase: String,
+  expandAll: { type: Boolean, default: undefined },
+  expandVersion: { type: Number, default: 0 },
+  errorsOnly: { type: Boolean, default: false },
 });
 const emit = defineEmits(["open"]);
-const turns = computed((previous) => conversationTurns(props.messages, { running: props.running, live: props.live, thinking: props.thinking, model: props.model }, previous));
+
+// Split settled history turns (depends strictly on props.messages) from the active tail liveOverlay
+// so 60Hz streaming live/thinking deltas never recompute historical turns, phasesByTurn, or TurnProcess/ToolSteps.
+const turns = computed(() => {
+  const settled = settledTurns.value;
+  if (!props.running) return settled;
+  const overlay = liveOverlay.value;
+  if (!settled.length) return overlay ? [overlay] : [];
+  return [...settled.slice(0, -1), overlay];
+});
+const settledTurns = computed((previous) => conversationTurns(props.messages, { running: false }, previous));
+let prevLiveTurn;
+const liveOverlay = computed(() => {
+  if (!props.running) {
+    prevLiveTurn = undefined;
+    return null;
+  }
+  const settled = settledTurns.value;
+  const last = settled.at(-1);
+  const lastMessages = last ? (last.user ? [last.user, ...last.body] : last.body) : [];
+  const prevList = [
+    ...(last ? [last] : []),
+    ...(prevLiveTurn ? [prevLiveTurn] : []),
+  ];
+  const [active] = conversationTurns(
+    lastMessages,
+    { running: true, live: props.live, thinking: props.thinking, model: props.model },
+    prevList,
+  );
+  prevLiveTurn = active;
+  return active;
+});
+
 // Attach each phase to the turn containing its first loaded row, including pages starting mid-phase and concurrent phases on the same seq.
+// Depends only on props.messages & settledTurns so 60Hz streaming never re-runs agentPhases().
 const phasesByTurn = computed(() => {
   const bySeq = new Map();
   for (const p of agentPhases(props.messages)) {
@@ -30,51 +68,109 @@ const phasesByTurn = computed(() => {
     list.push(p);
     bySeq.set(seq, list);
   }
-  return turns.value.map(turn => turn.body.flatMap(m => bySeq.get(m.seq) || []));
+  const byKey = new Map();
+  for (const turn of settledTurns.value) {
+    byKey.set(turn.key, turn.body.flatMap(m => bySeq.get(m.seq) || []));
+  }
+  return byKey;
 });
+const phasesFor = (turn) => phasesByTurn.value.get(turn.key) || [];
+const hasPhaseError = (phase) => phase.status === "error" || phase.status === "blocked" || !!phase.evidence?.errors?.length;
+const displayedTurns = computed(() => {
+  if (!props.errorsOnly) return turns.value;
+  return turns.value.filter((turn) =>
+    turn.body.some((m) => m.error)
+    || phasesFor(turn).some(hasPhaseError),
+  );
+});
+const showProcessEntry = (entry) => {
+  if (!props.errorsOnly) return true;
+  if (entry.kind === "process") return entry.items.some((m) => m.error);
+  if (entry.kind === "message") return !!entry.message?.error;
+  return false;
+};
+const turnHasProcess = (turn) => (
+  props.errorsOnly ? turn.process.some(showProcessEntry) : turn.process.length > 0
+);
+
 // 「新」分界：进来时上次看到的位置之后的第一轮（内容可能是旧用户消息加新回复）；来了新消息就收起。
 const markGone = ref(false);
 const newAt = computed(() => props.newFrom > 0
-  ? turns.value.findIndex((turn) => [turn.user, ...turn.body].some((message) => (message?.seq ?? 0) > props.newFrom))
+  ? settledTurns.value.findIndex((turn) => [turn.user, ...turn.body].some((message) => (message?.seq ?? 0) > props.newFrom))
   : -1);
 let baseSeq = 0;
 watch(() => props.messages.at(-1)?.seq || 0, (seq) => {
   if (!baseSeq) baseSeq = seq;
   else if (seq > baseSeq) markGone.value = true;
 }, { immediate: true });
+
+function onImageClick(event) {
+  if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (openImageFromEvent(event, event.currentTarget?.closest?.(".conversation-turn"))) {
+    event.preventDefault();
+  }
+}
 </script>
 <template>
-  <section v-for="(turn, index) in turns" :key="turn.key" class="conversation-turn" :data-start-seq="turn.user?.seq || turn.body[0]?.seq || 0">
-    <p v-if="newAt > 0 && index === newAt" :class="markGone ? 'chat-new gone' : 'chat-new'" role="separator" aria-label="新消息"><span>新</span></p>
+  <section v-for="(turn, index) in displayedTurns" :key="turn.key" class="conversation-turn" :data-start-seq="turn.user?.seq || turn.body[0]?.seq || 0">
+    <p v-if="!errorsOnly && newAt > 0 && index === newAt" :class="markGone ? 'chat-new gone' : 'chat-new'" role="separator" aria-label="新消息"><span>新</span></p>
     <article v-if="turn.user" class="message user">
       <UserMessage v-if="turn.user.text" :text="turn.user.displayText || turn.user.text" />
-      <img v-for="(image, n) in turn.user.images || []" :key="n" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="用户附图" loading="lazy" decoding="async" />
+      <img v-for="(image, n) in turn.user.images || []" :key="n" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="用户附图" title="点击查看大图" loading="lazy" decoding="async" @click="onImageClick" />
       <FileCard v-for="(file, n) in turn.user.files || []" :key="'f' + n" :file="file" />
     </article>
     <div v-if="turn.body.length || turn.running" class="message-meta"><span>{{ name }}</span></div>
-    <AgentPhaseDetails v-for="phase in phasesByTurn[index]" :key="phase.callId ? `${phase.seq}:${phase.callId}` : phase.seq" :phase="phase" :archive-base="archiveBase" @open="emit('open', $event)" />
-    <TurnProcess v-if="turn.process.length" :messages="turn.body" :started-at="turn.user?.at" :running="turn.running">
+    <AgentPhaseDetails
+      v-for="phase in (errorsOnly ? phasesFor(turn).filter(hasPhaseError) : phasesFor(turn))"
+      :key="phase.callId ? `${phase.seq}:${phase.callId}` : phase.seq"
+      :phase="phase"
+      :archive-base="archiveBase"
+      :expand-all="expandAll"
+      :expand-version="expandVersion"
+      @open="emit('open', $event)"
+    />
+    <TurnProcess
+      v-if="turnHasProcess(turn)"
+      :messages="turn.body"
+      :started-at="turn.user?.at"
+      :running="turn.running"
+      :expand-all="expandAll"
+      :expand-version="expandVersion"
+    >
       <template v-for="(entry, i) in turn.process" :key="entry.key">
-        <p v-if="entry.kind === 'model'" class="turn-model">当前模型 · <code>{{ entry.model }}</code></p>
-        <ToolSteps v-else-if="entry.kind === 'process'" :items="entry.items" :active="turn.running && i === turn.lastProcessIndex ? activeTools : []" :live="turn.running && (i === turn.process.length - 1 || (activeTools.length && i === turn.lastProcessIndex))" />
-        <article v-else :class="['message', entry.message.role, { continuation: entry.continuation }]">
-          <MessageText v-if="entry.message.text" :text="entry.message.displayText || entry.message.text" :streaming="entry.message.streaming" :archive-base="archiveBase" />
-          <img v-for="(image, n) in entry.message.images || []" :key="n" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="助手附图" loading="lazy" decoding="async" />
-          <div v-if="entry.message.calls?.length && turn.process[i + 1]?.kind !== 'process'" class="calls"><span v-for="call in entry.message.calls" :key="call.id" :title="toolCaption(call)">↳ {{ toolCaption(call) }}</span></div>
-        </article>
+        <template v-if="showProcessEntry(entry)">
+          <p v-if="entry.kind === 'model'" class="turn-model">当前模型 · <code>{{ entry.model }}</code></p>
+          <ToolSteps
+            v-else-if="entry.kind === 'process'"
+            :items="entry.items"
+            :active="turn.running && i === turn.lastProcessIndex ? activeTools : []"
+            :live="turn.running && (i === turn.process.length - 1 || (activeTools.length && i === turn.lastProcessIndex))"
+            :expand-all="expandAll"
+            :expand-version="expandVersion"
+            :errors-only="errorsOnly"
+          />
+          <article v-else :class="['message', entry.message.role, { continuation: entry.continuation }]">
+            <MessageText v-if="entry.message.text" :text="entry.message.displayText || entry.message.text" :streaming="entry.message.streaming" :archive-base="archiveBase" />
+            <img v-for="(image, n) in entry.message.images || []" :key="n" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="助手附图" title="点击查看大图" loading="lazy" decoding="async" @click="onImageClick" />
+            <div v-if="entry.message.calls?.length && turn.process[i + 1]?.kind !== 'process'" class="calls"><span v-for="call in entry.message.calls" :key="call.id" :title="toolCaption(call)">↳ {{ toolCaption(call) }}</span></div>
+          </article>
+        </template>
       </template>
     </TurnProcess>
     <template v-for="entry in turn.conclusion" :key="entry.key">
-      <p v-if="entry.kind === 'model'" class="turn-model">当前模型 · <code>{{ entry.model }}</code></p>
-      <article v-else :class="['message', entry.message.role, { continuation: entry.continuation, error: !!entry.message.error }]" :role="entry.message.error ? 'alert' : undefined">
-        <MessageText v-if="entry.message.text" :text="entry.message.displayText || entry.message.text" :archive-base="archiveBase" />
-        <img v-for="(image, n) in entry.message.images || []" :key="n" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="助手附图" loading="lazy" decoding="async" />
-      </article>
+      <template v-if="!errorsOnly || entry.message?.error">
+        <p v-if="entry.kind === 'model'" class="turn-model">当前模型 · <code>{{ entry.model }}</code></p>
+        <article v-else :class="['message', entry.message.role, { continuation: entry.continuation, error: !!entry.message.error }]" :role="entry.message.error ? 'alert' : undefined">
+          <MessageText v-if="entry.message.text" :text="entry.message.displayText || entry.message.text" :archive-base="archiveBase" />
+          <img v-for="(image, n) in entry.message.images || []" :key="n" :src="image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`)" alt="助手附图" title="点击查看大图" loading="lazy" decoding="async" @click="onImageClick" />
+        </article>
+      </template>
     </template>
-    <ToolSteps v-if="turn.running && activeTools.length && turn.lastProcessIndex < 0" :active="activeTools" live />
+    <ToolSteps v-if="!errorsOnly && turn.running && activeTools.length && turn.lastProcessIndex < 0" :active="activeTools" live :expand-all="expandAll" :expand-version="expandVersion" />
   </section>
+  <p v-if="errorsOnly && turns.length && !displayedTurns.length" class="empty-card">当前已加载记录中没有错误项</p>
 </template>
 <style scoped>
 .turn-model { margin: 4px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.message img { max-width: 100%; max-height: 360px; object-fit: contain; }
+.message img { max-width: 100%; max-height: 360px; object-fit: contain; cursor: zoom-in; }
 </style>

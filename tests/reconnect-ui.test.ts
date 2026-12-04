@@ -153,7 +153,8 @@ test("reconnect sends the event cursor and subscriptions; a replayed reconnect d
   s.context.eventsWasConnected = false;
   const socket = await connected(s);
   assert.equal(s.context.employeeSessionVersion.value, 0, "the first connection does not reload");
-  assert.equal(socket.url.searchParams.get("sessions"), "chat-1,employee-chat");
+  // EmployeeChat renders persisted messages rather than raw STREAM deltas, so employee.chatSession is excluded.
+  assert.equal(socket.url.searchParams.get("sessions"), "chat-1");
   s.feed(s, { type: "text_delta", session: "chat-1", data: "x", seq: 7 });
   await tick();
   assert.equal(s.handled.at(-1).seq, 7);

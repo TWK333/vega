@@ -1,6 +1,6 @@
 import { Vault } from "./vault";
 import { Mutex } from "./util";
-import { readFileSync, existsSync, statSync } from "node:fs";
+import { access, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -15,7 +15,7 @@ import {
   expand,
   httpURL,
   jsonRequest,
-  localJSON,
+  localJSONAsync,
   object,
   sleep,
   type Obj,
@@ -24,22 +24,22 @@ const exec = promisify(execFile);
 export const CODEX = "https://chatgpt.com/backend-api/codex",
   CLAUDE = "https://api.anthropic.com";
 const b64 = (b: Uint8Array) => Buffer.from(b).toString("base64url");
-const read = (path: string, optional = false) => {
+const readAsync = async (path: string, optional = false) => {
   try {
-    const st = statSync(path);
+    const st = await stat(path);
     assert(
       st.isFile() && st.size <= 4 << 20,
       "Invalid CLI config file size/type",
     );
-    return readFileSync(path, "utf8");
+    return await readFile(path, "utf8");
   } catch (e: any) {
     if (optional && e.code === "ENOENT") return "";
     throw Error("Cannot read local CLI configuration; check CLI login");
   }
 };
-const parseTOML = (path: string) => {
+const parseTOMLAsync = async (path: string) => {
   try {
-    return object(TOML.parse(read(path, true)));
+    return object(TOML.parse(await readAsync(path, true)));
   } catch {
     throw Error("Invalid CLI TOML configuration");
   }
@@ -472,8 +472,8 @@ export class Subscriptions {
       ? await this.saved("devin")
       : undefined;
     for (const root of saved ? [] : [configRoot, dataRoot])
-      if (root && existsSync(join(root, "devin/credentials.toml"))) {
-        saved = parseTOML(join(root, "devin/credentials.toml"));
+      if (root && await access(join(root, "devin/credentials.toml")).then(() => true, () => false)) {
+        saved = await parseTOMLAsync(join(root, "devin/credentials.toml"));
         break;
       }
     saved ??= await this.saved("devin");
@@ -483,7 +483,7 @@ export class Subscriptions {
     );
     const url = httpURL(saved.api_server_url || "https://server.codeium.com");
     assert(!url.search && !url.hash, "Invalid Devin endpoint");
-    const cfg = localJSON(
+    const cfg = await localJSONAsync(
       join(
         process.env.DEVIN_CONFIG_HOME || configRoot || "",
         "devin/config.json",
@@ -508,7 +508,7 @@ export class Subscriptions {
     assert(["codex", "claude-code"].includes(source), "Unknown local provider");
     if (source === "codex") {
       const root = process.env.CODEX_HOME || join(homedir(), ".codex");
-      let cfg = parseTOML(join(root, "config.toml"));
+      let cfg = await parseTOMLAsync(join(root, "config.toml"));
       if (cfg.profile) {
         assert(cfg.profiles?.[cfg.profile], "Codex profile not found");
         cfg = { ...cfg, ...cfg.profiles[cfg.profile] };
@@ -523,7 +523,7 @@ export class Subscriptions {
         !Object.keys(p.query_params || {}).length,
         "Codex query_params not supported by source protocol",
       );
-      const auth = localJSON(join(root, "auth.json"), true);
+      const auth = await localJSONAsync(join(root, "auth.json"), true);
       const apiKey = p.env_key
         ? process.env[p.env_key]
         : p.experimental_bearer_token ||
@@ -566,7 +566,7 @@ export class Subscriptions {
       };
     }
     const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"),
-      cfg = jsonc(read(join(root, "settings.json"), true) || "{}"),
+      cfg = jsonc((await readAsync(join(root, "settings.json"), true)) || "{}"),
       env = { ...process.env, ...cfg.env };
     const direct =
       env.ANTHROPIC_BASE_URL ||
@@ -596,10 +596,10 @@ export class Subscriptions {
     const now = Date.now() + 60000;
     if (source === "codex") {
       const root = process.env.CODEX_HOME || join(homedir(), ".codex"),
-        cfg = parseTOML(join(root, "config.toml"));
+        cfg = await parseTOMLAsync(join(root, "config.toml"));
       let auth: Obj;
       const mode = cfg.cli_auth_credentials_store || "file";
-      if (mode === "file") auth = localJSON(join(root, "auth.json"));
+      if (mode === "file") auth = await localJSONAsync(join(root, "auth.json"));
       else if (
         ["keyring", "auto"].includes(mode) &&
         process.platform === "darwin" &&
@@ -630,7 +630,7 @@ export class Subscriptions {
             mode === "auto" && e.code === 44,
             "Cannot read Codex keychain",
           );
-          auth = localJSON(join(root, "auth.json"));
+          auth = await localJSONAsync(join(root, "auth.json"));
         }
       } else throw Error("Unsupported Codex credential storage");
       assert(
@@ -686,7 +686,7 @@ export class Subscriptions {
     }
     assert(source === "claude-code", "Unknown subscription source");
     const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"),
-      settings = jsonc(read(join(root, "settings.json"), true) || "{}"),
+      settings = jsonc((await readAsync(join(root, "settings.json"), true)) || "{}"),
       env = { ...process.env, ...settings.env };
     assert(
       !settings.apiKeyHelper &&
@@ -734,7 +734,7 @@ export class Subscriptions {
           assert(e.code === 44, "Cannot read Claude keychain");
         }
       }
-      auth ??= localJSON(join(root, ".credentials.json"));
+      auth ??= await localJSONAsync(join(root, ".credentials.json"));
       const oauth = auth.claudeAiOauth;
       assert(
         oauth?.expiresAt > now &&

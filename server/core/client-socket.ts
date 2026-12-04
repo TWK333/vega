@@ -29,10 +29,14 @@ type Socket = Wire;
 type Grant = { hash: string; userId: string; clientId: string; createdAt: number; deviceRequest?: string };
 type DeviceRequest = { clientId: string; challenge: string; name: string; platform: string; source: string; until: number; status: "pending" | "approved" | "denied"; userId?: string; sessionHash?: string; tokenHash?: string };
 type Connection = { socket: Socket; grant: Grant; lastAt: number; details?: Obj; transport?: Agent["transport"]; updating?: boolean; tail?: Promise<void> };
+const GRANT_CACHE_TTL_MS = 8000;
+const GRANT_CACHE_MAX = 512;
 
 export class ClientSockets {
   private connections = new Map<string, Connection>();
   private deviceRequests = new Map<string, DeviceRequest>();
+  private grantCache = new Map<string, { grant: Grant; until: number }>();
+  private grantCacheGen = 0;
   /** Channels that extra lanes (queued jobs) may attach to. */
   channels = new SseChannels();
   private timer: ReturnType<typeof setInterval>;
@@ -45,13 +49,32 @@ export class ClientSockets {
   private onRevoke = async (userId: string) => await this.revoke(userId);
   constructor(private store: Store, private auth: Auth, private hub: LocalAgents, private clientInUse: (clientId: string) => boolean | Promise<boolean>, private relay?: NetworkRelay, private userStop?: (session: string, reason: string) => boolean, private statusFor?: (userId: string, clientId: string) => Promise<Obj>, private offlineHandoff?: (userId: string, clientId: string) => Promise<Obj>) {
     auth.events.on("revoke", this.onRevoke);
-    this.timer = setInterval(async () => {
-      for (const [id, connection] of this.connections) {
-        if (!await this.valid(connection.grant)) this.close(id, true);
-        else if (Date.now() - connection.lastAt > CLIENT_HEARTBEAT_TIMEOUT) this.close(id);
-      }
+    this.timer = setInterval(() => {
+      void this.checkConnections();
     }, 5000);
     this.timer.unref();
+  }
+  private invalidateGrantCache(userId?: string, clientId?: string) {
+    this.grantCacheGen++;
+    if (!userId) {
+      this.grantCache.clear();
+      return;
+    }
+    for (const [hash, entry] of this.grantCache) {
+      if (entry.grant.userId === userId && (!clientId || entry.grant.clientId === clientId)) {
+        this.grantCache.delete(hash);
+      }
+    }
+  }
+  private async checkConnections() {
+    const entries = [...this.connections.entries()];
+    if (!entries.length) return;
+    await Promise.all(
+      entries.map(async ([id, connection]) => {
+        if (!await this.valid(connection.grant)) this.close(id, true);
+        else if (Date.now() - connection.lastAt > CLIENT_HEARTBEAT_TIMEOUT) this.close(id);
+      }),
+    );
   }
   /** The native client holds the verifier; the browser receives only this unguessable request ID. */
   deviceStart(a: Obj, source: string) {
@@ -129,12 +152,41 @@ export class ClientSockets {
   }
   private async record(token: string) {
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return;
-    const grant = await this.store.object<Grant>("client-token", digest(token));
+    const hash = digest(token);
+    const now = Date.now();
+    const hit = this.grantCache.get(hash);
+    if (hit && hit.until > now) {
+      this.grantCache.delete(hash);
+      this.grantCache.set(hash, hit);
+      return hit.grant;
+    }
+    if (hit) this.grantCache.delete(hash);
+    const grant = await this.store.object<Grant>("client-token", hash);
     return grant && await this.valid(grant) ? grant : undefined;
   }
   private async valid(grant: Grant) {
-    const stored = await this.store.object<Grant>("client-token", grant.hash), user = await this.auth.user(grant.userId);
-    return !!stored && stored.clientId === grant.clientId && stored.userId === grant.userId && !!user && !user.disabled && user.role !== "viewer";
+    const now = Date.now();
+    const hit = this.grantCache.get(grant.hash);
+    if (hit && hit.until > now && hit.grant.clientId === grant.clientId && hit.grant.userId === grant.userId) {
+      this.grantCache.delete(grant.hash);
+      this.grantCache.set(grant.hash, hit);
+      return true;
+    }
+    if (hit) this.grantCache.delete(grant.hash);
+    const gen = this.grantCacheGen;
+    const [stored, user] = await Promise.all([
+      this.store.object<Grant>("client-token", grant.hash),
+      this.auth.user(grant.userId),
+    ]);
+    const ok = !!stored && stored.clientId === grant.clientId && stored.userId === grant.userId && !!user && !user.disabled && user.role !== "viewer";
+    if (ok && this.grantCacheGen === gen) {
+      if (this.grantCache.size >= GRANT_CACHE_MAX) {
+        const oldest = this.grantCache.keys().next().value;
+        if (oldest !== undefined) this.grantCache.delete(oldest);
+      }
+      this.grantCache.set(grant.hash, { grant: stored, until: Date.now() + GRANT_CACHE_TTL_MS });
+    }
+    return ok;
   }
   async authorize(request: Request) {
     // Native client requests carry no Origin and no cookie; a stream adds only lane/channel query parameters.
@@ -297,9 +349,11 @@ export class ClientSockets {
     return this.hub.result(grant.userId, { id: value.id, result: value.result, instance });
   }
   async revoke(userId: string, clientId?: string) {
+    this.invalidateGrantCache(userId, clientId);
     for (const grant of await this.store.objects<Grant>("client-token")) {
       if (grant.userId === userId && (!clientId || grant.clientId === clientId)) await this.store.remove("client-token", grant.hash);
     }
+    this.invalidateGrantCache(userId, clientId);
     for (const [id, connection] of this.connections) {
       if (connection.grant.userId === userId && (!clientId || connection.grant.clientId === clientId)) this.close(id, true);
     }
@@ -346,6 +400,7 @@ export class ClientSockets {
     clearInterval(this.timer);
     this.auth.events.off("revoke", this.onRevoke);
     this.deviceRequests.clear();
+    this.invalidateGrantCache();
     for (const id of this.connections.keys()) this.close(id, true);
   }
 }

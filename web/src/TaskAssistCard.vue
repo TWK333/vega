@@ -1,7 +1,8 @@
 <script setup vapor>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import MessageText from "./MessageText.vue";
+import { openImageLightbox } from "./image-lightbox.js";
 import {
   defaultAssistHint,
   defaultAssistTitle,
@@ -26,7 +27,6 @@ const fieldValues = ref({});
 const verificationCode = ref("");
 const customText = ref("");
 const validationError = ref("");
-const lightboxUrl = ref("");
 const copiedUrl = ref(false);
 let copyTimer = 0;
 
@@ -88,12 +88,19 @@ function resetState() {
   verificationCode.value = "";
   customText.value = "";
   validationError.value = "";
-  lightboxUrl.value = "";
   copiedUrl.value = false;
 }
 
+const assistFingerprint = computed(() =>
+  JSON.stringify([
+    props.task?.id || "",
+    props.task?.waiting || "",
+    props.task?.waitingAssist || null,
+  ]),
+);
+
 watch(
-  () => [props.task?.id, props.task?.waiting, props.task?.waitingAssist],
+  assistFingerprint,
   () => resetState(),
   { immediate: true },
 );
@@ -179,16 +186,23 @@ async function copyBrowserUrl() {
   } catch {}
 }
 
-function onWindowKey(event) {
-  if (event.key === "Escape" && lightboxUrl.value) {
-    lightboxUrl.value = "";
+function onTextareaKeydown(event, submitFn) {
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    submitFn();
   }
 }
 
-onMounted(() => window.addEventListener("keydown", onWindowKey));
+function openAssistImage(idx, event) {
+  const items = images.value.map((img) => ({
+    src: img.url,
+    alt: img.caption || (kind.value === "qr_login" ? "请使用对应 App 扫描二维码" : "协助截图"),
+  }));
+  openImageLightbox({ items, index: idx, trigger: event?.currentTarget || undefined });
+}
+
 onBeforeUnmount(() => {
   clearTimeout(copyTimer);
-  window.removeEventListener("keydown", onWindowKey);
 });
 </script>
 
@@ -214,8 +228,8 @@ onBeforeUnmount(() => {
 
     <div v-if="images.length" class="assist-media" :class="{ 'is-qr': kind === 'qr_login' }">
       <figure v-for="(img, idx) in images" :key="img.url + ':' + idx" class="assist-figure">
-        <button type="button" class="assist-img-btn" :title="'点击放大查看' + (img.caption ? '：' + img.caption : '')" @click="lightboxUrl = img.url">
-          <img :src="img.url" :alt="img.caption || '协助截图'" loading="lazy" />
+        <button type="button" class="assist-img-btn" :title="'点击放大查看' + (img.caption ? '：' + img.caption : '')" @click="openAssistImage(idx, $event)">
+          <img :src="img.url" :alt="img.caption || '协助截图'" loading="lazy" decoding="async" />
         </button>
         <figcaption class="assist-caption">
           <span>{{ img.caption || (kind === 'qr_login' ? '请使用对应 App 扫描二维码' : '当前页面截图') }}</span>
@@ -325,6 +339,7 @@ onBeforeUnmount(() => {
               :disabled="busy"
               :placeholder="field.placeholder || ''"
               @input="updateField(field.key, $event.target.value)"
+              @keydown="onTextareaKeydown($event, submitStructured)"
             ></textarea>
             <input
               v-else
@@ -379,7 +394,8 @@ onBeforeUnmount(() => {
             rows="2"
             maxlength="8000"
             :disabled="busy"
-            :placeholder="needsDetail ? '请补充具体说明（必填）…' : '可选：补充其他说明或备注'"
+            :placeholder="needsDetail ? '请补充具体说明（必填，Ctrl+Enter 提交）…' : '可选：补充其他说明或备注（Ctrl+Enter 提交）'"
+            @keydown="onTextareaKeydown($event, submitStructured)"
           ></textarea>
         </template>
         <p v-if="validationError" class="error" role="alert">{{ validationError }}</p>
@@ -399,7 +415,8 @@ onBeforeUnmount(() => {
             rows="2"
             maxlength="8000"
             :disabled="busy"
-            placeholder="如果快捷操作不适用，可在此输入具体情况…"
+            placeholder="如果快捷操作不适用，可在此输入具体情况（Ctrl+Enter 提交）…"
+            @keydown="onTextareaKeydown($event, submitManual)"
           ></textarea>
           <p v-if="validationError" class="error" role="alert">{{ validationError }}</p>
           <div class="actions end">
@@ -417,7 +434,8 @@ onBeforeUnmount(() => {
           maxlength="8000"
           required
           :disabled="busy"
-          placeholder="补充信息后，热心市民会继续处理原任务"
+          placeholder="补充信息后，热心市民会继续处理原任务（Ctrl+Enter 提交）"
+          @keydown="onTextareaKeydown($event, submitManual)"
         ></textarea>
         <p v-if="validationError" class="error" role="alert">{{ validationError }}</p>
         <div class="actions end">
@@ -425,15 +443,6 @@ onBeforeUnmount(() => {
         </div>
       </form>
     </template>
-
-    <div v-if="lightboxUrl" class="assist-lightbox" role="dialog" aria-modal="true" aria-label="图片放大预览" @click.self="lightboxUrl = ''">
-      <div class="assist-lightbox-card">
-        <button type="button" class="icon assist-lightbox-close" aria-label="关闭放大预览" @click="lightboxUrl = ''">
-          <Icon name="close" :size="18" />
-        </button>
-        <img :src="lightboxUrl" alt="放大后的协助图片" />
-      </div>
-    </div>
   </section>
 </template>
 
@@ -497,9 +506,4 @@ onBeforeUnmount(() => {
 .assist-submit-form textarea, .assist-manual-form textarea { width: 100%; background: var(--surface); }
 .assist-manual-fold summary { color: var(--text-2); font-size: 12px; font-weight: 500; }
 .assist-manual-fold[open] summary { margin-bottom: 8px; }
-
-.assist-lightbox { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 20px; background: rgb(15 20 30 / 68%); }
-.assist-lightbox-card { position: relative; max-width: min(92vw, 720px); max-height: 90vh; padding: 12px; border-radius: var(--r-lg); background: var(--bg-float, #fff); box-shadow: var(--sh-lg); }
-.assist-lightbox-card img { display: block; max-width: 100%; max-height: calc(90vh - 24px); object-fit: contain; }
-.assist-lightbox-close { position: absolute; top: 8px; right: 8px; background: var(--surface); box-shadow: var(--sh-sm); }
 </style>

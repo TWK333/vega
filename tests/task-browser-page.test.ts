@@ -193,7 +193,10 @@ test("UI wires task browser page in both normal tasks (EmployeeTasks / WorkPanel
   const app = readFileSync("web/src/App.vue", "utf8");
   const api = readFileSync("server/routes/api/[...path].ts", "utf8");
 
-  assert.match(detail, /import BrowserView from "\.\/BrowserView\.vue"/);
+  assert.match(
+    detail,
+    /(?:import BrowserView from "\.\/BrowserView\.vue"|const BrowserView = defineVaporAsyncComponent\(\(\) => import\("\.\/BrowserView\.vue"\)\))/,
+  );
   assert.match(detail, /role="tablist" aria-label="任务页面"/);
   assert.match(detail, /\/groups\/\$\{encodeURIComponent\(props\.groupId\)\}\/tasks\//);
   assert.match(detail, /\/employees\/\$\{encodeURIComponent\(props\.employeeId\)\}\/tasks\//);

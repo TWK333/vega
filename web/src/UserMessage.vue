@@ -1,6 +1,7 @@
 <script setup vapor>
 import { computed, inject, ref } from "vue";
 import { mentionSegments } from "./mention.js";
+import { mentionSignature } from "./markdown.js";
 const props = defineProps({ text: { type: String, default: "" } });
 const expanded = ref(false);
 const long = computed(() => props.text.length > 2000);
@@ -9,7 +10,17 @@ const shown = computed(() =>
 );
 // "@名称" of known people is highlighted (and opens the employee when the reader can).
 const mentions = inject("mentions", null);
-const segments = computed(() => mentionSegments(shown.value, mentions?.people.value));
+const stableMentions = computed((previous) => {
+  const list = mentions?.people.value;
+  const sig = mentionSignature(list);
+  if (previous && previous.sig === sig) return previous;
+  return { sig, list };
+});
+const segments = computed(() => {
+  const value = shown.value;
+  if (!value.includes("@") || !stableMentions.value.sig) return [{ text: value }];
+  return mentionSegments(value, stableMentions.value.list);
+});
 </script>
 <template>
   <div class="message-text"><template v-for="(part, index) in segments" :key="index"><a v-if="part.id && part.link" class="mention" :href="'/employees/' + encodeURIComponent(part.id)" @click.exact.prevent="mentions?.open(part.id)">{{ part.text }}</a><span v-else-if="part.id" class="mention">{{ part.text }}</span><template v-else>{{ part.text }}</template></template></div>

@@ -24,8 +24,28 @@ import {
   type Obj,
 } from "./util";
 const exec = promisify(execFile);
+function execUnref(
+  file: string,
+  args: string[],
+  options: { timeout: number; maxBuffer: number; windowsHide: boolean },
+) {
+  return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+    const child = execFile(file, args, options, (err, stdout, stderr) => {
+      if (err) reject(err);
+      else resolve({ stdout: String(stdout), stderr: String(stderr) });
+    });
+    child.unref();
+    (child.stdout as any)?.unref?.();
+    (child.stderr as any)?.unref?.();
+    (child.stdin as any)?.unref?.();
+  });
+}
 type ModelsDev = { at: number; data: Obj };
+type CatalogEntry = { at: number; models: Obj; version?: string; raw?: Obj[] };
 const METADATA_TTL_MS = 6 * 60 * 60 * 1000;
+const MODEL_MEM_TTL_MS = 60 * 1000;
+const MODEL_DISK_TTL_MS = 6 * 60 * 60 * 1000;
+const BG_REFRESH_BACKOFF_MS = 60 * 1000;
 
 export class Catalog {
   private metadata?: Promise<ModelsDev | null>;
@@ -71,10 +91,10 @@ export class Catalog {
     if (this.priceIndex?.data !== metadata.data) this.priceIndex = { data: metadata.data, lookup: modelPriceIndex(metadata.data) };
     return estimateCost(this.priceIndex.lookup(usage.modelId), usage);
   }
-  cache = new Map<
-    string,
-    { at: number; models: Obj; version?: string; raw?: Obj[] }
-  >();
+  cache = new Map<string, CatalogEntry>();
+  private inflightModels = new Map<string, Promise<CatalogEntry>>();
+  private bgRefresh = new Map<string, Promise<void>>();
+  private bgBackoff = new Map<string, number>();
   constructor(
     public store: Store,
     public auth: Subscriptions,
@@ -137,267 +157,335 @@ export class Catalog {
       )
       .digest("hex");
   }
+  private buildDevinCatalog(p: Obj, data: Obj, version: string) {
+    const models: Obj = {};
+    const raw: Obj[] = (data.families || []).filter((f: Obj) => f.slug !== "fusion");
+    for (const family of raw) {
+      const bundled = snapshot.families.find((f) => f.slug === family.slug);
+      for (const m of family.variants || [])
+        if (m.model_uid && m.model_uid !== "adaptive") {
+          const supportsImages =
+            m.supports_images ??
+            bundled?.variants?.find((v) => v.model_uid === m.model_uid)?.supports_images ??
+            bundled?.variants?.[0]?.supports_images ??
+            false;
+          models[m.model_uid] = {
+            name: m.label || m.model_uid,
+            limit: {
+              context: m.max_context_tokens || 128000,
+              output: Math.min(128000, m.max_output_tokens || 128000),
+            },
+            // CLI models list 不含模态；快照 supports_images 来自 ACP cognition.ai/supportsImages。
+            modalities: { input: supportsImages ? ["text", "image"] : ["text"] },
+            options: {
+              supportsReasoningEffort: false,
+              supportsThinkingToggle: false,
+            },
+          };
+        }
+    }
+    if (p.options?.devinModel && p.options.devinModel !== "adaptive") {
+      const uid = this.devinModel(raw, p.options.devinModel);
+      models.devin = {
+        ...models[uid],
+        localModel: uid,
+        name: "Devin（跟随 CLI 默认模型）",
+      };
+    }
+    return { models, version, raw };
+  }
+  private triggerBackgroundRefresh(p: Obj, identity: string) {
+    if (this.bgRefresh.has(identity) || this.inflightModels.has(identity)) return;
+    if ((this.bgBackoff.get(identity) || 0) > Date.now()) return;
+    const task = this.fetchModels(p, identity, true, true)
+      .then(() => {
+        this.bgBackoff.delete(identity);
+      })
+      .catch(() => {
+        this.bgBackoff.set(identity, Date.now() + BG_REFRESH_BACKOFF_MS);
+      })
+      .finally(() => {
+        if (this.bgRefresh.get(identity) === task) this.bgRefresh.delete(identity);
+      });
+    this.bgRefresh.set(identity, task);
+  }
   async models(
     p: Obj,
     force = false,
   ): Promise<{ models: Obj; version?: string; raw?: Obj[] }> {
-    const identity = this.identity(p),
-      cached = this.cache.get(identity),
-      saved = await this.store.object<any>("model-cache", identity);
-    if (!force && cached && Date.now() - cached.at < 60000) return cached;
-    if (
-      !force &&
-      saved &&
-      Date.now() - saved.at < 21600000 &&
-      !["codebuddy", "devin"].includes(p.api)
-    ) {
-      this.cache.set(identity, saved);
-      return saved;
+    const identity = this.identity(p);
+    const now = Date.now();
+    // Check 60s in-memory cache first before touching persistent DB storage.
+    const cached = this.cache.get(identity);
+    if (!force && cached && now - cached.at < MODEL_MEM_TTL_MS) return cached;
+    const isDynamic = p.api === "codebuddy" || p.api === "devin";
+    if (!force) {
+      const saved = await this.store.object<CatalogEntry>("model-cache", identity);
+      if (saved && now - Number(saved.at || 0) < MODEL_DISK_TTL_MS) {
+        this.cache.set(identity, saved);
+        if (isDynamic && now - Number(saved.at || 0) >= MODEL_MEM_TTL_MS) {
+          this.triggerBackgroundRefresh(p, identity);
+        }
+        return saved;
+      }
+      // Stale-while-revalidate for codebuddy/devin: serve stale cache immediately and refresh in background.
+      const stale = cached || saved;
+      if (isDynamic && stale && stale.models && Object.keys(stale.models).length > 0) {
+        this.cache.set(identity, stale);
+        this.triggerBackgroundRefresh(p, identity);
+        return stale;
+      }
+      // Cold-start devin: serve bundled snapshot immediately and probe CLI in background (never block 30s).
+      if (p.api === "devin") {
+        const result: CatalogEntry = {
+          at: now,
+          ...this.buildDevinCatalog(p, clone(snapshot), "3000.11.228"),
+        };
+        this.cache.set(identity, result);
+        this.triggerBackgroundRefresh(p, identity);
+        return result;
+      }
     }
-    let models: Obj = {},
-      version: string | undefined,
-      raw: Obj[] | undefined;
-    if (p.api === "codebuddy") {
-      const url = new URL("/v3/config", p.options.baseURL);
-      const response = await jsonRequest(url.href, {
-        headers: {
-          Authorization: "Bearer " + p.options.apiKey,
-          ...p.options.headers,
-        },
-      });
-      assert(
-        response.code === 0 && Array.isArray(response.data?.models),
-        "Invalid CodeBuddy catalog",
-      );
-      const merged = new Map<string, Obj>();
-      for (const m of response.data.models)
-        if (typeof m?.id === "string") merged.set(m.id, { ...merged.get(m.id), ...m });
-      const allowed = response.data.agents?.find((a: Obj) => a.name === "cli")?.models;
-      raw = (Array.isArray(allowed) ? allowed : [...merged.keys()])
-        .filter((id: unknown) => typeof id === "string")
-        .map((id: string) => merged.get(id) || { id });
-      assert(raw!.length, "CodeBuddy / WorkBuddy has no available models");
-      for (const m of raw!) {
-        const variants = Object.fromEntries(
-          [
-            ...(m.reasoning?.supportedEfforts || []),
-            ...(m.reasoning?.canDisableThinking ? ["none"] : []),
-          ].map((e) => [e, { reasoningEffort: e }]),
-        );
-        models[m.id] = {
-          name: m.name || m.id,
-          limit: {
-            context:
-              m.contextWindow?.defaultLength ||
-              m.maxAllowedSize ||
-              m.maxInputTokens ||
-              128000,
-            output: m.maxOutputTokens || 32000,
+    return await this.fetchModels(p, identity, force, false);
+  }
+  private async fetchModels(
+    p: Obj,
+    identity: string,
+    force: boolean,
+    background: boolean,
+  ): Promise<CatalogEntry> {
+    if (!force) {
+      const existing = this.inflightModels.get(identity);
+      if (existing) return existing;
+    }
+    const task = (async (): Promise<CatalogEntry> => {
+      let models: Obj = {},
+        version: string | undefined,
+        raw: Obj[] | undefined;
+      if (p.api === "codebuddy") {
+        const url = new URL("/v3/config", p.options.baseURL);
+        const response = await jsonRequest(url.href, {
+          headers: {
+            Authorization: "Bearer " + p.options.apiKey,
+            ...p.options.headers,
           },
-          modalities: {
-            input: m.supportsImages ? ["text", "image"] : ["text"],
-          },
-          reasoning: m.supportsReasoning || !!Object.keys(variants).length,
-          variants,
-          options: {
-            supportsReasoningEffort: !!m.reasoning?.supportedEfforts,
-            supportsThinkingToggle: !!m.reasoning?.canDisableThinking,
-          },
-        };
-      }
-      const defaultID = raw!.find((m) => m.id === p.options.codebuddyModel)?.id || raw![0].id;
-      models[p.options.codebuddySource || "codebuddy"] = {
-        ...models[defaultID],
-        name: "CodeBuddy / WorkBuddy（默认模型）",
-        localModel: defaultID,
-      };
-    } else if (p.api === "devin") {
-      let data: Obj = clone(snapshot);
-      version = "3000.11.228";
-      try {
-        const binary = p.options.devinCli || "devin";
-        const [catalog, v] = await Promise.all([
-          exec(binary, ["models", "list", "--format", "json"], {
-            timeout: 30000,
-            maxBuffer: 32 << 20,
-            windowsHide: true,
-          }),
-          exec(binary, ["version"], {
-            timeout: 30000,
-            maxBuffer: 1024,
-            windowsHide: true,
-          }),
-        ]);
-        data = JSON.parse(catalog.stdout);
-        version = v.stdout.match(/\d+\.\d+\.\d+/)?.[0] || version;
+        });
         assert(
-          Array.isArray(data.families) && data.families.length,
-          "Invalid Devin CLI catalog",
+          response.code === 0 && Array.isArray(response.data?.models),
+          "Invalid CodeBuddy catalog",
         );
-      } catch {
-        /* The reference provider uses the bundled versioned catalog when CLI is absent. */
-      }
-      raw = (data.families || []).filter((f: Obj) => f.slug !== "fusion");
-      for (const family of raw!) {
-        const bundled = snapshot.families.find((f) => f.slug === family.slug);
-        for (const m of family.variants || [])
-          if (m.model_uid && m.model_uid !== "adaptive") {
-            const supportsImages =
-              m.supports_images ??
-              bundled?.variants?.find((v) => v.model_uid === m.model_uid)?.supports_images ??
-              bundled?.variants?.[0]?.supports_images ??
-              false;
-            models[m.model_uid] = {
-              name: m.label || m.model_uid,
-              limit: {
-                context: m.max_context_tokens || 128000,
-                output: Math.min(128000, m.max_output_tokens || 128000),
-              },
-              // CLI models list 不含模态；快照 supports_images 来自 ACP cognition.ai/supportsImages。
-              modalities: { input: supportsImages ? ["text", "image"] : ["text"] },
-              options: {
-                supportsReasoningEffort: false,
-                supportsThinkingToggle: false,
-              },
-            };
-          }
-      }
-      if (p.options.devinModel && p.options.devinModel !== "adaptive") {
-        const uid = this.devinModel(raw!, p.options.devinModel);
-        models.devin = {
-          ...models[uid],
-          localModel: uid,
-          name: "Devin（跟随 CLI 默认模型）",
+        const merged = new Map<string, Obj>();
+        for (const m of response.data.models)
+          if (typeof m?.id === "string") merged.set(m.id, { ...merged.get(m.id), ...m });
+        const allowed = response.data.agents?.find((a: Obj) => a.name === "cli")?.models;
+        raw = (Array.isArray(allowed) ? allowed : [...merged.keys()])
+          .filter((id: unknown) => typeof id === "string")
+          .map((id: string) => merged.get(id) || { id });
+        assert(raw!.length, "CodeBuddy / WorkBuddy has no available models");
+        for (const m of raw!) {
+          const variants = Object.fromEntries(
+            [
+              ...(m.reasoning?.supportedEfforts || []),
+              ...(m.reasoning?.canDisableThinking ? ["none"] : []),
+            ].map((e) => [e, { reasoningEffort: e }]),
+          );
+          models[m.id] = {
+            name: m.name || m.id,
+            limit: {
+              context:
+                m.contextWindow?.defaultLength ||
+                m.maxAllowedSize ||
+                m.maxInputTokens ||
+                128000,
+              output: m.maxOutputTokens || 32000,
+            },
+            modalities: {
+              input: m.supportsImages ? ["text", "image"] : ["text"],
+            },
+            reasoning: m.supportsReasoning || !!Object.keys(variants).length,
+            variants,
+            options: {
+              supportsReasoningEffort: !!m.reasoning?.supportedEfforts,
+              supportsThinkingToggle: !!m.reasoning?.canDisableThinking,
+            },
+          };
+        }
+        const defaultID = raw!.find((m) => m.id === p.options.codebuddyModel)?.id || raw![0].id;
+        models[p.options.codebuddySource || "codebuddy"] = {
+          ...models[defaultID],
+          name: "CodeBuddy / WorkBuddy（默认模型）",
+          localModel: defaultID,
         };
-      }
-    } else {
-      let base = expand(p.options?.baseURL || p.baseURL || ""),
-        key = expand(p.options?.apiKey || p.apiKey || ""),
-        headers: Obj = resolveHeaders(p);
-      if (p.localAuth) {
-        const auth = await this.auth.credentials(p.localAuth);
-        key = auth.key;
-        headers = auth.headers;
-      }
-      let url =
-        base.replace(/\/$/, "") +
-        (p.api === "anthropic-messages" && !base.endsWith("/v1")
-          ? "/v1/models"
-          : "/models");
-      if (p.localAuth === "codex") url += "?client_version=0.134.0";
-      const budget = { bytes: 16 << 20 };
-      const preset = presets.find((v) => v.id === p.preset);
-      const needsMetadata =
-        !!preset?.modelsDev ||
-        ["commandcode", "opendesign", "local-codex", "local-claude-code"].includes(p.preset);
-      const metadata = await this.modelMetadata(needsMetadata);
-      const entriesAll: Obj[] = [];
-      let availability = true;
-      let cursor = "";
-      const seen = new Set<string>();
-      for (let page = 0; page < 1000; page++) {
-        const current = new URL(url);
-        if (cursor) current.searchParams.set("after_id", cursor);
-        const h: Obj = { ...headers };
-        if (key)
-          h[
-            p.api === "anthropic-messages" && !p.localAuth
-              ? "x-api-key"
-              : "Authorization"
-          ] =
-            p.api === "anthropic-messages" && !p.localAuth
-              ? key
-              : "Bearer " + key;
-        if (p.api === "anthropic-messages")
-          h["anthropic-version"] = "2023-06-01";
-        let data: Obj;
+      } else if (p.api === "devin") {
+        let data: Obj = clone(snapshot);
+        version = "3000.11.228";
         try {
-          data = await jsonRequest(current.href, { headers: h });
-        } catch (e) {
-          if (
-            !entriesAll.length &&
-            preset?.modelsDev &&
-            metadata?.data?.[p.preset]
-          ) {
-            availability = false;
-            break;
+          const binary = p.options.devinCli || "devin";
+          const runExec = background ? execUnref : exec;
+          const [catalog, v] = await Promise.all([
+            runExec(binary, ["models", "list", "--format", "json"], {
+              timeout: 30000,
+              maxBuffer: 32 << 20,
+              windowsHide: true,
+            }),
+            runExec(binary, ["version"], {
+              timeout: 30000,
+              maxBuffer: 1024,
+              windowsHide: true,
+            }),
+          ]);
+          data = JSON.parse(catalog.stdout);
+          version = v.stdout.match(/\d+\.\d+\.\d+/)?.[0] || version;
+          assert(
+            Array.isArray(data.families) && data.families.length,
+            "Invalid Devin CLI catalog",
+          );
+        } catch {
+          /* The reference provider uses the bundled versioned catalog when CLI is absent. */
+        }
+        const built = this.buildDevinCatalog(p, data, version);
+        models = built.models;
+        version = built.version;
+        raw = built.raw;
+      } else {
+        let base = expand(p.options?.baseURL || p.baseURL || ""),
+          key = expand(p.options?.apiKey || p.apiKey || ""),
+          headers: Obj = resolveHeaders(p);
+        if (p.localAuth) {
+          const auth = await this.auth.credentials(p.localAuth);
+          key = auth.key;
+          headers = auth.headers;
+        }
+        let url =
+          base.replace(/\/$/, "") +
+          (p.api === "anthropic-messages" && !base.endsWith("/v1")
+            ? "/v1/models"
+            : "/models");
+        if (p.localAuth === "codex") url += "?client_version=0.134.0";
+        const budget = { bytes: 16 << 20 };
+        const preset = presets.find((v) => v.id === p.preset);
+        const needsMetadata =
+          !!preset?.modelsDev ||
+          ["commandcode", "opendesign", "local-codex", "local-claude-code"].includes(p.preset);
+        const metadata = await this.modelMetadata(needsMetadata);
+        const entriesAll: Obj[] = [];
+        let availability = true;
+        let cursor = "";
+        const seen = new Set<string>();
+        for (let page = 0; page < 1000; page++) {
+          const current = new URL(url);
+          if (cursor) current.searchParams.set("after_id", cursor);
+          const h: Obj = { ...headers };
+          if (key)
+            h[
+              p.api === "anthropic-messages" && !p.localAuth
+                ? "x-api-key"
+                : "Authorization"
+            ] =
+              p.api === "anthropic-messages" && !p.localAuth
+                ? key
+                : "Bearer " + key;
+          if (p.api === "anthropic-messages")
+            h["anthropic-version"] = "2023-06-01";
+          let data: Obj;
+          try {
+            data = await jsonRequest(current.href, { headers: h });
+          } catch (e) {
+            if (
+              !entriesAll.length &&
+              preset?.modelsDev &&
+              metadata?.data?.[p.preset]
+            ) {
+              availability = false;
+              break;
+            }
+            throw e;
           }
-          throw e;
+          budget.bytes -= Buffer.byteLength(JSON.stringify(data));
+          assert(budget.bytes >= 0, "Model catalog exceeds 16MiB");
+          const entries = p.localAuth === "codex" ? data.models : data.data;
+          assert(Array.isArray(entries), "Model catalog missing data/models");
+          entriesAll.push(
+            ...entries
+              .filter((m: Obj) => m.visibility !== "hide")
+              .map((m: Obj) =>
+                p.localAuth === "codex"
+                  ? {
+                      ...m,
+                      id: m.slug,
+                      name: m.display_name,
+                      reasoning_options: m.supported_reasoning_levels
+                        ? [
+                            {
+                              type: "effort",
+                              values: m.supported_reasoning_levels.map(
+                                (v: Obj) => v.effort,
+                              ),
+                            },
+                          ]
+                        : m.reasoning_options,
+                    }
+                  : m,
+              ),
+          );
+          if (p.localAuth === "codex" || !data.has_more) break;
+          assert(
+            typeof data.last_id === "string" && !seen.has(data.last_id),
+            "Invalid/repeated model cursor",
+          );
+          cursor = data.last_id;
+          seen.add(cursor);
+          assert(page < 999, "Model catalog page limit reached");
         }
-        budget.bytes -= Buffer.byteLength(JSON.stringify(data));
-        assert(budget.bytes >= 0, "Model catalog exceeds 16MiB");
-        const entries = p.localAuth === "codex" ? data.models : data.data;
-        assert(Array.isArray(entries), "Model catalog missing data/models");
-        entriesAll.push(
-          ...entries
-            .filter((m: Obj) => m.visibility !== "hide")
-            .map((m: Obj) =>
-              p.localAuth === "codex"
-                ? {
-                    ...m,
-                    id: m.slug,
-                    name: m.display_name,
-                    reasoning_options: m.supported_reasoning_levels
-                      ? [
-                          {
-                            type: "effort",
-                            values: m.supported_reasoning_levels.map(
-                              (v: Obj) => v.effort,
-                            ),
-                          },
-                        ]
-                      : m.reasoning_options,
-                  }
-                : m,
-            ),
+        const catalogID =
+          p.preset || "";
+        models = convertCatalog(
+          availability ? { data: entriesAll } : null,
+          preset?.modelsDev ? metadata?.data?.[catalogID] : undefined,
+          metadata?.data,
+          catalogID,
         );
-        if (p.localAuth === "codex" || !data.has_more) break;
-        assert(
-          typeof data.last_id === "string" && !seen.has(data.last_id),
-          "Invalid/repeated model cursor",
-        );
-        cursor = data.last_id;
-        seen.add(cursor);
-        assert(page < 999, "Model catalog page limit reached");
-      }
-      const catalogID =
-        p.preset || "";
-      models = convertCatalog(
-        availability ? { data: entriesAll } : null,
-        preset?.modelsDev ? metadata?.data?.[catalogID] : undefined,
-        metadata?.data,
-        catalogID,
-      );
-      for (const model of Object.values(models) as Obj[])
-        if (!model.api) model.api = p.api;
-      if (p.localAuth === "claude-code") {
-        for (const alias of [
-          "sonnet",
-          "opus",
-          "haiku",
-          "sonnet[1m]",
-          "opus[1m]",
-        ]) {
-          const family = alias.replace("[1m]", "");
-          const candidates = Object.keys(models)
-            .filter((key) => key.includes(family))
-            .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-          if (candidates.length)
-            models[alias] = {
-              ...models[candidates[0]],
-              localModel: candidates[0],
-              limit: {
-                ...models[candidates[0]].limit,
-                ...(alias.endsWith("[1m]") ? { context: 1000000 } : {}),
-              },
-            };
+        for (const model of Object.values(models) as Obj[])
+          if (!model.api) model.api = p.api;
+        if (p.localAuth === "claude-code") {
+          for (const alias of [
+            "sonnet",
+            "opus",
+            "haiku",
+            "sonnet[1m]",
+            "opus[1m]",
+          ]) {
+            const family = alias.replace("[1m]", "");
+            const candidates = Object.keys(models)
+              .filter((key) => key.includes(family))
+              .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+            if (candidates.length)
+              models[alias] = {
+                ...models[candidates[0]],
+                localModel: candidates[0],
+                limit: {
+                  ...models[candidates[0]].limit,
+                  ...(alias.endsWith("[1m]") ? { context: 1000000 } : {}),
+                },
+              };
+          }
         }
       }
+      const result: CatalogEntry = { at: Date.now(), models, version, raw };
+      this.cache.set(identity, result);
+      if (background) {
+        await this.store.save("model-cache", identity, result).catch(() => {});
+      } else {
+        await this.store.save("model-cache", identity, result);
+      }
+      return result;
+    })();
+    if (!force) this.inflightModels.set(identity, task);
+    try {
+      return await task;
+    } finally {
+      if (this.inflightModels.get(identity) === task) this.inflightModels.delete(identity);
     }
-    const result = { at: Date.now(), models, version, raw };
-    this.cache.set(identity, result);
-    await this.store.save("model-cache", identity, result);
-    return result;
   }
   devinModel(families: Obj[], requested: string, effort?: string) {
     let uid = requested;
@@ -504,43 +592,47 @@ export class Catalog {
     return model;
   }
   async list(config: Config, force = false) {
-    const rows = [];
-    for (const [id, raw] of Object.entries(config.provider || {})) {
-      try {
-        const p = await this.provider(raw, config);
-        let models = modelEntries(p.models);
-        if (p.preset || !Object.keys(models).length) {
-          models = { ...catalogContextModels((await this.models(p, force)).models), ...models };
-        }
-        for (const [key, m] of Object.entries(models)) {
-          if (
-            raw.modelFilter?.length &&
-            !raw.modelFilter.some((v: string) =>
-              (key + " " + m.name).toLowerCase().includes(v.toLowerCase()),
+    const entries = Object.entries(config.provider || {});
+    const groups = await Promise.all(
+      entries.map(async ([id, raw]) => {
+        const rows: Obj[] = [];
+        try {
+          const p = await this.provider(raw, config);
+          let models = modelEntries(p.models);
+          if (p.preset || !Object.keys(models).length) {
+            models = { ...catalogContextModels((await this.models(p, force)).models), ...models };
+          }
+          for (const [key, m] of Object.entries(models)) {
+            if (
+              raw.modelFilter?.length &&
+              !raw.modelFilter.some((v: string) =>
+                (key + " " + m.name).toLowerCase().includes(v.toLowerCase()),
+              )
             )
-          )
-            continue;
-          const variants = Object.keys(m.variants || {});
-          if (isDeepseekFlash(m.localModel || key) && !variants.includes("niu-m")) variants.push("niu-m");
-          rows.push({
-            id: `${id}/${key}`,
-            name: m.name || key,
-            variants,
-            api: m.api || p.api,
-            supportsImages:
-              m.supportsImages ??
-              m.modalities?.input?.includes("image") ??
-              false,
-            context: modelContext(p, key, m).context,
-            output: m.limit?.output,
-            provider: id,
-            available: true,
-          });
+              continue;
+            const variants = Object.keys(m.variants || {});
+            if (isDeepseekFlash(m.localModel || key) && !variants.includes("niu-m")) variants.push("niu-m");
+            rows.push({
+              id: `${id}/${key}`,
+              name: m.name || key,
+              variants,
+              api: m.api || p.api,
+              supportsImages:
+                m.supportsImages ??
+                m.modalities?.input?.includes("image") ??
+                false,
+              context: modelContext(p, key, m).context,
+              output: m.limit?.output,
+              provider: id,
+              available: true,
+            });
+          }
+        } catch (e: any) {
+          rows.push({ provider: id, error: e.message, available: false });
         }
-      } catch (e: any) {
-        rows.push({ provider: id, error: e.message, available: false });
-      }
-    }
-    return rows;
+        return rows;
+      }),
+    );
+    return groups.flat();
   }
 }

@@ -1,5 +1,5 @@
 <script setup vapor>
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import { formatBytes } from "./workspace-files.js";
 
@@ -91,6 +91,7 @@ async function copyPath(path) {
 }
 
 onMounted(() => load("/"));
+onBeforeUnmount(() => clearTimeout(copyTimer));
 </script>
 
 <template>
@@ -207,7 +208,8 @@ onMounted(() => load("/"));
       <!-- 错误与截断提示 -->
       <div v-if="error" class="cd-alert error" role="alert">
         <Icon name="alert" :size="15" />
-        <span>{{ error }}</span>
+        <span class="cd-alert-text">{{ error }}</span>
+        <button type="button" class="sm" :disabled="busy" @click="load(input || currentPath)">重试</button>
       </div>
       <div v-if="result?.truncated" class="cd-alert warn" role="status">
         <Icon name="alert" :size="15" />
@@ -573,6 +575,11 @@ onMounted(() => load("/"));
   padding: 10px 14px;
   border-radius: var(--r-md);
   font-size: 12.5px;
+}
+
+.cd-alert-text {
+  flex: 1;
+  min-width: 0;
 }
 
 .cd-alert.error {

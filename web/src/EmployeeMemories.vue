@@ -1,5 +1,5 @@
 <script setup vapor>
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 const props = defineProps({
   memories: { type: Array, default: () => [] },
@@ -10,7 +10,20 @@ const props = defineProps({
   pin: Function,
   search: Function,
 });
+const UNDO_MS = 5000;
+const formEl = ref(null);
+const claimInput = ref(null);
 const claim = ref(""), id = ref(""), kind = ref("convention"), scene = ref("any"), scope = ref("global"), saving = ref(false), query = ref(""), tab = ref("active"), selected = ref([]);
+const busyIds = ref(new Set());
+const bulkBusy = ref(false);
+const optimisticPatches = ref(new Map());
+const optimisticHidden = ref(new Set());
+const undoToast = ref(null); // { memory, label, remainingMs }
+let undoTimer = 0;
+let undoStartedAt = 0;
+let undoRemaining = UNDO_MS;
+let undoHovering = false;
+
 const kinds = [
   ["preference", "偏好"],
   ["convention", "约定"],
@@ -21,6 +34,64 @@ const kinds = [
 ];
 const kindLabel = Object.fromEntries(kinds);
 const statusLabel = { active: "活跃", draft: "待确认", conflict: "冲突", archived: "归档" };
+
+function setItemBusy(itemId, isBusy) {
+  const next = new Set(busyIds.value);
+  if (isBusy) next.add(itemId);
+  else next.delete(itemId);
+  busyIds.value = next;
+}
+function isItemBusy(itemId) {
+  return bulkBusy.value || busyIds.value.has(itemId);
+}
+function setPatch(itemId, patch) {
+  const next = new Map(optimisticPatches.value);
+  if (patch === null) next.delete(itemId);
+  else next.set(itemId, { ...(next.get(itemId) || {}), ...patch });
+  optimisticPatches.value = next;
+}
+function setHidden(itemId, hide) {
+  const next = new Set(optimisticHidden.value);
+  if (hide) next.add(itemId);
+  else next.delete(itemId);
+  optimisticHidden.value = next;
+}
+
+watch(() => props.memories, (rows) => {
+  if (optimisticPatches.value.size) optimisticPatches.value = new Map();
+  const pendingUndoId = undoToast.value?.memory?.id || "";
+  if (optimisticHidden.value.size) {
+    const present = new Set((rows || []).map((m) => m.id));
+    const next = new Set();
+    for (const hid of optimisticHidden.value) {
+      if (hid === pendingUndoId && present.has(hid)) next.add(hid);
+    }
+    optimisticHidden.value = next;
+  }
+  const visibleIds = new Set((rows || []).map((m) => m.id));
+  if (selected.value.length) {
+    selected.value = selected.value.filter((sid) => visibleIds.has(sid) && !optimisticHidden.value.has(sid));
+  }
+});
+
+watch(tab, () => {
+  selected.value = [];
+});
+
+const effectiveMemories = computed(() => {
+  const hidden = optimisticHidden.value;
+  const patches = optimisticPatches.value;
+  const src = props.memories || [];
+  if (!hidden.size && !patches.size) return src;
+  const out = [];
+  for (const m of src) {
+    if (hidden.has(m.id)) continue;
+    const patch = patches.get(m.id);
+    out.push(patch ? { ...m, ...patch } : m);
+  }
+  return out;
+});
+
 function edit(m) {
   id.value = m.id;
   claim.value = m.claim || m.text || "";
@@ -28,6 +99,10 @@ function edit(m) {
   scene.value = m.scene || "any";
   scope.value = m.scope || "global";
   tab.value = m.status === "archived" ? "archived" : m.status === "draft" || m.status === "conflict" ? "pending" : "active";
+  void nextTick(() => {
+    formEl.value?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    claimInput.value?.focus?.({ preventScroll: true });
+  });
 }
 function cancel() {
   id.value = "";
@@ -50,14 +125,126 @@ async function submit() {
     }) === true) cancel();
   } finally { saving.value = false; }
 }
+
+async function doPin(m) {
+  if (!props.pin || isItemBusy(m.id)) return;
+  const nextPinned = !m.pinned;
+  setItemBusy(m.id, true);
+  setPatch(m.id, { pinned: nextPinned });
+  try {
+    const ok = await props.pin(m, nextPinned);
+    if (ok === false) setPatch(m.id, null);
+  } catch {
+    setPatch(m.id, null);
+  } finally {
+    setItemBusy(m.id, false);
+  }
+}
+
+async function doResolve(action, m) {
+  if (!props.resolve || isItemBusy(m.id)) return;
+  setItemBusy(m.id, true);
+  if (action === "drop") {
+    setHidden(m.id, true);
+    selected.value = selected.value.filter((x) => x !== m.id);
+    if (id.value === m.id) cancel();
+  } else if (action === "confirm" || action === "restore") {
+    setPatch(m.id, { status: "active" });
+    selected.value = selected.value.filter((x) => x !== m.id);
+  }
+  try {
+    const ok = await props.resolve({ resolveAction: action, id: m.id });
+    if (ok === false) {
+      if (action === "drop") setHidden(m.id, false);
+      else setPatch(m.id, null);
+    }
+  } catch {
+    if (action === "drop") setHidden(m.id, false);
+    else setPatch(m.id, null);
+  } finally {
+    setItemBusy(m.id, false);
+  }
+}
+
+async function commitForget(memory) {
+  if (!memory || !props.forget) return;
+  setItemBusy(memory.id, true);
+  try {
+    const ok = await props.forget(memory);
+    if (ok === false) setHidden(memory.id, false);
+  } catch {
+    setHidden(memory.id, false);
+  } finally {
+    setItemBusy(memory.id, false);
+  }
+}
+
+function flushUndoForget() {
+  clearTimeout(undoTimer);
+  undoTimer = 0;
+  const current = undoToast.value;
+  undoToast.value = null;
+  if (current?.memory) void commitForget(current.memory);
+}
+
+function startUndoTimer(ms = UNDO_MS) {
+  clearTimeout(undoTimer);
+  undoRemaining = ms;
+  undoStartedAt = Date.now();
+  undoTimer = setTimeout(() => {
+    undoTimer = 0;
+    const current = undoToast.value;
+    undoToast.value = null;
+    if (current?.memory) void commitForget(current.memory);
+  }, ms);
+}
+
+function pauseUndoTimer() {
+  undoHovering = true;
+  if (undoTimer) {
+    clearTimeout(undoTimer);
+    undoTimer = 0;
+    undoRemaining = Math.max(800, undoRemaining - (Date.now() - undoStartedAt));
+  }
+}
+
+function resumeUndoTimer() {
+  undoHovering = false;
+  if (undoToast.value && !undoTimer) {
+    startUndoTimer(undoRemaining);
+  }
+}
+
+function doForget(m) {
+  if (!props.forget || isItemBusy(m.id)) return;
+  if (undoToast.value) flushUndoForget();
+  setHidden(m.id, true);
+  selected.value = selected.value.filter((x) => x !== m.id);
+  if (id.value === m.id) cancel();
+  const raw = String(m.claim || m.text || "").trim();
+  const label = raw.length > 36 ? raw.slice(0, 35) + "…" : raw;
+  undoToast.value = { memory: m, label };
+  if (!undoHovering) startUndoTimer(UNDO_MS);
+}
+
+function undoForget() {
+  clearTimeout(undoTimer);
+  undoTimer = 0;
+  const current = undoToast.value;
+  undoToast.value = null;
+  if (current?.memory) {
+    setHidden(current.memory.id, false);
+  }
+}
+
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase();
   // A ranked server hit list wins over local substring matching; ids are mapped back to the full records.
   if (ranked.value) {
-    const byId = new Map((props.memories || []).map((m) => [m.id, m]));
-    return ranked.value.map((id) => byId.get(id)).filter(Boolean);
+    const byId = new Map(effectiveMemories.value.map((m) => [m.id, m]));
+    return ranked.value.map((rid) => byId.get(rid)).filter(Boolean);
   }
-  return (props.memories || []).filter((m) => {
+  return effectiveMemories.value.filter((m) => {
     const status = m.status || "active";
     if (tab.value === "active" && status !== "active") return false;
     if (tab.value === "pending" && !["draft", "conflict"].includes(status)) return false;
@@ -77,22 +264,70 @@ watch([query, tab], () => {
     if (query.value.trim() === text) ranked.value = (result?.memories || []).map((m) => m.id);
   }, 250);
 });
-onBeforeUnmount(() => clearTimeout(timer));
+onBeforeUnmount(() => {
+  clearTimeout(timer);
+  flushUndoForget();
+});
 const counts = computed(() => {
-  const all = props.memories || [];
+  const all = effectiveMemories.value;
   return {
     active: all.filter((m) => (m.status || "active") === "active").length,
     pending: all.filter((m) => m.status === "draft" || m.status === "conflict").length,
     archived: all.filter((m) => m.status === "archived").length,
   };
 });
-function toggle(id) {
-  selected.value = selected.value.includes(id) ? selected.value.filter((x) => x !== id) : [...selected.value, id];
+const allFilteredSelected = computed(() =>
+  filtered.value.length > 0 && filtered.value.every((m) => selected.value.includes(m.id)),
+);
+function toggle(itemId) {
+  if (bulkBusy.value) return;
+  selected.value = selected.value.includes(itemId) ? selected.value.filter((x) => x !== itemId) : [...selected.value, itemId];
+}
+function toggleSelectAllFiltered() {
+  if (bulkBusy.value) return;
+  selected.value = allFilteredSelected.value ? [] : filtered.value.map((m) => m.id);
 }
 async function mergeSelected() {
-  if (selected.value.length < 2 || !props.resolve) return;
-  await props.resolve({ resolveAction: "merge", ids: selected.value });
-  selected.value = [];
+  if (bulkBusy.value || selected.value.length < 2 || !props.resolve) return;
+  bulkBusy.value = true;
+  const ids = [...selected.value];
+  try {
+    const ok = await props.resolve({ resolveAction: "merge", ids });
+    if (ok !== false) selected.value = [];
+  } finally {
+    bulkBusy.value = false;
+  }
+}
+async function bulkResolvePending(action) {
+  if (bulkBusy.value || !selected.value.length || !props.resolve) return;
+  const ids = [...selected.value];
+  bulkBusy.value = true;
+  for (const itemId of ids) {
+    if (action === "drop") setHidden(itemId, true);
+    else setPatch(itemId, { status: "active" });
+  }
+  const failed = [];
+  try {
+    for (const itemId of ids) {
+      try {
+        const ok = await props.resolve({ resolveAction: action, id: itemId });
+        if (ok === false) failed.push(itemId);
+      } catch {
+        failed.push(itemId);
+      }
+    }
+    if (failed.length) {
+      for (const itemId of failed) {
+        if (action === "drop") setHidden(itemId, false);
+        else setPatch(itemId, null);
+      }
+      selected.value = failed;
+    } else {
+      selected.value = [];
+    }
+  } finally {
+    bulkBusy.value = false;
+  }
 }
 function exportJson() {
   const blob = new Blob([JSON.stringify(props.memories || [], null, 2)], { type: "application/json" });
@@ -135,8 +370,8 @@ function pct(v) { return Math.round((Number(v) || 0) * 100); }
         <button type="button" role="tab" :aria-selected="tab === 'archived'" :class="{ on: tab === 'archived' }" @click="tab = 'archived'">归档 {{ counts.archived }}</button>
       </div>
 
-      <form v-if="canManage" class="memory-form" :class="{ editing: id }" @submit.prevent="submit">
-        <input v-model="claim" required maxlength="200" :placeholder="id ? '修改这条主张' : '一条稳定、可跨任务复用的主张（≤200字，可写 #标签）'" aria-label="记忆主张" />
+      <form v-if="canManage" ref="formEl" class="memory-form" :class="{ editing: id }" @submit.prevent="submit" @keydown.escape="id && cancel()">
+        <input ref="claimInput" v-model="claim" required maxlength="200" :placeholder="id ? '修改这条主张' : '一条稳定、可跨任务复用的主张（≤200字，可写 #标签）'" aria-label="记忆主张" />
         <select v-model="kind" aria-label="类型"><option v-for="[value, label] in kinds" :key="value" :value="value">{{ label }}</option></select>
         <select v-model="scene" aria-label="场景"><option value="any">任意场景</option><option value="chat">沟通</option><option value="coding">编码</option><option value="computer">电脑</option></select>
         <input v-model="scope" maxlength="200" placeholder="作用域 global / 路径 / 站点" aria-label="作用域" />
@@ -146,14 +381,24 @@ function pct(v) { return Math.round((Number(v) || 0) * 100); }
 
       <div v-if="canManage && tab === 'active' && selected.length >= 2" class="bulk-bar">
         <span>已选 {{ selected.length }} 条</span>
-        <button type="button" class="primary sm" @click="mergeSelected">合并所选</button>
-        <button type="button" class="ghost sm" @click="selected = []">清空</button>
+        <button type="button" class="primary sm" :disabled="bulkBusy" @click="mergeSelected">{{ bulkBusy ? '合并中…' : '合并所选' }}</button>
+        <button type="button" class="ghost sm" :disabled="bulkBusy" @click="selected = []">清空</button>
+      </div>
+
+      <div v-if="canManage && tab === 'pending' && filtered.length" class="bulk-bar pending-bulk">
+        <label class="bulk-select-all">
+          <input type="checkbox" :checked="allFilteredSelected" :disabled="bulkBusy" @change="toggleSelectAllFiltered" />
+          <span>{{ selected.length ? `已选 ${selected.length} / ${filtered.length} 条` : `全选待确认 (${filtered.length})` }}</span>
+        </label>
+        <button type="button" class="primary sm" :disabled="bulkBusy || !selected.length" @click="bulkResolvePending('confirm')">{{ bulkBusy ? '处理中…' : `批量确认 (${selected.length})` }}</button>
+        <button type="button" class="sm danger-text" :disabled="bulkBusy || !selected.length" @click="bulkResolvePending('drop')">批量丢弃 ({{ selected.length }})</button>
+        <button v-if="selected.length" type="button" class="ghost sm" :disabled="bulkBusy" @click="selected = []">清空</button>
       </div>
 
       <div v-if="!filtered.length" class="empty-state"><Icon name="memory" :size="28" /><strong>{{ tab === 'pending' ? '没有待确认记忆' : tab === 'archived' ? '归档为空' : '还没有记忆' }}</strong><span>{{ tab === 'active' ? '热心市民会在工作中积累记忆，你也可以在上方手动添加。' : '冲突与草稿会出现在这里。' }}</span></div>
       <ul v-else class="memory-list">
         <li v-for="m in filtered" :key="m.id" :class="{ editing: id === m.id, conflict: m.status === 'conflict', draft: m.status === 'draft' }">
-          <label v-if="canManage && tab === 'active'" class="check"><input type="checkbox" :checked="selected.includes(m.id)" @change="toggle(m.id)" :aria-label="'选择 ' + (m.claim || m.text)" /></label>
+          <label v-if="canManage && (tab === 'active' || tab === 'pending')" class="check"><input type="checkbox" :checked="selected.includes(m.id)" :disabled="bulkBusy" @change="toggle(m.id)" :aria-label="'选择 ' + (m.claim || m.text)" /></label>
           <span class="kind">{{ kindLabel[m.kind] || '记忆' }}</span>
           <div class="body">
             <p>{{ m.claim || m.text }}</p>
@@ -168,15 +413,27 @@ function pct(v) { return Math.round((Number(v) || 0) * 100); }
             </div>
           </div>
           <div v-if="canManage" class="row-actions">
-            <button v-if="m.status === 'draft' || m.status === 'conflict'" type="button" class="sm" @click="resolve({ resolveAction: 'confirm', id: m.id })">确认</button>
-            <button v-if="m.status === 'conflict'" type="button" class="sm ghost" @click="resolve({ resolveAction: 'drop', id: m.id })">丢弃</button>
-            <button v-if="m.status === 'archived'" type="button" class="sm" @click="resolve({ resolveAction: 'restore', id: m.id })">恢复</button>
-            <button v-else type="button" class="sm ghost" @click="pin(m, !m.pinned)">{{ m.pinned ? '取消钉选' : '钉选' }}</button>
-            <button type="button" class="sm icon" aria-label="编辑记忆" title="编辑" @click="edit(m)"><Icon name="edit" :size="14" /></button>
-            <button type="button" class="sm icon danger-text" aria-label="忘记这条记忆" title="忘记" @click="forget(m)"><Icon name="trash" :size="14" /></button>
+            <button v-if="m.status === 'draft' || m.status === 'conflict'" type="button" class="sm" :disabled="isItemBusy(m.id)" @click="doResolve('confirm', m)">确认</button>
+            <button v-if="m.status === 'conflict'" type="button" class="sm ghost" :disabled="isItemBusy(m.id)" @click="doResolve('drop', m)">丢弃</button>
+            <button v-if="m.status === 'archived'" type="button" class="sm" :disabled="isItemBusy(m.id)" @click="doResolve('restore', m)">恢复</button>
+            <button v-else type="button" class="sm ghost" :disabled="isItemBusy(m.id)" @click="doPin(m)">{{ m.pinned ? '取消钉选' : '钉选' }}</button>
+            <button type="button" class="sm icon" aria-label="编辑记忆" title="编辑" :disabled="isItemBusy(m.id)" @click="edit(m)"><Icon name="edit" :size="14" /></button>
+            <button type="button" class="sm icon danger-text" aria-label="忘记这条记忆" title="忘记" :disabled="isItemBusy(m.id)" @click="doForget(m)"><Icon name="trash" :size="14" /></button>
           </div>
         </li>
       </ul>
+    </div>
+    <div
+      v-if="undoToast"
+      class="undo-toast"
+      role="status"
+      aria-live="polite"
+      @mouseenter="pauseUndoTimer"
+      @mouseleave="resumeUndoTimer"
+    >
+      <span class="undo-text">已忘记「{{ undoToast.label }}」</span>
+      <button type="button" class="sm primary" @click="undoForget">撤销</button>
+      <button type="button" class="icon sm" aria-label="立即确认删除" title="关闭" @click="flushUndoForget"><Icon name="close" :size="13" /></button>
     </div>
   </div>
 </template>
@@ -191,7 +448,11 @@ function pct(v) { return Math.round((Number(v) || 0) * 100); }
 .tabs button.on { background: var(--accent-softer); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
 .memory-form { display: grid; grid-template-columns: minmax(0, 1fr) 110px 110px minmax(120px, 180px) auto auto; gap: 8px; margin-bottom: 12px; }
 .memory-form.editing input:first-child { border-color: var(--accent); }
-.bulk-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--text-2); font-size: 13px; }
+.bulk-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; color: var(--text-2); font-size: 13px; }
+.bulk-bar.pending-bulk { padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
+.bulk-select-all { display: inline-flex; align-items: center; gap: 6px; margin-right: auto; font-size: 12.5px; cursor: pointer; }
+.undo-toast { position: fixed; left: 50%; bottom: 24px; z-index: 60; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; max-width: min(460px, calc(100vw - 24px)); padding: 8px 10px 8px 14px; border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--bg-float, var(--surface)); box-shadow: var(--sh-lg); font-size: 13px; animation: rise-in .14s ease; }
+.undo-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 .memory-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); }
 .memory-list li { display: flex; align-items: flex-start; gap: 12px; min-height: 44px; padding: 10px 10px 10px 14px; }
 .memory-list li + li { border-top: 1px solid var(--border); }

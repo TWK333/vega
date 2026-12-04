@@ -3,9 +3,9 @@ import { computed, defineVaporAsyncComponent, onBeforeUnmount, onMounted, ref, w
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
-import GroupTerritoryMap from "./GroupTerritoryMap.vue";
 import { taskDisplayTitle } from "./conversation.js";
 import { chainTasks } from "../../shared/task-chain";
+const GroupTerritoryMap = defineVaporAsyncComponent(() => import("./GroupTerritoryMap.vue"));
 const GroupStarMap = defineVaporAsyncComponent(() => import("./GroupStarMap.vue"));
 // The group's 工作面板: Voronoi territory map (州/治所 = bots, 郡 = task chains, 县 = tasks) & Stellaris star map.
 // Clicking any city/star opens its existing TaskDetail beside the topic chat; clicking a bot's 治所/母星系 filters chat to that bot.
@@ -36,9 +36,9 @@ const emit = defineEmits([
   "open-settings",
 ]);
 const selectedKey = computed(() => props.focus || null);
+const workEl = ref(null);
 const territoryMounted = ref(!props.focus && props.mapKind === "territory");
 const starMounted = ref(!props.focus && props.mapKind === "star");
-const territoryFullscreen = ref(props.fullscreen);
 const selected = ref(null);
 const detailLoading = ref(false);
 const error = ref("");
@@ -63,7 +63,7 @@ const taskPath = (key) => `/groups/${encodeURIComponent(props.groupId)}/tasks/${
 async function loadDetail() {
   const request = ++version, key = selectedKey.value;
   const current = () => version === request && selectedKey.value === key;
-  if (!key) { selected.value = null; detailLoading.value = false; return; }
+  if (!key) { selected.value = null; error.value = ""; detailLoading.value = false; return; }
   detailLoading.value = true; error.value = "";
   try {
     const task = await props.api(taskPath(key));
@@ -119,23 +119,44 @@ function selectFromSearch(hit) {
   if (!memberId) return;
   open({ id: memberId }, { id: hit.taskId, title: hit.title, text: hit.task?.text || hit.title });
 }
+function hasBlockingOverlayOrInput(event) {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return true;
+  const target = event.target instanceof Element ? event.target : document.activeElement;
+  if (
+    target instanceof Element &&
+    target.closest(
+      'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="dialog"], [role="menu"], [role="listbox"], .browser-stage, .live-stage',
+    )
+  ) {
+    return true;
+  }
+  if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return true;
+  const root = workEl.value;
+  if (root?.querySelector('[role="menu"], .task-detail.browser-mode, .rename-chain-card')) return true;
+  return false;
+}
 function onGlobalKeydown(event) {
+  if (event.defaultPrevented) return;
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
     event.preventDefault();
     searchOpen.value = !searchOpen.value;
-  } else if (event.key === "Escape" && props.fullscreen && !searchOpen.value && !selectedKey.value) {
-    emit("toggle-fullscreen");
+  } else if (event.key === "Escape" && !searchOpen.value) {
+    if (hasBlockingOverlayOrInput(event)) return;
+    if (selectedKey.value) {
+      event.preventDefault();
+      emit("exit");
+    } else if (props.fullscreen) {
+      event.preventDefault();
+      emit("toggle-fullscreen");
+    }
   }
 }
 watch(
-  [selectedKey, () => props.mapKind, () => props.fullscreen],
-  ([key, kind, fs]) => {
+  [selectedKey, () => props.mapKind],
+  ([key, kind]) => {
     if (!key) {
       if (kind === "star") starMounted.value = true;
-      else {
-        territoryMounted.value = true;
-        territoryFullscreen.value = fs;
-      }
+      else territoryMounted.value = true;
     }
   },
   { immediate: true },
@@ -151,7 +172,7 @@ onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
 onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGlobalKeydown); });
 </script>
 <template>
-  <aside class="group-work" :class="{ 'map-main': !selectedKey, fullscreen: fullscreen && !selectedKey }" aria-label="工作面板">
+  <aside ref="workEl" class="group-work" :class="{ 'map-main': !selectedKey, fullscreen: fullscreen && !selectedKey }" aria-label="工作面板">
     <template v-if="selectedKey">
       <header class="panel-head">
         <button type="button" class="icon sm" aria-label="返回任务列表" :title="mapKind === 'star' ? '返回星空图' : '返回疆域图'" @click="emit('exit')"><Icon name="back" :size="16" /></button>
@@ -163,7 +184,10 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
         </button>
         <button type="button" class="icon sm" aria-label="收起工作面板" @click="emit('close')"><Icon name="close" :size="16" /></button>
       </header>
-      <p v-if="error" class="banner error" role="alert">{{ error }}</p>
+      <div v-if="error" class="banner error" role="alert">
+        <span>{{ error }}</span>
+        <button type="button" class="sm" :disabled="detailLoading" @click="loadDetail">重试</button>
+      </div>
       <div class="panel-scroll detail" :aria-busy="detailLoading">
         <p v-if="detailLoading && !selected" class="panel-empty">正在读取任务…</p>
         <template v-if="selected">
@@ -179,7 +203,8 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
           :members="members"
           :loading="loading"
           :focused-bot-id="focusedBotId"
-          :fullscreen="territoryFullscreen"
+          :fullscreen="fullscreen"
+          :active="!selectedKey && mapKind === 'territory'"
           :rename-chain="renameChain"
           @select-task="emit('select', $event)"
           @select-bot="emit('select-bot', $event)"

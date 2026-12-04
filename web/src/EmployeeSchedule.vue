@@ -1,5 +1,5 @@
 <script setup vapor>
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { taskLabel, taskTone } from "./task-status";
 import {
@@ -66,6 +66,8 @@ const dayLoading = ref(false);
 const dayError = ref("");
 const renderedLimit = ref(DAY_BATCH_SIZE);
 
+const formEl = ref(null);
+const titleInput = ref(null);
 const formOpen = ref(false);
 const editingTaskId = ref("");
 const saving = ref(false);
@@ -93,6 +95,10 @@ const form = ref({
 let disposed = false;
 let summaryReq = 0;
 let dayReq = 0;
+const REVISION_THROTTLE_MS = 1500;
+let revisionTimer = 0;
+let lastRevisionRefreshAt = 0;
+let pendingRevisionWhileHidden = false;
 
 const gridCells = computed(() => buildMonthGrid(viewYear.value, viewMonth.value));
 const monthLabel = computed(() => `${viewYear.value}年${viewMonth.value}月`);
@@ -134,7 +140,7 @@ function scheduleBase() {
 }
 
 async function fetchSummary({ silent = false } = {}) {
-  if (!props.employeeId) return;
+  if (!props.employeeId) return null;
   const req = ++summaryReq;
   const cells = gridCells.value;
   const from = cells[0].dateKey;
@@ -142,10 +148,13 @@ async function fetchSummary({ silent = false } = {}) {
   if (!silent) summaryLoading.value = true;
   try {
     const data = await props.api(`${scheduleBase()}/summary?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
-    if (disposed || req !== summaryReq) return;
-    summary.value = data || { from, to, days: {}, stats: { active: 0, paused: 0, repeating: 0, total: 0 }, upcoming: [] };
+    if (disposed || req !== summaryReq) return null;
+    const next = data || { from, to, days: {}, stats: { active: 0, paused: 0, repeating: 0, total: 0 }, upcoming: [] };
+    summary.value = next;
+    return next;
   } catch (e) {
     if (!disposed && req === summaryReq && !e?.network) emit("error", e.message);
+    return null;
   } finally {
     if (!disposed && req === summaryReq) summaryLoading.value = false;
   }
@@ -223,6 +232,65 @@ function refreshAll({ silent = false } = {}) {
   void loadSelectedDay(selectedDate.value, { force: true, silent });
 }
 
+function daySig(marker) {
+  if (!marker) return "";
+  return `${marker.total || 0}:${marker.active || 0}:${marker.executed || 0}:${marker.attention || 0}:${marker.paused || 0}`;
+}
+
+async function passiveRevisionSync() {
+  if (disposed || !props.employeeId) return;
+  lastRevisionRefreshAt = Date.now();
+  const prevDays = summary.value?.days || {};
+  const nextSummary = await fetchSummary({ silent: true });
+  if (disposed || !nextSummary) return;
+  const nextDays = nextSummary.days || {};
+  const changedDates = new Set();
+  for (const key of new Set([...Object.keys(prevDays), ...Object.keys(nextDays)])) {
+    if (daySig(prevDays[key]) !== daySig(nextDays[key])) {
+      changedDates.add(key);
+      dayCache.delete(key);
+    }
+  }
+  const hasLiveSelectedItem = activeItems.value.some((item) =>
+    ["running", "recovering", "waiting", "approval", "deferred"].includes(item.status),
+  );
+  if (changedDates.has(selectedDate.value) || hasLiveSelectedItem) {
+    dayCache.delete(selectedDate.value);
+    await loadSelectedDay(selectedDate.value, { force: true, silent: true });
+  }
+}
+
+function scheduleRevisionSync() {
+  if (disposed) return;
+  if (typeof document !== "undefined" && document.hidden) {
+    pendingRevisionWhileHidden = true;
+    return;
+  }
+  const elapsed = Date.now() - lastRevisionRefreshAt;
+  if (elapsed >= REVISION_THROTTLE_MS && !revisionTimer) {
+    void passiveRevisionSync();
+    return;
+  }
+  if (!revisionTimer) {
+    revisionTimer = setTimeout(() => {
+      revisionTimer = 0;
+      if (disposed) return;
+      if (typeof document !== "undefined" && document.hidden) {
+        pendingRevisionWhileHidden = true;
+        return;
+      }
+      void passiveRevisionSync();
+    }, Math.max(120, REVISION_THROTTLE_MS - elapsed));
+  }
+}
+
+function focusFormSmooth() {
+  void nextTick(() => {
+    formEl.value?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    titleInput.value?.focus?.({ preventScroll: true });
+  });
+}
+
 function loadMoreItems() {
   renderedLimit.value += DAY_BATCH_SIZE;
 }
@@ -296,6 +364,7 @@ function openCreateForm() {
     enabled: true,
   };
   formOpen.value = true;
+  focusFormSmooth();
 }
 
 function openEditForm(item) {
@@ -369,6 +438,7 @@ function openEditForm(item) {
     enabled: !item.paused,
   };
   formOpen.value = true;
+  focusFormSmooth();
 }
 
 function closeForm() {
@@ -485,19 +555,52 @@ async function submitForm() {
   }
 }
 
+function patchTaskPausedLocal(taskId, nextPaused) {
+  const applyList = (items) =>
+    items.map((entry) => (entry.taskId === taskId ? { ...entry, paused: nextPaused } : entry));
+  activeItems.value = applyList(activeItems.value);
+  for (const [dateKey, items] of dayCache.entries()) {
+    if (items.some((entry) => entry.taskId === taskId)) {
+      dayCache.set(dateKey, applyList(items));
+    }
+  }
+  if (summary.value?.upcoming?.length) {
+    const nextUpcoming = summary.value.upcoming.map((u) =>
+      u.taskId === taskId ? { ...u, paused: nextPaused } : u,
+    );
+    const delta = nextPaused ? 1 : -1;
+    const stats = summary.value.stats || {};
+    summary.value = {
+      ...summary.value,
+      upcoming: nextUpcoming,
+      stats: {
+        ...stats,
+        paused: Math.max(0, (stats.paused || 0) + delta),
+        active: Math.max(0, (stats.active || 0) - delta),
+      },
+    };
+  }
+}
+
 async function toggleEnabled(item) {
   if (busyTaskId.value) return;
+  const wasPaused = !!item.paused;
+  const nextPaused = !wasPaused;
   busyTaskId.value = item.taskId;
+  patchTaskPausedLocal(item.taskId, nextPaused);
   try {
     await props.api(`${scheduleBase()}/${encodeURIComponent(item.taskId)}`, "PATCH", {
-      enabled: item.paused,
+      enabled: wasPaused,
     });
     if (disposed) return;
-    refreshAll({ silent: true });
+    void passiveRevisionSync();
     emit("changed");
-    emit("notice", item.paused ? "定时会话已重新启用" : "定时会话已暂停");
+    emit("notice", wasPaused ? "定时会话已重新启用" : "定时会话已暂停");
   } catch (e) {
-    if (!disposed) emit("error", e.message);
+    if (!disposed) {
+      patchTaskPausedLocal(item.taskId, wasPaused);
+      emit("error", e.message);
+    }
   } finally {
     if (!disposed) busyTaskId.value = "";
   }
@@ -599,12 +702,33 @@ watch(
 watch(
   () => props.revision,
   (next, prev) => {
-    if (prev !== undefined && next !== prev) refreshAll({ silent: true });
+    if (prev !== undefined && next !== prev) scheduleRevisionSync();
   },
 );
 
+function onWindowKeydown(event) {
+  if (event.key === "Escape" && formOpen.value && !event.defaultPrevented) {
+    event.preventDefault();
+    closeForm();
+  }
+}
+function onVisibilityChange() {
+  if (!disposed && !document.hidden && pendingRevisionWhileHidden) {
+    pendingRevisionWhileHidden = false;
+    scheduleRevisionSync();
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", onWindowKeydown);
+  document.addEventListener("visibilitychange", onVisibilityChange);
+});
+
 onBeforeUnmount(() => {
   disposed = true;
+  clearTimeout(revisionTimer);
+  window.removeEventListener("keydown", onWindowKeydown);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
 });
 </script>
 
@@ -741,7 +865,7 @@ onBeforeUnmount(() => {
 
       <div class="day-scroll">
         <div class="day-content">
-          <form v-if="formOpen && canManage" class="card schedule-form" @submit.prevent="submitForm">
+          <form v-if="formOpen && canManage" ref="formEl" class="card schedule-form" @submit.prevent="submitForm">
             <div class="form-head">
               <h4>{{ editingTaskId ? "编辑定时会话" : "设定定时会话" }}</h4>
               <button type="button" class="icon sm" aria-label="关闭表单" @click="closeForm">
@@ -754,7 +878,7 @@ onBeforeUnmount(() => {
             <div class="sched-form-grid">
               <label class="sched-field span-2">
                 <span>标题（可选）</span>
-                <input v-model="form.title" maxlength="80" placeholder="例如：每日构建巡检、周报整理" />
+                <input ref="titleInput" v-model="form.title" maxlength="80" placeholder="例如：每日构建巡检、周报整理" />
               </label>
 
               <div class="sched-field span-2">

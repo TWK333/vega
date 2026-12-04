@@ -19,5 +19,24 @@ export default defineConfig({
     },
   }],
   server: { host: "127.0.0.1", proxy: { "/api": "http://127.0.0.1:8080", "/preview": "http://127.0.0.1:8080" } },
-  build: { outDir: "dist", emptyOutDir: true },
+  build: {
+    outDir: "dist",
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const file = id.replace(/\\/g, "/").split("?", 1)[0];
+          if (file.includes("/node_modules/vue/") || file.includes("/node_modules/@vue/")) {
+            return "vendor-vue";
+          }
+          if (file.includes("/node_modules/fflate/")) {
+            return "vendor-fflate";
+          }
+          if (/\/web\/src\/pixel-(?:avatar|rig(?:-angles)?|roles-[\w-]+)\.js$/.test(file)) {
+            return "pixel-avatar";
+          }
+        },
+      },
+    },
+  },
 });

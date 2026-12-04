@@ -1,5 +1,5 @@
 <script setup vapor>
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, shallowReactive, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowReactive, shallowRef, watch } from "vue";
 import PageHeader from "./PageHeader.vue";
 import ChatMessage from "./ChatMessage.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
@@ -10,24 +10,89 @@ import Icon from "./Icon.vue";
 import GroupWork from "./GroupWork.vue";
 import { continuesPrevious, chatCardVisibility, messageTaskId, taskAccentColor } from "./conversation";
 import { CHAT_PAGE_SIZE, loadStepOutput, mergeMessages } from "./chat-history.js";
+import { createChatCache, groupCacheKey } from "./chat-cache.js";
 import { groupMembers, groupMentionPeople } from "./group.js";
-import { attachmentPayload, isImage, readAttachments, useAttachmentInput } from "./attachments.js";
+import {
+  attachmentPayload,
+  clearAttachments,
+  isImage,
+  isUploadAborted,
+  readAttachments,
+  removeAttachment,
+  useAttachmentInput,
+} from "./attachments.js";
 import ComposerQuote from "./ComposerQuote.vue";
 import ComposerTaskRefs from "./ComposerTaskRefs.vue";
 import { markSeen, seenSeq } from "./seen.js";
 import PressMention from "./PressMention.vue";
+import { getGroupDrafts, persistGroupDraftsSoon } from "./group-drafts.js";
+import { useOutbox, sharedOutboxStore } from "./use-outbox.js";
+import { useStickBottom } from "./use-stick-bottom.js";
+import { mentionSignature } from "./markdown.js";
+import { openImageLightbox } from "./image-lightbox.js";
+import { isImeEvent, hasActionModifier } from "./mention.js";
+
 // One group chat (or, without groupId, the form that creates one). Live updates arrive as `revision` bumps.
-const props = defineProps({ api: Function, csrf: String, user: Object, groupId: String, selectedTask: Object, myEmployees: Array, revision: Number });
+const props = defineProps({
+  api: Function,
+  csrf: String,
+  user: Object,
+  groupId: String,
+  selectedTask: Object,
+  myEmployees: Array,
+  revision: Number,
+  active: { type: Boolean, default: true },
+});
 const emit = defineEmits(["changed", "created", "closed", "open-employee", "open-task", "inspect", "cancel", "read", "task-change", "open-browser", "open-settings"]);
+
 // Work panel: side-by-side from 768px (GroupWork stops overlaying); drawers stay closed until opened.
 const roomy = () => typeof matchMedia === "function" && matchMedia("(min-width: 768px)").matches;
-const group = ref(null), error = ref(""), sending = ref(false), panel = ref(false), work = ref(roomy()), workMode = ref("territory"), mapFullscreen = ref(false), workMembers = ref([]), workLoading = ref(false), transcript = ref(null), input = ref(null), fileInput = ref(null);
+const group = ref(null);
+const error = ref("");
+const notice = ref("");
+const hydrated = ref(false);
+const panel = ref(false);
+const work = ref(roomy());
+const workMode = ref("territory");
+const mapFullscreen = ref(false);
+const workMembers = shallowRef([]);
+const workLoading = ref(false);
+const transcript = ref(null);
+const listEl = ref(null);
+const input = ref(null);
+const fileInput = ref(null);
+
+// Busy flags for action double-click protection and localized feedback.
+const creating = ref(false);
+const savingInfo = ref(false);
+const invitingUsers = ref(false);
+const invitingEmployees = ref(false);
+const leaving = ref(false);
+const dissolving = ref(false);
+const removingUserIds = ref(new Set());
+const removingEmployeeIds = ref(new Set());
+const stoppingIds = ref(new Set());
+
 let errorTimer;
 watch(error, (text) => {
   clearTimeout(errorTimer);
   if (text) errorTimer = setTimeout(() => { if (error.value === text) error.value = ""; }, 6000);
 });
-const topic = computed(() => props.selectedTask), topicTitle = ref(""), focusedBotId = ref(""), viewMode = ref("main"), history = shallowRef(null), historyLoading = ref(false);
+let noticeTimer;
+function showNotice(text) {
+  notice.value = text;
+  clearTimeout(noticeTimer);
+  if (text) noticeTimer = setTimeout(() => { if (notice.value === text) notice.value = ""; }, 3200);
+}
+
+const topic = computed(() => props.selectedTask);
+const topicTitle = ref("");
+const focusedBotId = ref("");
+const viewMode = ref("main");
+const history = shallowRef(null);
+const messages = shallowRef([]);
+const historyLoading = ref(false);
+
 const focusedBot = computed(() => (group.value?.employees || []).find((e) => e.id === focusedBotId.value) || null);
 const requestedTopic = computed(() => viewMode.value === "topic" ? topic.value : null);
 const requestedBotId = computed(() => viewMode.value === "bot" && focusedBotId.value ? focusedBotId.value : "");
@@ -38,26 +103,56 @@ const activeBot = computed(() => (group.value?.employees || []).find((e) => e.id
 const activeKey = computed(() => activeTopic.value?.taskId ? `topic:${activeTopic.value.taskId}` : activeBotId.value ? `bot:${activeBotId.value}` : "");
 const switching = computed(() => historyKey.value !== activeKey.value);
 const mapMode = computed(() => work.value && !!group.value && !topic.value && !panel.value);
-const messages = computed(() => history.value?.messages || []), taskStatus = computed(() => history.value?.taskStatus || {}), taskMeta = computed(() => history.value?.taskMeta || {});
+
 const workTaskLookup = computed(() => {
   const map = new Map();
   for (const member of workMembers.value || [])
     for (const task of member.tasks || [])
-      map.set(task.id, { id: task.id, title: task.text, status: task.status, employeeId: member.id });
+      map.set(task.id, { id: task.id, title: task.text, text: task.text, status: task.status, employeeId: member.id, chainId: task.chainId, chainSeq: task.chainSeq, edgeKind: task.edgeKind });
   return map;
 });
+const taskStatus = computed(() => {
+  const base = history.value?.taskStatus || {};
+  if (!workTaskLookup.value.size) return base;
+  const merged = { ...base };
+  for (const [id, info] of workTaskLookup.value) {
+    if (info?.status) merged[id] = info.status;
+  }
+  return merged;
+});
+const taskMeta = computed(() => history.value?.taskMeta || {});
 const taskFocus = computed(() => topic.value ? { member: topic.value.employeeId, task: topic.value.taskId } : null);
+
 function chooseView(mode) {
   if (viewMode.value !== mode) viewMode.value = mode;
-  else if (switching.value && !historyLoading.value) void run(load);
+  else if (switching.value && !historyLoading.value) void run(() => load(false, { forceFull: false }));
 }
-const emptyComposer = () => reactive({ text: "", attachments: [], quote: undefined, taskRefs: [] });
-const mainComposer = emptyComposer(), topicDrafts = new Map(), botDrafts = new Map();
-const composer = computed(() => activeTopic.value ? topicDrafts.get(activeTopic.value.taskId) : activeBotId.value ? botDrafts.get(activeBotId.value) : mainComposer);
-const draft = computed({ get: () => composer.value.text, set: (text) => { composer.value.text = text; } });
+
+// Persistent drafts per group (module-level Map + debounced sessionStorage).
+const draftBucket = computed(() => getGroupDrafts(props.groupId, props.user?.id));
+const composer = computed(() => {
+  const bucket = draftBucket.value;
+  if (activeTopic.value?.taskId) return bucket.getTopic(activeTopic.value.taskId);
+  if (activeBotId.value) return bucket.getBot(activeBotId.value);
+  return bucket.main;
+});
+function touchDraftPersist() {
+  if (props.groupId) persistGroupDraftsSoon(props.groupId, props.user?.id);
+}
+const draft = computed({
+  get: () => composer.value.text,
+  set: (text) => { composer.value.text = text; touchDraftPersist(); },
+});
 const files = computed(() => composer.value.attachments);
-const quoted = computed({ get: () => composer.value.quote, set: (quote) => { composer.value.quote = quote; } });
-const taskRefs = computed({ get: () => composer.value.taskRefs || [], set: (items) => { composer.value.taskRefs = items; } });
+const quoted = computed({
+  get: () => composer.value.quote,
+  set: (quote) => { composer.value.quote = quote; touchDraftPersist(); },
+});
+const taskRefs = computed({
+  get: () => composer.value.taskRefs || [],
+  set: (items) => { composer.value.taskRefs = items; touchDraftPersist(); },
+});
+
 const groupTasks = computed(() => {
   const names = new Map((group.value?.employees || []).map((e) => [e.id, e.name]));
   return (workMembers.value || []).flatMap((member) =>
@@ -80,22 +175,125 @@ function openRefTask(taskId) {
   const found = groupTasks.value.find((t) => t.id === taskId);
   if (found) selectTopic({ employeeId: found.employeeId, taskId: found.id, title: found.text });
 }
-const directory = ref([]), form = ref({ name: "", bulletin: "", users: [], employees: [] }), edit = ref({ name: "", bulletin: "" }), invite = ref(""), bring = ref("");
+
+const directory = ref([]);
+const form = ref({ name: "", bulletin: "", users: [], employees: [] });
+const edit = ref({ name: "", bulletin: "" });
+const editDirty = ref(false);
+const inviteSelected = ref([]);
+const bringSelected = ref([]);
 const readonly = computed(() => props.user?.role === "viewer");
 const members = computed(() => groupMembers(group.value, props.user?.id));
-provide("mentions", { people: computed(() => groupMentionPeople(group.value)), open: (id) => emit("open-employee", id) });
-// Authors carry ids and names; avatars come from the current member list (a member who left keeps the initial / default bot).
+
+function syncEditFromGroup(force = false) {
+  if (!group.value) return;
+  if (!force && editDirty.value) return;
+  edit.value = { name: group.value.name || "", bulletin: group.value.bulletin || "" };
+  editDirty.value = false;
+}
+function resetEditInfo() {
+  syncEditFromGroup(true);
+}
+
+// Stable mentions array reference keyed by mentionSignature so routine SSE refreshes never recompute Markdown.
+let lastMentionSig = "";
+let lastMentionList = [];
+const mentionPeople = computed(() => {
+  const next = groupMentionPeople(group.value);
+  const sig = mentionSignature(next);
+  if (sig === lastMentionSig) return lastMentionList;
+  lastMentionSig = sig;
+  lastMentionList = next;
+  return next;
+});
+provide("mentions", { people: mentionPeople, open: (id) => emit("open-employee", id) });
+
+// Authors carry ids and names; avatars Map is passed directly to ChatMessage without shallow-copying message rows.
 const avatars = computed(() => new Map([...(group.value?.users || []), ...(group.value?.employees || [])].map((p) => [p.id, p.avatar || ""])));
 const weatherByEmployee = computed(() => new Map((group.value?.employees || []).map((p) => [p.id, p.moodWeather || ""])));
+
+const stick = useStickBottom(transcript, { reattachThreshold: 24, detachDelta: 4 });
+let unmounted = false;
+
+// Optimistic target-scoped outbox keyed by group + scope (main / topic / bot).
+const outboxCtrl = useOutbox({
+  key: () => (props.groupId ? `group:${props.groupId}:${activeKey.value || "main"}` : ""),
+  store: sharedOutboxStore,
+  readonly: () => readonly.value,
+  messages,
+  markUnconfirmedOnIdle: false,
+  send: async (message) => {
+    const id = message._groupId || props.groupId;
+    const res = await props.api(`/groups/${id}/messages`, "POST", {
+      text: message.text,
+      images: message.images,
+      files: message.files,
+      quoteSeq: message.quote?.seq,
+      topicTaskId: message.topicTaskId,
+      clientMessageId: message.clientMessageId,
+      ...(message.taskRefs?.length ? { taskRefs: message.taskRefs.map(({ id: refId, intent }) => ({ id: refId, ...(intent ? { intent } : {}) })) } : {}),
+    });
+    if (res && Number.isSafeInteger(res.seq)) message._confirmedSeq = res.seq;
+    return res;
+  },
+  onSent: async (_message, _result, ctx) => {
+    if (ctx.isCurrent() && !unmounted) {
+      await run(() => load(false, { incremental: true }));
+      if (stick.stickToBottom.value) {
+        pinVirtualTail();
+        await stick.scrollToBottom();
+      }
+    }
+  },
+});
+const outbox = outboxCtrl.items;
+
+// Fallback reconciliation for fixtures/mocks that echo sent messages without clientMessageId.
+function reconcileFallbackOutbox(rows) {
+  if (!outbox.value.length || !rows?.length) return;
+  const seqSet = new Set(rows.map((m) => m.seq));
+  const viewerId = props.user?.id;
+  for (const item of [...outbox.value]) {
+    if (item.sendStatus !== "sent") continue;
+    if (item._confirmedSeq && seqSet.has(item._confirmedSeq)) {
+      outboxCtrl.remove(item);
+      continue;
+    }
+    const matched = rows.some((row) =>
+      row.seq > (Number(item.afterSeq) || 0)
+      && !row.clientMessageId
+      && row.role === "user"
+      && row.text === item.text
+      && (!row.author?.id || !viewerId || row.author.id === viewerId),
+    );
+    if (matched) outboxCtrl.remove(item);
+  }
+}
+
+const mergedRows = computed(() => {
+  const base = mergeMessages(history.value?.olderReferences || [], messages.value)
+    .filter((m) => m.notice || m.text?.trim() || m.tasks?.length || m.images?.length || m.files?.length);
+  return outboxCtrl.merge(base);
+});
+
+// 「新」分界：进来时上次看到的位置之后是新的；来了新消息就收起（切出再进来也不会再出现）。
+const newFrom = ref(seenSeq(props.user?.id, props.groupId));
+const markGone = ref(false);
+const newAt = computed(() => !activeTopic.value && !activeBotId.value && newFrom.value > 0 ? mergedRows.value.findIndex((message) => message.seq > newFrom.value) : -1);
+
 const shown = computed(() => {
-  const rows = mergeMessages(history.value?.olderReferences || [], messages.value).filter((m) => m.notice || m.text?.trim() || m.tasks?.length || m.images?.length || m.files?.length)
-    .map((m) => m.author ? { ...m, author: { ...m.author, avatar: avatars.value.get(m.author.id) || "" } } : m);
+  const rows = mergedRows.value;
   const cards = chatCardVisibility(rows, taskStatus.value);
   const firstWindowSeq = messages.value[0]?.seq ?? Infinity;
   const inTopic = !!activeTopic.value;
-  return rows.map((message, index) => {
+  const dividerIdx = newAt.value;
+  const continuedFlags = rows.map((message, index) => {
+    if (index === 0 || (dividerIdx > 0 && index === dividerIdx)) return false;
     const previous = rows[index - 1];
     const jumpedGap = previous && previous.seq < firstWindowSeq && message.seq >= firstWindowSeq && previous.seq !== message.seq - 1;
+    return !jumpedGap && continuesPrevious(previous, message);
+  });
+  return rows.map((message, index) => {
     const taskId = !inTopic ? messageTaskId(message) : "";
     let topicContext;
     if (taskId) {
@@ -105,12 +303,18 @@ const shown = computed(() => {
       const status = taskStatus.value[taskId] ?? meta?.status ?? linked?.status;
       topicContext = { id: taskId, title, status, color: taskAccentColor(taskId) };
     }
-    return { message, continued: !jumpedGap && continuesPrevious(previous, message), cards: cards[index], topicContext };
+    const continued = continuedFlags[index];
+    const nextContinued = index + 1 < rows.length && continuedFlags[index + 1];
+    const groupPos = message.notice
+      ? ""
+      : continued
+        ? (nextContinued ? "middle" : "last")
+        : (nextContinued ? "first" : "single");
+    const key = String(message.clientMessageId || message.seq || index);
+    return { message, index, key, continued, groupPos, cards: cards[index], topicContext };
   });
 });
-// 「新」分界：进来时上次看到的位置之后是新的；来了新消息就收起（切出再进来也不会再出现）。
-const newFrom = ref(seenSeq(props.user?.id, props.groupId)), markGone = ref(false);
-const newAt = computed(() => !activeTopic.value && !activeBotId.value && newFrom.value > 0 ? shown.value.findIndex(({ message }) => message.seq > newFrom.value) : -1);
+
 // 每位热心市民只在自己最后一次发言的头像旁展示当前天气小图标。
 const lastBotAvatarIndexById = computed(() => {
   const rows = shown.value, map = new Map();
@@ -118,19 +322,197 @@ const lastBotAvatarIndexById = computed(() => {
     const m = rows[i].message;
     if (m.notice || m.author?.kind !== "employee" || map.has(m.author.id)) continue;
     let head = i;
-    while (head > 0 && rows[head].continued && !(newAt.value > 0 && head === newAt.value)) head--;
+    while (head > 0 && rows[head].continued) head--;
     map.set(m.author.id, head);
   }
   return map;
 });
+
+// Lightweight windowed virtualization when shown message count exceeds 120.
+const VIRTUAL_THRESHOLD = 120;
+const VIRTUAL_OVERSCAN = 20;
+const VIRTUAL_INITIAL_TAIL = 60;
+const VIRTUAL_DEFAULT_HEIGHT = 108;
+
+const measuredHeights = new Map();
+const heightVersion = ref(0);
+const vStart = ref(0);
+const vEnd = ref(0);
+let virtualRaf = 0;
+let adjustingVirtualScroll = false;
+
+const virtualActive = computed(() => shown.value.length > VIRTUAL_THRESHOLD);
+const virtualLayout = computed(() => {
+  if (!virtualActive.value) return null;
+  void heightVersion.value;
+  const rows = shown.value;
+  const offsets = new Float64Array(rows.length + 1);
+  for (let i = 0; i < rows.length; i++) {
+    offsets[i + 1] = offsets[i] + (measuredHeights.get(rows[i].key) || VIRTUAL_DEFAULT_HEIGHT);
+  }
+  return { offsets, totalHeight: offsets[rows.length] };
+});
+const virtualBounds = computed(() => {
+  const len = shown.value.length;
+  if (!virtualActive.value) return { start: 0, end: len };
+  let start = Math.max(0, Math.min(vStart.value, len));
+  let end = Math.max(start, Math.min(vEnd.value, len));
+  if (end <= start && len > 0) {
+    end = len;
+    start = Math.max(0, len - VIRTUAL_INITIAL_TAIL);
+  }
+  return { start, end };
+});
+const virtualTopHeight = computed(() => (virtualLayout.value ? virtualLayout.value.offsets[virtualBounds.value.start] : 0));
+const virtualBottomHeight = computed(() => (virtualLayout.value ? Math.max(0, virtualLayout.value.totalHeight - virtualLayout.value.offsets[virtualBounds.value.end]) : 0));
+const renderedRows = computed(() => (virtualActive.value ? shown.value.slice(virtualBounds.value.start, virtualBounds.value.end) : shown.value));
+
+function resetVirtualWindow() {
+  measuredHeights.clear();
+  vStart.value = 0;
+  vEnd.value = 0;
+  heightVersion.value++;
+}
+
+function pinVirtualTail() {
+  const len = shown.value.length;
+  if (len <= VIRTUAL_THRESHOLD) return;
+  vEnd.value = len;
+  vStart.value = Math.max(0, len - VIRTUAL_INITIAL_TAIL);
+}
+
+function findOffsetIndex(offsets, target) {
+  let lo = 0;
+  let hi = offsets.length - 2;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid + 1] <= target) lo = mid + 1;
+    else hi = mid;
+  }
+  return Math.max(0, Math.min(lo, offsets.length - 2));
+}
+
+function measureRenderedRows() {
+  if (!virtualActive.value || !listEl.value || !transcript.value) return;
+  const children = listEl.value.children;
+  if (!children.length) return;
+  const containerTop = transcript.value.getBoundingClientRect().top;
+  let changed = false;
+  let aboveDelta = 0;
+  for (let i = 0; i < children.length; i++) {
+    const el = children[i];
+    const key = el.dataset?.vKey;
+    if (!key) continue;
+    const nextEl = children[i + 1];
+    const rawH = nextEl ? (nextEl.offsetTop - el.offsetTop) : (el.offsetHeight + 18);
+    const h = Math.max(24, Math.round(rawH));
+    const prev = measuredHeights.get(key) || VIRTUAL_DEFAULT_HEIGHT;
+    if (Math.abs(prev - h) >= 2) {
+      if (!stick.stickToBottom.value && el.getBoundingClientRect().bottom < containerTop) {
+        aboveDelta += h - prev;
+      }
+      measuredHeights.set(key, h);
+      changed = true;
+    }
+  }
+  if (changed) {
+    heightVersion.value++;
+    if (aboveDelta !== 0 && !stick.stickToBottom.value && transcript.value) {
+      adjustingVirtualScroll = true;
+      transcript.value.scrollTop += aboveDelta;
+      adjustingVirtualScroll = false;
+    }
+  }
+}
+
+function syncVirtualWindow() {
+  virtualRaf = 0;
+  if (!virtualActive.value || !transcript.value || !virtualLayout.value) return;
+  measureRenderedRows();
+  const el = transcript.value;
+  const len = shown.value.length;
+  const offsets = virtualLayout.value.offsets;
+  const baseOffset = (listEl.value?.offsetTop ?? 0) - virtualTopHeight.value;
+  const viewTop = Math.max(0, el.scrollTop - baseOffset);
+  const viewBottom = Math.max(viewTop, el.scrollTop + el.clientHeight - baseOffset);
+  const firstIdx = findOffsetIndex(offsets, viewTop);
+  const lastIdx = findOffsetIndex(offsets, viewBottom);
+  const nextStart = Math.max(0, firstIdx - VIRTUAL_OVERSCAN);
+  const nextEnd = Math.min(len, lastIdx + 1 + VIRTUAL_OVERSCAN);
+  const movedEnough = Math.abs(nextStart - vStart.value) >= 4
+    || Math.abs(nextEnd - vEnd.value) >= 4
+    || nextStart === 0
+    || nextEnd === len
+    || vEnd.value === 0;
+  if (movedEnough && (nextStart !== vStart.value || nextEnd !== vEnd.value)) {
+    vStart.value = nextStart;
+    vEnd.value = nextEnd;
+  }
+}
+
+function scheduleVirtualSync() {
+  if (!virtualActive.value || virtualRaf) return;
+  if (typeof requestAnimationFrame === "function") {
+    virtualRaf = requestAnimationFrame(syncVirtualWindow);
+  } else {
+    void nextTick(syncVirtualWindow);
+  }
+}
+
+let prevShownLen = 0;
+let prevFirstShownKey = "";
+watch(shown, (rows) => {
+  const len = rows.length;
+  if (len > VIRTUAL_THRESHOLD) {
+    const prevFirst = prevFirstShownKey;
+    let prepended = 0;
+    if (prevFirst && rows[0]?.key !== prevFirst) {
+      const idx = rows.findIndex((r) => r.key === prevFirst);
+      if (idx > 0) prepended = idx;
+    }
+    if (prepended > 0 && vEnd.value > 0) {
+      vStart.value = Math.min(len, vStart.value + prepended);
+      vEnd.value = Math.min(len, vEnd.value + prepended);
+    } else if (stick.stickToBottom.value || vEnd.value === 0 || prevShownLen <= VIRTUAL_THRESHOLD) {
+      pinVirtualTail();
+    } else {
+      vEnd.value = Math.min(len, vEnd.value);
+      vStart.value = Math.min(vStart.value, vEnd.value);
+    }
+    void nextTick(measureRenderedRows);
+  } else {
+    vStart.value = 0;
+    vEnd.value = len;
+  }
+  prevShownLen = len;
+  prevFirstShownKey = rows[0]?.key || "";
+}, { flush: "sync" });
+
 const lastSeq = computed(() => messages.value.at(-1)?.seq || 0);
 let settled = false, baseSeq = 0;
 watch(lastSeq, (seq) => { if (!activeTopic.value && !activeBotId.value && settled && seq > baseSeq) markGone.value = true; });
 watch(shown, (rows) => { if (props.groupId && !activeTopic.value && !activeBotId.value) markSeen(props.user?.id, props.groupId, rows.at(-1)?.message.seq); });
+
 const runningMembers = computed(() => (group.value?.employees || []).filter((e) => group.value.running?.includes(e.id) && (!activeTopic.value || activeTopic.value.employeeId === e.id) && (!activeBotId.value || activeBotId.value === e.id)));
+const stoppableRunningMembers = computed(() => runningMembers.value.filter((e) => canStop(e) && !readonly.value));
 const available = computed(() => (props.myEmployees || []).filter((e) => !group.value?.employees.some((m) => m.id === e.id)));
 const invitable = computed(() => directory.value.filter((u) => !group.value?.users.some((m) => m.id === u.id)));
-// Both add rows always show, so users find them; when empty they say why.
+
+// Prune selections if members joined concurrently via SSE.
+watch(invitable, (list) => {
+  const valid = new Set(list.map((u) => u.id));
+  if (inviteSelected.value.some((id) => !valid.has(id))) {
+    inviteSelected.value = inviteSelected.value.filter((id) => valid.has(id));
+  }
+});
+watch(available, (list) => {
+  const valid = new Set(list.map((e) => e.id));
+  if (bringSelected.value.some((id) => !valid.has(id))) {
+    bringSelected.value = bringSelected.value.filter((id) => valid.has(id));
+  }
+});
+
+// Both add sections always show, so users find them; when empty they say why.
 const noUsersHint = computed(() => props.user?.role === "admin" ? "没有可邀请的用户（在左下角「账号与安全」→ 成员里新建账号）" : "没有可邀请的用户（请管理员在「账号与安全」里新建账号）");
 const noEmployeesHint = computed(() => props.myEmployees?.length ? "你名下的热心市民都已在群里" : "你还没有热心市民，可在左侧「热心市民」里创建一位");
 // A member employee's avatar and name open its chat only for its owner.
@@ -139,14 +521,15 @@ const canStop = (e) => e.mine || group.value?.isCreator;
 // Long-press a member's avatar: "@name " goes into the composer (the same mention the picker inserts).
 function mentionMember(name) { if (!readonly.value && name) input.value?.mention(name); }
 
+function onLoadStepOutput(seq, message) {
+  return loadStepOutput(props.api, `/groups/${props.groupId}/messages`, seq, "", message);
+}
+
 async function run(fn) {
   error.value = "";
   try { return await fn(); } catch (e) { error.value = e.message; }
 }
-function nearBottom() {
-  const el = transcript.value;
-  return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-}
+
 let historyRequest = 0, scrollTop = 0;
 const groupPage = (id, query, scope = {}) => {
   const extra = scope.taskId
@@ -156,23 +539,50 @@ const groupPage = (id, query, scope = {}) => {
       : "";
   return props.api(`/groups/${id}/messages?${query}${extra}&stepSummaries=1`);
 };
+
 // shortcut: keep the main chat, last loaded topic, and last loaded bot capital view.
 let mainHistory, topicHistory, botHistory;
+function setPageMessages(page, nextMessages) {
+  page.messages = nextMessages;
+  if (history.value === page) messages.value = nextMessages;
+}
 function showHistory(page) {
   const previous = history.value, el = transcript.value;
-  if (previous === page) return false;
-  if (previous && el) previous.top = el.scrollHeight - el.scrollTop - el.clientHeight <= 1 ? undefined : el.scrollTop;
+  if (previous === page) {
+    messages.value = page?.messages || [];
+    return false;
+  }
+  if (previous && el) previous.top = stick.saveScrollPosition();
   history.value = page;
+  messages.value = page?.messages || [];
+  resetVirtualWindow();
   return true;
 }
+
 async function restoreScroll(current, top) {
-  await nextTick();
-  const el = transcript.value;
-  if (!current() || !el) return;
-  el.scrollTop = top ?? el.scrollHeight;
-  scrollTop = el.scrollTop;
+  if (top == null) {
+    pinVirtualTail();
+    await nextTick();
+    if (!current()) return;
+    await stick.scrollToBottom({ force: true });
+    scrollTop = transcript.value?.scrollTop ?? 0;
+    if (virtualActive.value) scheduleVirtualSync();
+    return;
+  }
+  await stick.restoreScrollPosition(top);
+  if (!current()) return;
+  scrollTop = transcript.value?.scrollTop ?? 0;
+  if (virtualActive.value) scheduleVirtualSync();
 }
-async function load(scroll = false) {
+
+function getCacheHandle(groupId, scopeKey) {
+  const userId = props.user?.id;
+  const cacheKey = groupCacheKey(groupId, scopeKey);
+  if (!userId || !cacheKey) return null;
+  return createChatCache(userId, cacheKey);
+}
+
+async function load(scroll = false, options = {}) {
   if (!props.groupId) return;
   const id = props.groupId, selection = requestedTopic.value, botId = requestedBotId.value, key = historyKey.value, request = ++historyRequest;
   const scope = selection?.taskId ? { taskId: selection.taskId } : botId ? { employeeId: botId } : {};
@@ -183,54 +593,151 @@ async function load(scroll = false) {
       ? (botHistory?.botId === botId ? botHistory : undefined)
       : mainHistory;
   const showing = () => props.groupId === id && historyKey.value === key && history.value === page;
+  const cache = getCacheHandle(id, key);
+  const cacheSessionId = groupCacheKey(id, key) || `group:${id}`;
   historyLoading.value = true;
   try {
-    if (page) {
+    // Hydrate instantly from IndexedDB cache when switching into an uncached view.
+    if (!page && cache) {
+      const saved = await cache.read(undefined, CHAT_PAGE_SIZE);
+      if (!current()) return;
+      if (saved?.messages?.length) {
+        page = shallowReactive({
+          topic: selection,
+          botId,
+          messages: saved.messages,
+          taskStatus: saved.meta?.taskStatus || {},
+          taskMeta: saved.meta?.taskMeta || {},
+          olderReferences: [],
+          hasMore: saved.messages[0]?.seq > 1,
+          loadingOlder: false,
+          olderError: "",
+          top: undefined,
+        });
+        if (selection?.taskId) topicHistory = page;
+        else if (botId) botHistory = page;
+        else mainHistory = page;
+        if (!group.value && saved.meta?.group) {
+          group.value = saved.meta.group;
+          syncEditFromGroup(false);
+        }
+        hydrated.value = true;
+        if (showHistory(page)) await restoreScroll(showing, page.top);
+      }
+    } else if (page) {
       // A live refresh can supersede the request without superseding the view's scroll restoration.
       if (showHistory(page)) await restoreScroll(showing, page.top);
       else await nextTick();
       if (!current()) return;
     }
-    const follow = nearBottom(), last = page?.messages.at(-1)?.seq, prevRunningCount = runningMembers.value.length, prevTop = transcript.value?.scrollTop ?? 0;
-    const result = await groupPage(id, `limit=${CHAT_PAGE_SIZE}`, scope);
-    if (!current()) return;
-    // If more than a page arrived while away, fetch the gap rather than splicing two disjoint windows.
-    const delta = last && result.hasMore && result.messages[0]?.seq > last ? await groupPage(id, `after=${last}`, scope) : null;
-    if (!current()) return;
-    const stick = scroll || (follow && nearBottom() && !page?.loadingOlder);
+
+    const follow = stick.stickToBottom.value;
+    const last = page?.messages.at(-1)?.seq || 0;
+    const prevRunningCount = runningMembers.value.length;
+    const prevTop = transcript.value?.scrollTop ?? 0;
+    const prevShownCount = shown.value.length;
+
+    let result;
+    let delta = null;
+    let usedIncremental = false;
+    let replaceCache = false;
+
+    if (last > 0 && !options.forceFull) {
+      usedIncremental = true;
+      result = await groupPage(id, `after=${last}`, scope);
+      if (!current()) return;
+      // Fall back to a full page if history was truncated/compacted or lastSeq moved backwards.
+      if (Number.isSafeInteger(result.lastSeq) && result.lastSeq < last) {
+        usedIncremental = false;
+        replaceCache = true;
+        result = await groupPage(id, `limit=${CHAT_PAGE_SIZE}`, scope);
+        if (!current()) return;
+      }
+    } else {
+      replaceCache = true;
+      result = await groupPage(id, `limit=${CHAT_PAGE_SIZE}`, scope);
+      if (!current()) return;
+      // If more than a page arrived while away, fetch the gap rather than splicing two disjoint windows.
+      if (last && result.hasMore && result.messages[0]?.seq > last) {
+        delta = await groupPage(id, `after=${last}`, scope);
+        if (!current()) return;
+      }
+    }
+
+    const stickNow = scroll || (follow && stick.stickToBottom.value && !page?.loadingOlder);
     if (!page) {
       page = shallowReactive({ topic: selection, botId, messages: [], taskStatus: {}, taskMeta: {}, olderReferences: [], hasMore: false, loadingOlder: false, olderError: "", top: undefined });
       if (selection?.taskId) topicHistory = page;
       else if (botId) botHistory = page;
       else mainHistory = page;
     }
-    const recent = delta ? mergeMessages(result.messages, delta.messages) : result.messages;
-    const prefix = result.hasMore ? page.messages.filter((row) => row.seq < recent[0]?.seq) : [];
-    page.messages = [...prefix, ...recent];
-    if (!prefix.length) page.hasMore = !!result.hasMore;
-    page.taskStatus = { ...(prefix.length ? page.taskStatus : {}), ...result.taskStatus, ...delta?.taskStatus };
-    page.taskMeta = { ...(prefix.length ? page.taskMeta : {}), ...result.taskMeta, ...delta?.taskMeta };
-    group.value = (delta || result).group;
-    edit.value = { name: group.value.name, bulletin: group.value.bulletin };
-    if (focusedBotId.value && !group.value.employees.some((e) => e.id === focusedBotId.value)) {
+
+    if (usedIncremental) {
+      const incoming = result.messages || [];
+      const merged = incoming.length ? mergeMessages(page.messages, incoming) : page.messages;
+      setPageMessages(page, merged);
+      if (result.taskStatus) page.taskStatus = { ...page.taskStatus, ...result.taskStatus };
+      if (result.taskMeta) page.taskMeta = { ...page.taskMeta, ...result.taskMeta };
+    } else {
+      const recent = delta ? mergeMessages(result.messages || [], delta.messages || []) : (result.messages || []);
+      const prefix = !replaceCache && result.hasMore ? page.messages.filter((row) => row.seq < (recent[0]?.seq ?? Infinity)) : [];
+      setPageMessages(page, [...prefix, ...recent]);
+      if (!prefix.length) page.hasMore = !!result.hasMore;
+      page.taskStatus = { ...(prefix.length ? page.taskStatus : {}), ...result.taskStatus, ...delta?.taskStatus };
+      page.taskMeta = { ...(prefix.length ? page.taskMeta : {}), ...result.taskMeta, ...delta?.taskMeta };
+    }
+
+    if ((delta || result).group) {
+      group.value = (delta || result).group;
+      syncEditFromGroup(false);
+    }
+    if (focusedBotId.value && group.value && !group.value.employees.some((e) => e.id === focusedBotId.value)) {
       focusedBotId.value = "";
       if (viewMode.value === "bot") viewMode.value = "main";
     }
+
+    reconcileFallbackOutbox(page.messages);
+    hydrated.value = true;
     const opened = showHistory(page);
     if (!key) {
       if (!settled) { settled = true; baseSeq = lastSeq.value; }
       void markRead();
     }
-    const grew = (page.messages.at(-1)?.seq ?? 0) > (last ?? 0) || runningMembers.value.length > prevRunningCount;
+
+    if (cache) {
+      const rowsToCache = usedIncremental ? (result.messages || []) : page.messages.slice(-CHAT_PAGE_SIZE);
+      if (rowsToCache.length || replaceCache) {
+        void cache.put(cacheSessionId, rowsToCache, replaceCache, {
+          group: group.value,
+          taskStatus: page.taskStatus,
+          taskMeta: page.taskMeta,
+        });
+      }
+    }
+
+    const addedCount = Math.max(0, shown.value.length - prevShownCount);
+    const grew = (page.messages.at(-1)?.seq ?? 0) > last || runningMembers.value.length > prevRunningCount;
     const stayed = !transcript.value || transcript.value.scrollTop >= prevTop - 4;
-    if (opened || scroll || (stick && stayed && grew)) await restoreScroll(opened ? showing : current, opened && !scroll ? page.top : undefined);
+    if (opened || scroll) {
+      await restoreScroll(opened ? showing : current, opened && !scroll ? page.top : undefined);
+    } else if (grew) {
+      if (stickNow && stayed) {
+        pinVirtualTail();
+        await stick.scrollToBottom();
+        scrollTop = transcript.value?.scrollTop ?? 0;
+      } else if (addedCount > 0) {
+        void stick.notifyNewMessages(addedCount);
+      }
+    }
   } catch (e) {
+    hydrated.value = true;
     if (!current()) return;
     if (selection?.taskId && [400, 403, 404].includes(e.status)) exitTask(true);
     else if (botId && [400, 403, 404].includes(e.status)) exitBot();
     throw e;
   } finally { if (current()) historyLoading.value = false; }
 }
+
 async function loadOlder() {
   const page = history.value, el = transcript.value, id = props.groupId, before = page?.messages[0]?.seq;
   if (!page?.hasMore || page.loadingOlder || switching.value || !el || !before) return;
@@ -241,54 +748,178 @@ async function loadOlder() {
   try {
     const result = await groupPage(id, `before=${before}&limit=${CHAT_PAGE_SIZE}`, scope);
     if (!current() || page.messages[0]?.seq !== before) return;
-    const top = el.getBoundingClientRect().top;
-    // Measure at response time; the reader may have moved while the request was in flight.
-    const anchor = [...el.querySelectorAll("[data-message-seq]")].find((row) => row.getBoundingClientRect().bottom > top);
-    const offset = anchor?.getBoundingClientRect().top;
-    page.messages = mergeMessages(result.messages, page.messages);
-    page.taskStatus = { ...result.taskStatus, ...page.taskStatus };
-    page.taskMeta = { ...result.taskMeta, ...page.taskMeta };
-    page.hasMore = result.messages.length > 0 && !!result.hasMore;
-    await nextTick();
-    if (current() && anchor && el.contains(anchor)) {
-      const shift = anchor.getBoundingClientRect().top - offset;
-      el.scrollTop += shift;
-      scrollTop = el.scrollTop;
-    }
+    await stick.preservePosition(async () => {
+      setPageMessages(page, mergeMessages(result.messages || [], page.messages));
+      page.taskStatus = { ...result.taskStatus, ...page.taskStatus };
+      page.taskMeta = { ...result.taskMeta, ...page.taskMeta };
+      page.hasMore = (result.messages?.length || 0) > 0 && !!result.hasMore;
+    });
+    if (current()) scrollTop = el.scrollTop;
   } catch (e) {
     if (current()) page.olderError = e.message || "加载失败";
   } finally { page.loadingOlder = false; }
 }
+
 function onScroll() {
+  if (adjustingVirtualScroll) return;
   const top = transcript.value?.scrollTop ?? 0, movedUp = top < scrollTop;
   scrollTop = top;
+  if (virtualActive.value) scheduleVirtualSync();
   if (movedUp && top <= 160 && !history.value?.olderError) void loadOlder();
 }
+
+function jumpToBottom() {
+  pinVirtualTail();
+  void nextTick(() => {
+    void stick.jumpToBottom("smooth");
+  });
+}
+
 // Open and visible: everything loaded so far is read (one marker per user on the server).
 let readSeq = 0;
 async function markRead() {
   const id = props.groupId, last = messages.value.at(-1)?.seq || 0;
-  if (!id || activeTopic.value || activeBotId.value || historyKey.value || document.hidden || last <= readSeq) return;
+  if (!id || activeTopic.value || activeBotId.value || historyKey.value || document.hidden || !props.active || last <= readSeq) return;
   readSeq = last;
   try { await props.api(`/groups/${id}/read`, "POST", {}); if (props.groupId === id) emit("read", id); } catch { readSeq = 0; }
 }
-const visibility = () => { if (!document.hidden) void markRead(); };
-onMounted(() => document.addEventListener("visibilitychange", visibility));
-onBeforeUnmount(() => { historyRequest++; document.removeEventListener("visibilitychange", visibility); });
+
+// 500ms throttled revision refresh + document.hidden / inactive suspension.
+const REVISION_THROTTLE_MS = 500;
+let revisionTimer = null;
+let lastRevisionRunAt = 0;
+let pendingHiddenRefresh = false;
+let pendingInactiveRefresh = false;
+
+function triggerRevisionRefresh() {
+  if (!props.groupId) return;
+  if (!props.active) {
+    pendingInactiveRefresh = true;
+    return;
+  }
+  if (typeof document !== "undefined" && document.hidden) {
+    pendingHiddenRefresh = true;
+    return;
+  }
+  lastRevisionRunAt = Date.now();
+  void run(() => load(false, { incremental: true }));
+  if (work.value) void run(loadWork);
+}
+
+function scheduleRevisionRefresh() {
+  if (!props.groupId) return;
+  if (!props.active) {
+    pendingInactiveRefresh = true;
+    return;
+  }
+  if (typeof document !== "undefined" && document.hidden) {
+    pendingHiddenRefresh = true;
+    return;
+  }
+  const elapsed = Date.now() - lastRevisionRunAt;
+  if (elapsed >= REVISION_THROTTLE_MS && !revisionTimer) {
+    triggerRevisionRefresh();
+    return;
+  }
+  if (revisionTimer) return;
+  revisionTimer = setTimeout(() => {
+    revisionTimer = null;
+    triggerRevisionRefresh();
+  }, Math.max(0, REVISION_THROTTLE_MS - elapsed));
+}
+
+const visibility = () => {
+  if (!document.hidden) {
+    void markRead();
+    if (pendingHiddenRefresh) {
+      pendingHiddenRefresh = false;
+      triggerRevisionRefresh();
+    }
+  }
+};
+
+function onPanelKeydown(event) {
+  if (!panel.value || event.key !== "Escape") return;
+  if (isImeEvent(event)) return;
+  if (typeof document !== "undefined" && document.querySelector(".vega-lightbox")) return;
+  event.preventDefault();
+  event.stopPropagation();
+  panel.value = false;
+}
+
+watch(panel, (open) => {
+  if (typeof document !== "undefined") {
+    if (open) document.addEventListener("keydown", onPanelKeydown, true);
+    else document.removeEventListener("keydown", onPanelKeydown, true);
+  }
+  if (open) {
+    returnToMapFullscreen = false;
+    work.value = false;
+    mapFullscreen.value = false;
+    syncEditFromGroup(false);
+    if (!directory.value.length) void loadDirectory();
+  }
+});
+
 async function loadDirectory() {
   try { directory.value = (await props.api("/groups/directory")).filter((u) => u.id !== props.user?.id); } catch { directory.value = []; }
 }
+
 function quoteMessage(quote) {
   quoted.value = quote;
   input.value?.focus();
 }
+
+function refillMessage(message) {
+  if (readonly.value || !message) return;
+  const text = String(message.displayText || message.text || "");
+  if (text) draft.value = draft.value ? `${draft.value}\n${text}` : text;
+  if (message.quote && !quoted.value) quoted.value = message.quote;
+  if (message.taskRefs?.length) {
+    for (const refItem of message.taskRefs) addTaskRef(refItem);
+  }
+  void nextTick(() => input.value?.focus());
+}
+
+async function rememberGroupMessage(message) {
+  const employeeId = message?.author?.kind === "employee" ? message.author.id : "";
+  if (readonly.value || !employeeId || !canOpen(message.author) || !message?.text) return false;
+  const claim = String(message.displayText || message.text).replace(/\s+/g, " ").trim();
+  const short = [...claim].slice(0, 200).join("");
+  try {
+    await props.api(`/employees/${employeeId}`, "POST", {
+      action: "memory_propose",
+      claim: short,
+      memoryKind: "preference",
+      memoryScene: "group",
+      source: "ui",
+    });
+    showNotice(`已保存到「${message.author?.name || "热心市民"}」的记忆`);
+    return true;
+  } catch (e) {
+    error.value = e?.message || String(e);
+    return false;
+  }
+}
+
+async function revealSeqInDom(seq) {
+  const idx = shown.value.findIndex((row) => row.message.seq === seq);
+  if (idx < 0) return null;
+  if (virtualActive.value) {
+    vStart.value = Math.max(0, idx - VIRTUAL_OVERSCAN);
+    vEnd.value = Math.min(shown.value.length, idx + VIRTUAL_OVERSCAN + 20);
+  }
+  await nextTick();
+  return transcript.value?.querySelector(`[data-message-seq="${seq}"]`) || null;
+}
+
 async function jumpTo(seq) {
   const root = transcript.value, id = props.groupId, page = history.value;
   const current = () => props.groupId === id && transcript.value === root && history.value === page;
   if (!page || !root || !Number.isSafeInteger(seq) || seq < 1 || seq === Number.MAX_SAFE_INTEGER) return;
-  const find = () => root.querySelector(`[data-message-seq="${seq}"]`);
   await run(async () => {
-    if (!find()) {
+    let target = await revealSeqInDom(seq);
+    if (!target) {
       const result = await groupPage(id, `before=${seq + 1}&limit=1`);
       if (!current()) return;
       const source = result.messages.find((row) => row.seq === seq);
@@ -297,23 +928,61 @@ async function jumpTo(seq) {
         if (result.taskStatus) page.taskStatus = { ...page.taskStatus, ...result.taskStatus };
         if (result.taskMeta) page.taskMeta = { ...page.taskMeta, ...result.taskMeta };
       }
-      await nextTick();
+      target = await revealSeqInDom(seq);
     }
     if (!current()) return;
-    const target = find();
     if (!target) throw Error("原消息暂不可见或已不存在");
+    stick.unlock();
     target.scrollIntoView({ block: "center", behavior: "instant" });
     target.focus({ preventScroll: true });
     scrollTop = root.scrollTop;
+    scheduleVirtualSync();
   });
 }
-const { uploading, upload, paste } = useAttachmentInput(async (picked) => {
+
+const {
+  uploading,
+  progress: uploadProgress,
+  queuedCount: uploadQueuedCount,
+  dragging,
+  upload,
+  paste,
+  dragenter,
+  dragover,
+  dragleave,
+  drop,
+  cancelUpload,
+} = useAttachmentInput(async (picked, ctx) => {
   const id = props.groupId, target = composer.value;
-  await run(async () => {
-    const items = await readAttachments(picked, target.attachments);
+  error.value = "";
+  try {
+    const items = await readAttachments(picked, target.attachments, { csrf: props.csrf, signal: ctx.signal, onProgress: ctx.onProgress });
     if (props.groupId === id) target.attachments.push(...items);
-  });
+  } catch (e) {
+    if (!isUploadAborted(e)) error.value = e?.message || String(e);
+  }
 });
+
+function attachmentThumbSrc(file) {
+  if (!file) return "";
+  return file.previewUrl || file.url || (file.data ? `data:${file.mime};base64,${file.data}` : "");
+}
+
+function previewAttachment(file, event) {
+  if (!isImage(file)) return;
+  const imageItems = files.value
+    .filter(isImage)
+    .map((item) => ({ src: attachmentThumbSrc(item), alt: item.name || "附件图片" }))
+    .filter((item) => item.src);
+  const src = attachmentThumbSrc(file);
+  const idx = Math.max(0, imageItems.findIndex((item) => item.src === src));
+  openImageLightbox({ src, alt: file.name || "附件图片", items: imageItems, index: idx, trigger: event?.currentTarget });
+}
+
+function removeComposerFile(index) {
+  removeAttachment(files.value, index);
+}
+
 function commandTextForBot(text, botName, hasAttachments) {
   if (!botName) return text;
   const escaped = botName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -323,58 +992,211 @@ function commandTextForBot(text, botName, hasAttachments) {
   if (newPrefix) return `/new @${botName} ${newPrefix[1].trim()}`.trim();
   return text ? `@${botName} ${text}` : `@${botName}`;
 }
+
 async function send() {
   const target = composer.value, id = props.groupId, topicTaskId = activeTopic.value?.taskId, targetBot = !topicTaskId ? activeBot.value : null;
   const original = target.text, rawText = original.trim(), items = [...target.attachments], quote = target.quote, refs = [...(target.taskRefs || [])];
-  if ((!rawText && !items.length) || readonly.value || sending.value || uploading.value || switching.value) return;
+  if ((!rawText && !items.length) || readonly.value || uploading.value || switching.value) return;
+  error.value = "";
   const text = targetBot ? commandTextForBot(rawText, targetBot.name, items.length > 0) : rawText;
-  sending.value = true;
-  await run(async () => {
-    // getRandomValues also works over LAN HTTP, where randomUUID is unavailable.
-    const clientMessageId = [...crypto.getRandomValues(new Uint8Array(16))].map((n) => n.toString(16).padStart(2, "0")).join("");
-    await props.api(`/groups/${id}/messages`, "POST", {
-      text, ...attachmentPayload(items), quoteSeq: quote?.seq, topicTaskId, clientMessageId,
-      ...(refs.length ? { taskRefs: refs.map(({ id, intent }) => ({ id, ...(intent ? { intent } : {}) })) } : {}),
-    });
-    if (props.groupId !== id) return;
-    if (target.text === original) target.text = "";
-    target.attachments = target.attachments.filter((file) => !items.includes(file));
-    if (target.quote === quote) target.quote = undefined;
-    if (refs.length) target.taskRefs = target.taskRefs.filter((item) => !refs.includes(item));
-    if (!switching.value && composer.value === target) await load(true);
-  });
-  sending.value = false;
-  if (!switching.value && composer.value === target) input.value?.focus();
+  const payload = attachmentPayload(items);
+  const draftMsg = {
+    role: "user",
+    text,
+    ...payload,
+    quote,
+    topicTaskId,
+    ...(refs.length ? { taskRefs: refs } : {}),
+    ...(props.user ? { author: { kind: "user", id: props.user.id, name: props.user.name || props.user.username || "我", avatar: props.user.avatar || "" } } : {}),
+    afterSeq: lastSeq.value,
+    _groupId: id,
+  };
+  try {
+    const promise = outboxCtrl.enqueue(draftMsg);
+    target.text = "";
+    clearAttachments(target.attachments);
+    target.quote = undefined;
+    target.taskRefs = [];
+    touchDraftPersist();
+    pinVirtualTail();
+    void stick.scrollToBottom({ force: true });
+    if (!switching.value && composer.value === target) input.value?.focus();
+    return promise;
+  } catch (e) {
+    error.value = e?.message || String(e);
+  }
 }
+
+function retryMessage(message) {
+  return outboxCtrl.retry(message);
+}
+
 function keydown(event) {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !matchMedia("(pointer: coarse)").matches) { event.preventDefault(); void send(); }
+  if (isImeEvent(event) || hasActionModifier(event)) return;
+  if (event.key === "Enter" && !event.shiftKey && !matchMedia("(pointer: coarse)").matches) {
+    event.preventDefault();
+    void send();
+  }
 }
+
 async function change(fn, after) {
-  await run(async () => { const result = await fn(); await after?.(result); emit("changed"); });
+  return await run(async () => { const result = await fn(); await after?.(result); emit("changed"); return result; });
 }
-const saveInfo = () => change(() => props.api(`/groups/${props.groupId}`, "PATCH", edit.value), () => load());
-const addUser = () => invite.value && change(() => props.api(`/groups/${props.groupId}/users`, "POST", { userIds: [invite.value] }), () => { invite.value = ""; return load(); });
-const addEmployee = () => bring.value && change(() => props.api(`/groups/${props.groupId}/employees`, "POST", { employeeId: bring.value }), () => { bring.value = ""; return load(); });
-const removeEmployee = (e) => confirm(`将热心市民「${e.name}」移出群聊？`) && change(() => props.api(`/groups/${props.groupId}/employees/${e.id}`, "DELETE"), () => load());
-const removeUser = (u) => confirm(`将 ${u.name} 移出群聊？这位用户邀请入群的热心市民也会离开。`) && change(() => props.api(`/groups/${props.groupId}/users/${u.id}`, "DELETE"), () => load());
-const stop = (e) => run(() => props.api(`/groups/${props.groupId}/cancel`, "POST", { employeeId: e.id }));
-function leave() {
+
+async function saveInfo() {
+  if (savingInfo.value || !edit.value.name.trim()) return;
+  savingInfo.value = true;
+  try {
+    await change(
+      () => props.api(`/groups/${props.groupId}`, "PATCH", edit.value),
+      async () => {
+        editDirty.value = false;
+        await load(false, { incremental: true });
+        syncEditFromGroup(true);
+        showNotice("群信息已保存");
+      },
+    );
+  } finally { savingInfo.value = false; }
+}
+
+async function addUsers() {
+  if (invitingUsers.value || !inviteSelected.value.length) return;
+  const ids = [...inviteSelected.value];
+  invitingUsers.value = true;
+  try {
+    await change(
+      () => props.api(`/groups/${props.groupId}/users`, "POST", { userIds: ids }),
+      async () => {
+        inviteSelected.value = [];
+        await load(false, { incremental: true });
+        showNotice(`已邀请 ${ids.length} 位用户入群`);
+      },
+    );
+  } finally { invitingUsers.value = false; }
+}
+
+async function addEmployees() {
+  if (invitingEmployees.value || !bringSelected.value.length) return;
+  const ids = [...bringSelected.value];
+  invitingEmployees.value = true;
+  try {
+    await change(
+      async () => {
+        const failed = [];
+        for (const employeeId of ids) {
+          try {
+            await props.api(`/groups/${props.groupId}/employees`, "POST", { employeeId });
+          } catch (e) {
+            failed.push(e?.message || String(e));
+          }
+        }
+        if (failed.length === ids.length) throw Error(failed[0]);
+        if (failed.length) error.value = `部分邀请失败：${failed[0]}`;
+        return ids.length - failed.length;
+      },
+      async (added) => {
+        bringSelected.value = [];
+        await load(false, { incremental: true });
+        if (added > 0) showNotice(`已邀请 ${added} 位热心市民入群`);
+      },
+    );
+  } finally { invitingEmployees.value = false; }
+}
+
+async function removeEmployee(e) {
+  if (removingEmployeeIds.value.has(e.id)) return;
+  if (!confirm(`将热心市民「${e.name}」移出群聊？`)) return;
+  const next = new Set(removingEmployeeIds.value);
+  next.add(e.id);
+  removingEmployeeIds.value = next;
+  try {
+    await change(
+      () => props.api(`/groups/${props.groupId}/employees/${e.id}`, "DELETE"),
+      async () => {
+        await load(false, { incremental: true });
+        showNotice(`已移出「${e.name}」`);
+      },
+    );
+  } finally {
+    const after = new Set(removingEmployeeIds.value);
+    after.delete(e.id);
+    removingEmployeeIds.value = after;
+  }
+}
+
+async function removeUser(u) {
+  if (removingUserIds.value.has(u.id)) return;
+  if (!confirm(`将 ${u.name} 移出群聊？这位用户邀请入群的热心市民也会离开。`)) return;
+  const next = new Set(removingUserIds.value);
+  next.add(u.id);
+  removingUserIds.value = next;
+  try {
+    await change(
+      () => props.api(`/groups/${props.groupId}/users/${u.id}`, "DELETE"),
+      async () => {
+        await load(false, { incremental: true });
+        showNotice(`已移出 ${u.name}`);
+      },
+    );
+  } finally {
+    const after = new Set(removingUserIds.value);
+    after.delete(u.id);
+    removingUserIds.value = after;
+  }
+}
+
+async function stop(e) {
+  if (!e?.id || stoppingIds.value.has(e.id)) return;
+  const next = new Set(stoppingIds.value);
+  next.add(e.id);
+  stoppingIds.value = next;
+  try {
+    await run(() => props.api(`/groups/${props.groupId}/cancel`, "POST", { employeeId: e.id }));
+  } finally {
+    const after = new Set(stoppingIds.value);
+    after.delete(e.id);
+    stoppingIds.value = after;
+  }
+}
+
+async function stopAllRunning() {
+  const targets = stoppableRunningMembers.value.filter((e) => !stoppingIds.value.has(e.id));
+  if (!targets.length) return;
+  await Promise.all(targets.map((e) => stop(e)));
+}
+
+async function leave() {
+  if (leaving.value || dissolving.value) return;
   const mine = group.value.employees.filter((e) => e.mine).length;
   if (!confirm(`退出群聊「${group.value.name}」？${mine ? "你邀请入群的热心市民也会离开。" : ""}${group.value.users.length === 1 ? "你是最后一位成员，群聊会被解散。" : ""}`)) return;
-  void change(() => props.api(`/groups/${props.groupId}/users/${props.user.id}`, "DELETE"), () => emit("closed"));
+  leaving.value = true;
+  try {
+    await change(() => props.api(`/groups/${props.groupId}/users/${props.user.id}`, "DELETE"), () => emit("closed"));
+  } finally { leaving.value = false; }
 }
-function dissolve() {
+
+async function dissolve() {
+  if (dissolving.value || leaving.value) return;
   if (!confirm(`解散群聊「${group.value.name}」？群消息和热心市民的群内对话会删除；已派出的任务保留，结果会发到对应的私聊。`)) return;
-  void change(() => props.api(`/groups/${props.groupId}`, "DELETE"), () => emit("closed"));
+  dissolving.value = true;
+  try {
+    await change(() => props.api(`/groups/${props.groupId}`, "DELETE"), () => emit("closed"));
+  } finally { dissolving.value = false; }
 }
+
 async function create() {
-  await run(async () => {
-    const created = await props.api("/groups", "POST", form.value);
-    form.value = { name: "", bulletin: "", users: [], employees: [] };
-    emit("changed");
-    emit("created", created.id);
-  });
+  if (creating.value || !form.value.name.trim()) return;
+  creating.value = true;
+  try {
+    await run(async () => {
+      const created = await props.api("/groups", "POST", form.value);
+      form.value = { name: "", bulletin: "", users: [], employees: [] };
+      emit("changed");
+      emit("created", created.id);
+    });
+  } finally { creating.value = false; }
 }
+
 function exitBot() {
   focusedBotId.value = "";
   if (viewMode.value === "bot") chooseView("main");
@@ -389,7 +1211,7 @@ function selectBot(employeeId) {
   returnToMapFullscreen = false;
   mapFullscreen.value = false;
   focusedBotId.value = employeeId;
-  if (!botDrafts.has(employeeId)) botDrafts.set(employeeId, emptyComposer());
+  draftBucket.value.getBot(employeeId);
   chooseView("bot");
   void nextTick(() => input.value?.focus());
 }
@@ -400,7 +1222,10 @@ function toggleMapFullscreen() {
 function exitTask(replace = false) {
   if (!topic.value) return;
   if (replace && topicHistory?.topic.taskId === topic.value.taskId) {
-    if (history.value === topicHistory && !mainHistory) history.value = null;
+    if (history.value === topicHistory && !mainHistory) {
+      history.value = null;
+      messages.value = [];
+    }
     topicHistory = undefined;
   }
   emit("task-change", null, replace);
@@ -414,7 +1239,7 @@ let returnToMapFullscreen = false;
 function showTask(selection) {
   topicTitle.value = selection?.title || "";
   if (selection) {
-    if (!topicDrafts.has(selection.taskId)) topicDrafts.set(selection.taskId, emptyComposer());
+    draftBucket.value.getTopic(selection.taskId);
     panel.value = false;
     work.value = true;
     if (mapFullscreen.value) {
@@ -434,17 +1259,17 @@ function openTask(message, taskId) {
   if (!author) { error.value = "这位热心市民已离开群聊。需要跟进任务时，请联系对应的归属用户"; return; }
   selectTopic({ employeeId: author.id, taskId, title: meta?.title || message.tasks?.find((task) => task.id === taskId)?.title });
 }
-// 工作面板: the group's tasks by member, reloaded with the group (task status changes bump the revision too).
+
+// 工作面板: the group's tasks by member, only fetched when the work panel is open.
 async function loadWork() {
-  if (!props.groupId) return;
+  if (!props.groupId || !work.value) return;
   const id = props.groupId;
   workLoading.value = true;
-  try { const result = await props.api(`/groups/${id}/tasks?stepSummaries=1`); if (props.groupId === id) workMembers.value = result.members; }
+  try { const result = await props.api(`/groups/${id}/tasks?stepSummaries=1`); if (props.groupId === id) workMembers.value = result.members || []; }
   finally { workLoading.value = false; }
 }
 function toggleWork() {
   if (work.value && workMode.value === "territory") {
-    returnToMapFullscreen = false;
     work.value = false;
     mapFullscreen.value = false;
     return;
@@ -456,7 +1281,6 @@ function toggleWork() {
 }
 function toggleStarMap() {
   if (work.value && workMode.value === "star") {
-    returnToMapFullscreen = false;
     work.value = false;
     mapFullscreen.value = false;
     return;
@@ -466,25 +1290,68 @@ function toggleStarMap() {
   panel.value = false;
   if (topic.value) exitTask();
 }
+
 watch(topic, showTask, { immediate: true, flush: "sync" });
-watch(panel, (open) => { if (open) { returnToMapFullscreen = false; work.value = false; mapFullscreen.value = false; } });
 watch([() => props.groupId, historyKey], ([id], [previousId]) => {
   if (id !== previousId) {
-    historyRequest++; historyLoading.value = false; history.value = mainHistory = topicHistory = botHistory = null;
+    clearTimeout(revisionTimer);
+    revisionTimer = null;
+    historyRequest++;
+    historyLoading.value = false;
+    hydrated.value = false;
+    history.value = mainHistory = topicHistory = botHistory = null;
+    messages.value = [];
+    resetVirtualWindow();
     readSeq = 0; settled = false; baseSeq = 0; newFrom.value = seenSeq(props.user?.id, id); markGone.value = false;
-    group.value = null; panel.value = false; work.value = roomy(); workMode.value = "territory"; returnToMapFullscreen = false; mapFullscreen.value = false; workMembers.value = []; focusedBotId.value = "";
-    topicDrafts.clear(); botDrafts.clear(); showTask(topic.value);
-    mainComposer.text = ""; mainComposer.attachments = []; mainComposer.quote = undefined; mainComposer.taskRefs = [];
+    group.value = null; editDirty.value = false; edit.value = { name: "", bulletin: "" };
+    inviteSelected.value = []; bringSelected.value = [];
+    panel.value = false; work.value = roomy(); workMode.value = "territory"; returnToMapFullscreen = false; mapFullscreen.value = false; workMembers.value = []; focusedBotId.value = "";
+    showTask(topic.value);
   }
-  if (id) void run(load);
+  if (id) void run(() => load(false));
 });
 watch(work, (open) => { if (!open) { returnToMapFullscreen = false; mapFullscreen.value = false; exitTask(); } });
-watch([work, () => props.groupId], ([open, id], [, prevId]) => { if (id && (open || id !== prevId)) void run(loadWork); }, { immediate: true });
-watch(() => props.revision, () => { void run(load); void run(loadWork); });
-watch(panel, (open) => { if (open && !directory.value.length) void loadDirectory(); });
+watch([work, () => props.groupId], ([open, id]) => { if (id && open) void run(loadWork); }, { immediate: true });
+watch(() => props.revision, () => { scheduleRevisionRefresh(); });
 watch([viewMode, historyKey], () => { error.value = ""; });
-onMounted(() => { if (props.groupId) void run(load); else void loadDirectory(); });
-onBeforeUnmount(() => { clearTimeout(errorTimer); });
+
+let savedInactiveScroll = null;
+watch(() => props.active, async (isActive, wasActive) => {
+  if (wasActive && !isActive) {
+    savedInactiveScroll = stick.saveScrollPosition();
+    return;
+  }
+  if (isActive && wasActive === false) {
+    if (savedInactiveScroll != null) {
+      await stick.restoreScrollPosition(savedInactiveScroll);
+    } else {
+      pinVirtualTail();
+      await stick.scrollToBottom({ force: true });
+    }
+    if (virtualActive.value) scheduleVirtualSync();
+    void markRead();
+    if (pendingInactiveRefresh) {
+      pendingInactiveRefresh = false;
+      triggerRevisionRefresh();
+    }
+  }
+});
+
+onMounted(() => {
+  document.addEventListener("visibilitychange", visibility);
+  if (props.groupId) void run(() => load(false));
+  else void loadDirectory();
+});
+onBeforeUnmount(() => {
+  unmounted = true;
+  historyRequest++;
+  clearTimeout(errorTimer);
+  clearTimeout(noticeTimer);
+  clearTimeout(revisionTimer);
+  if (virtualRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(virtualRaf);
+  document.removeEventListener("visibilitychange", visibility);
+  document.removeEventListener("keydown", onPanelKeydown, true);
+});
 </script>
 <template>
   <section class="group-workspace">
@@ -494,13 +1361,13 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
         <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
         <form class="card create-card" @submit.prevent="create">
           <div class="form-grid">
-            <label>群名<input v-model="form.name" required maxlength="40" placeholder="例如：发布小组、周报协作" autofocus /></label>
-            <label>群公告<textarea v-model="form.bulletin" rows="5" maxlength="4000" placeholder="写清分工和协作方式，例如：研发助手负责写代码；测试助手负责验证，发现问题 @研发助手 修复；发布前 @我 确认。"></textarea><small class="hint">热心市民会按群公告中的分工处理消息。</small></label>
-            <fieldset><legend>邀请用户</legend><label v-for="u in directory" :key="u.id" class="check"><input v-model="form.users" type="checkbox" :value="u.id" />{{ u.name }}</label><small v-if="!directory.length" class="hint">{{ noUsersHint }}</small></fieldset>
-            <fieldset><legend>邀请我的热心市民</legend><label v-for="e in myEmployees" :key="e.id" class="check"><input v-model="form.employees" type="checkbox" :value="e.id" />{{ e.name }}</label><small v-if="!myEmployees?.length" class="hint">{{ noEmployeesHint }}</small></fieldset>
+            <label>群名<input v-model="form.name" required maxlength="40" :disabled="creating" placeholder="例如：发布小组、周报协作" autofocus /></label>
+            <label>群公告<textarea v-model="form.bulletin" rows="5" maxlength="4000" :disabled="creating" placeholder="写清分工和协作方式，例如：研发助手负责写代码；测试助手负责验证，发现问题 @研发助手 修复；发布前 @我 确认。"></textarea><small class="hint">热心市民会按群公告中的分工处理消息。</small></label>
+            <fieldset><legend>邀请用户</legend><label v-for="u in directory" :key="u.id" class="check"><input v-model="form.users" type="checkbox" :value="u.id" :disabled="creating" />{{ u.name }}</label><small v-if="!directory.length" class="hint">{{ noUsersHint }}</small></fieldset>
+            <fieldset><legend>邀请我的热心市民</legend><label v-for="e in myEmployees" :key="e.id" class="check"><input v-model="form.employees" type="checkbox" :value="e.id" :disabled="creating" />{{ e.name }}</label><small v-if="!myEmployees?.length" class="hint">{{ noEmployeesHint }}</small></fieldset>
             <p class="hint">每位用户只能邀请自己名下的热心市民。其他用户入群后，可以在右上角「群成员与公告」中邀请各自名下的热心市民。</p>
           </div>
-          <div class="actions end"><button type="button" class="ghost" @click="emit('cancel')">取消</button><button class="primary" :disabled="!form.name.trim()">创建群聊</button></div>
+          <div class="actions end"><button type="button" class="ghost" :disabled="creating" @click="emit('cancel')">取消</button><button class="primary" :disabled="creating || !form.name.trim()" :aria-busy="creating">{{ creating ? '正在创建…' : '创建群聊' }}</button></div>
         </form>
       </div>
     </template>
@@ -512,8 +1379,16 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
         <button type="button" class="sm" :class="{ active: work && workMode === 'star' }" :aria-expanded="work && workMode === 'star'" @click="toggleStarMap"><Icon name="sparkles" :size="15" /><span class="hide-mobile">星空图</span></button>
       </PageHeader>
       <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
+      <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
       <div class="group-body">
-        <section class="group-chat" :class="{ 'with-work': work && !!group && !panel, collapsed: mapFullscreen && mapMode }">
+        <section
+          class="group-chat"
+          :class="{ 'with-work': work && !!group && !panel, collapsed: mapFullscreen && mapMode, 'is-dragging': dragging && !readonly }"
+          @dragenter="!readonly && dragenter($event)"
+          @dragover="!readonly && dragover($event)"
+          @dragleave="!readonly && dragleave($event)"
+          @drop="!readonly && drop($event)"
+        >
           <nav v-if="topic" class="group-chat-tabs" aria-label="群聊视图">
             <button type="button" :aria-pressed="!activeTopic && !activeBotId" :aria-busy="historyLoading && switching && !historyKey" @click="chooseView('main')">{{ historyLoading && switching && !historyKey ? '加载主聊天…' : '主聊天' }}</button>
             <button type="button" class="topic-tab" :aria-pressed="activeTopic?.taskId === topic.taskId" :aria-busy="historyLoading && switching && historyKey.startsWith('topic:')" :title="topicTitle" @click="chooseView('topic')"><span>{{ historyLoading && switching && historyKey.startsWith('topic:') ? '加载话题…' : '话题' }}</span><span v-if="topicTitle" class="topic-title">{{ topicTitle }}</span></button>
@@ -526,28 +1401,86 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
             </button>
             <button type="button" class="icon sm bot-tab-close" aria-label="退出治所过滤" title="返回全部群聊" @click="exitBot"><Icon name="close" :size="13" /></button>
           </nav>
-          <div ref="transcript" class="chat-scroll" aria-live="polite" :aria-busy="historyLoading && !history" @scroll.passive="onScroll">
-            <div class="chat-column">
-              <div v-if="!activeTopic && !activeBotId && group?.bulletin" class="group-bulletin"><Icon name="inbox" :size="14" /><div><strong>群公告</strong><p>{{ group.bulletin }}</p></div></div>
-              <div v-if="history?.hasMore" class="older-messages"><button type="button" class="ghost sm" :disabled="history.loadingOlder || switching" :title="history.olderError || undefined" @click="loadOlder">{{ history.loadingOlder ? '正在加载更早消息…' : history.olderError ? '加载失败，点击重试' : '加载更早消息' }}</button></div>
-              <p v-if="activeTopic && !shown.length" class="group-notice">还没有关联消息，可以直接在此开始讨论。</p>
-              <p v-else-if="activeBot && !shown.length" class="group-notice">还没有与「{{ activeBot.name }}」相关的群聊消息，直接在下方输入指令即可发号施令。</p>
-              <template v-for="({ message, continued, cards, topicContext }, index) in shown" :key="message.seq">
-                <p v-if="newAt > 0 && index === newAt" :class="markGone ? 'chat-new gone' : 'chat-new'" role="separator" aria-label="新消息"><span>新</span></p>
-                <p v-if="message.notice" class="group-notice" :data-message-seq="message.seq">{{ message.text }}</p>
-                <ChatMessage v-else :message="message" :continued="continued && !(newAt > 0 && index === newAt)" :mood-weather="message.author?.kind === 'employee' && lastBotAvatarIndexById.get(message.author.id) === index ? weatherByEmployee.get(message.author.id) : ''" :hidden-task-ids="cards?.hiddenTaskIds" :hide-step-output="cards?.hideStepOutput" :topic-context="topicContext" :viewer-id="user?.id" :group-id="groupId" :task-status="taskStatus" :load-step-output="(seq, message) => loadStepOutput(api, `/groups/${groupId}/messages`, seq, '', message)" :open-author="canOpen(message.author)" :mention-author="!readonly" :employee-id="message.author?.id" :name="message.author?.name" :quotable="!readonly" @quote="quoteMessage" @jump="jumpTo" @task="openTask(message, $event)" @author="emit('open-employee', $event)" @mention="mentionMember" />
-              </template>
-              <article v-for="e in runningMembers" :key="'typing-' + e.id" class="chat-message assistant chat-typing" role="status" :aria-label="e.name + ' 正在回复'">
-                <span class="chat-avatar" aria-hidden="true"><PressMention :name="e.name" :disabled="readonly" @press="mentionMember"><EmployeeAvatar :employee-id="e.id" :name="e.name" :avatar="e.avatar" /></PressMention></span>
-                <div class="chat-content">
-                  <div class="chat-heading"><strong>{{ e.name }}</strong><span>正在回复</span><button v-if="canStop(e) && !readonly" type="button" class="ghost sm stop-reply" @click="stop(e)"><Icon name="stop" :size="12" />停止</button></div>
-                  <div class="chat-bubble"><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
+          <div class="chat-stage">
+            <div ref="transcript" class="chat-scroll" aria-live="polite" :aria-busy="historyLoading && !history" @scroll.passive="onScroll">
+              <div class="chat-column">
+                <div v-if="!activeTopic && !activeBotId && group?.bulletin" class="group-bulletin"><Icon name="inbox" :size="14" /><div><strong>群公告</strong><p>{{ group.bulletin }}</p></div></div>
+                <div v-if="history?.hasMore" class="older-messages"><button type="button" class="ghost sm" :disabled="history.loadingOlder || switching" :title="history.olderError || undefined" @click="loadOlder">{{ history.loadingOlder ? '正在加载更早消息…' : history.olderError ? '加载失败，点击重试' : '加载更早消息' }}</button></div>
+                <p v-if="hydrated && activeTopic && !shown.length" class="group-notice">还没有关联消息，可以直接在此开始讨论。</p>
+                <p v-else-if="hydrated && activeBot && !shown.length" class="group-notice">还没有与「{{ activeBot.name }}」相关的群聊消息，直接在下方输入指令即可发号施令。</p>
+                <div v-if="virtualTopHeight > 0" class="virtual-spacer" :style="{ height: virtualTopHeight + 'px' }" aria-hidden="true"></div>
+                <div ref="listEl" class="chat-list">
+                  <div v-for="{ message, index, key, continued, groupPos, cards, topicContext } in renderedRows" :key="key" class="chat-row" :data-v-key="key">
+                    <p v-if="newAt > 0 && index === newAt" :class="markGone ? 'chat-new gone' : 'chat-new'" role="separator" aria-label="新消息"><span>新</span></p>
+                    <p v-if="message.notice" class="group-notice" :data-message-seq="message.seq">{{ message.text }}</p>
+                    <ChatMessage
+                      v-else
+                      :message="message"
+                      :continued="continued"
+                      :group-pos="groupPos"
+                      :avatars="avatars"
+                      :mood-weather="message.author?.kind === 'employee' && lastBotAvatarIndexById.get(message.author.id) === index ? weatherByEmployee.get(message.author.id) : ''"
+                      :hidden-task-ids="cards?.hiddenTaskIds"
+                      :hide-step-output="cards?.hideStepOutput"
+                      :topic-context="topicContext"
+                      :viewer-id="user?.id"
+                      :group-id="groupId"
+                      :task-status="taskStatus"
+                      :task-by-id="workTaskLookup"
+                      :load-step-output="onLoadStepOutput"
+                      :open-author="canOpen(message.author)"
+                      :mention-author="!readonly"
+                      :employee-id="message.author?.id"
+                      :name="message.author?.name"
+                      :quotable="!readonly"
+                      :rememberable="!readonly && canOpen(message.author)"
+                      :remember-action="rememberGroupMessage"
+                      @quote="quoteMessage"
+                      @refill="refillMessage"
+                      @jump="jumpTo"
+                      @task="openTask(message, $event)"
+                      @retry="retryMessage"
+                      @author="emit('open-employee', $event)"
+                      @mention="mentionMember"
+                    />
+                  </div>
                 </div>
-              </article>
+                <div v-if="virtualBottomHeight > 0" class="virtual-spacer" :style="{ height: virtualBottomHeight + 'px' }" aria-hidden="true"></div>
+                <article v-for="e in runningMembers" :key="'typing-' + e.id" class="chat-message assistant chat-typing" role="status" :aria-label="e.name + ' 正在回复'">
+                  <span class="chat-avatar" aria-hidden="true"><PressMention :name="e.name" :disabled="readonly" @press="mentionMember"><EmployeeAvatar :employee-id="e.id" :name="e.name" :avatar="e.avatar" /></PressMention></span>
+                  <div class="chat-content">
+                    <div class="chat-heading"><strong>{{ e.name }}</strong><span>正在回复</span><button v-if="canStop(e) && !readonly" type="button" class="ghost sm stop-reply" :disabled="stoppingIds.has(e.id)" :aria-busy="stoppingIds.has(e.id)" @click="stop(e)"><Icon name="stop" :size="12" />{{ stoppingIds.has(e.id) ? '停止中…' : '停止' }}</button></div>
+                    <div class="chat-bubble"><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
+                  </div>
+                </article>
+              </div>
+            </div>
+            <button v-if="stick.showJumpButton.value" type="button" class="jump-bottom-btn" :aria-label="stick.unreadCount.value > 0 ? `${stick.unreadCount.value} 条新消息，回到底部` : '回到底部'" @click="jumpToBottom">
+              <Icon name="down" :size="14" />
+              <span>{{ stick.unreadCount.value > 0 ? `${stick.unreadCount.value} 条新消息` : '回到底部' }}</span>
+            </button>
+            <div v-if="dragging && !readonly" class="drop-overlay" aria-hidden="true">
+              <div class="drop-overlay-card"><Icon name="upload" :size="24" /><span>松开鼠标添加附件</span></div>
+            </div>
+          </div>
+          <div v-if="runningMembers.length && !readonly" class="replying-bar" role="status" aria-live="polite">
+            <span class="dot info pulse" aria-hidden="true"></span>
+            <span class="replying-text truncate">{{ runningMembers.map((e) => e.name).join('、') }} 正在回复…</span>
+            <div v-if="stoppableRunningMembers.length" class="replying-actions">
+              <button
+                v-for="e in stoppableRunningMembers"
+                :key="'bar-stop-' + e.id"
+                type="button"
+                class="sm danger stop-bar-btn"
+                :disabled="stoppingIds.has(e.id)"
+                :aria-busy="stoppingIds.has(e.id)"
+                @click="stop(e)"
+              ><Icon name="stop" :size="12" />{{ stoppingIds.has(e.id) ? '停止中…' : (stoppableRunningMembers.length > 1 ? `停止 ${e.name}` : '停止回复') }}</button>
+              <button v-if="stoppableRunningMembers.length > 1" type="button" class="sm danger stop-bar-btn" :disabled="stoppableRunningMembers.every((e) => stoppingIds.has(e.id))" @click="stopAllRunning">全部停止</button>
             </div>
           </div>
           <p v-if="readonly" class="readonly-note"><Icon name="lock" :size="14" />只读账号只能查看群聊。</p>
-          <form v-else class="chat-composer" @paste="paste" @submit.prevent="send">
+          <form v-else class="chat-composer" :class="{ dragging }" @paste="paste" @submit.prevent="send">
             <div v-if="activeBot && !activeTopic" class="bot-command-pill">
               <span class="bot-command-badge">发令给 @{{ activeBot.name }}</span>
               <span class="bot-command-tip">已过滤该成员全部消息，发送自动 @</span>
@@ -555,24 +1488,47 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
             </div>
             <ComposerTaskRefs :refs="taskRefs" @open="openRefTask" @remove="removeTaskRef" />
             <ComposerQuote v-if="quoted" :quote="quoted" @jump="jumpTo" @remove="quoted = undefined" />
-            <div v-if="files.length" class="attachments"><button v-for="(file, index) in files" :key="index" type="button" :title="'移除 ' + file.name" @click="files.splice(index, 1)"><Icon :name="isImage(file) ? 'image' : 'file'" :size="12" />{{ file.name }}<Icon name="close" :size="12" /></button></div>
+            <div v-if="uploading" class="upload-bar" role="status" aria-live="polite">
+              <span class="spinner mini-spinner" aria-hidden="true"></span>
+              <span class="upload-label">正在读取/上传附件{{ uploadQueuedCount > 1 ? `（${uploadQueuedCount} 个）` : '' }}… {{ uploadProgress }}%</span>
+              <div class="upload-track" aria-hidden="true"><div class="upload-fill" :style="{ width: uploadProgress + '%' }"></div></div>
+              <button type="button" class="ghost sm upload-cancel" @click="cancelUpload">取消</button>
+            </div>
+            <div v-if="files.length" class="attachments">
+              <div v-for="(file, index) in files" :key="(file.previewUrl || file.name || '') + '-' + index" class="attachment-chip" :class="{ 'has-thumb': isImage(file) && attachmentThumbSrc(file) }">
+                <button v-if="isImage(file) && attachmentThumbSrc(file)" type="button" class="attach-thumb-btn" :title="'预览 ' + file.name" @click="previewAttachment(file, $event)">
+                  <img :src="attachmentThumbSrc(file)" :alt="file.name" class="attach-thumb" />
+                </button>
+                <span v-else class="attach-file-icon" aria-hidden="true"><Icon :name="isImage(file) ? 'image' : 'file'" :size="12" /></span>
+                <span class="attach-name truncate" :title="file.name">{{ file.name }}</span>
+                <button type="button" class="attach-remove" :aria-label="'移除 ' + file.name" :title="'移除 ' + file.name" @click="removeComposerFile(index)"><Icon name="close" :size="12" /></button>
+              </div>
+            </div>
             <div class="composer-row">
               <input ref="fileInput" type="file" hidden multiple @change="upload" />
-              <button type="button" class="icon attach" aria-label="添加附件" title="附件（可粘贴图片）" :disabled="uploading" @click="fileInput.click()"><Icon name="paperclip" /></button>
-              <MentionTextarea ref="input" v-model="draft" class="composer-input" :members="members" :tasks="groupTasks" :auto-grow="true" rows="1" maxlength="20000" :placeholder="activeTopic ? '回复当前任务话题，输入 # 可引用任务…' : activeBot ? `直接对「${activeBot.name}」发号施令…` : '输入消息，可 @ 热心市民或 # 引用任务…'" @keydown="keydown" @pick-task="addTaskRef" />
-              <button class="primary send" :disabled="(!draft.trim() && !files.length) || sending || uploading || switching" aria-label="发送" title="发送"><Icon name="send" :size="18" /></button>
+              <button type="button" class="icon attach" aria-label="添加附件" title="附件（支持拖拽或粘贴任意文件）" :disabled="uploading" @click="fileInput.click()"><Icon name="paperclip" /></button>
+              <MentionTextarea ref="input" v-model="draft" class="composer-input" :members="members" :tasks="groupTasks" :auto-grow="true" rows="1" maxlength="20000" :placeholder="activeTopic ? '回复当前任务话题，输入 # 可引用任务…' : activeBot ? `直接对「${activeBot.name}」发号施令…` : '输入消息，可 @ 热心市民、# 引用任务或 / 命令…'" @keydown="keydown" @pick-task="addTaskRef" />
+              <button class="primary send" :disabled="(!draft.trim() && !files.length) || uploading || switching" :aria-label="uploading ? '正在上传附件' : '发送'" :title="uploading ? '正在上传附件，请稍候…' : '发送'"><span v-if="uploading" class="spinner send-spinner" aria-hidden="true"></span><Icon v-else name="send" :size="18" /></button>
             </div>
-            <p class="composer-hint">{{ activeTopic ? '发送到当前任务话题，同步显示在主聊天 · # 引用任务 · /new 用新任务执行' : activeBot ? `直达「${activeBot.name}」治所 · 发送自动 @ · /new 用新任务执行` : '回复消息、@ 热心市民或 # 引用任务 · /new 用新任务执行' }} · Enter 发送 · Shift + Enter 换行</p>
+            <p class="composer-hint">{{ activeTopic ? '发送到当前任务话题，同步显示在主聊天 · # 引用任务 · /new 用新任务执行' : activeBot ? `直达「${activeBot.name}」治所 · 发送自动 @ · /new 用新任务执行` : '回复消息、@ 热心市民或 # 引用任务 · /new 用新任务执行 · 支持拖拽/粘贴附件' }} · Enter 发送 · Shift + Enter 换行</p>
           </form>
         </section>
         <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
         <aside v-if="panel && group" class="group-panel" aria-label="群成员与公告">
+          <div class="panel-head">
+            <h3>群成员与公告</h3>
+            <button type="button" class="icon sm" aria-label="关闭群成员面板" title="关闭 (Esc)" @click="panel = false"><Icon name="close" :size="14" /></button>
+          </div>
           <section>
             <h3>群公告</h3>
             <form v-if="group.isCreator && !readonly" class="form-grid" @submit.prevent="saveInfo">
-              <label>群名<input v-model="edit.name" required maxlength="40" /></label>
-              <label>公告<textarea v-model="edit.bulletin" rows="6" maxlength="4000" placeholder="写清分工和协作方式"></textarea></label>
-              <div class="actions end"><button class="sm primary">保存</button></div>
+              <label>群名<input v-model="edit.name" required maxlength="40" :disabled="savingInfo" @input="editDirty = true" /></label>
+              <label>公告<textarea v-model="edit.bulletin" rows="6" maxlength="4000" :disabled="savingInfo" placeholder="写清分工和协作方式" @input="editDirty = true"></textarea></label>
+              <div class="actions end">
+                <span v-if="editDirty" class="dirty-tag">未保存修改</span>
+                <button v-if="editDirty" type="button" class="ghost sm" :disabled="savingInfo" @click="resetEditInfo">还原</button>
+                <button class="sm primary" :disabled="savingInfo || !edit.name.trim()" :aria-busy="savingInfo">{{ savingInfo ? '保存中…' : '保存' }}</button>
+              </div>
             </form>
             <p v-else class="bulletin-text">{{ group.bulletin || '群主还没有写公告。' }}</p>
           </section>
@@ -580,10 +1536,20 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
             <h3>用户 · {{ group.users.length }}</h3>
             <ul class="member-list">
               <li v-for="u in group.users" :key="u.id"><span class="member-avatar"><UserAvatar :user-id="u.id" :name="u.name" :avatar="u.avatar" /></span><span class="member-name truncate">{{ u.name }}<small v-if="u.id === group.creatorId">群主</small><small v-if="u.id === user?.id">我</small></span>
-                <button v-if="group.isCreator && u.id !== user?.id && !readonly" type="button" class="icon sm" :aria-label="'移出 ' + u.name" title="移出群聊" @click="removeUser(u)"><Icon name="close" :size="14" /></button></li>
+                <button v-if="group.isCreator && u.id !== user?.id && !readonly" type="button" class="icon sm" :disabled="removingUserIds.has(u.id)" :aria-label="'移出 ' + u.name" title="移出群聊" @click="removeUser(u)"><Icon name="close" :size="14" /></button></li>
             </ul>
-            <div v-if="!readonly" class="add-row"><select v-model="invite" aria-label="邀请用户" :disabled="!invitable.length"><option value="">{{ invitable.length ? "邀请用户…" : "没有可邀请的用户" }}</option><option v-for="u in invitable" :key="u.id" :value="u.id">{{ u.name }}</option></select><button type="button" class="sm" :disabled="!invite" @click="addUser">邀请</button></div>
-            <p v-if="!readonly && !invitable.length" class="hint">{{ noUsersHint }}</p>
+            <div v-if="!readonly" class="invite-box">
+              <fieldset v-if="invitable.length" class="invite-checklist">
+                <legend>邀请用户（可多选）</legend>
+                <div class="invite-options">
+                  <label v-for="u in invitable" :key="u.id" class="check"><input v-model="inviteSelected" type="checkbox" :value="u.id" :disabled="invitingUsers" /><span class="truncate">{{ u.name }}</span></label>
+                </div>
+                <div class="actions end">
+                  <button type="button" class="sm primary" :disabled="!inviteSelected.length || invitingUsers" :aria-busy="invitingUsers" @click="addUsers">{{ invitingUsers ? '邀请中…' : `邀请所选${inviteSelected.length ? ` (${inviteSelected.length})` : ''}` }}</button>
+                </div>
+              </fieldset>
+              <p v-else class="hint">{{ noUsersHint }}</p>
+            </div>
           </section>
           <section>
             <h3>热心市民 · {{ group.employees.length }}</h3>
@@ -591,14 +1557,25 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
               <li v-for="e in group.employees" :key="e.id"><span class="member-avatar" title="长按 @ 它"><PressMention :name="e.name" :disabled="readonly" @press="mentionMember"><EmployeeAvatar :employee-id="e.id" :name="e.name" :avatar="e.avatar" /></PressMention></span>
                 <button v-if="e.mine" type="button" class="link member-name truncate" :title="'打开 ' + e.name" @click="emit('open-employee', e.id)">{{ e.name }}<small>{{ e.sleeping ? '我的 · 睡眠中' : '我的' }}</small></button>
                 <span v-else class="member-name truncate">{{ e.name }}<small>{{ (e.ownerName || '其他用户') + '的' + (e.sleeping ? ' · 睡眠中' : '') }}</small></span>
-                <button v-if="(e.mine || group.isCreator) && !readonly" type="button" class="icon sm" :aria-label="'移出 ' + e.name" title="移出群聊" @click="removeEmployee(e)"><Icon name="close" :size="14" /></button></li>
+                <button v-if="(e.mine || group.isCreator) && !readonly" type="button" class="icon sm" :disabled="removingEmployeeIds.has(e.id)" :aria-label="'移出 ' + e.name" title="移出群聊" @click="removeEmployee(e)"><Icon name="close" :size="14" /></button></li>
             </ul>
-            <div v-if="!readonly" class="add-row"><select v-model="bring" aria-label="邀请我的热心市民" :disabled="!available.length"><option value="">{{ available.length ? "邀请我的热心市民…" : noEmployeesHint }}</option><option v-for="e in available" :key="e.id" :value="e.id">{{ e.name }}</option></select><button type="button" class="sm" :disabled="!bring" @click="addEmployee">邀请</button></div>
+            <div v-if="!readonly" class="invite-box">
+              <fieldset v-if="available.length" class="invite-checklist">
+                <legend>邀请我的热心市民（可多选）</legend>
+                <div class="invite-options">
+                  <label v-for="e in available" :key="e.id" class="check"><input v-model="bringSelected" type="checkbox" :value="e.id" :disabled="invitingEmployees" /><span class="truncate">{{ e.name }}</span></label>
+                </div>
+                <div class="actions end">
+                  <button type="button" class="sm primary" :disabled="!bringSelected.length || invitingEmployees" :aria-busy="invitingEmployees" @click="addEmployees">{{ invitingEmployees ? '邀请中…' : `邀请所选${bringSelected.length ? ` (${bringSelected.length})` : ''}` }}</button>
+                </div>
+              </fieldset>
+              <p v-else class="hint">{{ noEmployeesHint }}</p>
+            </div>
             <p class="hint">只能邀请你名下的热心市民，其他群成员也可以在这里邀请各自名下的热心市民。你可以请其他用户名下的热心市民派单、查询、补充、续做或停止任务，但不能管理长期记忆；密码本仍按适用范围取用。</p>
           </section>
           <section class="panel-actions">
-            <button type="button" class="ghost sm danger-text" @click="leave"><Icon name="logout" :size="14" />退出群聊</button>
-            <button v-if="group.isCreator && !readonly" type="button" class="ghost sm danger-text" @click="dissolve"><Icon name="trash" :size="14" />解散群聊</button>
+            <button type="button" class="ghost sm danger-text" :disabled="leaving || dissolving" :aria-busy="leaving" @click="leave"><Icon name="logout" :size="14" />{{ leaving ? '正在退出…' : '退出群聊' }}</button>
+            <button v-if="group.isCreator && !readonly" type="button" class="ghost sm danger-text" :disabled="dissolving || leaving" :aria-busy="dissolving" @click="dissolve"><Icon name="trash" :size="14" />{{ dissolving ? '正在解散…' : '解散群聊' }}</button>
           </section>
         </aside>
       </div>
@@ -611,9 +1588,10 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
 .group-workspace :deep(.page-header .actions button.active:hover:not(:disabled)) { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 78%, var(--accent) 22%); color: var(--accent-text); }
 .header-avatar { display: inline-grid; width: 24px; height: 24px; border-radius: 6px; overflow: hidden; }
 .group-body { display: flex; flex: 1; min-height: 0; }
-.group-chat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--chat-surface, var(--surface)); }
+.group-chat { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--chat-surface, var(--surface)); }
 .group-chat.with-work .chat-column { padding: 14px 18px 8px; }
 .group-chat.with-work .chat-composer { width: calc(100% - 28px); margin: 0 auto 10px; }
+.group-chat.with-work .replying-bar { width: calc(100% - 28px); }
 .group-chat.collapsed { display: none; }
 .group-chat-tabs { display: flex; flex: none; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); }
 .group-chat-tabs button { min-height: 28px; padding: 0 8px; border-color: transparent; background: transparent; font-size: 12px; }
@@ -626,12 +1604,24 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
 .bot-command-tip { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .topic-tab { justify-content: start; min-width: 0; max-width: 42rem; }
 .topic-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
-.chat-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; }
+.chat-stage { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
+.chat-scroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; scrollbar-width: thin; }
 .chat-column { max-width: 820px; margin: 0 auto; padding: 16px 24px 8px; }
+.chat-list { display: block; }
+.chat-row { display: block; }
+.virtual-spacer { width: 100%; pointer-events: none; }
 .older-messages { display: flex; justify-content: center; margin-bottom: 12px; }
 .group-bulletin { display: flex; gap: 8px; margin: 0 0 16px; padding: 10px 12px; border-radius: var(--r-md); background: var(--surface-2); color: var(--text-2); font-size: 12px; }
 .group-bulletin p { white-space: pre-wrap; margin: 2px 0 0; }
 .group-notice { margin: 0 auto 14px; max-width: 80%; color: var(--muted); font-size: 11px; text-align: center; }
+.jump-bottom-btn { position: absolute; left: 50%; bottom: 12px; z-index: 12; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 13px; border: 1px solid var(--border-light, var(--border-strong)); border-radius: 999px; background: var(--bg-float, var(--surface)); color: var(--accent-text); box-shadow: var(--sh-lg); font-size: 12px; font-weight: 500; animation: rise-in .15s ease; }
+.jump-bottom-btn:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-softer); color: var(--accent); }
+.drop-overlay { position: absolute; inset: 8px; z-index: 25; display: grid; place-items: center; border: 2px dashed var(--accent); border-radius: var(--r-lg); background: color-mix(in srgb, var(--accent-soft) 72%, transparent); pointer-events: none; }
+.drop-overlay-card { display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: var(--r-md); background: var(--bg-float, var(--surface)); color: var(--accent-text); box-shadow: var(--sh-sm); font-size: 13px; font-weight: 600; }
+.replying-bar { display: flex; align-items: center; gap: 8px; flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 6px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); color: var(--text-2); font-size: 12px; }
+.replying-text { flex: 1; min-width: 0; }
+.replying-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: none; }
+.stop-bar-btn { min-height: 24px; padding: 0 8px; font-size: 11.5px; }
 .chat-typing { display: flex; align-items: flex-start; gap: var(--chat-gap); margin: 0 0 16px; }
 .chat-typing .chat-avatar { display: grid; place-items: center; flex: none; width: var(--chat-avatar); height: var(--chat-avatar); border-radius: 12px; background: var(--accent-soft); }
 .chat-typing .chat-content { display: grid; gap: 4px; min-width: 0; max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 76%, 580px); }
@@ -649,17 +1639,35 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
 .chat-composer { position: relative; flex: none; width: calc(100% - 48px); max-width: 772px; margin: 0 auto 12px; padding: 6px; border: 1px solid var(--border-light, var(--border-strong)); border-radius: var(--composer-radius, 14px); background: var(--composer-veil, var(--surface)); box-shadow: var(--composer-shadow, var(--sh-sm)); }
 .chat-composer::before { content: ""; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; background: var(--composer-hairline, none); }
 .chat-composer:focus-within { border-color: var(--composer-focus-border, var(--accent)); box-shadow: var(--composer-focus-shadow, 0 0 0 3px var(--accent-ring)); }
+.chat-composer.dragging { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+.upload-bar { display: flex; align-items: center; gap: 8px; padding: 4px 8px 6px; font-size: 11.5px; color: var(--text-2); }
+.upload-label { white-space: nowrap; }
+.upload-track { flex: 1; min-width: 60px; height: 4px; overflow: hidden; border-radius: 999px; background: var(--surface-3); }
+.upload-fill { height: 100%; border-radius: inherit; background: var(--accent); transition: width .12s linear; }
+.upload-cancel { min-height: 22px; padding: 0 6px; font-size: 11px; color: var(--danger); }
+.mini-spinner { width: 12px; height: 12px; border-width: 1.5px; }
+.send-spinner { width: 14px; height: 14px; border-width: 2px; border-color: rgb(255 255 255 / 35%); border-top-color: #fff; }
 .composer-row { display: flex; align-items: flex-end; gap: 4px; }
 .composer-input { flex: 1; min-width: 0; }
 .composer-input :deep(textarea) { min-height: 36px; padding: 8px 6px; border: 0; background: transparent; box-shadow: none; resize: none; font-size: 14px; line-height: 1.45; }
 .composer-input :deep(textarea:focus), .composer-input :deep(textarea:focus-visible) { box-shadow: none; outline: none; }
 .send { width: 36px; min-height: 36px; padding: 0; border-radius: 10px; }
 .attach { width: 36px; min-height: 36px; color: var(--muted); }
-.attachments { padding: 2px 4px 6px; }
-.attachments button { gap: 4px; }
+.attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 4px 6px; }
+.attachment-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 220px; min-height: 28px; padding: 2px 4px 2px 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); font-size: 11.5px; color: var(--text-2); }
+.attachment-chip.has-thumb { padding-left: 3px; }
+.attach-thumb-btn { display: inline-flex; flex: none; padding: 0; min-height: 0; border: 0; border-radius: 5px; overflow: hidden; background: transparent; cursor: zoom-in; }
+.attach-thumb { display: block; width: 26px; height: 26px; object-fit: cover; border-radius: 5px; }
+.attach-file-icon { display: inline-flex; flex: none; color: var(--muted); }
+.attach-name { min-width: 0; max-width: 140px; }
+.attach-remove { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 20px; min-height: 20px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--muted); }
+.attach-remove:hover:not(:disabled) { background: var(--surface-3); color: var(--danger); }
 .composer-hint { padding: 0 8px; color: var(--faint); font-size: 11px; }
 .group-panel { display: grid; align-content: start; gap: 18px; flex: none; width: 300px; padding: 16px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--panel-veil, var(--surface)); }
-.group-panel h3 { margin: 0 0 8px; font-size: 13px; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: -8px; }
+.panel-head h3 { margin: 0; font-size: 14px; }
+.group-panel section > h3 { margin: 0 0 8px; font-size: 13px; }
+.dirty-tag { margin-right: auto; color: var(--warn); font-size: 11px; }
 .bulletin-text { white-space: pre-wrap; color: var(--text-2); font-size: 12px; }
 .member-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .member-list li { display: flex; align-items: center; gap: 8px; min-height: 32px; }
@@ -668,8 +1676,10 @@ onBeforeUnmount(() => { clearTimeout(errorTimer); });
 .member-name small { color: var(--muted); font-size: 11px; font-weight: 400; }
 button.member-name { cursor: pointer; }
 button.member-name:hover { text-decoration: underline; }
-.add-row { display: flex; gap: 6px; margin-top: 8px; }
-.add-row select { flex: 1; min-width: 0; }
+.invite-box { margin-top: 8px; }
+.invite-checklist { display: grid; gap: 8px; }
+.invite-options { display: grid; gap: 5px; max-height: 150px; overflow-y: auto; }
+.invite-options .check { font-size: 12.5px; }
 .panel-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .danger-text { color: var(--danger); }
 fieldset { display: grid; gap: 4px; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-md); }
@@ -680,6 +1690,7 @@ legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
 }
 @media (max-width: 767px) {
   .chat-column { padding: 12px 12px 4px; }
+  .replying-bar { width: calc(100% - 16px); margin: 0 8px 6px; }
   .chat-composer { width: calc(100% - 16px); margin: 0 8px max(8px, env(safe-area-inset-bottom, 0px)); border-radius: 12px; }
   .composer-input :deep(textarea) { font-size: 16px; }
   .attach, .send { width: 40px; min-height: 40px; }

@@ -1,5 +1,5 @@
 <script setup vapor>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import PageHeader from "./PageHeader.vue";
 import ContainerDirectory from "./ContainerDirectory.vue";
 import Icon from "./Icon.vue";
@@ -30,6 +30,16 @@ const props = defineProps({
 const emit = defineEmits(["error", "notice"]);
 
 const VIEW_MODE_KEY = "vega:workspace-view-mode";
+const LIST_ROW_HEIGHT = 52;
+const LIST_SEARCH_ROW_HEIGHT = 60;
+const LIST_HEAD_OFFSET = 50;
+const LIST_OVERSCAN = 6;
+const GRID_CARD_HEIGHT = 180;
+const GRID_TOP_OFFSET = 12;
+const GRID_OVERSCAN_ROWS = 3;
+const MAX_GRID_THUMB_BYTES = 10 * 1024 * 1024;
+const UPLOAD_BATCH_MAX_FILES = 10;
+const UPLOAD_BATCH_MAX_BYTES = 32 * 1024 * 1024;
 const CATEGORIES = [
   { id: "all", label: "全部类型", icon: "layers" },
   { id: "document", label: "文档", icon: "file-text" },
@@ -59,7 +69,7 @@ const previewFilter = ref("");
 
 const currentPath = ref("");
 const breadcrumbs = ref([]);
-const items = ref([]);
+const items = shallowRef([]);
 const shortcuts = ref([]);
 const stats = ref({ totalItems: 0, hiddenCount: 0, dirCount: 0, fileCount: 0, totalSize: 0 });
 const isolated = ref(false);
@@ -78,13 +88,23 @@ const activeCategory = ref("all");
 const searchText = ref("");
 const searchActive = ref(false);
 const searchQuery = ref("");
-const searchResults = ref([]);
+const searchResults = shallowRef([]);
 const searchTruncated = ref(false);
 const searching = ref(false);
 
-const selected = ref([]);
+const selected = shallowRef([]);
 const dragging = ref(false);
 let dragDepth = 0;
+
+// Virtual scroll state for list & grid modes
+const bodyEl = ref(null);
+const scrollTop = ref(0);
+const viewportHeight = ref(640);
+const gridCols = ref(4);
+const gridGap = ref(12);
+let bodyResizeObserver = null;
+let scrollRaf = 0;
+const visualCache = new WeakMap();
 
 const fileInput = ref(null);
 const folderInput = ref(null);
@@ -138,6 +158,88 @@ const visibleItems = computed(() => {
   const filtered = rawList.value.filter((item) => matchesCategory(item, activeCategory.value));
   return sortEntries(filtered, sortBy.value, sortDir.value);
 });
+
+function cachedVisual(item) {
+  if (!item || typeof item !== "object") return itemVisual(item);
+  let cached = visualCache.get(item);
+  if (!cached) {
+    cached = itemVisual(item);
+    visualCache.set(item, cached);
+  }
+  return cached;
+}
+
+function canShowGridThumb(item) {
+  return isImagePreview(item) && (Number(item?.size) || 0) <= MAX_GRID_THUMB_BYTES;
+}
+
+const listRowHeight = computed(() => (searchActive.value ? LIST_SEARCH_ROW_HEIGHT : LIST_ROW_HEIGHT));
+
+const listStartIdx = computed(() => {
+  if (viewMode.value !== "list") return 0;
+  const total = visibleItems.value.length;
+  if (!total) return 0;
+  const rowH = listRowHeight.value;
+  const vh = viewportHeight.value || 640;
+  const maxRel = Math.max(0, total * rowH - vh);
+  const rel = Math.min(Math.max(0, scrollTop.value - LIST_HEAD_OFFSET), maxRel);
+  return Math.max(0, Math.min(total, Math.floor(rel / rowH) - LIST_OVERSCAN));
+});
+
+const listEndIdx = computed(() => {
+  if (viewMode.value !== "list") return 0;
+  const total = visibleItems.value.length;
+  if (!total) return 0;
+  const rowH = listRowHeight.value;
+  const vh = viewportHeight.value || 640;
+  const maxRel = Math.max(0, total * rowH - vh);
+  const rel = Math.min(Math.max(0, scrollTop.value - LIST_HEAD_OFFSET), maxRel);
+  return Math.max(listStartIdx.value, Math.min(total, Math.ceil((rel + vh) / rowH) + LIST_OVERSCAN));
+});
+
+const renderedListItems = computed(() => {
+  if (viewMode.value !== "list") return [];
+  return visibleItems.value.slice(listStartIdx.value, listEndIdx.value);
+});
+
+const listTopPad = computed(() => listStartIdx.value * listRowHeight.value);
+const listBottomPad = computed(() => Math.max(0, (visibleItems.value.length - listEndIdx.value) * listRowHeight.value));
+
+const gridRowPitch = computed(() => GRID_CARD_HEIGHT + gridGap.value);
+const gridTotalRows = computed(() => Math.ceil(visibleItems.value.length / Math.max(1, gridCols.value)));
+
+const gridStartRow = computed(() => {
+  if (viewMode.value !== "grid") return 0;
+  const totalRows = gridTotalRows.value;
+  if (!totalRows) return 0;
+  const pitch = gridRowPitch.value;
+  const vh = viewportHeight.value || 640;
+  const maxRel = Math.max(0, totalRows * pitch - vh);
+  const rel = Math.min(Math.max(0, scrollTop.value - GRID_TOP_OFFSET), maxRel);
+  return Math.max(0, Math.min(totalRows, Math.floor(rel / pitch) - GRID_OVERSCAN_ROWS));
+});
+
+const gridEndRow = computed(() => {
+  if (viewMode.value !== "grid") return 0;
+  const totalRows = gridTotalRows.value;
+  if (!totalRows) return 0;
+  const pitch = gridRowPitch.value;
+  const vh = viewportHeight.value || 640;
+  const maxRel = Math.max(0, totalRows * pitch - vh);
+  const rel = Math.min(Math.max(0, scrollTop.value - GRID_TOP_OFFSET), maxRel);
+  return Math.max(gridStartRow.value, Math.min(totalRows, Math.ceil((rel + vh) / pitch) + GRID_OVERSCAN_ROWS));
+});
+
+const renderedGridItems = computed(() => {
+  if (viewMode.value !== "grid") return [];
+  const cols = Math.max(1, gridCols.value);
+  const start = gridStartRow.value * cols;
+  const end = Math.min(visibleItems.value.length, gridEndRow.value * cols);
+  return visibleItems.value.slice(start, end);
+});
+
+const gridTopPad = computed(() => gridStartRow.value * gridRowPitch.value);
+const gridBottomPad = computed(() => Math.max(0, (gridTotalRows.value - gridEndRow.value) * gridRowPitch.value));
 
 const categoryCounts = computed(() => {
   const counts = { all: rawList.value.length, document: 0, image: 0, code: 0, archive: 0, media: 0 };
@@ -210,9 +312,79 @@ const uploadSummary = computed(() => {
   return { total, done, failed, percent };
 });
 
+const dockUploadTasks = computed(() => {
+  const list = uploadTasks.value;
+  if (list.length <= 12) return list;
+  const priority = list.filter((t) => t.status === "uploading" || t.status === "error");
+  const rest = list.filter((t) => t.status !== "uploading" && t.status !== "error");
+  return [...priority, ...rest].slice(0, 12);
+});
+
+function measureBody(el = bodyEl.value) {
+  if (!el) return;
+  const h = el.clientHeight;
+  if (h > 0 && h !== viewportHeight.value) viewportHeight.value = h;
+  const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+  const padX = style ? (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0) : 32;
+  const innerW = Math.max(140, el.clientWidth - padX);
+  const compact = (typeof window !== "undefined" ? window.innerWidth : innerW) <= 640;
+  const minCardW = compact ? 140 : 168;
+  const gap = compact ? 8 : 12;
+  const cols = Math.max(1, Math.floor((innerW + gap) / (minCardW + gap)));
+  if (gap !== gridGap.value) gridGap.value = gap;
+  if (cols !== gridCols.value) gridCols.value = cols;
+}
+
+function onBodyScroll() {
+  if (scrollRaf) return;
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0;
+    const el = bodyEl.value;
+    if (el) scrollTop.value = el.scrollTop;
+  });
+}
+
+function resetScrollTop() {
+  if (scrollRaf) {
+    cancelAnimationFrame(scrollRaf);
+    scrollRaf = 0;
+  }
+  scrollTop.value = 0;
+  if (bodyEl.value) bodyEl.value.scrollTop = 0;
+}
+
+function detachBodyObservers(el) {
+  if (el) el.removeEventListener("scroll", onBodyScroll);
+  if (bodyResizeObserver) {
+    bodyResizeObserver.disconnect();
+    bodyResizeObserver = null;
+  }
+}
+
 function setViewMode(mode) {
+  if (mode !== "list" && mode !== "grid") return;
+  if (viewMode.value === mode) return;
+  const anchorIdx = viewMode.value === "list"
+    ? Math.floor(Math.max(0, scrollTop.value - LIST_HEAD_OFFSET) / listRowHeight.value)
+    : Math.floor(Math.max(0, scrollTop.value - GRID_TOP_OFFSET) / gridRowPitch.value) * Math.max(1, gridCols.value);
   viewMode.value = mode;
   try { localStorage.setItem(VIEW_MODE_KEY, mode); } catch {}
+  void nextTick(() => {
+    const el = bodyEl.value;
+    if (!el) return;
+    measureBody(el);
+    if (anchorIdx <= 0) {
+      resetScrollTop();
+      return;
+    }
+    const target = mode === "list"
+      ? anchorIdx * listRowHeight.value + LIST_HEAD_OFFSET
+      : Math.floor(anchorIdx / Math.max(1, gridCols.value)) * gridRowPitch.value + GRID_TOP_OFFSET;
+    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    const clamped = Math.max(0, Math.min(target, maxTop));
+    el.scrollTop = clamped;
+    scrollTop.value = clamped;
+  });
 }
 
 function toggleSort(field) {
@@ -225,6 +397,7 @@ function toggleSort(field) {
 
 async function loadDir(path = currentPath.value, opts = {}) {
   const seq = ++requestSeq;
+  const dirChanged = path !== currentPath.value;
   loading.value = true;
   loadError.value = "";
   if (!opts.keepSearch) {
@@ -241,7 +414,7 @@ async function loadDir(path = currentPath.value, opts = {}) {
     if (disposed || seq !== requestSeq) return;
     currentPath.value = result.path || "";
     breadcrumbs.value = result.breadcrumbs || [];
-    items.value = result.items || [];
+    items.value = Array.isArray(result.items) ? result.items.slice() : [];
     shortcuts.value = result.shortcuts || [];
     stats.value = result.stats || { totalItems: 0, hiddenCount: 0, dirCount: 0, fileCount: 0, totalSize: 0 };
     isolated.value = Boolean(result.isolated);
@@ -249,6 +422,7 @@ async function loadDir(path = currentPath.value, opts = {}) {
     rootLabel.value = result.rootLabel || "工作区";
     truncated.value = Boolean(result.truncated);
     selected.value = [];
+    if (dirChanged || opts.resetScroll) resetScrollTop();
   } catch (e) {
     if (disposed || seq !== requestSeq) return;
     loadError.value = e.message || "加载工作区失败";
@@ -274,9 +448,10 @@ async function runSearch(value = searchText.value) {
     if (showHidden.value) params.set("showHidden", "1");
     const result = await props.api(`/me/workspace/search?${params.toString()}`);
     if (disposed || seq !== searchSeq) return;
-    searchResults.value = result.items || [];
+    searchResults.value = Array.isArray(result.items) ? result.items.slice() : [];
     searchTruncated.value = Boolean(result.truncated);
     selected.value = [];
+    resetScrollTop();
   } catch (e) {
     if (!disposed && seq === searchSeq) loadError.value = e.message || "搜索失败";
   } finally {
@@ -304,12 +479,14 @@ function clearSearch() {
   searchTruncated.value = false;
   searching.value = false;
   selected.value = [];
+  resetScrollTop();
 }
 
 function navigateTo(path) {
   activeSection.value = "files";
   activeCategory.value = "all";
-  void loadDir(path);
+  resetScrollTop();
+  void loadDir(path, { resetScroll: true });
 }
 
 function selectCategory(categoryId) {
@@ -529,10 +706,17 @@ function downloadSelected() {
   void downloadZip(selected.value);
 }
 
-// Upload handling (files, folder picker, drag-and-drop)
+// Upload handling (files, folder picker, drag-and-drop) with batched POST /me/workspace/upload
+function buildUploadPayloadItem(task, data) {
+  return task.relPath.includes("/")
+    ? { name: task.file.name, relPath: task.relPath, data }
+    : { name: task.file.name, data };
+}
+
 async function enqueueUploads(entries) {
   if (!canWrite.value || !entries?.length) return;
   uploadPanelOpen.value = true;
+  const targetDir = currentPath.value;
   const tasks = entries.map((entry, idx) => ({
     id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
     name: entry.relPath || entry.file.name,
@@ -541,46 +725,136 @@ async function enqueueUploads(entries) {
     error: "",
     file: entry.file,
     relPath: entry.relPath || entry.file.name,
+    targetDir,
   }));
-  uploadTasks.value = [...tasks, ...uploadTasks.value].slice(0, 80);
+  const prev = uploadTasks.value;
+  const activePrev = prev.filter((t) => t.status === "pending" || t.status === "uploading");
+  const keepDone = Math.max(0, 80 - tasks.length - activePrev.length);
+  const donePrev = prev.filter((t) => t.status !== "pending" && t.status !== "uploading").slice(0, keepDone);
+  uploadTasks.value = [...tasks, ...activePrev, ...donePrev];
+  if (uploading.value) return;
+  await processUploadQueue();
+}
+
+async function retryFailedUploads() {
+  if (!canWrite.value || uploading.value) return;
+  let resetAny = false;
+  for (const task of uploadTasks.value) {
+    if (task.status === "error" && task.file && task.size <= MAX_CLIENT_UPLOAD_BYTES) {
+      task.status = "pending";
+      task.error = "";
+      resetAny = true;
+    }
+  }
+  if (!resetAny) return;
+  uploadTasks.value = [...uploadTasks.value];
+  await processUploadQueue();
+}
+
+async function processUploadQueue() {
   if (uploading.value) return;
   uploading.value = true;
   let successCount = 0;
   let errorCount = 0;
-  const targetDir = currentPath.value;
 
   try {
-    for (const task of uploadTasks.value) {
+    while (!disposed) {
+      let rejectedAny = false;
+      for (const task of uploadTasks.value) {
+        if (task.status !== "pending") continue;
+        if (task.size > MAX_CLIENT_UPLOAD_BYTES) {
+          task.status = "error";
+          task.error = `超过 ${Math.round(MAX_CLIENT_UPLOAD_BYTES / (1024 * 1024))} MB 限制`;
+          task.file = null;
+          errorCount++;
+          rejectedAny = true;
+        }
+      }
+      if (rejectedAny) uploadTasks.value = [...uploadTasks.value];
+
+      const batch = [];
+      let batchDir = null;
+      let batchBytes = 0;
+      for (const task of uploadTasks.value) {
+        if (task.status !== "pending") continue;
+        const dir = task.targetDir ?? currentPath.value;
+        if (batchDir === null) batchDir = dir;
+        else if (dir !== batchDir) continue;
+        if (batch.length >= UPLOAD_BATCH_MAX_FILES) break;
+        if (batch.length > 0 && batchBytes + task.size > UPLOAD_BATCH_MAX_BYTES) break;
+        batch.push(task);
+        batchBytes += task.size;
+      }
+      if (!batch.length) break;
+
+      for (const task of batch) task.status = "uploading";
+      uploadTasks.value = [...uploadTasks.value];
+
+      const readResults = await Promise.allSettled(batch.map((task) => readFileBase64(task.file)));
       if (disposed) break;
-      if (task.status !== "pending") continue;
-      if (task.size > MAX_CLIENT_UPLOAD_BYTES) {
-        task.status = "error";
-        task.error = `超过 ${Math.round(MAX_CLIENT_UPLOAD_BYTES / (1024 * 1024))} MB 限制`;
-        errorCount++;
+
+      const ready = [];
+      for (let i = 0; i < batch.length; i++) {
+        const task = batch[i];
+        const res = readResults[i];
+        if (res.status === "fulfilled") {
+          ready.push({ task, data: res.value });
+        } else {
+          task.status = "error";
+          task.error = res.reason?.message || "读取文件失败";
+          errorCount++;
+        }
+      }
+      if (!ready.length) {
         uploadTasks.value = [...uploadTasks.value];
         continue;
       }
-      task.status = "uploading";
-      uploadTasks.value = [...uploadTasks.value];
+
       try {
-        const data = await readFileBase64(task.file);
-        if (disposed) break;
-        const hasSubdir = task.relPath.includes("/");
         await props.api("/me/workspace/upload", "POST", {
-          dir: targetDir,
+          dir: batchDir,
           conflict: "rename",
-          files: [
-            hasSubdir
-              ? { name: task.file.name, relPath: task.relPath, data }
-              : { name: task.file.name, data },
-          ],
+          files: ready.map(({ task, data }) => buildUploadPayloadItem(task, data)),
         });
-        task.status = "done";
-        successCount++;
-      } catch (e) {
-        task.status = "error";
-        task.error = e.message || "上传失败";
-        errorCount++;
+        if (disposed) break;
+        for (const { task } of ready) {
+          task.status = "done";
+          task.error = "";
+          task.file = null;
+        }
+        successCount += ready.length;
+      } catch (batchErr) {
+        if (disposed) break;
+        const msg = batchErr?.message || "上传失败";
+        const unrecoverable = batchErr?.status === 401 || batchErr?.status === 403 || /只读|登录已失效|未登录/.test(msg);
+        if (ready.length === 1 || unrecoverable) {
+          for (const { task } of ready) {
+            task.status = "error";
+            task.error = msg;
+            errorCount++;
+          }
+        } else {
+          // Single-batch failure fallback: isolate failing item(s) without losing healthy files in the batch.
+          for (const { task, data } of ready) {
+            if (disposed) break;
+            try {
+              await props.api("/me/workspace/upload", "POST", {
+                dir: batchDir,
+                conflict: "rename",
+                files: [buildUploadPayloadItem(task, data)],
+              });
+              task.status = "done";
+              task.error = "";
+              task.file = null;
+              successCount++;
+            } catch (singleErr) {
+              task.status = "error";
+              task.error = singleErr?.message || "上传失败";
+              errorCount++;
+            }
+            uploadTasks.value = [...uploadTasks.value];
+          }
+        }
       }
       uploadTasks.value = [...uploadTasks.value];
     }
@@ -811,6 +1085,34 @@ function onGlobalKeydown(event) {
   }
 }
 
+watch(bodyEl, (el, prev) => {
+  detachBodyObservers(prev);
+  if (!el) return;
+  el.addEventListener("scroll", onBodyScroll, { passive: true });
+  measureBody(el);
+  scrollTop.value = el.scrollTop || 0;
+  if (typeof ResizeObserver === "function") {
+    bodyResizeObserver = new ResizeObserver(() => {
+      measureBody(el);
+      if (el.scrollTop !== scrollTop.value) scrollTop.value = el.scrollTop;
+    });
+    bodyResizeObserver.observe(el);
+  }
+});
+
+watch([activeCategory, sortBy, sortDir], () => {
+  resetScrollTop();
+});
+
+watch(() => visibleItems.value.length, () => {
+  void nextTick(() => {
+    const el = bodyEl.value;
+    if (!el) return;
+    measureBody(el);
+    scrollTop.value = el.scrollTop || 0;
+  });
+});
+
 watch(() => props.userId, () => {
   activeSection.value = "files";
   previewItem.value = null;
@@ -820,19 +1122,25 @@ watch(() => props.userId, () => {
   previewGroups.value = [];
   selectedPreviewVersions.value = {};
   previewFilter.value = "";
-  void loadDir("");
+  resetScrollTop();
+  void loadDir("", { resetScroll: true });
   void loadPreviews();
 });
 
 onMounted(() => {
   window.addEventListener("keydown", onGlobalKeydown);
-  void loadDir("");
+  void loadDir("", { resetScroll: true });
   void loadPreviews();
 });
 
 onBeforeUnmount(() => {
   disposed = true;
   clearTimeout(searchTimer);
+  if (scrollRaf) {
+    cancelAnimationFrame(scrollRaf);
+    scrollRaf = 0;
+  }
+  detachBodyObservers(bodyEl.value);
   window.removeEventListener("keydown", onGlobalKeydown);
 });
 </script>
@@ -1198,11 +1506,11 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 主文件区 -->
-      <div class="drive-body">
+      <div ref="bodyEl" class="drive-body">
         <div v-if="loadError" class="callout warn drive-alert" role="alert">
           <Icon name="alert" :size="16" />
           <div class="drive-alert-text">
-            <strong>无法访问工作区</strong>
+            <strong>{{ searchActive ? "搜索工作区失败" : "无法访问工作区" }}</strong>
             <p>{{ loadError }}</p>
           </div>
           <button type="button" class="sm" @click="refreshCurrent">重试</button>
@@ -1257,56 +1565,61 @@ onBeforeUnmount(() => {
           </div>
 
           <div
-            v-for="item in visibleItems"
-            :key="item.path"
-            class="list-row"
-            :class="{ selected: selectedSet.has(item.path), active: previewItem?.path === item.path }"
-            role="row"
-            @click="openItem(item)"
+            class="file-list-rows"
+            :style="{ paddingTop: listTopPad + 'px', paddingBottom: listBottomPad + 'px' }"
           >
-            <div class="col-check" @click.stop>
-              <input
-                type="checkbox"
-                :checked="selectedSet.has(item.path)"
-                :aria-label="'选择 ' + item.name"
-                @change="toggleSelect(item.path)"
-              />
-            </div>
-
-            <div class="col-name">
-              <span class="file-tile" :class="'tone-' + itemVisual(item).tone">
-                <Icon :name="itemVisual(item).icon" :size="17" />
-              </span>
-              <div class="name-stack">
-                <div class="name-line">
-                  <span class="item-name truncate" :title="item.name">{{ item.name }}</span>
-                  <span v-if="item.employeeName" class="badge info">{{ item.employeeName }}</span>
-                  <span v-if="item.kind === 'symlink'" class="badge">链接</span>
-                  <span v-if="item.hidden" class="badge">隐藏</span>
-                </div>
-                <span v-if="searchActive" class="item-subpath truncate">/{{ item.path }}</span>
+            <div
+              v-for="item in renderedListItems"
+              :key="item.path"
+              class="list-row"
+              :class="{ selected: selectedSet.has(item.path), active: previewItem?.path === item.path, 'has-subpath': searchActive }"
+              role="row"
+              @click="openItem(item)"
+            >
+              <div class="col-check" @click.stop>
+                <input
+                  type="checkbox"
+                  :checked="selectedSet.has(item.path)"
+                  :aria-label="'选择 ' + item.name"
+                  @change="toggleSelect(item.path)"
+                />
               </div>
-            </div>
 
-            <div class="col-size">{{ item.kind === "dir" ? "—" : formatBytes(item.size) }}</div>
-            <div class="col-time" :title="formatFileTime(item.mtimeMs)">{{ formatFileTime(item.mtimeMs) }}</div>
+              <div class="col-name">
+                <span class="file-tile" :class="'tone-' + cachedVisual(item).tone">
+                  <Icon :name="cachedVisual(item).icon" :size="17" />
+                </span>
+                <div class="name-stack">
+                  <div class="name-line">
+                    <span class="item-name truncate" :title="item.name">{{ item.name }}</span>
+                    <span v-if="item.employeeName" class="badge info">{{ item.employeeName }}</span>
+                    <span v-if="item.kind === 'symlink'" class="badge">链接</span>
+                    <span v-if="item.hidden" class="badge">隐藏</span>
+                  </div>
+                  <span v-if="searchActive" class="item-subpath truncate">/{{ item.path }}</span>
+                </div>
+              </div>
 
-            <div class="col-ops" @click.stop>
-              <button v-if="item.kind === 'file'" type="button" class="icon sm" title="预览" aria-label="预览" @click="openPreview(item)">
-                <Icon name="eye" :size="14" />
-              </button>
-              <button type="button" class="icon sm" :title="item.kind === 'dir' ? '打包下载 ZIP' : '下载'" aria-label="下载" @click="triggerSingleDownload(item)">
-                <Icon name="download" :size="14" />
-              </button>
-              <button v-if="canWrite" type="button" class="icon sm" title="重命名" aria-label="重命名" @click="openRenameModal(item)">
-                <Icon name="edit" :size="14" />
-              </button>
-              <button v-if="canWrite" type="button" class="icon sm" title="移动到" aria-label="移动到" @click="openMoveModal([item], false)">
-                <Icon name="move" :size="14" />
-              </button>
-              <button v-if="canWrite" type="button" class="icon sm danger-text" title="删除" aria-label="删除" @click="openDeleteModal([item])">
-                <Icon name="trash" :size="14" />
-              </button>
+              <div class="col-size">{{ item.kind === "dir" ? "—" : formatBytes(item.size) }}</div>
+              <div class="col-time" :title="formatFileTime(item.mtimeMs)">{{ formatFileTime(item.mtimeMs) }}</div>
+
+              <div class="col-ops" @click.stop>
+                <button v-if="item.kind === 'file'" type="button" class="icon sm" title="预览" aria-label="预览" @click="openPreview(item)">
+                  <Icon name="eye" :size="14" />
+                </button>
+                <button type="button" class="icon sm" :title="item.kind === 'dir' ? '打包下载 ZIP' : '下载'" aria-label="下载" @click="triggerSingleDownload(item)">
+                  <Icon name="download" :size="14" />
+                </button>
+                <button v-if="canWrite" type="button" class="icon sm" title="重命名" aria-label="重命名" @click="openRenameModal(item)">
+                  <Icon name="edit" :size="14" />
+                </button>
+                <button v-if="canWrite" type="button" class="icon sm" title="移动到" aria-label="移动到" @click="openMoveModal([item], false)">
+                  <Icon name="move" :size="14" />
+                </button>
+                <button v-if="canWrite" type="button" class="icon sm danger-text" title="删除" aria-label="删除" @click="openDeleteModal([item])">
+                  <Icon name="trash" :size="14" />
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1314,60 +1627,76 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 网格视图 -->
-        <div v-else class="file-grid" aria-label="工作区文件网格">
-          <article
-            v-for="item in visibleItems"
-            :key="item.path"
-            class="grid-card"
-            :class="{ selected: selectedSet.has(item.path), active: previewItem?.path === item.path }"
-            @click="openItem(item)"
+        <div v-else class="file-grid-wrap">
+          <div
+            class="file-grid-virtual"
+            :style="{ paddingTop: gridTopPad + 'px', paddingBottom: gridBottomPad + 'px' }"
           >
-            <div class="grid-card-top" @click.stop>
-              <input
-                type="checkbox"
-                class="grid-check"
-                :checked="selectedSet.has(item.path)"
-                :aria-label="'选择 ' + item.name"
-                @change="toggleSelect(item.path)"
-              />
-              <div class="grid-quick">
-                <button type="button" class="icon sm" :title="item.kind === 'dir' ? '打包下载' : '下载'" @click="triggerSingleDownload(item)">
-                  <Icon name="download" :size="13" />
-                </button>
-                <button v-if="canWrite" type="button" class="icon sm" title="重命名" @click="openRenameModal(item)">
-                  <Icon name="edit" :size="13" />
-                </button>
-                <button v-if="canWrite" type="button" class="icon sm danger-text" title="删除" @click="openDeleteModal([item])">
-                  <Icon name="trash" :size="13" />
-                </button>
-              </div>
-            </div>
+            <div
+              class="file-grid"
+              aria-label="工作区文件网格"
+              :style="{ gridTemplateColumns: 'repeat(' + gridCols + ', minmax(0, 1fr))', gap: gridGap + 'px' }"
+            >
+              <article
+                v-for="item in renderedGridItems"
+                :key="item.path"
+                class="grid-card"
+                :class="{ selected: selectedSet.has(item.path), active: previewItem?.path === item.path }"
+                @click="openItem(item)"
+              >
+                <div class="grid-card-top" @click.stop>
+                  <input
+                    type="checkbox"
+                    class="grid-check"
+                    :checked="selectedSet.has(item.path)"
+                    :aria-label="'选择 ' + item.name"
+                    @change="toggleSelect(item.path)"
+                  />
+                  <div class="grid-quick">
+                    <button type="button" class="icon sm" :title="item.kind === 'dir' ? '打包下载' : '下载'" @click="triggerSingleDownload(item)">
+                      <Icon name="download" :size="13" />
+                    </button>
+                    <button v-if="canWrite" type="button" class="icon sm" title="重命名" @click="openRenameModal(item)">
+                      <Icon name="edit" :size="13" />
+                    </button>
+                    <button v-if="canWrite" type="button" class="icon sm danger-text" title="删除" @click="openDeleteModal([item])">
+                      <Icon name="trash" :size="13" />
+                    </button>
+                  </div>
+                </div>
 
-            <div class="grid-thumb" :class="'thumb-' + itemVisual(item).tone">
-              <img
-                v-if="isImagePreview(item)"
-                :src="downloadUrl(item.path, true)"
-                :alt="item.name"
-                loading="lazy"
-                class="grid-img"
-              />
-              <template v-else>
-                <span class="grid-icon-badge" :class="'tone-' + itemVisual(item).tone">
-                  <Icon :name="itemVisual(item).icon" :size="28" />
-                </span>
-                <span v-if="item.kind === 'file' && itemVisual(item).badge" class="grid-ext-tag">{{ itemVisual(item).badge }}</span>
-              </template>
-            </div>
+                <div class="grid-thumb" :class="'thumb-' + cachedVisual(item).tone">
+                  <img
+                    v-if="canShowGridThumb(item)"
+                    :src="downloadUrl(item.path, true)"
+                    :alt="item.name"
+                    loading="lazy"
+                    decoding="async"
+                    fetchpriority="low"
+                    width="180"
+                    height="112"
+                    class="grid-img"
+                  />
+                  <template v-else>
+                    <span class="grid-icon-badge" :class="'tone-' + cachedVisual(item).tone">
+                      <Icon :name="cachedVisual(item).icon" :size="28" />
+                    </span>
+                    <span v-if="item.kind === 'file' && cachedVisual(item).badge" class="grid-ext-tag">{{ cachedVisual(item).badge }}</span>
+                  </template>
+                </div>
 
-            <div class="grid-meta">
-              <div class="grid-name truncate" :title="item.name">{{ item.name }}</div>
-              <div class="grid-sub">
-                <span v-if="item.employeeName" class="badge info">{{ item.employeeName }}</span>
-                <span v-else class="truncate">{{ item.kind === "dir" ? "文件夹" : formatBytes(item.size) }}</span>
-                <span class="grid-time">{{ formatFileTime(item.mtimeMs) }}</span>
-              </div>
+                <div class="grid-meta">
+                  <div class="grid-name truncate" :title="item.name">{{ item.name }}</div>
+                  <div class="grid-sub">
+                    <span v-if="item.employeeName" class="badge info">{{ item.employeeName }}</span>
+                    <span v-else class="truncate">{{ item.kind === "dir" ? "文件夹" : formatBytes(item.size) }}</span>
+                    <span class="grid-time">{{ formatFileTime(item.mtimeMs) }}</span>
+                  </div>
+                </div>
+              </article>
             </div>
-          </article>
+          </div>
+          <p v-if="truncated" class="list-foot grid-foot hint">当前目录包含超过 2000 项，仅展示前 2000 项；可使用搜索快速定位文件。</p>
         </div>
       </div>
 
@@ -1383,16 +1712,19 @@ onBeforeUnmount(() => {
       <!-- 上传任务浮窗 -->
       <aside v-if="uploadPanelOpen && uploadTasks.length" class="upload-dock" aria-label="上传队列">
         <header class="upload-dock-head">
-          <strong>{{ uploading ? `正在上传 (${uploadSummary.done}/${uploadSummary.total})` : `上传完成 (${uploadSummary.done}/${uploadSummary.total})` }}</strong>
-          <button type="button" class="icon sm" aria-label="关闭上传面板" @click="uploadPanelOpen = false">
-            <Icon name="close" :size="14" />
-          </button>
+          <strong>{{ uploading ? `正在上传 (${uploadSummary.done}/${uploadSummary.total})` : uploadSummary.failed ? `上传完成 (${uploadSummary.done}/${uploadSummary.total}，${uploadSummary.failed} 失败)` : `上传完成 (${uploadSummary.done}/${uploadSummary.total})` }}</strong>
+          <div class="upload-dock-actions">
+            <button v-if="!uploading && uploadSummary.failed && canWrite" type="button" class="link sm" @click="retryFailedUploads">重试失败</button>
+            <button type="button" class="icon sm" aria-label="关闭上传面板" @click="uploadPanelOpen = false">
+              <Icon name="close" :size="14" />
+            </button>
+          </div>
         </header>
         <div class="upload-progress">
           <div class="upload-progress-bar" :style="{ width: uploadSummary.percent + '%' }"></div>
         </div>
         <ul class="upload-list">
-          <li v-for="task in uploadTasks.slice(0, 12)" :key="task.id" :class="'status-' + task.status">
+          <li v-for="task in dockUploadTasks" :key="task.id" :class="'status-' + task.status">
             <span class="upload-state">
               <span v-if="task.status === 'uploading'" class="spinner"></span>
               <Icon v-else-if="task.status === 'done'" name="check" :size="13" />
@@ -1461,7 +1793,7 @@ onBeforeUnmount(() => {
       <div class="drawer-body">
         <!-- 图片预览 -->
         <div v-if="isImagePreview(previewItem)" class="media-stage image-stage">
-          <img :src="downloadUrl(previewItem.path, true)" :alt="previewItem.name" />
+          <img :src="downloadUrl(previewItem.path, true)" :alt="previewItem.name" loading="lazy" decoding="async" />
           <a class="button-link sm" :href="downloadUrl(previewItem.path, true)" target="_blank" rel="noopener">
             <Icon name="external" :size="13" />新标签页查看原图
           </a>
@@ -1484,7 +1816,11 @@ onBeforeUnmount(() => {
 
         <!-- 文本加载 / 错误 -->
         <div v-else-if="previewLoading" class="drive-loading"><span class="spinner"></span><span>正在读取文件…</span></div>
-        <div v-else-if="previewError" class="callout warn"><Icon name="alert" :size="15" /><span>{{ previewError }}</span></div>
+        <div v-else-if="previewError" class="callout warn drive-alert preview-error" role="alert">
+          <Icon name="alert" :size="15" />
+          <span class="drive-alert-text">{{ previewError }}</span>
+          <button type="button" class="sm" @click="openPreview(previewItem, previewTab)">重试</button>
+        </div>
 
         <!-- 二进制或过大文件 -->
         <div v-else-if="previewData?.binary || previewData?.tooLarge" class="binary-stage">
@@ -1938,13 +2274,21 @@ onBeforeUnmount(() => {
 }
 .sort-head:hover:not(:disabled) { background: transparent; color: var(--text); }
 .sort-mark { color: var(--accent); font-size: 11px; }
+.file-list-rows {
+  box-sizing: border-box;
+}
 .list-row {
-  min-height: 52px;
+  height: 52px;
+  box-sizing: border-box;
   padding-top: 6px;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--border);
   cursor: pointer;
   transition: background .1s;
+  contain: layout style;
+}
+.list-row.has-subpath {
+  height: 60px;
 }
 .list-row:last-child { border-bottom: 0; }
 .list-row:hover { background: var(--bg); }
@@ -1976,6 +2320,9 @@ onBeforeUnmount(() => {
 .list-foot { padding: 10px 14px; border-top: 1px solid var(--border); background: var(--bg); }
 
 /* 网格视图 */
+.file-grid-virtual {
+  box-sizing: border-box;
+}
 .file-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
@@ -1985,12 +2332,20 @@ onBeforeUnmount(() => {
   position: relative;
   display: flex;
   flex-direction: column;
+  height: 180px;
+  box-sizing: border-box;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--surface);
   overflow: hidden;
   cursor: pointer;
   transition: border-color .14s, box-shadow .14s;
+  contain: layout paint style;
+}
+.grid-foot {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
 }
 .grid-card:hover {
   border-color: var(--border-strong);
@@ -2056,7 +2411,7 @@ onBeforeUnmount(() => {
   font-size: 10px;
   font-weight: 600;
 }
-.grid-meta { display: grid; gap: 4px; padding: 10px 11px 11px; }
+.grid-meta { flex: 1; min-height: 0; display: grid; align-content: center; gap: 4px; padding: 10px 11px 11px; }
 .grid-name { font-size: 13px; font-weight: 600; color: var(--text); }
 .grid-sub {
   display: flex;
@@ -2122,10 +2477,17 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 8px 10px 8px 14px;
   background: var(--bg);
   border-bottom: 1px solid var(--border);
   font-size: 12.5px;
+}
+.upload-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
 }
 .upload-progress { height: 3px; background: var(--surface-3); }
 .upload-progress-bar { height: 100%; background: var(--accent); transition: width .2s ease; }
@@ -2214,6 +2576,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
 }
+.preview-error { margin: 16px; }
 .media-stage {
   flex: 1;
   display: flex;

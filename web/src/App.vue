@@ -1,49 +1,59 @@
 <script setup vapor>
-import SettingsView from "./SettingsView.vue";
-import ResourcesView from "./ResourcesView.vue";
-import WorkspaceFilesView from "./WorkspaceFilesView.vue";
-import ClientAuthorization from "./ClientAuthorization.vue";
-import TokenStatsView from "./TokenStatsView.vue";
-import { SseSocket } from "./sse-socket.js";
-import ConversationTimeline from "./ConversationTimeline.vue";
-import ExperiencesView from "./ExperiencesView.vue";
-import { formatBeijing } from "../../shared/time";
-import { isRunningTask, isWaitingTask, needsAttention } from "./task-status";
-import EmployeeSessionView from "./EmployeeSessionView.vue";
-import EmployeeChat from "./EmployeeChat.vue";
-import { clearChatCache, pruneChatCache } from "./chat-cache.js";
-import { mergeMessages } from "./chat-history.js";
-import { markSeen, seenSeq } from "./seen.js";
-import EmployeeHeader from "./EmployeeHeader.vue";
-import EmployeeTasks from "./EmployeeTasks.vue";
-import EmployeeSchedule from "./EmployeeSchedule.vue";
-import EmployeeThoughts from "./EmployeeThoughts.vue";
-import EmployeeMemories from "./EmployeeMemories.vue";
-import EmployeeSettings from "./EmployeeSettings.vue";
-import EmployeeSummonOverlay from "./EmployeeSummonOverlay.vue";
-import GroupChat from "./GroupChat.vue";
-import EmployeeCapabilities from "./EmployeeCapabilities.vue";
-import WorkPanel from "./WorkPanel.vue";
-import AppSidebar from "./AppSidebar.vue";
-import PageHeader from "./PageHeader.vue";
-import ThemeSwitch from "./ThemeSwitch.vue";
-import Icon from "./Icon.vue";
-import DebugSessions from "./DebugSessions.vue";
-import BrowserView from "./BrowserView.vue";
-import Accounts from "./Accounts.vue";
-import { attachmentPayload, isImage, readAttachments, setUploadCsrf, useAttachmentInput } from "./attachments.js";
-import { setPreviewCsrf } from "./export-result.js";
-import { useUnread } from "./unread.js";
-import { ADMIN_PAGES, parseRoute, formatRoute } from "./router.js";
 import {
   computed,
+  defineVaporAsyncComponent,
   nextTick,
   onBeforeUnmount,
   onMounted,
   provide,
   ref,
+  shallowReactive,
+  shallowRef,
   watch,
 } from "vue";
+import ResourcesView from "./ResourcesView.vue";
+import { SseSocket } from "./sse-socket.js";
+import { formatBeijing } from "../../shared/time";
+import { isRunningTask, isWaitingTask, needsAttention } from "./task-status";
+import EmployeeChat from "./EmployeeChat.vue";
+import { clearChatCache, pruneChatCache } from "./chat-cache.js";
+import { mergeMessages } from "./chat-history.js";
+import { markSeen, seenSeq } from "./seen.js";
+import EmployeeHeader from "./EmployeeHeader.vue";
+import WorkPanel from "./WorkPanel.vue";
+import AppSidebar from "./AppSidebar.vue";
+import PageHeader from "./PageHeader.vue";
+import ThemeSwitch from "./ThemeSwitch.vue";
+import Icon from "./Icon.vue";
+import GlobalCommandPalette from "./GlobalCommandPalette.vue";
+import { attachmentPayload, isImage, isUploadAborted, readAttachments, setUploadCsrf, useAttachmentInput } from "./attachments.js";
+import { setPreviewCsrf } from "./export-meta.js";
+import { mentionSignature } from "./markdown.js";
+import { clearAllOutboxes, useOutbox } from "./use-outbox.js";
+import { useStickBottom } from "./use-stick-bottom.js";
+import { openImageLightbox } from "./image-lightbox.js";
+import { hasActionModifier, isImeEvent } from "./mention.js";
+import { useUnread } from "./unread.js";
+import { ADMIN_PAGES, EMPLOYEE_TABS, parseRoute, formatRoute } from "./router.js";
+
+const SettingsView = defineVaporAsyncComponent(() => import("./SettingsView.vue"));
+const WorkspaceFilesView = defineVaporAsyncComponent(() => import("./WorkspaceFilesView.vue"));
+const ClientAuthorization = defineVaporAsyncComponent(() => import("./ClientAuthorization.vue"));
+const TokenStatsView = defineVaporAsyncComponent(() => import("./TokenStatsView.vue"));
+const ConversationTimeline = defineVaporAsyncComponent(() => import("./ConversationTimeline.vue"));
+const ExperiencesView = defineVaporAsyncComponent(() => import("./ExperiencesView.vue"));
+const EmployeeSessionView = defineVaporAsyncComponent(() => import("./EmployeeSessionView.vue"));
+const EmployeeTasks = defineVaporAsyncComponent(() => import("./EmployeeTasks.vue"));
+const EmployeeSchedule = defineVaporAsyncComponent(() => import("./EmployeeSchedule.vue"));
+const EmployeeThoughts = defineVaporAsyncComponent(() => import("./EmployeeThoughts.vue"));
+const EmployeeMemories = defineVaporAsyncComponent(() => import("./EmployeeMemories.vue"));
+const EmployeeCapabilities = defineVaporAsyncComponent(() => import("./EmployeeCapabilities.vue"));
+const EmployeeSettings = defineVaporAsyncComponent(() => import("./EmployeeSettings.vue"));
+const EmployeeSummonOverlay = defineVaporAsyncComponent(() => import("./EmployeeSummonOverlay.vue"));
+const GroupChat = defineVaporAsyncComponent(() => import("./GroupChat.vue"));
+const DebugSessions = defineVaporAsyncComponent(() => import("./DebugSessions.vue"));
+const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
+const Accounts = defineVaporAsyncComponent(() => import("./Accounts.vue"));
 const confirm = window.confirm.bind(window);
 // Keep the request in the URL across login and reload; the verifier remains exclusively in the client.
 const clientAuthorization = ref(new URL(window.location.href).searchParams.get("client_authorization") || "");
@@ -82,7 +92,17 @@ async function openNavigation() {
   (navigation.value?.querySelector(".close-navigation") || navigation.value?.querySelector("button"))?.focus();
 }
 provide("openNavigation", openNavigation);
-provide("mentions", { people: computed(() => employees.value.map((e) => ({ id: e.id, name: e.name }))), open: (id) => { if (employees.value.some((e) => e.id === id)) void chooseEmployee(id); } });
+let cachedMentionSig = "";
+let cachedMentionPeople = [];
+const mentionPeople = computed(() => {
+  const next = employees.value.map((e) => ({ id: e.id, name: e.name }));
+  const sig = mentionSignature(next);
+  if (sig === cachedMentionSig) return cachedMentionPeople;
+  cachedMentionSig = sig;
+  cachedMentionPeople = next;
+  return next;
+});
+provide("mentions", { people: mentionPeople, open: (id) => { if (employees.value.some((e) => e.id === id)) void chooseEmployee(id); } });
 function navigationKey(event) {
   if (!navigationOpen.value) return;
   if (event.key === "Escape") {
@@ -111,35 +131,48 @@ onMounted(() => {
     full = window.matchMedia("(min-width: 1100px)"),
     wideMedia = window.matchMedia("(min-width: 1280px)"),
     viewport = window.visualViewport;
-  const layout = () => {
+  let layoutRaf = 0;
+  let lastAppHeight = "";
+  let lastAppTop = "";
+  const applyLayout = () => {
+    layoutRaf = 0;
     narrow.value = media.matches;
     wide.value = wideMedia.matches;
     if (full.matches) closeNavigation();
     if (!viewport || viewport.scale === 1) {
-      document.documentElement.style.setProperty(
-        "--app-height",
-        `${viewport?.height || window.innerHeight}px`,
-      );
-      document.documentElement.style.setProperty(
-        "--app-top",
-        `${viewport?.offsetTop || 0}px`,
-      );
+      const nextHeight = `${Math.round(viewport?.height || window.innerHeight)}px`;
+      const nextTop = `${Math.round(viewport?.offsetTop || 0)}px`;
+      if (nextHeight !== lastAppHeight) {
+        lastAppHeight = nextHeight;
+        document.documentElement.style.setProperty("--app-height", nextHeight);
+      }
+      if (nextTop !== lastAppTop) {
+        lastAppTop = nextTop;
+        document.documentElement.style.setProperty("--app-top", nextTop);
+      }
     }
   };
-  layout();
-  media.addEventListener("change", layout);
-  full.addEventListener("change", layout);
-  wideMedia.addEventListener("change", layout);
-  window.addEventListener("resize", layout);
-  viewport?.addEventListener("resize", layout);
-  viewport?.addEventListener("scroll", layout);
+  const scheduleLayout = () => {
+    if (layoutRaf) return;
+    if (typeof requestAnimationFrame === "function") layoutRaf = requestAnimationFrame(applyLayout);
+    else applyLayout();
+  };
+  applyLayout();
+  media.addEventListener("change", scheduleLayout);
+  full.addEventListener("change", scheduleLayout);
+  wideMedia.addEventListener("change", scheduleLayout);
+  window.addEventListener("resize", scheduleLayout, { passive: true });
+  viewport?.addEventListener("resize", scheduleLayout, { passive: true });
+  viewport?.addEventListener("scroll", scheduleLayout, { passive: true });
   onBeforeUnmount(() => {
-    media.removeEventListener("change", layout);
-    full.removeEventListener("change", layout);
-    wideMedia.removeEventListener("change", layout);
-    window.removeEventListener("resize", layout);
-    viewport?.removeEventListener("resize", layout);
-    viewport?.removeEventListener("scroll", layout);
+    if (layoutRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(layoutRaf);
+    layoutRaf = 0;
+    media.removeEventListener("change", scheduleLayout);
+    full.removeEventListener("change", scheduleLayout);
+    wideMedia.removeEventListener("change", scheduleLayout);
+    window.removeEventListener("resize", scheduleLayout);
+    viewport?.removeEventListener("resize", scheduleLayout);
+    viewport?.removeEventListener("scroll", scheduleLayout);
     document.documentElement.style.removeProperty("--app-height");
     document.documentElement.style.removeProperty("--app-top");
   });
@@ -173,17 +206,34 @@ const authenticated = ref(false),
 watch(view, closeNavigation);
 const ALERT_DISMISS_MS = 6000;
 let noticeTimer, errorTimer, employeeErrorTimer;
+let errorToastHovered = false;
+function scheduleErrorDismiss(text = error.value) {
+  clearTimeout(errorTimer);
+  errorTimer = undefined;
+  if (text && authenticated.value && !errorToastHovered) {
+    errorTimer = setTimeout(() => { if (error.value === text) error.value = ""; }, ALERT_DISMISS_MS);
+  }
+}
+function pauseErrorToast() {
+  errorToastHovered = true;
+  clearTimeout(errorTimer);
+  errorTimer = undefined;
+}
+function resumeErrorToast() {
+  errorToastHovered = false;
+  scheduleErrorDismiss();
+}
 watch(notice, (text) => {
   clearTimeout(noticeTimer);
   if (text) noticeTimer = setTimeout(() => { if (notice.value === text) notice.value = ""; }, ALERT_DISMISS_MS);
 });
 watch(error, (text) => {
-  clearTimeout(errorTimer);
-  if (text && authenticated.value) errorTimer = setTimeout(() => { if (error.value === text) error.value = ""; }, ALERT_DISMISS_MS);
+  scheduleErrorDismiss(text);
 });
-const sessions = ref([]),
+// Large read-only lists use shallowRef (was: const sessions = ref([])).
+const sessions = shallowRef([]),
   current = ref(null),
-  messages = ref([]),
+  messages = shallowRef([]),
   newFrom = ref(0),
   sessionLoading = ref(false),
   folds = ref([]),
@@ -229,10 +279,10 @@ const employee = ref({
   workRailOpen = ref(false),
   employeeMenu = ref(null),
   debugRevision = ref(0),
-  employees = ref([]),
+  employees = shallowRef([]),
   selectedEmployee = ref(""),
   // 群聊: the viewer's groups (sidebar), the open one ("" with view "group" = the create form) and its live revision.
-  groups = ref([]),
+  groups = shallowRef([]),
   selectedGroup = ref(""),
   selectedGroupTask = ref(null),
   groupRevision = ref(0),
@@ -244,7 +294,12 @@ const employee = ref({
   newEmployeeInstruction = ref(""),
   employeeSession = ref(""),
   employeeSessionVersion = ref(0),
+  employeeChatVersion = ref(0),
+  employeeScheduleVersion = ref(0),
   thoughtsRevision = ref(0),
+  employeeFinishedLimit = ref(50),
+  employeeIncludeAllTasks = ref(false),
+  loadingMoreHistory = ref(false),
   employeeError = ref(""),
   taskText = ref(""),
   memoryText = ref(""),
@@ -253,7 +308,7 @@ const employee = ref({
   activeTaskCount = ref(null);
 watch(selectedEmployee, () => { workRailOpen.value = false; });
 watch(employeeTab, (tab, previous) => {
-  if (user.value && selectedEmployee.value && (tab === "tasks") !== (previous === "tasks")) void refreshEmployee();
+  if (user.value && selectedEmployee.value && (typeof routeReady === "undefined" || routeReady) && tab === "tasks" && previous !== "tasks") void refreshEmployee(false, { skipList: true });
 });
 watch(employeeError, (text) => {
   clearTimeout(employeeErrorTimer);
@@ -277,6 +332,32 @@ let eventsSocket,
   sessionRequest = 0,
   employeeRefreshTimer;
 const EVENT_SILENCE_MS = 75000;
+const visitedEmployeeTabs = ref(new Set(["chat"]));
+function markEmployeeTabVisited(tab) {
+  if (!tab || tab === "browser" || visitedEmployeeTabs.value.has(tab)) return;
+  const next = new Set(visitedEmployeeTabs.value);
+  next.add(tab);
+  visitedEmployeeTabs.value = next;
+}
+function resetEmployeeVisitedTabs(initialTab = employeeTab.value) {
+  visitedEmployeeTabs.value = new Set(initialTab && initialTab !== "browser" ? [initialTab] : []);
+}
+watch(employeeTab, (tab) => { markEmployeeTabVisited(tab); }, { immediate: true });
+watch(selectedEmployee, () => { resetEmployeeVisitedTabs(employeeTab.value); });
+
+const paletteOpen = ref(false);
+const takeoverRequests = ref([]);
+function enqueueTakeover(req) {
+  if (!req?.id || takeoverRequests.value.some((item) => item.id === req.id)) return;
+  takeoverRequests.value = [...takeoverRequests.value, { ...req, busy: false }];
+}
+function resolveTakeover(req, accepted) {
+  if (!req || req.busy) return;
+  req.busy = true;
+  takeoverRequests.value = takeoverRequests.value.filter((item) => item.id !== req.id);
+  background(api("/employee/takeover", "POST", { id: req.id, accepted: !!accepted }));
+  toast(accepted ? "已允许热心市民控制 Chrome" : "已拒绝接管 Chrome 请求");
+}
 const isRunning = computed(
   () => current.value && running.value[current.value.id],
 );
@@ -312,13 +393,34 @@ const conversationTitle = computed(
 const catalogModels = ref([]);
 const browserAssistTarget = ref(null);
 let browserAssistSeq = 0;
-async function loadModels() {
+let modelsLoaded = false;
+let modelsInFlight = null;
+async function loadModels(force = false) {
   if (!isAdmin.value) {
     catalogModels.value = [];
+    modelsLoaded = false;
     return;
   }
-  catalogModels.value = await api("/providers/models");
+  if (modelsLoaded && !force) return;
+  if (modelsInFlight && !force) return modelsInFlight;
+  const req = api("/providers/models")
+    .then((list) => {
+      if (isAdmin.value) {
+        catalogModels.value = list;
+        modelsLoaded = true;
+      }
+    })
+    .finally(() => {
+      if (modelsInFlight === req) modelsInFlight = null;
+    });
+  modelsInFlight = req;
+  return req;
 }
+watch([view, isAdmin, authenticated], ([nextView, admin, authed]) => {
+  if (authed && admin && nextView === "settings" && !modelsLoaded) {
+    background(loadModels());
+  }
+}, { immediate: true });
 let activityAt = Date.now(),
   presenceTimer,
   presenceActive = false,
@@ -361,6 +463,22 @@ function startPresence() {
   schedulePresence();
 }
 onBeforeUnmount(stopPresence);
+const employeeTaskById = computed(() => {
+  const map = new Map();
+  for (const task of employee.value.tasks || []) {
+    if (task?.id) map.set(task.id, task);
+  }
+  return map;
+});
+const paletteTasks = computed(() => {
+  const empId = employee.value.id || selectedEmployee.value || "";
+  const empName = employee.value.name || "";
+  return (employee.value.tasks || []).map((task) => ({
+    ...task,
+    employeeId: task.employeeId || empId,
+    employeeName: task.employeeName || empName,
+  }));
+});
 const activeTasks = computed(() =>
   (employee.value.tasks || []).filter((t) => !ended(t.status)),
 );
@@ -441,13 +559,22 @@ function date(at) {
 function isChatSend(path, method, data) {
   return method === "POST" && /^\/employees\/[^/]+\/messages$/.test(path) && !!data?.clientMessageId;
 }
-async function httpApi(path, method = "GET", data) {
+async function httpApi(path, method = "GET", data, options) {
   let response, result, timer;
+  const callerSignal = options?.signal;
+  const timeout = options?.timeout ?? (path === "/events" ? 15000 : path === "/employee/activity" ? 8000 : (method === "GET" || isChatSend(path, method, data)) ? 30000 : 0);
+  // Older mobile WebViews support AbortController but not AbortSignal.timeout / AbortSignal.any.
+  const controller = (timeout || callerSignal) ? new AbortController() : undefined;
+  const onCallerAbort = () => controller?.abort();
   try {
-    const timeout = path === "/events" ? 15000 : path === "/employee/activity" ? 8000 : (method === "GET" || isChatSend(path, method, data)) ? 30000 : 0;
-    // Older mobile WebViews support AbortController but not AbortSignal.timeout.
-    const controller = timeout ? new AbortController() : undefined;
-    if (controller) timer = setTimeout(() => controller.abort(), timeout);
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller?.abort();
+        throw Object.assign(Error("请求已取消"), { aborted: true, name: "AbortError" });
+      }
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    if (controller && timeout) timer = setTimeout(() => controller.abort(), timeout);
     response = await fetch(`/api${path}`, {
       method,
       credentials: "same-origin",
@@ -462,10 +589,14 @@ async function httpApi(path, method = "GET", data) {
     });
     if (response.status === 401 && authenticated.value) resetLogin();
     result = await response.json();
-  } catch {
+  } catch (err) {
+    if (callerSignal?.aborted || err?.aborted) {
+      throw Object.assign(Error("请求已取消"), { aborted: true, name: "AbortError" });
+    }
     throw Object.assign(Error("网络暂时不可用，请稍后重试"), { network: true, status: response?.status });
   } finally {
     clearTimeout(timer);
+    if (callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
   }
   if (!response.ok)
     throw Object.assign(Error(
@@ -481,15 +612,18 @@ const inspectedSession = computed(() => view.value === "debug" ? pageSub.value :
 const inspectedModel = ref("");
 watch(inspectedSession, () => { inspectedModel.value = ""; }, { flush: "sync" });
 // Token streams and per-tool detail are pushed only for the conversations on screen.
-const subscribedSessions = computed(() => [...new Set([current.value?.id, employee.value?.chatSession, inspectedSession.value].filter(Boolean))]);
+// EmployeeChat renders persisted messages (not raw STREAM deltas), so exclude employee.chatSession.
+const subscribedSessions = computed(() => [...new Set([current.value?.id, inspectedSession.value].filter(Boolean))]);
+let subscribedKey = "";
+let subscribeSeq = 0;
 // All API calls are plain HTTP; the SSE stream only pushes events.
-function api(path, method = "GET", data) {
-  return httpApi(path, method, data);
+function api(path, method = "GET", data, options) {
+  return httpApi(path, method, data, options);
 }
 function dispatchEvent(value) {
   eventQueue = eventQueue
     .then(() => handleEvent(value))
-    .catch((e) => { if (!e.network) error.value = e.message; });
+    .catch((e) => { if (!e.network && !e.aborted) error.value = e.message; });
 }
 function reconnectEvents(generation) {
   if (generation !== eventGeneration || closed || !authenticated.value) return;
@@ -500,12 +634,44 @@ function reconnectEvents(generation) {
     if (generation === eventGeneration) connectEvents();
   }, delay);
 }
+function syncEventSubscriptions() {
+  if (!eventsReady || !eventsSocket || closed || !authenticated.value) return;
+  const ids = subscribedSessions.value;
+  const key = ids.join(",");
+  if (key === subscribedKey) return;
+  const generation = eventGeneration;
+  const channel = eventsSocket.channel;
+  if (!channel) {
+    connectEvents();
+    return;
+  }
+  const seq = ++subscribeSeq;
+  subscribedKey = key;
+  void httpApi("/events/subscribe", "POST", { channel, sessions: ids })
+    .then(() => {
+      if (generation === eventGeneration && eventsReady && subscribedSessions.value.join(",") !== subscribedKey) {
+        syncEventSubscriptions();
+      }
+    })
+    .catch((e) => {
+      if (generation !== eventGeneration || seq !== subscribeSeq || closed || !authenticated.value) return;
+      if (e?.status === 401) {
+        resetLogin();
+        return;
+      }
+      if (e?.status === 403) return;
+      // 404 (channel closed) or transient error: fall back to full reconnect with since cursor.
+      subscribedKey = "";
+      connectEvents();
+    });
+}
 function connectEvents() {
   if (closed || !authenticated.value || navigator.onLine === false) return;
   const generation = ++eventGeneration;
   clearTimeout(eventReconnect);
   clearTimeout(eventsWatchdog);
   eventsReady = false;
+  subscribedKey = "";
   eventsSocket?.close();
   void httpApi("/events", "POST", {})
     .then(({ ticket }) => {
@@ -555,10 +721,10 @@ function openEventSocket(url, generation) {
       eventsReady = true;
       eventsWasConnected = true;
       readyAt = Date.now();
-      // 订阅会话变了就带新票据重开车道 0（since 游标不动，服务端按它补发）。
-      if (subscribedSessions.value.join(",") !== (url.searchParams.get("sessions") || "")) {
-        connectEvents();
-        return;
+      subscribedKey = url.searchParams.get("sessions") || "";
+      // 订阅会话变了就原地 POST /api/events/subscribe 更新（0 重连切换；404/失败回退重连）。
+      if (subscribedSessions.value.join(",") !== subscribedKey) {
+        syncEventSubscriptions();
       }
       // Missed events were replayed in order; only a page outside the replay window reloads its state.
       if (reconnect && !value.replayed)
@@ -569,10 +735,12 @@ function openEventSocket(url, generation) {
           if (current.value) await refreshCurrent();
           if (view.value === "employee" && !employeeSession.value) await loadEmployee(true);
           employeeSessionVersion.value++;
+          if (typeof employeeChatVersion !== "undefined") employeeChatVersion.value++;
+          if (typeof employeeScheduleVersion !== "undefined") employeeScheduleVersion.value++;
         })().catch((e) => {
           if (generation !== eventGeneration) return;
           if (e.network) ws.close();
-          else error.value = e.message;
+          else if (!e.aborted) error.value = e.message;
         });
       return;
     }
@@ -592,6 +760,7 @@ function openEventSocket(url, generation) {
   ws.onclose = (event) => {
     if (generation !== eventGeneration) return;
     eventsReady = false;
+    subscribedKey = "";
     clearTimeout(eventsWatchdog);
     if (event.code === 4401) {
       resetLogin();
@@ -609,8 +778,7 @@ function openEventSocket(url, generation) {
 }
 watch(subscribedSessions, (ids, previous) => {
   if (ids.join(",") === previous?.join(",")) return;
-  // 订阅会话变了就重开车道 0：connectEvents 先关掉旧流、重新拿票据，并带上当前 since 游标。
-  if (eventsReady) connectEvents();
+  if (eventsReady) syncEventSubscriptions();
 });
 function recoverEvents() {
   if (document.hidden || !authenticated.value || closed) return;
@@ -630,14 +798,15 @@ async function attempt(fn) {
   try {
     return await fn();
   } catch (e) {
+    if (e?.aborted) return;
     error.value = e.message;
   }
 }
 function toast(text) {
   notice.value = text;
 }
-async function bootstrap() {
-  const [b] = await Promise.all([api("/bootstrap"), loadGroups()]);
+function applyBootstrapData(b) {
+  if (!b) return;
   sessions.value = (b.sessions || []).filter((session) => !session.taskId);
   running.value = b.running || {};
   onlineClients.value = b.clients || [];
@@ -646,10 +815,30 @@ async function bootstrap() {
   user.value = { ...b.user, avatar: b.avatar || "", cloudIsolated: b.cloudIsolated };
   if (b.cloudError) error.value = b.cloudError;
   if (!project.value || (b.cloudIsolated && project.value !== b.cwd && !project.value.startsWith(b.cwd + "/"))) project.value = b.cwd;
+}
+function applyGroupsData(list) {
+  groups.value = (list || []).map((row) => shallowReactive({ ...row }));
+}
+function applyEmployeesData(list) {
+  const rows = list || [];
+  if (user.value?.id) void pruneChatCache(user.value.id, rows.map((entry) => entry.id));
+  employees.value = rows.map((row) => shallowReactive({ ...row }));
+  activeTaskCount.value = rows.reduce((count, item) => count + (item.activeTasks || 0), 0);
+}
+async function refreshEmployeeList() {
+  if (!user.value) return;
+  const owner = user.value.id;
+  const list = await api("/employees");
+  if (user.value?.id !== owner) return;
+  applyEmployeesData(list);
+}
+async function bootstrap() {
+  const [b] = await Promise.all([api("/bootstrap"), loadGroups()]);
+  applyBootstrapData(b);
   return b;
 }
 async function loadGroups() {
-  try { groups.value = await api("/groups"); } catch (e) { if (!e.network) error.value = e.message; }
+  try { applyGroupsData(await api("/groups")); } catch (e) { if (!e.network && !e.aborted) error.value = e.message; }
 }
 function openGroup(id = "", task = null) {
   selectedGroup.value = id;
@@ -672,22 +861,97 @@ async function enter(result) {
   setPreviewCsrf(result.csrfToken);
   closed = false;
   authenticated.value = true;
-  void connectEvents();
-  const modelsPromise = loadModels();
-  await bootstrap();
-  if (isAdmin.value) startPresence();
-  // Open the page in the address bar: an employee link is checked against the visible list by loadEmployee.
-  const route = parseRoute(window.location.href);
+
+  // Parse the target route first so we only fetch what the landing view needs.
+  let route = parseRoute(window.location.href);
   routeReady = false;
-  if (route.employee) selectedEmployee.value = route.employee;
-  await Promise.all([modelsPromise, refreshEmployee()]);
-  await applyRoute(route);
   try {
     const pending = JSON.parse(
       sessionStorage.getItem("vega:provider-login:" + user.value.id) || "null",
     );
-    if (isAdmin.value && pending?.expires > Date.now()) view.value = "settings";
+    if (isAdmin.value && pending?.expires > Date.now()) route = { view: "settings" };
   } catch {}
+
+  // Single-RTT /api/auth/me?bootstrap=1 provides bootstrap, employees & groups; fall back if missing.
+  const missing = [];
+  if (result.bootstrap) applyBootstrapData(result.bootstrap);
+  else missing.push(api("/bootstrap").then(applyBootstrapData));
+  if (Array.isArray(result.groups)) applyGroupsData(result.groups);
+  else missing.push(loadGroups());
+  if (Array.isArray(result.employees)) applyEmployeesData(result.employees);
+  else missing.push(refreshEmployeeList());
+  if (missing.length) await Promise.all(missing);
+
+  if (isAdmin.value) startPresence();
+
+  if (route.view === "group" && route.group && !groups.value.some((g) => g.id === route.group)) route = { view: "employee" };
+  if (ADMIN_PAGES.includes(route.view) && !isAdmin.value) route = { view: "employee" };
+  if (route.view === "settings" && ((!isAdmin.value && route.sub && !["vault", "external-mcp", "principles", "triggers"].includes(route.sub)) || (route.sub === "triggers" && !canExecute.value))) route = { view: "settings" };
+
+  const defaultEmpId = employees.value[0]?.id || "";
+  if (route.view === "employee" && !route.creating) {
+    const id = employees.value.some((e) => e.id === route.employee) ? route.employee : defaultEmpId;
+    selectedEmployee.value = id;
+    creatingEmployee.value = false;
+    view.value = "employee";
+    if (id) {
+      prepareEmployee(id);
+      if (route.session) {
+        employeeSession.value = route.session;
+        employeeTab.value = "chat";
+      } else if (route.task) {
+        employeeSession.value = "";
+        employeeTaskFocus.value = route.task;
+        employeeTab.value = "tasks";
+      } else {
+        employeeSession.value = "";
+        employeeTaskFocus.value = "";
+        employeeTab.value = route.tab && EMPLOYEE_TABS.includes(route.tab) ? route.tab : "chat";
+      }
+      resetEmployeeVisitedTabs(employeeTab.value);
+    }
+  } else {
+    selectedEmployee.value = defaultEmpId;
+    if (route.view === "group") {
+      openGroup(route.group, route.groupTask);
+    } else if (route.view === "chat") {
+      view.value = "chat";
+      if (!route.session || !sessions.value.some((s) => s.id === route.session)) current.value = null;
+    } else if (route.view === "employee" && route.creating && canExecute.value) {
+      creatingEmployee.value = true;
+      employeeSession.value = "";
+      view.value = "employee";
+    } else {
+      view.value = route.view;
+    }
+  }
+  setPageTab(route.sub);
+
+  // Base data & landing view are ready: release splash immediately so EmployeeChat/GroupChat can paint from IDB.
+  authChecking.value = false;
+
+  // Fetch only the landing view's detail concurrently (non-employee routes never block on refreshEmployee).
+  let detailPromise = Promise.resolve();
+  if (route.view === "chat" && route.session) {
+    const session = sessions.value.find((s) => s.id === route.session);
+    if (session) detailPromise = attempt(() => selectSession(session));
+  } else if (route.view === "employee" && !creatingEmployee.value && selectedEmployee.value && !employeeSession.value) {
+    const landingId = selectedEmployee.value;
+    detailPromise = refreshEmployee(false, { skipList: true }).then(async () => {
+      if (selectedEmployee.value !== landingId || view.value !== "employee") return;
+      if (route.task) {
+        await openEmployeeTask(route.task);
+      } else if (route.tab && !employeeTabs.value.some(([tab]) => tab === employeeTab.value)) {
+        employeeTab.value = "chat";
+        resetEmployeeVisitedTabs("chat");
+      }
+    });
+  }
+
+  // First subscribedSessions is now settled for the landing route — open a single SSE stream.
+  void connectEvents();
+
+  await detailPromise;
   routeReady = true;
   syncRoute(true);
   closed = false;
@@ -713,6 +977,10 @@ async function login() {
 }
 function resetLogin() {
   routeReady = false;
+  if (typeof clearAllOutboxes === "function") clearAllOutboxes();
+  if (typeof sessionFetchController !== "undefined") { sessionFetchController?.abort(); sessionFetchController = null; }
+  if (typeof employeeFetchController !== "undefined") { employeeFetchController?.abort(); employeeFetchController = null; }
+  if (typeof cancelUpload === "function") cancelUpload();
   void clearChatCache(user.value?.id);
   employeeLoadVersion++;
   try {
@@ -720,10 +988,16 @@ function resetLogin() {
     sessionStorage.removeItem("vega:session:" + user.value?.id);
   } catch {}
   closeNavigation();
+  if (typeof paletteOpen !== "undefined") paletteOpen.value = false;
+  if (typeof takeoverRequests !== "undefined") takeoverRequests.value = [];
+  if (typeof errorToastHovered !== "undefined") errorToastHovered = false;
   summonedEmployee.value = null;
   clientListReady.value = false;
   stopPresence();
   clearTimeout(employeeRefreshTimer);
+  employeeRefreshTimer = undefined;
+  if (typeof employeeRefreshPending !== "undefined") employeeRefreshPending = false;
+  if (typeof employeeRefreshSkipList !== "undefined") employeeRefreshSkipList = true;
   closed = true;
   eventGeneration++;
   clearTimeout(eventReconnect);
@@ -733,6 +1007,8 @@ function resetLogin() {
   eventsReady = false;
   eventsWasConnected = false;
   eventCursor = "";
+  if (typeof subscribedKey !== "undefined") subscribedKey = "";
+  if (typeof subscribeSeq !== "undefined") subscribeSeq++;
   authenticated.value = false;
   user.value = null;
   csrfToken.value = "";
@@ -750,8 +1026,14 @@ function resetLogin() {
   running.value = {};
   config.value = {};
   catalogModels.value = [];
+  if (typeof modelsLoaded !== "undefined") modelsLoaded = false;
+  if (typeof modelsInFlight !== "undefined") modelsInFlight = null;
   activeTaskCount.value = null;
   employeeTab.value = "chat";
+  if (typeof resetEmployeeVisitedTabs === "function") resetEmployeeVisitedTabs("chat");
+  if (typeof employeeFinishedLimit !== "undefined") employeeFinishedLimit.value = 50;
+  if (typeof employeeIncludeAllTasks !== "undefined") employeeIncludeAllTasks.value = false;
+  if (typeof loadingMoreHistory !== "undefined") loadingMoreHistory.value = false;
   creatingEmployee.value = false;
   newEmployeeName.value = "";
   newEmployeeInstruction.value = "";
@@ -768,6 +1050,9 @@ function resetLogin() {
   employeeEvent.value = null;
   employeeComposers.value = {};
   employeeError.value = "";
+  if (typeof revokeChatPreviews === "function") {
+    for (const item of drafts.values()) revokeChatPreviews(item?.attachments);
+  }
   drafts.clear();
   restoreDraft();
   view.value = "chat";
@@ -785,7 +1070,7 @@ onMounted(() => {
 });
 async function checkAuth(delay = 1000) {
   try {
-    const result = await api("/auth/me");
+    const result = await api("/auth/me?bootstrap=1");
     setupRequired.value = result.setupRequired;
     if (result.user) await attempt(() => enter(result));
     authChecking.value = false;
@@ -800,12 +1085,52 @@ async function checkAuth(delay = 1000) {
   }
 }
 onBeforeUnmount(() => window.removeEventListener("popstate", routeChanged));
+let sessionFetchController = null;
+const chatScroll = useStickBottom(transcript);
+const {
+  showJumpButton: chatShowJumpButton,
+  unreadCount: chatUnreadCount,
+  jumpToBottom: jumpChatToBottom,
+} = chatScroll;
+const chatOutbox = useOutbox({
+  key: () => (current.value?.id ? "chat:" + current.value.id : ""),
+  readonly: () => !canWriteCurrent.value,
+  canSend: () => authenticated.value && !!csrfToken.value,
+  send: async (entry) => {
+    const id = entry.sessionId;
+    const path = running.value[id] ? "steer" : "messages";
+    return await api(`/sessions/${id}/${path}`, "POST", entry.payload);
+  },
+  onSent: async (entry, result, ctx) => {
+    if (current.value?.id === entry.sessionId) {
+      if (result?.id && result.id !== entry.sessionId) {
+        await Promise.all([bootstrap(), selectSession({ id: result.id })]);
+      } else {
+        await refreshCurrent();
+      }
+      await scrollBottom();
+    }
+    const bucket = chatOutbox.store.bucket(ctx.key);
+    const idx = bucket.items.indexOf(entry);
+    if (idx >= 0) {
+      bucket.items.splice(idx, 1);
+      if (typeof revokeChatPreviews === "function") revokeChatPreviews(entry._previews);
+    }
+  },
+  onError: (err) => {
+    if (err && !err.aborted) error.value = err.message;
+  },
+});
+const { items: chatOutboxItems } = chatOutbox;
 async function selectSession(session) {
   if (session.taskId) {
     openEmployee(session.id);
     return;
   }
   const request = ++sessionRequest;
+  sessionFetchController?.abort();
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  sessionFetchController = controller;
   closeNavigation();
   current.value = session;
   // 「新」分界：记住进来之前看到的位置，之后到达的算新消息。
@@ -823,7 +1148,7 @@ async function selectSession(session) {
   view.value = "chat";
   sessionLoading.value = true;
   try {
-    const v = await api(`/sessions/${session.id}`);
+    const v = await api(`/sessions/${session.id}?limit=60`, "GET", undefined, controller ? { signal: controller.signal } : undefined);
     if (request !== sessionRequest) return;
     current.value = v.session;
     messages.value = v.messages || [];
@@ -831,7 +1156,10 @@ async function selectSession(session) {
     contextBudget.value = v.context;
     fireState.value = v.fire;
     running.value[session.id] = v.running;
-    await scrollBottom();
+    await scrollBottom({ force: true });
+  } catch (e) {
+    if (e?.aborted) return;
+    throw e;
   } finally {
     if (request === sessionRequest) sessionLoading.value = false;
   }
@@ -846,6 +1174,7 @@ async function removeSession(s) {
   if (!confirm("删除该会话及其 Stage 和消息？此操作不可撤销。")) return;
   await attempt(async () => {
     await api(`/sessions/${s.id}`, "DELETE");
+    if (typeof chatOutbox !== "undefined") chatOutbox.store.clear("chat:" + s.id);
     let selected = current.value;
     const seen = new Set();
     while (selected && !seen.has(selected.id) && selected.id !== s.id) {
@@ -853,6 +1182,7 @@ async function removeSession(s) {
       selected = sessions.value.find((item) => item.id === selected.stageSource);
     }
     if (selected?.id === s.id) {
+      if (typeof sessionFetchController !== "undefined") { sessionFetchController?.abort(); sessionFetchController = null; }
       current.value = null;
       sessionRequest++;
       messages.value = [];
@@ -873,16 +1203,15 @@ async function send() {
   if (sending.value || (!draft.value.trim() && !attachments.value.length))
     return;
   if (uploading.value) return;
-  sending.value = true;
   const pending = composer.value,
     items = [...pending.attachments],
-    body = { text: pending.text, ...attachmentPayload(items) },
+    payload = { text: pending.text, ...attachmentPayload(items) },
     account = csrfToken.value,
     request = sessionRequest;
   let session = current.value;
-  void scrollBottom();
-  await attempt(async () => {
-    if (!session) {
+  if (!session) {
+    sending.value = true;
+    await attempt(async () => {
       session = await api("/sessions", "POST", { cwd: project.value });
       if (csrfToken.value !== account) return;
       drafts.set(session.id, pending);
@@ -890,75 +1219,124 @@ async function send() {
       if (!current.value && request === sessionRequest)
         await Promise.all([bootstrap(), selectSession(session)]);
       else await bootstrap();
-    }
-    if (csrfToken.value !== account) return;
-    const id = session.id;
-    const path = running.value[id] ? "steer" : "messages";
-    const result = await api(`/sessions/${id}/${path}`, "POST", body);
-    if (csrfToken.value !== account) return;
-    if (pending.text === body.text && pending.attachments.length === items.length &&
-        pending.attachments.every((item, i) => item === items[i])) {
-      pending.text = "";
-      pending.attachments = [];
-    }
-    if (current.value?.id !== id) return;
-    if (result.id && result.id !== id) {
-      await Promise.all([bootstrap(), selectSession({ id: result.id })]);
-    } else {
-      await refreshCurrent();
-    }
-    await scrollBottom();
-  });
-  sending.value = false;
+    });
+    sending.value = false;
+    if (!session || csrfToken.value !== account) return;
+  }
+  const id = session.id;
+  // Clear composer immediately for 0ms optimistic enqueue; outbox owns retries & preview cleanup.
+  pending.text = "";
+  pending.attachments = [];
+  const optimisticImages = items.filter(isImage).map((item) => ({
+    name: item.name,
+    mime: item.mime,
+    data: item.data,
+    previewUrl: item.previewUrl || "",
+  }));
+  const optimisticFiles = items.filter((item) => !isImage(item)).map((item) => ({
+    name: item.name,
+    size: item.size,
+    mime: item.mime,
+    url: item.url,
+    blobId: item.blobId,
+  }));
+  void scrollBottom({ force: true });
+  try {
+    void chatOutbox.enqueue({
+      sessionId: id,
+      text: payload.text,
+      images: optimisticImages,
+      files: optimisticFiles,
+      payload,
+      _previews: items,
+      afterSeq: messages.value.at(-1)?.seq || 0,
+    });
+  } catch (e) {
+    error.value = e.message;
+  }
 }
+let chatComposing = false;
+let chatCompositionGuardUntil = 0;
+function onChatCompositionStart() { chatComposing = true; }
+function onChatCompositionEnd() { chatComposing = false; chatCompositionGuardUntil = Date.now() + 50; }
 function messageKey(event) {
   if (
     event.key !== "Enter" ||
-    event.isComposing ||
-    event.keyCode === 229 ||
+    chatComposing ||
+    isImeEvent(event, chatCompositionGuardUntil) ||
     event.shiftKey ||
-    event.ctrlKey ||
-    event.metaKey ||
-    event.altKey
+    hasActionModifier(event)
   )
     return;
   if (narrow.value || window.matchMedia("(pointer: coarse)").matches) return;
   event.preventDefault();
   void send();
 }
-const { uploading, upload, paste } = useAttachmentInput(async (picked) => {
+const {
+  uploading,
+  progress: uploadProgress,
+  queuedCount: uploadQueuedCount,
+  dragging: chatDragging,
+  upload,
+  paste,
+  dragenter: chatDragEnter,
+  dragover: chatDragOver,
+  dragleave: chatDragLeave,
+  drop: chatDrop,
+  cancelUpload,
+  remove: removeChatAttachment,
+  revokeAll: revokeChatPreviews,
+} = useAttachmentInput(async (picked, { signal, onProgress } = {}) => {
   const target = composer.value,
     id = current.value?.id || "",
     account = csrfToken.value;
   await attempt(async () => {
-    const items = await readAttachments(picked, target.attachments);
-    if (csrfToken.value !== account || drafts.get(id) !== target) return;
-    target.attachments.push(...items);
+    try {
+      const items = await readAttachments(picked, target.attachments, { signal, onProgress });
+      if (csrfToken.value !== account || drafts.get(id) !== target) {
+        revokeChatPreviews(items);
+        return;
+      }
+      target.attachments.push(...items);
+    } catch (err) {
+      if (isUploadAborted(err)) return;
+      throw err;
+    }
   });
 });
-async function scrollBottom() {
-  await nextTick();
-  if (transcript.value)
-    transcript.value.scrollTop = transcript.value.scrollHeight;
+function scrollBottom(opts = {}) {
+  if (typeof chatScroll !== "undefined") {
+    return chatScroll.scrollToBottom(opts);
+  }
+  return nextTick().then(() => {
+    if (transcript.value)
+      transcript.value.scrollTop = transcript.value.scrollHeight;
+  });
 }
 /** Only messages after the newest one held are fetched; a shrunk history (cleared) reloads in full. */
 async function refreshCurrent() {
   if (!current.value) return;
   const id = current.value.id,
     request = sessionRequest,
-    last = messages.value.at(-1)?.seq;
-  const data = await api(`/sessions/${id}` + (last ? `?after=${last}` : ""));
+    last = messages.value.at(-1)?.seq,
+    prevLen = messages.value.length;
+  const data = await api(`/sessions/${id}` + (last ? `?after=${last}` : "?limit=60"));
   if (current.value?.id !== id || request !== sessionRequest) return;
   if (last && Number.isSafeInteger(data.lastSeq) && data.lastSeq < last) {
     messages.value = [];
     return refreshCurrent();
   }
   current.value = data.session;
-  messages.value = last ? mergeMessages(messages.value, data.messages || []) : data.messages || [];
+  const nextMessages = last ? mergeMessages(messages.value, data.messages || []) : data.messages || [];
+  messages.value = nextMessages;
   folds.value = data.folds || [];
   if (data.context) contextBudget.value = data.context;
   fireState.value = data.fire;
   running.value[current.value.id] = data.running;
+  const added = nextMessages.length - prevLen;
+  if (last && added > 0 && typeof chatScroll !== "undefined" && !chatScroll.stickToBottom.value) {
+    void chatScroll.notifyNewMessages(added);
+  }
 }
 // 会话在屏幕上时把看到的位置记在本机，切走再回来只标出这之后的。
 watch(messages, (rows) => { if (user.value && current.value && rows.length) markSeen(user.value.id, current.value.id, rows.at(-1).seq); });
@@ -977,15 +1355,17 @@ function coalesced(fn) {
   };
 }
 function background(promise) {
-  promise.catch((e) => { if (!e?.network) error.value = e.message; });
+  promise.catch((e) => { if (!e?.network && !e?.aborted) error.value = e.message; });
 }
 const refreshCurrentSoon = coalesced(() => refreshCurrent()),
   bootstrapSoon = coalesced(() => bootstrap()),
   loadGroupsSoon = coalesced(() => loadGroups()),
-  refreshEmployeeSoon = coalesced(() => refreshEmployee(true));
+  refreshEmployeeSoon = coalesced(() => refreshEmployee(true, { skipList: true })),
+  refreshEmployeeListSoon = coalesced(() => (typeof refreshEmployeeList === "function" ? refreshEmployeeList() : Promise.resolve()));
 /** Streamed tokens are buffered and painted once per frame (hidden tabs: every 250ms). */
 let pendingLive = "", pendingThinking = "", liveFrame = 0, liveTimer, liveEpoch = 0;
 function nearBottom() {
+  if (typeof chatScroll !== "undefined") return chatScroll.stickToBottom.value;
   const el = transcript.value;
   return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 120;
 }
@@ -1026,19 +1406,30 @@ function handleEvent(event) {
   if (view.value === "debug" && ["started", "message_end", "tool_end", "done", "employee_changed"].includes(event.type)) debugRevision.value++;
   if (event.session && event.session === employee.value.chatSession) {
     employeeEvent.value = event;
-    // Belt-and-suspenders: a shared `event` ref can collapse under batched watchers; revision always refreshes.
-    if (["user", "steer"].includes(event.type)) employeeSessionVersion.value++;
+    // Belt-and-suspenders: bump only the private-chat revision so EmployeeSchedule/EmployeeSessionView don't thrash.
+    if (["user", "steer"].includes(event.type)) {
+      if (typeof employeeChatVersion !== "undefined") employeeChatVersion.value++;
+      else employeeSessionVersion.value++;
+    }
     unread.onEvent(event);
     return;
   }
   unread.onEvent(event);
   if (event.type === "group_changed") {
-    background((async () => {
-      await loadGroupsSoon();
-      if (view.value !== "group" || event.data?.groupId !== selectedGroup.value) return;
-      if (groups.value.some((g) => g.id === selectedGroup.value)) groupRevision.value++;
-      else { toast("你已不在这个群聊中（被移出或群聊已解散）"); selectedGroup.value = ""; selectedGroupTask.value = null; view.value = "employee"; }
-    })());
+    const targetGroup = event.data?.groupId;
+    const viewingTarget = view.value === "group" && !!selectedGroup.value && (!targetGroup || targetGroup === selectedGroup.value);
+    // Fire groupRevision concurrently with loadGroupsSoon so GroupChat doesn't wait a full RTT for the sidebar list.
+    if (viewingTarget) groupRevision.value++;
+    background(loadGroupsSoon().then(() => {
+      if (view.value !== "group" || !selectedGroup.value) return;
+      if (targetGroup && targetGroup !== selectedGroup.value) return;
+      if (!groups.value.some((g) => g.id === selectedGroup.value)) {
+        toast("你已不在这个群聊中（被移出或群聊已解散）");
+        selectedGroup.value = "";
+        selectedGroupTask.value = null;
+        view.value = "employee";
+      }
+    }));
     return;
   }
   if (event.type === "clients_changed") {
@@ -1052,7 +1443,9 @@ function handleEvent(event) {
     return;
   }
   if (event.type === "config_changed") {
-    background(Promise.all([bootstrapSoon(), loadModels()]));
+    if (typeof modelsLoaded !== "undefined") modelsLoaded = false;
+    const shouldLoadModels = view.value === "settings" && (typeof isAdmin === "undefined" || isAdmin.value);
+    background(shouldLoadModels ? Promise.all([bootstrapSoon(), loadModels(true)]) : bootstrapSoon());
     return;
   }
   if (event.type === "fire") {
@@ -1080,11 +1473,14 @@ function handleEvent(event) {
     return;
   }
   if (event.type === "employee_takeover") {
-    // confirm() blocks; deferring it keeps later events flowing while the dialog is open.
-    setTimeout(() => background(api("/employee/takeover", "POST", {
-      id: event.data.id,
-      accepted: confirm(`热心市民申请控制 Chrome：\n${event.data.text}\n允许吗？`),
-    })));
+    if (typeof enqueueTakeover === "function" && event.data?.id) {
+      enqueueTakeover({
+        id: event.data.id,
+        text: String(event.data.text || ""),
+        employeeId: event.data.employeeId || "",
+        employeeName: event.data.employeeName || "",
+      });
+    }
     return;
   }
   if (event.taskId) {
@@ -1096,7 +1492,7 @@ function handleEvent(event) {
     ) {
       if (event.session === employeeSession.value)
         employeeSessionVersion.value++;
-      queueEmployeeRefresh();
+      queueEmployeeRefresh({ skipList: true });
     }
     return;
   }
@@ -1110,25 +1506,44 @@ function handleEvent(event) {
     // Another page reset this employee: its cached chat and any open task session are gone.
     if (event.data?.reset) {
       void clearChatCache(user.value?.id, event.data.employeeId);
-      if (event.data.employeeId === selectedEmployee.value) employeeSession.value = "";
+      if (event.data.employeeId === selectedEmployee.value) {
+        employeeSession.value = "";
+        if (typeof employeeChatVersion !== "undefined") employeeChatVersion.value++;
+      }
     }
-    if (!event.data?.employeeId || event.data.employeeId === selectedEmployee.value) employeeSessionVersion.value++;
-    if (typeof event.data?.activeTasks === "number") {
-      // Keep the sidebar row live: its count and "working" avatar follow task status without a reload.
-      const entry = employees.value.find((e) => e.id === event.data.employeeId);
-      if (entry) {
-        Object.assign(entry, {
+    const forCurrent = !event.data?.employeeId || event.data.employeeId === selectedEmployee.value;
+    if (forCurrent) {
+      if (employeeSession.value) employeeSessionVersion.value++;
+      if (typeof employeeScheduleVersion !== "undefined") employeeScheduleVersion.value++;
+    }
+    let patchedSidebar = false;
+    if (typeof event.data?.activeTasks === "number" && event.data?.employeeId) {
+      // Keep the sidebar row live: its count and "working" avatar follow task status without refetching /api/employees.
+      const idx = employees.value.findIndex((e) => e.id === event.data.employeeId);
+      if (idx >= 0) {
+        const entry = employees.value[idx];
+        const updated = {
+          ...entry,
           activeTasks: event.data.activeTasks,
           runningTasks: event.data.runningTasks ?? entry.runningTasks,
           inProgressTasks: event.data.inProgressTasks ?? entry.inProgressTasks,
           attentionTasks: event.data.attentionTasks ?? entry.attentionTasks,
           waitingTasks: event.data.waitingTasks ?? entry.waitingTasks,
           ...(typeof event.data.sleeping === "boolean" ? { sleeping: event.data.sleeping } : {}),
-        });
+        };
+        const wrap = typeof shallowReactive === "function" ? shallowReactive : (row) => row;
+        const nextList = employees.value.slice();
+        nextList[idx] = wrap(updated);
+        employees.value = nextList;
+        patchedSidebar = true;
       }
       activeTaskCount.value = employees.value.reduce((count, e) => count + (e.activeTasks || 0), 0);
     }
-    queueEmployeeRefresh();
+    if (forCurrent) {
+      queueEmployeeRefresh({ skipList: patchedSidebar });
+    } else if (!patchedSidebar) {
+      background(refreshEmployeeListSoon());
+    }
     return;
   }
   if (event.type === "employee_error") {
@@ -1223,6 +1638,9 @@ function selectedNow(session) {
   return current.value?.id === session;
 }
 let employeeLoadVersion = 0;
+let employeeFetchController = null;
+let employeeInFlightKey = "";
+let employeeInFlightPromise = null;
 function prepareEmployee(id) {
   const entry = employees.value.find((item) => item.id === id);
   if (!entry) return;
@@ -1230,31 +1648,82 @@ function prepareEmployee(id) {
   if (employee.value.id !== id)
     employee.value = { ...entry, canManage: false, tasks: undefined, memories: [], runs: [] };
 }
-async function loadEmployee(passive = false, forceReplace = false) {
+async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
   if (!user.value) return;
-  const owner = user.value.id, request = ++employeeLoadVersion, includeOutputs = employeeTab.value === "tasks";
-  const list = await api("/employees");
-  if (user.value?.id !== owner || request !== employeeLoadVersion) return;
-  void pruneChatCache(owner, list.map((entry) => entry.id));
-  employees.value = list;
-  activeTaskCount.value = list.reduce((count, employee) => count + employee.activeTasks, 0);
-  const id = list.find((entry) => entry.id === selectedEmployee.value)?.id || list[0]?.id || "";
-  selectedEmployee.value = id;
-  if (!id) {
-    employee.value = { tasks: [], memories: [], runs: [] };
-    employeeSession.value = "";
-    return;
+  const owner = user.value.id;
+  const includeOutputs = employeeTab.value === "tasks";
+  const skipList = opts?.skipList === true && !!selectedEmployee.value && employees.value.some((entry) => entry.id === selectedEmployee.value);
+  const finishedLimit = typeof employeeFinishedLimit !== "undefined" ? employeeFinishedLimit.value : 50;
+  const includeAllTasks = typeof employeeIncludeAllTasks !== "undefined" && employeeIncludeAllTasks.value;
+  const dedupKey = `${owner}:${selectedEmployee.value}:${includeOutputs ? 1 : 0}:${passive ? 1 : 0}:${skipList ? 1 : 0}:${finishedLimit}:${includeAllTasks ? 1 : 0}`;
+  if (!forceReplace && employeeInFlightPromise && employeeInFlightKey === dedupKey) {
+    return employeeInFlightPromise;
   }
-  prepareEmployee(id);
-  const params = [];
-  if (!includeOutputs) params.push("stepSummaries=1");
-  if (passive) params.push("passive=1");
-  else if (typeof document === "undefined" || document.visibilityState === "visible") params.push("visit=1");
-  const data = await api(`/employees/${id}${params.length ? "?" + params.join("&") : ""}`);
-  if (user.value?.id !== owner || selectedEmployee.value !== id || request !== employeeLoadVersion || includeOutputs !== (employeeTab.value === "tasks")) return;
-  employeeSessionVersion.value++;
-  if (forceReplace || employeeTab.value !== "settings" || employee.value.id !== id) employee.value = data;
-  else { employee.value.tasks = data.tasks; employee.value.busy = data.busy; employee.value.chatRunning = data.chatRunning; employee.value.executionClients = data.executionClients; employee.value.execution = data.execution; employee.value.avatar = data.avatar; employee.value.runtime = data.runtime; }
+  const request = ++employeeLoadVersion;
+  employeeFetchController?.abort();
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  employeeFetchController = controller;
+  const reqOpts = controller ? { signal: controller.signal } : undefined;
+  const wrapRow = typeof shallowReactive === "function" ? (row) => shallowReactive({ ...row }) : (row) => row;
+  const run = (async () => {
+    let id = selectedEmployee.value;
+    if (!skipList) {
+      const list = await api("/employees", "GET", undefined, reqOpts);
+      if (user.value?.id !== owner || request !== employeeLoadVersion) return;
+      void pruneChatCache(owner, list.map((entry) => entry.id));
+      employees.value = list.map(wrapRow);
+      activeTaskCount.value = list.reduce((count, item) => count + (item.activeTasks || 0), 0);
+      id = list.find((entry) => entry.id === selectedEmployee.value)?.id || list[0]?.id || "";
+      selectedEmployee.value = id;
+    }
+    if (!id) {
+      employee.value = { tasks: [], memories: [], runs: [] };
+      employeeSession.value = "";
+      return;
+    }
+    prepareEmployee(id);
+    const params = [];
+    if (!includeOutputs) params.push("stepSummaries=1");
+    if (passive) params.push("passive=1");
+    else if (typeof document === "undefined" || document.visibilityState === "visible") params.push("visit=1");
+    if (includeAllTasks) params.push("includeAllTasks=1");
+    else if (finishedLimit > 50) params.push("finishedLimit=" + finishedLimit);
+    let data;
+    try {
+      data = await api(`/employees/${id}${params.length ? "?" + params.join("&") : ""}`, "GET", undefined, reqOpts);
+    } catch (e) {
+      if (e?.aborted) return;
+      if (skipList && (e?.status === 403 || e?.status === 404)) {
+        if (user.value?.id === owner && request === employeeLoadVersion) {
+          return await loadEmployee(passive, forceReplace, { skipList: false });
+        }
+        return;
+      }
+      throw e;
+    }
+    if (user.value?.id !== owner || selectedEmployee.value !== id || request !== employeeLoadVersion || includeOutputs !== (employeeTab.value === "tasks")) return;
+    if (forceReplace || employeeTab.value !== "settings" || employee.value.id !== id) employee.value = data;
+    else {
+      employee.value.tasks = data.tasks;
+      employee.value.totalFinishedTasks = data.totalFinishedTasks;
+      employee.value.hasMoreFinishedTasks = data.hasMoreFinishedTasks;
+      employee.value.busy = data.busy;
+      employee.value.chatRunning = data.chatRunning;
+      employee.value.executionClients = data.executionClients;
+      employee.value.execution = data.execution;
+      employee.value.avatar = data.avatar;
+      employee.value.runtime = data.runtime;
+    }
+  })();
+  const tracked = run.finally(() => {
+    if (employeeInFlightPromise === tracked) {
+      employeeInFlightPromise = null;
+      employeeInFlightKey = "";
+    }
+  });
+  employeeInFlightKey = dedupKey;
+  employeeInFlightPromise = tracked;
+  return tracked;
 }
 
 function employeeApi(path, method = "GET", data) {
@@ -1265,11 +1734,18 @@ function employeeBrowserApi(path, method = "GET", data) {
   return api(path.replace(/^\/chrome/, `/employees/${selectedEmployee.value}/chrome`), method, data);
 }
 async function chooseEmployee(id, taskId = "") {
+  const changed = selectedEmployee.value !== id;
   selectedEmployee.value = id;
   prepareEmployee(id);
+  if (changed) {
+    if (typeof employeeFinishedLimit !== "undefined") employeeFinishedLimit.value = 50;
+    if (typeof employeeIncludeAllTasks !== "undefined") employeeIncludeAllTasks.value = false;
+    if (typeof loadingMoreHistory !== "undefined") loadingMoreHistory.value = false;
+  }
   employeeSession.value = "";
   employeeEvent.value = null;
   employeeTab.value = taskId ? "tasks" : "chat";
+  if (changed && typeof resetEmployeeVisitedTabs === "function") resetEmployeeVisitedTabs(employeeTab.value);
   const task = taskId && employee.value.tasks?.find((entry) => entry.id === taskId);
   employeeTaskFilter.value = !task ? "active" : ended(task.status) ? "history" : ["waiting", "approval"].includes(task.status) ? "attention" : ["running", "recovering"].includes(task.status) ? "active" : "waiting";
   employeeTaskFocus.value = taskId;
@@ -1279,7 +1755,7 @@ async function chooseEmployee(id, taskId = "") {
   creatingEmployee.value = false;
   view.value = "employee";
   closeNavigation();
-  await refreshEmployee();
+  await refreshEmployee(false, { skipList: employees.value.some((entry) => entry.id === id) });
 }
 async function createEmployee() {
   if (employeeSaving.value) return;
@@ -1333,7 +1809,11 @@ async function resetEmployee(scope) {
   try {
     await api(`/employees/${id}/${reset.path}?confirmed=true`, "POST");
     await clearChatCache(owner, id);
-    employeeSessionVersion.value++;
+    employeeChatVersion.value++;
+    if (scope === "all") {
+      employeeSessionVersion.value++;
+      employeeScheduleVersion.value++;
+    }
     employeeEvent.value = null;
     if (scope === "all") await loadEmployee();
     toast(reset.done(name));
@@ -1445,9 +1925,15 @@ async function openEmployeeTask(id) {
   const owner = selectedEmployee.value, fromView = view.value, fromTab = employeeTab.value, fromFocus = employeeTaskFocus.value;
   let task = employee.value.tasks?.find((entry) => entry.id === id);
   if (!task) {
-    await refreshEmployee();
+    await refreshEmployee(false, { skipList: true });
     if (selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
     task = employee.value.tasks?.find((entry) => entry.id === id);
+    if (!task && employee.value.hasMoreFinishedTasks && typeof employeeIncludeAllTasks !== "undefined" && !employeeIncludeAllTasks.value) {
+      employeeIncludeAllTasks.value = true;
+      await refreshEmployee(false, { skipList: true });
+      if (selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
+      task = employee.value.tasks?.find((entry) => entry.id === id);
+    }
   }
   if (!task) {
     if (employeeTaskFocus.value === id) employeeTaskFocus.value = "";
@@ -1479,6 +1965,47 @@ async function employeeTabChanged(id) {
       (current === "attention" && !attentionTasks.value.length) ||
       (current === "waiting" && !waitingTasks.value.length);
     if (empty) employeeTaskFilter.value = defaultTaskFilter();
+  }
+}
+async function chooseEmployeeTasks(id) {
+  const changed = selectedEmployee.value !== id;
+  selectedEmployee.value = id;
+  prepareEmployee(id);
+  if (changed) {
+    employeeFinishedLimit.value = 50;
+    employeeIncludeAllTasks.value = false;
+    loadingMoreHistory.value = false;
+  }
+  employeeSession.value = "";
+  employeeEvent.value = null;
+  employeeTab.value = "tasks";
+  employeeTaskFilter.value = "attention";
+  employeeTaskFocus.value = "";
+  memoryID.value = "";
+  taskText.value = "";
+  employeeError.value = "";
+  creatingEmployee.value = false;
+  view.value = "employee";
+  closeNavigation();
+  if (changed) resetEmployeeVisitedTabs("tasks");
+  await refreshEmployee(false, { skipList: employees.value.some((entry) => entry.id === id) });
+}
+async function loadMoreEmployeeHistory() {
+  if (loadingMoreHistory.value || !selectedEmployee.value) return;
+  loadingMoreHistory.value = true;
+  try {
+    const total = Number(employee.value.totalFinishedTasks) || 0;
+    const nextLimit = employeeFinishedLimit.value + 100;
+    if (nextLimit >= 500 || (total > 0 && nextLimit >= total)) {
+      employeeIncludeAllTasks.value = true;
+    } else {
+      employeeFinishedLimit.value = nextLimit;
+    }
+    await loadEmployee(true, false, { skipList: true });
+  } catch (e) {
+    if (!e?.aborted && !e?.network) employeeError.value = e.message;
+  } finally {
+    loadingMoreHistory.value = false;
   }
 }
 async function openAssistBrowser(payload) {
@@ -1541,31 +2068,67 @@ function openEmployee(session = "") {
   employeeSession.value = session;
   view.value = "employee";
   closeNavigation();
-  if (!session) void refreshEmployee();
+  if (!session) void refreshEmployee(false, { skipList: employees.value.some((entry) => entry.id === selectedEmployee.value) });
 }
-async function refreshEmployee(passive = false) {
+async function refreshEmployee(passive = false, opts = {}) {
   try {
-    await loadEmployee(passive);
+    await loadEmployee(passive, false, opts);
   } catch (e) {
-    if (!e.network) employeeError.value = e.message;
+    if (!e.network && !e.aborted) employeeError.value = e.message;
   }
 }
-function queueEmployeeRefresh() {
-  clearTimeout(employeeRefreshTimer);
-  if (view.value !== "employee" || employeeSession.value) return;
-  employeeRefreshTimer = setTimeout(() => {
-    if (view.value === "employee" && !employeeSession.value)
-      void refreshEmployee(true);
-  }, 150);
+const EMPLOYEE_REFRESH_THROTTLE_MS = 600;
+let employeeRefreshPending = false;
+let employeeRefreshSkipList = true;
+let employeeRefreshLastAt = 0;
+function flushQueuedEmployeeRefresh() {
+  if (!employeeRefreshPending || document.hidden || !authenticated.value) return;
+  employeeRefreshPending = false;
+  const skipList = employeeRefreshSkipList;
+  employeeRefreshSkipList = true;
+  employeeRefreshLastAt = Date.now();
+  if (view.value === "employee" && !employeeSession.value) {
+    void refreshEmployee(true, { skipList });
+  }
 }
+function queueEmployeeRefresh(opts = {}) {
+  if (view.value !== "employee" || employeeSession.value) return;
+  employeeRefreshSkipList = employeeRefreshSkipList && (opts?.skipList !== false);
+  if (typeof document !== "undefined" && document.hidden) {
+    employeeRefreshPending = true;
+    return;
+  }
+  if (employeeRefreshTimer) return;
+  const elapsed = Date.now() - employeeRefreshLastAt;
+  const delay = Math.max(500, EMPLOYEE_REFRESH_THROTTLE_MS - elapsed);
+  employeeRefreshTimer = setTimeout(() => {
+    employeeRefreshTimer = undefined;
+    if (typeof document !== "undefined" && document.hidden) {
+      employeeRefreshPending = true;
+      return;
+    }
+    const skipList = employeeRefreshSkipList;
+    employeeRefreshSkipList = true;
+    employeeRefreshPending = false;
+    employeeRefreshLastAt = Date.now();
+    if (view.value === "employee" && !employeeSession.value) {
+      void refreshEmployee(true, { skipList });
+    }
+  }, delay);
+}
+function onEmployeeRefreshVisibility() {
+  if (!document.hidden) flushQueuedEmployeeRefresh();
+}
+onMounted(() => document.addEventListener("visibilitychange", onEmployeeRefreshVisibility));
+onBeforeUnmount(() => document.removeEventListener("visibilitychange", onEmployeeRefreshVisibility));
 async function employeeAction(data) {
   const result = await employeeApi("/employee", "POST", data);
-  await loadEmployee();
+  await loadEmployee(false, false, { skipList: true });
   return result;
 }
 async function control(data, opts = {}) {
   await employeeApi("/employee/control", "POST", data);
-  await loadEmployee(false, opts.forceReplace === true);
+  await loadEmployee(false, opts.forceReplace === true, { skipList: opts.skipList === true });
 }
 async function saveMemory(data) {
   return attempt(async () => {
@@ -1586,14 +2149,16 @@ function pinMemory(m, pinned = true) {
 function memorySearch(data) {
   return attempt(() => employeeApi("/employee", "POST", { action: "memory_search", ...data }));
 }
-async function saveEmployeeSettings() {
+async function saveEmployeeSettings(payload) {
   if (employeeSaving.value) return;
   employeeSaving.value = true;
+  const nextName = payload && typeof payload === "object" && "name" in payload ? payload.name : employee.value.name;
+  const nextInstruction = payload && typeof payload === "object" && "instruction" in payload ? payload.instruction : employee.value.instruction;
   try { await attempt(async () => {
     await control({
       action: "settings",
-      name: employee.value.name,
-      instruction: employee.value.instruction,
+      name: nextName,
+      instruction: nextInstruction,
     }, { forceReplace: true });
     toast("热心市民的设置已保存");
   }); } finally { employeeSaving.value = false; }
@@ -1603,20 +2168,112 @@ async function toggleEmployeeSleep(next) {
   const id = employee.value.id;
   employeeSleepSaving.value = true;
   try { await attempt(async () => {
-    await control({ action: "settings", sleeping: !!next }, { forceReplace: true });
-    const entry = employees.value.find((e) => e.id === id);
-    if (entry) entry.sleeping = !!next;
+    await control({ action: "settings", sleeping: !!next }, { forceReplace: true, skipList: true });
+    const idx = employees.value.findIndex((e) => e.id === id);
+    if (idx >= 0) {
+      const nextList = employees.value.slice();
+      nextList[idx] = shallowReactive({ ...nextList[idx], sleeping: !!next });
+      employees.value = nextList;
+    }
     thoughtsRevision.value++;
     toast(next ? "已开启睡眠模式，所有功能已暂停" : "已关闭睡眠模式，热心市民已唤醒");
   }); } finally { employeeSleepSaving.value = false; }
 }
 
+function openPaletteTask({ taskId, employeeId, groupId }) {
+  if (!taskId) return;
+  if (groupId && employeeId) {
+    openGroup(groupId, { employeeId, taskId });
+    return;
+  }
+  if (employeeId) {
+    void openEmployeeTaskOf({ employeeId, taskId });
+    return;
+  }
+  void openEmployeeTask(taskId);
+}
+function navigateFromPalette(pageId) {
+  if (!pageId) return;
+  if (pageId === "create-employee") {
+    if (canExecute.value) {
+      creatingEmployee.value = true;
+      openEmployee();
+    }
+    return;
+  }
+  if (pageId === "create-group") {
+    if (user.value?.role !== "viewer") openGroup("");
+    return;
+  }
+  if (ADMIN_PAGES.includes(pageId) && !isAdmin.value) return;
+  view.value = pageId;
+}
+function onGlobalShortcut(event) {
+  if (!authenticated.value || clientAuthorization.value) return;
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && String(event.key).toLowerCase() === "k") {
+    event.preventDefault();
+    event.stopPropagation();
+    paletteOpen.value = !paletteOpen.value;
+    return;
+  }
+}
+function onGlobalEscape(event) {
+  if (event.defaultPrevented || event.key !== "Escape") return;
+  if (!authenticated.value || paletteOpen.value || navigationOpen.value) return;
+  if (typeof document !== "undefined" && document.querySelector(".vega-lightbox")) return;
+  if (takeoverRequests.value.length) {
+    event.preventDefault();
+    resolveTakeover(takeoverRequests.value[0], false);
+  }
+}
+function onWorkRailEscape(event) {
+  if (event.defaultPrevented || event.key !== "Escape") return;
+  if (wide.value || !workRailOpen.value || paletteOpen.value || navigationOpen.value) return;
+  if (typeof document !== "undefined" && document.querySelector(".vega-lightbox")) return;
+  const tag = event.target?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return;
+  event.preventDefault();
+  workRailOpen.value = false;
+}
+let workRailEscBound = false;
+function bindWorkRailEscape(active) {
+  if (typeof window === "undefined") return;
+  if (workRailEscBound) {
+    window.removeEventListener("keydown", onWorkRailEscape);
+    workRailEscBound = false;
+  }
+  if (active) {
+    window.addEventListener("keydown", onWorkRailEscape);
+    workRailEscBound = true;
+  }
+}
+watch(() => workRailOpen.value && !wide.value, (active) => {
+  if (!active) {
+    bindWorkRailEscape(false);
+    return;
+  }
+  // Register after WorkPanel mounts so WorkPanel's Esc closes its inner task detail before closing the overlay.
+  void nextTick(() => {
+    if (workRailOpen.value && !wide.value) bindWorkRailEscape(true);
+  });
+});
+onMounted(() => {
+  window.addEventListener("keydown", onGlobalShortcut, true);
+  window.addEventListener("keydown", onGlobalEscape);
+});
+
 onBeforeUnmount(() => {
   closed = true;
   eventGeneration++;
+  window.removeEventListener("keydown", onGlobalShortcut, true);
+  window.removeEventListener("keydown", onGlobalEscape);
+  bindWorkRailEscape(false);
+  sessionFetchController?.abort();
+  employeeFetchController?.abort();
   clearTimeout(noticeTimer);
   clearTimeout(errorTimer);
   clearTimeout(employeeErrorTimer);
+  clearTimeout(employeeRefreshTimer);
   clearTimeout(eventReconnect);
   clearTimeout(eventsWatchdog);
   eventsSocket?.close();
@@ -1686,7 +2343,10 @@ function routeChanged() {
   if (user.value && routeReady) void applyRoute(parseRoute(window.location.href));
 }
 // Last, once all the state it reads exists.
-const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, employeeTab, selectedEmployee, employees, employee, groups, background }));
+const unread = useUnread(
+  () => ({ api, view, creatingEmployee, employeeSession, employeeTab, selectedEmployee, employees, employee, groups, background }),
+  { incremental: true },
+);
 </script>
 
 <template>
@@ -1751,6 +2411,7 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
         :running="running"
         :current-root="rootSession?.id"
         @choose="chooseEmployee"
+        @open-tasks="chooseEmployeeTasks"
         @open-group="openGroup"
         @create="creatingEmployee = true; openEmployee()"
         @navigate="view = $event"
@@ -1771,39 +2432,120 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
           </select>
           <button v-if="canExecute" class="primary sm" @click="openEmployee()"><Icon name="users" :size="15" /><span class="hide-mobile">交给热心市民</span></button>
         </PageHeader>
-        <div ref="transcript" :key="current?.id ?? 'none'" class="transcript" aria-live="polite">
-          <div v-if="sessionLoading" class="context-note">正在加载会话…</div>
-          <div v-if="!sessionLoading && !messages.length && !live" class="welcome">
-            <h1>今天想完成什么？</h1>
-            <p>从一个问题开始。Vega 可以分析项目、探索网页，或把任务交给热心市民。</p>
-            <div v-if="canWriteCurrent" class="suggestions">
-              <button @click="draft = '分析当前项目结构，提出最小改进方案'"><Icon name="code" /><span>分析一个项目<small>梳理结构，找到最小改进路径</small></span></button>
-              <button @click="draft = '请用 Chrome 查看当前标签页'"><Icon name="globe" /><span>探索网页<small>查看当前页面并提取有效信息</small></span></button>
-              <button v-if="isAdmin" @click="openEmployee()"><Icon name="users" /><span>交给热心市民<small>创建可持续推进的独立任务</small></span></button>
+        <div class="chat-transcript-stage">
+          <div ref="transcript" :key="current?.id ?? 'none'" class="transcript" aria-live="polite">
+            <div v-if="sessionLoading" class="context-note">正在加载会话…</div>
+            <div v-if="!sessionLoading && !messages.length && !chatOutboxItems.length && !live" class="welcome">
+              <h1>今天想完成什么？</h1>
+              <p>从一个问题开始。Vega 可以分析项目、探索网页，或把任务交给热心市民。</p>
+              <div v-if="canWriteCurrent" class="suggestions">
+                <button @click="draft = '分析当前项目结构，提出最小改进方案'"><Icon name="code" /><span>分析一个项目<small>梳理结构，找到最小改进路径</small></span></button>
+                <button @click="draft = '请用 Chrome 查看当前标签页'"><Icon name="globe" /><span>探索网页<small>查看当前页面并提取有效信息</small></span></button>
+                <button v-if="isAdmin" @click="openEmployee()"><Icon name="users" /><span>交给热心市民<small>创建可持续推进的独立任务</small></span></button>
+              </div>
             </div>
+            <div v-if="fireState" class="context-note">
+              Fire · 第 {{ fireState.attempt }} 次 · {{ fireState.role === "judge" ? "独立验收" : "执行" }} · {{ fireState.status }}
+              <p v-if="fireState.reason">{{ fireState.reason }}</p>
+            </div>
+            <ConversationTimeline :key="current?.id ?? 'none'" :messages="messages" :new-from="newFrom" :running="!!isRunning" :live="live" :thinking="thinking" :active-tools="activeTools" :model="model" />
+            <section v-for="item in chatOutboxItems" :key="item.clientMessageId" class="conversation-turn outbox-turn">
+              <article class="message user outbox-message" :class="{ failed: item.sendStatus === 'failed' }">
+                <p v-if="item.text" class="outbox-text">{{ item.text }}</p>
+                <div v-if="item.images?.length" class="outbox-images">
+                  <img
+                    v-for="(img, n) in item.images"
+                    :key="n"
+                    :src="img.previewUrl || ('data:' + img.mime + ';base64,' + img.data)"
+                    :alt="img.name || '用户附图'"
+                    title="点击查看大图"
+                    loading="lazy"
+                    decoding="async"
+                    @click="openImageLightbox({ src: img.previewUrl || ('data:' + img.mime + ';base64,' + img.data), alt: img.name || '用户附图' })"
+                  />
+                </div>
+                <div v-if="item.files?.length" class="outbox-files">
+                  <span v-for="(file, n) in item.files" :key="'f' + n" class="outbox-file-chip"><Icon name="file" :size="12" />{{ file.name }}</span>
+                </div>
+                <div class="outbox-meta">
+                  <span v-if="item.sendStatus === 'failed'" class="outbox-status failed" role="alert">发送失败{{ item.sendError ? ' · ' + item.sendError : '' }}</span>
+                  <span v-else class="outbox-status">发送中…</span>
+                  <template v-if="item.sendStatus === 'failed'">
+                    <button type="button" class="sm ghost outbox-retry" @click="chatOutbox.retry(item)"><Icon name="refresh" :size="12" />重试</button>
+                    <button type="button" class="sm ghost" @click="chatOutbox.remove(item)">移除</button>
+                  </template>
+                </div>
+              </article>
+            </section>
           </div>
-          <div v-if="fireState" class="context-note">
-            Fire · 第 {{ fireState.attempt }} 次 · {{ fireState.role === "judge" ? "独立验收" : "执行" }} · {{ fireState.status }}
-            <p v-if="fireState.reason">{{ fireState.reason }}</p>
-          </div>
-          <ConversationTimeline :key="current?.id ?? 'none'" :messages="messages" :new-from="newFrom" :running="!!isRunning" :live="live" :thinking="thinking" :active-tools="activeTools" :model="model" />
+          <button
+            v-if="chatShowJumpButton"
+            type="button"
+            class="jump-bottom-pill"
+            aria-label="回到底部"
+            @click="jumpChatToBottom('smooth')"
+          >
+            <Icon name="down" :size="14" />
+            <span>{{ chatUnreadCount > 0 ? `${chatUnreadCount} 条新消息` : "回到底部" }}</span>
+          </button>
         </div>
         <p v-if="!canWriteCurrent" class="context-note">历史会话仅供查阅；需要继续工作时，请交给热心市民，由对应的任务管理执行会话。</p>
         <div v-if="canWriteCurrent" class="composer-wrap">
-          <form class="composer" @paste="paste" @submit.prevent="send">
-            <div v-if="attachments.length" class="attachments"><button v-for="(item, i) in attachments" :key="i" type="button" :title="'移除 ' + item.name" @click="attachments.splice(i, 1)"><Icon :name="isImage(item) ? 'image' : 'file'" :size="12" />{{ item.name }}<Icon name="close" :size="12" /></button></div>
-            <textarea v-model="draft" class="chat-draft" aria-label="消息" :placeholder="isRunning ? '补充当前任务的约束，不会重开任务…' : '输入消息，Enter 发送…'" rows="2" enterkeyhint="enter" @keydown="messageKey"></textarea>
+          <form
+            class="composer"
+            :class="{ dragging: chatDragging }"
+            @paste="paste"
+            @dragenter="chatDragEnter"
+            @dragover="chatDragOver"
+            @dragleave="chatDragLeave"
+            @drop="chatDrop"
+            @submit.prevent="send"
+          >
+            <div v-if="chatDragging" class="drop-hint" aria-live="polite"><Icon name="upload" :size="15" />松开以上传附件</div>
+            <div v-if="attachments.length" class="attachments">
+              <div v-for="(item, i) in attachments" :key="i" class="attachment-chip" :class="{ 'is-thumb': isImage(item) }">
+                <img
+                  v-if="isImage(item)"
+                  class="attachment-thumb"
+                  :src="item.previewUrl || ('data:' + item.mime + ';base64,' + item.data)"
+                  :alt="item.name"
+                  title="点击查看大图"
+                  loading="lazy"
+                  decoding="async"
+                  @click="openImageLightbox({ src: item.previewUrl || ('data:' + item.mime + ';base64,' + item.data), alt: item.name })"
+                />
+                <Icon v-else name="file" :size="12" />
+                <span class="attachment-name truncate">{{ item.name }}</span>
+                <button type="button" class="icon attachment-remove" :title="'移除 ' + item.name" :aria-label="'移除 ' + item.name" @click="removeChatAttachment(attachments, i)"><Icon name="close" :size="12" /></button>
+              </div>
+            </div>
+            <div v-if="uploading" class="upload-progress-row" role="status" aria-live="polite">
+              <span class="upload-progress-label">正在读取附件{{ uploadQueuedCount > 1 ? `（队列 ${uploadQueuedCount}）` : "" }} · {{ uploadProgress }}%</span>
+              <span class="upload-progress-bar"><i :style="{ width: uploadProgress + '%' }"></i></span>
+              <button type="button" class="sm ghost" @click="cancelUpload">取消</button>
+            </div>
+            <textarea
+              v-model="draft"
+              class="chat-draft"
+              aria-label="消息"
+              :placeholder="isRunning ? '补充当前任务的约束，不会重开任务…' : '输入消息，Enter 发送…'"
+              rows="2"
+              enterkeyhint="enter"
+              @compositionstart="onChatCompositionStart"
+              @compositionend="onChatCompositionEnd"
+              @keydown="messageKey"
+            ></textarea>
             <div class="composer-bottom">
-              <button type="button" class="attach icon" aria-label="添加附件" title="附件（可粘贴图片）" :disabled="uploading" @click="imageInput.click()"><Icon name="paperclip" /></button>
+              <button type="button" class="attach icon" aria-label="添加附件" title="附件（支持拖拽或粘贴任意文件）" @click="imageInput.click()"><Icon name="paperclip" /></button>
               <input ref="imageInput" type="file" multiple hidden @change="upload" />
               <span class="hint">Enter 发送 · Shift + Enter 换行</span>
               <button v-if="isRunning" type="button" class="danger-text" @click="attempt(() => api(`/sessions/${current.id}/cancel`, 'POST', {}))"><Icon name="stop" :size="14" />停止</button>
-              <button class="primary" :disabled="sending || uploading || (!draft.trim() && !attachments.length)">{{ uploading ? "读取附件…" : sending ? "提交中…" : isRunning ? "补充约束" : "发送" }}<Icon name="send" :size="14" /></button>
+              <button class="primary" :disabled="sending || uploading || (!draft.trim() && !attachments.length)">{{ uploading ? `上传中 ${uploadProgress}%…` : sending ? "提交中…" : isRunning ? "补充约束" : "发送" }}<Icon name="send" :size="14" /></button>
             </div>
           </form>
         </div>
       </template>
-      <GroupChat v-else-if="view === 'group'" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :group-id="selectedGroup" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" @task-change="setGroupTask" @changed="loadGroupsSoon()" @created="openGroup" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="openEmployee($event)" @read="unread.groupRead" />
+      <GroupChat v-else-if="view === 'group'" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :group-id="selectedGroup" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @created="openGroup" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="openEmployee($event)" @read="unread.groupRead" />
       <Accounts v-else-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @changed="attempt(bootstrap)" />
       <DebugSessions v-else-if="view === 'debug' && isAdmin" :api="api" :revision="debugRevision" :tab="pageSub" :model="inspectedModel" @tab="setPageTab" />
       <EmployeeSessionView v-else-if="view === 'employee' && employeeSession" :api="api" :session-id="employeeSession" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="openEmployee()" @open="openEmployee($event)" />
@@ -1846,105 +2588,181 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
             @menu="openNavigation"
           />
           <p v-if="employeeError" class="banner error" role="alert"><span>{{ employeeError }}</span><button class="icon" aria-label="关闭错误提示" @click="employeeError = ''"><Icon name="close" :size="14" /></button></p>
-          <div v-if="employeeTab === 'chat' && selectedEmployee && employee.id === selectedEmployee" class="employee-chat-layout" :class="{ 'panel-inline': wide && workPanelVisible }">
+          <div
+            v-if="visitedEmployeeTabs.has('chat') && selectedEmployee && employee.id === selectedEmployee"
+            v-show="employeeTab === 'chat'"
+            class="employee-chat-layout"
+            :class="{ 'panel-inline': wide && workPanelVisible }"
+          >
             <div class="chat-main">
               <button v-if="attentionTasks.length && !workPanelVisible" type="button" class="attention-strip" @click="attentionTasks.length === 1 ? openEmployeeTask(attentionTasks[0].id) : showTasks('attention')">
                 <Icon name="hand" :size="16" /><span><strong>{{ attentionTasks.length }} 项需要你处理</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
               </button>
-              <EmployeeChat :key="user.id + ':' + selectedEmployee" :api="api" :user-id="user.id" :employee-id="selectedEmployee" :name="employee.name" :avatar="employee.avatar" :readonly="!canExecute" :sleeping="!!employee.sleeping" :can-manage="!!employee.canManage" :composer="employeeComposers[selectedEmployee]" :revision="employeeSessionVersion" :event="employeeEvent" :tasks="employee.tasks" :remember="employee.canManage ? saveMemory : undefined" @task="openEmployeeTask" @open-settings="employeeTab = 'settings'" />
+              <EmployeeChat
+                :key="user.id + ':' + selectedEmployee"
+                :api="api"
+                :user-id="user.id"
+                :employee-id="selectedEmployee"
+                :name="employee.name"
+                :avatar="employee.avatar"
+                :readonly="!canExecute"
+                :sleeping="!!employee.sleeping"
+                :can-manage="!!employee.canManage"
+                :active="view === 'employee' && !creatingEmployee && !employeeSession && employeeTab === 'chat'"
+                :composer="employeeComposers[selectedEmployee]"
+                :revision="employeeChatVersion"
+                :event="employeeEvent"
+                :tasks="employee.tasks"
+                :task-by-id="employeeTaskById"
+                :remember="employee.canManage ? saveMemory : undefined"
+                @task="openEmployeeTask"
+                @open-settings="employeeTab = 'settings'"
+                @wake="toggleEmployeeSleep(false)"
+              />
             </div>
             <button v-if="workPanelVisible && !wide" type="button" class="panel-backdrop" aria-label="关闭当前工作" tabindex="-1" @click="workRailOpen = false"></button>
             <WorkPanel v-if="workPanelVisible" :key="selectedEmployee" :employee-id="selectedEmployee" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :overlay="!wide" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @close="wide ? (workPanelHidden = true) : (workRailOpen = false)" />
           </div>
-          <div v-if="employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
-          <EmployeeTasks
-            v-if="employeeTab === 'tasks'"
-            :key="selectedEmployee"
-            :employee-id="selectedEmployee"
-            :api="api"
-            :csrf="csrfToken"
-            :running="runningTasks"
-            :attention="attentionTasks"
-            :waiting="waitingTasks"
-            :history="historyTasks"
-            :filter="employeeTaskFilter"
-            :focus="employeeTaskFocus"
-            :readonly="!canExecute"
-            :act="employeeTaskAction"
-            :clients="employee.executionClients || []"
-            :handoff="employee.canManage && canExecute ? handoffTask : undefined"
-            :can-open-browser="!!employee.canManage"
-            :save-memory="saveMemory"
-            @filter="employeeTaskFilter = $event"
-            @select="employeeTaskFocus = $event"
-            @inspect="openEmployee($event)"
-            @chat="employeeTab = 'chat'"
-            @quote-task="quoteTaskInChat"
-            @open-browser="openAssistBrowser"
-            @open-settings="openAssistSettings"
-          />
-          <EmployeeSchedule
-            v-if="employeeTab === 'schedule' && selectedEmployee"
-            :key="selectedEmployee"
-            :api="api"
-            :employee-id="selectedEmployee"
-            :can-manage="!!employee.canManage && canExecute"
-            :sleeping="!!employee.sleeping"
-            :revision="employeeSessionVersion"
-            @open-task="openEmployeeTask"
-            @inspect="openEmployee($event)"
-            @changed="refreshEmployee()"
-            @error="employeeError = $event"
-            @notice="toast"
-          />
-          <EmployeeThoughts
-            v-if="employeeTab === 'thoughts' && selectedEmployee"
-            :key="selectedEmployee"
-            :api="api"
-            :employee-id="selectedEmployee"
-            :name="employee.name"
-            :avatar="employee.avatar"
-            :can-manage="!!employee.canManage"
-            :readonly="!canExecute"
-            :sleeping="!!employee.sleeping"
-            :working="!employee.sleeping && activeTasks.some((task) => task.status === 'running')"
-            :revision="thoughtsRevision"
-            @chat="chatFromThought"
-            @action="openThoughtAction"
-            @open-task="openThoughtTask"
-            @error="employeeError = $event"
-            @notice="toast"
-          />
-          <div v-if="employeeTab === 'memories'" class="page-scroll"><EmployeeMemories :key="selectedEmployee" :memories="employee.memories || []" :can-manage="employee.canManage" :save="saveMemory" :forget="forgetMemory" :resolve="resolveMemory" :pin="pinMemory" :search="memorySearch" /></div>
-          <EmployeeCapabilities v-if="employeeTab === 'capabilities'" :key="user.id + ':' + selectedEmployee" :api="api" :employee-id="selectedEmployee" @error="employeeError = $event" @notice="toast" />
-          <EmployeeSettings
-            v-if="employeeTab === 'settings' && employee.canManage"
-            :employee="employee"
-            :api="api"
-            :saving="employeeSaving"
-            :sleep-saving="employeeSleepSaving"
-            :deleting="employeeDeleting"
-            :resetting="employeeResetting"
-            @save="saveEmployeeSettings"
-            @toggle-sleep="toggleEmployeeSleep"
-            @delete="deleteEmployee"
-            @reset="resetEmployee"
-            @avatar="selectedEmployee === $event.employeeId && (employee.avatar = $event.avatar)"
-            @cancel="employeeTab = 'chat'"
-          />
+          <div v-if="employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="view === 'employee' && !employeeSession && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
+          <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">
+            <EmployeeTasks
+              :key="selectedEmployee"
+              :employee-id="selectedEmployee"
+              :api="api"
+              :csrf="csrfToken"
+              :running="runningTasks"
+              :attention="attentionTasks"
+              :waiting="waitingTasks"
+              :history="historyTasks"
+              :has-more-history="!!employee.hasMoreFinishedTasks"
+              :total-history="employee.totalFinishedTasks ?? historyTasks.length"
+              :loading-more-history="loadingMoreHistory"
+              :filter="employeeTaskFilter"
+              :focus="employeeTaskFocus"
+              :readonly="!canExecute"
+              :act="employeeTaskAction"
+              :clients="employee.executionClients || []"
+              :handoff="employee.canManage && canExecute ? handoffTask : undefined"
+              :can-open-browser="!!employee.canManage"
+              :save-memory="saveMemory"
+              @filter="employeeTaskFilter = $event"
+              @select="employeeTaskFocus = $event"
+              @inspect="openEmployee($event)"
+              @chat="employeeTab = 'chat'"
+              @quote-task="quoteTaskInChat"
+              @open-browser="openAssistBrowser"
+              @open-settings="openAssistSettings"
+              @changed="refreshEmployee(true, { skipList: true })"
+              @load-more-history="loadMoreEmployeeHistory"
+            />
+          </div>
+          <div v-if="visitedEmployeeTabs.has('schedule') && selectedEmployee" v-show="employeeTab === 'schedule'" class="employee-tab-pane">
+            <EmployeeSchedule
+              :key="selectedEmployee"
+              :api="api"
+              :employee-id="selectedEmployee"
+              :can-manage="!!employee.canManage && canExecute"
+              :sleeping="!!employee.sleeping"
+              :revision="employeeScheduleVersion"
+              @open-task="openEmployeeTask"
+              @inspect="openEmployee($event)"
+              @changed="refreshEmployee(false, { skipList: true })"
+              @error="employeeError = $event"
+              @notice="toast"
+            />
+          </div>
+          <div v-if="visitedEmployeeTabs.has('thoughts') && selectedEmployee" v-show="employeeTab === 'thoughts'" class="employee-tab-pane">
+            <EmployeeThoughts
+              :key="selectedEmployee"
+              :api="api"
+              :employee-id="selectedEmployee"
+              :name="employee.name"
+              :avatar="employee.avatar"
+              :can-manage="!!employee.canManage"
+              :readonly="!canExecute"
+              :sleeping="!!employee.sleeping"
+              :working="!employee.sleeping && activeTasks.some((task) => task.status === 'running')"
+              :revision="thoughtsRevision"
+              @chat="chatFromThought"
+              @action="openThoughtAction"
+              @open-task="openThoughtTask"
+              @error="employeeError = $event"
+              @notice="toast"
+            />
+          </div>
+          <div v-if="visitedEmployeeTabs.has('memories') && selectedEmployee" v-show="employeeTab === 'memories'" class="page-scroll"><EmployeeMemories :key="selectedEmployee" :memories="employee.memories || []" :can-manage="employee.canManage" :save="saveMemory" :forget="forgetMemory" :resolve="resolveMemory" :pin="pinMemory" :search="memorySearch" /></div>
+          <div v-if="visitedEmployeeTabs.has('capabilities') && selectedEmployee" v-show="employeeTab === 'capabilities'" class="employee-tab-pane"><EmployeeCapabilities :key="user.id + ':' + selectedEmployee" :api="api" :employee-id="selectedEmployee" @error="employeeError = $event" @notice="toast" /></div>
+          <div v-if="visitedEmployeeTabs.has('settings') && employee.canManage && selectedEmployee" v-show="employeeTab === 'settings'" class="employee-tab-pane">
+            <EmployeeSettings
+              :key="selectedEmployee"
+              :employee="employee"
+              :api="api"
+              :saving="employeeSaving"
+              :sleep-saving="employeeSleepSaving"
+              :deleting="employeeDeleting"
+              :resetting="employeeResetting"
+              @save="saveEmployeeSettings"
+              @toggle-sleep="toggleEmployeeSleep"
+              @delete="deleteEmployee"
+              @reset="resetEmployee"
+              @avatar="selectedEmployee === $event.employeeId && (employee.avatar = $event.avatar)"
+              @cancel="employeeTab = 'chat'"
+            />
+          </div>
         </template>
       </section>
       <WorkspaceFilesView v-else-if="view === 'workspace'" :api="api" :csrf="csrfToken" :can-execute="canExecute" :container-admin="isAdmin && user.cloudIsolated" :user-id="user.id" @error="error = $event" @notice="notice = $event" />
       <ResourcesView v-else-if="view === 'resources'" />
       <TokenStatsView v-else-if="view === 'usage'" :api="api" :admin="isAdmin" :self-id="user.id" />
-      <BrowserView v-else-if="view === 'browser' && isAdmin" :api="api" :csrf="csrfToken" />
+      <BrowserView v-else-if="view === 'browser' && isAdmin" :api="api" :csrf="csrfToken" :active="view === 'browser'" />
       <ExperiencesView v-else-if="view === 'experiences'" :api="api" :tab="pageSub" @tab="setPageTab" />
       <SettingsView v-else-if="view === 'settings'" :api="api" :config="config" :user-id="user.id" :models="catalogModels" :tab="pageSub" :admin="isAdmin" :can-execute="canExecute" :employees="myEmployees" @tab="setPageTab" @saved="config = $event" @error="error = $event" @notice="notice = $event" />
     </section>
+    <div v-if="takeoverRequests.length" class="takeover-stack" role="alertdialog" aria-modal="false" aria-label="热心市民申请控制 Chrome">
+      <div class="takeover-card">
+        <div class="takeover-head">
+          <Icon name="globe" :size="16" />
+          <strong>{{ takeoverRequests[0].employeeName ? `${takeoverRequests[0].employeeName} 申请控制 Chrome` : "热心市民申请控制 Chrome" }}</strong>
+          <span v-if="takeoverRequests.length > 1" class="count warn">{{ takeoverRequests.length }}</span>
+          <button type="button" class="icon sm" aria-label="拒绝并关闭" @click="resolveTakeover(takeoverRequests[0], false)"><Icon name="close" :size="14" /></button>
+        </div>
+        <p v-if="takeoverRequests[0].text" class="takeover-body">{{ takeoverRequests[0].text }}</p>
+        <div class="takeover-actions">
+          <button type="button" class="sm ghost" :disabled="takeoverRequests[0].busy" @click="resolveTakeover(takeoverRequests[0], false)">拒绝 (Esc)</button>
+          <button type="button" class="sm primary" :disabled="takeoverRequests[0].busy" @click="resolveTakeover(takeoverRequests[0], true)">允许控制</button>
+        </div>
+      </div>
+    </div>
     <div class="toasts" aria-live="polite">
-      <div v-if="error" class="toast error" role="alert"><Icon name="alert" :size="16" /><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭错误" @click="error = ''"><Icon name="close" :size="14" /></button></div>
+      <div
+        v-if="error"
+        class="toast error"
+        role="alert"
+        @mouseenter="pauseErrorToast"
+        @mouseleave="resumeErrorToast"
+        @focusin="pauseErrorToast"
+        @focusout="resumeErrorToast"
+      ><Icon name="alert" :size="16" /><span>{{ error }}</span><button type="button" class="icon" aria-label="关闭错误" @click="error = ''"><Icon name="close" :size="14" /></button></div>
       <div v-if="notice" class="toast notice" role="status"><Icon name="check" :size="16" /><span>{{ notice }}</span><button type="button" class="icon" aria-label="关闭提示" @click="notice = ''"><Icon name="close" :size="14" /></button></div>
     </div>
+    <GlobalCommandPalette
+      :open="paletteOpen"
+      :employees="employees"
+      :groups="groups"
+      :tasks="paletteTasks"
+      :is-admin="isAdmin"
+      :can-execute="canExecute"
+      :selected-employee-id="selectedEmployee"
+      :selected-group-id="selectedGroup"
+      :current-view="view"
+      :bind-global-shortcut="false"
+      @update:open="paletteOpen = $event"
+      @close="paletteOpen = false"
+      @select-employee="(id) => chooseEmployee(id)"
+      @select-group="(id) => openGroup(id)"
+      @select-task="openPaletteTask"
+      @navigate="navigateFromPalette"
+    />
     <EmployeeSummonOverlay v-if="summonedEmployee" :employee="summonedEmployee" @close="finishSummon(false)" @customize="finishSummon(true)" />
   </div>
 </template>
@@ -1953,8 +2771,41 @@ const unread = useUnread(() => ({ api, view, creatingEmployee, employeeSession, 
 .employee-workspace { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .employee-workspace > .banner { flex: none; }
 .employee-workspace > .page-scroll { padding: 20px 24px; }
+.employee-tab-pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .employee-chat-layout { position: relative; display: flex; flex: 1; min-height: 0; min-width: 0; }
 .chat-main { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.chat-transcript-stage { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.jump-bottom-pill { position: absolute; left: 50%; bottom: 14px; z-index: 15; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 14px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--surface); color: var(--text); font-size: 12px; font-weight: 500; box-shadow: var(--sh-md); }
+.jump-bottom-pill:hover { border-color: var(--accent); color: var(--accent-text); }
+.outbox-turn { margin-top: 8px; }
+.outbox-message { display: grid; gap: 6px; opacity: .88; }
+.outbox-message.failed { opacity: 1; border-color: var(--danger-border); }
+.outbox-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.outbox-images { display: flex; flex-wrap: wrap; gap: 6px; }
+.outbox-images img { width: 72px; height: 72px; object-fit: cover; border-radius: 8px; cursor: zoom-in; }
+.outbox-files { display: flex; flex-wrap: wrap; gap: 6px; }
+.outbox-file-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; background: var(--surface-2); font-size: 11px; color: var(--text-2); }
+.outbox-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; }
+.outbox-status { color: var(--muted); }
+.outbox-status.failed { color: var(--danger); }
+.outbox-retry { color: var(--accent-text); }
+.composer.dragging { border-color: var(--accent); background: var(--accent-softer); box-shadow: 0 0 0 3px var(--accent-ring); }
+.drop-hint { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 10px; margin-bottom: 6px; border: 1px dashed var(--accent); border-radius: var(--r-md); color: var(--accent-text); font-size: 12px; font-weight: 500; }
+.attachment-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 220px; min-height: 28px; padding: 2px 6px 2px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); font-size: 11.5px; color: var(--text-2); }
+.attachment-chip.is-thumb { padding-left: 3px; border-radius: 10px; }
+.attachment-thumb { width: 28px; height: 28px; border-radius: 7px; object-fit: cover; flex: none; cursor: zoom-in; }
+.attachment-name { min-width: 0; }
+.attachment-remove { width: 20px; min-height: 20px; padding: 0; border-radius: 50%; }
+.upload-progress-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 11.5px; color: var(--muted); }
+.upload-progress-label { flex: none; }
+.upload-progress-bar { flex: 1; height: 5px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+.upload-progress-bar > i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .12s ease; }
+.takeover-stack { position: fixed; top: calc(var(--app-top, 0px) + 14px); left: 50%; z-index: 65; transform: translateX(-50%); width: min(480px, calc(100vw - 24px)); pointer-events: auto; }
+.takeover-card { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--sh-lg); animation: rise-in .14s ease; }
+.takeover-head { display: flex; align-items: center; gap: 8px; color: var(--warn); font-size: 13px; }
+.takeover-head strong { flex: 1; min-width: 0; color: var(--text); }
+.takeover-body { margin: 0; color: var(--text-2); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; }
+.takeover-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .attention-strip { display: flex; align-items: center; justify-content: flex-start; gap: 10px; flex: none; width: calc(100% - 24px); max-width: 796px; height: auto; min-height: 44px; margin: 10px auto 0; padding: 8px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); color: var(--warn); text-align: left; }
 .attention-strip:hover:not(:disabled) { border-color: var(--warn); background: var(--warn-soft); }
 .attention-strip > span { display: grid; flex: 1; min-width: 0; gap: 1px; }

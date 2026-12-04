@@ -1,5 +1,5 @@
 import { defineEventHandler, getRequestURL } from "h3";
-import { employeeLive } from "../../../../core/application";
+import { employeeLiveForChannel } from "../../../../core/application";
 import { check } from "../../../../core/auth";
 import { bodyJSON } from "../../../../core/http-auth-routes";
 import { principal } from "../../../../core/http-auth";
@@ -8,9 +8,13 @@ import type { Obj } from "../../../../core/util";
 // Upstream half of the browser stream: every user gesture is one small POST, in order.
 export default defineEventHandler(async (event) => {
   const body = await bodyJSON(event, 1 << 20),
-    who = principal(event),
-    hub = await employeeLive(getRequestURL(event).searchParams.get("employeeId") || undefined);
+    who = principal(event);
   check(typeof body.channel === "string" && body.message && typeof body.message === "object", 400, "Invalid realtime message");
-  await hub.messageByChannel(body.channel, who, body.message as Obj);
+  const hub = await employeeLiveForChannel(
+    body.channel,
+    getRequestURL(event).searchParams.get("employeeId") || undefined,
+  );
+  // Auth middleware already verified `who`; pass verified=true so LiveSession reuses its cached canUse authorization.
+  await hub.messageByChannel(body.channel, who, body.message as Obj, true);
   return { ok: true };
 });
