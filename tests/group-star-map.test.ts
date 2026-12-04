@@ -228,6 +228,37 @@ test("group-star-map-engine: space canvas layers are strictly dark-only, DPR-cap
     "skips dustLayer draw when completely offscreen",
   );
 
+  // Group-seeded determinism: identical group seed yields identical canvas ops; distinct group seeds differ
+  const captureSpaceOps = (gid: string) => {
+    const seq: string[] = [];
+    const factory = () => {
+      const ctx = {
+        globalAlpha: 1,
+        fillStyle: "" as unknown,
+        scale: (...a: number[]) => seq.push(`s:${a.map((n) => n.toFixed(2)).join(",")}`),
+        translate: (...a: number[]) => seq.push(`t:${a.map((n) => n.toFixed(1)).join(",")}`),
+        beginPath: () => {},
+        arc: (x: number, y: number, r: number) => seq.push(`a:${x.toFixed(1)},${y.toFixed(1)},${r.toFixed(2)}`),
+        fill: () => {},
+        fillRect: (x: number, y: number) => seq.push(`r:${x.toFixed(1)},${y.toFixed(1)}`),
+        drawImage: () => {},
+        save: () => {},
+        restore: () => {},
+        setTransform: () => {},
+        createRadialGradient: () => ({ addColorStop: () => {} }),
+      };
+      return { width: 0, height: 0, getContext: () => ctx };
+    };
+    const l = buildSpaceLayers({ createCanvas: factory, dustCount: 60, seed: hashStarStr("space:" + gid) });
+    disposeSpaceLayers(l);
+    return seq.join("|");
+  };
+  const opsG1a = captureSpaceOps("g-alpha");
+  const opsG1b = captureSpaceOps("g-alpha");
+  const opsG2 = captureSpaceOps("g-beta");
+  assert.equal(opsG1a, opsG1b, "group-seeded buildSpaceLayers is deterministic across refreshes");
+  assert.notEqual(opsG1a, opsG2, "different groups derive distinct deterministic starfields");
+
   disposeSpaceLayers(layers);
   assert.equal(layers.dustLayer, null);
   assert.equal(layers.starLayers.length, 0);
@@ -361,6 +392,13 @@ test("GroupStarMap & shell integration static contracts: Vapor SFC, star-* defs,
   assert.ok(starMap.includes('data-map-mode="dark"'), "GroupStarMap.vue locks data-map-mode='dark'");
   assert.ok(starMap.includes("color-scheme: dark;"), "GroupStarMap.vue isolates dark color-scheme");
 
+  // Shared groupSeedOffset & pickHeadTask contracts (no duplicated groupSeedOffset in SFCs)
+  const territoryMap = await readFile("web/src/GroupTerritoryMap.vue", "utf8");
+  assert.ok(!starMap.includes("function groupSeedOffset("), "GroupStarMap.vue imports shared groupSeedOffset instead of duplicating");
+  assert.ok(!territoryMap.includes("function groupSeedOffset("), "GroupTerritoryMap.vue imports shared groupSeedOffset instead of duplicating");
+  assert.ok(starMap.includes("groupSeedOffset") && territoryMap.includes("groupSeedOffset"), "both maps use shared groupSeedOffset");
+  assert.ok(starMap.includes("pickHeadTask") && territoryMap.includes("pickHeadTask"), "both maps use shared pickHeadTask for overview chain clicks");
+
   // 60fps smoothness & 3-tier semantic LOD contracts
   assert.ok(starMap.includes('class="star-pan-layer"'), "wraps SVG in overscanned GPU .star-pan-layer");
   assert.ok(starMap.includes(':data-star-lod="starLod"'), "exposes 3-tier data-star-lod attribute");
@@ -431,7 +469,7 @@ const execFileAsync = promisify(execFile);
 
 test(
   "GroupChat star map browser E2E: switching, canvas+SVG, pan/zoom/grid/tooltip/filter/chain/detail/bot-filter/fullscreen/live-update/themes",
-  { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 240000 },
+  { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 300000 },
   async () => {
     const root = process.cwd();
     const temp = join(root, ".tmp");
@@ -450,7 +488,7 @@ test(
     try {
       await writeFile(
         join(dir, "index.html"),
-        '<!doctype html><html lang="zh-CN" data-theme="ink-dark"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;height:100%}#app{display:flex;height:100vh;min-width:0}#result{display:none}</style><div id="app"></div><pre id="result">pending</pre><script type="module" src="./fixture.js"></script></html>',
+        '<!doctype html><html lang="zh-CN" data-theme="ink-dark"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;height:100%}#app{display:flex;height:100vh;min-width:0}#result,#snapshot{display:none}</style><div id="app"></div><pre id="result">pending</pre><pre id="snapshot"></pre><script type="module" src="./fixture.js"></script></html>',
       );
 
       await writeFile(
@@ -521,6 +559,8 @@ test(
 
         const mode = new URLSearchParams(location.search).get('mode') || 'verify';
         const isSingleBotFixture = mode === 'screenshot-mid' || mode === 'verify-single-bot';
+        const isDeterminismClean = mode === 'verify-determinism-clean';
+        const isDeterminismDelayed = mode === 'verify-determinism-delayed';
         setTheme(mode === 'screenshot-light' ? 'ink-light' : 'ink-dark');
 
         const parseTranslateOnly = (el) => {
@@ -628,6 +668,8 @@ test(
         ];
         const sentPayloads = [];
 
+        let releaseDelayedTasks = null;
+        const delayedTasksGate = isDeterminismDelayed ? new Promise((r) => { releaseDelayedTasks = r; }) : null;
         const api = async (path, method = 'GET', body) => {
           if (path.includes('/messages?')) {
             const q = new URLSearchParams(path.split('?')[1]);
@@ -654,7 +696,8 @@ test(
           }
           if (path.endsWith('/read')) return {};
           if (path.startsWith('/groups/' + groupId + '/tasks?')) {
-            return { members: membersData.map((m) => ({ ...m, tasks: [...m.tasks] })) };
+            if (delayedTasksGate) await delayedTasksGate;
+            return { members: membersData.map((m) => ({ ...m, tasks: isDeterminismDelayed ? [...m.tasks].reverse() : [...m.tasks] })) };
           }
           if (path.startsWith('/groups/' + groupId + '/tasks/')) {
             const taskId = path.split('/').at(-1);
@@ -686,8 +729,40 @@ test(
         }).use(vaporInteropPlugin);
 
         try {
+          if (isDeterminismDelayed) {
+            localStorage.setItem('vega:group-map-cells:' + groupId, JSON.stringify({ '__sentinel__': { q: 9, r: -9 } }));
+          }
           app.mount('#app');
           await waitFor(() => document.querySelector('.world-svg') && document.querySelector('.realm-stage'));
+          if (isDeterminismDelayed) {
+            const headerButtonsEarly = [...document.querySelectorAll('.page-header .actions button')];
+            const starBtnEarly = headerButtonsEarly.find((b) => b.textContent.includes('星空图'));
+            starBtnEarly.click();
+            await waitFor(() => !!document.querySelector('.star-stage svg.star-world-svg'));
+            await flush(4);
+            const midStorage = JSON.parse(localStorage.getItem('vega:group-map-cells:' + groupId) || '{}');
+            check(!!midStorage['__sentinel__'], 'loading=true empty-members frame must NOT wipe localStorage cells on Star Map: ' + JSON.stringify(midStorage));
+            releaseDelayedTasks();
+            await waitFor(() => document.querySelectorAll('.star-stage svg.star-world-svg .star-hit').length === 11, 50, 60);
+            await settleReveal();
+            const starStageD = document.querySelector('.star-stage');
+            const starSvgD = starStageD.querySelector('svg.star-world-svg');
+            const canvasD = starStageD.querySelector('canvas.star-space-canvas');
+            const ctxD = canvasD.getContext('2d');
+            const samplePts = [[40, 40], [220, 180], [480, 360], [720, 520]].map(([px, py]) => [...ctxD.getImageData(px, py, 1, 1).data]);
+            const snap = {
+              rootTransform: starSvgD.querySelector('#starWorldRoot')?.getAttribute('transform'),
+              stars: [...starSvgD.querySelectorAll('.star-hit')].map((el) => [el.getAttribute('data-map-task-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+              cells: [...starSvgD.querySelectorAll('.star-cell')].map((el) => [el.getAttribute('data-hit-id'), el.getAttribute('d')]).sort((a, b) => a[0].localeCompare(b[0])),
+              juns: [...starSvgD.querySelectorAll('.star-jun-label')].map((el) => [el.getAttribute('data-map-jun-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+              watermarks: [...starSvgD.querySelectorAll('.empire-watermark')].map((el) => [el.getAttribute('data-empire-banner-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+              persisted: JSON.parse(localStorage.getItem('vega:group-map-cells:' + groupId) || '{}'),
+              canvasSamples: samplePts,
+            };
+            document.querySelector('#snapshot').textContent = JSON.stringify(snap);
+            document.querySelector('#result').textContent = 'ok';
+            throw '__STOP__';
+          }
           await flush(6);
 
           // 1. Default mount renders 疆域图 without regression; 星空图 button sits right next to it
@@ -813,6 +888,23 @@ test(
 
           // ZERO duplicate SVG IDs with both maps in DOM
           assertNoDuplicateSvgIds('after switching to star map');
+
+          if (isDeterminismClean) {
+            const ctxC = canvas.getContext('2d');
+            const samplePts = [[40, 40], [220, 180], [480, 360], [720, 520]].map(([px, py]) => [...ctxC.getImageData(px, py, 1, 1).data]);
+            const snap = {
+              rootTransform: starSvg.querySelector('#starWorldRoot')?.getAttribute('transform'),
+              stars: [...starSvg.querySelectorAll('.star-hit')].map((el) => [el.getAttribute('data-map-task-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+              cells: [...starSvg.querySelectorAll('.star-cell')].map((el) => [el.getAttribute('data-hit-id'), el.getAttribute('d')]).sort((a, b) => a[0].localeCompare(b[0])),
+              juns: [...starSvg.querySelectorAll('.star-jun-label')].map((el) => [el.getAttribute('data-map-jun-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+              watermarks: [...starSvg.querySelectorAll('.empire-watermark')].map((el) => [el.getAttribute('data-empire-banner-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+              persisted: JSON.parse(localStorage.getItem('vega:group-map-cells:' + groupId) || '{}'),
+              canvasSamples: samplePts,
+            };
+            document.querySelector('#snapshot').textContent = JSON.stringify(snap);
+            document.querySelector('#result').textContent = 'ok';
+            throw '__STOP__';
+          }
 
           if (mode === 'screenshot-dark') {
             check(document.documentElement.dataset.theme === 'ink-dark', 'global theme is ink-dark');
@@ -994,19 +1086,46 @@ test(
           await flush(3);
           check(!starSvg.querySelector('[data-map-task-id="dev-1"]').classList.contains('dimmed'), '全星域 filter restores all stars');
 
-          // 8. Focus a chain + inline renameChain + exit chain focus
+          // 8. Overview direct-open chain click + inline renameChain via [data-rename-jun-id] + micro-LOD route-tag focusChain
           await new Promise((r) => setTimeout(r, 180)); // past drag click suppression window
           const chainLabel = starSvg.querySelector('[data-map-chain-id="ch-star"]');
           check(!!chainLabel && chainLabel.textContent.includes('星空图核心引擎改造'), 'multi-task sector chain label renders unified chainTitle');
-          chainLabel.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-          await flush(4);
-          const routeBanner = starStage.querySelector('.star-route-banner');
-          check(!!routeBanner && routeBanner.textContent.includes('星空图核心引擎改造'), 'clicking chain focuses route banner');
-          check(!starSvg.querySelector('[data-map-task-id="dev-2"]').classList.contains('dimmed'), 'focused chain star remains highlighted');
-          check(starSvg.querySelector('[data-map-task-id="doc-1"]').classList.contains('dimmed'), 'non-chain star dims during chain focus');
 
-          // Rename chain via banner button
-          routeBanner.querySelector('.star-route-rename-btn').click();
+          // 8a. Hovering chain overview label shows direct-open hint; solo overview label delegates to task tooltip
+          const chainRect = chainLabel.getBoundingClientRect();
+          chainLabel.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: chainRect.left + chainRect.width / 2, clientY: chainRect.top + chainRect.height / 2 }));
+          await flush(3);
+          check(tt.classList.contains('show') && tt.textContent.includes('点击进入任务话题') && !tt.textContent.includes('点击聚焦航道'), 'chain overview tooltip promises direct task open: ' + tt.textContent);
+          const soloLabel = starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:doc-1"]');
+          check(!!soloLabel, 'solo sector label exists');
+          const soloRect = soloLabel.getBoundingClientRect();
+          soloLabel.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: soloRect.left + soloRect.width / 2, clientY: soloRect.top + soloRect.height / 2 }));
+          await flush(3);
+          check(tt.classList.contains('show') && !tt.textContent.includes('星区任务链'), 'solo sector label delegates to task tooltip instead of chain tooltip: ' + tt.textContent);
+          starSvg.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
+          await flush(2);
+
+          // 8b. Clicking chain overview label directly opens head task (dev-2 waiting) instead of zooming/focusing
+          chainLabel.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          await flush(10);
+          check(!!document.querySelector('.task-detail') && document.querySelector('.group-chat-tabs').textContent.includes('话题'), 'clicking chain overview label directly opens TaskDetail + topic chat');
+          check(document.querySelector('.task-detail').textContent.includes('超空间航道碰撞优化'), 'clicking chain overview label opens head waiting task dev-2');
+          check(!starStage.querySelector('.star-route-banner'), 'clicking chain overview label does NOT enter focusChain banner');
+          document.querySelector('[aria-label="返回任务列表"]').click();
+          await flush(10);
+          check(getComputedStyle(starPane).display !== 'none' && starStage.getAttribute('data-zoom-lod') === 'overview', 'returning from direct-opened chain task returns to overview Star Map');
+
+          // 8c. Clicking a chain polygon cell (.star-cell) in overview LOD directly opens that exact cell task (dev-1)
+          starSvg.querySelector('.star-cell[data-hit-id="dev-1"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          await flush(10);
+          check(!!document.querySelector('.task-detail') && document.querySelector('.task-detail').textContent.includes('星图着色器与坐标底座'), 'clicking chain .star-cell in overview directly opens that cell task dev-1');
+          document.querySelector('[aria-label="返回任务列表"]').click();
+          await flush(10);
+
+          // 8d. Inline chain rename via [data-rename-jun-id="ch-star"]
+          const starRenameBtn = starSvg.querySelector('[data-rename-jun-id="ch-star"]');
+          check(!!starRenameBtn, 'controllable star chain exposes rename trigger');
+          starRenameBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
           await flush(4);
           const renameInput = starStage.querySelector('.rename-chain-card input');
           check(!!renameInput, 'inline rename chain card opens');
@@ -1016,11 +1135,23 @@ test(
           await flush(8);
           check(starSvg.querySelector('[data-map-chain-id="ch-star"]').textContent.includes('星海核心引擎二期'), 'renaming chain updates star map live');
 
-          // Exit chain focus
+          // 8e. Micro-LOD route-tag still focuses chain cleanly and exits back to full galaxy
+          lodToggleBtn.click();
+          await settleLodTransitions();
+          const routeTag = starSvg.querySelector('.star-route-tag[data-hit-chain-id="ch-star"]');
+          check(!!routeTag, 'micro LOD exposes clickable chain route tag');
+          routeTag.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          await flush(4);
+          const routeBanner = starStage.querySelector('.star-route-banner');
+          check(!!routeBanner && routeBanner.textContent.includes('星海核心引擎二期'), 'clicking micro-LOD route tag focuses chain banner');
+          check(!starSvg.querySelector('[data-map-task-id="dev-2"]').classList.contains('dimmed'), 'focused chain star remains highlighted');
+          check(starSvg.querySelector('[data-map-task-id="doc-1"]').classList.contains('dimmed'), 'non-chain star dims during chain focus');
           starStage.querySelector('.star-route-banner button:last-child').click();
           await flush(4);
           check(!starStage.querySelector('.star-route-banner'), 'exiting chain focus dismisses banner');
           check(!starSvg.querySelector('[data-map-task-id="doc-1"]').classList.contains('dimmed'), 'all stars un-dim after exiting chain focus');
+          fitBtn.click();
+          await settleLodTransitions();
 
           // 9. Clicking a star system opens Vega TaskDetail + topic chat, and back returns cleanly to 星空图 (NOT 疆域图!)
           await new Promise((r) => setTimeout(r, 160));
@@ -1090,11 +1221,11 @@ test(
               return Object.fromEntries(props.map((p) => [p, cs[p]]));
             };
             const stageCs = getComputedStyle(starStage);
-            // Open rename modal briefly to audit modal & input tokens under current global theme
-            starSvg.querySelector('[data-map-chain-id="ch-star"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
-            await flush(2);
-            starStage.querySelector('.star-route-rename-btn').click();
-            await flush(2);
+            // Open rename modal directly via [data-rename-jun-id] to audit modal & input tokens under current global theme
+            starSvg.querySelector('[data-rename-jun-id="ch-star"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            await flush(3);
+            starStage.querySelector('.rename-chain-card input')?.blur();
+            await new Promise((r) => setTimeout(r, 250));
             const snap = {
               modeAttr: starStage.getAttribute('data-map-mode'),
               bgVoidVar: stageCs.getPropertyValue('--star-bg-void').trim(),
@@ -1111,8 +1242,6 @@ test(
               canvasCorner: [...canvas.getContext('2d').getImageData(2, 2, 1, 1).data],
             };
             starStage.querySelector('.rename-close').click();
-            await flush(2);
-            starStage.querySelector('.star-route-banner button:last-child').click();
             await flush(2);
             return snap;
           };
@@ -1178,6 +1307,8 @@ test(
 
       const runs = [
         ["verify", "star-map-verify.png"],
+        ["verify-determinism-clean", "star-map-det-clean.png"],
+        ["verify-determinism-delayed", "star-map-det-delayed.png"],
         ["screenshot-mid", "star-map-mid.png"],
         ["screenshot-macro", "star-map-macro.png"],
         ["screenshot-micro", "star-map-micro.png"],
@@ -1187,6 +1318,7 @@ test(
         ["screenshot-switch", "territory-to-star-switch.png"],
       ] as const;
 
+      const snapshots: Record<string, string> = {};
       for (const [mode, shot] of runs) {
         const { stdout } = await execFileAsync(
           browser,
@@ -1207,7 +1339,15 @@ test(
         );
         const report = stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1];
         assert.equal(report, "ok", `${mode}: ${report || "no report"}`);
+        const snap = stdout.match(/<pre id="snapshot">([\s\S]*?)<\/pre>/)?.[1];
+        if (snap) snapshots[mode] = snap;
       }
+      assert.ok(snapshots["verify-determinism-clean"] && snapshots["verify-determinism-delayed"], "both Star Map determinism snapshots captured");
+      assert.equal(
+        snapshots["verify-determinism-delayed"],
+        snapshots["verify-determinism-clean"],
+        "delayed-load shuffled refresh produces byte-for-byte identical Star Map layout, labels, camera, persisted cells, and starfield canvas",
+      );
     } finally {
       await server.close();
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

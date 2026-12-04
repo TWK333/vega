@@ -239,6 +239,20 @@ export const LIFECYCLE_TERRITORY_TINTS = {
   },
 };
 
+/**
+ * Deterministic map seed offset (29..996) derived from a group ID.
+ * Shared across Territory Map and Star Map so every group has a fixed seed across refreshes.
+ * @param {string | null | undefined} [groupId]
+ * @returns {number}
+ */
+export function groupSeedOffset(groupId = "") {
+  if (!groupId) return 29;
+  const s = String(groupId);
+  let h = 29;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 997;
+  return h || 29;
+}
+
 export function hash2(key, seedOffset = 29) {
   let h = (2166136261 ^ (seedOffset * 16777619)) >>> 0;
   for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 16777619);
@@ -449,7 +463,7 @@ export function clipVoronoiCell(site, allSites) {
     .filter((s) => s.key !== site.key)
     .map((s) => ({ s, d2: (s.x - site.x) ** 2 + (s.y - site.y) ** 2 }))
     .filter((item) => item.d2 < (SPACING * 3.4) ** 2)
-    .sort((a, b) => a.d2 - b.d2);
+    .sort((a, b) => a.d2 - b.d2 || String(a.s.key).localeCompare(String(b.s.key)));
 
   const EPS = 1e-6;
   for (const { s: other } of nearby) {
@@ -734,7 +748,7 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
         }
       }
       if (openCandidates.length) {
-        openCandidates.sort((a, b) => b.score - a.score);
+        openCandidates.sort((a, b) => b.score - a.score || a.cand.q - b.cand.q || a.cand.r - b.cand.r);
         return openCandidates[0].cand;
       }
       frontier = next;
@@ -744,11 +758,18 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
 
   // 2. Restore previously placed tasks first so adding or deleting a task never shuffles other cities:
   // deleting a task simply returns its own tile back to unclaimed fog.
-  const validTasks = tasks.filter((t) => byProv.has(t.provinceId));
+  const compareTaskChronological = (a, b) => {
+    const cDiff = (a.createdAt || 0) - (b.createdAt || 0);
+    if (cDiff !== 0) return cDiff;
+    const pDiff = (a.parentId ? 1 : 0) - (b.parentId ? 1 : 0);
+    if (pDiff !== 0) return pDiff;
+    const sDiff = (a.chainSeq ?? 9999) - (b.chainSeq ?? 9999);
+    if (sDiff !== 0) return sDiff;
+    return String(a.id).localeCompare(String(b.id));
+  };
+  const chronologicalTasks = tasks.filter((t) => byProv.has(t.provinceId)).sort(compareTaskChronological);
   const placedIds = new Set();
-  const existingOrdered = [...validTasks]
-    .filter((t) => previousCells.has(t.id))
-    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || String(a.id).localeCompare(String(b.id)));
+  const existingOrdered = chronologicalTasks.filter((t) => previousCells.has(t.id));
 
   for (const task of existingOrdered) {
     const prev = previousCells.get(task.id);
@@ -761,18 +782,9 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     placedIds.add(task.id);
   }
 
-  // 3. Place new or reorganized tasks in deterministic chronological / chain order
-  const newTasks = validTasks
-    .filter((t) => !placedIds.has(t.id))
-    .sort((a, b) => {
-      const pDiff = (a.parentId ? 1 : 0) - (b.parentId ? 1 : 0);
-      if (pDiff !== 0) return pDiff;
-      const sDiff = (a.chainSeq ?? 9999) - (b.chainSeq ?? 9999);
-      if (sDiff !== 0) return sDiff;
-      const cDiff = (a.createdAt || 0) - (b.createdAt || 0);
-      if (cDiff !== 0) return cDiff;
-      return String(a.id).localeCompare(String(b.id));
-    });
+  // 3. Place new or reorganized tasks in canonical chronological order so live incremental additions
+  //    produce the exact same layout as a fresh clean-browser load (invariant to volatile status ordering).
+  const newTasks = chronologicalTasks.filter((t) => !placedIds.has(t.id));
 
   for (const task of newTasks) {
     const myCap = capitalCoords.get(task.provinceId);
@@ -780,8 +792,8 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     if (task.parentId && nodeCells.has(task.parentId)) {
       anchor = nodeCells.get(task.parentId);
     } else if (task.chainId) {
-      // If another member of this chain is already placed in this province, sprout near it
-      const peer = validTasks.find(
+      // If another member of this chain is already placed in this province, sprout near the earliest chronological peer
+      const peer = chronologicalTasks.find(
         (other) => other.id !== task.id && other.chainId === task.chainId && other.provinceId === task.provinceId && nodeCells.has(other.id),
       );
       if (peer) anchor = nodeCells.get(peer.id);
@@ -873,13 +885,15 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     }
   }
 
+  fogShapes.sort((a, b) => String(a.key).localeCompare(String(b.key)));
+
   // 7. Classify 3-tier borders (县界 -> 郡界 -> 州界 + 州际国境)
   const borders = classifyGroupBorders(provinces, occupied, coords);
 
   // 8. Derive real cross-province relays (when another bot in the group requested a task)
   const relays = [];
   const seenRelays = new Set();
-  for (const task of validTasks) {
+  for (const task of chronologicalTasks) {
     if (task.requester?.kind === "employee" && task.requester.id && task.requester.id !== task.provinceId && byProv.has(task.requester.id)) {
       const fromId = capitalNodeId(task.requester.id);
       const toId = task.id;
@@ -1166,11 +1180,18 @@ export function computeJunAreas(layout, tasks = []) {
   }
 
   // Place larger multi-cell chains first so major territories claim their optimal visual pole cleanly.
-  const orderedGroups = [...grouped.entries()].sort((a, b) => b[1].length - a[1].length);
+  const orderedGroups = [...grouped.entries()].sort(
+    (a, b) => b[1].length - a[1].length || String(a[0]).localeCompare(String(b[0])),
+  );
   const placedLabelRects = [];
 
   for (const [jid, items] of orderedGroups) {
-    items.sort((a, b) => (a.task.chainSeq ?? 9999) - (b.task.chainSeq ?? 9999) || (a.task.createdAt || 0) - (b.task.createdAt || 0));
+    items.sort(
+      (a, b) =>
+        (a.task.chainSeq ?? 9999) - (b.task.chainSeq ?? 9999) ||
+        (a.task.createdAt || 0) - (b.task.createdAt || 0) ||
+        String(a.task.id).localeCompare(String(b.task.id)),
+    );
     const shapes = items.map((i) => i.shape);
     const taskList = items.map((i) => i.task);
 
@@ -1298,7 +1319,7 @@ export function computeJunAreas(layout, tasks = []) {
     if (!interior.length) interior.push({ x: primary[0].cx, y: primary[0].cy, dEdge: 20 });
 
     // Select top interior candidates (highest boundary clearance + horizontal slice centers) for inscribed-box scoring
-    interior.sort((a, b) => b.dEdge - a.dEdge);
+    interior.sort((a, b) => b.dEdge - a.dEdge || a.x - b.x || a.y - b.y);
     const shortlist = interior.slice(0, 20);
     // Refine top 6 poles by recentering each within its own horizontal & vertical polygon slice
     const refined = [...shortlist];
@@ -1478,7 +1499,11 @@ export function computeProvinceBannerAnchors(layout, provinces = []) {
   // Order northernmost provinces first so upper states naturally claim top-center first.
   const ordered = [...provinces]
     .filter((p) => byProv.get(p.id)?.xs?.length)
-    .sort((a, b) => (byProv.get(a.id)?.topY ?? 0) - (byProv.get(b.id)?.topY ?? 0));
+    .sort(
+      (a, b) =>
+        (byProv.get(a.id)?.topY ?? 0) - (byProv.get(b.id)?.topY ?? 0) ||
+        String(a.id).localeCompare(String(b.id)),
+    );
 
   const placedRects = [];
   // Evaluate clearance at a zoomed-out reference scale (0.62) so banners never collide even in overview mode.
@@ -1486,7 +1511,9 @@ export function computeProvinceBannerAnchors(layout, provinces = []) {
 
   for (const prov of ordered) {
     const pb = byProv.get(prov.id);
-    const provShapes = allOccupied.filter((s) => s.provinceId === prov.id);
+    const provShapes = allOccupied
+      .filter((s) => s.provinceId === prov.id)
+      .sort((a, b) => String(a.key).localeCompare(String(b.key)));
     if (!provShapes.length) continue;
 
     const avgX = pb.xs.reduce((sum, v) => sum + v, 0) / pb.xs.length;

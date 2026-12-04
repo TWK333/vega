@@ -199,7 +199,8 @@ export function flattenChainTree<T extends ChainTaskLike>(tasksInChain: readonly
   return out;
 }
 
-function pickHeadTask<T extends ChainTaskLike>(visibleMembers: readonly T[], allMembers: readonly T[]): T {
+/** Pick the primary/head task to open or highlight for a chain (prioritizing attention -> active -> done -> latest). */
+export function pickHeadTask<T extends ChainTaskLike>(visibleMembers: readonly T[], allMembers: readonly T[]): T {
   const rank = (t: T) =>
     ATTENTION_STATUSES.has(t.status) ? 0
     : t.status === "running" || t.status === "recovering" ? 1
@@ -213,7 +214,9 @@ function pickHeadTask<T extends ChainTaskLike>(visibleMembers: readonly T[], all
     const seqA = typeof a.chainSeq === "number" ? a.chainSeq : 0;
     const seqB = typeof b.chainSeq === "number" ? b.chainSeq : 0;
     if (seqA !== seqB) return seqB - seqA;
-    return (b.finishedAt || b.createdAt || 0) - (a.finishedAt || a.createdAt || 0);
+    const tDiff = (b.finishedAt || b.createdAt || 0) - (a.finishedAt || a.createdAt || 0);
+    if (tDiff !== 0) return tDiff;
+    return String(a.id).localeCompare(String(b.id));
   })[0]!;
 }
 

@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { taskDisplayTitle } from "./conversation.js";
-import { resolveChainTitle } from "../../shared/task-chain";
+import { pickHeadTask, resolveChainTitle } from "../../shared/task-chain";
 import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, shortTime, taskLabel } from "./task-status.js";
 import {
   DETAIL_ZOOM_ENTER,
@@ -14,6 +14,7 @@ import {
   computeJunAreas,
   computeProvinceBannerAnchors,
   fitCartographicText,
+  groupSeedOffset,
   junIdOf,
   junLabelCounterScale,
   mapEdgeLabel,
@@ -31,6 +32,7 @@ import {
   computeStarFitCamera,
   disposeSpaceLayers,
   fogSitePosition,
+  hashStarStr,
   paintSpace,
   resolveEmpireStarPalette,
   resolveStarZoomLod,
@@ -107,6 +109,7 @@ let revealTimer = 0;
 let revealToken = 0;
 
 let spaceLayers = null;
+let lastSpaceSeed = NaN;
 let resizeObserver = null;
 let cachedBgVoid = STAR_SPACE_THEMES.deep.bgVoid;
 let cachedStageRect = null;
@@ -127,11 +130,13 @@ let activeHoverEl = null;
 
 let hasFittedOnce = false;
 let hasPlayedReveal = false;
+let hasDeferredInitialLoad = false;
 let lastGroupId = "";
 let previousCells = new Map();
 let previousTaskSnapshot = new Map(); // taskId -> { status, title }
 let lastLayout = null;
 let lastTopologyKey = "";
+let layoutPersisted = false;
 let pendingRender = false;
 let pendingRefit = false;
 let pendingFocusSync = false;
@@ -159,11 +164,13 @@ function safeSvgId(raw) {
   return String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
-function groupSeedOffset(groupId) {
-  if (!groupId) return 29;
-  let h = 29;
-  for (let i = 0; i < groupId.length; i++) h = (h * 31 + groupId.charCodeAt(i)) % 997;
-  return h || 29;
+function ensureSpaceLayers(groupId) {
+  const seed = hashStarStr(`space:${groupId || "default"}`);
+  if (spaceLayers && lastSpaceSeed === seed) return;
+  disposeSpaceLayers(spaceLayers);
+  spaceLayers = buildSpaceLayers({ theme: "deep", seed });
+  lastSpaceSeed = seed;
+  lastPaintedCam = null;
 }
 
 function loadPersistedCells(groupId) {
@@ -240,6 +247,7 @@ const flatTasks = computed(() => {
         id: task.id,
         status: task.status,
         createdAt: task.createdAt,
+        finishedAt: task.finishedAt,
         chainId: task.chainId,
         chainSeq: task.chainSeq,
         chainTitle: task.chainTitle || "",
@@ -266,7 +274,9 @@ const appearanceKey = computed(() => JSON.stringify([provinces.value, flatTasks.
 const topologyKey = computed(() => JSON.stringify([
   props.group?.id,
   provinces.value.map((p) => [p.id, p.seed.q, p.seed.r]),
-  flatTasks.value.map((t) => [t.id, t.provinceId, t.chainId, t.chainSeq, t.parentId, t.createdAt, t.requester?.kind, t.requester?.id]),
+  [...flatTasks.value]
+    .sort((a, b) => String(a.id).localeCompare(String(b.id)))
+    .map((t) => [t.id, t.provinceId, t.chainId, t.chainSeq, t.parentId, t.createdAt, t.requester?.kind, t.requester?.id]),
 ]));
 
 const junMetaById = computed(() => {
@@ -522,7 +532,7 @@ function syncSvgAnimationPlayback() {
   } catch {}
 }
 
-function fitCamera(layout) {
+function fitCamera(layout, { lockFit = !(props.loading && flatTasks.value.length === 0) } = {}) {
   const rect = getViewportRect(true);
   if (!rect || rect.width <= 0 || rect.height <= 0) return false;
   const hasBeacons = beaconTasks.value.length > 0;
@@ -538,7 +548,7 @@ function fitCamera(layout) {
   cam.x = fitted.x;
   cam.y = fitted.y;
   cam.scale = fitted.scale;
-  hasFittedOnce = true;
+  if (lockFit) hasFittedOnce = true;
   lastPaintedCam = null;
   applyTransform(true);
   return true;
@@ -917,6 +927,10 @@ function showCapitalTooltip(prov, provTasks, e) {
 }
 
 function showJunTooltip(area, prov, e) {
+  if (!area.isChain && area.tasks?.[0]) {
+    showTaskTooltip(area.tasks[0], prov, e);
+    return;
+  }
   const meta = junMetaById.value.get(area.junId);
   const title = meta?.title || area.tasks[0]?.fullTitle || "";
   const parts = [];
@@ -937,7 +951,7 @@ function showJunTooltip(area, prov, e) {
     title,
     intel: parts.length ? `包含 ${area.counts.total} 个关联任务（${parts.join(" · ")}）。` : `包含 ${area.counts.total} 个关联任务。`,
     meta: "星区任务链",
-    hint: "点击聚焦航道 ›",
+    hint: "点击进入任务话题 ›",
   };
   positionTooltip(e, true);
 }
@@ -1048,9 +1062,10 @@ function onSvgClick(e) {
   if (kind === "jun-label") {
     const jid = el.getAttribute("data-map-jun-id");
     const area = jid ? renderIndex.junAreas.get(jid) : null;
-    if (!area) return;
-    if (area.chainId) focusChain(area.chainId, junMetaById.value.get(jid)?.title || "");
-    else if (area.tasks[0]) openTask(area.tasks[0]);
+    if (!area || !area.tasks?.length) return;
+    const visibleAreaTasks = area.tasks.filter((t) => matchesFilter(t));
+    const target = pickHeadTask(visibleAreaTasks, area.tasks) || area.tasks[0];
+    if (target) openTask(target);
   }
 }
 
@@ -1087,15 +1102,21 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     renderIndex = createEmptyRenderIndex();
     lastLayout = null;
     lastTopologyKey = "";
+    layoutPersisted = false;
     repaintSpaceCanvas();
     return;
   }
 
+  const tasksLoading = Boolean(props.loading && taskList.length === 0);
   if (!lastLayout || lastTopologyKey !== topologyKey.value) {
     lastLayout = computeGroupRealmLayout({ provinces: provList, tasks: taskList, seedOffset, previousCells });
     lastTopologyKey = topologyKey.value;
+    layoutPersisted = false;
+  }
+  if (!tasksLoading && !layoutPersisted) {
     previousCells = lastLayout.cellAssignments;
     persistCells(props.group?.id, previousCells);
+    layoutPersisted = true;
   }
   const layout = lastLayout;
 
@@ -1225,7 +1246,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   cachedWorldRoot = root;
 
   if (refit || !hasFittedOnce) {
-    if (!fitCamera(layout)) applyTransform();
+    if (!fitCamera(layout, { lockFit: !tasksLoading })) applyTransform();
   } else {
     applyTransform();
   }
@@ -2203,6 +2224,7 @@ function diffAndRender(refit = false) {
     lastGroupId = gid;
     hasFittedOnce = false;
     hasPlayedReveal = false;
+    hasDeferredInitialLoad = false;
     zoomLod.value = "overview";
     starLod.value = "mid";
     focusedChainId.value = "";
@@ -2212,12 +2234,16 @@ function diffAndRender(refit = false) {
     previousTaskSnapshot = new Map();
     lastLayout = null;
     lastTopologyKey = "";
+    layoutPersisted = false;
     lastCompensatedScale = NaN;
     lastPaintedCam = null;
+    ensureSpaceLayers(gid);
   }
 
   const nextTasks = flatTasks.value;
-  const hadBaseline = previousTaskSnapshot.size > 0;
+  const tasksLoading = Boolean(props.loading && nextTasks.length === 0);
+  hasDeferredInitialLoad = tasksLoading;
+  const hadBaseline = !tasksLoading && previousTaskSnapshot.size > 0;
   const gained = new Set();
   const addedIds = new Set();
   const capturedIds = new Set();
@@ -2248,16 +2274,18 @@ function diffAndRender(refit = false) {
     }
   }
 
-  const shouldReveal = !hasPlayedReveal && provinces.value.length > 0 && (!props.loading || nextTasks.length > 0);
+  const shouldReveal = !hasPlayedReveal && provinces.value.length > 0 && !tasksLoading;
   if (shouldReveal) hasPlayedReveal = true;
 
   renderWorld({ refit: refit || !hasFittedOnce, reveal: shouldReveal, gained });
 
-  const freshSnap = new Map();
-  for (const t of nextTasks) {
-    freshSnap.set(t.id, { status: t.status, title: t.shortTitle });
+  if (!tasksLoading && provinces.value.length > 0) {
+    const freshSnap = new Map();
+    for (const t of nextTasks) {
+      freshSnap.set(t.id, { status: t.status, title: t.shortTitle });
+    }
+    previousTaskSnapshot = freshSnap;
   }
-  previousTaskSnapshot = freshSnap;
 
   if (addedIds.size) {
     const first = nextTasks.find((t) => addedIds.has(t.id));
@@ -2520,7 +2548,7 @@ watch(
     const structuralChange =
       appearance !== prevAppearance ||
       groupId !== prevGroupId ||
-      (!loading && !hasPlayedReveal);
+      (!loading && (!hasPlayedReveal || !hasFittedOnce || hasDeferredInitialLoad));
     if (structuralChange) {
       diffAndRender(false);
     } else if (bot !== prevBot) {
@@ -2578,6 +2606,28 @@ watch(
       lastPaintedCam = null;
       nextTick(() => {
         if (!props.active) return;
+        const gid = props.group?.id || "";
+        ensureSpaceLayers(gid);
+        const persisted = loadPersistedCells(gid);
+        if (persisted.size) {
+          let cellsChanged = persisted.size !== previousCells.size;
+          if (!cellsChanged) {
+            for (const [k, v] of persisted.entries()) {
+              const cur = previousCells.get(k);
+              if (!cur || cur.q !== v.q || cur.r !== v.r) {
+                cellsChanged = true;
+                break;
+              }
+            }
+          }
+          if (cellsChanged) {
+            previousCells = persisted;
+            lastLayout = null;
+            lastTopologyKey = "";
+            layoutPersisted = false;
+            pendingRender = true;
+          }
+        }
         const rect = measureViewportRect();
         const needsRender = pendingRender || (!hasFittedOnce && provinces.value.length > 0);
         const sizeShifted =
@@ -2611,7 +2661,7 @@ onMounted(() => {
     const cssBg = getComputedStyle(stageEl.value).getPropertyValue("--star-bg-void").trim();
     if (cssBg) cachedBgVoid = cssBg;
   }
-  spaceLayers = buildSpaceLayers({ theme: "deep" });
+  ensureSpaceLayers(props.group?.id);
 
   const vp = viewportEl.value;
   if (vp) {
@@ -2706,6 +2756,7 @@ onBeforeUnmount(() => {
   resizeObserver = null;
   disposeSpaceLayers(spaceLayers);
   spaceLayers = null;
+  lastSpaceSeed = NaN;
 });
 </script>
 

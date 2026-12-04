@@ -25,6 +25,7 @@ import {
   computeJunAreas,
   computeProvinceBannerAnchors,
   fitCartographicText,
+  groupSeedOffset,
   hexDist,
   junIdOf,
   junLabelCounterScale,
@@ -33,6 +34,7 @@ import {
   resolveZoomLod,
   wrapCartographicLabel,
 } from "../web/src/group-map-engine.js";
+import { pickHeadTask } from "../shared/task-chain";
 
 test("group-map-engine: every bot gets a dedicated 治所 capital at mutual distance >= 2 and tasks grow around core", () => {
   const seeds3 = capitalSeedsForCount(3);
@@ -191,6 +193,87 @@ test("group-map-engine: Paradox-style semantic zoom LOD hysteresis, jun area anc
   assert.equal(banners.get("bot-a")!.oy, -24, "single top-open province keeps classic top-center banner");
 });
 
+test("group-map-engine: deterministic layout across clean refresh, incremental adds, and server status-order shuffles", () => {
+  assert.equal(groupSeedOffset("g-determinism"), groupSeedOffset("g-determinism"));
+  assert.ok(groupSeedOffset("g-determinism") >= 29 && groupSeedOffset("g-determinism") <= 996);
+  assert.equal(groupSeedOffset(""), 29);
+
+  // pickHeadTask prioritizes waiting/approval -> running -> queued -> done, tie-breaking by seq/time/id
+  const head = pickHeadTask(
+    [
+      { id: "a1", status: "done", createdAt: 100, chainSeq: 1 },
+      { id: "a2", status: "waiting", createdAt: 200, chainSeq: 2 },
+      { id: "a3", status: "running", createdAt: 300, chainSeq: 3 },
+    ],
+    [
+      { id: "a1", status: "done", createdAt: 100, chainSeq: 1 },
+      { id: "a2", status: "waiting", createdAt: 200, chainSeq: 2 },
+      { id: "a3", status: "running", createdAt: 300, chainSeq: 3 },
+    ],
+  );
+  assert.equal(head.id, "a2", "pickHeadTask prioritizes waiting/attention task");
+
+  const provinces = buildProvinces(
+    [
+      { id: "bot-chen", name: "热心市民小陈", tasks: [] },
+      { id: "bot-qa", name: "回归验收助手", tasks: [] },
+    ],
+    [
+      { id: "bot-chen", name: "热心市民小陈", mine: true, avatar: "pixel:coder:blue" },
+      { id: "bot-qa", name: "回归验收助手", mine: false, avatar: "pixel:doctor:green" },
+    ],
+    [],
+  );
+  const seedOffset = groupSeedOffset("g-det-check");
+  const chronologicalTasks = [
+    { id: "cur-1", provinceId: "bot-chen", status: "done", createdAt: 100 },
+    { id: "glm-1", provinceId: "bot-chen", status: "done", createdAt: 200, chainId: "ch-glm", chainSeq: 1, chainTitle: "智谱 GLM 改名情况核查" },
+    { id: "glm-2", provinceId: "bot-chen", status: "waiting", createdAt: 300, chainId: "ch-glm", chainSeq: 2, parentId: "glm-1", edgeKind: "follow_up", chainTitle: "智谱 GLM 改名情况核查" },
+    { id: "qa-1", provinceId: "bot-qa", status: "running", createdAt: 350, requester: { kind: "employee", id: "bot-chen", name: "热心市民小陈" } },
+    { id: "qa-2", provinceId: "bot-qa", status: "done", createdAt: 400 },
+  ];
+
+  // 1. Live incremental chronological placement
+  let incremental = computeGroupRealmLayout({ provinces, tasks: [], seedOffset });
+  for (let i = 0; i < chronologicalTasks.length; i++) {
+    incremental = computeGroupRealmLayout({
+      provinces,
+      tasks: chronologicalTasks.slice(0, i + 1),
+      seedOffset,
+      previousCells: incremental.cellAssignments,
+    });
+  }
+
+  // 2. Clean-browser refresh with volatile server status-ranked task order (no previousCells)
+  const serverOrdered = [
+    chronologicalTasks[2], // waiting first
+    chronologicalTasks[3], // running next
+    chronologicalTasks[4], // newest done
+    chronologicalTasks[1], // older done
+    chronologicalTasks[0], // oldest done
+  ];
+  const freshShuffled = computeGroupRealmLayout({ provinces, tasks: serverOrdered, seedOffset });
+
+  const serialize = (layout: ReturnType<typeof computeGroupRealmLayout>, tasksInput: typeof chronologicalTasks) => {
+    const coords = [...layout.coords.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([id, c]) => [id, c.key, c.cx.toFixed(2), c.cy.toFixed(2), c.d]);
+    const areas = [...computeJunAreas(layout, tasksInput).entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([id, a]) => [id, a.cx.toFixed(2), a.cy.toFixed(2), a.angleDeg, a.fontSize]);
+    const bannersOut = [...computeProvinceBannerAnchors(layout, provinces).entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([id, b]) => [id, b.x.toFixed(2), b.y.toFixed(2), b.ox, b.oy]);
+    return JSON.stringify({ coords, areas, bannersOut, interstate: layout.borders.interstate, junBorders: layout.borders.junBorders });
+  };
+
+  assert.equal(
+    serialize(freshShuffled, serverOrdered),
+    serialize(incremental, chronologicalTasks),
+    "fresh shuffled-order layout matches incremental chronological layout byte-for-byte",
+  );
+});
+
 test("groups.employeeMessages filters all messages related to a bot and excludes unrelated chatter", async () => {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
@@ -248,16 +331,18 @@ test("groups.employeeMessages filters all messages related to a bot and excludes
 
 const execFileAsync = promisify(execFile);
 
-test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter command, existing task topic, lifecycle states", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 150000 }, async () => {
+test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter command, existing task topic, lifecycle states", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 180000 }, async () => {
   const root = process.cwd(), temp = join(root, ".tmp");
+  const shotDir = process.env.VEGA_TERRITORY_MAP_SCREENSHOT_DIR || temp;
   await mkdir(temp, { recursive: true });
+  await mkdir(shotDir, { recursive: true });
   const dir = await mkdtemp(join(temp, "group-map-e2e-"));
   const server = await createServer({ configFile: false, root, plugins: [vue()], server: { host: "127.0.0.1", port: 0, watch: null }, logLevel: "error" });
   try {
-    await writeFile(
-      join(dir, "index.html"),
-      '<!doctype html><html lang="zh-CN" data-theme="ink-light"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;height:100%}#app{display:flex;height:100vh;min-width:0}#result{display:none}</style><div id="app"></div><pre id="result">pending</pre><script type="module" src="./fixture.js"></script></html>',
-    );
+      await writeFile(
+        join(dir, "index.html"),
+        '<!doctype html><html lang="zh-CN" data-theme="ink-light"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;height:100%}#app{display:flex;height:100vh;min-width:0}#result,#snapshot{display:none}</style><div id="app"></div><pre id="result">pending</pre><pre id="snapshot"></pre><script type="module" src="./fixture.js"></script></html>',
+      );
     await writeFile(join(dir, "fixture.js"), `
       import { createApp, h, nextTick, reactive, vaporInteropPlugin } from 'vue';
       import GroupChat from '/web/src/GroupChat.vue';
@@ -309,6 +394,8 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
       ];
       const sentPayloads = [];
       const mode = new URLSearchParams(location.search).get('mode') || 'verify';
+      const delayTasksMs = mode === 'verify-determinism-delayed' ? 220 : 0;
+      const shuffleTasks = mode === 'verify-determinism-delayed';
       const api = async (path, method = 'GET', body) => {
         if (path.includes('/messages?')) {
           const q = new URLSearchParams(path.split('?')[1]);
@@ -327,7 +414,10 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
           return {};
         }
         if (path.endsWith('/read')) return {};
-        if (path.startsWith('/groups/g-map/tasks?')) return { members: membersData.map(m => ({ ...m, tasks: [...m.tasks] })) };
+        if (path.startsWith('/groups/g-map/tasks?')) {
+          if (delayTasksMs) await new Promise(r => setTimeout(r, delayTasksMs));
+          return { members: membersData.map(m => ({ ...m, tasks: shuffleTasks ? [...m.tasks].reverse() : [...m.tasks] })) };
+        }
         if (path.startsWith('/groups/g-map/tasks/')) {
           const taskId = path.split('/').at(-1);
           if (method === 'POST' && body?.action === 'rename_chain') {
@@ -352,13 +442,37 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         }),
       }).use(vaporInteropPlugin);
       try {
+        if (mode === 'verify-determinism-delayed') {
+          // Pre-seed a realistic cell assignment marker before delayed mount to verify loading=true does NOT wipe localStorage
+          localStorage.setItem('vega:group-map-cells:g-map', JSON.stringify({ '__sentinel__': { q: 9, r: -9 } }));
+        }
         app.mount('#app');
-        await flush(14);
-        for (let i = 0; i < 40 && document.querySelectorAll('.world-svg .capital-hit').length < 3; i++) await new Promise(r => setTimeout(r, 50));
+        await flush(6);
+        if (mode === 'verify-determinism-delayed') {
+          // Mid-load (while /tasks is still pending for 220ms), persisted cells must still be intact (not wiped to capitals-only!)
+          const midStorage = JSON.parse(localStorage.getItem('vega:group-map-cells:g-map') || '{}');
+          check(!!midStorage['__sentinel__'], 'loading=true empty-members frame must NOT wipe localStorage cells: ' + JSON.stringify(midStorage));
+        }
+        for (let i = 0; i < 60 && document.querySelectorAll('.world-svg .city-hit').length < 10; i++) await new Promise(r => setTimeout(r, 50));
+        for (let i = 0; i < 30 && document.querySelector('.jigsaw-entrance-canvas'); i++) await new Promise(r => setTimeout(r, 40));
         await flush(6);
         const chatEl = document.querySelector('.group-chat');
         const mapEl = document.querySelector('.group-work');
         const svg = document.querySelector('.world-svg');
+        if (mode === 'verify-determinism-clean' || mode === 'verify-determinism-delayed') {
+          const snap = {
+            rootTransform: svg.querySelector('#worldRoot')?.getAttribute('transform'),
+            cities: [...svg.querySelectorAll('.city-hit')].map(el => [el.getAttribute('data-map-task-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+            tiles: [...svg.querySelectorAll('.region-tile')].map(el => [el.getAttribute('data-hit-id'), el.getAttribute('d')]).sort((a, b) => a[0].localeCompare(b[0])),
+            juns: [...svg.querySelectorAll('.jun-label-hit')].map(el => [el.getAttribute('data-map-jun-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+            banners: [...svg.querySelectorAll('.province-banner')].map(el => [el.getAttribute('data-province-banner-id') || el.textContent.trim(), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+            persisted: JSON.parse(localStorage.getItem('vega:group-map-cells:g-map') || '{}'),
+          };
+          check(snap.cities.length === 10 && Object.keys(snap.persisted).length >= 13, 'determinism snapshot captured all cities & persisted cells');
+          document.querySelector('#snapshot').textContent = JSON.stringify(snap);
+          document.querySelector('#result').textContent = 'ok';
+          throw '__STOP__';
+        }
         check(!!svg && svg.querySelectorAll('.capital-hit').length === 3, 'all 3 bot capitals render on map');
         check(svg.querySelectorAll('.capital-pixel-glyph path').length >= 15, 'capitals render each bot pixel character instead of a castle');
         check(svg.querySelectorAll('.city-hit').length === 10, 'all 10 task cities render on map');
@@ -392,16 +506,42 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         check(getComputedStyle(svg.querySelector('.capital-plate-wrap')).opacity === '0', 'overview LOD hides small capital nameplate to avoid tiny text');
         check(getComputedStyle(ch1Label).opacity === '1', 'overview LOD displays unified chain requirement labels');
         if (mode === 'screenshot-overview') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
-        // Clicking the multi-task chain in overview LOD smoothly zooms into detail LOD revealing concrete tasks
+        // Hovering the multi-task chain in overview LOD shows direct-open hint (NOT zoom-in hint)
+        const ch1Box = ch1Label.getBoundingClientRect();
+        ch1Label.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: ch1Box.left + ch1Box.width / 2, clientY: ch1Box.top + ch1Box.height / 2 }));
+        await flush(3);
+        const overviewTip = document.querySelector('.intel-tooltip');
+        check(overviewTip.classList.contains('show') && overviewTip.textContent.includes('点击打开任务话题') && !overviewTip.textContent.includes('点击放大查看'), 'overview chain tooltip promises direct task open: ' + overviewTip.textContent);
+        svg.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
+        await flush(2);
+        // Clicking the multi-task chain label in overview LOD directly opens its head task (c2 waiting) instead of zooming in
         ch1Label.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await flush(10);
+        check(!!document.querySelector('.task-detail') && document.querySelector('.group-chat-tabs').textContent.includes('话题'), 'clicking chain overview label opens TaskDetail + topic chat directly');
+        check(document.querySelector('.task-detail').textContent.includes('Game Selection Bug'), 'clicking chain overview label opens head attention task c2');
+        document.querySelector('[aria-label="返回任务列表"]').click();
+        await flush(8);
+        check(stage.getAttribute('data-zoom-lod') === 'overview', 'returning from direct-opened chain task preserves overview LOD');
+        // Clicking a chain polygon tile in overview LOD directly opens that exact tile task (c1) instead of zooming in
+        const c1Tile = svg.querySelector('.region-tile[data-hit-id="c1"]');
+        check(!!c1Tile, 'chain tile c1 exists');
+        c1Tile.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await flush(10);
+        check(!!document.querySelector('.task-detail') && document.querySelector('.task-detail').textContent.includes('My Following 导入初版'), 'clicking chain tile in overview LOD directly opens that tile task c1');
+        document.querySelector('[aria-label="返回任务列表"]').click();
+        await flush(8);
+        // Toggle detail LOD via .lod-toggle-btn and verify cities & capital nameplate reveal cleanly
+        const lodToggleBtn = document.querySelector('.zoom-box .lod-toggle-btn');
+        check(!!lodToggleBtn, 'overview/detail LOD toggle button exists');
+        lodToggleBtn.click();
         await settleTransition();
-        check(stage.getAttribute('data-zoom-lod') === 'detail', 'clicking a multi-task chain zooms into detail LOD');
+        check(stage.getAttribute('data-zoom-lod') === 'detail', 'LOD toggle switches cleanly to detail LOD');
         const c1El = svg.querySelector('[data-map-task-id="c1"]');
         const c1Op = getComputedStyle(c1El).opacity;
         check(parseFloat(c1Op) > 0.9, 'detail LOD reveals individual task cities: op=' + c1Op + ' cls=' + c1El.getAttribute('class') + ' lod=' + stage.getAttribute('data-zoom-lod'));
         check(parseFloat(getComputedStyle(svg.querySelector('.capital-plate-wrap')).opacity) > 0.9, 'detail LOD reveals crisp capital nameplate');
         // Test inline chain rename from overview label edit button
-        for (let z = 0; z < 4; z++) minusBtn.click();
+        lodToggleBtn.click();
         await settleTransition();
         const renameBtn = svg.querySelector('[data-rename-jun-id="ch1"]');
         check(!!renameBtn, 'controllable chain exposes rename trigger');
@@ -578,15 +718,32 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
     assert(address && typeof address !== "string");
     const baseUrl = `http://127.0.0.1:${address.port}/.tmp/${basename(dir)}/index.html`;
     const browser = process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
-    for (const [mode, shot] of [["verify", "group-map-verify.png"], ["screenshot-overview", "group-map-overview.png"], ["screenshot-main", "group-map-main.png"], ["screenshot-detail", "group-map-detail.png"], ["screenshot-fullscreen", "group-map-fullscreen.png"]] as const) {
+    const snapshots: Record<string, string> = {};
+    for (const [mode, shot] of [
+      ["verify", "group-map-verify.png"],
+      ["verify-determinism-clean", "group-map-det-clean.png"],
+      ["verify-determinism-delayed", "group-map-det-delayed.png"],
+      ["screenshot-overview", "group-map-overview.png"],
+      ["screenshot-main", "group-map-main.png"],
+      ["screenshot-detail", "group-map-detail.png"],
+      ["screenshot-fullscreen", "group-map-fullscreen.png"],
+    ] as const) {
       const { stdout } = await execFileAsync(
         browser,
-        ["--headless=new", "--no-first-run", "--no-default-browser-check", "--no-sandbox", "--disable-gpu", "--window-size=1440,900", "--user-data-dir=" + join(dir, "profile-" + mode), "--virtual-time-budget=12000", "--screenshot=" + join(temp, shot), "--dump-dom", `${baseUrl}?mode=${mode}`],
-        { timeout: 45000, maxBuffer: 4 << 20, windowsHide: true },
+        ["--headless=new", "--no-first-run", "--no-default-browser-check", "--no-sandbox", "--disable-gpu", "--window-size=1440,900", "--user-data-dir=" + join(dir, "profile-" + mode), "--virtual-time-budget=16000", "--screenshot=" + join(shotDir, shot), "--dump-dom", `${baseUrl}?mode=${mode}`],
+        { timeout: 60000, maxBuffer: 6 << 20, windowsHide: true },
       );
       const report = stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1];
       assert.equal(report, "ok", `${mode}: ${report || "no report"}`);
+      const snap = stdout.match(/<pre id="snapshot">([\s\S]*?)<\/pre>/)?.[1];
+      if (snap) snapshots[mode] = snap;
     }
+    assert.ok(snapshots["verify-determinism-clean"] && snapshots["verify-determinism-delayed"], "both determinism snapshots captured");
+    assert.equal(
+      snapshots["verify-determinism-delayed"],
+      snapshots["verify-determinism-clean"],
+      "delayed-load shuffled refresh produces byte-for-byte identical Territory Map layout, labels, camera, and persisted cells",
+    );
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

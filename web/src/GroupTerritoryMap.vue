@@ -8,7 +8,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import Icon from "./Icon.vue";
 import { theme } from "./theme.js";
 import { taskDisplayTitle } from "./conversation.js";
-import { resolveChainTitle } from "../../shared/task-chain";
+import { pickHeadTask, resolveChainTitle } from "../../shared/task-chain";
 import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, shortTime, taskLabel } from "./task-status.js";
 import { PIXEL_GRID_SIZE, renderPixelFrame } from "./pixel-avatar.js";
 import {
@@ -24,6 +24,7 @@ import {
   computeJunAreas,
   computeProvinceBannerAnchors,
   fitCartographicText,
+  groupSeedOffset,
   hash2,
   indexJigsawCoverage,
   joint,
@@ -110,6 +111,7 @@ let cachedJunScalers = [];
 let cachedSeamBounds = null; // { seed, x0, x1, y0, y1 }
 let hasFittedOnce = false;
 let hasPlayedEntrance = false;
+let hasDeferredInitialLoad = false;
 let lastGroupId = "";
 let previousCells = new Map();
 let previousTaskSnapshot = new Map(); // taskId -> { status, title, d, cx, cy, provinceId }
@@ -574,13 +576,6 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
   rafId = requestAnimationFrame(paint);
 }
 
-function groupSeedOffset(groupId) {
-  if (!groupId) return 29;
-  let h = 29;
-  for (let i = 0; i < groupId.length; i++) h = (h * 31 + groupId.charCodeAt(i)) % 997;
-  return h || 29;
-}
-
 function loadPersistedCells(groupId) {
   const map = new Map();
   if (!groupId || typeof localStorage === "undefined") return map;
@@ -593,6 +588,16 @@ function loadPersistedCells(groupId) {
     }
   } catch {}
   return map;
+}
+
+function cellsMapEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const [k, av] of a.entries()) {
+    const bv = b.get(k);
+    if (!bv || av.q !== bv.q || av.r !== bv.r) return false;
+  }
+  return true;
 }
 
 function persistCells(groupId, cells) {
@@ -681,6 +686,7 @@ const flatTasks = computed(() => {
         id: task.id,
         status: task.status,
         createdAt: task.createdAt,
+        finishedAt: task.finishedAt,
         chainId: task.chainId,
         chainSeq: task.chainSeq,
         chainTitle: task.chainTitle || "",
@@ -700,12 +706,16 @@ const flatTasks = computed(() => {
   return out;
 });
 
+const isAwaitingInitialTasks = () => Boolean(props.loading && flatTasks.value.length === 0);
+
 // A chat revision can return fresh objects without changing anything drawn on the map.
 const appearanceKey = computed(() => JSON.stringify([provinces.value, flatTasks.value]));
 const topologyKey = computed(() => JSON.stringify([
   props.group?.id,
   provinces.value.map(p => [p.id, p.seed.q, p.seed.r]),
-  flatTasks.value.map(t => [t.id, t.provinceId, t.chainId, t.chainSeq, t.parentId, t.createdAt, t.requester?.kind, t.requester?.id]),
+  [...flatTasks.value]
+    .sort((a, b) => String(a.id).localeCompare(String(b.id)))
+    .map(t => [t.id, t.provinceId, t.chainId, t.chainSeq, t.parentId, t.createdAt, t.requester?.kind, t.requester?.id]),
 ]));
 
 const junMetaById = computed(() => {
@@ -955,12 +965,12 @@ function stopInertia() {
 
 function fitCamera(layout) {
   const vp = viewportEl.value;
-  if (!vp || !layout) return;
+  if (!vp || !layout) return false;
   const rect = getViewportRect(true);
-  if (!rect || rect.width < 40 || rect.height < 40) return;
+  if (!rect || rect.width < 40 || rect.height < 40) return false;
   lastObservedSize = { width: rect.width, height: rect.height };
   const shapes = [...layout.coords.values()];
-  if (!shapes.length) return;
+  if (!shapes.length) return false;
   const hasBeacons = beaconTasks.value.length > 0;
   const leftSafe = hasBeacons && rect.width > 980 ? 310 : 40;
   const rightSafe = 44;
@@ -981,6 +991,7 @@ function fitCamera(layout) {
   cam.x = leftSafe + availW / 2 - ((minX + maxX) / 2) * scale;
   cam.y = topSafe + availH / 2 - ((minY + maxY) / 2) * scale;
   applyTransform();
+  return true;
 }
 
 function flyTo(x, y, targetScale = 1.15) {
@@ -1000,22 +1011,10 @@ function flyToTask(taskId) {
   if (pos) flyTo(pos.cx, pos.cy, Math.max(cam.scale, DETAIL_ZOOM_ENTER + 0.16));
 }
 
-function flyToJun(area) {
-  if (performance.now() < suppressClickUntil) return;
-  const rect = getViewportRect();
-  if (!rect || !area) return;
-  cancelActiveFlip();
-  stopInertia();
-  hideTooltip();
-  clearHoveredJun();
-  const pad = 110;
-  const availW = Math.max(220, rect.width - pad * 2);
-  const availH = Math.max(180, rect.height - pad * 2);
-  const fitScale = Math.min(availW / area.bounds.width, availH / area.bounds.height);
-  const targetScale = Math.min(1.75, Math.max(DETAIL_ZOOM_ENTER + 0.16, fitScale));
-  const midX = (area.bounds.minX + area.bounds.maxX) * 0.5;
-  const midY = (area.bounds.minY + area.bounds.maxY) * 0.5;
-  flyTo(midX, midY, targetScale);
+function pickAreaOpenTask(area) {
+  if (!area?.tasks?.length) return null;
+  const visible = area.tasks.filter((t) => matchesFilter(t));
+  return pickHeadTask(visible, area.tasks) || area.tasks[0] || null;
 }
 
 function toggleZoomLod() {
@@ -1393,7 +1392,7 @@ function showJunTooltip(area, prov, e) {
     title,
     intel: preview + extra,
     meta: latestAt ? `最近更新 ${shortTime(latestAt)}` : "",
-    hint: `点击放大查看 ${area.tasks.length} 个任务 ›`,
+    hint: "点击打开任务话题 ›",
   };
 }
 
@@ -1556,10 +1555,7 @@ function onSvgClick(e) {
   if (kind === "task-tile") {
     const taskId = el.getAttribute("data-hit-id");
     const task = taskId ? renderIndex.taskById.get(taskId) : null;
-    if (!task) return;
-    const area = renderIndex.junAreas.get(junIdOf(task));
-    if (zoomLod.value === "overview" && area?.isChain) flyToJun(area);
-    else openTask(task);
+    if (task) openTask(task);
     return;
   }
   if (kind === "city-hit") {
@@ -1571,9 +1567,8 @@ function onSvgClick(e) {
   if (kind === "jun-label") {
     const jid = el.getAttribute("data-map-jun-id");
     const area = jid ? renderIndex.junAreas.get(jid) : null;
-    if (!area) return;
-    if (area.isChain) flyToJun(area);
-    else if (area.tasks[0]) openTask(area.tasks[0]);
+    const target = pickAreaOpenTask(area);
+    if (target) openTask(target);
   }
 }
 
@@ -1666,7 +1661,7 @@ function buildTopoFeatures(defs, layout, mode, seedOffset, taskById, junColors) 
   defs.appendChild(topo);
 }
 
-function renderWorld({ refit = false } = {}) {
+function renderWorld({ refit = false, deferCommit = false } = {}) {
   const svg = svgEl.value;
   if (!svg) return;
 
@@ -1674,6 +1669,7 @@ function renderWorld({ refit = false } = {}) {
   const taskList = flatTasks.value;
   const mode = mapMode.value;
   const seedOffset = groupSeedOffset(props.group?.id);
+  const awaitingTasks = deferCommit || Boolean(props.loading && taskList.length === 0);
 
   if (!provList.length) {
     svg.innerHTML = "";
@@ -1681,16 +1677,21 @@ function renderWorld({ refit = false } = {}) {
     activeHoverEl = null;
     renderIndex = createEmptyRenderIndex();
     lastLayout = null;
+    lastTopologyKey = "";
     lastPieces = [];
     lastPiecesKey = "";
     return;
   }
 
-  if (!lastLayout || lastTopologyKey !== topologyKey.value) {
+  if (!lastLayout || lastTopologyKey !== topologyKey.value || awaitingTasks) {
     lastLayout = computeGroupRealmLayout({ provinces: provList, tasks: taskList, seedOffset, previousCells });
-    lastTopologyKey = topologyKey.value;
-    previousCells = lastLayout.cellAssignments;
-    persistCells(props.group?.id, previousCells);
+    if (awaitingTasks) {
+      lastTopologyKey = "";
+    } else {
+      lastTopologyKey = topologyKey.value;
+      previousCells = lastLayout.cellAssignments;
+      persistCells(props.group?.id, previousCells);
+    }
   }
   const layout = lastLayout;
 
@@ -1797,8 +1798,11 @@ function renderWorld({ refit = false } = {}) {
   };
 
   if (refit || !hasFittedOnce) {
-    hasFittedOnce = true;
-    fitCamera(layout);
+    const fitted = fitCamera(layout);
+    if (fitted && !awaitingTasks) {
+      hasFittedOnce = true;
+      saveViewState();
+    }
   } else {
     applyTransform(false);
   }
@@ -3003,7 +3007,10 @@ function diffAndRender(refit = false) {
     cancelActiveFlip();
     lastGroupId = gid;
     previousCells = loadPersistedCells(gid);
+    lastLayout = null;
+    lastTopologyKey = "";
     lastPiecesKey = "";
+    hasDeferredInitialLoad = false;
     if (restoreViewState(gid)) {
       restoredFromSaved = true;
     } else {
@@ -3017,12 +3024,14 @@ function diffAndRender(refit = false) {
   }
 
   const nextTasks = flatTasks.value;
+  const awaitingTasks = Boolean(props.loading && nextTasks.length === 0);
+  if (awaitingTasks) hasDeferredInitialLoad = true;
   if (focusedChainId.value && nextTasks.length > 0 && !junMetaById.value.has(focusedChainId.value)) {
     focusedChainId.value = "";
     focusedChainName.value = "";
   }
   const effectiveRefit = refit && !restoredFromSaved;
-  const hadBaseline = previousTaskSnapshot.size > 0 || hasFittedOnce;
+  const hadBaseline = !awaitingTasks && (previousTaskSnapshot.size > 0 || hasFittedOnce);
   const addedIds = new Set();
   const capturedIds = new Set();
   const statusChangedIds = new Set();
@@ -3082,7 +3091,7 @@ function diffAndRender(refit = false) {
     cancelActiveFlip();
   }
 
-  renderWorld({ refit: effectiveRefit || !hasFittedOnce });
+  renderWorld({ refit: effectiveRefit || !hasFittedOnce, deferCommit: awaitingTasks });
 
   // Entrance jigsaw drop-in animation when entering the territory map (once data is ready)
   const shouldPlayEntrance =
@@ -3120,21 +3129,24 @@ function diffAndRender(refit = false) {
     }
   }
 
-  // Update snapshot with fresh geometries so future deletions can show vanishing ghost
-  const freshSnap = new Map();
-  for (const t of nextTasks) {
-    const shape = lastLayout?.coords.get(t.id);
-    freshSnap.set(t.id, {
-      status: t.status,
-      title: t.shortTitle,
-      d: shape?.d || "",
-      cx: shape?.cx || 0,
-      cy: shape?.cy || 0,
-      provinceId: t.provinceId,
-    });
+  if (!awaitingTasks) {
+    hasDeferredInitialLoad = false;
+    // Update snapshot with fresh geometries so future deletions can show vanishing ghost
+    const freshSnap = new Map();
+    for (const t of nextTasks) {
+      const shape = lastLayout?.coords.get(t.id);
+      freshSnap.set(t.id, {
+        status: t.status,
+        title: t.shortTitle,
+        d: shape?.d || "",
+        cx: shape?.cx || 0,
+        cy: shape?.cy || 0,
+        provinceId: t.provinceId,
+      });
+    }
+    previousTaskSnapshot = freshSnap;
+    saveViewState(gid);
   }
-  previousTaskSnapshot = freshSnap;
-  saveViewState(gid);
 
   // Announce meaningful territory lifecycle events using clear Vega status labels
   if (addedIds.size) {
@@ -3414,7 +3426,7 @@ watch(
       appearance !== prevAppearance ||
       mode !== prevMode ||
       group !== prevGroup ||
-      (!loading && !hasPlayedEntrance);
+      (!loading && (hasDeferredInitialLoad || !hasPlayedEntrance || !hasFittedOnce));
     if (structuralChange) {
       diffAndRender(false);
     } else if (bot !== prevBot) {
@@ -3459,7 +3471,19 @@ watch(
         const prevW = lastObservedSize.width;
         const prevH = lastObservedSize.height;
         const rect = measureViewportRect();
-        const needsRender = pendingRender || (!hasFittedOnce && provinces.value.length > 0);
+        const gid = props.group?.id || lastGroupId;
+        let persistedChanged = false;
+        if (gid) {
+          const persisted = loadPersistedCells(gid);
+          if (persisted.size > 0 && !cellsMapEqual(previousCells, persisted)) {
+            previousCells = persisted;
+            lastLayout = null;
+            lastTopologyKey = "";
+            lastPiecesKey = "";
+            persistedChanged = true;
+          }
+        }
+        const needsRender = pendingRender || persistedChanged || (!hasFittedOnce && provinces.value.length > 0);
         const needsFocus = pendingFocusSync;
         pendingRender = false;
         pendingRefit = false;
@@ -3553,8 +3577,10 @@ onMounted(() => {
       lastObservedSize = { width, height };
       if (!lastLayout) return;
       if (!hasFittedOnce) {
-        fitCamera(lastLayout);
-        hasFittedOnce = true;
+        if (fitCamera(lastLayout) && !isAwaitingInitialTasks()) {
+          hasFittedOnce = true;
+          saveViewState();
+        }
       } else if (prevW > 0 && prevH > 0) {
         cam.x += (width - prevW) / 2;
         cam.y += (height - prevH) / 2;
