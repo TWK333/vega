@@ -15,6 +15,7 @@ const props = defineProps({
   history: { type: Array, default: () => [] },
   employeeId: String,
   api: Function,
+  csrf: String,
   readonly: Boolean,
   act: Function,
   clients: { type: Array, default: () => [] },
@@ -24,7 +25,7 @@ const props = defineProps({
   canOpenBrowser: Boolean,
 });
 const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings"]);
-const answers = ref({}), busy = ref(""), filter = ref("all"), selectedId = ref(""), toggledChains = ref(new Map()), searchOpen = ref(false);
+const answers = ref({}), busy = ref(""), filter = ref("all"), selectedId = ref(""), initialTaskView = ref("detail"), toggledChains = ref(new Map()), searchOpen = ref(false);
 const openTasks = computed(() => [...props.attention, ...props.running, ...props.waiting]);
 const fullAllTasks = computed(() => [...openTasks.value, ...props.history]);
 const searchEntries = computed(() => fullAllTasks.value.map((task) => ({ task })));
@@ -68,7 +69,8 @@ function taskMeta(task) {
   const where = task.execution?.localAgent ? task.execution.clientName || "客户端" : "服务端";
   return task.group?.name ? `群聊「${task.group.name}」 · ${where}` : where;
 }
-function selectTask(taskId) {
+function selectTask(taskId, view = "detail") {
+  initialTaskView.value = view;
   selectedId.value = taskId || "";
 }
 function showAllTasks() {
@@ -92,6 +94,10 @@ function quickOptions(task) {
 function openBrowser(task) {
   const browser = task?.waitingAssist?.browser;
   if (!browser) return;
+  if (props.api && props.employeeId && props.canOpenBrowser) {
+    selectTask(task.id, "browser");
+    return;
+  }
   emit("open-browser", {
     taskId: task.id,
     taskTitle: taskDisplayTitle(task),
@@ -147,6 +153,9 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
         :task="selected"
         :chain-tasks="selectedChainTasks"
         :employee-id="employeeId"
+        :api="api"
+        :csrf="csrf"
+        :initial-view="initialTaskView"
         :readonly="readonly"
         :act="(action, answer) => act(selected, action, answer)"
         :clients="clients"
@@ -346,6 +355,8 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
 .chain-node-status { flex: none; color: var(--muted); font-size: 11px; }
 .chain-missing-node { padding: 4px 6px; color: var(--muted); font-size: 11px; font-style: italic; }
 .panel-scroll.detail :deep(.task-detail) { flex: 1 0 auto; padding: 12px 16px 0; min-height: 0; }
+.panel-scroll.detail:has(.task-detail.browser-mode) { overflow: hidden; }
+.panel-scroll.detail :deep(.task-detail.browser-mode) { flex: 1 1 0; padding: 0; overflow: hidden; }
 .panel-scroll.detail :deep(.detail-foot) { position: sticky; bottom: 0; z-index: 1; margin-inline: -16px; padding: 10px 16px max(10px, env(safe-area-inset-bottom, 0px)); background: var(--bg); }
 .panel-scroll.detail :deep(.detail-foot:not(:has(button, .hint))) { display: none; }
 @media (max-width: 960px) { .shortcut-kbd { display: none; } }

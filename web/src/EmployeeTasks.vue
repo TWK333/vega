@@ -5,7 +5,7 @@ import TaskDetail from "./TaskDetail.vue";
 import { taskLabel, taskTone, planProgress, shortTime, needsAttention } from "./task-status";
 import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
 import { taskDisplayTitle } from "./conversation.js";
-const props = defineProps({ running: Array, attention: Array, waiting: Array, history: Array, filter: String, focus: String, readonly: Boolean, act: Function, saveMemory: Function, employeeId: String, clients: Array, handoff: Function, canOpenBrowser: Boolean });
+const props = defineProps({ running: Array, attention: Array, waiting: Array, history: Array, filter: String, focus: String, readonly: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean });
 const emit = defineEmits(["filter", "select", "inspect", "chat", "quote-task", "open-browser", "open-settings"]);
 const list = ref(null);
 const media = window.matchMedia("(min-width: 1024px)"), twoPane = ref(media.matches);
@@ -112,7 +112,7 @@ function location(task) { return task.execution?.localAgent ? task.execution.cli
       <p class="task-tip"><Icon name="zap" :size="13" />新任务先由轻量模型起步，涉及编码再在原会话升级。</p>
     </section>
     <section class="task-detail-pane" aria-label="任务详情">
-      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="employeeId" :readonly="readonly" :back="!twoPane" :act="(action, answer) => act(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" />
+      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :back="!twoPane" :act="(action, answer) => act(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" />
       <div v-else class="detail-empty"><Icon name="tasks" :size="32" /><p>选择左侧任务查看进度、计划与结果</p></div>
     </section>
   </div>
@@ -173,6 +173,7 @@ function location(task) { return task.execution?.localAgent ? task.execution.cli
 .chain-missing-node { padding: 6px 8px; color: var(--muted); font-size: 11.5px; font-style: italic; }
 .task-tip { display: flex; align-items: center; gap: 6px; flex: none; padding: 8px 14px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
 .task-detail-pane { min-width: 0; min-height: 0; overflow-y: auto; background: var(--chat-surface, var(--surface)); scrollbar-width: thin; }
+.task-detail-pane:has(.task-detail.browser-mode) { display: flex; flex-direction: column; overflow: hidden; }
 .detail-empty { display: grid; place-content: center; justify-items: center; gap: 10px; height: 100%; color: var(--faint); font-size: 13px; }
 @media (min-width: 1440px) { .tasks-layout { grid-template-columns: 440px minmax(0, 1fr); } }
 @media (max-width: 1023px) {
@@ -181,6 +182,7 @@ function location(task) { return task.execution?.localAgent ? task.execution.cli
   .task-detail-pane { display: none; }
   .tasks-layout.show-detail .task-list-pane { display: none; }
   .tasks-layout.show-detail .task-detail-pane { display: block; }
+  .tasks-layout.show-detail .task-detail-pane:has(.task-detail.browser-mode) { display: flex; }
 }
 @media (max-width: 767px) {
   .task-toolbar { padding: 10px; }

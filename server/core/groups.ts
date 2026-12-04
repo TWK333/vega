@@ -632,6 +632,12 @@ export class Groups {
     const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
     return this.taskView(access.task, access.mine, access.canControl);
   }
+  /** Authorize access to a group task's browser tabs: group membership + task in group + employee owner (non-viewer). */
+  async taskBrowserAccess(viewer: Viewer, groupId: string, employeeId: string, taskId: string) {
+    const access = await this.taskAccess(viewer, groupId, employeeId, taskId);
+    check(await access.employee.manageable(viewer), 403, "只有热心市民的管理者可以查看和控制浏览器登录环境");
+    return access;
+  }
   async controlTask(viewer: Viewer, groupId: string, employeeId: string, taskId: string, input: Obj) {
     const { employee, canControl } = await this.taskAccess(viewer, groupId, employeeId, taskId);
     check(canControl, 403, "只有任务发起人或负责该任务的热心市民的归属用户可以操作此任务");

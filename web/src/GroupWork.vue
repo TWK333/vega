@@ -13,6 +13,7 @@ const props = defineProps({
   members: Array,
   loading: Boolean,
   api: Function,
+  csrf: String,
   groupId: String,
   focus: Object,
   focusedBotId: { type: String, default: "" },
@@ -143,7 +144,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
         <p v-if="detailLoading && !selected" class="panel-empty">正在读取任务…</p>
         <template v-if="selected">
           <p class="panel-empty access-note"><Icon name="lock" :size="12" />{{ selected.canControl ? '你可以操作此任务' : '只读 · 仅任务发起人或热心市民的归属用户可操作' }}<button v-if="owned()" type="button" class="link" @click="emit('open', { employeeId: selectedKey.member, taskId: selectedKey.task })">打开任务会话</button></p>
-          <TaskDetail :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="selectedKey.member" :group-id="groupId" :readonly="!selected.canControl" :act="control" :can-open-browser="owned()" @inspect="emit('inspect', $event)" @select-task="selectChainTask" @quote-task="emit('quote-task', { ...$event, memberId: selectedKey.member })" @open-browser="emit('open-browser', { ...$event, employeeId: selectedKey.member })" @open-settings="emit('open-settings', $event)" />
+          <TaskDetail :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="selectedKey.member" :group-id="groupId" :api="api" :csrf="csrf" :readonly="!selected.canControl" :act="control" :can-open-browser="owned() && !!selected.canControl" @inspect="emit('inspect', $event)" @select-task="selectChainTask" @quote-task="emit('quote-task', { ...$event, memberId: selectedKey.member })" @open-browser="emit('open-browser', { ...$event, employeeId: selectedKey.member })" @open-settings="emit('open-settings', $event)" />
         </template>
       </div>
     </template>
@@ -184,9 +185,12 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
 .panel-scroll.detail { display: flex; flex-direction: column; padding: 0; }
 .panel-empty { display: flex; gap: 8px; padding: 8px 4px; color: var(--muted); font-size: 12px; line-height: 1.55; }
 .panel-scroll.detail :deep(.task-detail) { flex: 1 0 auto; padding: 12px 16px 0; min-height: 0; }
+.panel-scroll.detail:has(.task-detail.browser-mode) { overflow: hidden; }
+.panel-scroll.detail :deep(.task-detail.browser-mode) { flex: 1 1 0; padding: 0; overflow: hidden; }
 .panel-scroll.detail :deep(.detail-foot) { position: sticky; bottom: 0; z-index: 1; margin-inline: -16px; padding: 10px 16px max(10px, env(safe-area-inset-bottom, 0px)); background: var(--bg); }
 .panel-scroll.detail :deep(.detail-foot:not(:has(button, .hint))) { display: none; }
-.access-note { align-items: center; margin: 0; padding: 10px 16px 0; }
+.access-note { flex: none; align-items: center; margin: 0; padding: 10px 16px 0; }
+.panel-scroll.detail:has(.task-detail.browser-mode) .access-note { padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
 @media (max-width: 960px) { .shortcut-kbd { display: none; } }
 @media (max-width: 767px) { .group-work, .group-work.map-main { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; left: 0; width: 100%; border-left: 0; box-shadow: var(--sh-lg); } }
 </style>

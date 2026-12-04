@@ -7,15 +7,82 @@ import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import TaskAssistCard from "./TaskAssistCard.vue";
 import TaskChainTree from "./TaskChainTree.vue";
+import BrowserView from "./BrowserView.vue";
+import { safeExternalUrl } from "../../shared/task-assist";
 import { formatBeijing } from "../../shared/time";
 import { taskLabel, taskTone, isEnded, planProgress } from "./task-status";
 import { canPreviewHtml, exportResult, exportTitleOf, previewHtml } from "./export-result.js";
 import { filesArchiveBase } from "./markdown.js";
-const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, clients: Array, handoff: Function, canOpenBrowser: Boolean });
+const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, initialView: { type: String, default: "detail" } });
 const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings"]);
 const busy = ref(false), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), settleSelected = ref([]), settling = ref(false), clientId = ref("");
+const canShowBrowser = computed(() => !!props.canOpenBrowser && !!props.api && !!props.employeeId);
+const activeView = ref(props.initialView === "browser" && canShowBrowser.value ? "browser" : "detail");
+const browserTarget = ref(null), assistDismissed = ref(false);
+let browserTargetSeq = 0;
 const suggestions = computed(() => props.task.memorySuggestions || []);
-watch(() => props.task.id, () => { exportOpen.value = false; exportError.value = ""; clientId.value = ""; });
+watch(() => props.task.id, () => {
+  exportOpen.value = false;
+  exportError.value = "";
+  clientId.value = "";
+  activeView.value = props.initialView === "browser" && canShowBrowser.value ? "browser" : "detail";
+  browserTarget.value = null;
+  assistDismissed.value = false;
+});
+watch(canShowBrowser, (ok) => { if (!ok && activeView.value === "browser") activeView.value = "detail"; });
+const hasAssistBrowser = computed(() => props.task.status === "waiting" && !!props.task.waitingAssist?.browser);
+const defaultOpenUrl = computed(() => safeExternalUrl(props.task.waitingAssist?.browser?.url) || "");
+const effectiveBrowserTarget = computed(() => {
+  if (browserTarget.value) return browserTarget.value;
+  if (!assistDismissed.value && hasAssistBrowser.value) {
+    const browser = props.task.waitingAssist.browser;
+    return {
+      taskId: props.task.id,
+      taskTitle: props.task.title || props.task.text,
+      tabTag: browser.tabTag || "",
+      url: browser.url || "",
+      title: browser.title || "",
+      kind: props.task.waitingAssist?.kind || "browser_action",
+    };
+  }
+  return null;
+});
+function taskBrowserApi(path, method = "GET", data) {
+  const base = props.groupId
+    ? `/groups/${encodeURIComponent(props.groupId)}/tasks/${encodeURIComponent(props.employeeId)}/${encodeURIComponent(props.task.id)}/chrome`
+    : `/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(props.task.id)}/chrome`;
+  return props.api(path.replace(/^\/chrome/, base), method, data);
+}
+function openTaskBrowser(payload) {
+  if (!canShowBrowser.value) {
+    emit("open-browser", payload);
+    return;
+  }
+  assistDismissed.value = false;
+  if (payload) {
+    browserTarget.value = { ...payload, seq: ++browserTargetSeq };
+  }
+  activeView.value = "browser";
+}
+function openEmployeeAllTabs() {
+  const browser = props.task.waitingAssist?.browser;
+  emit("open-browser", {
+    employeeId: props.employeeId,
+    taskId: props.task.id,
+    taskTitle: props.task.title || props.task.text,
+    tabTag: browser?.tabTag || "",
+    url: browser?.url || "",
+    title: browser?.title || "",
+    kind: props.task.waitingAssist?.kind || "browser_action",
+  });
+}
+async function completeTaskAssist({ reply }) {
+  if (props.readonly || !reply) return;
+  await submitAnswer(reply);
+  browserTarget.value = null;
+  assistDismissed.value = true;
+  activeView.value = "detail";
+}
 watch(suggestions, (rows) => { settleSelected.value = rows.map((item) => item.id); }, { immediate: true });
 function toggleSettle(id) {
   settleSelected.value = settleSelected.value.includes(id) ? settleSelected.value.filter((x) => x !== id) : [...settleSelected.value, id];
@@ -118,8 +185,31 @@ async function run(action) {
 }
 </script>
 <template>
-  <article class="task-detail" :data-task-id="task.id" tabindex="-1" :aria-busy="busy">
-    <button v-if="back" type="button" class="ghost sm detail-back" @click="emit('back')"><Icon name="back" :size="16" />全部任务</button>
+  <article class="task-detail" :class="{ 'browser-mode': activeView === 'browser' && canShowBrowser }" :data-task-id="task.id" tabindex="-1" :aria-busy="busy">
+    <div v-if="back || canShowBrowser" class="task-view-bar">
+      <button v-if="back" type="button" class="ghost sm detail-back" @click="emit('back')"><Icon name="back" :size="16" />全部任务</button>
+      <div v-if="canShowBrowser" class="segmented task-view-tabs" role="tablist" aria-label="任务页面">
+        <button type="button" role="tab" :class="{ selected: activeView === 'detail' }" :aria-selected="activeView === 'detail'" @click="activeView = 'detail'"><Icon name="tasks" :size="14" />详情</button>
+        <button type="button" role="tab" :class="{ selected: activeView === 'browser' }" :aria-selected="activeView === 'browser'" @click="activeView = 'browser'"><Icon name="globe" :size="14" />浏览器<span v-if="hasAssistBrowser" class="tab-dot" aria-hidden="true"></span></button>
+      </div>
+    </div>
+    <div v-if="activeView === 'browser' && canShowBrowser" class="task-browser-pane">
+      <BrowserView
+        :key="(groupId || '') + ':' + employeeId + ':' + task.id"
+        :api="taskBrowserApi"
+        :employee-id="employeeId"
+        :task-id="task.id"
+        :csrf="csrf"
+        :compact="true"
+        :target-tab="effectiveBrowserTarget"
+        :default-open-url="defaultOpenUrl"
+        :on-return-task="() => { activeView = 'detail'; }"
+        :on-complete-assist="!readonly ? completeTaskAssist : undefined"
+        :on-dismiss-target="() => { browserTarget = null; assistDismissed = true; }"
+        :on-open-all-tabs="openEmployeeAllTabs"
+      />
+    </div>
+    <template v-else>
     <header class="detail-head">
       <div class="detail-badges">
         <span :class="['badge', taskTone(task.status)]"><span :class="['dot', taskTone(task.status), { pulse: task.status === 'running' }]" aria-hidden="true"></span>{{ taskLabel(task.status) }}</span>
@@ -152,7 +242,7 @@ async function run(action) {
       :busy="busy"
       :can-open-browser="canOpenBrowser"
       @submit="submitAnswer"
-      @open-browser="emit('open-browser', $event)"
+      @open-browser="openTaskBrowser"
       @open-settings="emit('open-settings', $event)"
     ><MessageText :text="task.waiting" :archive-base="archiveBase" /></TaskAssistCard>
 
@@ -238,12 +328,22 @@ async function run(action) {
         <button v-if="ended" type="button" class="danger-text" :disabled="busy" @click="run('remove')"><Icon name="trash" :size="14" />删除记录</button>
       </template>
     </footer>
+    </template>
   </article>
 </template>
 <style scoped>
 .task-detail { display: flex; flex-direction: column; gap: 16px; min-height: 100%; padding: 20px 24px 0; outline: none; overflow-wrap: anywhere; }
+.task-detail.browser-mode { flex: 1 1 0; height: 100%; min-height: 400px; padding: 0; gap: 0; overflow: hidden; }
 .task-detail:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: 20px; }
-.detail-back { align-self: flex-start; margin: -8px 0 -6px -8px; color: var(--text-2); }
+.task-detail.browser-mode:not(:has(> .detail-foot button, > .detail-foot .hint)) { padding-bottom: 0; }
+.task-view-bar { display: flex; align-items: center; gap: 10px; flex: none; flex-wrap: wrap; }
+.task-detail.browser-mode .task-view-bar { padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.task-view-tabs { display: inline-flex; width: auto; }
+.task-view-tabs > button { gap: 5px; padding: 0 12px; }
+.tab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); flex: none; }
+.task-browser-pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.detail-back { align-self: flex-start; margin: -4px 0 -4px -8px; color: var(--text-2); }
+.task-detail.browser-mode .detail-back { margin: 0 0 0 -6px; }
 .detail-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .detail-title { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.4; }
 .detail-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

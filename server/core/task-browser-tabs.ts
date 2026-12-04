@@ -84,6 +84,25 @@ export class TaskBrowserTabs {
     await this.attach(session, tag, false);
   }
 
+  /** Attach an existing or user-opened tab to a task; defaults to shared so auto-cleanup won't close it unexpectedly. */
+  async attachForTask(session: Session, tag: string, shared = true) {
+    await this.attach(session, tag, shared);
+  }
+
+  /** Return all non-closing tab tags currently tracked for a task. */
+  async tagsFor(taskId: string): Promise<string[]> {
+    if (!taskId) return [];
+    const index = await this.store.object<{ taskId: string; tags: string[] }>(INDEX, taskId);
+    if (!index?.tags?.length) return [];
+    const tags: string[] = [];
+    for (const tag of index.tags) {
+      if (!tag) continue;
+      const current = await this.store.object<OwnedTab>(TABS, tag);
+      if (current && current.taskId === taskId && !current.closing) tags.push(tag);
+    }
+    return tags;
+  }
+
   /** A person inspecting or controlling a task-created page takes it out of automatic cleanup without releasing task lock. */
   async protect(tag: string) {
     if (!tag) return;

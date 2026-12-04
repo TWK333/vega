@@ -11,6 +11,8 @@ import {
   browserTabs,
   browserScreenshot,
   browserControl,
+  taskBrowserTabs,
+  openTaskBrowserTab,
 } from "../../core/browser-preview";
 import { externalMcpApi } from "../../core/external-mcp";
 import { triggersApi } from "../../core/triggers";
@@ -32,7 +34,7 @@ import {
 } from "../../core/workspace-files";
 import { publicOrigin, publicSiteURL, principal } from "../../core/http-auth";
 import { authRoute, bodyJSON } from "../../core/http-auth-routes";
-import { AuthError, check } from "../../core/auth";
+import { AuthError, check, type Principal } from "../../core/auth";
 import { basename, extname, relative, resolve, sep } from "node:path";
 import { readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -47,7 +49,7 @@ import {
   send,
 } from "h3";
 import { app, employeeLive } from "../../core/application";
-import { ended } from "../../core/employee";
+import { ended, type Employee, type Task } from "../../core/employee";
 import { ATTACHMENT_BYTES, safeFileName, storeAttachments, VIDEO_UPLOAD_MAX_BYTES } from "../../core/attachments";
 import { isVideoExtension, isVideoMime, sniffVideoBytes, videoMimeForPath } from "../../core/media";
 import { inspectContainer } from "../../core/container-directory";
@@ -659,6 +661,13 @@ export default defineEventHandler(async (event) => {
         if (a.action === "to-local") return engine.handoffs.toLocal(employee.employeeId, taskId, { clientId: a.clientId });
         check(false, 400, "action 是 to-cloud、to-local 或 status");
       }
+      // 任务关联浏览器：仅列出/操作属于该任务的浏览器标签页（或在本任务内新建标签页）。
+      if (path[2] === "tasks" && path[4] === "chrome" && path.length <= 6) {
+        check(await employee.manageable(user), 403, "只有热心市民的管理者可以查看和控制浏览器登录环境");
+        const task = await employee.findTask(String(path[3] || ""));
+        check(task, 404, "任务不存在");
+        return await taskChromeRoute(who, employee, task!, path[5], method, a);
+      }
       if (path[2] === "handoff" && path.length === 3 && method === "POST") {
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以配置接力");
         return await engine.handoffs.configure(employee.employeeId, a);
@@ -983,7 +992,7 @@ export default defineEventHandler(async (event) => {
       setHeader(event, "Cache-Control", versioned ? "private, max-age=31536000, immutable" : "private, max-age=86400");
       return send(event, bytes!);
     }
-    if (path[0] === "groups") return await groupRoute(path, method, a, user, getRequestURL(event).searchParams);
+    if (path[0] === "groups") return await groupRoute(path, method, a, who, getRequestURL(event).searchParams);
     if (path[0] === "runtime") {
       check(method === "GET" && path.length === 1, 405, "GET required");
       return await engine.clientsView(user.id);
@@ -1474,9 +1483,63 @@ async function clientChat(op: string, a: Obj, userId: string, clientId?: string)
   throw createError({ statusCode: 404, statusMessage: "Chat route not found" });
 }
 
+async function taskChromeRoute(who: Principal, employee: Employee, task: Task, sub: string | undefined, method: string, a: Obj) {
+  const { engine } = app(), user = who.user;
+  check(await employee.manageable(user), 403, "只有热心市民的管理者可以查看和控制浏览器登录环境");
+  check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
+  if (task.execution?.localBrowser) {
+    if (sub === "tabs" && method === "GET") {
+      return {
+        connected: false,
+        localBrowser: true,
+        clientName: task.execution.browserClientName || task.execution.clientName || "",
+        browser: "",
+        tabs: [],
+        totalTabs: 0,
+        scope: "task",
+      };
+    }
+    check(false, 400, "此任务使用本机浏览器，请在本机 Chrome 中查看和操作");
+  }
+  const profile = await employee.profile();
+  const profileKey = engine.browserProfileKey(profile.ownerId);
+  if (sub === "tabs" && method === "GET") {
+    const peeked = engine.browsers.peek(profileKey);
+    if (peeked) peeked.protectTab ||= (tag) => engine.taskTabs.protect(tag);
+    return await taskBrowserTabs(peeked, task, engine.taskTabs);
+  }
+  if (sub === "open" && method === "POST") {
+    const browser = await engine.browsers.get(profileKey);
+    check(!employee.deleting, 409, "正在删除这位热心市民，请稍候");
+    browser.protectTab ||= (tag) => engine.taskTabs.protect(tag);
+    const taskSession: Session = {
+      id: task.computerSession || task.workSession || `task-view:${task.id}`,
+      title: task.title || task.text || "任务浏览器",
+      cwd: task.cwd || profile.cwd,
+      taskId: task.id,
+      employeeId: employee.employeeId,
+      ownerId: profile.ownerId,
+      createdAt: task.createdAt || Date.now(),
+    };
+    return await openTaskBrowserTab(browser, taskSession, engine.taskTabs, a.url);
+  }
+  if ((sub === "live" || sub === "screenshot" || sub === "control") && method === "POST") {
+    const browser = engine.browsers.peek(profileKey);
+    check(browser && browser.bridge.status().connected, 400, "热心市民的浏览器尚未启动或已断开，请刷新标签页");
+    browser!.protectTab ||= (tag) => engine.taskTabs.protect(tag);
+    const allowed = await taskBrowserTabs(browser, task, engine.taskTabs);
+    const tabTag = String(a.tabTag || "");
+    check(tabTag && allowed.tabs.some((tab) => tab.tag === tabTag), 404, "该标签页不属于当前任务或已关闭，请刷新标签页");
+    if (sub === "live") return await (await employeeLive(employee.employeeId)).ticket(who, tabTag);
+    if (sub === "screenshot") return await browserScreenshot(browser!, "employee-view:" + user.id, tabTag);
+    return await browserControl(browser!, "employee-view:" + user.id, a);
+  }
+  check(false, 404, "Task browser route not found");
+}
+
 /** 群聊 (groups.ts). Reading is open to every user in the group; changing anything needs a non-viewer account. */
-async function groupRoute(path: string[], method: string, a: Obj, user: { id: string; role: string }, query: URLSearchParams) {
-  const { engine, store } = app(), groups = engine.groups;
+async function groupRoute(path: string[], method: string, a: Obj, who: Principal, query: URLSearchParams) {
+  const { engine, store } = app(), groups = engine.groups, user = who.user;
   if (path.length === 1 && method === "GET") return await groups.list(user);
   if (path[1] === "directory" && method === "GET") return await groups.directory();
   // Marking read is reading: read-only accounts may do it.
@@ -1539,6 +1602,10 @@ async function groupRoute(path: string[], method: string, a: Obj, user: { id: st
   if (path[2] === "tasks" && path.length === 5) {
     if (method === "GET") return await groups.task(user, id, path[3], path[4]);
     if (method === "POST") return await groups.controlTask(user, id, path[3], path[4], a);
+  }
+  if (path[2] === "tasks" && path[5] === "chrome" && path.length <= 7) {
+    const access = await groups.taskBrowserAccess(user, id, path[3], path[4]);
+    return await taskChromeRoute(who, access.employee, access.task, path[6], method, a);
   }
   if (path[2] === "cancel" && method === "POST") return await groups.cancel(user, id, String(a.employeeId || ""));
   throw createError({ statusCode: 404, statusMessage: "Group route not found" });

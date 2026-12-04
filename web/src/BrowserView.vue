@@ -2,7 +2,7 @@
 import Icon from "./Icon.vue";
 import { SseSocket } from "./sse-socket.js";
 import { computed, ref, watch, onMounted, onBeforeUnmount } from "vue";
-const props = defineProps({ api: Function, employeeId: String, csrf: String, targetTab: Object, onReturnTask: Function, onCompleteAssist: Function, onDismissTarget: Function });
+const props = defineProps({ api: Function, employeeId: String, taskId: String, csrf: String, targetTab: Object, compact: Boolean, defaultOpenUrl: String, onReturnTask: Function, onCompleteAssist: Function, onDismissTarget: Function, onOpenAllTabs: Function });
 const status = ref(null),
   tabs = ref([]),
   selected = ref(""),
@@ -341,6 +341,26 @@ async function stopBrowser() {
     info.value = "实例已停止，登录态保留；刷新标签页可重新启动。";
   } catch (e) { error.value = e.message; }
   finally { busy.value = false; }
+}
+async function openNewTab(url = "") {
+  if (busy.value) return;
+  const request = ++version;
+  busy.value = true;
+  error.value = "";
+  info.value = "";
+  let createdTag = "";
+  try {
+    const payload = url ? { url } : {};
+    const opened = await props.api("/chrome/open", "POST", payload);
+    if (disposed || request !== version) return;
+    createdTag = opened?.tabTag || "";
+    if (createdTag) selected.value = createdTag;
+  } catch (e) {
+    if (!disposed && request === version) error.value = e.message;
+  } finally {
+    if (!disposed && request === version) busy.value = false;
+  }
+  if (!disposed && request === version && createdTag) await refresh();
 }
 function pickTargetTab(list) {
   const hint = props.targetTab;
@@ -888,7 +908,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="browser-view" :class="{ standalone: !employeeId }" :aria-busy="busy">
+  <section class="browser-view" :class="{ standalone: !employeeId, compact: compact || !!taskId }" :aria-busy="busy">
     <header class="browser-toolbar">
       <h2 v-if="!employeeId" class="browser-heading">浏览器</h2>
       <div v-if="tabs.length" class="browser-tabstrip" role="tablist" aria-label="浏览器标签页">
@@ -909,11 +929,12 @@ onBeforeUnmount(() => {
           <Icon name="globe" :size="14" /><span class="browser-tab-title">{{ tab.title || siteName(tab.url) }}</span><small v-if="tab.incognito">无痕</small><small v-if="!viewable(tab)">不可查看</small>
         </button>
       </div>
-      <span v-else class="browser-tabstrip-empty">{{ status?.connected ? '没有标签页' : '' }}</span>
+      <span v-else class="browser-tabstrip-empty">{{ status?.localBrowser ? '本机浏览器' : status?.connected ? (taskId ? '本任务暂无标签页' : '没有标签页') : '' }}</span>
       <div class="browser-status">
-        <span :class="['conn', status?.connected ? 'ok' : '']" :title="status?.connected ? (status.browser || '浏览器') + ' 已连接' : '未连接'"><span :class="['dot', status?.connected ? 'ok' : '']" aria-hidden="true"></span><span class="conn-label">{{ status?.connected ? (status.browser || "浏览器") + " 已连接" : "未连接" }}</span></span>
+        <span :class="['conn', status?.connected ? 'ok' : '']" :title="status?.localBrowser ? '本机浏览器' : status?.connected ? (status.browser || '浏览器') + ' 已连接' : '未连接'"><span :class="['dot', status?.connected ? 'ok' : '']" aria-hidden="true"></span><span class="conn-label">{{ status?.localBrowser ? '本机浏览器' : status?.connected ? (status.browser || "浏览器") + " 已连接" : "未连接" }}</span></span>
+        <button v-if="taskId && !status?.localBrowser" type="button" class="sm" :disabled="busy" title="为本任务新建标签页" @click="openNewTab()"><Icon name="plus" :size="14" /><span class="btn-label">新建标签页</span></button>
         <button type="button" class="sm" :disabled="busy" title="刷新标签页" @click="refresh"><Icon name="refresh" :size="14" /><span class="btn-label">刷新标签页</span></button>
-        <button v-if="employeeId" type="button" class="sm ghost" :disabled="busy" title="停止实例" @click="stopBrowser"><Icon name="stop" :size="13" /><span class="btn-label">停止实例</span></button>
+        <button v-if="employeeId && !taskId" type="button" class="sm ghost" :disabled="busy" title="停止实例" @click="stopBrowser"><Icon name="stop" :size="13" /><span class="btn-label">停止实例</span></button>
       </div>
     </header>
     <div v-if="targetTab?.taskId" class="assist-browser-banner" role="region" aria-label="任务协助引导">
@@ -924,7 +945,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="assist-banner-actions">
         <button type="button" class="primary sm" :disabled="busy" @click="completeAssist"><Icon name="check" :size="14" />操作完成，继续任务</button>
-        <button type="button" class="sm" :disabled="busy" @click="props.onReturnTask?.(targetTab.taskId)">返回任务</button>
+        <button type="button" class="sm" :disabled="busy" @click="props.onReturnTask?.(targetTab.taskId)">{{ taskId ? '返回详情' : '返回任务' }}</button>
         <button type="button" class="icon sm" aria-label="收起提示" @click="props.onDismissTarget?.()"><Icon name="close" :size="14" /></button>
       </div>
     </div>
@@ -986,17 +1007,38 @@ onBeforeUnmount(() => {
             <span :class="['dot', remote ? 'info pulse' : 'ok']" aria-hidden="true"></span>实时画面 · {{ new Date(screenshot.capturedAt).toLocaleTimeString() }}{{ remote ? ' · 操作模式' : ' · 查看模式' }}<span class="caption-tip" :style="{ visibility: operating ? 'hidden' : 'visible' }"> · 双指缩放、单指拖动；鼠标滚轮缩放</span>
           </figcaption>
         </figure>
+        <div v-else-if="status?.localBrowser && !error" class="browser-placeholder">
+          <Icon name="laptop" :size="32" />
+          <strong>此任务使用本机浏览器</strong>
+          <p>页面位于本机浏览器（{{ status.clientName || '已绑定设备' }}），请切换至本机 Chrome 对应标签页查看和操作。</p>
+          <div v-if="defaultOpenUrl" class="browser-placeholder-actions">
+            <a :href="defaultOpenUrl" target="_blank" rel="noopener noreferrer" class="button-link sm"><Icon name="external" :size="14" />在新标签打开关联网址</a>
+          </div>
+        </div>
         <div v-else-if="!status?.connected && !error" class="browser-placeholder">
           <Icon name="globe" :size="32" />
-          <strong>{{ employeeId ? '热心市民的浏览器尚未启动' : '浏览器扩展尚未连接' }}</strong>
-          <p v-if="employeeId">点击「刷新标签页」即可启动这位热心市民的浏览器。登录数据会保留，无需手动安装扩展。</p>
+          <strong>{{ taskId ? '本任务尚未打开浏览器页面' : employeeId ? '热心市民的浏览器尚未启动' : '浏览器扩展尚未连接' }}</strong>
+          <p v-if="taskId">浏览器尚未启动，或当前任务暂未访问网页。可直接为本任务新建标签页，或在任务访问网页后刷新。</p>
+          <p v-else-if="employeeId">点击「刷新标签页」即可启动这位热心市民的浏览器。登录数据会保留，无需手动安装扩展。</p>
           <p v-else>Windows：在本机 Chrome 加载项目 local/extension/vega-chrome。Docker：等待容器 Chromium 和扩展自动连接，然后刷新标签页。</p>
-          <button type="button" class="primary sm" :disabled="busy" @click="refresh"><Icon name="refresh" :size="14" />刷新标签页</button>
+          <div v-if="taskId" class="browser-placeholder-actions">
+            <button v-if="defaultOpenUrl" type="button" class="primary sm" :disabled="busy" @click="openNewTab(defaultOpenUrl)"><Icon name="globe" :size="14" />打开关联网页</button>
+            <button type="button" :class="defaultOpenUrl ? 'sm' : 'primary sm'" :disabled="busy" @click="openNewTab()"><Icon name="plus" :size="14" />新建标签页</button>
+            <button type="button" class="sm" :disabled="busy" @click="refresh"><Icon name="refresh" :size="14" />刷新标签页</button>
+          </div>
+          <button v-else type="button" class="primary sm" :disabled="busy" @click="refresh"><Icon name="refresh" :size="14" />刷新标签页</button>
         </div>
         <div v-else-if="!selected && !error" class="browser-placeholder">
           <Icon name="layers" :size="32" />
-          <strong>{{ tabs.length ? "当前没有可截图的标签页" : "当前没有标签页" }}</strong>
-          <p>请在服务端浏览器打开 HTTP(S) 网页，再刷新标签页列表。</p>
+          <strong>{{ taskId ? (tabs.length ? '当前任务没有可截图的标签页' : '当前任务暂无关联标签页') : (tabs.length ? '当前没有可截图的标签页' : '当前没有标签页') }}</strong>
+          <p v-if="taskId">本任务打开或操作的网页会自动显示在这里；如果任务已结束，其独占标签页可能已自动关闭。</p>
+          <p v-else>请在服务端浏览器打开 HTTP(S) 网页，再刷新标签页列表。</p>
+          <div v-if="taskId" class="browser-placeholder-actions">
+            <button v-if="defaultOpenUrl" type="button" class="primary sm" :disabled="busy" @click="openNewTab(defaultOpenUrl)"><Icon name="globe" :size="14" />打开关联网页</button>
+            <button type="button" :class="defaultOpenUrl ? 'sm' : 'primary sm'" :disabled="busy" @click="openNewTab()"><Icon name="plus" :size="14" />新建标签页</button>
+            <button type="button" class="sm" :disabled="busy" @click="refresh"><Icon name="refresh" :size="14" />刷新标签页</button>
+            <button v-if="onOpenAllTabs && status?.totalTabs" type="button" class="sm ghost" :disabled="busy" @click="onOpenAllTabs()"><Icon name="external" :size="14" />查看全部标签页（{{ status.totalTabs }}）</button>
+          </div>
         </div>
         <div v-else-if="error" class="browser-placeholder">未显示旧截图，请刷新标签页或重新选择。</div>
       </div>
@@ -1081,6 +1123,13 @@ onBeforeUnmount(() => {
 .browser-placeholder strong { color: var(--text); font-size: 15px; }
 .browser-placeholder p { max-width: 420px; line-height: 1.6; }
 .browser-placeholder .icon-svg { color: var(--faint); }
+.browser-placeholder-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 4px; }
+.browser-view.compact .browser-toolbar { flex-wrap: wrap; gap: 6px; padding: 6px 10px; }
+.browser-view.compact .browser-address { flex-wrap: wrap; gap: 6px; padding: 6px 10px; }
+.browser-view.compact .address-text { min-width: 160px; }
+.browser-view.compact .remote-row { flex-wrap: wrap; }
+.browser-view.compact .remote-text { flex: 1 1 220px; }
+.browser-view.compact .conn-label { display: none; }
 .remote-idle { display: flex; align-items: center; gap: 6px; flex: none; padding: 8px 12px; border-top: 1px solid var(--border); background: var(--titlebar-bg, var(--surface)); }
 .remote-controls { display: grid; gap: 6px; flex: none; padding: 8px 12px max(8px, env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border); background: var(--titlebar-bg, var(--surface)); }
 .remote-row { display: flex; align-items: center; gap: 8px; }

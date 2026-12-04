@@ -1,4 +1,6 @@
 import type { Chrome } from "./chrome";
+import type { Session } from "./store";
+import type { TaskBrowserTabs } from "./task-browser-tabs";
 import { normalizeAction } from "./browser-actions";
 import { assert, httpURL, type Obj } from "./util";
 
@@ -66,6 +68,16 @@ function screenshotResult(observed: Obj, tab: Obj) {
   };
 }
 
+const mapTab = ({ tag, title, url, controllable, incognito, active, windowId }: Obj) => ({
+  tag,
+  title,
+  url,
+  controllable,
+  incognito,
+  active,
+  windowId,
+});
+
 export async function browserTabs(chrome: Chrome) {
   return chrome.gate.run(async () => {
     await chrome.bridge.start();
@@ -75,19 +87,131 @@ export async function browserTabs(chrome: Chrome) {
       : [];
     return {
       ...status,
-      tabs: tabs.map(
-        ({ tag, title, url, controllable, incognito, active, windowId }) => ({
-          tag,
-          title,
-          url,
-          controllable,
-          incognito,
-          active,
-          windowId,
-        }),
-      ),
+      tabs: tabs.map(mapTab),
     };
   });
+}
+
+export type TaskTabHint = {
+  id: string;
+  waitingAssist?: { browser?: { tabTag?: string; url?: string } };
+};
+
+/**
+ * List only the live browser tabs related to a specific task:
+ * - Tabs tracked in TaskBrowserTabs for this taskId
+ * - Tab explicitly referenced by task.waitingAssist.browser (tag, or fallback URL match if no seed tag is live)
+ * - Child tabs opened via openerTag from any of this task's tabs
+ * Tabs owned by another active/waiting task are always excluded.
+ */
+export async function taskBrowserTabs(
+  chrome: Chrome | undefined,
+  task: TaskTabHint,
+  taskTabs: TaskBrowserTabs,
+) {
+  if (!chrome || !chrome.bridge.status().connected) {
+    return {
+      connected: false,
+      browser: "",
+      tabs: [] as ReturnType<typeof mapTab>[],
+      totalTabs: 0,
+      scope: "task" as const,
+    };
+  }
+  return chrome.gate.run(async () => {
+    const status = chrome.bridge.status();
+    const allTabs: Obj[] = status.connected
+      ? (await chrome.bridge.request("tabs", {})).tabs || []
+      : [];
+    const allTags = allTabs.map((t) => String(t?.tag || "")).filter(Boolean);
+    const [trackedTags, blocked] = await Promise.all([
+      taskTabs.tagsFor(task.id),
+      taskTabs.blockedTags(allTags, task.id),
+    ]);
+    const related = new Set<string>();
+    for (const tag of trackedTags) {
+      if (tag && !blocked.has(tag)) related.add(tag);
+    }
+    const assistBrowser = task.waitingAssist?.browser;
+    if (assistBrowser?.tabTag && !blocked.has(assistBrowser.tabTag)) {
+      related.add(assistBrowser.tabTag);
+    }
+    const hasLiveSeed = allTabs.some((t) => related.has(String(t?.tag || "")));
+    if (!hasLiveSeed && assistBrowser?.url) {
+      const exact = allTabs.find((t) => !blocked.has(String(t?.tag || "")) && t.url === assistBrowser.url);
+      if (exact?.tag) {
+        related.add(String(exact.tag));
+      } else {
+        try {
+          const want = new URL(assistBrowser.url);
+          const byPath = allTabs.find((t) => {
+            if (blocked.has(String(t?.tag || ""))) return false;
+            try {
+              const u = new URL(String(t.url || ""));
+              return u.origin === want.origin && u.pathname === want.pathname;
+            } catch {
+              return false;
+            }
+          });
+          if (byPath?.tag) related.add(String(byPath.tag));
+        } catch {}
+      }
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const tab of allTabs) {
+        const tag = String(tab?.tag || "");
+        const opener = typeof tab?.openerTag === "string" ? tab.openerTag : "";
+        if (!tag || !opener || related.has(tag) || blocked.has(tag)) continue;
+        if (related.has(opener)) {
+          related.add(tag);
+          changed = true;
+        }
+      }
+    }
+    const filtered = allTabs.filter((t) => related.has(String(t?.tag || "")));
+    return {
+      ...status,
+      tabs: filtered.map(mapTab),
+      totalTabs: allTabs.length,
+      scope: "task" as const,
+    };
+  });
+}
+
+export async function openTaskBrowserTab(
+  chrome: Chrome,
+  session: Session,
+  taskTabs: TaskBrowserTabs,
+  rawUrl?: unknown,
+) {
+  let url = "about:blank";
+  if (rawUrl !== undefined && rawUrl !== null && String(rawUrl).trim() !== "") {
+    assert(typeof rawUrl === "string" && rawUrl.length <= 8192, "请输入有效的 HTTP(S) 网址");
+    url = httpURL(rawUrl.trim()).href;
+  }
+  const opened = await chrome.gate.run(async () => {
+    await chrome.bridge.start();
+    assert(chrome.bridge.status().connected, "浏览器扩展未连接，请稍后重试");
+    return await chrome.bridge.request("open", { url });
+  });
+  const tabTag = String(opened?.tabTag || "");
+  assert(tabTag, "新建标签页失败，未获得标签标识");
+  await taskTabs.attachForTask(session, tabTag, true);
+  const tabs: Obj[] = Array.isArray(opened?.tabs) ? opened.tabs : [];
+  const created = tabs.find((t) => t.tag === tabTag) || {
+    tag: tabTag,
+    title: url === "about:blank" ? "新标签页" : url,
+    url,
+    controllable: true,
+    active: true,
+  };
+  return {
+    connected: true,
+    tabTag,
+    tab: mapTab(created),
+  };
 }
 
 export async function browserScreenshot(
