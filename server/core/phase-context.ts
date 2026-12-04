@@ -68,6 +68,13 @@ export function phaseRootId(session: Pick<Session, "id" | "phaseParent">): strin
   return session.phaseParent || session.id;
 }
 
+async function readRows(store: Store, sessionId: string): Promise<readonly Readonly<Message>[]> {
+  if (typeof store.sharedMessages === "function") {
+    return (await store.sharedMessages(sessionId)).rows;
+  }
+  return await store.messages(sessionId);
+}
+
 function safeText(raw: unknown, max: number, redact?: Redactor): string {
   const s = typeof raw === "string" ? raw : String(raw ?? "");
   const clean = redact ? redact.text(s) : s;
@@ -481,7 +488,7 @@ export async function buildPhaseContextBrief(
   },
 ): Promise<string> {
   const [parentRows, savedBrief] = await Promise.all([
-    store.messages(parentSessionId).catch(() => [] as Message[]),
+    readRows(store, parentSessionId).catch(() => [] as readonly Readonly<Message>[]),
     loadTaskBrief(store, parentSessionId).catch(() => ({ parentSession: parentSessionId, notes: [], phases: [], updatedAt: 0 } as TaskBrief)),
   ]);
   const redact = opts.redact;
@@ -660,6 +667,85 @@ async function resolveAuthorizedPhaseStage(store: Store, rootId: string, phaseSe
   return target;
 }
 
+function readPhaseSection(
+  target: Session,
+  stageMessages: readonly Readonly<Message>[],
+  parentRows: readonly Readonly<Message>[],
+  args: Obj,
+  redact?: Redactor,
+): { value: Obj; text: string } {
+  const section = String(args.section || "result").trim();
+  assert(["result", "evidence", "transcript"].includes(section), "section 须为 result、evidence 或 transcript");
+  // Prefer the authoritative saved receipt in parent messages if present, falling back to direct stage extraction.
+  const parentReceiptMsg = [...parentRows]
+    .reverse()
+    .find((m) => m.role === "tool" && (m.name === "code_agent" || m.name === "browser_agent" || m.name === "ui_polish_agent") && m.text?.includes(target.id));
+  const parsedReceipt = parseJSON(parentReceiptMsg?.text);
+  const matchesReceipt = parsedReceipt?.phaseSession === target.id;
+
+  if (section === "result") {
+    const fullResult =
+      (matchesReceipt && typeof parsedReceipt?.result === "string" && parsedReceipt.result) ||
+      extractFinalPhaseText(stageMessages) ||
+      (matchesReceipt && typeof parsedReceipt?.error === "string" ? parsedReceipt.error : "") ||
+      "（该阶段暂无最终文字结论，可用 section=\"evidence\" 或 section=\"transcript\" 查看过程）";
+    const safeFull = redact ? redact.text(fullResult) : fullResult;
+    const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
+    const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 16000) : 12000;
+    const slice = safeFull.slice(offset, offset + limit);
+    const hasMore = offset + limit < safeFull.length;
+    const value = {
+      phaseSession: target.id,
+      role: target.phaseRole,
+      status: matchesReceipt ? parsedReceipt?.status : "unknown",
+      totalChars: safeFull.length,
+      offset,
+      hasMore,
+      result: slice,
+    };
+    const footer = hasMore ? `\n\n[已显示 ${offset}-${offset + slice.length}/${safeFull.length} 字符，传 offset=${offset + slice.length} 继续读取]` : "";
+    return { value, text: `[${target.phaseRole} phaseSession=${target.id} status=${value.status}]\n${slice}${footer}` };
+  }
+
+  if (section === "evidence") {
+    const extracted = extractPhaseEvidence(target.phaseRole!, stageMessages as Message[], redact);
+    const ledger = target.phaseRole === "code_agent" || target.phaseRole === "ui_polish_agent" ? buildCodeCheckpointLedger(stageMessages as Message[], redact) : undefined;
+    const value = {
+      phaseSession: target.id,
+      role: target.phaseRole,
+      evidence: matchesReceipt && parsedReceipt?.evidence ? (redact ? redact.value(parsedReceipt.evidence) : parsedReceipt.evidence) : extracted.evidence,
+      ...(ledger ? { codeLedger: ledger } : {}),
+      activitySteps: extracted.activity.steps.slice(-40),
+      omittedSteps: extracted.activity.omitted,
+    };
+    return { value, text: JSON.stringify(value, null, 2) };
+  }
+
+  // section === "transcript"
+  const safeRows = stageMessages.map((m) => sanitizeMessageForContext(m, redact));
+  const offset = Number.isInteger(args.offset) && args.offset >= 1 ? args.offset : 1;
+  const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 40) : 20;
+  const selected = safeRows.filter((m) => (m.seq || 0) >= offset).slice(0, limit);
+  const hasMore = selected.length > 0 && (selected.at(-1)?.seq || 0) < (safeRows.at(-1)?.seq || 0);
+  const formatted = selected.map((m) => {
+    const head = `[m${m.seq}] (${m.role}${m.name ? `/${m.name}` : ""})`;
+    const body = m.text ? clip(m.text, 2000) : m.calls?.length ? clip(JSON.stringify(m.calls), 1200) : "(empty)";
+    return `${head}\n${body}`;
+  });
+  const value = {
+    phaseSession: target.id,
+    role: target.phaseRole,
+    totalMessages: safeRows.length,
+    offset,
+    returned: selected.length,
+    hasMore,
+    nextOffset: hasMore ? (selected.at(-1)?.seq || offset) + 1 : undefined,
+    messages: selected,
+  };
+  const text = formatted.join("\n\n") + (hasMore ? `\n\n[更多消息：传 offset=${value.nextOffset} 继续]` : "");
+  return { value, text: text || "该阶段尚无消息记录。" };
+}
+
 /** Scheme 2: Structured cross-phase & parent context reader (`phase_context` tool). */
 export async function executePhaseContextTool(
   store: Store,
@@ -674,7 +760,7 @@ export async function executePhaseContextTool(
   if (op === "list") {
     const [brief, parentRows, childStages] = await Promise.all([
       loadTaskBrief(store, rootId),
-      store.messages(rootId).catch(() => [] as Message[]),
+      readRows(store, rootId).catch(() => [] as readonly Readonly<Message>[]),
       store.sessionsByStageSource(rootId).catch(() => [] as Session[]),
     ]);
     const phases = brief.phases.length ? brief.phases : derivePhasesFromParentMessages(parentRows, redact);
@@ -731,84 +817,15 @@ export async function executePhaseContextTool(
   if (op === "read_phase") {
     const phaseSessionId = String(args.phaseSession || "").trim();
     const target = await resolveAuthorizedPhaseStage(store, rootId, phaseSessionId);
-    const section = String(args.section || "result").trim();
-    assert(["result", "evidence", "transcript"].includes(section), "section 须为 result、evidence 或 transcript");
     const [stageMessages, parentRows] = await Promise.all([
-      store.messages(target.id),
-      store.messages(rootId).catch(() => [] as Message[]),
+      readRows(store, target.id),
+      readRows(store, rootId).catch(() => [] as readonly Readonly<Message>[]),
     ]);
-    // Prefer the authoritative saved receipt in parent messages if present, falling back to direct stage extraction.
-    const parentReceiptMsg = [...parentRows]
-      .reverse()
-      .find((m) => m.role === "tool" && (m.name === "code_agent" || m.name === "browser_agent" || m.name === "ui_polish_agent") && m.text?.includes(target.id));
-    const parsedReceipt = parseJSON(parentReceiptMsg?.text);
-    const matchesReceipt = parsedReceipt?.phaseSession === target.id;
-
-    if (section === "result") {
-      const fullResult =
-        (matchesReceipt && typeof parsedReceipt?.result === "string" && parsedReceipt.result) ||
-        extractFinalPhaseText(stageMessages) ||
-        (matchesReceipt && typeof parsedReceipt?.error === "string" ? parsedReceipt.error : "") ||
-        "（该阶段暂无最终文字结论，可用 section=\"evidence\" 或 section=\"transcript\" 查看过程）";
-      const safeFull = redact ? redact.text(fullResult) : fullResult;
-      const offset = Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
-      const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 16000) : 12000;
-      const slice = safeFull.slice(offset, offset + limit);
-      const hasMore = offset + limit < safeFull.length;
-      const value = {
-        phaseSession: target.id,
-        role: target.phaseRole,
-        status: matchesReceipt ? parsedReceipt?.status : "unknown",
-        totalChars: safeFull.length,
-        offset,
-        hasMore,
-        result: slice,
-      };
-      const footer = hasMore ? `\n\n[已显示 ${offset}-${offset + slice.length}/${safeFull.length} 字符，传 offset=${offset + slice.length} 继续读取]` : "";
-      return { value, text: `[${target.phaseRole} phaseSession=${target.id} status=${value.status}]\n${slice}${footer}` };
-    }
-
-    if (section === "evidence") {
-      const extracted = extractPhaseEvidence(target.phaseRole!, stageMessages, redact);
-      const ledger = target.phaseRole === "code_agent" || target.phaseRole === "ui_polish_agent" ? buildCodeCheckpointLedger(stageMessages, redact) : undefined;
-      const value = {
-        phaseSession: target.id,
-        role: target.phaseRole,
-        evidence: matchesReceipt && parsedReceipt?.evidence ? (redact ? redact.value(parsedReceipt.evidence) : parsedReceipt.evidence) : extracted.evidence,
-        ...(ledger ? { codeLedger: ledger } : {}),
-        activitySteps: extracted.activity.steps.slice(-40),
-        omittedSteps: extracted.activity.omitted,
-      };
-      return { value, text: JSON.stringify(value, null, 2) };
-    }
-
-    // section === "transcript"
-    const safeRows = stageMessages.map((m) => sanitizeMessageForContext(m, redact));
-    const offset = Number.isInteger(args.offset) && args.offset >= 1 ? args.offset : 1;
-    const limit = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 40) : 20;
-    const selected = safeRows.filter((m) => (m.seq || 0) >= offset).slice(0, limit);
-    const hasMore = selected.length > 0 && (selected.at(-1)?.seq || 0) < (safeRows.at(-1)?.seq || 0);
-    const formatted = selected.map((m) => {
-      const head = `[m${m.seq}] (${m.role}${m.name ? `/${m.name}` : ""})`;
-      const body = m.text ? clip(m.text, 2000) : m.calls?.length ? clip(JSON.stringify(m.calls), 1200) : "(empty)";
-      return `${head}\n${body}`;
-    });
-    const value = {
-      phaseSession: target.id,
-      role: target.phaseRole,
-      totalMessages: safeRows.length,
-      offset,
-      returned: selected.length,
-      hasMore,
-      nextOffset: hasMore ? (selected.at(-1)?.seq || offset) + 1 : undefined,
-      messages: selected,
-    };
-    const text = formatted.join("\n\n") + (hasMore ? `\n\n[更多消息：传 offset=${value.nextOffset} 继续]` : "");
-    return { value, text: text || "该阶段尚无消息记录。" };
+    return readPhaseSection(target, stageMessages, parentRows, args, redact);
   }
 
   if (op === "read_parent") {
-    const parentRows = await store.messages(rootId);
+    const parentRows = await readRows(store, rootId);
     const kind = typeof args.kind === "string" ? args.kind.trim() : "";
     const positions = new Set<number>(
       Array.isArray(args.positions)
@@ -923,7 +940,7 @@ export async function searchAcrossScope(
   };
 
   if ((scope === "parent" || scope === "all") && rootId !== currentSession.id) {
-    const parentRows = await store.messages(rootId).catch(() => [] as Message[]);
+    const parentRows = await readRows(store, rootId).catch(() => [] as readonly Readonly<Message>[]);
     scanRows(`parent:${rootId}`, parentRows);
   }
   if ((scope === "phases" || scope === "all") && !more) {
@@ -932,7 +949,7 @@ export async function searchAcrossScope(
     // Search newest phases first as they are most relevant.
     for (const s of [...phaseSessions].reverse()) {
       if (more) break;
-      const rows = await store.messages(s.id).catch(() => [] as Message[]);
+      const rows = await readRows(store, s.id).catch(() => [] as readonly Readonly<Message>[]);
       scanRows(`phase:${s.id}(${s.phaseRole})`, rows);
     }
   }
@@ -969,7 +986,7 @@ export async function recallAcrossScope(
   );
   assert(query || positions.size, "recall needs positions or query");
 
-  const rows = await store.messages(targetSessionId);
+  const rows = await readRows(store, targetSessionId);
   const matched = rows.filter((m) => {
     if (m.role === "tool" && SENSITIVE_TOOLS.has(m.name || "")) return false;
     if (positions.has(m.seq || 0)) return true;
@@ -1029,10 +1046,26 @@ export async function resolveContextRefs(
     return r.trim();
   });
 
-  const [parentRows, brief] = await Promise.all([
-    store.messages(rootId).catch(() => [] as Message[]),
+  const phaseIds = [...new Set(refs.filter((r) => r.startsWith("phase:")).map((r) => r.slice("phase:".length).trim()))];
+  type PhaseLoad =
+    | { ok: true; target: Session; stageMessages: readonly Readonly<Message>[] }
+    | { ok: false; error: unknown };
+  const [parentRows, brief, phaseLoads] = await Promise.all([
+    readRows(store, rootId).catch(() => [] as readonly Readonly<Message>[]),
     loadTaskBrief(store, rootId).catch(() => ({ parentSession: rootId, notes: [], phases: [], updatedAt: 0 } as TaskBrief)),
+    Promise.all(
+      phaseIds.map(async (psid): Promise<[string, PhaseLoad]> => {
+        try {
+          const target = await resolveAuthorizedPhaseStage(store, rootId, psid);
+          const stageMessages = await readRows(store, target.id);
+          return [psid, { ok: true, target, stageMessages }];
+        } catch (error) {
+          return [psid, { ok: false, error }];
+        }
+      }),
+    ),
   ]);
+  const phaseById = new Map<string, PhaseLoad>(phaseLoads);
 
   const blocks: string[] = [];
   let totalChars = 0;
@@ -1046,8 +1079,9 @@ export async function resolveContextRefs(
 
     if (ref.startsWith("phase:")) {
       const psid = ref.slice("phase:".length).trim();
-      const target = await resolveAuthorizedPhaseStage(store, rootId, psid);
-      const res = await executePhaseContextTool(store, parentSession, { op: "read_phase", phaseSession: target.id, section: "result", limit: itemBudget }, opts);
+      const loaded = phaseById.get(psid)!;
+      if (!loaded.ok) throw loaded.error;
+      const res = readPhaseSection(loaded.target, loaded.stageMessages, parentRows, { section: "result", limit: itemBudget }, redact);
       const chunk = `### 引用阶段 ${ref}\n${clip(res.text, itemBudget)}`;
       blocks.push(chunk);
       totalChars += chunk.length;

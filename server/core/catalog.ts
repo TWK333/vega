@@ -142,9 +142,9 @@ export class Catalog {
     force = false,
   ): Promise<{ models: Obj; version?: string; raw?: Obj[] }> {
     const identity = this.identity(p),
-      cached = this.cache.get(identity),
-      saved = await this.store.object<any>("model-cache", identity);
+      cached = this.cache.get(identity);
     if (!force && cached && Date.now() - cached.at < 60000) return cached;
+    const saved = await this.store.object<any>("model-cache", identity);
     if (
       !force &&
       saved &&

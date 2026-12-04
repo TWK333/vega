@@ -961,6 +961,25 @@ export async function ensureBond(
   return created;
 }
 
+const deletedSoulEmployees = new WeakMap<Store, Set<string>>();
+const soulQueues = new WeakMap<Store, Map<string, Promise<void>>>();
+const pendingSoulWritesByStore = new WeakMap<Store, Set<Promise<void>>>();
+const allPendingSoulWrites = new Set<Promise<void>>();
+
+function isSoulDeleted(store: Store, employeeId: string): boolean {
+  return Boolean(deletedSoulEmployees.get(store)?.has(employeeId));
+}
+
+function markSoulDeleted(store: Store, employeeId: string, deleted: boolean): void {
+  let set = deletedSoulEmployees.get(store);
+  if (deleted) {
+    if (!set) deletedSoulEmployees.set(store, set = new Set());
+    set.add(employeeId);
+  } else {
+    set?.delete(employeeId);
+  }
+}
+
 /** 新建 Bot 时在创建事务内调用：随机抽卡生成性格并初始化归属主人关系。 */
 export async function initEmployeeSoul(
   store: Store,
@@ -968,6 +987,7 @@ export async function initEmployeeSoul(
   ownerId?: string,
   now = Date.now(),
 ): Promise<EmployeeSoul> {
+  markSoulDeleted(store, employeeId, false);
   const soul = rollSoul(employeeId, now);
   await store.save(SOUL_KIND, employeeId, soul);
   if (ownerId) {
@@ -979,6 +999,7 @@ export async function initEmployeeSoul(
 
 /** 删除 Bot 时在删除事务内清理其性格与所有分用户关系。 */
 export async function deleteEmployeeSoul(store: Store, employeeId: string) {
+  markSoulDeleted(store, employeeId, true);
   await store.remove(SOUL_KIND, employeeId);
   const prefix = `${employeeId}:`;
   const all = await store.all("SELECT id FROM objects WHERE kind=?", BOND_KIND);
@@ -989,19 +1010,74 @@ export async function deleteEmployeeSoul(store: Store, employeeId: string) {
   }
 }
 
+export type ObserveUserMessageInput = {
+  employeeId: string;
+  ownerId?: string;
+  userId?: string;
+  text: string;
+  channel: "private" | "group";
+  now?: number;
+};
+
 export async function observeUserMessage(
   store: Store,
-  input: {
-    employeeId: string;
-    ownerId?: string;
-    userId?: string;
-    text: string;
-    channel: "private" | "group";
-    now?: number;
-  },
+  input: ObserveUserMessageInput,
+): Promise<{ soul: EmployeeSoul; bond?: EmployeeBond }> {
+  return await observeUserMessageInternal(store, input, false);
+}
+
+/**
+ * Queue `observeUserMessage` off the synchronous LLM turn hot path while serializing writes
+ * per `(store, employeeId)` and safely skipping employees deleted before commit.
+ * Call `flushSoulUpdates(store)` during Engine shutdown.
+ */
+export function queueObserveUserMessage(store: Store, input: ObserveUserMessageInput): Promise<void> {
+  if (isSoulDeleted(store, input.employeeId)) return Promise.resolve();
+  let queues = soulQueues.get(store);
+  if (!queues) soulQueues.set(store, queues = new Map());
+  let pending = pendingSoulWritesByStore.get(store);
+  if (!pending) pendingSoulWritesByStore.set(store, pending = new Set());
+  const prev = queues.get(input.employeeId) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      if (isSoulDeleted(store, input.employeeId)) return;
+      await observeUserMessageInternal(store, input, true);
+    })
+    .then(() => undefined, () => undefined);
+  const tail = next.finally(() => {
+    allPendingSoulWrites.delete(tail);
+    pending!.delete(tail);
+    if (queues!.get(input.employeeId) === tail) queues!.delete(input.employeeId);
+  });
+  queues.set(input.employeeId, tail);
+  pending.add(tail);
+  allPendingSoulWrites.add(tail);
+  return tail;
+}
+
+/** Await all queued background soul updates (globally or for a specific `Store`). */
+export async function flushSoulUpdates(store?: Store): Promise<void> {
+  if (store) {
+    const pending = pendingSoulWritesByStore.get(store);
+    while (pending && pending.size) {
+      await Promise.allSettled([...pending]);
+    }
+    return;
+  }
+  while (allPendingSoulWrites.size) {
+    await Promise.allSettled([...allPendingSoulWrites]);
+  }
+}
+
+async function observeUserMessageInternal(
+  store: Store,
+  input: ObserveUserMessageInput,
+  skipIfDeleted: boolean,
 ): Promise<{ soul: EmployeeSoul; bond?: EmployeeBond }> {
   const now = input.now ?? Date.now();
   return await store.transaction(async () => {
+    if (skipIfDeleted && isSoulDeleted(store, input.employeeId)) return undefined as any;
     const soul = await ensureSoul(store, input.employeeId, now);
     const spec = PERSONALITIES[soul.personality];
     const signals = analyzeMessageSignals(input.text);

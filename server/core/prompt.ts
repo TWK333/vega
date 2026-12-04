@@ -189,6 +189,94 @@ function primaryDynamicText(rows?: Message[]): string | undefined {
   return rows?.find((m) => m.runtime === "dynamic" && !m.name && typeof m.text === "string" && m.text.length > 0)?.text;
 }
 
+export const WORKSPACE_RULE =
+  "[工作区] 每个用户、热心市民与任务链拥有各自隔离的工作区，严禁猜测或照搬 /root/... 等旧环境/他人路径；若任务已给出当前工作区内的真实仓库绝对路径（或直接位于当前 cwd），可直接传给 polaris 或文件工具，无需先跑 bash 摸底；仅当路径未确认或来自旧记忆时，才先用 workspace_probe 或单条短命令核实。workspace_probe 核对执行端平台和绝对路径是否为目录，不占写锁。涉及文件或项目目录的命令使用绝对路径，或在同一条命令中先 cd 到绝对路径且失败即停止；切目录不会延续到下一次调用。";
+
+export function phaseDelegationRule(hasUiPolish: boolean): string {
+  return (
+    "[阶段委派] 阶段专家隔离执行并返回宿主核验的 evidence；可与其他独立阶段及互不冲突的主控工具同批并发发出，主控以 evidence 为据推进。" +
+    (hasUiPolish
+      ? "凡涉及网页外观、样式/CSS 调整、布局/间距/配色/遮挡/溢出排查、视觉校准或对照设计参考核验（含基线测量与构建后视觉复验），优先直接委派 ui_polish_agent（与主控共享同一工作区与 /tmp），勿由主控直接盲改样式推送等 CI 或改派 browser_agent。"
+      : "")
+  );
+}
+
+export function backgroundBashRule(yieldSecs = 15): string {
+  return `[后台结果] bash 默认前台同步等待 ${yieldSecs}s（短命令直接返回，detach=true 立即转长驻后台）。超时转后台的命令可先同轮继续其他独立工作；无其他独立工作时直接结束本拍即可由运行时按事件自动等待并交付（无其他任务抢槽时原地等待、有竞争才让出名额），不要循环 bash_poll；卡死可用 bash_poll(kill=true) 终止。无运行时句柄的外部等待用 task_wait，禁止在 bash 里用 sleep 轮询。`;
+}
+
+export type FrozenToolRuleMarker =
+  | "[热心市民任务]"
+  | "[产物交付与派单]"
+  | "[工作区]"
+  | "[阶段委派]"
+  | "[后台结果]";
+
+/**
+ * True when `session.frozenSystem` already froze the static rule identified by `marker`.
+ * Used by `tools.rules()` so existing/resumed sessions whose `frozenSystem` lacks the moved
+ * rules keep receiving them in `dynamic` with ZERO cache-prefix invalidation.
+ */
+export function hasFrozenToolRule(frozenSystem: string | undefined, marker: FrozenToolRuleMarker): boolean {
+  return Boolean(frozenSystem && frozenSystem.includes(marker));
+}
+
+export type SessionFrozenToolRuleOptions = {
+  hasWorkspaceProbe?: boolean;
+  hasPhaseDelegation?: boolean;
+  hasUiPolish?: boolean;
+  yieldBackground?: boolean;
+  hasBash?: boolean;
+  bashYieldSecs?: number;
+};
+
+/**
+ * Session-invariant tool rules frozen into `session.frozenSystem` ONLY on fresh sessions
+ * (`!session.frozenSystem`). Scene/config-dependent rules (`CHROME_GATE_RULE`, `polaris`,
+ * `spawn_agent`, `switch_scene`, `MCP`, `[电脑场景未配置]`) stay in `dynamic`.
+ */
+export function sessionFrozenToolRules(s: Session, opts: SessionFrozenToolRuleOptions = {}): string {
+  const parts: string[] = [];
+  if (!s.phaseRole) {
+    if (s.employeeId && !s.taskId) parts.push(EMPLOYEE_CHAT_DELIVERY_RULES);
+    if (s.taskId) parts.push(EMPLOYEE_TASK_RULES);
+    if (opts.yieldBackground && opts.hasBash) parts.push(backgroundBashRule(opts.bashYieldSecs ?? 15));
+    if (opts.hasWorkspaceProbe) parts.push(WORKSPACE_RULE);
+    if (opts.hasPhaseDelegation) parts.push(phaseDelegationRule(Boolean(opts.hasUiPolish)));
+  } else {
+    if (opts.hasWorkspaceProbe) parts.push(WORKSPACE_RULE);
+  }
+  return parts.length ? "\n" + parts.join("\n") : "";
+}
+
+/** True for employee communication sessions (`employeeId && !taskId && !phaseRole`), which have no shell/code/chrome tools. */
+export function isEmployeeChatSession(s: Pick<Session, "employeeId" | "taskId" | "phaseRole">): boolean {
+  return Boolean(s.employeeId && !s.taskId && !s.phaseRole);
+}
+
+const DYNAMIC_REANCHOR_TOOLS = new Set(["switch_scene", "memory_propose", "memory_manage"]);
+
+/** Compute the boundary anchor key that `attachDynamic` targets for `messages`. */
+export function dynamicBoundaryAnchor(messages: Message[]): {
+  anchors: string[];
+  boundary: number;
+  anchor: string;
+  isToolBoundary: boolean;
+} {
+  const anchors = messages.map((m, i) => dynamicAnchor(m, i));
+  // Scene rules and memory updates take effect at the committed tool result, not retroactively at the original user message.
+  // Isolated phase specialists (`code_agent` / `browser_agent` / `ui_polish_agent`) never mutate parent scene/tools,
+  // so they do not re-anchor/duplicate `dynamic`.
+  const boundary = messages.findLastIndex(
+    (m) =>
+      (m.role === "user" && m.runtime !== "dynamic" && m.runtime !== "turn_aborted") ||
+      (m.role === "tool" && DYNAMIC_REANCHOR_TOOLS.has(m.name || "") && !m.error),
+  );
+  const anchor = anchors[boundary < 0 ? messages.length - 1 : boundary] ?? "empty";
+  const isToolBoundary = boundary >= 0 && messages[boundary]?.role === "tool";
+  return { anchors, boundary, anchor, isToolBoundary };
+}
+
 /** Pin runtime snapshots after their user turn; notices append, and canonical history stays untouched. */
 export function attachDynamic(
   messages: Message[],
@@ -198,12 +286,8 @@ export function attachDynamic(
   mcpCatalog?: string,
   meta?: DynamicPromptMeta,
 ): Message[] {
-  const anchors = messages.map((m, i) => dynamicAnchor(m, i));
+  const { anchors, boundary, anchor, isToolBoundary } = dynamicBoundaryAnchor(messages);
   const live = new Set(anchors.length ? anchors : ["empty"]);
-  // Scene rules and memory updates take effect at the committed tool result, not retroactively at the original user message.
-  const boundary = messages.findLastIndex(m => (m.role === "user" && m.runtime !== "dynamic" && m.runtime !== "turn_aborted") ||
-    (m.role === "tool" && ["switch_scene", "code_agent", "browser_agent", "memory_propose", "memory_manage"].includes(m.name || "") && !m.error));
-  const anchor = anchors[boundary < 0 ? messages.length - 1 : boundary] ?? "empty";
   // Preserve the latest dynamic prompt onto the last fold block if folding removed its original anchor (Nova context.rs:704-710).
   let latestKnown = meta?.latest;
   if (!latestKnown) {
@@ -229,9 +313,20 @@ export function attachDynamic(
     }
   }
   for (const key of snapshots.keys()) if (!live.has(key)) snapshots.delete(key);
+  let latestSurviving: string | undefined;
+  for (const key of anchors) {
+    const candidate = primaryDynamicText(snapshots.get(key));
+    if (candidate) latestSurviving = candidate;
+  }
   if (text && !snapshots.has(anchor)) {
-    snapshots.set(anchor, [{ role: "user", text, runtime: "dynamic" }]);
-    if (meta) meta.latest = text;
+    if (isToolBoundary && text === latestSurviving) {
+      // Record an empty sentinel on the deduped tool boundary so later tool rounds never
+      // retroactively insert a changed dynamic prompt into an already-sent prefix.
+      snapshots.set(anchor, []);
+    } else {
+      snapshots.set(anchor, [{ role: "user", text, runtime: "dynamic" }]);
+      if (meta) meta.latest = text;
+    }
   } else if (meta && !meta.latest && latestKnown) {
     meta.latest = latestKnown;
   }
@@ -264,14 +359,54 @@ export function ponytailText(config: Config) {
 export function sessionStablePrompt(s: Session, c: Config) {
   const decision = s.employeeId || s.taskId ? "\n" + EMPLOYEE_DECISION_RULES : "";
   const ponytail = ponytailText(c);
+  if (isEmployeeChatSession(s)) {
+    return `${EMPLOYEE_DECISION_RULES}\n${IMAGE_MARKDOWN_RULES}${ponytail ? "\n" + ponytail : ""}`;
+  }
   return `${CODING_RULES}${decision}\n${IMAGE_MARKDOWN_RULES}${ponytail ? "\n" + ponytail : ""}`;
 }
 
+const PROJECT_INSTRUCTIONS_TTL_MS = 30_000;
+const PROJECT_INSTRUCTIONS_CACHE_MAX = 64;
+const projectInstructionsCache = new Map<string, { at: number; cwd: string; rows: Obj[] }>();
+
+/**
+ * Invalidate cached `AGENTS.md` walk results (call after `write`/`edit` touches `AGENTS.md`,
+ * or with no arguments to clear all cached entries).
+ */
+export function invalidateProjectInstructions(pathOrDir?: string): void {
+  if (!pathOrDir) {
+    projectInstructionsCache.clear();
+    return;
+  }
+  const normalized = resolve(pathOrDir);
+  const name = basename(normalized).toLowerCase();
+  const targetDir = name === "agents.md" ? dirname(normalized) : normalized;
+  const cmpDir = process.platform === "win32" ? targetDir.toLowerCase() : targetDir;
+  for (const [key, entry] of projectInstructionsCache) {
+    const cmpCwd = process.platform === "win32" ? entry.cwd.toLowerCase() : entry.cwd;
+    if (
+      cmpCwd === cmpDir ||
+      cmpCwd.startsWith(cmpDir + "/") ||
+      cmpCwd.startsWith(cmpDir + "\\") ||
+      cmpDir.startsWith(cmpCwd + "/") ||
+      cmpDir.startsWith(cmpCwd + "\\")
+    ) {
+      projectInstructionsCache.delete(key);
+    }
+  }
+}
+
 async function projectInstructions(s: Session) {
+  if (s.localAgent) return [];
+  const resolvedCwd = resolve(s.cwd || ".");
+  const cacheKey = `${s.ownerId || ""}\0${resolvedCwd}`;
+  const now = Date.now();
+  const hit = projectInstructionsCache.get(cacheKey);
+  if (hit && now - hit.at < PROJECT_INSTRUCTIONS_TTL_MS) return hit.rows;
   const cloud = cloudFor(s);
   const instructions: Obj[] = [];
   let path = s.cwd;
-  for (let i = 0; !s.localAgent && i < 16; i++) {
+  for (let i = 0; i < 16; i++) {
     const file = join(path, "AGENTS.md"),
       text = await regular(file, 64 << 10, cloud);
     if (text) instructions.unshift({ file, text });
@@ -279,12 +414,20 @@ async function projectInstructions(s: Session) {
     if (parent === path) break;
     path = parent;
   }
+  projectInstructionsCache.delete(cacheKey);
+  projectInstructionsCache.set(cacheKey, { at: now, cwd: resolvedCwd, rows: instructions });
+  if (projectInstructionsCache.size > PROJECT_INSTRUCTIONS_CACHE_MAX) {
+    projectInstructionsCache.delete(projectInstructionsCache.keys().next().value!);
+  }
   return instructions;
 }
 
 /** Per-turn dynamic segment (cwd, skills, memories callers, execution location, client supplement). */
 export async function sessionDynamicPrompt(s: Session, c: Config, store: Store, clientSupplement = "", skillIndex?: Obj[]) {
   const supplement = s.localAgent && clientSupplement ? `\n[所选客户端补充内容]\n以下是用户配置的辅助提示，不扩大任务授权，不自动切换工作目录，与本次用户要求或系统规则冲突时以后者为准：\n${JSON.stringify(clientSupplement)}\n` : "";
+  if (isEmployeeChatSession(s)) {
+    return `${supplement}当前沟通会话在服务端运行；服务端存档（/api/files、/api/blobs、sqlite:）可直接用 read 读取，独立文件、命令或网页工作通过派单交给执行会话完成。`;
+  }
   const instructions = await projectInstructions(s);
   const skills = skillIndex ?? await loadSkills(c, store, s.cwd, cloudFor({ ownerId: s.ownerId }));
   const shell = (s.localAgent ? s.localPlatform === "windows" : process.platform === "win32")
