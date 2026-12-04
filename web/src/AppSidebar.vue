@@ -149,12 +149,12 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
 <style scoped>
 .unread { flex: none; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--danger); color: #fff; font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; }
 .sidebar-inner { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.sidebar-brand { display: flex; align-items: center; gap: 10px; flex: none; height: 52px; padding: 0 12px 0 16px; }
-.sidebar-brand .brand-mark { width: 28px; height: 28px; border-radius: 8px; font-size: 14px; }
-.sidebar-brand strong { font-size: 15px; }
+.sidebar-brand { display: flex; align-items: center; gap: 8px; flex: none; height: 52px; padding: 0 10px 0 12px; }
+.sidebar-brand .brand-mark { width: 26px; height: 26px; border-radius: 8px; font-size: 13px; }
+.sidebar-brand strong { font-size: 14.5px; }
 .close-navigation { margin-left: auto; display: none; }
 .rail-only { display: none; }
-.sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 8px 8px; scrollbar-width: thin; }
+.sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 6px 8px; scrollbar-width: thin; }
 .sidebar-section-head { display: flex; align-items: center; justify-content: space-between; height: 30px; padding: 0 4px 0 8px; margin-top: 6px; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: .04em; }
 .sidebar-group { padding: 8px 8px 2px; color: var(--faint); font-size: 11px; }
 .add-employee { color: var(--muted); }
@@ -184,8 +184,8 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
 .session-row { display: flex; align-items: center; gap: 2px; }
 .session-row .nav-item { min-height: 32px; font-weight: 400; }
 .session-row.active .nav-item { background: var(--nav-active-bg, var(--surface)); color: var(--text); box-shadow: var(--nav-active-shadow, none); }
-.sidebar-nav { flex: none; padding: 0 8px 6px; }
-.sidebar-footer { flex: none; padding: 6px 8px 10px; border-top: 1px solid var(--border); }
+.sidebar-nav { flex: none; padding: 0 6px 6px; }
+.sidebar-footer { flex: none; padding: 6px 6px 10px; border-top: 1px solid var(--border); }
 .client-status { position: relative; }
 .client-status .nav-item { min-height: 32px; }
 .client-text { flex: 1; min-width: 0; overflow: hidden; color: var(--text-2); font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }

@@ -62,7 +62,7 @@
   --sh-xs: 0 1px 2px rgb(16 24 40 / 5%);
   --sh-sm: 0 1px 3px rgb(16 24 40 / 8%), 0 1px 2px rgb(16 24 40 / 4%);
   --sh-lg: 0 12px 32px rgb(16 24 40 / 14%), 0 2px 6px rgb(16 24 40 / 6%);
-  --sidebar-w: 248px;
+  --sidebar-w: 216px;
   --rail-w: 64px;
   --control-h: 32px;
   --read-w: 760px;
@@ -231,7 +231,7 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .mobile-header { display: none; }
 
 /* 侧边栏：≥1100 常驻；768–1099 图标栏（可展开为浮层）；<768 抽屉 */
-.sidebar { position: relative; z-index: 45; flex: none; width: 248px; height: 100%; border-right: 1px solid var(--border); background: var(--sidebar); }
+.sidebar { position: relative; z-index: 45; flex: none; width: var(--sidebar-w); height: 100%; border-right: 1px solid var(--border); background: var(--sidebar); }
 .hide-mobile { display: inline; }
 @media (min-width: 768px) and (max-width: 1099px) {
   .shell { padding-left: 64px; }

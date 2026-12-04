@@ -303,6 +303,10 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         // Wait for initial jigsaw drop-in entrance animation to finish cleanly
         for (let i = 0; i < 30 && document.querySelector('.jigsaw-entrance-canvas'); i++) await new Promise(r => setTimeout(r, 40));
         check(!document.querySelector('.jigsaw-entrance-canvas') && getComputedStyle(svg).visibility === 'visible', 'initial jigsaw entrance completes cleanly');
+        const unchangedRoot = svg.querySelector('#worldRoot');
+        state.revision++; await flush(6);
+        check(svg.querySelector('#worldRoot') === unchangedRoot, 'an unchanged task refresh preserves the live map and its animations');
+        check(!document.querySelector('.jigsaw-entrance-ground'), 'entrance releases its static canvas');
         // Verify map follows Vega global theme
         setTheme('ink-dark'); await flush(4);
         check(document.querySelector('.realm-stage').getAttribute('data-map-mode') === 'dark', 'map switches to dark automatically when Vega global theme is ink-dark');
@@ -310,7 +314,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         check(document.querySelector('.realm-stage').getAttribute('data-map-mode') === 'light', 'map returns to light automatically when Vega global theme is ink-light');
         const mapWidth = Math.round(mapEl.getBoundingClientRect().width);
         const chatWidth = Math.round(chatEl.getBoundingClientRect().width);
-        check(chatWidth >= 520 && mapWidth >= 780 && mapWidth <= 920, 'chat and territory map have balanced widths without crowding chat: chat=' + chatWidth + ' map=' + mapWidth);
+        check(chatWidth >= 440 && chatWidth <= 540 && mapWidth >= 900 && mapWidth <= 1000, 'chat is slimmed and territory map is generously wide: chat=' + chatWidth + ' map=' + mapWidth);
         // Hovering a city changes tile & castle color without transform bounce
         const cityHit = svg.querySelector('[data-map-task-id="c1"]');
         const cityCastle = cityHit.querySelector('.city-castle');

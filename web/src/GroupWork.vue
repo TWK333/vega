@@ -173,7 +173,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
   </aside>
 </template>
 <style scoped>
-.group-work { display: flex; flex-direction: column; flex: none; min-width: 0; min-height: 0; width: clamp(400px, 58%, 1120px); max-width: calc(100% - 340px); border-left: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
+.group-work { display: flex; flex-direction: column; flex: none; min-width: 0; min-height: 0; width: clamp(440px, 66%, 1280px); max-width: calc(100% - 340px); border-left: 1px solid var(--border); background: var(--panel-veil, var(--bg)); }
 .group-work.map-main.fullscreen { flex: 1; width: 100%; max-width: none; border-left: 0; }
 .panel-head { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
 .panel-head h3 { flex: 1; font-size: 13px; }
