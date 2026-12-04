@@ -1692,7 +1692,7 @@ function renderWorld({ refit = false } = {}) {
         prov.short,
       ),
     );
-    g.appendChild(
+    scaler.appendChild(
       svgNode(
         "text",
         {
@@ -1986,7 +1986,7 @@ function renderWorld({ refit = false } = {}) {
         capTitle,
       ),
     );
-    scaler.appendChild(
+    g.appendChild(
       svgNode(
         "text",
         {
