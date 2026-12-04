@@ -13,6 +13,7 @@ import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, sh
 import { PIXEL_GRID_SIZE, renderPixelFrame } from "./pixel-avatar.js";
 import {
   DETAIL_ZOOM_ENTER,
+  DETAIL_ZOOM_EXIT,
   SQUARE_SIZE,
   LIFECYCLE_TERRITORY_TINTS,
   bannerCounterScale,
@@ -135,7 +136,7 @@ function svgSnapshotStyles(mode, lod = zoomLod.value) {
     .region-tile.dimmed, .city-hit.dimmed, .capital-hit.dimmed, .jun-label-hit.dimmed { opacity: 0.2; }
     .region-tile.tile-cancelled { opacity: 0.72; }
     .city-hit.city-cancelled { opacity: 0.78; }
-    ${overview ? `.city-hit, .road-detail { opacity: 0 !important; } .xian-seam { opacity: 0.14; } .terrain-inset { opacity: 0.32; } .jun-label-hit { opacity: 1; }` : `.jun-label-hit { opacity: 0 !important; }`}
+    ${overview ? `.city-hit, .road-detail, .capital-plate-wrap { opacity: 0 !important; } .xian-seam { opacity: 0.14; } .terrain-inset { opacity: 0.32; } .jun-label-hit { opacity: 1; }` : `.jun-label-hit { opacity: 0 !important; }`}
     .jun-rename-btn { opacity: 0; }
     .jun-inner-ribbon { fill: none; stroke-width: 11; stroke-linejoin: round; stroke-linecap: round; opacity: 0.24; }
     .zhou-inner-ribbon { fill: none; stroke-width: 22; stroke-linejoin: round; stroke-linecap: round; opacity: 0.26; }
@@ -921,6 +922,9 @@ function flyTo(x, y, targetScale = 1.15) {
   const vp = viewportEl.value;
   if (!vp) return;
   const rect = vp.getBoundingClientRect();
+  if (rect.width > 0 && rect.height > 0) {
+    lastObservedSize = { width: rect.width, height: rect.height };
+  }
   cam.scale = Math.min(2.2, Math.max(0.45, targetScale));
   cam.x = rect.width / 2 - x * cam.scale;
   cam.y = rect.height / 2 - y * cam.scale;
@@ -929,7 +933,7 @@ function flyTo(x, y, targetScale = 1.15) {
 
 function flyToTask(taskId) {
   const pos = lastLayout?.coords.get(taskId);
-  if (pos) flyTo(pos.cx, pos.cy, Math.max(cam.scale, 1.12));
+  if (pos) flyTo(pos.cx, pos.cy, Math.max(cam.scale, DETAIL_ZOOM_ENTER + 0.16));
 }
 
 function flyToJun(area) {
@@ -945,7 +949,7 @@ function flyToJun(area) {
   const availW = Math.max(220, rect.width - pad * 2);
   const availH = Math.max(180, rect.height - pad * 2);
   const fitScale = Math.min(availW / area.bounds.width, availH / area.bounds.height);
-  const targetScale = Math.min(1.65, Math.max(DETAIL_ZOOM_ENTER + 0.16, fitScale));
+  const targetScale = Math.min(1.75, Math.max(DETAIL_ZOOM_ENTER + 0.16, fitScale));
   const midX = (area.bounds.minX + area.bounds.maxX) * 0.5;
   const midY = (area.bounds.minY + area.bounds.maxY) * 0.5;
   flyTo(midX, midY, targetScale);
@@ -960,7 +964,7 @@ function toggleZoomLod() {
     const rect = vp.getBoundingClientRect();
     const mx = rect.width / 2;
     const my = rect.height / 2;
-    const next = Math.max(DETAIL_ZOOM_ENTER + 0.18, cam.scale * 1.35);
+    const next = Math.max(DETAIL_ZOOM_ENTER + 0.16, cam.scale * 1.35);
     cam.x = mx - (mx - cam.x) * (next / cam.scale);
     cam.y = my - (my - cam.y) * (next / cam.scale);
     cam.scale = Math.min(2.4, next);
@@ -970,11 +974,11 @@ function toggleZoomLod() {
     focusedChainName.value = "";
     if (lastLayout) {
       fitCamera(lastLayout);
-      if (cam.scale >= DETAIL_ZOOM_ENTER) {
+      if (cam.scale >= DETAIL_ZOOM_EXIT) {
         const rect = vp.getBoundingClientRect();
         const mx = rect.width / 2;
         const my = rect.height / 2;
-        const next = 0.72;
+        const next = Math.min(0.88, DETAIL_ZOOM_EXIT - 0.14);
         cam.x = mx - (mx - cam.x) * (next / cam.scale);
         cam.y = my - (my - cam.y) * (next / cam.scale);
         cam.scale = next;
@@ -1823,7 +1827,7 @@ function renderWorld({ refit = false } = {}) {
     const pw = label.length > 2 ? 56 : 40;
     const pillG = svgNode("g", {
       transform: `translate(${lx.toFixed(1)}, ${ly.toFixed(1)})`,
-      class: `road-pill ${detailCls}`,
+      class: "road-pill road-detail",
       style: onClick ? "cursor:pointer" : "pointer-events:none",
       opacity: dimmed ? "0.2" : "1",
     });
@@ -2025,15 +2029,16 @@ function renderWorld({ refit = false } = {}) {
     }
     g.appendChild(glyph);
 
-    // Capital Nameplate
+    // Capital Nameplate (shown in detail LOD so subtitle text never renders too small in overview)
     const capTitle = prov.name.length > 9 ? prov.name.slice(0, 8) + "…" : prov.name;
-    const plateW = Math.max(122, Math.min(168, capTitle.length * 12 + 54));
-    g.appendChild(
+    const plateW = Math.max(126, Math.min(172, capTitle.length * 12 + 56));
+    const plateWrap = svgNode("g", { class: "capital-plate-wrap" });
+    plateWrap.appendChild(
       svgNode("rect", {
         x: -plateW / 2,
         y: 14,
         width: plateW,
-        height: 28,
+        height: 29,
         rx: 8,
         class: `capital-plate ${isFocusedBot ? "focused-plate" : ""}`,
         fill: isFocusedBot
@@ -2045,7 +2050,7 @@ function renderWorld({ refit = false } = {}) {
         "stroke-width": isFocusedBot ? 2.2 : 1.7,
       }),
     );
-    g.appendChild(
+    plateWrap.appendChild(
       svgNode(
         "text",
         {
@@ -2059,20 +2064,21 @@ function renderWorld({ refit = false } = {}) {
         capTitle,
       ),
     );
-    g.appendChild(
+    plateWrap.appendChild(
       svgNode(
         "text",
         {
           x: 0,
-          y: 38.5,
+          y: 39,
           "text-anchor": "middle",
           fill: isFocusedBot ? "rgba(255,255,255,0.88)" : pal.text,
-          "font-size": 9,
+          "font-size": 9.5,
           "font-weight": 700,
         },
         isFocusedBot ? "已选中 · 发号施令中" : `治所 · ${provTasks.length} 城 · 点击发令`,
       ),
     );
+    g.appendChild(plateWrap);
 
     g.addEventListener("click", () => selectBot(prov.id));
     g.addEventListener("mouseenter", (e) => {
@@ -2999,6 +3005,9 @@ function zoomBy(factor) {
   const vp = viewportEl.value;
   if (!vp) return;
   const rect = vp.getBoundingClientRect();
+  if (rect.width > 0 && rect.height > 0) {
+    lastObservedSize = { width: rect.width, height: rect.height };
+  }
   const mx = rect.width / 2;
   const my = rect.height / 2;
   const next = Math.min(2.4, Math.max(0.35, cam.scale * factor));
@@ -3850,6 +3859,7 @@ onBeforeUnmount(() => {
 @media (prefers-reduced-motion: no-preference) {
   .realm-stage :deep(.city-hit),
   .realm-stage :deep(.capital-hit),
+  .realm-stage :deep(.capital-plate-wrap),
   .realm-stage :deep(.jun-label-hit),
   .realm-stage :deep(.road-detail),
   .realm-stage :deep(.xian-seam) { transition: opacity 0.18s ease; }
@@ -3864,6 +3874,7 @@ onBeforeUnmount(() => {
 .realm-stage :deep(.jun-label-hit.is-hovered .jun-title-text) { filter: brightness(1.06); }
 .realm-stage[data-zoom-lod="overview"] :deep(.city-hit) { opacity: 0 !important; pointer-events: none; }
 .realm-stage[data-zoom-lod="overview"] :deep(.road-detail) { opacity: 0 !important; pointer-events: none; }
+.realm-stage[data-zoom-lod="overview"] :deep(.capital-plate-wrap) { opacity: 0 !important; pointer-events: none; }
 .realm-stage[data-zoom-lod="overview"] :deep(.xian-seam) { opacity: 0.14; }
 .realm-stage[data-zoom-lod="overview"] :deep(.terrain-inset) { opacity: 0.32; transition: opacity 0.18s ease; }
 .realm-stage[data-zoom-lod="detail"] :deep(.jun-label-hit) { opacity: 0 !important; pointer-events: none; }

@@ -5,8 +5,8 @@ import { resolvePixelAvatar } from "../../shared/employee-avatars";
 
 export const SPACING = 168;
 export const SQUARE_SIZE = 132;
-export const DETAIL_ZOOM_ENTER = 0.90;
-export const DETAIL_ZOOM_EXIT = 0.84;
+export const DETAIL_ZOOM_ENTER = 1.18;
+export const DETAIL_ZOOM_EXIT = 1.06;
 
 /** Resolve Paradox-style semantic zoom LOD ("overview" shows unified requirement names; "detail" shows concrete tasks). */
 export function resolveZoomLod(scale, currentLod = "overview", forceDetail = false) {
@@ -23,8 +23,8 @@ export function bannerCounterScale(scale) {
 /** Gentle inverse-scale floor for overview territory labels so text stays legible when zoomed far out. */
 export function junLabelCounterScale(scale) {
   const s = Number.isFinite(scale) && scale > 0 ? scale : 1;
-  if (s >= 0.78) return 1;
-  return Math.min(1.85, Math.pow(0.78 / Math.max(0.32, s), 0.78));
+  if (s >= 0.88) return 1;
+  return Math.min(2.15, Math.pow(0.88 / Math.max(0.32, s), 0.85));
 }
 const SQRT3 = Math.sqrt(3);
 const DIRS = [

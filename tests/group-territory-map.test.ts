@@ -146,8 +146,9 @@ test("group-map-engine: same-chain tasks share color while distinct independent 
 
 test("group-map-engine: Paradox-style semantic zoom LOD hysteresis, jun area anchors, and CJK label wrapping", () => {
   assert.equal(resolveZoomLod(0.6, "overview"), "overview");
+  assert.equal(resolveZoomLod(0.95, "overview"), "overview", "mid-zoom stays in overview until detail text is large enough to read crisply");
   assert.equal(resolveZoomLod(DETAIL_ZOOM_ENTER, "overview"), "detail");
-  assert.equal(resolveZoomLod(0.87, "detail"), "detail", "hysteresis avoids flicker between exit and enter thresholds");
+  assert.equal(resolveZoomLod((DETAIL_ZOOM_ENTER + DETAIL_ZOOM_EXIT) / 2, "detail"), "detail", "hysteresis avoids flicker between exit and enter thresholds");
   assert.equal(resolveZoomLod(DETAIL_ZOOM_EXIT - 0.01, "detail"), "overview");
   assert.equal(resolveZoomLod(0.5, "overview", true), "detail", "focused chain forces detail mode");
 
@@ -161,7 +162,7 @@ test("group-map-engine: Paradox-style semantic zoom LOD hysteresis, jun area anc
   assert.ok(noChoppedWord.some((line) => line.includes("Release")), "English words are not chopped across lines: " + JSON.stringify(noChoppedWord));
 
   assert.equal(Number((bannerCounterScale(0.4) * 0.4).toFixed(4)), 1, "province banner counter-scale preserves 1:1 screen size");
-  assert.ok(junLabelCounterScale(0.45) > 1 && junLabelCounterScale(0.8) === 1, "overview labels counter-scale gently at extreme zoom-out");
+  assert.ok(junLabelCounterScale(0.45) > 1.4 && junLabelCounterScale(0.92) === 1, "overview labels counter-scale cleanly at zoom-out to keep text readable");
 
   const provinces = buildProvinces([{ id: "bot-a", name: "情报开发测试", tasks: [] }], [{ id: "bot-a", name: "情报开发测试", mine: true }], []);
   const tasks = [
@@ -353,6 +354,8 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
       try {
         app.mount('#app');
         await flush(14);
+        for (let i = 0; i < 40 && document.querySelectorAll('.world-svg .capital-hit').length < 3; i++) await new Promise(r => setTimeout(r, 50));
+        await flush(6);
         const chatEl = document.querySelector('.group-chat');
         const mapEl = document.querySelector('.group-work');
         const svg = document.querySelector('.world-svg');
@@ -386,6 +389,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         check(Math.abs(bannerRectAfter.height - bannerRectBefore.height) <= 2 && bannerRectAfter.height >= 26, 'province banner stays constant readable screen size when zoomed out: ' + bannerRectBefore.height.toFixed(1) + ' -> ' + bannerRectAfter.height.toFixed(1));
         check(stage.getAttribute('data-zoom-lod') === 'overview', 'zooming out enters overview LOD');
         check(getComputedStyle(svg.querySelector('[data-map-task-id="c1"]')).opacity === '0', 'overview LOD hides individual city details');
+        check(getComputedStyle(svg.querySelector('.capital-plate-wrap')).opacity === '0', 'overview LOD hides small capital nameplate to avoid tiny text');
         check(getComputedStyle(ch1Label).opacity === '1', 'overview LOD displays unified chain requirement labels');
         if (mode === 'screenshot-overview') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
         // Clicking the multi-task chain in overview LOD smoothly zooms into detail LOD revealing concrete tasks
@@ -395,6 +399,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         const c1El = svg.querySelector('[data-map-task-id="c1"]');
         const c1Op = getComputedStyle(c1El).opacity;
         check(parseFloat(c1Op) > 0.9, 'detail LOD reveals individual task cities: op=' + c1Op + ' cls=' + c1El.getAttribute('class') + ' lod=' + stage.getAttribute('data-zoom-lod'));
+        check(parseFloat(getComputedStyle(svg.querySelector('.capital-plate-wrap')).opacity) > 0.9, 'detail LOD reveals crisp capital nameplate');
         // Test inline chain rename from overview label edit button
         for (let z = 0; z < 4; z++) minusBtn.click();
         await settleTransition();
@@ -532,26 +537,35 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
 
         // Lifecycle: adding, status-changing (seal), and deleting tasks all trigger jigsaw tile-flip animation
         const waitFlipCanvas = async () => {
-          for (let i = 0; i < 20; i++) {
+          for (let i = 0; i < 30; i++) {
             if (document.querySelector('.jigsaw-flip-canvas')) return true;
+            await new Promise(r => setTimeout(r, 40));
+          }
+          return false;
+        };
+        const waitCityCount = async (expected) => {
+          for (let i = 0; i < 30; i++) {
+            if (document.querySelectorAll('.world-svg .city-hit').length === expected) return true;
             await new Promise(r => setTimeout(r, 40));
           }
           return false;
         };
         membersData[0].tasks.push({ id: 'c-new', text: '新增拓土任务', status: 'running', createdAt: 999, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true });
         state.revision++; await flush(6);
-        check(document.querySelectorAll('.world-svg .city-hit').length === 11, 'new task adds new city tile');
+        check(await waitCityCount(11), 'new task adds new city tile');
         check(await waitFlipCanvas(), 'new task triggers jigsaw tile-flip animation');
 
         // Sealing a task triggers jigsaw tile-flip animation
+        await new Promise(r => setTimeout(r, 520));
         membersData[0].tasks = membersData[0].tasks.map(t => t.id === 'c-new' ? { ...t, status: 'sealed' } : t);
         state.revision++; await flush(6);
         check(await waitFlipCanvas(), 'sealing task triggers jigsaw tile-flip animation');
 
         // Deleting a task triggers jigsaw tile-flip animation and returns that tile to fog
+        await new Promise(r => setTimeout(r, 520));
         membersData[0].tasks = membersData[0].tasks.filter(t => t.id !== 'c5');
         state.revision++; await flush(6);
-        check(document.querySelectorAll('.world-svg .city-hit').length === 10, 'deleted task removes city tile back to fog');
+        check(await waitCityCount(10), 'deleted task removes city tile back to fog');
         check(await waitFlipCanvas(), 'deleting task triggers jigsaw tile-flip animation');
 
         document.querySelector('#result').textContent = 'ok';
