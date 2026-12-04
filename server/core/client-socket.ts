@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { Auth, digest, equal, type Principal } from "./auth";
 import type { Store } from "./store";
 import { CLIENT_HEARTBEAT_TIMEOUT, LocalAgents, validateClient, type Agent } from "./local-agent";
+import { hasActiveRemoteJobsForClient } from "./bash-jobs";
 import { SseChannels, type Request, type Wire } from "./sse";
 import { assert, type Obj } from "./util";
 import type { NetworkRelay } from "./network-relay";
@@ -31,6 +32,8 @@ type DeviceRequest = { clientId: string; challenge: string; name: string; platfo
 type Connection = { socket: Socket; grant: Grant; lastAt: number; details?: Obj; transport?: Agent["transport"]; updating?: boolean; tail?: Promise<void> };
 const GRANT_CACHE_TTL_MS = 8000;
 const GRANT_CACHE_MAX = 512;
+/** Control operations always ride SSE Lane 0 so kill/ack/yield never queue behind congested data lanes. */
+const CONTROL_LANE_OPS = new Set(["cancel", "exec_kill", "exec_ack", "exec_yield_now"]);
 
 export class ClientSockets {
   private connections = new Map<string, Connection>();
@@ -237,16 +240,36 @@ export class ClientSockets {
         }
         if (value.relay !== undefined) await this.relay?.configure(grant, value.relay, value.relayOn);
         // Read before connecting, so nothing awaits between connect and "ready" (queued jobs follow "ready").
-        const busy = value.autoUpdate === true && value.resume === true && !!value.version ? await this.clientInUse(grant.clientId) : false;
+        const busy = value.autoUpdate === true && value.resume === true && !!value.version
+          ? (await this.clientInUse(grant.clientId) || hasActiveRemoteJobsForClient(grant.clientId))
+          : false;
         const runtime = await this.runtimePayload(grant.userId);
         const previous = this.hub.active(grant.userId, grant.clientId);
         if (previous && previous.instance !== value.instance) this.hub.disconnect(grant.userId, previous.instance);
         connection.transport = {
-          send: (job) => connection.socket.send(job, { data: true, key: job.id }),
+          send: (job) => connection.socket.send(job, CONTROL_LANE_OPS.has(String(job?.op || "")) ? undefined : { data: true, key: job.id }),
           close: () => this.close(socketId),
         };
         this.hub.connect(grant.userId, value, connection.transport);
-        connection.details = { instance: value.instance, clientId: value.clientId, name: value.name, cwd: value.cwd, platform: value.platform, supplement: value.supplement, browser: value.browser, loginState: value.loginState, sshKeys: value.sshKeys, prefer: value.prefer, resume: value.resume === true, autoUpdate: value.autoUpdate === true && value.resume === true && !!value.version };
+        connection.details = {
+          instance: value.instance,
+          clientId: value.clientId,
+          name: value.name,
+          cwd: value.cwd,
+          platform: value.platform,
+          version: value.version,
+          arch: value.arch,
+          supplement: value.supplement,
+          browser: value.browser,
+          loginState: value.loginState,
+          sshKeys: value.sshKeys,
+          prefer: value.prefer,
+          resume: value.resume === true,
+          autoUpdate: value.autoUpdate === true && value.resume === true && !!value.version,
+          backgroundBash: value.backgroundBash === true,
+          bashIdempotentPoll: value.bashIdempotentPoll === true,
+          adaptiveYield: value.adaptiveYield === true,
+        };
         const agent = this.hub.active(grant.userId, grant.clientId)!;
         accepted = true;
         connection.socket.send({ type: "ready", userId: grant.userId, clientId: grant.clientId, ...(connection.details.autoUpdate ? { autoUpdate: true, sessionIdle: true, busy } : {}), ...(value.resume === true ? { resume: true, pending: [...agent.pending.keys()], leases: [...agent.browserLeases] } : {}), ...runtime });
@@ -255,7 +278,7 @@ export class ClientSockets {
       }
       if (value.type === "update_prepare") {
         assert(connection.details.autoUpdate && !connection.updating, "Client update not negotiated");
-        const inUse = await this.clientInUse(grant.clientId), agent = this.hub.active(grant.userId, grant.clientId);
+        const inUse = await this.clientInUse(grant.clientId) || hasActiveRemoteJobsForClient(grant.clientId), agent = this.hub.active(grant.userId, grant.clientId);
         const idle = agent && agent.transport === connection.transport && !agent.reconnecting && !agent.pending.size && !agent.browserLeases.size && !inUse;
         if (idle) {
           connection.updating = true;
@@ -292,9 +315,18 @@ export class ClientSockets {
           validateClient({ ...connection.details, prefer: value.prefer });
           connection.details.prefer = value.prefer;
         }
-        if (!connection.updating) this.hub.connect(grant.userId, connection.details, this.liveTransport(grant.userId, connection));
+        if (!connection.updating) {
+          const live = this.liveTransport(grant.userId, connection);
+          if (!this.hub.touchHeartbeat(grant.userId, connection.details.instance, {
+            supplement: connection.details.supplement,
+            browser: connection.details.browser,
+            prefer: connection.details.prefer,
+          }, live)) {
+            this.hub.connect(grant.userId, connection.details, live);
+          }
+        }
         accepted = true;
-        connection.socket.send({ type: "pong", ...(connection.details.autoUpdate ? { busy: await this.clientInUse(grant.clientId) } : {}), ...(await this.runtimePayload(grant.userId)) });
+        connection.socket.send({ type: "pong", ...(connection.details.autoUpdate ? { busy: await this.clientInUse(grant.clientId) || hasActiveRemoteJobsForClient(grant.clientId) } : {}), ...(await this.runtimePayload(grant.userId)) });
         void this.pushStatus(grant.userId, grant.clientId);
       } else if (value.type === "user_stop") {
         // 用户在自己电脑上按了 Esc：只停他正在看得到的那个会话，不接受停止任意会话。
@@ -305,9 +337,14 @@ export class ClientSockets {
       } else {
         assert(value.type === "result", "Client may only send heartbeats, job results and user stops");
         this.hub.result(grant.userId, { id: value.id, result: value.result, instance: connection.details.instance });
-        // Results also prove the control channel is alive; refresh the agent heartbeat so a burst of
-        // results without an interleaved ping cannot expire the LocalAgents timer and suspend the client.
-        if (!connection.updating) this.hub.connect(grant.userId, connection.details, this.liveTransport(grant.userId, connection));
+        // Results also prove the control channel is alive; refresh the agent heartbeat without touching capabilities
+        // so a burst of results without an interleaved ping cannot expire the LocalAgents timer or wipe backgroundBash.
+        if (!connection.updating) {
+          const live = this.liveTransport(grant.userId, connection);
+          if (!this.hub.touchHeartbeat(grant.userId, connection.details.instance, undefined, live)) {
+            this.hub.connect(grant.userId, connection.details, live);
+          }
+        }
         accepted = true;
         if (connection.details.resume) connection.socket.send({ type: "ack", id: value.id });
       }

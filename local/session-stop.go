@@ -24,11 +24,12 @@ func stopSessionFromClient(session, reason string) bool {
 			continue
 		}
 		connection.jobs.mu.Lock()
-		if connection.jobs.conn != nil {
-			connection.jobs.write(map[string]any{"type": "user_stop", "session": session, "reason": reason, "at": time.Now().UnixMilli()})
+		conn := connection.jobs.conn
+		connection.jobs.mu.Unlock()
+		if conn != nil {
+			writeConnJSON(conn, map[string]any{"type": "user_stop", "session": session, "reason": reason, "at": time.Now().UnixMilli()})
 			sent = true
 		}
-		connection.jobs.mu.Unlock()
 	}
 	return sent
 }

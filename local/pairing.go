@@ -517,10 +517,14 @@ func (a *Agent) configure(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.config = next
+		var closedRunners []*jobRunner
 		if unpair {
 			key := accountOrigin + "\x00" + accountUser
 			if connection := a.direct[key]; connection != nil {
 				connection.cancel()
+				if connection.jobs != nil {
+					closedRunners = append(closedRunners, connection.jobs)
+				}
 				delete(a.direct, key)
 			}
 		} else {
@@ -529,11 +533,17 @@ func (a *Agent) configure(w http.ResponseWriter, r *http.Request) {
 				for _, connection := range a.direct {
 					if connection.origin == remove {
 						connection.cancel()
+						if connection.jobs != nil {
+							closedRunners = append(closedRunners, connection.jobs)
+						}
 					}
 				}
 			}
 		}
 		a.mu.Unlock()
+		for _, runner := range closedRunners {
+			runner.close()
+		}
 		result := "approved"
 		tab := "site"
 		if unpair {

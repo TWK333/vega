@@ -437,8 +437,10 @@ func (a *Agent) saveRelay(origin, userID, text string, enabled bool) error {
 	if connection != nil {
 		runner := connection.jobs
 		runner.mu.Lock()
-		runner.write(map[string]any{"type": "ping", "relay": runner.relayRules})
+		conn := runner.conn
+		rulesCopy := append([]string{}, runner.relayRules...)
 		runner.mu.Unlock()
+		writeConnJSON(conn, map[string]any{"type": "ping", "relay": rulesCopy})
 	}
 	return nil
 }

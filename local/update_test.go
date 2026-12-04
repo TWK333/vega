@@ -228,6 +228,22 @@ func TestUpdateIdleWaitsForJobsResultsQuietPeriodAndBrowserLease(t *testing.T) {
 		t.Fatal("browser lease must prevent restart between commands")
 	}
 	localChrome.connection = nil
+	runner.bash.mu.Lock()
+	runner.bash.jobs["bg-1"] = &bashJob{id: "bg-1", finished: false, done: make(chan struct{})}
+	runner.bash.mu.Unlock()
+	if idleConnections(connections, now) {
+		t.Fatal("active background bash job must prevent auto-update restart")
+	}
+	runner.bash.mu.Lock()
+	runner.bash.jobs["bg-1"].finished = true
+	runner.bash.mu.Unlock()
+	if idleConnections(connections, now) {
+		t.Fatal("finished but unacknowledged background bash job must prevent auto-update restart")
+	}
+	ack := runner.bash.ack("bg-1")
+	if ack["removed"] != true || !idleConnections(connections, now) {
+		t.Fatalf("acknowledging finished bash job should restore idle state: %#v", ack)
+	}
 	runner.conn = nil
 	if idleConnections(connections, now) {
 		t.Fatal("disconnected backend is not idle")
@@ -343,8 +359,8 @@ func TestUpdatePrepareRequiresEveryBackend(t *testing.T) {
 					runner := connection.jobs
 					runner.mu.Lock()
 					socket, waiting := runner.conn, runner.updateReady
-					runner.write(map[string]string{"type": "ping"})
 					runner.mu.Unlock()
+					runner.write(map[string]string{"type": "ping"})
 					if socket == nil || waiting != nil {
 						t.Fatal("busy rejection disconnected the running session or retained an update request")
 					}

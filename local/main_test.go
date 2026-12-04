@@ -99,9 +99,13 @@ func TestShellCancellationAndOutputLimit(t *testing.T) {
 	}
 	out := &limitedOutput{}
 	data := make([]byte, maxOutput+100)
+	for i := range data {
+		data[i] = 'a'
+	}
 	n, err := out.Write(data)
-	if err != nil || n != len(data) || out.data.Len() != maxOutput || !out.truncated {
-		t.Fatal("output limit not enforced")
+	snap, trunc := out.Snapshot()
+	if err != nil || n != len(data) || len(snap) > maxOutput || !trunc {
+		t.Fatalf("output limit not enforced: n=%d err=%v len=%d trunc=%v", n, err, len(snap), trunc)
 	}
 }
 func TestWebSocketRequiresTrustedOriginAndOneTimeWebsiteLogin(t *testing.T) {

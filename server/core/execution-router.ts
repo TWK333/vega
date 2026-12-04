@@ -51,6 +51,7 @@ export type OnlineClientSummary = {
   browser: "local" | "cloud";
   prefer: "client" | "cloud";
   preferred?: boolean;
+  reconnecting?: boolean;
 };
 
 export const EXECUTION_TARGET_PROPS: Obj = {
@@ -84,18 +85,23 @@ function hasWindowsDriveHint(pathHint: unknown): boolean {
   return !isServerArchivePath(pathHint) && isWindowsDrivePath(pathHint);
 }
 
-/** List online, non-suspended clients belonging to `ownerId` that accept hybrid/client work. */
+/**
+ * List online clients belonging to `ownerId` that accept hybrid/client work.
+ * By default includes clients currently in their transient reconnect grace window (`agent.reconnecting`)
+ * so `hub.request()` can queue operations smoothly instead of failing mid-recovery.
+ */
 export function listAvailableClients(
   hub: LocalAgents | undefined,
   ownerId?: string,
   preferredClientId?: string,
   includeCloudPrefer = false,
+  includeReconnecting = true,
 ): OnlineClientSummary[] {
   if (!hub || !ownerId) return [];
   const rows: OnlineClientSummary[] = [];
   for (const item of hub.list(ownerId)) {
     const agent = hub.active(ownerId, item.id);
-    if (!agent || agent.reconnecting) continue;
+    if (!agent || (!includeReconnecting && agent.reconnecting)) continue;
     const prefer = agent.prefer === "cloud" ? "cloud" : "client";
     if (!includeCloudPrefer && prefer === "cloud") continue;
     rows.push({
@@ -106,6 +112,7 @@ export function listAvailableClients(
       browser: agent.browser || "local",
       prefer,
       ...(preferredClientId && agent.clientId === preferredClientId ? { preferred: true } : {}),
+      ...(agent.reconnecting ? { reconnecting: true } : {}),
     });
   }
   return rows;
@@ -134,7 +141,7 @@ function pickClient(opts: {
 
   if (requestedClientId) {
     const agent = hub.active(session.ownerId, requestedClientId);
-    if (!agent || agent.reconnecting) {
+    if (!agent) {
       return failOffline(
         `指定的客户端（${requestedClientId}）当前未在线；本步未执行，不会改在云端或其他设备执行。`,
         requestedClientId,
@@ -152,12 +159,12 @@ function pickClient(opts: {
   // If this session/phase is already bound to a specific client, prefer that same client first.
   if (session.localAgent && session.clientId) {
     const bound = hub.active(session.ownerId, session.clientId);
-    if (bound && !bound.reconnecting && (!requireWindows || bound.platform === "windows")) {
+    if (bound && (!requireWindows || bound.platform === "windows")) {
       return bound;
     }
   }
 
-  const all = listAvailableClients(hub, session.ownerId, session.preferredClientId, false);
+  const all = listAvailableClients(hub, session.ownerId, session.preferredClientId, false, true);
   const candidates = requireWindows ? all.filter((c) => c.platform === "windows") : all;
 
   // Prefer the originating client when the user sent the message from a desktop client.
@@ -165,13 +172,13 @@ function pickClient(opts: {
     const preferred = candidates.find((c) => c.id === session.preferredClientId);
     if (preferred) {
       const agent = hub.active(session.ownerId, preferred.id);
-      if (agent && !agent.reconnecting) return agent;
+      if (agent) return agent;
     }
   }
 
   if (candidates.length === 1) {
     const agent = hub.active(session.ownerId, candidates[0].id);
-    if (agent && !agent.reconnecting) return agent;
+    if (agent) return agent;
   }
 
   if (candidates.length > 1) {
@@ -229,7 +236,9 @@ export async function resolveExecutionEndpoint(opts: {
       ? "client"
       : undefined;
 
-  const cloudWindows = isWindowsDrivePath(session.cwd) || (!cloudEnabled() && process.platform === "win32");
+  const cloudWindows = cloudEnabled()
+    ? false
+    : (process.platform === "win32" || (!session.localAgent && isWindowsDrivePath(session.cwd)));
   const cloudPlatform = cloudWindows ? "windows" : (cloudEnabled() ? "linux" : process.platform);
 
   const makeCloud = async (explicit: boolean): Promise<ExecutionEndpoint> => {

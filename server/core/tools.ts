@@ -91,7 +91,7 @@ import { externalCoding, sceneAvailable, sceneModels, sceneAllowSpawn, maskedCon
 import { omitPlaceholders } from "./tool-args";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
-import type { Engine } from "./engine";
+import type { Engine, BatchYieldCoordinator } from "./engine";
 import { APPUSE_RULES, CHROME_GATE_RULE, CHROME_RULES, EMPLOYEE_CHAT_DELIVERY_RULES, EMPLOYEE_TASK_RULES, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
 import { appuseTools, appuseArguments, appuseResult, APPUSE_TOOLS, normalizeDesktopAction } from "./appuse-tools";
 import { DesktopExperiences } from "./experiences";
@@ -158,11 +158,14 @@ import {
   appendBashOutput,
   backgroundBashMessage,
   backgroundBashResult,
+  bashJob,
+  bashOutputTail,
   redactBashJob,
   completeBashJob,
   createBashJob,
   formatBashText,
   killBashJob,
+  killBashJobAsync,
   pollBash,
 } from "./bash-jobs";
 import { agentTools, isAgentTool } from "./spawn-agent";
@@ -251,6 +254,7 @@ export class Tools {
   actorId?: string;
   batchCalls?: Call[];
   batchOutcomes?: Outcome[];
+  batchYield?: BatchYieldCoordinator;
   private credentials: CredentialBinding[] = [];
   private keys: KeyFiles;
   private cloud?: CloudRuntime;
@@ -433,7 +437,7 @@ export class Tools {
         : "[MCP] 当前热心市民没有已启用的外部服务；请区分「技能 / MCP」与「对外 MCP」，不要猜服务名或借用其他热心市民的配置。");
       else if (servers.length) parts.push("[MCP] 当前热心市民已配置外部 MCP，但电脑场景不提供 mcp。任务明确需要 MCP 时，先完成当前浏览器步骤，再回主任务的轻量或编码场景；不在壳命令里绕过场景限制。");
     }
-    if (this.yieldBackground && names.has("bash")) parts.push(`[后台结果] bash 默认前台同步等待 ${BASH_YIELD_SECS}s（短命令直接返回，detach=true 立即转长驻后台）。超时转后台的命令可先同轮继续其他独立工作；无其他独立工作时直接结束本拍即可由运行时按事件自动等待并交付（无其他任务抢槽时原地等待、有竞争才让出名额），不要循环 bash_poll；卡死可用 bash_poll(kill=true) 终止。无运行时句柄的外部等待用 task_wait，禁止在 bash 里用 sleep 轮询。`);
+    if (this.yieldBackground && names.has("bash")) parts.push(`[后台结果] bash 默认前台同步等待 ${BASH_YIELD_SECS}s（短命令直接返回；已知耗时命令可传 background=true 立即转后台并保留自动交付；detach=true 为常驻服务、不自动交付）。转后台的命令可先同轮继续其他独立工作；无其他独立工作时直接结束本拍即可由运行时按事件自动等待并交付（无其他任务抢槽时原地等待、有竞争才让出名额），速览进度用 bash_poll(wait=0)，不要循环 bash_poll；卡死可用 bash_poll(kill=true) 终止。无运行时句柄的外部等待用 task_wait，禁止在 bash 里用 sleep 轮询。`);
     if (polarisRule) parts.push(polarisRule);
     if (names.has("workspace_probe")) parts.push(workspaceRule);
     if (ctx.kind !== "chat" && !this.session.readOnly && !this.session.agentChild && this.session.scene === "lightweight" && !sceneModels(this.config, "computer").length)
@@ -650,7 +654,7 @@ export class Tools {
         ),
         schema(
           "bash",
-          `Run a shell command for builds, tests, git, scripts, and runtime checks (跨文件代码定位与理解一律优先一次调用 polaris，不要用 bash 反复 grep/rg/sed/cat 摸底；仅在 polaris 不可用或单条精确字面量核对时用限定范围的 \`rg\` / \`rg --files\`，比 \`grep -r\` / \`Get-ChildItem -Recurse\` 快两个数量级且必须限定子目录、\`-t\`/\`-g\` 或排除依赖/构建目录如 \`-g '!node_modules' -g '!dist' -g '!target'\` 并传明确搜索路径；读文件一律用 read，改文件用 edit/write，严禁用 sed -n/cat/head/tail 切片读代码或脚本改源码). Use absolute paths for all filesystem targets, or cd to an absolute directory within the same command and stop on cd failure. Never rely on an implicit working directory. Windows uses PowerShell. Default timeout 120s, max 600s. Runs synchronously for up to ${BASH_YIELD_SECS} seconds; a command still running after ${BASH_YIELD_SECS} seconds moves to the background and returns jobId so you can continue independent parallel work immediately. **Backgrounded commands are auto-delivered via completion events when you stop issuing new tool calls (waiting in memory while idle, yielding the slot only under task contention); do NOT poll bash_poll in a loop or run shell sleep to wait for external events (use task_wait).** detach=true returns immediately for a long-running service without automatic wait or delivery. Background jobs still honor the total timeout and are killed if the session is cancelled. If Chrome is not running on the task-bound client, launching its process without a navigation URL is allowed; then check its extension connection with browser_debug(action="status"). All webpage interaction MUST use the browser_* tools through the authorized extension. Web-field fill/type and press Enter via browser_act are permitted; browser_* run only in the computer scene: the lightweight coordinator delegates webpage work to browser_agent. NEVER control native mouse, keyboard, windows or focus, or bypass the extension with shell/scripts, Win32/user32, SendInput/SendKeys, UI Automation, AppleScript, external automation, direct CDP/WebDriver, encoded commands, saved scripts, helper programs, MCP or scene changes. If Chrome is running but the extension cannot proceed, or a native dialog is required, STOP and let the user handle it.`,
+          `Run a shell command for builds, tests, git, scripts, and runtime checks (跨文件代码定位与理解一律优先一次调用 polaris，不要用 bash 反复 grep/rg/sed/cat 摸底；仅在 polaris 不可用或单条精确字面量核对时用限定范围的 \`rg\` / \`rg --files\`，比 \`grep -r\` / \`Get-ChildItem -Recurse\` 快两个数量级且必须限定子目录、\`-t\`/\`-g\` 或排除依赖/构建目录如 \`-g '!node_modules' -g '!dist' -g '!target'\` 并传明确搜索路径；Windows 大目录树扫描先快列顶层再扇出 ≤8 条有界并行 bash，勿单条串行 foreach 递归；读文件一律用 read，改文件用 edit/write，严禁用 sed -n/cat/head/tail 切片读代码或脚本改源码). Use absolute paths for all filesystem targets, or cd to an absolute directory within the same command and stop on cd failure. Never rely on an implicit working directory. Windows uses PowerShell. Default timeout 120s, max 600s. Runs synchronously for up to ${BASH_YIELD_SECS} seconds; a command still running after ${BASH_YIELD_SECS} seconds (or started with background=true) moves to the background and returns jobId so you can continue independent parallel work immediately. **Backgrounded non-detach commands are auto-delivered via completion events when you stop issuing new tool calls (waiting in memory while idle, yielding the slot only under task contention); do NOT poll bash_poll in a loop or run shell sleep to wait for external events (use task_wait).** background=true starts in the background immediately (~200ms probe) while preserving automatic event-driven completion delivery; detach=true returns immediately for a long-running service without automatic wait or delivery. Background jobs still honor the total timeout and are killed if the session is cancelled. If Chrome is not running on the task-bound client, launching its process without a navigation URL is allowed; then check its extension connection with browser_debug(action="status"). All webpage interaction MUST use the browser_* tools through the authorized extension. Web-field fill/type and press Enter via browser_act are permitted; browser_* run only in the computer scene: the lightweight coordinator delegates webpage work to browser_agent. NEVER control native mouse, keyboard, windows or focus, or bypass the extension with shell/scripts, Win32/user32, SendInput/SendKeys, UI Automation, AppleScript, external automation, direct CDP/WebDriver, encoded commands, saved scripts, helper programs, MCP or scene changes. If Chrome is running but the extension cannot proceed, or a native dialog is required, STOP and let the user handle it.`,
           {
             command: string,
             timeout: {
@@ -659,6 +663,10 @@ export class Tools {
               maximum: 600,
               description: "seconds (default 120; 1-600)",
             },
+            background: {
+              type: "boolean",
+              description: "true = start immediately in background (~200ms probe) and return jobId while keeping automatic event-driven completion delivery (distinct from detach=true which has no auto-delivery); cannot be combined with detach=true",
+            },
             detach: { type: "boolean", description: `true = long-running service, returns immediately with jobId, no automatic wait or delivery; by default commands run synchronously up to ${BASH_YIELD_SECS}s and then auto-deliver via events` },
             ...EXECUTION_TARGET_PROPS,
           },
@@ -666,10 +674,10 @@ export class Tools {
         ),
         schema(
           "bash_poll",
-          `Inspect output or explicitly terminate a background bash job. Short commands finish synchronously within ${BASH_YIELD_SECS}s and backgrounded non-detach jobs are auto-delivered by completion events when you end the turn, so use bash_poll only to peek at a detach service/running output (short wait, default 10s) or to kill a stuck job (kill=true). Never poll back-to-back.`,
+          `Inspect output or explicitly terminate a background bash job. Short commands finish synchronously within ${BASH_YIELD_SECS}s and backgrounded non-detach jobs are auto-delivered by completion events when you end the turn, so use bash_poll(wait=0) for an instant non-blocking peek at running/detach output or kill=true to stop a stuck job. Never poll back-to-back.`,
           {
             job_id: { type: "integer", description: "jobId returned by bash" },
-            wait: { type: "integer", description: "seconds to peek (default 10; 1-600); avoid long waits when you can simply end the turn for event-driven delivery" },
+            wait: { type: "integer", minimum: 0, maximum: 600, description: "seconds to peek (default 0 for instant non-blocking peek; 0-600); avoid long waits on non-detach jobs since they auto-deliver via events when you end the turn" },
             kill: { type: "boolean", description: "true = terminate the running background job immediately and return captured output" },
           },
           ["job_id"],
@@ -1298,7 +1306,7 @@ export class Tools {
       resolvedEndpoint = await this.resolveEndpoint(a, a.path);
       this.absolutePath(a.path, resolvedEndpoint.windows);
     }
-    const needsWorkspaceLock = ["write", "edit"].includes(call.name) || (call.name === "bash" && !isReadOnlyShellProbe(a.command));
+    const needsWorkspaceLock = ["write", "edit"].includes(call.name) || (call.name === "bash" && !isReadOnlyShellProbe(a.command, { windows: resolvedEndpoint!.windows }));
     if (needsWorkspaceLock && this.session.employeeId && this.session.taskId) {
       const employee = await this.engine.employeeFor(this.session);
       const paths = resolvedEndpoint!.windows ? win32 : posix;
@@ -1329,10 +1337,17 @@ export class Tools {
       return { value, text: formatMutateText(call.name, value) };
     }
     if (call.name === "bash") {
+      assert(!(a.background === true && a.detach === true), "background 和 detach 不能同时为 true");
       const endpoint = resolvedEndpoint!;
+      const batchYield = this.batchYield;
+      const shrinkOpt = batchYield && !a.detach && !a.background
+        ? (batchYield.isShrunk
+            ? { yieldMsOverride: batchYield.graceMs }
+            : { onShrink: (cb: (graceMs: number) => void) => batchYield.registerShrink(cb) })
+        : undefined;
       const outcome = endpoint.agent
-        ? await localShell(this.engine.localAgents, endpoint.agent, endpoint.cwd, a, this.signal, this.session.id, this.emit)
-        : await shell(endpoint.cwd, a, this.signal, this.emit, endpoint.cloud, await this.shellEnvironment(String(a.command), endpoint.cwd, endpoint.cloud), this.session.id);
+        ? await localShell(this.engine.localAgents, endpoint.agent, endpoint.cwd, a, this.signal, this.session.id, this.emit, shrinkOpt)
+        : await shell(endpoint.cwd, a, this.signal, this.emit, endpoint.cloud, await this.shellEnvironment(String(a.command), endpoint.cwd, endpoint.cloud), this.session.id, shrinkOpt?.yieldMsOverride, shrinkOpt?.onShrink);
       if (outcome.value?.running) {
         const redact = this.engine.redactors.get(this.session.id);
         if (redact) redactBashJob(this.session.id, outcome.value.jobId, text => redact.text(text));
@@ -1343,15 +1358,17 @@ export class Tools {
       const jobId = a.job_id ?? a.jobId;
       assert(Number.isInteger(jobId) && jobId >= 1, "job_id required");
       if (a.kill === true) {
-        const result = killBashJob(this.session.id, jobId);
+        const result = await killBashJobAsync(this.session.id, jobId);
         const value = { jobId: result.jobId, output: result.text, exitCode: result.exitCode, killed: true };
         return { value, text: formatBashText(value), error: !!result.error };
       }
-      const wait = a.wait ?? 10;
-      assert(Number.isInteger(wait) && wait >= 1 && wait <= 600, "wait must be 1–600");
-      if (this.yieldBackground && this.batchCalls?.length === 1 && wait >= 15) {
+      const wait = a.wait ?? 0;
+      assert(Number.isInteger(wait) && wait >= 0 && wait <= 600, "wait must be 0–600");
+      if (this.yieldBackground && this.batchCalls?.length === 1 && wait > 0) {
         const background = backgroundBashResult(this.session.id, jobId, true);
         if (background) {
+          const job = bashJob(jobId);
+          if (job && background.oldestStartedAt === undefined) background.oldestStartedAt = job.startedAt;
           const message = `已交给运行时按事件等待（job_id=${jobId}）；无竞争时原地等待，有其他任务排队时让出名额并在完成后自动交付。`;
           return { value: { running: true, jobId, message }, text: message, background };
         }
@@ -2996,6 +3013,7 @@ export async function shell(
   env?: Record<string, string>,
   session?: string,
   yieldMsOverride?: number,
+  onShrink?: (shrink: (graceMs: number) => void) => (() => void) | void,
 ): Promise<Outcome> {
   assert(typeof a.command === "string" && a.command.trim(), "command required");
   assertShellCommand(a.command);
@@ -3005,8 +3023,10 @@ export async function shell(
     "timeout must be 1–600 seconds",
   );
   const detach = a.detach === true;
+  const background = a.background === true;
+  assert(!(detach && background), "background 和 detach 不能同时为 true");
   const hardMs = timeout * 1000;
-  const defaultYieldMs = detach ? 500 : BASH_YIELD_SECS * 1000;
+  const defaultYieldMs = detach ? 500 : background ? 200 : BASH_YIELD_SECS * 1000;
   const yieldMs = session ? Math.min(hardMs, yieldMsOverride ?? defaultYieldMs) : hardMs;
   const started = Date.now();
   const win = process.platform === "win32",
@@ -3099,15 +3119,50 @@ export async function shell(
     child.on("error", (e) => done(-1, e.message));
     child.on("close", (code) => done(code ?? -1));
   });
+  let shrunk = false;
   const wait = async (ms: number) => {
-    await Promise.race([
-      closed,
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, ms);
-        timer.unref?.();
-        parent.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-      }),
-    ]);
+    let cleanupWait = () => {};
+    try {
+      await Promise.race([
+        closed,
+        new Promise<void>((resolve) => {
+          let done = false;
+          let currentDeadline = Date.now() + ms;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let cleanupShrink: (() => void) | void;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (timer) clearTimeout(timer);
+            if (typeof cleanupShrink === "function") cleanupShrink();
+            parent.removeEventListener("abort", finish);
+            resolve();
+          };
+          cleanupWait = finish;
+          const arm = (delay: number) => {
+            if (timer) clearTimeout(timer);
+            if (delay <= 0) { finish(); return; }
+            timer = setTimeout(finish, delay);
+            timer.unref?.();
+          };
+          if (session && !detach && !background && onShrink) {
+            cleanupShrink = onShrink((graceMs: number) => {
+              if (done) return;
+              const nextDeadline = Date.now() + Math.max(50, Math.round(graceMs));
+              if (nextDeadline < currentDeadline) {
+                shrunk = true;
+                currentDeadline = nextDeadline;
+                arm(currentDeadline - Date.now());
+              }
+            });
+          }
+          parent.addEventListener("abort", finish, { once: true });
+          arm(ms);
+        }),
+      ]);
+    } finally {
+      cleanupWait();
+    }
   };
   await wait(yieldMs);
   if (finished) return finishValue(exitCode, fail);
@@ -3117,12 +3172,12 @@ export async function shell(
     return finishValue(-1, "Cancelled/timeout");
   }
   const elapsed = Date.now() - started;
-  if (elapsed >= hardMs || yieldMs >= hardMs) {
+  if (elapsed >= hardMs || (!shrunk && yieldMs >= hardMs)) {
     abort();
     await closed;
     return finishValue(-1, `命令超过 ${timeout}s 未结束，已终止`);
   }
-  // Still running past the 10s yield: move to the background and return jobId.
+  // Still running past yield window: move to the background and return jobId.
   job = createBashJob({
     session: session!,
     waitable: !detach,
@@ -3134,11 +3189,12 @@ export async function shell(
     truncated,
   });
   void closed;
-  const message = backgroundBashMessage(job.id, timeout, detach, output.slice(-4000));
+  const message = backgroundBashMessage(job.id, timeout, detach, bashOutputTail(job, 4000), background && !detach);
   return {
     value: {
       jobId: job.id,
       running: true,
+      ...(detach ? { detached: true } : {}),
       output,
       truncated,
       message,

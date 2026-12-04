@@ -5,6 +5,7 @@
  */
 import type { Message } from "./store";
 import type { Tool } from "./provider";
+import { backgroundResultText, type BackgroundResult } from "./background-result";
 
 export const MAX_ACTIVE_AGENTS = 6;
 export const SUBAGENT_ROOT = "/root";
@@ -82,6 +83,7 @@ export type AgentChild = {
   running: boolean;
   cancelled: boolean;
   discarded?: boolean;
+  startedAt?: number;
   stageId?: string;
   abort?: AbortController;
 };
@@ -135,10 +137,82 @@ export function hasPendingAgents(sessionId: string) {
   return [...entry.agents.values()].some((child) => child.running) || entry.results.length > 0;
 }
 
+export function runningAgents(sessionId: string): Array<{ name: string; path: string; status: string; startedAt?: number }> {
+  const entry = registries.get(sessionId);
+  if (!entry) return [];
+  const out: Array<{ name: string; path: string; status: string; startedAt?: number }> = [];
+  for (const child of entry.agents.values()) {
+    if (child.running) out.push({ name: child.name, path: child.path, status: child.status, startedAt: child.startedAt });
+  }
+  return out;
+}
+
+export function oldestPendingAgentStartedAt(sessionId: string): number | undefined {
+  const entry = registries.get(sessionId);
+  if (!entry) return undefined;
+  let oldest: number | undefined;
+  for (const child of entry.agents.values()) {
+    if (child.running && typeof child.startedAt === "number") {
+      oldest = oldest === undefined ? child.startedAt : Math.min(oldest, child.startedAt);
+    }
+  }
+  return oldest;
+}
+
+export function peekReadyAgents(sessionId: string): AgentRow[] {
+  const entry = registries.get(sessionId);
+  if (!entry?.results.length) return [];
+  return entry.results.slice();
+}
+
+export function consumeReadyAgents(sessionId: string, delivered: readonly AgentRow[]) {
+  const entry = registries.get(sessionId);
+  if (!entry || !delivered.length) return;
+  const remaining = [...delivered];
+  entry.results = entry.results.filter((row) => {
+    const idx = remaining.findIndex(
+      (item) => item.sessionId === row.sessionId && item.path === row.path && item.status === row.status,
+    );
+    if (idx >= 0) {
+      remaining.splice(idx, 1);
+      return false;
+    }
+    return true;
+  });
+}
+
 export function takeReadyAgents(sessionId: string): AgentRow[] {
   const entry = registries.get(sessionId);
   if (!entry?.results.length) return [];
   return entry.results.splice(0);
+}
+
+/** Unified BackgroundResult handle for spawn_agent children (supports Race-Any + contention slot yield + deferred ack). */
+export function backgroundAgentResult(sessionId: string): BackgroundResult | undefined {
+  if (!hasPendingAgents(sessionId)) return undefined;
+  let delivered: AgentRow[] = [];
+  return {
+    oldestStartedAt: oldestPendingAgentStartedAt(sessionId),
+    format: (text?: string) => text ?? backgroundResultText(),
+    wait: async (signal: AbortSignal): Promise<string | undefined> => {
+      if (signal.aborted) return undefined;
+      let ready = peekReadyAgents(sessionId);
+      if (!ready.length) {
+        await waitUntilAgentReady(sessionId, signal);
+        if (signal.aborted) return undefined;
+        ready = peekReadyAgents(sessionId);
+      }
+      if (!ready.length) return undefined;
+      delivered = ready.slice();
+      return formatAgentHandoff(delivered);
+    },
+    acknowledge: () => {
+      if (delivered.length) {
+        consumeReadyAgents(sessionId, delivered);
+        delivered = [];
+      }
+    },
+  };
 }
 
 export function waitUntilAgentReady(sessionId: string, signal?: AbortSignal, interrupted?: () => boolean) {
@@ -191,6 +265,7 @@ export function reserveAgent(parentId: string, taskName: string, message: string
 export function beginAgent(parentId: string, child: AgentChild) {
   const entry = registry(parentId);
   child.running = true;
+  child.startedAt ||= Date.now();
   child.status = child.status || "pending_init";
   entry.agents.set(child.path, child);
   notify(entry);
@@ -237,8 +312,10 @@ export function cancelSessionAgents(parentId: string) {
   for (const child of entry.agents.values()) {
     child.cancelled = true;
     child.discarded = true;
+    child.running = false;
     child.abort?.abort();
   }
+  entry.agents.clear();
   entry.results.length = 0;
   notify(entry);
 }

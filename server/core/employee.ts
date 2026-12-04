@@ -110,17 +110,46 @@ export type Task = Obj & TaskChainFields & {
   seenEvidence?: string[];
   waitingAssist?: TaskAssist;
   waitStreak?: number;
-  backgroundWait?: { token: string; session: string; ready?: boolean };
+  backgroundWait?: { token: string; session: string; ready?: boolean; steerWake?: boolean };
+  /** Set when a long turn yielded its Control Slot at a clean turn boundary under contention. */
+  quantumYield?: { at: number; deferOnce?: boolean };
+  /** Set when a scheduled task yielded its Control Slot for a silent LLM 429/5xx backoff. */
+  backoffYield?: boolean;
   /** True once the task has ever undergone recovery; prevents fresh-task shortcut even after the active recovery cycle clears. */
   hadRecovery?: boolean;
 };
 export type RecoveryKind = "fault" | "restart";
+export type TickMode = "all" | "maintenance" | "phase1" | "phase2" | "quantum_fallback";
+export type TickOptions = {
+  mode?: TickMode;
+  maxClaim?: number;
+  updateContention?: boolean;
+};
+export type TickResult = {
+  claimed: number;
+  hasPhase1: boolean;
+  hasPhase2: boolean;
+  hasDeferredQuantum: boolean;
+  hasMoreRunnable: boolean;
+  nextWakeAt: number;
+  globalContended: boolean;
+  localContended: boolean;
+};
 const FAULT_RECOVERY_LIMIT = 3;
 const FAULT_RECOVERY_WINDOW_MS = 30 * 60000;
 const RESTART_RECOVERY_LIMIT = 3;
 const RESTART_RECOVERY_WINDOW_MS = 10 * 60000;
 type LiveSuspension = { session: string; token: string; wait: TaskSuspension; ready?: { text?: string } };
-type WorkspaceWriter = { taskId: string; hold: boolean; until?: Promise<void>; release?: boolean; container?: boolean };
+type WorkspaceWriter = {
+  taskId: string;
+  hold: boolean;
+  until?: Promise<void>;
+  executions?: Set<Promise<void>>;
+  holders?: Set<string>;
+  parkedForToken?: string;
+  release?: boolean;
+  container?: boolean;
+};
 const ensuredBotWorkspaces = new Set<string>();
 function ensuredBotKey(ownerId: string, employeeId: string) {
   return `${process.env.VEGA_CLOUD_SOCKET || "/run/vega/cloud.sock"}:${ownerId}:${employeeId}`;
@@ -598,6 +627,10 @@ export type EmployeeRuntime = {
   run: (session: string, text: string, signal?: AbortSignal, input?: Message["taskInput"], attach?: Pick<Message, "images" | "files">) => Promise<void | TaskSuspension>;
   cancel: (session: string) => void;
   isRunning: (session: string) => boolean;
+  /** Optional check for active background jobs or spawned subagents on task sessions. */
+  hasActiveBackground?: (sessions: string[]) => boolean;
+  /** Terminate active background jobs/agents and clear session runtime state on terminal transitions. */
+  cleanupTaskBackground?: (sessions: string[]) => void | Promise<void>;
   /** Settle unclosed tool calls / turnInProgress when a crashed session moves to waiting without auto-resuming. */
   recoverSession?: (session: string, reason?: "restart" | "error" | "stopped") => Promise<void>;
   /** Queue a user message on a running session; the current tool or model output finishes first. */
@@ -638,13 +671,18 @@ export class Employee {
   busy = new Map<string, { computer: boolean; session: string; outlineDraft?: OutlineDraft }>();
   writers = new Map<string, WorkspaceWriter>();
   private suspensions = new Map<string, LiveSuspension>();
-  private contendedEmployees = new Set<string>();
-  private contentionListeners = new Set<() => void>();
+  private globalContendedEmployees = new Set<string>();
+  private localContendedEmployees = new Set<string>();
+  private contentionListeners = new Set<{ fn: () => void; employeeId?: string }>();
+  private inFlightRuns = new Set<Promise<void>>();
+  private phase1Cursor = 0;
+  private tenantCursor = 0;
+  private employeeCursors = new Map<string, number>();
   members = new Map<string, Employee>();
   membersLoaded = false;
   /** In-flight first-employee creation per owner, so two page loads cannot create two. */
   ensuring = new Map<string, Promise<void>>();
-  /** Employee ids to tick first on the next drain (fresh dispatches). */
+  /** Kept for backward compatibility; fair drain() uses two-phase multi-tenant round-robin instead. */
   priority = new Set<string>();
   wakeAt = Infinity;
   draining = false;
@@ -765,6 +803,7 @@ export class Employee {
     assert(this.deleting && !this.busy.size, "Employee deletion requires an idle employee");
     const state = await this.state();
     const taskIds = state.tasks.map((task) => task.id);
+    const taskSessions = [...new Set(state.tasks.flatMap((task) => [task.workSession, task.computerSession, task.backgroundWait?.session]).filter((v): v is string => typeof v === "string" && !!v))];
     await this.store.transaction(async () => {
       await this.vaults.book(state.ownerId || this.employeeId).dropEmployee(this.employeeId);
       for (const kind of ["experience:" + this.employeeId, "skill:" + this.employeeId, "mcp-oauth:" + this.employeeId]) await this.store.removeKind(kind);
@@ -781,27 +820,33 @@ export class Employee {
       } else await this.store.remove("employee", this.employeeId);
     });
     this.deleted = true;
-    for (const taskId of taskIds) this.releaseWorkspace(taskId);
+    this.cancelSuspensions();
+    for (const taskId of taskIds) this.releaseWorkspace(taskId, false, undefined, true);
+    if (taskSessions.length) await Promise.resolve(this.runtime.cleanupTaskBackground?.(taskSessions)).catch(() => {});
     this.takeovers.clear();
     const root = this.root || this;
     root.priority.delete(this.employeeId);
-    root.contendedEmployees.delete(this.employeeId);
+    this.clearSlotContention();
     root.members.delete(this.employeeId);
     this.runtime.emit("employee_changed", { employeeId: this.employeeId, deleted: true, ownerId: state.ownerId });
   }
   /** Reset wipes tasks and runs. 工作原则、记忆和设置留下。不保留职责配置。 */
   async clearWork() {
     assert(this.resetting && !this.busy.size, "Reset requires an idle employee");
-    const { ids: taskIds, ownerId } = await this.update((s) => {
+    this.cancelSuspensions();
+    const { ids: taskIds, sessions, ownerId } = await this.update((s) => {
           const ids = s.tasks.map((task) => task.id);
+          const taskSessions = [...new Set(s.tasks.flatMap((task) => [task.workSession, task.computerSession, task.backgroundWait?.session]).filter((v): v is string => typeof v === "string" && !!v))];
           s.tasks = [];
           s.runs = [];
           delete (s as Obj).duties;
-          return { ids, ownerId: s.ownerId };
+          return { ids, sessions: taskSessions, ownerId: s.ownerId };
         });
     for (const taskId of taskIds) {
-      this.releaseWorkspace(taskId);
+      this.releaseWorkspace(taskId, false, undefined, true);
     }
+    this.clearSlotContention();
+    if (sessions.length) await Promise.resolve(this.runtime.cleanupTaskBackground?.(sessions)).catch(() => {});
     this.takeovers.clear();
     if (cloudEnabled() && ownerId) {
       await cloudFor({ ownerId })?.removeDir(`bots/${this.employeeId}/chains`).catch(() => {});
@@ -873,32 +918,316 @@ export class Employee {
     }, Math.max(0, Math.min(at - Date.now(), 2147483647))));
     root.timer.unref?.();
   }
+  private async probeRunnableState(now: number): Promise<{
+    sleeping: boolean;
+    ownerId: string;
+    hasTasks: boolean;
+    hasMaintenance: boolean;
+    hasPhase1: boolean;
+    hasPhase2: boolean;
+    hasDeferredQuantum: boolean;
+    nextWakeAt: number;
+  }> {
+    const profile = await this.profile();
+    const ownerId = profile.ownerId || this.employeeId;
+    if (profile.sleeping || this.closed || this.deleting || this.deleted || this.resetting) {
+      return { sleeping: true, ownerId, hasTasks: false, hasMaintenance: false, hasPhase1: false, hasPhase2: false, hasDeferredQuantum: false, nextWakeAt: Infinity };
+    }
+    const probeTasks = (await this.store.employeeTickTasks(this.employeeId)).map((row) => JSON.parse(row.data) as Task);
+    if (!probeTasks.length) {
+      return { sleeping: false, ownerId, hasTasks: false, hasMaintenance: false, hasPhase1: false, hasPhase2: false, hasDeferredQuantum: false, nextWakeAt: Infinity };
+    }
+    const root = this.root || this;
+    let hasMaintenance = false;
+    let hasPhase1 = false;
+    let hasPhase2 = false;
+    let hasDeferredQuantum = false;
+    let nextWakeAt = Infinity;
+    for (const task of probeTasks) {
+      const session = task.side === "computer" ? task.computerSession : task.workSession;
+      const marker = task.backgroundWait, live = this.suspensions.get(task.id);
+      if (!ended(task.status) && marker && !marker.ready) {
+        if (marker.session === session && live?.token === marker.token && live.ready) {
+          hasMaintenance = true;
+          hasPhase1 = true;
+        } else if (!this.busy.has(task.id) && (!live || live.token !== marker.token || marker.session !== session)) {
+          hasMaintenance = true;
+        }
+      }
+      if (task.status === "running" && !this.busy.has(task.id) && !this.runtime.isRunning(session)) {
+        hasMaintenance = true;
+      }
+      const due = task.schedule?.repeat ? task.schedule.dueAt || 0 : 0;
+      if (due && !["stopped", "cancelled", "sealed", "done"].includes(task.status)) {
+        if (due > now) nextWakeAt = Math.min(nextWakeAt, due);
+        else if ((this.busy.has(task.id) || task.status === "running" || task.backgroundWait) && !task.schedule!.queuedFire) {
+          hasMaintenance = true;
+        }
+      }
+      const canStart = ["queued", "deferred", "recovering"].includes(task.status) || (task.status === "failed" && !!task.schedule);
+      if (this.busy.has(task.id) || !canStart || (task.backgroundWait && !task.backgroundWait.ready)) continue;
+      const waitClient = (task.status === "recovering" ? task.recovery?.waitClient : undefined) || (task.deviceOnly && task.execution?.localAgent ? task.execution.clientId : undefined);
+      if (waitClient && !this.waitClientReady(task.execution?.ownerId || profile.ownerId, waitClient)) continue;
+      if ((task.nextCheckAt || 0) > now) {
+        nextWakeAt = Math.min(nextWakeAt, task.nextCheckAt);
+        continue;
+      }
+      if (this.runtime.isRunning(session)) {
+        nextWakeAt = Math.min(nextWakeAt, now + 1000);
+        continue;
+      }
+      if (task.workspaceWait && workspaceBusy(root.writers, task.workspaceWait.key, task.id, !!task.workspaceWait.container)) continue;
+      const computer = task.side === "computer" || task.profile === "computer";
+      if (computer) {
+        if ([...this.busy.values()].some((v) => v.computer)) continue;
+        if (this.locked) { nextWakeAt = Math.min(nextWakeAt, now + 2000); continue; }
+        if ((profile.desktopAskAfter || 0) > now) { nextWakeAt = Math.min(nextWakeAt, profile.desktopAskAfter); continue; }
+      }
+      if (task.backgroundWait?.ready || (task.quantumYield && !task.quantumYield.deferOnce)) {
+        hasPhase1 = true;
+      } else if (task.quantumYield?.deferOnce) {
+        hasDeferredQuantum = true;
+      } else {
+        hasPhase2 = true;
+      }
+    }
+    return { sleeping: false, ownerId, hasTasks: true, hasMaintenance, hasPhase1, hasPhase2, hasDeferredQuantum, nextWakeAt };
+  }
+  private async promoteDeferredQuantum() {
+    await this.store.transaction(async () => {
+      const s = await this.state();
+      if (this.deleting || this.deleted || this.resetting || s.sleeping) return;
+      let changed = false;
+      for (const t of s.tasks) {
+        if (t.quantumYield?.deferOnce) {
+          t.quantumYield = { at: t.quantumYield.at, deferOnce: false };
+          changed = true;
+        }
+      }
+      if (changed) await this.save(s);
+    });
+  }
   async drain() {
     if (this.draining || this.starting) { this.rerun = true; return; }
     this.draining = true;
     try {
-      const employees = await this.all();
+      const employees = (await this.all()).filter((e) => !e.closed && !e.deleting && !e.deleted && !e.resetting);
       if (!employees.length || this.closed) return;
-      const byId = new Map(employees.map((employee) => [employee.employeeId, employee]));
-      const preferredIds = [...this.priority].filter((id) => byId.has(id));
       this.priority.clear();
-      const tickOne = async (employee: Employee) => {
-        if (this.closed) return;
-        try { await employee.tick(); }
+      const now = Date.now();
+      const limits = schedulerLimits(await this.runtime.config());
+      const tickSafe = async (employee: Employee, opts: TickOptions): Promise<TickResult | undefined> => {
+        if (this.closed) return undefined;
+        try { return await employee.tick(now, opts); }
         catch (e: any) {
           employee.runtime.emit("employee_error", { employeeId: employee.employeeId, message: e.message });
           this.wake(Date.now() + 60000);
+          return undefined;
         }
       };
-      // Fresh dispatches: tick that employee first so it does not wait behind a full-site sweep.
-      if (preferredIds.length) await Promise.all(preferredIds.map((id) => tickOne(byId.get(id)!)));
+
+      type Entry = {
+        employee: Employee;
+        ownerId: string;
+        sleeping: boolean;
+        hasTasks: boolean;
+        hasMaintenance: boolean;
+        hasPhase1: boolean;
+        hasPhase2: boolean;
+        hasDeferredQuantum: boolean;
+        nextWakeAt: number;
+      };
+
+      const entries: Entry[] = await Promise.all(
+        employees.map(async (employee) => {
+          const probe = await employee.probeRunnableState(now).catch(() => ({
+            sleeping: true,
+            ownerId: employee.employeeId,
+            hasTasks: false,
+            hasMaintenance: false,
+            hasPhase1: false,
+            hasPhase2: false,
+            hasDeferredQuantum: false,
+            nextWakeAt: Infinity,
+          }));
+          if (probe.sleeping || !probe.hasTasks) employee.setSlotContention(false, false);
+          return { employee, ...probe };
+        }),
+      );
       if (this.closed) return;
-      const start = this.cursor++ % employees.length;
-      const ordered = Array.from({ length: employees.length }, (_, index) => employees[(start + index) % employees.length])
-        .filter((employee) => !preferredIds.includes(employee.employeeId));
-      // Remaining employees in parallel; shared DB writer + in-memory busy keep slot claims coherent.
-      await Promise.all(ordered.map((employee) => tickOne(employee)));
-      const now = Date.now();
+
+      const activeEntries = entries.filter((e) => !e.sleeping && e.hasTasks);
+      const allByOwner = new Map<string, Entry[]>();
+      for (const entry of entries) {
+        if (entry.sleeping) continue;
+        const list = allByOwner.get(entry.ownerId) || [];
+        list.push(entry);
+        allByOwner.set(entry.ownerId, list);
+      }
+      const tenantBusy = (ownerId: string) => {
+        let count = 0;
+        for (const entry of allByOwner.get(ownerId) || []) count += entry.employee.busy.size;
+        return count;
+      };
+
+      // Step 0: Maintenance pass (commit live.ready suspensions, self-heal zombie backgroundWait, recover orphans).
+      for (const entry of activeEntries) {
+        if (!entry.hasMaintenance || this.closed) continue;
+        const res = await tickSafe(entry.employee, { mode: "maintenance", maxClaim: 0, updateContention: false });
+        if (res) {
+          entry.hasPhase1 = res.hasPhase1;
+          entry.hasPhase2 = res.hasPhase2;
+          entry.hasDeferredQuantum = res.hasDeferredQuantum;
+          entry.nextWakeAt = Math.min(entry.nextWakeAt, res.nextWakeAt);
+        } else {
+          const refreshed = await entry.employee.probeRunnableState(now).catch(() => undefined);
+          if (refreshed) Object.assign(entry, refreshed);
+        }
+      }
+      if (this.closed) return;
+
+      let dispatchedAny = false;
+
+      const dispatchPhase1 = async () => {
+        while (limits.global - this.busyTotal() > 0 && !this.closed) {
+          const phase1Entries = activeEntries.filter((e) => e.hasPhase1 && e.employee.busy.size < limits.perEmployee);
+          if (!phase1Entries.length) break;
+          const start = this.phase1Cursor % phase1Entries.length;
+          let roundClaimed = 0;
+          for (let offset = 0; offset < phase1Entries.length && limits.global - this.busyTotal() > 0; offset++) {
+            const idx = (start + offset) % phase1Entries.length;
+            const entry = phase1Entries[idx];
+            if (!entry.hasPhase1 || entry.employee.busy.size >= limits.perEmployee) continue;
+            const res = await tickSafe(entry.employee, { mode: "phase1", maxClaim: 1, updateContention: false });
+            if (res) {
+              entry.hasPhase1 = res.hasPhase1;
+              entry.hasPhase2 = res.hasPhase2;
+              entry.hasDeferredQuantum = res.hasDeferredQuantum;
+              entry.nextWakeAt = Math.min(entry.nextWakeAt, res.nextWakeAt);
+              if (res.claimed > 0) {
+                roundClaimed += res.claimed;
+                dispatchedAny = true;
+                this.phase1Cursor = (idx + 1) % phase1Entries.length;
+              }
+            }
+          }
+          if (roundClaimed === 0) break;
+        }
+      };
+
+      // Phase 1: Prioritize ready continuations (backgroundWait.ready / promoted quantumYield / live ready suspensions).
+      await dispatchPhase1();
+      if (this.closed) return;
+
+      // Phase 2A: Fair round-robin across tenants (ownerId) and across employees within each tenant,
+      // with elastic per-tenant cap under multi-tenant contention.
+      const runPhase2 = async (enforceTenantCap: boolean) => {
+        while (limits.global - this.busyTotal() > 0 && !this.closed) {
+          const runnableByOwner = new Map<string, Entry[]>();
+          for (const entry of activeEntries) {
+            if (!entry.hasPhase2 || entry.employee.busy.size >= limits.perEmployee) continue;
+            const list = runnableByOwner.get(entry.ownerId) || [];
+            list.push(entry);
+            runnableByOwner.set(entry.ownerId, list);
+          }
+          const tenantIds = [...runnableByOwner.keys()];
+          if (!tenantIds.length) break;
+          const cap = enforceTenantCap && tenantIds.length > 1 && limits.global > 1
+            ? Math.max(1, Math.floor(limits.global * 0.6))
+            : limits.global;
+          const tStart = this.tenantCursor % tenantIds.length;
+          let roundClaimed = 0;
+          for (let tOffset = 0; tOffset < tenantIds.length && limits.global - this.busyTotal() > 0; tOffset++) {
+            const tIdx = (tStart + tOffset) % tenantIds.length;
+            const ownerId = tenantIds[tIdx];
+            if (tenantBusy(ownerId) >= cap) continue;
+            const group = runnableByOwner.get(ownerId)!;
+            const eStart = (this.employeeCursors.get(ownerId) || 0) % group.length;
+            for (let eOffset = 0; eOffset < group.length; eOffset++) {
+              const eIdx = (eStart + eOffset) % group.length;
+              const entry = group[eIdx];
+              if (!entry.hasPhase2 || entry.employee.busy.size >= limits.perEmployee) continue;
+              const res = await tickSafe(entry.employee, { mode: "phase2", maxClaim: 1, updateContention: false });
+              if (res) {
+                entry.hasPhase1 = res.hasPhase1;
+                entry.hasPhase2 = res.hasPhase2;
+                entry.hasDeferredQuantum = res.hasDeferredQuantum;
+                entry.nextWakeAt = Math.min(entry.nextWakeAt, res.nextWakeAt);
+                if (res.claimed > 0) {
+                  roundClaimed += res.claimed;
+                  dispatchedAny = true;
+                  this.employeeCursors.set(ownerId, (eIdx + 1) % group.length);
+                  this.tenantCursor = (tIdx + 1) % tenantIds.length;
+                  break; // One claim per tenant per round for strict multi-tenant round-robin.
+                }
+              }
+            }
+          }
+          if (roundClaimed === 0) break;
+        }
+      };
+
+      await runPhase2(true);
+      // Phase 2B: Elastic borrowing — when global slots are still idle after capped pass, allow borrowing up to globalSlots.
+      if (limits.global - this.busyTotal() > 0 && !this.closed) {
+        await runPhase2(false);
+      }
+      if (this.closed) return;
+
+      // Phase 2C: Promote deferred-once quantum-yield tasks once another contender took a slot
+      // (and dispatch immediately if global slots are still idle!), or fall back while slots remain.
+      const deferredQuantumEntries = activeEntries.filter((e) => e.hasDeferredQuantum);
+      if (deferredQuantumEntries.length) {
+        if (dispatchedAny) {
+          for (const entry of deferredQuantumEntries) {
+            await entry.employee.promoteDeferredQuantum().catch(() => {});
+            entry.hasDeferredQuantum = false;
+            entry.hasPhase1 = true;
+          }
+          if (limits.global - this.busyTotal() > 0 && !this.closed) {
+            await dispatchPhase1();
+          }
+        } else if (limits.global - this.busyTotal() > 0) {
+          while (limits.global - this.busyTotal() > 0 && !this.closed) {
+            const fallbackEntries = activeEntries.filter((e) => e.hasDeferredQuantum && e.employee.busy.size < limits.perEmployee);
+            if (!fallbackEntries.length) break;
+            let roundClaimed = 0;
+            for (const entry of fallbackEntries) {
+              if (limits.global - this.busyTotal() <= 0 || this.closed) break;
+              const res = await tickSafe(entry.employee, { mode: "quantum_fallback", maxClaim: 1, updateContention: false });
+              if (res) {
+                entry.hasPhase1 = res.hasPhase1;
+                entry.hasPhase2 = res.hasPhase2;
+                entry.hasDeferredQuantum = res.hasDeferredQuantum;
+                entry.nextWakeAt = Math.min(entry.nextWakeAt, res.nextWakeAt);
+                if (res.claimed > 0) roundClaimed += res.claimed;
+              }
+            }
+            if (roundClaimed === 0) break;
+          }
+        }
+      }
+
+      // Final scoped contention aggregation across all active employees.
+      const globalAvail = limits.global - this.busyTotal();
+      const remainingTenants = new Set<string>();
+      for (const entry of activeEntries) {
+        if (entry.hasPhase1 || entry.hasPhase2 || entry.hasDeferredQuantum) remainingTenants.add(entry.ownerId);
+      }
+      const multiTenantCap = remainingTenants.size > 1 && limits.global > 1
+        ? Math.max(1, Math.floor(limits.global * 0.6))
+        : limits.global;
+      let earliestNext = Infinity;
+      for (const entry of activeEntries) {
+        if (Number.isFinite(entry.nextWakeAt)) earliestNext = Math.min(earliestNext, entry.nextWakeAt);
+        const hasRunnable = entry.hasPhase1 || entry.hasPhase2 || entry.hasDeferredQuantum;
+        const localAvail = limits.perEmployee - entry.employee.busy.size;
+        const gContended = hasRunnable && (globalAvail <= 0 || (remainingTenants.size > 1 && limits.global > 1 && tenantBusy(entry.ownerId) >= multiTenantCap));
+        const lContended = hasRunnable && localAvail <= 0;
+        entry.employee.setSlotContention(gContended, lContended);
+      }
+      if (Number.isFinite(earliestNext)) this.wake(earliestNext);
+
       if (cloudEnabled() && now - this.lastWorkspaceGcAt >= 6 * 3600_000) {
         this.lastWorkspaceGcAt = now;
         void Promise.all(employees.map((employee) => employee.gcChainWorkspaces(now).catch(() => {})));
@@ -912,13 +1241,15 @@ export class Employee {
     session: Session,
     hold = false,
     directory: string | null = session.cwd,
-    opts?: { transientIfContainer?: boolean; endpoint?: WorkspaceLockEndpoint },
+    opts?: { transientIfContainer?: boolean; endpoint?: WorkspaceLockEndpoint; holderToken?: string },
   ) {
     if (!session.taskId || session.readOnly) return true;
-    const { key, scope, container, tempDir } = await resolveWorkspaceLock(session, directory, opts?.endpoint);
+    const { key, container, tempDir } = await resolveWorkspaceLock(session, directory, opts?.endpoint);
     const effectiveHold = hold && !(opts?.transientIfContainer && (container || tempDir));
+    const holderToken = opts?.holderToken || (session.agentChild ? `agent:${session.id}` : session.phaseRole ? `phase:${session.id}` : `turn:${session.taskId}`);
     const task = this.task(await this.state(), session.taskId);
-    if (task.status !== "running") throw new TaskNotRunningError(task.status);
+    const allowedWhileParked = (!!session.agentChild || !!session.phaseRole) && !ended(task.status) && !!task.backgroundWait;
+    if (task.status !== "running" && !allowedWhileParked) throw new TaskNotRunningError(task.status);
     const writers = (this.root || this).writers, owner = writers.get(key);
     const conflict = workspaceConflict(writers, key, task.id, container);
     if (conflict) {
@@ -930,6 +1261,8 @@ export class Employee {
         holderKey: conflict.holderKey,
         container,
       });
+      // Do not overwrite parent's backgroundWait state when a background subagent/phase hits a conflict.
+      if (allowedWhileParked && task.status !== "running") return false;
       let notRunning: string | undefined;
       await this.update(state => {
                 const current = this.task(state, task.id);
@@ -946,43 +1279,100 @@ export class Employee {
     if (effectiveHold && !container) {
       for (const [existingKey, lease] of writers) {
         if (lease.taskId === task.id && lease.hold && !lease.container && existingKey !== key && workspaceKeyContains(existingKey, key)) {
+          (lease.holders ||= new Set()).add(holderToken);
           delete lease.release;
           return true;
         }
       }
     }
-    let moved = false;
-    for (const [previous, lease] of writers) {
-      if (lease.taskId !== task.id || previous === key || !previous.startsWith(scope)) continue;
-      // Transient container/tmp/lightweight claims must not evict an active persistent project lock.
-      if (!effectiveHold && lease.hold) continue;
-      writers.delete(previous);
-      moved = true;
-    }
+    // Ref-counted multi-directory locks: claiming dir B MUST NOT evict dir A while dir A has active write holders or executions.
     if (owner?.taskId === task.id) {
       owner.hold ||= effectiveHold;
       if (container) owner.container = true;
+      (owner.holders ||= new Set()).add(holderToken);
       delete owner.release;
-    } else writers.set(key, { taskId: task.id, hold: effectiveHold, ...(container ? { container: true } : {}) });
-    if (moved) this.schedule();
+    } else {
+      writers.set(key, {
+        taskId: task.id,
+        hold: effectiveHold,
+        holders: new Set([holderToken]),
+        executions: new Set(),
+        ...(container ? { container: true } : {}),
+      });
+    }
     return true;
   }
   retainWorkspace(taskId: string, until: Promise<void>) {
     const writers = (this.root || this).writers;
     for (const [key, lease] of writers) if (lease.taskId === taskId) {
+      const execs = (lease.executions ||= new Set());
+      execs.add(until);
       lease.until = until;
       void until.then(() => {
-        if (writers.get(key) !== lease || lease.until !== until) return;
-        delete lease.until;
+        if (writers.get(key) !== lease) return;
+        execs.delete(until);
+        if (lease.until === until) lease.until = execs.size ? [...execs][0] : undefined;
+        // Keep the lock pinned while a parked backgroundWait handoff is pending or other executions remain.
+        if (execs.size > 0 || lease.parkedForToken) return;
         if (lease.release) { writers.delete(key); this.schedule(); }
       });
     }
   }
-  releaseWorkspace(taskId: string, transientOnly = false) {
+  private pinParkedWorkspace(taskId: string, token: string) {
+    const writers = (this.root || this).writers;
+    for (const lease of writers.values()) {
+      if (lease.taskId !== taskId) continue;
+      if (lease.executions?.size || lease.until) {
+        lease.parkedForToken = token;
+      }
+    }
+  }
+  private unpinParkedWorkspace(taskId: string, token?: string, keepLock = false) {
     const writers = (this.root || this).writers;
     let released = false;
-    for (const [key, lease] of writers) if (lease.taskId === taskId && (!transientOnly || !lease.hold)) {
-      if (lease.until) { lease.release = true; continue; }
+    for (const [key, lease] of writers) {
+      if (lease.taskId !== taskId) continue;
+      if (token && lease.parkedForToken !== token) continue;
+      delete lease.parkedForToken;
+      if (keepLock) {
+        delete lease.release;
+        (lease.holders ||= new Set()).add(`turn:${taskId}`);
+      } else if (lease.release && !(lease.executions?.size || lease.until)) {
+        writers.delete(key);
+        released = true;
+      }
+    }
+    if (released) this.schedule();
+  }
+  releaseWorkspace(taskId: string, transientOnly = false, holderToken?: string, force = false) {
+    const writers = (this.root || this).writers;
+    let released = false;
+    for (const [key, lease] of writers) {
+      if (lease.taskId !== taskId) continue;
+      if (transientOnly && lease.hold) continue;
+      if (force) {
+        delete lease.parkedForToken;
+        lease.executions?.clear();
+        delete lease.until;
+        lease.holders?.clear();
+        writers.delete(key);
+        released = true;
+        continue;
+      }
+      if (holderToken) {
+        lease.holders?.delete(holderToken);
+        if ((lease.holders?.size || 0) > 0) continue;
+        if (lease.executions?.size || lease.until || lease.parkedForToken) { lease.release = true; continue; }
+        writers.delete(key);
+        released = true;
+        continue;
+      }
+      lease.holders?.delete(`turn:${taskId}`);
+      if ((lease.holders?.size || 0) > 0 && !transientOnly) {
+        const hasChildHolder = [...(lease.holders || [])].some((h) => h.startsWith("agent:") || h.startsWith("phase:"));
+        if (hasChildHolder) continue;
+      }
+      if (lease.executions?.size || lease.until || lease.parkedForToken) { lease.release = true; continue; }
       writers.delete(key);
       released = true;
     }
@@ -1424,42 +1814,102 @@ export class Employee {
     this.stopping = true;
     clearTimeout(this.timer);
     this.wakeAt = Infinity;
+    this.clearSlotContention();
     for (const run of this.busy.values()) this.runtime.cancel(run.session);
     this.cancelSuspensions();
     if (!this.root) for (const employee of this.members.values()) employee.close();
   }
+  /** Wait for all in-flight employee.run() invocations and busy slots to settle (used by Engine.close()). */
+  async waitIdle(timeoutMs = 10_000) {
+    const root = this.root || this;
+    const deadline = Date.now() + Math.max(50, timeoutMs);
+    while (Date.now() < deadline) {
+      const pending = [...root.inFlightRuns];
+      if (!pending.length && root.busyTotal() === 0) return;
+      if (pending.length) {
+        const remaining = Math.max(25, deadline - Date.now());
+        await Promise.race([Promise.allSettled(pending), sleep(remaining)]);
+      } else {
+        await sleep(25);
+      }
+    }
+  }
+  /** True if any active backgroundWait suspension across employees is observing `sessionId`. */
+  hasSuspendedSession(sessionId: string): boolean {
+    if (!sessionId) return false;
+    const root = this.root || this;
+    for (const entry of root.suspensions.values()) {
+      if (entry.session === sessionId) return true;
+    }
+    for (const member of root.members.values()) {
+      for (const entry of member.suspensions.values()) {
+        if (entry.session === sessionId) return true;
+      }
+    }
+    return false;
+  }
+  /** True when global execution slots are exhausted with runnable work waiting. */
+  get globalContended(): boolean {
+    return (this.root || this).globalContendedEmployees.size > 0;
+  }
+  /** Scoped slot contention check: true if global slots are contended OR `employeeId` has local per-employee contention. */
+  hasSlotContentionFor(employeeId?: string): boolean {
+    const root = this.root || this;
+    if (root.globalContendedEmployees.size > 0) return true;
+    if (employeeId) return root.localContendedEmployees.has(employeeId);
+    return root.localContendedEmployees.size > 0;
+  }
   /** True when at least one runnable task across employees is waiting solely for an execution slot. */
   hasSlotContention(): boolean {
-    return (this.root || this).contendedEmployees.size > 0;
+    return this.hasSlotContentionFor();
   }
   /** Subscribe to slot-contention notifications so idle background waits can yield immediately under load. */
-  onSlotContention(fn: () => void): () => void {
+  onSlotContention(fn: () => void, employeeId?: string): () => void {
     const root = this.root || this;
-    root.contentionListeners.add(fn);
-    return () => { root.contentionListeners.delete(fn); };
+    const entry = { fn, employeeId };
+    root.contentionListeners.add(entry);
+    return () => { root.contentionListeners.delete(entry); };
   }
-  private setSlotContention(contended: boolean) {
+  private clearSlotContention() {
+    this.setSlotContention(false, false);
+  }
+  private setSlotContention(globalContended: boolean, localContended = globalContended) {
     const root = this.root || this;
-    if (contended) {
-      root.contendedEmployees.add(this.employeeId);
-      for (const fn of [...root.contentionListeners]) fn();
-    } else {
-      root.contendedEmployees.delete(this.employeeId);
+    if (globalContended) root.globalContendedEmployees.add(this.employeeId);
+    else root.globalContendedEmployees.delete(this.employeeId);
+    if (localContended) root.localContendedEmployees.add(this.employeeId);
+    else root.localContendedEmployees.delete(this.employeeId);
+    if (globalContended || localContended) {
+      for (const listener of [...root.contentionListeners]) {
+        if (globalContended || !listener.employeeId || listener.employeeId === this.employeeId) {
+          listener.fn();
+        }
+      }
     }
   }
   cancelSuspensions() {
-    for (const [taskId, entry] of this.suspensions) this.cancelSuspension(taskId, entry.session);
+    for (const [taskId, entry] of [...this.suspensions]) this.cancelSuspension(taskId, entry.session);
   }
   private cancelSuspension(taskId: string, session: string) {
-    this.suspensions.get(taskId)?.wait.cancel();
+    const entry = this.suspensions.get(taskId);
+    entry?.wait.cancel();
     this.suspensions.delete(taskId);
+    this.unpinParkedWorkspace(taskId, entry?.token, false);
     this.runtime.cancel(session);
   }
   private clearBackgroundWait(task: Task) {
     const waiting = task.backgroundWait;
+    delete task.quantumYield;
+    delete task.backoffYield;
     if (!waiting) return;
     delete task.backgroundWait;
-    this.store.afterCommit(() => this.cancelSuspension(task.id, waiting.session));
+    const sessions = [...new Set([waiting.session, task.workSession, task.computerSession].filter((s): s is string => typeof s === "string" && !!s))];
+    this.store.afterCommit(() => {
+      this.cancelSuspension(task.id, waiting.session);
+      this.unpinParkedWorkspace(task.id, waiting.token, false);
+      this.releaseWorkspace(task.id);
+      void this.runtime.cleanupTaskBackground?.(sessions);
+    });
   }
   /** Best-effort notification; a failed count (e.g. during shutdown) is not an error for the caller. */
   async emitChanged() {
@@ -1473,10 +1923,9 @@ export class Employee {
     emit.call(runtime, "employee_changed", { employeeId: this.employeeId, sleeping, ...counts });
   }
   schedule() {
-    if (this.closed || (this.root || this).starting) return;
     const root = this.root || this;
-    // Prefer this employee on the next drain so a new dispatch starts without scanning everyone first.
     root.priority.add(this.employeeId);
+    if (this.closed || root.starting) return;
     root.wake(Date.now());
   }
   /** Walk parentId upward from `source` to find the nearest non-sealed, non-duty ancestor in the chain. */
@@ -1859,6 +2308,11 @@ export class Employee {
               this.clearBackgroundWait(task);
               task.status = "cancelled";
               task.finishedAt = now;
+              const sessions = [...new Set([task.workSession, task.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
+              this.store.afterCommit(() => {
+                this.releaseWorkspace(task.id, false, undefined, true);
+                if (sessions.length) void this.runtime.cleanupTaskBackground?.(sessions);
+              });
               return { ok: true };
             }
             case "complete": {
@@ -2843,7 +3297,48 @@ export class Employee {
             if (wasSleeping !== nowSleeping) {
               if (nowSleeping) {
                 this.takeovers.clear();
-                this.cancelSuspensions();
+                const now = Date.now();
+                const sessionsToCancel = new Set<string>();
+                const taskIdsToRelease: string[] = [];
+                for (const t of s.tasks) {
+                  if (t.backgroundWait) {
+                    if (t.backgroundWait.session) sessionsToCancel.add(t.backgroundWait.session);
+                    if (t.workSession) sessionsToCancel.add(t.workSession);
+                    if (t.computerSession) sessionsToCancel.add(t.computerSession);
+                    delete t.backgroundWait;
+                    delete t.quantumYield;
+                    delete t.backoffYield;
+                    taskIdsToRelease.push(t.id);
+                    if (!ended(t.status)) {
+                      const due = t.nextCheckAt || 0;
+                      const nextStatus = this.recover(
+                        t,
+                        "热心市民进入睡眠模式，已终止原后台作业；唤醒后在原会话核对实际状态继续，不自动重跑已启动的操作。",
+                        now,
+                        undefined,
+                        "restart",
+                      );
+                      if (nextStatus === "recovering") t.nextCheckAt = Math.max(t.nextCheckAt, due);
+                    }
+                  } else {
+                    delete t.quantumYield;
+                    delete t.backoffYield;
+                    if (this.busy.has(t.id) || t.status === "running") {
+                      const activeSession = this.busy.get(t.id)?.session;
+                      if (activeSession) sessionsToCancel.add(activeSession);
+                      if (t.workSession) sessionsToCancel.add(t.workSession);
+                      if (t.computerSession) sessionsToCancel.add(t.computerSession);
+                      taskIdsToRelease.push(t.id);
+                    }
+                  }
+                }
+                this.store.afterCommit(() => {
+                  this.cancelSuspensions();
+                  for (const sid of sessionsToCancel) this.runtime.cancel(sid);
+                  if (sessionsToCancel.size) void this.runtime.cleanupTaskBackground?.([...sessionsToCancel]);
+                  for (const tid of taskIdsToRelease) this.releaseWorkspace(tid, false, undefined, true);
+                  this.clearSlotContention();
+                });
               } else {
                 // 唤醒时跳过睡眠期间错过的重复定时拍次，直接排到下一次未来触发时间（不补跑错过的每一拍）。
                 const now = Date.now();
@@ -2899,8 +3394,49 @@ export class Employee {
               delete t.lastUnmetGuard;
             }
             t.lastSupplement = text;
-            if (t.backgroundWait && !t.backgroundWait.ready)
-              return { ok: true, duplicate, next: "补充已记在原任务上，后台结果返回后在原会话一起继续。" };
+            delete t.quantumYield;
+            delete t.backoffYield;
+            if (t.backgroundWait && !t.backgroundWait.ready) {
+              const marker = t.backgroundWait;
+              const live = this.suspensions.get(t.id);
+              if (live && live.token === marker.token && live.ready) {
+                // Close millisecond race: background result already arrived before tick() committed it.
+                const deliveredText = live.wait.format ? live.wait.format(live.ready.text) : backgroundResultText(live.ready.text);
+                const msg = await this.store.append(marker.session, { role: "user", text: deliveredText });
+                marker.ready = true;
+                t.status = "queued";
+                t.nextCheckAt = 0;
+                t.waiting = "";
+                delete t.waitingAssist;
+                t.finishedAt = 0;
+                t.queueReason = "后台结果已就绪，正连同你的补充指令立即唤醒任务。";
+                this.store.afterCommit(() => {
+                  this.suspensions.delete(t.id);
+                  live.wait.acknowledge?.();
+                  this.runtime.emit("message_end", msg, marker.session);
+                  this.schedule();
+                });
+                return { ok: true, duplicate, next: "后台结果已就绪，正连同你的补充指令立即唤醒任务。" };
+              }
+              // Background op still running: keep it alive, detach only the suspension watcher, and requeue immediately.
+              marker.ready = true;
+              marker.steerWake = true;
+              t.status = "queued";
+              t.nextCheckAt = 0;
+              t.waiting = "";
+              delete t.waitingAssist;
+              t.finishedAt = 0;
+              t.queueReason = "收到用户新指令，正立即唤醒任务（原后台作业保持运行）。";
+              this.store.afterCommit(() => {
+                const detached = this.suspensions.get(t.id);
+                if (detached && detached.token === marker.token) {
+                  this.suspensions.delete(t.id);
+                  detached.wait.cancel();
+                }
+                this.schedule();
+              });
+              return { ok: true, duplicate, next: "已收到补充指令，正立即唤醒原任务（原后台作业保持运行，可按需调整或终止）。" };
+            }
             if (this.busy.has(t.id) || (duplicate && ["queued", "running", "recovering", "deferred"].includes(t.status))) {
               const session = this.busy.get(t.id)?.session;
               // Same task, same run: the engine injects this after the current tool or model output, not as a new task.
@@ -2923,6 +3459,11 @@ export class Employee {
           switch (a.action) {
             case "seal": {
               assert(!owner.token && a.manual === true, "封存只能由用户在界面上手动操作");
+              const taskSessions = [...new Set([t.workSession, t.computerSession, t.backgroundWait?.session].filter((v): v is string => typeof v === "string" && !!v))];
+              assert(
+                !t.backgroundWait && !this.suspensions.has(t.id) && !this.runtime.hasActiveBackground?.(taskSessions),
+                "任务仍有活跃后台作业运行中，请先停止任务后再封存",
+              );
               t.sealedFrom = t.status;
               t.status = "sealed";
               t.nextCheckAt = 0;
@@ -2935,9 +3476,12 @@ export class Employee {
               t.supplementPending = false;
               t.finishedAt ||= Date.now();
               this.clearBackgroundWait(t);
-              this.releaseWorkspace(t.id);
-              for (const session of new Set([t.workSession, t.computerSession].filter(Boolean)))
+              this.releaseWorkspace(t.id, false, undefined, true);
+              for (const session of taskSessions)
                 this.runtime.cancel(session);
+              this.store.afterCommit(() => {
+                if (taskSessions.length) void this.runtime.cleanupTaskBackground?.(taskSessions);
+              });
               this.note(s, t, "seal", owner.name || "用户", "任务已封存");
               break;
             }
@@ -2948,14 +3492,19 @@ export class Employee {
               t.nextCheckAt = 0;
               delete t.waitingAssist;
               delete t.waitStreak;
+              const stopSessions = [...new Set([this.busy.get(t.id)?.session, t.workSession, t.computerSession, t.backgroundWait?.session].filter((v): v is string => typeof v === "string" && !!v))];
               this.clearBackgroundWait(t);
               delete t.partialDelivery;
               delete t.approvedPartial;
               delete t.lastUnmet;
               delete t.lastUnmetGuard;
               t.result = "用户停止：续做前核对外部操作，不要重放。";
-              for (const session of new Set([this.busy.get(t.id)?.session, t.workSession, t.computerSession].filter(Boolean)))
+              for (const session of stopSessions)
                 this.runtime.cancel(session);
+              this.store.afterCommit(() => {
+                this.releaseWorkspace(t.id, false, undefined, true);
+                if (stopSessions.length) void this.runtime.cleanupTaskBackground?.(stopSessions);
+              });
               if (!this.busy.has(t.id)) t.finishedAt = Date.now();
               if (wasActive) {
                 const requesterId = t.group
@@ -3039,6 +3588,13 @@ export class Employee {
               } else {
                 t.status = "cancelled";
                 t.result = "审批被驳回";
+                t.finishedAt = Date.now();
+                this.clearBackgroundWait(t);
+                const rejectSessions = [...new Set([t.workSession, t.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
+                this.store.afterCommit(() => {
+                  this.releaseWorkspace(t.id, false, undefined, true);
+                  if (rejectSessions.length) void this.runtime.cleanupTaskBackground?.(rejectSessions);
+                });
               }
               break;
             case "resume":
@@ -3399,14 +3955,32 @@ export class Employee {
           t.nextCheckAt = 0;
           delete t.waitingAssist;
           delete t.waitStreak;
+          const stopSessions = [...new Set([this.busy.get(t.id)?.session, t.workSession, t.computerSession, t.backgroundWait?.session].filter((v): v is string => typeof v === "string" && !!v))];
           this.clearBackgroundWait(t);
-          for (const session of new Set([this.busy.get(t.id)?.session, t.workSession, t.computerSession].filter(Boolean)))
+          for (const session of stopSessions)
             this.runtime.cancel(session);
+          this.store.afterCommit(() => {
+            this.releaseWorkspace(t.id, false, undefined, true);
+            if (stopSessions.length) void this.runtime.cleanupTaskBackground?.(stopSessions);
+            this.clearSlotContention();
+          });
           if (!this.busy.has(t.id)) t.finishedAt = now;
         }
         return { id: t.id, status: t.status, schedule: t.schedule, dateKey: beijingDateKey(t.schedule.dueAt) };
       }
       assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行，请先停止后再修改");
+      if (t.backgroundWait) {
+        const bgSessions = [...new Set([t.backgroundWait.session, t.workSession, t.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
+        this.clearBackgroundWait(t);
+        this.store.afterCommit(() => {
+          this.releaseWorkspace(t.id, false, undefined, true);
+          if (bgSessions.length) void this.runtime.cleanupTaskBackground?.(bgSessions);
+          this.clearSlotContention();
+        });
+      } else {
+        delete t.quantumYield;
+        delete t.backoffYield;
+      }
       if ("title" in a) {
         assert(a.title === undefined || a.title === null || (typeof a.title === "string" && a.title.length <= 80), "标题长度不能超过 80 字");
         const nextTitle = typeof a.title === "string" ? a.title.trim() : "";
@@ -3469,6 +4043,18 @@ export class Employee {
       assert(!!t.schedule, "该任务不是定时会话");
       assert(t.status !== "sealed", SEALED_MESSAGE);
       assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行中");
+      if (t.backgroundWait) {
+        const bgSessions = [...new Set([t.backgroundWait.session, t.workSession, t.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
+        this.clearBackgroundWait(t);
+        this.store.afterCommit(() => {
+          this.releaseWorkspace(t.id, false, undefined, true);
+          if (bgSessions.length) void this.runtime.cleanupTaskBackground?.(bgSessions);
+          this.clearSlotContention();
+        });
+      } else {
+        delete t.quantumYield;
+        delete t.backoffYield;
+      }
       t.status = "queued";
       t.nextCheckAt = 0;
       t.finishedAt = 0;
@@ -3495,13 +4081,18 @@ export class Employee {
       assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行，请先停止后再删除");
       const removedCwd = t.cwd;
       const ownerId = s.ownerId;
+      const delSessions = [...new Set([t.backgroundWait?.session, t.workSession, t.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
       this.clearBackgroundWait(t);
       s.tasks = s.tasks.filter((v) => v.id !== t.id);
       cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
       s.runs = s.runs.filter((r) => r.taskId !== t.id);
       await removeTaskPreviews(this.store, this.employeeId, t.id);
       await this.store.files.remove(this.store.files.task(this.employeeId, t.id), ownerId);
-      this.store.afterCommit(() => this.runtime.taskFinished?.(t.id));
+      this.store.afterCommit(() => {
+        this.releaseWorkspace(t.id, false, undefined, true);
+        if (delSessions.length) void this.runtime.cleanupTaskBackground?.(delSessions);
+        this.runtime.taskFinished?.(t.id);
+      });
       return { ok: true, id: t.id };
     });
     if (cleanupChain) {
@@ -3704,18 +4295,35 @@ export class Employee {
     task.completion = "";
     task.checkpoint = `用户要求按这个周期重复：${schedule.request}。下一拍 ${beijingDateTime(upcoming)}，只做这一件。`;
   }
-  async tick(now = Date.now()) {
-    if (this.closed || this.deleting || this.deleted || this.resetting || (this.root || this).starting) return;
+  async tick(now = Date.now(), opts?: TickOptions): Promise<TickResult> {
+    const emptyResult: TickResult = {
+      claimed: 0,
+      hasPhase1: false,
+      hasPhase2: false,
+      hasDeferredQuantum: false,
+      hasMoreRunnable: false,
+      nextWakeAt: Infinity,
+      globalContended: false,
+      localContended: false,
+    };
+    if (this.closed || this.deleting || this.deleted || this.resetting || (this.root || this).starting) return emptyResult;
+    const mode: TickMode = opts?.mode ?? "all";
+    const maxClaim = opts?.maxClaim ?? (mode === "maintenance" ? 0 : Infinity);
+    const updateContention = opts?.updateContention ?? true;
     // Active/scheduled tasks-only probe: skip ended history, run history, and write transactions when idle.
     const profile = await this.profile();
-    if (profile.sleeping) return;
+    if (profile.sleeping) {
+      if (updateContention) this.setSlotContention(false, false);
+      return emptyResult;
+    }
     const probeTasks = (await this.store.employeeTickTasks(this.employeeId)).map((row) => JSON.parse(row.data) as Task);
     if (!probeTasks.length) {
-      this.setSlotContention(false);
-      return;
+      if (updateContention) this.setSlotContention(false, false);
+      return emptyResult;
     }
     let desk: Presence | undefined;
     if (
+      mode !== "maintenance" &&
       (profile.desktopAskAfter || 0) <= now &&
       probeTasks.some(
         (t) =>
@@ -3728,7 +4336,7 @@ export class Employee {
       desk = this.runtime.isolated
         ? { available: true, locked: false, idleMs: Infinity, source: "isolated-chromium", sampledAt: now } as Presence
         : await (this.runtime.presence?.() || systemPresence());
-      if (this.closed) return;
+      if (this.closed) return emptyResult;
       const before = this.nativePresence;
       this.nativePresence = desk;
       if (
@@ -3741,26 +4349,45 @@ export class Employee {
     const root = this.root || this;
     const globalAvail = limits.global - root.busyTotal();
     const localAvail = limits.perEmployee - this.busy.size;
+    const matchesMode = (t: Task) => {
+      if (mode === "maintenance") return false;
+      const isPhase1 = !!t.backgroundWait?.ready || (!!t.quantumYield && !t.quantumYield.deferOnce);
+      const isDeferredQuantum = !!t.quantumYield?.deferOnce;
+      if (mode === "phase1") return isPhase1;
+      if (mode === "phase2") return !isPhase1 && !isDeferredQuantum;
+      if (mode === "quantum_fallback") return isDeferredQuantum;
+      return true;
+    };
     let probeNext = Infinity,
-      probeSlotContended = false,
+      probeGlobalContended = false,
+      probeLocalContended = false,
+      probeHasPhase1 = false,
+      probeHasPhase2 = false,
+      probeHasDeferredQuantum = false,
       needsTx = false;
     for (const task of probeTasks) {
       const session = task.side === "computer" ? task.computerSession : task.workSession;
       const marker = task.backgroundWait, live = this.suspensions.get(task.id);
-      if (!ended(task.status) && marker && !marker.ready && marker.session === session && live?.token === marker.token && live.ready) {
-        needsTx = true;
-        break;
+      if (!ended(task.status) && marker && !marker.ready) {
+        if (marker.session === session && live?.token === marker.token && live.ready) {
+          needsTx = true;
+          probeHasPhase1 = true;
+          continue;
+        }
+        if (!this.busy.has(task.id) && (!live || live.token !== marker.token || marker.session !== session)) {
+          needsTx = true;
+          continue;
+        }
       }
       if (task.status === "running" && !this.busy.has(task.id) && !this.runtime.isRunning(session)) {
         needsTx = true;
-        break;
+        continue;
       }
       const due = task.schedule?.repeat ? task.schedule.dueAt || 0 : 0;
       if (due && !["stopped", "cancelled", "sealed", "done"].includes(task.status)) {
         if (due > now) probeNext = Math.min(probeNext, due);
         else if ((this.busy.has(task.id) || task.status === "running" || task.backgroundWait) && !task.schedule!.queuedFire) {
           needsTx = true;
-          break;
         }
       }
       const canStart = ["queued", "deferred", "recovering"].includes(task.status) || (task.status === "failed" && !!task.schedule);
@@ -3776,14 +4403,10 @@ export class Employee {
         continue;
       }
       if (task.workspaceWait && workspaceBusy(root.writers, task.workspaceWait.key, task.id, !!task.workspaceWait.container)) continue;
-      if (globalAvail <= 0 || localAvail <= 0) {
-        probeSlotContended = true;
-        continue;
-      }
       const computer = task.side === "computer" || task.profile === "computer";
       if (computer) {
         if ([...this.busy.values()].some((v) => v.computer)) continue;
-        if (this.locked || !desk?.available || desk.locked) {
+        if (this.locked || (mode !== "maintenance" && (!desk?.available || desk.locked))) {
           probeNext = Math.min(probeNext, now + 2000);
           continue;
         }
@@ -3792,18 +4415,43 @@ export class Employee {
           continue;
         }
       }
-      needsTx = true;
-      break;
+      if (task.backgroundWait?.ready || (task.quantumYield && !task.quantumYield.deferOnce)) probeHasPhase1 = true;
+      else if (task.quantumYield?.deferOnce) probeHasDeferredQuantum = true;
+      else probeHasPhase2 = true;
+      if (globalAvail <= 0) {
+        probeGlobalContended = true;
+        if (localAvail <= 0) probeLocalContended = true;
+        continue;
+      }
+      if (localAvail <= 0) {
+        probeLocalContended = true;
+        continue;
+      }
+      if (maxClaim > 0 && matchesMode(task)) needsTx = true;
     }
     if (!needsTx) {
-      this.setSlotContention(probeSlotContended);
+      if (updateContention) this.setSlotContention(probeGlobalContended, probeLocalContended);
       if (Number.isFinite(probeNext)) this.wake(probeNext);
-      return;
+      return {
+        claimed: 0,
+        hasPhase1: probeHasPhase1,
+        hasPhase2: probeHasPhase2,
+        hasDeferredQuantum: probeHasDeferredQuantum,
+        hasMoreRunnable: probeHasPhase1 || probeHasPhase2 || probeHasDeferredQuantum,
+        nextWakeAt: probeNext,
+        globalContended: probeGlobalContended,
+        localContended: probeLocalContended,
+      };
     }
     const jobs: Task[] = [];
     const cappedWaiting: string[] = [];
     let next = Infinity,
-      changed = false;
+      changed = false,
+      resHasPhase1 = false,
+      resHasPhase2 = false,
+      resHasDeferredQuantum = false,
+      resGlobalContended = false,
+      resLocalContended = false;
     // One transaction: the snapshot this pass judges (orphans, due schedules, slots) is the one it saves.
     try {
       await this.store.transaction(async () => {
@@ -3812,17 +4460,42 @@ export class Employee {
         for (const task of s.tasks) {
           const session = task.side === "computer" ? task.computerSession : task.workSession;
           const marker = task.backgroundWait, live = this.suspensions.get(task.id);
-          if (!ended(task.status) && marker && !marker.ready && marker.session === session && live?.token === marker.token && live.ready) {
-            const message = await this.store.append(marker.session, { role: "user", text: backgroundResultText(live.ready.text) });
-            marker.ready = true;
-            task.status = (task.nextCheckAt || 0) > now ? "deferred" : "queued";
-            task.queueReason = "后台结果已就绪，等待执行名额后续做。";
-            changed = true;
-            this.store.afterCommit(() => {
-              this.suspensions.delete(task.id);
-              live.wait.acknowledge?.();
-              this.runtime.emit("message_end", message, marker.session);
-            });
+          if (!ended(task.status) && marker && !marker.ready) {
+            if (marker.session === session && live?.token === marker.token && live.ready) {
+              const deliveredText = live.wait.format ? live.wait.format(live.ready.text) : backgroundResultText(live.ready.text);
+              const message = await this.store.append(marker.session, { role: "user", text: deliveredText });
+              marker.ready = true;
+              task.status = (task.nextCheckAt || 0) > now ? "deferred" : "queued";
+              task.queueReason = "后台结果已就绪，等待执行名额后续做。";
+              changed = true;
+              this.store.afterCommit(() => {
+                this.suspensions.delete(task.id);
+                live.wait.acknowledge?.();
+                this.runtime.emit("message_end", message, marker.session);
+              });
+            } else if (!this.busy.has(task.id) && (!live || live.token !== marker.token || marker.session !== session)) {
+              // Zombie self-heal: backgroundWait has no live suspension handle -> clear and recover cleanly.
+              const staleSession = marker.session;
+              const staleToken = marker.token;
+              delete task.backgroundWait;
+              const due = task.nextCheckAt || 0;
+              const before = task.status;
+              const nextStatus = this.recover(
+                task,
+                "后台等待句柄已失效，自动自愈恢复；原会话续做，先核对实际状态，不自动重跑已启动的操作。",
+                now,
+                undefined,
+                "restart",
+              );
+              if (nextStatus === "recovering") task.nextCheckAt = Math.max(task.nextCheckAt, due);
+              else if (nextStatus === "waiting" && before !== "waiting") cappedWaiting.push(task.id);
+              changed = true;
+              this.store.afterCommit(() => {
+                this.unpinParkedWorkspace(task.id, staleToken, false);
+                this.releaseWorkspace(task.id);
+                if (staleSession) this.runtime.cancel(staleSession);
+              });
+            }
           }
           if (task.status === "running" && !this.busy.has(task.id) && !this.runtime.isRunning(session)) {
             const nextStatus = this.recover(task, "执行者已退出，修复遗留运行状态；续做前检查外部操作。", now, undefined, "restart");
@@ -3846,9 +4519,14 @@ export class Employee {
         let globalSlots = limits.global - root.busyTotal();
         let localSlots = limits.perEmployee - this.busy.size;
         const writers = root.writers;
-        const rank = (t: Task) => (t.schedule || t.proactive ? 1 : 0);
+        // Phase 1 ready continuations first (0), then user tasks (1), scheduled/proactive (2), deferred-once quantum yields (3).
+        const rank = (t: Task) => {
+          if (t.backgroundWait?.ready || (t.quantumYield && !t.quantumYield.deferOnce)) return 0;
+          if (t.quantumYield?.deferOnce) return 3;
+          return t.schedule || t.proactive ? 2 : 1;
+        };
         const ordered = [...s.tasks].sort((a, b) => rank(a) - rank(b));
-        let slotContended = false;
+        let claimed = 0;
         for (const t of ordered) {
           const canStart = ["queued", "deferred", "recovering"].includes(t.status) || (t.status === "failed" && !!t.schedule);
           if (this.busy.has(t.id) || !canStart || (t.backgroundWait && !t.backgroundWait.ready))
@@ -3863,10 +4541,16 @@ export class Employee {
           if (this.runtime.isRunning(t.side === "computer" ? t.computerSession : t.workSession)) { next = Math.min(next, now + 1000); continue; }
           const computer = t.side === "computer" || t.profile === "computer";
           if (t.workspaceWait && workspaceBusy(writers, t.workspaceWait.key, t.id, !!t.workspaceWait.container)) continue;
-          if (globalSlots <= 0 || localSlots <= 0) { slotContended = true; continue; }
+          const isPhase1 = !!t.backgroundWait?.ready || (!!t.quantumYield && !t.quantumYield.deferOnce);
+          const isDeferredQuantum = !!t.quantumYield?.deferOnce;
+          const recordRemaining = () => {
+            if (isPhase1) resHasPhase1 = true;
+            else if (isDeferredQuantum) resHasDeferredQuantum = true;
+            else resHasPhase2 = true;
+          };
           if (computer) {
             if ([...this.busy.values()].some((v) => v.computer)) continue;
-            if (this.locked || !desk?.available || desk.locked) {
+            if (this.locked || (mode !== "maintenance" && (!desk?.available || desk.locked))) {
               next = Math.min(next, now + 2000);
               continue;
             }
@@ -3874,6 +4558,18 @@ export class Employee {
               next = Math.min(next, s.desktopAskAfter);
               continue;
             }
+          }
+          if (claimed >= maxClaim || !matchesMode(t)) {
+            recordRemaining();
+            continue;
+          }
+          if (globalSlots <= 0 || localSlots <= 0) {
+            recordRemaining();
+            if (globalSlots <= 0) resGlobalContended = true;
+            if (localSlots <= 0) resLocalContended = true;
+            continue;
+          }
+          if (computer && desk) {
             let takeover = this.takeovers.get(t.id);
             const idle =
               desk.source === "isolated-chromium" ||
@@ -3898,20 +4594,33 @@ export class Employee {
           this.busy.set(t.id, { computer, session: "" });
           globalSlots--;
           localSlots--;
+          claimed++;
           if (t.workspaceWait) {
             writers.set(t.workspaceWait.key, {
               taskId: t.id,
               hold: !!t.workspaceWait.hold,
+              holders: new Set([`turn:${t.id}`]),
+              executions: new Set(),
               ...(t.workspaceWait.container ? { container: true } : {}),
             });
             delete t.workspaceWait;
           }
+          const prevBgToken = t.backgroundWait?.token;
+          const steerWake = !!t.backgroundWait?.steerWake;
+          const resumingResult = !!t.backgroundWait;
+          const resumingQuantum = !!t.quantumYield;
+          const resumingBackoff = !!t.backoffYield;
+          if (prevBgToken) {
+            // Atomically transfer pinned workspace lock to the resumed turn before clearing parkedForToken.
+            this.unpinParkedWorkspace(t.id, prevBgToken, true);
+          }
           t.queueReason = "";
           t.status = "running";
           t.nextCheckAt = 0;
-          const resumingResult = !!t.backgroundWait;
           delete t.backgroundWait;
-          if (t.schedule && !resumingResult) {
+          delete t.quantumYield;
+          delete t.backoffYield;
+          if (t.schedule && !resumingResult && !resumingQuantum && !resumingBackoff) {
             t.wake = {
               id: `schedule:${now}`,
               kind: "schedule",
@@ -3932,11 +4641,16 @@ export class Employee {
             }
             delete t.schedule.queuedFire;
           }
-          jobs.push(resumingResult ? Object.assign(clone(t), { _resumingBackground: true }) : clone(t));
+          const silentWakeFlag = (resumingResult && !steerWake) || resumingQuantum || resumingBackoff;
+          jobs.push(
+            silentWakeFlag
+              ? Object.assign(clone(t), { _resumingBackground: resumingResult && !steerWake, _silentWake: true })
+              : clone(t),
+          );
           changed = true;
         }
         if (changed) await this.save(s);
-        this.store.afterCommit(() => this.setSlotContention(slotContended));
+        if (updateContention) this.store.afterCommit(() => this.setSlotContention(resGlobalContended, resLocalContended));
       });
     } catch (error) {
       // Nothing was saved: undo this pass's reservations.
@@ -3946,11 +4660,25 @@ export class Employee {
     if (changed) await this.emitChanged();
     if (cappedWaiting.length) await this.notifyRecoveryLimit(cappedWaiting);
     if (Number.isFinite(next)) this.wake(next);
-    for (const job of jobs) void this.run(job).catch((error) => {
-      this.busy.delete(job.id);
-      this.runtime.emit("employee_error", { employeeId: this.employeeId, message: String(error?.message || error) });
-      this.wake(Date.now() + 60000);
-    });
+    for (const job of jobs) {
+      const p = this.run(job).catch((error) => {
+        this.busy.delete(job.id);
+        this.runtime.emit("employee_error", { employeeId: this.employeeId, message: String(error?.message || error) });
+        this.wake(Date.now() + 60000);
+      });
+      root.inFlightRuns.add(p);
+      void p.finally(() => { root.inFlightRuns.delete(p); });
+    }
+    return {
+      claimed: jobs.length,
+      hasPhase1: resHasPhase1,
+      hasPhase2: resHasPhase2,
+      hasDeferredQuantum: resHasDeferredQuantum,
+      hasMoreRunnable: resHasPhase1 || resHasPhase2 || resHasDeferredQuantum,
+      nextWakeAt: next,
+      globalContended: resGlobalContended,
+      localContended: resLocalContended,
+    };
   }
   async run(job: Task) {
     let session = "",
@@ -4179,8 +4907,8 @@ export class Employee {
           });
         }
       }
-      // Silent Wake: background result was already appended by tick(); avoid pasting another 1800-char resume header.
-      const silentWake = !!(job as Obj)._resumingBackground && continuing && !supplement && !task.recovery?.attempts && !handoff && !quotation && !attach.images.length && !attach.files.length;
+      // Silent Wake: background result, quantum yield, or silent backoff resume avoids pasting another 1800-char resume header.
+      const silentWake = (!!(job as Obj)._resumingBackground || !!(job as Obj)._silentWake) && continuing && !supplement && !task.recovery?.attempts && !handoff && !quotation && !attach.images.length && !attach.files.length;
       suspension = await this.runtime.run(session, silentWake ? "" : prompt, undefined, input, attach);
       const last = await this.store.lastMessage(session);
       if (last?.role === "assistant" && !last.calls?.length && last.seq! > after) {
@@ -4192,46 +4920,93 @@ export class Employee {
       result = e?.message || String(e);
     } finally {
       stopMonitor();
+      const suspensionKind = suspension?.kind ?? "background";
+      const parkToken = suspension && !error && !this.resetting && suspensionKind === "background" ? id("w") : undefined;
+      // Pin active background execution workspace locks BEFORE releasing parent turn locks so workspaceWait rivals
+      // cannot grab the directory before live.ready is set and continuation is scheduled.
+      if (parkToken) this.pinParkedWorkspace(job.id, parkToken);
       this.releaseWorkspace(job.id);
-      let parked = false, repeatDelivered = false;
+      let parked = false, slept = false, repeatDelivered = false;
       try {
+        let willPark = false, willSleep = false;
         await this.update(async (s) => {
                 const t = s.tasks.find((t) => t.id === job.id);
-                this.store.afterCommit(() => this.busy.delete(job.id));
-                if (!t) return;
+                if (!t) {
+                  this.store.afterCommit(() => {
+                    if (parkToken) this.unpinParkedWorkspace(job.id, parkToken, false);
+                    this.releaseWorkspace(job.id, false, undefined, true);
+                    if (suspension && session) void this.runtime.cleanupTaskBackground?.([session]);
+                    this.busy.delete(job.id);
+                  });
+                  return;
+                }
                 const computer = job.side === "computer" || job.profile === "computer";
                 const body = lastReply && authored(lastReply) && bodyLength(lastReply) >= BODY_CHARS ? lastReply : undefined;
                 if (session && !computer) {
                   const stored = await this.store.session(session);
                   t.cwd = stored.cwd;
                 }
+                let liveToRegister: LiveSuspension | undefined;
+                let noticeToEmit: Message | undefined;
+                let wakeAtAfterCommit: number | undefined;
                 if (t.status === "running") {
                   if (this.stopping || this.root?.stopping) {
                     t.status = "running";
-                  } else if (suspension && !error && !this.resetting) {
-                    this.clearRecovery(t);
-                    const live: LiveSuspension = { session, token: id("w"), wait: suspension };
-                    t.backgroundWait = { token: live.token, session };
-                    t.status = "deferred";
+                  } else if (s.sleeping) {
+                    // Employee was put to sleep: cancel gracefully without triggering false fault recovery or error noise.
+                    delete t.backgroundWait;
+                    delete t.quantumYield;
+                    delete t.backoffYield;
+                    t.status = "queued";
                     t.nextCheckAt = 0;
-                    t.queueReason = result = "已让出执行名额，后台结果返回后在原会话续做。";
-                    const notice = await this.store.append(session, { role: "assistant", notice: true, text: result });
-                    this.store.afterCommit(() => {
-                      parked = true;
-                      if (this.stopping || this.resetting || this.deleting) {
-                        live.wait.cancel();
-                        this.runtime.cancel(session);
-                        return;
-                      }
-                      this.suspensions.set(t.id, live);
-                      const ready = (text?: string) => {
-                        if (this.suspensions.get(t.id) !== live) return;
-                        live.ready = { text };
-                        this.schedule();
-                      };
-                      void live.wait.result.then(ready, () => ready());
-                      this.runtime.emit("message_end", notice, session);
-                    });
+                    t.queueReason = "热心市民已进入睡眠模式，唤醒后继续。";
+                    willSleep = true;
+                  } else if (suspension && !error && !this.resetting) {
+                    if (suspensionKind === "quantum") {
+                      // Yield Point 1: clean turn-boundary cooperative quantum yield (zero recovery penalty, zero noise message).
+                      this.clearRecovery(t);
+                      delete t.backgroundWait;
+                      delete t.backoffYield;
+                      t.status = "queued";
+                      t.nextCheckAt = suspension.nextCheckAt ?? 0;
+                      t.quantumYield = { at: Date.now(), deferOnce: true };
+                      t.queueReason = suspension.reason || "已按时间片协作让出执行名额，等待下一轮继续。";
+                      willPark = true;
+                    } else if (suspensionKind === "backoff") {
+                      // Yield Point 4: silent LLM 429/5xx backoff yield (zero faultAttempts increment, zero error message).
+                      delete t.backgroundWait;
+                      delete t.quantumYield;
+                      t.status = "deferred";
+                      const resumeAt = suspension.nextCheckAt && suspension.nextCheckAt > Date.now()
+                        ? suspension.nextCheckAt
+                        : Date.now() + 3000;
+                      t.nextCheckAt = resumeAt;
+                      t.backoffYield = true;
+                      t.queueReason = suspension.reason || "上游限流或暂不可用，已让出名额静默退避等待重试。";
+                      willPark = true;
+                      wakeAtAfterCommit = resumeAt;
+                    } else if (t.supplementPending) {
+                      // Millisecond race closure: user supplement landed right before parking.
+                      // Keep background jobs alive, skip parking, and requeue immediately.
+                      this.clearRecovery(t);
+                      delete t.backgroundWait;
+                      delete t.quantumYield;
+                      delete t.backoffYield;
+                      t.status = "queued";
+                      t.nextCheckAt = 0;
+                      t.queueReason = "收到用户新指令，跳过挂起立即续做（后台作业保持运行）。";
+                      willPark = true;
+                    } else {
+                      this.clearRecovery(t);
+                      const live: LiveSuspension = { session, token: parkToken || id("w"), wait: suspension };
+                      t.backgroundWait = { token: live.token, session };
+                      t.status = "deferred";
+                      t.nextCheckAt = 0;
+                      t.queueReason = result = "已让出执行名额，后台结果返回后在原会话续做。";
+                      noticeToEmit = await this.store.append(session, { role: "assistant", notice: true, text: result });
+                      liveToRegister = live;
+                      willPark = true;
+                    }
                   } else if (this.absorbStep(t)) {
                     // 这一步已经结束，才吸收期间送到的事件或被错过的一拍。
                     if (!error) this.clearRecovery(t);
@@ -4310,7 +5085,14 @@ export class Employee {
                   run.result = result;
                   run.ended = Date.now();
                 }
-                if (ended(t.status)) {
+                const terminalNow = ended(t.status);
+                const terminalSessions = terminalNow
+                  ? [...new Set([session, t.workSession, t.computerSession, t.backgroundWait?.session].filter((v): v is string => typeof v === "string" && !!v))]
+                  : [];
+                if (terminalNow) {
+                  delete t.backgroundWait;
+                  delete t.quantumYield;
+                  delete t.backoffYield;
                   t.finishedAt = Date.now();
                   if (t.status === "done") {
                     if (Array.isArray(t.recalledMemoryIds)) {
@@ -4337,9 +5119,51 @@ export class Employee {
                     }
                   }
                 }
+                // Register suspension BEFORE deleting busy in the same afterCommit so tick() zombie self-heal has zero race window.
+                this.store.afterCommit(() => {
+                  if (liveToRegister) {
+                    if (this.stopping || this.resetting || this.deleting || s.sleeping) {
+                      liveToRegister.wait.cancel();
+                      this.unpinParkedWorkspace(t.id, liveToRegister.token, false);
+                      this.runtime.cancel(session);
+                      if (session) void this.runtime.cleanupTaskBackground?.([session]);
+                    } else {
+                      this.suspensions.set(t.id, liveToRegister);
+                      const ready = (text?: string) => {
+                        if (this.suspensions.get(t.id) !== liveToRegister) return;
+                        liveToRegister.ready = { text };
+                        this.schedule();
+                      };
+                      void liveToRegister.wait.result.then(ready, () => ready());
+                      if (noticeToEmit) this.runtime.emit("message_end", noticeToEmit, session);
+                    }
+                  } else {
+                    if (parkToken) this.unpinParkedWorkspace(job.id, parkToken, false);
+                    if (suspension && willPark && suspensionKind === "background") {
+                      // Supplement arrived right before parking: stop only observation, keep background jobs alive.
+                      suspension.cancel();
+                    } else if (suspension && !willPark && session) {
+                      // Cooperative yield was aborted/superseded (e.g. sleep/stop/status changed): clear retained RunRuntimeState & background jobs.
+                      void this.runtime.cleanupTaskBackground?.([session]);
+                    }
+                  }
+                  if (terminalNow) {
+                    this.releaseWorkspace(t.id, false, undefined, true);
+                    if (terminalSessions.length) void this.runtime.cleanupTaskBackground?.(terminalSessions);
+                  }
+                  if (wakeAtAfterCommit !== undefined) this.wake(wakeAtAfterCommit);
+                  this.busy.delete(job.id);
+                });
         });
-      } finally { if (!parked) suspension?.cancel(); }
-      if (parked) return;
+        parked = willPark;
+        slept = willSleep;
+      } finally {
+        if (!parked) {
+          if (parkToken) this.unpinParkedWorkspace(job.id, parkToken, false);
+          suspension?.cancel();
+        }
+      }
+      if (parked || slept) return;
       const state = await this.state(), task = state.tasks.find((t) => t.id === job.id);
       if (task && taskTabsFinished(task.status)) this.runtime.taskFinished?.(task.id);
       if (session && task) {

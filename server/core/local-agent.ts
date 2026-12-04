@@ -5,24 +5,80 @@ import {
   BASH_YIELD_SECS,
   appendBashOutput,
   backgroundBashMessage,
+  bashOutputTail,
   consumeBashJob,
   completeBashJob,
   createBashJob,
+  failRemoteBashJobsForInstance,
   formatBashText,
   retainRemoteBashExecution,
+  type BashKillDetailedResult,
 } from "./bash-jobs";
 import { formatMutateText } from "./file-edit";
 import type { Auth, Principal } from "./auth";
 
 export const CLIENT_HEARTBEAT_TIMEOUT = 30000;
 export const CLIENT_RECONNECT_GRACE = 60000;
+export const LOCAL_DATA_PENDING_LIMIT = 16;
+export const LOCAL_CONTROL_PENDING_LIMIT = 8;
+
+export type LocalAgentOp =
+  | "exec"
+  | "exec_poll"
+  | "exec_kill"
+  | "exec_ack"
+  | "exec_yield_now"
+  | "file"
+  | "browser"
+  | "key"
+  | "appuse";
+
+const CONTROL_OPS = new Set<LocalAgentOp>(["exec_kill", "exec_ack", "exec_yield_now"]);
+
+export type AgentCapabilities = {
+  backgroundBash: boolean;
+  bashIdempotentPoll: boolean;
+  adaptiveYield: boolean;
+};
+
+export type LocalAgentHeartbeatUpdates = {
+  supplement?: string;
+  browser?: "local" | "cloud";
+  prefer?: "client" | "cloud";
+};
+
+export type ClientDisconnectEvent = {
+  userId: string;
+  clientId: string;
+  instance: string;
+};
+
+export type ClientDisconnectListener = (event: ClientDisconnectEvent) => void;
+
+export type LocalShellOptions = {
+  /** Override the initial yield window in milliseconds (e.g. from Adaptive Batch Yield or background=true). */
+  yieldMsOverride?: number;
+  /**
+   * Registers a shrink trigger while the initial remote `exec` is in its yield window; calling `shrink(graceMs)`
+   * sends `exec_yield_now` on `adaptiveYield` clients. May return a cleanup callback invoked when `exec` settles.
+   */
+  onShrink?: (shrink: (graceMs: number) => void) => (() => void) | void;
+};
+
+export type LocalShellKillResult = BashKillDetailedResult;
 
 export class LocalAgentUnavailable extends Error {
   constructor(message = "所选客户端连接未能自动恢复，或原执行实例已失效，操作结果不确定。请先检查该客户端的实际结果并修复连接，再回复「继续」；本轮已暂停，不会自动重试操作、切换到其他客户端或改在服务端执行。") {
     super(message);
   }
 }
-type Pending = { resolve: (result: Obj) => void; reject: (error: Error) => void; suspend: () => void; resume: () => void };
+type Pending = {
+  resolve: (result: Obj) => void;
+  reject: (error: Error) => void;
+  suspend: () => void;
+  resume: () => void;
+  control: boolean;
+};
 export type Agent = {
   userId: string;
   clientId: string;
@@ -47,9 +103,19 @@ export type Agent = {
   transport?: { send: (job: Obj) => void; close: () => void };
   /** 登录顺序：仅用于展示与并列连接，不再作为派活依据。 */
   order: number;
-  /** New clients can yield a long exec after 10s and speak exec_poll / exec_kill. */
+  /** Structured capabilities established on hello handshake (never wiped by heartbeats). */
+  capabilities: AgentCapabilities;
+  /** Backward-compatible mirror of capabilities.backgroundBash. */
   backgroundBash?: boolean;
 };
+
+function extractCapabilities(a: Obj): AgentCapabilities {
+  return {
+    backgroundBash: a.backgroundBash === true,
+    bashIdempotentPoll: a.bashIdempotentPoll === true,
+    adaptiveYield: a.adaptiveYield === true,
+  };
+}
 
 export function validateClient(a: Obj) {
   assert(typeof a.instance === "string" && /^[a-f0-9-]{32,36}$/.test(a.instance), "Invalid agent instance");
@@ -65,6 +131,8 @@ export function validateClient(a: Obj) {
   assert(a.loginState === undefined || typeof a.loginState === "boolean", "Invalid client login state");
   assert(a.sshKeys === undefined || typeof a.sshKeys === "boolean", "Invalid client ssh keys");
   assert(a.backgroundBash === undefined || typeof a.backgroundBash === "boolean", "Invalid backgroundBash");
+  assert(a.bashIdempotentPoll === undefined || typeof a.bashIdempotentPoll === "boolean", "Invalid bashIdempotentPoll");
+  assert(a.adaptiveYield === undefined || typeof a.adaptiveYield === "boolean", "Invalid adaptiveYield");
   return clientId;
 }
 
@@ -72,8 +140,14 @@ export function validateClient(a: Obj) {
 export class LocalAgents {
   private agents = new Map<string, Agent>();
   private tickets = new Map<string, { hash: string; instance: string; until: number }>();
+  private disconnectListeners = new Set<ClientDisconnectListener>();
   private seq = 0;
   constructor(private emit: (value: Obj) => void = () => {}) {}
+  /** Register a callback invoked whenever an agent instance permanently disconnects. */
+  onClientDisconnect(listener: ClientDisconnectListener): () => void {
+    this.disconnectListeners.add(listener);
+    return () => { this.disconnectListeners.delete(listener); };
+  }
   ticket(principal: Principal, instance: unknown) {
     assert(typeof instance === "string" && /^[a-f0-9-]{32,36}$/.test(instance), "Invalid agent instance");
     for (const [id, ticket] of this.tickets) if (ticket.until < Date.now()) this.tickets.delete(id);
@@ -124,6 +198,29 @@ export class LocalAgents {
     if (agent.reconnecting) this.disconnect(agent.userId, agent.instance);
     else this.suspend(agent.userId, agent.instance);
   }
+  private refreshLiveness(agent: Agent, transport?: Agent["transport"]) {
+    const recovering = agent.reconnecting, previous = agent.transport;
+    if (transport) agent.transport = transport;
+    // Ping/result refresh without a transport must not clear a suspended recovery:
+    // otherwise reconnecting=false with transport=undefined and every send() fails with
+    // LocalAgentUnavailable while the UI can still list the device during the grace window.
+    if (agent.reconnecting && !agent.transport) return;
+    agent.reconnecting = false;
+    clearTimeout(agent.heartbeat);
+    agent.onlineUntil = Date.now() + CLIENT_HEARTBEAT_TIMEOUT;
+    agent.heartbeat = setTimeout(() => this.suspend(agent.userId, agent.instance), CLIENT_HEARTBEAT_TIMEOUT);
+    agent.heartbeat.unref();
+    if (transport && previous !== transport) try { previous?.close(); } catch {}
+    if (recovering) {
+      this.emit({ type: "clients_changed", targetUser: agent.userId });
+      // Let the socket send readiness before dispatching operations queued during recovery.
+      const resumed = agent;
+      queueMicrotask(() => {
+        if (this.active(resumed.userId, resumed.clientId) === resumed && !resumed.reconnecting)
+          for (const pending of resumed.pending.values()) pending.resume();
+      });
+    }
+  }
   connect(userId: string, a: Obj, transport?: Agent["transport"]) {
     const clientId = validateClient(a), key = userId + ":" + clientId;
     // 不能用 active() 判断：待命设备也要能重连，否则会被当成新设备而撞 instance。
@@ -134,40 +231,69 @@ export class LocalAgents {
     if (!agent) {
       assert(this.list(userId).length < 8, "Too many connected clients");
       assert(![...this.agents.values()].some((item) => item.userId === userId && item.instance === a.instance), "Agent instance already registered");
-      agent = { userId, clientId, name: a.name?.trim() || "客户端 " + clientId.slice(0, 8), instance: a.instance, cwd: a.cwd, platform: a.platform, pending: new Map(), browserLeases: new Set(), onlineUntil: Date.now() + CLIENT_HEARTBEAT_TIMEOUT, transport, order: ++this.seq };
+      const capabilities = extractCapabilities(a);
+      agent = {
+        userId,
+        clientId,
+        name: a.name?.trim() || "客户端 " + clientId.slice(0, 8),
+        instance: a.instance,
+        cwd: a.cwd,
+        platform: a.platform,
+        pending: new Map(),
+        browserLeases: new Set(),
+        onlineUntil: Date.now() + CLIENT_HEARTBEAT_TIMEOUT,
+        transport,
+        order: ++this.seq,
+        capabilities,
+        backgroundBash: capabilities.backgroundBash,
+      };
       this.agents.set(key, agent);
       this.emit({ type: "clients_changed", targetUser: userId });
+    } else {
+      // Never wipe existing capabilities when a heartbeat/reconnect call omits explicit capability booleans.
+      if (typeof a.backgroundBash === "boolean") agent.capabilities.backgroundBash = a.backgroundBash;
+      if (typeof a.bashIdempotentPoll === "boolean") agent.capabilities.bashIdempotentPoll = a.bashIdempotentPoll;
+      if (typeof a.adaptiveYield === "boolean") agent.capabilities.adaptiveYield = a.adaptiveYield;
+      agent.backgroundBash = agent.capabilities.backgroundBash;
     }
     agent.supplement = a.supplement || "";
-    agent.backgroundBash = a.backgroundBash === true;
     // 客户端配置决定浏览器位置；旧客户端不上报时按本机浏览器处理。
     agent.browser = a.browser === "cloud" ? "cloud" : "local";
     agent.loginState = true;
     agent.sshKeys = true;
     const prefer = a.prefer === "cloud" ? "cloud" : "client";
     agent.prefer = prefer;
-    const recovering = agent.reconnecting, previous = agent.transport;
-    if (transport) agent.transport = transport;
-    // Ping/result refresh calls connect() without a transport. That must not clear a suspended
-    // recovery: otherwise reconnecting=false with transport=undefined and every send() fails with
-    // LocalAgentUnavailable while the UI can still list the device during the grace window.
-    if (agent.reconnecting && !agent.transport) return { ok: true };
-    agent.reconnecting = false;
-    clearTimeout(agent.heartbeat);
-    agent.onlineUntil = Date.now() + CLIENT_HEARTBEAT_TIMEOUT;
-    agent.heartbeat = setTimeout(() => this.suspend(userId, a.instance), CLIENT_HEARTBEAT_TIMEOUT);
-    agent.heartbeat.unref();
-    if (transport && previous !== transport) try { previous?.close(); } catch {}
-    if (recovering) {
-      this.emit({ type: "clients_changed", targetUser: userId });
-      // Let the socket send readiness before dispatching operations queued during recovery.
-      const resumed = agent;
-      queueMicrotask(() => {
-        if (this.active(userId, clientId) === resumed && !resumed.reconnecting)
-          for (const pending of resumed.pending.values()) pending.resume();
-      });
-    }
+    this.refreshLiveness(agent, transport);
     return { ok: true };
+  }
+  /**
+   * Heartbeat / result liveness refresh that updates only mutable runtime preferences and transport
+   * liveness, structurally never overwriting `agent.capabilities` or `agent.backgroundBash`.
+   * Returns `false` if the agent instance is no longer registered (e.g., already expired).
+   */
+  touchHeartbeat(
+    userId: string,
+    instance: string,
+    updates?: LocalAgentHeartbeatUpdates,
+    transport?: Agent["transport"],
+  ): boolean {
+    let agent: Agent | undefined;
+    for (const item of this.agents.values()) {
+      if (item.userId === userId && item.instance === instance) {
+        agent = item;
+        break;
+      }
+    }
+    if (!agent) return false;
+    this.expire(agent);
+    if (!this.agents.has(agent.userId + ":" + agent.clientId)) return false;
+    if (updates) {
+      if ("supplement" in updates) agent.supplement = updates.supplement || "";
+      if ("browser" in updates) agent.browser = updates.browser === "cloud" ? "cloud" : "local";
+      if ("prefer" in updates) agent.prefer = updates.prefer === "cloud" ? "cloud" : "client";
+    }
+    this.refreshLiveness(agent, transport);
+    return true;
   }
   result(userId: string, a: Obj) {
     const agent = [...this.agents.values()].find((item) => item.userId === userId && item.instance === a.instance);
@@ -183,13 +309,26 @@ export class LocalAgents {
     if (!agent.transport) throw new LocalAgentUnavailable();
     agent.transport.send(job);
   }
-  request(agent: Agent, op: "exec" | "exec_poll" | "exec_kill" | "file" | "browser" | "key" | "appuse", args: Obj, signal: AbortSignal) {
+  request(
+    agent: Agent,
+    op: LocalAgentOp,
+    args: Obj,
+    signal: AbortSignal,
+    hooks?: { onSent?: () => void },
+  ) {
     if (op === "exec") {
       assert(typeof args.command === "string" && args.command.trim(), "command required");
       assertShellCommand(args.command);
     }
     signal.throwIfAborted();
-    assert(agent.pending.size < 16, "Too many local operations");
+    const isControl = CONTROL_OPS.has(op);
+    let dataCount = 0, controlCount = 0;
+    for (const pending of agent.pending.values()) {
+      if (pending.control) controlCount++;
+      else dataCount++;
+    }
+    if (isControl) assert(controlCount < LOCAL_CONTROL_PENDING_LIMIT, "Too many local control operations");
+    else assert(dataCount < LOCAL_DATA_PENDING_LIMIT, "Too many local operations");
     if (this.active(agent.userId, agent.clientId) !== agent) throw new LocalAgentUnavailable();
     const id = randomUUID();
     return new Promise<Obj>((resolve, reject) => {
@@ -197,9 +336,17 @@ export class LocalAgents {
       // Browser: Nova pickup ≤30s + CDP budget ≤10s, plus margin for slow pages and occasional large-result HTTP upload (Tapd etc.).
       // A too-tight budget used to fire this timer while the socket was healthy, suspend the client
       // as if the link dropped, then surface LocalAgentUnavailable — even when the page later loaded.
+      const execWaitSecs = args.yieldMs
+        ? Math.ceil(Number(args.yieldMs) / 1000)
+        : args.yieldSecs
+          ? Number(args.yieldSecs)
+          : args.background
+            ? 1
+            : Number(args.timeout || 120);
       let remaining = op === "exec"
-        ? ((args.yieldSecs ? args.yieldSecs : args.timeout) + 15) * 1000
-        : op === "exec_poll" ? ((args.wait || 30) + 15) * 1000
+        ? (execWaitSecs + 15) * 1000
+        : op === "exec_poll" ? ((args.wait ?? 30) + 15) * 1000
+        : isControl ? 15000
         : op === "browser" || op === "appuse" ? 180000 : 30000, deadline = 0;
       const finish = (error?: Error, value?: Obj) => {
         if (settled) return;
@@ -231,8 +378,13 @@ export class LocalAgents {
         }, remaining);
         if (sent) return;
         sent = true;
-        try { this.send(agent, { id, op, args }); }
-        catch { this.suspend(agent.userId, agent.instance); }
+        try {
+          if (agent.reconnecting || !agent.transport) throw new LocalAgentUnavailable();
+          agent.transport.send({ id, op, args });
+          hooks?.onSent?.();
+        } catch {
+          this.suspend(agent.userId, agent.instance);
+        }
       };
       const suspend = () => {
         if (!timer) return;
@@ -241,7 +393,7 @@ export class LocalAgents {
         clearTimeout(timer);
         timer = undefined;
       };
-      agent.pending.set(id, { resolve: (r) => finish(undefined, r), reject: (e) => finish(e), suspend, resume });
+      agent.pending.set(id, { resolve: (r) => finish(undefined, r), reject: (e) => finish(e), suspend, resume, control: isControl });
       signal.addEventListener("abort", abort, { once: true });
       resume();
     });
@@ -261,16 +413,22 @@ export class LocalAgents {
     this.emit({ type: "client_suspended", targetUser: userId });
   }
   disconnect(userId: string, instance?: string, transport?: Agent["transport"]) {
-    let changed = false;
+    const removed: ClientDisconnectEvent[] = [];
     for (const [key, agent] of this.agents) {
       if (agent.userId !== userId || (instance && agent.instance !== instance) || (transport && agent.transport !== transport)) continue;
       this.agents.delete(key);
       clearTimeout(agent.heartbeat);
       for (const pending of [...agent.pending.values()]) pending.reject(new LocalAgentUnavailable());
       try { agent.transport?.close(); } catch {}
-      changed = true;
+      removed.push({ userId: agent.userId, clientId: agent.clientId, instance: agent.instance });
     }
-    if (changed) this.emit({ type: "clients_changed", targetUser: userId });
+    for (const event of removed) {
+      failRemoteBashJobsForInstance(event.clientId, event.instance);
+      for (const listener of [...this.disconnectListeners]) {
+        try { listener(event); } catch { /* isolate listener errors */ }
+      }
+    }
+    if (removed.length) this.emit({ type: "clients_changed", targetUser: userId });
   }
   close() {
     this.tickets.clear();
@@ -278,12 +436,27 @@ export class LocalAgents {
   }
 }
 
-export async function localShell(hub: LocalAgents, agent: Agent, cwd: string, a: Obj, signal: AbortSignal, session?: string, emit?: (type: string, data: any) => void) {
+export async function localShell(
+  hub: LocalAgents,
+  agent: Agent,
+  cwd: string,
+  a: Obj,
+  signal: AbortSignal,
+  session?: string,
+  emit?: (type: string, data: any) => void,
+  opts?: LocalShellOptions,
+) {
   assert(typeof a.command === "string" && a.command.trim(), "command required");
   const timeout = a.timeout ?? 120;
   assert(Number.isInteger(timeout) && timeout >= 1 && timeout <= 600, "timeout must be 1–600 seconds");
   const detach = a.detach === true;
-  if (!agent.backgroundBash || !session) {
+  const background = a.background === true;
+  const caps: AgentCapabilities = agent.capabilities ?? {
+    backgroundBash: agent.backgroundBash === true,
+    bashIdempotentPoll: false,
+    adaptiveYield: false,
+  };
+  if (!(caps.backgroundBash || agent.backgroundBash) || !session) {
     const r = await hub.request(agent, "exec", { cwd, command: a.command, timeout }, signal);
     return {
       value: r,
@@ -291,30 +464,91 @@ export async function localShell(hub: LocalAgents, agent: Agent, cwd: string, a:
       error: Number(r.exitCode) !== 0 || !!r.error,
     };
   }
+  const liveAgent = () => {
+    const live = hub.active(agent.userId, agent.clientId);
+    if (!live || live.instance !== agent.instance) throw new LocalAgentUnavailable();
+    return live;
+  };
+  let remoteJobId = "";
   const job = createBashJob({
     session,
     waitable: !detach,
     timeoutSecs: timeout,
-    kill: () => localShellKill(hub, agent, String(job.id), AbortSignal.timeout(15000)),
-    pollRemote: (waitSecs, pollSignal) => localShellPoll(hub, agent, String(job.id), waitSecs, pollSignal || signal),
+    clientId: agent.clientId,
+    clientInstance: agent.instance,
+    kill: () => localShellKill(hub, liveAgent(), remoteJobId, AbortSignal.timeout(15000)),
+    killDetailed: () => localShellKillDetailed(hub, liveAgent(), remoteJobId, AbortSignal.timeout(15000)),
+    pollRemote: (waitSecs, pollSignal) => localShellPoll(hub, liveAgent(), remoteJobId, waitSecs, pollSignal || signal),
   });
+  remoteJobId = job.remoteJobId;
+
+  const execArgs: Obj = { cwd, command: a.command, timeout, jobId: remoteJobId, detach };
+  if (detach) {
+    execArgs.yieldSecs = 1;
+  } else if (background) {
+    if (caps.bashIdempotentPoll) {
+      execArgs.background = true;
+      execArgs.yieldMs = opts?.yieldMsOverride != null
+        ? Math.max(50, Math.min(timeout * 1000, Math.round(opts.yieldMsOverride)))
+        : 200;
+    } else {
+      // Legacy clients (backgroundBash && !bashIdempotentPoll): NEVER pass yieldSecs: 0 (degrades to sync!).
+      execArgs.yieldSecs = 1;
+    }
+  } else if (opts?.yieldMsOverride != null) {
+    if (caps.bashIdempotentPoll || caps.adaptiveYield) {
+      execArgs.yieldMs = Math.max(50, Math.min(timeout * 1000, Math.round(opts.yieldMsOverride)));
+    } else {
+      execArgs.yieldSecs = Math.max(1, Math.min(timeout, Math.ceil(opts.yieldMsOverride / 1000)));
+    }
+  } else {
+    execArgs.yieldSecs = Math.min(timeout, BASH_YIELD_SECS);
+  }
+
+  let transmitted = false;
+  let execSettled = false;
+  let shrinkSent = false;
+  const cleanupShrink = opts?.onShrink?.((graceMs: number) => {
+    if (execSettled || shrinkSent || !caps.adaptiveYield) return;
+    shrinkSent = true;
+    const live = hub.active(agent.userId, agent.clientId);
+    if (!live || live.instance !== agent.instance) return;
+    void localShellYieldNow(hub, live, remoteJobId, graceMs, AbortSignal.timeout(5000)).catch(() => {});
+  });
+
   let r: Obj;
   try {
-    r = await hub.request(agent, "exec", { cwd, command: a.command, timeout, yieldSecs: detach ? 1 : Math.min(timeout, BASH_YIELD_SECS), jobId: String(job.id), detach }, signal);
+    r = await hub.request(agent, "exec", execArgs, signal, {
+      onSent: () => { transmitted = true; },
+    });
   } catch (error) {
-    // The request may have reached the client even if no launch result came back.
-    retainRemoteBashExecution(job);
+    // Only retain workspace execution lock when the exec RPC was actually transmitted to a still-live instance.
+    if (transmitted && !job.disconnected && hub.active(agent.userId, agent.clientId)?.instance === agent.instance) {
+      retainRemoteBashExecution(job);
+    }
     consumeBashJob(job);
     throw error;
+  } finally {
+    execSettled = true;
+    if (typeof cleanupShrink === "function") cleanupShrink();
   }
+
   if (r.running) {
+    if (caps.bashIdempotentPoll) {
+      job.ackRemote = () => {
+        const live = hub.active(agent.userId, agent.clientId);
+        if (!live || live.instance !== agent.instance) return;
+        return localShellAck(hub, live, remoteJobId, AbortSignal.timeout(10000)).then(() => {}, () => {});
+      };
+    }
     retainRemoteBashExecution(job);
     appendBashOutput(job, String(r.output || ""), !!r.truncated);
-    const message = backgroundBashMessage(job.id, timeout, detach, String(r.output || "").slice(-4000));
+    const message = backgroundBashMessage(job.id, timeout, detach, bashOutputTail(job, 4000), background && !detach);
     return {
       value: {
         jobId: job.id,
         running: true,
+        ...(detach ? { detached: true } : {}),
         output: r.output,
         truncated: r.truncated,
         message,
@@ -331,12 +565,36 @@ export async function localShell(hub: LocalAgents, agent: Agent, cwd: string, a:
   };
 }
 export async function localShellPoll(hub: LocalAgents, agent: Agent, jobId: string, wait: number, signal: AbortSignal) {
-  const r = await hub.request(agent, "exec_poll", { jobId, wait }, signal);
+  // Legacy clients map `wait < 1` to 30s; clamp 0 -> 1 on legacy clients while passing 0 for instant peek on new clients.
+  const effectiveWait = wait <= 0
+    ? (agent.capabilities?.bashIdempotentPoll ? 0 : 1)
+    : wait;
+  const r = await hub.request(agent, "exec_poll", { jobId, wait: effectiveWait }, signal);
   return { running: !!r.running, output: r.output as string | undefined, truncated: !!r.truncated, exitCode: r.exitCode as number | undefined, error: r.error ? String(r.error) : undefined };
 }
-export async function localShellKill(hub: LocalAgents, agent: Agent, jobId: string, signal: AbortSignal) {
+export async function localShellKillDetailed(hub: LocalAgents, agent: Agent, jobId: string, signal: AbortSignal): Promise<LocalShellKillResult> {
   const result = await hub.request(agent, "exec_kill", { jobId }, signal);
-  return !result.running && typeof result.exitCode === "number";
+  const alreadyGone = result.alreadyGone === true;
+  const confirmed = alreadyGone || (!result.running && typeof result.exitCode === "number");
+  return {
+    confirmed,
+    alreadyGone,
+    exitCode: typeof result.exitCode === "number" ? result.exitCode : undefined,
+    output: typeof result.output === "string" ? result.output : undefined,
+    truncated: !!result.truncated,
+    error: result.error ? String(result.error) : undefined,
+  };
+}
+export async function localShellKill(hub: LocalAgents, agent: Agent, jobId: string, signal: AbortSignal) {
+  const result = await localShellKillDetailed(hub, agent, jobId, signal);
+  return result.confirmed;
+}
+export async function localShellAck(hub: LocalAgents, agent: Agent, jobId: string, signal = AbortSignal.timeout(10000)) {
+  return await hub.request(agent, "exec_ack", { jobId }, signal);
+}
+export async function localShellYieldNow(hub: LocalAgents, agent: Agent, jobId: string, graceMs: number, signal = AbortSignal.timeout(5000)) {
+  const clamped = Math.max(50, Math.min(600_000, Math.round(graceMs)));
+  return await hub.request(agent, "exec_yield_now", { jobId, graceMs: clamped }, signal);
 }
 export async function localRead(hub: LocalAgents, agent: Agent, cwd: string, path: string, signal: AbortSignal, workspaceOnly = false) {
   const r = await hub.request(agent, "file", { op: workspaceOnly ? "read_workspace" : "read", cwd, path }, signal);

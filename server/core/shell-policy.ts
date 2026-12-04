@@ -136,7 +136,7 @@ const ALWAYS_MUTATING_CMDS = new Set([
   "remove-item", "ri", "del", "erase", "rd", "move-item", "mi", "copy-item", "cpi",
   "new-item", "ni", "set-content", "sc", "add-content", "ac", "out-file",
   "clear-content", "clc", "rename-item", "rni", "expand-archive", "compress-archive",
-  "robocopy", "xcopy",
+  "xcopy",
 ]);
 const BUILD_TOOL_CMDS = new Set([
   "make", "cmake", "ninja", "mvn", "gradle", "gradlew", "./gradlew", "bazel", "msbuild",
@@ -164,14 +164,37 @@ function isSimpleFlagOnly(args: string[]): boolean {
 }
 
 /**
+ * Robocopy is read-only ONLY when `/L` (list-only dry run) is present AND no log-writing switch
+ * (`/LOG:`, `/LOG+:`, `/UNILOG:`, `/UNILOG+:`) or `/SAVE:` job-file switch is passed.
+ * (Output redirections such as `> out.txt` are already rejected by `parseShellSegmentsForWriteCheck`.)
+ */
+export function isMutatingRobocopy(args: string[]): boolean {
+  let listOnly = false;
+  for (const raw of args) {
+    const lower = raw.toLowerCase();
+    if (lower === "/l") {
+      listOnly = true;
+      continue;
+    }
+    if (/^\/(?:uni)?log\+?(?::|$)/.test(lower) || /^\/save(?::|$)/.test(lower)) {
+      return true;
+    }
+  }
+  return !listOnly;
+}
+
+/**
  * Quote-aware splitter that splits a shell command into pipeline/list/subshell segments while
  * detecting non-null output redirections (returns null when a mutating redirect is found).
  * Supports shell control flow (`for`/`while`/`if`), subshells, and `$(...)` command substitutions
  * by splitting their inner commands into segments so mutating commands inside them are still caught.
+ * When `opts.windows` is true, PowerShell backtick escapes (`` `t ``, `` `n ``, `` `" ``, line continuations)
+ * inside and outside double quotes are treated as escape characters rather than POSIX command substitution.
  */
-function parseShellSegmentsForWriteCheck(command: string): string[][] | null {
+export function parseShellSegmentsForWriteCheck(command: string, opts?: { windows?: boolean }): string[][] | null {
   const s = command.trim();
   if (!s) return [];
+  const windows = !!opts?.windows;
   const segments: string[][] = [];
   let tokens: string[] = [];
   let buf = "";
@@ -200,7 +223,12 @@ function parseShellSegmentsForWriteCheck(command: string): string[][] | null {
       continue;
     }
     if (quote === '"') {
-      if (ch === "\\" && i + 1 < s.length) {
+      if (windows) {
+        if (ch === "`" && i + 1 < s.length) {
+          buf += s[++i];
+          continue;
+        }
+      } else if (ch === "\\" && i + 1 < s.length) {
         buf += s[++i];
         continue;
       }
@@ -214,10 +242,10 @@ function parseShellSegmentsForWriteCheck(command: string): string[][] | null {
           if (innerQ === "'") {
             if (c === "'") innerQ = "";
           } else if (innerQ === '"') {
-            if (c === "\\" && j + 1 < s.length) { j += 2; continue; }
+            if ((windows ? c === "`" : c === "\\") && j + 1 < s.length) { j += 2; continue; }
             if (c === '"') innerQ = "";
           } else {
-            if (c === "\\" && j + 1 < s.length) { j += 2; continue; }
+            if ((windows ? c === "`" : c === "\\") && j + 1 < s.length) { j += 2; continue; }
             if (c === "'" || c === '"') innerQ = c;
             else if (c === "(") depth++;
             else if (c === ")") depth--;
@@ -226,17 +254,17 @@ function parseShellSegmentsForWriteCheck(command: string): string[][] | null {
         }
         if (depth === 0) {
           const inner = s.slice(i + 2, j - 1);
-          const nested = parseShellSegmentsForWriteCheck(inner);
+          const nested = parseShellSegmentsForWriteCheck(inner, opts);
           if (!nested) return null;
           segments.push(...nested);
           i = j - 1;
           continue;
         }
       }
-      if (ch === "`") {
+      if (!windows && ch === "`") {
         const end = s.indexOf("`", i + 1);
         if (end > i) {
-          const nested = parseShellSegmentsForWriteCheck(s.slice(i + 1, end));
+          const nested = parseShellSegmentsForWriteCheck(s.slice(i + 1, end), opts);
           if (!nested) return null;
           segments.push(...nested);
           i = end;
@@ -249,7 +277,24 @@ function parseShellSegmentsForWriteCheck(command: string): string[][] | null {
     }
 
     // Outside quotes
-    if (ch === "\\" && i + 1 < s.length) {
+    if (windows) {
+      if (ch === "`" && i + 1 < s.length) {
+        // PowerShell line continuation joins the next line into the same command segment.
+        if (s[i + 1] === "\r" && s[i + 2] === "\n") {
+          flushToken();
+          i += 2;
+          continue;
+        }
+        if (s[i + 1] === "\n") {
+          flushToken();
+          i += 1;
+          continue;
+        }
+        inToken = true;
+        buf += s[++i];
+        continue;
+      }
+    } else if (ch === "\\" && i + 1 < s.length) {
       inToken = true;
       buf += s[++i];
       continue;
@@ -259,10 +304,10 @@ function parseShellSegmentsForWriteCheck(command: string): string[][] | null {
       inToken = true;
       continue;
     }
-    if (ch === "`") {
+    if (!windows && ch === "`") {
       const end = s.indexOf("`", i + 1);
       if (end > i) {
-        const nested = parseShellSegmentsForWriteCheck(s.slice(i + 1, end));
+        const nested = parseShellSegmentsForWriteCheck(s.slice(i + 1, end), opts);
         if (!nested) return null;
         segments.push(...nested);
         i = end;
@@ -431,6 +476,7 @@ function isMutatingSegment(rawTokens: string[]): boolean {
   const args = tokens.slice(1);
 
   if (ALWAYS_MUTATING_CMDS.has(cmd)) return true;
+  if (cmd === "robocopy" || cmd === "robocopy.exe") return isMutatingRobocopy(args);
 
   if (cmd === "xargs") {
     let i = 0;
@@ -542,8 +588,8 @@ function isMutatingSegment(rawTokens: string[]): boolean {
 
 // Loose write-blacklist check: returns true (no workspace lock needed) unless the command
 // contains an explicit output redirection or known file-mutating / git-write / build command.
-export function isReadOnlyShellProbe(command: string): boolean {
-  const segments = parseShellSegmentsForWriteCheck(command);
+export function isReadOnlyShellProbe(command: string, opts?: { windows?: boolean }): boolean {
+  const segments = parseShellSegmentsForWriteCheck(command, opts);
   if (!segments) return false;
   return !segments.some((seg) => isMutatingSegment(seg));
 }

@@ -103,6 +103,9 @@ func (a *Agent) saveCredential(origin string, proof loginProof) (ServerCredentia
 		key := origin + "\x00" + userID
 		if connection := a.direct[key]; connection != nil {
 			connection.cancel()
+			if connection.jobs != nil {
+				go connection.jobs.close()
+			}
 			delete(a.direct, key)
 		}
 	}
@@ -275,7 +278,7 @@ func (a *Agent) connectBackend(ctx context.Context, saved ServerCredential, conn
 	rules := append([]string{}, connection.jobs.relayRules...)
 	connection.jobs.mu.Unlock()
 	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	if conn.WriteJSON(map[string]any{"type": "hello", "instance": connection.instance, "clientId": clientID, "supplement": supplement, "browser": browser, "loginState": true, "sshKeys": true, "relay": rules, "relayOn": true, "name": name, "cwd": cwd, "platform": runtime.GOOS, "arch": runtime.GOARCH, "version": clientVersion, "autoUpdate": true, "resume": true, "backgroundBash": true}) != nil {
+	if conn.WriteJSON(map[string]any{"type": "hello", "instance": connection.instance, "clientId": clientID, "supplement": supplement, "browser": browser, "loginState": true, "sshKeys": true, "relay": rules, "relayOn": true, "name": name, "cwd": cwd, "platform": runtime.GOOS, "arch": runtime.GOARCH, "version": clientVersion, "autoUpdate": true, "resume": true, "backgroundBash": true, "bashIdempotentPoll": true, "adaptiveYield": true}) != nil {
 		a.connectionStatus(connection, connectionStatus{Code: "backend_network"})
 		return true, false
 	}
@@ -343,36 +346,99 @@ type localJob struct {
 }
 
 // Results larger than this go over HTTP so a big file read never holds the socket (and its heartbeat) for seconds.
-// Keep aligned with the server's CLIENT_SOCKET_LIMIT (1 MiB): viewport screenshots often land between
-// 256 KiB and 1 MiB; forcing those through HTTP made "连接仍正常" browser timeouts common when the
-// reverse proxy rejected the body or the uplink was slow, even though the uplink itself was fine.
-const inlineResultLimit = 1 << 20
+// Keep safely below the server's CLIENT_SOCKET_LIMIT (1 MiB) to leave room for the JSON channel envelope
+// ({"channel":...,"message":...}) and prevent HTTP 413 rejections.
+const (
+	inlineResultLimit  = (1 << 20) - 8192
+	seenRingCapacity   = 4096
+	earlyCancelTTL     = 60 * time.Second
+	earlyCancelMaxSize = 256
+	maxRunningDataOps  = 16
+	maxRunningCtrlOps  = 16
+	maxRetainedTasks   = 80
+)
+
+type seenRing struct {
+	cap   int
+	set   map[string]struct{}
+	order []string
+	pos   int
+}
+
+func newSeenRing(capacity int) *seenRing {
+	if capacity <= 0 {
+		capacity = seenRingCapacity
+	}
+	return &seenRing{
+		cap:   capacity,
+		set:   make(map[string]struct{}, capacity),
+		order: make([]string, 0, capacity),
+	}
+}
+
+func (r *seenRing) Has(id string) bool {
+	_, ok := r.set[id]
+	return ok
+}
+
+func (r *seenRing) Add(id string) {
+	if _, ok := r.set[id]; ok {
+		return
+	}
+	if len(r.order) < r.cap {
+		r.order = append(r.order, id)
+	} else {
+		delete(r.set, r.order[r.pos])
+		r.order[r.pos] = id
+		r.pos = (r.pos + 1) % r.cap
+	}
+	r.set[id] = struct{}{}
+}
+
+func (r *seenRing) Len() int {
+	return len(r.set)
+}
+
+func isControlOp(op string) bool {
+	return op == "exec_kill" || op == "exec_ack" || op == "exec_yield_now"
+}
 
 type jobRunner struct {
-	running      int
-	ctx          context.Context
-	mu           sync.Mutex
-	conn         *Conn
-	tasks        map[string]*localJob
-	resumable    bool
-	sessionBusy  bool
-	supplement   string
-	browser      string
-	loginState   *bool
-	sshKeys      *bool
-	lastActivity time.Time
-	updateReady  chan bool
-	recovery     *time.Timer
-	upload       func(context.Context, []byte) error
-	relayRules   []string
-	relayOn      bool
-	relay        func(context.Context, job)
-	relayCancel  context.CancelFunc
-	onRuntime    func(RuntimeView)
+	running        int
+	runningData    int
+	runningCtrl    int
+	ctx            context.Context
+	mu             sync.Mutex
+	conn           *Conn
+	tasks          map[string]*localJob
+	bash           *bashJobStore
+	earlyCancelled map[string]time.Time
+	resumable      bool
+	sessionBusy    bool
+	supplement     string
+	browser        string
+	loginState     *bool
+	sshKeys        *bool
+	lastActivity   time.Time
+	updateReady    chan bool
+	recovery       *time.Timer
+	upload         func(context.Context, []byte) error
+	relayRules     []string
+	relayOn        bool
+	relay          func(context.Context, job)
+	relayCancel    context.CancelFunc
+	onRuntime      func(RuntimeView)
 }
 
 func newJobRunner(ctx context.Context, resumable bool) *jobRunner {
-	return &jobRunner{ctx: ctx, tasks: make(map[string]*localJob), resumable: resumable, lastActivity: time.Now()}
+	return &jobRunner{
+		ctx:            ctx,
+		tasks:          make(map[string]*localJob),
+		bash:           newBashJobStore(),
+		earlyCancelled: make(map[string]time.Time),
+		resumable:      resumable,
+		lastActivity:   time.Now(),
+	}
 }
 func runJobs(parent context.Context, conn *Conn) {
 	ctx, cancel := context.WithCancel(parent)
@@ -382,16 +448,25 @@ func runJobs(parent context.Context, conn *Conn) {
 }
 func (runner *jobRunner) close() {
 	runner.mu.Lock()
-	defer runner.mu.Unlock()
 	if runner.recovery != nil {
 		runner.recovery.Stop()
+		runner.recovery = nil
 	}
 	for _, task := range runner.tasks {
-		task.cancel()
+		if task.cancel != nil {
+			task.cancel()
+		}
 	}
 	localChrome.releaseConnection(runner.ctx)
-	if runner.relayCancel != nil {
-		runner.relayCancel()
+	relayCancel := runner.relayCancel
+	bash := runner.bash
+	runner.mu.Unlock()
+
+	if relayCancel != nil {
+		relayCancel()
+	}
+	if bash != nil {
+		bash.killAll(2 * time.Second)
 	}
 }
 func (runner *jobRunner) suspend(conn *Conn) {
@@ -412,47 +487,112 @@ func (runner *jobRunner) suspend(conn *Conn) {
 		var timer *time.Timer
 		timer = time.AfterFunc(reconnectGrace, func() {
 			runner.mu.Lock()
-			defer runner.mu.Unlock()
 			if runner.recovery != timer || runner.conn != nil {
+				runner.mu.Unlock()
 				return
 			}
 			for _, task := range runner.tasks {
-				task.cancel()
+				if task.cancel != nil {
+					task.cancel()
+				}
 			}
 			localChrome.releaseConnection(runner.ctx)
+			bash := runner.bash
+			runner.mu.Unlock()
+			if bash != nil {
+				bash.killAll(2 * time.Second)
+			}
 		})
 		runner.recovery = timer
 	}
 }
+
+func writeConnRaw(conn *Conn, data []byte) {
+	if conn == nil || len(data) == 0 {
+		return
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if conn.WriteMessage(TextMessage, data) != nil {
+		_ = conn.Close()
+	}
+}
+
+func writeConnJSON(conn *Conn, value any) {
+	data, err := json.Marshal(value)
+	if err == nil {
+		writeConnRaw(conn, data)
+	}
+}
+
+// write snapshots runner.conn under runner.mu and performs the blocking network write outside the lock.
 func (runner *jobRunner) write(value any) {
 	data, err := json.Marshal(value)
 	if err == nil {
 		runner.writeRaw(data)
 	}
 }
+
+// writeRaw snapshots runner.conn under runner.mu and performs the blocking network write outside the lock.
 func (runner *jobRunner) writeRaw(data []byte) {
-	if runner.conn == nil {
-		return
-	}
-	_ = runner.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	if runner.conn.WriteMessage(TextMessage, data) != nil {
-		_ = runner.conn.Close()
-	}
+	runner.mu.Lock()
+	conn := runner.conn
+	runner.mu.Unlock()
+	writeConnRaw(conn, data)
 }
 
-// deliver sends a finished result; the caller holds runner.mu. Large results are posted outside the lock.
-func (runner *jobRunner) deliver(id string, task *localJob) {
+func (runner *jobRunner) recordEarlyCancelLocked(id string) {
+	if runner.earlyCancelled == nil {
+		runner.earlyCancelled = make(map[string]time.Time)
+	}
+	now := time.Now()
+	for k, exp := range runner.earlyCancelled {
+		if !exp.After(now) {
+			delete(runner.earlyCancelled, k)
+		}
+	}
+	for len(runner.earlyCancelled) >= earlyCancelMaxSize {
+		var oldestID string
+		var oldestExp time.Time
+		for k, exp := range runner.earlyCancelled {
+			if oldestID == "" || exp.Before(oldestExp) {
+				oldestID = k
+				oldestExp = exp
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(runner.earlyCancelled, oldestID)
+	}
+	runner.earlyCancelled[id] = now.Add(earlyCancelTTL)
+}
+
+func (runner *jobRunner) consumeEarlyCancelLocked(id string) bool {
+	if runner.earlyCancelled == nil {
+		return false
+	}
+	exp, ok := runner.earlyCancelled[id]
+	if !ok {
+		return false
+	}
+	delete(runner.earlyCancelled, id)
+	return exp.After(time.Now())
+}
+
+// deliverLocked prepares delivery of a finished result while the caller holds runner.mu.
+// If an inline socket write is required, it returns (conn, data) for the caller to send AFTER releasing runner.mu.
+// Large or retried results are posted over HTTP in a background goroutine outside runner.mu.
+func (runner *jobRunner) deliverLocked(id string, task *localJob) (*Conn, []byte) {
 	task.attempts++
 	if (task.attempts == 1 && len(task.result) <= inlineResultLimit) || runner.upload == nil {
-		runner.writeRaw(task.result)
-		return
+		return runner.conn, task.result
 	}
 	upload, data := runner.upload, task.result
 	go func() {
 		err := upload(runner.ctx, data)
 		runner.mu.Lock()
-		defer runner.mu.Unlock()
 		if runner.tasks[id] != task {
+			runner.mu.Unlock()
 			return
 		}
 		if err != nil {
@@ -461,7 +601,9 @@ func (runner *jobRunner) deliver(id string, task *localJob) {
 			// "连接仍正常". Settle on the uplink when possible; payloads above the socket limit
 			// must become a small error (rewriting the full body would close the connection).
 			fmt.Fprintln(os.Stderr, "vega-local result upload failed:", err)
-			if runner.conn == nil {
+			conn := runner.conn
+			if conn == nil {
+				runner.mu.Unlock()
 				return // retain for resume
 			}
 			payload := data
@@ -474,16 +616,24 @@ func (runner *jobRunner) deliver(id string, task *localJob) {
 					},
 				})
 			}
-			runner.writeRaw(payload)
 			if !runner.resumable {
 				delete(runner.tasks, id)
 			}
+			runner.mu.Unlock()
+			writeConnRaw(conn, payload)
 			return
 		}
 		delete(runner.tasks, id)
+		runner.mu.Unlock()
 	}()
+	return nil, nil
 }
 func (runner *jobRunner) run(conn *Conn, pending, leases []string) {
+	type outboundFrame struct {
+		conn *Conn
+		data []byte
+	}
+	var resend []outboundFrame
 	runner.mu.Lock()
 	if runner.recovery != nil {
 		runner.recovery.Stop()
@@ -498,14 +648,21 @@ func (runner *jobRunner) run(conn *Conn, pending, leases []string) {
 		}
 		for id, task := range runner.tasks {
 			if !wanted[id] {
-				task.cancel()
+				if task.cancel != nil {
+					task.cancel()
+				}
 				delete(runner.tasks, id)
 			} else if task.result != nil {
-				runner.deliver(id, task)
+				if c, data := runner.deliverLocked(id, task); c != nil && len(data) > 0 {
+					resend = append(resend, outboundFrame{conn: c, data: data})
+				}
 			}
 		}
 	}
 	runner.mu.Unlock()
+	for _, frame := range resend {
+		writeConnRaw(frame.conn, frame.data)
+	}
 	defer runner.suspend(conn)
 	ctx, cancel := context.WithCancel(runner.ctx)
 	defer cancel()
@@ -517,22 +674,25 @@ func (runner *jobRunner) run(conn *Conn, pending, leases []string) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				var message map[string]any
 				runner.mu.Lock()
 				if runner.conn == conn {
-					message := map[string]any{"type": "ping", "supplement": runner.supplement, "loginState": true, "sshKeys": true, "relayOn": true}
+					message = map[string]any{"type": "ping", "supplement": runner.supplement, "loginState": true, "sshKeys": true, "relayOn": true}
 					if runner.browser != "" {
 						message["browser"] = runner.browser
 					}
 					if runner.relay != nil {
-						message["relay"] = runner.relayRules
+						message["relay"] = append([]string{}, runner.relayRules...)
 					}
-					runner.write(message)
 				}
 				runner.mu.Unlock()
+				if message != nil {
+					writeConnJSON(conn, message)
+				}
 			}
 		}
 	}()
-	seen := map[string]bool{}
+	seen := newSeenRing(seenRingCapacity)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 		var request job
@@ -547,7 +707,8 @@ func (runner *jobRunner) run(conn *Conn, pending, leases []string) {
 			relay := runner.relay
 			runner.mu.Unlock()
 			if relay != nil {
-				go relay(ctx, request)
+				// Use runner.ctx (not per-SSE ctx) so transient SSE reconnects keep live NetworkRelay tunnels up.
+				go relay(runner.ctx, request)
 			}
 			continue
 		}
@@ -589,6 +750,33 @@ func (runner *jobRunner) run(conn *Conn, pending, leases []string) {
 			}
 			continue
 		}
+		// Fire-and-forget Lane 0 control frames (without RPC UUID) are accepted alongside standard RPC ops.
+		if request.Type == "exec_yield_now" {
+			jobID, graceMs := request.JobID, request.GraceMs
+			if jobID == "" && len(request.Args) > 0 {
+				var req execYieldNowReq
+				if json.Unmarshal(request.Args, &req) == nil {
+					jobID, graceMs = req.JobID, req.GraceMs
+				}
+			}
+			if jobID != "" && runner.bash != nil {
+				runner.bash.yieldNow(jobID, graceMs)
+			}
+			continue
+		}
+		if request.Type == "exec_ack" {
+			jobID := request.JobID
+			if jobID == "" && len(request.Args) > 0 {
+				var req execAckReq
+				if json.Unmarshal(request.Args, &req) == nil {
+					jobID = req.JobID
+				}
+			}
+			if jobID != "" && runner.bash != nil {
+				runner.bash.ack(jobID)
+			}
+			continue
+		}
 		if len(request.ID) != 36 {
 			return
 		}
@@ -603,43 +791,71 @@ func (runner *jobRunner) run(conn *Conn, pending, leases []string) {
 		}
 		if request.Op == "cancel" {
 			if task := runner.tasks[request.ID]; task != nil {
-				task.cancel()
+				if task.cancel != nil {
+					task.cancel()
+				}
+			} else {
+				runner.recordEarlyCancelLocked(request.ID)
 			}
 			runner.mu.Unlock()
 			continue
 		}
-		if seen[request.ID] || runner.tasks[request.ID] != nil || len(runner.tasks) >= 16 || len(seen) >= 4096 {
+		ctrl := isControlOp(request.Op)
+		overCap := len(runner.tasks) >= maxRetainedTasks || (ctrl && runner.runningCtrl >= maxRunningCtrlOps) || (!ctrl && runner.runningData >= maxRunningDataOps)
+		if seen.Has(request.ID) || runner.tasks[request.ID] != nil || overCap {
 			runner.mu.Unlock()
 			return
 		}
-		seen[request.ID] = true
+		seen.Add(request.ID)
 		taskCtx, stop := context.WithCancel(runner.ctx)
+		if runner.consumeEarlyCancelLocked(request.ID) {
+			stop()
+		}
 		task := &localJob{cancel: stop}
 		runner.tasks[request.ID] = task
 		runner.running++
+		if ctrl {
+			runner.runningCtrl++
+		} else {
+			runner.runningData++
+		}
+		bashStore := runner.bash
 		runner.mu.Unlock()
-		go func(request job) {
+		go func(request job, ctrl bool, bashStore *bashJobStore) {
 			var result map[string]any
-			if request.Op == "browser" {
+			if taskCtx.Err() != nil {
+				if request.Op == "exec" {
+					result = map[string]any{"output": "", "truncated": false, "exitCode": -1, "error": "Cancelled/timeout"}
+				} else {
+					result = failure("Cancelled/timeout")
+				}
+			} else if request.Op == "browser" {
 				result = localChrome.execute(runner.ctx, taskCtx, request)
 			} else {
-				result = execute(taskCtx, request)
+				result = executeWithStore(taskCtx, request, bashStore)
 			}
 			stop()
+			var outConn *Conn
+			var outData []byte
 			runner.mu.Lock()
-			defer runner.mu.Unlock()
 			runner.running--
+			if ctrl {
+				runner.runningCtrl--
+			} else {
+				runner.runningData--
+			}
 			runner.lastActivity = time.Now()
-			if runner.tasks[request.ID] != task {
-				return
+			if runner.tasks[request.ID] == task {
+				// Keep only results, never inputs: reconnecting must not replay an operation.
+				task.result, _ = json.Marshal(map[string]any{"type": "result", "id": request.ID, "result": result})
+				outConn, outData = runner.deliverLocked(request.ID, task)
+				if !runner.resumable {
+					delete(runner.tasks, request.ID)
+				}
 			}
-			// Keep only results, never inputs: reconnecting must not replay an operation.
-			task.result, _ = json.Marshal(map[string]any{"type": "result", "id": request.ID, "result": result})
-			runner.deliver(request.ID, task)
-			if !runner.resumable {
-				delete(runner.tasks, request.ID)
-			}
-		}(request)
+			runner.mu.Unlock()
+			writeConnRaw(outConn, outData)
+		}(request, ctrl, bashStore)
 	}
 }
 

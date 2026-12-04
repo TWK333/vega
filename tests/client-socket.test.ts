@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Auth } from "../server/core/auth";
 import { Store } from "../server/core/store";
-import { CLIENT_HEARTBEAT_TIMEOUT, CLIENT_RECONNECT_GRACE, LocalAgents, LocalAgentUnavailable } from "../server/core/local-agent";
+import { CLIENT_HEARTBEAT_TIMEOUT, CLIENT_RECONNECT_GRACE, LocalAgents, LocalAgentUnavailable, localShell } from "../server/core/local-agent";
+import { completeBashJob, bashJob, resetBashJobs } from "../server/core/bash-jobs";
 import { ClientSockets, MIN_CLIENT_VERSION } from "../server/core/client-socket";
 import { NetworkRelay } from "../server/core/network-relay";
 import type { SendOptions, Wire } from "../server/core/sse";
@@ -564,4 +565,147 @@ test("going offline hands over while the client is still connected, then closes"
   assert.equal(socket.messages.at(-1).type, "offline_ready");
   assert.equal(socket.closed.length, 1);
   assert.equal(f.hub.active(owner, details.clientId), undefined);
+});
+
+test("hello capabilities (backgroundBash, bashIdempotentPoll, adaptiveYield) survive ping, result, and expiry rebuild", async (t) => {
+  const f = await fixture(t), paired = await f.sockets.pair({ ticket: f.ticket(), clientId: details.clientId });
+  const owner = f.login.principal.user.id, socket = f.peer(paired.deviceToken);
+  await f.sockets.open(socket);
+  await f.sockets.message(socket.id, {
+    type: "hello",
+    ...details,
+    resume: true,
+    backgroundBash: true,
+    bashIdempotentPoll: true,
+    adaptiveYield: true,
+  });
+  const agent = f.hub.active(owner, details.clientId)!;
+  assert.equal(agent.backgroundBash, true);
+  assert.deepEqual(agent.capabilities, {
+    backgroundBash: true,
+    bashIdempotentPoll: true,
+    adaptiveYield: true,
+  });
+
+  // 1. Plain ping (without capability fields) must NOT wipe backgroundBash or capabilities.
+  await f.sockets.message(socket.id, { type: "ping", supplement: "updated note" });
+  assert.equal(agent.backgroundBash, true);
+  assert.deepEqual(agent.capabilities, {
+    backgroundBash: true,
+    bashIdempotentPoll: true,
+    adaptiveYield: true,
+  });
+
+  // 2. Tool result refresh must NOT wipe backgroundBash or capabilities.
+  const pending = f.hub.request(agent, "file", { op: "read", path: "a.txt" }, new AbortController().signal);
+  const rpc = socket.messages.at(-1);
+  await f.sockets.message(socket.id, { type: "result", id: rpc.id, result: { ok: true } });
+  assert.deepEqual(await pending, { ok: true });
+  assert.equal(agent.backgroundBash, true);
+  assert.deepEqual(agent.capabilities, {
+    backgroundBash: true,
+    bashIdempotentPoll: true,
+    adaptiveYield: true,
+  });
+
+  // 3. Ping attempting to pass false capability flags cannot mutate immutable hello capabilities.
+  await f.sockets.message(socket.id, { type: "ping", backgroundBash: false, bashIdempotentPoll: false, adaptiveYield: false });
+  assert.equal(agent.backgroundBash, true);
+  assert.deepEqual(agent.capabilities, {
+    backgroundBash: true,
+    bashIdempotentPoll: true,
+    adaptiveYield: true,
+  });
+
+  // 4. Even after grace expiry removes the agent from hub, a live socket heartbeat rebuilds it with hello capabilities intact.
+  f.hub.suspend(owner, agent.instance, agent.transport, true);
+  agent.onlineUntil = 0;
+  f.hub.active(owner, details.clientId);
+  assert.equal(f.hub.active(owner, details.clientId), undefined);
+  await f.sockets.message(socket.id, { type: "ping" });
+  const rebuilt = f.hub.active(owner, details.clientId)!;
+  assert.equal(rebuilt.backgroundBash, true);
+  assert.deepEqual(rebuilt.capabilities, {
+    backgroundBash: true,
+    bashIdempotentPoll: true,
+    adaptiveYield: true,
+  });
+});
+
+test("priority control ops (exec_kill, exec_ack, exec_yield_now) bypass the 16-op data cap and route on control lane 0", async (t) => {
+  const f = await fixture(t), paired = await f.sockets.pair({ ticket: f.ticket(), clientId: details.clientId });
+  const owner = f.login.principal.user.id;
+  const sentOptions: Array<{ op?: string; data?: boolean }> = [];
+  const messages: any[] = [];
+  const socket: Wire & { messages: any[] } = {
+    id: "ctrl-lane",
+    request: { url: "http://localhost/api/local-agent/socket", headers: new Headers({ authorization: "Bearer " + paired.deviceToken }) },
+    send: (value: any, options?: SendOptions) => {
+      messages.push(value);
+      if (value && typeof value === "object" && "op" in value) {
+        sentOptions.push({ op: value.op, data: options?.data });
+      }
+    },
+    close: () => {},
+    buffered: 0,
+    messages,
+  };
+  await f.sockets.open(socket);
+  await f.sockets.message(socket.id, { type: "hello", ...details, backgroundBash: true, bashIdempotentPoll: true, adaptiveYield: true });
+  const agent = f.hub.active(owner, details.clientId)!;
+
+  // Fill all 16 data slots.
+  const dataPromises: Promise<any>[] = [];
+  for (let i = 0; i < 16; i++) {
+    dataPromises.push(f.hub.request(agent, "file", { op: "read", path: `f${i}.txt` }, new AbortController().signal));
+  }
+  assert.throws(
+    () => f.hub.request(agent, "file", { op: "read", path: "overflow.txt" }, new AbortController().signal),
+    /Too many local operations/,
+  );
+
+  // Control ops MUST succeed while all 16 data slots are full, and must route on control lane 0 (data !== true).
+  const ctrlKill = f.hub.request(agent, "exec_kill", { jobId: "boot:1" }, new AbortController().signal);
+  const ctrlAck = f.hub.request(agent, "exec_ack", { jobId: "boot:1" }, new AbortController().signal);
+  const ctrlYield = f.hub.request(agent, "exec_yield_now", { jobId: "boot:2", graceMs: 1500 }, new AbortController().signal);
+  const ctrlOps = sentOptions.filter((s) => s.op === "exec_kill" || s.op === "exec_ack" || s.op === "exec_yield_now");
+  assert.equal(ctrlOps.length, 3);
+  assert(ctrlOps.every((s) => !s.data), "control ops must ride control lane 0 without data:true");
+  assert(sentOptions.filter((s) => s.op === "file").every((s) => s.data === true), "data ops still use data lanes");
+
+  // Resolve the control ops and data ops cleanly.
+  const rpcMessages = messages.filter((m) => m.op);
+  for (const m of rpcMessages) {
+    await f.sockets.message(socket.id, { type: "result", id: m.id, result: { ok: true, running: false, exitCode: 0 } });
+  }
+  await Promise.all([ctrlKill, ctrlAck, ctrlYield, ...dataPromises]);
+  assert.equal(agent.pending.size, 0);
+});
+
+test("update_prepare stays busy while a hybrid remote bash job is active on the client", async (t) => {
+  t.after(() => resetBashJobs());
+  const f = await fixture(t, () => false), paired = await f.sockets.pair({ ticket: f.ticket(), clientId: details.clientId });
+  const owner = f.login.principal.user.id, socket = f.peer(paired.deviceToken);
+  await f.sockets.open(socket);
+  await f.sockets.message(socket.id, { type: "hello", ...details, version: "0.5.6", autoUpdate: true, resume: true, backgroundBash: true });
+  const agent = f.hub.active(owner, details.clientId)!;
+
+  // Start a remote background bash job from a hybrid session (clientInUse() callback returns false).
+  const launched = localShell(f.hub, agent, details.cwd, { command: "long-scan", background: true }, new AbortController().signal, "hybrid-cloud-session");
+  const execMsg = socket.messages.at(-1);
+  assert.equal(execMsg.op, "exec");
+  await f.sockets.message(socket.id, { type: "result", id: execMsg.id, result: { running: true, jobId: execMsg.args.jobId, output: "working" } });
+  const outcome = await launched;
+  assert.equal(outcome.value.running, true);
+
+  // Even though agent.pending.size === 0 and clientInUse() === false, update_prepare MUST report update_busy!
+  assert.equal(agent.pending.size, 0);
+  await f.sockets.message(socket.id, { type: "update_prepare" });
+  assert.equal(socket.messages.at(-1).type, "update_busy");
+  assert.equal(agent.reconnecting, false);
+
+  // Once the remote job finishes, update_prepare succeeds.
+  completeBashJob(bashJob(outcome.value.jobId)!, { exitCode: 0, output: "done" });
+  await f.sockets.message(socket.id, { type: "update_prepare" });
+  assert.equal(socket.messages.at(-1).type, "update_ready");
 });

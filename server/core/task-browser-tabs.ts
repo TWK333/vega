@@ -4,7 +4,7 @@ import type { Session, Store } from "./store";
 const TABS = "task-browser-tab", INDEX = "task-browser-tabs";
 export const taskTabsFinished = (status: string) => ["done", "cancelled", "sealed"].includes(status);
 export const taskTabsProtected = (status: string) =>
-  ["running", "queued", "recovering", "deferred", "waiting", "approval"].includes(status);
+  ["running", "queued", "recovering", "deferred", "background_wait", "waiting", "approval"].includes(status);
 type OwnedTab = { taskId: string; tag: string; session: Session; shared?: boolean; closing?: boolean };
 
 /** Only tabs known to have been created by a task are candidates for cleanup. */
@@ -29,7 +29,7 @@ export class TaskBrowserTabs {
   private async isTaskProtected(taskId: string, employeeId?: string): Promise<boolean> {
     const row = await this.store.employeeTask(taskId);
     if (!row) return !!(employeeId && this.busy(taskId, employeeId));
-    return taskTabsProtected(row.task.status) || this.busy(taskId, row.employee);
+    return taskTabsProtected(row.task.status) || !!row.task.backgroundWait || this.busy(taskId, row.employee);
   }
 
   async ownerOf(tag: string, requesterTaskId: string | undefined): Promise<string | undefined> {
@@ -235,7 +235,7 @@ export class TaskBrowserTabs {
   private async state(taskId: string, employeeId?: string) {
     const row = await this.store.employeeTask(taskId);
     if (!row) return employeeId && this.busy(taskId, employeeId) ? "busy" : "ended";
-    if (!taskTabsFinished(row.task.status)) return "active";
+    if (!taskTabsFinished(row.task.status) || !!row.task.backgroundWait) return "active";
     return this.busy(taskId, row.employee) ? "busy" : "ended";
   }
   private async cleanup(taskId: string) {

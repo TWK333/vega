@@ -587,6 +587,9 @@ function callSignature(call: { name: string; arguments?: Record<string, any> }):
     const steps = Array.isArray(args.steps) ? args.steps : Array.isArray(args.actions) ? args.actions : [];
     return `${call.name}:${stableLoopJson(compactLoopSteps(steps))}`;
   }
+  if (call.name === "bash_poll" && args.kill !== true) {
+    return `bash_poll:${String(args.job_id ?? args.jobId ?? "")}`;
+  }
   return `${call.name}:${stableLoopJson(args)}`;
 }
 
@@ -758,6 +761,7 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
   const browserNav = opts.browserNav ?? false;
   const staleNavCounts = new Map<string, number>();
   let consecutiveWaitOnly = 0;
+  let consecutiveBashPollOnly = 0;
   const history: {
     callSig: string;
     outcomeSig: string;
@@ -775,6 +779,7 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
   const reset = () => {
     staleNavCounts.clear();
     consecutiveWaitOnly = 0;
+    consecutiveBashPollOnly = 0;
     history.length = 0;
   };
 
@@ -834,6 +839,19 @@ export function createToolLoopGuard(opts: LoopGuardOptions = {}) {
         if (consecutiveWaitOnly >= threshold) {
           return `连续 ${consecutiveWaitOnly} 轮仅等待（wait）且无新交互进展`;
         }
+      }
+
+      const isRunningBashPollOnly = calls.every((c, i) => {
+        if (c.name !== "bash_poll" || c.arguments?.kill === true) return false;
+        const v = outcomes[i]?.value;
+        if (v && typeof v === "object" && v.running === true) return true;
+        const txt = typeof v === "string" ? v : String(v?.output || v?.message || "");
+        return /仍在运行|running/i.test(txt);
+      });
+      consecutiveBashPollOnly = isRunningBashPollOnly ? consecutiveBashPollOnly + 1 : 0;
+      const bashPollLimit = Math.min(3, threshold);
+      if (consecutiveBashPollOnly >= bashPollLimit) {
+        return `连续 ${consecutiveBashPollOnly} 轮重复调用 bash_poll 轮询运行中的后台任务（非 detach 作业结束后会自动交付，请结束本拍等待或使用 kill=true 终止）`;
       }
 
       const callSig = calls.map(callSignature).join("|");
@@ -1454,7 +1472,7 @@ export function buildCodeCheckpointLedger(
   const jobCommand = new Map<number, string>();
 
   for (const m of messages) {
-    if (m.role === "user" && typeof m.text === "string" && m.text.includes("[后台命令交付]")) {
+    if (m.role === "user" && typeof m.text === "string" && (m.text.includes("[后台命令交付]") || m.text.includes("[后台结果]"))) {
       const oomLine = detectOomInText(m.text);
       if (oomLine && oomSet.size < 8) oomSet.add(clean(oomLine, 140, redact));
       continue;

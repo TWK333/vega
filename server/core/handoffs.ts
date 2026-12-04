@@ -94,6 +94,8 @@ export type HandoffDeps = {
   employeeFor: (employeeId: string) => Promise<Employee>;
   agents: LocalAgents;
   isRunning: (session?: string) => boolean;
+  /** Optional check for active background bash jobs or spawned subagents on task sessions. */
+  hasActiveBackground?: (sessions: string[]) => boolean;
   cloud: (ownerId: string) => CloudRuntime | undefined;
   browsers: { local: (session: Session) => Promise<Chrome>; cloud: (session: Session) => Promise<Chrome> };
   /** List online clientIds for this owner (same account only). */
@@ -279,8 +281,9 @@ export class TaskHandoffs {
       let browserNote = "";
       let browserSites: string[] = [];
       if (task.execution?.localBrowser && !browserTarget.localBrowser) {
+        const probeKey = `${task.computerSession || task.workSession || taskId}:to-cloud`;
         try {
-          const local = await this.browserChrome(task, "local");
+          const local = await this.browserChrome(task, "local", undefined, probeKey);
           if (!local) browserNote = "本机浏览器未连接，登录态未迁移";
           else {
             const state = await captureBrowser(local, sites, AbortSignal.timeout(60_000));
@@ -291,6 +294,8 @@ export class TaskHandoffs {
           }
         } catch (error: any) {
           browserNote = "登录态未迁移：" + String(error?.message || error).slice(0, 200);
+        } finally {
+          await this.deps.releaseLocal?.(probeKey).catch(() => {});
         }
       } else if (sites.length) browserNote = "浏览器已在云端，登录态不需要迁移";
       if (task.side === "computer") notes.push("这是电脑会话任务：浏览器与桌面默认在云端，本机专属能力仍需本地");
@@ -488,7 +493,7 @@ export class TaskHandoffs {
       const { task } = await this.loadTask(employee, taskId);
       if (task.browserSyncedAt && task.browserSyncVersion === 2) return;
       const ownerId = task.execution?.ownerId || task.owner?.token || "";
-      const target = await this.browserChrome(task, targetLocal ? "local" : "cloud");
+      const target = await this.browserChrome(task, targetLocal ? "local" : "cloud", targetLocal ? targetClient || undefined : undefined, targetLocal ? session.id : undefined);
       assert(target, targetLocal ? "本机浏览器不可用，登录态未同步" : "云端浏览器不可用，登录态未同步");
       const sources: { side: "local" | "cloud"; clientId?: string }[] = [];
       if (targetLocal) sources.push({ side: "cloud" });
@@ -628,7 +633,11 @@ export class TaskHandoffs {
   }
 
   private running(task: Task) {
-    return [task.workSession, task.computerSession].some((session) => !!session && this.deps.isRunning(session));
+    if (task.backgroundWait) return true;
+    const sessions = [task.workSession, task.computerSession].filter((session): session is string => !!session);
+    if (sessions.some((session) => this.deps.isRunning(session))) return true;
+    if (sessions.length && this.deps.hasActiveBackground?.(sessions)) return true;
+    return false;
   }
   private fresh(taskId: string, employeeId: string, ownerId: string, source: "manual" | "auto"): HandoffRecord {
     return { taskId, employeeId, ownerId, where: "local", phase: "ready", epoch: 0, source, at: Date.now(), base: [] };
@@ -670,8 +679,11 @@ export class TaskHandoffs {
         };
         task.cwd = String(target.cwd);
         task.handoffState = { where: record.where, epoch: record.epoch, at: record.at, note: record.note, error: record.error };
+        delete task.workspaceWait;
+        delete task.quantumYield;
+        delete task.backoffYield;
         // 只重新排期可自动调度的状态；等用户补充（waiting）不得被交接变成重新开工。
-        if (["queued", "deferred", "recovering"].includes(task.status)) {
+        if (["queued", "deferred", "recovering"].includes(task.status) && !task.backgroundWait) {
           task.queueReason = record.where === "cloud" ? "已交接到云端，继续执行" : "已交回本机，继续执行";
           task.status = "queued";
           task.nextCheckAt = 0;

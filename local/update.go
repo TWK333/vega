@@ -177,7 +177,7 @@ func idleConnections(connections []*directConnection, now time.Time) bool {
 	for _, connection := range connections {
 		runner := connection.jobs
 		runner.mu.Lock()
-		idle := runner.conn != nil && !runner.sessionBusy && runner.running == 0 && len(runner.tasks) == 0 && now.Sub(runner.lastActivity) >= updateIdle
+		idle := runner.conn != nil && !runner.sessionBusy && runner.running == 0 && len(runner.tasks) == 0 && runner.bash.count() == 0 && now.Sub(runner.lastActivity) >= updateIdle
 		runner.mu.Unlock()
 		if !idle {
 			return false
@@ -210,15 +210,16 @@ func (a *Agent) prepareUpdate(ctx context.Context, connections []*directConnecti
 	for _, connection := range connections {
 		runner := connection.jobs
 		runner.mu.Lock()
-		if runner.conn == nil || runner.sessionBusy || runner.running != 0 || len(runner.tasks) != 0 || runner.updateReady != nil {
+		if runner.conn == nil || runner.sessionBusy || runner.running != 0 || len(runner.tasks) != 0 || runner.bash.count() != 0 || runner.updateReady != nil {
 			runner.mu.Unlock()
 			return undo, false
 		}
 		response := make(chan bool, 1)
 		runner.updateReady = response
-		sockets = append(sockets, runner.conn)
-		runner.write(map[string]string{"type": "update_prepare"})
+		conn := runner.conn
+		sockets = append(sockets, conn)
 		runner.mu.Unlock()
+		writeConnJSON(conn, map[string]string{"type": "update_prepare"})
 		select {
 		case ok := <-response:
 			if !ok {
@@ -242,7 +243,7 @@ func (a *Agent) prepareUpdate(ctx context.Context, connections []*directConnecti
 		runner := connection.jobs
 		runner.mu.Lock()
 		defer runner.mu.Unlock()
-		if !found || runner.conn != sockets[i] || runner.sessionBusy || runner.updateReady == nil || runner.running != 0 || len(runner.tasks) != 0 {
+		if !found || runner.conn != sockets[i] || runner.sessionBusy || runner.updateReady == nil || runner.running != 0 || len(runner.tasks) != 0 || runner.bash.count() != 0 {
 			return undo, false
 		}
 	}

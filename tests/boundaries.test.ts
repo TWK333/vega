@@ -320,3 +320,54 @@ test("explicitShellDirectory narrows chain-confined commands to chainCwd without
     null,
   );
 });
+
+test("isReadOnlyShellProbe handles robocopy /L vs /LOG*: vs normal robocopy and Windows PowerShell backtick escapes", () => {
+  // Robocopy: read-only ONLY with /L and no /LOG*:, /SAVE:, or output redirection.
+  for (const cmd of [
+    "robocopy D:\\src D:\\dst /L /E /NJH /NJS /NDL /NC /NS /BYTES",
+    "robocopy.exe D:\\src NULL /l /s /bytes",
+    "robocopy \"D:\\my dir\" \"E:\\other\" /L",
+  ]) {
+    assert.equal(isReadOnlyShellProbe(cmd, { windows: true }), true, cmd);
+    assert.equal(isReadOnlyShellProbe(cmd), true, cmd);
+  }
+  for (const cmd of [
+    "robocopy D:\\src D:\\dst /E",
+    "robocopy D:\\src D:\\dst /MIR",
+    "robocopy D:\\src D:\\dst /L /LOG:C:\\tmp\\scan.log",
+    "robocopy D:\\src D:\\dst /L /LOG+:C:\\tmp\\scan.log",
+    "robocopy D:\\src D:\\dst /L /UNILOG:C:\\tmp\\scan.log",
+    "robocopy D:\\src D:\\dst /L /UNILOG+:C:\\tmp\\scan.log",
+    "robocopy D:\\src D:\\dst /L /SAVE:job1",
+    "robocopy D:\\src D:\\dst /L > C:\\tmp\\out.txt",
+  ]) {
+    assert.equal(isReadOnlyShellProbe(cmd, { windows: true }), false, cmd);
+    assert.equal(isReadOnlyShellProbe(cmd), false, cmd);
+  }
+
+  // Windows PowerShell backticks inside and outside double quotes are escape characters, NOT POSIX command substitution.
+  for (const cmd of [
+    'Get-ChildItem D:\\ | ForEach-Object { "$($_.Name)`t$($_.Length)" }',
+    'Write-Output "line1`nline2`t`"quoted`""',
+    'Write-Output foo`tbar`nbaz',
+    "robocopy D:\\src D:\\dst `\n  /L /S /BYTES",
+    "robocopy D:\\src D:\\dst `\r\n  /L /NJH",
+    'Write-Output "C:\\dir\\"; Get-Date',
+  ]) {
+    assert.equal(isReadOnlyShellProbe(cmd, { windows: true }), true, cmd);
+  }
+
+  // Mutating commands hidden inside Windows PowerShell subexpressions, redirects after escaped quotes, or line continuations are still caught!
+  for (const cmd of [
+    'Write-Output "ok`t$(Remove-Item C:\\tmp\\x)"',
+    'Write-Output "hello `"" > C:\\tmp\\evil.txt',
+    "robocopy D:\\src D:\\dst `\n  /L /LOG:C:\\tmp\\out.log",
+    "robocopy D:\\src D:\\dst `\n  /MIR",
+  ]) {
+    assert.equal(isReadOnlyShellProbe(cmd, { windows: true }), false, cmd);
+  }
+
+  // Default POSIX mode still treats backticks as command substitution and catches mutating inner commands.
+  assert.equal(isReadOnlyShellProbe("echo `rm -rf /tmp/x`"), false);
+  assert.equal(isReadOnlyShellProbe('echo "`touch /tmp/flag`"'), false);
+});

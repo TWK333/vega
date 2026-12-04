@@ -241,6 +241,52 @@ test("Windows drive-letter auto-routing triggers on Linux cloud isolation and re
     resolveExecutionEndpoint({ session: cloudSession, hub, pathHint: "D:\\project\\db.sql" }),
     /2 台在线 Windows 客户端/,
   );
+
+  // Explicit target="cloud" from a Windows local-bound session must NOT misclassify Linux cloud as Windows!
+  const localWinSession: any = {
+    id: "s-win",
+    title: "local win",
+    cwd: "D:\\code\\workspace",
+    ownerId: "alice",
+    localAgent: true,
+    clientId: pcA.clientId,
+    localPlatform: "windows",
+    executionCwds: { server: "/workspace/alice" },
+    createdAt: Date.now(),
+  };
+  const explicitCloud = await resolveExecutionEndpoint({ session: localWinSession, hub, args: { target: "cloud" } });
+  assert.equal(explicitCloud.side, "cloud");
+  assert.equal(explicitCloud.platform, "linux");
+  assert.equal(explicitCloud.windows, false);
+});
+
+test("resolveExecutionEndpoint allows reconnecting clients during reconnect grace window instead of failing prematurely", async (t) => {
+  const hub = new LocalAgents();
+  t.after(() => hub.close());
+  const transport = { send() {}, close() {} };
+  hub.connect("alice", pcA, transport);
+  const cloudSession: any = { id: "s-rec", title: "cloud", cwd: "/workspace/alice", ownerId: "alice", localAgent: false, createdAt: Date.now() };
+
+  // Suspend pcA (enters transient 60s reconnecting grace window).
+  hub.suspend("alice", pcA.instance);
+  assert.equal(hub.active("alice", pcA.clientId)?.reconnecting, true);
+
+  // Both explicit clientId and target="client" resolve to the reconnecting agent so hub.request() queues cleanly.
+  const byId = await resolveExecutionEndpoint({ session: cloudSession, hub, args: { target: "client", clientId: pcA.clientId } });
+  assert.equal(byId.side, "client");
+  assert.equal(byId.clientId, pcA.clientId);
+  assert.equal(byId.agent?.reconnecting, true);
+
+  const byTarget = await resolveExecutionEndpoint({ session: cloudSession, hub, args: { target: "client" } });
+  assert.equal(byTarget.side, "client");
+  assert.equal(byTarget.clientId, pcA.clientId);
+
+  // Once permanently disconnected, resolveExecutionEndpoint rejects as offline.
+  hub.disconnect("alice", pcA.instance);
+  await assert.rejects(
+    resolveExecutionEndpoint({ session: cloudSession, hub, args: { target: "client", clientId: pcA.clientId } }),
+    /未在线/,
+  );
 });
 
 test("phase-level hybrid cooperation: cloud code_agent -> client code_agent verify (auto-kills detached server) -> resumePhase preserves each side", async (t) => {

@@ -56,8 +56,10 @@ func (a *Agent) editSupplement(edit func(string) (string, bool, error)) error {
 	a.mu.Unlock()
 	for _, runner := range runners {
 		runner.mu.Lock()
-		runner.write(map[string]string{"type": "ping", "supplement": runner.supplement})
+		conn := runner.conn
+		supplement := runner.supplement
 		runner.mu.Unlock()
+		writeConnJSON(conn, map[string]string{"type": "ping", "supplement": supplement})
 	}
 	return nil
 }

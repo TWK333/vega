@@ -2,7 +2,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -188,7 +187,14 @@ func main() {
 		for conn := range a.connections {
 			_ = conn.Close()
 		}
+		runners := make([]*jobRunner, 0, len(a.direct))
+		for _, connection := range a.direct {
+			if connection != nil && connection.jobs != nil {
+				runners = append(runners, connection.jobs)
+			}
+		}
 		a.mu.Unlock()
+		killRunnersBashJobs(runners, 2*time.Second)
 		_ = srv.Close()
 		if browserServer != nil {
 			_ = browserServer.Close()
@@ -200,11 +206,13 @@ func main() {
 }
 
 type job struct {
-	Busy bool            `json:"busy"`
-	Type string          `json:"type"`
-	ID   string          `json:"id"`
-	Op   string          `json:"op"`
-	Args json.RawMessage `json:"args"`
+	Busy    bool            `json:"busy"`
+	Type    string          `json:"type"`
+	ID      string          `json:"id"`
+	Op      string          `json:"op"`
+	Args    json.RawMessage `json:"args"`
+	JobID   string          `json:"jobId,omitempty"`
+	GraceMs int             `json:"graceMs,omitempty"`
 	// task_status 推送：服务端算好的任务栏五档（对齐 Nova taskbar_status）。
 	Status  *jobStatus    `json:"status"`
 	Runtime *RuntimeView  `json:"runtime,omitempty"`
@@ -334,27 +342,93 @@ func pairingStatus(conn *StreamWriter, status connectionStatus) {
 		connectionStatus
 	}{Type: "status", connectionStatus: status})
 }
+func killRunnersBashJobs(runners []*jobRunner, timeout time.Duration) {
+	stores := make([]*bashJobStore, 0, len(runners)+1)
+	seen := make(map[*bashJobStore]struct{}, len(runners)+1)
+	for _, runner := range runners {
+		if runner == nil || runner.bash == nil {
+			continue
+		}
+		if _, ok := seen[runner.bash]; !ok {
+			seen[runner.bash] = struct{}{}
+			stores = append(stores, runner.bash)
+		}
+	}
+	if _, ok := seen[defaultBashJobs]; !ok {
+		stores = append(stores, defaultBashJobs)
+	}
+	var wg sync.WaitGroup
+	for _, store := range stores {
+		wg.Add(1)
+		go func(s *bashJobStore) {
+			defer wg.Done()
+			s.killAll(timeout)
+		}(store)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
 func execute(ctx context.Context, j job) map[string]any {
+	return executeWithStore(ctx, j, defaultBashJobs)
+}
+
+func executeWithStore(ctx context.Context, j job, store *bashJobStore) map[string]any {
+	if store == nil {
+		store = defaultBashJobs
+	}
 	if j.Op == "exec" {
 		var req execReq
 		if json.Unmarshal(j.Args, &req) != nil || strings.TrimSpace(req.Command) == "" || len(req.Command) > 2<<20 {
 			return failure("Invalid command")
 		}
-		return runCommand(ctx, req)
+		return store.runCommand(ctx, req)
 	}
 	if j.Op == "exec_poll" {
-		var req execPollReq
-		if json.Unmarshal(j.Args, &req) != nil || strings.TrimSpace(req.JobID) == "" {
+		var raw struct {
+			JobID string `json:"jobId"`
+			Wait  *int   `json:"wait"`
+		}
+		if json.Unmarshal(j.Args, &raw) != nil || strings.TrimSpace(raw.JobID) == "" {
 			return failure("jobId required")
 		}
-		return pollBashJob(req, ctx)
+		wait := 30
+		allowZero := false
+		if raw.Wait != nil {
+			wait = *raw.Wait
+			allowZero = true
+		}
+		return store.pollWithWait(raw.JobID, wait, allowZero, ctx)
 	}
 	if j.Op == "exec_kill" {
 		var req execPollReq
 		if json.Unmarshal(j.Args, &req) != nil || strings.TrimSpace(req.JobID) == "" {
 			return failure("jobId required")
 		}
-		return killBashJob(req.JobID)
+		return store.kill(req.JobID)
+	}
+	if j.Op == "exec_ack" {
+		var req execAckReq
+		if json.Unmarshal(j.Args, &req) != nil || strings.TrimSpace(req.JobID) == "" {
+			return failure("jobId required")
+		}
+		return store.ack(req.JobID)
+	}
+	if j.Op == "exec_yield_now" {
+		var req execYieldNowReq
+		if json.Unmarshal(j.Args, &req) != nil || strings.TrimSpace(req.JobID) == "" {
+			return failure("jobId required")
+		}
+		return map[string]any{"ok": true, "applied": store.yieldNow(req.JobID, req.GraceMs)}
 	}
 	if j.Op == "file" {
 		var req fileReq
@@ -382,53 +456,18 @@ func execute(ctx context.Context, j job) map[string]any {
 func failure(message string) map[string]any { return map[string]any{"error": message} }
 
 type execReq struct {
-	Cwd       string `json:"cwd"`
-	Command   string `json:"command"`
-	Timeout   int    `json:"timeout"`
-	YieldSecs int    `json:"yieldSecs"`
-	JobID     string `json:"jobId"`
-	Detach    bool   `json:"detach"`
-}
-type limitedOutput struct {
-	mu        sync.Mutex
-	data      bytes.Buffer
-	truncated bool
+	Cwd        string `json:"cwd"`
+	Command    string `json:"command"`
+	Timeout    int    `json:"timeout"`
+	YieldSecs  int    `json:"yieldSecs"`
+	YieldMs    int    `json:"yieldMs"`
+	JobID      string `json:"jobId"`
+	Detach     bool   `json:"detach"`
+	Background bool   `json:"background"`
 }
 
-func (b *limitedOutput) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n := len(p)
-	remaining := maxOutput - b.data.Len()
-	if n > remaining {
-		p = p[:remaining]
-		b.truncated = true
-	}
-	_, _ = b.data.Write(p)
-	return n, nil
-}
 func runCommand(parent context.Context, req execReq) map[string]any {
-	if message := commandPolicyError(req.Command); message != "" {
-		return failure(message)
-	}
-	if req.Timeout < 1 || req.Timeout > 600 {
-		return failure("Invalid timeout")
-	}
-	st, err := os.Stat(req.Cwd)
-	if err != nil || !st.IsDir() {
-		return failure("cwd must be an existing directory on this machine")
-	}
-	if req.YieldSecs >= 1 {
-		return runCommandYield(parent, req)
-	}
-	ctx, cancel := context.WithTimeout(parent, time.Duration(req.Timeout)*time.Second)
-	defer cancel()
-	cmd, output, err := startShellCommand(ctx, req)
-	if err != nil {
-		return failure(err.Error())
-	}
-	err = cmd.Wait()
-	return commandResult(cmd, output, err, ctx.Err() != nil)
+	return defaultBashJobs.runCommand(parent, req)
 }
 
 type fileReq struct {
