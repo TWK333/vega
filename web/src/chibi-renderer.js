@@ -843,11 +843,17 @@ function drawHat(pb, kind, pal, yaw, back, hatLift, hatTilt, sway) {
  * Crisp integer-pixel white sclera eyes, thick chunky eyebrows, oversized laughing/screaming/gritted mouths,
  * glasses, mustaches, beards, and all 7 comedic `headStyle` overlays!
  */
-function stampNekketsuFace(pb, spec, pal, pose, yaw) {
+function softDeadzone(val, dz) {
+  if (Math.abs(val) <= dz) return 0;
+  return val > 0 ? val - dz : val + dz;
+}
+
+function stampNekketsuFace(pb, spec, pal, pose, yaw, faceCenterX = 32, faceCenterY = 25) {
   const expr = pose.expr || "calm";
-  const fx = Math.round(32 + yaw * 5.2);
-  const eyeY = 25;
-  const mouthY = 31;
+  // Unified single-round face anchor prevents x/lean/headTilt/yaw roundings from fighting each other!
+  const fx = Math.round(faceCenterX + yaw * 5.2);
+  const eyeY = Math.round(faceCenterY);
+  const mouthY = eyeY + 6;
   const gap = Math.round(5.4 * (1 - 0.14 * Math.abs(yaw)));
   const lx = fx - gap;
   const rx = fx + gap;
@@ -1080,8 +1086,11 @@ function stampNekketsuFace(pb, spec, pal, pose, yaw) {
 
 function drawHead(pb, spec, pal, pose, yaw, back, sway, lift) {
   pb.save();
-  pb.translate(32, 35 + (pose.headNod ?? 0));
-  pb.rotate(((pose.headTilt ?? 0) * Math.PI) / 180);
+  // Continuous soft deadzone on headTilt prevents cliff jumps & 64×64 outline pixel boiling!
+  const effHeadTilt = softDeadzone(pose.headTilt ?? 0, 2.5);
+  const effHeadNod = pose.headNod ?? 0;
+  pb.translate(32, 35 + effHeadNod);
+  pb.rotate((effHeadTilt * Math.PI) / 180);
   pb.translate(-32, -35);
 
   if (spec.customKind === "astronaut") {
@@ -1233,22 +1242,21 @@ function drawHead(pb, spec, pal, pose, yaw, back, sway, lift) {
   // Commit head + hair with razor-sharp 1px pure black FC outline!
   pb.commitLayer(pal.O);
 
-  // Stamp crisp integer-pixel Kunio-kun eyes, thick brows, mouth, glasses & beard ON TOP!
-  // On subtle head tilts (< 14°), snap to orthogonal integer grid at the rotated face center so
-  // 5×5 white-sclera eyes and 1px glasses never suffer diagonal pixel stair-stepping!
+  // ALWAYS stamp the iconic FC Kunio-kun integer-pixel face orthogonally at the unified world face center!
+  // Completely eliminates both the 14° face-snap glitch AND multi-round eye fighting!
   if (back < 0.5) {
     pb.direct = true;
-    const totalDeg = Math.abs((pose.headTilt ?? 0) + (pose.lean ?? 0));
-    if (totalDeg < 14 && Math.abs((pose.scale ?? 1) - 1) < 0.12) {
-      const [wcx, wcy] = pb.toWorld(32, 25);
-      pb.save();
-      pb.setIdentity();
-      pb.translate(Math.round(wcx) - 32, Math.round(wcy) - 25);
-      stampNekketsuFace(pb, spec, pal, pose, yaw);
-      pb.restore();
-    } else {
-      stampNekketsuFace(pb, spec, pal, pose, yaw);
+    const [wcx, wcy] = pb.toWorld(32, 25);
+    const sc = pose.scale ?? 1;
+    pb.save();
+    pb.setIdentity();
+    if (Math.abs(sc - 1) >= 0.14) {
+      pb.translate(Math.round(wcx), Math.round(wcy));
+      pb.scale(sc, sc);
+      pb.translate(-Math.round(wcx), -Math.round(wcy));
     }
+    stampNekketsuFace(pb, spec, pal, pose, yaw, wcx, wcy);
+    pb.restore();
     pb.direct = false;
   }
 
@@ -1404,13 +1412,17 @@ function renderChibiPixelBuffer(pb, role, hex, poseInput, theme = "light", inclu
     }
   }
 
-  // Main character body transform (feet pivot at (32, 58))
+  // Main character body transform (feet pivot at (32, 58)) with continuous soft deadzones (zero cliff jumps!)
+  const effLean = softDeadzone(pose.lean ?? 0, 2.0);
+  const effSx = 1 + softDeadzone((pose.squashX ?? 1) - 1, 0.025);
+  const effSy = 1 + softDeadzone((pose.squashY ?? 1) - 1, 0.025);
+
   pb.save();
   pb.translate(32 + (pose.x ?? 0), 58 + cam.y);
-  pb.rotate(((pose.lean ?? 0) * Math.PI) / 180);
+  pb.rotate((effLean * Math.PI) / 180);
   pb.scale(
-    (pose.squashX ?? 1) * (pose.scale ?? 1) * cam.scale,
-    (pose.squashY ?? 1) * (pose.scale ?? 1) * cam.scale,
+    effSx * (pose.scale ?? 1) * cam.scale,
+    effSy * (pose.scale ?? 1) * cam.scale,
   );
   pb.translate(-32, -58);
   paintBody(0);

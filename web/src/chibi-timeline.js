@@ -272,104 +272,108 @@ export function fluidClip(id, name, rawKeyframes, options = {}) {
   return clipObj;
 }
 
-/** Apply snappy, continuous high-frequency cartoon micro-action rhythm (`vibe`) on top of spline pose. */
+/**
+ * Apply clean, musical, readable FC-arcade rhythmic micro-actions (`vibe`) at 1.5–2.4 Hz.
+ * Keeps head & torso ROCK-STEADY during hand/action vibes (`type`, `chop`, `stir`, `strum`, `wave`)
+ * so characters feel energetic and lively with ZERO high-frequency tremors or convulsions!
+ */
 function applyVibe(out, vibe, amp, sec) {
   if (!vibe || amp <= 0.02) return;
-  const a = Math.min(1.5, amp);
+  const a = Math.min(1.1, amp);
   switch (vibe) {
     case "type": {
-      const w = Math.sin(sec * 34);
-      const w2 = Math.cos(sec * 34);
-      out.armL += w * 18 * a;
-      out.elbowL += w2 * 14 * a;
-      out.armR -= w * 18 * a;
-      out.elbowR -= w2 * 14 * a;
-      out.headNod += Math.abs(w) * 0.9 * a;
-      out.propY += Math.sin(sec * 34 + 0.8) * 0.55 * a;
+      // Clean 2.2 Hz alternating hands ONLY — head & torso stay rock-steady!
+      const w = Math.sin(sec * 13.8);
+      const w2 = Math.cos(sec * 13.8);
+      out.armL += w * 11 * a;
+      out.elbowL += w2 * 7 * a;
+      out.armR -= w * 11 * a;
+      out.elbowR -= w2 * 7 * a;
+      out.propY += Math.sin(sec * 13.8 + 0.6) * 0.35 * a;
       break;
     }
     case "chop": {
-      const w = Math.sin(sec * 30);
-      out.armR += w * 28 * a;
-      out.elbowR += Math.cos(sec * 30) * 20 * a;
-      out.propRot += w * 22 * a;
-      out.propY += w * 1.4 * a;
-      out.squashY -= Math.abs(w) * 0.03 * a;
+      // Crisp 2.0 Hz rhythmic arm chops / whisks — zero body squash boiling!
+      const w = Math.sin(sec * 12.6);
+      out.armR += w * 16 * a;
+      out.elbowR += Math.cos(sec * 12.6) * 10 * a;
+      out.propRot += w * 12 * a;
+      out.propY += w * 0.8 * a;
       break;
     }
     case "bounce": {
-      const b = Math.abs(Math.sin(sec * 16));
-      const s = Math.sin(sec * 8);
-      out.y -= b * 2.6 * a;
-      out.squashY += (b - 0.5) * 0.09 * a;
-      out.squashX -= (b - 0.5) * 0.07 * a;
-      out.headTilt += s * 6.5 * a;
-      out.armL += s * 14 * a;
-      out.armR -= s * 14 * a;
+      // Joyful 1.6 Hz musical groove — smooth vertical bob + gentle head sway
+      const s = Math.sin(sec * 10.0);
+      const b = (1 - Math.cos(sec * 10.0)) * 0.5;
+      out.y -= b * 1.5 * a;
+      out.headTilt += s * 2.4 * a;
+      out.armL += s * 9 * a;
+      out.armR -= s * 9 * a;
       break;
     }
     case "shake": {
-      const w = Math.sin(sec * 48);
-      const w2 = Math.cos(sec * 42);
-      out.x += w * 1.4 * a;
-      out.headTilt += w2 * 5.5 * a;
-      out.hatTilt += w * 8 * a;
-      out.propX += w * 0.9 * a;
+      // Readable 1.9 Hz comic tension shudder — NEVER violent 8Hz seizures!
+      const w = Math.sin(sec * 12.0);
+      out.x += w * 0.42 * a;
+      out.headTilt += w * 1.4 * a;
+      out.hatTilt += w * 3.2 * a;
+      out.propX += w * 0.55 * a;
       break;
     }
     case "strum": {
-      const w = Math.sin(sec * 26);
-      const groove = Math.sin(sec * 13);
-      out.armR += w * 24 * a;
-      out.elbowR += Math.cos(sec * 26) * 16 * a;
-      out.headTilt += groove * 6 * a;
-      out.y -= Math.abs(groove) * 1.4 * a;
-      out.propRot += w * 5 * a;
+      // Snappy 2.0 Hz guitar strum / wand flourish — steady torso & calm groove
+      const w = Math.sin(sec * 12.6);
+      const groove = Math.sin(sec * 6.3);
+      out.armR += w * 15 * a;
+      out.elbowR += Math.cos(sec * 12.6) * 9 * a;
+      out.headTilt += groove * 2.5 * a;
+      out.propRot += w * 3.5 * a;
       break;
     }
     case "stir": {
-      const c = Math.cos(sec * 22);
-      const s = Math.sin(sec * 22);
-      out.armR += c * 18 * a;
-      out.armL -= s * 14 * a;
-      out.propX += c * 2.0 * a;
-      out.propY += s * 1.6 * a;
-      out.propRot += s * 12 * a;
-      out.lean += c * 3.5 * a;
+      // Smooth 1.7 Hz circular wok / cauldron arm motion — zero body tremor!
+      const c = Math.cos(sec * 10.7);
+      const s = Math.sin(sec * 10.7);
+      out.armR += c * 12 * a;
+      out.armL -= s * 9 * a;
+      out.propX += c * 1.3 * a;
+      out.propY += s * 1.0 * a;
+      out.propRot += s * 8 * a;
       break;
     }
     case "sprint": {
-      const w = Math.sin(sec * 28);
-      out.legL += w * 26 * a;
-      out.kneeL += Math.max(0, -w) * 24 * a;
-      out.legR -= w * 26 * a;
-      out.kneeR += Math.max(0, w) * 24 * a;
-      out.armL -= w * 24 * a;
-      out.armR += w * 24 * a;
-      out.y -= Math.abs(w) * 1.8 * a;
+      // Energetic 2.4 Hz FC Kunio-kun running stride — pumping limbs, steady head!
+      const w = Math.sin(sec * 15.0);
+      out.legL += w * 19 * a;
+      out.kneeL += Math.max(0, -w) * 16 * a;
+      out.legR -= w * 19 * a;
+      out.kneeR += Math.max(0, w) * 16 * a;
+      out.armL -= w * 17 * a;
+      out.armR += w * 17 * a;
+      out.y -= Math.abs(w) * 1.0 * a;
       break;
     }
     case "hop": {
-      const b = Math.abs(Math.sin(sec * 12));
-      out.y -= b * 3.8 * a;
-      out.squashY += (b - 0.45) * 0.11 * a;
-      out.squashX -= (b - 0.45) * 0.08 * a;
-      out.hatLift -= b * 1.6 * a;
+      // Clean 1.8 Hz joyful hop arc
+      const b = (1 - Math.cos(sec * 11.3)) * 0.5;
+      out.y -= b * 2.5 * a;
+      out.hatLift -= b * 1.0 * a;
       break;
     }
     case "wave": {
-      const w = Math.sin(sec * 20);
-      out.armR += w * 20 * a;
-      out.elbowR += Math.cos(sec * 20) * 14 * a;
-      out.headTilt += w * 4.5 * a;
+      // Brisk 1.8 Hz friendly hand wave — steady head!
+      const w = Math.sin(sec * 11.3);
+      out.armR += w * 14 * a;
+      out.elbowR += Math.cos(sec * 11.3) * 8 * a;
       break;
     }
   }
 }
 
 /**
- * Evaluate a `fluidClip` continuously at `elapsedMs` (60fps) using monotone cubic Hermite splines
- * PLUS brisk cartoon breathing, snappy 110ms blinks, lively spring hair/hat whip, and optional `vibe` rhythm!
+ * Evaluate a `fluidClip` continuously at `elapsedMs` (60fps) using pure C1 Fritsch-Carlson monotone
+ * cubic Hermite splines (NO double S-curve whip spasms!), gentle breathing, crisp blinks,
+ * smooth velocity-damped secondary hair/scarf flow, and musical 1.5–2.4Hz `vibe` rhythms!
  * @param {any} clipObj
  * @param {number} elapsedMs
  * @param {number} [timeSec]
@@ -388,15 +392,8 @@ export function evaluateFluidClip(clipObj, elapsedMs, timeSec = elapsedMs * 0.00
 
   const t0 = ts[i], t1 = ts[i + 1];
   const h = Math.max(1e-5, t1 - t0);
-  let s = Math.max(0, Math.min(1, (u - t0) / h));
-
-  // Optional punchy snap shaping: accelerates transitions slightly so gestures pop briskly without slow-mo drag
-  const snapAmt = pts[i + 1].snap || 0;
-  if (snapAmt > 0) {
-    const k = Math.min(1, snapAmt);
-    const shaped = s < 0.5 ? 0.5 * Math.pow(2 * s, 1 + k * 0.9) : 1 - 0.5 * Math.pow(2 * (1 - s), 1 + k * 0.9);
-    s = s + (shaped - s) * 0.65;
-  }
+  // Pure C1 Hermite parameter (removed double-S `snap` pow distortion that caused violent whip spasms!)
+  const s = Math.max(0, Math.min(1, (u - t0) / h));
 
   const s2 = s * s;
   const s3 = s2 * s;
@@ -415,14 +412,14 @@ export function evaluateFluidClip(clipObj, elapsedMs, timeSec = elapsedMs * 0.00
   const out = {
     ...DEFAULT_POSE,
     isIdle: false,
-    expr: s < 0.42 ? pA.expr : pB.expr,
+    expr: s < 0.45 ? pA.expr : pB.expr,
     prop: (pA.prop && pB.prop) ? (s < 0.5 ? pA.prop : pB.prop) : (pA.prop || pB.prop),
     propZ: s < 0.5 ? pA.propZ : pB.propZ,
     prop2: (pA.prop2 && pB.prop2) ? (s < 0.5 ? pA.prop2 : pB.prop2) : (pA.prop2 || pB.prop2),
     prop2Z: s < 0.5 ? pA.prop2Z : pB.prop2Z,
     fx: (pA.fx && pB.fx) ? (s < 0.5 ? pA.fx : pB.fx) : (pA.fx || pB.fx),
     fx2: (pA.fx2 && pB.fx2) ? (s < 0.5 ? pA.fx2 : pB.fx2) : (pA.fx2 || pB.fx2),
-    headStyle: s < 0.42 ? pA.headStyle : pB.headStyle,
+    headStyle: s < 0.45 ? pA.headStyle : pB.headStyle,
     vibe: (pA.vibe && pB.vibe) ? (s < 0.5 ? pA.vibe : pB.vibe) : (pA.vibe || pB.vibe),
     hairSway: 0,
     hairLift: 0,
@@ -442,55 +439,52 @@ export function evaluateFluidClip(clipObj, elapsedMs, timeSec = elapsedMs * 0.00
     out[ch] = h00 * y0 + h10 * h * m0 + h01 * y1 + h11 * h * m1;
   }
 
-  // Instantaneous velocity drives snappy spring-follow lag on hair/hat/scarf
+  // Smooth velocity-proportional secondary lag (ZERO high-Hz spring oscillation!)
   const vx = dh00 * pA.x + dh10 * h * tangents.x[i] + dh01 * pB.x + dh11 * h * tangents.x[i + 1];
   const vy = dh00 * pA.y + dh10 * h * tangents.y[i] + dh01 * pB.y + dh11 * h * tangents.y[i + 1];
   const vYaw = dh00 * pA.yaw + dh10 * h * tangents.yaw[i] + dh01 * pB.yaw + dh11 * h * tangents.yaw[i + 1];
   const vLean = dh00 * pA.lean + dh10 * h * tangents.lean[i] + dh01 * pB.lean + dh11 * h * tangents.lean[i + 1];
 
-  // Brisk, lively always-on cartoon energy (~1.7s natural breathing cycle + snappy micro-bounce!)
-  const breath = Math.sin(sec * 3.7);
-  const micro = Math.sin(sec * 2.3 + 0.6);
-  out.squashY += breath * 0.018;
-  out.squashX -= breath * 0.012;
-  out.headNod += breath * 0.36;
-  out.headTilt += micro * 1.45;
-  out.armL += breath * 2.4;
-  out.armR += breath * 2.4;
+  // Subtle calm arm breath so beats feel alive without boiling head/eyes
+  const breath = Math.sin(sec * 2.1);
+  out.armL += breath * 1.1;
+  out.armR += breath * 1.1;
 
-  // Apply optional high-energy rhythmic vibe micro-action
+  // Apply clean musical 1.5–2.4Hz rhythmic vibe micro-action
   applyVibe(out, out.vibe, out.vibeAmp, sec);
 
-  // Snappy 110ms cartoon blink every 2.6s on open-eye expressions
+  // Crisp 120ms blink every 2.9s on open-eye expressions
   if (out.eyeOpen > 0.7 && (out.expr === "calm" || out.expr === "smug" || out.expr === "sweat")) {
-    const bp = sec % 2.6;
-    if (bp > 1.25 && bp < 1.36) {
-      const k = Math.sin(((bp - 1.25) / 0.11) * Math.PI);
+    const bp = sec % 2.9;
+    if (bp > 1.35 && bp < 1.47) {
+      const k = Math.sin(((bp - 1.35) / 0.12) * Math.PI);
       out.eyeOpen *= (1 - 0.94 * k);
     }
   }
 
-  // Snappy spring-damped secondary whip (hair, ponytail, twintails, ninja scarf, wizard hat tip)
-  const springBounce = Math.sin(sec * 14.5) * Math.min(1, (Math.abs(vx) + Math.abs(vYaw) * 5) * 0.04) * 1.35;
-  out.hairSway = Math.max(-12, Math.min(12, -vx * 0.22 - vYaw * 2.3 - vLean * 0.10 + Math.sin(sec * 3.2) * 1.5 + springBounce));
-  out.hairLift = Math.max(-6, Math.min(8, vy * 0.24 + Math.sin(sec * 3.7 - 0.45) * 0.75));
+  // Smoothly damped secondary follow-through (no 14.5 rad/s springBounce jitter!)
+  out.hairSway = Math.max(-9, Math.min(9, -vx * 0.14 - vYaw * 1.5 - vLean * 0.06));
+  out.hairLift = Math.max(-4, Math.min(5, vy * 0.14));
 
   out.angle = out.back > 0.55 ? "back" : Math.abs(out.yaw) > 0.35 ? "side" : "front";
   out.facing = out.yaw < -0.15 ? "left" : "right";
   return out;
 }
 
-/** Calm-but-alert 60fps idle breathing (~1.7s cycle) + snappy 110ms blink + lively gaze. */
+/**
+ * Rock-solid, zero-boil FC Kunio-kun standing idle:
+ * Head, eyes, and torso stay 100% rock-steady (0 outline boiling, 0 eye jitter!),
+ * with calm gentle arm breath, relaxed occasional gaze, and crisp 130ms blink every 3.0s!
+ */
 export function evaluateFluidIdle(basePoseInput, elapsedMs) {
   const base = normalizePose(basePoseInput || {});
   const sec = elapsedMs * 0.001;
-  const breath = Math.sin(sec * 3.6);
-  const sway = Math.sin(sec * 1.85);
+  const breath = Math.sin(sec * 2.2);
 
   let eyeOpen = base.eyeOpen;
-  const bp = sec % 2.6;
-  if (bp > 1.20 && bp < 1.31) {
-    const k = Math.sin(((bp - 1.20) / 0.11) * Math.PI);
+  const bp = sec % 3.0;
+  if (bp > 1.40 && bp < 1.53) {
+    const k = Math.sin(((bp - 1.40) / 0.13) * Math.PI);
     eyeOpen = base.eyeOpen * (1 - 0.94 * k);
   }
 
@@ -502,20 +496,21 @@ export function evaluateFluidIdle(basePoseInput, elapsedMs) {
     frameIndex: 0,
     angle: "front",
     facing: "right",
-    yaw: base.yaw + sway * 0.07,
-    squashY: base.squashY + breath * 0.022,
-    squashX: base.squashX - breath * 0.014,
-    headNod: base.headNod - breath * 0.48,
-    headTilt: base.headTilt + sway * 1.9,
+    yaw: 0,
+    lean: 0,
+    headTilt: 0,
+    headNod: 0,
+    squashX: 1,
+    squashY: 1,
     eyeOpen,
-    pupilX: Math.sin(sec * 1.35) * 0.28,
-    pupilY: Math.cos(sec * 1.05) * 0.10,
-    armL: base.armL + breath * 3.2,
-    armR: base.armR + breath * 3.2,
-    elbowL: base.elbowL + breath * 2.2,
-    elbowR: base.elbowR + breath * 2.2,
-    hairSway: Math.sin(sec * 2.7 - 0.35) * 2.1,
-    hairLift: Math.sin(sec * 3.6 - 0.5) * 0.65,
+    pupilX: 0,
+    pupilY: 0,
+    armL: base.armL + (breath > 0.4 ? 2.5 : 0),
+    armR: base.armR + (breath > 0.4 ? 2.5 : 0),
+    elbowL: base.elbowL,
+    elbowR: base.elbowR,
+    hairSway: 0,
+    hairLift: 0,
   };
 }
 
