@@ -45,9 +45,10 @@ test("步骤产物可在任务运行中完整交给用户，之后继续任务�
   const reply = (name: string, args: any, text = "") => ({ role: "assistant", model: "fixture/model", text, calls: [{ id: "call-" + phase, name, arguments: args }] });
   engine.providers.chat = async (_model, _system, messages, definitions, _signal, _emit, sessionId) => {
     assert(definitions.some((tool) => tool.name === "task_progress"));
-    assert.match(JSON.stringify(messages), /用户明确要求单独导出/);
-    assert.match(JSON.stringify(messages), /具体结论和可核对的证据/);
-    assert.match(JSON.stringify(messages), /task_progress 不结束本轮/);
+    const promptPayload = _system + "\n" + JSON.stringify(messages);
+    assert.match(promptPayload, /用户明确要求单独导出/);
+    assert.match(promptPayload, /具体结论和可核对的证据/);
+    assert.match(promptPayload, /task_progress 不结束本轮/);
     phase++;
     if (phase === 1) return reply("task_progress", { message: "先设计用例", plan: [{ ...plan[0], status: "in_progress" }, { ...plan[1], status: "pending" }] });
     if (phase === 2) {
@@ -212,7 +213,7 @@ for (const inGroup of [false, true]) test(`步骤产物与来源${inGroup ? "群
       if (event.type === "message_end" && event.session === destination) notices.push(store.db.inTransaction);
     });
     let failAppend = true, failSave = false;
-    const append = store.append.bind(store), save = employee.save.bind(employee);
+    const append = store.append.bind(store), save = employee.save.bind(employee), putTask = store.putEmployeeTask.bind(store);
     store.append = async (key, message) => {
       if (key === destination && message.stepOutput && failAppend) { failAppend = false; throw Error("step card append failed"); }
       return append(key, message);
@@ -220,6 +221,10 @@ for (const inGroup of [false, true]) test(`步骤产物与来源${inGroup ? "群
     employee.save = async (state) => {
       await save(state);
       if (failSave) { failSave = false; throw Error("step task save failed"); }
+    };
+    store.putEmployeeTask = async (emp, id, active, createdAt, data) => {
+      await putTask(emp, id, active, createdAt, data);
+      if (failSave && id === created.value.id) { failSave = false; throw Error("step task save failed"); }
     };
     for (const failure of ["append", "save"]) {
       failSave = failure === "save";

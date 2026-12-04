@@ -300,7 +300,7 @@ test("even a coding-profile task starts lightweight and routes coding and browse
       assert(system.includes("新主任务统一先用轻量模型") && system.includes("普通信息查询不因使用read或bash而升级"));
       assert(system.includes(EMPLOYEE_DECISION_RULES), "decision guidance survives initial work, phase calls and resumption");
       assert(messages.some(message => message.role === "user" && message.text?.includes("仅缺少无法自行查得的必要信息或确需用户处理的阻碍才task_ask_user")));
-      assert.match(JSON.stringify(messages), /task_ask_user 仅用于缺少无法自行查得的必要信息/, "task rules are attached to the request as dynamic context, not the frozen system prefix");
+      assert.match(system + "\n" + JSON.stringify(messages), /task_ask_user 仅用于缺少无法自行查得的必要信息/, "task rules are attached either in frozen system prefix (new sessions) or dynamic context (resumed legacy sessions)");
       assert.equal(model.selection, "p/light");
       assert(definitions.some(tool => tool.name === "code_agent") && !definitions.some(tool => tool.name === "switch_scene"));
       return call("code", "code_agent", { task: "实现功能并验证" });
@@ -1458,7 +1458,8 @@ test("same-turn parallel browser_agent calls run concurrently with isolation not
         if (coordinatorTurn === 1) {
           const browserDef = defs.find((d) => d.name === "browser_agent")!;
           assert(browserDef.description.includes("同批并发 2–3 个 browser_agent"));
-          assert(browserDef.parameters.properties._after.description.includes("多个 browser_agent 可跨独立标签并行"));
+          assert.equal(browserDef.parameters.properties._after?.type, "array");
+          assert(browserDef.parameters.properties._after.description.includes("1-based"));
           return {
             role: "assistant",
             calls: [1, 2, 3, 4, 5].map((n) => ({
