@@ -3,9 +3,9 @@ name: Build vega-local
 on:
   push:
     branches: [master, main]
-    paths: ["local/**", "scripts/client-manifest.mjs", ".github/workflows/build-local-agent.yml"]
+    paths: ["local/**", "web/**", "shared/**", "scripts/build-client-web.mjs", "scripts/client-manifest.mjs", ".github/workflows/build-local-agent.yml"]
   pull_request:
-    paths: ["local/**", "scripts/client-manifest.mjs", ".github/workflows/build-local-agent.yml"]
+    paths: ["local/**", "web/**", "shared/**", "scripts/build-client-web.mjs", "scripts/client-manifest.mjs", ".github/workflows/build-local-agent.yml"]
   workflow_dispatch:
 
 jobs:
@@ -26,6 +26,16 @@ jobs:
           - { name: darwin-arm64, os: macos-latest, goos: darwin, goarch: arm64, out: vega-local-darwin-arm64, cgo: "0" }
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Build bundled web UI
+        run: |
+          npm ci
+          npm run build:client-web
 
       - uses: actions/setup-go@v5
         with:

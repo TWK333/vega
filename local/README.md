@@ -25,11 +25,11 @@ An operation never silently falls back to the other mode or to the server: if th
 
 The client listens on the first free loopback port in `47753–47762`; the extension pairs through `/pair`, authenticates `/poll` and `/reply` with that process's token, and executes CDP through `chrome.debugger`. Chrome does not need a `9222` remote-debugging listener. Multiple Chrome/Edge profiles can stay connected, with per-client queues, Chrome preferred for new turns, 20-second polls and the same 3-second ordinary / 10-second CDP deadlines as Nova. An acquired turn remains pinned to its browser and never silently switches profiles. Employee main tasks must use `employee.relay(scene=computer)` to reach the browser tool; a missing `chrome` tool or a failed `9222` probe is not evidence of extension failure. If the extension cannot proceed or a native dialog requires input, the assistant must stop and ask you to handle it, never fall back to desktop automation. Computer scenes retain `bash` for ordinary file, build, test and diagnostic commands. Command execution on both the server and native client rejects recognized native mouse/keyboard/focus APIs, UI automation tools, alternative browser drivers and encoded PowerShell commands before dispatch or process creation. This is a conservative literal-command guard, **not an OS sandbox**: it can also reject diagnostic text containing these names (use `read` instead), and cannot inspect arbitrary saved scripts or executables. Rebuild/restart the native client and upgrade the server for both checks to take effect.
 
-## 牵牛星桌面窗口（Windows）
+## 牵牛星桌面窗口（Windows / macOS）
 
-Windows 客户端启动时打开内置对话窗口（需要 Microsoft Edge WebView2 Runtime）。任务栏显示应用图标，窗口可拖动和缩放；关闭窗口只隐藏，双击托盘图标恢复，右键托盘选择 **退出** 才结束客户端。未授权时，牵牛星欢迎页的 **登录并授权** 会在系统浏览器中重新打开本站待确认的设备授权。授权后回到窗口，或点击 **检查授权状态**；不登录 Grok，也不改网页 OAuth。
+桌面客户端将 Vega Web 端前端界面直接打包并嵌入本机二进制（`local/resources/web`），启动时打开内置原生窗口（Windows 使用 Microsoft Edge WebView2 Runtime，macOS 使用 WKWebView）加载 `http://127.0.0.1:47673/`。页面静态资源由本机进程直接提供，`/api/*`、`/preview/*`、`/ui-sandbox/*` 和 `/clients/*` 同源反代至 `instance.json` 绑定的站点，支持完整的 Web 端功能（私聊、群聊、流式输出、任务、日程、文件管理、资源、设置与实时 SSE）。
 
-新版可以打开热心市民的私聊和群聊（群聊列在私聊下方），阅读最近对话、发送文本并自动刷出已保存的回复；不提供语音输入。现有设备 API 不提供逐字流式输出或更早的历史分页（最多最近 200 条原始消息）。创建或编辑热心市民、停止回复、确认任务和下载产物请用 Vega 网页。任务栏提示气泡和设置照旧。客户端与服务端须配套升级，才能同步未读并自动派发本机工作。
+任务栏/菜单栏显示应用图标，窗口支持原生标题栏、主题同步、拖动和缩放；关闭窗口只隐藏到托盘，点击托盘恢复，右键托盘选择 **退出** 才结束客户端。在侧栏底部 **本机客户端 → 本机设置** 或右键托盘 **设置** 可打开本地连接授权、浏览器模式（无头/有头 Chrome）、Chrome 扩展更新、补充内容与 `appuse` 确认配置。本地构建前可运行 `npm run build:client-web` 更新嵌入的 Web 资源。
 
 ## Device credentials and revocation
 

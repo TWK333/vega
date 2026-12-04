@@ -60,18 +60,12 @@ func butterflyPanelTarget(dir, url string) {
 	_ = os.WriteFile(filepath.Join(dir, "panel-target.txt"), []byte(url), 0o600)
 }
 
-// Settings and tray controls use the same local renderer entry point.
+// Settings and tray controls use the same local bundled Vega web UI entry point.
 func (a *Agent) assistantRendererURL() string {
-	if assistantGrokAssets == nil {
-		return a.assistantBase()
-	}
-	return a.assistantBase() + assistantGrokPath
+	return a.assistantBase()
 }
 
 func (a *Agent) assistantURL() string {
-	if _, _, paired := a.assistantCredential(); !paired && assistantGrokAssets != nil {
-		return ""
-	}
 	return a.assistantRendererURL()
 }
 

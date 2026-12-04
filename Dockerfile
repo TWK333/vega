@@ -1,10 +1,20 @@
 # syntax=docker/dockerfile:1
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web-build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY shared ./shared
+COPY web ./web
+COPY local/extension/vega-chrome ./local/extension/vega-chrome
+COPY scripts/build-client-web.mjs ./scripts/build-client-web.mjs
+RUN node scripts/build-client-web.mjs
+
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS clients
 WORKDIR /src
 COPY local/go.mod local/go.sum ./
 RUN go mod download
-COPY local/*.go local/*.html local/*.js local/*.syso local/*.ico local/VERSION ./
-COPY local/resources/grok ./resources/grok
+COPY local/*.go local/*.js local/*.syso local/*.ico local/VERSION ./
+COPY --from=web-build /app/local/resources/web ./resources/web
 COPY local/extension ./extension
 RUN set -eu; mkdir -p /out; \
     for target in windows/amd64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \

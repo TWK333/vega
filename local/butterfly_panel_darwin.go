@@ -21,8 +21,8 @@ import (
 
 const (
 	butterflyPanelTitle        = "牵牛星"
-	butterflyPanelWidth        = 1080
-	butterflyPanelHeight       = 780
+	butterflyPanelWidth        = 1280
+	butterflyPanelHeight       = 820
 	butterflyPanelMinWidth     = 560
 	butterflyPanelMinHeight    = 420
 	butterflyPanelMargin       = 8

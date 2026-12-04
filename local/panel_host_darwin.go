@@ -2,7 +2,7 @@
 
 package main
 
-// 面板自己的 Cocoa 窗口保留 Dock 最小化与缩放；Grok 对话页的无边框标题栏由 WKWebView 绘制。
+// macOS 桌面窗口宿主：使用系统原生 Cocoa 标题栏与 WKWebView，加载本地打包的 Vega Web 界面。
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc
@@ -17,9 +17,6 @@ extern void goVegaPanelNavigationFinished(void);
 
 static NSWindow *gPanelWindow = nil;
 static WKWebView *gPanelWebView = nil;
-static NSEvent *gLastMouseDownEvent = nil;
-static id gMouseMonitor = nil;
-static BOOL gPanelGrokMode = NO;
 
 static double vega_primary_screen_height(void) {
 	NSArray<NSScreen *> *screens = [NSScreen screens];
@@ -27,45 +24,6 @@ static double vega_primary_screen_height(void) {
 		return [screens objectAtIndex:0].frame.size.height;
 	}
 	return 900.0;
-}
-
-static void vega_panel_emit_state(BOOL visible) {
-	if (!gPanelWebView || !gPanelWindow || !gPanelGrokMode) {
-		return;
-	}
-	BOOL zoomed = [gPanelWindow isZoomed];
-	NSString *js = [NSString stringWithFormat:
-		@"window.vegaPanelDpiScale=window.devicePixelRatio||1;"
-		 "window.dispatchEvent(new CustomEvent('vega-window-state',{detail:{isMaximized:%s,visible:%s}}));",
-		zoomed ? "true" : "false", visible ? "true" : "false"];
-	[gPanelWebView evaluateJavaScript:js completionHandler:nil];
-}
-
-static void vega_panel_apply_chrome_locked(BOOL grokMode) {
-	gPanelGrokMode = grokMode;
-	if (!gPanelWindow) {
-		return;
-	}
-	NSWindowStyleMask mask = [gPanelWindow styleMask];
-	if (grokMode) {
-		mask |= NSWindowStyleMaskFullSizeContentView;
-		[gPanelWindow setStyleMask:mask];
-		[gPanelWindow setTitlebarAppearsTransparent:YES];
-		[gPanelWindow setTitleVisibility:NSWindowTitleHidden];
-	} else {
-		mask &= ~NSWindowStyleMaskFullSizeContentView;
-		[gPanelWindow setStyleMask:mask];
-		[gPanelWindow setTitlebarAppearsTransparent:NO];
-		[gPanelWindow setTitleVisibility:NSWindowTitleVisible];
-		[gPanelWindow setAppearance:nil];
-		[gPanelWindow setBackgroundColor:[NSColor windowBackgroundColor]];
-	}
-	NSButton *closeBtn = [gPanelWindow standardWindowButton:NSWindowCloseButton];
-	NSButton *minBtn = [gPanelWindow standardWindowButton:NSWindowMiniaturizeButton];
-	NSButton *zoomBtn = [gPanelWindow standardWindowButton:NSWindowZoomButton];
-	if (closeBtn) [closeBtn setHidden:grokMode];
-	if (minBtn) [minBtn setHidden:grokMode];
-	if (zoomBtn) [zoomBtn setHidden:grokMode];
 }
 
 static void vega_panel_save_geometry(void) {
@@ -100,20 +58,7 @@ static void vega_panel_save_geometry(void) {
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
 	[sender orderOut:nil];
-	vega_panel_emit_state(NO);
 	return NO;
-}
-
-- (void)windowDidResize:(NSNotification *)notification {
-	vega_panel_emit_state([gPanelWindow isVisible]);
-}
-
-- (void)windowDidMiniaturize:(NSNotification *)notification {
-	vega_panel_emit_state(NO);
-}
-
-- (void)windowDidDeminiaturize:(NSNotification *)notification {
-	vega_panel_emit_state(YES);
 }
 
 - (void)windowDidMove:(NSNotification *)notification {
@@ -126,7 +71,6 @@ static void vega_panel_save_geometry(void) {
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
 	goVegaPanelNavigationFinished();
-	vega_panel_emit_state([gPanelWindow isVisible] && ![gPanelWindow isMiniaturized]);
 }
 
 static BOOL vega_is_local_url(NSURL *url) {
@@ -186,7 +130,7 @@ static void vega_panel_install_menu(void) {
 	[NSApp setMainMenu:menubar];
 }
 
-static void vega_panel_start(const char *urlStr, int x, int y, int w, int h, int minW, int minH, int grokMode) {
+static void vega_panel_start(const char *urlStr, int x, int y, int w, int h, int minW, int minH) {
 	[NSApplication sharedApplication];
 	[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 	vega_panel_install_menu();
@@ -199,9 +143,6 @@ static void vega_panel_start(const char *urlStr, int x, int y, int w, int h, int
 
 	NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
 		NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
-	if (grokMode) {
-		style |= NSWindowStyleMaskFullSizeContentView;
-	}
 	gPanelWindow = [[NSWindow alloc] initWithContentRect:frame
 		styleMask:style
 		backing:NSBackingStoreBuffered
@@ -232,20 +173,9 @@ static void vega_panel_start(const char *urlStr, int x, int y, int w, int h, int
 
 	gPanelWebView = [[WKWebView alloc] initWithFrame:[[gPanelWindow contentView] bounds] configuration:config];
 	[gPanelWebView setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
-	[gPanelWebView setValue:@(NO) forKey:@"drawsBackground"];
 	[gPanelWebView setNavigationDelegate:gPanelDelegate];
 	[gPanelWebView setUIDelegate:gPanelDelegate];
 	[gPanelWindow setContentView:gPanelWebView];
-
-	vega_panel_apply_chrome_locked(grokMode ? YES : NO);
-
-	gMouseMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
-		handler:^NSEvent *(NSEvent *event) {
-			if ([event window] == gPanelWindow) {
-				gLastMouseDownEvent = event;
-			}
-			return event;
-		}];
 
 	NSURL *nsURL = [NSURL URLWithString:[NSString stringWithUTF8String:urlStr]];
 	if (nsURL) {
@@ -256,24 +186,14 @@ static void vega_panel_start(const char *urlStr, int x, int y, int w, int h, int
 	[NSApp run];
 }
 
-static void vega_panel_navigate(const char *urlStr, int grokMode) {
+static void vega_panel_navigate(const char *urlStr) {
 	NSString *target = urlStr ? [NSString stringWithUTF8String:urlStr] : nil;
 	dispatch_async(dispatch_get_main_queue(), ^{
-		vega_panel_apply_chrome_locked(grokMode ? YES : NO);
 		if (target && gPanelWebView) {
 			NSURL *nsURL = [NSURL URLWithString:target];
 			if (nsURL) {
 				[gPanelWebView loadRequest:[NSURLRequest requestWithURL:nsURL]];
 			}
-		}
-	});
-}
-
-static void vega_panel_set_chrome(int grokMode) {
-	dispatch_async(dispatch_get_main_queue(), ^{
-		vega_panel_apply_chrome_locked(grokMode ? YES : NO);
-		if (grokMode && gPanelWindow) {
-			vega_panel_emit_state([gPanelWindow isVisible] && ![gPanelWindow isMiniaturized]);
 		}
 	});
 }
@@ -286,7 +206,6 @@ static void vega_panel_show(void) {
 		}
 		[gPanelWindow makeKeyAndOrderFront:nil];
 		[NSApp activateIgnoringOtherApps:YES];
-		vega_panel_emit_state(YES);
 	});
 }
 
@@ -294,7 +213,6 @@ static void vega_panel_park(void) {
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (!gPanelWindow) return;
 		[gPanelWindow orderOut:nil];
-		vega_panel_emit_state(NO);
 	});
 }
 
@@ -318,35 +236,9 @@ static void vega_panel_cmd(const char *cmd) {
 	NSString *action = cmd ? [NSString stringWithUTF8String:cmd] : @"";
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (!gPanelWindow) return;
-		if ([action isEqualToString:@"vega-window:minimize"]) {
-			[gPanelWindow miniaturize:nil];
-		} else if ([action isEqualToString:@"vega-window:toggle-maximize"]) {
-			[gPanelWindow zoom:nil];
-		} else if ([action isEqualToString:@"vega-window:close"]) {
-			[gPanelWindow orderOut:nil];
-			vega_panel_emit_state(NO);
-		} else if ([action isEqualToString:@"vega-window:drag"]) {
-			NSEvent *ev = gLastMouseDownEvent;
-			if (!ev || [ev window] != gPanelWindow || [ev type] != NSEventTypeLeftMouseDown) {
-				NSPoint screenPt = [NSEvent mouseLocation];
-				NSRect winRect = [gPanelWindow convertRectFromScreen:NSMakeRect(screenPt.x, screenPt.y, 0, 0)];
-				ev = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
-					location:winRect.origin
-					modifierFlags:0
-					timestamp:[[NSProcessInfo processInfo] systemUptime]
-					windowNumber:[gPanelWindow windowNumber]
-					context:nil
-					eventNumber:0
-					clickCount:1
-					pressure:1.0];
-			}
-			if (ev) {
-				gLastMouseDownEvent = nil;
-				[gPanelWindow performWindowDragWithEvent:ev];
-			}
-		} else if ([action isEqualToString:@"vega-window:theme-dark"]) {
+		if ([action isEqualToString:@"vega-window:theme-dark"]) {
 			[gPanelWindow setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
-			[gPanelWindow setBackgroundColor:[NSColor colorWithRed:24.0/255.0 green:24.0/255.0 blue:24.0/255.0 alpha:1.0]];
+			[gPanelWindow setBackgroundColor:[NSColor colorWithRed:14.0/255.0 green:18.0/255.0 blue:32.0/255.0 alpha:1.0]];
 		} else if ([action isEqualToString:@"vega-window:theme-light"]) {
 			[gPanelWindow setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameAqua]];
 			[gPanelWindow setBackgroundColor:[NSColor whiteColor]];
@@ -368,44 +260,19 @@ var (
 	panelCurrentURL string
 )
 
-func panelUsesGrok(url string) bool {
-	return strings.HasPrefix(url, "http://"+localAddress+"/assistant/") && strings.HasSuffix(url, "/"+assistantGrokPath)
-}
-
-func handleDarwinPanelNavigationFinished() {
-	panelURLMu.Lock()
-	url := panelCurrentURL
-	panelURLMu.Unlock()
-	if panelUsesGrok(url) {
-		C.vega_panel_set_chrome(1)
-	} else {
-		C.vega_panel_set_chrome(0)
-	}
-}
+func handleDarwinPanelNavigationFinished() {}
 
 func panelWindowMessage(text string) {
-	if text == "vega-window:chat-ready" {
-		panelURLMu.Lock()
-		if token, ok := strings.CutPrefix(panelCurrentURL, "http://"+localAddress+"/config/"); ok {
-			token, _, _ = strings.Cut(token, "?")
-			panelCurrentURL = "http://" + localAddress + "/assistant/" + token + "/" + assistantGrokPath
-		}
-		grok := panelUsesGrok(panelCurrentURL)
-		panelURLMu.Unlock()
-		if grok {
-			C.vega_panel_set_chrome(1)
-		}
-		return
-	}
-	panelURLMu.Lock()
-	grok := panelUsesGrok(panelCurrentURL)
-	panelURLMu.Unlock()
-	if !grok {
-		return
-	}
 	switch text {
-	case "vega-window:minimize", "vega-window:toggle-maximize", "vega-window:close",
-		"vega-window:drag", "vega-window:theme-dark", "vega-window:theme-light":
+	case "vega-window:app-ready":
+		panelURLMu.Lock()
+		panelCurrentURL = "http://" + localAddress + "/"
+		panelURLMu.Unlock()
+	case "vega-window:settings-open":
+		panelURLMu.Lock()
+		panelCurrentURL = "http://" + localAddress + "/config/"
+		panelURLMu.Unlock()
+	case "vega-window:theme-dark", "vega-window:theme-light":
 		cCmd := C.CString(text)
 		C.vega_panel_cmd(cCmd)
 		C.free(unsafe.Pointer(cCmd))
@@ -417,8 +284,9 @@ func panelNavigateIfNeeded() {
 	if target == "" {
 		return
 	}
+	isConfig := strings.HasPrefix(target, "http://"+localAddress+"/config/")
 	panelURLMu.Lock()
-	changed := target != panelCurrentURL
+	changed := isConfig || target != panelCurrentURL
 	if changed {
 		panelCurrentURL = target
 	}
@@ -426,11 +294,7 @@ func panelNavigateIfNeeded() {
 	if changed {
 		cURL := C.CString(target)
 		defer C.free(unsafe.Pointer(cURL))
-		grok := C.int(0)
-		if panelUsesGrok(target) {
-			grok = 1
-		}
-		C.vega_panel_navigate(cURL, grok)
+		C.vega_panel_navigate(cURL)
 	}
 }
 
@@ -464,11 +328,7 @@ func panelHostStart(url string) bool {
 
 	cURL := C.CString(url)
 	defer C.free(unsafe.Pointer(cURL))
-	grok := C.int(0)
-	if panelUsesGrok(url) {
-		grok = 1
-	}
 	C.vega_panel_start(cURL, C.int(x), C.int(y), C.int(width), C.int(height),
-		C.int(butterflyPanelMinWidth), C.int(butterflyPanelMinHeight), grok)
+		C.int(butterflyPanelMinWidth), C.int(butterflyPanelMinHeight))
 	return true
 }

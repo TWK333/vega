@@ -25,6 +25,12 @@ const props = defineProps({
 });
 const emit = defineEmits(["choose", "open-group", "create", "navigate", "logout", "close", "expand", "select-session", "remove-session"]);
 const clientOpen = ref(false);
+const localClientSettings = typeof window !== "undefined" ? window.__VEGA_LOCAL_CLIENT__?.settingsUrl || "" : "";
+function openLocalSettings() {
+  if (!localClientSettings) return;
+  try { window.chrome?.webview?.postMessage?.("vega-window:settings-open"); } catch {}
+  window.location.assign(localClientSettings);
+}
 const roleLabel = { admin: "管理员", operator: "操作用户", viewer: "只读用户" };
 const adminNav = [["debug", "调试会话", "code"]];
 const runningOf = (entry) => entry.inProgressTasks ?? entry.runningTasks ?? 0;
@@ -126,7 +132,7 @@ const unreadLabel = (n) => n > 99 ? "99+" : String(n);
           <strong>本机客户端</strong>
           <ul v-if="clients?.length"><li v-for="client in clients" :key="client.id"><span class="dot ok" aria-hidden="true"></span>{{ client.name }}<small>{{ client.platform }} · {{ client.id.slice(0, 6) }}</small></li></ul>
           <p v-else class="hint">没有在线客户端。首次启动客户端后，请在本站打开的授权页面确认。</p>
-          <div class="actions"><button type="button" class="sm ghost" @click="clientOpen = false">关闭</button></div>
+          <div class="actions"><button v-if="localClientSettings" type="button" class="sm" @click="openLocalSettings">本机设置</button><button type="button" class="sm ghost" @click="clientOpen = false">关闭</button></div>
         </div>
       </div>
       <div class="account-row">

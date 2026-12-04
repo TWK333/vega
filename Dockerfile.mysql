@@ -2,12 +2,22 @@
 # Vega 镜像，数据库用 MySQL（8.0.19+，不支持 MariaDB）：镜像本身不包含也不启动 MySQL，连接外部已有的库。除下面 ENV 中的 DB_TYPE/MYSQL_* 默认值外与 Dockerfile 完全一致。
 # 运行时传 MYSQL_URL（或 MYSQL_HOST/MYSQL_PORT/MYSQL_USER/MYSQL_PASSWORD/MYSQL_DATABASE）；截图等文件仍在 /data/files，需持久化 /data。
 #   docker build -f Dockerfile.mysql -t vega:mysql .
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web-build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY shared ./shared
+COPY web ./web
+COPY local/extension/vega-chrome ./local/extension/vega-chrome
+COPY scripts/build-client-web.mjs ./scripts/build-client-web.mjs
+RUN node scripts/build-client-web.mjs
+
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS clients
 WORKDIR /src
 COPY local/go.mod local/go.sum ./
 RUN go mod download
-COPY local/*.go local/*.html local/*.js local/*.syso local/*.ico local/VERSION ./
-COPY local/resources/grok ./resources/grok
+COPY local/*.go local/*.js local/*.syso local/*.ico local/VERSION ./
+COPY --from=web-build /app/local/resources/web ./resources/web
 COPY local/extension ./extension
 RUN set -eu; mkdir -p /out; \
     for target in windows/amd64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \

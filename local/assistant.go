@@ -1,31 +1,17 @@
 package main
 
-// 蝴蝶面板的界面与数据通道：面板里不登录网站、也不加载站点前端。
-// 页面资源由本进程直接发给 WebView2，数据由这段代码带设备凭据
-// 转发给本站点的 /api/local-agent/chat/*（原生客户端通道）。
-// 地址带 configToken：本机别的程序不知道令牌就打不开，接口也只认这个令牌。
+// 原生设备聊天接口通道与旧路径重定向：桌面窗口现在直接加载内置打包的 Vega Web 界面，
+// 此处保留 /assistant/<token>/api/* 设备凭据通道与 /assistant/<token>/ → / 的跳转。
 
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"encoding/json"
 	"io"
-	"io/fs"
 	"net/http"
 	"strings"
 	"time"
 )
-
-//go:embed assistant_page.html
-var assistantPage []byte
-
-//go:embed assistant_marked.js
-var assistantMarked []byte
-
-const assistantGrokPath = "grok/"
-
-var assistantGrokAssets fs.FS // embedded on desktop (Windows & macOS)
 
 func (a *Agent) assistantMount(mux *http.ServeMux) {
 	base := a.assistantPath()
@@ -34,49 +20,22 @@ func (a *Agent) assistantMount(mux *http.ServeMux) {
 		switch {
 		case strings.HasPrefix(path, "api/"):
 			a.assistantAPI(w, r, strings.TrimPrefix(path, "api/"))
-		case path == "" && r.Method == http.MethodGet && assistantGrokAssets != nil:
-			http.Redirect(w, r, base+assistantGrokPath, http.StatusFound)
-		case path == "marked.js" && r.Method == http.MethodGet && assistantGrokAssets == nil:
-			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			_, _ = w.Write(assistantMarked)
-		case path == "" && r.Method == http.MethodGet && assistantGrokAssets == nil:
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			_, _ = w.Write(assistantPage)
+		case path == "" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+			http.Redirect(w, r, "/", http.StatusFound)
 		default:
 			http.NotFound(w, r)
 		}
 	})
-	if assistantGrokAssets != nil {
-		grokBase := base + assistantGrokPath
-		static := http.StripPrefix(grokBase, http.FileServerFS(assistantGrokAssets))
-		mux.HandleFunc(grokBase, func(w http.ResponseWriter, r *http.Request) {
-			path := strings.TrimPrefix(r.URL.Path, grokBase)
-			if strings.HasPrefix(path, "api/") {
-				a.assistantAPI(w, r, strings.TrimPrefix(path, "api/"))
-				return
-			}
-			w.Header().Set("Referrer-Policy", "no-referrer")
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			// The bundled renderer is local UI, not a client for Grok accounts or external services.
-			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self' blob:; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
-			if path == "" || path == "index.html" || path == "grok_bridge.js" {
-				w.Header().Set("Cache-Control", "no-store")
-			}
-			static.ServeHTTP(w, r)
-		})
-	}
 }
 
-// assistantPath 面板页面与接口在本地服务器上的路径前缀。
+// assistantPath 面板兼容接口在本地服务器上的路径前缀。
 func (a *Agent) assistantPath() string {
 	return "/assistant/" + a.configToken + "/"
 }
 
-// assistantBase 面板页面地址（本地环回 + 令牌）。
+// assistantBase 本地内置 Web 界面首页地址。
 func (a *Agent) assistantBase() string {
-	return "http://" + localAddress + a.assistantPath()
+	return "http://" + localAddress + "/"
 }
 
 // assistantAPI 只开放现有设备通道的操作，不代理网站登录、OAuth 或任意 URL。

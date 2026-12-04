@@ -140,7 +140,8 @@ func main() {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/config/"+a.configToken, a.configure)
-	a.assistantMount(mux) // 蝴蝶面板的本地页面与数据接口
+	a.assistantMount(mux) // 兼容设备聊天通道与旧入口跳转
+	a.webAppMount(mux)    // 本地打包的 Vega Web 界面与同源反代
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(lis) }()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -176,6 +177,7 @@ func main() {
 			configure()
 		}
 	})
+	fmt.Fprintln(os.Stderr, "vega-local: web UI at http://"+localAddress+"/")
 	fmt.Fprintln(os.Stderr, "vega-local: connection settings at http://"+localAddress+"/config/"+a.configToken)
 	a.clientLog("本地端口 %s 已启用（浏览器需在同一台电脑打开站点）", localAddress)
 	quit := func() {

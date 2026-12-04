@@ -48,6 +48,14 @@ fi
 rm -rf "${OUT_APP}"
 mkdir -p "${MACOS_DIR}" "${RES_DIR}"
 
+if command -v node >/dev/null 2>&1 && [[ -d "${ROOT_DIR}/node_modules" ]]; then
+  echo "==> Building bundled web UI into local/resources/web..."
+  node "${ROOT_DIR}/scripts/build-client-web.mjs"
+elif [[ ! -f "${ROOT_DIR}/local/resources/web/index.html" ]]; then
+  echo "Error: local/resources/web/index.html missing; run 'npm ci && npm run build:client-web' first." >&2
+  exit 1
+fi
+
 echo "==> Building vega-local (${VERSION}, darwin/${GOARCH_TARGET}, CGO_ENABLED=1)..."
 (
   cd "${ROOT_DIR}/local"

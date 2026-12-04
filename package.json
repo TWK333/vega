@@ -10,6 +10,7 @@
     "dev": "nitro dev",
     "dev:web": "vite --config web/vite.config.js",
     "build:web": "vite build --config web/vite.config.js",
+    "build:client-web": "node scripts/build-client-web.mjs",
     "build": "npm run build:web && nitro build",
     "build:mac-app": "bash scripts/build-macos-app.sh --out /Applications/Vega.app",
     "start": "node .output/server/index.mjs",

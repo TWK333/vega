@@ -17,6 +17,9 @@ function applyThemeToDom(mode) {
   document.documentElement.dataset.theme = mode;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute("content", mode === "ink-light" ? "#ffffff" : "#0e1220");
+  try {
+    window.chrome?.webview?.postMessage?.(mode === "ink-dark" ? "vega-window:theme-dark" : "vega-window:theme-light");
+  } catch {}
 }
 
 export function initTheme() {

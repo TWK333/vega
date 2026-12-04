@@ -2,12 +2,11 @@
 
 package main
 
-// 面板自己的 Win32 窗口保留系统任务栏和缩放；对话页的标题栏由 WebView2 绘制。
+// Windows 桌面窗口宿主：使用系统原生标题栏、任务栏与缩放，内置 WebView2 加载本地打包的 Vega Web 界面。
 
 import (
 	"fmt"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -20,69 +19,34 @@ const (
 	butterflyPanelClass = "VegaDesktopWindow"
 	panelShowMsg        = 0x8000 + 1 // WM_APP + 1
 	panelShutdownMsg    = 0x8000 + 2 // WM_APP + 2
-	panelResizeMargin   = 6
-	panelWSCaption      = 0x00C00000 // WS_CAPTION
 )
 
 var (
-	procPanelLoadIcon       = panelUser32.NewProc("LoadIconW")
-	procPanelZoomed         = panelUser32.NewProc("IsZoomed")
-	procPanelIconic         = panelUser32.NewProc("IsIconic")
-	procPanelVisible        = panelUser32.NewProc("IsWindowVisible")
-	procPanelWindowMonitor  = panelUser32.NewProc("MonitorFromWindow")
-	procPanelReleaseCapture = panelUser32.NewProc("ReleaseCapture")
-	procPanelDwmAttribute   = windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
+	procPanelLoadIcon     = panelUser32.NewProc("LoadIconW")
+	procPanelZoomed       = panelUser32.NewProc("IsZoomed")
+	procPanelIconic       = panelUser32.NewProc("IsIconic")
+	procPanelVisible      = panelUser32.NewProc("IsWindowVisible")
+	procPanelDwmAttribute = windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
 )
 
-func panelUsesGrok(url string) bool {
-	return strings.HasPrefix(url, "http://"+localAddress+"/assistant/") && strings.HasSuffix(url, "/"+assistantGrokPath)
-}
-
-func panelFrameStyle(style uintptr, url string) uintptr {
-	// NCCALCSIZE reserves the resize edges, but Windows can still draw a WS_CAPTION on top.
-	if panelUsesGrok(url) {
-		return style &^ panelWSCaption
-	}
-	return style | panelWSCaption
-}
-
-// panelWindowMessage only accepts commands for this window, never arbitrary native calls.
+// panelWindowMessage only accepts theme and navigation sync messages from the local WebView.
 func panelWindowMessage(text string) {
 	hwnd := panelHostWindow()
-	// The settings page's own back link can navigate without a tray message.
-	if text == "vega-window:chat-ready" {
-		if token, ok := strings.CutPrefix(panelCurrentURL, "http://"+localAddress+"/config/"); ok {
-			token, _, _ = strings.Cut(token, "?")
-			panelCurrentURL = "http://" + localAddress + "/assistant/" + token + "/" + assistantGrokPath
-			butterflyPanelChrome(hwnd)
-		}
-		return
-	}
-	if !panelUsesGrok(panelCurrentURL) {
-		return
-	}
 	switch text {
-	case "vega-window:minimize":
-		_, _, _ = procPanelShow.Call(uintptr(hwnd), 6) // SW_MINIMIZE
-	case "vega-window:toggle-maximize":
-		command := uintptr(3) // SW_MAXIMIZE
-		if zoomed, _, _ := procPanelZoomed.Call(uintptr(hwnd)); zoomed != 0 {
-			command = 9 // SW_RESTORE
-		}
-		_, _, _ = procPanelShow.Call(uintptr(hwnd), command)
-	case "vega-window:close":
-		_, _, _ = procPanelPost.Call(uintptr(hwnd), 0x0010, 0, 0) // WM_CLOSE
-	case "vega-window:drag":
-		_, _, _ = procPanelReleaseCapture.Call()
-		_, _, _ = procPanelPost.Call(uintptr(hwnd), 0x0112, 0xF012, 0) // WM_SYSCOMMAND, SC_MOVE | HTCAPTION
+	case "vega-window:app-ready":
+		panelCurrentURL = "http://" + localAddress + "/"
+	case "vega-window:settings-open":
+		panelCurrentURL = "http://" + localAddress + "/config/"
 	case "vega-window:theme-dark", "vega-window:theme-light":
 		dark := int32(0)
 		color := edge.COREWEBVIEW2_COLOR{A: 255, R: 255, G: 255, B: 255}
 		if text == "vega-window:theme-dark" {
 			dark = 1
-			color = edge.COREWEBVIEW2_COLOR{A: 255, R: 24, G: 24, B: 24}
+			color = edge.COREWEBVIEW2_COLOR{A: 255, R: 14, G: 18, B: 32}
 		}
-		_, _, _ = procPanelDwmAttribute.Call(uintptr(hwnd), 20, uintptr(unsafe.Pointer(&dark)), 4)
+		if hwnd != 0 {
+			_, _, _ = procPanelDwmAttribute.Call(uintptr(hwnd), 20, uintptr(unsafe.Pointer(&dark)), 4)
+		}
 		if browser := panelHostBrowser(); browser != nil {
 			if controller := browser.GetController().GetICoreWebView2Controller2(); controller != nil {
 				_ = controller.PutDefaultBackgroundColor(color)
@@ -125,34 +89,6 @@ func panelDPI(hwnd windows.Handle) uint32 {
 	return butterflyDPI()
 }
 
-func panelResizeHit(rect appuseWinRect, x, y, margin int32) uintptr {
-	left, right := x < rect.Left+margin, x >= rect.Right-margin
-	switch {
-	case y < rect.Top+margin:
-		if left {
-			return 13
-		} // HTTOPLEFT
-		if right {
-			return 14
-		} // HTTOPRIGHT
-		return 12 // HTTOP
-	case y >= rect.Bottom-margin:
-		if left {
-			return 16
-		} // HTBOTTOMLEFT
-		if right {
-			return 17
-		} // HTBOTTOMRIGHT
-		return 15 // HTBOTTOM
-	case left:
-		return 10 // HTLEFT
-	case right:
-		return 11 // HTRIGHT
-	default:
-		return 1 // HTCLIENT
-	}
-}
-
 // Keep WebView2's last usable bounds while the native window is minimized or hidden.
 func panelSyncWebView(hwnd windows.Handle, browser *edge.Chromium, minimized bool) error {
 	shown, _, _ := procPanelVisible.Call(uintptr(hwnd))
@@ -160,44 +96,16 @@ func panelSyncWebView(hwnd windows.Handle, browser *edge.Chromium, minimized boo
 	var rect appuseWinRect
 	ok, _, _ := procChipClientRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rect)))
 	visible := !minimized && iconic == 0 && shown != 0 && ok != 0 && rect.Right > rect.Left && rect.Bottom > rect.Top
-	var err error
 	if visible {
 		browser.Resize()
 		_ = browser.NotifyParentWindowPositionChanged()
-		err = browser.Show()
-	} else {
-		err = browser.Hide()
+		return browser.Show()
 	}
-	if panelUsesGrok(panelCurrentURL) {
-		zoomed, _, _ := procPanelZoomed.Call(uintptr(hwnd))
-		dpi := panelDPI(hwnd)
-		browser.Eval(fmt.Sprintf("window.vegaPanelDpiScale=%g;window.dispatchEvent(new CustomEvent('vega-window-state',{detail:{isMaximized:%t,visible:%t}}))", float64(dpi)/96, zoomed != 0, visible))
-	}
-	return err
+	return browser.Hide()
 }
 
 func panelHostWndProc(hwnd windows.Handle, message uint32, wparam, lparam uintptr) uintptr {
 	switch message {
-	case 0x0083: // WM_NCCALCSIZE
-		if panelUsesGrok(panelCurrentURL) && lparam != 0 {
-			if zoomed, _, _ := procPanelZoomed.Call(uintptr(hwnd)); zoomed == 0 {
-				// Leave actual non-client edges outside WebView2's child, as in a native resizable frame.
-				rect := *(**appuseWinRect)(unsafe.Pointer(&lparam)) // both forms start with a RECT
-				margin := butterflyScale(panelResizeMargin, panelDPI(hwnd))
-				rect.Left, rect.Top, rect.Right, rect.Bottom = rect.Left+margin, rect.Top+margin, rect.Right-margin, rect.Bottom-margin
-			}
-			return 0
-		}
-	case 0x0084: // WM_NCHITTEST
-		if panelUsesGrok(panelCurrentURL) {
-			var rect appuseWinRect
-			zoomed, _, _ := procPanelZoomed.Call(uintptr(hwnd))
-			if ok, _, _ := procPanelRect.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&rect))); ok != 0 && zoomed == 0 {
-				x, y := int32(int16(lparam)), int32(int16(lparam>>16))
-				return panelResizeHit(rect, x, y, butterflyScale(panelResizeMargin, panelDPI(hwnd)))
-			}
-			return 1 // HTCLIENT
-		}
 	case 0x0003: // WM_MOVE
 		if browser := panelHostBrowser(); browser != nil {
 			_ = browser.NotifyParentWindowPositionChanged()
@@ -225,19 +133,6 @@ func panelHostWndProc(hwnd windows.Handle, message uint32, wparam, lparam uintpt
 			info := *(**panelMinMaxInfo)(unsafe.Pointer(&lparam))
 			dpi := panelDPI(hwnd)
 			info.MinTrackSize = appuseWinPoint{X: butterflyScale(butterflyPanelMinWidth, dpi), Y: butterflyScale(butterflyPanelMinHeight, dpi)}
-			monitor, _, _ := procPanelWindowMonitor.Call(uintptr(hwnd), 2)
-			area := struct {
-				Size          uint32
-				Monitor, Work appuseWinRect
-				Flags         uint32
-			}{}
-			area.Size = uint32(unsafe.Sizeof(area))
-			if panelUsesGrok(panelCurrentURL) {
-				if ok, _, _ := procPanelInfo.Call(monitor, uintptr(unsafe.Pointer(&area))); ok != 0 {
-					info.MaxPosition = appuseWinPoint{X: area.Work.Left - area.Monitor.Left, Y: area.Work.Top - area.Monitor.Top}
-					info.MaxSize = appuseWinPoint{X: area.Work.Right - area.Work.Left, Y: area.Work.Bottom - area.Work.Top}
-				}
-			}
 		}
 		return 0
 	case panelShowMsg:
@@ -257,7 +152,7 @@ func panelHostWndProc(hwnd windows.Handle, message uint32, wparam, lparam uintpt
 		_ = panelSyncWebView(hwnd, browser, false)
 		panelClaimForeground(hwnd)
 		return 0
-	case 0x0010: // WM_CLOSE: keep the client and its chat alive in the tray.
+	case 0x0010: // WM_CLOSE: keep the client and its web UI alive in the tray.
 		_, _, _ = procPanelShow.Call(uintptr(hwnd), 0) // SW_HIDE
 		if browser := panelHostBrowser(); browser != nil {
 			_ = panelSyncWebView(hwnd, browser, false)
@@ -288,10 +183,6 @@ func panelCreateWindow(class chipWindowClass, x, y, width, height int32) (uintpt
 		uintptr(uint32(x)), uintptr(uint32(y)),
 		uintptr(width), uintptr(height),
 		0, 0, uintptr(class.Instance), 0)
-	if hwnd != 0 {
-		// CreateWindowEx adds WS_CAPTION to an overlapped window; remove it for chat before showing it.
-		butterflyPanelChrome(windows.Handle(hwnd))
-	}
 	return hwnd, last
 }
 
@@ -339,7 +230,6 @@ func panelHostStart(url string) bool {
 	panelHost.Lock()
 	panelHost.browser = chromium
 	panelHost.Unlock()
-	// 普通面板用不透明底色；提示气泡的透明合成设置不能沿用到这里。
 	if c := chromium.GetController(); c != nil {
 		if c2 := c.GetICoreWebView2Controller2(); c2 != nil {
 			_ = c2.PutDefaultBackgroundColor(edge.COREWEBVIEW2_COLOR{A: 255, R: 255, G: 255, B: 255})

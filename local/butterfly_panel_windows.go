@@ -23,9 +23,9 @@ import (
 
 const (
 	butterflyPanelTitle = "牵牛星"
-	// 现在是普通窗口，不是气泡：默认给够面积放得下对话和设置，用户拖过就按上次的大小打开。
-	butterflyPanelWidth        = 1080
-	butterflyPanelHeight       = 780
+	// 默认按宽屏三栏尺寸居中打开，用户拖过就按上次的大小打开。
+	butterflyPanelWidth        = 1280
+	butterflyPanelHeight       = 820
 	butterflyPanelMinWidth     = 560
 	butterflyPanelMinHeight    = 420
 	butterflyPanelMargin       = 8
@@ -216,27 +216,20 @@ func panelTarget() string {
 	return target
 }
 
-// panelNavigate 需要时把面板翻到另一个页面（对话 ↔ 设置）。
+// panelNavigate 需要时把面板翻到另一个页面（主界面 ↔ 设置）。
 func panelNavigate(hwnd windows.Handle) {
 	target := panelTarget()
-	if target == "" || target == panelCurrentURL {
+	if target == "" {
+		return
+	}
+	isConfig := strings.HasPrefix(target, "http://"+localAddress+"/config/")
+	if target == panelCurrentURL && !isConfig {
 		return
 	}
 	if browser := panelHostBrowser(); browser != nil {
 		panelCurrentURL = target
-		butterflyPanelChrome(hwnd)
 		browser.Navigate(target)
 	}
-}
-
-// Settings uses the native caption; chat uses its own. Keep the resize and minimize/maximize styles.
-func butterflyPanelChrome(hwnd windows.Handle) {
-	const gwlStyle = ^uintptr(15) // GWL_STYLE (-16)
-	style, _, _ := procPanelStyle.Call(uintptr(hwnd), gwlStyle)
-	if next := panelFrameStyle(style, panelCurrentURL); next != style {
-		_, _, _ = procPanelSetStyle.Call(uintptr(hwnd), gwlStyle, next)
-	}
-	_, _, _ = procPanelPlace.Call(uintptr(hwnd), 0, 0, 0, 0, 0, 0x0020|0x0002|0x0001|0x0004|0x0010) // FRAMECHANGED|NOMOVE|NOSIZE|NOZORDER|NOACTIVATE
 }
 
 // panelGeometry 用户拖过的窗口位置与大小：下次还按它打开（仍然收口在工作区内）。

@@ -253,13 +253,6 @@ test("64x64 multi-angle rigged pixel citizens expose 7 skeletal parts across fro
   const astroAngles = new Set(astroFloat.keyframes.map((k: any) => `${k.angle}:${k.facing}`));
   assert(astroAngles.has("front:right") && astroAngles.has("side:right") && astroAngles.has("back:right") && astroAngles.has("side:left"), "astronaut:float rotates 360° across all 4 headings");
 
-  // Verify local/assistant_page.html embedded PixelAvatar engine is synced with 64×64 multi-angle rig
-  const assistantHtml = readFileSync("local/assistant_page.html", "utf8");
-  assert(assistantHtml.includes("const PIXEL_GRID_SIZE = 64;"), "assistant_page.html synced to 64×64 grid");
-  assert(assistantHtml.includes('const RIG_ANGLES = Object.freeze(["front", "side", "back"]);'), "assistant_page.html includes RIG_ANGLES");
-  assert(assistantHtml.includes("shadePaletteForAngle"), "assistant_page.html includes angle-aware 3D shading");
-  assert(assistantHtml.includes("RIG_PARTS, RIG_ANGLES"), "assistant_page.html exposes RIG_PARTS & RIG_ANGLES on window.PixelAvatar");
-
   // 5. Verify (role, clip, frame, hex) cache behavior & backward-compatible 3-arg API
   clearPixelFrameCache();
   assert.equal(getPixelFrameCacheSize(), 0);
