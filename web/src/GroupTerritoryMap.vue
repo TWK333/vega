@@ -43,8 +43,7 @@ const focusedChainName = ref("");
 const showCuts = ref(true);
 const beaconsExpanded = ref(false);
 const statusNote = ref("");
-const localMode = ref(null); // null -> follows Vega global theme; "light" | "dark" -> manual override
-const mapMode = computed(() => localMode.value || (theme.value === "ink-dark" ? "dark" : "light"));
+const mapMode = computed(() => (theme.value === "ink-dark" ? "dark" : "light"));
 
 const tooltip = ref({
   show: false,
@@ -80,6 +79,7 @@ let cachedWorldRoot = null;
 let cachedSquareCuts = null;
 let cachedSeamBounds = null; // { seed, x0, x1, y0, y1 }
 let hasFittedOnce = false;
+let hasPlayedEntrance = false;
 let lastGroupId = "";
 let previousCells = new Map();
 let previousTaskSnapshot = new Map(); // taskId -> { status, title, d, cx, cy, provinceId }
@@ -133,7 +133,7 @@ function svgSnapshotStyles(mode) {
   `;
 }
 
-function serializeSvgSnapshot(svg, w, h, mode) {
+function serializeSvgSnapshot(svg, w, h, mode, { baseOnly = false } = {}) {
   const copy = svg.cloneNode(true);
   copy.setAttribute("xmlns", "http://www.w3.org/2000/svg");
   copy.setAttribute("viewBox", `${PAN_OVERSCAN} ${PAN_OVERSCAN} ${w} ${h}`);
@@ -141,7 +141,12 @@ function serializeSvgSnapshot(svg, w, h, mode) {
   copy.setAttribute("height", String(h));
   copy.removeAttribute("style");
   const root = copy.querySelector("#worldRoot");
-  if (root) root.removeAttribute("clip-path");
+  if (root) {
+    root.removeAttribute("clip-path");
+    if (baseOnly) {
+      for (const el of [...root.querySelectorAll('[data-layer="content"]')]) el.remove();
+    }
+  }
   copy.prepend(svgNode("style", {}, svgSnapshotStyles(mode)));
   return new XMLSerializer().serializeToString(copy);
 }
@@ -266,6 +271,209 @@ async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, ori
       ctx.fill(path);
       ctx.shadowColor = "transparent";
       face(turn < 0.5 ? oldBmp : newBmp, v);
+      ctx.restore();
+    }
+    rafId = requestAnimationFrame(paint);
+  };
+  rafId = requestAnimationFrame(paint);
+}
+
+function collectEntrancePieces(pieces, layout, seedOffset) {
+  const byKey = new Map(pieces.map((p) => [p.key, p]));
+  const coverBox = (x0, y0, x1, y1) => {
+    const gx0 = Math.floor(x0 / SQUARE_SIZE);
+    const gx1 = Math.floor(x1 / SQUARE_SIZE);
+    const gy0 = Math.floor(y0 / SQUARE_SIZE);
+    const gy1 = Math.floor(y1 / SQUARE_SIZE);
+    for (let gy = gy0; gy <= gy1; gy++) {
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const key = `${gx},${gy}`;
+        if (!byKey.has(key)) byKey.set(key, { key, x: gx, y: gy, d: pieceOutline(gx, gy, seedOffset), owners: [] });
+      }
+    }
+  };
+  if (layout?.coords) {
+    for (const pos of layout.coords.values()) {
+      coverBox(pos.cx - 88, pos.cy - 44, pos.cx + 88, pos.cy + 66);
+    }
+  }
+  if (layout?.borders?.byProv) {
+    for (const pb of layout.borders.byProv.values()) {
+      if (!pb?.xs?.length) continue;
+      const avgX = pb.xs.reduce((s, v) => s + v, 0) / pb.xs.length;
+      coverBox(avgX - 108, pb.topY - 42, avgX + 108, pb.topY + 4);
+    }
+  }
+  return [...byKey.values()];
+}
+
+async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h, mode, seedOffset }) {
+  const vp = viewportEl.value;
+  const svg = svgEl.value;
+  if (!vp || !svg || !pieces.length) return;
+  const bgColor = mode === "dark" ? "#0b111c" : "#eef2f7";
+  svg.style.visibility = "hidden";
+  const restoreSvg = () => {
+    if (svg.style.visibility === "hidden") svg.style.visibility = "";
+  };
+  activeFlipCancel = restoreSvg;
+
+  let baseBmp, fullBmp;
+  try {
+    [baseBmp, fullBmp] = await Promise.all([
+      rasterizeSvgSnapshot(baseMarkup, w, h, bgColor),
+      rasterizeSvgSnapshot(fullMarkup, w, h, bgColor),
+    ]);
+  } catch {
+    restoreSvg();
+    return;
+  }
+  if (token !== flipToken || !vp.isConnected) {
+    restoreSvg();
+    return;
+  }
+
+  const s = cam.scale;
+  const m = new DOMMatrix([s, 0, 0, s, cam.x, cam.y]);
+  const visible = [];
+  let sumX = 0;
+  let sumY = 0;
+  for (const { key, x, y, d } of pieces) {
+    const cx = cam.x + (x + 0.5) * SQUARE_SIZE * s;
+    const cy = cam.y + (y + 0.5) * SQUARE_SIZE * s;
+    const r = SQUARE_SIZE * s * 0.88;
+    if (cx + r < 0 || cy + r < 0 || cx - r > w || cy - r > h) continue;
+    const path = new Path2D();
+    path.addPath(new Path2D(d), m);
+    visible.push({ key, x, y, path, cx, cy, r });
+    sumX += cx;
+    sumY += cy;
+  }
+  if (!visible.length) {
+    restoreSvg();
+    return;
+  }
+
+  const midX = sumX / visible.length;
+  const midY = sumY / visible.length;
+  const dists = visible.map((t) => Math.hypot(t.cx - midX, t.cy - midY));
+  const maxDist = Math.max(1, ...dists);
+  const spread = Math.min(340, 120 + visible.length * 16);
+  const tiles = visible.map((t, i) => {
+    const radial = (dists[i] / maxDist) * spread;
+    const jitter = (hash2(`drop:${t.key}`, seedOffset) - 0.5) * 44;
+    return { ...t, delay: Math.max(0, radial + jitter) };
+  });
+
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  canvas.className = "jigsaw-entrance-canvas";
+  canvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:12";
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    restoreSvg();
+    return;
+  }
+
+  ctx.drawImage(baseBmp, 0, 0);
+  vp.appendChild(canvas);
+  restoreSvg();
+
+  const duration = 480;
+  const end = Math.max(...tiles.map((v) => v.delay)) + duration;
+  const socketFill = mode === "dark" ? "rgba(30, 41, 59, 0.52)" : "rgba(148, 163, 184, 0.24)";
+  const edgeFill = mode === "dark" ? "#334155" : "#cbd5e1";
+
+  let rafId = 0;
+  let stopped = false;
+  let fallbackTimer = 0;
+  const cleanup = () => {
+    if (stopped) return;
+    stopped = true;
+    cancelAnimationFrame(rafId);
+    clearTimeout(fallbackTimer);
+    canvas.remove();
+    restoreSvg();
+    if (activeFlipCancel === cleanup) activeFlipCancel = null;
+  };
+  activeFlipCancel = cleanup;
+  fallbackTimer = setTimeout(cleanup, Math.ceil(end) + 180);
+
+  let start = 0;
+  const drawFace = (img, { path, cx, cy, r }) => {
+    ctx.clip(path);
+    ctx.drawImage(img, cx - r, cy - r, 2 * r, 2 * r, cx - r, cy - r, 2 * r, 2 * r);
+  };
+
+  const paint = (now) => {
+    if (stopped || token !== flipToken || !canvas.isConnected) {
+      cleanup();
+      return;
+    }
+    if (!start) start = now;
+    const elapsed = now - start;
+    if (elapsed >= end) {
+      cleanup();
+      return;
+    }
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(baseBmp, 0, 0);
+
+    const airborne = [];
+    for (const tile of tiles) {
+      const t = (elapsed - tile.delay) / duration;
+      if (t >= 1) {
+        ctx.save();
+        drawFace(fullBmp, tile);
+        ctx.restore();
+      } else if (t <= 0) {
+        ctx.save();
+        ctx.fillStyle = socketFill;
+        ctx.fill(tile.path);
+        ctx.restore();
+      } else {
+        const dropPhase = Math.min(1, t / 0.84);
+        const lift = (1 - dropPhase) ** 3;
+        if (lift > 0.02) {
+          ctx.save();
+          ctx.globalAlpha = lift;
+          ctx.fillStyle = socketFill;
+          ctx.fill(tile.path);
+          ctx.restore();
+        }
+        airborne.push([tile, t, lift]);
+      }
+    }
+
+    airborne.sort((a, b) => a[0].cy - b[0].cy);
+    for (const [tile, t, lift] of airborne) {
+      const { path, cx, cy } = tile;
+      const settle = t > 0.84 ? Math.sin(((t - 0.84) / 0.16) * Math.PI) : 0;
+      const alpha = Math.min(1, t / 0.22);
+      const dy = -88 * s * lift;
+      const scaleX = 1 + 0.13 * lift + 0.024 * settle;
+      const scaleY = 1 + 0.13 * lift - 0.028 * settle;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(cx, cy + dy);
+      ctx.scale(scaleX, scaleY);
+      ctx.translate(-cx, -cy);
+
+      if (lift > 0.01) {
+        ctx.shadowColor = mode === "dark" ? `rgba(0, 0, 0, ${(0.56 * lift).toFixed(2)})` : `rgba(15, 23, 42, ${(0.24 * lift).toFixed(2)})`;
+        ctx.shadowBlur = 14 * lift;
+        ctx.shadowOffsetY = 18 * lift;
+        ctx.fillStyle = edgeFill;
+        ctx.save();
+        ctx.translate(0, 2.4 * lift);
+        ctx.fill(path);
+        ctx.restore();
+        ctx.shadowColor = "transparent";
+      }
+
+      drawFace(fullBmp, tile);
       ctx.restore();
     }
     rafId = requestAnimationFrame(paint);
@@ -574,12 +782,14 @@ function flyToTask(taskId) {
 
 function openTask(task) {
   if (performance.now() < suppressClickUntil) return;
+  cancelActiveFlip();
   hideTooltip();
   emit("select-task", { employeeId: task.provinceId, taskId: task.id, title: task.fullTitle });
 }
 
 function selectBot(provinceId) {
   if (performance.now() < suppressClickUntil) return;
+  cancelActiveFlip();
   hideTooltip();
   emit("select-bot", provinceId);
 }
@@ -887,7 +1097,7 @@ function renderWorld({ refit = false } = {}) {
   root.appendChild(fogLayer);
 
   // Layer 2: Occupied Territories (Capitals + Task Counties)
-  const tileLayer = svgNode("g", { id: "county-colors" });
+  const tileLayer = svgNode("g", { id: "county-colors", "data-layer": "content" });
 
   // 2a. Capital tiles (州治直辖区)
   for (const prov of provList) {
@@ -1018,7 +1228,7 @@ function renderWorld({ refit = false } = {}) {
   root.appendChild(tileLayer);
 
   // Layer 3: Clipped Inner Border Shading Ribbons (Paradox / Civ VI map feel)
-  const ribbonLayer = svgNode("g", { "pointer-events": "none" });
+  const ribbonLayer = svgNode("g", { "pointer-events": "none", "data-layer": "content" });
   const sealedJunIds = new Set(
     [...byJun.keys()].filter((jid) => {
       const members = taskList.filter((t) => junIdOf(t) === jid);
@@ -1056,7 +1266,7 @@ function renderWorld({ refit = false } = {}) {
   const cuts = svgNode("g", {
     id: "squareCuts",
     fill: "none",
-    opacity: showCuts.value ? "0.34" : "0",
+    opacity: showCuts.value ? "0.62" : "0",
     "pointer-events": "none",
     "aria-hidden": "true",
   });
@@ -1065,16 +1275,16 @@ function renderWorld({ refit = false } = {}) {
       svgNode("path", {
         transform: "translate(1.2 1.2)",
         stroke: "#fff",
-        "stroke-opacity": mode === "dark" ? 0.11 : 0.78,
-        "stroke-width": 1.8,
+        "stroke-opacity": mode === "dark" ? 0.09 : 0.92,
+        "stroke-width": 1.9,
       }),
     );
   }
   cuts.append(
     svgNode("path", {
-      stroke: mode === "dark" ? "#dce8f6" : "#94a3b8",
-      "stroke-opacity": mode === "dark" ? 0.28 : 0.36,
-      "stroke-width": 1.5,
+      stroke: mode === "dark" ? "#cbd5e1" : "#64748b",
+      "stroke-opacity": mode === "dark" ? 0.22 : 0.44,
+      "stroke-width": mode === "dark" ? 1.5 : 1.65,
     }),
   );
   root.appendChild(cuts);
@@ -1083,7 +1293,7 @@ function renderWorld({ refit = false } = {}) {
 
   // Layer 3c: Conquered Topographic Watershed Inset (for completed tasks)
   const taskById = new Map(taskList.map((t) => [t.id, t]));
-  const topoLayer = svgNode("g", { "pointer-events": "none" });
+  const topoLayer = svgNode("g", { "pointer-events": "none", "data-layer": "content" });
 
   for (const p of lastPieces) {
     const capturedOwners = p.owners.map((id) => taskById.get(id)).filter((t) => t && t.mapState === "captured");
@@ -1110,7 +1320,7 @@ function renderWorld({ refit = false } = {}) {
   root.appendChild(topoLayer);
 
   // Layer 4: Crisp 3-Tier Fractal Borders (县界 -> 郡界 -> 州界 + 州际接壤国境)
-  const borderLayer = svgNode("g");
+  const borderLayer = svgNode("g", { "data-layer": "content" });
   for (const s of xianSeams) {
     const jPal = junColors.get(s.junId)?.[mode];
     borderLayer.appendChild(
@@ -1223,7 +1433,7 @@ function renderWorld({ refit = false } = {}) {
   root.appendChild(borderLayer);
 
   // Layer 5: Marching Routes & Cross-Province Relays
-  const roadLayer = svgNode("g");
+  const roadLayer = svgNode("g", { "data-layer": "content" });
   function drawRoad({ from, to, kind, label, active, dimmed, onClick }) {
     const dx = to.cx - from.cx;
     const dy = to.cy - from.cy;
@@ -1344,7 +1554,7 @@ function renderWorld({ refit = false } = {}) {
   root.appendChild(roadLayer);
 
   // Layer 6: Landmarks — Capitals (治所) & Task Cities (城池)
-  const landmarkLayer = svgNode("g");
+  const landmarkLayer = svgNode("g", { "data-layer": "content" });
 
   // 6a. Bot State Capitals (治所)
   for (const prov of provList) {
@@ -1877,6 +2087,7 @@ function diffAndRender(refit = false) {
     cancelActiveFlip();
     lastGroupId = gid;
     hasFittedOnce = false;
+    hasPlayedEntrance = false;
     focusedChainId.value = "";
     focusedChainName.value = "";
     previousCells = loadPersistedCells(gid);
@@ -1918,10 +2129,7 @@ function diffAndRender(refit = false) {
   const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   const vpW = vp?.clientWidth || 0;
   const vpH = vp?.clientHeight || 0;
-  const canFlip =
-    hadBaseline &&
-    changedIds.size > 0 &&
-    !refit &&
+  const canCanvas =
     !reducedMotion &&
     !!svg &&
     vpW > 40 &&
@@ -1929,6 +2137,7 @@ function diffAndRender(refit = false) {
     typeof Path2D !== "undefined" &&
     typeof DOMMatrix !== "undefined" &&
     typeof XMLSerializer !== "undefined";
+  const canFlip = hadBaseline && changedIds.size > 0 && !refit && canCanvas;
 
   let oldMarkup = "";
   let beforePieces = [];
@@ -1948,8 +2157,26 @@ function diffAndRender(refit = false) {
 
   renderWorld({ refit: refit || !hasFittedOnce });
 
-  // Trigger unified 3D jigsaw tile-flip transition for ALL territory changes (add, status change, seal, stop, cancel, fail, delete)
-  if (canFlip && oldMarkup && svg) {
+  // Entrance jigsaw drop-in animation when entering the territory map (once data is ready)
+  const shouldPlayEntrance =
+    !hasPlayedEntrance &&
+    !canFlip &&
+    canCanvas &&
+    lastPieces.length > 0 &&
+    (!props.loading || nextTasks.length > 0);
+  if (shouldPlayEntrance) {
+    hasPlayedEntrance = true;
+    applyTransform(true);
+    const seedOffset = groupSeedOffset(props.group?.id);
+    const entrancePieces = collectEntrancePieces(lastPieces, lastLayout, seedOffset);
+    if (entrancePieces.length) {
+      const baseMarkup = serializeSvgSnapshot(svg, vpW, vpH, mode, { baseOnly: true });
+      const fullMarkup = serializeSvgSnapshot(svg, vpW, vpH, mode);
+      const token = ++flipToken;
+      void playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces: entrancePieces, w: vpW, h: vpH, mode, seedOffset });
+    }
+  } else if (canFlip && oldMarkup && svg) {
+    // Trigger unified 3D jigsaw tile-flip transition for ALL territory changes (add, status change, seal, stop, cancel, fail, delete)
     const relevantMap = new Map();
     for (const p of [...beforePieces, ...lastPieces]) {
       if (p.owners.some((id) => changedIds.has(id))) relevantMap.set(p.key, p);
@@ -2226,17 +2453,13 @@ function resetFit() {
   renderWorld({ refit: true });
 }
 
-function toggleMapMode() {
-  localMode.value = mapMode.value === "dark" ? "light" : "dark";
-}
-
 function setFilter(next) {
   activeFilter.value = next;
   renderWorld({ refit: false });
 }
 
 watch(
-  [provinces, flatTasks, mapMode, () => props.focusedBotId],
+  [provinces, flatTasks, mapMode, () => props.focusedBotId, () => props.loading],
   () => {
     diffAndRender(false);
   },
@@ -2245,7 +2468,7 @@ watch(
 
 watch(showCuts, (visible) => {
   const cuts = svgEl.value?.querySelector("#squareCuts");
-  if (cuts) cuts.setAttribute("opacity", visible ? "0.34" : "0");
+  if (cuts) cuts.setAttribute("opacity", visible ? "0.62" : "0");
 });
 
 watch(
@@ -2365,10 +2588,6 @@ onBeforeUnmount(() => {
           >
             <Icon :name="fullscreen ? 'panel' : 'maximize'" :size="13" />
             <span>{{ fullscreen ? "显示群聊" : "全屏显示" }}</span>
-          </button>
-          <button type="button" class="hud-btn" title="切换浅色星图 / 暗夜沙盘" @click="toggleMapMode">
-            <Icon :name="mapMode === 'dark' ? 'sun' : 'moon'" :size="13" />
-            <span class="btn-label">{{ mapMode === "dark" ? "浅色" : "暗夜" }}</span>
           </button>
           <button type="button" class="hud-btn" title="全览居中" aria-label="全览居中" @click="resetFit">
             <svg class="fit-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">

@@ -130,74 +130,71 @@ export function buildProvincePalette(rawHex) {
   };
 }
 
-// Analogous hue/lightness offsets so each 郡 (task/chain) inside a bot's state stays harmoniously close to the bot's color
-// while remaining visually distinct from neighboring chains AND from the brighter 治所 (capital) tile.
-const JUN_HARMONY_OFFSETS = [
-  { dh: 0, dlLight: 0, mixLight: 0.28, alphaDark: 0.24 },
-  { dh: 18, dlLight: -0.02, mixLight: 0.31, alphaDark: 0.26 },
-  { dh: -18, dlLight: 0.02, mixLight: 0.27, alphaDark: 0.23 },
-  { dh: 30, dlLight: -0.03, mixLight: 0.29, alphaDark: 0.25 },
-  { dh: -28, dlLight: 0.01, mixLight: 0.30, alphaDark: 0.24 },
-  { dh: 10, dlLight: -0.05, mixLight: 0.34, alphaDark: 0.28 },
-  { dh: -10, dlLight: 0.04, mixLight: 0.24, alphaDark: 0.21 },
+// Curated 10-hue cartographic palette balanced for crisp contrast on both cool-porcelain light & starry dark maps.
+// Ordered around the color wheel (360°), then stepped by JUN_SLOT_ORDER so consecutive independent tasks/chains
+// inside the same bot's state jump to unmistakably different hues, while tasks in the same chain share one hue.
+const JUN_HUE_RING = [
+  { h: 218, sLight: 0.72, lLight: 0.46, mixLight: 0.30, sDark: 0.78, lDark: 0.62, alphaDark: 0.25 }, // 0 Cobalt Sky
+  { h: 262, sLight: 0.64, lLight: 0.48, mixLight: 0.28, sDark: 0.74, lDark: 0.66, alphaDark: 0.25 }, // 1 Indigo Violet
+  { h: 304, sLight: 0.58, lLight: 0.46, mixLight: 0.27, sDark: 0.68, lDark: 0.64, alphaDark: 0.24 }, // 2 Orchid Plum
+  { h: 344, sLight: 0.72, lLight: 0.48, mixLight: 0.29, sDark: 0.78, lDark: 0.64, alphaDark: 0.25 }, // 3 Rose Coral
+  { h: 16,  sLight: 0.76, lLight: 0.48, mixLight: 0.30, sDark: 0.80, lDark: 0.62, alphaDark: 0.25 }, // 4 Terracotta Apricot
+  { h: 42,  sLight: 0.78, lLight: 0.44, mixLight: 0.31, sDark: 0.82, lDark: 0.58, alphaDark: 0.24 }, // 5 Amber Ochre
+  { h: 102, sLight: 0.54, lLight: 0.41, mixLight: 0.29, sDark: 0.64, lDark: 0.56, alphaDark: 0.24 }, // 6 Meadow Sage
+  { h: 156, sLight: 0.66, lLight: 0.39, mixLight: 0.29, sDark: 0.72, lDark: 0.55, alphaDark: 0.25 }, // 7 Emerald Jade
+  { h: 186, sLight: 0.70, lLight: 0.40, mixLight: 0.29, sDark: 0.76, lDark: 0.56, alphaDark: 0.25 }, // 8 Lagoon Teal
+  { h: 201, sLight: 0.76, lLight: 0.44, mixLight: 0.29, sDark: 0.80, lDark: 0.60, alphaDark: 0.25 }, // 9 Cerulean Ice
 ];
+
+// Maximally-separated slot traversal so 1st, 2nd, 3rd, 4th... independent tasks jump widely across the hue wheel.
+const JUN_SLOT_OFFSETS = [0, 4, 7, 2, 5, 9, 1, 6, 3, 8];
+
+function nearestRingSlot(hue) {
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < JUN_HUE_RING.length; i++) {
+    const raw = Math.abs((((hue - JUN_HUE_RING[i].h) % 360) + 540) % 360 - 180);
+    if (raw < bestDist) {
+      bestDist = raw;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
 
 export function buildJunPaletteForBot(rawHex, variantIndex = 0) {
   const { r, g, b } = hexToRgb(rawHex);
   const hsl = rgbToHsl(r, g, b);
   const neutral = hsl.s < 0.14;
-  const off = JUN_HARMONY_OFFSETS[variantIndex % JUN_HARMONY_OFFSETS.length];
+  const baseSlot = neutral ? 0 : nearestRingSlot(hsl.h);
+  const stepOffset = JUN_SLOT_OFFSETS[variantIndex % JUN_SLOT_OFFSETS.length];
+  const cycle = Math.floor(variantIndex / JUN_SLOT_OFFSETS.length);
+  const spec = JUN_HUE_RING[(baseSlot + stepOffset) % JUN_HUE_RING.length];
 
-  if (neutral) {
-    const lightShades = ["#dbe2ec", "#d2dbe8", "#e1e7f0", "#cbd5e4", "#dde3ec", "#d6dfe9", "#e4e9f1"];
-    const darkAlphas = [0.22, 0.26, 0.19, 0.28, 0.23, 0.25, 0.20];
-    const lightFill = lightShades[variantIndex % lightShades.length];
-    const darkAlpha = darkAlphas[variantIndex % darkAlphas.length];
-    return {
-      light: {
-        fill: lightFill,
-        hoverFill: mixHex(lightFill, "#ffffff", 0.36),
-        ribbon: "#64748b",
-        stroke: "#475569",
-        castle: "#334155",
-        castleHover: "#2860e1",
-        label: "#1e293b",
-      },
-      dark: {
-        fill: `rgba(148, 163, 184, ${darkAlpha})`,
-        hoverFill: `rgba(148, 163, 184, ${Math.min(0.46, darkAlpha + 0.14)})`,
-        ribbon: "#94a3b8",
-        stroke: "#cbd5e1",
-        castle: "#64748b",
-        castleHover: "#93c5fd",
-        label: "#e2e8f0",
-      },
-    };
-  }
-
-  const h = hsl.h + off.dh;
-  const s = Math.min(0.84, Math.max(0.42, hsl.s));
-  const toneLight = hslToHex(h, s, Math.min(0.5, Math.max(0.35, hsl.l + off.dlLight)));
-  const toneDark = hslToHex(h, Math.min(0.88, s + 0.06), Math.min(0.66, Math.max(0.52, hsl.l + 0.08)));
+  // Subtle hue/mix drift only if a single bot exceeds 10 active chains
+  const h = spec.h + (cycle % 2 === 1 ? 10 : cycle > 0 ? -10 : 0);
+  const toneLight = hslToHex(h, spec.sLight, spec.lLight);
+  const toneDark = hslToHex(h, spec.sDark, spec.lDark);
+  const mixLight = Math.min(0.38, spec.mixLight + (cycle > 0 ? 0.04 : 0));
 
   return {
     light: {
-      fill: mixHex("#f1f5f9", toneLight, off.mixLight),
-      hoverFill: mixHex("#ffffff", toneLight, Math.min(0.44, off.mixLight + 0.1)),
+      fill: mixHex("#f1f5f9", toneLight, mixLight),
+      hoverFill: mixHex("#ffffff", toneLight, Math.min(0.46, mixLight + 0.11)),
       ribbon: toneLight,
-      stroke: hslToHex(h, s, 0.38),
-      castle: hslToHex(h, s, 0.36),
-      castleHover: hslToHex(h, Math.min(0.92, s + 0.08), 0.48),
-      label: hslToHex(h, s, 0.28),
+      stroke: hslToHex(h, spec.sLight, Math.max(0.3, spec.lLight - 0.1)),
+      castle: hslToHex(h, Math.min(0.82, spec.sLight + 0.04), Math.max(0.28, spec.lLight - 0.12)),
+      castleHover: hslToHex(h, Math.min(0.92, spec.sLight + 0.1), Math.min(0.52, spec.lLight + 0.04)),
+      label: hslToHex(h, spec.sLight, 0.27),
     },
     dark: {
-      fill: rgbaOf(toneDark, off.alphaDark),
-      hoverFill: rgbaOf(toneDark, Math.min(0.48, off.alphaDark + 0.15)),
+      fill: rgbaOf(toneDark, spec.alphaDark),
+      hoverFill: rgbaOf(toneDark, Math.min(0.48, spec.alphaDark + 0.15)),
       ribbon: toneDark,
-      stroke: hslToHex(h, Math.min(0.9, s + 0.08), 0.72),
-      castle: hslToHex(h, s, 0.48),
-      castleHover: hslToHex(h, Math.min(0.94, s + 0.08), 0.62),
-      label: hslToHex(h, Math.min(0.92, s + 0.08), 0.8),
+      stroke: hslToHex(h, Math.min(0.9, spec.sDark + 0.06), 0.72),
+      castle: hslToHex(h, spec.sDark, 0.48),
+      castleHover: hslToHex(h, Math.min(0.94, spec.sDark + 0.08), 0.62),
+      label: hslToHex(h, Math.min(0.92, spec.sDark + 0.08), 0.8),
     },
   };
 }
@@ -384,14 +381,25 @@ export function buildProvinces(members = [], groupEmployees = [], runningIds = [
 export function buildJunColorMap(tasks, provinces) {
   const map = new Map();
   const provById = new Map(provinces.map((p) => [p.id, p]));
-  const perProvCount = new Map();
+  // Group distinct chains/tasks by earliest createdAt so adding newer tasks never shifts existing tasks' colors.
+  const firstByJun = new Map();
   for (const task of tasks) {
     const jid = junIdOf(task);
-    if (map.has(jid)) continue;
-    const prov = provById.get(task.provinceId);
-    const count = perProvCount.get(task.provinceId) || 0;
-    perProvCount.set(task.provinceId, count + 1);
-    map.set(jid, buildJunPaletteForBot(prov?.hex || "#3878fb", count));
+    const createdAt = task.createdAt || 0;
+    const prev = firstByJun.get(jid);
+    if (!prev || createdAt < prev.createdAt) {
+      firstByJun.set(jid, { jid, provinceId: task.provinceId, createdAt });
+    }
+  }
+  const ordered = [...firstByJun.values()].sort(
+    (a, b) => a.createdAt - b.createdAt || String(a.jid).localeCompare(String(b.jid)),
+  );
+  const perProvCount = new Map();
+  for (const entry of ordered) {
+    const prov = provById.get(entry.provinceId);
+    const count = perProvCount.get(entry.provinceId) || 0;
+    perProvCount.set(entry.provinceId, count + 1);
+    map.set(entry.jid, buildJunPaletteForBot(prov?.hex || "#3878fb", count));
   }
   return map;
 }

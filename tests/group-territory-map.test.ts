@@ -14,11 +14,13 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import type { Task } from "../server/core/employee";
 import {
+  buildJunColorMap,
   buildProvinces,
   capitalNodeId,
   capitalSeedsForCount,
   computeGroupRealmLayout,
   hexDist,
+  junIdOf,
   mapStateOf,
   mapStateLabel,
 } from "../web/src/group-map-engine.js";
@@ -108,6 +110,31 @@ test("group-map-engine: task lifecycle statuses map to distinct territory states
   assert.equal(mapStateLabel("done"), "已完成");
 });
 
+test("group-map-engine: same-chain tasks share color while distinct independent tasks get clearly different hues", () => {
+  const hexDistRgb = (a: string, b: string) => {
+    const p = (h: string) => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+    const [r1, g1, b1] = p(a);
+    const [r2, g2, b2] = p(b);
+    return Math.hypot(r1 - r2, g1 - g2, b1 - b2);
+  };
+  const provinces = buildProvinces(
+    [{ id: "bot-pink", name: "热心市民小陈", tasks: [] }],
+    [{ id: "bot-pink", name: "热心市民小陈", mine: true, avatar: "pixel:coder:pink" }],
+    [],
+  );
+  const t1 = { id: "t1", provinceId: "bot-pink", status: "done", createdAt: 100, chainId: "ch-a", chainSeq: 1 };
+  const t2 = { id: "t2", provinceId: "bot-pink", status: "done", createdAt: 200, chainId: "ch-a", chainSeq: 2 };
+  const t3 = { id: "t3", provinceId: "bot-pink", status: "done", createdAt: 300 };
+  const t4 = { id: "t4", provinceId: "bot-pink", status: "done", createdAt: 400 };
+  const colors = buildJunColorMap([t3, t1, t2], provinces);
+  assert.equal(colors.get(junIdOf(t1))!.light.fill, colors.get(junIdOf(t2))!.light.fill, "same-chain tasks share exact fill");
+  const dist13 = hexDistRgb(colors.get(junIdOf(t1))!.light.fill, colors.get(junIdOf(t3))!.light.fill);
+  assert.ok(dist13 >= 35, `distinct tasks should have clearly different colors (rgb dist=${dist13.toFixed(1)})`);
+  const colorsExpanded = buildJunColorMap([t4, t3, t1, t2], provinces);
+  assert.equal(colorsExpanded.get(junIdOf(t1))!.light.fill, colors.get(junIdOf(t1))!.light.fill, "adding new task preserves existing task colors");
+  assert.equal(colorsExpanded.get(junIdOf(t3))!.light.fill, colors.get(junIdOf(t3))!.light.fill, "adding new task preserves existing independent task color");
+});
+
 test("groups.employeeMessages filters all messages related to a bot and excludes unrelated chatter", async () => {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
@@ -178,6 +205,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
     await writeFile(join(dir, "fixture.js"), `
       import { createApp, h, nextTick, reactive, vaporInteropPlugin } from 'vue';
       import GroupChat from '/web/src/GroupChat.vue';
+      import { setTheme } from '/web/src/theme.js';
       import '/web/src/style.css';
       const check = (ok, msg) => { if (!ok) throw Error(msg); };
       const flush = async (n = 10) => { for (let i = 0; i < n; i++) await nextTick(); await new Promise(r => setTimeout(r, 80)); };
@@ -271,6 +299,15 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         check(svg.querySelectorAll('.marching-ring').length === 2, 'running tasks render pulsing attacking city rings');
         check(svg.querySelectorAll('.marching-bar-track').length === 2, 'running tasks render static progress bars');
         check(svg.querySelectorAll('.marching-bar-slide').length === 0, 'progress bar has no sliding animation');
+        check(!document.querySelector('.hud-actions').textContent.includes('暗夜') && !document.querySelector('.hud-actions').textContent.includes('浅色'), 'map HUD has no standalone theme toggle and follows global system theme');
+        // Wait for initial jigsaw drop-in entrance animation to finish cleanly
+        for (let i = 0; i < 30 && document.querySelector('.jigsaw-entrance-canvas'); i++) await new Promise(r => setTimeout(r, 40));
+        check(!document.querySelector('.jigsaw-entrance-canvas') && getComputedStyle(svg).visibility === 'visible', 'initial jigsaw entrance completes cleanly');
+        // Verify map follows Vega global theme
+        setTheme('ink-dark'); await flush(4);
+        check(document.querySelector('.realm-stage').getAttribute('data-map-mode') === 'dark', 'map switches to dark automatically when Vega global theme is ink-dark');
+        setTheme('ink-light'); await flush(4);
+        check(document.querySelector('.realm-stage').getAttribute('data-map-mode') === 'light', 'map returns to light automatically when Vega global theme is ink-light');
         const mapWidth = Math.round(mapEl.getBoundingClientRect().width);
         const chatWidth = Math.round(chatEl.getBoundingClientRect().width);
         check(chatWidth >= 520 && mapWidth >= 780 && mapWidth <= 920, 'chat and territory map have balanced widths without crowding chat: chat=' + chatWidth + ' map=' + mapWidth);
@@ -334,7 +371,17 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         const detailWidth = Math.round(mapEl.getBoundingClientRect().width);
         check(Math.abs(detailWidth - mapWidth) <= 1, 'task detail and territory map have identical width: detail=' + detailWidth + ' map=' + mapWidth);
         if (mode === 'screenshot-detail') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
-        document.querySelector('[aria-label="返回任务列表"]').click(); await flush(10);
+        const waitEntranceCanvas = async () => {
+          for (let i = 0; i < 20; i++) {
+            if (document.querySelector('.jigsaw-entrance-canvas')) return true;
+            await new Promise(r => setTimeout(r, 30));
+          }
+          return false;
+        };
+        document.querySelector('[aria-label="返回任务列表"]').click();
+        check(await waitEntranceCanvas(), 'entering territory map triggers jigsaw drop-in entrance animation');
+        await flush(14);
+        for (let i = 0; i < 30 && document.querySelector('.jigsaw-entrance-canvas'); i++) await new Promise(r => setTimeout(r, 40));
         check(!!document.querySelector('.world-svg'), 'back button returns to territory map');
 
         // Lifecycle: adding, status-changing (seal), and deleting tasks all trigger jigsaw tile-flip animation
