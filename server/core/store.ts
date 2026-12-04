@@ -276,9 +276,15 @@ export function parseBlobRef(data: Uint8Array | Buffer | undefined): BlobDiskRef
 }
 
 export class Store {
+  private static readonly CACHED_SETTINGS = new Set(["config", "employee-capabilities:migrated", "employee:default-deleted"]);
+  private static readonly CACHED_OBJECT_KINDS = new Set(["user-work-principles", "employee-capabilities"]);
+  private static readonly MISSING = Symbol("store-cache-missing");
   /** Screenshots, DOM records and oversized tool results live in files next to the database (see Files). */
   files: Files;
   private rowCache = new Map<string, { max: number; rows: Readonly<Message>[] }>();
+  private settingsCache = new Map<string, any>();
+  private objectCache = new Map<string, any>();
+  private cacheEpoch = 0;
   private tokenUsageReady = false;
   private constructor(readonly db: Db, files: string, private temporary: boolean, fallbackFiles: readonly string[] = []) {
     this.files = new Files(files, fallbackFiles);
@@ -347,9 +353,18 @@ export class Store {
     }
   }
   async close() {
+    this.rowCache.clear();
+    this.settingsCache.clear();
+    this.objectCache.clear();
     await this.db.close();
     // A throwaway database's files are as temporary as it is.
     if (this.temporary) await rm(this.files.root, { recursive: true, force: true });
+  }
+  /** Drop cached settings/object snapshots (test helper or manual refresh). */
+  invalidateCaches() {
+    this.cacheEpoch++;
+    this.settingsCache.clear();
+    this.objectCache.clear();
   }
   /** Run fn atomically, serialized with other transactions; nested calls become savepoints. */
   transaction<T>(fn: () => Promise<T>) { return this.db.transaction(fn); }
@@ -367,17 +382,71 @@ export class Store {
     return (this.db.dialect === "sqlite" ? "json_array_length" : "JSON_LENGTH") + `(data,'${path}')`;
   }
   async get<T>(key: string, fallback: T): Promise<T> {
+    if (Store.CACHED_SETTINGS.has(key) && !this.db.inTransaction) {
+      if (this.settingsCache.has(key)) {
+        const cached = this.settingsCache.get(key);
+        return cached === Store.MISSING ? structuredClone(fallback) : structuredClone(cached);
+      }
+      const epoch = this.cacheEpoch;
+      const row = await this.one("SELECT value FROM settings WHERE name=?", key);
+      const parsed = row ? JSON.parse(row.value) : Store.MISSING;
+      if (!this.db.inTransaction && this.cacheEpoch === epoch) {
+        this.settingsCache.set(key, parsed === Store.MISSING ? Store.MISSING : structuredClone(parsed));
+      }
+      return parsed === Store.MISSING ? structuredClone(fallback) : parsed;
+    }
     const row = await this.one("SELECT value FROM settings WHERE name=?", key);
     return row ? JSON.parse(row.value) : structuredClone(fallback);
   }
   async put(key: string, value: any) {
-    await this.run("INSERT INTO settings VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", key, JSON.stringify(value));
+    const serialized = JSON.stringify(value);
+    await this.run("INSERT INTO settings VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", key, serialized);
+    if (Store.CACHED_SETTINGS.has(key)) {
+      this.cacheEpoch++;
+      if (this.db.inTransaction) {
+        this.settingsCache.delete(key);
+        this.afterCommit(() => {
+          this.cacheEpoch++;
+          this.settingsCache.delete(key);
+        });
+      } else {
+        this.settingsCache.set(key, JSON.parse(serialized));
+      }
+    }
   }
-  async unset(key: string) { await this.run("DELETE FROM settings WHERE name=?", key); }
+  async unset(key: string) {
+    await this.run("DELETE FROM settings WHERE name=?", key);
+    if (Store.CACHED_SETTINGS.has(key)) {
+      this.cacheEpoch++;
+      if (this.db.inTransaction) {
+        this.settingsCache.delete(key);
+        this.afterCommit(() => {
+          this.cacheEpoch++;
+          this.settingsCache.delete(key);
+        });
+      } else {
+        this.settingsCache.set(key, Store.MISSING);
+      }
+    }
+  }
   async objects<T = any>(kind: string): Promise<T[]> {
     return (await this.all("SELECT data FROM objects WHERE kind=?", kind)).map((r) => JSON.parse(r.data));
   }
   async object<T = any>(kind: string, key: string): Promise<T | undefined> {
+    if (Store.CACHED_OBJECT_KINDS.has(kind) && !this.db.inTransaction) {
+      const cacheKey = `${kind}\0${key}`;
+      if (this.objectCache.has(cacheKey)) {
+        const cached = this.objectCache.get(cacheKey);
+        return cached === Store.MISSING ? undefined : structuredClone(cached);
+      }
+      const epoch = this.cacheEpoch;
+      const r = await this.one("SELECT data FROM objects WHERE kind=? AND id=?", kind, key);
+      const parsed = r ? JSON.parse(r.data) : Store.MISSING;
+      if (!this.db.inTransaction && this.cacheEpoch === epoch) {
+        this.objectCache.set(cacheKey, parsed === Store.MISSING ? Store.MISSING : structuredClone(parsed));
+      }
+      return parsed === Store.MISSING ? undefined : parsed;
+    }
     const r = await this.one("SELECT data FROM objects WHERE kind=? AND id=?", kind, key);
     return r ? JSON.parse(r.data) : undefined;
   }
@@ -393,11 +462,56 @@ export class Store {
     }
     return out;
   }
-  async save(kind: string, key: string, value: any) {
-    await this.run("INSERT INTO objects VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", kind, key, JSON.stringify(value));
+  private evictObjectKind(kind: string) {
+    const prefix = `${kind}\0`;
+    for (const k of this.objectCache.keys()) if (k.startsWith(prefix)) this.objectCache.delete(k);
   }
-  async remove(kind: string, key: string) { await this.run("DELETE FROM objects WHERE kind=? AND id=?", kind, key); }
-  async removeKind(kind: string) { await this.run("DELETE FROM objects WHERE kind=?", kind); }
+  async save(kind: string, key: string, value: any) {
+    const serialized = JSON.stringify(value);
+    await this.run("INSERT INTO objects VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", kind, key, serialized);
+    if (Store.CACHED_OBJECT_KINDS.has(kind)) {
+      const cacheKey = `${kind}\0${key}`;
+      this.cacheEpoch++;
+      if (this.db.inTransaction) {
+        this.objectCache.delete(cacheKey);
+        this.afterCommit(() => {
+          this.cacheEpoch++;
+          this.objectCache.delete(cacheKey);
+        });
+      } else {
+        this.objectCache.set(cacheKey, JSON.parse(serialized));
+      }
+    }
+  }
+  async remove(kind: string, key: string) {
+    await this.run("DELETE FROM objects WHERE kind=? AND id=?", kind, key);
+    if (Store.CACHED_OBJECT_KINDS.has(kind)) {
+      const cacheKey = `${kind}\0${key}`;
+      this.cacheEpoch++;
+      if (this.db.inTransaction) {
+        this.objectCache.delete(cacheKey);
+        this.afterCommit(() => {
+          this.cacheEpoch++;
+          this.objectCache.delete(cacheKey);
+        });
+      } else {
+        this.objectCache.set(cacheKey, Store.MISSING);
+      }
+    }
+  }
+  async removeKind(kind: string) {
+    await this.run("DELETE FROM objects WHERE kind=?", kind);
+    if (Store.CACHED_OBJECT_KINDS.has(kind)) {
+      this.cacheEpoch++;
+      this.evictObjectKind(kind);
+      if (this.db.inTransaction) {
+        this.afterCommit(() => {
+          this.cacheEpoch++;
+          this.evictObjectKind(kind);
+        });
+      }
+    }
+  }
   async dynamicPrompts(key: string): Promise<DynamicPromptRecord | undefined> {
     return this.object<DynamicPromptRecord>(DYNAMIC_PROMPTS_KIND, key);
   }
@@ -862,6 +976,44 @@ export class Store {
           await this.run("UPDATE sessions SET updated=? WHERE id=?", Date.now(), key);
           return row;
         });
+  }
+  /**
+   * Append multiple messages to one session in a single atomic transaction with gapless sequential `seq` numbers,
+   * optionally saving dynamic prompt snapshots in the same commit.
+   */
+  async appendMany(
+    key: string,
+    messages: readonly Message[],
+    opts?: { dynamicPrompts?: { key: string; record: DynamicPromptRecord } },
+  ): Promise<Message[]> {
+    if (!messages.length && !opts?.dynamicPrompts) return [];
+    return await this.transaction(async () => {
+      const rows: Message[] = [];
+      if (messages.length) {
+        let seq = await this.lastSeq(key);
+        const now = Date.now();
+        for (const m of messages) {
+          seq += 1;
+          rows.push({ ...m, seq, at: m.at || now });
+        }
+        const chunkSize = 50;
+        for (let i = 0; i < rows.length; i += chunkSize) {
+          const chunk = rows.slice(i, i + chunkSize);
+          const placeholders = chunk.map(() => "(?,?,?,?,?)").join(",");
+          const params: unknown[] = [];
+          for (const row of chunk) {
+            const client = row.actorId && row.clientMessageId ? [row.actorId, row.clientMessageId] : [null, null];
+            params.push(key, row.seq!, JSON.stringify(row), ...client);
+          }
+          await this.run(`INSERT INTO messages VALUES ${placeholders}`, ...params);
+        }
+        await this.run("UPDATE sessions SET updated=? WHERE id=?", Date.now(), key);
+      }
+      if (opts?.dynamicPrompts) {
+        await this.saveDynamicPrompts(opts.dynamicPrompts.key, opts.dynamicPrompts.record);
+      }
+      return rows;
+    });
   }
   async fork(key: string) {
     const source = await this.session(key);

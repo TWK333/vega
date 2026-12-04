@@ -6,7 +6,7 @@ export const BASH_JOB_KEEP_MS = 60_000;
 
 export type BashPoll =
   | { status: "running"; text: string; jobId: number }
-  | { status: "finished"; text: string; jobId: number; exitCode?: number; error?: boolean };
+  | { status: "finished"; text: string; jobId: number; exitCode?: number; error?: boolean; truncated?: boolean };
 
 export type BashJob = {
   id: number;
@@ -19,6 +19,7 @@ export type BashJob = {
   truncated: boolean;
   exitCode?: number;
   error?: string;
+  pollFailed?: boolean;
   done: boolean;
   cancelled: boolean;
   expired: boolean;
@@ -213,12 +214,22 @@ export function pendingBash(session: string): number | undefined {
   return pendingBashAll(session)[0];
 }
 
+const isJobFinished = (job: BashJob) => job.done || job.cancelled || job.expired;
+
+/** Lowest-ID waitable job that has already finished (or reached its deadline), preserving deterministic tie-breaking. */
+function firstFinishedBashJob(session: string): BashJob | undefined {
+  const now = Date.now();
+  for (const id of pendingBashAll(session)) {
+    const job = jobs.get(id);
+    if (!job || job.dropped) continue;
+    if (!isJobFinished(job) && now >= job.deadline) expireJob(job);
+    if (isJobFinished(job)) return job;
+  }
+  return undefined;
+}
+
 export function pendingBashFinished(session: string): boolean {
-  const id = pendingBash(session);
-  if (id == null) return false;
-  const job = jobs.get(id);
-  if (!job) return false;
-  return job.done || job.cancelled || job.expired;
+  return firstFinishedBashJob(session) != null;
 }
 
 export function hasPendingBash(session: string) {
@@ -315,7 +326,7 @@ export async function pollBash(
     const text = job.cancelled ? cancelText(job) : job.expired ? timeoutText(job) : job.error && !job.output ? job.error : formatOutput(job);
     const error = job.cancelled || job.expired || !!job.error || (job.exitCode != null && job.exitCode !== 0);
     if (consume && !signal?.aborted) consumeBashJob(job);
-    return { status: "finished", text: safe(text), jobId: id, exitCode: job.exitCode, error };
+    return { status: "finished", text: safe(text), jobId: id, exitCode: job.exitCode, error, truncated: job.truncated };
   } finally { job.polling = false; }
 }
 
@@ -333,44 +344,126 @@ export function killBashJob(session: string, id: number): Extract<BashPoll, { st
   const text = job.cancelled ? cancelText(job) : job.expired ? timeoutText(job) : job.error && !job.output ? job.error : formatOutput(job);
   const error = job.cancelled || job.expired || !!job.error || (job.exitCode != null && job.exitCode !== 0);
   consumeBashJob(job);
-  return { status: "finished", text: safe(text), jobId: id, exitCode: job.exitCode, error };
+  return { status: "finished", text: safe(text), jobId: id, exitCode: job.exitCode, error, truncated: job.truncated };
 }
 
-/** Pure event wait until any waitable job for `session` finishes (or disappears), or signal/interrupted fires. */
-export function waitBashReady(session: string, signal?: AbortSignal, interrupted?: () => boolean): Promise<void> {
-  if (signal?.aborted || interrupted?.() || pendingBash(session) == null || pendingBashFinished(session))
-    return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const check = () => {
-      if (signal?.aborted || interrupted?.() || pendingBash(session) == null || pendingBashFinished(session)) {
-        cleanup();
-        resolve();
-      }
-    };
-    let unsub = subscribeSession(session, () => {
-      if (signal?.aborted || interrupted?.() || pendingBash(session) == null || pendingBashFinished(session)) {
-        cleanup();
-        resolve();
-      } else {
-        // Re-subscribe because notify() clears one-shot waiters on intermediate output events.
-        unsub = subscribeSession(session, onEvent);
-      }
-    });
-    const onEvent = () => {
-      if (signal?.aborted || interrupted?.() || pendingBash(session) == null || pendingBashFinished(session)) {
-        cleanup();
-        resolve();
-      } else {
-        unsub = subscribeSession(session, onEvent);
-      }
-    };
-    const cleanup = () => {
+function formatReceipt(job: BashJob, others: number, pollError?: string): string {
+  const note = others > 0 ? `（还有 ${others} 个后台任务结果未交付）` : "";
+  const safe = job.redact || ((text: string) => text);
+  if (pollError !== undefined || job.pollFailed) {
+    const errText = pollError ?? job.error ?? "result unavailable";
+    return `[后台任务 ${job.id} 未能取回结果；先核对实际状态，不要重跑] ${safe(errText)}`;
+  }
+  const text = job.cancelled ? cancelText(job) : job.expired ? timeoutText(job) : job.error && !job.output ? job.error : formatOutput(job);
+  const error = job.cancelled || job.expired || !!job.error || (job.exitCode != null && job.exitCode !== 0);
+  return error && job.exitCode === undefined
+    ? `[后台任务 ${job.id} 未能取回结果] ${safe(text)}`
+    : `[后台任务 ${job.id} ${error ? "执行失败" : "已完成"}] exit=${job.exitCode ?? (error ? -1 : 0)}${note}\n${safe(text)}`;
+}
+
+/**
+ * Wait until ANY waitable bash job for `session` finishes (earliest-first, avoiding head-of-line blocking),
+ * polling remote (`pollRemote`) jobs concurrently alongside local event notifications.
+ */
+function waitAnyBash(
+  session: string,
+  waitSecs: number,
+  signal?: AbortSignal,
+  interrupted?: () => boolean,
+): Promise<{ job?: BashJob; pollError?: string }> {
+  const immediate = firstFinishedBashJob(session);
+  if (immediate) return Promise.resolve({ job: immediate });
+  if (signal?.aborted || interrupted?.() || !pendingBashAll(session).length)
+    return Promise.resolve({});
+
+  return new Promise<{ job?: BashJob; pollError?: string }>((resolve) => {
+    let settled = false;
+    let unsub = () => {};
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const pollControl = new AbortController();
+    const pollingIds = new Set<number>();
+
+    const finish = (outcome: { job?: BashJob; pollError?: string }) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
       unsub();
-      signal?.removeEventListener("abort", check);
+      signal?.removeEventListener("abort", onAbort);
+      pollControl.abort();
+      resolve(outcome);
     };
-    signal?.addEventListener("abort", check, { once: true });
+
+    const onAbort = () => finish({});
+
+    const armDeadline = () => {
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      let earliest = Infinity;
+      for (const id of pendingBashAll(session)) {
+        const job = jobs.get(id);
+        if (job && !terminal(job)) earliest = Math.min(earliest, job.deadline);
+      }
+      if (!Number.isFinite(earliest)) return;
+      const delay = Math.max(0, earliest - Date.now());
+      timer = setTimeout(() => {
+        timer = undefined;
+        check();
+      }, delay);
+      timer.unref?.();
+    };
+
+    const startRemotePollers = () => {
+      for (const id of pendingBashAll(session)) {
+        const job = jobs.get(id);
+        if (!job || !job.pollRemote || terminal(job) || pollingIds.has(id)) continue;
+        pollingIds.add(id);
+        void (async () => {
+          while (!settled && !pollControl.signal.aborted && !signal?.aborted && !interrupted?.() && !terminal(job)) {
+            try {
+              const res = await pollBash(session, id, waitSecs, pollControl.signal, false);
+              if (settled || pollControl.signal.aborted || signal?.aborted || interrupted?.()) return;
+              if (res.status === "finished") {
+                finish({ job });
+                return;
+              }
+            } catch (e: any) {
+              if (settled || pollControl.signal.aborted || signal?.aborted || interrupted?.()) return;
+              const message = String(e?.message || e);
+              job.pollFailed = true;
+              completeBashJob(job, { error: message });
+              finish({ job, pollError: message });
+              return;
+            }
+          }
+          pollingIds.delete(id);
+        })();
+      }
+    };
+
+    const check = () => {
+      if (settled) return;
+      if (signal?.aborted || interrupted?.()) return finish({});
+      const ready = firstFinishedBashJob(session);
+      if (ready) return finish({ job: ready });
+      if (!pendingBashAll(session).length) return finish({});
+      armDeadline();
+      startRemotePollers();
+    };
+
+    const onEvent = () => {
+      if (settled) return;
+      check();
+      if (!settled) unsub = subscribeSession(session, onEvent);
+    };
+
+    unsub = subscribeSession(session, onEvent);
+    signal?.addEventListener("abort", onAbort, { once: true });
     check();
   });
+}
+
+/** Event/poll wait until ANY waitable job for `session` finishes (or disappears), or signal/interrupted fires. */
+export async function waitBashReady(session: string, signal?: AbortSignal, interrupted?: () => boolean): Promise<void> {
+  await waitAnyBash(session, 15, signal, interrupted);
 }
 
 function waitForTerminal(job: BashJob, signal?: AbortSignal, interrupted?: () => boolean): Promise<void> {
@@ -427,47 +520,59 @@ export function takeFinishedBashAll(session: string): string | undefined {
     consumeBashJob(job);
     const tailNote = i === ready.length - 1 ? note : "";
     blocks.push(
-      error && job.exitCode === undefined
-        ? `[后台任务 ${job.id} 未能取回结果]${tailNote} ${safe(text)}`
-        : `[后台任务 ${job.id} ${error ? "执行失败" : "已完成"}] exit=${job.exitCode ?? (error ? -1 : 0)}${tailNote}\n${safe(text)}`,
+      job.pollFailed
+        ? `[后台任务 ${job.id} 未能取回结果；先核对实际状态，不要重跑]${tailNote} ${safe(job.error || text)}`
+        : error && job.exitCode === undefined
+          ? `[后台任务 ${job.id} 未能取回结果]${tailNote} ${safe(text)}`
+          : `[后台任务 ${job.id} ${error ? "执行失败" : "已完成"}] exit=${job.exitCode ?? (error ? -1 : 0)}${tailNote}\n${safe(text)}`,
     );
   }
   return blocks.join("\n\n");
 }
 
-/** End-of-turn delivery: wait for the earliest waitable job via completion events (no polling for local jobs). */
+/** End-of-turn delivery: wait for ANY waitable job to finish (earliest-first, lowest-ID tie-break if already finished). */
 export async function awaitPendingBash(
   session: string,
   signal?: AbortSignal,
   interrupted?: () => boolean,
 ): Promise<string | undefined> {
-  const id = pendingBash(session);
-  if (id == null) return;
-  const job = jobs.get(id)!;
-  return readReceipt(job, 15, signal, interrupted, true);
+  while (!signal?.aborted && !interrupted?.()) {
+    const ready = firstFinishedBashJob(session);
+    if (ready) {
+      const others = pendingBashAll(session).length - 1;
+      const text = formatReceipt(ready, others);
+      if (!signal?.aborted) consumeBashJob(ready);
+      return text;
+    }
+    if (!pendingBashAll(session).length) return;
+    const res = await waitAnyBash(session, 15, signal, interrupted);
+    if (signal?.aborted || interrupted?.()) return;
+    if (res.job) {
+      const others = pendingBashAll(session).length - 1;
+      const text = formatReceipt(res.job, others, res.pollError);
+      if (!signal?.aborted) consumeBashJob(res.job);
+      return text;
+    }
+  }
 }
 
 async function readReceipt(job: BashJob, wait: number, signal?: AbortSignal, interrupted?: () => boolean, consume = false) {
   const { id, session } = job;
   const others = pendingBashAll(session).length - 1;
-  const note = others > 0 ? `（还有 ${others} 个后台任务结果未交付）` : "";
   if (!job.pollRemote) {
     await waitForTerminal(job, signal, interrupted);
     if (signal?.aborted || interrupted?.()) return;
     if (Date.now() >= job.deadline) expireJob(job);
-    const safe = job.redact || ((text: string) => text);
-    const text = job.cancelled ? cancelText(job) : job.expired ? timeoutText(job) : job.error && !job.output ? job.error : formatOutput(job);
-    const error = job.cancelled || job.expired || !!job.error || (job.exitCode != null && job.exitCode !== 0);
+    const receipt = formatReceipt(job, others);
     if (consume && !signal?.aborted) consumeBashJob(job);
-    return error && job.exitCode === undefined
-      ? `[后台任务 ${id} 未能取回结果] ${safe(text)}`
-      : `[后台任务 ${id} ${error ? "执行失败" : "已完成"}] exit=${job.exitCode ?? (error ? -1 : 0)}${note}\n${safe(text)}`;
+    return receipt;
   }
   while (!signal?.aborted && !interrupted?.()) {
     try {
       const done = await pollBash(session, id, wait, signal, consume);
       if (signal?.aborted) return;
       if (done.status === "finished") {
+        const note = others > 0 ? `（还有 ${others} 个后台任务结果未交付）` : "";
         return done.error && done.exitCode === undefined
           ? `[后台任务 ${id} 未能取回结果] ${done.text}`
           : `[后台任务 ${id} ${done.error ? "执行失败" : "已完成"}] exit=${done.exitCode ?? (done.error ? -1 : 0)}${note}\n${done.text}`;
@@ -481,12 +586,40 @@ async function readReceipt(job: BashJob, wait: number, signal?: AbortSignal, int
   }
 }
 
-export function backgroundBashResult(session: string, id = pendingBash(session), runningOnly = false): BackgroundResult | undefined {
-  const job = id == null ? undefined : jobs.get(id);
-  if (!job?.waitable || job.session !== session || (runningOnly && terminal(job))) return;
+export function backgroundBashResult(session: string, id?: number, runningOnly = false): BackgroundResult | undefined {
+  if (id !== undefined) {
+    const job = jobs.get(id);
+    if (!job?.waitable || job.session !== session || (runningOnly && terminal(job))) return;
+    return {
+      wait: signal => readReceipt(job, 15, signal),
+      acknowledge: () => consumeBashJob(job),
+    };
+  }
+  const eligible = pendingBashAll(session).map((jid) => jobs.get(jid)).filter((j): j is BashJob => !!j && (!runningOnly || !terminal(j)));
+  if (!eligible.length) return;
+  let settledJob: BashJob | undefined;
   return {
-    wait: signal => readReceipt(job, 15, signal),
-    acknowledge: () => consumeBashJob(job),
+    wait: async (signal) => {
+      while (!signal.aborted) {
+        if (!runningOnly) {
+          const ready = firstFinishedBashJob(session);
+          if (ready) {
+            settledJob = ready;
+            return formatReceipt(ready, pendingBashAll(session).length - 1);
+          }
+        }
+        if (!pendingBashAll(session).length) return;
+        const res = await waitAnyBash(session, 15, signal);
+        if (signal.aborted) return;
+        if (res.job) {
+          settledJob = res.job;
+          return formatReceipt(res.job, pendingBashAll(session).length - 1, res.pollError);
+        }
+      }
+    },
+    acknowledge: () => {
+      if (settledJob) consumeBashJob(settledJob);
+    },
   };
 }
 
