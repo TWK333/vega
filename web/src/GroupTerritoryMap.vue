@@ -84,6 +84,7 @@ let lastGroupId = "";
 let previousCells = new Map();
 let previousTaskSnapshot = new Map(); // taskId -> { status, title, d, cx, cy, provinceId }
 let lastLayout = null;
+let lastTopologyKey = "";
 let lastPieces = [];
 let lastPiecesKey = "";
 let noteTimer;
@@ -158,7 +159,7 @@ async function rasterizeSvgSnapshot(svgMarkup, w, h, bgColor) {
   const c = document.createElement("canvas");
   c.width = w;
   c.height = h;
-  const ctx = c.getContext("2d", { willReadFrequently: true });
+  const ctx = c.getContext("2d");
   if (!ctx) return c;
   ctx.fillStyle = bgColor;
   ctx.fillRect(0, 0, w, h);
@@ -287,7 +288,7 @@ function collectEntrancePieces(pieces, layout, seedOffset) {
     const gy1 = Math.floor(y1 / SQUARE_SIZE);
     for (let gy = gy0; gy <= gy1; gy++) {
       for (let gx = gx0; gx <= gx1; gx++) {
-        const key = `${gx},${gy}`;
+        const key = `${gx}:${gy}`;
         if (!byKey.has(key)) byKey.set(key, { key, x: gx, y: gy, d: pieceOutline(gx, gy, seedOffset), owners: [] });
       }
     }
@@ -376,8 +377,14 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
     return;
   }
 
-  ctx.drawImage(baseBmp, 0, 0);
-  vp.appendChild(canvas);
+  const ground = baseBmp.getContext("2d");
+  if (!ground) {
+    restoreSvg();
+    return;
+  }
+  baseBmp.className = "jigsaw-entrance-ground";
+  baseBmp.style.cssText = canvas.style.cssText;
+  vp.append(baseBmp, canvas);
   restoreSvg();
 
   const duration = 480;
@@ -393,6 +400,7 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
     stopped = true;
     cancelAnimationFrame(rafId);
     clearTimeout(fallbackTimer);
+    baseBmp.remove();
     canvas.remove();
     restoreSvg();
     if (activeFlipCancel === cleanup) activeFlipCancel = null;
@@ -401,9 +409,9 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
   fallbackTimer = setTimeout(cleanup, Math.ceil(end) + 180);
 
   let start = 0;
-  const drawFace = (img, { path, cx, cy, r }) => {
-    ctx.clip(path);
-    ctx.drawImage(img, cx - r, cy - r, 2 * r, 2 * r, cx - r, cy - r, 2 * r, 2 * r);
+  const drawFace = (layer, { path, cx, cy, r }) => {
+    layer.clip(path);
+    layer.drawImage(fullBmp, cx - r, cy - r, 2 * r, 2 * r, cx - r, cy - r, 2 * r, 2 * r);
   };
 
   const paint = (now) => {
@@ -418,15 +426,16 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
       return;
     }
     ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(baseBmp, 0, 0);
 
     const airborne = [];
     for (const tile of tiles) {
       const t = (elapsed - tile.delay) / duration;
       if (t >= 1) {
-        ctx.save();
-        drawFace(fullBmp, tile);
-        ctx.restore();
+        if (tile.settled) continue;
+        ground.save();
+        drawFace(ground, tile);
+        ground.restore();
+        tile.settled = true;
       } else if (t <= 0) {
         ctx.save();
         ctx.fillStyle = socketFill;
@@ -473,7 +482,7 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
         ctx.shadowColor = "transparent";
       }
 
-      drawFace(fullBmp, tile);
+      drawFace(ctx, tile);
       ctx.restore();
     }
     rafId = requestAnimationFrame(paint);
@@ -536,7 +545,15 @@ const flatTasks = computed(() => {
     for (const task of member.tasks || []) {
       const fullTitle = taskDisplayTitle(task);
       out.push({
-        ...task,
+        id: task.id,
+        status: task.status,
+        createdAt: task.createdAt,
+        chainId: task.chainId,
+        chainSeq: task.chainSeq,
+        parentId: task.parentId,
+        edgeKind: task.edgeKind,
+        requester: task.requester && { id: task.requester.id, kind: task.requester.kind, name: task.requester.name },
+        progressBar: isRunningTask(task.status) ? planProgress(task.plan) : null,
         provinceId: member.id,
         fullTitle,
         shortTitle: fullTitle.length > 13 ? fullTitle.slice(0, 12) + "…" : fullTitle,
@@ -547,6 +564,14 @@ const flatTasks = computed(() => {
   }
   return out;
 });
+
+// A chat revision can return fresh objects without changing anything drawn on the map.
+const appearanceKey = computed(() => JSON.stringify([provinces.value, flatTasks.value]));
+const topologyKey = computed(() => JSON.stringify([
+  props.group?.id,
+  provinces.value.map(p => [p.id, p.seed.q, p.seed.r]),
+  flatTasks.value.map(t => [t.id, t.provinceId, t.chainId, t.chainSeq, t.parentId, t.createdAt, t.requester?.kind, t.requester?.id]),
+]));
 
 const chainNameById = computed(() => {
   const map = new Map();
@@ -988,18 +1013,18 @@ function renderWorld({ refit = false } = {}) {
   if (!provList.length) {
     svg.innerHTML = "";
     lastLayout = null;
+    lastPieces = [];
+    lastPiecesKey = "";
     return;
   }
 
-  const layout = computeGroupRealmLayout({
-    provinces: provList,
-    tasks: taskList,
-    seedOffset,
-    previousCells,
-  });
-  lastLayout = layout;
-  previousCells = layout.cellAssignments;
-  persistCells(props.group?.id, previousCells);
+  if (!lastLayout || lastTopologyKey !== topologyKey.value) {
+    lastLayout = computeGroupRealmLayout({ provinces: provList, tasks: taskList, seedOffset, previousCells });
+    lastTopologyKey = topologyKey.value;
+    previousCells = lastLayout.cellAssignments;
+    persistCells(props.group?.id, previousCells);
+  }
+  const layout = lastLayout;
 
   const junColors = buildJunColorMap(taskList, provList);
   const { byProv, byJun, xianSeams, junBorders, interstate } = layout.borders;
@@ -1011,9 +1036,7 @@ function renderWorld({ refit = false } = {}) {
   const piecesKey = `${seedOffset}|${[...layout.coords.entries()].map(([id, s]) => `${id}:${s.key}`).join(",")}`;
   if (piecesKey !== lastPiecesKey) {
     lastPiecesKey = piecesKey;
-    const taskShapes = new Map();
-    for (const [id, s] of layout.coords.entries()) taskShapes.set(id, s);
-    lastPieces = indexJigsawCoverage(taskShapes, seedOffset);
+    lastPieces = indexJigsawCoverage(layout.coords, seedOffset);
   }
 
   svg.innerHTML = "";
@@ -1966,7 +1989,7 @@ function renderWorld({ refit = false } = {}) {
     g.appendChild(glyph);
 
     // City Nameplate
-    const prog = st === "marching" ? planProgress(task.plan) : null;
+    const prog = task.progressBar;
     const plateW = 136;
     const plateH = st === "marching" ? 34 : 25;
     const plateStroke =
@@ -2449,19 +2472,21 @@ function resetFit() {
   stopInertia();
   focusedChainId.value = "";
   focusedChainName.value = "";
-  if (lastLayout) fitCamera(lastLayout);
   renderWorld({ refit: true });
 }
 
 function setFilter(next) {
+  if (activeFilter.value === next) return;
   activeFilter.value = next;
   renderWorld({ refit: false });
 }
 
 watch(
-  [provinces, flatTasks, mapMode, () => props.focusedBotId, () => props.loading],
-  () => {
-    diffAndRender(false);
+  [appearanceKey, mapMode, () => props.focusedBotId, () => props.group?.id, () => props.loading],
+  ([appearance, mode, bot, group, loading], [prevAppearance, prevMode, prevBot, prevGroup]) => {
+    if (appearance !== prevAppearance || mode !== prevMode || bot !== prevBot || group !== prevGroup || (!loading && !hasPlayedEntrance)) {
+      diffAndRender(false);
+    }
   },
   { flush: "post" },
 );
