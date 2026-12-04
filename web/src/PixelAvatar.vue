@@ -47,7 +47,7 @@ function ensureThemeObserver() {
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 }
 
-const BLEND_MS = 180;
+const BLEND_MS = 120;
 </script>
 <script setup vapor>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
@@ -81,13 +81,13 @@ let observedEl = null;
 let resizeObserver = null;
 let observedCanvas = null;
 let lastOwnClipId = "";
-let canvasBackingPx = 128;
+let canvasBackingPx = 256;
 
-// Continuous 60fps spline animation state machine:
+// Continuous 60fps pixel-art animation state machine:
 // mode: "idle" | "blend_in" | "clip" | "blend_out"
 let mode = "idle";
 let phaseStart = 0;
-let idleRestDuration = 1900;
+let idleRestDuration = 1600;
 let activeClipObj = null;
 let blendFromPose = null;
 let blendToPose = null;
@@ -98,11 +98,13 @@ function nowMs() {
 }
 
 function measureCanvasResolution(canvas) {
-  if (!canvas) return 128;
+  if (!canvas) return 256;
   const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : null;
   const cssSize = rect && rect.width > 0 ? Math.max(rect.width, rect.height) : 64;
   const dpr = typeof window !== "undefined" && window.devicePixelRatio ? Math.min(window.devicePixelRatio, 3) : 2;
-  return Math.max(128, Math.min(384, Math.round(cssSize * dpr)));
+  // Exact integer multiple of 64 (128, 192, 256, 320, 384) for 100% crisp nearest-neighbor pixel blocks!
+  const mult = Math.max(2, Math.min(6, Math.ceil((cssSize * dpr) / 64)));
+  return mult * 64;
 }
 
 function syncCanvasBacking(canvas) {
@@ -129,6 +131,7 @@ function paintPose(pose) {
   if (!ctx) return;
   const scale = canvasBackingPx / 64;
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.imageSmoothingEnabled = false;
   drawChibiCanvas(ctx, sprite.value, color.value, pose, activeTheme.value);
 }
 
@@ -173,8 +176,8 @@ function beginIdleRest(now, shortRest = false) {
   activeClipObj = null;
   activeClipId.value = "idle";
   frameIndex.value = 0;
-  // Calm, living 1.6–2.4s breathing + blinking rest between whimsical gags (700ms when looping a forced preview clip).
-  idleRestDuration = shortRest ? 700 : (1600 + Math.round(Math.random() * 800));
+  // Brisk, alert 1.4–2.0s breathing + blinking rest between whimsical gags (500ms when looping a forced preview clip).
+  idleRestDuration = shortRest ? 500 : (1400 + Math.round(Math.random() * 600));
   mode = "idle";
   phaseStart = now;
 }
@@ -360,12 +363,12 @@ onBeforeUnmount(() => {
     :data-clip="activeClipId"
     :data-frame="frameIndex"
     :data-color="color"
-    width="128"
-    height="128"
+    width="256"
+    height="256"
     role="img"
     aria-hidden="true"
   ></canvas>
 </template>
 <style scoped>
-.pixel-avatar { display: block; width: 100%; height: 100%; border-radius: inherit; }
+.pixel-avatar { display: block; width: 100%; height: 100%; border-radius: inherit; image-rendering: pixelated; }
 </style>

@@ -5,6 +5,7 @@ import { CHIBI_SKINS, buildChibiPalette, shadeHex } from "./chibi-renderer.js";
 import {
   DEFAULT_POSE,
   NUMERIC_CHANNELS,
+  VIBE_MODES,
   blendFluidPoses,
   computeFluidAirborneCamera,
   evaluateFluidClip,
@@ -18,6 +19,7 @@ export {
   CHIBI_SKINS,
   DEFAULT_POSE,
   NUMERIC_CHANNELS,
+  VIBE_MODES,
   blendFluidPoses,
   buildChibiPalette,
   computeFluidAirborneCamera,

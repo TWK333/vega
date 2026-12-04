@@ -81,11 +81,11 @@ test("all 12 zodiac presets are real square WebP assets and avatar URLs never ac
   }
 });
 
-test("smooth vector chibi citizens expose 20 volumetric 2.5D roles, 100 fluid 6.5-9.8s clips, zero dead freezes, zero turnScaleX, fast cold init, and SVG/URL caching", () => {
-  assert.equal(PIXEL_GRID_SIZE, 64, "64×64 logical chibi coordinate space");
+test("FC Nekketsu 64x64 pixel citizens expose 20 volumetric 2.5D roles, 100 snappy 9.8-12.2s clips (>=18 pts, snap+vibe), crisp pixel-art SVG/Canvas parity, zero turnScaleX, and fast cold init", () => {
+  assert.equal(PIXEL_GRID_SIZE, 64, "64×64 native FC pixel-art grid");
   assert.deepEqual([...RIG_PARTS], ["head", "torso", "armL", "armR", "legL", "legR", "prop"]);
   assert.deepEqual([...RIG_ANGLES], ["front", "side", "back"]);
-  assert(HEAD_EXPRESSIONS.length >= 15, "exposes 15+ distinct readable facial expressions");
+  assert(HEAD_EXPRESSIONS.length >= 15, "exposes 15+ distinct Kunio-kun pixel facial expressions");
   assert(PIXEL_AVATAR_ROLES.length >= 20 && PIXEL_AVATAR_COLORS.length >= 12);
   assert.equal(new Set(PIXEL_AVATAR_ROLES.map(role => role.id)).size, PIXEL_AVATAR_ROLES.length);
   const females = PIXEL_AVATAR_ROLES.filter(role => role.gender === "female");
@@ -94,7 +94,7 @@ test("smooth vector chibi citizens expose 20 volumetric 2.5D roles, 100 fluid 6.
   assert.deepEqual(PIXEL_AVATAR_GENDERS.map(g => g.id), ["all", "female", "male"]);
   assert.deepEqual(PIXEL_ROLE_IDS, PIXEL_AVATAR_ROLES.map(role => role.id));
 
-  // 0. Source invariants: ZERO paper-flat turnScaleX anywhere in the engine, and optimistic instant UI in picker
+  // 0. Source invariants: ZERO paper-flat turnScaleX, authentic crisp pixelated Canvas/SVG rendering, and optimistic picker UI
   for (const file of [
     "web/src/chibi-timeline.js",
     "web/src/chibi-renderer.js",
@@ -105,10 +105,15 @@ test("smooth vector chibi citizens expose 20 volumetric 2.5D roles, 100 fluid 6.
     const src = readFileSync(file, "utf8");
     assert.equal(/\bturnScaleX\s*[:=]/.test(src), false, `${file} must never squash characters with paper-flat turnScaleX`);
   }
+  const avatarVueSrc = readFileSync("web/src/PixelAvatar.vue", "utf8");
+  assert(avatarVueSrc.includes("imageSmoothingEnabled = false"), "PixelAvatar.vue disables canvas smoothing for razor-sharp FC pixels");
+  assert(avatarVueSrc.includes("image-rendering: pixelated"), "PixelAvatar.vue uses pixelated CSS rendering");
+  const avatarJsSrc = readFileSync("web/src/pixel-avatar.js", "utf8");
+  assert(avatarJsSrc.includes('shape-rendering="crispEdges"'), "static SVG URLs render crispEdges pixel art");
   const pickerSrc = readFileSync("web/src/EmployeeAvatarPicker.vue", "utf8");
   assert(pickerSrc.includes("optimisticAvatar"), "EmployeeAvatarPicker uses optimistic UI for instant switching");
 
-  // 1. Measure fast cold init + idle SVG export across all 20 roles (zero 64×64 pixel-matrix allocation!)
+  // 1. Measure fast cold init + idle 64×64 pixel-art SVG export across all 20 roles
   clearPixelFrameCache();
   clearPixelImageCache();
   const coldStart = performance.now();
@@ -122,7 +127,7 @@ test("smooth vector chibi citizens expose 20 volumetric 2.5D roles, 100 fluid 6.
     idleFrames.set(role.id, frame);
   }
   const coldTotalMs = performance.now() - coldStart;
-  assert(coldTotalMs < 250, `cold init + idle SVG export for all 20 roles must be fast (< 250ms, got ${coldTotalMs.toFixed(2)}ms)`);
+  assert(coldTotalMs < 250, `cold init + idle pixel SVG export for all 20 roles must be fast (< 250ms, got ${coldTotalMs.toFixed(2)}ms)`);
   assert.equal(getPixelImageCacheSize(), 20);
   const darkUrl = getPixelAvatarImageUrl("coder", "#3878fb", "ink-dark");
   const lightUrl = getPixelAvatarImageUrl("coder", "#3878fb", "light");
@@ -134,6 +139,8 @@ test("smooth vector chibi citizens expose 20 volumetric 2.5D roles, 100 fluid 6.
   let clipsUsingYawLeft = 0;
   let clipsUsingBack = 0;
   let clipsTurningMultiAxis = 0;
+  let clipsUsingSnap = 0;
+  let clipsUsingVibe = 0;
 
   for (const role of PIXEL_AVATAR_ROLES) {
     const sprite = (PIXEL_SPRITES as Record<string, any>)[role.id];
@@ -147,7 +154,7 @@ test("smooth vector chibi citizens expose 20 volumetric 2.5D roles, 100 fluid 6.
     assert.equal(new Set(sprite.animations.map((c: any) => c.id)).size, 5, `${role.id} clip ids are unique`);
     assert.equal(new Set(sprite.animations.map((c: any) => c.name)).size, 5, `${role.id} clip names are unique`);
 
-    // Verify volumetric palette shading & idle SVG quality (>= 15 valid filled paths for GroupTerritoryMap compatibility)
+    // Verify volumetric palette shading & idle 64×64 pixel-art SVG quality (>= 15 crisp pixel-run layers)
     const basePal = sprite.palette("#3878fb");
     const sidePal = shadePaletteForAngle(basePal, "side");
     const backPal = shadePaletteForAngle(basePal, "back");
@@ -158,9 +165,9 @@ test("smooth vector chibi citizens expose 20 volumetric 2.5D roles, 100 fluid 6.
     assert.equal(idleRendered.width, PIXEL_GRID_SIZE);
     assert.equal(idleRendered.height, PIXEL_GRID_SIZE);
     assert.match(idleRendered.bg, /^#[0-9a-f]{6}$/);
-    assert(idleRendered.layers.length >= 15, `${role.id} idle SVG renders >= 15 rich filled paths (got ${idleRendered.layers.length})`);
+    assert(idleRendered.layers.length >= 15, `${role.id} idle pixel SVG renders >= 15 crisp pixel layers (got ${idleRendered.layers.length})`);
     for (const layer of idleRendered.layers) {
-      assert.match(layer.d, /^M[-0-9.]/, `${role.id} valid vector SVG path`);
+      assert.match(layer.d, /^M\d+ \d+h\d+v1h-\d+z/, `${role.id} valid crisp horizontal pixel-run SVG path`);
       assert.match(layer.fill, /^(#[0-9a-fA-F]{6}|rgba?\()/, `${role.id} valid SVG fill`);
     }
 
@@ -173,16 +180,19 @@ test("smooth vector chibi citizens expose 20 volumetric 2.5D roles, 100 fluid 6.
     assert(legacyIdle && legacyIdle.head && legacyIdle.body);
     assert.deepEqual(computeAirborneCamera(role.id, legacyIdle, 58), { y: 0, scale: 1 });
 
-    // Verify all 5 occupation fluidClip stories
+    // Verify all 5 occupation Round-3 snappy-long fluidClip stories
     const roleClipSignatures = new Set<string>();
     for (const clipObj of sprite.animations) {
       totalClips++;
       assert.equal(clipObj.isFluidClip, true, `${role.id}:${clipObj.id} is authored with fluidClip`);
-      assert(clipObj.beatCount >= 7, `${role.id}:${clipObj.id} has >= 7 spline control points (got ${clipObj.beatCount})`);
-      assert(clipObj.totalMs >= 6500 && clipObj.totalMs <= 9800, `${role.id}:${clipObj.id} duration ${clipObj.totalMs}ms within 6.5-9.8s`);
+      assert(clipObj.beatCount >= 18, `${role.id}:${clipObj.id} has >= 18 dense snappy control points (got ${clipObj.beatCount})`);
+      assert(clipObj.totalMs >= 9800 && clipObj.totalMs <= 12200, `${role.id}:${clipObj.id} duration ${clipObj.totalMs}ms within Round-3 9.8-12.2s target`);
       assert.equal(clipObj.durations.reduce((a: number, b: number) => a + b, 0), clipObj.totalMs);
 
-      const SAMPLES = 50;
+      if (clipObj.points.some((pt: any) => (pt.snap ?? 0) > 0.1)) clipsUsingSnap++;
+      if (clipObj.points.some((pt: any) => pt.pose.vibe && (pt.pose.vibeAmp ?? 0) > 0.1)) clipsUsingVibe++;
+
+      const SAMPLES = 60;
       let movingTransitions = 0;
       let prevPose: any = null;
       let maxYaw = -2;
@@ -223,20 +233,21 @@ test("smooth vector chibi citizens expose 20 volumetric 2.5D roles, 100 fluid 6.
           if (delta > 0.015) movingTransitions++;
         }
         prevPose = pose;
-        if (i % 5 === 0) {
+        if (i % 6 === 0) {
           sampleSig.push(`${Math.round(pose.yaw * 20)},${Math.round(pose.back * 20)},${Math.round(pose.y * 5)},${Math.round(pose.armR)},${pose.expr},${pose.prop},${pose.fx}`);
         }
       }
 
-      // Continuous alive motion: zero dead multi-second statue holds!
+      // Continuous alive high-energy motion: >= 90% moving frames (zero dead statues!)
       const movingPct = movingTransitions / SAMPLES;
-      assert(movingPct >= 0.85, `${role.id}:${clipObj.id} must maintain continuous living motion (>=85% moving frames, got ${(movingPct * 100).toFixed(1)}%)`);
+      assert(movingPct >= 0.9, `${role.id}:${clipObj.id} must maintain >=90% continuous living motion (got ${(movingPct * 100).toFixed(1)}%)`);
 
-      // Smooth settle back to front neutral at t = totalMs
+      // Smooth settle back to front neutral + vibeAmp: 0 at t = totalMs
       const startPose = evaluateFluidClip(clipObj, 0, 0);
       const endPose = evaluateFluidClip(clipObj, clipObj.totalMs, clipObj.totalMs / 1000);
       assert(Math.abs(endPose.yaw) < 0.05 && Math.abs(endPose.back) < 0.05, `${role.id}:${clipObj.id} settles cleanly back to front (yaw=${endPose.yaw}, back=${endPose.back})`);
       assert(Math.abs(endPose.x) < 0.5 && Math.abs(endPose.y) < 0.5, `${role.id}:${clipObj.id} settles near neutral center`);
+      assert(Math.abs(endPose.vibeAmp) <= 0.02, `${role.id}:${clipObj.id} fades vibeAmp cleanly to 0 at t=1 (got ${endPose.vibeAmp})`);
 
       // Smooth idle-to-clip blend + legacy wrapper check
       const blended = blendFluidPoses(idleBreath, startPose, 0.5);
@@ -278,6 +289,8 @@ test("smooth vector chibi citizens expose 20 volumetric 2.5D roles, 100 fluid 6.
 
   assert.equal(totalClips, 100, "20 professions × 5 occupation animations = 100 total clips");
   assert.equal(allClipSignatures.size, totalClips, "every single occupation animation clip across all 20 roles is unique");
+  assert(clipsUsingSnap >= 90, `expected broad punchy snap usage across 100 clips (got ${clipsUsingSnap})`);
+  assert(clipsUsingVibe >= 90, `expected broad high-energy vibe flurry usage across 100 clips (got ${clipsUsingVibe})`);
   assert(clipsUsingYawRight >= 45, `expected rich volumetric right-3/4 turns across 100 clips (got ${clipsUsingYawRight})`);
   assert(clipsUsingYawLeft >= 35, `expected rich volumetric left-3/4 turns across 100 clips (got ${clipsUsingYawLeft})`);
   assert(clipsUsingBack >= 12, `expected rich volumetric back-view turns across 100 clips (got ${clipsUsingBack})`);
@@ -287,7 +300,7 @@ test("smooth vector chibi citizens expose 20 volumetric 2.5D roles, 100 fluid 6.
   const sampleClip = (roleId: string, clipId: string) => {
     const clip = getPixelSprite(roleId).animations.find((c: any) => c.id === clipId)!;
     assert(clip, `${roleId}:${clipId} exists`);
-    return Array.from({ length: 61 }, (_, i) => evaluateFluidClip(clip, (i / 60) * clip.totalMs, ((i / 60) * clip.totalMs) / 1000));
+    return Array.from({ length: 81 }, (_, i) => evaluateFluidClip(clip, (i / 80) * clip.totalMs, ((i / 80) * clip.totalMs) / 1000));
   };
 
   const astroFloat = sampleClip("astronaut", "float");

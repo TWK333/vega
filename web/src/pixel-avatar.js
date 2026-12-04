@@ -314,7 +314,7 @@ export function getPixelAvatarImageUrl(roleId, hex = "#3878fb", theme = "light")
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${PIXEL_GRID_SIZE} ${PIXEL_GRID_SIZE}" width="${PIXEL_GRID_SIZE}" height="${PIXEL_GRID_SIZE}">` +
     `<rect x="0" y="0" width="${PIXEL_GRID_SIZE}" height="${PIXEL_GRID_SIZE}" rx="${rx}" fill="${bg}"/>` +
-    `<g>${paths}</g></svg>`;
+    `<g shape-rendering="crispEdges">${paths}</g></svg>`;
 
   let url;
   if (typeof Blob !== "undefined" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
