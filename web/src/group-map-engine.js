@@ -94,9 +94,13 @@ export function buildProvincePalette(rawHex) {
   const deepTextLight = neutral ? "#1f2937" : hslToHex(hsl.h, Math.min(0.82, Math.max(0.45, hsl.s)), 0.27);
   const brightTextDark = neutral ? "#e2e8f0" : hslToHex(hsl.h, Math.min(0.92, Math.max(0.62, hsl.s)), 0.82);
 
-  // Capital ground stays clearly in the bot's own color family, slightly brighter & richer than surrounding task washes.
+  // Capital ground stays clearly in the bot's own color family: a luminous silk core tapering smoothly to a richer edge.
   const capitalLightFill = mixHex("#fbf6ea", baseLight, neutral ? 0.16 : 0.14);
-  const capitalDarkFill = rgbaOf(baseDark, neutral ? 0.34 : 0.34);
+  const capitalLightCore = mixHex("#fffdf7", baseLight, neutral ? 0.06 : 0.07);
+  const capitalLightEdge = mixHex("#f2ead8", baseLight, neutral ? 0.28 : 0.32);
+  const capitalDarkFill = rgbaOf(baseDark, 0.32);
+  const capitalDarkCore = rgbaOf(baseDark, 0.42);
+  const capitalDarkEdge = rgbaOf(baseDark, 0.14);
 
   return {
     light: {
@@ -105,6 +109,8 @@ export function buildProvincePalette(rawHex) {
       text: deepTextLight,
       crest: baseLight,
       capitalFill: capitalLightFill,
+      capitalCore: capitalLightCore,
+      capitalEdge: capitalLightEdge,
       capitalStroke: baseLight,
     },
     dark: {
@@ -113,6 +119,8 @@ export function buildProvincePalette(rawHex) {
       text: brightTextDark,
       crest: mixHex(baseDark, "#0f172a", 0.22),
       capitalFill: capitalDarkFill,
+      capitalCore: capitalDarkCore,
+      capitalEdge: capitalDarkEdge,
       capitalStroke: brightTextDark,
     },
   };

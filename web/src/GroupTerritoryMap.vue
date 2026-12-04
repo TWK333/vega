@@ -739,26 +739,26 @@ function renderWorld({ refit = false } = {}) {
     const cp = svgNode("clipPath", { id: `clip-zhou-${safeId}` });
     for (const d of pb.cellPaths) cp.appendChild(svgNode("path", { d }));
     defs.appendChild(cp);
-    // Per-bot subtle diamond texture on its 治所 tile so it harmonizes with the bot's own color
+
+    // Refined luminous radial gradient + inner clip for each bot's 治所 (capital) tile
     const pal = prov[mode];
-    const capPat = svgNode("pattern", {
-      id: `hatch-capital-${safeId}`,
-      width: 14,
-      height: 14,
-      patternUnits: "userSpaceOnUse",
-      patternTransform: "rotate(45)",
-    });
-    capPat.appendChild(
-      svgNode("rect", {
-        x: 5.5,
-        y: 5.5,
-        width: 2.6,
-        height: 2.6,
-        fill: pal.border,
-        "fill-opacity": mode === "dark" ? 0.24 : 0.16,
-      }),
-    );
-    defs.appendChild(capPat);
+    const capShape = layout.coords.get(capitalNodeId(prov.id));
+    if (capShape) {
+      const capClip = svgNode("clipPath", { id: `clip-capital-${safeId}` });
+      capClip.appendChild(svgNode("path", { d: capShape.d }));
+      defs.appendChild(capClip);
+
+      const grad = svgNode("radialGradient", {
+        id: `grad-capital-${safeId}`,
+        cx: "50%",
+        cy: "46%",
+        r: "62%",
+      });
+      grad.appendChild(svgNode("stop", { offset: "0%", "stop-color": pal.capitalCore || pal.capitalFill }));
+      grad.appendChild(svgNode("stop", { offset: "62%", "stop-color": pal.capitalFill }));
+      grad.appendChild(svgNode("stop", { offset: "100%", "stop-color": pal.capitalEdge || pal.capitalFill }));
+      defs.appendChild(grad);
+    }
   }
 
   const addMarker = (id, color) => {
@@ -815,7 +815,7 @@ function renderWorld({ refit = false } = {}) {
     const safeProvId = prov.id.replace(/[^a-zA-Z0-9_-]/g, "_");
     const path = svgNode("path", {
       d: shape.d,
-      fill: pal.capitalFill,
+      fill: `url(#grad-capital-${safeProvId})`,
       stroke: isFocusedBot ? pal.border : pal.capitalStroke,
       "stroke-width": isFocusedBot ? 2.4 : 1.4,
       class: `region-tile capital-tile ${dimmed ? "dimmed" : ""} ${isFocusedBot ? "selected-bot" : ""}`,
@@ -825,14 +825,32 @@ function renderWorld({ refit = false } = {}) {
     path.addEventListener("mousemove", moveTooltip);
     path.addEventListener("mouseleave", hideTooltip);
     tileLayer.appendChild(path);
-    tileLayer.appendChild(
+
+    // Sculpted inlaid inner bevel around the 治所 perimeter (clean & refined, zero dots)
+    const capBevel = svgNode("g", {
+      "clip-path": `url(#clip-capital-${safeProvId})`,
+      "pointer-events": "none",
+      opacity: dimmed ? "0.18" : "1",
+    });
+    capBevel.appendChild(
       svgNode("path", {
         d: shape.d,
-        fill: `url(#hatch-capital-${safeProvId})`,
-        "pointer-events": "none",
-        opacity: dimmed ? "0.18" : "1",
+        fill: "none",
+        stroke: pal.border,
+        "stroke-width": 12,
+        "stroke-opacity": mode === "dark" ? 0.2 : 0.14,
       }),
     );
+    capBevel.appendChild(
+      svgNode("path", {
+        d: shape.d,
+        fill: "none",
+        stroke: mode === "dark" ? pal.text : "#ffffff",
+        "stroke-width": 2.4,
+        "stroke-opacity": mode === "dark" ? 0.28 : 0.68,
+      }),
+    );
+    tileLayer.appendChild(capBevel);
   }
 
   // 2b. Task county tiles (任务城池)
@@ -1258,27 +1276,49 @@ function renderWorld({ refit = false } = {}) {
       );
     }
 
-    // Bot's own 64×64 pixel citizen standing directly on its 治所 territory (no castle behind it)
+    // Bot's own 64×64 pixel citizen standing on a refined cartographic compass dais (罗盘御台)
     const glyph = svgNode("g", { class: "city-glyph capital-pixel-glyph", transform: "translate(0, -14)" });
+    // Soft dais floor medallion
     glyph.appendChild(
       svgNode("ellipse", {
         cx: 0,
-        cy: 22,
-        rx: 21,
-        ry: 6.5,
-        fill: "rgba(0,0,0,0.22)",
+        cy: 21,
+        rx: 29,
+        ry: 10.5,
+        fill: mode === "dark" ? "rgba(15, 23, 42, 0.56)" : "rgba(255, 253, 248, 0.78)",
+        stroke: pal.border,
+        "stroke-width": isFocusedBot ? 2 : 1.35,
+        "stroke-opacity": isFocusedBot ? 0.95 : 0.62,
       }),
     );
     glyph.appendChild(
       svgNode("ellipse", {
         cx: 0,
         cy: 21,
-        rx: 25,
-        ry: 8.5,
+        rx: 22.5,
+        ry: 7.5,
         fill: "none",
         stroke: pal.border,
-        "stroke-width": isFocusedBot ? 2.2 : 1.3,
-        "stroke-opacity": isFocusedBot ? 0.9 : 0.45,
+        "stroke-width": 0.9,
+        "stroke-opacity": 0.36,
+      }),
+    );
+    // Subtle 4-point cardinal compass ticks on the dais rim (E/W/N/S)
+    glyph.appendChild(
+      svgNode("path", {
+        d: "M -34 21 L -28 19.3 L -28 22.7 Z M 34 21 L 28 19.3 L 28 22.7 Z M 0 9 L -2 12 L 2 12 Z M 0 33.5 L -2 30.5 L 2 30.5 Z",
+        fill: pal.border,
+        "fill-opacity": isFocusedBot ? 0.9 : 0.65,
+      }),
+    );
+    // Ground contact shadow right beneath the pixel citizen's boots
+    glyph.appendChild(
+      svgNode("ellipse", {
+        cx: 0,
+        cy: 21.5,
+        rx: 15,
+        ry: 4.5,
+        fill: "rgba(0,0,0,0.22)",
       }),
     );
 
