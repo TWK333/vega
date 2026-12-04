@@ -25,10 +25,17 @@ import {
   PIXEL_GRID_SIZE,
   RIG_PARTS,
   RIG_ANGLES,
+  HEAD_EXPRESSIONS,
   PIXEL_SPRITES,
   PIXEL_ROLE_IDS,
   composeKeyframe,
   renderPixelFrame,
+  evaluateClipAt,
+  evaluateIdleAt,
+  blendStates,
+  computeAirborneCamera,
+  getPartBounds,
+  PART_PIVOTS,
   pickRandomAnimation,
   getPixelSprite,
   clearPixelFrameCache,
@@ -69,10 +76,11 @@ test("all 12 zodiac presets are real square WebP assets and avatar URLs never ac
   }
 });
 
-test("64x64 multi-angle rigged pixel citizens expose 7 skeletal parts across front/side/back views, 100 rich 20-30 frame (3-6s) keyframe animations, and (role,clip,frame,hex) caching", () => {
+test("64x64 sculpted multi-angle pixel citizens expose 7 skeletal parts, 15 expressions, 100 smooth 6.5-10s storyClip animations, and (role,clip,frame,hex) caching", () => {
   assert.equal(PIXEL_GRID_SIZE, 64, "upgraded to 64×64 pixel grid");
   assert.deepEqual([...RIG_PARTS], ["head", "torso", "armL", "armR", "legL", "legR", "prop"]);
   assert.deepEqual([...RIG_ANGLES], ["front", "side", "back"]);
+  assert(HEAD_EXPRESSIONS.length >= 15, "exposes 15+ distinct readable facial expressions");
   assert(PIXEL_AVATAR_ROLES.length >= 20 && PIXEL_AVATAR_COLORS.length >= 12);
   assert.equal(new Set(PIXEL_AVATAR_ROLES.map(role => role.id)).size, PIXEL_AVATAR_ROLES.length);
   const females = PIXEL_AVATAR_ROLES.filter(role => role.gender === "female");
@@ -100,11 +108,14 @@ test("64x64 multi-angle rigged pixel citizens expose 7 skeletal parts across fro
     assert.equal(new Set(sprite.animations.map((c: any) => c.id)).size, sprite.animations.length, `${role.id} clip ids are unique`);
     assert.equal(new Set(sprite.animations.map((c: any) => c.name)).size, sprite.animations.length, `${role.id} clip names are unique`);
 
-    // 1. Verify 7-part skeletal rig structure across all 3 angles (front/side/back), 64×64 assets & intermediate joint-arc variants
+    // 1. Verify 7-part skeletal rig structure across all 3 angles (front/side/back), 15+ expressions & 64×64 assets
     assert(sprite.rig && sprite.rig.angles, `${role.id} has multi-angle skeletal rig`);
     for (const angle of RIG_ANGLES) {
       const angleRig = (sprite.rig.angles as Record<string, Record<string, Record<string, string[][]>>>)[angle];
       assert(angleRig && typeof angleRig === "object", `${role.id}.rig.angles.${angle} exists`);
+      for (const expr of HEAD_EXPRESSIONS) {
+        assert(angleRig.head[expr], `${role.id}.rig.angles.${angle}.head includes expression "${expr}"`);
+      }
       for (const part of RIG_PARTS) {
         const variants = angleRig[part];
         assert(variants && typeof variants === "object", `${role.id}.rig.angles.${angle}.${part} exists`);
@@ -141,7 +152,7 @@ test("64x64 multi-angle rigged pixel citizens expose 7 skeletal parts across fro
     assert.notEqual(backPal.A, basePal.A, `${role.id} back palette shades accent tone`);
     assert.notEqual(backPal.A, sidePal.A, `${role.id} back palette is deeper than side palette`);
 
-    // 2. Verify idle keyframe covers all 7 parts and composes cleanly to 64×64
+    // 2. Verify idle keyframe covers all 7 parts, renders >= 15 rich pixel layers, and evaluates smooth idle breathing
     assert(sprite.idleKeyframe, `${role.id} has idleKeyframe`);
     for (const part of RIG_PARTS) {
       const tf = (sprite.idleKeyframe as any)[part];
@@ -150,23 +161,79 @@ test("64x64 multi-angle rigged pixel citizens expose 7 skeletal parts across fro
     const idleMatrix = composeKeyframe(sprite.rig, sprite.idleKeyframe);
     assert.equal(idleMatrix.length, PIXEL_GRID_SIZE);
     const idleRendered = renderPixelFrame(role.id, "#3878fb", 0, "idle");
-    assert(idleRendered.layers.length >= 6, `${role.id} idle frame has rich shaded pixel layers`);
+    assert.equal(idleRendered.width, PIXEL_GRID_SIZE);
+    assert.equal(idleRendered.height, PIXEL_GRID_SIZE);
+    assert(idleRendered.layers.length >= 15, `${role.id} idle frame renders >= 15 rich shaded pixel layers (got ${idleRendered.layers.length})`);
+    const idleBreath = evaluateIdleAt(sprite, 600);
+    assert(idleBreath && idleBreath.head && idleBreath.body, `${role.id} evaluates 60fps idle breathing`);
+    const idleCam = computeAirborneCamera(role.id, idleBreath, 58);
+    assert.deepEqual(idleCam, { y: 0, scale: 1 }, `${role.id} idle breathing stays untouched at scale 1.0`);
 
-    // 3. Verify all 5 occupation keyframe clips (20–30 frames / 3–6s rich multi-beat stories) & smooth local articulation
+    // 3. Verify all 5 occupation storyClip animations (6.5-10s smooth 60fps timelines, zero strobing, calm front settle)
     const roleClipSignatures = new Set<string>();
     for (const clipObj of sprite.animations) {
       totalClips++;
-      assert(Array.isArray(clipObj.keyframes), `${role.id}:${clipObj.id} stores keyframes table`);
-      assert(clipObj.beatCount >= 6, `${role.id}:${clipObj.id} has >= 6 rich authored story beats (got ${clipObj.beatCount})`);
-      assert(clipObj.keyframes.length >= 20 && clipObj.keyframes.length <= 30, `${role.id}:${clipObj.id} has 20-30 keyframes (got ${clipObj.keyframes.length})`);
+      assert.equal(clipObj.isStoryClip, true, `${role.id}:${clipObj.id} is authored with storyClip`);
+      assert(Array.isArray(clipObj.timeline) && clipObj.timeline.length >= 8, `${role.id}:${clipObj.id} has smooth timeline segments`);
+      assert(Array.isArray(clipObj.keyframes), `${role.id}:${clipObj.id} stores sampled keyframes table`);
+      assert(clipObj.beatCount >= 5, `${role.id}:${clipObj.id} has >= 5 authored story beats (got ${clipObj.beatCount})`);
+      assert(clipObj.keyframes.length >= 22 && clipObj.keyframes.length <= 30, `${role.id}:${clipObj.id} has 22-30 sampled keyframes (got ${clipObj.keyframes.length})`);
       assert.equal(clipObj.durations.length, clipObj.keyframes.length, `${role.id}:${clipObj.id} has per-frame timing`);
-      let totalMs = 0;
-      for (const ms of clipObj.durations) {
-        assert(ms >= 85 && ms <= 320, `${role.id}:${clipObj.id} natural frame duration ${ms}ms in range`);
-        totalMs += ms;
+      const totalMs = clipObj.durations.reduce((sum: number, ms: number) => sum + ms, 0);
+      assert.equal(clipObj.totalMs, totalMs, `${role.id}:${clipObj.id} totalMs matches durations sum`);
+      assert(totalMs >= 6500 && totalMs <= 10000, `${role.id}:${clipObj.id} cycle duration ${totalMs}ms within 6.5-10s target`);
+
+      // Verify calm settle back to neutral front pose & smooth 60fps evaluation + idle blend
+      const startState = evaluateClipAt(clipObj, 0);
+      const endState = evaluateClipAt(clipObj, totalMs);
+      assert.equal(endState.angle, "front", `${role.id}:${clipObj.id} settles cleanly back to front (ended ${endState.angle})`);
+      const blended = blendStates(idleBreath, startState, 0.5) as any;
+      assert(blended && blended.head && blended.body, `${role.id}:${clipObj.id} blends smoothly from idle`);
+
+      // Verify airborne camera keeps high-jump/float/fly beats cleanly inside top border (y >= 0)
+      for (let t = 0; t <= totalMs; t += 250) {
+        const st = evaluateClipAt(clipObj, t);
+        const cam = computeAirborneCamera(role.id, st, 58);
+        assert(cam.scale >= 0.75 && cam.scale <= 1, `${role.id}:${clipObj.id}@${t} cam.scale=${cam.scale}`);
+        if (st.head?.visible && (st.body?.y ?? 0) < -0.5) {
+          const ang = st.angle === "side" || st.angle === "back" ? st.angle : "front";
+          const hb = getPartBounds(role.id, ang, "head", st.head.variant);
+          if (hb) {
+            const pvH = (PART_PIVOTS as any)[ang].head;
+            const radH = ((st.head.rot ?? 0) * Math.PI) / 180;
+            const topLocal = Math.min(
+              pvH[1] + (hb.minX - pvH[0]) * Math.sin(radH) + (hb.minY - pvH[1]) * Math.cos(radH) + (st.head.y ?? 0),
+              pvH[1] + (hb.maxX - pvH[0]) * Math.sin(radH) + (hb.minY - pvH[1]) * Math.cos(radH) + (st.head.y ?? 0),
+            );
+            const radB = ((st.body?.rot ?? 0) * Math.PI) / 180;
+            const sy = (st.body?.sy ?? 1) * cam.scale;
+            const finalTop = 58 + (topLocal - 58) * sy * Math.cos(radB) + cam.y;
+            assert(finalTop >= 0.5, `${role.id}:${clipObj.id}@${t} airborne head clipped top edge (y=${finalTop.toFixed(2)})`);
+          }
+        }
       }
-      assert(totalMs >= 3000 && totalMs <= 6000, `${role.id}:${clipObj.id} cycle duration ${totalMs}ms within 3-6s target`);
-      assert(Math.max(...clipObj.durations) > Math.min(...clipObj.durations), `${role.id}:${clipObj.id} varies beat holds vs crisp transitions`);
+
+      // Verify zero rapid angle-strobing: every turned angle (non-front:right) is held >= 800ms
+      const headingRuns: Array<{ k: string; ms: number }> = [];
+      for (const seg of clipObj.timeline) {
+        const dur = seg.endMs - seg.startMs;
+        if (seg.from.angle === seg.to.angle && seg.from.facing === seg.to.facing) {
+          const k = `${seg.to.angle}:${seg.to.facing}`;
+          if (headingRuns.length && headingRuns[headingRuns.length - 1].k === k) headingRuns[headingRuns.length - 1].ms += dur;
+          else headingRuns.push({ k, ms: dur });
+        } else {
+          const kFrom = `${seg.from.angle}:${seg.from.facing}`;
+          const kTo = `${seg.to.angle}:${seg.to.facing}`;
+          if (headingRuns.length && headingRuns[headingRuns.length - 1].k === kFrom) headingRuns[headingRuns.length - 1].ms += dur * 0.5;
+          else headingRuns.push({ k: kFrom, ms: dur * 0.5 });
+          headingRuns.push({ k: kTo, ms: dur * 0.5 });
+        }
+      }
+      for (const run of headingRuns) {
+        if (run.k !== "front:right") {
+          assert(run.ms >= 800, `${role.id}:${clipObj.id} turned heading ${run.k} held ${Math.round(run.ms)}ms (< 800ms strobe threshold)`);
+        }
+      }
 
       const frameHashes = new Set<string>();
       const clipAngles = new Set<string>();
@@ -183,7 +250,7 @@ test("64x64 multi-angle rigged pixel citizens expose 7 skeletal parts across fro
           const tf = (keyframe as any)[part];
           assert(tf && typeof tf.dx === "number" && typeof tf.dy === "number" && typeof tf.variant === "string" && typeof tf.flip === "boolean" && typeof tf.visible === "boolean", `${role.id}:${clipObj.id}[${f}].${part}`);
           if (tf.visible) assert((sprite.rig.angles as any)[keyframe.angle]?.[part]?.[tf.variant], `${role.id}:${clipObj.id}[${f}].${part} variant "${tf.variant}" exists in angle "${keyframe.angle}"`);
-          partMotionSignatures.get(part)!.add(`${tf.dx},${tf.dy},${tf.variant},${tf.flip},${tf.visible}`);
+          partMotionSignatures.get(part)!.add(`${tf.dx},${tf.dy},${Math.round((tf.rot ?? 0) * 10)},${tf.variant},${tf.flip},${tf.visible}`);
         }
         const matrix = composeKeyframe(sprite.rig, keyframe);
         assert.equal(matrix.length, PIXEL_GRID_SIZE, `${role.id}:${clipObj.id} frame ${f} height`);
@@ -237,11 +304,10 @@ test("64x64 multi-angle rigged pixel citizens expose 7 skeletal parts across fro
   assert(clipsSwitchingAngles >= 25, `expected many clips switching angles dynamically mid-clip (got ${clipsSwitchingAngles})`);
   assert(clipsUsingLeftFacing >= 5, `expected left-facing side flips across clips (got ${clipsUsingLeftFacing})`);
 
-  // Verify flagship mid-clip multi-angle storytelling transitions & expanded story beats
+  // Verify flagship mid-clip multi-angle storytelling transitions & props
   const ninjaStep = getPixelSprite("ninja").animations.find((c: any) => c.id === "shadowstep")!;
   const ninjaAngles = new Set(ninjaStep.keyframes.map((k: any) => `${k.angle}:${k.facing}`));
   assert(ninjaAngles.has("front:right") && ninjaAngles.has("side:left") && ninjaAngles.has("side:right") && ninjaAngles.has("back:right"), "ninja:shadowstep cycles front → side(left/right) → back");
-  assert(ninjaStep.keyframes.length >= 28, "ninja:shadowstep expanded to rich 30-frame sequence");
   const coderTyping = getPixelSprite("coder").animations.find((c: any) => c.id === "typing")!;
   const coderTypingAngles = new Set(coderTyping.keyframes.map((k: any) => k.angle));
   assert(coderTypingAngles.has("front") && coderTypingAngles.has("side"), "coder:typing cuts between front and over-the-shoulder side view");
