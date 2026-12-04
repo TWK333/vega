@@ -125,6 +125,9 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
       phaseRole: item.phaseRole,
       phaseSeq: item.phaseSeq,
       phaseCallId: item.phaseCallId,
+      executionTarget: item.localAgent ? "client" : "cloud",
+      ...(item.clientId ? { clientId: item.clientId } : {}),
+      ...(item.clientName ? { clientName: item.clientName } : {}),
       ...(Array.isArray(item.phaseRuns) && item.phaseRuns.length ? { phaseRuns: item.phaseRuns } : {}),
       ...(taskSummary ? { taskSummary } : {}),
       ...(resultSummary ? { resultSummary } : {}),
@@ -142,7 +145,7 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
   const messages = fullExport ? history.messages : history.messages.map(slimMessage);
   return {
     session: fullExport ? session : slimSession(session),
-    parentSession: parent ? { id: parent.id, title: parent.title || "主会话", status: engine.active.has(parent.id) ? "running" : "idle" } : undefined,
+    parentSession: parent ? { id: parent.id, title: parent.title || "主会话", status: engine.active.has(parent.id) ? "running" : "idle", executionTarget: parent.localAgent ? "client" : "cloud", ...(parent.clientName ? { clientName: parent.clientName } : {}) } : undefined,
     agentSessions,
     ...(phaseTranscripts ? { phaseTranscripts } : {}),
     canWrite,

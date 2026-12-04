@@ -44,6 +44,8 @@ export type Message = {
   clientMessageHash?: string;
   /** Server-resolved execution device for a private chat, never supplied by user/tool JSON. */
   chatClientId?: string;
+  /** Originating desktop client ID (disambiguation hint when hybrid-routing across multiple clients). */
+  senderClientId?: string;
   taskInput?: { answer?: string; handoff?: string; handoffRevision?: number; quoteSeq?: number };
   quote?: ChatQuote;
   taskRefs?: ChatTaskRef[];
@@ -113,6 +115,8 @@ export type Session = {
   localPlatform?: string;
   clientId?: string;
   clientName?: string;
+  /** Preferred online client for hybrid execution disambiguation (set from originating desktop client). */
+  preferredClientId?: string;
   executionCwds?: Record<string, string | undefined>;
   readOnly?: boolean;
   ownerId?: string;
@@ -157,6 +161,9 @@ export type PhaseRun = {
   startedAt: number;
   resumed?: boolean;
   startMsgSeq?: number;
+  executionTarget?: "cloud" | "client";
+  clientId?: string;
+  clientName?: string;
 };
 export type AgentPhase = { seq: number; name: "code_agent" | "browser_agent" | "ui_polish_agent"; callId?: string };
 export type SceneFrame = { scene?: string; model?: string; resume?: string; agent?: AgentPhase["name"]; phase?: AgentPhase };
@@ -903,6 +910,7 @@ export class Store {
           clientId: source.clientId,
           clientName: source.clientName,
           browserClientId: source.browserClientId,
+          preferredClientId: source.preferredClientId,
           executionCwds: source.executionCwds,
           readerIds: source.readerIds,
           model: inherit ? source.model : undefined,
@@ -927,6 +935,7 @@ export class Store {
       clientId: source.clientId,
       clientName: source.clientName,
       browserClientId: source.browserClientId,
+      preferredClientId: source.preferredClientId,
       executionCwds: source.executionCwds,
       readerIds: source.readerIds,
       model: source.model,
@@ -948,12 +957,28 @@ export class Store {
     seq: number,
     callId?: string,
     taskSummary?: string,
+    placement?: {
+      cwd: string;
+      localAgent: boolean;
+      localBrowser?: boolean;
+      localPlatform?: string;
+      clientId?: string;
+      clientName?: string;
+      browserClientId?: string;
+    },
   ) {
     const label = role === "code_agent" ? "编码阶段" : role === "ui_polish_agent" ? "UI 精调阶段" : "浏览器阶段";
     const summary = typeof taskSummary === "string" ? taskSummary.replace(/\s+/g, " ").trim().slice(0, 160) : "";
     const startedAt = Date.now();
+    const localAgent = placement ? placement.localAgent : source.localAgent;
+    const clientId = placement ? placement.clientId : source.clientId;
+    const clientName = placement ? placement.clientName : source.clientName;
+    const localPlatform = placement ? placement.localPlatform : source.localPlatform;
+    const localBrowser = placement?.localBrowser !== undefined ? placement.localBrowser : source.localBrowser;
+    const browserClientId = placement?.browserClientId !== undefined ? placement.browserClientId : source.browserClientId;
+    const cwd = placement ? placement.cwd : source.cwd;
     return await this.newSession({
-      cwd: source.cwd,
+      cwd,
       title: summary ? `[${label}] ${summary}` : `[${label}] ${source.title}`,
       stageSource: source.id,
       phaseParent: source.id,
@@ -968,16 +993,20 @@ export class Store {
         startedAt,
         resumed: false,
         startMsgSeq: 1,
+        executionTarget: localAgent ? "client" : "cloud",
+        ...(clientId ? { clientId } : {}),
+        ...(clientName ? { clientName } : {}),
       }],
       ownerId: source.ownerId,
       employeeId: source.employeeId,
       taskId: source.taskId,
-      localAgent: source.localAgent,
-      localBrowser: source.localBrowser,
-      localPlatform: source.localPlatform,
-      clientId: source.clientId,
-      clientName: source.clientName,
-      browserClientId: source.browserClientId,
+      localAgent,
+      localBrowser,
+      localPlatform,
+      clientId,
+      clientName,
+      browserClientId,
+      preferredClientId: source.preferredClientId,
       executionCwds: source.executionCwds,
       readerIds: source.readerIds,
       model,

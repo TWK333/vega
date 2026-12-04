@@ -74,6 +74,13 @@ const PHASE_STATUS_META = {
   interrupted: { label: "已中断", tone: "warn" },
 };
 const phaseStatusLabel = (status) => PHASE_STATUS_META[status]?.label || "";
+const targetSideOf = (stage) => (stage?.executionTarget === "client" || stage?.executionTarget === "cloud" ? stage.executionTarget : "");
+const targetBadgeText = (stage, verbose = false) => {
+  const side = targetSideOf(stage);
+  if (!side) return "";
+  if (side === "client") return verbose && stage?.clientName ? `本机 · ${stage.clientName}` : "本机";
+  return "云端";
+};
 
 const expandedStages = computed(() => expandPhaseRuns(props.stages, { selectedRunId: props.selectedRunId }));
 const rootStage = computed(() => expandedStages.value.find((s) => s.kind === "main") || expandedStages.value[0] || null);
@@ -902,10 +909,15 @@ function draw() {
       ctx.font = "400 10.5px system-ui, -apple-system, 'Segoe UI', sans-serif";
       ctx.fillStyle = theme.muted;
       const timeStr = formatStageTime(node.stage.updated);
-      const prefix = node.running ? "执行中" : timeStr;
+      const targetTag = targetBadgeText(node.stage);
+      const prefixParts = [];
+      if (targetTag) prefixParts.push(`[${targetTag}]`);
+      if (node.running) prefixParts.push("执行中");
+      else if (timeStr) prefixParts.push(timeStr);
+      const prefix = prefixParts.join(" ");
       const subText = node.summary
         ? (prefix ? `${prefix} · ${node.summary}` : node.summary)
-        : (node.running ? `执行中${timeStr ? " · " + timeStr : ""}` : (timeStr || node.label));
+        : (node.running ? `${prefix}${timeStr ? " · " + timeStr : ""}` : (prefix || node.label));
       ctx.fillText(clipText(ctx, subText, Math.max(40, availW - seqPillW - 6)), textX, node.y + node.h * 0.72);
 
       if (seqLabel) {
@@ -1486,6 +1498,7 @@ watch(() => props.open, (isOpen) => {
         <template v-else>
           <div class="tooltip-head">
             <span class="tooltip-role" :style="{ color: roleOf(hovered.kind).accent }">{{ roleOf(hovered.kind).label }}</span>
+            <span v-if="targetBadgeText(hovered.stage, true)" class="tooltip-target" :class="targetSideOf(hovered.stage)">{{ targetBadgeText(hovered.stage, true) }}</span>
             <span v-if="hovered.seq !== null" class="tooltip-seq">#{{ hovered.seq }}</span>
             <span v-if="hovered.parallel" class="tooltip-par">并发</span>
             <span v-if="resumeBadgeText(hovered)" class="tooltip-resume" :class="{ resumed: hovered.resumed }">{{ resumeBadgeText(hovered) }}</span>
@@ -1569,6 +1582,7 @@ watch(() => props.open, (isOpen) => {
                   <div class="list-stage-body">
                     <div class="list-row-top">
                       <span class="list-role-tag" :style="{ color: roleOf(item.kind).accent }">{{ roleOf(item.kind).label }}</span>
+                      <span v-if="targetBadgeText(item)" class="list-target-tag" :class="targetSideOf(item)" :title="targetBadgeText(item, true)">{{ targetBadgeText(item) }}</span>
                       <span v-if="resumeBadgeText(item)" class="list-resume-tag" :class="{ resumed: item.resumed }">{{ resumeBadgeText(item) }}</span>
                       <span v-if="item.running" class="list-state live">执行中</span>
                       <span v-else-if="item.current" class="list-state cur">当前</span>
@@ -1622,6 +1636,7 @@ watch(() => props.open, (isOpen) => {
                   <div class="list-row-top">
                     <span class="list-role-tag" :style="{ color: roleOf(item.kind).accent }">{{ roleOf(item.kind).label }}</span>
                     <span v-if="item.phaseSeq !== null && item.phaseSeq !== undefined" class="list-seq">#{{ item.phaseSeq }}</span>
+                    <span v-if="targetBadgeText(item)" class="list-target-tag" :class="targetSideOf(item)" :title="targetBadgeText(item, true)">{{ targetBadgeText(item) }}</span>
                     <span v-if="resumeBadgeText(item)" class="list-resume-tag" :class="{ resumed: item.resumed }">{{ resumeBadgeText(item) }}</span>
                     <span v-if="item.running" class="list-state live">执行中</span>
                     <span v-else-if="item.current" class="list-state cur">当前</span>
@@ -1973,6 +1988,9 @@ watch(() => props.open, (isOpen) => {
 .tooltip-par { padding: 0 5px; border-radius: 4px; background: var(--accent-soft); color: var(--accent-text); font-size: 10px; }
 .tooltip-resume { padding: 0 5px; border-radius: 4px; background: var(--surface-2); color: var(--muted); font-size: 10px; }
 .tooltip-resume.resumed { background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-border); }
+.tooltip-target { padding: 0 5px; border-radius: 4px; background: var(--surface-2); color: var(--muted); font-size: 10px; font-weight: 600; }
+.tooltip-target.client { background: color-mix(in srgb, #0284c7 14%, var(--surface)); color: #0284c7; }
+.tooltip-target.cloud { background: var(--surface-2); color: var(--muted); }
 .tooltip-live { margin-left: auto; color: var(--ok); }
 .tooltip-cur { margin-left: auto; color: var(--accent); }
 .tooltip-status { margin-left: auto; color: var(--muted); font-weight: 500; }
@@ -2162,6 +2180,19 @@ watch(() => props.open, (isOpen) => {
   background: var(--warn-soft);
   border: 1px solid var(--warn-border);
   color: var(--warn);
+}
+.list-target-tag {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.list-target-tag.client {
+  background: color-mix(in srgb, #0284c7 14%, var(--surface));
+  color: #0284c7;
 }
 .list-state {
   padding: 0 5px;

@@ -291,8 +291,8 @@ export async function sessionDynamicPrompt(s: Session, c: Config, store: Store, 
     ? "bash 使用 PowerShell：$env:NAME、cmdlet、分号；不要用 export/sed/awk。"
     : "bash 使用 /bin/sh POSIX 语法。";
   const location = s.localAgent
-    ? "文件与命令在所选客户端执行；项目 AGENTS.md 必须用 read 在该客户端检查；Chrome 位置由那台客户端自己的配置决定（本机浏览器或云端浏览器），不由会话选择；用本机浏览器时同一客户端同一时间只允许一个会话独占，忙碌时等待原会话结束再继续；sqlite: 与 /api/files、/api/blobs 存档仍在服务端，用 read 直接读这些路径或 URL，禁止 bash 在客户端磁盘上查找。"
-    : "文件与命令在服务端执行，不使用已连接客户端的路径或命令环境。";
+    ? "默认文件与命令在所选客户端执行；项目 AGENTS.md 必须用 read 在该客户端检查；Chrome 位置由那台客户端自己的配置决定（本机浏览器或云端浏览器），不由会话选择；用本机浏览器时同一客户端同一时间只允许一个会话独占，忙碌时等待原会话结束再继续；sqlite: 与 /api/files、/api/blobs 存档仍在服务端，用 read 直接读这些路径或 URL，禁止 bash 在客户端磁盘上查找；如需在云端隔离环境执行也可显式传 target=\"cloud\"。"
+    : "默认文件与命令在服务端执行；当上下文列有可用在线客户端且任务需要本机环境（如读取本机盘符文件、连接本机/内网数据库、本机拉取代码并启动服务验证或访问本机服务 127.0.0.1）时，可直接给工具（read/write/edit/bash/polaris/workspace_probe）或阶段专家（code_agent/browser_agent/ui_polish_agent）传 target=\"client\" 跨端协同，目标端离线或有多台无法确定时绝不改在云端瞎猜，先向用户说明或确认。";
   const sameSide = !!s.localAgent === !!s.localBrowser && (!s.localAgent || !s.browserClientId || !s.clientId || s.browserClientId === s.clientId);
   const browserLocation = s.localBrowser === true
     ? `当前浏览器：客户端 Chrome（与当前命令端${sameSide ? "同机，验证本地页面时可直接访问本端临时 127.0.0.1 端口" : "不在同一台机器，无法直接访问当前命令端的 127.0.0.1 端口"}）。`

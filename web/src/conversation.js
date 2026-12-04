@@ -337,6 +337,31 @@ export function toolCaption(item, limit = 120) {
   return `${name} · ${detail}`;
 }
 
+/**
+ * Execution target metadata for a single tool call/result ("client" | "cloud" | "").
+ * Surfaces explicit cross-side tool calls and specialist phase receipts without cluttering default steps.
+ */
+export function toolExecutionTarget(item) {
+  const args = item?.arguments;
+  if (args && typeof args === "object" && !Array.isArray(args)) {
+    if (args.target === "client" || args.target === "cloud") return { side: args.target, label: args.target === "client" ? "本机" : "云端" };
+    if (typeof args.clientId === "string" && args.clientId.trim()) return { side: "client", label: "本机" };
+  }
+  const rawText = typeof item?.text === "string" ? item.text.trim() : "";
+  if (rawText.startsWith("{") && rawText.includes('"executionTarget"')) {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed?.executionTarget === "client") {
+        return { side: "client", label: parsed.clientName ? `本机·${parsed.clientName}` : "本机" };
+      }
+      if (parsed?.executionTarget === "cloud") {
+        return { side: "cloud", label: "云端" };
+      }
+    } catch {}
+  }
+  return null;
+}
+
 const ACTION_LABEL = {
   read: "读取文件",
   edit: "修改文件",

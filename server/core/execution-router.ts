@@ -1,0 +1,351 @@
+/**
+ * Unified per-call and per-phase execution target router (cloud vs. online local clients).
+ *
+ * Design invariants:
+ * - Default to cloud (or the current phase/session's bound side when omitted).
+ * - Explicit `target: "client"` / `"cloud"` (and optional `clientId`) lets the scheduler mix
+ *   cloud and client operations freely within a single session or task.
+ * - On non-Windows cloud runtimes, Windows drive paths (e.g. `D:\...`) without an explicit
+ *   `target` are automatically routed to an unambiguous online Windows client instead of
+ *   failing against the Linux cloud filesystem.
+ * - Never silently fall back to the other side when a requested client is offline or ambiguous.
+ * - Strict owner isolation: only clients owned by `session.ownerId` are reachable, and guest
+ *   group requests can never touch the owner's local clients.
+ */
+import { cloudEnabled, cloudFor, type CloudRuntime } from "./cloud";
+import { LocalAgentUnavailable, type Agent, type LocalAgents } from "./local-agent";
+import type { Session } from "./store";
+import { assert, type Obj } from "./util";
+
+export type ExecutionTarget = "cloud" | "client";
+
+/**
+ * Thrown when a hybrid step requires an offline client so employee tasks can park cleanly
+ * in `recovering` with `waitClient` and auto-resume once the client reconnects.
+ */
+export class ClientOfflineWaitError extends Error {
+  constructor(message: string, readonly waitClient: string) {
+    super(message);
+    this.name = "ClientOfflineWaitError";
+  }
+}
+
+export type ExecutionEndpoint = {
+  side: ExecutionTarget;
+  agent?: Agent;
+  cloud?: CloudRuntime;
+  cwd: string;
+  platform: string;
+  windows: boolean;
+  clientId?: string;
+  clientName?: string;
+  /** True when the call explicitly chose a target or was auto-routed away from session default. */
+  explicit: boolean;
+};
+
+export type OnlineClientSummary = {
+  id: string;
+  name: string;
+  platform: string;
+  cwd: string;
+  browser: "local" | "cloud";
+  prefer: "client" | "cloud";
+  preferred?: boolean;
+};
+
+export const EXECUTION_TARGET_PROPS: Obj = {
+  target: {
+    type: "string",
+    enum: ["cloud", "client"],
+    description:
+      '可选：指定本次操作的执行位置（"cloud" 或 "client"）。省略时默认沿用当前会话端（一般默认云端；若目标路径为 Windows 盘符且云端非 Windows 则自动路由到唯一在线 Windows 客户端）。需读写本机文件、连本机/内网数据库、启动本地服务或用本机浏览器时传 "client"；需在云端隔离环境开发、编译或读云端文件时传 "cloud"。',
+  },
+  clientId: {
+    type: "string",
+    description:
+      '可选：当 target="client" 且账号下有多台在线客户端时指定目标客户端 ID（从上下文的可用执行节点清单获取；仅有一台在线客户端或已记住来源客户端时可省略）。',
+  },
+};
+
+export function isWindowsDrivePath(value: unknown): boolean {
+  return typeof value === "string" && /^[a-zA-Z]:[\\/]/.test(value.trim());
+}
+
+export function isServerArchivePath(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("sqlite:") || trimmed.startsWith("/api/files/") || trimmed.startsWith("/api/blobs/")) return true;
+  return /^https?:\/\/[^/?#]+\/api\/(?:files|blobs)\//i.test(trimmed);
+}
+
+function hasWindowsDriveHint(pathHint: unknown): boolean {
+  if (Array.isArray(pathHint)) return pathHint.some((item) => !isServerArchivePath(item) && isWindowsDrivePath(item));
+  return !isServerArchivePath(pathHint) && isWindowsDrivePath(pathHint);
+}
+
+/** List online, non-suspended clients belonging to `ownerId` that accept hybrid/client work. */
+export function listAvailableClients(
+  hub: LocalAgents | undefined,
+  ownerId?: string,
+  preferredClientId?: string,
+  includeCloudPrefer = false,
+): OnlineClientSummary[] {
+  if (!hub || !ownerId) return [];
+  const rows: OnlineClientSummary[] = [];
+  for (const item of hub.list(ownerId)) {
+    const agent = hub.active(ownerId, item.id);
+    if (!agent || agent.reconnecting) continue;
+    const prefer = agent.prefer === "cloud" ? "cloud" : "client";
+    if (!includeCloudPrefer && prefer === "cloud") continue;
+    rows.push({
+      id: agent.clientId,
+      name: agent.name,
+      platform: agent.platform,
+      cwd: agent.cwd,
+      browser: agent.browser || "local",
+      prefer,
+      ...(preferredClientId && agent.clientId === preferredClientId ? { preferred: true } : {}),
+    });
+  }
+  return rows;
+}
+
+function formatClientChoices(clients: OnlineClientSummary[]): string {
+  return clients.map((c) => `${c.name}（id=${c.id}, ${c.platform}, cwd=${c.cwd}）`).join("；");
+}
+
+function pickClient(opts: {
+  session: Session;
+  hub: LocalAgents;
+  requestedClientId?: string;
+  requireWindows?: boolean;
+  guest?: boolean;
+  pauseOnOffline: boolean;
+}): Agent {
+  const { session, hub, requestedClientId, requireWindows, guest, pauseOnOffline } = opts;
+  assert(!guest, "群聊中非归属用户的消息不能访问归属用户的本机客户端。");
+  assert(session.ownerId, "当前会话缺少归属账号，无法路由到本机客户端。");
+
+  const failOffline = (message: string, waitKey: string): never => {
+    if (pauseOnOffline) throw new LocalAgentUnavailable(message);
+    throw new ClientOfflineWaitError(message, waitKey);
+  };
+
+  if (requestedClientId) {
+    const agent = hub.active(session.ownerId, requestedClientId);
+    if (!agent || agent.reconnecting) {
+      return failOffline(
+        `指定的客户端（${requestedClientId}）当前未在线；本步未执行，不会改在云端或其他设备执行。`,
+        requestedClientId,
+      );
+    }
+    if (agent.prefer === "cloud" && (!session.localAgent || session.clientId !== agent.clientId)) {
+      throw new Error(`客户端「${agent.name}」当前设置为仅云端执行，未派发本机操作。`);
+    }
+    if (requireWindows && agent.platform !== "windows") {
+      throw new Error(`目标路径为 Windows 盘符，但指定客户端「${agent.name}」平台为 ${agent.platform}；本步未执行。`);
+    }
+    return agent;
+  }
+
+  // If this session/phase is already bound to a specific client, prefer that same client first.
+  if (session.localAgent && session.clientId) {
+    const bound = hub.active(session.ownerId, session.clientId);
+    if (bound && !bound.reconnecting && (!requireWindows || bound.platform === "windows")) {
+      return bound;
+    }
+  }
+
+  const all = listAvailableClients(hub, session.ownerId, session.preferredClientId, false);
+  const candidates = requireWindows ? all.filter((c) => c.platform === "windows") : all;
+
+  // Prefer the originating client when the user sent the message from a desktop client.
+  if (session.preferredClientId) {
+    const preferred = candidates.find((c) => c.id === session.preferredClientId);
+    if (preferred) {
+      const agent = hub.active(session.ownerId, preferred.id);
+      if (agent && !agent.reconnecting) return agent;
+    }
+  }
+
+  if (candidates.length === 1) {
+    const agent = hub.active(session.ownerId, candidates[0].id);
+    if (agent && !agent.reconnecting) return agent;
+  }
+
+  if (candidates.length > 1) {
+    throw new Error(
+      `当前账号有 ${candidates.length} 台在线${requireWindows ? " Windows " : ""}客户端（${formatClientChoices(candidates)}），无法自动确定目标电脑；请指定 clientId，或先询问用户确认要在哪台电脑执行。本步未执行。`,
+    );
+  }
+
+  // Zero eligible clients: explain clearly if one is online but set to cloud-only.
+  const allWithCloudOnly = listAvailableClients(hub, session.ownerId, session.preferredClientId, true);
+  const cloudOnly = allWithCloudOnly.filter((c) => c.prefer === "cloud" && (!requireWindows || c.platform === "windows"));
+  if (cloudOnly.length) {
+    throw new Error(
+      `在线客户端（${cloudOnly.map((c) => c.name).join("、")}）当前设置为仅云端模式，无法执行本机操作；如需在本机执行请调整客户端设置。本步未执行。`,
+    );
+  }
+
+  const defaultWaitKey = requireWindows
+    ? "windows:*"
+    : (session.preferredClientId || "*");
+  return failOffline(
+    requireWindows
+      ? "目标路径指向 Windows 盘符，但当前没有在线的 Windows 客户端；本步未执行，不会改在云端执行。请先启动并连接本机客户端。"
+      : "当前没有在线的本机客户端；本步未执行，不会改在云端执行。请先启动并连接本机客户端。",
+    defaultWaitKey,
+  );
+}
+
+/**
+ * Resolve the concrete execution endpoint for a single tool call or specialist phase.
+ */
+export async function resolveExecutionEndpoint(opts: {
+  session: Session;
+  hub: LocalAgents;
+  args?: Obj;
+  pathHint?: unknown;
+  guest?: boolean;
+  explicitCwd?: string;
+}): Promise<ExecutionEndpoint> {
+  const { session, hub, args, pathHint, guest, explicitCwd } = opts;
+  const rawTarget = typeof args?.target === "string" && args.target.trim() ? args.target.trim() : undefined;
+  const rawClientId = typeof args?.clientId === "string" && args.clientId.trim() ? args.clientId.trim() : undefined;
+
+  if (rawTarget !== undefined) {
+    assert(rawTarget === "cloud" || rawTarget === "client", 'target 只能为 "cloud" 或 "client"');
+  }
+  if (rawClientId !== undefined) {
+    assert(/^[a-f0-9-]{32,36}$/.test(rawClientId), "clientId 格式无效");
+    assert(rawTarget !== "cloud", 'target="cloud" 时不能同时指定 clientId');
+  }
+
+  const requestedTarget: ExecutionTarget | undefined = rawTarget
+    ? (rawTarget as ExecutionTarget)
+    : rawClientId
+      ? "client"
+      : undefined;
+
+  const cloudWindows = isWindowsDrivePath(session.cwd) || (!cloudEnabled() && process.platform === "win32");
+  const cloudPlatform = cloudWindows ? "windows" : (cloudEnabled() ? "linux" : process.platform);
+
+  const makeCloud = async (explicit: boolean): Promise<ExecutionEndpoint> => {
+    const cloud = cloudFor({ ownerId: session.ownerId, localAgent: false });
+    let cwd: string;
+    if (explicitCwd) {
+      cwd = explicitCwd;
+    } else if (!session.localAgent) {
+      cwd = session.cwd;
+    } else {
+      cwd = session.executionCwds?.server || (cloud ? (await cloud.identity()).cwd : process.cwd());
+    }
+    return {
+      side: "cloud",
+      cloud,
+      cwd,
+      platform: cloudPlatform,
+      windows: cloudWindows,
+      explicit,
+    };
+  };
+
+  const makeClient = (agent: Agent, explicit: boolean): ExecutionEndpoint => {
+    let cwd: string;
+    if (explicitCwd) {
+      cwd = explicitCwd;
+    } else if (session.localAgent && session.clientId === agent.clientId) {
+      cwd = session.cwd;
+    } else {
+      cwd = session.executionCwds?.["client:" + agent.clientId] || agent.cwd;
+    }
+    return {
+      side: "client",
+      agent,
+      cwd,
+      platform: agent.platform,
+      windows: agent.platform === "windows",
+      clientId: agent.clientId,
+      clientName: agent.name,
+      explicit,
+    };
+  };
+
+  // 1. Explicit cloud target.
+  if (requestedTarget === "cloud") {
+    return makeCloud(true);
+  }
+
+  // 2. Explicit client target (or explicit clientId).
+  if (requestedTarget === "client") {
+    const agent = pickClient({
+      session,
+      hub,
+      requestedClientId: rawClientId,
+      requireWindows: hasWindowsDriveHint(pathHint),
+      guest,
+      pauseOnOffline: Boolean(session.localAgent && (!rawClientId || rawClientId === session.clientId)),
+    });
+    return makeClient(agent, true);
+  }
+
+  // 3. Omitted target: keep bound local session behavior (strict pause when unbound/offline).
+  if (session.localAgent) {
+    if (!session.clientId) {
+      throw new LocalAgentUnavailable("此历史会话尚未绑定客户端，请在输入框旁选择执行客户端后继续；不会自动选择设备或重试操作。");
+    }
+    const agent = hub.active(session.ownerId, session.clientId);
+    if (!agent) {
+      const online = !!session.ownerId && hub.list(session.ownerId).length > 0;
+      throw new LocalAgentUnavailable(
+        online
+          ? "本会话绑定的执行客户端当前不在线；本次未执行任何操作，也不会改绑到其它设备或云端。请在该客户端上线后回复「继续」。"
+          : undefined,
+      );
+    }
+    return makeClient(agent, false);
+  }
+
+  // 4. Omitted target on a cloud/server session: auto-route Windows drive paths when cloud is non-Windows.
+  if (!cloudWindows && hasWindowsDriveHint(pathHint) && !guest && session.ownerId) {
+    const agent = pickClient({
+      session,
+      hub,
+      requireWindows: true,
+      guest,
+      pauseOnOffline: false,
+    });
+    return makeClient(agent, true);
+  }
+
+  // 5. Default: cloud/server.
+  return makeCloud(false);
+}
+
+/** Build a concise dynamic prompt summary of available execution nodes for hybrid routing. */
+export function formatExecutionNodesPrompt(
+  session: Session,
+  hub: LocalAgents | undefined,
+  opts: { guest?: boolean } = {},
+): string {
+  if (opts.guest || !session.ownerId || !hub) return "";
+  const clients = listAvailableClients(hub, session.ownerId, session.preferredClientId, false);
+  if (!clients.length) return "";
+  const cloudPlatform = cloudEnabled() ? "linux" : (process.platform === "win32" ? "windows" : process.platform);
+  const cloudCwd = !session.localAgent ? session.cwd : (session.executionCwds?.server || "（云端私有工作区）");
+  const clientLines = clients.map((c) => {
+    const tags = [c.platform, `cwd=${c.cwd}`, c.browser === "local" ? "本机Chrome可用" : "云端Chrome"];
+    if (c.preferred) tags.push("来源设备/优先");
+    if (session.localAgent && session.clientId === c.id) tags.push("当前默认端");
+    return `- clientId=${c.id} | 名称=${c.name} | ${tags.join(" | ")}`;
+  });
+  return (
+    `\n[可用执行节点（云端 + 本机混合协同）]\n` +
+    `- cloud | ${cloudPlatform} | cwd=${cloudCwd}${!session.localAgent ? " | 当前默认端" : ""}\n` +
+    `${clientLines.join("\n")}\n` +
+    `路由原则：常规开发、单测、文档与编译默认在 cloud 执行；当用户明确指向本机路径/盘符/本机软件，或云端无法连接本地/内网数据库、本地服务、本地配置需要到本机拉取代码并启服务验证时，给工具（read/write/edit/bash/polaris/workspace_probe）或阶段专家（code_agent/browser_agent/ui_polish_agent）传 target="client"${clients.length > 1 ? '（多台在线时请指定 clientId，拿不准目标电脑时先询问用户）' : ""}；在本地阶段也可显式传 target="cloud" 访问云端文件/命令。` +
+    `云端开发 + 本地验证协作时：云端先 commit 并 push 分支（把 repo、branch、commitSha 记入 task_brief），再到本机核对仓库目录与 git status；用户明确要求 worktree 时才用 worktree，未要求且工作区干净直接拉取切换，若本机目录不明或有未提交改动先向用户确认，严禁静默覆盖/reset/stash；本机临时启动的验证服务（detach=true）测完立即关闭。`
+  );
+}

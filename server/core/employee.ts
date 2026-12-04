@@ -78,7 +78,7 @@ import {
   type ScheduleRunLike,
 } from "../../shared/schedule-calendar";
 
-export type Execution = Pick<Session, "localAgent" | "localBrowser" | "clientId" | "clientName" | "browserClientId" | "localPlatform" | "ownerId"> & { browserClientName?: string };
+export type Execution = Pick<Session, "localAgent" | "localBrowser" | "clientId" | "clientName" | "browserClientId" | "localPlatform" | "ownerId" | "preferredClientId"> & { browserClientName?: string };
 export type Owner = { token: string; name: string };
 export type Task = Obj & TaskChainFields & {
   id: string;
@@ -155,14 +155,28 @@ export type EmployeeState = {
 };
 /** The employee record alone (tasks and runs are rows, loaded by state()). */
 export type EmployeeProfile = Omit<EmployeeState, "tasks" | "runs">;
+type WorkspaceLockEndpoint = {
+  side: "cloud" | "client";
+  clientId?: string;
+  cloud?: { owner: string; rootCwd: () => Promise<string>; fs: { realpath: (p: string) => Promise<string> } };
+  windows?: boolean;
+};
 // Opaque shell commands may write anywhere on their execution device (or within the owner's isolated cloud workspace).
-const resolveWorkspaceLock = async (session: Session, directory: string | null): Promise<{ key: string; container: boolean; tempDir: boolean }> => {
-  const cloud = cloudFor(session);
-  const scope = (session.localAgent ? "client:" + session.clientId : cloud ? "server:" + cloud.owner : "server") + "\0";
-  if (directory === null) return { key: scope, container: false, tempDir: false };
-  const windows = ["win32", "windows"].includes(session.localAgent ? session.localPlatform || process.platform : process.platform);
+const resolveWorkspaceLock = async (
+  session: Session,
+  directory: string | null,
+  endpoint?: WorkspaceLockEndpoint,
+): Promise<{ key: string; scope: string; container: boolean; tempDir: boolean }> => {
+  const isClient = endpoint ? endpoint.side === "client" : !!session.localAgent;
+  const clientId = endpoint ? endpoint.clientId : session.clientId;
+  const cloud = endpoint ? (isClient ? undefined : endpoint.cloud) : cloudFor(session);
+  const scope = (isClient ? "client:" + clientId : cloud ? "server:" + cloud.owner : "server") + "\0";
+  if (directory === null) return { key: scope, scope, container: false, tempDir: false };
+  const windows = endpoint?.windows !== undefined
+    ? endpoint.windows
+    : ["win32", "windows"].includes(isClient ? session.localPlatform || process.platform : process.platform);
   let path = (windows ? win32 : posix).resolve(directory);
-  if (!session.localAgent) try { path = await (cloud ? cloud.fs.realpath(path) : realpath(path)); } catch {}
+  if (!isClient) try { path = await (cloud ? cloud.fs.realpath(path) : realpath(path)); } catch {}
   const normalized = windows ? path.toLowerCase() : path;
   let container = false;
   if (cloud) {
@@ -172,7 +186,7 @@ const resolveWorkspaceLock = async (session: Session, directory: string | null):
     } catch {}
   }
   const tempDir = !windows && (normalized === "/tmp" || normalized.startsWith("/tmp/"));
-  return { key: scope + normalized, container, tempDir };
+  return { key: scope + normalized, scope, container, tempDir };
 };
 function workspaceKeyContains(parentKey: string, childKey: string) {
   const scopeEnd = parentKey.indexOf("\0") + 1;
@@ -590,6 +604,8 @@ export type EmployeeRuntime = {
   presence?: () => Promise<Presence>;
   /** 已连接的客户端。 */
   client?: (ownerId: string, clientId?: string) => { clientId: string; clientName?: string; localPlatform?: string; cwd: string; browser?: "local" | "cloud"; prefer?: "client" | "cloud" } | undefined;
+  /** Whether `ownerId` currently has any eligible online client (optionally Windows-only) for hybrid auto-wakeup. */
+  hasClient?: (ownerId: string, requireWindows?: boolean) => boolean;
   /** 安全点确认本机工作区的文件基线。不切换执行权，也不让任务继续往下做。 */
   checkpointWorkspace?: (employeeId: string, taskId: string) => Promise<void>;
   /** Group chats (groups.ts): task notices of tasks started in a group go back there; false when the group is gone. */
@@ -889,10 +905,10 @@ export class Employee {
     session: Session,
     hold = false,
     directory: string | null = session.cwd,
-    opts?: { transientIfContainer?: boolean },
+    opts?: { transientIfContainer?: boolean; endpoint?: WorkspaceLockEndpoint },
   ) {
     if (!session.taskId || session.readOnly) return true;
-    const { key, container, tempDir } = await resolveWorkspaceLock(session, directory);
+    const { key, scope, container, tempDir } = await resolveWorkspaceLock(session, directory, opts?.endpoint);
     const effectiveHold = hold && !(opts?.transientIfContainer && (container || tempDir));
     const task = this.task(await this.state(), session.taskId);
     if (task.status !== "running") throw new TaskNotRunningError(task.status);
@@ -930,7 +946,7 @@ export class Employee {
     }
     let moved = false;
     for (const [previous, lease] of writers) {
-      if (lease.taskId !== task.id || previous === key) continue;
+      if (lease.taskId !== task.id || previous === key || !previous.startsWith(scope)) continue;
       // Transient container/tmp/lightweight claims must not evict an active persistent project lock.
       if (!effectiveHold && lease.hold) continue;
       writers.delete(previous);
@@ -964,6 +980,18 @@ export class Employee {
       released = true;
     }
     if (released) this.schedule();
+  }
+  private waitClientReady(ownerId: string | undefined, waitClient: string): boolean {
+    if (!ownerId) return false;
+    if (waitClient === "*") {
+      if (this.runtime.hasClient) return this.runtime.hasClient(ownerId, false);
+      return this.runtime.client ? Boolean(this.runtime.client(ownerId)) : true;
+    }
+    if (waitClient === "windows:*") {
+      if (this.runtime.hasClient) return this.runtime.hasClient(ownerId, true);
+      return this.runtime.client ? this.runtime.client(ownerId)?.localPlatform === "windows" : true;
+    }
+    return this.runtime.client ? this.runtime.client(ownerId, waitClient)?.clientId === waitClient : true;
   }
   private clearRecovery(t: Task) {
     if (!t.recovery) return;
@@ -3651,7 +3679,7 @@ export class Employee {
       const canStart = ["queued", "deferred", "recovering"].includes(task.status) || (task.status === "failed" && !!task.schedule);
       if (this.busy.has(task.id) || !canStart || (task.backgroundWait && !task.backgroundWait.ready)) continue;
       const waitClient = (task.status === "recovering" ? task.recovery?.waitClient : undefined) || (task.deviceOnly && task.execution?.localAgent ? task.execution.clientId : undefined);
-      if (waitClient && this.runtime.client && this.runtime.client(task.execution?.ownerId || profile.ownerId, waitClient)?.clientId !== waitClient) continue;
+      if (waitClient && !this.waitClientReady(task.execution?.ownerId || profile.ownerId, waitClient)) continue;
       if ((task.nextCheckAt || 0) > now) {
         probeNext = Math.min(probeNext, task.nextCheckAt);
         continue;
@@ -3740,7 +3768,7 @@ export class Employee {
             continue;
           // 这台设备还没回连（或已待命）：不派发、不换设备、不改到服务端执行。
           const waitClient = (t.status === "recovering" ? t.recovery?.waitClient : undefined) || (t.deviceOnly && t.execution?.localAgent ? t.execution.clientId : undefined);
-          if (waitClient && this.runtime.client && this.runtime.client(t.execution?.ownerId || s.ownerId, waitClient)?.clientId !== waitClient) continue;
+          if (waitClient && !this.waitClientReady(t.execution?.ownerId || s.ownerId, waitClient)) continue;
           if ((t.nextCheckAt || 0) > now) {
             next = Math.min(next, t.nextCheckAt);
             continue;

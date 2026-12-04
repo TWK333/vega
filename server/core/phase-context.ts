@@ -39,6 +39,8 @@ export type TaskBriefPhaseEntry = {
   role: PhaseRole;
   seq: number;
   callId?: string;
+  executionTarget?: "cloud" | "client";
+  clientName?: string;
   status: string;
   taskSummary: string;
   resultSummary: string;
@@ -207,6 +209,8 @@ export async function recordPhaseInBrief(
     role: PhaseRole;
     seq: number;
     callId?: string;
+    executionTarget?: "cloud" | "client";
+    clientName?: string;
     status: string;
     task: string;
     result: string;
@@ -237,6 +241,8 @@ export async function recordPhaseInBrief(
     role: entry.role,
     seq: entry.seq,
     ...(entry.callId ? { callId: entry.callId } : {}),
+    ...(entry.executionTarget ? { executionTarget: entry.executionTarget } : {}),
+    ...(entry.clientName ? { clientName: entry.clientName } : {}),
     status: entry.status,
     taskSummary: oneLine(entry.task, 240, redact),
     resultSummary: safeText(entry.result, 700, redact),
@@ -618,6 +624,7 @@ export async function buildPhaseContextBrief(
     }
     for (const p of recent) {
       const meta: string[] = [];
+      if (p.executionTarget) meta.push(p.executionTarget === "client" ? `端=本机(${p.clientName || "client"})` : "端=云端");
       if (p.filesChanged?.length) meta.push(`改文件=${p.filesChanged.length}`);
       if (p.visitedUrls?.length) meta.push(`URL=${p.visitedUrls.slice(0, 3).map((u) => u.url).join(", ")}`);
       if (p.tabs?.length) meta.push(`tabs=${p.tabs.slice(-3).map((t) => `${t.tabTag}`).join(",")}`);

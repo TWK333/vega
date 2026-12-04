@@ -107,6 +107,12 @@ import {
   localShellPoll,
   localShellKill,
 } from "./local-agent";
+import {
+  ClientOfflineWaitError,
+  EXECUTION_TARGET_PROPS,
+  resolveExecutionEndpoint,
+  type ExecutionEndpoint,
+} from "./execution-router";
 import { absoluteFilePath, assert, clip, id, workspaceFile, type Obj } from "./util";
 import { collectStaticDirectory, type CollectedPreview } from "./previews";
 import { usageScope } from "./request-usage";
@@ -180,6 +186,7 @@ export type Outcome = {
   error?: boolean;
   stop?: boolean;
   pause?: string;
+  waitClient?: string;
   background?: BackgroundResult;
   cliActivity?: Message["cliActivity"];
   secret?: string;
@@ -289,36 +296,51 @@ export class Tools {
    * request: it may work with tasks only (see GUEST_RULES).
    */
   /** Proxy env for server shells when this account has an online relay client (intranet git, curl and ssh). */
-  private async relayEnvironment() {
+  private async relayEnvironment(cloud: CloudRuntime | undefined = this.cloud) {
     const owner = this.session.ownerId;
-    if (!owner || this.session.localAgent || !(await this.engine.relay.enabled(owner))) return undefined;
-    return await relayShellEnvironment(await this.engine.relay.proxy(owner), this.engine.store.files.root, this.cloud);
+    if (!owner || !(await this.engine.relay.enabled(owner))) return undefined;
+    return await relayShellEnvironment(await this.engine.relay.proxy(owner), this.engine.store.files.root, cloud);
   }
   /**
    * 服务端 git over SSH 的环境：账号客户端授权时加上它本机的密钥（本地 SSH 密钥授权，默认允许），
    * 开了中继就同时保留 ProxyCommand。一次运行只取一次，客户端离线或没有 ssh 密钥时退回服务端自己的 ssh。
    */
-  private async sshEnvironment(command: string) {
+  private async sshEnvironment(command: string, cloud: CloudRuntime | undefined = this.cloud) {
     // shortcut: 只在命令里出现 git/ssh 时才取，脚本内部间接使用 ssh 时第一条命令仍走服务端自己的 ssh。
-    const relay = await this.relayEnvironment(), keys = /ssh|git/i.test(command) ? await this.localSshKeys() : "";
+    const relay = await this.relayEnvironment(cloud), keys = /ssh|git/i.test(command) ? await this.localSshKeys(cloud) : "";
     if (!keys) return relay;
     return { ...relay, GIT_SSH_COMMAND: `${relay?.GIT_SSH_COMMAND || "ssh"} ${keys} -o StrictHostKeyChecking=accept-new -o BatchMode=yes` };
   }
   /** 服务端任务链工作区自动隔离 TMPDIR，避免同用户并行任务在共享 tmp 中撞名。 */
-  private async shellEnvironment(command: string) {
-    const ssh = await this.sshEnvironment(command);
-    if (!this.cloud || !isChainWorkspace(this.session.cwd)) return ssh;
-    const tmp = join(this.session.cwd, CHAIN_TMP_DIR);
-    await this.cloud.fs.mkdir(tmp, { recursive: true, mode: 0o700 }).catch(() => {});
+  private async shellEnvironment(command: string, cwd: string = this.session.cwd, cloud: CloudRuntime | undefined = this.cloud) {
+    const ssh = await this.sshEnvironment(command, cloud);
+    if (!cloud || !isChainWorkspace(cwd)) return ssh;
+    const tmp = join(cwd, CHAIN_TMP_DIR);
+    await cloud.fs.mkdir(tmp, { recursive: true, mode: 0o700 }).catch(() => {});
     return { ...ssh, TMPDIR: tmp, TMP: tmp, TEMP: tmp };
   }
-  private localSshKeys(): Promise<string> {
+  private localSshKeys(cloud: CloudRuntime | undefined = this.cloud): Promise<string> {
     if (!this.localSsh) {
       const owner = this.session.ownerId,
-        agent = owner && !this.session.localAgent ? this.sshBorrowAgent(owner) : undefined;
-      this.localSsh = agent ? this.keys.localSshCommand(agent, this.signal).catch(() => "") : Promise.resolve("");
+        agent = owner ? this.sshBorrowAgent(owner) : undefined;
+      const keyStore = cloud && cloud !== this.cloud
+        ? new KeyFiles(keyDir(this.engine.store.files.root), this.engine.localAgents, cloud)
+        : this.keys;
+      this.localSsh = agent ? keyStore.localSshCommand(agent, this.signal).catch(() => "") : Promise.resolve("");
     }
     return this.localSsh;
+  }
+  /** Resolve the execution endpoint (cloud vs. online local client) for a single tool call. */
+  async resolveEndpoint(args?: Obj, pathHint?: unknown, explicitCwd?: string): Promise<ExecutionEndpoint> {
+    const guest = Boolean(await this.guestRequest());
+    return resolveExecutionEndpoint({
+      session: this.session,
+      hub: this.engine.localAgents,
+      args,
+      pathHint,
+      guest,
+      explicitCwd,
+    });
   }
   async guestRequest() {
     if (!this.session.groupId || this.session.taskId) return undefined;
@@ -468,6 +490,7 @@ export class Tools {
             minLength: 1,
             description: "Complete retrieval/analysis goal, constraints, and what code or configs need to be located; do not pre-split into per-file micro-tasks.",
           },
+          ...EXECUTION_TARGET_PROPS,
         },
         ["task"],
       ),
@@ -550,11 +573,13 @@ export class Tools {
             maximum: MAX_OVERVIEW_FRAMES,
             description: `Optional maximum number of frames to sample for an animated GIF/WebP overview (up to ${MAX_OVERVIEW_FRAMES}) or video time window.`,
           },
+          ...EXECUTION_TARGET_PROPS,
         },
         ["path"],
       ),
       schema("workspace_probe", "Read the execution platform and test absolute directory paths. Does not run a shell or take a workspace write lock.", {
         paths: { type: "array", maxItems: 8, items: { type: "string", minLength: 1, maxLength: 4096 } },
+        ...EXECUTION_TARGET_PROPS,
       }),
       schema("context_budget", "Estimated remaining context budget.", {}),
       schema(
@@ -602,7 +627,7 @@ export class Tools {
         schema(
           "write",
           "Create or wholly replace a file at an absolute path. Use edit for partial changes.",
-          { path: string, content: string },
+          { path: string, content: string, ...EXECUTION_TARGET_PROPS },
           ["path", "content"],
         ),
         schema(
@@ -619,6 +644,7 @@ export class Tools {
               },
               minItems: 1,
             },
+            ...EXECUTION_TARGET_PROPS,
           },
           ["path", "edits"],
         ),
@@ -634,6 +660,7 @@ export class Tools {
               description: "seconds (default 120; 1-600)",
             },
             detach: { type: "boolean", description: `true = long-running service, returns immediately with jobId, no automatic wait or delivery; by default commands run synchronously up to ${BASH_YIELD_SECS}s and then auto-deliver via events` },
+            ...EXECUTION_TARGET_PROPS,
           },
           ["command"],
         ),
@@ -788,6 +815,15 @@ export class Tools {
               task: { type: "string", minLength: 1, maxLength: 8000 },
               resumePhase: resumePhaseProp,
               contextRefs: contextRefsProp,
+              ...EXECUTION_TARGET_PROPS,
+              ...(name !== "browser_agent"
+                ? {
+                    cwd: {
+                      type: "string",
+                      description: "可选：目标执行端的初始工作目录绝对路径（省略时使用该端默认工作区或上次记忆目录）。",
+                    },
+                  }
+                : {}),
             },
             ["task"],
           ),
@@ -885,19 +921,22 @@ export class Tools {
     }
     return defs;
   }
-  /** Synchronous phase handoff. Use the bound transport, not host credentials or a second model. */
-  async runCodingCLI(cli: CodingCLI, handoff: string): Promise<Outcome> {
+  /** Synchronous phase handoff. Use the resolved execution endpoint, not host credentials or a second model. */
+  async runCodingCLI(cli: CodingCLI, handoff: string, endpoint?: ExecutionEndpoint): Promise<Outcome> {
     assert(!this.session.readOnly && !this.session.agentChild && !this.session.relayComputer, "当前会话不允许外部编码 CLI");
-    const agent = this.agent();
-    const command = codingCommand(cli, handoff, agent ? agent.platform === "windows" : process.platform === "win32");
+    const resolved = endpoint || await this.resolveEndpoint();
+    const agent = resolved.agent;
+    const cloud = resolved.cloud;
+    const cwd = resolved.cwd;
+    const command = codingCommand(cli, handoff, resolved.windows);
     const employee = this.session.taskId ? await this.engine.employeeFor(this.session) : undefined;
     if (employee) {
       const side = await this.engine.handoffs.commandSide(employee.employeeId, cli === "codex" ? "codex exec" : "agy --print");
       assert(!side || side === (agent ? "local" : "cloud"), "CLI 与任务执行位置不一致");
       let claimed: boolean;
       try {
-        const cliLockDir = !agent && this.cloud && isChainWorkspace(this.session.cwd) ? this.session.cwd : null;
-        claimed = await employee.claimWorkspace(this.session, true, cliLockDir);
+        const cliLockDir = !agent && cloud && isChainWorkspace(cwd) ? cwd : null;
+        claimed = await employee.claimWorkspace(this.session, true, cliLockDir, { endpoint: resolved });
       } catch (e: any) {
         if (e instanceof TaskNotRunningError || e?.code === "TASK_NOT_RUNNING")
           return taskNotRunningOutcome(e.taskStatus);
@@ -907,8 +946,8 @@ export class Tools {
     }
     this.signal.throwIfAborted();
     const args = { command, timeout: 600 };
-    const result = agent ? await localShell(this.engine.localAgents, agent, this.session.cwd, args, this.signal, this.session.id)
-      : await shell(this.session.cwd, args, this.signal, () => {}, this.cloud, await this.shellEnvironment(command));
+    const result = agent ? await localShell(this.engine.localAgents, agent, cwd, args, this.signal, this.session.id)
+      : await shell(cwd, args, this.signal, () => {}, cloud, await this.shellEnvironment(command, cwd, cloud));
     let { output, exitCode, truncated, error } = result.value;
     if (result.value.running) {
       for (;;) {
@@ -1039,6 +1078,14 @@ export class Tools {
     } catch (error) {
       if (error instanceof MCPFailure)
         return { value: { error: error.message, diagnostic: error.diagnostic }, error: true };
+      if (error instanceof ClientOfflineWaitError && !this.signal.aborted && this.session.taskId)
+        return {
+          value: { status: "waiting_client", waitClient: error.waitClient, reason: error.message },
+          error: true,
+          stop: true,
+          pause: error.message,
+          waitClient: error.waitClient,
+        };
       if (error instanceof LocalAgentUnavailable && !this.signal.aborted)
         return { value: { status: "needs_review", reason: error.message }, error: true, stop: true, pause: error.message };
       throw error;
@@ -1152,18 +1199,18 @@ export class Tools {
         const text = "轻量模型与当前模型相同（或未配置独立轻量模型），Polaris 不可用；请直接检索代码（有 bash 时可用限定范围的 rg / rg --files，读文件用 read）。";
         return { error: true, value: { error: text }, text };
       }
-      const agent = this.agent();
+      const endpoint = await this.resolveEndpoint(a, a.root);
       const deprioritizeFiles = await this.polarisDeprioritizeFiles();
       const value = await runPolaris({
         engine: this.engine,
         config: this.config,
         currentModel: model,
-        cwd: this.session.cwd,
+        cwd: endpoint.cwd,
         root: a.root,
         task: a.task,
         signal: this.signal,
-        cloud: agent ? undefined : this.cloud,
-        local: agent ? { hub: this.engine.localAgents, agent } : undefined,
+        cloud: endpoint.agent ? undefined : endpoint.cloud,
+        local: endpoint.agent ? { hub: this.engine.localAgents, agent: endpoint.agent } : undefined,
         usage: usageScope(this.session),
         deprioritizeFiles,
       });
@@ -1172,23 +1219,30 @@ export class Tools {
     if (call.name === "workspace_probe") {
       const { paths = [] } = checkArgs(definition.parameters, a);
       assert(paths.every((path: string) => !path.includes("\0")), "Invalid directory path");
-      const agent = this.agent(), cwd = this.session.cwd;
+      const endpoint = await this.resolveEndpoint(a, paths);
+      const agent = endpoint.agent, cwd = endpoint.cwd;
       const directories = await Promise.all(paths.map(async (input: string) => {
-        this.absolutePath(input);
+        this.absolutePath(input, endpoint.windows);
         if (agent) {
           const result = await this.engine.localAgents.request(agent, "file", { op: "stat", cwd, path: input }, this.signal);
           assert(typeof result.path === "string" && typeof result.isDir === "boolean", "Invalid local directory result");
           return { input, path: result.path, isDir: result.isDir };
         }
         const path = resolve(cwd, input);
-        try { return { input, path, isDir: (await (this.cloud?.fs || filesystem).stat(path)).isDirectory() }; }
+        try { return { input, path, isDir: (await (endpoint.cloud?.fs || filesystem).stat(path)).isDirectory() }; }
         catch (error: any) {
           if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
           return { input, path, isDir: false };
         }
       }));
-      const platform = agent?.platform || (process.platform === "win32" ? "windows" : process.platform);
-      return { value: { platform, execution: agent ? "client" : "server", directories } };
+      return {
+        value: {
+          platform: endpoint.platform,
+          execution: agent ? "client" : "server",
+          ...(agent ? { clientId: agent.clientId, clientName: agent.name } : {}),
+          directories,
+        },
+      };
     }
     if (a.path === "sqlite:config" && call.name === "write") {
       assert(
@@ -1211,38 +1265,43 @@ export class Tools {
       return { value: await this.engine.saveConfig(next) };
     }
     let shellDirectory: string | null = null;
+    let resolvedEndpoint: ExecutionEndpoint | undefined;
     if (call.name === "bash") {
       assert(typeof a.command === "string" && a.command.trim(), "command required");
       assertShellCommand(a.command);
-      const agent = this.agent();
+      resolvedEndpoint = await this.resolveEndpoint(a);
+      const agent = resolvedEndpoint.agent;
       let scopeCwd: string | undefined;
       let containerRoot = false;
-      if (!agent && this.cloud && this.session.cwd) {
-        scopeCwd = this.session.cwd;
+      if (!agent && resolvedEndpoint.cloud && resolvedEndpoint.cwd) {
+        scopeCwd = resolvedEndpoint.cwd;
         if (!isChainWorkspace(scopeCwd)) {
-          const cloudRoot = await this.cloud.rootCwd().catch(() => undefined);
+          const cloudRoot = await resolvedEndpoint.cloud.rootCwd().catch(() => undefined);
           containerRoot = isCloudContainerRoot(scopeCwd, cloudRoot);
         }
       }
       shellDirectory = explicitShellDirectory(
         a.command,
-        agent ? agent.platform === "windows" : process.platform === "win32",
+        resolvedEndpoint.windows,
         scopeCwd,
         containerRoot ? { containerRoot: true } : undefined,
       );
       // A command rejected by the execution binding is not a write attempt on this side.
       if (this.session.employeeId) {
         const side = await this.engine.handoffs.commandSide(this.session.employeeId, a.command);
-        const where = this.session.localAgent ? "local" : "cloud";
+        const where = agent ? "local" : "cloud";
         if (side && side !== where)
-          throw new Error(`这条命令固定在${side === "local" ? "本机" : "云端"}执行，而任务当前执行权在${where === "local" ? "本机" : "云端"}；本步未执行。请先交接执行权，不把同一命令放到另一端跑。`);
+          throw new Error(`这条命令固定在${side === "local" ? "本机" : "云端"}执行，而本次目标端在${where === "local" ? "本机" : "云端"}；本步未执行。请使用 target="${side === "local" ? "client" : "cloud"}" 执行或先交接执行权。`);
       }
     }
-    if (["write", "edit"].includes(call.name)) this.absolutePath(a.path);
+    if (["write", "edit"].includes(call.name)) {
+      resolvedEndpoint = await this.resolveEndpoint(a, a.path);
+      this.absolutePath(a.path, resolvedEndpoint.windows);
+    }
     const needsWorkspaceLock = ["write", "edit"].includes(call.name) || (call.name === "bash" && !isReadOnlyShellProbe(a.command));
     if (needsWorkspaceLock && this.session.employeeId && this.session.taskId) {
       const employee = await this.engine.employeeFor(this.session);
-      const paths = (this.session.localAgent ? this.agent()?.platform === "windows" : process.platform === "win32") ? win32 : posix;
+      const paths = resolvedEndpoint!.windows ? win32 : posix;
       const directory = call.name === "bash" ? shellDirectory : paths.dirname(a.path);
       let claimed: boolean;
       try {
@@ -1250,7 +1309,7 @@ export class Tools {
           this.session,
           this.session.scene === "coding" || this.session.scene === "ui_polish" || call.name !== "bash",
           directory ?? null,
-          call.name === "bash" ? { transientIfContainer: true } : undefined,
+          { ...(call.name === "bash" ? { transientIfContainer: true } : {}), endpoint: resolvedEndpoint },
         );
       } catch (e: any) {
         if (e instanceof TaskNotRunningError || e?.code === "TASK_NOT_RUNNING")
@@ -1261,19 +1320,19 @@ export class Tools {
       this.signal.throwIfAborted();
     }
     if (["write", "edit"].includes(call.name)) {
-      const agent = this.agent();
-      if (agent)
+      const endpoint = resolvedEndpoint!;
+      if (endpoint.agent)
         return call.name === "write"
-          ? localWrite(this.engine.localAgents, agent, this.session.cwd, a, this.signal)
-          : localEdit(this.engine.localAgents, agent, this.session.cwd, a, this.signal);
-      const value = await mutate(this.session.cwd, call.name, a, this.cloud?.fs);
+          ? localWrite(this.engine.localAgents, endpoint.agent, endpoint.cwd, a, this.signal)
+          : localEdit(this.engine.localAgents, endpoint.agent, endpoint.cwd, a, this.signal);
+      const value = await mutate(endpoint.cwd, call.name, a, endpoint.cloud?.fs);
       return { value, text: formatMutateText(call.name, value) };
     }
     if (call.name === "bash") {
-      const agent = this.agent();
-      const outcome = agent
-        ? await localShell(this.engine.localAgents, agent, this.session.cwd, a, this.signal, this.session.id, this.emit)
-        : await shell(this.session.cwd, a, this.signal, this.emit, this.cloud, await this.shellEnvironment(String(a.command)), this.session.id);
+      const endpoint = resolvedEndpoint!;
+      const outcome = endpoint.agent
+        ? await localShell(this.engine.localAgents, endpoint.agent, endpoint.cwd, a, this.signal, this.session.id, this.emit)
+        : await shell(endpoint.cwd, a, this.signal, this.emit, endpoint.cloud, await this.shellEnvironment(String(a.command), endpoint.cwd, endpoint.cloud), this.session.id);
       if (outcome.value?.running) {
         const redact = this.engine.redactors.get(this.session.id);
         if (redact) redactBashJob(this.session.id, outcome.value.jobId, text => redact.text(text));
@@ -1468,41 +1527,45 @@ export class Tools {
   private async collectPreview(spec: unknown): Promise<CollectedPreview> {
     assert(spec && typeof spec === "object" && !Array.isArray(spec), "preview 参数无效");
     const { dir, entry, title } = spec as Obj;
-    const agent = this.agent();
-    const roots = agent ? [this.session.cwd] : await this.allowedArtifactRoots();
+    const endpoint = await this.resolveEndpoint(undefined, dir);
+    const agent = endpoint.agent;
+    const roots = agent ? [endpoint.cwd] : await this.allowedArtifactRoots();
     return collectStaticDirectory({
       dir,
       entry,
       title,
-      cwd: this.session.cwd,
+      cwd: endpoint.cwd,
       extraRoots: roots.slice(1),
-      fs: this.cloud?.fs || filesystem,
+      fs: endpoint.cloud?.fs || filesystem,
       agent,
       hub: this.engine.localAgents,
       redactor: this.engine.redactors.get(this.session.id),
       signal: this.signal,
-      windows: agent ? agent.platform === "windows" : process.platform === "win32",
+      windows: endpoint.windows,
     });
   }
   // shortcut: server/cloud path validation and the later read can race on a hostile shared machine; use handle-relative reads there.
   private async deliverableFiles(paths: string[], channel: "step" | "complete" = "complete") {
     assert(Array.isArray(paths) && paths.length > 0 && paths.length <= ATTACHMENTS_MAX, `交付产物最多 ${ATTACHMENTS_MAX} 个文件`);
     const forbidden = /(^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.ssh|\.aws|\.npmrc|\.netrc|id_rsa[^\\/]*)(?:[\\/]|$)|\.(?:pem|key|pfx|p12|keystore)$/i;
-    const agent = this.agent(), fs = this.cloud?.fs || filesystem, files: { name: string; data: Buffer }[] = [];
-    const roots = agent ? [this.session.cwd] : await this.allowedArtifactRoots();
+    const files: { name: string; data: Buffer }[] = [];
+    let cachedCloudRoots: string[] | undefined;
     let total = 0;
     for (const input of paths) {
       assert(typeof input === "string" && input.trim() && input.length <= 4096 && !forbidden.test(input), "产物路径无效或指向凭据文件");
-      this.absolutePath(input);
+      const endpoint = await this.resolveEndpoint(undefined, input);
+      const agent = endpoint.agent, fs = endpoint.cloud?.fs || filesystem;
+      const roots = agent ? [endpoint.cwd] : (cachedCloudRoots ??= await this.allowedArtifactRoots());
+      this.absolutePath(input, endpoint.windows);
       let path: string, data: Buffer;
       if (agent) {
-        const local = await localRead(this.engine.localAgents, agent, this.session.cwd, input, this.signal, true);
+        const local = await localRead(this.engine.localAgents, agent, endpoint.cwd, input, this.signal, true);
         path = local.path;
         assert(!forbidden.test(path), "产物路径指向凭据文件");
         data = local.data;
       } else {
         try {
-          path = await workspaceFile(this.session.cwd, input, fs, roots.slice(1));
+          path = await workspaceFile(endpoint.cwd, input, fs, roots.slice(1));
         } catch (err: any) {
           if (String(err?.message || "").includes("Only regular files within the working directory may be uploaded")) {
             throw Error(`${err.message}（允许目录：${roots.join("、")}）`);
@@ -1630,14 +1693,28 @@ export class Tools {
       this.signal.throwIfAborted();
     }
     let placement: Parameters<typeof employee.execute>[3];
+    const senderClientId = !this.session.groupId && source?.actorId === this.session.ownerId ? source?.senderClientId : undefined;
     if (a.action === "add" && a.kind === "todo" && chatClientId) {
       const client = this.engine.localAgents.active(this.session.ownerId, chatClientId);
       assert(client?.transport && !client.reconnecting, "这项工作需要指定的电脑；客户端未连接，请在这台电脑重连后再发送，不会改到云端或其他客户端执行。");
       const localBrowser = client.browser !== "cloud";
       placement = { cwd: client.cwd, deviceOnly: true, execution: {
         localAgent: true, clientId: client.clientId, clientName: client.name, localPlatform: client.platform,
+        preferredClientId: client.clientId,
         localBrowser, browserClientId: localBrowser ? client.clientId : undefined, ownerId: client.userId,
       } };
+    } else if (a.action === "add" && a.kind === "todo" && senderClientId) {
+      placement = {
+        cwd: "",
+        execution: {
+          localAgent: false,
+          localBrowser: false,
+          browserClientId: undefined,
+          clientId: undefined,
+          preferredClientId: senderClientId,
+          ownerId: this.session.ownerId,
+        },
+      };
     }
     const addArgs = a.action === "add" && a.kind === "todo" && source?.newTask && a.key &&
       (await employee.state()).tasks.some((t) => t.key === a.key && !(t.chatSource?.session === this.session.id && t.chatSource?.seq === source.seq))
@@ -2123,11 +2200,14 @@ export class Tools {
         }
       }
     }
-    const cloud = attachment ? undefined : serverOnly ? cloudFor({ ownerId: this.session.ownerId }) : this.cloud, fs = cloud?.fs || filesystem;
-    const agent = serverOnly || attachment ? undefined : this.agent();
-    this.absolutePath(attachment || a.path, agent ? agent.platform === "windows" : process.platform === "win32");
-    const local = agent ? await localRead(this.engine.localAgents, agent, this.session.cwd, a.path, this.signal) : undefined,
-      path = attachment || local?.path || await readPath(this.session.cwd, a.path, fs, cloud ? (await cloud.identity()).home : undefined),
+    const endpoint = serverOnly || attachment ? undefined : await this.resolveEndpoint(a, a.path);
+    const cloud = attachment ? undefined : serverOnly ? cloudFor({ ownerId: this.session.ownerId }) : endpoint?.cloud;
+    const fs = cloud?.fs || filesystem;
+    const agent = serverOnly || attachment ? undefined : endpoint?.agent;
+    const readCwd = endpoint?.cwd || this.session.cwd;
+    this.absolutePath(attachment || a.path, agent ? agent.platform === "windows" : (endpoint ? endpoint.windows : process.platform === "win32"));
+    const local = agent ? await localRead(this.engine.localAgents, agent, readCwd, a.path, this.signal) : undefined,
+      path = attachment || local?.path || await readPath(readCwd, a.path, fs, cloud ? (await cloud.identity()).home : undefined),
       st = local ? { size: local.data.length, isFile: () => true } : await fs.stat(path);
     assert(st.isFile(), "Regular file required");
     const extension = extname(path).toLowerCase();

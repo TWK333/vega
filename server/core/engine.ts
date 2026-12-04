@@ -2,6 +2,7 @@ import { cloudFor, cloudEnabled } from "./cloud";
 import { NEW_SESSION_NOTICE, NEW_TASK_NOTICE } from "./new-session";
 import { Fire } from "./fire";
 import { Groups } from "./groups";
+import { ClientOfflineWaitError, formatExecutionNodesPrompt, listAvailableClients } from "./execution-router";
 import { LocalAgents, LocalAgentUnavailable, localCwdExists } from "./local-agent";
 import { TaskHandoffs, type HandoffRecord } from "./handoffs";
 import { dropEmployeeExternalMcp } from "./external-mcp";
@@ -190,7 +191,7 @@ type RunPhaseOptions = {
   parentRedact?: Redactor;
   notice?: string;
   hasMountedRefs?: boolean;
-  onPause?: (reason: string) => void;
+  onPause?: (reason: string, waitClient?: string) => void;
   onCircuitBreak?: (reason: string, opts?: { shareAcrossBatch?: boolean }) => void;
 };
 export class Engine {
@@ -787,6 +788,10 @@ export class Engine {
         const agent = clientId ? this.localAgents.active(ownerId, clientId) : this.localAgents.active(ownerId);
         return agent ? { clientId: agent.clientId, clientName: agent.name, localPlatform: agent.platform, cwd: agent.cwd, browser: agent.browser, prefer: agent.prefer } : undefined;
       },
+      hasClient: (ownerId, requireWindows = false) => {
+        const available = listAvailableClients(this.localAgents, ownerId, undefined, false);
+        return requireWindows ? available.some((c) => c.platform === "windows") : available.length > 0;
+      },
       groups: {
         post: (group, employeeId, message, wake) => this.groups.post(group, employeeId, message, wake),
         taskContext: (groupId, employeeId) => this.groups.taskContext(groupId, employeeId),
@@ -1108,7 +1113,11 @@ export class Engine {
         }
       }
       const chatClientId = await this.chatExecutionClient(session, message, senderClientId);
-      const input = { ...message, chatClientId };
+      if (senderClientId && !target.employeeId && target.ownerId === message.actorId && target.preferredClientId !== senderClientId) {
+        target.preferredClientId = senderClientId;
+        await this.store.saveSession(target);
+      }
+      const input = { ...message, chatClientId, ...(senderClientId ? { senderClientId } : {}) };
       if (this.active.has(session)) this.steer(session, input);
       else await this.launch(session, input);
     };
@@ -1938,7 +1947,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         let latestChat: Message | undefined;
         if (session.phaseRole) {
           const supplement = session.localAgent && session.clientId ? this.localAgents.active(session.ownerId, session.clientId)?.supplement : "";
-          const baseDynamic = await phaseDynamicPrompt(session, supplement || "");
+          const phaseNodes = formatExecutionNodesPrompt(session, this.localAgents, { guest: Boolean(await tools.guestRequest()) });
+          const baseDynamic = (await phaseDynamicPrompt(session, supplement || "")) + phaseNodes;
           if (session.phaseParent && phaseBriefAnchor !== latestUser?.seq) {
             const parentRedact = phaseOpts?.parentRedact || this.redactors.get(session.phaseParent) || redact;
             phaseBriefText = await buildPhaseContextBrief(this.store, session.phaseParent, {
@@ -2042,11 +2052,12 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...taskSummary(focusedTask), ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([taskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问、补充、接续还是停止；纯粹询问状态不自动执行。${focusedGuidance} 关联任务不存在或不可访问时如实说明，不用相似任务替代；需要详情或用户明确要求其他任务时用 employee_status 查询。\n`
             : multiRefTasks + matchedTasks + taskIndex + (employee && !session.taskId ? taskDigest : "") + (!session.groupId && latestChat?.quote ? "\n[引用消息未唯一关联任务] 只能根据本次消息和上下文寻找；多个候选仍无法确定时先向用户澄清。\n" : "");
           const supplement = session.localAgent && session.clientId ? this.localAgents.active(session.ownerId, session.clientId)?.supplement : "";
+          const executionNodes = formatExecutionNodesPrompt(session, this.localAgents, { guest: Boolean(await tools.guestRequest()) });
           const nativePlacement = latestChat?.chatClientId && !groupId
             ? "\n[本轮工作位置] 用户明确要求在已选定的客户端执行。沟通仍在服务端；新任务会自动绑定该电脑，不要因为沟通会话在服务端而说看不到本机。离线时如实报告，不改用其他位置；已有任务不自动迁移，位置不符时先说明，不在原位置继续。\n" : "";
           const newTaskDirective = latestChat?.newTask
             ? "\n[本轮指令：/new 新任务] 用户明确要求用新任务执行本条请求（保留当前对话上下文，可参考上文及关联任务了解背景、单号和对象）。必须用 employee_task_create 新建独立任务执行，禁止用 employee_task_manage(resume) 续做之前的任务，也不要沿用旧任务的 dedupeKey；派单说明里把上下文中相关的背景、对象和最新要求写完整。\n" : "";
-          dynamic = memories + taskContext + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex)) + nativePlacement + newTaskDirective;
+          dynamic = memories + taskContext + "\n" + (await sessionDynamicPrompt(session, config, this.store, supplement || "", skillIndex)) + executionNodes + nativePlacement + newTaskDirective;
           if (skillInstructions) dynamic += "\n" + skillInstructions;
         }
         // Scene model edited while this run is in progress: switch on the next provider request.
@@ -2775,9 +2786,27 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         if (pauses.length) {
           const reason = pauses.join("\n"),
             ownerId = session.ownerId,
-            clientId = session.clientId;
+            clientId = session.clientId,
+            hybridWaitClient = outcomes.find((outcome) => outcome?.waitClient)?.waitClient;
           if (session.phaseRole) {
-            phaseOpts?.onPause?.(reason);
+            phaseOpts?.onPause?.(reason, hybridWaitClient);
+            return;
+          }
+          // 混合执行需要本机客户端但当前离线：任务挂起等待客户端上线后自动续做，不回退到云端。
+          if (hybridWaitClient && session.taskId) {
+            const message = await this.store.append(key, {
+              role: "assistant",
+              text: reason + "\n已挂起等待本机客户端上线：客户端连接后将自动在原会话继续执行。",
+            });
+            emit("message_end", message);
+            await this.fire.pause(key);
+            const employee = await this.employeeFor(session), taskId = session.taskId;
+            await employee.update((state) => {
+              const task = employee.task(state, taskId);
+              if (task.status !== "running") return;
+              employee.recover(task, reason, Date.now(), hybridWaitClient);
+              task.queueReason = "等待本机客户端上线后自动继续执行。";
+            });
             return;
           }
           // 这台设备断连（不是被另一台接管）：任务按恢复点等它回连后自动续做；普通会话仍停下来等用户确认。
@@ -2943,8 +2972,17 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         : "";
       const phaseInputText = mountedRefs ? `${mountedRefs}\n\n[本轮委派任务]\n${task}` : task;
 
+      const rawPhaseCwd = typeof call.arguments?.cwd === "string" && call.arguments.cwd.trim()
+        ? call.arguments.cwd.trim()
+        : undefined;
+      assert(rawPhaseCwd === undefined || (rawPhaseCwd.length <= 4096 && !rawPhaseCwd.includes("\0")), "cwd 路径无效");
+      const hasExplicitTarget = Boolean(
+        (typeof call.arguments?.target === "string" && call.arguments.target.trim())
+        || (typeof call.arguments?.clientId === "string" && call.arguments.clientId.trim()),
+      );
       const cli = specialist === "code_agent" && externalCoding(latestConfig);
       if (cli) {
+        const cliEndpoint = await tools.resolveEndpoint(call.arguments, rawPhaseCwd, rawPhaseCwd);
         const cliBrief = await buildPhaseContextBrief(this.store, session.id, {
           role: specialist,
           task: assignedTask,
@@ -2955,9 +2993,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         emit("scene", { scene: "coding", executor: cli, model: `cli/${cli}`, phase: specialist, callId: call.id });
         let outcome: Outcome;
         try {
-          outcome = await tools.runCodingCLI(cli, cliHandoff);
+          outcome = await tools.runCodingCLI(cli, cliHandoff, cliEndpoint);
         } finally {
           emit("scene", { scene: session.scene, model: session.model, returned: true, callId: call.id });
+        }
+        if (outcome.value && typeof outcome.value === "object") {
+          outcome.value.executionTarget = cliEndpoint.side;
+          if (cliEndpoint.clientId) {
+            outcome.value.clientId = cliEndpoint.clientId;
+            if (cliEndpoint.clientName) outcome.value.clientName = cliEndpoint.clientName;
+          }
         }
         await recordPhaseInBrief(
           this.store,
@@ -2968,6 +3013,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             role: specialist,
             seq: phase.seq,
             callId: call.id,
+            executionTarget: cliEndpoint.side,
+            ...(cliEndpoint.clientName ? { clientName: cliEndpoint.clientName } : {}),
             status: String(outcome.value?.status || (outcome.error ? "error" : "completed")),
             task,
             result: String(outcome.value?.result || outcome.value?.error || ""),
@@ -3005,6 +3052,24 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
 
       // Model-mode code_agent claims workspace locks per-directory inside Tools.execute (write/edit/bash)
       // so read-only code probes and sibling Git worktrees run in parallel; CLI mode claims upfront inside runCodingCLI.
+      const resolvePhaseBrowser = (endpoint: Awaited<ReturnType<typeof tools.resolveEndpoint>>, fallback: Session) => {
+        if (endpoint.explicit) {
+          if (endpoint.side === "client") {
+            const useLocalBrowser = specialist === "browser_agent" || specialist === "ui_polish_agent"
+              ? true
+              : endpoint.agent?.browser !== "cloud";
+            return {
+              localBrowser: useLocalBrowser,
+              browserClientId: useLocalBrowser ? endpoint.clientId : undefined,
+            };
+          }
+          return { localBrowser: false, browserClientId: undefined };
+        }
+        return {
+          localBrowser: fallback.localBrowser,
+          browserClientId: fallback.browserClientId,
+        };
+      };
       let stage: Session;
       let startSeq = 0;
       let resumed = false;
@@ -3016,6 +3081,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           `resumePhase 无效：未找到属于本会话的 ${specialist} 阶段会话（${resumePhaseId}）。请核对前序回执中的 phaseSession，或省略 resumePhase 开启新阶段。`,
         );
         assert(!this.active.has(existing.id), `阶段会话 ${existing.id} 仍在运行中，不能并发复用。`);
+        // Preserve the prior phase's execution side on resume unless the caller explicitly overrides target/clientId.
+        const resumeArgs = hasExplicitTarget
+          ? call.arguments
+          : existing.localAgent
+            ? { target: "client", ...(existing.clientId ? { clientId: existing.clientId } : {}) }
+            : { target: "cloud" };
+        const resumeEndpoint = await tools.resolveEndpoint(resumeArgs, rawPhaseCwd, rawPhaseCwd || existing.cwd);
+        const browserBinding = hasExplicitTarget
+          ? resolvePhaseBrowser(resumeEndpoint, existing)
+          : { localBrowser: existing.localBrowser, browserClientId: existing.browserClientId };
         const existingMsgs = await this.store.messages(existing.id);
         startSeq = existingMsgs.at(-1)?.seq || 0;
         const priorRuns = Array.isArray(existing.phaseRuns) && existing.phaseRuns.length
@@ -3028,6 +3103,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 startedAt: existing.createdAt,
                 resumed: false,
                 startMsgSeq: 1,
+                executionTarget: (existing.localAgent ? "client" : "cloud") as "cloud" | "client",
+                ...(existing.clientId ? { clientId: existing.clientId } : {}),
+                ...(existing.clientName ? { clientName: existing.clientName } : {}),
               }]
             : []);
         priorRuns.push({
@@ -3037,6 +3115,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           startedAt: Date.now(),
           resumed: true,
           startMsgSeq: startSeq + 1,
+          executionTarget: resumeEndpoint.side,
+          ...(resumeEndpoint.clientId ? { clientId: resumeEndpoint.clientId } : {}),
+          ...(resumeEndpoint.clientName ? { clientName: resumeEndpoint.clientName } : {}),
         });
         existing.phaseRuns = priorRuns;
         existing.phaseSeq = phase.seq;
@@ -3044,22 +3125,33 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         if (phaseTaskSummary) existing.phaseTask = phaseTaskSummary;
         existing.model = target.selection;
         existing.readOnly = !!session.readOnly;
-        existing.cwd = session.cwd;
-        existing.localAgent = session.localAgent;
-        existing.localBrowser = session.localBrowser;
-        existing.localPlatform = session.localPlatform;
-        existing.clientId = session.clientId;
-        existing.clientName = session.clientName;
-        existing.browserClientId = session.browserClientId;
+        existing.cwd = resumeEndpoint.cwd;
+        existing.localAgent = resumeEndpoint.side === "client";
+        existing.localBrowser = browserBinding.localBrowser;
+        existing.localPlatform = resumeEndpoint.side === "client" ? resumeEndpoint.platform : undefined;
+        existing.clientId = resumeEndpoint.clientId;
+        existing.clientName = resumeEndpoint.clientName;
+        existing.browserClientId = browserBinding.browserClientId;
+        existing.preferredClientId = session.preferredClientId;
         await this.store.saveSession(existing);
         stage = existing;
         resumed = true;
       } else {
-        stage = await this.store.phaseStage(session, specialist, targetScene, target.selection, phase.seq, call.id, phaseTaskSummary);
+        const phaseEndpoint = await tools.resolveEndpoint(call.arguments, rawPhaseCwd, rawPhaseCwd);
+        const browserBinding = resolvePhaseBrowser(phaseEndpoint, session);
+        stage = await this.store.phaseStage(session, specialist, targetScene, target.selection, phase.seq, call.id, phaseTaskSummary, {
+          cwd: phaseEndpoint.cwd,
+          localAgent: phaseEndpoint.side === "client",
+          localBrowser: browserBinding.localBrowser,
+          localPlatform: phaseEndpoint.side === "client" ? phaseEndpoint.platform : undefined,
+          clientId: phaseEndpoint.clientId,
+          clientName: phaseEndpoint.clientName,
+          browserClientId: browserBinding.browserClientId,
+        });
       }
-      let phasePause: string | undefined, circuitBroken = false, circuitBreakReason = "", shareCircuitBreakAcrossBatch = false, runError: any;
+      let phasePause: string | undefined, phaseWaitClient: string | undefined, circuitBroken = false, circuitBreakReason = "", shareCircuitBreakAcrossBatch = false, runError: any;
 
-      emit("scene", { scene: targetScene, model: target.selection, phase: specialist, phaseSession: stage.id, callId: call.id, ...(resumed ? { resumed: true } : {}) });
+      emit("scene", { scene: targetScene, model: target.selection, phase: specialist, phaseSession: stage.id, callId: call.id, executionTarget: stage.localAgent ? "client" : "cloud", ...(stage.clientId ? { clientId: stage.clientId, clientName: stage.clientName } : {}), ...(resumed ? { resumed: true } : {}) });
       try {
         await this.run(
           stage.id,
@@ -3073,7 +3165,10 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             notice: (specialist === "browser_agent" || specialist === "ui_polish_agent") && concurrentBrowser
               ? "[并发标签隔离] 当前有多个浏览器/UI 精调阶段并发共用同一浏览器，宿主已按会话强制隔离标签归属：请直接用 browser_tabs(action=\"open\") 新开独立标签并只操作自己打开的 tab，不要复用或关闭其他并发会话的标签。"
               : undefined,
-            onPause: (reason) => { phasePause = reason; },
+            onPause: (reason, waitClient) => {
+              phasePause = reason;
+              if (waitClient) phaseWaitClient = waitClient;
+            },
             onCircuitBreak: (reason, opts) => {
               circuitBroken = true;
               circuitBreakReason = reason;
@@ -3084,6 +3179,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       } catch (e: any) {
         runError = e;
       } finally {
+        // Reclaim any detached/running temporary servers spawned by this specialist phase (prevents port leaks on client/cloud).
+        cancelSessionBash(stage.id);
         if (specialist === "ui_polish_agent") {
           await this.uiPatches.clearSession(stage.id).catch(() => {});
         }
@@ -3111,6 +3208,11 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const queued = turnMessages.some((m) => m.role === "tool" && m.error && /"status":"queued"/.test(m.text || ""));
       const taskNotRunning = turnMessages.some((m) => m.role === "tool" && m.error && /"status":"task_not_running"/.test(m.text || ""));
       const resumedMeta = resumed ? { resumed: true } : {};
+      const executionMeta = {
+        executionTarget: stage.localAgent ? "client" : "cloud",
+        ...(stage.localAgent && stage.clientId ? { clientId: stage.clientId } : {}),
+        ...(stage.localAgent && stage.clientName ? { clientName: stage.clientName } : {}),
+      };
 
       let outcome: Outcome;
       let briefStatus = "completed";
@@ -3122,7 +3224,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           error: true,
           stop: true,
           cliActivity: activity,
-          value: { status: "queued", executor, phaseSession: stage.id, ...resumedMeta, ...codeRestoreMeta, evidence, next: `工作区写入占用，任务已排队，资源释放后自动续做（续做时可传 resumePhase="${stage.id}" 复用现场）。` },
+          value: { status: "queued", executor, phaseSession: stage.id, ...executionMeta, ...resumedMeta, ...codeRestoreMeta, evidence, next: `工作区写入占用，任务已排队，资源释放后自动续做（续做时可传 resumePhase="${stage.id}" 复用现场）。` },
         };
       } else if (taskNotRunning) {
         briefStatus = "error";
@@ -3131,7 +3233,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           error: true,
           stop: true,
           cliActivity: activity,
-          value: { status: "error", executor, phaseSession: stage.id, ...resumedMeta, error: briefResult, ...codeRestoreMeta, evidence },
+          value: { status: "error", executor, phaseSession: stage.id, ...executionMeta, ...resumedMeta, error: briefResult, ...codeRestoreMeta, evidence },
         };
       } else if (phasePause) {
         briefStatus = "error";
@@ -3140,8 +3242,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           error: true,
           stop: true,
           pause: phasePause,
+          ...(phaseWaitClient ? { waitClient: phaseWaitClient } : {}),
           cliActivity: activity,
-          value: { status: "error", executor, phaseSession: stage.id, ...resumedMeta, error: phasePause, ...codeRestoreMeta, evidence },
+          value: { status: phaseWaitClient ? "waiting_client" : "error", ...(phaseWaitClient ? { waitClient: phaseWaitClient } : {}), executor, phaseSession: stage.id, ...executionMeta, ...resumedMeta, error: phasePause, ...codeRestoreMeta, evidence },
         };
       } else if (runError && !steered) {
         const safeError = clip(redact.text(String(runError?.message || runError)), 1000);
@@ -3154,6 +3257,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             status: "error",
             executor,
             phaseSession: stage.id,
+            ...executionMeta,
             ...resumedMeta,
             error: safeError,
             ...(finalText ? { result: finalText } : {}),
@@ -3193,6 +3297,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             status,
             executor,
             phaseSession: stage.id,
+            ...executionMeta,
             ...resumedMeta,
             ...(circuitBroken ? { circuitBroken: true } : {}),
             result: resultText,
@@ -3212,6 +3317,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           role: specialist,
           seq: phase.seq,
           callId: call.id,
+          executionTarget: stage.localAgent ? "client" : "cloud",
+          ...(stage.localAgent && stage.clientName ? { clientName: stage.clientName } : {}),
           status: briefStatus,
           task,
           result: briefResult,
@@ -3243,6 +3350,19 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       };
     } catch (e: any) {
       if (control.signal.aborted && !isSteered()) throw e;
+      if (e instanceof ClientOfflineWaitError && session.taskId) {
+        return {
+          outcome: {
+            value: { status: "waiting_client", waitClient: e.waitClient, reason: e.message },
+            error: true,
+            stop: true,
+            pause: e.message,
+            waitClient: e.waitClient,
+          },
+          stop: true,
+          pause: e.message,
+        };
+      }
       return { outcome: { value: { error: e.message }, error: true }, stop: false };
     }
   }
@@ -3829,6 +3949,19 @@ async function fileIdentityKey(
   }
 }
 
+function callExecutionScope(call: Call, opts: { localAgent?: boolean } = {}): string {
+  const target = typeof call.arguments?.target === "string" && call.arguments.target.trim()
+    ? call.arguments.target.trim()
+    : typeof call.arguments?.clientId === "string" && call.arguments.clientId.trim()
+      ? "client"
+      : (opts.localAgent ? "client" : "cloud");
+  if (target === "cloud") return "cloud";
+  const cid = typeof call.arguments?.clientId === "string" && call.arguments.clientId.trim()
+    ? call.arguments.clientId.trim()
+    : "default";
+  return `client:${cid}`;
+}
+
 async function conflicts(
   cwd: string,
   a: Call,
@@ -3856,24 +3989,29 @@ async function conflicts(
     const bRead = b.arguments?.op === "read" || !b.arguments?.op;
     return !(aRead && bRead);
   }
+  const sameSide = callExecutionScope(a, opts) === callExecutionScope(b, opts);
   const isSearch = (n: string) => n === "polaris";
   const isMutation = (n: string) => n === "write" || n === "edit";
-  if ((isSearch(a.name) && isMutation(b.name)) || (isMutation(a.name) && isSearch(b.name))) {
+  if (sameSide && ((isSearch(a.name) && isMutation(b.name)) || (isMutation(a.name) && isSearch(b.name)))) {
     return true;
   }
   if (
+    sameSide &&
     ["read", "write", "edit"].includes(a.name) &&
     ["read", "write", "edit"].includes(b.name) &&
     [a.name, b.name].some((n) => n === "write" || n === "edit")
   ) {
+    const sideLocal = callExecutionScope(a, opts).startsWith("client:");
+    const sideOpts = { ...opts, localAgent: sideLocal };
     const [x, y] = await Promise.all([
-      fileIdentityKey(cwd, a.arguments.path, opts),
-      fileIdentityKey(cwd, b.arguments.path, opts),
+      fileIdentityKey(cwd, a.arguments.path, sideOpts),
+      fileIdentityKey(cwd, b.arguments.path, sideOpts),
     ]);
     if (!x || !y) return true;
     return x === y;
   }
   if (a.name === "bash" && b.name === "bash") {
+    if (!sameSide) return false;
     return a.arguments.command === undefined || b.arguments.command === undefined || a.arguments.command === b.arguments.command;
   }
   if (a.name === "bash_poll" && b.name === "bash_poll") {
