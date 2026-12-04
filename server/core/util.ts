@@ -304,9 +304,68 @@ export async function* sse(
   signal?: AbortSignal,
   idleMs = 180000,
   maxEventBytes = 8 << 20,
+  limits?: SseLimits,
 ) {
   assert(response.body, "Missing stream");
-  yield* sseFromReader(response.body.getReader(), [], signal, idleMs, maxEventBytes);
+  const contentType = limits?.contentType ?? (response.headers.get("content-type") || "text/event-stream").toLowerCase();
+  yield* sseFromReader(response.body.getReader(), [], signal, idleMs, maxEventBytes, {
+    ...limits,
+    contentType,
+  });
+}
+
+export const DEFAULT_SSE_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_SSE_MAX_THINKING_CHARS = 256 * 1024;
+
+export type SseLimits = {
+  maxTotalBytes?: number;
+  maxThinkingChars?: number;
+  contentType?: string;
+};
+
+export class StreamLimitError extends Error {
+  readonly code = "STREAM_LIMIT";
+  constructor(
+    public readonly kind: "thinking_limit" | "byte_limit",
+    public readonly limit: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+function extractThinkingDeltaChars(rawData: string): number {
+  if (!rawData || rawData === "[DONE]") return 0;
+  if (!/reasoning|thinking/.test(rawData)) return 0;
+  let d: any;
+  try {
+    d = JSON.parse(rawData);
+  } catch {
+    return 0;
+  }
+  if (!d || typeof d !== "object") return 0;
+  let chars = 0;
+  if (Array.isArray(d.choices)) {
+    for (const choice of d.choices) {
+      const delta = choice?.delta;
+      if (!delta) continue;
+      if (typeof delta.reasoning_content === "string") chars += delta.reasoning_content.length;
+      if (typeof delta.reasoning === "string") chars += delta.reasoning.length;
+    }
+  }
+  if (d.delta?.type === "thinking_delta" && typeof d.delta.thinking === "string") {
+    chars += d.delta.thinking.length;
+  }
+  if (d.content_block?.type === "thinking" && typeof d.content_block.thinking === "string") {
+    chars += d.content_block.thinking.length;
+  }
+  if (
+    (d.type === "response.reasoning_summary_text.delta" || d.type === "response.reasoning_text.delta") &&
+    typeof d.delta === "string"
+  ) {
+    chars += d.delta.length;
+  }
+  return chars;
 }
 
 export function looksLikeSsePrefix(text: string): boolean {
@@ -322,10 +381,24 @@ async function* sseFromReader(
   signal?: AbortSignal,
   idleMs = 180000,
   maxEventBytes = 8 << 20,
+  limits?: SseLimits,
 ) {
   const decoder = new TextDecoder("utf-8", { fatal: true });
+  const maxTotalBytes = limits?.maxTotalBytes ?? DEFAULT_SSE_MAX_TOTAL_BYTES;
+  const maxThinkingChars = limits?.maxThinkingChars ?? DEFAULT_SSE_MAX_THINKING_CHARS;
+  const contentType = limits?.contentType || "text/event-stream";
+  const head: Uint8Array[] = [];
+  let headSize = 0;
+  let totalBytes = 0;
+  let thinkingChars = 0;
   let buffer = "";
   let prefixIndex = 0;
+  const previewText = () =>
+    Buffer.concat(head, headSize)
+      .subarray(0, 240)
+      .toString("utf8")
+      .replace(/\s+/g, " ")
+      .trim();
   try {
     while (true) {
       signal?.throwIfAborted();
@@ -335,6 +408,17 @@ async function* sseFromReader(
         value = prefixChunks[prefixIndex++];
       } else {
         ({ value, done } = await readChunk(reader, signal, idleMs));
+      }
+      if (value?.length) {
+        if (headSize < 512) {
+          const take = Math.min(value.length, 512 - headSize);
+          head.push(value.subarray(0, take));
+          headSize += take;
+        }
+        totalBytes += value.length;
+        if (maxTotalBytes > 0 && totalBytes > maxTotalBytes) {
+          throw new ResponseByteLimitError(maxTotalBytes, contentType, previewText());
+        }
       }
       buffer = (buffer + decoder.decode(value, { stream: !done })).replaceAll(
         "\r\n",
@@ -350,7 +434,17 @@ async function* sseFromReader(
           .filter((l) => l.startsWith("data:"))
           .map((l) => l.slice(5).replace(/^ /, ""))
           .join("\n");
-        if (data)
+        if (data) {
+          if (maxThinkingChars > 0) {
+            thinkingChars += extractThinkingDeltaChars(data);
+            if (thinkingChars > maxThinkingChars) {
+              throw new StreamLimitError(
+                "thinking_limit",
+                maxThinkingChars,
+                `SSE thinking output exceeds limit (${thinkingChars} > ${maxThinkingChars} chars)`,
+              );
+            }
+          }
           yield {
             event: lines
               .find((l) => l.startsWith("event:"))
@@ -358,7 +452,7 @@ async function* sseFromReader(
               .trim(),
             data,
           };
-        else yield { event: "activity", data: "" };
+        } else yield { event: "activity", data: "" };
       }
       if (done) {
         if (buffer.trim()) throw Error("Truncated SSE event");
@@ -396,13 +490,19 @@ export async function classifyProviderResponse(
   idleMs = 180000,
   maxJsonBytes = 32 * 1024 * 1024,
   maxEventBytes = 8 << 20,
+  limits?: SseLimits,
 ): Promise<
   | { kind: "sse"; stream: AsyncGenerator<{ event?: string; data: string }> }
   | { kind: "json"; body: Buffer }
 > {
   const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  const sseLimits: SseLimits = {
+    maxTotalBytes: limits?.maxTotalBytes ?? maxJsonBytes,
+    maxThinkingChars: limits?.maxThinkingChars,
+    contentType: limits?.contentType ?? (contentType || "text/event-stream"),
+  };
   if (contentType.includes("text/event-stream")) {
-    return { kind: "sse", stream: sse(response, signal, idleMs, maxEventBytes) };
+    return { kind: "sse", stream: sse(response, signal, idleMs, maxEventBytes, sseLimits) };
   }
   assert(response.body, "Response body missing");
   const reader = response.body.getReader();
@@ -444,7 +544,7 @@ export async function classifyProviderResponse(
             handedOff = true;
             return {
               kind: "sse",
-              stream: sseFromReader(reader, chunks, signal, idleMs, maxEventBytes),
+              stream: sseFromReader(reader, chunks, signal, idleMs, maxEventBytes, sseLimits),
             };
           }
         }
@@ -456,7 +556,7 @@ export async function classifyProviderResponse(
         handedOff = true;
         return {
           kind: "sse",
-          stream: sseFromReader(reader, chunks, signal, idleMs, maxEventBytes),
+          stream: sseFromReader(reader, chunks, signal, idleMs, maxEventBytes, sseLimits),
         };
       }
     }

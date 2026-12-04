@@ -21,7 +21,7 @@ import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS } from "./public-tools";
 import { removeEmployeePreviews } from "./previews";
 import { EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, EMPLOYEE_SCENE_RULES, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, dynamicAnchor, BOOST } from "./prompt";
-import { buildCodeCheckpointLedger, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isChromeNetworkErrorOutcome, isLoginBlockedPhase, phaseReceiptNext, specialistSystemPrompt, UI_POLISH_TOOLS, type PhaseRole } from "./agent-phase";
+import { buildCodeCheckpointLedger, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isChromeNetworkErrorOutcome, isLoginBlockedPhase, phaseReceiptNext, specialistSystemPrompt, UI_POLISH_TOOLS, type PhaseRole } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
 import { buildPhaseContextBrief, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND } from "./phase-context";
@@ -73,7 +73,7 @@ import { TaskBrowserTabs } from "./task-browser-tabs";
 import { Vault, migrateVaultOwnership } from "./vault";
 import { Triggers } from "./triggers";
 import { generateTriggerScript } from "./trigger-script";
-import { assert, clip, Redactor, sleep, type Obj } from "./util";
+import { assert, clip, Redactor, ResponseByteLimitError, sleep, type Obj } from "./util";
 import { usageScope } from "./request-usage";
 import { buildHiddenToneHint, observeUserMessage } from "./soul";
 import { EmployeeThoughts } from "./thoughts";
@@ -296,6 +296,7 @@ type RunPhaseOptions = {
   hasMountedRefs?: boolean;
   onPause?: (reason: string, waitClient?: string) => void;
   onCircuitBreak?: (reason: string, opts?: { shareAcrossBatch?: boolean }) => void;
+  onCheckpoint?: (reason: string, info: { trigger: "duration" | "tokens"; elapsedMs: number; totalTokens: number }) => void;
 };
 export class Engine {
   events = new EventEmitter();
@@ -307,6 +308,10 @@ export class Engine {
   /** Optional overrides (e.g. for deterministic tests) for Yield Point 1 turn-boundary time-slicing. */
   turnQuantumMs?: number;
   turnQuantumTurns?: number;
+  /** Optional explicit override for max concurrent browser phases (e.g. tests or multi-browser setups). */
+  maxBrowserConcurrentOverride?: number;
+  /** Optional overrides for phase ProgressWatchdog soft duration/token checkpoints (e.g. deterministic tests). */
+  phaseWatchdogOptions?: { maxDurationMs?: number; maxTokens?: number; now?: () => number };
   providers = new Providers();
   readonly backgroundResults: ((session: string) => BackgroundResult | undefined)[] = [
     backgroundBashResult,
@@ -347,6 +352,43 @@ export class Engine {
     }
   });
   closing = false;
+  private _draining = false;
+  isDraining(): boolean {
+    return this._draining || this.closing;
+  }
+  beginDrain(): void {
+    this._draining = true;
+    this.employee?.beginDrain?.();
+  }
+  async waitIdle(timeoutMs: number): Promise<boolean> {
+    if (this.active.size === 0) return true;
+    const budget = Math.max(0, Number.isFinite(timeoutMs) ? timeoutMs : 0);
+    if (budget === 0) return this.active.size === 0;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let poll: ReturnType<typeof setInterval> | undefined;
+      const finish = (drained: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(poll);
+        this.events.off("event", onEvent);
+        resolve(drained);
+      };
+      const onEvent = (e: AgentEvent) => {
+        if (e.type === "done" && this.active.size === 0) finish(true);
+      };
+      this.events.on("event", onEvent);
+      poll = setInterval(() => {
+        if (this.active.size === 0) finish(true);
+      }, 25);
+      poll.unref?.();
+      timer = setTimeout(() => finish(this.active.size === 0), budget);
+      timer.unref?.();
+      if (this.active.size === 0) finish(true);
+    });
+  }
   /** 任务栏状态推送（application 注入 clientSockets.pushStatus）：任务/会话状态一变就下发给在线客户端。 */
   statusPush?: (userId: string, clientId?: string) => void;
   runtimePush?: (userId: string) => void;
@@ -943,7 +985,13 @@ export class Engine {
     this.taskTabs = new TaskBrowserTabs(store,
       async (session) => session.localBrowser
         ? this.localBrowsers.get(session, AbortSignal.timeout(6000))
-        : session.ownerId ? this.browsers.peek(this.browserProfileKey(session.ownerId)) : undefined,
+        : session.ownerId && (session.employeeId || session.taskId || cloudFor(session))
+          ? this.browsers.peek(this.browserProfileKey(session.ownerId))
+          : !session.employeeId && !session.taskId
+            ? this.chrome
+            : session.ownerId
+              ? this.browsers.peek(this.browserProfileKey(session.ownerId))
+              : undefined,
       async (session) => { if (session.localBrowser) await this.localBrowsers.release(session.id); },
       (taskId, employeeId) => !!(employeeId === this.employee.employeeId ? this.employee : this.employee.members.get(employeeId))?.busy.has(taskId),
     );
@@ -1059,7 +1107,7 @@ export class Engine {
 
     await this.store.put("config", next);
     this.emit({ type: "config_changed" });
-    if (!this.closing && !this.employee.closed) this.employee.wake(Date.now());
+    if (!this.closing && !this.isDraining() && !this.employee.closed) this.employee.wake(Date.now());
     return maskedConfig(next);
   }
   /** Forward only committed, user-visible employee messages, never task-session internals. */
@@ -1149,16 +1197,25 @@ export class Engine {
   }
   async terminateTaskBackground(sessions: readonly (string | undefined)[]) {
     const allSessions = new Set<string>();
+    const unsettledChildren: Session[] = [];
     for (const s of sessions) {
       if (!s) continue;
       allSessions.add(s);
       const children = await this.store.sessionsByStageSource(s).catch(() => [] as Session[]);
-      for (const child of children) allSessions.add(child.id);
+      for (const child of children) {
+        allSessions.add(child.id);
+        if (child.phaseParent === s && child.turnInProgress) unsettledChildren.push(child);
+      }
     }
     for (const sid of allSessions) {
       cancelSessionBash(sid);
       cancelSessionAgents(sid);
       if (!this.active.has(sid)) this.clearRunState(sid);
+    }
+    for (const child of unsettledChildren) {
+      if (!this.active.has(child.id)) {
+        await this.settleInterruptedSession(child.id, "stopped").catch(() => {});
+      }
     }
   }
   cancel(session: string, reason = "Cancelled by user") {
@@ -1568,12 +1625,7 @@ export class Engine {
     }
     const view = await ctx.promptView(),
       used = await ctx.promptTokens(view);
-    if (
-      !force &&
-      used <
-        Math.min(model.contextWindow * 0.85, model.contextWindow - ctx.reserved)
-    )
-      return;
+    if (!force && used < ctx.autoCompactAtTokens()) return;
 
     const rows = await ctx.messages();
     let end = await ctx.protectedStart(rows) - 1;
@@ -1712,7 +1764,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       return receipt;
     }
   }
-  async recoverPending(session: string, reason?: "stopped" | "error" | "restart", detail?: string) {
+  async recoverPending(session: string, reason?: "stopped" | "error" | "restart", detail?: string, settleChildren = true) {
     const rows = sinceNewSession(await this.store.messages(session)),
       pending = new Map<string, { call: Call; seq: number; multiPhase: boolean }>();
     for (const m of rows) {
@@ -1736,9 +1788,13 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           claimedStages.add(stage.id);
           const stageMessages = await this.store.messages(stage.id);
           const { evidence, activity } = extractPhaseEvidence(specialist, stageMessages, redact);
+          const crashDigest = extractPhaseCrashDigest(specialist, stageMessages, evidence, redact);
           const codeLedger = specialist === "code_agent" || specialist === "ui_polish_agent" ? buildCodeCheckpointLedger(stageMessages, redact) : undefined;
           const codeRestorePoint = codeLedger ? formatCodeCheckpointNote(codeLedger) : "";
           const usedModel = [...stageMessages].reverse().find((m) => m.role === "assistant" && m.model)?.model || stage.model;
+          if (settleChildren && !this.active.has(stage.id)) {
+            await this.settleInterruptedSession(stage.id, reason || "restart", detail).catch(() => {});
+          }
           await recordPhaseInBrief(
             this.store,
             session,
@@ -1750,7 +1806,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               callId: c.id,
               status: "error",
               task: typeof c.arguments?.task === "string" ? c.arguments.task : "",
-              result: codeRestorePoint || "Interrupted before result was saved.",
+              result: codeRestorePoint || crashDigest?.summary || "Interrupted before result was saved.",
               evidence,
               codeLedger,
             },
@@ -1762,14 +1818,15 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             ...(usedModel ? { executor: `model/${usedModel}` } : {}),
             phaseSession: stage.id,
             error: "Interrupted before result was saved. It may have executed. Inspect actual state; do NOT replay automatically.",
+            ...(crashDigest ? { result: crashDigest.summary, digest: crashDigest } : {}),
             ...(codeRestorePoint ? { restorePoint: codeRestorePoint } : {}),
             ...(codeLedger?.oomBlocked.length ? { oomBlocked: codeLedger.oomBlocked } : {}),
             evidence,
             next: specialist === "code_agent"
-              ? `该编码阶段中途中断，以上 restorePoint 与 evidence 已记录中断前真实改动、命令与状态。续做时优先传 resumePhase="${stage.id}" 复用原阶段上下文核对现场并继续，不要为此另开纯只读恢复阶段或从零摸底。`
+              ? `该编码阶段中途中断，以上 restorePoint/digest 与 evidence 已记录中断前真实改动、命令与状态（如需明细可调 phase_context(op="read_phase", phaseSession="${stage.id}")）。续做时优先传 resumePhase="${stage.id}" 复用原阶段上下文核对现场并继续，不要为此另开纯只读恢复阶段或从零摸底。`
               : specialist === "ui_polish_agent"
-                ? `该 UI 精调阶段中途中断，以上 restorePoint 与 evidence 已记录中断前的文件改动、抓图、视觉对比与页面状态（宿主已尝试清理活跃热注入补丁）。续做时优先传 resumePhase="${stage.id}" 核对现场后继续。`
-                : `该浏览器阶段中途中断，以上 evidence 已记录中断前访问的 URL、标签与截图。续做时优先传 resumePhase="${stage.id}" 基于现场直接继续；若含时效签名链接须先刷新再传入。`,
+                ? `该 UI 精调阶段中途中断，以上 restorePoint/digest 与 evidence 已记录中断前的文件改动、抓图、视觉对比与页面状态（宿主已尝试清理活跃热注入补丁；如需明细可调 phase_context(op="read_phase", phaseSession="${stage.id}")）。续做时优先传 resumePhase="${stage.id}" 核对现场后继续。`
+                : `该浏览器阶段中途中断，以上 digest 与 evidence 已记录中断前访问的 URL、标签与截图（如需明细可调 phase_context(op="read_phase", phaseSession="${stage.id}")）。续做时优先传 resumePhase="${stage.id}" 基于现场直接继续；若含时效签名链接须先刷新再传入。`,
           };
           await this.store.append(session, {
             role: "tool",
@@ -1791,6 +1848,17 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         text: "Interrupted before result was saved. It may have executed. Inspect actual state; do NOT replay automatically.",
       });
     }
+    if (settleChildren) {
+      const parentSession = await this.store.session(session).catch(() => undefined);
+      if (parentSession && !parentSession.phaseRole) {
+        childStages ??= await this.store.sessionsByStageSource(session).catch(() => [] as Session[]);
+        for (const child of childStages) {
+          if (child.phaseParent === session && child.turnInProgress && !claimedStages.has(child.id) && !this.active.has(child.id)) {
+            await this.settleInterruptedSession(child.id, reason || "restart", detail).catch(() => {});
+          }
+        }
+      }
+    }
     if ((pending.size || reason) && rows.at(-1)?.runtime !== "turn_aborted") {
       const cause = reason === "stopped" ? "用户或系统请求停止" : reason === "error" ? "执行出错" : "进程或服务中断";
       const safeDetail = detail ? clip(redact.text(String(detail)).replace(/\s+/g, " ").trim(), 600) : "";
@@ -1804,7 +1872,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
     if (!key || this.active.has(key)) return;
     const session = await this.store.session(key).catch(() => undefined);
     if (!session) return;
-    await this.recoverPending(key, session.turnInProgress ? reason : undefined, detail);
+    await this.recoverPending(key, session.turnInProgress ? reason : undefined, detail, !session.phaseRole);
     if (session.turnInProgress) {
       session.turnInProgress = false;
       await this.store.saveSession(session);
@@ -1816,8 +1884,10 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
   async run(key: string, input?: Message, onStart?: () => void, signal?: AbortSignal, scheduled = false, phaseOpts?: RunPhaseOptions): Promise<void | TaskSuspension> {
     assert(!this.executionSwitches.has(key), "执行位置正在切换，请完成后再发送消息");
     assert(
-      !this.closing && !this.active.has(key),
-      "Session already running or service stopping",
+      !this.closing && !this.isDraining() && !this.active.has(key),
+      this.isDraining() && !this.closing
+        ? "Service is draining for maintenance; new turns are paused"
+        : "Session already running or service stopping",
     );
     const control = new AbortController();
     const abort = () => control.abort(signal?.reason);
@@ -1923,6 +1993,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 role: session.phaseRole,
                 readOnly: !!session.readOnly,
                 ...(session.phaseRole === "ui_polish_agent" ? { nudgeAfter: 18, breakAfterNudge: 10 } : {}),
+                ...(this.phaseWatchdogOptions || {}),
               })
             : undefined,
           effortGovernor: new EffortGovernor(),
@@ -2381,6 +2452,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         let outputRecovery: Model | undefined,
           outputRecovered = false,
           emptyRecovered = false,
+          byteLimitRetried = false,
           imageRepairAttempted = false,
           imageDownscaleStage = 0,
           imageDropped = false,
@@ -2394,6 +2466,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           try {
             const definitions = wrapUpTurn ? [] : await tools.definitions(model), names = new Set(definitions.map((tool) => tool.name));
             const effectiveModel = outputRecovery || effortGovernor.apply(model);
+            const ctxCalibration = (await tools.context.state()).calibration;
             reply = await this.providers.chat(
               effectiveModel,
               emptyRecovered ? system + "\n[运行提示：上一段生成未返回正文或工具调用，不能算完成。根据原始授权继续：回复用户，或调用尚未执行且必要的工具；已执行的操作以历史工具结果为准，不得重放。]" : system,
@@ -2408,6 +2481,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               true,
               usageScope(session),
               session.scene,
+              ctxCalibration,
             );
             rtState.backoffYields = 0;
             consecutive5xx = 0;
@@ -2417,6 +2491,22 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             control.signal.throwIfAborted();
             effortGovernor.reset();
             if (e.kind === "repetitive") throw e;
+            const isByteLimit =
+              e?.kind === "byte_limit" ||
+              e instanceof ResponseByteLimitError ||
+              e?.code === "RESPONSE_BYTE_LIMIT";
+            if (isByteLimit && !byteLimitRetried) {
+              byteLimitRetried = true;
+              this.providers.resetCheckpoints(key);
+              view = await projectView();
+              emit("retry", {
+                attempt: attempt + 1,
+                error: e.message,
+                reason: "上游模型响应超过字节上限，正在有限重试一次（再次超限将自动切换备选模型）",
+              });
+              await sleep(500, control.signal);
+              continue;
+            }
             if (e.kind === "empty" && !emptyRecovered) {
               emptyRecovered = true;
               outputRecovery ||= recoveryModel(model);
@@ -2428,7 +2518,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             if (
               !trimRecovered &&
               (e.status === 413 ||
-                /payload too large|request entity too large|body.*too large/i.test(
+                /payload too large|request entity too large|body.*too large|no output budget|context[_ ](?:length|window)|too many tokens|maximum context|input.*too long/i.test(
                   e.message,
                 )) &&
               await tools.context.trimOldImages()
@@ -2441,6 +2531,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 reason:
                   "Old tool image projection trimmed; originals preserved",
               });
+              attempt = Math.max(0, attempt - 1);
               continue;
             }
             if (
@@ -2494,6 +2585,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             if (
               !outputRecovered &&
               (e.kind === "length" ||
+                e.kind === "thinking_limit" ||
                 /output (?:length|token).*exhaust|max_output_tokens/i.test(
                   e.message,
                 ))
@@ -2505,7 +2597,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 view = await projectView();
                 emit("retry", {
                   reason:
-                    "Output exhausted; lower thinking once, no tool dispatched",
+                    e.kind === "thinking_limit"
+                      ? "Thinking limit exceeded; lower thinking once, no tool dispatched"
+                      : "Output exhausted; lower thinking once, no tool dispatched",
                   attempt: attempt + 1,
                 });
                 continue;
@@ -2525,7 +2619,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               attempt = Math.max(0, attempt - 1);
               continue;
             }
-            if (retryable(e) && attempt < 5) {
+            if (!isByteLimit && retryable(e) && attempt < 5) {
               const status = e instanceof ProviderError ? e.status : (typeof e?.status === "number" ? e.status : 0);
               if (status >= 500) consecutive5xx++;
               else consecutive5xx = 0;
@@ -2577,9 +2671,11 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             }
             if (!next || !nextModel) throw e;
             session.model = next;
+            await this.store.saveSession(session);
             outputRecovery = undefined;
             outputRecovered = false;
             emptyRecovered = false;
+            byteLimitRetried = false;
             imageRepairAttempted = false;
             imageDownscaleStage = 0;
             imageDropped = false;
@@ -2601,6 +2697,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         }
         assert(reply, "Provider retry exhausted");
         await tools.context.recordUsage(view, reply.usage || {}, canonicalView);
+        progressWatchdog?.recordUsage(reply.usage);
         const replyOutTokens = Number(reply.usage?.output_tokens ?? reply.usage?.completion_tokens ?? reply.usage?.output ?? 0) || Math.ceil(((reply.text?.length || 0) + (reply.thinking?.length || 0)) / 3);
         const quietToolTurn = Boolean(reply.calls?.length) && (reply.text?.trim().length || 0) < 320;
         effortGovernor.observe(replyOutTokens, quietToolTurn, false);
@@ -2787,12 +2884,15 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         let runPhase: ((call: Call, index: number) => Promise<Outcome>) | undefined;
         let cleanupPhase: (() => void) | undefined;
         if (phaseIndices.length > 0) {
-          const browserPhaseCount = phaseIndices.filter((i) => calls[i].name === "browser_agent" || calls[i].name === "ui_polish_agent").length;
+          const browserPhaseCalls = phaseIndices
+            .map((i) => calls[i])
+            .filter((c) => c.name === "browser_agent" || c.name === "ui_polish_agent");
+          const browserPhaseCount = browserPhaseCalls.length;
           const limits = schedulerLimits(latest);
           const otherBusy = Math.max(0, this.employee.busyTotal() - (session.taskId ? 1 : 0));
           const maxPhaseConcurrent = Math.max(2, Math.min(8, limits.global - otherBusy + 1));
           const browserScope = this.browserConcurrencyScope(session);
-          let maxBrowserConcurrent = this.isBrowserSerialThrottled(browserScope) ? 1 : Math.min(3, maxPhaseConcurrent);
+          let maxBrowserConcurrent = this.resolveMaxBrowserConcurrent(session, maxPhaseConcurrent, browserPhaseCalls);
           let activePhases = 0, activeBrowserPhases = 0;
           const phaseQueue: (() => void)[] = [];
           const browserPhaseQueue: (() => void)[] = [];
@@ -2922,6 +3022,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               const verdict = progressWatchdog.observe(reply.calls, outcomes);
               if (verdict.action === "nudge") {
                 pendingLoopNotice = `[宿主进度提醒] 浏览器阶段${verdict.reason}。`;
+              } else if (verdict.action === "checkpoint") {
+                forceWrapUpReason = `[宿主检查点] 浏览器阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻输出结构化阶段进度检查点：1）已完成并核验的页面事实与截图；2）尚未完成的剩余项与精确接续入口；3）提醒主控可通过 resumePhase 复用本阶段上下文续做。`;
+                phaseOpts?.onCheckpoint?.(verdict.reason, { trigger: verdict.trigger, elapsedMs: verdict.elapsedMs, totalTokens: verdict.totalTokens });
               } else if (verdict.action === "break") {
                 forceWrapUpReason = `[宿主熔断] 浏览器阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇总当前已核实的事实、截图与未完成项交回主控。`;
                 phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
@@ -2943,6 +3046,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               const verdict = progressWatchdog.observe(reply.calls, outcomes);
               if (verdict.action === "nudge") {
                 pendingLoopNotice = `[宿主进度提醒] 编码阶段${verdict.reason}。`;
+              } else if (verdict.action === "checkpoint") {
+                forceWrapUpReason = `[宿主检查点] 编码阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻输出结构化阶段进度检查点：1）已完成的文件改动与验证命令结果；2）尚未完成的剩余项与精确接续入口；3）提醒主控可通过 resumePhase 复用本阶段上下文续做。`;
+                phaseOpts?.onCheckpoint?.(verdict.reason, { trigger: verdict.trigger, elapsedMs: verdict.elapsedMs, totalTokens: verdict.totalTokens });
               } else if (verdict.action === "break") {
                 forceWrapUpReason = `[宿主熔断] 编码阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇报已完成改动、验证情况与未完成项交回主控。`;
                 phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
@@ -2976,6 +3082,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               const verdict = progressWatchdog.observe(reply.calls, outcomes);
               if (verdict.action === "nudge") {
                 pendingLoopNotice = `[宿主进度提醒] UI 精调阶段${verdict.reason}。`;
+              } else if (verdict.action === "checkpoint") {
+                forceWrapUpReason = `[宿主检查点] UI 精调阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻输出结构化阶段进度检查点：1）已完成的样式改动、抓图与量化 Diff/Spec 指标；2）尚未完成的剩余项与精确接续入口；3）提醒主控可通过 resumePhase 复用本阶段上下文续做。`;
+                phaseOpts?.onCheckpoint?.(verdict.reason, { trigger: verdict.trigger, elapsedMs: verdict.elapsedMs, totalTokens: verdict.totalTokens });
               } else if (verdict.action === "break") {
                 forceWrapUpReason = `[宿主熔断] UI 精调阶段${verdict.reason}，本轮禁止再调用任何工具。请立刻以 \`[BLOCKED]\` 开头汇总当前已完成样式改动、Diff/断言进展与剩余阻碍交回主控。`;
                 phaseOpts?.onCircuitBreak?.(forceWrapUpReason, { shareAcrossBatch: false });
@@ -3188,7 +3297,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         if (session?.employeeId && session.taskId && !session.phaseRole && !session.agentChild && !session.localAgent && !this.closing) void this.handoffs.backHome(session.ownerId).catch(() => {});
         // 掉线的那一轮刚结束：确认接到云端（clients_changed 可能早于本轮收尾，那次会因仍在执行而放弃）。
         if (!session?.phaseRole && !session?.agentChild && clientAway && cloudFor({ ownerId: clientAway.ownerId }) && !this.closing) void this.handoffs.clientsGone(clientAway.clientId, clientAway.ownerId).catch(() => {});
-        if (continued.length && !this.closing) {
+        if (continued.length && !this.closing && !this.isDraining()) {
           // History already holds the steered messages; a fresh run picks them up as context.
           void this.run(key).catch(() => {});
         }
@@ -3222,6 +3331,20 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       ? call.arguments.resumePhase.trim()
       : undefined;
     const rawContextRefs = call.arguments?.contextRefs;
+    if (this.isDraining()) {
+      return {
+        outcome: {
+          error: true,
+          stop: true,
+          value: {
+            status: "error",
+            draining: true,
+            error: "服务正在排空维护，暂停启动新子阶段；当前主会话将收尾，稍后可续做。",
+          },
+        },
+        stop: true,
+      };
+    }
     try {
       assert(!session.phaseRole && !tools.specialist && (session.scene || "lightweight") === "lightweight", "阶段专家不能直接互转；先交回轻量主控，由主控调用下一阶段。");
       assert(call.arguments?.browserTask === undefined, "不支持 browserTask；请只传 task，由轻量主控按需委派下一阶段。");
@@ -3404,6 +3527,13 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         stage = existing;
         resumed = true;
       } else {
+        // Settle any abandoned unsettled child stage sessions for this parent before starting a fresh phase.
+        const priorStages = await this.store.sessionsByStageSource(session.id).catch(() => [] as Session[]);
+        for (const oldStage of priorStages) {
+          if (oldStage.phaseParent === session.id && oldStage.turnInProgress && !this.active.has(oldStage.id)) {
+            await this.settleInterruptedSession(oldStage.id, "stopped").catch(() => {});
+          }
+        }
         const phaseEndpoint = await tools.resolveEndpoint(call.arguments, rawPhaseCwd, rawPhaseCwd);
         const browserBinding = resolvePhaseBrowser(phaseEndpoint, session);
         stage = await this.store.phaseStage(session, specialist, targetScene, target.selection, phase.seq, call.id, phaseTaskSummary, {
@@ -3416,7 +3546,15 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           browserClientId: browserBinding.browserClientId,
         });
       }
-      let phasePause: string | undefined, phaseWaitClient: string | undefined, circuitBroken = false, circuitBreakReason = "", shareCircuitBreakAcrossBatch = false, runError: any;
+      let phasePause: string | undefined,
+        phaseWaitClient: string | undefined,
+        circuitBroken = false,
+        circuitBreakReason = "",
+        shareCircuitBreakAcrossBatch = false,
+        checkpointed = false,
+        checkpointReason = "",
+        checkpointInfo: { trigger: "duration" | "tokens"; elapsedMs: number; totalTokens: number } | undefined,
+        runError: any;
 
       emit("scene", { scene: targetScene, model: target.selection, phase: specialist, phaseSession: stage.id, callId: call.id, executionTarget: stage.localAgent ? "client" : "cloud", ...(stage.clientId ? { clientId: stage.clientId, clientName: stage.clientName } : {}), ...(resumed ? { resumed: true } : {}) });
       try {
@@ -3441,6 +3579,11 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               circuitBreakReason = reason;
               shareCircuitBreakAcrossBatch = opts?.shareAcrossBatch !== false;
             },
+            onCheckpoint: (reason, info) => {
+              checkpointed = true;
+              checkpointReason = reason;
+              checkpointInfo = info;
+            },
           },
         );
       } catch (e: any) {
@@ -3450,6 +3593,22 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         cancelSessionBash(stage.id);
         if (specialist === "ui_polish_agent") {
           await this.uiPatches.clearSession(stage.id).catch(() => {});
+        }
+        if (specialist === "browser_agent" || specialist === "ui_polish_agent") {
+          let keepTags: string[] | undefined;
+          if (phasePause) {
+            keepTags = await this.taskTabs.phaseTagsFor(stage.id).catch(() => undefined);
+          } else if (!runError && !circuitBroken) {
+            const stageRows = await this.store.messages(stage.id).catch(() => [] as Message[]);
+            const stageTail = startSeq > 0 ? stageRows.filter((m) => (m.seq || 0) > startSeq) : stageRows;
+            const stageFinalText = extractFinalPhaseText(stageTail);
+            const { evidence: stageEv } = extractPhaseEvidence(specialist, stageTail, redact);
+            if (classifyPhaseStatus(specialist, stageFinalText, stageEv) === "blocked" && isLoginBlockedPhase(stageFinalText, stageEv)) {
+              const lastTab = "tabs" in stageEv && stageEv.tabs.length ? stageEv.tabs.at(-1)?.tabTag : undefined;
+              if (lastTab) keepTags = [lastTab];
+            }
+          }
+          await this.taskTabs.closePhaseTabs(stage.id, keepTags ? { keepTags } : undefined).catch(() => {});
         }
         emit("scene", { scene: session.scene, model: session.model, returned: true, callId: call.id });
       }
@@ -3515,8 +3674,11 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         };
       } else if (runError && !steered) {
         const safeError = clip(redact.text(String(runError?.message || runError)), 1000);
+        const crashDigest = !finalText
+          ? extractPhaseCrashDigest(specialist, turnMessages, evidence, redact)
+          : undefined;
         briefStatus = "error";
-        briefResult = finalText || safeError;
+        briefResult = finalText || crashDigest?.summary || safeError;
         outcome = {
           error: true,
           cliActivity: activity,
@@ -3527,22 +3689,35 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             ...executionMeta,
             ...resumedMeta,
             error: safeError,
-            ...(finalText ? { result: finalText } : {}),
+            ...(finalText
+              ? { result: finalText }
+              : crashDigest
+                ? { result: crashDigest.summary }
+                : {}),
+            ...(crashDigest ? { digest: crashDigest } : {}),
             ...codeRestoreMeta,
             evidence,
-            next: phaseReceiptNext(specialist, "error"),
+            next: phaseReceiptNext(specialist, "error", {
+              phaseSession: stage.id,
+              hasDigest: Boolean(crashDigest),
+            }),
           },
         };
       } else {
         const status = circuitBroken
           ? "blocked"
           : classifyPhaseStatus(specialist, finalText, evidence, { steered });
+        const checkpointDigest = checkpointed && !finalText
+          ? extractPhaseCrashDigest(specialist, turnMessages, evidence, redact)
+          : undefined;
         const resultText = finalText || (
           steered ? "（因用户新补充提前中断，请结合 evidence 中已完成的真实操作决定下一步）"
           : circuitBroken
             ? (circuitBreakReason
               ? (circuitBreakReason.startsWith("[BLOCKED]") ? circuitBreakReason : `[BLOCKED] ${circuitBreakReason}`)
               : "[BLOCKED] 目标站点或代理连续 2 次网络/页面加载失败，宿主已熔断后续重试。")
+          : checkpointed
+            ? checkpointDigest?.summary || `（已触发单阶段软预算检查点收尾：${checkpointReason}；可通过 resumePhase="${stage.id}" 续做）`
           : "（阶段已结束，见 evidence）"
         );
         let loginVaultHint: string | undefined;
@@ -3567,10 +3742,22 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             ...executionMeta,
             ...resumedMeta,
             ...(circuitBroken ? { circuitBroken: true } : {}),
+            ...(checkpointed
+              ? {
+                  checkpointed: true,
+                  checkpointReason,
+                  ...(checkpointInfo ? { checkpoint: checkpointInfo } : {}),
+                  ...(checkpointDigest ? { digest: checkpointDigest } : {}),
+                }
+              : {}),
             result: resultText,
             ...codeRestoreMeta,
             evidence,
-            next: phaseReceiptNext(specialist, status, loginVaultHint ? { loginVaultHint } : undefined),
+            next: phaseReceiptNext(specialist, status, {
+              ...(loginVaultHint ? { loginVaultHint } : {}),
+              ...(checkpointed ? { checkpointed: true } : {}),
+              phaseSession: stage.id,
+            }),
           },
         };
       }
@@ -3637,6 +3824,32 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
   private browserSerialThrottle = new Map<string, { until: number; lastHitAt: number; hits: number; reason: string }>();
   browserConcurrencyScope(session: Pick<Session, "id" | "ownerId" | "employeeId">) {
     return session.ownerId || session.employeeId || session.id;
+  }
+  resolveMaxBrowserConcurrent(
+    session: Pick<Session, "id" | "ownerId" | "employeeId" | "taskId" | "localAgent" | "localBrowser" | "browserClientId" | "clientId">,
+    maxPhaseConcurrent: number,
+    browserCalls: readonly Call[] = [],
+  ): number {
+    const scope = this.browserConcurrencyScope(session);
+    if (this.isBrowserSerialThrottled(scope)) return 1;
+    const envRaw = process.env.VEGA_MAX_BROWSER_CONCURRENT;
+    const explicit = this.maxBrowserConcurrentOverride ?? (envRaw ? Number(envRaw) : undefined);
+    if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 1) {
+      return Math.min(explicit, maxPhaseConcurrent);
+    }
+    const callTargetsCloudHeadless = (c: Call) => {
+      const target = typeof c.arguments?.target === "string" ? c.arguments.target.trim() : "";
+      const hasClient = typeof c.arguments?.clientId === "string" && !!c.arguments.clientId.trim();
+      if (target === "client" || (hasClient && target !== "cloud")) return false;
+      if (target === "cloud") return true;
+      return !session.localBrowser && !(session.localAgent && session.localBrowser === undefined);
+    };
+    const anyCloudHeadless = browserCalls.length
+      ? browserCalls.some(callTargetsCloudHeadless)
+      : !session.localBrowser && !(session.localAgent && session.localBrowser === undefined);
+    const isServerPrivateHeadless = anyCloudHeadless && Boolean(session.employeeId || session.taskId || cloudFor(session));
+    if (isServerPrivateHeadless) return 1;
+    return Math.min(3, maxPhaseConcurrent);
   }
   isBrowserSerialThrottled(scope: string, now = Date.now()) {
     const entry = this.browserSerialThrottle.get(scope);
@@ -4240,11 +4453,14 @@ export function recoveryModel(model: Model): Model | undefined {
   return { ...model, options };
 }
 export function retryable(e: any) {
-  return e instanceof ProviderError
-    ? [408, 429].includes(e.status) || e.status >= 500
-    : /ECONNRESET|fetch failed|truncated|unexpected EOF|upstream_error|no usable text/i.test(
-        e.message,
-      );
+  if (e instanceof ResponseByteLimitError || e?.code === "RESPONSE_BYTE_LIMIT") return true;
+  if (e instanceof ProviderError) {
+    if (e.kind === "byte_limit") return true;
+    return [408, 429].includes(e.status) || e.status >= 500;
+  }
+  return /ECONNRESET|fetch failed|truncated|unexpected EOF|upstream_error|no usable text|Response exceeds byte limit/i.test(
+    String(e?.message || ""),
+  );
 }
 export function dependencies(raw: any, index: number) {
   if (raw == null) return [];

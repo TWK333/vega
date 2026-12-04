@@ -5,13 +5,22 @@ const TABS = "task-browser-tab", INDEX = "task-browser-tabs";
 export const taskTabsFinished = (status: string) => ["done", "cancelled", "sealed"].includes(status);
 export const taskTabsProtected = (status: string) =>
   ["running", "queued", "recovering", "deferred", "background_wait", "waiting", "approval"].includes(status);
-type OwnedTab = { taskId: string; tag: string; session: Session; shared?: boolean; closing?: boolean };
+type OwnedTab = {
+  taskId: string;
+  tag: string;
+  session: Session;
+  shared?: boolean;
+  closing?: boolean;
+  phaseSessionId?: string;
+  pinned?: boolean;
+};
 
-/** Only tabs known to have been created by a task are candidates for cleanup. */
+/** Only tabs known to have been created by a task or specialist phase are candidates for cleanup. */
 export class TaskBrowserTabs {
   private pending = new Set<string>();
   private running = new Map<string, Promise<void>>();
   private held = new Map<string, number>();
+  private phaseTabs = new Map<string, Map<string, { session: Session; shared?: boolean; pinned?: boolean }>>();
   private stopped = false;
   constructor(
     private store: Store,
@@ -22,8 +31,38 @@ export class TaskBrowserTabs {
 
   private snapshotSession(session: Session): Session {
     // Keep the browser's location at creation: the task can later be handed to another machine.
-    const { id, title, cwd, taskId, employeeId, ownerId, localAgent, localBrowser, clientId, browserClientId, localPlatform, createdAt } = session;
-    return { id, title, cwd, taskId, employeeId, ownerId, localAgent, localBrowser, clientId, browserClientId, localPlatform, createdAt };
+    const {
+      id,
+      title,
+      cwd,
+      taskId,
+      employeeId,
+      ownerId,
+      localAgent,
+      localBrowser,
+      clientId,
+      browserClientId,
+      localPlatform,
+      phaseRole,
+      phaseParent,
+      createdAt,
+    } = session;
+    return {
+      id,
+      title,
+      cwd,
+      taskId,
+      employeeId,
+      ownerId,
+      localAgent,
+      localBrowser,
+      clientId,
+      browserClientId,
+      localPlatform,
+      ...(phaseRole ? { phaseRole } : {}),
+      ...(phaseParent ? { phaseParent } : {}),
+      createdAt,
+    };
   }
 
   private async isTaskProtected(taskId: string, employeeId?: string): Promise<boolean> {
@@ -75,12 +114,23 @@ export class TaskBrowserTabs {
       }
       const index = await this.store.object<{ taskId: string; tags: string[] }>(INDEX, taskId);
       const tags = index?.tags.includes(tag) ? index.tags : [...(index?.tags || []), tag];
-      await this.store.save(TABS, tag, { taskId, tag, session: saved, ...(shared ? { shared: true } : {}) } satisfies OwnedTab);
+      await this.store.save(TABS, tag, {
+        taskId,
+        tag,
+        session: saved,
+        ...(shared ? { shared: true } : {}),
+        ...(!shared && session.phaseRole ? { phaseSessionId: session.id } : {}),
+      } satisfies OwnedTab);
       await this.store.save(INDEX, taskId, { taskId, tags });
     });
   }
 
   async opened(session: Session, tag: string) {
+    if (session.phaseRole && tag && tag.length <= 200) {
+      let set = this.phaseTabs.get(session.id);
+      if (!set) this.phaseTabs.set(session.id, (set = new Map()));
+      if (!set.has(tag)) set.set(tag, { session: this.snapshotSession(session) });
+    }
     await this.attach(session, tag, false);
   }
 
@@ -106,6 +156,10 @@ export class TaskBrowserTabs {
   /** A person inspecting or controlling a task-created page takes it out of automatic cleanup without releasing task lock. */
   async protect(tag: string) {
     if (!tag) return;
+    for (const map of this.phaseTabs.values()) {
+      const entry = map.get(tag);
+      if (entry) entry.shared = true;
+    }
     const current = await this.store.object<OwnedTab>(TABS, tag);
     if (!current || current.shared) return;
     await this.store.transaction(async () => {
@@ -114,8 +168,27 @@ export class TaskBrowserTabs {
     });
   }
 
+  /** Pin a phase-opened tab so phase-exit cleanup preserves it (task-completion cleanup still applies unless shared). */
+  async pin(tag: string) {
+    if (!tag) return;
+    for (const map of this.phaseTabs.values()) {
+      const entry = map.get(tag);
+      if (entry) entry.pinned = true;
+    }
+    const current = await this.store.object<OwnedTab>(TABS, tag);
+    if (!current || current.pinned) return;
+    await this.store.transaction(async () => {
+      const latest = await this.store.object<OwnedTab>(TABS, tag);
+      if (latest && !latest.pinned) await this.store.save(TABS, tag, { ...latest, pinned: true });
+    });
+  }
+
   async closed(taskId: string | undefined, tag: string) {
     if (!tag) return;
+    for (const [phaseId, map] of this.phaseTabs) {
+      map.delete(tag);
+      if (map.size === 0) this.phaseTabs.delete(phaseId);
+    }
     const current = await this.store.object<OwnedTab>(TABS, tag);
     if (current && (!taskId || current.taskId === taskId)) await this.forget(current.taskId, tag);
   }
@@ -159,6 +232,10 @@ export class TaskBrowserTabs {
   }
 
   private async forget(taskId: string, tag: string) {
+    for (const [phaseId, map] of this.phaseTabs) {
+      map.delete(tag);
+      if (map.size === 0) this.phaseTabs.delete(phaseId);
+    }
     await this.store.transaction(async () => {
       const current = await this.store.object<OwnedTab>(TABS, tag);
       if (current?.taskId === taskId) await this.store.remove(TABS, tag);
@@ -230,6 +307,117 @@ export class TaskBrowserTabs {
   async close() {
     this.stopped = true;
     await Promise.allSettled([...this.running.values()]);
+  }
+
+  /** Return all non-shared, non-pinned, non-closing ephemeral tab tags currently tracked for a phase session. */
+  async phaseTagsFor(phaseSessionId: string): Promise<string[]> {
+    if (!phaseSessionId) return [];
+    const tags = new Set<string>();
+    const mem = this.phaseTabs.get(phaseSessionId);
+    if (mem) {
+      for (const [tag, entry] of mem) {
+        if (!entry.shared && !entry.pinned) tags.add(tag);
+      }
+    }
+    for (const tab of await this.store.objects<OwnedTab>(TABS)) {
+      if (tab.phaseSessionId === phaseSessionId && !tab.shared && !tab.pinned && !tab.closing) {
+        tags.add(tab.tag);
+      }
+    }
+    return [...tags];
+  }
+
+  /**
+   * Close ephemeral (non-shared, non-pinned) browser tabs opened during a specific specialist phase
+   * so finished/errored phases do not leak active tabs until task completion.
+   */
+  async closePhaseTabs(
+    phaseSessionId: string,
+    opts?: { keepTags?: Iterable<string> },
+  ): Promise<string[]> {
+    if (!phaseSessionId || this.stopped) return [];
+    const keep = new Set(opts?.keepTags || []);
+    const candidates = new Map<string, { session: Session; shared?: boolean; pinned?: boolean; closing?: boolean; taskId?: string }>();
+    const mem = this.phaseTabs.get(phaseSessionId);
+    if (mem) {
+      for (const [tag, entry] of mem) {
+        candidates.set(tag, {
+          session: entry.session,
+          shared: entry.shared,
+          pinned: entry.pinned,
+          taskId: entry.session.taskId,
+        });
+      }
+      // Preserve explicitly kept/pinned/shared entries so a paused/login-blocked non-task phase still cleans up on resumed exit.
+      for (const [tag, entry] of [...mem]) {
+        if (!keep.has(tag) && !entry.shared && !entry.pinned) mem.delete(tag);
+      }
+      if (mem.size === 0) this.phaseTabs.delete(phaseSessionId);
+    }
+    for (const tab of await this.store.objects<OwnedTab>(TABS)) {
+      if (tab.phaseSessionId !== phaseSessionId) continue;
+      const existing = candidates.get(tab.tag);
+      candidates.set(tab.tag, {
+        session: tab.session,
+        shared: Boolean(existing?.shared || tab.shared),
+        pinned: Boolean(existing?.pinned || tab.pinned),
+        closing: Boolean(tab.closing),
+        taskId: tab.taskId,
+      });
+    }
+
+    const closedTags: string[] = [];
+    for (const [tag, candidate] of candidates) {
+      if (keep.has(tag) || candidate.shared || candidate.pinned || candidate.closing) continue;
+      let chrome: Chrome | undefined;
+      try {
+        chrome = await this.browser(candidate.session);
+        if (!chrome || !chrome.bridge.status().connected) continue;
+        await chrome.tabGate(tag).run(async () => {
+          const stored = candidate.taskId ? await this.store.object<OwnedTab>(TABS, tag) : undefined;
+          if (candidate.taskId) {
+            if (!stored || stored.taskId !== candidate.taskId || stored.shared || stored.pinned || stored.closing) {
+              return;
+            }
+            if (stored.phaseSessionId && stored.phaseSessionId !== phaseSessionId) return;
+          }
+          const activeOwner = chrome!.tabOwners.get(tag);
+          if (activeOwner && activeOwner !== phaseSessionId) return;
+          const signal = AbortSignal.timeout(5000);
+          const { tabs } = await chrome!.bridge.request("tabs", {}, signal);
+          if (!tabs.some((item: { tag: string }) => item.tag === tag)) {
+            if (candidate.taskId) await this.forget(candidate.taskId, tag);
+            return;
+          }
+          if (stored) {
+            await this.store.save(TABS, tag, { ...stored, closing: true });
+          }
+          try {
+            await chrome!.inner(
+              candidate.session.id,
+              candidate.session.cwd,
+              { operation: "close_tab", tabTag: tag },
+              signal,
+            );
+            closedTags.push(tag);
+          } catch (error) {
+            console.warn(
+              "[Vega] phase tab close unconfirmed; not replaying:",
+              String((error as Error)?.message || error),
+            );
+          }
+          if (candidate.taskId) await this.forget(candidate.taskId, tag);
+        });
+      } catch (error) {
+        console.warn(
+          "[Vega] phase tab cleanup skipped:",
+          String((error as Error)?.message || error),
+        );
+      } finally {
+        if (chrome) await this.release(candidate.session).catch(() => {});
+      }
+    }
+    return closedTags;
   }
 
   private async state(taskId: string, employeeId?: string) {

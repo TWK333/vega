@@ -13,6 +13,112 @@ import { EventsSocket } from "./events-socket";
 import { ClientSockets } from "./client-socket";
 import { PreviewTokens } from "./previews";
 import { startBackgroundBlobMigration } from "./blob-migration";
+import { closeAllForShutdown } from "./sse";
+
+type SignalTarget = Pick<NodeJS.Process, "prependListener" | "off" | "listenerCount">;
+
+export type PreShutdownResources = {
+  engine: {
+    beginDrain?: () => void;
+    employee: { beginDrain?: () => void };
+    close(): Promise<void>;
+  };
+  eventsSocket: { closeAll(): void };
+  clientSockets: { closeAll(): void };
+  browserLive: { close(): Promise<void> };
+  employeeLives: Map<string, { close(): Promise<void> }>;
+  headless: { close(): Promise<void> };
+  store: { close(): Promise<void> };
+};
+
+export function createShutdownLifecycle(
+  resources: PreShutdownResources,
+  opts?: {
+    retryMs?: number;
+    signals?: string[];
+    disabled?: boolean;
+    target?: SignalTarget;
+    rethrowSignal?: (signal: NodeJS.Signals) => void;
+    closeGlobalStreams?: (retryMs: number) => void;
+  },
+) {
+  const retryMs = opts?.retryMs ?? 2000;
+  const target: SignalTarget = opts?.target ?? process;
+  const signals = (
+    opts?.signals ??
+    (process.env.NITRO_SHUTDOWN_SIGNALS || "SIGTERM SIGINT").split(/\s+/).filter(Boolean)
+  ) as NodeJS.Signals[];
+  const disabled = opts?.disabled ?? Boolean(process.env.NITRO_SHUTDOWN_DISABLED);
+  const closeStreams = opts?.closeGlobalStreams ?? ((ms) => closeAllForShutdown(ms));
+
+  let streamsClosed = false;
+  let liveCloses: Promise<void>[] = [];
+  let closePromise: Promise<void> | undefined;
+  let detached = false;
+
+  const preShutdown = () => {
+    if (streamsClosed) return;
+    streamsClosed = true;
+    // Pause new turns/tasks immediately while HTTP sockets drain before Nitro's close hook runs.
+    try { resources.engine.beginDrain?.(); } catch {}
+    try { resources.engine.employee.beginDrain?.(); } catch {}
+    // Emit `retry:` and end every active SSE response BEFORE Nitro's http-graceful-shutdown
+    // blocks inside waitForReadyToShutDown() skipping `res.headersSent === true` streams.
+    try { closeStreams(retryMs); } catch {}
+    try { resources.eventsSocket.closeAll(); } catch {}
+    try { resources.clientSockets.closeAll(); } catch {}
+    liveCloses = [
+      Promise.resolve().then(() => resources.browserLive.close()).catch(() => {}),
+      ...[...resources.employeeLives.values()].map((live) =>
+        Promise.resolve().then(() => live.close()).catch(() => {}),
+      ),
+    ];
+  };
+
+  const listeners = new Map<NodeJS.Signals, () => void>();
+  const detachSignals = () => {
+    if (detached) return;
+    detached = true;
+    for (const [signal, listener] of listeners) {
+      target.off(signal, listener);
+    }
+    listeners.clear();
+  };
+
+  if (!disabled) {
+    for (const signal of signals) {
+      const listener = () => {
+        preShutdown();
+        // If no other listener (e.g., Nitro's GracefulShutdown) is installed on this signal,
+        // avoid swallowing termination: remove our listener and re-raise the signal.
+        if (target.listenerCount(signal) <= 1) {
+          detachSignals();
+          if (opts?.rethrowSignal) opts.rethrowSignal(signal);
+          else {
+            try { process.kill(process.pid, signal); } catch {}
+          }
+        }
+      };
+      listeners.set(signal, listener);
+      target.prependListener(signal, listener);
+    }
+  }
+
+  const closeAll = () => {
+    if (closePromise) return closePromise;
+    closePromise = (async () => {
+      detachSignals();
+      preShutdown();
+      await Promise.allSettled(liveCloses);
+      await resources.headless.close();
+      await resources.engine.close();
+      await resources.store.close();
+    })();
+    return closePromise;
+  };
+
+  return { preShutdown, closeAll, detachSignals };
+}
 export type Application = {
   store: Store;
   engine: Engine;
@@ -24,8 +130,43 @@ export type Application = {
   clientSockets: ClientSockets;
   headless: HeadlessBrowser;
   previewTokens: PreviewTokens;
+  lockLost: boolean;
+  lockLostReason?: string;
 };
 let application: Application | undefined;
+export function shouldExitOnLockLost(env = process.env): boolean {
+  const raw = env.VEGA_EXIT_ON_LOCK_LOST?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+export function handleLockLost(
+  target: {
+    lockLost: boolean;
+    lockLostReason?: string;
+    engine: { employee: { close(): void }; thoughts: { close(): void } };
+  },
+  reason: string,
+  opts?: { env?: NodeJS.ProcessEnv; exit?: () => void },
+) {
+  target.lockLost = true;
+  target.lockLostReason = reason;
+  console.error("[Vega] 数据库单活锁已丢失，已停止本实例任务调度以防止与新实例冲突：", reason);
+  target.engine.employee.close();
+  target.engine.thoughts.close();
+  if (shouldExitOnLockLost(opts?.env)) {
+    console.error("[Vega] VEGA_EXIT_ON_LOCK_LOST=1，触发优雅退出以便编排器重启恢复。");
+    if (opts?.exit) {
+      opts.exit();
+    } else {
+      try {
+        process.kill(process.pid, "SIGTERM");
+      } catch {
+        process.exit(1);
+      }
+      const fallback = setTimeout(() => process.exit(1), 15_000);
+      fallback.unref?.();
+    }
+  }
+}
 export function app() {
   if (!application) throw Error("Vega is not initialized");
   return application;
@@ -38,10 +179,17 @@ export async function initialize(pageScript: string, livePageScript: string) {
     bridge = new ChromeBridge(false, pageScript),
     chrome = new Chrome(store, bridge, pageScript, "experience", livePageScript),
     engine = await Engine.create(store, catalog, chrome);
+  const lockState: {
+    lockLost: boolean;
+    lockLostReason?: string;
+    engine: Engine;
+  } = { lockLost: false, engine };
   store.db.onLockLost = (reason) => {
-    console.error("[Vega] 数据库单活锁已丢失，已停止本实例任务调度以防止与新实例冲突：", reason);
-    engine.employee.close();
-    engine.thoughts.close();
+    handleLockLost(lockState, reason);
+    if (application) {
+      application.lockLost = true;
+      application.lockLostReason = reason;
+    }
   };
   catalog.refreshPrices = true;
   void catalog.modelMetadata(true);
@@ -70,6 +218,8 @@ export async function initialize(pageScript: string, livePageScript: string) {
     }, async (userId, clientId) => await engine.taskStatusFor(userId, clientId), async (userId, clientId) => await engine.handoffs.offline(clientId, userId)),
     headless: new HeadlessBrowser(),
     previewTokens: new PreviewTokens(),
+    lockLost: lockState.lockLost,
+    lockLostReason: lockState.lockLostReason,
   };
   const dbPath = defaultDbPath();
   if (!cloudEnabled()) {

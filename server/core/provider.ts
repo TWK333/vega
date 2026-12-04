@@ -10,6 +10,8 @@ import {
   object,
   classifyProviderResponse,
   ResponseByteLimitError,
+  StreamLimitError,
+  DEFAULT_SSE_MAX_THINKING_CHARS,
   readPrefix,
   nativeArguments,
   type Obj,
@@ -71,7 +73,7 @@ export class ProviderError extends Error {
   constructor(
     message: string,
     public status = 0,
-    public kind?: "length" | "empty" | "repetitive",
+    public kind?: "length" | "empty" | "repetitive" | "byte_limit" | "thinking_limit",
   ) {
     super(message);
   }
@@ -162,6 +164,7 @@ export function outputBudget(
   system: string,
   rows: Message[],
   tools: Tool[],
+  calibration?: number,
 ) {
   const plain = JSON.stringify([
     system,
@@ -178,7 +181,15 @@ export function outputBudget(
     0,
   );
   for (const c of plain) tokens += c.charCodeAt(0) > 127 ? 1 : 0.25;
-  const available = Math.floor(model.contextWindow - tokens - 256);
+  const scale =
+    typeof calibration === "number" &&
+    Number.isFinite(calibration) &&
+    calibration >= 0.2 &&
+    calibration <= 5
+      ? calibration
+      : 1;
+  const effectiveTokens = Math.ceil(tokens * scale);
+  const available = Math.floor(model.contextWindow - effectiveTokens - 256);
   assert(available >= 32, "Context window input leaves no output budget");
   return Math.min(model.maxOutputTokens, available);
 }
@@ -193,6 +204,7 @@ export async function bodyFor(
   }>,
   cacheKey?: string,
   budgetRows?: Message[],
+  calibration?: number,
 ) {
   const trimmed = historyImages(input),
     rows = resolveImage
@@ -222,7 +234,7 @@ export async function bodyFor(
     options = wireOptions(model),
     body: Obj = { ...options, model: model.id, stream: true };
   const api = model.api;
-  const budget = outputBudget(model, system, budgetRows || trimmed, tools);
+  const budget = outputBudget(model, system, budgetRows || trimmed, tools, calibration);
   if (api === "anthropic-messages") {
     delete body.max_tokens_field;
     body.model = model.id.replace(/\[1m\]$/, "");
@@ -826,10 +838,11 @@ export class Providers {
     deferToolErrors = false,
     usageScope?: UsageScope,
     scene?: string,
+    calibration?: number,
   ): Promise<Message> {
     const meter = new RequestMeter(model, usageScope, this.onRequestUsage);
     try {
-      const reply = await this.generate(model, system, messages, tools, signal, emit, session, cacheKey, deferToolErrors, meter, scene);
+      const reply = await this.generate(model, system, messages, tools, signal, emit, session, cacheKey, deferToolErrors, meter, scene, calibration);
       await meter.finish("completed");
       return reply;
     } catch (error) {
@@ -839,11 +852,11 @@ export class Providers {
   }
   private async generate(
     model: Model, system: string, messages: Message[], tools: Tool[], signal: AbortSignal,
-    emit: Emit, session: string, cacheKey: string | undefined, deferToolErrors: boolean, meter: RequestMeter, scene?: string,
+    emit: Emit, session: string, cacheKey: string | undefined, deferToolErrors: boolean, meter: RequestMeter, scene?: string, calibration?: number,
   ): Promise<Message> {
     const promptCacheKey = cacheKey || session;
     if (model.api === "devin") {
-      const { body } = await bodyFor(model, system, messages, tools, this.resolveImage, promptCacheKey);
+      const { body } = await bodyFor(model, system, messages, tools, this.resolveImage, promptCacheKey, undefined, calibration);
       const reply = await devinStream(model, body, model.options.__devinVersion || "3000.11.228", signal, emit, deferToolErrors, meter);
       signal.throwIfAborted();
       return usableReply(reply);
@@ -911,7 +924,7 @@ export class Providers {
     }
     // A valid continuation needs only new images on the wire; the output budget still covers the whole prefix.
     const { path, body } = await bodyFor(model, system, continuation ? messages.slice(previous!.count) : messages,
-      tools, this.resolveImage, promptCacheKey, continuation ? messages : undefined);
+      tools, this.resolveImage, promptCacheKey, continuation ? messages : undefined, calibration);
     if (continuation) body.previous_response_id = previous!.response;
     const send = (path: string, body: Obj, redirect: RequestRedirect = model.localAuth || model.api === "codebuddy" ? "manual" : "follow") => meter.send(model.baseURL + path, {
       method: "POST", redirect,
@@ -931,6 +944,9 @@ export class Providers {
               messages,
               tools,
               this.resolveImage,
+              promptCacheKey,
+              undefined,
+              calibration,
             )).body.input;
       response = await send(path, body);
       continuation = false;
@@ -966,6 +982,9 @@ export class Providers {
                 unsigned,
                 tools,
                 this.resolveImage,
+                promptCacheKey,
+                undefined,
+                calibration,
               );
         response = await send(retry.path, retry.body, "manual");
       } else
@@ -1002,7 +1021,22 @@ export class Providers {
       finish = "",
       responseID = "";
     const textGuard = new RepetitionGuard(),
-      thinkingGuard = new RepetitionGuard();
+      thinkingGuard = new RepetitionGuard(),
+      toolArgGuards = new Map<string, RepetitionGuard>(),
+      combinedToolArgsGuard = new RepetitionGuard();
+    const checkToolArgs = (slot: string, chunk: string) => {
+      if (!chunk) return;
+      let guard = toolArgGuards.get(slot);
+      if (!guard) {
+        guard = new RepetitionGuard();
+        toolArgGuards.set(slot, guard);
+      }
+      if (guard.push(chunk) || combinedToolArgsGuard.push(chunk)) {
+        if (session) this.reset(session);
+        void response.body?.cancel().catch(() => {});
+        throw new ProviderError(REPETITIVE_OUTPUT_ERROR, 0, "repetitive");
+      }
+    };
     const delta = (kind: string, value: string) => {
       if (!value) return;
       const hit = kind === "thinking_delta" ? thinkingGuard.push(value) : textGuard.push(value);
@@ -1011,26 +1045,49 @@ export class Providers {
         void response.body?.cancel().catch(() => {});
         throw new ProviderError(REPETITIVE_OUTPUT_ERROR, 0, "repetitive");
       }
-      if (kind === "thinking_delta") result.thinking += value;
-      else result.text += value;
+      if (kind === "thinking_delta") {
+        if ((result.thinking?.length || 0) + value.length > DEFAULT_SSE_MAX_THINKING_CHARS) {
+          if (session) this.reset(session);
+          void response.body?.cancel().catch(() => {});
+          throw new ProviderError(
+            `上游模型思考内容超过安全上限（>${DEFAULT_SSE_MAX_THINKING_CHARS} 字符，model=${model.selection}），已中止本轮异常流。`,
+            0,
+            "thinking_limit",
+          );
+        }
+        result.thinking += value;
+      } else result.text += value;
       emit(kind, value);
     };
     const contentType = (response.headers.get("content-type") || "").toLowerCase();
     const redactKey = (text: string) =>
       text.split(model.apiKey || "\u0000").join("[provider key redacted]");
-    let classified: Awaited<ReturnType<typeof classifyProviderResponse>>;
-    try {
-      classified = await classifyProviderResponse(response, signal);
-    } catch (err: any) {
+    const rethrowStreamLimit = (err: any): never => {
       if (err instanceof ResponseByteLimitError || err?.code === "RESPONSE_BYTE_LIMIT") {
+        if (session) this.reset(session);
         const limitMiB = Math.max(1, Math.round((err.limitBytes || 32 * 1024 * 1024) / (1024 * 1024)));
         const preview = err.preview ? clip(redactKey(String(err.preview)), 200) : "";
         throw new ProviderError(
           `上游模型响应体超过字节上限（Response exceeds byte limit，>${limitMiB}MiB，model=${model.selection}，HTTP ${response.status}，content-type=${contentType || "unknown"}${preview ? `，首段=${preview}` : ""}）；这是模型接口响应超限，不是浏览器或工具返回超限。`,
           0,
+          "byte_limit",
+        );
+      }
+      if (err instanceof StreamLimitError || err?.code === "STREAM_LIMIT") {
+        if (session) this.reset(session);
+        throw new ProviderError(
+          `上游模型思考内容超过安全上限（>${err.limit || DEFAULT_SSE_MAX_THINKING_CHARS} 字符，model=${model.selection}），已中止本轮异常流。`,
+          0,
+          "thinking_limit",
         );
       }
       throw err;
+    };
+    let classified!: Awaited<ReturnType<typeof classifyProviderResponse>>;
+    try {
+      classified = await classifyProviderResponse(response, signal);
+    } catch (err: any) {
+      throw rethrowStreamLimit(err);
     }
     if (classified.kind === "json") {
       const rawText = classified.body.toString("utf8");
@@ -1048,6 +1105,7 @@ export class Providers {
       result = this.jsonResult(model, data, deferToolErrors);
       complete = true;
     } else {
+      try {
       for await (const frame of classified.stream) {
         emit("activity");
         if (!frame.data) continue;
@@ -1113,6 +1171,7 @@ export class Providers {
               b.signature = (b.signature || "") + d.signature;
             if (d.type === "input_json_delta") {
               assert(fragments.has(index), "Tool JSON delta without block");
+              checkToolArgs(`a:${index}`, d.partial_json || "");
               fragments.get(index)!.args += d.partial_json;
             }
           }
@@ -1145,6 +1204,7 @@ export class Providers {
           if (type === "response.function_call_arguments.delta") {
             const index = itemIndexes.get(data.item_id) ?? data.output_index;
             assert(fragments.has(index), "Tool delta without function item");
+            checkToolArgs(`r:${index}`, data.delta || "");
             fragments.get(index)!.args += data.delta;
           }
           if (type === "response.output_item.done") {
@@ -1214,6 +1274,10 @@ export class Providers {
                   assert(!ids.has(call.id), "Duplicate tool call ID in one stream delta");
                   ids.add(call.id);
                 }
+                if (typeof call?.function?.arguments === "string" && call.function.arguments) {
+                  const slot = typeof call.index === "number" ? `idx:${call.index}` : call.id ? `id:${call.id}` : "default";
+                  checkToolArgs(slot, call.function.arguments);
+                }
                 completionDeltas.push(call);
               }
               continue;
@@ -1228,10 +1292,15 @@ export class Providers {
               }
               if (call.id && !f.id) f.id = call.id;
               f.name += call.function?.name || "";
-              f.args += call.function?.arguments || "";
+              const argDelta = call.function?.arguments || "";
+              if (argDelta) checkToolArgs(`cb:${index}`, argDelta);
+              f.args += argDelta;
             }
           }
         }
+      }
+      } catch (err: any) {
+        rethrowStreamLimit(err);
       }
       assert(
         complete && finish,

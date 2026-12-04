@@ -4,7 +4,35 @@ import { clip, type Obj } from "./util";
 
 const isBrowserToolName = (name: string) => CHROME_TOOLS.has(name) || LEGACY_CHROME_TOOLS.has(name);
 const isAppuseToolName = (name: string) => name.startsWith("appuse_") || name.startsWith("jianlai_");
-const isUiPolishVisualToolName = (name: string) => name === "ui_capture_element" || name === "ui_visual_diff";
+const isUiPolishVisualToolName = (name: string) =>
+  name === "ui_capture_element" || name === "ui_visual_diff" || name === "ui_sample_pixels";
+/**
+ * Quantized epoch stride for DOM & image pruning: historical messages are pruned in discrete
+ * batches of `HISTORY_RETENTION_EPOCH` once the active window fills, keeping the historical
+ * prompt prefix byte-identical across turns within an epoch for LLM prompt-cache hits.
+ */
+export const HISTORY_RETENTION_EPOCH = 4;
+export const BROWSER_DOM_KEEP_MIN = 2;
+export const BROWSER_IMAGE_KEEP_MIN = 2;
+export const UI_VISUAL_IMAGE_KEEP_MIN = 3;
+export const READ_IMAGE_KEEP_MIN = 3;
+
+/**
+ * Compute how many oldest items to prune so the cutoff only advances in discrete steps of `stride`,
+ * keeping between `minKeep` and `minKeep + stride - 1` active items. When `tight` is true
+ * (e.g. HTTP 413 / `no output budget` recovery), prunes immediately down to `minKeep`.
+ */
+export function epochPruneCount(
+  total: number,
+  minKeep: number,
+  stride = HISTORY_RETENTION_EPOCH,
+  tight = false,
+): number {
+  if (total <= minKeep) return 0;
+  if (tight || stride <= 1) return total - minKeep;
+  if (total < minKeep + stride) return 0;
+  return Math.floor((total - minKeep) / stride) * stride;
+}
 export type Unit = { start: number; end: number; ref?: number; open: boolean };
 export const refName = (seq: number) => "m" + String(seq).padStart(5, "0");
 export function units(rows: Message[]): Unit[] {
@@ -142,9 +170,12 @@ export function promptHistory(
     rows.push(m);
   }
   close();
-  const dom = new Map<string, number>();
-  for (let i = rows.length - 1; i >= 0; i--) {
-    let m = rows[i];
+  const domEntries = new Map<
+    string,
+    Array<{ idx: number; kind: "browser" | "appuse"; parsed: { prefix: string; value: Obj } }>
+  >();
+  for (let i = 0; i < rows.length; i++) {
+    const m = rows[i];
     if (m.role !== "tool") continue;
     const browser = isBrowserToolName(m.name || ""),
       appuse = !browser && isAppuseToolName(m.name || "");
@@ -163,15 +194,10 @@ export function promptHistory(
           (value.archivePath && value.documentPath && value.preview),
       );
       if (tab && hasDom) {
-        const n = (dom.get(`browser:${tab}`) || 0) + 1;
-        dom.set(`browser:${tab}`, n);
-        if (n > 2) {
-          const { pages: _pages, frameStream: _frameStream, preview: _preview, elements: _elements, text: _text, ...rest } = value;
-          rest.domOmitted = rest.documentPath
-            ? `[DOM 已移出上下文：${rest.documentPath}，需要时用 read 分页读回]`
-            : "该标签仅保留最近两次 DOM；旧观察正文已省略。";
-          m = rows[i] = { ...m, text: parsed!.prefix + JSON.stringify(rest) };
-        }
+        const key = `browser:${tab}`;
+        let list = domEntries.get(key);
+        if (!list) domEntries.set(key, (list = []));
+        list.push({ idx: i, kind: "browser", parsed: parsed! });
       }
     } else {
       const hasControls = Boolean(
@@ -184,12 +210,28 @@ export function promptHistory(
         value.images?.[0]?.frameStream ||
         value.images?.[0]?.imageId ||
         (value.windowId != null ? `win-${value.windowId}` : "desktop");
-      const n = (dom.get(`appuse:${stream}`) || 0) + 1;
-      dom.set(`appuse:${stream}`, n);
-      if (n > 2) {
+      const key = `appuse:${stream}`;
+      let list = domEntries.get(key);
+      if (!list) domEntries.set(key, (list = []));
+      list.push({ idx: i, kind: "appuse", parsed: parsed! });
+    }
+  }
+  const tight = Boolean(options.trimImages);
+  for (const list of domEntries.values()) {
+    const pruneCount = epochPruneCount(list.length, BROWSER_DOM_KEEP_MIN, HISTORY_RETENTION_EPOCH, tight);
+    for (let pos = 0; pos < pruneCount; pos++) {
+      const { idx, kind, parsed } = list[pos];
+      const value = parsed.value;
+      if (kind === "browser") {
+        const { pages: _pages, frameStream: _frameStream, preview: _preview, elements: _elements, text: _text, ...rest } = value;
+        rest.domOmitted = rest.documentPath
+          ? `[DOM 已移出上下文：${rest.documentPath}，需要时用 read 分页读回]`
+          : "该标签仅保留最近两次 DOM；旧观察正文已省略。";
+        rows[idx] = { ...rows[idx], text: parsed.prefix + JSON.stringify(rest) };
+      } else {
         const { elements: _elements, items: _items, ...rest } = value;
         rest.elementsOmitted = "仅保留最近两次桌面控件清单；旧控件列表已省略。";
-        m = rows[i] = { ...m, text: parsed!.prefix + JSON.stringify(rest) };
+        rows[idx] = { ...rows[idx], text: parsed.prefix + JSON.stringify(rest) };
       }
     }
   }
@@ -363,16 +405,41 @@ export function historyImages(
   input: Message[],
   options: { trimImages?: boolean } = {},
 ): Message[] {
-  const rows = [...input], tabs = new Map<string, { results: number; paths: Set<string>; mediaUrls: Set<string> }>();
-  let otherImages = 0;
-  for (let i = rows.length - 1; i >= 0; i--) {
+  type ImageKind = "chrome" | "appuse" | "uiVisual" | "read" | "other";
+  type Entry = {
+    idx: number;
+    kind: ImageKind;
+    parsed?: { prefix: string; value: Obj };
+    keep: boolean[];
+    mediaUrl?: string;
+  };
+  const rows = [...input];
+  const tight = Boolean(options.trimImages);
+  const streams = new Map<string, { minKeep: number; dedupPaths: boolean; entries: Entry[] }>();
+  const mediaStreams = new Map<string, Entry[]>();
+  const otherEntries: Entry[] = [];
+  const allEntries: Entry[] = [];
+
+  for (let i = 0; i < rows.length; i++) {
     const m = rows[i];
     if (m.role !== "tool" || !m.images?.length) continue;
     const chrome = isBrowserToolName(m.name || ""),
       appuse = !chrome && isAppuseToolName(m.name || ""),
       uiVisual = !chrome && !appuse && isUiPolishVisualToolName(m.name || ""),
-      parsed = chrome || appuse || uiVisual ? resultBody(m) : undefined;
-    const keep = m.images.map(() => true);
+      isRead = !chrome && !appuse && !uiVisual && m.name === "read";
+    const kind: ImageKind = chrome
+      ? "chrome"
+      : appuse
+        ? "appuse"
+        : uiVisual
+          ? "uiVisual"
+          : isRead
+            ? "read"
+            : "other";
+    const parsed = chrome || appuse || uiVisual || isRead ? resultBody(m) : undefined;
+    const entry: Entry = { idx: i, kind, parsed, keep: m.images.map(() => true) };
+    allEntries.push(entry);
+
     if (chrome || appuse || uiVisual) {
       const key = chrome
         ? `browser:${String(parsed?.value.tabTag ?? parsed?.value.tab ?? "")}`
@@ -384,47 +451,131 @@ export function historyImages(
                 parsed?.value.images?.[0]?.imageId ??
                 (parsed?.value.windowId != null ? `win-${parsed.value.windowId}` : "desktop"),
             )}`;
-      let tab = tabs.get(key);
-      if (!tab) tabs.set(key, tab = { results: 0, paths: new Set(), mediaUrls: new Set() });
       const mediaUrl =
         chrome && parsed?.value?.mediaReady && typeof parsed.value.url === "string"
           ? parsed.value.url.trim().replace(/#.*$/, "")
           : "";
-      const paths = m.images.map((image) => image.path);
       if (mediaUrl) {
-        // Standalone media docs (e.g. multiple attached PNG URLs viewed in one tab) keep up to 6 distinct URLs without stealing webpage budget.
-        const allowMedia = !tab.mediaUrls.has(mediaUrl) && tab.mediaUrls.size < 6;
-        paths.forEach((path, j) => { keep[j] = allowMedia && !(path && tab.paths.has(path)); });
-        paths.forEach((path, j) => { if (keep[j] && path) tab.paths.add(path); });
-        if (keep.some(Boolean)) tab.mediaUrls.add(mediaUrl);
+        entry.mediaUrl = mediaUrl;
+        let list = mediaStreams.get(key);
+        if (!list) mediaStreams.set(key, (list = []));
+        list.push(entry);
       } else {
-        const limit = uiVisual ? 3 : 2;
-        const full = tab.results >= limit;
-        paths.forEach((path, j) => { keep[j] = !full && !(path && tab.paths.has(path)); });
-        paths.forEach((path, j) => { if (keep[j] && path) tab.paths.add(path); });
-        if (keep.some(Boolean)) tab.results++;
+        const minKeep = uiVisual ? (tight ? 2 : UI_VISUAL_IMAGE_KEEP_MIN) : BROWSER_IMAGE_KEEP_MIN;
+        let stream = streams.get(key);
+        if (!stream) streams.set(key, (stream = { minKeep, dedupPaths: true, entries: [] }));
+        stream.entries.push(entry);
       }
-    } else if (otherImages++ >= 2 && options.trimImages) keep.fill(false);
-    if (keep.every(Boolean)) continue;
+    } else if (isRead) {
+      const minKeep = tight ? 2 : READ_IMAGE_KEEP_MIN;
+      let stream = streams.get("read");
+      if (!stream) streams.set("read", (stream = { minKeep, dedupPaths: false, entries: [] }));
+      stream.entries.push(entry);
+    } else {
+      otherEntries.push(entry);
+    }
+  }
+
+  // Standalone media docs (e.g. multiple attached PNG URLs viewed in one tab) keep up to 6 distinct URLs without stealing webpage budget.
+  for (const entries of mediaStreams.values()) {
+    const mediaUrls = new Set<string>();
+    const paths = new Set<string>();
+    for (let pos = entries.length - 1; pos >= 0; pos--) {
+      const entry = entries[pos];
+      const m = rows[entry.idx];
+      const allowMedia = !mediaUrls.has(entry.mediaUrl!) && mediaUrls.size < 6;
+      m.images!.forEach((image, j) => {
+        entry.keep[j] = allowMedia && !(image.path && paths.has(image.path));
+      });
+      m.images!.forEach((image, j) => {
+        if (entry.keep[j] && image.path) paths.add(image.path);
+      });
+      if (entry.keep.some(Boolean)) mediaUrls.add(entry.mediaUrl!);
+    }
+  }
+
+  // Quantized epoch pruning per stream: keeps prefix immutable across turns within an epoch
+  // and deduplicates repeated frames forward so earlier active messages stay unmutated.
+  for (const stream of streams.values()) {
+    let candidates = stream.entries;
+    if (stream.dedupPaths) {
+      // Collapse consecutive unchanged frames so identical repeats do not consume epoch budget
+      // or shift the cutoff (dropping the newer duplicate keeps the earlier message immutable).
+      const unique: Entry[] = [];
+      let prevPaths: Set<string> | undefined;
+      for (const entry of stream.entries) {
+        const imgs = rows[entry.idx].images!;
+        const paths = imgs.map((im) => im.path).filter((p): p is string => Boolean(p));
+        if (prevPaths && paths.length === imgs.length && paths.every((p) => prevPaths!.has(p))) {
+          entry.keep.fill(false);
+          continue;
+        }
+        unique.push(entry);
+        prevPaths = paths.length ? new Set(paths) : undefined;
+      }
+      candidates = unique;
+    }
+    const pruneCount = epochPruneCount(candidates.length, stream.minKeep, HISTORY_RETENTION_EPOCH, tight);
+    for (let pos = 0; pos < pruneCount; pos++) {
+      candidates[pos].keep.fill(false);
+    }
+    if (stream.dedupPaths) {
+      const activePaths = new Set<string>();
+      for (let pos = pruneCount; pos < candidates.length; pos++) {
+        const entry = candidates[pos];
+        const m = rows[entry.idx];
+        m.images!.forEach((image, j) => {
+          entry.keep[j] = !(image.path && activePaths.has(image.path));
+        });
+        m.images!.forEach((image, j) => {
+          if (entry.keep[j] && image.path) activePaths.add(image.path);
+        });
+      }
+    }
+  }
+
+  if (tight && otherEntries.length > 2) {
+    for (let pos = 0; pos < otherEntries.length - 2; pos++) {
+      otherEntries[pos].keep.fill(false);
+    }
+  }
+
+  for (const entry of allEntries) {
+    if (entry.keep.every(Boolean)) continue;
+    const m = rows[entry.idx];
+    const parsed = entry.parsed;
     const valueImages = Array.isArray(parsed?.value.images) ? parsed.value.images : undefined;
-    const omitted = m.images
-      .map((image, j) => (!keep[j] ? (typeof valueImages?.[j]?.path === "string" && valueImages[j].path ? valueImages[j].path : image.path) : undefined))
+    const omitted = m.images!
+      .map((image, j) => {
+        if (entry.keep[j]) return undefined;
+        if (typeof valueImages?.[j]?.path === "string" && valueImages[j].path) return valueImages[j].path;
+        if (image.path) return image.path;
+        if (entry.kind === "read") {
+          return image.url || (image.blobId ? `sqlite:blob/${image.blobId}` : undefined);
+        }
+        return undefined;
+      })
       .filter((path, j, all): path is string => Boolean(path) && all.indexOf(path) === j);
-    const notice = chrome
-      ? `[截图已移出上下文：${omitted.join("，")}，保留的 images 引用仍可直接用于证据交付；需回看画面用 read 读回，看页面现状请重新截图]`
-      : appuse
-        ? `[桌面截图已移出上下文：${omitted.join("，")}，保留的 images 引用仍可直接用于证据交付；需回看画面用 read 或 appuse_recall 读回，看桌面现状请重新观察]`
-        : "Older tool images omitted from model view; original images/metadata remain archived.";
-    const preservedImages = keep.some(Boolean)
+    const notice =
+      entry.kind === "chrome"
+        ? `[截图已移出上下文：${omitted.join("，")}，保留的 images 引用仍可直接用于证据交付；需回看画面用 read 读回，看页面现状请重新截图]`
+        : entry.kind === "appuse"
+          ? `[桌面截图已移出上下文：${omitted.join("，")}，保留的 images 引用仍可直接用于证据交付；需回看画面用 read 或 appuse_recall 读回，看桌面现状请重新观察]`
+          : entry.kind === "read"
+            ? omitted.length
+              ? `[imagesOmitted: 读取图片已移出上下文（${omitted.join("，")}），原始文件保留，需要时可用 read 重新查看]`
+              : "[imagesOmitted: Older read images omitted from model view; original images/metadata remain archived.]"
+            : "Older tool images omitted from model view; original images/metadata remain archived.";
+    const preservedImages = entry.keep.some(Boolean)
       ? valueImages
       : valueImages?.map(compactImageRef).filter((ref): ref is Obj => Boolean(ref));
-    rows[i] = {
+    rows[entry.idx] = {
       ...m,
-      images: m.images.filter((_, j) => keep[j]),
+      images: m.images!.filter((_, j) => entry.keep[j]),
       text: parsed
         // Pixels leave the request payload, while compact evidence refs (url/path/snapshotId) remain citable in tool JSON.
         ? parsed.prefix + JSON.stringify({ ...parsed.value, images: preservedImages?.length ? preservedImages : undefined, imagesOmitted: notice })
-        : (m.text || "") + "\n[" + notice + "]",
+        : (m.text || "") + "\n" + (notice.startsWith("[") ? notice : "[" + notice + "]"),
     };
   }
   return rows;

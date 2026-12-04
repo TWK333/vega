@@ -503,11 +503,45 @@ func (b *browserBridge) releaseConnection(connection context.Context, retained .
 	}
 }
 
+const (
+	minCDPTimeout = 1 * time.Second
+	maxCDPTimeout = 25 * time.Second
+)
+
+func parseCDPTimeout(rawArgs json.RawMessage) (time.Duration, bool) {
+	if len(rawArgs) == 0 {
+		return 0, false
+	}
+	var opts struct {
+		TimeoutMs float64 `json:"timeoutMs"`
+	}
+	if json.Unmarshal(rawArgs, &opts) != nil || math.IsNaN(opts.TimeoutMs) || math.IsInf(opts.TimeoutMs, 0) || opts.TimeoutMs <= 0 {
+		return 0, false
+	}
+	d := time.Duration(math.Round(opts.TimeoutMs)) * time.Millisecond
+	if d < minCDPTimeout {
+		d = minCDPTimeout
+	} else if d > maxCDPTimeout {
+		d = maxCDPTimeout
+	}
+	return d, true
+}
+
 func browserOperationTimeout(op string) time.Duration {
+	return browserOperationTimeoutWithArgs(op, nil)
+}
+
+func browserOperationTimeoutWithArgs(op string, rawArgs json.RawMessage) time.Duration {
+	if op == "cdp" {
+		if custom, ok := parseCDPTimeout(rawArgs); ok {
+			return custom
+		}
+		return 10 * time.Second
+	}
 	switch op {
 	case "view", "act", "open", "new_tab", "goto", "reload", "eval", "download", "cookies_export", "cookies_import", "apply_storage":
 		return 25 * time.Second
-	case "cdp", "devtools", "debug", "select_tab", "close_tab", "back", "forward", "stop", "downloads", "cursor_hide", "reload_ext", "set_proxy":
+	case "devtools", "debug", "select_tab", "close_tab", "back", "forward", "stop", "downloads", "cursor_hide", "reload_ext", "set_proxy":
 		return 10 * time.Second
 	default:
 		return 3 * time.Second
@@ -604,7 +638,16 @@ func (b *browserBridge) execute(connection, ctx context.Context, j job) map[stri
 		b.mu.Unlock()
 		return failure("Unknown browser operation")
 	}
-	timeout := browserOperationTimeout(req.Operation)
+	if req.Operation == "eval" && len(req.Args) > 0 {
+		var evalOpts struct {
+			World string `json:"world"`
+		}
+		if json.Unmarshal(req.Args, &evalOpts) == nil && evalOpts.World != "" && evalOpts.World != "isolated" && evalOpts.World != "main" {
+			b.mu.Unlock()
+			return failure(`world 仅支持 "isolated" 或 "main"`)
+		}
+	}
+	timeout := browserOperationTimeoutWithArgs(req.Operation, req.Args)
 	command := &browserCommand{
 		ID: j.ID, Operation: req.Operation, Args: req.Args,
 		ExpiresAt: time.Now().Add(browserPickupWait + timeout).UnixMilli(),
@@ -753,6 +796,7 @@ func (b *browserBridge) serveWS(w http.ResponseWriter, r *http.Request) {
 	old := b.wsConns[clientID]
 	b.wsConns[clientID] = ws
 	b.recordPeerLocked(clientID, r.Header.Get("User-Agent"))
+	isHeadless := b.clients[clientID].headless
 	b.mu.Unlock()
 	if old != nil {
 		old.closeConn()
@@ -769,30 +813,41 @@ func (b *browserBridge) serveWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	_ = ws.sendJSON(map[string]any{
-		"type":    "hello",
-		"version": extensionVersion,
-		"runtime": embeddedPageRuntime,
+		"type":     "hello",
+		"version":  extensionVersion,
+		"runtime":  embeddedPageRuntime,
+		"headless": isHeadless,
 	})
 
-	for {
-		opcode, data, err := readWebSocketFrame(rw.Reader)
-		if err != nil {
-			return
-		}
+	handleControl := func(opcode byte, payload []byte) error {
 		switch opcode {
-		case 0x8:
-			return
 		case 0x9:
-			_ = ws.sendPong(data)
+			_ = ws.sendPong(payload)
 			b.mu.Lock()
 			if peer, exists := b.clients[clientID]; exists {
 				peer.lastAt = time.Now()
 				b.clients[clientID] = peer
 			}
 			b.mu.Unlock()
-			continue
 		case 0xA:
-			continue
+			b.mu.Lock()
+			if peer, exists := b.clients[clientID]; exists {
+				peer.lastAt = time.Now()
+				b.clients[clientID] = peer
+			}
+			b.mu.Unlock()
+		}
+		return nil
+	}
+
+	for {
+		opcode, data, err := readWebSocketMessage(rw.Reader, handleControl)
+		if err != nil {
+			return
+		}
+		switch opcode {
+		case 0x8:
+			return
 		case 0x1:
 		default:
 			continue

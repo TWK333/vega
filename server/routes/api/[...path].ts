@@ -54,7 +54,7 @@ import {
   sendStream,
   type H3Event,
 } from "h3";
-import { app, employeeLive } from "../../core/application";
+import { app, employeeLive, type Application } from "../../core/application";
 import { ended, type Employee, type Task } from "../../core/employee";
 import { ATTACHMENT_BYTES, safeFileName, storeAttachments, VIDEO_UPLOAD_MAX_BYTES } from "../../core/attachments";
 import { isVideoExtension, isVideoMime, sniffVideoBytes, videoMimeForPath } from "../../core/media";
@@ -75,6 +75,94 @@ import presets from "../../../shared/provider-presets.json";
 
 const PRESETS_ETAG = '"' + createHash("sha256").update(JSON.stringify(presets)).digest("base64url").slice(0, 16) + '"';
 const CLOUD_STREAM_CHUNK_BYTES = 4 << 20;
+const ADMIN_DRAIN_MAX_WAIT_MS = 30_000;
+
+export type DrainableEngine = Application["engine"] & {
+  beginDrain?: () => void;
+  isDraining?: () => boolean;
+  waitIdle?: (timeoutMs: number) => Promise<boolean>;
+};
+
+export async function healthStatus(
+  state: {
+    engine: Pick<DrainableEngine, "chrome" | "employee" | "isDraining">;
+    lockLost?: boolean;
+  },
+  opts?: {
+    readiness?: boolean;
+    cloud?: boolean;
+    cloudHealthy?: () => Promise<boolean>;
+  },
+): Promise<{
+  status: 200 | 503;
+  body: {
+    connected: boolean;
+    ready: boolean;
+    isolated?: true;
+    draining: boolean;
+    lockLost: boolean;
+  };
+}> {
+  const readiness = opts?.readiness === true;
+  const isCloud = opts?.cloud ?? cloudEnabled();
+  const draining = Boolean(state.engine.isDraining?.() || state.engine.employee.isDraining());
+  const lockLost = Boolean(state.lockLost);
+  if (isCloud) {
+    const checkCloud = opts?.cloudHealthy ?? cloudHealthy;
+    const executorReady = (await checkCloud()) === true;
+    const ready = executorReady && !draining && !lockLost;
+    const status: 200 | 503 = lockLost || (readiness && !ready) ? 503 : 200;
+    return {
+      status,
+      body: { connected: false, ready, isolated: true, draining, lockLost },
+    };
+  }
+  const connected = state.engine.chrome.bridge.status().connected;
+  const ready = !draining && !lockLost;
+  const status: 200 | 503 = lockLost || (readiness && !ready) ? 503 : 200;
+  return {
+    status,
+    body: { connected, ready, draining, lockLost },
+  };
+}
+
+export async function executeAdminDrain(
+  engine: Pick<DrainableEngine, "active" | "employee" | "beginDrain" | "waitIdle">,
+  rawWaitMs?: unknown,
+) {
+  engine.beginDrain?.();
+  engine.employee.beginDrain();
+  const parsed = Number(rawWaitMs ?? 0);
+  const waitMs = Number.isFinite(parsed)
+    ? Math.max(0, Math.min(ADMIN_DRAIN_MAX_WAIT_MS, Math.floor(parsed)))
+    : 0;
+  if (waitMs > 0) {
+    const deadline = Date.now() + waitMs;
+    const waitEngine = async () => {
+      const remaining = Math.max(0, deadline - Date.now());
+      if (typeof engine.waitIdle === "function") return await engine.waitIdle(remaining);
+      while (engine.active.size > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, Math.min(25, Math.max(1, deadline - Date.now()))));
+      }
+      return engine.active.size === 0;
+    };
+    await Promise.all([
+      waitEngine(),
+      engine.employee.waitIdle(Math.max(0, deadline - Date.now())),
+    ]);
+    const remaining = deadline - Date.now();
+    if (remaining > 0 && (engine.active.size > 0 || engine.employee.busyTotal() > 0)) {
+      await Promise.all([
+        waitEngine(),
+        engine.employee.waitIdle(remaining),
+      ]);
+    }
+  }
+  const activeTurns = engine.active.size;
+  const busyTasks = engine.employee.busyTotal();
+  const drained = activeTurns === 0 && busyTasks === 0;
+  return { ok: true, draining: true, drained, activeTurns, busyTasks };
+}
 
 function etagMatches(header: string | undefined, etag: string): boolean {
   if (!header) return false;
@@ -350,14 +438,19 @@ async function sessionRecord(engine: ReturnType<typeof app>["engine"], session: 
   };
 }
 export default defineEventHandler(async (event) => {
-  const { store, engine, auth } = app(),
+  const appState = app(),
+    { store, engine, auth } = appState,
     method = event.method,
     path = getRequestURL(event)
       .pathname.replace(/^\/api\/?/, "")
       .split("/")
       .filter(Boolean);
-  if (path[0] === "health")
-    return cloudEnabled() ? { connected: false, ready: await cloudHealthy() === true, isolated: true } : { connected: engine.chrome.bridge.status().connected, ready: true };
+  if (path[0] === "health") {
+    const readiness = getRequestURL(event).searchParams.get("ready") === "1";
+    const result = await healthStatus(appState, { readiness });
+    if (result.status !== 200) setResponseStatus(event, result.status);
+    return result.body;
+  }
   if (["auth", "users"].includes(path[0])) {
     if (path[0] === "auth" && path[1] === "me" && method === "GET" && getRequestURL(event).searchParams.get("bootstrap") === "1") {
       const me = (await authRoute(event, path)) as any;
@@ -530,8 +623,17 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 404, statusMessage: "Not found" });
   }
   try {
-    if (["config", "providers", "skills", "employee"].includes(path[0]))
+    if (["config", "providers", "skills", "employee", "admin"].includes(path[0]))
       check(user.role === "admin", 403, "Administrator permission required");
+    if (path[0] === "admin") {
+      if (path[1] === "drain" && path.length === 2) {
+        check(method === "POST", 405, "POST required");
+        setHeader(event, "Cache-Control", "no-store");
+        const rawWaitMs = a.waitMs !== undefined ? a.waitMs : getRequestURL(event).searchParams.get("waitMs") ?? undefined;
+        return await executeAdminDrain(engine as DrainableEngine, rawWaitMs);
+      }
+      check(false, 404, "Admin route not found");
+    }
     if (path[0] === "container-directory" && path.length === 1) {
       check(method === "GET", 405, "GET required");
       setHeader(event, "Cache-Control", "no-store");

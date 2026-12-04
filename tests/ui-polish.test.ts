@@ -33,6 +33,7 @@ import {
   buildCascadeAttribution,
   buildSassCompileCommand,
   captureElement,
+  evalBounded,
   inspectStyles,
   runSpecCheck,
   runStylePatch,
@@ -47,9 +48,11 @@ import {
 } from "../server/core/ui-spec";
 import {
   UiSnapshotManager,
+  buildSnapshotCaptureExpression,
   materializeSnapshotBundle,
   rewriteCssUrls,
   rewriteHtmlAssetUrls,
+  runSnapshotSandbox,
 } from "../server/core/ui-snapshot-sandbox";
 import { Redactor } from "../server/core/util";
 import { agentPhases, phaseIndex } from "../web/src/agent-phases.js";
@@ -622,7 +625,7 @@ test("ui_polish_agent: prompt, dual evidence extraction, session-export tracker,
   }
   // Coordinator routing rules must broadly cover general UI/CSS/layout tasks (not narrowed to "1:1") and exclude browser_agent overlap
   assert.ok(EMPLOYEE_SCENE_RULES.includes("不用于前端样式/CSS 排查"));
-  assert.ok(EMPLOYEE_SCENE_RULES.includes("与主控共享同一工作区、任务文件目录及 /tmp"));
+  assert.ok(EMPLOYEE_SCENE_RULES.includes("与主控共享同一工作区、任务文件目录及 $TMPDIR"));
   assert.ok(!EMPLOYEE_SCENE_RULES.includes("1:1"), "routing rule should stay general-purpose without narrowing to 1:1 wording");
   assert.ok(EMPLOYEE_DECISION_RULES.includes("ui_polish_agent"));
 
@@ -931,7 +934,8 @@ test("P1 ui_inspect_styles & ui_spec_check: zero-domain light batch path, single
     assert.equal(calls.filter((c) => c.method === "CSS.disable").length, 1, "must disable CSS domain when no CDP patch is active");
     assert.equal(calls.filter((c) => c.method === "DOM.disable").length, 1, "must disable DOM domain when no CDP patch is active");
 
-    // When a CDP live stylesheet patch IS active, CSS.disable/DOM.disable must be skipped so the live patch is preserved.
+    // When a CDP live stylesheet patch IS active, CSS.disable must be skipped so Blink's CSS.createStyleSheet patch survives,
+    // while DOM.disable MUST still run immediately to stop DOM mutation event storms on heavy pages.
     calls.length = 0;
     await runSpecCheck(
       chrome,
@@ -954,10 +958,35 @@ test("P1 ui_inspect_styles & ui_spec_check: zero-domain light batch path, single
     assert.equal(calls.filter((c) => c.method === "CSS.enable").length, 1, "multi-item spec check shares one CSS.enable");
     assert.equal(calls.filter((c) => c.method === "DOM.getDocument").length, 1, "multi-item spec check shares one DOM.getDocument");
     assert.equal(calls.filter((c) => c.method === "CSS.disable").length, 0, "must preserve CSS domain when CDP patch is active");
-    assert.equal(calls.filter((c) => c.method === "DOM.disable").length, 0, "must preserve DOM domain when CDP patch is active");
+    assert.equal(calls.filter((c) => c.method === "DOM.disable").length, 1, "must disable DOM domain even when CDP patch is active to halt mutation event storms");
   }
 
-  // 3. CDP timeout fails fast on the very first call (never swallows DOM.enable/CSS.enable timeouts into 4x10s=40s)
+  // 3. Batch selectors default includeCascade=false (zero DOM/CSS domains) while single selector defaults includeCascade=true
+  {
+    const { chrome, calls } = makeChrome((method) => {
+      if (method === "Runtime.evaluate") {
+        return {
+          result: {
+            value: [
+              { found: true, matchCount: 1, visible: true, rect: { x: 0, y: 0, width: 100, height: 40 }, computedStyles: { height: "40px" }, inlineStyles: {} },
+              { found: true, matchCount: 1, visible: true, rect: { x: 0, y: 40, width: 100, height: 40 }, computedStyles: { height: "40px" }, inlineStyles: {} },
+            ],
+          },
+        };
+      }
+      return {};
+    });
+    const batchDefault: any = await inspectStyles(
+      chrome,
+      session,
+      { selectors: [".row-a", ".row-b"], includeHealthAudit: false },
+      new AbortController().signal,
+    );
+    assert.equal(batchDefault.items.length, 2);
+    assert.deepEqual(calls.map((c) => c.method), ["Runtime.evaluate"], "batch selectors must default includeCascade=false");
+  }
+
+  // 4. CDP timeout fails fast on the very first call (never swallows DOM.enable/CSS.enable timeouts into 4x10s=40s)
   {
     const { chrome, calls } = makeChrome((method) => {
       throw Error(`${method}: Chrome 调试命令响应超时；结果可能已执行，请先观察，不要重放动作`);
@@ -975,5 +1004,225 @@ test("P1 ui_inspect_styles & ui_spec_check: zero-domain light batch path, single
       ["DOM.enable"],
       "timeout on DOM.enable must fail immediately without cascading into CSS.enable / DOM.getDocument / disable",
     );
+  }
+});
+
+test("ui_capture_element: visible-element querySelectorAll fallback skips 0x0 hidden charts, honors index/visibleOnly, and disables DOM domain", async () => {
+  const pngChart = await makeTestPng(300, 120, (buf, w, h) => fillRect(buf, w, h, 0, 0, w, h, [37, 99, 235, 255]));
+  const cdpCalls: { method: string; params: any }[] = [];
+
+  const mockChrome: any = {
+    activeTabs: new Map([["s-vis", "T1"]]),
+    tabOwners: new Map(),
+    snapshots: new Map(),
+    visualGate: { run: async (fn: () => Promise<any>) => await fn() },
+    bridge: {
+      hideCursor: () => {},
+      request: async (op: string) =>
+        op === "tabs" ? { tabs: [{ tag: "T1", url: "https://dev.example.com/charts", title: "Charts", active: true }] } : {},
+    },
+    claimTab: async () => {},
+    cdp: async (_tab: string, method: string, params: any) => {
+      cdpCalls.push({ method, params });
+      if (method === "Page.getLayoutMetrics") {
+        return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 1440, clientHeight: 900 } };
+      }
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelectorAll") return { nodeIds: [101, 102, 103] };
+      if (method === "DOM.getBoxModel") {
+        if (params.nodeId === 101) throw Error("Could not compute box model."); // display:none hidden tab
+        if (params.nodeId === 102) return { model: { border: [20, 40, 320, 40, 320, 160, 20, 160] } }; // 300x120 visible #0
+        if (params.nodeId === 103) return { model: { border: [20, 200, 320, 200, 320, 320, 20, 320] } }; // 300x120 visible #1
+      }
+      if (method === "Page.captureScreenshot") return { data: pngChart.toString("base64") };
+      return {};
+    },
+    store: {
+      files: {
+        write: async (_session: any, name: string) => `/data/files/${name}`,
+        url: (p: string) => `/api/files${p}`,
+      },
+    },
+  };
+
+  const session: any = { id: "s-vis", ownerId: "u1" };
+  // Default index=0, visibleOnly=true skips hidden nodeId 101 and picks nodeId 102 (DOM index 1)
+  const firstVis = await captureElement(
+    mockChrome,
+    session,
+    { selector: "[_echarts_instance_]", scale: 1 },
+    new AbortController().signal,
+    undefined,
+    { hasActiveCdpPatch: () => true },
+  );
+  assert.equal(firstVis.value.cssRect.y, 40);
+  assert.equal(firstVis.value.matchCount, 3);
+  assert.equal(firstVis.value.matchedIndex, 1);
+  assert.equal(cdpCalls.filter((c) => c.method === "DOM.disable").length, 1, "DOM.disable must run even with active CDP patch");
+
+  // index=1 picks the second visible chart (nodeId 103, DOM index 2)
+  cdpCalls.length = 0;
+  const secondVis = await captureElement(
+    mockChrome,
+    session,
+    { selector: "[_echarts_instance_]", index: 1, scale: 1 },
+    new AbortController().signal,
+  );
+  assert.equal(secondVis.value.cssRect.y, 200);
+  assert.equal(secondVis.value.matchedIndex, 2);
+});
+
+test("evalBounded forwards extended timeoutMs cleanly and UiPatchRegistry disables DOM on apply & CSS on clear", async () => {
+  const cdpCalls: { method: string; params: any; timeoutMs?: number }[] = [];
+  const mockChrome: any = {
+    cdp: async (_tab: string, method: string, params: any, _sid: any, _sig: any, timeoutMs?: number) => {
+      cdpCalls.push({ method, params, timeoutMs });
+      if (method === "Runtime.evaluate") return { result: { value: { ok: true } } };
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "f1" } } };
+      if (method === "CSS.createStyleSheet") return { styleSheetId: "ss-1" };
+      return {};
+    },
+  };
+
+  const val = await evalBounded(mockChrome, "T1", "({ ok: true })", new AbortController().signal, 15000);
+  assert.deepEqual(val, { ok: true });
+  assert.equal(cdpCalls[0].params.timeout, 15000);
+  assert.ok((cdpCalls[0].timeoutMs ?? 0) >= 15000 && (cdpCalls[0].timeoutMs ?? 0) <= 25000);
+
+  cdpCalls.length = 0;
+  const reg = new UiPatchRegistry();
+  await reg.apply({
+    sessionId: "s-dom-clean",
+    chrome: mockChrome,
+    tabTag: "T1",
+    patchId: "p1",
+    css: ".x { color: red; }",
+    signal: new AbortController().signal,
+  });
+  assert.equal(cdpCalls.filter((c) => c.method === "DOM.disable").length, 1, "apply must disable DOM immediately after creating CDP stylesheet");
+  assert.equal(cdpCalls.filter((c) => c.method === "CSS.disable").length, 0, "apply must keep CSS enabled while patch is active");
+
+  cdpCalls.length = 0;
+  await reg.clear({ sessionId: "s-dom-clean", tabTag: "T1" });
+  assert.equal(cdpCalls.filter((c) => c.method === "CSS.disable").length, 1, "clear must disable CSS once no CDP patches remain on tab");
+});
+
+test("ui_snapshot_sandbox: uses 'open' op, passes timeoutMs=15000, and replaces tainted canvases via host CDP captureScreenshot", async () => {
+  const canvasPng = await makeTestPng(200, 100, (buf, w, h) => {
+    fillRect(buf, w, h, 0, 0, w, h, [255, 255, 255, 255]);
+    fillRect(buf, w, h, 20, 20, 160, 60, [220, 38, 38, 255]);
+  });
+
+  // Verify generated capture expression records tainted canvases metadata
+  const captureExpr = buildSnapshotCaptureExpression({ freezeCanvases: true });
+  assert.match(captureExpr, /data-vega-tainted-id/);
+  assert.match(captureExpr, /taintedCanvases/);
+
+  const tempDir = await mkdtemp(join(tmpdir(), "vega-tainted-sandbox-"));
+  const manager = new UiSnapshotManager();
+  const bridgeOps: { op: string; args: any }[] = [];
+  const cdpCalls: { method: string; params: any; timeoutMs?: number }[] = [];
+
+  const mockChrome: any = {
+    activeTabs: new Map([["s-sb", "T1"]]),
+    tabOwners: new Map(),
+    snapshots: new Map(),
+    visualGate: { run: async (fn: () => Promise<any>) => await fn() },
+    claimTab: async () => {},
+    bridge: {
+      hideCursor: () => {},
+      request: async (op: string, args: any) => {
+        bridgeOps.push({ op, args });
+        if (op === "tabs") return { tabs: [{ tag: "T1", url: "https://dev.example.com/chart", title: "Chart", active: true }] };
+        if (op === "open") return { tabTag: "T-SANDBOX" };
+        if (op === "cookies_export") return { cookies: [] };
+        throw Error("unexpected bridge op: " + op);
+      },
+    },
+    cdp: async (_tab: string, method: string, params: any, _sid: any, _sig: any, timeoutMs?: number) => {
+      cdpCalls.push({ method, params, timeoutMs });
+      if (method === "Runtime.evaluate") {
+        return {
+          result: {
+            value: {
+              url: "https://dev.example.com/chart",
+              title: "Chart",
+              charset: "utf-8",
+              viewport: { width: 1280, height: 800, dpr: 2 },
+              htmlAttrs: { lang: "en" },
+              bodyAttrs: {},
+              rootCssVars: "",
+              bodyHtml: '<div class="chart-wrap"><canvas class="echarts-canvas" data-vega-canvas-tainted="1" data-vega-tainted-id="vega-tc-0"></canvas></div>',
+              sheets: [{ kind: "inline", href: "", text: ".chart-wrap { padding: 8px; }" }],
+              assetUrls: [],
+              canvasesFrozen: 0,
+              taintedCanvases: [
+                {
+                  id: "vega-tc-0",
+                  index: 0,
+                  selector: "canvas.echarts-canvas[0]",
+                  rect: { x: 40, y: 120, width: 200, height: 100 },
+                  docRect: { x: 40, y: 320, width: 200, height: 100 },
+                  className: "echarts-canvas",
+                  style: "border-radius: 4px;",
+                  display: "block",
+                },
+              ],
+              scriptsStripped: 2,
+              warnings: [],
+            },
+          },
+        };
+      }
+      if (method === "Page.captureScreenshot") {
+        return { data: canvasPng.toString("base64") };
+      }
+      return {};
+    },
+    store: {
+      files: {
+        dir: () => tempDir,
+      },
+    },
+  };
+
+  try {
+    const res: any = await runSnapshotSandbox(
+      manager,
+      mockChrome,
+      { id: "s-sb", ownerId: "u1" } as any,
+      { op: "capture", open: true },
+      { cwd: tempDir, isWindows: false, readText: async () => "", runCommand: async () => ({ output: "", exitCode: 0 }) },
+      new AbortController().signal,
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.sandboxTabTag, "T-SANDBOX");
+    assert.equal(res.stats.canvasesFrozen, 1, "tainted canvas captured via CDP must count as frozen");
+    assert.ok(bridgeOps.some((b) => b.op === "open"), "must use 'open' bridge op, not broken 'open_tab'");
+    assert.ok(!bridgeOps.some((b) => b.op === "open_tab"), "must never call 'open_tab'");
+
+    const evalCall = cdpCalls.find((c) => c.method === "Runtime.evaluate");
+    assert.equal(evalCall?.timeoutMs, 15000, "snapshot capture must pass timeoutMs=15000");
+
+    const shotCall = cdpCalls.find((c) => c.method === "Page.captureScreenshot");
+    assert.ok(shotCall, "must capture tainted canvas via CDP Page.captureScreenshot");
+    assert.equal(shotCall!.params.format, "png");
+    assert.equal(shotCall!.params.fromSurface, true);
+    assert.equal(shotCall!.params.clip.x, 40);
+    assert.equal(shotCall!.params.clip.y, 320);
+    assert.equal(shotCall!.params.clip.width, 200);
+    assert.equal(shotCall!.params.clip.height, 100);
+
+    const html = await readFile(join(res.dir, "index.html"), "utf8");
+    assert.match(html, /src="\.\/assets\/vega-tc-0\.png"/, "index.html must embed captured tainted canvas PNG");
+    assert.match(html, /data-vega-frozen-canvas="1"/);
+    assert.doesNotMatch(html, /data-vega-canvas-tainted="1"/, "blank tainted canvas must be replaced with frozen img");
+
+    const savedPng = await readFile(join(res.dir, "assets", "vega-tc-0.png"));
+    assert.deepEqual(savedPng, canvasPng);
+  } finally {
+    await manager.close();
+    await rm(tempDir, { recursive: true, force: true });
   }
 });

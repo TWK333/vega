@@ -60,7 +60,12 @@ export const estimate = (v: any): number => {
     if (
       typeof v.mime === "string" &&
       v.mime.startsWith("image/") &&
-      typeof v.data === "string"
+      (typeof v.data === "string" ||
+        typeof v.path === "string" ||
+        typeof v.blobId === "string" ||
+        typeof v.url === "string") &&
+      typeof v.note !== "string" &&
+      typeof v.size !== "number"
     )
       return 1600;
     const isRedactedThinking = v.type === "redacted_thinking";
@@ -106,6 +111,12 @@ export const sinceNewSession = (rows: Message[]) => {
 };
 const visibleMessages = (rows: readonly Readonly<Message>[]) =>
   sinceNewSession(rows as Message[]).filter((m) => !(m.notice && m.newTask));
+export const ACP_NUDGE_CAP_TOKENS = 160_000;
+export const ACP_STRONG_NUDGE_CAP_TOKENS = 240_000;
+export const ACP_AUTO_COMPACT_CAP_TOKENS = 240_000;
+export const ACP_EMERGENCY_CAP_TOKENS = 320_000;
+export const ACP_EMERGENCY_TARGET_CAP_TOKENS = 240_000;
+
 export class Context {
   window = 200000;
   reserved = 32000;
@@ -564,10 +575,26 @@ export class Context {
     flush();
     return out;
   }
+  nudgeAtTokens() {
+    return Math.min(this.window * 0.45, ACP_NUDGE_CAP_TOKENS);
+  }
+  strongNudgeAtTokens() {
+    return Math.min(this.window * 0.75, ACP_STRONG_NUDGE_CAP_TOKENS);
+  }
+  autoCompactAtTokens() {
+    return Math.min(this.window * 0.85, this.window - this.reserved, ACP_AUTO_COMPACT_CAP_TOKENS);
+  }
+  emergencyAtTokens() {
+    return Math.min(this.window * 0.92, this.window - this.reserved - 256, ACP_EMERGENCY_CAP_TOKENS);
+  }
+  emergencyTargetTokens() {
+    return Math.min(this.window * 0.75, ACP_EMERGENCY_TARGET_CAP_TOKENS);
+  }
   async nudge() {
-    const used = await this.promptTokens(), ratio = used / this.window, s = await this.state();
+    const used = await this.promptTokens(), ratio = used / this.window, s = await this.state(),
+      nudgeAt = this.nudgeAtTokens(), strongAt = this.strongNudgeAtTokens();
     // Far from pressure, avoid walking the archive for ranges/tier groups on every tool round.
-    if (ratio < 0.45 && !s.nudgeShown && !s.shownByTier.some(Boolean)) {
+    if (used < nudgeAt && !s.nudgeShown && !s.shownByTier.some(Boolean)) {
       if (!s.baseline || used < s.baseline) { s.baseline = used; await this.save(s); }
       return;
     }
@@ -579,18 +606,18 @@ export class Context {
       ],
       reference = s.nudgeShown || s.baseline || used,
       floor = 22500,
-      benefit = Math.max(5000, this.window / 100),
+      benefit = Math.max(5000, Math.min(this.window / 100, 10000)),
       first =
         !s.nudgeShown &&
         !s.baseline &&
-        ratio >= 0.45 &&
+        used >= nudgeAt &&
         Math.max(...pending) >= 50000,
       growth = first || used - reference >= floor,
       cadence = (tier: number) =>
         !s.shownByTier[tier] || used - s.shownByTier[tier] >= floor;
     let tier = 0;
-    if (this.overhead + this.reserved < this.window && ratio >= 0.45) {
-      if (ratio >= 0.75) {
+    if (this.overhead + this.reserved < this.window && used >= nudgeAt) {
+      if (used >= strongAt) {
         const max = Math.max(...pending);
         if (max >= benefit) tier = pending.indexOf(max) + 1;
       } else if (growth) {
@@ -622,7 +649,7 @@ export class Context {
             .slice(0, 6)
             .sort((a, b) => a.start - b.start)
         : groups[tier - 2];
-    return `<context-budget>\nContext is at ${Math.round(ratio * 100)}% (~${used}/${this.window} tokens). ${ratio >= 0.75 ? "Compress NOW before the window overflows." : "Compress finished work before it grows."}\n${tier === 1 ? "Finished ranges outside the protected tail:" : `Raw history is already compact; distill adjacent tier-${tier - 1} blocks into tier-${tier}:`}\n${ranges.map((r) => `- ${r.startRef}..${r.endRef} (~${r.tokens} tokens)`).join("\n")}\nUse compress with a self-contained summary; preserve requirements, decisions, paths, results and pending work.\n</context-budget>`;
+    return `<context-budget>\nContext is at ${Math.round(ratio * 100)}% (~${used}/${this.window} tokens${strongAt < this.window * 0.75 ? `; budget cap ${strongAt}` : ""}). ${used >= strongAt ? "Compress NOW before the window overflows." : "Compress finished work before it grows."}\n${tier === 1 ? "Finished ranges outside the protected tail:" : `Raw history is already compact; distill adjacent tier-${tier - 1} blocks into tier-${tier}:`}\n${ranges.map((r) => `- ${r.startRef}..${r.endRef} (~${r.tokens} tokens)`).join("\n")}\nUse compress with a self-contained summary; preserve requirements, decisions, paths, results and pending work.\n</context-budget>`;
   }
   sketch(m: Message) {
     const text = m.text || "";
@@ -633,9 +660,12 @@ export class Context {
     const s = await this.state();
     if (s.trimImages) return false;
     const before = await this.promptView();
+    const beforeImages = before.reduce((n, m) => n + (m.images?.length || 0), 0);
     s.trimImages = true;
     await this.save(s);
-    if (estimate(await this.promptView()) >= estimate(before)) {
+    const after = await this.promptView();
+    const afterImages = after.reduce((n, m) => n + (m.images?.length || 0), 0);
+    if (afterImages >= beforeImages && estimate(after) >= estimate(before)) {
       s.trimImages = false;
       await this.save(s);
       return false;
@@ -649,7 +679,7 @@ export class Context {
   ) {
     const rows = await this.messages(),
       used = await this.promptTokens(),
-      target = this.window * 0.75,
+      target = this.emergencyTargetTokens(),
       need = force ? Math.max(used - target, used / 4) : used - target;
     const receipt: Obj = {
       status: "noop",
@@ -816,10 +846,7 @@ export class Context {
     return receipt;
   }
   async shouldEmergency() {
-    return (
-      await this.promptTokens() >=
-      Math.min(this.window * 0.92, this.window - this.reserved - 256)
-    );
+    return (await this.promptTokens()) >= this.emergencyAtTokens();
   }
   /**
    * Context budget for UIs and tools. Messages are append-only, so the result is cached per session and keyed by
@@ -875,11 +902,8 @@ export class Context {
       fixedTokens: this.overhead,
       calibration: s.calibration,
       lastActualUsage: s.lastUsage,
-      nudgeAtTokens: this.window * 0.45,
-      emergencyTruncationAtTokens: Math.min(
-        this.window * 0.92,
-        this.window - this.reserved - 256,
-      ),
+      nudgeAtTokens: this.nudgeAtTokens(),
+      emergencyTruncationAtTokens: this.emergencyAtTokens(),
       generation: s.generation,
       blocks: (await this.live(rows)).map(({ summary, hash, children, ...f }) => ({
         ...f,
@@ -917,8 +941,8 @@ export class Context {
     const inputBudgetExhausted = this.window > 0 && this.overhead + this.reserved >= this.window;
     const triggerTokens =
       this.mode === "acp"
-        ? Math.min(this.window * 0.92, this.window - this.reserved - 256)
-        : Math.min(this.window * 0.85, this.window - this.reserved);
+        ? this.emergencyAtTokens()
+        : this.autoCompactAtTokens();
     return {
       estimated: status.estimated,
       method: status.method,

@@ -7,6 +7,39 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { apiAddress, connected } from "./healthcheck.mjs";
 
+export const DEFAULT_SHUTDOWN_GRACE_MS = 25000;
+export const DEFAULT_NITRO_SHUTDOWN_TIMEOUT_MS = 10000;
+
+export function shutdownGraceMs(env = process.env) {
+  const raw = env.VEGA_SHUTDOWN_GRACE_MS?.trim();
+  if (!raw) return DEFAULT_SHUTDOWN_GRACE_MS;
+  const parsed = Math.floor(Number(raw));
+  return Number.isFinite(parsed) && parsed >= 1000 ? parsed : DEFAULT_SHUTDOWN_GRACE_MS;
+}
+
+export function nitroShutdownTimeout(env = process.env) {
+  const explicit = env.NITRO_SHUTDOWN_TIMEOUT?.trim();
+  if (explicit) {
+    const parsed = Math.floor(Number(explicit));
+    if (Number.isFinite(parsed) && parsed > 0) return String(parsed);
+  }
+  const graceMs = shutdownGraceMs(env);
+  // Keep Nitro's timeout strictly shorter than start.mjs's SIGKILL timer (at most half so HTTP drain + close hook fit).
+  return String(Math.min(DEFAULT_NITRO_SHUTDOWN_TIMEOUT_MS, Math.max(1000, Math.floor(graceMs / 2))));
+}
+
+export function superviseEnvironment(env = process.env) {
+  return {
+    ...env,
+    NITRO_HOST: "0.0.0.0",
+    NITRO_SHUTDOWN_TIMEOUT: nitroShutdownTimeout(env),
+    VEGA_CHROME_PORT: "47753",
+    VEGA_BROWSER_MODE: "isolated",
+    VEGA_CHROMIUM_EXTERNAL: "1",
+    ...(env.VEGA_DB?.trim() ? {} : { VEGA_DB: "/data/vega.db" }),
+  };
+}
+
 export function chromiumArguments(profile, extension, sandbox = "0") {
   if (!["0", "1"].includes(sandbox))
     throw Error("VEGA_CHROMIUM_NO_SANDBOX must be 0 or 1");
@@ -37,14 +70,8 @@ export async function supervise() {
     throw Error("This launcher is for the Linux Docker image");
   process.umask(0o077);
   const app = fileURLToPath(new URL("../", import.meta.url));
-  const env = {
-    ...process.env,
-    NITRO_HOST: "0.0.0.0",
-    VEGA_CHROME_PORT: "47753",
-    VEGA_BROWSER_MODE: "isolated",
-    VEGA_CHROMIUM_EXTERNAL: "1",
-    ...(process.env.VEGA_DB?.trim() ? {} : { VEGA_DB: "/data/vega.db" }),
-  };
+  const env = superviseEnvironment(process.env);
+  const graceMs = shutdownGraceMs(env);
   const address = apiAddress(env);
   const profile = "/data/chromium",
     extension = join(app, "extension");
@@ -171,7 +198,7 @@ export async function supervise() {
             process.kill(-child.pid, "SIGKILL");
           } catch {}
         }
-    }, 10000);
+    }, graceMs);
     try {
       await Promise.all(children.map((child) => child.done));
     } finally {

@@ -48,6 +48,26 @@ export type SseOptions = {
 /** Formats one JSON value into a wire-ready SSE frame so broadcasts can serialize once and reuse across channels. */
 export const sseFrame = (value: unknown) => "data: " + JSON.stringify(value) + "\n\n";
 
+/** All currently open SSE channels in this process so graceful shutdown can close every stream before Nitro blocks. */
+const activeChannels = new Set<SseChannel>();
+
+/** Returns the number of currently active SSE channels across all hubs. */
+export function activeSseChannelCount() {
+  return activeChannels.size;
+}
+
+/**
+ * Emits a `retry:` reconnect hint and closes every active SSE channel in the process.
+ * Called on pre-shutdown SIGTERM/SIGINT before Nitro's http-graceful-shutdown blocks waiting for SSE responses.
+ */
+export function closeAllForShutdown(retryMs = 2000, code = 1001, reason = "服务停止"): number {
+  const channels = [...activeChannels];
+  for (const channel of channels) {
+    channel.closeForShutdown(retryMs, code, reason);
+  }
+  return channels.length;
+}
+
 export class SseChannel {
   id = randomBytes(16).toString("base64url");
   lanes = new Map<number, Lane>();
@@ -71,6 +91,7 @@ export class SseChannel {
     const lane: Lane = { index, sink, keepalive: setInterval(() => this.beat(lane), KEEPALIVE_MS) };
     lane.keepalive.unref?.();
     this.lanes.set(index, lane);
+    activeChannels.add(this);
     sink.onclose(() => this.detach(index));
     if (index === 0) {
       // Last-resort liveness for peers that never close cleanly; the peer also reconnects on silence.
@@ -161,22 +182,35 @@ export class SseChannel {
     if (!lane) return;
     this.lanes.delete(index);
     clearInterval(lane.keepalive);
+    if (this.lanes.size === 0) activeChannels.delete(this);
     if (index !== 0) return;
     clearInterval(this.pruner);
     this.pruner = undefined;
     this.options.ongone?.();
   }
   /** Ends the channel; every lane gets the same final event so the peer knows why not to reconnect blindly. */
-  close(code: number, reason: string) {
+  close(code: number, reason: string, options?: { retryMs?: number }) {
     const lanes = [...this.lanes.values()];
-    if (!lanes.length) return;
-    const text = sseFrame({ type: "closed", code, reason });
+    if (!lanes.length) {
+      activeChannels.delete(this);
+      return;
+    }
+    const retry =
+      typeof options?.retryMs === "number" && Number.isFinite(options.retryMs) && options.retryMs >= 0
+        ? `retry: ${Math.floor(options.retryMs)}\n\n`
+        : "";
+    const text = retry + sseFrame({ type: "closed", code, reason });
     for (const lane of lanes) {
       if (lane.index === 0) this.controlFrame(text);
       else lane.sink.write(text);
       this.detach(lane.index);
       lane.sink.end();
     }
+    activeChannels.delete(this);
+  }
+  /** Ends every lane with an SSE `retry:` reconnect hint so clients back off cleanly during server restarts. */
+  closeForShutdown(retryMs = 2000, code = 1001, reason = "服务停止") {
+    this.close(code, reason, { retryMs });
   }
 }
 
@@ -209,6 +243,16 @@ export class SseChannels {
   }
   get size() {
     return this.entries.size;
+  }
+  /** Ends every live channel owned by this hub. */
+  closeAll(code = 1001, reason = "服务停止", options?: { retryMs?: number }) {
+    for (const { channel } of [...this.entries.values()]) {
+      channel.close(code, reason, options);
+    }
+  }
+  /** Emits an SSE `retry:` hint and ends every live channel owned by this hub for graceful shutdown. */
+  closeAllForShutdown(retryMs = 2000, code = 1001, reason = "服务停止") {
+    this.closeAll(code, reason, { retryMs });
   }
 }
 

@@ -10,6 +10,7 @@ import type { Chrome, TabHooks } from "./chrome";
 import type { Session } from "./store";
 import {
   evaluateDesignSpec,
+  parseCssColor,
   parseFigmaToDesignSpec,
   toKebabCase,
   type DesignSpec,
@@ -143,29 +144,63 @@ function quadToRect(quad: unknown): { x: number; y: number; width: number; heigh
   };
 }
 
-/** Tiny bounded Runtime.evaluate helper (never hangs on heavy pages). */
-async function evalBounded<T = any>(
+/** Send a CDP command while honoring optional caller-specified timeoutMs (clamped [1000, 25000]) via Chrome.cdp. */
+export async function sendCdp(
+  chrome: Chrome,
+  tabTag: string,
+  method: string,
+  params: Obj,
+  signal: AbortSignal,
+  timeoutMs?: number,
+): Promise<any> {
+  if (timeoutMs !== undefined) {
+    const clamped = Math.max(1000, Math.min(25000, Math.round(timeoutMs)));
+    return await chrome.cdp(tabTag, method, params, undefined, signal, clamped);
+  }
+  return await chrome.cdp(tabTag, method, params, undefined, signal);
+}
+
+export type EvalBoundedOptions = {
+  timeoutMs?: number;
+  awaitPromise?: boolean;
+  graceMs?: number;
+};
+
+/** Bounded Runtime.evaluate helper supporting configurable timeouts up to 25s without prematurely cutting off extended calls. */
+export async function evalBounded<T = any>(
   chrome: Chrome,
   tabTag: string,
   expression: string,
   signal: AbortSignal,
-  timeoutMs = 4000,
+  timeoutOrOpts: number | EvalBoundedOptions = 4000,
 ): Promise<T> {
+  const opts = typeof timeoutOrOpts === "number" ? { timeoutMs: timeoutOrOpts } : timeoutOrOpts || {};
+  const rawTimeout = opts.timeoutMs === undefined ? 4000 : Number(opts.timeoutMs);
+  const timeoutMs = Math.max(500, Math.min(25000, Number.isFinite(rawTimeout) ? Math.round(rawTimeout) : 4000));
+  const awaitPromise = Boolean(opts.awaitPromise);
+  const defaultGrace = Math.min(2000, Math.max(500, Math.round(timeoutMs * 0.15)));
+  const graceMs = opts.graceMs === undefined
+    ? defaultGrace
+    : Math.max(250, Math.min(5000, Math.round(Number(opts.graceMs) || defaultGrace)));
+  const bridgeTimeoutMs = Math.min(25000, timeoutMs + graceMs);
+  const localAbortMs = Math.max(timeoutMs + graceMs, bridgeTimeoutMs + 500);
+
   const local = new AbortController();
   const active = AbortSignal.any([signal, local.signal]);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const req = chrome.cdp(
+    const req = sendCdp(
+      chrome,
       tabTag,
       "Runtime.evaluate",
       {
         expression,
         returnByValue: true,
-        awaitPromise: false,
+        awaitPromise,
         timeout: timeoutMs,
       },
-      undefined,
       active,
+      timeoutMs > 8500 ? bridgeTimeoutMs : undefined,
     );
     const res = await Promise.race([
       req,
@@ -173,7 +208,7 @@ async function evalBounded<T = any>(
         timer = setTimeout(() => {
           local.abort();
           reject(Error(`轻量页面探测超过 ${timeoutMs}ms 超时（重页面主线程繁忙，建议用 ui_snapshot_sandbox 抓离线快照后再调样式）`));
-        }, timeoutMs + 500);
+        }, localAbortMs);
       }),
     ]);
     assert(!res?.exceptionDetails, res?.exceptionDetails?.exception?.description || res?.exceptionDetails?.text || "Runtime.evaluate failed");
@@ -214,15 +249,21 @@ async function enableCdpDomain(
   }
 }
 
-/** Disable leaked DOM/CSS domains after inspection unless a CDP live stylesheet patch depends on them or the tab already timed out. */
+/**
+ * Disable DOM/CSS CDP domains promptly after inspection to stop heavy-page mutation event storms.
+ * Note: In Chromium Blink, `CSS.disable()` clears inspector stylesheets created via
+ * `CSS.createStyleSheet()`, so `CSS.disable` is skipped ONLY while a `cdp_stylesheet` patch is
+ * active on that tab. `DOM.disable()` is always safe to call immediately to halt DOM mutation
+ * event streaming while preserving active inspector stylesheets.
+ */
 async function cleanupCdpDomains(
   chrome: Chrome,
   tabTag: string,
-  opts: { css?: boolean; dom?: boolean; skip?: boolean },
+  opts: { css?: boolean; dom?: boolean; skip?: boolean; preserveCssForPatch?: boolean },
   signal: AbortSignal,
 ): Promise<void> {
   if (opts.skip || signal.aborted) return;
-  if (opts.css) {
+  if (opts.css && !opts.preserveCssForPatch) {
     await chrome.cdp(tabTag, "CSS.disable", {}, undefined, signal).catch(() => {});
   }
   if (opts.dom) {
@@ -230,14 +271,14 @@ async function cleanupCdpDomains(
   }
 }
 
-/** Query a DOM nodeId via pure CDP DOM domain (bypasses Runtime.evaluate on heavy pages). */
-async function cdpQueryNode(
+/** Query matching DOM nodeIds via pure CDP DOM domain (uses querySelectorAll with fallback to querySelector). */
+async function cdpQueryNodes(
   chrome: Chrome,
   tabTag: string,
   selector: string,
   signal: AbortSignal,
   opts: { skipEnable?: boolean } = {},
-): Promise<{ rootNodeId: number; nodeId: number }> {
+): Promise<{ rootNodeId: number; nodeIds: number[] }> {
   if (!opts.skipEnable) {
     await enableCdpDomain(chrome, tabTag, "DOM.enable", signal);
   }
@@ -249,13 +290,252 @@ async function cdpQueryNode(
   }
   const rootNodeId = Number(doc?.root?.nodeId || 0);
   assert(rootNodeId > 0, "无法获取页面 DOM 根节点");
+  let allFound: any;
+  try {
+    allFound = await chrome.cdp(tabTag, "DOM.querySelectorAll", { nodeId: rootNodeId, selector }, undefined, signal);
+  } catch (err) {
+    if (signal.aborted || isCdpTimeoutError(err)) {
+      throw enhanceCdpTimeoutError(err, "DOM.querySelectorAll");
+    }
+    allFound = undefined;
+  }
+  if (Array.isArray(allFound?.nodeIds)) {
+    return {
+      rootNodeId,
+      nodeIds: allFound.nodeIds.map(Number).filter((n: number) => Number.isFinite(n) && n > 0),
+    };
+  }
   let found: any;
   try {
     found = await chrome.cdp(tabTag, "DOM.querySelector", { nodeId: rootNodeId, selector }, undefined, signal);
   } catch (err) {
     throw enhanceCdpTimeoutError(err, "DOM.querySelector");
   }
-  return { rootNodeId, nodeId: Number(found?.nodeId || 0) };
+  const single = Number(found?.nodeId || 0);
+  return { rootNodeId, nodeIds: single > 0 ? [single] : [] };
+}
+
+type ResolvedCaptureElement = {
+  cssRect: { x: number; y: number; width: number; height: number };
+  docX: number;
+  docY: number;
+  matchCount: number;
+  matchedIndex: number;
+};
+
+/** Resolve an element's CSS & document rect with visible-element fallback (`querySelectorAll` + `width > 0 && height > 0`). */
+async function resolveElementRectForCapture(
+  chrome: Chrome,
+  tabTag: string,
+  selector: string,
+  opts: {
+    index: number;
+    visibleOnly: boolean;
+    scrollIntoView: boolean;
+    metrics: any;
+    vp: any;
+    scrollX: number;
+    scrollY: number;
+    vpW: number;
+    vpH: number;
+  },
+  signal: AbortSignal,
+): Promise<ResolvedCaptureElement> {
+  if (selector === "viewport") {
+    return {
+      cssRect: { x: 0, y: 0, width: opts.vpW, height: opts.vpH },
+      docX: opts.scrollX,
+      docY: opts.scrollY,
+      matchCount: 1,
+      matchedIndex: 0,
+    };
+  }
+
+  let cssRect: { x: number; y: number; width: number; height: number } | undefined;
+  let docX = 0;
+  let docY = 0;
+  let matchCount = 0;
+  let matchedIndex = 0;
+
+  // Primary path: pure CDP DOM.querySelectorAll + DOM.getBoxModel (resilient on heavy pages).
+  let domEnabled = false;
+  let timedOut = false;
+  try {
+    let nodeIds: number[] = [];
+    try {
+      await enableCdpDomain(chrome, tabTag, "DOM.enable", signal);
+      domEnabled = true;
+      ({ nodeIds } = await cdpQueryNodes(chrome, tabTag, selector, signal, { skipEnable: true }));
+    } catch (err) {
+      if (signal.aborted || isCdpTimeoutError(err)) {
+        timedOut = true;
+        throw enhanceCdpTimeoutError(err, `定位元素 "${selector}" 失败`);
+      }
+      nodeIds = [];
+    }
+
+    matchCount = nodeIds.length;
+    if (nodeIds.length > 0) {
+      let chosenNodeId = 0;
+      let chosenIdx = -1;
+      let chosenBorderRect: { x: number; y: number; width: number; height: number } | undefined;
+      let scrolledDuringPick = false;
+
+      if (!opts.visibleOnly) {
+        if (opts.index < nodeIds.length) {
+          chosenNodeId = nodeIds[opts.index];
+          chosenIdx = opts.index;
+        }
+      } else if (nodeIds.length === 1 && opts.index === 0) {
+        chosenNodeId = nodeIds[0];
+        chosenIdx = 0;
+        if (opts.scrollIntoView) {
+          await chrome.cdp(tabTag, "DOM.scrollIntoViewIfNeeded", { nodeId: chosenNodeId }, undefined, signal).catch(() => {});
+          scrolledDuringPick = true;
+        }
+        const boxRes = await chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: chosenNodeId }, undefined, signal).catch(() => undefined);
+        chosenBorderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
+        if (!chosenBorderRect || chosenBorderRect.width <= 0 || chosenBorderRect.height <= 0) {
+          chosenNodeId = 0;
+          chosenBorderRect = undefined;
+        }
+      } else {
+        const cap = Math.min(nodeIds.length, 30);
+        let visibleFound = 0;
+        for (let i = 0; i < cap; i++) {
+          const nid = nodeIds[i];
+          const boxRes = await chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: nid }, undefined, signal).catch(() => undefined);
+          const rect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
+          if (rect && rect.width > 0 && rect.height > 0) {
+            if (visibleFound === opts.index) {
+              chosenNodeId = nid;
+              chosenIdx = i;
+              chosenBorderRect = rect;
+              break;
+            }
+            visibleFound++;
+          }
+        }
+      }
+
+      if (chosenNodeId > 0) {
+        let borderRect = chosenBorderRect;
+        let freshMetrics = opts.metrics;
+        if (opts.scrollIntoView && !scrolledDuringPick) {
+          await chrome.cdp(tabTag, "DOM.scrollIntoViewIfNeeded", { nodeId: chosenNodeId }, undefined, signal).catch(() => {});
+          const [boxRes, updatedMetrics] = await Promise.all([
+            chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: chosenNodeId }, undefined, signal).catch(() => undefined),
+            chrome.cdp(tabTag, "Page.getLayoutMetrics", {}, undefined, signal).catch(() => opts.metrics),
+          ]);
+          borderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content) || borderRect;
+          freshMetrics = updatedMetrics;
+        } else if (!borderRect || scrolledDuringPick) {
+          const [boxRes, updatedMetrics] = await Promise.all([
+            borderRect ? Promise.resolve(undefined) : chrome.cdp(tabTag, "DOM.getBoxModel", { nodeId: chosenNodeId }, undefined, signal).catch(() => undefined),
+            chrome.cdp(tabTag, "Page.getLayoutMetrics", {}, undefined, signal).catch(() => opts.metrics),
+          ]);
+          if (boxRes) borderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
+          freshMetrics = updatedMetrics;
+        }
+
+        if (borderRect && borderRect.width > 0 && borderRect.height > 0) {
+          const freshVp = freshMetrics?.cssVisualViewport || freshMetrics?.visualViewport || freshMetrics?.cssLayoutViewport || opts.vp;
+          const fx = Number(freshVp.pageX ?? opts.scrollX) || 0;
+          const fy = Number(freshVp.pageY ?? opts.scrollY) || 0;
+          // CDP DOM.getBoxModel quads are already in page/document coordinates (including scroll offset).
+          docX = borderRect.x;
+          docY = borderRect.y;
+          cssRect = {
+            x: Math.round((borderRect.x - fx) * 100) / 100,
+            y: Math.round((borderRect.y - fy) * 100) / 100,
+            width: borderRect.width,
+            height: borderRect.height,
+          };
+          matchedIndex = chosenIdx >= 0 ? chosenIdx : 0;
+        }
+      }
+    }
+  } finally {
+    if (domEnabled) {
+      // DOM.disable() is always safe even when a cdp_stylesheet patch is active, halting mutation event storms.
+      await cleanupCdpDomains(chrome, tabTag, { dom: true, skip: timedOut }, signal);
+    }
+  }
+
+  // Fallback path for shadow DOM / hidden-first matches / pseudo-complex selectors when CDP DOM lookup found no visible box.
+  if (!cssRect) {
+    const evalRect = await evalBounded<{
+      found: boolean;
+      matchCount: number;
+      visibleCount: number;
+      matchedIndex?: number;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      scrollX?: number;
+      scrollY?: number;
+    } | null>(
+      chrome,
+      tabTag,
+      `(() => {
+        const list = Array.from(document.querySelectorAll(${JSON.stringify(selector)}));
+        const visibleOnly = ${opts.visibleOnly ? "true" : "false"};
+        const index = ${opts.index};
+        const candidates = visibleOnly
+          ? list.map((el, idx) => ({ el, idx })).filter(({ el }) => {
+              const r = el.getBoundingClientRect();
+              if (!(r.width > 0 && r.height > 0)) return false;
+              const cs = getComputedStyle(el);
+              return cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity || "1") > 0;
+            })
+          : list.map((el, idx) => ({ el, idx }));
+        const picked = candidates[index];
+        if (!picked) return { found: false, matchCount: list.length, visibleCount: candidates.length };
+        const el = picked.el;
+        ${opts.scrollIntoView ? 'try { el.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch {}' : ""}
+        const r = el.getBoundingClientRect();
+        return {
+          found: true,
+          matchCount: list.length,
+          visibleCount: candidates.length,
+          matchedIndex: picked.idx,
+          x: r.left,
+          y: r.top,
+          width: r.width,
+          height: r.height,
+          scrollX: window.scrollX || 0,
+          scrollY: window.scrollY || 0,
+        };
+      })()`,
+      signal,
+      4000,
+    );
+    if (!evalRect?.found || !(Number(evalRect.width) > 0 && Number(evalRect.height) > 0)) {
+      const total = Number(evalRect?.matchCount ?? matchCount) || 0;
+      const vis = Number(evalRect?.visibleCount ?? 0) || 0;
+      if (total > 0 && opts.visibleOnly && vis === 0) {
+        assert(false, `匹配到 ${total} 个元素 "${selector}"，但均不可见或尺寸为 0`);
+      }
+      if (opts.index > 0 && (opts.visibleOnly ? vis : total) <= opts.index) {
+        assert(false, `仅找到 ${opts.visibleOnly ? vis : total} 个${opts.visibleOnly ? "可见" : ""}元素 "${selector}"，index=${opts.index} 越界`);
+      }
+      assert(false, `未找到可见元素或尺寸为 0：${selector}`);
+    }
+    cssRect = {
+      x: Math.round(Number(evalRect.x) * 100) / 100,
+      y: Math.round(Number(evalRect.y) * 100) / 100,
+      width: Math.round(Number(evalRect.width) * 100) / 100,
+      height: Math.round(Number(evalRect.height) * 100) / 100,
+    };
+    docX = Number(evalRect.x) + Number(evalRect.scrollX || 0);
+    docY = Number(evalRect.y) + Number(evalRect.scrollY || 0);
+    matchCount = Number(evalRect.matchCount) || 1;
+    matchedIndex = Number(evalRect.matchedIndex) || 0;
+  }
+
+  assert(cssRect && cssRect.width > 0 && cssRect.height > 0, `目标元素 ${selector} 宽高为 0，无法截图`);
+  return { cssRect, docX, docY, matchCount, matchedIndex };
 }
 
 // ---------- P0: ui_capture_element (Lossless 2x PNG via CDP clip) ----------
@@ -265,6 +545,8 @@ export type CaptureElementResult = {
   selector: string;
   pageUrl: string;
   pageTitle: string;
+  matchCount?: number;
+  matchedIndex?: number;
   cssRect: { x: number; y: number; width: number; height: number };
   clipRect: { x: number; y: number; width: number; height: number; scale: number };
   scale: number;
@@ -284,7 +566,7 @@ export async function captureElement(
   args: Obj,
   signal: AbortSignal,
   hooks?: TabHooks,
-  opts?: { hasActiveCdpPatch?: (tabTag: string) => boolean },
+  _opts?: { hasActiveCdpPatch?: (tabTag: string) => boolean },
 ): Promise<{ value: CaptureElementResult; images: { mime: string; path: string; url: string }[] }> {
   const selector = String(args.selector || "").trim();
   assert(selector, "selector 不能为空（可填 CSS 选择器或 \"viewport\"）");
@@ -292,6 +574,8 @@ export async function captureElement(
   assert(Number.isFinite(scaleRaw) && scaleRaw >= 1 && scaleRaw <= 3, "scale 必须在 1 到 3 之间（默认 2，对应 Figma 2x）");
   const scale = Math.round(scaleRaw * 100) / 100;
   const padding = args.padding === undefined ? 0 : Math.max(0, Math.min(200, Math.round(Number(args.padding) || 0)));
+  const index = args.index === undefined ? 0 : Math.max(0, Math.round(Number(args.index) || 0));
+  const visibleOnly = args.visibleOnly !== false;
   const hideCursor = args.hideCursor !== false;
   const scrollIntoView = args.scrollIntoView !== false;
   const captureBeyondViewport = args.captureBeyondViewport !== false;
@@ -310,91 +594,14 @@ export async function captureElement(
     const vpW = Number(vp.clientWidth ?? metrics?.cssLayoutViewport?.clientWidth ?? 1280) || 1280;
     const vpH = Number(vp.clientHeight ?? metrics?.cssLayoutViewport?.clientHeight ?? 800) || 800;
 
-    let cssRect: { x: number; y: number; width: number; height: number } | undefined;
-    let docX = 0;
-    let docY = 0;
-
-    if (selector === "viewport") {
-      cssRect = { x: 0, y: 0, width: vpW, height: vpH };
-      docX = scrollX;
-      docY = scrollY;
-    } else {
-      // Primary path: pure CDP DOM.querySelector + DOM.getBoxModel (resilient on heavy pages).
-      let nodeId = 0;
-      let domEnabled = false;
-      let timedOut = false;
-      try {
-        try {
-          await enableCdpDomain(chrome, tab.tabTag, "DOM.enable", signal);
-          domEnabled = true;
-          ({ nodeId } = await cdpQueryNode(chrome, tab.tabTag, selector, signal, { skipEnable: true }));
-        } catch (err) {
-          if (signal.aborted || isCdpTimeoutError(err)) {
-            timedOut = true;
-            throw enhanceCdpTimeoutError(err, `定位元素 "${selector}" 失败`);
-          }
-          nodeId = 0;
-        }
-
-        if (nodeId > 0) {
-          if (scrollIntoView) {
-            await chrome.cdp(tab.tabTag, "DOM.scrollIntoViewIfNeeded", { nodeId }, undefined, signal).catch(() => {});
-          }
-          const [boxRes, freshMetrics] = await Promise.all([
-            chrome.cdp(tab.tabTag, "DOM.getBoxModel", { nodeId }, undefined, signal).catch(() => undefined),
-            chrome.cdp(tab.tabTag, "Page.getLayoutMetrics", {}, undefined, signal).catch(() => metrics),
-          ]);
-          const freshVp = freshMetrics?.cssVisualViewport || freshMetrics?.visualViewport || freshMetrics?.cssLayoutViewport || vp;
-          const fx = Number(freshVp.pageX ?? scrollX) || 0;
-          const fy = Number(freshVp.pageY ?? scrollY) || 0;
-          const borderRect = quadToRect(boxRes?.model?.border || boxRes?.model?.content);
-          if (borderRect && borderRect.width > 0 && borderRect.height > 0) {
-            // CDP DOM.getBoxModel quads are already in page/document coordinates (including scroll offset).
-            docX = borderRect.x;
-            docY = borderRect.y;
-            cssRect = {
-              x: Math.round((borderRect.x - fx) * 100) / 100,
-              y: Math.round((borderRect.y - fy) * 100) / 100,
-              width: borderRect.width,
-              height: borderRect.height,
-            };
-          }
-        }
-      } finally {
-        if (domEnabled) {
-          const keepDomains = !!opts?.hasActiveCdpPatch?.(tab.tabTag);
-          await cleanupCdpDomains(chrome, tab.tabTag, { dom: true, skip: timedOut || keepDomains }, signal);
-        }
-      }
-
-      // Fallback path for shadow DOM / pseudo-complex selectors if CDP DOM.querySelector returned 0.
-      if (!cssRect) {
-        const evalRect = await evalBounded<{ x: number; y: number; width: number; height: number; scrollX: number; scrollY: number } | null>(
-          chrome,
-          tab.tabTag,
-          `(() => {
-            const el = document.querySelector(${JSON.stringify(selector)});
-            if (!el) return null;
-            ${scrollIntoView ? 'try { el.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch {}' : ""}
-            const r = el.getBoundingClientRect();
-            return { x: r.left, y: r.top, width: r.width, height: r.height, scrollX: window.scrollX || 0, scrollY: window.scrollY || 0 };
-          })()`,
-          signal,
-          4000,
-        );
-        assert(evalRect && evalRect.width > 0 && evalRect.height > 0, `未找到可见元素或尺寸为 0：${selector}`);
-        cssRect = {
-          x: Math.round(evalRect.x * 100) / 100,
-          y: Math.round(evalRect.y * 100) / 100,
-          width: Math.round(evalRect.width * 100) / 100,
-          height: Math.round(evalRect.height * 100) / 100,
-        };
-        docX = evalRect.x + evalRect.scrollX;
-        docY = evalRect.y + evalRect.scrollY;
-      }
-    }
-
-    assert(cssRect && cssRect.width > 0 && cssRect.height > 0, `目标元素 ${selector} 宽高为 0，无法截图`);
+    const resolved = await resolveElementRectForCapture(
+      chrome,
+      tab.tabTag,
+      selector,
+      { index, visibleOnly, scrollIntoView, metrics, vp, scrollX, scrollY, vpW, vpH },
+      signal,
+    );
+    const { cssRect, docX, docY, matchCount, matchedIndex } = resolved;
 
     // Page.captureScreenshot clip uses document coordinates when captureBeyondViewport=true,
     // and viewport-relative CSS coordinates when captureBeyondViewport=false.
@@ -444,6 +651,7 @@ export async function captureElement(
       selector,
       pageUrl: tab.url,
       pageTitle: tab.title,
+      ...(matchCount > 1 || matchedIndex > 0 ? { matchCount, matchedIndex } : {}),
       cssRect,
       clipRect,
       scale: effectiveScale,
@@ -460,6 +668,525 @@ export async function captureElement(
     return {
       value: result,
       images: [{ mime: "image/png", path: filePath, url: fileUrl }],
+    };
+  });
+}
+
+// ---------- P1: ui_sample_pixels (Host-side lossless pixel/color/palette sampling via sharp) ----------
+
+export type SamplePointInput = {
+  x: number;
+  y: number;
+  label?: string;
+};
+
+export type SampleRectInput = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  label?: string;
+  backgroundHex?: string;
+};
+
+export type SamplePixelsOptions = {
+  points?: SamplePointInput[];
+  rects?: SampleRectInput[];
+  coordinateSpace?: "auto" | "css" | "pixel" | "normalized";
+  cssWidth?: number;
+  cssHeight?: number;
+  topK?: number;
+  quantizeStep?: number;
+  backgroundHex?: string;
+  backgroundTolerance?: number;
+};
+
+export type DominantColorEntry = {
+  hex: string;
+  rgb: { r: number; g: number; b: number };
+  ratio: number;
+  count: number;
+};
+
+export type SampledPointResult = {
+  label?: string;
+  input: { x: number; y: number };
+  pixel: { x: number; y: number };
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+  hex: string;
+};
+
+export type SampledRegionStats = {
+  pixelCount: number;
+  meanRgb: { r: number; g: number; b: number; a: number };
+  meanHex: string;
+  dominantColors: DominantColorEntry[];
+  backgroundHex: string;
+  backgroundSource: "explicit" | "corner_median";
+  nonBackgroundRatio: number;
+};
+
+export type SampledRectResult = SampledRegionStats & {
+  label?: string;
+  rect: { x: number; y: number; width: number; height: number };
+};
+
+export type SamplePixelsBufferResult = {
+  width: number;
+  height: number;
+  summary: SampledRegionStats;
+  points?: SampledPointResult[];
+  rects?: SampledRectResult[];
+};
+
+export type SampleElementPixelsResult = SamplePixelsBufferResult & {
+  tabTag: string;
+  selector: string;
+  pageUrl: string;
+  pageTitle: string;
+  matchCount?: number;
+  matchedIndex?: number;
+  cssRect: { x: number; y: number; width: number; height: number };
+  clipRect: { x: number; y: number; width: number; height: number; scale: number };
+  scale: number;
+  path?: string;
+  url?: string;
+  images?: { mime: string; path: string; url: string; width: number; height: number }[];
+  notice?: string;
+};
+
+function clampInt(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, Math.round(v)));
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10000) / 10000;
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const hex2 = (v: number) => clampInt(v, 0, 255).toString(16).padStart(2, "0");
+  return `#${hex2(r)}${hex2(g)}${hex2(b)}`;
+}
+
+function medianSorted(arr: number[]): number {
+  if (!arr.length) return 0;
+  arr.sort((a, b) => a - b);
+  const mid = arr.length >> 1;
+  return arr.length % 2 === 1 ? arr[mid] : Math.round((arr[mid - 1] + arr[mid]) / 2);
+}
+
+function estimateCornerMedianRgba(rgba: Uint8Array, w: number, h: number): { r: number; g: number; b: number; a: number } {
+  const patch = Math.min(4, Math.max(1, Math.floor(Math.min(w, h) / 4)));
+  const corners: [number, number][] = [
+    [0, 0],
+    [Math.max(0, w - patch), 0],
+    [0, Math.max(0, h - patch)],
+    [Math.max(0, w - patch), Math.max(0, h - patch)],
+  ];
+  const seen = new Set<number>();
+  const rs: number[] = [];
+  const gs: number[] = [];
+  const bs: number[] = [];
+  const as: number[] = [];
+  for (const [cx, cy] of corners) {
+    for (let dy = 0; dy < patch && cy + dy < h; dy++) {
+      for (let dx = 0; dx < patch && cx + dx < w; dx++) {
+        const px = (cy + dy) * w + (cx + dx);
+        if (seen.has(px)) continue;
+        seen.add(px);
+        const off = px * 4;
+        rs.push(rgba[off]);
+        gs.push(rgba[off + 1]);
+        bs.push(rgba[off + 2]);
+        as.push(rgba[off + 3]);
+      }
+    }
+  }
+  return {
+    r: medianSorted(rs),
+    g: medianSorted(gs),
+    b: medianSorted(bs),
+    a: medianSorted(as),
+  };
+}
+
+function parseBackgroundColor(raw: string): { r: number; g: number; b: number; a: number; hex: string } {
+  const parsed = parseCssColor(raw);
+  assert(parsed, `无效的 backgroundHex 颜色格式：${raw}（示例：#ffffff 或 rgb(255, 255, 255)）`);
+  return {
+    r: parsed.r,
+    g: parsed.g,
+    b: parsed.b,
+    a: clampInt(parsed.a * 255, 0, 255),
+    hex: rgbToHex(parsed.r, parsed.g, parsed.b),
+  };
+}
+
+function analyzeRgbaRegion(
+  rgba: Uint8Array,
+  w: number,
+  h: number,
+  x0: number,
+  y0: number,
+  rw: number,
+  rh: number,
+  opts: {
+    topK: number;
+    quantizeStep: number;
+    bg: { r: number; g: number; b: number; a: number; hex: string };
+    backgroundSource: "explicit" | "corner_median";
+    backgroundTolerance: number;
+  },
+): SampledRegionStats {
+  const left = clampInt(x0, 0, Math.max(0, w - 1));
+  const top = clampInt(y0, 0, Math.max(0, h - 1));
+  const width = Math.max(1, Math.min(Math.round(rw), w - left));
+  const height = Math.max(1, Math.min(Math.round(rh), h - top));
+  const totalPixels = width * height;
+  // Cap per-region work to ~1M sampled pixels for sub-30ms host latency on huge captures.
+  const stride = totalPixels > 1_000_000 ? Math.max(1, Math.ceil(Math.sqrt(totalPixels / 1_000_000))) : 1;
+
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let sumA = 0;
+  let sampled = 0;
+  let nonBg = 0;
+  const step = opts.quantizeStep;
+  const tol = opts.backgroundTolerance;
+  const bg = opts.bg;
+  const bins = new Map<number, { count: number; sumR: number; sumG: number; sumB: number }>();
+
+  for (let y = top; y < top + height; y += stride) {
+    const rowOff = y * w;
+    for (let x = left; x < left + width; x += stride) {
+      const off = (rowOff + x) * 4;
+      const r = rgba[off];
+      const g = rgba[off + 1];
+      const b = rgba[off + 2];
+      const a = rgba[off + 3];
+      sumR += r;
+      sumG += g;
+      sumB += b;
+      sumA += a;
+      sampled++;
+
+      const diff = Math.max(
+        Math.abs(r - bg.r),
+        Math.abs(g - bg.g),
+        Math.abs(b - bg.b),
+        Math.abs(a - bg.a),
+      );
+      if (diff > tol) nonBg++;
+
+      const key = (Math.floor(r / step) << 16) | (Math.floor(g / step) << 8) | Math.floor(b / step);
+      const bucket = bins.get(key);
+      if (bucket) {
+        bucket.count++;
+        bucket.sumR += r;
+        bucket.sumG += g;
+        bucket.sumB += b;
+      } else {
+        bins.set(key, { count: 1, sumR: r, sumG: g, sumB: b });
+      }
+    }
+  }
+
+  const denom = Math.max(1, sampled);
+  const meanR = Math.round(sumR / denom);
+  const meanG = Math.round(sumG / denom);
+  const meanB = Math.round(sumB / denom);
+  const meanA = Math.round(sumA / denom);
+
+  const dominantColors: DominantColorEntry[] = [...bins.values()]
+    .sort((a, b) => b.count - a.count)
+    .slice(0, opts.topK)
+    .map((bucket) => {
+      const r = Math.round(bucket.sumR / bucket.count);
+      const g = Math.round(bucket.sumG / bucket.count);
+      const b = Math.round(bucket.sumB / bucket.count);
+      return {
+        hex: rgbToHex(r, g, b),
+        rgb: { r, g, b },
+        ratio: round4(bucket.count / denom),
+        count: stride === 1 ? bucket.count : Math.round((bucket.count / denom) * totalPixels),
+      };
+    });
+
+  return {
+    pixelCount: totalPixels,
+    meanRgb: { r: meanR, g: meanG, b: meanB, a: meanA },
+    meanHex: rgbToHex(meanR, meanG, meanB),
+    dominantColors,
+    backgroundHex: bg.hex,
+    backgroundSource: opts.backgroundSource,
+    nonBackgroundRatio: round4(nonBg / denom),
+  };
+}
+
+/** Sample exact pixel colors, region palettes, and non-background ratios from any PNG/JPEG/WebP buffer using sharp. */
+export async function samplePixelsFromBuffer(
+  buffer: Buffer,
+  options: SamplePixelsOptions = {},
+): Promise<SamplePixelsBufferResult> {
+  const { data, info } = await sharp(buffer, { limitInputPixels: 64_000_000 })
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const w = Number(info.width) || 0;
+  const h = Number(info.height) || 0;
+  assert(w > 0 && h > 0, "图片尺寸无效或无法解码");
+
+  const coordinateSpace = options.coordinateSpace || "auto";
+  const topK = Math.max(1, Math.min(20, Math.round(Number(options.topK ?? 8) || 8)));
+  const quantizeStep = Math.max(1, Math.min(64, Math.round(Number(options.quantizeStep ?? 8) || 8)));
+  const backgroundTolerance = Math.max(0, Math.min(128, Math.round(Number(options.backgroundTolerance ?? 18))));
+
+  const scaleX = options.cssWidth && options.cssWidth > 0 ? w / options.cssWidth : 1;
+  const scaleY = options.cssHeight && options.cssHeight > 0 ? h / options.cssHeight : 1;
+
+  const cornerRgba = estimateCornerMedianRgba(data, w, h);
+  const cornerBg = { ...cornerRgba, hex: rgbToHex(cornerRgba.r, cornerRgba.g, cornerRgba.b) };
+  const defaultBg = options.backgroundHex ? parseBackgroundColor(options.backgroundHex) : cornerBg;
+  const defaultBgSource: "explicit" | "corner_median" = options.backgroundHex ? "explicit" : "corner_median";
+
+  const summary = analyzeRgbaRegion(data, w, h, 0, 0, w, h, {
+    topK,
+    quantizeStep,
+    bg: defaultBg,
+    backgroundSource: defaultBgSource,
+    backgroundTolerance,
+  });
+
+  let points: SampledPointResult[] | undefined;
+  if (Array.isArray(options.points) && options.points.length > 0) {
+    points = options.points.slice(0, 64).map((pt) => {
+      const ix = Number(pt.x);
+      const iy = Number(pt.y);
+      assert(Number.isFinite(ix) && Number.isFinite(iy) && ix >= 0 && iy >= 0, "采样点坐标必须为非负有限数值");
+      const isNormalized =
+        coordinateSpace === "normalized" ||
+        (coordinateSpace === "auto" && ix <= 1 && iy <= 1 && (!Number.isInteger(ix) || !Number.isInteger(iy)));
+      let px: number;
+      let py: number;
+      if (isNormalized) {
+        px = clampInt(ix * Math.max(0, w - 1), 0, w - 1);
+        py = clampInt(iy * Math.max(0, h - 1), 0, h - 1);
+      } else if (coordinateSpace === "pixel") {
+        px = clampInt(ix, 0, w - 1);
+        py = clampInt(iy, 0, h - 1);
+      } else {
+        // css or auto integer coordinates map cleanly via scaleX/scaleY (1:1 when scale === 1 or image ref)
+        px = clampInt(ix * scaleX, 0, w - 1);
+        py = clampInt(iy * scaleY, 0, h - 1);
+      }
+      const off = (py * w + px) * 4;
+      const r = data[off];
+      const g = data[off + 1];
+      const b = data[off + 2];
+      const a = data[off + 3];
+      return {
+        ...(pt.label ? { label: String(pt.label) } : {}),
+        input: { x: ix, y: iy },
+        pixel: { x: px, y: py },
+        r,
+        g,
+        b,
+        a,
+        hex: rgbToHex(r, g, b),
+      };
+    });
+  }
+
+  let rects: SampledRectResult[] | undefined;
+  if (Array.isArray(options.rects) && options.rects.length > 0) {
+    rects = options.rects.slice(0, 32).map((reg) => {
+      const rx = Number(reg.x);
+      const ry = Number(reg.y);
+      const rw = Number(reg.width);
+      const rh = Number(reg.height);
+      assert(
+        Number.isFinite(rx) && Number.isFinite(ry) && Number.isFinite(rw) && Number.isFinite(rh) &&
+        rx >= 0 && ry >= 0 && rw > 0 && rh > 0,
+        "采样区域坐标必须有效且宽高大于 0",
+      );
+      const isNormalized =
+        coordinateSpace === "normalized" ||
+        (coordinateSpace === "auto" &&
+          rx <= 1 &&
+          ry <= 1 &&
+          rw <= 1 &&
+          rh <= 1 &&
+          (rw < 1 || rh < 1 || !Number.isInteger(rx) || !Number.isInteger(ry) || (w > 2 && h > 2 && rx === 0 && ry === 0 && rw === 1 && rh === 1)));
+      let px: number;
+      let py: number;
+      let pw: number;
+      let ph: number;
+      if (isNormalized) {
+        px = clampInt(rx * w, 0, w - 1);
+        py = clampInt(ry * h, 0, h - 1);
+        pw = Math.max(1, Math.min(Math.round(rw * w), w - px));
+        ph = Math.max(1, Math.min(Math.round(rh * h), h - py));
+      } else if (coordinateSpace === "pixel") {
+        px = clampInt(rx, 0, w - 1);
+        py = clampInt(ry, 0, h - 1);
+        pw = Math.max(1, Math.min(Math.round(rw), w - px));
+        ph = Math.max(1, Math.min(Math.round(rh), h - py));
+      } else {
+        px = clampInt(rx * scaleX, 0, w - 1);
+        py = clampInt(ry * scaleY, 0, h - 1);
+        pw = Math.max(1, Math.min(Math.round(rw * scaleX), w - px));
+        ph = Math.max(1, Math.min(Math.round(rh * scaleY), h - py));
+      }
+
+      const rectBg = reg.backgroundHex ? parseBackgroundColor(reg.backgroundHex) : defaultBg;
+      const rectBgSource: "explicit" | "corner_median" = reg.backgroundHex ? "explicit" : defaultBgSource;
+      const stats = analyzeRgbaRegion(data, w, h, px, py, pw, ph, {
+        topK,
+        quantizeStep,
+        bg: rectBg,
+        backgroundSource: rectBgSource,
+        backgroundTolerance,
+      });
+      return {
+        ...(reg.label ? { label: String(reg.label) } : {}),
+        rect: { x: px, y: py, width: pw, height: ph },
+        ...stats,
+      };
+    });
+  }
+
+  return {
+    width: w,
+    height: h,
+    summary,
+    ...(points ? { points } : {}),
+    ...(rects ? { rects } : {}),
+  };
+}
+
+/** Capture an element (including cross-origin canvases) via CDP Page.captureScreenshot and sample lossless pixels on host. */
+export async function sampleElementPixels(
+  chrome: Chrome,
+  session: Session,
+  args: Obj,
+  signal: AbortSignal,
+  hooks?: TabHooks,
+): Promise<{ value: SampleElementPixelsResult; images?: { mime: string; path: string; url: string }[] }> {
+  const selector = String(args.selector || "").trim();
+  assert(selector, "selector 不能为空（可填 CSS 选择器或 \"viewport\"，或改传已有图片引用 image）");
+  const scaleRaw = args.scale === undefined ? 1 : Number(args.scale);
+  assert(Number.isFinite(scaleRaw) && scaleRaw >= 1 && scaleRaw <= 3, "scale 必须在 1 到 3 之间（默认 1）");
+  const scale = Math.round(scaleRaw * 100) / 100;
+  const padding = args.padding === undefined ? 0 : Math.max(0, Math.min(200, Math.round(Number(args.padding) || 0)));
+  const index = args.index === undefined ? 0 : Math.max(0, Math.round(Number(args.index) || 0));
+  const visibleOnly = args.visibleOnly !== false;
+  const hideCursor = args.hideCursor !== false;
+  const scrollIntoView = args.scrollIntoView !== false;
+  const captureBeyondViewport = args.captureBeyondViewport !== false;
+  const saveCapture = Boolean(args.saveCapture);
+
+  const tab = await resolveUiTab(chrome, session.id, args.tab, signal, hooks);
+
+  return await chrome.visualGate.run(async () => {
+    if (hideCursor) {
+      chrome.bridge.hideCursor();
+    }
+
+    const metrics = await chrome.cdp(tab.tabTag, "Page.getLayoutMetrics", {}, undefined, signal);
+    const vp = metrics?.cssVisualViewport || metrics?.visualViewport || metrics?.cssLayoutViewport || metrics?.layoutViewport || {};
+    const scrollX = Number(vp.pageX ?? metrics?.layoutViewport?.pageX ?? 0) || 0;
+    const scrollY = Number(vp.pageY ?? metrics?.layoutViewport?.pageY ?? 0) || 0;
+    const vpW = Number(vp.clientWidth ?? metrics?.cssLayoutViewport?.clientWidth ?? 1280) || 1280;
+    const vpH = Number(vp.clientHeight ?? metrics?.cssLayoutViewport?.clientHeight ?? 800) || 800;
+
+    const resolved = await resolveElementRectForCapture(
+      chrome,
+      tab.tabTag,
+      selector,
+      { index, visibleOnly, scrollIntoView, metrics, vp, scrollX, scrollY, vpW, vpH },
+      signal,
+    );
+    const { cssRect, docX, docY, matchCount, matchedIndex } = resolved;
+
+    const baseX = captureBeyondViewport ? docX : cssRect.x;
+    const baseY = captureBeyondViewport ? docY : cssRect.y;
+    const clipX = Math.max(0, Math.floor(baseX - padding));
+    const clipY = Math.max(0, Math.floor(baseY - padding));
+    const clipW = Math.max(1, Math.ceil(cssRect.width + padding * 2));
+    const clipH = Math.max(1, Math.ceil(cssRect.height + padding * 2));
+
+    const maxEdge = Math.max(clipW, clipH);
+    const effectiveScale = maxEdge * scale > 8192 ? Math.max(1, Math.floor((8192 / maxEdge) * 100) / 100) : scale;
+
+    const clipRect = {
+      x: clipX,
+      y: clipY,
+      width: clipW,
+      height: clipH,
+      scale: effectiveScale,
+    };
+
+    const shot = await chrome.cdp(
+      tab.tabTag,
+      "Page.captureScreenshot",
+      {
+        format: "png",
+        fromSurface: true,
+        captureBeyondViewport,
+        clip: clipRect,
+      },
+      undefined,
+      signal,
+    );
+    assert(typeof shot?.data === "string" && shot.data.length > 0, "Page.captureScreenshot 未返回图像数据");
+    const pngBuffer = Buffer.from(shot.data, "base64");
+
+    const sampled = await samplePixelsFromBuffer(pngBuffer, {
+      points: Array.isArray(args.points) ? args.points : undefined,
+      rects: Array.isArray(args.rects) ? args.rects : undefined,
+      coordinateSpace: args.coordinateSpace,
+      cssWidth: clipW,
+      cssHeight: clipH,
+      topK: args.topK,
+      quantizeStep: args.quantizeStep,
+      backgroundHex: typeof args.backgroundHex === "string" ? args.backgroundHex : undefined,
+      backgroundTolerance: args.backgroundTolerance,
+    });
+
+    let saved: { path: string; url: string } | undefined;
+    if (saveCapture) {
+      const fileName = `ui-sample-${id()}.png`;
+      const filePath = await chrome.store.files.write(session, fileName, pngBuffer);
+      saved = { path: filePath, url: chrome.store.files.url(filePath) };
+    }
+
+    const result: SampleElementPixelsResult = {
+      tabTag: tab.tabTag,
+      selector,
+      pageUrl: tab.url,
+      pageTitle: tab.title,
+      ...(matchCount > 1 || matchedIndex > 0 ? { matchCount, matchedIndex } : {}),
+      cssRect,
+      clipRect,
+      scale: effectiveScale,
+      ...sampled,
+      ...(saved
+        ? {
+            path: saved.path,
+            url: saved.url,
+            images: [{ mime: "image/png", path: saved.path, url: saved.url, width: sampled.width, height: sampled.height }],
+          }
+        : {}),
+      ...(effectiveScale < scale ? { notice: `目标区域较大，scale 自动从 ${scale} 调整为 ${effectiveScale} 以满足 8192px 安全上限` } : {}),
+    };
+
+    return {
+      value: result,
+      ...(saved ? { images: [{ mime: "image/png", path: saved.path, url: saved.url }] } : {}),
     };
   });
 }
@@ -647,8 +1374,11 @@ export class UiPatchRegistry {
         if (existing?.mode === "style_tag") {
           await this.removeStyleTag(opts.chrome, opts.tabTag, safeId, opts.signal).catch(() => {});
         }
+        // Release DOM domain promptly after creating/updating the inspector stylesheet to prevent DOM mutation event storms.
+        await opts.chrome.cdp(opts.tabTag, "DOM.disable", {}, undefined, opts.signal).catch(() => {});
       } catch {
-        // Fall back transparently to <style data-vega-ui-patch="..."> injection.
+        // Fall back transparently to <style data-vega-ui-patch="..."> injection and release domains.
+        await cleanupCdpDomains(opts.chrome, opts.tabTag, { css: true, dom: true }, opts.signal);
         usedMode = "style_tag";
         styleSheetId = undefined;
       }
@@ -723,15 +1453,24 @@ export class UiPatchRegistry {
     const cleared: string[] = [];
     const sig = opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000);
 
+    const clearedCdpTabs = new Map<string, Chrome>();
     for (const p of targets) {
       if (p.mode === "cdp_stylesheet" && p.styleSheetId) {
         await p.chrome
           .cdp(p.tabTag, "CSS.setStyleSheetText", { styleSheetId: p.styleSheetId, text: "" }, undefined, sig)
           .catch(() => {});
+        clearedCdpTabs.set(p.tabTag, p.chrome);
       }
       await this.removeStyleTag(p.chrome, p.tabTag, p.patchId, sig).catch(() => {});
       this.patches.delete(this.key(p.sessionId, p.tabTag, p.patchId));
       cleared.push(`${p.tabTag}:${p.patchId}`);
+    }
+
+    // Release CSS/DOM domains on tabs that no longer have any active CDP inspector stylesheet patches.
+    for (const [tabTag, tabChrome] of clearedCdpTabs) {
+      if (!this.hasCdpPatch(opts.sessionId, tabTag)) {
+        await cleanupCdpDomains(tabChrome, tabTag, { css: true, dom: true }, sig);
+      }
     }
 
     // Even if registry had no record (e.g., after reload/resume), still sweep DOM style tags on specified tab.
@@ -1710,7 +2449,7 @@ async function inspectTargets(
     await cleanupCdpDomains(
       chrome,
       tabTag,
-      { css: cssEnabled, dom: domEnabled, skip: timedOut || !!opts.hasActiveCdpPatch },
+      { css: cssEnabled, dom: domEnabled, skip: timedOut, preserveCssForPatch: !!opts.hasActiveCdpPatch },
       signal,
     );
   }
@@ -1733,7 +2472,9 @@ export async function inspectStyles(
   assert(selectorList.length > 0, "selector 或 selectors 不能为空");
 
   const relativeTo = typeof args.relativeTo === "string" && args.relativeTo.trim() ? args.relativeTo.trim() : undefined;
-  const includeCascade = args.includeCascade !== false;
+  // Default includeCascade to false for multi-selector batches to avoid DOM/CSS domain storms on heavy pages;
+  // single-element inspection keeps deep cascade attribution enabled by default (explicit boolean always honored).
+  const includeCascade = args.includeCascade !== undefined ? Boolean(args.includeCascade) : !isBatch;
   const includeHealthAudit = args.includeHealthAudit !== false;
   const maxChildren = Math.max(1, Math.min(100, Math.round(Number(args.maxChildren ?? 40) || 40)));
   const properties: string[] = Array.isArray(args.properties) && args.properties.length

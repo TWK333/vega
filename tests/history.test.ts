@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { Store, type Message } from "../server/core/store";
 import { Vault } from "../server/core/vault";
 import { Employee } from "../server/core/employee";
-import { promptHistory } from "../server/core/history";
+import { promptHistory, historyImages, epochPruneCount, HISTORY_RETENTION_EPOCH } from "../server/core/history";
 test("completed records and business keys are not silently deleted when history exceeds200", async () => {
   const store = await Store.open(":memory:"),
     employee = new Employee(store, new Vault(store), {
@@ -94,15 +94,13 @@ test("promptHistory rolls off old browser elements/text and appuse controls/imag
     );
   };
 
-  pushBrowser("b1", "C1");
-  pushBrowser("b2", "C1");
-  pushBrowser("b3", "C1");
+  for (let i = 1; i <= 6; i++) pushBrowser(`b${i}`, "C1");
   pushAppuse("a1", "monitor-0", false);
   pushAppuse("a-other", "monitor-1", true);
-  pushAppuse("a2", "monitor-0", true);
-  pushAppuse("a3", "monitor-0", false);
+  for (let i = 2; i <= 6; i++) pushAppuse(`a${i}`, "monitor-0", i % 2 === 0);
 
   const projected = promptHistory(rows);
+  // Quantized epoch pruning (minKeep=2, stride=4): at 6 captures, oldest 4 flush while latest 2 stay.
   const oldBrowser = JSON.parse(projected[1].text!.replace(/^\[m\d+\]\s*/, ""));
   assert.equal(oldBrowser.elements, undefined);
   assert.equal(oldBrowser.text, undefined);
@@ -111,24 +109,24 @@ test("promptHistory rolls off old browser elements/text and appuse controls/imag
   assert.match(oldBrowser.imagesOmitted, /截图已移出上下文：b1\.jpg/);
   assert.equal(projected[1].images?.length, 0);
 
-  const keptBrowser = JSON.parse(projected[3].text!.replace(/^\[m\d+\]\s*/, ""));
-  assert.match(keptBrowser.elements, /Btn b2/);
-  assert.equal(projected[3].images?.length, 1);
+  const keptBrowser = JSON.parse(projected[9].text!.replace(/^\[m\d+\]\s*/, ""));
+  assert.match(keptBrowser.elements, /Btn b5/);
+  assert.equal(projected[9].images?.length, 1);
 
-  const oldAppuse = JSON.parse(projected[7].text!);
+  const oldAppuse = JSON.parse(projected[13].text!);
   assert.equal(oldAppuse.elements, undefined);
   assert.equal(oldAppuse.elementsOmitted, "仅保留最近两次桌面控件清单；旧控件列表已省略。");
   assert.deepEqual(oldAppuse.images, [{ imageId: "monitor-0", path: "a1.jpg" }]);
   assert.match(oldAppuse.imagesOmitted, /桌面截图已移出上下文：a1\.jpg/);
-  assert.equal(projected[7].images?.length, 0);
+  assert.equal(projected[13].images?.length, 0);
 
-  const otherMonitor = JSON.parse(projected[9].text!);
+  const otherMonitor = JSON.parse(projected[15].text!);
   assert.match(otherMonitor.elements, /a-other/);
-  assert.equal(projected[9].images?.length, 1);
+  assert.equal(projected[15].images?.length, 1);
 
-  const recentAppuse = JSON.parse(projected[11].text!);
-  assert.match(recentAppuse.elements, /a2/);
-  assert.equal(projected[11].images?.length, 1);
+  const recentAppuse = JSON.parse(projected[25].text!);
+  assert.match(recentAppuse.elements, /a6/);
+  assert.equal(projected[25].images?.length, 1);
   assert.deepEqual(promptHistory(projected), projected);
 });
 
@@ -176,19 +174,17 @@ test("historyImages retains up to 6 distinct mediaReady URLs in one tab while pr
   pushMedia("m-1", "https://example.test/1.png");
   pushMedia("m-2", "https://example.test/2.png");
   pushMedia("m-3", "https://example.test/3.png");
-  pushPage("p-1", "https://example.test/p1");
-  pushPage("p-2", "https://example.test/p2");
-  pushPage("p-3", "https://example.test/p3");
+  for (let i = 1; i <= 6; i++) pushPage(`p-${i}`, `https://example.test/p${i}`);
 
   const projected = promptHistory(rows);
   const kept = projected.flatMap((m) => (m.images || []).map((im) => im.path));
-  assert.deepEqual(kept, ["m-1.jpg", "m-2.jpg", "m-3.jpg", "p-2.jpg", "p-3.jpg"]);
+  assert.deepEqual(kept, ["m-1.jpg", "m-2.jpg", "m-3.jpg", "p-5.jpg", "p-6.jpg"]);
   assert.deepEqual(promptHistory(projected), projected);
 });
 
 test("historyImages drops older browser pixels from payload while preserving clean evidence url/path refs", () => {
   const rows: Message[] = [];
-  for (let i = 1; i <= 4; i++) {
+  for (let i = 1; i <= 6; i++) {
     const id = `snap000000000000000000000000000${i}`;
     rows.push(
       { role: "assistant", calls: [{ id: `act-${i}`, name: "browser_act", arguments: {} }] },
@@ -229,8 +225,8 @@ test("historyImages drops older browser pixels from payload while preserving cle
   assert.deepEqual(
     projected.flatMap((m) => (m.images || []).map((im) => im.path)),
     [
-      "/device/files/employees/e/t/snap0000000000000000000000000003-som.jpg",
-      "/device/files/employees/e/t/snap0000000000000000000000000004-som.jpg",
+      "/device/files/employees/e/t/snap0000000000000000000000000005-som.jpg",
+      "/device/files/employees/e/t/snap0000000000000000000000000006-som.jpg",
     ],
   );
   // Older frames keep compact clean evidence refs (url/path/snapshotId/imageId) without bloated layout metadata.
@@ -245,4 +241,52 @@ test("historyImages drops older browser pixels from payload while preserving cle
   assert.match(first.imagesOmitted, /snap0000000000000000000000000001\.jpg/);
   assert.doesNotMatch(first.imagesOmitted, /-som\.jpg/);
   assert.deepEqual(promptHistory(projected), projected);
+});
+
+test("historyImages applies bounded epoch retention to read-tool images even without trimImages", () => {
+  assert.equal(HISTORY_RETENTION_EPOCH, 4);
+  assert.equal(epochPruneCount(5, 2, 4), 0);
+  assert.equal(epochPruneCount(6, 2, 4), 4);
+  assert.equal(epochPruneCount(9, 2, 4), 4);
+  assert.equal(epochPruneCount(10, 2, 4), 8);
+  assert.equal(epochPruneCount(5, 2, 4, true), 3);
+
+  const rows: Message[] = [];
+  for (let i = 1; i <= 10; i++) {
+    rows.push(
+      { role: "assistant", calls: [{ id: `r-${i}`, name: "read", arguments: { path: `/tmp/shot-${i}.png` } }] },
+      {
+        role: "tool",
+        name: "read",
+        callId: `r-${i}`,
+        text: `Read file [image/png]\npath: /tmp/shot-${i}.png`,
+        images: [{ mime: "image/png", path: `/tmp/shot-${i}.png` }],
+      },
+    );
+  }
+
+  // At 7 read images (minKeep=3, stride=4): oldest 4 flush, keeping 5..7.
+  const at7 = historyImages(rows.slice(0, 14));
+  assert.deepEqual(
+    at7.flatMap((m) => (m.images || []).map((im) => im.path)),
+    ["/tmp/shot-5.png", "/tmp/shot-6.png", "/tmp/shot-7.png"],
+  );
+  assert.match(at7[1].text!, /imagesOmitted/);
+  assert.equal(at7[1].images?.length, 0);
+
+  // Adding reads 8, 9, 10 keeps cutoff fixed at 4 -> prefix 0..13 stays byte-identical for prompt cache!
+  const at8 = historyImages(rows.slice(0, 16));
+  const at9 = historyImages(rows.slice(0, 18));
+  const at10 = historyImages(rows.slice(0, 20));
+  assert.deepEqual(at8.slice(0, at7.length), at7);
+  assert.deepEqual(at9.slice(0, at8.length), at8);
+  assert.deepEqual(at10.slice(0, at9.length), at9);
+  assert.deepEqual(historyImages(at10), at10, "read-image pruning must be idempotent");
+
+  // With trimImages=true (413 / no output budget recovery), tightly cap to latest 2 read images.
+  const tight = historyImages(rows, { trimImages: true });
+  assert.deepEqual(
+    tight.flatMap((m) => (m.images || []).map((im) => im.path)),
+    ["/tmp/shot-9.png", "/tmp/shot-10.png"],
+  );
 });

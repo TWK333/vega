@@ -100,6 +100,47 @@ docker run --rm --entrypoint node vega:local /app/docker/isolation-check.mjs
 
 启动器只给同容器 Nitro 设置 `VEGA_BROWSER_MODE=isolated`：该模式明确声明控制对象是容器私有 Chromium，没有可抢占的宿主桌面，因此不依赖 `loginctl`/锁屏状态、不弹桌面接管倒计时。普通 Linux/Windows/macOS 运行方式不变，仍按实际桌面状态排队。不要对连接真实用户浏览器的常规部署设置此变量。
 
+## 优雅停机、滚动发布与资源隔离
+
+### 优雅停机与滚动发布（Graceful Shutdown & Drain）
+
+容器默认以 `tini` → `cloud-supervisor.mjs` → `start.mjs` → Nitro 的层级运行。收到 `SIGTERM`/`SIGINT` 时，Nitro 会在进入 HTTP 停机等待前立即向所有活跃 SSE 流下发 `retry: 2000` 并关闭连接，使 Nitro 能够完整执行 `close` 钩子（等待活跃任务收尾、关闭私有浏览器与快照、SQLite WAL checkpoint、释放 MySQL 单活锁）。
+
+- **编排器停机宽限期**：推荐在 Docker Compose / Kubernetes 中配置 `stop_grace_period: 35s`（`docker run --stop-timeout 35`），确保大于容器内进程停机预算。
+- **停机超时参数**：
+  - `VEGA_SHUTDOWN_GRACE_MS`（默认 `25000`）：`docker/start.mjs` 在向子进程组发送 `SIGTERM` 后等待 `SIGKILL` 的宽限时间（毫秒）。
+  - `NITRO_SHUTDOWN_TIMEOUT`（未设置时默认 `10000`）：Nitro 自身 HTTP 排空与 `close` 钩子超时时间（毫秒），默认不超过 `VEGA_SHUTDOWN_GRACE_MS` 的一半，确保 Nitro 总能在被 `SIGKILL` 前优雅退出。
+- **滚动发布排空（Drain Mode）**：
+  1. 发布前使用管理员会话调用 `POST /api/admin/drain`（可选请求体 `{"waitMs": 15000}`，上限 `30000`）：服务进入排空状态，停止调度新任务/新定时运行并让已在进行中的任务与对话轮次自然完成，返回 `{ ok, draining, drained, activeTurns, busyTasks }`。
+  2. 就绪探针 `GET /api/health?ready=1` 在排空或 MySQL 单活锁丢失时返回 HTTP `503`（并在 JSON 中携带 `draining` 与 `lockLost` 字段），便于负载均衡器提前摘除流量。
+  3. 存活探针 `GET /api/health` 在 MySQL 单活锁丢失时同样返回 HTTP `503`，促使容器编排器重启异常实例而非保留静默僵尸节点；如需在锁丢失时立即主动触发进程退出，可额外设置 `VEGA_EXIT_ON_LOCK_LOST=1`。
+
+```yaml
+services:
+  vega:
+    image: vega:local
+    stop_grace_period: 35s
+    shm_size: 1g
+    mem_limit: 4g
+    pids_limit: 1024
+    environment:
+      VEGA_SHUTDOWN_GRACE_MS: "25000"
+      NITRO_SHUTDOWN_TIMEOUT: "10000"
+      VEGA_HEADLESS_MAX_OLD_SPACE_MB: "512"
+      VEGA_HEADLESS_RENDERER_LIMIT: "4"
+```
+
+### 多用户 Chromium 内存与 cgroup 隔离建议
+
+云端多用户隔离基于独立 POSIX UID/GID，本身不限制单用户的 CPU/内存用量。由于多个用户的私有无头 Chromium 与 Nitro、SQLite、`sharp` 共享同一个容器 cgroup，重型 SPA 或大图表页面可能导致单个浏览器进程的内存尖峰触发容器级 OOM 并波及 Nitro：
+
+- **`VEGA_HEADLESS_MAX_OLD_SPACE_MB`**：为每个私有 Chromium 渲染进程设置 V8 老生代堆上限（默认 `512`，范围 `128`–`8192`，设 `0`/`off` 关闭，对应 `--js-flags=--max-old-space-size=<MB>`），避免单个重页面无限膨胀。
+- **`VEGA_HEADLESS_RENDERER_LIMIT`**：限制每个私有 Chromium 实例的渲染进程数上限（默认 `4`，范围 `1`–`32`，设 `0`/`off` 关闭，对应 `--renderer-process-limit=<N>`），防止多标签页并发耗尽进程数与内存。
+- **`VEGA_HEADLESS_DISABLE_BG_THROTTLING`**：私有无头浏览器默认允许后台标签页节流以节省 CPU；仅在确实需要后台定时器不降频时显式设置 `VEGA_HEADLESS_DISABLE_BG_THROTTLING=1`。
+- **容器与 cgroup 建议**：
+  - 始终配置容器内存上限（`--memory` / `mem_limit`）、合理共享内存（`--shm-size=1g`）与进程数上限（`--pids-limit=1024` 或按并发用户数调整）。
+  - 在高密度多租户生产环境中，建议启用宿主机 cgroup v2 内存软限（`memory.high`）与硬限（`memory.max`），并对容器配置重启策略（`--restart unless-stopped`）及健康检查；若存在高对抗或超大内存渲染负载，建议将浏览器执行层拆分至独立 cgroup / 独立工作节点以彻底隔离主 Nitro 服务。
+
 ## 更新和限制
 
 重新构建镜像、保留数据卷后替换容器即可；扩展随镜像更新，下一次启动仍自动加载。镜像在 Linux 中执行 `npm ci` 和构建，不复制本机 `.output`/`node_modules`，避免把 Windows 的 `sharp` 二进制带进 Linux；`.dockerignore` 只允许构建输入，排除数据库和密钥。

@@ -628,6 +628,9 @@ func loadUnpacked(port int, path, extension string) error {
 		if err != nil {
 			return err
 		}
+		if opcode == 0x8 {
+			return io.EOF
+		}
 		if opcode != 1 || len(data) == 0 {
 			continue
 		}
@@ -669,48 +672,112 @@ func writeWebSocketText(w io.Writer, payload []byte) error {
 	return err
 }
 
-// readWebSocketFrame 只解一个帧（服务端发来的帧不带掩码）；分片和 ping/pong 直接跳过。
-func readWebSocketFrame(r *bufio.Reader) (byte, []byte, error) {
+const maxWebSocketMessageBytes = 32 << 20
+
+// readWebSocketRawFrame 解单个 RFC 6455 帧，返回 (fin, opcode, payload, err)。
+func readWebSocketRawFrame(r *bufio.Reader) (bool, byte, []byte, error) {
 	head := make([]byte, 2)
 	if _, err := io.ReadFull(r, head); err != nil {
-		return 0, nil, err
+		return false, 0, nil, err
 	}
+	fin := head[0]&0x80 != 0
 	opcode := head[0] & 0x0f
 	size := uint64(head[1] & 0x7f)
 	switch size {
 	case 126:
 		extended := make([]byte, 2)
 		if _, err := io.ReadFull(r, extended); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		size = uint64(binary.BigEndian.Uint16(extended))
 	case 127:
 		extended := make([]byte, 8)
 		if _, err := io.ReadFull(r, extended); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		size = binary.BigEndian.Uint64(extended)
 	}
-	if size > 32<<20 {
-		return 0, nil, errors.New("WS 消息过大")
+	if size > maxWebSocketMessageBytes {
+		return false, 0, nil, errors.New("WS 消息过大")
 	}
 	var mask []byte
 	if head[1]&0x80 != 0 {
 		mask = make([]byte, 4)
 		if _, err := io.ReadFull(r, mask); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 	}
 	data := make([]byte, size)
 	if _, err := io.ReadFull(r, data); err != nil {
-		return 0, nil, err
+		return false, 0, nil, err
 	}
-	for i := range data {
-		if mask != nil {
+	if mask != nil {
+		for i := range data {
 			data[i] ^= mask[i%4]
 		}
 	}
-	return opcode, data, nil
+	return fin, opcode, data, nil
+}
+
+// readWebSocketMessage 按 RFC 6455 读取完整消息，自动重组多帧分片（FIN=0 + opcode=0x0 续传帧）
+// 并支持分片期间穿插的 ping/pong/close 控制帧，防止 >128KiB 回复被丢弃超时。
+func readWebSocketMessage(r *bufio.Reader, onControl func(opcode byte, payload []byte) error) (byte, []byte, error) {
+	var (
+		assembling bool
+		msgOpcode  byte
+		buf        []byte
+	)
+	for {
+		fin, opcode, data, err := readWebSocketRawFrame(r)
+		if err != nil {
+			return 0, nil, err
+		}
+		if opcode >= 0x8 {
+			if !fin {
+				return 0, nil, errors.New("WS 控制帧不允许分片")
+			}
+			if opcode == 0x8 {
+				return opcode, data, nil
+			}
+			if onControl != nil {
+				if err := onControl(opcode, data); err != nil {
+					return 0, nil, err
+				}
+				continue
+			}
+			if !assembling {
+				return opcode, data, nil
+			}
+			continue
+		}
+		if !assembling {
+			if opcode == 0x0 {
+				return 0, nil, errors.New("WS 收到孤立的续传帧")
+			}
+			if fin {
+				return opcode, data, nil
+			}
+			assembling = true
+			msgOpcode = opcode
+			buf = append(buf, data...)
+			continue
+		}
+		if opcode != 0x0 {
+			return 0, nil, errors.New("WS 分片消息中收到非续传数据帧")
+		}
+		if uint64(len(buf))+uint64(len(data)) > maxWebSocketMessageBytes {
+			return 0, nil, errors.New("WS 消息过大")
+		}
+		buf = append(buf, data...)
+		if fin {
+			return msgOpcode, buf, nil
+		}
+	}
+}
+
+// readWebSocketFrame 读取一条完整的 RFC 6455 消息（含多分片重组）。
+func readWebSocketFrame(r *bufio.Reader) (byte, []byte, error) {
+	return readWebSocketMessage(r, nil)
 }
 
 // tailOutput 只留最后一点 Chrome 的 stderr：启动失败时这几行是唯一的线索。

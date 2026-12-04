@@ -11,7 +11,7 @@ import { ProxyAgent } from "undici";
 import type { Chrome, TabHooks } from "./chrome";
 import { PREVIEW_MIME } from "./previews";
 import type { Session } from "./store";
-import { compileStylesheetFile, resolveUiTab, type StylePatchCompileEnv } from "./ui-polish";
+import { compileStylesheetFile, resolveUiTab, sendCdp, type StylePatchCompileEnv } from "./ui-polish";
 import { assert, clip, id, withinRoot, type Obj } from "./util";
 
 export const SANDBOX_ID_RE = /^sb-[a-f\d]{16,32}$/;
@@ -67,6 +67,18 @@ export type RawCapturedSheet = {
   text?: string;
 };
 
+export type RawTaintedCanvas = {
+  id: string;
+  index: number;
+  selector: string;
+  rect: { x: number; y: number; width: number; height: number };
+  docRect: { x: number; y: number; width: number; height: number };
+  className?: string;
+  style?: string;
+  display?: string;
+  idAttr?: string;
+};
+
 export type RawDomCapturePayload = {
   url: string;
   title: string;
@@ -79,6 +91,7 @@ export type RawDomCapturePayload = {
   sheets: RawCapturedSheet[];
   assetUrls: string[];
   canvasesFrozen: number;
+  taintedCanvases?: RawTaintedCanvas[];
   scriptsStripped: number;
   warnings: string[];
 };
@@ -238,8 +251,18 @@ export function buildSnapshotCaptureExpression(opts: {
     const freezeCanvases = ${opts.freezeCanvases !== false ? "true" : "false"};
     const warnings = [];
     let canvasesFrozen = 0;
+    const taintedCanvases = [];
     let scriptsStripped = 0;
     const assetUrls = new Set();
+
+    const canvasCssPath = (el, idx) => {
+      if (!el || el.nodeType !== 1) return "canvas[" + idx + "]";
+      if (el.id) return "canvas#" + el.id;
+      const cls = typeof el.className === "string"
+        ? el.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).map((c) => "." + c).join("")
+        : "";
+      return "canvas" + cls + "[" + idx + "]";
+    };
 
     const addUrl = (raw) => {
       if (!raw || typeof raw !== "string") return;
@@ -303,7 +326,35 @@ export function buildSnapshotCaptureExpression(opts: {
             dc.replaceWith(img);
             canvasesFrozen++;
           } catch {
+            dc.innerHTML = "";
             dc.setAttribute("data-vega-canvas-tainted", "1");
+            if (r.width > 0 && r.height > 0 && taintedCanvases.length < 24) {
+              const cid = "vega-tc-" + taintedCanvases.length;
+              dc.setAttribute("data-vega-tainted-id", cid);
+              const scrollX = window.scrollX || 0;
+              const scrollY = window.scrollY || 0;
+              taintedCanvases.push({
+                id: cid,
+                index: i,
+                selector: canvasCssPath(sc, i),
+                rect: {
+                  x: Math.round(r.left * 100) / 100,
+                  y: Math.round(r.top * 100) / 100,
+                  width: Math.round(r.width * 100) / 100,
+                  height: Math.round(r.height * 100) / 100,
+                },
+                docRect: {
+                  x: Math.round((r.left + scrollX) * 100) / 100,
+                  y: Math.round((r.top + scrollY) * 100) / 100,
+                  width: Math.round(r.width * 100) / 100,
+                  height: Math.round(r.height * 100) / 100,
+                },
+                className: typeof sc.className === "string" ? sc.className : "",
+                style: sc.getAttribute("style") || "",
+                display: getComputedStyle(sc).display || "",
+                idAttr: sc.id || "",
+              });
+            }
           }
         }
       }
@@ -380,7 +431,11 @@ export function buildSnapshotCaptureExpression(opts: {
 
     let bodyHtml = "";
     if (selector) {
-      const target = document.querySelector(selector);
+      const matched = Array.from(document.querySelectorAll(selector));
+      const target = matched.find((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      }) || matched[0] || null;
       if (!target) {
         return { error: "未找到目标元素：" + selector };
       }
@@ -465,6 +520,7 @@ export function buildSnapshotCaptureExpression(opts: {
       sheets,
       assetUrls: Array.from(assetUrls).slice(0, 260),
       canvasesFrozen,
+      taintedCanvases,
       scriptsStripped,
       warnings,
     };
@@ -477,7 +533,36 @@ export type SnapshotFetchOptions = {
   proxy?: string;
   signal?: AbortSignal;
   fetcher?: (url: string, init?: RequestInit) => Promise<Response>;
+  taintedCanvasImages?: ReadonlyMap<string, Buffer>;
 };
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildFrozenCanvasImgTag(tc: RawTaintedCanvas, src: string): string {
+  const attrs: Record<string, string> = {
+    src,
+    "data-vega-frozen-canvas": "1",
+    "data-vega-canvas-cdp": "1",
+  };
+  if (tc.idAttr) attrs.id = tc.idAttr;
+  if (tc.className) attrs.class = tc.className;
+  const styleParts: string[] = [];
+  const rawStyle = String(tc.style || "").trim();
+  if (rawStyle) styleParts.push(rawStyle.replace(/;+$/, ""));
+  if (!/(?:^|;)\s*width\s*:/i.test(rawStyle) && tc.rect.width > 0) {
+    styleParts.push(`width:${tc.rect.width}px`);
+  }
+  if (!/(?:^|;)\s*height\s*:/i.test(rawStyle) && tc.rect.height > 0) {
+    styleParts.push(`height:${tc.rect.height}px`);
+  }
+  if (tc.display && !/(?:^|;)\s*display\s*:/i.test(rawStyle)) {
+    styleParts.push(`display:${tc.display}`);
+  }
+  if (styleParts.length) attrs.style = styleParts.join(";");
+  return `<img${renderAttrs(attrs)}>`;
+}
 
 async function fetchAssetBuffer(
   url: string,
@@ -604,8 +689,34 @@ export async function materializeSnapshotBundle(
   }
   const stylesCss = cssParts.join("\n\n");
 
-  // 4. Rewrite HTML asset URLs and assemble clean, script-free `index.html`.
-  const rewrittenBody = rewriteHtmlAssetUrls(payload.bodyHtml || "", payload.url, assetMap);
+  // 4. Rewrite HTML asset URLs, replace any CDP-captured tainted canvases, and assemble clean, script-free `index.html`.
+  let canvasesFrozen = payload.canvasesFrozen || 0;
+  let rewrittenBody = rewriteHtmlAssetUrls(payload.bodyHtml || "", payload.url, assetMap);
+
+  if (fetchOpts.taintedCanvasImages?.size && Array.isArray(payload.taintedCanvases)) {
+    for (const tc of payload.taintedCanvases) {
+      if (!tc?.id) continue;
+      const pngBuf = fetchOpts.taintedCanvasImages.get(tc.id);
+      if (!pngBuf || !pngBuf.length) continue;
+      if (totalAssetBytes + pngBuf.length > MAX_TOTAL_ASSET_BYTES) {
+        warnings.push(`静态资源总量达到 ${Math.round(MAX_TOTAL_ASSET_BYTES / (1 << 20))}MiB 上限，跨域 Canvas(${tc.selector}) 跳过内联`);
+        continue;
+      }
+      const safeFile = tc.id.replace(/[^a-zA-Z0-9_-]/g, "_") + ".png";
+      await filesystem.writeFile(join(assetsDir, safeFile), pngBuf, { mode: 0o600 });
+      totalAssetBytes += pngBuf.length;
+      assetsInlined++;
+      const imgTag = buildFrozenCanvasImgTag(tc, `./assets/${safeFile}`);
+      const pattern = new RegExp(
+        `<canvas\\b[^>]*\\bdata-vega-tainted-id=(["'])${escapeRegExp(tc.id)}\\1[^>]*>[\\s\\S]*?<\\/canvas>`,
+        "i",
+      );
+      if (pattern.test(rewrittenBody)) {
+        rewrittenBody = rewrittenBody.replace(pattern, () => imgTag);
+        canvasesFrozen++;
+      }
+    }
+  }
   const indexHtml = [
     "<!doctype html>",
     `<html${renderAttrs(payload.htmlAttrs)}>`,
@@ -640,7 +751,7 @@ export async function materializeSnapshotBundle(
     crossOriginStylesheets: crossOriginCount,
     assetsInlined,
     assetsFailed,
-    canvasesFrozen: payload.canvasesFrozen || 0,
+    canvasesFrozen,
     scriptsStripped: payload.scriptsStripped || 0,
     totalBytes,
   };
@@ -935,7 +1046,7 @@ export async function runSnapshotSandbox(
 
   const openSnapshotTab = async (rec: SnapshotRecord, matchViewport = true) => {
     const targetUrl = session.localBrowser && rec.publicUrl ? rec.publicUrl : rec.localUrl;
-    const opened = await chrome.bridge.request("open_tab", { url: targetUrl, active: true }, signal);
+    const opened = await chrome.bridge.request("open", { url: targetUrl, active: true }, signal);
     const sandboxTabTag = String(opened?.tabTag || opened?.tab?.tag || "");
     assert(sandboxTabTag, "打开沙箱标签页失败");
     await chrome.claimTab(session.id, sandboxTabTag, hooks?.exclusive, hooks);
@@ -989,8 +1100,9 @@ export async function runSnapshotSandbox(
 
   const tab = await resolveUiTab(chrome, session.id, args.tab, signal, hooks);
 
-  // Capture raw DOM + stylesheets + frozen canvas data from the live tab.
-  const evalRes = await chrome.cdp(
+  // Capture raw DOM + stylesheets + frozen canvas data from the live tab (honoring 15s CDP timeout).
+  const evalRes = await sendCdp(
+    chrome,
     tab.tabTag,
     "Runtime.evaluate",
     {
@@ -999,13 +1111,58 @@ export async function runSnapshotSandbox(
       awaitPromise: false,
       timeout: 15000,
     },
-    undefined,
     signal,
+    15000,
   );
   assert(!evalRes?.exceptionDetails, evalRes?.exceptionDetails?.exception?.description || "抓取页面快照失败");
   const payload = evalRes?.result?.value as (RawDomCapturePayload & { error?: string }) | undefined;
   assert(payload && typeof payload === "object", "页面快照返回为空");
   assert(!payload.error, payload.error || "页面快照抓取失败");
+
+  // Capture any cross-origin tainted canvases host-side via CDP Page.captureScreenshot (immune to SecurityError).
+  const taintedCanvasImages = new Map<string, Buffer>();
+  if (freezeCanvases && Array.isArray(payload.taintedCanvases) && payload.taintedCanvases.length > 0) {
+    const runTaintedCaptures = async () => {
+      chrome.bridge?.hideCursor?.();
+      const baseDpr = Math.min(2, Math.max(1, Number(payload.viewport?.dpr) || 1));
+      for (const tc of payload.taintedCanvases || []) {
+        const rw = Math.ceil(Number(tc?.rect?.width) || 0);
+        const rh = Math.ceil(Number(tc?.rect?.height) || 0);
+        if (!tc?.id || rw <= 0 || rh <= 0) continue;
+        const maxEdge = Math.max(rw, rh);
+        const scale = maxEdge * baseDpr > 8192 ? Math.max(1, Math.floor((8192 / maxEdge) * 100) / 100) : baseDpr;
+        const clipX = Math.max(0, Math.floor(Number(tc.docRect?.x ?? tc.rect.x) || 0));
+        const clipY = Math.max(0, Math.floor(Number(tc.docRect?.y ?? tc.rect.y) || 0));
+        try {
+          const shot = await sendCdp(
+            chrome,
+            tab.tabTag,
+            "Page.captureScreenshot",
+            {
+              format: "png",
+              fromSurface: true,
+              captureBeyondViewport: true,
+              clip: { x: clipX, y: clipY, width: rw, height: rh, scale },
+            },
+            signal,
+            10000,
+          );
+          if (typeof shot?.data === "string" && shot.data.length > 0) {
+            taintedCanvasImages.set(tc.id, Buffer.from(shot.data, "base64"));
+          } else {
+            payload.warnings = [...(payload.warnings || []), `跨域 Canvas(${tc.selector}) CDP 截屏返回为空`];
+          }
+        } catch (err: any) {
+          payload.warnings = [...(payload.warnings || []), `跨域 Canvas(${tc.selector}) CDP 兜底截取失败：${clip(String(err?.message || err), 160)}`];
+        }
+      }
+    };
+    if (chrome.visualGate?.run) {
+      await chrome.visualGate.run(runTaintedCaptures);
+    } else {
+      await runTaintedCaptures();
+    }
+  }
 
   // Export browser cookies so authenticated cross-origin stylesheets/fonts/images download cleanly.
   const [cookieRes, proxy] = await Promise.all([
@@ -1025,6 +1182,7 @@ export async function runSnapshotSandbox(
     referer: payload.url,
     proxy,
     signal,
+    taintedCanvasImages,
   });
 
   const port = await manager.ensureLoopbackServer();

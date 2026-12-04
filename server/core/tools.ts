@@ -74,8 +74,20 @@ import { extForMime } from "./files";
 import { isDeepStrictEqual } from "node:util";
 import { codexActivity, codingCommand, codingResult, type CodingCLI } from "./coding-cli";
 import { cliEvidence, isUiPolishToolName, phaseReceiptNext, UI_POLISH_TOOLS, type PhaseRole } from "./agent-phase";
-import { UI_POLISH_TOOL_DEFINITIONS } from "./ui-polish-tools";
-import { captureElement, inspectStyles, runSpecCheck, runStylePatch, type StylePatchCompileEnv } from "./ui-polish";
+import {
+  UI_POLISH_READONLY_TOOLS,
+  UI_POLISH_READONLY_TOOL_DEFINITIONS,
+  UI_POLISH_TOOL_DEFINITIONS,
+} from "./ui-polish-tools";
+import {
+  captureElement,
+  inspectStyles,
+  runSpecCheck,
+  runStylePatch,
+  sampleElementPixels,
+  samplePixelsFromBuffer,
+  type StylePatchCompileEnv,
+} from "./ui-polish";
 import { computeVisualDiff, type VisualDiffOutputKind } from "./ui-visual-diff";
 import { runSnapshotSandbox } from "./ui-snapshot-sandbox";
 import {
@@ -446,7 +458,7 @@ export class Tools {
       parts.push(
         "[阶段委派] 阶段专家隔离执行并返回宿主核验的 evidence；可与其他独立阶段及互不冲突的主控工具同批并发发出，主控以 evidence 为据推进。" +
         (names.has("ui_polish_agent")
-          ? "凡涉及网页外观、样式/CSS 调整、布局/间距/配色/遮挡/溢出排查、视觉校准或对照设计参考核验（含基线测量与构建后视觉复验），优先直接委派 ui_polish_agent（与主控共享同一工作区与 /tmp），勿由主控直接盲改样式推送等 CI 或改派 browser_agent。"
+          ? "凡涉及网页外观、样式/CSS 调整、布局/间距/配色/遮挡/溢出排查、视觉校准或对照设计参考核验（含基线测量与构建后视觉复验），优先直接委派 ui_polish_agent（与主控共享同一工作区与 $TMPDIR，未设置时回退 /tmp），勿由主控直接盲改样式推送等 CI 或改派 browser_agent。"
           : ""),
       );
       const cli = externalCoding(this.config);
@@ -477,10 +489,15 @@ export class Tools {
   }
   async definitions(_model?: Model) {
     const uiPolish = this.activePhaseRole === "ui_polish_agent" && !this.session.agentChild && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
+    const browserAgent = this.activePhaseRole === "browser_agent" && !this.session.agentChild && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
     const browser = (this.session.scene === "computer" || uiPolish) && !this.session.agentChild && !this.session.readOnly && !(this.session.employeeId && !this.session.taskId);
     const defs: Tool[] = [
       ...(browser ? structuredClone(CHROME_TOOL_DEFINITIONS) : []),
-      ...(uiPolish ? structuredClone(UI_POLISH_TOOL_DEFINITIONS) : []),
+      ...(uiPolish
+        ? structuredClone(UI_POLISH_TOOL_DEFINITIONS)
+        : browserAgent
+          ? structuredClone(UI_POLISH_READONLY_TOOL_DEFINITIONS)
+          : []),
       schema(
         "polaris",
         "Delegate a complete cross-file codebase retrieval/analysis goal in one call. Internally combines repo structure, git commits, and 1–3 rounds of parallel read-only exploration (list/grep/outline/read/git) via a lightweight model, then reads and merges exact verified line ranges directly from disk with absolute paths, line numbers, compact 1-hop helpers, and configs—never hallucinating code. Do not scout first with serial bash `rg`/`grep`/`sed`/`cat` or speculative reads, and do not split one goal into multiple Polaris calls; already-returned source ranges can be used directly for answers or `edit` without re-reading. Defaults `root` to the current workspace cwd; when targeting a sub-repo or another project inside this isolated workspace, pass its verified absolute `root` directory (never guess `/root/...` or reuse unverified cross-user paths).",
@@ -811,7 +828,7 @@ export class Tools {
       for (const [scene, name, desc] of [
         ["coding", "code_agent", "委派隔离的编码专家完成大块工程任务：业务代码编写/修改、深度跨文件排错与审查、构建测试、复杂合入或多轮脚本开发（涉及需结合真实页面渲染效果排查或调优的前端样式/布局/视觉任务优先交 ui_polish_agent）；查目录/git状态/SHA/worktree/读少量文件等快速细碎检查由主控用 read/bash 直接完成，勿为此冷启动 code_agent。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅完整原文；需要续做同一领域或从中断/blocked/queued 恢复时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）挂载原文，并在 task 中写清本轮目标、条目范围、授权边界与校验标准（不含凭据）；跨仓库/前后端按独立模块拆成 2–3 个可并发子阶段，勿把已授权流程逐级切碎；完成后返回结论与宿主核验的文件/命令 evidence。"],
         ["computer", "browser_agent", "委派隔离的浏览器专家通过授权 Chrome 完成常规网页交互、点击/切面板/填表、登录与数据采集/截图取证。注意：凡涉及前端样式/CSS 排查、布局尺寸测量、界面外观调整、遮挡/溢出排查或视觉对比验收，请直接委派 ui_polish_agent，勿用 browser_agent 替代。宿主会自动注入任务目标、计划、共享账本（task_brief）与前序阶段索引，子阶段也可按需调用 phase_context/search_context/recall 查阅前序原文；续做同一现场时优先传 resumePhase 复用原会话；前置步骤已产出方案/规范/条目清单且本轮需据此执行时必须传 contextRefs（step:<N>/brief:<key>/phase:<id>/msg:<seq>）原样挂载，并在 task 中写清目标 URL（带时效签名的临时链过期前先刷新）、tabTag、本批负责条目与逐项核实要求（禁止用笼统概括替代已定清单，不含凭据；若目标站可能经 SSO 跳转至统一认证中心，不要仅凭初始业务域名预判密码本无凭据而在 task 中一刀切禁止登录，允许子阶段按实际落地的认证页核对密码本）；多组互不依赖的页面、子模块或可在独立标签互不干扰并行执行的条目分组，直接同批并发 2–3 个 browser_agent（各自新开独立标签并行），禁止探路式逐批串行切片（若目标为重型同源 SPA/Canvas 页面或记忆/前序已提示 CDP 超时/页面主线程繁忙，则改用单标签串行，用完及时关闭临时标签）；仅前后强依赖的同标签操作在单次调用中一气呵成；无通用 bash，返回结论与宿主核验的 URL/截图 evidence。"],
-        ["ui_polish", "ui_polish_agent", "委派融合型前端样式与视觉调优专家处理一切网页外观、界面样式、CSS/SCSS/Less 调整、排版布局、尺寸间距、字号配色、遮挡/溢出/滚动条修复、视觉校准及样式修改前后的基线测量与视觉验收。与主控共享同一工作区、任务文件目录及 /tmp，单阶段同时拥有源码读写/样式编译（read/edit/write/bash/polaris/mcp）、基础浏览器操控（browser_tabs/view/act/debug）及 6 个独占 UI 量化工具（ui_capture_element 无损 2x PNG 抓图、ui_visual_diff 宿主 sharp 并排/50%叠图/热区与抗文案差异指标、ui_style_patch 秒级 Live CSS 热注入与安全回滚、ui_inspect_styles CDP 级联归因与遮挡/溢出自动体检、ui_spec_check 设计规范/Figma 自动断言与硬墙预检、ui_snapshot_sandbox 重页面离线 DOM+CSS+静态资源快照沙箱）。即使同时涉及少量组件代码（TSX/Vue）配合，也应先由本阶段完成样式热调与视觉核验后再合入构建，构建后的视觉复验同样交本阶段，避免主控盲改推送干等 CI 或拆成 code_agent/browser_agent 往返；task 中写清目标页面 URL/状态、参考图或 Figma 节点（如有）、本地源码目录及允许修改边界，前置清单用 contextRefs 原样挂载。"],
+        ["ui_polish", "ui_polish_agent", "委派融合型前端样式与视觉调优专家处理一切网页外观、界面样式、CSS/SCSS/Less 调整、排版布局、尺寸间距、字号配色、遮挡/溢出/滚动条修复、视觉校准及样式修改前后的基线测量与视觉验收。与主控共享同一工作区、任务文件目录及 $TMPDIR（未设置时回退 /tmp，容器重启后仍保留），单阶段同时拥有源码读写/样式编译（read/edit/write/bash/polaris/mcp）、基础浏览器操控（browser_tabs/view/act/debug）及 7 个专用 UI 量化工具（ui_capture_element 无损 PNG 抓图、ui_sample_pixels 宿主 sharp 无损像素/色值/主色调采样、ui_visual_diff 宿主 sharp 并排/50%叠图/热区与抗文案差异指标、ui_style_patch 秒级 Live CSS 热注入与安全回滚、ui_inspect_styles CDP 级联归因与遮挡/溢出自动体检、ui_spec_check 设计规范/Figma 自动断言与硬墙预检、ui_snapshot_sandbox 重页面离线 DOM+CSS+静态资源快照沙箱；其中只读 ui_capture_element 与 ui_sample_pixels 也对 browser_agent 开放）。即使同时涉及少量组件代码（TSX/Vue）配合，也应先由本阶段完成样式热调与视觉核验后再合入构建，构建后的视觉复验同样交本阶段，避免主控盲改推送干等 CI 或拆成 code_agent/browser_agent 往返；task 中写清目标页面 URL/状态、参考图或 Figma 节点（如有）、本地源码目录及允许修改边界，前置清单用 contextRefs 原样挂载。"],
       ] as const) {
         if (!sceneAvailable(this.config, scene)) continue;
         if (this.session.readOnly && (scene === "computer" || scene === "ui_polish" || externalCoding(this.config))) continue;
@@ -880,7 +897,7 @@ export class Tools {
       const uiPolishRole = this.activePhaseRole === "ui_polish_agent";
       const keep = new Set<string>([
         ...(browserRole
-          ? [...CHROME_TOOLS]
+          ? [...CHROME_TOOLS, ...UI_POLISH_READONLY_TOOLS]
           : uiPolishRole
             ? [
                 "polaris",
@@ -892,6 +909,7 @@ export class Tools {
                 "browser_act",
                 "browser_debug",
                 ...UI_POLISH_TOOLS,
+                ...UI_POLISH_READONLY_TOOLS,
               ]
             : ["polaris", "workspace_probe", "mcp", ...(!this.session.readOnly ? ["write", "edit", "bash", "bash_poll"] : [])]),
         "read",
@@ -1158,7 +1176,7 @@ export class Tools {
       }
       return result;
     }
-    if (isUiPolishToolName(call.name)) {
+    if (isUiPolishToolName(call.name) || UI_POLISH_READONLY_TOOLS.has(call.name)) {
       const { _after, ...publicArgs } = call.arguments || {};
       const validated = checkArgs(definition.parameters, publicArgs);
       return await this.executeUiPolishTool(call.name, validated);
@@ -1871,7 +1889,37 @@ export class Tools {
     return { browser, hooks };
   }
   private async executeUiPolishTool(name: string, a: Obj): Promise<Outcome> {
-    assert(this.activePhaseRole === "ui_polish_agent", `${name} 仅在 ui_polish_agent 阶段可用`);
+    if (UI_POLISH_READONLY_TOOLS.has(name)) {
+      assert(
+        this.activePhaseRole === "ui_polish_agent" || this.activePhaseRole === "browser_agent",
+        `${name} 仅在 ui_polish_agent 或 browser_agent 阶段可用`,
+      );
+    } else {
+      assert(this.activePhaseRole === "ui_polish_agent", `${name} 仅在 ui_polish_agent 阶段可用`);
+    }
+
+    if (name === "ui_sample_pixels") {
+      const hasSelector = typeof a.selector === "string" && a.selector.trim().length > 0;
+      const hasImage = typeof a.image === "string" && a.image.trim().length > 0;
+      assert(hasSelector || hasImage, "ui_sample_pixels 需要提供 selector（实时 CDP 截取）或 image（已有图片引用）");
+      assert(!(hasSelector && hasImage), "ui_sample_pixels 的 selector 与 image 不能同时传入，请二选一");
+      if (hasImage) {
+        const imgBuf = await this.resolveUiImageBuffer(a.image, "image");
+        const sampled = await samplePixelsFromBuffer(imgBuf, {
+          points: Array.isArray(a.points) ? a.points : undefined,
+          rects: Array.isArray(a.rects) ? a.rects : undefined,
+          coordinateSpace: a.coordinateSpace,
+          topK: a.topK,
+          quantizeStep: a.quantizeStep,
+          backgroundHex: typeof a.backgroundHex === "string" ? a.backgroundHex : undefined,
+          backgroundTolerance: a.backgroundTolerance,
+        });
+        return { value: { image: String(a.image).trim(), ...sampled } };
+      }
+      const { browser, hooks } = await this.uiChromeContext(name);
+      const res = await sampleElementPixels(browser, this.session, a, this.signal, hooks);
+      return { value: res.value, ...(res.images ? { images: res.images } : {}) };
+    }
 
     if (name === "ui_visual_diff") {
       const [designBuf, actualBuf] = await Promise.all([

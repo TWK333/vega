@@ -53,6 +53,12 @@ export type SingletonLockOptions = {
   timeoutSeconds?: number;
   keepaliveMs?: number;
   onLost?: (reason: string) => void;
+  /** Number of recovery attempts before declaring lock loss (default 3). */
+  recoverAttempts?: number;
+  /** Base backoff delay in ms between recovery attempts (default 1000; 1s, 2s for 3 attempts). */
+  recoverDelayMs?: number;
+  /** GET_LOCK timeout in seconds per recovery attempt (default 1). */
+  recoverLockTimeoutSeconds?: number;
 };
 
 const LOCK_ERROR = (database: string, lockName: string, timeoutSeconds: number) =>
@@ -74,8 +80,12 @@ export class MysqlSingletonLock {
   private closed = false;
   private lost = false;
   private recovering?: Promise<void>;
+  private recoverSleepCancel?: () => void;
   private readonly timeoutSeconds: number;
   private readonly keepaliveMs: number;
+  private readonly recoverAttempts: number;
+  private readonly recoverDelayMs: number;
+  private readonly recoverLockTimeoutSeconds: number;
   private readonly onLost?: (reason: string) => void;
   private readonly onDisconnect = () => {
     if (!this.closed) void this.recover("锁连接中断");
@@ -89,7 +99,14 @@ export class MysqlSingletonLock {
   ) {
     this.timeoutSeconds = opts.timeoutSeconds ?? 30;
     this.keepaliveMs = opts.keepaliveMs ?? 30_000;
+    this.recoverAttempts = Math.max(1, Math.floor(opts.recoverAttempts ?? 3));
+    this.recoverDelayMs = Math.max(0, Math.floor(opts.recoverDelayMs ?? 1000));
+    this.recoverLockTimeoutSeconds = Math.max(0, Math.floor(opts.recoverLockTimeoutSeconds ?? 1));
     this.onLost = opts.onLost;
+  }
+
+  get isLost() {
+    return this.lost;
   }
 
   static async acquire(
@@ -155,6 +172,23 @@ export class MysqlSingletonLock {
     }
   }
 
+  private waitRecoverBackoff(ms: number): Promise<void> {
+    if (ms <= 0 || this.closed || this.lost) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        if (this.recoverSleepCancel === cancel) this.recoverSleepCancel = undefined;
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      timer.unref?.();
+      const cancel = () => {
+        clearTimeout(timer);
+        done();
+      };
+      this.recoverSleepCancel = cancel;
+    });
+  }
+
   private recover(cause: string): Promise<void> {
     if (this.closed || this.lost) return Promise.resolve();
     if (this.recovering) return this.recovering;
@@ -164,28 +198,42 @@ export class MysqlSingletonLock {
     const task = (async () => {
       await old?.end().catch(() => {});
       if (this.closed) return;
-      let next: LockConnection | undefined;
-      try {
-        next = await this.connect();
-        const [rows] = await next.query("SELECT GET_LOCK(?, 0) AS locked", [this.lockName]);
-        if (this.closed) {
-          await next.query("SELECT RELEASE_LOCK(?)", [this.lockName]).catch(() => {});
-          await next.end().catch(() => {});
-          return;
+      for (let attempt = 1; attempt <= this.recoverAttempts; attempt++) {
+        if (this.closed || this.lost) return;
+        let next: LockConnection | undefined;
+        try {
+          next = await this.connect();
+          if (this.closed) {
+            await next.end().catch(() => {});
+            return;
+          }
+          const [rows] = await next.query("SELECT GET_LOCK(?, ?) AS locked", [
+            this.lockName,
+            this.recoverLockTimeoutSeconds,
+          ]);
+          if (this.closed) {
+            await next.query("SELECT RELEASE_LOCK(?)", [this.lockName]).catch(() => {});
+            await next.end().catch(() => {});
+            return;
+          }
+          if (lockFlag(rows, "locked") === 1) {
+            this.conn = next;
+            this.attach(next);
+            return;
+          }
+        } catch {
+          // Transient connect/query hiccup; close handle and retry if attempts remain.
         }
-        if (lockFlag(rows, "locked") === 1) {
-          this.conn = next;
-          this.attach(next);
-          return;
+        await next?.end().catch(() => {});
+        if (attempt < this.recoverAttempts && !this.closed && !this.lost) {
+          const delayMs = Math.min(this.recoverDelayMs * attempt, Math.max(this.recoverDelayMs, 2000));
+          await this.waitRecoverBackoff(delayMs);
         }
-      } catch {
-        // Fall through to mark lock lost.
       }
-      await next?.end().catch(() => {});
       if (this.closed || this.lost) return;
       this.lost = true;
       this.stopTimer();
-      this.onLost?.(`${cause}，且无法重新获取 MySQL 单活锁（${this.lockName}）`);
+      this.onLost?.(`${cause}，且在 ${this.recoverAttempts} 次重试后仍无法重新获取 MySQL 单活锁（${this.lockName}）`);
     })().finally(() => {
       if (this.recovering === task) this.recovering = undefined;
     });
@@ -196,6 +244,7 @@ export class MysqlSingletonLock {
   async release() {
     this.closed = true;
     this.stopTimer();
+    this.recoverSleepCancel?.();
     await this.recovering?.catch(() => {});
     const conn = this.conn;
     this.conn = undefined;

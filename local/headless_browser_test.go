@@ -251,6 +251,75 @@ func TestWebSocketTextFrameRoundtrip(t *testing.T) {
 	}
 }
 
+func writeTestMaskedWSFrame(buf *bytes.Buffer, fin bool, opcode byte, payload []byte) {
+	b0 := opcode & 0x0f
+	if fin {
+		b0 |= 0x80
+	}
+	buf.WriteByte(b0)
+	n := len(payload)
+	switch {
+	case n < 126:
+		buf.WriteByte(byte(n) | 0x80)
+	case n < 65536:
+		buf.Write([]byte{126 | 0x80, byte(n >> 8), byte(n)})
+	default:
+		buf.Write([]byte{127 | 0x80, 0, 0, 0, 0, byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)})
+	}
+	mask := []byte{0x12, 0x34, 0x56, 0x78}
+	buf.Write(mask)
+	for i, b := range payload {
+		buf.WriteByte(b ^ mask[i%4])
+	}
+}
+
+func TestWebSocketMultiFrameFragmentationAndInterleavedControl(t *testing.T) {
+	// Reassemble a >256 KiB message split across 4 RFC 6455 frames with an interleaved ping & pong in between.
+	part1 := bytes.Repeat([]byte("A"), 90*1024)
+	part2 := bytes.Repeat([]byte("B"), 90*1024)
+	part3 := bytes.Repeat([]byte("C"), 90*1024)
+	part4 := []byte(`{"tail":true}`)
+	expected := append(append(append(append([]byte{}, part1...), part2...), part3...), part4...)
+
+	var wire bytes.Buffer
+	writeTestMaskedWSFrame(&wire, false, 0x1, part1)
+	writeTestMaskedWSFrame(&wire, true, 0x9, []byte("hb"))
+	writeTestMaskedWSFrame(&wire, false, 0x0, part2)
+	writeTestMaskedWSFrame(&wire, true, 0xA, []byte("ok"))
+	writeTestMaskedWSFrame(&wire, false, 0x0, part3)
+	writeTestMaskedWSFrame(&wire, true, 0x0, part4)
+
+	var seenControls []byte
+	op, data, err := readWebSocketMessage(bufio.NewReader(&wire), func(opcode byte, payload []byte) error {
+		seenControls = append(seenControls, opcode)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("fragmented reassembly failed: %v", err)
+	}
+	if op != 0x1 || !bytes.Equal(data, expected) {
+		t.Fatalf("reassembled mismatch: op=%d len=%d want=%d", op, len(data), len(expected))
+	}
+	if len(seenControls) != 2 || seenControls[0] != 0x9 || seenControls[1] != 0xA {
+		t.Fatalf("expected interleaved ping/pong control callbacks, got %v", seenControls)
+	}
+
+	// Orphan continuation frame must return an error.
+	var orphan bytes.Buffer
+	writeTestMaskedWSFrame(&orphan, true, 0x0, []byte("orphan"))
+	if _, _, err := readWebSocketFrame(bufio.NewReader(&orphan)); err == nil {
+		t.Fatal("orphan continuation frame must fail")
+	}
+
+	// Interleaved non-continuation data frame mid-message must fail.
+	var badSeq bytes.Buffer
+	writeTestMaskedWSFrame(&badSeq, false, 0x1, []byte("start"))
+	writeTestMaskedWSFrame(&badSeq, true, 0x1, []byte("nested"))
+	if _, _, err := readWebSocketFrame(bufio.NewReader(&badSeq)); err == nil {
+		t.Fatal("nested data frame during fragmentation must fail")
+	}
+}
+
 // 切换设置 / 退出时的 stop 要能重复调用，并把启动失败的重试退避清掉（否则切回无头会白等 20 秒）。
 func TestHeadlessStopClearsRetryBackoff(t *testing.T) {
 	headless := &headlessChrome{dir: t.TempDir(), failure: &headlessFailure{message: "x", retryAt: time.Now().Add(time.Minute)}}

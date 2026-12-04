@@ -1,5 +1,5 @@
 import { createServer } from "node:net";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdir, chmod, chown, lstat, readdir, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
@@ -27,13 +27,29 @@ export function tenantEnvironment(identity, extra = {}) {
   return env;
 }
 const dropPrivileges = (identity) => ["--reuid=" + identity.uid, "--regid=" + identity.uid, "--clear-groups", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--"];
-function system(command, args) {
-  const result = spawnSync(command, args, { encoding: "utf8", timeout: 10000, env: { PATH: "/usr/sbin:/usr/bin:/bin", LANG: "C.UTF-8" } });
+export function execCommand(command, args, options = {}) {
+  return new Promise((resolve) => {
+    execFile(
+      command,
+      args,
+      { encoding: "utf8", killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, ...options },
+      (error, stdout = "", stderr = "") => {
+        if (!error) return resolve({ status: 0, stdout, stderr, error: undefined });
+        if (typeof error.code === "number" && !error.killed && !error.signal) {
+          return resolve({ status: error.code, stdout, stderr, error: undefined });
+        }
+        resolve({ status: null, stdout, stderr, error });
+      },
+    );
+  });
+}
+async function system(command, args, run = execCommand) {
+  const result = await run(command, args, { timeout: 10000, env: { PATH: "/usr/sbin:/usr/bin:/bin", LANG: "C.UTF-8" } });
   if (result.error || result.status !== 0) throw Error(`${command} failed: ${result.error?.message || result.stderr}`);
   return result.stdout;
 }
-function lookup(kind, key) {
-  const result = spawnSync("/usr/bin/getent", [kind, String(key)], { encoding: "utf8", timeout: 10000 });
+async function lookup(kind, key, run = execCommand) {
+  const result = await run("/usr/bin/getent", [kind, String(key)], { timeout: 10000 });
   if (result.error || (result.status !== 0 && result.status !== 2)) throw Error("Cannot inspect system identities");
   return result.status === 0 ? result.stdout.trim().split(":") : undefined;
 }
@@ -48,9 +64,11 @@ async function directory(path, uid, gid, mode) {
 }
 
 export class CloudSupervisor {
-  constructor(data = "/data", workspace = "/workspace", socket = "/run/vega/cloud.sock") {
+  constructor(data = "/data", workspace = "/workspace", socket = "/run/vega/cloud.sock", opts = {}) {
     this.data = data; this.workspace = workspace; this.socket = socket;
-    this.children = new Map(); this.sockets = new Set(); this.tail = Promise.resolve(); this.ready = new Map();
+    this.exec = opts.exec || execCommand;
+    this.spawn = opts.spawn || spawn;
+    this.children = new Map(); this.cleanups = new Set(); this.sockets = new Set(); this.tail = Promise.resolve(); this.ready = new Map();
   }
   async start() {
     if (process.platform !== "linux" || process.getuid() !== 0) throw Error("Docker cloud isolation requires the trusted root launcher; refusing shared-UID fallback");
@@ -96,7 +114,7 @@ export class CloudSupervisor {
       let row = this.db.prepare("SELECT uid FROM users WHERE owner=?").get(owner);
       if (!row) {
         let uid = Number(this.db.prepare("SELECT COALESCE(MAX(uid),10000)+1 AS uid FROM users").get().uid);
-        while (uid < 60000 && (lookup("passwd", uid) || lookup("group", uid))) uid++;
+        while (uid < 60000 && ((await lookup("passwd", uid, this.exec)) || (await lookup("group", uid, this.exec)))) uid++;
         if (uid >= 60000) throw Error("Cloud UID range exhausted");
         this.db.prepare("INSERT INTO users VALUES(?,?)").run(owner, uid);
         row = { uid };
@@ -105,17 +123,22 @@ export class CloudSupervisor {
       if (!Number.isInteger(uid) || uid < 10001 || uid >= 60000) throw Error("Invalid saved cloud UID");
       const name = "vega_u" + uid, guard = join(this.workspace, ".vega-users", owner);
       const identity = { owner, uid, name, home: join(guard, "home"), cwd: join(guard, "workspace"), tmp: join(guard, "tmp") };
-      const account = lookup("passwd", uid), named = lookup("passwd", name), group = lookup("group", uid), namedGroup = lookup("group", name);
+      const [account, named, group, namedGroup] = await Promise.all([
+        lookup("passwd", uid, this.exec),
+        lookup("passwd", name, this.exec),
+        lookup("group", uid, this.exec),
+        lookup("group", name, this.exec),
+      ]);
       if ((account && account[0] !== name) || (named && Number(named[2]) !== uid) || (group && group[0] !== name) || (namedGroup && Number(namedGroup[2]) !== uid)) throw Error("Saved cloud UID/GID conflicts with a system account");
-      if (!group) system("/usr/sbin/groupadd", ["--gid", String(uid), name]);
-      if (!account) system("/usr/sbin/useradd", ["--uid", String(uid), "--gid", String(uid), "--no-create-home", "--home-dir", identity.home, "--shell", "/usr/sbin/nologin", name]);
+      if (!group) await system("/usr/sbin/groupadd", ["--gid", String(uid), name], this.exec);
+      if (!account) await system("/usr/sbin/useradd", ["--uid", String(uid), "--gid", String(uid), "--no-create-home", "--home-dir", identity.home, "--shell", "/usr/sbin/nologin", name], this.exec);
       else if (Number(account[3]) !== uid || account[5] !== identity.home || account[6] !== "/usr/sbin/nologin") throw Error("Saved cloud account attributes changed");
       // Root owns the guard: a task cannot expose its private directory by chmod'ing its own workspace.
       await directory(guard, 0, uid, 0o710);
       await directory(identity.home, uid, uid, 0o700);
       await directory(identity.cwd, uid, uid, 0o700);
       await directory(identity.tmp, uid, uid, 0o700);
-      system("/usr/bin/setpriv", [...dropPrivileges(identity), process.execPath, "-e", "require('node:fs').rmSync(process.argv[1], {recursive:true,force:true})", join(identity.tmp, "keys")]);
+      await system("/usr/bin/setpriv", [...dropPrivileges(identity), process.execPath, "-e", "require('node:fs').rmSync(process.argv[1], {recursive:true,force:true})", join(identity.tmp, "keys")], this.exec);
       return identity;
     });
     this.tail = task.catch(() => {});
@@ -125,16 +148,36 @@ export class CloudSupervisor {
   }
   accept(socket) {
     this.sockets.add(socket);
-    let requested = false, child, identity, executing = false, cleaned = false;
+    let requested = false, child, identity, executing = false, cleanupTask;
     const kill = () => {
-      if (!child?.pid || cleaned) return;
-      cleaned = true;
-      // A reused process-group ID must not let cleanup signal another user's processes as root.
-      if (executing) spawnSync("/usr/bin/setpriv", [...dropPrivileges(identity), process.execPath, "-e", "try{process.kill(-Number(process.argv[1]),'SIGKILL')}catch{}", String(child.pid)], { env: { PATH: "/usr/bin:/bin" }, timeout: 5000 });
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (!child?.pid) return Promise.resolve();
+      if (cleanupTask) return cleanupTask;
+      const pid = child.pid;
+      const target = child;
+      const runCleanup = (async () => {
+        try {
+          // A reused process-group ID must not let cleanup signal another user's processes as root.
+          if (executing && identity) {
+            await this.exec(
+              "/usr/bin/setpriv",
+              [...dropPrivileges(identity), process.execPath, "-e", "try{process.kill(-Number(process.argv[1]),'SIGKILL')}catch{}", String(pid)],
+              { env: { PATH: "/usr/bin:/bin" }, timeout: 5000, killSignal: "SIGKILL" },
+            );
+          }
+        } catch {} finally {
+          if (target.exitCode === null && target.signalCode === null) {
+            try { target.kill("SIGKILL"); } catch {}
+          }
+        }
+      })().finally(() => {
+        this.cleanups.delete(runCleanup);
+      });
+      this.cleanups.add(runCleanup);
+      cleanupTask = runCleanup;
+      return runCleanup;
     };
     socket.on("error", () => {});
-    socket.on("close", () => { this.sockets.delete(socket); kill(); });
+    socket.on("close", () => { this.sockets.delete(socket); void kill(); });
     socket.setTimeout(30000, () => { if (!requested) socket.destroy(); });
     frames(socket, (message) => {
       if (requested) {
@@ -164,7 +207,7 @@ export class CloudSupervisor {
           tenantEnvironment(identity, request.env); // Validate, but never give user variables to the privileged setpriv loader.
           env.VEGA_CLOUD_LAUNCH = JSON.stringify({ command, args, cwd: request.cwd || identity.cwd, env: request.env || {} });
         }
-        child = spawn("/usr/bin/setpriv", [...dropPrivileges(identity), process.execPath, join(here, filesystem ? "cloud-worker.mjs" : "cloud-run.mjs")], {
+        child = this.spawn("/usr/bin/setpriv", [...dropPrivileges(identity), process.execPath, join(here, filesystem ? "cloud-worker.mjs" : "cloud-run.mjs")], {
           cwd: "/", env, detached: true,
           stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
         });
@@ -175,7 +218,13 @@ export class CloudSupervisor {
         });
         child.once("error", (error) => { send(socket, { error: error.message }); socket.end(); });
         child.once("close", (code) => {
-          this.children.delete(child); kill(); send(socket, { exit: code ?? 1 }); socket.end();
+          this.children.delete(child);
+          void kill().finally(() => {
+            if (!socket.destroyed && socket.writable) {
+              send(socket, { exit: code ?? 1 });
+              socket.end();
+            }
+          });
         });
         if (filesystem) child.stdin.end(JSON.stringify(encode({ method: request.method, args: request.args })));
         else send(socket, { ready: true });
@@ -184,7 +233,8 @@ export class CloudSupervisor {
   }
   async close() {
     for (const socket of this.sockets) socket.destroy();
-    for (const kill of this.children.values()) kill();
+    const kills = [...this.children.values()].map((kill) => kill());
+    await Promise.allSettled([...kills, ...this.cleanups]);
     if (this.server) await new Promise((yes) => this.server.close(yes));
     this.db?.close();
   }

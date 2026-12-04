@@ -44,7 +44,42 @@ export function defaultHeadlessUserAgent(env = process.env, osPlatform = platfor
   return `Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36`;
 }
 
-export function headlessArguments(profile: string, extension: string, network?: Pick<PrivateBrowser, "port" | "proxy">) {
+const DEFAULT_HEADLESS_MAX_OLD_SPACE_MB = 512;
+const DEFAULT_HEADLESS_RENDERER_LIMIT = 4;
+
+function parseOptionalBoundedInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number | undefined {
+  const trimmed = raw?.trim().toLowerCase();
+  if (!trimmed) return fallback;
+  if (trimmed === "0" || trimmed === "off" || trimmed === "none" || trimmed === "false") return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return Math.max(min, Math.min(max, Math.round(parsed)));
+}
+
+export function headlessArguments(
+  profile: string,
+  extension: string,
+  network?: Pick<PrivateBrowser, "port" | "proxy">,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  const maxOldSpaceMb = parseOptionalBoundedInt(
+    env.VEGA_HEADLESS_MAX_OLD_SPACE_MB,
+    DEFAULT_HEADLESS_MAX_OLD_SPACE_MB,
+    128,
+    8192,
+  );
+  const rendererLimit = parseOptionalBoundedInt(
+    env.VEGA_HEADLESS_RENDERER_LIMIT,
+    DEFAULT_HEADLESS_RENDERER_LIMIT,
+    1,
+    32,
+  );
+  const disableBgThrottling = env.VEGA_HEADLESS_DISABLE_BG_THROTTLING === "1";
   const args = [
     "--headless=new",
     "--no-first-run",
@@ -57,10 +92,19 @@ export function headlessArguments(profile: string, extension: string, network?: 
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     // Cloud/VPC smart DNS can resolve same-region COS/OSS domains to internal IPs, triggering Chromium LNA/PNA blocks on http:// pages in direct mode.
     "--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests",
-    "--disable-background-timer-throttling",
-    "--disable-backgrounding-occluded-windows",
-    "--disable-renderer-backgrounding",
-    `--user-agent=${defaultHeadlessUserAgent()}`,
+    // Allow background headless tabs to throttle by default so idle SPA tabs do not peg CPU;
+    // opt in via VEGA_HEADLESS_DISABLE_BG_THROTTLING=1 only when unthrottled background timers are required.
+    ...(disableBgThrottling
+      ? [
+          "--disable-background-timer-throttling",
+          "--disable-backgrounding-occluded-windows",
+          "--disable-renderer-backgrounding",
+        ]
+      : []),
+    // Cap per-renderer V8 heap and renderer process count so heavy SPA/chart tabs cannot OOM-kill the host server.
+    ...(maxOldSpaceMb !== undefined ? [`--js-flags=--max-old-space-size=${maxOldSpaceMb}`] : []),
+    ...(rendererLimit !== undefined ? [`--renderer-process-limit=${rendererLimit}`] : []),
+    `--user-agent=${defaultHeadlessUserAgent(env)}`,
     // No "started debugging this browser" bar (headless shows it too): it shrank the viewport 56px on every attach.
     // Safe here: the private profile only runs the Vega extension.
     "--silent-debugger-extension-api",

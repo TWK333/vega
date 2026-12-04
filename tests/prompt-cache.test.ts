@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { Store, type Message } from "../server/core/store";
+import { promptHistory } from "../server/core/history";
 import { Providers } from "../server/core/provider";
 import { Engine } from "../server/core/engine";
 import { Catalog } from "../server/core/catalog";
@@ -308,4 +309,57 @@ test("Engine preserves byte-identical serialized prefix (including Epic BOOST dy
   assert.match(requests[0].messages[2].content, new RegExp(BOOST));
   assert.match(requests[1].messages[2].content, new RegExp(BOOST));
   assert.match(requests[1].messages[5].content, new RegExp(BOOST));
+});
+
+test("epoch-based DOM and image pruning keeps historical prompt prefix byte-identical within each epoch", () => {
+  const rows: Message[] = [{ seq: 1, role: "user", text: "audit dashboard" }];
+  const addCapture = (n: number) => {
+    const id = `c-${n}`;
+    rows.push(
+      { seq: rows.length + 1, role: "assistant", calls: [{ id, name: "browser_view", arguments: { tab: "C1" } }] },
+      {
+        seq: rows.length + 2,
+        role: "tool",
+        callId: id,
+        name: "browser_view",
+        text: JSON.stringify({
+          tab: "C1",
+          snapshotId: id,
+          elements: `[1] button "Btn ${n}"`,
+          text: `DOM body ${n}`,
+          images: [{ path: `cap-${n}.jpg`, url: `/api/files/cap-${n}.jpg` }],
+        }),
+        images: [{ mime: "image/jpeg", path: `cap-${n}.jpg` }],
+      },
+    );
+    return promptHistory(rows);
+  };
+
+  // Turns 1..5 stay within epoch 0: every turn preserves exact prefix of the previous turn!
+  const t1 = addCapture(1);
+  const t2 = addCapture(2);
+  const t3 = addCapture(3);
+  const t4 = addCapture(4);
+  const t5 = addCapture(5);
+  assert.deepEqual(t2.slice(0, t1.length), t1);
+  assert.deepEqual(t3.slice(0, t2.length), t2);
+  assert.deepEqual(t4.slice(0, t3.length), t3);
+  assert.deepEqual(t5.slice(0, t4.length), t4);
+
+  // Turn 6 hits the first epoch boundary: captures 1..4 flush together, keeping 5..6.
+  const t6 = addCapture(6);
+  assert.deepEqual(t6.flatMap((m) => (m.images || []).map((im) => im.path)), ["cap-5.jpg", "cap-6.jpg"]);
+
+  // Turns 7..9 stay within epoch 1: zero in-place prefix mutation across 3 consecutive turns!
+  const t7 = addCapture(7);
+  const t8 = addCapture(8);
+  const t9 = addCapture(9);
+  assert.deepEqual(t7.slice(0, t6.length), t6);
+  assert.deepEqual(t8.slice(0, t7.length), t7);
+  assert.deepEqual(t9.slice(0, t8.length), t8);
+  assert.equal(t9.flatMap((m) => m.images || []).length, 5);
+
+  // Turn 10 hits the second epoch boundary: captures 5..8 flush together, keeping 9..10.
+  const t10 = addCapture(10);
+  assert.deepEqual(t10.flatMap((m) => (m.images || []).map((im) => im.path)), ["cap-9.jpg", "cap-10.jpg"]);
 });

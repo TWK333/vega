@@ -1689,3 +1689,227 @@ test('open surfaces viewError with contention hint when Page.createIsolatedWorld
   assert.match(res.viewError || '', /Page\.createIsolatedWorld/);
   assert.match(res.viewError || '', /单标签串行/);
 });
+
+test('decorative cursor skips ensureWorld on uninitialized worlds and skips completely in headless mode', async () => {
+  let createWorldCalls = 0;
+  const evalExprs = [];
+  const { scope } = createHarness({
+    onCdp: async (method, params) => {
+      if (method === 'Page.createIsolatedWorld') {
+        createWorldCalls++;
+        return { executionContextId: 10 + createWorldCalls };
+      }
+      if (method === 'Runtime.evaluate') {
+        evalExprs.push(String(params?.expression || ''));
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand; globalThis.__setHeadless = v => { headlessMode = v; };', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const tag = tabs[0].tag;
+
+  // 1) Non-headless, uninitialized world: coordinate click & wait with skipView must NEVER call Page.createIsolatedWorld just for cursor!
+  const coordClick = await scope.__exec('act', {
+    tabTag: tag,
+    steps: [{ op: 'click', x: 100, y: 120 }, { op: 'wait', ms: 10 }],
+    view: false,
+    skipView: true,
+  });
+  assert.equal(coordClick.ok, true);
+  assert.equal(createWorldCalls, 0, 'coordinate click/wait must not trigger ensureWorld solely for decorative cursor');
+  assert.ok(!evalExprs.some(e => e.includes('cursor.moveTo') || e.includes('cursor.click') || e.includes('cursor?.keepAlive')), 'uninitialized world skips cursor evals');
+
+  // 2) First doView calls Page.createIsolatedWorld ONCE (for observe), never twice (cursor.show before observe skipped).
+  await scope.__exec('view', { tabTag: tag, viewOpts: { screenshot: false } });
+  assert.equal(createWorldCalls, 1, 'first view must create isolated world exactly once');
+
+  // 3) Headless mode skips infobar resize settle and all decorative virtual cursor calls even when world exists.
+  evalExprs.length = 0;
+  scope.__setHeadless(true);
+  await scope.__exec('stop', { tabTag: tag });
+  await scope.__exec('view', { tabTag: tag, viewOpts: { screenshot: false } });
+  await scope.__exec('act', { tabTag: tag, steps: [{ op: 'click', x: 50, y: 60 }, { op: 'press', key: 'Enter' }, { op: 'wait', ms: 5 }], viewOpts: { screenshot: false } });
+  assert.ok(!evalExprs.some(e => e.includes("addEventListener('resize'")), 'headless attach must skip infobar resize settle wait');
+  assert.ok(!evalExprs.some(e => e.includes('cursor.') || e.includes('cursor?.')), 'headless mode must skip all decorative cursor animations');
+});
+
+test('ensureWorld deduplicates concurrent calls per frame and probes __novaBrowser.v before re-evaluating 74KB runtime', async () => {
+  let createCalls = 0;
+  let fullRuntimeEvals = 0;
+  let probeEvals = 0;
+  let alreadyInjected = true;
+  let releaseCreate;
+  const createGate = new Promise(r => { releaseCreate = r; });
+  const fakeRuntime = '(() => { if (globalThis.__novaBrowser?.v === 8) return; /* ' + 'x'.repeat(2000) + ' */ })();';
+
+  const { scope } = createHarness({
+    onCdp: async (method, params) => {
+      if (method === 'Page.createIsolatedWorld') {
+        createCalls++;
+        await createGate;
+        return { executionContextId: 77 };
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression || '');
+        if (expr === 'globalThis.__novaBrowser?.v === 8') {
+          probeEvals++;
+          return { result: { value: alreadyInjected } };
+        }
+        if (expr === fakeRuntime) {
+          fullRuntimeEvals++;
+          return { result: { value: undefined } };
+        }
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__ensureWorld = ensureWorld; globalThis.__setRuntime = r => { pageRuntime = r; }; globalThis.__clearTab = id => clearContexts(getState(id));', scope);
+  scope.__setRuntime(fakeRuntime);
+
+  // Concurrent ensureWorld calls on the same frame must share one in-flight Page.createIsolatedWorld promise.
+  const p1 = scope.__ensureWorld(11, null, 'main-frame', { timeoutMs: 3000 });
+  const p2 = scope.__ensureWorld(11, null, 'main-frame', { timeoutMs: 3000 });
+  const p3 = scope.__ensureWorld(11, null, 'main-frame', { timeoutMs: 3000 });
+  await new Promise(r => setTimeout(r, 15));
+  releaseCreate();
+  const [c1, c2, c3] = await Promise.all([p1, p2, p3]);
+  assert.deepEqual([c1, c2, c3], [77, 77, 77]);
+  assert.equal(createCalls, 1, 'in-flight ensureWorld must deduplicate Page.createIsolatedWorld');
+  assert.equal(probeEvals, 1, 'must probe globalThis.__novaBrowser?.v === 8 once');
+  assert.equal(fullRuntimeEvals, 0, 'must skip re-evaluating full pageRuntime when addScriptToEvaluateOnNewDocument already injected it');
+
+  // When probe returns false (pre-existing tab before attach), full pageRuntime is evaluated once.
+  alreadyInjected = false;
+  scope.__clearTab(11);
+  const c4 = await scope.__ensureWorld(11, null, 'main-frame', { timeoutMs: 3000 });
+  assert.equal(c4, 77);
+  assert.equal(probeEvals, 2);
+  assert.equal(fullRuntimeEvals, 1, 'must evaluate full pageRuntime when probe reports runtime absent');
+});
+
+test('doAct skips doView on wait-only view:false and surfaces viewError in doAct and eval', async () => {
+  let observeAttempts = 0;
+  let failObserve = true;
+  const { scope } = createHarness({
+    onCdp: async (method, params) => {
+      const expr = String(params?.expression || '');
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.observe(')) {
+        observeAttempts++;
+        if (failObserve) throw Error('Chrome 调试命令响应超时 (Page.createIsolatedWorld)');
+      }
+      if (method === 'Runtime.evaluate' && expr.includes('__novaBrowser.evalCode(')) {
+        return { result: { value: { ok: true, value: 42 } } };
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const tag = tabs[0].tag;
+
+  // 1) Wait-only with view:false / skipView:true skips doView completely.
+  const waited = await scope.__exec('act', { tabTag: tag, steps: [{ op: 'wait', ms: 15 }], view: false, skipView: true });
+  assert.equal(waited.ok, true);
+  assert.equal(waited.completed, 1);
+  assert.equal(waited.view, null);
+  assert.equal(waited.viewError, undefined);
+  assert.equal(observeAttempts, 0, 'wait-only skipView must not invoke doView/observe');
+
+  // 2) doAct with viewOpts surfaces viewError instead of silently swallowing doView timeout.
+  const actWithFailView = await scope.__exec('act', { tabTag: tag, steps: [{ op: 'wait', ms: 5 }], viewOpts: { screenshot: false } });
+  assert.equal(actWithFailView.ok, true);
+  assert.equal(actWithFailView.view, null);
+  assert.match(actWithFailView.viewError || '', /Page\.createIsolatedWorld/);
+
+  // 3) eval with withView=true surfaces viewError instead of silently swallowing doView timeout.
+  const evalWithFailView = await scope.__exec('eval', { tabTag: tag, code: '42', withView: true, viewOpts: { screenshot: false } });
+  assert.equal(evalWithFailView.ok, true);
+  assert.equal(evalWithFailView.value, 42);
+  assert.equal(evalWithFailView.view, null);
+  assert.match(evalWithFailView.viewError || '', /Page\.createIsolatedWorld/);
+});
+
+test('op=cdp and debuggerCall honor caller-specified timeoutMs clamped to [1000, 25000]', async () => {
+  const { scope } = createHarness({
+    onCdp: async (method) => {
+      if (method === 'DOMSnapshot.captureSnapshot') return { documents: [] };
+      return undefined;
+    },
+  });
+  const delays = [];
+  const origSetTimeout = scope.setTimeout;
+  scope.setTimeout = (fn, ms, ...rest) => {
+    delays.push(ms);
+    return origSetTimeout(fn, ms, ...rest);
+  };
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand; globalThis.__debuggerCall = debuggerCall;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const tag = tabs[0].tag;
+
+  // Caller requests 18000ms with matching expiresAt -> timer uses ~18000ms (not hard-capped at 10000ms).
+  delays.length = 0;
+  await scope.__exec('cdp', { tabTag: tag, method: 'DOMSnapshot.captureSnapshot', timeoutMs: 18000 }, { expiresAt: Date.now() + 20000 });
+  assert.ok(delays.some(d => d >= 17500 && d <= 18000), `expected ~18000ms CDP timeout, saw ${JSON.stringify(delays)}`);
+
+  // Caller requests 90000ms -> clamped to 25000ms.
+  delays.length = 0;
+  await scope.__exec('cdp', { tabTag: tag, method: 'DOMSnapshot.captureSnapshot', timeoutMs: 90000 }, { expiresAt: Date.now() + 90000 });
+  assert.ok(delays.some(d => d >= 24500 && d <= 25000), `expected clamped 25000ms CDP timeout, saw ${JSON.stringify(delays)}`);
+
+  // Caller requests 100ms -> clamped up to 1000ms.
+  delays.length = 0;
+  await scope.__debuggerCall({ expiresAt: Date.now() + 5000, timeoutMs: 100 }, async () => 'ok');
+  assert.ok(delays.some(d => d === 1000), `expected lower-clamped 1000ms timeout, saw ${JSON.stringify(delays)}`);
+});
+
+test('op=eval supports guarded world="main" omitting contextId while keeping isolated default', async () => {
+  const evalCalls = [];
+  let createWorldCalls = 0;
+  const { scope } = createHarness({
+    onCdp: async (method, params) => {
+      if (method === 'Page.createIsolatedWorld') {
+        createWorldCalls++;
+        return { executionContextId: 44 };
+      }
+      if (method === 'Runtime.evaluate') {
+        evalCalls.push(params);
+        if (String(params?.expression || '').includes('__novaBrowser.evalCode(')) {
+          return { result: { value: { ok: true, value: 'from-isolated' } } };
+        }
+        if (params?.contextId === undefined && String(params?.expression || '').includes('window.echarts')) {
+          return { result: { value: { ok: true, value: { hasEcharts: true } } } };
+        }
+      }
+      return undefined;
+    },
+  });
+  const src = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  runInNewContext(src + '\nglobalThis.__exec = executeCommand;', scope);
+  const { tabs } = await scope.__exec('tabs', {});
+  const tag = tabs[0].tag;
+
+  // 1) world="main" executes via Runtime.evaluate omitting contextId and without Page.createIsolatedWorld.
+  const mainRes = await scope.__exec('eval', { tabTag: tag, code: '({ hasEcharts: !!window.echarts })', world: 'main' });
+  assert.equal(mainRes.ok, true);
+  assert.deepEqual(mainRes.value, { hasEcharts: true });
+  assert.equal(createWorldCalls, 0, 'world="main" must not create an isolated world');
+  const mainCall = evalCalls.find(p => String(p?.expression || '').includes('window.echarts'));
+  assert.ok(mainCall, 'expected MAIN-world Runtime.evaluate call');
+  assert.equal(mainCall.contextId, undefined, 'MAIN-world eval must omit contextId');
+  assert.equal(mainCall.returnByValue, true);
+  assert.ok(mainCall.timeout > 0 && mainCall.timeout <= 6000, 'MAIN-world eval must be timeout-bounded');
+
+  // 2) Default (omitted world) still uses isolated world + __novaBrowser.evalCode.
+  const isoRes = await scope.__exec('eval', { tabTag: tag, code: '"from-isolated"' });
+  assert.equal(isoRes.ok, true);
+  assert.equal(isoRes.value, 'from-isolated');
+  assert.equal(createWorldCalls, 1, 'default isolated eval creates isolated world');
+
+  // 3) Invalid world throws explicitly.
+  await assert.rejects(scope.__exec('eval', { tabTag: tag, code: '1', world: 'unsafe' }), /world/);
+});

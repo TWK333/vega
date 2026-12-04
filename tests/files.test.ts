@@ -357,6 +357,25 @@ test("blobs store binary payloads on disk rather than in the database, and cloud
 
     await store.files.remove(store.files.task("e-ws", "t-ws"), session.ownerId);
     assert(!existsSync(writtenShot), "removing task files cleans up the workspace archive directory too");
+
+    // Fallback archives written to files.root stay readable via files.read(fromUrl, owner) even when cloud workspace is unavailable,
+    // while explicit cross-tenant workspace paths remain strictly blocked.
+    const fbName = "fallback-output.json";
+    const fbPath = await store.files.writeFallback(session, fbName, JSON.stringify({ ok: true }));
+    const fbFromUrl = store.files.fromUrl(["employees", "e-ws", "t-ws", fbName]);
+    assert.equal((await store.files.read(fbFromUrl, session.ownerId)).toString("utf8"), JSON.stringify({ ok: true }));
+    assert.equal(fbPath, fbFromUrl);
+
+    process.env.VEGA_CLOUD_SOCKET = join(dir, "missing-cloud.sock");
+    assert.equal(
+      (await store.files.read(fbFromUrl, session.ownerId)).toString("utf8"),
+      JSON.stringify({ ok: true }),
+      "server fallback file must remain readable when cloud workspace socket is unavailable",
+    );
+    await assert.rejects(
+      store.files.read(join(wsDir, ".vega-files", "employees", "e-ws", "t-ws", fbName), "other-user"),
+      /Invalid workspace archive path/,
+    );
   } finally {
     await store.close();
   }

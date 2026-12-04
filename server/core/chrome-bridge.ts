@@ -15,7 +15,20 @@ const MED_OPS = new Set([
   "stop", "downloads", "cursor_hide", "reload_ext", "set_proxy", "tabs", "status", "connect",
 ]);
 
-export function requestTimeout(operation: string) {
+const MIN_CDP_TIMEOUT_MS = 1000;
+const MAX_CDP_TIMEOUT_MS = 25000;
+
+function parseCdpTimeout(value: unknown): number | undefined {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Math.max(MIN_CDP_TIMEOUT_MS, Math.min(MAX_CDP_TIMEOUT_MS, Math.round(n)));
+}
+
+export function requestTimeout(operation: string, timeoutMs?: number) {
+  if (operation === "cdp" && timeoutMs !== undefined) {
+    const custom = parseCdpTimeout(timeoutMs);
+    if (custom !== undefined) return custom;
+  }
   if (LONG_OPS.has(operation)) return 25000;
   if (MED_OPS.has(operation)) return 10000;
   return 8000;
@@ -58,10 +71,19 @@ export class ChromeBridge {
 
   constructor(public privateInstance = false, public runtime = "") {}
 
+  private isHeadlessBridge() {
+    return this.privateInstance || process.env.VEGA_BROWSER_MODE === "isolated";
+  }
+
   setRuntime(runtime: string) {
     if (!runtime || runtime === this.runtime) return;
     this.runtime = runtime;
-    const hello = JSON.stringify({ type: "hello", version: this.version, runtime: this.runtime });
+    const hello = JSON.stringify({
+      type: "hello",
+      version: this.version,
+      runtime: this.runtime,
+      headless: this.isHeadlessBridge(),
+    });
     for (const c of this.clients.values()) {
       if (c.ws && c.ws.readyState === WebSocket.OPEN) {
         try { c.ws.send(hello); } catch {}
@@ -135,7 +157,12 @@ export class ChromeBridge {
       }
       this.onPoll?.();
       try {
-        ws.send(JSON.stringify({ type: "hello", version: this.version, runtime: this.runtime }));
+        ws.send(JSON.stringify({
+          type: "hello",
+          version: this.version,
+          runtime: this.runtime,
+          headless: this.isHeadlessBridge(),
+        }));
       } catch {}
 
       // Flush any commands queued while reconnecting.
@@ -250,6 +277,7 @@ export class ChromeBridge {
     args: Obj,
     signal?: AbortSignal,
     client = this.primary()?.[0],
+    opts?: { timeoutMs?: number },
   ): Promise<any> {
     assert(
       client,
@@ -257,8 +285,18 @@ export class ChromeBridge {
     );
     signal?.throwIfAborted();
     if (operation !== "status" && operation !== "set_proxy") this.onActivity?.();
-    const key = id(),
-      timeout = requestTimeout(operation);
+    const key = id();
+    const requestedTimeout =
+      opts?.timeoutMs !== undefined
+        ? opts.timeoutMs
+        : operation === "cdp"
+          ? args?.timeoutMs
+          : undefined;
+    const timeout = requestTimeout(operation, requestedTimeout as number | undefined);
+    const wireArgs =
+      operation === "cdp" && opts?.timeoutMs !== undefined && args?.timeoutMs === undefined
+        ? { ...args, timeoutMs: timeout }
+        : args;
     let expiresAt = Date.now() + timeout;
     let cursorCreditedMs = 0;
     let lockCreditedMs = 0;
@@ -319,11 +357,11 @@ export class ChromeBridge {
       const peer = this.clients.get(client!);
       if (peer?.ws && peer.ws.readyState === WebSocket.OPEN) {
         try {
-          peer.ws.send(JSON.stringify({ type: "cmd", id: key, op: operation, args, expiresAt }));
+          peer.ws.send(JSON.stringify({ type: "cmd", id: key, op: operation, args: wireArgs, expiresAt }));
           return;
         } catch {}
       }
-      queue.push({ id: key, operation, args, expiresAt });
+      queue.push({ id: key, operation, args: wireArgs, expiresAt });
       this.queues.set(client!, queue);
       this.queued.emit(client!);
     });

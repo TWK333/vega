@@ -230,7 +230,7 @@ test("projection repairs missing/orphan pairs and trims old Chrome DOM without r
     { seq: 3, role: "tool", callId: "orphan", text: "must not be sent" },
     { seq: 4, role: "assistant", thinking: "current thinking" },
   ];
-  for (let n = 0; n < 4; n++) {
+  for (let n = 0; n < 6; n++) {
     rows.push(
       {
         seq: 5 + n * 2,
@@ -260,10 +260,10 @@ test("projection repairs missing/orphan pairs and trims old Chrome DOM without r
   assert(fixed.some((m) => m.thinking === "current thinking"));
   const chrome = fixed.filter((m) => m.name === "chrome_inspect");
   assert(!chrome[0].text?.includes("dom-0"));
-  assert(chrome[2].text?.includes("dom-2"));
+  assert(chrome[4].text?.includes("dom-4"));
   assert(chrome[0].text?.includes("completedActions"));
   assert(rows[0].thinking === "old secret reasoning");
-  assert(rows.at(-7)?.text?.includes("dom-0"));
+  assert(rows.at(-11)?.text?.includes("dom-0"));
 });
 test("new user turns preserve native reasoning prefixes and usage anchors in ACP and auto modes", async () => {
   for (const mode of ["acp", "auto"] as const) {

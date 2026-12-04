@@ -141,6 +141,19 @@
       "reasoningEffort": "medium"
     }
   },
+  "gpt-6.2-sol": {
+    "limit": { "context": 200000, "output": 128000 },
+    "reasoning": true,
+    "variants": {
+      "high": { "reasoningEffort": "high" },
+      "medium": { "reasoningEffort": "medium" },
+      "low": { "reasoningEffort": "low" }
+    },
+    "options": {
+      "supportsReasoningEffort": true,
+      "reasoningEffort": "medium"
+    }
+  },
   "gpt-image-2": {
     "limit": { "context": 32000, "output": 8192 },
     "reasoning": false,

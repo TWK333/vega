@@ -200,13 +200,29 @@ export class Files {
     await writeFile(path, data, { mode: 0o600 });
     return path;
   }
-  /** Write directly into server `files.root` (bypassing user cloud workspace) as an archive fallback without touching DB blobs. */
+  /**
+   * Write directly into server `files.root` (bypassing user cloud workspace) as an archive fallback without touching DB blobs.
+   * Keeps strict 0o700/0o600 service-UID permissions so multi-tenant cloud isolation is preserved on shared `files.root`;
+   * callers should expose `files.url(path)` (`/api/files/...`) so reads flow through access-controlled `files.read()` instead of raw tenant bash.
+   */
   async writeFallback(owner: Session | string, name: string, data: Uint8Array | string) {
     const dir = resolve(this.dir(owner)), path = resolve(dir, name);
     assert(path.startsWith(dir + sep), "Invalid archive file name");
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     await writeFile(path, data, { mode: 0o600 });
     return path;
+  }
+  private isFallbackRecoverableWsError(error: any): boolean {
+    const code = String(error?.code || "");
+    if (["ENOENT", "ENOTDIR", "EACCES", "EPERM", "EIO", "ECONNREFUSED", "EPIPE", "ECONNRESET", "ETIMEDOUT"].includes(code)) {
+      return true;
+    }
+    const msg = String(error?.message || "");
+    // Never swallow symlink/path-escape security assertions from readSafeFile.
+    if (/Invalid archive file|Archive path outside workspace root|Invalid workspace archive path/.test(msg)) {
+      return false;
+    }
+    return false;
   }
   /** The web address of a file under root or a workspace `.vega-files` directory. */
   url(path: string) {
@@ -216,7 +232,13 @@ export class Files {
   /** Locate a regular file in the user workspace, `root`, or read-only legacy fallback roots without following symlinks. */
   private async existingFile(path: string, ownerId?: string): Promise<string | undefined> {
     const rel = this.archiveRel(path);
-    const ws = rel ? await this.workspaceRootByOwner(ownerId || this.cloudOwnerFromPath(path)) : undefined;
+    const cloudOwner = this.cloudOwnerFromPath(path);
+    const ws = rel
+      ? await this.workspaceRootByOwner(ownerId || cloudOwner).catch((err) => {
+          if (cloudOwner) throw err;
+          return undefined;
+        })
+      : undefined;
     if (ws && rel) {
       const candidate = resolve(ws.root, rel);
       if (candidate.startsWith(resolve(ws.root) + sep)) {
@@ -362,13 +384,16 @@ export class Files {
     }
     const rel = this.archiveRel(path);
     if (rel) {
-      const ws = await this.workspaceRootByOwner(ownerId);
+      // When reading a server `files.root` archive path (e.g. written by `writeFallback`),
+      // prefer the tenant's workspace copy if healthy, but fall back cleanly to `files.root`
+      // if the tenant workspace is unavailable or returns a recoverable FS/socket error.
+      const ws = await this.workspaceRootByOwner(ownerId).catch(() => undefined);
       if (ws) {
         const candidate = resolve(ws.root, rel);
         if (candidate.startsWith(resolve(ws.root) + sep)) {
           try { return await this.readSafeFile(ws.fs, ws.root, candidate); }
           catch (error: any) {
-            if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+            if (!this.isFallbackRecoverableWsError(error)) throw error;
           }
         }
       }

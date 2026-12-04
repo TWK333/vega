@@ -140,7 +140,7 @@ function browserTrailStep(items: Obj[], step: Obj): string | undefined {
 
 export class Chrome {
   /** Max non-blank controllable tabs kept open in a headless private browser before evicting oldest unowned idle tabs. */
-  static DEFAULT_MAX_HEADLESS_TABS = 4;
+  static DEFAULT_MAX_HEADLESS_TABS = 3;
   maxHeadlessTabs = (() => {
     const raw = Number(process.env.VEGA_MAX_HEADLESS_TABS);
     return Number.isInteger(raw) && raw >= 1 && raw <= 32 ? raw : Chrome.DEFAULT_MAX_HEADLESS_TABS;
@@ -148,15 +148,30 @@ export class Chrome {
   gate = new Mutex();
   /** Short mutex serializing viewport-activating operations (capture, tab open, select_tab) across concurrent tabs. */
   visualGate = new Mutex();
+  /** Serializes headless pre-open idle tab eviction + open so concurrent opens cannot race stale lastKnownTabs. */
+  private headlessOpenGate = new Mutex();
   tabGates = new Map<string, Mutex>();
   /** Runtime tab ownership: maps tabTag → active owning session id so concurrent sessions never collide on tabs. */
   tabOwners = new Map<string, string>();
   activeTabs = new Map<string, string>();
   snapshots = new Map<string, TabSnapshot>();
+  snapshotsById = new Map<string, TabSnapshot>();
   private tabLastUsed = new Map<string, number>();
   private humanTouchedTabs = new Set<string>();
   private closingTabs = new Set<string>();
   private lastKnownTabs: Obj[] = [];
+  private recordSnapshotById(snap: TabSnapshot) {
+    this.snapshotsById.delete(snap.id);
+    this.snapshotsById.set(snap.id, snap);
+    if (this.snapshotsById.size > 64) {
+      const oldest = this.snapshotsById.keys().next().value;
+      if (oldest) this.snapshotsById.delete(oldest);
+    }
+  }
+  private forgetSnapshotsForTab(tag: string) {
+    for (const k of [...this.snapshots.keys()]) if (k.endsWith(`:${tag}`)) this.snapshots.delete(k);
+    for (const [k, snap] of [...this.snapshotsById.entries()]) if (snap.tabTag === tag) this.snapshotsById.delete(k);
+  }
   tabGate(tag: string) {
     let gate = this.tabGates.get(tag);
     if (!gate) this.tabGates.set(tag, (gate = new Mutex()));
@@ -228,7 +243,7 @@ export class Chrome {
             AbortSignal.any([AbortSignal.timeout(4000), signal]),
           );
           for (const [k, active] of this.activeTabs) if (active === tag) this.activeTabs.delete(k);
-          for (const k of [...this.snapshots.keys()]) if (k.endsWith(`:${tag}`)) this.snapshots.delete(k);
+          this.forgetSnapshotsForTab(tag);
           for (const [k, obs] of this.observations) if (obs.tabTag === tag) this.observations.delete(k);
           this.tabLastUsed.delete(tag);
           await hooks?.closed?.(tag).catch(() => {});
@@ -462,10 +477,17 @@ export class Chrome {
     params: Obj = {},
     sessionId?: string,
     signal?: AbortSignal,
+    timeoutMs?: number,
   ) {
     return this.bridge.request(
       "cdp",
-      { tabTag: tag, method, params, sessionId },
+      {
+        tabTag: tag,
+        method,
+        params,
+        sessionId,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      },
       signal,
     );
   }
@@ -1856,7 +1878,7 @@ export class Chrome {
     const pageUrl = String(raw?.url || "");
     const pageTitle = String(raw?.title || "");
     const pageText = String(raw?.text || "");
-    this.snapshots.set(`${owner}:${tag}`, {
+    const snapRecord: TabSnapshot = {
       id: snapId,
       tabTag: tag,
       url: pageUrl,
@@ -1866,7 +1888,18 @@ export class Chrome {
       mapping,
       items,
       delivered: nextDelivered,
-    });
+    };
+    this.recordSnapshotById(snapRecord);
+    if (!cropCss) {
+      this.snapshots.set(`${owner}:${tag}`, snapRecord);
+    } else if (!prevSnap) {
+      // Never poison the tab's primary viewport mapping with a cropped zoom ShotMapping.
+      this.snapshots.set(`${owner}:${tag}`, {
+        ...snapRecord,
+        mapping: undefined,
+        delivered: undefined,
+      });
+    }
 
     const scrollArr = Array.isArray(raw?.scroll) ? raw.scroll : [0, 0, cssW, cssH];
     let scrollYOut = Math.round(Number(scrollArr[1]) || 0);
@@ -1950,7 +1983,7 @@ export class Chrome {
         let snapId = snapArg;
         if (op !== "experience_search") {
           const tag = this.resolveBoundTab(owner, tabArg);
-          const snap = this.snapshots.get(`${owner}:${tag}`);
+          const snap = (typeof snapArg === "string" && snapArg ? this.snapshotsById.get(snapArg) : undefined) || this.snapshots.get(`${owner}:${tag}`);
           assert(snap && Date.now() - snap.captured <= 180000, "保存或反馈经验前需先查看该标签页（180秒内）");
           snapId ||= snap.id;
           context = { id: snapId, origin: new URL(snap.url).origin };
@@ -1990,39 +2023,47 @@ export class Chrome {
         }
         if (action === "open") {
           const url = args.url ? httpURL(args.url).href : undefined;
-          // In headless server browsers, open concurrent/exclusive tabs in dedicated windows so each tab stays
-          // active=true in its own window without competing on per-window shotLocks, stealing focus, or pausing frames.
           const headless = Boolean((this.bridge as any)?.privateInstance) || process.env.VEGA_BROWSER_MODE === "isolated";
-          const newWindow = headless && args.incognito !== true && (Boolean(hooks?.exclusive) || this.tabOwners.size > 0);
-          // Reclaim oldest unowned idle headless tabs BEFORE loading a new page so leaked tabs from completed phases
-          // cannot pile up into 8-9 unthrottled 1920x1200 windows and starve the renderer main thread.
-          if (headless && this.maxHeadlessTabs > 0 && this.lastKnownTabs.length >= this.maxHeadlessTabs) {
-            await this.evictIdleHeadlessTabs(this.lastKnownTabs, Math.max(1, this.maxHeadlessTabs - 1), "", hooks, signal);
-          }
-          // Do not hold global gate/visualGate across waitForLoad + doView:
-          // the extension serializes fast tab/window creation (global:open) and per-window screenshots (shotLocks),
-          // allowing concurrent browser_agent sessions to open and load different pages in parallel.
-          const res = await this.bridge.request("open", {
-            url,
-            incognito: args.incognito,
-            ...(newWindow ? { newWindow: true } : {}),
-            ...(withView && url ? { viewOpts } : {}),
-          }, signal);
-          const openedTag = String(res.tabTag || res.tab || "");
-          if (openedTag) {
-            await this.claimTab(owner, openedTag, !!hooks?.exclusive, hooks);
-            await recordOpened(hooks, openedTag);
-            this.activeTabs.set(owner, openedTag);
-          }
-          this.recordKnownTabs(res.tabs);
-          const finalRawTabs = headless && this.maxHeadlessTabs > 0
-            ? await this.evictIdleHeadlessTabs(res.tabs, this.maxHeadlessTabs, openedTag, hooks, signal)
-            : res.tabs;
-          const tabs = await this.visibleTabs(owner, finalRawTabs, hooks) || [];
-          const out: Obj = { tab: openedTag, tabs: compactBrowserTabs(tabs) };
-          if (res.view) Object.assign(out, await this.formatView(owner, openedTag, res.view, true));
-          else if (res.viewError) out.viewError = String(res.viewError);
-          return out;
+          const runOpen = async () => {
+            // Only allocate a dedicated headless window when another session already holds a tab or
+            // when an exclusive session is opening its first tab; additional tabs in the same session
+            // share its window so background tabs can throttle instead of stacking 1920x1200 active windows.
+            const hasOtherOwner = [...this.tabOwners.values()].some((holder) => holder !== owner);
+            const ownerHasTab = [...this.tabOwners.values()].some((holder) => holder === owner);
+            const allowNewWindow = process.env.VEGA_HEADLESS_NEW_WINDOW !== "0";
+            const newWindow =
+              headless &&
+              allowNewWindow &&
+              args.incognito !== true &&
+              (hasOtherOwner || (Boolean(hooks?.exclusive) && !ownerHasTab));
+            // Reclaim oldest unowned idle headless tabs BEFORE loading a new page (serialized by headlessOpenGate)
+            // so concurrent opens cannot race stale lastKnownTabs or pile up heavy SPA windows.
+            if (headless && this.maxHeadlessTabs > 0 && this.lastKnownTabs.length >= this.maxHeadlessTabs) {
+              await this.evictIdleHeadlessTabs(this.lastKnownTabs, Math.max(1, this.maxHeadlessTabs - 1), "", hooks, signal);
+            }
+            const res = await this.bridge.request("open", {
+              url,
+              incognito: args.incognito,
+              ...(newWindow ? { newWindow: true } : {}),
+              ...(withView && url ? { viewOpts } : {}),
+            }, signal);
+            const openedTag = String(res.tabTag || res.tab || "");
+            if (openedTag) {
+              await this.claimTab(owner, openedTag, !!hooks?.exclusive, hooks);
+              await recordOpened(hooks, openedTag);
+              this.activeTabs.set(owner, openedTag);
+            }
+            this.recordKnownTabs(res.tabs);
+            const finalRawTabs = headless && this.maxHeadlessTabs > 0
+              ? await this.evictIdleHeadlessTabs(res.tabs, this.maxHeadlessTabs, openedTag, hooks, signal)
+              : res.tabs;
+            const tabs = await this.visibleTabs(owner, finalRawTabs, hooks) || [];
+            const out: Obj = { tab: openedTag, tabs: compactBrowserTabs(tabs) };
+            if (res.view) Object.assign(out, await this.formatView(owner, openedTag, res.view, true));
+            else if (res.viewError) out.viewError = String(res.viewError);
+            return out;
+          };
+          return headless ? await this.headlessOpenGate.run(runOpen) : await runOpen();
         }
         const tag = this.resolveBoundTab(owner, args.tab);
         await this.claimTab(owner, tag, !!hooks?.exclusive, hooks);
@@ -2041,7 +2082,7 @@ export class Chrome {
           const tabs = await this.visibleTabs(owner, res.tabs, hooks) || [];
           if (action === "close") {
             if (this.activeTabs.get(owner) === tag) this.activeTabs.delete(owner);
-            this.snapshots.delete(`${owner}:${tag}`);
+            this.forgetSnapshotsForTab(tag);
             for (const [key, obs] of this.observations) if (obs.tabTag === tag) this.observations.delete(key);
             if (this.tabOwners.get(tag) === owner) this.tabOwners.delete(tag);
             this.tabLastUsed.delete(tag);
@@ -2062,34 +2103,38 @@ export class Chrome {
         await this.claimTab(owner, tag, !!hooks?.exclusive, hooks);
         if (hooks) await hooks.used(tag);
         this.activeTabs.set(owner, tag);
-        const snap = this.snapshots.get(`${owner}:${tag}`);
         const annotate = args.annotate !== false;
-        const viewOpts: Obj = {
-          scope: args.scope,
-          query: args.query,
-          maxItems: args.maxItems,
-          maxTextChars: args.maxTextChars,
-          screenshot: args.screenshot !== false,
-          ...(annotate ? {} : { clean: true }),
-        };
-        if (args.zoom) {
-          if (args.zoom.id !== undefined) viewOpts.zoomId = args.zoom.id;
-          else if (args.zoom.x !== undefined && args.zoom.y !== undefined && args.zoom.width !== undefined && args.zoom.height !== undefined) {
-            const m = snap?.mapping;
-            if (m) {
-              const [cx0, cy0] = m.imageToCss(args.zoom.x, args.zoom.y);
-              const [cx1, cy1] = m.imageToCss(
-                Math.min(m.pixelWidth, args.zoom.x + args.zoom.width),
-                Math.min(m.pixelHeight, args.zoom.y + args.zoom.height),
-              );
-              viewOpts.zoomRect = [cx0, cy0, Math.max(1, cx1 - cx0), Math.max(1, cy1 - cy0)];
-            } else {
-              viewOpts.zoomRect = [args.zoom.x, args.zoom.y, args.zoom.width, args.zoom.height];
-            }
-          }
-        }
         const trackStream = !args.query && !args.zoom;
         return await this.tabGate(tag).run(async () => {
+          const explicitSnap = typeof args.snapshotId === "string" && args.snapshotId
+            ? this.snapshotsById.get(args.snapshotId)
+            : undefined;
+          const snap = (explicitSnap && explicitSnap.tabTag === tag ? explicitSnap : undefined)
+            || this.snapshots.get(`${owner}:${tag}`);
+          const viewOpts: Obj = {
+            scope: args.scope,
+            query: args.query,
+            maxItems: args.maxItems,
+            maxTextChars: args.maxTextChars,
+            screenshot: args.screenshot !== false,
+            ...(annotate ? {} : { clean: true }),
+          };
+          if (args.zoom) {
+            if (args.zoom.id !== undefined) viewOpts.zoomId = args.zoom.id;
+            else if (args.zoom.x !== undefined && args.zoom.y !== undefined && args.zoom.width !== undefined && args.zoom.height !== undefined) {
+              const m = snap?.mapping;
+              if (m) {
+                const [cx0, cy0] = m.imageToCss(args.zoom.x, args.zoom.y);
+                const [cx1, cy1] = m.imageToCss(
+                  Math.min(m.pixelWidth, args.zoom.x + args.zoom.width),
+                  Math.min(m.pixelHeight, args.zoom.y + args.zoom.height),
+                );
+                viewOpts.zoomRect = [cx0, cy0, Math.max(1, cx1 - cx0), Math.max(1, cy1 - cy0)];
+              } else {
+                viewOpts.zoomRect = [args.zoom.x, args.zoom.y, args.zoom.width, args.zoom.height];
+              }
+            }
+          }
           const raw = await this.bridge.request("view", { tabTag: tag, viewOpts }, signal);
           return this.formatView(owner, tag, raw, annotate, trackStream);
         });
@@ -2100,47 +2145,56 @@ export class Chrome {
         await this.claimTab(owner, tag, !!hooks?.exclusive, hooks);
         if (hooks) await hooks.used(tag);
         this.activeTabs.set(owner, tag);
-        const prevSnap = this.snapshots.get(`${owner}:${tag}`);
-        const mapping = prevSnap?.mapping;
-        const mappedSteps: Obj[] = [];
-        for (const rawStep of args.steps || []) {
-          const step: Obj = { ...rawStep };
-          if (step.op === "click" || step.op === "hover") {
-            if (step.id === undefined) {
-              assert(typeof step.x === "number" && typeof step.y === "number", "缺少 id 或 x/y 坐标");
-              const [cx, cy] = mapBrowserPoint(mapping, step.x, step.y);
-              step.x = cx; step.y = cy;
-            }
-          } else if (step.op === "type") {
-            assertCredentialInput(step.text);
-            await this.checkTabCredentialUrl(owner, tag, String(step.text || ""), credentials, signal);
-            if (step.id === undefined && (step.x !== undefined || step.y !== undefined)) {
-              assert(typeof step.x === "number" && typeof step.y === "number", "type 坐标需同时提供 x 和 y");
-              const [cx, cy] = mapBrowserPoint(mapping, step.x, step.y);
-              step.x = cx; step.y = cy;
-            }
-          } else if (step.op === "drag") {
-            const [cx1, cy1] = mapBrowserPoint(mapping, step.x1, step.y1);
-            const [cx2, cy2] = mapBrowserPoint(mapping, step.x2, step.y2);
-            step.x1 = cx1; step.y1 = cy1; step.x2 = cx2; step.y2 = cy2;
-          } else if (step.op === "scroll") {
-            if (step.id === undefined && (step.x !== undefined || step.y !== undefined)) {
-              const [cx, cy] = mapBrowserPoint(mapping, step.x ?? 640, step.y ?? 400);
-              step.x = cx; step.y = cy;
-            }
-          } else if (step.op === "press") {
-            assert(validKeySpec(step.key), `不支持的按键：${step.key}`);
-          } else if (step.op === "upload") {
-            assert(typeof step.selector === "string" && step.selector.trim(), "upload 需要非空 selector");
-            assert(Array.isArray(step.files) && step.files.length >= 1 && step.files.length <= 16, "upload 需要 1–16 个文件");
-            step.files = await Promise.all(step.files.map((p: string) => this.workspaceFile(cwd, p)));
-          }
-          mappedSteps.push(step);
-        }
-
         return await this.tabGate(tag).run(async () => {
-          const viewOpts = { screenshot: args.screenshot !== false };
-          const res = await this.bridge.request("act", { tabTag: tag, steps: mappedSteps, viewOpts }, signal);
+          const explicitSnap = typeof args.snapshotId === "string" && args.snapshotId
+            ? this.snapshotsById.get(args.snapshotId)
+            : undefined;
+          const prevSnap = (explicitSnap && explicitSnap.tabTag === tag ? explicitSnap : undefined)
+            || this.snapshots.get(`${owner}:${tag}`);
+          const mapping = prevSnap?.mapping;
+          const mappedSteps: Obj[] = [];
+          for (const rawStep of args.steps || []) {
+            const step: Obj = { ...rawStep };
+            if (step.op === "click" || step.op === "hover") {
+              if (step.id === undefined) {
+                assert(typeof step.x === "number" && typeof step.y === "number", "缺少 id 或 x/y 坐标");
+                const [cx, cy] = mapBrowserPoint(mapping, step.x, step.y);
+                step.x = cx; step.y = cy;
+              }
+            } else if (step.op === "type") {
+              assertCredentialInput(step.text);
+              await this.checkTabCredentialUrl(owner, tag, String(step.text || ""), credentials, signal);
+              if (step.id === undefined && (step.x !== undefined || step.y !== undefined)) {
+                assert(typeof step.x === "number" && typeof step.y === "number", "type 坐标需同时提供 x 和 y");
+                const [cx, cy] = mapBrowserPoint(mapping, step.x, step.y);
+                step.x = cx; step.y = cy;
+              }
+            } else if (step.op === "drag") {
+              const [cx1, cy1] = mapBrowserPoint(mapping, step.x1, step.y1);
+              const [cx2, cy2] = mapBrowserPoint(mapping, step.x2, step.y2);
+              step.x1 = cx1; step.y1 = cy1; step.x2 = cx2; step.y2 = cy2;
+            } else if (step.op === "scroll") {
+              if (step.id === undefined && (step.x !== undefined || step.y !== undefined)) {
+                const [cx, cy] = mapBrowserPoint(mapping, step.x ?? 640, step.y ?? 400);
+                step.x = cx; step.y = cy;
+              }
+            } else if (step.op === "press") {
+              assert(validKeySpec(step.key), `不支持的按键：${step.key}`);
+            } else if (step.op === "upload") {
+              assert(typeof step.selector === "string" && step.selector.trim(), "upload 需要非空 selector");
+              assert(Array.isArray(step.files) && step.files.length >= 1 && step.files.length <= 16, "upload 需要 1–16 个文件");
+              step.files = await Promise.all(step.files.map((p: string) => this.workspaceFile(cwd, p)));
+            }
+            mappedSteps.push(step);
+          }
+
+          const allWait = mappedSteps.length > 0 && mappedSteps.every((s) => s.op === "wait");
+          const skipView = args.view === false || (allWait && args.screenshot === false);
+          const viewOpts = skipView ? undefined : { screenshot: args.screenshot !== false };
+          const actPayload: Obj = viewOpts
+            ? { tabTag: tag, steps: mappedSteps, viewOpts }
+            : { tabTag: tag, steps: mappedSteps, view: false, skipView: true };
+          const res = await this.bridge.request("act", actPayload, signal);
           const openedVisible = await this.visibleTabs(owner, res.openedTabs || [], hooks) || [];
           for (const ot of openedVisible) {
             if (ot.tag) {
@@ -2195,6 +2249,8 @@ export class Chrome {
             if (trail.length) {
               (await this.experiencesFor(owner)).record(owner, prevSnap?.url || "", String(res.view.url || ""), String(res.view.title || ""), trail);
             }
+          } else if (res.viewError) {
+            out.viewError = String(res.viewError);
           }
           return out;
         });
@@ -2202,6 +2258,8 @@ export class Chrome {
 
       if (toolName === "browser_eval") {
         const tag = this.resolveBoundTab(owner, args.tab);
+        const world = args.world === undefined ? undefined : String(args.world);
+        assert(world === undefined || world === "isolated" || world === "main", 'world 仅支持 "isolated" 或 "main"');
         await this.claimTab(owner, tag, !!hooks?.exclusive, hooks);
         if (hooks) await hooks.used(tag);
         this.activeTabs.set(owner, tag);
@@ -2213,12 +2271,16 @@ export class Chrome {
             code: args.code,
             withView,
             viewOpts: { screenshot: withView },
+            ...(world ? { world } : {}),
           }, signal);
           const out: Obj = { tab: tag, ...res };
           if (res?.view) {
             const viewRaw = res.view;
             delete out.view;
             Object.assign(out, await this.formatView(owner, tag, viewRaw, true));
+          } else {
+            delete out.view;
+            if (res?.viewError) out.viewError = String(res.viewError);
           }
           return out;
         });

@@ -6,6 +6,22 @@ const loops = new Set(), connections = new Set(), reconnects = new Map();
 const instances = new Map(); // origin -> authenticated HTTP post (fallback / miniapp)
 const commandQueues = new Map(); // laneKey -> Promise (serializes per-tab or scoped global ops without blocking other tabs)
 let pageRuntime = '';
+let headlessMode = false;
+
+function isHeadlessRuntime() {
+  return headlessMode || /HeadlessChrome/i.test(globalThis.navigator?.userAgent || '');
+}
+
+function runtimeVersion(source) {
+  const m = /__novaBrowser\?\.v\s*===\s*(\d+)/.exec(String(source || ''));
+  return m ? Number(m[1]) : 8;
+}
+
+function clampCdpTimeout(value, fallback = 10000) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.max(1000, Math.min(25000, Math.round(n)));
+}
 
 function enqueueLane(lane, fn, budget = null) {
   const prev = commandQueues.get(lane) || Promise.resolve();
@@ -77,6 +93,8 @@ function getState(tabId) {
     st = {
       mainFrameId: '',
       contexts: new Map(),
+      worldPromises: new Map(),
+      worldGen: 0,
       loading: false,
       loadWaiters: [],
       cursor: null,
@@ -90,6 +108,18 @@ function getState(tabId) {
     tabState.set(tabId, st);
   }
   return st;
+}
+
+function clearContexts(st, frameId = null) {
+  if (!st) return;
+  st.worldGen = (st.worldGen || 0) + 1;
+  if (!frameId) {
+    st.contexts.clear();
+    st.worldPromises.clear();
+    return;
+  }
+  for (const k of [...st.contexts.keys()]) if (k.endsWith(`:${frameId}`)) st.contexts.delete(k);
+  for (const k of [...st.worldPromises.keys()]) if (k.endsWith(`:${frameId}`)) st.worldPromises.delete(k);
 }
 
 function notifyLoad(tabId) {
@@ -350,8 +380,9 @@ function deadlineRemaining(budgetOrExpiresAt, fallbackMs = 10000, reserveMs = 0)
   if (budgetOrExpiresAt && typeof budgetOrExpiresAt === 'object' && typeof budgetOrExpiresAt.remaining === 'function') {
     return budgetOrExpiresAt.remaining(fallbackMs, reserveMs);
   }
-  if (!budgetOrExpiresAt) return fallbackMs;
-  return Math.max(1, Math.min(fallbackMs, budgetOrExpiresAt - Date.now() - reserveMs));
+  const exp = typeof budgetOrExpiresAt === 'object' ? budgetOrExpiresAt?.expiresAt : budgetOrExpiresAt;
+  if (!exp) return fallbackMs;
+  return Math.max(1, Math.min(fallbackMs, exp - Date.now() - reserveMs));
 }
 
 function isTransientReadOnlyError(err) {
@@ -422,8 +453,10 @@ async function cdp(tabId, method, params = {}, sessionId = null, timeoutMs = 100
   }
 }
 
-async function debuggerCall(command, invoke) {
-  const remaining = deadlineRemaining(command?.expiresAt, 10000);
+async function debuggerCall(command, invoke, maxMs) {
+  const requested = maxMs !== undefined ? maxMs : command?.timeoutMs;
+  const cap = requested !== undefined ? clampCdpTimeout(requested, 10000) : 10000;
+  const remaining = deadlineRemaining(command, cap);
   let timer;
   try {
     return await Promise.race([
@@ -444,12 +477,35 @@ function forget(tabId) {
   idleTimers.delete(tabId);
 }
 
+async function evalCursor(tabId, expression, opts = {}) {
+  if (opts.skipCursor || isHeadlessRuntime()) return null;
+  const st = tabState.get(tabId);
+  if (!st || !st.mainFrameId || !attached.has(tabId)) return null;
+  const key = `:${st.mainFrameId}`;
+  const ctx = st.contexts.get(key);
+  // Never trigger ensureWorld / Page.createIsolatedWorld solely for decorative virtual cursor calls.
+  if (!ctx) return null;
+  const timeoutMs = opts.timeoutMs ?? 1500;
+  const run = async () => {
+    const res = await cdp(tabId, 'Runtime.evaluate', {
+      expression,
+      contextId: ctx,
+      returnByValue: true,
+      awaitPromise: true,
+      timeout: timeoutMs,
+    }, null, timeoutMs);
+    if (res?.exceptionDetails) return null;
+    return res?.result?.value;
+  };
+  return await (opts.budget ? opts.budget.trackCursor(run) : run()).catch(() => null);
+}
+
 async function dismissTabCursor(tabId, immediate = false) {
   const st = tabState.get(tabId);
   if (!st) return;
   st.cursorActive = false;
   if (!st.mainFrameId || !attached.has(tabId)) return;
-  await evalFrame(tabId, null, st.mainFrameId, `__novaBrowser?.cursor?.dismiss?.(${immediate ? 'true' : 'false'})`, { timeoutMs: 1500 }).catch(() => {});
+  await evalCursor(tabId, `__novaBrowser?.cursor?.dismiss?.(${immediate ? 'true' : 'false'})`, { timeoutMs: 1500 });
 }
 
 async function detach(tabId) {
@@ -533,13 +589,15 @@ async function attach(tab, expiresAt, shouldMark = true) {
   const tree = await cdp(tab.id, 'Page.getFrameTree', {}, null, Math.min(4000, budget)).catch(() => null);
   st.mainFrameId = tree?.frameTree?.frame?.id || '';
 
-  // Bounded fast settle for Chrome's debugging infobar resize (max 220ms), skipped if command budget is tight.
-  const exp = typeof expiresAt === 'object' ? expiresAt?.expiresAt : expiresAt;
-  const left = exp ? exp - Date.now() : 1000;
-  if (left > 280) {
-    const resizeExpr = `new Promise(done=>{let t;const fin=()=>{clearTimeout(t);clearTimeout(c);removeEventListener('resize',onR);done(1)};` +
-      `const onR=()=>{clearTimeout(t);t=setTimeout(fin,80)};const c=setTimeout(fin,220);addEventListener('resize',onR);t=setTimeout(fin,140)})`;
-    await cdp(tab.id, 'Runtime.evaluate', { expression: resizeExpr, awaitPromise: true, silent: true }, null, Math.min(500, left)).catch(() => {});
+  // Bounded fast settle for Chrome's debugging infobar resize (max 220ms), skipped on headless (--silent-debugger-extension-api) or tight budget.
+  if (!isHeadlessRuntime()) {
+    const exp = typeof expiresAt === 'object' ? expiresAt?.expiresAt : expiresAt;
+    const left = exp ? exp - Date.now() : 1000;
+    if (left > 280) {
+      const resizeExpr = `new Promise(done=>{if(outerHeight===innerHeight&&outerWidth===innerWidth)return done(1);let t;const fin=()=>{clearTimeout(t);clearTimeout(c);removeEventListener('resize',onR);done(1)};` +
+        `const onR=()=>{clearTimeout(t);t=setTimeout(fin,80)};const c=setTimeout(fin,220);addEventListener('resize',onR);t=setTimeout(fin,140)})`;
+      await cdp(tab.id, 'Runtime.evaluate', { expression: resizeExpr, awaitPromise: true, silent: true }, null, Math.min(500, left)).catch(() => {});
+    }
   }
   return st;
 }
@@ -548,31 +606,123 @@ async function ensureWorld(tabId, cdpSessionId, frameId, opts = {}) {
   const st = getState(tabId);
   const key = `${cdpSessionId || ''}:${frameId}`;
   if (st.contexts.has(key)) return st.contexts.get(key);
+  const inflight = st.worldPromises.get(key);
+  if (inflight) {
+    const waitMs = opts.timeoutMs;
+    if (Number.isFinite(waitMs) && waitMs > 0) {
+      let timer;
+      try {
+        return await Promise.race([
+          inflight,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(Error('Chrome 调试命令响应超时（页面渲染主线程繁忙或并发标签过多）；结果可能已执行，请先观察、关闭多余标签或改为单标签串行，不要重放动作 (Page.createIsolatedWorld)')), waitMs);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return await inflight;
+  }
   const worldTimeout = opts.timeoutMs ?? 10000;
-  let created;
+  const gen = st.worldGen;
+  const promise = (async () => {
+    let created;
+    try {
+      created = await cdp(tabId, 'Page.createIsolatedWorld', { frameId, worldName: 'vega' }, cdpSessionId, worldTimeout);
+    } catch (err) {
+      const msg = String(err?.message || err);
+      if (/响应超时/.test(msg)) {
+        throw Error('Chrome 调试命令响应超时（页面渲染主线程繁忙或并发标签过多）；结果可能已执行，请先观察、关闭多余标签或改为单标签串行，不要重放动作 (Page.createIsolatedWorld)');
+      }
+      throw err;
+    }
+    const ctx = created?.executionContextId;
+    if (!ctx) throw Error('无法创建页面隔离上下文');
+    if (pageRuntime) {
+      const expectedVer = runtimeVersion(pageRuntime);
+      const probe = await cdp(
+        tabId,
+        'Runtime.evaluate',
+        { expression: `globalThis.__novaBrowser?.v === ${expectedVer}`, contextId: ctx, returnByValue: true, silent: true },
+        cdpSessionId,
+        Math.min(worldTimeout, 2000),
+      ).catch(() => null);
+      if (probe?.result?.value !== true) {
+        await cdp(tabId, 'Runtime.evaluate', { expression: pageRuntime, contextId: ctx, returnByValue: false }, cdpSessionId, worldTimeout);
+      }
+    }
+    if (!opts.skipCursor && !isHeadlessRuntime() && !cdpSessionId && frameId === st.mainFrameId && (st.cursorActive || st.cursor)) {
+      const expr = st.cursorActive
+        ? (st.cursor ? `__novaBrowser.cursor.show(${st.cursor[0]},${st.cursor[1]})` : '__novaBrowser.cursor.show()')
+        : `__novaBrowser.cursor.sync(${st.cursor[0]},${st.cursor[1]})`;
+      const runCursor = () => cdp(tabId, 'Runtime.evaluate', { expression: expr, contextId: ctx }, null, cursorTimeout(opts.budget, 1500));
+      await (opts.budget ? opts.budget.trackCursor(runCursor) : runCursor()).catch(() => {});
+    }
+    if (tabState.get(tabId) === st && st.worldGen === gen) {
+      st.contexts.set(key, ctx);
+    }
+    return ctx;
+  })();
+  promise.catch(() => {});
+  st.worldPromises.set(key, promise);
   try {
-    created = await cdp(tabId, 'Page.createIsolatedWorld', { frameId, worldName: 'vega' }, cdpSessionId, worldTimeout);
+    return await promise;
+  } finally {
+    if (st.worldPromises.get(key) === promise) st.worldPromises.delete(key);
+  }
+}
+
+async function evalMainWorld(tabId, code, evalBudget, timeoutMs) {
+  const limit = Number.isFinite(evalBudget) && evalBudget > 0 ? Math.min(evalBudget, 6000) : 6000;
+  const wrapped = `(async () => {
+    let __vegaTimer;
+    try {
+      const __raw = (0, eval)(${JSON.stringify(String(code ?? ''))});
+      const __value = __raw && typeof __raw.then === 'function'
+        ? await Promise.race([
+            __raw,
+            new Promise((_, __reject) => {
+              __vegaTimer = setTimeout(() => __reject(Error('脚本执行超过 ' + Math.ceil(${limit} / 1000) + ' 秒超时；请精简脚本或缩小抓取范围')), ${limit});
+            }),
+          ])
+        : __raw;
+      const __encoded = JSON.stringify(__value ?? null);
+      if (__encoded === undefined) return { ok: true, value: null };
+      if (__encoded.length > 65536) return { ok: false, error: '脚本返回值超过 64K 字符，请精简返回 JSON' };
+      return { ok: true, value: JSON.parse(__encoded) };
+    } catch (__err) {
+      return { ok: false, error: String(__err?.stack || __err).slice(0, 3000) };
+    } finally {
+      clearTimeout(__vegaTimer);
+    }
+  })()`;
+  try {
+    const res = await cdp(tabId, 'Runtime.evaluate', {
+      expression: wrapped,
+      returnByValue: true,
+      awaitPromise: true,
+      allowUnsafeEvalBlockedByCSP: true,
+      timeout: limit,
+    }, null, timeoutMs);
+    if (res?.exceptionDetails) {
+      const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || '页面脚本错误';
+      if (/Execution was terminated/i.test(desc)) {
+        throw Error('脚本执行超时并已中止（可能是死循环、大文件扫描或正则回溯阻塞了页面主线程）；请精简脚本或缩小范围后重试');
+      }
+      return { ok: false, error: String(desc).slice(0, 3000) };
+    }
+    const val = res?.result?.value;
+    if (val && typeof val === 'object' && 'ok' in val) return val;
+    return { ok: true, value: val ?? null };
   } catch (err) {
     const msg = String(err?.message || err);
-    if (/响应超时/.test(msg)) {
-      throw Error('Chrome 调试命令响应超时（页面渲染主线程繁忙或并发标签过多）；结果可能已执行，请先观察、关闭多余标签或改为单标签串行，不要重放动作 (Page.createIsolatedWorld)');
+    if (msg.includes('响应超时')) {
+      await cdp(tabId, 'Runtime.terminateExecution', {}, null, 1500).catch(() => {});
+      throw Error('脚本执行超时并已中止（可能是异步等待过久、死循环或正则回溯阻塞了页面主线程）；结果可能已部分执行，请精简脚本后先观察再继续');
     }
     throw err;
   }
-  const ctx = created?.executionContextId;
-  if (!ctx) throw Error('无法创建页面隔离上下文');
-  if (pageRuntime) {
-    await cdp(tabId, 'Runtime.evaluate', { expression: pageRuntime, contextId: ctx, returnByValue: false }, cdpSessionId, worldTimeout);
-  }
-  if (!cdpSessionId && frameId === st.mainFrameId && (st.cursorActive || st.cursor)) {
-    const expr = st.cursorActive
-      ? (st.cursor ? `__novaBrowser.cursor.show(${st.cursor[0]},${st.cursor[1]})` : '__novaBrowser.cursor.show()')
-      : `__novaBrowser.cursor.sync(${st.cursor[0]},${st.cursor[1]})`;
-    const runCursor = () => cdp(tabId, 'Runtime.evaluate', { expression: expr, contextId: ctx }, null, cursorTimeout(opts.budget, 1500));
-    await (opts.budget ? opts.budget.trackCursor(runCursor) : runCursor()).catch(() => {});
-  }
-  st.contexts.set(key, ctx);
-  return ctx;
 }
 
 async function evalFrame(tabId, cdpSessionId, frameId, expression, opts = {}) {
@@ -582,7 +732,7 @@ async function evalFrame(tabId, cdpSessionId, frameId, expression, opts = {}) {
   const cdpTimeoutMs = opts.cdpTimeoutMs;
   const terminateOnTimeout = Boolean(opts.terminateOnTimeout);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const ctx = await ensureWorld(tabId, cdpSessionId, frameId, { budget: opts.budget, timeoutMs });
+    const ctx = await ensureWorld(tabId, cdpSessionId, frameId, { budget: opts.budget, timeoutMs, skipCursor: opts.skipCursor });
     try {
       const res = await cdp(tabId, 'Runtime.evaluate', {
         expression,
@@ -768,22 +918,25 @@ async function tryView(tab, viewOpts, budget) {
 async function doView(tab, opts = {}, budgetOrExpiresAt) {
   const budget = asBudget(budgetOrExpiresAt);
   const st = await attach(tab, budget);
-  st.cursorActive = true;
+  const skipCursor = Boolean(opts.skipCursor) || isHeadlessRuntime();
+  if (!skipCursor) st.cursorActive = true;
   if (!st.mainFrameId) {
     const tree = await cdp(tab.id, 'Page.getFrameTree', {}, null, budget.remaining(4000, scaledReserve(budget, 200)));
     st.mainFrameId = tree?.frameTree?.frame?.id || '';
   }
-  if (!opts.skipCursor) {
-    await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, st.cursor
-      ? `__novaBrowser?.cursor?.show?.(${st.cursor[0]},${st.cursor[1]})`
-      : '__novaBrowser?.cursor?.show?.()', { timeoutMs: cursorTimeout(budget, 1500), budget })).catch(() => {});
+  if (!skipCursor) {
+    await evalCursor(
+      tab.id,
+      st.cursor ? `__novaBrowser?.cursor?.show?.(${st.cursor[0]},${st.cursor[1]})` : '__novaBrowser?.cursor?.show?.()',
+      { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor },
+    );
   }
 
   let zoomCss = opts.zoomRect || null;
   if (opts.zoomId !== undefined && opts.zoomId !== null) {
     try {
       const zoomTimeout = budget.remaining(10000, scaledReserve(budget, 300));
-      const r = await resolveElement(tab.id, opts.zoomId, '', { timeoutMs: zoomTimeout, cdpTimeoutMs: zoomTimeout, budget });
+      const r = await resolveElement(tab.id, opts.zoomId, '', { timeoutMs: zoomTimeout, cdpTimeoutMs: zoomTimeout, budget, skipCursor });
       if (Array.isArray(r?.rect) && r.rect.length === 4) zoomCss = r.rect;
     } catch {}
   }
@@ -800,6 +953,7 @@ async function doView(tab, opts = {}, budgetOrExpiresAt) {
     timeoutMs: obsTimeout,
     cdpTimeoutMs: obsTimeout,
     budget,
+    skipCursor,
   });
   const items = Array.isArray(mainVal?.items) ? [...mainVal.items] : [];
   let text = mainVal?.text || '';
@@ -896,10 +1050,10 @@ async function doView(tab, opts = {}, budgetOrExpiresAt) {
 
   let screenshotB64 = null, screenshotError = null;
   if (opts.screenshot !== false) {
-    const hideCursor = opts.clean === true && st.cursorActive;
+    const hideCursor = opts.clean === true && st.cursorActive && !skipCursor;
     try {
       if (hideCursor) {
-        await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser?.cursor?.dismiss?.(true)', { timeoutMs: cursorTimeout(budget, 1500), budget })).catch(() => {});
+        await evalCursor(tab.id, '__novaBrowser?.cursor?.dismiss?.(true)', { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor });
       }
       try {
         screenshotB64 = await runWindowShot(tab, async () => {
@@ -915,9 +1069,11 @@ async function doView(tab, opts = {}, budgetOrExpiresAt) {
         }, budget);
       } finally {
         if (hideCursor && st.cursorActive) {
-          await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, st.cursor
-            ? `__novaBrowser?.cursor?.show?.(${st.cursor[0]},${st.cursor[1]})`
-            : '__novaBrowser?.cursor?.show?.()', { timeoutMs: cursorTimeout(budget, 1500), budget })).catch(() => {});
+          await evalCursor(
+            tab.id,
+            st.cursor ? `__novaBrowser?.cursor?.show?.(${st.cursor[0]},${st.cursor[1]})` : '__novaBrowser?.cursor?.show?.()',
+            { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor },
+          );
         }
       }
     } catch (err) {
@@ -993,19 +1149,26 @@ function parseKeySpec(name) {
   return { key, code, vk, modifiers, command };
 }
 
-async function moveCursor(tabId, x, y, durationMs, budget) {
+async function moveCursor(tabId, x, y, durationMs, budget, skipCursor = false) {
   const st = getState(tabId);
-  st.cursorActive = true;
-  const runAnim = () => evalFrame(tabId, null, st.mainFrameId, `__novaBrowser.cursor.moveTo(${x.toFixed(1)},${y.toFixed(1)},${durationMs})`, { timeoutMs: cursorTimeout(budget, Math.max(1500, durationMs + 1000)), budget });
-  await (budget ? budget.trackCursor(runAnim) : runAnim()).catch(() => {});
+  if (!skipCursor && !isHeadlessRuntime()) {
+    st.cursorActive = true;
+    await evalCursor(
+      tabId,
+      `__novaBrowser.cursor.moveTo(${x.toFixed(1)},${y.toFixed(1)},${durationMs})`,
+      { timeoutMs: cursorTimeout(budget, Math.max(1500, durationMs + 1000)), budget, skipCursor },
+    );
+  }
   st.cursor = [x, y];
   await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
 }
 
-async function clickPoint(tabId, x, y, button = 'left', clicks = 1, budget) {
-  const st = getState(tabId);
-  const runAnim = () => evalFrame(tabId, null, st.mainFrameId, `__novaBrowser.cursor.click(${x.toFixed(1)},${y.toFixed(1)})`, { timeoutMs: cursorTimeout(budget, 1500), budget });
-  await (budget ? budget.trackCursor(runAnim) : runAnim()).catch(() => {});
+async function clickPoint(tabId, x, y, button = 'left', clicks = 1, budget, skipCursor = false) {
+  await evalCursor(
+    tabId,
+    `__novaBrowser.cursor.click(${x.toFixed(1)},${y.toFixed(1)})`,
+    { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor },
+  );
   const count = Math.max(1, Math.min(2, clicks));
   for (let n = 1; n <= count; n++) {
     await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: n });
@@ -1013,14 +1176,16 @@ async function clickPoint(tabId, x, y, button = 'left', clicks = 1, budget) {
   }
 }
 
-async function pressKey(tabId, keyName, showBadge = true, budget) {
+async function pressKey(tabId, keyName, showBadge = true, budget, skipCursor = false) {
   const spec = parseKeySpec(keyName);
   if (!spec) throw Error(`不支持的按键：${keyName}`);
   const st = getState(tabId);
   if (showBadge && st.mainFrameId) {
-    const expr = `__novaBrowser.cursor.badge(${JSON.stringify(keyName)})`;
-    const runAnim = () => evalFrame(tabId, null, st.mainFrameId, expr, { timeoutMs: cursorTimeout(budget, 1500), budget });
-    await (budget ? budget.trackCursor(runAnim) : runAnim()).catch(() => {});
+    await evalCursor(
+      tabId,
+      `__novaBrowser.cursor.badge(${JSON.stringify(keyName)})`,
+      { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor },
+    );
   }
   const down = { type: 'keyDown', key: spec.key, code: spec.code, windowsVirtualKeyCode: spec.vk, modifiers: spec.modifiers };
   if (spec.command) down.commands = [spec.command];
@@ -1032,15 +1197,18 @@ async function pressKey(tabId, keyName, showBadge = true, budget) {
 async function doAct(tab, args, budgetOrExpiresAt) {
   const started = Date.now();
   const budget = asBudget(budgetOrExpiresAt);
-  const st = await attach(tab, budget);
   const steps = Array.isArray(args.steps) ? args.steps : [];
+  const shouldView = Boolean(args.viewOpts) && args.view !== false && args.skipView !== true && args.viewOpts?.skipView !== true;
+  const skipCursor = Boolean(args.skipCursor || args.viewOpts?.skipCursor) || isHeadlessRuntime();
+  const waitOnlyNoView = !shouldView && steps.length > 0 && steps.every(s => s.op === 'wait');
+  const st = waitOnlyNoView ? getState(tab.id) : await attach(tab, budget);
   let seenMutationSeq = tabMutationSeq;
   const beforeTabs = await inventory();
   const beforeTags = new Set(beforeTabs.map(t => t.tag));
   const sourceTag = args.tabTag;
   const isMac = navigator.userAgent.includes('Macintosh');
   const glideMs = steps.length > 2 ? 90 : 140;
-  const viewReserveMs = args.viewOpts ? 4500 : 500;
+  const viewReserveMs = shouldView ? 4500 : 500;
 
   const actions = [];
   let completed = 0;
@@ -1066,8 +1234,8 @@ async function doAct(tab, args, budgetOrExpiresAt) {
           desc = `[${step.id}] "${r.name || ''}"`;
         }
         stepDispatched = true; anyDispatched = true;
-        await moveCursor(tab.id, x, y, glideMs, budget);
-        await clickPoint(tab.id, x, y, step.button || 'left', step.clicks || 1, budget);
+        await moveCursor(tab.id, x, y, glideMs, budget, skipCursor);
+        await clickPoint(tab.id, x, y, step.button || 'left', step.clicks || 1, budget, skipCursor);
         actions.push(`clicked ${desc}`);
       } else if (step.op === 'type') {
         let targetDesc = 'focused';
@@ -1083,17 +1251,17 @@ async function doAct(tab, args, budgetOrExpiresAt) {
           );
           isSelect = r?.tag === 'select';
           stepDispatched = true; anyDispatched = true;
-          await moveCursor(tab.id, r.x, r.y, glideMs, budget);
+          await moveCursor(tab.id, r.x, r.y, glideMs, budget, skipCursor);
           if (!isSelect) {
-            await clickPoint(tab.id, r.x, r.y, 'left', 1, budget);
+            await clickPoint(tab.id, r.x, r.y, 'left', 1, budget, skipCursor);
             await sleep(15);
             await evalFrame(tab.id, targetSid, targetFid, `__novaBrowser.focusEditableTarget(${Number(step.id)})`, { budget }).catch(() => {});
           }
           targetDesc = `[${step.id}]`;
         } else if (typeof step.x === 'number' && typeof step.y === 'number') {
           stepDispatched = true; anyDispatched = true;
-          await moveCursor(tab.id, step.x, step.y, glideMs, budget);
-          await clickPoint(tab.id, step.x, step.y, 'left', 1, budget);
+          await moveCursor(tab.id, step.x, step.y, glideMs, budget, skipCursor);
+          await clickPoint(tab.id, step.x, step.y, 'left', 1, budget, skipCursor);
           await sleep(15);
           targetDesc = 'target';
         }
@@ -1103,8 +1271,8 @@ async function doAct(tab, args, budgetOrExpiresAt) {
           actions.push(`selected "${sel?.selected || step.text || ''}" in ${targetDesc}`);
         } else {
           if (step.clear !== false) {
-            await pressKey(tab.id, isMac ? 'Meta+A' : 'Ctrl+A', false, budget);
-            await pressKey(tab.id, 'Backspace', false, budget);
+            await pressKey(tab.id, isMac ? 'Meta+A' : 'Ctrl+A', false, budget, skipCursor);
+            await pressKey(tab.id, 'Backspace', false, budget, skipCursor);
             await evalFrame(tab.id, targetSid, targetFid, '__novaBrowser.ensureCleared()', { budget }).catch(() => {});
           }
           if (step.text) {
@@ -1113,7 +1281,7 @@ async function doAct(tab, args, budgetOrExpiresAt) {
           if (step.submit === true) {
             mayNavigate = true;
             await sleep(15);
-            await pressKey(tab.id, 'Enter', true, budget);
+            await pressKey(tab.id, 'Enter', true, budget, skipCursor);
           }
           actions.push(`typed "${String(step.text || '').slice(0, 40)}" into ${targetDesc}${step.submit ? ' + Enter' : ''}`);
         }
@@ -1128,26 +1296,26 @@ async function doAct(tab, args, budgetOrExpiresAt) {
           x = r.x; y = r.y; desc = `[${step.id}]`;
         }
         stepDispatched = true; anyDispatched = true;
-        await moveCursor(tab.id, x, y, glideMs, budget);
+        await moveCursor(tab.id, x, y, glideMs, budget, skipCursor);
         actions.push(`hovered ${desc}`);
       } else if (step.op === 'drag') {
         const dur = Math.max(80, Math.min(1500, step.durationMs || 240));
         const segs = Math.max(6, Math.min(28, Math.round(dur / 16)));
         stepDispatched = true; anyDispatched = true;
-        await moveCursor(tab.id, step.x1, step.y1, glideMs, budget);
-        await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.drag('start',${step.x1.toFixed(1)},${step.y1.toFixed(1)})`, { timeoutMs: cursorTimeout(budget, 1500), budget })).catch(() => {});
+        await moveCursor(tab.id, step.x1, step.y1, glideMs, budget, skipCursor);
+        await evalCursor(tab.id, `__novaBrowser.cursor.drag('start',${step.x1.toFixed(1)},${step.y1.toFixed(1)})`, { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor });
         await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: step.x1, y: step.y1, button: 'left', buttons: 1, clickCount: 1 });
         for (let i = 1; i <= segs; i++) {
           const t = i / segs;
           const ease = t * t * (3 - 2 * t);
           const nx = step.x1 + (step.x2 - step.x1) * ease;
           const ny = step.y1 + (step.y2 - step.y1) * ease;
-          await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.drag('move',${nx.toFixed(1)},${ny.toFixed(1)})`, { timeoutMs: cursorTimeout(budget, 1500), budget })).catch(() => {});
+          await evalCursor(tab.id, `__novaBrowser.cursor.drag('move',${nx.toFixed(1)},${ny.toFixed(1)})`, { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor });
           await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: nx, y: ny, button: 'left', buttons: 1 });
           await sleep(Math.round(dur / segs));
         }
         await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: step.x2, y: step.y2, button: 'left', clickCount: 1 });
-        await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, `__novaBrowser.cursor.drag('end',${step.x2.toFixed(1)},${step.y2.toFixed(1)})`, { timeoutMs: cursorTimeout(budget, 1500), budget })).catch(() => {});
+        await evalCursor(tab.id, `__novaBrowser.cursor.drag('end',${step.x2.toFixed(1)},${step.y2.toFixed(1)})`, { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor });
         st.cursor = [step.x2, step.y2];
         actions.push('dragged');
       } else if (step.op === 'scroll') {
@@ -1181,7 +1349,7 @@ async function doAct(tab, args, budgetOrExpiresAt) {
         const beforeTop = Number(info?.top ?? 0);
         const beforeLeft = Number(info?.left ?? 0);
         stepDispatched = true; anyDispatched = true;
-        await moveCursor(tab.id, x, y, 60, budget);
+        await moveCursor(tab.id, x, y, 60, budget, skipCursor);
         await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: dx, deltaY: dy });
         await sleep(60);
         const after = await evalFrame(tab.id, targetSid, targetFid,
@@ -1210,7 +1378,7 @@ async function doAct(tab, args, budgetOrExpiresAt) {
           }
         }
         stepDispatched = true; anyDispatched = true;
-        await pressKey(tab.id, step.key, true, budget);
+        await pressKey(tab.id, step.key, true, budget, skipCursor);
         actions.push(`pressed ${step.key}`);
         if (isCopy && st.mainFrameId) {
           await sleep(120);
@@ -1263,26 +1431,26 @@ async function doAct(tab, args, budgetOrExpiresAt) {
         stepDispatched = true; anyDispatched = true;
         if (pt) {
           const [ox, oy] = pt;
-          await moveCursor(tab.id, ox, oy, glideMs, budget);
-          await clickPoint(tab.id, ox, oy, 'left', 1, budget);
+          await moveCursor(tab.id, ox, oy, glideMs, budget, skipCursor);
+          await clickPoint(tab.id, ox, oy, 'left', 1, budget, skipCursor);
           await sleep(140);
           const checkSid = ovRoute ? ovRoute.sessionId : null;
           const checkFid = ovRoute ? ovRoute.frameId : st.mainFrameId;
           const after = await evalFrame(tab.id, checkSid, checkFid, '__novaBrowser.overlayState()', { timeoutMs: budget.remaining(10000, viewReserveMs), budget }).catch(() => ({ open: false }));
           if (ov?.open && after?.open) {
-            await pressKey(tab.id, 'Escape', true, budget);
+            await pressKey(tab.id, 'Escape', true, budget, skipCursor);
             await sleep(80);
             actions.push('dismissed overlay (clicked blank space + Escape)');
           } else {
             actions.push('dismissed overlay by clicking blank space');
           }
         } else {
-          await pressKey(tab.id, 'Escape', true, budget);
+          await pressKey(tab.id, 'Escape', true, budget, skipCursor);
           await sleep(80);
           actions.push('pressed Escape to dismiss overlay');
         }
       } else if (step.op === 'wait') {
-        await budget.trackCursor(() => evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser?.cursor?.keepAlive?.()', { timeoutMs: cursorTimeout(budget, 1500), budget })).catch(() => {});
+        await evalCursor(tab.id, '__novaBrowser?.cursor?.keepAlive?.()', { timeoutMs: cursorTimeout(budget, 1500), budget, skipCursor });
         await sleep(Math.min(10000, Math.max(0, Number(step.ms) || 250)));
         actions.push(`waited ${step.ms || 250}ms`);
       } else if (step.op === 'upload') {
@@ -1338,8 +1506,8 @@ async function doAct(tab, args, budgetOrExpiresAt) {
       const freshTab = await chrome.tabs.get(tab.id).catch(() => null);
       if (st.loading || freshTab?.status !== 'complete' || freshTab?.pendingUrl) {
         await waitForLoad(tab.id, 4500, budget);
-      } else if (st.mainFrameId) {
-        await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser.waitQuiet(80, 600)', { timeoutMs: budget.remaining(4500, viewReserveMs), budget }).catch(() => {});
+      } else if (st.mainFrameId && (shouldView || st.contexts.has(`:${st.mainFrameId}`))) {
+        await evalFrame(tab.id, null, st.mainFrameId, '__novaBrowser.waitQuiet(80, 600)', { timeoutMs: budget.remaining(4500, viewReserveMs), budget, skipCursor }).catch(() => {});
       }
     } else {
       await sleep(15);
@@ -1356,10 +1524,10 @@ async function doAct(tab, args, budgetOrExpiresAt) {
     } catch {}
   }
 
-  let view = null;
-  if (args.viewOpts) {
+  let viewPart = {};
+  if (shouldView) {
     const viewOpts = error ? { ...args.viewOpts, skipCursor: true } : args.viewOpts;
-    view = await doView(targetTab, viewOpts, budget).catch(() => null);
+    viewPart = await tryView(targetTab, viewOpts, budget);
   }
   return {
     ok: !error,
@@ -1368,7 +1536,8 @@ async function doAct(tab, args, budgetOrExpiresAt) {
     error,
     actions,
     openedTabs,
-    view,
+    view: viewPart.view ?? null,
+    ...(viewPart.viewError ? { viewError: viewPart.viewError } : {}),
     ...(clipboard !== undefined ? { clipboard } : {}),
     actionMs: Date.now() - started,
     ...(budget.cursorMs > 0 ? { cursorMs: budget.cursorMs } : {}),
@@ -1733,7 +1902,7 @@ async function executeCommand(op, args = {}, meta = {}) {
   }
   if (op === 'goto') {
     const st = getState(tab.id);
-    st.loading = true; st.contexts.clear();
+    st.loading = true; clearContexts(st);
     await chrome.tabs.update(tab.id, { url: checkUrl(args.url) });
     if (args.viewOpts) await waitForLoad(tab.id, 7000, budget);
     const viewPart = args.viewOpts ? await tryView(tab, args.viewOpts, budget) : {};
@@ -1741,7 +1910,7 @@ async function executeCommand(op, args = {}, meta = {}) {
   }
   if (op === 'back' || op === 'forward' || op === 'reload') {
     const st = getState(tab.id);
-    st.loading = true; st.contexts.clear();
+    st.loading = true; clearContexts(st);
     if (op === 'back') await chrome.tabs.goBack(tab.id);
     else if (op === 'forward') await chrome.tabs.goForward(tab.id);
     else await chrome.tabs.reload(tab.id);
@@ -1756,22 +1925,33 @@ async function executeCommand(op, args = {}, meta = {}) {
   if (op === 'view') return doView(tab, args.viewOpts || {}, budget);
   if (op === 'act') return doAct(tab, args, budget);
   if (op === 'eval') {
+    const world = args.world ?? meta?.world ?? 'isolated';
+    if (world !== 'isolated' && world !== 'main') {
+      throw Error('world 仅支持 "isolated" 或 "main"');
+    }
     const st = await attach(tab, budget);
     const evalBudget = Math.min(6000, budget.remaining(6000));
-    const res = await evalFrame(
-      tab.id,
-      null,
-      st.mainFrameId,
-      `__novaBrowser.evalCode(${JSON.stringify(args.code)}, ${evalBudget})`,
-      {
-        timeoutMs: Math.min(evalBudget + 1500, budget.remaining(7500)),
-        cdpTimeoutMs: evalBudget,
-        terminateOnTimeout: true,
-        budget,
-      },
-    );
+    const evalTimeout = Math.min(evalBudget + 1500, budget.remaining(7500));
+    const res = world === 'main'
+      ? await evalMainWorld(tab.id, args.code, evalBudget, evalTimeout)
+      : await evalFrame(
+          tab.id,
+          null,
+          st.mainFrameId,
+          `__novaBrowser.evalCode(${JSON.stringify(args.code)}, ${evalBudget})`,
+          {
+            timeoutMs: evalTimeout,
+            cdpTimeoutMs: evalBudget,
+            terminateOnTimeout: true,
+            budget,
+          },
+        );
     const out = res?.ok ? { ok: true, value: res.value } : { ok: false, error: res?.error || '脚本执行失败' };
-    if (args.withView) out.view = await doView(tab, args.viewOpts || {}, budget).catch(() => null);
+    if (args.withView) {
+      const viewPart = await tryView(tab, args.viewOpts || {}, budget);
+      out.view = viewPart.view ?? null;
+      if (viewPart.viewError) out.viewError = viewPart.viewError;
+    }
     return out;
   }
   if (op === 'debug' || op === 'devtools') return doDebug(tab, args, budget);
@@ -1785,18 +1965,20 @@ async function executeCommand(op, args = {}, meta = {}) {
     return { count: r?.result?.value || 0 };
   }
   if (op === 'cdp') {
+    const rawCdpTimeout = args.timeoutMs !== undefined ? args.timeoutMs : meta?.timeoutMs;
+    const cdpMaxMs = rawCdpTimeout !== undefined ? clampCdpTimeout(rawCdpTimeout, 10000) : 10000;
     await attach(tab, budget);
     await resolveTag(args.tabTag);
     const st = getState(tab.id);
     if (args.method === 'Target.getTargets') {
       const params = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
-      await debuggerCall(budget, () => chrome.debugger.sendCommand({ tabId: tab.id }, 'Target.setAutoAttach', params));
+      await debuggerCall(budget, () => chrome.debugger.sendCommand({ tabId: tab.id }, 'Target.setAutoAttach', params), cdpMaxMs);
       const visited = new Set();
       for (;;) {
         const child = [...st.childFrames.values()].find(value => !visited.has(value.sessionId));
         if (!child || visited.size >= 12) break;
         visited.add(child.sessionId);
-        await debuggerCall(budget, () => chrome.debugger.sendCommand({ tabId: tab.id, sessionId: child.sessionId }, 'Target.setAutoAttach', params));
+        await debuggerCall(budget, () => chrome.debugger.sendCommand({ tabId: tab.id, sessionId: child.sessionId }, 'Target.setAutoAttach', params), cdpMaxMs);
       }
       return { targetInfos: [...st.childFrames.values()].map(value => value.targetInfo) };
     }
@@ -1809,7 +1991,7 @@ async function executeCommand(op, args = {}, meta = {}) {
       { tabId: tab.id, ...(args.sessionId ? { sessionId: args.sessionId } : {}) },
       args.method,
       args.params || {},
-    ));
+    ), cdpMaxMs);
     try {
       if (args.method === 'Page.captureScreenshot') {
         return await runWindowShot(tab, async () => {
@@ -1915,10 +2097,11 @@ function runWsTransport(origin, token) {
       try { msg = JSON.parse(event.data); } catch { return; }
       if (msg.type === 'pong') return;
       if (msg.type === 'hello') {
+        if (typeof msg.headless === 'boolean') headlessMode = msg.headless;
         if (typeof msg.runtime === 'string' && msg.runtime) {
           if (pageRuntime !== msg.runtime) {
             pageRuntime = msg.runtime;
-            for (const st of tabState.values()) st.contexts.clear();
+            for (const st of tabState.values()) clearContexts(st);
           }
         }
         await maybeReloadForVersion(msg.version);
@@ -1936,7 +2119,12 @@ function runWsTransport(origin, token) {
             try { ws.send(JSON.stringify({ type: 'extend', id: msg.id, ms, reason })); } catch {}
           }
         };
-        const task = dispatchCommand(msg.op, msg.args || {}, { expiresAt: msg.expiresAt, onExtend });
+        const task = dispatchCommand(msg.op, msg.args || {}, {
+          expiresAt: msg.expiresAt,
+          timeoutMs: msg.timeoutMs,
+          world: msg.world,
+          onExtend,
+        });
         let reply;
         try { reply = { type: 'reply', id: msg.id, result: await task }; }
         catch (err) { reply = { type: 'reply', id: msg.id, error: String(err?.message || err) }; }
@@ -1979,6 +2167,7 @@ function loop() {
 const discover = loop;
 
 async function connect(origin, attempt = 0, healthMethod = 'GET') {
+  if (healthMethod === 'POST') headlessMode = true;
   if (loops.has(origin) || sockets.has(origin)) return;
   clearTimeout(reconnects.get(origin));
   reconnects.delete(origin);
@@ -2131,8 +2320,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     if (method === 'Page.frameStartedLoading' && params.frameId === st.mainFrameId) {
       st.loading = true;
     } else if (method === 'Page.frameNavigated') {
-      if (params.frame?.id === st.mainFrameId) st.contexts.clear();
-      else for (const k of [...st.contexts.keys()]) if (k.endsWith(`:${params.frame?.id}`)) st.contexts.delete(k);
+      if (params.frame?.id === st.mainFrameId) clearContexts(st);
+      else clearContexts(st, params.frame?.id);
     } else if (method === 'Page.domContentEventFired' || method === 'Page.loadEventFired' || (method === 'Page.frameStoppedLoading' && params.frameId === st.mainFrameId)) {
       st.loading = false;
       notifyLoad(source.tabId);

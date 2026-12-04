@@ -686,6 +686,8 @@ export class Employee {
   priority = new Set<string>();
   wakeAt = Infinity;
   draining = false;
+  /** Deploy drain mode: stop claiming new queued or scheduled tasks while letting active tasks finish cleanly. */
+  private deployDraining = false;
   rerun = false;
   cursor = 0;
   /** Root startup recovery is running across employees; defer scheduler ticks until every employee finishes start(). */
@@ -905,7 +907,7 @@ export class Employee {
   }
   wake(at: number) {
     const root = this.root || this;
-    if (root.closed || root.starting || at >= root.wakeAt) return;
+    if (root.closed || root.starting || root.deployDraining || at >= root.wakeAt) return;
     clearTimeout(root.timer);
     root.wakeAt = at;
     // The scheduler never runs inside the transaction of whoever woke it.
@@ -930,7 +932,7 @@ export class Employee {
   }> {
     const profile = await this.profile();
     const ownerId = profile.ownerId || this.employeeId;
-    if (profile.sleeping || this.closed || this.deleting || this.deleted || this.resetting) {
+    if (profile.sleeping || this.closed || this.deleting || this.deleted || this.resetting || this.isDraining()) {
       return { sleeping: true, ownerId, hasTasks: false, hasMaintenance: false, hasPhase1: false, hasPhase2: false, hasDeferredQuantum: false, nextWakeAt: Infinity };
     }
     const probeTasks = (await this.store.employeeTickTasks(this.employeeId)).map((row) => JSON.parse(row.data) as Task);
@@ -1008,16 +1010,19 @@ export class Employee {
     });
   }
   async drain() {
-    if (this.draining || this.starting) { this.rerun = true; return; }
+    if (this.draining || this.starting || this.isDraining()) {
+      if (!this.isDraining()) this.rerun = true;
+      return;
+    }
     this.draining = true;
     try {
-      const employees = (await this.all()).filter((e) => !e.closed && !e.deleting && !e.deleted && !e.resetting);
-      if (!employees.length || this.closed) return;
+      const employees = (await this.all()).filter((e) => !e.closed && !e.deleting && !e.deleted && !e.resetting && !e.isDraining());
+      if (!employees.length || this.closed || this.isDraining()) return;
       this.priority.clear();
       const now = Date.now();
       const limits = schedulerLimits(await this.runtime.config());
       const tickSafe = async (employee: Employee, opts: TickOptions): Promise<TickResult | undefined> => {
-        if (this.closed) return undefined;
+        if (this.closed || this.isDraining()) return undefined;
         try { return await employee.tick(now, opts); }
         catch (e: any) {
           employee.runtime.emit("employee_error", { employeeId: employee.employeeId, message: e.message });
@@ -1089,7 +1094,7 @@ export class Employee {
       let dispatchedAny = false;
 
       const dispatchPhase1 = async () => {
-        while (limits.global - this.busyTotal() > 0 && !this.closed) {
+        while (limits.global - this.busyTotal() > 0 && !this.closed && !this.isDraining()) {
           const phase1Entries = activeEntries.filter((e) => e.hasPhase1 && e.employee.busy.size < limits.perEmployee);
           if (!phase1Entries.length) break;
           const start = this.phase1Cursor % phase1Entries.length;
@@ -1122,7 +1127,7 @@ export class Employee {
       // Phase 2A: Fair round-robin across tenants (ownerId) and across employees within each tenant,
       // with elastic per-tenant cap under multi-tenant contention.
       const runPhase2 = async (enforceTenantCap: boolean) => {
-        while (limits.global - this.busyTotal() > 0 && !this.closed) {
+        while (limits.global - this.busyTotal() > 0 && !this.closed && !this.isDraining()) {
           const runnableByOwner = new Map<string, Entry[]>();
           for (const entry of activeEntries) {
             if (!entry.hasPhase2 || entry.employee.busy.size >= limits.perEmployee) continue;
@@ -1169,10 +1174,10 @@ export class Employee {
 
       await runPhase2(true);
       // Phase 2B: Elastic borrowing — when global slots are still idle after capped pass, allow borrowing up to globalSlots.
-      if (limits.global - this.busyTotal() > 0 && !this.closed) {
+      if (limits.global - this.busyTotal() > 0 && !this.closed && !this.isDraining()) {
         await runPhase2(false);
       }
-      if (this.closed) return;
+      if (this.closed || this.isDraining()) return;
 
       // Phase 2C: Promote deferred-once quantum-yield tasks once another contender took a slot
       // (and dispatch immediately if global slots are still idle!), or fall back while slots remain.
@@ -1184,16 +1189,16 @@ export class Employee {
             entry.hasDeferredQuantum = false;
             entry.hasPhase1 = true;
           }
-          if (limits.global - this.busyTotal() > 0 && !this.closed) {
+          if (limits.global - this.busyTotal() > 0 && !this.closed && !this.isDraining()) {
             await dispatchPhase1();
           }
         } else if (limits.global - this.busyTotal() > 0) {
-          while (limits.global - this.busyTotal() > 0 && !this.closed) {
+          while (limits.global - this.busyTotal() > 0 && !this.closed && !this.isDraining()) {
             const fallbackEntries = activeEntries.filter((e) => e.hasDeferredQuantum && e.employee.busy.size < limits.perEmployee);
             if (!fallbackEntries.length) break;
             let roundClaimed = 0;
             for (const entry of fallbackEntries) {
-              if (limits.global - this.busyTotal() <= 0 || this.closed) break;
+              if (limits.global - this.busyTotal() <= 0 || this.closed || this.isDraining()) break;
               const res = await tickSafe(entry.employee, { mode: "quantum_fallback", maxClaim: 1, updateContention: false });
               if (res) {
                 entry.hasPhase1 = res.hasPhase1;
@@ -1234,7 +1239,10 @@ export class Employee {
       }
     } finally {
       this.draining = false;
-      if (this.rerun) { this.rerun = false; this.schedule(); }
+      if (this.rerun) {
+        this.rerun = false;
+        if (!this.isDraining()) this.schedule();
+      }
     }
   }
   async claimWorkspace(
@@ -1761,6 +1769,7 @@ export class Employee {
     try {
       this.closed = false;
       this.stopping = false;
+      this.deployDraining = false;
       if (!await this.store.get("employee:default-deleted", false) || this.root) await this.update(async (s) => {
             // 只迁移旧版自动生成的名称；不改自定义名称，也不占用已有的同名成员。
             const legacyRoot = this.employeeId === "default" && s.name === LEGACY_ROOT_NAME;
@@ -1809,6 +1818,19 @@ export class Employee {
     }
     if (!root.starting) this.schedule();
   }
+  /** Enter deploy drain mode: stop starting new queued/scheduled tasks while letting active tasks finish cleanly. */
+  beginDrain() {
+    const root = this.root || this;
+    root.deployDraining = true;
+    clearTimeout(root.timer);
+    root.wakeAt = Infinity;
+    for (const member of root.members.values()) member.deployDraining = true;
+  }
+  /** True while deploy drain mode is active on this employee or its root scheduler. */
+  isDraining(): boolean {
+    const root = this.root || this;
+    return this.deployDraining || root.deployDraining;
+  }
   close() {
     this.closed = true;
     this.stopping = true;
@@ -1819,18 +1841,20 @@ export class Employee {
     this.cancelSuspensions();
     if (!this.root) for (const employee of this.members.values()) employee.close();
   }
-  /** Wait for all in-flight employee.run() invocations and busy slots to settle (used by Engine.close()). */
-  async waitIdle(timeoutMs = 10_000) {
+  /** Wait for all in-flight employee.run() invocations and busy slots to settle (used by Engine.close() and admin drain). */
+  async waitIdle(timeoutMs = 10_000): Promise<boolean> {
     const root = this.root || this;
-    const deadline = Date.now() + Math.max(50, timeoutMs);
-    while (Date.now() < deadline) {
+    if (timeoutMs <= 0) return root.inFlightRuns.size === 0 && root.busyTotal() === 0;
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
       const pending = [...root.inFlightRuns];
-      if (!pending.length && root.busyTotal() === 0) return;
+      if (!pending.length && root.busyTotal() === 0) return true;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
       if (pending.length) {
-        const remaining = Math.max(25, deadline - Date.now());
-        await Promise.race([Promise.allSettled(pending), sleep(remaining)]);
+        await Promise.race([Promise.allSettled(pending), sleep(Math.min(remaining, 100))]);
       } else {
-        await sleep(25);
+        await sleep(Math.min(remaining, 25));
       }
     }
   }
@@ -1925,7 +1949,7 @@ export class Employee {
   schedule() {
     const root = this.root || this;
     root.priority.add(this.employeeId);
-    if (this.closed || root.starting) return;
+    if (this.closed || root.starting || this.isDraining()) return;
     root.wake(Date.now());
   }
   /** Walk parentId upward from `source` to find the nearest non-sealed, non-duty ancestor in the chain. */
@@ -4306,7 +4330,7 @@ export class Employee {
       globalContended: false,
       localContended: false,
     };
-    if (this.closed || this.deleting || this.deleted || this.resetting || (this.root || this).starting) return emptyResult;
+    if (this.closed || this.deleting || this.deleted || this.resetting || (this.root || this).starting || this.isDraining()) return emptyResult;
     const mode: TickMode = opts?.mode ?? "all";
     const maxClaim = opts?.maxClaim ?? (mode === "maintenance" ? 0 : Infinity);
     const updateContention = opts?.updateContention ?? true;
@@ -4456,7 +4480,7 @@ export class Employee {
     try {
       await this.store.transaction(async () => {
         const s = await this.state();
-        if (this.deleting || this.deleted || this.resetting || s.sleeping) return;
+        if (this.deleting || this.deleted || this.resetting || s.sleeping || this.isDraining()) return;
         for (const task of s.tasks) {
           const session = task.side === "computer" ? task.computerSession : task.workSession;
           const marker = task.backgroundWait, live = this.suspensions.get(task.id);

@@ -82,9 +82,27 @@ test("employee browsers automatically receive the owner's stable network proxy",
   assert(baseArgs.includes("--disable-quic"));
   assert(baseArgs.includes("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
   assert(baseArgs.includes("--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests"));
-  assert(baseArgs.includes("--disable-background-timer-throttling"));
-  assert(baseArgs.includes("--disable-backgrounding-occluded-windows"));
-  assert(baseArgs.includes("--disable-renderer-backgrounding"));
+  assert(!baseArgs.includes("--disable-background-timer-throttling"), "background headless tabs should throttle by default");
+  assert(!baseArgs.includes("--disable-backgrounding-occluded-windows"));
+  assert(!baseArgs.includes("--disable-renderer-backgrounding"));
+  assert(baseArgs.includes("--js-flags=--max-old-space-size=512"));
+  assert(baseArgs.includes("--renderer-process-limit=4"));
+  const optInArgs = headlessArguments("profile", "extension", undefined, {
+    VEGA_HEADLESS_DISABLE_BG_THROTTLING: "1",
+    VEGA_HEADLESS_MAX_OLD_SPACE_MB: "768",
+    VEGA_HEADLESS_RENDERER_LIMIT: "6",
+  });
+  assert(optInArgs.includes("--disable-background-timer-throttling"));
+  assert(optInArgs.includes("--disable-backgrounding-occluded-windows"));
+  assert(optInArgs.includes("--disable-renderer-backgrounding"));
+  assert(optInArgs.includes("--js-flags=--max-old-space-size=768"));
+  assert(optInArgs.includes("--renderer-process-limit=6"));
+  const uncappedArgs = headlessArguments("profile", "extension", undefined, {
+    VEGA_HEADLESS_MAX_OLD_SPACE_MB: "0",
+    VEGA_HEADLESS_RENDERER_LIMIT: "off",
+  });
+  assert(!uncappedArgs.some((arg) => arg.startsWith("--js-flags=--max-old-space-size=")));
+  assert(!uncappedArgs.some((arg) => arg.startsWith("--renderer-process-limit=")));
   const ua = baseArgs.find((arg) => arg.startsWith("--user-agent="));
   assert(ua && ua.includes("Chrome/") && !ua.includes("HeadlessChrome"), "cloud UA must look like regular desktop Chrome");
 });

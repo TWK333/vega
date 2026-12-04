@@ -206,15 +206,25 @@ test('browser_agent prompt and CHROME_RULES allow filling user-provided OTP/veri
 
 test('EMPLOYEE_SCENE_RULES and browser_agent prompt guide direct media downloads and anti-loop behavior', () => {
   assert(EMPLOYEE_SCENE_RULES.includes('拿到图片、附件或静态文件直链'));
-  assert(EMPLOYEE_SCENE_RULES.includes('并发下载到 /tmp'));
+  assert(/并发下载到 (?:\$TMPDIR|\/tmp)/.test(EMPLOYEE_SCENE_RULES));
   assert(EMPLOYEE_SCENE_RULES.includes('并发 read 本地原图'));
   assert(EMPLOYEE_SCENE_RULES.includes('仅当直链下载因鉴权'));
   const prompt = specialistSystemPrompt('browser_agent');
   assert(prompt.includes('打开纯图片或媒体直链时'));
   assert(prompt.includes('严禁对当前上下文里已可见的截图重复调用 read'));
   assert(prompt.includes('imagesOmitted'));
+  assert(prompt.includes('isolated world'));
+  assert(prompt.includes('ui_sample_pixels'));
+  assert(prompt.includes('getImageData'));
+  assert(prompt.includes('browser_tabs(action="close")'));
   assert(!prompt.includes('截图路径'));
   assert(!prompt.includes('url/path'));
+  const uiPrompt = specialistSystemPrompt('ui_polish_agent');
+  assert(uiPrompt.includes('ui_sample_pixels'));
+  assert(uiPrompt.includes('isolated world'));
+  assert(uiPrompt.includes('setTimeout'));
+  assert(uiPrompt.includes('getImageData'));
+  assert(uiPrompt.includes('browser_tabs(action="close")'));
 });
 
 test('createBrowserLoopGuard trips on stale navigation cycles, reloads, and wait-only loops while allowing genuine progress', () => {

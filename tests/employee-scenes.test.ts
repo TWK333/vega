@@ -915,6 +915,7 @@ test("browser_agent host circuit breaker halts after 2 consecutive ERR_SOCKS err
 
 test("queued same-batch browser_agent short-circuits after an earlier phase trips the host circuit breaker", async () => {
   const { store, engine, add, segment } = await fixture();
+  engine.maxBrowserConcurrentOverride = 3;
   const cfg = await store.get<any>("config", {});
   await store.put("config", { ...cfg, scheduler: { globalSlots: 1, perEmployeeSlots: 1 } });
   let navCalls = 0;
@@ -979,6 +980,7 @@ test("queued same-batch browser_agent short-circuits after an earlier phase trip
 
 test("concurrent browser_agent phases run in parallel with runtime per-session tab ownership and clean release", async () => {
   const { store, engine, add, segment } = await fixture();
+  engine.maxBrowserConcurrentOverride = 3;
   let serial = 0;
   const fakeTabs: any[] = [{ tag: "C0-existing", url: "about:blank", title: "blank", active: true, controllable: true }];
   const bridge = new ChromeBridge();
@@ -1445,6 +1447,7 @@ test("recoverPending preserves child phaseSession, evidence, and code restorePoi
 
 test("same-turn parallel browser_agent calls run concurrently with isolation notice, cap per-batch browser concurrency at 3, and clarify parallel tool descriptions", async () => {
   const { store, engine, add, segment } = await fixture();
+  engine.maxBrowserConcurrentOverride = 3;
   let activeBrowsers = 0, peakBrowsers = 0, completedBrowsers = 0;
   let releaseWave!: () => void;
   const waveReady = new Promise<void>((resolve) => { releaseWave = resolve; });

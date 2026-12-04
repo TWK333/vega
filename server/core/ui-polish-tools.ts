@@ -1,6 +1,12 @@
-// Tool schema definitions for the 6 dedicated `ui_*` tools exposed exclusively to `ui_polish_agent`.
+// Tool schema definitions for the dedicated `ui_*` tools (`ui_polish_agent` gets all 7;
+// `browser_agent` gets read-only `ui_capture_element` + `ui_sample_pixels` for lossless canvas/chart inspection).
 import type { Tool } from "./provider";
 import type { Obj } from "./util";
+
+export const UI_POLISH_READONLY_TOOLS = new Set([
+  "ui_capture_element",
+  "ui_sample_pixels",
+]);
 
 const cropSchema = (description: string): Obj => ({
   type: "object",
@@ -19,16 +25,18 @@ export const UI_POLISH_TOOL_DEFINITIONS: Tool[] = [
   {
     name: "ui_capture_element",
     description:
-      "通过 CDP DOM.getBoxModel + Page.captureScreenshot(format=png, clip) 截取目标容器的无损 2x PNG 高清图（不走 0.7333x JPEG 降采样），与 Figma 2x 导出图天然 1:1 像素对齐；图片直接落盘到当前任务可共享目录 `/api/files/...`，并返回精确 CSS 坐标与缩放倍率。",
+      "通过 CDP DOM.querySelectorAll（自动优先命中首个可见元素，跳过隐藏/0x0 容器）+ Page.captureScreenshot(format=png, fromSurface=true, clip) 截取目标容器或跨域 Canvas/ECharts 的无损 PNG 高清图（不受 cross-origin SecurityError 限制，也不走 0.7333x JPEG 降采样）；图片直接落盘到当前任务可共享目录 `/api/files/...`，并返回精确 CSS 坐标与缩放倍率。",
     parameters: {
       type: "object",
       properties: {
         selector: {
           type: "string",
           minLength: 1,
-          description: "目标容器 CSS 选择器（如 '.game-selector-panel'），或填 'viewport' 截取无损视口图",
+          description: "目标容器 CSS 选择器（如 '.game-selector-panel'、'[_echarts_instance_]'、'canvas'），或填 'viewport' 截取无损视口图",
         },
         tab: { type: "string", description: "可选：目标标签页 tabTag，省略使用当前活跃标签" },
+        index: { type: "integer", minimum: 0, description: "可选：当 selector 命中多个元素时取第几个匹配项（0-based，默认 0；与 visibleOnly 配合时为第 index 个可见元素）" },
+        visibleOnly: { type: "boolean", description: "可选：是否自动过滤宽高为 0 或隐藏的匹配项，默认 true" },
         scale: { type: "number", minimum: 1, maximum: 3, description: "可选：缩放倍率，默认 2（匹配 Figma 2x）" },
         padding: { type: "integer", minimum: 0, maximum: 200, description: "可选：容器外扩留白（CSS px），默认 0" },
         hideCursor: { type: "boolean", description: "可选：截屏前隐藏虚拟鼠标指针，默认 true" },
@@ -36,6 +44,80 @@ export const UI_POLISH_TOOL_DEFINITIONS: Tool[] = [
         captureBeyondViewport: { type: "boolean", description: "可选：允许截取超出当前视口高度的完整元素，默认 true" },
       },
       required: ["selector"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ui_sample_pixels",
+    description:
+      "在 Vega 宿主侧用内置 sharp 对页面元素/跨域 Canvas/ECharts（经 CDP Page.captureScreenshot 无损 PNG 合成层截取，彻底规避 canvas.getImageData() SecurityError 与 bash 文件权限问题）或已有截图引用做精确像素与色彩采样：支持单点精确 RGBA/Hex 采样（points）、子区域均值/主色调 Top-K 调色板与非背景像素占比（rects / nonBackgroundRatio），以及传 selector 时的整元素主色与填充率汇总。",
+    parameters: {
+      type: "object",
+      properties: {
+        selector: {
+          type: "string",
+          minLength: 1,
+          description: "可选（与 image 二选一）：通过 CDP 实时截取的目标元素 CSS 选择器（如 '[_echarts_instance_]'、'canvas'）或 'viewport'",
+        },
+        image: {
+          type: "string",
+          minLength: 1,
+          description: "可选（与 selector 二选一）：已有截图引用（支持 /api/files/...、/api/blobs/...、sqlite:blob/... 或工作区绝对路径）",
+        },
+        tab: { type: "string", description: "可选（配合 selector）：目标标签页 tabTag，省略使用当前活跃标签" },
+        index: { type: "integer", minimum: 0, description: "可选（配合 selector）：多匹配时取第 index 个元素（0-based，默认 0）" },
+        visibleOnly: { type: "boolean", description: "可选（配合 selector）：是否跳过隐藏或 0x0 匹配元素，默认 true" },
+        scale: { type: "number", minimum: 1, maximum: 3, description: "可选（配合 selector）：截屏缩放倍率，默认 1（1:1 CSS 像素，速度快）" },
+        padding: { type: "integer", minimum: 0, maximum: 200, description: "可选（配合 selector）：容器外扩留白（CSS px），默认 0" },
+        hideCursor: { type: "boolean", description: "可选（配合 selector）：截屏前隐藏虚拟鼠标指针，默认 true" },
+        scrollIntoView: { type: "boolean", description: "可选（配合 selector）：截屏前滚动元素到可视区域，默认 true" },
+        captureBeyondViewport: { type: "boolean", description: "可选（配合 selector）：允许截取超出视口的完整元素，默认 true" },
+        saveCapture: { type: "boolean", description: "可选（配合 selector）：是否同时将本次无损 PNG 落盘并返回 path/url，默认 false" },
+        coordinateSpace: {
+          type: "string",
+          enum: ["auto", "css", "pixel", "normalized"],
+          description: "可选：points/rects 坐标系，默认 auto（小数 0..1 按归一化比例，其余按元素相对 CSS/像素坐标）",
+        },
+        points: {
+          type: "array",
+          minItems: 1,
+          maxItems: 64,
+          description: "可选：要精确读取 { r, g, b, a, hex } 的采样点列表（元素相对 CSS/像素坐标或 0..1 归一化坐标）",
+          items: {
+            type: "object",
+            properties: {
+              x: { type: "number", minimum: 0 },
+              y: { type: "number", minimum: 0 },
+              label: { type: "string", maxLength: 80 },
+            },
+            required: ["x", "y"],
+            additionalProperties: false,
+          },
+        },
+        rects: {
+          type: "array",
+          minItems: 1,
+          maxItems: 32,
+          description: "可选：要统计均值 RGB/Hex、Top-K 主色调与非背景占比（nonBackgroundRatio）的子区域列表",
+          items: {
+            type: "object",
+            properties: {
+              x: { type: "number", minimum: 0 },
+              y: { type: "number", minimum: 0 },
+              width: { type: "number", exclusiveMinimum: 0 },
+              height: { type: "number", exclusiveMinimum: 0 },
+              label: { type: "string", maxLength: 80 },
+              backgroundHex: { type: "string", minLength: 4, maxLength: 32, description: "可选：覆盖该区域的背景参考色（如 #ffffff）" },
+            },
+            required: ["x", "y", "width", "height"],
+            additionalProperties: false,
+          },
+        },
+        topK: { type: "integer", minimum: 1, maximum: 20, description: "可选：返回前 K 个主色调，默认 8" },
+        quantizeStep: { type: "integer", minimum: 1, maximum: 64, description: "可选：主色直方图量化步长（越小越精细），默认 8" },
+        backgroundHex: { type: "string", minLength: 4, maxLength: 32, description: "可选：参考背景色（如 '#ffffff'），省略时自动取四角像素中位数作为背景色" },
+        backgroundTolerance: { type: "integer", minimum: 0, maximum: 128, description: "可选：判定非背景像素的单通道色差阈值，默认 18" },
+      },
       additionalProperties: false,
     },
   },
@@ -127,7 +209,7 @@ export const UI_POLISH_TOOL_DEFINITIONS: Tool[] = [
   {
     name: "ui_inspect_styles",
     description:
-      "样式级联归因 + 自动布局体检（支持单选择器 `selector` 或批量 `selectors` 一次测量多个同页元素，避免连发多条请求压垮重页面）。仅查几何尺寸/计算样式时传 `includeCascade: false` 会走零 CDP 调试域的轻量单次探测；传 `includeCascade: true`（默认）返回 CSS.getMatchedStylesForNode 级联胜出归因（内联样式写死直接标 blockedByInline/INLINE_STYLE_BLOCKED）并在结束后自动释放调试域；`includeHealthAudit: true`（默认）附带遮挡检测、溢出、祖先 transform/overflow 影响链与虚拟列表/内联 SVG/body Portal 硬墙预警。",
+      "样式级联归因 + 自动布局体检（支持单选择器 `selector` 或批量 `selectors` 一次测量多个同页元素，避免连发多条请求压垮重页面）。批量 `selectors` 默认 `includeCascade: false`（零 DOM/CSS 调试域单次轻量探测），单选择器 `selector` 默认 `includeCascade: true`（返回 CSS.getMatchedStylesForNode 级联胜出归因，内联样式写死直接标 blockedByInline/INLINE_STYLE_BLOCKED，结束后立即释放调试域）；`includeHealthAudit: true`（默认）附带遮挡检测、溢出、祖先 transform/overflow 影响链与虚拟列表/内联 SVG/body Portal 硬墙预警。",
     parameters: {
       type: "object",
       properties: {
@@ -137,7 +219,7 @@ export const UI_POLISH_TOOL_DEFINITIONS: Tool[] = [
           minItems: 1,
           maxItems: 20,
           items: { type: "string", minLength: 1 },
-          description: "可选：批量审计多个 CSS 选择器（1–20 个），同页测多行/多子元素时优先一次传入",
+          description: "可选：批量审计多个 CSS 选择器（1–20 个），同页测多行/多子元素时优先一次传入（默认关闭级联以保持极速）",
         },
         tab: { type: "string", description: "可选：目标标签页 tabTag" },
         relativeTo: { type: "string", description: "可选：参考父容器选择器（如整个弹窗面板），返回相对原点的 relativeRect" },
@@ -147,7 +229,7 @@ export const UI_POLISH_TOOL_DEFINITIONS: Tool[] = [
           items: { type: "string" },
           description: "可选：指定要审计的 CSS 属性列表，省略时使用默认布局+排版+视觉完整集合",
         },
-        includeCascade: { type: "boolean", description: "可选：是否返回 CSS.getMatchedStylesForNode 级联归因，默认 true；仅查尺寸/计算样式时设 false 更快且不开启 CSS 调试域" },
+        includeCascade: { type: "boolean", description: "可选：是否返回 CSS.getMatchedStylesForNode 级联归因；单选择器默认 true，批量 selectors 默认 false（显式传 true 均可开启）" },
         includeHealthAudit: { type: "boolean", description: "可选：是否运行遮挡/溢出/祖先链/硬墙自动体检，默认 true" },
         maxChildren: { type: "integer", minimum: 1, maximum: 100, description: "可选：容器内体检最大扫描节点数，默认 40" },
       },
@@ -255,3 +337,7 @@ export const UI_POLISH_TOOL_DEFINITIONS: Tool[] = [
     },
   },
 ];
+
+export const UI_POLISH_READONLY_TOOL_DEFINITIONS: Tool[] = UI_POLISH_TOOL_DEFINITIONS.filter((tool) =>
+  UI_POLISH_READONLY_TOOLS.has(tool.name),
+);

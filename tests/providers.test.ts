@@ -510,12 +510,16 @@ test("Chrome history keeps only the latest two image results per tab through ACP
     { role: "tool", name: "read", callId: "plain", text: "image file", images: [{ mime: "image/png", blobId: "plain-1" }, { mime: "image/png", blobId: "plain-2" }, { mime: "image/png", blobId: "plain-3" }] },
   );
   const original = structuredClone(rows);
-  // Older captures (viewport, tiles, crop, read-only scroll area) are stale; one capture's tiles stay together,
-  // an unchanged repeated frame counts once, other tabs and non-Chrome images are untouched.
-  const expected = ["tile0-new", "tile1-new", "view-b", "other-tab", "plain-1", "plain-2", "plain-3"];
+  // Older epoch captures (viewport, tiles, crop, read-only scroll area) are flushed; active epoch captures stay
+  // stable for prompt caching, one capture's tiles stay together, an unchanged repeated frame counts once,
+  // other tabs and recent read images are preserved.
+  const expected = ["view-a", "tile0-new", "tile1-new", "view-b", "other-tab", "plain-1", "plain-2", "plain-3"];
   const projected = promptHistory(rows);
   assert.deepEqual(projected.flatMap(m => (m.images || []).map(image => image.path || image.blobId)), expected);
   assert.deepEqual(promptHistory(projected), projected, "repeated projection must keep attachment/metadata alignment");
+  // Under tight trimImages recovery (HTTP 413 / no output budget), strictly cap to latest 2 per tab.
+  const tightExpected = ["tile0-new", "tile1-new", "view-b", "other-tab", "plain-1", "plain-2", "plain-3"];
+  assert.deepEqual(promptHistory(rows, { trimImages: true }).flatMap(m => (m.images || []).map(image => image.path || image.blobId)), tightExpected);
   const old = JSON.parse(projected[1].text!.replace(/^\[m\d+\]\s*/, ""));
   assert.equal(old.pages, undefined);
   assert.equal(old.completedActions, 1);
@@ -565,13 +569,13 @@ test("oversized Chrome results stay prunable after archiving", () => {
   assert(rows[1].text!.length <= 32768 && archived.pages[0].text.includes("big big"));
   assert.equal(archived.images[0].frameStream, "C1:viewport");
   assert(JSON.parse(archivedResult("read", { x: "y".repeat(40000) }, "z".repeat(40000), "/files/output-r.json")).preview);
-  for (const id of ["a", "b"]) observe(id, false);
+  for (const id of ["a", "b", "c", "d", "e"]) observe(id, false);
   const projected = promptHistory(rows);
   const old = JSON.parse(projected[1].text!);
   assert.equal(old.pages, undefined);
   assert(old.domOmitted && old.imagesOmitted);
   assert.equal(old.archivePath, "/files/output-big.json");
-  assert.deepEqual(projected.flatMap(m => (m.images || []).map(image => image.path)), ["a", "b"]);
+  assert.deepEqual(projected.flatMap(m => (m.images || []).map(image => image.path)), ["d", "e"]);
 });
 
 test("native reasoning is replayed only to its source model and remains untouched in history", async () => {

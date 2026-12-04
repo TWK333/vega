@@ -586,3 +586,165 @@ func TestBrowserBridgeWSExtendSupportsCursorAndLockCaps(t *testing.T) {
 		t.Fatalf("expected lock extend to keep command alive past initial 80ms timeout, got %v", err)
 	}
 }
+
+func TestBrowserBridgeWSFragmentedLargeReplyAndCDPTimeoutAndEvalWorld(t *testing.T) {
+	// 1. Unit-check browserOperationTimeoutWithArgs clamping for cdp.
+	if got := browserOperationTimeoutWithArgs("cdp", nil); got != 10*time.Second {
+		t.Fatalf("default cdp timeout = %v, want 10s", got)
+	}
+	if got := browserOperationTimeoutWithArgs("cdp", json.RawMessage(`{"timeoutMs":18000}`)); got != 18*time.Second {
+		t.Fatalf("custom cdp timeout = %v, want 18s", got)
+	}
+	if got := browserOperationTimeoutWithArgs("cdp", json.RawMessage(`{"timeoutMs":90000}`)); got != 25*time.Second {
+		t.Fatalf("upper-clamped cdp timeout = %v, want 25s", got)
+	}
+	if got := browserOperationTimeoutWithArgs("cdp", json.RawMessage(`{"timeoutMs":150}`)); got != 1*time.Second {
+		t.Fatalf("lower-clamped cdp timeout = %v, want 1s", got)
+	}
+
+	b := newBrowserBridge()
+	server := httptest.NewServer(b)
+	defer server.Close()
+
+	pairReq, _ := http.NewRequest("POST", server.URL+"/pair", nil)
+	pairReq.Header.Set("Origin", extensionOrigin)
+	pairResp, err := http.DefaultClient.Do(pairReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paired map[string]string
+	_ = json.NewDecoder(pairResp.Body).Decode(&paired)
+	pairResp.Body.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	conn, err := net.DialTimeout("tcp", host, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	wsKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	handshake := "GET /ws?clientId=" + browserClient + "&token=" + paired["token"] + " HTTP/1.1\r\n" +
+		"Host: " + host + "\r\n" +
+		"Origin: " + extensionOrigin + "\r\n" +
+		"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + wsKey + "\r\nSec-WebSocket-Version: 13\r\n" +
+		"User-Agent: Mozilla/5.0 Chrome/136.0.0.0\r\n\r\n"
+	if _, err := conn.Write([]byte(handshake)); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	// Consume hello and verify headless field is present.
+	_, helloRaw, err := readWebSocketFrame(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hello map[string]any
+	if err := json.Unmarshal(helloRaw, &hello); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := hello["headless"].(bool); !ok {
+		t.Fatalf("expected boolean headless field in WS hello, got %+v", hello)
+	}
+
+	owner, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if r := b.execute(owner, owner, browserJob("acquire", browserSession)); r["error"] != nil {
+		t.Fatal(r)
+	}
+
+	// 2. Execute CDP command with caller-specified timeoutMs=18000 and respond with a >256 KiB multi-frame fragmented reply + interleaved ping!
+	cdpArgs, _ := json.Marshal(map[string]any{
+		"session":   browserSession,
+		"operation": "cdp",
+		"args":      map[string]any{"tabTag": "C1-t", "method": "Page.captureScreenshot", "timeoutMs": 18000},
+	})
+	cdpResultCh := make(chan map[string]any, 1)
+	go func() {
+		cdpResultCh <- b.execute(owner, owner, job{ID: "frag-cdp", Op: "browser", Args: cdpArgs})
+	}()
+	_, cmdPayload, err := readWebSocketFrame(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cmd map[string]any
+	if err := json.Unmarshal(cmdPayload, &cmd); err != nil {
+		t.Fatal(err)
+	}
+	if remaining := time.Until(time.UnixMilli(int64(cmd["expiresAt"].(float64)))); remaining <= 12*time.Second || remaining > 18*time.Second+time.Second {
+		t.Fatalf("cdp did not honor custom 18s timeoutMs: remaining=%v", remaining)
+	}
+
+	bigBlob := strings.Repeat("Z", 260*1024)
+	replyJSON, _ := json.Marshal(map[string]any{
+		"type":   "reply",
+		"id":     cmd["id"],
+		"result": map[string]any{"data": bigBlob},
+	})
+	// Split replyJSON into 3 masked RFC 6455 frames with an interleaved ping frame.
+	chunk := len(replyJSON) / 3
+	var fragWire bytes.Buffer
+	writeTestMaskedWSFrame(&fragWire, false, 0x1, replyJSON[:chunk])
+	writeTestMaskedWSFrame(&fragWire, true, 0x9, []byte("mid-ping"))
+	writeTestMaskedWSFrame(&fragWire, false, 0x0, replyJSON[chunk:2*chunk])
+	writeTestMaskedWSFrame(&fragWire, true, 0x0, replyJSON[2*chunk:])
+	if _, err := conn.Write(fragWire.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify server responded with a pong for the mid-fragment ping.
+	pongOp, pongData, err := readWebSocketFrame(reader)
+	if err != nil || pongOp != 0xA || string(pongData) != "mid-ping" {
+		t.Fatalf("expected pong for mid-fragment ping, got op=%d data=%q err=%v", pongOp, string(pongData), err)
+	}
+
+	cdpRes := <-cdpResultCh
+	if cdpRes["error"] != nil {
+		t.Fatalf("fragmented >256KiB WS reply failed: %+v", cdpRes)
+	}
+	gotBlob := cdpRes["result"].(map[string]any)["data"].(string)
+	if gotBlob != bigBlob {
+		t.Fatalf("fragmented reply payload corrupted: got len=%d want len=%d", len(gotBlob), len(bigBlob))
+	}
+
+	// 3. eval forwards world="main" intact and rejects invalid world values.
+	badEvalArgs, _ := json.Marshal(map[string]any{
+		"session":   browserSession,
+		"operation": "eval",
+		"args":      map[string]any{"tabTag": "C1-t", "code": "1", "world": "invalid"},
+	})
+	if badRes := b.execute(owner, owner, job{ID: "bad-eval", Op: "browser", Args: badEvalArgs}); badRes["error"] == nil {
+		t.Fatalf("expected invalid eval world to fail, got %+v", badRes)
+	}
+
+	evalArgs, _ := json.Marshal(map[string]any{
+		"session":   browserSession,
+		"operation": "eval",
+		"args":      map[string]any{"tabTag": "C1-t", "code": "window.echarts?.version", "world": "main"},
+	})
+	evalResultCh := make(chan map[string]any, 1)
+	go func() {
+		evalResultCh <- b.execute(owner, owner, job{ID: "main-eval", Op: "browser", Args: evalArgs})
+	}()
+	_, evalCmdPayload, err := readWebSocketFrame(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evalCmd map[string]any
+	_ = json.Unmarshal(evalCmdPayload, &evalCmd)
+	if evalCmd["args"].(map[string]any)["world"] != "main" {
+		t.Fatalf("eval world=main was not forwarded: %+v", evalCmd)
+	}
+	evalReply, _ := json.Marshal(map[string]any{"type": "reply", "id": evalCmd["id"], "result": map[string]any{"ok": true, "value": "5.5.0"}})
+	_ = writeWebSocketText(conn, evalReply)
+	if evalRes := <-evalResultCh; evalRes["error"] != nil || evalRes["result"].(map[string]any)["value"] != "5.5.0" {
+		t.Fatalf("eval world=main roundtrip failed: %+v", evalRes)
+	}
+}
