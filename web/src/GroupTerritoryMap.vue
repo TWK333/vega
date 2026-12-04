@@ -34,6 +34,7 @@ const emit = defineEmits(["select-task", "select-bot", "toggle-fullscreen", "ope
 
 const stageEl = ref(null);
 const viewportEl = ref(null);
+const panLayerEl = ref(null);
 const svgEl = ref(null);
 const activeFilter = ref("all");
 const focusedChainId = ref("");
@@ -57,7 +58,9 @@ const tooltip = ref({
   hint: "",
 });
 
+const PAN_OVERSCAN = 260;
 const cam = { x: 0, y: 0, scale: 1 };
+const committedCam = { x: 0, y: 0, scale: 1 };
 const activePointers = new Map(); // pointerId -> { x, y, type }
 let dragMoved = false;
 let dragPointerId = null;
@@ -68,8 +71,7 @@ let dragStart = { x: 0, y: 0, camX: 0, camY: 0 };
 let pinchStart = null; // { dist, midX, midY, camX, camY, scale }
 let velocity = { vx: 0, vy: 0, lastX: 0, lastY: 0, lastT: 0 };
 let inertiaRaf = 0;
-let transformRaf = 0;
-let pendingSeamUpdate = false;
+let wheelCommitTimer = 0;
 let cachedWorldRoot = null;
 let cachedSquareCuts = null;
 let cachedSeamBounds = null; // { seed, x0, x1, y0, y1 }
@@ -130,6 +132,7 @@ function svgSnapshotStyles(mode) {
 function serializeSvgSnapshot(svg, w, h, mode) {
   const copy = svg.cloneNode(true);
   copy.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  copy.setAttribute("viewBox", `${PAN_OVERSCAN} ${PAN_OVERSCAN} ${w} ${h}`);
   copy.setAttribute("width", String(w));
   copy.setAttribute("height", String(h));
   copy.removeAttribute("style");
@@ -410,13 +413,14 @@ function svgNode(tag, attrs = {}, text = null) {
 }
 
 function frameBounds() {
-  const svg = svgEl.value;
-  if (!svg || !svg.clientWidth || !svg.clientHeight) return { x: -600, y: -400, width: 1200, height: 800 };
+  const vp = viewportEl.value;
+  const vpW = vp?.clientWidth || svgEl.value?.clientWidth || 1200;
+  const vpH = vp?.clientHeight || svgEl.value?.clientHeight || 800;
   return {
-    x: -cam.x / cam.scale,
-    y: -cam.y / cam.scale,
-    width: svg.clientWidth / cam.scale,
-    height: svg.clientHeight / cam.scale,
+    x: (-cam.x - PAN_OVERSCAN) / cam.scale,
+    y: (-cam.y - PAN_OVERSCAN) / cam.scale,
+    width: (vpW + PAN_OVERSCAN * 2) / cam.scale,
+    height: (vpH + PAN_OVERSCAN * 2) / cam.scale,
   };
 }
 
@@ -426,7 +430,6 @@ function drawSeams(g, seedOffset, force = false) {
   const visX1 = Math.ceil((b.x + b.width) / SQUARE_SIZE);
   const visY0 = Math.floor(b.y / SQUARE_SIZE);
   const visY1 = Math.ceil((b.y + b.height) / SQUARE_SIZE);
-  // Keep a 3-square overscan buffer so panning doesn't rebuild the seam SVG path on every step.
   if (
     !force &&
     cachedSeamBounds &&
@@ -438,7 +441,7 @@ function drawSeams(g, seedOffset, force = false) {
   ) {
     return;
   }
-  const pad = 3;
+  const pad = 2;
   const x0 = visX0 - pad;
   const x1 = visX1 + pad;
   const y0 = visY0 - pad;
@@ -454,12 +457,24 @@ function drawSeams(g, seedOffset, force = false) {
   for (const p of g.children) p.setAttribute("d", d);
 }
 
+function setInteracting(active) {
+  stageEl.value?.classList.toggle("is-interacting", active);
+}
+
+/** Commit camera into SVG #worldRoot and reset GPU pan-layer to identity (crisp vector rendering at rest). */
 function applyTransform(updateSeams = true) {
   const root = cachedWorldRoot?.isConnected ? cachedWorldRoot : svgEl.value?.querySelector("#worldRoot");
   if (root) {
     cachedWorldRoot = root;
-    root.setAttribute("transform", `translate(${cam.x.toFixed(1)}, ${cam.y.toFixed(1)}) scale(${cam.scale.toFixed(3)})`);
+    root.setAttribute(
+      "transform",
+      `translate(${(cam.x + PAN_OVERSCAN).toFixed(1)}, ${(cam.y + PAN_OVERSCAN).toFixed(1)}) scale(${cam.scale.toFixed(3)})`,
+    );
   }
+  committedCam.x = cam.x;
+  committedCam.y = cam.y;
+  committedCam.scale = cam.scale;
+  if (panLayerEl.value) panLayerEl.value.style.transform = "translate3d(0px, 0px, 0px)";
   if (updateSeams && showCuts.value) {
     const cuts = cachedSquareCuts?.isConnected ? cachedSquareCuts : svgEl.value?.querySelector("#squareCuts");
     if (cuts) {
@@ -469,15 +484,37 @@ function applyTransform(updateSeams = true) {
   }
 }
 
-function scheduleTransform(updateSeams = false) {
-  if (updateSeams) pendingSeamUpdate = true;
-  if (transformRaf) return;
-  transformRaf = requestAnimationFrame(() => {
-    transformRaf = 0;
-    const withSeams = pendingSeamUpdate;
-    pendingSeamUpdate = false;
-    applyTransform(withSeams);
-  });
+/**
+ * Pure GPU-composited transform during active touch pan / pinch / inertia:
+ * moves the overscanned .pan-layer via translate3d/scale with ZERO SVG CPU re-rasterization per frame.
+ * Silently rebakes into #worldRoot only when travel approaches the overscan margin or extreme zoom ratio.
+ */
+function applyGestureTransform() {
+  const layer = panLayerEl.value;
+  const vp = viewportEl.value;
+  if (!layer || !vp) {
+    applyTransform(false);
+    return;
+  }
+  const ds = cam.scale / (committedCam.scale || 1);
+  const tx = cam.x - committedCam.x * ds + PAN_OVERSCAN * (1 - ds);
+  const ty = cam.y - committedCam.y * ds + PAN_OVERSCAN * (1 - ds);
+  const vpW = vp.clientWidth || 1000;
+  const vpH = vp.clientHeight || 700;
+  const margin = 24;
+  // Exact 4-edge coverage check: only rebake if an actual overscan edge approaches the visible viewport or zoom ratio gets extreme.
+  const left = -PAN_OVERSCAN + tx;
+  const top = -PAN_OVERSCAN + ty;
+  const right = left + (vpW + PAN_OVERSCAN * 2) * ds;
+  const bottom = top + (vpH + PAN_OVERSCAN * 2) * ds;
+  if (left > -margin || top > -margin || right < vpW + margin || bottom < vpH + margin || ds > 2.2 || ds < 0.52) {
+    applyTransform(true);
+    return;
+  }
+  layer.style.transform =
+    Math.abs(ds - 1) < 0.0005
+      ? `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0)`
+      : `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${ds.toFixed(4)})`;
 }
 
 function stopInertia() {
@@ -948,7 +985,8 @@ function renderWorld({ refit = false } = {}) {
   }
   root.appendChild(ribbonLayer);
 
-  // Layer 3b: World-aligned Jigsaw Puzzle Seams
+  // Layer 3b: World-aligned Jigsaw Puzzle Seams (single stroke on coarse-pointer mobile to halve SVG geometry cost)
+  const coarsePointer = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
   const cuts = svgNode("g", {
     id: "squareCuts",
     fill: "none",
@@ -956,13 +994,17 @@ function renderWorld({ refit = false } = {}) {
     "pointer-events": "none",
     "aria-hidden": "true",
   });
+  if (!coarsePointer) {
+    cuts.append(
+      svgNode("path", {
+        transform: "translate(1.2 1.2)",
+        stroke: "#fff",
+        "stroke-opacity": mode === "dark" ? 0.11 : 0.65,
+        "stroke-width": 1.9,
+      }),
+    );
+  }
   cuts.append(
-    svgNode("path", {
-      transform: "translate(1.2 1.2)",
-      stroke: "#fff",
-      "stroke-opacity": mode === "dark" ? 0.11 : 0.65,
-      "stroke-width": 1.9,
-    }),
     svgNode("path", {
       stroke: mode === "dark" ? "#dce8f6" : "#635744",
       "stroke-opacity": 0.3,
@@ -1748,16 +1790,19 @@ function diffAndRender(refit = false) {
 
   const changedIds = new Set([...addedIds, ...capturedIds, ...statusChangedIds, ...removedIds]);
   const svg = svgEl.value;
+  const vp = viewportEl.value;
   const mode = mapMode.value;
   const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const vpW = vp?.clientWidth || 0;
+  const vpH = vp?.clientHeight || 0;
   const canFlip =
     hadBaseline &&
     changedIds.size > 0 &&
     !refit &&
     !reducedMotion &&
     !!svg &&
-    svg.clientWidth > 40 &&
-    svg.clientHeight > 40 &&
+    vpW > 40 &&
+    vpH > 40 &&
     typeof Path2D !== "undefined" &&
     typeof DOMMatrix !== "undefined" &&
     typeof XMLSerializer !== "undefined";
@@ -1768,8 +1813,10 @@ function diffAndRender(refit = false) {
   let snapH = 0;
   if (canFlip) {
     cancelActiveFlip();
-    snapW = svg.clientWidth;
-    snapH = svg.clientHeight;
+    stopInertia();
+    applyTransform(true);
+    snapW = vpW;
+    snapH = vpH;
     beforePieces = [...lastPieces];
     oldMarkup = serializeSvgSnapshot(svg, snapW, snapH, mode);
   } else {
@@ -1850,6 +1897,7 @@ function startPinch() {
   cancelActiveFlip();
   stopInertia();
   hideTooltip();
+  setInteracting(true);
   viewportEl.value?.classList.add("dragging");
 }
 
@@ -1857,9 +1905,11 @@ function startInertia() {
   stopInertia();
   const speed = Math.hypot(velocity.vx, velocity.vy);
   if (speed < 0.16) {
+    setInteracting(false);
     applyTransform(true);
     return;
   }
+  setInteracting(true);
   let vx = Math.max(-2.6, Math.min(2.6, velocity.vx));
   let vy = Math.max(-2.6, Math.min(2.6, velocity.vy));
   let prev = performance.now();
@@ -1871,9 +1921,10 @@ function startInertia() {
     const decay = Math.pow(0.915, dt / 16);
     vx *= decay;
     vy *= decay;
-    applyTransform(false);
+    applyGestureTransform();
     if (Math.hypot(vx, vy) < 0.04) {
       inertiaRaf = 0;
+      setInteracting(false);
       applyTransform(true);
       return;
     }
@@ -1908,7 +1959,7 @@ function onPointerMove(e) {
   if (e.pointerType === "touch") lastTouchAt = performance.now();
   activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
 
-  // Two-finger pinch-to-zoom + pan
+  // Two-finger pinch-to-zoom + pan (pure GPU layer transform)
   if (activePointers.size >= 2 && pinchStart) {
     const vp = viewportEl.value;
     if (!vp) return;
@@ -1922,11 +1973,11 @@ function onPointerMove(e) {
     cam.scale = nextScale;
     cam.x = curMidX - (pinchStart.midX - pinchStart.camX) * ratio;
     cam.y = curMidY - (pinchStart.midY - pinchStart.camY) * ratio;
-    applyTransform(false);
+    applyGestureTransform();
     return;
   }
 
-  // Single-finger / mouse pan
+  // Single-finger / mouse pan (pure GPU layer transform)
   if (e.pointerId !== dragPointerId) return;
   const dx = e.clientX - dragStart.x;
   const dy = e.clientY - dragStart.y;
@@ -1935,6 +1986,7 @@ function onPointerMove(e) {
     dragMoved = true;
     cancelActiveFlip();
     hideTooltip();
+    setInteracting(true);
     viewportEl.value?.classList.add("dragging");
     try {
       viewportEl.value?.setPointerCapture?.(e.pointerId);
@@ -1954,7 +2006,7 @@ function onPointerMove(e) {
     }
     cam.x = dragStart.camX + dx;
     cam.y = dragStart.camY + dy;
-    applyTransform(false);
+    applyGestureTransform();
   }
 }
 
@@ -1999,8 +2051,11 @@ function onPointerUp(e) {
     if (wasTouch && !wasPinch && freshVelocity) {
       startInertia();
     } else {
+      setInteracting(false);
       applyTransform(true);
     }
+  } else {
+    setInteracting(false);
   }
 }
 
@@ -2017,7 +2072,11 @@ function onWheel(e) {
   cam.x = mx - (mx - cam.x) * (next / cam.scale);
   cam.y = my - (my - cam.y) * (next / cam.scale);
   cam.scale = next;
-  applyTransform(true);
+  applyGestureTransform();
+  clearTimeout(wheelCommitTimer);
+  wheelCommitTimer = setTimeout(() => {
+    applyTransform(true);
+  }, 110);
 }
 
 function zoomBy(factor) {
@@ -2116,9 +2175,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   clearTimeout(noteTimer);
+  clearTimeout(wheelCommitTimer);
   cancelActiveFlip();
   stopInertia();
-  if (transformRaf) cancelAnimationFrame(transformRaf);
   const vp = viewportEl.value;
   if (vp) {
     vp.removeEventListener("pointerdown", onPointerDown);
@@ -2225,7 +2284,9 @@ onBeforeUnmount(() => {
 
     <!-- Main Interactive SVG Viewport -->
     <div ref="viewportEl" class="map-viewport">
-      <svg ref="svgEl" class="world-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div ref="panLayerEl" class="pan-layer">
+        <svg ref="svgEl" class="world-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+      </div>
       <div v-if="loading && !provinces.length" class="map-empty">
         <span class="spinner" aria-hidden="true"></span>
         <span>正在测绘疆域版图…</span>
@@ -2364,6 +2425,7 @@ onBeforeUnmount(() => {
 .map-viewport {
   position: absolute;
   inset: 0;
+  overflow: hidden;
   cursor: grab;
   user-select: none;
   -webkit-user-select: none;
@@ -2372,8 +2434,14 @@ onBeforeUnmount(() => {
   overscroll-behavior: none;
 }
 .map-viewport.dragging { cursor: grabbing; }
+.pan-layer {
+  position: absolute;
+  inset: -260px;
+  transform-origin: 0 0;
+  will-change: transform;
+  contain: layout style;
+}
 .world-svg { width: 100%; height: 100%; display: block; touch-action: none; }
-.realm-stage :deep(#worldRoot) { will-change: transform; }
 
 .map-empty {
   position: absolute;
@@ -2777,6 +2845,14 @@ onBeforeUnmount(() => {
   .realm-stage :deep(.tile-status-shift) {
     animation: rm-status-pulse 0.9s ease-out;
   }
+  .realm-stage.is-interacting :deep(.beacon-ring),
+  .realm-stage.is-interacting :deep(.marching-ring),
+  .realm-stage.is-interacting :deep(.capital-pulse-ring),
+  .realm-stage.is-interacting :deep(.marching-frontier-outline),
+  .realm-stage.is-interacting :deep(.marching-bar-slide),
+  .realm-stage.is-interacting :deep(.march-road) {
+    animation-play-state: paused;
+  }
 }
 
 @keyframes rm-march-dash {
@@ -2806,6 +2882,19 @@ onBeforeUnmount(() => {
 
 @media (max-width: 960px) {
   .shortcut-kbd, .btn-label { display: none; }
+}
+@media (max-width: 767px), (pointer: coarse) {
+  /* Disable expensive multi-pass backdrop blur over the live map on mobile GPUs */
+  .hud-glass,
+  .hud-btn,
+  .beacon-toast,
+  .route-banner,
+  .zoom-box,
+  .legend-card {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--rm-hud-solid);
+  }
 }
 @media (max-width: 767px) {
   .hud-top { top: 8px; left: 8px; right: 8px; gap: 6px; }

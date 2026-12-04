@@ -272,24 +272,27 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         check(chatEl.getBoundingClientRect().width <= 420 && mapEl.getBoundingClientRect().width >= 900, 'chat is narrowed and territory map takes main screen: chat=' + chatEl.getBoundingClientRect().width + ' map=' + mapEl.getBoundingClientRect().width);
         if (mode === 'screenshot-main') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
 
-        // Touch pan & two-finger pinch-to-zoom verification
+        // Touch pan & two-finger pinch-to-zoom verification (GPU-composited .pan-layer during drag -> #worldRoot commit on release)
         const vp = document.querySelector('.map-viewport');
+        const panLayer = document.querySelector('.pan-layer');
         const rootBefore = document.querySelector('#worldRoot').getAttribute('transform');
         check(getComputedStyle(vp).touchAction === 'none', 'map viewport disables browser scroll hijack via touch-action: none');
         vp.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 11, pointerType: 'touch', clientX: 600, clientY: 400 }));
         window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 11, pointerType: 'touch', clientX: 720, clientY: 460 }));
         await flush(4);
-        const rootAfterPan = document.querySelector('#worldRoot').getAttribute('transform');
-        check(rootAfterPan !== rootBefore, 'single-finger touch drag pans the map smoothly');
-        // Second finger joins for pinch-to-zoom
+        const layerAfterPan = panLayer.style.transform;
+        check(layerAfterPan.includes('translate3d(') && layerAfterPan.includes('120px') && layerAfterPan.includes('60px'), 'single-finger touch drag translates GPU pan-layer without SVG re-raster: ' + layerAfterPan);
+        check(document.querySelector('#worldRoot').getAttribute('transform') === rootBefore, 'SVG #worldRoot is untouched mid-pan for 60fps GPU compositing');
+        // Second finger joins for pinch-to-zoom (realistic 1.4x pinch stays 100% GPU-composited)
         vp.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 12, pointerType: 'touch', clientX: 820, clientY: 460 }));
-        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 12, pointerType: 'touch', clientX: 960, clientY: 460 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 12, pointerType: 'touch', clientX: 860, clientY: 460 }));
         await flush(4);
-        const rootAfterPinch = document.querySelector('#worldRoot').getAttribute('transform');
-        check(rootAfterPinch !== rootAfterPan, 'two-finger pinch zooms the map smoothly');
-        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 12, pointerType: 'touch', clientX: 960, clientY: 460 }));
+        const layerAfterPinch = panLayer.style.transform;
+        check(layerAfterPinch.includes('scale(') && layerAfterPinch !== layerAfterPan, 'two-finger pinch scales GPU pan-layer smoothly: ' + layerAfterPinch);
+        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 12, pointerType: 'touch', clientX: 860, clientY: 460 }));
         window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 11, pointerType: 'touch', clientX: 720, clientY: 460 }));
         await flush(4);
+        check(document.querySelector('#worldRoot').getAttribute('transform') !== rootBefore, 'releasing touch commits crisp vector transform into #worldRoot');
 
         // Fullscreen toggle collapses chat and expands map to full width
         const fsBtn = document.querySelector('.primary-toggle');
