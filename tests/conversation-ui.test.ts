@@ -132,6 +132,26 @@ test("incoming messages do not pull a reader away from older history", async () 
   assert.equal(transcript.scrollTop, 100);
 });
 
+test("empty revision refreshes do not yank scroll position near the bottom, while new messages still follow", async () => {
+  let rows = [{ seq: 1, role: "assistant", text: "first" }];
+  const state = mount(async (path: string) => ({
+    session: { id: "s" },
+    messages: path.includes("after=1") ? rows.filter((m) => m.seq > 1) : rows,
+    running: false,
+  }));
+  await state.refresh();
+  // Reader is 40px above the bottom (< 80px nearBottom threshold).
+  const transcript = state.transcript.value = { scrollTop: 1160, scrollHeight: 1800, clientHeight: 600 };
+  await state.refresh();
+  assert.equal(transcript.scrollTop, 1160, "no-op revision refresh must not jump scrollTop to scrollHeight");
+  // When a new message actually arrives and expands scrollHeight, near-bottom reader follows it.
+  const stop = watch(state.messages, () => { transcript.scrollHeight = 1900; }, { flush: "post" });
+  rows = [...rows, { seq: 2, role: "assistant", text: "second" }];
+  await state.refresh();
+  stop();
+  assert.equal(transcript.scrollTop, 1900, "new message scrolls to bottom when reader stayed near bottom");
+});
+
 test("employee chat uses conclusion bubbles and typing dots; process details remain available in execution/debug records", () => {
   assert(chat.includes('import ChatMessage from "./ChatMessage.vue"'));
   assert(!chat.includes("<ToolSteps") && !chat.includes("<TurnProcess") && !chat.includes("<ConversationTimeline"));

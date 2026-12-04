@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { IMAGE_RETRY_DELAYS_MS, buildRetryImageUrl, initImageRetry, retryableImageBase } from "../web/src/image-retry.js";
+import { IMAGE_RETRY_DELAYS_MS, buildRetryImageUrl, initImageRetry, isPermanentImageErrorStatus, retryableImageBase } from "../web/src/image-retry.js";
 
 test("retryableImageBase accepts same-origin Vega image routes and rejects unsafe/non-retryable URLs", () => {
   const origin = "https://databrain-pre.intlgame.com";
@@ -130,4 +130,108 @@ test("initImageRetry retries failed Vega images with backoff up to max attempts 
   emitDoc("error", offlineImg);
   scheduled.at(-1)!.fn();
   assert.equal(offlineImg.getAttribute("src"), "/api/blobs/b1?_img_retry=1");
+});
+
+test("isPermanentImageErrorStatus distinguishes permanent 4xx errors from transient failures", () => {
+  for (const status of [400, 401, 403, 404, 410]) assert.equal(isPermanentImageErrorStatus(status), true);
+  for (const status of [200, 304, 408, 429, 500, 502, 503, 504]) assert.equal(isPermanentImageErrorStatus(status), false);
+});
+
+test("initImageRetry probes off-DOM via fetch: stops on 404 without mutating img src, and only swaps src once a transient retry succeeds", async () => {
+  const docListeners = new Map<string, Set<Function>>();
+  const scheduled: { id: number; delay: number; fn: Function; cleared: boolean }[] = [];
+  const fetched: string[] = [];
+  let nextId = 1;
+  let fetchHandler: (url: string) => Promise<any>;
+
+  const doc: any = {
+    addEventListener(type: string, fn: Function) {
+      let set = docListeners.get(type);
+      if (!set) docListeners.set(type, (set = new Set()));
+      set.add(fn);
+    },
+  };
+  const win: any = {
+    location: { origin: "https://databrain-pre.intlgame.com" },
+    navigator: { onLine: true },
+    fetch(url: string) {
+      fetched.push(url);
+      return fetchHandler(url);
+    },
+    setTimeout(fn: Function, delay: number) {
+      const entry = { id: nextId++, delay, fn, cleared: false };
+      scheduled.push(entry);
+      return entry.id;
+    },
+    clearTimeout(id: number) {
+      const entry = scheduled.find((item) => item.id === id);
+      if (entry) entry.cleared = true;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  initImageRetry(doc, win);
+  const emitDoc = (type: string, target: any) => {
+    for (const fn of docListeners.get(type) || []) fn({ target });
+  };
+  const makeImg = (src: string) => {
+    const attrs = new Map<string, string>([["src", src]]);
+    const srcWrites: string[] = [];
+    return {
+      tagName: "IMG",
+      isConnected: true,
+      complete: false,
+      naturalWidth: 0,
+      srcWrites,
+      hasAttribute: (k: string) => attrs.has(k),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => {
+        attrs.set(k, v);
+        if (k === "src") srcWrites.push(v);
+      },
+    };
+  };
+  const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+
+  // 1) Permanent 404: probes once off-DOM, never mutates live img src, never schedules attempt 2, and remembers URL.
+  const missingImg = makeImg("/api/blobs/missing-blob");
+  fetchHandler = async () => ({ ok: false, status: 404, body: { cancel: async () => {} } });
+  emitDoc("error", missingImg);
+  assert.equal(scheduled.length, 1);
+  scheduled.at(-1)!.fn();
+  await flush();
+  assert.deepEqual(fetched, ["/api/blobs/missing-blob?_img_retry=1"]);
+  assert.deepEqual(missingImg.srcWrites, [], "404 must not mutate live img src (prevents scrollHeight collapse/re-expand bounce)");
+  assert.equal(scheduled.length, 1, "404 must stop retrying immediately");
+
+  // A remounted img with the same missing blob URL is skipped immediately.
+  const remountedMissing = makeImg("/api/blobs/missing-blob");
+  emitDoc("error", remountedMissing);
+  assert.equal(scheduled.length, 1, "known 404 base URL must not schedule another retry");
+
+  // 2) Transient 502 then mid-stream abort then 200 OK: never touches live src until the 200 body finishes cleanly.
+  const flakyImg = makeImg("/api/blobs/flaky-blob");
+  let call = 0;
+  fetchHandler = async () => {
+    call++;
+    if (call === 1) return { ok: false, status: 502, body: { cancel: async () => {} } };
+    if (call === 2) return { ok: true, status: 200, arrayBuffer: async () => { throw Error("ERR_HTTP2_PING_FAILED"); } };
+    return { ok: true, status: 200, headers: { get: () => "image/png" }, arrayBuffer: async () => new ArrayBuffer(8) };
+  };
+  emitDoc("error", flakyImg);
+  assert.equal(scheduled.at(-1)!.delay, IMAGE_RETRY_DELAYS_MS[0]);
+  scheduled.at(-1)!.fn();
+  await flush();
+  assert.deepEqual(flakyImg.srcWrites, [], "failed 502 probe must not touch live img src");
+  assert.equal(scheduled.at(-1)!.delay, IMAGE_RETRY_DELAYS_MS[1]);
+
+  scheduled.at(-1)!.fn();
+  await flush();
+  assert.deepEqual(flakyImg.srcWrites, [], "mid-stream body abort must not touch live img src");
+  assert.equal(scheduled.at(-1)!.delay, IMAGE_RETRY_DELAYS_MS[2]);
+
+  scheduled.at(-1)!.fn();
+  await flush();
+  assert.deepEqual(flakyImg.srcWrites, ["/api/blobs/flaky-blob?_img_retry=3"], "live img src updates only once the image response completes cleanly");
 });

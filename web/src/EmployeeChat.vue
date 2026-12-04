@@ -150,12 +150,19 @@ function onScroll() {
   void loadOlder().then(() => { if (messages.value[0]?.seq !== first) onScroll(); });
 }
 async function load() {
-  let cached = false;
+  let cached = false, cachedTop = 0;
   try {
-    await history.load(async () => { cached = true; artifactSession.value = history.session; ready = true; await scroll(); });
+    await history.load(async () => {
+      cached = true;
+      artifactSession.value = history.session;
+      ready = true;
+      await scroll();
+      cachedTop = transcript.value?.scrollTop ?? 0;
+    });
     artifactSession.value = history.session;
     if (disposed) return;
-    if (!cached || nearBottom()) await scroll();
+    const stayedAtBottom = !transcript.value || transcript.value.scrollTop >= cachedTop - 4;
+    if (!cached || nearBottom() || stayedAtBottom) await scroll();
     ready = true;
     settled = true; baseSeq = lastSeq.value;
     await fillViewport();
@@ -164,10 +171,15 @@ async function load() {
 /** Fetch only messages after the newest one we hold; `apply` runs in the same tick as the merge. */
 async function refresh(apply, syncRunning = true) {
   const atBottom = nearBottom();
+  const prevTop = transcript.value?.scrollTop ?? 0;
+  const prevRunning = running.value;
+  const prevLastSeq = history.lastSeq();
   try {
-    await history.newer(apply, syncRunning);
+    const added = await history.newer(apply, syncRunning);
     artifactSession.value = history.session;
-    if (!disposed && atBottom) await scroll();
+    const grew = (added?.length > 0) || history.lastSeq() > prevLastSeq || (!prevRunning && running.value);
+    const stayed = !transcript.value || transcript.value.scrollTop >= prevTop - 4;
+    if (!disposed && atBottom && stayed && grew) await scroll();
   } catch (e) { if (!disposed && !e.network) { error.value = e.message; apply?.([]); } }
 }
 /**

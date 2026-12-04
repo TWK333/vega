@@ -191,7 +191,7 @@ async function load(scroll = false) {
       else await nextTick();
       if (!current()) return;
     }
-    const follow = nearBottom(), last = page?.messages.at(-1)?.seq;
+    const follow = nearBottom(), last = page?.messages.at(-1)?.seq, prevRunningCount = runningMembers.value.length, prevTop = transcript.value?.scrollTop ?? 0;
     const result = await groupPage(id, `limit=${CHAT_PAGE_SIZE}`, scope);
     if (!current()) return;
     // If more than a page arrived while away, fetch the gap rather than splicing two disjoint windows.
@@ -221,7 +221,9 @@ async function load(scroll = false) {
       if (!settled) { settled = true; baseSeq = lastSeq.value; }
       void markRead();
     }
-    if (opened || stick) await restoreScroll(opened ? showing : current, opened && !scroll ? page.top : undefined);
+    const grew = (page.messages.at(-1)?.seq ?? 0) > (last ?? 0) || runningMembers.value.length > prevRunningCount;
+    const stayed = !transcript.value || transcript.value.scrollTop >= prevTop - 4;
+    if (opened || scroll || (stick && stayed && grew)) await restoreScroll(opened ? showing : current, opened && !scroll ? page.top : undefined);
   } catch (e) {
     if (!current()) return;
     if (selection?.taskId && [400, 403, 404].includes(e.status)) exitTask(true);
