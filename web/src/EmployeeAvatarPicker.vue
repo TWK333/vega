@@ -15,13 +15,45 @@ import {
 
 const props = defineProps({ api: Function, employeeId: String, avatar: String, name: String });
 const emit = defineEmits(["change"]);
-const busy = ref(false), error = ref(""), fileInput = ref(null), genderFilter = ref("all"), previewClip = ref(""), playingAction = ref("");
-const hoveredRole = ref(""), focusedRole = ref("");
+
+// Instant optimistic UI: clicking any role card or color swatch updates visually on the very next frame (<16ms)
+// while a non-blocking latest-wins background queue syncs the choice to the server without ever locking buttons.
+const optimisticAvatar = ref(null);
+const savingPreset = ref(false);
+const uploading = ref(false);
+const error = ref("");
+const fileInput = ref(null);
+const genderFilter = ref("all");
+const previewClip = ref("");
+const playingAction = ref("");
+const hoveredRole = ref("");
+const focusedRole = ref("");
+
+let queuedPreset = null;
+let presetDrainPromise = null;
+
+const effectiveAvatar = computed(() => (optimisticAvatar.value !== null ? optimisticAvatar.value : props.avatar));
+const busy = computed(() => uploading.value);
+
+// Clear optimistic override once props.avatar catches up and no newer preset save is pending.
+watch(() => props.avatar, (next) => {
+  if (optimisticAvatar.value !== null && !savingPreset.value && queuedPreset === null) {
+    optimisticAvatar.value = null;
+  }
+});
+
+// Reset optimistic override when switching to a different employee.
+watch(() => props.employeeId, () => {
+  optimisticAvatar.value = null;
+  queuedPreset = null;
+  error.value = "";
+});
+
 const shouldAnimateCard = (roleId) => current.value?.role === roleId || hoveredRole.value === roleId || focusedRole.value === roleId;
 
 // The color row and character grid edit one `pixel:<role>:<color>` preset; start from the current resolved citizen.
-const current = computed(() => parsePixelAvatar(props.avatar));
-const draft = computed(() => resolvePixelAvatar(props.avatar, props.employeeId || props.name || ""));
+const current = computed(() => parsePixelAvatar(effectiveAvatar.value));
+const draft = computed(() => resolvePixelAvatar(effectiveAvatar.value, props.employeeId || props.name || ""));
 const activeRole = computed(() => PIXEL_AVATAR_ROLES.find((item) => item.id === draft.value.role) || PIXEL_AVATAR_ROLES[0]);
 const activeClips = computed(() => getPixelSprite(draft.value.role).animations);
 const colorHex = computed(() => PIXEL_AVATAR_COLORS.find((color) => color.id === draft.value.color)?.hex || "#3878fb");
@@ -42,36 +74,78 @@ function togglePreviewClip(id) {
   previewClip.value = previewClip.value === id ? "" : id;
 }
 
-async function save(payload) {
-  if (busy.value) return;
-  busy.value = true; error.value = "";
-  try { emit("change", await props.api(`/employees/${props.employeeId}/avatar`, "POST", payload)); }
-  catch (failure) { error.value = failure.message; }
-  finally { busy.value = false; }
+async function drainPresetQueue() {
+  savingPreset.value = true;
+  try {
+    while (queuedPreset !== null) {
+      const targetPreset = queuedPreset;
+      queuedPreset = null;
+      try {
+        const result = await props.api(`/employees/${props.employeeId}/avatar`, "POST", { preset: targetPreset });
+        emit("change", result);
+      } catch (failure) {
+        error.value = failure.message;
+        if (queuedPreset === null) optimisticAvatar.value = null;
+      }
+    }
+  } finally {
+    savingPreset.value = false;
+    presetDrainPromise = null;
+    if (queuedPreset === null && optimisticAvatar.value !== null && (props.avatar || "") === (optimisticAvatar.value || "")) {
+      optimisticAvatar.value = null;
+    }
+  }
 }
-async function choose(preset) { if ((props.avatar || "") !== preset) await save({ preset }); }
+
+function choose(preset) {
+  if (uploading.value) return;
+  const currentVal = effectiveAvatar.value || "";
+  if (currentVal === preset && !savingPreset.value) return;
+  error.value = "";
+  optimisticAvatar.value = preset;
+  queuedPreset = preset;
+  if (!presetDrainPromise) {
+    presetDrainPromise = drainPresetQueue();
+  }
+}
+
 const pickRole = (role) => choose(pixelAvatarPreset(role.id, current.value ? draft.value.color : role.defaultColor));
 const pickColor = (color) => choose(pixelAvatarPreset(draft.value.role, color));
 
 async function upload(event) {
   const file = event.target.files?.[0];
   event.target.value = "";
-  if (!file) return;
-  if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(file.type) || file.size > 5 * 1024 * 1024) { error.value = "请使用 5MiB 以内的 PNG、JPEG、WebP 或 GIF 图片"; return; }
-  busy.value = true;
+  if (!file || uploading.value) return;
+  if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(file.type) || file.size > 5 * 1024 * 1024) {
+    error.value = "请使用 5MiB 以内的 PNG、JPEG、WebP 或 GIF 图片";
+    return;
+  }
+  uploading.value = true;
+  error.value = "";
+  queuedPreset = null;
   try {
-    const data = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result.split(",")[1]); reader.onerror = () => reject(Error("读取头像失败")); reader.readAsDataURL(file); });
-    busy.value = false;
-    await save({ mime: file.type, data });
-  } catch (failure) { error.value = failure.message; }
-  finally { busy.value = false; }
+    if (presetDrainPromise) await presetDrainPromise;
+    const data = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.split(",")[1]);
+      reader.onerror = () => reject(Error("读取头像失败"));
+      reader.readAsDataURL(file);
+    });
+    const result = await props.api(`/employees/${props.employeeId}/avatar`, "POST", { mime: file.type, data });
+    optimisticAvatar.value = null;
+    emit("change", result);
+  } catch (failure) {
+    error.value = failure.message;
+  } finally {
+    uploading.value = false;
+  }
 }
 </script>
 <template>
-  <section class="card avatar-picker" aria-label="热心市民头像" :aria-busy="busy">
+  <section class="card avatar-picker" aria-label="热心市民头像" :aria-busy="uploading">
     <div class="avatar-head">
       <span class="avatar-current" aria-hidden="true">
-        <EmployeeAvatar v-if="!previewClip" :employee-id="employeeId" :name="name" :avatar="avatar" :animate="true" @clip="playingAction = $event.name" />
+        <EmployeeAvatar v-if="!previewClip" :employee-id="employeeId" :name="name" :avatar="effectiveAvatar" :animate="true" @clip="playingAction = $event.name" />
         <PixelAvatar v-else :role="draft.role" :hex="colorHex" :animate="true" :clip="previewClip" @clip="playingAction = $event.name" />
       </span>
       <div class="avatar-text">
@@ -87,7 +161,7 @@ async function upload(event) {
     </div>
 
     <div class="color-row" role="group" aria-label="头像主题色">
-      <button v-for="color in PIXEL_AVATAR_COLORS" :key="color.id" type="button" :class="['swatch', { selected: current?.color === color.id }]" :style="{ '--swatch': color.hex }" :aria-pressed="current?.color === color.id" :aria-label="'使用' + color.name" :title="color.name" :disabled="busy" @click="pickColor(color.id)"></button>
+      <button v-for="color in PIXEL_AVATAR_COLORS" :key="color.id" type="button" :class="['swatch', { selected: current?.color === color.id }]" :style="{ '--swatch': color.hex }" :aria-pressed="current?.color === color.id" :aria-label="'使用' + color.name" :title="color.name" :disabled="uploading" @click="pickColor(color.id)"></button>
     </div>
 
     <div class="gender-tabs" role="group" aria-label="按性别筛选像素小人">
@@ -103,7 +177,7 @@ async function upload(event) {
         :aria-pressed="current?.role === role.id"
         :aria-label="'使用' + role.name + '像素小人'"
         :title="role.name + '（' + (role.gender === 'female' ? '女' : '男') + ' · ' + role.actions.join(' / ') + '）'"
-        :disabled="busy"
+        :disabled="uploading"
         @pointerenter="hoveredRole = role.id"
         @pointerleave="hoveredRole === role.id && (hoveredRole = '')"
         @focus="focusedRole = role.id"
@@ -117,12 +191,12 @@ async function upload(event) {
     </div>
 
     <div class="avatar-actions">
-      <button type="button" class="sm" :disabled="busy" @click="fileInput.click()"><Icon name="image" :size="14" />上传图片</button>
-      <button type="button" class="sm ghost" :disabled="busy || !avatar" @click="choose('')">恢复默认头像</button>
+      <button type="button" class="sm" :disabled="uploading" @click="fileInput.click()"><Icon name="image" :size="14" />上传图片</button>
+      <button type="button" class="sm ghost" :disabled="uploading || !effectiveAvatar" @click="choose('')">恢复默认头像</button>
     </div>
-    <input ref="fileInput" type="file" hidden accept="image/png,image/jpeg,image/webp,image/gif" aria-label="上传热心市民头像" :disabled="busy" @change="upload" />
+    <input ref="fileInput" type="file" hidden accept="image/png,image/jpeg,image/webp,image/gif" aria-label="上传热心市民头像" :disabled="uploading" @change="upload" />
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <p v-else class="hint foot">{{ busy ? '正在保存头像…' : '自定义图片会裁为正方形，GIF 取首帧；支持 PNG、JPEG、WebP、GIF，最大 5MiB。' }}</p>
+    <p v-else class="hint foot">{{ uploading ? '正在上传头像…' : savingPreset ? '正在同步头像…' : '自定义图片会裁为正方形，GIF 取首帧；支持 PNG、JPEG、WebP、GIF，最大 5MiB。' }}</p>
   </section>
 </template>
 <style scoped>

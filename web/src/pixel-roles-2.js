@@ -1,1562 +1,494 @@
-// Sculpted 64×64 pixel citizens (Shard 2: roles 6–10): astronaut, barista, detective, musician, firefighter.
+// Role Shard 2 (astronaut, barista, detective, musician, firefighter) — Smooth Vector Chibi Engine (Round 2)
+// Declarative 2.5D volumetric appearances + 25 hand-choreographed fluid spline stories (10–12 control points each).
 
-import {
-  SKIN, blank, buildCharacterRig, clone, fill, fillRounded, kf, makePalette, makePropArt, makeRiggedSprite, partNative, partPatch, px, stamp, stamp2x, storyClip,
-} from "./pixel-rig.js";
+import { fluidClip, makeChibiRole } from "./pixel-rig.js";
 
 // ============================================================================
 // 6. 宇航员 (男) — 失重翻跟头 / 太空钓鱼乐 / 背包喷彩虹 / 外星碰拳礼 / 月球太空步
 // ============================================================================
 
-const astronautRig = () => buildCharacterRig({
-  gender: "male",
-  coat: "spacesuit",
-  customKind: "astronaut",
-  customHead() {
-    const g = blank();
-    // Cute golden-tipped comms antenna on right side of helmet
-    fill(g, 46, 4, 2, 7, "G");
-    fill(g, 45, 2, 4, 3, "Y");
-    px(g, 46, 2, "W");
-    // Sculpted rounded bubble helmet shell
-    fillRounded(g, 15, 7, 34, 27, "W", 3);
-    fill(g, 16, 29, 32, 4, "w"); // bottom rim shadow
-    fill(g, 43, 10, 5, 20, "w"); // right curvature shade
-    // Ear-pod comms nodes
-    fill(g, 14, 17, 2, 7, "G"); fill(g, 48, 17, 2, 7, "G");
-    fill(g, 14, 19, 2, 3, "A"); fill(g, 48, 19, 2, 3, "A");
-    // Metallic collar ring
-    fill(g, 20, 32, 24, 2, "G");
-    fill(g, 24, 32, 16, 1, "A");
-    // Deep cosmic indigo glass visor
-    fillRounded(g, 19, 12, 26, 17, "N", 2);
-    fill(g, 21, 13, 22, 14, "n");
-    fillRounded(g, 21, 15, 22, 12, "N", 1);
-    // Glossy cyan-white curved glass reflection
-    fill(g, 22, 14, 7, 3, "C");
-    fill(g, 22, 14, 4, 2, "W");
-    px(g, 29, 15, "c");
-    px(g, 41, 25, "c");
-    return g;
-  },
-  extraTorso(g) {
-    // Mission patch star & glowing status indicator on suit chest
-    fill(g, 22, 36, 4, 3, "a");
-    px(g, 23, 37, "Y");
-    fill(g, 38, 36, 4, 2, "C");
-    px(g, 39, 36, "W");
-  },
-  extraHeads(normal) {
-    // Visor-safe holographic LED expressions (never paint skin pixels over the helmet glass!)
-    const mkVisor = (fn) => { const c = clone(normal); fn(c); return c; };
-    const visorHappy = mkVisor((g) => {
-      stamp(g, 23, 20, [".WW.", "W..W"]);
-      stamp(g, 37, 20, [".WW.", "W..W"]);
-      fill(g, 22, 24, 3, 1, "C"); fill(g, 39, 24, 3, 1, "C");
-    });
-    const sweep1 = mkVisor((g) => {
-      fill(g, 28, 14, 6, 4, "C"); fill(g, 30, 14, 3, 2, "W");
-    });
-    const sweep2 = mkVisor((g) => {
-      fill(g, 34, 15, 6, 4, "C"); fill(g, 36, 15, 3, 2, "W");
-    });
-    const shock = mkVisor((g) => {
-      stamp(g, 23, 19, [".CC.", "CWWC", "CWWC", ".CC."]);
-      stamp(g, 37, 19, [".CC.", "CWWC", "CWWC", ".CC."]);
-      stamp(g, 30, 24, [".CC.", "C..C", ".CC."]);
-    });
-    const starry = mkVisor((g) => {
-      stamp(g, 23, 19, ["..Y..", ".YWY.", "YYYYY", ".YWY.", "..Y.."]);
-      stamp(g, 36, 19, ["..Y..", ".YWY.", "YYYYY", ".YWY.", "..Y.."]);
-    });
-    const heart = mkVisor((g) => {
-      stamp(g, 22, 19, ["MM.MM", "MMMMM", ".MMM.", "..M.."]);
-      stamp(g, 37, 19, ["MM.MM", "MMMMM", ".MMM.", "..M.."]);
-    });
-    const bliss = mkVisor((g) => {
-      stamp(g, 23, 21, [".CC.", "C..C"]);
-      stamp(g, 37, 21, [".CC.", "C..C"]);
-      fill(g, 21, 24, 4, 2, "M"); fill(g, 39, 24, 4, 2, "M");
-    });
-    const smug = mkVisor((g) => {
-      fill(g, 23, 20, 4, 1, "C"); fill(g, 24, 21, 3, 1, "W");
-      fill(g, 37, 20, 4, 1, "C"); fill(g, 38, 21, 3, 1, "W");
-      stamp(g, 30, 24, ["..CC", "CC.."]);
-    });
-    const wink = mkVisor((g) => {
-      stamp(g, 23, 20, ["WW", "CC"]);
-      stamp(g, 37, 20, ["CC.", "..C", "CC."]);
-      stamp(g, 30, 24, ["C..C", ".CC."]);
-    });
-    const blink = mkVisor((g) => {
-      fill(g, 23, 21, 4, 1, "C"); fill(g, 37, 21, 4, 1, "C");
-    });
-    const dizzy = mkVisor((g) => {
-      stamp(g, 23, 19, ["C..C", ".CC.", ".CC.", "C..C"]);
-      stamp(g, 37, 19, ["C..C", ".CC.", ".CC.", "C..C"]);
-    });
-    const sleepy = mkVisor((g) => {
-      fill(g, 23, 21, 4, 1, "c"); fill(g, 37, 21, 4, 1, "c");
-      stamp(g, 30, 24, [".c.", "c.c", ".c."]);
-    });
-    const angry = mkVisor((g) => {
-      stamp(g, 23, 19, ["RR..", "..RR"]);
-      stamp(g, 37, 19, ["..RR", "RR.."]);
-      fill(g, 24, 21, 3, 2, "Y"); fill(g, 37, 21, 3, 2, "Y");
-    });
-    const cry = mkVisor((g) => {
-      fill(g, 23, 20, 4, 2, "C"); fill(g, 37, 20, 4, 2, "C");
-      fill(g, 24, 22, 2, 4, "c"); fill(g, 38, 22, 2, 4, "c");
-    });
-    const shout = mkVisor((g) => {
-      fill(g, 23, 19, 4, 2, "W"); fill(g, 37, 19, 4, 2, "W");
-      stamp(g, 29, 23, [".CCCC.", "CWWWWC", ".CCCC."]);
-    });
-    return {
-      calm: normal,
-      blink,
-      happy: visorHappy,
-      visorHappy,
-      sweep1,
-      sweep2,
-      shock,
-      starry,
-      heart,
-      bliss,
-      smug,
-      wink,
-      deadpan: blink,
-      sweat: shock,
-      dizzy,
-      sleepy,
-      angry,
-      cry,
-      shout,
-    };
-  },
-  props: {
-    fishingRod: partNative(42, 16, [
-      "............YY..",
-      "...........yWWy.",
-      "..........c.YY..",
-      ".........c......",
-      "........c.......",
-      ".......c........",
-      "......g.........",
-      ".....gG.........",
-      "....gG..........",
-      "...gG...........",
-      "..gG............",
-      ".GG.............",
-      "gY..............",
-      "gg..............",
-    ]),
-    alien: partPatch(23, 15, [
-      ".Y..Y.",
-      ".V..V.",
-      "..VV..",
-      ".VVVV.",
-      "VEVVEV",
-      ".VVVV.",
-      "..VV..",
-    ]),
-    alienBump: partPatch(22, 14, [
-      ".Y..Y.",
-      ".V..V.",
-      "..VV..",
-      "VVVVVV",
-      "VWVVWV",
-      ".VVVV.",
-      "..VV..",
-    ]),
-    flag: partPatch(24, 9, [
-      "GAAAAA",
-      "GAAYAA",
-      "GAAaAA",
-      "GAAAAA",
-      "G.....",
-      "G.....",
-      "G.....",
-      "G.....",
-      "G.....",
-    ], false),
-    ufo: makePropArt("ufo", 18, 2),
-  },
-});
+function createAstronaut() {
+  return makeChibiRole({
+    id: "astronaut",
+    name: "宇航员",
+    gender: "male",
+    spec: {
+      skin: "warm",
+      hairStyle: "short",
+      hairColor: "#2d3748",
+      coat: "spacesuit",
+      hatKind: "astronaut",
+      customKind: "astronaut",
+      legs: "pants",
+      boots: "boots",
+    },
+    idlePose: {
+      armL: 16, elbowL: 18, armR: 16, elbowR: 18,
+    },
+    animations: [
+      // 1. 失重翻跟头 — Flagship dreamy 360° zero-G somersault across all volumetric angles!
+      fluidClip("float", "失重翻跟头", [
+        { t: 0.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18 },
+        { t: 0.08, yaw: 0.14, y: 2.2, squashX: 1.07, squashY: 0.92, lean: -5, headTilt: 6, expr: "calm", armL: 34, elbowL: 36, armR: 34, elbowR: 36, legL: 8, kneeL: 28, legR: -8, kneeR: 28 },
+        { t: 0.18, yaw: 0.48, back: 0, x: 1.5, y: -6.5, squashX: 0.94, squashY: 1.06, lean: -14, headTilt: 10, expr: "happy", armL: 118, elbowL: 24, armR: 86, elbowR: 34, legL: 24, kneeL: 30, legR: -16, kneeR: 18, fx: "stars", fxIntensity: 0.7 },
+        { t: 0.30, yaw: 0.88, back: 0.2, x: 2.4, y: -10.4, squashX: 0.98, squashY: 1.02, lean: 15, headTilt: -12, expr: "starry", armL: 140, elbowL: 20, armR: 112, elbowR: 28, legL: 28, kneeL: 36, legR: -22, kneeR: 24, fx: "stars", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.75 },
+        { t: 0.42, yaw: 0.42, back: 0.92, x: 0.8, y: -11.6, lean: -8, headTilt: 6, expr: "starry", armL: 148, elbowL: 18, armR: 144, elbowR: 20, legL: -14, kneeL: 24, legR: 24, kneeR: 32, fx: "stars", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.9 },
+        { t: 0.53, yaw: -0.22, back: 1, x: -0.8, y: -11.0, lean: -16, headTilt: 11, expr: "starry", armL: 144, elbowL: 20, armR: 150, elbowR: 18, legL: -22, kneeL: 28, legR: 26, kneeR: 36, fx: "stars", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.95 },
+        { t: 0.65, yaw: -0.88, back: 0.15, x: -2.4, y: -9.0, lean: -18, headTilt: 14, expr: "happy", armL: 114, elbowL: 28, armR: 144, elbowR: 20, legL: 22, kneeL: 28, legR: -24, kneeR: 32, fx: "stars", fxIntensity: 0.95, fx2: "sparkles", fx2Intensity: 0.85 },
+        { t: 0.76, yaw: -0.26, back: 0, x: -0.8, y: -4.8, lean: 7, headTilt: -8, expr: "starry", armL: 62, elbowL: 32, armR: 144, elbowR: 56, legL: 12, kneeL: 16, legR: -12, kneeR: 16, fx: "stars", fxIntensity: 0.85, fx2: "sparkles", fx2Intensity: 1 },
+        { t: 0.85, yaw: 0.08, back: 0, x: 0.2, y: -1.4, lean: -3, headTilt: 5, expr: "happy", armL: 36, elbowL: 28, armR: 138, elbowR: 64, legL: 4, kneeL: 8, legR: -4, kneeR: 8, fx: "stars", fxIntensity: 0.55, fx2: "sparkles", fx2Intensity: 0.7 },
+        { t: 0.93, yaw: 0, back: 0, x: 0, y: 0.8, squashX: 1.04, squashY: 0.96, lean: 1, headTilt: 2, expr: "happy", armL: 20, elbowL: 20, armR: 62, elbowR: 34, legL: 0, kneeL: 8, legR: 0, kneeR: 8, fx: "stars", fxIntensity: 0.15, fx2: "sparkles", fx2Intensity: 0.2 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, legL: 0, kneeL: 0, legR: 0, kneeR: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 9000 }),
 
-const astronaut = () => makeRiggedSprite({
-  id: "astronaut",
-  name: "宇航员",
-  gender: "male",
-  palette: makePalette(SKIN.warm, { H: "#2d3748", h: "#4a5568", k: "#1a202c" }),
-  buildRig: astronautRig,
-  buildIdleKeyframe: () => kf({ prop: false }),
-  buildAnimations: () => [
-    // 1. 失重翻跟头 — Flagship 4-heading dreamy 360° zero-G turntable (front:right → side:right → back:right → side:left → front:right)
-    storyClip("float", "失重翻跟头", [
-      {
-        ms: 450, hold: 450, angle: "front", facing: "right",
-        body: { y: 1, sx: 1.03, sy: 0.95 }, head: { variant: "calm", rot: -4 },
-        armL: { variant: "lowOut", rot: 10 }, armR: { variant: "lowOut", rot: -10 },
-        legL: "halfCrouch", legR: "halfCrouch", prop: false,
-      },
-      {
-        ms: 700, hold: 500, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: -6, rot: -10 }, head: { variant: "sweep1", rot: 8 },
-        armL: { variant: "highOut", rot: -14 }, armR: { variant: "mid", rot: 12 },
-        legL: "step", legR: "halfStep", prop: false, shadow: "shrink",
-        fx: { art: "stars", y: -2, opacity: 0.85 },
-      },
-      {
-        ms: 780, hold: 620, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { y: -9, rot: 14 }, head: { variant: "sweep1", rot: -10 },
-        torso: "leanL1", armL: { variant: "up", rot: -12 }, armR: { variant: "highOut", rot: 14 },
-        legL: "kick", legR: "step", prop: false, shadow: "tiny",
-        fx: { art: "stars", y: 0, rot: 8, opacity: 1 },
-        fx2: { art: "sparkle", x: -12, y: 2, opacity: 0.9 },
-      },
-      {
-        ms: 780, hold: 620, ease: "easeInOutCubic", angle: "back", facing: "right",
-        body: { y: -10, rot: -12 }, head: { variant: "sweep2", rot: 8 },
-        torso: "leanR1", armL: { variant: "up", rot: -8 }, armR: { variant: "up", rot: 8 },
-        legL: "step", legR: "kick", prop: false, shadow: "tiny",
-        fx: { art: "stars", y: -2, rot: -6, opacity: 1 },
-        fx2: { art: "sparkle", x: 12, y: 4, opacity: 0.95 },
-      },
-      {
-        ms: 780, hold: 620, ease: "easeInOutCubic", angle: "side", facing: "left",
-        body: { y: -7, rot: -12 }, head: { variant: "sweep2", rot: 10 },
-        torso: "leanR1", armL: { variant: "highOut", rot: -10 }, armR: { variant: "mid", rot: 10 },
-        legL: "step", legR: "kick", prop: false, shadow: "shrink",
-        fx: { art: "stars", y: 0, rot: 4, opacity: 0.9 },
-        fx2: { art: "sparkle", x: 0, y: -2, opacity: 0.9 },
-      },
-      {
-        ms: 750, hold: 1050, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { y: -2, rot: 0 }, head: { variant: "visorHappy", rot: 5 },
-        armL: { variant: "lowOut", rot: -6 }, armR: { variant: "salute", rot: -4 },
-        legL: "stand", legR: "stand", prop: false, shadow: "shrink",
-        fx: { art: "sparkles", y: -2, opacity: 1 },
-      },
-    ], { settleProp: false, settleHead: "normal" }),
+      // 2. 太空钓鱼乐 — Casts star-rod into the cosmos → sudden tug! → reels up a beaming UFO!
+      fluidClip("wave", "太空钓鱼乐", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "fishingRod", propX: 12, propY: -2, propOpacity: 0 },
+        { t: 0.09, yaw: 0.64, x: -1.5, y: -0.8, lean: -10, headTilt: -8, pupilX: 0.6, expr: "happy", armL: 38, elbowL: 34, armR: 138, elbowR: 28, prop: "fishingRod", propX: 10, propY: -7, propRot: -34, propOpacity: 1 },
+        { t: 0.20, yaw: 0.72, x: 1.2, y: -0.4, lean: 11, headTilt: 6, pupilX: 0.85, expr: "calm", armL: 24, elbowL: 26, armR: 84, elbowR: 18, prop: "fishingRod", propX: 15, propY: -2, propRot: 18, propOpacity: 1, fx: "sparkles", fxIntensity: 0.6, fxX: 10, fxY: -2 },
+        { t: 0.31, yaw: 0.68, x: 0.8, y: -1.5, lean: 5, headTilt: 4, pupilX: 0.9, expr: "calm", armL: 28, elbowL: 30, armR: 78, elbowR: 24, prop: "fishingRod", propX: 15, propY: -3, propRot: 24, propOpacity: 1, fx: "stars", fxIntensity: 0.45 },
+        { t: 0.42, yaw: 0.56, x: -3.2, y: 1.2, squashX: 1.06, squashY: 0.94, lean: -16, headTilt: -10, pupilX: 0.7, expr: "shock", armL: 78, elbowL: 38, armR: 64, elbowR: 32, legL: 22, kneeL: 20, legR: -14, prop: "fishingRod", propX: 13, propY: 3, propRot: 48, propOpacity: 1, fx: "exclaim", fxIntensity: 1, fxX: -8 },
+        { t: 0.53, yaw: 0.48, x: -2.4, y: -2.0, squashX: 0.95, squashY: 1.05, lean: -13, headTilt: -7, pupilX: 0.65, expr: "starry", armL: 116, elbowL: 34, armR: 138, elbowR: 28, legL: 16, legR: -18, prop: "fishingRod", propX: 10, propY: -5, propRot: -22, propOpacity: 1, prop2: "ufo", prop2X: 14, prop2Y: 9, prop2Scale: 0.55, prop2Z: "front", prop2Opacity: 0.75, fx: "stars", fxIntensity: 0.9 },
+        { t: 0.64, yaw: 0.24, x: -0.8, y: -3.8, lean: -5, headTilt: -11, pupilX: 0.45, expr: "starry", armL: 128, elbowL: 28, armR: 148, elbowR: 22, legL: 10, legR: -12, prop: "fishingRod", propX: 9, propY: -8, propRot: -36, propOpacity: 0.95, prop2: "ufo", prop2X: 13, prop2Y: -16, prop2Rot: -12, prop2Scale: 1.05, prop2Z: "front", prop2Opacity: 1, fx: "stars", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.95 },
+        { t: 0.75, yaw: -0.06, x: 0.2, y: -2.8, lean: 4, headTilt: -6, pupilX: 0.2, expr: "happy", armL: 136, elbowL: 30, armR: 122, elbowR: 32, legL: 0, legR: 0, prop: "fishingRod", propX: 10, propY: -6, propRot: -20, propOpacity: 0.75, prop2: "ufo", prop2X: 12, prop2Y: -18, prop2Rot: 10, prop2Scale: 1.05, prop2Z: "front", prop2Opacity: 1, fx: "sparkles", fxIntensity: 0.95, fx2: "stars", fx2Intensity: 0.85 },
+        { t: 0.87, yaw: 0, x: 0, y: -0.6, lean: 2, headTilt: 4, expr: "bliss", armL: 78, elbowL: 34, armR: 54, elbowR: 32, prop: "fishingRod", propX: 12, propY: -1, propRot: -6, propOpacity: 0.3, prop2: "ufo", prop2X: 19, prop2Y: -21, prop2Rot: 16, prop2Scale: 0.75, prop2Z: "front", prop2Opacity: 0.4, fx: "sparkles", fxIntensity: 0.45, fx2: "stars", fx2Intensity: 0.25 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, legL: 0, kneeL: 0, legR: 0, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8400 }),
 
-    // 2. 太空钓鱼乐 — Casts star-lure into space → reels in a beaming cosmic fish while UFO peeks!
-    storyClip("wave", "太空钓鱼乐", [
-      {
-        ms: 450, hold: 450, angle: "side", facing: "right",
-        body: { x: -2, rot: -4 }, head: { variant: "calm", rot: -6 },
-        armL: "back", armR: { variant: "highOut", rot: -14 },
-        prop: { variant: "fishingRod", y: -3, rot: -14 },
-      },
-      {
-        ms: 600, hold: 650, ease: "easeOutCubic", angle: "side", facing: "right",
-        body: { x: 1, rot: 4 }, head: { variant: "sweep1", rot: 4 },
-        armL: "down", armR: { variant: "forward", rot: 6 },
-        prop: { variant: "fishingRod", x: 2, y: 1, rot: 10 },
-        fx: { art: "sparkle", x: 16, y: 6, opacity: 0.9 },
-      },
-      {
-        ms: 520, hold: 700, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { x: -3, rot: -8 }, head: { variant: "shock", rot: -8 },
-        torso: "leanL1", armL: "lowOut", armR: { variant: "forwardHigh", rot: 14 },
-        legL: "wide", legR: "stand",
-        prop: { variant: "fishingRod", x: 1, y: 3, rot: 22 },
-        fx: { art: "exclaim", x: -4, y: -2, opacity: 1 },
-      },
-      {
-        ms: 680, hold: 1150, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { x: -1, y: -2, rot: -3 }, head: { variant: "starry", rot: -5 },
-        armL: "highOut", armR: { variant: "up", rot: -10 },
-        legL: "stand", legR: "step", shadow: "shrink",
-        prop: { variant: "fishingRod", x: -1, y: -5, rot: -18 },
-        fx: { art: "fish", x: 2, y: -6, rot: -12, opacity: 1 },
-        fx2: { art: "ufo", x: -4, y: -2, opacity: 0.95 },
-      },
-      {
-        ms: 680, hold: 950, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "visorHappy", rot: 4 },
-        armL: { variant: "up", rot: -8 }, armR: { variant: "mid", rot: 6 },
-        prop: false,
-        fx: { art: "fish", x: 0, y: -8, rot: 6, opacity: 1 },
-        fx2: { art: "sparkles", y: -2, opacity: 1 },
-      },
-    ], { settleProp: false, settleHead: "normal" }),
+      // 3. 背包喷彩虹 — Crouches showing jetpack → blasts glorious rainbow hover → silky front touchdown!
+      fluidClip("boost", "背包喷彩虹", [
+        { t: 0.00, yaw: 0, back: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18 },
+        { t: 0.10, yaw: 0.82, back: 0.35, y: 0.8, lean: 6, armL: 28, elbowL: 34, armR: -12, elbowR: 40 },
+        { t: 0.19, yaw: 0.1, back: 1, y: 2.6, squashX: 1.08, squashY: 0.91, lean: 0, armL: -18, elbowL: 42, armR: -18, elbowR: 42, legL: 10, kneeL: 32, legR: -10, kneeR: 32 },
+        { t: 0.29, yaw: 0, back: 1, y: -3.2, squashX: 0.93, squashY: 1.08, lean: -4, armL: 62, elbowL: 26, armR: 62, elbowR: 26, legL: 6, kneeL: 10, legR: -6, kneeR: 10, fx: "fire", fxIntensity: 0.95, fxY: 16 },
+        { t: 0.41, yaw: -0.1, back: 1, x: -1.4, y: -11.2, squashX: 0.95, squashY: 1.05, lean: -7, armL: 132, elbowL: 22, armR: 132, elbowR: 22, legL: 18, kneeL: 22, legR: -16, kneeR: 18, fx: "rainbow", fxIntensity: 0.95, fx2: "stars", fx2Intensity: 0.85 },
+        { t: 0.53, yaw: -0.78, back: 0.45, x: 1.2, y: -10.2, lean: 8, headTilt: -8, expr: "starry", armL: 124, elbowL: 28, armR: 138, elbowR: 24, legL: -16, kneeL: 20, legR: 20, kneeR: 24, fx: "rainbow", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.95 },
+        { t: 0.66, yaw: -0.18, back: 0, x: 0.8, y: -7.4, lean: 5, headTilt: -6, expr: "bliss", armL: 108, elbowL: 30, armR: 124, elbowR: 26, legL: 12, kneeL: 14, legR: -12, kneeR: 14, fx: "rainbow", fxIntensity: 1, fx2: "stars", fx2Intensity: 0.9 },
+        { t: 0.78, yaw: 0.08, back: 0, x: -0.2, y: -3.6, lean: -3, headTilt: 4, expr: "happy", armL: 64, elbowL: 28, armR: 140, elbowR: 64, legL: 4, kneeL: 8, legR: -4, kneeR: 8, fx: "rainbow", fxIntensity: 0.85, fx2: "sparkles", fx2Intensity: 0.8 },
+        { t: 0.89, yaw: 0, back: 0, x: 0, y: 1.0, squashX: 1.05, squashY: 0.95, lean: 0, headTilt: 3, expr: "happy", armL: 22, elbowL: 22, armR: 128, elbowR: 66, legL: 0, kneeL: 10, legR: 0, kneeR: 10, fx: "rainbow", fxIntensity: 0.35, fx2: "sparkles", fx2Intensity: 0.45 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, legL: 0, kneeL: 0, legR: 0, kneeR: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8600 }),
 
-    // 3. 背包喷彩虹 — Back-view crouch → jetpack blasts glorious rainbow hover → smooth front touchdown
-    storyClip("boost", "背包喷彩虹", [
-      {
-        ms: 450, hold: 500, angle: "back", facing: "right",
-        body: { y: 2, sx: 1.05, sy: 0.93 }, head: { variant: "calm", rot: 0 },
-        armL: "back", armR: "back", legL: "crouch", legR: "crouch", prop: false,
-      },
-      {
-        ms: 580, hold: 500, ease: "easeInOutCubic", angle: "back", facing: "right",
-        body: { y: -2, sx: 0.97, sy: 1.04 }, head: "sweep1",
-        armL: "lowOut", armR: "lowOut", legL: "stand", legR: "stand", prop: false, shadow: "shrink",
-        fx: { art: "flame", x: 0, y: 28, sx: 1.1, sy: 0.9, opacity: 0.95 },
-      },
-      {
-        ms: 720, hold: 1150, ease: "easeOutBack", angle: "back", facing: "right",
-        body: { y: -9, sx: 0.96, sy: 1.05 }, head: "starry",
-        armL: { variant: "highOut", rot: -10 }, armR: { variant: "highOut", rot: 10 },
-        legL: "step", legR: "step", prop: false, shadow: "none",
-        fx: { art: "rainbow", x: 0, y: 40, sx: 1.05, sy: 1.1, opacity: 1 },
-        fx2: { art: "sparkles", y: -4, opacity: 1 },
-      },
-      {
-        ms: 780, hold: 800, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: -4, rot: 4 }, head: { variant: "bliss", rot: -4 },
-        armL: { variant: "mid", rot: -8 }, armR: { variant: "mid", rot: 8 },
-        legL: "halfStep", legR: "stand", prop: false, shadow: "shrink",
-        fx: { art: "rainbow", x: 0, y: 2, opacity: 0.95 },
-        fx2: { art: "stars", y: -2, opacity: 0.9 },
-      },
-      {
-        ms: 620, hold: 950, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "visorHappy", rot: 3 },
-        armL: "down", armR: "salute", prop: false, shadow: "keep",
-        fx: { art: "rainbow", x: 0, y: 0, opacity: 0.85 },
-        fx2: { art: "sparkles", y: -2, opacity: 1 },
-      },
-    ], { settleProp: false, settleHead: "normal" }),
+      // 4. 外星碰拳礼 — Tiny green alien pops out → cosmic shock → friendly fist-bump + hearts!
+      fluidClip("alien", "外星碰拳礼", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "alien", propX: 18, propY: 14, propScale: 0.4, propOpacity: 0 },
+        { t: 0.10, yaw: 0.65, x: -2.0, y: -0.5, lean: 4, pupilX: 0.7, expr: "calm", armL: 22, elbowL: 24, armR: 130, elbowR: 68, prop: "alien", propX: 17, propY: 10, propScale: 0.65, propOpacity: 0.45 },
+        { t: 0.22, yaw: 0.58, x: -4.4, y: -1.6, squashX: 0.94, squashY: 1.06, lean: -15, headTilt: -10, pupilX: 0.85, expr: "shock", armL: 118, elbowL: 30, armR: 102, elbowR: 38, legL: 22, legR: -14, prop: "alien", propX: 16, propY: 0, propRot: -10, propScale: 1.05, propOpacity: 1, fx: "exclaim", fxIntensity: 1, fxX: -10 },
+        { t: 0.34, yaw: 0.68, x: -2.2, y: 0.4, lean: 6, headTilt: 7, pupilX: 0.8, expr: "calm", armL: 28, elbowL: 28, armR: 72, elbowR: 30, legL: 6, legR: -6, prop: "alien", propX: 15, propY: -2, propRot: 12, propScale: 1.0, propOpacity: 1, fx: "question", fxIntensity: 0.85, fxX: -6 },
+        { t: 0.46, yaw: 0.64, x: -0.6, y: -2.2, squashX: 0.96, squashY: 1.05, lean: 9, headTilt: -5, pupilX: 0.65, expr: "heart", armL: 52, elbowL: 34, armR: 92, elbowR: 16, legL: -10, legR: 16, prop: "alien", propX: 12, propY: -1, propRot: -12, propScale: 1.12, propOpacity: 1, fx: "sparkles", fxIntensity: 1, fx2: "hearts", fx2Intensity: 0.95 },
+        { t: 0.58, yaw: 0.42, x: -1.2, y: -3.2, lean: -4, headTilt: 6, pupilX: 0.4, expr: "heart", armL: 124, elbowL: 28, armR: 108, elbowR: 26, legL: 14, legR: -14, prop: "alien", propX: 14, propY: -5, propRot: 10, propScale: 1.08, propOpacity: 1, fx: "hearts", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.9 },
+        { t: 0.70, yaw: 0.12, x: -0.2, y: -2.0, lean: 4, headTilt: -6, pupilX: 0.2, expr: "starry", armL: 142, elbowL: 26, armR: 96, elbowR: 30, legL: 6, legR: -6, prop: "alien", propX: 15, propY: -8, propRot: -10, propScale: 1.02, propOpacity: 1, fx: "hearts", fxIntensity: 0.9, fx2: "sparkles", fx2Intensity: 0.85 },
+        { t: 0.81, yaw: 0, x: 0, y: -0.6, lean: -2, headTilt: 4, expr: "happy", armL: 128, elbowL: 32, armR: 54, elbowR: 32, legL: 0, legR: 0, prop: "alien", propX: 17, propY: -10, propRot: 6, propScale: 0.9, propOpacity: 0.75, fx: "hearts", fxIntensity: 0.5, fx2: "sparkles", fx2Intensity: 0.45 },
+        { t: 0.91, yaw: 0, x: 0, y: 0.2, lean: 0, headTilt: 1, expr: "happy", armL: 46, elbowL: 24, armR: 26, elbowR: 22, prop: "alien", propX: 20, propY: -15, propScale: 0.6, propOpacity: 0.2, fx: "sparkles", fxIntensity: 0.2, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "", propOpacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8400 }),
 
-    // 4. 外星碰拳礼 — Tiny green alien pops out → cosmic shock → friendly fist-bump + floating heart!
-    storyClip("alien", "外星碰拳礼", [
-      {
-        ms: 450, hold: 450, angle: "side", facing: "right",
-        body: { x: -2 }, head: { variant: "sweep1", rot: 4 },
-        armL: "down", armR: "salute", prop: false,
-      },
-      {
-        ms: 600, hold: 780, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { x: -4, rot: -7 }, head: { variant: "shock", rot: -8 },
-        torso: "leanL1", armL: "back", armR: "highOut", legL: "wide", legR: "stand",
-        prop: { variant: "alien", x: 2, y: 2, rot: -6 },
-        fx: { art: "exclaim", x: -6, y: -2, opacity: 1 },
-      },
-      {
-        ms: 620, hold: 550, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { x: -2, rot: 2 }, head: { variant: "calm", rot: 4 },
-        armL: "down", armR: { variant: "forward", rot: 4 },
-        prop: { variant: "alienBump", x: 1, y: 0, rot: 4 },
-        fx: { art: "question", x: -2, y: -2, opacity: 0.85 },
-      },
-      {
-        ms: 560, hold: 1200, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { x: 0, y: -1, rot: 3 }, head: { variant: "heart", rot: -4 },
-        armL: "lowOut", armR: { variant: "forward", x: 2, rot: -4 },
-        legL: "stand", legR: "halfStep",
-        prop: { variant: "alienBump", x: -2, y: -1, rot: -6 },
-        fx: { art: "heart", x: 6, y: -4, sx: 1.1, sy: 1.1, opacity: 1 },
-        fx2: { art: "sparkles", y: -2, opacity: 1 },
-      },
-      {
-        ms: 680, hold: 900, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { x: 0, y: 0, rot: 0 }, head: { variant: "visorHappy", rot: 4 },
-        armL: { variant: "up", rot: -8 }, armR: { variant: "mid", rot: 6 },
-        prop: { variant: "alien", x: 2, y: 0, rot: 6 },
-        fx: { art: "hearts", y: -2, opacity: 0.95 },
-      },
-    ], { settleProp: false, settleHead: "normal" }),
-
-    // 5. 月球太空步 — Plants flag → buttery moonwalk glide while UFO photobombs overhead → cool salute!
-    storyClip("moonwalk", "月球太空步", [
-      {
-        ms: 450, hold: 500, angle: "side", facing: "right",
-        body: { x: 3 }, head: { variant: "calm", rot: 4 },
-        armL: "down", armR: "forward", prop: { variant: "flag", x: 2, y: 0 },
-        fx: { art: "sparkle", x: 14, y: 0, opacity: 0.85 },
-      },
-      {
-        ms: 720, hold: 550, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { x: 0, y: -1, rot: 5 }, head: { variant: "smug", rot: -4 },
-        armL: "forward", armR: "back", legL: "step", legR: "halfStep", prop: false,
-        fx: { art: "ufo", x: -16, y: -1, rot: -6, opacity: 0.95 },
-      },
-      {
-        ms: 780, hold: 1050, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { x: -5, y: -1, rot: -4 }, head: { variant: "smug", rot: 6 },
-        armL: "back", armR: "forward", legL: "halfStep", legR: "step", prop: false,
-        fx: { art: "ufo", x: 0, y: 0, rot: 4, opacity: 1 },
-        fx2: { art: "sparkle", x: 0, y: -2, opacity: 1 },
-      },
-      {
-        ms: 680, hold: 650, ease: "easeOutCubic", angle: "side", facing: "right",
-        body: { x: -2, y: 0, rot: -2 }, head: { variant: "starry", rot: -10 },
-        armL: "lowOut", armR: "highOut", legL: "stand", legR: "stand", prop: false,
-        fx: { art: "ufo", x: 14, y: -4, rot: 10, opacity: 0.85 },
-        fx2: { art: "stars", y: -2, opacity: 0.9 },
-      },
-      {
-        ms: 680, hold: 950, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { x: 0, y: 0, rot: 0 }, head: { variant: "visorHappy", rot: 3 },
-        armL: "down", armR: "salute", prop: { variant: "flag", x: 0, y: 0 },
-        fx: { art: "sparkles", y: -2, opacity: 1 },
-      },
-    ], { settleProp: false, settleHead: "normal" }),
-  ],
-});
+      // 5. 月球太空步 — Plants flag → buttery moonwalk glide while UFO photobombs overhead → cool salute!
+      fluidClip("moonwalk", "月球太空步", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "flag", propX: 14, propY: 2, propOpacity: 0 },
+        { t: 0.11, yaw: 0.74, x: 3.5, y: 0.6, lean: 8, headTilt: 4, expr: "happy", armL: 22, elbowL: 26, armR: 76, elbowR: 24, prop: "flag", propX: 15, propY: 3, propRot: 6, propOpacity: 1, fx: "sparkles", fxIntensity: 0.55, fxX: 10 },
+        { t: 0.23, yaw: 0.82, x: 1.8, y: -1.4, lean: 11, headTilt: -6, expr: "happy", armL: 64, elbowL: 34, armR: -22, elbowR: 46, legL: 28, kneeL: 34, legR: -24, kneeR: 14, prop: "flag", propX: 16, propY: 3, propOpacity: 0.75, prop2: "ufo", prop2X: -20, prop2Y: -20, prop2Rot: 8, prop2Scale: 0.85, prop2Z: "back", prop2Opacity: 0.75, fx: "notes", fxIntensity: 0.65 },
+        { t: 0.36, yaw: 0.80, x: -3.2, y: 0.4, lean: 9, headTilt: 5, expr: "bliss", armL: -20, elbowL: 44, armR: 68, elbowR: 32, legL: -24, kneeL: 14, legR: 28, kneeR: 34, prop: "flag", propX: 17, propY: 3, propOpacity: 0.35, prop2: "ufo", prop2X: -5, prop2Y: -18, prop2Rot: -6, prop2Scale: 1.0, prop2Z: "back", prop2Opacity: 1, fx: "notes", fxIntensity: 0.9 },
+        { t: 0.49, yaw: 0.78, x: -7.2, y: -1.8, lean: 12, headTilt: -5, expr: "happy", armL: 66, elbowL: 34, armR: -18, elbowR: 44, legL: 26, kneeL: 32, legR: -22, kneeR: 16, prop: "flag", propOpacity: 0, prop2: "ufo", prop2X: 6, prop2Y: -19, prop2Rot: 8, prop2Scale: 1.06, prop2Z: "back", prop2Opacity: 1, fx: "notes", fxIntensity: 0.95, fx2: "stars", fx2Intensity: 0.85 },
+        { t: 0.61, yaw: 0.62, x: -5.4, y: 0.2, lean: -5, headTilt: -10, pupilX: 0.55, expr: "shock", armL: 46, elbowL: 34, armR: 108, elbowR: 30, legL: -10, kneeL: 12, legR: 16, kneeR: 16, prop: "flag", propX: 14, propY: 3, propOpacity: 0.35, prop2: "ufo", prop2X: 14, prop2Y: -20, prop2Rot: -8, prop2Scale: 0.96, prop2Z: "back", prop2Opacity: 0.9, fx: "stars", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.7 },
+        { t: 0.72, yaw: 0.26, x: -2.0, y: -0.8, lean: -7, headTilt: -12, pupilX: 0.4, expr: "starry", armL: 34, elbowL: 30, armR: 138, elbowR: 26, legL: 6, legR: -6, prop: "flag", propX: 13, propY: 3, propOpacity: 0.75, prop2: "ufo", prop2X: 22, prop2Y: -23, prop2Rot: -16, prop2Scale: 0.7, prop2Z: "back", prop2Opacity: 0.35, fx: "stars", fxIntensity: 0.95, fx2: "sparkles", fx2Intensity: 0.9 },
+        { t: 0.83, yaw: 0, x: 0, y: -0.4, lean: 0, headTilt: 4, expr: "happy", armL: 20, elbowL: 20, armR: 136, elbowR: 68, legL: 0, kneeL: 0, legR: 0, kneeR: 0, prop: "flag", propX: 13, propY: 3, propRot: -4, propOpacity: 1, prop2: "ufo", prop2X: 25, prop2Y: -25, prop2Opacity: 0, fx: "sparkles", fxIntensity: 0.75, fx2: "stars", fx2Intensity: 0.4 },
+        { t: 0.92, yaw: 0, x: 0, y: 0, lean: 0, headTilt: 0, expr: "bliss", armL: 18, elbowL: 18, armR: 72, elbowR: 42, prop: "flag", propX: 13, propY: 4, propOpacity: 0.45, fx: "sparkles", fxIntensity: 0.25, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, headTilt: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8600 }),
+    ],
+  });
+}
 
 // ============================================================================
 // 7. 咖啡师 (女) — 拉花拉出猫 / 咖啡豆蹦迪 / 圣光手冲壶 / 奶泡变云朵 / 浓缩瞬间醒
 // ============================================================================
 
-const baristaRig = () => buildCharacterRig({
-  gender: "female",
-  hairStyle: "bun",
-  eyeStyle: "sparkle",
-  coat: "cafe",
-  boots: "brown",
-  hatKind: "barista",
-  hatFn(g) {
-    // Chic café headband + cream trim + tiny golden coffee-bean clasp
-    fill(g, 19, 12, 26, 4, "A");
-    fill(g, 20, 12, 10, 2, "a");
-    fill(g, 19, 15, 26, 1, "W");
-    fill(g, 39, 12, 4, 3, "Y");
-    px(g, 40, 13, "B");
-  },
-  extraTorso(g) {
-    // Cozy embroidered latte heart & brass apron clasps
-    fill(g, 25, 39, 2, 2, "Y"); fill(g, 37, 39, 2, 2, "Y");
-    stamp(g, 30, 43, ["P.P", "PPP", ".P."]);
-  },
-  props: {
-    default: partPatch(23, 19, [
-      ".bBb.",
-      "WWWWw",
-      "WWWWw",
-      ".WWW.",
-    ]),
-    pitcher: partPatch(22, 18, [
-      "..GGg.",
-      ".GWWGg",
-      ".GWWG.",
-      "..GGG.",
-    ]),
-    catLatte: partPatch(21, 14, [
-      ".W...W.",
-      ".WWWWW.",
-      ".WEWEW.",
-      ".WPWPW.",
-      "WWWWWWw",
-      "WWWWWWw",
-      ".WWWWW.",
-    ]),
-    grinder: partPatch(22, 16, [
-      "..YY..",
-      "..gg..",
-      "bBBBBb",
-      "BKKKKB",
-      "BBBBBB",
-    ]),
-    kettle: partPatch(21, 17, [
-      "...gg..",
-      "g.GGGG.",
-      "ggGWWGg",
-      "..GGGG.",
-    ]),
-    espressoCup: partPatch(23, 20, [
-      "KKK.",
-      "WWWw",
-      ".WW.",
-    ]),
-  },
-});
+function createBarista() {
+  return makeChibiRole({
+    id: "barista",
+    name: "咖啡师",
+    gender: "female",
+    spec: {
+      skin: "peach",
+      hairStyle: "bun",
+      hairColor: "#543224",
+      hairHi: "#8c5740",
+      coat: "cafe",
+      hatKind: "barista",
+      legs: "skirt",
+      boots: "shoes",
+    },
+    idlePose: {
+      armL: 16, elbowL: 22, armR: 18, elbowR: 24, blush: 0.55,
+    },
+    animations: [
+      // 1. 拉花拉出猫 — Graceful milk pour → 3D foamy cat rises from latte → melts into heart-eyes!
+      fluidClip("latte", "拉花拉出猫", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 22, armR: 18, elbowR: 24, prop: "pitcher", propX: 13, propY: -4, propOpacity: 0 },
+        { t: 0.10, yaw: 0.62, x: -1.0, y: -0.6, lean: 5, headTilt: 4, pupilX: 0.65, expr: "happy", armL: 58, elbowL: 46, armR: 106, elbowR: 42, prop: "pitcher", propX: 14, propY: -5, propRot: -10, propOpacity: 1, prop2: "catLatte", prop2X: 10, prop2Y: 6, prop2Scale: 0.72, prop2Z: "front", prop2Opacity: 0.85 },
+        { t: 0.22, yaw: 0.68, x: 0.5, y: 0.4, lean: 10, headTilt: 9, pupilX: 0.75, pupilY: 0.4, expr: "bliss", armL: 62, elbowL: 50, armR: 92, elbowR: 54, prop: "pitcher", propX: 13, propY: -4, propRot: 36, propOpacity: 1, prop2: "catLatte", prop2X: 11, prop2Y: 5, prop2Scale: 0.88, prop2Z: "front", prop2Opacity: 1, fx2: "steam", fx2Intensity: 0.75, fx2X: 8, fx2Y: 4 },
+        { t: 0.34, yaw: 0.56, x: 0, y: -1.2, lean: -4, headTilt: -6, pupilX: 0.55, expr: "shock", hatLift: -1.5, armL: 72, elbowL: 48, armR: 114, elbowR: 42, prop: "pitcher", propX: 16, propY: -7, propRot: 12, propOpacity: 0.7, prop2: "catLatte", prop2X: 11, prop2Y: 3, prop2Scale: 1.06, prop2Z: "front", prop2Opacity: 1, fx: "sparkles", fxIntensity: 0.8, fx2: "steam", fx2Intensity: 0.9, fx2X: 8 },
+        { t: 0.46, yaw: -0.18, x: -1.6, y: -3.0, squashX: 0.95, squashY: 1.05, lean: -6, headTilt: -9, pupilX: 0.55, blush: 0.95, expr: "heart", armL: 62, elbowL: 48, armR: 106, elbowR: 42, prop: "pitcher", propX: 19, propY: -7, propOpacity: 0, prop2: "catLatte", prop2X: 12, prop2Y: 0, prop2Rot: -7, prop2Scale: 1.15, prop2Z: "front", prop2Opacity: 1, fx: "hearts", fxIntensity: 1, fx2: "steam", fx2Intensity: 0.85, fx2X: 9 },
+        { t: 0.58, yaw: 0.16, x: -1.0, y: -2.2, lean: 6, headTilt: 8, pupilX: 0.65, blush: 0.95, expr: "heart", armL: 58, elbowL: 44, armR: 112, elbowR: 38, prop2: "catLatte", prop2X: 12.5, prop2Y: -1, prop2Rot: 7, prop2Scale: 1.16, prop2Z: "front", prop2Opacity: 1, fx: "hearts", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.9 },
+        { t: 0.70, yaw: -0.1, x: -0.8, y: -1.2, lean: -4, headTilt: -5, pupilX: 0.5, blush: 0.9, expr: "starry", armL: 54, elbowL: 42, armR: 102, elbowR: 44, prop2: "catLatte", prop2X: 12, prop2Y: 1, prop2Rot: -4, prop2Scale: 1.1, prop2Z: "front", prop2Opacity: 1, fx: "hearts", fxIntensity: 0.8, fx2: "sparkles", fx2Intensity: 0.85 },
+        { t: 0.81, yaw: 0.06, x: -0.2, y: -0.4, lean: 2, headTilt: 4, blush: 0.75, expr: "bliss", armL: 44, elbowL: 38, armR: 84, elbowR: 44, prop2: "catLatte", prop2X: 11.5, prop2Y: 3, prop2Rot: 2, prop2Scale: 0.98, prop2Z: "front", prop2Opacity: 0.8, fx: "hearts", fxIntensity: 0.4, fx2: "sparkles", fx2Intensity: 0.45 },
+        { t: 0.91, yaw: 0, x: 0, y: 0.2, lean: 0, headTilt: 2, expr: "happy", armL: 28, elbowL: 28, armR: 46, elbowR: 34, prop2: "catLatte", prop2X: 11, prop2Y: 5, prop2Scale: 0.85, prop2Z: "front", prop2Opacity: 0.3, fx: "hearts", fxIntensity: 0, fx2: "sparkles", fx2Intensity: 0.15 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, hatLift: 0, blush: 0.55, expr: "calm", armL: 16, elbowL: 22, armR: 18, elbowR: 24, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8400 }),
 
-const DANCING_BEANS_FX_1 = {
-  ox: 14, oy: 12, is2x: true,
-  lines: [
-    "..BB............BB..",
-    ".BKB............BKB.",
-    "....................",
-    "......BB....BB......",
-    ".....BKB....BKB.....",
-  ],
-};
+      // 2. 咖啡豆蹦迪 — Cranks wooden grinder with bouncy disco groove → catches fresh mug with smug wink!
+      fluidClip("grind", "咖啡豆蹦迪", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 22, armR: 18, elbowR: 24, prop: "grinder", propX: 10, propY: 4, propOpacity: 0 },
+        { t: 0.10, yaw: 0.56, x: -0.8, y: -0.8, lean: 5, headTilt: -5, expr: "happy", armL: 58, elbowL: 48, armR: 92, elbowR: 46, prop: "grinder", propX: 11, propY: 3, propRot: -8, propOpacity: 1 },
+        { t: 0.21, yaw: 0.62, x: 1.4, y: -2.4, squashX: 0.96, squashY: 1.04, lean: 10, headTilt: 9, expr: "happy", armL: 62, elbowL: 50, armR: 124, elbowR: 32, legL: 16, legR: -14, prop: "grinder", propX: 11, propY: 1, propRot: 12, propOpacity: 1, fx: "notes", fxIntensity: 0.8 },
+        { t: 0.33, yaw: 0.48, x: -1.4, y: 0.8, squashX: 1.05, squashY: 0.95, lean: -9, headTilt: -10, expr: "starry", armL: 66, elbowL: 52, armR: 72, elbowR: 56, legL: -16, legR: 16, prop: "grinder", propX: 10, propY: 3, propRot: -14, propOpacity: 1, fx: "notes", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.8 },
+        { t: 0.45, yaw: 0.58, x: 1.6, y: -3.6, squashX: 0.94, squashY: 1.06, lean: 11, headTilt: 10, expr: "happy", armL: 72, elbowL: 48, armR: 132, elbowR: 28, legL: 20, kneeL: 24, legR: -18, prop: "grinder", propX: 10, propY: -2, propRot: 16, propOpacity: 0.95, fx: "notes", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.95 },
+        { t: 0.57, yaw: -0.28, x: -1.0, y: -4.2, lean: -7, headTilt: -7, expr: "smug", armL: 52, elbowL: 34, armR: 136, elbowR: 26, legL: 12, legR: -12, prop: "grinder", propX: 14, propY: -10, propRot: 28, propOpacity: 0, prop2: "coffee", prop2X: 10, prop2Y: -6, prop2Rot: -12, prop2Scale: 1.08, prop2Z: "front", prop2Opacity: 1, fx: "confetti", fxIntensity: 0.95, fx2: "notes", fx2Intensity: 0.8 },
+        { t: 0.69, yaw: 0.16, x: 0.6, y: -1.2, lean: 5, headTilt: 7, expr: "wink", armL: 38, elbowL: 34, armR: 112, elbowR: 38, legL: 0, kneeL: 0, legR: 0, prop2: "coffee", prop2X: 11, prop2Y: -1, prop2Rot: 7, prop2Scale: 1.06, prop2Z: "front", prop2Opacity: 1, fx: "sparkles", fxIntensity: 0.95, fx2: "confetti", fx2Intensity: 0.7 },
+        { t: 0.80, yaw: -0.08, x: -0.3, y: -0.2, lean: -3, headTilt: -5, expr: "happy", armL: 32, elbowL: 30, armR: 92, elbowR: 44, prop2: "coffee", prop2X: 10, prop2Y: 1, prop2Rot: -4, prop2Scale: 1.0, prop2Z: "front", prop2Opacity: 0.85, fx: "sparkles", fxIntensity: 0.6, fx2: "confetti", fx2Intensity: 0.25 },
+        { t: 0.90, yaw: 0, x: 0, y: 0.2, lean: 0, headTilt: 2, expr: "happy", armL: 22, elbowL: 26, armR: 54, elbowR: 36, prop2: "coffee", prop2X: 11, prop2Y: 4, prop2Rot: 0, prop2Scale: 0.9, prop2Z: "front", prop2Opacity: 0.35, fx: "sparkles", fxIntensity: 0.25, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, expr: "calm", armL: 16, elbowL: 22, armR: 18, elbowR: 24, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8200 }),
 
-const DANCING_BEANS_FX_2 = {
-  ox: 14, oy: 10, is2x: true,
-  lines: [
-    "......BB....BB......",
-    ".....BKB....BKB.....",
-    "....................",
-    "..BB............BB..",
-    ".BKB............BKB.",
-  ],
-};
+      // 3. 圣光手冲壶 — Zen pour-over from back/side → golden halo & aura lift sacred coffee mug → graceful bow!
+      fluidClip("serve", "圣光手冲壶", [
+        { t: 0.00, yaw: 0, back: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 22, armR: 18, elbowR: 24, prop: "kettle", propX: 12, propY: -2, propOpacity: 0 },
+        { t: 0.12, yaw: 0.80, back: 0.85, y: -0.4, lean: 4, armL: 48, elbowL: 44, armR: 90, elbowR: 42, prop: "kettle", propX: 12, propY: -3, propOpacity: 0.8, fx2: "steam", fx2Intensity: 0.45 },
+        { t: 0.25, yaw: 0.72, back: 0, x: 1.0, y: -0.6, lean: 9, headTilt: 8, pupilX: 0.7, expr: "bliss", armL: 58, elbowL: 48, armR: 96, elbowR: 48, prop: "kettle", propX: 13, propY: -3, propRot: 28, propOpacity: 1, fx2: "steam", fx2Intensity: 0.85, fx2X: 8 },
+        { t: 0.37, yaw: 0.28, back: 0, x: -0.4, y: -1.4, lean: 2, headTilt: -4, expr: "starry", armL: 76, elbowL: 44, armR: 114, elbowR: 36, prop: "kettle", propX: 16, propY: -5, propRot: 10, propOpacity: 0.35, prop2: "coffee", prop2X: 12, prop2Y: 0, prop2Scale: 0.95, prop2Z: "front", prop2Opacity: 0.85, fx: "aura", fxIntensity: 0.7, fx2: "steam", fx2Intensity: 0.8, fx2X: 10 },
+        { t: 0.49, yaw: -0.08, back: 0, x: -1.4, y: -3.4, squashX: 0.96, squashY: 1.04, lean: -3, headTilt: -8, blush: 0.9, expr: "bliss", armL: 118, elbowL: 36, armR: 132, elbowR: 28, prop: "kettle", propOpacity: 0, prop2: "coffee", prop2X: 13, prop2Y: -6, prop2Rot: -6, prop2Scale: 1.12, prop2Z: "front", prop2Opacity: 1, fx: "halo", fxIntensity: 1, fx2: "aura", fx2Intensity: 0.95 },
+        { t: 0.61, yaw: 0.1, back: 0, x: -1.0, y: -2.4, lean: 4, headTilt: -5, blush: 0.9, expr: "starry", armL: 112, elbowL: 38, armR: 126, elbowR: 30, prop2: "coffee", prop2X: 13, prop2Y: -4, prop2Rot: 6, prop2Scale: 1.14, prop2Z: "front", prop2Opacity: 1, fx: "halo", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.95 },
+        { t: 0.72, yaw: 0, back: 0, x: -0.4, y: -1.2, lean: -2, headTilt: -3, blush: 0.85, expr: "bliss", armL: 86, elbowL: 42, armR: 108, elbowR: 36, prop2: "coffee", prop2X: 12, prop2Y: -1, prop2Rot: -2, prop2Scale: 1.06, prop2Z: "front", prop2Opacity: 1, fx: "halo", fxIntensity: 0.75, fx2: "sparkles", fx2Intensity: 0.9 },
+        { t: 0.82, yaw: 0.12, back: 0, x: 0.2, y: 0.8, lean: 13, headTilt: 11, expr: "happy", armL: 58, elbowL: 44, armR: 84, elbowR: 40, prop2: "coffee", prop2X: 11, prop2Y: 2, prop2Rot: 0, prop2Scale: 1.0, prop2Z: "front", prop2Opacity: 0.85, fx: "sparkles", fxIntensity: 0.75, fx2: "hearts", fx2Intensity: 0.65 },
+        { t: 0.91, yaw: 0, back: 0, x: 0, y: 0.2, lean: 4, headTilt: 3, expr: "happy", armL: 32, elbowL: 30, armR: 36, elbowR: 30, prop2: "coffee", prop2X: 9, prop2Y: 4, prop2Opacity: 0.3, fx: "sparkles", fxIntensity: 0.25, fx2: "hearts", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, blush: 0.55, expr: "calm", armL: 16, elbowL: 22, armR: 18, elbowR: 24, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8600 }),
 
-const barista = () => makeRiggedSprite({
-  id: "barista",
-  name: "咖啡师",
-  gender: "female",
-  palette: makePalette(SKIN.peach, { H: "#4d2f23", h: "#7d4f3d", k: "#26150f" }),
-  buildRig: baristaRig,
-  buildAnimations: () => [
-    // 1. 拉花拉出猫 — Pours steamed milk → foam rises into a 3D waving pixel cat → heart-eyes!
-    storyClip("latte", "拉花拉出猫", [
-      {
-        ms: 450, hold: 450, angle: "side", facing: "right",
-        head: { variant: "calm", rot: 4 },
-        armL: "forwardLow", armR: { variant: "forwardHigh", rot: -8 },
-        prop: { variant: "pitcher", y: -2, rot: -10 },
-      },
-      {
-        ms: 620, hold: 600, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { rot: 3 }, head: { variant: "blink", rot: 8 },
-        armL: "forward", armR: { variant: "forward", rot: 12 },
-        prop: { variant: "pitcher", x: 1, y: 0, rot: 18 },
-        fx: { art: "bubbles", x: 4, y: 12, opacity: 0.85 },
-      },
-      {
-        ms: 620, hold: 600, ease: "easeOutCubic", angle: "side", facing: "right",
-        body: { y: -1, rot: -2 }, head: { variant: "shock", rot: -6 },
-        armL: "forward", armR: "mid",
-        prop: { variant: "catLatte", y: 0, sx: 0.95, sy: 0.95 },
-        fx: { art: "sparkle", x: 12, y: 6, opacity: 1 },
-      },
-      {
-        ms: 620, hold: 1150, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { y: -2, rot: 0 }, head: { variant: "heart", rot: -5 },
-        armL: { variant: "highOut", rot: -8 }, armR: { variant: "forwardHigh", rot: 4 },
-        prop: { variant: "catLatte", x: 0, y: -3, sx: 1.06, sy: 1.06 },
-        fx: { art: "cat", x: 0, y: -10, rot: -6, opacity: 1 },
-        fx2: { art: "hearts", y: -3, opacity: 1 },
-      },
-      {
-        ms: 650, hold: 850, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0 }, head: { variant: "bliss", rot: 4 },
-        armL: "down", armR: "mid",
-        prop: { variant: "catLatte", y: -1 },
-        fx: { art: "sparkles", y: -2, opacity: 0.9 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
+      // 4. 奶泡变云朵 — Froths milk → fluffy cloud floats onto her head as cloud hat + cream nose boop!
+      fluidClip("foam", "奶泡变云朵", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 22, armR: 18, elbowR: 24, prop: "pitcher", propX: 12, propY: 4, propOpacity: 0 },
+        { t: 0.11, yaw: 0.58, x: -0.8, y: -0.4, lean: 5, headTilt: 4, expr: "happy", armL: 52, elbowL: 46, armR: 84, elbowR: 48, prop: "pitcher", propX: 12, propY: 4, propRot: -8, propOpacity: 1, fx: "foam", fxIntensity: 0.65, fxX: 8, fxY: 6 },
+        { t: 0.23, yaw: 0.52, x: -1.4, y: -1.4, squashX: 0.96, squashY: 1.04, lean: -7, headTilt: -9, pupilX: 0.5, pupilY: -0.6, expr: "shock", hatLift: -2, armL: 78, elbowL: 42, armR: 112, elbowR: 36, prop: "pitcher", propX: 13, propY: 2, propRot: 12, propOpacity: 0.9, prop2: "foamCloud", prop2X: 10, prop2Y: -10, prop2Scale: 0.85, prop2Z: "front", prop2Opacity: 0.95, fx: "foam", fxIntensity: 1, fxX: 4 },
+        { t: 0.36, yaw: 0, x: 0, y: 0.8, squashX: 1.05, squashY: 0.95, lean: -3, headTilt: -6, expr: "shock", headStyle: "cream", hatLift: -1, armL: 118, elbowL: 44, armR: 118, elbowR: 44, prop: "pitcher", propOpacity: 0, prop2: "foamCloud", prop2X: 0, prop2Y: -22, prop2Rot: -6, prop2Scale: 1.24, prop2Z: "front", prop2Opacity: 1, fx: "foam", fxIntensity: 0.75, fx2: "sparkles", fx2Intensity: 0.75 },
+        { t: 0.49, yaw: -0.18, x: -0.6, y: -1.4, lean: -5, headTilt: 8, blush: 0.95, expr: "starry", headStyle: "cream", armL: 128, elbowL: 58, armR: 82, elbowR: 48, prop2: "foamCloud", prop2X: -1, prop2Y: -21, prop2Rot: 6, prop2Scale: 1.26, prop2Z: "front", prop2Opacity: 1, fx: "sparkles", fxIntensity: 0.95, fx2: "hearts", fx2Intensity: 0.85 },
+        { t: 0.62, yaw: 0.18, x: 0.6, y: -0.6, lean: 5, headTilt: -7, blush: 0.95, expr: "bliss", headStyle: "cream", armL: 84, elbowL: 48, armR: 128, elbowR: 58, prop2: "foamCloud", prop2X: 1, prop2Y: -22, prop2Rot: -5, prop2Scale: 1.22, prop2Z: "front", prop2Opacity: 1, fx: "hearts", fxIntensity: 0.95, fx2: "sparkles", fx2Intensity: 0.85 },
+        { t: 0.74, yaw: -0.08, x: -0.2, y: -0.4, lean: -2, headTilt: 4, blush: 0.85, expr: "happy", headStyle: "cream", armL: 62, elbowL: 44, armR: 118, elbowR: 68, prop2: "foamCloud", prop2X: 0, prop2Y: -24, prop2Rot: 4, prop2Scale: 1.12, prop2Z: "front", prop2Opacity: 0.85, fx: "sparkles", fxIntensity: 0.75, fx2: "hearts", fx2Intensity: 0.55 },
+        { t: 0.84, yaw: 0, x: 0, y: 0, lean: 0, headTilt: -4, expr: "wink", headStyle: "", armL: 34, elbowL: 32, armR: 106, elbowR: 64, prop2: "foamCloud", prop2X: 2, prop2Y: -28, prop2Scale: 0.9, prop2Z: "front", prop2Opacity: 0.35, fx: "sparkles", fxIntensity: 0.45, fx2: "hearts", fx2Intensity: 0.15 },
+        { t: 0.92, yaw: 0, x: 0, y: 0.1, lean: 0, headTilt: 2, expr: "happy", armL: 22, elbowL: 24, armR: 48, elbowR: 34, prop2: "foamCloud", prop2X: 3, prop2Y: -30, prop2Opacity: 0, fx: "sparkles", fxIntensity: 0.15, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, hatLift: 0, blush: 0.55, expr: "calm", headStyle: "", armL: 16, elbowL: 22, armR: 18, elbowR: 24, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8400 }),
 
-    // 2. 咖啡豆蹦迪 — Grinds beans → lively beans hop in rhythm → catches all in cup → smug wink!
-    storyClip("grind", "咖啡豆蹦迪", [
-      {
-        ms: 450, hold: 450, angle: "side", facing: "right",
-        head: { variant: "happy", rot: 3 },
-        armL: "forward", armR: { variant: "forwardHigh", rot: -10 },
-        prop: { variant: "grinder", y: 0 },
-      },
-      {
-        ms: 600, hold: 550, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { rot: 4 }, head: { variant: "calm", rot: 5 },
-        armL: "forward", armR: { variant: "forwardLow", rot: 14 },
-        prop: { variant: "grinder", y: 1, rot: 6 },
-        fx: { ...DANCING_BEANS_FX_1, y: 0, opacity: 0.95 },
-        fx2: { art: "note", x: 2, y: -2, opacity: 0.9 },
-      },
-      {
-        ms: 620, hold: 650, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { y: -2, rot: -4 }, head: { variant: "starry", rot: -6 },
-        armL: "forward", armR: { variant: "up", rot: -10 },
-        prop: { variant: "grinder", y: -1, rot: -6 },
-        fx: { ...DANCING_BEANS_FX_2, y: -4, opacity: 1 },
-        fx2: { art: "notes", y: -2, opacity: 1 },
-      },
-      {
-        ms: 680, hold: 1100, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { y: -2, rot: 0 }, head: { variant: "smug", rot: 4 },
-        armL: "lowOut", armR: { variant: "up", rot: 4 },
-        prop: { variant: "default", y: -4, rot: -6 },
-        fx: { art: "sparkles", y: -2, opacity: 1 },
-        fx2: { art: "notes", y: -4, opacity: 0.9 },
-      },
-      {
-        ms: 620, hold: 850, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0 }, head: { variant: "wink", rot: -4 },
-        armL: "down", armR: "mid",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "sparkle", x: 10, y: 2, opacity: 0.9 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 3. 圣光手冲壶 — Zen pour-over → golden sunlit aroma lifts mug like sacred relic → graceful bow
-    storyClip("serve", "圣光手冲壶", [
-      {
-        ms: 480, hold: 520, angle: "back", facing: "right",
-        head: "calm", armL: "forward", armR: "forwardHigh",
-        prop: { variant: "kettle", y: -2 },
-        fx: { art: "sparkle", x: 0, y: 0, opacity: 0.7 },
-      },
-      {
-        ms: 680, hold: 650, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { rot: 4 }, head: { variant: "blink", rot: 6 },
-        armL: "forwardLow", armR: { variant: "forward", rot: 12 },
-        prop: { variant: "kettle", x: 1, y: -1, rot: 16 },
-        fx: { art: "aura", y: 2, opacity: 0.85 },
-      },
-      {
-        ms: 620, hold: 580, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: -1, rot: 0 }, head: { variant: "starry", rot: -3 },
-        armL: "mid", armR: "mid",
-        prop: { variant: "default", x: 0, y: -3 },
-        fx: { art: "aura", x: 0, y: 0, opacity: 0.95 },
-      },
-      {
-        ms: 650, hold: 1150, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { y: -2, rot: 0 }, head: { variant: "bliss", rot: -4 },
-        armL: { variant: "highOut", rot: -8 }, armR: { variant: "highOut", rot: 8 },
-        shadow: "shrink",
-        prop: { variant: "default", x: 0, y: -7, sx: 1.08, sy: 1.08 },
-        fx: { art: "halo", x: 0, y: -2, opacity: 1 },
-        fx2: { art: "aura", x: 0, y: 0, opacity: 0.95 },
-      },
-      {
-        ms: 650, hold: 850, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 1, rot: 5 }, head: { variant: "happy", rot: 6 },
-        armL: "forwardLow", armR: "forward",
-        prop: { variant: "default", x: 0, y: -1 },
-        fx: { art: "sparkles", y: -2, opacity: 1 },
-        fx2: { art: "heart", x: 10, y: -2, opacity: 0.9 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 4. 奶泡变云朵 — Froths milk → giant fluffy foam cloud floats onto head as cloud hat → blissful giggle
-    storyClip("foam", "奶泡变云朵", [
-      {
-        ms: 450, hold: 450, angle: "side", facing: "right",
-        head: { variant: "happy", rot: 4 },
-        armL: "forward", armR: "mid",
-        prop: { variant: "pitcher", y: 0 },
-      },
-      {
-        ms: 600, hold: 600, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { rot: -3 }, head: { variant: "calm", rot: -4 },
-        armL: "forward", armR: { variant: "forwardHigh", rot: -8 },
-        prop: { variant: "pitcher", y: -2, rot: -10 },
-        fx: { art: "cloud", x: 12, y: 18, sx: 0.55, sy: 0.55, opacity: 0.95 },
-      },
-      {
-        ms: 680, hold: 680, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { y: -1 }, head: { variant: "shock", rot: -6 },
-        armL: "highOut", armR: "highOut", legL: "halfWide", legR: "halfWide",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "cloud", x: 0, y: 2, sx: 1.0, sy: 1.0, opacity: 1 },
-      },
-      {
-        ms: 620, hold: 1150, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 1, sx: 1.03, sy: 0.97 }, head: { variant: "bliss", rot: 5 },
-        armL: "mid", armR: "mid", legL: "stand", legR: "stand",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "cloud", x: 0, y: 5, sx: 1.08, sy: 1.05, opacity: 1 },
-        fx2: { art: "hearts", y: -3, opacity: 0.95 },
-      },
-      {
-        ms: 620, hold: 800, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0 }, head: { variant: "wink", rot: -4 },
-        armL: "down", armR: "salute",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "cloud", x: 0, y: -4, sx: 0.9, sy: 0.9, opacity: 0.6 },
-        fx2: { art: "sparkles", y: -2, opacity: 0.95 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 5. 浓缩瞬间醒 — Sleepy yawn → sips espresso → starry lightning halo awakening → calm nod
-    storyClip("espresso", "浓缩瞬间醒", [
-      {
-        ms: 480, hold: 650, angle: "front", facing: "right",
-        body: { y: 2, sx: 1.03, sy: 0.95 }, head: { variant: "sleepy", rot: 8 },
-        armL: "down", armR: "forwardLow",
-        prop: { variant: "espressoCup", y: 1 },
-        fx: { art: "zzz", x: 0, y: -1, opacity: 0.95 },
-      },
-      {
-        ms: 620, hold: 600, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: -3 }, head: { variant: "blink", rot: -6 },
-        armL: "down", armR: { variant: "salute", rot: 8 },
-        prop: { variant: "espressoCup", x: -8, y: -10, rot: -24 },
-      },
-      {
-        ms: 500, hold: 1150, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { y: -5, sx: 0.96, sy: 1.06 }, head: { variant: "starry", rot: 0 },
-        armL: { variant: "up", rot: -10 }, armR: { variant: "up", rot: 10 },
-        legL: "wide", legR: "wide", shadow: "shrink", prop: false,
-        fx: { art: "lightning", x: 0, y: -2, sx: 1.15, sy: 1.15, opacity: 1 },
-        fx2: { art: "sparkles", y: -3, opacity: 1 },
-      },
-      {
-        ms: 650, hold: 850, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "smug", rot: 4 },
-        armL: "down", armR: "mid", legL: "stand", legR: "stand",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "halo", x: 0, y: -1, opacity: 0.95 },
-      },
-      {
-        ms: 580, hold: 750, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0 }, head: { variant: "happy", rot: -3 },
-        armL: "down", armR: "down", prop: { variant: "default", y: 0 },
-        fx: { art: "sparkle", x: 10, y: 0, opacity: 0.85 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-  ],
-});
+      // 5. 浓缩瞬间醒 — Drowsy Zzz slouch → sips tiny espresso → instant electric starry levitation!
+      fluidClip("espresso", "浓缩瞬间醒", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "sleepy", eyeOpen: 0.45, armL: 14, elbowL: 18, armR: 22, elbowR: 28, prop: "espresso", propX: 11, propY: 5, propOpacity: 0 },
+        { t: 0.12, yaw: -0.18, x: -0.5, y: 2.2, squashX: 1.04, squashY: 0.94, lean: 7, headTilt: 14, eyeOpen: 0.2, mouthOpen: 0.4, expr: "sleepy", armL: 12, elbowL: 22, armR: 48, elbowR: 44, prop: "espresso", propX: 11, propY: 5, propRot: 8, propOpacity: 1, fx: "zzz", fxIntensity: 0.95 },
+        { t: 0.25, yaw: 0.14, x: 0.4, y: 0.6, lean: -4, headTilt: -12, eyeOpen: 0.15, mouthOpen: 0.15, expr: "sleepy", armL: 20, elbowL: 24, armR: 118, elbowR: 78, prop: "espresso", propX: 5, propY: -7, propRot: -34, propOpacity: 1, fx: "zzz", fxIntensity: 0.25 },
+        { t: 0.36, yaw: 0, x: 0, y: 1.8, squashX: 1.09, squashY: 0.90, lean: 0, headTilt: 0, eyeOpen: 1.15, pupilY: -0.3, expr: "shock", armL: 42, elbowL: 34, armR: 42, elbowR: 34, legL: 10, kneeL: 24, legR: -10, kneeR: 24, prop: "espresso", propX: 12, propY: 4, propRot: 0, propOpacity: 0.6, fx: "", fxIntensity: 0 },
+        { t: 0.47, yaw: -0.14, x: 0, y: -8.6, squashX: 0.92, squashY: 1.09, lean: -6, headTilt: -7, eyeOpen: 1, expr: "starry", hatLift: -3.5, hatTilt: -10, armL: 152, elbowL: 18, armR: 152, elbowR: 18, legL: 24, kneeL: 26, legR: -24, kneeR: 26, prop: "espresso", propOpacity: 0, fx: "zap", fxIntensity: 1, fx2: "stars", fx2Intensity: 1 },
+        { t: 0.59, yaw: 0.16, x: 0, y: -6.8, squashX: 0.96, squashY: 1.04, lean: 6, headTilt: 7, expr: "starry", hatLift: -2.2, hatTilt: 8, armL: 144, elbowL: 24, armR: 144, elbowR: 24, legL: -16, kneeL: 20, legR: 16, kneeR: 20, fx: "zap", fxIntensity: 0.95, fx2: "sparkles", fx2Intensity: 1 },
+        { t: 0.70, yaw: -0.08, x: 0, y: -3.2, lean: -3, headTilt: -4, expr: "starry", hatLift: -1, hatTilt: -3, armL: 118, elbowL: 34, armR: 124, elbowR: 34, legL: 6, kneeL: 10, legR: -6, kneeR: 10, fx: "halo", fxIntensity: 0.75, fx2: "sparkles", fx2Intensity: 0.85 },
+        { t: 0.81, yaw: 0, x: 0, y: 1.0, squashX: 1.05, squashY: 0.95, lean: 0, headTilt: -3, expr: "smug", hatLift: 0, hatTilt: 0, armL: 42, elbowL: 44, armR: 108, elbowR: 52, legL: 0, kneeL: 8, legR: 0, kneeR: 8, prop2: "coffee", prop2X: 11, prop2Y: 1, prop2Z: "front", prop2Opacity: 0.95, fx: "halo", fxIntensity: 0.85, fx2: "sparkles", fx2Intensity: 0.5 },
+        { t: 0.91, yaw: 0, x: 0, y: 0, lean: 0, headTilt: 3, expr: "happy", armL: 24, elbowL: 26, armR: 54, elbowR: 34, prop2: "coffee", prop2X: 11, prop2Y: 4, prop2Opacity: 0.35, fx: "halo", fxIntensity: 0.25, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, eyeOpen: 1, mouthOpen: 0, expr: "calm", armL: 16, elbowL: 22, armR: 18, elbowR: 24, legL: 0, kneeL: 0, legR: 0, kneeR: 0, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8200 }),
+    ],
+  });
+}
 
 // ============================================================================
 // 8. 侦探 (男) — 放大镜找猫 / 真相只有一个 / 问号排排站 / 泡泡烟斗术 / 秒戴假胡子
 // ============================================================================
 
-const detectiveHat = (g) => {
-  stamp2x(g, 7, 2, [
-    "....bbbbbbbb....",
-    "...bBbbbbbbBb...",
-    "...ddAAAAAAdd...",
-    ".BbbbbbbbbbbbbB.",
-  ]);
-  // Cute top crown button
-  fill(g, 30, 3, 4, 2, "B");
-};
+function createDetective() {
+  return makeChibiRole({
+    id: "detective",
+    name: "侦探",
+    gender: "male",
+    spec: {
+      skin: "peach",
+      hairStyle: "sidepart",
+      hairColor: "#422e23",
+      hairHi: "#70503e",
+      coat: "trench",
+      hatKind: "detective",
+      legs: "pants",
+      boots: "shoes",
+    },
+    idlePose: {
+      armL: 14, elbowL: 18, armR: 18, elbowR: 22,
+    },
+    animations: [
+      // 1. 放大镜找猫 — Crouches peering through giant magnifier → cat pops out of box → melts into heart-eyes!
+      fluidClip("inspect", "放大镜找猫", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 14, elbowL: 18, armR: 18, elbowR: 22, prop: "magnifier", propX: 12, propY: 2, propOpacity: 0 },
+        { t: 0.11, yaw: 0.72, x: -1.5, y: 1.8, lean: 14, headTilt: 8, pupilX: 0.85, pupilY: 0.35, expr: "deadpan", armL: -18, elbowL: 34, armR: 84, elbowR: 38, legL: 14, kneeL: 26, legR: -12, kneeR: 22, prop: "magnifier", propX: 13, propY: 0, propScale: 1.12, propOpacity: 1 },
+        { t: 0.24, yaw: 0.76, x: 0.5, y: 1.2, lean: 16, headTilt: 10, pupilX: 0.9, pupilY: 0.4, expr: "deadpan", armL: -20, elbowL: 36, armR: 92, elbowR: 34, legL: 16, kneeL: 24, legR: -14, kneeR: 20, prop: "magnifier", propX: 14, propY: -1, propScale: 1.28, propOpacity: 1, prop2: "catBox", prop2X: 18, prop2Y: 12, prop2Scale: 0.92, prop2Z: "front", prop2Opacity: 0.9, fx: "question", fxIntensity: 0.85, fxX: -4 },
+        { t: 0.37, yaw: 0.54, x: -3.6, y: -1.8, squashX: 0.94, squashY: 1.06, lean: -12, headTilt: -10, hatLift: -3.8, hatTilt: -12, pupilX: 0.75, expr: "shock", armL: 108, elbowL: 34, armR: 98, elbowR: 36, legL: 20, kneeL: 14, legR: -16, kneeR: 12, prop: "magnifier", propX: 11, propY: -5, propRot: -24, propScale: 1.0, propOpacity: 0.85, prop2: "catBox", prop2X: 15, prop2Y: 5, prop2Rot: -8, prop2Scale: 1.08, prop2Z: "front", prop2Opacity: 1, fx: "exclaim", fxIntensity: 1, fxX: -8 },
+        { t: 0.50, yaw: -0.14, x: -1.4, y: -1.4, lean: -5, headTilt: -8, pupilX: 0.55, blush: 0.95, expr: "heart", hatLift: 0, hatTilt: 4, armL: 58, elbowL: 48, armR: 88, elbowR: 46, legL: 0, kneeL: 0, legR: 0, kneeR: 0, prop: "magnifier", propOpacity: 0, prop2: "catBox", prop2X: 12, prop2Y: 5, prop2Rot: 6, prop2Scale: 1.05, prop2Z: "front", prop2Opacity: 1, fx: "hearts", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.85 },
+        { t: 0.63, yaw: 0.16, x: -0.8, y: -0.6, lean: 5, headTilt: 7, pupilX: 0.6, blush: 0.95, expr: "bliss", armL: 56, elbowL: 46, armR: 92, elbowR: 44, prop2: "catBox", prop2X: 12, prop2Y: 4, prop2Rot: -6, prop2Scale: 1.06, prop2Z: "front", prop2Opacity: 1, fx: "hearts", fxIntensity: 0.95, fx2: "sparkles", fx2Intensity: 0.8 },
+        { t: 0.74, yaw: -0.06, x: -0.6, y: -0.4, lean: -2, headTilt: -4, blush: 0.85, expr: "happy", armL: 52, elbowL: 44, armR: 84, elbowR: 46, prop2: "catBox", prop2X: 12, prop2Y: 6, prop2Rot: 3, prop2Scale: 1.0, prop2Z: "front", prop2Opacity: 0.9, fx: "hearts", fxIntensity: 0.6, fx2: "sparkles", fx2Intensity: 0.55 },
+        { t: 0.84, yaw: 0, x: 0, y: 0.2, lean: 0, headTilt: -4, blush: 0.65, expr: "sweat", armL: 24, elbowL: 26, armR: 126, elbowR: 76, prop2: "catBox", prop2X: 12, prop2Y: 8, prop2Scale: 0.85, prop2Z: "front", prop2Opacity: 0.45, fx: "sweat", fxIntensity: 0.65, fx2: "hearts", fx2Intensity: 0.15 },
+        { t: 0.92, yaw: 0, x: 0, y: 0, lean: 0, headTilt: 2, blush: 0.5, expr: "smug", armL: 16, elbowL: 20, armR: 54, elbowR: 38, prop2: "catBox", prop2X: 16, prop2Y: 12, prop2Opacity: 0, fx: "sweat", fxIntensity: 0.15, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, hatLift: 0, hatTilt: 0, blush: 0.45, expr: "calm", armL: 14, elbowL: 18, armR: 18, elbowR: 22, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8400 }),
 
-const detectiveRig = () => buildCharacterRig({
-  gender: "male",
-  hairStyle: "sidepart",
-  eyeStyle: "crisp",
-  coat: "trench",
-  boots: "brown",
-  hatKind: "detective",
-  extraHeadKinds: ["disguise"],
-  hatFn: detectiveHat,
-  extraTorso(g) {
-    // Classic double-breasted trench coat buttons & detective lapel badge
-    fill(g, 26, 39, 2, 2, "K"); fill(g, 36, 39, 2, 2, "K");
-    fill(g, 26, 46, 2, 2, "K"); fill(g, 36, 46, 2, 2, "K");
-    fill(g, 24, 36, 3, 2, "Y");
-  },
-  extraHeads(normal) {
-    const disguise = clone(normal);
-    // Cool dark shades + flamboyant curly handlebar mustache!
-    stamp2x(disguise, 9, 10, ["OOOOO..OOOOO", "OWOOO..OWOOO", ".OOO....OOO."], false);
-    stamp2x(disguise, 9, 14, [
-      "..KKKKKKKKKK..",
-      "KKKkkKKKKkkKKK",
-      "K..KKKKKKKK..K",
-    ]);
-    return { disguise };
-  },
-  props: {
-    default: partPatch(23, 17, [
-      ".YYY.",
-      "YCCWY",
-      "YCCCY",
-      ".YYY.",
-      "B....",
-    ]),
-    bigLens: partPatch(16, 10, [
-      "..YYYYYY..",
-      ".YCCWWCCY.",
-      "YCCWWWWCCY",
-      "YCCCWWCCCY",
-      ".YCCCCCCY.",
-      "..YYYYYY..",
-      ".B........",
-    ]),
-    hatFloat: partPatch(8, 0, [
-      "..bbbbbbbb..",
-      ".ddAAAAAAdd.",
-      "BbbbbbbbbbbB",
-    ]),
-    notebook: partPatch(22, 17, [
-      "BBBBBB",
-      "BWWWWB",
-      "BWgYgB",
-      "BWWWWB",
-      "BBBBBB",
-    ]),
-    pipe: partPatch(19, 14, [
-      "BBB..",
-      "..BB.",
-      "...bB",
-    ]),
-  },
-});
+      // 2. 真相只有一个 — Back-view brooding → lightbulb flash → dramatic spin + iconic finger point + anime glint!
+      fluidClip("aha", "真相只有一个", [
+        { t: 0.00, yaw: 0, back: 0, x: 0, y: 0, expr: "calm", armL: 14, elbowL: 18, armR: 18, elbowR: 22 },
+        { t: 0.11, yaw: 0.82, back: 0.45, y: 0.4, lean: 5, armL: -14, elbowL: 34, armR: -14, elbowR: 34 },
+        { t: 0.22, yaw: 0.12, back: 1, y: 0.6, lean: 4, headTilt: -6, armL: -20, elbowL: 42, armR: -20, elbowR: 42 },
+        { t: 0.33, yaw: -0.15, back: 1, y: -2.0, lean: -3, headTilt: 7, hatLift: -2.2, armL: 36, elbowL: 30, armR: 84, elbowR: 34, fx: "lightbulb", fxIntensity: 1 },
+        { t: 0.44, yaw: -0.78, back: 0.25, x: -1.5, y: -3.2, squashX: 0.94, squashY: 1.06, lean: -11, headTilt: 8, hatLift: -5.5, hatTilt: -15, expr: "glint", armL: -18, elbowL: 36, armR: 144, elbowR: 16, legL: 22, legR: -20, fx: "exclaim", fxIntensity: 1, fx2: "glint", fx2Intensity: 1 },
+        { t: 0.56, yaw: 0.18, back: 0, x: 0.8, y: -1.6, lean: -7, headTilt: -6, hatLift: -4.2, hatTilt: -10, expr: "glint", armL: -16, elbowL: 36, armR: 146, elbowR: 14, legL: 20, legR: -18, fx: "exclaim", fxIntensity: 0.95, fx2: "glint", fx2Intensity: 1 },
+        { t: 0.67, yaw: 0.26, back: 0, x: 1.0, y: -2.2, lean: -4, headTilt: 4, hatLift: -2.6, hatTilt: -5, expr: "starry", armL: -12, elbowL: 34, armR: 140, elbowR: 20, legL: 14, legR: -14, fx: "sparkles", fxIntensity: 0.9, fx2: "glint", fx2Intensity: 0.85 },
+        { t: 0.78, yaw: 0.08, back: 0, x: 0, y: 0.4, squashX: 1.04, squashY: 0.96, lean: 3, headTilt: -6, hatLift: 0, hatTilt: 5, expr: "smug", armL: 58, elbowL: 46, armR: 130, elbowR: 74, legL: 0, legR: 0, prop: "notebook", propX: -11, propY: 3, propOpacity: 0.9, fx: "sparkles", fxIntensity: 0.85, fx2: "glint", fx2Intensity: 0.25 },
+        { t: 0.89, yaw: 0, back: 0, x: 0, y: 0, lean: 0, headTilt: 3, hatTilt: 0, expr: "wink", armL: 26, elbowL: 24, armR: 54, elbowR: 36, prop: "notebook", propX: -12, propY: 5, propOpacity: 0.35, fx: "sparkles", fxIntensity: 0.3, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, hatLift: 0, hatTilt: 0, expr: "calm", armL: 14, elbowL: 18, armR: 18, elbowR: 22, prop: "", propOpacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8200 }),
 
-const TRIPLE_QUESTION_FX = {
-  ox: 14, oy: 2, is2x: false,
-  lines: [
-    ".YYYY.....YYYY.....YYYY.",
-    "YY..YY...YY..YY...YY..YY",
-    "....YY.......YY.......YY",
-    "..YYY......YYY......YYY.",
-    "..YY.......YY.......YY..",
-    "........................",
-    "..YY.......YY.......YY..",
-  ],
-};
+      // 3. 问号排排站 — Suspicious left/right scans → ? pile up → snaps fingers turning into lightbulb & checkmark!
+      fluidClip("clues", "问号排排站", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 14, elbowL: 18, armR: 18, elbowR: 22, prop: "notebook", propX: -10, propY: 4, propOpacity: 0 },
+        { t: 0.11, yaw: -0.78, x: -2.0, y: 0.4, lean: -7, headTilt: 6, pupilX: -0.9, expr: "calm", armL: 74, elbowL: 50, armR: 26, elbowR: 30, prop: "notebook", propX: -11, propY: 3, propRot: -8, propOpacity: 1, fx: "question", fxIntensity: 0.9, fxX: -26 },
+        { t: 0.24, yaw: 0.78, x: 2.0, y: 0.4, lean: 8, headTilt: -6, pupilX: 0.9, expr: "sweat", armL: 28, elbowL: 32, armR: 86, elbowR: 48, prop: "notebook", propX: 11, propY: 2, propRot: 8, propOpacity: 1, fx: "question", fxIntensity: 1, fxX: 0 },
+        { t: 0.36, yaw: -0.35, x: -0.8, y: 0.8, lean: -5, headTilt: 8, pupilX: -0.6, expr: "sweat", armL: 68, elbowL: 50, armR: 118, elbowR: 82, prop: "notebook", propX: -10, propY: 3, propRot: -5, propOpacity: 1, fx: "question", fxIntensity: 1, fx2: "sweat", fx2Intensity: 0.75 },
+        { t: 0.47, yaw: 0, x: 0, y: 1.2, squashX: 1.04, squashY: 0.96, lean: -4, headTilt: -11, expr: "dizzy", hatTilt: -8, armL: 62, elbowL: 52, armR: 132, elbowR: 86, prop: "notebook", propX: -10, propY: 4, propRot: -4, propOpacity: 1, fx: "question", fxIntensity: 1, fx2: "sweat", fx2Intensity: 0.9 },
+        { t: 0.58, yaw: 0.12, x: 0, y: -4.8, squashX: 0.93, squashY: 1.08, lean: 4, headTilt: 6, hatLift: -3, hatTilt: 6, expr: "starry", armL: 86, elbowL: 38, armR: 150, elbowR: 20, legL: 18, legR: -18, prop: "notebook", propX: -11, propY: -1, propRot: -12, propOpacity: 1, fx: "lightbulb", fxIntensity: 1, fx2: "check", fx2Intensity: 0.95 },
+        { t: 0.70, yaw: -0.1, x: 0, y: -1.4, lean: -2, headTilt: -4, hatLift: 0, hatTilt: 0, expr: "smug", armL: 74, elbowL: 48, armR: 118, elbowR: 34, legL: 0, legR: 0, prop: "notebook", propX: -8, propY: 2, propRot: 4, propOpacity: 1, fx: "check", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.9 },
+        { t: 0.81, yaw: 0.08, x: 0.2, y: -0.4, lean: 3, headTilt: 4, expr: "smug", armL: 66, elbowL: 48, armR: 86, elbowR: 46, prop: "notebook", propX: -8, propY: 3, propRot: -2, propOpacity: 0.85, fx: "check", fxIntensity: 0.65, fx2: "sparkles", fx2Intensity: 0.65 },
+        { t: 0.91, yaw: 0, x: 0, y: 0.2, lean: 1, headTilt: 2, expr: "wink", armL: 38, elbowL: 34, armR: 48, elbowR: 36, prop: "notebook", propX: -9, propY: 5, propRot: 0, propOpacity: 0.35, fx: "sparkles", fxIntensity: 0.3, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, expr: "calm", armL: 14, elbowL: 18, armR: 18, elbowR: 22, prop: "", propOpacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8400 }),
 
-const PAWPRINT_FX = {
-  ox: 42, oy: 48, is2x: false,
-  lines: [
-    ".P.P.P.",
-    "P.....P",
-    "..PPP..",
-    ".PPPPP.",
-    "..PPP..",
-  ],
-};
+      // 4. 泡泡烟斗术 — Solemnly puffs wooden pipe → blows iridescent soap bubbles with deadpan pride → pops one!
+      fluidClip("pipe", "泡泡烟斗术", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 14, elbowL: 18, armR: 18, elbowR: 22, prop: "pipe", propX: 11, propY: -3, propOpacity: 0 },
+        { t: 0.11, yaw: 0.68, x: -0.8, y: 0, lean: -3, headTilt: -5, expr: "calm", armL: -18, elbowL: 38, armR: 108, elbowR: 66, prop: "pipe", propX: 11, propY: -5, propRot: -8, propOpacity: 1 },
+        { t: 0.23, yaw: 0.72, x: -1.0, y: 0.6, squashX: 0.98, squashY: 1.04, lean: -5, headTilt: -8, eyeOpen: 0.16, expr: "calm", armL: -20, elbowL: 40, armR: 112, elbowR: 72, prop: "pipe", propX: 10, propY: -6, propRot: -12, propOpacity: 1 },
+        { t: 0.36, yaw: 0.68, x: -0.4, y: -0.6, lean: -4, headTilt: -6, pupilX: 0.6, pupilY: -0.5, expr: "deadpan", armL: -16, elbowL: 36, armR: 98, elbowR: 56, prop: "pipe", propX: 12, propY: -5, propRot: -4, propOpacity: 1, fx: "bubbles", fxIntensity: 0.9, fxX: 6 },
+        { t: 0.49, yaw: 0.60, x: 0.2, y: -1.2, lean: -7, headTilt: -10, pupilX: 0.5, pupilY: -0.7, expr: "deadpan", armL: 18, elbowL: 28, armR: 94, elbowR: 52, prop: "pipe", propX: 12, propY: -5, propRot: -6, propOpacity: 1, fx: "bubbles", fxIntensity: 1, fxX: 4, fx2: "sparkles", fx2Intensity: 0.45 },
+        { t: 0.62, yaw: 0.50, x: 0.6, y: -0.8, lean: -3, headTilt: -7, pupilX: 0.45, pupilY: -0.6, expr: "deadpan", armL: 78, elbowL: 36, armR: 90, elbowR: 50, prop: "pipe", propX: 12, propY: -4, propRot: -2, propOpacity: 1, fx: "bubbles", fxIntensity: 1, fxX: 2, fx2: "sparkles", fx2Intensity: 0.7 },
+        { t: 0.74, yaw: 0.32, x: 0.8, y: -1.6, lean: 5, headTilt: 5, pupilX: 0.4, expr: "smug", armL: 138, elbowL: 22, armR: 76, elbowR: 48, prop: "pipe", propX: 11, propY: -2, propRot: 4, propOpacity: 0.95, fx: "bubbles", fxIntensity: 0.7, fx2: "sparkles", fx2Intensity: 1 },
+        { t: 0.84, yaw: 0.08, x: 0.2, y: -0.4, lean: 2, headTilt: -4, expr: "wink", armL: 84, elbowL: 34, armR: 56, elbowR: 42, prop: "pipe", propX: 11, propY: 0, propOpacity: 0.65, fx: "bubbles", fxIntensity: 0.4, fx2: "sparkles", fx2Intensity: 0.55 },
+        { t: 0.92, yaw: 0, x: 0, y: 0, lean: 0, headTilt: 1, expr: "happy", armL: 32, elbowL: 24, armR: 34, elbowR: 30, prop: "pipe", propX: 11, propY: 2, propOpacity: 0.25, fx: "bubbles", fxIntensity: 0.15, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, eyeOpen: 1, expr: "calm", armL: 14, elbowL: 18, armR: 18, elbowR: 22, prop: "", propOpacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8400 }),
 
-const detective = () => makeRiggedSprite({
-  id: "detective",
-  name: "侦探",
-  gender: "male",
-  palette: makePalette(SKIN.peach, { H: "#4a3328", h: "#755240", k: "#291b14" }),
-  buildRig: detectiveRig,
-  buildAnimations: () => [
-    // 1. 放大镜找猫 — Peers through giant lens → spots pawprints → tiny cat peeks out → blushes with heart-eyes!
-    storyClip("inspect", "放大镜找猫", [
-      {
-        ms: 450, hold: 450, angle: "side", facing: "right",
-        body: { y: 2, rot: 6 }, head: { variant: "calm", rot: 8 },
-        armL: "back", armR: "forwardLow", legL: "halfCrouch", legR: "halfCrouch",
-        prop: { variant: "default", y: 3, rot: 10 },
-      },
-      {
-        ms: 620, hold: 650, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { x: 1, y: 1, rot: 8 }, head: { variant: "deadpan", rot: 6 },
-        torso: "leanR1", armL: "back", armR: "forward",
-        legL: "stand", legR: "halfWide",
-        prop: { variant: "bigLens", x: 0, y: 0 },
-        fx: { ...PAWPRINT_FX, opacity: 0.95 },
-      },
-      {
-        ms: 600, hold: 750, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { x: -2, y: 0, rot: -5 }, head: { variant: "shock", rot: -6 },
-        armL: "lowOut", armR: "mid",
-        prop: { variant: "default", y: -2 },
-        fx: { art: "cat", x: 2, y: 4, opacity: 1 },
-        fx2: { art: "exclaim", x: -4, y: -2, opacity: 1 },
-      },
-      {
-        ms: 680, hold: 1150, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { x: 0, y: -1, rot: 0 }, head: { variant: "heart", rot: 5 },
-        armL: "forward", armR: "forward",
-        prop: { variant: "default", x: 0, y: 0 },
-        fx: { art: "cat", x: 2, y: 0, rot: -5, opacity: 1 },
-        fx2: { art: "hearts", y: -3, opacity: 1 },
-      },
-      {
-        ms: 620, hold: 800, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0 }, head: { variant: "bliss", rot: -3 },
-        armL: "down", armR: "mid",
-        prop: { variant: "notebook", y: 0 },
-        fx: { art: "heart", x: 10, y: 0, opacity: 0.9 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 2. 真相只有一个 — Back-view deep thought → dramatic turn + iconic finger point + anime glint → smug hat settle
-    storyClip("aha", "真相只有一个", [
-      {
-        ms: 480, hold: 650, angle: "back", facing: "right",
-        body: { y: 0 }, head: { variant: "calm", rot: -4 },
-        armL: "back", armR: "back", prop: false,
-      },
-      {
-        ms: 600, hold: 650, ease: "easeOutBack", angle: "back", facing: "right",
-        body: { y: -1 }, head: { variant: "starry", rot: 4 },
-        armL: "down", armR: "mid", prop: false,
-        fx: { art: "lightbulb", x: 0, y: -2, opacity: 1 },
-      },
-      {
-        ms: 680, hold: 1150, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { y: -2, rot: -4 }, head: { variant: "hatlessShock", rot: 4 },
-        torso: "leanL1", armL: "back", armR: { variant: "up", rot: -6 },
-        legL: "wide", legR: "stand",
-        prop: { variant: "hatFloat", y: -4, rot: -8 },
-        fx: { art: "glint", x: 0, y: 0, opacity: 1 },
-        fx2: { art: "exclaim", x: 12, y: -2, opacity: 1 },
-      },
-      {
-        ms: 620, hold: 780, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 2 }, head: { variant: "smug", rot: -5 },
-        torso: "normal", armL: "back", armR: "salute",
-        legL: "stand", legR: "stand",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "sparkles", y: -2, opacity: 0.95 },
-      },
-      {
-        ms: 560, hold: 700, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "wink", rot: 3 },
-        armL: "down", armR: "mid", prop: { variant: "default", y: 0 },
-        fx: { art: "sparkle", x: -10, y: 2, opacity: 0.9 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 3. 问号排排站 — Looks left/right → yellow ??? queue up overhead → snaps fingers turning all to ! → starry
-    storyClip("clues", "问号排排站", [
-      {
-        ms: 480, hold: 550, angle: "side", facing: "left",
-        body: { x: -1 }, head: { variant: "calm", rot: 5 },
-        armL: "down", armR: "mid", prop: { variant: "notebook", y: 0 },
-        fx: { art: "question", x: -4, y: -1, opacity: 0.95 },
-      },
-      {
-        ms: 720, hold: 800, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { x: 1, rot: 3 }, head: { variant: "sweat", rot: -5 },
-        armL: "mid", armR: "salute", prop: { variant: "notebook", y: 0 },
-        fx: { ...TRIPLE_QUESTION_FX, y: -1, opacity: 1 },
-      },
-      {
-        ms: 650, hold: 1150, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { x: 0, y: -3, rot: 0 }, head: { variant: "starry", rot: 0 },
-        armL: { variant: "highOut", rot: -8 }, armR: { variant: "up", rot: 8 },
-        shadow: "shrink", prop: { variant: "notebook", y: -2 },
-        fx: { art: "exclaim", x: 0, y: -3, sx: 1.2, sy: 1.2, opacity: 1 },
-        fx2: { art: "sparkles", y: -2, opacity: 1 },
-      },
-      {
-        ms: 620, hold: 850, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0 }, head: { variant: "smug", rot: 4 },
-        armL: "forward", armR: "mid", prop: { variant: "notebook", y: 0 },
-        fx: { art: "check", x: 12, y: 2, sx: 0.75, sy: 0.75, opacity: 1 },
-      },
-      {
-        ms: 580, hold: 700, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0 }, head: { variant: "wink", rot: -3 },
-        armL: "down", armR: "down", prop: { variant: "default", y: 0 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 4. 泡泡烟斗术 — Puffs pipe solemnly → iridescent soap bubbles float up → deadpan pride popping one!
-    storyClip("pipe", "泡泡烟斗术", [
-      {
-        ms: 480, hold: 500, angle: "side", facing: "right",
-        head: { variant: "blink", rot: -4 },
-        armL: "back", armR: "salute", prop: { variant: "pipe", y: 0 },
-      },
-      {
-        ms: 620, hold: 620, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { rot: -3 }, head: { variant: "deadpan", rot: -6 },
-        armL: "back", armR: "mid", prop: { variant: "pipe", y: 0 },
-        fx: { art: "bubble", x: 2, y: 4, sx: 0.85, sy: 0.85, opacity: 0.95 },
-      },
-      {
-        ms: 680, hold: 1150, ease: "easeOutCubic", angle: "side", facing: "right",
-        body: { rot: -2 }, head: { variant: "deadpan", rot: -4 },
-        armL: "back", armR: "salute", prop: { variant: "pipe", y: -1 },
-        fx: { art: "bubbles", x: 4, y: -3, sx: 1.08, sy: 1.08, opacity: 1 },
-        fx2: { art: "bubble", x: -6, y: -4, sx: 1.1, sy: 1.1, opacity: 0.9 },
-      },
-      {
-        ms: 560, hold: 750, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { rot: 3 }, head: { variant: "smug", rot: 4 },
-        armL: "down", armR: { variant: "highOut", rot: -10 },
-        prop: { variant: "pipe", y: 0 },
-        fx: { art: "sparkle", x: 12, y: -2, sx: 1.15, sy: 1.15, opacity: 1 },
-      },
-      {
-        ms: 650, hold: 850, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { rot: 0 }, head: { variant: "wink", rot: 4 },
-        armL: "down", armR: "down", prop: { variant: "default", y: 0 },
-        fx: { art: "bubbles", x: 2, y: -6, opacity: 0.7 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 5. 秒戴假胡子 — Back-view coat swirl + smoke puff → emerges in giant mustache & shades → cheeky wink!
-    storyClip("disguise", "秒戴假胡子", [
-      {
-        ms: 480, hold: 550, angle: "back", facing: "right",
-        head: "calm", armL: "mid", armR: "mid", prop: false,
-      },
-      {
-        ms: 600, hold: 550, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { rot: 6 }, head: "blink",
-        armL: "highOut", armR: "highOut", legL: "wide", legR: "wide", prop: false,
-        fx: { art: "smoke", x: 0, y: 6, sx: 1.15, sy: 1.15, opacity: 1 },
-      },
-      {
-        ms: 650, hold: 1200, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { y: -1, rot: 0 }, head: { variant: "disguise", rot: -4 },
-        armL: "back", armR: "salute", legL: "stand", legR: "stand",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "sparkles", y: -2, opacity: 1 },
-        fx2: { art: "glint", x: 0, y: 2, opacity: 0.9 },
-      },
-      {
-        ms: 620, hold: 750, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 5 }, head: { variant: "disguise", rot: 6 },
-        armL: "lowOut", armR: "mid", prop: { variant: "default", y: 0 },
-        fx: { art: "sparkle", x: -10, y: 2, opacity: 0.9 },
-      },
-      {
-        ms: 620, hold: 850, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "wink", rot: -4 },
-        armL: "down", armR: "down", prop: { variant: "default", y: 0 },
-        fx: { art: "sparkles", y: -2, opacity: 0.85 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-  ],
-});
+      // 5. 秒戴假胡子 — Trench-coat swirl + smoke poof → emerges in cool shades & curly mustache → cheeky wink!
+      fluidClip("disguise", "秒戴假胡子", [
+        { t: 0.00, yaw: 0, back: 0, x: 0, y: 0, expr: "calm", armL: 14, elbowL: 18, armR: 18, elbowR: 22 },
+        { t: 0.11, yaw: 0.84, back: 0.5, y: 0.6, lean: -5, armL: 78, elbowL: 34, armR: 78, elbowR: 34 },
+        { t: 0.22, yaw: 0.1, back: 1, y: -0.6, lean: 5, armL: 98, elbowL: 24, armR: 98, elbowR: 24, fx: "smoke", fxIntensity: 0.65 },
+        { t: 0.33, yaw: -0.82, back: 0.35, y: -2.4, squashX: 0.94, squashY: 1.06, lean: -8, armL: 124, elbowL: 22, armR: 124, elbowR: 22, prop2: "smokePoof", prop2X: 0, prop2Y: 0, prop2Scale: 1.48, prop2Z: "front", prop2Opacity: 1, fx: "smoke", fxIntensity: 1 },
+        { t: 0.45, yaw: -0.22, back: 0, x: -1.0, y: -1.2, lean: -7, headTilt: -8, hatTilt: -8, expr: "smug", headStyle: "disguise", armL: -18, elbowL: 38, armR: 128, elbowR: 62, prop: "magnifier", propX: 13, propY: -2, propRot: -10, propOpacity: 1, prop2: "smokePoof", prop2X: 0, prop2Y: -4, prop2Scale: 1.15, prop2Z: "front", prop2Opacity: 0, fx: "glint", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.9 },
+        { t: 0.58, yaw: 0.24, back: 0, x: 1.2, y: -0.6, lean: 7, headTilt: 8, hatTilt: 8, expr: "smug", headStyle: "disguise", armL: 52, elbowL: 44, armR: 118, elbowR: 52, prop: "magnifier", propX: 13, propY: -3, propRot: 10, propOpacity: 1, fx: "sparkles", fxIntensity: 0.95, fx2: "glint", fx2Intensity: 0.8 },
+        { t: 0.69, yaw: -0.14, back: 0, x: -0.5, y: -1.0, lean: -4, headTilt: -5, hatTilt: -5, expr: "smug", headStyle: "disguise", armL: 36, elbowL: 36, armR: 124, elbowR: 66, prop: "magnifier", propX: 13, propY: -1, propRot: -6, propOpacity: 1, fx: "sparkles", fxIntensity: 0.85, fx2: "glint", fx2Intensity: 0.55 },
+        { t: 0.80, yaw: 0, back: 0, x: 0, y: -1.8, lean: -2, headTilt: 5, hatLift: -2.2, hatTilt: 0, expr: "wink", headStyle: "", armL: 30, elbowL: 28, armR: 92, elbowR: 48, prop: "magnifier", propX: 12, propY: 0, propOpacity: 0.7, fx: "sparkles", fxIntensity: 0.8, fx2: "", fx2Intensity: 0 },
+        { t: 0.91, yaw: 0, back: 0, x: 0, y: 0, lean: 0, headTilt: 2, hatLift: 0, expr: "happy", armL: 18, elbowL: 22, armR: 42, elbowR: 32, prop: "magnifier", propX: 12, propY: 3, propOpacity: 0.25, fx: "sparkles", fxIntensity: 0.25 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, expr: "calm", headStyle: "", armL: 14, elbowL: 18, armR: 18, elbowR: 22, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8600 }),
+    ],
+  });
+}
 
 // ============================================================================
 // 9. 音乐家 (女) — 吉他弹飞音 / 耳机摇摆魂 / 电吉他召唤 / 飙高音震云 / 节奏摇摇乐
 // ============================================================================
 
-const musicianRig = () => buildCharacterRig({
-  gender: "female",
-  hairStyle: "wavy",
-  eyeStyle: "sparkle",
-  coat: "jacket",
-  boots: "dark",
-  hatKind: "headphones",
-  hatFn(g) {
-    // Sleek studio headphones with glowing accent ear-cups & crisp white specular highlight
-    stamp2x(g, 8, 4, [
-      "...aaAAAAAAaa...",
-      "..AA........AA..",
-      ".AA..........AA.",
-      "AA............AA",
-      "aA............Aa",
-      "dd............dd",
-    ]);
-    px(g, 18, 17, "W"); px(g, 45, 17, "W");
-    fill(g, 17, 19, 2, 3, "C"); fill(g, 45, 19, 2, 3, "C");
-  },
-  extraTorso(g) {
-    // Cropped rockstar jacket zipper, star lapel pin & neon tee stripe
-    fill(g, 28, 36, 1, 13, "G"); fill(g, 35, 36, 1, 13, "G");
-    fill(g, 30, 41, 4, 2, "M");
-    fill(g, 24, 38, 2, 2, "Y");
-  },
-  props: {
-    default: partPatch(9, 18, [
-      ".........gGG",
-      "......aaAG..",
-      "....aaAYAA..",
-      "...aAAWAAA..",
-      "....ddAAd...",
-    ]),
-    guitarHigh: partPatch(8, 15, [
-      "..........gG",
-      ".......aaAG.",
-      ".....aaAYAA.",
-      "....aAAWAAA.",
-      ".....ddAAd..",
-    ]),
-    mic: partPatch(22, 14, [
-      ".WW.",
-      "WGGW",
-      ".gg.",
-      "..g.",
-      "..g.",
-    ]),
-  },
-});
+function createMusician() {
+  return makeChibiRole({
+    id: "musician",
+    name: "音乐家",
+    gender: "female",
+    spec: {
+      skin: "fair",
+      hairStyle: "twintails",
+      hairColor: "#7c2d6e",
+      hairHi: "#b84ca4",
+      coat: "jacket",
+      hatKind: "headphones",
+      legs: "skirt",
+      boots: "boots",
+    },
+    idlePose: {
+      armL: 18, elbowL: 20, armR: 18, elbowR: 20, blush: 0.5,
+    },
+    animations: [
+      // 1. 吉他弹飞音 — Smooth guitar strum → colorful notes lift her floating off the ground like balloons!
+      fluidClip("strum", "吉他弹飞音", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 18, elbowL: 20, armR: 18, elbowR: 20, prop: "guitar", propX: 4, propY: 4, propOpacity: 0 },
+        { t: 0.10, yaw: 0.52, x: -0.8, y: 0.4, lean: 4, headTilt: 5, expr: "happy", armL: 64, elbowL: 52, armR: 50, elbowR: 60, prop: "guitar", propX: 4, propY: 4, propRot: 12, propOpacity: 1, fx: "notes", fxIntensity: 0.45 },
+        { t: 0.22, yaw: 0.58, x: 0.6, y: -1.4, lean: -7, headTilt: -7, expr: "happy", armL: 72, elbowL: 48, armR: 98, elbowR: 36, prop: "guitar", propX: 4, propY: 2, propRot: -10, propOpacity: 1, fx: "notes", fxIntensity: 0.9 },
+        { t: 0.35, yaw: 0.40, x: 1.5, y: -7.8, squashX: 0.95, squashY: 1.05, lean: -9, headTilt: -10, blush: 0.85, expr: "bliss", armL: 84, elbowL: 44, armR: 112, elbowR: 34, legL: 24, kneeL: 34, legR: -18, kneeR: 24, prop: "guitar", propX: 3, propY: 0, propRot: -18, propOpacity: 1, fx: "notes", fxIntensity: 1, fx2: "hearts", fx2Intensity: 0.85 },
+        { t: 0.49, yaw: -0.34, x: -1.6, y: -9.2, lean: 9, headTilt: 10, blush: 0.9, expr: "starry", armL: 92, elbowL: 40, armR: 124, elbowR: 30, legL: -20, kneeL: 24, legR: 26, kneeR: 34, prop: "guitar", propX: 1, propY: -1, propRot: 12, propOpacity: 1, fx: "notes", fxIntensity: 1, fx2: "hearts", fx2Intensity: 0.95 },
+        { t: 0.62, yaw: 0.22, x: 1.0, y: -7.4, lean: -6, headTilt: -8, blush: 0.85, expr: "bliss", armL: 118, elbowL: 32, armR: 134, elbowR: 28, legL: 16, kneeL: 22, legR: -16, kneeR: 22, prop: "guitar", propX: 3, propY: -2, propRot: -14, propOpacity: 1, fx: "notes", fxIntensity: 0.95, fx2: "sparkles", fx2Intensity: 0.95 },
+        { t: 0.75, yaw: -0.06, x: -0.2, y: -3.2, lean: 3, headTilt: 5, expr: "happy", armL: 102, elbowL: 36, armR: 116, elbowR: 34, legL: 6, kneeL: 10, legR: -6, kneeR: 10, prop: "guitar", propX: 4, propY: 0, propRot: 6, propOpacity: 1, fx: "sparkles", fxIntensity: 0.9, fx2: "notes", fx2Intensity: 0.65 },
+        { t: 0.85, yaw: 0, x: 0, y: 0.8, squashX: 1.05, squashY: 0.95, lean: 2, headTilt: -4, expr: "wink", armL: 58, elbowL: 44, armR: 62, elbowR: 44, legL: 0, kneeL: 8, legR: 0, kneeR: 8, prop: "guitar", propX: 4, propY: 4, propRot: 4, propOpacity: 0.6, fx: "sparkles", fxIntensity: 0.55, fx2: "notes", fx2Intensity: 0.2 },
+        { t: 0.93, yaw: 0, x: 0, y: 0, lean: 0, headTilt: 2, expr: "happy", armL: 32, elbowL: 28, armR: 34, elbowR: 28, prop: "guitar", propX: 4, propY: 5, propOpacity: 0.2, fx: "sparkles", fxIntensity: 0.2, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, blush: 0.5, expr: "calm", armL: 18, elbowL: 20, armR: 18, elbowR: 20, legL: 0, kneeL: 0, legR: 0, kneeR: 0, prop: "", propOpacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8400 }),
 
-const musician = () => makeRiggedSprite({
-  id: "musician",
-  name: "音乐家",
-  gender: "female",
-  palette: makePalette(SKIN.fair, { H: "#2c2b5e", h: "#5b59a8", k: "#171636" }),
-  buildRig: musicianRig,
-  buildAnimations: () => [
-    // 1. 吉他弹飞音 — Smooth guitar strum → colorful notes lift her gently off ground like balloons → joyful land
-    storyClip("strum", "吉他弹飞音", [
-      {
-        ms: 450, hold: 450, angle: "side", facing: "right",
-        head: { variant: "blink", rot: 4 },
-        armL: "forward", armR: "forwardLow",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "note", x: 0, y: 2, opacity: 0.85 },
-      },
-      {
-        ms: 620, hold: 600, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { rot: -4 }, head: { variant: "happy", rot: -5 },
-        armL: "forward", armR: { variant: "forwardHigh", rot: -10 },
-        prop: { variant: "default", y: -1, rot: -6 },
-        fx: { art: "notes", y: 0, opacity: 1 },
-      },
-      {
-        ms: 720, hold: 1150, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { y: -7, rot: 4 }, head: { variant: "bliss", rot: -8 },
-        armL: "forwardHigh", armR: { variant: "forward", rot: 8 },
-        legL: "step", legR: "halfStep", shadow: "tiny",
-        prop: { variant: "guitarHigh", y: -2, rot: -10 },
-        fx: { art: "notes", y: -6, sx: 1.08, sy: 1.08, opacity: 1 },
-        fx2: { art: "hearts", y: -3, opacity: 0.95 },
-      },
-      {
-        ms: 700, hold: 900, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: -2, rot: 0 }, head: { variant: "starry", rot: 5 },
-        armL: "up", armR: "up", legL: "stand", legR: "stand", shadow: "shrink",
-        prop: { variant: "guitarHigh", y: -2 },
-        fx: { art: "sparkles", y: -2, opacity: 1 },
-        fx2: { art: "notes", y: -4, opacity: 0.9 },
-      },
-      {
-        ms: 600, hold: 750, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0 }, head: { variant: "wink", rot: -4 },
-        armL: "forward", armR: "forward", prop: { variant: "default", y: 0 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
+      // 2. 耳机摇摆魂 — Hands on headphones → silky slow groove sway with glowing equalizer bars!
+      fluidClip("bass", "耳机摇摆魂", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 18, elbowL: 20, armR: 18, elbowR: 20 },
+        { t: 0.11, yaw: -0.18, x: -0.6, y: -0.4, lean: -4, headTilt: -5, expr: "happy", armL: 132, elbowL: 84, armR: 132, elbowR: 84, fx: "musicbars", fxIntensity: 0.6 },
+        { t: 0.23, yaw: -0.62, x: -3.2, y: 1.4, squashX: 1.04, squashY: 0.96, lean: -12, headTilt: -14, blush: 0.8, expr: "bliss", armL: 134, elbowL: 86, armR: 130, elbowR: 82, legL: 16, kneeL: 20, legR: -10, kneeR: 12, fx: "musicbars", fxIntensity: 1, fx2: "soundwave", fx2Intensity: 0.9, fx2X: -12 },
+        { t: 0.36, yaw: 0.08, x: 0.2, y: -2.0, squashX: 0.96, squashY: 1.04, lean: 3, headTilt: 4, expr: "bliss", armL: 130, elbowL: 82, armR: 134, elbowR: 86, legL: 0, kneeL: 6, legR: 0, kneeR: 6, fx: "musicbars", fxIntensity: 1, fx2: "notes", fx2Intensity: 0.85 },
+        { t: 0.50, yaw: 0.62, x: 3.2, y: 1.2, squashX: 1.04, squashY: 0.96, lean: 12, headTilt: 14, blush: 0.85, expr: "bliss", armL: 130, elbowL: 82, armR: 134, elbowR: 86, legL: 10, kneeL: 12, legR: -16, kneeR: 20, fx: "musicbars", fxIntensity: 1, fx2: "notes", fx2Intensity: 1 },
+        { t: 0.63, yaw: -0.42, x: -2.0, y: -1.4, lean: -9, headTilt: -11, blush: 0.85, expr: "starry", armL: 132, elbowL: 84, armR: 136, elbowR: 78, legL: 12, kneeL: 14, legR: -8, kneeR: 10, fx: "musicbars", fxIntensity: 0.95, fx2: "sparkles", fx2Intensity: 0.85 },
+        { t: 0.75, yaw: 0.16, x: 0.6, y: -2.0, lean: 5, headTilt: 7, blush: 0.85, expr: "heart", armL: 128, elbowL: 78, armR: 146, elbowR: 28, legL: 0, kneeL: 0, legR: 0, kneeR: 0, fx: "sparkles", fxIntensity: 0.95, fx2: "notes", fx2Intensity: 0.75 },
+        { t: 0.85, yaw: 0, x: 0, y: 0.2, lean: -2, headTilt: -4, expr: "wink", armL: 78, elbowL: 52, armR: 88, elbowR: 44, fx: "sparkles", fxIntensity: 0.55, fx2: "notes", fx2Intensity: 0.3 },
+        { t: 0.93, yaw: 0, x: 0, y: 0, lean: 0, headTilt: 2, expr: "happy", armL: 36, elbowL: 30, armR: 40, elbowR: 30, fx: "sparkles", fxIntensity: 0.2, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, blush: 0.5, expr: "calm", armL: 18, elbowL: 20, armR: 18, elbowR: 20, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8200 }),
 
-    // 2. 耳机摇摆魂 — Hands on headphones → smooth slow groove sway with glowing soundwaves → bliss!
-    storyClip("bass", "耳机摇摆魂", [
-      {
-        ms: 450, hold: 450, angle: "front", facing: "right",
-        head: { variant: "calm", rot: 0 },
-        armL: "highOut", armR: "highOut", prop: false,
-        fx: { art: "note", x: 0, y: 0, opacity: 0.85 },
-      },
-      {
-        ms: 720, hold: 680, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { x: -2, y: 1, rot: -7 }, head: { variant: "blink", rot: -9 },
-        torso: "leanL1", armL: { variant: "up", rot: -6 }, armR: { variant: "up", rot: 6 },
-        legL: "halfWide", legR: "stand", prop: false,
-        fx: { art: "music_bars", y: 2, opacity: 1 },
-        fx2: { art: "soundwave", x: 2, y: -2, opacity: 0.95 },
-      },
-      {
-        ms: 820, hold: 1100, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { x: 2, y: -1, rot: 7 }, head: { variant: "bliss", rot: 9 },
-        torso: "leanR1", armL: { variant: "up", rot: -6 }, armR: { variant: "up", rot: 6 },
-        legL: "stand", legR: "halfWide", prop: false,
-        fx: { art: "music_bars", y: -2, sx: 1.06, sy: 1.08, opacity: 1 },
-        fx2: { art: "notes", y: -3, opacity: 1 },
-      },
-      {
-        ms: 720, hold: 850, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { x: 0, y: 0, rot: -3 }, head: { variant: "heart", rot: -4 },
-        torso: "normal", armL: "mid", armR: "salute", legL: "stand", legR: "stand",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "sparkles", y: -2, opacity: 0.95 },
-      },
-      {
-        ms: 580, hold: 700, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "wink", rot: 3 },
-        armL: "forward", armR: "forward", prop: { variant: "default", y: 0 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
+      // 3. 电吉他召唤 — Wide rock stance → summons crackling lightning & starlight aura → rockstar bow!
+      fluidClip("solo", "电吉他召唤", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 18, elbowL: 20, armR: 18, elbowR: 20, prop: "guitar", propX: 3, propY: 4, propOpacity: 0 },
+        { t: 0.11, yaw: -0.48, x: -1.2, y: 1.6, squashX: 1.06, squashY: 0.94, lean: -6, headTilt: 6, expr: "smug", armL: 68, elbowL: 48, armR: 58, elbowR: 54, legL: 22, kneeL: 18, legR: -22, kneeR: 18, prop: "guitar", propX: 2, propY: 4, propRot: 14, propOpacity: 1 },
+        { t: 0.23, yaw: 0.56, x: 1.2, y: -1.8, lean: -12, headTilt: -10, expr: "starry", armL: 122, elbowL: 32, armR: 134, elbowR: 26, legL: 18, legR: -20, prop: "guitar", propX: 5, propY: -5, propRot: -28, propOpacity: 1, fx: "zap", fxIntensity: 0.85 },
+        { t: 0.36, yaw: 0.26, x: 0.4, y: -8.6, squashX: 0.93, squashY: 1.08, lean: 10, headTilt: -12, expr: "starry", armL: 146, elbowL: 20, armR: 150, elbowR: 18, legL: 32, kneeL: 42, legR: -26, kneeR: 28, prop: "guitar", propX: 11, propY: -3, propRot: -28, propOpacity: 1, fx: "zap", fxIntensity: 1, fx2: "stars", fx2Intensity: 1 },
+        { t: 0.50, yaw: -0.34, x: -1.2, y: -7.2, lean: -11, headTilt: 11, expr: "starry", armL: 140, elbowL: 24, armR: 146, elbowR: 22, legL: -24, kneeL: 28, legR: 28, kneeR: 36, prop: "guitar", propX: 10, propY: -2, propRot: -14, propOpacity: 1, fx: "zap", fxIntensity: 0.95, fx2: "aura", fx2Intensity: 1 },
+        { t: 0.63, yaw: 0.14, x: 0.2, y: -4.2, lean: 6, headTilt: -6, expr: "happy", armL: 132, elbowL: 28, armR: 138, elbowR: 26, legL: 14, kneeL: 18, legR: -14, kneeR: 18, prop: "guitar", propX: 9, propY: 0, propRot: -16, propOpacity: 1, fx: "stars", fxIntensity: 1, fx2: "aura", fx2Intensity: 0.8 },
+        { t: 0.75, yaw: 0, x: 0, y: 1.2, squashX: 1.05, squashY: 0.95, lean: 15, headTilt: 12, expr: "happy", armL: 34, elbowL: 30, armR: 116, elbowR: 28, legL: 8, kneeL: 12, legR: -8, kneeR: 12, prop: "guitar", propX: 4, propY: 4, propRot: 18, propOpacity: 0.95, fx: "stars", fxIntensity: 0.85, fx2: "sparkles", fx2Intensity: 0.95 },
+        { t: 0.85, yaw: 0, x: 0, y: 0, lean: 4, headTilt: -5, expr: "wink", armL: 30, elbowL: 28, armR: 72, elbowR: 40, legL: 0, kneeL: 0, legR: 0, kneeR: 0, prop: "guitar", propX: 4, propY: 4, propRot: 8, propOpacity: 0.6, fx: "sparkles", fxIntensity: 0.5, fx2: "stars", fx2Intensity: 0.3 },
+        { t: 0.93, yaw: 0, x: 0, y: 0, lean: 0, headTilt: 2, expr: "happy", armL: 22, elbowL: 22, armR: 36, elbowR: 28, prop: "guitar", propX: 4, propY: 5, propOpacity: 0.2, fx: "sparkles", fxIntensity: 0.15, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, expr: "calm", armL: 18, elbowL: 20, armR: 18, elbowR: 20, prop: "", propOpacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8800 }),
 
-    // 3. 电吉他召唤 — Rock stance → summons mini lightning sparkles & star halo → cool bow!
-    storyClip("solo", "电吉他召唤", [
-      {
-        ms: 450, hold: 480, angle: "front", facing: "right",
-        body: { y: 1 }, head: { variant: "smug", rot: -4 },
-        armL: "forward", armR: "forward", legL: "wide", legR: "wide",
-        prop: { variant: "default", y: 0 },
-      },
-      {
-        ms: 660, hold: 620, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { y: -1, rot: -5 }, head: { variant: "starry", rot: -6 },
-        armL: "forwardHigh", armR: "up", legL: "wide", legR: "step",
-        prop: { variant: "guitarHigh", y: -2, rot: -8 },
-        fx: { art: "lightning", x: 8, y: 0, opacity: 0.95 },
-      },
-      {
-        ms: 650, hold: 1150, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { y: -4, rot: 4 }, head: { variant: "starry", rot: -8 },
-        armL: "up", armR: "up", legL: "step", legR: "kick", shadow: "shrink",
-        prop: { variant: "guitarHigh", y: -4, rot: -14 },
-        fx: { art: "lightning", x: 0, y: -3, sx: 1.15, sy: 1.15, opacity: 1 },
-        fx2: { art: "halo", x: 0, y: -2, opacity: 1 },
-      },
-      {
-        ms: 700, hold: 800, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 1, rot: 6 }, head: { variant: "happy", rot: 6 },
-        armL: "lowOut", armR: "forward", legL: "stand", legR: "stand", shadow: "keep",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "stars", y: -2, opacity: 1 },
-        fx2: { art: "sparkles", y: -2, opacity: 0.95 },
-      },
-      {
-        ms: 560, hold: 680, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "wink", rot: -4 },
-        armL: "forward", armR: "salute", prop: { variant: "default", y: 0 },
-        fx: { art: "sparkle", x: 10, y: 0, opacity: 0.9 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
+      // 4. 飙高音震云 — Clears throat with retro mic → belts operatic high note shaking a cloud overhead → shy blush!
+      fluidClip("mic", "飙高音震云", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 18, elbowL: 20, armR: 18, elbowR: 20, prop: "mic", propX: 11, propY: -1, propOpacity: 0 },
+        { t: 0.11, yaw: 0.62, x: -0.8, y: 0, lean: 3, headTilt: 4, expr: "calm", armL: 26, elbowL: 28, armR: 102, elbowR: 62, prop: "mic", propX: 11, propY: -2, propRot: -8, propOpacity: 1 },
+        { t: 0.22, yaw: 0.66, x: -1.0, y: -0.6, squashX: 0.94, squashY: 1.07, lean: -4, headTilt: -8, eyeOpen: 0.18, expr: "calm", armL: 78, elbowL: 42, armR: 108, elbowR: 68, prop: "mic", propX: 10, propY: -3, propRot: -12, propOpacity: 1 },
+        { t: 0.34, yaw: 0.60, x: -1.8, y: -2.4, squashX: 0.95, squashY: 1.06, lean: -14, headTilt: -15, mouthOpen: 0.95, expr: "angry", armL: 146, elbowL: 22, armR: 114, elbowR: 64, legL: 18, legR: -16, prop: "mic", propX: 10, propY: -4, propRot: -18, propOpacity: 1, prop2: "cloud", prop2X: 0, prop2Y: -22, prop2Rot: -12, prop2Scale: 0.95, prop2Z: "back", prop2Opacity: 0.85, fx: "soundwave", fxIntensity: 1, fx2: "notes", fx2Intensity: 0.75 },
+        { t: 0.47, yaw: 0.56, x: -1.4, y: -3.0, lean: -16, headTilt: -18, mouthOpen: 1.0, expr: "shock", armL: 152, elbowL: 18, armR: 118, elbowR: 62, legL: 22, legR: -18, prop: "mic", propX: 9, propY: -4, propRot: -22, propOpacity: 1, prop2: "cloud", prop2X: 1, prop2Y: -22, prop2Rot: 14, prop2Scale: 1.18, prop2Z: "back", prop2Opacity: 1, fx: "soundwave", fxIntensity: 1, fx2: "notes", fx2Intensity: 1 },
+        { t: 0.59, yaw: 0.48, x: -1.0, y: -2.2, lean: -12, headTilt: -14, mouthOpen: 0.85, expr: "shock", armL: 142, elbowL: 24, armR: 112, elbowR: 60, legL: 14, legR: -12, prop: "mic", propX: 10, propY: -3, propRot: -16, propOpacity: 1, prop2: "cloud", prop2X: -1, prop2Y: -23, prop2Rot: -12, prop2Scale: 1.14, prop2Z: "back", prop2Opacity: 1, fx: "soundwave", fxIntensity: 0.9, fx2: "stars", fx2Intensity: 0.9 },
+        { t: 0.71, yaw: 0.14, x: -0.2, y: 0.2, lean: 3, headTilt: 8, mouthOpen: 0, blush: 0.95, expr: "sweat", armL: 62, elbowL: 78, armR: 92, elbowR: 56, legL: 0, legR: 0, prop: "mic", propX: 11, propY: -1, propRot: 0, propOpacity: 0.95, prop2: "cloud", prop2X: 0, prop2Y: -25, prop2Rot: 6, prop2Scale: 0.88, prop2Z: "back", prop2Opacity: 0.4, fx: "sparkles", fxIntensity: 0.85, fx2: "sweat", fx2Intensity: 0.75 },
+        { t: 0.82, yaw: 0, x: 0, y: -0.4, lean: -2, headTilt: -6, blush: 0.9, expr: "bliss", armL: 52, elbowL: 66, armR: 68, elbowR: 48, prop: "mic", propX: 11, propY: 1, propOpacity: 0.65, prop2: "cloud", prop2X: 0, prop2Y: -28, prop2Opacity: 0, fx: "hearts", fxIntensity: 0.7, fx2: "sparkles", fx2Intensity: 0.45 },
+        { t: 0.92, yaw: 0, x: 0, y: 0, lean: 0, headTilt: 2, blush: 0.65, expr: "happy", armL: 28, elbowL: 30, armR: 34, elbowR: 30, prop: "mic", propX: 11, propY: 3, propOpacity: 0.25, fx: "hearts", fxIntensity: 0.2, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, mouthOpen: 0, blush: 0.5, expr: "calm", armL: 18, elbowL: 20, armR: 18, elbowR: 20, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8400 }),
 
-    // 4. 飙高音震云 — Clears throat → holds operatic high note summoning starry cloud → shy blush!
-    storyClip("mic", "飙高音震云", [
-      {
-        ms: 450, hold: 450, angle: "side", facing: "right",
-        head: { variant: "blink", rot: 4 },
-        armL: "down", armR: "mid", prop: { variant: "mic", y: 0 },
-      },
-      {
-        ms: 600, hold: 550, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { y: -1, sx: 0.98, sy: 1.04 }, head: { variant: "calm", rot: -5 },
-        armL: "mid", armR: "salute", prop: { variant: "mic", x: -1, y: -2 },
-      },
-      {
-        ms: 620, hold: 1150, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { y: -2, rot: -6 }, head: { variant: "shout", rot: -10 },
-        torso: "leanL1", armL: { variant: "up", rot: -10 }, armR: "salute",
-        legL: "wide", legR: "stand",
-        prop: { variant: "mic", x: -1, y: -3, rot: -8 },
-        fx: { art: "soundwave", x: 4, y: 2, sx: 1.25, sy: 1.25, opacity: 1 },
-        fx2: { art: "cloud", x: 0, y: -2, sx: 1.05, sy: 1.05, opacity: 1 },
-      },
-      {
-        ms: 620, hold: 680, ease: "easeOutCubic", angle: "side", facing: "right",
-        body: { y: 0, rot: 2 }, head: { variant: "sweat", rot: 6 },
-        torso: "normal", armL: "forward", armR: "mid", legL: "stand", legR: "stand",
-        prop: { variant: "mic", y: 0 },
-        fx: { art: "stars", y: -2, opacity: 0.95 },
-      },
-      {
-        ms: 650, hold: 850, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "bliss", rot: -5 },
-        armL: "forward", armR: "salute", prop: { variant: "mic", y: 0 },
-        fx: { art: "hearts", y: -2, opacity: 0.9 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 5. 节奏摇摇乐 — Smooth rhythmic rock sway (zero twitch!) with glowing beat bars & notes → wink!
-    storyClip("headbang", "节奏摇摇乐", [
-      {
-        ms: 450, hold: 480, angle: "side", facing: "left",
-        body: { y: 1, rot: -4 }, head: { variant: "blink", rot: -6 },
-        armL: "forward", armR: "forward", legL: "wide", legR: "wide",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "music_bars", y: 2, opacity: 0.85 },
-      },
-      {
-        ms: 700, hold: 650, ease: "easeInOutCubic", angle: "side", facing: "left",
-        body: { y: -1, rot: 6 }, head: { variant: "smug", rot: 8 },
-        torso: "leanR1", armL: "forwardHigh", armR: "mid", legL: "wide", legR: "wide",
-        prop: { variant: "default", y: -1, rot: 6 },
-        fx: { art: "music_bars", y: 0, opacity: 1 },
-        fx2: { art: "note", x: -4, y: -2, opacity: 0.9 },
-      },
-      {
-        ms: 720, hold: 680, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: 1, rot: -7 }, head: { variant: "starry", rot: -10 },
-        torso: "leanL1", armL: "forward", armR: "up", legL: "wide", legR: "wide",
-        prop: { variant: "guitarHigh", y: -1, rot: -8 },
-        fx: { art: "notes", y: -2, opacity: 1 },
-        fx2: { art: "music_bars", y: -1, opacity: 0.95 },
-      },
-      {
-        ms: 680, hold: 1120, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { y: -3, rot: 6 }, head: { variant: "wink", rot: 8 },
-        torso: "leanR1", armL: "up", armR: "up", legL: "wide", legR: "wide", shadow: "shrink",
-        prop: { variant: "guitarHigh", y: -3, rot: 8 },
-        fx: { art: "sparkles", y: -2, opacity: 1 },
-        fx2: { art: "music_bars", y: -2, opacity: 1 },
-      },
-      {
-        ms: 580, hold: 720, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "happy", rot: -3 },
-        torso: "normal", armL: "forward", armR: "forward", legL: "stand", legR: "stand",
-        prop: { variant: "default", y: 0 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-  ],
-});
+      // 5. 节奏摇摇乐 — Smooth rhythmic rock sway & bouncy twintails (zero twitch!) with equalizer bars & confetti!
+      fluidClip("headbang", "节奏摇摇乐", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 18, elbowL: 20, armR: 18, elbowR: 20, prop: "mic", propX: 11, propY: 0, propOpacity: 0 },
+        { t: 0.10, yaw: -0.22, x: -0.6, y: 0.6, lean: -4, headTilt: -6, expr: "happy", armL: 48, elbowL: 40, armR: 98, elbowR: 58, legL: 16, legR: -16, prop: "mic", propX: 11, propY: 0, propOpacity: 1, fx: "musicbars", fxIntensity: 0.7 },
+        { t: 0.22, yaw: -0.58, x: -2.4, y: 1.8, squashX: 1.06, squashY: 0.94, lean: -12, headTilt: -16, expr: "happy", armL: 78, elbowL: 42, armR: 92, elbowR: 62, legL: 22, kneeL: 24, legR: -18, kneeR: 22, prop: "mic", propX: 10, propY: 1, propRot: -14, propOpacity: 1, fx: "musicbars", fxIntensity: 1 },
+        { t: 0.35, yaw: 0.58, x: 2.4, y: -5.8, squashX: 0.94, squashY: 1.07, lean: 12, headTilt: 16, expr: "starry", armL: 148, elbowL: 20, armR: 138, elbowR: 32, legL: -18, kneeL: 22, legR: 24, kneeR: 28, prop: "mic", propX: 12, propY: -5, propRot: 18, propOpacity: 1, fx: "musicbars", fxIntensity: 1, fx2: "confetti", fx2Intensity: 0.9 },
+        { t: 0.48, yaw: -0.46, x: -2.0, y: 1.2, squashX: 1.05, squashY: 0.95, lean: -10, headTilt: -14, expr: "happy", armL: 84, elbowL: 44, armR: 102, elbowR: 54, legL: 20, kneeL: 22, legR: -18, kneeR: 20, prop: "mic", propX: 10, propY: 0, propRot: -12, propOpacity: 1, fx: "musicbars", fxIntensity: 1, fx2: "notes", fx2Intensity: 0.95 },
+        { t: 0.61, yaw: 0.34, x: 1.2, y: -4.8, squashX: 0.95, squashY: 1.06, lean: 8, headTilt: 10, expr: "starry", armL: 146, elbowL: 22, armR: 144, elbowR: 26, legL: -14, kneeL: 18, legR: 18, kneeR: 22, prop: "mic", propX: 12, propY: -5, propRot: 14, propOpacity: 1, fx: "confetti", fxIntensity: 1, fx2: "musicbars", fx2Intensity: 0.95 },
+        { t: 0.73, yaw: -0.1, x: -0.3, y: -1.6, lean: -4, headTilt: -6, expr: "wink", armL: 136, elbowL: 28, armR: 138, elbowR: 30, legL: 6, kneeL: 8, legR: -6, kneeR: 8, prop: "mic", propX: 11, propY: -2, propRot: -6, propOpacity: 0.95, fx: "confetti", fxIntensity: 0.9, fx2: "sparkles", fx2Intensity: 0.95 },
+        { t: 0.84, yaw: 0, x: 0, y: 0.6, squashX: 1.03, squashY: 0.97, lean: 2, headTilt: 4, expr: "happy", armL: 58, elbowL: 38, armR: 72, elbowR: 44, legL: 0, kneeL: 6, legR: 0, kneeR: 6, prop: "mic", propX: 11, propY: 1, propOpacity: 0.55, fx: "sparkles", fxIntensity: 0.5, fx2: "confetti", fx2Intensity: 0.3 },
+        { t: 0.93, yaw: 0, x: 0, y: 0, lean: 0, headTilt: -1, expr: "happy", armL: 28, elbowL: 26, armR: 32, elbowR: 28, prop: "mic", propX: 11, propY: 3, propOpacity: 0.2, fx: "sparkles", fxIntensity: 0.15, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, expr: "calm", armL: 18, elbowL: 20, armR: 18, elbowR: 20, legL: 0, kneeL: 0, legR: 0, kneeR: 0, prop: "", propOpacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8200 }),
+    ],
+  });
+}
 
 // ============================================================================
 // 10. 消防员 (男) — 水炮变彩虹 / 头盔迪斯科 / 浓烟里吃面 / 云梯摘星星 / 泡沫堆雪人
 // ============================================================================
 
-const firefighterRig = () => buildCharacterRig({
-  gender: "male",
-  hairStyle: "spiky",
-  eyeStyle: "crisp",
-  coat: "fire",
-  boots: "dark",
-  hatKind: "fire",
-  hatFn(g) {
-    // Sculpted gleaming fire helmet with curved front shield badge & highlight ridge
-    stamp2x(g, 7, 2, [
-      ".....yYYYYy.....",
-      "...YYYYYYYYYY...",
-      "..YYYYAWWAYYYY..",
-      ".FYYYYAAAAYYYYF.",
-    ]);
-    px(g, 31, 6, "W"); px(g, 32, 6, "W");
-  },
-  extraTorso(g) {
-    // Crisp high-vis neon-yellow glow strips + silver chest clasp
-    fill(g, 22, 40, 20, 1, "y");
-    fill(g, 22, 46, 20, 1, "y");
-    fill(g, 30, 39, 4, 3, "G");
-    fill(g, 31, 40, 2, 1, "W");
-  },
-  props: {
-    default: partPatch(22, 20, [
-      "gggYY",
-      "GGGYY",
-    ]),
-    noodles: partPatch(21, 17, [
-      "..b.b.",
-      ".YYYY.",
-      "RRRRRR",
-      "WWWWWW",
-      ".WWWW.",
-    ]),
-    extinguisher: partPatch(21, 16, [
-      "..GGg",
-      ".RRRR",
-      ".RWWR",
-      ".RRRR",
-      ".rrrr",
-    ]),
-    ladder: partPatch(24, 3, [
-      "G..G", "GGGG", "G..G", "GGGG", "G..G", "GGGG",
-      "G..G", "GGGG", "G..G", "GGGG", "G..G", "GGGG",
-    ]),
-  },
-  backProps: {
-    ladder: partPatch(9, 1, [
-      "GG..........GG", "GGGGGGGGGGGGGG", "GG..........GG", "GG..........GG",
-      "GGGGGGGGGGGGGG", "GG..........GG", "GG..........GG", "GGGGGGGGGGGGGG",
-      "GG..........GG", "GG..........GG", "GGGGGGGGGGGGGG", "GG..........GG",
-      "GG..........GG", "GGGGGGGGGGGGGG", "GG..........GG", "GG..........GG",
-      "GGGGGGGGGGGGGG", "GG..........GG", "GG..........GG", "GGGGGGGGGGGGGG",
-      "GG..........GG", "GG..........GG", "GGGGGGGGGGGGGG", "GG..........GG",
-      "GG..........GG", "GGGGGGGGGGGGGG", "GG..........GG",
-    ], false),
-  },
-});
+function createFirefighter() {
+  return makeChibiRole({
+    id: "firefighter",
+    name: "消防员",
+    gender: "male",
+    spec: {
+      skin: "warm",
+      hairStyle: "spiky",
+      hairColor: "#2b211c",
+      coat: "fire",
+      hatKind: "fire",
+      legs: "pants",
+      boots: "boots",
+    },
+    idlePose: {
+      armL: 16, elbowL: 18, armR: 16, elbowR: 18,
+    },
+    animations: [
+      // 1. 水炮变彩虹 — Braces wide aiming fire hose → sparkling water spray paints a full rainbow overhead → proud salute!
+      fluidClip("hose", "水炮变彩虹", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "hose", propX: 11, propY: 4, propOpacity: 0 },
+        { t: 0.11, yaw: 0.72, x: -1.0, y: 0.8, lean: 4, headTilt: 4, pupilX: 0.7, expr: "calm", armL: 62, elbowL: 48, armR: 78, elbowR: 40, legL: 22, kneeL: 16, legR: -20, kneeR: 14, prop: "hose", propX: 12, propY: 4, propRot: 0, propOpacity: 1 },
+        { t: 0.23, yaw: 0.74, x: -3.2, y: 1.0, squashX: 1.06, squashY: 0.94, lean: -12, headTilt: -5, mouthOpen: 0.55, expr: "angry", armL: 68, elbowL: 46, armR: 84, elbowR: 34, legL: 26, kneeL: 22, legR: -22, kneeR: 18, prop: "hose", propX: 12, propY: 3, propRot: -12, propOpacity: 1, fx2: "bubbles", fx2Intensity: 0.95, fx2X: 12, fx2Y: 4 },
+        { t: 0.36, yaw: 0.68, x: -2.6, y: -0.4, lean: -9, headTilt: -8, mouthOpen: 0.2, expr: "starry", armL: 74, elbowL: 42, armR: 96, elbowR: 30, legL: 22, kneeL: 16, legR: -18, kneeR: 14, prop: "hose", propX: 12, propY: 1, propRot: -22, propOpacity: 1, fx: "rainbow", fxIntensity: 0.75, fx2: "bubbles", fx2Intensity: 0.85, fx2X: 10 },
+        { t: 0.49, yaw: 0.52, x: -1.6, y: -1.4, lean: -3, headTilt: -12, pupilY: -0.6, expr: "starry", armL: 78, elbowL: 38, armR: 108, elbowR: 28, legL: 12, kneeL: 8, legR: -12, kneeR: 8, prop: "hose", propX: 12, propY: 0, propRot: -26, propOpacity: 1, fx: "rainbow", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.95 },
+        { t: 0.62, yaw: 0.26, x: -0.4, y: -1.0, lean: 2, headTilt: -8, pupilY: -0.4, expr: "happy", armL: 52, elbowL: 32, armR: 124, elbowR: 48, legL: 4, legR: -4, prop: "hose", propX: 12, propY: 3, propRot: -10, propOpacity: 0.9, fx: "rainbow", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 0.95 },
+        { t: 0.74, yaw: 0, x: 0, y: -0.6, lean: -2, headTilt: 4, expr: "happy", armL: 28, elbowL: 24, armR: 138, elbowR: 72, legL: 0, kneeL: 0, legR: 0, kneeR: 0, prop: "hose", propX: 12, propY: 5, propRot: 4, propOpacity: 0.65, fx: "rainbow", fxIntensity: 0.9, fx2: "sparkles", fx2Intensity: 0.8 },
+        { t: 0.85, yaw: 0, x: 0, y: 0, lean: 0, headTilt: -3, expr: "wink", armL: 20, elbowL: 20, armR: 134, elbowR: 72, prop: "hose", propX: 12, propY: 6, propOpacity: 0.3, fx: "rainbow", fxIntensity: 0.45, fx2: "sparkles", fx2Intensity: 0.35 },
+        { t: 0.93, yaw: 0, x: 0, y: 0, lean: 0, headTilt: 1, expr: "happy", armL: 18, elbowL: 18, armR: 58, elbowR: 38, prop: "hose", propX: 12, propY: 7, propOpacity: 0, fx: "rainbow", fxIntensity: 0.15, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, mouthOpen: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "", propOpacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8600 }),
 
-const WATER_ARC_FX = {
-  ox: 44, oy: 28, is2x: false,
-  lines: [
-    "........cWWc..",
-    ".....cCCWWCCc.",
-    "..cCCWWWWWWCCc",
-    "CCCWWCCCCCCc..",
-    "cCCc..........",
-  ],
+      // 2. 头盔迪斯科 — Taps helmet → silky disco point-up/point-down poses with confetti & music bars!
+      fluidClip("siren", "头盔迪斯科", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18 },
+        { t: 0.10, yaw: 0.14, x: 0, y: -0.4, lean: -3, headTilt: -4, hatTilt: -8, expr: "smug", armL: 24, elbowL: 28, armR: 138, elbowR: 78, fx: "sparkles", fxIntensity: 0.65 },
+        { t: 0.23, yaw: 0.64, x: 1.8, y: -2.0, squashX: 0.96, squashY: 1.04, lean: -10, headTilt: -9, hatTilt: -10, expr: "smug", armL: 34, elbowL: 58, armR: 152, elbowR: 14, legL: 22, kneeL: 16, legR: -18, kneeR: 12, fx: "sparkles", fxIntensity: 0.95, fx2: "notes", fx2Intensity: 0.9 },
+        { t: 0.36, yaw: 0, x: 0, y: 1.0, squashX: 1.05, squashY: 0.95, lean: 0, headTilt: 0, hatTilt: 0, expr: "happy", armL: 86, elbowL: 42, armR: 86, elbowR: 42, legL: 10, kneeL: 16, legR: -10, kneeR: 16, fx: "confetti", fxIntensity: 0.85, fx2: "musicbars", fx2Intensity: 0.9 },
+        { t: 0.50, yaw: -0.64, x: -1.8, y: -3.2, squashX: 0.95, squashY: 1.05, lean: 10, headTilt: 10, hatTilt: 10, expr: "wink", armL: 152, elbowL: 14, armR: 34, elbowR: 58, legL: -18, kneeL: 14, legR: 22, kneeR: 18, fx: "confetti", fxIntensity: 1, fx2: "musicbars", fx2Intensity: 1 },
+        { t: 0.63, yaw: 0.42, x: 1.2, y: -2.6, lean: -7, headTilt: -7, hatTilt: -7, expr: "starry", armL: 42, elbowL: 52, armR: 148, elbowR: 18, legL: 16, kneeL: 12, legR: -14, kneeR: 12, fx: "stars", fxIntensity: 1, fx2: "confetti", fx2Intensity: 0.95 },
+        { t: 0.75, yaw: -0.1, x: -0.2, y: -1.4, lean: 4, headTilt: 5, hatTilt: 4, expr: "happy", armL: 136, elbowL: 24, armR: 136, elbowR: 24, legL: 8, kneeL: 8, legR: -8, kneeR: 8, fx: "stars", fxIntensity: 0.85, fx2: "sparkles", fx2Intensity: 0.9 },
+        { t: 0.85, yaw: 0, x: 0, y: 0.4, lean: 0, headTilt: -3, hatTilt: 0, expr: "wink", armL: 24, elbowL: 22, armR: 138, elbowR: 72, legL: 0, kneeL: 0, legR: 0, kneeR: 0, fx: "sparkles", fxIntensity: 0.55, fx2: "stars", fx2Intensity: 0.35 },
+        { t: 0.93, yaw: 0, x: 0, y: 0, lean: 0, headTilt: 1, expr: "happy", armL: 18, elbowL: 18, armR: 64, elbowR: 38, fx: "sparkles", fxIntensity: 0.2, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, hatTilt: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8400 }),
+
+      // 3. 浓烟里吃面 — Marches bravely into thick smoke from back → emerges deadpan calmly eating steaming ramen!
+      fluidClip("victory", "浓烟里吃面", [
+        { t: 0.00, yaw: 0, back: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18 },
+        { t: 0.12, yaw: 0.80, back: 0.55, y: 0.4, lean: 5, armL: 52, elbowL: 34, armR: 76, elbowR: 32, legL: 18, legR: -16, fx: "smoke", fxIntensity: 0.6 },
+        { t: 0.23, yaw: 0.1, back: 1, y: -0.6, lean: 4, armL: 72, elbowL: 30, armR: 92, elbowR: 28, legL: -16, legR: 18, prop2: "smokePoof", prop2X: 0, prop2Y: 2, prop2Scale: 1.2, prop2Z: "front", prop2Opacity: 0.85, fx: "smoke", fxIntensity: 1 },
+        { t: 0.35, yaw: -0.78, back: 0.4, y: -0.8, lean: -4, armL: 64, elbowL: 48, armR: 78, elbowR: 44, legL: 6, legR: -6, prop2: "smokePoof", prop2X: 0, prop2Y: 0, prop2Scale: 1.5, prop2Z: "front", prop2Opacity: 1, fx: "smoke", fxIntensity: 1 },
+        { t: 0.47, yaw: 0, back: 0, x: 0, y: 0, lean: 0, headTilt: 4, expr: "deadpan", armL: 58, elbowL: 54, armR: 78, elbowR: 50, legL: 0, legR: 0, prop: "noodles", propX: 10, propY: 4, propRot: -4, propOpacity: 1, prop2: "smokePoof", prop2X: 0, prop2Y: -6, prop2Scale: 1.2, prop2Z: "front", prop2Opacity: 0, fx: "smoke", fxIntensity: 0.35, fx2: "steam", fx2Intensity: 0.95, fx2X: 8, fx2Y: 2 },
+        { t: 0.59, yaw: 0.12, back: 0, x: 0.4, y: -0.6, lean: -3, headTilt: -6, blush: 0.8, expr: "bliss", armL: 60, elbowL: 54, armR: 98, elbowR: 66, prop: "noodles", propX: 9, propY: 2, propRot: 5, propOpacity: 1, fx: "hearts", fxIntensity: 0.9, fx2: "steam", fx2Intensity: 1, fx2X: 8 },
+        { t: 0.71, yaw: -0.1, back: 0, x: -0.3, y: -1.0, lean: 4, headTilt: 6, blush: 0.85, expr: "starry", armL: 112, elbowL: 34, armR: 84, elbowR: 56, prop: "noodles", propX: 10, propY: 3, propRot: -4, propOpacity: 1, fx: "hearts", fxIntensity: 0.85, fx2: "steam", fx2Intensity: 0.9, fx2X: 8 },
+        { t: 0.82, yaw: 0, back: 0, x: 0, y: -1.4, lean: -2, headTilt: -4, blush: 0.7, expr: "happy", armL: 138, elbowL: 24, armR: 72, elbowR: 52, prop: "noodles", propX: 10, propY: 4, propRot: 0, propOpacity: 0.85, fx: "sparkles", fxIntensity: 0.85, fx2: "steam", fx2Intensity: 0.6, fx2X: 8 },
+        { t: 0.92, yaw: 0, back: 0, x: 0, y: 0, lean: 0, headTilt: 0, expr: "happy", armL: 34, elbowL: 26, armR: 38, elbowR: 30, prop: "noodles", propX: 11, propY: 6, propOpacity: 0.3, fx: "sparkles", fxIntensity: 0.25, fx2: "steam", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, headTilt: 0, blush: 0.45, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8600 }),
+
+      // 4. 云梯摘星星 — Climbs back ladder rung-by-rung → plucks twinkling star at top & waves!
+      fluidClip("ladder", "云梯摘星星", [
+        { t: 0.00, yaw: 0, back: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "ladder", propX: 0, propY: 4, propZ: "back", propOpacity: 0 },
+        { t: 0.12, yaw: 0.80, back: 0.65, y: 0, armL: 118, elbowL: 38, armR: 118, elbowR: 38, prop: "ladder", propX: 0, propY: 4, propZ: "back", propOpacity: 0.95, fx: "stars", fxIntensity: 0.55 },
+        { t: 0.24, yaw: 0.05, back: 1, y: -3.2, lean: -3, armL: 144, elbowL: 32, armR: 92, elbowR: 52, legL: 20, kneeL: 36, legR: -8, kneeR: 12, prop: "ladder", propX: 0, propY: 7.2, propZ: "back", propOpacity: 1, fx: "stars", fxIntensity: 0.75 },
+        { t: 0.37, yaw: -0.05, back: 1, y: -6.8, lean: 3, armL: 92, elbowL: 52, armR: 146, elbowR: 30, legL: -8, kneeL: 12, legR: 20, kneeR: 36, prop: "ladder", propX: 0, propY: 10.8, propZ: "back", propOpacity: 1, fx: "stars", fxIntensity: 0.9 },
+        { t: 0.50, yaw: 0.64, back: 0, y: -9.4, lean: -6, headTilt: -9, pupilY: -0.5, expr: "starry", armL: 96, elbowL: 48, armR: 154, elbowR: 16, legL: 10, kneeL: 18, legR: -10, kneeR: 18, prop: "ladder", propX: 0, propY: 13.4, propZ: "back", propOpacity: 1, fx: "stars", fxIntensity: 1, fx2: "sparkles", fx2Intensity: 1 },
+        { t: 0.63, yaw: 0.48, back: 0, y: -8.6, lean: 4, headTilt: 6, expr: "happy", armL: 92, elbowL: 46, armR: 142, elbowR: 28, legL: 6, kneeL: 12, legR: -6, kneeR: 12, prop: "ladder", propX: 0, propY: 12.6, propZ: "back", propOpacity: 1, fx: "stars", fxIntensity: 0.95, fx2: "sparkles", fx2Intensity: 0.95 },
+        { t: 0.74, yaw: 0.16, back: 0, y: -5.0, lean: -2, headTilt: -4, expr: "happy", armL: 64, elbowL: 38, armR: 138, elbowR: 54, legL: 4, kneeL: 8, legR: -4, kneeR: 8, prop: "ladder", propX: 0, propY: 9.0, propZ: "back", propOpacity: 0.85, fx: "sparkles", fxIntensity: 0.8, fx2: "stars", fx2Intensity: 0.75 },
+        { t: 0.84, yaw: 0, back: 0, y: -1.0, lean: 0, headTilt: 3, expr: "wink", armL: 24, elbowL: 24, armR: 138, elbowR: 70, legL: 0, kneeL: 4, legR: 0, kneeR: 4, prop: "ladder", propX: 0, propY: 5.0, propZ: "back", propOpacity: 0.4, fx: "sparkles", fxIntensity: 0.55, fx2: "stars", fx2Intensity: 0.35 },
+        { t: 0.92, yaw: 0, back: 0, y: 0.4, squashX: 1.03, squashY: 0.97, lean: 0, headTilt: 1, expr: "happy", armL: 18, elbowL: 20, armR: 62, elbowR: 36, prop: "ladder", propX: 0, propY: 4, propZ: "back", propOpacity: 0, fx: "sparkles", fxIntensity: 0.2, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, legL: 0, kneeL: 0, legR: 0, kneeR: 0, prop: "", propOpacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8600 }),
+
+      // 5. 泡沫堆雪人 — Sprays fluffy white extinguisher foam → sculpts adorable smiling snowman → proud salute!
+      fluidClip("extinguish", "泡沫堆雪人", [
+        { t: 0.00, yaw: 0, x: 0, y: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "extinguisher", propX: 10, propY: 4, propOpacity: 0 },
+        { t: 0.11, yaw: 0.68, x: -1.2, y: 0.4, lean: 4, headTilt: 4, pupilX: 0.7, expr: "calm", armL: 58, elbowL: 48, armR: 78, elbowR: 42, legL: 18, legR: -14, prop: "extinguisher", propX: 10, propY: 4, propRot: 0, propOpacity: 1 },
+        { t: 0.23, yaw: 0.70, x: -2.8, y: 0.8, squashX: 1.05, squashY: 0.95, lean: -9, headTilt: -4, expr: "smug", armL: 62, elbowL: 46, armR: 84, elbowR: 38, legL: 22, kneeL: 16, legR: -18, kneeR: 14, prop: "extinguisher", propX: 10, propY: 3, propRot: -10, propOpacity: 1, prop2: "snowman", prop2X: 17, prop2Y: 13, prop2Scale: 0.35, prop2Z: "front", prop2Opacity: 0.55, fx: "foam", fxIntensity: 1, fxX: 12, fxY: 2 },
+        { t: 0.36, yaw: 0.62, x: -2.6, y: -0.4, lean: -6, headTilt: 4, pupilX: 0.75, expr: "happy", armL: 56, elbowL: 44, armR: 82, elbowR: 38, legL: 16, legR: -14, prop: "extinguisher", propX: 9, propY: 3, propRot: -6, propOpacity: 0.95, prop2: "snowman", prop2X: 16, prop2Y: 9, prop2Rot: -4, prop2Scale: 0.92, prop2Z: "front", prop2Opacity: 1, fx: "foam", fxIntensity: 0.9, fxX: 10, fx2: "snow", fx2Intensity: 0.65 },
+        { t: 0.49, yaw: 0.32, x: -2.0, y: -1.4, lean: 4, headTilt: 8, pupilX: 0.55, expr: "starry", armL: 34, elbowL: 30, armR: 118, elbowR: 32, legL: 0, kneeL: 0, legR: 0, kneeR: 0, prop: "extinguisher", propOpacity: 0, prop2: "snowman", prop2X: 15, prop2Y: 7, prop2Rot: 7, prop2Scale: 1.08, prop2Z: "front", prop2Opacity: 1, fx: "sparkles", fxIntensity: 0.95, fx2: "snow", fx2Intensity: 0.9 },
+        { t: 0.62, yaw: 0.08, x: -1.6, y: -0.8, lean: -3, headTilt: -6, expr: "happy", armL: 26, elbowL: 24, armR: 134, elbowR: 62, prop2: "snowman", prop2X: 15, prop2Y: 7, prop2Rot: -6, prop2Scale: 1.1, prop2Z: "front", prop2Opacity: 1, fx: "sparkles", fxIntensity: 0.95, fx2: "snow", fx2Intensity: 0.9 },
+        { t: 0.74, yaw: -0.06, x: -1.2, y: -0.4, lean: 2, headTilt: 5, expr: "wink", armL: 22, elbowL: 22, armR: 138, elbowR: 72, prop2: "snowman", prop2X: 15, prop2Y: 7, prop2Rot: 4, prop2Scale: 1.06, prop2Z: "front", prop2Opacity: 1, fx: "sparkles", fxIntensity: 0.85, fx2: "snow", fx2Intensity: 0.8 },
+        { t: 0.85, yaw: 0, x: -0.4, y: 0.2, lean: 0, headTilt: 2, expr: "happy", armL: 18, elbowL: 20, armR: 84, elbowR: 48, prop2: "snowman", prop2X: 16, prop2Y: 9, prop2Rot: 0, prop2Scale: 0.9, prop2Z: "front", prop2Opacity: 0.5, fx: "sparkles", fxIntensity: 0.4, fx2: "snow", fx2Intensity: 0.35 },
+        { t: 0.93, yaw: 0, x: 0, y: 0, lean: 0, headTilt: 0, expr: "happy", armL: 16, elbowL: 18, armR: 36, elbowR: 28, prop2: "snowman", prop2X: 17, prop2Y: 11, prop2Opacity: 0.15, fx: "sparkles", fxIntensity: 0.15, fx2: "", fx2Intensity: 0 },
+        { t: 1.00, yaw: 0, back: 0, x: 0, y: 0, lean: 0, squashX: 1, squashY: 1, headTilt: 0, expr: "calm", armL: 16, elbowL: 18, armR: 16, elbowR: 18, prop: "", propOpacity: 0, prop2: "", prop2Opacity: 0, fx: "", fxIntensity: 0, fx2: "", fx2Intensity: 0 },
+      ], { durationMs: 8400 }),
+    ],
+  });
+}
+
+export const ROLE_FACTORIES_2 = {
+  astronaut: createAstronaut,
+  barista: createBarista,
+  detective: createDetective,
+  musician: createMusician,
+  firefighter: createFirefighter,
 };
 
-const SIREN_DISCO_1 = {
-  ox: 14, oy: 0, is2x: false,
-  lines: [
-    "RR....RR............CC....CC",
-    "..RRRR................CCCC..",
-    "....RR...RR......CC...CC....",
-    ".........RR......CC.........",
-  ],
-};
-
-const SIREN_DISCO_2 = {
-  ox: 14, oy: 0, is2x: false,
-  lines: [
-    "CC....CC............RR....RR",
-    "..CCCC................RRRR..",
-    "....CC...CC......RR...RR....",
-    ".........CC......RR.........",
-  ],
-};
-
-const NOODLE_STEAM_FX = {
-  ox: 42, oy: 18, is2x: false,
-  lines: [
-    "..W....W..",
-    ".W......W.",
-    "..W....W..",
-    "...W..W...",
-    "..W....W..",
-  ],
-};
-
-const firefighter = () => makeRiggedSprite({
-  id: "firefighter",
-  name: "消防员",
-  gender: "male",
-  palette: makePalette(SKIN.warm, { H: "#2c221e", h: "#524039", k: "#16100e" }),
-  buildRig: firefighterRig,
-  buildAnimations: () => [
-    // 1. 水炮变彩虹 — Aims fire hose → sparkling water arc paints gorgeous rainbow overhead → proud thumbs-up!
-    storyClip("hose", "水炮变彩虹", [
-      {
-        ms: 450, hold: 480, angle: "side", facing: "right",
-        body: { x: -1 }, head: { variant: "calm", rot: 3 },
-        armL: "forward", armR: "forwardLow", legL: "wide", legR: "stand",
-        prop: { variant: "default", y: 0 },
-      },
-      {
-        ms: 620, hold: 640, ease: "easeOutCubic", angle: "side", facing: "right",
-        body: { x: -3, rot: -5 }, head: { variant: "shout", rot: -4 },
-        torso: "leanL1", armL: "forward", armR: "mid", legL: "wide", legR: "wide",
-        prop: { variant: "default", x: -1, y: -1, rot: -10 },
-        fx: { ...WATER_ARC_FX, opacity: 1 },
-      },
-      {
-        ms: 680, hold: 1150, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { x: -2, rot: -3 }, head: { variant: "starry", rot: -8 },
-        torso: "normal", armL: "forward", armR: "forwardHigh", legL: "wide", legR: "stand",
-        prop: { variant: "default", x: 0, y: -2, rot: -16 },
-        fx: { art: "rainbow", x: 0, y: 0, opacity: 1 },
-        fx2: { art: "sparkles", y: -2, opacity: 1 },
-      },
-      {
-        ms: 680, hold: 820, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { x: 0, y: 0, rot: 0 }, head: { variant: "happy", rot: 4 },
-        armL: "down", armR: "salute", legL: "stand", legR: "stand",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "rainbow", x: 0, y: -1, opacity: 0.95 },
-        fx2: { art: "sparkle", x: 12, y: 2, opacity: 1 },
-      },
-      {
-        ms: 560, hold: 680, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0 }, head: { variant: "wink", rot: -3 },
-        armL: "down", armR: "mid", prop: { variant: "default", y: 0 },
-        fx: { art: "rainbow", x: 0, y: -3, opacity: 0.6 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 2. 头盔迪斯科 — Helmet siren blinks red/cyan while striking calm disco poses → smug salute!
-    storyClip("siren", "头盔迪斯科", [
-      {
-        ms: 450, hold: 500, angle: "front", facing: "right",
-        head: { variant: "smug", rot: -3 },
-        armL: "down", armR: "salute", prop: false,
-        fx: { ...SIREN_DISCO_1, opacity: 0.95 },
-      },
-      {
-        ms: 680, hold: 780, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { y: -1, rot: -5 }, head: { variant: "smug", rot: -6 },
-        armL: { variant: "lowOut", rot: 8 }, armR: { variant: "up", rot: -8 },
-        legL: "step", legR: "stand", prop: false,
-        fx: { ...SIREN_DISCO_2, opacity: 1 },
-        fx2: { art: "sparkles", y: 0, opacity: 0.95 },
-      },
-      {
-        ms: 720, hold: 1100, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { y: -2, rot: 5 }, head: { variant: "wink", rot: 6 },
-        armL: { variant: "up", rot: -8 }, armR: { variant: "lowOut", rot: 8 },
-        legL: "stand", legR: "step", shadow: "shrink", prop: false,
-        fx: { ...SIREN_DISCO_1, opacity: 1 },
-        fx2: { art: "confetti", y: -2, opacity: 1 },
-      },
-      {
-        ms: 620, hold: 750, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: -1, rot: -4 }, head: { variant: "starry", rot: -5 },
-        armL: "highOut", armR: "highOut", legL: "halfWide", legR: "halfWide", prop: false,
-        fx: { ...SIREN_DISCO_2, opacity: 1 },
-        fx2: { art: "stars", y: -2, opacity: 0.95 },
-      },
-      {
-        ms: 580, hold: 720, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "happy", rot: 3 },
-        armL: "down", armR: "salute", legL: "stand", legR: "stand", prop: false,
-        fx: { art: "sparkles", y: -2, opacity: 0.85 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 3. 浓烟里吃面 — Braves smoke puff from back → emerges calmly holding steaming noodles + bliss!
-    storyClip("victory", "浓烟里吃面", [
-      {
-        ms: 480, hold: 550, angle: "back", facing: "right",
-        body: { y: 0 }, head: "calm",
-        armL: "down", armR: "mid", legL: "step", legR: "stand", prop: false,
-        fx: { art: "smoke", x: 0, y: 6, sx: 0.85, sy: 0.85, opacity: 0.8 },
-      },
-      {
-        ms: 650, hold: 600, ease: "easeInOutCubic", angle: "back", facing: "right",
-        body: { y: 0, rot: 3 }, head: "calm",
-        armL: "mid", armR: "highOut", legL: "stand", legR: "step", prop: false,
-        fx: { art: "smoke", x: 0, y: 8, sx: 1.25, sy: 1.25, opacity: 1 },
-      },
-      {
-        ms: 680, hold: 1200, ease: "easeOutBack", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "deadpan", rot: 4 },
-        armL: "forward", armR: "mid", legL: "stand", legR: "stand",
-        prop: { variant: "noodles", y: 0 },
-        fx: { ...NOODLE_STEAM_FX, opacity: 1 },
-        fx2: { art: "smoke", x: 0, y: -6, sx: 1.1, sy: 0.9, opacity: 0.45 },
-      },
-      {
-        ms: 600, hold: 850, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { y: -1 }, head: { variant: "bliss", rot: -4 },
-        armL: "down", armR: "salute",
-        prop: { variant: "noodles", y: -1 },
-        fx: { art: "hearts", y: -3, opacity: 0.95 },
-        fx2: { ...NOODLE_STEAM_FX, y: -2, opacity: 0.9 },
-      },
-      {
-        ms: 580, hold: 700, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0 }, head: { variant: "happy", rot: 3 },
-        armL: "flex", armR: "flex", prop: { variant: "default", y: 0 },
-        fx: { art: "sparkles", y: -2, opacity: 0.9 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 4. 云梯摘星星 — Climbs back ladder step-by-step → plucks twinkling star at top → waves from side!
-    storyClip("ladder", "云梯摘星星", [
-      {
-        ms: 450, hold: 450, angle: "back", facing: "right",
-        body: { y: 0 }, head: "calm",
-        armL: "forwardHigh", armR: "forwardHigh", legL: "stand", legR: "stand",
-        prop: false, backProp: { variant: "ladder", y: 0 },
-        fx: { art: "star", x: 0, y: -2, opacity: 0.9 },
-      },
-      {
-        ms: 620, hold: 520, ease: "easeInOutCubic", angle: "back", facing: "right",
-        body: { y: -3 }, head: "calm",
-        armL: "up", armR: "highOut", legL: "step", legR: "stand", shadow: "shrink",
-        prop: false, backProp: { variant: "ladder", y: 3 },
-        fx: { art: "star", x: 0, y: -2, rot: 8, opacity: 1 },
-      },
-      {
-        ms: 650, hold: 550, ease: "easeInOutCubic", angle: "back", facing: "right",
-        body: { y: -6 }, head: "starry",
-        armL: "highOut", armR: "up", legL: "stand", legR: "step", shadow: "tiny",
-        prop: false, backProp: { variant: "ladder", y: 6 },
-        fx: { art: "star", x: 0, y: -1, rot: -6, sx: 1.1, sy: 1.1, opacity: 1 },
-      },
-      {
-        ms: 620, hold: 1100, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { y: -6, rot: 3 }, head: { variant: "starry", rot: -5 },
-        armL: "down", armR: "up", legL: "stand", legR: "stand", shadow: "tiny",
-        prop: false, backProp: { variant: "ladder", y: 6 },
-        fx: { art: "star", x: 8, y: 4, sx: 1.12, sy: 1.12, opacity: 1 },
-        fx2: { art: "sparkles", y: -3, opacity: 1 },
-      },
-      {
-        ms: 680, hold: 850, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0, rot: 0 }, head: { variant: "happy", rot: 4 },
-        armL: "down", armR: "salute", legL: "stand", legR: "stand", shadow: "keep",
-        prop: { variant: "default", y: 0 }, backProp: false,
-        fx: { art: "stars", y: -2, opacity: 0.95 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-
-    // 5. 泡沫堆雪人 — Sprays gentle white foam → piles into adorable mini snowman → proud salute!
-    storyClip("extinguish", "泡沫堆雪人", [
-      {
-        ms: 450, hold: 480, angle: "side", facing: "right",
-        head: { variant: "calm", rot: 3 },
-        armL: "forward", armR: "salute", legL: "wide", legR: "stand",
-        prop: { variant: "extinguisher", y: 0 },
-        fx: { art: "sparkle", x: 10, y: 12, opacity: 0.85 },
-      },
-      {
-        ms: 620, hold: 620, ease: "easeInOutCubic", angle: "side", facing: "right",
-        body: { x: -2, rot: -4 }, head: { variant: "shout", rot: -3 },
-        torso: "leanL1", armL: "forward", armR: "mid", legL: "wide", legR: "wide",
-        prop: { variant: "extinguisher", x: -1, y: 0, rot: -6 },
-        fx: { art: "cloud", x: 14, y: 20, sx: 0.7, sy: 0.75, opacity: 0.95 },
-      },
-      {
-        ms: 660, hold: 1150, ease: "easeOutBack", angle: "side", facing: "right",
-        body: { x: -2, rot: 2 }, head: { variant: "starry", rot: 4 },
-        torso: "normal", armL: "down", armR: "mid", legL: "stand", legR: "stand",
-        prop: { variant: "extinguisher", y: 0 },
-        fx: { art: "snowman", x: 4, y: 12, sx: 1.08, sy: 1.08, opacity: 1 },
-        fx2: { art: "sparkles", y: -2, opacity: 1 },
-      },
-      {
-        ms: 680, hold: 820, ease: "easeInOutCubic", angle: "front", facing: "right",
-        body: { x: 0, y: 0, rot: 0 }, head: { variant: "wink", rot: -4 },
-        armL: "down", armR: "salute",
-        prop: { variant: "default", y: 0 },
-        fx: { art: "snowman", x: 6, y: 12, opacity: 0.95 },
-        fx2: { art: "hearts", y: -2, opacity: 0.9 },
-      },
-      {
-        ms: 560, hold: 680, ease: "easeOutCubic", angle: "front", facing: "right",
-        body: { y: 0 }, head: { variant: "happy", rot: 3 },
-        armL: "down", armR: "mid", prop: { variant: "default", y: 0 },
-        fx: { art: "snowman", x: 6, y: 12, opacity: 0.85 },
-      },
-    ], { settleProp: "default", settleHead: "normal" }),
-  ],
-});
-
-export const ROLE_FACTORIES_2 = { astronaut, barista, detective, musician, firefighter };
-export const ROLE_IDS_2 = Object.freeze(Object.keys(ROLE_FACTORIES_2));
+export const ROLE_IDS_2 = Object.freeze(["astronaut", "barista", "detective", "musician", "firefighter"]);
