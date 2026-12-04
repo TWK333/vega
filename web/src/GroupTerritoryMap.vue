@@ -1,3 +1,8 @@
+<script>
+// Persist per-group territory map view state across unmount/remount (e.g. opening a task detail and returning,
+// closing/reopening the work panel, or switching groups) so the map returns to the exact pre-entry state.
+const savedGroupViewState = new Map();
+</script>
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
@@ -68,6 +73,7 @@ const tooltip = ref({
   hint: "",
 });
 let cachedStageRect = null;
+let lastObservedSize = { width: 0, height: 0 };
 let tooltipRaf = 0;
 let tooltipPos = { x: 0, y: 0 };
 let hoveredNodeId = "";
@@ -542,6 +548,55 @@ function persistCells(groupId, cells) {
   } catch {}
 }
 
+function saveViewState(gid = lastGroupId || props.group?.id || "") {
+  if (!gid || !hasFittedOnce || !lastLayout) return;
+  const vp = viewportEl.value;
+  const vpW = Math.round(lastObservedSize.width || vp?.clientWidth || 0);
+  const vpH = Math.round(lastObservedSize.height || vp?.clientHeight || 0);
+  savedGroupViewState.set(gid, {
+    x: cam.x,
+    y: cam.y,
+    scale: cam.scale,
+    zoomLod: zoomLod.value,
+    activeFilter: activeFilter.value,
+    focusedChainId: focusedChainId.value,
+    focusedChainName: focusedChainName.value,
+    showCuts: showCuts.value,
+    beaconsExpanded: beaconsExpanded.value,
+    vpW,
+    vpH,
+    hasPlayedEntrance,
+    previousTaskSnapshot: new Map(previousTaskSnapshot),
+  });
+}
+
+function restoreViewState(gid) {
+  const saved = gid ? savedGroupViewState.get(gid) : null;
+  if (!saved) return false;
+  const vp = viewportEl.value;
+  const curW = Math.round(vp?.clientWidth || lastObservedSize.width || 0);
+  const curH = Math.round(vp?.clientHeight || lastObservedSize.height || 0);
+  const dx = saved.vpW > 0 && curW > 0 ? (curW - saved.vpW) / 2 : 0;
+  const dy = saved.vpH > 0 && curH > 0 ? (curH - saved.vpH) / 2 : 0;
+  cam.x = saved.x + dx;
+  cam.y = saved.y + dy;
+  cam.scale = saved.scale;
+  if (curW > 0 && curH > 0) lastObservedSize = { width: curW, height: curH };
+  else if (saved.vpW > 0 && saved.vpH > 0) lastObservedSize = { width: saved.vpW, height: saved.vpH };
+  zoomLod.value = saved.zoomLod;
+  activeFilter.value = saved.activeFilter;
+  focusedChainId.value = saved.focusedChainId;
+  focusedChainName.value = saved.focusedChainName;
+  showCuts.value = saved.showCuts;
+  beaconsExpanded.value = saved.beaconsExpanded;
+  hasFittedOnce = true;
+  hasPlayedEntrance = Boolean(saved.hasPlayedEntrance);
+  if (saved.previousTaskSnapshot instanceof Map) {
+    previousTaskSnapshot = new Map(saved.previousTaskSnapshot);
+  }
+  return true;
+}
+
 function taskNote(task) {
   if (task.status === "waiting") return task.waiting || "等待补充信息";
   if (task.status === "approval") return task.approval || "等待主公确认";
@@ -787,6 +842,7 @@ function applyTransform(updateSeams = true) {
       drawSeams(cuts, groupSeedOffset(props.group?.id));
     }
   }
+  if (hasFittedOnce) saveViewState();
 }
 
 /**
@@ -836,6 +892,7 @@ function fitCamera(layout) {
   if (!vp || !layout) return;
   const rect = vp.getBoundingClientRect();
   if (rect.width < 40 || rect.height < 40) return;
+  lastObservedSize = { width: rect.width, height: rect.height };
   const shapes = [...layout.coords.values()];
   if (!shapes.length) return;
   const hasBeacons = beaconTasks.value.length > 0;
@@ -984,6 +1041,15 @@ async function submitRenameChain() {
 function openTask(task) {
   if (performance.now() < suppressClickUntil) return;
   cancelActiveFlip();
+  stopInertia();
+  if (wheelCommitTimer) {
+    clearTimeout(wheelCommitTimer);
+    wheelCommitTimer = 0;
+    if (hasFittedOnce && lastLayout) applyTransform(false);
+  } else if (hasFittedOnce) {
+    syncZoomLod();
+    saveViewState();
+  }
   hideTooltip();
   emit("select-task", { employeeId: task.provinceId, taskId: task.id, title: task.fullTitle });
 }
@@ -991,6 +1057,11 @@ function openTask(task) {
 function selectBot(provinceId) {
   if (performance.now() < suppressClickUntil) return;
   cancelActiveFlip();
+  stopInertia();
+  if (hasFittedOnce) {
+    syncZoomLod();
+    saveViewState();
+  }
   hideTooltip();
   emit("select-bot", provinceId);
 }
@@ -1006,6 +1077,7 @@ function focusChain(chainId, chainName) {
   }
   syncZoomLod();
   renderWorld({ refit: false });
+  saveViewState();
 }
 
 function exitChainFocus() {
@@ -1013,6 +1085,7 @@ function exitChainFocus() {
   focusedChainName.value = "";
   syncZoomLod();
   renderWorld({ refit: false });
+  saveViewState();
 }
 
 function setHoveredNode(id) {
@@ -2561,19 +2634,31 @@ function renderWorld({ refit = false } = {}) {
 
 function diffAndRender(refit = false) {
   const gid = props.group?.id || "";
+  let restoredFromSaved = false;
   if (gid !== lastGroupId) {
+    if (lastGroupId) saveViewState(lastGroupId);
     cancelActiveFlip();
     lastGroupId = gid;
-    hasFittedOnce = false;
-    hasPlayedEntrance = false;
-    focusedChainId.value = "";
-    focusedChainName.value = "";
     previousCells = loadPersistedCells(gid);
-    previousTaskSnapshot = new Map();
     lastPiecesKey = "";
+    if (restoreViewState(gid)) {
+      restoredFromSaved = true;
+    } else {
+      hasFittedOnce = false;
+      hasPlayedEntrance = false;
+      activeFilter.value = "all";
+      focusedChainId.value = "";
+      focusedChainName.value = "";
+      previousTaskSnapshot = new Map();
+    }
   }
 
   const nextTasks = flatTasks.value;
+  if (focusedChainId.value && nextTasks.length > 0 && !junMetaById.value.has(focusedChainId.value)) {
+    focusedChainId.value = "";
+    focusedChainName.value = "";
+  }
+  const effectiveRefit = refit && !restoredFromSaved;
   const hadBaseline = previousTaskSnapshot.size > 0 || hasFittedOnce;
   const addedIds = new Set();
   const capturedIds = new Set();
@@ -2615,7 +2700,7 @@ function diffAndRender(refit = false) {
     typeof Path2D !== "undefined" &&
     typeof DOMMatrix !== "undefined" &&
     typeof XMLSerializer !== "undefined";
-  const canFlip = hadBaseline && changedIds.size > 0 && !refit && canCanvas;
+  const canFlip = hadBaseline && !restoredFromSaved && !!cachedWorldRoot && changedIds.size > 0 && !effectiveRefit && canCanvas;
 
   let oldMarkup = "";
   let beforePieces = [];
@@ -2633,7 +2718,7 @@ function diffAndRender(refit = false) {
     cancelActiveFlip();
   }
 
-  renderWorld({ refit: refit || !hasFittedOnce });
+  renderWorld({ refit: effectiveRefit || !hasFittedOnce });
 
   // Entrance jigsaw drop-in animation when entering the territory map (once data is ready)
   const shouldPlayEntrance =
@@ -2685,6 +2770,7 @@ function diffAndRender(refit = false) {
     });
   }
   previousTaskSnapshot = freshSnap;
+  saveViewState(gid);
 
   // Announce meaningful territory lifecycle events using clear Vega status labels
   if (addedIds.size) {
@@ -2934,6 +3020,7 @@ function setFilter(next) {
   if (activeFilter.value === next) return;
   activeFilter.value = next;
   renderWorld({ refit: false });
+  saveViewState();
 }
 
 watch(
@@ -2949,6 +3036,11 @@ watch(
 watch(showCuts, (visible) => {
   const cuts = svgEl.value?.querySelector("#squareCuts");
   if (cuts) cuts.setAttribute("opacity", visible ? "0.62" : "0");
+  saveViewState();
+});
+
+watch(beaconsExpanded, () => {
+  saveViewState();
 });
 
 watch(
@@ -2981,17 +3073,26 @@ onMounted(() => {
   window.addEventListener("pointerup", onPointerUp);
   window.addEventListener("pointercancel", onPointerUp);
   if (vp && typeof ResizeObserver !== "undefined") {
-    let prevW = 0;
-    let prevH = 0;
+    if (vp.clientWidth > 0 && vp.clientHeight > 0) {
+      lastObservedSize = { width: vp.clientWidth, height: vp.clientHeight };
+    }
     resizeObserver = new ResizeObserver((entries) => {
       const { width, height } = entries[0]?.contentRect || {};
       if (!width || !height) return;
-      const widthChanged = Math.abs(width - prevW) > 24;
-      const majorHeightChanged = Math.abs(height - prevH) > 160 && performance.now() - lastTouchAt > 1000;
-      if (widthChanged || majorHeightChanged) {
-        prevW = width;
-        prevH = height;
-        if (lastLayout) fitCamera(lastLayout);
+      const oldW = lastObservedSize.width;
+      const oldH = lastObservedSize.height;
+      const widthChanged = Math.abs(width - oldW) > 1;
+      const majorHeightChanged = Math.abs(height - oldH) > 1 && performance.now() - lastTouchAt > 1000;
+      if (!widthChanged && !majorHeightChanged) return;
+      lastObservedSize = { width, height };
+      if (!lastLayout) return;
+      if (!hasFittedOnce) {
+        fitCamera(lastLayout);
+        hasFittedOnce = true;
+      } else if (oldW > 0 && oldH > 0) {
+        cam.x += (width - oldW) / 2;
+        cam.y += (height - oldH) / 2;
+        applyTransform(true);
       }
     });
     resizeObserver.observe(vp);
@@ -3005,6 +3106,10 @@ onBeforeUnmount(() => {
   if (tooltipRaf) cancelAnimationFrame(tooltipRaf);
   cancelActiveFlip();
   stopInertia();
+  if (hasFittedOnce) {
+    syncZoomLod();
+    saveViewState();
+  }
   const vp = viewportEl.value;
   if (vp) {
     vp.removeEventListener("pointerdown", onPointerDown);

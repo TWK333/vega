@@ -386,6 +386,7 @@ function selectBot(employeeId) {
     return;
   }
   if (topic.value) emit("task-change", null);
+  returnToMapFullscreen = false;
   mapFullscreen.value = false;
   focusedBotId.value = employeeId;
   if (!botDrafts.has(employeeId)) botDrafts.set(employeeId, emptyComposer());
@@ -409,13 +410,20 @@ function selectTopic(selection) {
   if (same) chooseView(viewMode.value === "topic" ? (focusedBotId.value ? "bot" : "main") : "topic");
   else emit("task-change", selection);
 }
+let returnToMapFullscreen = false;
 function showTask(selection) {
   topicTitle.value = selection?.title || "";
   if (selection) {
     if (!topicDrafts.has(selection.taskId)) topicDrafts.set(selection.taskId, emptyComposer());
     panel.value = false;
     work.value = true;
-    mapFullscreen.value = false;
+    if (mapFullscreen.value) {
+      returnToMapFullscreen = true;
+      mapFullscreen.value = false;
+    }
+  } else if (returnToMapFullscreen) {
+    returnToMapFullscreen = false;
+    if (work.value) mapFullscreen.value = true;
   }
   chooseView(selection ? "topic" : (focusedBotId.value ? "bot" : "main"));
 }
@@ -440,18 +448,18 @@ function toggleWork() {
   else mapFullscreen.value = false;
 }
 watch(topic, showTask, { immediate: true, flush: "sync" });
-watch(panel, (open) => { if (open) { work.value = false; mapFullscreen.value = false; } });
+watch(panel, (open) => { if (open) { returnToMapFullscreen = false; work.value = false; mapFullscreen.value = false; } });
 watch([() => props.groupId, historyKey], ([id], [previousId]) => {
   if (id !== previousId) {
     historyRequest++; historyLoading.value = false; history.value = mainHistory = topicHistory = botHistory = null;
     readSeq = 0; settled = false; baseSeq = 0; newFrom.value = seenSeq(props.user?.id, id); markGone.value = false;
-    group.value = null; panel.value = false; work.value = roomy(); mapFullscreen.value = false; workMembers.value = []; focusedBotId.value = "";
+    group.value = null; panel.value = false; work.value = roomy(); returnToMapFullscreen = false; mapFullscreen.value = false; workMembers.value = []; focusedBotId.value = "";
     topicDrafts.clear(); botDrafts.clear(); showTask(topic.value);
     mainComposer.text = ""; mainComposer.attachments = []; mainComposer.quote = undefined; mainComposer.taskRefs = [];
   }
   if (id) void run(load);
 });
-watch(work, (open) => { if (!open) { mapFullscreen.value = false; exitTask(); } });
+watch(work, (open) => { if (!open) { returnToMapFullscreen = false; mapFullscreen.value = false; exitTask(); } });
 watch([work, () => props.groupId], ([open, id], [, prevId]) => { if (id && (open || id !== prevId)) void run(loadWork); }, { immediate: true });
 watch(() => props.revision, () => { void run(load); void run(loadWork); });
 watch(panel, (open) => { if (open && !directory.value.length) void loadDirectory(); });

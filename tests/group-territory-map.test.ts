@@ -481,6 +481,20 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         document.querySelector('.chat-composer .send').click(); await flush(8);
         check(sentPayloads.length === 1 && sentPayloads[0].text === '@情报开发测试 检查一下埋点上报', 'sending in capital view auto-prefixes @bot: ' + JSON.stringify(sentPayloads));
 
+        // Customize map zoom, pan, and filter before opening a task so we can assert returning preserves the exact view
+        const zoomInBtn = document.querySelector('.zoom-box button[title="放大"]');
+        zoomInBtn.click(); zoomInBtn.click(); await flush(4);
+        vp.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 21, pointerType: 'mouse', button: 0, clientX: 620, clientY: 420 }));
+        window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 21, pointerType: 'mouse', clientX: 700, clientY: 470 }));
+        window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 21, pointerType: 'mouse', clientX: 700, clientY: 470 }));
+        await new Promise(r => setTimeout(r, 180));
+        await flush(4);
+        document.querySelectorAll('.filter-bar .filter-btn')[1].click();
+        await flush(4);
+        const transformBeforeTask = document.querySelector('#worldRoot').getAttribute('transform');
+        const lodBeforeTask = document.querySelector('.realm-stage').getAttribute('data-zoom-lod');
+        const activeFilterBeforeTask = document.querySelector('.filter-bar .filter-btn.active')?.textContent.trim();
+
         // Clicking a city opens existing topic chat + TaskDetail with identical panel width as territory map
         document.querySelector('[data-task-id="c2"]').click(); await flush(10);
         check(!document.querySelector('.city-modal'), 'prototype html modal is absent');
@@ -488,18 +502,33 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         const detailWidth = Math.round(mapEl.getBoundingClientRect().width);
         check(Math.abs(detailWidth - mapWidth) <= 1, 'task detail and territory map have identical width: detail=' + detailWidth + ' map=' + mapWidth);
         if (mode === 'screenshot-detail') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
-        const waitEntranceCanvas = async () => {
-          for (let i = 0; i < 20; i++) {
-            if (document.querySelector('.jigsaw-entrance-canvas')) return true;
-            await new Promise(r => setTimeout(r, 30));
-          }
-          return false;
-        };
+
+        // Returning from TaskDetail MUST preserve exact camera transform, zoom LOD, and filter without resetting or replaying entrance
         document.querySelector('[aria-label="返回任务列表"]').click();
-        check(await waitEntranceCanvas(), 'entering territory map triggers jigsaw drop-in entrance animation');
-        await flush(14);
-        for (let i = 0; i < 30 && document.querySelector('.jigsaw-entrance-canvas'); i++) await new Promise(r => setTimeout(r, 40));
+        await flush(8);
+        check(!document.querySelector('.jigsaw-entrance-canvas'), 'returning from task detail does not replay jigsaw entrance reset animation');
         check(!!document.querySelector('.world-svg'), 'back button returns to territory map');
+        const transformAfterReturn = document.querySelector('#worldRoot').getAttribute('transform');
+        const lodAfterReturn = document.querySelector('.realm-stage').getAttribute('data-zoom-lod');
+        const activeFilterAfterReturn = document.querySelector('.filter-bar .filter-btn.active')?.textContent.trim();
+        check(transformAfterReturn === transformBeforeTask, 'returning from task detail preserves exact map pan & zoom: ' + transformBeforeTask + ' -> ' + transformAfterReturn);
+        check(lodAfterReturn === lodBeforeTask, 'returning from task detail preserves zoom LOD: ' + lodBeforeTask + ' -> ' + lodAfterReturn);
+        check(activeFilterAfterReturn === activeFilterBeforeTask, 'returning from task detail preserves active filter: ' + activeFilterBeforeTask + ' -> ' + activeFilterAfterReturn);
+
+        // Entering a task from fullscreen and returning restores fullscreen and exact map view without resetting
+        document.querySelector('.primary-toggle').click(); await flush(8);
+        check(getComputedStyle(chatEl).display === 'none', 're-entering fullscreen collapses chat');
+        document.querySelector('.zoom-box button[title="放大"]').click(); await flush(4);
+        const fsTransformBeforeTask = document.querySelector('#worldRoot').getAttribute('transform');
+        const fsLodBeforeTask = document.querySelector('.realm-stage').getAttribute('data-zoom-lod');
+        document.querySelector('[data-task-id="c2"]').click(); await flush(10);
+        check(getComputedStyle(chatEl).display !== 'none' && !!document.querySelector('.task-detail'), 'opening task from fullscreen opens topic chat + TaskDetail');
+        document.querySelector('[aria-label="返回任务列表"]').click(); await flush(10);
+        check(getComputedStyle(chatEl).display === 'none' && mapEl.getBoundingClientRect().width >= 1400, 'returning from task restores fullscreen mode');
+        check(document.querySelector('#worldRoot').getAttribute('transform') === fsTransformBeforeTask, 'returning from task to fullscreen preserves exact camera transform: ' + fsTransformBeforeTask + ' -> ' + document.querySelector('#worldRoot').getAttribute('transform'));
+        check(document.querySelector('.realm-stage').getAttribute('data-zoom-lod') === fsLodBeforeTask, 'returning from task to fullscreen preserves zoom LOD');
+        document.querySelector('.primary-toggle').click(); await flush(8);
+        document.querySelectorAll('.filter-bar .filter-btn')[0].click(); await flush(4);
 
         // Lifecycle: adding, status-changing (seal), and deleting tasks all trigger jigsaw tile-flip animation
         const waitFlipCanvas = async () => {
