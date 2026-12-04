@@ -14,6 +14,18 @@ export function resolveZoomLod(scale, currentLod = "overview", forceDetail = fal
   if (currentLod === "detail") return scale < DETAIL_ZOOM_EXIT ? "overview" : "detail";
   return scale >= DETAIL_ZOOM_ENTER ? "detail" : "overview";
 }
+
+/** Exact inverse scale for province banners so state names never shrink when zooming out. */
+export function bannerCounterScale(scale) {
+  return 1 / Math.max(0.28, Number.isFinite(scale) && scale > 0 ? scale : 1);
+}
+
+/** Gentle inverse-scale floor for overview territory labels so text stays legible when zoomed far out. */
+export function junLabelCounterScale(scale) {
+  const s = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  if (s >= 0.78) return 1;
+  return Math.min(1.85, Math.pow(0.78 / Math.max(0.32, s), 0.78));
+}
 const SQRT3 = Math.sqrt(3);
 const DIRS = [
   { q: 1, r: 0 },
@@ -895,8 +907,98 @@ function pointInPolygon(px, py, poly) {
   return inside;
 }
 
+function shapePolygon(s) {
+  return s?.allPts?.length >= 3 ? s.allPts : s?.poly?.length >= 3 ? s.poly : null;
+}
+
+function shapeBounds(s) {
+  if (s._bbox) return s._bbox;
+  const pts = shapePolygon(s) || [];
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  s._bbox = { minX, maxX, minY, maxY };
+  return s._bbox;
+}
+
 function pointInShapes(px, py, shapes) {
-  return shapes.some((s) => s?.poly?.length >= 3 && pointInPolygon(px, py, s.poly));
+  for (const s of shapes) {
+    const poly = shapePolygon(s);
+    if (!poly) continue;
+    const b = shapeBounds(s);
+    if (px < b.minX || px > b.maxX || py < b.minY || py > b.maxY) continue;
+    if (pointInPolygon(px, py, poly)) return true;
+  }
+  return false;
+}
+
+function distToSegmentSq(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) return (px - ax) ** 2 + (py - ay) ** 2;
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  const cx = ax + dx * t;
+  const cy = ay + dy * t;
+  return (px - cx) ** 2 + (py - cy) ** 2;
+}
+
+function distToBoundary(px, py, segs) {
+  let minSq = Infinity;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const d2 = distToSegmentSq(px, py, seg.ax, seg.ay, seg.bx, seg.by);
+    if (d2 < minSq) minSq = d2;
+  }
+  return Math.sqrt(minSq);
+}
+
+function rectOverlapArea(a, b) {
+  const ox = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+  if (ox <= 0) return 0;
+  const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+  if (oy <= 0) return 0;
+  return ox * oy;
+}
+
+function measureCavity(px, py, shapes, angleRad = 0) {
+  const cos = Math.cos(angleRad);
+  const sin = Math.sin(angleRad);
+  const march = (dx, dy) => {
+    const step = 9;
+    const maxDist = 280;
+    let d = 0;
+    while (d + step <= maxDist) {
+      if (!pointInShapes(px + dx * (d + step), py + dy * (d + step), shapes)) break;
+      d += step;
+    }
+    for (let f = 3; f < step; f += 3) {
+      if (pointInShapes(px + dx * (d + f), py + dy * (d + f), shapes)) d += 3;
+      else break;
+    }
+    return d;
+  };
+  const right = march(cos, sin);
+  const left = march(-cos, -sin);
+  const down = march(-sin, cos);
+  const up = march(sin, -cos);
+  return {
+    left,
+    right,
+    up,
+    down,
+    spanW: left + right,
+    spanH: up + down,
+    balancedHalfW: Math.min(left, right),
+    balancedHalfH: Math.min(up, down),
+  };
 }
 
 function charVisualUnits(ch) {
@@ -904,6 +1006,21 @@ function charVisualUnits(ch) {
   if (code <= 0x20) return 0.38;
   if (code <= 0x7e) return /[A-ZMW]/.test(ch) ? 0.66 : 0.54;
   return 1;
+}
+
+function visualUnitsOf(str) {
+  let sum = 0;
+  for (const ch of [...String(str || "")]) sum += charVisualUnits(ch);
+  return sum;
+}
+
+/** Strip dangling unclosed brackets/punctuation before appending an ellipsis so truncation reads cleanly. */
+function cleanTruncatedTail(raw) {
+  let s = String(raw || "").trimEnd();
+  // Drop a short unclosed trailing parenthetical fragment like "改名情况 (官" -> "改名情况"
+  s = s.replace(/\s*[（(\[【][^）)\]】]{0,4}$/, "").trimEnd();
+  s = s.replace(/[\s（(\[【:：\-·/、，,;；]+$/, "").trimEnd();
+  return s || String(raw || "").trimEnd();
 }
 
 /** CJK/ASCII-aware 1–2 line wrapper for Paradox-style cartographic territory names. */
@@ -918,7 +1035,7 @@ export function wrapCartographicLabel(rawText, maxUnitsPerLine = 9, maxLines = 2
     let out = "";
     for (const ch of chars) {
       const u = charVisualUnits(ch);
-      if (acc + u > maxUnitsPerLine - 0.8) return [out.trimEnd() + "…"];
+      if (acc + u > maxUnitsPerLine - 0.8) return [cleanTruncatedTail(out) + "…"];
       out += ch;
       acc += u;
     }
@@ -957,7 +1074,7 @@ export function wrapCartographicLabel(rawText, maxUnitsPerLine = 9, maxLines = 2
   let idx = 0;
   while (idx < chars.length && lines.length < maxLines) {
     const isLastLine = lines.length === maxLines - 1;
-    const budget = isLastLine ? maxUnitsPerLine : maxUnitsPerLine;
+    const budget = maxUnitsPerLine;
     let acc = 0;
     let end = idx;
     let lastGoodBreak = -1;
@@ -967,7 +1084,7 @@ export function wrapCartographicLabel(rawText, maxUnitsPerLine = 9, maxLines = 2
       if (acc + u > budget) break;
       acc += u;
       end++;
-      if (/[\s·\-/、，】）】\])]/.test(ch) && acc >= budget * 0.48) {
+      if (/[\s·\-/、，】）】\])]/.test(ch) && acc >= budget * 0.45) {
         lastGoodBreak = end;
       }
     }
@@ -978,7 +1095,13 @@ export function wrapCartographicLabel(rawText, maxUnitsPerLine = 9, maxLines = 2
       break;
     }
     if (!isLastLine) {
-      const cut = lastGoodBreak > idx ? lastGoodBreak : end;
+      let cut = lastGoodBreak > idx ? lastGoodBreak : end;
+      // Avoid chopping an English word in half at line 1 end
+      if (cut === end && cut > idx + 1 && /[A-Za-z0-9]/.test(chars[cut - 1]) && /[A-Za-z0-9]/.test(chars[cut])) {
+        let back = cut - 1;
+        while (back > idx && /[A-Za-z0-9]/.test(chars[back])) back--;
+        if (back > idx + 1) cut = back + 1;
+      }
       lines.push(chars.slice(idx, cut).join("").trim());
       idx = cut;
       while (idx < chars.length && chars[idx] === " ") idx++;
@@ -989,20 +1112,49 @@ export function wrapCartographicLabel(rawText, maxUnitsPerLine = 9, maxLines = 2
         if (used <= budget - 0.85) break;
         trimEnd--;
       }
-      lines.push(chars.slice(idx, trimEnd).join("").trimEnd() + "…");
+      const rawLine = chars.slice(idx, trimEnd).join("");
+      const cleaned = cleanTruncatedTail(rawLine);
+      lines.push((cleaned || rawLine.trimEnd()) + "…");
       idx = chars.length;
     }
   }
   return lines.filter(Boolean);
 }
 
+/** Fit wrapped text lines & fontSize smoothly inside a jun area's measured cavity. */
+export function fitCartographicText(title, area, hasBadge = false) {
+  const lines = wrapCartographicLabel(title, area.maxUnitsPerLine, 2);
+  if (!lines.length) return { lines: [], fontSize: area.fontSize };
+  const widestUnits = Math.max(2.5, ...lines.map(visualUnitsOf));
+  const availW = Math.max(82, (area.inscribedW || 120) * 0.88);
+  const availH = Math.max(46, (area.inscribedH || 78) * 0.88) - (hasBadge ? 22 : 0);
+  const byWidth = availW / (widestUnits * (area.isChain ? 1.05 : 1.02));
+  const byHeight = availH / Math.max(1, lines.length * 1.18);
+  const minFont = area.isChain ? 14.5 : 13;
+  const fontSize = Number(Math.max(minFont, Math.min(area.fontSize, byWidth, byHeight)).toFixed(1));
+  return { lines, fontSize };
+}
+
 /**
- * Compute Paradox-style territory label anchors, bounding boxes, subtle cartographic angles,
- * and aggregate lifecycle stats for each 郡 (task chain or standalone task).
+ * Compute Paradox-style territory label anchors (Pole of Inaccessibility + inscribed label-box fit +
+ * capital/neighbor avoidance), bounding boxes, subtle cartographic angles, and aggregate lifecycle stats.
  */
 export function computeJunAreas(layout, tasks = []) {
   const result = new Map();
   if (!layout?.coords || !tasks?.length) return result;
+
+  // Collect capital obstacle boxes so territory names never collide with bot sprites or capital nameplates.
+  const capitalObstacles = [];
+  for (const shape of layout.coords.values()) {
+    if (shape.kind === "capital") {
+      capitalObstacles.push({
+        minX: shape.cx - 86,
+        maxX: shape.cx + 86,
+        minY: shape.cy - 54,
+        maxY: shape.cy + 48,
+      });
+    }
+  }
 
   const grouped = new Map();
   for (const task of tasks) {
@@ -1013,7 +1165,11 @@ export function computeJunAreas(layout, tasks = []) {
     grouped.get(jid).push({ task, shape });
   }
 
-  for (const [jid, items] of grouped.entries()) {
+  // Place larger multi-cell chains first so major territories claim their optimal visual pole cleanly.
+  const orderedGroups = [...grouped.entries()].sort((a, b) => b[1].length - a[1].length);
+  const placedLabelRects = [];
+
+  for (const [jid, items] of orderedGroups) {
     items.sort((a, b) => (a.task.chainSeq ?? 9999) - (b.task.chainSeq ?? 9999) || (a.task.createdAt || 0) - (b.task.createdAt || 0));
     const shapes = items.map((i) => i.shape);
     const taskList = items.map((i) => i.task);
@@ -1047,45 +1203,43 @@ export function computeJunAreas(layout, tasks = []) {
     let minY = Infinity;
     let maxY = -Infinity;
     for (const s of shapes) {
-      for (const p of s.allPts || s.poly || []) {
-        if (p.x < minX) minX = p.x;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.y > maxY) maxY = p.y;
-      }
+      const b = shapeBounds(s);
+      if (b.minX < minX) minX = b.minX;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxY > maxY) maxY = b.maxY;
     }
 
-    // Interior-guaranteed anchor inside primary component
-    const meanX = primary.reduce((sum, s) => sum + s.cx, 0) / primary.length;
-    const meanY = primary.reduce((sum, s) => sum + s.cy, 0) / primary.length;
-    const candidates = [{ x: meanX, y: meanY, bonus: 18 }];
-    for (let i = 0; i < primary.length; i++) {
-      candidates.push({ x: primary[i].cx, y: primary[i].cy, bonus: 6 });
-      for (let j = i + 1; j < primary.length; j++) {
-        if (hexDist(primary[i], primary[j]) <= 1) {
-          candidates.push({
-            x: (primary[i].cx + primary[j].cx) * 0.5,
-            y: (primary[i].cy + primary[j].cy) * 0.5,
-            bonus: 12,
-          });
+    // Primary cluster bounds & external fractal boundary segments
+    let pMinX = Infinity;
+    let pMaxX = -Infinity;
+    let pMinY = Infinity;
+    let pMaxY = -Infinity;
+    const primaryKeys = new Set(primary.map((s) => s.key));
+    const outerSegs = [];
+    for (const s of primary) {
+      const b = shapeBounds(s);
+      if (b.minX < pMinX) pMinX = b.minX;
+      if (b.maxX > pMaxX) pMaxX = b.maxX;
+      if (b.minY < pMinY) pMinY = b.minY;
+      if (b.maxY > pMaxY) pMaxY = b.maxY;
+      for (const edge of s.edges || []) {
+        if (!edge.neighborKey || !primaryKeys.has(edge.neighborKey)) {
+          const pts = edge.fPts || [edge.pA, edge.pB];
+          for (let k = 0; k < pts.length - 1; k++) {
+            outerSegs.push({ ax: pts[k].x, ay: pts[k].y, bx: pts[k + 1].x, by: pts[k + 1].y });
+          }
         }
       }
     }
-    let anchor = { x: primary[0].cx, y: primary[0].cy };
-    let bestScore = -Infinity;
-    for (const cand of candidates) {
-      if (!pointInShapes(cand.x, cand.y, primary)) continue;
-      const distToMean = Math.hypot(cand.x - meanX, cand.y - meanY);
-      const score = cand.bonus - distToMean * 0.12;
-      if (score > bestScore) {
-        bestScore = score;
-        anchor = { x: cand.x, y: cand.y };
-      }
-    }
 
-    // Subtle cartographic principal-axis slant for elongated multi-cell chains (clamped for crisp Chinese legibility)
-    let angleDeg = 0;
-    if (primary.length >= 2) {
+    const n = primary.length;
+    const meanX = primary.reduce((sum, s) => sum + s.cx, 0) / n;
+    const meanY = primary.reduce((sum, s) => sum + s.cy, 0) / n;
+
+    // Determine candidate tilt angle (horizontal 0° is always preferred; subtle tilt only for elongated 3+ cell strips)
+    const candidateAngles = [0];
+    if (n >= 3) {
       let cxx = 0;
       let cyy = 0;
       let cxy = 0;
@@ -1101,19 +1255,143 @@ export function computeJunAreas(layout, tasks = []) {
       const l1 = (trace + disc) * 0.5;
       const l2 = Math.max(1, (trace - disc) * 0.5);
       const elongation = Math.sqrt(l1 / l2);
-      if (elongation >= 1.45) {
+      if (elongation >= 1.55) {
         let deg = (0.5 * Math.atan2(2 * cxy, cxx - cyy) * 180) / Math.PI;
         if (deg > 90) deg -= 180;
         if (deg < -90) deg += 180;
-        if (Math.abs(deg) <= 32) {
-          angleDeg = Math.max(-14, Math.min(14, Math.round(deg * 0.55)));
+        if (Math.abs(deg) <= 26) {
+          const gentle = Math.max(-12, Math.min(12, Math.round(deg * 0.48)));
+          if (Math.abs(gentle) >= 4) candidateAngles.push(gentle);
         }
       }
     }
 
-    const n = primary.length;
-    const fontSize = n <= 1 ? 17.5 : n === 2 ? 21 : n === 3 ? 24 : Math.min(30, Math.round(22 + Math.sqrt(n) * 2.8));
-    const maxUnitsPerLine = n <= 1 ? 7.2 : n === 2 ? 9.2 : n === 3 ? 10.5 : 11.5;
+    // Build interior candidates: dense 9x9 grid across primary bbox + cell centers + adjacent cell midpoints + mean
+    const rawCandidates = [{ x: meanX, y: meanY }];
+    for (let i = 0; i < n; i++) {
+      rawCandidates.push({ x: primary[i].cx, y: primary[i].cy });
+      for (let j = i + 1; j < n; j++) {
+        if (hexDist(primary[i], primary[j]) <= 1) {
+          rawCandidates.push({
+            x: (primary[i].cx + primary[j].cx) * 0.5,
+            y: (primary[i].cy + primary[j].cy) * 0.5,
+          });
+        }
+      }
+    }
+    const gridSteps = n <= 1 ? 7 : 9;
+    for (let gy = 1; gy < gridSteps; gy++) {
+      const y = pMinY + ((pMaxY - pMinY) * gy) / gridSteps;
+      for (let gx = 1; gx < gridSteps; gx++) {
+        const x = pMinX + ((pMaxX - pMinX) * gx) / gridSteps;
+        rawCandidates.push({ x, y });
+      }
+    }
+
+    // Keep strictly interior candidates with their exact Pole-of-Inaccessibility boundary distance
+    const interior = [];
+    for (const c of rawCandidates) {
+      if (!pointInShapes(c.x, c.y, primary)) continue;
+      const dEdge = outerSegs.length ? distToBoundary(c.x, c.y, outerSegs) : 40;
+      interior.push({ x: c.x, y: c.y, dEdge });
+    }
+    if (!interior.length) interior.push({ x: primary[0].cx, y: primary[0].cy, dEdge: 20 });
+
+    // Select top interior candidates (highest boundary clearance + horizontal slice centers) for inscribed-box scoring
+    interior.sort((a, b) => b.dEdge - a.dEdge);
+    const shortlist = interior.slice(0, 20);
+    // Refine top 6 poles by recentering each within its own horizontal & vertical polygon slice
+    const refined = [...shortlist];
+    for (let i = 0; i < Math.min(6, shortlist.length); i++) {
+      const p = shortlist[i];
+      const cav = measureCavity(p.x, p.y, primary, 0);
+      const rx = p.x + (cav.right - cav.left) * 0.45;
+      const ry = p.y + (cav.down - cav.up) * 0.3;
+      if (pointInShapes(rx, ry, primary)) {
+        refined.push({ x: rx, y: ry, dEdge: outerSegs.length ? distToBoundary(rx, ry, outerSegs) : 40 });
+      }
+    }
+
+    const estHalfW = n <= 1 ? 52 : n === 2 ? 64 : Math.min(92, 58 + n * 8);
+    const estHalfH = n <= 1 ? 24 : n === 2 ? 32 : 36;
+
+    let best = {
+      x: refined[0].x,
+      y: refined[0].y,
+      angleDeg: 0,
+      cavity: measureCavity(refined[0].x, refined[0].y, primary, 0),
+      score: -Infinity,
+      rect: null,
+    };
+
+    for (const cand of refined) {
+      for (const deg of candidateAngles) {
+        const rad = (deg * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const cav = measureCavity(cand.x, cand.y, primary, rad);
+
+        // Evaluate 9 sample points on the candidate label box against the ACTUAL fractal polygon
+        let insideScore = 0;
+        for (const fy of [-0.95, 0, 0.95]) {
+          for (const fx of [-0.95, 0, 0.95]) {
+            const lx = fx * estHalfW;
+            const ly = fy * estHalfH;
+            const wx = cand.x + lx * cos - ly * sin;
+            const wy = cand.y + lx * sin + ly * cos;
+            const weight = fx === 0 && fy === 0 ? 1.8 : fy === 0 ? 1.35 : 1.0;
+            if (pointInShapes(wx, wy, primary)) {
+              const ptClear = outerSegs.length ? Math.min(28, distToBoundary(wx, wy, outerSegs)) : 16;
+              insideScore += (34 + ptClear * 0.65) * weight;
+            } else {
+              insideScore -= 58 * weight;
+            }
+          }
+        }
+
+        // Axis-aligned bounding box of candidate label for obstacle/capital/neighbor repulsion
+        const absCos = Math.abs(cos);
+        const absSin = Math.abs(sin);
+        const bbW = estHalfW * absCos + estHalfH * absSin;
+        const bbH = estHalfW * absSin + estHalfH * absCos;
+        const candRect = {
+          minX: cand.x - bbW,
+          maxX: cand.x + bbW,
+          minY: cand.y - bbH,
+          maxY: cand.y + bbH,
+        };
+
+        let obstaclePenalty = 0;
+        for (const capRect of capitalObstacles) {
+          const ov = rectOverlapArea(candRect, capRect);
+          if (ov > 0) obstaclePenalty += 220 + ov * 0.08;
+        }
+        for (const otherRect of placedLabelRects) {
+          const ov = rectOverlapArea(candRect, otherRect);
+          if (ov > 0) obstaclePenalty += 130 + ov * 0.05;
+        }
+
+        const cavityScore =
+          cand.dEdge * 2.1 +
+          Math.min(estHalfW * 1.15, cav.balancedHalfW) * 1.55 +
+          Math.min(estHalfH * 1.15, cav.balancedHalfH) * 1.25;
+        const centerTieBreak = -Math.hypot(cand.x - meanX, cand.y - meanY) * 0.06;
+        // Slightly prefer crisp horizontal reading unless tilt gives a substantial clearance gain
+        const tiltBias = deg === 0 ? 12 : 0;
+
+        const score = insideScore + cavityScore + centerTieBreak + tiltBias - obstaclePenalty;
+        if (score > best.score) {
+          best = { x: cand.x, y: cand.y, angleDeg: deg, cavity: cav, score, rect: candRect };
+        }
+      }
+    }
+
+    if (best.rect) placedLabelRects.push(best.rect);
+
+    const inscribedW = Math.max(88, Math.min(best.cavity.balancedHalfW * 2, best.cavity.spanW * 0.92));
+    const inscribedH = Math.max(52, Math.min(best.cavity.balancedHalfH * 2, best.cavity.spanH * 0.92));
+    const fontSize = n <= 1 ? 16 : n === 2 ? 19 : n === 3 ? 22 : Math.min(26, Math.round(20 + Math.sqrt(n) * 2.2));
+    const maxUnitsPerLine = n <= 1 ? 6.8 : n === 2 ? 8.2 : n === 3 ? 9.6 : 10.8;
 
     let beaconCount = 0;
     let marchingCount = 0;
@@ -1158,11 +1436,13 @@ export function computeJunAreas(layout, tasks = []) {
       isChain: taskList.length > 1,
       tasks: taskList,
       cellCount: shapes.length,
-      cx: anchor.x,
-      cy: anchor.y,
-      angleDeg,
+      cx: best.x,
+      cy: best.y,
+      angleDeg: best.angleDeg,
       fontSize,
       maxUnitsPerLine,
+      inscribedW,
+      inscribedH,
       bounds: { minX, maxX, minY, maxY, width: Math.max(80, maxX - minX), height: Math.max(80, maxY - minY) },
       counts: {
         total: taskList.length,
@@ -1180,6 +1460,122 @@ export function computeJunAreas(layout, tasks = []) {
   }
 
   return result;
+}
+
+/**
+ * Compute non-overlapping exterior fog anchors for every Province Banner (州印铭牌).
+ * Prefers classic top-center above each province when that space is open fog, and automatically
+ * moves interior-bordering provinces (e.g. southern states) to their cleanest exterior coastline
+ * so banners never cover neighboring provinces' territory or requirement labels at any zoom level.
+ */
+export function computeProvinceBannerAnchors(layout, provinces = []) {
+  const out = new Map();
+  if (!layout?.coords || !layout?.borders?.byProv || !provinces?.length) return out;
+
+  const allOccupied = [...layout.coords.values()];
+  const byProv = layout.borders.byProv;
+
+  // Order northernmost provinces first so upper states naturally claim top-center first.
+  const ordered = [...provinces]
+    .filter((p) => byProv.get(p.id)?.xs?.length)
+    .sort((a, b) => (byProv.get(a.id)?.topY ?? 0) - (byProv.get(b.id)?.topY ?? 0));
+
+  const placedRects = [];
+  // Evaluate clearance at a zoomed-out reference scale (0.62) so banners never collide even in overview mode.
+  const refScale = bannerCounterScale(0.62);
+
+  for (const prov of ordered) {
+    const pb = byProv.get(prov.id);
+    const provShapes = allOccupied.filter((s) => s.provinceId === prov.id);
+    if (!provShapes.length) continue;
+
+    const avgX = pb.xs.reduce((sum, v) => sum + v, 0) / pb.xs.length;
+    const avgY = pb.ys.reduce((sum, v) => sum + v, 0) / pb.ys.length;
+    const labelText = prov.name.length > 9 ? prov.name.slice(0, 8) + "…州" : `${prov.name}州`;
+    const bw = Math.max(126, Math.min(200, labelText.length * 12.5 + 48));
+    const bh = 30;
+
+    // Candidate 1: classic top-center above the northern coastline
+    const candidates = [{ x: avgX, y: pb.topY, ox: 0, oy: -24, prefBonus: 58 }];
+
+    // Candidate 2+: outward normals along every fog-facing coastline edge of this province
+    for (const s of provShapes) {
+      for (const edge of s.edges || []) {
+        if (edge.neighborKey && layout.occupied?.has(edge.neighborKey)) continue;
+        const mx = (edge.pA.x + edge.pB.x) * 0.5;
+        const my = (edge.pA.y + edge.pB.y) * 0.5;
+        const ex = edge.pB.x - edge.pA.x;
+        const ey = edge.pB.y - edge.pA.y;
+        const len = Math.hypot(ex, ey);
+        if (len < 16) continue;
+        // Pick the normal pointing outward from the cell center
+        let nx = -ey / len;
+        let ny = ex / len;
+        if (nx * (mx - s.cx) + ny * (my - s.cy) < 0) {
+          nx = -nx;
+          ny = -ny;
+        }
+        // Only consider edges genuinely opening into empty fog
+        if (pointInShapes(mx + nx * 18, my + ny * 18, allOccupied)) continue;
+        const ox = nx * (bw * 0.44 + 14);
+        const oy = ny * (bh * 0.6 + 14);
+        // Slightly prefer upper/outer coasts over bottom-most edges
+        const northBias = (avgY - my) * 0.08 - Math.abs(mx - avgX) * 0.03;
+        candidates.push({ x: mx, y: my, ox, oy, prefBonus: northBias });
+      }
+    }
+
+    let best = { x: avgX, y: pb.topY, ox: 0, oy: -24, score: -Infinity, rect: null };
+
+    for (const c of candidates) {
+      let score = c.prefBonus;
+      let worstRect = null;
+      // Check both normal (1.0) and zoomed-out (refScale) sizes so banner stays clear across zoom levels
+      for (const sc of [1, refScale]) {
+        const cx = c.x + c.ox * sc;
+        const cy = c.y + c.oy * sc;
+        const hw = (bw * 0.52) * sc;
+        const hh = (bh * 0.56) * sc;
+        const rect = { minX: cx - hw, maxX: cx + hw, minY: cy - hh, maxY: cy + hh };
+        if (sc === refScale) worstRect = rect;
+
+        // Check 6 perimeter + center points of the banner pill against ALL occupied territories
+        const pts = [
+          [cx, cy],
+          [cx - hw * 0.9, cy],
+          [cx + hw * 0.9, cy],
+          [cx - hw * 0.75, cy - hh * 0.8],
+          [cx + hw * 0.75, cy - hh * 0.8],
+          [cx, cy + hh * 0.85],
+        ];
+        for (const [px, py] of pts) {
+          if (pointInShapes(px, py, allOccupied)) {
+            score -= sc === 1 ? 320 : 190;
+          }
+        }
+        for (const other of placedRects) {
+          const ov = rectOverlapArea(rect, other);
+          if (ov > 0) score -= 280 + ov * 0.08;
+        }
+      }
+
+      if (score > best.score) {
+        best = { x: c.x, y: c.y, ox: c.ox, oy: c.oy, score, rect: worstRect };
+      }
+    }
+
+    if (best.rect) placedRects.push(best.rect);
+    out.set(prov.id, {
+      x: best.x,
+      y: best.y,
+      ox: Number(best.ox.toFixed(1)),
+      oy: Number(best.oy.toFixed(1)),
+      bw,
+      labelText,
+    });
+  }
+
+  return out;
 }
 
 export function classifyGroupBorders(provinces, occupied, coords) {

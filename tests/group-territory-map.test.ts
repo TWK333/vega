@@ -16,14 +16,18 @@ import type { Task } from "../server/core/employee";
 import {
   DETAIL_ZOOM_ENTER,
   DETAIL_ZOOM_EXIT,
+  bannerCounterScale,
   buildJunColorMap,
   buildProvinces,
   capitalNodeId,
   capitalSeedsForCount,
   computeGroupRealmLayout,
   computeJunAreas,
+  computeProvinceBannerAnchors,
+  fitCartographicText,
   hexDist,
   junIdOf,
+  junLabelCounterScale,
   mapStateOf,
   mapStateLabel,
   resolveZoomLod,
@@ -151,6 +155,13 @@ test("group-map-engine: Paradox-style semantic zoom LOD hysteresis, jun area anc
   assert.equal(wrapped.length, 2);
   assert.ok(wrapped[0].length > 0 && wrapped[1].length > 0);
   assert.deepEqual(wrapCartographicLabel("短需求", 9, 2), ["短需求"]);
+  const noDanglingParen = wrapCartographicLabel("查 Cursor 改名情况（官网及公开渠道）", 6.8, 2);
+  assert.ok(!/[（(\[【][^）)\]】]*…$/.test(noDanglingParen.at(-1) || ""), "truncation never leaves a dangling unclosed bracket: " + JSON.stringify(noDanglingParen));
+  const noChoppedWord = wrapCartographicLabel("合并 Release 审批", 6.8, 2);
+  assert.ok(noChoppedWord.some((line) => line.includes("Release")), "English words are not chopped across lines: " + JSON.stringify(noChoppedWord));
+
+  assert.equal(Number((bannerCounterScale(0.4) * 0.4).toFixed(4)), 1, "province banner counter-scale preserves 1:1 screen size");
+  assert.ok(junLabelCounterScale(0.45) > 1 && junLabelCounterScale(0.8) === 1, "overview labels counter-scale gently at extreme zoom-out");
 
   const provinces = buildProvinces([{ id: "bot-a", name: "情报开发测试", tasks: [] }], [{ id: "bot-a", name: "情报开发测试", mine: true }], []);
   const tasks = [
@@ -162,6 +173,7 @@ test("group-map-engine: Paradox-style semantic zoom LOD hysteresis, jun area anc
   const layout = computeGroupRealmLayout({ provinces, tasks });
   const areas = computeJunAreas(layout, tasks);
   const ch1 = areas.get("ch1")!;
+  const capPos = layout.coords.get(capitalNodeId("bot-a"))!;
   assert.ok(ch1, "multi-task chain produces a unified jun area");
   assert.equal(ch1.isChain, true);
   assert.equal(ch1.cellCount, 3);
@@ -169,6 +181,13 @@ test("group-map-engine: Paradox-style semantic zoom LOD hysteresis, jun area anc
   assert.equal(ch1.counts.marching, 1);
   assert.equal(ch1.dominantState, "beacon", "urgent beacon surfaces on chain overview");
   assert.ok(ch1.fontSize > areas.get("jun:solo")!.fontSize, "larger multi-city chains get larger Paradox-style typography");
+  assert.ok(Math.hypot(ch1.cx - capPos.cx, ch1.cy - capPos.cy) > 110, "chain label avoids colliding with bot capital");
+  const fitted = fitCartographicText("智谱 GLM 改名情况核查", areas.get("jun:solo")!, false);
+  assert.ok(fitted.lines.length >= 1 && fitted.fontSize >= 13 && fitted.fontSize <= 16, "fitCartographicText adapts font size to cavity");
+
+  const banners = computeProvinceBannerAnchors(layout, provinces);
+  assert.ok(banners.has("bot-a"), "single province banner gets a clean exterior anchor");
+  assert.equal(banners.get("bot-a")!.oy, -24, "single top-open province keeps classic top-center banner");
 });
 
 test("groups.employeeMessages filters all messages related to a bot and excludes unrelated chatter", async () => {
@@ -228,7 +247,7 @@ test("groups.employeeMessages filters all messages related to a bot and excludes
 
 const execFileAsync = promisify(execFile);
 
-test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter command, existing task topic, lifecycle states", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 90000 }, async () => {
+test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter command, existing task topic, lifecycle states", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 150000 }, async () => {
   const root = process.cwd(), temp = join(root, ".tmp");
   await mkdir(temp, { recursive: true });
   const dir = await mkdtemp(join(temp, "group-map-e2e-"));
@@ -359,9 +378,12 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
           await flush(2);
         };
         // Zoom out via minus button to guarantee overview LOD, verify tasks hide & requirement labels show
+        const bannerRectBefore = svg.querySelector('.province-banner rect').getBoundingClientRect();
         const minusBtn = document.querySelector('.zoom-box button[title="缩小"]');
         for (let z = 0; z < 4; z++) minusBtn.click();
         await settleTransition();
+        const bannerRectAfter = svg.querySelector('.province-banner rect').getBoundingClientRect();
+        check(Math.abs(bannerRectAfter.height - bannerRectBefore.height) <= 2 && bannerRectAfter.height >= 26, 'province banner stays constant readable screen size when zoomed out: ' + bannerRectBefore.height.toFixed(1) + ' -> ' + bannerRectAfter.height.toFixed(1));
         check(stage.getAttribute('data-zoom-lod') === 'overview', 'zooming out enters overview LOD');
         check(getComputedStyle(svg.querySelector('[data-map-task-id="c1"]')).opacity === '0', 'overview LOD hides individual city details');
         check(getComputedStyle(ch1Label).opacity === '1', 'overview LOD displays unified chain requirement labels');

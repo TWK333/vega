@@ -10,21 +10,24 @@ import {
   DETAIL_ZOOM_ENTER,
   SQUARE_SIZE,
   LIFECYCLE_TERRITORY_TINTS,
+  bannerCounterScale,
   buildJunColorMap,
   buildProvinces,
   capitalNodeId,
   computeGroupRealmLayout,
   computeJunAreas,
+  computeProvinceBannerAnchors,
+  fitCartographicText,
   hash2,
   indexJigsawCoverage,
   joint,
   junIdOf,
+  junLabelCounterScale,
   mapEdgeLabel,
   mapStateLabel,
   mapStateOf,
   pieceOutline,
   resolveZoomLod,
-  wrapCartographicLabel,
 } from "./group-map-engine.js";
 
 const props = defineProps({
@@ -88,6 +91,8 @@ let inertiaRaf = 0;
 let wheelCommitTimer = 0;
 let cachedWorldRoot = null;
 let cachedSquareCuts = null;
+let cachedBannerScalers = [];
+let cachedJunScalers = [];
 let cachedSeamBounds = null; // { seed, x0, x1, y0, y1 }
 let hasFittedOnce = false;
 let hasPlayedEntrance = false;
@@ -124,7 +129,7 @@ function svgSnapshotStyles(mode, lod = zoomLod.value) {
     .region-tile.dimmed, .city-hit.dimmed, .capital-hit.dimmed, .jun-label-hit.dimmed { opacity: 0.2; }
     .region-tile.tile-cancelled { opacity: 0.72; }
     .city-hit.city-cancelled { opacity: 0.78; }
-    ${overview ? `.city-hit, .road-detail { opacity: 0 !important; } .xian-seam { opacity: 0.16; } .jun-label-hit { opacity: 1; }` : `.jun-label-hit { opacity: 0 !important; }`}
+    ${overview ? `.city-hit, .road-detail { opacity: 0 !important; } .xian-seam { opacity: 0.14; } .terrain-inset { opacity: 0.32; } .jun-label-hit { opacity: 1; }` : `.jun-label-hit { opacity: 0 !important; }`}
     .jun-rename-btn { opacity: 0; }
     .jun-inner-ribbon { fill: none; stroke-width: 11; stroke-linejoin: round; stroke-linecap: round; opacity: 0.24; }
     .zhou-inner-ribbon { fill: none; stroke-width: 22; stroke-linejoin: round; stroke-linecap: round; opacity: 0.26; }
@@ -312,11 +317,14 @@ function collectEntrancePieces(pieces, layout, seedOffset) {
       coverBox(pos.cx - 88, pos.cy - 44, pos.cx + 88, pos.cy + 66);
     }
   }
-  if (layout?.borders?.byProv) {
-    for (const pb of layout.borders.byProv.values()) {
-      if (!pb?.xs?.length) continue;
-      const avgX = pb.xs.reduce((s, v) => s + v, 0) / pb.xs.length;
-      coverBox(avgX - 108, pb.topY - 42, avgX + 108, pb.topY + 4);
+  if (layout?.bannerAnchors) {
+    const bScale = bannerCounterScale(cam.scale);
+    for (const a of layout.bannerAnchors.values()) {
+      const cx = a.x + a.ox * bScale;
+      const cy = a.y + a.oy * bScale;
+      const hw = (a.bw * 0.55) * bScale;
+      const hh = 22 * bScale;
+      coverBox(cx - hw, cy - hh, cx + hw, cy + hh);
     }
   }
   return [...byKey.values()];
@@ -738,6 +746,24 @@ function syncZoomLod() {
   }
 }
 
+/** Keep province banners at constant crisp screen size and keep overview labels legible when zoomed out. */
+function syncZoomCompensation(scale = cam.scale) {
+  const bScale = bannerCounterScale(scale).toFixed(4);
+  for (const entry of cachedBannerScalers) {
+    if (entry.el.isConnected) {
+      entry.el.setAttribute("transform", `scale(${bScale}) translate(${entry.ox}, ${entry.oy})`);
+    }
+  }
+  const jScale = junLabelCounterScale(scale).toFixed(4);
+  for (const entry of cachedJunScalers) {
+    if (!entry.el.isConnected) continue;
+    entry.el.setAttribute(
+      "transform",
+      entry.angleDeg ? `scale(${jScale}) rotate(${entry.angleDeg})` : `scale(${jScale})`,
+    );
+  }
+}
+
 /** Commit camera into SVG #worldRoot and reset GPU pan-layer to identity (crisp vector rendering at rest). */
 function applyTransform(updateSeams = true) {
   syncZoomLod();
@@ -752,6 +778,7 @@ function applyTransform(updateSeams = true) {
   committedCam.x = cam.x;
   committedCam.y = cam.y;
   committedCam.scale = cam.scale;
+  syncZoomCompensation(cam.scale);
   if (panLayerEl.value) panLayerEl.value.style.transform = "translate3d(0px, 0px, 0px)";
   if (updateSeams && showCuts.value) {
     const cuts = cachedSquareCuts?.isConnected ? cachedSquareCuts : svgEl.value?.querySelector("#squareCuts");
@@ -790,6 +817,7 @@ function applyGestureTransform() {
     applyTransform(true);
     return;
   }
+  if (Math.abs(ds - 1) >= 0.0005) syncZoomCompensation(cam.scale);
   layer.style.transform =
     Math.abs(ds - 1) < 0.0005
       ? `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0)`
@@ -1306,12 +1334,16 @@ function renderWorld({ refit = false } = {}) {
   svg.appendChild(root);
   cachedWorldRoot = root;
   cachedSquareCuts = null;
+  cachedBannerScalers = [];
+  cachedJunScalers = [];
   cachedSeamBounds = null;
   hoveredNodeId = "";
   hoveredNodes = { tiles: new Map(), hits: new Map() };
   hoveredJunId = "";
   hoveredJuns = { tiles: new Map(), labels: new Map() };
   const junAreas = computeJunAreas(layout, taskList);
+  const bannerAnchors = computeProvinceBannerAnchors(layout, provList);
+  layout.bannerAnchors = bannerAnchors;
 
   if (refit || !hasFittedOnce) {
     hasFittedOnce = true;
@@ -1608,24 +1640,28 @@ function renderWorld({ refit = false } = {}) {
     borderLayer.appendChild(svgNode("path", { d: interD, class: "zhou-interstate-dots" }));
   }
 
-  // Province Banners (州印铭牌 — clickable to focus that bot; appended after labels so banners stay crisp on top)
+  // Province Banners (州印铭牌 — constant screen size regardless of map zoom, placed in open coastal fog)
   const provinceBannerLayer = svgNode("g", { id: "province-banners", "data-layer": "content" });
+  const initBannerScale = bannerCounterScale(cam.scale).toFixed(4);
   for (const prov of provList) {
-    const pb = byProv.get(prov.id);
-    if (!pb || !pb.xs.length) continue;
+    const anchor = bannerAnchors.get(prov.id);
+    if (!anchor) continue;
     const pal = prov[mode];
-    const avgX = pb.xs.reduce((s, v) => s + v, 0) / pb.xs.length;
-    const labelText = prov.name.length > 9 ? prov.name.slice(0, 8) + "…州" : `${prov.name}州`;
-    const bw = Math.max(126, Math.min(200, labelText.length * 12.5 + 48));
+    const { x: bx, y: by, ox, oy, bw, labelText } = anchor;
     const isFocusedBot = props.focusedBotId === prov.id;
-    const by = pb.topY - 22;
 
     const g = svgNode("g", {
-      transform: `translate(${avgX.toFixed(1)}, ${by.toFixed(1)})`,
+      transform: `translate(${bx.toFixed(1)}, ${by.toFixed(1)})`,
       class: `province-banner ${isFocusedBot ? "focused" : ""}`,
+      "data-province-banner-id": prov.id,
       style: "cursor:pointer",
     });
-    g.appendChild(
+    const scaler = svgNode("g", {
+      class: "banner-scaler",
+      transform: `scale(${initBannerScale}) translate(${ox}, ${oy})`,
+    });
+    cachedBannerScalers.push({ el: scaler, ox, oy });
+    scaler.appendChild(
       svgNode("rect", {
         x: -bw / 2,
         y: -15,
@@ -1641,8 +1677,8 @@ function renderWorld({ refit = false } = {}) {
         "stroke-width": isFocusedBot ? 2.6 : 2,
       }),
     );
-    g.appendChild(svgNode("circle", { cx: -bw / 2 + 18, cy: 0, r: 9.5, fill: isFocusedBot ? "#ffffff" : pal.crest }));
-    g.appendChild(
+    scaler.appendChild(svgNode("circle", { cx: -bw / 2 + 18, cy: 0, r: 9.5, fill: isFocusedBot ? "#ffffff" : pal.crest }));
+    scaler.appendChild(
       svgNode(
         "text",
         {
@@ -1669,6 +1705,7 @@ function renderWorld({ refit = false } = {}) {
         labelText,
       ),
     );
+    g.appendChild(scaler);
     g.addEventListener("click", () => selectBot(prov.id));
     g.addEventListener("mouseenter", (e) => showCapitalTooltip(prov, tasksByProv.get(prov.id) || [], e));
     g.addEventListener("mousemove", moveTooltip);
@@ -1949,7 +1986,7 @@ function renderWorld({ refit = false } = {}) {
         capTitle,
       ),
     );
-    g.appendChild(
+    scaler.appendChild(
       svgNode(
         "text",
         {
@@ -2329,18 +2366,20 @@ function renderWorld({ refit = false } = {}) {
 
   // Layer 7: Paradox-Style Cartographic Requirement Labels (visible when zoomed out in Overview LOD)
   const junLabelLayer = svgNode("g", { id: "jun-labels", "data-layer": "content" });
+  const initJunScale = junLabelCounterScale(cam.scale).toFixed(4);
   for (const [jid, area] of junAreas.entries()) {
     const prov = provById.get(area.provinceId);
     const jPal = junColors.get(jid)?.[mode];
     if (!jPal) continue;
     const meta = junMetaById.value.get(jid);
     const title = meta?.title || area.tasks[0]?.fullTitle || "";
-    const lines = wrapCartographicLabel(title, area.maxUnitsPerLine, 2);
+    const st = area.dominantState;
+    const showBadge = area.isChain || ["beacon", "marching", "failed", "sealed", "stopped"].includes(st);
+    const { lines, fontSize } = fitCartographicText(title, area, showBadge);
     if (!lines.length) continue;
 
     const anyMatch = area.tasks.some((t) => matchesFilter(t));
     const dimmed = !anyMatch;
-    const st = area.dominantState;
     const isMutedState = st === "sealed" || st === "cancelled" || st === "stopped";
     const textFill = isMutedState
       ? mode === "dark"
@@ -2349,7 +2388,7 @@ function renderWorld({ refit = false } = {}) {
       : mode === "dark"
         ? "#f8fafc"
         : jPal.label;
-    const haloStroke = mode === "dark" ? "rgba(11, 17, 28, 0.94)" : "rgba(255, 255, 255, 0.94)";
+    const haloStroke = mode === "dark" ? "rgba(11, 17, 28, 0.9)" : "rgba(255, 255, 255, 0.9)";
 
     const g = svgNode("g", {
       transform: `translate(${area.cx.toFixed(1)}, ${area.cy.toFixed(1)})`,
@@ -2359,12 +2398,17 @@ function renderWorld({ refit = false } = {}) {
     });
     hoveredJuns.labels.set(jid, g);
 
-    const rotG = area.angleDeg ? svgNode("g", { transform: `rotate(${area.angleDeg})` }) : g;
-    if (rotG !== g) g.appendChild(rotG);
+    const rotG = svgNode("g", {
+      class: "jun-label-scaler",
+      transform: area.angleDeg ? `scale(${initJunScale}) rotate(${area.angleDeg})` : `scale(${initJunScale})`,
+    });
+    cachedJunScalers.push({ el: rotG, angleDeg: area.angleDeg || 0 });
+    g.appendChild(rotG);
 
-    const lineHeight = area.fontSize * 1.18;
+    const lineHeight = fontSize * 1.22;
     const totalTextH = lines.length * lineHeight;
-    const firstY = -totalTextH / 2 + area.fontSize * 0.82 - (area.isChain || st === "beacon" || st === "marching" ? 7 : 0);
+    const blockOffsetY = showBadge ? -10 : 0;
+    const firstY = -totalTextH / 2 + fontSize * 0.84 + blockOffsetY;
 
     for (let i = 0; i < lines.length; i++) {
       const y = firstY + i * lineHeight;
@@ -2378,12 +2422,12 @@ function renderWorld({ refit = false } = {}) {
             class: "jun-title-text",
             fill: textFill,
             stroke: haloStroke,
-            "stroke-width": (area.fontSize * 0.24).toFixed(1),
+            "stroke-width": (fontSize * 0.17).toFixed(1),
             "stroke-linejoin": "round",
             "paint-order": "stroke fill",
-            "font-size": area.fontSize,
+            "font-size": fontSize,
             "font-weight": area.isChain ? 800 : 700,
-            "letter-spacing": area.isChain ? "0.05em" : "0.02em",
+            "letter-spacing": area.isChain ? "0.03em" : "0.01em",
             ...(st === "cancelled" ? { "text-decoration": "line-through" } : {}),
           },
           lines[i],
@@ -2392,12 +2436,11 @@ function renderWorld({ refit = false } = {}) {
     }
 
     // Compact cartographic status / city-count pill under multi-task chains or active/urgent single tasks
-    const showBadge = area.isChain || ["beacon", "marching", "failed", "sealed", "stopped"].includes(st);
-    const badgeY = firstY + (lines.length - 1) * lineHeight + Math.round(area.fontSize * 0.65) + 12;
+    const badgeY = firstY + (lines.length - 1) * lineHeight + Math.round(fontSize * 0.45) + 12;
     const canRename = Boolean(meta?.controllableTask && props.renameChain);
     if (showBadge) {
       let badgeText = "";
-      let badgeBg = mode === "dark" ? "rgba(15, 23, 42, 0.88)" : "rgba(255, 255, 255, 0.92)";
+      let badgeBg = mode === "dark" ? "rgba(15, 23, 42, 0.86)" : "rgba(255, 255, 255, 0.9)";
       let badgeStroke = jPal.stroke;
       let badgeColor = mode === "dark" ? "#e2e8f0" : jPal.label;
 
@@ -2418,20 +2461,23 @@ function renderWorld({ refit = false } = {}) {
         badgeColor = "#ffffff";
       } else if (st === "sealed") {
         badgeText = area.isChain ? `封存 · ${area.counts.total} 城` : "已封存";
-        badgeBg = mode === "dark" ? "rgba(30, 41, 59, 0.92)" : "#e2e8f0";
+        badgeBg = mode === "dark" ? "rgba(30, 41, 59, 0.9)" : "#e2e8f0";
         badgeStroke = "#64748b";
         badgeColor = mode === "dark" ? "#cbd5e1" : "#334155";
       } else if (st === "stopped") {
         badgeText = area.isChain ? `已停止 · ${area.counts.total} 城` : "已停止";
-        badgeBg = mode === "dark" ? "rgba(30, 41, 59, 0.9)" : "#f1f5f9";
+        badgeBg = mode === "dark" ? "rgba(30, 41, 59, 0.88)" : "#f1f5f9";
         badgeStroke = "#64748b";
         badgeColor = mode === "dark" ? "#cbd5e1" : "#475569";
       } else if (area.isChain) {
-        badgeText = `${area.counts.total} 城 · 点击放大`;
+        badgeText =
+          area.counts.captured > 0 && area.counts.captured < area.counts.total
+            ? `${area.counts.captured}/${area.counts.total} 城`
+            : `${area.counts.total} 城`;
       }
 
-      const bw = Math.max(66, badgeText.length * 10.2 + 22);
-      const bh = 22;
+      const bw = Math.max(46, badgeText.length * 9.4 + 18);
+      const bh = 19;
       const badgeG = svgNode("g", { transform: `translate(0, ${badgeY.toFixed(1)})`, class: "jun-meta-pill" });
       badgeG.appendChild(
         svgNode("rect", {
@@ -2442,7 +2488,7 @@ function renderWorld({ refit = false } = {}) {
           rx: bh / 2,
           fill: badgeBg,
           stroke: badgeStroke,
-          "stroke-width": 1.4,
+          "stroke-width": 1.25,
         }),
       );
       badgeG.appendChild(
@@ -2450,17 +2496,17 @@ function renderWorld({ refit = false } = {}) {
           "text",
           {
             x: 0,
-            y: 4,
+            y: 3.5,
             "text-anchor": "middle",
             fill: badgeColor,
-            "font-size": 11,
+            "font-size": 10,
             "font-weight": 800,
           },
           badgeText,
         ),
       );
       if (canRename) {
-        const editX = bw / 2 + 15;
+        const editX = bw / 2 + 13;
         const editG = svgNode("g", {
           transform: `translate(${editX.toFixed(1)}, 0)`,
           class: "jun-rename-btn",
@@ -2470,16 +2516,16 @@ function renderWorld({ refit = false } = {}) {
           svgNode("circle", {
             cx: 0,
             cy: 0,
-            r: 11,
+            r: 9.5,
             fill: mode === "dark" ? "rgba(15, 23, 42, 0.94)" : "rgba(255, 255, 255, 0.96)",
             stroke: jPal.stroke,
-            "stroke-width": 1.3,
+            "stroke-width": 1.2,
           }),
         );
         editG.appendChild(
           svgNode(
             "text",
-            { x: 0, y: 3.8, "text-anchor": "middle", fill: jPal.label, "font-size": 11, "font-weight": 800 },
+            { x: 0, y: 3.4, "text-anchor": "middle", fill: jPal.label, "font-size": 10, "font-weight": 800 },
             "✎",
           ),
         );
@@ -2510,6 +2556,7 @@ function renderWorld({ refit = false } = {}) {
   }
   root.appendChild(junLabelLayer);
   root.appendChild(provinceBannerLayer);
+  syncZoomCompensation(cam.scale);
 }
 
 function diffAndRender(refit = false) {
@@ -3712,7 +3759,8 @@ onBeforeUnmount(() => {
 .realm-stage :deep(.jun-label-hit.is-hovered .jun-title-text) { filter: brightness(1.06); }
 .realm-stage[data-zoom-lod="overview"] :deep(.city-hit) { opacity: 0 !important; pointer-events: none; }
 .realm-stage[data-zoom-lod="overview"] :deep(.road-detail) { opacity: 0 !important; pointer-events: none; }
-.realm-stage[data-zoom-lod="overview"] :deep(.xian-seam) { opacity: 0.16; }
+.realm-stage[data-zoom-lod="overview"] :deep(.xian-seam) { opacity: 0.14; }
+.realm-stage[data-zoom-lod="overview"] :deep(.terrain-inset) { opacity: 0.32; transition: opacity 0.18s ease; }
 .realm-stage[data-zoom-lod="detail"] :deep(.jun-label-hit) { opacity: 0 !important; pointer-events: none; }
 .realm-stage :deep(.city-hit.city-cancelled) { opacity: 0.78; }
 .realm-stage :deep(.city-hit:hover .city-castle),
