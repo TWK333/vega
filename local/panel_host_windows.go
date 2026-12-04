@@ -35,8 +35,10 @@ func panelWindowMessage(text string) {
 	switch text {
 	case "vega-window:app-ready":
 		panelCurrentURL = "http://" + localAddress + "/"
+		panelLoaded = true
 	case "vega-window:settings-open":
 		panelCurrentURL = "http://" + localAddress + "/config/"
+		panelLoaded = true
 	case "vega-window:theme-dark", "vega-window:theme-light":
 		dark := int32(0)
 		color := edge.COREWEBVIEW2_COLOR{A: 255, R: 255, G: 255, B: 255}
@@ -63,7 +65,10 @@ var panelHost struct {
 }
 
 // panelCurrentURL WebView2 当前加载的页面（翻页前比对，避免每次点开都重载）。
-var panelCurrentURL string
+var (
+	panelCurrentURL string
+	panelLoaded     bool
+)
 
 // panelMinMaxInfo 是 MINMAXINFO 的布局：五个 POINT，只有 MinTrackSize 用得上。
 type panelMinMaxInfo struct {
@@ -186,6 +191,16 @@ func panelCreateWindow(class chipWindowClass, x, y, width, height int32) (uintpt
 	return hwnd, last
 }
 
+func panelEmbedWebView(chromium *edge.Chromium, hwnd uintptr) (ok bool, recovered any) {
+	defer func() {
+		if r := recover(); r != nil {
+			ok = false
+			recovered = r
+		}
+	}()
+	return chromium.Embed(hwnd), nil
+}
+
 // panelHostStart 建窗 + 嵌 WebView2 + 载入页面，然后进入消息循环（阻塞到窗口销毁）。
 func panelHostStart(url string) bool {
 	runtime.LockOSThread()
@@ -209,6 +224,7 @@ func panelHostStart(url string) bool {
 	}
 	x, y, width, height := panelInitialFrame()
 	panelCurrentURL = url
+	panelLoaded = false
 	hwnd, last := panelCreateWindow(class, x, y, width, height)
 	if hwnd == 0 {
 		panelLog("建面板窗口失败：%v", last)
@@ -222,8 +238,12 @@ func panelHostStart(url string) bool {
 	chromium := edge.NewChromium()
 	chromium.DataPath = butterflyPanelDataDir() + `\webview`
 	chromium.MessageCallback = panelWindowMessage
-	if !chromium.Embed(hwnd) {
-		panelLog("WebView2 初始化失败")
+	if ok, recovered := panelEmbedWebView(chromium, hwnd); !ok {
+		if recovered != nil {
+			panelLog("WebView2 初始化异常：%v", recovered)
+		} else {
+			panelLog("WebView2 初始化失败")
+		}
 		_, _, _ = procChipDestroy.Call(hwnd)
 		return false
 	}

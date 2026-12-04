@@ -3,7 +3,10 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -24,14 +27,73 @@ func TestPanelWindowUsesNativeCaption(t *testing.T) {
 
 func TestPanelWindowMessageTracksAppAndSettingsURLs(t *testing.T) {
 	previous := panelCurrentURL
-	defer func() { panelCurrentURL = previous }()
+	previousLoaded := panelLoaded
+	defer func() {
+		panelCurrentURL = previous
+		panelLoaded = previousLoaded
+	}()
 	panelCurrentURL = "http://" + localAddress + "/config/fixture"
+	panelLoaded = false
 	panelWindowMessage("vega-window:app-ready")
-	if panelCurrentURL != "http://"+localAddress+"/" {
-		t.Fatalf("app-ready did not reset panelCurrentURL: got %q", panelCurrentURL)
+	if panelCurrentURL != "http://"+localAddress+"/" || !panelLoaded {
+		t.Fatalf("app-ready did not reset panelCurrentURL/panelLoaded: got url=%q loaded=%v", panelCurrentURL, panelLoaded)
 	}
+	panelLoaded = false
 	panelWindowMessage("vega-window:settings-open")
-	if panelCurrentURL != "http://"+localAddress+"/config/" {
-		t.Fatalf("settings-open did not mark config URL: got %q", panelCurrentURL)
+	if panelCurrentURL != "http://"+localAddress+"/config/" || !panelLoaded {
+		t.Fatalf("settings-open did not mark config URL/loaded: got url=%q loaded=%v", panelCurrentURL, panelLoaded)
+	}
+}
+
+func TestBubbleUsesIsolatedWebViewDataDir(t *testing.T) {
+	panelDir := filepath.Join(butterflyPanelDataDir(), "webview")
+	bubbleDir := butterflyBubbleDataDir()
+	if strings.EqualFold(filepath.Clean(panelDir), filepath.Clean(bubbleDir)) {
+		t.Fatalf("bubble WebView2 data dir %q must not collide with panel dir %q", bubbleDir, panelDir)
+	}
+	if filepath.Base(bubbleDir) != "webview-bubble" {
+		t.Fatalf("unexpected bubble WebView2 data dir: %q", bubbleDir)
+	}
+}
+
+func TestButterflyPanelEnvStripsWebViewArgsAndSetsParentPID(t *testing.T) {
+	base := []string{
+		"PATH=C:\\Windows",
+		"webview2_additional_browser_arguments=--disable-features=CalculateNativeWinOcclusion",
+		"VEGA_PANEL_PARENT_PID=111",
+	}
+	env := butterflyPanelEnv(base, 4242)
+	var gotPID string
+	for _, entry := range env {
+		key, val, _ := strings.Cut(entry, "=")
+		if strings.EqualFold(key, "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+			t.Fatalf("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS leaked into panel env: %q", entry)
+		}
+		if key == panelParentPIDEnv {
+			gotPID = val
+		}
+	}
+	if gotPID != "4242" {
+		t.Fatalf("expected %s=4242, got %q", panelParentPIDEnv, gotPID)
+	}
+}
+
+func TestBubbleEmbedRecoversPanicAndRestoresEnv(t *testing.T) {
+	const key = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+	prev, hadPrev := os.LookupEnv(key)
+	defer func() {
+		if hadPrev {
+			_ = os.Setenv(key, prev)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	}()
+	_ = os.Setenv(key, "--custom-sentinel")
+	ok, recovered := bubbleEmbedWebView(nil, 0)
+	if ok || recovered == nil {
+		t.Fatalf("expected panic recovery on nil chromium, got ok=%v recovered=%v", ok, recovered)
+	}
+	if got := os.Getenv(key); got != "--custom-sentinel" {
+		t.Fatalf("expected %s to be restored, got %q", key, got)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -86,6 +87,24 @@ func butterflyPanelOpen(url string) bool {
 	return true
 }
 
+const panelParentPIDEnv = "VEGA_PANEL_PARENT_PID"
+
+// butterflyPanelEnv 构造面板子进程环境变量：去掉提示卡可能写入的 WebView2 附加参数，并传递主进程 PID 供子进程监听退出。
+func butterflyPanelEnv(base []string, parentPID int) []string {
+	out := make([]string, 0, len(base)+1)
+	for _, entry := range base {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.EqualFold(key, "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") || strings.EqualFold(key, panelParentPIDEnv) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	if parentPID > 0 {
+		out = append(out, panelParentPIDEnv+"="+strconv.Itoa(parentPID))
+	}
+	return out
+}
+
 // butterflyPanelLaunch 起面板进程（调用方持有 butterflyPanelSpawn 锁）。
 func butterflyPanelLaunch(url string) bool {
 	if version, err := webviewloader.GetInstalledVersion(); err != nil || version == "" {
@@ -96,6 +115,7 @@ func butterflyPanelLaunch(url string) bool {
 		return false
 	}
 	command := exec.Command(executable, "--butterfly-panel", url)
+	command.Env = butterflyPanelEnv(os.Environ(), os.Getpid())
 	// 千万别加 HideWindow：它给子进程塞 STARTF_USESHOWWINDOW+SW_HIDE，系统的第一次
 	// ShowWindow（WebView2 库建窗时那次）会被替换成隐藏，合成器就建在隐藏窗口上，
 	// 之后再显示也只有黑/白底，页面永远不上屏。GUI 子系统本来就没有黑窗要藏。
@@ -185,8 +205,38 @@ func butterflyPanelDataDir() string {
 	return os.TempDir()
 }
 
+// panelWatchParent 监听主进程存亡：主进程异常退出时自动关闭面板窗口，避免留下孤儿窗口报 127.0.0.1 拒绝连接。
+func panelWatchParent() bool {
+	raw := strings.TrimSpace(os.Getenv(panelParentPIDEnv))
+	if raw == "" {
+		return true
+	}
+	pid, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || pid == 0 {
+		return true
+	}
+	handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		// 主进程在面板尚未完全拉起前就已退出，直接结束。
+		return false
+	}
+	go func() {
+		defer windows.CloseHandle(handle)
+		_, _ = windows.WaitForSingleObject(handle, windows.INFINITE)
+		if hwnd := panelHostWindow(); hwnd != 0 {
+			_, _, _ = procPanelPost.Call(uintptr(hwnd), panelShutdownMsg, 0, 0)
+			time.Sleep(time.Second)
+		}
+		os.Exit(0)
+	}()
+	return true
+}
+
 // butterflyPanelRun 在独立进程里跑面板：占住线程初始化 COM，再把窗口和 WebView2 交给宿主。
 func butterflyPanelRun(url string) bool {
+	if !panelWatchParent() {
+		return true
+	}
 	version, versionErr := webviewloader.GetInstalledVersion()
 	if versionErr != nil || version == "" {
 		panelLog("WebView2 运行时不可用（%v），改开系统浏览器", versionErr)
@@ -216,18 +266,19 @@ func panelTarget() string {
 	return target
 }
 
-// panelNavigate 需要时把面板翻到另一个页面（主界面 ↔ 设置）。
+// panelNavigate 需要时把面板翻到另一个页面（主界面 ↔ 设置）；上次加载未就绪时也会重新加载。
 func panelNavigate(hwnd windows.Handle) {
 	target := panelTarget()
 	if target == "" {
 		return
 	}
 	isConfig := strings.HasPrefix(target, "http://"+localAddress+"/config/")
-	if target == panelCurrentURL && !isConfig {
+	if target == panelCurrentURL && panelLoaded && !isConfig {
 		return
 	}
 	if browser := panelHostBrowser(); browser != nil {
 		panelCurrentURL = target
+		panelLoaded = false
 		browser.Navigate(target)
 	}
 }

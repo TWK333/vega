@@ -5,12 +5,15 @@ package main
 // 蝴蝶提示卡：和 Nova 的 TaskbarBubble 一样用 WebView2 画（HTML/CSS：渐变底、阴影、圆角、拍翅），
 // 窗口位置、显隐与鼠标穿透仍由 Go 管；WebView2 运行时不可用时退回 butterfly_windows.go 的 GDI 卡片。
 //
-// shortcut: 卡片与面板共用一个 WebView2 用户目录，靠 Edge 的跨进程共享把多份运行时并成一个；
-// 如果现场发现起不来（Embed 失败只在日志里），提示卡就只剩 GDI 那版，界面不会因此变慢。
+// 提示卡必须使用独立的 WebView2 用户数据目录（webview-bubble），不能与主窗口（webview）共用：
+// 提示卡依赖 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 关掉离屏遮挡节流，而主窗口不带这组参数；
+// 两个 WebView2 实例以不同浏览器参数共用同一 DataPath 会导致 CreateCoreWebView2Controller 失败，
+// go-webview2 在 64 位 Windows 上会把空 controller 解引用成未捕获 panic，直接把主进程打崩。
 
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -141,6 +144,32 @@ func butterflyBubbleHide() {
 	}
 }
 
+// butterflyBubbleDataDir 返回提示卡专用的 WebView2 数据目录，避免与主窗口的 webview 目录因浏览器参数不同而冲突。
+func butterflyBubbleDataDir() string {
+	return filepath.Join(butterflyPanelDataDir(), "webview-bubble")
+}
+
+// bubbleEmbedWebView 在独立参数与 panic 保护下初始化提示卡 WebView2，绝不能让 WebView2 异常带走主进程。
+func bubbleEmbedWebView(chromium *edge.Chromium, hwnd uintptr) (ok bool, recovered any) {
+	const argsEnv = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+	prev, hadPrev := os.LookupEnv(argsEnv)
+	// 停在工作区外的窗口会被系统判成“被遮挡”，WebView2 会停画；关掉这类节流。
+	_ = os.Setenv(argsEnv,
+		"--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding")
+	defer func() {
+		if hadPrev {
+			_ = os.Setenv(argsEnv, prev)
+		} else {
+			_ = os.Unsetenv(argsEnv)
+		}
+		if r := recover(); r != nil {
+			ok = false
+			recovered = r
+		}
+	}()
+	return chromium.Embed(hwnd), nil
+}
+
 func butterflyBubbleThread() {
 	runtime.LockOSThread()
 	if hr, _, _ := procButterflyCoInit.Call(0, 2); int32(hr) < 0 { // COINIT_APARTMENTTHREADED
@@ -192,22 +221,28 @@ func butterflyBubbleThread() {
 		panelLog("建提示卡窗口失败：%v", last)
 		return
 	}
-	// 停在工作区外的窗口会被系统判成“被遮挡”，WebView2 会停画；关掉这类节流。
-	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-		"--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-renderer-backgrounding")
 	chromium := edge.NewChromium()
-	chromium.DataPath = butterflyPanelDataDir() + `\webview`
+	chromium.DataPath = butterflyBubbleDataDir()
 	chromium.MessageCallback = butterflyBubbleMessage
 	bubbleState.Lock()
 	bubbleState.hwnd = windows.Handle(hwnd)
 	bubbleState.Unlock()
-	if !chromium.Embed(hwnd) {
-		panelLog("提示卡 WebView2 初始化失败")
+	if ok, recovered := bubbleEmbedWebView(chromium, hwnd); !ok {
+		if recovered != nil {
+			panelLog("提示卡 WebView2 初始化异常（已回退 GDI）：%v", recovered)
+		} else {
+			panelLog("提示卡 WebView2 初始化失败（已回退 GDI）")
+		}
 		bubbleState.Lock()
+		card, hasCard := bubbleState.card, bubbleState.hasCard
 		bubbleState.failed = true
 		bubbleState.hwnd = 0
+		bubbleState.hasCard = false
 		bubbleState.Unlock()
 		_, _, _ = procChipDestroy.Call(hwnd)
+		if hasCard && card.Kind != "confirm" {
+			butterflyCardShow(&butterflyNotice{Kind: card.Kind, Text: card.Body})
+		}
 		return
 	}
 	// 透明背景：页面根是 background:transparent，卡片之外直接透出桌面（阴影就落在这圈透明边上）。
