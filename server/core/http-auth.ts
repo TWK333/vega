@@ -70,9 +70,9 @@ export function publicSiteURL(event: H3Event) {
 export function publicOrigin(event: H3Event) {
   return new URL(publicSiteURL(event)).origin;
 }
-export function sameOrigin(event: H3Event) {
+export function sameOrigin(event: H3Event, opts?: { allowNullOrigin?: boolean }) {
   const origin = getHeader(event, "origin");
-  if (origin)
+  if (origin && !(opts?.allowNullOrigin && origin === "null"))
     check(
       origin === publicOrigin(event),
       403,
@@ -119,7 +119,7 @@ export async function gate(event: H3Event, path: string) {
   if (path.startsWith("/api/local-agent/chat/") && event.method === "POST") return;
   // 对外 MCP：Cursor / Claude 等只带该配置自己的令牌。不走网站 cookie、CSRF 或同源限制，令牌也不能用于其它 API。
   if (/^\/api\/mcp\/[^/]+$/.test(path)) return;
-  sameOrigin(event);
+  sameOrigin(event, { allowNullOrigin: isHtmlPreviewFormPost(event, path) });
   if (path === "/api/health") {
     check(
       event.method === "GET" &&

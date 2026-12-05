@@ -173,6 +173,22 @@ test("HTML preview form POST validates _csrf in body only on /api/previews/html,
   assert.equal(parsedAgain.html, "<h1>你好</h1>");
   assert.equal(parsedAgain.taskId, "t1");
 
+  // 1b. Same-origin form POST from a Referrer-Policy: no-referrer page sends Origin: null with Sec-Fetch-Site: same-origin.
+  const nullOriginOk = makeFormEvent(okBody, { origin: "null", "sec-fetch-site": "same-origin" });
+  await mod.exports.gate(nullOriginOk.event, "/api/previews/html");
+
+  // 1c. Origin: null with cross-site Sec-Fetch-Site is still rejected with 403.
+  const nullOriginCross = makeFormEvent(okBody, { origin: "null", "sec-fetch-site": "cross-site" });
+  await assert.rejects(mod.exports.gate(nullOriginCross.event, "/api/previews/html"), { statusCode: 403 });
+
+  // 1d. Origin: null is never accepted for JSON POSTs or other routes.
+  const nullOriginJson = makeFormEvent(JSON.stringify({ html: "<h1>x</h1>" }), {
+    origin: "null",
+    "content-type": "application/json",
+    "x-csrf-token": "csrf-form-secret",
+  });
+  await assert.rejects(mod.exports.gate(nullOriginJson.event, "/api/previews/html"), { statusCode: 403 });
+
   // 2. Wrong _csrf fails with 403.
   const badCsrf = makeFormEvent(new URLSearchParams({ _csrf: "wrong", html: "<h1>x</h1>" }).toString());
   await assert.rejects(mod.exports.gate(badCsrf.event, "/api/previews/html"), { statusCode: 403 });
