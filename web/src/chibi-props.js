@@ -706,6 +706,117 @@ export function drawChibiProp(pb, name, pal, timeSec = 0) {
       pb.rect(2, -1, 3, 2, ORANGE);
       break;
     }
+    case "backpack": {
+      // Adventurer canvas & leather rucksack with top bedroll, flap, brass buckles & front pouch
+      pb.rrect(-6, -9, 12, 4, 2, b);
+      pb.rect(-5, -9, 7, 1.5, Y);
+      pb.rect(-4, -9, 2, 4, B);
+      pb.rect(2, -9, 2, 4, B);
+      pb.rrect(-7, -5, 14, 13, 2, A);
+      pb.rect(3, -4, 4, 11, d);
+      pb.rect(-6, -4, 4, 2, a);
+      pb.rrect(-7, -5, 14, 5, 1.5, d);
+      pb.rect(-6, -5, 7, 2, A);
+      pb.rect(-4, -1, 2, 2, Y);
+      pb.rect(2, -1, 2, 2, Y);
+      pb.rrect(-4, 2, 8, 5, 1, b);
+      pb.rect(-1, 3, 2, 2, Y);
+      break;
+    }
+    case "questScroll": {
+      // Guild parchment bounty scroll with wooden rollers, gold caps, ink lines & crimson wax seal
+      pb.rect(-7, -8, 14, 2, B);
+      pb.rect(-8, -8, 2, 2, Y);
+      pb.rect(6, -8, 2, 2, Y);
+      pb.rect(-7, 6, 14, 2, B);
+      pb.rect(-8, 6, 2, 2, Y);
+      pb.rect(6, 6, 2, 2, Y);
+      pb.rect(-6, -6, 12, 12, W);
+      pb.rect(4, -6, 2, 12, w);
+      pb.rect(-6, 4, 12, 2, w);
+      pb.rect(-4, -4, 6, 1, B);
+      pb.rect(-4, -2, 7, 1, g);
+      pb.rect(-4, 0, 6, 1, g);
+      pb.rect(-4, 2, 4, 1, g);
+      pb.ellipse(3, 3, 2.2, 2.2, R);
+      pb.px(2, 2, Y);
+      break;
+    }
+    case "umbrella": {
+      // Cozy Stardew-style wide arched rain umbrella: 34px domed canopy + outer-side wooden shaft
+      // Shaft descends along x=+11..+12 straight to the raised right fist, leaving the entire face 100% clear!
+      pb.capsule(9, -1, 11, 18, 1.0, B);
+      pb.rect(10, 17, 3, 2, b);
+      pb.rect(12, 15, 2, 3, b);
+      // Golden finial tip at peak
+      pb.rect(-1, -11, 2, 3, Y);
+      // Wide lush domed canopy (34px span: -17..+17, y: -9..0)
+      pb.ellipse(0, -4.5, 14.5, 5.2, A);
+      pb.rrect(-16.5, -5.5, 33, 5.2, 2.6, A);
+      // Scalloped lower canopy ribs
+      pb.ellipse(-12.2, -1.2, 4.4, 1.8, d);
+      pb.ellipse(-4.0, -1.0, 4.6, 1.8, A);
+      pb.ellipse(4.2, -1.0, 4.6, 1.8, A);
+      pb.ellipse(12.2, -1.2, 4.4, 1.8, d);
+      // 3-tone sunlit shading (top-left warm light, right side deep shade, crisp rib seams)
+      pb.rect(6.5, -6.5, 9.5, 5, d);
+      pb.rrect(-13, -8.2, 9.5, 3.0, 1.5, a);
+      pb.rect(-10.5, -8.6, 5.5, 1.4, W);
+      pb.line(-5.5, -9, -6.5, -1, d);
+      pb.line(5.5, -9, 6.5, -1, d);
+      pb.line(0, -9, 0, -1, d);
+      break;
+    }
+    case "trophyCup": {
+      // Gleaming Work-to-Town champion chalice with winged handles, ruby gem & mahogany base
+      pb.rrect(-5, 6, 10, 3, 1, B);
+      pb.rect(-4, 5, 8, 1.5, b);
+      pb.rect(-2, 7, 4, 1, Y);
+      pb.rect(-2, 1, 4, 4, YD);
+      pb.rect(-1, 1, 1, 4, Y);
+      pb.rrect(-9, -6, 4, 6, 1.5, YD);
+      pb.rrect(5, -6, 4, 6, 1.5, YD);
+      pb.rrect(-6, -8, 12, 9, 2.5, Y);
+      pb.rect(2, -7, 4, 7, YD);
+      pb.rect(-7, -8, 14, 2, W);
+      pb.rect(-4, -6, 2, 5, W);
+      pb.rect(-1, -4, 3, 3, R);
+      pb.px(-1, -4, W);
+      break;
+    }
+    case "mailBag": {
+      // Vintage leather postman satchel with peeking sealed letters & brass clasp
+      pb.line(-7, -8, -4, -3, B);
+      pb.line(7, -8, 4, -3, B);
+      pb.rect(-5, -7, 6, 4, W);
+      pb.px(-2, -6, R);
+      pb.rect(0, -6, 5, 4, w);
+      pb.px(2, -5, A);
+      pb.rrect(-7, -3, 14, 10, 2, B);
+      pb.rect(3, 1, 4, 6, E);
+      pb.rrect(-7, -3, 14, 5, 1.5, b);
+      pb.rect(-6, -3, 6, 2, Y);
+      pb.rect(-2, 0, 4, 3, Y);
+      pb.px(-1, 0, W);
+      break;
+    }
+    case "servingTray": {
+      // Cozy tavern wooden tray carrying a steaming coffee mug & golden croissant
+      pb.rrect(-10, 2, 20, 4, 1.5, B);
+      pb.rect(-9, 1, 18, 2, b);
+      pb.rect(-8, 1, 6, 1, Y);
+      pb.rect(-9, -4, 2, 4, W);
+      pb.rrect(-7, -6, 7, 7, 1, W);
+      pb.rect(-6, -6, 5, 2, B);
+      pb.rect(-6, -3, 5, 2, A);
+      pb.px(-5, -8, W);
+      pb.px(-3, -9, w);
+      pb.ellipse(4, -2, 4.5, 3, b);
+      pb.rect(2, -4, 4, 2, Y);
+      pb.px(2, -2, B);
+      pb.px(5, -2, B);
+      break;
+    }
   }
 }
 
