@@ -2357,14 +2357,18 @@ export function createTownEngine(canvas, deps = {}) {
 
     // 2a. Queue buildings (base + roof split by footY / roofSplitY)
     const buildings = mapSpec.buildings || [];
+    let trophyPavilionFootY = 0;
     for (let i = 0; i < buildings.length; i++) {
       const b = buildings[i];
       const spr = spritesMap ? spritesMap[b.sprite] : null;
       const fp = getBuildingWorldRect(b, spr, ts);
+      const footY = Number.isFinite(b.footY) ? b.footY : fp.y + fp.h;
+      if (b.zone === "trophy_shelf" || b.id === "trophy_pavilion") {
+        trophyPavilionFootY = footY;
+      }
       if (fp.x + fp.w < vis.minX - 24 || fp.x > vis.maxX + 24 || fp.y + fp.h < vis.minY - 32 || fp.y > vis.maxY + 24) {
         continue;
       }
-      const footY = Number.isFinite(b.footY) ? b.footY : fp.y + fp.h;
       pushRenderItem(footY - 0.5, RK_BUILDING_BASE, b, 0);
       pushRenderItem(footY + 0.5, RK_BUILDING_ROOF, b, 0);
     }
@@ -2377,13 +2381,16 @@ export function createTownEngine(canvas, deps = {}) {
       pushRenderItem(Number.isFinite(p.footY) ? p.footY : p.y, RK_PROP, p, 0);
     }
 
-    // 2c. Queue Work-to-Town pixel trophies on trophy pedestals
+    // 2c. Queue Work-to-Town pixel trophies strictly above the trophy_pavilion base (footY - 0.5) and below roof (footY + 0.5)
     for (let i = 0; i < trophies.length; i++) {
       const t = trophies[i];
       const ped = getTrophyPedestalPos(t.slotIndex ?? i);
       if (!ped) continue;
       if (ped.x < vis.minX - 24 || ped.x > vis.maxX + 24 || ped.y < vis.minY - 24 || ped.y > vis.maxY + 24) continue;
-      pushRenderItem(ped.y + 1, RK_TROPHY, t, i);
+      const trophySortY = trophyPavilionFootY > 0
+        ? Math.max(ped.y + 1, trophyPavilionFootY - 0.2 + i * 0.001)
+        : ped.y + 1;
+      pushRenderItem(trophySortY, RK_TROPHY, t, i);
     }
 
     // 2d. Queue NPCs & Residents
