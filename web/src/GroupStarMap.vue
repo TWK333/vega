@@ -122,6 +122,7 @@ let lastPaintedCam = null;
 let cachedWorldRoot = null;
 let cachedBannerScalers = [];
 let cachedJunScalers = [];
+let cachedCapitalScalers = [];
 let hoveredNodeId = "";
 let hoveredNodes = { cells: new Map(), hits: new Map() };
 let hoveredJunId = "";
@@ -413,6 +414,28 @@ function syncZoomLod() {
   }
 }
 
+function estimatePlateTextWidth(text, fontSize = 11) {
+  let units = 0;
+  for (const ch of String(text || "")) {
+    units += ch.charCodeAt(0) > 255 ? 1.04 : ch === " " || ch === "·" ? 0.45 : 0.62;
+  }
+  return Math.ceil(units * fontSize);
+}
+
+function rectOverlapArea(a, b, pad = 0) {
+  const ox = Math.min(a.maxX, b.maxX + pad) - Math.max(a.minX, b.minX - pad);
+  if (ox <= 0) return 0;
+  const oy = Math.min(a.maxY, b.maxY + pad) - Math.max(a.minY, b.minY - pad);
+  return oy > 0 ? ox * oy : 0;
+}
+
+/** Smooth, capped counter-scale for capital star nameplates so text stays crisp & readable across mid & macro zoom. */
+function capitalPlateCounterScale(scale) {
+  const s = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  if (s >= 0.96) return 1;
+  return Math.min(1.58, Math.pow(0.96 / Math.max(0.35, s), 0.78));
+}
+
 function syncZoomCompensation(scale = cam.scale, force = false) {
   if (!force && Number.isFinite(lastCompensatedScale) && Math.abs(scale - lastCompensatedScale) < 0.0005) {
     return;
@@ -434,6 +457,17 @@ function syncZoomCompensation(scale = cam.scale, force = false) {
         "transform",
         item.angleDeg ? `scale(${junScale}) rotate(${item.angleDeg})` : `scale(${junScale})`,
       );
+    }
+  }
+  if (cachedCapitalScalers.length) {
+    const capScale = capitalPlateCounterScale(scale).toFixed(4);
+    for (const item of cachedCapitalScalers) {
+      if (item.el.isConnected) {
+        item.el.setAttribute(
+          "transform",
+          `translate(${item.ax}, ${item.ay}) scale(${capScale}) translate(${item.ox}, ${item.oy})`,
+        );
+      }
     }
   }
 }
@@ -814,9 +848,11 @@ function syncFocusedBot() {
     if (entry.focusRing) {
       entry.focusRing.setAttribute("display", focused ? "" : "none");
     }
-    if (entry.plateRect) {
-      entry.plateRect.setAttribute("stroke", focused ? "#ffffff" : pal.border);
-      entry.plateRect.setAttribute("stroke-width", focused ? "1.8" : "1.1");
+    if (entry.plateRects?.length) {
+      for (const rect of entry.plateRects) {
+        rect.setAttribute("stroke", focused ? "#ffffff" : pal.border);
+        rect.setAttribute("stroke-width", focused ? "1.8" : "1.1");
+      }
     }
     if (entry.plateSub) {
       entry.plateSub.textContent = focused
@@ -1098,6 +1134,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     cachedWorldRoot = null;
     cachedBannerScalers = [];
     cachedJunScalers = [];
+    cachedCapitalScalers = [];
     activeHoverEl = null;
     renderIndex = createEmptyRenderIndex();
     lastLayout = null;
@@ -1157,6 +1194,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   activeHoverEl = null;
   cachedBannerScalers = [];
   cachedJunScalers = [];
+  cachedCapitalScalers = [];
   lastCompensatedScale = NaN;
   lastPaintedCam = null;
 
@@ -1332,7 +1370,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       focusRing: null,
       empireCore: null,
       bannerG: null,
-      plateRect: null,
+      plateRects: null,
       plateSub: null,
     });
   }
@@ -1607,19 +1645,292 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   }
   root.appendChild(routeLayer);
 
+  // ── Precompute Layer 8 Sector Label Geometry (Reused for Layer 7a Capital Plate Avoidance & Layer 8) ──
+  const junLabelSpecs = [];
+  for (const [jid, area] of junAreas.entries()) {
+    if (!Number.isFinite(area.cx) || !Number.isFinite(area.cy)) continue;
+    const jPal = junColors.get(jid);
+    if (!jPal) continue;
+    const meta = junMetaById.value.get(jid);
+    const title = meta?.title || area.tasks[0]?.fullTitle || "";
+    const st = area.dominantState;
+    const showBadge = area.isChain || ["beacon", "marching", "failed", "sealed", "stopped"].includes(st);
+    const { lines, fontSize } = fitCartographicText(title, area, showBadge);
+    if (!lines.length) continue;
+
+    const canRename = Boolean(meta?.controllableTask && props.renameChain);
+    const lineHeight = fontSize * 1.22;
+    const totalTextH = lines.length * lineHeight;
+    const blockOffsetY = showBadge ? -10 : 0;
+    const firstY = -totalTextH / 2 + fontSize * 0.84 + blockOffsetY;
+    const badgeY = firstY + (lines.length - 1) * lineHeight + Math.round(fontSize * 0.45) + 12;
+
+    let badgeText = "";
+    let badgeBg = "rgba(7, 14, 26, 0.86)";
+    let badgeStroke = jPal.stroke;
+    let badgeColor = jPal.label;
+    if (showBadge) {
+      if (area.counts.beacon > 0) {
+        badgeText = area.isChain ? `⚠ ${area.counts.beacon} 待处理 · ${area.counts.total} 星系` : "⚠ 待处理";
+        badgeBg = "#ffb347";
+        badgeStroke = "#fde68a";
+        badgeColor = "#1a1005";
+      } else if (area.counts.marching > 0) {
+        badgeText = area.isChain ? `跃 进行中 · ${area.counts.total} 星系` : "跃 执行中";
+        badgeBg = "rgba(14, 116, 144, 0.9)";
+        badgeStroke = "#5ce1e6";
+        badgeColor = "#ecfeff";
+      } else if (st === "failed") {
+        badgeText = area.isChain ? `! 受挫 · ${area.counts.total} 星系` : "! 受挫";
+        badgeBg = "#dc2626";
+        badgeStroke = "#fca5a5";
+        badgeColor = "#ffffff";
+      } else if (st === "sealed") {
+        badgeText = area.isChain ? `封存 · ${area.counts.total} 星系` : "已封存";
+        badgeBg = "rgba(30, 41, 59, 0.9)";
+        badgeStroke = "#64748b";
+        badgeColor = "#cbd5e1";
+      } else if (st === "stopped") {
+        badgeText = area.isChain ? `已停止 · ${area.counts.total} 星系` : "已停止";
+        badgeBg = "rgba(30, 41, 59, 0.88)";
+        badgeStroke = "#64748b";
+        badgeColor = "#cbd5e1";
+      } else if (area.isChain) {
+        badgeText =
+          area.counts.captured > 0 && area.counts.captured < area.counts.total
+            ? `${area.counts.captured}/${area.counts.total} 星系`
+            : `${area.counts.total} 星系`;
+      }
+    }
+    const bw = showBadge ? Math.max(52, badgeText.length * 9.2 + 18) : 0;
+    const bh = 18;
+
+    const textHalfW =
+      Math.max(...lines.map((l) => estimatePlateTextWidth(l, fontSize * (area.isChain ? 1.12 : 1.08)))) * 0.5 +
+      fontSize * 0.28 +
+      5;
+    const rawMinX = Math.min(-textHalfW, showBadge ? -bw * 0.5 - 3 : 0);
+    const rawMaxX = Math.max(textHalfW, showBadge ? bw * 0.5 + (canRename ? 23 : 3) : canRename ? 10 : 0);
+    const rawMinY = firstY - fontSize * 0.95 - 4;
+    const rawMaxY = showBadge
+      ? badgeY + bh * 0.5 + 4
+      : canRename
+        ? badgeY + 9
+        : firstY + (lines.length - 1) * lineHeight + fontSize * 0.35 + 4;
+
+    let localBounds = { minX: rawMinX, maxX: rawMaxX, minY: rawMinY, maxY: rawMaxY };
+    if (area.angleDeg) {
+      const rad = (area.angleDeg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const corners = [
+        [rawMinX, rawMinY],
+        [rawMaxX, rawMinY],
+        [rawMinX, rawMaxY],
+        [rawMaxX, rawMaxY],
+      ];
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const [cx0, cy0] of corners) {
+        const rx = cx0 * cos - cy0 * sin;
+        const ry = cx0 * sin + cy0 * cos;
+        if (rx < minX) minX = rx;
+        if (rx > maxX) maxX = rx;
+        if (ry < minY) minY = ry;
+        if (ry > maxY) maxY = ry;
+      }
+      localBounds = { minX, maxX, minY, maxY };
+    }
+
+    junLabelSpecs.push({
+      jid,
+      area,
+      jPal,
+      st,
+      showBadge,
+      lines,
+      fontSize,
+      canRename,
+      lineHeight,
+      firstY,
+      badgeY,
+      badgeText,
+      badgeBg,
+      badgeStroke,
+      badgeColor,
+      bw,
+      bh,
+      localBounds,
+    });
+  }
+
+  // Deterministic collision-free nameplate anchor per capital evaluated across macro & mid counter-scaled bounds
+  const capitalPlateLayoutById = new Map();
+  {
+    const testScales = [0.44, 0.52, 0.76, 1.0];
+    const bannerRectsByScale = new Map();
+    const junRectsByScale = new Map();
+    for (const sc of testScales) {
+      const jScale = junLabelCounterScale(sc);
+      const bScale = bannerCounterScale(sc);
+      junRectsByScale.set(
+        sc,
+        junLabelSpecs.map((spec) => ({
+          minX: spec.area.cx + spec.localBounds.minX * jScale,
+          maxX: spec.area.cx + spec.localBounds.maxX * jScale,
+          minY: spec.area.cy + spec.localBounds.minY * jScale,
+          maxY: spec.area.cy + spec.localBounds.maxY * jScale,
+        })),
+      );
+      const bList = [];
+      for (const prov of provList) {
+        const anchor = bannerAnchors.get(prov.id);
+        if (!anchor || !Number.isFinite(anchor.x) || !Number.isFinite(anchor.y)) continue;
+        const empireTitle = prov.name.endsWith("星域") ? prov.name : `${prov.name}星域`;
+        const bHalfW = (estimatePlateTextWidth(empireTitle, 22) * 0.5 + 14) * bScale;
+        const bx = anchor.x + anchor.ox * bScale;
+        const by = anchor.y + anchor.oy * bScale;
+        bList.push({ minX: bx - bHalfW, maxX: bx + bHalfW, minY: by - 22 * bScale, maxY: by + 18 * bScale });
+      }
+      bannerRectsByScale.set(sc, bList);
+    }
+
+    const otherCapitalGlyphs = provList
+      .map((p) => {
+        const pos = layout.coords.get(capitalNodeId(p.id));
+        return pos ? { id: p.id, minX: pos.cx - 24, maxX: pos.cx + 24, minY: pos.cy - 24, maxY: pos.cy + 24 } : null;
+      })
+      .filter(Boolean);
+    const taskGlyphBoxes = taskList
+      .map((t) => {
+        const pos = layout.coords.get(t.id);
+        return pos ? { minX: pos.cx - 14, maxX: pos.cx + 14, minY: pos.cy - 14, maxY: pos.cy + 14 } : null;
+      })
+      .filter(Boolean);
+
+    const placedCapitalPlates = new Map(testScales.map((sc) => [sc, []]));
+    const orderedProvs = [...provList].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+
+    for (const prov of orderedProvs) {
+      const cid = capitalNodeId(prov.id);
+      const pos = layout.coords.get(cid);
+      if (!pos) continue;
+      const capMeta = starMetaForNode(cid);
+      const provTasks = tasksByProv.get(prov.id) || [];
+      const isFocusedBot = props.focusedBotId === prov.id;
+      const capTitle = prov.name.length > 9 ? prov.name.slice(0, 8) + "…" : prov.name;
+      const capLabel = `${capMeta.starName} · ${capTitle}`;
+      const subLabel = isFocusedBot ? "已选中 · 发号施令中" : `母星 · ${provTasks.length} 星系 · 点击发令`;
+      const compactW = Math.max(96, Math.min(180, estimatePlateTextWidth(capLabel, 13.2) + 20));
+      const compactH = 23;
+      const fullPlateW = Math.max(122, compactW, Math.min(184, estimatePlateTextWidth(subLabel, 8.8) + 20));
+      const sideAx = 22 + Math.ceil(Math.max(0, fullPlateW - compactW) * 0.5);
+      const halfW = compactW * 0.5;
+      const mildX = Number((compactW * 0.3).toFixed(1));
+      const fullX = Number(halfW.toFixed(1));
+
+      const candidates = [
+        { ax: 0, ay: 19, ox: 0, oy: 0, dir: "below", pref: 90 },
+        { ax: 0, ay: -20, ox: 0, oy: -compactH, dir: "above", pref: 66 },
+        { ax: 8, ay: 19, ox: mildX, oy: 0, dir: "below", pref: 62 },
+        { ax: -8, ay: 19, ox: -mildX, oy: 0, dir: "below", pref: 62 },
+        { ax: 14, ay: 19, ox: fullX, oy: 0, dir: "below", pref: 54 },
+        { ax: -14, ay: 19, ox: -fullX, oy: 0, dir: "below", pref: 54 },
+        { ax: sideAx, ay: 0, ox: fullX, oy: -compactH * 0.5, dir: "side", pref: 50 },
+        { ax: -sideAx, ay: 0, ox: -fullX, oy: -compactH * 0.5, dir: "side", pref: 50 },
+        { ax: 8, ay: -20, ox: mildX, oy: -compactH, dir: "above", pref: 46 },
+        { ax: -8, ay: -20, ox: -mildX, oy: -compactH, dir: "above", pref: 46 },
+        { ax: 14, ay: -20, ox: fullX, oy: -compactH, dir: "above", pref: 42 },
+        { ax: -14, ay: -20, ox: -fullX, oy: -compactH, dir: "above", pref: 42 },
+        // Extended radial escape slots (only selected when close slots overlap macro counter-scaled labels)
+        { ax: 0, ay: 34, ox: 0, oy: 0, dir: "below", pref: 22 },
+        { ax: 0, ay: -34, ox: 0, oy: -compactH, dir: "above", pref: 20 },
+        { ax: 24, ay: 28, ox: fullX, oy: 0, dir: "below", pref: 18 },
+        { ax: -24, ay: 28, ox: -fullX, oy: 0, dir: "below", pref: 18 },
+        { ax: 24, ay: -28, ox: fullX, oy: -compactH, dir: "above", pref: 16 },
+        { ax: -24, ay: -28, ox: -fullX, oy: -compactH, dir: "above", pref: 16 },
+        { ax: sideAx + 14, ay: 0, ox: fullX, oy: -compactH * 0.5, dir: "side", pref: 14 },
+        { ax: -(sideAx + 14), ay: 0, ox: -fullX, oy: -compactH * 0.5, dir: "side", pref: 14 },
+        { ax: 0, ay: 52, ox: 0, oy: 0, dir: "below", pref: 4 },
+        { ax: 0, ay: -52, ox: 0, oy: -compactH, dir: "above", pref: 4 },
+        { ax: sideAx + 30, ay: 24, ox: fullX, oy: 0, dir: "below", pref: 2 },
+        { ax: -(sideAx + 30), ay: 24, ox: -fullX, oy: 0, dir: "below", pref: 2 },
+      ];
+
+      const makeRectAtScale = (cand, sc) => {
+        const cs = capitalPlateCounterScale(sc);
+        return {
+          minX: pos.cx + cand.ax + (-halfW + cand.ox) * cs,
+          maxX: pos.cx + cand.ax + (halfW + cand.ox) * cs,
+          minY: pos.cy + cand.ay + cand.oy * cs,
+          maxY: pos.cy + cand.ay + (compactH + cand.oy) * cs,
+        };
+      };
+
+      let best = candidates[0];
+      let bestScore = -Infinity;
+      for (const cand of candidates) {
+        let score = cand.pref;
+        for (const sc of testScales) {
+          const rect = makeRectAtScale(cand, sc);
+          for (const jr of junRectsByScale.get(sc)) {
+            const ov = rectOverlapArea(rect, jr, 7);
+            if (ov > 0) score -= 18000 + ov * 14;
+          }
+          for (const br of bannerRectsByScale.get(sc)) {
+            const ov = rectOverlapArea(rect, br, 6);
+            if (ov > 0) score -= 12000 + ov * 10;
+          }
+          for (const pr of placedCapitalPlates.get(sc)) {
+            const ov = rectOverlapArea(rect, pr, 6);
+            if (ov > 0) score -= 14000 + ov * 12;
+          }
+          for (const cg of otherCapitalGlyphs) {
+            if (cg.id === prov.id) continue;
+            const ov = rectOverlapArea(rect, cg, 4);
+            if (ov > 0) score -= 10000 + ov * 10;
+          }
+          for (const tg of taskGlyphBoxes) {
+            const ov = rectOverlapArea(rect, tg, 2);
+            if (ov > 0) score -= 380 + ov * 0.7;
+          }
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          best = cand;
+        }
+      }
+
+      for (const sc of testScales) {
+        placedCapitalPlates.get(sc).push(makeRectAtScale(best, sc));
+      }
+      capitalPlateLayoutById.set(prov.id, {
+        ...best,
+        capLabel,
+        subLabel,
+        compactW,
+        compactH,
+        fullPlateW,
+      });
+    }
+  }
+
   // ── Layer 7: Star Systems & Bot Capital Star Systems ────────────────────
   const starLayer = svgNode("g", { "data-layer": "stars" });
 
   // 7a. Bot Capital Star Systems (指挥母星系)
+  const initCapScale = capitalPlateCounterScale(cam.scale).toFixed(4);
   for (const prov of provList) {
     const cid = capitalNodeId(prov.id);
     const pos = layout.coords.get(cid);
     if (!pos) continue;
     const empPal = empPalById.get(prov.id);
-    const provTasks = tasksByProv.get(prov.id) || [];
     const isFocusedBot = props.focusedBotId === prov.id;
     const safeId = safeSvgId(prov.id);
-    const capMeta = starMetaForNode(cid);
+    const plateLayout = capitalPlateLayoutById.get(prov.id);
+    if (!plateLayout) continue;
 
     const g = svgNode("g", {
       transform: `translate(${pos.cx.toFixed(1)}, ${pos.cy.toFixed(1)})`,
@@ -1706,58 +2017,85 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
 
     g.appendChild(glyph);
 
-    // Stellaris Capital Nameplate (fades smoothly via semantic zoom LOD)
-    const capPlateWrap = svgNode("g", { class: "capital-plate-wrap" });
-    const capTitle = prov.name.length > 9 ? prov.name.slice(0, 8) + "…" : prov.name;
-    const plateW = Math.max(118, Math.min(164, capTitle.length * 11.5 + 48));
-    const plateRect = svgNode("rect", {
-      x: (-plateW / 2).toFixed(1),
-      y: "20",
-      width: plateW.toFixed(1),
-      height: "28",
+    // Stellaris Capital Nameplate (collision-free anchor, counter-scaled across macro/mid/micro; compact 1-line in far views)
+    const capPlateWrap = svgNode("g", {
+      class: `capital-plate-wrap ${plateLayout.dir === "above" ? "is-above" : ""}`,
+      transform: `translate(${plateLayout.ax}, ${plateLayout.ay}) scale(${initCapScale}) translate(${plateLayout.ox}, ${plateLayout.oy})`,
+    });
+    cachedCapitalScalers.push({
+      el: capPlateWrap,
+      ax: plateLayout.ax,
+      ay: plateLayout.ay,
+      ox: plateLayout.ox,
+      oy: plateLayout.oy,
+    });
+    const capPlateInner = svgNode("g", { class: "capital-plate-inner" });
+    const { capLabel, subLabel, compactW, compactH, fullPlateW } = plateLayout;
+
+    const compactRect = svgNode("rect", {
+      x: (-compactW / 2).toFixed(1),
+      y: "0",
+      width: compactW.toFixed(1),
+      height: String(compactH),
+      rx: "3.5",
+      class: "capital-star-plate capital-plate-bg-compact",
+      fill: "rgba(6, 13, 25, 0.94)",
+      stroke: isFocusedBot ? "#ffffff" : empPal.border,
+      "stroke-width": isFocusedBot ? "1.8" : "1.15",
+    });
+    capPlateInner.appendChild(compactRect);
+
+    const fullRect = svgNode("rect", {
+      x: (-fullPlateW / 2).toFixed(1),
+      y: "0",
+      width: fullPlateW.toFixed(1),
+      height: "30",
       rx: "4",
-      class: "capital-star-plate",
-      fill: "rgba(7, 14, 26, 0.88)",
+      class: "capital-star-plate capital-plate-bg-full",
+      fill: "rgba(7, 14, 26, 0.92)",
       stroke: isFocusedBot ? "#ffffff" : empPal.border,
       "stroke-width": isFocusedBot ? "1.8" : "1.1",
     });
-    capPlateWrap.appendChild(plateRect);
+    capPlateInner.appendChild(fullRect);
 
-    capPlateWrap.appendChild(
+    capPlateInner.appendChild(
       svgNode(
         "text",
         {
           x: "0",
-          y: "32.5",
+          y: "15.5",
           "text-anchor": "middle",
+          class: "capital-plate-title",
           fill: "#f1f7ff",
-          "font-size": "11",
+          "font-size": "13",
           "font-weight": "800",
           "letter-spacing": "0.04em",
         },
-        `${capMeta.starName} · ${capTitle}`,
+        capLabel,
       ),
     );
     const plateSub = svgNode(
       "text",
       {
         x: "0",
-        y: "43.5",
+        y: "25.5",
         "text-anchor": "middle",
+        class: "capital-plate-sub",
         fill: empPal.text,
-        "font-size": "8.6",
+        "font-size": "8.8",
         "font-weight": "700",
       },
-      isFocusedBot ? "已选中 · 发号施令中" : `母星 · ${provTasks.length} 星系 · 点击发令`,
+      subLabel,
     );
-    capPlateWrap.appendChild(plateSub);
+    capPlateInner.appendChild(plateSub);
+    capPlateWrap.appendChild(capPlateInner);
     g.appendChild(capPlateWrap);
 
     const capEntry = renderIndex.capitals.get(prov.id);
     if (capEntry) {
       capEntry.hitEl = g;
       capEntry.focusRing = focusRing;
-      capEntry.plateRect = plateRect;
+      capEntry.plateRects = [compactRect, fullRect];
       capEntry.plateSub = plateSub;
     }
     starLayer.appendChild(g);
@@ -1969,20 +2307,29 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   const initBannerScale = bannerCounterScale(cam.scale).toFixed(4);
   const initJunScale = junLabelCounterScale(cam.scale).toFixed(4);
 
-  // Render wrapped sector labels for ALL junAreas (chains AND single tasks), strictly anchored at (area.cx, area.cy)
-  for (const [jid, area] of junAreas.entries()) {
-    if (!Number.isFinite(area.cx) || !Number.isFinite(area.cy)) continue;
-    const jPal = junColors.get(jid);
-    if (!jPal) continue;
-    const meta = junMetaById.value.get(jid);
-    const title = meta?.title || area.tasks[0]?.fullTitle || "";
-    const st = area.dominantState;
-    const showBadge = area.isChain || ["beacon", "marching", "failed", "sealed", "stopped"].includes(st);
-    const { lines, fontSize } = fitCartographicText(title, area, showBadge);
-    if (!lines.length) continue;
+  // Render wrapped sector labels for ALL junAreas (chains AND single tasks), reusing precomputed specs
+  for (const spec of junLabelSpecs) {
+    const {
+      jid,
+      area,
+      jPal,
+      st,
+      showBadge,
+      lines,
+      fontSize,
+      canRename,
+      lineHeight,
+      firstY,
+      badgeY,
+      badgeText,
+      badgeBg,
+      badgeStroke,
+      badgeColor,
+      bw,
+      bh,
+    } = spec;
 
     const anyMatch = area.tasks.some((t) => matchesFilter(t));
-    const canRename = Boolean(meta?.controllableTask && props.renameChain);
     const isMutedState = st === "sealed" || st === "cancelled" || st === "stopped";
     const textFill = isMutedState ? "#cbd5e1" : jPal.label;
 
@@ -2002,11 +2349,6 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     });
     cachedJunScalers.push({ el: rotG, angleDeg: area.angleDeg || 0 });
     g.appendChild(rotG);
-
-    const lineHeight = fontSize * 1.22;
-    const totalTextH = lines.length * lineHeight;
-    const blockOffsetY = showBadge ? -10 : 0;
-    const firstY = -totalTextH / 2 + fontSize * 0.84 + blockOffsetY;
 
     for (let i = 0; i < lines.length; i++) {
       const y = firstY + i * lineHeight;
@@ -2033,47 +2375,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       );
     }
 
-    const badgeY = firstY + (lines.length - 1) * lineHeight + Math.round(fontSize * 0.45) + 12;
     if (showBadge) {
-      let badgeText = "";
-      let badgeBg = "rgba(7, 14, 26, 0.86)";
-      let badgeStroke = jPal.stroke;
-      let badgeColor = jPal.label;
-
-      if (area.counts.beacon > 0) {
-        badgeText = area.isChain ? `⚠ ${area.counts.beacon} 待处理 · ${area.counts.total} 星系` : "⚠ 待处理";
-        badgeBg = "#ffb347";
-        badgeStroke = "#fde68a";
-        badgeColor = "#1a1005";
-      } else if (area.counts.marching > 0) {
-        badgeText = area.isChain ? `跃 进行中 · ${area.counts.total} 星系` : "跃 执行中";
-        badgeBg = "rgba(14, 116, 144, 0.9)";
-        badgeStroke = "#5ce1e6";
-        badgeColor = "#ecfeff";
-      } else if (st === "failed") {
-        badgeText = area.isChain ? `! 受挫 · ${area.counts.total} 星系` : "! 受挫";
-        badgeBg = "#dc2626";
-        badgeStroke = "#fca5a5";
-        badgeColor = "#ffffff";
-      } else if (st === "sealed") {
-        badgeText = area.isChain ? `封存 · ${area.counts.total} 星系` : "已封存";
-        badgeBg = "rgba(30, 41, 59, 0.9)";
-        badgeStroke = "#64748b";
-        badgeColor = "#cbd5e1";
-      } else if (st === "stopped") {
-        badgeText = area.isChain ? `已停止 · ${area.counts.total} 星系` : "已停止";
-        badgeBg = "rgba(30, 41, 59, 0.88)";
-        badgeStroke = "#64748b";
-        badgeColor = "#cbd5e1";
-      } else if (area.isChain) {
-        badgeText =
-          area.counts.captured > 0 && area.counts.captured < area.counts.total
-            ? `${area.counts.captured}/${area.counts.total} 星系`
-            : `${area.counts.total} 星系`;
-      }
-
-      const bw = Math.max(52, badgeText.length * 9.2 + 18);
-      const bh = 18;
       const badgeG = svgNode("g", { transform: `translate(0, ${badgeY.toFixed(1)})`, class: "star-jun-meta-pill" });
       badgeG.appendChild(
         svgNode("rect", {
@@ -3437,6 +3739,7 @@ onBeforeUnmount(() => {
   background: #060d18;
   color: var(--star-text);
   font-size: 12px;
+  transition: none;
 }
 .rename-row input::placeholder {
   color: var(--star-muted);
@@ -3871,7 +4174,7 @@ onBeforeUnmount(() => {
   }
 }
 
-/* Macro LOD (zoomed far out): Empire watermarks & chain headers dominate; star glyphs & routes stay live */
+/* Macro LOD (zoomed far out): Empire watermarks, chain headers & compact capital nameplates dominate; star glyphs & routes stay live */
 .star-stage[data-star-lod="macro"] :deep(.empire-watermark) {
   opacity: 1;
 }
@@ -3884,8 +4187,15 @@ onBeforeUnmount(() => {
 .star-stage[data-star-lod="macro"] :deep(.star-jun-label.is-single) {
   opacity: 0.42;
 }
+.star-stage[data-star-lod="macro"] :deep(.capital-plate-wrap) {
+  opacity: 0.94;
+  pointer-events: auto;
+}
+.star-stage[data-star-lod="macro"] :deep(.capital-plate-bg-full),
+.star-stage[data-star-lod="macro"] :deep(.capital-plate-sub) {
+  display: none;
+}
 .star-stage[data-star-lod="macro"] :deep(.star-label-wrap),
-.star-stage[data-star-lod="macro"] :deep(.capital-plate-wrap),
 .star-stage[data-star-lod="macro"] :deep(.star-route-tag) {
   opacity: 0 !important;
   pointer-events: none;
@@ -3898,15 +4208,22 @@ onBeforeUnmount(() => {
   opacity: 0.95;
 }
 
-/* Mid LOD (default overview): Wrapped sector titles inside each polygon + crisp empires; star glyphs stay live & clickable */
+/* Mid LOD (default overview): Wrapped sector titles + crisp compact capital nameplates + empires; star glyphs stay live & clickable */
 .star-stage[data-star-lod="mid"] :deep(.empire-watermark) {
   opacity: 0.92;
 }
 .star-stage[data-star-lod="mid"] :deep(.star-jun-label) {
   opacity: 1;
 }
+.star-stage[data-star-lod="mid"] :deep(.capital-plate-wrap) {
+  opacity: 0.98;
+  pointer-events: auto;
+}
+.star-stage[data-star-lod="mid"] :deep(.capital-plate-bg-full),
+.star-stage[data-star-lod="mid"] :deep(.capital-plate-sub) {
+  display: none;
+}
 .star-stage[data-star-lod="mid"] :deep(.star-label-wrap),
-.star-stage[data-star-lod="mid"] :deep(.capital-plate-wrap),
 .star-stage[data-star-lod="mid"] :deep(.star-route-tag) {
   opacity: 0 !important;
   pointer-events: none;
@@ -3916,10 +4233,20 @@ onBeforeUnmount(() => {
   opacity: 0.95;
 }
 
-/* Micro LOD (zoomed in / chain focused): Star names, task titles, route tags & capital plates fade in; sector overview labels fade out */
+/* Micro LOD (zoomed in / chain focused): Star names, task titles, route tags & full 2-line capital plates; sector overview labels fade out */
 .star-stage[data-star-lod="micro"] :deep(.star-jun-label) {
   opacity: 0 !important;
   pointer-events: none;
+}
+.star-stage[data-star-lod="micro"] :deep(.capital-plate-bg-compact) {
+  display: none;
+}
+.star-stage[data-star-lod="micro"] :deep(.capital-plate-title) {
+  font-size: 11.4px;
+  transform: translateY(-1.2px);
+}
+.star-stage[data-star-lod="micro"] :deep(.capital-plate-wrap.is-above .capital-plate-inner) {
+  transform: translateY(-7px);
 }
 .star-stage[data-star-lod="micro"] :deep(.star-label-wrap),
 .star-stage[data-star-lod="micro"] :deep(.capital-plate-wrap),

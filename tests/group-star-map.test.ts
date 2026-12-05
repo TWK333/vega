@@ -573,6 +573,52 @@ test(
           const y = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
           return x * y;
         };
+        const assertCapitalPlatesVisible = (svgEl, label, opts = {}) => {
+          const { expectCompact = true, expectCounterScaled = false, checkZeroJunOverlap = true } = opts;
+          const plates = [...svgEl.querySelectorAll('.capital-plate-wrap')];
+          const caps = [...svgEl.querySelectorAll('.capital-star-hit')];
+          check(plates.length === caps.length && plates.length > 0, label + ': every capital renders a .capital-plate-wrap (' + plates.length + '/' + caps.length + ')');
+          const visibleJuns = checkZeroJunOverlap
+            ? [...svgEl.querySelectorAll('.star-jun-label')].filter((el) => parseFloat(getComputedStyle(el).opacity) >= 0.4)
+            : [];
+          for (const plate of plates) {
+            const op = parseFloat(getComputedStyle(plate).opacity);
+            check(op >= 0.85, label + ': capital plate must be visible (opacity >= 0.85, got ' + op + ')');
+            const titleEl = plate.querySelector('.capital-plate-title');
+            const titleText = (titleEl?.textContent || '').trim();
+            check(titleText.length > 0, label + ': capital plate title text must be non-empty');
+            const rect = plate.getBoundingClientRect();
+            check(rect.width >= 40 && rect.height >= 9, label + ': capital plate rendered bounds must be readable: ' + JSON.stringify(rect));
+            const compactBg = plate.querySelector('.capital-plate-bg-compact');
+            const fullBg = plate.querySelector('.capital-plate-bg-full');
+            const subEl = plate.querySelector('.capital-plate-sub');
+            if (expectCompact) {
+              check(!!compactBg && getComputedStyle(compactBg).display !== 'none', label + ': compact capital pill visible');
+              check(!!fullBg && getComputedStyle(fullBg).display === 'none', label + ': full 2-line capital rect hidden in far view');
+              check(!!subEl && getComputedStyle(subEl).display === 'none', label + ': verbose capital subtitle hidden in far view');
+            } else {
+              check(!!compactBg && getComputedStyle(compactBg).display === 'none', label + ': compact capital pill hidden in micro');
+              check(!!fullBg && getComputedStyle(fullBg).display !== 'none', label + ': full 2-line capital rect visible in micro');
+              check(!!subEl && getComputedStyle(subEl).display !== 'none' && (subEl.textContent || '').trim().length > 0, label + ': capital subtitle visible in micro');
+            }
+            const mScale = /scale\\(([-\\d.]+)\\)/.exec(plate.getAttribute('transform') || '');
+            const cScale = mScale ? parseFloat(mScale[1]) : NaN;
+            check(Number.isFinite(cScale) && cScale >= 1 && cScale <= 1.6, label + ': valid capped capital counter-scale: ' + plate.getAttribute('transform'));
+            if (expectCounterScaled) {
+              check(cScale > 1.05 && cScale <= 1.6, label + ': capital plate counter-scales >1.05 in far zoom: ' + cScale);
+            } else if (!expectCompact) {
+              check(Math.abs(cScale - 1) < 0.01, label + ': capital plate scale is 1 in micro zoom: ' + cScale);
+            }
+            for (const junEl of visibleJuns) {
+              const junRect = junEl.getBoundingClientRect();
+              const ov = rectOverlapArea(rect, junRect);
+              check(
+                ov === 0,
+                label + ': capital plate "' + titleText + '" overlaps jun label "' + (junEl.textContent || '').trim() + '" by ' + ov.toFixed(1) + 'px2: cap=' + JSON.stringify(rect) + ' jun=' + JSON.stringify(junRect),
+              );
+            }
+          }
+        };
         const assertNoNaNTransforms = (svgEl, label) => {
           for (const el of svgEl.querySelectorAll('[transform], path[d]')) {
             const tr = el.getAttribute('transform') || '';
@@ -825,7 +871,9 @@ test(
             check(!!glmLabel && !!curLabel, 'both chain and solo sector labels render in 1-bot mid LOD');
             check(parseFloat(getComputedStyle(glmLabel).opacity) > 0.85, '2-star chain label is visible in mid LOD');
             check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'individual star labels fade out in mid LOD');
-            check(getComputedStyle(starSvg.querySelector('.capital-plate-wrap')).opacity === '0', 'capital plate fades out in mid LOD');
+            const midRouteTag = starSvg.querySelector('.star-route-tag');
+            if (midRouteTag) check(getComputedStyle(midRouteTag).opacity === '0', 'route tags fade out in 1-bot mid LOD');
+            assertCapitalPlatesVisible(starSvg, '1-bot mid LOD', { expectCompact: true, expectCounterScaled: false, checkZeroJunOverlap: true });
 
             // Verify 2-star chain label world anchor lies strictly inside its own 2-cell sector bounding box
             const glmAnchor = parseTranslateOnly(glmLabel);
@@ -927,7 +975,12 @@ test(
               zoomOutBtn.click();
             }
             await settleLodTransitions();
+            const macroScale = parseTransform(starSvg.querySelector('#starWorldRoot')).scale;
+            check(macroScale < 0.52, 'screenshot-macro zoomed out to scale < 0.52: ' + macroScale);
             check(starStage.getAttribute('data-star-lod') === 'macro', 'screenshot-macro reached macro LOD: ' + starStage.getAttribute('data-star-lod'));
+            assertCapitalPlatesVisible(starSvg, 'screenshot-macro', { expectCompact: true, expectCounterScaled: true, checkZeroJunOverlap: true });
+            check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'screenshot-macro hides task star labels');
+            check(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity === '0', 'screenshot-macro hides route tags');
             document.querySelector('#result').textContent = 'ok';
             throw '__STOP__';
           }
@@ -990,6 +1043,8 @@ test(
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-chain')).opacity) >= 0.9, 'macro LOD keeps chain sector labels legible');
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-single')).opacity) < 0.6, 'macro LOD softens solo sector labels');
           check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'macro LOD hides star labels');
+          check(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity === '0', 'macro LOD hides route tags');
+          assertCapitalPlatesVisible(starSvg, '4-bot macro LOD', { expectCompact: true, expectCounterScaled: true, checkZeroJunOverlap: true });
 
           // 4c. Zoom to mid range (0.72..1.05) -> mid / overview LOD
           for (let z = 0; z < 8 && parseTransform(worldRoot).scale < 0.78; z++) zoomInBtn.click();
@@ -998,7 +1053,8 @@ test(
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-chain')).opacity) > 0.85, 'mid LOD displays chain sector labels');
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-single')).opacity) > 0.85, 'mid LOD displays solo sector labels at full opacity');
           check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'mid LOD fades star labels');
-          check(getComputedStyle(starSvg.querySelector('.capital-plate-wrap')).opacity === '0', 'mid LOD fades capital plate');
+          check(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity === '0', 'mid LOD fades route tags');
+          assertCapitalPlatesVisible(starSvg, '4-bot mid LOD', { expectCompact: true, expectCounterScaled: true, checkZeroJunOverlap: true });
           check(parseFloat(getComputedStyle(starSvg.querySelector('.empire-watermark')).opacity) > 0.85, 'mid LOD shows empire watermarks');
 
           // 4d. Zoom in (>= 1.25) -> micro / detail LOD
@@ -1007,7 +1063,7 @@ test(
           check(starStage.getAttribute('data-zoom-lod') === 'detail' && starStage.getAttribute('data-star-lod') === 'micro', 'zooming in enters detail/micro LOD: scale=' + parseTransform(worldRoot).scale + ' lod=' + starStage.getAttribute('data-star-lod'));
           check(getComputedStyle(starSvg.querySelector('.star-jun-label')).opacity === '0', 'micro LOD fades out overview sector labels');
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity) > 0.9, 'micro LOD reveals star names & task titles');
-          check(parseFloat(getComputedStyle(starSvg.querySelector('.capital-plate-wrap')).opacity) > 0.9, 'micro LOD reveals capital nameplates');
+          assertCapitalPlatesVisible(starSvg, '4-bot micro LOD', { expectCompact: false, expectCounterScaled: false, checkZeroJunOverlap: false });
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity) > 0.9, 'micro LOD reveals route tags');
           check(parseFloat(getComputedStyle(starSvg.querySelector('.empire-watermark')).opacity) < 0.8, 'micro LOD softens empire watermarks');
 
