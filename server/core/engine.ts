@@ -77,6 +77,8 @@ import { assert, clip, Redactor, ResponseByteLimitError, sleep, type Obj } from 
 import { usageScope } from "./request-usage";
 import { buildHiddenToneHint, observeUserMessage } from "./soul";
 import { EmployeeThoughts } from "./thoughts";
+import { TownSimulation } from "./town-sim";
+import { buildTownChatContext, clearEmployeeEpisodic } from "./town-memory";
 
 /**
  * Model for a session about to run. Task sessions always follow the scene's current primary
@@ -329,6 +331,7 @@ export class Engine {
   /** Group chats: users and their employees working together (groups.ts). */
   groups: Groups;
   thoughts: EmployeeThoughts;
+  town: TownSimulation;
   fire: Fire;
   localAgents = new LocalAgents((value) => {
     const eventType = (value as Obj)?.type;
@@ -1003,6 +1006,7 @@ export class Engine {
       (type: string, data: any, session?: string) => this.emit({ type, data, session }),
     );
     this.thoughts = new EmployeeThoughts(this);
+    this.town = new TownSimulation(this);
     this.handoffs = new TaskHandoffs({
       store,
       employees: () => this.employee.all(),
@@ -1154,6 +1158,9 @@ export class Engine {
     if (!redact) {
       this.events.emit("event", e);
       this.notifyTaskbar(e);
+      if (e.type === "employee_changed" && typeof e.data?.employeeId === "string" && !e.data.deleted) {
+        void this.town?.observeEmployeeChanged(e.data.employeeId).catch(() => {});
+      }
       return;
     }
     let data = redact.value(e.data);
@@ -1167,6 +1174,9 @@ export class Engine {
       };
     this.events.emit("event", { ...e, data });
     this.notifyTaskbar(e);
+    if (e.type === "employee_changed" && typeof e.data?.employeeId === "string" && !e.data.deleted) {
+      void this.town?.observeEmployeeChanged(e.data.employeeId).catch(() => {});
+    }
   }
 
   /** 任务栏蝴蝶要跟着任务/会话状态走：只对状态迁移事件重算并下发，不在 text_delta 这类高频事件上查库。 */
@@ -1316,6 +1326,9 @@ export class Engine {
         await this.store.saveSession(target);
       }
       const input = { ...message, chatClientId, ...(senderClientId ? { senderClientId } : {}) };
+      if (target.groupId && target.employeeId && !target.taskId && message.group?.seq) {
+        this.town?.observeGroupMemberTurn(target.groupId, message.group.seq, target.employeeId);
+      }
       if (this.active.has(session)) this.steer(session, input);
       else await this.launch(session, input);
     };
@@ -1340,6 +1353,7 @@ export class Engine {
     this.closing = true;
     this.employee.close();
     this.thoughts.close();
+    this.town.close();
     await this.taskTabs.close();
     this.localAgents.close();
     await this.fire.close();
@@ -1421,6 +1435,7 @@ export class Engine {
                 const name = (await employee.profile()).name;
                 await employee.forget();
                 await this.thoughts.deleteEmployee(key);
+                await clearEmployeeEpisodic(this.store, key);
                 await removeEmployeePreviews(this.store, key);
                 droppedHandoffs = await this.handoffs.dropEmployee(key, taskIds);
                 if (ownerId) await this.triggers.dropEmployee(ownerId, key);
@@ -1912,7 +1927,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       clientAway: { clientId: string; ownerId: string } | undefined,
       error: any;
     // A member's turn in a group chat: its latest text goes to the group when the turn ends.
-    let said = "", hop = input?.hop || 0, answered = false, turnStarted = false;
+    let said = "", hop = input?.hop || 0, answered = false, turnStarted = false, townPrivateUserText = "";
     try {
       session = await this.store.session(key);
       const cloud = cloudFor(session);
@@ -2082,6 +2097,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       };
       await reinforceMemory();
       let soulObservedSeq: number | undefined;
+      let townChatInjectedSeq: number | undefined;
       const group = !session.phaseRole && worker && session.groupId && !session.taskId ? await this.groups.prompt(session.groupId, worker.employeeId) : "";
       const employeeTasks: Task[] = employee && "tasks" in employee && Array.isArray(employee.tasks) ? employee.tasks : [];
       const activeTasks = !session.phaseRole && employee && !session.taskId
@@ -2217,6 +2233,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
           latestChat = worker && !session.taskId ? latestUser : undefined;
           if (worker && !session.taskId && !session.groupId && latestUser?.seq && latestUser.seq !== soulObservedSeq && latestUser.runtime !== "turn_aborted") {
             soulObservedSeq = latestUser.seq;
+            townPrivateUserText = String(latestUser.text || "");
+            void this.town?.observePrivateChatStart(worker.employeeId).catch(() => {});
             await observeUserMessage(this.store, {
               employeeId: worker.employeeId,
               ownerId: employeeState?.ownerId || session.ownerId,
@@ -2350,6 +2368,16 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             channel: toneChannel,
           }).catch(() => "");
           if (toneHint) dynamic += "\n" + toneHint;
+          // Living-town context tail: strictly private 1v1 chat ONLY (never task/phase/group/subagent) & change-gated.
+          if (!session.taskId && !session.groupId && latestUser?.seq && latestUser.seq !== townChatInjectedSeq && latestUser.runtime !== "turn_aborted") {
+            townChatInjectedSeq = latestUser.seq;
+            const townHint = await buildTownChatContext(this.store, {
+              employeeId: worker.employeeId,
+              sessionId: session.id,
+              userText: String(latestUser.text || ""),
+            }).catch(() => "");
+            if (townHint) dynamic += "\n" + townHint;
+          }
         }
         const effectivePrinciples = employeeState ? effectiveWorkPrinciples(await getWorkPrinciples(this.store, employeeState.ownerId), employeeState.instruction) : "";
         const principles = !employeeState
@@ -2489,6 +2517,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             break;
           } catch (e: any) {
             control.signal.throwIfAborted();
+            void this.town?.observeUpstreamError(e).catch(() => {});
             effortGovernor.reset();
             if (e.kind === "repetitive") throw e;
             const isByteLimit =
@@ -3306,6 +3335,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
         if (session?.groupId && session.employeeId && !session.taskId) {
           if (!answered && !error && said) await this.groups.replied(session, session.employeeId, said, [], hop).catch(() => {});
           this.groups.changed(session.groupId);
+        }
+        if (session?.employeeId && !session.taskId && !session.groupId && !session.phaseRole && !session.agentChild && !this.closing) {
+          void this.town?.observePrivateChatEnd(session.employeeId, townPrivateUserText).catch(() => {});
         }
       }
     }

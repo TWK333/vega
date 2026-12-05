@@ -142,7 +142,7 @@ export function handleLockLost(
   target: {
     lockLost: boolean;
     lockLostReason?: string;
-    engine: { employee: { close(): void }; thoughts: { close(): void } };
+    engine: { employee: { close(): void }; thoughts: { close(): void }; town?: { close(): void } };
   },
   reason: string,
   opts?: { env?: NodeJS.ProcessEnv; exit?: () => void },
@@ -152,6 +152,7 @@ export function handleLockLost(
   console.error("[Vega] 数据库单活锁已丢失，已停止本实例任务调度以防止与新实例冲突：", reason);
   target.engine.employee.close();
   target.engine.thoughts.close();
+  target.engine.town?.close();
   if (shouldExitOnLockLost(opts?.env)) {
     console.error("[Vega] VEGA_EXIT_ON_LOCK_LOST=1，触发优雅退出以便编排器重启恢复。");
     if (opts?.exit) {
@@ -228,6 +229,8 @@ export async function initialize(pageScript: string, livePageScript: string) {
   }
   await engine.employee.start();
   await engine.thoughts.start();
+  engine.town.hasActiveSseClients = () => application!.eventsSocket.sessions.size > 0;
+  await engine.town.start();
   await engine.taskTabs.restore();
   engine.statusPush = (userId, clientId) => void application!.clientSockets.pushStatus(userId, clientId);
   engine.runtimePush = (userId) => void application!.clientSockets.pushRuntime(userId);

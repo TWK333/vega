@@ -1868,10 +1868,54 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   if (path[1] === "directory" && method === "GET") return await groups.directory();
   // Marking read is reading: read-only accounts may do it.
   if (path[2] === "read" && path.length === 3 && method === "POST") return { seq: await store.markRead(user.id, (await groups.mine(user, path[1])).session) };
+  // Town viewport presence heartbeat is allowed for read-only accounts too (membership checked).
+  if (path[2] === "town" && path[3] === "viewport" && path.length === 4 && method === "POST") {
+    await groups.mine(user, path[1]);
+    return { ok: true, ...engine.town.reportViewport(user.id, path[1], a) };
+  }
   const leaving = method === "DELETE" && path[2] === "users" && path[3] === user.id;
   if (method !== "GET" && !leaving) check(user.role !== "viewer", 403, "只读账号不能在群聊中操作");
   if (path.length === 1 && method === "POST") return await groups.create(user, a);
   const id = path[1];
+  if (path[2] === "town") {
+    if (path[3] === "snapshot" && path.length === 4 && method === "GET") return await engine.town.getSnapshot(user, id);
+    if (path[3] === "settings" && path.length === 4 && method === "PATCH") return await engine.town.updateSettings(user, id, a);
+    if (path[3] === "board-post" && path.length === 4 && method === "POST") {
+      const group = await groups.mine(user, id);
+      const input = await inputMessage({ text: typeof a.text === "string" ? a.text : "", images: a.images, files: a.files, quoteSeq: a.quoteSeq }, store, group.session, user.id);
+      return await engine.town.postToBoard(user, id, {
+        ...input,
+        text: input.text || "",
+        targetEmployeeIds: Array.isArray(a.targetEmployeeIds) ? a.targetEmployeeIds : undefined,
+        clientMessageId: typeof a.clientMessageId === "string" ? a.clientMessageId : undefined,
+      });
+    }
+    if (path[3] === "tavern-topic" && path.length === 4 && method === "POST") {
+      return await engine.town.startTavernTopic(user, id, {
+        prompt: typeof a.prompt === "string" ? a.prompt : undefined,
+        participantIds: Array.isArray(a.participantIds) ? a.participantIds : undefined,
+        random: Boolean(a.random),
+      });
+    }
+    if (path[3] === "side-quests") {
+      if (path.length === 4 && method === "GET") return await engine.town.listSideQuests(user, id);
+      if (path.length === 4 && method === "POST") return await engine.town.createSideQuest(user, id, a);
+      if (path.length === 6 && path[5] === "choose" && method === "POST") {
+        return await engine.town.chooseSideQuestOption(user, id, path[4], a.option);
+      }
+    }
+    if (path[3] === "trophies" && path.length === 4) {
+      if (method === "GET") return await engine.town.listTrophies(user, id);
+      if (method === "POST") return await engine.town.claimTrophy(user, id, a);
+    }
+    if (path[3] === "chronicles" && path.length === 4 && method === "GET") {
+      return await engine.town.getChronicles(user, id, { markRead: query.get("markRead") === "1" });
+    }
+    if (path[3] === "npcs" && path[5] === "dossier" && path.length === 6 && method === "GET") {
+      return await engine.town.getNpcDossier(user, id, path[4]);
+    }
+    throw createError({ statusCode: 404, statusMessage: "Town route not found" });
+  }
   if (path.length === 2) {
     if (method === "GET") return await groups.view(await groups.mine(user, id), user);
     if (method === "PATCH") return await groups.update(user, id, a);
