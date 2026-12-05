@@ -14,6 +14,21 @@ import { drawChibiFx, drawChibiProp } from "./chibi-props.js";
 import { computeFluidAirborneCamera, DEFAULT_POSE } from "./chibi-timeline.js";
 
 export const INK = "#111118";
+export const TOWN_INK = "#2a1d28";
+
+export const TOWN_PALETTE_ANCHORS = Object.freeze({
+  outline: "#2a1d28",
+  inkDark: "#1e141f",
+  shadowWarm: "#442e3c",
+  sunHighlight: "#fff7e6",
+  cream: "#f3e3c6",
+  creamShade: "#d9c2a0",
+  woodHi: "#e6b97a",
+  wood: "#c78f52",
+  woodDark: "#78472b",
+  glowWarm: "#ffd972",
+  glowAmber: "#f0a341",
+});
 
 export const CHIBI_SKINS = Object.freeze({
   fair:  { S: "#ffe3c4", s: "#e5a97e", sHi: "#fff4e6", P: "#ff7888", m: "#a83238" },
@@ -22,6 +37,22 @@ export const CHIBI_SKINS = Object.freeze({
   tan:   { S: "#d68f58", s: "#a86132", sHi: "#edb07e", P: "#d45c5e", m: "#782428" },
   deep:  { S: "#b0683c", s: "#824220", sHi: "#cc8658", P: "#b44c4e", m: "#601c20" },
 });
+
+export const TOWN_SKINS = Object.freeze({
+  fair:  { S: "#ffe2c6", s: "#dfa07c", s2: "#be7b5b", sHi: "#fff5e4", P: "#f08a8e", m: "#9c424b" },
+  peach: { S: "#f9cda3", s: "#d59066", s2: "#b26c4b", sHi: "#ffecd4", P: "#eb7c82", m: "#8f3b44" },
+  warm:  { S: "#e9b27e", s: "#be7a50", s2: "#995a3a", sHi: "#ffd5ad", P: "#df7075", m: "#7e343c" },
+  tan:   { S: "#d08f5c", s: "#9f5f3a", s2: "#7d432a", sHi: "#ecb486", P: "#ca666a", m: "#6c2e34" },
+  deep:  { S: "#aa6840", s: "#7c4329", s2: "#5d2e20", sHi: "#c98960", P: "#ac565a", m: "#57252a" },
+});
+
+function hexLuminance(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = ((n >> 16) & 255) / 255;
+  const g = ((n >> 8) & 255) / 255;
+  const b = (n & 255) / 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
 
 export function shadeHex(hex, amount) {
   const clean = /^#[0-9a-fA-F]{6}$/.test(hex || "") ? hex : "#3878fb";
@@ -44,47 +75,124 @@ export function mixHex(hexA, weightA, hexB) {
   return "#" + ((1 << 24) | (r << 16) | (g << 8) | bl).toString(16).slice(1);
 }
 
-export function buildChibiPalette(spec, hex, petrify = 0) {
+export function buildChibiPalette(spec, hex, petrify = 0, options = null) {
   const color = /^#[0-9a-fA-F]{6}$/.test(hex || "") ? hex : "#3878fb";
-  const skin = typeof spec.skin === "string" ? (CHIBI_SKINS[spec.skin] || CHIBI_SKINS.peach) : (spec.skin || CHIBI_SKINS.peach);
-  const hairBase = spec.hairColor || "#2c201c";
+  const isTown = options?.style === "town";
+
+  if (!isTown) {
+    const skin = typeof spec.skin === "string" ? (CHIBI_SKINS[spec.skin] || CHIBI_SKINS.peach) : (spec.skin || CHIBI_SKINS.peach);
+    const hairBase = spec.hairColor || "#2c201c";
+    const pal = {
+      O: INK,
+      E: "#161422",
+      S: skin.S,
+      s: skin.s,
+      sHi: skin.sHi || shadeHex(skin.S, 0.25),
+      P: skin.P,
+      m: skin.m,
+      H: hairBase,
+      h: spec.hairHi || shadeHex(hairBase, 0.36),
+      k: spec.hairShade || shadeHex(hairBase, -0.34),
+      A: color,
+      a: shadeHex(color, 0.34),
+      d: shadeHex(color, -0.32),
+      W: "#ffffff",
+      w: "#cfd9ec",
+      N: "#263252",
+      n: "#3d5280",
+      B: "#7d4424",
+      b: "#e0aa64",
+      G: "#98a8c2",
+      g: "#4e5c78",
+      Y: "#ffd028",
+      YD: "#d49418",
+      R: "#f02c3e",
+      RD: "#b41c2c",
+      OR: "#ff781c",
+      C: "#24dcfa",
+      V: "#22cf68",
+      VD: "#169448",
+      M: "#f24ca0",
+      BL: "#2674ff",
+    };
+    if (petrify > 0.02) {
+      const p = Math.min(1, petrify);
+      for (const key of ["S", "s", "sHi", "P", "H", "h", "k", "A", "a", "d", "N", "n", "B", "b"]) {
+        pal[key] = mixHex("#92a0b8", p, pal[key]);
+      }
+    }
+    return pal;
+  }
+
+  // Stardew / Kairosoft cozy warm palette mode (`style: "town"`)
+  // Unified warm plum-brown outline (`#2a1d28`), hue-shifted warm cream top-left highlights & warm plum shadows!
+  const skin = typeof spec.skin === "string"
+    ? (TOWN_SKINS[spec.skin] || TOWN_SKINS.peach)
+    : { ...TOWN_SKINS.peach, ...(spec.skin || {}) };
+
+  const rawHair = /^#[0-9a-fA-F]{6}$/.test(spec.hairColor || "") ? spec.hairColor : "#3a2925";
+  // Gently lift near-black hair so it separates cleanly from `#2a1d28` warm outline
+  const hairBase = hexLuminance(rawHair) < 0.07
+    ? mixHex(rawHair, 0.72, "#594452")
+    : mixHex(rawHair, 0.90, "#6e4638");
+  const hairHiRaw = spec.hairHi && /^#[0-9a-fA-F]{6}$/.test(spec.hairHi) ? spec.hairHi : mixHex(hairBase, 0.62, "#f3e3c6");
+  const hairHi = mixHex(hairHiRaw, 0.72, "#fff5db");
+  const hairHi2 = mixHex(hairHi, 0.52, "#fff9e4");
+  const hairShadeRaw = spec.hairShade && /^#[0-9a-fA-F]{6}$/.test(spec.hairShade) ? spec.hairShade : mixHex(hairBase, 0.64, "#352132");
+  const hairShade = mixHex(hairShadeRaw, 0.68, "#352132");
+
+  // Gently lift very dark outfit colors (e.g. `#1d1d21`) & warm-harmonize saturated accents
+  const accentBase = hexLuminance(color) < 0.075
+    ? mixHex(color, 0.66, "#5d4e66")
+    : mixHex(color, 0.87, "#f3e3c6");
+  const accentHi = mixHex(accentBase, 0.56, "#fff7e6");
+  const accentHi2 = mixHex(accentBase, 0.34, "#fff9d6");
+  const accentShade = mixHex(accentBase, 0.62, "#442e3c");
+  const accentDeep = mixHex(accentBase, 0.40, "#2a1d28");
+
   const pal = {
-    O: INK,
-    E: "#161422",
+    O: options?.outline || TOWN_INK,
+    O2: "#442e3c",
+    E: "#2a1d28",
     S: skin.S,
     s: skin.s,
-    sHi: skin.sHi || shadeHex(skin.S, 0.25),
+    s2: skin.s2 || mixHex(skin.s, 0.70, "#442e3c"),
+    sHi: skin.sHi || mixHex(skin.S, 0.58, "#fff7e6"),
     P: skin.P,
     m: skin.m,
     H: hairBase,
-    h: spec.hairHi || shadeHex(hairBase, 0.36),
-    k: spec.hairShade || shadeHex(hairBase, -0.34),
-    A: color,
-    a: shadeHex(color, 0.34),
-    d: shadeHex(color, -0.32),
-    W: "#ffffff",
-    w: "#cfd9ec",
-    N: "#263252",
-    n: "#3d5280",
-    B: "#7d4424",
-    b: "#e0aa64",
-    G: "#98a8c2",
-    g: "#4e5c78",
-    Y: "#ffd028",
-    YD: "#d49418",
-    R: "#f02c3e",
-    RD: "#b41c2c",
-    OR: "#ff781c",
-    C: "#24dcfa",
-    V: "#22cf68",
-    VD: "#169448",
-    M: "#f24ca0",
-    BL: "#2674ff",
+    h: hairHi,
+    h2: hairHi2,
+    k: hairShade,
+    A: accentBase,
+    a: accentHi,
+    a2: accentHi2,
+    d: accentShade,
+    d2: accentDeep,
+    W: "#fff7e6",
+    w: "#e5d7c3",
+    w2: "#c8b7a2",
+    N: "#393e5c",
+    n: "#535d84",
+    B: "#78472b",
+    b: "#d8a464",
+    G: "#b4b2be",
+    g: "#5d5669",
+    Y: "#ffd972",
+    YD: "#c8842e",
+    R: "#d94e46",
+    RD: "#9a3730",
+    OR: "#e87a46",
+    C: "#66c6dc",
+    V: "#5ea84d",
+    VD: "#3a6d3c",
+    M: "#e47ca0",
+    BL: "#4f7fc4",
   };
   if (petrify > 0.02) {
     const p = Math.min(1, petrify);
-    for (const key of ["S", "s", "sHi", "P", "H", "h", "k", "A", "a", "d", "N", "n", "B", "b"]) {
-      pal[key] = mixHex("#92a0b8", p, pal[key]);
+    for (const key of ["S", "s", "s2", "sHi", "P", "H", "h", "h2", "k", "A", "a", "a2", "d", "d2", "N", "n", "B", "b"]) {
+      pal[key] = mixHex("#a59282", p, pal[key]);
     }
   }
   return pal;
@@ -510,10 +618,11 @@ class PixelBuffer64 {
 }
 
 const sharedPB = new PixelBuffer64();
+const sharedSpriteRGBA = new Uint8ClampedArray(sharedPB.main.buffer);
 
 function getHatHeadroomY(hatKind) {
   if (hatKind === "wizard" || hatKind === "chef") return 2;
-  if (hatKind === "nurse" || hatKind === "astronaut" || hatKind === "fire" || hatKind === "pilot" || hatKind === "straw" || hatKind === "detective") return 5;
+  if (hatKind === "nurse" || hatKind === "astronaut" || hatKind === "fire" || hatKind === "pilot" || hatKind === "straw" || hatKind === "detective" || hatKind === "postman") return 5;
   return 9;
 }
 
@@ -528,11 +637,22 @@ function getSleeveColor(spec, pal, isFar) {
   return isFar ? pal.d : pal.A;
 }
 
+function getSleeveHighlight(spec, pal) {
+  const coat = spec.coat || "hoodie";
+  if (coat === "labcoat" || coat === "chef" || coat === "apron" || coat === "cafe" || coat === "vest" || coat === "overalls" || coat === "spacesuit") {
+    return pal.W;
+  }
+  if (coat === "trench") return pal.Y;
+  if (coat === "jersey") return pal.sHi;
+  if (coat === "ninja") return pal.n;
+  return pal.a;
+}
+
 // ============================================================================
 // FC / NES 热血系列 (Kunio-kun) Articulated Body, Limbs, Head, Faces & Hats
 // ============================================================================
 
-function drawArm2Bone(pb, sx, sy, sideSign, armDeg, elbowDeg, sleeveCol, handCol, cuffCol) {
+function drawArm2Bone(pb, sx, sy, sideSign, armDeg, elbowDeg, sleeveCol, handCol, cuffCol, isTown = false, sleeveHi = 0, handShade = 0) {
   const a1 = Math.PI * 0.5 - sideSign * (armDeg * Math.PI) / 180;
   const upperLen = 4.6;
   const ex = sx + Math.cos(a1) * upperLen;
@@ -544,12 +664,82 @@ function drawArm2Bone(pb, sx, sy, sideSign, armDeg, elbowDeg, sleeveCol, handCol
 
   pb.capsule(sx, sy, ex, ey, 2.2, sleeveCol);
   pb.capsule(ex, ey, hx, hy, 2.0, sleeveCol);
+  if (isTown && sleeveHi) {
+    // Top-left sunlight rim along upper shoulder/sleeve
+    pb.capsule(sx - 0.6, sy - 0.7, ex - 0.5, ey - 0.5, 0.85, sleeveHi);
+  }
   if (cuffCol) pb.ellipse(ex + (hx - ex) * 0.65, ey + (hy - ey) * 0.65, 2.1, 2.1, cuffCol);
   // Chunky Kunio-kun pixel fist / mitten
   pb.ellipse(hx, hy, 2.5, 2.5, handCol);
+  if (isTown && handShade) {
+    pb.px(hx + 1, hy + 1, handShade);
+    pb.px(hx, hy + 1.5, handShade);
+  }
 }
 
-function drawLeg2Bone(pb, hx, hy, legDeg, kneeDeg, pantsCol, pantsShade, bootCol, soleCol, yaw) {
+function drawLeg2Bone(
+  pb,
+  hx,
+  hy,
+  legDeg,
+  kneeDeg,
+  pantsCol,
+  pantsShade,
+  bootCol,
+  soleCol,
+  yaw,
+  sit = 0,
+  sideSign = 1,
+  back = 0,
+  isTown = false,
+  bootHi = 0,
+  bootShade = 0,
+) {
+  const s = sit > 0.01 ? Math.min(1, sit) : 0;
+
+  if (s > 0.01) {
+    // Seated pose: legs bend genuinely forward onto tavern chairs / park benches!
+    const swing = Math.sin((legDeg * Math.PI) / 180) * 1.4;
+    if (back >= 0.5) {
+      const kx = hx + sideSign * 0.6 * s;
+      const ky = hy + 2.4;
+      const fx = kx;
+      const fy = ky + 2.8;
+      pb.capsule(hx, hy, kx, ky, 2.2, pantsCol);
+      pb.capsule(kx, ky, fx, fy, 2.0, pantsShade);
+      pb.rrect(fx - 2.5, fy - 1.0, 5.0, 3.2, 1.1, bootCol);
+      pb.rect(fx - 2.2, fy + 1.3, 4.4, 1.2, soleCol);
+      return;
+    }
+    if (Math.abs(yaw) >= 0.32) {
+      // Side-facing chair sit: crisp 90-degree horizontal thigh forward + vertical hanging shin!
+      const dir = yaw >= 0 ? 1 : -1;
+      const kx = hx + dir * (4.1 * s);
+      const ky = hy + 3.8 * (1 - s) + 0.6 * s;
+      const fx = kx + dir * (0.4 * s) + swing;
+      const fy = ky + 4.3;
+      pb.capsule(hx, hy, kx, ky, 2.2, pantsCol);
+      pb.capsule(kx, ky, fx, fy, 2.0, pantsShade);
+      pb.rrect(fx - 2.4 + dir * 0.8, fy - 1.1, 5.6, 3.5, 1.1, bootCol);
+      if (isTown && bootHi) pb.rect(fx - 1.4 + dir * 1.1, fy - 0.8, 2.4, 1.1, bootHi);
+      if (isTown && bootShade) pb.rect(fx - 2.1 + dir * 0.4, fy + 0.6, 5.0, 0.9, bootShade);
+      pb.rect(fx - 2.2 + dir * 0.8, fy + 1.4, 5.2, 1.2, soleCol);
+      return;
+    }
+    // Front-facing bench/chair sit: splayed knees forward + prominent rounded forward-facing shoes!
+    const kx = hx + sideSign * (1.8 * s);
+    const ky = hy + 2.0;
+    const fx = hx + sideSign * (2.3 * s) + swing * 0.45;
+    const fy = ky + 2.5;
+    pb.capsule(hx, hy, kx, ky, 2.2, pantsCol);
+    pb.capsule(kx, ky, fx, fy, 2.0, pantsShade);
+    pb.rrect(fx - 2.7, fy - 1.5, 5.4, 3.9, 1.5, bootCol);
+    if (isTown && bootHi) pb.rect(fx - 1.7, fy - 1.0, 3.2, 1.2, bootHi);
+    if (isTown && bootShade) pb.rect(fx - 2.3, fy + 0.8, 4.6, 0.9, bootShade);
+    pb.rect(fx - 2.3, fy + 1.6, 4.6, 1.3, soleCol);
+    return;
+  }
+
   const a1 = Math.PI * 0.5 + (legDeg * Math.PI) / 180;
   const thighLen = 3.8;
   const kx = hx + Math.cos(a1) * thighLen;
@@ -561,13 +751,22 @@ function drawLeg2Bone(pb, hx, hy, legDeg, kneeDeg, pantsCol, pantsShade, bootCol
 
   pb.capsule(hx, hy, kx, ky, 2.2, pantsCol);
   pb.capsule(kx, ky, fx, fy, 2.0, pantsShade);
+  if (back >= 0.5 && Math.abs(yaw) < 0.25) {
+    // Compact rear boot heel silhouette when walking UP
+    pb.rrect(fx - 2.6, fy - 1.2, 5.2, 3.5, 1.1, bootCol);
+    if (isTown && bootShade) pb.rect(fx - 2.2, fy + 0.5, 4.4, 1.0, bootShade);
+    pb.rect(fx - 2.3, fy + 1.4, 4.6, 1.2, soleCol);
+    return;
+  }
   // Chunky Nekketsu athletic sneaker / boot with white sole!
   const toeDir = yaw >= 0 ? 1 : -1;
   pb.rrect(fx - 2.6 + toeDir * 0.7, fy - 1.2, 6.0, 3.6, 1.1, bootCol);
+  if (isTown && bootHi) pb.rect(fx - 1.8 + toeDir * 0.9, fy - 0.9, 2.6, 1.1, bootHi);
+  if (isTown && bootShade) pb.rect(fx - 2.2 + toeDir * 0.5, fy + 0.6, 5.4, 0.9, bootShade);
   pb.rect(fx - 2.4 + toeDir * 0.7, fy + 1.4, 5.6, 1.3, soleCol);
 }
 
-function drawTorso(pb, spec, pal, yaw, back) {
+function drawTorso(pb, spec, pal, yaw, back, isTown = false) {
   const coat = spec.coat || "hoodie";
   // Full volumetric width (stays >= 94.5% across turns — ZERO paper-squish!)
   const wScale = 1 - 0.055 * Math.abs(yaw);
@@ -580,29 +779,52 @@ function drawTorso(pb, spec, pal, yaw, back) {
   // Neck
   pb.rect(29, 33, 6, 3, pal.s);
 
+  const isLightCoat = coat === "labcoat" || coat === "chef" || coat === "apron" || coat === "cafe" || coat === "spacesuit";
   const baseFill =
-    coat === "labcoat" || coat === "chef" || coat === "apron" || coat === "cafe" || coat === "spacesuit" ? pal.W
+    isLightCoat ? pal.W
       : coat === "trench" ? pal.b
         : coat === "ninja" ? pal.N
           : pal.A;
   const shadeFill =
-    coat === "labcoat" || coat === "chef" || coat === "apron" || coat === "cafe" || coat === "spacesuit" ? pal.w
+    isLightCoat ? pal.w
       : coat === "trench" ? pal.B
         : coat === "ninja" ? pal.E
           : pal.d;
   const hiFill =
-    coat === "labcoat" || coat === "chef" || coat === "apron" || coat === "cafe" || coat === "spacesuit" ? pal.W
+    isLightCoat ? pal.W
       : coat === "trench" ? pal.Y
         : coat === "ninja" ? pal.n
           : pal.a;
 
   // Chunky Nekketsu boxy-rounded torso silhouette
   pb.rrect(x0, y0, w, h, 3.0, baseFill);
-  // Flat crisp NES 2-tone side shadow + bright left shoulder highlight
-  pb.rect(x0 + w * 0.68 - yaw * 1.5, y0 + 1, w * 0.32, h - 2, shadeFill);
-  pb.rect(x0 + 1, y0 + 1, w * 0.24, 3, hiFill);
 
-  if (back < 0.55) {
+  if (isTown) {
+    // Stardew / Kairosoft 3-tone warm lighting: top-left sunlit rim + mid shade + warm deep hem/AO shadow
+    const deepFill = isLightCoat ? (pal.w2 || pal.w)
+      : coat === "trench" ? (pal.O2 || pal.B)
+        : coat === "ninja" ? pal.E
+          : (pal.d2 || pal.d);
+    const rimFill = isLightCoat ? pal.W
+      : coat === "trench" ? pal.W
+        : coat === "ninja" ? pal.n
+          : (pal.a2 || pal.a);
+
+    pb.rect(x0 + w * 0.64 - yaw * 1.4, y0 + 1, w * 0.36, h - 2, shadeFill);
+    pb.rect(x0 + w * 0.84 - yaw * 0.9, y0 + 2, w * 0.16, h - 3, deepFill);
+    pb.rect(x0 + 2, y0 + h - 1.8, w - 4, 1.5, deepFill);
+    // Top-left sunlight shoulder rim
+    pb.rect(x0 + 1, y0 + 1, w * 0.30, 2.5, hiFill);
+    pb.rect(x0 + 1.5, y0 + 0.8, w * 0.18, 1.2, rimFill);
+    // Subtle chin/collar ambient-occlusion shadow directly beneath the head
+    pb.rect(x0 + 4, y0, w - 8, 1.4, deepFill);
+  } else {
+    // Flat crisp NES 2-tone side shadow + bright left shoulder highlight
+    pb.rect(x0 + w * 0.68 - yaw * 1.5, y0 + 1, w * 0.32, h - 2, shadeFill);
+    pb.rect(x0 + 1, y0 + 1, w * 0.24, 3, hiFill);
+  }
+
+  if (back < 0.5) {
     if (coat === "hoodie") {
       // Kunio-style sporty hoodie collar, drawstrings & front pocket
       pb.rect(cx - 3, y0 + 1, 1, 5, pal.W);
@@ -708,7 +930,13 @@ function drawTorso(pb, spec, pal, yaw, back) {
       pb.capsule(26, y0 + 1, 38, y0 + 11, 1.3, pal.G);
       pb.rect(x0, y0 + 9, w, 2.5, pal.A);
     } else if (coat === "trench" || coat === "apron" || coat === "cafe") {
-      pb.rect(x0, y0 + 8, w, 2, coat === "trench" ? pal.B : pal.A);
+      pb.rect(x0, y0 + 8, w, 2, coat === "trench" ? pal.B : coat === "cafe" ? pal.B : pal.A);
+      if (isTown && (coat === "apron" || coat === "cafe")) {
+        const tieCol = coat === "cafe" ? pal.b : pal.a;
+        pb.rect(30, y0 + 7.5, 4, 3, tieCol);
+        pb.px(29, y0 + 10.5, tieCol);
+        pb.px(34, y0 + 10.5, tieCol);
+      }
     }
   }
 
@@ -716,6 +944,10 @@ function drawTorso(pb, spec, pal, yaw, back) {
   if (spec.legs === "skirt") {
     const skCol = coat === "labcoat" || coat === "cafe" ? pal.N : pal.d;
     pb.rrect(x0 - 1, y0 + h - 2.5, w + 2, 4.2, 1.2, skCol);
+    if (isTown) {
+      pb.rect(x0, y0 + h + 0.5, w, 1.1, pal.d2 || pal.O2 || pal.E);
+      pb.rect(x0 + 1, y0 + h - 2.0, w * 0.25, 1.2, coat === "labcoat" || coat === "cafe" ? pal.n : pal.A);
+    }
   }
 }
 
@@ -740,7 +972,7 @@ function drawBackHair(pb, spec, pal, yaw, sway, lift) {
   }
 }
 
-function drawHat(pb, kind, pal, yaw, back, hatLift, hatTilt, sway) {
+function drawHat(pb, kind, pal, yaw, back, hatLift, hatTilt, sway, isTown = false) {
   if (!kind) return;
   pb.save();
   pb.translate(32 + yaw * 2.0, 14 + hatLift);
@@ -760,13 +992,15 @@ function drawHat(pb, kind, pal, yaw, back, hatLift, hatTilt, sway) {
     pb.ellipse(5, -5.2, 4.3, 3.8, pal.W);
     pb.rrect(-8, -3.8, 16, 4.8, 1, pal.W);
     pb.rect(-7, -0.5, 14, 1.5, pal.w);
+    if (isTown) pb.rect(3, -5, 4, 3, pal.w);
   } else if (kind === "beret") {
     pb.ellipse(-1 + yaw * 1.5, -2.5, 12, 5.2, pal.A);
+    if (isTown) pb.rect(2 + yaw, -3, 8, 3.5, pal.d);
     pb.rect(-7 + yaw, -5, 5, 2, pal.a);
     pb.rect(-1, -9, 2, 3, pal.d);
   } else if (kind === "goggles") {
     pb.rrect(-13, -1, 26, 3.5, 1, pal.g);
-    if (back < 0.55) {
+    if (back < 0.5) {
       const cx = yaw * 4.2;
       for (const gx of [-4.6, 4.6]) {
         pb.ellipse(cx + gx, 0.5, 3.8, 3.8, pal.g);
@@ -782,7 +1016,7 @@ function drawHat(pb, kind, pal, yaw, back, hatLift, hatTilt, sway) {
       pb.rect(yaw * 3 - 2, 0, 4, 2.2, pal.W);
     }
     if (kind === "headband") {
-      const tx = back > 0.5 ? 0 : -12 - yaw * 5;
+      const tx = back >= 0.5 ? 0 : -12 - yaw * 5;
       pb.capsule(tx, 1, tx - 6 + sway * 0.6, 5, 1.3, pal.A);
       pb.capsule(tx, 1, tx - 5 + sway * 0.4, 7, 1.1, pal.d);
       if (back < 0.5) pb.rect(yaw * 3 - 1.5, 0.2, 3, 2, pal.Y);
@@ -790,6 +1024,10 @@ function drawHat(pb, kind, pal, yaw, back, hatLift, hatTilt, sway) {
   } else if (kind === "detective") {
     pb.ellipse(0, 0.5, 15.5, 3.0, pal.b);
     pb.ellipse(0, -1.5, 10.5, 5.5, pal.b);
+    if (isTown) {
+      pb.rect(-7, -5.5, 5, 2, pal.Y);
+      pb.rect(4, -4, 5, 4, pal.B);
+    }
     pb.rect(-10, -2, 20, 2.2, pal.A);
   } else if (kind === "headphones") {
     pb.capsule(-13, 7, -12, 0, 1.3, pal.A);
@@ -810,6 +1048,10 @@ function drawHat(pb, kind, pal, yaw, back, hatLift, hatTilt, sway) {
   } else if (kind === "straw") {
     pb.ellipse(0, 0.5, 17, 3.2, pal.b);
     pb.ellipse(0, -1.5, 10, 5.5, pal.b);
+    if (isTown) {
+      pb.rect(-7, -5.5, 5, 2, pal.Y);
+      pb.rect(3, -4, 6, 4, pal.B);
+    }
     pb.rect(-10, -2, 20, 2.2, pal.A);
   } else if (kind === "courier") {
     pb.ellipse(0, 1.5, 13, 7.5, pal.A);
@@ -818,6 +1060,7 @@ function drawHat(pb, kind, pal, yaw, back, hatLift, hatTilt, sway) {
   } else if (kind === "wizard") {
     pb.ellipse(0, 1, 16.5, 3.2, pal.A);
     pb.tri(-10, 0, 10, 0, 2 + sway * 0.6 - yaw * 3, -11.5, pal.A);
+    if (isTown) pb.tri(-7, -2, -1, -2, -1 + sway * 0.4 - yaw * 2, -8, pal.a);
     pb.rect(-9.5, -2, 19, 2.2, pal.Y);
     pb.rect(1 + sway * 0.6 - yaw * 3, -12.5, 2.5, 2.5, pal.Y);
   } else if (kind === "pilot") {
@@ -828,12 +1071,44 @@ function drawHat(pb, kind, pal, yaw, back, hatLift, hatTilt, sway) {
   } else if (kind === "hardhat") {
     pb.ellipse(yaw * 2, 0.5, 14.5, 2.8, pal.Y);
     pb.ellipse(0, -1, 11.5, 6, pal.Y);
+    if (isTown) pb.rect(-7, -5, 4, 2, pal.W);
     pb.rect(-2, -8, 4, 7, pal.YD);
   } else if (kind === "bow") {
     const cx = yaw * 2.5;
     pb.ellipse(cx - 5.5, -2, 5, 3.2, pal.A);
     pb.ellipse(cx + 5.5, -2, 5, 3.2, pal.A);
     pb.ellipse(cx, -2, 2.4, 2.4, pal.a);
+  } else if (kind === "maid") {
+    // Refined guild receptionist lace hairband with delicate side star-ribbon clip
+    const cx = back >= 0.5 ? 0 : yaw * 2.4;
+    pb.rrect(-12, -1.6, 24, 3.2, 1.4, pal.W);
+    pb.rect(-9, -3.0, 4, 2, pal.W);
+    pb.rect(-3, -3.5, 6, 2.2, pal.W);
+    pb.rect(5, -3.0, 4, 2, pal.W);
+    pb.rect(-11, 0.6, 22, 1.1, pal.w);
+    // Cute side bow & starlight gold gem (positioned neatly at crown-right so it reads as a hair ribbon!)
+    const bx = back >= 0.5 ? 0 : cx + 6.0;
+    pb.ellipse(bx - 3.2, -2.0, 2.8, 2.0, pal.A);
+    pb.ellipse(bx + 3.2, -2.0, 2.8, 2.0, pal.A);
+    pb.ellipse(bx, -2.0, 1.8, 1.8, pal.Y);
+    pb.px(bx - 0.5, -2.5, pal.W);
+    if (back >= 0.5) {
+      pb.capsule(-2, 0, -4 + sway * 0.3, 5, 1.2, pal.A);
+      pb.capsule(2, 0, 4 + sway * 0.3, 5, 1.2, pal.d);
+    }
+  } else if (kind === "postman") {
+    // Cozy vintage peaked postman cap with warm brim & golden wing emblem
+    if (back < 0.5) pb.ellipse(yaw * 3.8, 1.2, 12.8, 2.4, pal.E);
+    else pb.ellipse(0, 1.0, 12.0, 2.0, pal.d);
+    pb.rrect(-11.5, -5.8, 23, 6.8, 2.5, pal.A);
+    pb.rect(3, -5.0, 8, 5.5, pal.d);
+    pb.rect(-9.5, -4.8, 7, 2, pal.a);
+    pb.rect(-11, -1.2, 22, 1.8, pal.d);
+    if (back < 0.5) {
+      const cx = yaw * 3.8;
+      pb.rect(cx - 3, -4.2, 6, 2.4, pal.Y);
+      pb.px(cx, -3.5, pal.W);
+    }
   }
   pb.restore();
 }
@@ -1084,7 +1359,7 @@ function stampNekketsuFace(pb, spec, pal, pose, yaw, faceCenterX = 32, faceCente
   }
 }
 
-function drawHead(pb, spec, pal, pose, yaw, back, sway, lift) {
+function drawHead(pb, spec, pal, pose, yaw, back, sway, lift, isTown = false) {
   pb.save();
   // Continuous soft deadzone on headTilt prevents cliff jumps & 64×64 outline pixel boiling!
   const effHeadTilt = softDeadzone(pose.headTilt ?? 0, 2.5);
@@ -1102,6 +1377,7 @@ function drawHead(pb, spec, pal, pose, yaw, back, sway, lift) {
     pb.rrect(32 - rx, 12.5, rx * 2, 22.5, 9, pal.W);
     pb.rect(32 - rx + 4, 14, 5, 2, pal.sHi);
     pb.rect(32 + rx * 0.45, 15, rx * 0.48, 17, pal.w);
+    if (isTown) pb.rect(32 + rx * 0.68, 17, rx * 0.25, 14, pal.w2 || pal.G);
     // Side comms pods
     pb.rrect(32 - rx - 2.5, 20, 3.5, 6, 1, pal.G);
     pb.rrect(32 + rx - 1, 20, 3.5, 6, 1, pal.G);
@@ -1140,7 +1416,7 @@ function drawHead(pb, spec, pal, pose, yaw, back, sway, lift) {
   if (spec.customKind === "ninja") {
     // Classic FC Ninja Gaiden / 热血时代剧 shinobi hood + fluttering scarf!
     const rx = 13.2 * (1 - 0.04 * Math.abs(yaw));
-    const tailX = back > 0.5 ? 32 : 20 - yaw * 7;
+    const tailX = back >= 0.5 ? 32 : 20 - yaw * 7;
     pb.capsule(tailX, 19, tailX - 9 + sway * 0.8, 22 + lift * 0.5, 2.0, pal.A);
     pb.capsule(tailX, 20, tailX - 7 + sway * 0.6, 26 + lift * 0.4, 1.5, pal.d);
     pb.rrect(32 - rx, 13.5, rx * 2, 21.5, 7, pal.N);
@@ -1183,63 +1459,149 @@ function drawHead(pb, spec, pal, pose, yaw, back, sway, lift) {
 
   // STANDARD CHUNKY 热血系列 (KUNIO-KUN) VOLUMETRIC PIXEL HEAD!
   const rx = 13.0 * (1 - 0.045 * Math.abs(yaw)); // Stays >= 95.5% full chunky width!
-  const earL = 32 - rx - 1.2 - yaw * 2.0;
-  const earR = 32 + rx + 1.2 - yaw * 2.0;
-  if (yaw < 0.65) pb.rrect(earL - 1.8, 23.5, 3.6, 5.2, 1.5, pal.S);
-  if (yaw > -0.65) pb.rrect(earR - 1.8, 23.5, 3.6, 5.2, 1.5, pal.S);
-
-  // Chunky square-jawed Nekketsu head silhouette (wider cheeks, crisp flat-rounded jawline!)
-  pb.rrect(32 - rx, 14.0, rx * 2, 21.5, 6.2, pal.S);
-  // Crisp flat NES cheek/chin shadow + bright forehead pixel highlight
-  pb.rect(32 - rx + 2, 33.0, rx * 2 - 4, 2.2, pal.s);
-  pb.rect(32 + rx * 0.55 - yaw * 2, 18, rx * 0.4, 14, pal.s);
-  pb.rect(32 - rx * 0.5, 19, 3, 2, pal.sHi);
-
-  // Sculpted chunky FC hair crown + iconic Kunio-kun pompadour / spiky / fluffy / bun!
   const hs = spec.hairStyle || "short";
-  if (pose.headStyle === "afro") {
-    for (const [ax, ay, ar] of [[21, 17, 7], [28, 12, 7.5], [37, 12, 7.5], [43, 17, 7]]) {
-      pb.ellipse(ax, ay, ar, ar, pal.E);
+
+  if (back >= 0.5 && pose.headStyle !== "afro") {
+    // CLEAN REAR-HEAD RENDERING (walking UP): zero front bangs/face/forehead bleed-through!
+    const coversEars = hs === "long" || hs === "wavy" || hs === "bob" || hs === "twintails";
+    if (!coversEars) {
+      const earL = 32 - rx - 1.0;
+      const earR = 32 + rx + 1.0;
+      pb.rrect(earL - 1.5, 24.0, 3.0, 4.6, 1.4, pal.s);
+      pb.rrect(earR - 1.5, 24.0, 3.0, 4.6, 1.4, pal.s);
     }
-  } else if (back > 0.5) {
-    pb.rrect(32 - rx - 0.6, 13.2, rx * 2 + 1.2, 21.8, 6.5, pal.H);
-    pb.rect(32 - 6, 16, 12, 2.5, pal.h);
-    pb.rect(32 - rx + 2, 31, rx * 2 - 4, 3.5, pal.k);
-  } else {
-    const fx = yaw * 5.2;
-    // Bold Nekketsu hair cap + sideburns
-    pb.rrect(32 - rx - 0.8, 12.6, rx * 2 + 1.6, 9.2, 4.5, pal.H);
-    // Chunky angular bangs over forehead
-    pb.tri(32 - rx, 20, 32 - rx + 5, 20, 32 - rx + 1, 25, pal.H);
-    pb.tri(32 + rx - 5, 20, 32 + rx, 20, 32 + rx - 1, 25, pal.H);
-    if (hs === "sidepart") {
-      pb.tri(22 + fx * 0.4, 18, 39 + fx * 0.4, 18, 34 + fx * 0.5, 23, pal.H);
-    } else {
-      pb.tri(26 + fx * 0.4, 18, 32 + fx * 0.4, 18, 29 + fx * 0.5, 22.5, pal.H);
-      pb.tri(33 + fx * 0.4, 18, 39 + fx * 0.4, 18, 36 + fx * 0.5, 22.5, pal.H);
+    // Subtle shaded nape of neck under short/updo hair
+    if (hs !== "long" && hs !== "wavy" && hs !== "bob") {
+      pb.rect(29, 32.8, 6, 2.8, pal.s);
     }
 
+    // Full sculpted back-of-head hair silhouette
+    pb.rrect(32 - rx - 0.8, 12.8, rx * 2 + 1.6, 22.0, 6.6, pal.H);
+
+    // Hairstyle-faithful back-of-head volume & attachments
     if (hs === "spiky") {
-      // ICONIC KUNIO-KUN CHUNKY POMPADOUR / SPIKY DELINQUENT CREST!
-      pb.tri(22 + fx * 0.3, 14, 29 + fx * 0.3, 14, 25 + sway * 0.25, 7.5, pal.H);
-      pb.tri(27 + fx * 0.3, 14, 36 + fx * 0.3, 14, 33 + sway * 0.35 + fx * 0.3, 6.2, pal.H);
-      pb.tri(35 + fx * 0.3, 14, 43 + fx * 0.3, 14, 41 + sway * 0.25, 8.8, pal.H);
+      pb.tri(21, 14, 28, 14, 24 + sway * 0.25, 7.5, pal.H);
+      pb.tri(27, 14, 36, 14, 32 + sway * 0.35, 6.2, pal.H);
+      pb.tri(35, 14, 43, 14, 40 + sway * 0.25, 8.8, pal.H);
     } else if (hs === "fluffy") {
-      for (const [cx, cy, r] of [[22, 14, 4.5], [29, 11, 5.2], [37, 11.5, 5.0], [43, 14.5, 4.2]]) {
-        pb.ellipse(cx + fx * 0.15 + sway * 0.15, cy, r, r, pal.H);
+      for (const [cx, cy, r] of [[22, 14.5, 4.6], [29, 11.5, 5.2], [36, 11.5, 5.0], [42.5, 14.5, 4.4]]) {
+        pb.ellipse(cx + sway * 0.15, cy, r, r, pal.H);
       }
     } else if (hs === "bun") {
-      pb.ellipse(32 - yaw * 2, 10, 5.2, 5.2, pal.H);
-      pb.rect(28 - yaw * 2, 13.5, 8, 2, pal.A);
+      pb.ellipse(32 - yaw * 2, 10.2, 5.2, 5.0, pal.H);
+      pb.rect(28 - yaw * 2, 13.4, 8, 2.0, pal.A);
+      if (isTown) pb.rect(29.5 - yaw * 2, 7.6, 3.5, 1.5, pal.h);
+    } else if (hs === "bob") {
+      pb.rrect(32 - rx - 1.4, 16, rx * 2 + 2.8, 21.2, 7, pal.H);
+      pb.rect(32 - rx + 1, 32.5, rx * 2 - 2, 4.2, pal.k);
+    } else if (hs === "long" || hs === "wavy") {
+      const px = sway * 0.35;
+      pb.rrect(32 - rx - 0.6 + px * 0.4, 17, rx * 2 + 1.2, 24.5, 6.5, pal.H);
+      pb.rect(32 - rx + 1.2 + px * 0.4, 34.5, rx * 2 - 2.4, 6.5, pal.k);
+      if (hs === "wavy") {
+        pb.ellipse(23 + px * 0.5, 40.5, 3.2, 2.2, pal.k);
+        pb.ellipse(32 + px * 0.5, 41.4, 3.8, 2.2, pal.k);
+        pb.ellipse(41 + px * 0.5, 40.5, 3.2, 2.2, pal.k);
+      }
+      // Gentle backlit luster wave across mid-back hair
+      pb.rect(24 + px * 0.3, 27, 6, 1.8, pal.h);
     }
 
-    // Crisp 2-tone FC hair specular highlight pixels!
-    pb.rect(25 + fx * 0.35, 15, 7, 2, pal.h);
-    pb.rect(34 + fx * 0.35, 15, 3, 2, pal.h);
-    pb.rect(32 + rx * 0.4, 15, rx * 0.55, 5, pal.k);
+    // Smooth back-of-head 3-tone warm shading (top-left crown sheen + lower/right shadow)
+    pb.rect(32 + rx * 0.42, 15, rx * 0.54, 17, pal.k);
+    pb.rect(32 - rx + 2, 30.8, rx * 2 - 4, 3.6, pal.k);
+    pb.rect(23.5, 15.2, 8, 2.2, pal.h);
+    pb.rect(33.5, 15.8, 3.5, 1.8, pal.h);
+    if (isTown && pal.h2) {
+      pb.rect(24, 14.2, 5.5, 1.3, pal.h2);
+    }
+
+    // Rear ponytail & twintails sit on top of the back hair cap!
+    if (hs === "ponytail") {
+      const tx = 32 + sway * 0.55;
+      pb.capsule(32, 22, tx, 36 + lift * 0.4, 3.9, pal.H);
+      pb.capsule(31, 23, tx - 0.8, 32 + lift * 0.3, 1.4, pal.h);
+      pb.capsule(33.5, 25, tx + 1.5, 36 + lift * 0.4, 1.5, pal.k);
+      pb.ellipse(32, 21.5, 2.8, 2.2, pal.A);
+    } else if (hs === "twintails") {
+      pb.rect(31.5, 16, 1.2, 14, pal.k); // neat center back-part line
+      pb.capsule(19.5, 22, 15.5 + sway * 0.35, 35.5 + lift * 0.35, 3.3, pal.H);
+      pb.capsule(44.5, 22, 48.5 + sway * 0.35, 35.5 + lift * 0.35, 3.3, pal.H);
+      pb.capsule(18.5, 24, 15.2 + sway * 0.35, 31 + lift * 0.3, 1.2, pal.h);
+      pb.capsule(45.5, 25, 48.8 + sway * 0.35, 35.5 + lift * 0.35, 1.3, pal.k);
+      pb.ellipse(19.5, 21.5, 2.3, 2.1, pal.A);
+      pb.ellipse(44.5, 21.5, 2.3, 2.1, pal.A);
+    }
+  } else {
+    const earL = 32 - rx - 1.2 - yaw * 2.0;
+    const earR = 32 + rx + 1.2 - yaw * 2.0;
+    if (yaw < 0.65) pb.rrect(earL - 1.8, 23.5, 3.6, 5.2, 1.5, pal.S);
+    if (yaw > -0.65) pb.rrect(earR - 1.8, 23.5, 3.6, 5.2, 1.5, pal.S);
+
+    // Chunky square-jawed Nekketsu head silhouette (wider cheeks, crisp flat-rounded jawline!)
+    pb.rrect(32 - rx, 14.0, rx * 2, 21.5, 6.2, pal.S);
+    if (isTown) {
+      // Warm 3-tone face shading: sunlit upper-left cheek/forehead + soft mid-shadow + deep jaw edge
+      pb.rect(32 - rx + 2, 32.5, rx * 2 - 4, 2.6, pal.s);
+      pb.rect(32 - rx + 4, 34.0, rx * 2 - 8, 1.2, pal.s2 || pal.s);
+      pb.rect(32 + rx * 0.52 - yaw * 2, 18, rx * 0.44, 14.5, pal.s);
+      pb.rect(32 + rx * 0.78 - yaw * 1.4, 21, rx * 0.20, 10, pal.s2 || pal.s);
+      pb.rect(32 - rx * 0.58, 19, 4.5, 2.5, pal.sHi);
+      pb.rect(32 - rx * 0.68, 25, 2.5, 2.0, pal.sHi);
+    } else {
+      // Crisp flat NES cheek/chin shadow + bright forehead pixel highlight
+      pb.rect(32 - rx + 2, 33.0, rx * 2 - 4, 2.2, pal.s);
+      pb.rect(32 + rx * 0.55 - yaw * 2, 18, rx * 0.4, 14, pal.s);
+      pb.rect(32 - rx * 0.5, 19, 3, 2, pal.sHi);
+    }
+
+    // Sculpted chunky FC hair crown + iconic Kunio-kun pompadour / spiky / fluffy / bun!
+    if (pose.headStyle === "afro") {
+      for (const [ax, ay, ar] of [[21, 17, 7], [28, 12, 7.5], [37, 12, 7.5], [43, 17, 7]]) {
+        pb.ellipse(ax, ay, ar, ar, pal.E);
+      }
+    } else {
+      const fx = yaw * 5.2;
+      // Bold Nekketsu hair cap + sideburns
+      pb.rrect(32 - rx - 0.8, 12.6, rx * 2 + 1.6, 9.2, 4.5, pal.H);
+      // Chunky angular bangs over forehead
+      pb.tri(32 - rx, 20, 32 - rx + 5, 20, 32 - rx + 1, 25, pal.H);
+      pb.tri(32 + rx - 5, 20, 32 + rx, 20, 32 + rx - 1, 25, pal.H);
+      if (hs === "sidepart") {
+        pb.tri(22 + fx * 0.4, 18, 39 + fx * 0.4, 18, 34 + fx * 0.5, 23, pal.H);
+      } else {
+        pb.tri(26 + fx * 0.4, 18, 32 + fx * 0.4, 18, 29 + fx * 0.5, 22.5, pal.H);
+        pb.tri(33 + fx * 0.4, 18, 39 + fx * 0.4, 18, 36 + fx * 0.5, 22.5, pal.H);
+      }
+
+      if (hs === "spiky") {
+        // ICONIC KUNIO-KUN CHUNKY POMPADOUR / SPIKY DELINQUENT CREST!
+        pb.tri(22 + fx * 0.3, 14, 29 + fx * 0.3, 14, 25 + sway * 0.25, 7.5, pal.H);
+        pb.tri(27 + fx * 0.3, 14, 36 + fx * 0.3, 14, 33 + sway * 0.35 + fx * 0.3, 6.2, pal.H);
+        pb.tri(35 + fx * 0.3, 14, 43 + fx * 0.3, 14, 41 + sway * 0.25, 8.8, pal.H);
+      } else if (hs === "fluffy") {
+        for (const [cx, cy, r] of [[22, 14, 4.5], [29, 11, 5.2], [37, 11.5, 5.0], [43, 14.5, 4.2]]) {
+          pb.ellipse(cx + fx * 0.15 + sway * 0.15, cy, r, r, pal.H);
+        }
+      } else if (hs === "bun") {
+        pb.ellipse(32 - yaw * 2, 10, 5.2, 5.2, pal.H);
+        pb.rect(28 - yaw * 2, 13.5, 8, 2, pal.A);
+        if (isTown) pb.rect(29.5 - yaw * 2, 7.6, 3.5, 1.5, pal.h);
+      }
+
+      // Crisp hair specular highlights & right crown shadow
+      pb.rect(25 + fx * 0.35, 15, 7, 2, pal.h);
+      pb.rect(34 + fx * 0.35, 15, 3, 2, pal.h);
+      if (isTown && pal.h2) {
+        // Top-left sunlit rim gleam on hair crown
+        pb.rect(23 + fx * 0.25, 13.4, 6, 1.3, pal.h2);
+        if (hs === "spiky") pb.px(25 + sway * 0.25, 9.5, pal.h2);
+      }
+      pb.rect(32 + rx * 0.4, 15, rx * 0.55, 5, pal.k);
+    }
   }
 
-  // Commit head + hair with razor-sharp 1px pure black FC outline!
+  // Commit head + hair with razor-sharp 1px outline (`#111118` in avatar mode, `#2a1d28` in town mode)!
   pb.commitLayer(pal.O);
 
   // ALWAYS stamp the iconic FC Kunio-kun integer-pixel face orthogonally at the unified world face center!
@@ -1262,7 +1624,7 @@ function drawHead(pb, spec, pal, pose, yaw, back, sway, lift) {
 
   // Draw signature hat on its own crisp 1px-outlined pixel layer!
   if (spec.hatKind && pose.headStyle !== "afro") {
-    drawHat(pb, spec.hatKind, pal, yaw, back, pose.hatLift ?? 0, pose.hatTilt ?? 0, sway);
+    drawHat(pb, spec.hatKind, pal, yaw, back, pose.hatLift ?? 0, pose.hatTilt ?? 0, sway, isTown);
     pb.commitLayer(pal.O);
   }
 
@@ -1282,14 +1644,24 @@ function drawPropWithOutline(pb, propName, x, y, rot, scale, opacity, pal, timeS
 }
 
 // ============================================================================
-// Master 64×64 Pixel-Buffer Frame Renderer (Shared by Canvas 2D AND Static SVG!)
+// Master 64×64 Pixel-Buffer Frame Renderer (Shared by Canvas 2D, Town Sprites & Static SVG!)
 // ============================================================================
 
-function renderChibiPixelBuffer(pb, role, hex, poseInput, theme = "light", includeBg = true) {
+function renderChibiPixelBuffer(
+  pb,
+  role,
+  hex,
+  poseInput,
+  theme = "light",
+  includeBg = true,
+  includeShadow = true,
+  style = "avatar",
+) {
   const pose = poseInput || role.idlePose || DEFAULT_POSE;
   const spec = role.spec || role;
   const color = /^#[0-9a-fA-F]{6}$/.test(hex || "") ? hex : "#3878fb";
-  const hexPal = buildChibiPalette(spec, color, pose.petrify ?? 0);
+  const isTown = style === "town";
+  const hexPal = buildChibiPalette(spec, color, pose.petrify ?? 0, isTown ? { style: "town" } : null);
   const pal = packPalette(hexPal);
 
   const bgHex = theme === "ink-dark" ? mixHex(color, 0.24, "#1a2138") : shadeHex(color, 0.87);
@@ -1297,6 +1669,7 @@ function renderChibiPixelBuffer(pb, role, hex, poseInput, theme = "light", inclu
 
   const yaw = Math.max(-1, Math.min(1, pose.yaw ?? 0));
   const back = Math.max(0, Math.min(1, pose.back ?? 0));
+  const sit = Math.max(0, Math.min(1, pose.sit ?? 0));
   const sway = pose.hairSway ?? 0;
   const lift = pose.hairLift ?? 0;
   const timeSec = pose.timeSec ?? 0;
@@ -1304,12 +1677,14 @@ function renderChibiPixelBuffer(pb, role, hex, poseInput, theme = "light", inclu
   const cam = computeFluidAirborneCamera(pose, getHatHeadroomY(spec.hatKind));
   const liftAmt = Math.max(0, -cam.y);
 
-  // 1. Crisp dark pixel ground shadow
-  pb.direct = true;
-  const shScale = Math.max(0.45, 1 - liftAmt * 0.04) * (pose.scale ?? 1);
-  const shadowU32 = packHex("#111118", 52);
-  pb.ellipse(32 + (pose.x ?? 0), 59, 12.5 * shScale, 2.2 * shScale, shadowU32);
-  pb.direct = false;
+  // 1. Crisp dark pixel ground shadow (optional so town-engine can draw world-grounded shadows separately!)
+  if (includeShadow) {
+    pb.direct = true;
+    const shScale = Math.max(0.45, 1 - liftAmt * 0.04) * (pose.scale ?? 1);
+    const shadowU32 = packHex(isTown ? TOWN_INK : "#111118", isTown ? 58 : 52);
+    pb.ellipse(32 + (pose.x ?? 0), 59, 12.5 * shScale, 2.2 * shScale, shadowU32);
+    pb.direct = false;
+  }
 
   // Helper to paint the full character at a body transform (reused for ninja/dash afterimages!)
   const paintBody = (ghostTint = 0) => {
@@ -1337,52 +1712,56 @@ function renderChibiPixelBuffer(pb, role, hex, poseInput, theme = "light", inclu
     const shRx = 32 + shSpread + yaw * 1.3;
     const shY = 38.0;
     const handCol = spec.coat === "spacesuit" ? pal.W : pal.S;
+    const handShade = spec.coat === "spacesuit" ? pal.w : pal.s;
     const cuffCol = spec.coat === "fire" ? pal.Y : spec.coat === "pilot" ? pal.Y : spec.coat === "ninja" ? pal.A : spec.coat === "jersey" ? pal.C : 0;
+    const sleeveHi = isTown ? getSleeveHighlight(spec, pal) : 0;
 
     const farArm = yaw > 0.15 ? "L" : yaw < -0.15 ? "R" : null;
     if (farArm === "L") {
-      drawArm2Bone(pb, shLx, shY, -1, pose.armL ?? 14, pose.elbowL ?? 16, getSleeveColor(spec, pal, true), handCol, cuffCol);
+      drawArm2Bone(pb, shLx, shY, -1, pose.armL ?? 14, pose.elbowL ?? 16, getSleeveColor(spec, pal, true), handCol, cuffCol, false, 0, 0);
       commit(pal.O);
     } else if (farArm === "R") {
-      drawArm2Bone(pb, shRx, shY, 1, pose.armR ?? 14, pose.elbowR ?? 16, getSleeveColor(spec, pal, true), handCol, cuffCol);
+      drawArm2Bone(pb, shRx, shY, 1, pose.armR ?? 14, pose.elbowR ?? 16, getSleeveColor(spec, pal, true), handCol, cuffCol, false, 0, 0);
       commit(pal.O);
     }
 
-    // Legs & chunky Nekketsu sneakers/boots
+    // Legs & chunky sneakers/boots (with `sit` channel + warm 3-tone shading in town mode!)
     const legSpread = 4.2 * Math.cos(yaw * 0.65);
     const legLx = 32 - legSpread + yaw * 0.8;
     const legRx = 32 + legSpread + yaw * 0.8;
     const pantsCol = spec.coat === "spacesuit" ? pal.W : spec.legs === "shorts" ? pal.S : pal.n;
     const pantsShade = spec.coat === "spacesuit" ? pal.w : spec.legs === "shorts" ? pal.s : pal.N;
     const bootCol = spec.boots === "white" ? pal.W : spec.boots === "brown" ? pal.B : spec.coat === "spacesuit" ? pal.W : pal.g;
+    const bootHi = isTown ? (spec.boots === "white" || spec.coat === "spacesuit" ? pal.W : spec.boots === "brown" ? pal.b : pal.G) : 0;
+    const bootShade = isTown ? (spec.boots === "white" || spec.coat === "spacesuit" ? pal.w : pal.O2 || pal.E) : 0;
     const soleCol = pal.w;
 
     if (yaw >= 0) {
-      drawLeg2Bone(pb, legLx, 48.2, pose.legL ?? 0, pose.kneeL ?? 0, pantsCol, pantsShade, bootCol, soleCol, yaw);
-      drawLeg2Bone(pb, legRx, 48.2, pose.legR ?? 0, pose.kneeR ?? 0, pantsCol, pantsShade, bootCol, soleCol, yaw);
+      drawLeg2Bone(pb, legLx, 48.2, pose.legL ?? 0, pose.kneeL ?? 0, pantsCol, pantsShade, bootCol, soleCol, yaw, sit, -1, back, isTown, bootHi, bootShade);
+      drawLeg2Bone(pb, legRx, 48.2, pose.legR ?? 0, pose.kneeR ?? 0, pantsCol, pantsShade, bootCol, soleCol, yaw, sit, 1, back, isTown, bootHi, bootShade);
     } else {
-      drawLeg2Bone(pb, legRx, 48.2, pose.legR ?? 0, pose.kneeR ?? 0, pantsCol, pantsShade, bootCol, soleCol, yaw);
-      drawLeg2Bone(pb, legLx, 48.2, pose.legL ?? 0, pose.kneeL ?? 0, pantsCol, pantsShade, bootCol, soleCol, yaw);
+      drawLeg2Bone(pb, legRx, 48.2, pose.legR ?? 0, pose.kneeR ?? 0, pantsCol, pantsShade, bootCol, soleCol, yaw, sit, 1, back, isTown, bootHi, bootShade);
+      drawLeg2Bone(pb, legLx, 48.2, pose.legL ?? 0, pose.kneeL ?? 0, pantsCol, pantsShade, bootCol, soleCol, yaw, sit, -1, back, isTown, bootHi, bootShade);
     }
     commit(pal.O);
 
     // Volumetric chunky torso
-    drawTorso(pb, spec, pal, yaw, back);
+    drawTorso(pb, spec, pal, yaw, back, isTown);
     commit(pal.O);
 
     // Near arm(s)
     if (farArm !== "L") {
-      drawArm2Bone(pb, shLx, shY, -1, pose.armL ?? 14, pose.elbowL ?? 16, getSleeveColor(spec, pal, false), handCol, cuffCol);
+      drawArm2Bone(pb, shLx, shY, -1, pose.armL ?? 14, pose.elbowL ?? 16, getSleeveColor(spec, pal, false), handCol, cuffCol, isTown, sleeveHi, handShade);
       commit(pal.O);
     }
     if (farArm !== "R") {
-      drawArm2Bone(pb, shRx, shY, 1, pose.armR ?? 14, pose.elbowR ?? 16, getSleeveColor(spec, pal, false), handCol, cuffCol);
+      drawArm2Bone(pb, shRx, shY, 1, pose.armR ?? 14, pose.elbowR ?? 16, getSleeveColor(spec, pal, false), handCol, cuffCol, isTown, sleeveHi, handShade);
       commit(pal.O);
     }
 
     // Chunky Kunio-kun Head + Face + Hat
     if (!ghostTint) {
-      drawHead(pb, spec, pal, pose, yaw, back, sway, lift);
+      drawHead(pb, spec, pal, pose, yaw, back, sway, lift, isTown);
     } else {
       pb.rrect(19, 14, 26, 21.5, 6, pal.C);
       commit(0);
@@ -1399,12 +1778,15 @@ function renderChibiPixelBuffer(pb, role, hex, poseInput, theme = "light", inclu
     }
   };
 
+  // Gentle vertical settle onto chair/bench when seated (`sit > 0`)
+  const sitDropY = sit > 0.01 ? sit * 2.2 : 0;
+
   // Optional crisp pixel afterimage trail (for ninja shadowstep / dash Mach-speed!)
   if ((pose.afterimage ?? 0) > 0.05) {
     const ghostU32 = packHex(color, Math.round(95 * Math.min(1, pose.afterimage)));
     for (const k of [2, 1]) {
       pb.save();
-      pb.translate(32 + (pose.x ?? 0) - k * 4.5, 58 + cam.y);
+      pb.translate(32 + (pose.x ?? 0) - k * 4.5, 58 + cam.y + sitDropY);
       pb.scale(cam.scale * (pose.scale ?? 1), cam.scale * (pose.scale ?? 1));
       pb.translate(-32, -58);
       paintBody(ghostU32);
@@ -1418,7 +1800,7 @@ function renderChibiPixelBuffer(pb, role, hex, poseInput, theme = "light", inclu
   const effSy = 1 + softDeadzone((pose.squashY ?? 1) - 1, 0.025);
 
   pb.save();
-  pb.translate(32 + (pose.x ?? 0), 58 + cam.y);
+  pb.translate(32 + (pose.x ?? 0), 58 + cam.y + sitDropY);
   pb.rotate((effLean * Math.PI) / 180);
   pb.scale(
     effSx * (pose.scale ?? 1) * cam.scale,
@@ -1442,7 +1824,7 @@ function renderChibiPixelBuffer(pb, role, hex, poseInput, theme = "light", inclu
 }
 
 // ============================================================================
-// 1. Browser 60fps Pixel-Art Canvas Blitter (Zero Smoothing, Razor-Sharp Pixels!)
+// 1. Browser 60fps Pixel-Art Canvas Blitter & Town Sprite Exporter (Zero Smoothing!)
 // ============================================================================
 
 let offscreen64 = null;
@@ -1464,11 +1846,86 @@ function ensureOffscreen64() {
 }
 
 /**
+ * Render one transparent 64×64 town-styled (or avatar-styled) pixel-art sprite into a zero-GC RGBA buffer.
+ * Defaults to `{ includeBg: false, includeShadow: false, style: "town" }` so characters blend seamlessly
+ * into 「织星佣兵镇」 with warm `#2a1d28` outlines and 3-tone top-left sunlight shading (~0.2ms/frame, 0 GC).
+ *
+ * Returns a reusable `Uint8ClampedArray(16384)` (64×64×4 RGBA) unless `options.copy === true` or `options.out` is provided.
+ */
+export function renderChibiSprite(role, hex = "#3878fb", poseInput = null, options = {}) {
+  const includeBg = options?.includeBg ?? false;
+  const includeShadow = options?.includeShadow ?? false;
+  const style = options?.style ?? "town";
+  const theme = options?.theme ?? "light";
+
+  renderChibiPixelBuffer(sharedPB, role, hex, poseInput, theme, includeBg, includeShadow, style);
+
+  if (options?.out) {
+    if (options.out instanceof Uint32Array) {
+      options.out.set(sharedPB.main);
+      return options.out;
+    }
+    options.out.set(sharedSpriteRGBA);
+    return options.out;
+  }
+  if (options?.copy) {
+    return new Uint8ClampedArray(sharedSpriteRGBA);
+  }
+  return sharedSpriteRGBA;
+}
+
+/**
+ * Nearest-neighbor alpha-preserving blit of a 64×64 RGBA (`Uint8ClampedArray(16384)` or `Uint32Array(4096)`)
+ * sprite buffer onto any Canvas 2D context at `(dx, dy)` (optionally scaled to `dw × dh`).
+ * Pass `{ clear: true }` when overwriting a slot in an offscreen sprite atlas.
+ */
+export function blitChibiToCanvas(buf, ctx, dx = 0, dy = 0, dw = 64, dh = 64, opts = null) {
+  if (!buf || !ctx) return;
+  const clear = !!opts?.clear;
+
+  if (ensureOffscreen64()) {
+    if (buf instanceof Uint32Array) {
+      offscreenU32.set(buf);
+    } else {
+      offscreenImg.data.set(buf);
+    }
+    offscreenCtx.putImageData(offscreenImg, 0, 0);
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    if (clear) ctx.clearRect(dx, dy, dw, dh);
+    ctx.drawImage(offscreen64, dx, dy, dw, dh);
+    ctx.restore();
+    return;
+  }
+
+  // Fallback for non-DOM Canvas mocks
+  const u32 = buf instanceof Uint32Array
+    ? buf
+    : new Uint32Array(buf.buffer, buf.byteOffset, 4096);
+  const sx = dw / 64;
+  const sy = dh / 64;
+  if (clear) ctx.clearRect(dx, dy, dw, dh);
+  for (let y = 0; y < 64; y++) {
+    const row = y << 6;
+    let x = 0;
+    while (x < 64) {
+      const c = u32[row + x];
+      if (!c) { x++; continue; }
+      let w = 1;
+      while (x + w < 64 && u32[row + x + w] === c) w++;
+      ctx.fillStyle = u32ToCss(c);
+      ctx.fillRect(dx + x * sx, dy + y * sy, w * sx, sy);
+      x += w;
+    }
+  }
+}
+
+/**
  * Render one 64×64 FC 热血系列 pixel-art frame and nearest-neighbor blit it crisply onto `ctx`
  * (`ctx` transform may be 1:1 64×64 or integer-upscaled 256×256; `imageSmoothingEnabled = false`).
  */
 export function drawChibiCanvas(ctx, role, hex = "#3878fb", poseInput = null, theme = "light") {
-  const buf = renderChibiPixelBuffer(sharedPB, role, hex, poseInput, theme, true);
+  const buf = renderChibiPixelBuffer(sharedPB, role, hex, poseInput, theme, true, true, "avatar");
   if (!ctx) return;
 
   if (ensureOffscreen64()) {
@@ -1509,7 +1966,7 @@ export function drawChibiCanvas(ctx, role, hex = "#3878fb", poseInput = null, th
  * and `GroupTerritoryMap.vue` capitals!
  */
 export function renderChibiToSvgPaths(role, hex = "#3878fb", poseInput = null) {
-  const buf = renderChibiPixelBuffer(sharedPB, role, hex, poseInput, "light", false);
+  const buf = renderChibiPixelBuffer(sharedPB, role, hex, poseInput, "light", false, true, "avatar");
   const runsByColor = new Map();
 
   for (let y = 0; y < 64; y++) {
