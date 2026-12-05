@@ -15,7 +15,8 @@ export default defineEventHandler(async (event) => {
       "Invalid realtime channel",
     );
     check(Array.isArray(body.sessions), 400, "Invalid sessions list");
-    const sessions = await app().eventsSocket.subscribeByChannel(body.channel, who, body.sessions);
+    const town = body.town !== undefined ? body.town : body.townGroupId;
+    const sessions = await app().eventsSocket.subscribeByChannel(body.channel, who, body.sessions, town);
     return { ok: true, channel: body.channel, sessions };
   } catch (error) {
     httpError(error);

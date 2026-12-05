@@ -286,6 +286,9 @@ const employee = ref({
   selectedGroup = ref(""),
   selectedGroupTask = ref(null),
   groupRevision = ref(0),
+  townEvent = shallowRef(null),
+  drawerEmployeeEvent = shallowRef(null),
+  townSubscribedGroup = ref("none"),
   employeeEvent = ref(null),
   employeeComposers = ref({}),
   creatingEmployee = ref(false),
@@ -634,10 +637,16 @@ function reconnectEvents(generation) {
     if (generation === eventGeneration) connectEvents();
   }, delay);
 }
+function currentSubscriptionKey() {
+  const s = subscribedSessions.value.join(",");
+  const town = typeof townSubscribedGroup !== "undefined" ? (townSubscribedGroup.value || "none") : "";
+  return town ? `${s}|t:${town}` : s;
+}
 function syncEventSubscriptions() {
   if (!eventsReady || !eventsSocket || closed || !authenticated.value) return;
   const ids = subscribedSessions.value;
-  const key = ids.join(",");
+  const town = typeof townSubscribedGroup !== "undefined" ? (townSubscribedGroup.value || "none") : "";
+  const key = currentSubscriptionKey();
   if (key === subscribedKey) return;
   const generation = eventGeneration;
   const channel = eventsSocket.channel;
@@ -647,9 +656,9 @@ function syncEventSubscriptions() {
   }
   const seq = ++subscribeSeq;
   subscribedKey = key;
-  void httpApi("/events/subscribe", "POST", { channel, sessions: ids })
+  void httpApi("/events/subscribe", "POST", town ? { channel, sessions: ids, town } : { channel, sessions: ids })
     .then(() => {
-      if (generation === eventGeneration && eventsReady && subscribedSessions.value.join(",") !== subscribedKey) {
+      if (generation === eventGeneration && eventsReady && currentSubscriptionKey() !== subscribedKey) {
         syncEventSubscriptions();
       }
     })
@@ -680,6 +689,8 @@ function connectEvents() {
       url.searchParams.set("ticket", ticket);
       if (eventCursor) url.searchParams.set("since", eventCursor);
       if (subscribedSessions.value.length) url.searchParams.set("sessions", subscribedSessions.value.join(","));
+      const town = typeof townSubscribedGroup !== "undefined" ? (townSubscribedGroup.value || "none") : "";
+      if (town) url.searchParams.set("town", town);
       openEventSocket(url, generation);
     })
     .catch((e) => {
@@ -721,9 +732,10 @@ function openEventSocket(url, generation) {
       eventsReady = true;
       eventsWasConnected = true;
       readyAt = Date.now();
-      subscribedKey = url.searchParams.get("sessions") || "";
-      // 订阅会话变了就原地 POST /api/events/subscribe 更新（0 重连切换；404/失败回退重连）。
-      if (subscribedSessions.value.join(",") !== subscribedKey) {
+      const readyTown = url.searchParams.get("town") || "";
+      subscribedKey = readyTown ? `${url.searchParams.get("sessions") || ""}|t:${readyTown}` : (url.searchParams.get("sessions") || "");
+      // 订阅会话或小镇通道变了就原地 POST /api/events/subscribe 更新（0 重连切换；404/失败回退重连）。
+      if (currentSubscriptionKey() !== subscribedKey) {
         syncEventSubscriptions();
       }
       // Missed events were replayed in order; only a page outside the replay window reloads its state.
@@ -780,6 +792,12 @@ watch(subscribedSessions, (ids, previous) => {
   if (ids.join(",") === previous?.join(",")) return;
   if (eventsReady) syncEventSubscriptions();
 });
+if (typeof townSubscribedGroup !== "undefined") {
+  watch(townSubscribedGroup, (next, prev) => {
+    if (next === prev) return;
+    if (eventsReady) syncEventSubscriptions();
+  });
+}
 function recoverEvents() {
   if (document.hidden || !authenticated.value || closed) return;
   if (!eventsReady || Date.now() - lastEventAt > EVENT_SILENCE_MS) connectEvents();
@@ -840,6 +858,14 @@ async function bootstrap() {
 async function loadGroups() {
   try { applyGroupsData(await api("/groups")); } catch (e) { if (!e.network && !e.aborted) error.value = e.message; }
 }
+function setTownSubscribe(groupId) {
+  townSubscribedGroup.value = groupId && view.value === "group" ? String(groupId) : "none";
+}
+watch([view, selectedGroup], ([nextView, nextGroup]) => {
+  if (nextView !== "group" || !nextGroup) {
+    townSubscribedGroup.value = "none";
+  }
+});
 function openGroup(id = "", task = null) {
   selectedGroup.value = id;
   selectedGroupTask.value = task;
@@ -1047,6 +1073,9 @@ function resetLogin() {
   groups.value = [];
   selectedGroup.value = "";
   selectedGroupTask.value = null;
+  townEvent.value = null;
+  drawerEmployeeEvent.value = null;
+  townSubscribedGroup.value = "none";
   employeeEvent.value = null;
   employeeComposers.value = {};
   employeeError.value = "";
@@ -1396,8 +1425,38 @@ function resetLive() {
   model.value = "";
   liveEpoch++;
 }
+const TOWN_SSE_TYPES = new Set([
+  "town_snapshot",
+  "npc_intent",
+  "npc_bubble",
+  "npc_encounter_script",
+  "board_reactions",
+  "town_event",
+  "town_chronicle",
+  "town_side_quest",
+  "town_trophy",
+]);
+const DRAWER_CHAT_EVENT_TYPES = new Set([
+  "started",
+  "message_start",
+  "text_delta",
+  "thinking_delta",
+  "message_end",
+  "compacted",
+  "user",
+  "steer",
+  "done",
+  "error",
+]);
 /** Event handlers never wait for the network: refreshes are coalesced and run in the background. */
 function handleEvent(event) {
+  if (TOWN_SSE_TYPES.has(event.type)) {
+    townEvent.value = event;
+    return;
+  }
+  if (view.value === "group" && event.session && !event.taskId && DRAWER_CHAT_EVENT_TYPES.has(event.type)) {
+    drawerEmployeeEvent.value = event;
+  }
   const switchFinished = event.type === "tool_end" && event.data?.call?.name === "switch_scene";
   if (event.session && event.session === inspectedSession.value) {
     if (event.type === "message_start") inspectedModel.value = event.data?.model || "";
@@ -2545,7 +2604,7 @@ const unread = useUnread(
           </form>
         </div>
       </template>
-      <GroupChat v-else-if="view === 'group'" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :group-id="selectedGroup" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @created="openGroup" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="openEmployee($event)" @read="unread.groupRead" />
+      <GroupChat v-else-if="view === 'group'" :key="selectedGroup || 'new'" :api="api" :csrf="csrfToken" :user="user" :can-execute="canExecute" :group-id="selectedGroup" :selected-task="selectedGroupTask" :my-employees="myEmployees" :revision="groupRevision" :town-event="townEvent" :employee-event="drawerEmployeeEvent" :active="view === 'group'" @task-change="setGroupTask" @changed="loadGroupsSoon()" @employee-created="refreshEmployeeListSoon()" @town-subscribe="setTownSubscribe" @created="openGroup" @closed="groupClosed" @cancel="view = 'employee'" @open-employee="openGroupEmployee" @open-task="openEmployeeTaskOf" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @inspect="openEmployee($event)" @read="unread.groupRead" />
       <Accounts v-else-if="view === 'account'" :api="api" :user="user" @error="error = $event" @notice="notice = $event" @signed-out="resetLogin" @changed="attempt(bootstrap)" />
       <DebugSessions v-else-if="view === 'debug' && isAdmin" :api="api" :revision="debugRevision" :tab="pageSub" :model="inspectedModel" @tab="setPageTab" />
       <EmployeeSessionView v-else-if="view === 'employee' && employeeSession" :api="api" :session-id="employeeSession" :revision="employeeSessionVersion" :model="inspectedModel" :admin="isAdmin" @back="openEmployee()" @open="openEmployee($event)" />

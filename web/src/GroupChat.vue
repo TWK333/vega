@@ -1,5 +1,5 @@
 <script setup vapor>
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowReactive, shallowRef, watch } from "vue";
+import { computed, defineVaporAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowReactive, shallowRef, watch } from "vue";
 import PageHeader from "./PageHeader.vue";
 import ChatMessage from "./ChatMessage.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
@@ -8,7 +8,7 @@ import GroupAvatar from "./GroupAvatar.vue";
 import MentionTextarea from "./MentionTextarea.vue";
 import Icon from "./Icon.vue";
 import GroupWork from "./GroupWork.vue";
-import { continuesPrevious, chatCardVisibility, messageTaskId, taskAccentColor } from "./conversation";
+import { continuesPrevious, chatCardVisibility, messageTaskId, taskAccentColor, taskDisplayTitle } from "./conversation";
 import { CHAT_PAGE_SIZE, loadStepOutput, mergeMessages } from "./chat-history.js";
 import { createChatCache, groupCacheKey } from "./chat-cache.js";
 import { groupMembers, groupMentionPeople } from "./group.js";
@@ -27,24 +27,38 @@ import { markSeen, seenSeq } from "./seen.js";
 import PressMention from "./PressMention.vue";
 import { getGroupDrafts, persistGroupDraftsSoon } from "./group-drafts.js";
 import { createGroupMapModeController, groupMapUserKey } from "./group-map-pref.js";
+import {
+  createGroupStageModeController,
+  loadTownStripCollapsed,
+  saveTownStripCollapsed,
+} from "./town-stage-pref.js";
+import { chainTasks } from "../../shared/task-chain";
+import { needsAttention } from "./task-status";
 import { useOutbox, sharedOutboxStore } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
 import { mentionSignature } from "./markdown.js";
 import { openImageLightbox } from "./image-lightbox.js";
 import { isImeEvent, hasActionModifier } from "./mention.js";
 
+const GroupPixelTown = defineVaporAsyncComponent(() => import("./GroupPixelTown.vue"));
+const TownStreetStrip = defineVaporAsyncComponent(() => import("./TownStreetStrip.vue"));
+const TaskDetail = defineVaporAsyncComponent(() => import("./TaskDetail.vue"));
+
 // One group chat (or, without groupId, the form that creates one). Live updates arrive as `revision` bumps.
 const props = defineProps({
   api: Function,
   csrf: String,
   user: Object,
+  canExecute: { type: Boolean, default: true },
   groupId: String,
   selectedTask: Object,
   myEmployees: Array,
   revision: Number,
+  townEvent: Object,
+  employeeEvent: Object,
   active: { type: Boolean, default: true },
 });
-const emit = defineEmits(["changed", "created", "closed", "open-employee", "open-task", "inspect", "cancel", "read", "task-change", "open-browser", "open-settings"]);
+const emit = defineEmits(["changed", "created", "closed", "open-employee", "open-task", "inspect", "cancel", "read", "task-change", "open-browser", "open-settings", "town-subscribe", "employee-created"]);
 
 // Work panel: side-by-side from 768px (GroupWork stops overlaying); drawers stay closed until opened.
 const roomy = () => typeof matchMedia === "function" && matchMedia("(min-width: 768px)").matches;
@@ -805,7 +819,7 @@ function triggerRevisionRefresh() {
   }
   lastRevisionRunAt = Date.now();
   void run(() => load(false, { incremental: true }));
-  if (work.value) void run(loadWork);
+  if (work.value || stageMode.value === "town") void run(loadWork);
 }
 
 function scheduleRevisionRefresh() {
@@ -1262,9 +1276,9 @@ function openTask(message, taskId) {
   selectTopic({ employeeId: author.id, taskId, title: meta?.title || message.tasks?.find((task) => task.id === taskId)?.title });
 }
 
-// 工作面板: the group's tasks by member, only fetched when the work panel is open.
+// 工作面板: the group's tasks by member, fetched when work panel is open or pixel town stage is active.
 async function loadWork() {
-  if (!props.groupId || !work.value) return;
+  if (!props.groupId || (!work.value && stageMode.value !== "town")) return;
   const id = props.groupId;
   workLoading.value = true;
   try { const result = await props.api(`/groups/${id}/tasks?stepSummaries=1`); if (props.groupId === id) workMembers.value = result.members || []; }
@@ -1320,6 +1334,206 @@ watch([work, () => props.groupId], ([open, id]) => { if (id && open) void run(lo
 watch(() => props.revision, () => { scheduleRevisionRefresh(); });
 watch([viewMode, historyKey], () => { error.value = ""; });
 
+// Pixel Town full-screen primary stage ("town" default vs "classic"), zero-reconnect SSE & TaskDetail modal overlay.
+const stageModePref = createGroupStageModeController(props.user);
+const stageMode = ref(stageModePref.getMode());
+const stripCollapsed = ref(loadTownStripCollapsed(props.user));
+
+function setStageMode(nextMode) {
+  const mode = stageModePref.selectMode(nextMode, props.user);
+  stageMode.value = mode;
+  if (mode === "town") {
+    panel.value = false;
+  } else {
+    closeTownTask();
+  }
+}
+
+function toggleStageMode() {
+  setStageMode(stageMode.value === "town" ? "classic" : "town");
+}
+
+function toggleStripCollapsed() {
+  stripCollapsed.value = !stripCollapsed.value;
+  saveTownStripCollapsed(props.user, stripCollapsed.value);
+}
+
+watch(() => groupMapUserKey(props.user), () => {
+  stageMode.value = stageModePref.syncUser(props.user);
+  stripCollapsed.value = loadTownStripCollapsed(props.user);
+}, { flush: "sync" });
+
+watch(() => props.groupId, (id) => {
+  stageMode.value = stageModePref.syncGroup(props.user);
+  closeTownTask();
+  if (id && stageMode.value === "town") void run(loadWork);
+});
+
+watch([stageMode, () => props.groupId], ([mode, id]) => {
+  if (id && mode === "town") void run(loadWork);
+}, { immediate: true });
+
+watch(
+  [() => props.groupId, () => props.active, stageMode, stripCollapsed],
+  ([id, isActive, mode, collapsed]) => {
+    const wantTown = !!id && isActive && (mode === "town" || !collapsed);
+    emit("town-subscribe", wantTown ? id : "none");
+  },
+  { immediate: true },
+);
+
+// Town TaskDetail modal overlay (used when clicking urgent [!], Board, NPC Drawer, Trophy or Street Strip alerts)
+const townTaskKey = ref(null); // { employeeId, taskId, title? }
+const townTaskDetail = ref(null);
+const townTaskLoading = ref(false);
+const townTaskError = ref("");
+let townTaskReq = 0;
+
+const townTaskChainTasks = computed(() => {
+  if (!townTaskDetail.value?.chainId || !townTaskKey.value) return [];
+  const memberTasks = (workMembers.value || []).find((m) => m.id === townTaskKey.value.employeeId)?.tasks || [];
+  const merged = new Map(memberTasks.map((t) => [t.id, t]));
+  merged.set(townTaskDetail.value.id, townTaskDetail.value);
+  return chainTasks([...merged.values()], townTaskDetail.value.chainId);
+});
+
+const townTaskOwned = computed(() =>
+  Boolean(townTaskKey.value && (workMembers.value || []).some((m) => m.mine && m.id === townTaskKey.value.employeeId)),
+);
+
+const townTaskPath = (key) =>
+  `/groups/${encodeURIComponent(props.groupId)}/tasks/${encodeURIComponent(key.employeeId)}/${encodeURIComponent(key.taskId)}`;
+
+async function loadTownTaskDetail() {
+  const key = townTaskKey.value;
+  const req = ++townTaskReq;
+  if (!key || !props.groupId) {
+    townTaskDetail.value = null;
+    townTaskError.value = "";
+    townTaskLoading.value = false;
+    return;
+  }
+  const existing = (workMembers.value || []).find((m) => m.id === key.employeeId)?.tasks?.find((t) => t.id === key.taskId);
+  if (existing && (!townTaskDetail.value || townTaskDetail.value.id !== key.taskId)) {
+    townTaskDetail.value = existing;
+  }
+  townTaskLoading.value = true;
+  townTaskError.value = "";
+  try {
+    const task = await props.api(townTaskPath(key));
+    if (req === townTaskReq && townTaskKey.value?.taskId === key.taskId) {
+      townTaskDetail.value = task;
+    }
+  } catch (e) {
+    if (req === townTaskReq) {
+      townTaskError.value = e?.message || "加载任务详情失败";
+      if ([403, 404].includes(e?.status)) closeTownTask();
+    }
+  } finally {
+    if (req === townTaskReq) townTaskLoading.value = false;
+  }
+}
+
+function openTownTask(selection) {
+  if (!selection?.taskId) return;
+  let employeeId = selection.employeeId;
+  if (!employeeId) {
+    const ownerMember = (workMembers.value || []).find((m) => (m.tasks || []).some((t) => t.id === selection.taskId));
+    employeeId = ownerMember?.id;
+  }
+  if (!employeeId && selection.message?.author?.kind === "employee") {
+    employeeId = selection.message.author.id;
+  }
+  if (!employeeId) {
+    const meta = taskMeta.value[selection.taskId] || workTaskLookup.value.get(selection.taskId);
+    employeeId = meta?.employeeId;
+  }
+  if (!employeeId) {
+    error.value = "未找到该任务对应的热心市民";
+    return;
+  }
+  townTaskKey.value = { employeeId, taskId: selection.taskId, title: selection.title || "" };
+  void loadTownTaskDetail();
+}
+
+function openTownAlertByEmployee(employeeId) {
+  if (!employeeId) return;
+  const member = (workMembers.value || []).find((m) => m.id === employeeId);
+  const urgent = (member?.tasks || []).find((t) => needsAttention(t.status)) || member?.tasks?.[0];
+  if (urgent) {
+    openTownTask({ employeeId, taskId: urgent.id, title: taskDisplayTitle(urgent) });
+  } else {
+    selectBot(employeeId);
+  }
+}
+
+function closeTownTask() {
+  townTaskReq++;
+  townTaskKey.value = null;
+  townTaskDetail.value = null;
+  townTaskError.value = "";
+  townTaskLoading.value = false;
+}
+
+async function controlTownTask(action, text) {
+  const key = townTaskKey.value;
+  if (!key || !townTaskDetail.value?.canControl) return false;
+  if (action === "remove" && !confirm("永久删除此任务记录？")) return false;
+  if (action === "redispatch" && !confirm("重新派发为新任务？此前外部操作不会回滚。")) return false;
+  if (action === "seal" && !confirm("封存此任务？封存后不能再恢复、续做或重新派发，只能查看或删除。")) return false;
+  townTaskError.value = "";
+  try {
+    const result = await props.api(townTaskPath(key), "POST", {
+      action: action === "reject" ? "approve" : action,
+      ...(action === "approve" || action === "reject" ? { approved: action === "approve" } : {}),
+      ...(action === "rename_chain" ? { chainTitle: text } : text ? { text } : {}),
+      ...(action === "redispatch" ? { confirmed: true } : {}),
+      ...(action === "seal" ? { manual: true } : {}),
+    });
+    if (townTaskKey.value?.taskId === key.taskId) {
+      if (action === "remove") closeTownTask();
+      else if (action === "redispatch" && result?.id) openTownTask({ employeeId: key.employeeId, taskId: result.id });
+      else await loadTownTaskDetail();
+    }
+    void run(loadWork);
+    return true;
+  } catch (e) {
+    townTaskError.value = e?.message || "操作失败";
+    return false;
+  }
+}
+
+function selectTownChainTask(taskId) {
+  const member = (workMembers.value || []).find((m) => (m.tasks || []).some((t) => t.id === taskId));
+  openTownTask({ employeeId: member?.id || townTaskKey.value?.employeeId, taskId });
+}
+
+watch(workMembers, () => {
+  if (townTaskKey.value) void loadTownTaskDetail();
+});
+
+watch(topic, (sel) => {
+  if (sel?.taskId && stageMode.value === "town") {
+    openTownTask(sel);
+  }
+});
+
+function onStageShortcut(event) {
+  if (!props.groupId || !props.active || isImeEvent(event)) return;
+  if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && String(event.key).toLowerCase() === "w") {
+    event.preventDefault();
+    event.stopPropagation();
+    toggleStageMode();
+    return;
+  }
+  if (event.key === "Escape" && townTaskKey.value) {
+    if (typeof document !== "undefined" && document.querySelector(".vega-lightbox")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeTownTask();
+  }
+}
+
 let savedInactiveScroll = null;
 watch(() => props.active, async (isActive, wasActive) => {
   if (wasActive && !isActive) {
@@ -1344,18 +1558,22 @@ watch(() => props.active, async (isActive, wasActive) => {
 
 onMounted(() => {
   document.addEventListener("visibilitychange", visibility);
+  window.addEventListener("keydown", onStageShortcut, true);
   if (props.groupId) void run(() => load(false));
   else void loadDirectory();
 });
 onBeforeUnmount(() => {
   unmounted = true;
   historyRequest++;
+  townTaskReq++;
   clearTimeout(errorTimer);
   clearTimeout(noticeTimer);
   clearTimeout(revisionTimer);
   if (virtualRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(virtualRaf);
   document.removeEventListener("visibilitychange", visibility);
   document.removeEventListener("keydown", onPanelKeydown, true);
+  window.removeEventListener("keydown", onStageShortcut, true);
+  emit("town-subscribe", "none");
 });
 </script>
 <template>
@@ -1377,16 +1595,47 @@ onBeforeUnmount(() => {
       </div>
     </template>
     <template v-else>
-      <PageHeader :title="group?.name || '群聊'" :subtitle="group ? `${group.users.length} 位用户 · ${group.employees.length} 位热心市民` : ''">
-        <template #title-extra><span v-if="group" class="header-avatar"><GroupAvatar :group="group" /></span></template>
-        <button type="button" class="sm" :class="{ active: panel }" :aria-expanded="panel" @click="panel = !panel"><Icon name="users" :size="15" /><span class="hide-mobile">群成员与公告</span></button>
-        <button type="button" class="sm" :class="{ active: work && workMode === 'territory' }" :aria-expanded="work && workMode === 'territory'" @click="toggleWork"><Icon name="globe" :size="15" /><span class="hide-mobile">疆域图</span></button>
-        <button type="button" class="sm" :class="{ active: work && workMode === 'star' }" :aria-expanded="work && workMode === 'star'" @click="toggleStarMap"><Icon name="sparkles" :size="15" /><span class="hide-mobile">星空图</span></button>
-      </PageHeader>
-      <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
-      <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
-      <div class="group-body">
+      <div v-if="stageMode === 'town'" class="town-stage-wrap">
+        <GroupPixelTown
+          :api="api"
+          :user="user"
+          :group="group"
+          :group-id="groupId"
+          :work-members="workMembers"
+          :messages="mergedRows"
+          :avatars="avatars"
+          :task-status="taskStatus"
+          :work-task-lookup="workTaskLookup"
+          :town-event="townEvent"
+          :employee-event="employeeEvent"
+          :readonly="readonly"
+          :active="active && stageMode === 'town'"
+          @switch-classic="setStageMode('classic')"
+          @open-panel="panel = !panel"
+          @open-task="openTownTask"
+          @open-employee="emit('open-employee', $event)"
+          @refresh-group="run(() => load(false, { incremental: true }))"
+          @refresh-work="run(loadWork)"
+          @notice="showNotice"
+          @error="error = $event"
+        />
+        <p v-if="error" class="town-banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
+        <p v-if="notice" class="town-banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
+      </div>
+      <template v-else>
+        <PageHeader :title="group?.name || '群聊'" :subtitle="group ? `${group.users.length} 位用户 · ${group.employees.length} 位热心市民` : ''">
+          <template #title-extra><span v-if="group" class="header-avatar"><GroupAvatar :group="group" /></span></template>
+          <button type="button" class="sm town-enter-btn" title="进入全屏像素小镇 (Alt+W)" @click="setStageMode('town')"><Icon name="home" :size="15" /><span class="hide-mobile">像素小镇</span></button>
+          <button type="button" class="sm" :class="{ active: panel }" :aria-expanded="panel" @click="panel = !panel"><Icon name="users" :size="15" /><span class="hide-mobile">群成员与公告</span></button>
+          <button type="button" class="sm" :class="{ active: work && workMode === 'territory' }" :aria-expanded="work && workMode === 'territory'" @click="toggleWork"><Icon name="globe" :size="15" /><span class="hide-mobile">疆域图</span></button>
+          <button type="button" class="sm" :class="{ active: work && workMode === 'star' }" :aria-expanded="work && workMode === 'star'" @click="toggleStarMap"><Icon name="sparkles" :size="15" /><span class="hide-mobile">星空图</span></button>
+        </PageHeader>
+        <p v-if="error" class="banner error" role="alert"><span>{{ error }}</span><button class="icon" aria-label="关闭" @click="error = ''"><Icon name="close" :size="14" /></button></p>
+        <p v-if="notice" class="banner notice" role="status"><span>{{ notice }}</span><button class="icon" aria-label="关闭" @click="notice = ''"><Icon name="close" :size="14" /></button></p>
+      </template>
+      <div class="group-body" :class="{ 'town-overlay-host': stageMode === 'town' }">
         <section
+          v-if="stageMode === 'classic'"
           class="group-chat"
           :class="{ 'with-work': work && !!group && !panel, collapsed: mapFullscreen && mapMode, 'is-dragging': dragging && !readonly }"
           @dragenter="!readonly && dragenter($event)"
@@ -1394,6 +1643,16 @@ onBeforeUnmount(() => {
           @dragleave="!readonly && dragleave($event)"
           @drop="!readonly && drop($event)"
         >
+          <TownStreetStrip
+            :api="api"
+            :group-id="groupId"
+            :town-event="townEvent"
+            :collapsed="stripCollapsed"
+            @toggle-collapse="toggleStripCollapsed"
+            @enter-town="setStageMode('town')"
+            @select-npc="selectBot"
+            @select-alert="openTownAlertByEmployee"
+          />
           <nav v-if="topic" class="group-chat-tabs" aria-label="群聊视图">
             <button type="button" :aria-pressed="!activeTopic && !activeBotId" :aria-busy="historyLoading && switching && !historyKey" @click="chooseView('main')">{{ historyLoading && switching && !historyKey ? '加载主聊天…' : '主聊天' }}</button>
             <button type="button" class="topic-tab" :aria-pressed="activeTopic?.taskId === topic.taskId" :aria-busy="historyLoading && switching && historyKey.startsWith('topic:')" :title="topicTitle" @click="chooseView('topic')"><span>{{ historyLoading && switching && historyKey.startsWith('topic:') ? '加载话题…' : '话题' }}</span><span v-if="topicTitle" class="topic-title">{{ topicTitle }}</span></button>
@@ -1518,8 +1777,10 @@ onBeforeUnmount(() => {
             <p class="composer-hint">{{ activeTopic ? '发送到当前任务话题，同步显示在主聊天 · # 引用任务 · /new 用新任务执行' : activeBot ? `直达「${activeBot.name}」治所 · 发送自动 @ · /new 用新任务执行` : '回复消息、@ 热心市民或 # 引用任务 · /new 用新任务执行 · 支持拖拽/粘贴附件' }} · Enter 发送 · Shift + Enter 换行</p>
           </form>
         </section>
-        <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
-        <aside v-if="panel && group" class="group-panel" aria-label="群成员与公告">
+        <template v-if="stageMode === 'classic'">
+          <GroupWork v-if="work && group" :group="group" :members="workMembers" :loading="workLoading" :api="api" :csrf="csrf" :group-id="groupId" :focus="taskFocus" :focused-bot-id="focusedBotId" :fullscreen="mapFullscreen" :map-kind="workMode" @select="selectTopic" @select-bot="selectBot" @toggle-fullscreen="toggleMapFullscreen" @exit="exitTask" @title="topicTitle = $event" @open="emit('open-task', $event)" @inspect="emit('inspect', $event)" @changed="run(loadWork)" @quote-task="quoteTask" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @close="work = false" />
+        </template>
+        <aside v-if="panel && group" class="group-panel" :class="{ 'over-town': stageMode === 'town' }" aria-label="群成员与公告">
           <div class="panel-head">
             <h3>群成员与公告</h3>
             <button type="button" class="icon sm" aria-label="关闭群成员面板" title="关闭 (Esc)" @click="panel = false"><Icon name="close" :size="14" /></button>
@@ -1584,11 +1845,75 @@ onBeforeUnmount(() => {
           </section>
         </aside>
       </div>
+      <div v-if="townTaskKey" class="town-task-backdrop" role="presentation" @click.self="closeTownTask">
+        <section class="town-task-modal" role="dialog" aria-modal="true" aria-label="任务详情与战术支援">
+          <header class="town-task-head">
+            <div class="town-task-title">
+              <span>📜</span>
+              <h3>{{ townTaskDetail ? taskDisplayTitle(townTaskDetail) : (townTaskKey.title || "任务详情") }}</h3>
+            </div>
+            <div class="town-task-head-actions">
+              <button
+                v-if="townTaskOwned"
+                type="button"
+                class="sm ghost"
+                @click="emit('open-task', { employeeId: townTaskKey.employeeId, taskId: townTaskKey.taskId })"
+              >
+                <Icon name="external" :size="13" />
+                <span>在市民页打开</span>
+              </button>
+              <button type="button" class="icon sm" aria-label="关闭任务详情" title="关闭 (Esc)" @click="closeTownTask">
+                <Icon name="close" :size="15" />
+              </button>
+            </div>
+          </header>
+          <p v-if="townTaskError" class="banner error" role="alert">
+            <span>{{ townTaskError }}</span>
+            <button type="button" class="sm" :disabled="townTaskLoading" @click="loadTownTaskDetail">重试</button>
+          </p>
+          <div class="town-task-body">
+            <div v-if="townTaskLoading && !townTaskDetail" class="town-task-loading">正在加载任务详情…</div>
+            <TaskDetail
+              v-else-if="townTaskDetail"
+              :task="townTaskDetail"
+              :chain-tasks="townTaskChainTasks"
+              :act="controlTownTask"
+              :readonly="!townTaskDetail.canControl || readonly"
+              :employee-id="townTaskKey.employeeId"
+              :group-id="groupId"
+              :api="api"
+              :csrf="csrf"
+              :can-open-browser="townTaskOwned"
+              @inspect="emit('inspect', $event)"
+              @select-task="selectTownChainTask"
+              @open-browser="emit('open-browser', $event)"
+              @open-settings="emit('open-settings', $event)"
+            />
+          </div>
+        </section>
+      </div>
     </template>
   </section>
 </template>
 <style scoped>
-.group-workspace { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.group-workspace { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.town-stage-wrap { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.town-banner { position: absolute; top: 68px; left: 50%; z-index: 44; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border: 2px solid #2a1d28; border-radius: 10px; font-size: 12px; font-weight: 700; box-shadow: 0 3px 0 #78472b; }
+.town-banner.error { background: #fdeceb; color: #9a3730; border-color: #9a3730; }
+.town-banner.notice { background: #fff9d6; color: #2a1d28; }
+.town-enter-btn { border-color: #c78f52 !important; background: #fff7e6 !important; color: #78472b !important; font-weight: 700; }
+:global(:root[data-theme="ink-dark"]) .town-enter-btn { border-color: #8c5a37 !important; background: #2e2230 !important; color: #ffd972 !important; }
+.group-body.town-overlay-host { flex: 0; min-height: 0; }
+.group-panel.over-town { position: absolute; top: 0; right: 0; bottom: 0; z-index: 52; box-shadow: -8px 0 28px rgba(30, 20, 31, 0.32); }
+.town-task-backdrop { position: fixed; inset: 0; z-index: 64; display: grid; place-items: center; padding: 18px; background: rgba(30, 20, 31, 0.56); backdrop-filter: blur(2px); }
+.town-task-modal { display: flex; flex-direction: column; width: min(820px, 100%); max-height: min(88vh, 800px); overflow: hidden; border: 3px solid #2a1d28; border-radius: 14px; background: var(--surface); color: var(--text); box-shadow: 0 10px 0 #78472b, 0 22px 48px rgba(0, 0, 0, 0.45); }
+.town-task-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 2px solid #c78f52; background: #fff7e6; color: #2a1d28; }
+:global(:root[data-theme="ink-dark"]) .town-task-head { background: #2d2230; color: #fff3d6; border-bottom-color: #78472b; }
+.town-task-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.town-task-title h3 { margin: 0; font-size: 14.5px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.town-task-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.town-task-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
+.town-task-loading { padding: 36px; text-align: center; color: var(--muted); font-size: 13px; }
 .group-workspace :deep(.page-header .actions button.active) { border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); background: var(--accent-soft); color: var(--accent-text); }
 .group-workspace :deep(.page-header .actions button.active:hover:not(:disabled)) { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 78%, var(--accent) 22%); color: var(--accent-text); }
 .header-avatar { display: inline-grid; width: 24px; height: 24px; border-radius: 6px; overflow: hidden; }
