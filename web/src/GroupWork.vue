@@ -119,10 +119,18 @@ function selectFromSearch(hit) {
   if (!memberId) return;
   open({ id: memberId }, { id: hit.taskId, title: hit.title, text: hit.task?.text || hit.title });
 }
+function handleHeaderClose() {
+  if (selectedKey.value) {
+    emit("exit");
+    return;
+  }
+  emit("close");
+}
 function hasBlockingOverlayOrInput(event) {
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return true;
-  const target = event.target instanceof Element ? event.target : document.activeElement;
+  const target = typeof Element !== "undefined" && event.target instanceof Element ? event.target : (typeof document !== "undefined" ? document.activeElement : null);
   if (
+    typeof Element !== "undefined" &&
     target instanceof Element &&
     target.closest(
       'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="dialog"], [role="menu"], [role="listbox"], .browser-stage, .live-stage',
@@ -130,9 +138,11 @@ function hasBlockingOverlayOrInput(event) {
   ) {
     return true;
   }
-  if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return true;
+  const tag = event.target?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return true;
+  if (typeof document !== "undefined" && document.querySelector('[role="dialog"][aria-modal="true"], dialog[open], .vega-lightbox')) return true;
   const root = workEl.value;
-  if (root?.querySelector('[role="menu"], .task-detail.browser-mode, .rename-chain-card')) return true;
+  if (root?.querySelector?.('[role="menu"], .task-detail.browser-mode, .rename-chain-card')) return true;
   return false;
 }
 function onGlobalKeydown(event) {
@@ -182,7 +192,7 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
           <span>搜索任务</span>
           <kbd class="shortcut-kbd">Ctrl K</kbd>
         </button>
-        <button type="button" class="icon sm" aria-label="收起工作面板" @click="emit('close')"><Icon name="close" :size="16" /></button>
+        <button type="button" class="icon sm" aria-label="关闭任务详情" :title="mapKind === 'star' ? '关闭任务详情，返回星空图' : '关闭任务详情，返回疆域图'" @click="handleHeaderClose"><Icon name="close" :size="16" /></button>
       </header>
       <div v-if="error" class="banner error" role="alert">
         <span>{{ error }}</span>

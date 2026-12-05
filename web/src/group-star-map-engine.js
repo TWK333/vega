@@ -2,6 +2,7 @@
 // Adapts core starfield canvas, spectral classification, Stellaris empire/sector palettes,
 // hyperlanes, directed Bézier fleet/wormhole routes, and fit-camera math onto group-map-engine.js layouts.
 import {
+  DETAIL_ZOOM_ENTER,
   SPACING,
   capitalNodeId,
   jitteredSite,
@@ -13,7 +14,7 @@ import {
 } from "./group-map-engine.js";
 
 // =========================================================================
-// 0. 3-Tier Semantic Zoom LOD ("macro" | "mid" | "micro")
+// 0. 3-Tier Semantic Zoom LOD ("macro" | "mid" | "micro") & Visibility Rules
 // =========================================================================
 export const STAR_MACRO_ZOOM_ENTER = 0.58;
 export const STAR_MACRO_ZOOM_EXIT = 0.66;
@@ -35,10 +36,59 @@ export function resolveStarZoomLod(scale, currentLod = "mid", forceMicro = false
   return s < STAR_MACRO_ZOOM_ENTER ? "macro" : "mid";
 }
 
+/**
+ * Resolve per-layer visibility for a Star Map LOD tier ("macro" | "mid" | "micro" | "overview" | "detail").
+ * In zoomed-out overview ("macro" / "mid" / "overview"), internal task-chain routes, cross-empire routes,
+ * route tags, fleets, hyperlanes, frontier probes, individual task stars, and collapsed sub-node badges (#2)
+ * are all hidden so overview sector titles stay clean and unobstructed; they appear crisply in detail ("micro").
+ * @param {string} [lod]
+ */
+export function resolveStarLodVisibility(lod = "mid") {
+  const isDetail = lod === "micro" || lod === "detail";
+  return {
+    isDetail,
+    showRoutes: isDetail,
+    showChainRoutes: isDetail,
+    showRelayRoutes: isDetail,
+    showRouteTags: isDetail,
+    showFleets: isDetail,
+    showHyperlanes: isDetail,
+    showFogProbes: isDetail,
+    showTaskStars: isDetail,
+    showChainSeqBadges: isDetail,
+    showStarLabels: isDetail,
+    showCapitalPlates: isDetail,
+    showSectorLabels: !isDetail,
+  };
+}
+
+/**
+ * Determine the click action for a sector/chain block while in zoomed-out overview mode.
+ * Multi-task chains (`count > 1`) zoom & frame into detail view; single-task blocks (`count === 1`) open Task Detail directly.
+ * @param {any} area
+ * @returns {"zoom-sector" | "open-task" | "none"}
+ */
+export function resolveStarOverviewClickAction(area) {
+  if (!area || typeof area !== "object") return "none";
+  const count = Array.isArray(area.tasks)
+    ? area.tasks.length
+    : Number.isFinite(area.counts?.total)
+      ? area.counts.total
+      : Number.isFinite(area.cellCount)
+        ? area.cellCount
+        : area.isChain
+          ? 2
+          : 0;
+  if (count > 1) return "zoom-sector";
+  if (count === 1) return "open-task";
+  return "none";
+}
+
 // =========================================================================
-// 1. Deterministic Star Naming & Spectral Classification
+// 1. Deterministic Star Naming, Spectral Classification & Constellation Catalog
 // =========================================================================
 export const STAR_NAMES = Object.freeze([
+  // Traditional Chinese star names & original 30 catalog
   "天棓",
   "织女",
   "河鼓",
@@ -69,6 +119,49 @@ export const STAR_NAMES = Object.freeze([
   "斗宿一",
   "牛宿二",
   "危宿三",
+  // Expanded authentic bright navigational stars, 北斗/南斗/三垣 & 二十八宿
+  "北极星",
+  "勾陈一",
+  "天津四",
+  "河鼓二",
+  "参宿七",
+  "南河三",
+  "北河二",
+  "北落师门",
+  "天枢",
+  "天璇",
+  "天玑",
+  "天权",
+  "玉衡",
+  "开阳",
+  "瑶光",
+  "水委一",
+  "十字架二",
+  "马腹一",
+  "弧矢七",
+  "五帝座一",
+  "天船三",
+  "大陵五",
+  "王良四",
+  "策星",
+  "贯索四",
+  "亢宿四",
+  "氐宿一",
+  "箕宿三",
+  "虚宿一",
+  "女宿一",
+  "胃宿三",
+  "觜宿一",
+  "柳宿一",
+  "帝座",
+  "候星",
+  "文昌四",
+  "常陈一",
+  "招摇",
+  "梗河一",
+  "太乙",
+  "天关",
+  "辇道增七",
 ]);
 
 export const STAR_CLASSES = Object.freeze([
@@ -94,12 +187,17 @@ export function hashStarStr(str = "") {
 
 /**
  * Deterministically derive traditional Chinese star name and spectral class for any node ID.
+ * When `groupKey` is provided, salts the hash per group so different groups get distinct star names
+ * while remaining 100% deterministic across refreshes for the same group.
  * @param {any} [nodeId]
+ * @param {any} [groupKey]
  */
-export function starMetaForNode(nodeId = "") {
+export function starMetaForNode(nodeId = "", groupKey = "") {
   const id = String(nodeId ?? "");
-  const starName = STAR_NAMES[hashStarStr(id) % STAR_NAMES.length];
-  const spectralClass = STAR_CLASSES[hashStarStr("cls:" + id) % STAR_CLASSES.length];
+  const gk = String(groupKey ?? "");
+  const key = gk ? `${gk}::${id}` : id;
+  const starName = STAR_NAMES[hashStarStr(key) % STAR_NAMES.length];
+  const spectralClass = STAR_CLASSES[hashStarStr("cls:" + key) % STAR_CLASSES.length];
   return { starName, spectralClass };
 }
 
@@ -1136,7 +1234,7 @@ export function buildStarRoutes(shapes = [], provinces = [], options = {}) {
       kind,
       isRelay: false,
       active,
-      label: mapEdgeLabel(kind),
+      label: mapEdgeLabel(kind, { task, parentTask }),
       taskIds: [toId, fromId],
       ...geom,
     });
@@ -1287,4 +1385,805 @@ export function computeStarFitCamera(shapes = [], viewportWidth = 0, viewportHei
   const y = effTop + availH / 2 - ((minY + maxY) / 2) * scale;
 
   return { x, y, scale };
+}
+
+/**
+ * Compute { x, y, scale } framing a multi-task sector block at a zoom level guaranteed
+ * to enter detail/micro view (`>= DETAIL_ZOOM_ENTER`), revealing all stars, labels, and routes cleanly.
+ * @param {any} area
+ * @param {number} [viewportWidth]
+ * @param {number} [viewportHeight]
+ * @param {Record<string, any>} [insets]
+ */
+export function computeStarSectorZoomCamera(area, viewportWidth = 0, viewportHeight = 0, insets = {}) {
+  const vw = Number(viewportWidth);
+  const vh = Number(viewportHeight);
+  const minDetailScale = Math.max(
+    DETAIL_ZOOM_ENTER + 0.12,
+    Number.isFinite(insets?.minScale) && insets.minScale > 0 ? insets.minScale : DETAIL_ZOOM_ENTER + 0.12,
+  );
+  const maxDetailScale = Math.max(
+    minDetailScale,
+    Number.isFinite(insets?.maxScale) && insets.maxScale > 0 ? insets.maxScale : 1.85,
+  );
+  if (!Number.isFinite(vw) || !Number.isFinite(vh) || vw <= 0 || vh <= 0) {
+    return { x: 0, y: 0, scale: minDetailScale };
+  }
+  if (!area || typeof area !== "object") {
+    return { x: vw / 2, y: vh / 2, scale: minDetailScale };
+  }
+
+  const b = area.bounds;
+  const hasBounds =
+    b &&
+    Number.isFinite(b.minX) &&
+    Number.isFinite(b.maxX) &&
+    Number.isFinite(b.minY) &&
+    Number.isFinite(b.maxY);
+
+  const fallbackCx = Number.isFinite(area.cx) ? area.cx : 0;
+  const fallbackCy = Number.isFinite(area.cy) ? area.cy : 0;
+  const padX = Number.isFinite(insets?.padX) ? insets.padX : 68;
+  const padTop = Number.isFinite(insets?.padTop) ? insets.padTop : 54;
+  const padBottom = Number.isFinite(insets?.padBottom) ? insets.padBottom : 78;
+
+  const minX = (hasBounds ? b.minX : fallbackCx - 90) - padX;
+  const maxX = (hasBounds ? b.maxX : fallbackCx + 90) + padX;
+  const minY = (hasBounds ? b.minY : fallbackCy - 70) - padTop;
+  const maxY = (hasBounds ? b.maxY : fallbackCy + 70) + padBottom;
+
+  const rawTop = Number.isFinite(insets?.top) ? Math.max(0, insets.top) : 64;
+  const rawRight = Number.isFinite(insets?.right) ? Math.max(0, insets.right) : 64;
+  const rawBottom = Number.isFinite(insets?.bottom) ? Math.max(0, insets.bottom) : 68;
+  const rawLeft = Number.isFinite(insets?.left) ? Math.max(0, insets.left) : 48;
+
+  const effLeft = Math.min(rawLeft, vw * 0.35);
+  const effRight = Math.min(rawRight, vw * 0.35);
+  const effTop = Math.min(rawTop, vh * 0.35);
+  const effBottom = Math.min(rawBottom, vh * 0.35);
+
+  const availW = Math.max(120, vw - effLeft - effRight);
+  const availH = Math.max(120, vh - effTop - effBottom);
+
+  const worldW = Math.max(140, maxX - minX);
+  const worldH = Math.max(140, maxY - minY);
+
+  const fitScale = Math.min(availW / worldW, availH / worldH);
+  const scale = Math.min(maxDetailScale, Math.max(minDetailScale, fitScale));
+
+  const centerX = (minX + maxX) * 0.5;
+  const centerY = (minY + maxY) * 0.5;
+  const x = effLeft + availW / 2 - centerX * scale;
+  const y = effTop + availH / 2 - centerY * scale;
+
+  return { x, y, scale };
+}
+
+// =========================================================================
+// 8. Rich Background Constellation & Named Bright Star Catalog (Per-Group Varied Sky)
+// =========================================================================
+const SPECTRAL_BY_CODE = Object.freeze(Object.fromEntries(STAR_CLASSES.map((sc) => [sc.code, sc])));
+
+/**
+ * 26 authentic Western constellations & Chinese traditional asterisms (三垣/北斗/南斗/四象二十八宿).
+ * Star coordinates live in normalized [-1, 1] space so each group can scale, tilt, and arrange a unique sky.
+ */
+export const STAR_CONSTELLATIONS = Object.freeze([
+  // ── Classic Western Constellations (18) ─────────────────────────────────
+  Object.freeze({
+    id: "orion",
+    name: "猎户座",
+    latin: "ORION",
+    category: "western",
+    stars: [
+      { x: -0.58, y: -0.82, name: "参宿四", primary: true, mag: 0.5, spectral: "M" },
+      { x: 0.52, y: -0.72, name: "参宿五", primary: false, mag: 1.6, spectral: "O" },
+      { x: -0.22, y: -0.04, name: "参宿三", primary: false, mag: 2.2, spectral: "O" },
+      { x: 0.0, y: 0.02, name: "参宿二", primary: false, mag: 1.7, spectral: "O" },
+      { x: 0.22, y: 0.08, name: "参宿一", primary: false, mag: 1.8, spectral: "O" },
+      { x: -0.46, y: 0.84, name: "参宿六", primary: false, mag: 2.1, spectral: "O" },
+      { x: 0.6, y: 0.78, name: "参宿七", primary: true, mag: 0.1, spectral: "O" },
+    ],
+    lines: [[0, 1], [0, 2], [1, 4], [2, 3], [3, 4], [2, 5], [4, 6], [5, 6]],
+  }),
+  Object.freeze({
+    id: "cassiopeia",
+    name: "仙后座",
+    latin: "CASSIOPEIA",
+    category: "western",
+    stars: [
+      { x: -0.92, y: -0.26, name: "王良一", primary: false, mag: 2.3, spectral: "A" },
+      { x: -0.44, y: 0.42, name: "王良四", primary: true, mag: 2.2, spectral: "K" },
+      { x: 0.02, y: -0.14, name: "策星", primary: false, mag: 2.4, spectral: "O" },
+      { x: 0.48, y: 0.46, name: "阁道三", primary: false, mag: 2.7, spectral: "A" },
+      { x: 0.94, y: -0.32, name: "阁道二", primary: false, mag: 3.4, spectral: "O" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 4]],
+  }),
+  Object.freeze({
+    id: "cygnus",
+    name: "天鹅座",
+    latin: "CYGNUS",
+    category: "western",
+    stars: [
+      { x: 0.02, y: -0.92, name: "天津四", primary: true, mag: 1.2, spectral: "A" },
+      { x: 0.0, y: -0.12, name: "天津一", primary: false, mag: 2.2, spectral: "G" },
+      { x: -0.82, y: -0.18, name: "天津九", primary: false, mag: 2.5, spectral: "K" },
+      { x: 0.82, y: -0.04, name: "天津二", primary: false, mag: 2.9, spectral: "O" },
+      { x: -0.06, y: 0.92, name: "辇道增七", primary: false, mag: 3.1, spectral: "K" },
+    ],
+    lines: [[0, 1], [1, 4], [2, 1], [1, 3]],
+  }),
+  Object.freeze({
+    id: "lyra",
+    name: "天琴座",
+    latin: "LYRA",
+    category: "western",
+    stars: [
+      { x: -0.42, y: -0.78, name: "织女一", primary: true, mag: 0.0, spectral: "A" },
+      { x: 0.08, y: -0.48, name: "织女二", primary: false, mag: 4.0, spectral: "A" },
+      { x: -0.16, y: 0.02, name: "渐台二", primary: false, mag: 3.5, spectral: "O" },
+      { x: 0.46, y: 0.16, name: "渐台三", primary: false, mag: 3.2, spectral: "A" },
+      { x: 0.24, y: 0.78, name: "渐台一", primary: false, mag: 4.3, spectral: "A" },
+      { x: -0.36, y: 0.62, name: "渐台四", primary: false, mag: 4.5, spectral: "O" },
+    ],
+    lines: [[0, 1], [0, 2], [1, 2], [2, 3], [3, 4], [4, 5], [5, 2]],
+  }),
+  Object.freeze({
+    id: "aquila",
+    name: "天鹰座",
+    latin: "AQUILA",
+    category: "western",
+    stars: [
+      { x: -0.12, y: -0.52, name: "河鼓三", primary: false, mag: 2.7, spectral: "K" },
+      { x: 0.0, y: -0.22, name: "河鼓二", primary: true, mag: 0.8, spectral: "A" },
+      { x: 0.14, y: 0.08, name: "河鼓一", primary: false, mag: 3.7, spectral: "G" },
+      { x: -0.78, y: 0.14, name: "右旗三", primary: false, mag: 3.4, spectral: "A" },
+      { x: 0.76, y: -0.1, name: "天弁七", primary: false, mag: 3.0, spectral: "A" },
+      { x: -0.06, y: 0.86, name: "天弁九", primary: false, mag: 3.4, spectral: "K" },
+    ],
+    lines: [[0, 1], [1, 2], [3, 1], [1, 4], [2, 5], [3, 5], [4, 5]],
+  }),
+  Object.freeze({
+    id: "scorpius",
+    name: "天蝎座",
+    latin: "SCORPIUS",
+    category: "western",
+    stars: [
+      { x: -0.82, y: -0.78, name: "房宿四", primary: false, mag: 2.6, spectral: "O" },
+      { x: -0.68, y: -0.44, name: "房宿三", primary: false, mag: 2.3, spectral: "O" },
+      { x: -0.24, y: -0.32, name: "心宿二", primary: true, mag: 1.0, spectral: "M" },
+      { x: 0.04, y: 0.02, name: "心宿三", primary: false, mag: 2.8, spectral: "K" },
+      { x: 0.16, y: 0.46, name: "尾宿一", primary: false, mag: 2.3, spectral: "K" },
+      { x: 0.48, y: 0.82, name: "尾宿五", primary: false, mag: 1.9, spectral: "G" },
+      { x: 0.86, y: 0.64, name: "尾宿八", primary: false, mag: 1.6, spectral: "O" },
+      { x: 0.82, y: 0.28, name: "尾宿九", primary: false, mag: 2.7, spectral: "O" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7]],
+  }),
+  Object.freeze({
+    id: "leo",
+    name: "狮子座",
+    latin: "LEO",
+    category: "western",
+    stars: [
+      { x: -0.52, y: 0.48, name: "轩辕十四", primary: true, mag: 1.4, spectral: "O" },
+      { x: -0.66, y: 0.04, name: "轩辕十三", primary: false, mag: 3.5, spectral: "A" },
+      { x: -0.44, y: -0.36, name: "轩辕十二", primary: false, mag: 2.1, spectral: "K" },
+      { x: -0.68, y: -0.74, name: "轩辕十一", primary: false, mag: 3.4, spectral: "G" },
+      { x: -0.94, y: -0.56, name: "轩辕九", primary: false, mag: 3.0, spectral: "G" },
+      { x: 0.32, y: -0.22, name: "西上相", primary: false, mag: 2.6, spectral: "A" },
+      { x: 0.92, y: 0.24, name: "五帝座一", primary: false, mag: 2.1, spectral: "A" },
+      { x: 0.34, y: 0.42, name: "太微右垣五", primary: false, mag: 3.3, spectral: "A" },
+    ],
+    lines: [[4, 3], [3, 2], [2, 1], [1, 0], [2, 5], [5, 6], [6, 7], [7, 0], [5, 7]],
+  }),
+  Object.freeze({
+    id: "canis-major",
+    name: "大犬座",
+    latin: "CANIS MAJOR",
+    category: "western",
+    stars: [
+      { x: -0.46, y: -0.72, name: "天狼", primary: true, mag: -1.4, spectral: "A" },
+      { x: -0.84, y: -0.26, name: "军市一", primary: false, mag: 2.0, spectral: "O" },
+      { x: 0.04, y: -0.02, name: "弧矢一", primary: false, mag: 1.8, spectral: "G" },
+      { x: -0.12, y: 0.72, name: "弧矢七", primary: false, mag: 1.5, spectral: "O" },
+      { x: 0.78, y: 0.48, name: "弧矢二", primary: false, mag: 2.4, spectral: "O" },
+    ],
+    lines: [[0, 1], [0, 2], [2, 3], [2, 4], [3, 4]],
+  }),
+  Object.freeze({
+    id: "gemini",
+    name: "双子座",
+    latin: "GEMINI",
+    category: "western",
+    stars: [
+      { x: -0.46, y: -0.86, name: "北河二", primary: false, mag: 1.6, spectral: "A" },
+      { x: 0.38, y: -0.76, name: "北河三", primary: true, mag: 1.1, spectral: "K" },
+      { x: -0.58, y: 0.02, name: "五诸侯三", primary: false, mag: 3.0, spectral: "G" },
+      { x: 0.34, y: 0.08, name: "井宿五", primary: false, mag: 3.1, spectral: "G" },
+      { x: -0.72, y: 0.84, name: "井宿一", primary: false, mag: 2.9, spectral: "M" },
+      { x: 0.44, y: 0.88, name: "井宿三", primary: false, mag: 1.9, spectral: "A" },
+    ],
+    lines: [[0, 1], [0, 2], [2, 4], [1, 3], [3, 5], [2, 3]],
+  }),
+  Object.freeze({
+    id: "taurus",
+    name: "金牛座",
+    latin: "TAURUS",
+    category: "western",
+    stars: [
+      { x: 0.04, y: 0.14, name: "毕宿五", primary: true, mag: 0.9, spectral: "K" },
+      { x: -0.34, y: 0.36, name: "毕宿四", primary: false, mag: 3.6, spectral: "K" },
+      { x: -0.14, y: -0.12, name: "毕宿一", primary: false, mag: 3.5, spectral: "K" },
+      { x: 0.82, y: -0.72, name: "五车五", primary: false, mag: 1.6, spectral: "O" },
+      { x: 0.86, y: 0.12, name: "天关", primary: false, mag: 3.0, spectral: "O" },
+      { x: -0.84, y: -0.56, name: "昴宿六", primary: false, mag: 2.9, spectral: "O" },
+    ],
+    lines: [[5, 2], [2, 1], [1, 0], [2, 3], [0, 4]],
+  }),
+  Object.freeze({
+    id: "bootes",
+    name: "牧夫座",
+    latin: "BOOTES",
+    category: "western",
+    stars: [
+      { x: 0.04, y: 0.82, name: "大角", primary: true, mag: -0.1, spectral: "K" },
+      { x: -0.44, y: 0.18, name: "左摄提一", primary: false, mag: 2.7, spectral: "G" },
+      { x: 0.48, y: 0.08, name: "梗河一", primary: false, mag: 2.4, spectral: "K" },
+      { x: -0.42, y: -0.46, name: "招摇", primary: false, mag: 3.0, spectral: "A" },
+      { x: 0.34, y: -0.52, name: "七公七", primary: false, mag: 3.5, spectral: "G" },
+      { x: -0.04, y: -0.92, name: "玄戈", primary: false, mag: 3.5, spectral: "G" },
+    ],
+    lines: [[0, 1], [0, 2], [1, 3], [2, 4], [3, 5], [4, 5]],
+  }),
+  Object.freeze({
+    id: "virgo",
+    name: "室女座",
+    latin: "VIRGO",
+    category: "western",
+    stars: [
+      { x: 0.68, y: 0.76, name: "角宿一", primary: true, mag: 1.0, spectral: "O" },
+      { x: 0.12, y: 0.18, name: "东上相", primary: false, mag: 2.7, spectral: "G" },
+      { x: -0.46, y: -0.22, name: "东次相", primary: false, mag: 3.4, spectral: "A" },
+      { x: -0.88, y: -0.58, name: "右执法", primary: false, mag: 3.6, spectral: "G" },
+      { x: 0.18, y: -0.66, name: "东次将", primary: false, mag: 2.8, spectral: "G" },
+      { x: 0.86, y: -0.06, name: "角宿二", primary: false, mag: 3.4, spectral: "A" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [2, 4], [4, 5], [5, 0], [1, 5]],
+  }),
+  Object.freeze({
+    id: "pegasus",
+    name: "飞马座",
+    latin: "PEGASUS",
+    category: "western",
+    stars: [
+      { x: -0.54, y: -0.52, name: "室宿二", primary: false, mag: 2.4, spectral: "M" },
+      { x: 0.54, y: -0.58, name: "壁宿二", primary: true, mag: 2.1, spectral: "O" },
+      { x: 0.58, y: 0.52, name: "壁宿一", primary: false, mag: 2.8, spectral: "O" },
+      { x: -0.5, y: 0.56, name: "室宿一", primary: false, mag: 2.5, spectral: "O" },
+      { x: -0.94, y: 0.18, name: "危宿三", primary: false, mag: 2.4, spectral: "K" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 0], [3, 4]],
+  }),
+  Object.freeze({
+    id: "crux",
+    name: "南十字座",
+    latin: "CRUX",
+    category: "western",
+    stars: [
+      { x: 0.02, y: -0.84, name: "十字架一", primary: false, mag: 1.6, spectral: "M" },
+      { x: -0.04, y: 0.86, name: "十字架二", primary: true, mag: 0.8, spectral: "O" },
+      { x: -0.68, y: -0.12, name: "十字架三", primary: false, mag: 1.3, spectral: "O" },
+      { x: 0.62, y: 0.04, name: "十字架四", primary: false, mag: 2.8, spectral: "O" },
+    ],
+    lines: [[0, 1], [2, 3]],
+  }),
+  Object.freeze({
+    id: "andromeda",
+    name: "仙女座",
+    latin: "ANDROMEDA",
+    category: "western",
+    stars: [
+      { x: -0.92, y: 0.42, name: "壁宿二", primary: true, mag: 2.1, spectral: "O" },
+      { x: -0.34, y: 0.16, name: "奎宿五", primary: false, mag: 3.3, spectral: "K" },
+      { x: 0.24, y: -0.1, name: "奎宿九", primary: false, mag: 2.1, spectral: "M" },
+      { x: 0.86, y: -0.44, name: "天大将军一", primary: false, mag: 2.2, spectral: "K" },
+      { x: 0.14, y: -0.72, name: "奎宿七", primary: false, mag: 3.9, spectral: "A" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [2, 4]],
+  }),
+  Object.freeze({
+    id: "perseus",
+    name: "英仙座",
+    latin: "PERSEUS",
+    category: "western",
+    stars: [
+      { x: -0.46, y: -0.82, name: "天船二", primary: false, mag: 2.9, spectral: "G" },
+      { x: -0.08, y: -0.26, name: "天船三", primary: true, mag: 1.8, spectral: "G" },
+      { x: 0.34, y: 0.22, name: "天船五", primary: false, mag: 3.0, spectral: "O" },
+      { x: 0.72, y: 0.76, name: "卷舌二", primary: false, mag: 2.9, spectral: "O" },
+      { x: -0.68, y: 0.16, name: "大陵五", primary: false, mag: 2.1, spectral: "O" },
+      { x: -0.52, y: 0.72, name: "大陵六", primary: false, mag: 3.4, spectral: "M" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [1, 4], [4, 5]],
+  }),
+  Object.freeze({
+    id: "auriga",
+    name: "御夫座",
+    latin: "AURIGA",
+    category: "western",
+    stars: [
+      { x: -0.34, y: -0.84, name: "五车二", primary: true, mag: 0.1, spectral: "G" },
+      { x: 0.56, y: -0.64, name: "五车三", primary: false, mag: 1.9, spectral: "A" },
+      { x: 0.74, y: 0.18, name: "五车四", primary: false, mag: 2.6, spectral: "A" },
+      { x: -0.06, y: 0.84, name: "五车五", primary: false, mag: 1.7, spectral: "O" },
+      { x: -0.76, y: 0.12, name: "五车一", primary: false, mag: 2.7, spectral: "K" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 0]],
+  }),
+  Object.freeze({
+    id: "corona-borealis",
+    name: "北冕座",
+    latin: "CORONA BOREALIS",
+    category: "western",
+    stars: [
+      { x: -0.86, y: -0.26, name: "贯索二", primary: false, mag: 4.1, spectral: "A" },
+      { x: -0.54, y: 0.28, name: "贯索三", primary: false, mag: 3.7, spectral: "A" },
+      { x: -0.06, y: 0.52, name: "贯索四", primary: true, mag: 2.2, spectral: "A" },
+      { x: 0.44, y: 0.34, name: "贯索五", primary: false, mag: 3.8, spectral: "A" },
+      { x: 0.78, y: -0.14, name: "贯索六", primary: false, mag: 4.6, spectral: "G" },
+      { x: 0.84, y: -0.62, name: "贯索七", primary: false, mag: 4.1, spectral: "K" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]],
+  }),
+
+  // ── Chinese Traditional Asterisms / 三垣四象北斗南斗 (8) ───────────────
+  Object.freeze({
+    id: "beidou",
+    name: "北斗七星",
+    latin: "BIG DIPPER",
+    category: "chinese",
+    stars: [
+      { x: 0.88, y: -0.44, name: "天枢", primary: true, mag: 1.8, spectral: "K" },
+      { x: 0.82, y: 0.28, name: "天璇", primary: false, mag: 2.4, spectral: "A" },
+      { x: 0.28, y: 0.44, name: "天玑", primary: false, mag: 2.4, spectral: "A" },
+      { x: 0.14, y: -0.12, name: "天权", primary: false, mag: 3.3, spectral: "A" },
+      { x: -0.26, y: -0.24, name: "玉衡", primary: true, mag: 1.8, spectral: "A" },
+      { x: -0.62, y: -0.42, name: "开阳", primary: false, mag: 2.2, spectral: "A" },
+      { x: -0.96, y: -0.14, name: "瑶光", primary: false, mag: 1.9, spectral: "O" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 0], [3, 4], [4, 5], [5, 6]],
+  }),
+  Object.freeze({
+    id: "ziwei-yuan",
+    name: "紫微垣",
+    latin: "ZIWEI ENCLOSURE",
+    category: "chinese",
+    stars: [
+      { x: 0.0, y: -0.14, name: "勾陈一", primary: true, mag: 2.0, spectral: "G" },
+      { x: -0.78, y: -0.58, name: "右枢", primary: false, mag: 3.6, spectral: "A" },
+      { x: -0.84, y: 0.24, name: "少尉", primary: false, mag: 4.2, spectral: "K" },
+      { x: -0.18, y: 0.78, name: "上辅", primary: false, mag: 3.8, spectral: "G" },
+      { x: 0.68, y: 0.46, name: "左枢", primary: false, mag: 3.3, spectral: "K" },
+      { x: 0.74, y: -0.42, name: "帝星", primary: false, mag: 2.1, spectral: "K" },
+    ],
+    lines: [[1, 2], [2, 3], [3, 4], [4, 5], [5, 0], [0, 1]],
+  }),
+  Object.freeze({
+    id: "nandou",
+    name: "南斗六星",
+    latin: "SOUTHERN DIPPER",
+    category: "chinese",
+    stars: [
+      { x: -0.76, y: 0.56, name: "斗宿六", primary: false, mag: 2.6, spectral: "O" },
+      { x: -0.32, y: 0.26, name: "斗宿四", primary: true, mag: 2.0, spectral: "O" },
+      { x: 0.18, y: 0.46, name: "斗宿三", primary: false, mag: 3.2, spectral: "O" },
+      { x: 0.68, y: 0.14, name: "斗宿一", primary: false, mag: 3.2, spectral: "K" },
+      { x: 0.46, y: -0.46, name: "斗宿二", primary: false, mag: 2.8, spectral: "K" },
+      { x: -0.16, y: -0.34, name: "斗宿五", primary: false, mag: 2.9, spectral: "G" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 1]],
+  }),
+  Object.freeze({
+    id: "azure-dragon",
+    name: "东方青龙",
+    latin: "AZURE DRAGON",
+    category: "chinese",
+    stars: [
+      { x: -0.92, y: -0.36, name: "角宿一", primary: true, mag: 1.0, spectral: "O" },
+      { x: -0.52, y: -0.56, name: "亢宿四", primary: false, mag: 4.1, spectral: "K" },
+      { x: -0.06, y: -0.22, name: "氐宿一", primary: false, mag: 2.7, spectral: "A" },
+      { x: 0.28, y: 0.16, name: "房宿四", primary: false, mag: 2.6, spectral: "O" },
+      { x: 0.62, y: 0.04, name: "心宿二", primary: true, mag: 1.0, spectral: "M" },
+      { x: 0.92, y: 0.56, name: "尾宿八", primary: false, mag: 1.6, spectral: "O" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]],
+  }),
+  Object.freeze({
+    id: "white-tiger",
+    name: "西方白虎",
+    latin: "WHITE TIGER",
+    category: "chinese",
+    stars: [
+      { x: -0.92, y: 0.34, name: "奎宿九", primary: false, mag: 2.1, spectral: "M" },
+      { x: -0.52, y: -0.14, name: "娄宿三", primary: false, mag: 2.0, spectral: "K" },
+      { x: -0.14, y: -0.52, name: "昴宿六", primary: false, mag: 2.9, spectral: "O" },
+      { x: 0.26, y: -0.12, name: "毕宿五", primary: true, mag: 0.9, spectral: "K" },
+      { x: 0.6, y: 0.36, name: "觜宿一", primary: false, mag: 3.4, spectral: "O" },
+      { x: 0.92, y: 0.04, name: "参宿四", primary: true, mag: 0.5, spectral: "M" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]],
+  }),
+  Object.freeze({
+    id: "vermilion-bird",
+    name: "南方朱雀",
+    latin: "VERMILION BIRD",
+    category: "chinese",
+    stars: [
+      { x: -0.92, y: 0.26, name: "井宿三", primary: false, mag: 1.9, spectral: "A" },
+      { x: -0.46, y: -0.24, name: "鬼宿四", primary: false, mag: 3.9, spectral: "K" },
+      { x: -0.04, y: 0.14, name: "柳宿一", primary: false, mag: 3.9, spectral: "K" },
+      { x: 0.3, y: -0.46, name: "星宿一", primary: true, mag: 2.0, spectral: "K" },
+      { x: 0.64, y: 0.08, name: "张宿二", primary: false, mag: 3.6, spectral: "M" },
+      { x: 0.94, y: -0.22, name: "翼宿五", primary: false, mag: 3.8, spectral: "A" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]],
+  }),
+  Object.freeze({
+    id: "black-tortoise",
+    name: "北方玄武",
+    latin: "BLACK TORTOISE",
+    category: "chinese",
+    stars: [
+      { x: -0.88, y: 0.44, name: "斗宿一", primary: false, mag: 3.2, spectral: "K" },
+      { x: -0.46, y: -0.18, name: "牛宿二", primary: false, mag: 3.1, spectral: "G" },
+      { x: -0.06, y: 0.22, name: "女宿一", primary: false, mag: 3.8, spectral: "A" },
+      { x: 0.28, y: -0.46, name: "虚宿一", primary: false, mag: 2.9, spectral: "G" },
+      { x: 0.64, y: -0.08, name: "危宿一", primary: false, mag: 3.0, spectral: "G" },
+      { x: 0.92, y: 0.36, name: "室宿一", primary: true, mag: 2.5, spectral: "O" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]],
+  }),
+  Object.freeze({
+    id: "ursa-minor",
+    name: "勾陈小熊",
+    latin: "URSA MINOR",
+    category: "chinese",
+    stars: [
+      { x: -0.9, y: -0.34, name: "北极星", primary: true, mag: 2.0, spectral: "G" },
+      { x: -0.44, y: -0.24, name: "勾陈二", primary: false, mag: 4.3, spectral: "A" },
+      { x: -0.06, y: -0.04, name: "勾陈三", primary: false, mag: 4.2, spectral: "G" },
+      { x: 0.34, y: 0.16, name: "北极一", primary: false, mag: 4.3, spectral: "A" },
+      { x: 0.84, y: 0.04, name: "北极二", primary: false, mag: 2.1, spectral: "K" },
+      { x: 0.72, y: 0.56, name: "北极三", primary: false, mag: 3.0, spectral: "A" },
+    ],
+    lines: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 3]],
+  }),
+]);
+
+/**
+ * 42 standalone named bright stars for subtle deep-space field labeling (per-group varied sky).
+ */
+export const BRIGHT_NAMED_STARS = Object.freeze([
+  Object.freeze({ name: "织女", spectral: "A", mag: 0.0 }),
+  Object.freeze({ name: "牛郎", spectral: "A", mag: 0.8 }),
+  Object.freeze({ name: "天狼", spectral: "A", mag: -1.4 }),
+  Object.freeze({ name: "老人星", spectral: "A", mag: -0.7 }),
+  Object.freeze({ name: "南门二", spectral: "G", mag: -0.3 }),
+  Object.freeze({ name: "大角", spectral: "K", mag: -0.1 }),
+  Object.freeze({ name: "五车二", spectral: "G", mag: 0.1 }),
+  Object.freeze({ name: "参宿七", spectral: "O", mag: 0.1 }),
+  Object.freeze({ name: "南河三", spectral: "G", mag: 0.4 }),
+  Object.freeze({ name: "水委一", spectral: "O", mag: 0.5 }),
+  Object.freeze({ name: "参宿四", spectral: "M", mag: 0.5 }),
+  Object.freeze({ name: "马腹一", spectral: "O", mag: 0.6 }),
+  Object.freeze({ name: "十字架二", spectral: "O", mag: 0.8 }),
+  Object.freeze({ name: "毕宿五", spectral: "K", mag: 0.9 }),
+  Object.freeze({ name: "角宿一", spectral: "O", mag: 1.0 }),
+  Object.freeze({ name: "心宿二", spectral: "M", mag: 1.0 }),
+  Object.freeze({ name: "北河三", spectral: "K", mag: 1.1 }),
+  Object.freeze({ name: "北落师门", spectral: "A", mag: 1.2 }),
+  Object.freeze({ name: "天津四", spectral: "A", mag: 1.2 }),
+  Object.freeze({ name: "轩辕十四", spectral: "O", mag: 1.4 }),
+  Object.freeze({ name: "弧矢七", spectral: "O", mag: 1.5 }),
+  Object.freeze({ name: "北河二", spectral: "A", mag: 1.6 }),
+  Object.freeze({ name: "尾宿八", spectral: "O", mag: 1.6 }),
+  Object.freeze({ name: "参宿五", spectral: "O", mag: 1.6 }),
+  Object.freeze({ name: "五车五", spectral: "O", mag: 1.7 }),
+  Object.freeze({ name: "天枢", spectral: "K", mag: 1.8 }),
+  Object.freeze({ name: "玉衡", spectral: "A", mag: 1.8 }),
+  Object.freeze({ name: "瑶光", spectral: "O", mag: 1.9 }),
+  Object.freeze({ name: "天船三", spectral: "G", mag: 1.8 }),
+  Object.freeze({ name: "井宿三", spectral: "A", mag: 1.9 }),
+  Object.freeze({ name: "北极星", spectral: "G", mag: 2.0 }),
+  Object.freeze({ name: "娄宿三", spectral: "K", mag: 2.0 }),
+  Object.freeze({ name: "鹤一", spectral: "O", mag: 1.7 }),
+  Object.freeze({ name: "土司空", spectral: "K", mag: 2.0 }),
+  Object.freeze({ name: "凤凰座火鸟六", spectral: "K", mag: 2.4 }),
+  Object.freeze({ name: "天棓四", spectral: "K", mag: 2.2 }),
+  Object.freeze({ name: "候星", spectral: "A", mag: 2.1 }),
+  Object.freeze({ name: "帝座", spectral: "M", mag: 2.8 }),
+  Object.freeze({ name: "文昌四", spectral: "A", mag: 3.1 }),
+  Object.freeze({ name: "常陈一", spectral: "A", mag: 2.9 }),
+  Object.freeze({ name: "天苑一", spectral: "M", mag: 2.9 }),
+  Object.freeze({ name: "羽林军二十六", spectral: "A", mag: 3.3 }),
+]);
+
+function shuffleDeterministic(items, rnd) {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
+/**
+ * Generate a rich, deterministic, group-varied background sky of constellations and named bright stars.
+ * Different `groupId` values receive distinctly different selections, rotations, and positions;
+ * identical `groupId` + layout bounds always reproduce byte-for-byte identical coordinates.
+ * @param {string} [groupId]
+ * @param {Map<any, any> | Iterable<any> | null} [shapes]
+ * @param {Record<string, any>} [options]
+ */
+export function buildGroupSkyConstellations(groupId = "", shapes = [], options = {}) {
+  const gid = String(groupId || "");
+  const seed = hashStarStr(`sky-constellations:${gid || "default"}`);
+  const rnd = mulberry32(seed);
+
+  const entries = normalizeShapes(shapes);
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  const occupiedBoxes = [];
+
+  for (const { shape } of entries) {
+    let sMinX = Infinity;
+    let sMaxX = -Infinity;
+    let sMinY = Infinity;
+    let sMaxY = -Infinity;
+    const pts =
+      Array.isArray(shape.allPts) && shape.allPts.length
+        ? shape.allPts
+        : Array.isArray(shape.poly) && shape.poly.length
+          ? shape.poly
+          : null;
+    if (pts) {
+      for (const p of pts) {
+        if (!Number.isFinite(p?.x) || !Number.isFinite(p?.y)) continue;
+        if (p.x < sMinX) sMinX = p.x;
+        if (p.x > sMaxX) sMaxX = p.x;
+        if (p.y < sMinY) sMinY = p.y;
+        if (p.y > sMaxY) sMaxY = p.y;
+      }
+    } else {
+      const c = shapeCenter(shape);
+      if (c) {
+        sMinX = c.x - 80;
+        sMaxX = c.x + 80;
+        sMinY = c.y - 80;
+        sMaxY = c.y + 80;
+      }
+    }
+    if (Number.isFinite(sMinX) && Number.isFinite(sMaxX)) {
+      if (sMinX < minX) minX = sMinX;
+      if (sMaxX > maxX) maxX = sMaxX;
+      if (sMinY < minY) minY = sMinY;
+      if (sMaxY > maxY) maxY = sMaxY;
+      occupiedBoxes.push({ minX: sMinX - 64, maxX: sMaxX + 64, minY: sMinY - 82, maxY: sMaxY + 64 });
+    }
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+    minX = -240;
+    maxX = 240;
+    minY = -180;
+    maxY = 180;
+  }
+
+  // Sort occupiedBoxes deterministically so insertion order never affects push-out math
+  occupiedBoxes.sort((a, b) => a.minX - b.minX || a.minY - b.minY);
+
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const halfW = Math.max(250, (maxX - minX) * 0.5);
+  const halfH = Math.max(195, (maxY - minY) * 0.5);
+
+  const totalCount = Number.isFinite(options?.constellationCount)
+    ? Math.max(2, Math.min(STAR_CONSTELLATIONS.length, Math.floor(options.constellationCount)))
+    : 8;
+  const fieldStarCount = Number.isFinite(options?.fieldStarCount)
+    ? Math.max(0, Math.min(BRIGHT_NAMED_STARS.length, Math.floor(options.fieldStarCount)))
+    : 12;
+
+  // Balance Western constellations & Chinese asterisms while drawing uniquely per groupId
+  const westernPool = shuffleDeterministic(
+    STAR_CONSTELLATIONS.filter((c) => c.category === "western"),
+    rnd,
+  );
+  const chinesePool = shuffleDeterministic(
+    STAR_CONSTELLATIONS.filter((c) => c.category === "chinese"),
+    rnd,
+  );
+  const chineseTake = Math.min(chinesePool.length, Math.max(2, Math.round(totalCount * 0.36)));
+  const westernTake = Math.min(westernPool.length, totalCount - chineseTake);
+  const selectedTemplates = shuffleDeterministic(
+    [...westernPool.slice(0, westernTake), ...chinesePool.slice(0, chineseTake)],
+    rnd,
+  );
+
+  const innerCount = Math.min(selectedTemplates.length, Math.max(4, Math.ceil(selectedTemplates.length * 0.6)));
+  const baseAngle = rnd() * Math.PI * 2;
+  const placedCenters = [];
+
+  const collidesOccupied = (x, y, pad = 0) => {
+    for (let i = 0; i < occupiedBoxes.length; i++) {
+      const b = occupiedBoxes[i];
+      if (x >= b.minX - pad && x <= b.maxX + pad && y >= b.minY - pad && y <= b.maxY + pad) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const constellations = [];
+  const usedStarNames = new Set();
+
+  for (let i = 0; i < selectedTemplates.length; i++) {
+    const tpl = selectedTemplates[i];
+    const isInner = i < innerCount;
+    const ringIdx = isInner ? i : i - innerCount;
+    const ringTotal = isInner ? innerCount : Math.max(1, selectedTemplates.length - innerCount);
+
+    const angBase = baseAngle + (isInner ? 0 : Math.PI / innerCount) + (ringIdx * Math.PI * 2) / ringTotal;
+    const ang = angBase + (rnd() - 0.5) * (isInner ? 0.34 : 0.42);
+    const cosA = Math.cos(ang);
+    const sinA = Math.sin(ang);
+
+    const radius = isInner ? 78 + rnd() * 22 : 98 + rnd() * 28;
+    let rx = halfW + (isInner ? 168 + rnd() * 72 : 385 + rnd() * 115);
+    let ry = halfH + (isInner ? 148 + rnd() * 64 : 325 + rnd() * 98);
+    let px = cx + cosA * rx;
+    let py = cy + sinA * ry;
+
+    const rot = (rnd() - 0.5) * 0.52;
+    const cosR = Math.cos(rot);
+    const sinR = Math.sin(rot);
+
+    // Push gently outward if any star or center overlaps occupied territories or another constellation
+    for (let step = 0; step < 7; step++) {
+      let conflict = collidesOccupied(px, py, radius * 0.72);
+      if (!conflict) {
+        for (const prev of placedCenters) {
+          if (Math.hypot(px - prev.x, py - prev.y) < radius + prev.r + 58) {
+            conflict = true;
+            break;
+          }
+        }
+      }
+      if (!conflict) break;
+      rx += 52;
+      ry += 44;
+      px = cx + cosA * rx;
+      py = cy + sinA * ry;
+    }
+
+    placedCenters.push({ x: px, y: py, r: radius });
+
+    let maxStarY = -Infinity;
+    const stars = tpl.stars.map((st) => {
+      const lx = st.x * radius;
+      const ly = st.y * radius;
+      const wx = Number((px + lx * cosR - ly * sinR).toFixed(1));
+      const wy = Number((py + lx * sinR + ly * cosR).toFixed(1));
+      if (wy > maxStarY) maxStarY = wy;
+      const sc = SPECTRAL_BY_CODE[st.spectral] || STAR_CLASSES[1];
+      usedStarNames.add(st.name);
+      return {
+        x: wx,
+        y: wy,
+        name: st.name,
+        primary: Boolean(st.primary),
+        mag: st.mag,
+        spectral: sc.code,
+        body: sc.body,
+        glow: sc.glow,
+      };
+    });
+
+    const lines = tpl.lines
+      .filter(([a, b]) => stars[a] && stars[b])
+      .map(([a, b]) => ({
+        x1: stars[a].x,
+        y1: stars[a].y,
+        x2: stars[b].x,
+        y2: stars[b].y,
+      }));
+
+    const labelX = Number(px.toFixed(1));
+    const labelY = Number((maxStarY + 19).toFixed(1));
+
+    constellations.push({
+      id: tpl.id,
+      name: tpl.name,
+      latin: tpl.latin,
+      category: tpl.category,
+      ring: isInner ? "inner" : "outer",
+      cx: Number(px.toFixed(1)),
+      cy: Number(py.toFixed(1)),
+      labelX,
+      labelY,
+      stars,
+      lines,
+    });
+  }
+
+  // Standalone named bright field stars in open deep-space pockets (no duplicate star names)
+  const fieldCandidates = shuffleDeterministic(
+    BRIGHT_NAMED_STARS.filter((st) => !usedStarNames.has(st.name)),
+    rnd,
+  );
+  const fieldStars = [];
+  const fieldPhase = baseAngle + Math.PI / Math.max(4, fieldStarCount);
+
+  for (let i = 0; i < fieldCandidates.length && fieldStars.length < fieldStarCount; i++) {
+    const st = fieldCandidates[i];
+    const isInner = i % 2 === 0;
+    const ang = fieldPhase + (i * Math.PI * 2) / Math.max(1, fieldStarCount) + (rnd() - 0.5) * 0.28;
+    const cosA = Math.cos(ang);
+    const sinA = Math.sin(ang);
+    let rx = halfW + (isInner ? 115 + rnd() * 145 : 310 + rnd() * 210);
+    let ry = halfH + (isInner ? 102 + rnd() * 125 : 265 + rnd() * 175);
+    let fx = cx + cosA * rx;
+    let fy = cy + sinA * ry;
+
+    for (let step = 0; step < 6; step++) {
+      let conflict = collidesOccupied(fx, fy, 38);
+      if (!conflict) {
+        for (const c of constellations) {
+          if (Math.hypot(fx - c.cx, fy - c.cy) < 92 || Math.hypot(fx - c.labelX, fy - c.labelY) < 74) {
+            conflict = true;
+            break;
+          }
+        }
+      }
+      if (!conflict) {
+        for (const prev of fieldStars) {
+          if (Math.hypot(fx - prev.x, fy - prev.y) < 78) {
+            conflict = true;
+            break;
+          }
+        }
+      }
+      if (!conflict) break;
+      rx += 48;
+      ry += 40;
+      fx = cx + cosA * rx;
+      fy = cy + sinA * ry;
+    }
+
+    const sc = SPECTRAL_BY_CODE[st.spectral] || STAR_CLASSES[1];
+    fieldStars.push({
+      id: `field:${gid}:${i}`,
+      name: st.name,
+      x: Number(fx.toFixed(1)),
+      y: Number(fy.toFixed(1)),
+      ring: isInner ? "inner" : "outer",
+      mag: st.mag,
+      spectral: sc.code,
+      body: sc.body,
+      glow: sc.glow,
+    });
+  }
+
+  return {
+    groupId: gid,
+    seed,
+    constellations,
+    fieldStars,
+  };
 }

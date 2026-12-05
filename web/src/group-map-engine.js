@@ -291,12 +291,321 @@ export function mapStateLabel(status) {
   return taskLabel(status);
 }
 
-export function mapEdgeLabel(kind) {
+const EDGE_NOISE_PHRASES = new Set([
+  "点击进入任务话题",
+  "点击打开任务话题",
+  "点击打开任务详情",
+  "等待补充信息",
+  "等待主公确认",
+  "等待外部结果",
+  "任务已手动停止，可点开续做",
+  "执行受挫，点开查看详情",
+  "任务受挫，点开查看详情",
+  "任务已取消",
+  "任务已封存归档（只读）",
+  "已完成",
+  "执行中",
+  "排队中",
+  "已停止",
+  "已取消",
+  "已封存",
+  "已交付",
+  "后续",
+  "推进",
+  "分支",
+  "重做",
+  "收到",
+  "好的",
+  "上一轮",
+  "同上",
+  "见上",
+  "如下",
+  "详见",
+  "背景",
+  "ok",
+  "done",
+]);
+
+function classicEdgeFallback(kind) {
   if (kind === "follow_up") return "后续";
   if (kind === "fork") return "分支";
   if (kind === "retry") return "重做";
   if (kind === "subtask") return "子任务";
+  if (kind === "relay") return "跨州委派";
+  if (kind === "attack") return "进攻中";
   return "推进";
+}
+
+function stateKindEdgeFallback(state, status, kind) {
+  if (kind === "relay") return "跨州委派";
+  if (state === "marching") {
+    if (kind === "retry") return "重做中";
+    if (kind === "fork") return "分支中";
+    if (kind === "subtask") return "子任务中";
+    if (kind === "attack") return "进攻中";
+    return "推进中";
+  }
+  if (state === "beacon") return status === "approval" ? "待确认" : "待补充";
+  if (state === "camped") return status === "deferred" ? "待外部" : "待出发";
+  if (state === "failed") return "执行受挫";
+  if (state === "stopped") return "已暂停";
+  if (state === "cancelled") return "已取消";
+  if (state === "sealed") return "已归档";
+  if (state === "captured") {
+    if (kind === "retry") return "已重做";
+    if (kind === "fork") return "已分支";
+    return "已完成";
+  }
+  return classicEdgeFallback(kind);
+}
+
+function stripEdgePrefixes(raw) {
+  let s = String(raw || "")
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/[`*_~>#]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  for (let pass = 0; pass < 3; pass++) {
+    const next = s
+      .replace(/^(?:【[^】]{1,14}】|\[[^\]]{1,14}\]|#\d+\s*(?:后续|分支|重做|子任务)?)\s*/, "")
+      .replace(
+        /^(?:用户(?:要求|希望|交代|让我|请)|任务|背景|目标|摘要|总结|结论|结果|输出|原因|错误|报错|当前步骤|当前|正在进行|正在|准备|计划|需要|待处理|已完成|已交付|经核查|经检查|经排查|经验证|基于上一轮|上一轮|请帮我|帮我|帮忙|麻烦|继续|进一步|接着|然后|顺便|重新|再次|请)\s*[：:，,\-—·]?\s*/,
+        "",
+      )
+      .replace(/^[\s\-—·:：/、，,;；]+/, "")
+      .trim();
+    if (next === s) break;
+    s = next;
+  }
+  return s;
+}
+
+function stripSharedEdgeTitle(candidate, sharedTexts = []) {
+  let s = candidate;
+  for (const rawRef of sharedTexts) {
+    const ref = stripEdgePrefixes(rawRef);
+    if (!ref || ref.length < 4) continue;
+    // Strip exact shared prefix (with optional punctuation separator)
+    let common = 0;
+    const maxLen = Math.min(s.length, ref.length);
+    while (common < maxLen && s[common] === ref[common]) common++;
+    if (common >= 4) {
+      const rest = s.slice(common).replace(/^[\s\-—·:：/、，,;；（）()【】\[\]]+/, "").trim();
+      if (visualUnitsOf(rest) >= 2.2) {
+        s = rest;
+        continue;
+      }
+    }
+    // Strip exact shared suffix when it leaves a crisp leading action
+    let suffix = 0;
+    while (suffix < maxLen && s[s.length - 1 - suffix] === ref[ref.length - 1 - suffix]) suffix++;
+    if (suffix >= 4) {
+      const head = s.slice(0, s.length - suffix).replace(/[\s\-—·:：/、，,;；（）()【】\[\]]+$/, "").trim();
+      if (visualUnitsOf(head) >= 2.2) {
+        s = head;
+      }
+    }
+  }
+  return s;
+}
+
+function trimEdgePhrase(raw, maxUnits = 6.5) {
+  const s = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  if (visualUnitsOf(s) <= maxUnits) return s;
+
+  const chars = [...s];
+  const budget = Math.max(2.4, maxUnits - 0.85);
+  let acc = 0;
+  let cut = 0;
+  while (cut < chars.length) {
+    const u = charVisualUnits(chars[cut]);
+    if (acc + u > budget) break;
+    acc += u;
+    cut++;
+  }
+  if (cut <= 0) cut = 1;
+
+  // Avoid chopping an ASCII word in half when stepping back still leaves >= 3 visual units
+  if (cut < chars.length && /[A-Za-z0-9]/.test(chars[cut - 1]) && /[A-Za-z0-9]/.test(chars[cut])) {
+    let back = cut - 1;
+    while (back > 0 && /[A-Za-z0-9]/.test(chars[back])) back--;
+    const candidateHead = chars.slice(0, back + (/[A-Za-z0-9]/.test(chars[back]) ? 0 : 1)).join("").trimEnd();
+    if (visualUnitsOf(candidateHead) >= 3.0) {
+      cut = [...candidateHead].length;
+    }
+  }
+
+  const head = cleanTruncatedTail(chars.slice(0, cut).join(""));
+  return (head || chars.slice(0, Math.max(1, cut)).join("").trimEnd()) + "…";
+}
+
+function extractEdgeSnippet(raw, { maxUnits = 6.5, sharedTexts = [] } = {}) {
+  if (raw == null) return "";
+  const str =
+    typeof raw === "string"
+      ? raw
+      : typeof raw === "object"
+        ? raw.content || raw.text || raw.summary || raw.title || raw.evidence || ""
+        : "";
+  if (!str || !String(str).trim()) return "";
+
+  const normalized = String(str).replace(/\r\n?/g, "\n").trim();
+  if (EDGE_NOISE_PHRASES.has(normalized.toLowerCase())) return "";
+
+  // Inspect clauses in order so boilerplate prefixes/setups are skipped cleanly
+  const sentences = normalized
+    .split(/[\n。！？!?;；]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  const candidates = [];
+  for (const sent of sentences) {
+    const subParts = sent
+      .split(/[，,]+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (subParts.length > 1) {
+      candidates.push(...subParts);
+    } else {
+      candidates.push(sent);
+    }
+  }
+
+  for (const part of candidates) {
+    let cleaned = stripEdgePrefixes(part);
+    if (!cleaned || EDGE_NOISE_PHRASES.has(cleaned.toLowerCase())) continue;
+    if (sharedTexts.length) {
+      // Skip if this title fragment merely repeats the parent task or chain title verbatim
+      if (sharedTexts.some((ref) => stripEdgePrefixes(ref).toLowerCase() === cleaned.toLowerCase())) continue;
+      cleaned = stripSharedEdgeTitle(cleaned, sharedTexts);
+    }
+    cleaned = stripEdgePrefixes(cleaned);
+    if (!cleaned || EDGE_NOISE_PHRASES.has(cleaned.toLowerCase())) continue;
+    if (visualUnitsOf(cleaned) < 1.5) continue;
+    return trimEdgePhrase(cleaned, maxUnits);
+  }
+  return "";
+}
+
+/**
+ * Derive a concise, meaningful edge label for task-chain and launch routes.
+ * - 1-arg call `mapEdgeLabel(kind)` remains backwards-compatible ("后续"/"分支"/"重做"/"子任务"/"推进").
+ * - With `context` (`task` or `{ task, targetTask, parentTask, sourceTask, maxUnits }`), returns a short
+ *   (<= 6.5 visual units) action/outcome phrase reflecting current work when running/waiting or result when ended.
+ * @param {any} [kind]
+ * @param {any} [context]
+ * @returns {string}
+ */
+export function mapEdgeLabel(kind, context = null) {
+  if (!context || typeof context !== "object") {
+    return classicEdgeFallback(kind);
+  }
+
+  const target = context.targetTask || context.task || context;
+  const parent = context.parentTask || context.sourceTask || null;
+  if (!target || typeof target !== "object") {
+    return classicEdgeFallback(kind);
+  }
+
+  const hasTaskSignal =
+    target.status != null ||
+    target.mapState != null ||
+    target.plan != null ||
+    target.progress != null ||
+    target.summary != null ||
+    target.result != null ||
+    target.completion != null ||
+    target.waiting != null ||
+    target.approval != null ||
+    target.error != null ||
+    target.queueReason != null ||
+    target.branchLabel != null ||
+    target.intel != null ||
+    target.fullTitle != null ||
+    target.title != null ||
+    target.text != null;
+  if (!hasTaskSignal) {
+    return classicEdgeFallback(kind);
+  }
+
+  const effectiveKind = kind || target.edgeKind || "";
+  const maxUnits = Number.isFinite(context.maxUnits) && context.maxUnits >= 3 ? context.maxUnits : 6.5;
+  const state = target.mapState || (target.status ? mapStateOf(target.status) : "");
+  const plan = Array.isArray(target.plan) ? target.plan : [];
+  const progress = Array.isArray(target.progress) ? target.progress : [];
+  const latestProgress = progress.length ? progress[progress.length - 1] : null;
+  const activeStep = plan.find((s) => s && (s.status === "in_progress" || s.status === "running"));
+  const blockedStep = plan.find((s) => s && s.status === "blocked");
+  const pendingStep = plan.find((s) => s && s.status === "pending");
+  let lastCompletedStep = null;
+  for (let i = plan.length - 1; i >= 0; i--) {
+    if (plan[i]?.status === "completed" || plan[i]?.status === "done") {
+      lastCompletedStep = plan[i];
+      break;
+    }
+  }
+
+  const sharedTexts = [
+    parent?.fullTitle,
+    parent?.title,
+    parent?.text,
+    target.chainTitle,
+  ].filter((v) => typeof v === "string" && v.trim().length >= 4);
+
+  const pickFirst = (sources, opts = {}) => {
+    for (const src of sources) {
+      const phrase = extractEdgeSnippet(src, { maxUnits, ...opts });
+      if (phrase) return phrase;
+    }
+    return "";
+  };
+
+  if (state === "marching") {
+    const found =
+      pickFirst([activeStep, latestProgress, pendingStep, target.branchLabel, target.intel]) ||
+      pickFirst([target.fullTitle, target.title, target.text], { sharedTexts });
+    return found || stateKindEdgeFallback(state, target.status, effectiveKind);
+  }
+
+  if (state === "beacon") {
+    const primaryBlocker = target.status === "approval" ? [target.approval, target.waiting] : [target.waiting, target.approval];
+    const found =
+      pickFirst([...primaryBlocker, blockedStep, activeStep, latestProgress, target.branchLabel, target.intel]) ||
+      pickFirst([target.fullTitle, target.title, target.text], { sharedTexts });
+    return found || stateKindEdgeFallback(state, target.status, effectiveKind);
+  }
+
+  if (state === "camped") {
+    const found =
+      pickFirst([target.queueReason, pendingStep, target.branchLabel, target.intel]) ||
+      pickFirst([target.fullTitle, target.title, target.text], { sharedTexts });
+    return found || stateKindEdgeFallback(state, target.status, effectiveKind);
+  }
+
+  if (state === "failed") {
+    const found =
+      pickFirst([target.error, target.summary, target.result, blockedStep, latestProgress, target.intel]) ||
+      pickFirst([target.fullTitle, target.title, target.text], { sharedTexts });
+    return found || stateKindEdgeFallback(state, target.status, effectiveKind);
+  }
+
+  if (state === "stopped" || state === "cancelled" || state === "sealed") {
+    const found = pickFirst([target.summary, target.result, lastCompletedStep, target.branchLabel, latestProgress, target.intel]);
+    return found || stateKindEdgeFallback(state, target.status, effectiveKind);
+  }
+
+  if (state === "captured") {
+    const found =
+      pickFirst([target.summary, target.completion, target.result, lastCompletedStep, target.branchLabel, latestProgress, target.intel]) ||
+      pickFirst([target.fullTitle, target.title, target.text], { sharedTexts });
+    return found || stateKindEdgeFallback(state, target.status, effectiveKind);
+  }
+
+  const fallbackFound =
+    pickFirst([target.branchLabel, activeStep, lastCompletedStep, target.summary, latestProgress]) ||
+    pickFirst([target.fullTitle, target.title, target.text], { sharedTexts });
+  return fallbackFound || classicEdgeFallback(effectiveKind);
 }
 
 export const junIdOf = (task) => task.chainId || `jun:${task.id}`;
@@ -442,11 +751,14 @@ export function buildJunColorMap(tasks, provinces) {
 export function jitteredSite(q, r, seedOffset = 29, isFog = false) {
   const { x: baseX, y: baseY } = axialToWorld(q, r);
   const angle = hash2(`sa:${q},${r}`, seedOffset) * Math.PI * 2;
-  const maxJ = isFog ? SPACING * 0.34 : SPACING * 0.22;
-  const radius = (0.14 + hash2(`sr:${q},${r}`, seedOffset) * 0.86) * maxJ;
+  // Restrained, horizontally stable organic jitter: keeps hand-drawn Voronoi silhouettes
+  // while preventing fog encroachment or pinched/sliver cells that squeeze centered labels.
+  const maxJx = isFog ? SPACING * 0.19 : SPACING * 0.125;
+  const maxJy = isFog ? SPACING * 0.16 : SPACING * 0.095;
+  const radius = 0.18 + hash2(`sr:${q},${r}`, seedOffset) * 0.82;
   return {
-    x: baseX + Math.cos(angle) * radius,
-    y: baseY + Math.sin(angle) * radius,
+    x: baseX + Math.cos(angle) * radius * maxJx,
+    y: baseY + Math.sin(angle) * radius * maxJy,
   };
 }
 
@@ -533,7 +845,9 @@ export function fractalEdge(pA, pB, seedOffset = 29, cache = new Map()) {
   if (!pts) {
     const baseLen = Math.hypot(end.x - start.x, end.y - start.y);
     const depth = baseLen > 75 ? 3 : baseLen > 30 ? 2 : baseLen > 12 ? 1 : 0;
-    const amps = [0.22, 0.17, 0.12];
+    // Balanced 3-octave coastline perturbation: keeps hand-drawn cartographic character
+    // without carving deep concave bites that clip or push centered labels into corners.
+    const amps = [0.145, 0.11, 0.08];
 
     function subdivide(a, b, level, tag) {
       if (level >= depth) return [a, b];
@@ -566,7 +880,7 @@ export function ptsToPolyline(pts, includeMove = true) {
   return d;
 }
 
-export function polygonCentroid(verts) {
+function polygonAreaAndCentroid(verts) {
   let a = 0;
   let cx = 0;
   let cy = 0;
@@ -579,27 +893,148 @@ export function polygonCentroid(verts) {
     cx += (p.x + q.x) * cross;
     cy += (p.y + q.y) * cross;
   }
-  if (Math.abs(a) < 1e-4) {
+  const absArea = Math.abs(a) * 0.5;
+  if (absArea < 1e-4) {
     return {
-      x: verts.reduce((s, v) => s + v.x, 0) / n,
-      y: verts.reduce((s, v) => s + v.y, 0) / n,
+      area: 0,
+      x: verts.reduce((s, v) => s + v.x, 0) / Math.max(1, n),
+      y: verts.reduce((s, v) => s + v.y, 0) / Math.max(1, n),
     };
   }
-  a *= 0.5;
-  return { x: cx / (6 * a), y: cy / (6 * a) };
+  return { area: absArea, x: cx / (3 * a), y: cy / (3 * a) };
+}
+
+export function polygonCentroid(verts) {
+  const { x, y } = polygonAreaAndCentroid(verts);
+  return { x, y };
 }
 
 /**
- * Core-aware outward Voronoi layout:
+ * Compute a horizontally balanced visual center inside a single rendered fractal cell so
+ * zoomed-in city/star glyphs and nameplates stay centered inside the cell silhouette.
+ */
+function computeCellVisualCenter(allPts, fallbackPoly) {
+  const pts = allPts?.length >= 3 ? allPts : fallbackPoly;
+  const areaC = polygonAreaAndCentroid(pts);
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  const segs = [];
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    const q = pts[(i + 1) % pts.length];
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+    segs.push({ ax: p.x, ay: p.y, bx: q.x, by: q.y });
+  }
+  const bbox = {
+    minX,
+    maxX,
+    minY,
+    maxY,
+    width: Math.max(1, maxX - minX),
+    height: Math.max(1, maxY - minY),
+  };
+  const cellStub = [{ allPts: pts, _bbox: { minX, maxX, minY, maxY } }];
+  const polyC = fallbackPoly?.length >= 3 ? polygonCentroid(fallbackPoly) : areaC;
+  const bboxC = { x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5 };
+
+  const raw = [areaC, polyC, bboxC];
+  const steps = 5;
+  for (let gy = 1; gy < steps; gy++) {
+    const y = minY + (bbox.height * gy) / steps;
+    for (let gx = 1; gx < steps; gx++) {
+      const x = minX + (bbox.width * gx) / steps;
+      raw.push({ x, y });
+    }
+  }
+
+  const interior = [];
+  for (const pt of raw) {
+    if (!pointInPolygon(pt.x, pt.y, pts)) continue;
+    const dEdge = segs.length ? distToBoundary(pt.x, pt.y, segs) : 40;
+    interior.push({ x: pt.x, y: pt.y, dEdge });
+  }
+  if (!interior.length) {
+    return {
+      cx: areaC.x,
+      cy: areaC.y,
+      centroidX: areaC.x,
+      centroidY: areaC.y,
+      inscribedW: Math.max(84, bbox.width * 0.72),
+      inscribedH: Math.max(54, bbox.height * 0.68),
+      bbox,
+    };
+  }
+
+  // Add cavity-recentered refinements around the area centroid and deepest pole
+  interior.sort((a, b) => b.dEdge - a.dEdge || a.x - b.x || a.y - b.y);
+  const seeds = [interior[0]];
+  if (pointInPolygon(areaC.x, areaC.y, pts)) seeds.push({ x: areaC.x, y: areaC.y });
+  for (const seed of seeds) {
+    let px = seed.x;
+    let py = seed.y;
+    for (let iter = 0; iter < 2; iter++) {
+      const cav = measureCavity(px, py, cellStub, 0);
+      const rx = px + (cav.right - cav.left) * 0.5;
+      const ry = py + (cav.down - cav.up) * 0.45;
+      if (!pointInPolygon(rx, ry, pts)) break;
+      px = rx;
+      py = ry;
+      interior.push({ x: px, y: py, dEdge: segs.length ? distToBoundary(px, py, segs) : 40 });
+    }
+  }
+
+  let best = null;
+  for (const cand of interior) {
+    const cav = measureCavity(cand.x, cand.y, cellStub, 0);
+    // Also evaluate horizontal clearance slightly below center (where detail-view nameplates sit)
+    const plateY = cand.y + 18;
+    const cavPlate = pointInPolygon(cand.x, plateY, pts) ? measureCavity(cand.x, plateY, cellStub, 0) : null;
+    const asymX = Math.abs(cav.right - cav.left) / Math.max(1, cav.spanW);
+    const asymY = Math.abs(cav.down - cav.up) / Math.max(1, cav.spanH);
+    const dCenter = Math.hypot(cand.x - areaC.x, cand.y - areaC.y);
+    const score =
+      cand.dEdge * 1.85 +
+      cav.balancedHalfW * 1.45 +
+      cav.balancedHalfH * 1.15 +
+      Math.min(72, cavPlate ? cavPlate.balancedHalfW : 0) * 0.75 -
+      asymX * 44 -
+      asymY * 28 -
+      dCenter * 0.6;
+    if (!best || score > best.score) {
+      best = { x: cand.x, y: cand.y, cav, score };
+    }
+  }
+
+  return {
+    cx: best.x,
+    cy: best.y,
+    centroidX: areaC.x,
+    centroidY: areaC.y,
+    inscribedW: Math.max(84, Math.min(best.cav.balancedHalfW * 2, best.cav.spanW * 0.92)),
+    inscribedH: Math.max(52, Math.min(best.cav.balancedHalfH * 2, best.cav.spanH * 0.92)),
+    bbox,
+  };
+}
+
+/**
+ * Core-aware outward Voronoi layout with text-friendly territory geometry & rare enclosed-tile insertion:
  * - Each bot claims a dedicated Capital (治所) cell at its province core.
  * - Existing tasks keep their assigned cells (from previousCells) so additions/deletions do not shuffle the continent.
- * - New tasks encircle their capital first (keeping 治所 at the core of the state), then expand outward in their sector
- *   while avoiding rival capitals' immediate core rings.
+ * - New independent tasks encircle their capital evenly; multi-task chains grow into compact, horizontally balanced
+ *   territories with strong central mass so overview & detail text stays centered.
+ * - Strictly as a rare last resort when an expanding chain or province is 100% enclosed with zero adjacent open cells,
+ *   a minimal deterministic shift inserts a tile at the needed adjacent position without overlapping existing territories.
  */
 export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, previousCells = new Map() }) {
   const occupied = new Map(); // cellKey -> { kind: "capital" | "task", id, provinceId, junId, province?, task? }
   const nodeCells = new Map(); // nodeId -> { q, r }
   const nextCells = new Map(); // nodeId -> { q, r } for persistence across updates
+  const insertions = []; // Records any rare enclosed-territory tile insertions (empty on normal layouts)
 
   if (!provinces.length) {
     return {
@@ -609,6 +1044,7 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
       borders: { byProv: new Map(), byJun: new Map(), xianSeams: [], junBorders: [], interstate: [] },
       relays: [],
       cellAssignments: nextCells,
+      insertions,
     };
   }
 
@@ -636,37 +1072,47 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
 
   // Compute outward sector unit vector for each province (away from the centroid of all capitals).
   const capWorld = new Map();
-  let meanX = 0;
-  let meanY = 0;
-  for (const prov of provinces) {
-    const pos = axialToWorld(capitalCoords.get(prov.id).q, capitalCoords.get(prov.id).r);
-    capWorld.set(prov.id, pos);
-    meanX += pos.x;
-    meanY += pos.y;
-  }
-  meanX /= provinces.length;
-  meanY /= provinces.length;
-
   const outwardDir = new Map();
-  for (const prov of provinces) {
-    const pos = capWorld.get(prov.id);
-    const dx = pos.x - meanX;
-    const dy = pos.y - meanY;
-    const len = Math.hypot(dx, dy);
-    outwardDir.set(prov.id, len > 1 ? { x: dx / len, y: dy / len } : { x: 0, y: 0 });
+  function refreshProvinceVectors() {
+    capWorld.clear();
+    outwardDir.clear();
+    let meanX = 0;
+    let meanY = 0;
+    for (const prov of provinces) {
+      const c = capitalCoords.get(prov.id);
+      const pos = axialToWorld(c.q, c.r);
+      capWorld.set(prov.id, pos);
+      meanX += pos.x;
+      meanY += pos.y;
+    }
+    meanX /= provinces.length;
+    meanY /= provinces.length;
+    for (const prov of provinces) {
+      const pos = capWorld.get(prov.id);
+      const dx = pos.x - meanX;
+      const dy = pos.y - meanY;
+      const len = Math.hypot(dx, dy);
+      outwardDir.set(prov.id, len > 1 ? { x: dx / len, y: dy / len } : { x: 0, y: 0 });
+    }
   }
+  refreshProvinceVectors();
 
   const byProv = new Map(provinces.map((p) => [p.id, p]));
 
-  // Organic core-preserving outward claim function:
-  // Keeps each bot's 治所 (capital) centered inside its province by wrapping ring-1 around it evenly,
-  // while guiding outer rings (dist >= 2) outward along the province's sector away from rival capitals.
-  function claimNear(anchor, taskId, provinceId, targetJunId) {
-    const myCap = capitalCoords.get(provinceId);
-    const myCapWorld = capWorld.get(provinceId);
-    const outVec = outwardDir.get(provinceId);
+  function computeRivalPenalty(cand, provinceId, distToMyCap) {
+    let rivalPenalty = 0;
+    for (const other of provinces) {
+      if (other.id === provinceId) continue;
+      const oCap = capitalCoords.get(other.id);
+      const dOther = hexDist(cand, oCap);
+      if (dOther < distToMyCap) rivalPenalty += 4.2;
+      else if (dOther === 1 && distToMyCap > 1) rivalPenalty += 2.6;
+    }
+    return rivalPenalty;
+  }
 
-    // Compute current center of mass of this province's occupied cells so new cells balance around the capital!
+  function computeProvinceDrift(provinceId) {
+    const myCapWorld = capWorld.get(provinceId);
     let provSumX = 0;
     let provSumY = 0;
     let provCount = 0;
@@ -678,11 +1124,378 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
       provSumY += ow.y - myCapWorld.y;
       provCount++;
     }
-    const driftLen = Math.hypot(provSumX, provSumY);
+    return { provSumX, provSumY, provCount, driftLen: Math.hypot(provSumX, provSumY) };
+  }
 
-    const visited = new Set([cellKey(anchor.q, anchor.r)]);
-    let frontier = [anchor];
+  /**
+   * Evaluate how compact, balanced, and horizontally text-friendly a multi-cell jun cluster will be.
+   * Strongly prefers horizontal 2-cell pairs, compact 3-cell triangles, 2x2 horizontal blocks, and
+   * convex-ish clusters whose centroid stays inside the jun instead of wrapping around a capital.
+   */
+  function scoreClusterGeometry(clusterCells, provinceId, targetJunId, ignoreKeys = null) {
+    const m = clusterCells.length;
+    if (m <= 1) return 0;
 
+    const myCapWorld = capWorld.get(provinceId);
+    const worlds = clusterCells.map((c) => axialToWorld(c.q, c.r));
+    let sumX = 0;
+    let sumY = 0;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const w of worlds) {
+      sumX += w.x;
+      sumY += w.y;
+      if (w.x < minX) minX = w.x;
+      if (w.x > maxX) maxX = w.x;
+      if (w.y < minY) minY = w.y;
+      if (w.y > maxY) maxY = w.y;
+    }
+    const jcx = sumX / m;
+    const jcy = sumY / m;
+
+    let shapeScore = 0;
+    if (m === 2) {
+      // Pure horizontal pair (same row r, dy === 0) gives ~320px centered horizontal span for titles!
+      if (clusterCells[0].r === clusterCells[1].r) shapeScore += 5.5;
+    } else {
+      const effW = maxX - minX + SPACING;
+      const effH = maxY - minY + SPACING * 0.92;
+      const aspect = effW / Math.max(1, effH);
+      const targetAspect = 1.45;
+      const logDiff = Math.abs(Math.log(Math.max(0.25, aspect) / targetAspect));
+      shapeScore += Math.max(-4.0, 3.2 - logDiff * 5.2);
+      if (aspect < 0.95) shapeScore -= (0.95 - aspect) * 4.5;
+      if (aspect > 2.35 && maxY - minY < 10) shapeScore -= 3.5;
+    }
+
+    // Keep cluster tight around its own centroid (prevents skinny tails & dumbbells)
+    let meanDist = 0;
+    let minJunDist = Infinity;
+    for (const w of worlds) {
+      const d = Math.hypot(w.x - jcx, w.y - jcy);
+      meanDist += d;
+      if (d < minJunDist) minJunDist = d;
+    }
+    meanDist /= m;
+    const compactRadiusScore = -(meanDist / SPACING) * 2.2;
+
+    // Anti-wrap / central-mass guard: penalize C/U-shapes whose centroid falls on a capital or foreign tile
+    let minForeignDist = Infinity;
+    for (const [ok, onode] of occupied.entries()) {
+      if (ignoreKeys && ignoreKeys.has(ok)) continue;
+      if (onode.kind === "task" && onode.provinceId === provinceId && onode.junId === targetJunId) continue;
+      const op = parseCellKey(ok);
+      const ow = axialToWorld(op.q, op.r);
+      const d = Math.hypot(ow.x - jcx, ow.y - jcy);
+      if (d < minForeignDist) minForeignDist = d;
+    }
+    const wrapPenalty = minForeignDist < minJunDist + 24 ? -6.5 : 0;
+
+    // Keep multi-cell chain centers well clear of their own bot capital sprite
+    const capDist = Math.hypot(jcx - myCapWorld.x, jcy - myCapWorld.y);
+    const capClearPenalty = capDist < SPACING * 0.98 ? -2.4 : 0;
+
+    return shapeScore + compactRadiusScore + wrapPenalty + capClearPenalty;
+  }
+
+  function scoreChainCandidate(cand, { sameJunCells, parentCell, taskId, provinceId, targetJunId, ignoreKeys = null }) {
+    const myCap = capitalCoords.get(provinceId);
+    const myCapWorld = capWorld.get(provinceId);
+    const outVec = outwardDir.get(provinceId);
+
+    let ownProvNeighbors = 0;
+    let sameJunNeighbors = 0;
+    for (let n = 0; n < 6; n++) {
+      const nk = cellKey(cand.q + DIRS[n].q, cand.r + DIRS[n].r);
+      if (ignoreKeys && ignoreKeys.has(nk)) continue;
+      const nb = occupied.get(nk);
+      if (nb && nb.provinceId === provinceId) {
+        ownProvNeighbors++;
+        if (nb.kind === "task" && nb.junId === targetJunId) sameJunNeighbors++;
+      }
+    }
+
+    const distToMyCap = hexDist(cand, myCap);
+    const cw = axialToWorld(cand.q, cand.r);
+    const rdx = cw.x - myCapWorld.x;
+    const rdy = cw.y - myCapWorld.y;
+    const rlen = Math.hypot(rdx, rdy) || 1;
+    const ux = rdx / rlen;
+    const uy = rdy / rlen;
+
+    const touchesParent = parentCell && hexDist(cand, parentCell) === 1 ? 1 : 0;
+    const clusterScore = scoreClusterGeometry([...sameJunCells, cand], provinceId, targetJunId, ignoreKeys);
+    const outwardBonus = (outVec.x * ux + outVec.y * uy) * 0.9;
+    const rivalPenalty = computeRivalPenalty(cand, provinceId, distToMyCap);
+    const jitter = hash2(`grow:${taskId}:${cellKey(cand.q, cand.r)}`, seedOffset) * 0.22;
+
+    return (
+      sameJunNeighbors * 5.4 +
+      ownProvNeighbors * 0.9 +
+      touchesParent * 1.15 +
+      clusterScore +
+      outwardBonus -
+      distToMyCap * 0.35 -
+      rivalPenalty +
+      jitter
+    );
+  }
+
+  function scoreNewJunCandidate(cand, { taskId, provinceId, drift, ignoreKeys = null }) {
+    const myCap = capitalCoords.get(provinceId);
+    const myCapWorld = capWorld.get(provinceId);
+    const outVec = outwardDir.get(provinceId);
+
+    let ownProvNeighbors = 0;
+    for (let n = 0; n < 6; n++) {
+      const nk = cellKey(cand.q + DIRS[n].q, cand.r + DIRS[n].r);
+      if (ignoreKeys && ignoreKeys.has(nk)) continue;
+      const nb = occupied.get(nk);
+      if (nb && nb.provinceId === provinceId) ownProvNeighbors++;
+    }
+
+    const distToMyCap = hexDist(cand, myCap);
+    const hugsCapital = distToMyCap === 1 ? 3.2 : 0;
+    // Slight preference for E/W horizontal ring-1 slots so small provinces balance left-to-right around the capital
+    const horizontalCoreBonus = distToMyCap === 1 && cand.r === myCap.r ? 0.65 : 0;
+
+    const cw = axialToWorld(cand.q, cand.r);
+    const rdx = cw.x - myCapWorld.x;
+    const rdy = cw.y - myCapWorld.y;
+    const rlen = Math.hypot(rdx, rdy) || 1;
+    const ux = rdx / rlen;
+    const uy = rdy / rlen;
+
+    const balanceBonus =
+      drift.driftLen > 10 && drift.provCount > 1
+        ? -((drift.provSumX / drift.driftLen) * ux + (drift.provSumY / drift.driftLen) * uy) * (distToMyCap === 1 ? 1.5 : 0.7)
+        : 0;
+    const outwardBonus = (outVec.x * ux + outVec.y * uy) * (distToMyCap >= 2 ? 1.35 : 0.2);
+    const rivalPenalty = computeRivalPenalty(cand, provinceId, distToMyCap);
+    const jitter = hash2(`grow:${taskId}:${cellKey(cand.q, cand.r)}`, seedOffset) * 0.32;
+
+    return (
+      ownProvNeighbors * 2.0 +
+      hugsCapital +
+      horizontalCoreBonus +
+      balanceBonus +
+      outwardBonus -
+      distToMyCap * 0.85 -
+      rivalPenalty +
+      jitter
+    );
+  }
+
+  /**
+   * Rare enclosed-territory tile insertion fallback:
+   * ONLY invoked when an expanding chain or province has ZERO open adjacent hex cells (100% boxed-in).
+   * - Tier 1: minimal jun-contiguity-preserving directional cascade (shifts only blocking tiles along `dir`).
+   * - Tier 2: mathematically guaranteed collision-free strict half-plane shift (for 360° single-chain wraparounds).
+   */
+  function tryInsertEnclosedTile({ anchorCells, parentCell, task, provinceId, targetJunId, reason }) {
+    const anchorKeySet = new Set(anchorCells.map((c) => cellKey(c.q, c.r)));
+    const drift = reason === "enclosed-province" ? computeProvinceDrift(provinceId) : null;
+
+    const evaluateCandidate = (target, dir, toMove, splitJunEdges = 0) => {
+      let movedCapitals = 0;
+      let rivalMoved = 0;
+      for (const mk of toMove) {
+        const mn = occupied.get(mk);
+        if (!mn) continue;
+        if (mn.kind === "capital") movedCapitals++;
+        if (mn.provinceId !== provinceId) rivalMoved++;
+      }
+
+      const geomScore =
+        reason === "enclosed-chain"
+          ? scoreChainCandidate(target, {
+              sameJunCells: anchorCells,
+              parentCell,
+              taskId: task.id,
+              provinceId,
+              targetJunId,
+              ignoreKeys: toMove,
+            })
+          : scoreNewJunCandidate(target, {
+              taskId: task.id,
+              provinceId,
+              drift,
+              ignoreKeys: toMove,
+            });
+
+      const score = geomScore - toMove.size * 1.4 - movedCapitals * 45 - rivalMoved * 3.5 - splitJunEdges * 14;
+      return { target, dir, toMove, shiftedCount: toMove.size, score };
+    };
+
+    // Tier 1: minimal jun-contiguity-preserving directional push
+    const tier1 = [];
+    const seenPairs = new Set();
+    for (const anchorCell of anchorCells) {
+      for (let d = 0; d < 6; d++) {
+        const dir = DIRS[d];
+        const target = { q: anchorCell.q + dir.q, r: anchorCell.r + dir.r };
+        const targetKey = cellKey(target.q, target.r);
+        if (anchorKeySet.has(targetKey) || !occupied.has(targetKey)) continue;
+        const pairId = `${targetKey}|${dir.q},${dir.r}`;
+        if (seenPairs.has(pairId)) continue;
+        seenPairs.add(pairId);
+
+        const toMove = new Set([targetKey]);
+        const queue = [targetKey];
+        let valid = true;
+
+        while (queue.length && valid) {
+          const curKey = queue.shift();
+          const curPos = parseCellKey(curKey);
+          const curNode = occupied.get(curKey);
+          if (!curNode) continue;
+
+          const dest = { q: curPos.q + dir.q, r: curPos.r + dir.r };
+          const destKey = cellKey(dest.q, dest.r);
+          if (anchorKeySet.has(destKey)) {
+            valid = false;
+            break;
+          }
+          if (occupied.has(destKey) && !toMove.has(destKey)) {
+            toMove.add(destKey);
+            queue.push(destKey);
+          }
+
+          // Keep every displaced multi-cell jun contiguous by pulling sibling cells whose adjacency would break
+          if (curNode.kind === "task") {
+            for (let n = 0; n < 6; n++) {
+              const nbPos = { q: curPos.q + DIRS[n].q, r: curPos.r + DIRS[n].r };
+              const nbKey = cellKey(nbPos.q, nbPos.r);
+              if (toMove.has(nbKey) || anchorKeySet.has(nbKey)) continue;
+              const nbNode = occupied.get(nbKey);
+              if (nbNode && nbNode.kind === "task" && nbNode.junId === curNode.junId && hexDist(dest, nbPos) > 1) {
+                toMove.add(nbKey);
+                queue.push(nbKey);
+              }
+            }
+          }
+        }
+
+        if (valid) {
+          tier1.push(evaluateCandidate(target, dir, toMove, 0));
+        }
+      }
+    }
+
+    let pool = tier1;
+    // Tier 2 fallback: strict extremal half-plane shift (guaranteed collision-free for any 360° wraparound)
+    if (!pool.length) {
+      pool = [];
+      for (let d = 0; d < 6; d++) {
+        const dir = DIRS[d];
+        const dw = axialToWorld(dir.q, dir.r);
+        const dlen = Math.hypot(dw.x, dw.y) || 1;
+        const ux = dw.x / dlen;
+        const uy = dw.y / dlen;
+
+        let extAnchor = anchorCells[0];
+        let maxProj = -Infinity;
+        for (const a of anchorCells) {
+          const aw = axialToWorld(a.q, a.r);
+          const proj = aw.x * ux + aw.y * uy;
+          if (proj > maxProj + 1e-6) {
+            maxProj = proj;
+            extAnchor = a;
+          }
+        }
+
+        const target = { q: extAnchor.q + dir.q, r: extAnchor.r + dir.r };
+        const targetKey = cellKey(target.q, target.r);
+        if (anchorKeySet.has(targetKey)) continue;
+
+        const toMove = new Set();
+        for (const ok of occupied.keys()) {
+          if (anchorKeySet.has(ok)) continue;
+          const op = parseCellKey(ok);
+          const ow = axialToWorld(op.q, op.r);
+          if (ow.x * ux + ow.y * uy > maxProj + 1e-3) toMove.add(ok);
+        }
+        if (!toMove.size) continue;
+
+        let splitJunEdges = 0;
+        for (const mk of toMove) {
+          const mn = occupied.get(mk);
+          if (!mn || mn.kind !== "task") continue;
+          const mp = parseCellKey(mk);
+          const dest = { q: mp.q + dir.q, r: mp.r + dir.r };
+          for (let n = 0; n < 6; n++) {
+            const np = { q: mp.q + DIRS[n].q, r: mp.r + DIRS[n].r };
+            const nk = cellKey(np.q, np.r);
+            if (toMove.has(nk)) continue;
+            const nb = occupied.get(nk);
+            if (nb && nb.kind === "task" && nb.junId === mn.junId && hexDist(dest, np) > 1) {
+              splitJunEdges++;
+            }
+          }
+        }
+
+        pool.push(evaluateCandidate(target, dir, toMove, splitJunEdges));
+      }
+    }
+
+    if (!pool.length) return null;
+    pool.sort(
+      (a, b) =>
+        b.score - a.score ||
+        a.shiftedCount - b.shiftedCount ||
+        a.target.q - b.target.q ||
+        a.target.r - b.target.r ||
+        a.dir.q - b.dir.q ||
+        a.dir.r - b.dir.r,
+    );
+    const chosen = pool[0];
+
+    // Atomically shift all cells in chosen.toMove by +chosen.dir
+    const movingEntries = [];
+    for (const oldKey of chosen.toMove) {
+      const node = occupied.get(oldKey);
+      if (!node) continue;
+      movingEntries.push({ oldKey, oldPos: parseCellKey(oldKey), node });
+    }
+    for (const entry of movingEntries) occupied.delete(entry.oldKey);
+
+    let capitalMoved = false;
+    const shiftedIds = [];
+    for (const entry of movingEntries) {
+      const newPos = { q: entry.oldPos.q + chosen.dir.q, r: entry.oldPos.r + chosen.dir.r };
+      const newKey = cellKey(newPos.q, newPos.r);
+      occupied.set(newKey, entry.node);
+      nodeCells.set(entry.node.id, newPos);
+      nextCells.set(entry.node.id, { q: newPos.q, r: newPos.r, provinceId: entry.node.provinceId });
+      shiftedIds.push(entry.node.id);
+      if (entry.node.kind === "capital") {
+        capitalCoords.set(entry.node.provinceId, newPos);
+        capitalMoved = true;
+      }
+    }
+    if (capitalMoved) refreshProvinceVectors();
+    shiftedIds.sort((a, b) => String(a).localeCompare(String(b)));
+
+    insertions.push({
+      taskId: task.id,
+      provinceId,
+      junId: targetJunId,
+      target: { q: chosen.target.q, r: chosen.target.r },
+      dir: { q: chosen.dir.q, r: chosen.dir.r },
+      shiftedCount: movingEntries.length,
+      shiftedIds,
+      reason,
+    });
+    return chosen.target;
+  }
+
+  // Defensive BFS fallback (only if insertion is somehow unavailable)
+  function fallbackOpenBfs(seeds, taskId, provinceId, targetJunId) {
+    const drift = computeProvinceDrift(provinceId);
+    const visited = new Set(seeds.map((s) => cellKey(s.q, s.r)));
+    let frontier = [...seeds];
     while (frontier.length) {
       const next = [];
       const openCandidates = [];
@@ -693,55 +1506,10 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
           if (visited.has(k)) continue;
           visited.add(k);
           if (!occupied.has(k)) {
-            let ownProvNeighbors = 0;
-            let sameJunNeighbors = 0;
-            for (let n = 0; n < 6; n++) {
-              const nb = occupied.get(cellKey(cand.q + DIRS[n].q, cand.r + DIRS[n].r));
-              if (nb && nb.provinceId === provinceId) {
-                ownProvNeighbors++;
-                if (nb.junId === targetJunId) sameJunNeighbors++;
-              }
-            }
-            const distToMyCap = hexDist(cand, myCap);
-            const hugsCapital = distToMyCap === 1 ? 3.2 : 0;
-
-            const cw = axialToWorld(cand.q, cand.r);
-            const rdx = cw.x - myCapWorld.x;
-            const rdy = cw.y - myCapWorld.y;
-            const rlen = Math.hypot(rdx, rdy) || 1;
-            const ux = rdx / rlen;
-            const uy = rdy / rlen;
-
-            // Counter-balance drift so the capital remains visually at the core of the state
-            const balanceBonus =
-              driftLen > 10 && provCount > 1
-                ? -((provSumX / driftLen) * ux + (provSumY / driftLen) * uy) * (distToMyCap === 1 ? 1.5 : 0.7)
-                : 0;
-
-            // Outward vector mainly guides ring 2+ expansion so states expand naturally without tangling
-            const outwardBonus = (outVec.x * ux + outVec.y * uy) * (distToMyCap >= 2 ? 1.35 : 0.2);
-
-            // Avoid encroaching deeply into rival capitals' territory (prefer neutral seam over wrapping behind rival)
-            let rivalPenalty = 0;
-            for (const other of provinces) {
-              if (other.id === provinceId) continue;
-              const oCap = capitalCoords.get(other.id);
-              const dOther = hexDist(cand, oCap);
-              if (dOther < distToMyCap) rivalPenalty += 4.2;
-              else if (dOther === 1 && distToMyCap > 1) rivalPenalty += 2.6;
-            }
-
-            const jitter = hash2(`grow:${taskId}:${k}`, seedOffset) * 0.45;
-            const score =
-              ownProvNeighbors * 2.0 +
-              sameJunNeighbors * 1.45 +
-              hugsCapital +
-              balanceBonus +
-              outwardBonus -
-              distToMyCap * 0.85 -
-              rivalPenalty +
-              jitter;
-            openCandidates.push({ cand, score });
+            openCandidates.push({
+              cand,
+              score: scoreNewJunCandidate(cand, { taskId, provinceId, drift }),
+            });
           } else {
             next.push(cand);
           }
@@ -753,7 +1521,139 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
       }
       frontier = next;
     }
-    return anchor;
+    return seeds[0];
+  }
+
+  // Unified placement for a single task:
+  // 1) Multi-task chain with existing cells: grow compact/horizontal adjacent cell (rare insertion ONLY if 100% enclosed).
+  // 2) New independent task / chain root: grow around capital & province perimeter (rare insertion ONLY if province 100% enclosed).
+  function claimCellForTask(task) {
+    const provinceId = task.provinceId;
+    const targetJunId = junIdOf(task);
+    const myCap = capitalCoords.get(provinceId);
+
+    const sameJunCells = [];
+    const ownProvCells = [];
+    for (const [ok, onode] of occupied.entries()) {
+      if (onode.provinceId !== provinceId) continue;
+      const pos = parseCellKey(ok);
+      ownProvCells.push(pos);
+      if (onode.kind === "task" && onode.junId === targetJunId) {
+        sameJunCells.push(pos);
+      }
+    }
+    sameJunCells.sort((a, b) => a.q - b.q || a.r - b.r);
+    ownProvCells.sort((a, b) => a.q - b.q || a.r - b.r);
+
+    let parentCell = null;
+    if (task.parentId && nodeCells.has(task.parentId)) {
+      const pPos = nodeCells.get(task.parentId);
+      const pNode = occupied.get(cellKey(pPos.q, pPos.r));
+      if (pNode && pNode.provinceId === provinceId) parentCell = pPos;
+    }
+
+    if (sameJunCells.length >= 1) {
+      // Check ALL open cells strictly adjacent (hexDist === 1) to the existing chain cluster
+      const seenOpen = new Set();
+      const openCandidates = [];
+      for (const cell of sameJunCells) {
+        for (let d = 0; d < 6; d++) {
+          const cand = { q: cell.q + DIRS[d].q, r: cell.r + DIRS[d].r };
+          const k = cellKey(cand.q, cand.r);
+          if (seenOpen.has(k) || occupied.has(k)) continue;
+          seenOpen.add(k);
+          openCandidates.push({
+            cand,
+            score: scoreChainCandidate(cand, {
+              sameJunCells,
+              parentCell,
+              taskId: task.id,
+              provinceId,
+              targetJunId,
+            }),
+          });
+        }
+      }
+      if (openCandidates.length) {
+        openCandidates.sort((a, b) => b.score - a.score || a.cand.q - b.cand.q || a.cand.r - b.cand.r);
+        return openCandidates[0].cand;
+      }
+
+      // Rare last resort: chain is 100% enclosed with ZERO adjacent open cells -> insert tile at needed position
+      const inserted = tryInsertEnclosedTile({
+        anchorCells: sameJunCells,
+        parentCell,
+        task,
+        provinceId,
+        targetJunId,
+        reason: "enclosed-chain",
+      });
+      if (inserted) return inserted;
+      return fallbackOpenBfs(sameJunCells, task.id, provinceId, targetJunId);
+    }
+
+    // New independent task or chain root: BFS outward from capital through OWN province cells only
+    const drift = computeProvinceDrift(provinceId);
+    const visited = new Set([cellKey(myCap.q, myCap.r)]);
+    let frontier = [myCap];
+    while (frontier.length) {
+      const next = [];
+      const openCandidates = [];
+      for (const cell of frontier) {
+        for (let d = 0; d < 6; d++) {
+          const cand = { q: cell.q + DIRS[d].q, r: cell.r + DIRS[d].r };
+          const k = cellKey(cand.q, cand.r);
+          if (visited.has(k)) continue;
+          visited.add(k);
+          const nb = occupied.get(k);
+          if (!nb) {
+            openCandidates.push({
+              cand,
+              score: scoreNewJunCandidate(cand, { taskId: task.id, provinceId, drift }),
+            });
+          } else if (nb.provinceId === provinceId) {
+            next.push(cand);
+          }
+        }
+      }
+      if (openCandidates.length) {
+        openCandidates.sort((a, b) => b.score - a.score || a.cand.q - b.cand.q || a.cand.r - b.cand.r);
+        return openCandidates[0].cand;
+      }
+      frontier = next;
+    }
+
+    // Also inspect any non-connected ownProvCells before ever triggering enclosed-province insertion
+    const extraOpen = [];
+    const seenExtra = new Set();
+    for (const cell of ownProvCells) {
+      for (let d = 0; d < 6; d++) {
+        const cand = { q: cell.q + DIRS[d].q, r: cell.r + DIRS[d].r };
+        const k = cellKey(cand.q, cand.r);
+        if (seenExtra.has(k) || occupied.has(k)) continue;
+        seenExtra.add(k);
+        extraOpen.push({
+          cand,
+          score: scoreNewJunCandidate(cand, { taskId: task.id, provinceId, drift }),
+        });
+      }
+    }
+    if (extraOpen.length) {
+      extraOpen.sort((a, b) => b.score - a.score || a.cand.q - b.cand.q || a.cand.r - b.cand.r);
+      return extraOpen[0].cand;
+    }
+
+    // Rare last resort: the entire province is 100% enclosed by rival provinces -> insert adjacent tile
+    const inserted = tryInsertEnclosedTile({
+      anchorCells: ownProvCells,
+      parentCell: myCap,
+      task,
+      provinceId,
+      targetJunId,
+      reason: "enclosed-province",
+    });
+    if (inserted) return inserted;
+    return fallbackOpenBfs(ownProvCells, task.id, provinceId, targetJunId);
   }
 
   // 2. Restore previously placed tasks first so adding or deleting a task never shuffles other cities:
@@ -787,18 +1687,7 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
   const newTasks = chronologicalTasks.filter((t) => !placedIds.has(t.id));
 
   for (const task of newTasks) {
-    const myCap = capitalCoords.get(task.provinceId);
-    let anchor = myCap;
-    if (task.parentId && nodeCells.has(task.parentId)) {
-      anchor = nodeCells.get(task.parentId);
-    } else if (task.chainId) {
-      // If another member of this chain is already placed in this province, sprout near the earliest chronological peer
-      const peer = chronologicalTasks.find(
-        (other) => other.id !== task.id && other.chainId === task.chainId && other.provinceId === task.provinceId && nodeCells.has(other.id),
-      );
-      if (peer) anchor = nodeCells.get(peer.id);
-    }
-    const target = claimNear(anchor, task.id, task.provinceId, junIdOf(task));
+    const target = claimCellForTask(task);
     const k = cellKey(target.q, target.r);
     const node = { kind: "task", id: task.id, provinceId: task.provinceId, junId: junIdOf(task), task };
     occupied.set(k, node);
@@ -842,7 +1731,7 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     allSites.push({ key: k, q, r, x: pos.x, y: pos.y, node: null, isFog: true });
   }
 
-  // 6. Compute exact Voronoi cells + fractalized paths
+  // 6. Compute exact Voronoi cells + fractalized paths + centered visual anchors
   const coords = new Map();
   const fogShapes = [];
   const fractalCache = new Map();
@@ -863,18 +1752,23 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
       edges.push({ pA, pB, fPts, pathStr: ptsToPolyline(fPts, true), neighborKey: pA.neighbor });
     }
     d += " Z";
-    const c = polygonCentroid(poly);
 
     if (s.isFog) {
       fogShapes.push({ key: s.key, d, fade: !ring1Set.has(s.key) });
     } else {
+      const vc = computeCellVisualCenter(allPts, poly);
       coords.set(s.node.id, {
         key: s.key,
         q: s.q,
         r: s.r,
         d,
-        cx: c.x,
-        cy: c.y,
+        cx: vc.cx,
+        cy: vc.cy,
+        centroidX: vc.centroidX,
+        centroidY: vc.centroidY,
+        inscribedW: vc.inscribedW,
+        inscribedH: vc.inscribedH,
+        bbox: vc.bbox,
         poly,
         allPts,
         edges,
@@ -905,7 +1799,7 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     }
   }
 
-  return { occupied, coords, fogShapes, borders, relays, cellAssignments: nextCells };
+  return { occupied, coords, fogShapes, borders, relays, cellAssignments: nextCells, insertions };
 }
 
 function pointInPolygon(px, py, poly) {
@@ -1150,22 +2044,23 @@ export function fitCartographicText(title, area, hasBadge = false) {
 }
 
 /**
- * Compute Paradox-style territory label anchors (Pole of Inaccessibility + inscribed label-box fit +
+ * Compute Paradox-style territory label anchors (visual-center blended Pole of Inaccessibility +
+ * symmetry-checked inscribed label-box fit across both normal and zoomed-out scales + tight
  * capital/neighbor avoidance), bounding boxes, subtle cartographic angles, and aggregate lifecycle stats.
  */
 export function computeJunAreas(layout, tasks = []) {
   const result = new Map();
   if (!layout?.coords || !tasks?.length) return result;
 
-  // Collect capital obstacle boxes so territory names never collide with bot sprites or capital nameplates.
+  // Tight obstacle boxes covering each bot's visible capital sprite/star without bleeding into neighboring cells.
   const capitalObstacles = [];
   for (const shape of layout.coords.values()) {
     if (shape.kind === "capital") {
       capitalObstacles.push({
-        minX: shape.cx - 86,
-        maxX: shape.cx + 86,
-        minY: shape.cy - 54,
-        maxY: shape.cy + 48,
+        minX: shape.cx - 44,
+        maxX: shape.cx + 44,
+        minY: shape.cy - 48,
+        maxY: shape.cy + 26,
       });
     }
   }
@@ -1179,7 +2074,7 @@ export function computeJunAreas(layout, tasks = []) {
     grouped.get(jid).push({ task, shape });
   }
 
-  // Place larger multi-cell chains first so major territories claim their optimal visual pole cleanly.
+  // Place larger multi-cell chains first so major territories claim their optimal visual center cleanly.
   const orderedGroups = [...grouped.entries()].sort(
     (a, b) => b[1].length - a[1].length || String(a[0]).localeCompare(String(b[0])),
   );
@@ -1231,11 +2126,15 @@ export function computeJunAreas(layout, tasks = []) {
       if (b.maxY > maxY) maxY = b.maxY;
     }
 
-    // Primary cluster bounds & external fractal boundary segments
+    // Primary cluster bounds, exact area-weighted fractal centroid, perimeter & external boundary segments
     let pMinX = Infinity;
     let pMaxX = -Infinity;
     let pMinY = Infinity;
     let pMaxY = -Infinity;
+    let totalArea = 0;
+    let weightedCx = 0;
+    let weightedCy = 0;
+    let perimeter = 0;
     const primaryKeys = new Set(primary.map((s) => s.key));
     const outerSegs = [];
     for (const s of primary) {
@@ -1244,11 +2143,25 @@ export function computeJunAreas(layout, tasks = []) {
       if (b.maxX > pMaxX) pMaxX = b.maxX;
       if (b.minY < pMinY) pMinY = b.minY;
       if (b.maxY > pMaxY) pMaxY = b.maxY;
+
+      const poly = shapePolygon(s);
+      if (poly) {
+        const ac = polygonAreaAndCentroid(poly);
+        totalArea += ac.area;
+        weightedCx += ac.x * ac.area;
+        weightedCy += ac.y * ac.area;
+      }
+
       for (const edge of s.edges || []) {
         if (!edge.neighborKey || !primaryKeys.has(edge.neighborKey)) {
           const pts = edge.fPts || [edge.pA, edge.pB];
           for (let k = 0; k < pts.length - 1; k++) {
-            outerSegs.push({ ax: pts[k].x, ay: pts[k].y, bx: pts[k + 1].x, by: pts[k + 1].y });
+            const ax = pts[k].x;
+            const ay = pts[k].y;
+            const bx = pts[k + 1].x;
+            const by = pts[k + 1].y;
+            outerSegs.push({ ax, ay, bx, by });
+            perimeter += Math.hypot(bx - ax, by - ay);
           }
         }
       }
@@ -1257,16 +2170,27 @@ export function computeJunAreas(layout, tasks = []) {
     const n = primary.length;
     const meanX = primary.reduce((sum, s) => sum + s.cx, 0) / n;
     const meanY = primary.reduce((sum, s) => sum + s.cy, 0) / n;
+    const areaCx = totalArea > 1e-2 ? weightedCx / totalArea : meanX;
+    const areaCy = totalArea > 1e-2 ? weightedCy / totalArea : meanY;
+    const bboxCx = (pMinX + pMaxX) * 0.5;
+    const bboxCy = (pMinY + pMaxY) * 0.5;
+    // Blended visual target balances true area mass with outer silhouette midpoint
+    const targetX = areaCx * 0.65 + bboxCx * 0.35;
+    const targetY = areaCy * 0.65 + bboxCy * 0.35;
+    const clusterRadius = Math.max(60, Math.hypot(pMaxX - pMinX, pMaxY - pMinY) * 0.5);
+    const compactness = Number(
+      Math.max(0, Math.min(1, perimeter > 1 ? (4 * Math.PI * totalArea) / (perimeter * perimeter) : 0.85)).toFixed(3),
+    );
 
-    // Determine candidate tilt angle (horizontal 0° is always preferred; subtle tilt only for elongated 3+ cell strips)
+    // Determine candidate tilt angle (horizontal 0° is strongly preferred; gentle tilt only for strongly elongated strips)
     const candidateAngles = [0];
     if (n >= 3) {
       let cxx = 0;
       let cyy = 0;
       let cxy = 0;
       for (const s of primary) {
-        const dx = s.cx - meanX;
-        const dy = s.cy - meanY;
+        const dx = s.cx - areaCx;
+        const dy = s.cy - areaCy;
         cxx += dx * dx;
         cyy += dy * dy;
         cxy += dx * dy;
@@ -1276,19 +2200,24 @@ export function computeJunAreas(layout, tasks = []) {
       const l1 = (trace + disc) * 0.5;
       const l2 = Math.max(1, (trace - disc) * 0.5);
       const elongation = Math.sqrt(l1 / l2);
-      if (elongation >= 1.55) {
+      if (elongation >= 1.85) {
         let deg = (0.5 * Math.atan2(2 * cxy, cxx - cyy) * 180) / Math.PI;
         if (deg > 90) deg -= 180;
         if (deg < -90) deg += 180;
-        if (Math.abs(deg) <= 26) {
-          const gentle = Math.max(-12, Math.min(12, Math.round(deg * 0.48)));
+        if (Math.abs(deg) <= 24) {
+          const gentle = Math.max(-10, Math.min(10, Math.round(deg * 0.42)));
           if (Math.abs(gentle) >= 4) candidateAngles.push(gentle);
         }
       }
     }
 
-    // Build interior candidates: dense 9x9 grid across primary bbox + cell centers + adjacent cell midpoints + mean
-    const rawCandidates = [{ x: meanX, y: meanY }];
+    // Build interior candidates: visual target + area/bbox centroids + cell centers + adjacent midpoints + dense grid
+    const rawCandidates = [
+      { x: targetX, y: targetY },
+      { x: areaCx, y: areaCy },
+      { x: bboxCx, y: bboxCy },
+      { x: meanX, y: meanY },
+    ];
     for (let i = 0; i < n; i++) {
       rawCandidates.push({ x: primary[i].cx, y: primary[i].cy });
       for (let j = i + 1; j < n; j++) {
@@ -1300,7 +2229,7 @@ export function computeJunAreas(layout, tasks = []) {
         }
       }
     }
-    const gridSteps = n <= 1 ? 7 : 9;
+    const gridSteps = n <= 1 ? 9 : 11;
     for (let gy = 1; gy < gridSteps; gy++) {
       const y = pMinY + ((pMaxY - pMinY) * gy) / gridSteps;
       for (let gx = 1; gx < gridSteps; gx++) {
@@ -1309,32 +2238,99 @@ export function computeJunAreas(layout, tasks = []) {
       }
     }
 
-    // Keep strictly interior candidates with their exact Pole-of-Inaccessibility boundary distance
+    // Keep strictly interior candidates with their exact boundary distance and distance to visual center
     const interior = [];
     for (const c of rawCandidates) {
       if (!pointInShapes(c.x, c.y, primary)) continue;
       const dEdge = outerSegs.length ? distToBoundary(c.x, c.y, outerSegs) : 40;
-      interior.push({ x: c.x, y: c.y, dEdge });
+      const dTarget = Math.hypot(c.x - targetX, c.y - targetY);
+      interior.push({ x: c.x, y: c.y, dEdge, dTarget });
     }
-    if (!interior.length) interior.push({ x: primary[0].cx, y: primary[0].cy, dEdge: 20 });
+    if (!interior.length) {
+      interior.push({
+        x: primary[0].cx,
+        y: primary[0].cy,
+        dEdge: 20,
+        dTarget: Math.hypot(primary[0].cx - targetX, primary[0].cy - targetY),
+      });
+    }
 
-    // Select top interior candidates (highest boundary clearance + horizontal slice centers) for inscribed-box scoring
-    interior.sort((a, b) => b.dEdge - a.dEdge || a.x - b.x || a.y - b.y);
-    const shortlist = interior.slice(0, 20);
-    // Refine top 6 poles by recentering each within its own horizontal & vertical polygon slice
-    const refined = [...shortlist];
-    for (let i = 0; i < Math.min(6, shortlist.length); i++) {
-      const p = shortlist[i];
-      const cav = measureCavity(p.x, p.y, primary, 0);
-      const rx = p.x + (cav.right - cav.left) * 0.45;
-      const ry = p.y + (cav.down - cav.up) * 0.3;
-      if (pointInShapes(rx, ry, primary)) {
-        refined.push({ x: rx, y: ry, dEdge: outerSegs.length ? distToBoundary(rx, ry, outerSegs) : 40 });
+    // Combine top poles (highest clearance) AND top center-closest interior points so central cavities are never crowded out
+    const byPole = [...interior].sort((a, b) => b.dEdge - a.dEdge || a.dTarget - b.dTarget || a.x - b.x || a.y - b.y);
+    const byCenter = [...interior].sort((a, b) => a.dTarget - b.dTarget || b.dEdge - a.dEdge || a.x - b.x || a.y - b.y);
+
+    const refined = [];
+    const seenBucket = new Set();
+    const pushCand = (pt) => {
+      const bk = `${Math.round(pt.x * 0.5)}:${Math.round(pt.y * 0.5)}`;
+      if (seenBucket.has(bk)) return;
+      seenBucket.add(bk);
+      refined.push(pt);
+    };
+
+    for (const p of byPole.slice(0, 16)) pushCand(p);
+    for (const p of byCenter.slice(0, 12)) pushCand(p);
+
+    // Run 2-step iterative cavity recentering on top poles & top center seeds to hit exact left=right & up=down symmetry
+    const recenterSeeds = [...byCenter.slice(0, 6), ...byPole.slice(0, 6)];
+    for (const seed of recenterSeeds) {
+      let px = seed.x;
+      let py = seed.y;
+      for (let iter = 0; iter < 2; iter++) {
+        const cav = measureCavity(px, py, primary, 0);
+        const rx = px + (cav.right - cav.left) * 0.5;
+        const ry = py + (cav.down - cav.up) * 0.45;
+        // Also try pure horizontal recentering preserving vertical position
+        if (pointInShapes(rx, py, primary)) {
+          pushCand({
+            x: rx,
+            y: py,
+            dEdge: outerSegs.length ? distToBoundary(rx, py, outerSegs) : 40,
+            dTarget: Math.hypot(rx - targetX, py - targetY),
+          });
+        }
+        if (!pointInShapes(rx, ry, primary)) break;
+        px = rx;
+        py = ry;
+        pushCand({
+          x: px,
+          y: py,
+          dEdge: outerSegs.length ? distToBoundary(px, py, outerSegs) : 40,
+          dTarget: Math.hypot(px - targetX, py - targetY),
+        });
       }
     }
 
-    const estHalfW = n <= 1 ? 52 : n === 2 ? 64 : Math.min(92, 58 + n * 8);
-    const estHalfH = n <= 1 ? 24 : n === 2 ? 32 : 36;
+    const isWidePair = n === 2 && pMaxX - pMinX >= (pMaxY - pMinY) * 1.1;
+    const estHalfW = n <= 1 ? 50 : n === 2 ? (isWidePair ? 66 : 52) : Math.min(86, 56 + n * 5.5);
+    const estHalfH = n <= 1 ? 24 : n === 2 ? 30 : 34;
+
+    // Sample points matching the real rendered silhouette: wide title band (y <= 0.15) + narrower badge pill below (y = 0.9)
+    const boxSamples = [
+      { fx: -0.92, fy: -0.82, w: 0.75 },
+      { fx: -0.48, fy: -0.82, w: 0.95 },
+      { fx: 0, fy: -0.82, w: 1.05 },
+      { fx: 0.48, fy: -0.82, w: 0.95 },
+      { fx: 0.92, fy: -0.82, w: 0.75 },
+      { fx: -0.95, fy: 0, w: 1.15 },
+      { fx: -0.5, fy: 0, w: 1.25 },
+      { fx: 0, fy: 0, w: 1.6 },
+      { fx: 0.5, fy: 0, w: 1.25 },
+      { fx: 0.95, fy: 0, w: 1.15 },
+      { fx: -0.55, fy: 0.9, w: 0.9 },
+      { fx: 0, fy: 0.9, w: 1.1 },
+      { fx: 0.55, fy: 0.9, w: 0.9 },
+    ];
+    const zoomSamples = [
+      { fx: -0.92, fy: -0.82 },
+      { fx: 0, fy: -0.9 },
+      { fx: 0.92, fy: -0.82 },
+      { fx: -0.95, fy: 0 },
+      { fx: 0.95, fy: 0 },
+      { fx: -0.55, fy: 0.95 },
+      { fx: 0, fy: 0.95 },
+      { fx: 0.55, fy: 0.95 },
+    ];
 
     let best = {
       x: refined[0].x,
@@ -1352,22 +2348,27 @@ export function computeJunAreas(layout, tasks = []) {
         const sin = Math.sin(rad);
         const cav = measureCavity(cand.x, cand.y, primary, rad);
 
-        // Evaluate 9 sample points on the candidate label box against the ACTUAL fractal polygon
+        // Evaluate actual title+badge silhouette against the rendered fractal polygon
         let insideScore = 0;
-        for (const fy of [-0.95, 0, 0.95]) {
-          for (const fx of [-0.95, 0, 0.95]) {
-            const lx = fx * estHalfW;
-            const ly = fy * estHalfH;
-            const wx = cand.x + lx * cos - ly * sin;
-            const wy = cand.y + lx * sin + ly * cos;
-            const weight = fx === 0 && fy === 0 ? 1.8 : fy === 0 ? 1.35 : 1.0;
-            if (pointInShapes(wx, wy, primary)) {
-              const ptClear = outerSegs.length ? Math.min(28, distToBoundary(wx, wy, outerSegs)) : 16;
-              insideScore += (34 + ptClear * 0.65) * weight;
-            } else {
-              insideScore -= 58 * weight;
-            }
+        for (const sp of boxSamples) {
+          const lx = sp.fx * estHalfW;
+          const ly = sp.fy * estHalfH;
+          const wx = cand.x + lx * cos - ly * sin;
+          const wy = cand.y + lx * sin + ly * cos;
+          if (pointInShapes(wx, wy, primary)) {
+            const ptClear = outerSegs.length ? Math.min(26, distToBoundary(wx, wy, outerSegs)) : 16;
+            insideScore += (26 + ptClear * 0.55) * sp.w;
+          } else {
+            insideScore -= 54 * sp.w;
           }
+        }
+        // Zoomed-out counter-scale envelope check: ensures symmetric expansion when zoomed far out
+        for (const sp of zoomSamples) {
+          const lx = sp.fx * estHalfW * 1.16;
+          const ly = sp.fy * estHalfH * 1.16;
+          const wx = cand.x + lx * cos - ly * sin;
+          const wy = cand.y + lx * sin + ly * cos;
+          insideScore += pointInShapes(wx, wy, primary) ? 8 : -16;
         }
 
         // Axis-aligned bounding box of candidate label for obstacle/capital/neighbor repulsion
@@ -1392,15 +2393,21 @@ export function computeJunAreas(layout, tasks = []) {
           if (ov > 0) obstaclePenalty += 130 + ov * 0.05;
         }
 
+        // Cap radial edge-distance reward once clearance comfortably exceeds label half-height so
+        // an oversized single lobe never outscores the true geometric center of a multi-cell territory.
+        const cappedEdgeClear = Math.min(estHalfH * 1.2, cand.dEdge);
         const cavityScore =
-          cand.dEdge * 2.1 +
-          Math.min(estHalfW * 1.15, cav.balancedHalfW) * 1.55 +
-          Math.min(estHalfH * 1.15, cav.balancedHalfH) * 1.25;
-        const centerTieBreak = -Math.hypot(cand.x - meanX, cand.y - meanY) * 0.06;
-        // Slightly prefer crisp horizontal reading unless tilt gives a substantial clearance gain
-        const tiltBias = deg === 0 ? 12 : 0;
+          cappedEdgeClear * 2.1 +
+          Math.min(estHalfW * 1.35, cav.balancedHalfW) * 1.75 +
+          Math.min(estHalfH * 1.2, cav.balancedHalfH) * 1.35;
+        const asymX = Math.abs(cav.right - cav.left) / Math.max(1, cav.spanW);
+        const asymY = Math.abs(cav.down - cav.up) / Math.max(1, cav.spanH);
+        const symmetryPenalty = asymX * 95 + asymY * 72;
+        const centralityPenalty = (cand.dTarget / clusterRadius) * 185;
+        // Prefer crisp horizontal reading unless tilt gives a substantial clearance gain
+        const tiltBias = deg === 0 ? 18 : 0;
 
-        const score = insideScore + cavityScore + centerTieBreak + tiltBias - obstaclePenalty;
+        const score = insideScore + cavityScore + tiltBias - symmetryPenalty - centralityPenalty - obstaclePenalty;
         if (score > best.score) {
           best = { x: cand.x, y: cand.y, angleDeg: deg, cavity: cav, score, rect: candRect };
         }
@@ -1412,7 +2419,18 @@ export function computeJunAreas(layout, tasks = []) {
     const inscribedW = Math.max(88, Math.min(best.cavity.balancedHalfW * 2, best.cavity.spanW * 0.92));
     const inscribedH = Math.max(52, Math.min(best.cavity.balancedHalfH * 2, best.cavity.spanH * 0.92));
     const fontSize = n <= 1 ? 16 : n === 2 ? 19 : n === 3 ? 22 : Math.min(26, Math.round(20 + Math.sqrt(n) * 2.2));
-    const maxUnitsPerLine = n <= 1 ? 6.8 : n === 2 ? 8.2 : n === 3 ? 9.6 : 10.8;
+    const baseMaxUnits = n <= 1 ? 6.8 : n === 2 ? 8.6 : n === 3 ? 9.6 : 10.8;
+    const cavityMaxUnits = inscribedW / Math.max(12, fontSize * 0.94);
+    const maxUnitsPerLine = Number(
+      Math.max(5.4, Math.min(baseMaxUnits + 1.2, Math.max(baseMaxUnits * 0.85, cavityMaxUnits))).toFixed(1),
+    );
+
+    const bestAsymX = Math.abs(best.cavity.right - best.cavity.left) / Math.max(1, best.cavity.spanW);
+    const bestAsymY = Math.abs(best.cavity.down - best.cavity.up) / Math.max(1, best.cavity.spanH);
+    const relOffset = Math.hypot(best.x - targetX, best.y - targetY) / clusterRadius;
+    const centeringScore = Number(
+      Math.max(0, Math.min(1, 1 - bestAsymX * 0.45 - bestAsymY * 0.25 - Math.min(1, relOffset) * 0.45)).toFixed(3),
+    );
 
     let beaconCount = 0;
     let marchingCount = 0;
@@ -1459,6 +2477,12 @@ export function computeJunAreas(layout, tasks = []) {
       cellCount: shapes.length,
       cx: best.x,
       cy: best.y,
+      visualCenter: { x: best.x, y: best.y },
+      centroid: { x: areaCx, y: areaCy },
+      bboxCenter: { x: bboxCx, y: bboxCy },
+      cavity: best.cavity,
+      compactness,
+      centeringScore,
       angleDeg: best.angleDeg,
       fontSize,
       maxUnitsPerLine,
@@ -1518,12 +2542,21 @@ export function computeProvinceBannerAnchors(layout, provinces = []) {
 
     const avgX = pb.xs.reduce((sum, v) => sum + v, 0) / pb.xs.length;
     const avgY = pb.ys.reduce((sum, v) => sum + v, 0) / pb.ys.length;
+    let provMinX = Infinity;
+    let provMaxX = -Infinity;
+    for (const s of provShapes) {
+      const b = shapeBounds(s);
+      if (b.minX < provMinX) provMinX = b.minX;
+      if (b.maxX > provMaxX) provMaxX = b.maxX;
+    }
+    const bboxCenterX = Number.isFinite(provMinX) && Number.isFinite(provMaxX) ? (provMinX + provMaxX) * 0.5 : avgX;
+    const topCenterX = avgX * 0.45 + bboxCenterX * 0.55;
     const labelText = prov.name.length > 9 ? prov.name.slice(0, 8) + "…州" : `${prov.name}州`;
     const bw = Math.max(126, Math.min(200, labelText.length * 12.5 + 48));
     const bh = 30;
 
-    // Candidate 1: classic top-center above the northern coastline
-    const candidates = [{ x: avgX, y: pb.topY, ox: 0, oy: -24, prefBonus: 58 }];
+    // Candidate 1: classic top-center above the northern coastline (centered over province silhouette)
+    const candidates = [{ x: topCenterX, y: pb.topY, ox: 0, oy: -24, prefBonus: 58 }];
 
     // Candidate 2+: outward normals along every fog-facing coastline edge of this province
     for (const s of provShapes) {
@@ -1546,13 +2579,13 @@ export function computeProvinceBannerAnchors(layout, provinces = []) {
         if (pointInShapes(mx + nx * 18, my + ny * 18, allOccupied)) continue;
         const ox = nx * (bw * 0.44 + 14);
         const oy = ny * (bh * 0.6 + 14);
-        // Slightly prefer upper/outer coasts over bottom-most edges
-        const northBias = (avgY - my) * 0.08 - Math.abs(mx - avgX) * 0.03;
+        // Slightly prefer upper/outer coasts centered over the province
+        const northBias = (avgY - my) * 0.08 - Math.abs(mx - topCenterX) * 0.03;
         candidates.push({ x: mx, y: my, ox, oy, prefBonus: northBias });
       }
     }
 
-    let best = { x: avgX, y: pb.topY, ox: 0, oy: -24, score: -Infinity, rect: null };
+    let best = { x: topCenterX, y: pb.topY, ox: 0, oy: -24, score: -Infinity, rect: null };
 
     for (const c of candidates) {
       let score = c.prefBonus;

@@ -29,6 +29,7 @@ import {
   hexDist,
   junIdOf,
   junLabelCounterScale,
+  mapEdgeLabel,
   mapStateOf,
   mapStateLabel,
   resolveZoomLod,
@@ -274,6 +275,373 @@ test("group-map-engine: deterministic layout across clean refresh, incremental a
   );
 });
 
+test("group-map-engine (Req 1): compact, horizontally text-friendly shapes and centered overview/detail labels across 1..8+ task chains", () => {
+  const provinces = buildProvinces(
+    [{ id: "chen", name: "热心市民小陈", tasks: [] }],
+    [{ id: "chen", name: "热心市民小陈", mine: true, avatar: "pixel:coder:blue" }],
+    [],
+  );
+
+  // 1. Exact real-world 2-task chain scenario ("智谱 GLM 改名情况核查" + single sibling task)
+  const screenshotSeed = groupSeedOffset("g0ff2c019f4924839a3e94c3d3d8a181c");
+  const screenshotTasks = [
+    { id: "cursor-1", provinceId: "chen", status: "done", createdAt: 100, text: "查 Cursor 改名情况（官网及公开渠道）" },
+    { id: "glm-1", provinceId: "chen", status: "done", createdAt: 200, chainId: "ch-glm", chainSeq: 1, chainTitle: "智谱 GLM 改名情况核查" },
+    { id: "glm-2", provinceId: "chen", status: "done", createdAt: 300, chainId: "ch-glm", chainSeq: 2, parentId: "glm-1", edgeKind: "follow_up", chainTitle: "智谱 GLM 改名情况核查" },
+  ];
+  const shotLayout = computeGroupRealmLayout({ provinces, tasks: screenshotTasks, seedOffset: screenshotSeed });
+  assert.equal(shotLayout.insertions.length, 0, "normal 3-task layout uses zero tile insertions");
+  const glm1 = shotLayout.coords.get("glm-1")!;
+  const glm2 = shotLayout.coords.get("glm-2")!;
+  assert.equal(hexDist(glm1, glm2), 1, "2-task chain stays contiguous");
+  assert.equal(glm1.r, glm2.r, "2-task chain expands into a balanced horizontal pair instead of a slanted L-lobe");
+
+  const shotAreas = computeJunAreas(shotLayout, screenshotTasks);
+  const glmArea = shotAreas.get("ch-glm")!;
+  const curArea = shotAreas.get("jun:cursor-1")!;
+  assert.ok(glmArea.centeringScore >= 0.9, `2-task chain label stays strongly centered (score=${glmArea.centeringScore})`);
+  assert.ok(curArea.centeringScore >= 0.9, `1-task territory label stays strongly centered (score=${curArea.centeringScore})`);
+  assert.equal(glmArea.angleDeg, 0, "horizontal 2-task chain renders crisp level text");
+  assert.ok(glmArea.inscribedW >= 220, `horizontal 2-task chain exposes wide text cavity (${glmArea.inscribedW.toFixed(1)})`);
+  const glmAsymX = Math.abs(glmArea.cavity.right - glmArea.cavity.left) / Math.max(1, glmArea.cavity.spanW);
+  assert.ok(glmAsymX <= 0.12, `2-task chain overview anchor is horizontally symmetric (asymX=${glmAsymX.toFixed(3)})`);
+
+  // Zoomed-in individual cell visual centers remain centered inside their fractal silhouettes
+  for (const id of ["capital:chen", "cursor-1", "glm-1", "glm-2"]) {
+    const cell = shotLayout.coords.get(id)!;
+    assert.ok(Number.isFinite(cell.centroidX) && Number.isFinite(cell.centroidY), `${id} exposes fractal centroid`);
+    assert.ok(Math.hypot(cell.cx - cell.centroidX, cell.cy - cell.centroidY) <= 18, `${id} visual center stays near fractal centroid`);
+    assert.ok(cell.inscribedW >= 110 && cell.inscribedH >= 110, `${id} detail cell keeps generous nameplate cavity (${cell.inscribedW.toFixed(0)}x${cell.inscribedH.toFixed(0)})`);
+  }
+
+  // 2. Systematic sweep across chain lengths 1..8 and 10 distinct seeds
+  for (let n = 1; n <= 8; n++) {
+    for (let s = 0; s < 10; s++) {
+      const seedOffset = groupSeedOffset(`center-sweep-${s}`);
+      const chainTasks = Array.from({ length: n }, (_, idx) => ({
+        id: `t-${idx + 1}`,
+        provinceId: "chen",
+        status: idx === n - 1 ? "running" : "done",
+        createdAt: (idx + 1) * 100,
+        chainId: n > 1 ? "ch-sweep" : undefined,
+        chainSeq: n > 1 ? idx + 1 : undefined,
+        parentId: idx > 0 ? `t-${idx}` : undefined,
+        chainTitle: "跨渠道核心功能全景改造",
+      }));
+      const lay = computeGroupRealmLayout({ provinces, tasks: chainTasks, seedOffset });
+      assert.equal(lay.insertions.length, 0, `normal n=${n} seed=${s} should trigger 0 tile insertions`);
+      const areas = computeJunAreas(lay, chainTasks);
+      const area = [...areas.values()][0]!;
+      assert.equal(area.cellCount, n, `all ${n} cells belong to the jun`);
+      assert.ok(area.centeringScore >= 0.78, `n=${n} seed=${s} overview label well-centered (${area.centeringScore})`);
+      assert.ok(area.compactness >= 0.48, `n=${n} seed=${s} maintains compact territory mass (${area.compactness})`);
+      const asymX = Math.abs(area.cavity.right - area.cavity.left) / Math.max(1, area.cavity.spanW);
+      assert.ok(asymX <= 0.25, `n=${n} seed=${s} avoids lopsided lobe placement (asymX=${asymX.toFixed(3)})`);
+
+      // Verify contiguity via BFS on placed cells
+      const placed = chainTasks.map((t) => lay.coords.get(t.id)!);
+      const seen = new Set([0]);
+      const queue = [0];
+      while (queue.length) {
+        const cur = queue.shift()!;
+        for (let j = 0; j < placed.length; j++) {
+          if (!seen.has(j) && hexDist(placed[cur], placed[j]) === 1) {
+            seen.add(j);
+            queue.push(j);
+          }
+        }
+      }
+      assert.equal(seen.size, n, `n=${n} seed=${s} forms a single contiguous territory`);
+
+      // Zoomed-in cell visual centers stay inside generous cavities
+      for (const cell of placed) {
+        assert.ok(cell.inscribedW >= 95 && cell.inscribedH >= 75, `n=${n} seed=${s} cell ${cell.key} keeps roomy detail cavity`);
+      }
+
+      // Fit check for both overview (with badge) and single-task labels
+      const fit = fitCartographicText("跨渠道核心功能全景改造", area, area.isChain);
+      assert.ok(fit.lines.length >= 1 && fit.lines.length <= 2, `n=${n} seed=${s} wraps cleanly to 1-2 lines`);
+    }
+  }
+});
+
+test("group-map-engine (Req 5): mapEdgeLabel produces concise, meaningful action/outcome labels without overpowering node titles", () => {
+  const visualUnits = (str: string) =>
+    [...str].reduce((sum, ch) => {
+      const code = ch.codePointAt(0) || 0;
+      if (code <= 0x20) return sum + 0.38;
+      if (code <= 0x7e) return sum + (/[A-ZMW]/.test(ch) ? 0.66 : 0.54);
+      return sum + 1;
+    }, 0);
+
+  // Backwards-compatible 1-arg calls remain intact
+  assert.equal(mapEdgeLabel("follow_up"), "后续");
+  assert.equal(mapEdgeLabel("fork"), "分支");
+  assert.equal(mapEdgeLabel("retry"), "重做");
+  assert.equal(mapEdgeLabel("subtask"), "子任务");
+  assert.equal(mapEdgeLabel("unknown"), "推进");
+
+  // Running / attacking tasks summarize current active work from real server { content, status } or { text, status } plan steps
+  const activePlanContent = mapEdgeLabel("fork", {
+    task: {
+      status: "running",
+      fullTitle: "SvgIcon 与切换埋点",
+      plan: [
+        { content: "接入图标", status: "completed" },
+        { content: "补全埋点", status: "in_progress" },
+      ],
+    },
+  });
+  assert.equal(activePlanContent, "补全埋点", "extracts real Vega server plan { content, status } active step");
+
+  const activePlanText = mapEdgeLabel("fork", {
+    task: {
+      status: "running",
+      fullTitle: "SvgIcon 与切换埋点",
+      plan: [
+        { text: "接入图标", status: "completed" },
+        { text: "核对埋点", status: "in_progress" },
+      ],
+    },
+  });
+  assert.equal(activePlanText, "核对埋点", "remains compatible with { text, status } plan steps");
+
+  const donePlanContent = mapEdgeLabel("follow_up", {
+    task: {
+      status: "done",
+      plan: [
+        { content: "梳理接口", status: "completed" },
+        { content: "落地回归验证", status: "completed" },
+      ],
+    },
+  });
+  assert.equal(donePlanContent, "落地回归验证", "completed task falls back to last completed { content, status } plan step");
+
+  const activeProgress = mapEdgeLabel("follow_up", {
+    task: {
+      status: "running",
+      progress: [{ text: "正在抓取 CommonCrawl 官网历史存档并比对" }],
+    },
+  });
+  assert.notEqual(activeProgress, "后续");
+  assert.ok(activeProgress.includes("抓取"), `running progress highlights active work: ${activeProgress}`);
+  assert.ok(visualUnits(activeProgress) <= 7.0, `running edge label stays concise: ${activeProgress}`);
+
+  // Waiting / approval tasks surface concise blocker without chopping English words awkwardly
+  const waitingLabel = mapEdgeLabel("follow_up", {
+    task: { status: "waiting", waiting: "Figma 链接 403，请补充截图" },
+  });
+  assert.ok(waitingLabel.includes("Figma"), `waiting edge surfaces blocker: ${waitingLabel}`);
+  assert.ok(visualUnits(waitingLabel) <= 7.0);
+
+  const approvalLabel = mapEdgeLabel("attack", {
+    task: { status: "approval", approval: "批准合入 release/12.03？" },
+  });
+  assert.equal(approvalLabel, "批准合入…", "cleanly avoids chopping ASCII words like 'release' into 're…'");
+
+  // Completed tasks summarize outcome from summary/completion or delta from parent/chain title
+  const doneSummary = mapEdgeLabel("follow_up", {
+    task: { status: "done", summary: "经核查，确认未改名，国内主打智谱" },
+  });
+  assert.equal(doneSummary, "确认未改名");
+
+  const doneDelta = mapEdgeLabel("follow_up", {
+    task: {
+      status: "done",
+      fullTitle: "智谱 GLM 改名情况核查 · 核对官网存档",
+      chainTitle: "智谱 GLM 改名情况核查",
+    },
+    parentTask: { fullTitle: "智谱 GLM 改名情况核查" },
+  });
+  assert.equal(doneDelta, "核对官网存档");
+
+  // Verbatim repeat of parent/chain title with no summary avoids redundant title echo and generic "后续"
+  const sameTitleDone = mapEdgeLabel("follow_up", {
+    task: { status: "done", fullTitle: "智谱 GLM 改名情况核查", chainTitle: "智谱 GLM 改名情况核查" },
+    parentTask: { fullTitle: "智谱 GLM 改名情况核查" },
+  });
+  assert.equal(sameTitleDone, "已完成");
+
+  const sameTitleRunning = mapEdgeLabel("retry", {
+    task: { status: "running", fullTitle: "智谱 GLM 改名情况核查", chainTitle: "智谱 GLM 改名情况核查" },
+    parentTask: { fullTitle: "智谱 GLM 改名情况核查" },
+  });
+  assert.equal(sameTitleRunning, "重做中");
+
+  // Failed task shows concise error reason
+  const failedLabel = mapEdgeLabel("follow_up", {
+    task: { status: "failed", error: "测试环境超时" },
+  });
+  assert.equal(failedLabel, "测试环境超时");
+
+  // Generic boilerplate intel is ignored in favor of clean status fallback
+  const noiseDone = mapEdgeLabel("follow_up", {
+    task: { status: "done", intel: "点击进入任务话题" },
+  });
+  assert.equal(noiseDone, "已完成");
+});
+
+test("group-map-engine (Req 8): rare enclosed-territory tile insertion only triggers when truly boxed-in and stays deterministic", () => {
+  // 1. Typical multi-bot, multi-chain layouts must trigger ZERO tile insertions
+  const multiProvs = buildProvinces(
+    [
+      { id: "dev", name: "开发助手", tasks: [] },
+      { id: "qa", name: "测试助手", tasks: [] },
+      { id: "ops", name: "运维助手", tasks: [] },
+    ],
+    [
+      { id: "dev", name: "开发助手", mine: true },
+      { id: "qa", name: "测试助手", mine: false },
+      { id: "ops", name: "运维助手", mine: false },
+    ],
+    [],
+  );
+  const normalTasks = [
+    { id: "d1", provinceId: "dev", status: "done", createdAt: 100, chainId: "c1", chainSeq: 1, chainTitle: "核心列表" },
+    { id: "d2", provinceId: "dev", status: "done", createdAt: 200, chainId: "c1", chainSeq: 2, parentId: "d1", chainTitle: "核心列表" },
+    { id: "d3", provinceId: "dev", status: "running", createdAt: 300, chainId: "c1", chainSeq: 3, parentId: "d2", chainTitle: "核心列表" },
+    { id: "d4", provinceId: "dev", status: "done", createdAt: 350 },
+    { id: "q1", provinceId: "qa", status: "done", createdAt: 400, chainId: "c2", chainSeq: 1, chainTitle: "回归验收" },
+    { id: "q2", provinceId: "qa", status: "waiting", createdAt: 450, chainId: "c2", chainSeq: 2, parentId: "q1", chainTitle: "回归验收" },
+    { id: "o1", provinceId: "ops", status: "done", createdAt: 500, chainId: "c3", chainSeq: 1, chainTitle: "发布流水线" },
+    { id: "o2", provinceId: "ops", status: "done", createdAt: 550, chainId: "c3", chainSeq: 2, parentId: "o1", chainTitle: "发布流水线" },
+  ];
+  const normalLayout = computeGroupRealmLayout({ provinces: multiProvs, tasks: normalTasks, seedOffset: 728 });
+  assert.equal(normalLayout.insertions.length, 0, "normal multi-bot layout triggers 0 tile insertions");
+
+  // 2. Enclosed chain surrounded by multi-cell sibling chains triggers surgical insertion preserving every chain's contiguity
+  const singleProv = buildProvinces([{ id: "a", name: "甲州", tasks: [] }], [{ id: "a", name: "甲州", mine: true }], []);
+  const boxedPrev = new Map([
+    ["capital:a", { q: 0, r: 0 }],
+    ["core-1", { q: 1, r: 0 }],
+    ["b1", { q: 2, r: 0 }],
+    ["b2", { q: 2, r: -1 }],
+    ["c1", { q: 1, r: -1 }],
+    ["c2", { q: 0, r: -1 }],
+    ["d1", { q: 1, r: 1 }],
+    ["d2", { q: 0, r: 1 }],
+  ]);
+  const boxedTasks = [
+    { id: "core-1", provinceId: "a", status: "done", createdAt: 100, chainId: "ch-core", chainSeq: 1, chainTitle: "核心链路" },
+    { id: "b1", provinceId: "a", status: "done", createdAt: 110, chainId: "ch-b", chainSeq: 1 },
+    { id: "b2", provinceId: "a", status: "done", createdAt: 120, chainId: "ch-b", chainSeq: 2, parentId: "b1" },
+    { id: "c1", provinceId: "a", status: "done", createdAt: 130, chainId: "ch-c", chainSeq: 1 },
+    { id: "c2", provinceId: "a", status: "done", createdAt: 140, chainId: "ch-c", chainSeq: 2, parentId: "c1" },
+    { id: "d1", provinceId: "a", status: "done", createdAt: 150, chainId: "ch-d", chainSeq: 1 },
+    { id: "d2", provinceId: "a", status: "done", createdAt: 160, chainId: "ch-d", chainSeq: 2, parentId: "d1" },
+    { id: "core-2", provinceId: "a", status: "running", createdAt: 200, chainId: "ch-core", chainSeq: 2, parentId: "core-1", chainTitle: "核心链路" },
+  ];
+  const boxedLayout = computeGroupRealmLayout({ provinces: singleProv, tasks: boxedTasks, seedOffset: 728, previousCells: boxedPrev });
+  assert.equal(boxedLayout.insertions.length, 1, "boxed-in chain triggers exactly 1 tile insertion");
+  assert.equal(boxedLayout.insertions[0].reason, "enclosed-chain");
+  assert.equal(new Set([...boxedLayout.coords.values()].map((c) => c.key)).size, boxedLayout.coords.size, "zero tile overlaps after insertion");
+  for (const [idA, idB] of [
+    ["core-1", "core-2"],
+    ["b1", "b2"],
+    ["c1", "c2"],
+    ["d1", "d2"],
+  ]) {
+    assert.equal(hexDist(boxedLayout.coords.get(idA)!, boxedLayout.coords.get(idB)!), 1, `chain ${idA}-${idB} stays contiguous after insertion`);
+  }
+  const boxedAreas = computeJunAreas(boxedLayout, boxedTasks);
+  assert.ok(boxedAreas.get("ch-core")!.centeringScore >= 0.9, "inserted chain territory keeps centered overview label");
+  assert.ok(boxedLayout.borders.junBorders.length > 0, "valid shared jun borders built after insertion");
+
+  // 3. 360-degree single-chain donut wraparound falls back to strict collision-free half-plane shift
+  const donutPrev = new Map([
+    ["capital:a", { q: -3, r: 0 }],
+    ["core-1", { q: 0, r: 0 }],
+    ["r1", { q: 1, r: 0 }],
+    ["r2", { q: 1, r: -1 }],
+    ["r3", { q: 0, r: -1 }],
+    ["r4", { q: -1, r: 0 }],
+    ["r5", { q: -1, r: 1 }],
+    ["r6", { q: 0, r: 1 }],
+  ]);
+  const donutTasks = [
+    { id: "core-1", provinceId: "a", status: "done", createdAt: 100, chainId: "ch-core", chainSeq: 1 },
+    { id: "r1", provinceId: "a", status: "done", createdAt: 110, chainId: "ch-ring", chainSeq: 1 },
+    { id: "r2", provinceId: "a", status: "done", createdAt: 120, chainId: "ch-ring", chainSeq: 2, parentId: "r1" },
+    { id: "r3", provinceId: "a", status: "done", createdAt: 130, chainId: "ch-ring", chainSeq: 3, parentId: "r2" },
+    { id: "r4", provinceId: "a", status: "done", createdAt: 140, chainId: "ch-ring", chainSeq: 4, parentId: "r3" },
+    { id: "r5", provinceId: "a", status: "done", createdAt: 150, chainId: "ch-ring", chainSeq: 5, parentId: "r4" },
+    { id: "r6", provinceId: "a", status: "done", createdAt: 160, chainId: "ch-ring", chainSeq: 6, parentId: "r5" },
+    { id: "core-2", provinceId: "a", status: "running", createdAt: 200, chainId: "ch-core", chainSeq: 2, parentId: "core-1" },
+  ];
+  const donutLayout = computeGroupRealmLayout({ provinces: singleProv, tasks: donutTasks, seedOffset: 728, previousCells: donutPrev });
+  assert.equal(donutLayout.insertions.length, 1);
+  assert.equal(new Set([...donutLayout.coords.values()].map((c) => c.key)).size, donutLayout.coords.size, "zero overlaps in 360-degree wraparound fallback");
+  assert.equal(hexDist(donutLayout.coords.get("core-1")!, donutLayout.coords.get("core-2")!), 1, "expanded chain stays contiguous even inside 360-degree ring");
+
+  // 4. Enclosed province surrounded by rival province inserts cleanly adjacent to its own capital
+  const twoProvs = buildProvinces(
+    [
+      { id: "a", name: "甲州", tasks: [] },
+      { id: "b", name: "乙州", tasks: [] },
+    ],
+    [
+      { id: "a", name: "甲州", mine: true },
+      { id: "b", name: "乙州", mine: false },
+    ],
+    [],
+  );
+  const encProvPrev = new Map([
+    ["capital:a", { q: 0, r: 0 }],
+    ["capital:b", { q: 2, r: 0 }],
+    ["b1", { q: 1, r: 0 }],
+    ["b2", { q: 1, r: -1 }],
+    ["b3", { q: 0, r: -1 }],
+    ["b4", { q: -1, r: 0 }],
+    ["b5", { q: -1, r: 1 }],
+    ["b6", { q: 0, r: 1 }],
+  ]);
+  const encProvTasks = [
+    { id: "b1", provinceId: "b", status: "done", createdAt: 110 },
+    { id: "b2", provinceId: "b", status: "done", createdAt: 120 },
+    { id: "b3", provinceId: "b", status: "done", createdAt: 130 },
+    { id: "b4", provinceId: "b", status: "done", createdAt: 140 },
+    { id: "b5", provinceId: "b", status: "done", createdAt: 150 },
+    { id: "b6", provinceId: "b", status: "done", createdAt: 160 },
+    { id: "a1", provinceId: "a", status: "running", createdAt: 200 },
+  ];
+  const encProvLayout = computeGroupRealmLayout({ provinces: twoProvs, tasks: encProvTasks, seedOffset: 728, previousCells: encProvPrev });
+  assert.equal(encProvLayout.insertions.length, 1);
+  assert.equal(encProvLayout.insertions[0].reason, "enclosed-province");
+  assert.equal(hexDist(encProvLayout.coords.get("capital:a")!, encProvLayout.coords.get("a1")!), 1, "inserted task stays directly attached to enclosed province capital");
+  assert.equal(new Set([...encProvLayout.coords.values()].map((c) => c.key)).size, encProvLayout.coords.size, "zero overlaps after province insertion");
+
+  // 5. Determinism on refresh: organic enclosed chain matches byte-for-byte between incremental adds and shuffled clean refresh
+  const naturalTasks = [
+    { id: "t1", provinceId: "a", status: "done", createdAt: 100, chainId: "ch-nat", chainSeq: 1, chainTitle: "内围任务链" },
+    ...Array.from({ length: 15 }, (_, idx) => ({
+      id: `t${idx + 2}`,
+      provinceId: "a",
+      status: "done",
+      createdAt: (idx + 2) * 100,
+    })),
+    { id: "t1-next", provinceId: "a", status: "running", createdAt: 2000, chainId: "ch-nat", chainSeq: 2, parentId: "t1", chainTitle: "内围任务链" },
+  ];
+  let inc = computeGroupRealmLayout({ provinces: singleProv, tasks: [], seedOffset: 728 });
+  for (let i = 0; i < naturalTasks.length; i++) {
+    inc = computeGroupRealmLayout({
+      provinces: singleProv,
+      tasks: naturalTasks.slice(0, i + 1),
+      seedOffset: 728,
+      previousCells: inc.cellAssignments,
+    });
+  }
+  const shuffled = [...naturalTasks].reverse();
+  const fresh = computeGroupRealmLayout({ provinces: singleProv, tasks: shuffled, seedOffset: 728 });
+  assert.equal(fresh.insertions.length, 1, "naturally surrounded ring-1 chain triggers exactly 1 insertion");
+  assert.equal(hexDist(fresh.coords.get("t1")!, fresh.coords.get("t1-next")!), 1, "naturally enclosed chain stays contiguous");
+  const snapOf = (lay: ReturnType<typeof computeGroupRealmLayout>, list: typeof naturalTasks) =>
+    JSON.stringify({
+      coords: [...lay.coords.entries()].sort(([x], [y]) => x.localeCompare(y)).map(([id, c]) => [id, c.key, c.cx.toFixed(2), c.cy.toFixed(2), c.d]),
+      areas: [...computeJunAreas(lay, list).entries()].sort(([x], [y]) => x.localeCompare(y)).map(([id, a]) => [id, a.cx.toFixed(2), a.cy.toFixed(2), a.centeringScore]),
+    });
+  assert.equal(snapOf(fresh, shuffled), snapOf(inc, naturalTasks), "enclosed-territory insertion is 100% deterministic across refresh & incremental adds");
+});
+
 test("groups.employeeMessages filters all messages related to a bot and excludes unrelated chatter", async () => {
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
@@ -367,7 +735,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
           id: 'bot-dev', name: '情报开发测试', mine: true, tasks: [
             { id: 'c1', text: 'My Following 导入初版', chainTitle: 'My Following 关注列表改造', status: 'done', createdAt: 100, chainId: 'ch1', chainSeq: 1, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
             { id: 'c2', text: '修 Game Selection Bug', chainTitle: 'My Following 关注列表改造', status: 'waiting', waiting: 'Figma 链接 403，请补充截图', createdAt: 200, chainId: 'ch1', chainSeq: 2, parentId: 'c1', edgeKind: 'follow_up', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-            { id: 'c3', text: 'SvgIcon 与切换埋点', chainTitle: 'My Following 关注列表改造', status: 'running', createdAt: 300, chainId: 'ch1', chainSeq: 3, parentId: 'c2', edgeKind: 'fork', plan: [{ text: '接入图标', status: 'completed' }, { text: '补全埋点', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+            { id: 'c3', text: 'SvgIcon 与切换埋点', chainTitle: 'My Following 关注列表改造', status: 'running', createdAt: 300, chainId: 'ch1', chainSeq: 3, parentId: 'c2', edgeKind: 'fork', plan: [{ content: '接入图标', status: 'completed' }, { content: '补全埋点', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
             { id: 'c4', text: '旧版导入脚本（已封存）', status: 'sealed', createdAt: 350, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
             { id: 'c5', text: '临时压测（已停止）', status: 'stopped', createdAt: 360, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
           ],
@@ -506,33 +874,44 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         check(getComputedStyle(svg.querySelector('.capital-plate-wrap')).opacity === '0', 'overview LOD hides small capital nameplate to avoid tiny text');
         check(getComputedStyle(ch1Label).opacity === '1', 'overview LOD displays unified chain requirement labels');
         if (mode === 'screenshot-overview') { document.querySelector('#result').textContent = 'ok'; throw '__STOP__'; }
-        // Hovering the multi-task chain in overview LOD shows direct-open hint (NOT zoom-in hint)
+        // Hovering the multi-task chain in overview LOD shows zoom-in hint (Req 2)
         const ch1Box = ch1Label.getBoundingClientRect();
         ch1Label.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: ch1Box.left + ch1Box.width / 2, clientY: ch1Box.top + ch1Box.height / 2 }));
         await flush(3);
         const overviewTip = document.querySelector('.intel-tooltip');
-        check(overviewTip.classList.contains('show') && overviewTip.textContent.includes('点击打开任务话题') && !overviewTip.textContent.includes('点击放大查看'), 'overview chain tooltip promises direct task open: ' + overviewTip.textContent);
+        check(overviewTip.classList.contains('show') && overviewTip.textContent.includes('点击放大查看 3 个任务') && !overviewTip.textContent.includes('点击打开任务话题'), 'overview multi-task chain tooltip promises zoom-in: ' + overviewTip.textContent);
         svg.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
         await flush(2);
-        // Clicking the multi-task chain label in overview LOD directly opens its head task (c2 waiting) instead of zooming in
+        // Clicking the multi-task chain label in overview LOD zooms into detail LOD instead of opening TaskDetail directly
         ch1Label.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-        await flush(10);
-        check(!!document.querySelector('.task-detail') && document.querySelector('.group-chat-tabs').textContent.includes('话题'), 'clicking chain overview label opens TaskDetail + topic chat directly');
-        check(document.querySelector('.task-detail').textContent.includes('Game Selection Bug'), 'clicking chain overview label opens head attention task c2');
-        document.querySelector('[aria-label="返回任务列表"]').click();
-        await flush(8);
-        check(stage.getAttribute('data-zoom-lod') === 'overview', 'returning from direct-opened chain task preserves overview LOD');
-        // Clicking a chain polygon tile in overview LOD directly opens that exact tile task (c1) instead of zooming in
+        await new Promise(r => setTimeout(r, 380));
+        await settleTransition();
+        check(!document.querySelector('.task-detail'), 'clicking multi-task chain overview label does NOT open TaskDetail directly');
+        check(stage.getAttribute('data-zoom-lod') === 'detail', 'clicking multi-task chain overview label zooms cleanly into detail LOD');
+        // Return to overview via .lod-toggle-btn and verify clicking a multi-task chain polygon tile ALSO zooms in
+        const lodToggleBtn = document.querySelector('.zoom-box .lod-toggle-btn');
+        check(!!lodToggleBtn, 'overview/detail LOD toggle button exists');
+        lodToggleBtn.click();
+        await settleTransition();
+        check(stage.getAttribute('data-zoom-lod') === 'overview', 'LOD toggle returns cleanly to overview LOD');
         const c1Tile = svg.querySelector('.region-tile[data-hit-id="c1"]');
         check(!!c1Tile, 'chain tile c1 exists');
         c1Tile.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 380));
+        await settleTransition();
+        check(!document.querySelector('.task-detail') && stage.getAttribute('data-zoom-lod') === 'detail', 'clicking multi-task chain tile in overview zooms into detail LOD instead of opening TaskDetail');
+        // Return to overview and verify single-task jun DOES open TaskDetail directly
+        lodToggleBtn.click();
+        await settleTransition();
+        const soloLabel = svg.querySelector('[data-map-jun-id="jun:c4"]');
+        check(!!soloLabel, 'single-task jun label c4 exists');
+        soloLabel.dispatchEvent(new MouseEvent('click', { bubbles: true }));
         await flush(10);
-        check(!!document.querySelector('.task-detail') && document.querySelector('.task-detail').textContent.includes('My Following 导入初版'), 'clicking chain tile in overview LOD directly opens that tile task c1');
+        check(!!document.querySelector('.task-detail') && document.querySelector('.task-detail').textContent.includes('旧版导入脚本'), 'clicking single-task jun in overview LOD opens TaskDetail directly');
         document.querySelector('[aria-label="返回任务列表"]').click();
         await flush(8);
+        check(stage.getAttribute('data-zoom-lod') === 'overview', 'returning from direct-opened single task preserves overview LOD');
         // Toggle detail LOD via .lod-toggle-btn and verify cities & capital nameplate reveal cleanly
-        const lodToggleBtn = document.querySelector('.zoom-box .lod-toggle-btn');
-        check(!!lodToggleBtn, 'overview/detail LOD toggle button exists');
         lodToggleBtn.click();
         await settleTransition();
         check(stage.getAttribute('data-zoom-lod') === 'detail', 'LOD toggle switches cleanly to detail LOD');
@@ -540,6 +919,8 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         const c1Op = getComputedStyle(c1El).opacity;
         check(parseFloat(c1Op) > 0.9, 'detail LOD reveals individual task cities: op=' + c1Op + ' cls=' + c1El.getAttribute('class') + ' lod=' + stage.getAttribute('data-zoom-lod'));
         check(parseFloat(getComputedStyle(svg.querySelector('.capital-plate-wrap')).opacity) > 0.9, 'detail LOD reveals crisp capital nameplate');
+        const c3RoadPill = svg.querySelector('.road-pill[data-hit-task-id="c3"]');
+        check(!!c3RoadPill && c3RoadPill.textContent.includes('补全埋点'), 'detail road pill renders real { content, status } active plan step: ' + (c3RoadPill?.textContent || 'missing'));
         // Test inline chain rename from overview label edit button
         lodToggleBtn.click();
         await settleTransition();

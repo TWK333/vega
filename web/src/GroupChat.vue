@@ -26,6 +26,7 @@ import ComposerTaskRefs from "./ComposerTaskRefs.vue";
 import { markSeen, seenSeq } from "./seen.js";
 import PressMention from "./PressMention.vue";
 import { getGroupDrafts, persistGroupDraftsSoon } from "./group-drafts.js";
+import { createGroupMapModeController, groupMapUserKey } from "./group-map-pref.js";
 import { useOutbox, sharedOutboxStore } from "./use-outbox.js";
 import { useStickBottom } from "./use-stick-bottom.js";
 import { mentionSignature } from "./markdown.js";
@@ -52,8 +53,9 @@ const error = ref("");
 const notice = ref("");
 const hydrated = ref(false);
 const panel = ref(false);
+const mapModePref = createGroupMapModeController(props.user);
 const work = ref(roomy());
-const workMode = ref("territory");
+const workMode = ref(mapModePref.getMode());
 const mapFullscreen = ref(false);
 const workMembers = shallowRef([]);
 const workLoading = ref(false);
@@ -1274,7 +1276,7 @@ function toggleWork() {
     mapFullscreen.value = false;
     return;
   }
-  workMode.value = "territory";
+  workMode.value = mapModePref.selectMode("territory", props.user);
   work.value = true;
   panel.value = false;
   if (topic.value) exitTask();
@@ -1285,12 +1287,15 @@ function toggleStarMap() {
     mapFullscreen.value = false;
     return;
   }
-  workMode.value = "star";
+  workMode.value = mapModePref.selectMode("star", props.user);
   work.value = true;
   panel.value = false;
   if (topic.value) exitTask();
 }
 
+watch(() => groupMapUserKey(props.user), () => {
+  workMode.value = mapModePref.syncUser(props.user);
+}, { flush: "sync" });
 watch(topic, showTask, { immediate: true, flush: "sync" });
 watch([() => props.groupId, historyKey], ([id], [previousId]) => {
   if (id !== previousId) {
@@ -1305,7 +1310,7 @@ watch([() => props.groupId, historyKey], ([id], [previousId]) => {
     readSeq = 0; settled = false; baseSeq = 0; newFrom.value = seenSeq(props.user?.id, id); markGone.value = false;
     group.value = null; editDirty.value = false; edit.value = { name: "", bulletin: "" };
     inviteSelected.value = []; bringSelected.value = [];
-    panel.value = false; work.value = roomy(); workMode.value = "territory"; returnToMapFullscreen = false; mapFullscreen.value = false; workMembers.value = []; focusedBotId.value = "";
+    panel.value = false; work.value = roomy(); workMode.value = mapModePref.syncGroup(props.user); returnToMapFullscreen = false; mapFullscreen.value = false; workMembers.value = []; focusedBotId.value = "";
     showTask(topic.value);
   }
   if (id) void run(() => load(false));

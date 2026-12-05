@@ -25,6 +25,7 @@ const props = defineProps({
   canOpenBrowser: Boolean,
 });
 const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings"]);
+const panelEl = ref(null);
 const answers = ref({}), busy = ref(""), filter = ref("all"), selectedId = ref(""), initialTaskView = ref("detail"), toggledChains = ref(new Map()), searchOpen = ref(false);
 const openTasks = computed(() => [...props.attention, ...props.running, ...props.waiting]);
 const fullAllTasks = computed(() => [...openTasks.value, ...props.history]);
@@ -72,6 +73,16 @@ function taskMeta(task) {
 function selectTask(taskId, view = "detail") {
   initialTaskView.value = view;
   selectedId.value = taskId || "";
+}
+function exitDetail() {
+  selectTask("");
+}
+function handleHeaderClose() {
+  if (selected.value) {
+    exitDetail();
+    return;
+  }
+  emit("close");
 }
 function showAllTasks() {
   emit("all", filter.value === "ended" ? "history" : filter.value === "all" ? "" : filter.value);
@@ -130,6 +141,25 @@ function onAnswerKeydown(event, task) {
     }
   }
 }
+function hasBlockingOverlayOrInput(event) {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return true;
+  const target = typeof Element !== "undefined" && event.target instanceof Element ? event.target : (typeof document !== "undefined" ? document.activeElement : null);
+  if (
+    typeof Element !== "undefined" &&
+    target instanceof Element &&
+    target.closest(
+      'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="dialog"], [role="menu"], [role="listbox"], .browser-stage, .live-stage',
+    )
+  ) {
+    return true;
+  }
+  const tag = event.target?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return true;
+  if (typeof document !== "undefined" && document.querySelector('[role="dialog"][aria-modal="true"], dialog[open], .vega-lightbox')) return true;
+  const root = panelEl.value;
+  if (root?.querySelector?.('[role="menu"], .task-detail.browser-mode, .rename-chain-card')) return true;
+  return false;
+}
 function onGlobalKeydown(event) {
   if (event.defaultPrevented) return;
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
@@ -138,27 +168,25 @@ function onGlobalKeydown(event) {
     return;
   }
   if (event.key === "Escape" && !searchOpen.value) {
-    if (document.querySelector(".vega-lightbox")) return;
-    const tag = event.target?.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return;
+    if (hasBlockingOverlayOrInput(event)) return;
     if (selected.value) {
       event.preventDefault();
-      selectedId.value = "";
+      exitDetail();
     } else if (props.overlay) {
       event.preventDefault();
       emit("close");
     }
   }
 }
-watch(selected, (task) => { if (selectedId.value && !task) selectedId.value = ""; });
-watch(() => props.employeeId, () => { selectedId.value = ""; filter.value = "all"; toggledChains.value = new Map(); searchOpen.value = false; });
+watch(selected, (task) => { if (selectedId.value && !task) exitDetail(); });
+watch(() => props.employeeId, () => { exitDetail(); filter.value = "all"; toggledChains.value = new Map(); searchOpen.value = false; });
 onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
 onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); });
 </script>
 <template>
-  <aside class="work-panel" :class="{ overlay }" aria-label="工作面板">
+  <aside ref="panelEl" class="work-panel" :class="{ overlay }" aria-label="工作面板">
     <header class="panel-head">
-      <button v-if="selected" type="button" class="icon sm" aria-label="返回任务列表" @click="selectedId = ''"><Icon name="back" :size="16" /></button>
+      <button v-if="selected" type="button" class="icon sm" aria-label="返回任务列表" title="返回任务列表" @click="exitDetail"><Icon name="back" :size="16" /></button>
       <h3>工作面板</h3>
       <button type="button" class="panel-search-btn" title="搜索任务与内容 (Ctrl+K)" aria-label="搜索任务" @click="searchOpen = true">
         <Icon name="search" :size="13" />
@@ -167,7 +195,7 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
       </button>
       <button v-if="selected" type="button" class="link" @click="emit('open', selected.id)">打开任务页</button>
       <button v-else type="button" class="link" @click="showAllTasks">全部任务</button>
-      <button type="button" class="icon sm" aria-label="收起工作面板" @click="emit('close')"><Icon name="close" :size="16" /></button>
+      <button type="button" class="icon sm" :aria-label="selected ? '关闭任务详情' : '收起工作面板'" :title="selected ? '关闭任务详情，返回任务列表' : '收起工作面板'" @click="handleHeaderClose"><Icon name="close" :size="16" /></button>
     </header>
     <div v-if="selected" class="panel-scroll detail">
       <TaskDetail
