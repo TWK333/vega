@@ -94,6 +94,7 @@ test("existing chats and tasks use the employee owner's current principles befor
 
     const legacy = await store.session(existing);
     legacy.frozenSystem = `\n[当前数字牛马] 研发搭档（id=${priv.employeeId}）\n[工作原则]\n旧站点原则`;
+    delete legacy.frozenSystemVersion;
     await store.saveSession(legacy);
     await setWorkPrinciples(store, "alice", "甲先核实");
     await setWorkPrinciples(store, "bob", "乙先列证据");
@@ -104,6 +105,7 @@ test("existing chats and tasks use the employee owner's current principles befor
 
     const oldBrand = await store.session(existing);
     oldBrand.frozenSystem = `\n[当前数字牛马] 研发搭档（id=${priv.employeeId}）`;
+    delete oldBrand.frozenSystemVersion;
     await store.saveSession(oldBrand);
     await engine.run(existing, { role: "user", text: "继续" });
     assert.match(seen.at(-1)!, /\[当前热心市民\] 研发搭档/);

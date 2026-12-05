@@ -24,7 +24,7 @@ import {
   EMPLOYEE_CHAT_DELIVERY_RULES,
   EMPLOYEE_DECISION_RULES,
   EMPLOYEE_TASK_RULES,
-  hasFrozenToolRule,
+  FROZEN_SYSTEM_VERSION,
   invalidateProjectInstructions,
   sessionDynamicPrompt,
   sessionFrozenToolRules,
@@ -218,7 +218,8 @@ test("A3.4, A3.5 & A2.2: emp_chat trims dead coding/AGENTS/skills bloat, frozen 
   const taskDynRefreshed = await sessionDynamicPrompt(taskSession, cfg, store);
   assert.match(taskDynRefreshed, /rule-v2/, "explicit invalidation picks up edited AGENTS.md immediately");
 
-  // A3.5: sessionFrozenToolRules freezes static rules for new sessions while hasFrozenToolRule protects existing frozen sessions.
+  // A3.5: sessionFrozenToolRules freezes static tool rules for all sessions (fresh or one-time versioned upgrade).
+  assert.equal(FROZEN_SYSTEM_VERSION, 1);
   const frozenTaskRules = sessionFrozenToolRules(taskSession, {
     hasWorkspaceProbe: true,
     hasPhaseDelegation: true,
@@ -232,17 +233,16 @@ test("A3.4, A3.5 & A2.2: emp_chat trims dead coding/AGENTS/skills bloat, frozen 
   assert.match(frozenTaskRules, /\[后台结果\]/);
   assert.doesNotMatch(frozenTaskRules, /\[Chrome 场景\]/, "scene-dependent CHROME_GATE_RULE stays in dynamic");
 
-  assert.equal(hasFrozenToolRule(frozenTaskRules, "[热心市民任务]"), true);
-  assert.equal(hasFrozenToolRule(frozenTaskRules, "[工作区]"), true);
-  assert.equal(hasFrozenToolRule(frozenTaskRules, "[阶段委派]"), true);
-  assert.equal(hasFrozenToolRule(frozenTaskRules, "[后台结果]"), true);
-  // Existing legacy session whose frozenSystem predates A3.5 returns false -> keeps fallback in dynamic without touching frozenSystem.
-  assert.equal(hasFrozenToolRule("legacy frozen prompt", "[热心市民任务]"), false);
-  assert.equal(hasFrozenToolRule("legacy frozen prompt", "[产物交付与派单]"), false);
-
   const frozenChatRules = sessionFrozenToolRules(chatSession);
   assert.ok(frozenChatRules.includes(EMPLOYEE_CHAT_DELIVERY_RULES));
-  assert.equal(hasFrozenToolRule(frozenChatRules, "[产物交付与派单]"), true);
+  assert.doesNotMatch(frozenChatRules, /\[热心市民任务\]|\[工作区\]/);
+
+  const codePhaseSession = { ...taskSession, id: "phase-code", phaseRole: "code_agent" as const };
+  const frozenCodePhase = sessionFrozenToolRules(codePhaseSession, { hasWorkspaceProbe: true, hasPhaseDelegation: true, yieldBackground: true, hasBash: true });
+  assert.ok(frozenCodePhase.includes(WORKSPACE_RULE), "code_agent phaseRole freezes WORKSPACE_RULE when workspace_probe is exposed");
+  assert.doesNotMatch(frozenCodePhase, /\[热心市民任务\]|\[阶段委派\]|\[后台结果\]/, "phaseRole excludes coordinator-only frozen tool rules");
+  const browserPhaseSession = { ...taskSession, id: "phase-browser", phaseRole: "browser_agent" as const };
+  assert.equal(sessionFrozenToolRules(browserPhaseSession, { hasWorkspaceProbe: false }), "");
 });
 
 test("C1: stepped hysteresis keeps message prefix byte-identical across Turns 1..6, batch-evicts to 2 on Turn 7, honors trimImages & openai-responses parity", async (t) => {

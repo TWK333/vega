@@ -205,21 +205,12 @@ export function backgroundBashRule(yieldSecs = 15): string {
   return `[后台结果] bash 默认前台同步等待 ${yieldSecs}s（短命令直接返回；已知耗时命令可传 background=true 立即转后台并保留自动交付；detach=true 为常驻服务、不自动交付）。转后台的命令可先同轮继续其他独立工作；无其他独立工作时直接结束本拍即可由运行时按事件自动等待并交付（无其他任务抢槽时原地等待、有竞争才让出名额），速览进度用 bash_poll(wait=0)，不要循环 bash_poll；卡死可用 bash_poll(kill=true) 终止。无运行时句柄的外部等待用 task_wait，禁止在 bash 里用 sleep 轮询。`;
 }
 
-export type FrozenToolRuleMarker =
-  | "[热心市民任务]"
-  | "[产物交付与派单]"
-  | "[工作区]"
-  | "[阶段委派]"
-  | "[后台结果]";
-
 /**
- * True when `session.frozenSystem` already froze the static rule identified by `marker`.
- * Used by `tools.rules()` so existing/resumed sessions whose `frozenSystem` lacks the moved
- * rules keep receiving them in `dynamic` with ZERO cache-prefix invalidation.
+ * Schema version of `session.frozenSystem`.
+ * Bumping this constant triggers a single one-time prefix upgrade on each existing
+ * session's next send; from that turn onward the prefix stays 100% frozen & cache-stable.
  */
-export function hasFrozenToolRule(frozenSystem: string | undefined, marker: FrozenToolRuleMarker): boolean {
-  return Boolean(frozenSystem && frozenSystem.includes(marker));
-}
+export const FROZEN_SYSTEM_VERSION = 1;
 
 export type SessionFrozenToolRuleOptions = {
   hasWorkspaceProbe?: boolean;
@@ -231,9 +222,10 @@ export type SessionFrozenToolRuleOptions = {
 };
 
 /**
- * Session-invariant tool rules frozen into `session.frozenSystem` ONLY on fresh sessions
- * (`!session.frozenSystem`). Scene/config-dependent rules (`CHROME_GATE_RULE`, `polaris`,
- * `spawn_agent`, `switch_scene`, `MCP`, `[电脑场景未配置]`) stay in `dynamic`.
+ * Session-invariant tool rules frozen into `session.frozenSystem` on fresh sessions
+ * or one-time versioned prefix upgrades (`FROZEN_SYSTEM_VERSION`). Scene/config-dependent
+ * rules (`CHROME_GATE_RULE`, `polaris`, `spawn_agent`, `switch_scene`, `MCP`,
+ * `[电脑场景未配置]`) stay in `dynamic`.
  */
 export function sessionFrozenToolRules(s: Session, opts: SessionFrozenToolRuleOptions = {}): string {
   const parts: string[] = [];

@@ -20,6 +20,7 @@ import {
 } from "../server/core/spawn-agent";
 import { BACKGROUND_GRACE_MS } from "../server/core/background-result";
 import { setWorkPrinciples } from "../server/core/work-principles";
+import { BOOST, CODING_RULES, EMPLOYEE_SCENE_RULES, FROZEN_SYSTEM_VERSION } from "../server/core/prompt";
 import { Redactor, sleep } from "../server/core/util";
 
 const MODEL_CFG = {
@@ -646,7 +647,7 @@ test("C5.1 & C5.2: fine-grained MCP/UI_POLISH_TOOLS/cross-side code_agent parall
   assert.equal(engine.isBrowserSerialThrottled(localC2, now + 100), false, "client c1 throttle must not throttle client c2");
 });
 
-test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild & preserve byte-identical prefix; A3.4/A3.5 never rewrite existing frozenSystem; A3.2 multi-phase return does not duplicate dynamic", async (t) => {
+test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legacy sessions upgrade ONCE via FROZEN_SYSTEM_VERSION and stay byte-identical; agentChild inherits exact prefix", async (t) => {
   const { cwd, store, engine } = await makeEngine(t);
   await setWorkPrinciples(store, "owner1", "原则：保持精准。");
   const emp = await engine.employee.create({ name: "缓存守卫", cwd }, "owner1");
@@ -694,8 +695,9 @@ test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild & pres
   // A3.2: Only ONE dynamic snapshot in the entire 3-round single-user-turn transcript (no duplication on code_agent return!).
   const dynCount = parentRequests[2].messages.filter((m) => m.runtime === "dynamic").length;
   assert.equal(dynCount, 1, "code_agent return must NOT duplicate dynamic prompt");
-  // A3.5: Fresh session froze [热心市民任务] in frozenSystem and did NOT repeat it in dynamic.
+  // A3.5: Fresh session froze [热心市民任务] in frozenSystem with FROZEN_SYSTEM_VERSION and did NOT repeat it in dynamic.
   const persistedFresh = await store.session(taskSession.id);
+  assert.equal(persistedFresh.frozenSystemVersion, FROZEN_SYSTEM_VERSION, "fresh task session stamps frozenSystemVersion");
   assert.match(persistedFresh.frozenSystem || "", /\[热心市民任务\]/, "fresh task session freezes EMPLOYEE_TASK_RULES in frozenSystem");
   assert.doesNotMatch(
     parentRequests[0].messages.find((m) => m.runtime === "dynamic")?.text || "",
@@ -719,35 +721,93 @@ test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild & pres
   };
   await engine.run(freshChat.id, { role: "user", text: "你好" });
   assert.doesNotMatch(freshChatSystem, /代码检索与阅读|新主任务统一先用轻量模型/, "fresh emp_chat omits coding & scene rules");
-  assert.match((await store.session(freshChat.id)).frozenSystem || "", /\[产物交付与派单\]/, "fresh emp_chat freezes delivery rules");
+  const persistedFreshChat = await store.session(freshChat.id);
+  assert.equal(persistedFreshChat.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
+  assert.match(persistedFreshChat.frozenSystem || "", /\[产物交付与派单\]/, "fresh emp_chat freezes delivery rules");
 
-  // 3. Existing session with pre-frozen frozenSystem: MUST NEVER rewrite frozenSystem, and falls back to dynamic for missing rules!
-  const legacyFrozen = "EXISTING_PRE_FROZEN_SYSTEM_PREFIX_V1";
-  const existingTask = await store.newSession({
+  // 3. Legacy task session without frozenSystemVersion: upgrades ONCE on next send (preserving boostFrozen),
+  //    stamps frozenSystemVersion, and stays 100% byte-identical on Turn 2 & Turn 3 (and for spawned agentChild).
+  const legacyTask = await store.newSession({
     cwd,
     ownerId: "owner1",
     employeeId: emp.id,
     taskId,
-    title: "existing-task",
+    title: "legacy-task",
     model: "p/light",
     scene: "lightweight",
-    frozenSystem: legacyFrozen,
+    frozenSystem: "OLD_LEGACY_TASK_PREFIX_WITHOUT_FROZEN_TOOLS",
+    boostFrozen: true,
   });
-  let existingSystem = "";
-  let existingMessages: Message[] = [];
-  engine.providers.chat = async (_m, system, messages) => {
-    existingSystem = system;
-    existingMessages = messages;
-    return { role: "assistant", text: "ok" };
+  const legacyTaskSeen: Array<{ sid: string; system: string; messages: Message[] }> = [];
+  let legacyTurn = 0;
+  engine.providers.chat = async (_m, system, messages, _d, _sig, _e, sid) => {
+    legacyTaskSeen.push({ sid: sid!, system, messages: structuredClone(messages) });
+    if (sid === legacyTask.id) {
+      legacyTurn++;
+      if (legacyTurn === 2) {
+        return { role: "assistant", calls: [mkCall("sp-leg", "spawn_agent", { task_name: "legacy_child", message: "verify prefix" })] };
+      }
+    }
+    return { role: "assistant", text: sid === legacyTask.id ? `ok-${legacyTurn}` : "child-ok" };
   };
-  await engine.run(existingTask.id, { role: "user", text: "继续原任务" });
-  assert.equal((await store.session(existingTask.id)).frozenSystem, legacyFrozen, "existing frozenSystem MUST NEVER be rewritten");
-  assert(existingSystem.startsWith(legacyFrozen), "existing session keeps its frozen prefix verbatim");
-  assert.match(
-    existingMessages.find((m) => m.runtime === "dynamic")?.text || "",
+  await engine.run(legacyTask.id, { role: "user", text: "老任务第1次发送" });
+  const upgradedTask = await store.session(legacyTask.id);
+  assert.equal(upgradedTask.frozenSystemVersion, FROZEN_SYSTEM_VERSION, "legacy task stamps frozenSystemVersion on upgrade");
+  assert.notEqual(upgradedTask.frozenSystem, "OLD_LEGACY_TASK_PREFIX_WITHOUT_FROZEN_TOOLS", "legacy task upgrades frozenSystem once");
+  assert.match(upgradedTask.frozenSystem || "", /\[热心市民任务\]/, "upgraded legacy task freezes EMPLOYEE_TASK_RULES");
+  assert.match(upgradedTask.frozenSystem || "", /\[工作区\]/, "upgraded legacy task freezes WORKSPACE_RULE");
+  assert.match(upgradedTask.frozenSystem || "", /\[阶段委派\]/, "upgraded legacy task freezes phase delegation rules");
+  assert.ok(upgradedTask.frozenSystem!.includes(BOOST), "one-time upgrade preserves existing boostFrozen=true");
+  assert.doesNotMatch(
+    legacyTaskSeen[0].messages.find((m) => m.runtime === "dynamic")?.text || "",
     /\[热心市民任务\]/,
-    "existing session without frozen rules keeps backward-compatible fallback in dynamic",
+    "upgraded task does not repeat frozen rules in dynamic",
   );
+
+  // Change config systemPrompt before Turn 2 & Turn 3: upgraded session MUST NOT regenerate frozenSystem!
+  const cfgBefore = await store.get<any>("config", MODEL_CFG);
+  await store.put("config", { ...cfgBefore, systemPrompt: "SHOULD_NOT_ENTER_FROZEN_SYSTEM" });
+  await engine.run(legacyTask.id, { role: "user", text: "老任务第2次发送（含分身）" });
+  await engine.run(legacyTask.id, { role: "user", text: "老任务第3次发送" });
+  const afterTurn3 = await store.session(legacyTask.id);
+  assert.equal(afterTurn3.frozenSystem, upgradedTask.frozenSystem, "upgraded frozenSystem stays 100% byte-identical on Turn 2 & Turn 3");
+  assert.doesNotMatch(afterTurn3.frozenSystem || "", /SHOULD_NOT_ENTER_FROZEN_SYSTEM/);
+  const parentCalls = legacyTaskSeen.filter((r) => r.sid === legacyTask.id);
+  const childCalls = legacyTaskSeen.filter((r) => r.sid !== legacyTask.id);
+  assert.equal(childCalls.length, 1, "agentChild ran once");
+  assert.equal(parentCalls[1].system, parentCalls[0].system, "Turn 2 system is byte-identical to Turn 1");
+  assert.equal(parentCalls.at(-1)!.system, parentCalls[0].system, "Turn 3 system is byte-identical to Turn 1");
+  assert.equal(childCalls[0].system, parentCalls[0].system, "agentChild inherits exact upgraded frozenSystem + version byte-for-byte");
+  const childSession = await store.session(childCalls[0].sid);
+  assert.equal(childSession.frozenSystem, upgradedTask.frozenSystem);
+  assert.equal(childSession.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
+
+  // 4. Legacy emp_chat session containing old CODING_RULES & EMPLOYEE_SCENE_RULES (no frozenSystemVersion):
+  //    upgrades ONCE to the slim emp_chat prefix and never regenerates afterwards.
+  const legacyChat = await store.newSession({
+    cwd,
+    ownerId: "owner1",
+    employeeId: emp.id,
+    title: "legacy-chat",
+    model: "p/light",
+    scene: "lightweight",
+    frozenSystem: `OLD_CHAT\n${CODING_RULES}\n${EMPLOYEE_SCENE_RULES}`,
+  });
+  const legacyChatSystems: string[] = [];
+  engine.providers.chat = async (_m, system) => {
+    legacyChatSystems.push(system);
+    return { role: "assistant", text: "收到" };
+  };
+  await engine.run(legacyChat.id, { role: "user", text: "老沟通会话第1次" });
+  const upgradedChat = await store.session(legacyChat.id);
+  assert.equal(upgradedChat.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
+  assert.doesNotMatch(upgradedChat.frozenSystem || "", /代码检索与阅读|新主任务统一先用轻量模型/, "upgraded legacy emp_chat drops CODING_RULES & EMPLOYEE_SCENE_RULES");
+  assert.match(upgradedChat.frozenSystem || "", /\[产物交付与派单\]/, "upgraded legacy emp_chat freezes delivery rules");
+
+  await store.put("config", { ...cfgBefore, systemPrompt: "ANOTHER_CHANGE_IGNORED_AFTER_UPGRADE" });
+  await engine.run(legacyChat.id, { role: "user", text: "老沟通会话第2次" });
+  assert.equal((await store.session(legacyChat.id)).frozenSystem, upgradedChat.frozenSystem, "upgraded emp_chat stays 100% frozen on subsequent turns");
+  assert.equal(legacyChatSystems[1], legacyChatSystems[0], "emp_chat system stays byte-identical after one-time upgrade");
 });
 
 test("C1 end-to-end: Engine passes historyOptions (skipImageTrim) to providers.chat and keeps hysteresis prefix byte-identical up to HIGH=6", async (t) => {

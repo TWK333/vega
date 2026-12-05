@@ -104,7 +104,7 @@ import { omitPlaceholders } from "./tool-args";
 import { CHROME_TOOL_DEFINITIONS, CHROME_TOOLS, EMPLOYEE_TOOLS, VAULT_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type Internal, type ToolContext } from "./public-tools";
 import type { Session, Call, Message } from "./store";
 import type { Engine, BatchYieldCoordinator } from "./engine";
-import { APPUSE_RULES, CHROME_GATE_RULE, CHROME_RULES, EMPLOYEE_CHAT_DELIVERY_RULES, EMPLOYEE_TASK_RULES, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES, WORKSPACE_RULE, backgroundBashRule, hasFrozenToolRule, phaseDelegationRule } from "./prompt";
+import { APPUSE_RULES, CHROME_GATE_RULE, CHROME_RULES, NORMAL_SESSION_EMPLOYEE_RULES, GUEST_RULES, OWNER_RULES } from "./prompt";
 import { appuseTools, appuseArguments, appuseResult, APPUSE_TOOLS, normalizeDesktopAction } from "./appuse-tools";
 import { DesktopExperiences } from "./experiences";
 import { Context, formatContextToolText } from "./context";
@@ -459,13 +459,11 @@ export class Tools {
     this.offeredMcpRefs.clear();
     const polarisState = names.has("polaris") ? await this.polarisStatus(model) : undefined;
     const polarisRule = polarisState === "disabled" ? POLARIS_DISABLED_NOTE : polarisState === "enabled" ? POLARIS_ENABLED_NOTE : "";
-    const frozen = this.session.frozenSystem;
     // Isolated phase specialists receive only the rules for their own scoped tools, never coordinator lifecycle boilerplate.
     if (this.session.phaseRole) {
       if ([...names].some((n) => CHROME_TOOLS.has(n))) parts.push(CHROME_RULES);
       if (names.has("vault_get")) parts.push("[密码本] " + VAULT_USAGE);
       if (polarisRule) parts.push(polarisRule);
-      if (names.has("workspace_probe") && !hasFrozenToolRule(frozen, "[工作区]")) parts.push(WORKSPACE_RULE);
       if (names.has("mcp") && (this.session.employeeId || this.session.taskId)) {
         const mcp = await this.ensureMcp();
         const servers = mcp.serviceNames();
@@ -481,9 +479,7 @@ export class Tools {
     else if (names.has("browser_agent")) parts.push(CHROME_GATE_RULE);
     if ([...names].some((n) => APPUSE_TOOLS.has(n))) parts.push(APPUSE_RULES);
     if (names.has("vault_get")) parts.push("[密码本] " + VAULT_USAGE);
-    if (ctx.kind === "task" && !hasFrozenToolRule(frozen, "[热心市民任务]")) parts.push(EMPLOYEE_TASK_RULES);
     if (ctx.kind === "chat") {
-      if (!hasFrozenToolRule(frozen, "[产物交付与派单]")) parts.push(EMPLOYEE_CHAT_DELIVERY_RULES);
       parts.push("[MCP] 沟通会话不直接调用外部 MCP。用户要求用 MCP 做事时，在派单文本中保留服务名和已授权的操作；任务执行时读取当前热心市民在「技能 / MCP」中保存的配置，不使用「对外 MCP」设置。");
     }
     if (ctx.kind === "task") {
@@ -503,17 +499,12 @@ export class Tools {
         if (hasServers) parts.push("[MCP] 当前热心市民已配置外部 MCP，但电脑场景不提供 mcp。任务明确需要 MCP 时，先完成当前浏览器步骤，再回主任务的轻量或编码场景；不在壳命令里绕过场景限制。");
       }
     }
-    if (this.yieldBackground && names.has("bash") && !hasFrozenToolRule(frozen, "[后台结果]")) parts.push(backgroundBashRule(BASH_YIELD_SECS));
     if (polarisRule) parts.push(polarisRule);
-    if (names.has("workspace_probe") && !hasFrozenToolRule(frozen, "[工作区]")) parts.push(WORKSPACE_RULE);
     if (ctx.kind !== "chat" && !this.session.readOnly && !this.session.agentChild && this.session.scene === "lightweight" && !sceneModels(this.config, "computer").length)
       parts.push("[电脑场景未配置] 设置里没有为 computer 场景选择模型，所以本会话无法进入电脑场景，不能派发浏览器阶段。需要网页/浏览器操作时如实说明“computer 场景未配置模型（需选择支持图片的模型，可与其他场景共用同一个）”，请用户到设置里补上（任务中用 task_ask_user）；这不是浏览器扩展连接问题，不要让用户重连扩展，也不要用 bash 或脚本绕行。");
-    if (names.has("code_agent") || names.has("browser_agent") || names.has("ui_polish_agent")) {
-      if (!hasFrozenToolRule(frozen, "[阶段委派]")) {
-        parts.push(phaseDelegationRule(names.has("ui_polish_agent")));
-      }
+    if (names.has("code_agent")) {
       const cli = externalCoding(this.config);
-      if (cli && names.has("code_agent")) parts.push(`[编码执行器] code_agent 交由 ${cli} CLI。task 写明编码目标、约束、分支与验收条件；不传秘密或全部历史；完成后先核对 evidence，再按需调用 browser_agent 验收，失败不自动重试或改用模型开发。`);
+      if (cli) parts.push(`[编码执行器] code_agent 交由 ${cli} CLI。task 写明编码目标、约束、分支与验收条件；不传秘密或全部历史；完成后先核对 evidence，再按需调用 browser_agent 验收，失败不自动重试或改用模型开发。`);
     }
     if (this.specialist) parts.push(`[${this.specialist}] 只做本次工具委托的阶段，直接回复结果、证据和未完成项即交回。需要另一阶段时报告定位与待办，由轻量主控决定是否调用；不要切换场景或交付整项任务。`);
     if (names.has("switch_scene")) {

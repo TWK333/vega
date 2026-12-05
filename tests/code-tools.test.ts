@@ -28,6 +28,7 @@ import {
   truncateBriefOnBoundary,
 } from "../server/core/polaris";
 import { compactBrowserResult, governToolText } from "../server/core/history";
+import { sessionFrozenToolRules } from "../server/core/prompt";
 import { Context, formatContextToolText } from "../server/core/context";
 import { RepetitionGuard } from "../server/core/provider";
 import { completeBashJob, createBashJob, resetBashJobs, takeFinishedBashAll } from "../server/core/bash-jobs";
@@ -847,7 +848,7 @@ test("Polaris workspace rules forbid unverified /root or cross-user paths and pr
     assert(polarisDef);
     assert.match(polarisDef.description, /isolated workspace/i);
     assert.match(polarisDef.description, /never guess `\/root\/\.\.\.`/i);
-    assert.match(await tools.rules(), /严禁猜测或照搬 \/root\/\.\.\./);
+    assert.match(sessionFrozenToolRules(session, { hasWorkspaceProbe: true }), /严禁猜测或照搬 \/root\/\.\.\./);
 
     // 2. Non-existent root fails fast with ENOENT + current workspace hint
     const missing = join(dir, "missing-repo");

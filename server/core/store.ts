@@ -133,6 +133,8 @@ export type Session = {
   promptCacheKey?: string;
   /** Frozen stable system prefix for this session (including Epic BOOST if it was on at start). */
   frozenSystem?: string;
+  /** Version stamp of `frozenSystem`; mismatch triggers a single one-time prefix upgrade. */
+  frozenSystemVersion?: number;
   boostFrozen?: boolean;
   /** Legacy schema flag; no longer grants permission (checked against the current scene). */
   allowSpawnFrozen?: boolean;
@@ -1392,6 +1394,7 @@ export class Store {
       scene: source.scene,
       promptCacheKey: source.promptCacheKey || source.id,
       frozenSystem: source.frozenSystem,
+      frozenSystemVersion: source.frozenSystemVersion,
       boostFrozen: source.boostFrozen,
       allowSpawnFrozen: source.allowSpawnFrozen,
       sceneEnumFrozen: source.sceneEnumFrozen,

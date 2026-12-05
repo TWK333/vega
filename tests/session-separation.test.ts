@@ -93,15 +93,15 @@ test("ordinary conversations do not depend on employee state, schedule or task r
     assert(!(await store.fork(session.id)).taskId);
     const taskTools = await Tools.create(engine, taskSession, config, new AbortController().signal, () => {});
     assert(
-      (await taskTools.rules(model)).includes("[热心市民任务] 当前会话用于执行任务"),
-    );
-    assert(
       !(await taskTools.definitions(model)).some((tool) => ["vault_request", "vault_send"].includes(tool.name)), // tools removed with remote relay
     );
     await engine.run(taskSession.id, {
       role: "user",
       text: "separate worker input",
     });
+    assert(
+      ((await store.session(taskSession.id)).frozenSystem || "").includes("[热心市民任务] 当前会话用于执行任务"),
+    );
     assert(
       events
         .filter((event) => event.session === taskSession.id)
