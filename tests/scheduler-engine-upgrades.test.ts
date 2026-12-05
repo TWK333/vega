@@ -972,7 +972,7 @@ test("task_complete terminates detached bash jobs and spawn_agent children; clie
   completeBashJob(remoteJob, { output: "ok", exitCode: 0 });
   assert.equal(await engine.clientInUse("hybrid-client-99"), false, "clientInUse clears once remote job completes");
 
-  // Hygiene assertions: STANDALONE_TOOLS, attachDynamic ui_polish_agent boundary, CODING_RULES guidance.
+  // Hygiene assertions: STANDALONE_TOOLS, attachDynamic boundary (isolated phase specialists do NOT re-anchor/duplicate dynamic; switch_scene does), CODING_RULES guidance.
   assert.equal(STANDALONE_TOOLS.has("task_reschedule"), true);
   const snapshots = new Map<string, Message[]>();
   const rows: Message[] = [
@@ -981,7 +981,15 @@ test("task_complete terminates detached bash jobs and spawn_agent children; clie
     { seq: 3, role: "tool", callId: "u1", name: "ui_polish_agent", text: "done" },
   ];
   const withDyn = attachDynamic(rows, "POST_UI_DYNAMIC", snapshots);
-  assert.equal(withDyn.at(-1)?.text, "POST_UI_DYNAMIC", "ui_polish_agent must be a dynamic prompt boundary");
+  assert.equal(withDyn.filter((m) => m.runtime === "dynamic").length, 1, "isolated ui_polish_agent must not duplicate dynamic boundary");
+  assert.equal(withDyn.at(-1)?.text, "done", "ui_polish_agent leaves dynamic anchored at the user turn");
+  const switchRows: Message[] = [
+    ...rows,
+    { seq: 4, role: "assistant", calls: [{ id: "s1", name: "switch_scene", arguments: { scene: "coding" } }] },
+    { seq: 5, role: "tool", callId: "s1", name: "switch_scene", text: "switched" },
+  ];
+  const withSwitchDyn = attachDynamic(switchRows, "POST_SWITCH_DYNAMIC", snapshots);
+  assert.equal(withSwitchDyn.at(-1)?.text, "POST_SWITCH_DYNAMIC", "switch_scene remains a dynamic prompt boundary");
   assert.match(CODING_RULES, /background=true/);
   assert.match(CODING_RULES, /bash_poll\(wait=0\)/);
   assert.match(CODING_RULES, /Windows/);

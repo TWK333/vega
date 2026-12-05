@@ -235,6 +235,36 @@ function formatWorkspaceLockLabel(key: string) {
   const parts = norm.split("/").filter(Boolean);
   return parts.length <= 2 ? parts.join("/") || norm : parts.slice(-2).join("/");
 }
+function workspaceConflicts(
+  writers: ReadonlyMap<string, Pick<WorkspaceWriter, "taskId" | "container" | "hold">>,
+  key: string,
+  taskId: string,
+  container = false,
+): { holderTaskId: string; holderKey: string; hold: boolean }[] {
+  const scope = key.slice(0, key.indexOf("\0") + 1), path = key.slice(scope.length);
+  const sep = path.startsWith("/") ? "/" : "\\";
+  const contains = (parent: string, child: string) => child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+  const out: { holderTaskId: string; holderKey: string; hold: boolean }[] = [];
+  for (const [other, writer] of writers) {
+    if (writer.taskId === taskId || !other.startsWith(scope)) continue;
+    const dir = other.slice(scope.length);
+    if (!path || !dir || path === dir) {
+      out.push({ holderTaskId: writer.taskId, holderKey: other, hold: writer.hold });
+      continue;
+    }
+    // Multi-task cloud container roots (e.g. user workspace root / bots/<id>) serialize direct
+    // writes on the container root itself, without cascading locks onto isolated sibling projects/chains.
+    if (contains(path, dir) && !container) {
+      out.push({ holderTaskId: writer.taskId, holderKey: other, hold: writer.hold });
+      continue;
+    }
+    if (contains(dir, path) && !writer.container) {
+      out.push({ holderTaskId: writer.taskId, holderKey: other, hold: writer.hold });
+      continue;
+    }
+  }
+  return out;
+}
 function workspaceConflict(
   writers: ReadonlyMap<string, Pick<WorkspaceWriter, "taskId" | "container">>,
   key: string,
@@ -667,9 +697,17 @@ export class TaskNotRunningError extends Error {
   }
 }
 
+export type UpdateTaskOptions = {
+  /** Whether to trigger scheduler drain after commit (auto-enabled on schedulable status transitions). */
+  schedule?: boolean;
+  /** Whether to emit employee_changed after commit (default: true). */
+  notify?: boolean;
+};
+
 export class Employee {
   busy = new Map<string, { computer: boolean; session: string; outlineDraft?: OutlineDraft }>();
   writers = new Map<string, WorkspaceWriter>();
+  private workspaceWaiters = new Set<() => void>();
   private suspensions = new Map<string, LiveSuspension>();
   private globalContendedEmployees = new Set<string>();
   private localContendedEmployees = new Set<string>();
@@ -1245,21 +1283,88 @@ export class Employee {
       }
     }
   }
+  private notifyWorkspaceWaiters() {
+    const waiters = (this.root || this).workspaceWaiters;
+    if (!waiters.size) return;
+    const list = [...waiters];
+    waiters.clear();
+    for (const wake of list) wake();
+  }
+  private waitWorkspaceRelease(ms: number, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0) return Promise.resolve();
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
+    const waiters = (this.root || this).workspaceWaiters;
+    return new Promise<void>((resolve, reject) => {
+      let done = false;
+      const cleanup = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        waiters.delete(onWake);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onWake = () => { cleanup(); resolve(); };
+      const onAbort = () => { cleanup(); reject(signal!.reason ?? new Error("Aborted")); };
+      const timer = setTimeout(onWake, ms);
+      timer.unref?.();
+      waiters.add(onWake);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
   async claimWorkspace(
     session: Session,
     hold = false,
     directory: string | null = session.cwd,
-    opts?: { transientIfContainer?: boolean; endpoint?: WorkspaceLockEndpoint; holderToken?: string },
+    opts?: { transientIfContainer?: boolean; endpoint?: WorkspaceLockEndpoint; holderToken?: string; signal?: AbortSignal; waitMs?: number },
   ) {
     if (!session.taskId || session.readOnly) return true;
     const { key, container, tempDir } = await resolveWorkspaceLock(session, directory, opts?.endpoint);
     const effectiveHold = hold && !(opts?.transientIfContainer && (container || tempDir));
     const holderToken = opts?.holderToken || (session.agentChild ? `agent:${session.id}` : session.phaseRole ? `phase:${session.id}` : `turn:${session.taskId}`);
-    const task = this.task(await this.state(), session.taskId);
+    const task = await this.findTask(session.taskId);
+    assert(task, "Task not found");
     const allowedWhileParked = (!!session.agentChild || !!session.phaseRole) && !ended(task.status) && !!task.backgroundWait;
     if (task.status !== "running" && !allowedWhileParked) throw new TaskNotRunningError(task.status);
-    const writers = (this.root || this).writers, owner = writers.get(key);
-    const conflict = workspaceConflict(writers, key, task.id, container);
+    const writers = (this.root || this).writers;
+    // Fast-path: if this running task already holds a covering persistent lease, skip conflict scan & state writes.
+    const existingOwner = writers.get(key);
+    if (this.busy.has(task.id) && existingOwner?.taskId === task.id && existingOwner.hold && (!container || existingOwner.container)) {
+      (existingOwner.holders ||= new Set()).add(holderToken);
+      delete existingOwner.release;
+      return true;
+    }
+    if (this.busy.has(task.id) && !container) {
+      for (const [existingKey, lease] of writers) {
+        if (lease.taskId === task.id && lease.hold && !lease.container && workspaceKeyContains(existingKey, key)) {
+          (lease.holders ||= new Set()).add(holderToken);
+          delete lease.release;
+          return true;
+        }
+      }
+    }
+    let conflicts = workspaceConflicts(writers, key, task.id, container);
+    // C5.2: wait briefly on transient (!hold) conflicts when caller holds no leases (deadlock-free), abortable via signal.
+    const waitMs = opts?.waitMs ?? 1500;
+    const holdsAnyLease = () => {
+      for (const lease of writers.values()) if (lease.taskId === task.id) return true;
+      return false;
+    };
+    if (conflicts.length && waitMs > 0 && conflicts.every((c) => !c.hold) && !holdsAnyLease()) {
+      const deadline = Date.now() + waitMs;
+      while (conflicts.length && conflicts.every((c) => !c.hold) && !holdsAnyLease()) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await this.waitWorkspaceRelease(remaining, opts?.signal);
+        conflicts = workspaceConflicts(writers, key, task.id, container);
+      }
+      if (!conflicts.length) {
+        const fresh = await this.findTask(task.id);
+        assert(fresh, "Task not found");
+        const freshAllowedWhileParked = (!!session.agentChild || !!session.phaseRole) && !ended(fresh.status) && !!fresh.backgroundWait;
+        if (fresh.status !== "running" && !freshAllowedWhileParked) throw new TaskNotRunningError(fresh.status);
+      }
+    }
+    const conflict = conflicts[0];
     if (conflict) {
       const holderLabel = formatWorkspaceLockLabel(conflict.holderKey);
       console.info("[Vega] workspace lock contention:", {
@@ -1272,14 +1377,26 @@ export class Employee {
       // Do not overwrite parent's backgroundWait state when a background subagent/phase hits a conflict.
       if (allowedWhileParked && task.status !== "running") return false;
       let notRunning: string | undefined;
-      await this.update(state => {
-                const current = this.task(state, task.id);
-                if (current.status !== "running") { notRunning = current.status; return; }
-                current.status = "queued";
-                current.nextCheckAt = 0;
-                current.workspaceWait = { key, hold: effectiveHold, ...(container ? { container: true } : {}) };
-                current.queueReason = `工作区正由另一任务写入，释放后自动续做；本步未执行，续做先核对最新文件，不重放已完成操作。（占用任务：${conflict.holderTaskId}，目录：${holderLabel}）`;
-              });
+      let parkedConflict = false;
+      await this.updateTask(
+        task.id,
+        (current) => {
+          if (current.status !== "running") {
+            if ((!!session.agentChild || !!session.phaseRole) && !ended(current.status) && !!current.backgroundWait) {
+              parkedConflict = true;
+              return;
+            }
+            notRunning = current.status;
+            return;
+          }
+          current.status = "queued";
+          current.nextCheckAt = 0;
+          current.workspaceWait = { key, hold: effectiveHold, ...(container ? { container: true } : {}) };
+          current.queueReason = `工作区正由另一任务写入，释放后自动续做；本步未执行，续做先核对最新文件，不重放已完成操作。（占用任务：${conflict.holderTaskId}，目录：${holderLabel}）`;
+        },
+        { schedule: true },
+      );
+      if (parkedConflict) return false;
       if (notRunning) throw new TaskNotRunningError(notRunning);
       return false;
     }
@@ -1294,6 +1411,7 @@ export class Employee {
       }
     }
     // Ref-counted multi-directory locks: claiming dir B MUST NOT evict dir A while dir A has active write holders or executions.
+    const owner = writers.get(key);
     if (owner?.taskId === task.id) {
       owner.hold ||= effectiveHold;
       if (container) owner.container = true;
@@ -1322,7 +1440,7 @@ export class Employee {
         if (lease.until === until) lease.until = execs.size ? [...execs][0] : undefined;
         // Keep the lock pinned while a parked backgroundWait handoff is pending or other executions remain.
         if (execs.size > 0 || lease.parkedForToken) return;
-        if (lease.release) { writers.delete(key); this.schedule(); }
+        if (lease.release) { writers.delete(key); this.notifyWorkspaceWaiters(); this.schedule(); }
       });
     }
   }
@@ -1350,7 +1468,10 @@ export class Employee {
         released = true;
       }
     }
-    if (released) this.schedule();
+    if (released) {
+      this.notifyWorkspaceWaiters();
+      this.schedule();
+    }
   }
   releaseWorkspace(taskId: string, transientOnly = false, holderToken?: string, force = false) {
     const writers = (this.root || this).writers;
@@ -1384,7 +1505,10 @@ export class Employee {
       writers.delete(key);
       released = true;
     }
-    if (released) this.schedule();
+    if (released) {
+      this.notifyWorkspaceWaiters();
+      this.schedule();
+    }
   }
   private waitClientReady(ownerId: string | undefined, waitClient: string): boolean {
     if (!ownerId) return false;
@@ -1502,6 +1626,25 @@ export class Employee {
       totalFinishedTasks: page.totalFinishedTasks,
       hasMoreFinishedTasks: page.hasMoreFinishedTasks,
     };
+  }
+  /** Lightweight taskbar probe: active/scheduled tasks (via employeeTickTasks) + latest ended task, avoiding full history loads. */
+  async taskbarTasks(): Promise<Task[]> {
+    const tickRows = await this.store.employeeTickTasks(this.employeeId);
+    const tasks: Task[] = tickRows.map((row) => JSON.parse(row.data));
+    const seen = new Set(tasks.map((task) => task.id));
+    const endedRows = (await this.store.all(
+      "SELECT id,data FROM employee_tasks WHERE employee=? AND active=0 ORDER BY created DESC,seq DESC LIMIT 5",
+      this.employeeId,
+    )) as { id: string; data: string }[];
+    for (const row of endedRows) {
+      if (seen.has(row.id)) continue;
+      const task = JSON.parse(row.data) as Task;
+      if (ended(task.status) && task.finishedAt) {
+        tasks.push(task);
+        break;
+      }
+    }
+    return tasks;
   }
   /** The employee record without its tasks and runs, for callers that need neither. */
   async profile(): Promise<EmployeeProfile> {
@@ -1721,6 +1864,68 @@ export class Employee {
     });
     // After the outermost commit: listeners and the scheduler must see committed state, outside the caller's transaction.
     this.store.afterCommit(() => { void this.emitChanged(); this.schedule(); });
+    return result;
+  }
+  /** Targeted single-task read-modify-write without loading/diffing all historical tasks or runs under Db.writer. */
+  async updateTask<T>(
+    taskId: string,
+    fn: (task: Task) => T | Promise<T>,
+    opts?: UpdateTaskOptions,
+  ): Promise<T> {
+    assert(!this.deleting, "Employee is being deleted");
+    let changed = false;
+    let shouldSchedule = false;
+    let shouldNotify = false;
+    const result = await this.store.transaction(async () => {
+      const row = await this.store.employeeTask(taskId);
+      assert(row && row.employee === this.employeeId, "Task not found");
+      const task = row.task as Task;
+      const before = JSON.stringify(task);
+      const prevStatus = task.status;
+      const prevNextCheckAt = task.nextCheckAt;
+      const prevWorkspaceWait = Boolean(task.workspaceWait);
+      const prevBackgroundWait = Boolean(task.backgroundWait);
+      const prevQuantumYield = Boolean(task.quantumYield);
+      const prevBackoffYield = Boolean(task.backoffYield);
+      const value = await fn(task);
+      const after = JSON.stringify(task);
+      if (after !== before) {
+        changed = true;
+        await this.store.putEmployeeTask(this.employeeId, task.id, !ended(task.status), task.createdAt || Date.now(), after, {
+          status: typeof task.status === "string" ? task.status : "",
+          groupId: typeof task.group?.groupId === "string" ? task.group.groupId : null,
+          chainId: typeof task.chainId === "string" ? task.chainId : null,
+          hasSchedule: Boolean(task.schedule),
+        });
+        const statusChanged = task.status !== prevStatus;
+        if (statusChanged && taskTabsFinished(task.status)) {
+          this.store.afterCommit(() => this.runtime.taskFinished?.(task.id));
+        }
+        if (statusChanged && task.group?.groupId) {
+          const gid = task.group.groupId;
+          this.store.afterCommit(() => this.runtime.groups?.changed(gid));
+        }
+        const enteredSchedulable = statusChanged && ["queued", "deferred", "recovering"].includes(task.status);
+        shouldSchedule = opts?.schedule === true || enteredSchedulable || (
+          opts?.schedule === undefined && (
+            statusChanged ||
+            task.nextCheckAt !== prevNextCheckAt ||
+            Boolean(task.workspaceWait) !== prevWorkspaceWait ||
+            Boolean(task.backgroundWait) !== prevBackgroundWait ||
+            Boolean(task.quantumYield) !== prevQuantumYield ||
+            Boolean(task.backoffYield) !== prevBackoffYield
+          )
+        );
+        shouldNotify = opts?.notify ?? true;
+      }
+      return value;
+    });
+    if (changed && (shouldNotify || shouldSchedule)) {
+      this.store.afterCommit(() => {
+        if (shouldNotify) void this.emitChanged();
+        if (shouldSchedule) this.schedule();
+      });
+    }
     return result;
   }
   /** When start()/tick() exhausts recovery and moves a task to waiting directly, settle its interrupted session and notify user/chat. */
@@ -2027,6 +2232,16 @@ export class Employee {
   authorize(s: EmployeeState, caller: string, a: Obj) {
     if (!caller) return undefined;
     const t = this.task(s, caller);
+    return this.authorizeLoadedTask(t, caller, a);
+  }
+  /** Authorize a single task action without loading all historical tasks or runs. */
+  async authorizeTask(caller: string, a: Obj): Promise<Task | undefined> {
+    if (!caller) return undefined;
+    const t = await this.findTask(caller);
+    assert(t, "Task not found");
+    return this.authorizeLoadedTask(t, caller, a);
+  }
+  private authorizeLoadedTask(t: Task, caller: string, a: Obj) {
     const action = a.action;
     const allowedWhileWorkspaceWait = t.status === "queued" && !!t.workspaceWait && (action === "vault_list" || action === "vault_get");
     assert(
@@ -2087,8 +2302,7 @@ export class Employee {
         typeof a.text === "string" && [...a.text].length <= 8000,
         "text exceeds 8000",
       );
-    const initial = await this.state(),
-      current = this.authorize(initial, caller, a);
+    const current = await this.authorizeTask(caller, a);
     if (action.startsWith("vault_")) {
       if (action === "vault_list")
         return { value: { entries: await this.vault.list(), tip: VAULT_USAGE } };
@@ -2112,9 +2326,474 @@ export class Employee {
       pendingTell: { session: string; message: Message; group?: Task["group"] } | undefined,
       refused: { taskId: string; needed: Obj } | undefined;
     const writtenDeliverables: Array<{ dir: string; ownerId?: string }> = [];
-    const workPrinciples = ["list", "complete"].includes(action) ? await getWorkPrinciples(this.store, initial.ownerId) : "";
+    const writtenPreviews: Array<{ id: string; dir: string; ownerId?: string }> = [];
+    const cleanupStaged = async () => {
+      for (const item of writtenDeliverables.splice(0)) {
+        await this.store.files.remove(item.dir, item.ownerId).catch(() => {});
+      }
+      for (const item of writtenPreviews.splice(0)) {
+        await this.store.files.remove(item.dir, item.ownerId).catch(() => {});
+        await this.store.remove("preview", item.id).catch(() => {});
+      }
+    };
+    const profileSnapshot = ["list", "complete", "progress"].includes(action) ? await this.profile() : undefined;
+    const workPrinciples = ["list", "complete"].includes(action) ? await getWorkPrinciples(this.store, profileSnapshot!.ownerId) : "";
     const principlesText = (sInstruction: unknown) => effectiveWorkPrinciples(workPrinciples, sInstruction);
-    const value = await this.update(async (s) => {
+    type StagedComplete = {
+      expectedRevision: number;
+      expectedPlanRevision: number;
+      summaryRaw: string;
+      evidenceRaw: string;
+      deliverableRaw: string;
+      summary: string;
+      completion: string;
+      deliverable: string;
+      deliverableFiles?: FileRef[];
+      preview?: PreviewRef;
+    };
+    type StagedStepOutput = {
+      expectedRevision: number;
+      step: number;
+      label: string;
+      session: string;
+      ref: number;
+      text: string;
+      fingerprint: string;
+      duplicate?: { ref: number; preview?: PreviewRef };
+      files: FileRef[];
+      preview?: PreviewRef;
+    };
+    let stagedComplete: StagedComplete | undefined;
+    let stagedStepOutput: StagedStepOutput | undefined;
+    let stagedCommitted = false;
+    try {
+      if (action === "complete") {
+        assert(current && current.side !== "computer", "Complete requires the main task session");
+        const content = String(a.text || "").trim();
+        const run = this.busy.get(current.id);
+        if (!current.supplementPending) {
+          const since = current.deliveries?.at(-1)?.finishedAt || 0;
+          const scope = () => JSON.stringify([current.revision, current.planRevision, current.plan, current.outlineReferences, current.workSession,
+            since, current.text, current.answer, current.approvedPartial, principlesText(profileSnapshot!.instruction)]);
+          const retry = a.outlineReviewRetry !== undefined;
+          const draft = retry ? run?.outlineDraft : undefined;
+          const retryValid = !retry || (!!draft && draft.token === a.outlineReviewRetry && draft.scope === scope());
+          if (retryValid) {
+            const unfinished = unfinishedSteps(current.plan);
+            const references = outlineSteps(current, unfinished);
+            const evidence = draft?.evidence ?? content;
+            const summary = draft ? draft.summary : a.summary;
+            const deliverableRef = draft ? draft.deliverableRef : a.deliverableRef;
+            const files = draft ? draft.files : (stepFiles.length ? stepFiles : undefined);
+            const collectedPreview = draft ? draft.preview : preview;
+            const pending = planUnresolved(current.plan);
+            const sessionRows = current.workSession ? (await this.store.sharedMessages(current.workSession)).rows : [];
+            const stepOutputs = (current.stepOutputs || []).filter((output: Obj) => output.session === current.workSession);
+            const excludeAuto = stepOutputs.map((output: Obj) => output.ref);
+            const planOk = this.planOptional(current) || (!!current.plan?.length && !pending.length && (current.planRevision || 0) === (current.revision || 0));
+            const length = typeof summary === "string" ? [...summary].length : 0;
+            const summaryValid = summary === undefined || (typeof summary === "string" && !!summary.trim() && length <= 400);
+            const cited = evidence && planOk
+              ? resolveDeliverable(sessionRows, deliverableRef, { since, confirmEmpty: current.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs })
+              : { error: "skip", texts: [] as string[], refs: [] as number[] };
+            const stepRefs = draft ? draft.missing : references;
+            let outlineValid = true;
+            let additions: Obj[] = [];
+            if (a.outlineReview !== undefined) {
+              if (!Array.isArray(a.outlineReview) || !a.outlineReview.length || a.outlineReview.length > 100) outlineValid = false;
+              else {
+                for (const item of a.outlineReview) {
+                  if (item && item.changedStep !== undefined) {
+                    const { changedStep, ...fields } = item;
+                    if (fields.requirement !== undefined || !Number.isSafeInteger(changedStep) || changedStep < 1 || changedStep > stepRefs.length) {
+                      outlineValid = false;
+                      break;
+                    }
+                    additions.push({ ...fields, requirement: stepRefs[changedStep - 1] });
+                  } else additions.push(item);
+                }
+              }
+            }
+            const review = draft ? [...draft.review, ...additions] : (a.outlineReview !== undefined ? additions : undefined);
+            if (outlineValid && review !== undefined) {
+              const validItems = Array.isArray(review) && review.length > 0 && review.length <= 100 && review.every((item: Obj) =>
+                item && item.changedStep === undefined && typeof item.requirement === "string" && item.requirement.trim() && item.requirement.length <= 500 &&
+                ["met", "not_applicable", "unmet"].includes(item.status) &&
+                typeof item.evidence === "string" && item.evidence.trim() && item.evidence.length <= 2000);
+              if (!validItems || review.reduce((size: number, item: Obj) => size + item.requirement.length + item.evidence.length, 0) > 32000 ||
+                (draft && !additions.every((item) => draft.missing.includes(item.requirement.trim())))) {
+                outlineValid = false;
+              }
+            }
+            const needsReview = (current.outlineReviewRequired || unfinished.length > 0) && !review;
+            const unchecked = references.filter((reference) => !(review || []).some((item: Obj) => item.requirement.trim() === reference));
+            const currentToolSeq = latestSubstantiveToolSeq(sessionRows);
+            const priorUnmetSet =
+              Array.isArray(current.lastUnmet) && current.lastUnmet.length > 0 &&
+              current.lastUnmetGuard &&
+              current.lastUnmetGuard.revision === (current.revision || 0) &&
+              currentToolSeq <= (current.lastUnmetGuard.toolSeq || 0)
+                ? new Set(current.lastUnmet.map((step: Obj) => (typeof step?.content === "string" ? step.content.trim() : "")).filter(Boolean))
+                : undefined;
+            const unmet = (review || []).flatMap((item: Obj, index: number) => {
+              const req = typeof item.requirement === "string" ? item.requirement.trim() : "";
+              if (item.status === "unmet" || (item.status === "not_applicable" && priorUnmetSet?.has(req))) {
+                return [{ index: index + 1, content: item.requirement }];
+              }
+              return [];
+            });
+            const accepted = unmet.length > 0 && matchesApprovedPartial(current, unmet);
+            const readyToStage = Boolean(evidence && planOk && summaryValid && !cited.error && outlineValid && !needsReview && !unchecked.length && (!unmet.length || accepted));
+            if (readyToStage) {
+              const archive = { employeeId: this.employeeId, taskId: current.id, ownerId: profileSnapshot!.ownerId };
+              const summaryRaw = summary?.trim() || "";
+              const deliverableRaw = cited.texts.join("\n\n");
+              const [resolvedSummary, resolvedCompletion, resolvedDeliverable] = await Promise.all(
+                [summaryRaw, evidence, deliverableRaw].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
+              );
+              let stagedFiles: FileRef[] | undefined;
+              if (files?.length) {
+                const refs: FileRef[] = [];
+                const fileScope = {
+                  id: current.workSession || caller || current.id,
+                  cwd: current.cwd || profileSnapshot!.cwd || process.cwd(),
+                  employeeId: this.employeeId,
+                  taskId: current.id,
+                  ownerId: profileSnapshot!.ownerId,
+                  localAgent: current.execution?.localAgent,
+                } as Session;
+                for (const file of files) {
+                  const safeName = safeFileName(file.name);
+                  const token = id("del-");
+                  const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
+                  writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: profileSnapshot!.ownerId });
+                  refs.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
+                }
+                stagedFiles = refs;
+              }
+              let stagedPreview: PreviewRef | undefined;
+              if (collectedPreview) {
+                stagedPreview = await materializePreview(this.store, {
+                  employeeId: this.employeeId,
+                  taskId: current.id,
+                  ownerId: profileSnapshot!.ownerId || current.owner?.token || "",
+                  groupId: current.group?.groupId,
+                  collected: collectedPreview,
+                });
+                writtenPreviews.push({
+                  id: stagedPreview.id,
+                  dir: this.store.files.preview(this.employeeId, current.id, stagedPreview.id),
+                  ownerId: profileSnapshot!.ownerId,
+                });
+              }
+              stagedComplete = {
+                expectedRevision: current.revision || 0,
+                expectedPlanRevision: current.planRevision || 0,
+                summaryRaw,
+                evidenceRaw: evidence,
+                deliverableRaw,
+                summary: resolvedSummary,
+                completion: resolvedCompletion,
+                deliverable: resolvedDeliverable,
+                deliverableFiles: stagedFiles,
+                preview: stagedPreview,
+              };
+            }
+          }
+        }
+      } else if (action === "progress" && a.stepOutput !== undefined) {
+        assert(current, "Action requires a running task");
+        const content = String(a.text || "").trim();
+        assert(content, "text required");
+        assert([...content].length <= 400, "task_progress.message is at most 400 chars");
+        if (a.title !== undefined) cleanTaskTitleArg(a.title);
+        if (a.chainTitle !== undefined) cleanChainTitleArg(a.chainTitle);
+        const effectivePlan: Obj[] = a.plan || current.plan || [];
+        if (a.plan) {
+          assert(Array.isArray(a.plan) && a.plan.length >= 1 && a.plan.length <= 50, "Plan needs 1–50 steps");
+          let size = 0;
+          for (const step of a.plan) {
+            assert(
+              typeof step.content === "string" &&
+                step.content.trim() &&
+                step.content.length <= 500 &&
+                ["pending", "in_progress", "completed", "failed", "blocked", "cancelled"].includes(step.status),
+              "Invalid plan step",
+            );
+            size += step.content.length;
+            if (
+              step.status === "completed" &&
+              /(验证码|访问码|otp|2fa|mfa|one[\s-]?time)/i.test(step.content) &&
+              /(无法|受阻|跳过|降级|截图取证|未做现网|无法获取)/i.test(step.content)
+            ) {
+              assert(false, "验证码/访问码等用户凭据步骤不能标 completed；请先 task_ask_user 请求验证码并等待，用户明确放弃后再标 cancelled");
+            }
+          }
+          assert(size <= 8000, "Plan exceeds 8000 characters");
+        }
+        const output = a.stepOutput;
+        assert(output && typeof output === "object" && !Array.isArray(output) && Number.isSafeInteger(output.step) && output.step > 0 && output.step <= effectivePlan.length, "stepOutput.step 必须是当前计划的有效步骤序号");
+        assert(output.ref === undefined || (Number.isSafeInteger(output.ref) && output.ref > 0), "stepOutput.ref 必须是正文消息编号");
+        assert(output.text === undefined || (typeof output.text === "string" && output.text.trim() && [...output.text].length <= 64000), "步骤产物文本需要 1–64000 字");
+        assert(output.ref === undefined || output.text === undefined, "stepOutput.text 和 ref 只能选一个：已有完整产物文本就保留 text、删掉 ref；引用已写出的正文才用 ref。只报进度请省略整个 stepOutput。");
+        assert((output.paths === undefined && !stepFiles.length) || (Array.isArray(output.paths) && output.paths.length === stepFiles.length && stepFiles.length > 0), "步骤产物文件未准备好");
+        assert((output.preview === undefined && !preview) || (output.preview !== undefined && !!preview), "静态预览产物未准备好");
+        const session = this.busy.get(current.id)?.session || (current.side === "computer" ? current.computerSession : current.workSession);
+        assert(session && (session === current.workSession || session === current.computerSession), "当前任务会话不可用，未保存步骤产物");
+        const source = await this.store.lastMessage(session, "assistant");
+        let body = output.ref ? await this.store.message(session, output.ref) : undefined;
+        if (output.ref && body?.role === "tool") {
+          const ref = toolTextRef(body);
+          body = ref ? await this.store.message(session, ref) : undefined;
+        }
+        if (output.ref) assert(authored(body), "步骤产物需要本任务会话中模型写出的非空正文；不要猜 ref。可用回执中的 textRef，或删掉 ref 并用 text 提交完整产物。只报进度请省略整个 stepOutput。");
+        else assert(source?.calls?.some((call) => call.name === "task_progress" && call.arguments?.stepOutput?.step === output.step), "未指定 ref 时，步骤产物必须与本次 task_progress 在同一条回复");
+        const rawText = output.text ?? body?.text ?? "";
+        assert([...rawText].length <= 64000, "步骤产物正文最多 64000 字，请分开提交");
+        assert(rawText.trim() || stepFiles.length || preview, "步骤产物需要非空文本、文件或静态预览：只更新进度请省略 stepOutput；要交产物请填写 text、paths、preview 或正文 ref。");
+        // External file I/O runs OUTSIDE store.transaction so Db.writer is never blocked by disk writes.
+        const text = await this.store.files.resolveTaskScreenshots({ employeeId: this.employeeId, taskId: current.id, ownerId: profileSnapshot!.ownerId }, rawText);
+        const ref = output.ref ? body!.seq! : source!.seq!;
+        const label = effectivePlan[output.step - 1].content;
+        const fingerprint = createHash("sha256").update(JSON.stringify([
+          text,
+          ...stepFiles.map((file) => [file.name, createHash("sha256").update(file.data).digest("hex")]),
+          ...(preview ? [[preview.title, preview.entry, preview.files.map((f) => [f.relPath, createHash("sha256").update(f.data).digest("hex")])]] : []),
+        ])).digest("hex");
+        const existingOutputs: Obj[] = current.stepOutputs || [];
+        const preDuplicate = existingOutputs.find((item) => item.session === session && item.step === output.step && item.label === label &&
+          (item.fingerprint === fingerprint || (!item.fingerprint && !stepFiles.length && !preview && !item.files?.length && !item.preview && item.text === text)));
+        const files: FileRef[] = [];
+        let previewRef: PreviewRef | undefined = preDuplicate?.preview;
+        if (!preDuplicate) {
+          assert(existingOutputs.length < 50, "一个任务最多保存 50 条步骤产物");
+          const fileScope = {
+            id: session || current.workSession || current.id,
+            cwd: current.cwd || profileSnapshot!.cwd || process.cwd(),
+            employeeId: this.employeeId,
+            taskId: current.id,
+            ownerId: profileSnapshot!.ownerId,
+            localAgent: current.execution?.localAgent,
+          } as Session;
+          for (const file of stepFiles) {
+            const safeName = safeFileName(file.name);
+            const token = id("step-");
+            const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
+            writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: profileSnapshot!.ownerId });
+            files.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
+          }
+          if (preview) {
+            previewRef = await materializePreview(this.store, {
+              employeeId: this.employeeId,
+              taskId: current.id,
+              ownerId: profileSnapshot!.ownerId || current.owner?.token || "",
+              groupId: current.group?.groupId,
+              collected: preview,
+            });
+            writtenPreviews.push({
+              id: previewRef.id,
+              dir: this.store.files.preview(this.employeeId, current.id, previewRef.id),
+              ownerId: profileSnapshot!.ownerId,
+            });
+          }
+        }
+        stagedStepOutput = {
+          expectedRevision: current.revision || 0,
+          step: output.step,
+          label,
+          session,
+          ref,
+          text,
+          fingerprint,
+          ...(preDuplicate ? { duplicate: { ref: preDuplicate.ref, preview: preDuplicate.preview } } : {}),
+          files,
+          preview: previewRef,
+        };
+      }
+      const applyProgress = async (t: Task, ownerId: string, chatSession: string | undefined, syncChain?: (title: unknown) => void) => {
+        const now = Date.now();
+        const content = String(a.text || "").trim();
+        assert(content, "text required");
+        const prevPlanRows: Obj[] = Array.isArray(t.plan) ? t.plan : [];
+        const prevPlan = JSON.stringify(prevPlanRows);
+        const prevPlanRevision = t.planRevision;
+        assert([...content].length <= 400, "task_progress.message is at most 400 chars");
+        if (a.title !== undefined) t.title = cleanTaskTitleArg(a.title);
+        if (a.chainTitle !== undefined) syncChain?.(a.chainTitle);
+        if (a.plan) {
+          assert(
+            Array.isArray(a.plan) &&
+              a.plan.length >= 1 &&
+              a.plan.length <= 50,
+            "Plan needs 1–50 steps",
+          );
+          let size = 0;
+          for (const step of a.plan) {
+            assert(
+              typeof step.content === "string" &&
+                step.content.trim() &&
+                step.content.length <= 500 &&
+                [
+                  "pending",
+                  "in_progress",
+                  "completed",
+                  "failed",
+                  "blocked",
+                  "cancelled",
+                ].includes(step.status),
+              "Invalid plan step",
+            );
+            size += step.content.length;
+          }
+          assert(size <= 8000, "Plan exceeds 8000 characters");
+          const next = a.plan.map((step: Obj) => step.content.trim());
+          if (!Array.isArray(t.baselinePlan) || !t.baselinePlan.length) {
+            t.baselinePlan = t.plan?.length ? t.plan.map((step: Obj) => step.content.trim()) : [...next];
+          }
+          const remaining = [...next];
+          const missing = (t.baselinePlan as string[]).filter((step) => {
+            let index = remaining.indexOf(step);
+            if (index < 0) {
+              const norm = stripCompleteActionSuffix(step);
+              if (norm && norm !== step) {
+                index = remaining.findIndex((cand) => stripCompleteActionSuffix(cand) === norm);
+              }
+            }
+            if (index < 0) return true;
+            remaining.splice(index, 1);
+            return false;
+          });
+          if (missing.length) {
+            t.outlineReviewRequired = true;
+            t.outlineReferences = [...new Set(missing)].slice(-50);
+          } else {
+            delete t.outlineReviewRequired;
+            delete t.outlineReferences;
+            // Purely additive plan updates expand the committed baseline without accumulating intermediate wording drafts.
+            if (remaining.length) t.baselinePlan = [...next];
+          }
+          const run = this.busy.get(t.id);
+          if (run?.outlineDraft && JSON.stringify(t.plan) !== JSON.stringify(a.plan)) delete run.outlineDraft;
+          t.plan = a.plan;
+          t.planRevision = t.revision || 0;
+          for (const step of a.plan) {
+            if (
+              step.status === "completed" &&
+              /(验证码|访问码|otp|2fa|mfa|one[\s-]?time)/i.test(step.content) &&
+              /(无法|受阻|跳过|降级|截图取证|未做现网|无法获取)/i.test(step.content)
+            ) {
+              assert(false, "验证码/访问码等用户凭据步骤不能标 completed；请先 task_ask_user 请求验证码并等待，用户明确放弃后再标 cancelled");
+            }
+          }
+        }
+        t.progress ??= [];
+        t.progress.push({ at: now, text: content });
+        t.progress = t.progress.slice(-50);
+        if ((a.plan && JSON.stringify(t.plan || []) !== prevPlan) || a.stepOutput !== undefined) {
+          delete t.waitStreak;
+        }
+        if (!t.schedule?.repeat && t.checkpoint) {
+          delete t.checkpoint;
+        }
+        const reviewHint = a.plan && !planUnresolved(t.plan).length && (t.outlineReviewRequired || unfinishedSteps(t.plan).length)
+          ? { outlineReviewRequired: true, changedSteps: outlineSteps(t) }
+          : {};
+        // After a failed task_complete (bad deliverableRefs), block no-progress progress loops.
+        if (t.deliverableNeeded && !a.stepOutput && !planUnresolved(t.plan).length && t.plan?.length &&
+          JSON.stringify(t.plan || []) === prevPlan && prevPlanRevision === t.planRevision) {
+          const rows = t.workSession ? (await this.store.sharedMessages(t.workSession)).rows : [];
+          const { list } = candidateList(rows);
+          const refs = (Array.isArray(t.deliverableNeeded.suggested) ? t.deliverableNeeded.suggested : [])
+            .filter((n: unknown): n is number => Number.isSafeInteger(n));
+          return {
+            ok: false,
+            error: `请用 task_complete 收口，deliverableRefs:[${refs.join(",") || "…"}]（正文消息编号，不要填工具回执序号；回执 textRef 才是正文）。禁止无新进展地重复 task_progress。可引用：${list}`,
+          };
+        }
+        if (a.stepOutput !== undefined) {
+          const staged = stagedStepOutput!;
+          // Re-verify revision atomically inside the short commit tx before attaching externally staged files/preview.
+          assert((t.revision || 0) === staged.expectedRevision, "Task revision changed while staging step output; retry task_progress against the latest task state.");
+          assert(staged.step > 0 && staged.step <= (t.plan?.length || 0), "stepOutput.step 必须是当前计划的有效步骤序号");
+          const label = t.plan[staged.step - 1].content;
+          const outputs: Obj[] = t.stepOutputs ||= [];
+          const duplicate = outputs.find((item) => item.session === staged.session && item.step === staged.step && item.label === label &&
+            (item.fingerprint === staged.fingerprint || (!item.fingerprint && !stepFiles.length && !preview && !item.files?.length && !item.preview && item.text === staged.text)));
+          let previewRef: PreviewRef | undefined = duplicate?.preview ?? staged.preview;
+          if (!duplicate) {
+            assert(outputs.length < 50, "一个任务最多保存 50 条步骤产物");
+            const artifact = { step: staged.step, label, text: staged.text, ...(staged.files.length ? { files: staged.files } : {}), ...(previewRef ? { preview: previewRef } : {}) };
+            outputs.push({ ...artifact, session: staged.session, ref: staged.ref, fingerprint: staged.fingerprint, at: now });
+            if (chatSession || t.group) {
+              const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
+              // The artifact and its source-chat card must commit together.
+              await this.toChat(chatSession, t.group, { role: "assistant", text: content, quote, progress: true, stepOutput: artifact, tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
+            }
+            stagedCommitted = true;
+          }
+          const previewHint = previewRef
+            ? " previewUrl 为绑定用户登录态的平台鉴权沙盒预览地址，供已登录用户打开（勿用无登录态浏览器猜测域名访问）；若这是最终交付网页，请在 task_complete.preview 再次提交以挂为主交付产物。"
+            : "";
+          return { ok: true, stepOutput: { step: staged.step, ref: duplicate?.ref ?? staged.ref, duplicate: !!duplicate, ...(previewRef ? { previewUrl: previewRef.url } : {}) }, ...reviewHint,
+            next: (duplicate ? "相同产物已交付，本次未重复发送；继续剩余步骤，最终单独调用 task_complete。" : "Step output saved; continue the remaining work, then complete the task separately.") + previewHint };
+        }
+        const settled = !!t.plan?.length && !planUnresolved(t.plan).length;
+        let stepOutputHint = "";
+        if (a.plan && !settled) {
+          const publishedSteps = new Set((t.stepOutputs || []).map((item: Obj) => item?.step));
+          const newlyCompletedArtifact: number[] = [];
+          let latestNewlyCompleted = -1;
+          for (let i = 0; i < t.plan.length; i++) {
+            const step = t.plan[i];
+            if (step?.status !== "completed") continue;
+            const prev = prevPlanRows[i];
+            if (prev && prev.status === "completed" && prev.content === step.content) continue;
+            latestNewlyCompleted = i;
+            if (!publishedSteps.has(i + 1) && STEP_ARTIFACT_HINT.test(step.content)) newlyCompletedArtifact.push(i + 1);
+          }
+          const skippedArtifact: number[] = [];
+          if (latestNewlyCompleted > 0) {
+            for (let i = 0; i < latestNewlyCompleted; i++) {
+              const step = t.plan[i];
+              if (!step || (step.status !== "pending" && step.status !== "in_progress")) continue;
+              if (!publishedSteps.has(i + 1) && STEP_ARTIFACT_HINT.test(step.content)) skippedArtifact.push(i + 1);
+            }
+          }
+          if (newlyCompletedArtifact.length) {
+            stepOutputHint = ` 提醒：第 ${newlyCompletedArtifact.join("、")} 步已标为 completed 但尚未提交 stepOutput；若工作原则或任务要求该步骤产出独立报告/测试用例/文档，请立即补调 task_progress(stepOutput={ step, text }) 输出（含站内截图的 Markdown 报告用 text，勿只写本地 .md 文件拖到最终交付）。`;
+          } else if (skippedArtifact.length) {
+            stepOutputHint = ` 提醒：更早的第 ${skippedArtifact.join("、")} 步尚未通过 stepOutput 输出阶段产物，而后续步骤已标为 completed；请尽快完成并用 task_progress(stepOutput={ step, text }) 输出，勿拖到最终交付。`;
+          }
+        }
+        const nextHint = settled
+          ? (reviewHint.outlineReviewRequired
+            ? "所有计划步骤已结束。请直接单独调用 task_complete 交付，并用 outlineReview（可用 changedStep 序号）核对 changedSteps，不要再重复调用 task_progress。"
+            : "所有计划步骤已结束。请直接单独调用 task_complete 交付，不要再重复调用 task_progress。")
+          : `Continue the current step${stepOutputHint}`;
+        if (a.tellUser !== true) return { ok: true, toldUser: false, ...reviewHint, next: nextHint };
+        // Key milestones only; progress is saved either way. Ordinary progress has no task card;
+        // waiting/approval and final delivery attach the bound task (see complete()).
+        const told: number[] = t.toldUserAt || [];
+        const skipped = !chatSession && !t.group ? "没有沟通会话"
+          : told.length >= TELL_USER_MAX ? `本任务已告知 ${TELL_USER_MAX} 次，不再发送`
+          : "";
+        if (skipped) return { ok: true, toldUser: false, tellUserSkipped: skipped, ...reviewHint, next: settled ? nextHint : `Progress saved; continue the current step${stepOutputHint}` };
+        t.toldUserAt = [...told, now];
+        const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
+        pendingTell = { session: chatSession || "", message: { role: "assistant", text: content, quote, progress: true, topicTaskId: t.group ? t.id : undefined }, group: t.group };
+        return { ok: true, toldUser: true, ...reviewHint, next: nextHint };
+      };
+      // C3.1: single-task progress without chainTitle uses targeted updateTask (no full-history load or drain()).
+      const value = action === "progress" && a.chainTitle === undefined
+        ? await this.updateTask(
+            caller,
+            async (t) => {
+              this.authorizeLoadedTask(t, caller, a);
+              return await applyProgress(t, profileSnapshot!.ownerId, profileSnapshot!.chatSession);
+            },
+            { schedule: false, notify: true },
+          )
+        : await this.update(async (s) => {
           const t = caller ? this.authorize(s, caller, a) : undefined,
             now = Date.now(),
             content = String(a.text || "").trim(),
@@ -2506,10 +3185,30 @@ export class Employee {
               delete t.outlineReferences;
               t.baselinePlan = (t.plan || []).map((step: Obj) => step.content.trim());
               if (a.chainTitle !== undefined) this.syncChainTitle(s, t, a.chainTitle);
-              const archive = { employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId };
-              [t.summary, t.completion, t.deliverable] = await Promise.all(
-                [summary?.trim() || "", evidence, cited.texts.join("\n\n")].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
-              );
+              const rawSummary = summary?.trim() || "";
+              const rawDeliverable = cited.texts.join("\n\n");
+              if (stagedComplete) {
+                // Re-verify revision atomically inside the short commit tx before committing externally staged artifacts.
+                assert(
+                  (t.revision || 0) === stagedComplete.expectedRevision &&
+                  (t.planRevision || 0) === stagedComplete.expectedPlanRevision,
+                  "Task revision changed while staging deliverables; retry task_complete against the latest task state.",
+                );
+              }
+              const reuseStaged = !!stagedComplete &&
+                rawSummary === stagedComplete.summaryRaw &&
+                evidence === stagedComplete.evidenceRaw &&
+                rawDeliverable === stagedComplete.deliverableRaw;
+              if (reuseStaged) {
+                t.summary = stagedComplete!.summary;
+                t.completion = stagedComplete!.completion;
+                t.deliverable = stagedComplete!.deliverable;
+              } else {
+                const archive = { employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId };
+                [t.summary, t.completion, t.deliverable] = await Promise.all(
+                  [rawSummary, evidence, rawDeliverable].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
+                );
+              }
               t.completedRevision = t.revision || 0;
               t.deliverableRefs = cited.refs;
               delete t.deliverableNeeded;
@@ -2539,39 +3238,55 @@ export class Employee {
               }
               t.memorySuggestions = suggestions;
               pruneMemories(s.memories as MemoryRecord[], now);
-              if (files?.length) {
-                const refs: FileRef[] = [];
-                const fileScope = {
-                  id: t.workSession || caller || t.id,
-                  cwd: t.cwd || s.cwd || process.cwd(),
-                  employeeId: this.employeeId,
-                  taskId: t.id,
-                  ownerId: s.ownerId,
-                  localAgent: t.execution?.localAgent,
-                } as Session;
-                for (const file of files) {
-                  const safeName = safeFileName(file.name);
-                  const token = id("del-");
-                  const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
-                  writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: s.ownerId });
-                  refs.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
-                }
-                t.deliverableFiles = refs;
-              } else {
-                delete t.deliverableFiles;
-              }
               let previewRef: PreviewRef | undefined;
-              if (collectedPreview) {
-                previewRef = await materializePreview(this.store, {
-                  employeeId: this.employeeId,
-                  taskId: t.id,
-                  ownerId: s.ownerId || t.owner?.token || "",
-                  groupId: t.group?.groupId,
-                  collected: collectedPreview,
-                });
-                t.preview = previewRef;
+              if (reuseStaged) {
+                if (stagedComplete!.deliverableFiles?.length) t.deliverableFiles = stagedComplete!.deliverableFiles;
+                else delete t.deliverableFiles;
+                previewRef = stagedComplete!.preview;
+                if (previewRef) t.preview = previewRef;
+                else delete t.preview;
+                stagedCommitted = true;
               } else {
-                delete t.preview;
+                if (stagedComplete) await cleanupStaged();
+                if (files?.length) {
+                  const refs: FileRef[] = [];
+                  const fileScope = {
+                    id: t.workSession || caller || t.id,
+                    cwd: t.cwd || s.cwd || process.cwd(),
+                    employeeId: this.employeeId,
+                    taskId: t.id,
+                    ownerId: s.ownerId,
+                    localAgent: t.execution?.localAgent,
+                  } as Session;
+                  for (const file of files) {
+                    const safeName = safeFileName(file.name);
+                    const token = id("del-");
+                    const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
+                    writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: s.ownerId });
+                    refs.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
+                  }
+                  t.deliverableFiles = refs;
+                } else {
+                  delete t.deliverableFiles;
+                }
+                if (collectedPreview) {
+                  previewRef = await materializePreview(this.store, {
+                    employeeId: this.employeeId,
+                    taskId: t.id,
+                    ownerId: s.ownerId || t.owner?.token || "",
+                    groupId: t.group?.groupId,
+                    collected: collectedPreview,
+                  });
+                  writtenPreviews.push({
+                    id: previewRef.id,
+                    dir: this.store.files.preview(this.employeeId, t.id, previewRef.id),
+                    ownerId: s.ownerId,
+                  });
+                  t.preview = previewRef;
+                } else {
+                  delete t.preview;
+                }
+                stagedCommitted = true;
               }
               stop = true;
               return {
@@ -2590,221 +3305,7 @@ export class Employee {
               assert(t, "Action requires a running task");
               assert(content, "text required");
               if (action === "progress") {
-                const prevPlanRows: Obj[] = Array.isArray(t.plan) ? t.plan : [];
-                const prevPlan = JSON.stringify(prevPlanRows);
-                const prevPlanRevision = t.planRevision;
-                assert([...content].length <= 400, "task_progress.message is at most 400 chars");
-                if (a.title !== undefined) t.title = cleanTaskTitleArg(a.title);
-                if (a.chainTitle !== undefined) this.syncChainTitle(s, t, a.chainTitle);
-                if (a.plan) {
-                  assert(
-                    Array.isArray(a.plan) &&
-                      a.plan.length >= 1 &&
-                      a.plan.length <= 50,
-                    "Plan needs 1–50 steps",
-                  );
-                  let size = 0;
-                  for (const step of a.plan) {
-                    assert(
-                      typeof step.content === "string" &&
-                        step.content.trim() &&
-                        step.content.length <= 500 &&
-                        [
-                          "pending",
-                          "in_progress",
-                          "completed",
-                          "failed",
-                          "blocked",
-                          "cancelled",
-                        ].includes(step.status),
-                      "Invalid plan step",
-                    );
-                    size += step.content.length;
-                  }
-                  assert(size <= 8000, "Plan exceeds 8000 characters");
-                  const next = a.plan.map((step: Obj) => step.content.trim());
-                  if (!Array.isArray(t.baselinePlan) || !t.baselinePlan.length) {
-                    t.baselinePlan = t.plan?.length ? t.plan.map((step: Obj) => step.content.trim()) : [...next];
-                  }
-                  const remaining = [...next];
-                  const missing = (t.baselinePlan as string[]).filter((step) => {
-                    let index = remaining.indexOf(step);
-                    if (index < 0) {
-                      const norm = stripCompleteActionSuffix(step);
-                      if (norm && norm !== step) {
-                        index = remaining.findIndex((cand) => stripCompleteActionSuffix(cand) === norm);
-                      }
-                    }
-                    if (index < 0) return true;
-                    remaining.splice(index, 1);
-                    return false;
-                  });
-                  if (missing.length) {
-                    t.outlineReviewRequired = true;
-                    t.outlineReferences = [...new Set(missing)].slice(-50);
-                  } else {
-                    delete t.outlineReviewRequired;
-                    delete t.outlineReferences;
-                    // Purely additive plan updates expand the committed baseline without accumulating intermediate wording drafts.
-                    if (remaining.length) t.baselinePlan = [...next];
-                  }
-                  const run = this.busy.get(t.id);
-                  if (run?.outlineDraft && JSON.stringify(t.plan) !== JSON.stringify(a.plan)) delete run.outlineDraft;
-                  t.plan = a.plan;
-                  t.planRevision = t.revision || 0;
-                  for (const step of a.plan) {
-                    if (
-                      step.status === "completed" &&
-                      /(验证码|访问码|otp|2fa|mfa|one[\s-]?time)/i.test(step.content) &&
-                      /(无法|受阻|跳过|降级|截图取证|未做现网|无法获取)/i.test(step.content)
-                    ) {
-                      assert(false, "验证码/访问码等用户凭据步骤不能标 completed；请先 task_ask_user 请求验证码并等待，用户明确放弃后再标 cancelled");
-                    }
-                  }
-                }
-                t.progress ??= [];
-                t.progress.push({ at: now, text: content });
-                t.progress = t.progress.slice(-50);
-                if ((a.plan && JSON.stringify(t.plan || []) !== prevPlan) || a.stepOutput !== undefined) {
-                  delete t.waitStreak;
-                }
-                if (!t.schedule?.repeat && t.checkpoint) {
-                  delete t.checkpoint;
-                }
-                const reviewHint = a.plan && !planUnresolved(t.plan).length && (t.outlineReviewRequired || unfinishedSteps(t.plan).length)
-                  ? { outlineReviewRequired: true, changedSteps: outlineSteps(t) }
-                  : {};
-                // After a failed task_complete (bad deliverableRefs), block no-progress progress loops.
-                if (t.deliverableNeeded && !a.stepOutput && !planUnresolved(t.plan).length && t.plan?.length &&
-                  JSON.stringify(t.plan || []) === prevPlan && prevPlanRevision === t.planRevision) {
-                  const rows = t.workSession ? (await this.store.sharedMessages(t.workSession)).rows : [];
-                  const { list } = candidateList(rows);
-                  const refs = (Array.isArray(t.deliverableNeeded.suggested) ? t.deliverableNeeded.suggested : [])
-                    .filter((n: unknown): n is number => Number.isSafeInteger(n));
-                  return {
-                    ok: false,
-                    error: `请用 task_complete 收口，deliverableRefs:[${refs.join(",") || "…"}]（正文消息编号，不要填工具回执序号；回执 textRef 才是正文）。禁止无新进展地重复 task_progress。可引用：${list}`,
-                  };
-                }
-                if (a.stepOutput !== undefined) {
-                  const output = a.stepOutput;
-                  assert(output && typeof output === "object" && !Array.isArray(output) && Number.isSafeInteger(output.step) && output.step > 0 && output.step <= (t.plan?.length || 0), "stepOutput.step 必须是当前计划的有效步骤序号");
-                  assert(output.ref === undefined || (Number.isSafeInteger(output.ref) && output.ref > 0), "stepOutput.ref 必须是正文消息编号");
-                  assert(output.text === undefined || (typeof output.text === "string" && output.text.trim() && [...output.text].length <= 64000), "步骤产物文本需要 1–64000 字");
-                  assert(output.ref === undefined || output.text === undefined, "stepOutput.text 和 ref 只能选一个：已有完整产物文本就保留 text、删掉 ref；引用已写出的正文才用 ref。只报进度请省略整个 stepOutput。");
-                  assert((output.paths === undefined && !stepFiles.length) || (Array.isArray(output.paths) && output.paths.length === stepFiles.length && stepFiles.length > 0), "步骤产物文件未准备好");
-                  assert((output.preview === undefined && !preview) || (output.preview !== undefined && !!preview), "静态预览产物未准备好");
-                  const session = this.busy.get(t.id)?.session || (t.side === "computer" ? t.computerSession : t.workSession);
-                  assert(session && (session === t.workSession || session === t.computerSession), "当前任务会话不可用，未保存步骤产物");
-                  const source = await this.store.lastMessage(session, "assistant");
-                  let body = output.ref ? await this.store.message(session, output.ref) : undefined;
-                  if (output.ref && body?.role === "tool") {
-                    const ref = toolTextRef(body);
-                    body = ref ? await this.store.message(session, ref) : undefined;
-                  }
-                  if (output.ref) assert(authored(body), "步骤产物需要本任务会话中模型写出的非空正文；不要猜 ref。可用回执中的 textRef，或删掉 ref 并用 text 提交完整产物。只报进度请省略整个 stepOutput。");
-                  else assert(source?.calls?.some((call) => call.name === "task_progress" && call.arguments?.stepOutput?.step === output.step), "未指定 ref 时，步骤产物必须与本次 task_progress 在同一条回复");
-                  const rawText = output.text ?? body?.text ?? "";
-                  assert([...rawText].length <= 64000, "步骤产物正文最多 64000 字，请分开提交");
-                  assert(rawText.trim() || stepFiles.length || preview, "步骤产物需要非空文本、文件或静态预览：只更新进度请省略 stepOutput；要交产物请填写 text、paths、preview 或正文 ref。");
-                  const text = await this.store.files.resolveTaskScreenshots({ employeeId: this.employeeId, taskId: t.id, ownerId: s.ownerId }, rawText);
-                  const ref = output.ref ? body!.seq! : source!.seq!;
-                  const label = t.plan[output.step - 1].content;
-                  const fingerprint = createHash("sha256").update(JSON.stringify([
-                    text,
-                    ...stepFiles.map((file) => [file.name, createHash("sha256").update(file.data).digest("hex")]),
-                    ...(preview ? [[preview.title, preview.entry, preview.files.map((f) => [f.relPath, createHash("sha256").update(f.data).digest("hex")])]] : []),
-                  ])).digest("hex");
-                  const outputs: Obj[] = t.stepOutputs ||= [];
-                  const duplicate = outputs.find((item) => item.session === session && item.step === output.step && item.label === label &&
-                    (item.fingerprint === fingerprint || (!item.fingerprint && !stepFiles.length && !preview && !item.files?.length && !item.preview && item.text === text)));
-                  let previewRef: PreviewRef | undefined = duplicate?.preview;
-                  if (!duplicate) {
-                    assert(outputs.length < 50, "一个任务最多保存 50 条步骤产物");
-                    const files: FileRef[] = [];
-                    const fileScope = {
-                      id: session || t.workSession || t.id,
-                      cwd: t.cwd || s.cwd || process.cwd(),
-                      employeeId: this.employeeId,
-                      taskId: t.id,
-                      ownerId: s.ownerId,
-                      localAgent: t.execution?.localAgent,
-                    } as Session;
-                    for (const file of stepFiles) {
-                      const safeName = safeFileName(file.name);
-                      const token = id("step-");
-                      const path = await this.store.files.write(fileScope, join("deliverables", token, safeName), file.data);
-                      writtenDeliverables.push({ dir: join(this.store.files.dir(fileScope), "deliverables", token), ownerId: s.ownerId });
-                      files.push({ name: safeName, mime: "application/octet-stream", size: file.data.length, path, url: this.store.files.url(path) });
-                    }
-                    if (preview) {
-                      previewRef = await materializePreview(this.store, {
-                        employeeId: this.employeeId,
-                        taskId: t.id,
-                        ownerId: s.ownerId || t.owner?.token || "",
-                        groupId: t.group?.groupId,
-                        collected: preview,
-                      });
-                    }
-                    const artifact = { step: output.step, label, text, ...(files.length ? { files } : {}), ...(previewRef ? { preview: previewRef } : {}) };
-                    outputs.push({ ...artifact, session, ref, fingerprint, at: now });
-                    if (s.chatSession || t.group) {
-                      const quote = !t.group && t.chatSource?.session === s.chatSession && await this.store.message(s.chatSession!, t.chatSource.seq) ? await this.store.quote(s.chatSession!, t.chatSource.seq) : undefined;
-                      // The artifact and its source-chat card must commit together.
-                      await this.toChat(s.chatSession, t.group, { role: "assistant", text: content, quote, progress: true, stepOutput: artifact, tasks: [{ id: t.id, title: t.title || t.text.slice(0, 80), status: t.status }] }, false);
-                    }
-                  }
-                  const previewHint = previewRef
-                    ? " previewUrl 为绑定用户登录态的平台鉴权沙盒预览地址，供已登录用户打开（勿用无登录态浏览器猜测域名访问）；若这是最终交付网页，请在 task_complete.preview 再次提交以挂为主交付产物。"
-                    : "";
-                  return { ok: true, stepOutput: { step: output.step, ref: duplicate?.ref ?? ref, duplicate: !!duplicate, ...(previewRef ? { previewUrl: previewRef.url } : {}) }, ...reviewHint,
-                    next: (duplicate ? "相同产物已交付，本次未重复发送；继续剩余步骤，最终单独调用 task_complete。" : "Step output saved; continue the remaining work, then complete the task separately.") + previewHint };
-                }
-                const settled = !!t.plan?.length && !planUnresolved(t.plan).length;
-                let stepOutputHint = "";
-                if (a.plan && !settled) {
-                  const publishedSteps = new Set((t.stepOutputs || []).map((item: Obj) => item?.step));
-                  const newlyCompletedArtifact: number[] = [];
-                  let latestNewlyCompleted = -1;
-                  for (let i = 0; i < t.plan.length; i++) {
-                    const step = t.plan[i];
-                    if (step?.status !== "completed") continue;
-                    const prev = prevPlanRows[i];
-                    if (prev && prev.status === "completed" && prev.content === step.content) continue;
-                    latestNewlyCompleted = i;
-                    if (!publishedSteps.has(i + 1) && STEP_ARTIFACT_HINT.test(step.content)) newlyCompletedArtifact.push(i + 1);
-                  }
-                  const skippedArtifact: number[] = [];
-                  if (latestNewlyCompleted > 0) {
-                    for (let i = 0; i < latestNewlyCompleted; i++) {
-                      const step = t.plan[i];
-                      if (!step || (step.status !== "pending" && step.status !== "in_progress")) continue;
-                      if (!publishedSteps.has(i + 1) && STEP_ARTIFACT_HINT.test(step.content)) skippedArtifact.push(i + 1);
-                    }
-                  }
-                  if (newlyCompletedArtifact.length) {
-                    stepOutputHint = ` 提醒：第 ${newlyCompletedArtifact.join("、")} 步已标为 completed 但尚未提交 stepOutput；若工作原则或任务要求该步骤产出独立报告/测试用例/文档，请立即补调 task_progress(stepOutput={ step, text }) 输出（含站内截图的 Markdown 报告用 text，勿只写本地 .md 文件拖到最终交付）。`;
-                  } else if (skippedArtifact.length) {
-                    stepOutputHint = ` 提醒：更早的第 ${skippedArtifact.join("、")} 步尚未通过 stepOutput 输出阶段产物，而后续步骤已标为 completed；请尽快完成并用 task_progress(stepOutput={ step, text }) 输出，勿拖到最终交付。`;
-                  }
-                }
-                const nextHint = settled
-                  ? (reviewHint.outlineReviewRequired
-                    ? "所有计划步骤已结束。请直接单独调用 task_complete 交付，并用 outlineReview（可用 changedStep 序号）核对 changedSteps，不要再重复调用 task_progress。"
-                    : "所有计划步骤已结束。请直接单独调用 task_complete 交付，不要再重复调用 task_progress。")
-                  : `Continue the current step${stepOutputHint}`;
-                if (a.tellUser !== true) return { ok: true, toldUser: false, ...reviewHint, next: nextHint };
-                // Key milestones only; progress is saved either way. Ordinary progress has no task card;
-                // waiting/approval and final delivery attach the bound task (see complete()).
-                const told: number[] = t.toldUserAt || [];
-                const skipped = !s.chatSession && !t.group ? "没有沟通会话"
-                  : told.length >= TELL_USER_MAX ? `本任务已告知 ${TELL_USER_MAX} 次，不再发送`
-                  : "";
-                if (skipped) return { ok: true, toldUser: false, tellUserSkipped: skipped, ...reviewHint, next: settled ? nextHint : `Progress saved; continue the current step${stepOutputHint}` };
-                t.toldUserAt = [...told, now];
-                const quote = !t.group && t.chatSource?.session === s.chatSession && await this.store.message(s.chatSession!, t.chatSource.seq) ? await this.store.quote(s.chatSession!, t.chatSource.seq) : undefined;
-                pendingTell = { session: s.chatSession || "", message: { role: "assistant", text: content, quote, progress: true, topicTaskId: t.group ? t.id : undefined }, group: t.group };
-                return { ok: true, toldUser: true, ...reviewHint, next: nextHint };
+                return await applyProgress(t, s.ownerId, s.chatSession, (title) => this.syncChainTitle(s, t, title));
               }
               if (action === "ask") {
                 this.clearRecovery(t);
@@ -2955,26 +3456,26 @@ export class Employee {
             default:
               throw Error("Unknown employee action " + action);
           }
-        }).catch(async (e) => {
-          for (const item of writtenDeliverables) {
-            await this.store.files.remove(item.dir, item.ownerId).catch(() => {});
-          }
-          if (refused) {
-            const { taskId, needed } = refused;
-            await this.update((s) => { const t = s.tasks.find((t) => t.id === taskId); if (t) t.deliverableNeeded = needed; });
-          }
-          throw e;
         });
-    if (pendingTell) {
-      const tell = pendingTell as { session: string; message: Message; group?: Task["group"] };
-      await this.toChat(tell.session, tell.group, tell.message, false);
+      if (!stagedCommitted) await cleanupStaged();
+      if (pendingTell) {
+        const tell = pendingTell as { session: string; message: Message; group?: Task["group"] };
+        await this.toChat(tell.session, tell.group, tell.message, false);
+      }
+      if (caller && value && typeof value === "object" && !Array.isArray(value)) {
+        const task = await this.findTask(caller);
+        const last = task?.workSession && task.side !== "computer" ? await this.store.lastMessage(task.workSession, "assistant") : undefined;
+        if (authored(last)) (value as Obj).textRef = last!.seq;
+      }
+      return { value, stop };
+    } catch (e) {
+      await cleanupStaged();
+      if (refused) {
+        const { taskId, needed } = refused;
+        await this.updateTask(taskId, (t) => { t.deliverableNeeded = needed; }, { schedule: false, notify: false }).catch(() => {});
+      }
+      throw e;
     }
-    if (caller && value && typeof value === "object" && !Array.isArray(value)) {
-      const task = await this.findTask(caller);
-      const last = task?.workSession && task.side !== "computer" ? await this.store.lastMessage(task.workSession, "assistant") : undefined;
-      if (authored(last)) (value as Obj).textRef = last!.seq;
-    }
-    return { value, stop };
   }
   /** Inspect current-turn browser observations/evidence so waitingAssist can show screenshots and tab links automatically. */
   private async recentBrowserAssistContext(t: Task): Promise<BrowserAssistContext | undefined> {
@@ -3715,14 +4216,16 @@ export class Employee {
       } catch { /* the run ended; supplementPending stays set and the next task run injects it */ }
     }
     if (a.action === "stop") {
-      const task = this.task(await this.state(), a.id);
+      const task = await this.findTask(a.id);
+      assert(task, "Task not found");
       const sessions = [this.busy.get(task.id)?.session, task.workSession, task.computerSession].filter(Boolean);
       const stopped = () => !this.busy.has(task.id) && !sessions.some((session) => this.runtime.isRunning(session)) &&
         ![...(this.root || this).writers.values()].some(lease => lease.taskId === task.id && lease.until);
       const idle = stopped();
       const deadline = Date.now() + 1500;
       while (!stopped() && Date.now() < deadline) await sleep(25);
-      const current = this.task(await this.state(), a.id);
+      const current = await this.findTask(a.id);
+      assert(current, "Task not found");
       const executionStopped = stopped() && ended(current.status);
       // 停在两步之间才做文件检查点。这一轮还在跑就被打断时，不把写到一半的结果当成已确认基线。
       if (idle && executionStopped) {
@@ -3734,9 +4237,9 @@ export class Employee {
     // A reply typed in the chat window is already visible there; only replies made elsewhere (task detail, work panel) are echoed as a quoted bubble.
     if (chatReply && echoChatReply) {
       try {
-        const state = await this.state();
-        const delivery = await this.latestTaskDelivery(state.chatSession, chatReply.taskId);
-        if (await this.appendChatReply(state.chatSession, delivery, chatReply.text))
+        const profile = await this.profile();
+        const delivery = await this.latestTaskDelivery(profile.chatSession, chatReply.taskId);
+        if (await this.appendChatReply(profile.chatSession, delivery, chatReply.text))
           this.runtime.emit("employee_changed", { employeeId: this.employeeId });
       } catch (e) {
         console.warn("[Vega] 回显任务答复到聊天区失败：", e);
@@ -3746,9 +4249,9 @@ export class Employee {
   }
   /** 用户在对话里说清了时刻或周期时记下，到点由现有调度器续做同一条。认不出就什么都不建。 */
   async acceptUserSchedule(text: string, now = Date.now(), byOwner = true) {
-    if ((await this.profile()).sleeping) return;
     const event = explicitScheduleEvent(text, now);
     if (!event) return;
+    if ((await this.profile()).sleeping) return;
     if (!byOwner && event.schedule) event.schedule.byOwner = false;
     return this.intake(event, now);
   }
@@ -4712,9 +5215,10 @@ export class Employee {
       error: any;
     let stopMonitor = () => {};
     try {
-      const initial = await this.state(),
-        planned = this.task(initial, job.id),
-        computer = planned.side === "computer",
+      const initial = await this.profile(),
+        planned = await this.findTask(job.id);
+      assert(planned, "Task not found");
+      const computer = planned.side === "computer",
         cfg = await this.runtime.config();
       if (initial.sleeping || planned.status !== "running") return;
       if (!planned.execution?.localAgent && planned.workspaceId && isChainWorkspace(planned.cwd, this.employeeId)) {
@@ -4766,24 +5270,6 @@ export class Employee {
         session = created.id;
       }
       this.busy.get(planned.id)!.session = session;
-      // Record the run on fresh state: the task may have changed (answers, supplements) while the session was prepared.
-      let state = await this.update((s) => {
-        const task = this.task(s, job.id);
-        if (lostSession) task.previousSessions = [...(task.previousSessions || []), lostSession].slice(-3);
-        for (const note of notes) task.checkpoint = (task.checkpoint || "") + "\n" + note;
-        if (computer) task.computerSession = session;
-        else task.workSession = session;
-        s.runs.push({ taskId: task.id, session, scene, at: Date.now(), status: "running", notes: [], ...(task.wake ? { wake: task.wake } : {}) });
-        s.runs = s.runs.slice(-200);
-        task.completion = "";
-        task.summary = "";
-        task.deliverable = "";
-        task.deliverableRefs = [];
-        task.supplementPending = false;
-        return s;
-      });
-      let task = this.task(state, job.id);
-      if (computer && !this.runtime.isolated) stopMonitor = this.monitorComputer(task.id, session);
       const rowsBefore = (await this.store.sharedMessages(session)).rows, continuing = rowsBefore.some((message) => message.role === "user");
       const previous = {
         answer: rowsBefore.findLast((message) => message.taskInput?.answer !== undefined)?.taskInput?.answer,
@@ -4791,28 +5277,60 @@ export class Employee {
         handoffRevision: rowsBefore.findLast((message) => message.taskInput?.handoffRevision !== undefined)?.taskInput?.handoffRevision,
         quoteSeq: rowsBefore.findLast((message) => message.taskInput?.quoteSeq !== undefined)?.taskInput?.quoteSeq,
       };
-      const source = state.chatSession && task.chatSource?.session === state.chatSession ? await this.store.message(state.chatSession, task.chatSource.seq) : undefined;
-      const cited = source?.quote && await this.store.message(state.chatSession!, source.quote.seq);
-      const input = { answer: task.answer || "", handoff: computer ? task.handoff || "" : "", handoffRevision: computer ? task.handoffRevision || 0 : undefined, quoteSeq: cited ? source!.quote!.seq : undefined };
-      // Delivery is acknowledged by the persisted input/result, never before the runtime actually appends it.
-      const supplement = previous.answer !== undefined && input.answer.startsWith(previous.answer) ? input.answer.slice(previous.answer.length).trim() : input.answer;
-
+      // C3.3: merge run startup + recalledMemoryIds/memory-prune into ONE targeted transaction (no full tasks/runs load).
+      const { profile, task, cited, input, supplement, memories } = await this.store.transaction(async () => {
+        const now = Date.now();
+        const prof = await this.profile();
+        const row = await this.store.employeeTask(job.id);
+        assert(row && row.employee === this.employeeId, "Task not found");
+        const current = row.task as Task;
+        if (lostSession) current.previousSessions = [...(current.previousSessions || []), lostSession].slice(-3);
+        for (const note of notes) current.checkpoint = (current.checkpoint || "") + "\n" + note;
+        if (computer) current.computerSession = session;
+        else current.workSession = session;
+        current.completion = "";
+        current.summary = "";
+        current.deliverable = "";
+        current.deliverableRefs = [];
+        current.supplementPending = false;
+        const source = prof.chatSession && current.chatSource?.session === prof.chatSession ? await this.store.message(prof.chatSession, current.chatSource.seq) : undefined;
+        const quoted = source?.quote && await this.store.message(prof.chatSession!, source.quote.seq);
+        const taskInput = { answer: current.answer || "", handoff: computer ? current.handoff || "" : "", handoffRevision: computer ? current.handoffRevision || 0 : undefined, quoteSeq: quoted ? source!.quote!.seq : undefined };
+        // Delivery is acknowledged by the persisted input/result, never before the runtime actually appends it.
+        const deltaSupplement = previous.answer !== undefined && taskInput.answer.startsWith(previous.answer) ? taskInput.answer.slice(previous.answer.length).trim() : taskInput.answer;
+        const memoryScene: MemoryScene = computer ? "computer" : scene === "coding" ? "coding" : "any";
+        const memoryQuery = [current.text, current.progress?.at(-1)?.text, current.checkpoint, deltaSupplement, continuing ? "续做" : ""].filter(Boolean).join("\n");
+        const recalledMemories = recallMemories(prof.memories as MemoryRecord[], memoryQuery, {
+          scene: memoryScene,
+          scope: (current.cwd ? botWorkspaceFromChain(current.cwd) || current.cwd : undefined) || prof.cwd || "global",
+          touchUsed: false,
+        });
+        const pruned = pruneMemories(prof.memories as MemoryRecord[], now);
+        if (pruned.changed) {
+          prof.memories = pruned.memories;
+          await this.save(prof);
+        }
+        current.recalledMemoryIds = recalledMemories.map((m) => m.id);
+        await this.store.putEmployeeTask(this.employeeId, current.id, !ended(current.status), current.createdAt || now, JSON.stringify(current), {
+          status: typeof current.status === "string" ? current.status : "",
+          groupId: typeof current.group?.groupId === "string" ? current.group.groupId : null,
+          chainId: typeof current.chainId === "string" ? current.chainId : null,
+          hasSchedule: Boolean(current.schedule),
+        });
+        await this.store.insertEmployeeRun(
+          this.employeeId,
+          current.id,
+          JSON.stringify({ taskId: current.id, session, scene, at: now, status: "running", notes: [], ...(current.wake ? { wake: current.wake } : {}) }),
+        );
+        const runIds = (await this.store.all("SELECT id FROM employee_runs WHERE employee=? ORDER BY id", this.employeeId)) as { id: number }[];
+        if (runIds.length > 200) {
+          for (const old of runIds.slice(0, runIds.length - 200)) await this.store.deleteEmployeeRun(old.id);
+        }
+        this.store.afterCommit(() => { void this.emitChanged(); });
+        return { profile: prof, task: current, cited: quoted, input: taskInput, supplement: deltaSupplement, memories: recalledMemories };
+      });
+      if (computer && !this.runtime.isolated) stopMonitor = this.monitorComputer(task.id, session);
       const snapshot = JSON.stringify({ plan: task.plan, planRevision: task.planRevision || 0, revision: task.revision || 0, progress: task.progress?.at(-1), checkpoint: task.checkpoint, stepOutputs: task.stepOutputs?.map(({ step, label, session, ref, files }: Obj) => ({ step, label: clip(label, 100), session, ref, files: files?.map((file: FileRef) => file.name) })) });
-      const memoryScene: MemoryScene = computer ? "computer" : scene === "coding" ? "coding" : "any";
-      const memoryQuery = [task.text, task.progress?.at(-1)?.text, task.checkpoint, supplement, continuing ? "续做" : ""].filter(Boolean).join("\n");
-      const memories = recallMemories(state.memories as MemoryRecord[], memoryQuery, {
-        scene: memoryScene,
-        scope: (task.cwd ? botWorkspaceFromChain(task.cwd) || task.cwd : undefined) || state.cwd || "global",
-        touchUsed: false,
-      });
-      const recalled = memories.map((m) => m.id);
-      state = await this.update((s) => {
-        const pruned = pruneMemories(s.memories as MemoryRecord[], Date.now());
-        if (pruned.changed) s.memories = pruned.memories;
-        this.task(s, job.id).recalledMemoryIds = recalled;
-        return s;
-      });
-      task = this.task(state, job.id);
       const memoryBlock = formatMemoriesForPrompt(memories);
       const ownerSchedule = !!task.schedule && task.schedule.byOwner !== false && (!task.group || task.group.byOwner);
       const scheduleNote = task.schedule
@@ -4828,9 +5346,9 @@ export class Employee {
       const groupNote = task.group && !computer ? await this.groupTaskNote(task.group) : "";
       let chainContext = "";
       if (!continuing && !computer && (task.chainId || task.parentId || task.retryOf)) {
-        const chainNodes = task.chainId ? sortChainTasks(state.tasks.filter((item) => item.chainId === task.chainId)) : [];
-        const base = task.parentId ? state.tasks.find((item) => item.id === task.parentId) : undefined;
-        const abandoned = task.retryOf ? state.tasks.find((item) => item.id === task.retryOf) : undefined;
+        const chainNodes: Task[] = task.chainId ? sortChainTasks(await this.store.employeeTasksByChain(this.employeeId, task.chainId)) : [];
+        const base = task.parentId ? (chainNodes.find((item) => item.id === task.parentId) ?? await this.findTask(task.parentId)) : undefined;
+        const abandoned = task.retryOf ? (chainNodes.find((item) => item.id === task.retryOf) ?? await this.findTask(task.retryOf)) : undefined;
         if (base?.deliverableFiles?.length) {
           for (const file of base.deliverableFiles) {
             if (file?.blobId && !file.url) await this.store.grantBlob(file.blobId, session);
@@ -4918,17 +5436,21 @@ export class Employee {
       };
       for (const x of [...attach.images, ...attach.files]) if (x.blobId && !x.url) await this.store.grantBlob(x.blobId, session);
       // A supplement that landed while this prompt was built still belongs to this run.
-      const live = this.task(await this.state(), job.id);
+      const live = await this.findTask(job.id);
+      assert(live, "Task not found");
       if (live.status !== "running") return;
       if (live.supplementPending && (live.answer || "") !== input.answer) {
         const delta = (live.answer || "").startsWith(input.answer) ? (live.answer || "").slice(input.answer.length).trim() : (live.answer || "").trim();
         if (delta) {
           prompt += "\n新增补充/结果数据（只按原授权处理，不必重复确认）：\n" + delta;
           input.answer = live.answer || "";
-          await this.update((s) => {
-            const current = this.task(s, job.id);
-            if (current.supplementPending && (current.answer || "") === (live.answer || "")) current.supplementPending = false;
-          });
+          await this.updateTask(
+            job.id,
+            (current) => {
+              if (current.supplementPending && (current.answer || "") === (live.answer || "")) current.supplementPending = false;
+            },
+            { schedule: false, notify: false },
+          );
         }
       }
       // Silent Wake: background result, quantum yield, or silent backoff resume avoids pasting another 1800-char resume header.
@@ -5188,7 +5710,7 @@ export class Employee {
         }
       }
       if (parked || slept) return;
-      const state = await this.state(), task = state.tasks.find((t) => t.id === job.id);
+      const [postProfile, task] = await Promise.all([this.profile(), this.findTask(job.id)]);
       if (task && taskTabsFinished(task.status)) this.runtime.taskFinished?.(task.id);
       if (session && task) {
         const conclusion = task.status === "done"
@@ -5206,7 +5728,7 @@ export class Employee {
           this.runtime.emit("employee_changed", { employeeId: this.employeeId });
         }
       }
-      if ((state.chatSession || task?.group) && task && (["done", "waiting", "approval"].includes(task.status) || repeatDelivered)) {
+      if ((postProfile.chatSession || task?.group) && task && (["done", "waiting", "approval"].includes(task.status) || repeatDelivered)) {
         // Chat stays brief for done (full evidence lives on task.result / TaskDetail / export).
         // waiting/approval keep the full prompt so the user can answer from the bubble.
         const delivered = task.status === "done" || repeatDelivered;
@@ -5216,7 +5738,7 @@ export class Employee {
           : task.waiting || task.approval || "需要处理。";
         const chars = [...String(full)];
         const body = (delivered && chars.length > 400 ? chars.slice(0, 400).join("") + "…" : String(full)) + (delivered && task.deliverable ? "\n\n完整交付物见任务详情。" : "");
-        const quote = !task.group && task.chatSource?.session === state.chatSession && await this.store.message(state.chatSession!, task.chatSource.seq) ? await this.store.quote(state.chatSession!, task.chatSource.seq) : undefined;
+        const quote = !task.group && task.chatSource?.session === postProfile.chatSession && await this.store.message(postProfile.chatSession!, task.chatSource.seq) ? await this.store.quote(postProfile.chatSession!, task.chatSource.seq) : undefined;
         const assistImages = !delivered && task.status === "waiting" && task.waitingAssist?.images?.length
           ? task.waitingAssist.images
               .filter((img) => img.url && !body.includes(img.url))
@@ -5234,7 +5756,7 @@ export class Employee {
           tasks: [{ id: task.id, title: task.title || task.text.slice(0, 80), status: task.status }],
         };
         // In a group, a result or a question goes back to whoever asked (see Groups.post).
-        await this.toChat(state.chatSession, task.group, message, true);
+        await this.toChat(postProfile.chatSession, task.group, message, true);
       }
     }
   }

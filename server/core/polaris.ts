@@ -5,7 +5,7 @@
  * - Reads and merges all selected source code directly from disk (server, cloud, or localAgent) with line numbers — zero hallucinated code.
  */
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as filesystem from "node:fs/promises";
 import { posix, win32 } from "node:path";
 import { botWorkspaceFromChain, type CloudRuntime } from "./cloud";
@@ -793,8 +793,12 @@ export async function runPolaris(opts: {
   // Probe thinking-off once per model signature, caching explicit rejections.
   const thinkingKey = polarisThinkingKey(model);
   const thinkingOffCandidate = thinkingOffDenied.get(thinkingKey) ? undefined : polarisThinkingOffModel(model);
-  let activeModel: Model = thinkingOffCandidate || model;
+  const withShortCache = (m: Model): Model =>
+    m.options.cacheRetention !== undefined ? m : { ...m, options: { ...m.options, cacheRetention: "short" } };
+  const baseModel = withShortCache(model);
+  let activeModel: Model = thinkingOffCandidate ? withShortCache(thinkingOffCandidate) : baseModel;
   let tryingThinkingOff = !!thinkingOffCandidate;
+  const polarisCacheKey = `polaris:${randomUUID()}`;
 
   const systemPrompt = compact ? `${POLARIS_SYSTEM_PROMPT}\n\n${COMPACT_SYSTEM_PROMPT_SUFFIX}` : POLARIS_SYSTEM_PROMPT;
   let brief = "";
@@ -814,7 +818,7 @@ export async function runPolaris(opts: {
         opts.signal,
         undefined,
         "",
-        undefined,
+        polarisCacheKey,
         false,
         opts.usage,
         "polaris",
@@ -822,7 +826,7 @@ export async function runPolaris(opts: {
     } catch (e: any) {
       if (tryingThinkingOff && !opts.signal.aborted && rejectsThinkingOff(String(e?.message || e))) {
         thinkingOffDenied.set(thinkingKey, true);
-        activeModel = model;
+        activeModel = baseModel;
         tryingThinkingOff = false;
         turn--;
         continue;

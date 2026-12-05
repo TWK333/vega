@@ -175,7 +175,7 @@ export class HeadTailBuffer {
 
 export type BashPoll =
   | { status: "running"; text: string; jobId: number }
-  | { status: "finished"; text: string; jobId: number; exitCode?: number; error?: boolean };
+  | { status: "finished"; text: string; jobId: number; exitCode?: number; error?: boolean; truncated?: boolean };
 
 export type BashKillDetailedResult = {
   confirmed: boolean;
@@ -212,6 +212,7 @@ export type BashJob = {
   truncated: boolean;
   exitCode?: number;
   error?: string;
+  pollFailed?: boolean;
   done: boolean;
   cancelled: boolean;
   expired: boolean;
@@ -722,15 +723,22 @@ export function pendingBash(session: string): number | undefined {
   return pendingBashAll(session)[0];
 }
 
-export function pendingBashFinished(session: string): boolean {
+const isJobFinished = (job: BashJob) => job.done || job.cancelled || job.expired;
+
+/** Lowest-ID waitable job that has already finished (or reached its deadline), preserving deterministic tie-breaking. */
+function firstFinishedBashJob(session: string): BashJob | undefined {
   const now = Date.now();
   for (const id of pendingBashAll(session)) {
     const job = jobs.get(id);
     if (!job || job.dropped) continue;
-    if (!terminal(job) && now >= job.deadline) expireJob(job);
-    if (job.done || job.cancelled || job.expired) return true;
+    if (!isJobFinished(job) && now >= job.deadline) expireJob(job);
+    if (isJobFinished(job)) return job;
   }
-  return false;
+  return undefined;
+}
+
+export function pendingBashFinished(session: string): boolean {
+  return firstFinishedBashJob(session) != null;
 }
 
 export function hasPendingBash(session: string) {
@@ -959,7 +967,7 @@ export async function pollBash(
     const text = job.cancelled ? cancelText(job) : job.expired ? timeoutText(job) : job.error && !job.output ? job.error : formatOutput(job);
     const error = job.cancelled || job.expired || !!job.error || (job.exitCode != null && job.exitCode !== 0);
     if (consume && !signal?.aborted) consumeBashJob(job);
-    return { status: "finished", text: safe(text), jobId: id, exitCode: job.exitCode, error };
+    return { status: "finished", text: safe(text), jobId: id, exitCode: job.exitCode, error, truncated: job.truncated };
   } finally { job.polling = false; }
 }
 
@@ -979,7 +987,7 @@ export function killBashJob(session: string, id: number): Extract<BashPoll, { st
   const text = job.cancelled ? cancelText(job) : job.expired ? timeoutText(job) : job.error && !job.output ? job.error : formatOutput(job);
   const error = job.cancelled || job.expired || !!job.error || (job.exitCode != null && job.exitCode !== 0);
   consumeBashJob(job);
-  return { status: "finished", text: safe(text), jobId: id, exitCode: job.exitCode, error };
+  return { status: "finished", text: safe(text), jobId: id, exitCode: job.exitCode, error, truncated: job.truncated };
 }
 
 /**
@@ -1023,6 +1031,7 @@ export async function killBashJobAsync(
         buf.replace(outcome.output, !!outcome.truncated || job.truncated);
       }
     }
+    if (outcome?.truncated) job.truncated = true;
     if (outcome?.exitCode != null && job.exitCode == null) job.exitCode = outcome.exitCode;
     if (outcome?.confirmed) {
       job.ackRemote = undefined; // Client already removed or reported alreadyGone.
@@ -1033,7 +1042,7 @@ export async function killBashJobAsync(
   const text = job.cancelled ? cancelText(job) : job.expired ? timeoutText(job) : job.error && !job.output ? job.error : formatOutput(job);
   const error = job.cancelled || job.expired || !!job.error || (job.exitCode != null && job.exitCode !== 0);
   consumeBashJob(job);
-  return { status: "finished", text: safe(text), jobId: id, exitCode: job.exitCode, error };
+  return { status: "finished", text: safe(text), jobId: id, exitCode: job.exitCode, error, truncated: job.truncated };
 }
 
 /**
@@ -1101,7 +1110,7 @@ export function waitAnyBashReady(
   });
 }
 
-/** Pure event wait until any waitable job for `session` finishes (or disappears), or signal/interrupted fires. */
+/** Event/poll wait until ANY waitable job for `session` finishes (or disappears), or signal/interrupted fires. */
 export function waitBashReady(session: string, signal?: AbortSignal, interrupted?: () => boolean): Promise<void> {
   return waitAnyBashReady(session, signal, interrupted);
 }
@@ -1139,6 +1148,9 @@ function formatSingleReceipt(job: BashJob, tailNote = ""): string {
       : job.error && !job.output
         ? job.error
         : formatOutput(job);
+  if (job.pollFailed) {
+    return `[后台任务 ${job.id} 未能取回结果；先核对实际状态，不要重跑]${tailNote} ${safe(job.error || text)}`;
+  }
   const error = job.cancelled || job.expired || !!job.error || (job.exitCode != null && job.exitCode !== 0);
   return error && job.exitCode === undefined
     ? `[后台任务 ${job.id} 未能取回结果]${tailNote} ${safe(text)}`
@@ -1195,37 +1207,24 @@ export async function awaitAnyPendingBash(
   return takeFinishedBashAll(session);
 }
 
-/** End-of-turn delivery: wait across pending waitable jobs without HOL blocking and deliver the earliest ready job. */
+/** End-of-turn delivery: wait for ANY waitable job to finish (earliest-first, lowest-ID tie-break if already finished). */
 export async function awaitPendingBash(
   session: string,
   signal?: AbortSignal,
   interrupted?: () => boolean,
 ): Promise<string | undefined> {
-  if (signal?.aborted || interrupted?.()) return;
-  const allIds = pendingBashAll(session);
-  if (!allIds.length) return;
-  const findReady = () => {
-    const now = Date.now();
-    for (const id of pendingBashAll(session)) {
-      const job = jobs.get(id);
-      if (!job || job.dropped) continue;
-      if (!terminal(job) && now >= job.deadline) expireJob(job);
-      if (job.done || job.cancelled || job.expired) return job;
+  while (!signal?.aborted && !interrupted?.()) {
+    const ready = firstFinishedBashJob(session);
+    if (ready) {
+      const others = pendingBashAll(session).length - 1;
+      const note = others > 0 ? `（还有 ${others} 个后台任务结果未交付）` : "";
+      const receipt = formatSingleReceipt(ready, note);
+      if (!signal?.aborted) consumeBashJob(ready);
+      return receipt;
     }
-    return undefined;
-  };
-  let ready = findReady();
-  if (!ready) {
+    if (!pendingBashAll(session).length) return;
     await waitAnyBashReady(session, signal, interrupted);
-    if (signal?.aborted || interrupted?.()) return;
-    ready = findReady();
   }
-  if (!ready) return;
-  const others = pendingBashAll(session).length - 1;
-  const note = others > 0 ? `（还有 ${others} 个后台任务结果未交付）` : "";
-  const receipt = formatSingleReceipt(ready, note);
-  consumeBashJob(ready);
-  return receipt;
 }
 
 async function readReceipt(job: BashJob, wait: number, signal?: AbortSignal, interrupted?: () => boolean, consume = false) {
@@ -1264,26 +1263,25 @@ export function backgroundBashResult(session: string, id?: number, runningOnly =
   const allIds = pendingBashAll(session);
   if (!allIds.length) return;
   if (runningOnly && !allIds.some((jobId) => { const j = jobs.get(jobId); return !!j && !terminal(j); })) return;
-  let deliveredIds: number[] = [];
+  let settledJob: BashJob | undefined;
   return {
     wait: async (signal) => {
-      if (signal.aborted) return undefined;
-      let batch = collectFinishedBashBatch(session, false);
-      if (!batch) {
+      while (!signal.aborted) {
+        const ready = firstFinishedBashJob(session);
+        if (ready) {
+          settledJob = ready;
+          const others = pendingBashAll(session).length - 1;
+          const note = others > 0 ? `（还有 ${others} 个后台任务结果未交付）` : "";
+          return formatSingleReceipt(ready, note);
+        }
+        if (!pendingBashAll(session).length) return undefined;
         await waitAnyBashReady(session, signal);
-        if (signal.aborted) return undefined;
-        batch = collectFinishedBashBatch(session, false);
       }
-      if (!batch) return undefined;
-      deliveredIds = batch.ids;
-      return batch.text;
+      return undefined;
     },
     acknowledge: () => {
-      for (const jobId of deliveredIds) {
-        const job = jobs.get(jobId);
-        if (job && !job.dropped) consumeBashJob(job);
-      }
-      deliveredIds = [];
+      if (settledJob && !settledJob.dropped) consumeBashJob(settledJob);
+      settledJob = undefined;
     },
   };
 }

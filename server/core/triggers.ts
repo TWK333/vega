@@ -261,6 +261,9 @@ export class Triggers {
   dropped = new Map<string, number>();
   scripts = new TriggerScriptRuntime();
   private scriptMeta = new Map<string, { ciphertext: string; scriptHash: string; siteOrigin: string }>();
+  private usersWithEnabledTriggers?: Set<string>;
+  private enabledUsersLoading?: Promise<Set<string>>;
+  private enabledUsersEpoch = 0;
   private inFlight = 0;
   post = postTrigger;
   request: TriggerHttpHandler = sendTriggerHttp;
@@ -272,6 +275,55 @@ export class Triggers {
   ) {}
   private aad(userId: string, key: string) { return "trigger:" + userId + ":" + key; }
   private scriptKey(userId: string, key: string) { return userId + ":" + key; }
+  private applyUserEnabled(userId: string, hasEnabled: boolean) {
+    this.enabledUsersEpoch++;
+    if (!this.usersWithEnabledTriggers) return;
+    if (hasEnabled) this.usersWithEnabledTriggers.add(userId);
+    else this.usersWithEnabledTriggers.delete(userId);
+  }
+  private scheduleUserEnabled(userId: string, hasEnabled: boolean) {
+    if (this.store.db.inTransaction) {
+      this.store.afterCommit(() => this.applyUserEnabled(userId, hasEnabled));
+    } else {
+      this.applyUserEnabled(userId, hasEnabled);
+    }
+  }
+  private async ensureEnabledUsers(): Promise<Set<string>> {
+    if (this.usersWithEnabledTriggers) return this.usersWithEnabledTriggers;
+    if (!this.enabledUsersLoading) {
+      const startEpoch = this.enabledUsersEpoch;
+      this.enabledUsersLoading = (async () => {
+        const rows = (await this.store.all("SELECT kind,data FROM objects WHERE kind LIKE ?", "trigger:user:%")) as { kind: string; data: string }[];
+        const next = new Set<string>();
+        for (const row of rows) {
+          if (!row.kind.startsWith("trigger:user:")) continue;
+          try {
+            const parsed = JSON.parse(row.data);
+            if (parsed?.enabled) next.add(row.kind.slice("trigger:user:".length));
+          } catch {}
+        }
+        if (this.enabledUsersEpoch === startEpoch) {
+          this.usersWithEnabledTriggers = next;
+          return next;
+        }
+        return next;
+      })().finally(() => {
+        this.enabledUsersLoading = undefined;
+      });
+    }
+    const loaded = await this.enabledUsersLoading;
+    if (!this.usersWithEnabledTriggers) return this.ensureEnabledUsers();
+    return loaded;
+  }
+  /** Fast O(1) RAM check when hydrated; returns `undefined` prior to cold-start hydration. */
+  hasEnabledTriggers(userId: string): boolean | undefined {
+    return this.usersWithEnabledTriggers?.has(userId);
+  }
+  /** Cold-start-safe check of whether `userId` has at least one enabled trigger (0 DB reads once hydrated). */
+  async hasEnabledTriggersFor(userId: string): Promise<boolean> {
+    if (!userId) return false;
+    return (await this.ensureEnabledUsers()).has(userId);
+  }
   private rememberScript(userId: string, key: string, meta: { ciphertext: string; scriptHash: string; siteOrigin: string }) {
     const cacheKey = this.scriptKey(userId, key);
     this.scriptMeta.delete(cacheKey);
@@ -376,6 +428,8 @@ export class Triggers {
         updatedAt: Date.now(),
       };
       await this.store.save(kind(userId), key, record);
+      const anyEnabled = record.enabled || (await this.store.objects<Trigger>(kind(userId))).some((item) => item.enabled);
+      this.scheduleUserEnabled(userId, anyEnabled);
       if (mode === "script" && record.enabled) {
         this.rememberScript(userId, key, { ciphertext: record.secret, scriptHash: compiledHash, siteOrigin: secret.siteOrigin || "" });
       } else {
@@ -389,11 +443,18 @@ export class Triggers {
     await this.store.transaction(async () => {
       const record = await this.owned(userId, key);
       await this.store.save(kind(userId), key, { ...record, enabled, updatedAt: Date.now() });
+      const anyEnabled = Boolean(enabled) || (await this.store.objects<Trigger>(kind(userId))).some((item) => item.enabled);
+      this.scheduleUserEnabled(userId, anyEnabled);
     });
     if (!enabled) this.forgetScript(userId, key);
   }
   async remove(userId: string, key: string) {
-    await this.store.transaction(async () => { await this.owned(userId, key); await this.store.remove(kind(userId), key); });
+    await this.store.transaction(async () => {
+      await this.owned(userId, key);
+      await this.store.remove(kind(userId), key);
+      const anyEnabled = (await this.store.objects<Trigger>(kind(userId))).some((item) => item.enabled);
+      this.scheduleUserEnabled(userId, anyEnabled);
+    });
     this.forgetScript(userId, key);
   }
   async testScript(input: Obj, siteOrigin = ""): Promise<TriggerScriptRunResult> {
@@ -436,11 +497,19 @@ export class Triggers {
   /** 删除热心市民时从用户触发器范围里剔除它；若该触发器不再包含任何对象则停用（绝不退化为全员范围）。 */
   async dropEmployee(userId: string, employeeId: string) {
     if (!userId || !employeeId) return;
-    for (const record of await this.store.objects<Trigger>(kind(userId))) {
-      if (!record.scope?.employees?.includes(employeeId)) continue;
+    let changed = false;
+    const records = await this.store.objects<Trigger>(kind(userId));
+    let anyEnabled = false;
+    for (const record of records) {
+      if (!record.scope?.employees?.includes(employeeId)) {
+        if (record.enabled) anyEnabled = true;
+        continue;
+      }
+      changed = true;
       const employees = record.scope.employees.filter((id) => id !== employeeId);
       const groups = record.scope.groups || [];
       const enabled = employees.length > 0 || groups.length > 0 ? record.enabled : false;
+      if (enabled) anyEnabled = true;
       await this.store.save(kind(userId), record.id, {
         ...record,
         enabled,
@@ -449,13 +518,18 @@ export class Triggers {
       });
       if (!enabled) this.forgetScript(userId, record.id);
     }
+    if (changed) this.scheduleUserEnabled(userId, anyEnabled);
   }
   async close() {
     this.scriptMeta.clear();
+    this.usersWithEnabledTriggers = undefined;
+    this.enabledUsersLoading = undefined;
+    this.enabledUsersEpoch++;
     await this.scripts.close();
   }
   /** Best effort after commit; never delay a chat or block earlier/later triggers. */
   fire(userId: string, event: EmployeeMessage) {
+    if (this.usersWithEnabledTriggers !== undefined && !this.usersWithEnabledTriggers.has(userId)) return;
     if (this.pending.size >= MAX_PENDING) {
       this.dropped.set(userId, Date.now());
       if (this.dropped.size > 1000) this.dropped.delete(this.dropped.keys().next().value!);
@@ -485,6 +559,8 @@ export class Triggers {
     };
   }
   private async deliver(userId: string, event: EmployeeMessage) {
+    const enabledUsers = await this.ensureEnabledUsers();
+    if (!enabledUsers.has(userId)) return;
     const account = await this.store.one("SELECT disabled,role FROM web_users WHERE id=?", userId);
     if (!account || account.disabled || account.role === "viewer") return;
     const entries = (await this.store.objects<Trigger>(kind(userId))).filter((item) => item.enabled && (!item.scope || item.scope.employees.includes(event.employeeId) || (!!event.groupId && item.scope.groups.includes(event.groupId))));

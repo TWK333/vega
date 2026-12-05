@@ -2798,16 +2798,21 @@ export class Chrome {
     };
     try {
       let started = Date.now(), repeats = 0, revealed = 0, whenChecked = -1, loadingSince: number | undefined;
+      let stableState: string | undefined, stableSince = 0, stableChecks = 0;
+      const resetStable = () => { stableState = undefined; stableSince = 0; stableChecks = 0; };
       while (completed < plan.steps.length) {
         const index = completed, step = plan.steps[index];
         assert(executed < (plan.maxActions ?? 32), "maxActions reached");
         if (whenChecked !== index) {
           if (step.when) assert(await verify(step.when, index, 3000), "when condition not satisfied; this step was not executed");
           whenChecked = index;
+          resetStable();
         }
         const current = pages();
-        if (current.some((p) => p.loading)) {
+        const isLoading = current.some((p) => p.loading);
+        if (isLoading) {
           loadingSince ??= Date.now();
+          resetStable();
           if (Date.now() - loadingSince < 4000) { await sleep(250, signal); await refresh(); continue; }
         } else loadingSince = undefined;
         const state = runState(current), all = runCandidates(current).map((c) => ({ ...c, fresh: !!baseline && !baseline.has(c.loose) }));
@@ -2815,12 +2820,22 @@ export class Chrome {
         const bound = bindStep(step, plan.inputs || [], available);
         assert(!bound.ambiguous, "Ambiguous target; specify name/within/role");
         if (!bound.candidate) {
-          if (Date.now() - started < 3000) { await sleep(250, signal); await refresh(); continue; }
           const down = available.find((c) => c.action.action === "scroll" && !c.action.ref && c.action.delta > 0);
-          if (revealed < 2 && step.action !== "scroll" && down) { revealed++; await perform([down], state, true); continue; }
-          if (step.optional) { history.push({ step: index + 1, skipped: true }); completed++; started = Date.now(); revealed = 0; repeats = 0; continue; }
+          const canReveal = revealed < 2 && step.action !== "scroll" && !!down;
+          const canFastAdvance = !isLoading && (canReveal || !!step.optional);
+          if (!isLoading) {
+            if (state === stableState) stableChecks++;
+            else { stableState = state; stableSince = Date.now(); stableChecks = 0; }
+          }
+          // When the page is not loading and the DOM state stayed unchanged across a confirm refresh (~500ms),
+          // stop burning the mandatory 3000ms wait before auto-scrolling or skipping an optional step.
+          const settled = canFastAdvance && stableChecks >= 1 && Date.now() - stableSince >= 450;
+          if (!settled && Date.now() - started < 3000) { await sleep(250, signal); await refresh(); continue; }
+          if (canReveal) { revealed++; resetStable(); await perform([down], state, true); continue; }
+          if (step.optional) { history.push({ step: index + 1, skipped: true }); completed++; started = Date.now(); revealed = 0; repeats = 0; resetStable(); continue; }
           throw Error("Target not found; replan against the latest observation");
         }
+        resetStable();
         const batch = [bound.candidate];
         while (batch.length < 8 && index + batch.length < plan.steps.length && executed + batch.length < (plan.maxActions ?? 32)) {
           const next = plan.steps[index + batch.length];

@@ -58,13 +58,11 @@ export const EXECUTION_TARGET_PROPS: Obj = {
   target: {
     type: "string",
     enum: ["cloud", "client"],
-    description:
-      '可选：指定本次操作的执行位置（"cloud" 或 "client"）。省略时默认沿用当前会话端（一般默认云端；若目标路径为 Windows 盘符且云端非 Windows 则自动路由到唯一在线 Windows 客户端）。需读写本机文件、连本机/内网数据库、启动本地服务或用本机浏览器时传 "client"；需在云端隔离环境开发、编译或读云端文件时传 "cloud"。',
+    description: '可选：执行位置（"cloud" 云端或 "client" 客户端）；省略沿用当前会话端（详见上下文执行位置规则）。',
   },
   clientId: {
     type: "string",
-    description:
-      '可选：当 target="client" 且账号下有多台在线客户端时指定目标客户端 ID（从上下文的可用执行节点清单获取；仅有一台在线客户端或已记住来源客户端时可省略）。',
+    description: '可选：target="client" 且有多台在线客户端时指定目标客户端 ID，单端可省略。',
   },
 };
 
