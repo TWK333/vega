@@ -12,27 +12,36 @@ import {
   buildProvinces,
   capitalNodeId,
   computeGroupRealmLayout,
+  computeJunAreas,
+  fitCartographicText,
   junIdOf,
+  resolveZoomLod,
 } from "../web/src/group-map-engine.js";
 import {
+  BRIGHT_NAMED_STARS,
   DEFAULT_DUST_BOUNDS,
   EMPIRE_STELLARIS_PALETTES,
   SECTOR_STELLARIS_PALETTES,
   STAR_CLASSES,
+  STAR_CONSTELLATIONS,
   STAR_MACRO_ZOOM_ENTER,
   STAR_MACRO_ZOOM_EXIT,
   STAR_NAMES,
   STAR_SPACE_THEMES,
+  buildGroupSkyConstellations,
   buildHyperlanes,
   buildSpaceLayers,
   buildStarJunColorMap,
   buildStarRoutes,
   computeStarFitCamera,
+  computeStarSectorZoomCamera,
   disposeSpaceLayers,
   fogSitePosition,
   hashStarStr,
   paintSpace,
   resolveEmpireStarPalette,
+  resolveStarLodVisibility,
+  resolveStarOverviewClickAction,
   resolveStarZoomLod,
   starMetaForNode,
 } from "../web/src/group-star-map-engine.js";
@@ -41,9 +50,9 @@ import {
 // 1. Unit Tests: web/src/group-star-map-engine.js
 // =========================================================================
 
-test("group-star-map-engine: deterministic star naming, spectral classes, and hash stability", () => {
-  assert.equal(STAR_NAMES.length, 30, "exports 30 traditional Chinese star names");
-  assert.equal(new Set(STAR_NAMES).size, 30, "all 30 star names are unique");
+test("group-star-map-engine: expanded star naming, per-group salt, spectral classes, and hash stability", () => {
+  assert.ok(STAR_NAMES.length >= 60, `exports rich traditional Chinese star names (got ${STAR_NAMES.length})`);
+  assert.equal(new Set(STAR_NAMES).size, STAR_NAMES.length, "all star names in STAR_NAMES are unique");
   assert.equal(STAR_CLASSES.length, 5, "exports 5 spectral star classes (O/A/G/K/M)");
   assert.deepEqual(
     STAR_CLASSES.map((c) => c.code),
@@ -53,7 +62,7 @@ test("group-star-map-engine: deterministic star naming, spectral classes, and ha
     assert.ok(sc.cls && sc.body.startsWith("#") && sc.glow.startsWith("#"), `valid spectral spec for ${sc.code}`);
   }
 
-  // Deterministic hashing & metadata
+  // Deterministic hashing & metadata (single-arg backwards-compatible + per-group salted)
   assert.equal(hashStarStr("alpha-star-42"), hashStarStr("alpha-star-42"));
   assert.equal(hashStarStr(""), hashStarStr(undefined));
   assert.ok(Number.isInteger(hashStarStr("中文星系-β")) && hashStarStr("中文星系-β") >= 0);
@@ -64,16 +73,85 @@ test("group-star-map-engine: deterministic star naming, spectral classes, and ha
   assert.ok(STAR_NAMES.includes(m1.starName));
   assert.ok(STAR_CLASSES.includes(m1.spectralClass));
 
+  // Per-group determinism and variation across different groups (Req 7)
+  const gA1 = starMetaForNode("task-alpha-9", "group-orion");
+  const gA2 = starMetaForNode("task-alpha-9", "group-orion");
+  assert.deepEqual(gA1, gA2, "group-salted starMetaForNode is deterministic for same group");
+  const distinctGroupNames = new Set(
+    ["group-a", "group-b", "group-c", "group-d", "group-e", "group-f"].map((gid) => starMetaForNode("task-alpha-9", gid).starName),
+  );
+  assert.ok(distinctGroupNames.size >= 4, "same task ID receives distinct star names across different groups");
+
   // Distribution across distinct node IDs
   const seenNames = new Set();
   const seenCodes = new Set();
-  for (let i = 0; i < 60; i++) {
-    const meta = starMetaForNode(`sys-node-${i}`);
+  for (let i = 0; i < 80; i++) {
+    const meta = starMetaForNode(`sys-node-${i}`, "group-dist");
     seenNames.add(meta.starName);
     seenCodes.add(meta.spectralClass.code);
   }
-  assert.ok(seenNames.size >= 15, "star names distribute across catalog");
+  assert.ok(seenNames.size >= 30, "star names distribute widely across expanded catalog");
   assert.equal(seenCodes.size, 5, "all 5 spectral classes occur across sample");
+});
+
+test("group-star-map-engine: Req 7 rich constellation & bright star catalogs varied deterministically per group", () => {
+  assert.ok(STAR_CONSTELLATIONS.length >= 20, `rich constellation catalog (got ${STAR_CONSTELLATIONS.length})`);
+  assert.ok(BRIGHT_NAMED_STARS.length >= 35, `rich bright star catalog (got ${BRIGHT_NAMED_STARS.length})`);
+
+  const constIds = new Set<string>();
+  const constNames = new Set<string>();
+  const categories = new Set<string>();
+  for (const c of STAR_CONSTELLATIONS) {
+    assert.ok(c.id && c.name && c.latin, `constellation ${c.id} has id/name/latin`);
+    assert.ok(!constIds.has(c.id), `unique constellation id ${c.id}`);
+    assert.ok(!constNames.has(c.name), `unique constellation name ${c.name}`);
+    constIds.add(c.id);
+    constNames.add(c.name);
+    categories.add(c.category);
+    assert.ok(c.stars.length >= 4, `${c.id} has >= 4 stars`);
+    assert.ok(c.lines.length >= 2, `${c.id} has >= 2 lines`);
+    for (const st of c.stars) {
+      assert.ok(Number.isFinite(st.x) && Number.isFinite(st.y) && st.name.length > 0, `valid star in ${c.id}`);
+    }
+    for (const [a, b] of c.lines) {
+      assert.ok(a >= 0 && a < c.stars.length && b >= 0 && b < c.stars.length && a !== b, `valid line [${a},${b}] in ${c.id}`);
+    }
+  }
+  assert.ok(categories.has("western") && categories.has("chinese"), "catalog mixes Western constellations & Chinese asterisms");
+  assert.equal(new Set(BRIGHT_NAMED_STARS.map((s) => s.name)).size, BRIGHT_NAMED_STARS.length, "all bright field stars are unique");
+
+  const provinces = buildProvinces([{ id: "bot-a", name: "星海研发", tasks: [] }], [{ id: "bot-a", name: "星海研发", mine: true }], []);
+  const tasks = [
+    { id: "t1", provinceId: "bot-a", status: "done", createdAt: 100, chainId: "ch1", chainSeq: 1 },
+    { id: "t2", provinceId: "bot-a", status: "running", createdAt: 200, chainId: "ch1", chainSeq: 2, parentId: "t1" },
+  ];
+  const layout = computeGroupRealmLayout({ provinces, tasks });
+
+  // Deterministic across refreshes & insertion-order independent
+  const skyA1 = buildGroupSkyConstellations("group-vega-1", layout.coords);
+  const skyA2 = buildGroupSkyConstellations("group-vega-1", [...layout.coords.values()].reverse());
+  assert.deepEqual(skyA1, skyA2, "same groupId produces byte-for-byte identical sky across refreshes & shape order");
+  assert.ok(skyA1.constellations.length >= 6, "generates rich constellation set per group");
+  assert.ok(skyA1.fieldStars.length >= 8, "generates standalone named bright field stars per group");
+
+  // No duplicate star names between selected constellations and standalone field stars
+  const constStarNames = new Set(skyA1.constellations.flatMap((c: { stars: Array<{ name: string }> }) => c.stars.map((s) => s.name)));
+  for (const fs of skyA1.fieldStars) {
+    assert.ok(!constStarNames.has(fs.name), `field star ${fs.name} does not duplicate selected constellation star`);
+    assert.ok(Number.isFinite(fs.x) && Number.isFinite(fs.y));
+  }
+
+  // Distinct skies across different groups
+  const groupIds = ["g-alpha", "g-beta", "g-gamma", "g-delta", "g-epsilon", "g-zeta"];
+  const constellationSignatures = new Set<string>();
+  const fieldStarSignatures = new Set<string>();
+  for (const gid of groupIds) {
+    const sky = buildGroupSkyConstellations(gid, layout.coords);
+    constellationSignatures.add(sky.constellations.map((c) => c.id).sort().join(","));
+    fieldStarSignatures.add(sky.fieldStars.map((s) => s.name).sort().join(","));
+  }
+  assert.ok(constellationSignatures.size >= 5, "different groups select distinctly different constellations");
+  assert.ok(fieldStarSignatures.size >= 5, "different groups select distinctly different named bright stars");
 });
 
 test("group-star-map-engine: arbitrary >3 and >10 empire & sector palettes without crashes", () => {
@@ -364,6 +442,120 @@ test("group-star-map-engine: hyperlanes deduplication, task-chain + cross-bot wo
   }
 });
 
+test("group-star-map-engine: Req 3 LOD visibility, Req 2 sector overview click/zoom framing, Req 1 label centering & Req 5 edge labels", () => {
+  // Req 3: Routes, hyperlanes, fog probes, task stars, and #seq badges MUST be hidden in overview ("macro"/"mid"/"overview") and visible in detail ("micro"/"detail")
+  for (const overviewLod of ["macro", "mid", "overview"]) {
+    const vis = resolveStarLodVisibility(overviewLod);
+    assert.equal(vis.isDetail, false, `${overviewLod} is not detail`);
+    assert.equal(vis.showRoutes, false, `${overviewLod} hides routes`);
+    assert.equal(vis.showChainRoutes, false, `${overviewLod} hides internal chain routes`);
+    assert.equal(vis.showRelayRoutes, false, `${overviewLod} hides cross-empire routes at overview distance`);
+    assert.equal(vis.showRouteTags, false, `${overviewLod} hides route tags`);
+    assert.equal(vis.showFleets, false, `${overviewLod} hides moving fleets`);
+    assert.equal(vis.showHyperlanes, false, `${overviewLod} hides hyperlanes`);
+    assert.equal(vis.showFogProbes, false, `${overviewLod} hides frontier probes`);
+    assert.equal(vis.showTaskStars, false, `${overviewLod} hides individual task stars`);
+    assert.equal(vis.showChainSeqBadges, false, `${overviewLod} hides #seq sub-node badges`);
+    assert.equal(vis.showStarLabels, false, `${overviewLod} hides star labels`);
+    assert.equal(vis.showCapitalPlates, false, `${overviewLod} hides capital plates`);
+    assert.equal(vis.showSectorLabels, true, `${overviewLod} displays overview sector labels`);
+  }
+  for (const detailLod of ["micro", "detail"]) {
+    const vis = resolveStarLodVisibility(detailLod);
+    assert.equal(vis.isDetail, true, `${detailLod} is detail`);
+    assert.equal(vis.showRoutes, true, `${detailLod} reveals routes`);
+    assert.equal(vis.showChainRoutes, true, `${detailLod} reveals internal chain routes`);
+    assert.equal(vis.showRelayRoutes, true, `${detailLod} reveals cross-empire relays`);
+    assert.equal(vis.showRouteTags, true, `${detailLod} reveals route tags`);
+    assert.equal(vis.showFleets, true, `${detailLod} reveals active fleets`);
+    assert.equal(vis.showHyperlanes, true, `${detailLod} reveals hyperlanes`);
+    assert.equal(vis.showTaskStars, true, `${detailLod} reveals individual task stars`);
+    assert.equal(vis.showChainSeqBadges, true, `${detailLod} reveals #seq sub-node badges`);
+    assert.equal(vis.showSectorLabels, false, `${detailLod} hides overview sector labels`);
+  }
+
+  // Req 2: Multi-task chain -> zoom-sector; single-task -> open-task
+  assert.equal(resolveStarOverviewClickAction(null), "none");
+  assert.equal(resolveStarOverviewClickAction({ tasks: [] }), "none");
+  assert.equal(resolveStarOverviewClickAction({ isChain: false, tasks: [{ id: "solo" }] }), "open-task");
+  assert.equal(resolveStarOverviewClickAction({ isChain: true, tasks: [{ id: "a" }, { id: "b" }] }), "zoom-sector");
+
+  // Layout with single-task, 2-task chain (GLM regression), and 4-task chain for Req 1, Req 2, Req 5
+  const provinces = buildProvinces(
+    [{ id: "bot-chen", name: "热心市民小陈", tasks: [] }],
+    [{ id: "bot-chen", name: "热心市民小陈", mine: true, avatar: "pixel:coder:blue" }],
+    [],
+  );
+  const tasks = [
+    { id: "cur-1", provinceId: "bot-chen", status: "done", createdAt: 100, fullTitle: "查 Cursor 改名情况", summary: "已确认未改名" },
+    { id: "glm-1", provinceId: "bot-chen", status: "done", createdAt: 200, chainId: "ch-glm", chainSeq: 1, chainTitle: "智谱 GLM 改名情况核查", fullTitle: "核查官网品牌名", summary: "官网仍为智谱清言" },
+    { id: "glm-2", provinceId: "bot-chen", status: "running", createdAt: 300, chainId: "ch-glm", chainSeq: 2, parentId: "glm-1", edgeKind: "follow_up", chainTitle: "智谱 GLM 改名情况核查", fullTitle: "复核海外站与文档", plan: [{ content: "比对海外站存档", status: "in_progress" }] },
+    { id: "big-1", provinceId: "bot-chen", status: "done", createdAt: 400, chainId: "ch-big", chainSeq: 1, chainTitle: "星图核心引擎改造", fullTitle: "坐标系统重构" },
+    { id: "big-2", provinceId: "bot-chen", status: "done", createdAt: 500, chainId: "ch-big", chainSeq: 2, parentId: "big-1", edgeKind: "follow_up", chainTitle: "星图核心引擎改造", fullTitle: "渲染性能优化", summary: "完成 60fps 渲染" },
+    { id: "big-3", provinceId: "bot-chen", status: "waiting", createdAt: 600, chainId: "ch-big", chainSeq: 3, parentId: "big-2", edgeKind: "fork", chainTitle: "星图核心引擎改造", fullTitle: "航道动画验收", waiting: "等待确认配色" },
+    { id: "big-4", provinceId: "bot-chen", status: "failed", createdAt: 700, chainId: "ch-big", chainSeq: 4, parentId: "big-3", edgeKind: "retry", chainTitle: "星图核心引擎改造", fullTitle: "边界回归修复", error: "构建超时" },
+  ];
+  const layout = computeGroupRealmLayout({ provinces, tasks });
+  const areas = computeJunAreas(layout, tasks);
+
+  const glmArea = areas.get("ch-glm")!;
+  const bigArea = areas.get("ch-big")!;
+  const soloArea = areas.get("jun:cur-1")!;
+  assert.equal(resolveStarOverviewClickAction(glmArea), "zoom-sector");
+  assert.equal(resolveStarOverviewClickAction(bigArea), "zoom-sector");
+  assert.equal(resolveStarOverviewClickAction(soloArea), "open-task");
+
+  // Req 2: Sector zoom camera ALWAYS enters detail/micro LOD and centers sector in viewport (even in compact viewports!)
+  for (const [label, area, vw, vh] of [
+    ["2-task desktop", glmArea, 960, 760],
+    ["4-task desktop", bigArea, 960, 760],
+    ["4-task compact", bigArea, 520, 480],
+  ] as const) {
+    const zCam = computeStarSectorZoomCamera(area, vw, vh, { top: 64, right: 64, bottom: 68, left: 48 });
+    assert.ok(Number.isFinite(zCam.x) && Number.isFinite(zCam.y) && Number.isFinite(zCam.scale), `${label} camera finite`);
+    assert.ok(zCam.scale >= DETAIL_ZOOM_ENTER, `${label} scale ${zCam.scale.toFixed(2)} >= DETAIL_ZOOM_ENTER (${DETAIL_ZOOM_ENTER})`);
+    assert.equal(resolveZoomLod(zCam.scale, "overview"), "detail", `${label} enters detail zoom LOD`);
+    assert.equal(resolveStarZoomLod(zCam.scale, "mid"), "micro", `${label} enters micro star LOD`);
+    const sx = area.cx * zCam.scale + zCam.x;
+    const sy = area.cy * zCam.scale + zCam.y;
+    assert.ok(sx > 40 && sx < vw - 40 && sy > 40 && sy < vh - 40, `${label} sector center (${sx.toFixed(1)}, ${sy.toFixed(1)}) frames cleanly inside ${vw}x${vh}`);
+  }
+
+  // Req 1: Sector overview labels & detail star anchors stay centered within their own territories
+  for (const [jid, area] of areas.entries()) {
+    assert.ok(
+      area.cx >= area.bounds.minX && area.cx <= area.bounds.maxX && area.cy >= area.bounds.minY && area.cy <= area.bounds.maxY,
+      `overview sector ${jid} anchor (${area.cx.toFixed(1)}, ${area.cy.toFixed(1)}) stays inside sector bounds`,
+    );
+    const fitted = fitCartographicText(area.tasks[0]?.chainTitle || area.tasks[0]?.fullTitle || "任务", area, area.isChain);
+    assert.ok(fitted.lines.length >= 1 && fitted.lines.length <= 2 && fitted.fontSize >= 13, `sector ${jid} fits cleanly in 1-2 lines`);
+  }
+  for (const t of tasks) {
+    const pos = layout.coords.get(t.id)!;
+    const xs = pos.allPts.map((p: { x: number }) => p.x);
+    const ys = pos.allPts.map((p: { y: number }) => p.y);
+    assert.ok(
+      pos.cx >= Math.min(...xs) && pos.cx <= Math.max(...xs) && pos.cy >= Math.min(...ys) && pos.cy <= Math.max(...ys),
+      `detail star ${t.id} anchor stays inside its own Voronoi cell`,
+    );
+  }
+
+  // Req 5: buildStarRoutes produces meaningful, concise contextual edge labels (not all generic "后续")
+  const routes = buildStarRoutes(layout.coords, provinces, { tasks, relays: layout.relays });
+  assert.equal(routes.length, 4, "4 chain edges across glm (1) and big (3)");
+  const routeByTo = new Map(routes.map((r) => [r.toId, r]));
+  for (const r of routes) {
+    assert.ok(typeof r.label === "string" && r.label.trim().length > 0, `route ${r.id} has non-empty label`);
+    assert.ok([...r.label].length <= 10, `route ${r.id} label "${r.label}" stays concise`);
+  }
+  assert.notEqual(routeByTo.get("glm-2")?.label, "后续", `running follow-up shows current active step, got "${routeByTo.get("glm-2")?.label}"`);
+  assert.ok(routeByTo.get("glm-2")?.label.includes("海外站"), `running edge reflects in-progress plan step: "${routeByTo.get("glm-2")?.label}"`);
+  assert.notEqual(routeByTo.get("big-2")?.label, "后续", `completed follow-up shows outcome, got "${routeByTo.get("big-2")?.label}"`);
+  assert.ok(routeByTo.get("big-2")?.label.includes("60fps"), `completed edge reflects summary outcome: "${routeByTo.get("big-2")?.label}"`);
+  assert.ok(routeByTo.get("big-3")?.label.includes("确认配色"), `waiting edge reflects waiting reason: "${routeByTo.get("big-3")?.label}"`);
+  assert.ok(routeByTo.get("big-4")?.label.includes("构建超时"), `failed edge reflects failure reason: "${routeByTo.get("big-4")?.label}"`);
+});
+
 // =========================================================================
 // 2. Static & Contract Tests: GroupStarMap.vue & Shell Integration
 // =========================================================================
@@ -392,12 +584,19 @@ test("GroupStarMap & shell integration static contracts: Vapor SFC, star-* defs,
   assert.ok(starMap.includes('data-map-mode="dark"'), "GroupStarMap.vue locks data-map-mode='dark'");
   assert.ok(starMap.includes("color-scheme: dark;"), "GroupStarMap.vue isolates dark color-scheme");
 
-  // Shared groupSeedOffset & pickHeadTask contracts (no duplicated groupSeedOffset in SFCs)
+  // Shared groupSeedOffset & Req 2/3/5/7 Star Map contracts (no duplicated groupSeedOffset in SFCs)
   const territoryMap = await readFile("web/src/GroupTerritoryMap.vue", "utf8");
   assert.ok(!starMap.includes("function groupSeedOffset("), "GroupStarMap.vue imports shared groupSeedOffset instead of duplicating");
   assert.ok(!territoryMap.includes("function groupSeedOffset("), "GroupTerritoryMap.vue imports shared groupSeedOffset instead of duplicating");
   assert.ok(starMap.includes("groupSeedOffset") && territoryMap.includes("groupSeedOffset"), "both maps use shared groupSeedOffset");
-  assert.ok(starMap.includes("pickHeadTask") && territoryMap.includes("pickHeadTask"), "both maps use shared pickHeadTask for overview chain clicks");
+  assert.ok(starMap.includes("resolveStarOverviewClickAction") && starMap.includes("computeStarSectorZoomCamera"), "GroupStarMap.vue implements Req 2 overview click-to-zoom vs single-task open");
+  assert.ok(starMap.includes("cursor: zoom-in;"), "GroupStarMap.vue shows zoom-in cursor on multi-task chains in overview");
+  assert.ok(starMap.includes(':data-show-routes="lodVisibility.showRoutes') && starMap.includes("star-chain-seq-badge"), "GroupStarMap.vue wires Req 3 overview route/sub-node hiding");
+  assert.match(starMap, /\.star-stage\[data-zoom-lod="overview"\]\s+:deep\(\[data-layer="routes"\]\)/, "overview CSS strictly hides route layer");
+  assert.match(starMap, /\.star-stage\[data-zoom-lod="overview"\]\s+:deep\(\.star-hit\)/, "overview CSS strictly hides individual star sub-nodes");
+  assert.ok(starMap.includes("buildGroupSkyConstellations") && starMap.includes('data-layer": "constellations"'), "GroupStarMap.vue renders Req 7 per-group background constellations");
+  assert.ok(starMap.includes("mapEdgeLabel(launchKind, { task })"), "GroupStarMap.vue forwards Req 5 task context to mapEdgeLabel");
+  assert.ok(starMap.includes("s?.content") && starMap.includes("compactEdgeText"), "GroupStarMap.vue preserves real server task.plan { content, status } and slices large deliverables");
 
   // 60fps smoothness & 3-tier semantic LOD contracts
   assert.ok(starMap.includes('class="star-pan-layer"'), "wraps SVG in overscanned GPU .star-pan-layer");
@@ -681,7 +880,7 @@ test(
                 id: 'bot-dev', name: '星海研发', mine: true, tasks: [
                   { id: 'dev-1', text: '星图着色器与坐标底座', chainTitle: '星空图核心引擎改造', status: 'done', createdAt: 100, chainId: 'ch-star', chainSeq: 1, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
                   { id: 'dev-2', text: '超空间航道碰撞优化', chainTitle: '星空图核心引擎改造', status: 'waiting', waiting: '请确认星系命名规则与缩放阈值', createdAt: 200, chainId: 'ch-star', chainSeq: 2, parentId: 'dev-1', edgeKind: 'follow_up', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
-                  { id: 'dev-3', text: '跃迁舰队动画节流', chainTitle: '星空图核心引擎改造', status: 'running', createdAt: 300, chainId: 'ch-star', chainSeq: 3, parentId: 'dev-2', edgeKind: 'fork', plan: [{ text: '抽离航道层', status: 'completed' }, { text: '接入节流控制', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+                  { id: 'dev-3', text: '跃迁舰队动画节流', chainTitle: '星空图核心引擎改造', status: 'running', createdAt: 300, chainId: 'ch-star', chainSeq: 3, parentId: 'dev-2', edgeKind: 'fork', plan: [{ content: '抽离航道层', status: 'completed' }, { content: '接入节流控制', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
                   { id: 'dev-4', text: '旧版星云脚本（已封存）', status: 'sealed', createdAt: 350, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
                   { id: 'dev-5', text: '临时压测轨道（已停止）', status: 'stopped', createdAt: 360, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
                 ],
@@ -866,6 +1065,7 @@ test(
             await settleLodTransitions();
             check(starStage.getAttribute('data-zoom-lod') === 'overview', '1-bot default LOD is overview: ' + starStage.getAttribute('data-zoom-lod'));
             check(starStage.getAttribute('data-star-lod') === 'mid', '1-bot default star LOD is mid: ' + starStage.getAttribute('data-star-lod'));
+            check(starStage.getAttribute('data-show-routes') === '0', '1-bot overview sets data-show-routes=0');
             const glmLabel = starSvg.querySelector('.star-jun-label[data-map-chain-id="ch-glm"]');
             const curLabel = starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:cur-1"]');
             check(!!glmLabel && !!curLabel, 'both chain and solo sector labels render in 1-bot mid LOD');
@@ -874,6 +1074,19 @@ test(
             const midRouteTag = starSvg.querySelector('.star-route-tag');
             if (midRouteTag) check(getComputedStyle(midRouteTag).opacity === '0', 'route tags fade out in 1-bot mid LOD');
             assertCapitalPlatesVisible(starSvg, '1-bot mid LOD', { expectCompact: true, expectCounterScaled: false, checkZeroJunOverlap: true });
+
+            // Req 3 regression (matches user screenshot): NO routes, NO hyperlanes, NO #2 sub-node visible in overview!
+            const glmRoute = starSvg.querySelector('.star-route');
+            const glmGlow = starSvg.querySelector('.star-route-glow-group');
+            const glmSeq = starSvg.querySelector('.star-chain-seq-badge');
+            const glmHit = starSvg.querySelector('.star-hit');
+            const glmLane = starSvg.querySelector('.star-lane');
+            check(!!glmRoute && getComputedStyle(glmRoute).opacity === '0' && getComputedStyle(glmRoute).visibility === 'hidden', '1-bot overview hides internal chain route arrow');
+            check(!!glmGlow && getComputedStyle(glmGlow).opacity === '0' && getComputedStyle(glmGlow).visibility === 'hidden', '1-bot overview hides route glow');
+            check(!!glmHit && getComputedStyle(glmHit).opacity === '0' && getComputedStyle(glmHit).pointerEvents === 'none', '1-bot overview hides task star sub-nodes');
+            check(!!glmSeq && getComputedStyle(glmSeq).visibility === 'hidden', '1-bot overview hides #2 chain sequence badge');
+            check(!!glmLane && getComputedStyle(glmLane).opacity === '0' && getComputedStyle(glmLane).visibility === 'hidden', '1-bot overview hides hyperlanes');
+            check(starSvg.querySelectorAll('.star-constellation').length >= 6, '1-bot renders group-varied background constellations');
 
             // Verify 2-star chain label world anchor lies strictly inside its own 2-cell sector bounding box
             const glmAnchor = parseTranslateOnly(glmLabel);
@@ -907,6 +1120,8 @@ test(
           check(starSvg.querySelectorAll('.star-hit').length === 11, 'all 11 task star systems render on star map');
           check(starSvg.querySelectorAll('.star-cell').length === 15, 'all 15 territory cells render (4 capitals + 11 tasks)');
           check(starSvg.querySelectorAll('.empire-ribbon').length === 4, 'all 4 empire glow ribbons render');
+          check(starSvg.querySelectorAll('.star-constellation').length >= 6, 'background constellations render in deep space');
+          check(starSvg.querySelectorAll('.star-field-named').length >= 8, 'named bright field stars render in deep space');
           check(starSvg.querySelectorAll('.star-lane').length >= 10, 'hyperlanes render');
           check(starSvg.querySelectorAll('.star-route').length >= 5, 'task-chain + wormhole routes render');
           check(starSvg.querySelectorAll('.star-route.relay').length >= 3, 'all 3 cross-bot wormhole relays render');
@@ -1035,7 +1250,7 @@ test(
           check(starStage.getAttribute('data-zoom-lod') === 'overview', 'default fit enters overview LOD: ' + starStage.getAttribute('data-zoom-lod'));
           check(['macro', 'mid'].includes(starStage.getAttribute('data-star-lod')), 'default fit is overview star LOD: ' + starStage.getAttribute('data-star-lod'));
 
-          // 4b. Zoom out (< 0.52) -> macro / overview LOD
+          // 4b. Zoom out (< 0.52) -> macro / overview LOD (Req 3: routes, lanes & task stars stay strictly hidden)
           for (let z = 0; z < 8 && parseTransform(worldRoot).scale >= 0.52; z++) zoomOutBtn.click();
           await settleLodTransitions();
           check(starStage.getAttribute('data-zoom-lod') === 'overview' && starStage.getAttribute('data-star-lod') === 'macro', 'zooming out enters overview/macro LOD: scale=' + parseTransform(worldRoot).scale + ' lod=' + starStage.getAttribute('data-star-lod'));
@@ -1045,8 +1260,12 @@ test(
           check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'macro LOD hides star labels');
           check(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity === '0', 'macro LOD hides route tags');
           assertCapitalPlatesVisible(starSvg, '4-bot macro LOD', { expectCompact: true, expectCounterScaled: true, checkZeroJunOverlap: true });
+          check(getComputedStyle(starSvg.querySelector('.star-route')).opacity === '0' && getComputedStyle(starSvg.querySelector('.star-route')).visibility === 'hidden', 'macro LOD hides routes completely');
+          check(getComputedStyle(starSvg.querySelector('.star-route.relay')).opacity === '0', 'macro LOD hides cross-empire routes completely');
+          check(getComputedStyle(starSvg.querySelector('.star-lane')).opacity === '0', 'macro LOD hides hyperlanes completely');
+          check(getComputedStyle(starSvg.querySelector('.star-hit')).opacity === '0', 'macro LOD hides task star sub-nodes');
 
-          // 4c. Zoom to mid range (0.72..1.05) -> mid / overview LOD
+          // 4c. Zoom to mid range (0.72..1.05) -> mid / overview LOD (Req 3: routes, lanes & #seq sub-nodes stay hidden)
           for (let z = 0; z < 8 && parseTransform(worldRoot).scale < 0.78; z++) zoomInBtn.click();
           await settleLodTransitions();
           check(starStage.getAttribute('data-zoom-lod') === 'overview' && starStage.getAttribute('data-star-lod') === 'mid', 'mid-range zoom enters overview/mid LOD: scale=' + parseTransform(worldRoot).scale + ' lod=' + starStage.getAttribute('data-star-lod'));
@@ -1055,16 +1274,28 @@ test(
           check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'mid LOD fades star labels');
           check(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity === '0', 'mid LOD fades route tags');
           assertCapitalPlatesVisible(starSvg, '4-bot mid LOD', { expectCompact: true, expectCounterScaled: true, checkZeroJunOverlap: true });
+          check(getComputedStyle(starSvg.querySelector('.star-route')).opacity === '0' && getComputedStyle(starSvg.querySelector('.star-route')).visibility === 'hidden', 'mid LOD hides routes completely');
+          check(getComputedStyle(starSvg.querySelector('.star-hit')).opacity === '0' && getComputedStyle(starSvg.querySelector('.star-hit')).pointerEvents === 'none', 'mid LOD hides task star sub-nodes & disables clicks');
+          check(getComputedStyle(starSvg.querySelector('.star-chain-seq-badge')).visibility === 'hidden', 'mid LOD hides #seq badges');
           check(parseFloat(getComputedStyle(starSvg.querySelector('.empire-watermark')).opacity) > 0.85, 'mid LOD shows empire watermarks');
 
-          // 4d. Zoom in (>= 1.25) -> micro / detail LOD
+          // 4d. Zoom in (>= 1.25) -> micro / detail LOD (Req 3 & Req 5: routes, stars, #seq badges & subtle tags reveal cleanly)
           for (let z = 0; z < 10 && parseTransform(worldRoot).scale < 1.25; z++) zoomInBtn.click();
           await settleLodTransitions();
           check(starStage.getAttribute('data-zoom-lod') === 'detail' && starStage.getAttribute('data-star-lod') === 'micro', 'zooming in enters detail/micro LOD: scale=' + parseTransform(worldRoot).scale + ' lod=' + starStage.getAttribute('data-star-lod'));
+          check(starStage.getAttribute('data-show-routes') === '1', 'micro LOD sets data-show-routes=1');
           check(getComputedStyle(starSvg.querySelector('.star-jun-label')).opacity === '0', 'micro LOD fades out overview sector labels');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-hit')).opacity) > 0.9 && getComputedStyle(starSvg.querySelector('.star-hit')).visibility === 'visible', 'micro LOD reveals task star systems');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-route')).opacity) > 0.9 && getComputedStyle(starSvg.querySelector('.star-route')).visibility === 'visible', 'micro LOD reveals task-chain routes');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-lane')).opacity) > 0.9 && getComputedStyle(starSvg.querySelector('.star-lane')).visibility === 'visible', 'micro LOD reveals hyperlanes');
+          check(getComputedStyle(starSvg.querySelector('.star-chain-seq-badge')).visibility === 'visible', 'micro LOD reveals #seq badges');
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity) > 0.9, 'micro LOD reveals star names & task titles');
           assertCapitalPlatesVisible(starSvg, '4-bot micro LOD', { expectCompact: false, expectCounterScaled: false, checkZeroJunOverlap: false });
-          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity) > 0.9, 'micro LOD reveals route tags');
+          const routeTagOp = parseFloat(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity);
+          check(routeTagOp >= 0.72 && routeTagOp <= 0.96, 'micro LOD reveals subtle non-competing route tags: op=' + routeTagOp);
+          const tagTexts = [...starSvg.querySelectorAll('.star-route-tag text')].map((el) => el.textContent.trim());
+          check(tagTexts.some((t) => t.includes('接入节流控制') || t.includes('节流')), 'Req 5 running chain edge shows meaningful active step instead of generic 后续: ' + JSON.stringify(tagTexts));
+          check(tagTexts.some((t) => t.includes('边界')), 'Req 5 failed chain edge shows concise failure context: ' + JSON.stringify(tagTexts));
           check(parseFloat(getComputedStyle(starSvg.querySelector('.empire-watermark')).opacity) < 0.8, 'micro LOD softens empire watermarks');
 
           // 4e. Manual 全览/明细 toggle button
@@ -1111,7 +1342,9 @@ test(
           await flush(2);
           check(!starStage.hasAttribute('data-grid') && getComputedStyle(tacGrid).display === 'none', 'tactical grid toggles off cleanly');
 
-          // 6. Hover tooltip positioning relative to .star-stage (container-relative fix)
+          // 6. Hover tooltip positioning relative to .star-stage (container-relative fix) in detail LOD
+          lodToggleBtn.click();
+          await settleLodTransitions();
           const dev2Star = starSvg.querySelector('[data-map-task-id="dev-2"]');
           const stageRect = starStage.getBoundingClientRect();
           const hoverClientX = stageRect.left + Math.min(stageRect.width * 0.6, 420);
@@ -1119,7 +1352,7 @@ test(
           dev2Star.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: hoverClientX, clientY: hoverClientY }));
           await flush(3);
           const tt = starStage.querySelector('.star-intel-tooltip');
-          check(tt.classList.contains('show'), 'hovering star displays intel tooltip');
+          check(tt.classList.contains('show'), 'hovering star in detail LOD displays intel tooltip');
           check(tt.textContent.includes('超空间航道碰撞优化'), 'tooltip renders task title');
           const ttRect = tt.getBoundingClientRect();
           check(
@@ -1129,6 +1362,8 @@ test(
           starSvg.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
           await flush(2);
           check(!tt.classList.contains('show'), 'mouseleave hides tooltip');
+          fitBtn.click();
+          await settleLodTransitions();
 
           // 7. Status filtering
           const filterTabs = [...starStage.querySelectorAll('.star-filter-btn')];
@@ -1142,43 +1377,57 @@ test(
           await flush(3);
           check(!starSvg.querySelector('[data-map-task-id="dev-1"]').classList.contains('dimmed'), '全星域 filter restores all stars');
 
-          // 8. Overview direct-open chain click + inline renameChain via [data-rename-jun-id] + micro-LOD route-tag focusChain
+          // 8. Req 2: Overview multi-task zoom-to-sector vs single-task direct open + inline renameChain + micro-LOD route-tag focusChain
           await new Promise((r) => setTimeout(r, 180)); // past drag click suppression window
           const chainLabel = starSvg.querySelector('[data-map-chain-id="ch-star"]');
           check(!!chainLabel && chainLabel.textContent.includes('星空图核心引擎改造'), 'multi-task sector chain label renders unified chainTitle');
 
-          // 8a. Hovering chain overview label shows direct-open hint; solo overview label delegates to task tooltip
+          // 8a. Hovering multi-task chain label or cell in overview shows zoom-in hint; solo label shows direct-open task tooltip
           const chainRect = chainLabel.getBoundingClientRect();
           chainLabel.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: chainRect.left + chainRect.width / 2, clientY: chainRect.top + chainRect.height / 2 }));
           await flush(3);
-          check(tt.classList.contains('show') && tt.textContent.includes('点击进入任务话题') && !tt.textContent.includes('点击聚焦航道'), 'chain overview tooltip promises direct task open: ' + tt.textContent);
+          check(tt.classList.contains('show') && tt.textContent.includes('点击放大查看星系明细'), 'chain overview tooltip promises zoom-in to detail view: ' + tt.textContent);
           const soloLabel = starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:doc-1"]');
           check(!!soloLabel, 'solo sector label exists');
           const soloRect = soloLabel.getBoundingClientRect();
           soloLabel.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: soloRect.left + soloRect.width / 2, clientY: soloRect.top + soloRect.height / 2 }));
           await flush(3);
-          check(tt.classList.contains('show') && !tt.textContent.includes('星区任务链'), 'solo sector label delegates to task tooltip instead of chain tooltip: ' + tt.textContent);
+          check(tt.classList.contains('show') && tt.textContent.includes('点击进入任务话题') && !tt.textContent.includes('星区任务链'), 'solo sector label delegates to direct-open task tooltip: ' + tt.textContent);
           starSvg.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
           await flush(2);
 
-          // 8b. Clicking chain overview label directly opens head task (dev-2 waiting) instead of zooming/focusing
+          // 8b. Clicking multi-task chain overview label zooms & frames into detail/micro view (does NOT open TaskDetail!)
           chainLabel.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-          await flush(10);
-          check(!!document.querySelector('.task-detail') && document.querySelector('.group-chat-tabs').textContent.includes('话题'), 'clicking chain overview label directly opens TaskDetail + topic chat');
-          check(document.querySelector('.task-detail').textContent.includes('超空间航道碰撞优化'), 'clicking chain overview label opens head waiting task dev-2');
-          check(!starStage.querySelector('.star-route-banner'), 'clicking chain overview label does NOT enter focusChain banner');
-          document.querySelector('[aria-label="返回任务列表"]').click();
-          await flush(10);
-          check(getComputedStyle(starPane).display !== 'none' && starStage.getAttribute('data-zoom-lod') === 'overview', 'returning from direct-opened chain task returns to overview Star Map');
+          await waitFor(() => starStage.getAttribute('data-zoom-lod') === 'detail' && parseTransform(worldRoot).scale >= 1.28, 30, 50);
+          await settleLodTransitions();
+          check(!document.querySelector('.task-detail'), 'clicking multi-task chain overview label does NOT open TaskDetail directly');
+          check(!starStage.querySelector('.star-route-banner'), 'clicking multi-task chain overview label does NOT enter focusChain banner');
+          check(
+            starStage.getAttribute('data-zoom-lod') === 'detail' && starStage.getAttribute('data-star-lod') === 'micro',
+            'clicking multi-task chain overview label zooms into detail/micro view: lod=' + starStage.getAttribute('data-zoom-lod') + '/' + starStage.getAttribute('data-star-lod') + ' tr=' + worldRoot.getAttribute('transform') + ' pan=' + panLayer.style.transform + ' errs=' + JSON.stringify(pageErrors) + ' cerrs=' + JSON.stringify(consoleErrors),
+          );
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-route')).opacity) > 0.9, 'zooming into multi-task chain reveals internal routes cleanly');
+          fitBtn.click();
+          await settleLodTransitions();
 
-          // 8c. Clicking a chain polygon cell (.star-cell) in overview LOD directly opens that exact cell task (dev-1)
+          // 8c. Clicking a multi-task chain polygon cell (.star-cell) in overview ALSO zooms into detail (NOT opening TaskDetail!)
           starSvg.querySelector('.star-cell[data-hit-id="dev-1"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          await waitFor(() => starStage.getAttribute('data-zoom-lod') === 'detail' && parseTransform(worldRoot).scale >= 1.28, 30, 50);
+          await settleLodTransitions();
+          check(!document.querySelector('.task-detail'), 'clicking multi-task .star-cell in overview zooms in instead of opening TaskDetail');
+          check(starStage.getAttribute('data-zoom-lod') === 'detail', 'clicking multi-task .star-cell in overview enters detail view');
+          fitBtn.click();
+          await settleLodTransitions();
+
+          // 8d. Clicking a SINGLE-TASK sector label or cell in overview directly opens its TaskDetail!
+          soloLabel.dispatchEvent(new MouseEvent('click', { bubbles: true }));
           await flush(10);
-          check(!!document.querySelector('.task-detail') && document.querySelector('.task-detail').textContent.includes('星图着色器与坐标底座'), 'clicking chain .star-cell in overview directly opens that cell task dev-1');
+          check(!!document.querySelector('.task-detail') && document.querySelector('.task-detail').textContent.includes('补充星图操作指南'), 'clicking single-task overview label directly opens TaskDetail for doc-1');
           document.querySelector('[aria-label="返回任务列表"]').click();
           await flush(10);
+          check(getComputedStyle(starPane).display !== 'none' && starStage.getAttribute('data-zoom-lod') === 'overview', 'returning from single-task detail returns to overview Star Map');
 
-          // 8d. Inline chain rename via [data-rename-jun-id="ch-star"]
+          // 8e. Inline chain rename via [data-rename-jun-id="ch-star"]
           const starRenameBtn = starSvg.querySelector('[data-rename-jun-id="ch-star"]');
           check(!!starRenameBtn, 'controllable star chain exposes rename trigger');
           starRenameBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -1191,7 +1440,7 @@ test(
           await flush(8);
           check(starSvg.querySelector('[data-map-chain-id="ch-star"]').textContent.includes('星海核心引擎二期'), 'renaming chain updates star map live');
 
-          // 8e. Micro-LOD route-tag still focuses chain cleanly and exits back to full galaxy
+          // 8f. Micro-LOD route-tag still focuses chain cleanly and exits back to full galaxy
           lodToggleBtn.click();
           await settleLodTransitions();
           const routeTag = starSvg.querySelector('.star-route-tag[data-hit-chain-id="ch-star"]');
@@ -1206,14 +1455,12 @@ test(
           await flush(4);
           check(!starStage.querySelector('.star-route-banner'), 'exiting chain focus dismisses banner');
           check(!starSvg.querySelector('[data-map-task-id="doc-1"]').classList.contains('dimmed'), 'all stars un-dim after exiting chain focus');
-          fitBtn.click();
-          await settleLodTransitions();
 
-          // 9. Clicking a star system opens Vega TaskDetail + topic chat, and back returns cleanly to 星空图 (NOT 疆域图!)
+          // 9. In detail view, clicking a specific star system opens Vega TaskDetail + topic chat, and back returns cleanly to 星空图 (NOT 疆域图!)
           await new Promise((r) => setTimeout(r, 160));
           starSvg.querySelector('[data-map-task-id="dev-2"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));
           await flush(10);
-          check(!!document.querySelector('.task-detail') && document.querySelector('.group-chat-tabs').textContent.includes('话题'), 'clicking star opens TaskDetail + topic chat');
+          check(!!document.querySelector('.task-detail') && document.querySelector('.group-chat-tabs').textContent.includes('话题'), 'clicking star in detail view opens TaskDetail + topic chat');
           check(!document.querySelector('.city-modal'), 'prototype city-modal never appears');
           const backBtn = document.querySelector('[aria-label="返回任务列表"]');
           check(backBtn.getAttribute('title') === '返回星空图', 'back button tooltip says 返回星空图: ' + backBtn.getAttribute('title'));
@@ -1222,6 +1469,8 @@ test(
           check(getComputedStyle(starPane).display !== 'none', 'back returns to 星空图');
           check(getComputedStyle(territoryPane).display === 'none', 'back does NOT jump to 疆域图');
           check(starBtn.classList.contains('active') && !territoryBtn.classList.contains('active'), '星空图 remains active after returning from TaskDetail');
+          fitBtn.click();
+          await settleLodTransitions();
 
           // 10. Clicking a bot capital filters chat to that bot (select-bot) and auto-@s on send
           await new Promise((r) => setTimeout(r, 160));
@@ -1251,9 +1500,9 @@ test(
             throw '__STOP__';
           }
 
-          // Entering TaskDetail from fullscreen Star Map and returning restores fullscreen & preserves camera
-          starStage.querySelector('.star-zoom-box button[title="放大"]').click();
-          await flush(4);
+          // Entering TaskDetail from fullscreen Star Map (in detail LOD) and returning restores fullscreen & preserves camera
+          lodToggleBtn.click();
+          await settleLodTransitions();
           const fsCamBeforeTask = starSvg.querySelector('#starWorldRoot').getAttribute('transform');
           await new Promise((r) => setTimeout(r, 160));
           starSvg.querySelector('[data-map-task-id="dev-2"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));

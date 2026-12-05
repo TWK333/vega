@@ -8,7 +8,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import Icon from "./Icon.vue";
 import { theme } from "./theme.js";
 import { taskDisplayTitle } from "./conversation.js";
-import { pickHeadTask, resolveChainTitle } from "../../shared/task-chain";
+import { resolveChainTitle } from "../../shared/task-chain";
 import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, shortTime, taskLabel } from "./task-status.js";
 import { PIXEL_GRID_SIZE, renderPixelFrame } from "./pixel-avatar.js";
 import {
@@ -100,9 +100,12 @@ let dragStart = { x: 0, y: 0, camX: 0, camY: 0 };
 let pinchStart = null; // { dist, midX, midY, camX, camY, scale, left, top }
 let velocity = { vx: 0, vy: 0, lastX: 0, lastY: 0, lastT: 0 };
 let inertiaRaf = 0;
+let cameraAnimRaf = 0;
+let cameraAnimTimer = 0;
 let wheelCommitTimer = 0;
 let pointerInteracting = false;
 let inertiaInteracting = false;
+let cameraAnimInteracting = false;
 let wheelInteracting = false;
 let cachedWorldRoot = null;
 let cachedSquareCuts = null;
@@ -391,6 +394,14 @@ function collectEntrancePieces(pieces, layout, seedOffset) {
       coverBox(cx - hw, cy - hh, cx + hw, cy + hh);
     }
   }
+  if (renderIndex.junAreas?.size) {
+    const jScale = junLabelCounterScale(cam.scale);
+    for (const a of renderIndex.junAreas.values()) {
+      const hw = ((a.inscribedW || 120) * 0.52) * jScale;
+      const hh = ((a.inscribedH || 74) * 0.52) * jScale;
+      coverBox(a.cx - hw, a.cy - hh, a.cx + hw, a.cy + hh);
+    }
+  }
   return [...byKey.values()];
 }
 
@@ -677,11 +688,57 @@ const provinces = computed(() =>
   buildProvinces(props.members, props.group?.employees, props.group?.running),
 );
 
+function textVisualUnits(str) {
+  let sum = 0;
+  for (const ch of [...String(str || "")]) {
+    const code = ch.codePointAt(0) || 0;
+    if (code <= 0x20) sum += 0.36;
+    else if (code <= 0x7e) sum += /[A-ZMW]/.test(ch) ? 0.66 : 0.54;
+    else sum += 1;
+  }
+  return sum;
+}
+
+function truncateVisualText(raw, maxUnits) {
+  const text = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  if (textVisualUnits(text) <= maxUnits) return text;
+  let acc = 0;
+  let out = "";
+  for (const ch of [...text]) {
+    const code = ch.codePointAt(0) || 0;
+    const u = code <= 0x20 ? 0.36 : code <= 0x7e ? (/[A-ZMW]/.test(ch) ? 0.66 : 0.54) : 1;
+    if (acc + u > maxUnits - 0.85) {
+      const cleaned = out
+        .replace(/\s*[（(\[【][^）)\]】]{0,4}$/, "")
+        .replace(/[\s（(\[【:：\-·/、，,;；]+$/, "")
+        .trimEnd();
+      return (cleaned || out.trimEnd()) + "…";
+    }
+    out += ch;
+    acc += u;
+  }
+  return out;
+}
+
 const flatTasks = computed(() => {
   const out = [];
   for (const member of props.members || []) {
     for (const task of member.tasks || []) {
       const fullTitle = taskDisplayTitle(task);
+      const compactPlan = Array.isArray(task.plan) && task.plan.length
+        ? task.plan.map((s) => ({
+            content: String(s?.content || ""),
+            text: String(s?.text || ""),
+            status: String(s?.status || ""),
+          }))
+        : null;
+      const lastProgress = Array.isArray(task.progress) && task.progress.length ? task.progress[task.progress.length - 1] : null;
+      const latestProgressText = typeof lastProgress === "string"
+        ? lastProgress
+        : String(lastProgress?.text || lastProgress?.content || "");
+      const compactResult = String(task.result || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      const compactCompletion = String(task.completion || "").replace(/\s+/g, " ").trim().slice(0, 120);
       out.push({
         id: task.id,
         status: task.status,
@@ -692,12 +749,24 @@ const flatTasks = computed(() => {
         chainTitle: task.chainTitle || "",
         parentId: task.parentId,
         edgeKind: task.edgeKind,
+        branchLabel: task.branchLabel || "",
+        title: task.title || "",
+        text: task.text || "",
+        summary: task.summary || "",
+        result: compactResult,
+        completion: compactCompletion,
+        waiting: task.waiting || "",
+        approval: task.approval || "",
+        error: task.error || "",
+        queueReason: task.queueReason || "",
+        plan: compactPlan,
+        progress: latestProgressText ? [{ text: latestProgressText }] : null,
         canControl: Boolean(task.canControl),
         requester: task.requester && { id: task.requester.id, kind: task.requester.kind, name: task.requester.name },
         progressBar: isRunningTask(task.status) ? planProgress(task.plan) : null,
         provinceId: member.id,
         fullTitle,
-        shortTitle: fullTitle.length > 13 ? fullTitle.slice(0, 12) + "…" : fullTitle,
+        shortTitle: truncateVisualText(fullTitle, 11),
         intel: taskNote(task),
         mapState: mapStateOf(task.status),
       });
@@ -854,7 +923,10 @@ function drawSeams(g, seedOffset, force = false) {
 }
 
 function syncInteractingClass() {
-  stageEl.value?.classList.toggle("is-interacting", pointerInteracting || inertiaInteracting || wheelInteracting);
+  stageEl.value?.classList.toggle(
+    "is-interacting",
+    pointerInteracting || inertiaInteracting || wheelInteracting || cameraAnimInteracting,
+  );
 }
 
 function setInteracting(active) {
@@ -866,9 +938,7 @@ function syncZoomLod() {
   const next = resolveZoomLod(cam.scale, zoomLod.value, !!focusedChainId.value);
   if (zoomLod.value !== next) {
     zoomLod.value = next;
-    clearHoveredNode();
-    clearHoveredJun();
-    hideTooltip();
+    clearSvgHover();
   }
 }
 
@@ -952,7 +1022,23 @@ function applyGestureTransform() {
       : `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${ds.toFixed(4)})`;
 }
 
+function stopCameraAnim() {
+  if (cameraAnimRaf) {
+    cancelAnimationFrame(cameraAnimRaf);
+    cameraAnimRaf = 0;
+  }
+  if (cameraAnimTimer) {
+    clearTimeout(cameraAnimTimer);
+    cameraAnimTimer = 0;
+  }
+  if (cameraAnimInteracting) {
+    cameraAnimInteracting = false;
+    syncInteractingClass();
+  }
+}
+
 function stopInertia() {
+  stopCameraAnim();
   if (inertiaRaf) {
     cancelAnimationFrame(inertiaRaf);
     inertiaRaf = 0;
@@ -997,6 +1083,7 @@ function fitCamera(layout) {
 function flyTo(x, y, targetScale = 1.15) {
   const rect = getViewportRect();
   if (!rect) return;
+  stopCameraAnim();
   if (props.active && rect.width > 0 && rect.height > 0) {
     lastObservedSize = { width: rect.width, height: rect.height };
   }
@@ -1006,15 +1093,150 @@ function flyTo(x, y, targetScale = 1.15) {
   applyTransform();
 }
 
+function animateCameraTo(targetWorldX, targetWorldY, targetScale, { centerX, centerY, duration = 280 } = {}) {
+  const rect = getViewportRect();
+  if (!rect) return;
+  if (props.active && rect.width > 0 && rect.height > 0) {
+    lastObservedSize = { width: rect.width, height: rect.height };
+  }
+  cancelActiveFlip();
+  stopInertia();
+
+  const endScale = Math.min(2.2, Math.max(0.45, targetScale));
+  const cxVp = Number.isFinite(centerX) ? centerX : rect.width / 2;
+  const cyVp = Number.isFinite(centerY) ? centerY : rect.height / 2;
+  const endCamX = cxVp - targetWorldX * endScale;
+  const endCamY = cyVp - targetWorldY * endScale;
+
+  const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reducedMotion || duration <= 0 || typeof requestAnimationFrame === "undefined" || !props.active) {
+    cam.scale = endScale;
+    cam.x = endCamX;
+    cam.y = endCamY;
+    applyTransform(true);
+    return;
+  }
+
+  const startScale = cam.scale || 1;
+  const startWorldX = (cxVp - cam.x) / startScale;
+  const startWorldY = (cyVp - cam.y) / startScale;
+  const scaleRatio = endScale / startScale;
+  if (Math.hypot(endCamX - cam.x, endCamY - cam.y) < 1 && Math.abs(scaleRatio - 1) < 0.005) {
+    cam.scale = endScale;
+    cam.x = endCamX;
+    cam.y = endCamY;
+    applyTransform(true);
+    return;
+  }
+
+  cameraAnimInteracting = true;
+  syncInteractingClass();
+  let startAt = 0;
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (cameraAnimRaf) {
+      cancelAnimationFrame(cameraAnimRaf);
+      cameraAnimRaf = 0;
+    }
+    if (cameraAnimTimer) {
+      clearTimeout(cameraAnimTimer);
+      cameraAnimTimer = 0;
+    }
+    cameraAnimInteracting = false;
+    syncInteractingClass();
+    if (!props.active) return;
+    cam.scale = endScale;
+    cam.x = endCamX;
+    cam.y = endCamY;
+    applyTransform(true);
+  };
+  const step = (now) => {
+    if (finished) return;
+    if (!props.active) {
+      stopCameraAnim();
+      return;
+    }
+    if (!startAt) startAt = now;
+    const rawT = Math.min(1, Math.max(0, (now - startAt) / duration));
+    if (rawT >= 1) {
+      finish();
+      return;
+    }
+    const ease = 1 - Math.pow(1 - rawT, 3);
+    const curScale = startScale * Math.pow(scaleRatio, ease);
+    const curWorldX = startWorldX + (targetWorldX - startWorldX) * ease;
+    const curWorldY = startWorldY + (targetWorldY - startWorldY) * ease;
+    cam.scale = curScale;
+    cam.x = cxVp - curWorldX * curScale;
+    cam.y = cyVp - curWorldY * curScale;
+    applyGestureTransform();
+    cameraAnimRaf = requestAnimationFrame(step);
+  };
+  cameraAnimTimer = setTimeout(finish, duration + 40);
+  cameraAnimRaf = requestAnimationFrame(step);
+}
+
 function flyToTask(taskId) {
   const pos = lastLayout?.coords.get(taskId);
   if (pos) flyTo(pos.cx, pos.cy, Math.max(cam.scale, DETAIL_ZOOM_ENTER + 0.16));
 }
 
-function pickAreaOpenTask(area) {
-  if (!area?.tasks?.length) return null;
-  const visible = area.tasks.filter((t) => matchesFilter(t));
-  return pickHeadTask(visible, area.tasks) || area.tasks[0] || null;
+function isMultiTaskJun(area) {
+  return Boolean(area && (area.isChain || (area.tasks?.length || 0) > 1));
+}
+
+function flyToJun(area) {
+  if (performance.now() < suppressClickUntil) return;
+  const rect = getViewportRect();
+  if (!rect || !area) return;
+  cancelActiveFlip();
+  stopInertia();
+  clearSvgHover();
+
+  let minX = area.bounds?.minX ?? Infinity;
+  let maxX = area.bounds?.maxX ?? -Infinity;
+  let minY = area.bounds?.minY ?? Infinity;
+  let maxY = area.bounds?.maxY ?? -Infinity;
+  for (const t of area.tasks || []) {
+    const pos = lastLayout?.coords.get(t.id);
+    if (!pos) continue;
+    minX = Math.min(minX, pos.cx - 74);
+    maxX = Math.max(maxX, pos.cx + 74);
+    minY = Math.min(minY, pos.cy - 48);
+    maxY = Math.max(maxY, pos.cy + (t.mapState === "beacon" ? 64 : t.mapState === "marching" ? 50 : 42));
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(maxX) || !Number.isFinite(minY) || !Number.isFinite(maxY)) {
+    minX = area.cx - 90;
+    maxX = area.cx + 90;
+    minY = area.cy - 90;
+    maxY = area.cy + 90;
+  }
+
+  const worldPad = 26;
+  const blockW = Math.max(120, maxX - minX + worldPad * 2);
+  const blockH = Math.max(120, maxY - minY + worldPad * 2);
+
+  const hasBeacons = beaconTasks.value.length > 0;
+  const leftSafe = hasBeacons && rect.width > 980 ? 296 : 44;
+  const rightSafe = 54;
+  const topSafe = 80;
+  const bottomSafe = 66;
+  const availW = Math.max(220, rect.width - leftSafe - rightSafe);
+  const availH = Math.max(180, rect.height - topSafe - bottomSafe);
+
+  const fitScale = Math.min(availW / blockW, availH / blockH);
+  const minDetailScale = DETAIL_ZOOM_ENTER + 0.1;
+  const targetScale = Math.min(1.75, Math.max(minDetailScale, fitScale));
+  const midX = (minX + maxX) * 0.5;
+  const midY = (minY + maxY) * 0.5;
+
+  animateCameraTo(midX, midY, targetScale, {
+    centerX: leftSafe + availW / 2,
+    centerY: topSafe + availH / 2,
+    duration: 280,
+  });
 }
 
 function toggleZoomLod() {
@@ -1175,7 +1397,7 @@ function syncFilterAndFocus() {
     }
     road.underEl.classList.toggle("dimmed", dimmed);
     road.roadEl.classList.toggle("dimmed", dimmed);
-    road.pillEl.setAttribute("opacity", dimmed ? "0.2" : "1");
+    road.pillEl?.setAttribute("opacity", dimmed ? "0.16" : road.normalOpacity || "0.86");
   }
   for (const { area, g } of renderIndex.junLabels.values()) {
     const anyMatch = area.tasks.some((t) => matchById.get(t.id) ?? matchesFilter(t));
@@ -1371,7 +1593,7 @@ function junStateLabel(area) {
 
 function showJunTooltip(area, prov, e) {
   if (performance.now() - lastTouchAt < 650) return;
-  if (!area.isChain && area.tasks[0]) {
+  if (!isMultiTaskJun(area) && area.tasks[0]) {
     showTaskTooltip(area.tasks[0], prov, e);
     return;
   }
@@ -1392,7 +1614,7 @@ function showJunTooltip(area, prov, e) {
     title,
     intel: preview + extra,
     meta: latestAt ? `最近更新 ${shortTime(latestAt)}` : "",
-    hint: "点击打开任务话题 ›",
+    hint: `点击放大查看 ${area.tasks.length} 个任务 ›`,
   };
 }
 
@@ -1520,6 +1742,7 @@ function activateSvgHover(el, e) {
 }
 
 function onSvgClick(e) {
+  if (performance.now() < suppressClickUntil) return;
   const el = e.target instanceof Element ? e.target.closest("[data-hit-kind]") : null;
   if (!el || !cachedWorldRoot?.contains(el)) return;
   const kind = el.getAttribute("data-hit-kind");
@@ -1555,7 +1778,15 @@ function onSvgClick(e) {
   if (kind === "task-tile") {
     const taskId = el.getAttribute("data-hit-id");
     const task = taskId ? renderIndex.taskById.get(taskId) : null;
-    if (task) openTask(task);
+    if (!task) return;
+    if (zoomLod.value === "overview") {
+      const area = renderIndex.junAreas.get(junIdOf(task));
+      if (isMultiTaskJun(area)) {
+        flyToJun(area);
+        return;
+      }
+    }
+    openTask(task);
     return;
   }
   if (kind === "city-hit") {
@@ -1567,8 +1798,12 @@ function onSvgClick(e) {
   if (kind === "jun-label") {
     const jid = el.getAttribute("data-map-jun-id");
     const area = jid ? renderIndex.junAreas.get(jid) : null;
-    const target = pickAreaOpenTask(area);
-    if (target) openTask(target);
+    if (!area) return;
+    if (isMultiTaskJun(area)) {
+      flyToJun(area);
+      return;
+    }
+    if (area.tasks[0]) openTask(area.tasks[0]);
   }
 }
 
@@ -1891,7 +2126,9 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
   for (const task of taskList) {
     const shape = layout.coords.get(task.id);
     if (!shape) continue;
-    const jPal = junColors.get(junIdOf(task))[mode];
+    const jid = junIdOf(task);
+    const jPal = junColors.get(jid)[mode];
+    const isChainTile = Boolean(junMetaById.value.get(jid)?.isChain);
     const st = task.mapState;
     const isAdvancing = st === "marching";
     const lifecycleTint = LIFECYCLE_TERRITORY_TINTS[st]?.[mode];
@@ -1907,11 +2144,10 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
       "stroke-width": 0.9,
       "fill-opacity": isAdvancing ? (mode === "dark" ? "0.62" : "0.66") : st === "camped" ? "0.58" : "1",
       style: `--tile-hover:${hoverFill};--tile-hover-stroke:${hoverStroke};`,
-      class: `region-tile ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "tile-cancelled" : ""} ${isAdvancing ? "tile-marching" : ""}`,
+      class: `region-tile ${isChainTile ? "is-chain" : "is-single"} ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "tile-cancelled" : ""} ${isAdvancing ? "tile-marching" : ""}`,
       "data-hit-kind": "task-tile",
       "data-hit-id": task.id,
     });
-    const jid = junIdOf(task);
     hoveredNodes.tiles.set(task.id, path);
     if (!hoveredJuns.tiles.has(jid)) hoveredJuns.tiles.set(jid, []);
     hoveredJuns.tiles.get(jid).push(path);
@@ -2165,6 +2401,20 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
 
   // Layer 5: Marching Routes & Cross-Province Relays
   const roadLayer = svgNode("g", { "data-layer": "content" });
+  const placedRoadPillRects = [];
+  const landmarkObstacles = [];
+  for (const shape of layout.coords.values()) {
+    landmarkObstacles.push(
+      { minX: shape.cx - 66, maxX: shape.cx + 66, minY: shape.cy + 10, maxY: shape.cy + 42 },
+      { minX: shape.cx - 24, maxX: shape.cx + 24, minY: shape.cy - 34, maxY: shape.cy + 8 },
+    );
+  }
+  const rectOverlap = (a, b) => {
+    const ox = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+    if (ox <= 0) return 0;
+    const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+    return oy > 0 ? ox * oy : 0;
+  };
   function drawRoad({ from, to, kind, label, active, dimmed, chainId = "", taskId = "", taskIds = [], isRelayRoad = false }) {
     const dx = to.cx - from.cx;
     const dy = to.cy - from.cy;
@@ -2194,49 +2444,115 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
     roadLayer.appendChild(underEl);
     roadLayer.appendChild(roadEl);
 
-    const lx = 0.25 * x1 + 0.5 * cx + 0.25 * x2;
-    const ly = 0.25 * y1 + 0.5 * cy + 0.25 * y2;
-    const pw = label.length > 2 ? 56 : 40;
-    const pillAttrs = {
-      transform: `translate(${lx.toFixed(1)}, ${ly.toFixed(1)})`,
-      class: "road-pill road-detail",
-      style: chainId ? "cursor:pointer" : "pointer-events:none",
-      opacity: dimmed ? "0.2" : "1",
-    };
-    if (chainId) {
-      pillAttrs["data-hit-kind"] = "road-pill";
-      pillAttrs["data-hit-chain-id"] = chainId;
-      if (taskId) pillAttrs["data-hit-task-id"] = taskId;
+    const rawLabel = String(label || "").replace(/\s+/g, " ").trim();
+    const displayLabel = truncateVisualText(rawLabel, 7);
+    const normalOpacity = active || isRetry || isRelay ? "0.9" : "0.82";
+    let pillG = null;
+    if (displayLabel) {
+      const ph = 15.5;
+      const pw = Math.max(32, Math.min(88, Math.ceil(textVisualUnits(displayLabel) * 9.0 + 13)));
+      const bezPt = (t) => {
+        const u = 1 - t;
+        return {
+          x: u * u * x1 + 2 * u * t * cx + t * t * x2,
+          y: u * u * y1 + 2 * u * t * cy + t * t * y2,
+        };
+      };
+      const basePt = bezPt(0.5);
+      const candidates = [
+        { x: basePt.x, y: basePt.y, bias: 0 },
+        { x: basePt.x + nx * 12, y: basePt.y + ny * 12, bias: 18 },
+        { x: basePt.x - nx * 12, y: basePt.y - ny * 12, bias: 22 },
+        { ...bezPt(0.42), bias: 28 },
+        { ...bezPt(0.58), bias: 28 },
+        { x: basePt.x + nx * 20, y: basePt.y + ny * 20, bias: 40 },
+        { x: basePt.x - nx * 20, y: basePt.y - ny * 20, bias: 44 },
+      ];
+      let bestPos = candidates[0];
+      let bestCost = Infinity;
+      let bestRect = null;
+      for (const cand of candidates) {
+        const rect = {
+          minX: cand.x - pw / 2 - 2,
+          maxX: cand.x + pw / 2 + 2,
+          minY: cand.y - ph / 2 - 2,
+          maxY: cand.y + ph / 2 + 2,
+        };
+        let cost = cand.bias;
+        for (const obs of landmarkObstacles) cost += rectOverlap(rect, obs) * 4;
+        for (const placed of placedRoadPillRects) cost += rectOverlap(rect, placed) * 3;
+        if (cost < bestCost) {
+          bestCost = cost;
+          bestPos = cand;
+          bestRect = rect;
+        }
+      }
+      if (bestRect) placedRoadPillRects.push(bestRect);
+
+      const pillAttrs = {
+        transform: `translate(${bestPos.x.toFixed(1)}, ${bestPos.y.toFixed(1)})`,
+        class: "road-pill road-detail",
+        style: chainId ? "cursor:pointer" : "pointer-events:none",
+        opacity: dimmed ? "0.16" : normalOpacity,
+      };
+      if (chainId) {
+        pillAttrs["data-hit-kind"] = "road-pill";
+        pillAttrs["data-hit-chain-id"] = chainId;
+        if (taskId) pillAttrs["data-hit-task-id"] = taskId;
+      }
+      pillG = svgNode("g", pillAttrs);
+      const accentStroke = isRelay
+        ? mode === "dark"
+          ? "#f472b6"
+          : "#be185d"
+        : isRetry
+          ? mode === "dark"
+            ? "#fbbf24"
+            : "#d97706"
+          : active
+            ? mode === "dark"
+              ? "#60a5fa"
+              : "#2860e1"
+            : mode === "dark"
+              ? "#94a3b8"
+              : "#64748b";
+      const textCol = isRelay
+        ? mode === "dark"
+          ? "#f9a8d4"
+          : "#9d174d"
+        : isRetry
+          ? mode === "dark"
+            ? "#fcd34d"
+            : "#b45309"
+          : active
+            ? mode === "dark"
+              ? "#93c5fd"
+              : "#1d4ed8"
+            : mode === "dark"
+              ? "rgba(203, 213, 225, 0.88)"
+              : "rgba(71, 85, 105, 0.88)";
+      pillG.appendChild(
+        svgNode("rect", {
+          x: (-pw / 2).toFixed(1),
+          y: (-ph / 2).toFixed(1),
+          width: pw.toFixed(1),
+          height: ph.toFixed(1),
+          rx: (ph / 2).toFixed(2),
+          fill: mode === "dark" ? "rgba(15, 23, 42, 0.8)" : "rgba(248, 250, 252, 0.86)",
+          stroke: accentStroke,
+          "stroke-width": 0.9,
+          "stroke-opacity": isRelay || isRetry || active ? 0.56 : 0.36,
+        }),
+      );
+      pillG.appendChild(
+        svgNode("text", { "text-anchor": "middle", y: 3, "font-size": 8.8, "font-weight": 600, fill: textCol }, displayLabel),
+      );
+      if (rawLabel && rawLabel !== displayLabel) {
+        pillG.appendChild(svgNode("title", {}, rawLabel));
+      }
+      roadLayer.appendChild(pillG);
     }
-    const pillG = svgNode("g", pillAttrs);
-    const strokeCol = isRelay
-      ? mode === "dark"
-        ? "#f472b6"
-        : "#be185d"
-      : isRetry
-        ? "#d97706"
-        : active
-          ? "#2860e1"
-          : mode === "dark"
-            ? "#94a3b8"
-            : "#64748b";
-    pillG.appendChild(
-      svgNode("rect", {
-        x: -pw / 2,
-        y: -9,
-        width: pw,
-        height: 18,
-        rx: 9,
-        fill: mode === "dark" ? "#0f172a" : "#ffffff",
-        stroke: strokeCol,
-        "stroke-width": 1.3,
-      }),
-    );
-    pillG.appendChild(
-      svgNode("text", { "text-anchor": "middle", y: 3.5, "font-size": 10, "font-weight": 700, fill: strokeCol }, label),
-    );
-    roadLayer.appendChild(pillG);
-    renderIndex.roads.push({ underEl, roadEl, pillEl: pillG, taskIds, isRelay: isRelayRoad || isRelay });
+    renderIndex.roads.push({ underEl, roadEl, pillEl: pillG, normalOpacity, taskIds, isRelay: isRelayRoad || isRelay });
   }
 
   for (const task of taskList) {
@@ -2245,13 +2561,15 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
     if (task.parentId && layout.coords.has(task.parentId)) {
       const from = layout.coords.get(task.parentId);
       const to = layout.coords.get(task.id);
+      const parentTask = taskById.get(task.parentId) || null;
+      const edgeKind = task.edgeKind || "follow_up";
       drawRoad({
         from,
         to,
-        kind: task.edgeKind || "follow_up",
-        label: mapEdgeLabel(task.edgeKind),
+        kind: edgeKind,
+        label: mapEdgeLabel(edgeKind, { task, parentTask }),
         active: st === "marching" || st === "beacon",
-        dimmed: !matchesFilter(task) && !matchesFilter(taskById.get(task.parentId) || task),
+        dimmed: !matchesFilter(task) && !matchesFilter(parentTask || task),
         chainId: task.chainId || "",
         taskId: task.id,
         taskIds: [task.id, task.parentId],
@@ -2261,11 +2579,12 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
       const capShape = layout.coords.get(capitalNodeId(task.provinceId));
       const to = layout.coords.get(task.id);
       if (capShape && to) {
+        const launchKind = st === "beacon" ? "retry" : "attack";
         drawRoad({
           from: capShape,
           to,
-          kind: st === "beacon" ? "retry" : "attack",
-          label: st === "marching" ? "进攻中" : taskLabel(task.status),
+          kind: launchKind,
+          label: mapEdgeLabel(launchKind, { task }),
           active: st === "marching" || st === "beacon",
           dimmed: !matchesFilter(task),
           taskIds: [task.id],
@@ -2703,9 +3022,14 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
     }
     g.appendChild(glyph);
 
-    // City Nameplate
+    // City Nameplate (adapted to visual width & cell cavity, centered inside the cell)
     const prog = task.progressBar;
-    const plateW = 136;
+    const minPlateW = st === "marching" ? 116 : 94;
+    const maxPlateW = pos.inscribedW ? Math.max(minPlateW, Math.min(144, Math.round(pos.inscribedW * 0.96))) : 144;
+    const maxTitleUnits = Math.max(6.5, (maxPlateW - 20) / 11.2);
+    const displayCityTitle = truncateVisualText(task.fullTitle, Math.min(11, maxTitleUnits));
+    const labelUnits = textVisualUnits(displayCityTitle);
+    const plateW = Math.max(minPlateW, Math.min(maxPlateW, Math.ceil(labelUnits * 11.2 + 20)));
     const plateH = st === "marching" ? 34 : 25;
     const plateStroke =
       st === "beacon"
@@ -2731,7 +3055,7 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
           : "rgba(255, 255, 255, 0.96)";
     g.appendChild(
       svgNode("rect", {
-        x: -plateW / 2,
+        x: (-plateW / 2).toFixed(1),
         y: 12,
         width: plateW,
         height: plateH,
@@ -2748,7 +3072,7 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
         "text",
         {
           x: 0,
-          y: 28,
+          y: st === "marching" ? 27.3 : 28.3,
           "text-anchor": "middle",
           fill:
             st === "cancelled" || st === "sealed"
@@ -2762,7 +3086,7 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
           "font-weight": 700,
           ...(st === "cancelled" ? { "text-decoration": "line-through" } : {}),
         },
-        task.shortTitle,
+        displayCityTitle,
       ),
     );
 
@@ -2770,7 +3094,7 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
       g.appendChild(
         svgNode("rect", {
           x: -48,
-          y: 34,
+          y: 35,
           width: 96,
           height: 4.5,
           rx: 2.25,
@@ -2783,7 +3107,7 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
         g.appendChild(
           svgNode("rect", {
             x: -48,
-            y: 34,
+            y: 35,
             width: (96 * pct) / 100,
             height: 4.5,
             rx: 2.25,
@@ -2853,9 +3177,12 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
     g.appendChild(rotG);
 
     const lineHeight = fontSize * 1.22;
-    const totalTextH = lines.length * lineHeight;
-    const blockOffsetY = showBadge ? -10 : 0;
-    const firstY = -totalTextH / 2 + fontSize * 0.84 + blockOffsetY;
+    const bh = 19;
+    const badgeGap = 6;
+    const textVisH = (lines.length - 1) * lineHeight + fontSize;
+    const totalVisH = showBadge ? textVisH + badgeGap + bh : textVisH;
+    const topY = -totalVisH / 2;
+    const firstY = topY + fontSize * 0.85;
 
     for (let i = 0; i < lines.length; i++) {
       const y = firstY + i * lineHeight;
@@ -2882,8 +3209,8 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
       );
     }
 
-    // Compact cartographic status / city-count pill under multi-task chains or active/urgent single tasks
-    const badgeY = firstY + (lines.length - 1) * lineHeight + Math.round(fontSize * 0.45) + 12;
+    // Compact cartographic status / city-count pill symmetrically centered below title lines
+    const badgeY = topY + textVisH + badgeGap + bh / 2;
     const canRename = Boolean(meta?.controllableTask && props.renameChain);
     if (showBadge) {
       let badgeText = "";
@@ -2923,8 +3250,7 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
             : `${area.counts.total} 城`;
       }
 
-      const bw = Math.max(46, badgeText.length * 9.4 + 18);
-      const bh = 19;
+      const bw = Math.max(46, Math.ceil(textVisualUnits(badgeText) * 10.6 + 18));
       const badgeG = svgNode("g", { transform: `translate(0, ${badgeY.toFixed(1)})`, class: "jun-meta-pill" });
       badgeG.appendChild(
         svgNode("rect", {
@@ -3452,6 +3778,7 @@ watch(
       }
       pointerInteracting = false;
       inertiaInteracting = false;
+      cameraAnimInteracting = false;
       wheelInteracting = false;
       syncInteractingClass();
       activePointers.clear();
@@ -4357,6 +4684,10 @@ onBeforeUnmount(() => {
 .realm-stage :deep(.city-hit),
 .realm-stage :deep(.capital-hit),
 .realm-stage :deep(.jun-label-hit) { cursor: pointer; }
+.realm-stage[data-zoom-lod="overview"] :deep(.region-tile.is-chain),
+.realm-stage[data-zoom-lod="overview"] :deep(.jun-label-hit.is-chain) { cursor: zoom-in; }
+.realm-stage :deep(.road-pill) { transition: opacity 0.16s ease; }
+.realm-stage :deep(.road-pill[data-hit-kind="road-pill"]:hover) { opacity: 1 !important; }
 @media (prefers-reduced-motion: no-preference) {
   .realm-stage :deep(.city-hit),
   .realm-stage :deep(.capital-hit),

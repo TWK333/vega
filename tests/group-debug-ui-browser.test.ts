@@ -170,8 +170,10 @@ test("debug cards stay compact; group history pages up and topics switch without
         check(!tabs().length && draft().value === '主聊天草稿' && chat().includes('话题补充'), 'exiting the task returns to the main chat and preserves its draft');
         document.querySelector('[data-task-id="t-other"]').click(); await flush();
         check(tabs()[1].getAttribute('aria-pressed') === 'true', 'the work list opens a topic too');
+        document.querySelector('[aria-label="关闭任务详情"]').click(); await flush();
+        check(!tabs().length && !state.selectedTask && !document.querySelector('.task-detail') && !!document.querySelector('.group-work') && chat().includes('无关的主聊天'), 'closing task detail from its top-right button acts as back without closing the work panel');
         document.querySelector('[aria-label="收起工作面板"]').click(); await flush();
-        check(!tabs().length && !state.selectedTask && !document.querySelector('.group-work') && chat().includes('无关的主聊天'), 'closing the work panel exits the topic and clears the route selection');
+        check(!tabs().length && !state.selectedTask && !document.querySelector('.group-work') && chat().includes('无关的主聊天'), 'closing the work panel collapses the map panel');
         state.view = 'debug'; await flush();
         state.selectedTask = { employeeId: 'e1', taskId: task.id };
         state.view = 'group'; await flush();

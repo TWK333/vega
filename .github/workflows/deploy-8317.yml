@@ -1,0 +1,19 @@
+name: Deploy 8317
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-8317
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # 本机 self-hosted runner：/opt/vega-runner，标签 self-hosted,linux,x64,vega
+    runs-on: [self-hosted, linux, x64, vega]
+    timeout-minutes: 60
+    steps:
+      - name: Pull & rebuild 8317
+        run: sudo -n bash /home/ubuntu/vega-update.sh master

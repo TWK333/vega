@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { taskDisplayTitle } from "./conversation.js";
-import { pickHeadTask, resolveChainTitle } from "../../shared/task-chain";
+import { resolveChainTitle } from "../../shared/task-chain";
 import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, shortTime, taskLabel } from "./task-status.js";
 import {
   DETAIL_ZOOM_ENTER,
@@ -25,16 +25,20 @@ import {
 import {
   STAR_CLASSES,
   STAR_SPACE_THEMES,
+  buildGroupSkyConstellations,
   buildHyperlanes,
   buildSpaceLayers,
   buildStarJunColorMap,
   buildStarRoutes,
   computeStarFitCamera,
+  computeStarSectorZoomCamera,
   disposeSpaceLayers,
   fogSitePosition,
   hashStarStr,
   paintSpace,
   resolveEmpireStarPalette,
+  resolveStarLodVisibility,
+  resolveStarOverviewClickAction,
   resolveStarZoomLod,
   starMetaForNode,
 } from "./group-star-map-engine.js";
@@ -71,6 +75,7 @@ const starLod = ref("mid");
 const pageHidden = ref(typeof document !== "undefined" ? Boolean(document.hidden) : false);
 
 const animationsPaused = computed(() => !props.active || pageHidden.value);
+const lodVisibility = computed(() => resolveStarLodVisibility(starLod.value));
 
 const tooltip = ref({
   show: false,
@@ -100,6 +105,8 @@ let pointerInteracting = false;
 let inertiaInteracting = false;
 let wheelInteracting = false;
 let inertiaRaf = 0;
+let cameraAnimRaf = 0;
+let cameraAnimTimer = 0;
 let spaceRepaintRaf = 0;
 let wheelCommitTimer = 0;
 let tooltipRaf = 0;
@@ -221,6 +228,17 @@ function svgNode(tag, attrs = {}, text = null) {
   return el;
 }
 
+function measureVisualUnits(str) {
+  let sum = 0;
+  for (const ch of [...String(str || "")]) {
+    const code = ch.codePointAt(0) || 0;
+    if (code <= 0x20) sum += 0.36;
+    else if (code <= 0x7e) sum += /[A-ZMW]/.test(ch) ? 0.66 : 0.54;
+    else sum += 1;
+  }
+  return sum;
+}
+
 function setTransientNote(text) {
   clearTimeout(noteTimer);
   statusNote.value = text;
@@ -238,12 +256,25 @@ const provinces = computed(() =>
   buildProvinces(props.members, props.group?.employees, props.group?.running),
 );
 
+function compactEdgeText(val, max = 160) {
+  if (!val) return "";
+  const raw =
+    typeof val === "string"
+      ? val
+      : typeof val === "object"
+        ? val.summary || val.content || val.text || val.title || val.evidence || ""
+        : "";
+  const s = String(raw || "").trim();
+  return s.length > max ? s.slice(0, max) : s;
+}
+
 const flatTasks = computed(() => {
   const out = [];
+  const groupKey = props.group?.id || "";
   for (const member of props.members || []) {
     for (const task of member.tasks || []) {
       const fullTitle = taskDisplayTitle(task);
-      const { starName, spectralClass } = starMetaForNode(task.id);
+      const { starName, spectralClass } = starMetaForNode(task.id, groupKey);
       out.push({
         id: task.id,
         status: task.status,
@@ -257,6 +288,28 @@ const flatTasks = computed(() => {
         canControl: Boolean(task.canControl),
         requester: task.requester && { id: task.requester.id, kind: task.requester.kind, name: task.requester.name },
         progressBar: isRunningTask(task.status) ? planProgress(task.plan) : null,
+        plan: Array.isArray(task.plan)
+          ? task.plan.map((s) => ({
+              content: compactEdgeText(s?.content, 120),
+              text: compactEdgeText(s?.text, 120),
+              status: String(s?.status || ""),
+            }))
+          : undefined,
+        progress:
+          Array.isArray(task.progress) && task.progress.length
+            ? task.progress.slice(-2).map((p) => ({
+                content: compactEdgeText(p?.content, 120),
+                text: compactEdgeText(p?.text, 120),
+              }))
+            : undefined,
+        summary: compactEdgeText(task.summary, 160),
+        result: compactEdgeText(task.result, 160),
+        completion: compactEdgeText(task.completion, 160),
+        waiting: compactEdgeText(task.waiting, 160),
+        approval: compactEdgeText(task.approval, 160),
+        error: compactEdgeText(task.error, 160),
+        queueReason: compactEdgeText(task.queueReason, 160),
+        branchLabel: compactEdgeText(task.branchLabel, 80),
         provinceId: member.id,
         fullTitle,
         shortTitle: fullTitle.length > 13 ? fullTitle.slice(0, 12) + "…" : fullTitle,
@@ -546,7 +599,19 @@ function applyGestureTransform(immediateCanvas = false) {
   }
 }
 
+function stopCameraAnim() {
+  if (cameraAnimRaf) {
+    cancelAnimationFrame(cameraAnimRaf);
+    cameraAnimRaf = 0;
+  }
+  if (cameraAnimTimer) {
+    clearTimeout(cameraAnimTimer);
+    cameraAnimTimer = 0;
+  }
+}
+
 function stopInertia() {
+  stopCameraAnim();
   if (inertiaRaf) {
     cancelAnimationFrame(inertiaRaf);
     inertiaRaf = 0;
@@ -566,15 +631,104 @@ function syncSvgAnimationPlayback() {
   } catch {}
 }
 
-function fitCamera(layout, { lockFit = !(props.loading && flatTasks.value.length === 0) } = {}) {
-  const rect = getViewportRect(true);
-  if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+function getCameraInsets(rect) {
   const hasBeacons = beaconTasks.value.length > 0;
-  const insets = {
+  return {
     top: stats.value.all > 0 ? 64 : 48,
     right: 64,
     bottom: rect.width < 768 ? 52 : 68,
     left: hasBeacons && rect.width > 980 ? 316 : 48,
+  };
+}
+
+function animateCameraTo(target, { duration = 280 } = {}) {
+  stopInertia();
+  clearTimeout(wheelCommitTimer);
+  wheelCommitTimer = 0;
+  if (wheelInteracting) {
+    wheelInteracting = false;
+    syncInteractingClass();
+  }
+  clearSvgHover();
+  const rect = getViewportRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0 || !target) return;
+
+  const targetScale = Math.min(2.4, Math.max(0.35, target.scale));
+  const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const distMove = Math.hypot(target.x - cam.x, target.y - cam.y);
+  const scaleDiff = Math.abs(targetScale - cam.scale);
+
+  if (reducedMotion || duration <= 0 || (distMove < 1.5 && scaleDiff < 0.005)) {
+    cam.x = target.x;
+    cam.y = target.y;
+    cam.scale = targetScale;
+    applyTransform(true);
+    return;
+  }
+
+  const vw = rect.width;
+  const vh = rect.height;
+  const s0 = cam.scale || 1;
+  const s1 = targetScale;
+  const wx0 = (vw / 2 - cam.x) / s0;
+  const wy0 = (vh / 2 - cam.y) / s0;
+  const wx1 = (vw / 2 - target.x) / s1;
+  const wy1 = (vh / 2 - target.y) / s1;
+  const startAt = performance.now();
+
+  const finishAnim = () => {
+    stopCameraAnim();
+    if (!props.active) return;
+    cam.x = target.x;
+    cam.y = target.y;
+    cam.scale = s1;
+    applyTransform(true);
+  };
+
+  const step = () => {
+    if (!props.active) {
+      stopCameraAnim();
+      return;
+    }
+    const rawT = Math.min(1, Math.max(0, (performance.now() - startAt) / duration));
+    if (rawT >= 1) {
+      finishAnim();
+      return;
+    }
+    const eased = 1 - Math.pow(1 - rawT, 3);
+    const s = s0 * Math.pow(s1 / s0, eased);
+    const wx = wx0 + (wx1 - wx0) * eased;
+    const wy = wy0 + (wy1 - wy0) * eased;
+    cam.scale = s;
+    cam.x = vw / 2 - wx * s;
+    cam.y = vh / 2 - wy * s;
+    applyGestureTransform(true);
+    cameraAnimRaf = requestAnimationFrame(step);
+  };
+  cameraAnimRaf = requestAnimationFrame(step);
+  // Guarantee completion even if rAF is throttled (background tab / headless virtual-time)
+  cameraAnimTimer = setTimeout(finishAnim, duration + 64);
+}
+
+function zoomToSector(area) {
+  if (!area) return;
+  const rect = getViewportRect(true);
+  if (!rect || rect.width <= 0 || rect.height <= 0) return;
+  const insets = {
+    ...getCameraInsets(rect),
+    minScale: DETAIL_ZOOM_ENTER + 0.14,
+    maxScale: 1.85,
+  };
+  const target = computeStarSectorZoomCamera(area, rect.width, rect.height, insets);
+  animateCameraTo(target, { duration: 280 });
+}
+
+function fitCamera(layout, { lockFit = !(props.loading && flatTasks.value.length === 0) } = {}) {
+  stopCameraAnim();
+  const rect = getViewportRect(true);
+  if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  const insets = {
+    ...getCameraInsets(rect),
     minScale: 0.38,
     maxScale: 1.04,
   };
@@ -946,7 +1100,7 @@ function showCapitalTooltip(prov, provTasks, e) {
   const activeCnt = provTasks.filter((t) => isRunningTask(t.status)).length;
   const beaconCnt = provTasks.filter((t) => needsAttention(t.status)).length;
   const isFocused = props.focusedBotId === prov.id;
-  const meta = starMetaForNode(capitalNodeId(prov.id));
+  const meta = starMetaForNode(capitalNodeId(prov.id), props.group?.id || "");
   tooltip.value = {
     show: true,
     prov: `${meta.starName}母星 · ${prov.mine ? "我的热心市民" : `${prov.ownerName || "群成员"}的热心市民`}`,
@@ -987,7 +1141,7 @@ function showJunTooltip(area, prov, e) {
     title,
     intel: parts.length ? `包含 ${area.counts.total} 个关联任务（${parts.join(" · ")}）。` : `包含 ${area.counts.total} 个关联任务。`,
     meta: "星区任务链",
-    hint: "点击进入任务话题 ›",
+    hint: "点击放大查看星系明细 ›",
   };
   positionTooltip(e, true);
 }
@@ -1002,10 +1156,14 @@ function hideTooltip() {
 
 function resolveHoverEl(target) {
   if (!(target instanceof Element)) return null;
-  const el = target.closest("[data-hit-kind]");
+  let el = target.closest("[data-hit-kind]");
   if (!el || !cachedWorldRoot?.contains(el)) return null;
   const kind = el.getAttribute("data-hit-kind");
-  if (kind === "route-tag" || kind === "jun-rename") return null;
+  if (kind === "jun-rename") {
+    el = el.parentElement?.closest('[data-hit-kind="jun-label"]') || null;
+    if (!el) return null;
+  }
+  if (el.getAttribute("data-hit-kind") === "route-tag") return null;
   return el;
 }
 
@@ -1046,9 +1204,18 @@ function activateSvgHover(el, e) {
       clearSvgHover();
       return;
     }
-    clearHoveredJun();
-    setHoveredNode(task.id);
-    showTaskTooltip(task, renderIndex.provById.get(task.provinceId), e);
+    const prov = renderIndex.provById.get(task.provinceId);
+    const jid = junIdOf(task);
+    const area = renderIndex.junAreas.get(jid);
+    if (zoomLod.value === "overview" && area) {
+      clearHoveredNode();
+      setHoveredJun(jid);
+      showJunTooltip(area, prov, e);
+    } else {
+      clearHoveredJun();
+      setHoveredNode(task.id);
+      showTaskTooltip(task, prov, e);
+    }
     return;
   }
   if (kind === "jun-label") {
@@ -1092,16 +1259,28 @@ function onSvgClick(e) {
   if (kind === "task-cell" || kind === "star-hit") {
     const taskId = el.getAttribute("data-hit-id") || el.getAttribute("data-map-task-id");
     const task = taskId ? renderIndex.taskById.get(taskId) : null;
-    if (task) openTask(task);
+    if (!task) return;
+    if (zoomLod.value === "overview") {
+      const area = renderIndex.junAreas.get(junIdOf(task));
+      if (resolveStarOverviewClickAction(area) === "zoom-sector") {
+        zoomToSector(area);
+        return;
+      }
+    }
+    openTask(task);
     return;
   }
   if (kind === "jun-label") {
     const jid = el.getAttribute("data-map-jun-id");
     const area = jid ? renderIndex.junAreas.get(jid) : null;
-    if (!area || !area.tasks?.length) return;
-    const visibleAreaTasks = area.tasks.filter((t) => matchesFilter(t));
-    const target = pickHeadTask(visibleAreaTasks, area.tasks) || area.tasks[0];
-    if (target) openTask(target);
+    const action = resolveStarOverviewClickAction(area);
+    if (action === "zoom-sector") {
+      zoomToSector(area);
+      return;
+    }
+    if (action === "open-task" && area?.tasks?.[0]) {
+      openTask(area.tasks[0]);
+    }
   }
 }
 
@@ -1311,6 +1490,129 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     }),
   );
 
+  // ── Layer 0.5: Group-Varied Background Constellations & Named Bright Stars ─
+  const constellationLayer = svgNode("g", {
+    "data-layer": "constellations",
+    class: "star-constellation-layer",
+    "pointer-events": "none",
+  });
+  const groupKey = props.group?.id || "";
+  const sky = buildGroupSkyConstellations(groupKey, layout.coords);
+
+  for (const c of sky.constellations) {
+    const cg = svgNode("g", {
+      class: "star-constellation",
+      "data-constellation-id": c.id,
+      "data-constellation-name": c.name,
+      "data-ring": c.ring,
+    });
+    if (c.lines.length) {
+      const lineD = c.lines.map((l) => `M ${l.x1} ${l.y1} L ${l.x2} ${l.y2}`).join(" ");
+      cg.appendChild(svgNode("path", { d: lineD, class: "constellation-line" }));
+    }
+    for (const st of c.stars) {
+      cg.appendChild(
+        svgNode("circle", {
+          cx: st.x,
+          cy: st.y,
+          r: st.primary ? "7.2" : "4.2",
+          fill: `url(#star-glow-${st.spectral})`,
+          class: "constellation-star-glow",
+        }),
+      );
+      if (st.primary && st.mag <= 1.2) {
+        cg.appendChild(
+          svgNode("path", {
+            d: `M ${st.x} ${(st.y - 5.5).toFixed(1)} L ${(st.x + 1.1).toFixed(1)} ${(st.y - 1.1).toFixed(1)} L ${(st.x + 5.5).toFixed(1)} ${st.y} L ${(st.x + 1.1).toFixed(1)} ${(st.y + 1.1).toFixed(1)} L ${st.x} ${(st.y + 5.5).toFixed(1)} L ${(st.x - 1.1).toFixed(1)} ${(st.y + 1.1).toFixed(1)} L ${(st.x - 5.5).toFixed(1)} ${st.y} L ${(st.x - 1.1).toFixed(1)} ${(st.y - 1.1).toFixed(1)} Z`,
+            fill: st.body,
+            class: "constellation-star-spark",
+          }),
+        );
+      }
+      cg.appendChild(
+        svgNode("circle", {
+          cx: st.x,
+          cy: st.y,
+          r: st.primary ? "2.1" : "1.35",
+          fill: st.body,
+          class: "constellation-star-dot",
+        }),
+      );
+      cg.appendChild(
+        svgNode(
+          "text",
+          {
+            x: (st.x + 5.5).toFixed(1),
+            y: (st.y - 4.2).toFixed(1),
+            class: `constellation-star-name ${st.primary ? "is-primary" : "is-secondary"}`,
+          },
+          st.name,
+        ),
+      );
+    }
+    cg.appendChild(
+      svgNode(
+        "text",
+        {
+          x: c.labelX,
+          y: c.labelY,
+          "text-anchor": "middle",
+          class: "constellation-title",
+        },
+        c.name,
+      ),
+    );
+    cg.appendChild(
+      svgNode(
+        "text",
+        {
+          x: c.labelX,
+          y: (c.labelY + 10.5).toFixed(1),
+          "text-anchor": "middle",
+          class: "constellation-subtitle",
+        },
+        c.latin,
+      ),
+    );
+    constellationLayer.appendChild(cg);
+  }
+
+  for (const fs of sky.fieldStars) {
+    const fg = svgNode("g", {
+      class: "star-field-named",
+      "data-field-star": fs.name,
+      "data-ring": fs.ring,
+      transform: `translate(${fs.x}, ${fs.y})`,
+    });
+    fg.appendChild(
+      svgNode("circle", {
+        r: fs.mag <= 1.0 ? "7.8" : "5.2",
+        fill: `url(#star-glow-${fs.spectral})`,
+        class: "field-star-glow",
+      }),
+    );
+    fg.appendChild(
+      svgNode("circle", {
+        r: fs.mag <= 1.0 ? "1.9" : "1.3",
+        fill: fs.body,
+        class: "field-star-dot",
+      }),
+    );
+    fg.appendChild(
+      svgNode(
+        "text",
+        {
+          x: "6",
+          y: "3",
+          class: `field-star-name ${fs.mag <= 1.0 ? "is-bright" : ""}`,
+        },
+        fs.name,
+      ),
+    );
+    constellationLayer.appendChild(fg);
+  }
+  root.appendChild(constellationLayer);
+
   // ── Layer 1: Unsurveyed Frontier Voronoi Fog + Diamond Probes ───────────
   const fogLayer = svgNode("g", { "data-layer": "fog" });
   for (const f of layout.fogShapes) {
@@ -1328,6 +1630,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
           svgNode("path", {
             d: "M0 -5L5 0 0 5 -5 0Z",
             transform: `translate(${site.x.toFixed(1)} ${site.y.toFixed(1)})`,
+            class: "star-fog-probe",
             fill: "rgba(8,14,24,0.9)",
             stroke: "rgba(150,185,225,0.52)",
             "stroke-width": "1",
@@ -1379,6 +1682,8 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     const shape = layout.coords.get(task.id);
     if (!shape) continue;
     const jid = junIdOf(task);
+    const junArea = junAreas.get(jid);
+    const isChainCell = Boolean(junArea?.isChain);
     const jPal = junColors.get(jid) || { fill: "rgba(59, 130, 246, 0.16)", ribbon: "#3b82f6", stroke: "#7ab0ff", star: "#9cc8ff", label: "#cfe4ff" };
     const st = task.mapState;
     const dimmed = !matchesFilter(task);
@@ -1396,10 +1701,11 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       fill: fillCol,
       stroke: fillCol,
       "stroke-width": "0.65",
-      class: `star-cell rv-cell ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "is-dormant" : ""}`,
+      class: `star-cell rv-cell ${isChainCell ? "is-chain" : "is-single"} ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "is-dormant" : ""}`,
       style: `--d:${delayOf(shape.cx, shape.cy)}`,
       "data-hit-kind": "task-cell",
       "data-hit-id": task.id,
+      "data-jun-id": jid,
     });
     hoveredNodes.cells.set(task.id, cellEl);
     if (!hoveredJuns.cells.has(jid)) hoveredJuns.cells.set(jid, []);
@@ -1536,6 +1842,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     const cpx = mx0 + (-dy / dist) * curve;
     const cpy = my0 + (dx / dist) * curve;
     const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${cpx.toFixed(1)} ${cpy.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    const launchKind = task.mapState === "beacon" ? "retry" : "attack";
     routeList.push({
       id: `launch:${cid}->${task.id}`,
       fromId: cid,
@@ -1543,10 +1850,10 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       provinceId: task.provinceId,
       chainId: task.chainId || "",
       junId: junIdOf(task),
-      kind: task.mapState === "beacon" ? "retry" : "attack",
+      kind: launchKind,
       isRelay: false,
       active: true,
-      label: task.mapState === "marching" ? "跃迁中" : taskLabel(task.status),
+      label: mapEdgeLabel(launchKind, { task }),
       taskIds: [task.id],
       d,
       mx: 0.25 * x1 + 0.5 * cpx + 0.25 * x2,
@@ -1601,8 +1908,11 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       routeLayer.appendChild(fleetEl);
     }
 
-    const label = r.label || mapEdgeLabel(r.kind);
-    const pw = Math.max(40, label.length * 10.5 + 16);
+    const targetTask = taskById.get(r.toId);
+    const parentTask = taskById.get(r.fromId);
+    const label = r.label || mapEdgeLabel(r.kind, { task: targetTask, parentTask });
+    const units = measureVisualUnits(label);
+    const pw = Math.max(30, Math.min(82, Math.ceil(units * 9.2 + 12)));
     const clickableChain = Boolean(r.chainId);
     const tagEl = svgNode("g", {
       transform: `translate(${r.mx.toFixed(1)}, ${r.my.toFixed(1)})`,
@@ -1618,12 +1928,13 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     tagEl.appendChild(
       svgNode("rect", {
         x: (-pw / 2).toFixed(1),
-        y: "-9",
+        y: "-7.5",
         width: pw.toFixed(1),
-        height: "18",
-        rx: "3",
+        height: "15",
+        rx: "2.5",
         stroke,
-        "stroke-width": "1.15",
+        "stroke-opacity": "0.52",
+        "stroke-width": "0.95",
       }),
     );
     tagEl.appendChild(
@@ -1631,10 +1942,11 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
         "text",
         {
           "text-anchor": "middle",
-          y: "3.6",
-          "font-size": "9.8",
-          "font-weight": "700",
+          y: "3.1",
+          "font-size": "8.8",
+          "font-weight": "600",
           fill: stroke,
+          "fill-opacity": "0.88",
         },
         label,
       ),
@@ -1660,10 +1972,12 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
 
     const canRename = Boolean(meta?.controllableTask && props.renameChain);
     const lineHeight = fontSize * 1.22;
-    const totalTextH = lines.length * lineHeight;
-    const blockOffsetY = showBadge ? -10 : 0;
-    const firstY = -totalTextH / 2 + fontSize * 0.84 + blockOffsetY;
-    const badgeY = firstY + (lines.length - 1) * lineHeight + Math.round(fontSize * 0.45) + 12;
+    const textBlockH = (lines.length - 1) * lineHeight + fontSize;
+    const badgeGap = 7;
+    const bh = 18;
+    const totalBlockH = showBadge ? textBlockH + badgeGap + bh : textBlockH;
+    const firstY = -totalBlockH / 2 + fontSize * 0.85;
+    const badgeY = showBadge ? totalBlockH / 2 - bh / 2 : textBlockH / 2 + 12;
 
     let badgeText = "";
     let badgeBg = "rgba(7, 14, 26, 0.86)";
@@ -1702,8 +2016,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
             : `${area.counts.total} 星系`;
       }
     }
-    const bw = showBadge ? Math.max(52, badgeText.length * 9.2 + 18) : 0;
-    const bh = 18;
+    const bw = showBadge ? Math.max(50, Math.ceil(measureVisualUnits(badgeText) * 9.8 + 18)) : 0;
 
     const textHalfW =
       Math.max(...lines.map((l) => estimatePlateTextWidth(l, fontSize * (area.isChain ? 1.12 : 1.08)))) * 0.5 +
@@ -1817,7 +2130,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       const cid = capitalNodeId(prov.id);
       const pos = layout.coords.get(cid);
       if (!pos) continue;
-      const capMeta = starMetaForNode(cid);
+      const capMeta = starMetaForNode(cid, groupKey);
       const provTasks = tasksByProv.get(prov.id) || [];
       const isFocusedBot = props.focusedBotId === prov.id;
       const capTitle = prov.name.length > 9 ? prov.name.slice(0, 8) + "…" : prov.name;
@@ -2233,12 +2546,14 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       glyph.appendChild(badge);
     }
 
-    // Chain sequence badge (#seq)
+    // Chain sequence badge (#seq) — wrapped for explicit LOD & test inspection
     if (task.chainSeq) {
-      glyph.appendChild(svgNode("circle", { cx: "-14", cy: "-12", r: "8", fill: "#0a1320", stroke: jPal.stroke, "stroke-width": "1.2" }));
-      glyph.appendChild(
+      const seqG = svgNode("g", { class: "star-chain-seq-badge" });
+      seqG.appendChild(svgNode("circle", { cx: "-14", cy: "-12", r: "8", fill: "#0a1320", stroke: jPal.stroke, "stroke-width": "1.2" }));
+      seqG.appendChild(
         svgNode("text", { x: "-14", y: "-8.6", "text-anchor": "middle", fill: jPal.label, "font-size": "9", "font-weight": "800" }, `#${task.chainSeq}`),
       );
+      glyph.appendChild(seqG);
     }
     g.appendChild(glyph);
 
@@ -2248,12 +2563,13 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       svgNode(
         "text",
         {
+          x: "0",
           y: "25",
           "text-anchor": "middle",
           "font-size": "8.8",
           "font-weight": "700",
           fill: isDormant ? "rgba(148,163,184,0.62)" : "rgba(160,194,232,0.82)",
-          "letter-spacing": "0.22em",
+          "letter-spacing": "0.14em",
           class: "star-map-text rv-soft",
           style: `--d:${delayOf(pos.cx, pos.cy)}`,
         },
@@ -2264,6 +2580,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       svgNode(
         "text",
         {
+          x: "0",
           y: "39",
           "text-anchor": "middle",
           "font-size": "11.2",
@@ -3070,6 +3387,7 @@ onBeforeUnmount(() => {
     data-map-mode="dark"
     :data-zoom-lod="zoomLod"
     :data-star-lod="starLod"
+    :data-show-routes="lodVisibility.showRoutes ? '1' : '0'"
     :data-grid="showGrid ? '' : undefined"
   >
     <!-- Pre-rendered Parallax Starfield & Spiral Nebula Canvas -->
@@ -4038,9 +4356,6 @@ onBeforeUnmount(() => {
 .star-stage :deep(.star-lane.fog) {
   stroke-dasharray: 2 6;
 }
-.star-stage :deep(.star-lane.dimmed) {
-  opacity: 0.14;
-}
 
 .star-stage :deep(.star-jun-border) {
   fill: none;
@@ -4110,14 +4425,72 @@ onBeforeUnmount(() => {
 .star-stage :deep(.star-route.retry) {
   stroke-dasharray: 4 4;
 }
-.star-stage :deep(.star-route.dimmed) {
-  opacity: 0.14;
-}
 .star-stage :deep(.star-route-tag rect) {
-  fill: var(--star-hud-solid);
+  fill: rgba(6, 12, 22, 0.84);
 }
 .star-stage :deep(.star-route-tag.clickable) {
   cursor: pointer;
+}
+.star-stage :deep(.star-route-tag.clickable:hover) {
+  opacity: 1 !important;
+}
+
+/* ── Group-Varied Background Constellations & Named Bright Stars (Subtle Backdrop) ── */
+.star-stage :deep(.star-constellation-layer) {
+  pointer-events: none;
+}
+.star-stage :deep(.constellation-line) {
+  fill: none;
+  stroke: rgba(154, 198, 248, 0.44);
+  stroke-width: 0.9;
+  stroke-dasharray: 3 3.5;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+.star-stage :deep(.constellation-star-glow),
+.star-stage :deep(.field-star-glow) {
+  opacity: 0.36;
+  pointer-events: none;
+}
+.star-stage :deep(.constellation-star-dot),
+.star-stage :deep(.constellation-star-spark),
+.star-stage :deep(.field-star-dot) {
+  opacity: 0.62;
+  pointer-events: none;
+}
+.star-stage :deep(.constellation-title) {
+  fill: rgba(172, 210, 250, 0.82);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  paint-order: stroke;
+  stroke: #03060c;
+  stroke-width: 2.6px;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.star-stage :deep(.constellation-subtitle) {
+  fill: rgba(132, 174, 224, 0.56);
+  font-size: 6.8px;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  paint-order: stroke;
+  stroke: #03060c;
+  stroke-width: 2px;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.star-stage :deep(.constellation-star-name),
+.star-stage :deep(.field-star-name) {
+  fill: rgba(178, 214, 250, 0.78);
+  font-size: 8.2px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  paint-order: stroke;
+  stroke: #03060c;
+  stroke-width: 2.2px;
+  stroke-linejoin: round;
+  pointer-events: none;
 }
 
 .star-stage :deep(.star-hit),
@@ -4126,10 +4499,14 @@ onBeforeUnmount(() => {
 .star-stage :deep(.star-jun-label) {
   cursor: pointer;
 }
+.star-stage[data-zoom-lod="overview"] :deep(.star-jun-label.is-chain),
+.star-stage[data-zoom-lod="overview"] :deep(.star-cell.is-chain) {
+  cursor: zoom-in;
+}
 .star-stage :deep(.star-hit.dimmed .star-beacon-pill) {
   display: none;
 }
-.star-stage :deep(.star-hit.is-dormant) {
+.star-stage[data-zoom-lod="detail"] :deep(.star-hit.is-dormant) {
   opacity: 0.72;
 }
 .star-stage :deep(.star-glyph) {
@@ -4165,16 +4542,57 @@ onBeforeUnmount(() => {
 
 /* ── 3-Tier Paradox-Style Semantic Zoom LOD (macro / mid / micro) ────────── */
 @media (prefers-reduced-motion: no-preference) {
+  .star-stage :deep([data-layer="routes"]),
+  .star-stage :deep([data-layer="hyperlanes"]),
+  .star-stage :deep(.star-route),
+  .star-stage :deep(.star-route-glow-group),
+  .star-stage :deep(.star-fleet),
+  .star-stage :deep(.star-route-tag),
+  .star-stage :deep(.star-lane),
+  .star-stage :deep(.star-fog-probe),
+  .star-stage :deep(.star-hit),
   .star-stage :deep(.star-label-wrap),
   .star-stage :deep(.capital-plate-wrap),
-  .star-stage :deep(.star-route-tag),
   .star-stage :deep(.star-jun-label),
-  .star-stage :deep(.empire-watermark) {
-    transition: opacity 0.2s ease;
+  .star-stage :deep(.empire-watermark),
+  .star-stage :deep(.constellation-line),
+  .star-stage :deep(.constellation-title),
+  .star-stage :deep(.constellation-subtitle),
+  .star-stage :deep(.constellation-star-name),
+  .star-stage :deep(.field-star-name) {
+    transition: opacity 0.2s ease, visibility 0s linear 0s;
+  }
+  .star-stage[data-zoom-lod="overview"] :deep([data-layer="routes"]),
+  .star-stage[data-zoom-lod="overview"] :deep([data-layer="hyperlanes"]),
+  .star-stage[data-zoom-lod="overview"] :deep(.star-route),
+  .star-stage[data-zoom-lod="overview"] :deep(.star-route-glow-group),
+  .star-stage[data-zoom-lod="overview"] :deep(.star-fleet),
+  .star-stage[data-zoom-lod="overview"] :deep(.star-route-tag),
+  .star-stage[data-zoom-lod="overview"] :deep(.star-lane),
+  .star-stage[data-zoom-lod="overview"] :deep(.star-fog-probe),
+  .star-stage[data-zoom-lod="overview"] :deep(.star-hit),
+  .star-stage[data-zoom-lod="overview"] :deep(.star-label-wrap) {
+    transition: opacity 0.2s ease, visibility 0s linear 0.2s;
   }
 }
 
-/* Macro LOD (zoomed far out): Empire watermarks, chain headers & compact capital nameplates dominate; star glyphs & routes stay live */
+/* Overview LOD (macro & mid): cleanly hide ALL routes, glows, arrows, fleets, tags, hyperlanes, fog probes & individual task stars/badges */
+.star-stage[data-zoom-lod="overview"] :deep([data-layer="routes"]),
+.star-stage[data-zoom-lod="overview"] :deep(.star-route),
+.star-stage[data-zoom-lod="overview"] :deep(.star-route-glow-group),
+.star-stage[data-zoom-lod="overview"] :deep(.star-fleet),
+.star-stage[data-zoom-lod="overview"] :deep(.star-route-tag),
+.star-stage[data-zoom-lod="overview"] :deep([data-layer="hyperlanes"]),
+.star-stage[data-zoom-lod="overview"] :deep(.star-lane),
+.star-stage[data-zoom-lod="overview"] :deep(.star-fog-probe),
+.star-stage[data-zoom-lod="overview"] :deep(.star-hit),
+.star-stage[data-zoom-lod="overview"] :deep(.star-label-wrap) {
+  opacity: 0 !important;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Macro LOD (zoomed far out): Empire watermarks, chain headers, compact capital nameplates & outer sky constellations frame the galaxy cleanly */
 .star-stage[data-star-lod="macro"] :deep(.empire-watermark) {
   opacity: 1;
 }
@@ -4195,20 +4613,29 @@ onBeforeUnmount(() => {
 .star-stage[data-star-lod="macro"] :deep(.capital-plate-sub) {
   display: none;
 }
-.star-stage[data-star-lod="macro"] :deep(.star-label-wrap),
-.star-stage[data-star-lod="macro"] :deep(.star-route-tag) {
-  opacity: 0 !important;
-  pointer-events: none;
-}
-.star-stage[data-star-lod="macro"] :deep(.star-hit:not(.is-urgent) .star-glyph) {
-  opacity: 0.65;
-}
-.star-stage[data-star-lod="macro"] :deep(.star-hit.is-urgent .star-glyph),
 .star-stage[data-star-lod="macro"] :deep(.capital-star-hit .star-glyph) {
   opacity: 0.95;
 }
+.star-stage[data-star-lod="macro"] :deep(.constellation-line) {
+  opacity: 0.48;
+}
+.star-stage[data-star-lod="macro"] :deep(.constellation-title) {
+  opacity: 0.76;
+}
+.star-stage[data-star-lod="macro"] :deep(.constellation-subtitle) {
+  opacity: 0.52;
+}
+.star-stage[data-star-lod="macro"] :deep(.constellation-star-name) {
+  opacity: 0;
+}
+.star-stage[data-star-lod="macro"] :deep(.field-star-name) {
+  opacity: 0;
+}
+.star-stage[data-star-lod="macro"] :deep(.field-star-name.is-bright) {
+  opacity: 0.38;
+}
 
-/* Mid LOD (default overview): Wrapped sector titles + crisp compact capital nameplates + empires; star glyphs stay live & clickable */
+/* Mid LOD (default overview): Clean wrapped sector titles inside polygons + crisp compact capital nameplates + empires + delicate background constellations */
 .star-stage[data-star-lod="mid"] :deep(.empire-watermark) {
   opacity: 0.92;
 }
@@ -4223,19 +4650,32 @@ onBeforeUnmount(() => {
 .star-stage[data-star-lod="mid"] :deep(.capital-plate-sub) {
   display: none;
 }
-.star-stage[data-star-lod="mid"] :deep(.star-label-wrap),
-.star-stage[data-star-lod="mid"] :deep(.star-route-tag) {
-  opacity: 0 !important;
-  pointer-events: none;
-}
-.star-stage[data-star-lod="mid"] :deep(.star-hit .star-glyph),
 .star-stage[data-star-lod="mid"] :deep(.capital-star-hit .star-glyph) {
   opacity: 0.95;
 }
+.star-stage[data-star-lod="mid"] :deep(.constellation-line) {
+  opacity: 0.4;
+}
+.star-stage[data-star-lod="mid"] :deep(.constellation-title) {
+  opacity: 0.64;
+}
+.star-stage[data-star-lod="mid"] :deep(.constellation-subtitle) {
+  opacity: 0.42;
+}
+.star-stage[data-star-lod="mid"] :deep(.constellation-star-name.is-primary) {
+  opacity: 0.52;
+}
+.star-stage[data-star-lod="mid"] :deep(.constellation-star-name.is-secondary) {
+  opacity: 0;
+}
+.star-stage[data-star-lod="mid"] :deep(.field-star-name) {
+  opacity: 0.48;
+}
 
-/* Micro LOD (zoomed in / chain focused): Star names, task titles, route tags & full 2-line capital plates; sector overview labels fade out */
+/* Micro LOD (zoomed in / detail): Star systems, #seq badges, hyperlanes, routes, subtle route tags & full 2-line capital plates reveal cleanly */
 .star-stage[data-star-lod="micro"] :deep(.star-jun-label) {
   opacity: 0 !important;
+  visibility: hidden;
   pointer-events: none;
 }
 .star-stage[data-star-lod="micro"] :deep(.capital-plate-bg-compact) {
@@ -4248,10 +4688,27 @@ onBeforeUnmount(() => {
 .star-stage[data-star-lod="micro"] :deep(.capital-plate-wrap.is-above .capital-plate-inner) {
   transform: translateY(-7px);
 }
+.star-stage[data-star-lod="micro"] :deep([data-layer="routes"]),
+.star-stage[data-star-lod="micro"] :deep([data-layer="hyperlanes"]),
+.star-stage[data-star-lod="micro"] :deep(.star-route),
+.star-stage[data-star-lod="micro"] :deep(.star-route-glow-group),
+.star-stage[data-star-lod="micro"] :deep(.star-fleet),
+.star-stage[data-star-lod="micro"] :deep(.star-lane),
+.star-stage[data-star-lod="micro"] :deep(.star-fog-probe),
+.star-stage[data-star-lod="micro"] :deep(.star-hit),
 .star-stage[data-star-lod="micro"] :deep(.star-label-wrap),
 .star-stage[data-star-lod="micro"] :deep(.capital-plate-wrap),
 .star-stage[data-star-lod="micro"] :deep(.star-route-tag) {
+  visibility: visible;
+}
+.star-stage[data-star-lod="micro"] :deep(.star-hit),
+.star-stage[data-star-lod="micro"] :deep(.star-label-wrap),
+.star-stage[data-star-lod="micro"] :deep(.capital-plate-wrap) {
   opacity: 1;
+  pointer-events: auto;
+}
+.star-stage[data-star-lod="micro"] :deep(.star-route-tag) {
+  opacity: 0.84;
   pointer-events: auto;
 }
 .star-stage[data-star-lod="micro"] :deep(.star-hit .star-glyph),
@@ -4261,14 +4718,36 @@ onBeforeUnmount(() => {
 .star-stage[data-star-lod="micro"] :deep(.empire-watermark) {
   opacity: 0.62;
 }
+.star-stage[data-star-lod="micro"] :deep(.constellation-line) {
+  opacity: 0.26;
+}
+.star-stage[data-star-lod="micro"] :deep(.constellation-title) {
+  opacity: 0.44;
+}
+.star-stage[data-star-lod="micro"] :deep(.constellation-subtitle) {
+  opacity: 0.3;
+}
+.star-stage[data-star-lod="micro"] :deep(.constellation-star-name.is-primary) {
+  opacity: 0.58;
+}
+.star-stage[data-star-lod="micro"] :deep(.constellation-star-name.is-secondary) {
+  opacity: 0.44;
+}
+.star-stage[data-star-lod="micro"] :deep(.field-star-name) {
+  opacity: 0.52;
+}
 
-/* Filter & chain-focus dimming (placed after LOD rules so dimmed states always stay legible) */
-.star-stage :deep(.star-hit.dimmed),
+/* Filter & chain-focus dimming (placed after LOD rules so dimmed states always stay legible without leaking in overview) */
+.star-stage[data-zoom-lod="detail"] :deep(.star-hit.dimmed),
 .star-stage :deep(.capital-star-hit.dimmed),
 .star-stage[data-star-lod="macro"] :deep(.star-jun-label.dimmed),
 .star-stage[data-star-lod="mid"] :deep(.star-jun-label.dimmed),
 .star-stage[data-star-lod="micro"] :deep(.star-route-tag.dimmed) {
   opacity: 0.16;
+}
+.star-stage[data-zoom-lod="detail"] :deep(.star-route.dimmed),
+.star-stage[data-zoom-lod="detail"] :deep(.star-lane.dimmed) {
+  opacity: 0.14;
 }
 
 /* ── Animations (Always live during pan/zoom; paused ONLY when inactive or reduced-motion) ── */
