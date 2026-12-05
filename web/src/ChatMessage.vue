@@ -14,6 +14,7 @@ import { cleanTaskTitle, taskDisplayTitle } from "./conversation";
 import { chainEdgeLabel } from "../../shared/task-chain";
 import PressMention from "./PressMention.vue";
 import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
+import { previewHtml } from "./html-preview.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 import { filesArchiveBase } from "./markdown.js";
 import { quoteOf } from "../../shared/chat-quote";
@@ -157,7 +158,6 @@ async function runPreview() {
   exporting.value = true;
   exportError.value = "";
   try {
-    const { previewHtml } = await import("./export-result.js");
     await previewHtml({
       title: exportTitle.value,
       request: linkedTask.value?.text,

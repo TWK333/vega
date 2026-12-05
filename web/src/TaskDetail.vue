@@ -11,6 +11,7 @@ import { safeExternalUrl } from "../../shared/task-assist";
 import { formatBeijing } from "../../shared/time";
 import { taskLabel, taskTone, isEnded, planProgress } from "./task-status";
 import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
+import { previewHtml } from "./html-preview.js";
 import { filesArchiveBase } from "./markdown.js";
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
 const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, initialView: { type: String, default: "detail" } });
@@ -242,7 +243,6 @@ async function runPreview() {
   exporting.value = true;
   exportError.value = "";
   try {
-    const { previewHtml } = await import("./export-result.js");
     await previewHtml({
       title: exportTitleOf(props.task.title || props.task.text),
       request: props.task.text,
@@ -251,6 +251,7 @@ async function runPreview() {
       employeeId: props.employeeId,
       taskId: props.task?.id,
       groupId: props.groupId || props.task?.group?.groupId,
+      csrf: props.csrf || undefined,
     });
     exportOpen.value = false;
   } catch (error) {

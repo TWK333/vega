@@ -9,6 +9,44 @@ import {
 import { app, authenticated } from "./application";
 import { AuthError, check, equal, type Principal, type User } from "./auth";
 export const COOKIE = "vega_session";
+export const HTML_PREVIEW_FORM_MAX_BYTES = 48 << 20;
+export function isHtmlPreviewFormPost(event: H3Event, path: string) {
+  if (path !== "/api/previews/html" || event.method !== "POST") return false;
+  const mime = (getHeader(event, "content-type") || "").split(";")[0].trim().toLowerCase();
+  return mime === "application/x-www-form-urlencoded";
+}
+export async function readBodyText(event: H3Event, max: number) {
+  const length = Number(event.node.req.headers["content-length"] || 0);
+  check(!length || length <= max, 413, "Request body too large");
+  const direct = (event.node.req as any).body,
+    chunks: Buffer[] = direct == null ? [] : [Buffer.from(direct)];
+  let bytes = chunks[0]?.length || 0;
+  check(bytes <= max, 413, "Request body too large");
+  // shortcut: Nitro localFetch exposes body directly; remove when mock requests support async iteration.
+  // Body-less requests (e.g. realtime-channel POSTs without data) carry neither length nor chunked encoding;
+  // Nitro's mock request cannot be async-iterated, so treat them as empty instead of a 500.
+  const bodyless = direct == null && !length && !event.node.req.headers["transfer-encoding"];
+  if (direct == null && !bodyless)
+    for await (const c of event.node.req) {
+      bytes += c.length;
+      check(bytes <= max, 413, "Request body too large");
+      chunks.push(Buffer.from(c));
+    }
+  return Buffer.concat(chunks).toString("utf8");
+}
+export async function bodyForm(event: H3Event, max: number) {
+  if (event.context._parsedFormBody) {
+    return event.context._parsedFormBody as Record<string, string>;
+  }
+  const raw = await readBodyText(event, max);
+  const params = new URLSearchParams(raw);
+  const data: Record<string, string> = Object.create(null);
+  params.forEach((value, key) => {
+    if (!(key in data)) data[key] = value;
+  });
+  event.context._parsedFormBody = data;
+  return data;
+}
 export function publicSiteURL(event: H3Event) {
   const configured = process.env.VEGA_PUBLIC_URL;
   if (configured) {
@@ -103,12 +141,18 @@ export async function gate(event: H3Event, path: string) {
   const session = await auth.authenticate(getCookie(event, COOKIE));
   check(session, 401, "Please sign in");
   event.context.principal = session;
-  if (!["GET", "HEAD", "OPTIONS"].includes(event.method))
+  if (!["GET", "HEAD", "OPTIONS"].includes(event.method)) {
+    let csrfToken = getHeader(event, "x-csrf-token") || "";
+    if (!csrfToken && isHtmlPreviewFormPost(event, path)) {
+      const form = await bodyForm(event, HTML_PREVIEW_FORM_MAX_BYTES);
+      csrfToken = typeof form._csrf === "string" ? form._csrf : "";
+    }
     check(
-      equal(getHeader(event, "x-csrf-token") || "", session.csrf),
+      equal(csrfToken, session.csrf),
       403,
       "Invalid CSRF token; reload and sign in again",
     );
+  }
   if (path.startsWith("/api/auth/")) return;
   if (/^\/api\/local-agent\/(ticket|revoke)$/.test(path) && event.method === "POST") return;
   if (/^\/api\/clients\/[^/]+$/.test(path) && event.method === "GET") return;

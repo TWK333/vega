@@ -199,6 +199,37 @@ test("HTML preview publishes to a shareable server URL without blob: and handles
     assert.equal(url, shareUrl);
     assert.equal(replacedUrl, shareUrl);
     assert.equal(fakeWin.opener, null);
+    assert.match(written, /<meta name="viewport" content="width=device-width,initial-scale=1">/);
+    assert(events.indexOf("location.replace") >= 0);
+
+    // Native form submission path (used by default in real browsers so mobile foreground tabs handle POST -> 303 directly).
+    const formCalls: { fields: Record<string, string>; opts: any }[] = [];
+    const formReturn = await previewHtml(
+      {
+        title: "手机预览报告",
+        request: "目标：给出本机 Windows 信息",
+        markdown: `## 摘要\n\n![图](/api/blobs/${ok})`,
+        employeeId: "emp-1",
+        taskId: "task-1",
+        groupId: "grp-1",
+      },
+      {
+        submitForm: (fields: Record<string, string>, opts: any) => {
+          formCalls.push({ fields, opts });
+        },
+      },
+    );
+    assert.equal(formReturn, "/api/previews/html");
+    assert.equal(formCalls.length, 1);
+    assert.equal(formCalls[0].opts.action, "/api/previews/html");
+    assert.equal(formCalls[0].opts.target, "_blank");
+    assert.equal(formCalls[0].fields._csrf, "csrf-token-preview");
+    assert.equal(formCalls[0].fields.title, "手机预览报告");
+    assert.equal(formCalls[0].fields.employeeId, "emp-1");
+    assert.equal(formCalls[0].fields.taskId, "task-1");
+    assert.equal(formCalls[0].fields.groupId, "grp-1");
+    assert.match(formCalls[0].fields.html, /<meta name="viewport" content="width=device-width,initial-scale=1">/);
+    assert.match(formCalls[0].fields.html, new RegExp(`src="/api/blobs/${ok}"`));
 
     await assert.rejects(
       () => previewHtml({ title: "被拦截", markdown: "内容" }, { open: () => null }),
@@ -206,14 +237,20 @@ test("HTML preview publishes to a shareable server URL without blob: and handles
     );
 
     let closedOnError = false;
+    let errorWritten = "";
+    const errorOrder: string[] = [];
     await assert.rejects(
       () => previewHtml(
         { title: "失败", markdown: "内容" },
         {
           open: (() => ({
             closed: false,
-            document: { open() {}, write() {}, close() {} },
-            close() { closedOnError = true; },
+            document: {
+              open() {},
+              write(html: string) { errorWritten = html; errorOrder.push("write"); },
+              close() {},
+            },
+            close() { closedOnError = true; errorOrder.push("close"); },
           })) as any,
           fetcher: (async () => new Response(JSON.stringify({ statusMessage: "无权限" }), { status: 403 })) as any,
         },
@@ -221,16 +258,44 @@ test("HTML preview publishes to a shareable server URL without blob: and handles
       /无权限/,
     );
     assert.equal(closedOnError, true, "closes blank preview tab when server publish fails");
+    assert.match(errorWritten, /无权限/, "writes error text into preview tab before close in case mobile blocks win.close()");
+    assert.equal(errorOrder.at(-2), "write");
+    assert.equal(errorOrder.at(-1), "close");
+
+    // Timeout aborts hanging fetch and surfaces timeout error instead of hanging forever.
+    let timeoutWritten = "";
+    await assert.rejects(
+      () => previewHtml(
+        { title: "超时", markdown: "内容" },
+        {
+          timeoutMs: 25,
+          open: (() => ({
+            closed: false,
+            document: { open() {}, write(html: string) { timeoutWritten = html; }, close() {} },
+            close() {},
+          })) as any,
+          fetcher: ((_u: string, init: any) => new Promise((_resolve, reject) => {
+            init.signal?.addEventListener("abort", () => {
+              const err = Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          })) as any,
+        },
+      ),
+      /超时/,
+    );
+    assert.match(timeoutWritten, /超时/);
   } finally {
     setPreviewCsrf("");
     URL.createObjectURL = origCreate;
   }
 });
 
-test("artifact export components expose HTML preview button wired to previewHtml", async () => {
+test("artifact export components expose HTML preview button wired to synchronous previewHtml", async () => {
   for (const file of ["web/src/StepOutput.vue", "web/src/TaskDetail.vue", "web/src/ChatMessage.vue"]) {
     const source = await readFile(file, "utf8");
-    assert.match(source, /previewHtml/, `${file} should import and call previewHtml`);
+    assert.match(source, /import\s*\{[^}]*\bpreviewHtml\b[^}]*\}\s*from\s*["']\.\/html-preview\.js["']/, `${file} should statically import previewHtml so first mobile tap preserves user gesture`);
     assert.match(source, /canPreviewHtml/, `${file} should guard preview button with canPreviewHtml`);
     assert.match(source, /@click="runPreview"[^>]*>.*HTML 预览/, `${file} should render an HTML preview button`);
   }
@@ -240,12 +305,14 @@ test("artifact export components expose HTML preview button wired to previewHtml
   assert.match(chatSource, /openImageFromEvent/, "ChatMessage should open lightbox on attached image click");
 });
 
-test("exported and previewed HTML embed click-to-zoom image lightbox hidden on print", () => {
+test("exported and previewed HTML embed responsive viewport and click-to-zoom image lightbox hidden on print", () => {
   const html = buildResultHtmlDocument({
     title: "带图报告",
     markdown: "![首屏](https://example.com/1.png)\n\n![次屏](https://example.com/2.png)",
     origin: "https://vega.test",
   });
+  assert.match(html, /<meta name="viewport" content="width=device-width,initial-scale=1">/);
+  assert.match(html, /@media \(max-width:640px\)/);
   assert.match(html, /\.markdown-body img\{cursor:zoom-in/);
   assert.match(html, /@media print\{[^\n]*\.img-lightbox\{display:none!important\}/);
   assert.match(html, /<script>\(function\(\)\{[\s\S]*img-lightbox[\s\S]*<\/script><\/body><\/html>$/);
@@ -301,25 +368,28 @@ test("in-page artifact images and exported/previewed HTML images open lightbox o
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         out.inPageClosed = !document.querySelector('.vega-lightbox');
 
-        // 2. Clicking HTML preview button opens a popup and loads the rendered HTML
-        let previewTarget = '';
-        const origOpen = window.open;
-        let replacedUrl = '';
-        window.open = (u, target) => {
-          previewTarget = String(target || '');
-          return {
-            closed: false,
-            opener: window,
-            document: { open() {}, write() {}, close() {} },
-            location: { replace(nextUrl) { replacedUrl = String(nextUrl || ''); } },
-            focus() {},
-            close() {},
+        // 2. Clicking HTML preview button synchronously submits a _blank POST form with CSRF + rendered HTML
+        let submittedForm = null;
+        const origSubmit = HTMLFormElement.prototype.submit;
+        HTMLFormElement.prototype.submit = function () {
+          const fields = Object.fromEntries([...this.querySelectorAll('input[name]')].map((el) => [el.name, el.value]));
+          submittedForm = {
+            method: this.method.toUpperCase(),
+            action: this.getAttribute('action'),
+            target: this.getAttribute('target'),
+            rel: this.getAttribute('rel'),
+            fields,
           };
         };
         host.querySelector('.result-preview')?.click();
-        for (let i = 0; i < 60 && !replacedUrl; i++) await new Promise((r) => setTimeout(r, 50));
-        window.open = origOpen;
-        out.previewTriggered = previewTarget === '_blank' && replacedUrl.startsWith('/preview/html/hp-');
+        HTMLFormElement.prototype.submit = origSubmit;
+        out.previewTriggered = !!submittedForm
+          && submittedForm.method === 'POST'
+          && submittedForm.action === '/api/previews/html'
+          && submittedForm.target === '_blank'
+          && submittedForm.rel === 'noopener'
+          && submittedForm.fields.taskId === 'lightbox-fixture'
+          && submittedForm.fields.html?.includes('<meta name="viewport" content="width=device-width,initial-scale=1">');
 
         // 3. Exported / previewed HTML lightbox works inside the standalone HTML document
         const dataUri = 'data:image/webp;base64,' + ${JSON.stringify(image.toString("base64"))};

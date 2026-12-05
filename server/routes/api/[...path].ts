@@ -16,7 +16,7 @@ import {
 } from "../../core/browser-preview";
 import { externalMcpApi } from "../../core/external-mcp";
 import { triggersApi } from "../../core/triggers";
-import { deleteUserPreview, listUserPreviews, materializeHtmlPreview, zipUserPreview, type PreviewRecord } from "../../core/previews";
+import { deleteUserPreview, listUserPreviews, materializeHtmlPreview, sendHtmlPreviewFormError, zipUserPreview, type PreviewRecord } from "../../core/previews";
 import {
   createWorkspaceFile,
   createWorkspaceFolder,
@@ -33,8 +33,14 @@ import {
   searchWorkspace,
   uploadWorkspaceFiles,
 } from "../../core/workspace-files";
-import { publicOrigin, publicSiteURL, principal } from "../../core/http-auth";
-import { authRoute, bodyJSON } from "../../core/http-auth-routes";
+import {
+  publicOrigin,
+  publicSiteURL,
+  principal,
+  isHtmlPreviewFormPost,
+  HTML_PREVIEW_FORM_MAX_BYTES,
+} from "../../core/http-auth";
+import { authRoute, bodyForm, bodyJSON } from "../../core/http-auth-routes";
 import { AuthError, check, type Principal, type User } from "../../core/auth";
 import { basename, extname, join, relative, resolve, sep } from "node:path";
 import { createReadStream, createWriteStream } from "node:fs";
@@ -602,9 +608,22 @@ export default defineEventHandler(async (event) => {
     }
   }
   const principlesRoute = path[0] === "me" && path[1] === "work-principles" && path.length === 2;
+  const htmlPreviewForm =
+    path[0] === "previews" &&
+    path[1] === "html" &&
+    path.length === 2 &&
+    isHtmlPreviewFormPost(event, "/api/previews/html");
   let a: Obj = {};
-  if (["POST", "PUT", "PATCH"].includes(method))
-    a = await bodyJSON(event, principlesRoute ? 1 << 16 : 90 << 20);
+  if (["POST", "PUT", "PATCH"].includes(method)) {
+    try {
+      a = htmlPreviewForm
+        ? await bodyForm(event, HTML_PREVIEW_FORM_MAX_BYTES)
+        : await bodyJSON(event, principlesRoute ? 1 << 16 : 90 << 20);
+    } catch (error) {
+      if (htmlPreviewForm) return sendHtmlPreviewFormError(event, error);
+      throw error;
+    }
+  }
   if (path[0] === "local-agent") {
     setHeader(event, "Cache-Control", "no-store");
     if (path[1] === "device" && path.length === 3) {
@@ -773,20 +792,31 @@ export default defineEventHandler(async (event) => {
     }
     if (path[0] === "previews" && path[1] === "html" && path.length === 2 && method === "POST") {
       setHeader(event, "Cache-Control", "no-store");
-      const record = await materializeHtmlPreview({ store, auth }, user, {
-        html: typeof a.html === "string" ? a.html : "",
-        title: typeof a.title === "string" ? a.title : undefined,
-        employeeId: typeof a.employeeId === "string" ? a.employeeId : undefined,
-        taskId: typeof a.taskId === "string" ? a.taskId : undefined,
-        groupId: typeof a.groupId === "string" ? a.groupId : undefined,
-      });
-      return {
-        id: record.id,
-        url: record.url,
-        title: record.title,
-        createdAt: record.createdAt,
-        shareExpiresAt: record.shareExpiresAt,
-      };
+      try {
+        const record = await materializeHtmlPreview({ store, auth }, user, {
+          html: typeof a.html === "string" ? a.html : "",
+          title: typeof a.title === "string" ? a.title : undefined,
+          employeeId: typeof a.employeeId === "string" ? a.employeeId : undefined,
+          taskId: typeof a.taskId === "string" ? a.taskId : undefined,
+          groupId: typeof a.groupId === "string" ? a.groupId : undefined,
+        });
+        if (htmlPreviewForm) {
+          setResponseStatus(event, 303);
+          setHeader(event, "Location", record.url);
+          setHeader(event, "Referrer-Policy", "no-referrer");
+          return send(event, Buffer.alloc(0));
+        }
+        return {
+          id: record.id,
+          url: record.url,
+          title: record.title,
+          createdAt: record.createdAt,
+          shareExpiresAt: record.shareExpiresAt,
+        };
+      } catch (error) {
+        if (htmlPreviewForm) return sendHtmlPreviewFormError(event, error);
+        throw error;
+      }
     }
     if (path[0] === "employees") {
       if (path.length === 1) {
