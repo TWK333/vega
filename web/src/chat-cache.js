@@ -92,19 +92,32 @@ async function access(mode, storeNames, job) {
   });
 }
 
+/** Strip Vue reactive Proxies / non-cloneable fields safely before IndexedDB `put`. */
+function toCloneable(value) {
+  if (value === null || value === undefined || typeof value !== "object") return value;
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch {
+    return undefined;
+  }
+}
+
 function touchConversation(user, conversation, session, extra) {
+  const plainExtra = extra !== undefined ? toCloneable(extra) : undefined;
   return access("readwrite", "meta", (metaStore) => {
     const req = metaStore.get([user, conversation]);
     req.onsuccess = () => {
-      const prev = req.result || {};
-      metaStore.put({
-        ...prev,
-        user,
-        employee: conversation,
-        session: session || prev.session || "",
-        touchedAt: Date.now(),
-        ...(extra !== undefined ? { extra } : {}),
-      });
+      try {
+        const prev = req.result || {};
+        metaStore.put({
+          ...prev,
+          user,
+          employee: conversation,
+          session: session || prev.session || "",
+          touchedAt: Date.now(),
+          ...(plainExtra !== undefined ? { extra: plainExtra } : {}),
+        });
+      } catch {}
     };
   });
 }
@@ -205,30 +218,35 @@ export function createChatCache(user, conversation, options = {}) {
     },
     put(session, messages, replace = false, meta = undefined) {
       if (!valid() || !session) return Promise.resolve();
+      const plainMessages = (messages || []).map((m) => toCloneable(m)).filter(Boolean);
+      const plainMeta = meta !== undefined ? toCloneable(meta) : undefined;
       return access("readwrite", ["messages", "meta"], (stores) => {
         if (!valid()) return;
         const msgStore = stores.messages || stores;
         const metaStore = stores.meta;
         if (replace) msgStore.delete(range(user, conversation));
-        for (const message of messages || []) {
-          if (Number.isSafeInteger(message.seq) && message.seq > 0)
-            msgStore.put({ user, employee: conversation, session, seq: message.seq, message });
+        for (const message of plainMessages) {
+          if (Number.isSafeInteger(message.seq) && message.seq > 0) {
+            try { msgStore.put({ user, employee: conversation, session, seq: message.seq, message }); } catch {}
+          }
         }
         if (metaStore) {
           const req = metaStore.get([user, conversation]);
           req.onsuccess = () => {
-            const prev = req.result || {};
-            metaStore.put({
-              ...prev,
-              user,
-              employee: conversation,
-              session,
-              touchedAt: Date.now(),
-              ...(meta !== undefined ? { extra: meta } : {}),
-            });
+            try {
+              const prev = req.result || {};
+              metaStore.put({
+                ...prev,
+                user,
+                employee: conversation,
+                session,
+                touchedAt: Date.now(),
+                ...(plainMeta !== undefined ? { extra: plainMeta } : {}),
+              });
+            } catch {}
           };
         }
-        if (maxMessages > 0 && (messages?.length || 0) > 0) {
+        if (maxMessages > 0 && plainMessages.length > 0) {
           trimConversation(msgStore, user, conversation, maxMessages);
         }
       }).then(() => {

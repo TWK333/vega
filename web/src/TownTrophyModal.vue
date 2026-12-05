@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
+import { theme } from "./theme.js";
 import {
   TOWN_TROPHY_ICONS,
   TOWN_TROPHY_ICON_LABELS,
@@ -147,7 +148,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="town-modal-backdrop" role="presentation" @click.self="emit('close')">
+  <div class="town-modal-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="emit('close')">
     <section class="town-modal trophy-modal" role="dialog" aria-modal="true" aria-label="镇史实物纪念陈列架">
       <header class="trophy-head">
         <div class="trophy-title-wrap">
@@ -765,83 +766,83 @@ onBeforeUnmount(() => {
 }
 
 /* Harmonious Dark Lantern-Wood Theme */
-:global(:root[data-theme="ink-dark"]) .trophy-modal {
+[data-town-theme="dark"] .trophy-modal {
   background: #241b26;
   color: #f6ead4;
   border-color: #c78f52;
   box-shadow: 0 12px 0 #4d2e1e, 0 22px 48px rgba(0, 0, 0, 0.65), inset 0 0 0 2px #6b462b;
 }
-:global(:root[data-theme="ink-dark"]) .trophy-toolbar {
+[data-town-theme="dark"] .trophy-toolbar {
   background: #2d2230;
   border-bottom-color: #5c3c28;
 }
-:global(:root[data-theme="ink-dark"]) .pill-btn {
+[data-town-theme="dark"] .pill-btn {
   background: #241b26;
   border-color: #78472b;
   color: #e6cba8;
 }
-:global(:root[data-theme="ink-dark"]) .pill-btn.active {
+[data-town-theme="dark"] .pill-btn.active {
   background: #e87a58;
   border-color: #ffd972;
   color: #1e141f;
 }
-:global(:root[data-theme="ink-dark"]) .claim-panel {
+[data-town-theme="dark"] .claim-panel {
   background: #2e2230;
   border-color: #8c5a37;
 }
-:global(:root[data-theme="ink-dark"]) .claim-field,
-:global(:root[data-theme="ink-dark"]) .picker-label {
+[data-town-theme="dark"] .claim-field,
+[data-town-theme="dark"] .picker-label {
   color: #f0d7b5;
 }
-:global(:root[data-theme="ink-dark"]) .claim-field input,
-:global(:root[data-theme="ink-dark"]) .claim-field select,
-:global(:root[data-theme="ink-dark"]) .icon-opt {
+[data-town-theme="dark"] .claim-field input,
+[data-town-theme="dark"] .claim-field select,
+[data-town-theme="dark"] .icon-opt {
   background: #1d1520;
   border-color: #78472b;
   color: #f6ead4;
 }
-:global(:root[data-theme="ink-dark"]) .icon-opt.active {
+[data-town-theme="dark"] .icon-opt.active {
   background: #ffd972;
   color: #2a1d28;
 }
-:global(:root[data-theme="ink-dark"]) .shelf-scroll {
+[data-town-theme="dark"] .shelf-scroll {
   background: #1f1722;
 }
-:global(:root[data-theme="ink-dark"]) .empty-plaque {
+[data-town-theme="dark"] .empty-plaque {
   background: #2c212f;
   border-color: #78472b;
 }
-:global(:root[data-theme="ink-dark"]) .empty-plaque strong {
+[data-town-theme="dark"] .empty-plaque strong {
   color: #fff3d6;
 }
-:global(:root[data-theme="ink-dark"]) .empty-plaque p {
+[data-town-theme="dark"] .empty-plaque p {
   color: #cbb59c;
 }
-:global(:root[data-theme="ink-dark"]) .trophy-card {
+[data-town-theme="dark"] .trophy-card {
   background: linear-gradient(180deg, #2d2230 0%, #241b26 100%);
   border-color: #8c5a37;
   box-shadow: 0 4px 0 #4d2e1e;
 }
-:global(:root[data-theme="ink-dark"]) .pedestal {
+[data-town-theme="dark"] .pedestal {
   background: radial-gradient(circle at 50% 44%, #443348 0%, #2a1f2e 70%, #1d1520 100%);
   border-color: #78472b;
 }
-:global(:root[data-theme="ink-dark"]) .trophy-name {
+[data-town-theme="dark"] .trophy-name {
   color: #fff3d6;
 }
-:global(:root[data-theme="ink-dark"]) .trophy-sub {
+[data-town-theme="dark"] .trophy-sub {
   color: #d6c2a8;
 }
-:global(:root[data-theme="ink-dark"]) .actor-chip {
+[data-town-theme="dark"] .actor-chip {
   background: #1d1520;
   border-color: #6b462b;
   color: #ebd5b7;
 }
-:global(:root[data-theme="ink-dark"]) .flavor-tag {
+[data-town-theme="dark"] .flavor-tag {
   background: rgba(255, 217, 114, 0.14);
   color: #ffd972;
 }
-:global(:root[data-theme="ink-dark"]) .review-cue {
+[data-town-theme="dark"] .review-cue {
   color: #ff9c7a;
 }
 

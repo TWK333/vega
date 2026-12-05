@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import ChatMessage from "./ChatMessage.vue";
+import { theme } from "./theme.js";
 import {
   TAVERN_TOPIC_CHIPS,
   TOWN_EMOTE_GLYPHS,
@@ -137,7 +138,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="town-modal-backdrop" role="presentation" @click.self="emit('close')">
+  <div class="town-modal-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="emit('close')">
     <section class="tavern-modal" role="dialog" aria-modal="true" aria-label="星辉酒馆">
       <header class="tavern-head">
         <div class="tavern-title">
@@ -709,57 +710,57 @@ onBeforeUnmount(() => {
   resize: none;
 }
 
-:global(:root[data-theme="ink-dark"]) .tavern-modal {
+[data-town-theme="dark"] .tavern-modal {
   background: #241b26;
   color: #f6ead4;
   border-color: #c78f52;
   box-shadow: 0 12px 0 #4d2e1e, 0 24px 48px rgba(0, 0, 0, 0.68), inset 0 0 0 2px #6b462b;
 }
-:global(:root[data-theme="ink-dark"]) .tavern-tabs,
-:global(:root[data-theme="ink-dark"]) .topic-composer,
-:global(:root[data-theme="ink-dark"]) .log-composer {
+[data-town-theme="dark"] .tavern-tabs,
+[data-town-theme="dark"] .topic-composer,
+[data-town-theme="dark"] .log-composer {
   background: #2e2230;
   border-color: #6b462b;
 }
-:global(:root[data-theme="ink-dark"]) .t-tab,
-:global(:root[data-theme="ink-dark"]) .prompt-chip,
-:global(:root[data-theme="ink-dark"]) .seat-chip {
+[data-town-theme="dark"] .t-tab,
+[data-town-theme="dark"] .prompt-chip,
+[data-town-theme="dark"] .seat-chip {
   background: #1d1520;
   border-color: #78472b;
   color: #ebd5b7;
 }
-:global(:root[data-theme="ink-dark"]) .t-tab.active,
-:global(:root[data-theme="ink-dark"]) .seat-chip.active {
+[data-town-theme="dark"] .t-tab.active,
+[data-town-theme="dark"] .seat-chip.active {
   background: #ffd972;
   color: #2a1d28;
 }
-:global(:root[data-theme="ink-dark"]) .topic-input-row input,
-:global(:root[data-theme="ink-dark"]) .log-composer textarea {
+[data-town-theme="dark"] .topic-input-row input,
+[data-town-theme="dark"] .log-composer textarea {
   background: #1d1520;
   border-color: #78472b;
   color: #f6ead4;
 }
-:global(:root[data-theme="ink-dark"]) .roundtable-card,
-:global(:root[data-theme="ink-dark"]) .tavern-empty {
+[data-town-theme="dark"] .roundtable-card,
+[data-town-theme="dark"] .tavern-empty {
   background: #2b202e;
   border-color: #8c5a37;
   box-shadow: 0 3px 0 #4d2e1e;
 }
-:global(:root[data-theme="ink-dark"]) .rt-head h3,
-:global(:root[data-theme="ink-dark"]) .tavern-empty strong {
+[data-town-theme="dark"] .rt-head h3,
+[data-town-theme="dark"] .tavern-empty strong {
   color: #fff3d6;
 }
-:global(:root[data-theme="ink-dark"]) .rt-bubble {
+[data-town-theme="dark"] .rt-bubble {
   background: #1e1622;
   border-color: #6b462b;
 }
-:global(:root[data-theme="ink-dark"]) .rt-speaker,
-:global(:root[data-theme="ink-dark"]) .chips-label,
-:global(:root[data-theme="ink-dark"]) .seat-label,
-:global(:root[data-theme="ink-dark"]) .rt-consensus {
+[data-town-theme="dark"] .rt-speaker,
+[data-town-theme="dark"] .chips-label,
+[data-town-theme="dark"] .seat-label,
+[data-town-theme="dark"] .rt-consensus {
   color: #e6b97a;
 }
-:global(:root[data-theme="ink-dark"]) .rt-bubble p {
+[data-town-theme="dark"] .rt-bubble p {
   color: #f6ead4;
 }
 </style>

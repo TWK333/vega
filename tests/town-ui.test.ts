@@ -17,8 +17,10 @@ import {
   SIDE_QUEST_PRESETS,
   TAVERN_TOPIC_CHIPS,
   VIVIDNESS_OPTIONS,
+  formatChronicleWeather,
   getActivityLabel,
   getDayPhaseInfo,
+  getRoleTitle,
   getWeatherInfo,
   getZoneLabel,
   isSeriousContextText,
@@ -74,6 +76,10 @@ test("town-ui helpers format labels, serious-work portrait lock, and crisp pixel
   assert.equal(getActivityLabel("sit_coffee"), "在酒馆露天喝咖啡");
   assert.equal(getDayPhaseInfo("dusk").label, "黄昏");
   assert.equal(getWeatherInfo("storm_fog").label, "迷雾风暴");
+  assert.equal(formatChronicleWeather("partly_cloudy"), "⛅ 多云晴朗");
+  assert.equal(formatChronicleWeather("今日天气 partly_cloudy 微风"), "今日天气 ⛅ 多云晴朗 微风");
+  assert.equal(getRoleTitle("pixel:barista:amber", "e1"), "咖啡师");
+  assert.equal(getRoleTitle("pixel:coder:blue", "e2"), "程序员");
   assert.equal(VIVIDNESS_OPTIONS[0].id, "vivid");
   assert.equal(SIDE_QUEST_PRESETS.length, 4);
   assert.ok(TAVERN_TOPIC_CHIPS.length >= 4);
@@ -103,8 +109,13 @@ test("Pixel Town Vue 3.6 Vapor components & App/GroupChat integration contracts"
   for (const path of components) {
     const src = readFileSync(path, "utf8");
     assert.match(src, /^<script setup vapor>/m, `${path} must use Vue 3.6 Vapor <script setup vapor>`);
-    assert.match(src, /ink-dark/, `${path} must support dark theme harmoniously`);
+    assert.match(src, /data-town-theme/, `${path} must bind reactive data-town-theme for dark mode`);
+    assert.doesNotMatch(src, /:global\(:root\[data-theme="ink-dark"\]\)/, `${path} must not use broken Vue 3.6 :global(:root[data-theme]) selector`);
   }
+
+  const townEngine = readFileSync("web/src/town-engine.js", "utf8");
+  assert.match(townEngine, /function getBuildingWorldRect\(/, "town-engine must resolve tile-space building rects into world pixels");
+  assert.match(townEngine, /const dx = Math\.round\(p\.x\);/, "town-engine must draw props at top-left p.x without half-width shift");
 
   const pixelTown = readFileSync("web/src/GroupPixelTown.vue", "utf8");
   assert.match(pixelTown, /createTownEngine\(/);

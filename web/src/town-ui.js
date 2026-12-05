@@ -137,6 +137,23 @@ export function getWeatherInfo(weather) {
   return TOWN_WEATHER_META[weather] || TOWN_WEATHER_META.sun;
 }
 
+/** Human-friendly weather summary for Morning Chronicle (replaces raw weather enum IDs like "partly_cloudy"). */
+export function formatChronicleWeather(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return `${TOWN_WEATHER_META.sun.icon} ${TOWN_WEATHER_META.sun.label}`;
+  if (TOWN_WEATHER_META[text]) {
+    const info = TOWN_WEATHER_META[text];
+    return `${info.icon} ${info.label}`;
+  }
+  let replaced = text;
+  for (const [id, info] of Object.entries(TOWN_WEATHER_META)) {
+    if (replaced.includes(id)) {
+      replaced = replaced.replaceAll(id, `${info.icon} ${info.label}`);
+    }
+  }
+  return replaced;
+}
+
 export function getDayPhaseInfo(phase) {
   return TOWN_DAY_PHASES[phase] || TOWN_DAY_PHASES.day;
 }
@@ -144,7 +161,7 @@ export function getDayPhaseInfo(phase) {
 export function getRoleTitle(avatar, employeeId) {
   const resolved = resolvePixelAvatar(avatar, employeeId || "");
   const sprite = getPixelSprite(resolved.role);
-  return sprite?.label || "热心市民";
+  return sprite?.name || sprite?.label || "热心市民";
 }
 
 export function getPixelPropsForAvatar(avatar, employeeId) {

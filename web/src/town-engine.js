@@ -721,9 +721,35 @@ function drawFallbackTile(ctx, tileName, tx, ty, ts) {
   }
 }
 
+/**
+ * Resolve a building's full visual bounding rect in world pixels.
+ * `shared/town-map.ts` stores `tileX, tileY, tileW, tileH` and `footprint` in tile units,
+ * while synthetic/legacy test specs may provide pixel-space `footprint` directly without `tileX`.
+ */
+function getBuildingWorldRect(b, spr = null, ts = 16) {
+  if (Number.isFinite(b.tileX) && Number.isFinite(b.tileY)) {
+    const x = Math.round(b.tileX * ts);
+    const y = Math.round(b.tileY * ts);
+    const w = spr && Number.isFinite(spr.w) ? spr.w : Math.round((b.tileW || 5) * ts);
+    const h = spr && Number.isFinite(spr.h) ? spr.h : Math.round((b.tileH || 4) * ts);
+    return { x, y, w, h };
+  }
+  if (b.footprint) {
+    return {
+      x: Math.round(b.footprint.x),
+      y: Math.round(b.footprint.y),
+      w: Math.round(b.footprint.w),
+      h: Math.round(b.footprint.h),
+    };
+  }
+  return { x: 0, y: 0, w: spr?.w || 5 * ts, h: spr?.h || 4 * ts };
+}
+
 function drawFallbackBuilding(ctx, b, part, alpha = 1) {
-  const fp = b.footprint || { x: b.tileX * 16, y: b.tileY * 16, w: (b.tileW || 5) * 16, h: (b.tileH || 4) * 16 };
-  const splitY = Number.isFinite(b.roofSplitY) ? b.roofSplitY : fp.y + Math.round(fp.h * 0.52);
+  const fp = getBuildingWorldRect(b, null, 16);
+  const splitY = Number.isFinite(b.roofSplitY)
+    ? (b.roofSplitY > fp.y && b.roofSplitY < fp.y + fp.h ? b.roofSplitY : fp.y + clamp(b.roofSplitY, 0, fp.h))
+    : fp.y + Math.round(fp.h * 0.52);
   const roofMain =
     b.zone === "workshop" ? PALETTE.workshop
       : b.zone === "library" ? PALETTE.library
@@ -2111,11 +2137,13 @@ export function createTownEngine(canvas, deps = {}) {
 
     // Smooth roof fade interpolation (target 0.25 on hover or active focused/entering NPC)
     const buildings = mapSpec.buildings || [];
+    const tsFade = mapSpec.tileSize || 16;
+    const fadeSprites = atlasLoaded && atlasData?.sprites ? atlasData.sprites : null;
     for (let i = 0; i < buildings.length; i++) {
       const b = buildings[i];
       const hovered = hoveredHit && hoveredHit.kind === "building" && hoveredHit.id === b.id;
       let npcEnteringOrFocusedInside = false;
-      const fp = b.footprint || { x: b.tileX * 16, y: b.tileY * 16, w: (b.tileW || 4) * 16, h: (b.tileH || 4) * 16 };
+      const fp = getBuildingWorldRect(b, fadeSprites ? fadeSprites[b.sprite] : null, tsFade);
       for (const a of actors.values()) {
         if (a.reservation?.indoor && a.zone === b.zone && (a.id === selectedNpcId || a.id === focusedNpcId)) {
           npcEnteringOrFocusedInside = true;
@@ -2245,7 +2273,8 @@ export function createTownEngine(canvas, deps = {}) {
     // 1c. Hovered building subtle highlight frame
     if (hoveredHit && hoveredHit.kind === "building" && hoveredHit.data) {
       const b = hoveredHit.data;
-      const fp = b.footprint || { x: b.tileX * ts, y: b.tileY * ts, w: (b.tileW || 4) * ts, h: (b.tileH || 4) * ts };
+      const spr = atlasLoaded && atlasData?.sprites ? atlasData.sprites[b.sprite] : null;
+      const fp = getBuildingWorldRect(b, spr, ts);
       ctx.save();
       ctx.strokeStyle = "rgba(255, 217, 114, 0.72)";
       ctx.lineWidth = 1.25;
@@ -2322,11 +2351,16 @@ export function createTownEngine(canvas, deps = {}) {
     const hideIndoorNpcs = groupNpcCount > INDOOR_HIDE_THRESHOLD;
     const indoorHiddenCountByZone = new Map();
 
+    const ts = mapSpec.tileSize || 16;
+    const spritesMap = atlasLoaded && atlasData?.sprites ? atlasData.sprites : null;
+    const trophyRects = atlasLoaded && atlasData?.trophies ? atlasData.trophies : null;
+
     // 2a. Queue buildings (base + roof split by footY / roofSplitY)
     const buildings = mapSpec.buildings || [];
     for (let i = 0; i < buildings.length; i++) {
       const b = buildings[i];
-      const fp = b.footprint || { x: b.tileX * 16, y: b.tileY * 16, w: (b.tileW || 5) * 16, h: (b.tileH || 4) * 16 };
+      const spr = spritesMap ? spritesMap[b.sprite] : null;
+      const fp = getBuildingWorldRect(b, spr, ts);
       if (fp.x + fp.w < vis.minX - 24 || fp.x > vis.maxX + 24 || fp.y + fp.h < vis.minY - 32 || fp.y > vis.maxY + 24) {
         continue;
       }
@@ -2339,7 +2373,7 @@ export function createTownEngine(canvas, deps = {}) {
     const propList = mapSpec.props || [];
     for (let i = 0; i < propList.length; i++) {
       const p = propList[i];
-      if (p.x < vis.minX - 48 || p.x > vis.maxX + 48 || p.y < vis.minY - 48 || p.y > vis.maxY + 48) continue;
+      if (p.x + 64 < vis.minX - 24 || p.x > vis.maxX + 48 || p.y + 64 < vis.minY - 24 || p.y > vis.maxY + 48) continue;
       pushRenderItem(Number.isFinite(p.footY) ? p.footY : p.y, RK_PROP, p, 0);
     }
 
@@ -2375,9 +2409,6 @@ export function createTownEngine(canvas, deps = {}) {
 
     sortRenderQueue();
 
-    const spritesMap = atlasLoaded && atlasData?.sprites ? atlasData.sprites : null;
-    const trophyRects = atlasLoaded && atlasData?.trophies ? atlasData.trophies : null;
-
     for (let i = 0; i < renderQueueLen; i++) {
       const item = renderQueue[i];
       if (item.kind === RK_BUILDING_BASE || item.kind === RK_BUILDING_ROOF) {
@@ -2386,35 +2417,36 @@ export function createTownEngine(canvas, deps = {}) {
         const roofAlpha = isRoof ? (buildingRoofAlphas.get(b.id) ?? 1) : 1;
         const spr = spritesMap ? spritesMap[b.sprite] : null;
         if (spr) {
-          const fp = b.footprint || { x: b.tileX * 16, y: b.tileY * 16, w: spr.w, h: spr.h };
-          const drawX = spr.footprint && Number.isFinite(spr.footprint.dx)
-            ? Math.round(fp.x - spr.footprint.dx)
-            : Math.round(fp.x + (fp.w - spr.w) * 0.5);
-          const drawY = spr.footprint && Number.isFinite(spr.footprint.dy)
-            ? Math.round(fp.y - spr.footprint.dy)
-            : Math.round((Number.isFinite(b.footY) ? b.footY : fp.y + fp.h) - (Number.isFinite(spr.footY) ? spr.footY : spr.h));
+          let srcRect = spr;
+          if (Array.isArray(spr.frames) && spr.frames.length > 0) {
+            const fi = Math.floor((nowMs * 0.001) * (spr.fps || 3)) % spr.frames.length;
+            srcRect = spr.frames[fi];
+          }
+          const wr = getBuildingWorldRect(b, srcRect, ts);
+          const drawX = wr.x;
+          const drawY = wr.y;
 
           let splitRel;
           if (Number.isFinite(spr.roofSplitY)) {
-            splitRel = clamp(Math.round(spr.roofSplitY), 0, spr.h);
+            splitRel = clamp(Math.round(spr.roofSplitY), 0, srcRect.h);
           } else if (Number.isFinite(b.roofSplitY)) {
             // Support both world-space roofSplitY and sprite-local roofSplitY
-            const isWorld = b.roofSplitY > drawY && b.roofSplitY < drawY + spr.h;
-            splitRel = clamp(Math.round(isWorld ? b.roofSplitY - drawY : b.roofSplitY), 0, spr.h);
+            const isWorld = b.roofSplitY > drawY && b.roofSplitY < drawY + srcRect.h;
+            splitRel = clamp(Math.round(isWorld ? b.roofSplitY - drawY : b.roofSplitY), 0, srcRect.h);
           } else {
-            splitRel = Math.round(spr.h * 0.55);
+            splitRel = Math.round(srcRect.h * 0.55);
           }
 
           ctx.save();
           if (isRoof) {
             ctx.globalAlpha *= roofAlpha;
             if (splitRel > 0) {
-              ctx.drawImage(atlasImage, spr.x, spr.y, spr.w, splitRel, drawX, drawY, spr.w, splitRel);
+              ctx.drawImage(atlasImage, srcRect.x, srcRect.y, srcRect.w, splitRel, drawX, drawY, srcRect.w, splitRel);
             }
           } else {
-            const baseH = spr.h - splitRel;
+            const baseH = srcRect.h - splitRel;
             if (baseH > 0) {
-              ctx.drawImage(atlasImage, spr.x, spr.y + splitRel, spr.w, baseH, drawX, drawY + splitRel, spr.w, baseH);
+              ctx.drawImage(atlasImage, srcRect.x, srcRect.y + splitRel, srcRect.w, baseH, drawX, drawY + splitRel, srcRect.w, baseH);
             }
           }
           ctx.restore();
@@ -2426,7 +2458,7 @@ export function createTownEngine(canvas, deps = {}) {
         if (isRoof) {
           const hiddenCnt = indoorHiddenCountByZone.get(b.zone) || 0;
           if (hiddenCnt > 0) {
-            const fp = b.footprint || { x: b.tileX * 16, y: b.tileY * 16, w: 64, h: 48 };
+            const fp = getBuildingWorldRect(b, spr, ts);
             const bx = Math.round(fp.x + fp.w - 18);
             const by = Math.round(fp.y + 4);
             ctx.fillStyle = PALETTE.outline;
@@ -2452,8 +2484,8 @@ export function createTownEngine(canvas, deps = {}) {
             rect = spr.frames[fi];
           }
           const footRel = Number.isFinite(spr.footY) ? spr.footY : rect.h;
-          const dx = Math.round(p.x - rect.w * 0.5);
-          const dy = Math.round((Number.isFinite(p.footY) ? p.footY : p.y) - footRel);
+          const dx = Math.round(p.x);
+          const dy = Number.isFinite(p.y) ? Math.round(p.y) : Math.round((Number.isFinite(p.footY) ? p.footY : 0) - footRel);
           ctx.drawImage(atlasImage, rect.x, rect.y, rect.w, rect.h, dx, dy, rect.w, rect.h);
         } else {
           drawFallbackProp(ctx, p);
@@ -2562,9 +2594,9 @@ export function createTownEngine(canvas, deps = {}) {
         }
       } else if (spritesMap && spritesMap[b.sprite]?.lights) {
         const spr = spritesMap[b.sprite];
-        const fp = b.footprint || { x: b.tileX * 16, y: b.tileY * 16, w: spr.w, h: spr.h };
-        const drawX = spr.footprint && Number.isFinite(spr.footprint.dx) ? fp.x - spr.footprint.dx : fp.x + (fp.w - spr.w) * 0.5;
-        const drawY = spr.footprint && Number.isFinite(spr.footprint.dy) ? fp.y - spr.footprint.dy : (Number.isFinite(b.footY) ? b.footY : fp.y + fp.h) - (Number.isFinite(spr.footY) ? spr.footY : spr.h);
+        const wr = getBuildingWorldRect(b, spr, mapSpec.tileSize || 16);
+        const drawX = wr.x;
+        const drawY = wr.y;
         for (const l of spr.lights) {
           out.push({
             x: drawX + l.x,
@@ -2716,8 +2748,8 @@ export function createTownEngine(canvas, deps = {}) {
     }
   }
 
-  function rectsOverlap(a, b) {
-    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  function rectsOverlap(a, b, pad = 4) {
+    return a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
   }
 
   function drawL5OverlayUI(nowMs) {
@@ -2726,15 +2758,24 @@ export function createTownEngine(canvas, deps = {}) {
     placedBubbleRects.length = 0;
     edgePointerHits.length = 0;
 
+    // Reserve 4-corner HUD plaque safe zones so L5 speech bubbles never clip behind the top-left/top-right HUD
+    if (!stripMode) {
+      placedBubbleRects.push(
+        { x: 0, y: 0, w: Math.min(440, vpW * 0.46), h: 86 },
+        { x: Math.max(0, vpW - 410), y: 0, w: 410, h: 66 },
+      );
+    }
+
     const scale = cam.scale || 1;
     const isZoomedOut = !stripMode && scale < 1.35;
     const showNameplates = stripMode || scale >= 1.75;
 
-    // 5a. Subtle pixel nameplates for visible NPCs (when zoomed in / hovered / selected / pinned)
+    // 5a. Subtle pixel nameplates for visible NPCs (with vertical anti-overlap & bubble protection)
     ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
 
+    const placedNameplates = [];
     for (const a of actors.values()) {
       if (a.hiddenIndoors) continue;
       const sc = camera.worldToScreen(a.x, a.y);
@@ -2749,9 +2790,17 @@ export function createTownEngine(canvas, deps = {}) {
       const pw = tw + 10;
       const ph = 15;
       const px = Math.round(sc.x - pw * 0.5);
-      const py = Math.round(sc.y + 8);
+      let py = Math.round(sc.y + 8);
+      for (let tries = 0; tries < 3; tries++) {
+        const box = { x: px, y: py, w: pw, h: ph };
+        if (!placedNameplates.some((prev) => rectsOverlap(box, prev, 2))) break;
+        py += ph + 2;
+      }
+      const plateRect = { x: px, y: py, w: pw, h: ph };
+      placedNameplates.push(plateRect);
+      placedBubbleRects.push(plateRect);
 
-      ctx.fillStyle = isFocused ? "rgba(42, 29, 40, 0.92)" : "rgba(42, 29, 40, 0.70)";
+      ctx.fillStyle = isFocused ? "rgba(42, 29, 40, 0.92)" : "rgba(42, 29, 40, 0.72)";
       ctx.fillRect(px, py, pw, ph);
       if (isPinned) {
         ctx.strokeStyle = PALETTE.glowWarm;
@@ -2836,27 +2885,32 @@ export function createTownEngine(canvas, deps = {}) {
         bh = lines.length * (fontSize + 4) + 10;
       }
 
-      // Greedy anti-overlap search (try directly above head, then nudge up/left/right)
+      // Greedy anti-overlap search (try directly above head, then wider vertical/horizontal slots clear of HUD & neighbors)
       const baseX = c.screenX - bw * 0.5;
-      const baseY = c.headY - bh - 10;
+      const baseY = c.headY - bh - 12;
+      const minY = stripMode ? 6 : 12;
+      const maxY = Math.max(minY, vpH - bh - (stripMode ? 8 : 68));
       const offsets = [
         [0, 0],
-        [0, -bh - 4],
-        [24, -8],
-        [-24, -8],
-        [0, -bh * 2 - 8],
+        [0, -bh - 10],
+        [38, -10],
+        [-38, -10],
+        [0, -bh * 2 - 18],
+        [56, -bh - 10],
+        [-56, -bh - 10],
+        [0, Math.round(SPRITE_DRAW_SIZE * scale * 0.65) + 26],
       ];
       let chosen = null;
       for (let oi = 0; oi < offsets.length; oi++) {
         const rect = {
-          x: clamp(baseX + offsets[oi][0], 6, Math.max(6, vpW - bw - 6)),
-          y: clamp(baseY + offsets[oi][1], 6, Math.max(6, vpH - bh - 10)),
+          x: clamp(baseX + offsets[oi][0], 8, Math.max(8, vpW - bw - 8)),
+          y: clamp(baseY + offsets[oi][1], minY, maxY),
           w: bw,
           h: bh,
         };
         let hit = false;
         for (let pi = 0; pi < placedBubbleRects.length; pi++) {
-          if (rectsOverlap(rect, placedBubbleRects[pi])) {
+          if (rectsOverlap(rect, placedBubbleRects[pi], 6)) {
             hit = true;
             break;
           }
@@ -3085,10 +3139,12 @@ export function createTownEngine(canvas, deps = {}) {
 
     // 4. Check interactive buildings
     const buildings = mapSpec.buildings || [];
+    const pickTs = mapSpec.tileSize || 16;
+    const pickSprites = atlasLoaded && atlasData?.sprites ? atlasData.sprites : null;
     for (let i = buildings.length - 1; i >= 0; i--) {
       const b = buildings[i];
       if (b.interactive === false) continue;
-      const fp = b.footprint || { x: b.tileX * 16, y: b.tileY * 16, w: (b.tileW || 4) * 16, h: (b.tileH || 4) * 16 };
+      const fp = getBuildingWorldRect(b, pickSprites ? pickSprites[b.sprite] : null, pickTs);
       if (wx >= fp.x && wx <= fp.x + fp.w && wy >= fp.y && wy <= fp.y + fp.h) {
         return { kind: "building", id: b.id, data: b, worldX: wx, worldY: wy };
       }

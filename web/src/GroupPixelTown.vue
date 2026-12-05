@@ -11,6 +11,7 @@ import {
 } from "vue";
 import Icon from "./Icon.vue";
 import PixelAvatar from "./PixelAvatar.vue";
+import { theme } from "./theme.js";
 import { TOWN_MAP } from "../../shared/town-map";
 import { TOWN_RESIDENTS, pickResidentLine } from "../../shared/town-residents";
 import { dayPhaseForHour } from "../../shared/town-types";
@@ -793,6 +794,7 @@ onBeforeUnmount(() => {
   <section
     ref="stageEl"
     class="pixel-town-stage"
+    :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'"
     aria-label="织星佣兵镇全屏像素小镇"
     @dragover="onStageDragOver"
     @drop="onStageDrop"
@@ -1285,7 +1287,7 @@ onBeforeUnmount(() => {
 .hud-bl {
   left: 12px;
   bottom: 12px;
-  max-width: min(560px, calc(100% - 260px));
+  max-width: min(760px, calc(100% - 390px));
 }
 .hud-br {
   right: 12px;
@@ -1739,9 +1741,9 @@ onBeforeUnmount(() => {
 .citizen-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex: none;
-  padding: 3px 6px 3px 4px;
+  padding: 2px 5px 2px 3px;
   border: 2px solid #c78f52;
   border-radius: 999px;
   background: #fffcf5;
@@ -1889,57 +1891,77 @@ onBeforeUnmount(() => {
 .pill-count.gold { background: #ffd972; color: #2a1d28; }
 
 /* Harmonious Dark Lantern-Wood HUD Theme */
-:global(:root[data-theme="ink-dark"]) .town-plaque,
-:global(:root[data-theme="ink-dark"]) .hud-pill,
-:global(:root[data-theme="ink-dark"]) .zoom-rack,
-:global(:root[data-theme="ink-dark"]) .dock-shell,
-:global(:root[data-theme="ink-dark"]) .action-pill,
-:global(:root[data-theme="ink-dark"]) .hud-popover,
-:global(:root[data-theme="ink-dark"]) .hover-tooltip,
-:global(:root[data-theme="ink-dark"]) .town-loading-pill {
+[data-town-theme="dark"] .town-plaque,
+[data-town-theme="dark"] .hud-pill,
+[data-town-theme="dark"] .zoom-rack,
+[data-town-theme="dark"] .dock-shell,
+[data-town-theme="dark"] .action-pill,
+[data-town-theme="dark"] .hud-popover,
+[data-town-theme="dark"] .hover-tooltip,
+[data-town-theme="dark"] .town-loading-pill {
   background: rgba(36, 27, 38, 0.93);
   color: #f6ead4;
   border-color: #c78f52;
   box-shadow: 0 4px 0 #4d2e1e, 0 10px 24px rgba(0, 0, 0, 0.45);
 }
-:global(:root[data-theme="ink-dark"]) .plaque-title-row h1,
-:global(:root[data-theme="ink-dark"]) .dock-toggle,
-:global(:root[data-theme="ink-dark"]) .zoom-btn,
-:global(:root[data-theme="ink-dark"]) .toggle-row {
+[data-town-theme="dark"] .plaque-title-row h1,
+[data-town-theme="dark"] .dock-toggle,
+[data-town-theme="dark"] .zoom-btn,
+[data-town-theme="dark"] .toggle-row {
   color: #fff3d6;
 }
-:global(:root[data-theme="ink-dark"]) .meta-chip,
-:global(:root[data-theme="ink-dark"]) .kbd-mini {
+[data-town-theme="dark"] .meta-chip,
+[data-town-theme="dark"] .kbd-mini {
   background: #2f2332;
   border-color: #6b462b;
   color: #ffd972;
 }
-:global(:root[data-theme="ink-dark"]) .board-pill {
+[data-town-theme="dark"] .board-pill {
   background: linear-gradient(180deg, #b87338 0%, #8c4d27 100%);
   color: #fff9d6;
 }
-:global(:root[data-theme="ink-dark"]) .citizen-chip,
-:global(:root[data-theme="ink-dark"]) .tier-btn,
-:global(:root[data-theme="ink-dark"]) .urgent-row {
+[data-town-theme="dark"] .citizen-chip,
+[data-town-theme="dark"] .tier-btn,
+[data-town-theme="dark"] .urgent-row {
   background: #2c2030;
   border-color: #78472b;
   color: #f6ead4;
 }
-:global(:root[data-theme="ink-dark"]) .citizen-chip.selected,
-:global(:root[data-theme="ink-dark"]) .tier-btn.active {
+[data-town-theme="dark"] .citizen-chip.selected,
+[data-town-theme="dark"] .tier-btn.active {
   background: #ffd972;
   color: #2a1d28;
 }
-:global(:root[data-theme="ink-dark"]) .tier-btn small,
-:global(:root[data-theme="ink-dark"]) .pop-empty,
-:global(:root[data-theme="ink-dark"]) .pop-head small {
+[data-town-theme="dark"] .tier-btn small,
+[data-town-theme="dark"] .pop-empty,
+[data-town-theme="dark"] .pop-head small {
   color: #cbb59c;
 }
-:global(:root[data-theme="ink-dark"]) .budget-meter {
+[data-town-theme="dark"] .budget-meter {
   background: #1d1520;
 }
-:global(:root[data-theme="ink-dark"]) .budget-row {
+[data-town-theme="dark"] .budget-row {
   color: #ffd972;
+}
+[data-town-theme="dark"] .chat-quick-btn,
+[data-town-theme="dark"] .pop-link-btn,
+[data-town-theme="dark"] .mobile-nav-btn {
+  background: #3a2a3b;
+  border-color: #8c5a37;
+  color: #ffd972;
+}
+[data-town-theme="dark"] .dock-invite-btn {
+  background: #e87a58;
+  border-color: #ffd972;
+  color: #1e141f;
+}
+[data-town-theme="dark"] .world-event-banner {
+  background: linear-gradient(90deg, #5c3a23 0%, #78472b 100%);
+  border-color: #ffd972;
+  color: #fff9d6;
+}
+[data-town-theme="dark"] .ev-copy small {
+  color: #f3e3c6;
 }
 
 @media (max-width: 1099px) {

@@ -2,8 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import Icon from "./Icon.vue";
 import PixelAvatar from "./PixelAvatar.vue";
+import { theme } from "./theme.js";
 import {
   CHRONICLE_KIND_META,
+  formatChronicleWeather,
   formatShortTownDate,
   getPixelPropsForAvatar,
   getZoneLabel,
@@ -89,7 +91,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="town-modal-backdrop" role="presentation" @click.self="emit('close')">
+  <div class="town-modal-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="emit('close')">
     <section class="gazette-modal" role="dialog" aria-modal="true" aria-label="织星镇晨报">
       <header class="gazette-masthead">
         <div class="masthead-top">
@@ -109,7 +111,7 @@ onBeforeUnmount(() => {
         </div>
         <p v-if="activeIssue" class="masthead-sub">
           <span>{{ activeIssue.subtitle || "街角趣闻、公会风声与市民日常全收录" }}</span>
-          <span class="weather-strip">🌤️ {{ activeIssue.weatherSummary }}</span>
+          <span class="weather-strip">{{ formatChronicleWeather(activeIssue.weatherSummary) }}</span>
         </p>
       </header>
 
@@ -488,62 +490,62 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-:global(:root[data-theme="ink-dark"]) .gazette-modal {
+[data-town-theme="dark"] .gazette-modal {
   background: #241b26;
   color: #f6ead4;
   border-color: #c78f52;
   box-shadow: 0 10px 0 #4d2e1e, 0 22px 48px rgba(0, 0, 0, 0.65), inset 0 0 0 2px #6b462b;
 }
-:global(:root[data-theme="ink-dark"]) .gazette-masthead {
+[data-town-theme="dark"] .gazette-masthead {
   background: linear-gradient(180deg, #322434 0%, #261c28 100%);
   border-bottom-color: #8c5a37;
 }
-:global(:root[data-theme="ink-dark"]) .masthead-title h1 {
+[data-town-theme="dark"] .masthead-title h1 {
   color: #fff3d6;
 }
-:global(:root[data-theme="ink-dark"]) .edition-meta,
-:global(:root[data-theme="ink-dark"]) .weather-strip,
-:global(:root[data-theme="ink-dark"]) .masthead-sub {
+[data-town-theme="dark"] .edition-meta,
+[data-town-theme="dark"] .weather-strip,
+[data-town-theme="dark"] .masthead-sub {
   color: #d9c2a0;
 }
-:global(:root[data-theme="ink-dark"]) .issue-rail {
+[data-town-theme="dark"] .issue-rail {
   background: #2d2230;
   border-bottom-color: #5c3c28;
 }
-:global(:root[data-theme="ink-dark"]) .issue-tab {
+[data-town-theme="dark"] .issue-tab {
   background: #241b26;
   border-color: #78472b;
   color: #ebd5b7;
 }
-:global(:root[data-theme="ink-dark"]) .story-card {
+[data-town-theme="dark"] .story-card {
   background: #2d2230;
   border-color: #78472b;
   box-shadow: 0 3px 0 #4d2e1e;
 }
-:global(:root[data-theme="ink-dark"]) .story-card:hover {
+[data-town-theme="dark"] .story-card:hover {
   border-color: #ffd972;
 }
-:global(:root[data-theme="ink-dark"]) .story-headline {
+[data-town-theme="dark"] .story-headline {
   color: #fff3d6;
 }
-:global(:root[data-theme="ink-dark"]) .story-body {
+[data-town-theme="dark"] .story-body {
   color: #d8c3a8;
 }
-:global(:root[data-theme="ink-dark"]) .story-zone {
+[data-town-theme="dark"] .story-zone {
   color: #e6b97a;
 }
-:global(:root[data-theme="ink-dark"]) .portrait-pill {
+[data-town-theme="dark"] .portrait-pill {
   background: #1d1520;
   border-color: #78472b;
   color: #f6ead4;
 }
-:global(:root[data-theme="ink-dark"]) .chat-link-cta {
+[data-town-theme="dark"] .chat-link-cta {
   color: #ff9c7a;
 }
-:global(:root[data-theme="ink-dark"]) .gazette-empty strong {
+[data-town-theme="dark"] .gazette-empty strong {
   color: #fff3d6;
 }
-:global(:root[data-theme="ink-dark"]) .gazette-empty p {
+[data-town-theme="dark"] .gazette-empty p {
   color: #cbb59c;
 }
 </style>

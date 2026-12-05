@@ -5,6 +5,7 @@ import PixelAvatar from "./PixelAvatar.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
 import MoodWeather from "./MoodWeather.vue";
 import EmployeeChat from "./EmployeeChat.vue";
+import { theme } from "./theme.js";
 import {
   formatRelativeAge,
   formatShortTownDate,
@@ -364,7 +365,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 </script>
 
 <template>
-  <aside class="npc-drawer" role="dialog" aria-modal="false" :aria-label="`${npc.name} 角色抽屉`">
+  <aside class="npc-drawer" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="dialog" aria-modal="false" :aria-label="`${npc.name} 角色抽屉`">
     <!-- Cozy RPG Portrait Header -->
     <header class="rpg-header">
       <div class="portrait-frame" :class="{ calm: seriousWorkLock }">
@@ -1218,65 +1219,70 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 }
 
 /* Harmonious Dark Lantern-Wood Theme */
-:global(:root[data-theme="ink-dark"]) .npc-drawer {
+.npc-drawer[data-town-theme="dark"] {
   background: #241b26;
   color: #f6ead4;
   border-color: #c78f52;
   box-shadow: -6px 8px 0 rgba(0, 0, 0, 0.4), 0 18px 44px rgba(0, 0, 0, 0.65), inset 0 0 0 2px #6b462b;
 }
-:global(:root[data-theme="ink-dark"]) .rpg-header {
+[data-town-theme="dark"] .rpg-header {
   background: linear-gradient(180deg, #322434 0%, #241b26 100%);
   border-bottom-color: #6b462b;
 }
-:global(:root[data-theme="ink-dark"]) .name-row h2,
-:global(:root[data-theme="ink-dark"]) .dt-title-btn,
-:global(:root[data-theme="ink-dark"]) .tl-head,
-:global(:root[data-theme="ink-dark"]) .ep-text {
+[data-town-theme="dark"] .name-row h2,
+[data-town-theme="dark"] .dt-title-btn,
+[data-town-theme="dark"] .tl-head,
+[data-town-theme="dark"] .ep-text {
   color: #fff3d6;
 }
-:global(:root[data-theme="ink-dark"]) .drawer-tabs,
-:global(:root[data-theme="ink-dark"]) .sub-switch,
-:global(:root[data-theme="ink-dark"]) .guest-banner,
-:global(:root[data-theme="ink-dark"]) .guest-composer {
+[data-town-theme="dark"] .drawer-tabs,
+[data-town-theme="dark"] .sub-switch,
+[data-town-theme="dark"] .guest-banner,
+[data-town-theme="dark"] .guest-composer {
   background: #2e2230;
   border-color: #6b462b;
 }
-:global(:root[data-theme="ink-dark"]) .d-tab,
-:global(:root[data-theme="ink-dark"]) .sub-switch button,
-:global(:root[data-theme="ink-dark"]) .wood-sm-btn {
+[data-town-theme="dark"] .d-tab,
+[data-town-theme="dark"] .sub-switch button,
+[data-town-theme="dark"] .wood-sm-btn {
   color: #e6cba8;
 }
-:global(:root[data-theme="ink-dark"]) .d-tab.active,
-:global(:root[data-theme="ink-dark"]) .sub-switch button.active {
+[data-town-theme="dark"] .d-tab.active,
+[data-town-theme="dark"] .sub-switch button.active {
   background: #ffd972;
   color: #2a1d28;
 }
-:global(:root[data-theme="ink-dark"]) .drawer-task-card,
-:global(:root[data-theme="ink-dark"]) .coop-timeline li,
-:global(:root[data-theme="ink-dark"]) .rel-card,
-:global(:root[data-theme="ink-dark"]) .episodic-list li,
-:global(:root[data-theme="ink-dark"]) .guest-msg-card,
-:global(:root[data-theme="ink-dark"]) .drawer-empty-card {
+[data-town-theme="dark"] .drawer-task-card,
+[data-town-theme="dark"] .coop-timeline li,
+[data-town-theme="dark"] .rel-card,
+[data-town-theme="dark"] .episodic-list li,
+[data-town-theme="dark"] .guest-msg-card,
+[data-town-theme="dark"] .drawer-empty-card {
   background: #2b202e;
   border-color: #78472b;
   color: #f6ead4;
 }
-:global(:root[data-theme="ink-dark"]) .guest-npc-pane {
+[data-town-theme="dark"] .guest-npc-pane {
   background: #1f1722;
 }
-:global(:root[data-theme="ink-dark"]) .journal-section h3,
-:global(:root[data-theme="ink-dark"]) .view-who {
+[data-town-theme="dark"] .journal-section h3,
+[data-town-theme="dark"] .view-who {
   color: #ffd972;
 }
-:global(:root[data-theme="ink-dark"]) .tl-body p,
-:global(:root[data-theme="ink-dark"]) .rel-views,
-:global(:root[data-theme="ink-dark"]) .act-pill,
-:global(:root[data-theme="ink-dark"]) .episodic-quote {
+[data-town-theme="dark"] .tl-body p,
+[data-town-theme="dark"] .rel-views,
+[data-town-theme="dark"] .act-pill,
+[data-town-theme="dark"] .episodic-quote {
   color: #d6c2a8;
 }
-:global(:root[data-theme="ink-dark"]) .ep-zone,
-:global(:root[data-theme="ink-dark"]) .zone-pill {
+[data-town-theme="dark"] .ep-zone,
+[data-town-theme="dark"] .zone-pill {
   background: #3a2a3b;
+  color: #ffd972;
+}
+[data-town-theme="dark"] .mini-wood-btn {
+  background: #2e2230;
+  border-color: #8c5a37;
   color: #ffd972;
 }
 

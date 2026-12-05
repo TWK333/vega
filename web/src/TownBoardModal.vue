@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import EmployeeAvatar from "./EmployeeAvatar.vue";
+import { theme } from "./theme.js";
 import {
   SIDE_QUEST_PRESETS,
   TOWN_EMOTE_GLYPHS,
@@ -222,7 +223,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 </script>
 
 <template>
-  <div class="town-modal-backdrop" role="presentation" @click.self="emit('close')">
+  <div class="town-modal-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="emit('close')">
     <section class="board-modal" role="dialog" aria-modal="true" aria-label="公会软木公告板">
       <header class="board-header">
         <div class="board-title">
@@ -1163,95 +1164,95 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 }
 
 /* Harmonious Dark Lantern-Wood Theme */
-:global(:root[data-theme="ink-dark"]) .board-modal {
+[data-town-theme="dark"] .board-modal {
   background: #2b202d;
   border-color: #c78f52;
   color: #f6ead4;
   box-shadow: 0 12px 0 #4d2e1e, 0 24px 48px rgba(0, 0, 0, 0.68), inset 0 0 0 3px #6b462b;
 }
-:global(:root[data-theme="ink-dark"]) .track-tabs {
+[data-town-theme="dark"] .track-tabs {
   background: #352736;
   border-bottom-color: #6b462b;
 }
-:global(:root[data-theme="ink-dark"]) .track-tab {
+[data-town-theme="dark"] .track-tab {
   background: #231a25;
   border-color: #8c5a37;
   color: #e6cba8;
 }
-:global(:root[data-theme="ink-dark"]) .track-tab.gold.active {
+[data-town-theme="dark"] .track-tab.gold.active {
   background: #ffd972;
   color: #2a1d28;
 }
-:global(:root[data-theme="ink-dark"]) .track-tab.wood.active {
+[data-town-theme="dark"] .track-tab.wood.active {
   background: #9bc27c;
   color: #2a1d28;
 }
-:global(:root[data-theme="ink-dark"]) .cork-body {
+[data-town-theme="dark"] .cork-body {
   background: #1f1722;
 }
-:global(:root[data-theme="ink-dark"]) .section-title {
+[data-town-theme="dark"] .section-title {
   color: #ffd972;
   text-shadow: none;
 }
-:global(:root[data-theme="ink-dark"]) .parchment-composer,
-:global(:root[data-theme="ink-dark"]) .task-slip,
-:global(:root[data-theme="ink-dark"]) .sq-card,
-:global(:root[data-theme="ink-dark"]) .done-row,
-:global(:root[data-theme="ink-dark"]) .reactions-strip {
+[data-town-theme="dark"] .parchment-composer,
+[data-town-theme="dark"] .task-slip,
+[data-town-theme="dark"] .sq-card,
+[data-town-theme="dark"] .done-row,
+[data-town-theme="dark"] .reactions-strip {
   background: #2b202e;
   border-color: #8c5a37;
   color: #f6ead4;
   box-shadow: 0 3px 0 #4d2e1e;
 }
-:global(:root[data-theme="ink-dark"]) .composer-head h3,
-:global(:root[data-theme="ink-dark"]) .slip-actor,
-:global(:root[data-theme="ink-dark"]) .slip-title,
-:global(:root[data-theme="ink-dark"]) .done-main,
-:global(:root[data-theme="ink-dark"]) .sq-title-row h4,
-:global(:root[data-theme="ink-dark"]) .dilemma-prompt {
+[data-town-theme="dark"] .composer-head h3,
+[data-town-theme="dark"] .slip-actor,
+[data-town-theme="dark"] .slip-title,
+[data-town-theme="dark"] .done-main,
+[data-town-theme="dark"] .sq-title-row h4,
+[data-town-theme="dark"] .dilemma-prompt {
   color: #fff3d6;
 }
-:global(:root[data-theme="ink-dark"]) .parchment-composer textarea,
-:global(:root[data-theme="ink-dark"]) .parchment-composer input,
-:global(:root[data-theme="ink-dark"]) .preset-card {
+[data-town-theme="dark"] .parchment-composer textarea,
+[data-town-theme="dark"] .parchment-composer input,
+[data-town-theme="dark"] .preset-card {
   background: #1d1520;
   border-color: #78472b;
   color: #f6ead4;
 }
-:global(:root[data-theme="ink-dark"]) .preset-card.active {
+[data-town-theme="dark"] .preset-card.active {
   background: #354731;
   border-color: #9bc27c;
 }
-:global(:root[data-theme="ink-dark"]) .preset-copy strong {
+[data-town-theme="dark"] .preset-copy strong {
   color: #fff3d6;
 }
-:global(:root[data-theme="ink-dark"]) .preset-copy small,
-:global(:root[data-theme="ink-dark"]) .sq-premise,
-:global(:root[data-theme="ink-dark"]) .composer-foot small,
-:global(:root[data-theme="ink-dark"]) .assignee-label {
+[data-town-theme="dark"] .preset-copy small,
+[data-town-theme="dark"] .sq-premise,
+[data-town-theme="dark"] .composer-foot small,
+[data-town-theme="dark"] .assignee-label {
   color: #cbb59c;
 }
-:global(:root[data-theme="ink-dark"]) .chip-btn,
-:global(:root[data-theme="ink-dark"]) .team-pill,
-:global(:root[data-theme="ink-dark"]) .reaction-chip {
+[data-town-theme="dark"] .chip-btn,
+[data-town-theme="dark"] .team-pill,
+[data-town-theme="dark"] .reaction-chip {
   background: #1d1520;
   border-color: #78472b;
   color: #ebd5b7;
 }
-:global(:root[data-theme="ink-dark"]) .chip-btn.active,
-:global(:root[data-theme="ink-dark"]) .reaction-chip.picked {
+[data-town-theme="dark"] .chip-btn.active,
+[data-town-theme="dark"] .reaction-chip.picked {
   background: #ffd972;
   color: #2a1d28;
 }
-:global(:root[data-theme="ink-dark"]) .dilemma-box {
+[data-town-theme="dark"] .dilemma-box {
   background: #35242e;
   border-color: #e87a58;
 }
-:global(:root[data-theme="ink-dark"]) .outcome-box {
+[data-town-theme="dark"] .outcome-box {
   background: #233224;
   border-color: #6b965c;
 }
-:global(:root[data-theme="ink-dark"]) .outcome-story {
+[data-town-theme="dark"] .outcome-story {
   color: #d6efc9;
 }
 

@@ -32,6 +32,7 @@ import {
   loadTownStripCollapsed,
   saveTownStripCollapsed,
 } from "./town-stage-pref.js";
+import { theme } from "./theme.js";
 import { chainTasks } from "../../shared/task-chain";
 import { needsAttention } from "./task-status";
 import { useOutbox, sharedOutboxStore } from "./use-outbox.js";
@@ -1577,7 +1578,7 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <section class="group-workspace">
+  <section class="group-workspace" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'">
     <template v-if="!groupId">
       <PageHeader title="发起群聊" subtitle="与同事和热心市民一起协作，在群里 @ 对应成员即可请对方回应。" back="返回" @back="emit('cancel')" />
       <div class="page-scroll create-page">
@@ -1902,13 +1903,13 @@ onBeforeUnmount(() => {
 .town-banner.error { background: #fdeceb; color: #9a3730; border-color: #9a3730; }
 .town-banner.notice { background: #fff9d6; color: #2a1d28; }
 .town-enter-btn { border-color: #c78f52 !important; background: #fff7e6 !important; color: #78472b !important; font-weight: 700; }
-:global(:root[data-theme="ink-dark"]) .town-enter-btn { border-color: #8c5a37 !important; background: #2e2230 !important; color: #ffd972 !important; }
+[data-town-theme="dark"] .town-enter-btn { border-color: #8c5a37 !important; background: #2e2230 !important; color: #ffd972 !important; }
 .group-body.town-overlay-host { flex: 0; min-height: 0; }
 .group-panel.over-town { position: absolute; top: 0; right: 0; bottom: 0; z-index: 52; box-shadow: -8px 0 28px rgba(30, 20, 31, 0.32); }
 .town-task-backdrop { position: fixed; inset: 0; z-index: 64; display: grid; place-items: center; padding: 18px; background: rgba(30, 20, 31, 0.56); backdrop-filter: blur(2px); }
 .town-task-modal { display: flex; flex-direction: column; width: min(820px, 100%); max-height: min(88vh, 800px); overflow: hidden; border: 3px solid #2a1d28; border-radius: 14px; background: var(--surface); color: var(--text); box-shadow: 0 10px 0 #78472b, 0 22px 48px rgba(0, 0, 0, 0.45); }
 .town-task-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 2px solid #c78f52; background: #fff7e6; color: #2a1d28; }
-:global(:root[data-theme="ink-dark"]) .town-task-head { background: #2d2230; color: #fff3d6; border-bottom-color: #78472b; }
+[data-town-theme="dark"] .town-task-head { background: #2d2230; color: #fff3d6; border-bottom-color: #78472b; }
 .town-task-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .town-task-title h3 { margin: 0; font-size: 14.5px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .town-task-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }
