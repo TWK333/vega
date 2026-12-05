@@ -11,6 +11,7 @@ import { taskDisplayTitle } from "./conversation.js";
 import { resolveChainTitle } from "../../shared/task-chain";
 import { isEnded, isRunningTask, isWaitingTask, needsAttention, planProgress, shortTime, taskLabel } from "./task-status.js";
 import { PIXEL_GRID_SIZE, renderPixelFrame } from "./pixel-avatar.js";
+import { createMapCamera } from "./use-map-camera.js";
 import {
   DETAIL_ZOOM_ENTER,
   DETAIL_ZOOM_EXIT,
@@ -76,8 +77,6 @@ const tooltip = ref({
   hint: "",
 });
 let cachedStageRect = null;
-let cachedViewportRect = null; // { left, top, width, height }
-let viewportRectDirty = true;
 let lastObservedSize = { width: 0, height: 0 };
 let tooltipRaf = 0;
 let tooltipPos = { x: 0, y: 0 };
@@ -88,25 +87,32 @@ let hoveredJuns = { tiles: new Map(), labels: new Map() };
 let activeHoverEl = null;
 
 const PAN_OVERSCAN = 260;
-const cam = { x: 0, y: 0, scale: 1 };
+const camera = createMapCamera({
+  minScale: 0.35,
+  maxScale: 2.4,
+  flyMinScale: 0.45,
+  flyMaxScale: 2.2,
+  wheelMode: "step",
+  wheelCommitDelay: 110,
+  inertiaPointers: "touch",
+  snapToDevicePixel: false,
+  isActive: () => props.active,
+  onGesture: () => applyGestureTransform(),
+  onCommit: () => applyTransform(true),
+  onGestureStart: (kind) => {
+    cancelActiveFlip();
+    if (kind === "drag" || kind === "pinch") hideTooltip();
+  },
+  onInteractingChange: (active) => {
+    stageEl.value?.classList.toggle("is-interacting", active);
+  },
+  onDraggingChange: (dragging) => {
+    viewportEl.value?.classList.toggle("dragging", dragging);
+  },
+  onTouch: () => hideTooltip(),
+});
+const cam = camera.cam;
 const committedCam = { x: 0, y: 0, scale: 1 };
-const activePointers = new Map(); // pointerId -> { x, y, type }
-let dragMoved = false;
-let dragPointerId = null;
-let dragPointerType = "mouse";
-let suppressClickUntil = 0;
-let lastTouchAt = 0;
-let dragStart = { x: 0, y: 0, camX: 0, camY: 0 };
-let pinchStart = null; // { dist, midX, midY, camX, camY, scale, left, top }
-let velocity = { vx: 0, vy: 0, lastX: 0, lastY: 0, lastT: 0 };
-let inertiaRaf = 0;
-let cameraAnimRaf = 0;
-let cameraAnimTimer = 0;
-let wheelCommitTimer = 0;
-let pointerInteracting = false;
-let inertiaInteracting = false;
-let cameraAnimInteracting = false;
-let wheelInteracting = false;
 let cachedWorldRoot = null;
 let cachedSquareCuts = null;
 let cachedBannerScalers = [];
@@ -146,27 +152,19 @@ function createEmptyRenderIndex() {
 let renderIndex = createEmptyRenderIndex();
 
 function measureViewportRect() {
-  const vp = viewportEl.value;
-  if (!vp) return null;
-  const r = vp.getBoundingClientRect();
-  if (r.width > 0 && r.height > 0) {
-    cachedViewportRect = { left: r.left, top: r.top, width: r.width, height: r.height };
-    cachedStageRect = cachedViewportRect;
-    viewportRectDirty = false;
-    return cachedViewportRect;
-  }
-  return null;
+  const r = camera.measureViewportRect();
+  if (r) cachedStageRect = r;
+  return r;
 }
 
 function getViewportRect(force = false) {
-  if (!force && !viewportRectDirty && cachedViewportRect && cachedViewportRect.width > 0 && cachedViewportRect.height > 0) {
-    return cachedViewportRect;
-  }
-  return measureViewportRect() || cachedViewportRect;
+  const r = camera.getViewportRect(force);
+  if (r) cachedStageRect = r;
+  return r;
 }
 
 function markViewportRectDirty() {
-  viewportRectDirty = true;
+  camera.markViewportRectDirty();
 }
 
 function cancelActiveFlip() {
@@ -922,18 +920,6 @@ function drawSeams(g, seedOffset, force = false) {
   for (const p of g.children) p.setAttribute("d", d);
 }
 
-function syncInteractingClass() {
-  stageEl.value?.classList.toggle(
-    "is-interacting",
-    pointerInteracting || inertiaInteracting || wheelInteracting || cameraAnimInteracting,
-  );
-}
-
-function setInteracting(active) {
-  pointerInteracting = active;
-  syncInteractingClass();
-}
-
 function syncZoomLod() {
   const next = resolveZoomLod(cam.scale, zoomLod.value, !!focusedChainId.value);
   if (zoomLod.value !== next) {
@@ -1023,30 +1009,11 @@ function applyGestureTransform() {
 }
 
 function stopCameraAnim() {
-  if (cameraAnimRaf) {
-    cancelAnimationFrame(cameraAnimRaf);
-    cameraAnimRaf = 0;
-  }
-  if (cameraAnimTimer) {
-    clearTimeout(cameraAnimTimer);
-    cameraAnimTimer = 0;
-  }
-  if (cameraAnimInteracting) {
-    cameraAnimInteracting = false;
-    syncInteractingClass();
-  }
+  camera.stopCameraAnim();
 }
 
 function stopInertia() {
-  stopCameraAnim();
-  if (inertiaRaf) {
-    cancelAnimationFrame(inertiaRaf);
-    inertiaRaf = 0;
-  }
-  if (inertiaInteracting) {
-    inertiaInteracting = false;
-    syncInteractingClass();
-  }
+  camera.stopInertia();
 }
 
 function fitCamera(layout) {
@@ -1083,14 +1050,10 @@ function fitCamera(layout) {
 function flyTo(x, y, targetScale = 1.15) {
   const rect = getViewportRect();
   if (!rect) return;
-  stopCameraAnim();
   if (props.active && rect.width > 0 && rect.height > 0) {
     lastObservedSize = { width: rect.width, height: rect.height };
   }
-  cam.scale = Math.min(2.2, Math.max(0.45, targetScale));
-  cam.x = rect.width / 2 - x * cam.scale;
-  cam.y = rect.height / 2 - y * cam.scale;
-  applyTransform();
+  camera.flyTo(x, y, targetScale, { instant: true });
 }
 
 function animateCameraTo(targetWorldX, targetWorldY, targetScale, { centerX, centerY, duration = 280 } = {}) {
@@ -1099,83 +1062,7 @@ function animateCameraTo(targetWorldX, targetWorldY, targetScale, { centerX, cen
   if (props.active && rect.width > 0 && rect.height > 0) {
     lastObservedSize = { width: rect.width, height: rect.height };
   }
-  cancelActiveFlip();
-  stopInertia();
-
-  const endScale = Math.min(2.2, Math.max(0.45, targetScale));
-  const cxVp = Number.isFinite(centerX) ? centerX : rect.width / 2;
-  const cyVp = Number.isFinite(centerY) ? centerY : rect.height / 2;
-  const endCamX = cxVp - targetWorldX * endScale;
-  const endCamY = cyVp - targetWorldY * endScale;
-
-  const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (reducedMotion || duration <= 0 || typeof requestAnimationFrame === "undefined" || !props.active) {
-    cam.scale = endScale;
-    cam.x = endCamX;
-    cam.y = endCamY;
-    applyTransform(true);
-    return;
-  }
-
-  const startScale = cam.scale || 1;
-  const startWorldX = (cxVp - cam.x) / startScale;
-  const startWorldY = (cyVp - cam.y) / startScale;
-  const scaleRatio = endScale / startScale;
-  if (Math.hypot(endCamX - cam.x, endCamY - cam.y) < 1 && Math.abs(scaleRatio - 1) < 0.005) {
-    cam.scale = endScale;
-    cam.x = endCamX;
-    cam.y = endCamY;
-    applyTransform(true);
-    return;
-  }
-
-  cameraAnimInteracting = true;
-  syncInteractingClass();
-  let startAt = 0;
-  let finished = false;
-  const finish = () => {
-    if (finished) return;
-    finished = true;
-    if (cameraAnimRaf) {
-      cancelAnimationFrame(cameraAnimRaf);
-      cameraAnimRaf = 0;
-    }
-    if (cameraAnimTimer) {
-      clearTimeout(cameraAnimTimer);
-      cameraAnimTimer = 0;
-    }
-    cameraAnimInteracting = false;
-    syncInteractingClass();
-    if (!props.active) return;
-    cam.scale = endScale;
-    cam.x = endCamX;
-    cam.y = endCamY;
-    applyTransform(true);
-  };
-  const step = (now) => {
-    if (finished) return;
-    if (!props.active) {
-      stopCameraAnim();
-      return;
-    }
-    if (!startAt) startAt = now;
-    const rawT = Math.min(1, Math.max(0, (now - startAt) / duration));
-    if (rawT >= 1) {
-      finish();
-      return;
-    }
-    const ease = 1 - Math.pow(1 - rawT, 3);
-    const curScale = startScale * Math.pow(scaleRatio, ease);
-    const curWorldX = startWorldX + (targetWorldX - startWorldX) * ease;
-    const curWorldY = startWorldY + (targetWorldY - startWorldY) * ease;
-    cam.scale = curScale;
-    cam.x = cxVp - curWorldX * curScale;
-    cam.y = cyVp - curWorldY * curScale;
-    applyGestureTransform();
-    cameraAnimRaf = requestAnimationFrame(step);
-  };
-  cameraAnimTimer = setTimeout(finish, duration + 40);
-  cameraAnimRaf = requestAnimationFrame(step);
+  camera.flyTo(targetWorldX, targetWorldY, targetScale, { centerX, centerY, duration });
 }
 
 function flyToTask(taskId) {
@@ -1188,7 +1075,7 @@ function isMultiTaskJun(area) {
 }
 
 function flyToJun(area) {
-  if (performance.now() < suppressClickUntil) return;
+  if (camera.isClickSuppressed()) return;
   const rect = getViewportRect();
   if (!rect || !area) return;
   cancelActiveFlip();
@@ -1328,7 +1215,7 @@ async function submitRenameChain() {
 }
 
 function openTask(task) {
-  if (performance.now() < suppressClickUntil) return;
+  if (camera.isClickSuppressed()) return;
   cancelActiveFlip();
   stopInertia();
   if (props.active) {
@@ -1337,11 +1224,8 @@ function openTask(task) {
       lastObservedSize = { width: rect.width, height: rect.height };
     }
   }
-  if (wheelCommitTimer) {
-    clearTimeout(wheelCommitTimer);
-    wheelCommitTimer = 0;
-    wheelInteracting = false;
-    syncInteractingClass();
+  if (camera.isWheelInteracting()) {
+    camera.clearWheelCommitTimer();
     if (hasFittedOnce && lastLayout) applyTransform(false);
   } else if (hasFittedOnce) {
     syncZoomLod();
@@ -1352,7 +1236,7 @@ function openTask(task) {
 }
 
 function selectBot(provinceId) {
-  if (performance.now() < suppressClickUntil) return;
+  if (camera.isClickSuppressed()) return;
   cancelActiveFlip();
   stopInertia();
   if (hasFittedOnce) {
@@ -1565,7 +1449,7 @@ function positionTooltip(e, immediate = false) {
 }
 
 function showTaskTooltip(task, prov, e) {
-  if (performance.now() - lastTouchAt < 650) return;
+  if (performance.now() - camera.getLastTouchAt() < 650) return;
   cachedStageRect = getViewportRect() || stageEl.value?.getBoundingClientRect() || null;
   positionTooltip(e, true);
   tooltip.value = {
@@ -1592,7 +1476,7 @@ function junStateLabel(area) {
 }
 
 function showJunTooltip(area, prov, e) {
-  if (performance.now() - lastTouchAt < 650) return;
+  if (performance.now() - camera.getLastTouchAt() < 650) return;
   if (!isMultiTaskJun(area) && area.tasks[0]) {
     showTaskTooltip(area.tasks[0], prov, e);
     return;
@@ -1619,7 +1503,7 @@ function showJunTooltip(area, prov, e) {
 }
 
 function showCapitalTooltip(prov, provTasks, e) {
-  if (performance.now() - lastTouchAt < 650) return;
+  if (performance.now() - camera.getLastTouchAt() < 650) return;
   cachedStageRect = getViewportRect() || stageEl.value?.getBoundingClientRect() || null;
   positionTooltip(e, true);
   const running = provTasks.filter((t) => isRunningTask(t.status)).length;
@@ -1742,7 +1626,7 @@ function activateSvgHover(el, e) {
 }
 
 function onSvgClick(e) {
-  if (performance.now() < suppressClickUntil) return;
+  if (camera.isClickSuppressed()) return;
   const el = e.target instanceof Element ? e.target.closest("[data-hit-kind]") : null;
   if (!el || !cachedWorldRoot?.contains(el)) return;
   const kind = el.getAttribute("data-hit-kind");
@@ -3493,237 +3377,13 @@ function diffAndRender(refit = false) {
   }
 }
 
-// Pan, Pinch-to-Zoom & Momentum Glide handlers (smooth on both mobile touch and desktop mouse)
-function startPinch() {
-  const pts = [...activePointers.values()];
-  if (pts.length < 2) return;
-  const rect = getViewportRect(true);
-  if (!rect) return;
-  const [a, b] = pts;
-  pinchStart = {
-    dist: Math.max(12, Math.hypot(b.x - a.x, b.y - a.y)),
-    midX: (a.x + b.x) / 2 - rect.left,
-    midY: (a.y + b.y) / 2 - rect.top,
-    camX: cam.x,
-    camY: cam.y,
-    scale: cam.scale,
-    left: rect.left,
-    top: rect.top,
-  };
-  dragMoved = true;
-  cancelActiveFlip();
-  stopInertia();
-  hideTooltip();
-  setInteracting(true);
-  viewportEl.value?.classList.add("dragging");
-}
-
-function startInertia() {
-  stopInertia();
-  const speed = Math.hypot(velocity.vx, velocity.vy);
-  if (speed < 0.16) {
-    setInteracting(false);
-    applyTransform(true);
-    return;
-  }
-  pointerInteracting = false;
-  inertiaInteracting = true;
-  syncInteractingClass();
-  let vx = Math.max(-2.6, Math.min(2.6, velocity.vx));
-  let vy = Math.max(-2.6, Math.min(2.6, velocity.vy));
-  let prev = performance.now();
-  const step = (now) => {
-    if (!props.active) {
-      stopInertia();
-      return;
-    }
-    const dt = Math.min(32, Math.max(4, now - prev));
-    prev = now;
-    cam.x += vx * dt;
-    cam.y += vy * dt;
-    const decay = Math.pow(0.915, dt / 16);
-    vx *= decay;
-    vy *= decay;
-    applyGestureTransform();
-    if (Math.hypot(vx, vy) < 0.04) {
-      inertiaRaf = 0;
-      inertiaInteracting = false;
-      syncInteractingClass();
-      applyTransform(true);
-      return;
-    }
-    inertiaRaf = requestAnimationFrame(step);
-  };
-  inertiaRaf = requestAnimationFrame(step);
-}
-
-function onPointerDown(e) {
-  if (!props.active) return;
-  if (e.pointerType === "mouse" && e.button !== 0) return;
-  if (e.pointerType === "touch") {
-    lastTouchAt = performance.now();
-    hideTooltip();
-  }
-  stopInertia();
-  if (activePointers.size === 0 && viewportRectDirty) getViewportRect(true);
-  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
-
-  if (activePointers.size === 1) {
-    pinchStart = null;
-    dragPointerId = e.pointerId;
-    dragPointerType = e.pointerType || "mouse";
-    dragMoved = false;
-    dragStart = { x: e.clientX, y: e.clientY, camX: cam.x, camY: cam.y };
-    velocity = { vx: 0, vy: 0, lastX: e.clientX, lastY: e.clientY, lastT: performance.now() };
-  } else if (activePointers.size === 2) {
-    startPinch();
-  }
-}
-
-function onPointerMove(e) {
-  if (!activePointers.has(e.pointerId)) return;
-  if (e.pointerType === "touch") lastTouchAt = performance.now();
-  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
-
-  // Two-finger pinch-to-zoom + pan (pure GPU layer transform, zero sync layout reads)
-  if (activePointers.size >= 2 && pinchStart) {
-    const [a, b] = [...activePointers.values()];
-    const curDist = Math.max(12, Math.hypot(b.x - a.x, b.y - a.y));
-    const curMidX = (a.x + b.x) / 2 - pinchStart.left;
-    const curMidY = (a.y + b.y) / 2 - pinchStart.top;
-    const nextScale = Math.min(2.4, Math.max(0.35, pinchStart.scale * (curDist / pinchStart.dist)));
-    const ratio = nextScale / pinchStart.scale;
-    cam.scale = nextScale;
-    cam.x = curMidX - (pinchStart.midX - pinchStart.camX) * ratio;
-    cam.y = curMidY - (pinchStart.midY - pinchStart.camY) * ratio;
-    applyGestureTransform();
-    return;
-  }
-
-  // Single-finger / mouse pan (pure GPU layer transform)
-  if (e.pointerId !== dragPointerId) return;
-  const dx = e.clientX - dragStart.x;
-  const dy = e.clientY - dragStart.y;
-  const threshold = dragPointerType === "touch" ? 8 : 5;
-  if (!dragMoved && Math.hypot(dx, dy) > threshold) {
-    dragMoved = true;
-    cancelActiveFlip();
-    hideTooltip();
-    setInteracting(true);
-    viewportEl.value?.classList.add("dragging");
-    try {
-      viewportEl.value?.setPointerCapture?.(e.pointerId);
-    } catch {}
-  }
-  if (dragMoved) {
-    const now = performance.now();
-    const dt = now - velocity.lastT;
-    if (dt > 0) {
-      const ivx = (e.clientX - velocity.lastX) / dt;
-      const ivy = (e.clientY - velocity.lastY) / dt;
-      velocity.vx = velocity.vx * 0.45 + ivx * 0.55;
-      velocity.vy = velocity.vy * 0.45 + ivy * 0.55;
-      velocity.lastX = e.clientX;
-      velocity.lastY = e.clientY;
-      velocity.lastT = now;
-    }
-    cam.x = dragStart.camX + dx;
-    cam.y = dragStart.camY + dy;
-    applyGestureTransform();
-  }
-}
-
-function onPointerUp(e) {
-  if (!activePointers.has(e.pointerId)) return;
-  const wasTouch = activePointers.get(e.pointerId)?.type === "touch";
-  if (wasTouch) lastTouchAt = performance.now();
-  try {
-    if (viewportEl.value?.hasPointerCapture?.(e.pointerId)) {
-      viewportEl.value.releasePointerCapture(e.pointerId);
-    }
-  } catch {}
-  activePointers.delete(e.pointerId);
-
-  if (activePointers.size >= 2) {
-    startPinch();
-    return;
-  }
-
-  // Seamless handoff from 2-finger pinch back to 1-finger pan without jumping
-  if (activePointers.size === 1) {
-    pinchStart = null;
-    const [[remId, rem]] = [...activePointers.entries()];
-    dragPointerId = remId;
-    dragPointerType = rem.type;
-    dragStart = { x: rem.x, y: rem.y, camX: cam.x, camY: cam.y };
-    velocity = { vx: 0, vy: 0, lastX: rem.x, lastY: rem.y, lastT: performance.now() };
-    applyTransform(true);
-    return;
-  }
-
-  const wasPinch = !!pinchStart;
-  const wasDragging = dragMoved;
-  pinchStart = null;
-  dragPointerId = null;
-  dragMoved = false;
-  viewportEl.value?.classList.remove("dragging");
-
-  if (wasDragging || wasPinch) {
-    suppressClickUntil = performance.now() + 140;
-    const freshVelocity = performance.now() - velocity.lastT < 90;
-    if (wasTouch && !wasPinch && freshVelocity) {
-      startInertia();
-    } else {
-      setInteracting(false);
-      applyTransform(true);
-    }
-  } else {
-    setInteracting(false);
-  }
-}
-
-function onWheel(e) {
-  if (!props.active) return;
-  e.preventDefault();
-  cancelActiveFlip();
-  stopInertia();
-  const rect = getViewportRect(!wheelInteracting && viewportRectDirty);
-  if (!rect) return;
-  if (!wheelInteracting) {
-    wheelInteracting = true;
-    syncInteractingClass();
-  }
-  const mx = e.clientX - rect.left;
-  const my = e.clientY - rect.top;
-  const next = Math.min(2.4, Math.max(0.35, cam.scale * (e.deltaY < 0 ? 1.1 : 0.9)));
-  cam.x = mx - (mx - cam.x) * (next / cam.scale);
-  cam.y = my - (my - cam.y) * (next / cam.scale);
-  cam.scale = next;
-  applyGestureTransform();
-  clearTimeout(wheelCommitTimer);
-  wheelCommitTimer = setTimeout(() => {
-    wheelCommitTimer = 0;
-    wheelInteracting = false;
-    syncInteractingClass();
-    applyTransform(true);
-  }, 110);
-}
-
 function zoomBy(factor) {
-  cancelActiveFlip();
-  stopInertia();
   const rect = getViewportRect();
   if (!rect) return;
   if (props.active && rect.width > 0 && rect.height > 0) {
     lastObservedSize = { width: rect.width, height: rect.height };
   }
-  const mx = rect.width / 2;
-  const my = rect.height / 2;
-  const next = Math.min(2.4, Math.max(0.35, cam.scale * factor));
-  cam.x = mx - (mx - cam.x) * (next / cam.scale);
-  cam.y = my - (my - cam.y) * (next / cam.scale);
-  cam.scale = next;
-  applyTransform(true);
+  camera.zoomBy(factor);
 }
 
 function resetFit() {
@@ -3771,28 +3431,14 @@ watch(
   ([isActive, isFullscreen], [wasActive, wasFullscreen]) => {
     if (wasActive && !isActive) {
       cancelActiveFlip();
-      stopInertia();
-      if (wheelCommitTimer) {
-        clearTimeout(wheelCommitTimer);
-        wheelCommitTimer = 0;
-      }
-      pointerInteracting = false;
-      inertiaInteracting = false;
-      cameraAnimInteracting = false;
-      wheelInteracting = false;
-      syncInteractingClass();
-      activePointers.clear();
-      pinchStart = null;
-      dragPointerId = null;
-      dragMoved = false;
-      viewportEl.value?.classList.remove("dragging");
+      camera.resetInteraction();
       clearSvgHover();
       if (hasFittedOnce && lastLayout) applyTransform(false);
       else saveViewState();
       return;
     }
     if (!wasActive && isActive) {
-      viewportRectDirty = true;
+      markViewportRectDirty();
       nextTick(() => {
         if (!props.active) return;
         const prevW = lastObservedSize.width;
@@ -3834,7 +3480,7 @@ watch(
       return;
     }
     if (wasActive && isActive && isFullscreen !== wasFullscreen) {
-      viewportRectDirty = true;
+      markViewportRectDirty();
       // Wait one frame for explicit fullscreen layout transition then refit cleanly
       requestAnimationFrame(() => {
         if (!props.active) return;
@@ -3856,21 +3502,10 @@ watch(beaconsExpanded, () => {
   saveViewState();
 });
 
-function onGestureStart(e) {
-  e.preventDefault();
-}
-function onTouchMove(e) {
-  // Extra safeguard for mobile WebViews (e.g. WeChat / older iOS Safari) that may ignore CSS touch-action on SVG children.
-  if (activePointers.size > 0 || e.touches.length >= 2) e.preventDefault();
-}
-
 onMounted(() => {
   const vp = viewportEl.value;
   if (vp) {
-    vp.addEventListener("pointerdown", onPointerDown);
-    vp.addEventListener("wheel", onWheel, { passive: false });
-    vp.addEventListener("touchmove", onTouchMove, { passive: false });
-    vp.addEventListener("gesturestart", onGestureStart, { passive: false });
+    camera.attach(vp);
   }
   const svg = svgEl.value;
   if (svg) {
@@ -3880,26 +3515,22 @@ onMounted(() => {
     svg.addEventListener("mousemove", onSvgMouseMove);
     svg.addEventListener("mouseleave", onSvgMouseLeave);
   }
-  window.addEventListener("pointermove", onPointerMove, { passive: true });
-  window.addEventListener("pointerup", onPointerUp);
-  window.addEventListener("pointercancel", onPointerUp);
-  window.addEventListener("resize", markViewportRectDirty, { passive: true });
   if (vp && typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver((entries) => {
       const { width, height } = entries[0]?.contentRect || {};
       if (!width || !height) {
-        viewportRectDirty = true;
+        markViewportRectDirty();
         return;
       }
       if (!props.active) {
-        viewportRectDirty = true;
+        markViewportRectDirty();
         return;
       }
       const prevW = lastObservedSize.width;
       const prevH = lastObservedSize.height;
       measureViewportRect();
       const widthChanged = Math.abs(width - prevW) > 1;
-      const majorHeightChanged = Math.abs(height - prevH) > 1 && performance.now() - lastTouchAt > 1000;
+      const majorHeightChanged = Math.abs(height - prevH) > 1 && performance.now() - camera.getLastTouchAt() > 1000;
       if (!widthChanged && !majorHeightChanged) return;
       lastObservedSize = { width, height };
       if (!lastLayout) return;
@@ -3928,21 +3559,13 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   clearTimeout(noteTimer);
-  clearTimeout(wheelCommitTimer);
   if (tooltipRaf) cancelAnimationFrame(tooltipRaf);
   cancelActiveFlip();
-  stopInertia();
   if (hasFittedOnce) {
     syncZoomLod();
     saveViewState();
   }
-  const vp = viewportEl.value;
-  if (vp) {
-    vp.removeEventListener("pointerdown", onPointerDown);
-    vp.removeEventListener("wheel", onWheel);
-    vp.removeEventListener("touchmove", onTouchMove);
-    vp.removeEventListener("gesturestart", onGestureStart);
-  }
+  camera.detach();
   const svg = svgEl.value;
   if (svg) {
     svg.removeEventListener("click", onSvgClick);
@@ -3951,10 +3574,6 @@ onBeforeUnmount(() => {
     svg.removeEventListener("mousemove", onSvgMouseMove);
     svg.removeEventListener("mouseleave", onSvgMouseLeave);
   }
-  window.removeEventListener("pointermove", onPointerMove);
-  window.removeEventListener("pointerup", onPointerUp);
-  window.removeEventListener("pointercancel", onPointerUp);
-  window.removeEventListener("resize", markViewportRectDirty);
   resizeObserver?.disconnect();
 });
 </script>
