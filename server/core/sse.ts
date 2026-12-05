@@ -9,7 +9,7 @@ import { getRequestURL, setHeader, type H3Event } from "h3";
  * a lane is backed up. Lane 0 carries control (ready/mode/results/close), lanes ≥1 carry bulk payloads.
  */
 export type Request = { url: string; headers: Headers };
-export type SendOptions = { data?: boolean; key?: string; frame?: string };
+export type SendOptions = { data?: boolean; key?: string; frame?: string; ephemeral?: boolean };
 export type Wire = {
   id: string;
   request: Request;
@@ -31,6 +31,8 @@ export type Sink = {
 
 /** One lane is idle enough for another payload. */
 export const HIGH_WATER = 512 * 1024;
+/** High-frequency ephemeral world intents shed above this backlog instead of stalling control frames. */
+export const WORLD_EPHEMERAL_HIGH_WATER = 256 * 1024;
 /** An extra lane below this backlog is closed again once it is no longer needed. */
 const LOW_WATER = 64 * 1024;
 const KEEPALIVE_MS = 15000;
@@ -152,6 +154,19 @@ export class SseChannel {
       lane = pool[(hash >>> 0) % pool.length];
     } else lane = pool[this.round++ % pool.length];
     lane.sink.write(text);
+  }
+  /** High-frequency world intent frame: sheds silently under backpressure and never forces lane expansion. */
+  ephemeralFrame(text: string, highWater = WORLD_EPHEMERAL_HIGH_WATER) {
+    const control = this.lanes.get(0);
+    if (!control || this.buffered >= highWater) return;
+    const data = [...this.lanes.values()].filter((lane) => lane.index > 0 && lane.sink.buffered() < highWater);
+    if (data.length) {
+      data[this.round++ % data.length].sink.write(text);
+      return;
+    }
+    if (control.sink.buffered() + text.length < highWater) {
+      control.sink.write(text);
+    }
   }
   get buffered() {
     let total = 0;
@@ -298,7 +313,9 @@ export function wire(channel: SseChannel, request: Request): Wire {
     id: channel.id,
     request,
     send(value, options) {
-      if (options?.data) {
+      if (options?.ephemeral) {
+        channel.ephemeralFrame(options.frame !== undefined ? options.frame : sseFrame(value));
+      } else if (options?.data) {
         if (options.frame !== undefined) channel.dataFrame(options.frame, options.key);
         else channel.data(value, options.key);
       } else {
