@@ -641,9 +641,11 @@ test("budget governor (vivid 100K/day default, off/eco/standard/vivid), idle=0 t
     const empB = await makeEmp("小咖", "u1");
     const group = await engine.groups.create(u1, { name: "零模型降级镇", employees: [empA, empB] });
 
-    // Default vividness is vivid (100K tokens/day)
+    // Default vividness is vivid (100K tokens/day) and residentMode is auto
     const snap = await engine.town.getSnapshot(u1, group.id);
     assert.equal(snap.town.vividness, "vivid");
+    assert.equal(snap.town.residentMode, "auto");
+    assert.equal(snap.town.showResidents, true);
     assert.equal(snap.town.budget.dailyCap, 100_000);
     assert.equal(snap.town.budget.hasLightweightModel, false);
 
@@ -657,11 +659,19 @@ test("budget governor (vivid 100K/day default, off/eco/standard/vivid), idle=0 t
     gov.recordUsage(mockTown, 99_800, fakeNow);
     assert.equal(gov.canSpend(mockTown, 500, { hasLightweightModel: true, paused: false, bypassCooldown: true, now: fakeNow }).ok, false, "daily cap enforced");
 
-    // Switching tiers updates daily cap cleanly
+    // Switching tiers & residentMode (and backwards-compatible showResidents) updates cleanly
     const ecoView = await engine.town.updateSettings(u1, group.id, { vividness: "eco", showResidents: false });
     assert.equal(ecoView.vividness, "eco");
     assert.equal(ecoView.showResidents, false);
+    assert.equal(ecoView.residentMode, "off");
     assert.equal(ecoView.budget.dailyCap, 15_000);
+
+    const allResView = await engine.town.updateSettings(u1, group.id, { residentMode: "all" });
+    assert.equal(allResView.residentMode, "all");
+    assert.equal(allResView.showResidents, true);
+    const autoResView = await engine.town.updateSettings(u1, group.id, { residentMode: "auto" });
+    assert.equal(autoResView.residentMode, "auto");
+    assert.equal(autoResView.showResidents, true);
 
     // Viewport classic/hidden pauses simulation (0 tokens)
     const vpHidden = engine.town.reportViewport("u1", group.id, { hidden: true, mode: "town" });
@@ -731,10 +741,16 @@ test("side quests (1-step binary choice), trophies (real task anchor), reverse q
     assert.equal(npcA?.reverseQuest?.thoughtId, "th_rev_1");
     assert.equal(npcA?.reverseQuest?.actionTarget, "schedule");
 
-    // 1) B-track Side Quest -> 1-step binary choice -> story + bond + trophy + episodic!
+    // 1) B-track Side Quest -> awaiting_choice MUST NEVER trigger alert_help (strictly for real waiting/approval tasks!)
     const sq = await engine.town.createSideQuest(u1, group.id, { templateIndex: 0, assignedEmployeeIds: [empA, empB] });
     assert.equal(sq.status, "awaiting_choice");
     assert.equal(sq.dilemma?.options.length, 2);
+    await engine.town.tickGroup(group.id, fakeNow + 500);
+    const snapDuringSq = await engine.town.getSnapshot(u1, group.id);
+    const npcDuringSq = snapDuringSq.npcs.find((n) => n.employeeId === empA);
+    assert.equal(npcDuringSq?.priority, "side_quest");
+    assert.notEqual(npcDuringSq?.activity, "alert_help", "B-track side quest MUST NEVER trigger alert_help");
+    assert.ok(npcDuringSq?.activity === "idle" || npcDuringSq?.activity === "stroll");
     const resolved = await engine.town.chooseSideQuestOption(u1, group.id, sq.id, "b");
     assert.equal(resolved.quest.status, "completed");
     assert.equal(resolved.quest.chosenOption, "b");

@@ -26,6 +26,7 @@ import {
   TOWN_ZONES,
   TOWN_ZONE_LABELS,
   computeTownClock,
+  isResidentMode,
   isTownTrophyIcon,
   isTownZoneId,
   isVividnessTier,
@@ -618,6 +619,7 @@ export class TownSimulation {
       weatherUpdatedAt: now,
       vividness: "vivid",
       showResidents: true,
+      residentMode: "auto",
       activeEvent: null,
       recentCompletions: [],
       lastActiveAt: now,
@@ -634,7 +636,10 @@ export class TownSimulation {
     if (raw && raw.version === 1 && raw.groupId === groupId) {
       raw.dayCycleMs = Number(raw.dayCycleMs) || this.opts.dayCycleMs;
       raw.vividness = isVividnessTier(raw.vividness) ? raw.vividness : "vivid";
-      raw.showResidents = raw.showResidents !== false;
+      if (!isResidentMode(raw.residentMode)) {
+        raw.residentMode = raw.showResidents === false ? "off" : "auto";
+      }
+      raw.showResidents = raw.residentMode !== "off";
       raw.budget = normalizeBudgetLedger(raw.budget, raw.vividness, now);
       if (raw.activeEvent && raw.activeEvent.endsAt <= now) {
         raw.activeEvent = null;
@@ -954,9 +959,10 @@ export class TownSimulation {
       nextAct = "inspect_board";
       nextSlot = semanticSlotId("guild_board", "inspect_board", input.employeeId);
     } else if (input.activeSideQuest) {
+      // B-track side quests NEVER use alert_help (strictly reserved for real waiting/approval tasks!)
       nextPrio = "side_quest";
       nextZone = input.activeSideQuest.zone;
-      nextAct = input.activeSideQuest.status === "awaiting_choice" ? "alert_help" : "carry_depart";
+      nextAct = input.activeSideQuest.status === "awaiting_choice" ? "idle" : "stroll";
       nextSlot = semanticSlotId(nextZone, nextAct, input.employeeId);
     } else if (encLock && encLock.until > now) {
       nextPrio = "encounter";
@@ -1623,6 +1629,7 @@ export class TownSimulation {
         weather: town.weather,
         vividness: town.vividness,
         showResidents: town.showResidents,
+        residentMode: town.residentMode || (town.showResidents ? "auto" : "off"),
         activeEvent: town.activeEvent,
         budget: this.drama.governor.budgetStatus(town, { hasLightweightModel: hasModel, paused, now }),
       },
@@ -1640,7 +1647,7 @@ export class TownSimulation {
   async updateSettings(
     viewer: Viewer,
     groupId: string,
-    patch: { vividness?: unknown; showResidents?: unknown },
+    patch: { vividness?: unknown; showResidents?: unknown; residentMode?: unknown },
   ): Promise<TownSnapshot["town"]> {
     const now = this.now();
     await this.engine.groups.mine(viewer, groupId);
@@ -1652,8 +1659,13 @@ export class TownSimulation {
         current.vividness = patch.vividness;
         current.budget = normalizeBudgetLedger(current.budget, current.vividness, now);
       }
-      if (patch.showResidents !== undefined) {
+      if (patch.residentMode !== undefined) {
+        assert(isResidentMode(patch.residentMode), "不支持的原住民模式（需为 auto / all / off）");
+        current.residentMode = patch.residentMode;
+        current.showResidents = patch.residentMode !== "off";
+      } else if (patch.showResidents !== undefined) {
         current.showResidents = Boolean(patch.showResidents);
+        current.residentMode = current.showResidents ? (current.residentMode === "all" ? "all" : "auto") : "off";
       }
       current.updatedAt = now;
       await this.store.save(TOWN_STATE_KIND, `g:${groupId}`, current);
@@ -1670,6 +1682,7 @@ export class TownSimulation {
       weather: town.weather,
       vividness: town.vividness,
       showResidents: town.showResidents,
+      residentMode: town.residentMode || (town.showResidents ? "auto" : "off"),
       activeEvent: town.activeEvent,
       budget: this.drama.governor.budgetStatus(town, {
         hasLightweightModel: hasModel,
@@ -2066,9 +2079,9 @@ export class TownSimulation {
       const world = await this.ensureNpcWorld(groupId, eid, now);
       if (!HARD_PREEMPTED_PRIORITIES.has(world.priority)) {
         world.zone = zone;
-        world.activity = "carry_depart";
+        world.activity = "stroll";
         world.priority = "side_quest";
-        world.slotId = semanticSlotId(zone, "carry_depart", eid);
+        world.slotId = semanticSlotId(zone, "stroll", eid);
         world.stateVersion += 1;
         world.lastMovedAt = now;
         world.updatedAt = now;

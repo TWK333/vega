@@ -77,8 +77,50 @@ const SPRITE_ATLAS_H = 448;
 const SPRITE_CELL = 64;
 const SPRITE_COLS = 8;
 const SPRITE_MAX_SLOTS = 56;
-const SPRITE_DRAW_SIZE = 44; // ~1.6 tiles tall visible chibi silhouette on 16px tiles
+const SPRITE_DRAW_SIZE = 36; // ~0.82x proportional cozy chibi scale on 16px tiles (crisp nearest-neighbor)
 const SPRITE_FEET_RATIO = 58 / 64;
+
+const BUILDING_HOVER_TAGS = Object.freeze({
+  guild_hall: "🏛️ 公会大厅 · 战略疆域图",
+  cork_board: "📋 公告板 · 发布委托",
+  library: "🔭 观星穹顶 · 群星星图",
+  tavern: "🍺 星辉酒馆 · 话题与日志",
+  workshop: "⚒️ 极客工坊 · 查看工位",
+  trophy_pavilion: "🏆 镇史陈列架",
+  airship_dock: "⛵ 远征港 · 招募/出征",
+  fountain: "⛲ 中心喷泉广场",
+  cottage_warm: "🏡 温馨民居 · 市民休憩",
+});
+
+function normalizeResidentMode(mode, showFlag) {
+  if (mode === "auto" || mode === "all" || mode === "off") return mode;
+  if (showFlag === false) return "off";
+  return "auto";
+}
+
+function isRealTaskUrgent(data, fallbackTask = null, fallbackPriority = "autonomous") {
+  const task = data?.task !== undefined ? data.task : fallbackTask;
+  const priority = data?.priority ?? fallbackPriority;
+  if (task && (task.needsAttention || task.status === "waiting" || task.status === "approval")) return true;
+  if (priority === "task_attention") return true;
+  if (priority === "side_quest") return false;
+  return data?.activity === "alert_help";
+}
+
+function drawRoundedPill(ctx, x, y, w, h, r) {
+  const radius = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
 
 const DAY_CYCLE_DEFAULT_MS = 7_200_000; // 2 real hours = 1 town day
 const MAX_PARTICLES = 320;
@@ -925,7 +967,8 @@ export function createTownEngine(canvas, deps = {}) {
   let atlasData = deps.atlasData || null;
   let atlasLoaded = Boolean(atlasImage && (atlasImage.complete !== false) && (atlasImage.naturalWidth || atlasImage.width));
   let stripMode = Boolean(deps.stripMode);
-  let showResidents = deps.showResidents !== false;
+  let residentMode = normalizeResidentMode(deps.residentMode, deps.showResidents);
+  let showResidents = residentMode !== "off";
   let callbacks = deps.callbacks || {};
 
   const renderChibiSprite = typeof deps.renderChibiSprite === "function" ? deps.renderChibiSprite : null;
@@ -1415,7 +1458,7 @@ export function createTownEngine(canvas, deps = {}) {
         task: data.task || null,
         reverseQuest: data.reverseQuest || null,
         companionId: data.companionId || null,
-        urgent: Boolean(data.task?.needsAttention || data.activity === "alert_help"),
+        urgent: isRealTaskUrgent(data),
         // Smooth world position
         x: rec.x,
         y: rec.y,
@@ -1462,7 +1505,7 @@ export function createTownEngine(canvas, deps = {}) {
     const nextZone = data.zone || actor.zone;
     const nextSlotId = data.slotId || null;
     actor.priority = data.priority || actor.priority;
-    actor.urgent = Boolean(actor.task?.needsAttention || nextActivity === "alert_help" || actor.priority === "task_attention");
+    actor.urgent = isRealTaskUrgent({ ...data, activity: nextActivity, priority: actor.priority }, actor.task, actor.priority);
 
     const needsMove =
       !isNew &&
@@ -1534,9 +1577,26 @@ export function createTownEngine(canvas, deps = {}) {
     actor.moving = actor.path.length > 0;
   }
 
+  function countRealCitizens() {
+    let count = 0;
+    for (const a of actors.values()) {
+      if (a.kind === "employee") count++;
+    }
+    return count;
+  }
+
+  function shouldShowResidentDef(def, realCitizenCount) {
+    if (residentMode === "off" || !showResidents) return false;
+    if (residentMode === "all") return true;
+    // Smart Auto-Residents: <3 real citizens -> show all 3 residents; >=3 -> only Tavern Keeper 老麦 quietly tending bar
+    if (realCitizenCount < 3) return true;
+    return def.id === "resident:tavern_keeper";
+  }
+
   function syncResidents(nowMs = performance.now()) {
+    const realCitizenCount = countRealCitizens();
     for (const def of residentDefs) {
-      if (showResidents) {
+      if (shouldShowResidentDef(def, realCitizenCount)) {
         createOrUpdateActor(def.id, {
           ...def,
           zone: def.homeZone,
@@ -1698,7 +1758,13 @@ export function createTownEngine(canvas, deps = {}) {
       if (Number.isFinite(t.dayCycleMs) && t.dayCycleMs > 1000) townState.dayCycleMs = t.dayCycleMs;
       if (t.weather) townState.weather = t.weather;
       if (t.vividness) townState.vividness = t.vividness;
-      if (typeof t.showResidents === "boolean") showResidents = t.showResidents;
+      if (t.residentMode === "auto" || t.residentMode === "all" || t.residentMode === "off") {
+        residentMode = t.residentMode;
+        showResidents = residentMode !== "off";
+      } else if (typeof t.showResidents === "boolean") {
+        showResidents = t.showResidents;
+        residentMode = showResidents ? (residentMode === "all" ? "all" : "auto") : "off";
+      }
       townState.activeEvent = t.activeEvent || null;
       townState.lastClockTickMs = nowMs;
       if (t.activeEvent?.kind === "harvest_fireworks" || t.activeEvent?.id?.includes("firework")) {
@@ -2130,18 +2196,18 @@ export function createTownEngine(canvas, deps = {}) {
               priority: 1,
             }, nowMs);
           }
-          actor.nextResidentBubbleAt = nowMs + 18000 + (actor.seed % 14000);
+          const quietAutoKeeper = residentMode === "auto" && countRealCitizens() >= 3 && actor.id === "resident:tavern_keeper";
+          actor.nextResidentBubbleAt = nowMs + (quietAutoKeeper ? 38000 : 18000) + (actor.seed % 14000);
         }
       }
     }
 
-    // Smooth roof fade interpolation (target 0.25 on hover or active focused/entering NPC)
+    // Smooth roof fade interpolation (target 0.28 when an active/focused NPC enters inside; keep roofs crisp on building hover!)
     const buildings = mapSpec.buildings || [];
     const tsFade = mapSpec.tileSize || 16;
     const fadeSprites = atlasLoaded && atlasData?.sprites ? atlasData.sprites : null;
     for (let i = 0; i < buildings.length; i++) {
       const b = buildings[i];
-      const hovered = hoveredHit && hoveredHit.kind === "building" && hoveredHit.id === b.id;
       let npcEnteringOrFocusedInside = false;
       const fp = getBuildingWorldRect(b, fadeSprites ? fadeSprites[b.sprite] : null, tsFade);
       for (const a of actors.values()) {
@@ -2154,7 +2220,7 @@ export function createTownEngine(canvas, deps = {}) {
           break;
         }
       }
-      const target = hovered || npcEnteringOrFocusedInside ? 0.25 : 1.0;
+      const target = npcEnteringOrFocusedInside ? 0.28 : 1.0;
       const cur = buildingRoofAlphas.has(b.id) ? buildingRoofAlphas.get(b.id) : 1.0;
       const next = cur + (target - cur) * Math.min(1, dtSec * 10);
       buildingRoofAlphas.set(b.id, Math.abs(next - target) < 0.01 ? target : next);
@@ -2270,20 +2336,33 @@ export function createTownEngine(canvas, deps = {}) {
       ctx.stroke();
     }
 
-    // 1c. Hovered building subtle highlight frame
+    // 1c. Hovered building gentle soft warm highlight halo
     if (hoveredHit && hoveredHit.kind === "building" && hoveredHit.data) {
       const b = hoveredHit.data;
       const spr = atlasLoaded && atlasData?.sprites ? atlasData.sprites[b.sprite] : null;
       const fp = getBuildingWorldRect(b, spr, ts);
+      const glowPulse = 0.5 + 0.5 * Math.sin(nowMs * 0.005);
+      const cx = fp.x + fp.w * 0.5;
+      const cy = fp.y + fp.h * 0.58;
+      const rad = Math.max(fp.w, fp.h) * 0.68;
       ctx.save();
-      ctx.strokeStyle = "rgba(255, 217, 114, 0.72)";
-      ctx.lineWidth = 1.25;
-      ctx.setLineDash([4, 3]);
-      ctx.strokeRect(fp.x - 1, fp.y - 1, fp.w + 2, fp.h + 2);
+      const grad = ctx.createRadialGradient(cx, cy, rad * 0.2, cx, cy, rad);
+      grad.addColorStop(0, `rgba(255, 224, 138, ${(0.24 + 0.08 * glowPulse).toFixed(3)})`);
+      grad.addColorStop(0.7, `rgba(255, 210, 112, ${(0.12 + 0.05 * glowPulse).toFixed(3)})`);
+      grad.addColorStop(1, "rgba(255, 210, 112, 0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + 4, fp.w * 0.64, fp.h * 0.58, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawRoundedPill(ctx, fp.x - 2, fp.y - 2, fp.w + 4, fp.h + 4, 6);
+      ctx.strokeStyle = `rgba(255, 230, 146, ${(0.58 + 0.22 * glowPulse).toFixed(3)})`;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
       ctx.restore();
     }
 
-    // 1d. Ground rings for pinned, selected, hovered & urgent NPCs
+    // 1d. Ground rings for pinned, selected, hovered & urgent NPCs (proportioned for 36px chibis)
     const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.007);
     for (const a of actors.values()) {
       if (a.x < vis.minX - 24 || a.x > vis.maxX + 24 || a.y < vis.minY - 24 || a.y > vis.maxY + 24) continue;
@@ -2293,26 +2372,26 @@ export function createTownEngine(canvas, deps = {}) {
 
       if (a.urgent) {
         ctx.strokeStyle = `rgba(230, 72, 72, ${0.55 + 0.4 * pulse})`;
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.ellipse(a.x, a.y + 1, 11 + pulse * 3, 5 + pulse * 1.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(a.x, a.y + 1, 9 + pulse * 2.5, 4 + pulse * 1.2, 0, 0, Math.PI * 2);
         ctx.stroke();
       }
       if (isPinned) {
         // Star-pinned golden foot ring
         ctx.strokeStyle = PALETTE.glowWarm;
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 1.3;
         ctx.beginPath();
-        ctx.ellipse(a.x, a.y + 1, 10.5, 4.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(a.x, a.y + 1, 8.8, 3.8, 0, 0, Math.PI * 2);
         ctx.stroke();
         ctx.fillStyle = PALETTE.glowCore;
-        ctx.fillRect(Math.round(a.x + Math.cos(nowMs * 0.004) * 10) - 1, Math.round(a.y + 1 + Math.sin(nowMs * 0.004) * 4) - 1, 2, 2);
+        ctx.fillRect(Math.round(a.x + Math.cos(nowMs * 0.004) * 8.5) - 1, Math.round(a.y + 1 + Math.sin(nowMs * 0.004) * 3.5) - 1, 2, 2);
       }
       if (isSel || isHov) {
         ctx.strokeStyle = isSel ? PALETTE.creamHi : "rgba(255, 247, 230, 0.72)";
-        ctx.lineWidth = isSel ? 1.6 : 1.1;
+        ctx.lineWidth = isSel ? 1.5 : 1.05;
         ctx.beginPath();
-        ctx.ellipse(a.x, a.y + 1, 12.5, 5.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(a.x, a.y + 1, 10.2, 4.4, 0, 0, Math.PI * 2);
         ctx.stroke();
       }
     }
@@ -2516,10 +2595,10 @@ export function createTownEngine(canvas, deps = {}) {
       } else if (item.kind === RK_ACTOR) {
         const a = item.ref;
         const slotIdx = ensureActorSpriteUpToDate(a, nowMs);
-        // Warm contact shadow ellipse
+        // Warm grounded contact shadow ellipse (proportioned to 36px chibi scale)
         ctx.fillStyle = "rgba(68, 46, 60, 0.28)";
         ctx.beginPath();
-        ctx.ellipse(a.x, a.y + 1, 7.5, 3, 0, 0, Math.PI * 2);
+        ctx.ellipse(a.x, a.y + 1, 6.2, 2.5, 0, 0, Math.PI * 2);
         ctx.fill();
 
         const seatOff = !a.moving && a.reservation?.seatOffsetY ? a.reservation.seatOffsetY : 0;
@@ -2537,8 +2616,8 @@ export function createTownEngine(canvas, deps = {}) {
 
         // Manual sleeping crescent moon badge (distinct from casual outdoor nap)
         if (a.sleeping) {
-          const mx = Math.round(a.x + 8);
-          const my = Math.round(dy + 6 + Math.sin(nowMs * 0.003) * 1.5);
+          const mx = Math.round(a.x + 6);
+          const my = Math.round(dy + 4 + Math.sin(nowMs * 0.003) * 1.5);
           ctx.fillStyle = PALETTE.outline;
           ctx.fillRect(mx - 1, my - 1, 8, 8);
           ctx.fillStyle = PALETTE.libraryDark;
@@ -2547,10 +2626,23 @@ export function createTownEngine(canvas, deps = {}) {
           ctx.fillRect(mx + 1, my + 1, 3, 4);
           ctx.fillStyle = PALETTE.libraryDark;
           ctx.fillRect(mx + 3, my + 2, 2, 2);
+        } else if (a.priority === "side_quest" && !a.urgent && !bubblesByActor.has(a.id)) {
+          // Soft golden question/lightbulb indicator for B-track side quests awaiting choice (NEVER red [!] alert!)
+          const qx = Math.round(a.x - 4);
+          const qy = Math.round(dy - 4 + Math.sin(nowMs * 0.005 + a.seed) * 1.4);
+          ctx.fillStyle = PALETTE.woodDark;
+          ctx.fillRect(qx - 1, qy - 1, 9, 9);
+          ctx.fillStyle = PALETTE.glowWarm;
+          ctx.fillRect(qx, qy, 7, 7);
+          ctx.fillStyle = PALETTE.woodDeep || PALETTE.outline;
+          ctx.fillRect(qx + 2, qy + 1, 3, 1);
+          ctx.fillRect(qx + 4, qy + 2, 1, 1);
+          ctx.fillRect(qx + 3, qy + 3, 1, 1);
+          ctx.fillRect(qx + 3, qy + 5, 1, 1);
         } else if (a.reverseQuest && !bubblesByActor.has(a.id)) {
           // Blue lightbulb reverse-quest indicator bobbing cleanly above NPC
           const lx = Math.round(a.x - 4);
-          const ly = Math.round(dy - 2 + Math.sin(nowMs * 0.006 + a.seed) * 1.8);
+          const ly = Math.round(dy - 3 + Math.sin(nowMs * 0.006 + a.seed) * 1.6);
           ctx.fillStyle = PALETTE.outline;
           ctx.fillRect(lx - 1, ly - 1, 9, 9);
           ctx.fillStyle = PALETTE.ideaBlue;
@@ -2561,17 +2653,17 @@ export function createTownEngine(canvas, deps = {}) {
 
         // Active task mini progress bar beneath feet
         if (a.task && (a.task.status === "running" || a.priority === "task_running") && !a.urgent) {
-          const bw = 22;
+          const bw = 20;
           const bx = Math.round(a.x - bw * 0.5);
           const by = Math.round(a.y + 4);
           ctx.fillStyle = PALETTE.outline;
-          ctx.fillRect(bx - 1, by - 1, bw + 2, 5);
+          ctx.fillRect(bx - 1, by - 1, bw + 2, 4);
           ctx.fillStyle = PALETTE.inkDark;
-          ctx.fillRect(bx, by, bw, 3);
+          ctx.fillRect(bx, by, bw, 2);
           const phase = ((nowMs * 0.00045 + (a.seed % 100) * 0.01) % 1);
           const fillW = Math.max(4, Math.round(bw * (0.28 + 0.62 * phase)));
           ctx.fillStyle = PALETTE.crystalGlow;
-          ctx.fillRect(bx, by, fillW, 3);
+          ctx.fillRect(bx, by, fillW, 2);
         }
       }
     }
@@ -2765,19 +2857,21 @@ export function createTownEngine(canvas, deps = {}) {
     placedBubbleRects.length = 0;
     edgePointerHits.length = 0;
 
-    // Reserve 4-corner HUD plaque safe zones so L5 speech bubbles never clip behind the top-left/top-right HUD
+    // Reserve compact HUD safe zones (top-left pill, top-right icons, bottom-center Quick-Dispatch Bar)
     if (!stripMode) {
+      const dispatchW = Math.min(440, vpW - 24);
       placedBubbleRects.push(
-        { x: 0, y: 0, w: Math.min(440, vpW * 0.46), h: 86 },
-        { x: Math.max(0, vpW - 410), y: 0, w: 410, h: 66 },
+        { x: 0, y: 0, w: Math.min(310, vpW * 0.42), h: 52 },
+        { x: Math.max(0, vpW - 240), y: 0, w: 240, h: 52 },
+        { x: Math.max(0, (vpW - dispatchW) * 0.5), y: Math.max(0, vpH - 64), w: dispatchW, h: 64 },
       );
     }
 
     const scale = cam.scale || 1;
     const isZoomedOut = !stripMode && scale < 1.35;
-    const showNameplates = stripMode || scale >= 1.75;
 
-    // 5a. Subtle pixel nameplates for visible NPCs (with vertical anti-overlap & bubble protection)
+    // 5a. Minimal translucent nameplates — HIDDEN by default!
+    // Shown ONLY when: (a) mouse hovers that NPC/resident, (b) selected/open in Drawer, OR (c) active real task/urgent alert.
     ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -2788,16 +2882,26 @@ export function createTownEngine(canvas, deps = {}) {
       const sc = camera.worldToScreen(a.x, a.y);
       const onScreen = sc.x >= -24 && sc.x <= vpW + 24 && sc.y >= -24 && sc.y <= vpH + 24;
       if (!onScreen) continue;
-      const isPinned = pinnedIds.has(a.id);
-      const isFocused = a.id === selectedNpcId || a.id === focusedNpcId || (hoveredHit && hoveredHit.id === a.id) || isPinned;
-      if (!showNameplates && !isFocused) continue;
 
-      const label = isPinned ? `★ ${a.name}` : a.name;
+      const isHovered = Boolean(hoveredHit && hoveredHit.id === a.id && (hoveredHit.kind === "npc" || hoveredHit.kind === "resident"));
+      const isSelected = a.id === selectedNpcId || a.id === focusedNpcId;
+      const hasActiveRealTask =
+        a.kind === "employee" &&
+        (a.urgent ||
+          a.priority === "task_running" ||
+          a.priority === "task_attention" ||
+          a.activity === "work_desk" ||
+          a.activity === "working_task" ||
+          Boolean(a.task && (a.task.status === "running" || a.task.status === "recovering" || a.task.status === "queued" || a.task.needsAttention)));
+
+      if (!isHovered && !isSelected && !hasActiveRealTask) continue;
+
+      const label = a.kind === "resident" && a.title && isHovered ? `${a.name} · ${a.title}` : a.name;
       const tw = Math.ceil(ctx.measureText(label).width);
-      const pw = tw + 10;
-      const ph = 15;
+      const pw = tw + 14;
+      const ph = 18;
       const px = Math.round(sc.x - pw * 0.5);
-      let py = Math.round(sc.y + 8);
+      let py = Math.round(sc.y + 7);
       for (let tries = 0; tries < 3; tries++) {
         const box = { x: px, y: py, w: pw, h: ph };
         if (!placedNameplates.some((prev) => rectsOverlap(box, prev, 2))) break;
@@ -2807,14 +2911,22 @@ export function createTownEngine(canvas, deps = {}) {
       placedNameplates.push(plateRect);
       placedBubbleRects.push(plateRect);
 
-      ctx.fillStyle = isFocused ? "rgba(42, 29, 40, 0.92)" : "rgba(42, 29, 40, 0.72)";
-      ctx.fillRect(px, py, pw, ph);
-      if (isPinned) {
-        ctx.strokeStyle = PALETTE.glowWarm;
-        ctx.lineWidth = 1;
-        ctx.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
-      }
-      ctx.fillStyle = isPinned || a.kind === "resident" ? PALETTE.glowWarm : PALETTE.creamHi;
+      drawRoundedPill(ctx, px, py, pw, ph, 9);
+      ctx.fillStyle = a.urgent
+        ? "rgba(154, 42, 42, 0.86)"
+        : isSelected || isHovered
+          ? "rgba(32, 25, 40, 0.84)"
+          : "rgba(32, 25, 40, 0.68)";
+      ctx.fill();
+      ctx.strokeStyle = a.urgent
+        ? "rgba(255, 180, 180, 0.65)"
+        : hasActiveRealTask
+          ? "rgba(126, 245, 232, 0.48)"
+          : "rgba(255, 240, 205, 0.34)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = a.kind === "resident" ? PALETTE.glowWarm : PALETTE.creamHi;
       ctx.fillText(label, sc.x, py + ph * 0.5 + 0.5);
     }
 
@@ -2961,6 +3073,67 @@ export function createTownEngine(canvas, deps = {}) {
         for (let li = 0; li < lines.length; li++) {
           ctx.fillText(lines[li], textX, startY + li * lineH);
         }
+      }
+    }
+
+    // 5c. Diegetic floating pixel-tag directly above hovered interactive landmark (or trophy)
+    if (!stripMode && hoveredHit && (hoveredHit.kind === "building" || hoveredHit.kind === "trophy")) {
+      const tsTag = mapSpec.tileSize || 16;
+      let tagText = "";
+      let anchorSc = null;
+
+      if (hoveredHit.kind === "building" && hoveredHit.data) {
+        const b = hoveredHit.data;
+        const spr = atlasLoaded && atlasData?.sprites ? atlasData.sprites[b.sprite] : null;
+        const fp = getBuildingWorldRect(b, spr, tsTag);
+        tagText = BUILDING_HOVER_TAGS[b.id] || b.hoverTag || b.label || "小镇地标";
+        anchorSc = camera.worldToScreen(fp.x + fp.w * 0.5, fp.y);
+      } else if (hoveredHit.kind === "trophy" && hoveredHit.data) {
+        const t = hoveredHit.data;
+        const idx = trophies.indexOf(t);
+        const ped = getTrophyPedestalPos(t.slotIndex ?? (idx >= 0 ? idx : 0));
+        tagText = `🏆 ${t.title || "镇史纪念物"}`;
+        if (ped) anchorSc = camera.worldToScreen(ped.x, ped.y - 14);
+      }
+
+      if (tagText && anchorSc) {
+        ctx.save();
+        ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
+        const tw = Math.ceil(ctx.measureText(tagText).width);
+        const pw = tw + 20;
+        const ph = 26;
+        const bob = reducedMotion ? 0 : Math.sin(nowMs * 0.0045) * 1.5;
+        const px = Math.round(clamp(anchorSc.x - pw * 0.5, 10, Math.max(10, vpW - pw - 10)));
+        const py = Math.round(clamp(anchorSc.y - ph - 10 + bob, 54, Math.max(54, vpH - ph - 72)));
+
+        // Subtle shadow
+        drawRoundedPill(ctx, px, py + 2, pw, ph, 13);
+        ctx.fillStyle = "rgba(18, 12, 24, 0.28)";
+        ctx.fill();
+
+        // Translucent warm obsidian-wood tag body with crisp golden hairline
+        drawRoundedPill(ctx, px, py, pw, ph, 13);
+        ctx.fillStyle = "rgba(30, 23, 38, 0.88)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255, 220, 132, 0.68)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        // Tiny downward pointer caret toward landmark roof
+        const caretX = Math.round(clamp(anchorSc.x, px + 14, px + pw - 14));
+        ctx.fillStyle = "rgba(30, 23, 38, 0.88)";
+        ctx.beginPath();
+        ctx.moveTo(caretX - 4, py + ph - 0.5);
+        ctx.lineTo(caretX + 4, py + ph - 0.5);
+        ctx.lineTo(caretX, py + ph + 4.5);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = "#fff7e6";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(tagText, px + pw * 0.5, py + ph * 0.5 + 0.5);
+        ctx.restore();
       }
     }
   }
@@ -3114,9 +3287,9 @@ export function createTownEngine(canvas, deps = {}) {
     let bestSortY = -Infinity;
     for (const a of actors.values()) {
       if (a.hiddenIndoors) continue;
-      const halfW = 14;
-      const topY = a.y - 34;
-      const botY = a.y + 6;
+      const halfW = 12;
+      const topY = a.y - 29;
+      const botY = a.y + 5;
       if (wx >= a.x - halfW && wx <= a.x + halfW && wy >= topY && wy <= botY) {
         if (a.y > bestSortY) {
           bestSortY = a.y;
@@ -3450,6 +3623,12 @@ export function createTownEngine(canvas, deps = {}) {
     },
     setShowResidents(visible) {
       showResidents = Boolean(visible);
+      residentMode = showResidents ? (residentMode === "all" ? "all" : "auto") : "off";
+      syncResidents();
+    },
+    setResidentMode(mode) {
+      residentMode = normalizeResidentMode(mode, showResidents);
+      showResidents = residentMode !== "off";
       syncResidents();
     },
     setStripMode(enabled) {
@@ -3519,6 +3698,7 @@ export function createTownEngine(canvas, deps = {}) {
         ...townState,
         stripMode,
         showResidents,
+        residentMode,
         npcCount: actors.size,
         trophyCount: trophies.length,
       };

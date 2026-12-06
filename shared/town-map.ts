@@ -169,6 +169,7 @@ export interface TownLightSource {
 export interface TownBuildingPlacement {
   id: string;
   label: string;
+  hoverTag?: string;
   zone: TownZoneId;
   sprite: string;
   tileX: number;
@@ -181,6 +182,8 @@ export interface TownBuildingPlacement {
   doorTile: { tx: number; ty: number };
   interactive: boolean;
   action?:
+    | "open_territory"
+    | "open_star_map"
     | "open_board"
     | "open_tavern"
     | "open_trophies"
@@ -369,18 +372,18 @@ function buildTownMap(): TownMapSpec {
     setSolid(cols - 1, ty);
   }
 
-  // 3. Scenic Starlight Cove Water (Southwest waterfront beneath Airship Dock: x=0..13, y=22..25)
+  // 3. Scenic Starlight Cove Water (Southwest waterfront beneath Airship Dock: x=0..12, y=21..25)
   for (let ty = 21; ty <= 25; ty++) {
-    for (let tx = 0; tx <= 13; tx++) {
-      // Gentle curved bay corner at (12..13, 21)
-      if (ty === 21 && tx >= 12) continue;
-      if (ty === 22 && tx === 13) continue;
+    for (let tx = 0; tx <= 12; tx++) {
+      // Gentle curved bay corner at (11..12, 21) and (12, 22)
+      if (ty === 21 && tx >= 11) continue;
+      if (ty === 22 && tx === 12) continue;
       const i = idx(tx, ty);
       ground[i] = "water_deep";
       if (ty === 21) {
-        water[i] = tx === 11 ? "water_edge_ne" : "water_edge_n";
-      } else if (tx === 13 || (ty === 22 && tx === 12)) {
-        water[i] = ty === 22 && tx === 12 ? "water_edge_ne" : "water_edge_e";
+        water[i] = tx === 10 ? "water_edge_ne" : "water_edge_n";
+      } else if (tx === 12 || (ty === 22 && tx === 11)) {
+        water[i] = ty === 22 && tx === 11 ? "water_edge_ne" : "water_edge_e";
       } else {
         water[i] = "water_cove";
       }
@@ -388,31 +391,27 @@ function buildTownMap(): TownMapSpec {
     }
   }
 
-  // 4. Road & Plaza Network (cost 1.0 = preferred fast cobble paths)
+  // 4. Road & Plaza Network (cost 1.0 = preferred fast cobble paths; generous lush meadow between landmarks!)
   // 4a. Upper East-West Avenue (connects Workshop ↔ Corkboard ↔ Guild Hall ↔ Library)
-  fillRectGround(5, 7, 27, 2, pickCobble, 1.0);
-  // Guild Hall grand entrance apron
-  fillRectGround(17, 6, 5, 2, pickPlaza, 1.0);
+  fillRectGround(4, 7, 29, 2, pickCobble, 1.0);
+  // Guild Hall grand cream-flagstone entrance steps
+  fillRectGround(17, 7, 5, 2, pickPlaza, 1.0);
   // Corkboard viewing apron
-  fillRectGround(12, 7, 5, 3, pickCobble, 1.0);
-  // Workshop front yard apron
-  fillRectGround(5, 7, 5, 2, pickCobble, 1.0);
-  // Library courtyard apron
-  fillRectGround(26, 7, 6, 2, pickCobble, 1.0);
+  fillRectGround(13, 7, 4, 2, pickCobble, 1.0);
 
-  // 4b. West Connector Lane (Workshop ↔ Tavern ↔ Outdoor Cafe ↔ Airship Dock)
-  fillRectGround(11, 8, 2, 3, pickCobble, 1.0);
-  fillRectGround(6, 15, 10, 2, pickCobble, 1.0); // Tavern front road to Plaza
-  fillRectGround(10, 15, 2, 5, pickCobble, 1.0); // Down to Airship Dock
+  // 4b. West Connector Lane (Upper Avenue ↔ Tavern ↔ Airship Dock)
+  fillRectGround(10, 8, 2, 3, pickCobble, 1.0);
+  fillRectGround(5, 15, 10, 2, pickCobble, 1.0); // Tavern front road to Plaza
+  fillRectGround(10, 16, 2, 4, pickCobble, 1.0); // Down to Airship Dock
 
-  // 4c. Central Fountain Plaza (x=15..24, y=9..16) — sunlit octagonal cream flagstone square
+  // 4c. Central Fountain Plaza (x=15..24, y=9..16) — sunlit octagonal cream flagstone square with open breathing room!
   fillRectGround(15, 9, 10, 8, pickPlaza, 1.0);
   // Soft rounded corners for octagonal charm
   setGround(15, 9, "grass_clover", 1.8);
   setGround(24, 9, "grass_clover", 1.8);
   setGround(15, 16, "grass_clover", 1.8);
   setGround(24, 16, "grass_clover", 1.8);
-  // Plaza border mosaic around central fountain (x=17..21, y=10..14)
+  // Plaza border mosaic framing central fountain (x=17..21, y=10..14)
   for (let tx = 17; tx <= 21; tx++) {
     setOverlay(tx, 10, "plaza_mosaic");
     setOverlay(tx, 14, "plaza_mosaic");
@@ -422,34 +421,24 @@ function buildTownMap(): TownMapSpec {
     setOverlay(21, ty, "plaza_mosaic");
   }
 
-  // 4d. East Avenue from Plaza to Starfall Summon Altar (y=12..13, x=25..32)
-  fillRectGround(25, 12, 8, 2, pickCobble, 1.0);
-  // Summon Altar sacred stone terrace (x=32..38, y=9..14)
-  fillRectGround(32, 9, 7, 6, () => "altar_stone", 1.15);
-  // Soften altar terrace corners
-  setGround(32, 9, "grass_flower_p", 1.8);
-  setGround(38, 9, "grass_flower_p", 1.8);
-  setGround(32, 14, "grass_flower_p", 1.8);
-  setGround(38, 14, "grass_flower_p", 1.8);
+  // 4d. Peaceful Eastern Starlight Overlook (`altar` open-air stargazing clearing — zero crowded building!)
+  fillRectGround(31, 10, 4, 3, () => "altar_stone", 1.15);
+  setGround(31, 10, "grass_flower_p", 1.8);
+  setGround(34, 10, "grass_flower_p", 1.8);
+  setGround(31, 12, "grass_flower_p", 1.8);
+  setGround(34, 12, "grass_flower_p", 1.8);
 
-  // 4e. North-East Link from Library down to East Avenue / Altar
-  fillRectGround(29, 8, 2, 5, pickCobble, 1.0);
-
-  // 4f. South Welcome Promenade (Plaza → Trophy Pavilion → Town Gate Arch → South Entry)
+  // 4e. South Welcome Promenade (Plaza → South Entry Gate Arch)
   fillRectGround(18, 17, 3, 9, pickCobble, 1.0);
-  // South Plaza Boulevard (connects Airship Dock ↔ South Promenade ↔ Trophy Pavilion ↔ Cottages)
-  fillRectGround(10, 19, 17, 2, pickCobble, 1.0);
-  // Vertical lane between Trophy Pavilion (x=21..25) & Cottages (x=28..38)
-  fillRectGround(26, 14, 2, 7, pickCobble, 1.0);
-  // Residence Lane (in front of both Cozy Cottages: x=26..37, y=20..21)
-  fillRectGround(26, 20, 12, 2, pickCobble, 1.0);
+  // South Cross-Path (connects Airship Dock ↔ South Promenade ↔ Trophy Pavilion)
+  fillRectGround(11, 19, 16, 2, pickCobble, 1.0);
+  // Trophy Pavilion open sunlit viewing apron (x=22..26, y=19)
+  fillRectGround(22, 19, 5, 1, pickPlaza, 1.0);
 
-  // 4g. Warm Honey-Wood Decks (Outdoor Cafe Terrace + Airship Pier Boardwalk)
-  // Outdoor Cafe Terrace right next to Starlight Tavern (x=10..14, y=11..14)
-  fillRectGround(10, 11, 5, 4, pickWoodDeck, 1.25);
-  // Airship Dock Boarding Pier (x=8..11, y=18..21 — pier extends right over cove water!)
-  fillRectGround(8, 18, 4, 3, pickWoodDeck, 1.25);
-  // Pier boardwalk deck under dock approach (re-open walkway at x=9..11, y=18..20)
+  // 4f. Warm Honey-Wood Decks (Outdoor Cafe Terrace + Airship Pier Boardwalk)
+  // Clean Outdoor Cafe Terrace right next to Starlight Tavern (x=9..12, y=11..14)
+  fillRectGround(9, 11, 4, 4, pickWoodDeck, 1.25);
+  // Airship Dock Boarding Pier (x=9..11, y=18..20 — extends over cove shore!)
   for (let ty = 18; ty <= 20; ty++) {
     for (let tx = 9; tx <= 11; tx++) {
       collision[idx(tx, ty)] = 0;
@@ -457,8 +446,6 @@ function buildTownMap(): TownMapSpec {
       setGround(tx, ty, pickWoodDeck(tx, ty), 1.25);
     }
   }
-  // Trophy Pavilion open sunlit viewing apron (x=21..25, y=19)
-  fillRectGround(21, 19, 5, 1, pickPlaza, 1.0);
 
   // 5. Organic Grass-Over-Cobble Edge Overlays (soft rounded Stardew road transitions!)
   const isStoneRoad = (tx: number, ty: number): boolean => {
@@ -473,7 +460,6 @@ function buildTownMap(): TownMapSpec {
   for (let ty = 1; ty < rows - 1; ty++) {
     for (let tx = 1; tx < cols - 1; tx++) {
       if (!isStoneRoad(tx, ty) || overlay[idx(tx, ty)]) continue;
-      // Add subtle grass fringe when bordered on north or south by meadow grass
       if (isGrassTile(tx, ty - 1)) {
         setOverlay(tx, ty, "edge_grass_n");
       } else if (isGrassTile(tx, ty + 1)) {
@@ -486,28 +472,20 @@ function buildTownMap(): TownMapSpec {
     }
   }
 
-  // 6. Charming Garden Flowerbeds, Deck Trims, Lily Pads, Stepping Stones & Fallen Sakura Petals
+  // 6. Subtle Garden Accents: 4 Corner Flowerbeds, Deck Trims, Lily Pads, Stepping Stones & Fallen Sakura Petals
   const flowerSpots: Array<[number, number, string]> = [
     [14, 9, "flowerbed_red"],
     [25, 9, "flowerbed_gold"],
-    [14, 17, "flowerbed_red"],
-    [15, 17, "flowerbed_gold"],
     [16, 17, "flowerbed_red"],
-    [22, 22, "flowerbed_gold"],
-    [23, 22, "flowerbed_red"],
-    [29, 22, "flowerbed_red"],
-    [30, 22, "flowerbed_gold"],
-    [34, 22, "flowerbed_gold"],
-    [35, 22, "flowerbed_red"],
-    [3, 15, "flowerbed_gold"],
+    [31, 21, "flowerbed_gold"],
   ];
   for (const [tx, ty, tile] of flowerSpots) {
     setGround(tx, ty, "garden_soil", 1.8);
     setOverlay(tx, ty, tile);
   }
 
-  // Warm honey-wood deck railing trims framing Cafe Terrace (all 5 cols) & Airship Pier (top & bottom!)
-  for (let tx = 10; tx <= 14; tx++) {
+  // Warm honey-wood deck railing trims framing Cafe Terrace & Airship Pier
+  for (let tx = 9; tx <= 12; tx++) {
     setOverlay(tx, 11, "wood_deck_trim_n");
     setOverlay(tx, 14, "wood_deck_trim_s");
   }
@@ -517,45 +495,34 @@ function buildTownMap(): TownMapSpec {
   }
 
   // Serene Starlight Cove floating lily pads
-  for (const [tx, ty] of [[2, 23], [6, 24], [10, 23], [4, 25]]) {
+  for (const [tx, ty] of [[2, 23], [6, 24], [9, 23]]) {
     setOverlay(tx, ty, "water_lily");
   }
 
-  // Sakura fallen petals around Library, Altar & Sakura Grove
+  // Gentle fallen sakura petals across the eastern observatory & blossom clearing
   const petalCoords: Array<[number, number]> = [
-    [25, 6], [32, 6], [33, 7], [34, 7], [31, 8], [32, 8],
-    [32, 9], [31, 10], [32, 14], [34, 14], [36, 14], [37, 13],
-    [25, 10], [26, 10], [38, 12], [33, 15],
+    [25, 4], [26, 5], [34, 6], [35, 7], [34, 9], [35, 10],
+    [32, 13], [35, 13], [30, 11], [35, 15], [31, 18], [36, 22],
   ];
   for (const [tx, ty] of petalCoords) {
     if (!overlay[idx(tx, ty)]) setOverlay(tx, ty, "fallen_petals");
   }
 
-  // Garden stepping stones leading to hammock & meadow
+  // Airy garden stepping stones connecting Plaza → Eastern Overlook → Cozy Cottage Garden
   for (const [tx, ty] of [
-    [33, 16], [33, 17], [33, 18], [33, 19],
-    [22, 23], [23, 23], [24, 23],
-    [13, 18], [14, 18],
+    [26, 12], [28, 12], [30, 12],
+    [30, 9],
+    [28, 20], [30, 21], [32, 21], [34, 21],
   ]) {
-    setOverlay(tx, ty, "stepping_stones");
+    if (!overlay[idx(tx, ty)]) setOverlay(tx, ty, "stepping_stones");
   }
 
-  // Cozy cottage wooden fences framing south residential garden (clean gap around trees & garden path!)
-  for (const tx of [28, 29, 30, 32, 33, 34, 35]) {
-    setOverlay(tx, 23, "fence_h");
-    setSolid(tx, 23);
-  }
-  // Low decorative boxwood hedges along Guild Hall & Library northern lawn
-  for (const tx of [23, 24, 25]) {
-    setOverlay(tx, 6, "hedge_h");
-    setSolid(tx, 6);
-  }
-
-  // 7. Landmark Buildings & Major Structures (ALL Day-1 Open!)
+  // 7. Well-Spaced Iconic Landmarks (7 major buildings + cork_board & plaza fountain — generous sunlit meadow!)
   const buildings: TownBuildingPlacement[] = [
     {
       id: "guild_hall",
       label: "织星公会大厅",
+      hoverTag: "🏛️ 公会大厅 · 战略疆域图",
       zone: "guild_board",
       sprite: "guild_hall",
       tileX: 16,
@@ -567,16 +534,17 @@ function buildTownMap(): TownMapSpec {
       roofSplitY: 42,
       doorTile: { tx: 19, ty: 7 },
       interactive: true,
-      action: "open_board",
+      action: "open_territory",
       lights: [
         { x: 16 * T + 22, y: 2 * T + 54, radius: 34, color: TOWN_PALETTE.glowWarm, intensity: 0.9, kind: "window" },
         { x: 16 * T + 90, y: 2 * T + 54, radius: 34, color: TOWN_PALETTE.glowWarm, intensity: 0.9, kind: "window" },
-        { x: 16 * T + 56, y: 2 * T + 66, radius: 42, color: TOWN_PALETTE.glowAmber, intensity: 0.85, kind: "lantern" },
+        { x: 16 * T + 56, y: 2 * T + 66, radius: 44, color: TOWN_PALETTE.glowAmber, intensity: 0.85, kind: "lantern" },
       ],
     },
     {
       id: "cork_board",
       label: "公会软木公告板",
+      hoverTag: "📋 公告板 · 发布委托",
       zone: "guild_board",
       sprite: "cork_board",
       tileX: 13,
@@ -595,69 +563,73 @@ function buildTownMap(): TownMapSpec {
     },
     {
       id: "workshop",
-      label: "匠心工坊",
+      label: "极客工坊",
+      hoverTag: "⚒️ 极客工坊 · 查看工位",
       zone: "workshop",
       sprite: "workshop",
-      tileX: 4,
+      tileX: 3,
       tileY: 2,
       tileW: 6,
       tileH: 5,
-      footprint: { x: 4, y: 4, w: 6, h: 3 },
+      footprint: { x: 3, y: 4, w: 6, h: 3 },
       footY: 7 * T,
       roofSplitY: 38,
-      doorTile: { tx: 7, ty: 7 },
+      doorTile: { tx: 6, ty: 7 },
       interactive: true,
       action: "open_workshop",
       lights: [
-        { x: 4 * T + 24, y: 2 * T + 54, radius: 36, color: TOWN_PALETTE.crystalGlow, intensity: 0.75, kind: "window" },
-        { x: 4 * T + 74, y: 2 * T + 54, radius: 34, color: TOWN_PALETTE.glowAmber, intensity: 0.9, kind: "hearth" },
+        { x: 3 * T + 24, y: 2 * T + 54, radius: 36, color: TOWN_PALETTE.crystalGlow, intensity: 0.75, kind: "window" },
+        { x: 3 * T + 74, y: 2 * T + 54, radius: 34, color: TOWN_PALETTE.glowAmber, intensity: 0.9, kind: "hearth" },
       ],
     },
     {
       id: "library",
-      label: "星忆图书馆",
+      label: "观星穹顶图书馆",
+      hoverTag: "🔭 观星穹顶 · 群星星图",
       zone: "library",
       sprite: "library",
-      tileX: 26,
+      tileX: 28,
       tileY: 2,
       tileW: 6,
       tileH: 5,
-      footprint: { x: 26, y: 4, w: 6, h: 3 },
+      footprint: { x: 28, y: 4, w: 6, h: 3 },
       footY: 7 * T,
       roofSplitY: 42,
-      doorTile: { tx: 29, ty: 7 },
+      doorTile: { tx: 30, ty: 7 },
       interactive: true,
-      action: "open_library",
+      action: "open_star_map",
       lights: [
-        { x: 26 * T + 48, y: 2 * T + 18, radius: 32, color: TOWN_PALETTE.crystalGlow, intensity: 0.7, kind: "crystal" },
-        { x: 26 * T + 22, y: 2 * T + 54, radius: 32, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "window" },
-        { x: 26 * T + 74, y: 2 * T + 54, radius: 32, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "window" },
+        { x: 28 * T + 48, y: 2 * T + 18, radius: 34, color: TOWN_PALETTE.crystalGlow, intensity: 0.78, kind: "crystal" },
+        { x: 28 * T + 22, y: 2 * T + 54, radius: 32, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "window" },
+        { x: 28 * T + 74, y: 2 * T + 54, radius: 32, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "window" },
       ],
     },
     {
       id: "tavern",
       label: "星辉酒馆",
+      hoverTag: "🍺 星辉酒馆 · 话题与日志",
       zone: "tavern",
       sprite: "tavern",
-      tileX: 4,
+      tileX: 3,
       tileY: 10,
       tileW: 6,
       tileH: 5,
-      footprint: { x: 4, y: 12, w: 6, h: 3 },
+      footprint: { x: 3, y: 12, w: 6, h: 3 },
       footY: 15 * T,
       roofSplitY: 40,
-      doorTile: { tx: 7, ty: 15 },
+      doorTile: { tx: 6, ty: 15 },
       interactive: true,
       action: "open_tavern",
       lights: [
-        { x: 4 * T + 22, y: 10 * T + 56, radius: 38, color: TOWN_PALETTE.glowAmber, intensity: 0.95, kind: "window" },
-        { x: 4 * T + 74, y: 10 * T + 56, radius: 38, color: TOWN_PALETTE.glowAmber, intensity: 0.95, kind: "window" },
-        { x: 4 * T + 88, y: 10 * T + 48, radius: 32, color: TOWN_PALETTE.glowWarm, intensity: 0.9, kind: "lantern" },
+        { x: 3 * T + 22, y: 10 * T + 56, radius: 38, color: TOWN_PALETTE.glowAmber, intensity: 0.95, kind: "window" },
+        { x: 3 * T + 74, y: 10 * T + 56, radius: 38, color: TOWN_PALETTE.glowAmber, intensity: 0.95, kind: "window" },
+        { x: 3 * T + 88, y: 10 * T + 48, radius: 34, color: TOWN_PALETTE.glowWarm, intensity: 0.9, kind: "lantern" },
       ],
     },
     {
       id: "fountain",
       label: "中心喷泉广场",
+      hoverTag: "⛲ 中心喷泉广场",
       zone: "plaza",
       sprite: "fountain",
       tileX: 18,
@@ -675,47 +647,30 @@ function buildTownMap(): TownMapSpec {
       ],
     },
     {
-      id: "summon_altar",
-      label: "星陨召唤祭坛",
-      zone: "altar",
-      sprite: "summon_altar",
-      tileX: 33,
-      tileY: 9,
-      tileW: 5,
-      tileH: 4,
-      footprint: { x: 34, y: 10, w: 3, h: 2 },
-      footY: 13 * T - 4,
-      roofSplitY: 20,
-      doorTile: { tx: 35, ty: 13 },
-      interactive: true,
-      action: "open_summon",
-      lights: [
-        { x: 33 * T + 40, y: 9 * T + 32, radius: 54, color: TOWN_PALETTE.crystalGlow, intensity: 0.9, kind: "crystal" },
-      ],
-    },
-    {
       id: "trophy_pavilion",
-      label: "镇史纪念陈列亭",
+      label: "镇史陈列架",
+      hoverTag: "🏆 镇史陈列架",
       zone: "trophy_shelf",
       sprite: "trophy_pavilion",
-      tileX: 21,
+      tileX: 22,
       tileY: 16,
       tileW: 5,
       tileH: 3,
-      footprint: { x: 21, y: 17, w: 5, h: 2 },
+      footprint: { x: 22, y: 17, w: 5, h: 2 },
       footY: 19 * T - 1,
       roofSplitY: 16,
-      doorTile: { tx: 23, ty: 19 },
+      doorTile: { tx: 24, ty: 19 },
       interactive: true,
       action: "open_trophies",
       lights: [
-        { x: 21 * T + 20, y: 16 * T + 24, radius: 32, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "lantern" },
-        { x: 21 * T + 60, y: 16 * T + 24, radius: 32, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "lantern" },
+        { x: 22 * T + 20, y: 16 * T + 24, radius: 32, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "lantern" },
+        { x: 22 * T + 60, y: 16 * T + 24, radius: 32, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "lantern" },
       ],
     },
     {
       id: "airship_dock",
-      label: "远征飞艇港",
+      label: "远征港",
+      hoverTag: "⛵ 远征港 · 招募/出征",
       zone: "gate",
       sprite: "airship_dock",
       tileX: 2,
@@ -735,42 +690,23 @@ function buildTownMap(): TownMapSpec {
     },
     {
       id: "cottage_warm",
-      label: "暖瓦民居",
+      label: "温馨民居",
+      hoverTag: "🏡 温馨民居 · 市民休憩",
       zone: "residence",
       sprite: "cottage_warm",
-      tileX: 28,
-      tileY: 16,
+      tileX: 32,
+      tileY: 17,
       tileW: 5,
       tileH: 4,
-      footprint: { x: 28, y: 18, w: 5, h: 2 },
-      footY: 20 * T,
+      footprint: { x: 32, y: 19, w: 5, h: 2 },
+      footY: 21 * T,
       roofSplitY: 32,
-      doorTile: { tx: 30, ty: 20 },
+      doorTile: { tx: 34, ty: 21 },
       interactive: true,
       action: "inspect_zone",
       lights: [
-        { x: 28 * T + 20, y: 16 * T + 46, radius: 30, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "window" },
-        { x: 28 * T + 60, y: 16 * T + 46, radius: 30, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "window" },
-      ],
-    },
-    {
-      id: "cottage_sage",
-      label: "青苔小屋",
-      zone: "residence",
-      sprite: "cottage_sage",
-      tileX: 34,
-      tileY: 16,
-      tileW: 5,
-      tileH: 4,
-      footprint: { x: 34, y: 18, w: 5, h: 2 },
-      footY: 20 * T,
-      roofSplitY: 32,
-      doorTile: { tx: 36, ty: 20 },
-      interactive: true,
-      action: "inspect_zone",
-      lights: [
-        { x: 34 * T + 20, y: 16 * T + 46, radius: 30, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "window" },
-        { x: 34 * T + 60, y: 16 * T + 46, radius: 30, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "window" },
+        { x: 32 * T + 20, y: 17 * T + 46, radius: 32, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "window" },
+        { x: 32 * T + 60, y: 17 * T + 46, radius: 32, color: TOWN_PALETTE.glowWarm, intensity: 0.85, kind: "window" },
       ],
     },
   ];
@@ -784,129 +720,57 @@ function buildTownMap(): TownMapSpec {
     }
   }
 
-  // 8. Y-Sorted Props: Trees, Streetlamps, Outdoor Cafe Tables, Benches, Town Arch, Workshop Gear
+  // 8. Intentional, Well-Spaced Y-Sorted Props (20 curated accents — >60% less clutter!)
   const props: TownPropPlacement[] = [
-    // Northern Forest & Sakura Ridge (framing the top of the valley)
-    { id: "tree_n1", sprite: "oak_tree", x: 1 * T, y: 0 * T, footY: 3 * T - 2, solidTiles: [{ tx: 2, ty: 2 }] },
-    { id: "tree_n2", sprite: "pine_tree", x: 10 * T, y: 0 * T + 2, footY: 3 * T - 2, solidTiles: [{ tx: 11, ty: 2 }] },
-    { id: "tree_n3", sprite: "oak_tree", x: 13 * T - 4, y: 0 * T, footY: 3 * T - 2, solidTiles: [{ tx: 14, ty: 2 }] },
-    { id: "tree_n4", sprite: "sakura_tree", x: 23 * T, y: 0 * T, footY: 3 * T - 2, solidTiles: [{ tx: 24, ty: 2 }] },
-    { id: "tree_n5", sprite: "sakura_tree", x: 32 * T + 4, y: 0 * T + 4, footY: 3 * T + 2, solidTiles: [{ tx: 33, ty: 2 }] },
-    { id: "tree_n6", sprite: "oak_tree", x: 36 * T, y: 0 * T + 2, footY: 3 * T, solidTiles: [{ tx: 37, ty: 2 }] },
-    { id: "tree_w1", sprite: "oak_tree", x: 1 * T, y: 4 * T, footY: 7 * T - 2, solidTiles: [{ tx: 2, ty: 6 }] },
-    { id: "tree_w2", sprite: "pine_tree", x: 1 * T + 2, y: 9 * T, footY: 12 * T - 2, solidTiles: [{ tx: 2, ty: 11 }] },
-    { id: "tree_w3", sprite: "oak_tree", x: 1 * T, y: 13 * T, footY: 16 * T - 2, solidTiles: [{ tx: 2, ty: 15 }] },
+    // Airy perimeter framing trees (northern ridge, eastern blossom clearing, lakeside meadow)
+    { id: "tree_nw", sprite: "oak_tree", x: 1 * T, y: 0 * T, footY: 3 * T - 2, solidTiles: [{ tx: 2, ty: 2 }] },
+    { id: "tree_n_l", sprite: "pine_tree", x: 10 * T, y: 0 * T + 2, footY: 3 * T - 2, solidTiles: [{ tx: 11, ty: 2 }] },
+    { id: "tree_n_r", sprite: "sakura_tree", x: 24 * T, y: 0 * T, footY: 3 * T - 2, solidTiles: [{ tx: 25, ty: 2 }] },
+    { id: "tree_ne", sprite: "sakura_tree", x: 35 * T, y: 0 * T + 4, footY: 3 * T + 2, solidTiles: [{ tx: 36, ty: 2 }] },
+    { id: "tree_w1", sprite: "oak_tree", x: 0 * T + 8, y: 6 * T, footY: 9 * T - 2, solidTiles: [{ tx: 1, ty: 8 }] },
+    { id: "tree_e1", sprite: "sakura_tree", x: 36 * T, y: 6 * T, footY: 9 * T - 2, solidTiles: [{ tx: 37, ty: 8 }] },
+    { id: "tree_e2", sprite: "sakura_tree", x: 36 * T + 4, y: 12 * T, footY: 15 * T - 2, solidTiles: [{ tx: 37, ty: 14 }] },
+    { id: "tree_s_l", sprite: "oak_tree", x: 14 * T, y: 21 * T + 4, footY: 24 * T + 2, solidTiles: [{ tx: 15, ty: 23 }] },
+    { id: "tree_s_r", sprite: "sakura_tree", x: 37 * T, y: 21 * T, footY: 24 * T - 2, solidTiles: [{ tx: 38, ty: 23 }] },
 
-    // Eastern Sakura Sanctuary framing Starfall Summon Altar
-    { id: "sakura_e1", sprite: "sakura_tree", x: 32 * T, y: 5 * T, footY: 8 * T - 2, solidTiles: [{ tx: 33, ty: 7 }] },
-    { id: "sakura_e2", sprite: "sakura_tree", x: 36 * T + 4, y: 5 * T + 2, footY: 8 * T, solidTiles: [{ tx: 37, ty: 7 }] },
-    { id: "sakura_e3", sprite: "sakura_tree", x: 36 * T + 4, y: 12 * T + 4, footY: 15 * T + 2, solidTiles: [{ tx: 37, ty: 14 }] },
-    { id: "sakura_e4", sprite: "sakura_tree", x: 29 * T + 8, y: 12 * T + 8, footY: 15 * T + 6, solidTiles: [{ tx: 30, ty: 15 }] },
-
-    // Southern Meadow & Cove Framing Trees (zero fence overlap!)
-    { id: "tree_s1", sprite: "oak_tree", x: 14 * T, y: 21 * T + 4, footY: 24 * T + 2, solidTiles: [{ tx: 15, ty: 23 }] },
-    { id: "tree_s2", sprite: "sakura_tree", x: 21 * T + 8, y: 22 * T, footY: 25 * T - 2, solidTiles: [{ tx: 22, ty: 24 }] },
-    { id: "tree_s3", sprite: "oak_tree", x: 25 * T, y: 21 * T + 6, footY: 24 * T + 4, solidTiles: [{ tx: 26, ty: 24 }] },
-    { id: "tree_s4", sprite: "oak_tree", x: 36 * T + 6, y: 21 * T + 4, footY: 24 * T + 2, solidTiles: [{ tx: 37, ty: 23 }] },
-
-    // Warm Wrought-Iron Streetlamps (illuminating every major intersection at dusk/night!)
+    // Four tasteful wrought-iron streetlamps for cozy dusk/night pools
     {
       id: "lamp_plaza_nw", sprite: "streetlamp", x: 15 * T, y: 8 * T, footY: 10 * T - 2,
       solidTiles: [{ tx: 15, ty: 9 }],
-      light: { x: 15 * T + 8, y: 8 * T + 8, radius: 46, color: TOWN_PALETTE.glowWarm, intensity: 0.95, kind: "lantern" },
+      light: { x: 15 * T + 8, y: 8 * T + 8, radius: 52, color: TOWN_PALETTE.glowWarm, intensity: 0.95, kind: "lantern" },
     },
     {
       id: "lamp_plaza_ne", sprite: "streetlamp", x: 24 * T, y: 8 * T, footY: 10 * T - 2,
       solidTiles: [{ tx: 24, ty: 9 }],
-      light: { x: 24 * T + 8, y: 8 * T + 8, radius: 46, color: TOWN_PALETTE.glowWarm, intensity: 0.95, kind: "lantern" },
+      light: { x: 24 * T + 8, y: 8 * T + 8, radius: 52, color: TOWN_PALETTE.glowWarm, intensity: 0.95, kind: "lantern" },
     },
     {
       id: "lamp_plaza_sw", sprite: "streetlamp", x: 15 * T, y: 15 * T, footY: 17 * T - 2,
       solidTiles: [{ tx: 15, ty: 16 }],
-      light: { x: 15 * T + 8, y: 15 * T + 8, radius: 46, color: TOWN_PALETTE.glowWarm, intensity: 0.95, kind: "lantern" },
-    },
-    {
-      id: "lamp_plaza_se", sprite: "streetlamp", x: 25 * T, y: 13 * T, footY: 15 * T - 2,
-      solidTiles: [{ tx: 25, ty: 14 }],
-      light: { x: 25 * T + 8, y: 13 * T + 8, radius: 46, color: TOWN_PALETTE.glowWarm, intensity: 0.95, kind: "lantern" },
-    },
-    {
-      id: "lamp_cafe", sprite: "streetlamp", x: 14 * T, y: 10 * T, footY: 12 * T - 2,
-      solidTiles: [{ tx: 14, ty: 11 }],
-      light: { x: 14 * T + 8, y: 10 * T + 8, radius: 44, color: TOWN_PALETTE.glowAmber, intensity: 0.95, kind: "lantern" },
-    },
-    {
-      id: "lamp_workshop", sprite: "streetlamp", x: 9 * T, y: 6 * T, footY: 8 * T - 2,
-      light: { x: 9 * T + 8, y: 6 * T + 8, radius: 42, color: TOWN_PALETTE.glowWarm, intensity: 0.9, kind: "lantern" },
-    },
-    {
-      id: "lamp_library", sprite: "streetlamp", x: 25 * T, y: 6 * T, footY: 8 * T - 2,
-      light: { x: 25 * T + 8, y: 6 * T + 8, radius: 42, color: TOWN_PALETTE.glowWarm, intensity: 0.9, kind: "lantern" },
-    },
-    {
-      id: "lamp_altar", sprite: "streetlamp", x: 31 * T, y: 11 * T, footY: 13 * T - 2,
-      solidTiles: [{ tx: 31, ty: 12 }],
-      light: { x: 31 * T + 8, y: 11 * T + 8, radius: 42, color: TOWN_PALETTE.crystalGlow, intensity: 0.85, kind: "crystal" },
+      light: { x: 15 * T + 8, y: 15 * T + 8, radius: 50, color: TOWN_PALETTE.glowWarm, intensity: 0.95, kind: "lantern" },
     },
     {
       id: "lamp_dock", sprite: "streetlamp", x: 12 * T, y: 17 * T, footY: 19 * T - 2,
       solidTiles: [{ tx: 12, ty: 18 }],
-      light: { x: 12 * T + 8, y: 17 * T + 8, radius: 46, color: TOWN_PALETTE.glowWarm, intensity: 0.95, kind: "lantern" },
-    },
-    {
-      id: "lamp_residence", sprite: "streetlamp", x: 33 * T, y: 19 * T, footY: 21 * T - 2,
-      solidTiles: [{ tx: 33, ty: 20 }],
-      light: { x: 33 * T + 8, y: 19 * T + 8, radius: 44, color: TOWN_PALETTE.glowWarm, intensity: 0.9, kind: "lantern" },
+      light: { x: 12 * T + 8, y: 17 * T + 8, radius: 48, color: TOWN_PALETTE.glowWarm, intensity: 0.95, kind: "lantern" },
     },
 
-    // Outdoor Cafe Patio Tables (Starlight Tavern Terrace: x=10..14, y=11..14)
+    // Two tidy outdoor cafe tables on the Tavern wooden terrace (x=9..12, y=11..14)
     { id: "cafe_table_1", sprite: "cafe_table", x: 10 * T + 4, y: 11 * T + 2, footY: 12 * T + 9, solidTiles: [{ tx: 11, ty: 11 }] },
-    { id: "cafe_table_2", sprite: "cafe_table", x: 12 * T + 4, y: 12 * T + 6, footY: 13 * T + 13, solidTiles: [{ tx: 13, ty: 13 }] },
-    { id: "cafe_table_3", sprite: "cafe_table", x: 10 * T + 4, y: 13 * T + 4, footY: 14 * T + 11, solidTiles: [{ tx: 11, ty: 13 }] },
-    { id: "tavern_barrels", sprite: "barrel_pair", x: 3 * T + 12, y: 13 * T + 6, footY: 14 * T + 14, solidTiles: [{ tx: 3, ty: 14 }] },
+    { id: "cafe_table_2", sprite: "cafe_table", x: 10 * T + 4, y: 13 * T + 2, footY: 14 * T + 9, solidTiles: [{ tx: 11, ty: 13 }] },
 
-    // Central Plaza Park Benches & Stone Planters (both side benches face inward toward Fountain!)
+    // Two clean Plaza benches flanking the central fountain
     { id: "bench_plaza_n", sprite: "bench_h", x: 18 * T + 8, y: 9 * T + 4, footY: 10 * T + 3 },
     { id: "bench_plaza_s", sprite: "bench_h", x: 18 * T + 8, y: 15 * T + 2, footY: 16 * T + 1 },
-    { id: "bench_plaza_w", sprite: "bench_v_r", x: 16 * T + 2, y: 11 * T + 8, footY: 13 * T + 2 },
-    { id: "bench_plaza_e", sprite: "bench_v", x: 22 * T + 12, y: 11 * T + 8, footY: 13 * T + 2 },
-    { id: "planter_plaza_nw", sprite: "flower_planter", x: 16 * T, y: 9 * T + 4, footY: 10 * T + 2 },
-    { id: "planter_plaza_ne", sprite: "flower_planter", x: 22 * T, y: 9 * T + 4, footY: 10 * T + 2 },
 
-    // Library Quiet Reading Bench
-    { id: "bench_library", sprite: "bench_h", x: 26 * T + 4, y: 8 * T + 4, footY: 9 * T + 3 },
-
-    // Workshop Outdoor Maker Yard
-    { id: "workshop_bench", sprite: "workbench", x: 10 * T + 4, y: 5 * T + 4, footY: 6 * T + 8, solidTiles: [{ tx: 10, ty: 5 }, { tx: 11, ty: 5 }] },
-    { id: "workshop_crates", sprite: "crates", x: 3 * T + 4, y: 5 * T + 6, footY: 6 * T + 10, solidTiles: [{ tx: 3, ty: 6 }] },
-
-    // Airship Dock Expedition Cargo & Signpost
-    { id: "dock_crates", sprite: "crates", x: 9 * T + 4, y: 16 * T + 12, footY: 18 * T - 2, solidTiles: [{ tx: 9, ty: 17 }] },
-    { id: "signpost_south", sprite: "signpost", x: 17 * T, y: 17 * T + 6, footY: 18 * T + 12, solidTiles: [{ tx: 17, ty: 18 }] },
-
-    // Postman Mailbox on Plaza South Promenade & Cottage Mailboxes
-    { id: "mailbox_plaza", sprite: "mailbox", x: 16 * T + 2, y: 14 * T + 6, footY: 15 * T + 12, solidTiles: [{ tx: 16, ty: 15 }] },
-    { id: "mailbox_cottage1", sprite: "mailbox", x: 28 * T + 2, y: 19 * T + 4, footY: 20 * T + 10 },
-    { id: "mailbox_cottage2", sprite: "mailbox", x: 34 * T + 2, y: 19 * T + 4, footY: 20 * T + 10 },
-
-    // Residence Cozy Garden Hammock & Bench (cleanly clear of flowerbeds)
-    { id: "hammock_res", sprite: "hammock", x: 31 * T + 4, y: 21 * T + 4, footY: 22 * T + 8 },
-    { id: "bench_res", sprite: "bench_h", x: 27 * T + 6, y: 20 * T + 10, footY: 21 * T + 9 },
-
-    // Southern Town Gate Welcome Arch (walkable underneath at x=18..20!)
+    // Tidy Workshop outdoor bench, SE blossom hammock & Southern Town Gate Arch
+    { id: "workshop_bench", sprite: "workbench", x: 9 * T + 4, y: 5 * T + 4, footY: 6 * T + 8, solidTiles: [{ tx: 9, ty: 5 }, { tx: 10, ty: 5 }] },
+    { id: "hammock_res", sprite: "hammock", x: 28 * T + 8, y: 19 * T + 8, footY: 20 * T + 12 },
     {
       id: "town_welcome_arch", sprite: "town_arch", x: 17 * T + 8, y: 21 * T + 4, footY: 23 * T + 6,
       solidTiles: [{ tx: 17, ty: 23 }, { tx: 21, ty: 23 }],
-      light: { x: 19 * T + 8, y: 22 * T, radius: 48, color: TOWN_PALETTE.glowWarm, intensity: 0.9, kind: "lantern" },
+      light: { x: 19 * T + 8, y: 22 * T, radius: 50, color: TOWN_PALETTE.glowWarm, intensity: 0.9, kind: "lantern" },
     },
-
-    // Scattered Blooming Bushes for Rich Stardew Lushness
-    { id: "bush_1", sprite: "bush_flower", x: 12 * T, y: 5 * T + 4, footY: 6 * T + 2 },
-    { id: "bush_2", sprite: "bush_flower", x: 23 * T + 4, y: 5 * T + 4, footY: 6 * T + 2 },
-    { id: "bush_3", sprite: "bush_flower", x: 32 * T + 4, y: 14 * T + 2, footY: 15 * T },
-    { id: "bush_4", sprite: "bush_flower", x: 27 * T, y: 17 * T + 4, footY: 18 * T + 2 },
-    { id: "bush_5", sprite: "bush_flower", x: 13 * T + 2, y: 16 * T + 4, footY: 17 * T + 2 },
-    { id: "bush_6", sprite: "bush_flower", x: 17 * T, y: 20 * T + 4, footY: 21 * T + 2 },
   ];
 
   for (const p of props) {
@@ -915,10 +779,8 @@ function buildTownMap(): TownMapSpec {
     }
   }
 
-  // 9. Eight Exact Work-to-Town Trophy Pedestals on the Trophy Display Pavilion (x=21..25, y=16..18)
-  // Pavilion world top-left: (21*16 = 336, 16*16 = 256), size 80×48 px.
-  // Two sunlit red-velvet display tiers: 4 pedestals on upper tier (y+28), 4 on lower tier (y+43) — zero overlap!
-  const pavX = 21 * T;
+  // 9. Eight Exact Work-to-Town Trophy Pedestals on the Trophy Display Pavilion (x=22..26, y=16..18)
+  const pavX = 22 * T;
   const pavY = 16 * T;
   const trophyPedestals: TownTrophyPedestal[] = [
     { index: 0, x: pavX + 13, y: pavY + 28, zone: "trophy_shelf" },
@@ -931,16 +793,16 @@ function buildTownMap(): TownMapSpec {
     { index: 7, x: pavX + 67, y: pavY + 43, zone: "trophy_shelf" },
   ];
 
-  // 10. Semantic Zone Regions
+  // 10. Semantic Zone Regions (all 9 TownZoneId entries mapped cleanly)
   fillZone(12, 2, 12, 7, "guild_board");
-  fillZone(3, 2, 9, 7, "workshop");
-  fillZone(25, 2, 8, 7, "library");
-  fillZone(3, 10, 12, 6, "tavern");
+  fillZone(2, 2, 10, 7, "workshop");
+  fillZone(27, 2, 8, 7, "library");
+  fillZone(2, 10, 12, 6, "tavern");
   fillZone(15, 9, 10, 8, "plaza");
-  fillZone(32, 8, 7, 7, "altar");
-  fillZone(21, 16, 5, 4, "trophy_shelf");
+  fillZone(29, 9, 7, 6, "altar");
+  fillZone(22, 16, 5, 4, "trophy_shelf");
   fillZone(2, 16, 11, 6, "gate");
-  fillZone(27, 16, 12, 7, "residence");
+  fillZone(28, 17, 10, 6, "residence");
 
   // 11. Semantic Activity Slots (ALL guaranteed walkable for A* & AnchorReservationRegistry!)
   const slotList: TownSlotAnchor[] = [
@@ -956,22 +818,19 @@ function buildTownMap(): TownMapSpec {
     { id: "guild_chat_2", zone: "guild_board", tx: 20, ty: 8, facing: "left", activityHint: "chat_pair" },
 
     // Starlight Tavern & Outdoor Cafe Terrace (`tavern`)
-    { id: "tavern_bar_1", zone: "tavern", tx: 9, ty: 15, facing: "right", activityHint: "idle" },
-    { id: "tavern_door_1", zone: "tavern", tx: 7, ty: 15, facing: "down", activityHint: "sit_coffee", indoor: true },
+    { id: "tavern_bar_1", zone: "tavern", tx: 8, ty: 15, facing: "down", activityHint: "idle" },
+    { id: "tavern_door_1", zone: "tavern", tx: 6, ty: 15, facing: "down", activityHint: "sit_coffee", indoor: true },
     { id: "tavern_seat_1", zone: "tavern", tx: 10, ty: 11, facing: "right", activityHint: "sit_coffee", seatOffsetY: -2 },
     { id: "tavern_seat_2", zone: "tavern", tx: 12, ty: 11, facing: "left", activityHint: "sit_coffee", seatOffsetY: -2 },
-    { id: "tavern_seat_3", zone: "tavern", tx: 12, ty: 13, facing: "right", activityHint: "sit_coffee", seatOffsetY: -2 },
-    { id: "tavern_seat_4", zone: "tavern", tx: 14, ty: 13, facing: "left", activityHint: "sit_coffee", seatOffsetY: -2 },
-    { id: "tavern_seat_5", zone: "tavern", tx: 10, ty: 13, facing: "right", activityHint: "sit_coffee", seatOffsetY: -2 },
-    { id: "tavern_chat_1", zone: "tavern", tx: 12, ty: 15, facing: "right", activityHint: "chat_pair" },
-    { id: "tavern_chat_2", zone: "tavern", tx: 13, ty: 15, facing: "left", activityHint: "chat_pair" },
+    { id: "tavern_seat_3", zone: "tavern", tx: 10, ty: 13, facing: "right", activityHint: "sit_coffee", seatOffsetY: -2 },
+    { id: "tavern_seat_4", zone: "tavern", tx: 12, ty: 13, facing: "left", activityHint: "sit_coffee", seatOffsetY: -2 },
+    { id: "tavern_chat_1", zone: "tavern", tx: 10, ty: 15, facing: "right", activityHint: "chat_pair" },
+    { id: "tavern_chat_2", zone: "tavern", tx: 12, ty: 15, facing: "left", activityHint: "chat_pair" },
 
     // Central Fountain Plaza (`plaza`)
     { id: "plaza_post_1", zone: "plaza", tx: 17, ty: 15, facing: "down", activityHint: "idle" },
     { id: "plaza_bench_n", zone: "plaza", tx: 19, ty: 10, facing: "down", activityHint: "sit_coffee", seatOffsetY: -3 },
     { id: "plaza_bench_s", zone: "plaza", tx: 19, ty: 15, facing: "up", activityHint: "sit_coffee", seatOffsetY: -2 },
-    { id: "plaza_bench_w", zone: "plaza", tx: 17, ty: 12, facing: "right", activityHint: "idle" },
-    { id: "plaza_bench_e", zone: "plaza", tx: 22, ty: 12, facing: "left", activityHint: "idle" },
     { id: "plaza_stroll_1", zone: "plaza", tx: 17, ty: 11, facing: "down", activityHint: "chat_pair" },
     { id: "plaza_stroll_2", zone: "plaza", tx: 21, ty: 11, facing: "left", activityHint: "chat_pair" },
     { id: "plaza_stroll_3", zone: "plaza", tx: 18, ty: 14, facing: "right", activityHint: "cheer_deliver" },
@@ -980,19 +839,19 @@ function buildTownMap(): TownMapSpec {
     { id: "plaza_stroll_6", zone: "plaza", tx: 16, ty: 13, facing: "right", activityHint: "idle" },
 
     // Artisan Workshop (`workshop`)
-    { id: "workshop_door_1", zone: "workshop", tx: 7, ty: 7, facing: "down", activityHint: "work_desk", indoor: true },
-    { id: "workshop_desk_1", zone: "workshop", tx: 6, ty: 7, facing: "up", activityHint: "work_desk" },
-    { id: "workshop_desk_2", zone: "workshop", tx: 8, ty: 7, facing: "up", activityHint: "work_desk" },
-    { id: "workshop_bench_1", zone: "workshop", tx: 10, ty: 7, facing: "up", activityHint: "work_desk" },
-    { id: "workshop_bench_2", zone: "workshop", tx: 11, ty: 7, facing: "up", activityHint: "work_desk" },
-    { id: "workshop_yard_1", zone: "workshop", tx: 5, ty: 8, facing: "right", activityHint: "work_desk" },
+    { id: "workshop_door_1", zone: "workshop", tx: 6, ty: 7, facing: "down", activityHint: "work_desk", indoor: true },
+    { id: "workshop_desk_1", zone: "workshop", tx: 5, ty: 7, facing: "up", activityHint: "work_desk" },
+    { id: "workshop_desk_2", zone: "workshop", tx: 7, ty: 7, facing: "up", activityHint: "work_desk" },
+    { id: "workshop_bench_1", zone: "workshop", tx: 9, ty: 7, facing: "up", activityHint: "work_desk" },
+    { id: "workshop_bench_2", zone: "workshop", tx: 10, ty: 7, facing: "up", activityHint: "work_desk" },
+    { id: "workshop_yard_1", zone: "workshop", tx: 4, ty: 8, facing: "right", activityHint: "work_desk" },
 
-    // Starfall Memory Library (`library`)
-    { id: "library_door_1", zone: "library", tx: 29, ty: 7, facing: "down", activityHint: "read_memory", indoor: true },
-    { id: "library_read_1", zone: "library", tx: 27, ty: 8, facing: "down", activityHint: "read_memory", seatOffsetY: -2 },
-    { id: "library_read_2", zone: "library", tx: 28, ty: 7, facing: "up", activityHint: "read_memory" },
-    { id: "library_read_3", zone: "library", tx: 30, ty: 7, facing: "up", activityHint: "read_memory" },
-    { id: "library_read_4", zone: "library", tx: 31, ty: 8, facing: "left", activityHint: "read_memory" },
+    // Starfall Observatory Library (`library`)
+    { id: "library_door_1", zone: "library", tx: 30, ty: 7, facing: "down", activityHint: "read_memory", indoor: true },
+    { id: "library_read_1", zone: "library", tx: 28, ty: 8, facing: "down", activityHint: "read_memory" },
+    { id: "library_read_2", zone: "library", tx: 29, ty: 7, facing: "up", activityHint: "read_memory" },
+    { id: "library_read_3", zone: "library", tx: 31, ty: 7, facing: "up", activityHint: "read_memory" },
+    { id: "library_read_4", zone: "library", tx: 32, ty: 8, facing: "left", activityHint: "read_memory" },
 
     // Expedition Airship Dock (`gate`)
     { id: "gate_pier_1", zone: "gate", tx: 9, ty: 19, facing: "left", activityHint: "carry_depart" },
@@ -1001,12 +860,12 @@ function buildTownMap(): TownMapSpec {
     { id: "gate_pier_4", zone: "gate", tx: 10, ty: 20, facing: "up", activityHint: "idle" },
     { id: "gate_south_1", zone: "gate", tx: 19, ty: 22, facing: "up", activityHint: "carry_depart" },
 
-    // Starfall Summon Altar (`altar`)
-    { id: "altar_center_1", zone: "altar", tx: 35, ty: 13, facing: "up", activityHint: "cheer_deliver" },
-    { id: "altar_watch_1", zone: "altar", tx: 33, ty: 12, facing: "right", activityHint: "idle" },
-    { id: "altar_watch_2", zone: "altar", tx: 34, ty: 13, facing: "up", activityHint: "idle" },
-    { id: "altar_watch_3", zone: "altar", tx: 36, ty: 13, facing: "up", activityHint: "idle" },
-    { id: "altar_watch_4", zone: "altar", tx: 32, ty: 13, facing: "right", activityHint: "chat_pair" },
+    // Peaceful Eastern Starlight Overlook (`altar`)
+    { id: "altar_center_1", zone: "altar", tx: 32, ty: 11, facing: "down", activityHint: "cheer_deliver" },
+    { id: "altar_watch_1", zone: "altar", tx: 31, ty: 11, facing: "right", activityHint: "idle" },
+    { id: "altar_watch_2", zone: "altar", tx: 33, ty: 11, facing: "left", activityHint: "idle" },
+    { id: "altar_watch_3", zone: "altar", tx: 32, ty: 12, facing: "up", activityHint: "idle" },
+    { id: "altar_watch_4", zone: "altar", tx: 30, ty: 12, facing: "right", activityHint: "chat_pair" },
 
     // Trophy Display Pavilion (`trophy_shelf`)
     { id: "trophy_view_1", zone: "trophy_shelf", tx: 22, ty: 19, facing: "up", activityHint: "inspect_board" },
@@ -1014,12 +873,10 @@ function buildTownMap(): TownMapSpec {
     { id: "trophy_view_3", zone: "trophy_shelf", tx: 24, ty: 19, facing: "up", activityHint: "inspect_board" },
     { id: "trophy_view_4", zone: "trophy_shelf", tx: 25, ty: 19, facing: "up", activityHint: "idle" },
 
-    // Cozy Cottages / Residence Quarter (`residence`)
-    { id: "residence_home_1", zone: "residence", tx: 30, ty: 20, facing: "down", activityHint: "nap", indoor: true },
-    { id: "residence_home_2", zone: "residence", tx: 36, ty: 20, facing: "down", activityHint: "nap", indoor: true },
-    { id: "residence_nap_1", zone: "residence", tx: 32, ty: 21, facing: "down", activityHint: "nap", seatOffsetY: -2 },
-    { id: "residence_bench_1", zone: "residence", tx: 29, ty: 21, facing: "down", activityHint: "nap", seatOffsetY: -2 },
-    { id: "residence_stroll_1", zone: "residence", tx: 27, ty: 20, facing: "right", activityHint: "chat_pair" },
+    // Cozy Cottage & Blossom Garden (`residence`)
+    { id: "residence_home_1", zone: "residence", tx: 34, ty: 21, facing: "down", activityHint: "nap", indoor: true, capacity: 8 },
+    { id: "residence_nap_1", zone: "residence", tx: 29, ty: 20, facing: "down", activityHint: "nap", seatOffsetY: -2 },
+    { id: "residence_stroll_1", zone: "residence", tx: 32, ty: 21, facing: "right", activityHint: "chat_pair" },
     { id: "residence_stroll_2", zone: "residence", tx: 35, ty: 21, facing: "left", activityHint: "idle" },
   ];
 
@@ -1042,14 +899,14 @@ function buildTownMap(): TownMapSpec {
     bounds: { x: number; y: number; w: number; h: number };
   }> = [
     { id: "guild_board", label: "公会公告板", cx: 17.5 * T, cy: 6.5 * T, bounds: { x: 12 * T, y: 2 * T, w: 12 * T, h: 7 * T } },
-    { id: "tavern", label: "星辉酒馆", cx: 9.5 * T, cy: 13.5 * T, bounds: { x: 3 * T, y: 10 * T, w: 12 * T, h: 6 * T } },
+    { id: "tavern", label: "星辉酒馆", cx: 8.5 * T, cy: 13.5 * T, bounds: { x: 2 * T, y: 10 * T, w: 12 * T, h: 6 * T } },
     { id: "plaza", label: "中心喷泉广场", cx: 19.5 * T, cy: 12.5 * T, bounds: { x: 15 * T, y: 9 * T, w: 10 * T, h: 8 * T } },
-    { id: "workshop", label: "匠心工坊", cx: 7.5 * T, cy: 5.5 * T, bounds: { x: 3 * T, y: 2 * T, w: 9 * T, h: 7 * T } },
-    { id: "library", label: "星忆图书馆", cx: 29 * T, cy: 5.5 * T, bounds: { x: 25 * T, y: 2 * T, w: 8 * T, h: 7 * T } },
-    { id: "gate", label: "远征飞艇港", cx: 7.5 * T, cy: 19.5 * T, bounds: { x: 2 * T, y: 16 * T, w: 11 * T, h: 6 * T } },
-    { id: "altar", label: "星陨召唤祭坛", cx: 35.5 * T, cy: 11.5 * T, bounds: { x: 32 * T, y: 8 * T, w: 7 * T, h: 7 * T } },
-    { id: "trophy_shelf", label: "镇史纪念陈列亭", cx: 23.5 * T, cy: 17.8 * T, bounds: { x: 21 * T, y: 16 * T, w: 5 * T, h: 4 * T } },
-    { id: "residence", label: "温馨民居区", cx: 33 * T, cy: 19 * T, bounds: { x: 27 * T, y: 16 * T, w: 12 * T, h: 7 * T } },
+    { id: "workshop", label: "极客工坊", cx: 6.5 * T, cy: 5.5 * T, bounds: { x: 2 * T, y: 2 * T, w: 10 * T, h: 7 * T } },
+    { id: "library", label: "观星穹顶", cx: 31 * T, cy: 5.5 * T, bounds: { x: 27 * T, y: 2 * T, w: 8 * T, h: 7 * T } },
+    { id: "gate", label: "远征港", cx: 7.5 * T, cy: 19.5 * T, bounds: { x: 2 * T, y: 16 * T, w: 11 * T, h: 6 * T } },
+    { id: "altar", label: "星光观景台", cx: 32.5 * T, cy: 11.5 * T, bounds: { x: 29 * T, y: 9 * T, w: 7 * T, h: 6 * T } },
+    { id: "trophy_shelf", label: "镇史陈列架", cx: 24.5 * T, cy: 17.8 * T, bounds: { x: 22 * T, y: 16 * T, w: 5 * T, h: 4 * T } },
+    { id: "residence", label: "温馨民居区", cx: 33 * T, cy: 19.5 * T, bounds: { x: 28 * T, y: 17 * T, w: 10 * T, h: 6 * T } },
   ];
 
   const zones = {} as Record<TownZoneId, TownZoneInfo>;
@@ -1065,7 +922,17 @@ function buildTownMap(): TownMapSpec {
   }
 
   // 13. Pre-flattened World Light Sources (for L3 5-phase day/night warm glow cutouts)
-  const lights: TownLightSource[] = [];
+  const lights: TownLightSource[] = [
+    {
+      id: "starlight_overlook_glow",
+      x: 32.5 * T,
+      y: 11.5 * T,
+      radius: 46,
+      color: TOWN_PALETTE.crystalGlow,
+      intensity: 0.65,
+      kind: "crystal",
+    },
+  ];
   for (const b of buildings) {
     b.lights.forEach((l, i) => {
       lights.push({ id: `${b.id}_light_${i}`, ...l });
@@ -1083,10 +950,10 @@ function buildTownMap(): TownMapSpec {
       residentId: "resident:tavern_keeper",
       zone: "tavern",
       homeSlotId: "tavern_bar_1",
-      tx: 9,
+      tx: 8,
       ty: 15,
-      facing: "right",
-      patrolSlots: ["tavern_bar_1", "tavern_chat_1", "tavern_door_1", "tavern_chat_2"],
+      facing: "down",
+      patrolSlots: ["tavern_bar_1", "tavern_chat_1", "tavern_door_1"],
     },
     {
       residentId: "resident:guild_maid",
@@ -1128,7 +995,7 @@ function buildTownMap(): TownMapSpec {
     trophyPedestals,
     lights,
     residentAnchors,
-    defaultCamera: { x: 18.5 * T, y: 12 * T, scale: 2.0 },
+    defaultCamera: { x: 19.5 * T, y: 12.2 * T, scale: 2.0 },
     stripCamera: { y: 12.5 * T, minX: 6 * T, maxX: 33 * T },
   };
 }

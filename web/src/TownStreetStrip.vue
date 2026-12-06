@@ -87,6 +87,7 @@ async function mountEngine() {
     pickResidentLine,
     stripMode: true,
     showResidents: snapshot.value?.town?.showResidents ?? true,
+    residentMode: snapshot.value?.town?.residentMode ?? "auto",
     callbacks: {
       onSelectNpc(actor) {
         if (actor?.id) emit("select-npc", actor.id);

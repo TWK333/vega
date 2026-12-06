@@ -10,7 +10,6 @@ import {
   watch,
 } from "vue";
 import Icon from "./Icon.vue";
-import PixelAvatar from "./PixelAvatar.vue";
 import { theme } from "./theme.js";
 import { TOWN_MAP } from "../../shared/town-map";
 import { TOWN_RESIDENTS, pickResidentLine } from "../../shared/town-residents";
@@ -25,24 +24,24 @@ import {
 } from "./chibi-locomotion.js";
 import { createTownEngine } from "./town-engine.js";
 import {
+  RESIDENT_MODE_OPTIONS,
   VIVIDNESS_OPTIONS,
   formatTownHour,
-  getActivityLabel,
   getDayPhaseInfo,
-  getPixelPropsForAvatar,
   getWeatherInfo,
   getZoneLabel,
   loadTownAtlas,
 } from "./town-ui.js";
-import { loadTownPinnedIds, saveTownPinnedIds } from "./town-stage-pref.js";
 import { needsAttention } from "./task-status";
 import { taskDisplayTitle } from "./conversation.js";
+import { isImeEvent } from "./mention.js";
 
 const TownNpcDrawer = defineVaporAsyncComponent(() => import("./TownNpcDrawer.vue"));
 const TownBoardModal = defineVaporAsyncComponent(() => import("./TownBoardModal.vue"));
 const TownTavernModal = defineVaporAsyncComponent(() => import("./TownTavernModal.vue"));
 const TownChronicleModal = defineVaporAsyncComponent(() => import("./TownChronicleModal.vue"));
 const TownTrophyModal = defineVaporAsyncComponent(() => import("./TownTrophyModal.vue"));
+const TownMapModal = defineVaporAsyncComponent(() => import("./TownMapModal.vue"));
 
 const props = defineProps({
   api: Function,
@@ -50,6 +49,7 @@ const props = defineProps({
   group: Object,
   groupId: String,
   workMembers: { type: Array, default: () => [] },
+  workLoading: Boolean,
   messages: { type: Array, default: () => [] },
   avatars: Object,
   taskStatus: Object,
@@ -94,44 +94,42 @@ const townHour = ref(10);
 const townDay = ref(1);
 const dayPhase = ref("day");
 const dayCycleMs = ref(7_200_000);
-const weather = ref("sun");
+const weather = ref("partly_cloudy");
 const vividness = ref("vivid");
-const showResidents = ref(true);
+const residentMode = ref("auto"); // "auto" | "all" | "off"
 const budgetInfo = shallowRef(null);
 const savingSettings = ref(false);
 
-// HUD Popovers & Dock
+// Minimal HUD popovers & Quick-Dispatch Bar
 const alertPopoverOpen = ref(false);
 const settingsPopoverOpen = ref(false);
-const dockCollapsed = ref(false);
-const hoverInfo = shallowRef(null);
-const pinnedIds = ref([]);
+const quickDraft = ref("");
+const quickPosting = ref(false);
 
 // Active Overlay / Modal state
 const selectedNpcId = ref("");
 const drawerInitialTab = ref("chat");
 const drawerInitialDraft = ref("");
-const activeModal = ref(""); // "" | "board" | "tavern" | "chronicle" | "trophy"
+const activeModal = ref(""); // "" | "map" | "board" | "tavern" | "chronicle" | "trophy"
+const mapModalKind = ref("territory"); // "territory" | "star"
 const boardInitialTrack = ref("gold");
 const boardInitialAssignees = ref([]);
 const boardInitialPrompt = ref("");
 const tavernInitialTab = ref("topic");
-
-// Drag-to-board assignment state
-const draggingNpcId = ref("");
-const boardDropHot = ref(false);
 
 let engine = null;
 let disposed = false;
 let clockTimer = 0;
 let lastServerClockSyncAt = Date.now();
 let lastServerTownHour = 10;
-let clickTimer = 0;
 
 const groupName = computed(() => props.group?.name || snapshot.value?.groupName || "织星佣兵镇");
 const phaseInfo = computed(() => getDayPhaseInfo(dayPhase.value));
 const weatherInfo = computed(() => getWeatherInfo(weather.value));
 const clockText = computed(() => formatTownHour(townHour.value));
+const residentModeDesc = computed(
+  () => RESIDENT_MODE_OPTIONS.find((opt) => opt.id === residentMode.value)?.desc || "",
+);
 
 const mergedEmployees = computed(() => {
   const byId = new Map();
@@ -166,27 +164,16 @@ const selectedNpc = computed(() => {
   return mergedEmployees.value.find((n) => n.employeeId === selectedNpcId.value) || null;
 });
 
-const sortedDockNpcs = computed(() => {
-  const pinned = new Set(pinnedIds.value);
-  return [...mergedEmployees.value].sort((a, b) => {
-    const pa = pinned.has(a.employeeId) ? 0 : 1;
-    const pb = pinned.has(b.employeeId) ? 0 : 1;
-    if (pa !== pb) return pa - pb;
-    const rank = (n) =>
-      n.priority === "task_attention" || n.task?.needsAttention ? 0
-        : n.priority === "task_running" ? 1
-        : n.sleeping ? 3 : 2;
-    return rank(a) - rank(b) || String(a.name || "").localeCompare(String(b.name || ""));
-  });
-});
-
 const runningCount = computed(() =>
-  mergedEmployees.value.filter((n) => n.priority === "task_running" || n.priority === "task_attention").length,
-);
-const awakeIdleCount = computed(() =>
-  mergedEmployees.value.filter((n) => !n.sleeping && n.priority !== "task_running" && n.priority !== "task_attention").length,
+  mergedEmployees.value.filter(
+    (n) =>
+      n.priority === "task_running" ||
+      n.priority === "task_attention" ||
+      Boolean(n.task && (n.task.status === "running" || n.task.status === "recovering" || n.task.status === "queued" || n.task.needsAttention)),
+  ).length,
 );
 
+// Strictly real EmployeeTasks in waiting/approval state — NEVER casual B-track side quests!
 const urgentItems = computed(() => {
   const list = [];
   const seen = new Set();
@@ -221,6 +208,13 @@ const urgentItems = computed(() => {
   return list;
 });
 
+watch(
+  () => urgentItems.value.length,
+  (count) => {
+    if (count === 0) alertPopoverOpen.value = false;
+  },
+);
+
 const awaitingSideQuestCount = computed(() => (sideQuests.value || []).filter((q) => q.status === "awaiting_choice").length);
 
 const budgetPercent = computed(() => {
@@ -249,14 +243,20 @@ function tickLocalClock() {
   dayPhase.value = dayPhaseForHour(townHour.value);
 }
 
+function resolveResidentModeFromTown(t) {
+  if (!t) return "auto";
+  if (t.residentMode === "auto" || t.residentMode === "all" || t.residentMode === "off") return t.residentMode;
+  return t.showResidents === false ? "off" : "auto";
+}
+
 function applySnapshotData(snap) {
   if (!snap) return;
   snapshot.value = snap;
   if (snap.town) {
     syncClockAnchor(snap.town.townHour, snap.town.townDay, snap.town.dayPhase, snap.town.dayCycleMs);
-    weather.value = snap.town.weather || "sun";
+    weather.value = snap.town.weather || "partly_cloudy";
     vividness.value = snap.town.vividness || "vivid";
-    showResidents.value = snap.town.showResidents !== false;
+    residentMode.value = resolveResidentModeFromTown(snap.town);
     activeWorldEvent.value = snap.town.activeEvent || null;
     budgetInfo.value = snap.town.budget || null;
   }
@@ -266,7 +266,7 @@ function applySnapshotData(snap) {
   tavernTopics.value = Array.isArray(snap.tavernTopics) ? snap.tavernTopics : [];
   latestChronicle.value = snap.latestChronicle || null;
   unreadChronicle.value = Boolean(snap.unreadChronicle);
-  engine?.setShowResidents(showResidents.value);
+  engine?.setResidentMode(residentMode.value);
   engine?.applySnapshot(snap);
 }
 
@@ -317,6 +317,21 @@ function closeNpcDrawer() {
   engine?.setFocusedNpcId(null);
 }
 
+function openTownMap(kind = "territory") {
+  alertPopoverOpen.value = false;
+  settingsPopoverOpen.value = false;
+  mapModalKind.value = kind === "star" ? "star" : "territory";
+  activeModal.value = "map";
+  emit("refresh-work");
+}
+
+function onMapSelectBot(employeeId) {
+  activeModal.value = "";
+  if (employeeId) {
+    openNpcDrawer(employeeId);
+  }
+}
+
 function openBoard(opts = {}) {
   alertPopoverOpen.value = false;
   settingsPopoverOpen.value = false;
@@ -347,19 +362,28 @@ function openTrophyShelf() {
 
 function handleBuildingSelect(b) {
   if (!b) return;
+  if (b.id === "guild_hall" || b.action === "open_territory") {
+    openTownMap("territory");
+    return;
+  }
+  if (b.id === "library" || b.action === "open_star_map" || b.action === "open_library") {
+    openTownMap("star");
+    return;
+  }
   switch (b.action) {
     case "open_board":
     case "open_workshop":
       openBoard({ track: "gold" });
       break;
     case "open_expedition":
-      openBoard({ track: "side" });
+      if (!mergedEmployees.value.length && !props.readonly) {
+        emit("open-panel");
+      } else {
+        openBoard({ track: "side" });
+      }
       break;
     case "open_tavern":
       openTavern("topic");
-      break;
-    case "open_library":
-      openChronicle();
       break;
     case "open_trophies":
       openTrophyShelf();
@@ -369,7 +393,6 @@ function handleBuildingSelect(b) {
       break;
     default:
       if (b.zone) engine?.flyToZone(b.zone);
-      emit("notice", `已定位到「${b.label || getZoneLabel(b.zone)}」`);
       break;
   }
 }
@@ -383,8 +406,9 @@ function handleResidentSelect(actor) {
 
 function handleTrophySelect(trophy) {
   if (trophy?.source === "real_task" && trophy.taskId) {
-    const memberId = trophy.employeeIds?.[0]
-      || (props.workMembers || []).find((m) => (m.tasks || []).some((t) => t.id === trophy.taskId))?.id;
+    const memberId =
+      trophy.employeeIds?.[0] ||
+      (props.workMembers || []).find((m) => (m.tasks || []).some((t) => t.id === trophy.taskId))?.id;
     if (memberId) {
       emit("open-task", { employeeId: memberId, taskId: trophy.taskId, title: trophy.subtitle || trophy.title });
       return;
@@ -409,6 +433,47 @@ function handleAlertPointerClick(actor) {
   }
 }
 
+function parseMentionedEmployeeIds(text) {
+  const ids = [];
+  for (const emp of mergedEmployees.value) {
+    if (emp.sleeping || !emp.name) continue;
+    if (text.includes(`@${emp.name}`)) {
+      ids.push(emp.employeeId);
+    }
+  }
+  return ids;
+}
+
+async function submitQuickDispatch() {
+  const text = quickDraft.value.trim();
+  if (!text || props.readonly || quickPosting.value || !props.api || !props.groupId) return;
+  quickPosting.value = true;
+  try {
+    const targetEmployeeIds = parseMentionedEmployeeIds(text);
+    const payload = {
+      text,
+      ...(targetEmployeeIds.length ? { targetEmployeeIds } : {}),
+    };
+    await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/board-post`, "POST", payload);
+    quickDraft.value = "";
+    emit("refresh-group");
+    emit("refresh-work");
+    emit("notice", targetEmployeeIds.length ? "委托已直派给指定市民" : "委托已钉上公告板，市民正自动接单");
+  } catch (e) {
+    emit("error", e?.message || "发布委托失败");
+  } finally {
+    quickPosting.value = false;
+  }
+}
+
+function onQuickKeydown(event) {
+  if (isImeEvent(event)) return;
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    void submitQuickDispatch();
+  }
+}
+
 async function mountTownEngine() {
   if (disposed || !canvasEl.value || engine) return;
   const atlas = await loadTownAtlas();
@@ -429,8 +494,7 @@ async function mountTownEngine() {
     resolveTownAvatar,
     residents: TOWN_RESIDENTS,
     pickResidentLine,
-    showResidents: showResidents.value,
-    pinnedIds: pinnedIds.value,
+    residentMode: residentMode.value,
     callbacks: {
       onSelectNpc(actor) {
         if (actor?.id) openNpcDrawer(actor.id);
@@ -450,45 +514,6 @@ async function mountTownEngine() {
       onViewportChange(summary) {
         void reportViewport(summary);
       },
-      onHoverChange(hit) {
-        if (!hit) {
-          hoverInfo.value = null;
-          return;
-        }
-        if (hit.kind === "npc") {
-          const d = hit.data;
-          hoverInfo.value = {
-            title: d.name || "热心市民",
-            sub: `${getZoneLabel(d.zone)} · ${getActivityLabel(d.activity)}`,
-            hint: "点击打开 1v1 RPG 抽屉",
-          };
-        } else if (hit.kind === "resident") {
-          const d = hit.data;
-          hoverInfo.value = {
-            title: `${d.name}（${d.residentDef?.title || "原住民"}）`,
-            sub: getZoneLabel(d.zone),
-            hint: "点击互动",
-          };
-        } else if (hit.kind === "building") {
-          hoverInfo.value = {
-            title: hit.data?.label || "小镇地标",
-            sub: getZoneLabel(hit.data?.zone),
-            hint: "点击进入",
-          };
-        } else if (hit.kind === "trophy") {
-          hoverInfo.value = {
-            title: `🏆 ${hit.data?.title || "镇史摆件"}`,
-            sub: hit.data?.subtitle || "",
-            hint: hit.data?.taskId ? "点击复盘关联任务" : "点击打开镇史架",
-          };
-        } else if (hit.kind === "edge_pointer") {
-          hoverInfo.value = {
-            title: `[!] ${hit.data?.name || "市民"} 正在急报求援`,
-            sub: hit.data?.task?.title || "点击飞镜处理",
-            hint: "立即支援",
-          };
-        }
-      },
     },
   });
 
@@ -500,21 +525,21 @@ async function mountTownEngine() {
 async function updateTownSetting(patch) {
   if (props.readonly || savingSettings.value) return;
   savingSettings.value = true;
-  if (typeof patch.showResidents === "boolean") {
-    showResidents.value = patch.showResidents;
-    engine?.setShowResidents(patch.showResidents);
+  const body = { ...patch };
+  if (patch.residentMode) {
+    residentMode.value = patch.residentMode;
+    body.showResidents = patch.residentMode !== "off";
+    engine?.setResidentMode(patch.residentMode);
   }
   if (patch.vividness) {
     vividness.value = patch.vividness;
   }
   try {
-    const res = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/settings`, "PATCH", patch);
+    const res = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/settings`, "PATCH", body);
     if (res) {
       if (res.vividness) vividness.value = res.vividness;
-      if (typeof res.showResidents === "boolean") {
-        showResidents.value = res.showResidents;
-        engine?.setShowResidents(res.showResidents);
-      }
+      residentMode.value = resolveResidentModeFromTown(res);
+      engine?.setResidentMode(residentMode.value);
       if (res.budget) budgetInfo.value = res.budget;
     }
     emit("notice", "小镇设置已更新");
@@ -525,85 +550,9 @@ async function updateTownSetting(patch) {
   }
 }
 
-function togglePin(empId) {
-  if (!empId) return;
-  const next = pinnedIds.value.includes(empId)
-    ? pinnedIds.value.filter((id) => id !== empId)
-    : [...pinnedIds.value, empId];
-  pinnedIds.value = next;
-  saveTownPinnedIds(props.user, props.groupId, next);
-  engine?.setPinnedIds(next);
-}
-
-function onDockChipClick(empId) {
-  clearTimeout(clickTimer);
-  clickTimer = setTimeout(() => {
-    engine?.flyToNpc(empId);
-    engine?.setSelectedNpcId(empId);
-  }, 190);
-}
-
-function onDockChipDblClick(empId) {
-  clearTimeout(clickTimer);
-  openNpcDrawer(empId);
-}
-
-// Drag-to-board assign handlers from Citizen Dock
-function onDockDragStart(empId, event) {
-  draggingNpcId.value = empId;
-  try {
-    event.dataTransfer?.setData("text/plain", empId);
-    if (event.dataTransfer) event.dataTransfer.effectAllowed = "link";
-  } catch {}
-}
-
-function onStageDragOver(event) {
-  if (!draggingNpcId.value) return;
-  event.preventDefault();
-  engine?.setDragAssignGuide({
-    employeeId: draggingNpcId.value,
-    clientX: event.clientX,
-    clientY: event.clientY,
-  });
-}
-
-function onStageDrop(event) {
-  if (!draggingNpcId.value) return;
-  event.preventDefault();
-  const empId = draggingNpcId.value;
-  const hit = engine?.pickAt(event.clientX, event.clientY);
-  clearDragAssign();
-  if (hit?.kind === "building" && (hit.data?.action === "open_board" || hit.data?.zone === "guild_board")) {
-    openBoard({ track: "gold", assigneeIds: [empId] });
-  } else if (hit?.kind === "building" && hit.data?.action === "open_tavern") {
-    openTavern("topic");
-  } else if (hit?.kind === "building" && hit.data?.action === "open_expedition") {
-    openBoard({ track: "side", assigneeIds: [empId] });
-  }
-}
-
-function onBoardBtnDragOver(event) {
-  if (!draggingNpcId.value) return;
-  event.preventDefault();
-  boardDropHot.value = true;
-}
-
-function onBoardBtnDragLeave() {
-  boardDropHot.value = false;
-}
-
-function onBoardBtnDrop(event) {
-  if (!draggingNpcId.value) return;
-  event.preventDefault();
-  const empId = draggingNpcId.value;
-  clearDragAssign();
-  openBoard({ track: "gold", assigneeIds: [empId] });
-}
-
-function clearDragAssign() {
-  draggingNpcId.value = "";
-  boardDropHot.value = false;
-  engine?.clearDragAssignGuide();
+function resetTownCamera() {
+  settingsPopoverOpen.value = false;
+  engine?.resetCamera(true);
 }
 
 function jumpToUrgent(item) {
@@ -734,11 +683,10 @@ watch(() => props.townEvent, (ev) => {
   }
 });
 
-watch(() => props.groupId, (nextId) => {
-  pinnedIds.value = loadTownPinnedIds(props.user, nextId);
-  engine?.setPinnedIds(pinnedIds.value);
+watch(() => props.groupId, () => {
   selectedNpcId.value = "";
   activeModal.value = "";
+  quickDraft.value = "";
   latestBoardReactions.value = null;
   void fetchSnapshot();
 });
@@ -772,7 +720,6 @@ function closePopoversOnOutside(e) {
 }
 
 onMounted(() => {
-  pinnedIds.value = loadTownPinnedIds(props.user, props.groupId);
   void fetchSnapshot();
   void mountTownEngine();
   clockTimer = setInterval(tickLocalClock, 5000);
@@ -782,7 +729,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposed = true;
   clearInterval(clockTimer);
-  clearTimeout(clickTimer);
   document.removeEventListener("pointerdown", closePopoversOnOutside);
   void reportViewport({ hidden: true, mode: "classic" });
   engine?.destroy();
@@ -796,9 +742,6 @@ onBeforeUnmount(() => {
     class="pixel-town-stage"
     :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'"
     aria-label="织星佣兵镇全屏像素小镇"
-    @dragover="onStageDragOver"
-    @drop="onStageDrop"
-    @dragend="clearDragAssign"
   >
     <!-- Pure Canvas 2D 6-Layer Living World -->
     <canvas ref="canvasEl" class="town-canvas"></canvas>
@@ -814,9 +757,12 @@ onBeforeUnmount(() => {
       <button type="button" class="mini-close" @click="loadError = ''">×</button>
     </p>
 
-    <!-- TOP-LEFT HUD: Town Plaque, 2h Clock, Weather, NPC Counts & Active World Event -->
+    <!-- TOP-LEFT HUD: Ultra-light single-line glass/wood pill (~34px tall) -->
     <div class="hud-corner hud-tl">
-      <div class="town-plaque">
+      <div
+        class="town-pill town-status-pill"
+        :title="`镇历第 ${townDay} 日 · ${phaseInfo.label} · ${weatherInfo.label}`"
+      >
         <button
           v-if="openNavigation"
           type="button"
@@ -825,68 +771,46 @@ onBeforeUnmount(() => {
           aria-label="打开导航"
           @click="openNavigation"
         >
-          <Icon name="menu" :size="15" />
+          <Icon name="menu" :size="14" />
         </button>
-        <div class="plaque-main">
-          <div class="plaque-title-row">
-            <span class="plaque-star" aria-hidden="true">✦</span>
-            <h1 class="truncate">{{ groupName }}</h1>
-          </div>
-          <div class="plaque-meta">
-            <span class="meta-chip clock" :title="`加速昼夜：现实 2 小时 = 小镇 1 天（镇历第 ${townDay} 日）`">
-              {{ phaseInfo.icon }} {{ clockText }} · 第{{ townDay }}日
-            </span>
-            <span class="meta-chip weather">{{ weatherInfo.icon }} {{ weatherInfo.label }}</span>
-            <span class="meta-chip counts" title="赶单中 / 自由漫步">
-              ⚒️ {{ runningCount }} · ☕ {{ awakeIdleCount }}
-            </span>
-          </div>
-        </div>
+        <span class="plaque-star" aria-hidden="true">✦</span>
+        <span class="plaque-name truncate">{{ groupName }}</span>
+        <span class="plaque-sep" aria-hidden="true">·</span>
+        <span class="plaque-clock">{{ clockText }}</span>
+        <span class="plaque-weather">{{ weatherInfo.short }}</span>
+        <span v-if="runningCount > 0" class="active-task-chip" title="正在执行中的真实任务">
+          ⚒️ {{ runningCount }}
+        </span>
       </div>
 
-      <div v-if="activeWorldEvent" class="world-event-banner" role="status">
-        <span class="ev-spark" aria-hidden="true">✨</span>
-        <div class="ev-copy">
-          <strong>{{ activeWorldEvent.title }}</strong>
-          <small>{{ activeWorldEvent.announcement || activeWorldEvent.description }}</small>
-        </div>
+      <div v-if="activeWorldEvent" class="world-event-pill" role="status">
+        <span aria-hidden="true">✨</span>
+        <strong class="truncate">{{ activeWorldEvent.title }}</strong>
+        <small v-if="activeWorldEvent.announcement" class="truncate hide-sm">{{ activeWorldEvent.announcement }}</small>
       </div>
     </div>
 
-    <!-- TOP-RIGHT HUD: Classic Switch (Alt+W), [!] Urgent Bell, Chronicle, Settings Popover, Zoom -->
+    <!-- TOP-RIGHT HUD: Minimal crisp icon pills (Urgent [!] ONLY when real tasks > 0, Chronicle, Settings) -->
     <div class="hud-corner hud-tr">
       <div class="hud-btn-group">
-        <button
-          type="button"
-          class="hud-pill classic-btn"
-          title="瞬切经典群聊 / 疆域图 / 星空图 (Alt+W，零重连)"
-          @click="emit('switch-classic')"
-        >
-          <Icon name="chat" :size="14" />
-          <span class="hide-sm">经典群聊</span>
-          <kbd class="kbd-mini hide-md">Alt+W</kbd>
-        </button>
-
-        <div class="popover-anchor">
+        <div v-if="urgentItems.length > 0" class="popover-anchor">
           <button
             type="button"
-            class="hud-pill alert-btn"
-            :class="{ 'has-urgent': urgentItems.length > 0 }"
+            class="town-pill urgent-pill"
             :aria-expanded="alertPopoverOpen"
-            title="前线急报与待处理任务"
+            title="等待你审批或支援的真实任务"
             @click="alertPopoverOpen = !alertPopoverOpen; settingsPopoverOpen = false"
           >
-            <span class="bell-glyph">{{ urgentItems.length ? "[!]" : "🔔" }}</span>
-            <span v-if="urgentItems.length" class="urgent-count">{{ urgentItems.length }}</span>
+            <span class="urgent-tag">[!]</span>
+            <span>{{ urgentItems.length }}</span>
           </button>
 
-          <div v-if="alertPopoverOpen" class="hud-popover alert-popover" role="region" aria-label="前线急报列表">
+          <div v-if="alertPopoverOpen" class="hud-popover alert-popover" role="region" aria-label="待处理真实任务">
             <header class="pop-head">
-              <strong>🚨 前线急报 ({{ urgentItems.length }})</strong>
-              <small>点击飞镜直达战术支援卡</small>
+              <strong>🚨 需要支援 ({{ urgentItems.length }})</strong>
+              <small>点击打开任务详情</small>
             </header>
-            <p v-if="!urgentItems.length" class="pop-empty">全镇风平浪静，暂无需要你拍板的急报任务！</p>
-            <ul v-else class="urgent-list">
+            <ul class="urgent-list">
               <li v-for="item in urgentItems" :key="item.employeeId + ':' + item.taskId">
                 <button type="button" class="urgent-row" @click="jumpToUrgent(item)">
                   <span class="urgent-dot">[!]</span>
@@ -903,11 +827,11 @@ onBeforeUnmount(() => {
 
         <button
           type="button"
-          class="hud-pill news-btn"
+          class="town-pill news-pill"
           title="翻阅《织星镇晨报》"
           @click="openChronicle"
         >
-          <span>📰</span>
+          <span aria-hidden="true">📰</span>
           <span class="hide-sm">晨报</span>
           <span v-if="unreadChronicle" class="unread-dot" aria-label="有未读晨报"></span>
         </button>
@@ -915,45 +839,37 @@ onBeforeUnmount(() => {
         <div class="popover-anchor">
           <button
             type="button"
-            class="hud-pill"
+            class="town-pill icon-only-pill"
             :class="{ active: settingsPopoverOpen }"
             :aria-expanded="settingsPopoverOpen"
-            title="小镇鲜活度与群设置"
+            aria-label="小镇设置"
+            title="小镇设置"
             @click="settingsPopoverOpen = !settingsPopoverOpen; alertPopoverOpen = false"
           >
-            <Icon name="settings" :size="14" />
-            <span class="hide-sm">设置</span>
+            <Icon name="settings" :size="15" />
           </button>
 
           <div v-if="settingsPopoverOpen" class="hud-popover settings-popover" role="region" aria-label="小镇设置">
             <header class="pop-head">
-              <strong>⚙️ 织星镇设置</strong>
-              <button
-                type="button"
-                class="pop-link-btn"
-                @click="settingsPopoverOpen = false; emit('open-panel')"
-              >
-                群成员与公告 →
-              </button>
+              <strong>⚙️ 小镇设置</strong>
+              <small>鲜活度 · 原住民 · 视图</small>
             </header>
 
             <div class="setting-block">
-              <span class="setting-label">大模型剧场鲜活度档位（离屏自动 0 Token）</span>
-              <div class="tier-list">
+              <span class="setting-label">剧场鲜活度（离屏自动 0 Token）</span>
+              <div class="tier-grid">
                 <button
                   v-for="opt in VIVIDNESS_OPTIONS"
                   :key="opt.id"
                   type="button"
-                  class="tier-btn"
+                  class="tier-chip"
                   :class="{ active: vividness === opt.id }"
+                  :title="opt.desc"
                   :disabled="readonly || savingSettings"
                   @click="updateTownSetting({ vividness: opt.id })"
                 >
-                  <div class="tier-top">
-                    <strong>{{ opt.label }}</strong>
-                    <span v-if="opt.badge" class="tier-badge">{{ opt.badge }}</span>
-                  </div>
-                  <small>{{ opt.desc }}</small>
+                  <strong>{{ opt.label }}</strong>
+                  <small>{{ opt.cap > 0 ? `${Math.round(opt.cap / 1000)}K/日` : "0 消耗" }}</small>
                 </button>
               </div>
               <div v-if="budgetInfo && budgetInfo.dailyCap > 0" class="budget-meter">
@@ -970,128 +886,115 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <label class="toggle-row">
-              <input
-                type="checkbox"
-                :checked="showResidents"
-                :disabled="readonly || savingSettings"
-                @change="updateTownSetting({ showResidents: $event.target.checked })"
-              />
-              <span>显示常驻零 Token 原住民（老麦 / 星璃 / 阿羽）</span>
-            </label>
-          </div>
-        </div>
-      </div>
+            <div class="setting-block">
+              <span class="setting-label">常驻原住民（老麦 / 星璃 / 阿羽）</span>
+              <div class="seg-row" role="radiogroup" aria-label="原住民显示模式">
+                <button
+                  v-for="opt in RESIDENT_MODE_OPTIONS"
+                  :key="opt.id"
+                  type="button"
+                  class="seg-btn"
+                  :class="{ active: residentMode === opt.id }"
+                  :disabled="readonly || savingSettings"
+                  @click="updateTownSetting({ residentMode: opt.id })"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+              <small class="setting-hint">{{ residentModeDesc }}</small>
+            </div>
 
-      <div class="zoom-rack" aria-label="地图缩放控制">
-        <button type="button" class="zoom-btn" title="放大" aria-label="放大" @click="engine?.zoomBy(1.25)">+</button>
-        <button type="button" class="zoom-btn" title="重置视野" aria-label="重置视野" @click="engine?.resetCamera(true)">◎</button>
-        <button type="button" class="zoom-btn" title="缩小" aria-label="缩小" @click="engine?.zoomBy(0.8)">−</button>
-      </div>
-    </div>
-
-    <!-- HOVER TOOLTIP PILL -->
-    <div v-if="hoverInfo && !selectedNpc" class="hover-tooltip" aria-live="polite">
-      <strong>{{ hoverInfo.title }}</strong>
-      <span v-if="hoverInfo.sub">{{ hoverInfo.sub }}</span>
-      <small v-if="hoverInfo.hint">{{ hoverInfo.hint }}</small>
-    </div>
-
-    <!-- BOTTOM-LEFT HUD: Collapsible Citizen Dock (Click fly, DblClick RPG Drawer, Drag-to-Board, ★ Pin) -->
-    <div class="hud-corner hud-bl">
-      <div class="dock-shell" :class="{ collapsed: dockCollapsed }">
-        <div class="dock-bar">
-          <button type="button" class="dock-toggle" @click="dockCollapsed = !dockCollapsed">
-            <span>👥 镇上市民 ({{ sortedDockNpcs.length }})</span>
-            <Icon :name="dockCollapsed ? 'arrow-up' : 'down'" :size="13" />
-          </button>
-          <button
-            v-if="!readonly"
-            type="button"
-            class="dock-invite-btn"
-            title="邀请我的热心市民或同事进镇"
-            @click="emit('open-panel')"
-          >
-            <Icon name="plus" :size="13" />
-            <span>邀请市民</span>
-          </button>
-        </div>
-
-        <div v-if="!dockCollapsed" class="dock-chips">
-          <p v-if="!sortedDockNpcs.length" class="dock-empty">镇上暂时空荡荡的，点右上「+ 邀请市民」招揽伙伴入镇吧！</p>
-          <div
-            v-for="emp in sortedDockNpcs"
-            :key="emp.employeeId"
-            class="citizen-chip"
-            :class="{
-              selected: selectedNpcId === emp.employeeId,
-              urgent: emp.priority === 'task_attention' || emp.task?.needsAttention,
-              running: emp.priority === 'task_running',
-              sleeping: emp.sleeping,
-              pinned: pinnedIds.includes(emp.employeeId),
-            }"
-            :draggable="!readonly && !emp.sleeping"
-            title="单击定位 · 双击私聊抽屉 · 拖至公告板直接派单"
-            @click="onDockChipClick(emp.employeeId)"
-            @dblclick="onDockChipDblClick(emp.employeeId)"
-            @dragstart="onDockDragStart(emp.employeeId, $event)"
-          >
-            <span class="chip-avatar">
-              <PixelAvatar
-                :role="getPixelPropsForAvatar(emp.avatar, emp.employeeId).role"
-                :hex="getPixelPropsForAvatar(emp.avatar, emp.employeeId).hex"
-              />
-              <i v-if="emp.priority === 'task_attention' || emp.task?.needsAttention" class="dot-badge urgent">!</i>
-              <i v-else-if="emp.priority === 'task_running'" class="dot-badge running"></i>
-              <i v-else-if="emp.reverseQuest" class="dot-badge idea">💡</i>
-            </span>
-            <span class="chip-name truncate">{{ emp.name }}</span>
-            <button
-              type="button"
-              class="pin-btn"
-              :class="{ active: pinnedIds.includes(emp.employeeId) }"
-              :title="pinnedIds.includes(emp.employeeId) ? '取消星标高亮' : '星标常驻高亮'"
-              @click.stop="togglePin(emp.employeeId)"
-            >★</button>
-            <button
-              type="button"
-              class="chat-quick-btn"
-              title="打开 1v1 RPG 抽屉"
-              @click.stop="openNpcDrawer(emp.employeeId)"
-            >聊</button>
+            <div class="setting-actions">
+              <button
+                type="button"
+                class="pop-action-row"
+                @click="settingsPopoverOpen = false; emit('open-panel')"
+              >
+                <Icon name="users" :size="14" />
+                <span>群成员、公告与邀请市民</span>
+                <Icon name="right" :size="13" class="row-trail" />
+              </button>
+              <button type="button" class="pop-action-row" @click="resetTownCamera">
+                <Icon name="refresh" :size="14" />
+                <span>重置镜头与缩放</span>
+              </button>
+              <button
+                type="button"
+                class="pop-action-row subtle"
+                @click="settingsPopoverOpen = false; emit('switch-classic')"
+              >
+                <Icon name="panel" :size="14" />
+                <span>切换传统分栏视图</span>
+                <kbd class="kbd-mini">Alt+W</kbd>
+              </button>
+            </div>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- BOTTOM-RIGHT HUD: Guild Board (Drag-Assign Drop Target), Tavern & Log, Trophy Shelf -->
-    <div class="hud-corner hud-br">
-      <button
-        type="button"
-        class="action-pill board-pill"
-        :class="{ 'drop-hot': boardDropHot, 'drag-ready': !!draggingNpcId }"
-        @click="openBoard({ track: 'gold' })"
-        @dragover="onBoardBtnDragOver"
-        @dragleave="onBoardBtnDragLeave"
-        @drop="onBoardBtnDrop"
-      >
-        <span class="pill-ico" aria-hidden="true">📜</span>
-        <span>{{ draggingNpcId ? "松开直接派单！" : "公会公告板" }}</span>
-        <span v-if="urgentItems.length" class="pill-count alert">{{ urgentItems.length }}</span>
-        <span v-else-if="awaitingSideQuestCount" class="pill-count choice">{{ awaitingSideQuestCount }}</span>
-      </button>
-
-      <button type="button" class="action-pill tavern-pill" @click="openTavern('topic')">
-        <span class="pill-ico" aria-hidden="true">🍺</span>
-        <span>酒馆话题 & 日志</span>
-      </button>
-
-      <button type="button" class="action-pill trophy-pill" @click="openTrophyShelf">
-        <span class="pill-ico" aria-hidden="true">🏆</span>
-        <span>镇史架</span>
-        <span v-if="trophies.length" class="pill-count gold">{{ trophies.length }}</span>
-      </button>
+    <!-- BOTTOM-CENTER HUD: Single sleek floating Quick-Dispatch Bar (~420px max-width) -->
+    <div class="hud-corner hud-bc">
+      <form class="quick-dispatch-bar" @submit.prevent="submitQuickDispatch">
+        <input
+          v-model="quickDraft"
+          type="text"
+          class="quick-input"
+          :disabled="readonly || quickPosting"
+          maxlength="2000"
+          :placeholder="readonly ? '只读模式 · 点击建筑或市民自由探索小镇' : '发布委托给小镇（回车自动分单，@指定市民）…'"
+          aria-label="快速发布委托给小镇"
+          @keydown="onQuickKeydown"
+        />
+        <button
+          v-if="!readonly && quickDraft.trim()"
+          type="submit"
+          class="micro-icon-btn send-micro"
+          :disabled="quickPosting"
+          aria-label="发送委托"
+          title="发送委托 (Enter)"
+        >
+          <span v-if="quickPosting" class="spinner mini-spin" aria-hidden="true"></span>
+          <Icon v-else name="send" :size="14" />
+        </button>
+        <span class="bar-divider" aria-hidden="true"></span>
+        <button
+          type="button"
+          class="micro-icon-btn"
+          title="公会公告板 · 完整委托与微奇遇"
+          aria-label="打开公会公告板"
+          @click="openBoard({ track: 'gold' })"
+        >
+          <span aria-hidden="true">📋</span>
+          <span v-if="awaitingSideQuestCount > 0" class="micro-dot" aria-hidden="true"></span>
+        </button>
+        <button
+          type="button"
+          class="micro-icon-btn"
+          title="星辉酒馆 · 话题圆桌与群聊日志"
+          aria-label="打开星辉酒馆"
+          @click="openTavern('topic')"
+        >
+          <span aria-hidden="true">🍺</span>
+        </button>
+      </form>
     </div>
+
+    <!-- OPTION C DIEGETIC LANDMARK MODAL: Guild Hall (Territory Map) & Observatory Library (Star Map) -->
+    <TownMapModal
+      v-if="activeModal === 'map'"
+      :api="api"
+      :group="group"
+      :group-id="groupId"
+      :members="workMembers"
+      :loading="workLoading"
+      :initial-kind="mapModalKind"
+      :focused-bot-id="selectedNpcId"
+      @close="activeModal = ''"
+      @select-task="emit('open-task', $event)"
+      @select-bot="onMapSelectBot"
+      @refresh-work="emit('refresh-work')"
+    />
 
     <!-- 1v1 RPG NPC SLIDE-OVER DRAWER -->
     <TownNpcDrawer
@@ -1224,31 +1127,34 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 16px;
-  border: 3px solid #2a1d28;
-  border-radius: 12px;
-  background: #fff7e6;
+  padding: 9px 16px;
+  border: 1px solid rgba(168, 128, 86, 0.36);
+  border-radius: 999px;
+  background: rgba(255, 250, 240, 0.9);
   color: #2a1d28;
   font-size: 13px;
-  font-weight: 800;
-  box-shadow: 0 5px 0 #78472b;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(42, 29, 40, 0.16);
+  backdrop-filter: blur(12px);
 }
 .town-error-toast {
   position: absolute;
-  top: 66px;
+  top: 58px;
   left: 50%;
   z-index: 35;
   transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 12px;
-  border: 2px solid #9a3730;
-  border-radius: 10px;
-  background: #fdeceb;
+  padding: 6px 12px;
+  border: 1px solid rgba(196, 68, 68, 0.45);
+  border-radius: 999px;
+  background: rgba(253, 236, 235, 0.94);
   color: #9a3730;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
+  box-shadow: 0 6px 18px rgba(154, 55, 48, 0.16);
+  backdrop-filter: blur(10px);
 }
 .mini-close {
   border: 0;
@@ -1256,10 +1162,10 @@ onBeforeUnmount(() => {
   color: inherit;
   min-height: 20px;
   padding: 0 4px;
-  font-weight: 900;
+  font-weight: 700;
 }
 
-/* 4-Corner Cozy HUD */
+/* Minimal Airy Translucent HUD Positioning (90%+ Pure Breathing Town) */
 .hud-corner {
   position: absolute;
   z-index: 20;
@@ -1273,8 +1179,9 @@ onBeforeUnmount(() => {
   left: 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-width: min(440px, calc(100vw - 24px));
+  align-items: flex-start;
+  gap: 6px;
+  max-width: min(360px, calc(100vw - 160px));
 }
 .hud-tr {
   top: 12px;
@@ -1282,256 +1189,188 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 8px;
+  gap: 6px;
 }
-.hud-bl {
-  left: 12px;
-  bottom: 12px;
-  max-width: min(760px, calc(100% - 390px));
-}
-.hud-br {
-  right: 12px;
-  bottom: 12px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
+.hud-bc {
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  width: min(420px, calc(100% - 24px));
 }
 
-/* Top-Left Town Plaque */
-.town-plaque {
-  display: flex;
+/* Shared Refined 1px Translucent Glass/Wood Pill */
+.town-pill {
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  gap: 9px;
-  padding: 8px 13px;
-  border: 2.5px solid #2a1d28;
-  border-radius: 12px;
-  background: rgba(255, 247, 230, 0.94);
-  color: #2a1d28;
-  box-shadow: 0 4px 0 #78472b, inset 0 0 0 2px #e6b97a;
-  backdrop-filter: blur(4px);
+  gap: 6px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid rgba(168, 128, 86, 0.34);
+  border-radius: 999px;
+  background: rgba(255, 250, 240, 0.86);
+  color: #2f2228;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 4px 16px rgba(42, 29, 40, 0.12);
+  backdrop-filter: blur(12px);
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+}
+button.town-pill:hover {
+  background: rgba(255, 252, 245, 0.96);
+  border-color: rgba(168, 128, 86, 0.56);
+  transform: translateY(-1px);
+}
+button.town-pill.active {
+  background: rgba(255, 242, 206, 0.95);
+  border-color: rgba(199, 143, 82, 0.72);
+}
+
+/* Top-Left Status Pill */
+.town-status-pill {
+  max-width: 100%;
+  padding: 0 12px;
 }
 .mobile-nav-btn {
   display: none;
-  width: 30px;
-  height: 30px;
-  min-height: 30px;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  margin-left: -4px;
   padding: 0;
-  border: 2px solid #2a1d28;
-  border-radius: 8px;
-  background: #f3e3c6;
-  color: #2a1d28;
-}
-.plaque-main {
-  min-width: 0;
-  display: grid;
-  gap: 3px;
-}
-.plaque-title-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
 }
 .plaque-star {
-  color: #e87a58;
-  font-size: 13px;
+  color: #d97548;
+  font-size: 12px;
+  flex: none;
 }
-.plaque-title-row h1 {
-  margin: 0;
-  font-size: 14.5px;
-  font-weight: 900;
-  color: #2a1d28;
-  letter-spacing: 0.02em;
+.plaque-name {
+  font-weight: 700;
+  max-width: 140px;
 }
-.plaque-meta {
-  display: flex;
+.plaque-sep {
+  opacity: 0.42;
+  flex: none;
+}
+.plaque-clock {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #6d4b32;
+  flex: none;
+}
+.plaque-weather {
+  font-size: 12px;
+  color: #5c493e;
+  flex: none;
+}
+.active-task-chip {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(94, 153, 65, 0.16);
+  color: #2f5a36;
   font-size: 11px;
   font-weight: 700;
-}
-.meta-chip {
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: #f3e3c6;
-  border: 1px solid #d9c2a0;
-  color: #5c3a23;
-}
-.meta-chip.clock {
-  font-family: var(--mono);
-  color: #78472b;
-}
-.world-event-banner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 11px;
-  border: 2px solid #2a1d28;
-  border-radius: 10px;
-  background: linear-gradient(90deg, #fff1a8 0%, #ffd972 100%);
-  color: #2a1d28;
-  box-shadow: 0 3px 0 #78472b;
-}
-.ev-spark {
-  font-size: 16px;
-}
-.ev-copy {
-  display: grid;
-  gap: 1px;
-  min-width: 0;
-}
-.ev-copy strong {
-  font-size: 12px;
-  font-weight: 900;
-}
-.ev-copy small {
-  font-size: 11px;
-  color: #5c3a23;
+  flex: none;
 }
 
-/* Top-Right Controls */
+.world-event-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 11px;
+  border: 1px solid rgba(212, 152, 62, 0.45);
+  border-radius: 999px;
+  background: rgba(255, 246, 214, 0.88);
+  color: #4f3119;
+  font-size: 11.5px;
+  box-shadow: 0 4px 14px rgba(42, 29, 40, 0.1);
+  backdrop-filter: blur(10px);
+}
+.world-event-pill small {
+  color: #7c5636;
+  font-size: 11px;
+}
+
+/* Top-Right Minimal Pills */
 .hud-btn-group {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
 }
 .popover-anchor {
   position: relative;
 }
-.hud-pill {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 34px;
-  padding: 0 11px;
-  border: 2.5px solid #2a1d28;
-  border-radius: 10px;
-  background: rgba(255, 247, 230, 0.94);
-  color: #2a1d28;
-  font-size: 12px;
-  font-weight: 800;
-  box-shadow: 0 3px 0 #78472b;
-  backdrop-filter: blur(4px);
+.icon-only-pill {
+  width: 34px;
+  padding: 0;
+  justify-content: center;
 }
-.hud-pill:hover {
-  background: #fff9d6;
-  transform: translateY(-1px);
-}
-.hud-pill.active {
-  background: #ffd972;
-}
-.hud-pill.alert-btn.has-urgent {
-  background: #e64848;
+.urgent-pill {
+  border-color: rgba(230, 72, 72, 0.65);
+  background: rgba(226, 68, 68, 0.92);
   color: #fff;
-  box-shadow: 0 3px 0 #782020;
-  animation: urgentPulse 1.5s ease-in-out infinite;
+  font-weight: 700;
+  box-shadow: 0 4px 14px rgba(214, 48, 48, 0.32);
 }
-@keyframes urgentPulse {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-2px); }
+button.urgent-pill:hover {
+  background: rgba(214, 52, 52, 0.98);
+  border-color: rgba(255, 190, 190, 0.8);
 }
-.urgent-count {
-  padding: 0 5px;
-  border-radius: 999px;
-  background: #fff;
-  color: #9a3730;
+.urgent-tag {
+  font-family: var(--mono);
   font-size: 11px;
-  font-weight: 900;
+  font-weight: 800;
 }
 .unread-dot {
   position: absolute;
-  top: -3px;
-  right: -3px;
-  width: 10px;
-  height: 10px;
-  border: 2px solid #2a1d28;
+  top: 4px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: #e64848;
-}
-.kbd-mini {
-  padding: 1px 4px;
-  border: 1px solid #c78f52;
-  border-radius: 4px;
-  background: #f3e3c6;
-  color: #78472b;
-  font-size: 10px;
-}
-.zoom-rack {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 2px solid #2a1d28;
-  border-radius: 9px;
-  background: rgba(255, 247, 230, 0.92);
-  box-shadow: 0 3px 0 #78472b;
-}
-.zoom-btn {
-  width: 26px;
-  height: 26px;
-  min-height: 26px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: #2a1d28;
-  font-size: 14px;
-  font-weight: 900;
-}
-.zoom-btn:hover {
-  background: #ffd972;
+  box-shadow: 0 0 0 2px rgba(255, 250, 240, 0.9);
 }
 
-/* Popovers */
+/* Sleek Popovers */
 .hud-popover {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
   z-index: 45;
-  width: 308px;
+  width: 292px;
   max-width: calc(100vw - 24px);
   padding: 12px;
-  border: 2.5px solid #2a1d28;
-  border-radius: 12px;
-  background: #fff7e6;
-  color: #2a1d28;
-  box-shadow: 0 6px 0 #78472b, 0 14px 32px rgba(30, 20, 31, 0.35);
+  border: 1px solid rgba(168, 128, 86, 0.34);
+  border-radius: 14px;
+  background: rgba(255, 250, 240, 0.95);
+  color: #2f2228;
+  box-shadow: 0 14px 36px rgba(30, 20, 31, 0.22);
+  backdrop-filter: blur(16px);
   display: grid;
-  gap: 10px;
+  gap: 11px;
 }
 .pop-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding-bottom: 6px;
-  border-bottom: 1.5px dashed #d9c2a0;
+  padding-bottom: 7px;
+  border-bottom: 1px solid rgba(168, 128, 86, 0.2);
   font-size: 12.5px;
 }
 .pop-head small {
   font-size: 11px;
-  color: #78563c;
-}
-.pop-link-btn {
-  min-height: 24px;
-  padding: 0 8px;
-  border: 1.5px solid #c78f52;
-  border-radius: 6px;
-  background: #f3e3c6;
-  color: #78472b;
-  font-size: 11px;
-  font-weight: 800;
-}
-.pop-empty {
-  padding: 12px 4px;
-  text-align: center;
-  font-size: 12px;
-  color: #78563c;
+  color: #7c624e;
 }
 .urgent-list {
   display: grid;
@@ -1547,19 +1386,22 @@ onBeforeUnmount(() => {
   justify-content: flex-start;
   gap: 8px;
   padding: 7px 9px;
-  border: 1.5px solid #e64848;
-  border-radius: 8px;
-  background: #fff1ec;
-  color: #2a1d28;
+  border: 1px solid rgba(230, 72, 72, 0.38);
+  border-radius: 10px;
+  background: rgba(255, 241, 236, 0.85);
+  color: #2f2228;
   text-align: left;
+}
+.urgent-row:hover {
+  background: rgba(255, 230, 224, 0.95);
 }
 .urgent-dot {
   padding: 1px 5px;
   border-radius: 5px;
   background: #e64848;
   color: #fff;
-  font-size: 10.5px;
-  font-weight: 900;
+  font-size: 10px;
+  font-weight: 800;
 }
 .urgent-copy {
   flex: 1;
@@ -1576,407 +1418,355 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 .setting-label {
-  font-size: 11.5px;
-  font-weight: 800;
-  color: #78472b;
+  font-size: 11px;
+  font-weight: 700;
+  color: #78563c;
 }
-.tier-list {
+.setting-hint {
+  font-size: 10.5px;
+  color: #7c624e;
+  line-height: 1.35;
+}
+.tier-grid {
   display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 5px;
 }
-.tier-btn {
+.tier-chip {
   display: grid;
   justify-items: start;
-  gap: 2px;
-  padding: 7px 9px;
-  border: 1.5px solid #d9c2a0;
-  border-radius: 8px;
-  background: #fffcf5;
-  color: #2a1d28;
+  gap: 1px;
+  padding: 6px 9px;
+  border: 1px solid rgba(168, 128, 86, 0.28);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.62);
+  color: #2f2228;
   text-align: left;
-  white-space: normal;
 }
-.tier-btn.active {
-  border-color: #2a1d28;
-  background: #ffd972;
-  box-shadow: 0 2px 0 #78472b;
+.tier-chip strong {
+  font-size: 11.5px;
+  font-weight: 700;
 }
-.tier-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-}
-.tier-badge {
-  padding: 0 5px;
-  border-radius: 4px;
-  background: #e87a58;
-  color: #fff7e6;
+.tier-chip small {
   font-size: 10px;
-  font-weight: 800;
+  color: #7c624e;
 }
-.tier-btn small {
-  font-size: 10.5px;
-  color: #6b4e38;
-  line-height: 1.35;
+.tier-chip.active {
+  border-color: rgba(199, 130, 62, 0.72);
+  background: rgba(255, 232, 174, 0.72);
 }
 .budget-meter {
   display: grid;
   gap: 4px;
-  padding: 7px 9px;
+  padding: 6px 8px;
   border-radius: 8px;
-  background: #f3e3c6;
-  font-size: 11px;
+  background: rgba(217, 194, 160, 0.24);
+  font-size: 10.5px;
 }
 .budget-row {
   display: flex;
   justify-content: space-between;
-  font-weight: 700;
+  font-weight: 600;
   color: #5c3a23;
 }
 .budget-track {
-  height: 6px;
+  height: 4px;
   border-radius: 999px;
-  background: #d9c2a0;
+  background: rgba(168, 128, 86, 0.25);
   overflow: hidden;
 }
 .budget-track i {
   display: block;
   height: 100%;
-  background: #e87a58;
+  background: #e07a52;
 }
 .budget-warn {
   color: #9a3730;
-  font-size: 10.5px;
+  font-size: 10px;
 }
-.toggle-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-top: 6px;
-  border-top: 1.5px dashed #d9c2a0;
-  font-size: 12px;
-  font-weight: 700;
-  color: #2a1d28;
-  cursor: pointer;
-}
-
-/* Hover Tooltip */
-.hover-tooltip {
-  position: absolute;
-  left: 50%;
-  bottom: 18px;
-  z-index: 18;
-  transform: translateX(-50%);
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border: 2px solid #2a1d28;
-  border-radius: 999px;
-  background: rgba(255, 247, 230, 0.95);
-  color: #2a1d28;
-  font-size: 12px;
-  box-shadow: 0 3px 0 #78472b;
-  pointer-events: none;
-  white-space: nowrap;
-}
-.hover-tooltip small {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: #ffd972;
-  font-size: 10.5px;
-  font-weight: 800;
-}
-
-/* Bottom-Left Citizen Dock */
-.dock-shell {
+.seg-row {
   display: grid;
-  gap: 6px;
-  padding: 7px 9px;
-  border: 2.5px solid #2a1d28;
-  border-radius: 12px;
-  background: rgba(255, 247, 230, 0.94);
-  box-shadow: 0 4px 0 #78472b, inset 0 0 0 2px #e6b97a;
-  backdrop-filter: blur(4px);
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+  padding: 2px;
+  border: 1px solid rgba(168, 128, 86, 0.26);
+  border-radius: 9px;
+  background: rgba(217, 194, 160, 0.22);
 }
-.dock-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.dock-toggle {
-  min-height: 24px;
+.seg-btn {
+  min-height: 26px;
   padding: 0 6px;
   border: 0;
-  background: transparent;
-  color: #2a1d28;
-  font-size: 12px;
-  font-weight: 900;
-}
-.dock-invite-btn {
-  min-height: 24px;
-  padding: 0 8px;
-  border: 1.5px solid #2a1d28;
   border-radius: 7px;
-  background: #ffd972;
-  color: #2a1d28;
-  font-size: 11px;
-  font-weight: 800;
+  background: transparent;
+  color: #5c4434;
+  font-size: 11.5px;
+  font-weight: 600;
 }
-.dock-chips {
+.seg-btn.active {
+  background: #fff;
+  color: #2f2228;
+  box-shadow: 0 1px 4px rgba(42, 29, 40, 0.12);
+}
+.setting-actions {
+  display: grid;
+  gap: 3px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(168, 128, 86, 0.2);
+}
+.pop-action-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  overflow-x: auto;
-  padding-bottom: 2px;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #2f2228;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
 }
-.dock-empty {
-  font-size: 11.5px;
+.pop-action-row:hover {
+  background: rgba(217, 194, 160, 0.3);
+}
+.pop-action-row.subtle {
+  color: #6b5344;
+  font-weight: 500;
+}
+.row-trail {
+  margin-left: auto;
+  opacity: 0.55;
+}
+.kbd-mini {
+  margin-left: auto;
+  padding: 1px 5px;
+  border: 1px solid rgba(168, 128, 86, 0.34);
+  border-radius: 4px;
+  background: rgba(243, 227, 198, 0.5);
   color: #78563c;
-  padding: 2px 4px;
+  font-size: 10px;
 }
-.citizen-chip {
-  display: inline-flex;
+
+/* Bottom-Center Quick-Dispatch Bar */
+.quick-dispatch-bar {
+  display: flex;
   align-items: center;
   gap: 4px;
-  flex: none;
-  padding: 2px 5px 2px 3px;
-  border: 2px solid #c78f52;
+  height: 40px;
+  padding: 0 6px 0 14px;
+  border: 1px solid rgba(168, 128, 86, 0.36);
   border-radius: 999px;
-  background: #fffcf5;
-  color: #2a1d28;
-  font-size: 11.5px;
-  font-weight: 800;
-  cursor: pointer;
+  background: rgba(255, 250, 240, 0.86);
+  color: #2f2228;
+  box-shadow: 0 8px 26px rgba(42, 29, 40, 0.15);
+  backdrop-filter: blur(14px);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
-.citizen-chip:hover {
-  border-color: #2a1d28;
-  background: #fff9d6;
+.quick-dispatch-bar:focus-within {
+  background: rgba(255, 252, 245, 0.96);
+  border-color: rgba(199, 130, 62, 0.72);
+  box-shadow: 0 8px 28px rgba(42, 29, 40, 0.2), 0 0 0 3px rgba(232, 178, 96, 0.22);
 }
-.citizen-chip.selected {
-  border-color: #2a1d28;
-  background: #ffd972;
-}
-.citizen-chip.urgent {
-  border-color: #e64848;
-  background: #fff1ec;
-}
-.citizen-chip.sleeping {
-  opacity: 0.72;
-}
-.chip-avatar {
-  position: relative;
-  display: inline-grid;
-  width: 24px;
-  height: 24px;
-  border: 1.5px solid #2a1d28;
-  border-radius: 50%;
-  overflow: visible;
-  background: #f3e3c6;
-  flex: none;
-}
-.chip-avatar > :first-child {
-  border-radius: 50%;
-  overflow: hidden;
-}
-.dot-badge {
-  position: absolute;
-  top: -3px;
-  right: -3px;
-  display: grid;
-  place-items: center;
-  width: 12px;
-  height: 12px;
-  border: 1.5px solid #2a1d28;
-  border-radius: 50%;
-  font-style: normal;
-  font-size: 8.5px;
-  font-weight: 900;
-  line-height: 1;
-}
-.dot-badge.running {
-  background: #5e9941;
-  animation: dotPulse 1.4s ease-in-out infinite;
-}
-.dot-badge.urgent {
-  background: #e64848;
-  color: #fff;
-}
-.dot-badge.idea {
-  background: #94e2f0;
-  font-size: 7px;
-}
-@keyframes dotPulse {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.22); }
-}
-.chip-name {
-  max-width: 72px;
-}
-.pin-btn {
-  width: 18px;
-  height: 18px;
-  min-height: 18px;
-  padding: 0;
+.quick-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
   border: 0;
   background: transparent;
-  color: #b8a38c;
-  font-size: 12px;
-}
-.pin-btn.active {
-  color: #e87a58;
-}
-.chat-quick-btn {
-  min-height: 19px;
-  padding: 0 6px;
-  border: 1.5px solid #2a1d28;
-  border-radius: 999px;
-  background: #f3e3c6;
-  color: #2a1d28;
-  font-size: 10px;
-  font-weight: 900;
-}
-.chat-quick-btn:hover {
-  background: #e87a58;
-  color: #fff7e6;
-}
-
-/* Bottom-Right Action Pills */
-.action-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 38px;
-  padding: 0 13px;
-  border: 2.5px solid #2a1d28;
-  border-radius: 12px;
-  background: rgba(255, 247, 230, 0.96);
-  color: #2a1d28;
+  color: inherit;
   font-size: 12.5px;
-  font-weight: 900;
-  box-shadow: 0 4px 0 #78472b;
-  transition: transform 0.12s ease, background 0.12s ease;
+  outline: none;
+  box-shadow: none;
+  user-select: text;
 }
-.action-pill:hover {
-  transform: translateY(-2px);
-  background: #fff9d6;
+.quick-input::placeholder {
+  color: rgba(92, 68, 52, 0.64);
 }
-.board-pill {
-  background: linear-gradient(180deg, #fff1a8 0%, #ffd972 100%);
+.quick-input:focus {
+  outline: none;
+  box-shadow: none;
 }
-.board-pill.drag-ready {
-  border-style: dashed;
-  border-color: #e87a58;
+.bar-divider {
+  width: 1px;
+  height: 18px;
+  background: rgba(168, 128, 86, 0.26);
+  flex: none;
 }
-.board-pill.drop-hot {
-  transform: scale(1.06) translateY(-2px);
-  background: #e87a58;
-  color: #fff7e6;
-}
-.pill-ico {
-  font-size: 15px;
-}
-.pill-count {
-  padding: 0 6px;
-  border: 1.5px solid #2a1d28;
+.micro-icon-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
   border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 900;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  flex: none;
+  transition: background 0.14s ease, transform 0.14s ease;
 }
-.pill-count.alert { background: #e64848; color: #fff; }
-.pill-count.choice { background: #e87a58; color: #fff; }
-.pill-count.gold { background: #ffd972; color: #2a1d28; }
+.micro-icon-btn:hover:not(:disabled) {
+  background: rgba(217, 194, 160, 0.38);
+}
+.send-micro {
+  background: rgba(224, 122, 82, 0.92);
+  color: #fff;
+}
+.send-micro:hover:not(:disabled) {
+  background: #d8653c;
+}
+.mini-spin {
+  width: 12px;
+  height: 12px;
+  border-width: 1.5px;
+}
+.micro-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #e8a848;
+}
 
-/* Harmonious Dark Lantern-Wood HUD Theme */
-[data-town-theme="dark"] .town-plaque,
-[data-town-theme="dark"] .hud-pill,
-[data-town-theme="dark"] .zoom-rack,
-[data-town-theme="dark"] .dock-shell,
-[data-town-theme="dark"] .action-pill,
-[data-town-theme="dark"] .hud-popover,
-[data-town-theme="dark"] .hover-tooltip,
+/* Harmonized Dark Theme (ink-dark) */
+[data-town-theme="dark"] .town-pill,
+[data-town-theme="dark"] .quick-dispatch-bar,
 [data-town-theme="dark"] .town-loading-pill {
-  background: rgba(36, 27, 38, 0.93);
-  color: #f6ead4;
-  border-color: #c78f52;
-  box-shadow: 0 4px 0 #4d2e1e, 0 10px 24px rgba(0, 0, 0, 0.45);
+  background: rgba(26, 22, 34, 0.84);
+  color: #f4ead8;
+  border-color: rgba(214, 174, 122, 0.24);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.42);
 }
-[data-town-theme="dark"] .plaque-title-row h1,
-[data-town-theme="dark"] .dock-toggle,
-[data-town-theme="dark"] .zoom-btn,
-[data-town-theme="dark"] .toggle-row {
-  color: #fff3d6;
+[data-town-theme="dark"] button.town-pill:hover {
+  background: rgba(36, 30, 48, 0.94);
+  border-color: rgba(214, 174, 122, 0.44);
 }
-[data-town-theme="dark"] .meta-chip,
-[data-town-theme="dark"] .kbd-mini {
-  background: #2f2332;
-  border-color: #6b462b;
-  color: #ffd972;
+[data-town-theme="dark"] button.town-pill.active {
+  background: rgba(62, 48, 72, 0.95);
+  border-color: rgba(255, 217, 114, 0.54);
 }
-[data-town-theme="dark"] .board-pill {
-  background: linear-gradient(180deg, #b87338 0%, #8c4d27 100%);
-  color: #fff9d6;
+[data-town-theme="dark"] .town-pill.urgent-pill {
+  background: rgba(214, 58, 58, 0.92);
+  border-color: rgba(255, 168, 168, 0.46);
+  color: #fff;
 }
-[data-town-theme="dark"] .citizen-chip,
-[data-town-theme="dark"] .tier-btn,
-[data-town-theme="dark"] .urgent-row {
-  background: #2c2030;
-  border-color: #78472b;
-  color: #f6ead4;
+[data-town-theme="dark"] .plaque-clock {
+  color: #f0c982;
 }
-[data-town-theme="dark"] .citizen-chip.selected,
-[data-town-theme="dark"] .tier-btn.active {
-  background: #ffd972;
-  color: #2a1d28;
+[data-town-theme="dark"] .plaque-weather {
+  color: rgba(244, 234, 216, 0.72);
 }
-[data-town-theme="dark"] .tier-btn small,
-[data-town-theme="dark"] .pop-empty,
-[data-town-theme="dark"] .pop-head small {
-  color: #cbb59c;
+[data-town-theme="dark"] .active-task-chip {
+  background: rgba(126, 245, 232, 0.16);
+  color: #8df2e6;
+}
+[data-town-theme="dark"] .world-event-pill {
+  background: rgba(44, 33, 46, 0.88);
+  border-color: rgba(255, 217, 114, 0.34);
+  color: #ffe8a8;
+}
+[data-town-theme="dark"] .world-event-pill small {
+  color: rgba(244, 234, 216, 0.72);
+}
+[data-town-theme="dark"] .unread-dot {
+  box-shadow: 0 0 0 2px rgba(26, 22, 34, 0.9);
+}
+[data-town-theme="dark"] .hud-popover {
+  background: rgba(28, 24, 38, 0.94);
+  color: #f4ead8;
+  border-color: rgba(214, 174, 122, 0.24);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.56);
+}
+[data-town-theme="dark"] .pop-head {
+  border-bottom-color: rgba(214, 174, 122, 0.16);
+}
+[data-town-theme="dark"] .pop-head small,
+[data-town-theme="dark"] .setting-hint,
+[data-town-theme="dark"] .tier-chip small {
+  color: rgba(235, 220, 198, 0.64);
+}
+[data-town-theme="dark"] .setting-label {
+  color: #f0c982;
+}
+[data-town-theme="dark"] .tier-chip {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(214, 174, 122, 0.2);
+  color: #f4ead8;
+}
+[data-town-theme="dark"] .tier-chip.active {
+  background: rgba(255, 217, 114, 0.18);
+  border-color: rgba(255, 217, 114, 0.56);
+  color: #ffe8a8;
 }
 [data-town-theme="dark"] .budget-meter {
-  background: #1d1520;
+  background: rgba(255, 255, 255, 0.05);
 }
 [data-town-theme="dark"] .budget-row {
-  color: #ffd972;
+  color: #f0c982;
 }
-[data-town-theme="dark"] .chat-quick-btn,
-[data-town-theme="dark"] .pop-link-btn,
-[data-town-theme="dark"] .mobile-nav-btn {
-  background: #3a2a3b;
-  border-color: #8c5a37;
-  color: #ffd972;
+[data-town-theme="dark"] .seg-row {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(214, 174, 122, 0.2);
 }
-[data-town-theme="dark"] .dock-invite-btn {
-  background: #e87a58;
-  border-color: #ffd972;
-  color: #1e141f;
+[data-town-theme="dark"] .seg-btn {
+  color: rgba(244, 234, 216, 0.7);
 }
-[data-town-theme="dark"] .world-event-banner {
-  background: linear-gradient(90deg, #5c3a23 0%, #78472b 100%);
-  border-color: #ffd972;
-  color: #fff9d6;
+[data-town-theme="dark"] .seg-btn.active {
+  background: rgba(255, 217, 114, 0.2);
+  color: #ffe8a8;
 }
-[data-town-theme="dark"] .ev-copy small {
-  color: #f3e3c6;
+[data-town-theme="dark"] .setting-actions {
+  border-top-color: rgba(214, 174, 122, 0.16);
+}
+[data-town-theme="dark"] .pop-action-row {
+  color: #f4ead8;
+}
+[data-town-theme="dark"] .pop-action-row:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+[data-town-theme="dark"] .pop-action-row.subtle {
+  color: rgba(235, 220, 198, 0.72);
+}
+[data-town-theme="dark"] .kbd-mini {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(214, 174, 122, 0.24);
+  color: #f0c982;
+}
+[data-town-theme="dark"] .urgent-row {
+  background: rgba(230, 72, 72, 0.14);
+  border-color: rgba(230, 72, 72, 0.42);
+  color: #f4ead8;
+}
+[data-town-theme="dark"] .urgent-copy span {
+  color: rgba(244, 234, 216, 0.72);
+}
+[data-town-theme="dark"] .quick-dispatch-bar:focus-within {
+  background: rgba(34, 28, 46, 0.94);
+  border-color: rgba(255, 217, 114, 0.5);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.52), 0 0 0 3px rgba(255, 217, 114, 0.14);
+}
+[data-town-theme="dark"] .quick-input::placeholder {
+  color: rgba(235, 220, 198, 0.52);
+}
+[data-town-theme="dark"] .bar-divider {
+  background: rgba(214, 174, 122, 0.2);
+}
+[data-town-theme="dark"] .micro-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
 }
 
 @media (max-width: 1099px) {
   .mobile-nav-btn {
     display: inline-grid;
     place-items: center;
-  }
-}
-@media (max-width: 900px) {
-  .hide-md {
-    display: none;
-  }
-  .hud-bl {
-    max-width: calc(100% - 24px);
-    bottom: 60px;
   }
 }
 @media (max-width: 640px) {
@@ -1986,23 +1776,18 @@ onBeforeUnmount(() => {
   .hud-tl {
     top: 8px;
     left: 8px;
+    max-width: calc(100vw - 110px);
   }
   .hud-tr {
     top: 8px;
     right: 8px;
   }
-  .hud-br {
-    right: 8px;
-    bottom: 8px;
-    gap: 5px;
+  .hud-bc {
+    bottom: 10px;
+    width: calc(100% - 16px);
   }
-  .action-pill {
-    min-height: 34px;
-    padding: 0 10px;
-    font-size: 11.5px;
-  }
-  .hover-tooltip {
-    display: none;
+  .plaque-name {
+    max-width: 96px;
   }
 }
 </style>

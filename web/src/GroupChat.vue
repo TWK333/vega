@@ -1603,6 +1603,7 @@ onBeforeUnmount(() => {
           :group="group"
           :group-id="groupId"
           :work-members="workMembers"
+          :work-loading="workLoading"
           :messages="mergedRows"
           :avatars="avatars"
           :task-status="taskStatus"
@@ -1899,17 +1900,18 @@ onBeforeUnmount(() => {
 <style scoped>
 .group-workspace { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .town-stage-wrap { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
-.town-banner { position: absolute; top: 68px; left: 50%; z-index: 44; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border: 2px solid #2a1d28; border-radius: 10px; font-size: 12px; font-weight: 700; box-shadow: 0 3px 0 #78472b; }
-.town-banner.error { background: #fdeceb; color: #9a3730; border-color: #9a3730; }
-.town-banner.notice { background: #fff9d6; color: #2a1d28; }
+.town-banner { position: absolute; top: 56px; left: 50%; z-index: 44; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; padding: 6px 13px; border: 1px solid rgba(168, 128, 86, 0.36); border-radius: 999px; font-size: 12px; font-weight: 600; box-shadow: 0 6px 20px rgba(42, 29, 40, 0.14); backdrop-filter: blur(12px); }
+.town-banner.error { background: rgba(253, 236, 235, 0.94); color: #9a3730; border-color: rgba(196, 68, 68, 0.42); }
+.town-banner.notice { background: rgba(255, 250, 240, 0.92); color: #2f2228; }
+[data-town-theme="dark"] .town-banner.notice { background: rgba(28, 24, 38, 0.9); color: #f4ead8; border-color: rgba(214, 174, 122, 0.28); }
 .town-enter-btn { border-color: #c78f52 !important; background: #fff7e6 !important; color: #78472b !important; font-weight: 700; }
 [data-town-theme="dark"] .town-enter-btn { border-color: #8c5a37 !important; background: #2e2230 !important; color: #ffd972 !important; }
 .group-body.town-overlay-host { flex: 0; min-height: 0; }
 .group-panel.over-town { position: absolute; top: 0; right: 0; bottom: 0; z-index: 52; box-shadow: -8px 0 28px rgba(30, 20, 31, 0.32); }
-.town-task-backdrop { position: fixed; inset: 0; z-index: 64; display: grid; place-items: center; padding: 18px; background: rgba(30, 20, 31, 0.56); backdrop-filter: blur(2px); }
-.town-task-modal { display: flex; flex-direction: column; width: min(820px, 100%); max-height: min(88vh, 800px); overflow: hidden; border: 3px solid #2a1d28; border-radius: 14px; background: var(--surface); color: var(--text); box-shadow: 0 10px 0 #78472b, 0 22px 48px rgba(0, 0, 0, 0.45); }
-.town-task-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 2px solid #c78f52; background: #fff7e6; color: #2a1d28; }
-[data-town-theme="dark"] .town-task-head { background: #2d2230; color: #fff3d6; border-bottom-color: #78472b; }
+.town-task-backdrop { position: fixed; inset: 0; z-index: 64; display: grid; place-items: center; padding: 18px; background: rgba(20, 16, 28, 0.56); backdrop-filter: blur(4px); }
+.town-task-modal { display: flex; flex-direction: column; width: min(820px, 100%); max-height: min(88vh, 800px); overflow: hidden; border: 1px solid rgba(168, 128, 86, 0.36); border-radius: 14px; background: var(--surface); color: var(--text); box-shadow: 0 22px 54px rgba(0, 0, 0, 0.38); }
+.town-task-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 16px; border-bottom: 1px solid rgba(168, 128, 86, 0.26); background: rgba(255, 250, 240, 0.92); color: #2a1d28; }
+[data-town-theme="dark"] .town-task-head { background: rgba(30, 24, 38, 0.94); color: #fff3d6; border-bottom-color: rgba(214, 174, 122, 0.2); }
 .town-task-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .town-task-title h3 { margin: 0; font-size: 14.5px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .town-task-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }

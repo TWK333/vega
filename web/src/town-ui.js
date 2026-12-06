@@ -22,16 +22,22 @@ export const TOWN_DAY_PHASES = Object.freeze({
 });
 
 export const TOWN_WEATHER_META = Object.freeze({
-  sparkle_sun: { label: "晴空闪耀", icon: "✨" },
-  sun: { label: "暖阳微醺", icon: "☀️" },
-  partly_cloudy: { label: "多云晴朗", icon: "⛅" },
-  breeze: { label: "清风拂面", icon: "🍃" },
-  cloudy: { label: "云层轻掩", icon: "☁️" },
-  drizzle: { label: "绵绵细雨", icon: "🌦️" },
-  rain: { label: "落雨听檐", icon: "🌧️" },
-  thunder: { label: "阵雷急雨", icon: "⛈️" },
-  storm_fog: { label: "迷雾风暴", icon: "🌫️" },
+  sparkle_sun: { label: "晴空闪耀", short: "晴朗", icon: "✨" },
+  sun: { label: "暖阳微醺", short: "暖阳", icon: "☀️" },
+  partly_cloudy: { label: "多云晴朗", short: "多云", icon: "⛅" },
+  breeze: { label: "清风拂面", short: "清风", icon: "🍃" },
+  cloudy: { label: "云层轻掩", short: "阴云", icon: "☁️" },
+  drizzle: { label: "绵绵细雨", short: "细雨", icon: "🌦️" },
+  rain: { label: "落雨听檐", short: "落雨", icon: "🌧️" },
+  thunder: { label: "阵雷急雨", short: "雷雨", icon: "⛈️" },
+  storm_fog: { label: "迷雾风暴", short: "迷雾", icon: "🌫️" },
 });
+
+export const RESIDENT_MODE_OPTIONS = Object.freeze([
+  { id: "auto", label: "智能", desc: "<3 市民显示全部，≥3 仅留老麦值守酒馆" },
+  { id: "all", label: "全部", desc: "常驻显示老麦、星璃与邮差阿羽" },
+  { id: "off", label: "隐藏", desc: "仅显示你的热心市民" },
+]);
 
 export const TOWN_EMOTE_GLYPHS = Object.freeze({
   heart: "❤️",

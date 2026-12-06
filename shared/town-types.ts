@@ -105,6 +105,9 @@ export type NpcPriority =
 export const VIVIDNESS_TIERS = ["off", "eco", "standard", "vivid"] as const;
 export type VividnessTier = (typeof VIVIDNESS_TIERS)[number];
 
+export const RESIDENT_MODES = ["auto", "all", "off"] as const;
+export type TownResidentMode = (typeof RESIDENT_MODES)[number];
+
 export const VIVIDNESS_DAILY_TOKEN_CAPS: Record<VividnessTier, number> = {
   off: 0,
   eco: 15_000,
@@ -169,6 +172,7 @@ export type TownState = {
   weatherUpdatedAt: number;
   vividness: VividnessTier;
   showResidents: boolean;
+  residentMode?: TownResidentMode;
   activeEvent: TownWorldEvent | null;
   /** Consecutive completed real tasks inside a rolling window to trigger Harvest Fireworks at 3. */
   recentCompletions: number[];
@@ -540,6 +544,7 @@ export type TownStateView = {
   weather: TownWeatherId;
   vividness: VividnessTier;
   showResidents: boolean;
+  residentMode: TownResidentMode;
   activeEvent: TownWorldEvent | null;
   budget: TownBudgetStatus;
 };
@@ -778,6 +783,10 @@ export function isTownTrophyIcon(value: unknown): value is TownTrophyIcon {
 
 export function isVividnessTier(value: unknown): value is VividnessTier {
   return typeof value === "string" && (VIVIDNESS_TIERS as readonly string[]).includes(value);
+}
+
+export function isResidentMode(value: unknown): value is TownResidentMode {
+  return typeof value === "string" && (RESIDENT_MODES as readonly string[]).includes(value);
 }
 
 export function isNpcActivity(value: unknown): value is NpcActivity {
