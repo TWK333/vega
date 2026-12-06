@@ -263,8 +263,9 @@ export function hash2(key, seedOffset = 29) {
 
 export const cellKey = (q, r) => `${q},${r}`;
 export const parseCellKey = (key) => {
-  const [q, r] = key.split(",").map(Number);
-  return { q, r };
+  const comma = key.indexOf(",");
+  if (comma < 0) return { q: Number(key), r: NaN };
+  return { q: Number(key.slice(0, comma)), r: Number(key.slice(comma + 1)) };
 };
 export const hexDist = (a, b) =>
   (Math.abs(a.q - b.q) + Math.abs(a.q + a.r - b.q - b.r) + Math.abs(a.r - b.r)) / 2;
@@ -762,76 +763,140 @@ export function jitteredSite(q, r, seedOffset = 29, isFog = false) {
   };
 }
 
-export function clipVoronoiCell(site, allSites) {
-  const M = 520;
-  let poly = [
-    { x: site.x - M, y: site.y - M, neighbor: null },
-    { x: site.x + M, y: site.y - M, neighbor: null },
-    { x: site.x + M, y: site.y + M, neighbor: null },
-    { x: site.x - M, y: site.y + M, neighbor: null },
-  ];
+const VORONOI_MAX_DIST_SQ = (SPACING * 3.4) ** 2;
+const VORONOI_CLEAN_DIST_SQ = 0.6 * 0.6;
 
-  const nearby = allSites
-    .filter((s) => s.key !== site.key)
-    .map((s) => ({ s, d2: (s.x - site.x) ** 2 + (s.y - site.y) ** 2 }))
-    .filter((item) => item.d2 < (SPACING * 3.4) ** 2)
-    .sort((a, b) => a.d2 - b.d2 || String(a.s.key).localeCompare(String(b.s.key)));
+function clipVoronoiWithNearby(site, nearby) {
+  const M = 520;
+  const sx = site.x;
+  const sy = site.y;
+  let poly = [
+    { x: sx - M, y: sy - M, neighbor: null },
+    { x: sx + M, y: sy - M, neighbor: null },
+    { x: sx + M, y: sy + M, neighbor: null },
+    { x: sx - M, y: sy + M, neighbor: null },
+  ];
+  let maxR2 = 2 * M * M;
 
   const EPS = 1e-6;
-  for (const { s: other } of nearby) {
-    const mx = (site.x + other.x) * 0.5;
-    const my = (site.y + other.y) * 0.5;
-    const nx = site.x - other.x;
-    const ny = site.y - other.y;
-    const side = (p) => (p.x - mx) * nx + (p.y - my) * ny;
-
-    const out = [];
+  for (let k = 0; k < nearby.length; k++) {
+    const item = nearby[k];
+    // Once bisector distance (d/2) strictly exceeds farthest polygon vertex (sqrt(maxR2)),
+    // no remaining neighbor (sorted by non-decreasing d2) can clip the polygon.
+    if (item.d2 > 4 * maxR2 + 1) break;
+    const other = item.s;
     const n = poly.length;
     if (n < 3) break;
+
+    const mx = (sx + other.x) * 0.5;
+    const my = (sy + other.y) * 0.5;
+    const nx = sx - other.x;
+    const ny = sy - other.y;
+
+    // Fast scan: skip rebuilding poly when all vertices already lie on the kept side.
+    let allIn = true;
     for (let i = 0; i < n; i++) {
-      const cur = poly[i];
-      const nxt = poly[(i + 1) % n];
-      const dCur = side(cur);
-      const dNxt = side(nxt);
-      const inCur = dCur >= -EPS;
+      const p = poly[i];
+      if ((p.x - mx) * nx + (p.y - my) * ny < -EPS) {
+        allIn = false;
+        break;
+      }
+    }
+    if (allIn) continue;
+
+    const out = [];
+    let nextMaxR2 = 0;
+    let cur = poly[0];
+    let dCur = (cur.x - mx) * nx + (cur.y - my) * ny;
+    let inCur = dCur >= -EPS;
+    for (let i = 0; i < n; i++) {
+      const nxt = poly[i + 1 < n ? i + 1 : 0];
+      const dNxt = (nxt.x - mx) * nx + (nxt.y - my) * ny;
       const inNxt = dNxt >= -EPS;
 
       if (inCur && inNxt) {
         out.push(cur);
+        const rx = cur.x - sx;
+        const ry = cur.y - sy;
+        const r2 = rx * rx + ry * ry;
+        if (r2 > nextMaxR2) nextMaxR2 = r2;
       } else if (inCur && !inNxt) {
         out.push(cur);
+        const rx0 = cur.x - sx;
+        const ry0 = cur.y - sy;
+        const r20 = rx0 * rx0 + ry0 * ry0;
+        if (r20 > nextMaxR2) nextMaxR2 = r20;
         const t = dCur / (dCur - dNxt);
-        out.push({
-          x: cur.x + (nxt.x - cur.x) * t,
-          y: cur.y + (nxt.y - cur.y) * t,
-          neighbor: other.key,
-        });
+        const ix = cur.x + (nxt.x - cur.x) * t;
+        const iy = cur.y + (nxt.y - cur.y) * t;
+        out.push({ x: ix, y: iy, neighbor: other.key });
+        const rx1 = ix - sx;
+        const ry1 = iy - sy;
+        const r21 = rx1 * rx1 + ry1 * ry1;
+        if (r21 > nextMaxR2) nextMaxR2 = r21;
       } else if (!inCur && inNxt) {
         const t = dCur / (dCur - dNxt);
-        out.push({
-          x: cur.x + (nxt.x - cur.x) * t,
-          y: cur.y + (nxt.y - cur.y) * t,
-          neighbor: cur.neighbor,
-        });
+        const ix = cur.x + (nxt.x - cur.x) * t;
+        const iy = cur.y + (nxt.y - cur.y) * t;
+        out.push({ x: ix, y: iy, neighbor: cur.neighbor });
+        const rx1 = ix - sx;
+        const ry1 = iy - sy;
+        const r21 = rx1 * rx1 + ry1 * ry1;
+        if (r21 > nextMaxR2) nextMaxR2 = r21;
       }
+
+      cur = nxt;
+      dCur = dNxt;
+      inCur = inNxt;
     }
     poly = out;
+    maxR2 = nextMaxR2;
   }
 
   const cleaned = [];
   for (let i = 0; i < poly.length; i++) {
     const cur = poly[i];
     const prev = cleaned[cleaned.length - 1];
-    if (!prev || Math.hypot(cur.x - prev.x, cur.y - prev.y) > 0.6) cleaned.push(cur);
+    if (!prev) {
+      cleaned.push(cur);
+    } else {
+      const dx = cur.x - prev.x;
+      const dy = cur.y - prev.y;
+      if (dx * dx + dy * dy > VORONOI_CLEAN_DIST_SQ) cleaned.push(cur);
+    }
   }
-  if (
-    cleaned.length > 2 &&
-    Math.hypot(cleaned[0].x - cleaned[cleaned.length - 1].x, cleaned[0].y - cleaned[cleaned.length - 1].y) <= 0.6
-  ) {
-    cleaned.pop();
+  if (cleaned.length > 2) {
+    const first = cleaned[0];
+    const last = cleaned[cleaned.length - 1];
+    const dx = first.x - last.x;
+    const dy = first.y - last.y;
+    if (dx * dx + dy * dy <= VORONOI_CLEAN_DIST_SQ) cleaned.pop();
   }
   return cleaned;
 }
+
+function compareNearbySites(a, b) {
+  return a.d2 - b.d2 || String(a.s.key).localeCompare(String(b.s.key));
+}
+
+export function clipVoronoiCell(site, allSites) {
+  const sx = site.x;
+  const sy = site.y;
+  const sKey = site.key;
+  const nearby = [];
+  for (let i = 0; i < allSites.length; i++) {
+    const s = allSites[i];
+    if (s.key === sKey) continue;
+    const dx = s.x - sx;
+    const dy = s.y - sy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < VORONOI_MAX_DIST_SQ) nearby.push({ s, d2 });
+  }
+  nearby.sort(compareNearbySites);
+  return clipVoronoiWithNearby(site, nearby);
+}
+
+const FRACTAL_AMPS = [0.145, 0.11, 0.08];
 
 export function fractalEdge(pA, pB, seedOffset = 29, cache = new Map()) {
   const kA = `${Math.round(pA.x * 10)}:${Math.round(pA.y * 10)}`;
@@ -847,30 +912,38 @@ export function fractalEdge(pA, pB, seedOffset = 29, cache = new Map()) {
     const depth = baseLen > 75 ? 3 : baseLen > 30 ? 2 : baseLen > 12 ? 1 : 0;
     // Balanced 3-octave coastline perturbation: keeps hand-drawn cartographic character
     // without carving deep concave bites that clip or push centered labels into corners.
-    const amps = [0.145, 0.11, 0.08];
-
-    function subdivide(a, b, level, tag) {
-      if (level >= depth) return [a, b];
+    pts = [start];
+    const subdivideInto = (a, b, level, tag) => {
+      if (level >= depth) {
+        pts.push(b);
+        return;
+      }
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const len = Math.hypot(dx, dy);
-      if (len < 7) return [a, b];
+      if (len < 7) {
+        pts.push(b);
+        return;
+      }
       const nx = -dy / len;
       const ny = dx / len;
       const t = 0.42 + hash2(`ft:${cacheKey}:${tag}`, seedOffset) * 0.16;
-      const disp = (hash2(`fd:${cacheKey}:${tag}`, seedOffset) - 0.5) * 2 * amps[level] * len;
+      const disp = (hash2(`fd:${cacheKey}:${tag}`, seedOffset) - 0.5) * 2 * FRACTAL_AMPS[level] * len;
       const mid = {
         x: a.x + dx * t + nx * disp,
         y: a.y + dy * t + ny * disp,
       };
-      const left = subdivide(a, mid, level + 1, tag + "L");
-      const right = subdivide(mid, b, level + 1, tag + "R");
-      return [...left.slice(0, -1), ...right];
-    }
-    pts = subdivide(start, end, 0, "");
+      subdivideInto(a, mid, level + 1, tag + "L");
+      subdivideInto(mid, b, level + 1, tag + "R");
+    };
+    subdivideInto(start, end, 0, "");
     cache.set(cacheKey, pts);
   }
-  return reversed ? [...pts].reverse() : pts;
+  if (!reversed) return pts;
+  const n = pts.length;
+  const rev = new Array(n);
+  for (let i = 0; i < n; i++) rev[i] = pts[n - 1 - i];
+  return rev;
 }
 
 export function ptsToPolyline(pts, includeMove = true) {
@@ -916,20 +989,41 @@ export function polygonCentroid(verts) {
 function computeCellVisualCenter(allPts, fallbackPoly) {
   const pts = allPts?.length >= 3 ? allPts : fallbackPoly;
   const areaC = polygonAreaAndCentroid(pts);
+  const nPts = pts.length;
+  const xy = new Float64Array(nPts * 2);
+  const segBuf = new Float64Array(nPts * 10);
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
   let maxY = -Infinity;
-  const segs = [];
-  for (let i = 0; i < pts.length; i++) {
+  for (let i = 0; i < nPts; i++) {
     const p = pts[i];
-    const q = pts[(i + 1) % pts.length];
-    if (p.x < minX) minX = p.x;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.y > maxY) maxY = p.y;
-    segs.push({ ax: p.x, ay: p.y, bx: q.x, by: q.y });
+    const q = pts[i + 1 < nPts ? i + 1 : 0];
+    const ax = p.x;
+    const ay = p.y;
+    const bx = q.x;
+    const by = q.y;
+    xy[i * 2] = ax;
+    xy[i * 2 + 1] = ay;
+    if (ax < minX) minX = ax;
+    if (ax > maxX) maxX = ax;
+    if (ay < minY) minY = ay;
+    if (ay > maxY) maxY = ay;
+    const o = i * 10;
+    segBuf[o] = ax;
+    segBuf[o + 1] = ay;
+    segBuf[o + 2] = bx;
+    segBuf[o + 3] = by;
+    segBuf[o + 4] = ax < bx ? ax : bx;
+    segBuf[o + 5] = ax > bx ? ax : bx;
+    segBuf[o + 6] = ay < by ? ay : by;
+    segBuf[o + 7] = ay > by ? ay : by;
+    const dx = bx - ax;
+    const dy = by - ay;
+    segBuf[o + 8] = dx;
+    segBuf[o + 9] = dy;
   }
+  polyXYCache.set(pts, xy);
   const bbox = {
     minX,
     maxX,
@@ -938,25 +1032,30 @@ function computeCellVisualCenter(allPts, fallbackPoly) {
     width: Math.max(1, maxX - minX),
     height: Math.max(1, maxY - minY),
   };
-  const cellStub = [{ allPts: pts, _bbox: { minX, maxX, minY, maxY } }];
+  const cellStub = [{ allPts: pts, _xy: xy, _bbox: { minX, maxX, minY, maxY } }];
   const polyC = fallbackPoly?.length >= 3 ? polygonCentroid(fallbackPoly) : areaC;
   const bboxC = { x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5 };
 
-  const raw = [areaC, polyC, bboxC];
+  const interior = [];
+  const tryPushRaw = (x, y) => {
+    if (!pointInPolygonXY(x, y, xy)) return;
+    const dEdge = nPts ? distToBoundaryBuf(x, y, segBuf, Infinity) : 40;
+    interior.push({ x, y, dEdge });
+  };
+  tryPushRaw(areaC.x, areaC.y);
+  tryPushRaw(polyC.x, polyC.y);
+  tryPushRaw(bboxC.x, bboxC.y);
   const steps = 5;
   for (let gy = 1; gy < steps; gy++) {
     const y = minY + (bbox.height * gy) / steps;
+    const crossCount = fillHorizontalCrossings(y, xy, scratchSingleCross);
+    if (!crossCount) continue;
     for (let gx = 1; gx < steps; gx++) {
       const x = minX + (bbox.width * gx) / steps;
-      raw.push({ x, y });
+      if (!isInsideFromCrossings(x, scratchSingleCross, crossCount)) continue;
+      const dEdge = nPts ? distToBoundaryBuf(x, y, segBuf, Infinity) : 40;
+      interior.push({ x, y, dEdge });
     }
-  }
-
-  const interior = [];
-  for (const pt of raw) {
-    if (!pointInPolygon(pt.x, pt.y, pts)) continue;
-    const dEdge = segs.length ? distToBoundary(pt.x, pt.y, segs) : 40;
-    interior.push({ x: pt.x, y: pt.y, dEdge });
   }
   if (!interior.length) {
     return {
@@ -973,27 +1072,31 @@ function computeCellVisualCenter(allPts, fallbackPoly) {
   // Add cavity-recentered refinements around the area centroid and deepest pole
   interior.sort((a, b) => b.dEdge - a.dEdge || a.x - b.x || a.y - b.y);
   const seeds = [interior[0]];
-  if (pointInPolygon(areaC.x, areaC.y, pts)) seeds.push({ x: areaC.x, y: areaC.y });
-  for (const seed of seeds) {
-    let px = seed.x;
-    let py = seed.y;
+  if (pointInPolygonXY(areaC.x, areaC.y, xy)) seeds.push({ x: areaC.x, y: areaC.y });
+  for (let si = 0; si < seeds.length; si++) {
+    let px = seeds[si].x;
+    let py = seeds[si].y;
     for (let iter = 0; iter < 2; iter++) {
       const cav = measureCavity(px, py, cellStub, 0);
       const rx = px + (cav.right - cav.left) * 0.5;
       const ry = py + (cav.down - cav.up) * 0.45;
-      if (!pointInPolygon(rx, ry, pts)) break;
+      if (!pointInPolygonXY(rx, ry, xy)) break;
       px = rx;
       py = ry;
-      interior.push({ x: px, y: py, dEdge: segs.length ? distToBoundary(px, py, segs) : 40 });
+      interior.push({ x: px, y: py, dEdge: nPts ? distToBoundaryBuf(px, py, segBuf, Infinity) : 40 });
     }
   }
 
   let best = null;
-  for (const cand of interior) {
+  for (let i = 0; i < interior.length; i++) {
+    const cand = interior[i];
     const cav = measureCavity(cand.x, cand.y, cellStub, 0);
     // Also evaluate horizontal clearance slightly below center (where detail-view nameplates sit)
     const plateY = cand.y + 18;
-    const cavPlate = pointInPolygon(cand.x, plateY, pts) ? measureCavity(cand.x, plateY, cellStub, 0) : null;
+    const cavPlate =
+      plateY <= maxY && pointInPolygonXY(cand.x, plateY, xy)
+        ? measureCavity(cand.x, plateY, cellStub, 0)
+        : null;
     const asymX = Math.abs(cav.right - cav.left) / Math.max(1, cav.spanW);
     const asymY = Math.abs(cav.down - cav.up) / Math.max(1, cav.spanH);
     const dCenter = Math.hypot(cand.x - areaC.x, cand.y - areaC.y);
@@ -1018,6 +1121,7 @@ function computeCellVisualCenter(allPts, fallbackPoly) {
     inscribedW: Math.max(84, Math.min(best.cav.balancedHalfW * 2, best.cav.spanW * 0.92)),
     inscribedH: Math.max(52, Math.min(best.cav.balancedHalfH * 2, best.cav.spanH * 0.92)),
     bbox,
+    _xy: xy,
   };
 }
 
@@ -1048,6 +1152,60 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     };
   }
 
+  // Indexed occupancy mirrors (eliminates repeated parseCellKey/axialToWorld scans in inner scoring loops)
+  const occList = [];
+  const provOccMap = new Map(); // provinceId -> Array<{ key, q, r, wx, wy, node }>
+  const junOccMap = new Map(); // `${provinceId}|${junId}` -> Array<{ q, r }>
+  const registerOcc = (k, q, r, node) => {
+    const wx = SPACING * (q + r * 0.5);
+    const wy = SPACING * (SQRT3 / 2) * r;
+    const rec = { key: k, q, r, wx, wy, node };
+    occupied.set(k, node);
+    occList.push(rec);
+    let pList = provOccMap.get(node.provinceId);
+    if (!pList) {
+      pList = [];
+      provOccMap.set(node.provinceId, pList);
+    }
+    pList.push(rec);
+    if (node.kind === "task") {
+      const jk = `${node.provinceId}|${node.junId}`;
+      let jList = junOccMap.get(jk);
+      if (!jList) {
+        jList = [];
+        junOccMap.set(jk, jList);
+      }
+      jList.push({ q, r });
+    }
+  };
+  const rebuildOccIndex = () => {
+    occList.length = 0;
+    provOccMap.clear();
+    junOccMap.clear();
+    for (const [k, node] of occupied.entries()) {
+      const { q, r } = parseCellKey(k);
+      const wx = SPACING * (q + r * 0.5);
+      const wy = SPACING * (SQRT3 / 2) * r;
+      const rec = { key: k, q, r, wx, wy, node };
+      occList.push(rec);
+      let pList = provOccMap.get(node.provinceId);
+      if (!pList) {
+        pList = [];
+        provOccMap.set(node.provinceId, pList);
+      }
+      pList.push(rec);
+      if (node.kind === "task") {
+        const jk = `${node.provinceId}|${node.junId}`;
+        let jList = junOccMap.get(jk);
+        if (!jList) {
+          jList = [];
+          junOccMap.set(jk, jList);
+        }
+        jList.push({ q, r });
+      }
+    }
+  };
+
   // 1. Place every bot's Capital (治所) first, honoring previousCells if still free.
   const fallbackPool = capitalSeedsForCount(Math.max(provinces.length + 6, 12));
   const capitalCoords = new Map(); // provinceId -> { q, r }
@@ -1064,7 +1222,7 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     }
     const k = cellKey(chosen.q, chosen.r);
     const node = { kind: "capital", id: cid, provinceId: prov.id, junId: cid, province: prov };
-    occupied.set(k, node);
+    registerOcc(k, chosen.q, chosen.r, node);
     nodeCells.set(cid, chosen);
     nextCells.set(cid, { q: chosen.q, r: chosen.r, provinceId: prov.id });
     capitalCoords.set(prov.id, chosen);
@@ -1113,16 +1271,14 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
 
   function computeProvinceDrift(provinceId) {
     const myCapWorld = capWorld.get(provinceId);
+    const pList = provOccMap.get(provinceId) || [];
     let provSumX = 0;
     let provSumY = 0;
-    let provCount = 0;
-    for (const [ok, onode] of occupied.entries()) {
-      if (onode.provinceId !== provinceId) continue;
-      const op = parseCellKey(ok);
-      const ow = axialToWorld(op.q, op.r);
-      provSumX += ow.x - myCapWorld.x;
-      provSumY += ow.y - myCapWorld.y;
-      provCount++;
+    const provCount = pList.length;
+    for (let i = 0; i < provCount; i++) {
+      const rec = pList[i];
+      provSumX += rec.wx - myCapWorld.x;
+      provSumY += rec.wy - myCapWorld.y;
     }
     return { provSumX, provSumY, provCount, driftLen: Math.hypot(provSumX, provSumY) };
   }
@@ -1182,16 +1338,19 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     const compactRadiusScore = -(meanDist / SPACING) * 2.2;
 
     // Anti-wrap / central-mass guard: penalize C/U-shapes whose centroid falls on a capital or foreign tile
-    let minForeignDist = Infinity;
-    for (const [ok, onode] of occupied.entries()) {
-      if (ignoreKeys && ignoreKeys.has(ok)) continue;
+    let minForeignDistSq = Infinity;
+    for (let i = 0; i < occList.length; i++) {
+      const rec = occList[i];
+      if (ignoreKeys && ignoreKeys.has(rec.key)) continue;
+      const onode = rec.node;
       if (onode.kind === "task" && onode.provinceId === provinceId && onode.junId === targetJunId) continue;
-      const op = parseCellKey(ok);
-      const ow = axialToWorld(op.q, op.r);
-      const d = Math.hypot(ow.x - jcx, ow.y - jcy);
-      if (d < minForeignDist) minForeignDist = d;
+      const fdx = rec.wx - jcx;
+      const fdy = rec.wy - jcy;
+      const d2 = fdx * fdx + fdy * fdy;
+      if (d2 < minForeignDistSq) minForeignDistSq = d2;
     }
-    const wrapPenalty = minForeignDist < minJunDist + 24 ? -6.5 : 0;
+    const wrapThresh = minJunDist + 24;
+    const wrapPenalty = minForeignDistSq < wrapThresh * wrapThresh ? -6.5 : 0;
 
     // Keep multi-cell chain centers well clear of their own bot capital sprite
     const capDist = Math.hypot(jcx - myCapWorld.x, jcy - myCapWorld.y);
@@ -1476,6 +1635,7 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
       }
     }
     if (capitalMoved) refreshProvinceVectors();
+    rebuildOccIndex();
     shiftedIds.sort((a, b) => String(a).localeCompare(String(b)));
 
     insertions.push({
@@ -1532,18 +1692,14 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     const targetJunId = junIdOf(task);
     const myCap = capitalCoords.get(provinceId);
 
-    const sameJunCells = [];
-    const ownProvCells = [];
-    for (const [ok, onode] of occupied.entries()) {
-      if (onode.provinceId !== provinceId) continue;
-      const pos = parseCellKey(ok);
-      ownProvCells.push(pos);
-      if (onode.kind === "task" && onode.junId === targetJunId) {
-        sameJunCells.push(pos);
-      }
-    }
-    sameJunCells.sort((a, b) => a.q - b.q || a.r - b.r);
-    ownProvCells.sort((a, b) => a.q - b.q || a.r - b.r);
+    const rawJun = junOccMap.get(`${provinceId}|${targetJunId}`);
+    const sameJunCells = rawJun ? rawJun.slice().sort((a, b) => a.q - b.q || a.r - b.r) : [];
+    const getOwnProvCells = () => {
+      const pList = provOccMap.get(provinceId) || [];
+      const arr = new Array(pList.length);
+      for (let i = 0; i < pList.length; i++) arr[i] = { q: pList[i].q, r: pList[i].r };
+      return arr.sort((a, b) => a.q - b.q || a.r - b.r);
+    };
 
     let parentCell = null;
     if (task.parentId && nodeCells.has(task.parentId)) {
@@ -1624,6 +1780,7 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     }
 
     // Also inspect any non-connected ownProvCells before ever triggering enclosed-province insertion
+    const ownProvCells = getOwnProvCells();
     const extraOpen = [];
     const seenExtra = new Set();
     for (const cell of ownProvCells) {
@@ -1676,7 +1833,7 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     const k = cellKey(prev.q, prev.r);
     if (occupied.has(k)) continue;
     const node = { kind: "task", id: task.id, provinceId: task.provinceId, junId: junIdOf(task), task };
-    occupied.set(k, node);
+    registerOcc(k, prev.q, prev.r, node);
     nodeCells.set(task.id, { q: prev.q, r: prev.r });
     nextCells.set(task.id, { q: prev.q, r: prev.r, provinceId: task.provinceId });
     placedIds.add(task.id);
@@ -1690,7 +1847,7 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     const target = claimCellForTask(task);
     const k = cellKey(target.q, target.r);
     const node = { kind: "task", id: task.id, provinceId: task.provinceId, junId: junIdOf(task), task };
-    occupied.set(k, node);
+    registerOcc(k, target.q, target.r, node);
     nodeCells.set(task.id, target);
     nextCells.set(task.id, { q: target.q, r: target.r, provinceId: task.provinceId });
     placedIds.add(task.id);
@@ -1718,38 +1875,77 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
   const ring1Set = new Set(ring1);
   const ring2Set = new Set(ring2);
 
-  // 5. Build unified Voronoi sites
+  // 5. Build unified Voronoi sites + spatial hash grid (O(1) neighbor lookup instead of O(S^2))
   const allSites = [];
-  for (const [k, node] of occupied.entries()) {
-    const { q, r } = parseCellKey(k);
-    const pos = jitteredSite(q, r, seedOffset, false);
-    allSites.push({ key: k, q, r, x: pos.x, y: pos.y, node, isFog: false });
+  const invGridSize = 1 / (SPACING * 3.4);
+  const siteGrid = new Map();
+  const pushSite = (site) => {
+    allSites.push(site);
+    const gx = Math.floor(site.x * invGridSize);
+    const gy = Math.floor(site.y * invGridSize);
+    const gk = `${gx},${gy}`;
+    let bucket = siteGrid.get(gk);
+    if (!bucket) {
+      bucket = [];
+      siteGrid.set(gk, bucket);
+    }
+    bucket.push(site);
+  };
+  for (let i = 0; i < occList.length; i++) {
+    const rec = occList[i];
+    const pos = jitteredSite(rec.q, rec.r, seedOffset, false);
+    pushSite({ key: rec.key, q: rec.q, r: rec.r, x: pos.x, y: pos.y, node: rec.node, isFog: false });
   }
   for (const k of fogKeys) {
     const { q, r } = parseCellKey(k);
     const pos = jitteredSite(q, r, seedOffset, true);
-    allSites.push({ key: k, q, r, x: pos.x, y: pos.y, node: null, isFog: true });
+    pushSite({ key: k, q, r, x: pos.x, y: pos.y, node: null, isFog: true });
   }
 
   // 6. Compute exact Voronoi cells + fractalized paths + centered visual anchors
   const coords = new Map();
   const fogShapes = [];
   const fractalCache = new Map();
+  const nearbyScratch = [];
 
-  for (const s of allSites) {
+  for (let si = 0; si < allSites.length; si++) {
+    const s = allSites[si];
     if (s.isFog && !ring1Set.has(s.key) && !ring2Set.has(s.key)) continue;
-    const poly = clipVoronoiCell(s, allSites);
+    nearbyScratch.length = 0;
+    const gx = Math.floor(s.x * invGridSize);
+    const gy = Math.floor(s.y * invGridSize);
+    const sx = s.x;
+    const sy = s.y;
+    const sKey = s.key;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const bucket = siteGrid.get(`${gx + dx},${gy + dy}`);
+        if (!bucket) continue;
+        for (let bi = 0; bi < bucket.length; bi++) {
+          const other = bucket[bi];
+          if (other.key === sKey) continue;
+          const ox = other.x - sx;
+          const oy = other.y - sy;
+          const d2 = ox * ox + oy * oy;
+          if (d2 < VORONOI_MAX_DIST_SQ) nearbyScratch.push({ s: other, d2 });
+        }
+      }
+    }
+    nearbyScratch.sort(compareNearbySites);
+    const poly = clipVoronoiWithNearby(s, nearbyScratch);
     if (poly.length < 3) continue;
     let d = "";
     const edges = [];
     const allPts = [];
     for (let i = 0; i < poly.length; i++) {
       const pA = poly[i];
-      const pB = poly[(i + 1) % poly.length];
+      const pB = poly[i + 1 < poly.length ? i + 1 : 0];
       const fPts = fractalEdge(pA, pB, seedOffset, fractalCache);
       d += ptsToPolyline(fPts, i === 0);
-      allPts.push(...fPts.slice(0, -1));
-      edges.push({ pA, pB, fPts, pathStr: ptsToPolyline(fPts, true), neighborKey: pA.neighbor });
+      if (!s.isFog) {
+        for (let k = 0; k < fPts.length - 1; k++) allPts.push(fPts[k]);
+        edges.push({ pA, pB, fPts, pathStr: ptsToPolyline(fPts, true), neighborKey: pA.neighbor });
+      }
     }
     d += " Z";
 
@@ -1769,6 +1965,8 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
         inscribedW: vc.inscribedW,
         inscribedH: vc.inscribedH,
         bbox: vc.bbox,
+        _bbox: { minX: vc.bbox.minX, maxX: vc.bbox.maxX, minY: vc.bbox.minY, maxY: vc.bbox.maxY },
+        _xy: vc._xy,
         poly,
         allPts,
         edges,
@@ -1802,17 +2000,237 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
   return { occupied, coords, fogShapes, borders, relays, cellAssignments: nextCells, insertions };
 }
 
-function pointInPolygon(px, py, poly) {
+const polyXYCache = new WeakMap();
+let scratchSingleCross = new Float64Array(64);
+let scratchHCross = new Float64Array(256);
+let scratchHStart = new Int32Array(32);
+let scratchHEnd = new Int32Array(32);
+let scratchHMinX = new Float64Array(32);
+let scratchHMaxX = new Float64Array(32);
+let scratchVEdges = new Float64Array(512);
+let scratchVStart = new Int32Array(32);
+let scratchVEnd = new Int32Array(32);
+let scratchVMinY = new Float64Array(32);
+let scratchVMaxY = new Float64Array(32);
+
+function ensureF64(buf, needed) {
+  if (buf.length >= needed) return buf;
+  let size = buf.length;
+  while (size < needed) size *= 2;
+  const next = new Float64Array(size);
+  next.set(buf);
+  return next;
+}
+
+function ensureI32(buf, needed) {
+  if (buf.length >= needed) return buf;
+  let size = buf.length;
+  while (size < needed) size *= 2;
+  const next = new Int32Array(size);
+  next.set(buf);
+  return next;
+}
+
+function getPolyXY(poly) {
+  let xy = polyXYCache.get(poly);
+  if (!xy) {
+    const n = poly.length;
+    xy = new Float64Array(n * 2);
+    for (let i = 0; i < n; i++) {
+      xy[i * 2] = poly[i].x;
+      xy[i * 2 + 1] = poly[i].y;
+    }
+    polyXYCache.set(poly, xy);
+  }
+  return xy;
+}
+
+function shapePolyXY(s) {
+  if (s?._xy) return s._xy;
+  const poly = shapePolygon(s);
+  if (!poly) return null;
+  const xy = getPolyXY(poly);
+  s._xy = xy;
+  return xy;
+}
+
+function pointInPolygonXY(px, py, xy) {
+  const len = xy.length;
+  if (len < 6) return false;
   let inside = false;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const xi = poly[i].x;
-    const yi = poly[i].y;
-    const xj = poly[j].x;
-    const yj = poly[j].y;
-    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi;
-    if (intersect) inside = !inside;
+  let xj = xy[len - 2];
+  let yj = xy[len - 1];
+  for (let i = 0; i < len; i += 2) {
+    const xi = xy[i];
+    const yi = xy[i + 1];
+    if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi) {
+      inside = !inside;
+    }
+    xj = xi;
+    yj = yi;
   }
   return inside;
+}
+
+function fillHorizontalCrossings(py, xy, out) {
+  const len = xy.length;
+  if (len < 6) return 0;
+  let count = 0;
+  let xj = xy[len - 2];
+  let yj = xy[len - 1];
+  for (let i = 0; i < len; i += 2) {
+    const xi = xy[i];
+    const yi = xy[i + 1];
+    if ((yi > py) !== (yj > py)) {
+      if (count >= out.length) {
+        out = ensureF64(out, count + 32);
+        scratchSingleCross = out;
+      }
+      out[count++] = ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi;
+    }
+    xj = xi;
+    yj = yi;
+  }
+  return count;
+}
+
+function isInsideFromCrossings(px, crosses, count) {
+  let inside = false;
+  for (let i = 0; i < count; i++) {
+    if (px < crosses[i]) inside = !inside;
+  }
+  return inside;
+}
+
+function buildRowScanline(py, shapes) {
+  let sCount = 0;
+  let cCount = 0;
+  let uMinX = Infinity;
+  let uMaxX = -Infinity;
+  for (let si = 0; si < shapes.length; si++) {
+    const s = shapes[si];
+    const xy = shapePolyXY(s);
+    if (!xy || xy.length < 6) continue;
+    const b = shapeBounds(s);
+    if (py < b.minY || py > b.maxY) continue;
+    const start = cCount;
+    const len = xy.length;
+    let xj = xy[len - 2];
+    let yj = xy[len - 1];
+    for (let i = 0; i < len; i += 2) {
+      const xi = xy[i];
+      const yi = xy[i + 1];
+      if ((yi > py) !== (yj > py)) {
+        if (cCount >= scratchHCross.length) scratchHCross = ensureF64(scratchHCross, cCount + 64);
+        scratchHCross[cCount++] = ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi;
+      }
+      xj = xi;
+      yj = yi;
+    }
+    if (cCount === start) continue;
+    if (sCount >= scratchHStart.length) {
+      const need = sCount + 16;
+      scratchHStart = ensureI32(scratchHStart, need);
+      scratchHEnd = ensureI32(scratchHEnd, need);
+      scratchHMinX = ensureF64(scratchHMinX, need);
+      scratchHMaxX = ensureF64(scratchHMaxX, need);
+    }
+    scratchHStart[sCount] = start;
+    scratchHEnd[sCount] = cCount;
+    scratchHMinX[sCount] = b.minX;
+    scratchHMaxX[sCount] = b.maxX;
+    if (b.minX < uMinX) uMinX = b.minX;
+    if (b.maxX > uMaxX) uMaxX = b.maxX;
+    sCount++;
+  }
+  return { sCount, uMinX, uMaxX };
+}
+
+function testRowScanline(px, sCount) {
+  for (let si = 0; si < sCount; si++) {
+    if (px < scratchHMinX[si] || px > scratchHMaxX[si]) continue;
+    const start = scratchHStart[si];
+    const end = scratchHEnd[si];
+    let inside = false;
+    for (let k = start; k < end; k++) {
+      if (px < scratchHCross[k]) inside = !inside;
+    }
+    if (inside) return true;
+  }
+  return false;
+}
+
+function buildColScanline(px, shapes) {
+  let sCount = 0;
+  let eCount = 0;
+  let uMinY = Infinity;
+  let uMaxY = -Infinity;
+  const xGuard = px - 1e-4;
+  for (let si = 0; si < shapes.length; si++) {
+    const s = shapes[si];
+    const xy = shapePolyXY(s);
+    if (!xy || xy.length < 6) continue;
+    const b = shapeBounds(s);
+    if (px < b.minX || px > b.maxX) continue;
+    const start = eCount;
+    const len = xy.length;
+    let xj = xy[len - 2];
+    let yj = xy[len - 1];
+    for (let i = 0; i < len; i += 2) {
+      const xi = xy[i];
+      const yi = xy[i + 1];
+      if (yi !== yj && (xi > xGuard || xj > xGuard)) {
+        if (eCount + 4 > scratchVEdges.length) scratchVEdges = ensureF64(scratchVEdges, eCount + 256);
+        scratchVEdges[eCount] = xi;
+        scratchVEdges[eCount + 1] = yi;
+        scratchVEdges[eCount + 2] = xj;
+        scratchVEdges[eCount + 3] = yj;
+        eCount += 4;
+      }
+      xj = xi;
+      yj = yi;
+    }
+    if (eCount === start) continue;
+    if (sCount >= scratchVStart.length) {
+      const need = sCount + 16;
+      scratchVStart = ensureI32(scratchVStart, need);
+      scratchVEnd = ensureI32(scratchVEnd, need);
+      scratchVMinY = ensureF64(scratchVMinY, need);
+      scratchVMaxY = ensureF64(scratchVMaxY, need);
+    }
+    scratchVStart[sCount] = start;
+    scratchVEnd[sCount] = eCount;
+    scratchVMinY[sCount] = b.minY;
+    scratchVMaxY[sCount] = b.maxY;
+    if (b.minY < uMinY) uMinY = b.minY;
+    if (b.maxY > uMaxY) uMaxY = b.maxY;
+    sCount++;
+  }
+  return { sCount, uMinY, uMaxY };
+}
+
+function testColScanline(px, py, sCount) {
+  for (let si = 0; si < sCount; si++) {
+    if (py < scratchVMinY[si] || py > scratchVMaxY[si]) continue;
+    const start = scratchVStart[si];
+    const end = scratchVEnd[si];
+    let inside = false;
+    for (let k = start; k < end; k += 4) {
+      const yi = scratchVEdges[k + 1];
+      const yj = scratchVEdges[k + 3];
+      if ((yi > py) !== (yj > py)) {
+        const xi = scratchVEdges[k];
+        const xj = scratchVEdges[k + 2];
+        if (px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi) inside = !inside;
+      }
+    }
+    if (inside) return true;
+  }
+  return false;
+}
+
+function pointInPolygon(px, py, poly) {
+  return pointInPolygonXY(px, py, getPolyXY(poly));
 }
 
 function shapePolygon(s) {
@@ -1821,12 +2239,17 @@ function shapePolygon(s) {
 
 function shapeBounds(s) {
   if (s._bbox) return s._bbox;
+  if (s.bbox && Number.isFinite(s.bbox.minX)) {
+    s._bbox = { minX: s.bbox.minX, maxX: s.bbox.maxX, minY: s.bbox.minY, maxY: s.bbox.maxY };
+    return s._bbox;
+  }
   const pts = shapePolygon(s) || [];
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
   let maxY = -Infinity;
-  for (const p of pts) {
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
     if (p.x < minX) minX = p.x;
     if (p.x > maxX) maxX = p.x;
     if (p.y < minY) minY = p.y;
@@ -1837,32 +2260,53 @@ function shapeBounds(s) {
 }
 
 function pointInShapes(px, py, shapes) {
-  for (const s of shapes) {
-    const poly = shapePolygon(s);
-    if (!poly) continue;
+  for (let i = 0; i < shapes.length; i++) {
+    const s = shapes[i];
     const b = shapeBounds(s);
     if (px < b.minX || px > b.maxX || py < b.minY || py > b.maxY) continue;
-    if (pointInPolygon(px, py, poly)) return true;
+    const xy = shapePolyXY(s);
+    if (xy && pointInPolygonXY(px, py, xy)) return true;
   }
   return false;
 }
 
-function distToSegmentSq(px, py, ax, ay, bx, by) {
-  const dx = bx - ax;
-  const dy = by - ay;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq < 1e-6) return (px - ax) ** 2 + (py - ay) ** 2;
-  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
-  const cx = ax + dx * t;
-  const cy = ay + dy * t;
-  return (px - cx) ** 2 + (py - cy) ** 2;
-}
+function distToBoundaryBuf(px, py, segBuf, capDist = Infinity) {
+  let minSq = capDist < Infinity ? capDist * capDist : Infinity;
+  const len = segBuf.length;
+  for (let i = 0; i < len; i += 10) {
+    const sMinX = segBuf[i + 4];
+    const sMaxX = segBuf[i + 5];
+    let dAx = 0;
+    if (px < sMinX) dAx = sMinX - px;
+    else if (px > sMaxX) dAx = px - sMaxX;
+    const dAx2 = dAx * dAx;
+    if (dAx2 >= minSq) continue;
 
-function distToBoundary(px, py, segs) {
-  let minSq = Infinity;
-  for (let i = 0; i < segs.length; i++) {
-    const seg = segs[i];
-    const d2 = distToSegmentSq(px, py, seg.ax, seg.ay, seg.bx, seg.by);
+    const sMinY = segBuf[i + 6];
+    const sMaxY = segBuf[i + 7];
+    let dAy = 0;
+    if (py < sMinY) dAy = sMinY - py;
+    else if (py > sMaxY) dAy = py - sMaxY;
+    if (dAx2 + dAy * dAy >= minSq) continue;
+
+    const ax = segBuf[i];
+    const ay = segBuf[i + 1];
+    const dx = segBuf[i + 8];
+    const dy = segBuf[i + 9];
+    const lenSq = dx * dx + dy * dy;
+    let d2;
+    if (lenSq < 1e-6) {
+      const ex = px - ax;
+      const ey = py - ay;
+      d2 = ex * ex + ey * ey;
+    } else {
+      let t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const ex = px - (ax + dx * t);
+      const ey = py - (ay + dy * t);
+      d2 = ex * ex + ey * ey;
+    }
     if (d2 < minSq) minSq = d2;
   }
   return Math.sqrt(minSq);
@@ -1877,26 +2321,68 @@ function rectOverlapArea(a, b) {
 }
 
 function measureCavity(px, py, shapes, angleRad = 0) {
-  const cos = Math.cos(angleRad);
-  const sin = Math.sin(angleRad);
-  const march = (dx, dy) => {
-    const step = 9;
-    const maxDist = 280;
-    let d = 0;
-    while (d + step <= maxDist) {
-      if (!pointInShapes(px + dx * (d + step), py + dy * (d + step), shapes)) break;
-      d += step;
+  const step = 9;
+  const maxDist = 280;
+  let right = 0;
+  let left = 0;
+  let down = 0;
+  let up = 0;
+
+  if (angleRad === 0) {
+    // Axis-aligned fast path (99%+ of calls): compute horizontal row crossings & right-side vertical edges ONCE
+    // per probe, preserving exact step=9 / fine=3 ray-marching results bit-for-bit.
+    const row = buildRowScanline(py, shapes);
+    if (row.sCount > 0) {
+      const rLim = Math.min(maxDist, row.uMaxX - px);
+      while (right + step <= rLim && testRowScanline(px + right + step, row.sCount)) right += step;
+      for (let f = 3; f < step; f += 3) {
+        if (testRowScanline(px + right + f, row.sCount)) right += 3;
+        else break;
+      }
+      const lLim = Math.min(maxDist, px - row.uMinX);
+      while (left + step <= lLim && testRowScanline(px - (left + step), row.sCount)) left += step;
+      for (let f = 3; f < step; f += 3) {
+        if (testRowScanline(px - (left + f), row.sCount)) left += 3;
+        else break;
+      }
     }
-    for (let f = 3; f < step; f += 3) {
-      if (pointInShapes(px + dx * (d + f), py + dy * (d + f), shapes)) d += 3;
-      else break;
+
+    const col = buildColScanline(px, shapes);
+    if (col.sCount > 0) {
+      const dLim = Math.min(maxDist, col.uMaxY - py);
+      while (down + step <= dLim && testColScanline(px, py + down + step, col.sCount)) down += step;
+      for (let f = 3; f < step; f += 3) {
+        if (testColScanline(px, py + down + f, col.sCount)) down += 3;
+        else break;
+      }
+      const uLim = Math.min(maxDist, py - col.uMinY);
+      while (up + step <= uLim && testColScanline(px, py - (up + step), col.sCount)) up += step;
+      for (let f = 3; f < step; f += 3) {
+        if (testColScanline(px, py - (up + f), col.sCount)) up += 3;
+        else break;
+      }
     }
-    return d;
-  };
-  const right = march(cos, sin);
-  const left = march(-cos, -sin);
-  const down = march(-sin, cos);
-  const up = march(sin, -cos);
+  } else {
+    const cos = Math.cos(angleRad);
+    const sin = Math.sin(angleRad);
+    const march = (dx, dy) => {
+      let d = 0;
+      while (d + step <= maxDist) {
+        if (!pointInShapes(px + dx * (d + step), py + dy * (d + step), shapes)) break;
+        d += step;
+      }
+      for (let f = 3; f < step; f += 3) {
+        if (pointInShapes(px + dx * (d + f), py + dy * (d + f), shapes)) d += 3;
+        else break;
+      }
+      return d;
+    };
+    right = march(cos, sin);
+    left = march(-cos, -sin);
+    down = march(-sin, cos);
+    up = march(sin, -cos);
+  }
+
   return {
     left,
     right,
@@ -1904,21 +2390,29 @@ function measureCavity(px, py, shapes, angleRad = 0) {
     down,
     spanW: left + right,
     spanH: up + down,
-    balancedHalfW: Math.min(left, right),
-    balancedHalfH: Math.min(up, down),
+    balancedHalfW: left < right ? left : right,
+    balancedHalfH: up < down ? up : down,
   };
 }
 
-function charVisualUnits(ch) {
-  const code = ch.codePointAt(0) || 0;
+function charCodeVisualUnits(code) {
   if (code <= 0x20) return 0.38;
-  if (code <= 0x7e) return /[A-ZMW]/.test(ch) ? 0.66 : 0.54;
+  if (code <= 0x7e) return code >= 65 && code <= 90 ? 0.66 : 0.54;
   return 1;
 }
 
+function charVisualUnits(ch) {
+  return charCodeVisualUnits(ch.codePointAt(0) || 0);
+}
+
 function visualUnitsOf(str) {
+  const s = String(str || "");
   let sum = 0;
-  for (const ch of [...String(str || "")]) sum += charVisualUnits(ch);
+  for (let i = 0; i < s.length; i++) {
+    const code = s.codePointAt(i) || 0;
+    if (code > 0xffff) i++;
+    sum += charCodeVisualUnits(code);
+  }
   return sum;
 }
 
@@ -1931,23 +2425,39 @@ function cleanTruncatedTail(raw) {
   return s || String(raw || "").trimEnd();
 }
 
-/** CJK/ASCII-aware 1–2 line wrapper for Paradox-style cartographic territory names. */
+const WRAP_CACHE_MAX = 512;
+/** @type {Map<string, string[]>} */
+const wrapLabelCache = new Map();
+
+/**
+ * CJK/ASCII-aware 1–2 line wrapper for Paradox-style cartographic territory names.
+ * @returns {string[]}
+ */
 export function wrapCartographicLabel(rawText, maxUnitsPerLine = 9, maxLines = 2) {
   const text = String(rawText || "").replace(/\s+/g, " ").trim();
   if (!text) return [];
+  const cacheKey = `${maxUnitsPerLine}|${maxLines}|${text}`;
+  const cached = wrapLabelCache.get(cacheKey);
+  if (cached) return cached.slice();
+  /** @param {string[]} res */
+  const remember = (res) => {
+    if (wrapLabelCache.size >= WRAP_CACHE_MAX) wrapLabelCache.clear();
+    wrapLabelCache.set(cacheKey, res);
+    return res.slice();
+  };
   const chars = [...text];
   const totalUnits = chars.reduce((sum, ch) => sum + charVisualUnits(ch), 0);
   if (totalUnits <= maxUnitsPerLine || maxLines <= 1) {
-    if (totalUnits <= maxUnitsPerLine) return [text];
+    if (totalUnits <= maxUnitsPerLine) return remember([text]);
     let acc = 0;
     let out = "";
     for (const ch of chars) {
       const u = charVisualUnits(ch);
-      if (acc + u > maxUnitsPerLine - 0.8) return [cleanTruncatedTail(out) + "…"];
+      if (acc + u > maxUnitsPerLine - 0.8) return remember([cleanTruncatedTail(out) + "…"]);
       out += ch;
       acc += u;
     }
-    return [out];
+    return remember([out]);
   }
 
   if (maxLines === 2 && totalUnits <= maxUnitsPerLine * 1.9) {
@@ -1974,7 +2484,7 @@ export function wrapCartographicLabel(rawText, maxUnitsPerLine = 9, maxLines = 2
     if (bestCut > 0) {
       const a = chars.slice(0, bestCut).join("").trim();
       const b = chars.slice(bestCut).join("").trim();
-      if (a && b) return [a, b];
+      if (a && b) return remember([a, b]);
     }
   }
 
@@ -2026,7 +2536,7 @@ export function wrapCartographicLabel(rawText, maxUnitsPerLine = 9, maxLines = 2
       idx = chars.length;
     }
   }
-  return lines.filter(Boolean);
+  return remember(lines.filter(Boolean));
 }
 
 /** Fit wrapped text lines & fontSize smoothly inside a jun area's measured cavity. */
@@ -2043,6 +2553,88 @@ export function fitCartographicText(title, area, hasBadge = false) {
   return { lines, fontSize };
 }
 
+const JUN_BOX_SAMPLES = [
+  { fx: -0.92, fy: -0.82, w: 0.75 },
+  { fx: -0.48, fy: -0.82, w: 0.95 },
+  { fx: 0, fy: -0.82, w: 1.05 },
+  { fx: 0.48, fy: -0.82, w: 0.95 },
+  { fx: 0.92, fy: -0.82, w: 0.75 },
+  { fx: -0.95, fy: 0, w: 1.15 },
+  { fx: -0.5, fy: 0, w: 1.25 },
+  { fx: 0, fy: 0, w: 1.6 },
+  { fx: 0.5, fy: 0, w: 1.25 },
+  { fx: 0.95, fy: 0, w: 1.15 },
+  { fx: -0.55, fy: 0.9, w: 0.9 },
+  { fx: 0, fy: 0.9, w: 1.1 },
+  { fx: 0.55, fy: 0.9, w: 0.9 },
+];
+const JUN_ZOOM_SAMPLES = [
+  { fx: -0.92, fy: -0.82 },
+  { fx: 0, fy: -0.9 },
+  { fx: 0.92, fy: -0.82 },
+  { fx: -0.95, fy: 0 },
+  { fx: 0.95, fy: 0 },
+  { fx: -0.55, fy: 0.95 },
+  { fx: 0, fy: 0.95 },
+  { fx: 0.55, fy: 0.95 },
+];
+const junAreaGeomCache = new WeakMap();
+const bannerAnchorCache = new WeakMap();
+
+function computeJunLifecycleStats(taskList) {
+  let beaconCount = 0;
+  let marchingCount = 0;
+  let campedCount = 0;
+  let capturedCount = 0;
+  let failedCount = 0;
+  let stoppedCount = 0;
+  let cancelledCount = 0;
+  let sealedCount = 0;
+  for (let i = 0; i < taskList.length; i++) {
+    const t = taskList[i];
+    const st = t.mapState || mapStateOf(t.status);
+    if (st === "beacon") beaconCount++;
+    else if (st === "marching") marchingCount++;
+    else if (st === "camped") campedCount++;
+    else if (st === "captured") capturedCount++;
+    else if (st === "failed") failedCount++;
+    else if (st === "stopped") stoppedCount++;
+    else if (st === "cancelled") cancelledCount++;
+    else if (st === "sealed") sealedCount++;
+  }
+  const len = taskList.length;
+  const dominantState =
+    beaconCount > 0
+      ? "beacon"
+      : marchingCount > 0
+        ? "marching"
+        : failedCount > 0 && capturedCount < len
+          ? "failed"
+          : campedCount > 0
+            ? "camped"
+            : sealedCount === len
+              ? "sealed"
+              : cancelledCount === len
+                ? "cancelled"
+                : stoppedCount > 0 && capturedCount === 0
+                  ? "stopped"
+                  : "captured";
+  return {
+    counts: {
+      total: len,
+      beacon: beaconCount,
+      marching: marchingCount,
+      camped: campedCount,
+      captured: capturedCount,
+      failed: failedCount,
+      stopped: stoppedCount,
+      cancelled: cancelledCount,
+      sealed: sealedCount,
+    },
+    dominantState,
+  };
+}
+
 /**
  * Compute Paradox-style territory label anchors (visual-center blended Pole of Inaccessibility +
  * symmetry-checked inscribed label-box fit across both normal and zoomed-out scales + tight
@@ -2051,6 +2643,62 @@ export function fitCartographicText(title, area, hasBadge = false) {
 export function computeJunAreas(layout, tasks = []) {
   const result = new Map();
   if (!layout?.coords || !tasks?.length) return result;
+
+  const grouped = new Map();
+  for (let i = 0; i < tasks.length; i++) {
+    const task = tasks[i];
+    const shape = layout.coords.get(task.id);
+    if (!shape) continue;
+    const jid = junIdOf(task);
+    let bucket = grouped.get(jid);
+    if (!bucket) {
+      bucket = [];
+      grouped.set(jid, bucket);
+    }
+    bucket.push({ task, shape });
+  }
+
+  // Place larger multi-cell chains first so major territories claim their optimal visual center cleanly.
+  const orderedGroups = [...grouped.entries()].sort(
+    (a, b) => b[1].length - a[1].length || String(a[0]).localeCompare(String(b[0])),
+  );
+
+  // Build compact topology signature so status/progress/title updates reuse cached polygon geometry in O(T).
+  let sig = `${layout.coords.size}`;
+  for (let gi = 0; gi < orderedGroups.length; gi++) {
+    const [jid, items] = orderedGroups[gi];
+    items.sort(
+      (a, b) =>
+        (a.task.chainSeq ?? 9999) - (b.task.chainSeq ?? 9999) ||
+        (a.task.createdAt || 0) - (b.task.createdAt || 0) ||
+        String(a.task.id).localeCompare(String(b.task.id)),
+    );
+    sig += `|${jid}:`;
+    for (let k = 0; k < items.length; k++) {
+      sig += `${items[k].task.id}@${items[k].shape.key},`;
+    }
+  }
+
+  const cachedEntry = junAreaGeomCache.get(layout);
+  if (cachedEntry && cachedEntry.sig === sig) {
+    const geomByJun = cachedEntry.geomByJun;
+    for (let gi = 0; gi < orderedGroups.length; gi++) {
+      const [jid, items] = orderedGroups[gi];
+      const geom = geomByJun.get(jid);
+      if (!geom) continue;
+      const taskList = items.map((i) => i.task);
+      const { counts, dominantState } = computeJunLifecycleStats(taskList);
+      result.set(jid, {
+        ...geom,
+        chainId: taskList.find((t) => t.chainId)?.chainId || "",
+        provinceId: taskList[0].provinceId,
+        tasks: taskList,
+        counts,
+        dominantState,
+      });
+    }
+    return result;
+  }
 
   // Tight obstacle boxes covering each bot's visible capital sprite/star without bleeding into neighboring cells.
   const capitalObstacles = [];
@@ -2065,61 +2713,46 @@ export function computeJunAreas(layout, tasks = []) {
     }
   }
 
-  const grouped = new Map();
-  for (const task of tasks) {
-    const shape = layout.coords.get(task.id);
-    if (!shape) continue;
-    const jid = junIdOf(task);
-    if (!grouped.has(jid)) grouped.set(jid, []);
-    grouped.get(jid).push({ task, shape });
-  }
-
-  // Place larger multi-cell chains first so major territories claim their optimal visual center cleanly.
-  const orderedGroups = [...grouped.entries()].sort(
-    (a, b) => b[1].length - a[1].length || String(a[0]).localeCompare(String(b[0])),
-  );
   const placedLabelRects = [];
+  const geomByJun = new Map();
 
-  for (const [jid, items] of orderedGroups) {
-    items.sort(
-      (a, b) =>
-        (a.task.chainSeq ?? 9999) - (b.task.chainSeq ?? 9999) ||
-        (a.task.createdAt || 0) - (b.task.createdAt || 0) ||
-        String(a.task.id).localeCompare(String(b.task.id)),
-    );
+  for (let gi = 0; gi < orderedGroups.length; gi++) {
+    const [jid, items] = orderedGroups[gi];
     const shapes = items.map((i) => i.shape);
     const taskList = items.map((i) => i.task);
 
     // Find connected components by hex adjacency so label always lands inside the largest contiguous region.
-    const visited = new Set();
     let primary = shapes;
-    let bestComp = [];
-    for (let i = 0; i < shapes.length; i++) {
-      if (visited.has(i)) continue;
-      const comp = [];
-      const queue = [i];
-      visited.add(i);
-      while (queue.length) {
-        const cur = queue.shift();
-        comp.push(shapes[cur]);
-        for (let j = 0; j < shapes.length; j++) {
-          if (!visited.has(j) && hexDist(shapes[cur], shapes[j]) <= 1) {
-            visited.add(j);
-            queue.push(j);
+    if (shapes.length > 1) {
+      const visited = new Uint8Array(shapes.length);
+      let bestComp = [];
+      for (let i = 0; i < shapes.length; i++) {
+        if (visited[i]) continue;
+        const comp = [];
+        const queue = [i];
+        visited[i] = 1;
+        for (let head = 0; head < queue.length; head++) {
+          const cur = queue[head];
+          comp.push(shapes[cur]);
+          for (let j = 0; j < shapes.length; j++) {
+            if (!visited[j] && hexDist(shapes[cur], shapes[j]) <= 1) {
+              visited[j] = 1;
+              queue.push(j);
+            }
           }
         }
+        if (comp.length > bestComp.length) bestComp = comp;
       }
-      if (comp.length > bestComp.length) bestComp = comp;
+      if (bestComp.length) primary = bestComp;
     }
-    if (bestComp.length) primary = bestComp;
 
     // Bounding box across all cells in this jun (used for click-to-zoom framing)
     let minX = Infinity;
     let maxX = -Infinity;
     let minY = Infinity;
     let maxY = -Infinity;
-    for (const s of shapes) {
-      const b = shapeBounds(s);
+    for (let i = 0; i < shapes.length; i++) {
+      const b = shapeBounds(shapes[i]);
       if (b.minX < minX) minX = b.minX;
       if (b.maxX > maxX) maxX = b.maxX;
       if (b.minY < minY) minY = b.minY;
@@ -2135,9 +2768,25 @@ export function computeJunAreas(layout, tasks = []) {
     let weightedCx = 0;
     let weightedCy = 0;
     let perimeter = 0;
-    const primaryKeys = new Set(primary.map((s) => s.key));
-    const outerSegs = [];
-    for (const s of primary) {
+    const primaryKeys = primary.length > 1 ? new Set(primary.map((s) => s.key)) : null;
+    const singleKey = primary.length === 1 ? primary[0].key : "";
+    let outerSegCount = 0;
+    for (let i = 0; i < primary.length; i++) {
+      const edges = primary[i].edges || [];
+      for (let ei = 0; ei < edges.length; ei++) {
+        const edge = edges[ei];
+        const nbk = edge.neighborKey;
+        if (!nbk || (primaryKeys ? !primaryKeys.has(nbk) : nbk !== singleKey)) {
+          const pts = edge.fPts;
+          outerSegCount += pts ? Math.max(0, pts.length - 1) : 1;
+        }
+      }
+    }
+    const segBuf = new Float64Array(outerSegCount * 10);
+    let segOff = 0;
+
+    for (let i = 0; i < primary.length; i++) {
+      const s = primary[i];
       const b = shapeBounds(s);
       if (b.minX < pMinX) pMinX = b.minX;
       if (b.maxX > pMaxX) pMaxX = b.maxX;
@@ -2152,24 +2801,45 @@ export function computeJunAreas(layout, tasks = []) {
         weightedCy += ac.y * ac.area;
       }
 
-      for (const edge of s.edges || []) {
-        if (!edge.neighborKey || !primaryKeys.has(edge.neighborKey)) {
+      const edges = s.edges || [];
+      for (let ei = 0; ei < edges.length; ei++) {
+        const edge = edges[ei];
+        const nbk = edge.neighborKey;
+        if (!nbk || (primaryKeys ? !primaryKeys.has(nbk) : nbk !== singleKey)) {
           const pts = edge.fPts || [edge.pA, edge.pB];
           for (let k = 0; k < pts.length - 1; k++) {
             const ax = pts[k].x;
             const ay = pts[k].y;
             const bx = pts[k + 1].x;
             const by = pts[k + 1].y;
-            outerSegs.push({ ax, ay, bx, by });
-            perimeter += Math.hypot(bx - ax, by - ay);
+            const dx = bx - ax;
+            const dy = by - ay;
+            segBuf[segOff] = ax;
+            segBuf[segOff + 1] = ay;
+            segBuf[segOff + 2] = bx;
+            segBuf[segOff + 3] = by;
+            segBuf[segOff + 4] = ax < bx ? ax : bx;
+            segBuf[segOff + 5] = ax > bx ? ax : bx;
+            segBuf[segOff + 6] = ay < by ? ay : by;
+            segBuf[segOff + 7] = ay > by ? ay : by;
+            segBuf[segOff + 8] = dx;
+            segBuf[segOff + 9] = dy;
+            segOff += 10;
+            perimeter += Math.hypot(dx, dy);
           }
         }
       }
     }
 
     const n = primary.length;
-    const meanX = primary.reduce((sum, s) => sum + s.cx, 0) / n;
-    const meanY = primary.reduce((sum, s) => sum + s.cy, 0) / n;
+    let sumCx = 0;
+    let sumCy = 0;
+    for (let i = 0; i < n; i++) {
+      sumCx += primary[i].cx;
+      sumCy += primary[i].cy;
+    }
+    const meanX = sumCx / n;
+    const meanY = sumCy / n;
     const areaCx = totalArea > 1e-2 ? weightedCx / totalArea : meanX;
     const areaCy = totalArea > 1e-2 ? weightedCy / totalArea : meanY;
     const bboxCx = (pMinX + pMaxX) * 0.5;
@@ -2188,9 +2858,9 @@ export function computeJunAreas(layout, tasks = []) {
       let cxx = 0;
       let cyy = 0;
       let cxy = 0;
-      for (const s of primary) {
-        const dx = s.cx - areaCx;
-        const dy = s.cy - areaCy;
+      for (let i = 0; i < n; i++) {
+        const dx = primary[i].cx - areaCx;
+        const dy = primary[i].cy - areaCy;
         cxx += dx * dx;
         cyy += dy * dy;
         cxy += dx * dy;
@@ -2211,40 +2881,47 @@ export function computeJunAreas(layout, tasks = []) {
       }
     }
 
-    // Build interior candidates: visual target + area/bbox centroids + cell centers + adjacent midpoints + dense grid
-    const rawCandidates = [
-      { x: targetX, y: targetY },
-      { x: areaCx, y: areaCy },
-      { x: bboxCx, y: bboxCy },
-      { x: meanX, y: meanY },
-    ];
+    // Keep strictly interior candidates with their exact boundary distance and distance to visual center
+    const hasSegs = segBuf.length > 0;
+    const interior = [];
+    const addIfInterior = (x, y) => {
+      if (!pointInShapes(x, y, primary)) return;
+      interior.push({
+        x,
+        y,
+        dEdge: hasSegs ? distToBoundaryBuf(x, y, segBuf, Infinity) : 40,
+        dTarget: Math.hypot(x - targetX, y - targetY),
+      });
+    };
+    addIfInterior(targetX, targetY);
+    addIfInterior(areaCx, areaCy);
+    addIfInterior(bboxCx, bboxCy);
+    addIfInterior(meanX, meanY);
     for (let i = 0; i < n; i++) {
-      rawCandidates.push({ x: primary[i].cx, y: primary[i].cy });
+      addIfInterior(primary[i].cx, primary[i].cy);
       for (let j = i + 1; j < n; j++) {
         if (hexDist(primary[i], primary[j]) <= 1) {
-          rawCandidates.push({
-            x: (primary[i].cx + primary[j].cx) * 0.5,
-            y: (primary[i].cy + primary[j].cy) * 0.5,
-          });
+          addIfInterior((primary[i].cx + primary[j].cx) * 0.5, (primary[i].cy + primary[j].cy) * 0.5);
         }
       }
     }
     const gridSteps = n <= 1 ? 9 : 11;
+    const pSpanX = pMaxX - pMinX;
+    const pSpanY = pMaxY - pMinY;
     for (let gy = 1; gy < gridSteps; gy++) {
-      const y = pMinY + ((pMaxY - pMinY) * gy) / gridSteps;
+      const y = pMinY + (pSpanY * gy) / gridSteps;
+      const row = buildRowScanline(y, primary);
+      if (row.sCount === 0) continue;
       for (let gx = 1; gx < gridSteps; gx++) {
-        const x = pMinX + ((pMaxX - pMinX) * gx) / gridSteps;
-        rawCandidates.push({ x, y });
+        const x = pMinX + (pSpanX * gx) / gridSteps;
+        if (!testRowScanline(x, row.sCount)) continue;
+        interior.push({
+          x,
+          y,
+          dEdge: hasSegs ? distToBoundaryBuf(x, y, segBuf, Infinity) : 40,
+          dTarget: Math.hypot(x - targetX, y - targetY),
+        });
       }
-    }
-
-    // Keep strictly interior candidates with their exact boundary distance and distance to visual center
-    const interior = [];
-    for (const c of rawCandidates) {
-      if (!pointInShapes(c.x, c.y, primary)) continue;
-      const dEdge = outerSegs.length ? distToBoundary(c.x, c.y, outerSegs) : 40;
-      const dTarget = Math.hypot(c.x - targetX, c.y - targetY);
-      interior.push({ x: c.x, y: c.y, dEdge, dTarget });
     }
     if (!interior.length) {
       interior.push({
@@ -2256,8 +2933,8 @@ export function computeJunAreas(layout, tasks = []) {
     }
 
     // Combine top poles (highest clearance) AND top center-closest interior points so central cavities are never crowded out
-    const byPole = [...interior].sort((a, b) => b.dEdge - a.dEdge || a.dTarget - b.dTarget || a.x - b.x || a.y - b.y);
-    const byCenter = [...interior].sort((a, b) => a.dTarget - b.dTarget || b.dEdge - a.dEdge || a.x - b.x || a.y - b.y);
+    const byPole = interior.slice().sort((a, b) => b.dEdge - a.dEdge || a.dTarget - b.dTarget || a.x - b.x || a.y - b.y);
+    const byCenter = interior.slice().sort((a, b) => a.dTarget - b.dTarget || b.dEdge - a.dEdge || a.x - b.x || a.y - b.y);
 
     const refined = [];
     const seenBucket = new Set();
@@ -2268,12 +2945,14 @@ export function computeJunAreas(layout, tasks = []) {
       refined.push(pt);
     };
 
-    for (const p of byPole.slice(0, 16)) pushCand(p);
-    for (const p of byCenter.slice(0, 12)) pushCand(p);
+    for (let i = 0, lim = Math.min(16, byPole.length); i < lim; i++) pushCand(byPole[i]);
+    for (let i = 0, lim = Math.min(12, byCenter.length); i < lim; i++) pushCand(byCenter[i]);
 
     // Run 2-step iterative cavity recentering on top poles & top center seeds to hit exact left=right & up=down symmetry
-    const recenterSeeds = [...byCenter.slice(0, 6), ...byPole.slice(0, 6)];
-    for (const seed of recenterSeeds) {
+    const cLim = Math.min(6, byCenter.length);
+    const pLim = Math.min(6, byPole.length);
+    for (let si = 0; si < cLim + pLim; si++) {
+      const seed = si < cLim ? byCenter[si] : byPole[si - cLim];
       let px = seed.x;
       let py = seed.y;
       for (let iter = 0; iter < 2; iter++) {
@@ -2282,55 +2961,36 @@ export function computeJunAreas(layout, tasks = []) {
         const ry = py + (cav.down - cav.up) * 0.45;
         // Also try pure horizontal recentering preserving vertical position
         if (pointInShapes(rx, py, primary)) {
-          pushCand({
-            x: rx,
-            y: py,
-            dEdge: outerSegs.length ? distToBoundary(rx, py, outerSegs) : 40,
-            dTarget: Math.hypot(rx - targetX, py - targetY),
-          });
+          const hBk = `${Math.round(rx * 0.5)}:${Math.round(py * 0.5)}`;
+          if (!seenBucket.has(hBk)) {
+            seenBucket.add(hBk);
+            refined.push({
+              x: rx,
+              y: py,
+              dEdge: hasSegs ? distToBoundaryBuf(rx, py, segBuf, Infinity) : 40,
+              dTarget: Math.hypot(rx - targetX, py - targetY),
+            });
+          }
         }
         if (!pointInShapes(rx, ry, primary)) break;
         px = rx;
         py = ry;
-        pushCand({
-          x: px,
-          y: py,
-          dEdge: outerSegs.length ? distToBoundary(px, py, outerSegs) : 40,
-          dTarget: Math.hypot(px - targetX, py - targetY),
-        });
+        const bBk = `${Math.round(px * 0.5)}:${Math.round(py * 0.5)}`;
+        if (!seenBucket.has(bBk)) {
+          seenBucket.add(bBk);
+          refined.push({
+            x: px,
+            y: py,
+            dEdge: hasSegs ? distToBoundaryBuf(px, py, segBuf, Infinity) : 40,
+            dTarget: Math.hypot(px - targetX, py - targetY),
+          });
+        }
       }
     }
 
-    const isWidePair = n === 2 && pMaxX - pMinX >= (pMaxY - pMinY) * 1.1;
+    const isWidePair = n === 2 && pSpanX >= pSpanY * 1.1;
     const estHalfW = n <= 1 ? 50 : n === 2 ? (isWidePair ? 66 : 52) : Math.min(86, 56 + n * 5.5);
     const estHalfH = n <= 1 ? 24 : n === 2 ? 30 : 34;
-
-    // Sample points matching the real rendered silhouette: wide title band (y <= 0.15) + narrower badge pill below (y = 0.9)
-    const boxSamples = [
-      { fx: -0.92, fy: -0.82, w: 0.75 },
-      { fx: -0.48, fy: -0.82, w: 0.95 },
-      { fx: 0, fy: -0.82, w: 1.05 },
-      { fx: 0.48, fy: -0.82, w: 0.95 },
-      { fx: 0.92, fy: -0.82, w: 0.75 },
-      { fx: -0.95, fy: 0, w: 1.15 },
-      { fx: -0.5, fy: 0, w: 1.25 },
-      { fx: 0, fy: 0, w: 1.6 },
-      { fx: 0.5, fy: 0, w: 1.25 },
-      { fx: 0.95, fy: 0, w: 1.15 },
-      { fx: -0.55, fy: 0.9, w: 0.9 },
-      { fx: 0, fy: 0.9, w: 1.1 },
-      { fx: 0.55, fy: 0.9, w: 0.9 },
-    ];
-    const zoomSamples = [
-      { fx: -0.92, fy: -0.82 },
-      { fx: 0, fy: -0.9 },
-      { fx: 0.92, fy: -0.82 },
-      { fx: -0.95, fy: 0 },
-      { fx: 0.95, fy: 0 },
-      { fx: -0.55, fy: 0.95 },
-      { fx: 0, fy: 0.95 },
-      { fx: 0.55, fy: 0.95 },
-    ];
 
     let best = {
       x: refined[0].x,
@@ -2341,29 +3001,33 @@ export function computeJunAreas(layout, tasks = []) {
       rect: null,
     };
 
-    for (const cand of refined) {
-      for (const deg of candidateAngles) {
-        const rad = (deg * Math.PI) / 180;
-        const cos = Math.cos(rad);
-        const sin = Math.sin(rad);
-        const cav = measureCavity(cand.x, cand.y, primary, rad);
+    for (let ci = 0; ci < refined.length; ci++) {
+      const cand = refined[ci];
+      for (let ai = 0; ai < candidateAngles.length; ai++) {
+        const deg = candidateAngles[ai];
+        const rad = deg === 0 ? 0 : (deg * Math.PI) / 180;
+        const cos = deg === 0 ? 1 : Math.cos(rad);
+        const sin = deg === 0 ? 0 : Math.sin(rad);
+        const cav = ci === 0 && deg === 0 ? best.cavity : measureCavity(cand.x, cand.y, primary, rad);
 
         // Evaluate actual title+badge silhouette against the rendered fractal polygon
         let insideScore = 0;
-        for (const sp of boxSamples) {
+        for (let si = 0; si < JUN_BOX_SAMPLES.length; si++) {
+          const sp = JUN_BOX_SAMPLES[si];
           const lx = sp.fx * estHalfW;
           const ly = sp.fy * estHalfH;
           const wx = cand.x + lx * cos - ly * sin;
           const wy = cand.y + lx * sin + ly * cos;
           if (pointInShapes(wx, wy, primary)) {
-            const ptClear = outerSegs.length ? Math.min(26, distToBoundary(wx, wy, outerSegs)) : 16;
+            const ptClear = hasSegs ? distToBoundaryBuf(wx, wy, segBuf, 26) : 16;
             insideScore += (26 + ptClear * 0.55) * sp.w;
           } else {
             insideScore -= 54 * sp.w;
           }
         }
         // Zoomed-out counter-scale envelope check: ensures symmetric expansion when zoomed far out
-        for (const sp of zoomSamples) {
+        for (let si = 0; si < JUN_ZOOM_SAMPLES.length; si++) {
+          const sp = JUN_ZOOM_SAMPLES[si];
           const lx = sp.fx * estHalfW * 1.16;
           const ly = sp.fy * estHalfH * 1.16;
           const wx = cand.x + lx * cos - ly * sin;
@@ -2372,8 +3036,8 @@ export function computeJunAreas(layout, tasks = []) {
         }
 
         // Axis-aligned bounding box of candidate label for obstacle/capital/neighbor repulsion
-        const absCos = Math.abs(cos);
-        const absSin = Math.abs(sin);
+        const absCos = cos < 0 ? -cos : cos;
+        const absSin = sin < 0 ? -sin : sin;
         const bbW = estHalfW * absCos + estHalfH * absSin;
         const bbH = estHalfW * absSin + estHalfH * absCos;
         const candRect = {
@@ -2384,12 +3048,12 @@ export function computeJunAreas(layout, tasks = []) {
         };
 
         let obstaclePenalty = 0;
-        for (const capRect of capitalObstacles) {
-          const ov = rectOverlapArea(candRect, capRect);
+        for (let oi = 0; oi < capitalObstacles.length; oi++) {
+          const ov = rectOverlapArea(candRect, capitalObstacles[oi]);
           if (ov > 0) obstaclePenalty += 220 + ov * 0.08;
         }
-        for (const otherRect of placedLabelRects) {
-          const ov = rectOverlapArea(candRect, otherRect);
+        for (let oi = 0; oi < placedLabelRects.length; oi++) {
+          const ov = rectOverlapArea(candRect, placedLabelRects[oi]);
           if (ov > 0) obstaclePenalty += 130 + ov * 0.05;
         }
 
@@ -2432,48 +3096,9 @@ export function computeJunAreas(layout, tasks = []) {
       Math.max(0, Math.min(1, 1 - bestAsymX * 0.45 - bestAsymY * 0.25 - Math.min(1, relOffset) * 0.45)).toFixed(3),
     );
 
-    let beaconCount = 0;
-    let marchingCount = 0;
-    let campedCount = 0;
-    let capturedCount = 0;
-    let failedCount = 0;
-    let stoppedCount = 0;
-    let cancelledCount = 0;
-    let sealedCount = 0;
-    for (const t of taskList) {
-      const st = t.mapState || mapStateOf(t.status);
-      if (st === "beacon") beaconCount++;
-      else if (st === "marching") marchingCount++;
-      else if (st === "camped") campedCount++;
-      else if (st === "captured") capturedCount++;
-      else if (st === "failed") failedCount++;
-      else if (st === "stopped") stoppedCount++;
-      else if (st === "cancelled") cancelledCount++;
-      else if (st === "sealed") sealedCount++;
-    }
-    const dominantState =
-      beaconCount > 0
-        ? "beacon"
-        : marchingCount > 0
-          ? "marching"
-          : failedCount > 0 && capturedCount < taskList.length
-            ? "failed"
-            : campedCount > 0
-              ? "camped"
-              : sealedCount === taskList.length
-                ? "sealed"
-                : cancelledCount === taskList.length
-                  ? "cancelled"
-                  : stoppedCount > 0 && capturedCount === 0
-                    ? "stopped"
-                    : "captured";
-
-    result.set(jid, {
+    const geom = {
       junId: jid,
-      chainId: taskList.find((t) => t.chainId)?.chainId || "",
-      provinceId: taskList[0].provinceId,
       isChain: taskList.length > 1,
-      tasks: taskList,
       cellCount: shapes.length,
       cx: best.x,
       cy: best.y,
@@ -2489,21 +3114,21 @@ export function computeJunAreas(layout, tasks = []) {
       inscribedW,
       inscribedH,
       bounds: { minX, maxX, minY, maxY, width: Math.max(80, maxX - minX), height: Math.max(80, maxY - minY) },
-      counts: {
-        total: taskList.length,
-        beacon: beaconCount,
-        marching: marchingCount,
-        camped: campedCount,
-        captured: capturedCount,
-        failed: failedCount,
-        stopped: stoppedCount,
-        cancelled: cancelledCount,
-        sealed: sealedCount,
-      },
+    };
+    geomByJun.set(jid, geom);
+
+    const { counts, dominantState } = computeJunLifecycleStats(taskList);
+    result.set(jid, {
+      ...geom,
+      chainId: taskList.find((t) => t.chainId)?.chainId || "",
+      provinceId: taskList[0].provinceId,
+      tasks: taskList,
+      counts,
       dominantState,
     });
   }
 
+  junAreaGeomCache.set(layout, { sig, geomByJun });
   return result;
 }
 
@@ -2516,6 +3141,16 @@ export function computeJunAreas(layout, tasks = []) {
 export function computeProvinceBannerAnchors(layout, provinces = []) {
   const out = new Map();
   if (!layout?.coords || !layout?.borders?.byProv || !provinces?.length) return out;
+
+  let sig = `${layout.coords.size}`;
+  for (let i = 0; i < provinces.length; i++) {
+    const p = provinces[i];
+    sig += `|${p.id}:${p.name}`;
+  }
+  const cached = bannerAnchorCache.get(layout);
+  if (cached && cached.sig === sig) {
+    return new Map(cached.out);
+  }
 
   const allOccupied = [...layout.coords.values()];
   const byProv = layout.borders.byProv;
@@ -2635,6 +3270,7 @@ export function computeProvinceBannerAnchors(layout, provinces = []) {
     });
   }
 
+  bannerAnchorCache.set(layout, { sig, out: new Map(out) });
   return out;
 }
 
@@ -2904,18 +3540,42 @@ function polygonsOverlap(cell, piece) {
   return false;
 }
 
+const JOINT_SEGMENTS = {
+  posFwd: buildJointSegments(0.175, false),
+  negFwd: buildJointSegments(-0.175, false),
+  posRev: buildJointSegments(0.175, true),
+  negRev: buildJointSegments(-0.175, true),
+};
+const JOINT_CACHE_MAX = 4096;
+const jointStrCache = new Map();
+
 export function joint(x, y, vertical, seedOffset = 29, reverse = false) {
-  const key = `joint:${x}:${y}:${vertical}:`;
-  const h = 0.175 * (hash2(key + 3, seedOffset) < 0.5 ? -1 : 1);
+  const ck = `${seedOffset}|${x}|${y}|${vertical ? 1 : 0}|${reverse ? 1 : 0}`;
+  const hit = jointStrCache.get(ck);
+  if (hit !== undefined) return hit;
+
+  const neg = hash2(`joint:${x}:${y}:${vertical}:3`, seedOffset) < 0.5;
+  const segments = reverse
+    ? neg
+      ? JOINT_SEGMENTS.negRev
+      : JOINT_SEGMENTS.posRev
+    : neg
+      ? JOINT_SEGMENTS.negFwd
+      : JOINT_SEGMENTS.posFwd;
   const pt = (u, v) =>
     `${((x + (vertical ? v : u)) * SQUARE_SIZE).toFixed(2)} ${((y + (vertical ? u : v)) * SQUARE_SIZE).toFixed(2)}`;
-  const segments = buildJointSegments(h, reverse);
-  return (
-    `L${pt(...segments[0][0])}` +
-    segments.map((s) => "C" + s.slice(1).map((p) => pt(...p)).join(" ")).join("") +
-    "L" +
-    pt(reverse ? 0 : 1, 0)
-  );
+  const s0 = segments[0];
+  const s1 = segments[1];
+  const s2 = segments[2];
+  const res =
+    `L${pt(s0[0][0], s0[0][1])}` +
+    `C${pt(s0[1][0], s0[1][1])} ${pt(s0[2][0], s0[2][1])} ${pt(s0[3][0], s0[3][1])}` +
+    `C${pt(s1[1][0], s1[1][1])} ${pt(s1[2][0], s1[2][1])} ${pt(s1[3][0], s1[3][1])}` +
+    `C${pt(s2[1][0], s2[1][1])} ${pt(s2[2][0], s2[2][1])} ${pt(s2[3][0], s2[3][1])}` +
+    `L${pt(reverse ? 0 : 1, 0)}`;
+  if (jointStrCache.size >= JOINT_CACHE_MAX) jointStrCache.clear();
+  jointStrCache.set(ck, res);
+  return res;
 }
 
 export function pieceOutline(x, y, seedOffset = 29) {
@@ -2964,20 +3624,43 @@ export function indexJigsawCoverage(shapesByTaskId, seedOffset = 29) {
   const right = Math.floor((maxAllX + pad) / SQUARE_SIZE);
   const top = Math.floor((minAllY - pad) / SQUARE_SIZE);
   const bottom = Math.floor((maxAllY + pad) / SQUARE_SIZE);
+  const cols = right - left + 1;
+  const rows = bottom - top + 1;
+  const grid = new Array(cols * rows);
+
+  // Bin cells into overlapped jigsaw squares once (O(N) instead of O(grid * N))
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i];
+    const gx0 = Math.max(left, Math.floor((c.l - pad) / SQUARE_SIZE));
+    const gx1 = Math.min(right, Math.floor((c.r + pad) / SQUARE_SIZE));
+    const gy0 = Math.max(top, Math.floor((c.t - pad) / SQUARE_SIZE));
+    const gy1 = Math.min(bottom, Math.floor((c.b + pad) / SQUARE_SIZE));
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const py0 = gy * SQUARE_SIZE - pad;
+      const py1 = (gy + 1) * SQUARE_SIZE + pad;
+      if (!(c.b > py0 && c.t < py1)) continue;
+      const rowOff = (gy - top) * cols;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const px0 = gx * SQUARE_SIZE - pad;
+        const px1 = (gx + 1) * SQUARE_SIZE + pad;
+        if (!(c.r > px0 && c.l < px1)) continue;
+        const idx = rowOff + (gx - left);
+        let bucket = grid[idx];
+        if (!bucket) {
+          bucket = [];
+          grid[idx] = bucket;
+        }
+        bucket.push(c);
+      }
+    }
+  }
 
   const pieces = [];
   for (let y = top; y <= bottom; y++) {
-    const py0 = y * SQUARE_SIZE - pad;
-    const py1 = (y + 1) * SQUARE_SIZE + pad;
+    const rowOff = (y - top) * cols;
     for (let x = left; x <= right; x++) {
-      const px0 = x * SQUARE_SIZE - pad;
-      const px1 = (x + 1) * SQUARE_SIZE + pad;
-      const candidates = [];
-      for (let i = 0; i < cells.length; i++) {
-        const c = cells[i];
-        if (c.r > px0 && c.l < px1 && c.b > py0 && c.t < py1) candidates.push(c);
-      }
-      if (!candidates.length) continue;
+      const candidates = grid[rowOff + (x - left)];
+      if (!candidates) continue;
 
       const piece = buildPiecePolygon(x, y, seedOffset);
       const owners = [];

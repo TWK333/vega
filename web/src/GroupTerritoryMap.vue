@@ -2,6 +2,12 @@
 // Persist per-group territory map view state across unmount/remount (e.g. opening a task detail and returning,
 // closing/reopening the work panel, or switching groups) so the map returns to the exact pre-entry state.
 const savedGroupViewState = new Map();
+// Cache parsed SVG pixel-avatar frames across re-renders (role|hex -> { layers })
+const pixelFrameCache = new Map();
+const PIXEL_FRAME_CACHE_MAX = 128;
+// Cache base jigsaw piece Path2D objects so repeat tile flips skip re-parsing cubic Bezier strings
+const jigsawPathCache = new Map();
+const JIGSAW_PATH_CACHE_MAX = 512;
 </script>
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
@@ -65,6 +71,10 @@ const showCuts = ref(true);
 const beaconsExpanded = ref(false);
 const statusNote = ref("");
 const mapMode = computed(() => (theme.value === "ink-dark" ? "dark" : "light"));
+const pageHidden = ref(typeof document !== "undefined" ? Boolean(document.hidden) : false);
+const offscreenPaused = ref(false);
+const manualPaused = ref(false);
+const animationsPaused = computed(() => !props.active || pageHidden.value || offscreenPaused.value || manualPaused.value);
 
 const tooltip = ref({
   show: false,
@@ -76,6 +86,13 @@ const tooltip = ref({
   meta: "",
   hint: "",
 });
+let tooltipVisible = false;
+let lastTooltipKey = "";
+let lastTooltipTransform = "";
+let lastLayerTransform = "";
+let isInteracting = false;
+let lastBannerScaleStr = "";
+let lastJunScaleStr = "";
 let cachedStageRect = null;
 let lastObservedSize = { width: 0, height: 0 };
 let tooltipRaf = 0;
@@ -96,7 +113,7 @@ const camera = createMapCamera({
   wheelCommitDelay: 110,
   inertiaPointers: "touch",
   snapToDevicePixel: false,
-  isActive: () => props.active,
+  isActive: () => props.active && !manualPaused.value,
   onGesture: () => applyGestureTransform(),
   onCommit: () => applyTransform(true),
   onGestureStart: (kind) => {
@@ -104,6 +121,7 @@ const camera = createMapCamera({
     if (kind === "drag" || kind === "pinch") hideTooltip();
   },
   onInteractingChange: (active) => {
+    isInteracting = active;
     stageEl.value?.classList.toggle("is-interacting", active);
   },
   onDraggingChange: (dragging) => {
@@ -123,9 +141,10 @@ let hasPlayedEntrance = false;
 let hasDeferredInitialLoad = false;
 let lastGroupId = "";
 let previousCells = new Map();
-let previousTaskSnapshot = new Map(); // taskId -> { status, title, d, cx, cy, provinceId }
+let previousTaskSnapshot = new Map(); // taskId -> { status, title, cx, cy, provinceId }
 let lastLayout = null;
 let lastTopologyKey = "";
+let lastRenderStructKey = "";
 let lastPieces = [];
 let lastPiecesKey = "";
 let pendingRender = false;
@@ -133,6 +152,7 @@ let pendingRefit = false;
 let pendingFocusSync = false;
 let noteTimer;
 let resizeObserver;
+let intersectionObserver;
 let activeFlipCancel = null;
 let flipToken = 0;
 
@@ -247,9 +267,48 @@ async function rasterizeSvgSnapshot(svgMarkup, w, h, bgColor) {
   return c;
 }
 
+function getCachedPiecePath(d) {
+  let p = jigsawPathCache.get(d);
+  if (!p) {
+    p = new Path2D(d);
+    if (jigsawPathCache.size >= JIGSAW_PATH_CACHE_MAX) jigsawPathCache.clear();
+    jigsawPathCache.set(d, p);
+  }
+  return p;
+}
+
+/** Crisp 2-pass translucent offset drop shadow replacing expensive per-tile ctx.shadowBlur Gaussian passes. */
+function drawLayeredTileShadow(ctx, path, offsetY, baseAlpha, isDark) {
+  const rgb = isDark ? "0,0,0" : "15,23,42";
+  ctx.fillStyle = `rgba(${rgb},${(baseAlpha * 0.36).toFixed(3)})`;
+  ctx.save();
+  ctx.translate(0, offsetY * 1.18);
+  ctx.fill(path);
+  ctx.restore();
+  ctx.fillStyle = `rgba(${rgb},${(baseAlpha * 0.62).toFixed(3)})`;
+  ctx.save();
+  ctx.translate(0, offsetY * 0.62);
+  ctx.fill(path);
+  ctx.restore();
+}
+
+function clampTileCopyRect(cx, cy, r, w, h) {
+  const sx = Math.max(0, Math.floor(cx - r));
+  const sy = Math.max(0, Math.floor(cy - r));
+  const ex = Math.min(w, Math.ceil(cx + r));
+  const ey = Math.min(h, Math.ceil(cy + r));
+  return { sx, sy, sw: Math.max(0, ex - sx), sh: Math.max(0, ey - sy) };
+}
+
+function disposeCanvas(c) {
+  if (!c) return;
+  c.width = 0;
+  c.height = 0;
+}
+
 async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, origin, w, h, mode }) {
   const vp = viewportEl.value;
-  if (!props.active || !vp || !relevantPieces.length) return;
+  if (!props.active || animationsPaused.value || !vp || !relevantPieces.length) return;
   const bgColor = mode === "dark" ? "#0b111c" : "#eef2f7";
   let oldBmp, newBmp;
   try {
@@ -260,7 +319,11 @@ async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, ori
   } catch {
     return;
   }
-  if (!props.active || token !== flipToken || !vp.isConnected) return;
+  if (!props.active || animationsPaused.value || token !== flipToken || !vp.isConnected) {
+    disposeCanvas(oldBmp);
+    disposeCanvas(newBmp);
+    return;
+  }
 
   const s = cam.scale;
   const m = new DOMMatrix([s, 0, 0, s, cam.x, cam.y]);
@@ -270,14 +333,20 @@ async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, ori
     const cy = cam.y + (y + 0.5) * SQUARE_SIZE * s;
     const r = SQUARE_SIZE * s * 0.84;
     if (cx + r < 0 || cy + r < 0 || cx - r > w || cy - r > h) continue;
+    const box = clampTileCopyRect(cx, cy, r, w, h);
+    if (box.sw <= 0 || box.sh <= 0) continue;
     const path = new Path2D();
-    path.addPath(new Path2D(d), m);
+    path.addPath(getCachedPiecePath(d), m);
     const delay = origin
       ? Math.hypot((x + 0.5) * SQUARE_SIZE - origin.cx, (y + 0.5) * SQUARE_SIZE - origin.cy) * 1.65
       : 0;
-    tiles.push({ path, cx, cy, r, delay });
+    tiles.push({ path, cx, cy, sx: box.sx, sy: box.sy, sw: box.sw, sh: box.sh, delay, t: 0 });
   }
-  if (!tiles.length) return;
+  if (!tiles.length) {
+    disposeCanvas(oldBmp);
+    disposeCanvas(newBmp);
+    return;
+  }
 
   const canvas = document.createElement("canvas");
   canvas.width = w;
@@ -285,15 +354,20 @@ async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, ori
   canvas.className = "jigsaw-flip-canvas";
   canvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:12";
   const ctx = canvas.getContext("2d");
-  if (!ctx) return;
+  if (!ctx) {
+    disposeCanvas(oldBmp);
+    disposeCanvas(newBmp);
+    return;
+  }
+  ctx.shadowBlur = 0;
 
-  const face = (img, { path, cx, cy, r }) => {
-    ctx.clip(path);
-    ctx.drawImage(img, cx - r, cy - r, 2 * r, 2 * r, cx - r, cy - r, 2 * r, 2 * r);
+  const face = (img, tile) => {
+    ctx.clip(tile.path);
+    ctx.drawImage(img, tile.sx, tile.sy, tile.sw, tile.sh, tile.sx, tile.sy, tile.sw, tile.sh);
   };
-  for (const tile of tiles) {
+  for (let i = 0; i < tiles.length; i++) {
     ctx.save();
-    face(oldBmp, tile);
+    face(oldBmp, tiles[i]);
     ctx.restore();
   }
   vp.appendChild(canvas);
@@ -301,20 +375,30 @@ async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, ori
   let rafId = 0;
   let stopped = false;
   const cleanup = () => {
+    if (stopped) return;
     stopped = true;
     cancelAnimationFrame(rafId);
     canvas.remove();
+    disposeCanvas(oldBmp);
+    disposeCanvas(newBmp);
+    disposeCanvas(canvas);
   };
   activeFlipCancel = cleanup;
 
   const duration = 1020;
   const start = performance.now();
-  const end = Math.max(...tiles.map((v) => v.delay)) + duration;
-  const socketFill = mode === "dark" ? "#262a31" : "#cfd7e3";
-  const edgeFill = mode === "dark" ? "#343a46" : "#bfc9d8";
+  let maxDelay = 0;
+  for (let i = 0; i < tiles.length; i++) if (tiles[i].delay > maxDelay) maxDelay = tiles[i].delay;
+  const end = maxDelay + duration;
+  const isDark = mode === "dark";
+  const socketFill = isDark ? "#262a31" : "#cfd7e3";
+  const edgeFill = isDark ? "#343a46" : "#bfc9d8";
+  const shadowAlphaMax = isDark ? 0.56 : 0.24;
+  // Pre-allocated scratch list reused across frames (zero per-frame GC churn)
+  const airborne = [];
 
   const paint = (now) => {
-    if (stopped || !props.active || token !== flipToken || !canvas.isConnected) {
+    if (stopped || !props.active || animationsPaused.value || token !== flipToken || !canvas.isConnected) {
       cleanup();
       if (activeFlipCancel === cleanup) activeFlipCancel = null;
       return;
@@ -326,21 +410,25 @@ async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, ori
       return;
     }
     ctx.clearRect(0, 0, w, h);
-    const airborne = [];
-    for (const tile of tiles) {
+    airborne.length = 0;
+    ctx.fillStyle = socketFill;
+    for (let i = 0; i < tiles.length; i++) {
+      const tile = tiles[i];
       const t = (elapsed - tile.delay) / duration;
       if (t >= 1) continue;
-      ctx.save();
       if (t <= 0) {
+        ctx.save();
         face(oldBmp, tile);
+        ctx.restore();
       } else {
-        ctx.fillStyle = socketFill;
         ctx.fill(tile.path);
-        airborne.push([tile, t]);
+        tile.t = t;
+        airborne.push(tile);
       }
-      ctx.restore();
     }
-    for (const [v, t] of airborne) {
+    for (let i = 0; i < airborne.length; i++) {
+      const v = airborne[i];
+      const t = v.t;
       const { path, cx, cy } = v;
       const turn = Math.min(1, Math.max(0, (t - 0.18) / 0.48));
       const height = Math.min(1, t / 0.18) * (1 - Math.min(1, Math.max(0, (t - 0.7) / 0.19)) ** 2.6);
@@ -349,12 +437,11 @@ async function playJigsawFlip({ token, oldMarkup, newMarkup, relevantPieces, ori
       ctx.translate(cx, cy - 33 * s * height);
       ctx.scale(Math.max(0.022, Math.abs(Math.cos(Math.PI * turn))) * (1 + 0.05 * impact), 1 + 0.04 * height - 0.045 * impact);
       ctx.translate(-cx, -cy);
-      ctx.shadowColor = mode === "dark" ? "rgba(0,0,0,0.62)" : "rgba(15, 23, 42, 0.28)";
-      ctx.shadowBlur = 5 * height;
-      ctx.shadowOffsetY = 9 * height;
+      if (height > 0.015) {
+        drawLayeredTileShadow(ctx, path, 9 * height, shadowAlphaMax * height, isDark);
+      }
       ctx.fillStyle = edgeFill;
       ctx.fill(path);
-      ctx.shadowColor = "transparent";
       face(turn < 0.5 ? oldBmp : newBmp, v);
       ctx.restore();
     }
@@ -424,7 +511,9 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
     restoreSvg();
     return;
   }
-  if (!props.active || token !== flipToken || !vp.isConnected) {
+  if (!props.active || animationsPaused.value || token !== flipToken || !vp.isConnected) {
+    disposeCanvas(baseBmp);
+    disposeCanvas(fullBmp);
     restoreSvg();
     return;
   }
@@ -439,27 +528,38 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
     const cy = cam.y + (y + 0.5) * SQUARE_SIZE * s;
     const r = SQUARE_SIZE * s * 0.88;
     if (cx + r < 0 || cy + r < 0 || cx - r > w || cy - r > h) continue;
+    const box = clampTileCopyRect(cx, cy, r, w, h);
+    if (box.sw <= 0 || box.sh <= 0) continue;
     const path = new Path2D();
-    path.addPath(new Path2D(d), m);
-    visible.push({ key, x, y, path, cx, cy, r });
+    path.addPath(getCachedPiecePath(d), m);
+    visible.push({ key, x, y, path, cx, cy, sx: box.sx, sy: box.sy, sw: box.sw, sh: box.sh });
     sumX += cx;
     sumY += cy;
   }
   if (!visible.length) {
+    disposeCanvas(baseBmp);
+    disposeCanvas(fullBmp);
     restoreSvg();
     return;
   }
 
   const midX = sumX / visible.length;
   const midY = sumY / visible.length;
-  const dists = visible.map((t) => Math.hypot(t.cx - midX, t.cy - midY));
-  const maxDist = Math.max(1, ...dists);
+  const dists = new Float64Array(visible.length);
+  let maxDist = 1;
+  for (let i = 0; i < visible.length; i++) {
+    const d = Math.hypot(visible[i].cx - midX, visible[i].cy - midY);
+    dists[i] = d;
+    if (d > maxDist) maxDist = d;
+  }
   const spread = Math.min(340, 120 + visible.length * 16);
   const tiles = visible.map((t, i) => {
     const radial = (dists[i] / maxDist) * spread;
     const jitter = (hash2(`drop:${t.key}`, seedOffset) - 0.5) * 44;
-    return { ...t, delay: Math.max(0, radial + jitter) };
+    return { ...t, delay: Math.max(0, radial + jitter), settled: false, t: 0, lift: 0 };
   });
+  // Pre-sort once by cy so airborne tiles are automatically depth-ordered every frame without per-frame sorting!
+  tiles.sort((a, b) => a.cy - b.cy);
 
   const canvas = document.createElement("canvas");
   canvas.width = w;
@@ -468,12 +568,18 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
   canvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:12";
   const ctx = canvas.getContext("2d");
   if (!ctx) {
+    disposeCanvas(baseBmp);
+    disposeCanvas(fullBmp);
     restoreSvg();
     return;
   }
+  ctx.shadowBlur = 0;
 
   const ground = baseBmp.getContext("2d");
   if (!ground) {
+    disposeCanvas(baseBmp);
+    disposeCanvas(fullBmp);
+    disposeCanvas(canvas);
     restoreSvg();
     return;
   }
@@ -483,9 +589,13 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
   restoreSvg();
 
   const duration = 480;
-  const end = Math.max(...tiles.map((v) => v.delay)) + duration;
-  const socketFill = mode === "dark" ? "rgba(30, 41, 59, 0.52)" : "rgba(148, 163, 184, 0.24)";
-  const edgeFill = mode === "dark" ? "#334155" : "#cbd5e1";
+  let maxDelay = 0;
+  for (let i = 0; i < tiles.length; i++) if (tiles[i].delay > maxDelay) maxDelay = tiles[i].delay;
+  const end = maxDelay + duration;
+  const isDark = mode === "dark";
+  const socketFill = isDark ? "rgba(30, 41, 59, 0.52)" : "rgba(148, 163, 184, 0.24)";
+  const edgeFill = isDark ? "#334155" : "#cbd5e1";
+  const shadowAlphaMax = isDark ? 0.52 : 0.22;
 
   let rafId = 0;
   let stopped = false;
@@ -497,6 +607,9 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
     clearTimeout(fallbackTimer);
     baseBmp.remove();
     canvas.remove();
+    disposeCanvas(baseBmp);
+    disposeCanvas(fullBmp);
+    disposeCanvas(canvas);
     restoreSvg();
     if (activeFlipCancel === cleanup) activeFlipCancel = null;
   };
@@ -504,13 +617,15 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
   fallbackTimer = setTimeout(cleanup, Math.ceil(end) + 180);
 
   let start = 0;
-  const drawFace = (layer, { path, cx, cy, r }) => {
-    layer.clip(path);
-    layer.drawImage(fullBmp, cx - r, cy - r, 2 * r, 2 * r, cx - r, cy - r, 2 * r, 2 * r);
+  const drawFace = (layer, tile) => {
+    layer.clip(tile.path);
+    layer.drawImage(fullBmp, tile.sx, tile.sy, tile.sw, tile.sh, tile.sx, tile.sy, tile.sw, tile.sh);
   };
+  // Pre-allocated scratch list reused across all frames (zero GC churn)
+  const airborne = [];
 
   const paint = (now) => {
-    if (stopped || !props.active || token !== flipToken || !canvas.isConnected) {
+    if (stopped || !props.active || animationsPaused.value || token !== flipToken || !canvas.isConnected) {
       cleanup();
       return;
     }
@@ -522,39 +637,41 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
     }
     ctx.clearRect(0, 0, w, h);
 
-    const airborne = [];
-    for (const tile of tiles) {
+    airborne.length = 0;
+    ctx.fillStyle = socketFill;
+    ctx.globalAlpha = 1;
+    for (let i = 0; i < tiles.length; i++) {
+      const tile = tiles[i];
+      if (tile.settled) continue;
       const t = (elapsed - tile.delay) / duration;
       if (t >= 1) {
-        if (tile.settled) continue;
         ground.save();
         drawFace(ground, tile);
         ground.restore();
         tile.settled = true;
       } else if (t <= 0) {
-        ctx.save();
-        ctx.fillStyle = socketFill;
+        if (ctx.globalAlpha !== 1) ctx.globalAlpha = 1;
         ctx.fill(tile.path);
-        ctx.restore();
       } else {
-        const dropPhase = Math.min(1, t / 0.84);
-        const lift = (1 - dropPhase) ** 3;
+        const dropPhase = t < 0.84 ? t / 0.84 : 1;
+        const inv = 1 - dropPhase;
+        const lift = inv * inv * inv;
         if (lift > 0.02) {
-          ctx.save();
           ctx.globalAlpha = lift;
-          ctx.fillStyle = socketFill;
           ctx.fill(tile.path);
-          ctx.restore();
         }
-        airborne.push([tile, t, lift]);
+        tile.t = t;
+        tile.lift = lift;
+        airborne.push(tile);
       }
     }
+    ctx.globalAlpha = 1;
 
-    airborne.sort((a, b) => a[0].cy - b[0].cy);
-    for (const [tile, t, lift] of airborne) {
-      const { path, cx, cy } = tile;
+    for (let i = 0; i < airborne.length; i++) {
+      const tile = airborne[i];
+      const { path, cx, cy, t, lift } = tile;
       const settle = t > 0.84 ? Math.sin(((t - 0.84) / 0.16) * Math.PI) : 0;
-      const alpha = Math.min(1, t / 0.22);
+      const alpha = t < 0.22 ? t / 0.22 : 1;
       const dy = -88 * s * lift;
       const scaleX = 1 + 0.13 * lift + 0.024 * settle;
       const scaleY = 1 + 0.13 * lift - 0.028 * settle;
@@ -565,16 +682,13 @@ async function playJigsawEntrance({ token, baseMarkup, fullMarkup, pieces, w, h,
       ctx.scale(scaleX, scaleY);
       ctx.translate(-cx, -cy);
 
-      if (lift > 0.01) {
-        ctx.shadowColor = mode === "dark" ? `rgba(0, 0, 0, ${(0.56 * lift).toFixed(2)})` : `rgba(15, 23, 42, ${(0.24 * lift).toFixed(2)})`;
-        ctx.shadowBlur = 14 * lift;
-        ctx.shadowOffsetY = 18 * lift;
+      if (lift > 0.015) {
+        drawLayeredTileShadow(ctx, path, 16 * lift, shadowAlphaMax * lift, isDark);
         ctx.fillStyle = edgeFill;
         ctx.save();
         ctx.translate(0, 2.4 * lift);
         ctx.fill(path);
         ctx.restore();
-        ctx.shadowColor = "transparent";
       }
 
       drawFace(ctx, tile);
@@ -636,7 +750,8 @@ function saveViewState(gid = lastGroupId || props.group?.id || "") {
     vpW,
     vpH,
     hasPlayedEntrance,
-    previousTaskSnapshot: new Map(previousTaskSnapshot),
+    // previousTaskSnapshot is replaced immutably on each commit, so sharing reference avoids cloning Map per pan
+    previousTaskSnapshot,
   });
 }
 
@@ -687,11 +802,13 @@ const provinces = computed(() =>
 );
 
 function textVisualUnits(str) {
+  const s = String(str || "");
   let sum = 0;
-  for (const ch of [...String(str || "")]) {
-    const code = ch.codePointAt(0) || 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.codePointAt(i) || 0;
+    if (code > 0xffff) i++;
     if (code <= 0x20) sum += 0.36;
-    else if (code <= 0x7e) sum += /[A-ZMW]/.test(ch) ? 0.66 : 0.54;
+    else if (code <= 0x7e) sum += code >= 65 && code <= 90 ? 0.66 : 0.54;
     else sum += 1;
   }
   return sum;
@@ -703,9 +820,11 @@ function truncateVisualText(raw, maxUnits) {
   if (textVisualUnits(text) <= maxUnits) return text;
   let acc = 0;
   let out = "";
-  for (const ch of [...text]) {
-    const code = ch.codePointAt(0) || 0;
-    const u = code <= 0x20 ? 0.36 : code <= 0x7e ? (/[A-ZMW]/.test(ch) ? 0.66 : 0.54) : 1;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.codePointAt(i) || 0;
+    const ch = code > 0xffff ? text.slice(i, i + 2) : text[i];
+    if (code > 0xffff) i++;
+    const u = code <= 0x20 ? 0.36 : code <= 0x7e ? (code >= 65 && code <= 90 ? 0.66 : 0.54) : 1;
     if (acc + u > maxUnits - 0.85) {
       const cleaned = out
         .replace(/\s*[（(\[【][^）)\]】]{0,4}$/, "")
@@ -719,10 +838,19 @@ function truncateVisualText(raw, maxUnits) {
   return out;
 }
 
+// WeakMap cache reuses normalized flat task objects when an upstream revision keeps the same task object ref
+const flatTaskCache = new WeakMap();
+
 const flatTasks = computed(() => {
   const out = [];
   for (const member of props.members || []) {
+    const pid = member.id;
     for (const task of member.tasks || []) {
+      const hit = task && typeof task === "object" ? flatTaskCache.get(task) : null;
+      if (hit && hit.provinceId === pid) {
+        out.push(hit.entry);
+        continue;
+      }
       const fullTitle = taskDisplayTitle(task);
       const compactPlan = Array.isArray(task.plan) && task.plan.length
         ? task.plan.map((s) => ({
@@ -737,7 +865,7 @@ const flatTasks = computed(() => {
         : String(lastProgress?.text || lastProgress?.content || "");
       const compactResult = String(task.result || "").replace(/\s+/g, " ").trim().slice(0, 120);
       const compactCompletion = String(task.completion || "").replace(/\s+/g, " ").trim().slice(0, 120);
-      out.push({
+      const entry = {
         id: task.id,
         status: task.status,
         createdAt: task.createdAt,
@@ -762,12 +890,14 @@ const flatTasks = computed(() => {
         canControl: Boolean(task.canControl),
         requester: task.requester && { id: task.requester.id, kind: task.requester.kind, name: task.requester.name },
         progressBar: isRunningTask(task.status) ? planProgress(task.plan) : null,
-        provinceId: member.id,
+        provinceId: pid,
         fullTitle,
         shortTitle: truncateVisualText(fullTitle, 11),
         intel: taskNote(task),
         mapState: mapStateOf(task.status),
-      });
+      };
+      if (task && typeof task === "object") flatTaskCache.set(task, { provinceId: pid, entry });
+      out.push(entry);
     }
   }
   return out;
@@ -775,15 +905,59 @@ const flatTasks = computed(() => {
 
 const isAwaitingInitialTasks = () => Boolean(props.loading && flatTasks.value.length === 0);
 
-// A chat revision can return fresh objects without changing anything drawn on the map.
-const appearanceKey = computed(() => JSON.stringify([provinces.value, flatTasks.value]));
-const topologyKey = computed(() => JSON.stringify([
-  props.group?.id,
-  provinces.value.map(p => [p.id, p.seed.q, p.seed.r]),
-  [...flatTasks.value]
-    .sort((a, b) => String(a.id).localeCompare(String(b.id)))
-    .map(t => [t.id, t.provinceId, t.chainId, t.chainSeq, t.parentId, t.createdAt, t.requester?.kind, t.requester?.id]),
-]));
+// Compact structural fingerprints avoid serializing huge derived light/dark palette objects on every chat revision.
+const appearanceKey = computed(() => {
+  const parts = [];
+  for (const p of provinces.value) {
+    parts.push(
+      `P:${p.id}\x1f${p.name}\x1f${p.short}\x1f${p.hex}\x1f${p.pixel?.role || ""}\x1f${p.mine ? 1 : 0}\x1f${p.ownerName}\x1f${p.sleeping ? 1 : 0}\x1f${p.running ? 1 : 0}\x1f${p.endedHidden}\x1f${p.seed.q},${p.seed.r}`,
+    );
+  }
+  for (const t of flatTasks.value) {
+    let planSig = "";
+    if (t.plan) {
+      for (let i = 0; i < t.plan.length; i++) {
+        const s = t.plan[i];
+        planSig += `${s.status}:${s.content || s.text}\x1e`;
+      }
+    }
+    const progTxt = t.progress?.[0]?.text || "";
+    const pct = t.progressBar ? `${t.progressBar.done}/${t.progressBar.total}/${t.progressBar.percent}` : "";
+    const req = t.requester ? `${t.requester.kind}:${t.requester.id}:${t.requester.name}` : "";
+    parts.push(
+      `T:${t.id}\x1f${t.provinceId}\x1f${t.status}\x1f${t.createdAt || 0}\x1f${t.chainId || ""}\x1f${t.chainSeq ?? ""}\x1f${t.chainTitle}\x1f${t.parentId || ""}\x1f${t.edgeKind || ""}\x1f${t.branchLabel}\x1f${t.fullTitle}\x1f${t.intel}\x1f${t.summary}\x1f${t.result}\x1f${t.completion}\x1f${t.waiting}\x1f${t.approval}\x1f${t.error}\x1f${t.queueReason}\x1f${t.canControl ? 1 : 0}\x1f${req}\x1f${pct}\x1f${progTxt}\x1f${planSig}`,
+    );
+  }
+  return parts.join("\n");
+});
+
+const renderStructKey = computed(() => {
+  const parts = [`G:${props.group?.id || ""}\x1fM:${mapMode.value}`];
+  for (const p of provinces.value) {
+    parts.push(
+      `P:${p.id}\x1f${p.name}\x1f${p.short}\x1f${p.hex}\x1f${p.pixel?.role || ""}\x1f${p.mine ? 1 : 0}\x1f${p.ownerName}\x1f${p.sleeping ? 1 : 0}\x1f${p.running ? 1 : 0}\x1f${p.seed.q},${p.seed.r}`,
+    );
+  }
+  for (const t of flatTasks.value) {
+    const req = t.requester ? `${t.requester.kind}:${t.requester.id}:${t.requester.name}` : "";
+    parts.push(
+      `T:${t.id}\x1f${t.provinceId}\x1f${t.status}\x1f${t.createdAt || 0}\x1f${t.chainId || ""}\x1f${t.chainSeq ?? ""}\x1f${t.chainTitle}\x1f${t.parentId || ""}\x1f${t.edgeKind || ""}\x1f${t.fullTitle}\x1f${t.canControl ? 1 : 0}\x1f${req}`,
+    );
+  }
+  return parts.join("\n");
+});
+
+const topologyKey = computed(() => {
+  const parts = [`G:${props.group?.id || ""}`];
+  for (const p of provinces.value) parts.push(`${p.id}:${p.seed.q},${p.seed.r}`);
+  const sorted = flatTasks.value.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  for (const t of sorted) {
+    parts.push(
+      `${t.id}|${t.provinceId}|${t.chainId || ""}|${t.chainSeq ?? ""}|${t.parentId || ""}|${t.createdAt || 0}|${t.requester?.kind || ""}|${t.requester?.id || ""}`,
+    );
+  }
+  return parts.join("\n");
+});
 
 const junMetaById = computed(() => {
   const grouped = new Map();
@@ -925,25 +1099,45 @@ function syncZoomLod() {
   if (zoomLod.value !== next) {
     zoomLod.value = next;
     clearSvgHover();
+    if (next === "overview") lastJunScaleStr = "";
   }
 }
 
 /** Keep province banners at constant crisp screen size and keep overview labels legible when zoomed out. */
-function syncZoomCompensation(scale = cam.scale) {
+function syncZoomCompensation(scale = cam.scale, force = false) {
   const bScale = bannerCounterScale(scale).toFixed(4);
-  for (const entry of cachedBannerScalers) {
-    if (entry.el.isConnected) {
-      entry.el.setAttribute("transform", `scale(${bScale}) translate(${entry.ox}, ${entry.oy})`);
+  if (force || bScale !== lastBannerScaleStr) {
+    lastBannerScaleStr = bScale;
+    for (let i = 0; i < cachedBannerScalers.length; i++) {
+      const entry = cachedBannerScalers[i];
+      if (entry.el.isConnected) {
+        entry.el.setAttribute("transform", `scale(${bScale}) translate(${entry.ox}, ${entry.oy})`);
+      }
     }
   }
-  const jScale = junLabelCounterScale(scale).toFixed(4);
-  for (const entry of cachedJunScalers) {
-    if (!entry.el.isConnected) continue;
-    entry.el.setAttribute(
-      "transform",
-      entry.angleDeg ? `scale(${jScale}) rotate(${entry.angleDeg})` : `scale(${jScale})`,
-    );
+  // Skip rewriting up to 100 overview label transforms when hidden in detail LOD or unchanged (scale >= 0.88 is always 1.0000).
+  if (zoomLod.value === "overview" || force) {
+    const jScale = junLabelCounterScale(scale).toFixed(4);
+    if (force || jScale !== lastJunScaleStr) {
+      lastJunScaleStr = jScale;
+      for (let i = 0; i < cachedJunScalers.length; i++) {
+        const entry = cachedJunScalers[i];
+        if (!entry.el.isConnected) continue;
+        entry.el.setAttribute(
+          "transform",
+          entry.angleDeg ? `scale(${jScale}) rotate(${entry.angleDeg})` : `scale(${jScale})`,
+        );
+      }
+    }
   }
+}
+
+function setPanLayerTransform(value) {
+  if (value === lastLayerTransform) return;
+  const layer = panLayerEl.value;
+  if (!layer) return;
+  lastLayerTransform = value;
+  layer.style.transform = value;
 }
 
 /** Commit camera into SVG #worldRoot and reset GPU pan-layer to identity (crisp vector rendering at rest). */
@@ -961,7 +1155,7 @@ function applyTransform(updateSeams = true) {
   committedCam.y = cam.y;
   committedCam.scale = cam.scale;
   syncZoomCompensation(cam.scale);
-  if (panLayerEl.value) panLayerEl.value.style.transform = "translate3d(0px, 0px, 0px)";
+  setPanLayerTransform("translate3d(0px, 0px, 0px)");
   if (updateSeams && showCuts.value) {
     const cuts = cachedSquareCuts?.isConnected ? cachedSquareCuts : svgEl.value?.querySelector("#squareCuts");
     if (cuts) {
@@ -1002,10 +1196,11 @@ function applyGestureTransform() {
     return;
   }
   if (Math.abs(ds - 1) >= 0.0005) syncZoomCompensation(cam.scale);
-  layer.style.transform =
+  setPanLayerTransform(
     Math.abs(ds - 1) < 0.0005
       ? `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0)`
-      : `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${ds.toFixed(4)})`;
+      : `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${ds.toFixed(4)})`,
+  );
 }
 
 function stopCameraAnim() {
@@ -1016,7 +1211,7 @@ function stopInertia() {
   camera.stopInertia();
 }
 
-function fitCamera(layout) {
+function fitCamera(layout, { commit = true } = {}) {
   const vp = viewportEl.value;
   if (!vp || !layout) return false;
   const rect = getViewportRect(true);
@@ -1031,19 +1226,48 @@ function fitCamera(layout) {
   const bottomSafe = 68;
   const availW = Math.max(240, rect.width - leftSafe - rightSafe);
   const availH = Math.max(200, rect.height - topSafe - bottomSafe);
-  const xs = shapes.flatMap((s) => s.allPts.map((v) => v.x));
-  const ys = shapes.flatMap((s) => s.allPts.map((v) => v.y));
-  const minX = Math.min(...xs) - 36;
-  const maxX = Math.max(...xs) + 36;
-  const minY = Math.min(...ys) - 62;
-  const maxY = Math.max(...ys) + 52;
+  let rawMinX = Infinity;
+  let rawMaxX = -Infinity;
+  let rawMinY = Infinity;
+  let rawMaxY = -Infinity;
+  for (let i = 0; i < shapes.length; i++) {
+    const s = shapes[i];
+    const bb = s.bbox || s._bbox;
+    if (bb && Number.isFinite(bb.minX)) {
+      if (bb.minX < rawMinX) rawMinX = bb.minX;
+      if (bb.maxX > rawMaxX) rawMaxX = bb.maxX;
+      if (bb.minY < rawMinY) rawMinY = bb.minY;
+      if (bb.maxY > rawMaxY) rawMaxY = bb.maxY;
+    } else if (s.allPts) {
+      for (let k = 0; k < s.allPts.length; k++) {
+        const v = s.allPts[k];
+        if (v.x < rawMinX) rawMinX = v.x;
+        if (v.x > rawMaxX) rawMaxX = v.x;
+        if (v.y < rawMinY) rawMinY = v.y;
+        if (v.y > rawMaxY) rawMaxY = v.y;
+      }
+    }
+  }
+  if (!Number.isFinite(rawMinX)) return false;
+  const minX = rawMinX - 36;
+  const maxX = rawMaxX + 36;
+  const minY = rawMinY - 62;
+  const maxY = rawMaxY + 52;
   const w = Math.max(120, maxX - minX);
   const h = Math.max(120, maxY - minY);
   const scale = Math.min(1.08, Math.max(0.42, Math.min(availW / w, availH / h)));
   cam.scale = scale;
   cam.x = leftSafe + availW / 2 - ((minX + maxX) / 2) * scale;
   cam.y = topSafe + availH / 2 - ((minY + maxY) / 2) * scale;
-  applyTransform();
+  if (commit) {
+    applyTransform();
+  } else {
+    syncZoomLod();
+    committedCam.x = cam.x;
+    committedCam.y = cam.y;
+    committedCam.scale = cam.scale;
+    setPanLayerTransform("translate3d(0px, 0px, 0px)");
+  }
   return true;
 }
 
@@ -1424,7 +1648,11 @@ function clearHoveredJun(jid) {
 function commitTooltipTransform() {
   tooltipRaf = 0;
   const el = tooltipEl.value;
-  if (el) el.style.transform = `translate3d(${tooltipPos.x}px, ${tooltipPos.y}px, 0)`;
+  if (!el) return;
+  const next = `translate3d(${tooltipPos.x}px, ${tooltipPos.y}px, 0)`;
+  if (next === lastTooltipTransform) return;
+  lastTooltipTransform = next;
+  el.style.transform = next;
 }
 
 function positionTooltip(e, immediate = false) {
@@ -1435,8 +1663,11 @@ function positionTooltip(e, immediate = false) {
   const relY = e.clientY - rect.top;
   const maxW = Math.max(12, rect.width - 296);
   const maxH = Math.max(12, rect.height - 178);
-  tooltipPos.x = Math.round(Math.max(12, Math.min(maxW, relX + 16)));
-  tooltipPos.y = Math.round(Math.max(12, Math.min(maxH, relY + 14)));
+  const nx = Math.round(Math.max(12, Math.min(maxW, relX + 16)));
+  const ny = Math.round(Math.max(12, Math.min(maxH, relY + 14)));
+  if (!immediate && nx === tooltipPos.x && ny === tooltipPos.y) return;
+  tooltipPos.x = nx;
+  tooltipPos.y = ny;
   if (immediate) {
     if (tooltipRaf) {
       cancelAnimationFrame(tooltipRaf);
@@ -1448,10 +1679,14 @@ function positionTooltip(e, immediate = false) {
   }
 }
 
-function showTaskTooltip(task, prov, e) {
+function showTaskTooltip(task, prov, e, force = false) {
   if (performance.now() - camera.getLastTouchAt() < 650) return;
   cachedStageRect = getViewportRect() || stageEl.value?.getBoundingClientRect() || null;
   positionTooltip(e, true);
+  const ttKey = `task:${task.id}:${task.status}:${task.intel}:${task.fullTitle}`;
+  if (!force && tooltipVisible && lastTooltipKey === ttKey) return;
+  lastTooltipKey = ttKey;
+  tooltipVisible = true;
   tooltip.value = {
     show: true,
     prov: `${prov?.name || "热心市民"} · ${junNameOf(task)}${task.chainSeq ? ` · #${task.chainSeq}` : ""}`,
@@ -1484,12 +1719,20 @@ function showJunTooltip(area, prov, e) {
   cachedStageRect = getViewportRect() || stageEl.value?.getBoundingClientRect() || null;
   positionTooltip(e, true);
   const title = junMetaById.value.get(area.junId)?.title || area.tasks[0]?.fullTitle || "";
+  const ttKey = `jun:${area.junId}:${title}:${area.tasks.length}:${area.dominantState}`;
+  if (tooltipVisible && lastTooltipKey === ttKey) return;
+  lastTooltipKey = ttKey;
+  tooltipVisible = true;
   const preview = area.tasks
     .slice(0, 3)
     .map((t) => `${t.chainSeq ? `#${t.chainSeq} ` : ""}${t.shortTitle}（${mapStateLabel(t.status)}）`)
     .join("；");
   const extra = area.tasks.length > 3 ? ` 等共 ${area.tasks.length} 个任务` : "";
-  const latestAt = Math.max(...area.tasks.map((t) => t.createdAt || 0));
+  let latestAt = 0;
+  for (let i = 0; i < area.tasks.length; i++) {
+    const ca = area.tasks[i].createdAt || 0;
+    if (ca > latestAt) latestAt = ca;
+  }
   tooltip.value = {
     show: true,
     prov: `${prov?.name || "热心市民"} · 任务链（${area.tasks.length} 城）`,
@@ -1506,10 +1749,20 @@ function showCapitalTooltip(prov, provTasks, e) {
   if (performance.now() - camera.getLastTouchAt() < 650) return;
   cachedStageRect = getViewportRect() || stageEl.value?.getBoundingClientRect() || null;
   positionTooltip(e, true);
-  const running = provTasks.filter((t) => isRunningTask(t.status)).length;
-  const attention = provTasks.filter((t) => needsAttention(t.status)).length;
-  const done = provTasks.filter((t) => t.status === "done").length;
   const isFocused = props.focusedBotId === prov.id;
+  const ttKey = `cap:${prov.id}:${prov.running ? 1 : 0}:${prov.sleeping ? 1 : 0}:${isFocused ? 1 : 0}:${provTasks.length}`;
+  if (tooltipVisible && lastTooltipKey === ttKey) return;
+  lastTooltipKey = ttKey;
+  tooltipVisible = true;
+  let running = 0;
+  let attention = 0;
+  let done = 0;
+  for (let i = 0; i < provTasks.length; i++) {
+    const st = provTasks[i].status;
+    if (isRunningTask(st)) running++;
+    else if (needsAttention(st)) attention++;
+    else if (st === "done") done++;
+  }
   tooltip.value = {
     show: true,
     prov: `${prov.name}州 · 治所${prov.mine ? " · 我的" : prov.ownerName ? ` · ${prov.ownerName}的` : ""}`,
@@ -1525,15 +1778,19 @@ function showCapitalTooltip(prov, provTasks, e) {
 }
 
 function moveTooltip(e) {
-  if (!tooltip.value.show) return;
+  if (!tooltipVisible) return;
   positionTooltip(e, false);
 }
 
 function hideTooltip() {
-  tooltip.value.show = false;
   if (tooltipRaf) {
     cancelAnimationFrame(tooltipRaf);
     tooltipRaf = 0;
+  }
+  if (tooltipVisible) {
+    tooltipVisible = false;
+    lastTooltipKey = "";
+    tooltip.value.show = false;
   }
 }
 
@@ -1692,17 +1949,20 @@ function onSvgClick(e) {
 }
 
 function onSvgMouseOver(e) {
-  activateSvgHover(resolveHoverEl(e.target), e);
+  if (isInteracting) return;
+  const el = resolveHoverEl(e.target);
+  if (!el && !activeHoverEl) return;
+  activateSvgHover(el, e);
 }
 
 function onSvgMouseEnter(e) {
-  if (e.target === svgEl.value) return;
+  if (isInteracting || e.target === svgEl.value) return;
   const el = resolveHoverEl(e.target);
   if (el) activateSvgHover(el, e);
 }
 
 function onSvgMouseMove(e) {
-  if (activeHoverEl && tooltip.value.show) moveTooltip(e);
+  if (!isInteracting && activeHoverEl && tooltipVisible) moveTooltip(e);
 }
 
 function onSvgMouseLeave() {
@@ -1780,6 +2040,110 @@ function buildTopoFeatures(defs, layout, mode, seedOffset, taskById, junColors) 
   defs.appendChild(topo);
 }
 
+function getCachedPixelFrame(role, hex) {
+  const key = `${role || ""}|${hex || ""}`;
+  let frame = pixelFrameCache.get(key);
+  if (!frame) {
+    frame = renderPixelFrame(role, hex, 0, "idle");
+    if (pixelFrameCache.size >= PIXEL_FRAME_CACHE_MAX) pixelFrameCache.clear();
+    pixelFrameCache.set(key, frame);
+  }
+  return frame;
+}
+
+function patchVolatileTaskDetails(provList, taskList) {
+  if (!cachedWorldRoot?.isConnected || !renderIndex.taskTiles.size) return false;
+  const mode = renderIndex.mode;
+  const provById = new Map(provList.map((p) => [p.id, p]));
+  const tasksByProv = new Map(provList.map((p) => [p.id, []]));
+  const taskById = new Map();
+  for (let i = 0; i < taskList.length; i++) {
+    const t = taskList[i];
+    tasksByProv.get(t.provinceId)?.push(t);
+    taskById.set(t.id, t);
+  }
+  renderIndex.provById = provById;
+  renderIndex.tasksByProv = tasksByProv;
+  renderIndex.taskById = taskById;
+
+  for (const [taskId, entry] of renderIndex.taskTiles.entries()) {
+    const nextTask = taskById.get(taskId);
+    if (!nextTask) return false;
+    entry.task = nextTask;
+    if (nextTask.mapState === "marching" && entry.cityHit) {
+      const pct = nextTask.progressBar ? Math.min(100, Math.max(0, nextTask.progressBar.percent)) : 0;
+      const wStr = String((96 * pct) / 100);
+      if (pct > 0) {
+        if (!entry.barFillEl) {
+          const fillEl = svgNode("rect", {
+            x: -48,
+            y: 35,
+            width: wStr,
+            height: 4.5,
+            rx: 2.25,
+            class: "marching-bar-fill",
+            fill: mode === "dark" ? "#4c8dff" : "#2860e1",
+          });
+          entry.cityHit.appendChild(fillEl);
+          entry.barFillEl = fillEl;
+        } else if (entry.barFillEl.getAttribute("width") !== wStr) {
+          entry.barFillEl.setAttribute("width", wStr);
+        }
+      } else if (entry.barFillEl) {
+        entry.barFillEl.remove();
+        entry.barFillEl = null;
+      }
+    } else if (nextTask.mapState === "beacon" && entry.beaconTextEl) {
+      const brief = nextTask.intel.length > 14 ? nextTask.intel.slice(0, 13) + "…" : nextTask.intel;
+      const nextText = `🔥 ${brief}`;
+      if (entry.beaconTextEl.textContent !== nextText) entry.beaconTextEl.textContent = nextText;
+    }
+  }
+
+  // Refresh dynamic route-pill labels (active plan steps / summaries / progress snippets) in place
+  for (let i = 0; i < renderIndex.roads.length; i++) {
+    const road = renderIndex.roads[i];
+    if (road.isRelay || !road.pillTextEl || !road.targetTaskId) continue;
+    const t = taskById.get(road.targetTaskId);
+    if (!t) continue;
+    const parentTask = road.parentTaskId ? taskById.get(road.parentTaskId) || null : null;
+    const rawLabel = String(mapEdgeLabel(road.edgeKind, parentTask ? { task: t, parentTask } : { task: t }) || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const displayLabel = truncateVisualText(rawLabel, 7);
+    if (displayLabel && displayLabel !== road.lastDisplayLabel) {
+      road.lastDisplayLabel = displayLabel;
+      road.pillTextEl.textContent = displayLabel;
+      if (road.pillRectEl) {
+        const pw = Math.max(32, Math.min(88, Math.ceil(textVisualUnits(displayLabel) * 9.0 + 13)));
+        road.pillRectEl.setAttribute("x", (-pw / 2).toFixed(1));
+        road.pillRectEl.setAttribute("width", pw.toFixed(1));
+      }
+    }
+  }
+
+  // Keep open task tooltip fresh if hovering the updated task
+  if (tooltipVisible && hoveredNodeId && taskById.has(hoveredNodeId)) {
+    const t = taskById.get(hoveredNodeId);
+    const prov = provById.get(t.provinceId);
+    const ttKey = `task:${t.id}:${t.status}:${t.intel}:${t.fullTitle}`;
+    if (ttKey !== lastTooltipKey) {
+      lastTooltipKey = ttKey;
+      tooltip.value = {
+        show: true,
+        prov: `${prov?.name || "热心市民"} · ${junNameOf(t)}${t.chainSeq ? ` · #${t.chainSeq}` : ""}`,
+        stateText: mapStateLabel(t.status),
+        stateKind: t.mapState,
+        title: t.fullTitle,
+        intel: t.intel,
+        meta: [requesterLabel(t) ? `${requesterLabel(t)} 发起` : "", shortTime(t.createdAt)].filter(Boolean).join(" · "),
+        hint: "点击打开任务话题 ›",
+      };
+    }
+  }
+  return true;
+}
+
 function renderWorld({ refit = false, deferCommit = false } = {}) {
   const svg = svgEl.value;
   if (!svg) return;
@@ -1797,6 +2161,9 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
     renderIndex = createEmptyRenderIndex();
     lastLayout = null;
     lastTopologyKey = "";
+    lastRenderStructKey = "";
+    lastBannerScaleStr = "";
+    lastJunScaleStr = "";
     lastPieces = [];
     lastPiecesKey = "";
     return;
@@ -1831,13 +2198,14 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
     lastPieces = indexJigsawCoverage(layout.coords, seedOffset);
   }
 
-  svg.innerHTML = "";
+  // Build full SVG tree detached before atomic commit to eliminate incremental live-DOM layout invalidations
   const defs = svgNode("defs");
   drawPatternDefs(defs, mode);
 
   for (const [jid, jb] of byJun.entries()) {
+    if (!jb.cellPaths.length) continue;
     const cp = svgNode("clipPath", { id: `clip-jun-${jid.replace(/[^a-zA-Z0-9_-]/g, "_")}` });
-    for (const d of jb.cellPaths) cp.appendChild(svgNode("path", { d }));
+    cp.appendChild(svgNode("path", { d: jb.cellPaths.join(" ") }));
     defs.appendChild(cp);
   }
   for (const prov of provList) {
@@ -1845,7 +2213,7 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
     if (!pb?.cellPaths.length) continue;
     const safeId = prov.id.replace(/[^a-zA-Z0-9_-]/g, "_");
     const cp = svgNode("clipPath", { id: `clip-zhou-${safeId}` });
-    for (const d of pb.cellPaths) cp.appendChild(svgNode("path", { d }));
+    cp.appendChild(svgNode("path", { d: pb.cellPaths.join(" ") }));
     defs.appendChild(cp);
 
     // Refined luminous radial gradient + inner clip for each bot's 治所 (capital) tile
@@ -1887,15 +2255,15 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
   addMarker("arr-retry", mode === "dark" ? "#fbbf24" : "#d97706");
   addMarker("arr-relay", mode === "dark" ? "#f472b6" : "#be185d");
   buildTopoFeatures(defs, layout, mode, seedOffset, taskById, junColors);
-  svg.appendChild(defs);
 
   const root = svgNode("g", { id: "worldRoot" });
-  svg.appendChild(root);
   cachedWorldRoot = root;
   cachedSquareCuts = null;
   cachedBannerScalers = [];
   cachedJunScalers = [];
   cachedSeamBounds = null;
+  lastBannerScaleStr = "";
+  lastJunScaleStr = "";
   activeHoverEl = null;
   hoveredNodeId = "";
   hoveredNodes = { tiles: new Map(), hits: new Map() };
@@ -1917,19 +2285,37 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
   };
 
   if (refit || !hasFittedOnce) {
-    const fitted = fitCamera(layout);
+    const fitted = fitCamera(layout, { commit: false });
     if (fitted && !awaitingTasks) {
       hasFittedOnce = true;
       saveViewState();
     }
   } else {
-    applyTransform(false);
+    syncZoomLod();
+    committedCam.x = cam.x;
+    committedCam.y = cam.y;
+    committedCam.scale = cam.scale;
+    setPanLayerTransform("translate3d(0px, 0px, 0px)");
   }
+  root.setAttribute(
+    "transform",
+    `translate(${(cam.x + PAN_OVERSCAN).toFixed(1)}, ${(cam.y + PAN_OVERSCAN).toFixed(1)}) scale(${cam.scale.toFixed(3)})`,
+  );
 
-  // Layer 1: Surrounding Unclaimed Voronoi Hinterland
+  // Layer 1: Surrounding Unclaimed Voronoi Hinterland (merged into 2 compound <path> nodes instead of ~100+)
   const fogLayer = svgNode("g");
-  for (const f of layout.fogShapes) {
-    fogLayer.appendChild(svgNode("path", { d: f.d, class: "region-fog", opacity: f.fade ? "0.42" : "0.85" }));
+  const fogNearPaths = [];
+  const fogFadePaths = [];
+  for (let i = 0; i < layout.fogShapes.length; i++) {
+    const f = layout.fogShapes[i];
+    if (f.fade) fogFadePaths.push(f.d);
+    else fogNearPaths.push(f.d);
+  }
+  if (fogNearPaths.length) {
+    fogLayer.appendChild(svgNode("path", { d: fogNearPaths.join(" "), class: "region-fog", opacity: "0.85" }));
+  }
+  if (fogFadePaths.length) {
+    fogLayer.appendChild(svgNode("path", { d: fogFadePaths.join(" "), class: "region-fog", opacity: "0.42" }));
   }
   root.appendChild(fogLayer);
 
@@ -2070,18 +2456,16 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
       tileLayer.appendChild(hatchEl);
       overlays.push({ el: hatchEl, normalOpacity: "1" });
     }
-    renderIndex.taskTiles.set(task.id, { task, tile: path, overlays, cityHit: null });
+    renderIndex.taskTiles.set(task.id, { task, tile: path, overlays, cityHit: null, barFillEl: null, beaconTextEl: null });
   }
   root.appendChild(tileLayer);
 
   // Layer 3: Clipped Inner Border Shading Ribbons (Paradox / Civ VI map feel)
   const ribbonLayer = svgNode("g", { "pointer-events": "none", "data-layer": "content" });
-  const sealedJunIds = new Set(
-    [...byJun.keys()].filter((jid) => {
-      const members = taskList.filter((t) => junIdOf(t) === jid);
-      return members.length > 0 && members.every((t) => t.mapState === "sealed");
-    }),
-  );
+  const sealedJunIds = new Set();
+  for (const [jid, area] of junAreas.entries()) {
+    if (area.counts.total > 0 && area.counts.sealed === area.counts.total) sealedJunIds.add(jid);
+  }
   for (const [jid, jb] of byJun.entries()) {
     if (!jb.outer.length || jb.isCapital) continue;
     const jPal = junColors.get(jid)?.[mode];
@@ -2136,7 +2520,7 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
   );
   root.appendChild(cuts);
   cachedSquareCuts = cuts;
-  drawSeams(cuts, seedOffset, true);
+  if (showCuts.value) drawSeams(cuts, seedOffset, true);
 
   // Layer 3c: Conquered Topographic Watershed Inset (single merged clipPath + single <use href="#watershed">)
   const topoLayer = svgNode("g", { "pointer-events": "none", "data-layer": "content" });
@@ -2148,7 +2532,7 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
   }
   if (capturedPaths.length) {
     const mergedClip = svgNode("clipPath", { id: "clip-captured-watershed" });
-    for (const d of capturedPaths) mergedClip.appendChild(svgNode("path", { d }));
+    mergedClip.appendChild(svgNode("path", { d: capturedPaths.join(" ") }));
     defs.appendChild(mergedClip);
     const inset = svgNode("g", {
       "clip-path": "url(#clip-captured-watershed)",
@@ -2160,23 +2544,35 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
   }
   root.appendChild(topoLayer);
 
-  // Layer 4: Crisp 3-Tier Fractal Borders (县界 -> 郡界 -> 州界 + 州际接壤国境)
+  // Layer 4: Crisp 3-Tier Fractal Borders (grouped into minimal compound <path> nodes for fast SVG paint)
   const borderLayer = svgNode("g", { "data-layer": "content" });
-  for (const s of xianSeams) {
-    const jPal = junColors.get(s.junId)?.[mode];
+  const fallbackSeamStroke = mode === "dark" ? "#94a3b8" : "#64748b";
+  const seamOpacity = mode === "dark" ? "0.45" : "0.52";
+  const seamsByStroke = new Map();
+  for (let i = 0; i < xianSeams.length; i++) {
+    const s = xianSeams[i];
+    const strokeCol = junColors.get(s.junId)?.[mode]?.stroke || fallbackSeamStroke;
+    let bucket = seamsByStroke.get(strokeCol);
+    if (!bucket) {
+      bucket = [];
+      seamsByStroke.set(strokeCol, bucket);
+    }
+    bucket.push(s.pathStr);
+  }
+  for (const [strokeCol, parts] of seamsByStroke.entries()) {
     borderLayer.appendChild(
       svgNode("path", {
-        d: s.pathStr,
+        d: parts.join(" "),
         class: "xian-seam",
-        stroke: jPal?.stroke || (mode === "dark" ? "#94a3b8" : "#64748b"),
-        "stroke-opacity": mode === "dark" ? "0.45" : "0.52",
+        stroke: strokeCol,
+        "stroke-opacity": seamOpacity,
       }),
     );
   }
-  for (const jbPath of junBorders) {
+  if (junBorders.length) {
     borderLayer.appendChild(
       svgNode("path", {
-        d: jbPath,
+        d: junBorders.join(" "),
         class: "jun-border",
         stroke: mode === "dark" ? "rgba(226, 232, 240, 0.52)" : "rgba(30, 41, 59, 0.38)",
       }),
@@ -2332,6 +2728,8 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
     const displayLabel = truncateVisualText(rawLabel, 7);
     const normalOpacity = active || isRetry || isRelay ? "0.9" : "0.82";
     let pillG = null;
+    let pillRectEl = null;
+    let pillTextEl = null;
     if (displayLabel) {
       const ph = 15.5;
       const pw = Math.max(32, Math.min(88, Math.ceil(textVisualUnits(displayLabel) * 9.0 + 13)));
@@ -2355,7 +2753,9 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
       let bestPos = candidates[0];
       let bestCost = Infinity;
       let bestRect = null;
-      for (const cand of candidates) {
+      for (let ci = 0; ci < candidates.length; ci++) {
+        const cand = candidates[ci];
+        if (cand.bias >= bestCost) break;
         const rect = {
           minX: cand.x - pw / 2 - 2,
           maxX: cand.x + pw / 2 + 2,
@@ -2363,12 +2763,21 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
           maxY: cand.y + ph / 2 + 2,
         };
         let cost = cand.bias;
-        for (const obs of landmarkObstacles) cost += rectOverlap(rect, obs) * 4;
-        for (const placed of placedRoadPillRects) cost += rectOverlap(rect, placed) * 3;
+        for (let oi = 0; oi < landmarkObstacles.length; oi++) {
+          cost += rectOverlap(rect, landmarkObstacles[oi]) * 4;
+          if (cost >= bestCost) break;
+        }
+        if (cost < bestCost) {
+          for (let pi = 0; pi < placedRoadPillRects.length; pi++) {
+            cost += rectOverlap(rect, placedRoadPillRects[pi]) * 3;
+            if (cost >= bestCost) break;
+          }
+        }
         if (cost < bestCost) {
           bestCost = cost;
           bestPos = cand;
           bestRect = rect;
+          if (bestCost === 0) break;
         }
       }
       if (bestRect) placedRoadPillRects.push(bestRect);
@@ -2415,28 +2824,43 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
             : mode === "dark"
               ? "rgba(203, 213, 225, 0.88)"
               : "rgba(71, 85, 105, 0.88)";
-      pillG.appendChild(
-        svgNode("rect", {
-          x: (-pw / 2).toFixed(1),
-          y: (-ph / 2).toFixed(1),
-          width: pw.toFixed(1),
-          height: ph.toFixed(1),
-          rx: (ph / 2).toFixed(2),
-          fill: mode === "dark" ? "rgba(15, 23, 42, 0.8)" : "rgba(248, 250, 252, 0.86)",
-          stroke: accentStroke,
-          "stroke-width": 0.9,
-          "stroke-opacity": isRelay || isRetry || active ? 0.56 : 0.36,
-        }),
+      pillRectEl = svgNode("rect", {
+        x: (-pw / 2).toFixed(1),
+        y: (-ph / 2).toFixed(1),
+        width: pw.toFixed(1),
+        height: ph.toFixed(1),
+        rx: (ph / 2).toFixed(2),
+        fill: mode === "dark" ? "rgba(15, 23, 42, 0.8)" : "rgba(248, 250, 252, 0.86)",
+        stroke: accentStroke,
+        "stroke-width": 0.9,
+        "stroke-opacity": isRelay || isRetry || active ? 0.56 : 0.36,
+      });
+      pillG.appendChild(pillRectEl);
+      pillTextEl = svgNode(
+        "text",
+        { "text-anchor": "middle", y: 3, "font-size": 8.8, "font-weight": 600, fill: textCol },
+        displayLabel,
       );
-      pillG.appendChild(
-        svgNode("text", { "text-anchor": "middle", y: 3, "font-size": 8.8, "font-weight": 600, fill: textCol }, displayLabel),
-      );
+      pillG.appendChild(pillTextEl);
       if (rawLabel && rawLabel !== displayLabel) {
         pillG.appendChild(svgNode("title", {}, rawLabel));
       }
       roadLayer.appendChild(pillG);
     }
-    renderIndex.roads.push({ underEl, roadEl, pillEl: pillG, normalOpacity, taskIds, isRelay: isRelayRoad || isRelay });
+    renderIndex.roads.push({
+      underEl,
+      roadEl,
+      pillEl: pillG,
+      pillRectEl,
+      pillTextEl,
+      lastDisplayLabel: displayLabel,
+      edgeKind: kind,
+      targetTaskId: taskIds[0] || "",
+      parentTaskId: taskIds[1] || "",
+      normalOpacity,
+      taskIds,
+      isRelay: isRelayRoad || isRelay,
+    });
   }
 
   for (const task of taskList) {
@@ -2583,7 +3007,7 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
 
     const spriteSize = 62;
     const spriteScale = spriteSize / PIXEL_GRID_SIZE;
-    const pixelFrame = renderPixelFrame(prov.pixel?.role, prov.pixel?.hex || prov.hex, 0, "idle");
+    const pixelFrame = getCachedPixelFrame(prov.pixel?.role, prov.pixel?.hex || prov.hex);
     const spriteG = svgNode("g", {
       transform: `translate(${(-spriteSize / 2).toFixed(2)}, ${(-spriteSize / 2 - 4).toFixed(2)}) scale(${spriteScale.toFixed(5)})`,
       "shape-rendering": "crispEdges",
@@ -2988,17 +3412,17 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
       );
       const pct = prog ? Math.min(100, Math.max(0, prog.percent)) : 0;
       if (pct > 0) {
-        g.appendChild(
-          svgNode("rect", {
-            x: -48,
-            y: 35,
-            width: (96 * pct) / 100,
-            height: 4.5,
-            rx: 2.25,
-            class: "marching-bar-fill",
-            fill: mode === "dark" ? "#4c8dff" : "#2860e1",
-          }),
-        );
+        const barFillEl = svgNode("rect", {
+          x: -48,
+          y: 35,
+          width: (96 * pct) / 100,
+          height: 4.5,
+          rx: 2.25,
+          class: "marching-bar-fill",
+          fill: mode === "dark" ? "#4c8dff" : "#2860e1",
+        });
+        g.appendChild(barFillEl);
+        if (taskEntry) taskEntry.barFillEl = barFillEl;
       }
     }
 
@@ -3008,9 +3432,13 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
       briefG.appendChild(
         svgNode("rect", { x: -68, y: 41, width: 136, height: 19, rx: 9.5, fill: "#f59e0b", stroke: "#fef3c7", "stroke-width": 1.1 }),
       );
-      briefG.appendChild(
-        svgNode("text", { x: 0, y: 53.5, "text-anchor": "middle", fill: "#111827", "font-size": 9.8, "font-weight": 800 }, `🔥 ${brief}`),
+      const beaconTextEl = svgNode(
+        "text",
+        { x: 0, y: 53.5, "text-anchor": "middle", fill: "#111827", "font-size": 9.8, "font-weight": 800 },
+        `🔥 ${brief}`,
       );
+      briefG.appendChild(beaconTextEl);
+      if (taskEntry) taskEntry.beaconTextEl = beaconTextEl;
       g.appendChild(briefG);
     }
 
@@ -3197,7 +3625,18 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
   }
   root.appendChild(junLabelLayer);
   root.appendChild(provinceBannerLayer);
-  syncZoomCompensation(cam.scale);
+  // Single atomic mount of the completed detached SVG tree
+  if (typeof svg.replaceChildren === "function") {
+    svg.replaceChildren(defs, root);
+  } else {
+    svg.innerHTML = "";
+    svg.appendChild(defs);
+    svg.appendChild(root);
+  }
+  lastRenderStructKey = renderStructKey.value;
+  lastBannerScaleStr = initBannerScale;
+  lastJunScaleStr = initJunScale;
+  syncSvgAnimationPlayback();
 }
 
 function diffAndRender(refit = false) {
@@ -3268,6 +3707,20 @@ function diffAndRender(refit = false) {
   }
 
   const changedIds = new Set([...addedIds, ...capturedIds, ...statusChangedIds, ...removedIds]);
+  // Fast zero-wipe patch path for streaming progress/plan/intel updates when structure & statuses are unchanged
+  if (
+    !effectiveRefit &&
+    hasFittedOnce &&
+    !awaitingTasks &&
+    changedIds.size === 0 &&
+    hasPlayedEntrance &&
+    cachedWorldRoot?.isConnected &&
+    lastRenderStructKey === renderStructKey.value &&
+    lastTopologyKey === topologyKey.value &&
+    patchVolatileTaskDetails(provinces.value, nextTasks)
+  ) {
+    return;
+  }
   const svg = svgEl.value;
   const vp = viewportEl.value;
   const mode = mapMode.value;
@@ -3348,7 +3801,6 @@ function diffAndRender(refit = false) {
       freshSnap.set(t.id, {
         status: t.status,
         title: t.shortTitle,
-        d: shape?.d || "",
         cx: shape?.cx || 0,
         cy: shape?.cy || 0,
         provinceId: t.provinceId,
@@ -3426,6 +3878,44 @@ watch(
   { flush: "post" },
 );
 
+function syncSvgAnimationPlayback() {
+  const svg = svgEl.value;
+  if (!svg) return;
+  try {
+    if (animationsPaused.value) svg.pauseAnimations?.();
+    else svg.unpauseAnimations?.();
+  } catch {}
+}
+
+function onVisibilityChange() {
+  pageHidden.value = Boolean(document.hidden);
+}
+
+function pause() {
+  if (manualPaused.value) return;
+  manualPaused.value = true;
+  cancelActiveFlip();
+  camera.resetInteraction();
+  clearSvgHover();
+  syncSvgAnimationPlayback();
+}
+
+function resume() {
+  if (!manualPaused.value) return;
+  manualPaused.value = false;
+  syncSvgAnimationPlayback();
+  if (props.active && pendingRender) {
+    diffAndRender(pendingRefit);
+  }
+}
+
+defineExpose({ pause, resume });
+
+watch(animationsPaused, (paused) => {
+  if (paused) cancelActiveFlip();
+  syncSvgAnimationPlayback();
+});
+
 watch(
   [() => props.active, () => props.fullscreen],
   ([isActive, isFullscreen], [wasActive, wasFullscreen]) => {
@@ -3438,6 +3928,7 @@ watch(
       return;
     }
     if (!wasActive && isActive) {
+      offscreenPaused.value = false;
       markViewportRectDirty();
       nextTick(() => {
         if (!props.active) return;
@@ -3493,8 +3984,12 @@ watch(
 );
 
 watch(showCuts, (visible) => {
-  const cuts = svgEl.value?.querySelector("#squareCuts");
-  if (cuts) cuts.setAttribute("opacity", visible ? "0.62" : "0");
+  const cuts = cachedSquareCuts?.isConnected ? cachedSquareCuts : svgEl.value?.querySelector("#squareCuts");
+  if (cuts) {
+    cachedSquareCuts = cuts;
+    if (visible) drawSeams(cuts, groupSeedOffset(props.group?.id), !cachedSeamBounds);
+    cuts.setAttribute("opacity", visible ? "0.62" : "0");
+  }
   saveViewState();
 });
 
@@ -3514,6 +4009,15 @@ onMounted(() => {
     svg.addEventListener("mouseenter", onSvgMouseEnter);
     svg.addEventListener("mousemove", onSvgMouseMove);
     svg.addEventListener("mouseleave", onSvgMouseLeave);
+  }
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  if (stageEl.value && typeof IntersectionObserver !== "undefined") {
+    intersectionObserver = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      offscreenPaused.value = props.active ? !entry.isIntersecting : false;
+    });
+    intersectionObserver.observe(stageEl.value);
   }
   if (vp && typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver((entries) => {
@@ -3574,12 +4078,15 @@ onBeforeUnmount(() => {
     svg.removeEventListener("mousemove", onSvgMouseMove);
     svg.removeEventListener("mouseleave", onSvgMouseLeave);
   }
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+  intersectionObserver?.disconnect();
+  intersectionObserver = null;
   resizeObserver?.disconnect();
 });
 </script>
 
 <template>
-  <div ref="stageEl" class="realm-stage" :class="{ 'is-paused': !active }" :data-map-mode="mapMode" :data-zoom-lod="zoomLod">
+  <div ref="stageEl" class="realm-stage" :class="{ 'is-paused': animationsPaused }" :data-map-mode="mapMode" :data-zoom-lod="zoomLod">
     <!-- Floating Top HUD & Urgent Beacon Stack (flow-stacked so beacons never collide with wrapped HUD) -->
     <div class="hud-chrome">
       <header class="hud-top">
@@ -3860,6 +4367,7 @@ onBeforeUnmount(() => {
   -webkit-touch-callout: none;
   touch-action: none;
   overscroll-behavior: none;
+  contain: layout style paint;
 }
 .map-viewport.dragging { cursor: grabbing; }
 .pan-layer {
@@ -3898,6 +4406,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   pointer-events: none;
   z-index: 20;
+  contain: layout style;
 }
 .hud-top {
   width: 100%;
@@ -4157,6 +4666,7 @@ onBeforeUnmount(() => {
   gap: 6px;
   z-index: 18;
   pointer-events: none;
+  contain: layout style;
 }
 .zoom-box {
   pointer-events: auto;
@@ -4372,6 +4882,9 @@ onBeforeUnmount(() => {
   .realm-stage :deep(.tile-status-shift) {
     animation: rm-status-pulse 0.9s ease-out;
   }
+  .realm-stage[data-zoom-lod="overview"] :deep(.city-hit .beacon-ring),
+  .realm-stage[data-zoom-lod="overview"] :deep(.city-hit .marching-ring),
+  .realm-stage[data-zoom-lod="overview"] :deep(.road-detail.march-road),
   .realm-stage.is-interacting :deep(.beacon-ring),
   .realm-stage.is-interacting :deep(.marching-ring),
   .realm-stage.is-interacting :deep(.capital-pulse-ring),

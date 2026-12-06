@@ -73,8 +73,10 @@ const renameModal = ref(null);
 const zoomLod = ref("overview");
 const starLod = ref("mid");
 const pageHidden = ref(typeof document !== "undefined" ? Boolean(document.hidden) : false);
+const offscreenPaused = ref(false);
+const manualPaused = ref(false);
 
-const animationsPaused = computed(() => !props.active || pageHidden.value);
+const animationsPaused = computed(() => !props.active || pageHidden.value || offscreenPaused.value || manualPaused.value);
 const lodVisibility = computed(() => resolveStarLodVisibility(starLod.value));
 
 const tooltip = ref({
@@ -87,6 +89,13 @@ const tooltip = ref({
   meta: "",
   hint: "",
 });
+let tooltipVisible = false;
+let lastTooltipKey = "";
+let lastTooltipTransform = "";
+let lastLayerTransform = "";
+let lastBannerScaleStr = "";
+let lastJunScaleStr = "";
+let windowPointersBound = false;
 
 // Camera & interaction state (non-reactive for 60fps gestures)
 const PAN_OVERSCAN = 260;
@@ -118,6 +127,7 @@ let revealToken = 0;
 let spaceLayers = null;
 let lastSpaceSeed = NaN;
 let resizeObserver = null;
+let intersectionObserver = null;
 let cachedBgVoid = STAR_SPACE_THEMES.deep.bgVoid;
 let cachedStageRect = null;
 let cachedViewportRect = null;
@@ -143,6 +153,7 @@ let previousCells = new Map();
 let previousTaskSnapshot = new Map(); // taskId -> { status, title }
 let lastLayout = null;
 let lastTopologyKey = "";
+let lastRenderStructKey = "";
 let layoutPersisted = false;
 let pendingRender = false;
 let pendingRefit = false;
@@ -228,11 +239,13 @@ function svgNode(tag, attrs = {}, text = null) {
 }
 
 function measureVisualUnits(str) {
+  const s = String(str || "");
   let sum = 0;
-  for (const ch of [...String(str || "")]) {
-    const code = ch.codePointAt(0) || 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.codePointAt(i) || 0;
+    if (code > 0xffff) i++;
     if (code <= 0x20) sum += 0.36;
-    else if (code <= 0x7e) sum += /[A-ZMW]/.test(ch) ? 0.66 : 0.54;
+    else if (code <= 0x7e) sum += code >= 65 && code <= 90 ? 0.66 : 0.54;
     else sum += 1;
   }
   return sum;
@@ -267,14 +280,22 @@ function compactEdgeText(val, max = 160) {
   return s.length > max ? s.slice(0, max) : s;
 }
 
+const flatStarTaskCache = new WeakMap();
+
 const flatTasks = computed(() => {
   const out = [];
   const groupKey = props.group?.id || "";
   for (const member of props.members || []) {
+    const pid = member.id;
     for (const task of member.tasks || []) {
+      const hit = task && typeof task === "object" ? flatStarTaskCache.get(task) : null;
+      if (hit && hit.provinceId === pid && hit.groupKey === groupKey) {
+        out.push(hit.entry);
+        continue;
+      }
       const fullTitle = taskDisplayTitle(task);
       const { starName, spectralClass } = starMetaForNode(task.id, groupKey);
-      out.push({
+      const entry = {
         id: task.id,
         status: task.status,
         createdAt: task.createdAt,
@@ -309,28 +330,80 @@ const flatTasks = computed(() => {
         error: compactEdgeText(task.error, 160),
         queueReason: compactEdgeText(task.queueReason, 160),
         branchLabel: compactEdgeText(task.branchLabel, 80),
-        provinceId: member.id,
+        provinceId: pid,
         fullTitle,
         shortTitle: fullTitle.length > 13 ? fullTitle.slice(0, 12) + "…" : fullTitle,
         intel: taskNote(task),
         mapState: mapStateOf(task.status),
         starName,
         spectralClass,
-      });
+      };
+      if (task && typeof task === "object") flatStarTaskCache.set(task, { provinceId: pid, groupKey, entry });
+      out.push(entry);
     }
   }
   return out;
 });
 
-// Deduplicate no-op revision bumps so live animations & camera are undisturbed
-const appearanceKey = computed(() => JSON.stringify([provinces.value, flatTasks.value]));
-const topologyKey = computed(() => JSON.stringify([
-  props.group?.id,
-  provinces.value.map((p) => [p.id, p.seed.q, p.seed.r]),
-  [...flatTasks.value]
-    .sort((a, b) => String(a.id).localeCompare(String(b.id)))
-    .map((t) => [t.id, t.provinceId, t.chainId, t.chainSeq, t.parentId, t.createdAt, t.requester?.kind, t.requester?.id]),
-]));
+// Compact fingerprints deduplicate no-op revision bumps without JSON.stringify overhead on derived palettes
+const appearanceKey = computed(() => {
+  const parts = [];
+  for (const p of provinces.value) {
+    parts.push(
+      `P:${p.id}\x1f${p.name}\x1f${p.hex}\x1f${p.mine ? 1 : 0}\x1f${p.ownerName}\x1f${p.sleeping ? 1 : 0}\x1f${p.running ? 1 : 0}\x1f${p.endedHidden}\x1f${p.seed.q},${p.seed.r}`,
+    );
+  }
+  for (const t of flatTasks.value) {
+    let planSig = "";
+    if (t.plan) {
+      for (let i = 0; i < t.plan.length; i++) {
+        const s = t.plan[i];
+        planSig += `${s.status}:${s.content || s.text}\x1e`;
+      }
+    }
+    let progSig = "";
+    if (t.progress) {
+      for (let i = 0; i < t.progress.length; i++) {
+        const p = t.progress[i];
+        progSig += `${p.content || p.text}\x1e`;
+      }
+    }
+    const pct = t.progressBar ? `${t.progressBar.done}/${t.progressBar.total}/${t.progressBar.percent}` : "";
+    const req = t.requester ? `${t.requester.kind}:${t.requester.id}:${t.requester.name}` : "";
+    parts.push(
+      `T:${t.id}\x1f${t.provinceId}\x1f${t.status}\x1f${t.createdAt || 0}\x1f${t.chainId || ""}\x1f${t.chainSeq ?? ""}\x1f${t.chainTitle}\x1f${t.parentId || ""}\x1f${t.edgeKind || ""}\x1f${t.branchLabel}\x1f${t.fullTitle}\x1f${t.intel}\x1f${t.summary}\x1f${t.result}\x1f${t.completion}\x1f${t.waiting}\x1f${t.approval}\x1f${t.error}\x1f${t.queueReason}\x1f${t.canControl ? 1 : 0}\x1f${req}\x1f${pct}\x1f${progSig}\x1f${planSig}`,
+    );
+  }
+  return parts.join("\n");
+});
+
+const renderStructKey = computed(() => {
+  const parts = [`G:${props.group?.id || ""}`];
+  for (const p of provinces.value) {
+    parts.push(
+      `P:${p.id}\x1f${p.name}\x1f${p.hex}\x1f${p.mine ? 1 : 0}\x1f${p.ownerName}\x1f${p.sleeping ? 1 : 0}\x1f${p.running ? 1 : 0}\x1f${p.seed.q},${p.seed.r}`,
+    );
+  }
+  for (const t of flatTasks.value) {
+    const req = t.requester ? `${t.requester.kind}:${t.requester.id}:${t.requester.name}` : "";
+    parts.push(
+      `T:${t.id}\x1f${t.provinceId}\x1f${t.status}\x1f${t.createdAt || 0}\x1f${t.chainId || ""}\x1f${t.chainSeq ?? ""}\x1f${t.chainTitle}\x1f${t.parentId || ""}\x1f${t.edgeKind || ""}\x1f${t.fullTitle}\x1f${t.canControl ? 1 : 0}\x1f${req}`,
+    );
+  }
+  return parts.join("\n");
+});
+
+const topologyKey = computed(() => {
+  const parts = [`G:${props.group?.id || ""}`];
+  for (const p of provinces.value) parts.push(`${p.id}:${p.seed.q},${p.seed.r}`);
+  const sorted = flatTasks.value.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  for (const t of sorted) {
+    parts.push(
+      `${t.id}|${t.provinceId}|${t.chainId || ""}|${t.chainSeq ?? ""}|${t.parentId || ""}|${t.createdAt || 0}|${t.requester?.kind || ""}|${t.requester?.id || ""}`,
+    );
+  }
+  return parts.join("\n");
+});
 
 const junMetaById = computed(() => {
   const grouped = new Map();
@@ -458,8 +531,10 @@ function syncZoomLod() {
   const nextZoom = resolveZoomLod(cam.scale, zoomLod.value, forceDetail);
   const nextStar = resolveStarZoomLod(cam.scale, starLod.value, forceDetail);
   if (nextZoom !== zoomLod.value || nextStar !== starLod.value) {
+    const enteredOverview = nextZoom === "overview" && zoomLod.value !== "overview";
     zoomLod.value = nextZoom;
     starLod.value = nextStar;
+    if (enteredOverview) lastJunScaleStr = "";
     clearHoveredNode();
     clearHoveredJun();
     hideTooltip();
@@ -467,28 +542,45 @@ function syncZoomLod() {
 }
 
 function syncZoomCompensation(scale = cam.scale, force = false) {
-  if (!force && Number.isFinite(lastCompensatedScale) && Math.abs(scale - lastCompensatedScale) < 0.0005) {
+  if (!force && Number.isFinite(lastCompensatedScale) && Math.abs(scale - lastCompensatedScale) < 0.0005 && (zoomLod.value !== "overview" || lastJunScaleStr !== "")) {
     return;
   }
   lastCompensatedScale = scale;
   if (cachedBannerScalers.length) {
     const inv = bannerCounterScale(scale).toFixed(4);
-    for (const item of cachedBannerScalers) {
-      if (item.el.isConnected) {
-        item.el.setAttribute("transform", `scale(${inv}) translate(${item.ox}, ${item.oy})`);
+    if (force || inv !== lastBannerScaleStr) {
+      lastBannerScaleStr = inv;
+      for (let i = 0; i < cachedBannerScalers.length; i++) {
+        const item = cachedBannerScalers[i];
+        if (item.el.isConnected) {
+          item.el.setAttribute("transform", `scale(${inv}) translate(${item.ox}, ${item.oy})`);
+        }
       }
     }
   }
-  if (cachedJunScalers.length) {
+  // Skip rewriting hidden sector labels in detail/micro LOD or when scale >= 0.88 (always 1.0000)
+  if (cachedJunScalers.length && (zoomLod.value === "overview" || force)) {
     const junScale = junLabelCounterScale(scale).toFixed(4);
-    for (const item of cachedJunScalers) {
-      if (!item.el.isConnected) continue;
-      item.el.setAttribute(
-        "transform",
-        item.angleDeg ? `scale(${junScale}) rotate(${item.angleDeg})` : `scale(${junScale})`,
-      );
+    if (force || junScale !== lastJunScaleStr) {
+      lastJunScaleStr = junScale;
+      for (let i = 0; i < cachedJunScalers.length; i++) {
+        const item = cachedJunScalers[i];
+        if (!item.el.isConnected) continue;
+        item.el.setAttribute(
+          "transform",
+          item.angleDeg ? `scale(${junScale}) rotate(${item.angleDeg})` : `scale(${junScale})`,
+        );
+      }
     }
   }
+}
+
+function setPanLayerTransform(value) {
+  if (value === lastLayerTransform) return;
+  const layer = panLayerEl.value;
+  if (!layer) return;
+  lastLayerTransform = value;
+  layer.style.transform = value;
 }
 
 function cancelSpaceRepaint() {
@@ -502,7 +594,7 @@ function scheduleSpaceRepaint() {
   if (spaceRepaintRaf) return;
   spaceRepaintRaf = requestAnimationFrame(() => {
     spaceRepaintRaf = 0;
-    if (!props.active) return;
+    if (!props.active || animationsPaused.value) return;
     repaintSpaceCanvas();
   });
 }
@@ -520,7 +612,7 @@ function applyTransform(forcePaint = false) {
   committedCam.x = cam.x;
   committedCam.y = cam.y;
   committedCam.scale = cam.scale;
-  if (panLayerEl.value) panLayerEl.value.style.transform = "translate3d(0px, 0px, 0px)";
+  setPanLayerTransform("translate3d(0px, 0px, 0px)");
   syncZoomCompensation(cam.scale, forcePaint);
   repaintSpaceCanvas(forcePaint);
 }
@@ -553,10 +645,11 @@ function applyGestureTransform(immediateCanvas = false) {
     return;
   }
   if (Math.abs(ds - 1) >= 0.0005) syncZoomCompensation(cam.scale);
-  layer.style.transform =
+  setPanLayerTransform(
     Math.abs(ds - 1) < 0.0005
       ? `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0)`
-      : `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${ds.toFixed(4)})`;
+      : `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${ds.toFixed(4)})`,
+  );
   if (immediateCanvas) {
     cancelSpaceRepaint();
     repaintSpaceCanvas();
@@ -689,7 +782,7 @@ function zoomToSector(area) {
   animateCameraTo(target, { duration: 280 });
 }
 
-function fitCamera(layout, { lockFit = !(props.loading && flatTasks.value.length === 0) } = {}) {
+function fitCamera(layout, { lockFit = !(props.loading && flatTasks.value.length === 0), commit = true } = {}) {
   stopCameraAnim();
   const rect = getViewportRect(true);
   if (!rect || rect.width <= 0 || rect.height <= 0) return false;
@@ -704,7 +797,16 @@ function fitCamera(layout, { lockFit = !(props.loading && flatTasks.value.length
   cam.scale = fitted.scale;
   if (lockFit) hasFittedOnce = true;
   lastPaintedCam = null;
-  applyTransform(true);
+  if (commit) {
+    applyTransform(true);
+  } else {
+    cancelSpaceRepaint();
+    syncZoomLod();
+    committedCam.x = cam.x;
+    committedCam.y = cam.y;
+    committedCam.scale = cam.scale;
+    setPanLayerTransform("translate3d(0px, 0px, 0px)");
+  }
   return true;
 }
 
@@ -1017,7 +1119,11 @@ function clearHoveredJun(jid = hoveredJunId) {
 function commitTooltipTransform() {
   tooltipRaf = 0;
   const el = tooltipEl.value;
-  if (el) el.style.transform = `translate3d(${tooltipPos.x}px, ${tooltipPos.y}px, 0)`;
+  if (!el) return;
+  const next = `translate3d(${tooltipPos.x}px, ${tooltipPos.y}px, 0)`;
+  if (next === lastTooltipTransform) return;
+  lastTooltipTransform = next;
+  el.style.transform = next;
 }
 
 function positionTooltip(e, immediate = false) {
@@ -1029,8 +1135,11 @@ function positionTooltip(e, immediate = false) {
   let y = e.clientY - sr.top + 14;
   if (x + tw > sr.width - 10) x = Math.max(10, e.clientX - sr.left - tw - 16);
   if (y + th > sr.height - 10) y = Math.max(10, e.clientY - sr.top - th - 14);
-  tooltipPos.x = Math.round(Math.max(10, Math.min(sr.width - tw - 10, x)));
-  tooltipPos.y = Math.round(Math.max(10, Math.min(sr.height - th - 10, y)));
+  const nx = Math.round(Math.max(10, Math.min(sr.width - tw - 10, x)));
+  const ny = Math.round(Math.max(10, Math.min(sr.height - th - 10, y)));
+  if (!immediate && nx === tooltipPos.x && ny === tooltipPos.y) return;
+  tooltipPos.x = nx;
+  tooltipPos.y = ny;
   if (immediate) {
     if (tooltipRaf) {
       cancelAnimationFrame(tooltipRaf);
@@ -1043,6 +1152,11 @@ function positionTooltip(e, immediate = false) {
 }
 
 function showTaskTooltip(task, prov, e) {
+  positionTooltip(e, true);
+  const ttKey = `task:${task.id}:${task.status}:${task.intel}:${task.fullTitle}`;
+  if (tooltipVisible && lastTooltipKey === ttKey) return;
+  lastTooltipKey = ttKey;
+  tooltipVisible = true;
   const req = requesterLabel(task);
   const when = shortTime(task.createdAt);
   const seqStr = task.chainSeq ? ` · #${task.chainSeq}` : "";
@@ -1057,13 +1171,22 @@ function showTaskTooltip(task, prov, e) {
     meta: [sectorName ? `星区：${sectorName}` : "", req ? `${req} 发起` : "", when].filter(Boolean).join(" · ") || "群聊任务",
     hint: "点击进入任务话题 ›",
   };
-  positionTooltip(e, true);
 }
 
 function showCapitalTooltip(prov, provTasks, e) {
-  const activeCnt = provTasks.filter((t) => isRunningTask(t.status)).length;
-  const beaconCnt = provTasks.filter((t) => needsAttention(t.status)).length;
+  positionTooltip(e, true);
   const isFocused = props.focusedBotId === prov.id;
+  const ttKey = `cap:${prov.id}:${prov.running ? 1 : 0}:${prov.sleeping ? 1 : 0}:${isFocused ? 1 : 0}:${provTasks.length}`;
+  if (tooltipVisible && lastTooltipKey === ttKey) return;
+  lastTooltipKey = ttKey;
+  tooltipVisible = true;
+  let activeCnt = 0;
+  let beaconCnt = 0;
+  for (let i = 0; i < provTasks.length; i++) {
+    const st = provTasks[i].status;
+    if (isRunningTask(st)) activeCnt++;
+    else if (needsAttention(st)) beaconCnt++;
+  }
   const meta = starMetaForNode(capitalNodeId(prov.id), props.group?.id || "");
   tooltip.value = {
     show: true,
@@ -1077,7 +1200,6 @@ function showCapitalTooltip(prov, provTasks, e) {
     meta: isFocused ? "当前已选中该成员" : "点击母星快速筛选对话",
     hint: isFocused ? "再次点击返回全群 ›" : "点击发号施令 ›",
   };
-  positionTooltip(e, true);
 }
 
 function showJunTooltip(area, prov, e) {
@@ -1085,8 +1207,13 @@ function showJunTooltip(area, prov, e) {
     showTaskTooltip(area.tasks[0], prov, e);
     return;
   }
+  positionTooltip(e, true);
   const meta = junMetaById.value.get(area.junId);
   const title = meta?.title || area.tasks[0]?.fullTitle || "";
+  const ttKey = `jun:${area.junId}:${title}:${area.counts.total}:${area.dominantState}`;
+  if (tooltipVisible && lastTooltipKey === ttKey) return;
+  lastTooltipKey = ttKey;
+  tooltipVisible = true;
   const parts = [];
   if (area.counts.beacon) parts.push(`${area.counts.beacon} 待处理`);
   if (area.counts.marching) parts.push(`${area.counts.marching} 进行中`);
@@ -1107,7 +1234,6 @@ function showJunTooltip(area, prov, e) {
     meta: "星区任务链",
     hint: "点击放大查看星系明细 ›",
   };
-  positionTooltip(e, true);
 }
 
 function hideTooltip() {
@@ -1115,7 +1241,11 @@ function hideTooltip() {
     cancelAnimationFrame(tooltipRaf);
     tooltipRaf = 0;
   }
-  if (tooltip.value.show) tooltip.value.show = false;
+  if (tooltipVisible) {
+    tooltipVisible = false;
+    lastTooltipKey = "";
+    tooltip.value.show = false;
+  }
 }
 
 function resolveHoverEl(target) {
@@ -1250,15 +1380,90 @@ function onSvgClick(e) {
 
 function onSvgMouseOver(e) {
   if (isGestureInteracting()) return;
-  activateSvgHover(resolveHoverEl(e.target), e);
+  const el = resolveHoverEl(e.target);
+  if (!el && !activeHoverEl) return;
+  activateSvgHover(el, e);
 }
 
 function onSvgMouseMove(e) {
-  if (!isGestureInteracting() && activeHoverEl && tooltip.value.show) positionTooltip(e);
+  if (!isGestureInteracting() && activeHoverEl && tooltipVisible) positionTooltip(e);
 }
 
 function onSvgMouseLeave() {
   clearSvgHover();
+}
+
+// Fast in-place patch for streaming progress/plan/intel revisions (preserves SMIL fleets & orbital animations)
+function patchVolatileTaskDetails(provList, taskList) {
+  if (!cachedWorldRoot?.isConnected || !renderIndex.taskCells.size) return false;
+  const provById = new Map(provList.map((p) => [p.id, p]));
+  const tasksByProv = new Map(provList.map((p) => [p.id, []]));
+  const taskById = new Map();
+  for (let i = 0; i < taskList.length; i++) {
+    const t = taskList[i];
+    tasksByProv.get(t.provinceId)?.push(t);
+    taskById.set(t.id, t);
+  }
+  renderIndex.provById = provById;
+  renderIndex.tasksByProv = tasksByProv;
+  renderIndex.taskById = taskById;
+
+  for (const [taskId, entry] of renderIndex.taskCells.entries()) {
+    const nextTask = taskById.get(taskId);
+    if (!nextTask) return false;
+    entry.task = nextTask;
+    if (nextTask.mapState === "marching" && entry.barFillEl) {
+      const pct = nextTask.progressBar ? Math.min(100, Math.max(12, nextTask.progressBar.percent)) : 28;
+      const wStr = ((60 * pct) / 100).toFixed(1);
+      if (entry.barFillEl.getAttribute("width") !== wStr) entry.barFillEl.setAttribute("width", wStr);
+    } else if (nextTask.mapState === "beacon" && entry.beaconTextEl) {
+      const brief = nextTask.intel.length > 14 ? nextTask.intel.slice(0, 13) + "…" : nextTask.intel;
+      const nextText = `⚠ ${brief}`;
+      if (entry.beaconTextEl.textContent !== nextText) entry.beaconTextEl.textContent = nextText;
+    }
+  }
+
+  for (let i = 0; i < renderIndex.routes.length; i++) {
+    const r = renderIndex.routes[i];
+    if (r.isRelay || !r.tagTextEl) continue;
+    const targetTask = taskById.get(r.toId);
+    if (!targetTask) continue;
+    const parentTask = taskById.get(r.fromId);
+    const nextLabel = mapEdgeLabel(r.kind, parentTask ? { task: targetTask, parentTask } : { task: targetTask });
+    if (nextLabel && nextLabel !== r.lastLabel) {
+      r.lastLabel = nextLabel;
+      r.tagTextEl.textContent = nextLabel;
+      if (r.tagRectEl) {
+        const pw = Math.max(30, Math.min(82, Math.ceil(measureVisualUnits(nextLabel) * 9.2 + 12)));
+        r.tagRectEl.setAttribute("x", (-pw / 2).toFixed(1));
+        r.tagRectEl.setAttribute("width", pw.toFixed(1));
+      }
+    }
+  }
+
+  if (tooltipVisible && hoveredNodeId && taskById.has(hoveredNodeId)) {
+    const t = taskById.get(hoveredNodeId);
+    const prov = provById.get(t.provinceId);
+    const ttKey = `task:${t.id}:${t.status}:${t.intel}:${t.fullTitle}`;
+    if (ttKey !== lastTooltipKey) {
+      lastTooltipKey = ttKey;
+      const req = requesterLabel(t);
+      const when = shortTime(t.createdAt);
+      const seqStr = t.chainSeq ? ` · #${t.chainSeq}` : "";
+      const sectorName = t.chainId ? junNameOf(t) : "";
+      tooltip.value = {
+        show: true,
+        prov: `${t.starName} · ${t.spectralClass.cls} · ${prov?.name || "星域"}${seqStr}`,
+        stateText: mapStateLabel(t.status),
+        stateKind: t.mapState,
+        title: t.fullTitle,
+        intel: t.intel,
+        meta: [sectorName ? `星区：${sectorName}` : "", req ? `${req} 发起` : "", when].filter(Boolean).join(" · ") || "群聊任务",
+        hint: "点击进入任务话题 ›",
+      };
+    }
+  }
+  return true;
 }
 
 // =========================================================================
@@ -1277,10 +1482,13 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     cachedWorldRoot = null;
     cachedBannerScalers = [];
     cachedJunScalers = [];
+    lastBannerScaleStr = "";
+    lastJunScaleStr = "";
     activeHoverEl = null;
     renderIndex = createEmptyRenderIndex();
     lastLayout = null;
     lastTopologyKey = "";
+    lastRenderStructKey = "";
     layoutPersisted = false;
     repaintSpaceCanvas();
     return;
@@ -1336,6 +1544,8 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   activeHoverEl = null;
   cachedBannerScalers = [];
   cachedJunScalers = [];
+  lastBannerScaleStr = "";
+  lastJunScaleStr = "";
   lastCompensatedScale = NaN;
   lastPaintedCam = null;
 
@@ -1352,7 +1562,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     routes: [],
   };
 
-  svg.innerHTML = "";
+  // Build SVG tree completely detached, then mount atomically via replaceChildren
   const defs = svgNode("defs");
 
   // Namespaced <defs> IDs (star-*) so zero collision with GroupTerritoryMap.vue!
@@ -1387,16 +1597,16 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     const pb = byProv.get(prov.id);
     if (pb?.cellPaths.length) {
       const cp = svgNode("clipPath", { id: `star-clip-zhou-${safeId}` });
-      for (const d of pb.cellPaths) cp.appendChild(svgNode("path", { d }));
+      cp.appendChild(svgNode("path", { d: pb.cellPaths.join(" ") }));
       defs.appendChild(cp);
     }
   }
 
-  // Sector clipPaths
+  // Sector clipPaths (single compound path per clipPath)
   for (const [jid, jb] of byJun.entries()) {
     if (!jb.cellPaths?.length || jb.isCapital) continue;
     const cp = svgNode("clipPath", { id: `star-clip-jun-${safeSvgId(jid)}` });
-    for (const d of jb.cellPaths) cp.appendChild(svgNode("path", { d }));
+    cp.appendChild(svgNode("path", { d: jb.cellPaths.join(" ") }));
     defs.appendChild(cp);
   }
 
@@ -1418,17 +1628,23 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   addArrow("star-arr-retry", "#f59e0b");
   addArrow("star-arr-relay", "#f472b6");
 
-  svg.appendChild(defs);
-
   const root = svgNode("g", { id: "starWorldRoot" });
-  svg.appendChild(root);
   cachedWorldRoot = root;
 
   if (refit || !hasFittedOnce) {
-    if (!fitCamera(layout, { lockFit: !tasksLoading })) applyTransform();
+    fitCamera(layout, { lockFit: !tasksLoading, commit: false });
   } else {
-    applyTransform();
+    cancelSpaceRepaint();
+    syncZoomLod();
+    committedCam.x = cam.x;
+    committedCam.y = cam.y;
+    committedCam.scale = cam.scale;
+    setPanLayerTransform("translate3d(0px, 0px, 0px)");
   }
+  root.setAttribute(
+    "transform",
+    `translate(${(cam.x + PAN_OVERSCAN).toFixed(1)}, ${(cam.y + PAN_OVERSCAN).toFixed(1)}) scale(${cam.scale.toFixed(4)})`,
+  );
 
   // Compute galactic centroid for radial reveal delays (safe on empty shapes)
   const allShapes = [...layout.coords.values()];
@@ -1575,31 +1791,43 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   }
   root.appendChild(constellationLayer);
 
-  // ── Layer 1: Unsurveyed Frontier Voronoi Fog + Diamond Probes ───────────
+  // ── Layer 1: Unsurveyed Frontier Voronoi Fog + Diamond Probes (merged compound <path> nodes) ─
   const fogLayer = svgNode("g", { "data-layer": "fog" });
-  for (const f of layout.fogShapes) {
-    fogLayer.appendChild(
-      svgNode("path", {
-        d: f.d,
-        class: "cell-fog",
-        opacity: f.fade ? "0.48" : "1",
-      }),
-    );
-    if (!f.fade) {
+  const fogNearPaths = [];
+  const fogFadePaths = [];
+  const probePaths = [];
+  for (let i = 0; i < layout.fogShapes.length; i++) {
+    const f = layout.fogShapes[i];
+    if (f.fade) {
+      fogFadePaths.push(f.d);
+    } else {
+      fogNearPaths.push(f.d);
       const site = fogSitePosition(f, seedOffset);
       if (site) {
-        fogLayer.appendChild(
-          svgNode("path", {
-            d: "M0 -5L5 0 0 5 -5 0Z",
-            transform: `translate(${site.x.toFixed(1)} ${site.y.toFixed(1)})`,
-            class: "star-fog-probe",
-            fill: "rgba(8,14,24,0.9)",
-            stroke: "rgba(150,185,225,0.52)",
-            "stroke-width": "1",
-          }),
+        const sx = site.x;
+        const sy = site.y;
+        probePaths.push(
+          `M${sx.toFixed(1)} ${(sy - 5).toFixed(1)}L${(sx + 5).toFixed(1)} ${sy.toFixed(1)} ${sx.toFixed(1)} ${(sy + 5).toFixed(1)} ${(sx - 5).toFixed(1)} ${sy.toFixed(1)}Z`,
         );
       }
     }
+  }
+  if (fogNearPaths.length) {
+    fogLayer.appendChild(svgNode("path", { d: fogNearPaths.join(" "), class: "cell-fog", opacity: "1" }));
+  }
+  if (fogFadePaths.length) {
+    fogLayer.appendChild(svgNode("path", { d: fogFadePaths.join(" "), class: "cell-fog", opacity: "0.48" }));
+  }
+  if (probePaths.length) {
+    fogLayer.appendChild(
+      svgNode("path", {
+        d: probePaths.join(" "),
+        class: "star-fog-probe",
+        fill: "rgba(8,14,24,0.9)",
+        stroke: "rgba(150,185,225,0.52)",
+        "stroke-width": "1",
+      }),
+    );
   }
   root.appendChild(fogLayer);
 
@@ -1673,7 +1901,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     if (!hoveredJuns.cells.has(jid)) hoveredJuns.cells.set(jid, []);
     hoveredJuns.cells.get(jid).push(cellEl);
     cellLayer.appendChild(cellEl);
-    renderIndex.taskCells.set(task.id, { task, cellEl, starEl: null });
+    renderIndex.taskCells.set(task.id, { task, cellEl, starEl: null, barFillEl: null, beaconTextEl: null });
   }
   root.appendChild(cellLayer);
 
@@ -1720,12 +1948,12 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   }
   root.appendChild(laneLayer);
 
-  // ── Layer 5: 3-Tier Shared Fractal Borders ──────────────────────────────
+  // ── Layer 5: 3-Tier Shared Fractal Borders (merged compound jun-border path) ─
   const borderLayer = svgNode("g", { "data-layer": "borders" });
-  for (const jbPath of junBorders) {
+  if (junBorders.length) {
     borderLayer.appendChild(
       svgNode("path", {
-        d: jbPath,
+        d: junBorders.join(" "),
         class: "star-jun-border",
         stroke: "rgba(200,225,255,0.42)",
       }),
@@ -1887,35 +2115,33 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
           }
         : {}),
     });
-    tagEl.appendChild(
-      svgNode("rect", {
-        x: (-pw / 2).toFixed(1),
-        y: "-7.5",
-        width: pw.toFixed(1),
-        height: "15",
-        rx: "2.5",
-        stroke,
-        "stroke-opacity": "0.52",
-        "stroke-width": "0.95",
-      }),
+    const tagRectEl = svgNode("rect", {
+      x: (-pw / 2).toFixed(1),
+      y: "-7.5",
+      width: pw.toFixed(1),
+      height: "15",
+      rx: "2.5",
+      stroke,
+      "stroke-opacity": "0.52",
+      "stroke-width": "0.95",
+    });
+    tagEl.appendChild(tagRectEl);
+    const tagTextEl = svgNode(
+      "text",
+      {
+        "text-anchor": "middle",
+        y: "3.1",
+        "font-size": "8.8",
+        "font-weight": "600",
+        fill: stroke,
+        "fill-opacity": "0.88",
+      },
+      label,
     );
-    tagEl.appendChild(
-      svgNode(
-        "text",
-        {
-          "text-anchor": "middle",
-          y: "3.1",
-          "font-size": "8.8",
-          "font-weight": "600",
-          fill: stroke,
-          "fill-opacity": "0.88",
-        },
-        label,
-      ),
-    );
+    tagEl.appendChild(tagTextEl);
     routeLayer.appendChild(tagEl);
 
-    renderIndex.routes.push({ ...r, glowGroupEl, mainEl, fleetEl, tagEl });
+    renderIndex.routes.push({ ...r, glowGroupEl, mainEl, fleetEl, tagEl, tagRectEl, tagTextEl, lastLabel: label });
   }
   root.appendChild(routeLayer);
 
@@ -2259,7 +2485,9 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     if (st === "marching") {
       const pct = task.progressBar ? Math.min(100, Math.max(12, task.progressBar.percent)) : 28;
       starLabelWrap.appendChild(svgNode("rect", { x: "-30", y: "45", width: "60", height: "3.4", rx: "1.7", fill: "rgba(120,170,220,0.25)" }));
-      starLabelWrap.appendChild(svgNode("rect", { x: "-30", y: "45", width: ((60 * pct) / 100).toFixed(1), height: "3.4", rx: "1.7", fill: "var(--star-accent)" }));
+      const barFillEl = svgNode("rect", { x: "-30", y: "45", width: ((60 * pct) / 100).toFixed(1), height: "3.4", rx: "1.7", fill: "var(--star-accent)" });
+      starLabelWrap.appendChild(barFillEl);
+      if (taskEntry) taskEntry.barFillEl = barFillEl;
     }
 
     // Urgent warning brief pill for waiting/approval stars
@@ -2269,9 +2497,9 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       briefG.appendChild(
         svgNode("rect", { x: "-66", y: "46", width: "132", height: "18", rx: "2.5", fill: "var(--star-warn)", stroke: "#1a1005", "stroke-width": "1" }),
       );
-      briefG.appendChild(
-        svgNode("text", { x: "0", y: "58.4", "text-anchor": "middle", fill: "#1a1005", "font-size": "9.6", "font-weight": "800" }, `⚠ ${brief}`),
-      );
+      const beaconTextEl = svgNode("text", { x: "0", y: "58.4", "text-anchor": "middle", fill: "#1a1005", "font-size": "9.6", "font-weight": "800" }, `⚠ ${brief}`);
+      briefG.appendChild(beaconTextEl);
+      if (taskEntry) taskEntry.beaconTextEl = beaconTextEl;
       starLabelWrap.appendChild(briefG);
     }
     g.appendChild(starLabelWrap);
@@ -2519,7 +2747,19 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     }, 2200);
   }
 
-  syncZoomCompensation(cam.scale, true);
+  // Single atomic mount of the completed detached SVG tree
+  if (typeof svg.replaceChildren === "function") {
+    svg.replaceChildren(defs, root);
+  } else {
+    svg.innerHTML = "";
+    svg.appendChild(defs);
+    svg.appendChild(root);
+  }
+  lastRenderStructKey = renderStructKey.value;
+  lastCompensatedScale = cam.scale;
+  lastBannerScaleStr = initBannerScale;
+  lastJunScaleStr = initJunScale;
+  repaintSpaceCanvas(true);
   syncSvgAnimationPlayback();
 }
 
@@ -2551,6 +2791,7 @@ function diffAndRender(refit = false) {
     previousTaskSnapshot = new Map();
     lastLayout = null;
     lastTopologyKey = "";
+    lastRenderStructKey = "";
     layoutPersisted = false;
     lastCompensatedScale = NaN;
     lastPaintedCam = null;
@@ -2592,6 +2833,23 @@ function diffAndRender(refit = false) {
   }
 
   const shouldReveal = !hasPlayedReveal && provinces.value.length > 0 && !tasksLoading;
+  // Fast zero-wipe patch path when streaming task progress/plan/intel without structural or status changes
+  if (
+    !refit &&
+    hasFittedOnce &&
+    !shouldReveal &&
+    !tasksLoading &&
+    gained.size === 0 &&
+    addedIds.size === 0 &&
+    statusChangedIds.size === 0 &&
+    removedCount === 0 &&
+    cachedWorldRoot?.isConnected &&
+    lastRenderStructKey === renderStructKey.value &&
+    lastTopologyKey === topologyKey.value &&
+    patchVolatileTaskDetails(provinces.value, nextTasks)
+  ) {
+    return;
+  }
   if (shouldReveal) hasPlayedReveal = true;
 
   renderWorld({ refit: refit || !hasFittedOnce, reveal: shouldReveal, gained });
@@ -2683,8 +2941,24 @@ function startInertia() {
   inertiaRaf = requestAnimationFrame(step);
 }
 
+function attachWindowPointerListeners() {
+  if (windowPointersBound) return;
+  windowPointersBound = true;
+  window.addEventListener("pointermove", onPointerMove, { passive: true });
+  window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("pointercancel", onPointerUp);
+}
+
+function detachWindowPointerListeners() {
+  if (!windowPointersBound) return;
+  windowPointersBound = false;
+  window.removeEventListener("pointermove", onPointerMove);
+  window.removeEventListener("pointerup", onPointerUp);
+  window.removeEventListener("pointercancel", onPointerUp);
+}
+
 function onPointerDown(e) {
-  if (!props.active) return;
+  if (!props.active || manualPaused.value) return;
   if (e.pointerType === "mouse" && e.button !== 0) return;
   if (e.pointerType === "touch") {
     lastTouchAt = performance.now();
@@ -2692,27 +2966,48 @@ function onPointerDown(e) {
   }
   stopInertia();
   if (activePointers.size === 0 && viewportRectDirty) getViewportRect(true);
-  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
+  const pType = e.pointerType || "mouse";
+  const existing = activePointers.get(e.pointerId);
+  if (existing) {
+    existing.x = e.clientX;
+    existing.y = e.clientY;
+    existing.type = pType;
+  } else {
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: pType });
+  }
+  attachWindowPointerListeners();
 
   if (activePointers.size === 1) {
     pinchStart = null;
     dragPointerId = e.pointerId;
-    dragPointerType = e.pointerType || "mouse";
+    dragPointerType = pType;
     dragMoved = false;
-    dragStart = { x: e.clientX, y: e.clientY, camX: cam.x, camY: cam.y };
-    velocity = { vx: 0, vy: 0, lastX: e.clientX, lastY: e.clientY, lastT: performance.now() };
+    dragStart.x = e.clientX;
+    dragStart.y = e.clientY;
+    dragStart.camX = cam.x;
+    dragStart.camY = cam.y;
+    velocity.vx = 0;
+    velocity.vy = 0;
+    velocity.lastX = e.clientX;
+    velocity.lastY = e.clientY;
+    velocity.lastT = performance.now();
   } else if (activePointers.size === 2) {
     startPinch();
   }
 }
 
 function onPointerMove(e) {
-  if (!activePointers.has(e.pointerId)) return;
+  const ptr = activePointers.get(e.pointerId);
+  if (!ptr) return;
   if (e.pointerType === "touch") lastTouchAt = performance.now();
-  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType || "mouse" });
+  ptr.x = e.clientX;
+  ptr.y = e.clientY;
 
   if (activePointers.size >= 2 && pinchStart) {
-    const [a, b] = [...activePointers.values()];
+    const it = activePointers.values();
+    const a = it.next().value;
+    const b = it.next().value;
+    if (!a || !b) return;
     const curDist = Math.max(12, Math.hypot(b.x - a.x, b.y - a.y));
     const curMidX = (a.x + b.x) / 2 - pinchStart.left;
     const curMidY = (a.y + b.y) / 2 - pinchStart.top;
@@ -2729,7 +3024,7 @@ function onPointerMove(e) {
   const dx = e.clientX - dragStart.x;
   const dy = e.clientY - dragStart.y;
   const threshold = dragPointerType === "touch" ? 8 : 4;
-  if (!dragMoved && Math.hypot(dx, dy) > threshold) {
+  if (!dragMoved && dx * dx + dy * dy > threshold * threshold) {
     dragMoved = true;
     hideTooltip();
     setPointerInteracting(true);
@@ -2757,8 +3052,9 @@ function onPointerMove(e) {
 }
 
 function onPointerUp(e) {
-  if (!activePointers.has(e.pointerId)) return;
-  const wasTouch = activePointers.get(e.pointerId)?.type === "touch";
+  const released = activePointers.get(e.pointerId);
+  if (!released) return;
+  const wasTouch = released.type === "touch";
   if (wasTouch) lastTouchAt = performance.now();
   try {
     if (viewportEl.value?.hasPointerCapture?.(e.pointerId)) {
@@ -2766,6 +3062,7 @@ function onPointerUp(e) {
     }
   } catch {}
   activePointers.delete(e.pointerId);
+  if (activePointers.size === 0) detachWindowPointerListeners();
 
   if (activePointers.size >= 2) {
     startPinch();
@@ -2774,11 +3071,18 @@ function onPointerUp(e) {
 
   if (activePointers.size === 1) {
     pinchStart = null;
-    const [[remId, rem]] = [...activePointers.entries()];
+    const [[remId, rem]] = activePointers.entries();
     dragPointerId = remId;
     dragPointerType = rem.type;
-    dragStart = { x: rem.x, y: rem.y, camX: cam.x, camY: cam.y };
-    velocity = { vx: 0, vy: 0, lastX: rem.x, lastY: rem.y, lastT: performance.now() };
+    dragStart.x = rem.x;
+    dragStart.y = rem.y;
+    dragStart.camX = cam.x;
+    dragStart.camY = cam.y;
+    velocity.vx = 0;
+    velocity.vy = 0;
+    velocity.lastX = rem.x;
+    velocity.lastY = rem.y;
+    velocity.lastT = performance.now();
     applyTransform();
     return;
   }
@@ -2852,10 +3156,48 @@ function onKeydown(e) {
   }
 }
 
+function resetActiveInteraction() {
+  cancelSpaceRepaint();
+  stopInertia();
+  clearTimeout(wheelCommitTimer);
+  wheelCommitTimer = 0;
+  pointerInteracting = false;
+  inertiaInteracting = false;
+  wheelInteracting = false;
+  syncInteractingClass();
+  activePointers.clear();
+  detachWindowPointerListeners();
+  pinchStart = null;
+  dragPointerId = null;
+  dragMoved = false;
+  viewportEl.value?.classList.remove("dragging");
+  clearSvgHover();
+}
+
+function pause() {
+  if (manualPaused.value) return;
+  manualPaused.value = true;
+  resetActiveInteraction();
+  syncSvgAnimationPlayback();
+}
+
+function resume() {
+  if (!manualPaused.value) return;
+  manualPaused.value = false;
+  syncSvgAnimationPlayback();
+  if (props.active) {
+    if (pendingRender) diffAndRender(pendingRefit);
+    else repaintSpaceCanvas();
+  }
+}
+
+defineExpose({ pause, resume });
+
 // =========================================================================
 // Reactive Watchers & Lifecycle
 // =========================================================================
-watch(animationsPaused, () => {
+watch(animationsPaused, (paused) => {
+  if (paused) cancelSpaceRepaint();
   syncSvgAnimationPlayback();
 });
 
@@ -2883,20 +3225,7 @@ watch(
   [() => props.active, () => props.fullscreen],
   ([isActive, isFullscreen], [wasActive, wasFullscreen]) => {
     if (!isActive) {
-      cancelSpaceRepaint();
-      stopInertia();
-      clearTimeout(wheelCommitTimer);
-      wheelCommitTimer = 0;
-      pointerInteracting = false;
-      inertiaInteracting = false;
-      wheelInteracting = false;
-      syncInteractingClass();
-      activePointers.clear();
-      pinchStart = null;
-      dragPointerId = null;
-      dragMoved = false;
-      viewportEl.value?.classList.remove("dragging");
-      clearSvgHover();
+      resetActiveInteraction();
       return;
     }
 
@@ -2919,6 +3248,7 @@ watch(
 
     // Returning from hidden/TaskDetail/TerritoryMap: preserve user's camera unless viewport genuinely shifted
     if (!wasActive) {
+      offscreenPaused.value = false;
       viewportRectDirty = true;
       lastPaintedCam = null;
       nextTick(() => {
@@ -2994,12 +3324,17 @@ onMounted(() => {
     svg.addEventListener("mousemove", onSvgMouseMove);
     svg.addEventListener("mouseleave", onSvgMouseLeave);
   }
-  window.addEventListener("pointermove", onPointerMove, { passive: true });
-  window.addEventListener("pointerup", onPointerUp);
-  window.addEventListener("pointercancel", onPointerUp);
   window.addEventListener("resize", markViewportRectDirty, { passive: true });
   window.addEventListener("keydown", onKeydown);
   document.addEventListener("visibilitychange", onVisibilityChange);
+  if (stageEl.value && typeof IntersectionObserver !== "undefined") {
+    intersectionObserver = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      offscreenPaused.value = props.active ? !entry.isIntersecting : false;
+    });
+    intersectionObserver.observe(stageEl.value);
+  }
 
   if (vp && typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver((entries) => {
@@ -3062,13 +3397,13 @@ onBeforeUnmount(() => {
     svg.removeEventListener("mousemove", onSvgMouseMove);
     svg.removeEventListener("mouseleave", onSvgMouseLeave);
   }
-  window.removeEventListener("pointermove", onPointerMove);
-  window.removeEventListener("pointerup", onPointerUp);
-  window.removeEventListener("pointercancel", onPointerUp);
+  detachWindowPointerListeners();
   window.removeEventListener("resize", markViewportRectDirty);
   window.removeEventListener("keydown", onKeydown);
   document.removeEventListener("visibilitychange", onVisibilityChange);
 
+  intersectionObserver?.disconnect();
+  intersectionObserver = null;
   resizeObserver?.disconnect();
   resizeObserver = null;
   disposeSpaceLayers(spaceLayers);
