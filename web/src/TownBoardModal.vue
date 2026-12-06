@@ -76,7 +76,7 @@ const allGroupTasks = computed(() => {
       out.push({
         ...task,
         employeeId: member.id,
-        employeeName: member.name || empMap.value.get(member.id)?.name || "市民",
+        employeeName: member.name || empMap.value.get(member.id)?.name || "成员",
         employeeAvatar: member.avatar || empMap.value.get(member.id)?.avatar || "",
         displayTitle: taskDisplayTitle(task),
       });
@@ -125,9 +125,9 @@ async function submitGoldOrder() {
     boardText.value = "";
     selectedAssignees.value = [];
     emit("posted", res);
-    emit("notice", payload.targetEmployeeIds?.length ? "已钉上金色直派悬赏单，指定市民正奔赴工坊！" : "已钉上金色悬赏单，市民们正围拢公告板自主接单！");
+    emit("notice", payload.targetEmployeeIds?.length ? "任务已直派给指定同事" : "任务已发布至看板，团队正自动认领");
   } catch (e) {
-    error.value = e?.message || "发布金色悬赏失败";
+    error.value = e?.message || "发布任务失败";
   } finally {
     posting.value = false;
   }
@@ -154,9 +154,9 @@ async function submitSideQuest() {
     customQuestPremise.value = "";
     sideAssignees.value = [];
     emit("side-quest-updated", quest);
-    emit("notice", `已贴出微奇遇「${quest.title}」，出征搭档正在等待你的抉择！`);
+    emit("notice", `已发起微奇遇「${quest.title}」，搭档正等待你的抉择`);
   } catch (e) {
-    error.value = e?.message || "发布微奇遇失败";
+    error.value = e?.message || "发起微奇遇失败";
   } finally {
     creatingQuest.value = false;
   }
@@ -174,7 +174,7 @@ async function chooseOption(quest, option) {
     );
     if (res?.quest) emit("side-quest-updated", res.quest);
     if (res?.trophy) emit("trophy-claimed", res.trophy);
-    emit("notice", res?.trophy ? `奇遇凯旋！带回摆件「${res.trophy.title}」已入镇史架！` : "微奇遇圆满收官！");
+    emit("notice", res?.trophy ? `微奇遇圆满完成，摆件「${res.trophy.title}」已陈列上纪念架` : "微奇遇圆满收官");
   } catch (e) {
     error.value = e?.message || "微奇遇抉择提交失败";
   } finally {
@@ -193,7 +193,7 @@ async function claimTaskTrophy(task) {
       taskId: task.id,
     });
     emit("trophy-claimed", trophy);
-    emit("notice", `🏆 「${trophy.title}」已陈列进镇史纪念架！`);
+    emit("notice", `🏆 「${trophy.title}」已陈列进工作室纪念架`);
   } catch (e) {
     error.value = e?.message || "留念保存失败";
   } finally {
@@ -224,40 +224,40 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 
 <template>
   <div class="town-modal-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="emit('close')">
-    <section class="board-modal" role="dialog" aria-modal="true" aria-label="公会软木公告板">
+    <section class="board-modal" role="dialog" aria-modal="true" aria-label="任务看板与微奇遇">
       <header class="board-header">
         <div class="board-title">
-          <span class="board-emblem" aria-hidden="true">📜</span>
+          <span class="board-emblem" aria-hidden="true">📋</span>
           <div>
-            <h2>织星公会 · 软木公告板</h2>
-            <p>看板娘星璃值守：发金色真任务走群聊与旁白自动接单，闲暇时也可贴原木微奇遇单！</p>
+            <h2>任务看板与微奇遇</h2>
+            <p>A 轨发布真实交付任务并自动分单，B 轨随时发起零成本工作室微奇遇增进团队默契。</p>
           </div>
         </div>
-        <button type="button" class="wood-close-btn" aria-label="关闭公告板" title="关闭 (Esc)" @click="emit('close')">
-          <Icon name="close" :size="16" />
+        <button type="button" class="glass-close-btn" aria-label="关闭任务看板" title="关闭 (Esc)" @click="emit('close')">
+          <Icon name="close" :size="15" />
         </button>
       </header>
 
-      <nav class="track-tabs" role="tablist" aria-label="委托轨道切换">
+      <nav class="track-tabs" role="tablist" aria-label="看板轨道切换">
         <button type="button" class="track-tab gold" :class="{ active: track === 'gold' }" @click="track = 'gold'">
-          <span>🏅 金色真实委托 (A 轨)</span>
-          <span v-if="urgentTaskCount" class="tab-badge alert">{{ urgentTaskCount }} 急报</span>
+          <span>📋 真实任务 (A 轨)</span>
+          <span v-if="urgentTaskCount" class="tab-badge alert">{{ urgentTaskCount }} 待处理</span>
           <span v-else-if="activeRealTasks.length" class="tab-badge">{{ activeRealTasks.length }} 进行中</span>
         </button>
-        <button type="button" class="track-tab wood" :class="{ active: track === 'side' }" @click="track = 'side'">
-          <span>🪵 原木微奇遇单 (B 轨)</span>
+        <button type="button" class="track-tab side" :class="{ active: track === 'side' }" @click="track = 'side'">
+          <span>🧭 工作室微奇遇 (B 轨)</span>
           <span v-if="awaitingSideQuestCount" class="tab-badge choice">{{ awaitingSideQuestCount }} 待抉择</span>
         </button>
       </nav>
 
       <p v-if="error" class="board-error" role="alert">{{ error }}</p>
 
-      <div class="cork-body">
+      <div class="board-body">
         <!-- Live Board Reactions Strip -->
         <section v-if="latestBoardReactions?.items?.length" class="reactions-strip" aria-live="polite">
           <div class="reactions-head">
-            <span>📌 公告板前围观实况</span>
-            <small>{{ latestBoardReactions.phase === "routed" ? "接单落定" : "正在围观评估…" }} · {{ latestBoardReactions.promptExcerpt }}</small>
+            <span>📌 看板认领实况</span>
+            <small>{{ latestBoardReactions.phase === "routed" ? "分单完成" : "团队正在评估…" }} · {{ latestBoardReactions.promptExcerpt }}</small>
           </div>
           <div class="reactions-list">
             <div
@@ -268,38 +268,37 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
             >
               <span class="reaction-emote" aria-hidden="true">{{ TOWN_EMOTE_GLYPHS[item.emote] || "✨" }}</span>
               <strong>{{ item.employeeName }}</strong>
-              <span v-if="item.picked" class="picked-tag">已接单</span>
+              <span v-if="item.picked" class="picked-tag">已认领</span>
               <span v-if="item.comment" class="reaction-quote">「{{ item.comment }}」</span>
             </div>
           </div>
         </section>
 
-        <!-- TRACK A: REAL GOLD TASKS -->
+        <!-- TRACK A: REAL TASKS -->
         <template v-if="track === 'gold'">
-          <form v-if="!readonly" class="parchment-composer gold-card" @submit.prevent="submitGoldOrder">
-            <div class="card-pin" aria-hidden="true"></div>
+          <form v-if="!readonly" class="glass-composer" @submit.prevent="submitGoldOrder">
             <div class="composer-head">
-              <h3>钉上新的金色悬赏单</h3>
+              <h3>发布新任务</h3>
               <span class="route-hint">
-                {{ selectedAssignees.length ? `直派模式：已指定 ${selectedAssignees.length} 位市民` : "默认：群公告 + 旁白 (narrator) 自动路由接单" }}
+                {{ selectedAssignees.length ? `直派模式：已指定 ${selectedAssignees.length} 位同事` : "默认：按群公告与智能路由自动分单" }}
               </span>
             </div>
             <textarea
               v-model="boardText"
               rows="3"
               maxlength="4000"
-              placeholder="写下你的真实任务需求… 不选人将自动交给最合适的市民抢单；选中下方市民或使用 @名字 可零延迟直派（Ctrl+Enter 发布）"
+              placeholder="描述真实任务需求… 不选人将自动匹配最合适的同事；选中下方成员或 @名字 可零延迟直派（Ctrl+Enter 发布）"
               @keydown="onBoardKeydown"
             ></textarea>
             <div class="assignee-bar">
-              <span class="assignee-label">指派人选（可选）：</span>
+              <span class="assignee-label">指派成员：</span>
               <button
                 type="button"
                 class="chip-btn"
                 :class="{ active: !selectedAssignees.length }"
                 @click="selectedAssignees = []"
               >
-                ✨ 旁白自动接单
+                ✨ 自动分单
               </button>
               <button
                 v-for="emp in awakeEmployees"
@@ -314,16 +313,16 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
               </button>
             </div>
             <div class="composer-foot">
-              <small>同步写入群聊主时间线，所有接单与回报均完整留存。</small>
-              <button type="submit" class="gold-submit-btn" :disabled="posting || !boardText.trim()">
-                {{ posting ? "正在钉上公告板…" : "📌 钉上金色悬赏单" }}
+              <small>同步写入群聊主时间线，所有认领与交付完整留存。</small>
+              <button type="submit" class="primary-submit-btn" :disabled="posting || !boardText.trim()">
+                {{ posting ? "正在发布…" : "发布任务" }}
               </button>
             </div>
           </form>
 
           <section class="quest-section">
-            <h3 class="section-title">⚔️ 进行中与急报任务 ({{ activeRealTasks.length }})</h3>
-            <p v-if="!activeRealTasks.length" class="cork-empty">当前没有正在执行的真实金单，随时钉上一张新悬赏，或者去隔壁 B 轨发个微奇遇乐一乐！</p>
+            <h3 class="section-title">进行中与待处理 ({{ activeRealTasks.length }})</h3>
+            <p v-if="!activeRealTasks.length" class="board-empty">当前没有正在执行的真实任务，随时在上方新建任务，或前往 B 轨发起一个轻松微奇遇。</p>
             <div v-else class="real-task-grid">
               <article
                 v-for="task in activeRealTasks"
@@ -344,14 +343,14 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
                 <p class="slip-title">{{ task.displayTitle }}</p>
                 <div class="slip-foot">
                   <span>{{ formatRelativeAge(task.updatedAt || task.createdAt) }}</span>
-                  <span class="slip-action">{{ needsAttention(task.status) ? "立即支援 →" : "查看详情 →" }}</span>
+                  <span class="slip-action">{{ needsAttention(task.status) ? "立即处理 →" : "查看详情 →" }}</span>
                 </div>
               </article>
             </div>
           </section>
 
           <section v-if="completedRealTasks.length" class="quest-section">
-            <h3 class="section-title">🎉 近期凯旋金单（可一键留念入镇史架）</h3>
+            <h3 class="section-title">近期已完成（可一键留念入纪念架）</h3>
             <div class="done-list">
               <div v-for="task in completedRealTasks" :key="'done-' + task.employeeId + ':' + task.id" class="done-row">
                 <button
@@ -370,7 +369,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
                   :disabled="claimedTaskIds.has(task.id) || claimingTaskIds.has(task.id)"
                   @click="claimTaskTrophy(task)"
                 >
-                  {{ claimedTaskIds.has(task.id) ? "🏆 已入镇史架" : claimingTaskIds.has(task.id) ? "镌刻中…" : "🏆 留念" }}
+                  {{ claimedTaskIds.has(task.id) ? "🏆 已入架" : claimingTaskIds.has(task.id) ? "镌刻中…" : "🏆 留念" }}
                 </button>
               </div>
             </div>
@@ -379,11 +378,11 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 
         <!-- TRACK B: WHIMSICAL SIDE QUESTS -->
         <template v-else>
-          <section v-if="!readonly" class="parchment-composer wood-card">
+          <section v-if="!readonly" class="glass-composer">
             <div class="composer-head">
-              <h3>贴一张小镇微奇遇单（零真实成本 · 含幽默二选一）</h3>
+              <h3>发起工作室微奇遇（零真实成本 · 含幽默二选一）</h3>
               <button type="button" class="link-toggle" @click="customQuestOpen = !customQuestOpen">
-                {{ customQuestOpen ? "← 选精选趣闻模板" : "✏️ 自定义脑洞奇遇" }}
+                {{ customQuestOpen ? "← 选精选模板" : "✏️ 自定义脑洞" }}
               </button>
             </div>
 
@@ -405,12 +404,12 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
             </div>
 
             <div v-else class="custom-quest-form">
-              <input v-model="customQuestTitle" maxlength="40" placeholder="奇遇标题，例如：帮铁匠找回会唱歌的扳手" />
+              <input v-model="customQuestTitle" maxlength="40" placeholder="奇遇标题，例如：寻找失踪的机械键盘 ESC 键帽" />
               <textarea v-model="customQuestPremise" rows="2" maxlength="120" placeholder="简短背景（选填）…"></textarea>
             </div>
 
             <div class="assignee-bar">
-              <span class="assignee-label">结伴出征（最多 3 人，留空自动组队）：</span>
+              <span class="assignee-label">结伴搭档（最多 3 人，留空自动组队）：</span>
               <button
                 v-for="emp in awakeEmployees"
                 :key="'sq-' + emp.id"
@@ -425,21 +424,21 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
             </div>
 
             <div class="composer-foot">
-              <small>结算产出趣味战报、升温搭档关系，并带回一件摆件入镇史架！</small>
+              <small>结算产出趣味战报、升温搭档关系，并带回一件摆件入工作室纪念架。</small>
               <button
                 type="button"
-                class="wood-submit-btn"
+                class="emerald-submit-btn"
                 :disabled="creatingQuest || (customQuestOpen && !customQuestTitle.trim())"
                 @click="submitSideQuest"
               >
-                {{ creatingQuest ? "正在集结出征…" : "🧭 贴出微奇遇单" }}
+                {{ creatingQuest ? "正在集结…" : "🧭 发起微奇遇" }}
               </button>
             </div>
           </section>
 
           <section class="quest-section">
-            <h3 class="section-title">🗺️ 小镇微奇遇档案 ({{ sortedSideQuests.length }})</h3>
-            <p v-if="!sortedSideQuests.length" class="cork-empty">还没有微奇遇记录，挑一个上面的趣味委托让市民们组队出发吧！</p>
+            <h3 class="section-title">微奇遇档案 ({{ sortedSideQuests.length }})</h3>
+            <p v-if="!sortedSideQuests.length" class="board-empty">还没有微奇遇记录，挑一个上面的趣味事件让同事们组队出发吧！</p>
             <div v-else class="side-quest-list">
               <article
                 v-for="q in sortedSideQuests"
@@ -450,7 +449,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
                 <div class="sq-head">
                   <div class="sq-title-row">
                     <span class="sq-badge" :class="'st-' + q.status">
-                      {{ q.status === "awaiting_choice" ? "⚡ 待你拍板" : q.status === "completed" ? "✅ 已凯旋" : "出征中" }}
+                      {{ q.status === "awaiting_choice" ? "⚡ 待你拍板" : q.status === "completed" ? "✅ 已完成" : "进行中" }}
                     </span>
                     <h4>{{ q.title }}</h4>
                   </div>
@@ -458,9 +457,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
                 </div>
                 <p class="sq-premise">{{ q.premise }}</p>
                 <div class="sq-team">
-                  <span>出征小队：</span>
+                  <span>参与小队：</span>
                   <span v-for="eid in q.assignedEmployeeIds || []" :key="eid" class="team-pill">
-                    {{ empMap.get(eid)?.name || "市民" }}
+                    {{ empMap.get(eid)?.name || "成员" }}
                   </span>
                 </div>
 
@@ -477,7 +476,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
                       @click="chooseOption(q, opt.id)"
                     >
                       <strong>{{ opt.id.toUpperCase() }}. {{ opt.label }}</strong>
-                      <small>{{ choosingQuestId === q.id + ':' + opt.id ? "正在演艺结算…" : opt.hint }}</small>
+                      <small>{{ choosingQuestId === q.id + ':' + opt.id ? "正在结算…" : opt.hint }}</small>
                     </button>
                   </div>
                 </div>
@@ -507,8 +506,11 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   display: grid;
   place-items: center;
   padding: 18px;
-  background: rgba(30, 20, 31, 0.58);
-  backdrop-filter: blur(2px);
+  background: rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(10px);
+}
+.town-modal-backdrop[data-town-theme="dark"] {
+  background: rgba(5, 8, 18, 0.64);
 }
 .board-modal {
   display: flex;
@@ -516,21 +518,21 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   width: min(880px, 100%);
   max-height: min(88vh, 790px);
   overflow: hidden;
-  border: 3px solid #2a1d28;
-  border-radius: 14px;
-  background: #c78f52;
-  color: #2a1d28;
-  box-shadow: 0 12px 0 #78472b, 0 24px 48px rgba(30, 20, 31, 0.5), inset 0 0 0 4px #a46a3a;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.94);
+  color: #15181e;
+  box-shadow: 0 24px 68px rgba(15, 23, 42, 0.2), 0 4px 16px rgba(15, 23, 42, 0.06);
+  backdrop-filter: blur(22px) saturate(160%);
 }
 .board-header {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 18px;
-  border-bottom: 3px solid #2a1d28;
-  background: linear-gradient(180deg, #9a3730 0%, #6b252a 100%);
-  color: #fff7e6;
+  padding: 16px 20px 14px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(248, 250, 252, 0.86);
 }
 .board-title {
   display: flex;
@@ -540,126 +542,130 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 .board-emblem {
   display: grid;
   place-items: center;
-  width: 42px;
-  height: 42px;
-  border: 2px solid #2a1d28;
-  border-radius: 10px;
-  background: #ffd972;
-  box-shadow: 0 3px 0 #2a1d28;
-  font-size: 22px;
+  width: 40px;
+  height: 40px;
+  border: 1px solid rgba(40, 96, 225, 0.2);
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(235, 241, 255, 0.96) 0%, rgba(245, 248, 255, 0.98) 100%);
+  font-size: 20px;
   flex: none;
 }
 .board-header h2 {
   margin: 0;
-  font-size: 17px;
-  font-weight: 900;
-  color: #fff9d6;
+  font-size: 16.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: #15181e;
 }
 .board-header p {
   margin: 3px 0 0;
   font-size: 12px;
-  color: #f3e3c6;
+  color: #64748b;
 }
-.wood-close-btn {
+.glass-close-btn {
   display: inline-grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
-  min-height: 32px;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
   padding: 0;
-  border: 2px solid #2a1d28;
-  border-radius: 8px;
-  background: #fff7e6;
-  color: #2a1d28;
-  box-shadow: 0 2px 0 #2a1d28;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.82);
+  color: #475569;
+}
+.glass-close-btn:hover {
+  background: #ffffff;
+  color: #15181e;
 }
 .track-tabs {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  padding: 10px 16px;
-  border-bottom: 2px solid #78472b;
-  background: #a46a3a;
+  gap: 4px;
+  padding: 6px;
+  margin: 12px 18px 0;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.04);
 }
 .track-tab {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  min-height: 38px;
-  border: 2px solid #2a1d28;
-  border-radius: 10px;
-  background: #f3e3c6;
-  color: #5c3a23;
+  min-height: 35px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #525b6d;
   font-size: 13px;
-  font-weight: 800;
-  box-shadow: 0 2px 0 #2a1d28;
+  font-weight: 600;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 .track-tab.gold.active {
-  background: linear-gradient(180deg, #fff1a8 0%, #ffd972 100%);
-  color: #2a1d28;
+  background: #ffffff;
+  color: #1c4cbc;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.1);
 }
-.track-tab.wood.active {
-  background: linear-gradient(180deg, #c9e2a4 0%, #9bc27c 100%);
-  color: #2a1d28;
+.track-tab.side.active {
+  background: #ffffff;
+  color: #15803d;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.1);
 }
 .tab-badge {
-  padding: 1px 7px;
+  padding: 2px 7px;
   border-radius: 999px;
-  background: #78472b;
-  color: #fff7e6;
-  font-size: 11px;
+  background: rgba(15, 23, 42, 0.07);
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 600;
 }
 .tab-badge.alert {
-  background: #e64848;
-  color: #fff;
+  background: #dc2626;
+  color: #ffffff;
 }
 .tab-badge.choice {
-  background: #e87a58;
-  color: #fff;
+  background: rgba(217, 119, 6, 0.16);
+  color: #b45309;
 }
 .board-error {
-  margin: 10px 16px 0;
+  margin: 10px 18px 0;
   padding: 8px 12px;
-  border: 2px solid #9a3730;
-  border-radius: 8px;
-  background: #fdeceb;
-  color: #9a3730;
+  border: 1px solid rgba(220, 38, 38, 0.3);
+  border-radius: 10px;
+  background: rgba(254, 242, 242, 0.92);
+  color: #b91c1c;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 500;
 }
-.cork-body {
+.board-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   display: grid;
   align-content: start;
-  gap: 14px;
-  padding: 14px 16px 18px;
-  background:
-    radial-gradient(rgba(120, 71, 43, 0.22) 1px, transparent 1px) 0 0 / 12px 12px,
-    #d49b60;
+  gap: 16px;
+  padding: 14px 18px 20px;
 }
 .reactions-strip {
-  padding: 10px 12px;
-  border: 2px solid #2a1d28;
-  border-radius: 10px;
-  background: #fff9d6;
-  box-shadow: 0 3px 0 #78472b;
+  padding: 11px 14px;
+  border: 1px solid rgba(40, 96, 225, 0.18);
+  border-radius: 13px;
+  background: rgba(235, 241, 255, 0.55);
 }
 .reactions-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 6px;
+  margin-bottom: 7px;
   font-size: 12px;
-  font-weight: 800;
-  color: #78472b;
+  font-weight: 600;
+  color: #1c4cbc;
 }
 .reactions-head small {
-  font-weight: 600;
-  color: #8c6a52;
+  font-weight: 500;
+  color: #64748b;
 }
 .reactions-list {
   display: flex;
@@ -670,54 +676,35 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 9px;
-  border: 1.5px solid #c78f52;
+  padding: 4px 10px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
   border-radius: 999px;
-  background: #fff7e6;
+  background: #ffffff;
   font-size: 12px;
-  color: #2a1d28;
+  color: #15181e;
 }
 .reaction-chip.picked {
-  border-color: #2a1d28;
-  background: #ffd972;
+  border-color: rgba(40, 96, 225, 0.4);
+  background: rgba(235, 241, 255, 0.92);
 }
 .picked-tag {
-  padding: 0 5px;
-  border-radius: 4px;
-  background: #c9543e;
-  color: #fff7e6;
-  font-size: 10.5px;
-  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #2860e1;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
 }
 .reaction-quote {
-  color: #5c4232;
+  color: #64748b;
 }
-.parchment-composer {
-  position: relative;
+.glass-composer {
   display: grid;
   gap: 10px;
-  padding: 14px 16px;
-  border: 2px solid #2a1d28;
-  border-radius: 10px;
-  background: #fff7e6;
-  box-shadow: 0 4px 0 #78472b;
-}
-.gold-card {
-  background: linear-gradient(180deg, #fffcf2 0%, #fff4d8 100%);
-}
-.wood-card {
-  background: linear-gradient(180deg, #fffaf0 0%, #f3e3c6 100%);
-}
-.card-pin {
-  position: absolute;
-  top: -7px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 14px;
-  height: 14px;
-  border: 2px solid #2a1d28;
-  border-radius: 50%;
-  background: #e87a58;
+  padding: 15px 16px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  border-radius: 14px;
+  background: rgba(248, 250, 252, 0.85);
 }
 .composer-head {
   display: flex;
@@ -729,21 +716,21 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 .composer-head h3 {
   margin: 0;
   font-size: 14px;
-  font-weight: 900;
-  color: #2a1d28;
+  font-weight: 700;
+  color: #15181e;
 }
 .route-hint {
   font-size: 11.5px;
-  font-weight: 700;
-  color: #a46a3a;
+  font-weight: 500;
+  color: #64748b;
 }
-.parchment-composer textarea,
-.parchment-composer input {
+.glass-composer textarea,
+.glass-composer input {
   width: 100%;
-  border: 2px solid #c78f52;
-  border-radius: 8px;
-  background: #fffcf5;
-  color: #2a1d28;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: 10px;
+  background: #ffffff;
+  color: #15181e;
   font-size: 13px;
 }
 .assignee-bar {
@@ -754,27 +741,27 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 }
 .assignee-label {
   font-size: 11.5px;
-  font-weight: 700;
-  color: #6b4e38;
+  font-weight: 600;
+  color: #64748b;
 }
 .chip-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   min-height: 28px;
-  padding: 2px 9px;
-  border: 1.5px solid #c78f52;
+  padding: 2px 10px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
   border-radius: 999px;
-  background: #fff7e6;
-  color: #4a352a;
+  background: #ffffff;
+  color: #334155;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 500;
 }
 .chip-btn.active {
-  border-color: #2a1d28;
-  background: #ffd972;
-  color: #2a1d28;
-  box-shadow: 0 2px 0 #2a1d28;
+  border-color: rgba(40, 96, 225, 0.42);
+  background: rgba(235, 241, 255, 0.9);
+  color: #1c4cbc;
+  font-weight: 600;
 }
 .chip-ava {
   display: inline-grid;
@@ -793,37 +780,45 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 }
 .composer-foot small {
   font-size: 11.5px;
-  color: #78563c;
+  color: #64748b;
 }
-.gold-submit-btn {
+.primary-submit-btn {
   min-height: 34px;
   padding: 0 16px;
-  border: 2px solid #2a1d28;
-  border-radius: 8px;
-  background: linear-gradient(180deg, #f0a341 0%, #e87a58 100%);
-  color: #fff7e6;
-  font-weight: 900;
-  box-shadow: 0 3px 0 #2a1d28;
+  border: 1px solid #2860e1;
+  border-radius: 10px;
+  background: #2860e1;
+  color: #ffffff;
+  font-weight: 600;
 }
-.wood-submit-btn {
+.primary-submit-btn:hover:not(:disabled) {
+  background: #1f51c4;
+  border-color: #1f51c4;
+  color: #ffffff;
+}
+.emerald-submit-btn {
   min-height: 34px;
   padding: 0 16px;
-  border: 2px solid #2a1d28;
-  border-radius: 8px;
-  background: linear-gradient(180deg, #7ab84d 0%, #5e9941 100%);
-  color: #fff7e6;
-  font-weight: 900;
-  box-shadow: 0 3px 0 #2a1d28;
+  border: 1px solid #16834a;
+  border-radius: 10px;
+  background: #16834a;
+  color: #ffffff;
+  font-weight: 600;
+}
+.emerald-submit-btn:hover:not(:disabled) {
+  background: #15803d;
+  border-color: #15803d;
+  color: #ffffff;
 }
 .link-toggle {
   min-height: 26px;
-  padding: 0 8px;
-  border: 1.5px solid #c78f52;
-  border-radius: 6px;
-  background: #fff7e6;
-  color: #78472b;
+  padding: 0 9px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 8px;
+  background: #ffffff;
+  color: #334155;
   font-size: 11.5px;
-  font-weight: 700;
+  font-weight: 500;
 }
 .preset-grid {
   display: grid;
@@ -833,18 +828,18 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 .preset-card {
   display: flex;
   align-items: flex-start;
-  gap: 9px;
-  padding: 10px;
-  border: 2px solid #d9c2a0;
-  border-radius: 8px;
-  background: #fffcf5;
+  gap: 10px;
+  padding: 11px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  border-radius: 12px;
+  background: #ffffff;
   text-align: left;
   white-space: normal;
+  transition: border-color 0.14s ease, background 0.14s ease;
 }
 .preset-card.active {
-  border-color: #2a1d28;
-  background: #e9f5d8;
-  box-shadow: 0 2px 0 #2a1d28;
+  border-color: rgba(22, 131, 74, 0.45);
+  background: rgba(230, 245, 236, 0.65);
 }
 .preset-emoji {
   font-size: 20px;
@@ -856,12 +851,13 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 }
 .preset-copy strong {
   font-size: 12.5px;
-  color: #2a1d28;
+  font-weight: 600;
+  color: #15181e;
 }
 .preset-copy small {
   font-size: 11px;
-  color: #6b4e38;
-  line-height: 1.4;
+  color: #64748b;
+  line-height: 1.45;
 }
 .custom-quest-form {
   display: grid;
@@ -869,48 +865,49 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 }
 .quest-section {
   display: grid;
-  gap: 8px;
+  gap: 9px;
 }
 .section-title {
   margin: 0;
-  font-size: 13px;
-  font-weight: 900;
-  color: #2a1d28;
-  text-shadow: 0 1px 0 rgba(255, 247, 230, 0.6);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #475569;
+  letter-spacing: 0.01em;
 }
-.cork-empty {
-  padding: 14px;
-  border: 2px dashed #78472b;
-  border-radius: 10px;
-  background: rgba(255, 247, 230, 0.72);
-  color: #5c3a23;
+.board-empty {
+  padding: 20px 16px;
+  border: 1px dashed rgba(15, 23, 42, 0.16);
+  border-radius: 12px;
+  background: rgba(248, 250, 252, 0.68);
+  color: #64748b;
   font-size: 12px;
   text-align: center;
 }
 .real-task-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(244px, 1fr));
   gap: 10px;
 }
 .task-slip {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 11px 12px;
-  border: 2px solid #2a1d28;
-  border-radius: 8px;
-  background: #fff7e6;
-  box-shadow: 0 3px 0 #78472b;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  border-radius: 13px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
   cursor: pointer;
-  transition: transform 0.12s ease;
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 .task-slip:hover {
   transform: translateY(-2px);
+  border-color: rgba(40, 96, 225, 0.34);
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.08);
 }
 .task-slip.urgent {
-  border-color: #9a3730;
-  background: #fff1ec;
-  box-shadow: 0 3px 0 #9a3730;
+  border-color: rgba(220, 38, 38, 0.34);
+  background: rgba(254, 242, 242, 0.65);
 }
 .slip-top {
   display: flex;
@@ -921,35 +918,36 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 .slip-actor {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   font-size: 12px;
-  color: #2a1d28;
+  color: #15181e;
 }
 .slip-status {
-  padding: 1px 7px;
+  padding: 2px 8px;
   border-radius: 999px;
   font-size: 10.5px;
-  font-weight: 800;
-  background: #f3e3c6;
-  color: #5c3a23;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.06);
+  color: #475569;
 }
 .slip-status.tone-warn {
-  background: #e64848;
-  color: #fff;
+  background: #dc2626;
+  color: #ffffff;
 }
 .slip-status.tone-info {
-  background: #467c7e;
-  color: #fff;
+  background: rgba(40, 96, 225, 0.12);
+  color: #1c4cbc;
 }
 .slip-status.tone-ok {
-  background: #5e9941;
-  color: #fff;
+  background: rgba(22, 131, 74, 0.12);
+  color: #15803d;
 }
 .slip-title {
   margin: 0;
   font-size: 13px;
-  font-weight: 700;
-  color: #2a1d28;
+  font-weight: 600;
+  color: #15181e;
+  line-height: 1.45;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -959,12 +957,12 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   display: flex;
   justify-content: space-between;
   font-size: 11px;
-  color: #78563c;
+  color: #64748b;
   margin-top: auto;
 }
 .slip-action {
-  font-weight: 800;
-  color: #c9543e;
+  font-weight: 600;
+  color: #2860e1;
 }
 .done-list {
   display: grid;
@@ -974,10 +972,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 10px;
-  border: 2px solid #78472b;
-  border-radius: 8px;
-  background: rgba(255, 247, 230, 0.92);
+  padding: 8px 12px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 11px;
+  background: #ffffff;
 }
 .done-main {
   display: flex;
@@ -990,7 +988,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   padding: 0;
   min-height: 24px;
   justify-content: flex-start;
-  color: #2a1d28;
+  color: #15181e;
   font-size: 12.5px;
 }
 .done-text {
@@ -1000,17 +998,17 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   flex: none;
   min-height: 26px;
   padding: 0 10px;
-  border: 1.5px solid #2a1d28;
-  border-radius: 6px;
-  background: #ffd972;
-  color: #2a1d28;
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  border-radius: 8px;
+  background: rgba(254, 243, 199, 0.72);
+  color: #92400e;
   font-size: 11.5px;
-  font-weight: 800;
+  font-weight: 600;
 }
 .trophy-claim-btn.claimed {
-  background: #e5d7c3;
-  color: #6b4e38;
-  border-color: #a59282;
+  background: rgba(15, 23, 42, 0.05);
+  color: #64748b;
+  border-color: rgba(15, 23, 42, 0.08);
 }
 .side-quest-list {
   display: grid;
@@ -1018,12 +1016,12 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 }
 .sq-card {
   display: grid;
-  gap: 8px;
-  padding: 13px 14px;
-  border: 2px solid #2a1d28;
-  border-radius: 10px;
-  background: #fff7e6;
-  box-shadow: 0 3px 0 #78472b;
+  gap: 9px;
+  padding: 14px 16px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
 }
 .sq-head {
   display: flex;
@@ -1040,33 +1038,35 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
 .sq-title-row h4 {
   margin: 0;
   font-size: 14px;
-  font-weight: 900;
-  color: #2a1d28;
+  font-weight: 700;
+  color: #15181e;
 }
 .sq-badge {
-  padding: 2px 7px;
-  border: 1.5px solid #2a1d28;
+  padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.06);
+  color: #475569;
 }
 .sq-badge.st-awaiting_choice {
-  background: #ffd972;
-  color: #2a1d28;
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
 }
 .sq-badge.st-completed {
-  background: #9bc27c;
-  color: #2a1d28;
+  background: rgba(22, 131, 74, 0.12);
+  color: #15803d;
 }
 .sq-zone {
   font-size: 11.5px;
-  font-weight: 700;
-  color: #78472b;
+  font-weight: 500;
+  color: #64748b;
 }
 .sq-premise {
   margin: 0;
   font-size: 12.5px;
-  color: #4a352a;
+  color: #475569;
+  line-height: 1.55;
 }
 .sq-team {
   display: flex;
@@ -1074,29 +1074,29 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   flex-wrap: wrap;
   gap: 5px;
   font-size: 11.5px;
-  color: #6b4e38;
+  color: #64748b;
 }
 .team-pill {
-  padding: 1px 7px;
+  padding: 2px 8px;
   border-radius: 999px;
-  background: #f3e3c6;
-  border: 1px solid #c78f52;
-  color: #2a1d28;
-  font-weight: 700;
+  background: rgba(248, 250, 252, 0.9);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  color: #334155;
+  font-weight: 500;
 }
 .dilemma-box {
   display: grid;
   gap: 8px;
-  padding: 10px 12px;
-  border: 2px dashed #e87a58;
-  border-radius: 8px;
-  background: #fff3e6;
+  padding: 12px 14px;
+  border: 1px dashed rgba(217, 119, 6, 0.42);
+  border-radius: 12px;
+  background: rgba(255, 251, 235, 0.72);
 }
 .dilemma-prompt {
   margin: 0;
   font-size: 12.5px;
-  font-weight: 800;
-  color: #2a1d28;
+  font-weight: 600;
+  color: #15181e;
 }
 .dilemma-options {
   display: grid;
@@ -1109,38 +1109,39 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   align-items: flex-start;
   gap: 3px;
   padding: 10px 12px;
-  border: 2px solid #2a1d28;
-  border-radius: 8px;
-  background: #ffd972;
-  color: #2a1d28;
+  border: 1px solid rgba(217, 119, 6, 0.3);
+  border-radius: 10px;
+  background: #ffffff;
+  color: #15181e;
   text-align: left;
   white-space: normal;
-  box-shadow: 0 3px 0 #78472b;
+  transition: border-color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease;
 }
 .choice-btn:hover:not(:disabled) {
-  background: #fff1a8;
+  border-color: rgba(217, 119, 6, 0.65);
+  box-shadow: 0 4px 14px rgba(217, 119, 6, 0.14);
   transform: translateY(-1px);
 }
 .choice-btn strong {
   font-size: 12.5px;
-  font-weight: 900;
+  font-weight: 600;
 }
 .choice-btn small {
   font-size: 11px;
-  color: #5c3a23;
+  color: #64748b;
 }
 .outcome-box {
   display: grid;
   gap: 6px;
-  padding: 10px 12px;
-  border: 1.5px solid #6b965c;
-  border-radius: 8px;
-  background: #f2f9e9;
+  padding: 11px 13px;
+  border: 1px solid rgba(22, 131, 74, 0.24);
+  border-radius: 11px;
+  background: rgba(230, 245, 236, 0.62);
 }
 .outcome-story {
   margin: 0;
   font-size: 12.5px;
-  color: #2f4a28;
+  color: #14532d;
   line-height: 1.55;
 }
 .outcome-rewards {
@@ -1149,111 +1150,142 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onGlobalKeydown, tru
   gap: 6px;
 }
 .reward-pill {
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 600;
 }
 .reward-pill.bond {
-  background: #ffe9c2;
-  color: #78472b;
+  background: rgba(217, 119, 6, 0.14);
+  color: #92400e;
 }
 .reward-pill.trophy {
-  background: #ffd972;
-  color: #2a1d28;
+  background: rgba(40, 96, 225, 0.12);
+  color: #1c4cbc;
 }
 
-/* Harmonious Dark Lantern-Wood Theme */
+/* Dark Glass Theme (ink-dark) */
 [data-town-theme="dark"] .board-modal {
-  background: #2b202d;
-  border-color: #c78f52;
-  color: #f6ead4;
-  box-shadow: 0 12px 0 #4d2e1e, 0 24px 48px rgba(0, 0, 0, 0.68), inset 0 0 0 3px #6b462b;
+  background: rgba(18, 24, 41, 0.94);
+  border-color: rgba(148, 174, 240, 0.18);
+  color: #eef2ff;
+  box-shadow: 0 28px 72px rgba(2, 5, 14, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
-[data-town-theme="dark"] .track-tabs {
-  background: #352736;
-  border-bottom-color: #6b462b;
+[data-town-theme="dark"] .board-header {
+  background: rgba(14, 19, 34, 0.88);
+  border-bottom-color: rgba(148, 174, 240, 0.13);
 }
-[data-town-theme="dark"] .track-tab {
-  background: #231a25;
-  border-color: #8c5a37;
-  color: #e6cba8;
+[data-town-theme="dark"] .board-emblem {
+  border-color: rgba(122, 162, 255, 0.3);
+  background: rgba(122, 162, 255, 0.16);
 }
-[data-town-theme="dark"] .track-tab.gold.active {
-  background: #ffd972;
-  color: #2a1d28;
-}
-[data-town-theme="dark"] .track-tab.wood.active {
-  background: #9bc27c;
-  color: #2a1d28;
-}
-[data-town-theme="dark"] .cork-body {
-  background: #1f1722;
-}
-[data-town-theme="dark"] .section-title {
-  color: #ffd972;
-  text-shadow: none;
-}
-[data-town-theme="dark"] .parchment-composer,
-[data-town-theme="dark"] .task-slip,
-[data-town-theme="dark"] .sq-card,
-[data-town-theme="dark"] .done-row,
-[data-town-theme="dark"] .reactions-strip {
-  background: #2b202e;
-  border-color: #8c5a37;
-  color: #f6ead4;
-  box-shadow: 0 3px 0 #4d2e1e;
-}
+[data-town-theme="dark"] .board-header h2,
 [data-town-theme="dark"] .composer-head h3,
 [data-town-theme="dark"] .slip-actor,
 [data-town-theme="dark"] .slip-title,
 [data-town-theme="dark"] .done-main,
 [data-town-theme="dark"] .sq-title-row h4,
-[data-town-theme="dark"] .dilemma-prompt {
-  color: #fff3d6;
-}
-[data-town-theme="dark"] .parchment-composer textarea,
-[data-town-theme="dark"] .parchment-composer input,
-[data-town-theme="dark"] .preset-card {
-  background: #1d1520;
-  border-color: #78472b;
-  color: #f6ead4;
-}
-[data-town-theme="dark"] .preset-card.active {
-  background: #354731;
-  border-color: #9bc27c;
-}
+[data-town-theme="dark"] .dilemma-prompt,
 [data-town-theme="dark"] .preset-copy strong {
-  color: #fff3d6;
+  color: #eef2ff;
 }
+[data-town-theme="dark"] .board-header p,
+[data-town-theme="dark"] .route-hint,
+[data-town-theme="dark"] .assignee-label,
+[data-town-theme="dark"] .composer-foot small,
 [data-town-theme="dark"] .preset-copy small,
 [data-town-theme="dark"] .sq-premise,
-[data-town-theme="dark"] .composer-foot small,
-[data-town-theme="dark"] .assignee-label {
-  color: #cbb59c;
+[data-town-theme="dark"] .sq-zone,
+[data-town-theme="dark"] .sq-team,
+[data-town-theme="dark"] .slip-foot,
+[data-town-theme="dark"] .board-empty {
+  color: #94a3c4;
+}
+[data-town-theme="dark"] .glass-close-btn,
+[data-town-theme="dark"] .link-toggle {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(148, 174, 240, 0.16);
+  color: #cbd5f0;
+}
+[data-town-theme="dark"] .track-tabs {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(148, 174, 240, 0.14);
+}
+[data-town-theme="dark"] .track-tab {
+  color: #9aa6c4;
+}
+[data-town-theme="dark"] .track-tab.gold.active {
+  background: rgba(122, 162, 255, 0.2);
+  color: #dce7ff;
+}
+[data-town-theme="dark"] .track-tab.side.active {
+  background: rgba(74, 222, 128, 0.18);
+  color: #86efac;
+}
+[data-town-theme="dark"] .section-title {
+  color: #b4c3e6;
+}
+[data-town-theme="dark"] .reactions-strip {
+  background: rgba(40, 62, 114, 0.28);
+  border-color: rgba(122, 162, 255, 0.24);
+}
+[data-town-theme="dark"] .reactions-head,
+[data-town-theme="dark"] .slip-action {
+  color: #7aa2ff;
+}
+[data-town-theme="dark"] .glass-composer,
+[data-town-theme="dark"] .task-slip,
+[data-town-theme="dark"] .sq-card,
+[data-town-theme="dark"] .done-row,
+[data-town-theme="dark"] .board-empty {
+  background: rgba(26, 34, 56, 0.78);
+  border-color: rgba(148, 174, 240, 0.14);
+  color: #eef2ff;
+}
+[data-town-theme="dark"] .task-slip.urgent {
+  background: rgba(220, 38, 38, 0.14);
+  border-color: rgba(248, 113, 113, 0.36);
+}
+[data-town-theme="dark"] .glass-composer textarea,
+[data-town-theme="dark"] .glass-composer input,
+[data-town-theme="dark"] .preset-card,
+[data-town-theme="dark"] .choice-btn {
+  background: rgba(14, 19, 34, 0.86);
+  border-color: rgba(148, 174, 240, 0.18);
+  color: #eef2ff;
+}
+[data-town-theme="dark"] .preset-card.active {
+  background: rgba(22, 131, 74, 0.2);
+  border-color: rgba(74, 222, 128, 0.45);
 }
 [data-town-theme="dark"] .chip-btn,
 [data-town-theme="dark"] .team-pill,
 [data-town-theme="dark"] .reaction-chip {
-  background: #1d1520;
-  border-color: #78472b;
-  color: #ebd5b7;
+  background: rgba(14, 19, 34, 0.78);
+  border-color: rgba(148, 174, 240, 0.16);
+  color: #cbd5f0;
 }
 [data-town-theme="dark"] .chip-btn.active,
 [data-town-theme="dark"] .reaction-chip.picked {
-  background: #ffd972;
-  color: #2a1d28;
+  background: rgba(122, 162, 255, 0.2);
+  border-color: rgba(122, 162, 255, 0.45);
+  color: #dce7ff;
+}
+[data-town-theme="dark"] .trophy-claim-btn {
+  background: rgba(245, 196, 105, 0.16);
+  border-color: rgba(245, 196, 105, 0.34);
+  color: #fde68a;
 }
 [data-town-theme="dark"] .dilemma-box {
-  background: #35242e;
-  border-color: #e87a58;
+  background: rgba(245, 196, 105, 0.08);
+  border-color: rgba(245, 196, 105, 0.34);
 }
 [data-town-theme="dark"] .outcome-box {
-  background: #233224;
-  border-color: #6b965c;
+  background: rgba(74, 222, 128, 0.1);
+  border-color: rgba(74, 222, 128, 0.28);
 }
 [data-town-theme="dark"] .outcome-story {
-  color: #d6efc9;
+  color: #bbf7d0;
 }
 
 @media (max-width: 640px) {

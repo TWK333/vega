@@ -41,7 +41,7 @@ async function fetchChronicles() {
       emit("marked-read");
     }
   } catch (e) {
-    error.value = e?.message || "加载晨报失败";
+    error.value = e?.message || "加载工作室晨报失败";
   } finally {
     loading.value = false;
   }
@@ -63,7 +63,7 @@ function kindInfo(kind) {
 
 function clickStory(item) {
   const leadId = item.involvedEmployeeIds?.find((id) => empMap.value.has(id)) || item.involvedEmployeeIds?.[0] || "";
-  const draft = item.chatPromptHint || `刚在《织星镇晨报》看到「${item.headline}」，快跟我讲讲当时怎么回事！`;
+  const draft = item.chatPromptHint || `刚在《工作室晨报》看到「${item.headline}」，来聊聊当时发生了什么！`;
   emit("focus-story", {
     employeeId: leadId,
     zone: item.zone,
@@ -92,26 +92,28 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="town-modal-backdrop" :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'" role="presentation" @click.self="emit('close')">
-    <section class="gazette-modal" role="dialog" aria-modal="true" aria-label="织星镇晨报">
+    <section class="gazette-modal" role="dialog" aria-modal="true" aria-label="工作室晨报">
       <header class="gazette-masthead">
         <div class="masthead-top">
-          <span class="edition-badge">📮 镇邮差阿羽特派</span>
-          <span class="edition-meta" v-if="activeIssue">
-            第 {{ activeIssue.issueNumber }} 期 · 镇历第 {{ activeIssue.townDay }} 日
-            <template v-if="activeIssue.offlineHours"> · 离镇 {{ activeIssue.offlineHours }}h 精选</template>
-          </span>
-          <button type="button" class="close-btn" aria-label="关闭晨报" title="关闭 (Esc)" @click="emit('close')">
-            <Icon name="close" :size="16" />
+          <div class="masthead-brand">
+            <span class="edition-badge">📰 工作室晨报</span>
+            <span class="edition-meta" v-if="activeIssue">
+              第 {{ activeIssue.issueNumber }} 期 · 第 {{ activeIssue.townDay }} 日
+              <template v-if="activeIssue.offlineHours"> · 离屏 {{ activeIssue.offlineHours }}h 精选</template>
+            </span>
+          </div>
+          <button type="button" class="glass-close-btn" aria-label="关闭晨报" title="关闭 (Esc)" @click="emit('close')">
+            <Icon name="close" :size="15" />
           </button>
         </div>
+
         <div class="masthead-title">
-          <span class="rule-ornament" aria-hidden="true">✦ ═══</span>
-          <h1>《{{ groupName || "织星佣兵镇" }} · 晨报》</h1>
-          <span class="rule-ornament" aria-hidden="true">═══ ✦</span>
+          <h1>{{ groupName || "织星工作室" }} · 晨报简讯</h1>
+          <span v-if="activeIssue" class="weather-pill">{{ formatChronicleWeather(activeIssue.weatherSummary) }}</span>
         </div>
+
         <p v-if="activeIssue" class="masthead-sub">
-          <span>{{ activeIssue.subtitle || "街角趣闻、公会风声与市民日常全收录" }}</span>
-          <span class="weather-strip">{{ formatChronicleWeather(activeIssue.weatherSummary) }}</span>
+          {{ activeIssue.subtitle || "团队交付进展、茶水间趣闻与工作室日常精选" }}
         </p>
       </header>
 
@@ -133,13 +135,13 @@ onBeforeUnmount(() => {
 
         <div v-if="loading && !activeIssue" class="gazette-empty">
           <span class="spinner" aria-hidden="true"></span>
-          <span>邮差阿羽正在翻找最新一期晨报…</span>
+          <span>正在整理最新一期工作室晨报…</span>
         </div>
 
         <div v-else-if="!activeIssue" class="gazette-empty">
           <span class="empty-stamp">📰</span>
-          <strong>今日晨报尚未排版出炉</strong>
-          <p>镇上的热心市民们正在攒趣闻与功绩！等你离开小镇一阵子回来，或完整度过一个镇日后，邮差阿羽会第一时间送来图文并茂的《织星镇晨报》。</p>
+          <strong>今日晨报尚未发布</strong>
+          <p>团队成员正在积累最新进展与茶水间趣闻。离屏一段时间返回或度过一个完整周期后，信使阿羽会自动送上精选晨报。</p>
         </div>
 
         <div v-else class="stories-layout">
@@ -178,7 +180,7 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
                 <span class="chat-link-cta">
-                  飞镜去聊当事人
+                  去聊当事人
                   <Icon name="right" :size="12" />
                 </span>
               </footer>
@@ -198,151 +200,156 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   padding: 18px;
-  background: rgba(30, 20, 31, 0.56);
-  backdrop-filter: blur(2px);
+  background: rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(10px);
+}
+.town-modal-backdrop[data-town-theme="dark"] {
+  background: rgba(5, 8, 18, 0.64);
 }
 .gazette-modal {
   display: flex;
   flex-direction: column;
-  width: min(820px, 100%);
+  width: min(840px, 100%);
   max-height: min(86vh, 760px);
   overflow: hidden;
-  border: 3px solid #2a1d28;
-  border-radius: 12px;
-  background: #fff7e6;
-  color: #2a1d28;
-  box-shadow: 0 10px 0 #78472b, 0 22px 44px rgba(30, 20, 31, 0.45), inset 0 0 0 3px #d9c2a0;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.94);
+  color: #15181e;
+  box-shadow: 0 24px 68px rgba(15, 23, 42, 0.2), 0 4px 16px rgba(15, 23, 42, 0.06);
+  backdrop-filter: blur(22px) saturate(160%);
 }
 .gazette-masthead {
-  padding: 14px 20px 12px;
-  border-bottom: 3px double #78472b;
-  background: linear-gradient(180deg, #f3e3c6 0%, #fff7e6 100%);
+  padding: 16px 20px 14px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(248, 250, 252, 0.84);
 }
 .masthead-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
+}
+.masthead-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .edition-badge {
-  padding: 2px 8px;
-  border: 1.5px solid #2a1d28;
-  border-radius: 6px;
-  background: #476296;
-  color: #fff7e6;
+  padding: 2px 9px;
+  border: 1px solid rgba(40, 96, 225, 0.24);
+  border-radius: 999px;
+  background: rgba(40, 96, 225, 0.09);
+  color: #1c4cbc;
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 600;
 }
 .edition-meta {
   font-size: 11.5px;
-  font-weight: 700;
-  color: #78472b;
+  font-weight: 500;
+  color: #64748b;
 }
-.close-btn {
+.glass-close-btn {
   display: inline-grid;
   place-items: center;
   width: 30px;
   height: 30px;
   min-height: 30px;
   padding: 0;
-  border: 2px solid #2a1d28;
-  border-radius: 8px;
-  background: #fff7e6;
-  color: #2a1d28;
-  box-shadow: 0 2px 0 #2a1d28;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.82);
+  color: #475569;
+}
+.glass-close-btn:hover {
+  background: #ffffff;
+  color: #15181e;
 }
 .masthead-title {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
-  text-align: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 .masthead-title h1 {
   margin: 0;
-  font-size: 22px;
-  font-weight: 900;
-  letter-spacing: 0.06em;
-  color: #2a1d28;
-}
-.rule-ornament {
-  color: #a46a3a;
-  font-size: 12px;
+  font-size: 19px;
   font-weight: 700;
-  user-select: none;
+  letter-spacing: -0.02em;
+  color: #15181e;
+}
+.weather-pill {
+  padding: 3px 10px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.85);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #475569;
 }
 .masthead-sub {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin: 8px 0 0;
-  padding-top: 8px;
-  border-top: 1px solid #c78f52;
-  font-size: 12px;
-  color: #5c4232;
-}
-.weather-strip {
-  font-weight: 700;
-  color: #78472b;
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: #64748b;
 }
 .issue-rail {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 18px;
+  padding: 8px 20px;
   overflow-x: auto;
-  border-bottom: 1.5px solid #d9c2a0;
-  background: #f3e3c6;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(248, 250, 252, 0.65);
 }
 .issue-tab {
   flex: none;
-  min-height: 26px;
-  padding: 0 10px;
-  border: 1.5px solid #c78f52;
-  border-radius: 6px;
-  background: #fff7e6;
-  color: #5c3a23;
+  min-height: 27px;
+  padding: 0 11px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.8);
+  color: #475569;
   font-size: 11.5px;
-  font-weight: 700;
+  font-weight: 500;
 }
 .issue-tab.active {
-  border-color: #2a1d28;
-  background: #e87a58;
-  color: #fff7e6;
-  box-shadow: 0 2px 0 #2a1d28;
+  border-color: rgba(40, 96, 225, 0.36);
+  background: #2860e1;
+  color: #ffffff;
+  font-weight: 600;
 }
 .gazette-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px 20px 20px;
+  padding: 16px 20px 22px;
 }
 .gazette-error {
   margin: 0 0 12px;
-  padding: 8px 12px;
-  border: 2px solid #9a3730;
-  border-radius: 8px;
-  background: #fdeceb;
-  color: #9a3730;
+  padding: 9px 12px;
+  border: 1px solid rgba(220, 38, 38, 0.3);
+  border-radius: 10px;
+  background: rgba(254, 242, 242, 0.9);
+  color: #b91c1c;
   font-size: 12px;
 }
 .gazette-empty {
   display: grid;
   justify-items: center;
   gap: 8px;
-  padding: 36px 20px;
+  padding: 40px 20px;
   text-align: center;
-  color: #6b4e38;
+  color: #64748b;
 }
 .empty-stamp {
-  font-size: 36px;
+  font-size: 32px;
 }
 .gazette-empty strong {
-  font-size: 15px;
-  color: #2a1d28;
+  font-size: 14.5px;
+  color: #15181e;
 }
 .gazette-empty p {
   max-width: 420px;
@@ -355,35 +362,34 @@ onBeforeUnmount(() => {
 }
 .headline-banner {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 10px 14px;
-  border: 2px solid #2a1d28;
-  border-radius: 10px;
-  background: #ffd972;
-  box-shadow: 0 3px 0 #78472b;
+  padding: 12px 15px;
+  border: 1px solid rgba(40, 96, 225, 0.18);
+  border-radius: 13px;
+  background: linear-gradient(135deg, rgba(235, 241, 255, 0.72) 0%, rgba(248, 250, 252, 0.92) 100%);
 }
 .headline-kicker {
-  padding: 1px 7px;
-  border-radius: 4px;
-  background: #9a3730;
-  color: #fff7e6;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #2860e1;
+  color: #ffffff;
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 600;
 }
 .headline-banner h2 {
   flex: 1;
   min-width: 0;
   margin: 0;
-  font-size: 16px;
-  font-weight: 900;
-  color: #2a1d28;
+  font-size: 15px;
+  font-weight: 700;
+  color: #15181e;
 }
 .headline-banner time {
+  font-family: var(--mono);
   font-size: 11px;
-  color: #5c3a23;
-  font-weight: 700;
+  color: #64748b;
 }
 .stories-grid {
   display: grid;
@@ -393,20 +399,20 @@ onBeforeUnmount(() => {
 .story-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 14px;
-  border: 2px solid #c78f52;
-  border-radius: 10px;
-  background: #fffcf4;
-  box-shadow: 0 3px 0 #d9c2a0;
+  gap: 9px;
+  padding: 14px 15px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  border-radius: 13px;
+  background: #ffffff;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
   cursor: pointer;
-  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 .story-card:hover,
 .story-card:focus-visible {
   transform: translateY(-2px);
-  border-color: #2a1d28;
-  box-shadow: 0 5px 0 #78472b;
+  border-color: rgba(40, 96, 225, 0.34);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.09);
   outline: none;
 }
 .story-top {
@@ -417,34 +423,33 @@ onBeforeUnmount(() => {
 }
 .story-kind {
   padding: 2px 8px;
-  border: 1.5px solid #2a1d28;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 800;
-  color: #2a1d28;
+  font-weight: 600;
 }
-.story-kind.tone-gold { background: #ffd972; }
-.story-kind.tone-rose { background: #f6b4c8; }
-.story-kind.tone-amber { background: #f0a341; }
-.story-kind.tone-teal { background: #94e2f0; }
-.story-kind.tone-sage { background: #9bc27c; }
+.story-kind.tone-blue,
+.story-kind.tone-gold { background: rgba(40, 96, 225, 0.1); color: #1c4cbc; }
+.story-kind.tone-rose { background: rgba(225, 29, 72, 0.1); color: #be123c; }
+.story-kind.tone-amber { background: rgba(217, 119, 6, 0.12); color: #b45309; }
+.story-kind.tone-teal { background: rgba(14, 116, 144, 0.1); color: #0e7490; }
+.story-kind.tone-sage { background: rgba(22, 131, 74, 0.11); color: #15803d; }
 .story-zone {
   font-size: 11px;
-  font-weight: 700;
-  color: #78472b;
+  font-weight: 500;
+  color: #64748b;
 }
 .story-headline {
   margin: 0;
-  font-size: 14.5px;
-  font-weight: 800;
-  color: #2a1d28;
-  line-height: 1.35;
+  font-size: 14px;
+  font-weight: 700;
+  color: #15181e;
+  line-height: 1.4;
 }
 .story-body {
   margin: 0;
   font-size: 12.5px;
-  color: #4a352a;
-  line-height: 1.6;
+  color: #475569;
+  line-height: 1.62;
   flex: 1;
 }
 .story-foot {
@@ -452,8 +457,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 8px;
-  border-top: 1px dashed #d9c2a0;
+  padding-top: 9px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
 }
 .story-portraits {
   display: flex;
@@ -465,13 +470,13 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 7px 2px 3px;
-  border: 1.5px solid #c78f52;
+  padding: 2px 8px 2px 3px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
   border-radius: 999px;
-  background: #f3e3c6;
+  background: rgba(248, 250, 252, 0.9);
   font-size: 11px;
-  font-weight: 700;
-  color: #2a1d28;
+  font-weight: 600;
+  color: #334155;
 }
 .mini-pixel {
   display: inline-grid;
@@ -485,67 +490,90 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 3px;
   font-size: 11.5px;
-  font-weight: 800;
-  color: #c9543e;
+  font-weight: 600;
+  color: #2860e1;
   white-space: nowrap;
 }
 
+/* Dark Glass Theme (ink-dark) */
 [data-town-theme="dark"] .gazette-modal {
-  background: #241b26;
-  color: #f6ead4;
-  border-color: #c78f52;
-  box-shadow: 0 10px 0 #4d2e1e, 0 22px 48px rgba(0, 0, 0, 0.65), inset 0 0 0 2px #6b462b;
+  background: rgba(18, 24, 41, 0.94);
+  color: #eef2ff;
+  border-color: rgba(148, 174, 240, 0.18);
+  box-shadow: 0 28px 72px rgba(2, 5, 14, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 [data-town-theme="dark"] .gazette-masthead {
-  background: linear-gradient(180deg, #322434 0%, #261c28 100%);
-  border-bottom-color: #8c5a37;
+  background: rgba(14, 19, 34, 0.88);
+  border-bottom-color: rgba(148, 174, 240, 0.13);
 }
-[data-town-theme="dark"] .masthead-title h1 {
-  color: #fff3d6;
+[data-town-theme="dark"] .edition-badge {
+  border-color: rgba(122, 162, 255, 0.34);
+  background: rgba(122, 162, 255, 0.16);
+  color: #a9c4ff;
+}
+[data-town-theme="dark"] .masthead-title h1,
+[data-town-theme="dark"] .headline-banner h2,
+[data-town-theme="dark"] .story-headline,
+[data-town-theme="dark"] .gazette-empty strong {
+  color: #eef2ff;
 }
 [data-town-theme="dark"] .edition-meta,
-[data-town-theme="dark"] .weather-strip,
-[data-town-theme="dark"] .masthead-sub {
-  color: #d9c2a0;
+[data-town-theme="dark"] .masthead-sub,
+[data-town-theme="dark"] .headline-banner time,
+[data-town-theme="dark"] .story-zone,
+[data-town-theme="dark"] .gazette-empty p {
+  color: #94a3c4;
+}
+[data-town-theme="dark"] .weather-pill,
+[data-town-theme="dark"] .glass-close-btn {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(148, 174, 240, 0.16);
+  color: #cbd5f0;
 }
 [data-town-theme="dark"] .issue-rail {
-  background: #2d2230;
-  border-bottom-color: #5c3c28;
+  background: rgba(14, 19, 34, 0.65);
+  border-bottom-color: rgba(148, 174, 240, 0.12);
 }
 [data-town-theme="dark"] .issue-tab {
-  background: #241b26;
-  border-color: #78472b;
-  color: #ebd5b7;
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(148, 174, 240, 0.16);
+  color: #cbd5f0;
+}
+[data-town-theme="dark"] .issue-tab.active {
+  background: #3b6ef5;
+  border-color: rgba(122, 162, 255, 0.45);
+  color: #ffffff;
+}
+[data-town-theme="dark"] .headline-banner {
+  border-color: rgba(122, 162, 255, 0.24);
+  background: linear-gradient(135deg, rgba(40, 62, 114, 0.34) 0%, rgba(24, 32, 54, 0.72) 100%);
 }
 [data-town-theme="dark"] .story-card {
-  background: #2d2230;
-  border-color: #78472b;
-  box-shadow: 0 3px 0 #4d2e1e;
+  background: rgba(26, 34, 56, 0.78);
+  border-color: rgba(148, 174, 240, 0.14);
+  box-shadow: 0 4px 16px rgba(2, 5, 14, 0.3);
 }
 [data-town-theme="dark"] .story-card:hover {
-  border-color: #ffd972;
-}
-[data-town-theme="dark"] .story-headline {
-  color: #fff3d6;
+  border-color: rgba(122, 162, 255, 0.44);
 }
 [data-town-theme="dark"] .story-body {
-  color: #d8c3a8;
+  color: #b7c4e0;
 }
-[data-town-theme="dark"] .story-zone {
-  color: #e6b97a;
+[data-town-theme="dark"] .story-foot {
+  border-top-color: rgba(148, 174, 240, 0.12);
 }
 [data-town-theme="dark"] .portrait-pill {
-  background: #1d1520;
-  border-color: #78472b;
-  color: #f6ead4;
+  background: rgba(14, 19, 34, 0.75);
+  border-color: rgba(148, 174, 240, 0.16);
+  color: #dce5fa;
 }
+[data-town-theme="dark"] .story-kind.tone-blue,
+[data-town-theme="dark"] .story-kind.tone-gold { background: rgba(122, 162, 255, 0.18); color: #a9c4ff; }
+[data-town-theme="dark"] .story-kind.tone-rose { background: rgba(251, 113, 133, 0.18); color: #fda4af; }
+[data-town-theme="dark"] .story-kind.tone-amber { background: rgba(251, 191, 36, 0.18); color: #fde68a; }
+[data-town-theme="dark"] .story-kind.tone-teal { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
+[data-town-theme="dark"] .story-kind.tone-sage { background: rgba(74, 222, 128, 0.16); color: #86efac; }
 [data-town-theme="dark"] .chat-link-cta {
-  color: #ff9c7a;
-}
-[data-town-theme="dark"] .gazette-empty strong {
-  color: #fff3d6;
-}
-[data-town-theme="dark"] .gazette-empty p {
-  color: #cbb59c;
+  color: #7aa2ff;
 }
 </style>

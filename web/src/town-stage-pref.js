@@ -1,5 +1,5 @@
-// Per-user preference for the GroupChat primary stage ("town" full-screen pixel town vs "classic" group chat),
-// classic-mode living street strip visibility, and star-pinned citizen IDs per group.
+// Per-user preference for the GroupChat primary stage ("town" full-screen modern office vs "classic" group chat),
+// preferred office render style ("3d" | "25d" | "pixel"), classic-mode living strip visibility, and pinned IDs.
 // Reuses groupMapUserKey so preferences isolate cleanly per logged-in account.
 
 import { groupMapUserKey } from "./group-map-pref.js";
@@ -7,6 +7,9 @@ import { groupMapUserKey } from "./group-map-pref.js";
 export const DEFAULT_GROUP_STAGE_MODE = "town";
 export const GROUP_STAGE_MODES = Object.freeze(["town", "classic"]);
 export const GROUP_STAGE_PREF_PREFIX = "vega:group-stage-mode:";
+export const DEFAULT_OFFICE_STYLE = "3d";
+export const OFFICE_STYLES = Object.freeze(["3d", "25d", "pixel"]);
+export const OFFICE_STYLE_PREF_PREFIX = "vega:office-style:";
 export const TOWN_STRIP_PREF_PREFIX = "vega:town-strip-collapsed:";
 export const TOWN_PINNED_PREF_PREFIX = "vega:town-pinned:";
 
@@ -234,4 +237,153 @@ export function saveTownPinnedIds(user, groupId, ids, storage = defaultStorage()
   } catch {
     return false;
   }
+}
+
+/**
+ * @param {unknown} style
+ * @param {"3d" | "25d" | "pixel" | null} [fallback]
+ * @returns {"3d" | "25d" | "pixel" | null}
+ */
+export function normalizeOfficeStyle(style, fallback = DEFAULT_OFFICE_STYLE) {
+  return style === "3d" || style === "25d" || style === "pixel" ? style : fallback;
+}
+
+/** @param {unknown} user */
+export function officeStylePrefKey(user) {
+  const userKey = groupMapUserKey(user);
+  return userKey ? `${OFFICE_STYLE_PREF_PREFIX}${userKey}` : "";
+}
+
+/**
+ * @param {unknown} user
+ * @param {{ getItem(key: string): string | null } | null} [storage]
+ * @returns {"3d" | "25d" | "pixel"}
+ */
+export function loadOfficeStyle(user, storage = defaultStorage()) {
+  const key = officeStylePrefKey(user);
+  if (!key || typeof storage?.getItem !== "function") return DEFAULT_OFFICE_STYLE;
+  try {
+    return /** @type {"3d" | "25d" | "pixel"} */ (
+      normalizeOfficeStyle(storage.getItem(key), DEFAULT_OFFICE_STYLE)
+    );
+  } catch {
+    return DEFAULT_OFFICE_STYLE;
+  }
+}
+
+/**
+ * @param {unknown} user
+ * @param {unknown} style
+ * @param {{ setItem(key: string, value: string): void } | null} [storage]
+ */
+export function saveOfficeStyle(user, style, storage = defaultStorage()) {
+  const normalized = normalizeOfficeStyle(style, null);
+  if (!normalized) return false;
+  const key = officeStylePrefKey(user);
+  if (!key || typeof storage?.setItem !== "function") return false;
+  try {
+    storage.setItem(key, normalized);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Per-user controller for office render engine preference ("3d" | "25d" | "pixel").
+ * Mirrors createGroupStageModeController so anonymous -> logged-in transitions stay lossless.
+ *
+ * @param {unknown} [initialUser]
+ * @param {{ storage?: StorageLike | null; getStorage?: () => StorageLike | null }} [options]
+ */
+export function createOfficeStyleController(initialUser = null, options = {}) {
+  const resolveStorage = () => {
+    if (typeof options.getStorage === "function") return options.getStorage();
+    if ("storage" in options) return options.storage ?? null;
+    return defaultStorage();
+  };
+
+  let currentUserKey = groupMapUserKey(initialUser);
+  /** @type {"3d" | "25d" | "pixel"} */
+  let currentStyle = currentUserKey
+    ? loadOfficeStyle(currentUserKey, resolveStorage())
+    : DEFAULT_OFFICE_STYLE;
+  /** @type {"3d" | "25d" | "pixel" | null} */
+  let pendingAnonymousStyle = null;
+  /** @type {{ userKey: string; style: "3d" | "25d" | "pixel" } | null} */
+  let unsavedExplicitStyle = null;
+
+  /** @param {unknown} user */
+  function syncUser(user) {
+    const nextKey = groupMapUserKey(user);
+    if (nextKey === currentUserKey) return currentStyle;
+    const prevKey = currentUserKey;
+    currentUserKey = nextKey;
+
+    if (!prevKey && nextKey) {
+      if (pendingAnonymousStyle) {
+        const chosen = pendingAnonymousStyle;
+        pendingAnonymousStyle = null;
+        currentStyle = chosen;
+        const saved = saveOfficeStyle(nextKey, chosen, resolveStorage());
+        unsavedExplicitStyle = saved ? null : { userKey: nextKey, style: chosen };
+        return currentStyle;
+      }
+      unsavedExplicitStyle = null;
+      currentStyle = loadOfficeStyle(nextKey, resolveStorage());
+      return currentStyle;
+    }
+
+    pendingAnonymousStyle = null;
+    unsavedExplicitStyle = null;
+    currentStyle = nextKey
+      ? loadOfficeStyle(nextKey, resolveStorage())
+      : DEFAULT_OFFICE_STYLE;
+    return currentStyle;
+  }
+
+  /**
+   * @param {unknown} style
+   * @param {unknown} [user]
+   */
+  function selectStyle(style, user) {
+    const normalized = normalizeOfficeStyle(style, null);
+    if (!normalized) return currentStyle;
+    const key = arguments.length >= 2 ? groupMapUserKey(user) : currentUserKey;
+    currentStyle = normalized;
+    if (key) {
+      currentUserKey = key;
+      pendingAnonymousStyle = null;
+      const saved = saveOfficeStyle(key, normalized, resolveStorage());
+      unsavedExplicitStyle = saved ? null : { userKey: key, style: normalized };
+    } else {
+      currentUserKey = "";
+      pendingAnonymousStyle = normalized;
+      unsavedExplicitStyle = null;
+    }
+    return currentStyle;
+  }
+
+  /** @param {unknown} [user] */
+  function syncGroup(user) {
+    if (arguments.length >= 1) syncUser(user);
+    if (currentUserKey) {
+      if (unsavedExplicitStyle && unsavedExplicitStyle.userKey === currentUserKey) {
+        currentStyle = unsavedExplicitStyle.style;
+      } else {
+        currentStyle = loadOfficeStyle(currentUserKey, resolveStorage());
+      }
+    } else {
+      currentStyle = pendingAnonymousStyle || DEFAULT_OFFICE_STYLE;
+    }
+    return currentStyle;
+  }
+
+  return {
+    getStyle: () => currentStyle,
+    getUserKey: () => currentUserKey,
+    selectStyle,
+    syncUser,
+    syncGroup,
+  };
 }

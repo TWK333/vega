@@ -29,6 +29,7 @@ import { getGroupDrafts, persistGroupDraftsSoon } from "./group-drafts.js";
 import { createGroupMapModeController, groupMapUserKey } from "./group-map-pref.js";
 import {
   createGroupStageModeController,
+  createOfficeStyleController,
   loadTownStripCollapsed,
   saveTownStripCollapsed,
 } from "./town-stage-pref.js";
@@ -1335,10 +1336,16 @@ watch([work, () => props.groupId], ([open, id]) => { if (id && open) void run(lo
 watch(() => props.revision, () => { scheduleRevisionRefresh(); });
 watch([viewMode, historyKey], () => { error.value = ""; });
 
-// Pixel Town full-screen primary stage ("town" default vs "classic"), zero-reconnect SSE & TaskDetail modal overlay.
+// Modern Office Studio full-screen primary stage ("town" default vs "classic"), per-user style pref & TaskDetail modal overlay.
 const stageModePref = createGroupStageModeController(props.user);
+const officeStylePref = createOfficeStyleController(props.user);
 const stageMode = ref(stageModePref.getMode());
+const officeStyle = ref(officeStylePref.getStyle());
 const stripCollapsed = ref(loadTownStripCollapsed(props.user));
+
+function setOfficeStyle(nextStyle) {
+  officeStyle.value = officeStylePref.selectStyle(nextStyle, props.user);
+}
 
 function setStageMode(nextMode) {
   const mode = stageModePref.selectMode(nextMode, props.user);
@@ -1361,11 +1368,13 @@ function toggleStripCollapsed() {
 
 watch(() => groupMapUserKey(props.user), () => {
   stageMode.value = stageModePref.syncUser(props.user);
+  officeStyle.value = officeStylePref.syncUser(props.user);
   stripCollapsed.value = loadTownStripCollapsed(props.user);
 }, { flush: "sync" });
 
 watch(() => props.groupId, (id) => {
   stageMode.value = stageModePref.syncGroup(props.user);
+  officeStyle.value = officeStylePref.syncGroup(props.user);
   closeTownTask();
   if (id && stageMode.value === "town") void run(loadWork);
 });
@@ -1602,6 +1611,7 @@ onBeforeUnmount(() => {
           :user="user"
           :group="group"
           :group-id="groupId"
+          :office-style="officeStyle"
           :work-members="workMembers"
           :work-loading="workLoading"
           :messages="mergedRows"
@@ -1613,6 +1623,7 @@ onBeforeUnmount(() => {
           :readonly="readonly"
           :active="active && stageMode === 'town'"
           @switch-classic="setStageMode('classic')"
+          @update:office-style="setOfficeStyle"
           @open-panel="panel = !panel"
           @open-task="openTownTask"
           @open-employee="emit('open-employee', $event)"
@@ -1627,7 +1638,7 @@ onBeforeUnmount(() => {
       <template v-else>
         <PageHeader :title="group?.name || '群聊'" :subtitle="group ? `${group.users.length} 位用户 · ${group.employees.length} 位热心市民` : ''">
           <template #title-extra><span v-if="group" class="header-avatar"><GroupAvatar :group="group" /></span></template>
-          <button type="button" class="sm town-enter-btn" title="进入全屏像素小镇 (Alt+W)" @click="setStageMode('town')"><Icon name="home" :size="15" /><span class="hide-mobile">像素小镇</span></button>
+          <button type="button" class="sm town-enter-btn" title="进入全屏工作室 (Alt+W)" @click="setStageMode('town')"><Icon name="home" :size="15" /><span class="hide-mobile">工作室空间</span></button>
           <button type="button" class="sm" :class="{ active: panel }" :aria-expanded="panel" @click="panel = !panel"><Icon name="users" :size="15" /><span class="hide-mobile">群成员与公告</span></button>
           <button type="button" class="sm" :class="{ active: work && workMode === 'territory' }" :aria-expanded="work && workMode === 'territory'" @click="toggleWork"><Icon name="globe" :size="15" /><span class="hide-mobile">疆域图</span></button>
           <button type="button" class="sm" :class="{ active: work && workMode === 'star' }" :aria-expanded="work && workMode === 'star'" @click="toggleStarMap"><Icon name="sparkles" :size="15" /><span class="hide-mobile">星空图</span></button>
@@ -1647,7 +1658,9 @@ onBeforeUnmount(() => {
         >
           <TownStreetStrip
             :api="api"
+            :user="user"
             :group-id="groupId"
+            :office-style="officeStyle"
             :town-event="townEvent"
             :collapsed="stripCollapsed"
             @toggle-collapse="toggleStripCollapsed"
@@ -1900,18 +1913,19 @@ onBeforeUnmount(() => {
 <style scoped>
 .group-workspace { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .town-stage-wrap { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
-.town-banner { position: absolute; top: 56px; left: 50%; z-index: 44; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; padding: 6px 13px; border: 1px solid rgba(168, 128, 86, 0.36); border-radius: 999px; font-size: 12px; font-weight: 600; box-shadow: 0 6px 20px rgba(42, 29, 40, 0.14); backdrop-filter: blur(12px); }
-.town-banner.error { background: rgba(253, 236, 235, 0.94); color: #9a3730; border-color: rgba(196, 68, 68, 0.42); }
-.town-banner.notice { background: rgba(255, 250, 240, 0.92); color: #2f2228; }
-[data-town-theme="dark"] .town-banner.notice { background: rgba(28, 24, 38, 0.9); color: #f4ead8; border-color: rgba(214, 174, 122, 0.28); }
-.town-enter-btn { border-color: #c78f52 !important; background: #fff7e6 !important; color: #78472b !important; font-weight: 700; }
-[data-town-theme="dark"] .town-enter-btn { border-color: #8c5a37 !important; background: #2e2230 !important; color: #ffd972 !important; }
+.town-banner { position: absolute; top: 56px; left: 50%; z-index: 44; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border: 1px solid rgba(15, 23, 42, 0.1); border-radius: 999px; font-size: 12px; font-weight: 600; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14); backdrop-filter: blur(18px) saturate(160%); }
+.town-banner.error { background: rgba(254, 242, 242, 0.94); color: #b91c1c; border-color: rgba(220, 38, 38, 0.34); }
+.town-banner.notice { background: rgba(255, 255, 255, 0.9); color: #15181e; }
+[data-town-theme="dark"] .town-banner.notice { background: rgba(18, 24, 41, 0.9); color: #eef2ff; border-color: rgba(148, 174, 240, 0.2); box-shadow: 0 10px 30px rgba(2, 5, 14, 0.52); }
+.town-enter-btn { border-color: rgba(40, 96, 225, 0.3) !important; background: var(--accent-soft) !important; color: var(--accent-text) !important; font-weight: 600; }
+[data-town-theme="dark"] .town-enter-btn { border-color: rgba(122, 162, 255, 0.36) !important; background: rgba(122, 162, 255, 0.16) !important; color: #c7d9ff !important; }
 .group-body.town-overlay-host { flex: 0; min-height: 0; }
-.group-panel.over-town { position: absolute; top: 0; right: 0; bottom: 0; z-index: 52; box-shadow: -8px 0 28px rgba(30, 20, 31, 0.32); }
-.town-task-backdrop { position: fixed; inset: 0; z-index: 64; display: grid; place-items: center; padding: 18px; background: rgba(20, 16, 28, 0.56); backdrop-filter: blur(4px); }
-.town-task-modal { display: flex; flex-direction: column; width: min(820px, 100%); max-height: min(88vh, 800px); overflow: hidden; border: 1px solid rgba(168, 128, 86, 0.36); border-radius: 14px; background: var(--surface); color: var(--text); box-shadow: 0 22px 54px rgba(0, 0, 0, 0.38); }
-.town-task-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 16px; border-bottom: 1px solid rgba(168, 128, 86, 0.26); background: rgba(255, 250, 240, 0.92); color: #2a1d28; }
-[data-town-theme="dark"] .town-task-head { background: rgba(30, 24, 38, 0.94); color: #fff3d6; border-bottom-color: rgba(214, 174, 122, 0.2); }
+.group-panel.over-town { position: absolute; top: 0; right: 0; bottom: 0; z-index: 52; box-shadow: -12px 0 36px rgba(15, 23, 42, 0.22); }
+.town-task-backdrop { position: fixed; inset: 0; z-index: 64; display: grid; place-items: center; padding: 18px; background: rgba(15, 23, 42, 0.38); backdrop-filter: blur(8px); }
+.town-task-modal { display: flex; flex-direction: column; width: min(820px, 100%); max-height: min(88vh, 800px); overflow: hidden; border: 1px solid rgba(15, 23, 42, 0.1); border-radius: 16px; background: var(--surface); color: var(--text); box-shadow: 0 24px 64px rgba(15, 23, 42, 0.22); }
+.town-task-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid rgba(15, 23, 42, 0.08); background: rgba(248, 250, 252, 0.92); color: #15181e; }
+[data-town-theme="dark"] .town-task-modal { border-color: rgba(148, 174, 240, 0.18); box-shadow: 0 28px 72px rgba(2, 5, 14, 0.68); }
+[data-town-theme="dark"] .town-task-head { background: rgba(15, 20, 36, 0.94); color: #eef2ff; border-bottom-color: rgba(148, 174, 240, 0.14); }
 .town-task-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .town-task-title h3 { margin: 0; font-size: 14.5px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .town-task-head-actions { display: flex; align-items: center; gap: 6px; flex: none; }

@@ -38,7 +38,7 @@ watch(kind, (next) => {
 }, { immediate: true });
 
 const headerTitle = computed(() =>
-  kind.value === "star" ? "🔭 观星穹顶 · 群星星图" : "🏛️ 公会大厅 · 战略疆域沙盘",
+  kind.value === "star" ? "✨ 磨砂白板 · 群星星图" : "🗺️ 玻璃战略室 · 疆域图",
 );
 
 const searchEntries = computed(() =>
@@ -123,11 +123,11 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
       <header class="map-modal-head">
         <div class="map-modal-title">
           <h2 class="truncate">{{ headerTitle }}</h2>
-          <span class="map-modal-hint hide-sm">点击任务城池查看详情 · 点击市民治所飞回小镇对话</span>
+          <span class="map-modal-hint hide-sm">点击任务节点查看详情 · 点击团队成员返回工作室对话</span>
         </div>
 
         <div class="map-modal-controls">
-          <div class="kind-switch" role="tablist" aria-label="战略图谱视图切换">
+          <div class="kind-switch" role="tablist" aria-label="战略视图切换">
             <button
               type="button"
               role="tab"
@@ -136,7 +136,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
               :aria-selected="kind === 'territory'"
               @click="kind = 'territory'"
             >
-              🗺️ 疆域沙盘
+              🗺️ 疆域图
             </button>
             <button
               type="button"
@@ -174,8 +174,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
           <button
             type="button"
             class="head-btn close-btn"
-            aria-label="返回像素小镇"
-            title="返回小镇 (Esc)"
+            aria-label="返回工作室"
+            title="返回工作室 (Esc)"
             @click="emit('close')"
           >
             <Icon name="close" :size="15" />
@@ -245,8 +245,11 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   display: grid;
   place-items: center;
   padding: 20px;
-  background: rgba(20, 16, 28, 0.56);
-  backdrop-filter: blur(6px);
+  background: rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(10px);
+}
+.town-map-backdrop[data-town-theme="dark"] {
+  background: rgba(5, 8, 18, 0.64);
 }
 .town-map-backdrop.fullscreen {
   padding: 0;
@@ -259,11 +262,18 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  border: 1px solid rgba(168, 128, 86, 0.36);
-  border-radius: 16px;
-  background: var(--surface, #fffaf0);
-  color: var(--text, #2a1d28);
-  box-shadow: 0 24px 64px rgba(18, 12, 26, 0.38);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.94);
+  color: #15181e;
+  box-shadow: 0 24px 68px rgba(15, 23, 42, 0.22), 0 4px 16px rgba(15, 23, 42, 0.06);
+  backdrop-filter: blur(22px) saturate(160%);
+}
+[data-town-theme="dark"] .town-map-modal {
+  border-color: rgba(148, 174, 240, 0.18);
+  background: rgba(18, 24, 41, 0.94);
+  color: #eef2ff;
+  box-shadow: 0 28px 72px rgba(2, 5, 14, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 .town-map-modal.fullscreen {
   width: 100%;
@@ -273,7 +283,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
 }
 .town-map-modal.is-star {
   background: #070b16;
-  border-color: rgba(130, 162, 224, 0.28);
+  border-color: rgba(130, 162, 224, 0.22);
 }
 .map-modal-head {
   display: flex;
@@ -281,17 +291,17 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   justify-content: space-between;
   gap: 12px;
   flex: none;
-  min-height: 46px;
-  padding: 6px 12px 6px 16px;
-  border-bottom: 1px solid rgba(168, 128, 86, 0.24);
-  background: rgba(255, 250, 240, 0.92);
-  color: #2a1d28;
+  min-height: 48px;
+  padding: 6px 14px 6px 18px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(248, 250, 252, 0.86);
+  color: #15181e;
 }
 .town-map-modal.is-star .map-modal-head,
 [data-town-theme="dark"] .map-modal-head {
-  background: rgba(22, 19, 32, 0.92);
-  border-bottom-color: rgba(214, 174, 122, 0.18);
-  color: #f6ead4;
+  background: rgba(14, 19, 34, 0.9);
+  border-bottom-color: rgba(148, 174, 240, 0.14);
+  color: #eef2ff;
 }
 .map-modal-title {
   display: flex;
@@ -303,16 +313,16 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   margin: 0;
   font-size: 14px;
   font-weight: 700;
-  letter-spacing: 0.01em;
+  letter-spacing: -0.01em;
 }
 .map-modal-hint {
   font-size: 11.5px;
-  color: #7c6452;
+  color: #64748b;
   white-space: nowrap;
 }
 .town-map-modal.is-star .map-modal-hint,
 [data-town-theme="dark"] .map-modal-hint {
-  color: rgba(235, 222, 200, 0.62);
+  color: #94a3c4;
 }
 .map-modal-controls {
   display: flex;
@@ -325,41 +335,41 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border: 1px solid rgba(168, 128, 86, 0.28);
+  border: 1px solid rgba(15, 23, 42, 0.09);
   border-radius: 999px;
-  background: rgba(243, 227, 198, 0.48);
+  background: rgba(15, 23, 42, 0.05);
 }
 .town-map-modal.is-star .kind-switch,
 [data-town-theme="dark"] .kind-switch {
-  border-color: rgba(214, 174, 122, 0.22);
-  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(148, 174, 240, 0.16);
+  background: rgba(255, 255, 255, 0.05);
 }
 .kind-pill {
   min-height: 26px;
-  padding: 0 10px;
+  padding: 0 11px;
   border: 0;
   border-radius: 999px;
   background: transparent;
   color: inherit;
   font-size: 12px;
   font-weight: 600;
-  opacity: 0.78;
-  transition: background 0.15s ease, opacity 0.15s ease;
+  opacity: 0.74;
+  transition: background 0.15s ease, opacity 0.15s ease, color 0.15s ease;
 }
 .kind-pill:hover {
   opacity: 1;
 }
 .kind-pill.active {
   opacity: 1;
-  background: #fff;
-  color: #2a1d28;
-  box-shadow: 0 1px 4px rgba(42, 29, 40, 0.12);
+  background: #ffffff;
+  color: #1c4cbc;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
 }
 .town-map-modal.is-star .kind-pill.active,
 [data-town-theme="dark"] .kind-pill.active {
-  background: rgba(255, 217, 114, 0.18);
-  color: #ffe399;
-  box-shadow: inset 0 0 0 1px rgba(255, 217, 114, 0.32);
+  background: rgba(122, 162, 255, 0.2);
+  color: #dce7ff;
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.34);
 }
 .head-btn {
   display: inline-flex;
@@ -369,26 +379,29 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   min-width: 30px;
   height: 30px;
   min-height: 30px;
-  padding: 0 8px;
-  border: 1px solid rgba(168, 128, 86, 0.28);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.7);
-  color: inherit;
+  padding: 0 9px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.8);
+  color: #334155;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
 }
 .head-btn:hover {
-  background: rgba(255, 243, 214, 0.92);
+  background: #ffffff;
+  border-color: rgba(40, 96, 225, 0.3);
+  color: #15181e;
 }
 .town-map-modal.is-star .head-btn,
 [data-town-theme="dark"] .head-btn {
-  border-color: rgba(214, 174, 122, 0.22);
-  background: rgba(255, 255, 255, 0.06);
-  color: #f6ead4;
+  border-color: rgba(148, 174, 240, 0.18);
+  background: rgba(255, 255, 255, 0.05);
+  color: #cbd5f0;
 }
 .town-map-modal.is-star .head-btn:hover,
 [data-town-theme="dark"] .head-btn:hover {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(148, 174, 240, 0.14);
+  color: #ffffff;
 }
 .close-btn {
   padding: 0;

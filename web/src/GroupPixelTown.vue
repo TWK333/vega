@@ -3,6 +3,7 @@ import {
   computed,
   defineVaporAsyncComponent,
   inject,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -11,26 +12,28 @@ import {
 } from "vue";
 import Icon from "./Icon.vue";
 import { theme } from "./theme.js";
-import { TOWN_MAP } from "../../shared/town-map";
+import {
+  OFFICE_ENGINE_STYLES,
+  OFFICE_ENGINE_STYLE_META,
+  generateOfficeLayout,
+} from "../../shared/office-layout";
 import { TOWN_RESIDENTS, pickResidentLine } from "../../shared/town-residents";
 import { dayPhaseForHour } from "../../shared/town-types";
-import { renderChibiSprite, blitChibiToCanvas } from "./chibi-renderer.js";
+import { resolveTownAvatar } from "./chibi-locomotion.js";
+import { groupMapUserKey } from "./group-map-pref.js";
 import {
-  getLocomotionPose,
-  createPoseScratch,
-  blendLocomotionWithClip,
-  pickQuirkyClip,
-  resolveTownAvatar,
-} from "./chibi-locomotion.js";
-import { createTownEngine } from "./town-engine.js";
+  DEFAULT_OFFICE_STYLE,
+  createOfficeStyleController,
+  normalizeOfficeStyle,
+} from "./town-stage-pref.js";
 import {
+  OFFICE_CAMERA_PRESETS,
   RESIDENT_MODE_OPTIONS,
   VIVIDNESS_OPTIONS,
+  formatOfficeFloorplanLabel,
   formatTownHour,
   getDayPhaseInfo,
   getWeatherInfo,
-  getZoneLabel,
-  loadTownAtlas,
 } from "./town-ui.js";
 import { needsAttention } from "./task-status";
 import { taskDisplayTitle } from "./conversation.js";
@@ -48,6 +51,7 @@ const props = defineProps({
   user: Object,
   group: Object,
   groupId: String,
+  officeStyle: { type: String, default: "" },
   workMembers: { type: Array, default: () => [] },
   workLoading: Boolean,
   messages: { type: Array, default: () => [] },
@@ -62,6 +66,7 @@ const props = defineProps({
 
 const emit = defineEmits([
   "switch-classic",
+  "update:office-style",
   "open-panel",
   "open-task",
   "open-employee",
@@ -73,14 +78,27 @@ const emit = defineEmits([
 
 const openNavigation = inject("openNavigation", null);
 
-const canvasEl = ref(null);
 const stageEl = ref(null);
+const stageHost3d = ref(null);
+const stageCanvas = ref(null);
 const loading = ref(true);
+const switchingStyle = ref(false);
 const loadError = ref("");
 
-// Low-frequency UI state (NEVER 60fps Canvas coordinates!)
+// Per-user office render style ("3d" | "25d" | "pixel", default "3d")
+const officeStylePref = createOfficeStyleController(props.user);
+const initialStyle = normalizeOfficeStyle(props.officeStyle, null) || officeStylePref.getStyle();
+const requestedStyle = ref(initialStyle);
+const activeEngineStyle = ref(initialStyle);
+const webglUnavailable = ref(false);
+
+// Per-group floorplan seed & shared deterministic OfficeLayout
+const layoutSeed = ref(0);
+const randomizingLayout = ref(false);
+const activePreset = ref("overview");
+
+// Low-frequency UI state (NEVER 60fps Canvas/WebGL coordinates!)
 const snapshot = shallowRef(null);
-const atlasData = shallowRef(null);
 const npcs = shallowRef([]);
 const trophies = shallowRef([]);
 const sideQuests = shallowRef([]);
@@ -100,7 +118,7 @@ const residentMode = ref("auto"); // "auto" | "all" | "off"
 const budgetInfo = shallowRef(null);
 const savingSettings = ref(false);
 
-// Minimal HUD popovers & Quick-Dispatch Bar
+// Minimal Glass HUD popovers & Quick-Dispatch Bar
 const alertPopoverOpen = ref(false);
 const settingsPopoverOpen = ref(false);
 const quickDraft = ref("");
@@ -117,18 +135,48 @@ const boardInitialAssignees = ref([]);
 const boardInitialPrompt = ref("");
 const tavernInitialTab = ref("topic");
 
+function computeDeskTier(count) {
+  const n = Number.isFinite(Number(count)) ? Math.max(1, Math.floor(Number(count))) : 4;
+  return Math.max(4, Math.min(12, Math.ceil(n / 2) * 2));
+}
+
+const layoutCitizenCount = computed(() => {
+  const snapCount = Array.isArray(npcs.value) ? npcs.value.length : 0;
+  const groupCount = Array.isArray(props.group?.employees) ? props.group.employees.length : 0;
+  return Math.max(1, snapCount || groupCount || 4);
+});
+
+const currentLayout = shallowRef(
+  generateOfficeLayout(props.groupId || "default-group", layoutSeed.value, layoutCitizenCount.value),
+);
+
 let engine = null;
+let mountToken = 0;
 let disposed = false;
 let clockTimer = 0;
 let lastServerClockSyncAt = Date.now();
 let lastServerTownHour = 10;
+let webglFallbackNotified = false;
 
-const groupName = computed(() => props.group?.name || snapshot.value?.groupName || "织星佣兵镇");
+const groupName = computed(() => props.group?.name || snapshot.value?.groupName || "织星工作室");
 const phaseInfo = computed(() => getDayPhaseInfo(dayPhase.value));
 const weatherInfo = computed(() => getWeatherInfo(weather.value));
 const clockText = computed(() => formatTownHour(townHour.value));
+const floorplanLabel = computed(() => formatOfficeFloorplanLabel(currentLayout.value));
+const floorplanTooltip = computed(() => {
+  const l = currentLayout.value;
+  if (!l) return "点击更换本群专属户型";
+  const prefix = `${l.theme?.label || ""}（${l.theme?.subtitle || ""}） · ${l.archetypeLabel || ""}（${l.archetypeDesc || ""}）`;
+  return props.readonly ? `${prefix} · 只读模式` : `${prefix} · 点击随机切换本群专属户型`;
+});
 const residentModeDesc = computed(
   () => RESIDENT_MODE_OPTIONS.find((opt) => opt.id === residentMode.value)?.desc || "",
+);
+const styleOptions = computed(() =>
+  OFFICE_ENGINE_STYLES.map((id) => ({
+    ...OFFICE_ENGINE_STYLE_META[id],
+    unavailable: id === "3d" && webglUnavailable.value,
+  })),
 );
 
 const mergedEmployees = computed(() => {
@@ -169,7 +217,13 @@ const runningCount = computed(() =>
     (n) =>
       n.priority === "task_running" ||
       n.priority === "task_attention" ||
-      Boolean(n.task && (n.task.status === "running" || n.task.status === "recovering" || n.task.status === "queued" || n.task.needsAttention)),
+      Boolean(
+        n.task &&
+          (n.task.status === "running" ||
+            n.task.status === "recovering" ||
+            n.task.status === "queued" ||
+            n.task.needsAttention),
+      ),
   ).length,
 );
 
@@ -184,7 +238,7 @@ const urgentItems = computed(() => {
         list.push({
           taskId: task.id,
           employeeId: member.id,
-          employeeName: member.name || "市民",
+          employeeName: member.name || "成员",
           employeeAvatar: member.avatar || "",
           title: taskDisplayTitle(task),
           status: task.status,
@@ -215,13 +269,46 @@ watch(
   },
 );
 
-const awaitingSideQuestCount = computed(() => (sideQuests.value || []).filter((q) => q.status === "awaiting_choice").length);
+const awaitingSideQuestCount = computed(
+  () => (sideQuests.value || []).filter((q) => q.status === "awaiting_choice").length,
+);
 
 const budgetPercent = computed(() => {
   const b = budgetInfo.value;
   if (!b || !b.dailyCap) return 0;
   return Math.min(100, Math.round((b.usedTokens / b.dailyCap) * 100));
 });
+
+function syncLayout(groupId, seed, citizenCount, { pushToEngine = true } = {}) {
+  const safeGid = String(groupId || props.groupId || "default-group").trim() || "default-group";
+  const safeSeed = Number.isFinite(Number(seed)) ? Math.trunc(Number(seed)) : 0;
+  const safeCount = Math.max(1, Number.isFinite(Number(citizenCount)) ? Math.floor(Number(citizenCount)) : 4);
+  const cur = currentLayout.value;
+  const sameLayout =
+    cur &&
+    cur.groupId === safeGid &&
+    cur.layoutSeed === safeSeed &&
+    (cur.desks?.length || 0) === computeDeskTier(safeCount);
+  if (sameLayout) return cur;
+
+  const next = generateOfficeLayout(safeGid, safeSeed, safeCount);
+  currentLayout.value = next;
+  if (pushToEngine && engine) {
+    engine.setLayout(next);
+  }
+  return next;
+}
+
+function patchCachedSnapshotSeed(seed) {
+  if (!snapshot.value || !Number.isFinite(seed)) return;
+  snapshot.value = {
+    ...snapshot.value,
+    town: {
+      ...(snapshot.value.town || {}),
+      layoutSeed: seed,
+    },
+  };
+}
 
 function syncClockAnchor(hour, day, phase, cycleMs) {
   if (typeof hour === "number" && Number.isFinite(hour)) {
@@ -257,6 +344,9 @@ function applySnapshotData(snap) {
     weather.value = snap.town.weather || "partly_cloudy";
     vividness.value = snap.town.vividness || "vivid";
     residentMode.value = resolveResidentModeFromTown(snap.town);
+    if (typeof snap.town.layoutSeed === "number" && Number.isFinite(snap.town.layoutSeed)) {
+      layoutSeed.value = Math.trunc(snap.town.layoutSeed);
+    }
     activeWorldEvent.value = snap.town.activeEvent || null;
     budgetInfo.value = snap.town.budget || null;
   }
@@ -266,6 +356,8 @@ function applySnapshotData(snap) {
   tavernTopics.value = Array.isArray(snap.tavernTopics) ? snap.tavernTopics : [];
   latestChronicle.value = snap.latestChronicle || null;
   unreadChronicle.value = Boolean(snap.unreadChronicle);
+
+  syncLayout(snap.groupId || props.groupId, layoutSeed.value, layoutCitizenCount.value, { pushToEngine: true });
   engine?.setResidentMode(residentMode.value);
   engine?.applySnapshot(snap);
 }
@@ -279,7 +371,7 @@ async function fetchSnapshot() {
     if (disposed || !snap) return;
     applySnapshotData(snap);
   } catch (e) {
-    if (!disposed) loadError.value = e?.message || "加载小镇状态失败";
+    if (!disposed) loadError.value = e?.message || "加载工作室状态失败";
   } finally {
     if (!disposed) loading.value = false;
   }
@@ -360,45 +452,41 @@ function openTrophyShelf() {
   activeModal.value = "trophy";
 }
 
-function handleBuildingSelect(b) {
-  if (!b) return;
-  if (b.id === "guild_hall" || b.action === "open_territory") {
-    openTownMap("territory");
-    return;
-  }
-  if (b.id === "library" || b.action === "open_star_map" || b.action === "open_library") {
-    openTownMap("star");
-    return;
-  }
-  switch (b.action) {
-    case "open_board":
-    case "open_workshop":
-      openBoard({ track: "gold" });
-      break;
-    case "open_expedition":
-      if (!mergedEmployees.value.length && !props.readonly) {
-        emit("open-panel");
-      } else {
-        openBoard({ track: "side" });
-      }
-      break;
-    case "open_tavern":
+function applyCameraPreset(presetId) {
+  activePreset.value = presetId || "overview";
+  engine?.flyToPreset(activePreset.value);
+}
+
+function handleZoneSelect(zoneObj) {
+  if (!zoneObj) return;
+  switch (zoneObj.action) {
+    case "territory_map":
+      openTownMap("territory");
+      return;
+    case "star_map":
+      openTownMap("star");
+      return;
+    case "tavern":
       openTavern("topic");
-      break;
-    case "open_trophies":
+      return;
+    case "board":
+    case "desks":
+      openBoard({ track: "gold" });
+      return;
+    case "trophies":
       openTrophyShelf();
-      break;
-    case "open_summon":
-      emit("open-panel");
-      break;
+      return;
+    case "lounge":
+      applyCameraPreset("lounge");
+      return;
     default:
-      if (b.zone) engine?.flyToZone(b.zone);
-      break;
+      if (zoneObj.zone) engine?.flyToZone(zoneObj.zone);
   }
 }
 
 function handleResidentSelect(actor) {
   const id = actor?.id || "";
+  if (id) engine?.flyToNpc(id);
   if (id === "resident:guild_maid") openBoard({ track: "gold" });
   else if (id === "resident:tavern_keeper") openTavern("topic");
   else if (id === "resident:postman") openChronicle();
@@ -458,9 +546,9 @@ async function submitQuickDispatch() {
     quickDraft.value = "";
     emit("refresh-group");
     emit("refresh-work");
-    emit("notice", targetEmployeeIds.length ? "委托已直派给指定市民" : "委托已钉上公告板，市民正自动接单");
+    emit("notice", targetEmployeeIds.length ? "任务已直派给指定同事" : "任务已发往看板，团队正自动认领");
   } catch (e) {
-    emit("error", e?.message || "发布委托失败");
+    emit("error", e?.message || "发布任务失败");
   } finally {
     quickPosting.value = false;
   }
@@ -474,51 +562,169 @@ function onQuickKeydown(event) {
   }
 }
 
-async function mountTownEngine() {
-  if (disposed || !canvasEl.value || engine) return;
-  const atlas = await loadTownAtlas();
-  if (disposed || !canvasEl.value) return;
-  if (atlas?.data) atlasData.value = atlas.data;
+function destroyEngine() {
+  if (engine) {
+    try {
+      engine.destroy();
+    } catch {}
+    engine = null;
+  }
+}
 
-  engine = createTownEngine(canvasEl.value, {
-    mapSpec: TOWN_MAP,
-    atlasImage: atlas?.image || null,
-    atlasData: atlas?.data || null,
-    atlasUrl: atlas?.url || "/town/town-atlas.png",
-    renderChibiSprite,
-    blitChibiToCanvas,
-    getLocomotionPose,
-    createPoseScratch,
-    blendLocomotionWithClip,
-    pickQuirkyClip,
-    resolveTownAvatar,
-    residents: TOWN_RESIDENTS,
-    pickResidentLine,
-    residentMode: residentMode.value,
-    callbacks: {
-      onSelectNpc(actor) {
-        if (actor?.id) openNpcDrawer(actor.id);
-      },
-      onSelectResident(actor) {
-        handleResidentSelect(actor);
-      },
-      onSelectBuilding(building) {
-        handleBuildingSelect(building);
-      },
-      onSelectTrophy(trophy) {
-        handleTrophySelect(trophy);
-      },
-      onClickAlertPointer(actor) {
-        handleAlertPointerClick(actor);
-      },
-      onViewportChange(summary) {
-        void reportViewport(summary);
-      },
-    },
-  });
+const engineCallbacks = {
+  onSelectNpc(actor) {
+    if (actor?.id) openNpcDrawer(actor.id);
+  },
+  onSelectResident(actor) {
+    handleResidentSelect(actor);
+  },
+  onSelectZone(zoneObj) {
+    handleZoneSelect(zoneObj);
+  },
+  onSelectTrophy(trophy) {
+    handleTrophySelect(trophy);
+  },
+  onClickAlertPointer(actor) {
+    handleAlertPointerClick(actor);
+  },
+  onViewportChange(summary) {
+    void reportViewport(summary);
+  },
+};
 
-  if (snapshot.value) {
-    engine.applySnapshot(snapshot.value);
+async function mountOfficeEngine(targetStyle) {
+  if (disposed) return;
+  const token = ++mountToken;
+  let desired = normalizeOfficeStyle(targetStyle, DEFAULT_OFFICE_STYLE);
+
+  destroyEngine();
+  switchingStyle.value = true;
+
+  try {
+    let factory = null;
+    let resolved = desired;
+
+    if (desired === "3d") {
+      const mod3d = await import("./office-engine-3d.js");
+      if (disposed || token !== mountToken) return;
+      if (typeof mod3d.isWebGLAvailable === "function" && !mod3d.isWebGLAvailable()) {
+        webglUnavailable.value = true;
+        resolved = "25d";
+        if (!webglFallbackNotified) {
+          webglFallbackNotified = true;
+          emit("notice", "当前浏览器不支持 WebGL，已平滑切换为 2.5D 等距工作室视图");
+        }
+      } else {
+        factory = mod3d.createOfficeEngine3D;
+      }
+    }
+
+    if (resolved === "25d") {
+      const { createOfficeEngine25D } = await import("./office-engine-25d.js");
+      if (disposed || token !== mountToken) return;
+      factory = createOfficeEngine25D;
+    } else if (resolved === "pixel") {
+      const { createOfficeEnginePixel } = await import("./office-engine-pixel.js");
+      if (disposed || token !== mountToken) return;
+      factory = createOfficeEnginePixel;
+    }
+
+    activeEngineStyle.value = resolved;
+    await nextTick();
+    if (disposed || token !== mountToken || !factory) return;
+
+    const layout = syncLayout(props.groupId, layoutSeed.value, layoutCitizenCount.value, { pushToEngine: false });
+    const options = {
+      layout,
+      groupId: props.groupId || layout.groupId,
+      layoutSeed: layoutSeed.value,
+      citizenCount: layoutCitizenCount.value,
+      residentMode: residentMode.value,
+      showResidents: residentMode.value !== "off",
+      residents: TOWN_RESIDENTS,
+      pickResidentLine,
+      resolveTownAvatar,
+      callbacks: engineCallbacks,
+    };
+
+    if (resolved === "3d") {
+      if (!stageHost3d.value) return;
+      try {
+        engine = factory(stageHost3d.value, options);
+      } catch {
+        // Runtime WebGL context creation failure -> seamless fallback to 2.5D
+        webglUnavailable.value = true;
+        if (!webglFallbackNotified) {
+          webglFallbackNotified = true;
+          emit("notice", "3D 渲染上下文初始化受限，已自动回退至 2.5D 视图");
+        }
+        if (token === mountToken && !disposed) {
+          await mountOfficeEngine("25d");
+        }
+        return;
+      }
+    } else {
+      if (!stageCanvas.value) return;
+      engine = factory(stageCanvas.value, options);
+    }
+
+    if (disposed || token !== mountToken) {
+      destroyEngine();
+      return;
+    }
+
+    activePreset.value = "overview";
+    engine.setResidentMode(residentMode.value);
+    if (snapshot.value) {
+      engine.applySnapshot(snapshot.value);
+    }
+    if (selectedNpcId.value) {
+      engine.setSelectedNpcId(selectedNpcId.value);
+      engine.setFocusedNpcId(selectedNpcId.value);
+    }
+    engine.resize();
+    if (!props.active) {
+      engine.pause();
+    }
+  } catch (e) {
+    if (!disposed && token === mountToken) {
+      loadError.value = e?.message || "工作室视图引擎初始化失败";
+    }
+  } finally {
+    if (!disposed && token === mountToken) {
+      switchingStyle.value = false;
+    }
+  }
+}
+
+function selectOfficeStyle(style) {
+  const normalized = officeStylePref.selectStyle(style, props.user);
+  requestedStyle.value = normalized;
+  emit("update:office-style", normalized);
+  if (normalized === activeEngineStyle.value && engine) return;
+  void mountOfficeEngine(normalized);
+}
+
+async function randomizeFloorplan() {
+  if (props.readonly || randomizingLayout.value || !props.api || !props.groupId) return;
+  randomizingLayout.value = true;
+  try {
+    const res = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/settings`, "PATCH", {
+      randomizeLayout: true,
+    });
+    if (disposed) return;
+    if (typeof res?.layoutSeed === "number" && Number.isFinite(res.layoutSeed)) {
+      const nextSeed = Math.trunc(res.layoutSeed);
+      layoutSeed.value = nextSeed;
+      patchCachedSnapshotSeed(nextSeed);
+      const nextLayout = syncLayout(props.groupId, nextSeed, layoutCitizenCount.value, { pushToEngine: true });
+      activePreset.value = "overview";
+      emit("notice", `已切换为「${formatOfficeFloorplanLabel(nextLayout)}」专属户型`);
+    }
+  } catch (e) {
+    emit("error", e?.message || "更换户型失败");
+  } finally {
+    if (!disposed) randomizingLayout.value = false;
   }
 }
 
@@ -540,11 +746,16 @@ async function updateTownSetting(patch) {
       if (res.vividness) vividness.value = res.vividness;
       residentMode.value = resolveResidentModeFromTown(res);
       engine?.setResidentMode(residentMode.value);
+      if (typeof res.layoutSeed === "number" && Number.isFinite(res.layoutSeed)) {
+        layoutSeed.value = Math.trunc(res.layoutSeed);
+        patchCachedSnapshotSeed(layoutSeed.value);
+        syncLayout(props.groupId, layoutSeed.value, layoutCitizenCount.value, { pushToEngine: true });
+      }
       if (res.budget) budgetInfo.value = res.budget;
     }
-    emit("notice", "小镇设置已更新");
+    emit("notice", "工作室设置已更新");
   } catch (e) {
-    emit("error", e?.message || "更新小镇设置失败");
+    emit("error", e?.message || "更新工作室设置失败");
   } finally {
     savingSettings.value = false;
   }
@@ -552,6 +763,7 @@ async function updateTownSetting(patch) {
 
 function resetTownCamera() {
   settingsPopoverOpen.value = false;
+  activePreset.value = "overview";
   engine?.resetCamera(true);
 }
 
@@ -601,7 +813,7 @@ function upsertTavernTopic(topic) {
   tavernTopics.value = [topic, ...(tavernTopics.value || []).filter((t) => t.id !== topic.id)].slice(0, 12);
 }
 
-// Live SSE Town Event Handler
+// Live SSE Town Event Handler (ZERO reconnect when switching 3D / 2.5D / Pixel!)
 watch(() => props.townEvent, (ev) => {
   if (!ev) return;
   const gid = ev.data?.groupId || ev.groupId;
@@ -655,9 +867,23 @@ watch(() => props.townEvent, (ev) => {
   }
 
   if (ev.type === "town_event" && ev.data) {
-    activeWorldEvent.value = ev.data.event || null;
+    if ("event" in ev.data) {
+      activeWorldEvent.value = ev.data.event || null;
+    }
     if (ev.data.weather) weather.value = ev.data.weather;
     syncClockAnchor(ev.data.townHour, ev.data.townDay, ev.data.dayPhase);
+    if (typeof ev.data.layoutSeed === "number" && Number.isFinite(ev.data.layoutSeed)) {
+      const incomingSeed = Math.trunc(ev.data.layoutSeed);
+      if (incomingSeed !== layoutSeed.value) {
+        layoutSeed.value = incomingSeed;
+        patchCachedSnapshotSeed(incomingSeed);
+        const syncedLayout = syncLayout(props.groupId, incomingSeed, layoutCitizenCount.value, { pushToEngine: true });
+        activePreset.value = "overview";
+        if (!randomizingLayout.value) {
+          emit("notice", `已切换为「${formatOfficeFloorplanLabel(syncedLayout)}」专属户型`);
+        }
+      }
+    }
     engine?.applyEvent(ev);
     if (ev.data.event?.effect === "fireworks") engine?.triggerFireworks();
     else if (ev.data.event?.effect === "confetti") engine?.triggerConfetti();
@@ -683,11 +909,34 @@ watch(() => props.townEvent, (ev) => {
   }
 });
 
-watch(() => props.groupId, () => {
+watch(() => props.officeStyle, (nextPropStyle) => {
+  const normalized = normalizeOfficeStyle(nextPropStyle, null);
+  if (!normalized || normalized === requestedStyle.value) return;
+  requestedStyle.value = normalized;
+  officeStylePref.selectStyle(normalized, props.user);
+  if (normalized !== activeEngineStyle.value || !engine) {
+    void mountOfficeEngine(normalized);
+  }
+});
+
+watch(() => groupMapUserKey(props.user), () => {
+  if (normalizeOfficeStyle(props.officeStyle, null)) return;
+  const synced = officeStylePref.syncUser(props.user);
+  if (synced !== requestedStyle.value) {
+    requestedStyle.value = synced;
+    void mountOfficeEngine(synced);
+  }
+});
+
+watch(() => props.groupId, (gid) => {
   selectedNpcId.value = "";
   activeModal.value = "";
   quickDraft.value = "";
   latestBoardReactions.value = null;
+  activePreset.value = "overview";
+  snapshot.value = null;
+  layoutSeed.value = 0;
+  syncLayout(gid, 0, layoutCitizenCount.value, { pushToEngine: true });
   void fetchSnapshot();
 });
 
@@ -721,66 +970,94 @@ function closePopoversOnOutside(e) {
 
 onMounted(() => {
   void fetchSnapshot();
-  void mountTownEngine();
+  void mountOfficeEngine(requestedStyle.value);
   clockTimer = setInterval(tickLocalClock, 5000);
   document.addEventListener("pointerdown", closePopoversOnOutside);
 });
 
 onBeforeUnmount(() => {
   disposed = true;
+  mountToken++;
   clearInterval(clockTimer);
   document.removeEventListener("pointerdown", closePopoversOnOutside);
   void reportViewport({ hidden: true, mode: "classic" });
-  engine?.destroy();
-  engine = null;
+  destroyEngine();
 });
 </script>
 
 <template>
   <section
     ref="stageEl"
-    class="pixel-town-stage"
+    class="office-stage"
     :data-town-theme="theme === 'ink-dark' ? 'dark' : 'light'"
-    aria-label="织星佣兵镇全屏像素小镇"
+    :data-office-style="activeEngineStyle"
+    aria-label="织星工作室多视角实时空间"
   >
-    <!-- Pure Canvas 2D 6-Layer Living World -->
-    <canvas ref="canvasEl" class="town-canvas"></canvas>
+    <!-- Dedicated 3D WebGL Host Container -->
+    <div
+      v-show="activeEngineStyle === '3d'"
+      ref="stageHost3d"
+      class="stage-surface stage-host-3d"
+    ></div>
 
-    <!-- Loading veil -->
-    <div v-if="loading && !snapshot" class="town-loading-pill" role="status">
+    <!-- Dedicated 2.5D Vector & Flat Pixel Canvas -->
+    <canvas
+      v-show="activeEngineStyle !== '3d'"
+      ref="stageCanvas"
+      class="stage-surface stage-canvas"
+      :class="{ 'is-pixel': activeEngineStyle === 'pixel' }"
+    ></canvas>
+
+    <!-- Loading / Style Switch Pill -->
+    <div v-if="(loading && !snapshot) || switchingStyle" class="stage-loading-pill" role="status">
       <span class="spinner" aria-hidden="true"></span>
-      <span>正在步入 {{ groupName }}…</span>
+      <span>{{ switchingStyle && snapshot ? `切换至 ${OFFICE_ENGINE_STYLE_META[requestedStyle]?.shortLabel || "工作室"} 视角…` : `正在步入 ${groupName}…` }}</span>
     </div>
 
-    <p v-if="loadError" class="town-error-toast" role="alert">
+    <p v-if="loadError" class="stage-error-toast" role="alert">
       <span>{{ loadError }}</span>
       <button type="button" class="mini-close" @click="loadError = ''">×</button>
     </p>
 
-    <!-- TOP-LEFT HUD: Ultra-light single-line glass/wood pill (~34px tall) -->
+    <!-- TOP-LEFT GLASS HUD: Studio Plaque + Per-Group Floorplan Randomizer -->
     <div class="hud-corner hud-tl">
-      <div
-        class="town-pill town-status-pill"
-        :title="`镇历第 ${townDay} 日 · ${phaseInfo.label} · ${weatherInfo.label}`"
-      >
-        <button
-          v-if="openNavigation"
-          type="button"
-          class="mobile-nav-btn"
-          data-nav-trigger
-          aria-label="打开导航"
-          @click="openNavigation"
+      <div class="tl-row">
+        <div
+          class="glass-pill studio-status-pill"
+          :title="`第 ${townDay} 日 · ${phaseInfo.label} · ${weatherInfo.label}`"
         >
-          <Icon name="menu" :size="14" />
+          <button
+            v-if="openNavigation"
+            type="button"
+            class="mobile-nav-btn"
+            data-nav-trigger
+            aria-label="打开导航"
+            @click="openNavigation"
+          >
+            <Icon name="menu" :size="14" />
+          </button>
+          <span class="plaque-star" aria-hidden="true">✦</span>
+          <span class="plaque-name truncate">{{ groupName }}</span>
+          <span class="plaque-sep" aria-hidden="true">·</span>
+          <span class="plaque-clock">{{ clockText }}</span>
+          <span class="plaque-weather">{{ weatherInfo.short }}</span>
+          <span v-if="runningCount > 0" class="active-task-chip" title="正在执行中的真实任务">
+            <span class="active-dot" aria-hidden="true"></span>
+            {{ runningCount }}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          class="glass-pill floorplan-pill"
+          :disabled="readonly || randomizingLayout"
+          :title="floorplanTooltip"
+          aria-label="更换本群专属户型"
+          @click="randomizeFloorplan"
+        >
+          <span class="dice-glyph" :class="{ spinning: randomizingLayout }" aria-hidden="true">🎲</span>
+          <span class="floorplan-text truncate">{{ floorplanLabel }}</span>
         </button>
-        <span class="plaque-star" aria-hidden="true">✦</span>
-        <span class="plaque-name truncate">{{ groupName }}</span>
-        <span class="plaque-sep" aria-hidden="true">·</span>
-        <span class="plaque-clock">{{ clockText }}</span>
-        <span class="plaque-weather">{{ weatherInfo.short }}</span>
-        <span v-if="runningCount > 0" class="active-task-chip" title="正在执行中的真实任务">
-          ⚒️ {{ runningCount }}
-        </span>
       </div>
 
       <div v-if="activeWorldEvent" class="world-event-pill" role="status">
@@ -790,13 +1067,46 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- TOP-RIGHT HUD: Minimal crisp icon pills (Urgent [!] ONLY when real tasks > 0, Chronicle, Settings) -->
+    <!-- TOP-RIGHT GLASS HUD: 3-Style Switcher, Camera Presets, Real-Only Urgent [!], Chronicle, Settings -->
     <div class="hud-corner hud-tr">
       <div class="hud-btn-group">
+        <!-- 3-Way Segmented Engine Switcher -->
+        <div class="glass-seg style-switcher" role="radiogroup" aria-label="工作室视觉引擎">
+          <button
+            v-for="opt in styleOptions"
+            :key="opt.id"
+            type="button"
+            class="seg-pill-btn"
+            :class="{ active: activeEngineStyle === opt.id }"
+            :aria-pressed="activeEngineStyle === opt.id"
+            :disabled="opt.unavailable"
+            :title="opt.unavailable ? '当前环境不支持 WebGL' : opt.desc"
+            @click="selectOfficeStyle(opt.id)"
+          >
+            {{ opt.shortLabel }}
+          </button>
+        </div>
+
+        <!-- Compact Camera Preset Pills (hidden on narrow < 1120px viewports) -->
+        <div class="glass-seg preset-switcher hide-narrow" role="group" aria-label="快捷镜头">
+          <button
+            v-for="preset in OFFICE_CAMERA_PRESETS"
+            :key="preset.id"
+            type="button"
+            class="seg-pill-btn preset-btn"
+            :class="{ active: activePreset === preset.id }"
+            :title="preset.title"
+            @click="applyCameraPreset(preset.id)"
+          >
+            {{ preset.label }}
+          </button>
+        </div>
+
+        <!-- Real-Task Urgent [!] Pill (ONLY when real waiting/approval tasks > 0) -->
         <div v-if="urgentItems.length > 0" class="popover-anchor">
           <button
             type="button"
-            class="town-pill urgent-pill"
+            class="glass-pill urgent-pill"
             :aria-expanded="alertPopoverOpen"
             title="等待你审批或支援的真实任务"
             @click="alertPopoverOpen = !alertPopoverOpen; settingsPopoverOpen = false"
@@ -808,7 +1118,7 @@ onBeforeUnmount(() => {
           <div v-if="alertPopoverOpen" class="hud-popover alert-popover" role="region" aria-label="待处理真实任务">
             <header class="pop-head">
               <strong>🚨 需要支援 ({{ urgentItems.length }})</strong>
-              <small>点击打开任务详情</small>
+              <small>点击直达任务详情</small>
             </header>
             <ul class="urgent-list">
               <li v-for="item in urgentItems" :key="item.employeeId + ':' + item.taskId">
@@ -825,10 +1135,11 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <!-- Morning Chronicle -->
         <button
           type="button"
-          class="town-pill news-pill"
-          title="翻阅《织星镇晨报》"
+          class="glass-pill news-pill"
+          title="翻阅《工作室晨报》"
           @click="openChronicle"
         >
           <span aria-hidden="true">📰</span>
@@ -836,27 +1147,28 @@ onBeforeUnmount(() => {
           <span v-if="unreadChronicle" class="unread-dot" aria-label="有未读晨报"></span>
         </button>
 
+        <!-- Settings Popover -->
         <div class="popover-anchor">
           <button
             type="button"
-            class="town-pill icon-only-pill"
+            class="glass-pill icon-only-pill"
             :class="{ active: settingsPopoverOpen }"
             :aria-expanded="settingsPopoverOpen"
-            aria-label="小镇设置"
-            title="小镇设置"
+            aria-label="工作室设置"
+            title="工作室设置"
             @click="settingsPopoverOpen = !settingsPopoverOpen; alertPopoverOpen = false"
           >
             <Icon name="settings" :size="15" />
           </button>
 
-          <div v-if="settingsPopoverOpen" class="hud-popover settings-popover" role="region" aria-label="小镇设置">
+          <div v-if="settingsPopoverOpen" class="hud-popover settings-popover" role="region" aria-label="工作室设置">
             <header class="pop-head">
-              <strong>⚙️ 小镇设置</strong>
-              <small>鲜活度 · 原住民 · 视图</small>
+              <strong>⚙️ 工作室设置</strong>
+              <small>活态 · 角色 · 视图</small>
             </header>
 
             <div class="setting-block">
-              <span class="setting-label">剧场鲜活度（离屏自动 0 Token）</span>
+              <span class="setting-label">空间活态剧场（离屏自动 0 Token）</span>
               <div class="tier-grid">
                 <button
                   v-for="opt in VIVIDNESS_OPTIONS"
@@ -887,8 +1199,8 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="setting-block">
-              <span class="setting-label">常驻原住民（老麦 / 星璃 / 阿羽）</span>
-              <div class="seg-row" role="radiogroup" aria-label="原住民显示模式">
+              <span class="setting-label">常驻角色（咖啡师老麦 / 助理星璃 / 信使阿羽）</span>
+              <div class="seg-row" role="radiogroup" aria-label="常驻角色显示模式">
                 <button
                   v-for="opt in RESIDENT_MODE_OPTIONS"
                   :key="opt.id"
@@ -911,7 +1223,7 @@ onBeforeUnmount(() => {
                 @click="settingsPopoverOpen = false; emit('open-panel')"
               >
                 <Icon name="users" :size="14" />
-                <span>群成员、公告与邀请市民</span>
+                <span>群成员、公告与邀请同事</span>
                 <Icon name="right" :size="13" class="row-trail" />
               </button>
               <button type="button" class="pop-action-row" @click="resetTownCamera">
@@ -933,7 +1245,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- BOTTOM-CENTER HUD: Single sleek floating Quick-Dispatch Bar (~420px max-width) -->
+    <!-- BOTTOM-CENTER GLASS HUD: Linear-Style Quick-Dispatch Bar + Subtle Micro-Chips -->
     <div class="hud-corner hud-bc">
       <form class="quick-dispatch-bar" @submit.prevent="submitQuickDispatch">
         <input
@@ -942,45 +1254,49 @@ onBeforeUnmount(() => {
           class="quick-input"
           :disabled="readonly || quickPosting"
           maxlength="2000"
-          :placeholder="readonly ? '只读模式 · 点击建筑或市民自由探索小镇' : '发布委托给小镇（回车自动分单，@指定市民）…'"
-          aria-label="快速发布委托给小镇"
+          :placeholder="readonly ? '只读模式 · 点击空间设施或同事自由探索工作室' : '发布任务给团队，回车自动分单，@指定同事…'"
+          aria-label="快速发布任务给团队"
           @keydown="onQuickKeydown"
         />
         <button
           v-if="!readonly && quickDraft.trim()"
           type="submit"
-          class="micro-icon-btn send-micro"
+          class="send-micro"
           :disabled="quickPosting"
-          aria-label="发送委托"
-          title="发送委托 (Enter)"
+          aria-label="发布任务"
+          title="发布任务 (Enter)"
         >
           <span v-if="quickPosting" class="spinner mini-spin" aria-hidden="true"></span>
           <Icon v-else name="send" :size="14" />
         </button>
-        <span class="bar-divider" aria-hidden="true"></span>
-        <button
-          type="button"
-          class="micro-icon-btn"
-          title="公会公告板 · 完整委托与微奇遇"
-          aria-label="打开公会公告板"
-          @click="openBoard({ track: 'gold' })"
-        >
+      </form>
+
+      <nav class="micro-chip-row" aria-label="工作室快捷入口">
+        <button type="button" class="micro-chip" @click="openBoard({ track: 'gold' })">
           <span aria-hidden="true">📋</span>
+          <span>看板</span>
           <span v-if="awaitingSideQuestCount > 0" class="micro-dot" aria-hidden="true"></span>
         </button>
-        <button
-          type="button"
-          class="micro-icon-btn"
-          title="星辉酒馆 · 话题圆桌与群聊日志"
-          aria-label="打开星辉酒馆"
-          @click="openTavern('topic')"
-        >
-          <span aria-hidden="true">🍺</span>
+        <button type="button" class="micro-chip" @click="openTavern('topic')">
+          <span aria-hidden="true">☕</span>
+          <span>茶水间</span>
         </button>
-      </form>
+        <button type="button" class="micro-chip" @click="openTownMap('territory')">
+          <span aria-hidden="true">🗺️</span>
+          <span>疆域图</span>
+        </button>
+        <button type="button" class="micro-chip" @click="openTownMap('star')">
+          <span aria-hidden="true">✨</span>
+          <span>星图</span>
+        </button>
+        <button type="button" class="micro-chip" @click="openTrophyShelf">
+          <span aria-hidden="true">🏆</span>
+          <span>纪念架</span>
+        </button>
+      </nav>
     </div>
 
-    <!-- OPTION C DIEGETIC LANDMARK MODAL: Guild Hall (Territory Map) & Observatory Library (Star Map) -->
+    <!-- STRATEGY ROOM & STAR WHITEBOARD MODAL -->
     <TownMapModal
       v-if="activeModal === 'map'"
       :api="api"
@@ -996,7 +1312,7 @@ onBeforeUnmount(() => {
       @refresh-work="emit('refresh-work')"
     />
 
-    <!-- 1v1 RPG NPC SLIDE-OVER DRAWER -->
+    <!-- 1v1 COLLEAGUE SLIDE-OVER DRAWER -->
     <TownNpcDrawer
       v-if="selectedNpc"
       :api="api"
@@ -1021,7 +1337,7 @@ onBeforeUnmount(() => {
       @error="emit('error', $event)"
     />
 
-    <!-- GUILD CORK BOARD MODAL -->
+    <!-- TASK BOARD & SIDE QUESTS MODAL -->
     <TownBoardModal
       v-if="activeModal === 'board'"
       :api="api"
@@ -1043,7 +1359,7 @@ onBeforeUnmount(() => {
       @notice="emit('notice', $event)"
     />
 
-    <!-- STARLIGHT TAVERN MODAL -->
+    <!-- COFFEE BAR LOUNGE & GROUP LOG MODAL -->
     <TownTavernModal
       v-if="activeModal === 'tavern'"
       :api="api"
@@ -1068,7 +1384,7 @@ onBeforeUnmount(() => {
       @notice="emit('notice', $event)"
     />
 
-    <!-- MORNING CHRONICLE GAZETTE MODAL -->
+    <!-- STUDIO MORNING CHRONICLE MODAL -->
     <TownChronicleModal
       v-if="activeModal === 'chronicle'"
       :api="api"
@@ -1081,7 +1397,7 @@ onBeforeUnmount(() => {
       @marked-read="unreadChronicle = false"
     />
 
-    <!-- WORK-TO-TOWN TROPHY SHELF MODAL -->
+    <!-- STUDIO TROPHY DISPLAY SHELF MODAL -->
     <TownTrophyModal
       v-if="activeModal === 'trophy'"
       :api="api"
@@ -1089,7 +1405,6 @@ onBeforeUnmount(() => {
       :trophies="trophies"
       :employees="mergedEmployees"
       :work-members="workMembers"
-      :atlas-data="atlasData"
       :readonly="readonly"
       @close="activeModal = ''"
       @open-task="activeModal = ''; emit('open-task', $event)"
@@ -1100,7 +1415,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.pixel-town-stage {
+.office-stage {
   position: relative;
   flex: 1;
   width: 100%;
@@ -1108,17 +1423,30 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  background: #437a3b;
+  background: #e6edf4;
   user-select: none;
 }
-.town-canvas {
+.office-stage[data-town-theme="dark"] {
+  background: #0d1321;
+}
+
+.stage-surface {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
-  image-rendering: pixelated;
   touch-action: none;
 }
-.town-loading-pill {
+.stage-host-3d {
+  overflow: hidden;
+}
+.stage-canvas.is-pixel {
+  image-rendering: pixelated;
+}
+
+/* Loading & Error Toasts */
+.stage-loading-pill {
   position: absolute;
   top: 50%;
   left: 50%;
@@ -1128,16 +1456,16 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 9px 16px;
-  border: 1px solid rgba(168, 128, 86, 0.36);
+  border: 1px solid rgba(15, 23, 42, 0.1);
   border-radius: 999px;
-  background: rgba(255, 250, 240, 0.9);
-  color: #2a1d28;
-  font-size: 13px;
+  background: rgba(255, 255, 255, 0.86);
+  color: #15181e;
+  font-size: 12.5px;
   font-weight: 600;
-  box-shadow: 0 8px 24px rgba(42, 29, 40, 0.16);
-  backdrop-filter: blur(12px);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.14);
+  backdrop-filter: blur(18px) saturate(160%);
 }
-.town-error-toast {
+.stage-error-toast {
   position: absolute;
   top: 58px;
   left: 50%;
@@ -1146,15 +1474,15 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
-  border: 1px solid rgba(196, 68, 68, 0.45);
+  padding: 6px 13px;
+  border: 1px solid rgba(220, 38, 38, 0.35);
   border-radius: 999px;
-  background: rgba(253, 236, 235, 0.94);
-  color: #9a3730;
+  background: rgba(254, 242, 242, 0.92);
+  color: #b91c1c;
   font-size: 12px;
   font-weight: 600;
-  box-shadow: 0 6px 18px rgba(154, 55, 48, 0.16);
-  backdrop-filter: blur(10px);
+  box-shadow: 0 8px 24px rgba(185, 28, 28, 0.15);
+  backdrop-filter: blur(16px);
 }
 .mini-close {
   border: 0;
@@ -1165,7 +1493,7 @@ onBeforeUnmount(() => {
   font-weight: 700;
 }
 
-/* Minimal Airy Translucent HUD Positioning (90%+ Pure Breathing Town) */
+/* Apple / Linear Translucent Glass HUD Layout */
 .hud-corner {
   position: absolute;
   z-index: 20;
@@ -1181,7 +1509,14 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
-  max-width: min(360px, calc(100vw - 160px));
+  max-width: min(520px, calc(100vw - 260px));
+}
+.tl-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 .hud-tr {
   top: 12px;
@@ -1195,11 +1530,15 @@ onBeforeUnmount(() => {
   left: 50%;
   bottom: 14px;
   transform: translateX(-50%);
-  width: min(420px, calc(100% - 24px));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  width: min(460px, calc(100% - 24px));
 }
 
-/* Shared Refined 1px Translucent Glass/Wood Pill */
-.town-pill {
+/* Shared Glass Pill & Segmented Control */
+.glass-pill {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -1207,28 +1546,72 @@ onBeforeUnmount(() => {
   height: 34px;
   min-height: 34px;
   padding: 0 12px;
-  border: 1px solid rgba(168, 128, 86, 0.34);
+  border: 1px solid rgba(15, 23, 42, 0.1);
   border-radius: 999px;
-  background: rgba(255, 250, 240, 0.86);
-  color: #2f2228;
+  background: rgba(255, 255, 255, 0.78);
+  color: #15181e;
   font-size: 12.5px;
   font-weight: 600;
-  box-shadow: 0 4px 16px rgba(42, 29, 40, 0.12);
-  backdrop-filter: blur(12px);
-  transition: background 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+  backdrop-filter: blur(18px) saturate(160%);
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.14s ease, box-shadow 0.15s ease;
 }
-button.town-pill:hover {
-  background: rgba(255, 252, 245, 0.96);
-  border-color: rgba(168, 128, 86, 0.56);
+button.glass-pill:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(40, 96, 225, 0.28);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.11);
   transform: translateY(-1px);
 }
-button.town-pill.active {
-  background: rgba(255, 242, 206, 0.95);
-  border-color: rgba(199, 143, 82, 0.72);
+button.glass-pill.active {
+  background: rgba(235, 241, 255, 0.94);
+  border-color: rgba(40, 96, 225, 0.42);
+  color: #1c4cbc;
 }
 
-/* Top-Left Status Pill */
-.town-status-pill {
+.glass-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 34px;
+  padding: 3px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.76);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+  backdrop-filter: blur(18px) saturate(160%);
+}
+.seg-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #525b6d;
+  font-size: 12px;
+  font-weight: 600;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.seg-pill-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.05);
+  color: #15181e;
+}
+.seg-pill-btn.active {
+  background: #ffffff;
+  color: #1c4cbc;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.12);
+}
+.preset-btn {
+  padding: 0 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+/* Top-Left Status & Floorplan Pills */
+.studio-status-pill {
   max-width: 100%;
   padding: 0 12px;
 }
@@ -1245,40 +1628,68 @@ button.town-pill.active {
   color: inherit;
 }
 .plaque-star {
-  color: #d97548;
+  color: #2860e1;
   font-size: 12px;
   flex: none;
 }
 .plaque-name {
   font-weight: 700;
-  max-width: 140px;
+  max-width: 148px;
 }
 .plaque-sep {
-  opacity: 0.42;
+  opacity: 0.36;
   flex: none;
 }
 .plaque-clock {
   font-family: var(--mono);
-  font-size: 12px;
-  color: #6d4b32;
+  font-size: 11.5px;
+  color: #475569;
   flex: none;
 }
 .plaque-weather {
   font-size: 12px;
-  color: #5c493e;
+  color: #525b6d;
   flex: none;
 }
 .active-task-chip {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 1px 7px;
+  gap: 5px;
+  padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(94, 153, 65, 0.16);
-  color: #2f5a36;
+  background: rgba(22, 131, 74, 0.12);
+  color: #15803d;
   font-size: 11px;
   font-weight: 700;
   flex: none;
+}
+.active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #16a34a;
+}
+
+.floorplan-pill {
+  max-width: 204px;
+  padding: 0 11px;
+  font-size: 12px;
+  color: #334155;
+}
+.dice-glyph {
+  font-size: 13px;
+  flex: none;
+  display: inline-block;
+  transition: transform 0.25s ease;
+}
+.floorplan-pill:hover:not(:disabled) .dice-glyph {
+  transform: rotate(22deg);
+}
+.dice-glyph.spinning {
+  animation: spin 0.7s linear infinite;
+}
+.floorplan-text {
+  font-weight: 600;
 }
 
 .world-event-pill {
@@ -1286,21 +1697,21 @@ button.town-pill.active {
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  padding: 4px 11px;
-  border: 1px solid rgba(212, 152, 62, 0.45);
+  padding: 4px 12px;
+  border: 1px solid rgba(217, 119, 6, 0.26);
   border-radius: 999px;
-  background: rgba(255, 246, 214, 0.88);
-  color: #4f3119;
+  background: rgba(255, 251, 235, 0.86);
+  color: #92400e;
   font-size: 11.5px;
-  box-shadow: 0 4px 14px rgba(42, 29, 40, 0.1);
-  backdrop-filter: blur(10px);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+  backdrop-filter: blur(16px);
 }
 .world-event-pill small {
-  color: #7c5636;
+  color: #b45309;
   font-size: 11px;
 }
 
-/* Top-Right Minimal Pills */
+/* Top-Right Controls */
 .hud-btn-group {
   display: flex;
   align-items: center;
@@ -1315,15 +1726,16 @@ button.town-pill.active {
   justify-content: center;
 }
 .urgent-pill {
-  border-color: rgba(230, 72, 72, 0.65);
-  background: rgba(226, 68, 68, 0.92);
-  color: #fff;
+  border-color: rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.92);
+  color: #ffffff;
   font-weight: 700;
-  box-shadow: 0 4px 14px rgba(214, 48, 48, 0.32);
+  box-shadow: 0 4px 16px rgba(220, 38, 38, 0.28);
 }
-button.urgent-pill:hover {
-  background: rgba(214, 52, 52, 0.98);
-  border-color: rgba(255, 190, 190, 0.8);
+button.urgent-pill:hover:not(:disabled) {
+  background: #b91c1c;
+  border-color: rgba(254, 202, 202, 0.6);
+  color: #ffffff;
 }
 .urgent-tag {
   font-family: var(--mono);
@@ -1332,45 +1744,45 @@ button.urgent-pill:hover {
 }
 .unread-dot {
   position: absolute;
-  top: 4px;
-  right: 5px;
+  top: 5px;
+  right: 6px;
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #e64848;
-  box-shadow: 0 0 0 2px rgba(255, 250, 240, 0.9);
+  background: #dc2626;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.92);
 }
 
-/* Sleek Popovers */
+/* Sleek Modern Glass Popovers */
 .hud-popover {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
   z-index: 45;
-  width: 292px;
+  width: 300px;
   max-width: calc(100vw - 24px);
-  padding: 12px;
-  border: 1px solid rgba(168, 128, 86, 0.34);
-  border-radius: 14px;
-  background: rgba(255, 250, 240, 0.95);
-  color: #2f2228;
-  box-shadow: 0 14px 36px rgba(30, 20, 31, 0.22);
-  backdrop-filter: blur(16px);
+  padding: 13px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #15181e;
+  box-shadow: 0 18px 46px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06);
+  backdrop-filter: blur(22px) saturate(160%);
   display: grid;
-  gap: 11px;
+  gap: 12px;
 }
 .pop-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding-bottom: 7px;
-  border-bottom: 1px solid rgba(168, 128, 86, 0.2);
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
   font-size: 12.5px;
 }
 .pop-head small {
   font-size: 11px;
-  color: #7c624e;
+  color: #64748b;
 }
 .urgent-list {
   display: grid;
@@ -1385,20 +1797,21 @@ button.urgent-pill:hover {
   width: 100%;
   justify-content: flex-start;
   gap: 8px;
-  padding: 7px 9px;
-  border: 1px solid rgba(230, 72, 72, 0.38);
+  padding: 8px 10px;
+  border: 1px solid rgba(220, 38, 38, 0.24);
   border-radius: 10px;
-  background: rgba(255, 241, 236, 0.85);
-  color: #2f2228;
+  background: rgba(254, 242, 242, 0.82);
+  color: #15181e;
   text-align: left;
 }
 .urgent-row:hover {
-  background: rgba(255, 230, 224, 0.95);
+  background: rgba(254, 226, 226, 0.9);
+  border-color: rgba(220, 38, 38, 0.4);
 }
 .urgent-dot {
   padding: 1px 5px;
   border-radius: 5px;
-  background: #e64848;
+  background: #dc2626;
   color: #fff;
   font-size: 10px;
   font-weight: 800;
@@ -1411,7 +1824,7 @@ button.urgent-pill:hover {
 }
 .urgent-copy span {
   font-size: 11px;
-  color: #6b4e38;
+  color: #64748b;
 }
 .setting-block {
   display: grid;
@@ -1419,69 +1832,73 @@ button.urgent-pill:hover {
 }
 .setting-label {
   font-size: 11px;
-  font-weight: 700;
-  color: #78563c;
+  font-weight: 600;
+  color: #475569;
 }
 .setting-hint {
   font-size: 10.5px;
-  color: #7c624e;
-  line-height: 1.35;
+  color: #64748b;
+  line-height: 1.4;
 }
 .tier-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 5px;
+  gap: 6px;
 }
 .tier-chip {
   display: grid;
   justify-items: start;
   gap: 1px;
-  padding: 6px 9px;
-  border: 1px solid rgba(168, 128, 86, 0.28);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, 0.62);
-  color: #2f2228;
+  padding: 7px 9px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 10px;
+  background: rgba(248, 250, 252, 0.72);
+  color: #15181e;
   text-align: left;
 }
 .tier-chip strong {
   font-size: 11.5px;
-  font-weight: 700;
+  font-weight: 600;
 }
 .tier-chip small {
   font-size: 10px;
-  color: #7c624e;
+  color: #64748b;
 }
 .tier-chip.active {
-  border-color: rgba(199, 130, 62, 0.72);
-  background: rgba(255, 232, 174, 0.72);
+  border-color: rgba(40, 96, 225, 0.45);
+  background: rgba(235, 241, 255, 0.85);
+  color: #1c4cbc;
+}
+.tier-chip.active small {
+  color: #2860e1;
 }
 .budget-meter {
   display: grid;
   gap: 4px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  background: rgba(217, 194, 160, 0.24);
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.04);
   font-size: 10.5px;
 }
 .budget-row {
   display: flex;
   justify-content: space-between;
   font-weight: 600;
-  color: #5c3a23;
+  color: #334155;
 }
 .budget-track {
   height: 4px;
   border-radius: 999px;
-  background: rgba(168, 128, 86, 0.25);
+  background: rgba(15, 23, 42, 0.1);
   overflow: hidden;
 }
 .budget-track i {
   display: block;
   height: 100%;
-  background: #e07a52;
+  background: #2860e1;
 }
 .budget-warn {
-  color: #9a3730;
+  color: #b45309;
   font-size: 10px;
 }
 .seg-row {
@@ -1489,9 +1906,9 @@ button.urgent-pill:hover {
   grid-template-columns: repeat(3, 1fr);
   gap: 3px;
   padding: 2px;
-  border: 1px solid rgba(168, 128, 86, 0.26);
-  border-radius: 9px;
-  background: rgba(217, 194, 160, 0.22);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.05);
 }
 .seg-btn {
   min-height: 26px;
@@ -1499,20 +1916,20 @@ button.urgent-pill:hover {
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: #5c4434;
+  color: #525b6d;
   font-size: 11.5px;
   font-weight: 600;
 }
 .seg-btn.active {
-  background: #fff;
-  color: #2f2228;
-  box-shadow: 0 1px 4px rgba(42, 29, 40, 0.12);
+  background: #ffffff;
+  color: #15181e;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
 }
 .setting-actions {
   display: grid;
   gap: 3px;
   padding-top: 8px;
-  border-top: 1px solid rgba(168, 128, 86, 0.2);
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
 }
 .pop-action-row {
   display: flex;
@@ -1522,53 +1939,53 @@ button.urgent-pill:hover {
   min-height: 32px;
   padding: 0 8px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 9px;
   background: transparent;
-  color: #2f2228;
+  color: #15181e;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   text-align: left;
 }
 .pop-action-row:hover {
-  background: rgba(217, 194, 160, 0.3);
+  background: rgba(15, 23, 42, 0.05);
 }
 .pop-action-row.subtle {
-  color: #6b5344;
-  font-weight: 500;
+  color: #525b6d;
 }
 .row-trail {
   margin-left: auto;
-  opacity: 0.55;
+  opacity: 0.5;
 }
 .kbd-mini {
   margin-left: auto;
   padding: 1px 5px;
-  border: 1px solid rgba(168, 128, 86, 0.34);
-  border-radius: 4px;
-  background: rgba(243, 227, 198, 0.5);
-  color: #78563c;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.04);
+  color: #525b6d;
   font-size: 10px;
 }
 
-/* Bottom-Center Quick-Dispatch Bar */
+/* Bottom-Center Quick-Dispatch Bar + Subtle Micro-Chips */
 .quick-dispatch-bar {
   display: flex;
   align-items: center;
-  gap: 4px;
-  height: 40px;
-  padding: 0 6px 0 14px;
-  border: 1px solid rgba(168, 128, 86, 0.36);
+  gap: 6px;
+  width: 100%;
+  height: 42px;
+  padding: 0 6px 0 16px;
+  border: 1px solid rgba(15, 23, 42, 0.11);
   border-radius: 999px;
-  background: rgba(255, 250, 240, 0.86);
-  color: #2f2228;
-  box-shadow: 0 8px 26px rgba(42, 29, 40, 0.15);
-  backdrop-filter: blur(14px);
+  background: rgba(255, 255, 255, 0.82);
+  color: #15181e;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.05);
+  backdrop-filter: blur(20px) saturate(160%);
   transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
 .quick-dispatch-bar:focus-within {
-  background: rgba(255, 252, 245, 0.96);
-  border-color: rgba(199, 130, 62, 0.72);
-  box-shadow: 0 8px 28px rgba(42, 29, 40, 0.2), 0 0 0 3px rgba(232, 178, 96, 0.22);
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(40, 96, 225, 0.52);
+  box-shadow: 0 12px 34px rgba(15, 23, 42, 0.14), 0 0 0 3px rgba(40, 96, 225, 0.16);
 }
 .quick-input {
   flex: 1;
@@ -1577,26 +1994,19 @@ button.urgent-pill:hover {
   border: 0;
   background: transparent;
   color: inherit;
-  font-size: 12.5px;
+  font-size: 13px;
   outline: none;
   box-shadow: none;
   user-select: text;
 }
 .quick-input::placeholder {
-  color: rgba(92, 68, 52, 0.64);
+  color: rgba(71, 85, 105, 0.68);
 }
 .quick-input:focus {
   outline: none;
   box-shadow: none;
 }
-.bar-divider {
-  width: 1px;
-  height: 18px;
-  background: rgba(168, 128, 86, 0.26);
-  flex: none;
-}
-.micro-icon-btn {
-  position: relative;
+.send-micro {
   display: inline-grid;
   place-items: center;
   width: 30px;
@@ -1605,178 +2015,245 @@ button.urgent-pill:hover {
   padding: 0;
   border: 0;
   border-radius: 999px;
-  background: transparent;
-  color: inherit;
-  font-size: 14px;
+  background: #2860e1;
+  color: #ffffff;
   flex: none;
   transition: background 0.14s ease, transform 0.14s ease;
 }
-.micro-icon-btn:hover:not(:disabled) {
-  background: rgba(217, 194, 160, 0.38);
-}
-.send-micro {
-  background: rgba(224, 122, 82, 0.92);
-  color: #fff;
-}
 .send-micro:hover:not(:disabled) {
-  background: #d8653c;
+  background: #1f51c4;
 }
 .mini-spin {
   width: 12px;
   height: 12px;
   border-width: 1.5px;
+  border-color: rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+}
+
+.micro-chip-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.micro-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.72);
+  color: #334155;
+  font-size: 11.5px;
+  font-weight: 500;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+  backdrop-filter: blur(14px) saturate(150%);
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease;
+}
+.micro-chip:hover {
+  background: rgba(255, 255, 255, 0.95);
+  border-color: rgba(40, 96, 225, 0.3);
+  color: #1c4cbc;
+  transform: translateY(-1px);
 }
 .micro-dot {
-  position: absolute;
-  top: 4px;
-  right: 4px;
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #e8a848;
+  background: #d97706;
 }
 
-/* Harmonized Dark Theme (ink-dark) */
-[data-town-theme="dark"] .town-pill,
+/* Harmonized Vega Starlight Dark Glass Theme (ink-dark) */
+[data-town-theme="dark"] .glass-pill,
+[data-town-theme="dark"] .glass-seg,
 [data-town-theme="dark"] .quick-dispatch-bar,
-[data-town-theme="dark"] .town-loading-pill {
-  background: rgba(26, 22, 34, 0.84);
-  color: #f4ead8;
-  border-color: rgba(214, 174, 122, 0.24);
-  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.42);
+[data-town-theme="dark"] .stage-loading-pill {
+  background: rgba(17, 23, 39, 0.78);
+  color: #eef2ff;
+  border-color: rgba(148, 174, 240, 0.16);
+  box-shadow: 0 8px 28px rgba(3, 6, 16, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
-[data-town-theme="dark"] button.town-pill:hover {
-  background: rgba(36, 30, 48, 0.94);
-  border-color: rgba(214, 174, 122, 0.44);
+[data-town-theme="dark"] button.glass-pill:hover:not(:disabled) {
+  background: rgba(25, 34, 58, 0.92);
+  border-color: rgba(122, 162, 255, 0.38);
+  color: #ffffff;
 }
-[data-town-theme="dark"] button.town-pill.active {
-  background: rgba(62, 48, 72, 0.95);
-  border-color: rgba(255, 217, 114, 0.54);
+[data-town-theme="dark"] button.glass-pill.active {
+  background: rgba(40, 62, 114, 0.78);
+  border-color: rgba(122, 162, 255, 0.5);
+  color: #c7d9ff;
 }
-[data-town-theme="dark"] .town-pill.urgent-pill {
-  background: rgba(214, 58, 58, 0.92);
-  border-color: rgba(255, 168, 168, 0.46);
-  color: #fff;
+[data-town-theme="dark"] .seg-pill-btn {
+  color: #9aa6c4;
+}
+[data-town-theme="dark"] .seg-pill-btn:hover:not(:disabled) {
+  background: rgba(148, 174, 240, 0.1);
+  color: #eef2ff;
+}
+[data-town-theme="dark"] .seg-pill-btn.active {
+  background: rgba(122, 162, 255, 0.22);
+  color: #dce7ff;
+  box-shadow: inset 0 0 0 1px rgba(122, 162, 255, 0.34);
+}
+[data-town-theme="dark"] .plaque-star {
+  color: #7aa2ff;
 }
 [data-town-theme="dark"] .plaque-clock {
-  color: #f0c982;
+  color: #a5b8e4;
 }
-[data-town-theme="dark"] .plaque-weather {
-  color: rgba(244, 234, 216, 0.72);
+[data-town-theme="dark"] .plaque-weather,
+[data-town-theme="dark"] .floorplan-pill {
+  color: #cbd5f0;
 }
 [data-town-theme="dark"] .active-task-chip {
-  background: rgba(126, 245, 232, 0.16);
-  color: #8df2e6;
+  background: rgba(74, 222, 128, 0.16);
+  color: #86efac;
+}
+[data-town-theme="dark"] .active-dot {
+  background: #4ade80;
 }
 [data-town-theme="dark"] .world-event-pill {
-  background: rgba(44, 33, 46, 0.88);
-  border-color: rgba(255, 217, 114, 0.34);
-  color: #ffe8a8;
+  background: rgba(34, 28, 22, 0.86);
+  border-color: rgba(245, 196, 105, 0.3);
+  color: #fde68a;
 }
 [data-town-theme="dark"] .world-event-pill small {
-  color: rgba(244, 234, 216, 0.72);
+  color: rgba(253, 230, 138, 0.74);
+}
+[data-town-theme="dark"] .glass-pill.urgent-pill {
+  background: rgba(220, 38, 38, 0.92);
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #ffffff;
 }
 [data-town-theme="dark"] .unread-dot {
-  box-shadow: 0 0 0 2px rgba(26, 22, 34, 0.9);
+  box-shadow: 0 0 0 2px rgba(17, 23, 39, 0.9);
 }
 [data-town-theme="dark"] .hud-popover {
-  background: rgba(28, 24, 38, 0.94);
-  color: #f4ead8;
-  border-color: rgba(214, 174, 122, 0.24);
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.56);
+  background: rgba(18, 24, 41, 0.93);
+  color: #eef2ff;
+  border-color: rgba(148, 174, 240, 0.18);
+  box-shadow: 0 22px 54px rgba(2, 5, 14, 0.66), inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 [data-town-theme="dark"] .pop-head {
-  border-bottom-color: rgba(214, 174, 122, 0.16);
+  border-bottom-color: rgba(148, 174, 240, 0.12);
 }
 [data-town-theme="dark"] .pop-head small,
 [data-town-theme="dark"] .setting-hint,
 [data-town-theme="dark"] .tier-chip small {
-  color: rgba(235, 220, 198, 0.64);
+  color: #94a3c4;
 }
 [data-town-theme="dark"] .setting-label {
-  color: #f0c982;
+  color: #b4c3e6;
 }
 [data-town-theme="dark"] .tier-chip {
-  background: rgba(255, 255, 255, 0.05);
-  border-color: rgba(214, 174, 122, 0.2);
-  color: #f4ead8;
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(148, 174, 240, 0.14);
+  color: #eef2ff;
 }
 [data-town-theme="dark"] .tier-chip.active {
-  background: rgba(255, 217, 114, 0.18);
-  border-color: rgba(255, 217, 114, 0.56);
-  color: #ffe8a8;
+  background: rgba(122, 162, 255, 0.18);
+  border-color: rgba(122, 162, 255, 0.45);
+  color: #dce7ff;
+}
+[data-town-theme="dark"] .tier-chip.active small {
+  color: #a9c4ff;
 }
 [data-town-theme="dark"] .budget-meter {
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(255, 255, 255, 0.04);
 }
 [data-town-theme="dark"] .budget-row {
-  color: #f0c982;
+  color: #cbd5f0;
+}
+[data-town-theme="dark"] .budget-track {
+  background: rgba(148, 174, 240, 0.16);
+}
+[data-town-theme="dark"] .budget-track i {
+  background: #7aa2ff;
+}
+[data-town-theme="dark"] .budget-warn {
+  color: #fbbf24;
 }
 [data-town-theme="dark"] .seg-row {
-  background: rgba(255, 255, 255, 0.05);
-  border-color: rgba(214, 174, 122, 0.2);
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(148, 174, 240, 0.14);
 }
 [data-town-theme="dark"] .seg-btn {
-  color: rgba(244, 234, 216, 0.7);
+  color: #9aa6c4;
 }
 [data-town-theme="dark"] .seg-btn.active {
-  background: rgba(255, 217, 114, 0.2);
-  color: #ffe8a8;
+  background: rgba(122, 162, 255, 0.22);
+  color: #dce7ff;
 }
 [data-town-theme="dark"] .setting-actions {
-  border-top-color: rgba(214, 174, 122, 0.16);
+  border-top-color: rgba(148, 174, 240, 0.12);
 }
 [data-town-theme="dark"] .pop-action-row {
-  color: #f4ead8;
+  color: #eef2ff;
 }
 [data-town-theme="dark"] .pop-action-row:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(148, 174, 240, 0.1);
 }
 [data-town-theme="dark"] .pop-action-row.subtle {
-  color: rgba(235, 220, 198, 0.72);
+  color: #9aa6c4;
 }
 [data-town-theme="dark"] .kbd-mini {
-  background: rgba(255, 255, 255, 0.06);
-  border-color: rgba(214, 174, 122, 0.24);
-  color: #f0c982;
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(148, 174, 240, 0.18);
+  color: #a5b8e4;
 }
 [data-town-theme="dark"] .urgent-row {
-  background: rgba(230, 72, 72, 0.14);
-  border-color: rgba(230, 72, 72, 0.42);
-  color: #f4ead8;
+  background: rgba(220, 38, 38, 0.14);
+  border-color: rgba(248, 113, 113, 0.34);
+  color: #eef2ff;
 }
 [data-town-theme="dark"] .urgent-copy span {
-  color: rgba(244, 234, 216, 0.72);
+  color: #cbd5f0;
 }
 [data-town-theme="dark"] .quick-dispatch-bar:focus-within {
-  background: rgba(34, 28, 46, 0.94);
-  border-color: rgba(255, 217, 114, 0.5);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.52), 0 0 0 3px rgba(255, 217, 114, 0.14);
+  background: rgba(22, 30, 50, 0.94);
+  border-color: rgba(122, 162, 255, 0.54);
+  box-shadow: 0 14px 36px rgba(2, 5, 14, 0.58), 0 0 0 3px rgba(122, 162, 255, 0.16);
 }
 [data-town-theme="dark"] .quick-input::placeholder {
-  color: rgba(235, 220, 198, 0.52);
+  color: rgba(154, 166, 196, 0.65);
 }
-[data-town-theme="dark"] .bar-divider {
-  background: rgba(214, 174, 122, 0.2);
+[data-town-theme="dark"] .micro-chip {
+  background: rgba(17, 23, 39, 0.72);
+  border-color: rgba(148, 174, 240, 0.14);
+  color: #cbd5f0;
+  box-shadow: 0 4px 14px rgba(3, 6, 16, 0.38);
 }
-[data-town-theme="dark"] .micro-icon-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.1);
+[data-town-theme="dark"] .micro-chip:hover {
+  background: rgba(28, 38, 64, 0.92);
+  border-color: rgba(122, 162, 255, 0.4);
+  color: #dce7ff;
 }
 
+@media (max-width: 1119px) {
+  .hide-narrow {
+    display: none;
+  }
+}
 @media (max-width: 1099px) {
   .mobile-nav-btn {
     display: inline-grid;
     place-items: center;
   }
 }
-@media (max-width: 640px) {
+@media (max-width: 720px) {
   .hide-sm {
     display: none;
   }
   .hud-tl {
     top: 8px;
     left: 8px;
-    max-width: calc(100vw - 110px);
+    max-width: calc(100vw - 180px);
   }
   .hud-tr {
     top: 8px;
@@ -1788,6 +2265,9 @@ button.urgent-pill:hover {
   }
   .plaque-name {
     max-width: 96px;
+  }
+  .floorplan-pill {
+    max-width: 148px;
   }
 }
 </style>
