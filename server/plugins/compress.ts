@@ -165,6 +165,10 @@ export default defineNitroPlugin((nitro) => {
       if (payload.byteLength < MIN_BYTES) {
         return (origEnd as (...a: any[]) => any)(...args);
       }
+      // Mark the h3 event as handled synchronously before yielding to the zlib thread pool;
+      // otherwise h3's send() resolves before origEnd() runs, sees !event.handled, and overwrites
+      // the 200 preview response with an empty 204 No Content (blank white page).
+      (event as any)._handled = true;
       void compressBuffer(payload, useBrotli).then(
         (compressed) => {
           if (!res.headersSent && !res.destroyed) {
