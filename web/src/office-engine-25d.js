@@ -30,7 +30,6 @@ import {
   TOWN_RESIDENTS,
   pickResidentLine as defaultPickResidentLine,
 } from "../../shared/town-residents";
-import { dayPhaseForHour } from "../../shared/town-types";
 import { resolveTownAvatar as defaultResolveTownAvatar } from "./chibi-locomotion.js";
 import { createAnchorReservationRegistry, createTownPathfinder } from "./town-pathfinding.js";
 import { createMapCamera } from "./use-map-camera.js";
@@ -48,25 +47,53 @@ const WALL_H = 3.85;
 const PLINTH_H = 0.68;
 const CACHE_SCALE = 2; // Crisp 2x HiDPI pre-baked vector sprites & architectural layers
 
-const DAY_CYCLE_DEFAULT_MS = 7_200_000;
+const DAY_CYCLE_DEFAULT_MS = 86_400_000; // Real-world 24h wall-clock cycle default
 const NPC_BASE_WALK_SPEED = 42;
 const NPC_RUN_SPEED = 70;
 const VIEWPORT_DEBOUNCE_MS = 2000;
 
-const MAX_PARTICLES = 280;
+const MAX_PARTICLES = 320;
 const PARTICLE_STRIDE = 8; // x, y, vx, vy, life, maxLife, size, kindColor
 const MAX_STEAM = 32;
 const STEAM_STRIDE = 8; // ix, iy, iz, life, maxLife, sway, amp, r
-const DUST_COUNT = 24;
+const DUST_COUNT = 36;
 const DUST_STRIDE = 7; // ix, iy, iz, vx, vy, phase, size
+const MAX_EXT_WEATHER = 128; // Shared zero-GC pool for NW (0..63) & NE (64..127) exterior vistas
+const EXT_WEATHER_STRIDE = 7; // u, v, speedU, speedV, size, phase, variant
+
+const TEXT_WIDTH_CACHE_MAX = 512;
+const BUBBLE_WRAP_CACHE_MAX = 256;
 
 const MAX_ENTITIES = 160;
 const MAX_TOPO_EDGES = 6400;
 
 const PK_PETAL = 2;
 const PK_LEAF = 3;
+const PK_SNOW = 4;
 const PK_FOG = 5;
 const PK_CONFETTI_0 = 10;
+
+// Exact 13 locked `TownWeatherId` values (defined inline per contract #89)
+const SUPPORTED_WEATHERS = Object.freeze([
+  "sparkle_sun",
+  "sun",
+  "partly_cloudy",
+  "breeze",
+  "cloudy",
+  "overcast_mist",
+  "drizzle",
+  "rain",
+  "thunder",
+  "snow",
+  "sakura_wind",
+  "rainbow_clear",
+  "storm_fog",
+]);
+const SUPPORTED_WEATHER_SET = new Set(SUPPORTED_WEATHERS);
+
+function normalizeWeatherId(raw, fallback = "sun") {
+  return typeof raw === "string" && SUPPORTED_WEATHER_SET.has(raw) ? raw : fallback;
+}
 
 // Entity render kinds for zero-closure dispatch
 const EK_DESK = 1;
@@ -137,19 +164,79 @@ const ROLE_FALLBACK_SPEC = Object.freeze({
 
 const ACTIVITY_LABELS_OFFICE = Object.freeze({
   idle: "正在工作室小憩",
-  stroll: "在工作室漫步走动",
+  stroll: "在工作室走动活动",
   work_desk: "工位专注推进中",
-  sit_coffee: "咖啡吧品味手冲",
-  nap: "沙发区打个小盹",
-  sleeping_mode: "静谧休眠模式",
-  carry_depart: "正奔赴目标工位",
+  sit_coffee: "在茶水间喝手冲咖啡",
+  nap: "在休息区沙发小憩",
+  sleeping_mode: "静音休息模式",
+  carry_depart: "正前往目标工位",
   alert_help: "等待你的协助确认",
-  cheer_deliver: "凯旋交付庆祝中",
-  chat_pair: "和同事面对面热聊",
-  inspect_board: "战略室研判任务",
-  read_memory: "星空白板梳理思路",
+  cheer_deliver: "任务完成，开心庆祝中",
+  chat_pair: "和同事轻松聊天中",
+  inspect_board: "在任务看板查看进度",
+  read_memory: "在白板前梳理思路",
   talking_to_player: "正专注与你私聊",
 });
+
+// Modern studio resident display names locked per contract #89
+const MODERN_RESIDENT_META = Object.freeze({
+  "resident:tavern_keeper": {
+    name: "驻店咖啡师·老麦",
+    shortName: "老麦",
+    title: "茶水间驻店咖啡师",
+  },
+  "resident:guild_maid": {
+    name: "行政·星璃",
+    shortName: "星璃",
+    title: "工作室行政专员",
+  },
+  "resident:postman": {
+    name: "内勤·阿羽",
+    shortName: "阿羽",
+    title: "工作室行政内勤",
+  },
+});
+
+const OFFICE_FALLBACK_LINES = Object.freeze({
+  greeting: [
+    "早呀，刚磨好一壶耶加雪菲，要来一杯吗？",
+    "今天窗外光线不错，干活心情都跟着敞亮了。",
+    "上午好！楼下那只橘猫今天又在花坛晒太阳。",
+  ],
+  rain: [
+    "外面下雨了，刚好泡杯热美式慢慢听雨。",
+    "雨天最适合在茶水间聊聊天，出门记得带伞呀。",
+    "窗上的雨线真治愈，中午要不要一起点热汤面？",
+  ],
+  morning_paper: [
+    "今日工作室简报整理好啦，有空可以翻翻看。",
+    "昨天的项目进展刚归档完，茶水间还温着热茶。",
+  ],
+  idle: [
+    "中午纠结吃轻食沙拉还是番茄牛腩面……",
+    "昨晚夜跑五公里，今天感觉精神满满！",
+    "周末打算去公园晒晒太阳，顺便撸撸猫。",
+    "冰拿铁还是热燕麦拿铁，每天下午的固定难题。",
+    "刚给窗台绿植浇了水，新叶子冒出来好几片。",
+  ],
+});
+
+function pickOfficeFallbackLine(category, seed = 0) {
+  const pool = OFFICE_FALLBACK_LINES[category] || OFFICE_FALLBACK_LINES.idle;
+  const idx = Math.abs(Math.trunc(seed)) % pool.length;
+  return pool[idx];
+}
+
+// Locked 5-phase real-world boundaries per contract #89:
+// 05:30-08:29 dawn, 08:30-16:59 day, 17:00-19:29 dusk, 19:30-21:29 evening, 21:30-05:29 night
+function dayPhaseForOfficeHour(townHour) {
+  const h = ((Number(townHour) || 0) % 24 + 24) % 24;
+  if (h >= 5.5 && h < 8.5) return "dawn";
+  if (h >= 8.5 && h < 17.0) return "day";
+  if (h >= 17.0 && h < 19.5) return "dusk";
+  if (h >= 19.5 && h < 21.5) return "evening";
+  return "night";
+}
 
 // ============================================================================
 // Pure Math, Color & Offscreen Canvas Helpers
@@ -246,10 +333,55 @@ function mixRgb(a, b, t) {
   ];
 }
 
+function mixRgbInPlace(dst, a, b, t) {
+  dst[0] = a[0] + (b[0] - a[0]) * t;
+  dst[1] = a[1] + (b[1] - a[1]) * t;
+  dst[2] = a[2] + (b[2] - a[2]) * t;
+  return dst;
+}
+
 function lerpRgbInPlace(dst, target, t) {
   dst[0] = lerp(dst[0], target[0], t);
   dst[1] = lerp(dst[1], target[1], t);
   dst[2] = lerp(dst[2], target[2], t);
+}
+
+// Smooth 2xH vertical gradient strip painter — ZERO `createLinearGradient` calls inside RAF!
+function paintVerticalStrip2(strip, topRgb, botRgb) {
+  const g = strip.ctx;
+  const h = strip.canvas.height;
+  const denom = Math.max(1, h - 1);
+  for (let y = 0; y < h; y++) {
+    const t = y / denom;
+    const r = clamp(Math.round(topRgb[0] + (botRgb[0] - topRgb[0]) * t), 0, 255);
+    const gr = clamp(Math.round(topRgb[1] + (botRgb[1] - topRgb[1]) * t), 0, 255);
+    const b = clamp(Math.round(topRgb[2] + (botRgb[2] - topRgb[2]) * t), 0, 255);
+    g.fillStyle = `rgb(${r},${gr},${b})`;
+    g.fillRect(0, y, 2, 1);
+  }
+}
+
+function paintVerticalStrip3(strip, topRgb, midRgb, botRgb, midStop = 0.55) {
+  const g = strip.ctx;
+  const h = strip.canvas.height;
+  const denom = Math.max(1, h - 1);
+  for (let y = 0; y < h; y++) {
+    const u = y / denom;
+    let r, gr, b;
+    if (u <= midStop) {
+      const t = u / midStop;
+      r = topRgb[0] + (midRgb[0] - topRgb[0]) * t;
+      gr = topRgb[1] + (midRgb[1] - topRgb[1]) * t;
+      b = topRgb[2] + (midRgb[2] - topRgb[2]) * t;
+    } else {
+      const t = (u - midStop) / (1 - midStop);
+      r = midRgb[0] + (botRgb[0] - midRgb[0]) * t;
+      gr = midRgb[1] + (botRgb[1] - midRgb[1]) * t;
+      b = midRgb[2] + (botRgb[2] - midRgb[2]) * t;
+    }
+    g.fillStyle = `rgb(${clamp(Math.round(r), 0, 255)},${clamp(Math.round(gr), 0, 255)},${clamp(Math.round(b), 0, 255)})`;
+    g.fillRect(0, y, 2, 1);
+  }
 }
 
 function normalizeResidentMode(mode, showFlag) {
@@ -459,43 +591,72 @@ function buildPrebakedStamps() {
     return canvas;
   };
 
+  const makeEllipticalStamp = (w, h, stops) => {
+    const off = createOffscreenCanvas(w, h);
+    if (!off) return null;
+    const { canvas, ctx: g } = off;
+    g.save();
+    g.translate(w * 0.5, h * 0.5);
+    g.scale(1, h / w);
+    const half = w * 0.5;
+    const grad = g.createRadialGradient(0, 0, half * 0.06, 0, 0, half);
+    for (const [offset, col] of stops) grad.addColorStop(offset, col);
+    g.fillStyle = grad;
+    g.fillRect(-half, -half, w, w);
+    g.restore();
+    return canvas;
+  };
+
   // Warm golden glow stamp (brass pendants, desk lamps, floor lamp, trophy shelf)
   const glowWarm = makeRadialStamp(128, [
-    [0.0, "rgba(255, 224, 148, 1.0)"],
-    [0.42, "rgba(255, 196, 102, 0.55)"],
-    [0.72, "rgba(255, 174, 78, 0.18)"],
+    [0.0, "rgba(255, 228, 158, 1.0)"],
+    [0.38, "rgba(255, 200, 112, 0.60)"],
+    [0.70, "rgba(255, 178, 86, 0.22)"],
     [1.0, "rgba(255, 168, 72, 0.0)"],
+  ]);
+
+  // Soft champagne-amber ambient interior lift stamp (keeps evening/night/winter studio inviting & readable!)
+  const glowAmbientWarm = makeRadialStamp(256, [
+    [0.0, "rgba(255, 226, 174, 0.85)"],
+    [0.45, "rgba(255, 206, 142, 0.44)"],
+    [0.78, "rgba(255, 188, 118, 0.14)"],
+    [1.0, "rgba(255, 176, 102, 0.0)"],
   ]);
 
   // Sapphire cyan glow stamp (monitors, holographic Territory Map)
   const glowBlue = makeRadialStamp(128, [
-    [0.0, "rgba(116, 184, 255, 1.0)"],
-    [0.48, "rgba(68, 140, 255, 0.45)"],
+    [0.0, "rgba(128, 194, 255, 1.0)"],
+    [0.48, "rgba(74, 148, 255, 0.46)"],
     [1.0, "rgba(60, 130, 246, 0.0)"],
   ]);
 
-  // Violet glow stamp (frosted Star Whiteboard)
+  // Violet glow stamp (frosted Whiteboard)
   const glowViolet = makeRadialStamp(128, [
     [0.0, "rgba(164, 132, 255, 1.0)"],
     [0.5, "rgba(124, 58, 237, 0.42)"],
     [1.0, "rgba(124, 58, 237, 0.0)"],
   ]);
 
-  // Soft studio backdrop radial vignette stamps (day / dusk / night)
+  // Soft studio backdrop radial vignette stamps (day / dusk / night / ink-dark)
   const vigDay = makeRadialStamp(256, [
     [0.0, "rgba(255, 255, 255, 0.34)"],
     [0.55, "rgba(255, 255, 255, 0.08)"],
     [1.0, "rgba(176, 162, 144, 0.14)"],
   ]);
   const vigDusk = makeRadialStamp(256, [
-    [0.0, "rgba(255, 178, 126, 0.20)"],
-    [0.6, "rgba(80, 52, 74, 0.08)"],
-    [1.0, "rgba(24, 16, 30, 0.24)"],
+    [0.0, "rgba(255, 186, 134, 0.24)"],
+    [0.58, "rgba(86, 56, 78, 0.08)"],
+    [1.0, "rgba(24, 16, 32, 0.22)"],
   ]);
   const vigNight = makeRadialStamp(256, [
-    [0.0, "rgba(62, 94, 162, 0.22)"],
-    [0.58, "rgba(22, 34, 64, 0.10)"],
-    [1.0, "rgba(6, 10, 22, 0.32)"],
+    [0.0, "rgba(96, 122, 178, 0.26)"],
+    [0.48, "rgba(44, 58, 96, 0.12)"],
+    [1.0, "rgba(8, 12, 26, 0.26)"],
+  ]);
+  const vigInkDark = makeRadialStamp(256, [
+    [0.0, "rgba(118, 112, 138, 0.22)"],
+    [0.52, "rgba(40, 48, 72, 0.10)"],
+    [1.0, "rgba(8, 11, 20, 0.28)"],
   ]);
 
   // Pre-baked pendant downward golden light cone stamp
@@ -504,15 +665,15 @@ function buildPrebakedStamps() {
   if (coneOff) {
     const { canvas, ctx: g } = coneOff;
     const grad = g.createLinearGradient(0, 0, 0, 128);
-    grad.addColorStop(0.0, "rgba(255, 224, 142, 0.92)");
-    grad.addColorStop(0.58, "rgba(255, 188, 96, 0.40)");
-    grad.addColorStop(1.0, "rgba(255, 170, 74, 0.0)");
+    grad.addColorStop(0.0, "rgba(255, 228, 152, 0.94)");
+    grad.addColorStop(0.55, "rgba(255, 196, 108, 0.46)");
+    grad.addColorStop(1.0, "rgba(255, 174, 82, 0.0)");
     g.fillStyle = grad;
     g.beginPath();
-    g.moveTo(64, 0);
-    g.lineTo(80, 0);
-    g.lineTo(140, 128);
-    g.lineTo(4, 128);
+    g.moveTo(62, 0);
+    g.lineTo(82, 0);
+    g.lineTo(142, 128);
+    g.lineTo(2, 128);
     g.closePath();
     g.fill();
     coneWarm = canvas;
@@ -524,28 +685,93 @@ function buildPrebakedStamps() {
   if (sunOff) {
     const { canvas, ctx: g } = sunOff;
     const grad = g.createLinearGradient(0, 0, 0, 128);
-    grad.addColorStop(0.0, "rgba(255, 242, 206, 0.95)");
-    grad.addColorStop(0.55, "rgba(255, 236, 190, 0.42)");
+    grad.addColorStop(0.0, "rgba(255, 244, 210, 0.96)");
+    grad.addColorStop(0.52, "rgba(255, 236, 192, 0.44)");
     grad.addColorStop(1.0, "rgba(255, 232, 182, 0.0)");
     g.fillStyle = grad;
     g.fillRect(0, 0, 64, 128);
     sunbeam = canvas;
   }
 
-  // Reusable 1px vertical gradient strips for backdrop, exterior sky, and ocean water (re-baked ONLY when RGB changes!)
-  const backdropStrip = createOffscreenCanvas(2, 128);
-  const skyStrip = createOffscreenCanvas(2, 96);
-  const seaStrip = createOffscreenCanvas(2, 64);
+  // Pre-baked translucent pastel rainbow arc stamp (`rainbow_clear`)
+  let rainbowArc = null;
+  const rbOff = createOffscreenCanvas(320, 160);
+  if (rbOff) {
+    const { canvas, ctx: g } = rbOff;
+    const cx = 160;
+    const cy = 162;
+    const bands = [
+      [134, "rgba(255, 152, 166, 0.36)"],
+      [127, "rgba(255, 198, 142, 0.36)"],
+      [120, "rgba(255, 238, 152, 0.36)"],
+      [113, "rgba(156, 232, 186, 0.36)"],
+      [106, "rgba(142, 212, 255, 0.36)"],
+      [99,  "rgba(168, 180, 255, 0.32)"],
+      [92,  "rgba(212, 174, 255, 0.28)"],
+    ];
+    g.lineWidth = 7.4;
+    g.lineCap = "round";
+    for (const [rad, col] of bands) {
+      g.strokeStyle = col;
+      g.beginPath();
+      g.arc(cx, cy, rad, Math.PI * 1.06, Math.PI * 1.94);
+      g.stroke();
+    }
+    g.globalCompositeOperation = "destination-in";
+    const fade = g.createLinearGradient(0, 18, 0, 158);
+    fade.addColorStop(0.0, "rgba(255, 255, 255, 0.96)");
+    fade.addColorStop(0.56, "rgba(255, 255, 255, 0.78)");
+    fade.addColorStop(0.86, "rgba(255, 255, 255, 0.22)");
+    fade.addColorStop(1.0, "rgba(255, 255, 255, 0.0)");
+    g.fillStyle = fade;
+    g.fillRect(0, 0, 320, 160);
+    g.globalCompositeOperation = "source-over";
+    rainbowArc = canvas;
+  }
+
+  // Pre-baked morning/mountain mist veil stamp (`overcast_mist`)
+  const mistVeil = makeEllipticalStamp(256, 96, [
+    [0.0, "rgba(238, 244, 248, 0.72)"],
+    [0.45, "rgba(226, 236, 242, 0.42)"],
+    [0.78, "rgba(218, 228, 236, 0.14)"],
+    [1.0, "rgba(214, 224, 234, 0.0)"],
+  ]);
+
+  // Pre-baked atmospheric purple-grey signal mist stamp (`storm_fog` outage state)
+  const stormMistVeil = makeEllipticalStamp(256, 96, [
+    [0.0, "rgba(176, 166, 204, 0.68)"],
+    [0.46, "rgba(148, 138, 178, 0.38)"],
+    [0.78, "rgba(128, 120, 158, 0.14)"],
+    [1.0, "rgba(116, 110, 146, 0.0)"],
+  ]);
+
+  // Pre-baked soft floor cloud-shadow sweep stamp (`partly_cloudy`)
+  const cloudShadow = makeEllipticalStamp(192, 96, [
+    [0.0, "rgba(58, 78, 108, 0.20)"],
+    [0.52, "rgba(68, 88, 118, 0.10)"],
+    [1.0, "rgba(68, 88, 118, 0.0)"],
+  ]);
+
+  // Reusable 2x32 vertical gradient strips (painted directly on RGB change — ZERO per-frame createLinearGradient!)
+  const backdropStrip = createOffscreenCanvas(2, 32);
+  const skyStrip = createOffscreenCanvas(2, 32);
+  const seaStrip = createOffscreenCanvas(2, 24);
 
   return {
     glowWarm,
+    glowAmbientWarm,
     glowBlue,
     glowViolet,
     vigDay,
     vigDusk,
     vigNight,
+    vigInkDark,
     coneWarm,
     sunbeam,
+    rainbowArc,
+    mistVeil,
+    stormMistVeil,
+    cloudShadow,
     backdropStrip,
     skyStrip,
     seaStrip,
@@ -556,117 +782,157 @@ function buildPrebakedStamps() {
 }
 
 // ============================================================================
-// Smooth 5-Phase 2h Lighting Stops (dawn / day / dusk / evening / night)
+// Smooth 5-Phase Real-World Lighting Stops (Locked per #89)
+// 05:30-08:29 dawn | 08:30-16:59 day | 17:00-19:29 dusk | 19:30-21:29 evening | 21:30-05:29 night
+// Evening & night stay warm, inviting, atmospheric, and clearly readable (never pitch black!)
 // ============================================================================
 
 const LIGHTING_STOPS = [
   {
     h: 0.0,
-    skyTop: [10, 16, 34], skyBot: [28, 42, 74],
-    treeA: [22, 36, 54], treeB: [34, 52, 74],
-    floorTint: [34, 62, 118], floorTintA: 0.16,
-    darkOverlay: [10, 16, 36], darkOverlayA: 0.44,
-    sunColor: [130, 170, 255], sunAlpha: 0.0, sunSkew: 0.48,
-    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 1.0,
-    holoBoost: 1.45, bokehAlpha: 0.96, starAlpha: 0.94,
-    nightFactor: 1.0, duskFactor: 0.0,
+    skyTop: [18, 28, 58], skyBot: [46, 66, 108],
+    treeA: [30, 48, 72], treeB: [46, 68, 96],
+    floorTint: [96, 78, 86], floorTintA: 0.08,
+    darkOverlay: [18, 24, 48], darkOverlayA: 0.24,
+    sunColor: [148, 184, 255], sunAlpha: 0.0, sunSkew: 0.48,
+    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 0.96,
+    holoBoost: 1.38, bokehAlpha: 0.98, starAlpha: 0.96,
+    nightFactor: 1.0, duskFactor: 0.0, interiorWarmLift: 0.92,
   },
   {
-    h: 4.6,
-    skyTop: [18, 24, 52], skyBot: [52, 54, 92],
-    treeA: [30, 44, 60], treeB: [48, 62, 82],
-    floorTint: [52, 68, 118], floorTintA: 0.13,
-    darkOverlay: [18, 22, 46], darkOverlayA: 0.34,
-    sunColor: [255, 200, 170], sunAlpha: 0.05, sunSkew: 0.28,
-    lampGlow: 0.85, pendantGlow: 0.88, screenGlow: 0.82,
-    holoBoost: 1.25, bokehAlpha: 0.65, starAlpha: 0.52,
-    nightFactor: 0.72, duskFactor: 0.25,
+    h: 5.0,
+    skyTop: [24, 34, 68], skyBot: [68, 72, 116],
+    treeA: [36, 52, 74], treeB: [54, 72, 98],
+    floorTint: [108, 88, 98], floorTintA: 0.08,
+    darkOverlay: [20, 26, 50], darkOverlayA: 0.21,
+    sunColor: [255, 206, 176], sunAlpha: 0.03, sunSkew: 0.30,
+    lampGlow: 0.90, pendantGlow: 0.94, screenGlow: 0.86,
+    holoBoost: 1.26, bokehAlpha: 0.78, starAlpha: 0.64,
+    nightFactor: 0.84, duskFactor: 0.16, interiorWarmLift: 0.78,
   },
   {
-    h: 6.2,
-    skyTop: [128, 152, 206], skyBot: [252, 206, 176],
-    treeA: [96, 134, 114], treeB: [138, 170, 136],
-    floorTint: [255, 198, 162], floorTintA: 0.09,
-    darkOverlay: [38, 26, 44], darkOverlayA: 0.08,
-    sunColor: [255, 222, 188], sunAlpha: 0.24, sunSkew: 0.24,
-    lampGlow: 0.34, pendantGlow: 0.42, screenGlow: 0.30,
+    h: 6.8,
+    skyTop: [132, 160, 214], skyBot: [252, 210, 178],
+    treeA: [98, 138, 118], treeB: [140, 174, 138],
+    floorTint: [255, 204, 166], floorTintA: 0.08,
+    darkOverlay: [38, 28, 44], darkOverlayA: 0.05,
+    sunColor: [255, 224, 188], sunAlpha: 0.25, sunSkew: 0.24,
+    lampGlow: 0.32, pendantGlow: 0.42, screenGlow: 0.28,
     holoBoost: 0.92, bokehAlpha: 0.14, starAlpha: 0.08,
-    nightFactor: 0.12, duskFactor: 0.32,
+    nightFactor: 0.10, duskFactor: 0.28, interiorWarmLift: 0.20,
   },
   {
-    h: 9.5,
-    skyTop: [152, 204, 238], skyBot: [244, 243, 232],
+    h: 9.0,
+    skyTop: [150, 204, 240], skyBot: [244, 243, 232],
     treeA: [114, 160, 124], treeB: [146, 184, 144],
     floorTint: [255, 250, 240], floorTintA: 0.0,
     darkOverlay: [18, 26, 48], darkOverlayA: 0.0,
-    sunColor: [255, 247, 218], sunAlpha: 0.27, sunSkew: 0.34,
-    lampGlow: 0.06, pendantGlow: 0.08, screenGlow: 0.14,
+    sunColor: [255, 247, 218], sunAlpha: 0.28, sunSkew: 0.34,
+    lampGlow: 0.06, pendantGlow: 0.09, screenGlow: 0.14,
     holoBoost: 0.82, bokehAlpha: 0.0, starAlpha: 0.0,
-    nightFactor: 0.0, duskFactor: 0.0,
+    nightFactor: 0.0, duskFactor: 0.0, interiorWarmLift: 0.0,
   },
   {
     h: 14.8,
-    skyTop: [188, 210, 230], skyBot: [252, 230, 194],
+    skyTop: [186, 210, 232], skyBot: [252, 230, 194],
     treeA: [120, 152, 110], treeB: [162, 178, 126],
-    floorTint: [255, 214, 156], floorTintA: 0.08,
-    darkOverlay: [42, 28, 16], darkOverlayA: 0.02,
+    floorTint: [255, 216, 160], floorTintA: 0.07,
+    darkOverlay: [42, 28, 16], darkOverlayA: 0.015,
     sunColor: [255, 224, 168], sunAlpha: 0.33, sunSkew: 0.56,
     lampGlow: 0.14, pendantGlow: 0.20, screenGlow: 0.20,
     holoBoost: 0.88, bokehAlpha: 0.04, starAlpha: 0.0,
-    nightFactor: 0.0, duskFactor: 0.08,
+    nightFactor: 0.0, duskFactor: 0.08, interiorWarmLift: 0.06,
   },
   {
-    h: 17.8,
-    skyTop: [78, 62, 108], skyBot: [242, 146, 106],
-    treeA: [60, 62, 76], treeB: [90, 78, 84],
-    floorTint: [240, 134, 84], floorTintA: 0.15,
-    darkOverlay: [34, 22, 44], darkOverlayA: 0.23,
-    sunColor: [255, 170, 114], sunAlpha: 0.22, sunSkew: 0.72,
-    lampGlow: 0.76, pendantGlow: 0.84, screenGlow: 0.68,
-    holoBoost: 1.16, bokehAlpha: 0.56, starAlpha: 0.24,
-    nightFactor: 0.22, duskFactor: 0.95,
+    h: 18.1,
+    skyTop: [84, 68, 116], skyBot: [246, 154, 112],
+    treeA: [64, 66, 82], treeB: [94, 82, 90],
+    floorTint: [246, 148, 96], floorTintA: 0.13,
+    darkOverlay: [36, 24, 44], darkOverlayA: 0.13,
+    sunColor: [255, 176, 118], sunAlpha: 0.22, sunSkew: 0.72,
+    lampGlow: 0.74, pendantGlow: 0.84, screenGlow: 0.62,
+    holoBoost: 1.16, bokehAlpha: 0.58, starAlpha: 0.24,
+    nightFactor: 0.22, duskFactor: 0.94, interiorWarmLift: 0.48,
   },
   {
-    h: 20.0,
-    skyTop: [24, 34, 70], skyBot: [86, 66, 102],
-    treeA: [32, 42, 62], treeB: [48, 58, 78],
-    floorTint: [64, 80, 136], floorTintA: 0.15,
-    darkOverlay: [16, 20, 44], darkOverlayA: 0.35,
-    sunColor: [180, 160, 220], sunAlpha: 0.04, sunSkew: 0.64,
-    lampGlow: 0.94, pendantGlow: 0.96, screenGlow: 0.92,
-    holoBoost: 1.34, bokehAlpha: 0.84, starAlpha: 0.66,
-    nightFactor: 0.72, duskFactor: 0.45,
+    h: 20.3,
+    skyTop: [30, 44, 86], skyBot: [112, 84, 122],
+    treeA: [38, 52, 76], treeB: [58, 72, 98],
+    floorTint: [158, 112, 86], floorTintA: 0.09,
+    darkOverlay: [22, 24, 48], darkOverlayA: 0.18,
+    sunColor: [188, 168, 224], sunAlpha: 0.03, sunSkew: 0.64,
+    lampGlow: 0.94, pendantGlow: 0.98, screenGlow: 0.86,
+    holoBoost: 1.30, bokehAlpha: 0.88, starAlpha: 0.68,
+    nightFactor: 0.66, duskFactor: 0.42, interiorWarmLift: 0.82,
   },
   {
-    h: 22.0,
-    skyTop: [10, 16, 34], skyBot: [28, 42, 74],
-    treeA: [22, 36, 54], treeB: [34, 52, 74],
-    floorTint: [34, 62, 118], floorTintA: 0.16,
-    darkOverlay: [10, 16, 36], darkOverlayA: 0.44,
-    sunColor: [130, 170, 255], sunAlpha: 0.0, sunSkew: 0.48,
-    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 1.0,
-    holoBoost: 1.45, bokehAlpha: 0.96, starAlpha: 0.94,
-    nightFactor: 1.0, duskFactor: 0.0,
+    h: 21.7,
+    skyTop: [18, 28, 58], skyBot: [46, 66, 108],
+    treeA: [30, 48, 72], treeB: [46, 68, 96],
+    floorTint: [96, 78, 86], floorTintA: 0.08,
+    darkOverlay: [18, 24, 48], darkOverlayA: 0.24,
+    sunColor: [148, 184, 255], sunAlpha: 0.0, sunSkew: 0.48,
+    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 0.96,
+    holoBoost: 1.38, bokehAlpha: 0.98, starAlpha: 0.96,
+    nightFactor: 1.0, duskFactor: 0.0, interiorWarmLift: 0.92,
   },
   {
     h: 24.0,
-    skyTop: [10, 16, 34], skyBot: [28, 42, 74],
-    treeA: [22, 36, 54], treeB: [34, 52, 74],
-    floorTint: [34, 62, 118], floorTintA: 0.16,
-    darkOverlay: [10, 16, 36], darkOverlayA: 0.44,
-    sunColor: [130, 170, 255], sunAlpha: 0.0, sunSkew: 0.48,
-    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 1.0,
-    holoBoost: 1.45, bokehAlpha: 0.96, starAlpha: 0.94,
-    nightFactor: 1.0, duskFactor: 0.0,
+    skyTop: [18, 28, 58], skyBot: [46, 66, 108],
+    treeA: [30, 48, 72], treeB: [46, 68, 96],
+    floorTint: [96, 78, 86], floorTintA: 0.08,
+    darkOverlay: [18, 24, 48], darkOverlayA: 0.24,
+    sunColor: [148, 184, 255], sunAlpha: 0.0, sunSkew: 0.48,
+    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 0.96,
+    holoBoost: 1.38, bokehAlpha: 0.98, starAlpha: 0.96,
+    nightFactor: 1.0, duskFactor: 0.0, interiorWarmLift: 0.92,
   },
 ];
+
+// Frozen RGB palette targets & scratch buffers for 100% zero-GC `sampleTargetLighting`
+const W_RGB_SPARKLE_TOP = [142, 206, 248];
+const W_RGB_SPARKLE_BOT = [254, 246, 224];
+const W_RGB_SPARKLE_SUN = [255, 244, 194];
+const W_RGB_PARTLY_TOP = [138, 180, 218];
+const W_RGB_PARTLY_BOT = [228, 234, 238];
+const W_RGB_BREEZE_TOP = [136, 198, 238];
+const W_RGB_BREEZE_BOT = [236, 244, 238];
+const W_RGB_CLOUDY_TOP = [124, 144, 168];
+const W_RGB_CLOUDY_BOT = [194, 204, 214];
+const W_RGB_MIST_TOP = [150, 164, 180];
+const W_RGB_MIST_BOT = [216, 224, 230];
+const W_RGB_DRIZZLE_TOP = [108, 130, 156];
+const W_RGB_DRIZZLE_BOT = [174, 188, 202];
+const W_RGB_RAIN_TOP = [66, 90, 126];
+const W_RGB_RAIN_BOT = [124, 148, 178];
+const W_RGB_THUNDER_TOP = [48, 64, 96];
+const W_RGB_THUNDER_BOT = [96, 114, 142];
+const W_RGB_SNOW_TOP = [154, 180, 212];
+const W_RGB_SNOW_BOT = [228, 236, 246];
+const W_RGB_SAKURA_TOP = [166, 204, 242];
+const W_RGB_SAKURA_BOT = [254, 230, 236];
+const W_RGB_SAKURA_SUN = [255, 228, 224];
+const W_RGB_RAINBOW_TOP = [124, 198, 244];
+const W_RGB_RAINBOW_BOT = [244, 248, 242];
+const W_RGB_STORM_TOP = [96, 92, 128];
+const W_RGB_STORM_BOT = [160, 152, 184];
+const W_RGB_WARM_FLOOR = [238, 184, 124];
+const W_RGB_DAY_FALLBACK = [230, 237, 244];
+const W_RGB_DUSK_FALLBACK = [78, 62, 88];
+const W_RGB_NIGHT_FALLBACK = [18, 26, 48];
+const W_RGB_INK_DARK = [20, 26, 40];
+const W_RGB_DARK_TOP = [10, 15, 30];
+const W_RGB_DARK_BOT = [8, 12, 24];
+const W_RGB_LIGHT_TOP = [252, 252, 250];
+const W_RGB_LIGHT_BOT = [188, 178, 162];
+const SCRATCH_BG_MID = [0, 0, 0];
 
 function createLightingState() {
   return {
     bgTop: [223, 236, 245],
     bgMid: [237, 234, 224],
     bgBot: [228, 220, 206],
-    skyTop: [152, 204, 238],
+    skyTop: [150, 204, 240],
     skyBot: [244, 243, 232],
     treeA: [114, 160, 124],
     treeB: [146, 184, 144],
@@ -675,16 +941,17 @@ function createLightingState() {
     darkOverlay: [18, 26, 48],
     darkOverlayA: 0,
     sunColor: [255, 247, 218],
-    sunAlpha: 0.27,
+    sunAlpha: 0.28,
     sunSkew: 0.34,
     lampGlow: 0.06,
-    pendantGlow: 0.08,
+    pendantGlow: 0.09,
     screenGlow: 0.14,
     holoBoost: 0.82,
     bokehAlpha: 0,
     starAlpha: 0,
     nightFactor: 0,
     duskFactor: 0,
+    interiorWarmLift: 0,
   };
 }
 
@@ -724,58 +991,145 @@ function sampleTargetLighting(townHour, weather, themeColors, inkDark, out) {
   out.starAlpha = lerp(a.starAlpha, b.starAlpha, s);
   out.nightFactor = lerp(a.nightFactor, b.nightFactor, s);
   out.duskFactor = lerp(a.duskFactor, b.duskFactor, s);
+  out.interiorWarmLift = lerp(a.interiorWarmLift, b.interiorWarmLift, s);
 
-  if (weather === "cloudy" || weather === "drizzle") {
-    for (let i = 0; i < 3; i++) {
-      out.skyTop[i] = lerp(out.skyTop[i], [116, 134, 156][i], 0.36);
-      out.skyBot[i] = lerp(out.skyBot[i], [186, 196, 206][i], 0.36);
-    }
-    out.sunAlpha *= 0.35;
-    out.lampGlow = Math.min(1, out.lampGlow + 0.25);
-    out.pendantGlow = Math.min(1, out.pendantGlow + 0.28);
-    out.darkOverlayA = Math.min(0.50, out.darkOverlayA + 0.05);
-    out.starAlpha *= 0.25;
-  } else if (weather === "rain" || weather === "thunder") {
-    for (let i = 0; i < 3; i++) {
-      out.skyTop[i] = lerp(out.skyTop[i], [68, 86, 114][i], 0.52);
-      out.skyBot[i] = lerp(out.skyBot[i], [126, 144, 168][i], 0.50);
-    }
-    out.sunAlpha *= 0.12;
-    out.lampGlow = Math.min(1, out.lampGlow + 0.45);
-    out.pendantGlow = Math.min(1, out.pendantGlow + 0.48);
-    out.screenGlow = Math.min(1, out.screenGlow + 0.32);
-    out.darkOverlayA = Math.min(0.52, out.darkOverlayA + 0.11);
-    out.starAlpha = 0;
-  } else if (weather === "storm_fog") {
-    for (let i = 0; i < 3; i++) {
-      out.skyTop[i] = lerp(out.skyTop[i], [104, 102, 128][i], 0.54);
-      out.skyBot[i] = lerp(out.skyBot[i], [164, 162, 182][i], 0.52);
-    }
-    out.sunAlpha *= 0.15;
-    out.lampGlow = Math.min(1, out.lampGlow + 0.50);
-    out.pendantGlow = Math.min(1, out.pendantGlow + 0.54);
-    out.darkOverlayA = Math.min(0.52, out.darkOverlayA + 0.14);
-    out.starAlpha = 0;
+  const dayWt = 1 - out.nightFactor * 0.72;
+
+  switch (weather) {
+    case "sparkle_sun":
+      lerpRgbInPlace(out.skyTop, W_RGB_SPARKLE_TOP, 0.24 * dayWt);
+      lerpRgbInPlace(out.skyBot, W_RGB_SPARKLE_BOT, 0.28 * dayWt);
+      lerpRgbInPlace(out.sunColor, W_RGB_SPARKLE_SUN, 0.45 * dayWt);
+      out.sunAlpha = Math.min(0.42, out.sunAlpha * 1.28);
+      break;
+    case "sun":
+      break;
+    case "partly_cloudy":
+      lerpRgbInPlace(out.skyTop, W_RGB_PARTLY_TOP, 0.20 * dayWt);
+      lerpRgbInPlace(out.skyBot, W_RGB_PARTLY_BOT, 0.20 * dayWt);
+      out.sunAlpha *= 0.84;
+      out.starAlpha *= 0.72;
+      break;
+    case "breeze":
+      lerpRgbInPlace(out.skyTop, W_RGB_BREEZE_TOP, 0.18 * dayWt);
+      lerpRgbInPlace(out.skyBot, W_RGB_BREEZE_BOT, 0.18 * dayWt);
+      out.sunAlpha *= 0.96;
+      break;
+    case "cloudy":
+      lerpRgbInPlace(out.skyTop, W_RGB_CLOUDY_TOP, 0.42 * dayWt);
+      lerpRgbInPlace(out.skyBot, W_RGB_CLOUDY_BOT, 0.42 * dayWt);
+      out.sunAlpha *= 0.28;
+      out.lampGlow = Math.min(1, out.lampGlow + 0.26);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.30);
+      out.darkOverlayA = Math.min(0.30, out.darkOverlayA + 0.04);
+      out.interiorWarmLift = Math.min(1, out.interiorWarmLift + 0.18);
+      out.starAlpha *= 0.22;
+      break;
+    case "overcast_mist":
+      lerpRgbInPlace(out.skyTop, W_RGB_MIST_TOP, 0.46 * dayWt);
+      lerpRgbInPlace(out.skyBot, W_RGB_MIST_BOT, 0.50 * dayWt);
+      out.sunAlpha *= 0.18;
+      out.lampGlow = Math.min(1, out.lampGlow + 0.28);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.34);
+      out.darkOverlayA = Math.min(0.29, out.darkOverlayA + 0.03);
+      out.interiorWarmLift = Math.min(1, out.interiorWarmLift + 0.22);
+      out.starAlpha *= 0.15;
+      break;
+    case "drizzle":
+      lerpRgbInPlace(out.skyTop, W_RGB_DRIZZLE_TOP, 0.44 * dayWt);
+      lerpRgbInPlace(out.skyBot, W_RGB_DRIZZLE_BOT, 0.42 * dayWt);
+      out.sunAlpha *= 0.24;
+      out.lampGlow = Math.min(1, out.lampGlow + 0.32);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.36);
+      out.darkOverlayA = Math.min(0.31, out.darkOverlayA + 0.05);
+      out.interiorWarmLift = Math.min(1, out.interiorWarmLift + 0.26);
+      out.starAlpha *= 0.14;
+      break;
+    case "rain":
+      lerpRgbInPlace(out.skyTop, W_RGB_RAIN_TOP, 0.54 * dayWt + 0.16);
+      lerpRgbInPlace(out.skyBot, W_RGB_RAIN_BOT, 0.50 * dayWt + 0.12);
+      lerpRgbInPlace(out.floorTint, W_RGB_WARM_FLOOR, 0.22);
+      out.sunAlpha *= 0.10;
+      out.lampGlow = Math.min(1, out.lampGlow + 0.48);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.54);
+      out.screenGlow = Math.min(1, out.screenGlow + 0.28);
+      out.darkOverlayA = Math.min(0.32, out.darkOverlayA + 0.07);
+      out.interiorWarmLift = Math.min(1, out.interiorWarmLift + 0.42);
+      out.starAlpha = 0;
+      break;
+    case "thunder":
+      lerpRgbInPlace(out.skyTop, W_RGB_THUNDER_TOP, 0.62 * dayWt + 0.20);
+      lerpRgbInPlace(out.skyBot, W_RGB_THUNDER_BOT, 0.58 * dayWt + 0.16);
+      lerpRgbInPlace(out.floorTint, W_RGB_WARM_FLOOR, 0.26);
+      out.sunAlpha *= 0.06;
+      out.lampGlow = Math.min(1, out.lampGlow + 0.58);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.64);
+      out.screenGlow = Math.min(1, out.screenGlow + 0.34);
+      out.darkOverlayA = Math.min(0.34, out.darkOverlayA + 0.09);
+      out.interiorWarmLift = Math.min(1, out.interiorWarmLift + 0.52);
+      out.starAlpha = 0;
+      break;
+    case "snow":
+      lerpRgbInPlace(out.skyTop, W_RGB_SNOW_TOP, 0.42 * dayWt);
+      lerpRgbInPlace(out.skyBot, W_RGB_SNOW_BOT, 0.48 * dayWt);
+      lerpRgbInPlace(out.floorTint, W_RGB_WARM_FLOOR, 0.38);
+      out.floorTintA = Math.max(out.floorTintA, 0.06);
+      out.sunAlpha *= 0.32;
+      out.lampGlow = Math.min(1, out.lampGlow + 0.40);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.46);
+      out.darkOverlayA = Math.min(0.28, out.darkOverlayA + 0.02);
+      out.interiorWarmLift = Math.min(1, out.interiorWarmLift + 0.46);
+      out.starAlpha *= 0.30;
+      break;
+    case "sakura_wind":
+      lerpRgbInPlace(out.skyTop, W_RGB_SAKURA_TOP, 0.26 * dayWt);
+      lerpRgbInPlace(out.skyBot, W_RGB_SAKURA_BOT, 0.42 * dayWt);
+      lerpRgbInPlace(out.sunColor, W_RGB_SAKURA_SUN, 0.38 * dayWt);
+      out.sunAlpha = Math.min(0.38, out.sunAlpha * 1.06);
+      break;
+    case "rainbow_clear":
+      lerpRgbInPlace(out.skyTop, W_RGB_RAINBOW_TOP, 0.34 * dayWt);
+      lerpRgbInPlace(out.skyBot, W_RGB_RAINBOW_BOT, 0.30 * dayWt);
+      out.sunAlpha = Math.min(0.40, out.sunAlpha * 1.18);
+      break;
+    case "storm_fog":
+      lerpRgbInPlace(out.skyTop, W_RGB_STORM_TOP, 0.56 * dayWt + 0.16);
+      lerpRgbInPlace(out.skyBot, W_RGB_STORM_BOT, 0.54 * dayWt + 0.14);
+      out.sunAlpha *= 0.10;
+      out.lampGlow = Math.min(1, out.lampGlow + 0.50);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.54);
+      out.screenGlow = Math.min(1, out.screenGlow + 0.26);
+      out.darkOverlayA = Math.min(0.34, out.darkOverlayA + 0.09);
+      out.interiorWarmLift = Math.min(1, out.interiorWarmLift + 0.40);
+      out.starAlpha = 0;
+      break;
+    default:
+      break;
   }
 
-  const dayRgb = hexToRgbArr(themeColors?.backdropDay, [230, 237, 244]);
-  const duskRgb = hexToRgbArr(themeColors?.backdropDusk, [78, 62, 88]);
-  const nightRgb = hexToRgbArr(themeColors?.backdropNight, [15, 23, 42]);
-
-  let mid = mixRgb(dayRgb, duskRgb, out.duskFactor);
-  mid = mixRgb(mid, nightRgb, out.nightFactor);
-
-  if (inkDark && out.nightFactor < 0.65) {
-    mid = mixRgb(mid, [18, 24, 38], 0.68 * (1 - out.nightFactor));
+  // Harmonize `ink-dark` theme smoothly with a cozy ambient interior lift
+  if (inkDark && out.nightFactor < 0.55) {
+    out.pendantGlow = Math.max(out.pendantGlow, 0.28);
+    out.lampGlow = Math.max(out.lampGlow, 0.18);
+    out.interiorWarmLift = Math.max(out.interiorWarmLift, 0.18);
   }
-  const top = mixRgb(mid, out.nightFactor > 0.4 || inkDark ? [8, 13, 26] : [252, 252, 250], 0.16);
-  const bot = mixRgb(mid, out.nightFactor > 0.4 || inkDark ? [6, 10, 20] : [188, 178, 162], 0.18);
 
-  for (let i = 0; i < 3; i++) {
-    out.bgTop[i] = top[i];
-    out.bgMid[i] = mid[i];
-    out.bgBot[i] = bot[i];
+  const dayRgb = hexToRgbArr(themeColors?.backdropDay, W_RGB_DAY_FALLBACK);
+  const duskRgb = hexToRgbArr(themeColors?.backdropDusk, W_RGB_DUSK_FALLBACK);
+  const nightRgb = hexToRgbArr(themeColors?.backdropNight, W_RGB_NIGHT_FALLBACK);
+
+  mixRgbInPlace(SCRATCH_BG_MID, dayRgb, duskRgb, out.duskFactor);
+  mixRgbInPlace(SCRATCH_BG_MID, SCRATCH_BG_MID, nightRgb, out.nightFactor);
+
+  if (inkDark && out.nightFactor < 0.72) {
+    mixRgbInPlace(SCRATCH_BG_MID, SCRATCH_BG_MID, W_RGB_INK_DARK, 0.72 * (1 - out.nightFactor));
   }
+  const darkBg = out.nightFactor > 0.38 || inkDark;
+  mixRgbInPlace(out.bgTop, SCRATCH_BG_MID, darkBg ? W_RGB_DARK_TOP : W_RGB_LIGHT_TOP, darkBg ? 0.18 : 0.16);
+  out.bgMid[0] = SCRATCH_BG_MID[0];
+  out.bgMid[1] = SCRATCH_BG_MID[1];
+  out.bgMid[2] = SCRATCH_BG_MID[2];
+  mixRgbInPlace(out.bgBot, SCRATCH_BG_MID, darkBg ? W_RGB_DARK_BOT : W_RGB_LIGHT_BOT, darkBg ? 0.20 : 0.18);
   return out;
 }
 
@@ -926,14 +1280,15 @@ function drawVectorEmote(ctx, emote, cx, cy, size = 12, simTime = 0) {
   ctx.restore();
 }
 
-function wrapBubbleText(ctx, rawText, maxWidth, maxLines = 2) {
+function wrapBubbleText(ctx, rawText, maxWidth, maxLines = 2, measureWidth = null) {
   const text = String(rawText || "").replace(/\s+/g, " ").trim();
   if (!text) return [];
   const lines = [];
   let cur = "";
   for (const ch of text) {
     const test = cur + ch;
-    if (ctx.measureText(test).width > maxWidth && cur.length > 0) {
+    const tw = measureWidth ? measureWidth(test) : ctx.measureText(test).width;
+    if (tw > maxWidth && cur.length > 0) {
       lines.push(cur);
       cur = ch === " " ? "" : ch;
       if (lines.length >= maxLines) {
@@ -984,8 +1339,49 @@ export function createOfficeEngine25D(canvas, options = {}) {
       options.citizenCount ?? 4,
     );
 
-  // Pre-baked global glow / cone / vignette / sunbeam stamps (ZERO per-frame gradients or shadowBlur!)
+  // Pre-baked global glow / cone / vignette / sunbeam / weather stamps (ZERO per-frame gradients or shadowBlur!)
   const stamps = buildPrebakedStamps();
+
+  // Bounded `ctx.measureText` width & wrapped-bubble caches (max 512 / 256 entries, keyed by `font|text`)
+  const textWidthCache = new Map();
+  const bubbleWrapCache = new Map();
+
+  function measureTextWidthCached(text) {
+    const s = String(text || "");
+    if (!s) return 0;
+    const key = `${ctx.font}|${s}`;
+    const cached = textWidthCache.get(key);
+    if (cached !== undefined) return cached;
+    const w = ctx.measureText(s).width;
+    if (textWidthCache.size >= TEXT_WIDTH_CACHE_MAX) {
+      let drop = TEXT_WIDTH_CACHE_MAX >> 2;
+      for (const k of textWidthCache.keys()) {
+        textWidthCache.delete(k);
+        if (--drop <= 0) break;
+      }
+    }
+    textWidthCache.set(key, w);
+    return w;
+  }
+
+  function wrapBubbleTextCached(rawText, maxWidth, maxLines = 2) {
+    const key = `${ctx.font}|${maxWidth}|${maxLines}|${rawText}`;
+    const cached = bubbleWrapCache.get(key);
+    if (cached !== undefined) return cached;
+    const lines = wrapBubbleText(ctx, rawText, maxWidth, maxLines, measureTextWidthCached);
+    if (bubbleWrapCache.size >= BUBBLE_WRAP_CACHE_MAX) {
+      let drop = BUBBLE_WRAP_CACHE_MAX >> 2;
+      for (const k of bubbleWrapCache.keys()) {
+        bubbleWrapCache.delete(k);
+        if (--drop <= 0) break;
+      }
+    }
+    bubbleWrapCache.set(key, lines);
+    return lines;
+  }
+
+  // Cached `ink-dark` flag updated via MutationObserver (ZERO per-frame DOM reads inside RAF!)
+  let cachedInkDark = isAppInkDark();
 
   // Derived layout geometry + offscreen static caches rebuilt on `setLayout`
   let pathfinder = null;
@@ -994,11 +1390,12 @@ export function createOfficeEngine25D(canvas, options = {}) {
   let floorCache = null; // { canvas, ox, oy, w, h }
   let wallFrameCache = null; // { canvas, ox, oy, w, h }
   const spriteCache = new Map(); // key -> { canvas, ox, oy, w, h }
+  const residentAnchorById = new Map(); // residentId -> anchor object (O(1) lookup, zero per-frame `.find()`)
 
   // World & simulation state
   const townState = {
     groupId: layout.groupId || options.groupId || "default-group",
-    groupName: "织星工作室",
+    groupName: "现代工作室",
     townHour: 10.2,
     townDay: 1,
     dayPhase: "day",
@@ -1043,12 +1440,35 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const b = i * DUST_STRIDE;
     dustPool[b] = 1.0 + ((i * 7.3) % (ISO_COLS - 2));
     dustPool[b + 1] = 1.0 + ((i * 4.9) % (ISO_ROWS - 2));
-    dustPool[b + 2] = 0.4 + ((i * 1.37) % 2.3);
+    dustPool[b + 2] = 0.4 + ((i * 1.37) % 2.4);
     dustPool[b + 3] = 0.08 + (i % 4) * 0.035;
     dustPool[b + 4] = 0.04 + (i % 3) * 0.03;
     dustPool[b + 5] = i * 0.9;
-    dustPool[b + 6] = 1.2 + (i % 3) * 0.55;
+    dustPool[b + 6] = 1.15 + (i % 3) * 0.55;
   }
+
+  // Zero-GC pooled exterior curtain-wall weather array (0..63 = NW wall, 64..127 = NE wall)
+  // Layout: [u, v, speedU, speedV, size, phase, variant]
+  const extWeatherPool = new Float32Array(MAX_EXT_WEATHER * EXT_WEATHER_STRIDE);
+  for (let i = 0; i < MAX_EXT_WEATHER; i++) {
+    const b = i * EXT_WEATHER_STRIDE;
+    const h1 = ((i * 2654435761) >>> 0) / 4294967295;
+    const h2 = (((i + 37) * 2246822519) >>> 0) / 4294967295;
+    const h3 = (((i + 91) * 3266489917) >>> 0) / 4294967295;
+    extWeatherPool[b] = h1; // u in [0, 1)
+    extWeatherPool[b + 1] = h2; // v in [0, 1)
+    extWeatherPool[b + 2] = 0.72 + h3 * 0.56; // speedU multiplier
+    extWeatherPool[b + 3] = 0.75 + ((i * 17) % 11) * 0.048; // speedV multiplier
+    extWeatherPool[b + 4] = 0.75 + (i % 4) * 0.34; // size scale
+    extWeatherPool[b + 5] = h3 * Math.PI * 2; // phase offset
+    extWeatherPool[b + 6] = i % 3; // color / layer variant (0, 1, 2)
+  }
+
+  // Scratch RGB buffers for zero-GC exterior sky/sea strip updates
+  const scratchSkyTop = [0, 0, 0];
+  const scratchSkyBot = [0, 0, 0];
+  const scratchSeaFar = [0, 0, 0];
+  const scratchSeaNear = [0, 0, 0];
 
   const bokehDots = Array.from({ length: 24 }, (_, i) => ({
     u: 0.05 + (i / 24) * 0.9 + Math.sin(i * 4.1) * 0.02,
@@ -1058,7 +1478,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
     phase: i * 1.1,
   }));
 
+  // Restrained distant lightning glow envelope (100-150ms smooth fade, comfortable on eyes)
   let lightningFlash = 0;
+  let lightningAge = 1;
+  let lightningDuration = 0.13;
+  let lightningPeak = 0;
   let nextLightningAt = 0;
   let fireworksUntil = 0;
   let nextFireworkAt = 0;
@@ -1170,6 +1594,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
     },
   });
   const cam = camera.cam;
+  let cameraScaleMin = 0.42;
+  let cameraScaleMax = 2.35;
+
+  function applyCameraScaleLimits(lo, hi) {
+    cameraScaleMin = lo;
+    cameraScaleMax = hi;
+    camera.setScaleLimits(lo, hi);
+  }
 
   function worldToScreen(wx, wy) {
     return camera.worldToScreen(wx, wy);
@@ -2380,6 +2812,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
       ...layout,
       residentAnchors: makeResidentAnchorsRecord(layout),
     };
+    residentAnchorById.clear();
+    for (const [rid, ra] of Object.entries(anchorSpec.residentAnchors)) {
+      residentAnchorById.set(rid, ra);
+    }
     pathfinder = createTownPathfinder(layout);
     anchors = createAnchorReservationRegistry(anchorSpec, pathfinder);
     geo = buildLayoutGeometry(layout);
@@ -2524,12 +2960,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
       const isoPos = floorGridToIso(rec.x / ts, rec.y / ts, ISO_COLS, ISO_ROWS);
       const dir = rec.facing || data.idleFacing || "down";
 
+      const modernMeta = kind === "resident" ? MODERN_RESIDENT_META[id] : null;
+      const normalizedPriority = data.priority === "side_quest" ? "autonomous" : (data.priority || "autonomous");
+
       actor = {
         id,
         kind,
-        name: data.name || id,
-        shortName: data.shortName || data.name || id,
-        title: data.title || "",
+        name: modernMeta ? modernMeta.name : (data.name || id),
+        shortName: modernMeta ? modernMeta.shortName : (data.shortName || data.name || id),
+        title: modernMeta ? modernMeta.title : (data.title || ""),
         avatar: data.avatar || "",
         ownerId: data.ownerId || "",
         mine: Boolean(data.mine),
@@ -2542,7 +2981,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         slotId: rec.slotId,
         reservation: rec,
         activity: data.activity || data.defaultActivity || "idle",
-        priority: data.priority || "autonomous",
+        priority: normalizedPriority,
         stateVersion: Number(data.stateVersion) || 0,
         sleeping: Boolean(data.sleeping),
         moodWeather: data.moodWeather || "sun",
@@ -2574,9 +3013,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
       return actor;
     }
 
-    actor.name = data.name || actor.name;
-    actor.shortName = data.shortName || actor.shortName || actor.name;
-    actor.title = data.title ?? actor.title;
+    const modernMeta = actor.kind === "resident" ? MODERN_RESIDENT_META[id] : null;
+    actor.name = modernMeta ? modernMeta.name : (data.name || actor.name);
+    actor.shortName = modernMeta ? modernMeta.shortName : (data.shortName || actor.shortName || actor.name);
+    actor.title = modernMeta ? modernMeta.title : (data.title ?? actor.title);
     if (data.avatar && data.avatar !== actor.avatar) {
       actor.avatar = data.avatar;
       Object.assign(actor, resolveActorAppearance(data.avatar, id, actor.residentDef));
@@ -2593,7 +3033,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const nextActivity = data.activity || actor.activity;
     const nextZone = data.zone || actor.zone;
     const nextSlotId = data.slotId || null;
-    actor.priority = data.priority || actor.priority;
+    actor.priority = data.priority === "side_quest" ? "autonomous" : (data.priority || actor.priority);
     actor.urgent = isRealTaskUrgent({ ...data, activity: nextActivity, priority: actor.priority }, actor.task, actor.priority);
 
     const needsMove =
@@ -2693,7 +3133,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const realCount = countRealCitizens();
     for (const def of residentDefs) {
       if (shouldShowResidentDef(def, realCount)) {
-        const anchor = (layout.residentAnchors || []).find((r) => r.residentId === def.id);
+        const anchor = residentAnchorById.get(def.id);
         createOrUpdateActor(
           def.id,
           {
@@ -2953,9 +3393,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
       const t = snapshot.town;
       if (Number.isFinite(t.townHour)) townState.townHour = t.townHour;
       if (Number.isFinite(t.townDay)) townState.townDay = t.townDay;
-      townState.dayPhase = t.dayPhase || dayPhaseForHour(townState.townHour);
+      townState.dayPhase = t.dayPhase || dayPhaseForOfficeHour(townState.townHour);
       if (Number.isFinite(t.dayCycleMs) && t.dayCycleMs > 1000) townState.dayCycleMs = t.dayCycleMs;
-      if (t.weather) townState.weather = t.weather;
+      if (t.weather) townState.weather = normalizeWeatherId(t.weather, townState.weather);
       if (t.vividness) townState.vividness = t.vividness;
       if (t.residentMode === "auto" || t.residentMode === "all" || t.residentMode === "off") {
         residentMode = t.residentMode;
@@ -3009,10 +3449,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     switch (type) {
       case "npc_intent": {
-        if (Number.isFinite(data.townHour)) townState.townHour = data.townHour;
+        if (Number.isFinite(data.townHour)) {
+          townState.townHour = data.townHour;
+          if (!data.dayPhase) townState.dayPhase = dayPhaseForOfficeHour(townState.townHour);
+        }
         if (Number.isFinite(data.townDay)) townState.townDay = data.townDay;
         if (data.dayPhase) townState.dayPhase = data.dayPhase;
-        if (data.weather) townState.weather = data.weather;
+        if (data.weather) townState.weather = normalizeWeatherId(data.weather, townState.weather);
         townState.lastClockTickMs = nowMs;
         const intents = Array.isArray(data.intents) ? data.intents : [];
         for (const intent of intents) {
@@ -3041,8 +3484,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
         break;
       case "town_event": {
         townState.activeEvent = data.event || null;
-        if (data.weather) townState.weather = data.weather;
-        if (Number.isFinite(data.townHour)) townState.townHour = data.townHour;
+        if (data.weather) townState.weather = normalizeWeatherId(data.weather, townState.weather);
+        if (Number.isFinite(data.townHour)) {
+          townState.townHour = data.townHour;
+          if (!data.dayPhase) townState.dayPhase = dayPhaseForOfficeHour(townState.townHour);
+        }
         if (Number.isFinite(data.townDay)) townState.townDay = data.townDay;
         if (data.dayPhase) townState.dayPhase = data.dayPhase;
         if (Number.isFinite(data.layoutSeed) && Math.trunc(data.layoutSeed) !== layout.layoutSeed) {
@@ -3060,10 +3506,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
         const postman = actors.get("resident:postman");
         if (postman) {
           commandActorToZone(postman, "plaza", { activity: "stroll", run: true });
-          const text = pickResidentLine("resident:postman", "morning_paper", {
-            townHour: townState.townHour,
-            weather: townState.weather,
-          });
+          const text =
+            pickResidentLine("resident:postman", "morning_paper", {
+              townHour: townState.townHour,
+              weather: townState.weather,
+            }) || pickOfficeFallbackLine("morning_paper", nowMs / 1000);
           pushBubble({ actorId: postman.id, style: "shout", text, emote: "sparkle", durationMs: 6500, priority: 5 }, nowMs);
         }
         break;
@@ -3083,11 +3530,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         break;
       }
       case "town_side_quest": {
-        const q = data.quest || data;
-        if (q?.status === "completed") {
-          const wp = isoToWorld(geo.lounge.rug.cx, geo.lounge.rug.cy, 1.5);
-          triggerConfetti(wp.x, wp.y, 24);
-        }
+        // Side-quest events retired per contract #89; ignore gracefully without throwing.
         break;
       }
       case "employee_changed": {
@@ -3114,11 +3557,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (townState.lastClockTickMs > 0 && townState.dayCycleMs > 0) {
       const dh = (dt * 1000 * 24) / townState.dayCycleMs;
       townState.townHour = (townState.townHour + dh) % 24;
-      townState.dayPhase = dayPhaseForHour(townState.townHour);
+      townState.dayPhase = dayPhaseForOfficeHour(townState.townHour);
     }
     townState.lastClockTickMs = nowMs;
 
-    sampleTargetLighting(townState.townHour, townState.weather, geo.colors, isAppInkDark(), litTarget);
+    sampleTargetLighting(townState.townHour, townState.weather, geo.colors, cachedInkDark, litTarget);
     if (!lightingInitialized) {
       for (const k of ["bgTop", "bgMid", "bgBot", "skyTop", "skyBot", "treeA", "treeB", "floorTint", "darkOverlay", "sunColor"]) {
         lit[k][0] = litTarget[k][0];
@@ -3137,6 +3580,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       lit.starAlpha = litTarget.starAlpha;
       lit.nightFactor = litTarget.nightFactor;
       lit.duskFactor = litTarget.duskFactor;
+      lit.interiorWarmLift = litTarget.interiorWarmLift;
       lightingInitialized = true;
     } else {
       const k = Math.min(1, dt * 3.8);
@@ -3162,6 +3606,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       lit.starAlpha = lerp(lit.starAlpha, litTarget.starAlpha, k);
       lit.nightFactor = lerp(lit.nightFactor, litTarget.nightFactor, k);
       lit.duskFactor = lerp(lit.duskFactor, litTarget.duskFactor, k);
+      lit.interiorWarmLift = lerp(lit.interiorWarmLift, litTarget.interiorWarmLift, k);
     }
 
     for (const [aid, b] of bubblesByActor.entries()) {
@@ -3220,7 +3665,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
       if (a.kind === "resident" && a.residentDef) {
         const def = a.residentDef;
-        const rAnchor = (layout.residentAnchors || []).find((r) => r.residentId === a.id);
+        const rAnchor = residentAnchorById.get(a.id);
         if (!a.moving && nowMs >= a.nextResidentActionAt) {
           const patrolSlots = Array.isArray(rAnchor?.patrolSlots) && rAnchor.patrolSlots.length > 1
             ? rAnchor.patrolSlots
@@ -3254,11 +3699,12 @@ export function createOfficeEngine25D(canvas, options = {}) {
                 : Math.random() < 0.45
                   ? "greeting"
                   : "idle";
-          const text = pickResidentLine(a.id, cat, {
-            townHour: townState.townHour,
-            weather: townState.weather,
-            seed: Math.floor(nowMs / 1000),
-          });
+          const text =
+            pickResidentLine(a.id, cat, {
+              townHour: townState.townHour,
+              weather: townState.weather,
+              seed: Math.floor(nowMs / 1000),
+            }) || pickOfficeFallbackLine(cat, Math.floor(nowMs / 1000) + a.seed);
           if (text) {
             pushBubble({ actorId: a.id, style: "speech", text, durationMs: 4200, priority: 1 }, nowMs);
           }
@@ -3299,47 +3745,158 @@ export function createOfficeEngine25D(canvas, options = {}) {
       }
     }
 
-    // Weather, confetti & fireworks (fixed Float32Array pool)
+    // Weather, confetti & fireworks (100% fixed Float32Array pools — zero per-frame allocations!)
     const weather = townState.weather;
     const density = reducedMotion ? 0.35 : 1.0;
+
+    // Restrained occasional distant lightning glow flash (110-150ms smooth fade, comfortable on eyes)
     if (weather === "thunder") {
-      if (nowMs >= nextLightningAt) {
-        lightningFlash = reducedMotion ? 0.12 : 0.36;
-        nextLightningAt = nowMs + 6000 + Math.random() * 9000;
+      if (nextLightningAt <= 0) {
+        nextLightningAt = nowMs + 3400 + Math.random() * 5200;
+      } else if (nowMs >= nextLightningAt) {
+        lightningDuration = 0.11 + Math.random() * 0.04;
+        lightningAge = 0;
+        lightningPeak = reducedMotion ? 0.06 : 0.17;
+        nextLightningAt = nowMs + 6800 + Math.random() * 9200;
       }
-      if (lightningFlash > 0) lightningFlash = Math.max(0, lightningFlash - dt * 2.1);
+      if (lightningAge < lightningDuration) {
+        lightningAge += dt;
+        const u = clamp(lightningAge / lightningDuration, 0, 1);
+        const env = u < 0.18 ? u / 0.18 : Math.pow(1 - (u - 0.18) / 0.82, 2.2);
+        lightningFlash = lightningPeak * env;
+      } else {
+        lightningFlash = 0;
+      }
     } else {
       lightningFlash = 0;
+      lightningAge = 1;
+      nextLightningAt = 0;
     }
 
-    if (weather === "breeze" || weather === "partly_cloudy") {
-      if (Math.random() < (weather === "breeze" ? 7 : 2.5) * density * dt) {
+    // Advance exterior curtain-wall weather Float32Array pool in-place
+    if (!reducedMotion) {
+      if (weather === "drizzle" || weather === "rain" || weather === "thunder") {
+        const baseV = weather === "drizzle" ? 1.45 : weather === "rain" ? 2.55 : 3.55;
+        const baseU = weather === "drizzle" ? -0.18 : weather === "rain" ? -0.34 : -0.52;
+        for (let i = 0; i < MAX_EXT_WEATHER; i++) {
+          const b = i * EXT_WEATHER_STRIDE;
+          let u = extWeatherPool[b] + baseU * extWeatherPool[b + 2] * dt;
+          let v = extWeatherPool[b + 1] - baseV * extWeatherPool[b + 3] * dt;
+          if (u < 0) u += 1;
+          else if (u >= 1) u -= 1;
+          if (v < 0) v += 1;
+          extWeatherPool[b] = u;
+          extWeatherPool[b + 1] = v;
+        }
+      } else if (weather === "snow") {
+        for (let i = 0; i < MAX_EXT_WEATHER; i++) {
+          const b = i * EXT_WEATHER_STRIDE;
+          const ph = extWeatherPool[b + 5] + dt * (1.25 + extWeatherPool[b + 2] * 0.55);
+          extWeatherPool[b + 5] = ph;
+          let u = extWeatherPool[b] + (Math.sin(ph) * 0.048 + 0.014) * dt;
+          let v = extWeatherPool[b + 1] - (0.13 + extWeatherPool[b + 3] * 0.10) * dt;
+          if (u < 0) u += 1;
+          else if (u >= 1) u -= 1;
+          if (v < 0) v += 1;
+          extWeatherPool[b] = u;
+          extWeatherPool[b + 1] = v;
+        }
+      } else if (weather === "sakura_wind") {
+        for (let i = 0; i < MAX_EXT_WEATHER; i++) {
+          const b = i * EXT_WEATHER_STRIDE;
+          const ph = extWeatherPool[b + 5] + dt * 2.15;
+          extWeatherPool[b + 5] = ph;
+          let u = extWeatherPool[b] + (0.145 * extWeatherPool[b + 2] + Math.sin(ph) * 0.028) * dt;
+          let v = extWeatherPool[b + 1] - (0.105 * extWeatherPool[b + 3] + Math.cos(ph * 0.85) * 0.022) * dt;
+          if (u >= 1) u -= 1;
+          else if (u < 0) u += 1;
+          if (v < 0) v += 1;
+          else if (v >= 1) v -= 1;
+          extWeatherPool[b] = u;
+          extWeatherPool[b + 1] = v;
+        }
+      } else if (weather === "breeze") {
+        for (let i = 0; i < MAX_EXT_WEATHER; i++) {
+          const b = i * EXT_WEATHER_STRIDE;
+          const ph = extWeatherPool[b + 5] + dt * 2.5;
+          extWeatherPool[b + 5] = ph;
+          let u = extWeatherPool[b] + 0.25 * extWeatherPool[b + 2] * dt;
+          let v = extWeatherPool[b + 1] + Math.sin(ph) * 0.032 * dt;
+          if (u >= 1) u -= 1;
+          if (v < 0.08) v = 0.92;
+          else if (v > 0.96) v = 0.12;
+          extWeatherPool[b] = u;
+          extWeatherPool[b + 1] = v;
+        }
+      }
+    }
+
+    // Spawn world-space perimeter weather particles into fixed `particles` pool
+    const worldSpanX = WORLD_BOUNDS.maxX - WORLD_BOUNDS.minX;
+    if (weather === "breeze") {
+      if (Math.random() < 5.5 * density * dt) {
         spawnParticle(
-          WORLD_BOUNDS.minX + Math.random() * (WORLD_BOUNDS.maxX - WORLD_BOUNDS.minX) * 0.8,
-          WORLD_BOUNDS.minY + Math.random() * 160,
-          38 + Math.random() * 28,
-          18 + Math.random() * 16,
-          3.2 + Math.random() * 1.5,
-          3.2,
-          Math.random() < 0.6 ? PK_PETAL : PK_LEAF,
+          WORLD_BOUNDS.minX + Math.random() * worldSpanX * 0.72,
+          WORLD_BOUNDS.minY + Math.random() * 145,
+          46 + Math.random() * 34,
+          14 + Math.random() * 14,
+          2.8 + Math.random() * 1.4,
+          3.1 + Math.random() * 0.9,
+          PK_LEAF,
+        );
+      }
+    } else if (weather === "sakura_wind") {
+      if (Math.random() < 6.8 * density * dt) {
+        spawnParticle(
+          WORLD_BOUNDS.minX + Math.random() * worldSpanX * 0.78,
+          WORLD_BOUNDS.minY + Math.random() * 155,
+          36 + Math.random() * 26,
+          16 + Math.random() * 14,
+          3.4 + Math.random() * 1.6,
+          3.2 + Math.random() * 1.1,
+          PK_PETAL,
+        );
+      }
+    } else if (weather === "snow") {
+      if (Math.random() < 4.4 * density * dt) {
+        spawnParticle(
+          WORLD_BOUNDS.minX + Math.random() * worldSpanX * 0.96,
+          WORLD_BOUNDS.minY + Math.random() * 90,
+          (Math.random() - 0.35) * 14,
+          22 + Math.random() * 16,
+          4.2 + Math.random() * 2.0,
+          1.9 + Math.random() * 1.3,
+          PK_SNOW,
+        );
+      }
+    } else if (weather === "overcast_mist") {
+      if (Math.random() < 1.9 * density * dt) {
+        spawnParticle(
+          WORLD_BOUNDS.minX - 60,
+          WORLD_BOUNDS.minY + 30 + Math.random() * 260,
+          18 + Math.random() * 12,
+          (Math.random() - 0.5) * 4,
+          6.0 + Math.random() * 2.5,
+          44,
+          PK_FOG,
         );
       }
     } else if (weather === "storm_fog") {
-      if (Math.random() < 4.5 * density * dt) {
+      if (Math.random() < 4.2 * density * dt) {
         spawnParticle(
-          WORLD_BOUNDS.minX - 40,
-          WORLD_BOUNDS.minY + Math.random() * 440,
-          28 + Math.random() * 18,
+          WORLD_BOUNDS.minX - 60,
+          WORLD_BOUNDS.minY + Math.random() * 410,
+          26 + Math.random() * 16,
           (Math.random() - 0.5) * 6,
-          5.0 + Math.random() * 2.0,
-          34,
+          5.2 + Math.random() * 2.2,
+          48,
           PK_FOG,
         );
       }
     }
 
     if (nowMs < fireworksUntil && nowMs >= nextFireworkAt) {
-      const fx = WORLD_BOUNDS.minX + 200 + Math.random() * (WORLD_BOUNDS.maxX - WORLD_BOUNDS.minX - 400);
+      const fx = WORLD_BOUNDS.minX + 200 + Math.random() * (worldSpanX - 400);
       const fy = WORLD_BOUNDS.minY + 40 + Math.random() * 170;
       burstFirework(fx, fy);
       nextFireworkAt = nowMs + (reducedMotion ? 1150 : 520 + Math.random() * 460);
@@ -3363,6 +3920,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
         particles[base + 3] += 135 * dt;
       } else if (kind === PK_PETAL || kind === PK_LEAF) {
         particles[base + 1] += Math.sin(simTime * 3.4 + i) * 16 * dt;
+      } else if (kind === PK_SNOW) {
+        particles[base] += Math.sin(simTime * 1.9 + i * 1.3) * 14 * dt;
       }
     }
 
@@ -3391,53 +3950,51 @@ export function createOfficeEngine25D(canvas, options = {}) {
   // ============================================================================
 
   function drawStudioBackdrop() {
-    const topStr = rgbStr(lit.bgTop);
-    const midStr = rgbStr(lit.bgMid);
-    const botStr = rgbStr(lit.bgBot);
-    const key = `${topStr}|${midStr}|${botStr}`;
+    const tr = Math.round(lit.bgTop[0]), tg = Math.round(lit.bgTop[1]), tb = Math.round(lit.bgTop[2]);
+    const mr = Math.round(lit.bgMid[0]), mg = Math.round(lit.bgMid[1]), mb = Math.round(lit.bgMid[2]);
+    const br = Math.round(lit.bgBot[0]), bg = Math.round(lit.bgBot[1]), bb = Math.round(lit.bgBot[2]);
+    const key = `${tr},${tg},${tb}|${mr},${mg},${mb}|${br},${bg},${bb}`;
 
     if (stamps.backdropStrip) {
       if (stamps.lastBackdropKey !== key) {
         stamps.lastBackdropKey = key;
-        const g = stamps.backdropStrip.ctx;
-        const grad = g.createLinearGradient(0, 0, 0, 128);
-        grad.addColorStop(0, topStr);
-        grad.addColorStop(0.55, midStr);
-        grad.addColorStop(1, botStr);
-        g.fillStyle = grad;
-        g.fillRect(0, 0, 2, 128);
+        paintVerticalStrip3(stamps.backdropStrip, lit.bgTop, lit.bgMid, lit.bgBot, 0.55);
       }
       ctx.drawImage(stamps.backdropStrip.canvas, 0, 0, canvasCssW, canvasCssH);
     } else {
-      ctx.fillStyle = midStr;
+      ctx.fillStyle = `rgb(${mr},${mg},${mb})`;
       ctx.fillRect(0, 0, canvasCssW, canvasCssH);
     }
 
     // Pre-baked radial spotlight vignette stamp (zero per-frame createRadialGradient!)
-    const vig = (lit.nightFactor > 0.55 || isAppInkDark())
+    const vig = lit.nightFactor > 0.52
       ? stamps.vigNight
-      : lit.duskFactor > 0.45
-        ? stamps.vigDusk
-        : stamps.vigDay;
+      : cachedInkDark
+        ? (stamps.vigInkDark || stamps.vigNight)
+        : lit.duskFactor > 0.42
+          ? stamps.vigDusk
+          : stamps.vigDay;
     if (vig) {
       const c = worldToScreen(WORLD_BOUNDS.centerX, WORLD_BOUNDS.centerY);
-      const rad = Math.max(canvasCssW, canvasCssH) * 0.62;
+      const rad = Math.max(canvasCssW, canvasCssH) * 0.64;
       ctx.drawImage(vig, c.x - rad, c.y - rad, rad * 2, rad * 2);
     }
   }
 
   function drawFloorSunbeams() {
     if (!stamps.sunbeam) return;
+    const isSparkle = townState.weather === "sparkle_sun" || townState.weather === "rainbow_clear";
     const drift = reducedMotion ? 0 : Math.sin(simTime * 0.25) * 0.14;
     const skew = lit.sunSkew + drift * 0.2;
+    const shimmer = isSparkle && !reducedMotion ? (0.94 + Math.sin(simTime * 1.9) * 0.08) : 1.0;
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = clamp(lit.sunAlpha * 0.92, 0, 0.45);
+    ctx.globalAlpha = clamp(lit.sunAlpha * (isSparkle ? 1.12 : 0.92) * shimmer, 0, 0.50);
 
     for (const w of geo.northWindows) {
-      const bw = Math.min(3.2, (w.s1 - w.s0) * 0.72);
+      const bw = Math.min(3.4, (w.s1 - w.s0) * (isSparkle ? 0.78 : 0.72));
       const gx = w.s0 + (w.s1 - w.s0 - bw) * 0.5;
-      const len = 6.2;
+      const len = isSparkle ? 6.9 : 6.2;
       const p0 = isoToWorld(gx, 0.15);
       const p1 = isoToWorld(gx + bw, 0.15);
       const p3 = isoToWorld(gx - skew * len * 0.38, 0.15 + len);
@@ -3459,10 +4016,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const c11 = isoToWorld(ISO_COLS, ISO_ROWS, 0);
     const c01 = isoToWorld(0, ISO_ROWS, 0);
     const hasSun = lit.sunAlpha > 0.015;
+    const hasCloudSweep = townState.weather === "partly_cloudy" && lit.nightFactor < 0.65 && Boolean(stamps.cloudShadow);
     const hasHover = Boolean(hoveredHit && hoveredHit.kind === "zone" && hoveredHit.data?.isoBounds);
     const hasTint = lit.floorTintA > 0.005;
 
-    if (!hasSun && !hasHover && !hasTint) return;
+    if (!hasSun && !hasCloudSweep && !hasHover && !hasTint) return;
 
     ctx.save();
     ctx.beginPath();
@@ -3471,6 +4029,18 @@ export function createOfficeEngine25D(canvas, options = {}) {
     ctx.clip();
 
     if (hasSun) drawFloorSunbeams();
+    if (hasCloudSweep) {
+      const sweepAlpha = clamp((1 - lit.nightFactor) * 0.56, 0, 0.56);
+      const t = reducedMotion ? 0.35 : (simTime * 0.032) % 1;
+      ctx.save();
+      ctx.globalAlpha = sweepAlpha;
+      for (let si = 0; si < 2; si++) {
+        const u = ((t + si * 0.52) % 1.24) - 0.12;
+        const p = isoToWorld(u * ISO_COLS, (0.28 + si * 0.40) * ISO_ROWS, 0);
+        ctx.drawImage(stamps.cloudShadow, p.x - 190, p.y - 78, 380, 156);
+      }
+      ctx.restore();
+    }
     if (hasHover) {
       const b = hoveredHit.data.isoBounds;
       const pulse = 0.74 + Math.sin(simTime * 4.5) * 0.22;
@@ -3483,62 +4053,160 @@ export function createOfficeEngine25D(canvas, options = {}) {
     ctx.restore();
   }
 
+  const OCEAN_SKY_TOP_TINT = [118, 198, 242];
+  const OCEAN_SKY_BOT_TINT = [224, 244, 254];
+  const TWILIGHT_SKY_TOP_TINT = [52, 58, 96];
+  const TWILIGHT_SKY_BOT_TINT = [222, 168, 146];
+  const SEA_FAR_DAY = [108, 194, 232];
+  const SEA_FAR_NIGHT = [28, 60, 108];
+  const SEA_NEAR_DAY = [44, 148, 204];
+  const SEA_NEAR_NIGHT = [18, 44, 84];
+
   function drawExteriorVista(isNW, spanLen, p0, p1, p2, p3) {
     const view = geo.exteriorView;
+    const weather = townState.weather;
     const minY = Math.min(p2.y, p3.y);
     const maxY = Math.max(p0.y, p1.y);
     const minX = Math.min(p0.x, p1.x) - 10;
     const maxW = Math.abs(p1.x - p0.x) + 20;
 
-    // Sky vertical gradient cached into 2x96 strip (re-baked ONLY when sky color integers change!)
-    const sTop = view === "ocean"
-      ? rgbStr(mixRgb(lit.skyTop, [118, 198, 242], 0.35 * (1 - lit.nightFactor)))
-      : view === "twilight_city"
-        ? rgbStr(mixRgb(lit.skyTop, [52, 58, 96], 0.32))
-        : rgbStr(lit.skyTop);
-    const sBot = view === "ocean"
-      ? rgbStr(mixRgb(lit.skyBot, [224, 244, 254], 0.35 * (1 - lit.nightFactor)))
-      : view === "twilight_city"
-        ? rgbStr(mixRgb(lit.skyBot, [222, 168, 146], 0.22 * (1 - lit.nightFactor)))
-        : rgbStr(lit.skyBot);
-    const skyKey = `${sTop}|${sBot}`;
+    // Sky vertical gradient cached into 2x32 strip (painted directly ONLY when integer RGB changes — ZERO createLinearGradient!)
+    if (view === "ocean") {
+      mixRgbInPlace(scratchSkyTop, lit.skyTop, OCEAN_SKY_TOP_TINT, 0.35 * (1 - lit.nightFactor));
+      mixRgbInPlace(scratchSkyBot, lit.skyBot, OCEAN_SKY_BOT_TINT, 0.35 * (1 - lit.nightFactor));
+    } else if (view === "twilight_city") {
+      mixRgbInPlace(scratchSkyTop, lit.skyTop, TWILIGHT_SKY_TOP_TINT, 0.30);
+      mixRgbInPlace(scratchSkyBot, lit.skyBot, TWILIGHT_SKY_BOT_TINT, 0.22 * (1 - lit.nightFactor));
+    } else {
+      scratchSkyTop[0] = lit.skyTop[0]; scratchSkyTop[1] = lit.skyTop[1]; scratchSkyTop[2] = lit.skyTop[2];
+      scratchSkyBot[0] = lit.skyBot[0]; scratchSkyBot[1] = lit.skyBot[1]; scratchSkyBot[2] = lit.skyBot[2];
+    }
+    const skyKey = `${Math.round(scratchSkyTop[0])},${Math.round(scratchSkyTop[1])},${Math.round(scratchSkyTop[2])}|${Math.round(scratchSkyBot[0])},${Math.round(scratchSkyBot[1])},${Math.round(scratchSkyBot[2])}`;
 
     if (stamps.skyStrip) {
       if (stamps.lastSkyKey !== skyKey) {
         stamps.lastSkyKey = skyKey;
-        const sg = stamps.skyStrip.ctx;
-        const grad = sg.createLinearGradient(0, 0, 0, 96);
-        grad.addColorStop(0, sTop);
-        grad.addColorStop(1, sBot);
-        sg.fillStyle = grad;
-        sg.fillRect(0, 0, 2, 96);
+        paintVerticalStrip2(stamps.skyStrip, scratchSkyTop, scratchSkyBot);
       }
       ctx.drawImage(stamps.skyStrip.canvas, minX, minY - 10, maxW, maxY - minY + 20);
     } else {
-      ctx.fillStyle = sBot;
+      ctx.fillStyle = rgbStr(scratchSkyBot);
+      ctx.fillRect(minX, minY - 10, maxW, maxY - minY + 20);
+    }
+
+    // Restrained distant lightning glow illuminating the exterior sky (`thunder`)
+    if (weather === "thunder" && lightningFlash > 0.004) {
+      ctx.fillStyle = `rgba(222, 236, 255, ${(lightningFlash * 0.92).toFixed(3)})`;
       ctx.fillRect(minX, minY - 10, maxW, maxY - minY + 20);
     }
 
     const vistaPt = (u, z) => (isNW ? isoToWorld(0, u * spanLen, z) : isoToWorld(u * spanLen, 0, z));
 
-    // Night stars
+    // Luminous twinkling night stars (warm white, soft gold, pale ice blue)
     if (lit.starAlpha > 0.03) {
-      for (let i = 0; i < 18; i++) {
+      for (let i = 0; i < 22; i++) {
         const u = ((i * 29 + (isNW ? 7 : 19)) % 94) / 100 + 0.03;
-        const v = 0.54 + ((i * 41) % 42) / 100;
+        const v = 0.50 + ((i * 41) % 45) / 100;
         const sp = vistaPt(u, v * WALL_H);
-        const tw = 0.5 + 0.5 * Math.sin(simTime * 2.4 + i * 1.9);
-        ctx.fillStyle = `rgba(232, 242, 255, ${(lit.starAlpha * tw * 0.85).toFixed(3)})`;
-        ctx.fillRect(sp.x - 1, sp.y - 1, 2, 2);
+        const tw = 0.52 + 0.48 * Math.sin(simTime * 2.2 + i * 1.9);
+        const a = (lit.starAlpha * tw * 0.88).toFixed(3);
+        ctx.fillStyle = i % 5 === 0
+          ? `rgba(255, 238, 198, ${a})`
+          : i % 4 === 0
+            ? `rgba(202, 228, 255, ${a})`
+            : `rgba(238, 246, 255, ${a})`;
+        const sz = i % 6 === 0 ? 2.6 : 1.9;
+        ctx.fillRect(sp.x - sz * 0.5, sp.y - sz * 0.5, sz, sz);
       }
     }
 
-    // Soft daylight drifting clouds
-    if (lit.sunAlpha > 0.07) {
-      ctx.fillStyle = `rgba(255, 253, 248, ${(lit.sunAlpha * 1.35).toFixed(3)})`;
+    // Delicate translucent pastel rainbow arc behind exterior glass windows (`rainbow_clear`, pre-baked stamp!)
+    if (weather === "rainbow_clear" && stamps.rainbowArc) {
+      const rbAlpha = clamp((1 - lit.nightFactor * 0.76) * (isNW ? 0.46 : 0.86), 0.14, 0.88);
+      const rbCenter = vistaPt(isNW ? 0.56 : 0.48, WALL_H * 0.42);
+      const rbW = isNW ? 250 : 340;
+      const rbH = isNW ? 125 : 170;
+      ctx.save();
+      ctx.globalAlpha = rbAlpha;
+      ctx.translate(rbCenter.x, rbCenter.y);
+      ctx.rotate(isNW ? -0.18 : 0.16);
+      ctx.drawImage(stamps.rainbowArc, -rbW * 0.5, -rbH * 0.78, rbW, rbH);
+      ctx.restore();
+    }
+
+    // Weather-aware drifting clouds
+    const isHeavyCloud =
+      weather === "cloudy" ||
+      weather === "overcast_mist" ||
+      weather === "drizzle" ||
+      weather === "rain" ||
+      weather === "thunder" ||
+      weather === "storm_fog";
+    if (isHeavyCloud) {
+      const isStorm = weather === "rain" || weather === "thunder";
+      const isOutage = weather === "storm_fog";
+      const cloudAlpha = isStorm ? 0.52 : isOutage ? 0.44 : 0.58;
+      const colTop = isOutage
+        ? (lit.nightFactor > 0.5 ? `rgba(74, 70, 98, ${cloudAlpha})` : `rgba(176, 170, 200, ${cloudAlpha})`)
+        : isStorm
+          ? (lit.nightFactor > 0.5 ? `rgba(46, 60, 88, ${cloudAlpha})` : `rgba(128, 146, 172, ${cloudAlpha})`)
+          : (lit.nightFactor > 0.5 ? `rgba(62, 78, 108, ${cloudAlpha})` : `rgba(222, 230, 238, ${cloudAlpha})`);
+      const colBot = isOutage
+        ? `rgba(122, 116, 152, ${(cloudAlpha * 0.72).toFixed(2)})`
+        : isStorm
+          ? `rgba(82, 98, 126, ${(cloudAlpha * 0.82).toFixed(2)})`
+          : `rgba(178, 190, 204, ${(cloudAlpha * 0.68).toFixed(2)})`;
+      const speed = isStorm ? 0.011 : 0.005;
+      const count = 6;
+      for (let ci = 0; ci < count; ci++) {
+        const drift = reducedMotion ? 0 : simTime * speed * (1 + (ci % 2) * 0.25);
+        const u = ((ci * 0.21 + drift + (isNW ? 0.06 : 0.18)) % 1.24) - 0.12;
+        const cp = vistaPt(u, WALL_H * (0.72 + (ci % 3) * 0.09));
+        const rx = 50 + (ci % 3) * 14;
+        ctx.fillStyle = colBot;
+        ctx.beginPath();
+        ctx.ellipse(cp.x, cp.y + 4, rx, 12, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = colTop;
+        ctx.beginPath();
+        ctx.ellipse(cp.x, cp.y, rx * 0.92, 11, 0, 0, Math.PI * 2);
+        ctx.ellipse(cp.x + rx * 0.38, cp.y - 5, rx * 0.52, 9, 0, 0, Math.PI * 2);
+        ctx.ellipse(cp.x - rx * 0.34, cp.y - 4, rx * 0.46, 8, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (weather === "partly_cloudy" || weather === "snow") {
+      const count = weather === "partly_cloudy" ? 5 : 4;
+      const baseAlpha = weather === "snow" ? 0.48 : clamp(0.28 + lit.sunAlpha * 1.45, 0.26, 0.72);
+      const topCol = lit.nightFactor > 0.5
+        ? `rgba(96, 118, 156, ${(baseAlpha * 0.58).toFixed(3)})`
+        : `rgba(255, 253, 249, ${baseAlpha.toFixed(3)})`;
+      const shadeCol = lit.nightFactor > 0.5
+        ? `rgba(56, 72, 108, ${(baseAlpha * 0.50).toFixed(3)})`
+        : `rgba(186, 206, 228, ${(baseAlpha * 0.55).toFixed(3)})`;
+      for (let ci = 0; ci < count; ci++) {
+        const drift = reducedMotion ? 0 : simTime * (weather === "partly_cloudy" ? 0.013 : 0.006);
+        const u = ((ci * 0.24 + drift + (isNW ? 0.08 : 0.22)) % 1.22) - 0.11;
+        const cp = vistaPt(u, WALL_H * (0.71 + (ci % 3) * 0.09));
+        const rx = 44 + (ci % 2) * 12;
+        ctx.fillStyle = shadeCol;
+        ctx.beginPath();
+        ctx.ellipse(cp.x + 2, cp.y + 4, rx * 0.96, 10, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = topCol;
+        ctx.beginPath();
+        ctx.ellipse(cp.x, cp.y, rx, 11, 0, 0, Math.PI * 2);
+        ctx.ellipse(cp.x + 19, cp.y - 6, rx * 0.55, 9, 0, 0, Math.PI * 2);
+        ctx.ellipse(cp.x - 16, cp.y - 4, rx * 0.48, 8, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (lit.sunAlpha > 0.06) {
+      const speed = weather === "breeze" ? 0.015 : weather === "sakura_wind" ? 0.009 : 0.004;
+      ctx.fillStyle = weather === "sakura_wind"
+        ? `rgba(255, 248, 250, ${clamp(lit.sunAlpha * 1.25, 0, 0.54).toFixed(3)})`
+        : `rgba(255, 253, 248, ${clamp(lit.sunAlpha * 1.32, 0, 0.58).toFixed(3)})`;
       for (let ci = 0; ci < 3; ci++) {
-        const drift = reducedMotion ? 0 : simTime * 0.004;
-        const u = ((ci * 0.34 + drift + (isNW ? 0.1 : 0.24)) % 1.1) - 0.05;
+        const drift = reducedMotion ? 0 : simTime * speed;
+        const u = ((ci * 0.34 + drift + (isNW ? 0.1 : 0.24)) % 1.16) - 0.08;
         const cp = vistaPt(u, WALL_H * (0.76 + (ci % 2) * 0.09));
         ctx.beginPath();
         ctx.ellipse(cp.x, cp.y, 40, 10, 0, 0, Math.PI * 2);
@@ -3548,12 +4216,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
       }
     }
 
+    const windSpeedFreq = weather === "breeze" ? 1.95 : weather === "thunder" ? 1.80 : weather === "sakura_wind" ? 1.45 : 0.90;
+
     if (view === "ocean") {
       const seaTop = vistaPt(0, 1.85), seaEnd = vistaPt(1, 1.85);
       const seaBot0 = vistaPt(0, 0), seaBot1 = vistaPt(1, 0);
-      const seaFar = rgbStr(mixRgb([108, 194, 232], [22, 52, 94], lit.nightFactor));
-      const seaNear = rgbStr(mixRgb([44, 148, 204], [14, 38, 72], lit.nightFactor));
-      const seaKey = `${seaFar}|${seaNear}`;
+      mixRgbInPlace(scratchSeaFar, SEA_FAR_DAY, SEA_FAR_NIGHT, lit.nightFactor);
+      mixRgbInPlace(scratchSeaNear, SEA_NEAR_DAY, SEA_NEAR_NIGHT, lit.nightFactor);
+      const seaKey = `${Math.round(scratchSeaFar[0])},${Math.round(scratchSeaFar[1])},${Math.round(scratchSeaFar[2])}|${Math.round(scratchSeaNear[0])},${Math.round(scratchSeaNear[1])},${Math.round(scratchSeaNear[2])}`;
 
       ctx.save();
       ctx.beginPath();
@@ -3563,34 +4233,29 @@ export function createOfficeEngine25D(canvas, options = {}) {
       if (stamps.seaStrip) {
         if (stamps.lastSeaKey !== seaKey) {
           stamps.lastSeaKey = seaKey;
-          const sg = stamps.seaStrip.ctx;
-          const grad = sg.createLinearGradient(0, 0, 0, 64);
-          grad.addColorStop(0, seaFar);
-          grad.addColorStop(1, seaNear);
-          sg.fillStyle = grad;
-          sg.fillRect(0, 0, 2, 64);
+          paintVerticalStrip2(stamps.seaStrip, scratchSeaFar, scratchSeaNear);
         }
         const syMin = Math.min(seaTop.y, seaEnd.y);
         const syMax = Math.max(seaBot0.y, seaBot1.y);
         ctx.drawImage(stamps.seaStrip.canvas, minX, syMin, maxW, Math.max(4, syMax - syMin));
       } else {
-        ctx.fillStyle = seaNear;
+        ctx.fillStyle = rgbStr(scratchSeaNear);
         ctx.fill();
       }
       ctx.restore();
 
       // Distant headland
-      ctx.fillStyle = rgbStr(mixRgb([146, 184, 198], [28, 42, 68], lit.nightFactor), 0.55);
+      ctx.fillStyle = rgbStr(mixRgb([146, 184, 198], [32, 48, 78], lit.nightFactor), 0.55);
       ctx.beginPath();
       const islA = vistaPt(0.08, 1.85), islB = vistaPt(0.42, 1.85), islPeak = vistaPt(0.24, 2.38);
       ctx.moveTo(islA.x, islA.y); ctx.quadraticCurveTo(islPeak.x, islPeak.y, islB.x, islB.y); ctx.closePath(); ctx.fill();
 
       // Shimmer waves (single batched path!)
-      ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(210, 232, 255, 0.34)" : "rgba(255, 255, 255, 0.48)";
+      ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(220, 236, 255, 0.38)" : "rgba(255, 255, 255, 0.50)";
       ctx.lineWidth = 1.4;
       ctx.beginPath();
       for (let wi = 0; wi < 10; wi++) {
-        const u = ((wi * 0.17 + (reducedMotion ? 0 : simTime * 0.008)) % 0.88) + 0.06;
+        const u = ((wi * 0.17 + (reducedMotion ? 0 : simTime * (weather === "breeze" ? 0.015 : 0.008))) % 0.88) + 0.06;
         const z = 0.65 + (wi % 4) * 0.28;
         const a = vistaPt(u, z), b = vistaPt(u + 0.055, z);
         ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
@@ -3612,7 +4277,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         ctx.beginPath(); ctx.moveTo(bp.x - 1, bp.y - 1 + bob); ctx.lineTo(bp.x - 1, bp.y - 10 + bob); ctx.lineTo(bp.x - 6, bp.y - 1 + bob); ctx.closePath(); ctx.fill();
       }
     } else if (view === "bamboo") {
-      ctx.fillStyle = rgbStr(mixRgb([124, 152, 134], [28, 42, 46], lit.nightFactor), 0.34);
+      ctx.fillStyle = rgbStr(mixRgb([124, 152, 134], [32, 48, 56], lit.nightFactor), 0.36);
       ctx.beginPath();
       const m0 = vistaPt(0, 0.3);
       ctx.moveTo(m0.x, m0.y + 70);
@@ -3625,14 +4290,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
       ctx.lineTo(m1.x, m1.y + 70); ctx.closePath(); ctx.fill();
 
       const stalkCount = isNW ? 10 : 12;
+      const bambooAmp = weather === "breeze" ? 6.8 : weather === "thunder" ? 5.6 : weather === "sakura_wind" ? 4.8 : 3.2;
       for (let i = 0; i < stalkCount; i++) {
         const u = (i + 0.35) / stalkCount;
-        const sway = reducedMotion ? 0 : Math.sin(simTime * 0.9 + i * 1.1) * 3.2;
+        const sway = reducedMotion ? 0 : Math.sin(simTime * windSpeedFreq + i * 1.1) * bambooAmp;
         const bBot = vistaPt(u, 0.25);
         const bTop = vistaPt(u, WALL_H * (0.76 + (i % 3) * 0.08));
         const col = i % 2 === 0
-          ? rgbStr(mixRgb([92, 146, 98], [26, 48, 42], lit.nightFactor), 0.72)
-          : rgbStr(mixRgb([122, 168, 114], [36, 62, 52], lit.nightFactor), 0.62);
+          ? rgbStr(mixRgb([92, 146, 98], [32, 58, 52], lit.nightFactor), 0.72)
+          : rgbStr(mixRgb([122, 168, 114], [42, 72, 62], lit.nightFactor), 0.62);
         ctx.strokeStyle = col;
         ctx.lineWidth = 2.6 + (i % 2) * 1.0;
         ctx.beginPath();
@@ -3656,39 +4322,44 @@ export function createOfficeEngine25D(canvas, options = {}) {
         const u1 = u0 + (0.068 + (i % 3) * 0.022);
         const th = 1.45 + ((i * 37 + (isNW ? 11 : 23)) % 18) * 0.10;
         const baseRgb = i % 2 === 0
-          ? mixRgb([124, 134, 152], [22, 30, 50], Math.max(0.35, lit.nightFactor))
-          : mixRgb([144, 150, 166], [30, 38, 60], Math.max(0.35, lit.nightFactor));
-        drawPolyOn(ctx, [vistaPt(u0, 0.25), vistaPt(u1, 0.25), vistaPt(u1, th), vistaPt(u0, th)], rgbStr(baseRgb, 0.78));
-        const winGlow = Math.max(0.28, lit.bokehAlpha);
+          ? mixRgb([124, 134, 152], [28, 38, 64], Math.max(0.35, lit.nightFactor))
+          : mixRgb([144, 150, 166], [36, 48, 76], Math.max(0.35, lit.nightFactor));
+        drawPolyOn(ctx, [vistaPt(u0, 0.25), vistaPt(u1, 0.25), vistaPt(u1, th), vistaPt(u0, th)], rgbStr(baseRgb, 0.80));
+        const winGlow = Math.max(0.30, lit.bokehAlpha);
         for (let wy = 0.65; wy < th - 0.2; wy += 0.28) {
           for (let col = 0; col < 3; col++) {
             if (((i * 7 + Math.round(wy * 10) + col * 3) % 5) === 0) continue;
             const wp = vistaPt(lerp(u0, u1, 0.22 + col * 0.28), wy);
             ctx.fillStyle = (i + col) % 3 === 0
-              ? `rgba(147, 197, 253, ${(0.55 * winGlow).toFixed(2)})`
-              : `rgba(255, 214, 140, ${(0.68 * winGlow).toFixed(2)})`;
+              ? `rgba(162, 208, 255, ${(0.60 * winGlow).toFixed(2)})`
+              : `rgba(255, 220, 148, ${(0.76 * winGlow).toFixed(2)})`;
             ctx.fillRect(wp.x - 1.5, wp.y - 1.2, 3.0, 2.2);
           }
         }
       }
     } else {
-      // Nordic "city": Pastel architectural towers + park hills + swaying treetops
+      // Nordic "city": Pastel architectural towers (with cozy evening/night lit windows!) + park hills + swaying treetops
       const bCount = isNW ? 6 : 8;
       for (let i = 0; i < bCount; i++) {
-        const u0 = i / bCount + 0.02, u1 = u0 + 0.085;
-        const bh = 1.65 + ((i * 23 + (isNW ? 5 : 13)) % 10) * 0.12;
-        const col = rgbStr(mixRgb([176, 192, 208], [30, 44, 72], lit.nightFactor), 0.36);
+        const u0 = i / bCount + 0.02, u1 = u0 + 0.088;
+        const bh = 1.68 + ((i * 23 + (isNW ? 5 : 13)) % 10) * 0.13;
+        const col = rgbStr(mixRgb([176, 192, 208], [38, 54, 88], lit.nightFactor), lit.nightFactor > 0.45 ? 0.56 : 0.36);
         drawPolyOn(ctx, [vistaPt(u0, 0.3), vistaPt(u1, 0.3), vistaPt(u1, bh), vistaPt(u0, bh)], col);
-        if (lit.bokehAlpha > 0.15) {
-          for (let wy = 0.85; wy < bh - 0.25; wy += 0.34) {
-            const wp = vistaPt((u0 + u1) * 0.5, wy);
-            ctx.fillStyle = `rgba(255, 224, 152, ${(lit.bokehAlpha * 0.55).toFixed(2)})`;
-            ctx.fillRect(wp.x - 2, wp.y - 1, 4, 2);
+        if (lit.bokehAlpha > 0.14) {
+          for (let wy = 0.78; wy < bh - 0.20; wy += 0.30) {
+            for (let wc = 0; wc < 2; wc++) {
+              if (((i * 5 + Math.round(wy * 10) + wc * 3) % 4) === 0) continue;
+              const wp = vistaPt(lerp(u0, u1, 0.30 + wc * 0.40), wy);
+              ctx.fillStyle = (i + wc) % 4 === 0
+                ? `rgba(182, 218, 255, ${(lit.bokehAlpha * 0.56).toFixed(2)})`
+                : `rgba(255, 224, 152, ${(lit.bokehAlpha * 0.72).toFixed(2)})`;
+              ctx.fillRect(wp.x - 1.8, wp.y - 1.1, 3.6, 2.2);
+            }
           }
         }
       }
 
-      ctx.fillStyle = rgbStr(lit.treeA, 0.24);
+      ctx.fillStyle = rgbStr(lit.treeA, 0.26);
       ctx.beginPath();
       const hStart = vistaPt(0, 0.35), hEnd = vistaPt(1, 0.35);
       ctx.moveTo(hStart.x, hStart.y + 80);
@@ -3700,13 +4371,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
       ctx.lineTo(hEnd.x, hEnd.y + 80); ctx.closePath(); ctx.fill();
 
       const count = isNW ? 6 : 8;
-      const windAmp = townState.weather === "breeze" ? 5.2 : 2.8;
+      const windAmp = weather === "breeze" ? 6.4 : weather === "thunder" ? 5.2 : weather === "sakura_wind" ? 4.4 : 2.8;
       for (let i = 0; i < count; i++) {
         const u = (i + 0.42) / count;
-        const sway = reducedMotion ? 0 : Math.sin(simTime * 0.9 + i * 1.4) * windAmp;
+        const sway = reducedMotion ? 0 : Math.sin(simTime * windSpeedFreq + i * 1.4) * windAmp;
         const base = vistaPt(u, 0.32);
         const r = 20 + (i % 3) * 8;
-        ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(30,42,64,0.65)" : "rgba(116, 98, 82, 0.40)";
+        ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(38,52,78,0.68)" : "rgba(116, 98, 82, 0.40)";
         ctx.lineWidth = 2.4;
         ctx.beginPath(); ctx.moveTo(base.x, base.y + 10); ctx.lineTo(base.x + sway * 0.4, base.y - r * 1.05); ctx.stroke();
         ctx.fillStyle = rgbStr(lit.treeA, 0.62);
@@ -3716,29 +4387,22 @@ export function createOfficeEngine25D(canvas, options = {}) {
         ctx.fill();
         ctx.fillStyle = rgbStr(lit.treeB, 0.58);
         ctx.beginPath(); ctx.arc(base.x + 2 + sway * 1.15, base.y - r * 1.45, r * 0.80, 0, Math.PI * 2); ctx.fill();
-        if (lit.sunAlpha > 0.05) {
+        if (weather === "snow") {
+          // Soft winter snow cap glaze on exterior treetops
+          ctx.fillStyle = lit.nightFactor > 0.5 ? "rgba(196, 214, 236, 0.28)" : "rgba(246, 250, 255, 0.52)";
+          ctx.beginPath(); ctx.arc(base.x + 2 + sway * 1.18, base.y - r * 1.70, r * 0.52, Math.PI, 0); ctx.fill();
+        } else if (weather === "sakura_wind") {
+          // Soft pink cherry-blossom crown accents on exterior trees
+          ctx.fillStyle = lit.nightFactor > 0.5 ? "rgba(222, 166, 192, 0.34)" : "rgba(255, 206, 222, 0.54)";
+          ctx.beginPath(); ctx.arc(base.x + 4 + sway * 1.18, base.y - r * 1.62, r * 0.56, 0, Math.PI * 2); ctx.fill();
+        } else if (lit.sunAlpha > 0.05) {
           ctx.fillStyle = `rgba(232, 245, 212, ${(lit.sunAlpha * 0.82).toFixed(3)})`;
           ctx.beginPath(); ctx.arc(base.x + 5 + sway * 1.2, base.y - r * 1.68, r * 0.44, 0, Math.PI * 2); ctx.fill();
         }
       }
     }
 
-    // Rain streaks visible outside the panoramic windows during rain/drizzle/thunder (single batched stroke!)
-    if (isRainyWeather(townState.weather)) {
-      const drops = townState.weather === "drizzle" ? 16 : 30;
-      ctx.strokeStyle = "rgba(216, 240, 255, 0.48)";
-      ctx.lineWidth = townState.weather === "drizzle" ? 1.0 : 1.3;
-      const speed = reducedMotion ? 0 : simTime * (townState.weather === "drizzle" ? 2.2 : 3.8);
-      ctx.beginPath();
-      for (let i = 0; i < drops; i++) {
-        const u = ((i * 0.193 + (isNW ? 0.1 : 0.37)) % 0.96) + 0.02;
-        const v = 1.0 - ((i * 0.271 + speed) % 1.0);
-        const rp = vistaPt(u, 0.3 + v * (WALL_H - 0.3));
-        ctx.moveTo(rp.x, rp.y); ctx.lineTo(rp.x - 4, rp.y + 13);
-      }
-      ctx.stroke();
-    }
-
+    // Soft city evening/night bokeh lights outside windows
     if (lit.bokehAlpha > 0.02) {
       for (const bk of bokehDots) {
         const sp = vistaPt(bk.u, bk.v * WALL_H * 0.72);
@@ -3746,6 +4410,149 @@ export function createOfficeEngine25D(canvas, options = {}) {
         ctx.fillStyle = rgbStr(bk.col, lit.bokehAlpha * 0.44 * glow);
         ctx.beginPath(); ctx.arc(sp.x, sp.y, bk.r, 0, Math.PI * 2); ctx.fill();
       }
+    }
+
+    // Pre-allocated Float32Array pooled weather overlays outside panoramic windows (ZERO per-frame allocations!)
+    const poolStart = isNW ? 0 : 64;
+    const densityMul = reducedMotion ? 0.5 : 1.0;
+
+    if (weather === "overcast_mist" && stamps.mistVeil) {
+      ctx.save();
+      ctx.fillStyle = lit.nightFactor > 0.5 ? "rgba(150, 168, 196, 0.14)" : "rgba(228, 236, 242, 0.22)";
+      ctx.fillRect(minX, minY - 10, maxW, maxY - minY + 20);
+      ctx.globalAlpha = lit.nightFactor > 0.5 ? 0.36 : 0.58;
+      for (let mi = 0; mi < 5; mi++) {
+        const drift = reducedMotion ? 0 : simTime * (0.012 + mi * 0.003);
+        const u = ((mi * 0.24 + drift + (isNW ? 0.05 : 0.2)) % 1.36) - 0.18;
+        const mp = vistaPt(u, WALL_H * (0.18 + mi * 0.14));
+        const mw = 230 + (mi % 2) * 70;
+        const mh = 76 + (mi % 3) * 18;
+        ctx.drawImage(stamps.mistVeil, mp.x - mw * 0.5, mp.y - mh * 0.5, mw, mh);
+      }
+      ctx.restore();
+    } else if (weather === "storm_fog" && stamps.stormMistVeil) {
+      ctx.save();
+      ctx.fillStyle = lit.nightFactor > 0.5 ? "rgba(92, 84, 128, 0.22)" : "rgba(148, 138, 178, 0.26)";
+      ctx.fillRect(minX, minY - 10, maxW, maxY - minY + 20);
+      ctx.globalAlpha = lit.nightFactor > 0.5 ? 0.52 : 0.68;
+      for (let mi = 0; mi < 5; mi++) {
+        const drift = reducedMotion ? 0 : simTime * (0.016 + mi * 0.004);
+        const u = ((mi * 0.23 + drift + (isNW ? 0.1 : 0.32)) % 1.38) - 0.19;
+        const mp = vistaPt(u, WALL_H * (0.16 + mi * 0.16));
+        const mw = 250 + (mi % 2) * 80;
+        const mh = 86 + (mi % 3) * 20;
+        ctx.drawImage(stamps.stormMistVeil, mp.x - mw * 0.5, mp.y - mh * 0.5, mw, mh);
+      }
+      ctx.restore();
+    } else if (weather === "drizzle" || weather === "rain" || weather === "thunder") {
+      const count = Math.floor((weather === "drizzle" ? 26 : weather === "rain" ? 48 : 64) * densityMul);
+      const dxFar = weather === "drizzle" ? -2.4 : weather === "rain" ? -4.2 : -6.2;
+      const dyFar = weather === "drizzle" ? 9.5 : weather === "rain" ? 13.5 : 17.0;
+      const dxNear = weather === "drizzle" ? -3.4 : weather === "rain" ? -6.0 : -8.8;
+      const dyNear = weather === "drizzle" ? 12.5 : weather === "rain" ? 18.5 : 23.0;
+
+      // Subtle cool-blue exterior rain contrast tint that warms the interior lamps
+      if (weather !== "drizzle") {
+        ctx.fillStyle = weather === "thunder" ? "rgba(44, 68, 110, 0.14)" : "rgba(56, 88, 136, 0.10)";
+        ctx.fillRect(minX, minY - 10, maxW, maxY - minY + 20);
+      }
+
+      // Layer 1: Far soft diagonal rain threads (1 batched stroke)
+      ctx.strokeStyle = weather === "drizzle" ? "rgba(218, 238, 255, 0.30)" : "rgba(202, 228, 255, 0.30)";
+      ctx.lineWidth = weather === "drizzle" ? 0.78 : 0.95;
+      ctx.beginPath();
+      for (let i = 0; i < count; i += 2) {
+        const b = (poolStart + i) * EXT_WEATHER_STRIDE;
+        const rp = vistaPt(extWeatherPool[b], 0.18 + extWeatherPool[b + 1] * (WALL_H - 0.18));
+        ctx.moveTo(rp.x, rp.y);
+        ctx.lineTo(rp.x + dxFar, rp.y + dyFar);
+      }
+      ctx.stroke();
+
+      // Layer 2: Near crisp slanting rain streaks (1 batched stroke)
+      ctx.strokeStyle = weather === "drizzle" ? "rgba(226, 244, 255, 0.44)" : weather === "rain" ? "rgba(220, 242, 255, 0.56)" : "rgba(228, 246, 255, 0.64)";
+      ctx.lineWidth = weather === "drizzle" ? 0.95 : weather === "rain" ? 1.25 : 1.45;
+      ctx.beginPath();
+      for (let i = 1; i < count; i += 2) {
+        const b = (poolStart + i) * EXT_WEATHER_STRIDE;
+        const rp = vistaPt(extWeatherPool[b], 0.18 + extWeatherPool[b + 1] * (WALL_H - 0.18));
+        ctx.moveTo(rp.x, rp.y);
+        ctx.lineTo(rp.x + dxNear, rp.y + dyNear);
+      }
+      ctx.stroke();
+    } else if (weather === "snow") {
+      const count = Math.floor(46 * densityMul);
+      // Small distant snowflakes (1 batched fill)
+      ctx.fillStyle = "rgba(244, 249, 255, 0.58)";
+      ctx.beginPath();
+      for (let i = 0; i < count; i += 2) {
+        const b = (poolStart + i) * EXT_WEATHER_STRIDE;
+        const r = 1.15 + extWeatherPool[b + 4] * 0.55;
+        const sp = vistaPt(extWeatherPool[b], 0.18 + extWeatherPool[b + 1] * (WALL_H - 0.18));
+        ctx.moveTo(sp.x + r, sp.y);
+        ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+      }
+      ctx.fill();
+
+      // Larger soft fluttering foreground flakes (1 batched fill)
+      ctx.fillStyle = "rgba(255, 255, 255, 0.84)";
+      ctx.beginPath();
+      for (let i = 1; i < count; i += 2) {
+        const b = (poolStart + i) * EXT_WEATHER_STRIDE;
+        const r = 1.85 + extWeatherPool[b + 4] * 0.85;
+        const sp = vistaPt(extWeatherPool[b], 0.18 + extWeatherPool[b + 1] * (WALL_H - 0.18));
+        ctx.moveTo(sp.x + r, sp.y);
+        ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+      }
+      ctx.fill();
+    } else if (weather === "sakura_wind") {
+      const count = Math.floor(28 * densityMul);
+      for (let pass = 0; pass < 2; pass++) {
+        ctx.fillStyle = pass === 0 ? "rgba(255, 214, 228, 0.84)" : "rgba(255, 174, 200, 0.78)";
+        ctx.beginPath();
+        for (let i = pass; i < count; i += 2) {
+          const b = (poolStart + i) * EXT_WEATHER_STRIDE;
+          const sp = vistaPt(extWeatherPool[b], 0.22 + extWeatherPool[b + 1] * (WALL_H - 0.25));
+          const rx = 2.6 + extWeatherPool[b + 4] * 1.1;
+          const ry = rx * 0.52;
+          const ang = extWeatherPool[b + 5] + simTime * 1.6;
+          ctx.moveTo(sp.x + Math.cos(ang) * rx, sp.y + Math.sin(ang) * rx);
+          ctx.ellipse(sp.x, sp.y, rx, ry, ang, 0, Math.PI * 2);
+        }
+        ctx.fill();
+      }
+    } else if (weather === "breeze") {
+      // Soft gliding wind-streak ribbons (1 batched stroke)
+      ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(206, 228, 255, 0.20)" : "rgba(255, 255, 255, 0.34)";
+      ctx.lineWidth = 1.15;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      const streaks = Math.floor(8 * densityMul);
+      for (let i = 0; i < streaks; i++) {
+        const b = (poolStart + i) * EXT_WEATHER_STRIDE;
+        const u = extWeatherPool[b];
+        const z = 0.75 + extWeatherPool[b + 1] * (WALL_H - 1.15);
+        const a = vistaPt(u, z);
+        const m = vistaPt(u + 0.06, z + 0.06 * Math.sin(extWeatherPool[b + 5]));
+        const e = vistaPt(u + 0.13, z + 0.02);
+        ctx.moveTo(a.x, a.y);
+        ctx.quadraticCurveTo(m.x, m.y, e.x, e.y);
+      }
+      ctx.stroke();
+
+      // Floating leaf wisps outside windows (1 batched fill)
+      ctx.fillStyle = lit.nightFactor > 0.5 ? "rgba(114, 168, 128, 0.62)" : "rgba(134, 192, 122, 0.78)";
+      ctx.beginPath();
+      const leaves = Math.floor(14 * densityMul);
+      for (let i = 0; i < leaves; i++) {
+        const b = (poolStart + 10 + i) * EXT_WEATHER_STRIDE;
+        const lp = vistaPt(extWeatherPool[b], 0.35 + extWeatherPool[b + 1] * (WALL_H - 0.55));
+        const rx = 2.6 + extWeatherPool[b + 4] * 0.9;
+        const ang = extWeatherPool[b + 5] * 0.9 + simTime * 1.4;
+        ctx.moveTo(lp.x + Math.cos(ang) * rx, lp.y + Math.sin(ang) * rx);
+        ctx.ellipse(lp.x, lp.y, rx, rx * 0.44, ang, 0, Math.PI * 2);
+      }
+      ctx.fill();
     }
   }
 
@@ -4303,10 +5110,20 @@ export function createOfficeEngine25D(canvas, options = {}) {
       paintPlantPotOn(ctx, pl);
     }
 
-    // Blit pre-baked 2x foliage sprite with smooth shear sway (1 drawImage, ZERO bezier re-stroking!)
+    // Blit pre-baked 2x foliage sprite with smooth weather-reactive shear sway (1 drawImage, ZERO bezier re-stroking!)
     const base = isoToWorld(ix, iy, 0.42 * scale);
     const sp = spriteCache.get(`plant_foliage:${pl.kind}:${pl.scale}`);
-    const shear = reducedMotion ? 0 : Math.sin(simTime * 1.55 + phase) * 0.045;
+    let shear = 0;
+    if (!reducedMotion) {
+      const w = townState.weather;
+      if (w === "breeze") {
+        shear = Math.sin(simTime * 2.85 + phase) * 0.092 + Math.sin(simTime * 5.2 + phase * 1.7) * 0.018;
+      } else if (w === "sakura_wind") {
+        shear = Math.sin(simTime * 2.05 + phase) * 0.062;
+      } else {
+        shear = Math.sin(simTime * 1.55 + phase) * 0.044;
+      }
+    }
     ctx.save();
     ctx.translate(base.x, base.y);
     if (shear !== 0) ctx.transform(1, 0, shear, 1, 0, 0);
@@ -4353,69 +5170,86 @@ export function createOfficeEngine25D(canvas, options = {}) {
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
 
-    // 1. Brass Pendant Golden Cones + Counter Glow Pools + Opal Halos
+    // 0. Cozy Warm Interior Lift (keeps characters, oak flooring & furniture clearly legible at evening/night/snow/rain!)
+    if (lit.interiorWarmLift > 0.03 && stamps.glowAmbientWarm) {
+      const lift = clamp(lit.interiorWarmLift, 0, 1);
+      const roomA = isoToWorld(ISO_COLS * 0.46, ISO_ROWS * 0.52, 0.45);
+      ctx.globalAlpha = 0.17 * lift;
+      ctx.drawImage(stamps.glowAmbientWarm, roomA.x - 420, roomA.y - 210, 840, 420);
+      const roomB = isoToWorld(geo.espressoBar.counter.cx, geo.lounge.rug.cy, 0.65);
+      ctx.globalAlpha = 0.12 * lift;
+      ctx.drawImage(stamps.glowAmbientWarm, roomB.x - 280, roomB.y - 150, 560, 300);
+    }
+
+    // 1. Rich Golden Brass Pendant Cones + Counter Glow Pools + Opal Halos
     if (lit.pendantGlow > 0.05) {
       for (const l of geo.espressoBar.pendants) {
         const globe = isoToWorld(l.ix, l.iy, 2.78);
         const counterHit = isoToWorld(l.ix, l.iy, 1.0);
         if (stamps.coneWarm) {
-          ctx.globalAlpha = clamp(0.42 * lit.pendantGlow, 0, 1);
-          const ch = Math.max(24, counterHit.y + 22 - (globe.y + 4));
-          ctx.drawImage(stamps.coneWarm, globe.x - 56, globe.y + 4, 112, ch);
+          ctx.globalAlpha = clamp(0.52 * lit.pendantGlow, 0, 1);
+          const ch = Math.max(28, counterHit.y + 26 - (globe.y + 4));
+          ctx.drawImage(stamps.coneWarm, globe.x - 64, globe.y + 4, 128, ch);
         }
-        ctx.globalAlpha = clamp(0.36 * lit.pendantGlow, 0, 1);
-        ctx.drawImage(stamps.glowWarm, counterHit.x - 62, counterHit.y - 24, 124, 62);
-        ctx.globalAlpha = clamp(0.62 * lit.pendantGlow, 0, 1);
-        ctx.drawImage(stamps.glowWarm, globe.x - 29, globe.y - 29, 58, 58);
+        ctx.globalAlpha = clamp(0.44 * lit.pendantGlow, 0, 1);
+        ctx.drawImage(stamps.glowWarm, counterHit.x - 72, counterHit.y - 28, 144, 72);
+        ctx.globalAlpha = clamp(0.68 * lit.pendantGlow, 0, 1);
+        ctx.drawImage(stamps.glowWarm, globe.x - 33, globe.y - 33, 66, 66);
       }
     }
 
-    // 2. Desk Lamp Warm Halos + Monitor Bounce
+    // 2. Active Desk Lamp Warm Pools & Bulb Halos + Crisp Soft Monitor Bounce
     if (lit.lampGlow > 0.05 || lit.screenGlow > 0.08) {
       for (const desk of geo.desks) {
         const occupied = isDeskOccupied(desk);
-        const lampStrength = lit.lampGlow * (occupied ? 0.90 : 0.45);
+        const lampStrength = lit.lampGlow * (occupied ? 1.0 : 0.54);
         if (lampStrength > 0.05) {
-          const pool = isoToWorld(desk.x0 + desk.w * 0.20, desk.y0 + desk.d * 0.56, 0.85);
-          ctx.globalAlpha = clamp(0.34 * lampStrength, 0, 1);
-          ctx.drawImage(stamps.glowWarm, pool.x - 48, pool.y - 24, 96, 48);
+          const pool = isoToWorld(desk.x0 + desk.w * 0.22, desk.y0 + desk.d * 0.56, 0.85);
+          ctx.globalAlpha = clamp(0.44 * lampStrength, 0, 1);
+          ctx.drawImage(stamps.glowWarm, pool.x - 56, pool.y - 28, 112, 56);
+          const bulb = isoToWorld(desk.x0 + desk.w * 0.14 + 0.14, desk.y0 + desk.d * 0.26 + 0.10, 1.38);
+          ctx.globalAlpha = clamp(0.36 * lampStrength, 0, 1);
+          ctx.drawImage(stamps.glowWarm, bulb.x - 20, bulb.y - 20, 40, 40);
         }
-        if (lit.screenGlow > 0.12 && stamps.glowBlue) {
+        if (lit.screenGlow > 0.10 && stamps.glowBlue) {
           const sc = isoToWorld(desk.x0 + desk.w * 0.52, desk.y0 + desk.d * 0.52, 1.0);
-          const rad = occupied ? 36 : 22;
-          ctx.globalAlpha = clamp(lit.screenGlow * (occupied ? 0.28 : 0.12), 0, 1);
+          const rad = occupied ? 40 : 25;
+          ctx.globalAlpha = clamp(lit.screenGlow * (occupied ? 0.34 : 0.16), 0, 1);
           ctx.drawImage(stamps.glowBlue, sc.x - rad, sc.y - rad * 0.54, rad * 2, rad * 1.08);
         }
       }
     }
 
-    // 3. Lounge Arched Floor Lamp Cozy Pool
-    if (lit.lampGlow > 0.12) {
+    // 3. Arched Lounge Floor Lamp Halo + Cozy Downward Rug Pool
+    if (lit.lampGlow > 0.10) {
       const fl = geo.decor.floorLamp;
-      const fp = isoToWorld(fl.ix - 0.14, fl.iy + 0.16, 1.80);
-      ctx.globalAlpha = clamp(0.36 * lit.lampGlow, 0, 1);
-      ctx.drawImage(stamps.glowWarm, fp.x - 58, fp.y - 58, 116, 116);
+      const fp = isoToWorld(fl.ix - 0.14, fl.iy + 0.16, 1.82);
+      ctx.globalAlpha = clamp(0.44 * lit.lampGlow, 0, 1);
+      ctx.drawImage(stamps.glowWarm, fp.x - 62, fp.y - 62, 124, 124);
+      const rugPool = isoToWorld(fl.ix - 0.18, fl.iy + 0.34, 0.18);
+      ctx.globalAlpha = clamp(0.32 * lit.lampGlow, 0, 1);
+      ctx.drawImage(stamps.glowWarm, rugPool.x - 84, rugPool.y - 42, 168, 84);
     }
 
-    // 4. Holographic Strategy Map, Star Whiteboard & Trophy Shelf Night Auras
-    if (lit.holoBoost > 0.92) {
-      const k = clamp(lit.holoBoost - 0.72, 0, 1);
+    // 4. Holographic Strategy Map, Whiteboard & Trophy Shelf Night Auras
+    if (lit.holoBoost > 0.90) {
+      const k = clamp(lit.holoBoost - 0.70, 0, 1);
       if (stamps.glowBlue) {
         const tb = geo.meetingRoom.table;
         const holoC = isoToWorld(tb.cx, tb.cy, 1.32);
-        ctx.globalAlpha = clamp(0.32 * k, 0, 1);
-        ctx.drawImage(stamps.glowBlue, holoC.x - 70, holoC.y - 40, 140, 80);
+        ctx.globalAlpha = clamp(0.34 * k, 0, 1);
+        ctx.drawImage(stamps.glowBlue, holoC.x - 74, holoC.y - 42, 148, 84);
       }
       if (stamps.glowViolet) {
         const wb = geo.whiteboard;
         const wbC = isoToWorld(wb.cx, wb.midY, 1.24);
-        ctx.globalAlpha = clamp(0.26 * k, 0, 1);
-        ctx.drawImage(stamps.glowViolet, wbC.x - 50, wbC.y - 50, 100, 100);
+        ctx.globalAlpha = clamp(0.28 * k, 0, 1);
+        ctx.drawImage(stamps.glowViolet, wbC.x - 52, wbC.y - 52, 104, 104);
       }
       const ts = geo.trophyShelf;
       const tsC = isoToWorld(ts.cx, ts.cy, 1.22);
-      ctx.globalAlpha = clamp(0.24 * k, 0, 1);
-      ctx.drawImage(stamps.glowWarm, tsC.x - 46, tsC.y - 26, 92, 52);
+      ctx.globalAlpha = clamp(0.28 * k, 0, 1);
+      ctx.drawImage(stamps.glowWarm, tsC.x - 50, tsC.y - 28, 100, 56);
     }
 
     ctx.restore();
@@ -4896,7 +5730,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       }
     }
 
-    // 6. Diegetic Micro-Status Indicators (Sleep moon, REAL-TASK-ONLY Red [!], B-track golden ?, ReverseQuest blue bulb)
+    // 6. Diegetic Micro-Status Indicators (Sleep moon, REAL-TASK-ONLY Red [!], ReverseQuest blue bulb)
     const bobBadge = reducedMotion ? 0 : Math.sin(simTime * 3.8 + a.phaseOffset) * 2.0;
     if (a.sleeping) {
       const mx = 11, my = headY - 12 + bobBadge * 0.6;
@@ -4914,16 +5748,6 @@ export function createOfficeEngine25D(canvas, options = {}) {
       ctx.font = '800 11px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.textAlign = "center"; ctx.textBaseline = "middle";
       ctx.fillText("!", 0, 0.5);
-      ctx.restore();
-    } else if (a.priority === "side_quest" && !bubblesByActor.has(a.id)) {
-      ctx.save();
-      ctx.translate(0, headY - 20 + bobBadge);
-      ctx.fillStyle = "#fef3c7"; ctx.strokeStyle = "#d97706"; ctx.lineWidth = 1.4;
-      ctx.beginPath(); ctx.arc(0, 0, 7.6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = "#b45309";
-      ctx.font = '800 10.5px -apple-system, BlinkMacSystemFont, sans-serif';
-      ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText("?", 0, 0.5);
       ctx.restore();
     } else if (a.reverseQuest && !bubblesByActor.has(a.id)) {
       ctx.save();
@@ -5156,17 +5980,30 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function drawDustMotes() {
     if (lit.sunAlpha < 0.05) return;
-    for (let i = 0; i < DUST_COUNT; i++) {
+    const isSparkle = townState.weather === "sparkle_sun" || townState.weather === "rainbow_clear";
+    const count = isSparkle ? DUST_COUNT : 20;
+    for (let i = 0; i < count; i++) {
       const b = i * DUST_STRIDE;
       const ph = dustPool[b + 5];
       const p = isoToWorld(dustPool[b], dustPool[b + 1], dustPool[b + 2] + Math.sin(ph) * 0.14);
-      const a = lit.sunAlpha * (0.42 + 0.55 * Math.sin(ph * 1.3));
+      const pulse = 0.42 + 0.55 * Math.sin(ph * 1.3);
+      const a = lit.sunAlpha * (isSparkle ? 1.32 : 0.95) * pulse;
+      const r = dustPool[b + 6];
       ctx.fillStyle = rgbStr(lit.sunColor, a);
-      ctx.beginPath(); ctx.arc(p.x, p.y, dustPool[b + 6], 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); ctx.fill();
+      // Delicate golden 4-point sparkle glint on select motes during `sparkle_sun` / `rainbow_clear`
+      if (isSparkle && i % 3 === 0 && pulse > 0.66) {
+        const gl = r * 2.4;
+        ctx.fillStyle = `rgba(255, 248, 212, ${clamp(a * 1.15, 0, 0.85).toFixed(3)})`;
+        ctx.fillRect(p.x - gl, p.y - 0.5, gl * 2, 1.0);
+        ctx.fillRect(p.x - 0.5, p.y - gl, 1.0, gl * 2);
+      }
     }
   }
 
   function drawWorldParticles() {
+    const isStormFog = townState.weather === "storm_fog";
+    const fogStamp = isStormFog ? stamps.stormMistVeil : stamps.mistVeil;
     for (let i = 0; i < MAX_PARTICLES; i++) {
       const base = i * PARTICLE_STRIDE;
       const maxLife = particles[base + 5];
@@ -5179,14 +6016,28 @@ export function createOfficeEngine25D(canvas, options = {}) {
       const kind = particles[base + 7];
 
       if (kind === PK_PETAL) {
-        ctx.fillStyle = `rgba(255, 212, 224, ${(alpha * 0.78).toFixed(2)})`;
-        ctx.beginPath(); ctx.ellipse(x, y, size, size * 0.55, simTime * 2 + i, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = (i & 1) === 0
+          ? `rgba(255, 212, 226, ${(alpha * 0.82).toFixed(2)})`
+          : `rgba(255, 178, 204, ${(alpha * 0.76).toFixed(2)})`;
+        ctx.beginPath(); ctx.ellipse(x, y, size, size * 0.54, simTime * 2 + i, 0, Math.PI * 2); ctx.fill();
       } else if (kind === PK_LEAF) {
-        ctx.fillStyle = `rgba(134, 188, 122, ${(alpha * 0.76).toFixed(2)})`;
-        ctx.beginPath(); ctx.ellipse(x, y, size * 1.1, size * 0.5, simTime * 1.8 + i, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = `rgba(134, 190, 122, ${(alpha * 0.78).toFixed(2)})`;
+        ctx.beginPath(); ctx.ellipse(x, y, size * 1.12, size * 0.48, simTime * 1.9 + i, 0, Math.PI * 2); ctx.fill();
+      } else if (kind === PK_SNOW) {
+        ctx.fillStyle = `rgba(250, 253, 255, ${(alpha * 0.78).toFixed(2)})`;
+        ctx.beginPath(); ctx.arc(x, y, size, 0, Math.PI * 2); ctx.fill();
       } else if (kind === PK_FOG) {
-        ctx.fillStyle = `rgba(216, 222, 238, ${(alpha * 0.11).toFixed(2)})`;
-        ctx.beginPath(); ctx.ellipse(x, y, size * 2.4, size * 0.9, 0, 0, Math.PI * 2); ctx.fill();
+        if (fogStamp) {
+          ctx.save();
+          ctx.globalAlpha = alpha * (isStormFog ? 0.26 : 0.18);
+          ctx.drawImage(fogStamp, x - size * 2.6, y - size * 1.0, size * 5.2, size * 2.0);
+          ctx.restore();
+        } else {
+          ctx.fillStyle = isStormFog
+            ? `rgba(166, 156, 196, ${(alpha * 0.13).toFixed(2)})`
+            : `rgba(222, 232, 240, ${(alpha * 0.11).toFixed(2)})`;
+          ctx.beginPath(); ctx.ellipse(x, y, size * 2.4, size * 0.9, 0, 0, Math.PI * 2); ctx.fill();
+        }
       } else if (kind >= PK_CONFETTI_0) {
         const col = CONFETTI_COLORS[(kind - PK_CONFETTI_0) % CONFETTI_COLORS.length];
         ctx.save();
@@ -5225,8 +6076,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
       ctx.fillStyle = rgbStr(lit.darkOverlay, lit.darkOverlayA * 0.84);
       ctx.fillRect(0, 0, canvasCssW, canvasCssH);
     }
-    if (lightningFlash > 0.01) {
-      ctx.fillStyle = `rgba(235, 244, 255, ${lightningFlash.toFixed(3)})`;
+    // Restrained eye-comfortable ambient lightning spill (primary flash illuminates exterior sky!)
+    if (lightningFlash > 0.004) {
+      ctx.fillStyle = `rgba(228, 240, 255, ${(lightningFlash * 0.36).toFixed(3)})`;
       ctx.fillRect(0, 0, canvasCssW, canvasCssH);
     }
   }
@@ -5241,15 +6093,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
     ctx.fill();
   }
 
-  function rectsOverlap(a, b, pad = 6) {
-    return a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
-  }
-
   function drawEdgePointer(ex, ey, angle, actor, isDarkUI) {
     const isUrgent = actor.urgent;
     const label = isUrgent ? `[!] ${actor.shortName || actor.name}` : `💡 ${actor.shortName || actor.name}`;
     ctx.font = '650 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
-    const tw = Math.ceil(ctx.measureText(label).width);
+    const tw = Math.ceil(measureTextWidthCached(label));
     const pw = tw + 20;
     const ph = 26;
     const rx = Math.round(ex - pw * 0.5);
@@ -5290,7 +6138,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     placedRectsScratch.length = 0;
     bubbleCandidatesScratch.length = 0;
 
-    const isDarkUI = isAppInkDark() || lit.nightFactor > 0.42 || lit.duskFactor > 0.55;
+    const isDarkUI = cachedInkDark || lit.nightFactor > 0.40 || lit.duskFactor > 0.55;
 
     if (!stripMode) {
       const dispatchW = Math.min(460, vpW - 24);
@@ -5325,7 +6173,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
           anchorX: headSc.x,
           anchorY: headSc.y - 12,
           style: "shout",
-          text: b?.text || (a.task?.title ? `需要确认：${a.task.title.slice(0, 12)}` : "需要你的支援！"),
+          text: b?.text || (a.task?.title ? `需要确认：${a.task.title.slice(0, 12)}` : "需要你确认一下！"),
           emote: "alert",
           priority: 10,
           alpha: 1,
@@ -5360,9 +6208,12 @@ export function createOfficeEngine25D(canvas, options = {}) {
       if (isEmoteOnly) {
         bw = 30; bh = 26;
       } else {
-        lines = wrapBubbleText(ctx, c.text, maxTextW - (c.emote ? 18 : 12), maxLines);
+        lines = wrapBubbleTextCached(c.text, maxTextW - (c.emote ? 18 : 12), maxLines);
         let maxLw = 0;
-        for (const ln of lines) maxLw = Math.max(maxLw, Math.ceil(ctx.measureText(ln).width));
+        for (let li = 0; li < lines.length; li++) {
+          const lw = Math.ceil(measureTextWidthCached(lines[li]));
+          if (lw > maxLw) maxLw = lw;
+        }
         bw = Math.max(54, Math.min(238, maxLw + 28 + (c.emote ? 10 : 0)));
         bh = lines.length * (fontSize + 5) + 13;
       }
@@ -5371,18 +6222,28 @@ export function createOfficeEngine25D(canvas, options = {}) {
       const baseY = c.anchorY - bh - 10;
       const minY = stripMode ? 6 : 16;
       const maxY = Math.max(minY, vpH - bh - (stripMode ? 8 : 78));
-      const offsets = [[0, 0], [0, -bh - 8], [44, -8], [-44, -8], [0, -bh * 2 - 16], [68, -bh - 8], [-68, -bh - 8]];
 
       let chosen = null;
-      for (const [ox, oy] of offsets) {
-        const rect = {
-          x: clamp(baseX + ox, 12, Math.max(12, vpW - bw - 12)),
-          y: clamp(baseY + oy, minY, maxY),
-          w: bw,
-          h: bh,
-        };
-        if (!placedRectsScratch.some((pr) => rectsOverlap(rect, pr, 6))) {
-          chosen = rect;
+      for (let oi = 0; oi < 7; oi++) {
+        let ox = 0, oy = 0;
+        if (oi === 1) { oy = -bh - 8; }
+        else if (oi === 2) { ox = 44; oy = -8; }
+        else if (oi === 3) { ox = -44; oy = -8; }
+        else if (oi === 4) { oy = -bh * 2 - 16; }
+        else if (oi === 5) { ox = 68; oy = -bh - 8; }
+        else if (oi === 6) { ox = -68; oy = -bh - 8; }
+        const rx = clamp(baseX + ox, 12, Math.max(12, vpW - bw - 12));
+        const ry = clamp(baseY + oy, minY, maxY);
+        let hit = false;
+        for (let pi = 0; pi < placedRectsScratch.length; pi++) {
+          const pr = placedRectsScratch[pi];
+          if (rx < pr.x + pr.w + 6 && rx + bw + 6 > pr.x && ry < pr.y + pr.h + 6 && ry + bh + 6 > pr.y) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) {
+          chosen = { x: rx, y: ry, w: bw, h: bh };
           break;
         }
       }
@@ -5394,19 +6255,19 @@ export function createOfficeEngine25D(canvas, options = {}) {
       drawSoftPillShadow(chosen.x, chosen.y, chosen.w, chosen.h, 13, isDarkUI);
 
       const bg = c.actor.urgent
-        ? (isDarkUI ? "rgba(127, 29, 29, 0.92)" : "rgba(255, 245, 245, 0.96)")
+        ? (isDarkUI ? "rgba(127, 29, 29, 0.95)" : "rgba(255, 245, 245, 0.96)")
         : c.style === "thought"
-          ? (isDarkUI ? "rgba(24, 38, 66, 0.90)" : "rgba(242, 247, 255, 0.95)")
-          : (isDarkUI ? "rgba(20, 28, 48, 0.90)" : "rgba(255, 254, 250, 0.94)");
+          ? (isDarkUI ? "rgba(22, 34, 60, 0.93)" : "rgba(242, 247, 255, 0.95)")
+          : (isDarkUI ? "rgba(17, 24, 42, 0.93)" : "rgba(255, 254, 250, 0.95)");
       const border = c.actor.urgent
-        ? "rgba(239, 68, 68, 0.72)"
+        ? "rgba(248, 113, 113, 0.80)"
         : isDarkUI
-          ? "rgba(170, 198, 255, 0.24)"
+          ? (c.style === "thought" ? "rgba(186, 212, 255, 0.28)" : "rgba(255, 228, 182, 0.26)")
           : "rgba(25, 32, 48, 0.11)";
 
       drawRoundedRectPath(ctx, chosen.x, chosen.y, chosen.w, chosen.h, 13);
       ctx.fillStyle = bg; ctx.fill();
-      ctx.strokeStyle = border; ctx.lineWidth = c.actor.urgent ? 1.4 : 1.0; ctx.stroke();
+      ctx.strokeStyle = border; ctx.lineWidth = c.actor.urgent ? 1.4 : 1.05; ctx.stroke();
 
       const px = clamp(c.anchorX, chosen.x + 14, chosen.x + chosen.w - 14);
       ctx.fillStyle = bg;
@@ -5434,7 +6295,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
           ctx.fillStyle = c.actor.hex;
           ctx.beginPath(); ctx.arc(chosen.x + 11, chosen.y + chosen.h * 0.5, 3.2, 0, Math.PI * 2); ctx.fill();
         }
-        ctx.fillStyle = isDarkUI ? "#eef3ff" : "#181d27";
+        ctx.fillStyle = c.actor.urgent && isDarkUI ? "#fff1f2" : (isDarkUI ? "#f4f7ff" : "#181d27");
         ctx.textAlign = "left"; ctx.textBaseline = "middle";
         const lineH = fontSize + 5;
         const startY = chosen.y + chosen.h * 0.5 - ((lines.length - 1) * lineH) * 0.5 + 0.5;
@@ -5452,9 +6313,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
       if (title) {
         ctx.save();
         ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
-        const titleW = ctx.measureText(title).width;
+        const titleW = measureTextWidthCached(title);
         ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
-        const subW = sub ? ctx.measureText(sub).width : 0;
+        const subW = sub ? measureTextWidthCached(sub) : 0;
         const pw = Math.ceil(titleW + subW + 32);
         const ph = 28;
         const ax = hoveredHit.screenX ?? lastPointerLocal.x;
@@ -5464,9 +6325,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
         drawSoftPillShadow(px, py, pw, ph, 14, isDarkUI);
         drawRoundedRectPath(ctx, px, py, pw, ph, 14);
-        ctx.fillStyle = isDarkUI ? "rgba(16, 23, 40, 0.92)" : "rgba(255, 254, 250, 0.94)";
+        ctx.fillStyle = isDarkUI ? "rgba(17, 24, 42, 0.94)" : "rgba(255, 254, 250, 0.95)";
         ctx.fill();
-        ctx.strokeStyle = isDarkUI ? "rgba(162, 192, 248, 0.22)" : "rgba(25, 32, 48, 0.11)";
+        ctx.strokeStyle = isDarkUI ? "rgba(255, 228, 182, 0.24)" : "rgba(25, 32, 48, 0.11)";
         ctx.lineWidth = 1;
         ctx.stroke();
 
@@ -5475,11 +6336,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
         ctx.textAlign = "left"; ctx.textBaseline = "middle";
         ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
-        ctx.fillStyle = isDarkUI ? "#eef3ff" : "#171b24";
+        ctx.fillStyle = isDarkUI ? "#f4f7ff" : "#171b24";
         ctx.fillText(title, px + 21, py + ph * 0.5 + 0.5);
         if (sub) {
           ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
-          ctx.fillStyle = isDarkUI ? "#93a4c6" : "#656e7f";
+          ctx.fillStyle = isDarkUI ? "#a9bad8" : "#656e7f";
           ctx.fillText(sub, px + 21 + titleW, py + ph * 0.5 + 0.5);
         }
         ctx.restore();
@@ -5551,6 +6412,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function stopLoop() {
     running = false;
+    lastFrameMs = 0;
+    townState.lastClockTickMs = 0;
     if (rafId && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(rafId);
       rafId = 0;
@@ -5585,7 +6448,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
           kind: "edge_pointer",
           id: ep.actorId,
           title: ep.actor.name,
-          subtitle: ep.actor.urgent ? "点击飞镜查看急报" : "点击飞镜查看建议",
+          subtitle: ep.actor.urgent ? "点击定位待确认任务" : "点击定位同事建议",
           color: ep.actor.urgent ? "#ef4444" : "#0284c7",
           clientX,
           clientY,
@@ -5632,7 +6495,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         return {
           kind: "trophy",
           id: th.trophy.id,
-          title: th.trophy.title || "工作室纪念物",
+          title: th.trophy.title || "工作室荣誉展品",
           subtitle: th.trophy.subtitle || "点击查看详情",
           color: "#d97706",
           clientX,
@@ -5663,7 +6526,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       const z = geo.interactiveZones.find((iz) => iz.id === "sprint_board");
       if (z) {
         return {
-          kind: "zone", id: z.id, title: z.label, subtitle: z.hoverLabel.split(" · ")[1] || "发布委托",
+          kind: "zone", id: z.id, title: z.label, subtitle: z.hoverLabel.split(" · ")[1] || "任务看板",
           color: zoneColorForAction(z.action), clientX, clientY, screenX: sbMid.x, screenY: sbMid.y - 20 * cam.scale,
           zone: z.zone, action: z.action, data: z,
         };
@@ -5675,7 +6538,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       const z = geo.interactiveZones.find((iz) => iz.id === "meeting_room");
       if (z) {
         return {
-          kind: "zone", id: z.id, title: z.label, subtitle: z.hoverLabel.split(" · ")[1] || "疆域图",
+          kind: "zone", id: z.id, title: z.label, subtitle: z.hoverLabel.split(" · ")[1] || "项目总览",
           color: zoneColorForAction(z.action), clientX, clientY, screenX: holoMid.x, screenY: holoMid.y - 28 * cam.scale,
           zone: z.zone, action: z.action, data: z,
         };
@@ -5687,7 +6550,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       const z = geo.interactiveZones.find((iz) => iz.id === "trophy_shelf");
       if (z) {
         return {
-          kind: "zone", id: z.id, title: z.label, subtitle: z.hoverLabel.split(" · ")[1] || "成就陈列",
+          kind: "zone", id: z.id, title: z.label, subtitle: z.hoverLabel.split(" · ")[1] || "荣誉展示架",
           color: zoneColorForAction(z.action), clientX, clientY, screenX: tsMid.x, screenY: tsMid.y - 26 * cam.scale,
           zone: z.zone, action: z.action, data: z,
         };
@@ -5738,7 +6601,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     if (hit.kind === "resident") {
       callbacks.onSelectResident?.({ id: hit.data.id, name: hit.data.name, zone: hit.data.zone });
-      const text = pickResidentLine(hit.id, "greeting", { townHour: townState.townHour, weather: townState.weather });
+      const text =
+        pickResidentLine(hit.id, "greeting", { townHour: townState.townHour, weather: townState.weather }) ||
+        pickOfficeFallbackLine("greeting", hit.data.seed + Math.floor(nowMsSafe() / 1000));
       pushBubble({ actorId: hit.id, style: "speech", text, emote: "heart", durationMs: 3800, priority: 4 });
       return;
     }
@@ -5832,14 +6697,67 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     if (stripMode) {
       const scale = clamp(vh / 245, 0.58, 1.28);
-      camera.setScaleLimits(scale * 0.85, Math.max(1.85, scale * 1.65));
-      camera.flyTo(WORLD_BOUNDS.centerX, WORLD_BOUNDS.centerY + 14, scale, { instant: !animate, duration: 280 });
+      applyCameraScaleLimits(scale * 0.85, Math.max(1.85, scale * 1.65));
+      camera.flyTo(WORLD_BOUNDS.centerX, WORLD_BOUNDS.centerY + 14, scale, {
+        instant: !animate,
+        duration: 280,
+        minScale: cameraScaleMin,
+        maxScale: cameraScaleMax,
+      });
       return;
     }
 
     const fitScale = computeOverviewScale();
-    camera.setScaleLimits(Math.min(0.42, fitScale * 0.78), 2.35);
-    camera.flyTo(WORLD_BOUNDS.centerX, WORLD_BOUNDS.centerY + 8, fitScale, { instant: !animate, duration: 320 });
+    applyCameraScaleLimits(Math.min(0.42, fitScale * 0.78), 2.35);
+    camera.flyTo(WORLD_BOUNDS.centerX, WORLD_BOUNDS.centerY + 8, fitScale, {
+      instant: !animate,
+      duration: 320,
+      minScale: cameraScaleMin,
+      maxScale: cameraScaleMax,
+    });
+  }
+
+  function restoreCamera(camState, opts = {}) {
+    const animate = opts?.animate !== false;
+    if (!camState || typeof camState !== "object" || (camState.style && camState.style !== "25d")) {
+      resetCamera(animate);
+      return;
+    }
+    const rawX = camState.x;
+    const rawY = camState.y;
+    const rawZoom = camState.zoom !== undefined ? camState.zoom : camState.scale;
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || !Number.isFinite(rawZoom) || rawZoom <= 0) {
+      resetCamera(animate);
+      return;
+    }
+
+    const targetZoom = clamp(rawZoom, cameraScaleMin, cameraScaleMax);
+    const duration = Number.isFinite(opts?.duration) ? Math.max(0, opts.duration) : 460;
+    const rect = camera.getViewportRect();
+
+    if (rect && rect.width > 0 && rect.height > 0) {
+      const cxVp = rect.width * 0.5;
+      const cyVp = rect.height * 0.5;
+      const targetWorldX = (cxVp - rawX) / rawZoom;
+      const targetWorldY = (cyVp - rawY) / rawZoom;
+      // Uses `use-map-camera`'s ease-out cubic animation; auto-cancels immediately on drag/pinch/wheel/flyTo*/resetCamera.
+      camera.flyTo(targetWorldX, targetWorldY, targetZoom, {
+        centerX: cxVp,
+        centerY: cyVp,
+        duration,
+        instant: !animate,
+        minScale: cameraScaleMin,
+        maxScale: cameraScaleMax,
+      });
+      return;
+    }
+
+    // Headless / pre-layout fallback without measurable viewport rect
+    camera.stopInertia();
+    cam.scale = targetZoom;
+    cam.x = rawX;
+    cam.y = rawY;
+    scheduleViewportSummary();
   }
 
   function getViewportSummary() {
@@ -5931,6 +6849,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       stopLoop();
       emitViewportSummaryNow();
     } else if (!paused) {
+      cachedInkDark = isAppInkDark();
       startLoop();
       emitViewportSummaryNow();
     }
@@ -5939,6 +6858,18 @@ export function createOfficeEngine25D(canvas, options = {}) {
   const reducedMotionQuery = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
   function onReducedMotionChange(e) {
     reducedMotion = Boolean(e?.matches);
+  }
+
+  let themeObserver = null;
+  if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.documentElement) {
+    try {
+      themeObserver = new MutationObserver(() => {
+        if (!destroyed) cachedInkDark = isAppInkDark();
+      });
+      themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    } catch {
+      themeObserver = null;
+    }
   }
 
   let resizeObserver = null;
@@ -5989,11 +6920,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     }
     reducedMotionQuery?.removeEventListener?.("change", onReducedMotionChange);
+    themeObserver?.disconnect();
     resizeObserver?.disconnect();
     anchors?.clear();
     actors.clear();
     bubblesByActor.clear();
     spriteCache.clear();
+    residentAnchorById.clear();
+    textWidthCache.clear();
+    bubbleWrapCache.clear();
     floorCache = null;
     wallFrameCache = null;
   }
@@ -6020,11 +6955,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
     flyToZone,
     flyToPreset,
     resetCamera,
+    restoreCamera,
     zoomBy(factor, opts) {
       camera.zoomBy(factor, opts);
     },
     getCamera() {
-      return { x: cam.x, y: cam.y, scale: cam.scale };
+      const z = Number.isFinite(cam.scale) ? cam.scale : 1;
+      const x = Number.isFinite(cam.x) ? cam.x : 0;
+      const y = Number.isFinite(cam.y) ? cam.y : 0;
+      return { style: "25d", x, y, zoom: z, scale: z };
     },
     setPinnedIds(ids) {
       pinnedIds.clear();
@@ -6110,11 +7049,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
     resize,
     pause() {
       paused = true;
+      camera.stopInertia();
       stopLoop();
       emitViewportSummaryNow();
     },
     resume() {
       paused = false;
+      cachedInkDark = isAppInkDark();
+      lastFrameMs = 0;
+      townState.lastClockTickMs = nowMsSafe();
       if (typeof document === "undefined" || !document.hidden) {
         startLoop();
       }

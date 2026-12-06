@@ -1,4 +1,4 @@
-// Production Flat Top-Down 3/4 Pixel Modern Office Engine for 「织星工作室 (Vega Modern Office)」.
+// Production Flat Top-Down 3/4 Pixel Modern Office Engine for 「现代工作室 (Vega Modern Office)」.
 // Pure Canvas 2D offscreen pixel-baked engine (608 × 384 logical world @ 16px, nearest-neighbor blit
 // + crisp HiDPI frosted-glass speech bubbles, hover tags, and clickable offscreen [!] edge pointers).
 //
@@ -33,10 +33,7 @@ import {
   TOWN_RESIDENTS,
   pickResidentLine as defaultPickResidentLine,
 } from "../../shared/town-residents";
-import {
-  NPC_ACTIVITY_LABELS,
-  dayPhaseForHour,
-} from "../../shared/town-types";
+import { NPC_ACTIVITY_LABELS } from "../../shared/town-types";
 import { resolveTownAvatar as defaultResolveTownAvatar } from "./chibi-locomotion.js";
 import {
   createAnchorReservationRegistry,
@@ -52,21 +49,98 @@ const TILE = OFFICE_TILE_SIZE; // 16
 const WORLD_W = OFFICE_PIXEL_WIDTH; // 608
 const WORLD_H = OFFICE_PIXEL_HEIGHT; // 384
 const DEFAULT_INK = "#2c2e38";
-const DAY_CYCLE_DEFAULT_MS = 7_200_000; // 2 real hours = 1 town day
+const DAY_CYCLE_DEFAULT_MS = 86_400_000; // Real-world 24h wall-clock cycle default
 const VIEWPORT_DEBOUNCE_MS = 2000;
 
 const NPC_WALK_SPEED = 56; // logical px/sec (~3.5 tiles/sec)
 const NPC_RUN_SPEED = 86; // logical px/sec (~5.4 tiles/sec)
 
-const MAX_PARTICLES = 260;
+const MAX_PARTICLES = 340;
 const PARTICLE_STRIDE = 8; // x, y, vx, vy, life, maxLife, size, kindColor
+
+const MAX_DUST_MOTES = 36;
+const DUST_STRIDE = 5; // x, y, vx, vy, phase
+
+const MAX_TEXT_MEASURE_CACHE = 512;
+const MAX_BUBBLE_WRAP_CACHE = 128;
+
+// Locked 13 TownWeatherId values (inline literals per contract #89)
+const TOWN_WEATHER_IDS = Object.freeze([
+  "sparkle_sun",
+  "sun",
+  "partly_cloudy",
+  "breeze",
+  "cloudy",
+  "overcast_mist",
+  "drizzle",
+  "rain",
+  "thunder",
+  "snow",
+  "sakura_wind",
+  "rainbow_clear",
+  "storm_fog",
+]);
+const TOWN_WEATHER_SET = new Set(TOWN_WEATHER_IDS);
 
 const PK_STEAM = 1;
 const PK_RAIN = 2;
-const PK_PETAL = 3;
-const PK_LEAF = 4;
-const PK_FOG = 5;
-const PK_CONFETTI_0 = 10;
+const PK_DRIZZLE = 3;
+const PK_PETAL_0 = 4;
+const PK_PETAL_1 = 5;
+const PK_LEAF = 6;
+const PK_WIND = 7;
+const PK_SNOW = 8;
+const PK_MIST = 9;
+const PK_FOG = 10;
+const PK_SPLASH = 11;
+const PK_SPARKLE = 12;
+const PK_CONFETTI_0 = 20;
+
+const MODERN_RESIDENT_META = Object.freeze({
+  "resident:tavern_keeper": Object.freeze({ name: "驻店咖啡师·老麦", title: "茶水间咖啡师" }),
+  "resident:guild_maid": Object.freeze({ name: "行政·星璃", title: "工作室行政" }),
+  "resident:postman": Object.freeze({ name: "内勤·阿羽", title: "工作室行政内勤" }),
+});
+
+const OFFICE_FALLBACK_LINES = Object.freeze({
+  greeting: Object.freeze([
+    "早呀，刚磨了一壶浅烘美式，要来一杯吗？",
+    "今天窗外光线挺舒服的，忙完记得歇会儿。",
+    "午饭打算点什么？楼下新开了家轻食。",
+  ]),
+  rain: Object.freeze([
+    "外面在下雨，茶水间备了热拿铁和姜茶。",
+    "听着雨声写方案还挺专注的，下班记得带伞。",
+  ]),
+  snow: Object.freeze([
+    "外面飘雪啦，屋里暖气开足了，来杯热可可吧。",
+    "下雪天配热美式，看着窗外特别解压。",
+  ]),
+  morning_paper: Object.freeze([
+    "今日工作室简报整理好了，放在任务看板旁。",
+    "最新的团队周报和天气提醒都更新好啦。",
+  ]),
+  idle: Object.freeze([
+    "昨晚回家撸猫差点睡过头，还好赶上早班地铁。",
+    "下班去公园慢跑五公里，周末打算睡个懒觉。",
+    "刚换了新的燕麦奶，下午拉花应该更顺滑。",
+    "窗边的绿植又冒新芽了，午休顺手浇点水。",
+  ]),
+});
+
+// Hoisted static render tables (zero per-frame array/object allocations!)
+const DEFAULT_DESK_DECOR = Object.freeze({ mugCol: "#ffffff", noteCol: "#fde68a", hasMiniCactus: false });
+const DESK_CODE_LINES = Object.freeze([
+  ["#60a5fa", 9], ["#34d399", 13], ["#c084fc", 7],
+  ["#fbbf24", 12], ["#60a5fa", 14], ["#f472b6", 10],
+]);
+const DESK_CHART_BARS = Object.freeze([3, 6, 4, 8, 5]);
+const BOKEH_COLS = Object.freeze(["#fbbf24", "#38bdf8", "#f472b6"]);
+const GUIDE_LINE_DASH = Object.freeze([4, 3]);
+const EMPTY_LINE_DASH = Object.freeze([]);
+const BUBBLE_OFFSET_X = Object.freeze([0, 0, 36, -36, 0, 56, -56]);
+const BUBBLE_OFFSET_Y_MULT = Object.freeze([0, -1, 0, 0, -2, -1, -1]);
+const BUBBLE_OFFSET_Y_PAD = Object.freeze([0, -8, -8, -8, -16, -8, -8]);
 
 // Pooled Y-sort entity kinds (zero closures allocated per frame!)
 const RK_GLASS_NORTH = 1;
@@ -198,8 +272,33 @@ function dirFromDelta(dx, dy, fallback = "down") {
   return dy >= 0 ? "down" : "up";
 }
 
+// Real-world day phase boundaries locked per contract #89:
+// 05:30–08:29 dawn, 08:30–16:59 day, 17:00–19:29 dusk, 19:30–21:29 evening, 21:30–05:29 night.
+function computeOfficeDayPhase(townHour) {
+  const h = (((Number(townHour) || 0) % 24) + 24) % 24;
+  if (h >= 5.5 && h < 8.5) return "dawn";
+  if (h >= 8.5 && h < 17) return "day";
+  if (h >= 17 && h < 19.5) return "dusk";
+  if (h >= 19.5 && h < 21.5) return "evening";
+  return "night";
+}
+
+function normalizeWeatherId(raw, fallback = "sun") {
+  return typeof raw === "string" && TOWN_WEATHER_SET.has(raw) ? raw : fallback;
+}
+
 function isRainyWeather(weather) {
   return weather === "drizzle" || weather === "rain" || weather === "thunder";
+}
+
+function isExteriorWeatherParticle(kind) {
+  return kind >= PK_RAIN && kind <= PK_SPARKLE;
+}
+
+function pickOfficeFallbackLine(category, seed = 0) {
+  const pool = OFFICE_FALLBACK_LINES[category] || OFFICE_FALLBACK_LINES.idle;
+  const idx = Math.abs(Math.floor(Number(seed) || 0)) % pool.length;
+  return pool[idx];
 }
 
 function isRealTaskUrgent(data, fallbackTask = null, fallbackPriority = "autonomous") {
@@ -226,14 +325,16 @@ function roundRectPath(c, x, y, w, h, r) {
   c.closePath();
 }
 
-function wrapTextLines(ctx, rawText, maxWidth, maxLines = 2) {
+function wrapTextLines(ctx, rawText, maxWidth, maxLines = 2, measureFn = null) {
   const text = String(rawText || "").replace(/\s+/g, " ").trim();
   if (!text) return [];
   const lines = [];
   let cur = "";
   for (const ch of text) {
     const test = cur + ch;
-    const width = typeof ctx.measureText === "function" ? ctx.measureText(test).width : test.length * 7;
+    const width = measureFn
+      ? measureFn(ctx, test)
+      : (typeof ctx.measureText === "function" ? ctx.measureText(test).width : test.length * 7);
     if (width > maxWidth && cur.length > 0) {
       lines.push(cur);
       cur = ch === " " ? "" : ch;
@@ -248,6 +349,15 @@ function wrapTextLines(ctx, rawText, maxWidth, maxLines = 2) {
   }
   if (cur) lines.push(cur);
   return lines;
+}
+
+function drawStarWhiteboardNode(g, sx, sy, col, idx, nightMode, reducedMotion, simTime) {
+  g.fillStyle = col;
+  g.fillRect(sx - 1, sy - 1, 3, 3);
+  if (nightMode || (!reducedMotion && Math.sin(simTime * 3.2 + idx * 1.4) > 0.35)) {
+    g.fillStyle = "#ffffff";
+    g.fillRect(sx, sy, 1, 1);
+  }
 }
 
 // ============================================================================
@@ -405,22 +515,30 @@ function bakeGlowStamps() {
 
   // Warm golden brass lamp / pendant pool stamp
   const warm = makeRadial(64, [
-    [0, "rgba(255, 224, 148, 0.52)"],
-    [0.48, "rgba(255, 188, 98, 0.22)"],
+    [0, "rgba(255, 232, 162, 0.58)"],
+    [0.44, "rgba(255, 198, 112, 0.27)"],
+    [0.78, "rgba(255, 180, 88, 0.08)"],
     [1, "rgba(255, 178, 86, 0)"],
+  ]);
+
+  // Broad ultra-soft warm interior lift pool (keeps evening/night cozy & readable!)
+  const warmAmbient = makeRadial(128, [
+    [0, "rgba(255, 224, 168, 0.34)"],
+    [0.52, "rgba(255, 206, 138, 0.14)"],
+    [1, "rgba(255, 196, 120, 0)"],
   ]);
 
   // Cool blue live monitor / holographic map glow stamp
   const cyan = makeRadial(64, [
-    [0, "rgba(96, 168, 255, 0.48)"],
-    [0.52, "rgba(96, 168, 255, 0.16)"],
+    [0, "rgba(108, 178, 255, 0.50)"],
+    [0.52, "rgba(96, 168, 255, 0.17)"],
     [1, "rgba(96, 168, 255, 0)"],
   ]);
 
   // Soft violet design screen / star whiteboard glow stamp
   const violet = makeRadial(64, [
-    [0, "rgba(156, 132, 255, 0.44)"],
-    [0.52, "rgba(139, 92, 246, 0.14)"],
+    [0, "rgba(164, 140, 255, 0.46)"],
+    [0.52, "rgba(139, 92, 246, 0.15)"],
     [1, "rgba(139, 92, 246, 0)"],
   ]);
 
@@ -428,23 +546,94 @@ function bakeGlowStamps() {
   const cone = makeOffscreenCanvas(64, 80);
   const cg = cone.getContext("2d") || createNoopCtx(64, 80);
   const grad = cg.createLinearGradient(32, 0, 32, 80);
-  grad.addColorStop(0, "rgba(255, 226, 150, 0.46)");
-  grad.addColorStop(0.55, "rgba(255, 198, 108, 0.22)");
+  grad.addColorStop(0, "rgba(255, 236, 168, 0.54)");
+  grad.addColorStop(0.52, "rgba(255, 204, 118, 0.26)");
   grad.addColorStop(1, "rgba(255, 188, 96, 0)");
   cg.fillStyle = grad;
   cg.beginPath();
-  cg.moveTo(27, 0);
-  cg.lineTo(37, 0);
-  cg.lineTo(62, 80);
-  cg.lineTo(2, 80);
+  cg.moveTo(26, 0);
+  cg.lineTo(38, 0);
+  cg.lineTo(63, 80);
+  cg.lineTo(1, 80);
   cg.closePath();
   cg.fill();
+
+  // Pre-baked translucent pastel 7-band pixel rainbow arc (420 × 60, ZERO runtime gradients!)
+  const rainbowArc = makeOffscreenCanvas(420, 60);
+  const rbg = rainbowArc.getContext("2d") || createNoopCtx(420, 60);
+  rbg.imageSmoothingEnabled = false;
+  const rbColors = ["#ff9aa2", "#ffc08a", "#fff199", "#a9f0b8", "#97d8ff", "#a9bcff", "#d8b4fe"];
+  for (let y = 0; y < 58; y++) {
+    const vertFade = clamp((58 - y) / 26, 0, 1);
+    if (vertFade <= 0.02) continue;
+    const dy = (y - 60) / 53;
+    const dy2 = dy * dy;
+    for (let x = 0; x < 420; x += 2) {
+      const dx = (x - 210) / 182;
+      const r = Math.sqrt(dx * dx + dy2);
+      if (r > 1.0 || r < 0.70) continue;
+      const u = (1.0 - r) / 0.30;
+      const band = Math.min(6, (u * 7) | 0);
+      const edgeFade = u < 0.1 ? u / 0.1 : u > 0.9 ? (1 - u) / 0.1 : 1;
+      rbg.globalAlpha = 0.58 * vertFade * edgeFade;
+      rbg.fillStyle = rbColors[band];
+      rbg.fillRect(x, y, 2, 1);
+    }
+  }
+  rbg.globalAlpha = 1;
+
+  // Seamlessly tileable pre-baked horizontal mist veil stamp (288 × 60, ZERO runtime gradients!)
+  const makeMistVeil = (rgbTuple, baseAlpha, bandRgbTuple) => {
+    const w = 288;
+    const h = 60;
+    const c = makeOffscreenCanvas(w, h);
+    const mg = c.getContext("2d") || createNoopCtx(w, h);
+    const [r, g, b] = rgbTuple;
+    const [br, bg, bb] = bandRgbTuple;
+    const vGrad = mg.createLinearGradient(0, 0, 0, h);
+    vGrad.addColorStop(0, `rgba(${r},${g},${b},${(baseAlpha * 0.25).toFixed(3)})`);
+    vGrad.addColorStop(0.55, `rgba(${r},${g},${b},${(baseAlpha * 0.72).toFixed(3)})`);
+    vGrad.addColorStop(1, `rgba(${r},${g},${b},${baseAlpha.toFixed(3)})`);
+    mg.fillStyle = vGrad;
+    mg.fillRect(0, 0, w, h);
+
+    // Wrapped soft rolling mist puffs for seamless horizontal scroll
+    const puffs = [
+      [24, 34, 62, 16, 0.42],
+      [96, 26, 74, 18, 0.36],
+      [168, 40, 66, 15, 0.44],
+      [238, 30, 68, 17, 0.38],
+      [62, 46, 80, 14, 0.34],
+      [204, 48, 76, 13, 0.35],
+    ];
+    for (let i = 0; i < puffs.length; i++) {
+      const [px, py, rx, ry, pa] = puffs[i];
+      for (const ox of [-w, 0, w]) {
+        const cx = px + ox;
+        if (cx + rx < 0 || cx - rx > w) continue;
+        const rad = mg.createRadialGradient(cx, py, 2, cx, py, rx);
+        rad.addColorStop(0, `rgba(${br},${bg},${bb},${(baseAlpha * pa).toFixed(3)})`);
+        rad.addColorStop(1, `rgba(${br},${bg},${bb},0)`);
+        mg.save();
+        mg.translate(cx, py);
+        mg.scale(1, ry / rx);
+        mg.translate(-cx, -py);
+        mg.fillStyle = rad;
+        mg.fillRect(cx - rx, py - rx, rx * 2, rx * 2);
+        mg.restore();
+      }
+    }
+    return c;
+  };
+
+  const mistVeil = makeMistVeil([224, 234, 244], 0.36, [242, 248, 255]);
+  const stormMistVeil = makeMistVeil([136, 124, 168], 0.44, [182, 170, 212]);
 
   // Outer studio vignette stamps (light & dark variants, zero per-frame radial gradients!)
   const makeVignette = (edgeColor) => {
     const c = makeOffscreenCanvas(128, 128);
     const vg = c.getContext("2d") || createNoopCtx(128, 128);
-    const r = vg.createRadialGradient(64, 64, 24, 64, 64, 82);
+    const r = vg.createRadialGradient(64, 64, 28, 64, 64, 84);
     r.addColorStop(0, "rgba(0,0,0,0)");
     r.addColorStop(1, edgeColor);
     vg.fillStyle = r;
@@ -454,99 +643,113 @@ function bakeGlowStamps() {
 
   return {
     warm,
+    warmAmbient,
     cyan,
     violet,
     cone,
-    vignetteLight: makeVignette("rgba(40, 32, 20, 0.09)"),
-    vignetteDark: makeVignette("rgba(4, 8, 18, 0.44)"),
+    rainbowArc,
+    mistVeil,
+    stormMistVeil,
+    vignetteLight: makeVignette("rgba(40, 32, 20, 0.08)"),
+    vignetteDark: makeVignette("rgba(8, 12, 24, 0.28)"),
   };
 }
 
 // ============================================================================
-// 5-Phase 2h Lighting Presets & Continuous Hour Sampler
+// 5-Phase Real-World Lighting Presets & Continuous Hour Sampler (Contract #89)
+// 05:30–08:29 dawn | 08:30–16:59 day | 17:00–19:29 dusk | 19:30–21:29 evening | 21:30–05:29 night
 // ============================================================================
 
 const LIGHTING_KEYFRAMES = [
   {
     h: 0.0,
-    bgTop: [11, 17, 32], bgMid: [18, 27, 49], bgBot: [10, 15, 28],
-    skyTop: [10, 16, 36], skyBot: [26, 40, 74],
-    sunColor: [130, 170, 255], sunAlpha: 0.0, sunShift: 22,
-    nightTint: [10, 16, 38, 0.50],
-    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 1.0,
-    holoBoost: 1.42, starAlpha: 0.95, cityLightAlpha: 1.0, cloudAlpha: 0.14,
+    bgTop: [22, 28, 46], bgMid: [34, 40, 62], bgBot: [19, 24, 40],
+    skyTop: [14, 24, 52], skyBot: [36, 52, 88],
+    sunColor: [146, 180, 255], sunAlpha: 0.0, sunShift: 22,
+    nightTint: [24, 28, 52, 0.26],
+    warmLift: 0.25,
+    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 0.96,
+    holoBoost: 1.38, starAlpha: 0.96, cityLightAlpha: 1.0, cloudAlpha: 0.18,
   },
   {
-    h: 4.8,
-    bgTop: [14, 21, 38], bgMid: [24, 32, 54], bgBot: [14, 19, 34],
-    skyTop: [16, 24, 52], skyBot: [46, 56, 94],
-    sunColor: [190, 180, 235], sunAlpha: 0.02, sunShift: 14,
-    nightTint: [16, 22, 46, 0.44],
-    lampGlow: 0.92, pendantGlow: 0.94, screenGlow: 0.92,
-    holoBoost: 1.32, starAlpha: 0.72, cityLightAlpha: 0.88, cloudAlpha: 0.25,
+    h: 5.2,
+    bgTop: [26, 33, 54], bgMid: [42, 46, 70], bgBot: [23, 28, 46],
+    skyTop: [22, 34, 66], skyBot: [64, 72, 112],
+    sunColor: [204, 188, 238], sunAlpha: 0.02, sunShift: 14,
+    nightTint: [28, 30, 56, 0.22],
+    warmLift: 0.21,
+    lampGlow: 0.92, pendantGlow: 0.94, screenGlow: 0.88,
+    holoBoost: 1.28, starAlpha: 0.72, cityLightAlpha: 0.88, cloudAlpha: 0.28,
   },
   {
-    h: 6.5,
-    bgTop: [222, 206, 214], bgMid: [242, 226, 216], bgBot: [228, 212, 204],
-    skyTop: [144, 178, 224], skyBot: [250, 206, 186],
-    sunColor: [255, 224, 192], sunAlpha: 0.22, sunShift: 14,
-    nightTint: [64, 34, 46, 0.12],
-    lampGlow: 0.36, pendantGlow: 0.42, screenGlow: 0.34,
+    h: 6.8,
+    bgTop: [226, 210, 216], bgMid: [244, 229, 218], bgBot: [230, 215, 206],
+    skyTop: [146, 182, 228], skyBot: [252, 210, 188],
+    sunColor: [255, 226, 194], sunAlpha: 0.22, sunShift: 14,
+    nightTint: [58, 38, 48, 0.07],
+    warmLift: 0.09,
+    lampGlow: 0.36, pendantGlow: 0.44, screenGlow: 0.32,
     holoBoost: 0.96, starAlpha: 0.12, cityLightAlpha: 0.24, cloudAlpha: 0.80,
   },
   {
-    h: 9.5,
+    h: 8.8,
     bgTop: [223, 236, 245], bgMid: [237, 233, 223], bgBot: [227, 219, 205],
     skyTop: [152, 204, 240], skyBot: [240, 244, 236],
     sunColor: [255, 248, 220], sunAlpha: 0.25, sunShift: 18,
     nightTint: [18, 26, 48, 0.0],
+    warmLift: 0.0,
     lampGlow: 0.08, pendantGlow: 0.12, screenGlow: 0.18,
-    holoBoost: 0.88, starAlpha: 0.0, cityLightAlpha: 0.0, cloudAlpha: 0.88,
+    holoBoost: 0.88, starAlpha: 0.0, cityLightAlpha: 0.0, cloudAlpha: 0.86,
   },
   {
-    h: 15.0,
+    h: 15.2,
     bgTop: [242, 228, 207], bgMid: [238, 220, 194], bgBot: [223, 203, 179],
     skyTop: [186, 210, 230], skyBot: [252, 228, 190],
-    sunColor: [255, 222, 158], sunAlpha: 0.30, sunShift: 36,
-    nightTint: [44, 26, 12, 0.04],
-    lampGlow: 0.18, pendantGlow: 0.24, screenGlow: 0.24,
-    holoBoost: 0.92, starAlpha: 0.0, cityLightAlpha: 0.06, cloudAlpha: 0.78,
+    sunColor: [255, 224, 162], sunAlpha: 0.30, sunShift: 36,
+    nightTint: [44, 28, 14, 0.03],
+    warmLift: 0.04,
+    lampGlow: 0.18, pendantGlow: 0.26, screenGlow: 0.24,
+    holoBoost: 0.92, starAlpha: 0.0, cityLightAlpha: 0.08, cloudAlpha: 0.78,
   },
   {
     h: 18.2,
-    bgTop: [62, 50, 76], bgMid: [110, 74, 78], bgBot: [50, 38, 52],
-    skyTop: [68, 56, 102], skyBot: [240, 146, 104],
-    sunColor: [255, 168, 112], sunAlpha: 0.20, sunShift: 50,
-    nightTint: [34, 20, 44, 0.28],
-    lampGlow: 0.82, pendantGlow: 0.88, screenGlow: 0.72,
-    holoBoost: 1.18, starAlpha: 0.35, cityLightAlpha: 0.65, cloudAlpha: 0.55,
+    bgTop: [72, 58, 86], bgMid: [118, 84, 88], bgBot: [58, 45, 62],
+    skyTop: [68, 58, 108], skyBot: [244, 152, 108],
+    sunColor: [255, 174, 118], sunAlpha: 0.20, sunShift: 50,
+    nightTint: [38, 26, 48, 0.16],
+    warmLift: 0.16,
+    lampGlow: 0.82, pendantGlow: 0.90, screenGlow: 0.72,
+    holoBoost: 1.18, starAlpha: 0.36, cityLightAlpha: 0.68, cloudAlpha: 0.56,
   },
   {
-    h: 20.5,
-    bgTop: [24, 29, 54], bgMid: [36, 40, 68], bgBot: [18, 23, 42],
-    skyTop: [22, 30, 66], skyBot: [64, 62, 108],
-    sunColor: [180, 165, 235], sunAlpha: 0.02, sunShift: 34,
-    nightTint: [16, 20, 46, 0.42],
-    lampGlow: 0.96, pendantGlow: 0.98, screenGlow: 0.90,
-    holoBoost: 1.32, starAlpha: 0.72, cityLightAlpha: 0.92, cloudAlpha: 0.26,
+    h: 20.4,
+    bgTop: [34, 38, 62], bgMid: [50, 50, 76], bgBot: [28, 31, 52],
+    skyTop: [24, 35, 72], skyBot: [78, 70, 114],
+    sunColor: [188, 172, 236], sunAlpha: 0.02, sunShift: 34,
+    nightTint: [28, 28, 54, 0.22],
+    warmLift: 0.22,
+    lampGlow: 0.95, pendantGlow: 0.98, screenGlow: 0.88,
+    holoBoost: 1.30, starAlpha: 0.76, cityLightAlpha: 0.94, cloudAlpha: 0.28,
   },
   {
-    h: 22.5,
-    bgTop: [11, 17, 32], bgMid: [18, 27, 49], bgBot: [10, 15, 28],
-    skyTop: [10, 16, 36], skyBot: [26, 40, 74],
-    sunColor: [130, 170, 255], sunAlpha: 0.0, sunShift: 22,
-    nightTint: [10, 16, 38, 0.50],
-    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 1.0,
-    holoBoost: 1.42, starAlpha: 0.95, cityLightAlpha: 1.0, cloudAlpha: 0.14,
+    h: 21.8,
+    bgTop: [22, 28, 46], bgMid: [34, 40, 62], bgBot: [19, 24, 40],
+    skyTop: [14, 24, 52], skyBot: [36, 52, 88],
+    sunColor: [146, 180, 255], sunAlpha: 0.0, sunShift: 22,
+    nightTint: [24, 28, 52, 0.26],
+    warmLift: 0.25,
+    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 0.96,
+    holoBoost: 1.38, starAlpha: 0.96, cityLightAlpha: 1.0, cloudAlpha: 0.18,
   },
   {
     h: 24.0,
-    bgTop: [11, 17, 32], bgMid: [18, 27, 49], bgBot: [10, 15, 28],
-    skyTop: [10, 16, 36], skyBot: [26, 40, 74],
-    sunColor: [130, 170, 255], sunAlpha: 0.0, sunShift: 22,
-    nightTint: [10, 16, 38, 0.50],
-    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 1.0,
-    holoBoost: 1.42, starAlpha: 0.95, cityLightAlpha: 1.0, cloudAlpha: 0.14,
+    bgTop: [22, 28, 46], bgMid: [34, 40, 62], bgBot: [19, 24, 40],
+    skyTop: [14, 24, 52], skyBot: [36, 52, 88],
+    sunColor: [146, 180, 255], sunAlpha: 0.0, sunShift: 22,
+    nightTint: [24, 28, 52, 0.26],
+    warmLift: 0.25,
+    lampGlow: 1.0, pendantGlow: 1.0, screenGlow: 0.96,
+    holoBoost: 1.38, starAlpha: 0.96, cityLightAlpha: 1.0, cloudAlpha: 0.18,
   },
 ];
 
@@ -561,14 +764,38 @@ function createLightingState() {
     sunAlpha: 0.25,
     sunShift: 18,
     nightTint: [18, 26, 48, 0.0],
+    warmLift: 0.0,
     lampGlow: 0.08,
     pendantGlow: 0.12,
     screenGlow: 0.18,
     holoBoost: 0.88,
     starAlpha: 0.0,
     cityLightAlpha: 0.0,
-    cloudAlpha: 0.88,
+    cloudAlpha: 0.86,
   };
+}
+
+function copyLightingState(dst, src) {
+  for (let i = 0; i < 3; i++) {
+    dst.bgTop[i] = src.bgTop[i];
+    dst.bgMid[i] = src.bgMid[i];
+    dst.bgBot[i] = src.bgBot[i];
+    dst.skyTop[i] = src.skyTop[i];
+    dst.skyBot[i] = src.skyBot[i];
+    dst.sunColor[i] = src.sunColor[i];
+    dst.nightTint[i] = src.nightTint[i];
+  }
+  dst.nightTint[3] = src.nightTint[3];
+  dst.sunAlpha = src.sunAlpha;
+  dst.sunShift = src.sunShift;
+  dst.warmLift = src.warmLift;
+  dst.lampGlow = src.lampGlow;
+  dst.pendantGlow = src.pendantGlow;
+  dst.screenGlow = src.screenGlow;
+  dst.holoBoost = src.holoBoost;
+  dst.starAlpha = src.starAlpha;
+  dst.cityLightAlpha = src.cityLightAlpha;
+  dst.cloudAlpha = src.cloudAlpha;
 }
 
 function sampleTargetLighting(townHour, weather, out) {
@@ -598,6 +825,7 @@ function sampleTargetLighting(townHour, weather, out) {
   out.nightTint[3] = lerp(a.nightTint[3], b.nightTint[3], t);
   out.sunAlpha = lerp(a.sunAlpha, b.sunAlpha, t);
   out.sunShift = lerp(a.sunShift, b.sunShift, t);
+  out.warmLift = lerp(a.warmLift, b.warmLift, t);
   out.lampGlow = lerp(a.lampGlow, b.lampGlow, t);
   out.pendantGlow = lerp(a.pendantGlow, b.pendantGlow, t);
   out.screenGlow = lerp(a.screenGlow, b.screenGlow, t);
@@ -606,36 +834,162 @@ function sampleTargetLighting(townHour, weather, out) {
   out.cityLightAlpha = lerp(a.cityLightAlpha, b.cityLightAlpha, t);
   out.cloudAlpha = lerp(a.cloudAlpha, b.cloudAlpha, t);
 
-  if (weather === "cloudy" || weather === "drizzle") {
-    out.sunAlpha *= 0.35;
-    out.skyTop[0] = lerp(out.skyTop[0], 118, 0.35);
-    out.skyTop[1] = lerp(out.skyTop[1], 134, 0.35);
-    out.skyTop[2] = lerp(out.skyTop[2], 156, 0.35);
-    out.nightTint[3] = Math.min(0.56, out.nightTint[3] + 0.06);
-    out.lampGlow = Math.min(1, out.lampGlow + 0.28);
-    out.pendantGlow = Math.min(1, out.pendantGlow + 0.25);
-  } else if (weather === "rain" || weather === "thunder") {
-    out.sunAlpha = 0;
-    out.starAlpha *= 0.1;
-    out.skyTop[0] = lerp(out.skyTop[0], 64, 0.55);
-    out.skyTop[1] = lerp(out.skyTop[1], 80, 0.55);
-    out.skyTop[2] = lerp(out.skyTop[2], 112, 0.55);
-    out.skyBot[0] = lerp(out.skyBot[0], 108, 0.45);
-    out.skyBot[1] = lerp(out.skyBot[1], 124, 0.45);
-    out.skyBot[2] = lerp(out.skyBot[2], 152, 0.45);
-    out.nightTint[3] = Math.min(0.58, out.nightTint[3] + 0.13);
-    out.lampGlow = Math.min(1, out.lampGlow + 0.55);
-    out.pendantGlow = Math.min(1, out.pendantGlow + 0.5);
-    out.screenGlow = Math.min(1, out.screenGlow + 0.3);
-  } else if (weather === "storm_fog") {
-    out.sunAlpha = 0;
-    out.starAlpha = 0;
-    out.skyTop[0] = lerp(out.skyTop[0], 96, 0.55);
-    out.skyTop[1] = lerp(out.skyTop[1], 92, 0.55);
-    out.skyTop[2] = lerp(out.skyTop[2], 126, 0.55);
-    out.nightTint[3] = Math.min(0.60, out.nightTint[3] + 0.16);
-    out.lampGlow = Math.min(1, out.lampGlow + 0.6);
-    out.pendantGlow = Math.min(1, out.pendantGlow + 0.55);
+  // Weather grading across all 13 locked TownWeatherIds (nightTint alpha strictly <= 0.36 for crisp readability!)
+  switch (weather) {
+    case "sparkle_sun":
+      out.sunAlpha = Math.min(0.42, out.sunAlpha * 1.24);
+      out.sunColor[0] = lerp(out.sunColor[0], 255, 0.25);
+      out.sunColor[1] = lerp(out.sunColor[1], 246, 0.22);
+      out.sunColor[2] = lerp(out.sunColor[2], 198, 0.22);
+      out.skyTop[0] = lerp(out.skyTop[0], 132, 0.14);
+      out.skyTop[1] = lerp(out.skyTop[1], 202, 0.14);
+      out.skyTop[2] = lerp(out.skyTop[2], 248, 0.14);
+      out.cloudAlpha *= 0.72;
+      break;
+    case "sun":
+      // Warm clear baseline daylight
+      break;
+    case "partly_cloudy":
+      out.sunAlpha *= 0.80;
+      out.cloudAlpha = Math.min(1, Math.max(out.cloudAlpha * 1.18, 0.34));
+      break;
+    case "breeze":
+      out.skyTop[0] = lerp(out.skyTop[0], 138, 0.16);
+      out.skyTop[1] = lerp(out.skyTop[1], 204, 0.16);
+      out.skyTop[2] = lerp(out.skyTop[2], 238, 0.16);
+      out.cloudAlpha = Math.min(0.95, out.cloudAlpha * 1.05);
+      break;
+    case "cloudy":
+      out.sunAlpha *= 0.26;
+      out.starAlpha *= 0.25;
+      out.cloudAlpha = Math.min(1, Math.max(out.cloudAlpha * 1.3, 0.52));
+      out.skyTop[0] = lerp(out.skyTop[0], 132, 0.42);
+      out.skyTop[1] = lerp(out.skyTop[1], 146, 0.42);
+      out.skyTop[2] = lerp(out.skyTop[2], 166, 0.42);
+      out.skyBot[0] = lerp(out.skyBot[0], 184, 0.34);
+      out.skyBot[1] = lerp(out.skyBot[1], 194, 0.34);
+      out.skyBot[2] = lerp(out.skyBot[2], 208, 0.34);
+      out.nightTint[3] = Math.min(0.32, out.nightTint[3] + 0.04);
+      out.warmLift = Math.min(0.34, out.warmLift + 0.06);
+      out.lampGlow = Math.min(1, out.lampGlow + 0.26);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.24);
+      break;
+    case "overcast_mist":
+      out.sunAlpha *= 0.14;
+      out.starAlpha *= 0.18;
+      out.cloudAlpha = Math.min(1, Math.max(out.cloudAlpha * 1.15, 0.48));
+      out.skyTop[0] = lerp(out.skyTop[0], 164, 0.48);
+      out.skyTop[1] = lerp(out.skyTop[1], 178, 0.48);
+      out.skyTop[2] = lerp(out.skyTop[2], 194, 0.48);
+      out.skyBot[0] = lerp(out.skyBot[0], 216, 0.46);
+      out.skyBot[1] = lerp(out.skyBot[1], 226, 0.46);
+      out.skyBot[2] = lerp(out.skyBot[2], 234, 0.46);
+      out.nightTint[3] = Math.min(0.32, out.nightTint[3] + 0.04);
+      out.warmLift = Math.min(0.34, out.warmLift + 0.08);
+      out.lampGlow = Math.min(1, out.lampGlow + 0.30);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.28);
+      break;
+    case "drizzle":
+      out.sunAlpha *= 0.14;
+      out.starAlpha *= 0.2;
+      out.cloudAlpha = Math.min(1, Math.max(out.cloudAlpha * 1.22, 0.48));
+      out.skyTop[0] = lerp(out.skyTop[0], 108, 0.45);
+      out.skyTop[1] = lerp(out.skyTop[1], 128, 0.45);
+      out.skyTop[2] = lerp(out.skyTop[2], 154, 0.45);
+      out.skyBot[0] = lerp(out.skyBot[0], 158, 0.36);
+      out.skyBot[1] = lerp(out.skyBot[1], 176, 0.36);
+      out.skyBot[2] = lerp(out.skyBot[2], 196, 0.36);
+      out.nightTint[3] = Math.min(0.33, out.nightTint[3] + 0.05);
+      out.warmLift = Math.min(0.36, out.warmLift + 0.10);
+      out.lampGlow = Math.min(1, out.lampGlow + 0.34);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.32);
+      break;
+    case "rain":
+      out.sunAlpha = 0;
+      out.starAlpha *= 0.12;
+      out.cloudAlpha = Math.min(1, Math.max(out.cloudAlpha * 1.2, 0.46));
+      out.skyTop[0] = lerp(out.skyTop[0], 62, 0.56);
+      out.skyTop[1] = lerp(out.skyTop[1], 84, 0.56);
+      out.skyTop[2] = lerp(out.skyTop[2], 122, 0.56);
+      out.skyBot[0] = lerp(out.skyBot[0], 108, 0.46);
+      out.skyBot[1] = lerp(out.skyBot[1], 130, 0.46);
+      out.skyBot[2] = lerp(out.skyBot[2], 164, 0.46);
+      out.nightTint[3] = Math.min(0.34, out.nightTint[3] + 0.08);
+      out.warmLift = Math.min(0.40, out.warmLift + 0.15);
+      out.lampGlow = Math.min(1, out.lampGlow + 0.56);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.52);
+      out.screenGlow = Math.min(1, out.screenGlow + 0.28);
+      break;
+    case "thunder":
+      out.sunAlpha = 0;
+      out.starAlpha = 0;
+      out.cloudAlpha = Math.min(1, Math.max(out.cloudAlpha * 1.2, 0.52));
+      out.skyTop[0] = lerp(out.skyTop[0], 44, 0.64);
+      out.skyTop[1] = lerp(out.skyTop[1], 56, 0.64);
+      out.skyTop[2] = lerp(out.skyTop[2], 90, 0.64);
+      out.skyBot[0] = lerp(out.skyBot[0], 82, 0.54);
+      out.skyBot[1] = lerp(out.skyBot[1], 98, 0.54);
+      out.skyBot[2] = lerp(out.skyBot[2], 134, 0.54);
+      out.nightTint[3] = Math.min(0.36, out.nightTint[3] + 0.10);
+      out.warmLift = Math.min(0.42, out.warmLift + 0.18);
+      out.lampGlow = Math.min(1, out.lampGlow + 0.66);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.62);
+      out.screenGlow = Math.min(1, out.screenGlow + 0.34);
+      break;
+    case "snow":
+      out.sunAlpha *= 0.18;
+      out.starAlpha *= 0.35;
+      out.skyTop[0] = lerp(out.skyTop[0], 172, 0.42);
+      out.skyTop[1] = lerp(out.skyTop[1], 194, 0.42);
+      out.skyTop[2] = lerp(out.skyTop[2], 222, 0.42);
+      out.skyBot[0] = lerp(out.skyBot[0], 226, 0.42);
+      out.skyBot[1] = lerp(out.skyBot[1], 236, 0.42);
+      out.skyBot[2] = lerp(out.skyBot[2], 248, 0.42);
+      out.nightTint[3] = Math.min(0.30, out.nightTint[3] + 0.03);
+      out.warmLift = Math.min(0.42, out.warmLift + 0.16);
+      out.lampGlow = Math.min(1, out.lampGlow + 0.44);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.46);
+      out.screenGlow = Math.min(1, out.screenGlow + 0.16);
+      break;
+    case "sakura_wind":
+      out.sunAlpha *= 0.96;
+      out.skyBot[0] = lerp(out.skyBot[0], 254, 0.24);
+      out.skyBot[1] = lerp(out.skyBot[1], 224, 0.24);
+      out.skyBot[2] = lerp(out.skyBot[2], 236, 0.24);
+      out.sunColor[0] = lerp(out.sunColor[0], 255, 0.2);
+      out.sunColor[1] = lerp(out.sunColor[1], 234, 0.2);
+      out.sunColor[2] = lerp(out.sunColor[2], 238, 0.2);
+      break;
+    case "rainbow_clear":
+      out.sunAlpha = Math.min(0.38, out.sunAlpha * 1.12);
+      out.skyTop[0] = lerp(out.skyTop[0], 124, 0.20);
+      out.skyTop[1] = lerp(out.skyTop[1], 198, 0.20);
+      out.skyTop[2] = lerp(out.skyTop[2], 246, 0.20);
+      out.skyBot[0] = lerp(out.skyBot[0], 224, 0.20);
+      out.skyBot[1] = lerp(out.skyBot[1], 246, 0.20);
+      out.skyBot[2] = lerp(out.skyBot[2], 252, 0.20);
+      out.cloudAlpha *= 0.80;
+      break;
+    case "storm_fog":
+      out.sunAlpha = 0;
+      out.starAlpha = 0;
+      out.skyTop[0] = lerp(out.skyTop[0], 98, 0.58);
+      out.skyTop[1] = lerp(out.skyTop[1], 90, 0.58);
+      out.skyTop[2] = lerp(out.skyTop[2], 132, 0.58);
+      out.skyBot[0] = lerp(out.skyBot[0], 144, 0.50);
+      out.skyBot[1] = lerp(out.skyBot[1], 134, 0.50);
+      out.skyBot[2] = lerp(out.skyBot[2], 172, 0.50);
+      out.nightTint[0] = lerp(out.nightTint[0], 46, 0.45);
+      out.nightTint[1] = lerp(out.nightTint[1], 36, 0.45);
+      out.nightTint[2] = lerp(out.nightTint[2], 68, 0.45);
+      out.nightTint[3] = Math.min(0.36, out.nightTint[3] + 0.10);
+      out.warmLift = Math.min(0.38, out.warmLift + 0.14);
+      out.lampGlow = Math.min(1, out.lampGlow + 0.62);
+      out.pendantGlow = Math.min(1, out.pendantGlow + 0.56);
+      out.screenGlow = Math.min(1, out.screenGlow + 0.26);
+      break;
+    default:
+      break;
   }
 
   return out;
@@ -2111,11 +2465,18 @@ const SKY_STARS = Array.from({ length: 48 }, (_, i) => ({
   phase: i * 1.3,
 }));
 
-// Dual-depth layered parallax clouds (distant wispy + foreground fluffy)
+// Multi-depth layered parallax clouds (distant wispy + extra mid deck + foreground fluffy)
 const CLOUDS_FAR = [
   { x: 24, y: 19, w: 26, spd: 1.1 },
   { x: 210, y: 18, w: 32, spd: 0.9 },
   { x: 412, y: 20, w: 28, spd: 1.2 },
+];
+const CLOUDS_MID = [
+  { x: 0, y: 21, w: 48, spd: 1.8 },
+  { x: 112, y: 20, w: 54, spd: 1.6 },
+  { x: 248, y: 22, w: 50, spd: 1.9 },
+  { x: 378, y: 19, w: 56, spd: 1.5 },
+  { x: 506, y: 22, w: 46, spd: 1.7 },
 ];
 const CLOUDS_NEAR = [
   { x: 52, y: 24, w: 32, spd: 3.1 },
@@ -2252,10 +2613,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
   const townState = {
     groupId: layout.groupId,
-    groupName: "织星工作室",
+    groupName: "工作室",
     townHour: 9.7,
     townDay: 1,
-    dayPhase: "day",
+    dayPhase: computeOfficeDayPhase(9.7),
     dayCycleMs: DAY_CYCLE_DEFAULT_MS,
     weather: "sparkle_sun",
     vividness: "vivid",
@@ -2267,12 +2628,11 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   const lit = createLightingState();
   const targetLit = createLightingState();
   sampleTargetLighting(townState.townHour, townState.weather, targetLit);
-  Object.assign(lit, JSON.parse(JSON.stringify(targetLit)));
+  copyLightingState(lit, targetLit);
 
   const actors = new Map();
   const pinnedIds = new Set();
   let trophies = [];
-  let awaitingSideQuestNpcIds = new Set();
   let selectedNpcId = null;
   let focusedNpcId = null;
   let hoveredHit = null;
@@ -2281,6 +2641,45 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   const bubblesByActor = new Map();
   const activeScripts = [];
   const edgePointerHits = [];
+
+  // Bounded `measureText` & bubble line-wrap caches (ZERO repeated measureText per frame!)
+  const textWidthCache = new Map();
+  const bubbleWrapCache = new Map();
+
+  function measureTextWidth(targetCtx, rawText) {
+    const str = String(rawText || "");
+    if (!str) return 0;
+    const key = `${targetCtx.font || ""}|${str}`;
+    const cached = textWidthCache.get(key);
+    if (cached !== undefined) return cached;
+    const w = typeof targetCtx.measureText === "function"
+      ? targetCtx.measureText(str).width
+      : str.length * 7;
+    if (textWidthCache.size >= MAX_TEXT_MEASURE_CACHE) {
+      const oldest = textWidthCache.keys().next().value;
+      if (oldest !== undefined) textWidthCache.delete(oldest);
+    }
+    textWidthCache.set(key, w);
+    return w;
+  }
+
+  function getWrappedBubbleLines(targetCtx, rawText, maxWidth, maxLines) {
+    const key = `${targetCtx.font || ""}|${maxWidth}|${maxLines}|${rawText}`;
+    const cached = bubbleWrapCache.get(key);
+    if (cached !== undefined) return cached;
+    const lines = wrapTextLines(targetCtx, rawText, maxWidth, maxLines, measureTextWidth);
+    let maxLw = 0;
+    for (let li = 0; li < lines.length; li++) {
+      maxLw = Math.max(maxLw, Math.ceil(measureTextWidth(targetCtx, lines[li])));
+    }
+    const entry = { lines, maxLw };
+    if (bubbleWrapCache.size >= MAX_BUBBLE_WRAP_CACHE) {
+      const oldest = bubbleWrapCache.keys().next().value;
+      if (oldest !== undefined) bubbleWrapCache.delete(oldest);
+    }
+    bubbleWrapCache.set(key, entry);
+    return entry;
+  }
 
   // Pre-allocated pooled Y-sort queue & overlay scratch arrays (zero per-frame array/closure GC!)
   const renderQueue = [];
@@ -2316,22 +2715,27 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     }
   }
 
-  // Zero-GC Float32Array Particle Pool
+  // Zero-GC Float32Array Particle & Dust Mote Pools (ALL 13 weather states!)
   const particles = new Float32Array(MAX_PARTICLES * PARTICLE_STRIDE);
   let particleCursor = 0;
   let brewBoostUntil = 0;
   let fireworksUntil = 0;
   let nextFireworkAt = 0;
   let lightningFlash = 0;
+  let lightningAgeMs = 0;
+  let lightningDurMs = 0;
+  let lightningPeak = 0;
   let nextLightningAt = 0;
 
-  const dustMotes = Array.from({ length: 22 }, (_, i) => ({
-    x: 34 + ((i * 25) % (WORLD_W - 68)),
-    y: 86 + ((i * 37) % 244),
-    vx: 2.0 + (i % 4) * 0.65,
-    vy: 0.7 + (i % 3) * 0.35,
-    phase: i * 0.9,
-  }));
+  const dustMotes = new Float32Array(MAX_DUST_MOTES * DUST_STRIDE);
+  for (let i = 0; i < MAX_DUST_MOTES; i++) {
+    const b = i * DUST_STRIDE;
+    dustMotes[b] = 32 + ((i * 29) % (WORLD_W - 64));
+    dustMotes[b + 1] = 84 + ((i * 41) % 248);
+    dustMotes[b + 2] = 1.7 + (i % 4) * 0.65;
+    dustMotes[b + 3] = 0.55 + (i % 3) * 0.32;
+    dustMotes[b + 4] = i * 0.87;
+  }
 
   // Render & Viewport state (DPR capped <= 2 for rock-solid 60fps!)
   let dpr = Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, 2);
@@ -2494,11 +2898,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         allowResidentSlot: kind === "resident",
       });
 
+      const resMeta = kind === "resident" ? MODERN_RESIDENT_META[id] : null;
       actor = {
         id,
         kind,
-        name: data.name || data.shortName || id,
-        title: data.title || "",
+        name: data.name || resMeta?.name || data.shortName || id,
+        title: data.title || resMeta?.title || "",
         avatar: data.avatar || "",
         ownerId: data.ownerId || "",
         mine: Boolean(data.mine),
@@ -2894,9 +3299,9 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       const t = snapshot.town;
       if (Number.isFinite(t.townHour)) townState.townHour = t.townHour;
       if (Number.isFinite(t.townDay)) townState.townDay = t.townDay;
-      townState.dayPhase = t.dayPhase || dayPhaseForHour(townState.townHour);
+      townState.dayPhase = t.dayPhase || computeOfficeDayPhase(townState.townHour);
       if (Number.isFinite(t.dayCycleMs) && t.dayCycleMs > 1000) townState.dayCycleMs = t.dayCycleMs;
-      if (t.weather) townState.weather = t.weather;
+      if (t.weather) setWeatherState(t.weather, nowMs);
       if (t.vividness) townState.vividness = t.vividness;
       if (t.residentMode === "auto" || t.residentMode === "all" || t.residentMode === "off") {
         residentMode = t.residentMode;
@@ -2918,16 +3323,6 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     if (Array.isArray(snapshot.trophies)) {
       trophies = snapshot.trophies.slice();
-    }
-
-    if (Array.isArray(snapshot.sideQuests)) {
-      const sqIds = new Set();
-      for (const q of snapshot.sideQuests) {
-        if (q?.status === "awaiting_choice" && Array.isArray(q.assignedEmployeeIds)) {
-          for (const eid of q.assignedEmployeeIds) sqIds.add(eid);
-        }
-      }
-      awaitingSideQuestNpcIds = sqIds;
     }
 
     if (npcList) {
@@ -2970,8 +3365,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       case "npc_intent": {
         if (Number.isFinite(data.townHour)) townState.townHour = data.townHour;
         if (Number.isFinite(data.townDay)) townState.townDay = data.townDay;
-        townState.dayPhase = data.dayPhase || dayPhaseForHour(townState.townHour);
-        if (data.weather) townState.weather = data.weather;
+        townState.dayPhase = data.dayPhase || computeOfficeDayPhase(townState.townHour);
+        if (data.weather) setWeatherState(data.weather, nowMs);
         townState.lastClockTickMs = nowMs;
         const intents = Array.isArray(data.intents) ? data.intents : [];
         for (const intent of intents) {
@@ -3003,10 +3398,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       }
       case "town_event": {
         townState.activeEvent = data.event || null;
-        if (data.weather) townState.weather = data.weather;
+        if (data.weather) setWeatherState(data.weather, nowMs);
         if (Number.isFinite(data.townHour)) townState.townHour = data.townHour;
         if (Number.isFinite(data.townDay)) townState.townDay = data.townDay;
-        townState.dayPhase = data.dayPhase || dayPhaseForHour(townState.townHour);
+        townState.dayPhase = data.dayPhase || computeOfficeDayPhase(townState.townHour);
         if (Number.isFinite(data.layoutSeed) && data.layoutSeed !== layout.layoutSeed) {
           setLayout(generateOfficeLayout(layout.groupId, data.layoutSeed, countRealCitizens() || layout.citizenCount));
         }
@@ -3021,14 +3416,15 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       }
       case "town_chronicle": {
         townState.unreadChronicle = true;
-        const postman = actors.get("resident:postman");
-        if (postman) {
-          commandActorToZone(postman, "plaza", { activity: "stroll", run: true });
-          const text = pickResidentLine("resident:postman", "morning_paper", {
-            townHour: townState.townHour,
-            weather: townState.weather,
-          });
-          pushBubble({ actorId: postman.id, style: "shout", text, emote: "sparkle", durationMs: 6500, priority: 5 }, nowMs);
+        const courier = actors.get("resident:postman");
+        if (courier) {
+          commandActorToZone(courier, "plaza", { activity: "stroll", run: true });
+          const text =
+            pickResidentLine("resident:postman", "morning_paper", {
+              townHour: townState.townHour,
+              weather: townState.weather,
+            }) || pickOfficeFallbackLine("morning_paper", nowMs / 1000);
+          pushBubble({ actorId: courier.id, style: "shout", text, emote: "sparkle", durationMs: 6500, priority: 5 }, nowMs);
         }
         break;
       }
@@ -3044,16 +3440,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         break;
       }
       case "town_side_quest": {
-        const q = data.quest || data;
-        if (q?.status === "awaiting_choice" && Array.isArray(q.assignedEmployeeIds)) {
-          for (const eid of q.assignedEmployeeIds) awaitingSideQuestNpcIds.add(eid);
-        } else if (q?.status === "completed") {
-          if (Array.isArray(q.assignedEmployeeIds)) {
-            for (const eid of q.assignedEmployeeIds) awaitingSideQuestNpcIds.delete(eid);
-          }
-          const lp = gridToPixel(layout.lounge.gx + layout.lounge.gw * 0.5, layout.lounge.gy + layout.lounge.gh * 0.5);
-          triggerConfetti(lp.x, lp.y - 16, 26);
-        }
+        // Side-quest badges & choice prompts removed; ignore gracefully without throwing.
         break;
       }
       case "employee_changed": {
@@ -3130,6 +3517,105 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     nextFireworkAt = now + 100;
   }
 
+  function clearExteriorWeatherParticles() {
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      const base = i * PARTICLE_STRIDE;
+      if (particles[base + 5] > 0 && isExteriorWeatherParticle(particles[base + 7])) {
+        particles[base + 5] = 0;
+      }
+    }
+  }
+
+  function seedWeatherParticles(weather) {
+    const mult = reducedMotion ? 0.4 : 1.0;
+    if (weather === "drizzle") {
+      const n = Math.round(14 * mult);
+      for (let i = 0; i < n; i++) {
+        spawnParticle(18 + Math.random() * (WORLD_W - 28), 16 + Math.random() * 54, -22, 84, 0.35 + Math.random() * 0.35, 1, PK_DRIZZLE);
+      }
+    } else if (weather === "rain" || weather === "thunder") {
+      const n = Math.round((weather === "thunder" ? 42 : 28) * mult);
+      for (let i = 0; i < n; i++) {
+        spawnParticle(
+          18 + Math.random() * (WORLD_W - 24),
+          16 + Math.random() * 54,
+          weather === "thunder" ? -46 : -34,
+          weather === "thunder" ? 172 : 142,
+          0.25 + Math.random() * 0.3,
+          1,
+          PK_RAIN,
+        );
+      }
+    } else if (weather === "snow") {
+      const n = Math.round(30 * mult);
+      for (let i = 0; i < n; i++) {
+        spawnParticle(
+          18 + Math.random() * (WORLD_W - 32),
+          16 + Math.random() * 56,
+          -4 + Math.random() * 8,
+          12 + Math.random() * 10,
+          2.2 + Math.random() * 2.4,
+          i % 3 === 0 ? 2 : 1,
+          PK_SNOW,
+        );
+      }
+    } else if (weather === "sakura_wind") {
+      const n = Math.round(22 * mult);
+      for (let i = 0; i < n; i++) {
+        spawnParticle(
+          16 + Math.random() * (WORLD_W - 36),
+          17 + Math.random() * 50,
+          22 + Math.random() * 18,
+          6 + Math.random() * 8,
+          2.0 + Math.random() * 2.0,
+          i % 3 === 0 ? 2 : 1,
+          i % 2 === 0 ? PK_PETAL_0 : PK_PETAL_1,
+        );
+      }
+    } else if (weather === "breeze") {
+      const n = Math.round(12 * mult);
+      for (let i = 0; i < n; i++) {
+        if (i % 2 === 0) {
+          spawnParticle(16 + Math.random() * (WORLD_W - 60), 20 + Math.random() * 44, 48 + Math.random() * 26, 2, 1.4 + Math.random() * 0.9, 10 + (i % 3) * 4, PK_WIND);
+        } else {
+          spawnParticle(16 + Math.random() * (WORLD_W - 40), 18 + Math.random() * 46, 26 + Math.random() * 16, 4 + Math.random() * 5, 2.0 + Math.random() * 1.4, 2, PK_LEAF);
+        }
+      }
+    } else if (weather === "overcast_mist") {
+      const n = Math.round(7 * mult);
+      for (let i = 0; i < n; i++) {
+        spawnParticle(16 + Math.random() * (WORLD_W - 72), 26 + Math.random() * 34, 7 + Math.random() * 6, 0, 4.2 + Math.random() * 2.2, 34 + (i % 3) * 14, PK_MIST);
+      }
+    } else if (weather === "storm_fog") {
+      const n = Math.round(8 * mult);
+      for (let i = 0; i < n; i++) {
+        spawnParticle(16 + Math.random() * (WORLD_W - 72), 22 + Math.random() * 38, 10 + Math.random() * 9, 0, 4.0 + Math.random() * 2.0, 42 + (i % 3) * 14, PK_FOG);
+      }
+    } else if (weather === "sparkle_sun" || weather === "rainbow_clear") {
+      const n = Math.round((weather === "sparkle_sun" ? 12 : 8) * mult);
+      for (let i = 0; i < n; i++) {
+        spawnParticle(22 + Math.random() * (WORLD_W - 44), 19 + Math.random() * 42, 4 + Math.random() * 5, -1.5 + Math.random() * 3, 1.6 + Math.random() * 1.6, 1, PK_SPARKLE);
+      }
+    }
+  }
+
+  function setWeatherState(rawWeather, nowMs = nowPerfMs()) {
+    const next = normalizeWeatherId(rawWeather, townState.weather || "sun");
+    if (next === townState.weather) return;
+    townState.weather = next;
+    clearExteriorWeatherParticles();
+    seedWeatherParticles(next);
+    if (next === "thunder") {
+      lightningFlash = 0;
+      lightningDurMs = 0;
+      nextLightningAt = nowMs + 2200 + Math.random() * 2800;
+    } else {
+      lightningFlash = 0;
+      lightningDurMs = 0;
+      nextLightningAt = 0;
+    }
+  }
+
   function updateParticles(dtSec, nowMs) {
     const density = reducedMotion ? 0.35 : 1.0;
 
@@ -3152,49 +3638,163 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       );
     }
 
-    // 2) Exterior Window Weather Particles
+    // 2) Exterior Window Weather Particles (ALL 13 TownWeatherIds — Zero-GC Float32Array Pool!)
     const w = townState.weather;
-    if (w === "rain" || w === "thunder" || w === "drizzle") {
-      const rate = (w === "thunder" ? 90 : w === "rain" ? 65 : 28) * density;
+    if (w === "drizzle") {
+      lightningFlash = 0;
+      lightningDurMs = 0;
+      const count = Math.floor(26 * density * dtSec + Math.random());
+      for (let i = 0; i < count; i++) {
+        spawnParticle(
+          18 + Math.random() * (WORLD_W - 18),
+          14 + Math.random() * 14,
+          -22,
+          84 + Math.random() * 16,
+          0.55 + Math.random() * 0.28,
+          1,
+          PK_DRIZZLE,
+        );
+      }
+    } else if (w === "rain" || w === "thunder") {
+      const isThunder = w === "thunder";
+      const rate = (isThunder ? 105 : 68) * density;
       const count = Math.floor(rate * dtSec + Math.random());
       for (let i = 0; i < count; i++) {
         spawnParticle(
-          16 + Math.random() * (WORLD_W - 20),
-          14 + Math.random() * 16,
-          -34,
-          w === "drizzle" ? 90 : 145,
-          0.45 + Math.random() * 0.25,
+          20 + Math.random() * (WORLD_W - 12),
+          13 + Math.random() * 15,
+          isThunder ? -46 : -34,
+          isThunder ? 174 + Math.random() * 24 : 144 + Math.random() * 18,
+          0.38 + Math.random() * 0.22,
           1,
           PK_RAIN,
         );
       }
-      if (w === "thunder") {
-        if (nowMs >= nextLightningAt) {
-          lightningFlash = reducedMotion ? 0.12 : 0.36;
-          nextLightningAt = nowMs + 5500 + Math.random() * 8500;
+      // Subtle pixel windowsill raindrop splashes
+      const splashRate = (isThunder ? 26 : 15) * density;
+      if (Math.random() < splashRate * dtSec) {
+        spawnParticle(20 + Math.random() * (WORLD_W - 40), 74, (Math.random() - 0.5) * 14, -14 - Math.random() * 8, 0.16, 1, PK_SPLASH);
+      }
+      if (isThunder) {
+        if (nextLightningAt <= 0) {
+          nextLightningAt = nowMs + 2400 + Math.random() * 3200;
         }
-        if (lightningFlash > 0) lightningFlash = Math.max(0, lightningFlash - dtSec * 2.0);
+        if (nowMs >= nextLightningAt && lightningDurMs <= 0) {
+          // Restrained distant lightning glow: 115–145ms smooth fade, comfortable on eyes
+          lightningAgeMs = 0;
+          lightningDurMs = 115 + Math.random() * 30;
+          lightningPeak = reducedMotion ? 0.09 : 0.22 + Math.random() * 0.05;
+          nextLightningAt = nowMs + 6200 + Math.random() * 6800;
+        }
+        if (lightningDurMs > 0) {
+          lightningAgeMs += dtSec * 1000;
+          const u = lightningAgeMs / lightningDurMs;
+          if (u >= 1) {
+            lightningFlash = 0;
+            lightningDurMs = 0;
+          } else if (u < 0.16) {
+            lightningFlash = lightningPeak * (u / 0.16);
+          } else {
+            const k = 1 - (u - 0.16) / 0.84;
+            lightningFlash = lightningPeak * k * k;
+          }
+        }
       } else {
         lightningFlash = 0;
+        lightningDurMs = 0;
       }
     } else {
       lightningFlash = 0;
-      if (w === "breeze" || w === "partly_cloudy") {
-        const rate = (w === "breeze" ? 12 : 4) * density;
-        if (Math.random() < rate * dtSec) {
+      lightningDurMs = 0;
+      if (w === "snow") {
+        const count = Math.floor(15 * density * dtSec + Math.random());
+        for (let i = 0; i < count; i++) {
           spawnParticle(
-            18 + Math.random() * (WORLD_W * 0.7),
-            18 + Math.random() * 34,
-            18 + Math.random() * 14,
-            4 + Math.random() * 6,
-            2.4 + Math.random() * 1.4,
+            14 + Math.random() * (WORLD_W - 22),
+            15 + Math.random() * 6,
+            -5 + Math.random() * 10,
+            11 + Math.random() * 10,
+            3.6 + Math.random() * 2.2,
+            Math.random() < 0.34 ? 2 : 1,
+            PK_SNOW,
+          );
+        }
+      } else if (w === "sakura_wind") {
+        const count = Math.floor(13 * density * dtSec + Math.random());
+        for (let i = 0; i < count; i++) {
+          const fromLeft = Math.random() < 0.45;
+          spawnParticle(
+            fromLeft ? 14 : 18 + Math.random() * (WORLD_W * 0.72),
+            fromLeft ? 16 + Math.random() * 38 : 15,
+            24 + Math.random() * 18,
+            7 + Math.random() * 8,
+            2.6 + Math.random() * 1.8,
+            Math.random() < 0.42 ? 2 : 1,
+            Math.random() < 0.55 ? PK_PETAL_0 : PK_PETAL_1,
+          );
+        }
+        if (Math.random() < 2.2 * density * dtSec) {
+          spawnParticle(10, 22 + Math.random() * 40, 44 + Math.random() * 20, 2.5, 1.5, 10, PK_WIND);
+        }
+      } else if (w === "breeze") {
+        if (Math.random() < 9.5 * density * dtSec) {
+          spawnParticle(
+            12 + Math.random() * (WORLD_W * 0.55),
+            17 + Math.random() * 38,
+            28 + Math.random() * 18,
+            3 + Math.random() * 6,
+            2.2 + Math.random() * 1.4,
             2,
-            Math.random() < 0.6 ? PK_PETAL : PK_LEAF,
+            PK_LEAF,
+          );
+        }
+        if (Math.random() < 5.5 * density * dtSec) {
+          spawnParticle(
+            8,
+            19 + Math.random() * 46,
+            54 + Math.random() * 28,
+            1.5 + Math.random() * 2.5,
+            1.6 + Math.random() * 0.9,
+            10 + ((Math.random() * 8) | 0),
+            PK_WIND,
+          );
+        }
+      } else if (w === "overcast_mist") {
+        if (Math.random() < 3.6 * density * dtSec) {
+          spawnParticle(
+            4,
+            26 + Math.random() * 36,
+            7 + Math.random() * 6,
+            0,
+            6.0 + Math.random() * 2.5,
+            34 + ((Math.random() * 22) | 0),
+            PK_MIST,
           );
         }
       } else if (w === "storm_fog") {
-        if (Math.random() < 6 * density * dtSec) {
-          spawnParticle(12, 24 + Math.random() * 40, 12 + Math.random() * 10, 0, 5.0, 18, PK_FOG);
+        if (Math.random() < 5.5 * density * dtSec) {
+          spawnParticle(
+            4,
+            22 + Math.random() * 40,
+            11 + Math.random() * 9,
+            0,
+            5.2 + Math.random() * 2.0,
+            40 + ((Math.random() * 22) | 0),
+            PK_FOG,
+          );
+        }
+      } else if (w === "sparkle_sun" || w === "rainbow_clear") {
+        const sRate = (w === "sparkle_sun" ? 7.5 : 4.5) * density;
+        if (Math.random() < sRate * dtSec) {
+          spawnParticle(
+            20 + Math.random() * (WORLD_W - 40),
+            19 + Math.random() * 44,
+            4 + Math.random() * 5,
+            -1.8 + Math.random() * 3.4,
+            1.6 + Math.random() * 1.4,
+            1,
+            PK_SPARKLE,
+          );
         }
       }
     }
@@ -3208,7 +3808,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       nextFireworkAt = nowMs + (reducedMotion ? 1100 : 480 + Math.random() * 440);
     }
 
-    // 4) Integrate Active Particles
+    // 4) Integrate Active Particles (zero heap allocations)
     for (let i = 0; i < MAX_PARTICLES; i++) {
       const base = i * PARTICLE_STRIDE;
       const maxLife = particles[base + 5];
@@ -3227,19 +3827,29 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       } else if (kind >= PK_CONFETTI_0) {
         particles[base + 2] *= Math.pow(0.92, dtSec * 60);
         particles[base + 3] += 84 * dtSec;
-      } else if (kind === PK_PETAL || kind === PK_LEAF) {
-        particles[base + 1] += Math.sin(nowMs * 0.004 + i) * 8 * dtSec;
+      } else if (kind === PK_PETAL_0 || kind === PK_PETAL_1 || kind === PK_LEAF) {
+        particles[base + 1] += Math.sin(nowMs * 0.0046 + i * 1.3) * 9.5 * dtSec;
+      } else if (kind === PK_SNOW) {
+        particles[base] += Math.sin(simTime * 2.1 + i * 1.7) * 9.0 * dtSec;
+        if (particles[base + 1] > 76) particles[base + 5] = 0;
+      } else if (kind === PK_SPLASH) {
+        particles[base + 3] += 110 * dtSec;
+      } else if (kind === PK_RAIN || kind === PK_DRIZZLE) {
+        if (particles[base + 1] > 78) particles[base + 5] = 0;
       }
     }
 
-    // 5) Sunlit dust motes
+    // 5) Sunlit golden dust motes (Float32Array pool)
     if (!reducedMotion) {
-      for (let i = 0; i < dustMotes.length; i++) {
-        const m = dustMotes[i];
-        m.x += m.vx * dtSec;
-        m.y += (m.vy + Math.sin(simTime * 1.1 + m.phase) * 0.85) * dtSec;
-        if (m.x > WORLD_W - 28) m.x = 28;
-        if (m.y > 342) m.y = 84;
+      const breezeBoost = w === "breeze" ? 1.55 : w === "sakura_wind" ? 1.25 : 1.0;
+      for (let i = 0; i < MAX_DUST_MOTES; i++) {
+        const b = i * DUST_STRIDE;
+        let mx = dustMotes[b] + dustMotes[b + 2] * breezeBoost * dtSec;
+        let my = dustMotes[b + 1] + (dustMotes[b + 3] + Math.sin(simTime * 1.15 + dustMotes[b + 4]) * 0.85) * dtSec;
+        if (mx > WORLD_W - 28) mx = 28;
+        if (my > 342) my = 84;
+        dustMotes[b] = mx;
+        dustMotes[b + 1] = my;
       }
     }
   }
@@ -3252,7 +3862,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     if (townState.lastClockTickMs > 0 && townState.dayCycleMs > 0) {
       const dh = (dtSec * 1000 * 24) / townState.dayCycleMs;
       townState.townHour = (townState.townHour + dh) % 24;
-      townState.dayPhase = dayPhaseForHour(townState.townHour);
+      townState.dayPhase = computeOfficeDayPhase(townState.townHour);
     }
     townState.lastClockTickMs = nowMs;
 
@@ -3267,6 +3877,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     lerpArr(lit.nightTint, targetLit.nightTint, lk);
     lit.sunAlpha = lerp(lit.sunAlpha, targetLit.sunAlpha, lk);
     lit.sunShift = lerp(lit.sunShift, targetLit.sunShift, lk);
+    lit.warmLift = lerp(lit.warmLift, targetLit.warmLift, lk);
     lit.lampGlow = lerp(lit.lampGlow, targetLit.lampGlow, lk);
     lit.pendantGlow = lerp(lit.pendantGlow, targetLit.pendantGlow, lk);
     lit.screenGlow = lerp(lit.screenGlow, targetLit.screenGlow, lk);
@@ -3349,11 +3960,13 @@ export function createOfficeEnginePixel(canvas, options = {}) {
                 : Math.random() < 0.45
                   ? "greeting"
                   : "idle";
-          const text = pickResidentLine(a.id, cat, {
-            townHour: townState.townHour,
-            weather: townState.weather,
-            seed: Math.floor(nowMs / 1000),
-          });
+          const seedNum = Math.floor(nowMs / 1000) + a.seed;
+          const text =
+            pickResidentLine(a.id, cat, {
+              townHour: townState.townHour,
+              weather: townState.weather,
+              seed: Math.floor(nowMs / 1000),
+            }) || pickOfficeFallbackLine(townState.weather === "snow" ? "snow" : cat, seedNum);
           if (text) {
             pushBubble({ actorId: a.id, style: "speech", text, durationMs: 4200, priority: 1 }, nowMs);
           }
@@ -3363,7 +3976,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       }
     }
 
-    if (stripMode && !camera.isInteracting() && nowMs - stripUserInteractedAt > 6000) {
+    if (stripMode && !camera.isInteracting() && nowMs - stripUserInteractedAt > 6000 && canvasCssW > 0) {
       let focusActor = null;
       for (const a of actors.values()) {
         if (a.urgent || a.id === selectedNpcId) {
@@ -3372,12 +3985,9 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         }
       }
       if (focusActor) {
-        const rect = camera.getViewportRect();
-        if (rect) {
-          const desiredCamX = rect.width * 0.5 - focusActor.x * cam.scale;
-          cam.x += (desiredCamX - cam.x) * Math.min(1, dtSec * 2.4);
-          camera.clampToBounds();
-        }
+        const desiredCamX = canvasCssW * 0.5 - focusActor.x * cam.scale;
+        cam.x += (desiredCamX - cam.x) * Math.min(1, dtSec * 2.4);
+        camera.clampToBounds();
       }
     }
   }
@@ -3392,8 +4002,11 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const ww = WORLD_W - 32;
     const wh = 60;
     const phase = townState.dayPhase;
+    const w = townState.weather;
     const isNight = phase === "night" || phase === "evening";
     const isDusk = phase === "dusk";
+    const isOvercast = w === "cloudy" || w === "overcast_mist" || w === "drizzle" || w === "rain" || w === "thunder" || w === "storm_fog";
+    const cloudSpeedMult = w === "breeze" ? 1.9 : w === "sakura_wind" ? 1.45 : w === "thunder" ? 1.6 : 1.0;
 
     wctx.save();
     wctx.beginPath();
@@ -3410,19 +4023,27 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.fillRect(wx, wy + Math.floor(i * (wh / 6)), ww, Math.ceil(wh / 6) + 1);
     }
 
+    // Subtle warm city horizon glow band at evening/night so skyline silhouettes read clearly
+    if (isNight && !isOvercast) {
+      wctx.globalAlpha = phase === "evening" ? 0.24 : 0.16;
+      wctx.fillStyle = phase === "evening" ? "#8b72b4" : "#4b6296";
+      wctx.fillRect(wx, wy + wh - 18, ww, 18);
+      wctx.globalAlpha = 1;
+    }
+
     // 2) Twinkling pixel stars & crescent moon
     if (lit.starAlpha > 0.04) {
-      wctx.fillStyle = "#ebf5ff";
+      wctx.fillStyle = "#eef6ff";
       for (let i = 0; i < SKY_STARS.length; i++) {
         const st = SKY_STARS[i];
-        const tw = 0.45 + 0.55 * Math.sin(simTime * 2.6 + st.phase);
+        const tw = 0.48 + 0.52 * Math.sin(simTime * 2.6 + st.phase);
         wctx.globalAlpha = lit.starAlpha * tw;
-        wctx.fillRect(st.x, st.y, 1, 1);
+        wctx.fillRect(st.x, st.y, i % 9 === 0 && tw > 0.85 ? 2 : 1, 1);
       }
       const mx = 532;
       const my = 22;
-      wctx.globalAlpha = lit.starAlpha * 0.92;
-      wctx.fillStyle = "#fff4c6";
+      wctx.globalAlpha = lit.starAlpha * 0.94;
+      wctx.fillStyle = "#fff5cc";
       wctx.fillRect(mx, my, 5, 7);
       wctx.fillRect(mx + 1, my - 1, 4, 9);
       wctx.globalAlpha = 1;
@@ -3430,23 +4051,75 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.fillRect(mx + 3, my, 4, 6);
     }
 
-    // 3) Drifting dual-layer parallax pixel clouds!
+    // 2.5) Post-rain pastel pixel rainbow arc (pre-baked stamp, ZERO runtime gradients!)
+    if (w === "rainbow_clear") {
+      wctx.globalAlpha = isNight ? 0.28 : isDusk ? 0.56 : 0.78;
+      wctx.drawImage(glowStamps.rainbowArc, 94, wy);
+      wctx.globalAlpha = 1;
+    }
+
+    // 3) Drifting multi-layer parallax pixel clouds (responsive to weather!)
     if (lit.cloudAlpha > 0.05) {
-      wctx.fillStyle = isDusk ? "#ffceb2" : "#fffffc";
-      wctx.globalAlpha = lit.cloudAlpha * 0.48;
+      const cloudMain =
+        w === "thunder" ? (isNight ? "#3a4566" : "#8b98b2")
+          : w === "storm_fog" ? (isNight ? "#4b4468" : "#b4abc9")
+            : w === "rain" ? (isNight ? "#435274" : "#a9b9ce")
+              : (w === "cloudy" || w === "overcast_mist" || w === "drizzle") ? (isNight ? "#506080" : "#dbe4ef")
+                : w === "sakura_wind" && !isNight ? "#fff4f8"
+                  : isDusk ? "#ffceb2"
+                    : isNight ? "#9cb0d6" : "#fffffc";
+      const cloudShade =
+        w === "thunder" ? "#5d6b88"
+          : w === "storm_fog" ? "#8b81a6"
+            : w === "rain" ? "#7e90aa"
+              : isOvercast ? "#b2c0d2"
+                : isDusk ? "#d99b88"
+                  : "#d7e3ee";
+
+      wctx.fillStyle = cloudMain;
+      wctx.globalAlpha = lit.cloudAlpha * (isOvercast ? 0.65 : 0.48);
       for (let i = 0; i < CLOUDS_FAR.length; i++) {
         const cl = CLOUDS_FAR[i];
-        const cx = wx + ((((cl.x + (reducedMotion ? 0 : simTime * cl.spd)) % (ww + 56)) - 28) | 0);
+        const cx = wx + ((((cl.x + (reducedMotion ? 0 : simTime * cl.spd * cloudSpeedMult)) % (ww + 56)) - 28) | 0);
         wctx.fillRect(cx, cl.y + 2, cl.w, 2);
         wctx.fillRect(cx + 5, cl.y, cl.w - 10, 2);
       }
+
+      // Fuller layered mid cloud deck for partly_cloudy & overcast/rainy states
+      if (w === "partly_cloudy" || isOvercast || w === "snow") {
+        const midAlpha = w === "partly_cloudy" ? lit.cloudAlpha * 0.72 : lit.cloudAlpha * 0.78;
+        for (let i = 0; i < CLOUDS_MID.length; i++) {
+          const cl = CLOUDS_MID[i];
+          const cx = wx + ((((cl.x + (reducedMotion ? 0 : simTime * cl.spd * cloudSpeedMult)) % (ww + 76)) - 38) | 0);
+          wctx.globalAlpha = midAlpha;
+          wctx.fillStyle = cloudMain;
+          wctx.fillRect(cx, cl.y + 2, cl.w, 5);
+          wctx.fillRect(cx + 6, cl.y, cl.w - 12, 3);
+          wctx.fillRect(cx + 12, cl.y - 2, cl.w - 24, 2);
+          wctx.globalAlpha = midAlpha * 0.62;
+          wctx.fillStyle = cloudShade;
+          wctx.fillRect(cx + 2, cl.y + 6, cl.w - 4, 2);
+          if (w === "partly_cloudy" && !isNight) {
+            wctx.globalAlpha = midAlpha * 0.85;
+            wctx.fillStyle = "#fffdf2";
+            wctx.fillRect(cx + 12, cl.y - 2, cl.w - 26, 1);
+          }
+        }
+      }
+
       wctx.globalAlpha = lit.cloudAlpha * 0.88;
+      wctx.fillStyle = cloudMain;
       for (let i = 0; i < CLOUDS_NEAR.length; i++) {
         const cl = CLOUDS_NEAR[i];
-        const cx = wx + ((((cl.x + (reducedMotion ? 0 : simTime * cl.spd)) % (ww + 60)) - 30) | 0);
+        const cx = wx + ((((cl.x + (reducedMotion ? 0 : simTime * cl.spd * cloudSpeedMult)) % (ww + 60)) - 30) | 0);
         wctx.fillRect(cx, cl.y + 3, cl.w, 4);
         wctx.fillRect(cx + 4, cl.y + 1, cl.w - 9, 3);
         wctx.fillRect(cx + 8, cl.y - 1, cl.w - 18, 2);
+        if (w === "partly_cloudy" || isOvercast) {
+          wctx.fillStyle = cloudShade;
+          wctx.fillRect(cx + 2, cl.y + 6, cl.w - 4, 1);
+          wctx.fillStyle = cloudMain;
+        }
       }
       wctx.globalAlpha = 1;
     }
@@ -3455,21 +4128,21 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const ext = layout.exteriorView || layout.theme.exteriorView || "city";
     if (ext === "ocean") {
       const seaY = wy + 36;
-      wctx.fillStyle = isNight ? "#152b54" : isDusk ? "#5d5a84" : "#6caad4";
+      wctx.fillStyle = isNight ? "#1a3360" : isDusk ? "#5d5a84" : w === "snow" ? "#89b2d0" : "#6caad4";
       wctx.fillRect(wx, seaY, ww, 10);
-      wctx.fillStyle = isNight ? "#0f2042" : isDusk ? "#c9857c" : "#89c0e0";
+      wctx.fillStyle = isNight ? "#12264d" : isDusk ? "#c9857c" : w === "snow" ? "#a6c9e0" : "#89c0e0";
       wctx.fillRect(wx, seaY + 10, ww, 16);
       // Sparkling animated ocean shimmer ripples
       wctx.fillStyle = isNight ? "#fff4c6" : "#ffffff";
-      wctx.globalAlpha = isNight ? 0.55 : 0.68;
+      wctx.globalAlpha = isNight ? 0.58 : (w === "sparkle_sun" || w === "rainbow_clear" ? 0.85 : isOvercast ? 0.30 : 0.68);
       for (let i = 0; i < 42; i++) {
-        const sx = wx + (((i * 31 + Math.sin(simTime * 1.4 + i) * 5) % ww) + ww) % ww;
+        const sx = wx + (((i * 31 + Math.sin(simTime * (1.4 * cloudSpeedMult) + i) * 5) % ww) + ww) % ww;
         const sy = seaY + 2 + ((i * 7) % 19);
         wctx.fillRect(sx | 0, sy, i % 3 === 0 ? 4 : 2, 1);
       }
       wctx.globalAlpha = 1;
       for (let bi = 0; bi < 2; bi++) {
-        const bx = wx + (((110 + bi * 260 + (reducedMotion ? 0 : simTime * (2.4 - bi * 0.7))) % (ww - 36)) | 0);
+        const bx = wx + (((110 + bi * 260 + (reducedMotion ? 0 : simTime * (2.4 - bi * 0.7) * cloudSpeedMult)) % (ww - 36)) | 0);
         const by = seaY + bi * 5;
         wctx.fillStyle = "#f8f6f0";
         wctx.fillRect(bx, by - 5, 2, 5);
@@ -3478,8 +4151,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         wctx.fillRect(bx - 1, by, 6, 2);
       }
     } else if (ext === "bamboo") {
-      const hillFar = isNight ? "#16262a" : isDusk ? "#4a4f5e" : "#a8c1b4";
-      const hillNear = isNight ? "#1d3330" : isDusk ? "#3d4d4d" : "#7ca387";
+      const hillFar = isNight ? "#1a2f36" : isDusk ? "#4a4f5e" : w === "snow" ? "#c2d4de" : "#a8c1b4";
+      const hillNear = isNight ? "#223d3b" : isDusk ? "#3d4d4d" : w === "snow" ? "#9cb5bd" : "#7ca387";
       wctx.fillStyle = hillFar;
       for (let hx = wx - 16; hx < wx + ww + 20; hx += 64) {
         const hh = 20 + ((hx * 7) % 10);
@@ -3492,11 +4165,13 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         wctx.fillRect(hx, wy + wh - hh, 56, hh);
         wctx.fillRect(hx + 6, wy + wh - hh - 3, 44, 3);
       }
-      const stalkCol = isNight ? "#224034" : isDusk ? "#3e5e4b" : "#5a8f63";
-      const nodeCol = isNight ? "#335e4a" : isDusk ? "#68886e" : "#9ac492";
-      const leafCol = isNight ? "#2b5240" : isDusk ? "#52785e" : "#7cb47e";
+      const stalkCol = isNight ? "#284c3e" : isDusk ? "#3e5e4b" : "#5a8f63";
+      const nodeCol = isNight ? "#3b6b54" : isDusk ? "#68886e" : "#9ac492";
+      const leafCol = isNight ? "#325e4a" : isDusk ? "#52785e" : w === "sakura_wind" ? "#8ac28c" : "#7cb47e";
+      const swayRate = w === "breeze" ? 3.8 : w === "sakura_wind" ? 2.8 : 1.2;
+      const swayAmp = w === "breeze" ? 2.0 : w === "sakura_wind" ? 1.5 : 1.0;
       for (let bx = wx + 10; bx < wx + ww - 8; bx += 22) {
-        const sway = reducedMotion ? 0 : Math.round(Math.sin(simTime * 1.2 + bx * 0.05));
+        const sway = reducedMotion ? 0 : Math.round(Math.sin(simTime * swayRate + bx * 0.05) * swayAmp);
         const topY = wy + 12 + ((bx * 5) % 14);
         wctx.fillStyle = stalkCol;
         wctx.fillRect(bx + sway, topY, 2, wy + wh - topY);
@@ -3506,27 +4181,36 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         wctx.fillRect(bx + sway - 4, topY + 4, 4, 2);
         wctx.fillRect(bx + sway + 2, topY + 8, 5, 2);
         wctx.fillRect(bx + sway - 3, topY + 15, 4, 2);
+        if (w === "snow") {
+          wctx.fillStyle = "#f0f7ff";
+          wctx.fillRect(bx + sway - 4, topY + 3, 4, 1);
+          wctx.fillRect(bx + sway + 2, topY + 7, 4, 1);
+        }
       }
     } else {
       const isLoft = ext === "twilight_city";
-      // Distant far skyline depth layer!
-      wctx.fillStyle = isNight ? "#121c34" : isDusk ? "#3d3654" : isLoft ? "#b5c2d1" : "#d4dfe8";
+      // Distant far skyline depth layer
+      wctx.fillStyle = isNight ? "#162442" : isDusk ? "#423a5c" : isLoft ? "#b5c2d1" : "#d4dfe8";
       for (let i = 0; i < FAR_TOWERS.length; i++) {
         const ft = FAR_TOWERS[i];
         const fh = isLoft ? Math.min(wh - 4, ft.h + 6) : ft.h;
         wctx.fillRect(ft.x, wy + wh - fh, ft.w, fh);
       }
 
-      // Midground architectural skyscrapers + glowing twinkling night windows
-      const towerCol = isNight ? "#182442" : isDusk ? "#4b4264" : isLoft ? "#9aa9bc" : "#c6d4df";
-      const winAlpha = isLoft ? Math.max(0.22, lit.cityLightAlpha) : lit.cityLightAlpha;
+      // Midground architectural skyscrapers + warm golden & sky-blue twinkling night windows
+      const towerCol = isNight ? "#1d2d50" : isDusk ? "#4f466a" : isLoft ? "#9aa9bc" : "#c6d4df";
+      const winAlpha = isLoft ? Math.max(0.28, lit.cityLightAlpha) : Math.max(isOvercast && !isNight ? 0.14 : 0, lit.cityLightAlpha);
       for (let i = 0; i < CITY_TOWERS.length; i++) {
         const t = CITY_TOWERS[i];
         const h = isLoft ? Math.min(wh - 6, t.h + 8) : t.h;
         const ty = wy + wh - h;
         wctx.fillStyle = towerCol;
         wctx.fillRect(t.x, ty, t.w, h);
-        if (isLoft && i % 3 === 0) {
+        if (w === "snow") {
+          wctx.fillStyle = isNight ? "#cadbf0" : "#f4f9ff";
+          wctx.fillRect(t.x, ty, t.w, 1);
+        }
+        if ((isLoft || isNight) && i % 3 === 0) {
           wctx.fillStyle = Math.sin(simTime * 3.0 + i) > 0.2 ? "#fb7185" : "#475569";
           wctx.fillRect(t.x + (t.w >> 1), ty - 3, 1, 3);
         }
@@ -3534,10 +4218,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
           for (let wyi = ty + 4; wyi < wy + wh - 5; wyi += 5) {
             for (let wxi = t.x + 3; wxi < t.x + t.w - 4; wxi += 5) {
               const hash = (i * 17 + wxi * 7 + wyi * 13) % 11;
-              if (hash < 5) {
+              if (hash < 6) {
                 const tw = 0.78 + 0.22 * Math.sin(simTime * 1.5 + i + wxi);
-                wctx.globalAlpha = winAlpha * tw * (hash === 4 && isLoft ? 0.85 : hash % 2 === 0 ? 1 : 0.78);
-                wctx.fillStyle = isLoft && hash === 4 ? "#f472b6" : hash % 2 === 0 ? "#ffe08c" : "#93cdff";
+                wctx.globalAlpha = winAlpha * tw * (hash === 4 && isLoft ? 0.88 : hash % 2 === 0 ? 1 : 0.80);
+                wctx.fillStyle = isLoft && hash === 4 ? "#f472b6" : hash % 2 === 0 ? "#ffe396" : "#a3d6ff";
                 wctx.fillRect(wxi, wyi, 2, 2);
               }
             }
@@ -3547,20 +4231,19 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       }
 
       if (isLoft && lit.cityLightAlpha > 0.25) {
-        const bokehCols = ["#fbbf24", "#38bdf8", "#f472b6"];
-        wctx.globalAlpha = 0.32;
+        wctx.globalAlpha = 0.34;
         for (let bi = 0; bi < 14; bi++) {
           const bx = wx + ((bi * 43 + 12) % (ww - 24));
           const by = wy + wh - 6 - ((bi * 7) % 10);
-          wctx.fillStyle = bokehCols[bi % 3];
+          wctx.fillStyle = BOKEH_COLS[bi % 3];
           wctx.fillRect(bx, by, 3, 3);
         }
         wctx.globalAlpha = 1;
       }
 
       if (!isLoft) {
-        const treeDark = isNight ? "#162a3a" : isDusk ? "#3b4658" : "#7ca884";
-        const treeLite = isNight ? "#213c4f" : isDusk ? "#575a6b" : "#9dc29d";
+        const treeDark = isNight ? "#1a3145" : isDusk ? "#3f4a5c" : w === "sakura_wind" ? "#c985a2" : "#7ca884";
+        const treeLite = isNight ? "#26445c" : isDusk ? "#5b5e70" : w === "sakura_wind" ? "#f4b9d1" : w === "snow" ? "#dce8f2" : "#9dc29d";
         for (let tx = wx + 8; tx < wx + ww; tx += 34) {
           const r = 13 + ((tx * 7) % 6);
           const cy = wy + wh - 4 + ((tx * 3) % 5);
@@ -3573,41 +4256,116 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       }
     }
 
-    // 5) Exterior Weather Particles inside window clip
+    // 4.5) Pre-baked seamlessly scrolling mist veils (`overcast_mist` & `storm_fog`, ZERO runtime gradients!)
+    if (w === "overcast_mist" || w === "storm_fog") {
+      const veilStamp = w === "storm_fog" ? glowStamps.stormMistVeil : glowStamps.mistVeil;
+      const veilW = 288;
+      const s1 = reducedMotion ? 0 : (((simTime * (w === "storm_fog" ? 9.5 : 5.5)) % veilW) | 0);
+      wctx.globalAlpha = isNight ? 0.56 : 0.86;
+      for (let x = wx - s1; x < wx + ww; x += veilW) {
+        wctx.drawImage(veilStamp, x, wy);
+      }
+      const s2 = reducedMotion ? 96 : ((((simTime * (w === "storm_fog" ? 15.0 : 9.2)) + 120) % veilW) | 0);
+      wctx.globalAlpha = isNight ? 0.34 : 0.48;
+      for (let x = wx - s2; x < wx + ww; x += veilW) {
+        wctx.drawImage(veilStamp, x, wy + 10);
+      }
+      wctx.globalAlpha = 1;
+    }
+
+    // Crisp subtle snow-frosted windowsill edge during `snow`
+    if (w === "snow") {
+      wctx.fillStyle = isNight ? "#c8daf0" : "#f4faff";
+      wctx.globalAlpha = 0.85;
+      wctx.fillRect(wx, wy + wh - 2, ww, 2);
+      for (let sx = wx + 4; sx < wx + ww - 8; sx += 26) {
+        wctx.fillRect(sx, wy + wh - 3, 10 + ((sx * 3) % 8), 1);
+      }
+      wctx.globalAlpha = 1;
+    }
+
+    // Crisp upper sun-glint shimmer bar during `sparkle_sun` & `rainbow_clear`
+    if ((w === "sparkle_sun" || w === "rainbow_clear") && !isNight) {
+      wctx.globalAlpha = w === "sparkle_sun" ? 0.22 : 0.14;
+      wctx.fillStyle = "#fffbe0";
+      wctx.fillRect(wx, wy, ww, 4);
+      wctx.globalAlpha = 1;
+    }
+
+    // 5) Exterior Weather Particles inside window clip (ALL 13 weather states, zero-GC!)
     for (let i = 0; i < MAX_PARTICLES; i++) {
       const base = i * PARTICLE_STRIDE;
       const maxLife = particles[base + 5];
       if (maxLife <= 0) continue;
       const kind = particles[base + 7];
-      if (kind !== PK_RAIN && kind !== PK_PETAL && kind !== PK_LEAF && kind !== PK_FOG) continue;
-      const px = particles[base];
-      const py = particles[base + 1];
+      if (!isExteriorWeatherParticle(kind)) continue;
+      const px = particles[base] | 0;
+      const py = particles[base + 1] | 0;
       const t = particles[base + 4] / maxLife;
       const alpha = t < 0.15 ? t / 0.15 : t > 0.75 ? (1 - t) / 0.25 : 1;
+      const sz = particles[base + 6] | 0;
       if (kind === PK_RAIN) {
+        wctx.globalAlpha = alpha * (w === "thunder" ? 0.76 : 0.66);
+        wctx.fillStyle = isNight ? "#c6eaff" : "#dff6ff";
+        wctx.fillRect(px, py, 1, 4);
+        wctx.fillRect(px - 1, py + 4, 1, 4);
+        if (w === "thunder") wctx.fillRect(px - 2, py + 7, 1, 3);
+      } else if (kind === PK_DRIZZLE) {
+        wctx.globalAlpha = alpha * 0.46;
+        wctx.fillStyle = isNight ? "#b8dcf2" : "#e6f5ff";
+        wctx.fillRect(px, py, 1, 3);
+        wctx.fillRect(px - 1, py + 3, 1, 2);
+      } else if (kind === PK_SPLASH) {
         wctx.globalAlpha = alpha * 0.65;
-        wctx.fillStyle = "#d8f4ff";
-        wctx.fillRect(px | 0, py | 0, 1, 4);
-        wctx.fillRect((px - 1) | 0, (py + 4) | 0, 1, 3);
-      } else if (kind === PK_PETAL) {
-        wctx.globalAlpha = alpha * 0.9;
-        wctx.fillStyle = "#ffe0ec";
-        wctx.fillRect(px | 0, py | 0, 2, 2);
+        wctx.fillStyle = "#eef9ff";
+        wctx.fillRect(px, py, 1, 1);
+      } else if (kind === PK_SNOW) {
+        wctx.globalAlpha = alpha * (sz >= 2 ? 0.92 : 0.76);
+        wctx.fillStyle = i % 4 === 0 ? "#dcefff" : "#ffffff";
+        wctx.fillRect(px, py, sz, sz);
+      } else if (kind === PK_PETAL_0 || kind === PK_PETAL_1) {
+        wctx.globalAlpha = alpha * 0.92;
+        wctx.fillStyle = kind === PK_PETAL_0 ? "#ffd1e3" : "#ffb3d1";
+        const flip = ((simTime * 5 + i) | 0) & 1;
+        wctx.fillRect(px, py, sz >= 2 ? 2 : (flip ? 2 : 1), sz >= 2 ? (flip ? 2 : 1) : 1);
+        if (sz >= 2) {
+          wctx.fillStyle = "#fff2f7";
+          wctx.fillRect(px, py, 1, 1);
+        }
       } else if (kind === PK_LEAF) {
-        wctx.globalAlpha = alpha * 0.85;
-        wctx.fillStyle = "#9fd262";
-        wctx.fillRect(px | 0, py | 0, 2, 1);
+        wctx.globalAlpha = alpha * 0.86;
+        wctx.fillStyle = i % 3 === 0 ? "#7bc46c" : "#a3d66c";
+        wctx.fillRect(px, py, 2, 1);
+        if ((i & 1) === 0) wctx.fillRect(px + 1, py + 1, 1, 1);
+      } else if (kind === PK_WIND) {
+        wctx.globalAlpha = alpha * (isNight ? 0.24 : 0.38);
+        wctx.fillStyle = w === "sakura_wind" ? "#ffeaf3" : "#f4fbff";
+        wctx.fillRect(px, py, sz, 1);
+        wctx.fillRect(px + 3, py + 1, Math.max(2, sz - 6), 1);
+      } else if (kind === PK_MIST) {
+        wctx.globalAlpha = alpha * 0.24;
+        wctx.fillStyle = isNight ? "#c2d2e6" : "#edf4fb";
+        wctx.fillRect(px, py, sz, 6);
+        wctx.fillRect(px + 5, py - 2, Math.max(8, sz - 10), 2);
       } else if (kind === PK_FOG) {
-        wctx.globalAlpha = alpha * 0.22;
-        wctx.fillStyle = "#d6d2ec";
-        wctx.fillRect(px | 0, py | 0, 48, 12);
+        wctx.globalAlpha = alpha * 0.28;
+        wctx.fillStyle = isNight ? "#a49ac2" : "#d3cbe8";
+        wctx.fillRect(px, py, sz, 8);
+        wctx.fillRect(px + 6, py - 2, Math.max(8, sz - 12), 2);
+      } else if (kind === PK_SPARKLE) {
+        const tw = 0.45 + 0.55 * Math.sin(simTime * 5.2 + i * 2.1);
+        wctx.globalAlpha = alpha * tw * (isNight ? 0.42 : 0.90);
+        wctx.fillStyle = w === "rainbow_clear" && i % 2 === 0 ? "#ffffff" : "#fff2a8";
+        wctx.fillRect(px, py, 1, 1);
+        if (tw > 0.86) wctx.fillRect(px + 1, py, 1, 1);
       }
     }
     wctx.globalAlpha = 1;
 
-    if (lightningFlash > 0.02) {
+    // Restrained occasional distant lightning glow (115–145ms smooth fade)
+    if (lightningFlash > 0.008) {
       wctx.globalAlpha = lightningFlash;
-      wctx.fillStyle = "#ebf5ff";
+      wctx.fillStyle = "#e6f2ff";
       wctx.fillRect(wx, wy, ww, wh);
       wctx.globalAlpha = 1;
     }
@@ -3642,6 +4400,26 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.drawImage(sunbeamCache, 0, layout.floorBounds.minY * TILE);
       wctx.globalAlpha = 1;
     }
+
+    // 7.5) Subtle moving cloud-shadow sweep across office floor during `partly_cloudy`
+    if (w === "partly_cloudy" && !isNight && !reducedMotion) {
+      const fb = layout.floorBounds;
+      const fx = fb.minX * TILE;
+      const fy = fb.minY * TILE;
+      const fw = fb.width * TILE;
+      const fh = fb.height * TILE;
+      const span = fw + 220;
+      const sx = fx + (((simTime * 14) % span) | 0) - 180;
+      wctx.save();
+      wctx.beginPath();
+      wctx.rect(fx, fy, fw, fh);
+      wctx.clip();
+      wctx.fillStyle = "rgba(44, 68, 104, 0.042)";
+      wctx.fillRect(sx, fy, 118, fh);
+      wctx.fillStyle = "rgba(44, 68, 104, 0.028)";
+      wctx.fillRect(sx + 18, fy, 82, fh);
+      wctx.restore();
+    }
   }
 
   // ==========================================================================
@@ -3665,7 +4443,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const ink = layout.theme.colors.ink || DEFAULT_INK;
     const occupied = isDeskOccupied(desk);
     const animFrame = reducedMotion ? 0 : ((simTime * 4) | 0) % 4;
-    const decor = deskDecorById.get(desk.id) || { mugCol: "#ffffff", noteCol: "#fde68a", hasMiniCactus: false };
+    const decor = deskDecorById.get(desk.id) || DEFAULT_DESK_DECOR;
 
     wctx.fillStyle = "rgba(38, 42, 58, 0.12)";
     wctx.fillRect(x + 2, y + 22, 44, 3);
@@ -3683,12 +4461,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     if (occupied) {
       if (desk.screenTheme === "code") {
-        const lines = [
-          ["#60a5fa", 9], ["#34d399", 13], ["#c084fc", 7],
-          ["#fbbf24", 12], ["#60a5fa", 14], ["#f472b6", 10],
-        ];
         for (let r = 0; r < 4; r++) {
-          const ln = lines[(r + animFrame) % lines.length];
+          const ln = DESK_CODE_LINES[(r + animFrame) % DESK_CODE_LINES.length];
           wctx.fillStyle = ln[0];
           wctx.fillRect(mx + 3 + (r % 2) * 2, my + 2 + r * 2, ln[1], 1);
         }
@@ -3707,9 +4481,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         wctx.fillStyle = "#38bdf8";
         wctx.fillRect(mx + 11, my + 7, 5 + (animFrame % 3), 3);
       } else {
-        const bars = [3, 6, 4, 8, 5];
         for (let i = 0; i < 5; i++) {
-          const bh = bars[(i + animFrame) % bars.length];
+          const bh = DESK_CHART_BARS[(i + animFrame) % DESK_CHART_BARS.length];
           wctx.fillStyle = i % 2 === 0 ? "#34d399" : "#60a5fa";
           wctx.fillRect(mx + 3 + i * 3, my + 10 - bh, 2, bh);
         }
@@ -3916,19 +4689,11 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     wctx.moveTo(p1x + 0.5, p1y + 0.5); wctx.lineTo(p3x + 0.5, p3y + 0.5);
     wctx.stroke();
 
-    const drawStarNode = (sx, sy, col, idx) => {
-      wctx.fillStyle = col;
-      wctx.fillRect(sx - 1, sy - 1, 3, 3);
-      if (nightMode || (!reducedMotion && Math.sin(simTime * 3.2 + idx * 1.4) > 0.35)) {
-        wctx.fillStyle = "#ffffff";
-        wctx.fillRect(sx, sy, 1, 1);
-      }
-    };
-    drawStarNode(p0x, p0y, c0, 0);
-    drawStarNode(p1x, p1y, c1, 1);
-    drawStarNode(p2x, p2y, c2, 2);
-    drawStarNode(p3x, p3y, c3, 3);
-    drawStarNode(p4x, p4y, c4, 4);
+    drawStarWhiteboardNode(wctx, p0x, p0y, c0, 0, nightMode, reducedMotion, simTime);
+    drawStarWhiteboardNode(wctx, p1x, p1y, c1, 1, nightMode, reducedMotion, simTime);
+    drawStarWhiteboardNode(wctx, p2x, p2y, c2, 2, nightMode, reducedMotion, simTime);
+    drawStarWhiteboardNode(wctx, p3x, p3y, c3, 3, nightMode, reducedMotion, simTime);
+    drawStarWhiteboardNode(wctx, p4x, p4y, c4, 4, nightMode, reducedMotion, simTime);
 
     wctx.fillStyle = "#aeb7c6";
     wctx.fillRect(x + 11, by + bh - 2, w - 22, 2);
@@ -4112,7 +4877,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.drawImage(spr, drawX, drawY);
     }
 
-    // Overhead status badges (red [!] ONLY for real urgent tasks; golden `?` for B-track side quests!)
+    // Overhead status badges (red [!] strictly for real waiting/approval tasks only!)
     const bob = reducedMotion ? 0 : Math.round(Math.sin(nowMs * 0.0055 + a.seed) * 1.3);
     if (a.sleeping) {
       const mx = cx + 5;
@@ -4136,18 +4901,6 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.fillStyle = "#ffffff";
       wctx.fillRect(bx + 3, by + 1, 2, 4);
       wctx.fillRect(bx + 3, by + 6, 2, 1);
-    } else if ((a.priority === "side_quest" || awaitingSideQuestNpcIds.has(a.id)) && !bubblesByActor.has(a.id)) {
-      const qx = cx - 4;
-      const qy = drawY - 9 + bob;
-      wctx.fillStyle = ink;
-      wctx.fillRect(qx - 1, qy - 1, 9, 9);
-      wctx.fillStyle = "#fbbf24";
-      wctx.fillRect(qx, qy, 7, 7);
-      wctx.fillStyle = "#451a03";
-      wctx.fillRect(qx + 2, qy + 1, 3, 1);
-      wctx.fillRect(qx + 4, qy + 2, 1, 1);
-      wctx.fillRect(qx + 3, qy + 3, 1, 1);
-      wctx.fillRect(qx + 3, qy + 5, 1, 1);
     } else if (a.reverseQuest && !bubblesByActor.has(a.id)) {
       const lx = cx - 4;
       const ly = drawY - 9 + bob;
@@ -4377,13 +5130,30 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         case RK_POUF:
           wctx.drawImage(sprites.pouf, (item.x - 8) | 0, (item.y - 8) | 0);
           break;
-        case RK_FLOOR_LAMP:
-          wctx.drawImage(sprites.floorLamp, (item.x - 7) | 0, (item.y - 27) | 0);
+        case RK_FLOOR_LAMP: {
+          const flx = (item.x - 7) | 0;
+          const fly = (item.y - 27) | 0;
+          wctx.drawImage(sprites.floorLamp, flx, fly);
+          if (lit.lampGlow > 0.25) {
+            wctx.fillStyle = "#fff5c2";
+            wctx.fillRect(flx + 8, fly + 11, 5, 3);
+          }
           break;
+        }
         case RK_PLANT: {
           const p = item.ref;
           const spr = sprites.plants[p.kind]?.[p.pot] || sprites.plants.monstera.terracotta;
-          const sway = !reducedMotion && Math.sin(simTime * 1.6 + item.extra * 1.3) > 0.72 ? 1 : 0;
+          let sway = 0;
+          if (!reducedMotion) {
+            const wId = townState.weather;
+            if (wId === "breeze") {
+              sway = Math.round(Math.sin(simTime * 4.4 + item.extra * 1.15));
+            } else if (wId === "sakura_wind") {
+              sway = Math.sin(simTime * 3.1 + item.extra * 1.25) > 0.45 ? 1 : (Math.sin(simTime * 3.1 + item.extra * 1.25) < -0.65 ? -1 : 0);
+            } else if (Math.sin(simTime * 1.6 + item.extra * 1.3) > 0.72) {
+              sway = 1;
+            }
+          }
           wctx.fillStyle = "rgba(38, 42, 58, 0.14)";
           wctx.fillRect((item.x - 6) | 0, (item.y + 2) | 0, 12, 3);
           wctx.drawImage(spr, (item.x - 12 + sway) | 0, (item.y - 28) | 0);
@@ -4402,7 +5172,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       const maxLife = particles[base + 5];
       if (maxLife <= 0) continue;
       const kind = particles[base + 7];
-      if (kind === PK_RAIN || kind === PK_PETAL || kind === PK_LEAF || kind === PK_FOG) continue;
+      if (isExteriorWeatherParticle(kind)) continue;
       const px = particles[base];
       const py = particles[base + 1];
       const t = particles[base + 4] / maxLife;
@@ -4420,11 +5190,24 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     }
     wctx.globalAlpha = 1;
 
-    if (lit.sunAlpha > 0.05) {
-      wctx.globalAlpha = Math.min(1, lit.sunAlpha * 1.4);
-      wctx.fillStyle = "#fffae0";
-      for (let i = 0; i < dustMotes.length; i++) {
-        wctx.fillRect(dustMotes[i].x | 0, dustMotes[i].y | 0, 1, 1);
+    if (lit.sunAlpha > 0.04) {
+      const wId = townState.weather;
+      const isSparkle = wId === "sparkle_sun";
+      const moteCount = isSparkle ? MAX_DUST_MOTES : (wId === "rainbow_clear" ? 26 : wId === "sun" ? 22 : 16);
+      const baseAlpha = Math.min(1, lit.sunAlpha * (isSparkle ? 1.85 : 1.4));
+      wctx.fillStyle = isSparkle ? "#fff2ad" : "#fffae0";
+      for (let i = 0; i < moteCount; i++) {
+        const b = i * DUST_STRIDE;
+        if (isSparkle) {
+          const tw = 0.42 + 0.58 * Math.sin(simTime * 3.8 + dustMotes[b + 4] * 2.3);
+          wctx.globalAlpha = baseAlpha * tw;
+          const mx = dustMotes[b] | 0;
+          const my = dustMotes[b + 1] | 0;
+          wctx.fillRect(mx, my, tw > 0.90 && i % 4 === 0 ? 2 : 1, 1);
+        } else {
+          wctx.globalAlpha = baseAlpha;
+          wctx.fillRect(dustMotes[b] | 0, dustMotes[b + 1] | 0, 1, 1);
+        }
       }
       wctx.globalAlpha = 1;
     }
@@ -4435,13 +5218,13 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.save();
       wctx.strokeStyle = "#fbbf24";
       wctx.lineWidth = 2;
-      wctx.setLineDash([4, 3]);
+      wctx.setLineDash(GUIDE_LINE_DASH);
       wctx.lineDashOffset = -(nowMs * 0.025);
       wctx.beginPath();
       wctx.moveTo(fromX, fromY);
       wctx.quadraticCurveTo((fromX + toX) * 0.5, Math.min(fromY, toY) - 22, toX, toY);
       wctx.stroke();
-      wctx.setLineDash([]);
+      wctx.setLineDash(EMPTY_LINE_DASH);
       wctx.strokeStyle = "#fff9d6";
       wctx.beginPath();
       wctx.ellipse(toX, toY, 8 + pulse * 2, 4 + pulse, 0, 0, Math.PI * 2);
@@ -4454,21 +5237,43 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   // Zero-Gradient Studio Backdrop, Night Grade & Pre-Baked Glow Stamp Pass
   // ==========================================================================
 
-  function drawStudioBackdrop() {
+  function drawStudioBackdrop(darkUi = isDocumentDarkTheme()) {
     const t = getThemeBackdropTint(layout.themeId);
-    const darkUi = isDocumentDarkTheme();
     const isNight = townState.dayPhase === "night" || townState.dayPhase === "evening";
-    const scaleMult = darkUi && !isNight ? 0.16 : 1;
 
-    const r0 = clamp((lit.bgTop[0] + t[0]) * scaleMult, 0, 255) | 0;
-    const g0 = clamp((lit.bgTop[1] + t[1]) * scaleMult, 0, 255) | 0;
-    const b0 = clamp((lit.bgTop[2] + t[2]) * scaleMult, 0, 255) | 0;
-    const r1 = clamp((lit.bgMid[0] + t[0]) * scaleMult, 0, 255) | 0;
-    const g1 = clamp((lit.bgMid[1] + t[1]) * scaleMult, 0, 255) | 0;
-    const b1 = clamp((lit.bgMid[2] + t[2]) * scaleMult, 0, 255) | 0;
-    const r2 = clamp((lit.bgBot[0] + t[0]) * scaleMult, 0, 255) | 0;
-    const g2 = clamp((lit.bgBot[1] + t[1]) * scaleMult, 0, 255) | 0;
-    const b2 = clamp((lit.bgBot[2] + t[2]) * scaleMult, 0, 255) | 0;
+    let r0 = lit.bgTop[0] + t[0];
+    let g0 = lit.bgTop[1] + t[1];
+    let b0 = lit.bgTop[2] + t[2];
+    let r1 = lit.bgMid[0] + t[0];
+    let g1 = lit.bgMid[1] + t[1];
+    let b1 = lit.bgMid[2] + t[2];
+    let r2 = lit.bgBot[0] + t[0];
+    let g2 = lit.bgBot[1] + t[1];
+    let b2 = lit.bgBot[2] + t[2];
+
+    // Harmonize smoothly with `ink-dark` UI theme (preserves warm time-of-day hue hints without crushing to black)
+    if (darkUi) {
+      const blend = isNight ? 0.24 : 0.84;
+      r0 = lerp(r0, 21 + t[0] * 0.5, blend);
+      g0 = lerp(g0, 27 + t[1] * 0.5, blend);
+      b0 = lerp(b0, 42 + t[2] * 0.5, blend);
+      r1 = lerp(r1, 32 + t[0] * 0.5, blend);
+      g1 = lerp(g1, 38 + t[1] * 0.5, blend);
+      b1 = lerp(b1, 56 + t[2] * 0.5, blend);
+      r2 = lerp(r2, 17 + t[0] * 0.5, blend);
+      g2 = lerp(g2, 22 + t[1] * 0.5, blend);
+      b2 = lerp(b2, 35 + t[2] * 0.5, blend);
+    }
+
+    r0 = clamp(r0, 0, 255) | 0;
+    g0 = clamp(g0, 0, 255) | 0;
+    b0 = clamp(b0, 0, 255) | 0;
+    r1 = clamp(r1, 0, 255) | 0;
+    g1 = clamp(g1, 0, 255) | 0;
+    b1 = clamp(b1, 0, 255) | 0;
+    r2 = clamp(r2, 0, 255) | 0;
+    g2 = clamp(g2, 0, 255) | 0;
+    b2 = clamp(b2, 0, 255) | 0;
 
     // Re-bake 1×64 strip ONLY when quantized color changes (ZERO CanvasGradient allocations!)
     const key = `${r0 >> 2},${g0 >> 2},${b0 >> 2}|${r1 >> 2},${g1 >> 2},${b1 >> 2}|${r2 >> 2},${g2 >> 2},${b2 >> 2}`;
@@ -4500,18 +5305,28 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
   function drawAtmosphereNightGrade() {
     const a = lit.nightTint[3];
-    if (a < 0.01) return;
+    if (a < 0.01 && lightningFlash <= 0.015) return;
     ctx.save();
     const outerTL = camera.worldToScreen(6, 10);
     const outerBR = camera.worldToScreen(WORLD_W - 6, 368);
     const winTL = camera.worldToScreen(16, 16);
     const winBR = camera.worldToScreen(WORLD_W - 16, 76);
 
-    ctx.beginPath();
-    ctx.rect(outerTL.x, outerTL.y, outerBR.x - outerTL.x, outerBR.y - outerTL.y);
-    ctx.rect(winTL.x, winTL.y, winBR.x - winTL.x, winBR.y - winTL.y);
-    ctx.fillStyle = rgbStr(lit.nightTint, a);
-    ctx.fill("evenodd");
+    if (a >= 0.01) {
+      ctx.beginPath();
+      ctx.rect(outerTL.x, outerTL.y, outerBR.x - outerTL.x, outerBR.y - outerTL.y);
+      ctx.rect(winTL.x, winTL.y, winBR.x - winTL.x, winBR.y - winTL.y);
+      ctx.fillStyle = rgbStr(lit.nightTint, a);
+      ctx.fill("evenodd");
+    }
+
+    // Subtle soft cool sky bounce near panoramic window during distant lightning
+    if (lightningFlash > 0.015) {
+      ctx.globalAlpha = lightningFlash * 0.14;
+      ctx.fillStyle = "#d8ecff";
+      ctx.fillRect(winTL.x, winBR.y, winBR.x - winTL.x, (cam.scale || 1) * 58);
+      ctx.globalAlpha = 1;
+    }
     ctx.restore();
   }
 
@@ -4521,44 +5336,77 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     ctx.globalCompositeOperation = "lighter";
     ctx.imageSmoothingEnabled = true;
 
-    // 1) Pre-Baked Warm Brass Pendant Cones & Tabletop Pools (ZERO per-frame gradients!)
+    // 0) Broad cozy warm interior ambient lift (keeps characters & furniture inviting & clearly readable at night!)
+    if (lit.warmLift > 0.02) {
+      const roomTL = camera.worldToScreen(10, 72);
+      const roomBR = camera.worldToScreen(WORLD_W - 10, 364);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(roomTL.x, roomTL.y, roomBR.x - roomTL.x, roomBR.y - roomTL.y);
+      ctx.clip();
+      const liftR = 175 * scale;
+      const liftA = lit.warmLift * 0.72;
+      const c1 = camera.worldToScreen(WORLD_W * 0.26, 224);
+      const c2 = camera.worldToScreen(WORLD_W * 0.54, 212);
+      const c3 = camera.worldToScreen(WORLD_W * 0.80, 228);
+      ctx.globalAlpha = liftA;
+      ctx.drawImage(glowStamps.warmAmbient, c1.x - liftR, c1.y - liftR * 0.78, liftR * 2, liftR * 1.56);
+      ctx.drawImage(glowStamps.warmAmbient, c2.x - liftR * 1.1, c2.y - liftR * 0.82, liftR * 2.2, liftR * 1.64);
+      ctx.drawImage(glowStamps.warmAmbient, c3.x - liftR, c3.y - liftR * 0.78, liftR * 2, liftR * 1.56);
+      ctx.restore();
+    }
+
+    // 1) Pre-Baked Warm Golden Brass Pendant Cones & Tabletop Pools over Espresso Bar
     if (lit.pendantGlow > 0.08 && layout.espressoBar?.pendants) {
       const pendants = layout.espressoBar.pendants;
-      const coneW = 60 * scale;
-      const coneH = 58 * scale;
-      const poolR = 42 * scale;
+      const coneW = 68 * scale;
+      const coneH = 66 * scale;
+      const poolR = 48 * scale;
       for (let i = 0; i < pendants.length; i++) {
         const p = pendants[i];
         const lx = (p.gx + 0.5) * TILE;
         const baseY = p.gy * TILE;
         const topP = camera.worldToScreen(lx, baseY - 22);
-        const botP = camera.worldToScreen(lx, baseY + 10);
+        const botP = camera.worldToScreen(lx, baseY + 12);
 
-        ctx.globalAlpha = lit.pendantGlow * 0.92;
+        ctx.globalAlpha = Math.min(1, lit.pendantGlow * 0.96);
         ctx.drawImage(glowStamps.cone, topP.x - coneW * 0.5, topP.y, coneW, coneH);
 
-        ctx.globalAlpha = lit.pendantGlow * 0.72;
+        ctx.globalAlpha = Math.min(1, lit.pendantGlow * 0.80);
         ctx.drawImage(glowStamps.warm, botP.x - poolR, botP.y - poolR, poolR * 2, poolR * 2);
+      }
+      if (layout.espressoBar.bistroTable) {
+        const bt = layout.espressoBar.bistroTable;
+        const bp = camera.worldToScreen(bt.gx * TILE, bt.gy * TILE - 2);
+        const br = 36 * scale;
+        ctx.globalAlpha = lit.pendantGlow * 0.44;
+        ctx.drawImage(glowStamps.warm, bp.x - br, bp.y - br, br * 2, br * 2);
       }
     }
 
-    // 2) Warm Brass Desk Lamp Halos + Glowing Live Monitors
-    const lampR = 32 * scale;
-    const monR = 24 * scale;
+    // 2) Warm Brass Desk Lamp Halos + Crisp Soft Glowing Monitors
+    const lampR = 36 * scale;
+    const monR = 26 * scale;
     for (let i = 0; i < layout.desks.length; i++) {
       const d = layout.desks[i];
       const occ = isDeskOccupied(d);
-      const lampStr = lit.lampGlow * (occ ? 0.85 : 0.55);
+      const lampStr = lit.lampGlow * (occ ? 0.92 : 0.64);
       if (lampStr > 0.05) {
         const lp = camera.worldToScreen(d.gx * TILE + 40, d.gy * TILE + 4);
         ctx.globalAlpha = lampStr;
         ctx.drawImage(glowStamps.warm, lp.x - lampR, lp.y - lampR, lampR * 2, lampR * 2);
       }
-      if (lit.screenGlow > 0.12 && occ) {
+      if (lit.screenGlow > 0.12) {
         const mp = camera.worldToScreen(d.gx * TILE + 24, d.gy * TILE - 3);
         const stamp = d.screenTheme === "design" ? glowStamps.violet : glowStamps.cyan;
-        ctx.globalAlpha = lit.screenGlow * 0.72;
-        ctx.drawImage(stamp, mp.x - monR, mp.y - monR, monR * 2, monR * 2);
+        if (occ) {
+          ctx.globalAlpha = lit.screenGlow * 0.76;
+          ctx.drawImage(stamp, mp.x - monR, mp.y - monR, monR * 2, monR * 2);
+        } else if (lit.screenGlow > 0.45) {
+          // Gentle night standby shimmer on idle desks
+          ctx.globalAlpha = (lit.screenGlow - 0.35) * 0.24;
+          ctx.drawImage(glowStamps.cyan, mp.x - monR * 0.75, mp.y - monR * 0.75, monR * 1.5, monR * 1.5);
+        }
       }
     }
 
@@ -4566,11 +5414,11 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     {
       const tbl = layout.meetingRoom.table;
       const hp = camera.worldToScreen(tbl.gx * TILE, tbl.gy * TILE - 9);
-      const hr = 46 * scale;
-      const str = 0.44 + 0.52 * lit.screenGlow;
+      const hr = 48 * scale;
+      const str = 0.44 + 0.50 * lit.screenGlow;
       ctx.globalAlpha = Math.min(1, str);
       ctx.drawImage(glowStamps.cyan, hp.x - hr, hp.y - hr, hr * 2, hr * 2);
-      ctx.globalAlpha = Math.min(1, str * 0.45);
+      ctx.globalAlpha = Math.min(1, str * 0.42);
       ctx.drawImage(glowStamps.violet, hp.x - hr * 0.8, hp.y - hr * 0.8, hr * 1.6, hr * 1.6);
     }
 
@@ -4578,26 +5426,26 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     if (lit.screenGlow > 0.22) {
       const wb = layout.whiteboard;
       const wp = camera.worldToScreen((wb.gx + wb.gw * 0.5) * TILE, (wb.gy - 0.5) * TILE);
-      const wr = 34 * scale;
+      const wr = 36 * scale;
       ctx.globalAlpha = lit.screenGlow * 0.68;
       ctx.drawImage(glowStamps.violet, wp.x - wr, wp.y - wr, wr * 2, wr * 2);
     }
 
     // 5) Lounge Arched Brass Floor Lamp Warm Pool
-    if (lit.lampGlow > 0.15 && layout.decor?.floorLamp) {
+    if (lit.lampGlow > 0.14 && layout.decor?.floorLamp) {
       const fl = layout.decor.floorLamp;
-      const fp = camera.worldToScreen((fl.gx + 0.5) * TILE + 2, (fl.gy + 0.5) * TILE - 12);
-      const fr = 40 * scale;
-      ctx.globalAlpha = lit.lampGlow * 0.76;
+      const fp = camera.worldToScreen((fl.gx + 0.5) * TILE + 2, (fl.gy + 0.5) * TILE - 10);
+      const fr = 52 * scale;
+      ctx.globalAlpha = Math.min(1, lit.lampGlow * 0.88);
       ctx.drawImage(glowStamps.warm, fp.x - fr, fp.y - fr, fr * 2, fr * 2);
     }
 
-    // 6) Trophy Shelf Night Accent Spotlight
-    if (lit.lampGlow > 0.25 && trophies.length > 0) {
+    // 6) Trophy Shelf Night Accent Spotlight (gentle warm wash even before trophies are unlocked)
+    if (lit.lampGlow > 0.22 && layout.trophyShelf) {
       const ts = layout.trophyShelf;
       const tp = camera.worldToScreen((ts.gx + ts.gw * 0.5) * TILE, ts.gy * TILE - 4);
-      const tr = 30 * scale;
-      ctx.globalAlpha = lit.lampGlow * 0.48;
+      const tr = 34 * scale;
+      ctx.globalAlpha = lit.lampGlow * (trophies.length > 0 ? 0.56 : 0.32);
       ctx.drawImage(glowStamps.warm, tp.x - tr, tp.y - tr, tr * 2, tr * 2);
     }
 
@@ -4608,22 +5456,21 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   // Crisp HiDPI Screen-Space Frosted Bubbles, Hover Tags & Offscreen [!] Pointers
   // ==========================================================================
 
-  function isUiDarkSurface() {
+  function isUiDarkSurface(darkTheme = isDocumentDarkTheme()) {
     return (
-      isDocumentDarkTheme() ||
+      darkTheme ||
       townState.dayPhase === "night" ||
       townState.dayPhase === "evening" ||
       townState.dayPhase === "dusk"
     );
   }
 
-  function drawEdgePointer(ex, ey, angle, actor, nowMs) {
+  function drawEdgePointer(ex, ey, angle, actor, nowMs, isDark) {
     const isUrgent = actor.urgent;
-    const isDark = isUiDarkSurface();
     const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.008);
     const label = isUrgent ? `[!] ${actor.name}` : `💡 ${actor.name}`;
     ctx.font = '700 11px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
-    const tw = Math.ceil(ctx.measureText(label).width);
+    const tw = Math.ceil(measureTextWidth(ctx, label));
     const pw = tw + 18;
     const ph = 24;
     const rx = Math.round(ex - pw * 0.5);
@@ -4642,14 +5489,16 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     ctx.save();
     roundRectPath(ctx, rx, ry, pw, ph, 12);
     ctx.fillStyle = isUrgent
-      ? (pulse > 0.5 ? "rgba(254, 226, 226, 0.96)" : "rgba(255, 241, 242, 0.96)")
-      : (isDark ? "rgba(18, 28, 52, 0.92)" : "rgba(239, 246, 255, 0.96)");
+      ? (isDark
+          ? (pulse > 0.5 ? "rgba(92, 22, 34, 0.96)" : "rgba(76, 18, 28, 0.96)")
+          : (pulse > 0.5 ? "rgba(254, 226, 226, 0.96)" : "rgba(255, 241, 242, 0.96)"))
+      : (isDark ? "rgba(20, 30, 54, 0.94)" : "rgba(239, 246, 255, 0.96)");
     ctx.fill();
-    ctx.strokeStyle = isUrgent ? "#ef4444" : "#38bdf8";
+    ctx.strokeStyle = isUrgent ? "#f87171" : "#38bdf8";
     ctx.lineWidth = 1.5;
     ctx.stroke();
 
-    ctx.fillStyle = isUrgent ? "#991b1b" : (isDark ? "#e0f2fe" : "#1e3a8a");
+    ctx.fillStyle = isUrgent ? (isDark ? "#fee2e2" : "#991b1b") : (isDark ? "#e6f5ff" : "#1e3a8a");
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(label, ex, ey + 0.5);
@@ -4665,10 +5514,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     });
   }
 
-  function drawFrostedOverlays(nowMs) {
+  function drawFrostedOverlays(nowMs, darkTheme = isDocumentDarkTheme()) {
     const vpW = canvasCssW;
     const vpH = canvasCssH;
-    const isDark = isUiDarkSurface();
+    const isDark = isUiDarkSurface(darkTheme);
     edgePointerHits.length = 0;
     placedBubbleRects.length = 0;
     bubbleCandidates.length = 0;
@@ -4699,7 +5548,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
           const t = Math.min(Math.abs(tx), Math.abs(ty));
           const ex = clamp(cx + dx * t, marginX, vpW - marginX);
           const ey = clamp(cy + dy * t, marginY, vpH - marginY);
-          drawEdgePointer(ex, ey, Math.atan2(dy, dx), a, nowMs);
+          drawEdgePointer(ex, ey, Math.atan2(dy, dx), a, nowMs, isDark);
         }
         continue;
       }
@@ -4717,7 +5566,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
           anchorX: anchor.x,
           anchorY: anchor.y,
           style: "shout",
-          text: b?.text || (a.task?.title ? `求援：${a.task.title.slice(0, 12)}` : "需要你确认！"),
+          text: b?.text || (a.task?.title ? `待确认：${a.task.title.slice(0, 12)}` : "需要你确认！"),
           emote: "alert",
           alpha: 1,
           priority: 10,
@@ -4751,18 +5600,15 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         const isEmoteOnly = c.style === "emote" || !c.text;
         let bw;
         let bh;
-        let lines = [];
+        let lines = EMPTY_LINE_DASH;
 
         if (isEmoteOnly) {
           bw = 32;
           bh = 26;
         } else {
-          lines = wrapTextLines(ctx, c.text, maxTextW - (c.emote ? 18 : 0), maxLines);
-          let maxLw = 0;
-          for (let li = 0; li < lines.length; li++) {
-            maxLw = Math.max(maxLw, Math.ceil(ctx.measureText(lines[li]).width));
-          }
-          bw = Math.min(256, Math.max(54, maxLw + 26 + (c.emote ? 16 : 0)));
+          const wrapped = getWrappedBubbleLines(ctx, c.text, maxTextW - (c.emote ? 18 : 0), maxLines);
+          lines = wrapped.lines;
+          bw = Math.min(256, Math.max(54, wrapped.maxLw + 26 + (c.emote ? 16 : 0)));
           bh = lines.length * (fontSize + 4) + 12;
         }
 
@@ -4770,21 +5616,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         const baseY = c.anchorY - bh - 6;
         const minY = stripMode ? 6 : 14;
         const maxY = Math.max(minY, vpH - bh - (stripMode ? 6 : 72));
-        const offsets = [
-          [0, 0],
-          [0, -bh - 8],
-          [36, -8],
-          [-36, -8],
-          [0, -bh * 2 - 16],
-          [56, -bh - 8],
-          [-56, -bh - 8],
-        ];
 
         let chosen = null;
-        for (let oi = 0; oi < offsets.length; oi++) {
+        for (let oi = 0; oi < BUBBLE_OFFSET_X.length; oi++) {
           const rect = {
-            x: clamp(baseX + offsets[oi][0], 10, Math.max(10, vpW - bw - 10)),
-            y: clamp(baseY + offsets[oi][1], minY, maxY),
+            x: clamp(baseX + BUBBLE_OFFSET_X[oi], 10, Math.max(10, vpW - bw - 10)),
+            y: clamp(baseY + bh * BUBBLE_OFFSET_Y_MULT[oi] + BUBBLE_OFFSET_Y_PAD[oi], minY, maxY),
             w: bw,
             h: bh,
           };
@@ -4806,21 +5643,23 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         ctx.globalAlpha = c.alpha;
         const rad = Math.min(14, chosen.h * 0.5);
         roundRectPath(ctx, chosen.x, chosen.y + 2, chosen.w, chosen.h, rad);
-        ctx.fillStyle = isDark ? "rgba(2, 6, 18, 0.36)" : "rgba(24, 30, 44, 0.08)";
+        ctx.fillStyle = isDark ? "rgba(4, 8, 20, 0.42)" : "rgba(24, 30, 44, 0.08)";
         ctx.fill();
 
         const isUrgent = c.actor.urgent;
         const isThought = c.style === "thought";
         roundRectPath(ctx, chosen.x, chosen.y, chosen.w, chosen.h, rad);
         ctx.fillStyle = isUrgent
-          ? (isDark ? "rgba(69, 18, 28, 0.94)" : "rgba(255, 245, 245, 0.96)")
+          ? (isDark ? "rgba(78, 20, 32, 0.96)" : "rgba(255, 245, 245, 0.96)")
           : isThought
-            ? (isDark ? "rgba(22, 34, 58, 0.90)" : "rgba(243, 248, 255, 0.94)")
-            : (isDark ? "rgba(18, 25, 44, 0.90)" : "rgba(255, 254, 251, 0.94)");
+            ? (isDark ? "rgba(24, 36, 62, 0.93)" : "rgba(243, 248, 255, 0.94)")
+            : (isDark ? "rgba(21, 29, 49, 0.93)" : "rgba(255, 254, 251, 0.95)");
         ctx.fill();
         ctx.strokeStyle = isUrgent
-          ? "rgba(239, 68, 68, 0.78)"
-          : (isDark ? "rgba(162, 192, 248, 0.24)" : "rgba(28, 34, 48, 0.12)");
+          ? (isDark ? "rgba(248, 113, 113, 0.88)" : "rgba(239, 68, 68, 0.78)")
+          : isThought
+            ? (isDark ? "rgba(162, 204, 255, 0.36)" : "rgba(56, 130, 214, 0.18)")
+            : (isDark ? "rgba(214, 226, 255, 0.30)" : "rgba(28, 34, 48, 0.12)");
         ctx.lineWidth = isUrgent ? 1.4 : 1;
         ctx.stroke();
 
@@ -4840,8 +5679,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
           }
 
           ctx.fillStyle = isUrgent
-            ? (isDark ? "#fecaca" : "#991b1b")
-            : (isDark ? "#f0f5ff" : "#181d28");
+            ? (isDark ? "#fee2e2" : "#991b1b")
+            : (isDark ? "#f4f7ff" : "#181d28");
           ctx.textAlign = "left";
           ctx.textBaseline = "middle";
           const lineH = fontSize + 4;
@@ -4857,20 +5696,15 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     // Hover-Only Minimal Frosted Pill Tag (NO permanent dark nameplates!)
     if (!camera.isInteracting() && hoveredHit && hoveredHit.target) {
       const ht = hoveredHit.target;
-      let ax = ht.anchorX;
-      let ay = ht.anchorY;
-      if (!Number.isFinite(ax) || !Number.isFinite(ay)) {
-        const rect = camera.getViewportRect();
-        ax = rect ? ht.clientX - rect.left : vpW * 0.5;
-        ay = rect ? ht.clientY - rect.top - 12 : vpH * 0.5;
-      }
+      const ax = Number.isFinite(ht.anchorX) ? ht.anchorX : vpW * 0.5;
+      const ay = Number.isFinite(ht.anchorY) ? ht.anchorY : vpH * 0.5;
 
       ctx.save();
       ctx.font = '620 12px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
-      const titleW = Math.ceil(ctx.measureText(ht.title).width);
+      const titleW = Math.ceil(measureTextWidth(ctx, ht.title));
       ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
       const subText = ht.subtitle || "";
-      const subW = subText ? Math.ceil(ctx.measureText(subText).width) + 8 : 0;
+      const subW = subText ? Math.ceil(measureTextWidth(ctx, subText)) + 8 : 0;
 
       const pw = Math.min(vpW - 24, 28 + titleW + subW);
       const ph = 26;
@@ -4878,13 +5712,13 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       const py = Math.round(clamp(ay - ph - 10, stripMode ? 6 : 56, Math.max(6, vpH - ph - 12)));
 
       roundRectPath(ctx, px, py + 2, pw, ph, 13);
-      ctx.fillStyle = isDark ? "rgba(2, 6, 18, 0.40)" : "rgba(24, 30, 44, 0.10)";
+      ctx.fillStyle = isDark ? "rgba(4, 8, 20, 0.44)" : "rgba(24, 30, 44, 0.10)";
       ctx.fill();
 
       roundRectPath(ctx, px, py, pw, ph, 13);
-      ctx.fillStyle = isDark ? "rgba(16, 23, 40, 0.94)" : "rgba(255, 253, 250, 0.95)";
+      ctx.fillStyle = isDark ? "rgba(20, 28, 48, 0.95)" : "rgba(255, 253, 250, 0.95)";
       ctx.fill();
-      ctx.strokeStyle = isDark ? "rgba(162, 192, 248, 0.22)" : "rgba(28, 34, 48, 0.12)";
+      ctx.strokeStyle = isDark ? "rgba(210, 224, 255, 0.30)" : "rgba(28, 34, 48, 0.12)";
       ctx.lineWidth = 1;
       ctx.stroke();
 
@@ -4896,12 +5730,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.font = '620 12px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
-      ctx.fillStyle = isDark ? "#edf3ff" : "#171b24";
+      ctx.fillStyle = isDark ? "#f4f7ff" : "#171b24";
       ctx.fillText(ht.title, px + 21, py + ph * 0.5 + 0.5);
 
       if (subText) {
         ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
-        ctx.fillStyle = isDark ? "#93a4c6" : "#656e7f";
+        ctx.fillStyle = isDark ? "#b8c7e4" : "#656e7f";
         ctx.fillText(subText, px + 21 + titleW + 7, py + ph * 0.5 + 0.5, Math.max(0, pw - (28 + titleW + 7)));
       }
       ctx.restore();
@@ -4916,6 +5750,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     if (destroyed) return;
     if (canvasCssW <= 0 || canvasCssH <= 0) return;
 
+    const darkTheme = isDocumentDarkTheme();
+
     // 1) Compose crisp 1:1 logical pixel world (608 × 384) onto offscreen worldCanvas
     wctx.clearRect(0, 0, WORLD_W, WORLD_H);
     wctx.imageSmoothingEnabled = false;
@@ -4927,7 +5763,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     // 2) Draw cached outer studio backdrop & nearest-neighbor blit worldCanvas onto HiDPI screen
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawStudioBackdrop();
+    drawStudioBackdrop(darkTheme);
 
     ctx.save();
     ctx.imageSmoothingEnabled = false;
@@ -4945,7 +5781,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     drawEmissiveLightPass();
 
     // 5) Crisp HiDPI Frosted-Glass Speech Bubbles, Offscreen [!] Edge Pointers & Hover-Only Tag
-    drawFrostedOverlays(nowMs);
+    drawFrostedOverlays(nowMs, darkTheme);
   }
 
   function tick(nowMs) {
@@ -4974,6 +5810,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
   function stopLoop() {
     running = false;
+    lastFrameMs = 0;
+    townState.lastClockTickMs = 0;
     if (rafId && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(rafId);
       rafId = 0;
@@ -5057,7 +5895,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
           kind,
           id: bestActor.id,
           title: bestActor.name,
-          subtitle: bestActor.kind === "resident" ? (bestActor.title || "常驻伙伴") : actLabel,
+          subtitle: bestActor.kind === "resident" ? (bestActor.title || "常驻同事") : actLabel,
           color: bestActor.hex,
           clientX,
           clientY,
@@ -5155,10 +5993,11 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         name: hit.data.name,
         zone: hit.data.zone,
       });
-      const text = pickResidentLine(hit.id, "greeting", {
-        townHour: townState.townHour,
-        weather: townState.weather,
-      });
+      const text =
+        pickResidentLine(hit.id, "greeting", {
+          townHour: townState.townHour,
+          weather: townState.weather,
+        }) || pickOfficeFallbackLine("greeting", Date.now() / 1000);
       pushBubble({ actorId: hit.id, style: "speech", text, emote: "heart", durationMs: 3600, priority: 4 });
       return;
     }
@@ -5215,6 +6054,59 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       duration: 300,
       minScale: baseScale * 0.72,
       maxScale: Math.max(3.6, baseScale * 2.5),
+    });
+  }
+
+  function restoreCamera(camState, opts = {}) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const animate = o.animate !== false;
+    if (!camState || typeof camState !== "object" || (camState.style && camState.style !== "pixel")) {
+      resetCamera(animate);
+      return;
+    }
+    const rawZoom = camState.zoom !== undefined ? camState.zoom : camState.scale;
+    const tx = camState.x;
+    const ty = camState.y;
+    if (
+      typeof tx !== "number" || !Number.isFinite(tx) ||
+      typeof ty !== "number" || !Number.isFinite(ty) ||
+      typeof rawZoom !== "number" || !Number.isFinite(rawZoom) ||
+      rawZoom <= 0
+    ) {
+      resetCamera(animate);
+      return;
+    }
+    const duration = Number.isFinite(o.duration) && o.duration >= 0 ? o.duration : 460;
+    const rect = camera.getViewportRect(true);
+    if (!rect || rect.width < 20 || rect.height < 20) {
+      camera.stopInertia();
+      const baseScale = computeBaseOverviewScale(rect);
+      const minS = baseScale * 0.72;
+      const maxS = Math.max(3.6, baseScale * 2.5);
+      camera.setScaleLimits(minS, maxS);
+      cam.scale = clamp(rawZoom, minS, maxS);
+      cam.x = tx;
+      cam.y = ty;
+      scheduleViewportSummary();
+      return;
+    }
+    const baseScale = computeBaseOverviewScale(rect);
+    const minS = baseScale * 0.72;
+    const maxS = Math.max(3.6, baseScale * 2.5);
+    camera.setScaleLimits(minS, maxS);
+    const clampedZoom = clamp(rawZoom, minS, maxS);
+    const cxVp = rect.width * 0.5;
+    const cyVp = rect.height * 0.5;
+    const targetWorldX = (cxVp - tx) / clampedZoom;
+    const targetWorldY = (cyVp - ty) / clampedZoom;
+    // Delegates to `camera.flyTo` (ease-out cubic `1 - (1 - t)^3`), cancelled immediately on drag/pinch/wheel/flyTo/resetCamera.
+    camera.flyTo(targetWorldX, targetWorldY, clampedZoom, {
+      centerX: cxVp,
+      centerY: cyVp,
+      instant: !animate || duration <= 0,
+      duration,
+      minScale: minS,
+      maxScale: maxS,
     });
   }
 
@@ -5384,6 +6276,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   reducedMotionQuery?.addEventListener?.("change", onReducedMotionChange);
 
   syncResidents();
+  seedWeatherParticles(townState.weather);
   resize();
   if (typeof document === "undefined" || !document.hidden) {
     startLoop();
@@ -5413,6 +6306,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     actors.clear();
     bubblesByActor.clear();
     colleagueSheetCache.clear();
+    textWidthCache.clear();
+    bubbleWrapCache.clear();
     renderQueue.length = 0;
     placedBubbleRects.length = 0;
     bubbleCandidates.length = 0;
@@ -5442,11 +6337,19 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     flyToZone,
     flyToPreset,
     resetCamera,
+    restoreCamera,
     zoomBy(factor, opts) {
       camera.zoomBy(factor, opts);
     },
     getCamera() {
-      return { x: cam.x, y: cam.y, scale: cam.scale };
+      const zoom = Number.isFinite(cam.scale) ? cam.scale : 1;
+      return {
+        style: "pixel",
+        x: Number.isFinite(cam.x) ? cam.x : 0,
+        y: Number.isFinite(cam.y) ? cam.y : 0,
+        zoom,
+        scale: zoom,
+      };
     },
     setPinnedIds(ids) {
       pinnedIds.clear();
@@ -5530,11 +6433,14 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     resize,
     pause() {
       paused = true;
+      camera.stopInertia();
       stopLoop();
       emitViewportSummaryNow();
     },
     resume() {
       paused = false;
+      lastFrameMs = 0;
+      townState.lastClockTickMs = 0;
       if (typeof document === "undefined" || !document.hidden) {
         startLoop();
       }
