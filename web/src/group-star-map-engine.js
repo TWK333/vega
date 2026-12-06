@@ -185,6 +185,9 @@ export function hashStarStr(str = "") {
   return (h ^ (h >>> 15)) >>> 0;
 }
 
+const STAR_META_CACHE_MAX = 2048;
+const starMetaCache = new Map();
+
 /**
  * Deterministically derive traditional Chinese star name and spectral class for any node ID.
  * When `groupKey` is provided, salts the hash per group so different groups get distinct star names
@@ -196,9 +199,14 @@ export function starMetaForNode(nodeId = "", groupKey = "") {
   const id = String(nodeId ?? "");
   const gk = String(groupKey ?? "");
   const key = gk ? `${gk}::${id}` : id;
+  const cached = starMetaCache.get(key);
+  if (cached) return cached;
   const starName = STAR_NAMES[hashStarStr(key) % STAR_NAMES.length];
   const spectralClass = STAR_CLASSES[hashStarStr("cls:" + key) % STAR_CLASSES.length];
-  return { starName, spectralClass };
+  const meta = Object.freeze({ starName, spectralClass });
+  if (starMetaCache.size >= STAR_META_CACHE_MAX) starMetaCache.clear();
+  starMetaCache.set(key, meta);
+  return meta;
 }
 
 // =========================================================================
@@ -596,33 +604,52 @@ export function buildSpaceLayers(options = {}) {
   };
 
   const rnd = mulberry32(seed);
-  const spark = (g, x, y, r, col, alpha) => {
-    g.globalAlpha = alpha;
-    g.fillStyle = col;
-    g.beginPath();
-    g.arc(x, y, r, 0, Math.PI * 2);
-    g.fill();
-  };
+  const TWO_PI = Math.PI * 2;
 
   const farCanvas = makeLayer(1000, 640, (g, w, h) => {
+    // Bind fillStyle once instead of 520 CSS color parses
+    g.fillStyle = "#cfe0ff";
     for (let i = 0; i < 520; i++) {
-      spark(g, rnd() * w, rnd() * h, rnd() * 0.9 + 0.25, "#cfe0ff", 0.2 + rnd() * 0.5);
+      const x = rnd() * w;
+      const y = rnd() * h;
+      const r = rnd() * 0.9 + 0.25;
+      g.globalAlpha = 0.2 + rnd() * 0.5;
+      g.beginPath();
+      g.arc(x, y, r, 0, TWO_PI);
+      g.fill();
     }
   });
   if (!farCanvas) return null;
 
   const nearCanvas = makeLayer(1200, 760, (g, w, h) => {
     const cols = ["#ffffff", "#bcd8ff", "#ffe9c4", "#ffc9b8", "#d9c8ff"];
+    // Bucket stars by color so fillStyle is parsed 5 times instead of 260 (exact same RNG stream & geometry)
+    const buckets = cols.map(() => []);
     for (let i = 0; i < 260; i++) {
       const x = rnd() * w;
       const y = rnd() * h;
       const r = rnd() * 1.3 + 0.5;
-      const col = cols[(rnd() * cols.length) | 0];
-      spark(g, x, y, r, col, 0.35 + rnd() * 0.55);
-      if (r > 1.35) {
-        g.globalAlpha = 0.16;
-        g.fillRect(x - 4, y - 0.4, 8, 0.8);
-        g.fillRect(x - 0.4, y - 4, 0.8, 8);
+      const colIdx = (rnd() * cols.length) | 0;
+      const alpha = 0.35 + rnd() * 0.55;
+      buckets[colIdx].push(x, y, r, alpha);
+    }
+    for (let c = 0; c < cols.length; c++) {
+      const list = buckets[c];
+      if (!list.length) continue;
+      g.fillStyle = cols[c];
+      for (let i = 0; i < list.length; i += 4) {
+        const x = list[i];
+        const y = list[i + 1];
+        const r = list[i + 2];
+        g.globalAlpha = list[i + 3];
+        g.beginPath();
+        g.arc(x, y, r, 0, TWO_PI);
+        g.fill();
+        if (r > 1.35) {
+          g.globalAlpha = 0.16;
+          g.fillRect(x - 4, y - 0.4, 8, 0.8);
+          g.fillRect(x - 0.4, y - 4, 0.8, 8);
+        }
       }
     }
   });
@@ -652,15 +679,42 @@ export function buildSpaceLayers(options = {}) {
       g.fillRect(x - r, y - r, r * 2, r * 2);
     }
 
-    // 3-arm spiral galaxy dust lane (11,000 particles)
+    // 3-arm spiral galaxy dust lane (11,000 particles) — split into 2 typed-array buckets
+    // so g.fillStyle is parsed 2 times total instead of 11,000 times during group switch!
     const dustCount = Number.isFinite(options?.dustCount) ? Math.max(0, Math.floor(options.dustCount)) : 11000;
+    const goldCap = Math.ceil(dustCount / 5);
+    const blueCap = dustCount - goldCap + 1;
+    const blueBuf = new Float32Array(blueCap * 3);
+    const goldBuf = new Float32Array(goldCap * 3);
+    let bOff = 0;
+    let gOff = 0;
     for (let i = 0; i < dustCount; i++) {
       const u = rnd();
       const arm = i % 3;
       const ang = arm * 2.094 + u * 3.6 + (rnd() + rnd() + rnd() - 1.5) * (0.55 + 0.4 * u);
       const rad = 60 + u * 1350 + (rnd() - 0.5) * 60;
-      g.fillStyle = i % 5 ? "rgba(165,195,235,0.16)" : "rgba(240,215,180,0.26)";
-      g.fillRect(Math.cos(ang) * rad, Math.sin(ang) * rad * 0.62, rnd() * 2.2 + 0.5, 1.2);
+      const px = Math.cos(ang) * rad;
+      const py = Math.sin(ang) * rad * 0.62;
+      const pw = rnd() * 2.2 + 0.5;
+      if (i % 5) {
+        blueBuf[bOff] = px;
+        blueBuf[bOff + 1] = py;
+        blueBuf[bOff + 2] = pw;
+        bOff += 3;
+      } else {
+        goldBuf[gOff] = px;
+        goldBuf[gOff + 1] = py;
+        goldBuf[gOff + 2] = pw;
+        gOff += 3;
+      }
+    }
+    if (bOff > 0) {
+      g.fillStyle = "rgba(165,195,235,0.16)";
+      for (let i = 0; i < bOff; i += 3) g.fillRect(blueBuf[i], blueBuf[i + 1], blueBuf[i + 2], 1.2);
+    }
+    if (gOff > 0) {
+      g.fillStyle = "rgba(240,215,180,0.26)";
+      for (let i = 0; i < gOff; i += 3) g.fillRect(goldBuf[i], goldBuf[i + 1], goldBuf[i + 2], 1.2);
     }
 
     // Galactic core halo
@@ -702,11 +756,15 @@ export function paintSpace(canvas, cam = { x: 0, y: 0, scale: 1 }, layers = null
   const height = Number.isFinite(options?.height) ? options.height : canvas.clientHeight || 0;
   if (width <= 0 || height <= 0) return false;
 
-  const ctx =
-    typeof canvas.getContext === "function"
-      ? canvas.getContext("2d", { alpha: false }) || canvas.getContext("2d")
-      : null;
-  if (!ctx) return false;
+  let ctx = layers._ctxCache && layers._ctxCache.canvas === canvas ? layers._ctxCache.ctx : null;
+  if (!ctx) {
+    ctx =
+      typeof canvas.getContext === "function"
+        ? canvas.getContext("2d", { alpha: false }) || canvas.getContext("2d")
+        : null;
+    if (!ctx) return false;
+    layers._ctxCache = { canvas, ctx };
+  }
 
   const rawDpr = Number.isFinite(options?.dpr)
     ? options.dpr
@@ -779,8 +837,10 @@ export function paintSpace(canvas, cam = { x: 0, y: 0, scale: 1 }, layers = null
     if (LW <= 1 || LH <= 1) continue;
     const ox = width / 2 + (cx - width / 2) * parallax - LW / 2;
     const oy = height / 2 + (cy - height / 2) * parallax - LH / 2;
-    const sx = ((ox % LW) + LW) % LW - LW;
-    const sy = ((oy % LH) + LH) % LH - LH;
+    let sx = ((ox % LW) + LW) % LW - LW;
+    let sy = ((oy % LH) + LH) % LH - LH;
+    if (sx <= -LW + 0.01) sx += LW;
+    if (sy <= -LH + 0.01) sy += LH;
     for (let x = sx; x < width; x += LW) {
       for (let y = sy; y < height; y += LH) {
         ctx.drawImage(L.img, x, y, LW, LH);
@@ -821,6 +881,7 @@ export function paintSpace(canvas, cam = { x: 0, y: 0, scale: 1 }, layers = null
 export function disposeSpaceLayers(layers = null) {
   if (!layers || typeof layers !== "object") return;
   layers._vigCache = null;
+  layers._ctxCache = null;
   if (layers.dustLayer) {
     layers.dustLayer.width = 0;
     layers.dustLayer.height = 0;
@@ -890,10 +951,14 @@ export function fogSitePosition(fogShape, seedOffset = 29) {
   if (Number.isFinite(fogShape.cx) && Number.isFinite(fogShape.cy)) {
     return { x: fogShape.cx, y: fogShape.cy };
   }
-  if (typeof fogShape.key === "string" && /^-?\d+,-?\d+$/.test(fogShape.key)) {
-    const { q, r } = parseCellKey(fogShape.key);
-    if (Number.isFinite(q) && Number.isFinite(r)) {
-      return jitteredSite(q, r, seedOffset, true);
+  if (typeof fogShape.key === "string") {
+    const k = fogShape.key;
+    const comma = k.indexOf(",");
+    if (comma > 0 && comma < k.length - 1 && k.indexOf(",", comma + 1) === -1) {
+      const { q, r } = parseCellKey(k);
+      if (Number.isInteger(q) && Number.isInteger(r)) {
+        return jitteredSite(q, r, seedOffset, true);
+      }
     }
   }
   if (typeof fogShape.d === "string") {
@@ -1017,32 +1082,35 @@ export function buildHyperlanes(shapes = [], fogShapes = [], options = {}) {
   };
 
   // Primary pass: exact Voronoi edge adjacency (supports edge.neighborKey, edge.neighbor, edge.pA.neighbor, or poly[].neighbor)
-  for (const me of occupiedList) {
-    const neighborKeys = [];
-    if (Array.isArray(me.shape.edges) && me.shape.edges.length) {
-      for (const edge of me.shape.edges) {
-        const nbKey = edge?.neighborKey ?? edge?.neighbor ?? edge?.pA?.neighbor;
-        if (nbKey != null && nbKey !== "") neighborKeys.push(String(nbKey));
+  for (let i = 0; i < occupiedList.length; i++) {
+    const me = occupiedList[i];
+    const edges = me.shape.edges;
+    const poly = me.shape.poly;
+    let foundAny = false;
+    const visitNb = (nbRaw) => {
+      if (nbRaw == null || nbRaw === "") return;
+      foundAny = true;
+      const nbKey = String(nbRaw);
+      if (nbKey === me.key) return;
+      const nbOcc = occupiedByKey.get(nbKey);
+      if (nbOcc) {
+        addLane(me, nbOcc, false);
+      } else if (includeFog) {
+        const nbFog = fogByKey.get(nbKey);
+        if (nbFog) addLane(me, nbFog, true);
       }
-    } else if (Array.isArray(me.shape.poly) && me.shape.poly.length) {
-      for (const v of me.shape.poly) {
-        if (v?.neighbor != null && v.neighbor !== "") neighborKeys.push(String(v.neighbor));
+    };
+    if (Array.isArray(edges) && edges.length) {
+      for (let ei = 0; ei < edges.length; ei++) {
+        const edge = edges[ei];
+        visitNb(edge?.neighborKey ?? edge?.neighbor ?? edge?.pA?.neighbor);
+      }
+    } else if (Array.isArray(poly) && poly.length) {
+      for (let pi = 0; pi < poly.length; pi++) {
+        visitNb(poly[pi]?.neighbor);
       }
     }
-
-    if (neighborKeys.length) {
-      me.hasVoronoiNeighbors = true;
-      for (const nbKey of neighborKeys) {
-        if (nbKey === me.key) continue;
-        const nbOcc = occupiedByKey.get(nbKey);
-        if (nbOcc) {
-          addLane(me, nbOcc, false);
-        } else if (includeFog) {
-          const nbFog = fogByKey.get(nbKey);
-          if (nbFog) addLane(me, nbFog, true);
-        }
-      }
-    }
+    if (foundAny) me.hasVoronoiNeighbors = true;
   }
 
   // Distance fallback: only for nodes that lack Voronoi neighbor metadata
@@ -1333,7 +1401,23 @@ export function computeStarFitCamera(shapes = [], viewportWidth = 0, viewportHei
     if (py > maxY) maxY = py;
   };
 
-  for (const { shape } of entries) {
+  for (let i = 0; i < entries.length; i++) {
+    const shape = entries[i].shape;
+    const bb = shape.bbox || shape._bbox;
+    if (
+      bb &&
+      Number.isFinite(bb.minX) &&
+      Number.isFinite(bb.maxX) &&
+      Number.isFinite(bb.minY) &&
+      Number.isFinite(bb.maxY)
+    ) {
+      hasPolygonPts = true;
+      if (bb.minX < minX) minX = bb.minX;
+      if (bb.maxX > maxX) maxX = bb.maxX;
+      if (bb.minY < minY) minY = bb.minY;
+      if (bb.maxY > maxY) maxY = bb.maxY;
+      continue;
+    }
     const pts =
       Array.isArray(shape.allPts) && shape.allPts.length
         ? shape.allPts
@@ -1342,7 +1426,7 @@ export function computeStarFitCamera(shapes = [], viewportWidth = 0, viewportHei
           : null;
     if (pts) {
       hasPolygonPts = true;
-      for (const v of pts) includePt(v?.x, v?.y);
+      for (let k = 0; k < pts.length; k++) includePt(pts[k]?.x, pts[k]?.y);
     } else {
       const c = shapeCenter(shape);
       if (c) includePt(c.x, c.y);
@@ -1922,15 +2006,50 @@ function shuffleDeterministic(items, rnd) {
 }
 
 /**
+ * @typedef {{
+ *   x: number, y: number, name: string, primary: boolean, mag: number,
+ *   spectral: string, body: string, glow: string
+ * }} SkyConstellationStar
+ * @typedef {{
+ *   id: string, name: string, latin: string, category: string, ring: string,
+ *   cx: number, cy: number, labelX: number, labelY: number,
+ *   stars: SkyConstellationStar[],
+ *   lines: Array<{ x1: number, y1: number, x2: number, y2: number }>
+ * }} SkyConstellationItem
+ * @typedef {{
+ *   id: string, name: string, x: number, y: number, ring: string,
+ *   mag: number, spectral: string, body: string, glow: string
+ * }} SkyFieldStar
+ * @typedef {{
+ *   groupId: string, seed: number,
+ *   constellations: SkyConstellationItem[],
+ *   fieldStars: SkyFieldStar[]
+ * }} GroupSkyConstellationsResult
+ */
+/** @type {WeakMap<object, { gid: string, size: number, value: GroupSkyConstellationsResult }>} */
+const skyConstellationCache = new WeakMap();
+
+/**
  * Generate a rich, deterministic, group-varied background sky of constellations and named bright stars.
  * Different `groupId` values receive distinctly different selections, rotations, and positions;
  * identical `groupId` + layout bounds always reproduce byte-for-byte identical coordinates.
  * @param {string} [groupId]
  * @param {Map<any, any> | Iterable<any> | null} [shapes]
  * @param {Record<string, any>} [options]
+ * @returns {GroupSkyConstellationsResult}
  */
 export function buildGroupSkyConstellations(groupId = "", shapes = [], options = {}) {
   const gid = String(groupId || "");
+  const isCacheableMap =
+    shapes instanceof Map &&
+    options?.constellationCount === undefined &&
+    options?.fieldStarCount === undefined;
+  if (isCacheableMap) {
+    const cached = skyConstellationCache.get(shapes);
+    if (cached && cached.gid === gid && cached.size === shapes.size) {
+      return cached.value;
+    }
+  }
   const seed = hashStarStr(`sky-constellations:${gid || "default"}`);
   const rnd = mulberry32(seed);
 
@@ -1941,32 +2060,48 @@ export function buildGroupSkyConstellations(groupId = "", shapes = [], options =
   let maxY = -Infinity;
   const occupiedBoxes = [];
 
-  for (const { shape } of entries) {
+  for (let i = 0; i < entries.length; i++) {
+    const shape = entries[i].shape;
     let sMinX = Infinity;
     let sMaxX = -Infinity;
     let sMinY = Infinity;
     let sMaxY = -Infinity;
-    const pts =
-      Array.isArray(shape.allPts) && shape.allPts.length
-        ? shape.allPts
-        : Array.isArray(shape.poly) && shape.poly.length
-          ? shape.poly
-          : null;
-    if (pts) {
-      for (const p of pts) {
-        if (!Number.isFinite(p?.x) || !Number.isFinite(p?.y)) continue;
-        if (p.x < sMinX) sMinX = p.x;
-        if (p.x > sMaxX) sMaxX = p.x;
-        if (p.y < sMinY) sMinY = p.y;
-        if (p.y > sMaxY) sMaxY = p.y;
-      }
+    const bb = shape.bbox || shape._bbox;
+    if (
+      bb &&
+      Number.isFinite(bb.minX) &&
+      Number.isFinite(bb.maxX) &&
+      Number.isFinite(bb.minY) &&
+      Number.isFinite(bb.maxY)
+    ) {
+      sMinX = bb.minX;
+      sMaxX = bb.maxX;
+      sMinY = bb.minY;
+      sMaxY = bb.maxY;
     } else {
-      const c = shapeCenter(shape);
-      if (c) {
-        sMinX = c.x - 80;
-        sMaxX = c.x + 80;
-        sMinY = c.y - 80;
-        sMaxY = c.y + 80;
+      const pts =
+        Array.isArray(shape.allPts) && shape.allPts.length
+          ? shape.allPts
+          : Array.isArray(shape.poly) && shape.poly.length
+            ? shape.poly
+            : null;
+      if (pts) {
+        for (let k = 0; k < pts.length; k++) {
+          const p = pts[k];
+          if (!Number.isFinite(p?.x) || !Number.isFinite(p?.y)) continue;
+          if (p.x < sMinX) sMinX = p.x;
+          if (p.x > sMaxX) sMaxX = p.x;
+          if (p.y < sMinY) sMinY = p.y;
+          if (p.y > sMaxY) sMaxY = p.y;
+        }
+      } else {
+        const c = shapeCenter(shape);
+        if (c) {
+          sMinX = c.x - 80;
+          sMaxX = c.x + 80;
+          sMinY = c.y - 80;
+          sMaxY = c.y + 80;
+        }
       }
     }
     if (Number.isFinite(sMinX) && Number.isFinite(sMaxX)) {
@@ -2180,10 +2315,14 @@ export function buildGroupSkyConstellations(groupId = "", shapes = [], options =
     });
   }
 
-  return {
+  const result = {
     groupId: gid,
     seed,
     constellations,
     fieldStars,
   };
+  if (isCacheableMap) {
+    skyConstellationCache.set(shapes, { gid, size: shapes.size, value: result });
+  }
+  return result;
 }
