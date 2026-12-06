@@ -1,4 +1,4 @@
-// Production Real-Time 3D Modern Office Engine for 「织星工作室 · Vega Studio」.
+// Production Real-Time 3D Modern Office Engine for 「Vega 现代工作室 · Vega Studio」.
 //
 // Visual & Performance Architecture:
 //   - Tactile Pixar/Apple Scandinavian-Japanese architectural diorama powered by Three.js WebGL2
@@ -66,7 +66,7 @@ const FLOOR_DEPTH_3D = OFFICE_FLOOR_BOUNDS.height * 0.6; // 10.2m
 const FLOOR_HALF_W = FLOOR_WIDTH_3D * 0.5; // 9.0m
 const FLOOR_HALF_D = FLOOR_DEPTH_3D * 0.5; // 5.1m
 const WALL_H = 4.25;
-const DAY_CYCLE_DEFAULT_MS = 7_200_000;
+const DAY_CYCLE_DEFAULT_MS = 86_400_000; // Real-world 24h wall-clock cycle default
 const VIEWPORT_DEBOUNCE_MS = 2000;
 const NPC_WALK_SPEED_PX = 44;
 const NPC_RUN_SPEED_PX = 74;
@@ -177,12 +177,52 @@ function normalizeResidentMode(mode, showFlag) {
   return "auto";
 }
 
+// Locked exact 13 TownWeatherId values (contract #89; inline so frontend compiles independently)
+const SAKURA_PETAL_HEX = ["#ffb7cf", "#ffd0e1", "#ffe6ef", "#f8a6c4"];
+const BREEZE_LEAF_HEX = ["#7ab885", "#94ca98", "#a8d8a2"];
+
+const MODERN_RESIDENT_META = Object.freeze({
+  "resident:tavern_keeper": { name: "驻店咖啡师·老麦", title: "茶水间咖啡师" },
+  "resident:guild_maid": { name: "行政·星璃", title: "工作室行政" },
+  "resident:postman": { name: "内勤·阿羽", title: "工作室行政内勤" },
+});
+
+const MODERN_FALLBACK_LINES = Object.freeze({
+  "resident:tavern_keeper": [
+    "刚烘好的耶加雪菲，来杯手冲醒醒神？",
+    "今天燕麦拿铁拉花手感特别顺。",
+    "晚点顺路去买点猫粮，楼下橘猫又来晒太阳了。",
+    "下雨天最适合在茶水间听水壶咕嘟冒泡。",
+    "加班也别忘喝口温水，冰美式给你留好了。",
+  ],
+  "resident:guild_maid": [
+    "午饭点单还差两位，今天大家想吃轻食还是热汤面？",
+    "窗台绿植刚浇过水，今天通风很舒服。",
+    "周末打算去江边慢跑五公里，天气预报说放晴。",
+    "快递刚送到茶水间旁边的置物架啦。",
+    "工作室简报整理好了，空了随时翻翻看。",
+  ],
+  "resident:postman": [
+    "刚把新的工作室简报放到任务看板旁边了。",
+    "外面起风了，晚上回去记得多带件薄外套。",
+    "楼下那家面包店新出了海盐卷，下午茶可以冲！",
+    "今天步数已经破八千，效率拉满。",
+    "傍晚光线真好，落地窗那边拍照特别出片。",
+  ],
+});
+
+function pickModernFallbackLine(residentId, seed = 0) {
+  const pool = MODERN_FALLBACK_LINES[residentId] || MODERN_FALLBACK_LINES["resident:guild_maid"];
+  const idx = Math.abs(Math.floor(seed)) % pool.length;
+  return pool[idx];
+}
+
 function dayPhaseFromHour(h) {
   const hr = ((Number(h) || 10) % 24 + 24) % 24;
-  if (hr >= 5.0 && hr < 7.5) return "dawn";
-  if (hr >= 7.5 && hr < 16.5) return "day";
-  if (hr >= 16.5 && hr < 19.0) return "dusk";
-  if (hr >= 19.0 && hr < 21.5) return "evening";
+  if (hr >= 5.5 && hr < 8.5) return "dawn";
+  if (hr >= 8.5 && hr < 17.0) return "day";
+  if (hr >= 17.0 && hr < 19.5) return "dusk";
+  if (hr >= 19.5 && hr < 21.5) return "evening";
   return "night";
 }
 
@@ -452,12 +492,12 @@ function ensureOverlayStyles() {
 }
 .vega-o3d-overlay[data-tone="dark"],
 :root[data-theme="ink-dark"] .vega-o3d-overlay {
-  --o3d-bg: rgba(20, 26, 42, 0.86);
-  --o3d-bg-strong: rgba(24, 32, 52, 0.94);
-  --o3d-border: rgba(182, 206, 248, 0.20);
-  --o3d-text: #f1f5ff;
-  --o3d-muted: #9eb0d0;
-  --o3d-shadow: 0 14px 34px rgba(4, 8, 20, 0.52);
+  --o3d-bg: rgba(18, 25, 42, 0.90);
+  --o3d-bg-strong: rgba(24, 33, 54, 0.96);
+  --o3d-border: rgba(214, 226, 252, 0.25);
+  --o3d-text: #f5f7ff;
+  --o3d-muted: #b0c0de;
+  --o3d-shadow: 0 12px 30px rgba(4, 8, 20, 0.46), 0 0 0 1px rgba(255, 224, 178, 0.06);
 }
 .vega-o3d-bubble {
   position: absolute;
@@ -472,7 +512,7 @@ function ensureOverlayStyles() {
   backdrop-filter: blur(14px) saturate(1.45);
   -webkit-backdrop-filter: blur(14px) saturate(1.45);
   color: var(--o3d-text);
-  transform: translate(-50%, -100%);
+  transform: translate3d(-9999px, -9999px, 0) translate(-50%, -100%);
   will-change: transform, opacity;
   transition: opacity 0.2s ease;
   pointer-events: none;
@@ -519,18 +559,20 @@ function ensureOverlayStyles() {
   align-items: center;
   gap: 7px;
   opacity: 0;
-  transform: translate(-50%, -132%) scale(0.95);
-  transition: opacity 0.14s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  transform: translate3d(-9999px, -9999px, 0) translate(-50%, -132%);
+  will-change: transform, opacity;
+  transition: opacity 0.14s ease;
   white-space: nowrap;
 }
-.vega-o3d-hover.visible { opacity: 1; transform: translate(-50%, -140%) scale(1); }
+.vega-o3d-hover.visible { opacity: 1; }
 .vega-o3d-hover-title { font-size: 12px; font-weight: 700; }
 .vega-o3d-hover-sub { font-size: 11px; color: var(--o3d-muted); font-weight: 500; }
 .vega-o3d-badge {
   position: absolute;
   left: 0;
   top: 0;
-  transform: translate(-50%, -100%);
+  transform: translate3d(-9999px, -9999px, 0) translate(-50%, -100%);
+  will-change: transform;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -551,13 +593,6 @@ function ensureOverlayStyles() {
   pointer-events: auto;
   cursor: pointer;
 }
-.vega-o3d-badge.kind-quest {
-  background: linear-gradient(135deg, #f59e0b, #d97706);
-  color: #fffdf7;
-  border: 1px solid rgba(255, 248, 220, 0.55);
-  pointer-events: auto;
-  cursor: pointer;
-}
 .vega-o3d-badge.kind-idea {
   background: var(--o3d-bg-strong);
   color: #2563eb;
@@ -574,7 +609,8 @@ function ensureOverlayStyles() {
   left: 0;
   top: 0;
   z-index: 14;
-  transform: translate(-50%, -50%);
+  transform: translate3d(-9999px, -9999px, 0) translate(-50%, -50%);
+  will-change: transform;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -589,13 +625,13 @@ function ensureOverlayStyles() {
   cursor: pointer;
   pointer-events: auto;
   white-space: nowrap;
-  transition: transform 0.14s ease, background 0.14s ease;
+  transition: background 0.14s ease, filter 0.14s ease;
 }
-.vega-o3d-edge-arrow:hover { background: #b91c1c; transform: translate(-50%, -50%) scale(1.06); }
+.vega-o3d-edge-arrow:hover { background: #b91c1c; filter: brightness(1.06); }
 .vega-o3d-edge-chevron { display: inline-block; font-size: 11px; line-height: 1; }
 @keyframes vega-o3d-pulse {
-  0%, 100% { transform: translate(-50%, -100%) scale(1); }
-  50% { transform: translate(-50%, -106%) scale(1.06); }
+  0%, 100% { box-shadow: 0 6px 16px rgba(220, 38, 38, 0.32), 0 0 0 0 rgba(239, 68, 68, 0.42); filter: brightness(1); }
+  50% { box-shadow: 0 8px 22px rgba(220, 38, 38, 0.48), 0 0 0 5px rgba(239, 68, 68, 0.0); filter: brightness(1.09); }
 }
 @media (prefers-reduced-motion: reduce) {
   .vega-o3d-badge.kind-urgent { animation: none; }
@@ -808,6 +844,94 @@ function makeSunbeamTexture() {
   return new THREE.CanvasTexture(c);
 }
 
+/** Pre-baked delicate translucent pastel rainbow arc for `rainbow_clear` (baked ONCE!). */
+function makeRainbowArcTexture() {
+  const W = 512;
+  const H = 256;
+  const c = document.createElement("canvas");
+  c.width = W;
+  c.height = H;
+  const ctx = c.getContext("2d");
+  const cx = W * 0.5;
+  const cy = H * 1.06;
+  const rInner = H * 0.56;
+  const rOuter = H * 0.96;
+  const rg = ctx.createRadialGradient(cx, cy, rInner, cx, cy, rOuter);
+  rg.addColorStop(0.0, "rgba(196, 178, 255, 0.0)");
+  rg.addColorStop(0.12, "rgba(192, 174, 252, 0.34)");
+  rg.addColorStop(0.26, "rgba(154, 198, 255, 0.40)");
+  rg.addColorStop(0.40, "rgba(156, 232, 214, 0.42)");
+  rg.addColorStop(0.54, "rgba(252, 240, 162, 0.44)");
+  rg.addColorStop(0.68, "rgba(255, 202, 152, 0.42)");
+  rg.addColorStop(0.82, "rgba(255, 168, 186, 0.38)");
+  rg.addColorStop(1.0, "rgba(255, 168, 186, 0.0)");
+  ctx.fillStyle = rg;
+  ctx.fillRect(0, 0, W, H);
+  // Softly dissolve legs into horizon mist
+  ctx.globalCompositeOperation = "destination-in";
+  const vg = ctx.createLinearGradient(0, 0, 0, H);
+  vg.addColorStop(0.0, "rgba(255,255,255,0.92)");
+  vg.addColorStop(0.58, "rgba(255,255,255,0.78)");
+  vg.addColorStop(0.86, "rgba(255,255,255,0.22)");
+  vg.addColorStop(1.0, "rgba(255,255,255,0.0)");
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = "source-over";
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Pre-baked feathered horizontal mist bank veil for `overcast_mist` & `storm_fog` (baked ONCE!). */
+function makeMistVeilTexture() {
+  const W = 512;
+  const H = 128;
+  const c = document.createElement("canvas");
+  c.width = W;
+  c.height = H;
+  const ctx = c.getContext("2d");
+  const puffs = [
+    { x: 96, y: 66, rx: 112, ry: 44, a: 0.42 },
+    { x: 210, y: 58, rx: 140, ry: 50, a: 0.56 },
+    { x: 330, y: 68, rx: 132, ry: 46, a: 0.48 },
+    { x: 424, y: 62, rx: 98, ry: 38, a: 0.36 },
+  ];
+  for (const p of puffs) {
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.scale(p.rx / p.ry, 1);
+    const rg = ctx.createRadialGradient(0, 0, 2, 0, 0, p.ry);
+    rg.addColorStop(0.0, `rgba(255,255,255,${p.a})`);
+    rg.addColorStop(0.55, `rgba(255,255,255,${(p.a * 0.45).toFixed(3)})`);
+    rg.addColorStop(1.0, "rgba(255,255,255,0.0)");
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.arc(0, 0, p.ry, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Pre-baked ultra-soft angled cloud shadow sweep band for `partly_cloudy` (baked ONCE!). */
+function makeCloudShadowTexture() {
+  const W = 256;
+  const H = 128;
+  const c = document.createElement("canvas");
+  c.width = W;
+  c.height = H;
+  const ctx = c.getContext("2d");
+  const rg = ctx.createRadialGradient(W * 0.5, H * 0.5, 8, W * 0.5, H * 0.5, W * 0.48);
+  rg.addColorStop(0.0, "rgba(38, 56, 86, 0.55)");
+  rg.addColorStop(0.55, "rgba(38, 56, 86, 0.22)");
+  rg.addColorStop(1.0, "rgba(38, 56, 86, 0.0)");
+  ctx.fillStyle = rg;
+  ctx.fillRect(0, 0, W, H);
+  return new THREE.CanvasTexture(c);
+}
+
 function makeSkylineWindowsTexture(seed = 331) {
   const c = document.createElement("canvas");
   c.width = 256;
@@ -960,7 +1084,7 @@ function createStarWhiteboardCanvas(accentHex = "#2860e1") {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 8;
 
-  function redraw(stars = [], groupLabel = "织星群星星图") {
+  function redraw(stars = [], groupLabel = "工作室群星图") {
     const bg = ctx.createLinearGradient(0, 0, W, H);
     bg.addColorStop(0, "#f5f8fc");
     bg.addColorStop(1, "#e8eff7");
@@ -1273,45 +1397,45 @@ function createMonitorAtlas(slotCount = 12) {
 }
 
 // ============================================================================
-// 6. Continuous 5-Phase 2-Hour Lighting Table
+// 6. Continuous 5-Phase Real-World Lighting Table (Warm Inviting Night/Evening)
 // ============================================================================
 
 const LIGHTING_KEYFRAMES = [
   {
     h: 0.0,
-    skyTop: "#060b17", skyMid: "#0e172e", skyBot: "#080d1b", skyGlow: "#2c4a8a", glowStr: 0.20, starAlpha: 0.94,
-    sunPos: [-12, 14, -10], sunColor: "#5b82d6", sunInt: 0.34,
-    hemiSky: "#213463", hemiGround: "#111624", hemiInt: 0.26,
-    fillColor: "#33508a", fillInt: 0.11,
-    envInt: 0.15, exposure: 1.06, beamColor: "#7ca6ff", beamOp: 0.08,
-    skylineColor: "#121c33", skylineOp: 0.80, skylineWinEmissive: 1.38,
-    pendantInt: 5.2, pendantGlow: 2.55, pendantHalo: 0.56,
-    deskLampActive: 3.8, deskLampIdle: 0.72, deskConeOp: 0.26, deskPoolOp: 0.42,
-    confInt: 3.1, floorLampInt: 4.0, floorHalo: 0.52, signEmissive: 1.50, wbEmissive: 0.40,
+    skyTop: "#0b1428", skyMid: "#162442", skyBot: "#101a30", skyGlow: "#4665a8", glowStr: 0.26, starAlpha: 0.94,
+    sunPos: [-12, 14, -10], sunColor: "#8caef0", sunInt: 0.56,
+    hemiSky: "#4c6296", hemiGround: "#523c2a", hemiInt: 0.54,
+    fillColor: "#ffd4a3", fillInt: 0.28,
+    envInt: 0.29, exposure: 1.12, beamColor: "#8db2f8", beamOp: 0.09,
+    skylineColor: "#1a2847", skylineOp: 0.84, skylineWinEmissive: 1.62,
+    pendantInt: 6.2, pendantGlow: 2.95, pendantHalo: 0.66,
+    deskLampActive: 4.5, deskLampIdle: 1.18, deskConeOp: 0.32, deskPoolOp: 0.50,
+    confInt: 3.5, floorLampInt: 4.8, floorHalo: 0.60, signEmissive: 1.68, wbEmissive: 0.46,
   },
   {
     h: 4.5,
-    skyTop: "#0b1326", skyMid: "#192342", skyBot: "#121629", skyGlow: "#425994", glowStr: 0.24, starAlpha: 0.72,
-    sunPos: [-13, 12, -8], sunColor: "#7290d8", sunInt: 0.42,
-    hemiSky: "#2c3f70", hemiGround: "#181d2c", hemiInt: 0.30,
-    fillColor: "#405a94", fillInt: 0.12,
-    envInt: 0.18, exposure: 1.05, beamColor: "#9eb8ff", beamOp: 0.10,
-    skylineColor: "#1b2640", skylineOp: 0.74, skylineWinEmissive: 1.15,
-    pendantInt: 4.3, pendantGlow: 2.20, pendantHalo: 0.46,
-    deskLampActive: 3.2, deskLampIdle: 0.60, deskConeOp: 0.22, deskPoolOp: 0.34,
-    confInt: 2.5, floorLampInt: 3.4, floorHalo: 0.42, signEmissive: 1.28, wbEmissive: 0.34,
+    skyTop: "#101b34", skyMid: "#1e2c50", skyBot: "#151d34", skyGlow: "#556ea8", glowStr: 0.28, starAlpha: 0.74,
+    sunPos: [-13, 12, -8], sunColor: "#93aee8", sunInt: 0.62,
+    hemiSky: "#52669a", hemiGround: "#56402e", hemiInt: 0.56,
+    fillColor: "#ffd6ab", fillInt: 0.28,
+    envInt: 0.30, exposure: 1.12, beamColor: "#a2bcff", beamOp: 0.11,
+    skylineColor: "#202e4e", skylineOp: 0.78, skylineWinEmissive: 1.38,
+    pendantInt: 5.5, pendantGlow: 2.65, pendantHalo: 0.58,
+    deskLampActive: 4.1, deskLampIdle: 1.08, deskConeOp: 0.28, deskPoolOp: 0.44,
+    confInt: 3.1, floorLampInt: 4.3, floorHalo: 0.52, signEmissive: 1.48, wbEmissive: 0.42,
   },
   {
-    h: 6.2,
-    skyTop: "#a6bfd9", skyMid: "#f0d4c8", skyBot: "#e0c8b8", skyGlow: "#ffcca3", glowStr: 0.48, starAlpha: 0.12,
-    sunPos: [-16, 10.5, -5.5], sunColor: "#ffd1a8", sunInt: 1.95,
-    hemiSky: "#f4dce0", hemiGround: "#cfa98e", hemiInt: 0.74,
+    h: 6.5,
+    skyTop: "#a6bfd9", skyMid: "#f0d4c8", skyBot: "#e0c8b8", skyGlow: "#ffcca3", glowStr: 0.48, starAlpha: 0.10,
+    sunPos: [-16, 10.5, -5.5], sunColor: "#ffd1a8", sunInt: 1.98,
+    hemiSky: "#f4dce0", hemiGround: "#cfa98e", hemiInt: 0.76,
     fillColor: "#e6d8f5", fillInt: 0.34,
-    envInt: 0.42, exposure: 1.05, beamColor: "#ffe0be", beamOp: 0.30,
-    skylineColor: "#c8bbc6", skylineOp: 0.28, skylineWinEmissive: 0.22,
-    pendantInt: 1.15, pendantGlow: 0.78, pendantHalo: 0.14,
-    deskLampActive: 1.05, deskLampIdle: 0.18, deskConeOp: 0.07, deskPoolOp: 0.12,
-    confInt: 0.85, floorLampInt: 0.95, floorHalo: 0.14, signEmissive: 0.52, wbEmissive: 0.16,
+    envInt: 0.43, exposure: 1.06, beamColor: "#ffe0be", beamOp: 0.30,
+    skylineColor: "#c8bbc6", skylineOp: 0.28, skylineWinEmissive: 0.24,
+    pendantInt: 1.25, pendantGlow: 0.84, pendantHalo: 0.16,
+    deskLampActive: 1.15, deskLampIdle: 0.22, deskConeOp: 0.08, deskPoolOp: 0.14,
+    confInt: 0.90, floorLampInt: 1.05, floorHalo: 0.16, signEmissive: 0.56, wbEmissive: 0.18,
   },
   {
     h: 9.5,
@@ -1338,52 +1462,52 @@ const LIGHTING_KEYFRAMES = [
     confInt: 0.30, floorLampInt: 0.38, floorHalo: 0.08, signEmissive: 0.36, wbEmissive: 0.10,
   },
   {
-    h: 17.8,
-    skyTop: "#2b213c", skyMid: "#64404e", skyBot: "#2c1f2e", skyGlow: "#ff9666", glowStr: 0.52, starAlpha: 0.28,
-    sunPos: [-18, 6.2, 5.5], sunColor: "#ff9a60", sunInt: 1.25,
-    hemiSky: "#74639a", hemiGround: "#3e2d28", hemiInt: 0.44,
-    fillColor: "#7b6da8", fillInt: 0.16,
-    envInt: 0.24, exposure: 1.02, beamColor: "#ffa670", beamOp: 0.20,
-    skylineColor: "#372d48", skylineOp: 0.68, skylineWinEmissive: 0.80,
-    pendantInt: 3.10, pendantGlow: 1.75, pendantHalo: 0.36,
-    deskLampActive: 2.60, deskLampIdle: 0.45, deskConeOp: 0.17, deskPoolOp: 0.28,
-    confInt: 2.15, floorLampInt: 2.60, floorHalo: 0.34, signEmissive: 0.95, wbEmissive: 0.24,
+    h: 18.0,
+    skyTop: "#2f2442", skyMid: "#6b4554", skyBot: "#322436", skyGlow: "#ff9b6a", glowStr: 0.54, starAlpha: 0.26,
+    sunPos: [-18, 6.2, 5.5], sunColor: "#ffa26a", sunInt: 1.32,
+    hemiSky: "#826ea6", hemiGround: "#543b2f", hemiInt: 0.58,
+    fillColor: "#ffc89c", fillInt: 0.26,
+    envInt: 0.32, exposure: 1.07, beamColor: "#ffae78", beamOp: 0.22,
+    skylineColor: "#3c314e", skylineOp: 0.68, skylineWinEmissive: 0.92,
+    pendantInt: 3.60, pendantGlow: 1.98, pendantHalo: 0.42,
+    deskLampActive: 3.00, deskLampIdle: 0.62, deskConeOp: 0.20, deskPoolOp: 0.34,
+    confInt: 2.40, floorLampInt: 3.00, floorHalo: 0.40, signEmissive: 1.12, wbEmissive: 0.30,
   },
   {
-    h: 20.2,
-    skyTop: "#131932", skyMid: "#262849", skyBot: "#14162b", skyGlow: "#6f5c96", glowStr: 0.30, starAlpha: 0.68,
-    sunPos: [-14, 11, -5], sunColor: "#7c89c8", sunInt: 0.58,
-    hemiSky: "#3b477c", hemiGround: "#1d1c2e", hemiInt: 0.32,
-    fillColor: "#4b5a94", fillInt: 0.12,
-    envInt: 0.18, exposure: 1.04, beamColor: "#9ab4f2", beamOp: 0.12,
-    skylineColor: "#1d2440", skylineOp: 0.76, skylineWinEmissive: 1.18,
-    pendantInt: 4.40, pendantGlow: 2.25, pendantHalo: 0.48,
-    deskLampActive: 3.45, deskLampIdle: 0.65, deskConeOp: 0.22, deskPoolOp: 0.36,
-    confInt: 2.70, floorLampInt: 3.65, floorHalo: 0.44, signEmissive: 1.32, wbEmissive: 0.34,
+    h: 20.3,
+    skyTop: "#172040", skyMid: "#2f335c", skyBot: "#1c203b", skyGlow: "#8c6ca8", glowStr: 0.34, starAlpha: 0.68,
+    sunPos: [-14, 11, -5], sunColor: "#9ea6e0", sunInt: 0.72,
+    hemiSky: "#5a669e", hemiGround: "#57402e", hemiInt: 0.58,
+    fillColor: "#ffd09e", fillInt: 0.30,
+    envInt: 0.32, exposure: 1.11, beamColor: "#9eb6f4", beamOp: 0.12,
+    skylineColor: "#232c4c", skylineOp: 0.78, skylineWinEmissive: 1.44,
+    pendantInt: 5.40, pendantGlow: 2.65, pendantHalo: 0.58,
+    deskLampActive: 4.10, deskLampIdle: 1.02, deskConeOp: 0.28, deskPoolOp: 0.45,
+    confInt: 3.20, floorLampInt: 4.30, floorHalo: 0.54, signEmissive: 1.52, wbEmissive: 0.42,
   },
   {
-    h: 22.5,
-    skyTop: "#060b17", skyMid: "#0e172e", skyBot: "#080d1b", skyGlow: "#2c4a8a", glowStr: 0.20, starAlpha: 0.94,
-    sunPos: [-12, 14, -10], sunColor: "#5b82d6", sunInt: 0.34,
-    hemiSky: "#213463", hemiGround: "#111624", hemiInt: 0.26,
-    fillColor: "#33508a", fillInt: 0.11,
-    envInt: 0.15, exposure: 1.06, beamColor: "#7ca6ff", beamOp: 0.08,
-    skylineColor: "#121c33", skylineOp: 0.80, skylineWinEmissive: 1.38,
-    pendantInt: 5.2, pendantGlow: 2.55, pendantHalo: 0.56,
-    deskLampActive: 3.8, deskLampIdle: 0.72, deskConeOp: 0.26, deskPoolOp: 0.42,
-    confInt: 3.1, floorLampInt: 4.0, floorHalo: 0.52, signEmissive: 1.50, wbEmissive: 0.40,
+    h: 22.3,
+    skyTop: "#0b1428", skyMid: "#162442", skyBot: "#101a30", skyGlow: "#4665a8", glowStr: 0.26, starAlpha: 0.94,
+    sunPos: [-12, 14, -10], sunColor: "#8caef0", sunInt: 0.56,
+    hemiSky: "#4c6296", hemiGround: "#523c2a", hemiInt: 0.54,
+    fillColor: "#ffd4a3", fillInt: 0.28,
+    envInt: 0.29, exposure: 1.12, beamColor: "#8db2f8", beamOp: 0.09,
+    skylineColor: "#1a2847", skylineOp: 0.84, skylineWinEmissive: 1.62,
+    pendantInt: 6.2, pendantGlow: 2.95, pendantHalo: 0.66,
+    deskLampActive: 4.5, deskLampIdle: 1.18, deskConeOp: 0.32, deskPoolOp: 0.50,
+    confInt: 3.5, floorLampInt: 4.8, floorHalo: 0.60, signEmissive: 1.68, wbEmissive: 0.46,
   },
   {
     h: 24.0,
-    skyTop: "#060b17", skyMid: "#0e172e", skyBot: "#080d1b", skyGlow: "#2c4a8a", glowStr: 0.20, starAlpha: 0.94,
-    sunPos: [-12, 14, -10], sunColor: "#5b82d6", sunInt: 0.34,
-    hemiSky: "#213463", hemiGround: "#111624", hemiInt: 0.26,
-    fillColor: "#33508a", fillInt: 0.11,
-    envInt: 0.15, exposure: 1.06, beamColor: "#7ca6ff", beamOp: 0.08,
-    skylineColor: "#121c33", skylineOp: 0.80, skylineWinEmissive: 1.38,
-    pendantInt: 5.2, pendantGlow: 2.55, pendantHalo: 0.56,
-    deskLampActive: 3.8, deskLampIdle: 0.72, deskConeOp: 0.26, deskPoolOp: 0.42,
-    confInt: 3.1, floorLampInt: 4.0, floorHalo: 0.52, signEmissive: 1.50, wbEmissive: 0.40,
+    skyTop: "#0b1428", skyMid: "#162442", skyBot: "#101a30", skyGlow: "#4665a8", glowStr: 0.26, starAlpha: 0.94,
+    sunPos: [-12, 14, -10], sunColor: "#8caef0", sunInt: 0.56,
+    hemiSky: "#4c6296", hemiGround: "#523c2a", hemiInt: 0.54,
+    fillColor: "#ffd4a3", fillInt: 0.28,
+    envInt: 0.29, exposure: 1.12, beamColor: "#8db2f8", beamOp: 0.09,
+    skylineColor: "#1a2847", skylineOp: 0.84, skylineWinEmissive: 1.62,
+    pendantInt: 6.2, pendantGlow: 2.95, pendantHalo: 0.66,
+    deskLampActive: 4.5, deskLampIdle: 1.18, deskConeOp: 0.32, deskPoolOp: 0.50,
+    confInt: 3.5, floorLampInt: 4.8, floorHalo: 0.60, signEmissive: 1.68, wbEmissive: 0.46,
   },
 ];
 
@@ -1447,8 +1571,8 @@ function sampleLightingTarget(townHour, weather, themeColors, out, darkUi = fals
   out.wbEmissive = lerp(a.wbEmissive, b.wbEmissive, s);
 
   if (themeColors) {
-    const isNight = hr < 5.5 || hr >= 20.5;
-    const isDusk = hr >= 17.0 && hr < 20.5;
+    const isNight = hr < 5.5 || hr >= 21.5;
+    const isDusk = hr >= 17.0 && hr < 21.5;
     const themeSkyHex = isNight
       ? themeColors.backdropNight
       : isDusk
@@ -1456,94 +1580,206 @@ function sampleLightingTarget(townHour, weather, themeColors, out, darkUi = fals
         : themeColors.backdropDay;
     if (themeSkyHex) {
       _cTheme.set(themeSkyHex);
-      out.skyMid.lerp(_cTheme, isNight ? 0.25 : 0.34);
-      out.skyBot.lerp(_cTheme, 0.22);
+      out.skyMid.lerp(_cTheme, isNight ? 0.22 : 0.34);
+      out.skyBot.lerp(_cTheme, 0.20);
     }
   }
 
-  if (weather === "cloudy" || weather === "drizzle") {
-    out.skyTop.lerp(_cTheme.set("#8b9db5"), 0.32);
-    out.skyMid.lerp(_cTheme.set("#b5c2d1"), 0.28);
-    out.sunInt *= 0.68;
-    out.beamOp *= 0.25;
-    out.starAlpha *= 0.25;
-    out.pendantInt += 0.65;
-    out.deskLampActive += 0.55;
-    out.deskPoolOp = Math.min(0.46, out.deskPoolOp + 0.08);
-  } else if (weather === "rain" || weather === "thunder") {
-    out.skyTop.lerp(_cTheme.set("#364663"), 0.55);
-    out.skyMid.lerp(_cTheme.set("#52637f"), 0.50);
-    out.skyBot.lerp(_cTheme.set("#3a465c"), 0.45);
-    out.sunInt *= 0.46;
-    out.beamOp *= 0.08;
-    out.starAlpha = 0;
-    out.pendantInt = Math.max(out.pendantInt, 2.4);
-    out.pendantGlow = Math.max(out.pendantGlow, 1.35);
-    out.deskLampActive = Math.max(out.deskLampActive, 2.0);
-    out.deskPoolOp = Math.max(out.deskPoolOp, 0.22);
-    out.floorLampInt = Math.max(out.floorLampInt, 2.0);
-    out.confInt = Math.max(out.confInt, 1.5);
-  } else if (weather === "storm_fog") {
-    out.skyTop.lerp(_cTheme.set("#4a4966"), 0.62);
-    out.skyMid.lerp(_cTheme.set("#72738c"), 0.58);
-    out.skyBot.lerp(_cTheme.set("#575870"), 0.55);
-    out.sunInt *= 0.42;
-    out.beamOp *= 0.05;
-    out.starAlpha = 0;
-    out.pendantInt = Math.max(out.pendantInt, 2.85);
-    out.pendantGlow = Math.max(out.pendantGlow, 1.60);
-    out.deskLampActive = Math.max(out.deskLampActive, 2.35);
-    out.deskPoolOp = Math.max(out.deskPoolOp, 0.28);
-    out.floorLampInt = Math.max(out.floorLampInt, 2.4);
-    out.confInt = Math.max(out.confInt, 1.85);
-  } else if (weather === "sparkle_sun") {
-    out.sunInt *= 1.08;
-    out.beamOp = Math.min(0.44, out.beamOp * 1.2);
+  // Keep dark skies atmospheric at night instead of washing them flat bright grey
+  const dayFactor = 1 - clamp(out.starAlpha, 0, 1) * 0.72;
+
+  switch (weather) {
+    case "sparkle_sun":
+      out.sunInt *= 1.12;
+      out.beamColor.lerp(_cTheme.set("#fff8dc"), 0.25 * dayFactor);
+      out.beamOp = Math.min(0.48, out.beamOp * 1.32);
+      out.glowStr = Math.min(0.65, out.glowStr * 1.16);
+      break;
+    case "sun":
+      out.sunInt *= 1.03;
+      out.beamOp = Math.min(0.38, out.beamOp * 1.06);
+      break;
+    case "partly_cloudy":
+      out.skyTop.lerp(_cTheme.set("#b6cbe2"), 0.16 * dayFactor);
+      out.skyMid.lerp(_cTheme.set("#e2e8f0"), 0.14 * dayFactor);
+      out.sunInt *= 0.90;
+      out.beamOp *= 0.72;
+      out.starAlpha *= 0.70;
+      break;
+    case "breeze":
+      out.skyTop.lerp(_cTheme.set("#a2cff2"), 0.18 * dayFactor);
+      out.sunInt *= 1.02;
+      break;
+    case "cloudy":
+      out.skyTop.lerp(_cTheme.set("#869bb4"), 0.38 * dayFactor);
+      out.skyMid.lerp(_cTheme.set("#b1c0d1"), 0.34 * dayFactor);
+      out.skyBot.lerp(_cTheme.set("#9fb0c4"), 0.24 * dayFactor);
+      out.sunInt *= lerp(0.84, 0.68, dayFactor);
+      out.beamOp *= 0.18;
+      out.starAlpha *= 0.24;
+      out.pendantInt = Math.max(out.pendantInt, out.pendantInt + 0.85 * dayFactor);
+      out.deskLampActive = Math.max(out.deskLampActive, out.deskLampActive + 0.65 * dayFactor);
+      out.deskPoolOp = Math.min(0.52, out.deskPoolOp + 0.08 * dayFactor);
+      break;
+    case "overcast_mist":
+      out.skyTop.lerp(_cTheme.set(dayFactor > 0.5 ? "#b4c6cf" : "#223044"), 0.46);
+      out.skyMid.lerp(_cTheme.set(dayFactor > 0.5 ? "#d5e0e5" : "#2e3f56"), 0.48);
+      out.skyBot.lerp(_cTheme.set(dayFactor > 0.5 ? "#c4d2d8" : "#26354a"), 0.40);
+      out.sunInt *= lerp(0.86, 0.64, dayFactor);
+      out.beamOp *= 0.16;
+      out.starAlpha *= 0.18;
+      out.pendantInt = Math.max(out.pendantInt, 1.95);
+      out.pendantGlow = Math.max(out.pendantGlow, 1.15);
+      out.deskLampActive = Math.max(out.deskLampActive, 1.65);
+      out.deskPoolOp = Math.max(out.deskPoolOp, 0.18);
+      out.floorLampInt = Math.max(out.floorLampInt, 1.65);
+      break;
+    case "drizzle":
+      out.skyTop.lerp(_cTheme.set(dayFactor > 0.5 ? "#7086a4" : "#16243d"), 0.42);
+      out.skyMid.lerp(_cTheme.set(dayFactor > 0.5 ? "#98abc2" : "#223452"), 0.38);
+      out.sunInt *= lerp(0.86, 0.62, dayFactor);
+      out.beamOp *= 0.14;
+      out.starAlpha *= 0.14;
+      out.pendantInt = Math.max(out.pendantInt, 2.05);
+      out.pendantGlow = Math.max(out.pendantGlow, 1.18);
+      out.deskLampActive = Math.max(out.deskLampActive, 1.75);
+      out.deskPoolOp = Math.max(out.deskPoolOp, 0.20);
+      break;
+    case "rain":
+      out.skyTop.lerp(_cTheme.set(dayFactor > 0.5 ? "#384b6b" : "#0e1930"), 0.56);
+      out.skyMid.lerp(_cTheme.set(dayFactor > 0.5 ? "#506586" : "#192a48"), 0.50);
+      out.skyBot.lerp(_cTheme.set(dayFactor > 0.5 ? "#3a4a64" : "#121f38"), 0.44);
+      out.sunInt *= lerp(0.84, 0.48, dayFactor);
+      out.fillColor.lerp(_cTheme.set("#ffd6a8"), 0.22);
+      out.beamOp *= 0.08;
+      out.starAlpha = 0;
+      out.pendantInt = Math.max(out.pendantInt, 3.3);
+      out.pendantGlow = Math.max(out.pendantGlow, 1.72);
+      out.pendantHalo = Math.max(out.pendantHalo, 0.36);
+      out.deskLampActive = Math.max(out.deskLampActive, 2.65);
+      out.deskConeOp = Math.max(out.deskConeOp, 0.16);
+      out.deskPoolOp = Math.max(out.deskPoolOp, 0.28);
+      out.floorLampInt = Math.max(out.floorLampInt, 2.7);
+      out.floorHalo = Math.max(out.floorHalo, 0.34);
+      out.confInt = Math.max(out.confInt, 1.9);
+      break;
+    case "thunder":
+      out.skyTop.lerp(_cTheme.set(dayFactor > 0.5 ? "#24304c" : "#0a1124"), 0.66);
+      out.skyMid.lerp(_cTheme.set(dayFactor > 0.5 ? "#3a4a68" : "#141f38"), 0.58);
+      out.skyBot.lerp(_cTheme.set(dayFactor > 0.5 ? "#2a354e" : "#0f172b"), 0.54);
+      out.sunInt *= lerp(0.80, 0.42, dayFactor);
+      out.fillColor.lerp(_cTheme.set("#ffd29c"), 0.28);
+      out.beamOp *= 0.04;
+      out.starAlpha = 0;
+      out.pendantInt = Math.max(out.pendantInt, 4.1);
+      out.pendantGlow = Math.max(out.pendantGlow, 2.10);
+      out.pendantHalo = Math.max(out.pendantHalo, 0.44);
+      out.deskLampActive = Math.max(out.deskLampActive, 3.2);
+      out.deskConeOp = Math.max(out.deskConeOp, 0.21);
+      out.deskPoolOp = Math.max(out.deskPoolOp, 0.34);
+      out.floorLampInt = Math.max(out.floorLampInt, 3.3);
+      out.floorHalo = Math.max(out.floorHalo, 0.40);
+      out.confInt = Math.max(out.confInt, 2.3);
+      break;
+    case "snow":
+      out.skyTop.lerp(_cTheme.set(dayFactor > 0.5 ? "#b0c7e2" : "#182848"), 0.44);
+      out.skyMid.lerp(_cTheme.set(dayFactor > 0.5 ? "#dfe9f5" : "#273b60"), 0.42);
+      out.skyBot.lerp(_cTheme.set(dayFactor > 0.5 ? "#cedbeb" : "#1f3052"), 0.36);
+      out.sunInt *= lerp(0.92, 0.78, dayFactor);
+      out.hemiGround.lerp(_cTheme.set("#f2cfb0"), 0.24);
+      out.fillColor.lerp(_cTheme.set("#ffdbb0"), 0.30);
+      out.beamOp *= 0.22;
+      out.starAlpha *= 0.36;
+      out.pendantInt = Math.max(out.pendantInt, 3.4);
+      out.pendantGlow = Math.max(out.pendantGlow, 1.82);
+      out.pendantHalo = Math.max(out.pendantHalo, 0.38);
+      out.deskLampActive = Math.max(out.deskLampActive, 2.7);
+      out.deskConeOp = Math.max(out.deskConeOp, 0.16);
+      out.deskPoolOp = Math.max(out.deskPoolOp, 0.28);
+      out.floorLampInt = Math.max(out.floorLampInt, 2.9);
+      out.floorHalo = Math.max(out.floorHalo, 0.36);
+      break;
+    case "sakura_wind":
+      out.skyTop.lerp(_cTheme.set("#b4d2f0"), 0.18 * dayFactor);
+      out.skyMid.lerp(_cTheme.set("#f9e2ea"), 0.28 * dayFactor);
+      out.skyGlow.lerp(_cTheme.set("#ffd0df"), 0.32 * dayFactor);
+      out.beamColor.lerp(_cTheme.set("#fff0f4"), 0.30 * dayFactor);
+      out.sunInt *= 1.04;
+      out.beamOp = Math.min(0.42, out.beamOp * 1.10);
+      break;
+    case "rainbow_clear":
+      out.skyTop.lerp(_cTheme.set("#8ec2f4"), 0.28 * dayFactor);
+      out.skyMid.lerp(_cTheme.set("#e6f3fc"), 0.26 * dayFactor);
+      out.skyGlow.lerp(_cTheme.set("#fff6de"), 0.24 * dayFactor);
+      out.sunInt *= 1.10;
+      out.beamOp = Math.min(0.46, out.beamOp * 1.24);
+      break;
+    case "storm_fog":
+      out.skyTop.lerp(_cTheme.set(dayFactor > 0.5 ? "#4b446a" : "#1c1830"), 0.62);
+      out.skyMid.lerp(_cTheme.set(dayFactor > 0.5 ? "#726c8f" : "#2d2846"), 0.58);
+      out.skyBot.lerp(_cTheme.set(dayFactor > 0.5 ? "#575272" : "#221e38"), 0.54);
+      out.sunInt *= lerp(0.78, 0.44, dayFactor);
+      out.beamOp *= 0.05;
+      out.starAlpha = 0;
+      out.pendantInt = Math.max(out.pendantInt, 3.6);
+      out.pendantGlow = Math.max(out.pendantGlow, 1.92);
+      out.pendantHalo = Math.max(out.pendantHalo, 0.38);
+      out.deskLampActive = Math.max(out.deskLampActive, 2.85);
+      out.deskConeOp = Math.max(out.deskConeOp, 0.18);
+      out.deskPoolOp = Math.max(out.deskPoolOp, 0.32);
+      out.floorLampInt = Math.max(out.floorLampInt, 3.0);
+      out.floorHalo = Math.max(out.floorHalo, 0.36);
+      out.confInt = Math.max(out.confInt, 2.2);
+      break;
+    default:
+      break;
   }
 
-  // Harmonize daytime/bright scenes with Vega Starlight (`ink-dark`) UI into a sleek moody studio palette
+  // Harmonize daytime/bright scenes with Vega Starlight (`ink-dark`) UI into a warm inviting moody studio palette
   if (darkUi) {
     const nightAlready = clamp(out.starAlpha, 0, 1);
-    const blend = lerp(0.86, 0.25, nightAlready);
-    out.skyTop.lerp(_cA.set("#080d1b"), blend);
-    out.skyMid.lerp(_cA.set("#11192f"), blend);
-    out.skyBot.lerp(_cA.set("#0c1223"), blend);
+    const blend = lerp(0.82, 0.22, nightAlready);
+    out.skyTop.lerp(_cA.set("#0a1224"), blend);
+    out.skyMid.lerp(_cA.set("#15203b"), blend);
+    out.skyBot.lerp(_cA.set("#0f172b"), blend);
     if (themeColors?.backdropNight) {
-      out.skyMid.lerp(_cTheme.set(themeColors.backdropNight), 0.28);
-      out.skyBot.lerp(_cTheme, 0.22);
+      out.skyMid.lerp(_cTheme.set(themeColors.backdropNight), 0.24);
+      out.skyBot.lerp(_cTheme, 0.18);
     }
-    out.skyGlow.lerp(_cA.set("#365494"), blend);
-    out.glowStr = Math.min(out.glowStr, 0.24);
-    out.starAlpha = Math.max(out.starAlpha, 0.78);
+    out.skyGlow.lerp(_cA.set("#4462a6"), blend);
+    out.glowStr = Math.min(out.glowStr, 0.28);
+    if (weather !== "rain" && weather !== "thunder" && weather !== "storm_fog") {
+      out.starAlpha = Math.max(out.starAlpha, weather === "cloudy" || weather === "overcast_mist" ? 0.24 : 0.78);
+    }
 
-    out.sunColor.lerp(_cA.set("#7298e0"), blend);
-    out.sunInt = Math.min(out.sunInt, lerp(0.48, 0.34, nightAlready));
-    out.hemiSky.lerp(_cA.set("#283b6d"), blend);
-    out.hemiGround.lerp(_cA.set("#14192b"), blend);
-    out.hemiInt = Math.min(out.hemiInt, lerp(0.35, 0.26, nightAlready));
-    out.fillColor.lerp(_cA.set("#3a548f"), blend);
-    out.fillInt = Math.min(out.fillInt, lerp(0.16, 0.11, nightAlready));
-    out.envInt = Math.min(out.envInt, lerp(0.21, 0.15, nightAlready));
-    out.exposure = Math.min(out.exposure, 0.96);
-    out.beamColor.lerp(_cA.set("#7ca6ff"), blend);
-    out.beamOp = Math.min(out.beamOp, 0.08);
-    out.skylineColor.lerp(_cA.set("#121c33"), blend);
-    out.skylineOp = Math.max(out.skylineOp, 0.80);
-    out.skylineWinEmissive = Math.max(out.skylineWinEmissive, 1.32);
+    out.sunColor.lerp(_cA.set("#84a8ea"), blend);
+    out.sunInt = Math.min(out.sunInt, lerp(0.64, 0.54, nightAlready));
+    out.hemiSky.lerp(_cA.set("#42588c"), blend);
+    out.hemiGround.lerp(_cA.set("#4c3929"), blend);
+    out.hemiInt = clamp(lerp(out.hemiInt, 0.52, blend * 0.85), 0.46, 0.62);
+    out.fillColor.lerp(_cA.set("#f2c89c"), blend * 0.75);
+    out.fillInt = clamp(Math.max(out.fillInt, 0.24), 0.22, 0.32);
+    out.envInt = clamp(lerp(out.envInt, 0.27, blend * 0.85), 0.24, 0.34);
+    out.exposure = Math.min(Math.max(out.exposure, 1.04), 1.09);
+    out.beamColor.lerp(_cA.set("#88b0fc"), blend);
+    out.beamOp = Math.min(out.beamOp, 0.10);
+    out.skylineColor.lerp(_cA.set("#192642"), blend);
+    out.skylineOp = Math.max(out.skylineOp, 0.82);
+    out.skylineWinEmissive = Math.max(out.skylineWinEmissive, 1.54);
 
-    // Warm inviting interior practical lamps so workstations, espresso bar & lounge glow cleanly
-    out.pendantInt = Math.max(out.pendantInt, 4.8);
-    out.pendantGlow = Math.max(out.pendantGlow, 2.35);
-    out.pendantHalo = Math.max(out.pendantHalo, 0.50);
-    out.deskLampActive = Math.max(out.deskLampActive, 3.6);
-    out.deskLampIdle = Math.max(out.deskLampIdle, 0.78);
-    out.deskConeOp = Math.max(out.deskConeOp, 0.24);
-    out.deskPoolOp = Math.max(out.deskPoolOp, 0.40);
-    out.confInt = Math.max(out.confInt, 2.9);
-    out.floorLampInt = Math.max(out.floorLampInt, 3.8);
-    out.floorHalo = Math.max(out.floorHalo, 0.48);
-    out.signEmissive = Math.max(out.signEmissive, 1.45);
-    out.wbEmissive = Math.max(out.wbEmissive, 0.36);
+    // Warm inviting interior practical lamps so workstations, espresso bar & lounge glow clearly
+    out.pendantInt = Math.max(out.pendantInt, 5.8);
+    out.pendantGlow = Math.max(out.pendantGlow, 2.75);
+    out.pendantHalo = Math.max(out.pendantHalo, 0.60);
+    out.deskLampActive = Math.max(out.deskLampActive, 4.3);
+    out.deskLampIdle = Math.max(out.deskLampIdle, 1.08);
+    out.deskConeOp = Math.max(out.deskConeOp, 0.29);
+    out.deskPoolOp = Math.max(out.deskPoolOp, 0.46);
+    out.confInt = Math.max(out.confInt, 3.3);
+    out.floorLampInt = Math.max(out.floorLampInt, 4.5);
+    out.floorHalo = Math.max(out.floorHalo, 0.56);
+    out.signEmissive = Math.max(out.signEmissive, 1.60);
+    out.wbEmissive = Math.max(out.wbEmissive, 0.44);
   }
   return out;
 }
@@ -2246,6 +2482,7 @@ function buildOfficeRoom(layout, ctxAssets) {
     clouds: [],
     cloudInst: null,
     cloudMat: null,
+    plantSwayBuckets: [],
   };
   const holoRefs = { group: null, ring: null, mats: [], baseY: 1.14 };
   const espressoSteamOrigin = new THREE.Vector3(4.5, 1.48, -2.5);
@@ -2429,9 +2666,14 @@ function buildOfficeRoom(layout, ctxAssets) {
     }));
     const cloudGeo = bag.geo(new THREE.SphereGeometry(1.4, 10, 8));
     const cloudSpecs = [
-      { x: -16, y: 7.5, z: -22, sx: 2.2, sy: 0.65, sz: 0.9, speed: 0.14 },
-      { x: -2, y: 8.8, z: -26, sx: 2.8, sy: 0.72, sz: 1.0, speed: 0.11 },
-      { x: -25, y: 6.8, z: -4, sx: 1.8, sy: 0.58, sz: 1.6, speed: 0.16 },
+      { x: -16, y: 7.4, z: -22, sx: 2.3, sy: 0.66, sz: 0.95, speed: 0.16 },
+      { x: -2, y: 8.6, z: -26, sx: 2.9, sy: 0.74, sz: 1.05, speed: 0.13 },
+      { x: -25, y: 6.7, z: -4, sx: 1.9, sy: 0.60, sz: 1.65, speed: 0.18 },
+      { x: 9, y: 7.8, z: -24, sx: 2.6, sy: 0.68, sz: 1.0, speed: 0.15 },
+      { x: -10, y: 6.4, z: -19, sx: 2.4, sy: 0.64, sz: 0.9, speed: 0.20 },
+      { x: -24, y: 7.9, z: 5, sx: 2.1, sy: 0.62, sz: 1.8, speed: 0.17 },
+      { x: 2, y: 6.9, z: -21, sx: 3.1, sy: 0.76, sz: 1.1, speed: 0.14 },
+      { x: -20, y: 8.5, z: -15, sx: 3.0, sy: 0.78, sz: 1.25, speed: 0.12 },
     ];
     const cloudInst = new THREE.InstancedMesh(cloudGeo, cloudMat, cloudSpecs.length);
     cloudInst.frustumCulled = false;
@@ -3469,9 +3711,21 @@ function buildOfficeRoom(layout, ctxAssets) {
   const _leafPos = new THREE.Vector3();
   const _leafScale = new THREE.Vector3();
 
+  const swayLeafMap = new Map();
+  function addSwayLeaf(geo, mat, x, y, z, rx, ry, rz, s, phase, castShadow = false) {
+    const key = `${geo.uuid}|${mat.uuid}`;
+    let b = swayLeafMap.get(key);
+    if (!b) {
+      b = { geo, mat, castShadow, items: [] };
+      swayLeafMap.set(key, b);
+    }
+    b.items.push({ x, y, z, rx, ry, rz, s, phase });
+  }
+
   for (const pl of layout.plants) {
     const p3 = tileCenter3D(pl.gx, pl.gy);
     const scale = pl.scale || 1.0;
+    const plantPhase = (pl.gx * 0.73 + pl.gy * 1.19);
     addBatchedShadow(p3.x, p3.z, 0.34 * scale, 0.34 * scale, 0.01);
 
     const potMat = potMats[pl.pot] || MAT.terracottaPot;
@@ -3491,11 +3745,7 @@ function buildOfficeRoom(layout, ctxAssets) {
         // Stem strut
         batcher.addTRS(GEO.unitCyl, MAT.leafDeep, (p3.x + tipX) * 0.5, (0.38 * scale + tipY) * 0.5, (p3.z + tipZ) * 0.5, Math.sin(ang) * 0.32, 0, -Math.cos(ang) * 0.32, 0.025 * scale, stemH, 0.025 * scale, false, false);
         const ls = (0.68 + (1 - tier * 0.3) * 0.30) * scale;
-        _leafPos.set(tipX, tipY, tipZ);
-        _leafEuler.set(0.56 + tier * 0.22, -ang + Math.PI / 2, 0, "YXZ");
-        _leafQuat.setFromEuler(_leafEuler);
-        _leafScale.set(ls, ls, ls);
-        batcher.addMatrix(GEO.monsteraLeaf, i % 2 === 0 ? MAT.leafDeep : MAT.leafMid, new THREE.Matrix4().compose(_leafPos, _leafQuat, _leafScale), true, false);
+        addSwayLeaf(GEO.monsteraLeaf, i % 2 === 0 ? MAT.leafDeep : MAT.leafMid, tipX, tipY, tipZ, 0.56 + tier * 0.22, -ang + Math.PI / 2, 0, ls, plantPhase + i * 0.65, true);
       }
     } else if (pl.kind === "bamboo") {
       for (let b = 0; b < 3; b++) {
@@ -3506,7 +3756,7 @@ function buildOfficeRoom(layout, ctxAssets) {
         batcher.addTRS(GEO.unitCyl, MAT.bambooStalk, cx, 0.38 * scale + bh * 0.5, cz, 0, 0, 0, 0.05 * scale, bh, 0.05 * scale, true, false);
         for (let k = 0; k < 4; k++) {
           const la = ba + k * 1.6;
-          batcher.addTRS(GEO.oliveLeaf, k % 2 === 0 ? MAT.leafMid : MAT.leafDeep, cx, 0.38 * scale + bh * (0.55 + k * 0.13), cz, 0.65, la, 0.25, 0.85 * scale, 0.85 * scale, 0.85 * scale, false, false);
+          addSwayLeaf(GEO.oliveLeaf, k % 2 === 0 ? MAT.leafMid : MAT.leafDeep, cx, 0.38 * scale + bh * (0.55 + k * 0.13), cz, 0.65, la, 0.25, 0.85 * scale, plantPhase + b * 0.9 + k * 0.5, false);
         }
       }
     } else {
@@ -3517,13 +3767,41 @@ function buildOfficeRoom(layout, ctxAssets) {
         const t = 0.38 + (i / (leafCount - 1)) * 0.62;
         const ang = i * goldenAngle;
         const ls = (0.72 + Math.sin(t * Math.PI) * 0.32) * scale;
-        _leafPos.set(p3.x + Math.cos(ang) * 0.04, (0.38 + t * 1.02) * scale, p3.z + Math.sin(ang) * 0.04);
-        _leafEuler.set(0.50 + (1 - t) * 0.42, -ang + Math.PI / 2, 0, "YXZ");
-        _leafQuat.setFromEuler(_leafEuler);
-        _leafScale.set(ls, ls, ls);
-        batcher.addMatrix(isOlive ? GEO.oliveLeaf : GEO.fiddleLeaf, isOlive ? MAT.leafOlive : (i % 2 === 0 ? MAT.leafMid : MAT.leafDeep), new THREE.Matrix4().compose(_leafPos, _leafQuat, _leafScale), true, false);
+        addSwayLeaf(
+          isOlive ? GEO.oliveLeaf : GEO.fiddleLeaf,
+          isOlive ? MAT.leafOlive : (i % 2 === 0 ? MAT.leafMid : MAT.leafDeep),
+          p3.x + Math.cos(ang) * 0.04,
+          (0.38 + t * 1.02) * scale,
+          p3.z + Math.sin(ang) * 0.04,
+          0.50 + (1 - t) * 0.42,
+          -ang + Math.PI / 2,
+          0,
+          ls,
+          plantPhase + i * 0.52,
+          true,
+        );
       }
     }
+  }
+  const _leafMat4 = new THREE.Matrix4();
+  for (const b of swayLeafMap.values()) {
+    const inst = new THREE.InstancedMesh(b.geo, b.mat, b.items.length);
+    inst.castShadow = b.castShadow;
+    inst.receiveShadow = false;
+    inst.frustumCulled = false;
+    for (let i = 0; i < b.items.length; i++) {
+      const it = b.items[i];
+      _leafPos.set(it.x, it.y, it.z);
+      _leafEuler.set(it.rx, it.ry, it.rz, "YXZ");
+      _leafQuat.setFromEuler(_leafEuler);
+      _leafScale.set(it.s, it.s, it.s);
+      _leafMat4.compose(_leafPos, _leafQuat, _leafScale);
+      inst.setMatrixAt(i, _leafMat4);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    root.add(inst);
+    bag.geo(inst); // InstancedMesh exposes dispose() to free its instanceMatrix GPU buffer on room swap
+    exteriorRefs.plantSwayBuckets.push({ inst, items: b.items });
   }
 
   // Flush ALL static architectural/furniture/foliage buckets into minimal InstancedMesh draw calls!
@@ -3792,6 +4070,9 @@ export function createOfficeEngine3D(container, options = {}) {
   const warmGlowTex = persistentBag.tex(makeRadialGlowTexture(255, 200, 118));
   const steamTex = persistentBag.tex(makeRadialGlowTexture(255, 252, 246));
   const sunbeamTex = persistentBag.tex(makeSunbeamTexture());
+  const rainbowTex = persistentBag.tex(makeRainbowArcTexture());
+  const mistVeilTex = persistentBag.tex(makeMistVeilTexture());
+  const cloudShadowTex = persistentBag.tex(makeCloudShadowTexture());
   const wallClock = createWallClockCanvas();
   persistentBag.tex(wallClock.tex);
   const whiteboardCanvas = createStarWhiteboardCanvas(currentLayout.theme.colors.accent);
@@ -3851,10 +4132,11 @@ export function createOfficeEngine3D(container, options = {}) {
   effectsGroup.add(steamMesh);
   let steamCursor = 0;
 
-  const MAX_WEATHER = 160;
-  const weatherData = new Float32Array(MAX_WEATHER * 8); // x,y,z, vx,vy,vz, age, maxAge
+  const MAX_WEATHER = 192;
+  const WEATHER_STRIDE = 9; // x,y,z, vx,vy,vz, age, maxAge, kind (0=rain,1=mote,2=wind,3=leaf,4=snow,5=sakura,6=mist)
+  const weatherData = new Float32Array(MAX_WEATHER * WEATHER_STRIDE);
   const weatherMat = persistentBag.mat(new THREE.MeshBasicMaterial({
-    color: "#c8e0ff",
+    color: "#ffffff",
     transparent: true,
     opacity: 0.0,
     depthWrite: false,
@@ -3869,6 +4151,63 @@ export function createOfficeEngine3D(container, options = {}) {
   weatherMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   effectsGroup.add(weatherMesh);
   let weatherCursor = 0;
+
+  // Persistent pre-baked exterior atmosphere planes (auto-culled when opacity <= 0.005 -> 0 draw calls!)
+  const rainbowMat = persistentBag.mat(new THREE.MeshBasicMaterial({
+    map: rainbowTex,
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+    blending: THREE.NormalBlending,
+    side: THREE.DoubleSide,
+  }));
+  const rainbowMesh = new THREE.Mesh(persistentBag.geo(new THREE.PlaneGeometry(34, 15.5)), rainbowMat);
+  rainbowMesh.position.set(-8.5, 5.2, -25.5);
+  rainbowMesh.rotation.y = 0.42;
+  rainbowMesh.visible = false;
+  freezeStatic(rainbowMesh);
+  effectsGroup.add(rainbowMesh);
+
+  const mistMatN = persistentBag.mat(new THREE.MeshBasicMaterial({
+    map: mistVeilTex,
+    color: "#e6f0f4",
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  }));
+  const mistPlaneN = new THREE.Mesh(persistentBag.geo(new THREE.PlaneGeometry(30, 5.4)), mistMatN);
+  mistPlaneN.position.set(-1.5, 2.25, -7.8);
+  mistPlaneN.visible = false;
+  effectsGroup.add(mistPlaneN);
+
+  const mistMatW = persistentBag.mat(new THREE.MeshBasicMaterial({
+    map: mistVeilTex,
+    color: "#e6f0f4",
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  }));
+  const mistPlaneW = new THREE.Mesh(persistentBag.geo(new THREE.PlaneGeometry(24, 5.0)), mistMatW);
+  mistPlaneW.position.set(-11.2, 2.1, -1.0);
+  mistPlaneW.rotation.y = Math.PI * 0.5;
+  mistPlaneW.visible = false;
+  effectsGroup.add(mistPlaneW);
+
+  // Subtle moving floor cloud-shadow band (visible ONLY during `partly_cloudy`)
+  const cloudShadowMat = persistentBag.mat(new THREE.MeshBasicMaterial({
+    map: cloudShadowTex,
+    transparent: true,
+    opacity: 0.0,
+    depthWrite: false,
+  }));
+  const cloudShadowMesh = new THREE.Mesh(persistentBag.geo(new THREE.PlaneGeometry(14, 11)), cloudShadowMat);
+  cloudShadowMesh.rotation.x = -Math.PI * 0.5;
+  cloudShadowMesh.rotation.z = -0.28;
+  cloudShadowMesh.position.set(0, 0.018, 0);
+  cloudShadowMesh.visible = false;
+  effectsGroup.add(cloudShadowMesh);
 
   const MAX_BURST = 220;
   const burstData = new Float32Array(MAX_BURST * 10); // x,y,z, vx,vy,vz, age, maxAge, rot, kind(0=confetti,1=spark)
@@ -3921,11 +4260,18 @@ export function createOfficeEngine3D(container, options = {}) {
   const _floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   const _floorHit = new THREE.Vector3();
   const _bubbleAnchors = [];
+  const _bubbleAnchorPool = [];
+  const _actorHitScratch = [];
+  const _swayEuler = new THREE.Euler(0, 0, 0, "YXZ");
 
   for (let i = 0; i < MAX_STEAM; i++) steamMesh.setMatrixAt(i, _zeroMat);
   steamMesh.instanceMatrix.needsUpdate = true;
-  for (let i = 0; i < MAX_WEATHER; i++) weatherMesh.setMatrixAt(i, _zeroMat);
+  for (let i = 0; i < MAX_WEATHER; i++) {
+    weatherMesh.setMatrixAt(i, _zeroMat);
+    weatherMesh.setColorAt(i, _col.set("#ffffff"));
+  }
   weatherMesh.instanceMatrix.needsUpdate = true;
+  if (weatherMesh.instanceColor) weatherMesh.instanceColor.needsUpdate = true;
   for (let i = 0; i < MAX_BURST; i++) {
     burstMesh.setMatrixAt(i, _zeroMat);
     burstMesh.setColorAt(i, _col.set(CONFETTI_HEX[i % CONFETTI_HEX.length]));
@@ -3936,7 +4282,7 @@ export function createOfficeEngine3D(container, options = {}) {
   // --- World Simulation & Runtime State ---
   const townState = {
     groupId: currentLayout.groupId || "",
-    groupName: "织星工作室",
+    groupName: "现代工作室",
     townHour: 10.5,
     townDay: 1,
     dayPhase: "day",
@@ -3958,15 +4304,35 @@ export function createOfficeEngine3D(container, options = {}) {
   const bubblesByActor = new Map(); // actorId -> BubbleRuntime
   const activeScripts = [];
   const pinnedIds = new Set();
-  const sideQuestChoiceNpcIds = new Set(); // B-track awaiting_choice -> golden `?` (NEVER red [!]!)
   let trophies = [];
-  let sideQuests = [];
   let selectedNpcId = null;
   let focusedNpcId = null;
   let hoveredPick = null;
   let lastHoverKey = "";
   let pointerDownPos = { x: 0, y: 0, active: false };
   let dragAssignGuide = null;
+
+  // Cached layout/DOM/raycast state to eliminate per-frame layout reads & redundant raycasts
+  let cachedDarkUi = isInkDarkTheme();
+  let cachedCanvasRect = null;
+  let canvasRectDirty = true;
+  let controlsMoving = false;
+  let lastRaycastAt = 0;
+  let lastPointerClientX = NaN;
+  let lastPointerClientY = NaN;
+  let hoverThrottleTimer = 0;
+  let pendingHoverX = NaN;
+  let pendingHoverY = NaN;
+  let lastHoverElX = NaN;
+  let lastHoverElY = NaN;
+  let lastHoverVisible = false;
+  let lastCursor = "";
+  let plantsNeedSwayReset = false;
+  let lastDeskBulbHash = -1;
+  let lastDeskConeOp = -1;
+  let lastDeskPoolOp = -1;
+  let prevWeatherId = townState.weather;
+  let lastWeatherOpacity = 0;
 
   let viewportW = 1;
   let viewportH = 1;
@@ -4079,9 +4445,18 @@ export function createOfficeEngine3D(container, options = {}) {
 
   function onControlsStart() {
     camTween = null;
+    controlsMoving = true;
+    if (hoverThrottleTimer) {
+      clearTimeout(hoverThrottleTimer);
+      hoverThrottleTimer = 0;
+    }
   }
   function onControlsEnd() {
+    controlsMoving = false;
     scheduleViewportSummary();
+  }
+  function onWheelCancelTween() {
+    camTween = null;
   }
   controls.addEventListener("start", onControlsStart);
   controls.addEventListener("end", onControlsEnd);
@@ -4118,7 +4493,7 @@ export function createOfficeEngine3D(container, options = {}) {
     for (const a of actors.values()) {
       if (a.kind === "employee") stars.push({ name: a.name, hex: a.hex });
     }
-    whiteboardCanvas.redraw(stars, `${townState.groupName || "织星工作室"} · 群星图`);
+    whiteboardCanvas.redraw(stars, `${townState.groupName || "现代工作室"} · 群星图`);
   }
 
   function mountRoom(nextLayout) {
@@ -4127,6 +4502,10 @@ export function createOfficeEngine3D(container, options = {}) {
       room.bag.disposeAll();
       room = null;
     }
+    plantsNeedSwayReset = false;
+    lastDeskBulbHash = -1;
+    lastDeskConeOp = -1;
+    lastDeskPoolOp = -1;
     room = buildOfficeRoom(nextLayout, {
       contactShadowTex,
       warmGlowTex,
@@ -4138,7 +4517,8 @@ export function createOfficeEngine3D(container, options = {}) {
     roomHostGroup.add(room.root);
     rebuildTrophies();
     wallClock.update(townState.townHour);
-    sampleLightingTarget(townState.townHour, townState.weather, nextLayout.theme.colors, tgtLight, isInkDarkTheme());
+    cachedDarkUi = isInkDarkTheme();
+    sampleLightingTarget(townState.townHour, townState.weather, nextLayout.theme.colors, tgtLight, cachedDarkUi);
     applyLightingLerp(1.0);
   }
 
@@ -4220,7 +4600,21 @@ export function createOfficeEngine3D(container, options = {}) {
     });
     overlayEl.appendChild(edgeEl);
 
-    return { bubbleEl, badgeEl, edgeEl };
+    return {
+      bubbleEl,
+      badgeEl,
+      edgeEl,
+      bubbleVisible: false,
+      bubbleX: NaN,
+      bubbleY: NaN,
+      badgeVisible: false,
+      badgeX: NaN,
+      badgeY: NaN,
+      edgeVisible: false,
+      edgeX: NaN,
+      edgeY: NaN,
+      edgeDeg: NaN,
+    };
   }
 
   function removeActor(id) {
@@ -4476,7 +4870,7 @@ export function createOfficeEngine3D(container, options = {}) {
   function shouldShowResidentDef(def, realCitizenCount) {
     if (residentMode === "off" || !showResidents) return false;
     if (residentMode === "all") return true;
-    // Smart Auto-Residents: <3 real citizens -> show all 3 residents; >=3 -> only Tavern Keeper tending espresso bar
+    // Smart Auto-Residents: <3 real citizens -> show all 3 residents; >=3 -> only Barista tending espresso bar
     if (realCitizenCount < 3) return true;
     return def.id === "resident:tavern_keeper";
   }
@@ -4486,23 +4880,17 @@ export function createOfficeEngine3D(container, options = {}) {
     for (const def of residentDefs) {
       if (shouldShowResidentDef(def, realCitizenCount)) {
         const anchor = currentLayout.residentAnchors?.find((r) => r.residentId === def.id);
+        const modernMeta = MODERN_RESIDENT_META[def.id];
         createOrUpdateActor(def.id, {
           ...def,
+          name: def.name || modernMeta?.name || def.id,
+          title: def.title || modernMeta?.title || "工作室驻场",
           zone: anchor?.zone || def.homeZone,
           slotId: anchor?.slotId || def.homeSlotId,
           activity: def.defaultActivity || "idle",
         }, "resident", nowMs);
       } else if (actors.has(def.id)) {
         removeActor(def.id);
-      }
-    }
-  }
-
-  function rebuildSideQuestBadges() {
-    sideQuestChoiceNpcIds.clear();
-    for (const q of sideQuests) {
-      if (q && q.status === "awaiting_choice" && Array.isArray(q.assignedEmployeeIds)) {
-        for (const eid of q.assignedEmployeeIds) sideQuestChoiceNpcIds.add(eid);
       }
     }
   }
@@ -4520,10 +4908,21 @@ export function createOfficeEngine3D(container, options = {}) {
     const style = bubble.style || (bubble.text ? "speech" : "emote");
     const text = bubble.text ? String(bubble.text).trim() : "";
     const emote = bubble.emote || null;
+    const contentKey = `${style}|${emote || ""}|${actor.name}|${text}`;
 
-    bubblesByActor.set(bubble.actorId, {
+    const prev = bubblesByActor.get(bubble.actorId);
+    const el = actor.dom.bubbleEl;
+    if (prev && prev.contentKey === contentKey) {
+      prev.expiresAt = nowMs + duration;
+      prev.priority = bubble.priority ?? prev.priority;
+      if (el.style.opacity !== "1") el.style.opacity = "1";
+      return;
+    }
+
+    const entry = {
       id: bubble.id || `b:${bubble.actorId}:${nowMs}`,
       actorId: bubble.actorId,
+      contentKey,
       style,
       text,
       emote,
@@ -4532,10 +4931,11 @@ export function createOfficeEngine3D(container, options = {}) {
       priority: bubble.priority ?? (style === "shout" ? 3 : style === "speech" ? 2 : 1),
       cachedW: 0,
       cachedH: 0,
-    });
+      sizeDirty: true,
+    };
+    bubblesByActor.set(bubble.actorId, entry);
 
-    // Update bubble DOM cleanly once when bubble changes (zero innerHTML churn per frame!)
-    const el = actor.dom.bubbleEl;
+    // Update bubble DOM cleanly once when content changes (zero innerHTML churn per frame!)
     el.className = `vega-o3d-bubble style-${style}`;
     el.textContent = "";
     const em = emote ? EMOTE_META[emote] : null;
@@ -4569,6 +4969,9 @@ export function createOfficeEngine3D(container, options = {}) {
       el.appendChild(body);
     }
     el.style.opacity = "1";
+    // Reset cached screen transform so newly shown bubble snaps cleanly on next frame
+    actor.dom.bubbleX = NaN;
+    actor.dom.bubbleY = NaN;
   }
 
   function playEncounterScript(script) {
@@ -4729,10 +5132,7 @@ export function createOfficeEngine3D(container, options = {}) {
       rebuildTrophies();
     }
 
-    if (Array.isArray(snapshot.sideQuests)) {
-      sideQuests = snapshot.sideQuests.slice();
-      rebuildSideQuestBadges();
-    }
+    cachedDarkUi = isInkDarkTheme();
 
     if (Array.isArray(snapshot.npcs)) {
       const seen = new Set();
@@ -4830,7 +5230,7 @@ export function createOfficeEngine3D(container, options = {}) {
           const text = pickResidentLine("resident:postman", "morning_paper", {
             townHour: townState.townHour,
             weather: townState.weather,
-          });
+          }) || pickModernFallbackLine("resident:postman", nowMs / 1000);
           pushBubble({ actorId: postman.id, style: "shout", text, emote: "sparkle", durationMs: 6500, priority: 5 }, nowMs);
         }
         break;
@@ -4851,16 +5251,7 @@ export function createOfficeEngine3D(container, options = {}) {
         break;
       }
       case "town_side_quest": {
-        const q = data.quest || data;
-        if (q?.id) {
-          const idx = sideQuests.findIndex((item) => item.id === q.id);
-          if (idx >= 0) sideQuests[idx] = q;
-          else sideQuests.push(q);
-          rebuildSideQuestBadges();
-          if (q.status === "completed") {
-            triggerConfetti3D(0, 1.8, 0, 28);
-          }
-        }
+        // Side-quest badges removed per modern office polish; ignore legacy SSE cleanly
         break;
       }
       case "employee_changed": {
@@ -4965,6 +5356,24 @@ export function createOfficeEngine3D(container, options = {}) {
     nextFireworkAt = now + 100;
   }
 
+  let weatherColorDirty = false;
+  function spawnWeatherParticle(x, y, z, vx, vy, vz, maxAge, kind, hexColor) {
+    const idx = weatherCursor;
+    weatherCursor = (weatherCursor + 1) % MAX_WEATHER;
+    const base = idx * WEATHER_STRIDE;
+    weatherData[base] = x;
+    weatherData[base + 1] = y;
+    weatherData[base + 2] = z;
+    weatherData[base + 3] = vx;
+    weatherData[base + 4] = vy;
+    weatherData[base + 5] = vz;
+    weatherData[base + 6] = 0.001;
+    weatherData[base + 7] = maxAge;
+    weatherData[base + 8] = kind;
+    weatherMesh.setColorAt(idx, _col.set(hexColor));
+    weatherColorDirty = true;
+  }
+
   function updateParticles(dt, nowMs) {
     const density = reducedMotion ? 0.35 : 1.0;
 
@@ -5008,77 +5417,165 @@ export function createOfficeEngine3D(container, options = {}) {
     }
     if (steamDirty) steamMesh.instanceMatrix.needsUpdate = true;
 
-    // 2. Weather Atmosphere Particles (Rain outside glass walls / Golden sun motes / Breeze petals)
-    const w = townState.weather;
+    // 2. Rich Animated Weather Visuals for ALL 13 TownWeatherIds (Zero-GC Fixed Float32Array Pool!)
+    const w = townState.weather || "sun";
     const rainy = isRainyWeather(w);
-    const sunny = w === "sparkle_sun" || w === "sun";
-    const breezy = w === "breeze" || w === "partly_cloudy";
+    const isNightMix = clamp(curLight.starAlpha, 0, 1);
+    weatherColorDirty = false;
+
+    if (w !== prevWeatherId) {
+      prevWeatherId = w;
+      // Gently accelerate aging of outgoing incompatible particles so transitions feel crisp
+      for (let i = 0; i < MAX_WEATHER; i++) {
+        const base = i * WEATHER_STRIDE;
+        if (weatherData[base + 7] > 0) {
+          weatherData[base + 6] = Math.max(weatherData[base + 6], weatherData[base + 7] * 0.72);
+        }
+      }
+    }
+
+    const targetWeatherOpacity =
+      w === "thunder" ? 0.54
+      : w === "rain" ? 0.46
+      : w === "drizzle" ? 0.34
+      : w === "snow" ? 0.84
+      : w === "sakura_wind" ? 0.80
+      : w === "breeze" ? 0.56
+      : w === "sparkle_sun" || w === "rainbow_clear" ? 0.62
+      : w === "sun" ? 0.44
+      : w === "overcast_mist" ? 0.28
+      : w === "storm_fog" ? 0.32
+      : 0.38;
+    lastWeatherOpacity += (targetWeatherOpacity - lastWeatherOpacity) * Math.min(1, dt * 4.5);
+    weatherMat.opacity = lastWeatherOpacity;
 
     if (rainy) {
-      weatherMat.color.set("#b9d8ff");
-      weatherMat.opacity = 0.42;
-      const spawnN = Math.floor((w === "thunder" ? 90 : w === "rain" ? 65 : 28) * density * dt + Math.random());
+      const rate = w === "thunder" ? 115 : w === "rain" ? 72 : 30;
+      const spawnN = Math.floor(rate * density * dt + Math.random());
+      const rainHex = w === "thunder" ? "#c2d8f8" : w === "rain" ? "#b6d6ff" : "#cde3ff";
+      const rainKind = w === "drizzle" ? 0.1 : w === "thunder" ? 0.3 : 0.2;
       for (let i = 0; i < spawnN; i++) {
-        const base = weatherCursor * 8;
-        weatherCursor = (weatherCursor + 1) % MAX_WEATHER;
-        // Frame rain cleanly outside north & west glass walls so interior stays cozy & dry!
+        // Frame rain cleanly outside north & west glass walls so interior stays cozy & dry
         const northSide = Math.random() < 0.6;
-        weatherData[base] = northSide ? (Math.random() - 0.5) * 24 : -10.0 - Math.random() * 6.0;
-        weatherData[base + 1] = 5.5 + Math.random() * 2.5;
-        weatherData[base + 2] = northSide ? -5.8 - Math.random() * 6.5 : (Math.random() - 0.5) * 14.0;
-        weatherData[base + 3] = -1.6;
-        weatherData[base + 4] = w === "drizzle" ? -7.2 : -11.5;
-        weatherData[base + 5] = 0.4;
-        weatherData[base + 6] = 0.001;
-        weatherData[base + 7] = 0.65 + Math.random() * 0.35;
+        spawnWeatherParticle(
+          northSide ? (Math.random() - 0.5) * 24 : -10.0 - Math.random() * 6.0,
+          5.5 + Math.random() * 2.6,
+          northSide ? -5.8 - Math.random() * 6.8 : (Math.random() - 0.5) * 14.0,
+          w === "thunder" ? -2.4 : w === "rain" ? -1.7 : -1.05,
+          w === "drizzle" ? -6.8 : w === "thunder" ? -13.6 : -11.4,
+          0.45,
+          0.62 + Math.random() * 0.34,
+          rainKind,
+          rainHex,
+        );
       }
       if (w === "thunder") {
+        // Restrained distant lightning glow flash (100-150ms smooth fade, comfortable on eyes)
+        if (nextLightningAt <= 0) nextLightningAt = nowMs + 4200 + Math.random() * 5500;
         if (nowMs >= nextLightningAt) {
-          lightningFlash = reducedMotion ? 0.14 : 0.42;
-          nextLightningAt = nowMs + 6000 + Math.random() * 9000;
+          lightningFlash = reducedMotion ? 0.12 : 0.36;
+          nextLightningAt = nowMs + 7200 + Math.random() * 8800;
         }
-        if (lightningFlash > 0) lightningFlash = Math.max(0, lightningFlash - dt * 2.0);
+        if (lightningFlash > 0) lightningFlash = Math.max(0, lightningFlash - dt * 2.8);
       } else {
         lightningFlash = 0;
+        nextLightningAt = 0;
       }
     } else {
       lightningFlash = 0;
-      if (sunny) {
-        weatherMat.color.set("#ffeeb8");
-        weatherMat.opacity = 0.55;
-        if (Math.random() < (w === "sparkle_sun" ? 10 : 4) * density * dt) {
-          const base = weatherCursor * 8;
-          weatherCursor = (weatherCursor + 1) % MAX_WEATHER;
-          weatherData[base] = -7.5 + Math.random() * 9.0;
-          weatherData[base + 1] = 0.6 + Math.random() * 2.6;
-          weatherData[base + 2] = (Math.random() - 0.5) * 8.5;
-          weatherData[base + 3] = 0.18 + Math.random() * 0.15;
-          weatherData[base + 4] = 0.06 + Math.random() * 0.10;
-          weatherData[base + 5] = (Math.random() - 0.5) * 0.12;
-          weatherData[base + 6] = 0.001;
-          weatherData[base + 7] = 2.6 + Math.random() * 1.8;
+      nextLightningAt = 0;
+
+      if (w === "sparkle_sun" || w === "sun" || w === "rainbow_clear") {
+        const rate = w === "sparkle_sun" ? 16 : w === "rainbow_clear" ? 11 : 4.5;
+        if (Math.random() < rate * density * dt) {
+          const hex = w === "rainbow_clear"
+            ? (Math.random() < 0.35 ? "#e0f2fe" : "#fff2bf")
+            : (w === "sparkle_sun" ? "#ffefb0" : "#fff1c7");
+          spawnWeatherParticle(
+            -7.6 + Math.random() * 10.5,
+            0.55 + Math.random() * 2.75,
+            (Math.random() - 0.5) * 8.6,
+            0.16 + Math.random() * 0.14,
+            0.05 + Math.random() * 0.10,
+            (Math.random() - 0.5) * 0.10,
+            2.6 + Math.random() * 1.9,
+            1,
+            hex,
+          );
         }
-      } else if (breezy) {
-        weatherMat.color.set("#f9c6d6");
-        weatherMat.opacity = 0.62;
-        if (Math.random() < (w === "breeze" ? 10 : 4) * density * dt) {
-          const base = weatherCursor * 8;
-          weatherCursor = (weatherCursor + 1) % MAX_WEATHER;
-          weatherData[base] = -11.5 - Math.random() * 3.0;
-          weatherData[base + 1] = 2.0 + Math.random() * 3.0;
-          weatherData[base + 2] = -7.5 + Math.random() * 10.0;
-          weatherData[base + 3] = 1.4 + Math.random() * 0.8;
-          weatherData[base + 4] = -0.35 - Math.random() * 0.25;
-          weatherData[base + 5] = 0.4 + Math.random() * 0.4;
-          weatherData[base + 6] = 0.001;
-          weatherData[base + 7] = 3.2 + Math.random() * 1.6;
+      } else if (w === "breeze") {
+        // Soft gliding wind-streak wisps + floating fresh green leaves outside windows
+        if (Math.random() < 11 * density * dt) {
+          const isStreak = Math.random() < 0.52;
+          const northSide = Math.random() < 0.55;
+          spawnWeatherParticle(
+            northSide ? -12.5 - Math.random() * 3.0 : -11.0 - Math.random() * 4.5,
+            1.4 + Math.random() * 3.4,
+            northSide ? -6.2 - Math.random() * 5.2 : -6.0 + Math.random() * 11.5,
+            isStreak ? (3.8 + Math.random() * 1.8) : (1.7 + Math.random() * 0.9),
+            isStreak ? (-0.08 + Math.random() * 0.16) : (-0.28 - Math.random() * 0.22),
+            isStreak ? 0.28 : (0.35 + Math.random() * 0.45),
+            isStreak ? (1.4 + Math.random() * 0.7) : (3.0 + Math.random() * 1.6),
+            isStreak ? 2 : 3,
+            isStreak ? "#e8f6ff" : BREEZE_LEAF_HEX[weatherCursor % BREEZE_LEAF_HEX.length],
+          );
+        }
+      } else if (w === "snow") {
+        // Gentle fluttering soft white snowflakes drifting slowly down past the windows
+        const spawnN = Math.floor(26 * density * dt + Math.random());
+        for (let i = 0; i < spawnN; i++) {
+          const northSide = Math.random() < 0.6;
+          spawnWeatherParticle(
+            northSide ? (Math.random() - 0.5) * 24 : -10.0 - Math.random() * 6.0,
+            5.4 + Math.random() * 2.4,
+            northSide ? -5.8 - Math.random() * 7.2 : (Math.random() - 0.5) * 14.5,
+            -0.26 + (Math.random() - 0.5) * 0.32,
+            -0.95 - Math.random() * 0.55,
+            0.14 + (Math.random() - 0.5) * 0.24,
+            4.2 + Math.random() * 2.2,
+            4,
+            Math.random() < 0.25 ? "#e6f2ff" : "#ffffff",
+          );
+        }
+      } else if (w === "sakura_wind") {
+        // Soft pastel pink cherry-blossom petals drifting diagonally across the exterior vista
+        const spawnN = Math.floor(19 * density * dt + Math.random());
+        for (let i = 0; i < spawnN; i++) {
+          const northSide = Math.random() < 0.58;
+          spawnWeatherParticle(
+            northSide ? -13.0 + Math.random() * 18.0 : -10.4 - Math.random() * 5.2,
+            4.6 + Math.random() * 2.6,
+            northSide ? -5.9 - Math.random() * 7.0 : -6.5 + Math.random() * 12.0,
+            1.45 + Math.random() * 0.95,
+            -0.68 - Math.random() * 0.42,
+            0.35 + Math.random() * 0.45,
+            3.8 + Math.random() * 2.0,
+            5,
+            SAKURA_PETAL_HEX[weatherCursor % SAKURA_PETAL_HEX.length],
+          );
+        }
+      } else if (w === "overcast_mist" || w === "storm_fog") {
+        // Slow drifting translucent mist wisps complementing the exterior mist veil planes
+        if (Math.random() < 7 * density * dt) {
+          const northSide = Math.random() < 0.6;
+          spawnWeatherParticle(
+            northSide ? -12.0 + Math.random() * 14.0 : -10.8 - Math.random() * 4.5,
+            1.2 + Math.random() * 2.6,
+            northSide ? -6.4 - Math.random() * 4.8 : -5.0 + Math.random() * 10.0,
+            0.55 + Math.random() * 0.35,
+            0.02 + (Math.random() - 0.5) * 0.06,
+            0.08,
+            4.2 + Math.random() * 2.2,
+            6,
+            w === "storm_fog" ? "#9b92bd" : (isNightMix > 0.5 ? "#5a6e8a" : "#e3eef2"),
+          );
         }
       }
     }
 
     let weatherDirty = false;
     for (let i = 0; i < MAX_WEATHER; i++) {
-      const base = i * 8;
+      const base = i * WEATHER_STRIDE;
       const maxAge = weatherData[base + 7];
       if (maxAge <= 0) continue;
       weatherDirty = true;
@@ -5089,29 +5586,140 @@ export function createOfficeEngine3D(container, options = {}) {
         continue;
       }
       weatherData[base + 6] = age;
-      weatherData[base] += weatherData[base + 3] * dt;
-      weatherData[base + 1] += weatherData[base + 4] * dt;
-      weatherData[base + 2] += weatherData[base + 5] * dt;
-      _pos.set(weatherData[base], weatherData[base + 1], weatherData[base + 2]);
-      if (rainy) {
-        _euler.set(0, 0, -0.14);
+      const kind = weatherData[base + 8];
+      const lifeEnv = Math.sin((age / maxAge) * Math.PI);
+
+      if (kind < 0.5) {
+        // Rain threads (0.1 drizzle, 0.2 rain, 0.3 thunder)
+        weatherData[base] += weatherData[base + 3] * dt;
+        weatherData[base + 1] += weatherData[base + 4] * dt;
+        weatherData[base + 2] += weatherData[base + 5] * dt;
+        _pos.set(weatherData[base], weatherData[base + 1], weatherData[base + 2]);
+        _euler.set(0, 0, kind > 0.25 ? -0.18 : kind < 0.15 ? -0.10 : -0.14);
         _quat.setFromEuler(_euler);
-        _scale.set(0.018, 0.46, 0.018);
+        const rw = kind < 0.15 ? 0.011 : kind > 0.25 ? 0.022 : 0.017;
+        const rh = kind < 0.15 ? 0.34 : kind > 0.25 ? 0.62 : 0.48;
+        _scale.set(rw, rh, rw);
+      } else if (kind === 1) {
+        // Floating golden dust motes
+        weatherData[base] += (weatherData[base + 3] + Math.sin(elapsedSec * 1.1 + i) * 0.04) * dt;
+        weatherData[base + 1] += (weatherData[base + 4] + Math.cos(elapsedSec * 0.9 + i) * 0.03) * dt;
+        weatherData[base + 2] += weatherData[base + 5] * dt;
+        _pos.set(weatherData[base], weatherData[base + 1], weatherData[base + 2]);
+        const twinkle = 0.72 + 0.28 * Math.sin(elapsedSec * 4.5 + i * 1.7);
+        const s = lifeEnv * 0.048 * twinkle;
+        _euler.set(elapsedSec * 0.7 + i, elapsedSec + i, 0);
+        _quat.setFromEuler(_euler);
+        _scale.set(s, s, s);
+      } else if (kind === 2) {
+        // Gliding horizontal wind-streak wisps (`breeze`)
+        weatherData[base] += weatherData[base + 3] * dt;
+        weatherData[base + 1] += (weatherData[base + 4] + Math.sin(elapsedSec * 2.8 + i) * 0.18) * dt;
+        weatherData[base + 2] += weatherData[base + 5] * dt;
+        _pos.set(weatherData[base], weatherData[base + 1], weatherData[base + 2]);
+        _euler.set(0, -0.08, Math.sin(elapsedSec * 2.2 + i) * 0.06);
+        _quat.setFromEuler(_euler);
+        _scale.set(0.92 * lifeEnv, 0.018, 0.018);
+      } else if (kind === 3 || kind === 5) {
+        // Fluttering green leaves (`breeze`) & pastel cherry-blossom petals (`sakura_wind`)
+        const flutter = Math.sin(elapsedSec * (kind === 5 ? 2.6 : 3.2) + i * 1.3);
+        weatherData[base] += (weatherData[base + 3] + flutter * 0.24) * dt;
+        weatherData[base + 1] += (weatherData[base + 4] + Math.cos(elapsedSec * 2.1 + i) * 0.14) * dt;
+        weatherData[base + 2] += (weatherData[base + 5] + flutter * 0.16) * dt;
+        _pos.set(weatherData[base], weatherData[base + 1], weatherData[base + 2]);
+        const s = lifeEnv * (kind === 5 ? 0.095 : 0.088);
+        _euler.set(elapsedSec * 1.8 + i, elapsedSec * 2.3 + i * 0.7, flutter * 0.9);
+        _quat.setFromEuler(_euler);
+        _scale.set(s * 1.25, s * 0.16, s * 0.72);
+      } else if (kind === 4) {
+        // Gentle fluttering soft white snowflakes (`snow`)
+        const driftX = Math.sin(elapsedSec * 1.35 + i * 1.9) * 0.36;
+        const driftZ = Math.cos(elapsedSec * 1.05 + i * 1.3) * 0.24;
+        weatherData[base] += (weatherData[base + 3] + driftX) * dt;
+        weatherData[base + 1] += weatherData[base + 4] * dt;
+        weatherData[base + 2] += (weatherData[base + 5] + driftZ) * dt;
+        _pos.set(weatherData[base], weatherData[base + 1], weatherData[base + 2]);
+        const s = lifeEnv * (0.055 + (i % 3) * 0.016);
+        _euler.set(elapsedSec * 0.8 + i, elapsedSec * 0.6 + i, i);
+        _quat.setFromEuler(_euler);
+        _scale.set(s, s, s * 0.6);
       } else {
-        const s = Math.sin((age / maxAge) * Math.PI) * (sunny ? 0.045 : 0.075);
-        _euler.set(elapsedSec + i, elapsedSec * 1.3 + i, 0);
-        _quat.setFromEuler(_euler);
-        _scale.set(s, s * 0.55, s);
+        // Slow exterior mist wisps (`overcast_mist` / `storm_fog`)
+        weatherData[base] += weatherData[base + 3] * dt;
+        weatherData[base + 1] += weatherData[base + 4] * dt;
+        weatherData[base + 2] += weatherData[base + 5] * dt;
+        _pos.set(weatherData[base], weatherData[base + 1], weatherData[base + 2]);
+        _quat.identity();
+        _scale.set(1.65 * lifeEnv, 0.24 * lifeEnv, 0.36 * lifeEnv);
       }
       _m4.compose(_pos, _quat, _scale);
       weatherMesh.setMatrixAt(i, _m4);
     }
     if (weatherDirty) weatherMesh.instanceMatrix.needsUpdate = true;
+    if (weatherColorDirty && weatherMesh.instanceColor) weatherMesh.instanceColor.needsUpdate = true;
     weatherMesh.visible = weatherDirty;
 
-    // Storm fog density ramp
-    const targetFogDensity = w === "storm_fog" ? 0.022 : w === "thunder" ? 0.008 : 0.0;
-    if (targetFogDensity > 0.0005 || stormFog.density > 0.0005) {
+    // Pre-baked translucent rainbow arc (`rainbow_clear` — 0 draw calls otherwise!)
+    const tgtRainbowOp = w === "rainbow_clear" ? lerp(0.68, 0.28, isNightMix) : 0.0;
+    if (tgtRainbowOp > 0.004 || rainbowMat.opacity > 0.004) {
+      rainbowMat.opacity += (tgtRainbowOp - rainbowMat.opacity) * Math.min(1, dt * 2.6);
+      rainbowMesh.visible = rainbowMat.opacity > 0.005;
+    } else {
+      rainbowMesh.visible = false;
+    }
+
+    // Pre-baked drifting mist veils (`overcast_mist` & `storm_fog` — 0 draw calls otherwise!)
+    const isMist = w === "overcast_mist" || w === "storm_fog";
+    const tgtMistOp = w === "storm_fog" ? 0.44 : w === "overcast_mist" ? lerp(0.40, 0.26, isNightMix) : 0.0;
+    if (tgtMistOp > 0.004 || mistMatN.opacity > 0.004) {
+      mistMatN.opacity += (tgtMistOp - mistMatN.opacity) * Math.min(1, dt * 2.4);
+      mistMatW.opacity = mistMatN.opacity * 0.90;
+      const mistHex = w === "storm_fog"
+        ? (isNightMix > 0.5 ? "#574e78" : "#988eb8")
+        : (isNightMix > 0.5 ? "#4a5c78" : "#e6f0f4");
+      mistMatN.color.lerp(_col.set(mistHex), Math.min(1, dt * 3.0));
+      mistMatW.color.copy(mistMatN.color);
+      const vis = mistMatN.opacity > 0.005;
+      mistPlaneN.visible = vis;
+      mistPlaneW.visible = vis;
+      if (vis && !reducedMotion) {
+        mistPlaneN.position.x = -1.5 + Math.sin(elapsedSec * 0.16) * 2.8;
+        mistPlaneW.position.z = -1.0 + Math.cos(elapsedSec * 0.14) * 2.4;
+      }
+    } else if (!isMist) {
+      mistPlaneN.visible = false;
+      mistPlaneW.visible = false;
+    }
+
+    // Subtle moving floor cloud-shadow sweep (`partly_cloudy` — 0 draw calls otherwise!)
+    const tgtShadowSweep = w === "partly_cloudy" ? lerp(0.11, 0.03, isNightMix) : 0.0;
+    if (tgtShadowSweep > 0.004 || cloudShadowMat.opacity > 0.004) {
+      cloudShadowMat.opacity += (tgtShadowSweep - cloudShadowMat.opacity) * Math.min(1, dt * 2.4);
+      const vis = cloudShadowMat.opacity > 0.005;
+      cloudShadowMesh.visible = vis;
+      if (vis && !reducedMotion) {
+        const sweep = ((elapsedSec * 0.06) % 1) * 2 - 1;
+        cloudShadowMesh.position.x = sweep * 11.5;
+        cloudShadowMesh.position.z = sweep * 3.8;
+      }
+    } else {
+      cloudShadowMesh.visible = false;
+    }
+
+    // Weather-tinted exponential fog density ramp
+    const targetFogDensity =
+      w === "storm_fog" ? 0.021
+      : w === "overcast_mist" ? 0.011
+      : w === "thunder" ? 0.0075
+      : w === "snow" ? 0.0045
+      : 0.0;
+    if (targetFogDensity > 0.0004 || stormFog.density > 0.0004) {
+      const fogHex =
+        w === "storm_fog" ? (isNightMix > 0.5 ? "#28223d" : "#787096")
+        : w === "overcast_mist" ? (isNightMix > 0.5 ? "#26344a" : "#c6d5dd")
+        : w === "snow" ? (isNightMix > 0.5 ? "#1e2e4a" : "#d0dfed")
+        : "#485672";
+      stormFog.color.lerp(_col.set(fogHex), Math.min(1, dt * 3.0));
       stormFog.density += (targetFogDensity - stormFog.density) * Math.min(1, dt * 3.0);
       scene.fog = stormFog.density > 0.0004 ? stormFog : null;
     }
@@ -5164,7 +5772,7 @@ export function createOfficeEngine3D(container, options = {}) {
 
   function updateOverlayTone() {
     const darkPhase = townState.dayPhase === "dusk" || townState.dayPhase === "evening" || townState.dayPhase === "night";
-    overlayEl.setAttribute("data-tone", darkPhase || isInkDarkTheme() ? "dark" : "light");
+    overlayEl.setAttribute("data-tone", darkPhase || cachedDarkUi ? "dark" : "light");
   }
 
   function applyLightingLerp(alpha) {
@@ -5212,16 +5820,22 @@ export function createOfficeEngine3D(container, options = {}) {
     skyUniforms.uStarAlpha.value = curLight.starAlpha;
     skyUniforms.uGlowDir.value.copy(curLight.sunPos).normalize();
 
+    const cloudPulse = townState.weather === "partly_cloudy" && !reducedMotion
+      ? 1 - 0.12 * (0.5 + 0.5 * Math.sin(elapsedSec * 0.42))
+      : 1.0;
     sunLight.position.copy(curLight.sunPos);
     sunLight.color.copy(curLight.sunColor);
-    sunLight.intensity = curLight.sunInt + lightningFlash * 2.2;
+    sunLight.intensity = curLight.sunInt * cloudPulse + lightningFlash * 1.9;
     hemiLight.color.copy(curLight.hemiSky);
     hemiLight.groundColor.copy(curLight.hemiGround);
-    hemiLight.intensity = curLight.hemiInt + lightningFlash * 0.6;
+    hemiLight.intensity = curLight.hemiInt + lightningFlash * 0.55;
     fillLight.color.copy(curLight.fillColor);
     fillLight.intensity = curLight.fillInt;
     scene.environmentIntensity = curLight.envInt;
     renderer.toneMappingExposure = curLight.exposure;
+    if (lightningFlash > 0.005) {
+      skyUniforms.uGlowStrength.value = curLight.glowStr + lightningFlash * 0.9;
+    }
 
     if (!room) return;
     const beamVisible = curLight.beamOp > 0.005;
@@ -5252,9 +5866,36 @@ export function createOfficeEngine3D(container, options = {}) {
       room.exteriorRefs.oceanMat.color.copy(_cA.set("#69b5db")).lerp(_cB.set("#163252"), nightMix * 0.85);
     }
     if (room.exteriorRefs.cloudMat && room.exteriorRefs.cloudInst) {
-      const cOp = 0.32 * (1 - nightMix * 0.88);
+      const w = townState.weather;
+      const baseOp =
+        w === "thunder" || w === "rain" ? 0.78
+        : w === "cloudy" || w === "overcast_mist" || w === "drizzle" ? 0.72
+        : w === "snow" ? 0.68
+        : w === "storm_fog" ? 0.64
+        : w === "partly_cloudy" ? 0.58
+        : w === "breeze" || w === "sakura_wind" ? 0.38
+        : 0.24;
+      const cloudHex =
+        w === "thunder" ? "#4e5c78"
+        : w === "rain" ? "#72829c"
+        : w === "storm_fog" ? "#8b83a8"
+        : w === "cloudy" || w === "drizzle" ? "#c9d4e0"
+        : w === "overcast_mist" ? "#d6e0e6"
+        : w === "snow" ? "#e4ecf5"
+        : w === "sakura_wind" ? "#fff0f4"
+        : "#ffffff";
+      room.exteriorRefs.cloudMat.color
+        .copy(_cA.set(cloudHex))
+        .lerp(_cB.set("#253454"), nightMix * 0.72);
+      const cOp = baseOp * (1 - nightMix * 0.60);
       room.exteriorRefs.cloudMat.opacity = cOp;
       room.exteriorRefs.cloudInst.visible = cOp > 0.025;
+      const visibleClouds =
+        w === "sparkle_sun" || w === "sun" || w === "rainbow_clear" ? 3
+        : w === "breeze" || w === "sakura_wind" ? 4
+        : w === "partly_cloudy" ? 6
+        : room.exteriorRefs.clouds.length;
+      room.exteriorRefs.cloudInst.count = Math.min(visibleClouds, room.exteriorRefs.clouds.length);
     }
 
     const pl = room.practicalLights;
@@ -5278,33 +5919,51 @@ export function createOfficeEngine3D(container, options = {}) {
     if (pl.deskConeInst) pl.deskConeInst.visible = showCones;
     if (pl.deskPoolInst) pl.deskPoolInst.visible = showPools;
 
+    let bulbHash = 0;
     for (const dl of pl.deskLamps) {
       const tgt = dl.occupied ? curLight.deskLampActive : curLight.deskLampIdle;
       dl.intensity += (tgt - dl.intensity) * Math.min(1, a * 1.8);
-      if (pl.deskBulbInst) {
-        const glow = clamp(dl.intensity * 0.42, 0, 1.55);
-        _col.setRGB(0.95 + glow * 0.88, 0.90 + glow * 0.56, 0.78 + glow * 0.14);
-        pl.deskBulbInst.setColorAt(dl.idx, _col);
-      }
-      if (showCones && pl.deskConeInst) {
-        const cOp = dl.occupied ? curLight.deskConeOp : curLight.deskConeOp * 0.25;
-        _col.setRGB(1.0 * cOp, 0.745 * cOp, 0.40 * cOp);
-        pl.deskConeInst.setColorAt(dl.idx, _col);
-      }
-      if (showPools && pl.deskPoolInst) {
-        const pOp = dl.occupied ? curLight.deskPoolOp : curLight.deskPoolOp * 0.22;
-        _col.setRGB(1.0 * pOp, 0.745 * pOp, 0.40 * pOp);
-        pl.deskPoolInst.setColorAt(dl.idx, _col);
-      }
+      bulbHash += Math.round(dl.intensity * 250) * (dl.idx + 1) + (dl.occupied ? 100000 * (dl.idx + 1) : 0);
       if (dl.occupied) {
         sumX += dl.worldPos.x;
         sumZ += dl.worldPos.z;
         occCount++;
       }
     }
-    if (pl.deskBulbInst?.instanceColor) pl.deskBulbInst.instanceColor.needsUpdate = true;
-    if (showCones && pl.deskConeInst?.instanceColor) pl.deskConeInst.instanceColor.needsUpdate = true;
-    if (showPools && pl.deskPoolInst?.instanceColor) pl.deskPoolInst.instanceColor.needsUpdate = true;
+    const bulbChanged = bulbHash !== lastDeskBulbHash;
+    const coneChanged = showCones && (bulbChanged || Math.abs(curLight.deskConeOp - lastDeskConeOp) > 0.0015);
+    const poolChanged = showPools && (bulbChanged || Math.abs(curLight.deskPoolOp - lastDeskPoolOp) > 0.0015);
+    if (bulbChanged || coneChanged || poolChanged) {
+      for (const dl of pl.deskLamps) {
+        if (bulbChanged && pl.deskBulbInst) {
+          const glow = clamp(dl.intensity * 0.42, 0, 1.55);
+          _col.setRGB(0.95 + glow * 0.88, 0.90 + glow * 0.56, 0.78 + glow * 0.14);
+          pl.deskBulbInst.setColorAt(dl.idx, _col);
+        }
+        if (coneChanged && pl.deskConeInst) {
+          const cOp = dl.occupied ? curLight.deskConeOp : curLight.deskConeOp * 0.28;
+          _col.setRGB(1.0 * cOp, 0.745 * cOp, 0.40 * cOp);
+          pl.deskConeInst.setColorAt(dl.idx, _col);
+        }
+        if (poolChanged && pl.deskPoolInst) {
+          const pOp = dl.occupied ? curLight.deskPoolOp : curLight.deskPoolOp * 0.25;
+          _col.setRGB(1.0 * pOp, 0.745 * pOp, 0.40 * pOp);
+          pl.deskPoolInst.setColorAt(dl.idx, _col);
+        }
+      }
+      if (bulbChanged && pl.deskBulbInst?.instanceColor) {
+        pl.deskBulbInst.instanceColor.needsUpdate = true;
+        lastDeskBulbHash = bulbHash;
+      }
+      if (coneChanged && pl.deskConeInst?.instanceColor) {
+        pl.deskConeInst.instanceColor.needsUpdate = true;
+        lastDeskConeOp = curLight.deskConeOp;
+      }
+      if (poolChanged && pl.deskPoolInst?.instanceColor) {
+        pl.deskPoolInst.instanceColor.needsUpdate = true;
+        lastDeskPoolOp = curLight.deskPoolOp;
+      }
+    }
 
     if (pl.deskClusterLight) {
       if (occCount > 0) {
@@ -5341,17 +6000,33 @@ export function createOfficeEngine3D(container, options = {}) {
   // Raycasting Hover & Click Handling (NPC/Resident > Trophy > Interactive Zone)
   // ============================================================================
 
-  function pickAt(clientX, clientY) {
-    const rect = renderer.domElement.getBoundingClientRect();
-    if (!rect.width || !rect.height) return null;
+  function getCanvasRect(force = false) {
+    if (!force && !canvasRectDirty && cachedCanvasRect && cachedCanvasRect.width > 0 && cachedCanvasRect.height > 0) {
+      return cachedCanvasRect;
+    }
+    const r = renderer.domElement.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      cachedCanvasRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+      canvasRectDirty = false;
+    }
+    return cachedCanvasRect || r;
+  }
+
+  function markCanvasRectDirty() {
+    canvasRectDirty = true;
+  }
+
+  function pickAt(clientX, clientY, forceRect = false) {
+    const rect = getCanvasRect(forceRect);
+    if (!rect || !rect.width || !rect.height) return null;
     _pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     _pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     _raycaster.setFromCamera(_pointerNdc, camera);
 
-    // Collect candidate hit meshes in priority order without allocating every frame
-    const actorHits = [];
-    for (const a of actors.values()) actorHits.push(a.rig.pickHit);
-    const hitsActors = _raycaster.intersectObjects(actorHits, false);
+    // Reuse hoisted scratch array — zero allocation per raycast!
+    _actorHitScratch.length = 0;
+    for (const a of actors.values()) _actorHitScratch.push(a.rig.pickHit);
+    const hitsActors = _raycaster.intersectObjects(_actorHitScratch, false);
     if (hitsActors.length > 0) return hitsActors[0].object.userData;
 
     if (trophyPickables.length > 0) {
@@ -5366,10 +6041,18 @@ export function createOfficeEngine3D(container, options = {}) {
     return null;
   }
 
+  function setCanvasCursor(cursor) {
+    if (cursor !== lastCursor) {
+      lastCursor = cursor;
+      renderer.domElement.style.cursor = cursor;
+    }
+  }
+
   function updateHoverFromPointer(clientX, clientY) {
-    const pick = pickAt(clientX, clientY);
+    const rect = getCanvasRect();
+    if (!rect || !rect.width || !rect.height) return;
+    const pick = pickAt(clientX, clientY, false);
     hoveredPick = pick;
-    const rect = renderer.domElement.getBoundingClientRect();
     const localX = clientX - rect.left;
     const localY = clientY - rect.top;
 
@@ -5381,7 +6064,7 @@ export function createOfficeEngine3D(container, options = {}) {
 
     const nextKey = pick ? `${pick.pickType}:${pick.pickId}` : "";
     if (pick) {
-      renderer.domElement.style.cursor = "pointer";
+      setCanvasCursor("pointer");
       let title = "";
       let subtitle = "";
       let color = currentLayout.theme.colors.accent || "#2c62e8";
@@ -5409,8 +6092,8 @@ export function createOfficeEngine3D(container, options = {}) {
           };
         }
       } else if (pick.pickType === "trophy" && pick.trophy) {
-        title = pick.trophy.title || "工作室纪念品";
-        subtitle = pick.trophy.subtitle ? `· ${pick.trophy.subtitle}` : "· 点击查看战绩";
+        title = pick.trophy.title || "荣誉展示品";
+        subtitle = pick.trophy.subtitle ? `· ${pick.trophy.subtitle}` : "· 点击查看荣誉展示";
         color = "#eab308";
         hoverPayload = {
           kind: "trophy",
@@ -5440,20 +6123,33 @@ export function createOfficeEngine3D(container, options = {}) {
       }
 
       if (title) {
-        hoverDotEl.style.background = color;
-        hoverTitleEl.textContent = title;
-        hoverSubEl.textContent = subtitle;
-        hoverEl.style.left = `${clamp(localX, 84, Math.max(84, viewportW - 84)).toFixed(1)}px`;
-        hoverEl.style.top = `${clamp(localY, 44, Math.max(44, viewportH - 12)).toFixed(1)}px`;
-        hoverEl.classList.add("visible");
+        if (nextKey !== lastHoverKey) {
+          hoverDotEl.style.background = color;
+          hoverTitleEl.textContent = title;
+          hoverSubEl.textContent = subtitle;
+        }
+        const hx = clamp(localX, 84, Math.max(84, viewportW - 84));
+        const hy = clamp(localY, 44, Math.max(44, viewportH - 12));
+        if (!(Math.abs(hx - lastHoverElX) < 0.25 && Math.abs(hy - lastHoverElY) < 0.25)) {
+          lastHoverElX = hx;
+          lastHoverElY = hy;
+          hoverEl.style.transform = `translate3d(${hx.toFixed(1)}px,${hy.toFixed(1)}px,0) translate(-50%,-140%)`;
+        }
+        if (!lastHoverVisible) {
+          lastHoverVisible = true;
+          hoverEl.classList.add("visible");
+        }
       }
       if (nextKey !== lastHoverKey) {
         lastHoverKey = nextKey;
         callbacks.onHoverChange?.(hoverPayload);
       }
     } else {
-      renderer.domElement.style.cursor = "grab";
-      hoverEl.classList.remove("visible");
+      setCanvasCursor("grab");
+      if (lastHoverVisible) {
+        lastHoverVisible = false;
+        hoverEl.classList.remove("visible");
+      }
       if (lastHoverKey !== "") {
         lastHoverKey = "";
         callbacks.onHoverChange?.(null);
@@ -5461,15 +6157,69 @@ export function createOfficeEngine3D(container, options = {}) {
     }
   }
 
+  const HOVER_RAYCAST_INTERVAL_MS = 120;
   function onPointerMove(e) {
-    if (destroyed) return;
-    if (pointerDownPos.active) return; // Don't raycast mid-orbit drag
-    updateHoverFromPointer(e.clientX, e.clientY);
+    if (destroyed || paused) return;
+    if (pointerDownPos.active || controlsMoving) return; // Don't raycast mid-orbit drag
+    const cx = e.clientX;
+    const cy = e.clientY;
+    // Skip redundant raycasts when pointer is effectively stationary & OrbitControls is settled
+    if (!camTween && Math.abs(cx - lastPointerClientX) < 0.5 && Math.abs(cy - lastPointerClientY) < 0.5) {
+      return;
+    }
+    lastPointerClientX = cx;
+    lastPointerClientY = cy;
+
+    // Keep already-visible hover tooltip smoothly gliding via GPU transform between raycast ticks
+    if (lastHoverVisible && hoveredPick) {
+      const rect = getCanvasRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const hx = clamp(cx - rect.left, 84, Math.max(84, viewportW - 84));
+        const hy = clamp(cy - rect.top, 44, Math.max(44, viewportH - 12));
+        if (!(Math.abs(hx - lastHoverElX) < 0.25 && Math.abs(hy - lastHoverElY) < 0.25)) {
+          lastHoverElX = hx;
+          lastHoverElY = hy;
+          hoverEl.style.transform = `translate3d(${hx.toFixed(1)}px,${hy.toFixed(1)}px,0) translate(-50%,-140%)`;
+        }
+      }
+    }
+
+    const now = performance.now();
+    const elapsed = now - lastRaycastAt;
+    if (elapsed >= HOVER_RAYCAST_INTERVAL_MS) {
+      if (hoverThrottleTimer) {
+        clearTimeout(hoverThrottleTimer);
+        hoverThrottleTimer = 0;
+      }
+      lastRaycastAt = now;
+      updateHoverFromPointer(cx, cy);
+    } else {
+      pendingHoverX = cx;
+      pendingHoverY = cy;
+      if (!hoverThrottleTimer) {
+        hoverThrottleTimer = setTimeout(() => {
+          hoverThrottleTimer = 0;
+          if (destroyed || paused || pointerDownPos.active || controlsMoving) return;
+          if (!Number.isFinite(pendingHoverX) || !Number.isFinite(pendingHoverY)) return;
+          lastRaycastAt = performance.now();
+          updateHoverFromPointer(pendingHoverX, pendingHoverY);
+        }, HOVER_RAYCAST_INTERVAL_MS - elapsed);
+      }
+    }
   }
 
   function onPointerLeave() {
+    if (hoverThrottleTimer) {
+      clearTimeout(hoverThrottleTimer);
+      hoverThrottleTimer = 0;
+    }
+    lastPointerClientX = NaN;
+    lastPointerClientY = NaN;
     hoveredPick = null;
-    hoverEl.classList.remove("visible");
+    if (lastHoverVisible) {
+      lastHoverVisible = false;
+      hoverEl.classList.remove("visible");
+    }
     if (room) {
       for (const zh of room.zoneHighlights.values()) zh.targetOpacity = 0;
     }
@@ -5480,6 +6230,8 @@ export function createOfficeEngine3D(container, options = {}) {
   }
 
   function onPointerDown(e) {
+    // Immediately cancel any running flyTo / restoreCamera tween when the user grabs the canvas
+    camTween = null;
     if (e.button === 0) {
       pointerDownPos = { x: e.clientX, y: e.clientY, active: true };
     }
@@ -5492,7 +6244,7 @@ export function createOfficeEngine3D(container, options = {}) {
     const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
     if (moved > 6) return;
 
-    const pick = pickAt(e.clientX, e.clientY);
+    const pick = pickAt(e.clientX, e.clientY, true);
     if (!pick) return;
 
     if (pick.pickType === "npc") {
@@ -5506,7 +6258,9 @@ export function createOfficeEngine3D(container, options = {}) {
       const a = actors.get(pick.pickId);
       if (a) {
         callbacks.onSelectResident?.({ id: a.id, name: a.name, zone: a.zone });
-        const text = pickResidentLine(a.id, "greeting", { townHour: townState.townHour, weather: townState.weather });
+        const text =
+          pickResidentLine(a.id, "greeting", { townHour: townState.townHour, weather: townState.weather }) ||
+          pickModernFallbackLine(a.id, performance.now() / 1000);
         pushBubble({ actorId: a.id, style: "speech", text, emote: "heart", durationMs: 3800, priority: 4 });
       }
     } else if (pick.pickType === "trophy" && pick.trophy) {
@@ -5630,8 +6384,8 @@ export function createOfficeEngine3D(container, options = {}) {
     }
     townState.lastClockTickMs = nowMs;
 
-    // 2. Smooth 5-phase lighting & wall clock
-    sampleLightingTarget(townState.townHour, townState.weather, currentLayout.theme.colors, tgtLight, isInkDarkTheme());
+    // 2. Smooth 5-phase lighting & wall clock (uses MutationObserver-cached darkUi flag)
+    sampleLightingTarget(townState.townHour, townState.weather, currentLayout.theme.colors, tgtLight, cachedDarkUi);
     applyLightingLerp(Math.min(1, dt * 3.6));
     clockAccum += dt;
     if (clockAccum >= 1.5) {
@@ -5653,14 +6407,23 @@ export function createOfficeEngine3D(container, options = {}) {
     }
     controls.update();
 
-    // 4. Exterior ambiance (instanced cloud drift, ocean sailboats, Kyoto bamboo sway)
+    // 4. Exterior ambiance & weather-driven cloud drift / sailboat bob / brisk plant sway
     if (room && !reducedMotion) {
       const ext = room.exteriorRefs;
+      const w = townState.weather;
+      const cloudSpeedMul = w === "breeze" || w === "sakura_wind" ? 1.95 : w === "thunder" ? 1.75 : w === "partly_cloudy" ? 1.35 : 1.0;
+      const cloudScaleMul =
+        w === "cloudy" || w === "overcast_mist" ? 1.30
+        : w === "rain" || w === "thunder" || w === "drizzle" ? 1.38
+        : w === "partly_cloudy" ? 1.15
+        : 1.0;
       if (ext.cloudInst && ext.cloudInst.visible && ext.clouds.length > 0) {
         _quat.identity();
-        for (const cl of ext.clouds) {
-          _pos.set(cl.baseX + Math.sin(elapsedSec * cl.speed + cl.phase) * 3.5, cl.y, cl.z);
-          _scale.set(cl.sx, cl.sy, cl.sz);
+        const cnt = ext.cloudInst.count || ext.clouds.length;
+        for (let ci = 0; ci < cnt; ci++) {
+          const cl = ext.clouds[ci];
+          _pos.set(cl.baseX + Math.sin(elapsedSec * cl.speed * cloudSpeedMul + cl.phase) * 4.2, cl.y, cl.z);
+          _scale.set(cl.sx * cloudScaleMul, cl.sy * cloudScaleMul, cl.sz * cloudScaleMul);
           _m4.compose(_pos, _quat, _scale);
           ext.cloudInst.setMatrixAt(cl.idx, _m4);
         }
@@ -5669,7 +6432,7 @@ export function createOfficeEngine3D(container, options = {}) {
       if (ext.sailboatInsts && ext.sailboats.length > 0) {
         for (const sb of ext.sailboats) {
           _pos.set(
-            sb.baseX + Math.sin(elapsedSec * sb.speed + sb.phase) * 4.2,
+            sb.baseX + Math.sin(elapsedSec * sb.speed * cloudSpeedMul + sb.phase) * 4.2,
             -1.52 + Math.sin(elapsedSec * 1.8 + sb.phase) * 0.04,
             sb.baseZ,
           );
@@ -5683,8 +6446,37 @@ export function createOfficeEngine3D(container, options = {}) {
         ext.sailboatInsts.hullInst.instanceMatrix.needsUpdate = true;
         ext.sailboatInsts.sailInst.instanceMatrix.needsUpdate = true;
       }
+      const windAmp =
+        w === "breeze" ? 3.2
+        : w === "sakura_wind" ? 2.6
+        : w === "thunder" ? 2.8
+        : w === "rain" ? 1.8
+        : 1.0;
+      const windFreq = w === "breeze" || w === "thunder" ? 2.6 : w === "sakura_wind" ? 2.1 : 1.1;
       for (const bg of ext.bambooGroups) {
-        bg.group.rotation.z = Math.sin(elapsedSec * 1.1 + bg.phase) * 0.016;
+        bg.group.rotation.z = Math.sin(elapsedSec * windFreq + bg.phase) * 0.016 * windAmp;
+      }
+      // Sway interior potted foliage briskly ONLY during breezy/windy weathers (0 CPU/GPU cost when calm!)
+      const activePlantSway = w === "breeze" || w === "sakura_wind" || w === "thunder";
+      if (ext.plantSwayBuckets.length > 0 && (activePlantSway || plantsNeedSwayReset)) {
+        const leafAmp = activePlantSway ? (w === "breeze" ? 0.115 : w === "sakura_wind" ? 0.085 : 0.075) : 0;
+        const leafFreq = w === "breeze" ? 3.4 : 2.6;
+        for (let bi = 0; bi < ext.plantSwayBuckets.length; bi++) {
+          const b = ext.plantSwayBuckets[bi];
+          const items = b.items;
+          for (let li = 0; li < items.length; li++) {
+            const it = items[li];
+            const sw = activePlantSway ? Math.sin(elapsedSec * leafFreq + it.phase) * leafAmp : 0;
+            _pos.set(it.x, it.y, it.z);
+            _swayEuler.set(it.rx + sw * 0.55, it.ry, it.rz + sw, "YXZ");
+            _quat.setFromEuler(_swayEuler);
+            _scale.set(it.s, it.s, it.s);
+            _m4.compose(_pos, _quat, _scale);
+            b.inst.setMatrixAt(li, _m4);
+          }
+          b.inst.instanceMatrix.needsUpdate = true;
+        }
+        plantsNeedSwayReset = activePlantSway;
       }
     }
 
@@ -5725,8 +6517,8 @@ export function createOfficeEngine3D(container, options = {}) {
       const wsList = room.workstations;
       if (monitorAccum >= 0.08 && wsList.size > 0 && room.monitorAtlas) {
         monitorAccum = 0;
-        const isNight = townState.dayPhase === "night" || townState.dayPhase === "evening";
-        const tgtEm = isNight ? 0.72 : 0.45;
+        const isNight = townState.dayPhase === "night" || townState.dayPhase === "evening" || cachedDarkUi;
+        const tgtEm = isNight ? 0.88 : 0.45;
         room.monitorScreenMat.emissiveIntensity += (tgtEm - room.monitorScreenMat.emissiveIntensity) * 0.28;
 
         let idx = 0;
@@ -5771,14 +6563,26 @@ export function createOfficeEngine3D(container, options = {}) {
       }
     }
 
-    // 7. Expire stale bubbles
+    // 7. Expire stale bubbles & batch-measure any newly changed bubble dimensions ONCE before DOM writes
     for (const [aid, b] of bubblesByActor.entries()) {
       if (nowMs >= b.expiresAt) {
         bubblesByActor.delete(aid);
         const a = actors.get(aid);
         if (a?.dom) {
           a.dom.bubbleEl.style.opacity = "0";
-          a.dom.bubbleEl.style.visibility = "hidden";
+          if (a.dom.bubbleVisible) {
+            a.dom.bubbleVisible = false;
+            a.dom.bubbleEl.style.visibility = "hidden";
+          }
+        }
+      } else if (b.sizeDirty) {
+        const a = actors.get(aid);
+        if (a?.dom) {
+          const ow = a.dom.bubbleEl.offsetWidth;
+          const oh = a.dom.bubbleEl.offsetHeight;
+          b.cachedW = ow > 0 ? ow : 224;
+          b.cachedH = oh > 0 ? oh : 76;
+          b.sizeDirty = false;
         }
       }
     }
@@ -5838,11 +6642,12 @@ export function createOfficeEngine3D(container, options = {}) {
                 : Math.random() < 0.45
                   ? "greeting"
                   : "idle";
-          const text = pickResidentLine(a.id, cat, {
-            townHour: townState.townHour,
-            weather: townState.weather,
-            seed: Math.floor(nowMs / 1000),
-          });
+          const text =
+            pickResidentLine(a.id, cat, {
+              townHour: townState.townHour,
+              weather: townState.weather,
+              seed: Math.floor(nowMs / 1000),
+            }) || pickModernFallbackLine(a.id, Math.floor(nowMs / 1000) + a.seed);
           if (text) {
             pushBubble({ actorId: a.id, style: "speech", text, durationMs: 4200, priority: 1 }, nowMs);
           }
@@ -5987,18 +6792,18 @@ export function createOfficeEngine3D(container, options = {}) {
       }
       r.root.rotation.y = a.yaw;
 
-      // 3D -> 2D Viewport Projection for Bubbles, Real-Task [!], Golden ? & Offscreen [!] Arrows
+      // 3D -> 2D Viewport Projection for Bubbles, Real-Task [!] & Offscreen [!] Arrows (GPU translate3d, >=0.25px dirty skip!)
       _projVec.set(r.root.position.x, 1.78, r.root.position.z).project(camera);
       const behind = _projVec.z > 1;
       const sx = (_projVec.x * 0.5 + 0.5) * viewportW;
       const sy = (-_projVec.y * 0.5 + 0.5) * viewportH;
       const inView = !behind && sx > 14 && sx < viewportW - 14 && sy > 36 && sy < viewportH - 16;
 
-      // Priority status badge: 1) REAL-TASK-ONLY red [!], 2) B-track side-quest golden `?`, 3) reverseQuest `💡`
-      const hasSideChoice = !a.urgent && sideQuestChoiceNpcIds.has(a.id);
-      const hasIdea = !a.urgent && !hasSideChoice && Boolean(a.reverseQuest);
-      const badgeEl = a.dom.badgeEl;
-      const edgeEl = a.dom.edgeEl;
+      // Priority status badge: 1) REAL-TASK-ONLY red [!], 2) reverseQuest `💡` (no side-quest golden `?`!)
+      const hasIdea = !a.urgent && Boolean(a.reverseQuest);
+      const dom = a.dom;
+      const badgeEl = dom.badgeEl;
+      const edgeEl = dom.edgeEl;
 
       if (a.urgent) {
         if (inView) {
@@ -6007,12 +6812,25 @@ export function createOfficeEngine3D(container, options = {}) {
             badgeEl.className = "vega-o3d-badge kind-urgent";
             badgeEl.textContent = "[!] 待处理";
           }
-          badgeEl.style.display = "inline-flex";
-          badgeEl.style.left = `${sx.toFixed(1)}px`;
-          badgeEl.style.top = `${(sy - 8).toFixed(1)}px`;
-          edgeEl.style.display = "none";
+          if (!dom.badgeVisible) {
+            dom.badgeVisible = true;
+            badgeEl.style.display = "inline-flex";
+          }
+          const by = sy - 8;
+          if (!(Math.abs(sx - dom.badgeX) < 0.25 && Math.abs(by - dom.badgeY) < 0.25)) {
+            dom.badgeX = sx;
+            dom.badgeY = by;
+            badgeEl.style.transform = `translate3d(${sx.toFixed(1)}px,${by.toFixed(1)}px,0) translate(-50%,-100%)`;
+          }
+          if (dom.edgeVisible) {
+            dom.edgeVisible = false;
+            edgeEl.style.display = "none";
+          }
         } else {
-          badgeEl.style.display = "none";
+          if (dom.badgeVisible) {
+            dom.badgeVisible = false;
+            badgeEl.style.display = "none";
+          }
           // Offscreen clickable directional [!] arrow clamped cleanly to viewport perimeter
           const cx = viewportW * 0.5;
           const cy = viewportH * 0.5;
@@ -6042,57 +6860,76 @@ export function createOfficeEngine3D(container, options = {}) {
             txt.textContent = `[!] ${a.name}`;
             edgeEl.appendChild(chev);
             edgeEl.appendChild(txt);
+            dom.edgeDeg = NaN;
           }
-          edgeEl.firstChild.style.transform = `rotate(${(ang * 180 / Math.PI).toFixed(1)}deg)`;
-          edgeEl.style.display = "inline-flex";
-          edgeEl.style.left = `${ex.toFixed(1)}px`;
-          edgeEl.style.top = `${ey.toFixed(1)}px`;
+          const deg = (ang * 180) / Math.PI;
+          if (!(Math.abs(deg - dom.edgeDeg) < 0.25)) {
+            dom.edgeDeg = deg;
+            edgeEl.firstChild.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+          }
+          if (!dom.edgeVisible) {
+            dom.edgeVisible = true;
+            edgeEl.style.display = "inline-flex";
+          }
+          if (!(Math.abs(ex - dom.edgeX) < 0.25 && Math.abs(ey - dom.edgeY) < 0.25)) {
+            dom.edgeX = ex;
+            dom.edgeY = ey;
+            edgeEl.style.transform = `translate3d(${ex.toFixed(1)}px,${ey.toFixed(1)}px,0) translate(-50%,-50%)`;
+          }
         }
-      } else if (hasSideChoice && inView) {
-        edgeEl.style.display = "none";
-        if (badgeEl.dataset.mode !== "quest") {
-          badgeEl.dataset.mode = "quest";
-          badgeEl.className = "vega-o3d-badge kind-quest";
-          badgeEl.textContent = "? 奇遇抉择";
-        }
-        badgeEl.style.display = "inline-flex";
-        badgeEl.style.left = `${sx.toFixed(1)}px`;
-        badgeEl.style.top = `${(sy - 8).toFixed(1)}px`;
       } else if (hasIdea && inView) {
-        edgeEl.style.display = "none";
+        if (dom.edgeVisible) {
+          dom.edgeVisible = false;
+          edgeEl.style.display = "none";
+        }
         if (badgeEl.dataset.mode !== "idea") {
           badgeEl.dataset.mode = "idea";
           badgeEl.className = "vega-o3d-badge kind-idea";
           badgeEl.textContent = "💡 有建议";
         }
-        badgeEl.style.display = "inline-flex";
-        badgeEl.style.left = `${sx.toFixed(1)}px`;
-        badgeEl.style.top = `${(sy - 8).toFixed(1)}px`;
+        if (!dom.badgeVisible) {
+          dom.badgeVisible = true;
+          badgeEl.style.display = "inline-flex";
+        }
+        const by = sy - 8;
+        if (!(Math.abs(sx - dom.badgeX) < 0.25 && Math.abs(by - dom.badgeY) < 0.25)) {
+          dom.badgeX = sx;
+          dom.badgeY = by;
+          badgeEl.style.transform = `translate3d(${sx.toFixed(1)}px,${by.toFixed(1)}px,0) translate(-50%,-100%)`;
+        }
       } else {
-        badgeEl.style.display = "none";
-        edgeEl.style.display = "none";
+        if (dom.badgeVisible) {
+          dom.badgeVisible = false;
+          badgeEl.style.display = "none";
+        }
+        if (dom.edgeVisible) {
+          dom.edgeVisible = false;
+          edgeEl.style.display = "none";
+        }
       }
 
       const activeBubble = bubblesByActor.get(a.id);
       if (activeBubble && inView) {
-        const bEl = a.dom.bubbleEl;
-        bEl.style.visibility = "visible";
-        if (!activeBubble.cachedH || !activeBubble.cachedW) {
-          const ow = bEl.offsetWidth;
-          const oh = bEl.offsetHeight;
-          if (ow > 0) activeBubble.cachedW = ow;
-          if (oh > 0) activeBubble.cachedH = oh;
+        if (!dom.bubbleVisible) {
+          dom.bubbleVisible = true;
+          dom.bubbleEl.style.visibility = "visible";
         }
-        const badgeLift = (a.urgent || hasSideChoice || hasIdea) ? 38 : 10;
-        _bubbleAnchors.push({
-          actor: a,
-          x: sx,
-          y: sy - badgeLift,
-          w: activeBubble.cachedW || 224,
-          h: activeBubble.cachedH || 76,
-        });
-      } else if (a.dom.bubbleEl.style.visibility !== "hidden") {
-        a.dom.bubbleEl.style.visibility = "hidden";
+        const badgeLift = (a.urgent || hasIdea) ? 38 : 10;
+        const slotIdx = _bubbleAnchors.length;
+        let anchorObj = _bubbleAnchorPool[slotIdx];
+        if (!anchorObj) {
+          anchorObj = { actor: null, x: 0, y: 0, w: 224, h: 76 };
+          _bubbleAnchorPool.push(anchorObj);
+        }
+        anchorObj.actor = a;
+        anchorObj.x = sx;
+        anchorObj.y = sy - badgeLift;
+        anchorObj.w = activeBubble.cachedW || 224;
+        anchorObj.h = activeBubble.cachedH || 76;
+        _bubbleAnchors.push(anchorObj);
+      } else if (dom.bubbleVisible) {
+        dom.bubbleVisible = false;
+        dom.bubbleEl.style.visibility = "hidden";
       }
 
       if (shadowIdx < MAX_ACTOR_SHADOWS) {
@@ -6171,8 +7008,13 @@ export function createOfficeEngine3D(container, options = {}) {
         }
         cur.x = clamp(cur.x, minX, maxX);
         cur.y = clamp(cur.y, minY, maxY);
-        cur.actor.dom.bubbleEl.style.left = `${cur.x.toFixed(1)}px`;
-        cur.actor.dom.bubbleEl.style.top = `${cur.y.toFixed(1)}px`;
+        const bDom = cur.actor.dom;
+        // Skip compositor invalidation when projected position shifted by < 0.25px!
+        if (!(Math.abs(cur.x - bDom.bubbleX) < 0.25 && Math.abs(cur.y - bDom.bubbleY) < 0.25)) {
+          bDom.bubbleX = cur.x;
+          bDom.bubbleY = cur.y;
+          bDom.bubbleEl.style.transform = `translate3d(${cur.x.toFixed(1)}px,${cur.y.toFixed(1)}px,0) translate(-50%,-100%)`;
+        }
       }
     }
 
@@ -6248,10 +7090,49 @@ export function createOfficeEngine3D(container, options = {}) {
     const dist = camera.position.distanceTo(controls.target);
     const baseDist = 28.5;
     return {
+      style: "3d",
+      pos: [
+        Number(camera.position.x.toFixed(4)),
+        Number(camera.position.y.toFixed(4)),
+        Number(camera.position.z.toFixed(4)),
+      ],
+      target: [
+        Number(controls.target.x.toFixed(4)),
+        Number(controls.target.y.toFixed(4)),
+        Number(controls.target.z.toFixed(4)),
+      ],
       x: grid.gx * currentLayout.tileSize,
       y: grid.gy * currentLayout.tileSize,
       scale: Number(clamp(baseDist / Math.max(1, dist), 0.5, 4.0).toFixed(3)),
     };
+  }
+
+  function restoreCamera(camState, opts = {}) {
+    const shouldAnimate = opts?.animate !== false;
+    const rawDur = Number(opts?.duration);
+    const durationSec = !shouldAnimate
+      ? 0
+      : Number.isFinite(rawDur)
+        ? (rawDur > 10 ? rawDur / 1000 : Math.max(0, rawDur))
+        : 0.46;
+    if (!camState || typeof camState !== "object" || (camState.style && camState.style !== "3d")) {
+      resetCamera(shouldAnimate);
+      return;
+    }
+    const p = camState.pos;
+    const t = camState.target;
+    if (
+      !Array.isArray(p) || p.length < 3 ||
+      !Array.isArray(t) || t.length < 3 ||
+      !Number.isFinite(Number(p[0])) || !Number.isFinite(Number(p[1])) || !Number.isFinite(Number(p[2])) ||
+      !Number.isFinite(Number(t[0])) || !Number.isFinite(Number(t[1])) || !Number.isFinite(Number(t[2]))
+    ) {
+      resetCamera(shouldAnimate);
+      return;
+    }
+    const endPos = new THREE.Vector3(Number(p[0]), Number(p[1]), Number(p[2]));
+    const endTarget = new THREE.Vector3(Number(t[0]), Number(t[1]), Number(t[2]));
+    flyCameraTo(endPos, endTarget, durationSec);
   }
 
   function resize() {
@@ -6265,6 +7146,10 @@ export function createOfficeEngine3D(container, options = {}) {
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    cachedCanvasRect = rect.width > 0 && rect.height > 0
+      ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+      : null;
+    canvasRectDirty = !cachedCanvasRect;
   }
 
   function onVisibilityChange() {
@@ -6302,8 +7187,9 @@ export function createOfficeEngine3D(container, options = {}) {
   let themeObserver = null;
   if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.documentElement) {
     themeObserver = new MutationObserver(() => {
+      cachedDarkUi = isInkDarkTheme();
       updateOverlayTone();
-      sampleLightingTarget(townState.townHour, townState.weather, currentLayout.theme.colors, tgtLight, isInkDarkTheme());
+      sampleLightingTarget(townState.townHour, townState.weather, currentLayout.theme.colors, tgtLight, cachedDarkUi);
       applyLightingLerp(1.0);
       if (!paused && !destroyed && room) {
         try { renderer.render(scene, camera); } catch {}
@@ -6316,8 +7202,13 @@ export function createOfficeEngine3D(container, options = {}) {
   renderer.domElement.addEventListener("pointerleave", onPointerLeave);
   renderer.domElement.addEventListener("pointerdown", onPointerDown);
   renderer.domElement.addEventListener("pointerup", onPointerUp);
+  renderer.domElement.addEventListener("wheel", onWheelCancelTween, { passive: true });
   renderer.domElement.addEventListener("webglcontextlost", onContextLost);
   renderer.domElement.addEventListener("webglcontextrestored", onContextRestored);
+  if (typeof window !== "undefined") {
+    window.addEventListener("scroll", markCanvasRectDirty, { passive: true, capture: true });
+    window.addEventListener("resize", markCanvasRectDirty, { passive: true });
+  }
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
   }
@@ -6337,6 +7228,10 @@ export function createOfficeEngine3D(container, options = {}) {
     destroyed = true;
     stopLoop();
     clearTimeout(viewportDebounceTimer);
+    if (hoverThrottleTimer) {
+      clearTimeout(hoverThrottleTimer);
+      hoverThrottleTimer = 0;
+    }
     for (const s of activeScripts) {
       for (const tid of s.timers) clearTimeout(tid);
     }
@@ -6348,8 +7243,13 @@ export function createOfficeEngine3D(container, options = {}) {
     renderer.domElement.removeEventListener("pointerleave", onPointerLeave);
     renderer.domElement.removeEventListener("pointerdown", onPointerDown);
     renderer.domElement.removeEventListener("pointerup", onPointerUp);
+    renderer.domElement.removeEventListener("wheel", onWheelCancelTween);
     renderer.domElement.removeEventListener("webglcontextlost", onContextLost);
     renderer.domElement.removeEventListener("webglcontextrestored", onContextRestored);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("scroll", markCanvasRectDirty, true);
+      window.removeEventListener("resize", markCanvasRectDirty);
+    }
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     }
@@ -6399,6 +7299,7 @@ export function createOfficeEngine3D(container, options = {}) {
     flyToZone,
     flyToPreset,
     resetCamera,
+    restoreCamera,
     zoomBy,
     getCamera,
     setPinnedIds(ids) {
@@ -6447,8 +7348,8 @@ export function createOfficeEngine3D(container, options = {}) {
       let toX = Number.isFinite(guide.toX) ? worldPxTo3D(guide.toX, guide.toY ?? 0, currentLayout.tileSize).x : NaN;
       let toZ = Number.isFinite(guide.toY) ? worldPxTo3D(guide.toX ?? 0, guide.toY, currentLayout.tileSize).z : NaN;
       if (Number.isFinite(guide.clientX) && Number.isFinite(guide.clientY)) {
-        const rect = renderer.domElement.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
+        const rect = getCanvasRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
           _pointerNdc.x = ((guide.clientX - rect.left) / rect.width) * 2 - 1;
           _pointerNdc.y = -((guide.clientY - rect.top) / rect.height) * 2 + 1;
           _raycaster.setFromCamera(_pointerNdc, camera);
@@ -6491,10 +7392,23 @@ export function createOfficeEngine3D(container, options = {}) {
     pause() {
       paused = true;
       stopLoop();
+      lastFrameMs = 0;
+      townState.lastClockTickMs = 0;
+      monitorAccum = 0;
+      if (hoverThrottleTimer) {
+        clearTimeout(hoverThrottleTimer);
+        hoverThrottleTimer = 0;
+      }
       emitViewportSummaryNow();
     },
     resume() {
       paused = false;
+      lastFrameMs = 0;
+      townState.lastClockTickMs = 0;
+      monitorAccum = 0;
+      cachedDarkUi = isInkDarkTheme();
+      canvasRectDirty = true;
+      updateOverlayTone();
       if (typeof document === "undefined" || !document.hidden) startLoop();
       emitViewportSummaryNow();
     },
