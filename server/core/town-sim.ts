@@ -20,14 +20,17 @@ import { THOUGHTS_KIND, type EmployeeThoughtsState } from "./thoughts";
 import { THOUGHT_KINDS } from "../../shared/thoughts";
 import type { MoodWeatherId } from "../../shared/mood-weather";
 import {
+  DEFAULT_VIVIDNESS_TIER,
   NPC_ACTIVITY_LABELS,
   TOWN_DAY_CYCLE_MS,
   TOWN_TROPHY_ICONS,
   TOWN_ZONES,
   TOWN_ZONE_LABELS,
   computeTownClock,
+  dayPhaseForHour,
   isResidentMode,
   isTownTrophyIcon,
+  isTownWeatherId,
   isTownZoneId,
   isVividnessTier,
   type BoardReactionItem,
@@ -35,11 +38,13 @@ import {
   type CoopJournalEntry,
   type NpcActivity,
   type NpcIntentUpdate,
+  type NpcLifeState,
   type NpcNeeds,
   type NpcPriority,
   type NpcRelationDossierItem,
   type NpcWorldState,
   type TavernTopic,
+  type TownAmbientWeatherId,
   type TownBondView,
   type TownChronicle,
   type TownNpcDossier,
@@ -59,14 +64,13 @@ import {
   type TownWorldEvent,
   type TownWorldEventKind,
   type TownZoneId,
-  type VividnessTier,
 } from "../../shared/town-types";
-import { pickNextDistinctLayoutSeed } from "../../shared/office-layout";
 import {
   NPC_WORLD_STATE_KIND,
   TOWN_STATE_KIND,
   appendEpisodicEntry,
   detectChatWorldIntent,
+  ensureNpcLifeState,
   extractSafeWorkFlavor,
   getEpisodicEntries,
   recordPrivateChatEpisodic,
@@ -77,21 +81,20 @@ import {
   buildDramaActorInfo,
   listChronicles,
   listGroupNpcBonds,
-  listTavernTopics,
   loadRumorBoard,
   normalizeBudgetLedger,
   seedTownRumor,
-  upsertAsymmetricNpcBond,
 } from "./town-drama";
-import { assert, type Obj } from "./util";
+import { assert } from "./util";
 
 /**
- * Layer 1 Deterministic Living-World Simulation Engine for 「织星佣兵镇 (Vega Mercenary Town)」.
+ * Layer 1 Deterministic Living-World Simulation Engine for 「现代创意工作室 (Vega Studio)」.
  *
  * - Runs a 5-second zero-token simulation tick ONLY for groups with active viewers (idle = 0 CPU / 0 tokens).
  * - Strict semantic-only state `(zone, slotId, activity)` — NEVER stores or emits tile `{x, y}` coordinates!
+ * - Synchronized to real-world Beijing wall clock with a cozy late-night awake guardrail (`nap <= 25%`).
+ * - Immutable per-group layout (`layoutSeed` locked to `0`, derived purely from `groupId`).
  * - All state persists inside `objects(kind, id, data)` keyed by `g:<groupId>` — ZERO DB Schema v6 changes.
- * - Real A-track tasks always stay strictly in `employee_tasks`; B-track side quests live in `objects("town-side-quest")`.
  */
 
 export const TOWN_TROPHIES_KIND = "town-trophies";
@@ -137,8 +140,12 @@ const DEFAULT_OPTS = {
   viewerIdleMs: 5 * 60_000,
   offlineThresholdMs: 2 * 60 * 60_000,
   chronicleMinIntervalMs: 4 * 60 * 60_000,
-  encounterCooldownMs: 45_000,
+  encounterCooldownMs: 90_000,
 };
+
+export const WEATHER_MIN_INTERVAL_MS = 20 * 60_000;
+export const WEATHER_MAX_INTERVAL_MS = 40 * 60_000;
+export const NIGHT_MAX_NAP_RATIO = 0.25;
 
 const HARD_PREEMPTED_PRIORITIES = new Set<NpcPriority>([
   "sleeping",
@@ -147,121 +154,22 @@ const HARD_PREEMPTED_PRIORITIES = new Set<NpcPriority>([
   "talking_to_player",
 ]);
 
-const SIDE_QUEST_TEMPLATES: ReadonlyArray<{
-  title: string;
-  premise: string;
-  zone: TownZoneId;
-  dilemmaPrompt: string;
-  optionA: { label: string; hint: string; story: string; icon: TownTrophyIcon; trophyTitle: string };
-  optionB: { label: string; hint: string; story: string; icon: TownTrophyIcon; trophyTitle: string };
-}> = [
-  {
-    title: "寻回偷吃烘焙师可颂的橘猫",
-    premise: "清晨刚出炉的三只黄油可颂不翼而飞，喷泉广场留下一串可疑的梅花小脚印。",
-    zone: "plaza",
-    dilemmaPrompt: "橘猫正蹲在喷泉石雕顶上眯眼打哈欠，你们打算怎么请它下来？",
-    optionA: {
-      label: "用逻辑矩阵三面包抄",
-      hint: "计算跳跃抛物线精准拦截",
-      story: "大家在广场拉出严密的战术走位，结果橘猫优雅翻身钻进纸箱自投罗网，顺便还蹭掉了一只毛绒铃铛留念。",
-      icon: "cat_plush",
-      trophyTitle: "可颂大盗橘猫摆件",
-    },
-    optionB: {
-      label: "搬出酒馆小鱼干诱捕",
-      hint: "用香气攻陷猫猫防线",
-      story: "刚晃了晃小鱼干罐头，橘猫立刻踩着猫步跳进怀里乖乖交出最后半块可颂碎屑，烘焙师感动得送了一只橘猫布偶。",
-      icon: "cat_plush",
-      trophyTitle: "小鱼干和解猫摆件",
-    },
-  },
-  {
-    title: "调查喷泉深夜发光事件",
-    premise: "有夜猫子市民目击喷泉池底半夜泛起蓝绿色星光，怀疑是星陨碎屑掉进了水管。",
-    zone: "altar",
-    dilemmaPrompt: "顺着水纹追到星陨祭坛边，发现一块嗡嗡震动的发光小石子，怎么处理？",
-    optionA: {
-      label: "拿放大镜逐层光谱分析",
-      hint: "严谨考证绝不放过细节",
-      story: "仔细测完才发现那是块被水冲亮的荧光星矿，顺手嵌进了一枚迷你罗盘里，夜里走街再也不怕摸黑。",
-      icon: "star_compass",
-      trophyTitle: "星光水纹罗盘",
-    },
-    optionB: {
-      label: "当场举行一场中二封印礼",
-      hint: "仪式感拉满顺手拍照留念",
-      story: "一场声势浩大的中二封印把路过的邮差都看乐了，荧光矿石安静下来成了广场夜景新打卡点。",
-      icon: "firework_box",
-      trophyTitle: "星夜奇闻烟花匣",
-    },
-  },
-  {
-    title: "护送商队咖啡豆过迷雾桥",
-    premise: "星辉酒馆订购的秘制深烘豆卡在飞艇港雾区，眼看下午茶时间要断供了！",
-    zone: "gate",
-    dilemmaPrompt: "迷雾桥边风大雾浓，前面有两条路通回酒馆，选哪条？",
-    optionA: {
-      label: "举暖灯走石板大路硬冲",
-      hint: "稳扎稳打绝不撒豆",
-      story: "大家举着暖灯排成一字长蛇护着木箱冲出迷雾，老麦感动到当场手冲了镇上最香的一壶限定特调。",
-      icon: "coffee_crown",
-      trophyTitle: "迷雾护豆王冠杯",
-    },
-    optionB: {
-      label: "抄图书馆后巷捷径速运",
-      hint: "快人一步但得轻手轻脚",
-      story: "一行人蹑手蹑脚抱着豆袋飞奔穿巷，居然一粒没撒还提前十分钟到店，赢得老麦亲颁浓缩王冠杯！",
-      icon: "coffee_crown",
-      trophyTitle: "疾风手冲王冠杯",
-    },
-  },
-  {
-    title: "劝返公告板涂鸦史莱姆",
-    premise: "一只爱凑热闹的果冻史莱姆趁夜在公会软木板上画满歪扭星星，害悬赏纸粘成一团。",
-    zone: "guild_board",
-    dilemmaPrompt: "软乎乎的史莱姆正举着小画笔眨巴眼，怎么办？",
-    optionA: {
-      label: "给它单独划一块涂鸦角",
-      hint: "疏堵结合收编成吉祥物",
-      story: "史莱姆喜滋滋搬去公告板角落专职画每日天气小图标，还吐出一只晶莹标本瓶当谢礼。",
-      icon: "bug_jar",
-      trophyTitle: "星光史莱姆玻璃瓶",
-    },
-    optionB: {
-      label: "拿旧报纸跟它斗画分胜负",
-      hint: "用艺术实力让它心服口服",
-      story: "三轮即兴像素画比拼下来史莱姆佩服得五体投地，乖乖帮着把所有悬赏纸按颜色重新码齐。",
-      icon: "golden_scroll",
-      trophyTitle: "像素斗画金羽卷",
-    },
-  },
-];
-
-const RANDOM_TAVERN_TOPICS: ReadonlyArray<string> = [
-  "如果给咱们织星镇加一项最离谱但好用的新设施，你投给什么？",
-  "大家最想把哪类重复麻烦事彻底自动化掉，从此躺平喝咖啡？",
-  "深夜赶工派和清晨早起派，到底哪边效率更高？",
-  "如果明天飞艇港停来一艘神秘补给船，你最希望船上装着什么装备？",
-  "最近手头这些活里，有没有哪件事其实可以换个更巧妙的捷径？",
-  "咖啡、热茶还是气泡水——谁才是工坊续命之王？",
-];
-
 const STAGE_TITLES: Record<RelationshipStage, string> = {
-  hostile: "保持距离的同镇人",
-  wary: "尚在观察的新面孔",
-  stranger: "刚入镇的同行伙伴",
-  acquaintance: "常碰面的熟识搭档",
-  friendly: "并肩作战的融洽伙伴",
+  hostile: "保持距离的同事",
+  wary: "尚在磨合的新同事",
+  stranger: "刚入组的同行伙伴",
+  acquaintance: "常碰面的熟识同事",
+  friendly: "并肩推进的融洽伙伴",
   trusted: "心照不宣的资深拍档",
-  soulmate: "生死相托的织星挚友",
+  soulmate: "默契十足的核心搭档",
 };
 
 const MOOD_FRIENDLY_LABELS: Record<MoodId, string> = {
   excited: "精神抖擞、兴致高涨",
-  proud: "干成大事后有点小得意",
+  proud: "顺利交付后有点小得意",
   playful: "心情轻快、爱开玩笑",
   curious: "眼冒好奇小星星",
-  content: "惬意舒坦、步子悠闲",
+  content: "惬意舒坦、节奏松弛",
   warm: "心里暖洋洋的",
   focused: "思路清亮、节奏稳当",
   serene: "平静安然、不急不躁",
@@ -275,7 +183,7 @@ const MOOD_FRIENDLY_LABELS: Record<MoodId, string> = {
   bored: "闲得想找点新鲜事干",
 };
 
-const WEATHER_SEVERITY: Record<MoodWeatherId, number> = {
+const MOOD_WEATHER_SCORE: Record<MoodWeatherId, number> = {
   sparkle_sun: 0,
   sun: 1,
   partly_cloudy: 2,
@@ -285,15 +193,48 @@ const WEATHER_SEVERITY: Record<MoodWeatherId, number> = {
   rain: 6,
   thunder: 7,
 };
-const WEATHER_BY_SCORE: MoodWeatherId[] = [
+
+const BRIGHT_WEATHERS = new Set<TownAmbientWeatherId>([
   "sparkle_sun",
   "sun",
-  "partly_cloudy",
   "breeze",
+  "sakura_wind",
+  "rainbow_clear",
+]);
+
+const COZY_GLOOM_WEATHERS = new Set<TownAmbientWeatherId>([
   "cloudy",
+  "overcast_mist",
   "drizzle",
   "rain",
-  "thunder",
+  "snow",
+]);
+
+/** Natural Markov transition weights across all 12 ambient weathers (`storm_fog` is outage-only!). */
+export const WEATHER_MARKOV_TRANSITIONS: Readonly<
+  Record<TownAmbientWeatherId, ReadonlyArray<readonly [TownAmbientWeatherId, number]>>
+> = Object.freeze({
+  sparkle_sun: [["sun", 35], ["breeze", 25], ["partly_cloudy", 22], ["sakura_wind", 18]],
+  sun: [["partly_cloudy", 28], ["breeze", 26], ["sparkle_sun", 24], ["sakura_wind", 22]],
+  partly_cloudy: [["sun", 26], ["breeze", 24], ["cloudy", 26], ["overcast_mist", 12], ["sakura_wind", 12]],
+  breeze: [["sakura_wind", 30], ["partly_cloudy", 26], ["sun", 24], ["sparkle_sun", 12], ["cloudy", 8]],
+  cloudy: [["drizzle", 28], ["overcast_mist", 24], ["partly_cloudy", 22], ["snow", 16], ["rain", 10]],
+  overcast_mist: [["partly_cloudy", 30], ["drizzle", 24], ["cloudy", 22], ["sun", 14], ["snow", 10]],
+  drizzle: [["rain", 32], ["cloudy", 24], ["rainbow_clear", 24], ["overcast_mist", 12], ["snow", 8]],
+  rain: [["rainbow_clear", 36], ["thunder", 22], ["drizzle", 24], ["cloudy", 18]],
+  thunder: [["rain", 44], ["rainbow_clear", 32], ["cloudy", 16], ["overcast_mist", 8]],
+  snow: [["partly_cloudy", 28], ["cloudy", 24], ["overcast_mist", 22], ["sparkle_sun", 16], ["breeze", 10]],
+  sakura_wind: [["sun", 30], ["sparkle_sun", 26], ["breeze", 26], ["partly_cloudy", 18]],
+  rainbow_clear: [["sun", 38], ["sparkle_sun", 34], ["breeze", 18], ["partly_cloudy", 10]],
+});
+
+const INITIAL_WEATHER_POOL: readonly TownAmbientWeatherId[] = [
+  "partly_cloudy",
+  "sun",
+  "breeze",
+  "sparkle_sun",
+  "sakura_wind",
+  "overcast_mist",
 ];
 
 function newId(prefix: string) {
@@ -304,19 +245,160 @@ function clamp(v: number, min: number, max: number) {
   return Math.max(min, Math.min(max, v));
 }
 
-function normalizeLayoutSeed(value: unknown, fallback = 0): number {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return Math.abs(Math.trunc(value)) % 2_147_483_647;
-  }
-  return fallback;
-}
-
 function stableHash(seed: string): number {
   let h = 2166136261;
   for (let i = 0; i < seed.length; i++) {
     h = Math.imul(h ^ seed.charCodeAt(i), 16777619) >>> 0;
   }
   return h;
+}
+
+function disabledFeatureError(message: string, feature: string): Error & { statusCode: number; data: { disabled: true; feature: string } } {
+  return Object.assign(new Error(message), {
+    statusCode: 410,
+    data: { disabled: true as const, feature },
+  });
+}
+
+/** Deterministic 20–40 min cadence between noticeable ambient weather transitions. */
+export function nextWeatherIntervalMs(groupId: string, weatherUpdatedAt: number): number {
+  const bucket = Math.floor(Math.max(0, weatherUpdatedAt) / 600_000);
+  const spanMin = (WEATHER_MAX_INTERVAL_MS - WEATHER_MIN_INTERVAL_MS) / 60_000; // 20
+  const offsetMin = stableHash(`${groupId}:wint:${bucket}`) % (spanMin + 1); // 0..20
+  return WEATHER_MIN_INTERVAL_MS + offsetMin * 60_000;
+}
+
+export function pickInitialWeather(groupId: string, townHour: number): TownAmbientWeatherId {
+  const phase = dayPhaseForHour(townHour);
+  const idx = stableHash(`${groupId}:winit`) % INITIAL_WEATHER_POOL.length;
+  if (phase === "dawn" && idx % 3 === 0) return "overcast_mist";
+  return INITIAL_WEATHER_POOL[idx];
+}
+
+/**
+ * Smooth natural Markov weather transitions across all 12 ambient weathers,
+ * gently nudged by time-of-day and team mood. NEVER returns `storm_fog` unless overridden by `activeEvent`.
+ */
+export function computeNextAmbientWeather(input: {
+  groupId: string;
+  current: TownWeatherId;
+  moodWeathers: readonly MoodWeatherId[];
+  activeEvent: TownWorldEvent | null;
+  townHour: number;
+  now: number;
+  /** Optional deterministic roll in `[0, 1)` for testing specific branches. */
+  roll?: number;
+}): TownWeatherId {
+  if (input.activeEvent?.weatherOverride) return input.activeEvent.weatherOverride;
+
+  // Recover smoothly from outage `storm_fog` once `mist_outage` finishes.
+  const baseCurrent: TownAmbientWeatherId =
+    input.current === "storm_fog" || !(input.current in WEATHER_MARKOV_TRANSITIONS)
+      ? "overcast_mist"
+      : (input.current as TownAmbientWeatherId);
+
+  const phase = dayPhaseForHour(input.townHour);
+  const avgMoodScore = input.moodWeathers.length
+    ? input.moodWeathers.reduce((sum, w) => sum + (MOOD_WEATHER_SCORE[w] ?? 2), 0) / input.moodWeathers.length
+    : 2.2;
+
+  const baseEdges = WEATHER_MARKOV_TRANSITIONS[baseCurrent];
+  const weightMap = new Map<TownAmbientWeatherId, number>();
+  for (const [target, w] of baseEdges) weightMap.set(target, w);
+
+  // Subtle time-of-day atmospheric nudges (e.g. dawn → overcast_mist, dusk → breeze/rainbow)
+  if (phase === "dawn" && baseCurrent !== "overcast_mist") {
+    weightMap.set("overcast_mist", (weightMap.get("overcast_mist") ?? 0) + 18);
+    if (baseCurrent !== "breeze") weightMap.set("breeze", (weightMap.get("breeze") ?? 0) + 6);
+  } else if (phase === "dusk") {
+    if (baseCurrent !== "breeze") weightMap.set("breeze", (weightMap.get("breeze") ?? 0) + 10);
+    if (baseCurrent === "rain" || baseCurrent === "drizzle") {
+      weightMap.set("rainbow_clear", (weightMap.get("rainbow_clear") ?? 0) + 10);
+    }
+  } else if (phase === "night") {
+    if (baseCurrent === "cloudy" || baseCurrent === "overcast_mist" || baseCurrent === "drizzle") {
+      weightMap.set("snow", (weightMap.get("snow") ?? 0) + 8);
+    }
+    if (baseCurrent !== "overcast_mist") {
+      weightMap.set("overcast_mist", (weightMap.get("overcast_mist") ?? 0) + 6);
+    }
+  }
+
+  // Gentle team mood influence (never overwhelms natural transitions)
+  const candidates: Array<[TownAmbientWeatherId, number]> = [];
+  let total = 0;
+  for (const [target, rawWeight] of weightMap.entries()) {
+    let w = rawWeight;
+    if (avgMoodScore < 2.5 && BRIGHT_WEATHERS.has(target)) {
+      w *= 1.35;
+    } else if (avgMoodScore > 4.2 && COZY_GLOOM_WEATHERS.has(target)) {
+      w *= 1.35;
+    } else if (avgMoodScore > 5.2 && target === "thunder") {
+      w *= 1.25;
+    }
+    candidates.push([target, w]);
+    total += w;
+  }
+
+  const r =
+    typeof input.roll === "number" && Number.isFinite(input.roll)
+      ? clamp(input.roll, 0, 0.999999)
+      : (stableHash(`${input.groupId}:wroll:${Math.floor(input.now / 60_000)}:${baseCurrent}`) % 10_000) / 10_000;
+  let threshold = r * total;
+  for (const [target, w] of candidates) {
+    threshold -= w;
+    if (threshold <= 0) return target;
+  }
+  return candidates[0]?.[0] ?? "partly_cloudy";
+}
+
+const COZY_NIGHT_SPOTS: ReadonlyArray<{ zone: TownZoneId; activity: NpcActivity }> = [
+  { zone: "tavern", activity: "sit_coffee" },
+  { zone: "library", activity: "read_memory" },
+  { zone: "altar", activity: "idle" },
+  { zone: "plaza", activity: "stroll" },
+  { zone: "workshop", activity: "idle" },
+];
+
+/**
+ * Cozy late-night awake guardrail:
+ * When a human viewer is actively online during `night` (`21:30–05:29`), caps non-sleeping NPC
+ * casual `nap` ratio at `<= 25%` (`Math.floor(awakeCount * 0.25)`) so the studio stays warm and alive.
+ * Returns the employeeIds that were gently woken to cozy lamp-lit spots.
+ */
+export function enforceLateNightAwakeGuardrail(
+  entries: ReadonlyArray<{ employeeId: string; sleeping: boolean; world: NpcWorldState }>,
+  opts: { townHour: number; viewerOnline: boolean; now: number },
+): string[] {
+  if (!opts.viewerOnline || dayPhaseForHour(opts.townHour) !== "night") return [];
+  const awake = entries.filter((e) => !e.sleeping && e.world.priority !== "sleeping");
+  if (!awake.length) return [];
+
+  const maxNappers = Math.floor(awake.length * NIGHT_MAX_NAP_RATIO);
+  const nappers = awake.filter((e) => e.world.priority === "autonomous" && e.world.activity === "nap");
+  if (nappers.length <= maxNappers) return [];
+
+  // Keep the tiredest `maxNappers` napping; wake the rest into warm lamp-lit studio corners.
+  const sorted = [...nappers].sort((a, b) => {
+    const diff = (a.world.needs.energy ?? 50) - (b.world.needs.energy ?? 50);
+    if (Math.abs(diff) > 0.001) return diff;
+    return stableHash(a.employeeId) - stableHash(b.employeeId);
+  });
+
+  const wokenIds: string[] = [];
+  const toWake = sorted.slice(maxNappers);
+  for (let i = 0; i < toWake.length; i++) {
+    const item = toWake[i];
+    const spot = COZY_NIGHT_SPOTS[(stableHash(item.employeeId) + i) % COZY_NIGHT_SPOTS.length];
+    item.world.zone = spot.zone;
+    item.world.activity = spot.activity;
+    item.world.slotId = semanticSlotId(spot.zone, spot.activity, item.employeeId, i);
+    item.world.stateVersion += 1;
+    item.world.lastMovedAt = opts.now;
+    item.world.updatedAt = opts.now;
+    wokenIds.push(item.employeeId);
+  }
+  return wokenIds;
 }
 
 function semanticSlotId(zone: TownZoneId, activity: NpcActivity, employeeId: string, indexHint?: number): string {
@@ -335,7 +417,7 @@ function semanticSlotId(zone: TownZoneId, activity: NpcActivity, employeeId: str
 }
 
 // ---------------------------------------------------------------------------
-// Layer 1 Pure Utility AI (Soul 18 Personalities × 12 Traits × 2D Mood × 2h Clock)
+// Layer 1 Pure Utility AI (Soul 18 Personalities × 12 Traits × 2D Mood × Real Clock)
 // ---------------------------------------------------------------------------
 
 export type UtilityContext = {
@@ -349,6 +431,7 @@ export type UtilityContext = {
   weather: TownWeatherId;
   activeEvent: TownWorldEvent | null;
   hasTrophies: boolean;
+  viewerOnline?: boolean;
   seed?: number;
 };
 
@@ -358,11 +441,13 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
   slotId: string;
 } {
   const h = ((ctx.townHour % 24) + 24) % 24;
+  const phase = dayPhaseForHour(h);
   const isRain = ctx.weather === "rain" || ctx.weather === "drizzle" || ctx.weather === "thunder" || ctx.weather === "storm_fog";
-  const isNight = h >= 22 || h < 5;
-  const isDawn = h >= 5 && h < 8.5;
-  const isAfternoon = h >= 13 && h < 17.5;
-  const isDusk = h >= 17.5 && h < 22;
+  const isScenic = ctx.weather === "snow" || ctx.weather === "sakura_wind" || ctx.weather === "rainbow_clear" || ctx.weather === "overcast_mist";
+  const isNight = phase === "night";
+  const isDawn = phase === "dawn";
+  const isAfternoon = h >= 13 && h < 17;
+  const isDusk = phase === "dusk" || phase === "evening";
 
   const isNightOwl = ctx.soul.traits.includes("night_owl");
   const isEarlyBird = ctx.soul.traits.includes("early_bird");
@@ -384,8 +469,8 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
 
   // Needs drive core utility
   if (ctx.needs.energy < 32) {
-    scores.residence += 34;
-    scores.tavern += 18;
+    scores.residence += ctx.viewerOnline && isNight ? 18 : 34;
+    scores.tavern += 20;
   }
   if (ctx.needs.social < 45) {
     scores.tavern += 26;
@@ -401,11 +486,12 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
     scores.library += 14;
   }
 
-  // Accelerated 2h day/night circadian schedule
+  // Real-world wall-clock circadian schedule (softened at night when viewer is online)
   if (isDawn) {
     scores.guild_board += isEarlyBird ? 30 : 12;
     scores.plaza += isEarlyBird ? 18 : 6;
-    if (isNightOwl) scores.residence += 28;
+    scores.tavern += 14;
+    if (isNightOwl) scores.residence += 24;
   } else if (isAfternoon) {
     scores.tavern += 18;
     scores.plaza += 14;
@@ -413,19 +499,27 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
   } else if (isDusk) {
     scores.tavern += 26;
     scores.plaza += 14;
+    scores.altar += 10;
     scores.trophy_shelf += ctx.hasTrophies ? 14 : 0;
   } else if (isNight) {
     if (isNightOwl) {
       scores.tavern += 28;
       scores.altar += 24;
       scores.library += 18;
+    } else if (ctx.viewerOnline) {
+      // Warm lamp-lit late-night studio ambiance while a human is watching
+      scores.tavern += 24;
+      scores.library += 18;
+      scores.altar += 16;
+      scores.plaza += 14;
+      scores.residence += 12;
     } else {
       scores.residence += 26;
       scores.tavern += 14;
     }
   }
 
-  // Weather shelter: rain/storm pulls outdoor wanderers indoors to Tavern / Library
+  // Weather shelter: rain/storm pulls wanderers indoors to coffee bar / whiteboard / desk
   if (isRain) {
     scores.tavern += 28;
     scores.library += 20;
@@ -433,6 +527,10 @@ export function selectAutonomousIntent(ctx: UtilityContext): {
     scores.plaza -= 18;
     scores.gate -= 20;
     scores.altar -= 16;
+  } else if (isScenic) {
+    // Snow / sakura_wind / rainbow_clear / overcast_mist draw glances to the floor-to-ceiling window & hot coffee
+    scores.altar += 18;
+    scores.tavern += 12;
   }
 
   // World event attraction
@@ -619,14 +717,15 @@ export class TownSimulation {
   // -------------------------------------------------------------------------
 
   private defaultTownState(groupId: string, now: number): TownState {
+    const initialClock = computeTownClock(now);
     return {
       version: 1,
       groupId,
       clockAnchorMs: now,
-      dayCycleMs: this.opts.dayCycleMs,
-      weather: "partly_cloudy",
+      dayCycleMs: TOWN_DAY_CYCLE_MS,
+      weather: pickInitialWeather(groupId, initialClock.townHour),
       weatherUpdatedAt: now,
-      vividness: "vivid",
+      vividness: DEFAULT_VIVIDNESS_TIER,
       showResidents: true,
       residentMode: "auto",
       layoutSeed: 0,
@@ -635,7 +734,7 @@ export class TownSimulation {
       lastActiveAt: now,
       lastChronicleAt: 0,
       lastChronicleTownDay: 0,
-      budget: normalizeBudgetLedger(undefined, "vivid", now),
+      budget: normalizeBudgetLedger(undefined, DEFAULT_VIVIDNESS_TIER, now),
       updatedAt: now,
     };
   }
@@ -644,13 +743,15 @@ export class TownSimulation {
     const key = `g:${groupId}`;
     const raw = await this.store.object<TownState>(TOWN_STATE_KIND, key);
     if (raw && raw.version === 1 && raw.groupId === groupId) {
-      raw.dayCycleMs = Number(raw.dayCycleMs) || this.opts.dayCycleMs;
-      raw.vividness = isVividnessTier(raw.vividness) ? raw.vividness : "vivid";
+      raw.dayCycleMs = TOWN_DAY_CYCLE_MS;
+      raw.weather = isTownWeatherId(raw.weather) ? raw.weather : "partly_cloudy";
+      raw.vividness = isVividnessTier(raw.vividness) ? raw.vividness : DEFAULT_VIVIDNESS_TIER;
       if (!isResidentMode(raw.residentMode)) {
         raw.residentMode = raw.showResidents === false ? "off" : "auto";
       }
       raw.showResidents = raw.residentMode !== "off";
-      raw.layoutSeed = normalizeLayoutSeed(raw.layoutSeed, 0);
+      // Immutable per-group layout: always locked to 0 (derived purely from groupId)
+      raw.layoutSeed = 0;
       raw.budget = normalizeBudgetLedger(raw.budget, raw.vividness, now);
       if (raw.activeEvent && raw.activeEvent.endsAt <= now) {
         raw.activeEvent = null;
@@ -815,7 +916,7 @@ export class TownSimulation {
   private toTaskSummary(task: Task | undefined): TownTaskSummary | undefined {
     if (!task) return undefined;
     const rawTitle = String(task.title || task.text || "").replace(/\s+/g, " ").trim();
-    const title = sanitizeTownText(rawTitle, 42) || "公会委托";
+    const title = sanitizeTownText(rawTitle, 42) || "团队任务";
     return {
       taskId: task.id,
       status: task.status,
@@ -856,21 +957,21 @@ export class TownSimulation {
   // -------------------------------------------------------------------------
 
   private computeNextWeather(
+    groupId: string,
     current: TownWeatherId,
     moodWeathers: MoodWeatherId[],
     activeEvent: TownWorldEvent | null,
     townHour: number,
+    now: number,
   ): TownWeatherId {
-    if (activeEvent?.weatherOverride) return activeEvent.weatherOverride;
-    if (!moodWeathers.length) return current === "storm_fog" ? "partly_cloudy" : current;
-    const avgMoodScore =
-      moodWeathers.reduce((sum, w) => sum + (WEATHER_SEVERITY[w] ?? 2), 0) / moodWeathers.length;
-    const baseScore = current === "storm_fog" ? 2 : (WEATHER_SEVERITY[current as MoodWeatherId] ?? 2);
-    // Ambient town weather rhythm gently nudged with 20% mood weather weight
-    const ambient = 1.5 + Math.sin((townHour / 24) * Math.PI * 2) * 1.2;
-    const blended = baseScore * 0.65 + ambient * 0.15 + avgMoodScore * 0.2;
-    const idx = clamp(Math.round(blended), 0, WEATHER_BY_SCORE.length - 1);
-    return WEATHER_BY_SCORE[idx];
+    return computeNextAmbientWeather({
+      groupId,
+      current,
+      moodWeathers,
+      activeEvent,
+      townHour,
+      now,
+    });
   }
 
   private async evaluateNpcStep(input: {
@@ -883,8 +984,8 @@ export class TownSimulation {
     mood: { id: MoodId; valence: number; arousal: number };
     world: NpcWorldState;
     tasks?: { active?: Task; attention?: Task; recentDone?: Task };
-    activeSideQuest?: TownSideQuest;
     hasTrophies: boolean;
+    viewerOnline: boolean;
     dtMs: number;
     now: number;
   }): Promise<{ changed: boolean; world: NpcWorldState }> {
@@ -969,12 +1070,6 @@ export class TownSimulation {
       nextZone = "guild_board";
       nextAct = "inspect_board";
       nextSlot = semanticSlotId("guild_board", "inspect_board", input.employeeId);
-    } else if (input.activeSideQuest) {
-      // B-track side quests NEVER use alert_help (strictly reserved for real waiting/approval tasks!)
-      nextPrio = "side_quest";
-      nextZone = input.activeSideQuest.zone;
-      nextAct = input.activeSideQuest.status === "awaiting_choice" ? "idle" : "stroll";
-      nextSlot = semanticSlotId(nextZone, nextAct, input.employeeId);
     } else if (encLock && encLock.until > now) {
       nextPrio = "encounter";
       nextZone = encLock.zone;
@@ -987,7 +1082,7 @@ export class TownSimulation {
       nextAct = world.chatIntent.activity;
       nextSlot = semanticSlotId(nextZone, nextAct, input.employeeId);
     } else {
-      // Autonomous Utility AI: re-evaluate every ~35s or whenever returning from a preempted state
+      // Autonomous Utility AI: re-evaluate every ~35s or whenever returning from a preempted/legacy state
       const shouldReeval = prevPrio !== "autonomous" || now - world.lastMovedAt >= 35_000;
       if (shouldReeval) {
         const picked = selectAutonomousIntent({
@@ -1001,6 +1096,7 @@ export class TownSimulation {
           weather: input.town.weather,
           activeEvent: input.town.activeEvent,
           hasTrophies: input.hasTrophies,
+          viewerOnline: input.viewerOnline,
         });
         nextZone = picked.zone;
         nextAct = picked.activity;
@@ -1074,20 +1170,22 @@ export class TownSimulation {
     const employees = people.filter((p) => p.kind === "employee");
     const empIds = employees.map((e) => e.id);
 
-    const [taskMap, reverseMap, trophies, sideQuests] = await Promise.all([
+    const [taskMap, reverseMap, trophies] = await Promise.all([
       this.collectEmployeeTasks(groupId, empIds),
       this.collectReverseQuests(empIds),
       this.loadTrophyShelf(groupId),
-      this.loadGroupSideQuests(groupId),
     ]);
 
-    const activeSideQuestByEmp = new Map<string, TownSideQuest>();
-    for (const q of sideQuests) {
-      if (q.status === "completed") continue;
-      for (const eid of q.assignedEmployeeIds) activeSideQuestByEmp.set(eid, q);
-    }
-
-    const worlds: Array<{ emp: (typeof employees)[number]; soul: EmployeeSoul; mood: ReturnType<typeof resolveEffectiveMood>; world: NpcWorldState }> = [];
+    const viewerOnline = !this.isGroupPaused(groupId, now);
+    const worlds: Array<{
+      emp: (typeof employees)[number];
+      soul: EmployeeSoul;
+      mood: ReturnType<typeof resolveEffectiveMood>;
+      moodWeather: MoodWeatherId;
+      life: NpcLifeState;
+      world: NpcWorldState;
+      changed: boolean;
+    }> = [];
     const moodWeathers: MoodWeatherId[] = [];
     const intents: NpcIntentUpdate[] = [];
 
@@ -1096,6 +1194,11 @@ export class TownSimulation {
         ensureSoul(this.store, emp.id, now),
         this.ensureNpcWorld(groupId, emp.id, now),
       ]);
+      const life = await ensureNpcLifeState(this.store, emp.id, {
+        now,
+        personality: soul.personality,
+        traits: soul.traits,
+      });
       const mood = resolveEffectiveMood(soul, undefined, now);
       const weather = moodToWeather(mood.id);
       if (!emp.sleeping) moodWeathers.push(weather);
@@ -1110,38 +1213,51 @@ export class TownSimulation {
         mood,
         world,
         tasks: taskMap.get(emp.id),
-        activeSideQuest: activeSideQuestByEmp.get(emp.id),
         hasTrophies: trophies.trophies.length > 0,
+        viewerOnline,
         dtMs,
         now,
       });
 
-      if (res.changed) {
-        await this.saveNpcWorld(res.world);
-        const taskInfo = taskMap.get(emp.id);
-        intents.push({
-          employeeId: emp.id,
-          zone: res.world.zone,
-          slotId: res.world.slotId,
-          activity: res.world.activity,
-          priority: res.world.priority,
-          stateVersion: res.world.stateVersion,
-          ...(res.world.companionId ? { companionId: res.world.companionId } : {}),
-          moodWeather: weather,
-          task: this.toTaskSummary(taskInfo?.attention || taskInfo?.active) ?? null,
-          reverseQuest: reverseMap.get(emp.id)?.[0] ?? null,
-        });
-      }
-      worlds.push({ emp, soul, mood, world: res.world });
+      worlds.push({ emp, soul, mood, moodWeather: weather, life, world: res.world, changed: res.changed });
     }
 
-    // Update town mood-weather micro-ecology every ~2 minutes
+    // Cozy late-night awake guardrail: cap non-sleeping casual nap ratio at <= 25% when a viewer is online
+    const wokenIds = new Set(
+      enforceLateNightAwakeGuardrail(
+        worlds.map((w) => ({ employeeId: w.emp.id, sleeping: Boolean(w.emp.sleeping), world: w.world })),
+        { townHour: clock.townHour, viewerOnline, now },
+      ),
+    );
+    for (const entry of worlds) {
+      if (wokenIds.has(entry.emp.id)) entry.changed = true;
+      if (entry.changed) {
+        await this.saveNpcWorld(entry.world);
+        const taskInfo = taskMap.get(entry.emp.id);
+        intents.push({
+          employeeId: entry.emp.id,
+          zone: entry.world.zone,
+          slotId: entry.world.slotId,
+          activity: entry.world.activity,
+          priority: entry.world.priority,
+          stateVersion: entry.world.stateVersion,
+          ...(entry.world.companionId ? { companionId: entry.world.companionId } : {}),
+          moodWeather: entry.moodWeather,
+          task: this.toTaskSummary(taskInfo?.attention || taskInfo?.active) ?? null,
+          reverseQuest: reverseMap.get(entry.emp.id)?.[0] ?? null,
+        });
+      }
+    }
+
+    // Smooth Markov weather transition every 20–40 minutes (or immediately when a world event ends)
     const prevWeather = town.weather;
-    if (now - town.weatherUpdatedAt >= 120_000 || eventChanged) {
-      town.weather = this.computeNextWeather(town.weather, moodWeathers, town.activeEvent, clock.townHour);
+    const weatherCadence = nextWeatherIntervalMs(groupId, town.weatherUpdatedAt || now);
+    if (now - town.weatherUpdatedAt >= weatherCadence || eventChanged) {
+      town.weather = this.computeNextWeather(groupId, town.weather, moodWeathers, town.activeEvent, clock.townHour, now);
       town.weatherUpdatedAt = now;
     }
 
+    town.layoutSeed = 0;
     town.lastActiveAt = now;
     town.updatedAt = now;
     await this.store.save(TOWN_STATE_KIND, `g:${groupId}`, town);
@@ -1156,7 +1272,7 @@ export class TownSimulation {
           townHour: clock.townHour,
           townDay: clock.townDay,
           dayPhase: clock.dayPhase,
-          layoutSeed: town.layoutSeed ?? 0,
+          layoutSeed: 0,
         },
       });
     }
@@ -1175,11 +1291,10 @@ export class TownSimulation {
       });
     }
 
-    // Layer 2 Trigger: Encounter Matcher & Street Bubbles (ONLY if viewer active and NOT paused!)
-    const paused = this.isGroupPaused(groupId, now);
-    if (!paused) {
+    // Layer 2 Trigger: Encounter Matcher & Ambient Bubbles (ONLY if viewer active and NOT paused!)
+    if (viewerOnline) {
       void this.maybeTriggerSpontaneousDrama(group, town, clock.townHour, worlds, now).catch(() => {});
-      // Online full-day Chronicle check (>= 4 real hours since last chronicle & new town day)
+      // Online full-day Briefing check (>= 4 real hours since last briefing & new real calendar day)
       if (
         clock.townDay > town.lastChronicleTownDay &&
         town.lastChronicleAt > 0 &&
@@ -1196,7 +1311,13 @@ export class TownSimulation {
     group: Group,
     town: TownState,
     townHour: number,
-    worlds: Array<{ emp: { id: string; name: string; sleeping?: boolean }; soul: EmployeeSoul; mood: { id: MoodId }; world: NpcWorldState }>,
+    worlds: Array<{
+      emp: { id: string; name: string; sleeping?: boolean };
+      soul: EmployeeSoul;
+      mood: { id: MoodId };
+      life: NpcLifeState;
+      world: NpcWorldState;
+    }>,
     now: number,
   ): Promise<void> {
     const free = worlds.filter(
@@ -1292,8 +1413,28 @@ export class TownSimulation {
           groupId: group.id,
           town,
           townHour,
-          actorA: { employeeId: a.emp.id, name: a.emp.name, soul: a.soul, mood: a.mood.id, world: a.world, recentNote: epA[0]?.summary },
-          actorB: { employeeId: b.emp.id, name: b.emp.name, soul: b.soul, mood: b.mood.id, world: b.world, recentNote: epB[0]?.summary },
+          actorA: {
+            employeeId: a.emp.id,
+            name: a.emp.name,
+            soul: a.soul,
+            mood: a.mood.id,
+            world: a.world,
+            recentNote: epA[0]?.summary,
+            lifeBeat: a.life.currentBeat,
+            lifeArcId: a.life.activeArcId,
+            lifeArcTitle: a.life.arcTitle,
+          },
+          actorB: {
+            employeeId: b.emp.id,
+            name: b.emp.name,
+            soul: b.soul,
+            mood: b.mood.id,
+            world: b.world,
+            recentNote: epB[0]?.summary,
+            lifeBeat: b.life.currentBeat,
+            lifeArcId: b.life.activeArcId,
+            lifeArcTitle: b.life.arcTitle,
+          },
           paused: this.isGroupPaused(group.id, now),
           userId: group.creatorId,
           verifyState: (expected) => this.verifyStateVersions(group.id, expected),
@@ -1303,8 +1444,8 @@ export class TownSimulation {
       }
     }
 
-    // 2) Otherwise trigger a solo street bubble for an eligible visible NPC
-    const speaker = free.find((w) => now - w.world.lastBubbleAt >= 40_000);
+    // 2) Otherwise trigger a solo ambient bubble for an eligible visible NPC
+    const speaker = free.find((w) => now - w.world.lastBubbleAt >= 45_000);
     if (!speaker) return;
     speaker.world.lastBubbleAt = now;
     await this.saveNpcWorld(speaker.world);
@@ -1320,6 +1461,9 @@ export class TownSimulation {
         mood: speaker.mood.id,
         world: speaker.world,
         recentNote: recent[0]?.summary,
+        lifeBeat: speaker.life.currentBeat,
+        lifeArcId: speaker.life.activeArcId,
+        lifeArcTitle: speaker.life.arcTitle,
       },
       paused: this.isGroupPaused(group.id, now),
       userId: group.creatorId,
@@ -1341,7 +1485,7 @@ export class TownSimulation {
   }
 
   // -------------------------------------------------------------------------
-  // Offline Fast-Forward Catch-Up (<20ms) + 《织星镇晨报》
+  // Offline Fast-Forward Catch-Up (<20ms) + 《工作室简报》
   // -------------------------------------------------------------------------
 
   async fastForwardOfflineIfNeeded(group: Group, town: TownState, now = this.now()): Promise<TownChronicle | undefined> {
@@ -1353,20 +1497,26 @@ export class TownSimulation {
     const people = await this.engine.groups.people(group);
     const employees = people.filter((p) => p.kind === "employee");
     const trophies = await this.loadTrophyShelf(group.id);
+    const viewerOnline = !this.isGroupPaused(group.id, now);
 
-    // Deterministic <20ms fast-forward of all NPC needs & realistic positions for current townHour
+    // Deterministic <20ms fast-forward of all NPC needs, personal life arcs & realistic positions
+    const updatedWorlds: Array<{ employeeId: string; sleeping: boolean; world: NpcWorldState }> = [];
     for (const emp of employees) {
       const [soul, world] = await Promise.all([
         ensureSoul(this.store, emp.id, now),
         this.ensureNpcWorld(group.id, emp.id, now),
       ]);
+      await ensureNpcLifeState(this.store, emp.id, {
+        now,
+        personality: soul.personality,
+        traits: soul.traits,
+      });
       const mood = resolveEffectiveMood(soul, undefined, now);
       if (emp.sleeping) {
         world.zone = "residence";
         world.activity = "sleeping_mode";
         world.priority = "sleeping";
       } else {
-        // Restore needs realistically over offline hours
         world.needs = {
           energy: clamp(65 + (stableHash(`${emp.id}:${clock.townDay}:e`) % 28), 30, 98),
           social: clamp(45 + (stableHash(`${emp.id}:${clock.townDay}:s`) % 40), 20, 95),
@@ -1384,6 +1534,7 @@ export class TownSimulation {
           weather: town.weather,
           activeEvent: town.activeEvent,
           hasTrophies: trophies.trophies.length > 0,
+          viewerOnline,
           seed: clock.townDay,
         });
         world.zone = picked.zone;
@@ -1394,9 +1545,19 @@ export class TownSimulation {
       world.stateVersion += 1;
       world.lastMovedAt = now;
       world.updatedAt = now;
-      await this.saveNpcWorld(world);
+      updatedWorlds.push({ employeeId: emp.id, sleeping: Boolean(emp.sleeping), world });
     }
 
+    enforceLateNightAwakeGuardrail(updatedWorlds, { townHour: clock.townHour, viewerOnline, now });
+    await Promise.all(updatedWorlds.map((u) => this.saveNpcWorld(u.world)));
+
+    // Also advance weather smoothly if offline exceeded weather interval
+    if (now - town.weatherUpdatedAt >= nextWeatherIntervalMs(group.id, town.weatherUpdatedAt || now)) {
+      town.weather = this.computeNextWeather(group.id, town.weather, [], town.activeEvent, clock.townHour, now);
+      town.weatherUpdatedAt = now;
+    }
+
+    town.layoutSeed = 0;
     town.lastActiveAt = now;
     await this.store.save(TOWN_STATE_KIND, `g:${group.id}`, town);
 
@@ -1413,17 +1574,16 @@ export class TownSimulation {
   ): Promise<TownChronicle> {
     const people = await this.engine.groups.people(group);
     const employees = people.filter((p) => p.kind === "employee");
-    const [existingChronicles, rumors, trophies, sideQuests] = await Promise.all([
+    const [existingChronicles, rumors, trophies] = await Promise.all([
       listChronicles(this.store, group.id, 30),
       loadRumorBoard(this.store, group.id, now),
       this.loadTrophyShelf(group.id),
-      this.loadGroupSideQuests(group.id),
     ]);
     const issueNumber = (existingChronicles[0]?.issueNumber || 0) + 1;
     const nameById = new Map(employees.map((e) => [e.id, e.name]));
 
     const skeletons: Array<{
-      kind: "work" | "social" | "event" | "quirk" | "side_quest";
+      kind: "work" | "social" | "event" | "quirk";
       zone: TownZoneId;
       involvedEmployeeIds: string[];
       involvedNames: string[];
@@ -1433,12 +1593,13 @@ export class TownSimulation {
     // 1) Recent work trophies
     for (const tr of trophies.trophies.slice(-2)) {
       const ids = tr.employeeIds.filter((id) => nameById.has(id));
+      const pickedIds = ids.length ? ids : employees.slice(0, 1).map((e) => e.id);
       skeletons.push({
         kind: "work",
         zone: "trophy_shelf",
-        involvedEmployeeIds: ids.length ? ids : employees.slice(0, 1).map((e) => e.id),
-        involvedNames: (ids.length ? ids : employees.slice(0, 1).map((e) => e.id)).map((id) => nameById.get(id) || "市民"),
-        fact: `把新纪念物「${tr.title}」摆进了镇史纪念架`,
+        involvedEmployeeIds: pickedIds,
+        involvedNames: pickedIds.map((id) => nameById.get(id) || "同事"),
+        fact: `把新纪念物「${tr.title}」摆上了荣誉架`,
       });
     }
 
@@ -1450,29 +1611,34 @@ export class TownSimulation {
         kind: "social",
         zone: "tavern",
         involvedEmployeeIds: ids,
-        involvedNames: ids.map((id) => nameById.get(id) || "市民"),
-        fact: `在星辉酒馆聊起一则全镇热议的传闻：「${rm.currentText}」`,
+        involvedNames: ids.map((id) => nameById.get(id) || "同事"),
+        fact: `在茶水间咖啡吧聊起近况趣闻：「${rm.currentText}」`,
       });
     }
 
-    // 3) Completed side quests
-    const doneQuest = sideQuests.find((q) => q.status === "completed");
-    if (doneQuest) {
-      const ids = doneQuest.assignedEmployeeIds.filter((id) => nameById.has(id));
+    // 3) Grounded Personal Life Arc beats (zero tokens!)
+    for (const emp of employees.slice(0, 3)) {
+      if (skeletons.length >= 4) break;
+      const soul = await ensureSoul(this.store, emp.id, now);
+      const life = await ensureNpcLifeState(this.store, emp.id, {
+        now,
+        personality: soul.personality,
+        traits: soul.traits,
+      });
       skeletons.push({
-        kind: "side_quest",
-        zone: doneQuest.zone,
-        involvedEmployeeIds: ids.length ? ids : employees.slice(0, 1).map((e) => e.id),
-        involvedNames: (ids.length ? ids : employees.slice(0, 1).map((e) => e.id)).map((id) => nameById.get(id) || "市民"),
-        fact: `圆满解决了奇遇「${doneQuest.title}」`,
+        kind: "quirk",
+        zone: life.category === "warmth" ? "tavern" : "plaza",
+        involvedEmployeeIds: [emp.id],
+        involvedNames: [emp.name],
+        fact: `分享了生活小事：${life.currentBeat}`,
       });
     }
 
-    // 4) Pad up to 3 lively town daily items if needed
+    // 4) Pad up to 3 lively studio daily items if needed
     const fallbackScenes: Array<{ zone: TownZoneId; fact: string; kind: "social" | "quirk" }> = [
-      { zone: "tavern", fact: "在星辉酒馆露天座围绕深烘手冲和冰美式展开了友好辩论", kind: "social" },
-      { zone: "guild_board", fact: "早早守在公会公告板前整理起旧悬赏纸", kind: "quirk" },
-      { zone: "plaza", fact: "在喷泉广场喂鸽子时顺手记下了一串新灵感", kind: "quirk" },
+      { zone: "tavern", fact: "在咖啡吧围绕水洗埃塞手冲和燕麦拿铁聊得热火朝天", kind: "social" },
+      { zone: "guild_board", fact: "早早来到玻璃会议室把任务看板便签重新理了一遍", kind: "quirk" },
+      { zone: "altar", fact: "站在落地窗前看云顺手记下了一串新灵感", kind: "quirk" },
     ];
     let padIdx = 0;
     while (skeletons.length < 3 && employees.length > 0) {
@@ -1484,7 +1650,7 @@ export class TownSimulation {
         kind: sc.kind,
         zone: sc.zone,
         involvedEmployeeIds: ids,
-        involvedNames: ids.map((id) => nameById.get(id) || "市民"),
+        involvedNames: ids.map((id) => nameById.get(id) || "同事"),
         fact: sc.fact,
       });
       padIdx++;
@@ -1534,7 +1700,7 @@ export class TownSimulation {
     const employees = people.filter((p) => p.kind === "employee");
     const empIds = employees.map((e) => e.id);
 
-    const [weathers, taskMap, reverseMap, bonds, rumorBoard, trophyShelf, sideQuests, tavernTopics, chronicles, readMark, hasModel] =
+    const [weathers, taskMap, reverseMap, bonds, rumorBoard, trophyShelf, chronicles, readMark, hasModel] =
       await Promise.all([
         employeeMoodWeathers(this.store, employees, viewer.id, now).catch(() => new Map<string, MoodWeatherId>()),
         this.collectEmployeeTasks(groupId, empIds),
@@ -1542,25 +1708,30 @@ export class TownSimulation {
         listGroupNpcBonds(this.store, groupId),
         loadRumorBoard(this.store, groupId, now),
         this.loadTrophyShelf(groupId),
-        this.loadGroupSideQuests(groupId),
-        listTavernTopics(this.store, groupId),
         listChronicles(this.store, groupId, 1),
         this.store.object<{ issueId: string }>(TOWN_CHRONICLE_READ_KIND, `${viewer.id}:${groupId}`),
         this.drama.hasLightweightModel(),
       ]);
 
-    const activeSideQuestByEmp = new Map<string, TownSideQuest>();
-    for (const q of sideQuests) {
-      if (q.status === "completed") continue;
-      for (const eid of q.assignedEmployeeIds) activeSideQuestByEmp.set(eid, q);
-    }
+    const viewerOnline = !this.isGroupPaused(groupId, now);
+    const stepEntries: Array<{
+      emp: (typeof employees)[number];
+      mood: ReturnType<typeof resolveEffectiveMood>;
+      life: NpcLifeState;
+      world: NpcWorldState;
+      changed: boolean;
+    }> = [];
 
-    const npcs: TownNpcSnapshot[] = [];
     for (const emp of employees) {
       const [soul, world] = await Promise.all([
         ensureSoul(this.store, emp.id, now),
         this.ensureNpcWorld(groupId, emp.id, now),
       ]);
+      const life = await ensureNpcLifeState(this.store, emp.id, {
+        now,
+        personality: soul.personality,
+        traits: soul.traits,
+      });
       const mood = resolveEffectiveMood(soul, undefined, now);
       const step = await this.evaluateNpcStep({
         groupId,
@@ -1572,33 +1743,49 @@ export class TownSimulation {
         mood,
         world,
         tasks: taskMap.get(emp.id),
-        activeSideQuest: activeSideQuestByEmp.get(emp.id),
         hasTrophies: trophyShelf.trophies.length > 0,
+        viewerOnline,
         dtMs: 0,
         now,
       });
-      if (step.changed) await this.saveNpcWorld(step.world);
+      stepEntries.push({ emp, mood, life, world: step.world, changed: step.changed });
+    }
 
-      const tasks = taskMap.get(emp.id);
+    // Enforce cozy late-night awake guardrail (nap <= 25% of non-sleeping NPCs when viewer is online)
+    const wokenIds = new Set(
+      enforceLateNightAwakeGuardrail(
+        stepEntries.map((s) => ({ employeeId: s.emp.id, sleeping: Boolean(s.emp.sleeping), world: s.world })),
+        { townHour: clock.townHour, viewerOnline, now },
+      ),
+    );
+
+    const npcs: TownNpcSnapshot[] = [];
+    for (const entry of stepEntries) {
+      if (entry.changed || wokenIds.has(entry.emp.id)) {
+        await this.saveNpcWorld(entry.world);
+      }
+      const tasks = taskMap.get(entry.emp.id);
       const taskSummary = this.toTaskSummary(tasks?.attention || tasks?.active);
-      const reverseQuest = reverseMap.get(emp.id)?.[0];
+      const reverseQuest = reverseMap.get(entry.emp.id)?.[0];
 
       npcs.push({
-        employeeId: emp.id,
-        name: emp.name,
-        avatar: emp.avatar,
-        ownerId: emp.ownerId || "",
-        mine: emp.ownerId === viewer.id,
-        sleeping: Boolean(emp.sleeping),
-        moodWeather: weathers.get(emp.id) || moodToWeather(mood.id),
-        zone: step.world.zone,
-        slotId: step.world.slotId,
-        activity: step.world.activity,
-        priority: step.world.priority,
-        stateVersion: step.world.stateVersion,
-        ...(step.world.companionId ? { companionId: step.world.companionId } : {}),
+        employeeId: entry.emp.id,
+        name: entry.emp.name,
+        avatar: entry.emp.avatar,
+        ownerId: entry.emp.ownerId || "",
+        mine: entry.emp.ownerId === viewer.id,
+        sleeping: Boolean(entry.emp.sleeping),
+        moodWeather: weathers.get(entry.emp.id) || moodToWeather(entry.mood.id),
+        zone: entry.world.zone,
+        slotId: entry.world.slotId,
+        activity: entry.world.activity,
+        priority: entry.world.priority,
+        stateVersion: entry.world.stateVersion,
+        ...(entry.world.companionId ? { companionId: entry.world.companionId } : {}),
         ...(taskSummary ? { task: taskSummary } : {}),
         ...(reverseQuest ? { reverseQuest } : {}),
+        lifeBeat: entry.life.currentBeat,
+        lifeArcTitle: entry.life.arcTitle,
       });
     }
 
@@ -1626,7 +1813,7 @@ export class TownSimulation {
 
     const latestChronicle = chronicles[0] || null;
     const unreadChronicle = !!latestChronicle && readMark?.issueId !== latestChronicle.id;
-    const paused = this.isGroupPaused(groupId, now);
+    const paused = !viewerOnline;
 
     return {
       groupId: group.id,
@@ -1637,12 +1824,12 @@ export class TownSimulation {
         townHour: clock.townHour,
         townDay: clock.townDay,
         dayPhase: clock.dayPhase,
-        dayCycleMs: town.dayCycleMs,
+        dayCycleMs: TOWN_DAY_CYCLE_MS,
         weather: town.weather,
         vividness: town.vividness,
         showResidents: town.showResidents,
         residentMode: town.residentMode || (town.showResidents ? "auto" : "off"),
-        layoutSeed: town.layoutSeed ?? 0,
+        layoutSeed: 0,
         activeEvent: town.activeEvent,
         budget: this.drama.governor.budgetStatus(town, { hasLightweightModel: hasModel, paused, now }),
       },
@@ -1650,8 +1837,9 @@ export class TownSimulation {
       bonds: bondViews,
       rumors: rumorViews,
       trophies: trophyShelf.trophies,
-      sideQuests,
-      tavernTopics,
+      // Side quests & roundtable topics are disabled (existing SQLite rows ignored safely)
+      sideQuests: [],
+      tavernTopics: [],
       latestChronicle,
       unreadChronicle,
     };
@@ -1664,8 +1852,8 @@ export class TownSimulation {
   ): Promise<TownSnapshot["town"]> {
     const now = this.now();
     await this.engine.groups.mine(viewer, groupId);
-    assert(viewer.role !== "viewer", "只读账号不能修改小镇设置");
-    let layoutChanged = false;
+    assert(viewer.role !== "viewer", "只读账号不能修改工作室设置");
+    // Immutable per-group layout: ignore/strip `layoutSeed` & `randomizeLayout` (always locked to 0).
     const town = await this.store.transaction(async () => {
       const current = await this.ensureTownState(groupId, now);
       if (patch.vividness !== undefined) {
@@ -1674,58 +1862,31 @@ export class TownSimulation {
         current.budget = normalizeBudgetLedger(current.budget, current.vividness, now);
       }
       if (patch.residentMode !== undefined) {
-        assert(isResidentMode(patch.residentMode), "不支持的原住民模式（需为 auto / all / off）");
+        assert(isResidentMode(patch.residentMode), "不支持的驻店成员模式（需为 auto / all / off）");
         current.residentMode = patch.residentMode;
         current.showResidents = patch.residentMode !== "off";
       } else if (patch.showResidents !== undefined) {
         current.showResidents = Boolean(patch.showResidents);
         current.residentMode = current.showResidents ? (current.residentMode === "all" ? "all" : "auto") : "off";
       }
-      if (patch.randomizeLayout === true) {
-        const prevSeed = current.layoutSeed ?? 0;
-        const nextSeed = pickNextDistinctLayoutSeed(groupId, prevSeed);
-        current.layoutSeed = nextSeed;
-        layoutChanged = nextSeed !== prevSeed;
-      } else if (patch.layoutSeed !== undefined) {
-        assert(
-          typeof patch.layoutSeed === "number" && Number.isFinite(patch.layoutSeed),
-          "户型种子必须为有效数字",
-        );
-        const nextSeed = normalizeLayoutSeed(patch.layoutSeed, 0);
-        if (nextSeed !== (current.layoutSeed ?? 0)) layoutChanged = true;
-        current.layoutSeed = nextSeed;
-      }
+      current.layoutSeed = 0;
       current.updatedAt = now;
       await this.store.save(TOWN_STATE_KIND, `g:${groupId}`, current);
       return current;
     });
     const clock = computeTownClock(town.clockAnchorMs, now, town.dayCycleMs);
-    if (layoutChanged) {
-      this.engine.emit({
-        type: "town_event",
-        data: {
-          groupId,
-          event: town.activeEvent,
-          weather: town.weather,
-          townHour: clock.townHour,
-          townDay: clock.townDay,
-          dayPhase: clock.dayPhase,
-          layoutSeed: town.layoutSeed ?? 0,
-        },
-      });
-    }
     const hasModel = await this.drama.hasLightweightModel();
     return {
       groupId,
       townHour: clock.townHour,
       townDay: clock.townDay,
       dayPhase: clock.dayPhase,
-      dayCycleMs: town.dayCycleMs,
+      dayCycleMs: TOWN_DAY_CYCLE_MS,
       weather: town.weather,
       vividness: town.vividness,
       showResidents: town.showResidents,
       residentMode: town.residentMode || (town.showResidents ? "auto" : "off"),
-      layoutSeed: town.layoutSeed ?? 0,
+      layoutSeed: 0,
       activeEvent: town.activeEvent,
       budget: this.drama.governor.budgetStatus(town, {
         hasLightweightModel: hasModel,
@@ -1755,10 +1916,10 @@ export class TownSimulation {
   ): Promise<{ seq?: number; duplicate?: boolean; targetEmployeeIds: string[]; gatherReaction: BoardReactionPayload }> {
     const now = this.now();
     const group = await this.engine.groups.mine(viewer, groupId);
-    assert(viewer.role !== "viewer", "只读账号不能在公告板发布任务");
+    assert(viewer.role !== "viewer", "只读账号不能在任务看板发布任务");
 
     const rawText = String(input.text || "").trim();
-    assert(rawText.length > 0 || input.images?.length || input.files?.length, "悬赏内容不能为空");
+    assert(rawText.length > 0 || input.images?.length || input.files?.length, "任务内容不能为空");
 
     const people = await this.engine.groups.people(group);
     const employees = people.filter((p) => p.kind === "employee" && !p.sleeping);
@@ -1839,7 +2000,7 @@ export class TownSimulation {
     const gatherReaction: BoardReactionPayload = {
       id: newId("brg"),
       groupId,
-      promptExcerpt: sanitizeTownText(rawText, 48) || "新公会悬赏",
+      promptExcerpt: sanitizeTownText(rawText, 48) || "新团队任务",
       phase: "gather",
       items: gatherItems,
       createdAt: now,
@@ -1938,321 +2099,48 @@ export class TownSimulation {
   }
 
   // -------------------------------------------------------------------------
-  // Tavern Topic Cards / Roundtable
+  // Disabled Features: Roundtable Topics & Side Quests (zero token waste)
   // -------------------------------------------------------------------------
 
   async startTavernTopic(
     viewer: Viewer,
     groupId: string,
-    input: { prompt?: string; participantIds?: string[]; random?: boolean },
+    _input: { prompt?: string; participantIds?: string[]; random?: boolean },
   ): Promise<TavernTopic> {
-    const now = this.now();
-    const group = await this.engine.groups.mine(viewer, groupId);
-    assert(viewer.role !== "viewer", "只读账号不能发起酒馆话题");
-
-    const promptText =
-      input.random || !String(input.prompt || "").trim()
-        ? RANDOM_TAVERN_TOPICS[Math.floor(now / 1000) % RANDOM_TAVERN_TOPICS.length]
-        : String(input.prompt).trim();
-
-    const people = await this.engine.groups.people(group);
-    const available = people.filter((p) => p.kind === "employee" && !p.sleeping);
-    assert(available.length > 0, "群里暂无清醒的热心市民可参加酒馆圆桌");
-
-    let chosen = Array.isArray(input.participantIds) && input.participantIds.length
-      ? available.filter((e) => input.participantIds!.includes(e.id)).slice(0, 4)
-      : [];
-    if (chosen.length < Math.min(2, available.length)) {
-      const rest = available.filter((e) => !chosen.some((c) => c.id === e.id));
-      chosen = [...chosen, ...rest].slice(0, Math.min(4, available.length));
-    }
-
-    const town = await this.ensureTownState(groupId, now);
-    const clock = computeTownClock(town.clockAnchorMs, now, town.dayCycleMs);
-    const actors = [];
-    const intents: NpcIntentUpdate[] = [];
-
-    for (let i = 0; i < chosen.length; i++) {
-      const emp = chosen[i];
-      const world = await this.ensureNpcWorld(groupId, emp.id, now);
-      if (!HARD_PREEMPTED_PRIORITIES.has(world.priority)) {
-        world.zone = "tavern";
-        world.activity = "sit_coffee";
-        world.slotId = semanticSlotId("tavern", "sit_coffee", emp.id, i);
-        world.stateVersion += 1;
-        world.lastMovedAt = now;
-        world.updatedAt = now;
-        await this.saveNpcWorld(world);
-        intents.push({
-          employeeId: emp.id,
-          zone: world.zone,
-          slotId: world.slotId,
-          activity: world.activity,
-          priority: world.priority,
-          stateVersion: world.stateVersion,
-        });
-      }
-      actors.push(await buildDramaActorInfo(this.store, { employeeId: emp.id, name: emp.name, world, now }));
-    }
-
-    if (intents.length) {
-      this.engine.emit({
-        type: "npc_intent",
-        data: {
-          groupId,
-          townHour: clock.townHour,
-          townDay: clock.townDay,
-          dayPhase: clock.dayPhase,
-          weather: town.weather,
-          intents,
-        },
-      });
-    }
-
-    return await this.drama.generateTavernTopic({
-      groupId,
-      town,
-      prompt: promptText,
-      actors,
-      createdByUserId: viewer.id,
-      paused: false,
-      onTokensUsed: (tokens) => this.recordDramaTokens(groupId, tokens),
-    });
+    await this.engine.groups.mine(viewer, groupId);
+    assert(viewer.role !== "viewer", "只读账号不能执行该操作");
+    throw disabledFeatureError("茶水间话题圆桌功能已停用", "tavern_topic");
   }
 
-  // -------------------------------------------------------------------------
-  // B-Track Side Quests (1-Step Binary Choice + Souvenir Trophy)
-  // -------------------------------------------------------------------------
-
-  async loadGroupSideQuests(groupId: string): Promise<TownSideQuest[]> {
-    const rows = (await this.store.all(
-      "SELECT data FROM objects WHERE kind=? AND id LIKE ?",
-      TOWN_SIDE_QUEST_KIND,
-      `g:${groupId}:%`,
-    )) as Array<{ data: string }>;
-    const out: TownSideQuest[] = [];
-    for (const row of rows) {
-      try {
-        const parsed = JSON.parse(row.data) as TownSideQuest;
-        if (parsed?.version === 1 && parsed.groupId === groupId) out.push(parsed);
-      } catch { /* ignore */ }
-    }
-    return out.sort((a, b) => b.createdAt - a.createdAt).slice(0, 20);
+  /** Safely returns empty list without crashing on any legacy SQLite rows. */
+  async loadGroupSideQuests(_groupId: string): Promise<TownSideQuest[]> {
+    return [];
   }
 
   async listSideQuests(viewer: Viewer, groupId: string): Promise<TownSideQuest[]> {
     await this.engine.groups.mine(viewer, groupId);
-    return await this.loadGroupSideQuests(groupId);
+    return [];
   }
 
   async createSideQuest(
     viewer: Viewer,
     groupId: string,
-    input: { title?: string; premise?: string; zone?: unknown; assignedEmployeeIds?: string[]; templateIndex?: number },
+    _input: { title?: string; premise?: string; zone?: unknown; assignedEmployeeIds?: string[]; templateIndex?: number },
   ): Promise<TownSideQuest> {
-    const now = this.now();
-    const group = await this.engine.groups.mine(viewer, groupId);
-    assert(viewer.role !== "viewer", "只读账号不能发布小镇微奇遇");
-
-    const people = await this.engine.groups.people(group);
-    const available = people.filter((p) => p.kind === "employee" && !p.sleeping);
-    assert(available.length > 0, "群里暂无清醒的热心市民可承接微奇遇");
-
-    let assigned = Array.isArray(input.assignedEmployeeIds)
-      ? available.filter((e) => input.assignedEmployeeIds!.includes(e.id)).map((e) => e.id).slice(0, 3)
-      : [];
-    if (!assigned.length) {
-      assigned = available.slice(0, Math.min(2, available.length)).map((e) => e.id);
-    }
-
-    const existing = await this.loadGroupSideQuests(groupId);
-    const tplIdx =
-      typeof input.templateIndex === "number" && Number.isInteger(input.templateIndex)
-        ? ((input.templateIndex % SIDE_QUEST_TEMPLATES.length) + SIDE_QUEST_TEMPLATES.length) % SIDE_QUEST_TEMPLATES.length
-        : existing.length % SIDE_QUEST_TEMPLATES.length;
-    const tpl = SIDE_QUEST_TEMPLATES[tplIdx];
-
-    const customTitle = typeof input.title === "string" && input.title.trim() ? sanitizeTownText(input.title, 40) : "";
-    const customPremise = typeof input.premise === "string" && input.premise.trim() ? sanitizeTownText(input.premise, 120) : "";
-    const zone: TownZoneId = isTownZoneId(input.zone) ? input.zone : tpl.zone;
-
-    const assignedNames = assigned.map((id) => available.find((e) => e.id === id)?.name || "市民");
-    const leadA = assignedNames[0] || "一号搭档";
-    const leadB = assignedNames[1] || "另一位伙伴";
-
-    const quest: TownSideQuest = {
-      version: 1,
-      id: newId("sq"),
-      groupId,
-      title: customTitle || tpl.title,
-      premise: customPremise || tpl.premise,
-      zone,
-      status: "awaiting_choice",
-      assignedEmployeeIds: assigned,
-      dilemma: {
-        prompt: customTitle
-          ? `${assignedNames.join("和")}已经赶到${TOWN_ZONE_LABELS[zone]}处理「${customTitle}」，现在面临二选一：`
-          : tpl.dilemmaPrompt,
-        options: [
-          {
-            id: "a",
-            label: customTitle ? `让${leadA}用硬核拆解法正面突破` : tpl.optionA.label,
-            hint: customTitle ? "步步为营、追求严谨收尾" : tpl.optionA.hint,
-          },
-          {
-            id: "b",
-            label: customTitle ? `让${leadB}出奇招轻松智取` : tpl.optionB.label,
-            hint: customTitle ? "脑洞大开、出其不意" : tpl.optionB.hint,
-          },
-        ],
-      },
-      createdByUserId: viewer.id,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    await this.store.save(TOWN_SIDE_QUEST_KIND, `g:${groupId}:${quest.id}`, quest);
-    this.engine.emit({ type: "town_side_quest", data: { groupId, quest } });
-
-    // Move assigned NPCs into the quest zone
-    const town = await this.ensureTownState(groupId, now);
-    const clock = computeTownClock(town.clockAnchorMs, now, town.dayCycleMs);
-    const intents: NpcIntentUpdate[] = [];
-    for (const eid of assigned) {
-      const world = await this.ensureNpcWorld(groupId, eid, now);
-      if (!HARD_PREEMPTED_PRIORITIES.has(world.priority)) {
-        world.zone = zone;
-        world.activity = "stroll";
-        world.priority = "side_quest";
-        world.slotId = semanticSlotId(zone, "stroll", eid);
-        world.stateVersion += 1;
-        world.lastMovedAt = now;
-        world.updatedAt = now;
-        await this.saveNpcWorld(world);
-        intents.push({
-          employeeId: eid,
-          zone: world.zone,
-          slotId: world.slotId,
-          activity: world.activity,
-          priority: world.priority,
-          stateVersion: world.stateVersion,
-        });
-      }
-    }
-    if (intents.length) {
-      this.engine.emit({
-        type: "npc_intent",
-        data: {
-          groupId,
-          townHour: clock.townHour,
-          townDay: clock.townDay,
-          dayPhase: clock.dayPhase,
-          weather: town.weather,
-          intents,
-        },
-      });
-    }
-    return quest;
+    await this.engine.groups.mine(viewer, groupId);
+    assert(viewer.role !== "viewer", "只读账号不能执行该操作");
+    throw disabledFeatureError("趣味支线功能已停用", "side_quest");
   }
 
   async chooseSideQuestOption(
     viewer: Viewer,
     groupId: string,
-    questId: string,
-    option: unknown,
+    _questId: string,
+    _option: unknown,
   ): Promise<{ quest: TownSideQuest; trophy?: TownTrophy }> {
-    const now = this.now();
-    const group = await this.engine.groups.mine(viewer, groupId);
-    assert(viewer.role !== "viewer", "只读账号不能操作微奇遇抉择");
-    assert(option === "a" || option === "b", "请选择有效选项（a 或 b）");
-
-    const key = `g:${groupId}:${questId}`;
-    const quest = await this.store.object<TownSideQuest>(TOWN_SIDE_QUEST_KIND, key);
-    assert(quest && quest.version === 1 && quest.groupId === groupId, "微奇遇不存在");
-    assert(quest.status !== "completed", "该微奇遇已完成结算");
-
-    const tpl = SIDE_QUEST_TEMPLATES.find((t) => t.title === quest.title);
-    const chosenBranch = option === "a" ? tpl?.optionA : tpl?.optionB;
-    const chosenOptLabel = quest.dilemma?.options.find((o) => o.id === option)?.label || (option === "a" ? "方案A" : "方案B");
-
-    const people = await this.engine.groups.people(group);
-    const nameById = new Map(people.filter((p) => p.kind === "employee").map((e) => [e.id, e.name]));
-    const names = quest.assignedEmployeeIds.map((id) => nameById.get(id) || "市民");
-
-    const story = chosenBranch
-      ? chosenBranch.story
-      : `${names.join("和")}果断采用了「${chosenOptLabel}」，在${TOWN_ZONE_LABELS[quest.zone]}一气呵成化解了「${quest.title}」，引来路过市民一阵喝彩！`;
-    const trophyIcon: TownTrophyIcon = chosenBranch?.icon || (option === "a" ? "star_compass" : "cat_plush");
-    const trophyTitle = chosenBranch?.trophyTitle || `「${quest.title.slice(0, 10)}」纪念摆件`;
-
-    // Award a whimsical souvenir trophy to the Trophy Shelf!
-    const trophy = await this.addTrophyInternal(groupId, {
-      icon: trophyIcon,
-      title: trophyTitle,
-      subtitle: `微奇遇「${quest.title}」圆满战利品`,
-      source: "side_quest",
-      sideQuestId: quest.id,
-      employeeIds: quest.assignedEmployeeIds,
-      flavorTag: "微奇遇战利品",
-      now,
-    });
-
-    // Warm up pairwise NPC bond if 2+ participants
-    let bondSummary: string | undefined;
-    if (quest.assignedEmployeeIds.length >= 2) {
-      const [idA, idB] = quest.assignedEmployeeIds;
-      const [soulA, soulB] = await Promise.all([
-        ensureSoul(this.store, idA, now),
-        ensureSoul(this.store, idB, now),
-      ]);
-      const bond = await upsertAsymmetricNpcBond(this.store, {
-        groupId,
-        a: { id: idA, name: nameById.get(idA) || "搭档", soul: soulA, delta: 5.5 },
-        b: { id: idB, name: nameById.get(idB) || "搭档", soul: soulB, delta: 5.5 },
-        momentSummary: `并肩搞定了微奇遇「${quest.title}」`,
-        zone: quest.zone,
-        now,
-      });
-      bondSummary = `${nameById.get(idA)}与${nameById.get(idB)}默契升温（${bond.tag}）`;
-    }
-
-    quest.status = "completed";
-    quest.chosenOption = option;
-    quest.outcome = {
-      story,
-      ...(bondSummary ? { bondSummary } : {}),
-      trophyId: trophy.id,
-      trophyIcon: trophy.icon,
-      trophyTitle: trophy.title,
-    };
-    quest.completedAt = now;
-    quest.updatedAt = now;
-    await this.store.save(TOWN_SIDE_QUEST_KIND, key, quest);
-
-    await Promise.all(
-      quest.assignedEmployeeIds.map((eid) =>
-        appendEpisodicEntry(
-          this.store,
-          eid,
-          {
-            groupId,
-            kind: "side_quest",
-            zone: quest.zone,
-            peers: quest.assignedEmployeeIds.filter((x) => x !== eid),
-            summary: `搞定了微奇遇「${quest.title}」，带回摆件「${trophy.title}」`,
-          },
-          { now },
-        ),
-      ),
-    );
-
-    // Release side_quest priority & trigger short celebration
-    for (const eid of quest.assignedEmployeeIds) {
-      this.cheerLocks.set(eid, now + 8_000);
-    }
-
-    this.engine.emit({ type: "town_side_quest", data: { groupId, quest } });
-    return { quest, trophy };
+    await this.engine.groups.mine(viewer, groupId);
+    assert(viewer.role !== "viewer", "只读账号不能执行该操作");
+    throw disabledFeatureError("趣味支线功能已停用", "side_quest");
   }
 
   // -------------------------------------------------------------------------
@@ -2297,8 +2185,8 @@ export class TownSimulation {
         id: newId("tr"),
         groupId,
         icon: input.icon,
-        title: sanitizeTownText(input.title, 28) || "织星纪念物",
-        subtitle: sanitizeTownText(input.subtitle, 64) || "珍藏的镇史回忆",
+        title: sanitizeTownText(input.title, 28) || "工作室纪念物",
+        subtitle: sanitizeTownText(input.subtitle, 64) || "珍藏的团队协作回忆",
         source: input.source,
         ...(input.taskId ? { taskId: input.taskId } : {}),
         ...(input.sideQuestId ? { sideQuestId: input.sideQuestId } : {}),
@@ -2331,12 +2219,12 @@ export class TownSimulation {
     let employeeIds: string[] = Array.isArray(input.employeeIds)
       ? input.employeeIds.filter((eid): eid is string => typeof eid === "string" && group.employees.some((m) => m.id === eid))
       : [];
-    let flavorTag = "公会纪念";
+    let flavorTag = "团队纪念";
     let taskId: string | undefined;
 
     if (typeof input.taskId === "string" && input.taskId.trim()) {
       const found = await this.store.employeeTask(input.taskId.trim());
-      assert(found && group.employees.some((m) => m.id === found.employee), "找不到该群成员关联的真实任务");
+      assert(found && group.employees.some((m) => m.id === found.employee), "找不到该工作群成员关联的真实任务");
       const task = found.task as Task;
       taskId = task.id;
       const durationMs = task.finishedAt && task.createdAt ? Math.max(0, task.finishedAt - task.createdAt) : 0;
@@ -2356,8 +2244,8 @@ export class TownSimulation {
       flavorTag = flavor.flavorTag;
     }
 
-    if (!title) title = TOWN_TROPHY_ICONS.includes(icon) ? "织星纪念摆件" : "金羽卷轴";
-    if (!subtitle) subtitle = "凝结着织星佣兵镇的并肩回忆";
+    if (!title) title = TOWN_TROPHY_ICONS.includes(icon) ? "工作室纪念摆件" : "项目纪念册";
+    if (!subtitle) subtitle = "记录团队并肩交付的珍贵时刻";
 
     const trophy = await this.addTrophyInternal(groupId, {
       icon,
@@ -2379,7 +2267,7 @@ export class TownSimulation {
             groupId,
             kind: "task_milestone",
             zone: "trophy_shelf",
-            summary: `把「${trophy.title}」郑重摆上了镇史纪念架`,
+            summary: `把「${trophy.title}」摆上了荣誉架留念`,
           },
           { now },
         ),
@@ -2413,10 +2301,10 @@ export class TownSimulation {
     const group = await this.engine.groups.mine(viewer, groupId);
     const people = await this.engine.groups.people(group);
     const target = people.find((p) => p.kind === "employee" && p.id === employeeId);
-    assert(target, "这位热心市民不在当前小镇群中");
+    assert(target, "这位同事不在当前工作群中");
 
     const peerMap = new Map(people.filter((p) => p.kind === "employee").map((e) => [e.id, e]));
-    const [soul, userBond, world, groupBonds, episodic, trophyShelf, reverseMap, sideQuests] = await Promise.all([
+    const [soul, userBond, world, groupBonds, episodic, trophyShelf, reverseMap] = await Promise.all([
       ensureSoul(this.store, employeeId, now),
       this.store.object<EmployeeBond>(BOND_KIND, bondStorageId(employeeId, peerKeyForUser(viewer.id))),
       this.ensureNpcWorld(groupId, employeeId, now),
@@ -2424,8 +2312,12 @@ export class TownSimulation {
       getEpisodicEntries(this.store, employeeId, { now, groupId, limit: 10 }),
       this.loadTrophyShelf(groupId),
       this.collectReverseQuests([employeeId]),
-      this.loadGroupSideQuests(groupId),
     ]);
+    const life = await ensureNpcLifeState(this.store, employeeId, {
+      now,
+      personality: soul.personality,
+      traits: soul.traits,
+    });
 
     const mood = resolveEffectiveMood(soul, userBond?.version === 1 ? userBond : undefined, now);
     const stage: RelationshipStage = userBond?.version === 1 ? userBond.stage : target.ownerId === viewer.id ? "acquaintance" : "stranger";
@@ -2435,18 +2327,18 @@ export class TownSimulation {
     if (userBond?.firstMetAt) {
       coopJournal.push({
         id: "first_met",
-        title: "初入织星镇",
-        detail: `${target.name}正式加入你的佣兵团，在公告板下留下了第一行签名。`,
+        title: "初入工作室",
+        detail: `${target.name}正式加入团队，在开放工位安顿好了自己的第一台显示器。`,
         at: userBond.firstMetAt,
       });
     }
     if ((userBond?.tasksDone || 0) >= 1) {
       const doneMilestone =
         (userBond?.tasksDone || 0) >= 10
-          ? "身经百战的王牌老搭档，多次一起稳稳收尾重磅金单。"
+          ? "默契拉满的核心老搭档，多次一起稳稳收尾重磅项目。"
           : (userBond?.tasksDone || 0) >= 3
-            ? "已经并肩打赢好几场硬仗，配合节奏越来越顺手。"
-            : "一起漂亮交付了最初的公会悬赏，默契悄然发芽。";
+            ? "已经并肩完成好几项关键需求，配合节奏越来越顺手。"
+            : "一起漂亮交付了最初的团队任务，默契悄然发芽。";
       coopJournal.push({
         id: "tasks_milestone",
         title: "并肩交付印记",
@@ -2457,8 +2349,8 @@ export class TownSimulation {
     if ((userBond?.streakDays || 0) >= 3) {
       coopJournal.push({
         id: "streak_milestone",
-        title: "长情相伴",
-        detail: "连日里总在织星镇打照面，早已成了彼此最熟悉的街角身影。",
+        title: "连日并肩",
+        detail: "这几天总在工作室和茶水间打照面，早已成了最熟悉的搭档。",
         at: userBond?.lastInteractAt,
       });
     }
@@ -2466,18 +2358,9 @@ export class TownSimulation {
     for (const tr of npcTrophies.slice(-3).reverse()) {
       coopJournal.push({
         id: `trophy_${tr.id}`,
-        title: `镇史留念 · ${tr.title}`,
+        title: `荣誉留念 · ${tr.title}`,
         detail: tr.subtitle,
         at: tr.earnedAt,
-      });
-    }
-    const npcQuests = sideQuests.filter((q) => q.status === "completed" && q.assignedEmployeeIds.includes(employeeId));
-    for (const sq of npcQuests.slice(0, 2)) {
-      coopJournal.push({
-        id: `sq_${sq.id}`,
-        title: `奇遇轶事 · ${sq.title}`,
-        detail: sq.outcome?.story || sq.premise,
-        at: sq.completedAt,
       });
     }
 
@@ -2493,8 +2376,8 @@ export class TownSimulation {
         peerName: peer.name,
         peerAvatar: peer.avatar,
         tag: bond.tag,
-        myImpression: bond.views[employeeId]?.impression || `常在镇上碰面的${peer.name}`,
-        theirImpression: bond.views[peerId]?.impression || `熟识的同镇搭档`,
+        myImpression: bond.views[employeeId]?.impression || `常在工作室碰面的${peer.name}`,
+        theirImpression: bond.views[peerId]?.impression || "熟识的同组搭档",
         sharedMoments: bond.sharedHistory.slice(-3).map((h) => h.summary),
       });
     }
@@ -2513,7 +2396,7 @@ export class TownSimulation {
       slotId: world.slotId,
       activity: world.activity,
       activityLabel: NPC_ACTIVITY_LABELS[world.activity],
-      relationshipTitle: STAGE_TITLES[stage] || "同镇伙伴",
+      relationshipTitle: STAGE_TITLES[stage] || "同组伙伴",
       coopJournal,
       npcRelations,
       episodicHighlights: episodic.map((e) => ({
@@ -2525,6 +2408,8 @@ export class TownSimulation {
       })),
       trophies: npcTrophies,
       reverseQuests: reverseMap.get(employeeId) || [],
+      lifeBeat: life.currentBeat,
+      lifeArcTitle: life.arcTitle,
     };
   }
 
@@ -2730,7 +2615,7 @@ export class TownSimulation {
     }
   }
 
-  /** Translates upstream API outage / 429 / 5xx bursts into 「迷雾断网风暴」 (`mist_outage`). */
+  /** Translates upstream API outage / 429 / 5xx bursts into 「信号迷雾波动」 (`mist_outage` → `storm_fog`). */
   async observeUpstreamError(error: any, now = this.now()): Promise<boolean> {
     if (this.closed) return false;
     const status = Number(error?.status ?? error?.statusCode ?? 0);

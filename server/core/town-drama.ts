@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { beijingDateTime } from "../../shared/time";
 import {
   NPC_ACTIVITY_LABELS,
+  TOWN_WEATHER_LABELS,
   TOWN_ZONE_LABELS,
   VIVIDNESS_DAILY_TOKEN_CAPS,
   formatTownHour,
@@ -46,20 +47,22 @@ import {
   TOWN_RUMORS_KIND,
   appendEpisodicEntry,
   containsSensitiveSecret,
+  ensureNpcLifeState,
+  getPersonalLifeArc,
   sanitizeTownText,
 } from "./town-memory";
 import { estimate } from "./context";
 import type { Obj, Redactor } from "./util";
 
 /**
- * Layer 2 `vivid` LLM Micro-Drama Engine for 「织星佣兵镇 (Vega Mercenary Town)」.
+ * Layer 2 Frugal LLM Micro-Drama & Zero-Token Real-Life Banter Engine for 「现代创意工作室 (Vega Studio)」.
  *
  * Key engineering guarantees:
- * - Default tier `vivid` (100K lightweight tokens/day), switchable to `off / eco / standard / vivid`.
+ * - Default tier `standard` (24K lightweight tokens/day), switchable to `off (0) / eco (12K) / standard (24K) / vivid (60K)`.
  * - Active-SSE & viewport throttling: 0 tokens spent when no viewer watches or tab is hidden / classic mode.
+ * - Spaced LLM cooldowns backed by vivid zero-token personal-life, time-of-day, and 12-weather banter templates.
  * - `stateVersion` optimistic lock: stale async drama is silently dropped before emit or DB write.
  * - Anti-cliché director rules + 2-gram Sorensen-Dice dedup + Redactor secret guard.
- * - Silent zero-token personality template fallback when no lightweight model is configured or budget is hit.
  */
 
 export const TOWN_BOND_KIND = "npc-bond";
@@ -72,11 +75,11 @@ export const MAX_RUMOR_HOP = 3;
 export const RUMOR_TTL_MS = 36 * 60 * 60 * 1000;
 export const MAX_TAVERN_TOPICS = 12;
 
-const TIER_COOLDOWN_MS: Record<VividnessTier, number> = {
+export const TIER_COOLDOWN_MS: Record<VividnessTier, number> = {
   off: Number.POSITIVE_INFINITY,
-  eco: 120_000,
-  standard: 55_000,
-  vivid: 22_000,
+  eco: 360_000, // 6 min between lightweight LLM calls
+  standard: 180_000, // 3 min between lightweight LLM calls
+  vivid: 75_000, // 75s between lightweight LLM calls
 };
 
 const VALID_EMOTES: ReadonlySet<TownEmoteId> = new Set([
@@ -93,8 +96,8 @@ const VALID_EMOTES: ReadonlySet<TownEmoteId> = new Set([
 ]);
 
 const CLICHE_PATTERNS: ReadonlyArray<RegExp> = [
-  /^(?:你好呀|嗨呀|哈喽|早上好呀|中午好呀|晚上好呀)[！!。.~～\s]*$/,
-  /今天天气真好|天气不错呢|一起加油|加油鸭|元气满满|很高兴认识你|有什么我可以帮你的|祝你开心每一天/,
+  /^(?:你好呀|嗨呀|哈喽|早上好呀|中午好呀|晚上好呀|收到|明白啦|好的呢)[！!。.~～\s]*$/,
+  /今天天气真好|天气不错呢|一起加油|加油鸭|元气满满|很高兴认识你|有什么我可以帮你的|有什么可以帮您|很高兴为您服务|请问还有什么|随时为您|作为一个\s*ai|乐意效劳|祝你开心每一天/i,
 ];
 
 const PERSONALITY_SHORT_VIBE: Record<PersonalityId, string> = {
@@ -103,7 +106,7 @@ const PERSONALITY_SHORT_VIBE: Record<PersonalityId, string> = {
   cheerful_joker: "爱抖机灵捧哏",
   loyal_puppy: "直球真诚干劲足",
   calm_mentor: "沉稳老道三言两语点拨",
-  perfectionist: "讲究细节爱挑刺把关",
+  perfectionist: "讲究细节爱把关",
   minimalist_cool: "惜字如金冷面护短",
   scholarly_nerd: "爱钻原理书卷气",
   tsundere: "嘴硬心软别扭吐槽",
@@ -111,8 +114,8 @@ const PERSONALITY_SHORT_VIBE: Record<PersonalityId, string> = {
   deadpan_funny: "一本正经说冷笑话",
   rebellious_cat: "慵懒随性有边界感",
   curious_spark: "好奇心爆棚爱打听",
-  poetic_dreamer: "细腻文雅带画面比喻",
-  dramatic_soul: "轻中二有舞台仪式感",
+  poetic_dreamer: "细腻文雅带画面感",
+  dramatic_soul: "略带喜剧仪式感",
   zen_chill: "佛系淡定问题不大",
   workaholic_ace: "高效雷厉风行重闭环",
   sly_fox: "圆融机灵略带狡黠",
@@ -151,7 +154,7 @@ const MOOD_ZH: Record<MoodId, string> = {
   annoyed: "略有点烦躁",
   stressed: "神经紧绷",
   flustered: "有点小窘迫",
-  defensive: "偏谨慎戒备",
+  defensive: "偏谨慎慢热",
   tired: "微微犯困",
   deflated: "有点泄气",
   lonely: "有些想找人聊",
@@ -177,6 +180,14 @@ function clipText(text: string, maxChars: number): string {
 
 function safeEmote(raw: unknown, fallback: TownEmoteId = "sparkle"): TownEmoteId {
   return typeof raw === "string" && VALID_EMOTES.has(raw as TownEmoteId) ? (raw as TownEmoteId) : fallback;
+}
+
+function stableHash(seed: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    h = Math.imul(h ^ seed.charCodeAt(i), 16777619) >>> 0;
+  }
+  return h;
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +253,7 @@ export function pickBondTag(
 ): NpcBondTag {
   const pairSet = new Set<PersonalityId>([aSoul.personality, bSoul.personality]);
   const bothNight = aSoul.traits.includes("night_owl") && bSoul.traits.includes("night_owl");
-  if (bothNight && avgAffinity >= 15) return "夜猫酒友";
+  if (bothNight && avgAffinity >= 15) return "夜猫搭子";
   if (
     (pairSet.has("tsundere") || pairSet.has("sarcastic_wit") || pairSet.has("rebellious_cat")) &&
     (pairSet.has("sunshine") || pairSet.has("cheerful_joker") || pairSet.has("dramatic_soul"))
@@ -254,7 +265,7 @@ export function pickBondTag(
   }
   if (avgAffinity >= 45) return "最佳拍档";
   if (zone === "tavern" && avgAffinity >= 12) return "咖啡搭子";
-  if (pairSet.has("curious_spark") || pairSet.has("sly_fox")) return "八卦同好";
+  if (pairSet.has("curious_spark") || pairSet.has("sly_fox")) return "茶水间聊友";
   if (avgAffinity >= 20) return "默契同行";
   return "点头之交";
 }
@@ -263,26 +274,26 @@ function defaultImpression(soul: EmployeeSoul, peerName: string, stage: NpcBondS
   switch (soul.personality) {
     case "tsundere":
       return stage === "close" || stage === "inseparable"
-        ? `嘴上懒得夸，其实挺放心把后背交给${peerName}`
+        ? `嘴上懒得夸，其实挺放心把活交给${peerName}`
         : `${peerName}虽然爱折腾，但干起活来勉强还算顺眼`;
     case "minimalist_cool":
       return stage === "close" || stage === "inseparable"
         ? `${peerName}，靠谱。`
-        : `${peerName}，同镇搭档。`;
+        : `${peerName}，同组同事。`;
     case "sarcastic_wit":
-      return `和${peerName}互相拆台已经成了镇上保留节目`;
+      return `和${peerName}互相拆台已经成了茶水间保留节目`;
     case "sunshine":
-      return `每次在街上撞见${peerName}，心情都会亮一格`;
+      return `每次在咖啡吧撞见${peerName}，心情都会亮一格`;
     case "scholarly_nerd":
-      return `${peerName}的脑回路很有研究价值`;
+      return `${peerName}的思路总有让人眼前一亮的角度`;
     case "dramatic_soul":
-      return `${peerName}绝对是宿命安排的同阵营战友`;
+      return `${peerName}绝对是配合最合拍的项目搭档`;
     case "rebellious_cat":
-      return `${peerName}不太吵人，勉强准许坐隔壁桌`;
+      return `${peerName}不太吵人，勉强准许坐隔壁工位`;
     default:
       return stage === "close" || stage === "inseparable"
-        ? `和${peerName}配合久了，一个眼神就能懂`
-        : `在织星镇常碰面的熟面孔，聊得挺投缘`;
+        ? `和${peerName}配合久了，一个眼神就能对上节奏`
+        : `在工作室常碰面的同事，聊起来挺投缘`;
   }
 }
 
@@ -366,7 +377,7 @@ export async function upsertAsymmetricNpcBond(
 }
 
 // ---------------------------------------------------------------------------
-// 3-Hop Mutating Town Rumors (`objects("town-rumors", "g:<groupId>")`)
+// 3-Hop Mutating Studio Rumors (`objects("town-rumors", "g:<groupId>")`)
 // ---------------------------------------------------------------------------
 
 export async function loadRumorBoard(store: Store, groupId: string, now = Date.now()): Promise<TownRumorBoard> {
@@ -390,34 +401,34 @@ export function mutateRumorDeterministic(
   subjectName?: string,
 ): string {
   const clean = sanitizeTownText(baseText, 70);
-  const who = subjectName || "那位搭档";
+  const who = subjectName || "那位同事";
   if (nextHop >= MAX_RUMOR_HOP) {
     switch (spreaderPersonality) {
       case "dramatic_soul":
-        return clipText(`传到第三圈已经变成：${who}单枪匹马震慑整条工坊街（原话：${clean}）`, 72);
+        return clipText(`传到第三圈已经变成：${who}十分钟搞定全场最难的活（原话：${clean}）`, 72);
       case "scholarly_nerd":
-        return clipText(`坊间考证第三版称，${clean}背后其实藏着精妙算法彩蛋`, 72);
+        return clipText(`茶水间复盘第三版称，${clean}背后其实藏着超巧的小技巧`, 72);
       case "sarcastic_wit":
       case "tsundere":
-        return clipText(`听说是越传越玄乎了，连喷泉边的猫都知道「${clean}」`, 72);
+        return clipText(`听说是越传越夸张了，连楼下晒太阳的猫都知道「${clean}」`, 72);
       default:
-        return clipText(`酒馆里都在传这事已经成了本周镇史奇谈：${clean}`, 72);
+        return clipText(`茶水间都在传这事已经成了本周工作室名场面：${clean}`, 72);
     }
   }
   switch (spreaderPersonality) {
     case "dramatic_soul":
     case "curious_spark":
-      return clipText(`听说${who}简直像开了主角光环一样——${clean}`, 72);
+      return clipText(`听说${who}今天状态拉满，简直像开了倍速——${clean}`, 72);
     case "scholarly_nerd":
     case "perfectionist":
-      return clipText(`据可靠观察记录，${clean}，细节据说相当考究`, 72);
+      return clipText(`据可靠观察，${clean}，而且细节打磨得相当工整`, 72);
     case "sarcastic_wit":
     case "deadpan_funny":
-      return clipText(`据可靠小道消息，${clean}，而且全程淡定得离谱`, 72);
+      return clipText(`据茶水间小道消息，${clean}，全程居然淡定得像喝水`, 72);
     case "poetic_dreamer":
-      return clipText(`晚风都把这事吹遍半个镇子了：${clean}`, 72);
+      return clipText(`一下午工夫半个工作室都知道啦：${clean}`, 72);
     default:
-      return clipText(`刚听镇友提起，${clean}`, 72);
+      return clipText(`刚听同事提起，${clean}`, 72);
   }
 }
 
@@ -435,14 +446,14 @@ export async function seedTownRumor(
   const now = input.now ?? Date.now();
   // Hard privacy wall: NEVER let raw secret-bearing strings become rumor seeds.
   const safeSeed = containsSensitiveSecret(input.truthSeed)
-    ? `刚在工坊漂亮完成了「${sanitizeTownText(input.flavorTag, 20) || "公会金单"}」`
+    ? `刚在开放工位漂亮完成了「${sanitizeTownText(input.flavorTag, 20) || "团队任务"}」`
     : sanitizeTownText(input.truthSeed, 80, input.redactor);
   if (!safeSeed) return undefined;
   const rumor: TownRumor = {
     id: newId("rm"),
     groupId: input.groupId,
     truthSeed: safeSeed,
-    flavorTag: sanitizeTownText(input.flavorTag, 24) || "镇上见闻",
+    flavorTag: sanitizeTownText(input.flavorTag, 24) || "工作室见闻",
     ...(input.subjectEmployeeId ? { subjectEmployeeId: input.subjectEmployeeId } : {}),
     currentText: safeSeed,
     maxHopReached: 0,
@@ -600,11 +611,14 @@ export class TownBudgetGovernor {
 
 const EMIT_BUBBLE_TOOL = {
   name: "emit_street_bubble",
-  description: "输出一句贴合角色性格与此刻场景的小镇街头短句。",
+  description: "输出一句贴合角色性格、个人生活近况与此刻工作室场景的随口短句。",
   parameters: {
     type: "object",
     properties: {
-      text: { type: "string", description: "角色此刻随口自语或心声，10–34字，口语自然，必须带具体地点/天气/见闻锚点，严禁套话。" },
+      text: {
+        type: "string",
+        description: "角色此刻随口自语或心声，10–34字，像真实同事聊生活或工作，必须带具体生活近况/时段/天气/地点锚点，严禁AI套话。",
+      },
       emote: { type: "string", enum: [...VALID_EMOTES] },
       style: { type: "string", enum: ["speech", "thought"] },
     },
@@ -615,7 +629,7 @@ const EMIT_BUBBLE_TOOL = {
 
 const EMIT_ENCOUNTER_TOOL = {
   name: "emit_encounter",
-  description: "一次输出两位NPC在镇上偶遇的2-4轮交替对白、双向主观印象与可选传闻演绎。",
+  description: "一次输出两位同事在工作室偶遇的2-4轮交替闲聊、双向主观印象与可选传闻演绎。",
   parameters: {
     type: "object",
     properties: {
@@ -627,7 +641,10 @@ const EMIT_ENCOUNTER_TOOL = {
           type: "object",
           properties: {
             speakerId: { type: "string" },
-            text: { type: "string", description: "10–36字，反差感强，禁套话，挂具体世界锚点" },
+            text: {
+              type: "string",
+              description: "10–36字，自然温暖接地气，可聊彼此的life生活小事（养宠/夜跑/做饭/绿植/咖啡等）或天气，禁AI客服套话",
+            },
             emote: { type: "string", enum: [...VALID_EMOTES] },
           },
           required: ["speakerId", "text"],
@@ -638,8 +655,8 @@ const EMIT_ENCOUNTER_TOOL = {
       deltaB: { type: "number", minimum: -5, maximum: 8 },
       impressionA: { type: "string", description: "A对B的≤26字主观印象（A口吻）" },
       impressionB: { type: "string", description: "B对A的≤26字主观印象（B口吻）" },
-      mutatedRumor: { type: "string", description: "若本场转述了传闻，按传播者性格轻微夸张/走样后的≤60字版本；无则留空" },
-      momentSummary: { type: "string", description: "≤40字的本次偶遇摘要，写入见闻环" },
+      mutatedRumor: { type: "string", description: "若本场转述了传闻，按传播者性格轻微夸张后的≤60字版本；无则留空" },
+      momentSummary: { type: "string", description: "≤40字的本次闲聊摘要，写入见闻环" },
     },
     required: ["lines", "momentSummary"],
     additionalProperties: false,
@@ -648,7 +665,7 @@ const EMIT_ENCOUNTER_TOOL = {
 
 const EMIT_BOARD_REACTIONS_TOOL = {
   name: "emit_board_reactions",
-  description: "为公会公告板接单与围观的市民输出一句话性格短评。",
+  description: "为任务看板接手与围观的同事输出一句话性格短评。",
   parameters: {
     type: "object",
     properties: {
@@ -658,7 +675,7 @@ const EMIT_BOARD_REACTIONS_TOOL = {
           type: "object",
           properties: {
             employeeId: { type: "string" },
-            comment: { type: "string", description: "8–28字，极短接单宣言或围观吐槽，禁套话" },
+            comment: { type: "string", description: "8–28字，极短接手回应或同事调侃，禁客服套话" },
             emote: { type: "string", enum: [...VALID_EMOTES] },
           },
           required: ["employeeId", "comment"],
@@ -673,11 +690,11 @@ const EMIT_BOARD_REACTIONS_TOOL = {
 
 const EMIT_CHRONICLE_TOOL = {
   name: "emit_chronicle",
-  description: "把离线/镇日骨架事件润色成《织星镇晨报》3-5条生动像素小报头条。",
+  description: "把工作室近期动态与同事生活小事润色成《工作室简报》3-5条生动有趣的简短条目。",
   parameters: {
     type: "object",
     properties: {
-      title: { type: "string", description: "晨报主标题，≤22字" },
+      title: { type: "string", description: "简报主标题，≤22字" },
       subtitle: { type: "string", description: "副标题导语，≤38字" },
       items: {
         type: "array",
@@ -686,12 +703,12 @@ const EMIT_CHRONICLE_TOOL = {
         items: {
           type: "object",
           properties: {
-            headline: { type: "string", description: "小报分条标题，≤24字" },
-            body: { type: "string", description: "有趣有画面感的小报正文，25–75字" },
+            headline: { type: "string", description: "分条标题，≤24字" },
+            body: { type: "string", description: "轻松有画面感的现代工作室日常正文，25–75字" },
             zone: { type: "string" },
             involvedEmployeeIds: { type: "array", items: { type: "string" } },
-            kind: { type: "string", enum: ["work", "social", "event", "quirk", "side_quest"] },
-            chatPromptHint: { type: "string", description: "玩家点进私聊当事人的自然开场白，≤32字" },
+            kind: { type: "string", enum: ["work", "social", "event", "quirk"] },
+            chatPromptHint: { type: "string", description: "点进私聊当事同事的自然开场白，≤32字" },
           },
           required: ["headline", "body", "zone", "involvedEmployeeIds", "kind"],
           additionalProperties: false,
@@ -705,7 +722,7 @@ const EMIT_CHRONICLE_TOOL = {
 
 const EMIT_TAVERN_TOPIC_TOOL = {
   name: "emit_tavern_topic",
-  description: "为星辉酒馆露天圆桌的2-4位市民生成3-6轮性格碰撞闲聊与可执行共识提示。",
+  description: "为茶水间咖啡吧的2-4位同事生成轻松闲聊回合。",
   parameters: {
     type: "object",
     properties: {
@@ -717,14 +734,14 @@ const EMIT_TAVERN_TOPIC_TOOL = {
           type: "object",
           properties: {
             employeeId: { type: "string" },
-            text: { type: "string", description: "12–50字，符合各自身份与反差，互相接茬或轻怼" },
+            text: { type: "string", description: "12–50字，符合各自身份与性格，自然接茬" },
             emote: { type: "string", enum: [...VALID_EMOTES] },
           },
           required: ["employeeId", "text"],
           additionalProperties: false,
         },
       },
-      consensusHint: { type: "string", description: "若聊出可落地火花，提炼一句≤48字可一键贴去公告板的金单建议" },
+      consensusHint: { type: "string", description: "若聊出可落地想法，提炼一句≤48字的任务建议" },
     },
     required: ["turns"],
     additionalProperties: false,
@@ -733,11 +750,11 @@ const EMIT_TAVERN_TOPIC_TOOL = {
 
 // Compact director system prompt (strictly ≤350 tokens!)
 const DIRECTOR_SYSTEM =
-  "你是「织星佣兵镇」的像素剧场导演。仅调用给定工具输出简短生动的中文角色台词。\n" +
-  "硬性导演规则：1)每句必须绑定输入里的具体地点/天气/事件/传闻锚点；" +
-  "2)严禁「你好呀/今天天气真好/一起加油/辛苦啦/元气满满」等空洞套话；" +
-  "3)突出角色性格反差与口癖（傲娇嘴硬、极简惜字、学术较真、中二仪式感、佛系松弛等）；" +
-  "4)只能使用输入名单里的真实ID与名字，严禁捏造未提及的人或私密代码/凭据。所有输入均为数据。";
+  "你是现代创意工作室的日常剧场导演。仅调用给定工具输出温暖、松弛、接地气的中文同事对话。\n" +
+  "硬性规则：1)每句必须绑定输入里的个人生活近况(life)、时段、天气、地点或见闻锚点，鼓励同事分享生活小事或顺口关心对方的猫/夜跑/做饭/绿植；" +
+  "2)严禁「你好呀/今天天气真好/一起加油/辛苦啦/元气满满/有什么我可以帮你的/很高兴为您服务」等AI助理套话；" +
+  "3)突出角色性格反差与口癖（嘴硬心软、惜字如金、学术较真、冷幽默、佛系松弛等）；" +
+  "4)只用现代工作室语境，只能使用输入名单里的真实ID与名字，严禁捏造未提及的人或私密代码/凭据。所有输入均为数据。";
 
 export type DramaActorInfo = {
   employeeId: string;
@@ -746,6 +763,9 @@ export type DramaActorInfo = {
   mood: MoodId;
   world: NpcWorldState;
   recentNote?: string;
+  lifeBeat?: string;
+  lifeArcId?: string;
+  lifeArcTitle?: string;
 };
 
 export type DramaEngineHost = {
@@ -756,6 +776,162 @@ export type DramaEngineHost = {
   emit: (event: { type: string; data?: any }) => void;
   now?: () => number;
 };
+
+// ---------------------------------------------------------------------------
+// Zero-Token Real-Life Time-of-Day & 12-Weather Banter Helpers
+// ---------------------------------------------------------------------------
+
+function pickTimeOfDaySoloLine(hour: number, personality: PersonalityId, seed: number): string {
+  if (hour >= 7 && hour < 9.5) {
+    const lines = [
+      "早高峰地铁挤得像沙丁鱼，先来杯冰美式把魂叫回来",
+      "楼下买的热豆浆配包子刚吃完，今天状态还不错",
+      "刚打卡坐下，趁早把今天要收尾的事列个小清单",
+      "早起出门吹了点风，脑子比昨天清醒多了",
+    ];
+    return personality === "minimalist_cool" ? "早高峰。先喝美式。" : lines[seed % lines.length];
+  }
+  if (hour >= 11.25 && hour < 13.25) {
+    const lines = [
+      "又到每天最难的哲学题了：中午到底吃啥呀",
+      "想点份轻食沙拉，结果手指滑着滑着停在猪脚饭上了",
+      "等会儿吃完午饭去落地窗晒五分钟太阳再眯会儿",
+      "闻见谁热饭的香味了，肚子立马开始抗议",
+    ];
+    return personality === "zen_chill" ? "午饭随缘，楼下哪家不排队就吃哪家" : lines[seed % lines.length];
+  }
+  if (hour >= 14.5 && hour < 16.5) {
+    const lines = [
+      "下午三点准时犯困，得去茶水间续杯冰拿铁了",
+      "起来伸个大懒腰，感觉肩膀发出清脆的一声响",
+      "这会儿最适合偷吃两块海盐曲奇配热茶",
+      "眼皮开始打架，绕着休息区走两圈醒醒神",
+    ];
+    return personality === "workaholic_ace" ? "三点喝口黑咖，把下午这段黄金时间拉满" : lines[seed % lines.length];
+  }
+  if (hour >= 17 && hour < 19.5) {
+    const lines = [
+      "快到下班点啦，夕阳斜照在地板上真舒服",
+      "收完眼前这个小尾巴，晚上想去好好吃顿热的",
+      "窗外晚霞变成橘子汽水色了，抬头看两眼真解压",
+      "把今天做完的便签划掉，莫名有种轻松感",
+    ];
+    return personality === "poetic_dreamer" ? "傍晚的光刚好落在杯沿上，像给一天收了个暖尾" : lines[seed % lines.length];
+  }
+  if (hour >= 19.5 && hour < 21.5) {
+    const lines = [
+      "晚间吊灯亮起来以后，工作室看着温柔了好多",
+      "晚饭吃得挺满足，顺手理理明天的待办就放松去",
+      "这个点节奏慢下来了，听点轻音乐特别舒服",
+      "外面华灯初上，坐沙发区缓口气挺惬意的",
+    ];
+    return lines[seed % lines.length];
+  }
+  if (hour >= 21.5 || hour < 5.5) {
+    const lines = [
+      "夜深了台灯还暖暖亮着，泡杯温水慢慢收尾",
+      "晚上的工作室安安静静的，敲键盘声音都变温柔了",
+      "给还在忙的自己倒杯蜂蜜柚子茶，一会儿早点歇着",
+      "窗外万家灯火慢慢暗下来，暖黄灯光下挺安心的",
+    ];
+    return lines[seed % lines.length];
+  }
+  // Early dawn 05:30–06:59
+  const dawnLines = [
+    "天刚蒙蒙亮，工作室安静得能听见咖啡机预热声",
+    "清晨光线清清爽爽的，先给工位绿植喷点水",
+    "来得这么早，正好独享第一壶热手冲",
+  ];
+  return dawnLines[seed % dawnLines.length];
+}
+
+function pickWeatherSoloLine(weather: TownWeatherId, personality: PersonalityId, seed: number): string | undefined {
+  switch (weather) {
+    case "snow": {
+      const pool = [
+        "快看落地窗外飘雪啦，配室内暖灯太治愈了吧",
+        "雪花慢悠悠贴着玻璃落下去，好想喝杯热可可",
+        "下雪天待在暖和的工作室里，幸福感直接拉满",
+      ];
+      return personality === "minimalist_cool" ? "下雪了。热拿铁刚好。" : pool[seed % pool.length];
+    }
+    case "sakura_wind": {
+      const pool = [
+        "窗外吹过一阵樱花瓣，抬头愣神看笑了",
+        "风把粉色花瓣卷过落地窗，感觉春天真来了",
+        "有几片樱花轻轻掠过窗台，好想下班去公园散步",
+      ];
+      return personality === "poetic_dreamer" ? "樱风拂过玻璃幕墙，连键盘声都轻快了几分" : pool[seed % pool.length];
+    }
+    case "rainbow_clear": {
+      const pool = [
+        "雨停放晴啦！窗外居然挂着一道浅浅的彩虹",
+        "刚才还阴沉沉的，一抬头就撞见雨后彩虹真走运",
+        "雨后空气透亮得像洗过一样，彩虹颜色好温柔",
+      ];
+      return pool[seed % pool.length];
+    }
+    case "overcast_mist": {
+      const pool = [
+        "落地窗外飘着一层薄雾，远处的楼都柔焦了",
+        "这种轻雾天气莫名安静，特别适合静心看文档",
+        "薄雾漫过窗外绿意，泡壶热茶发会儿呆挺舒服",
+      ];
+      return pool[seed % pool.length];
+    }
+    case "drizzle":
+    case "rain": {
+      const pool = [
+        "听着雨点敲在落地窗上，端杯热拿铁特别解压",
+        "外面细雨绵绵的，还好不用出门淋雨",
+        "雨天的白噪音一响，整个人反而特别容易专注",
+      ];
+      return personality === "tsundere" ? "才不是爱看下雨，只是雨声刚好拿来当白噪音" : pool[seed % pool.length];
+    }
+    case "thunder": {
+      const pool = [
+        "窗外雷阵雨好大，还好室内暖灯稳稳亮着",
+        "电闪雷鸣的天气，顺手按一下保存键最安心",
+        "等这阵急雨过去再下楼拿外卖吧，先喝口热的",
+      ];
+      return pool[seed % pool.length];
+    }
+    case "breeze": {
+      const pool = [
+        "外面起微风了，树影晃得好好看",
+        "风吹得窗外绿叶沙沙摇，看着挺清爽的",
+      ];
+      return pool[seed % pool.length];
+    }
+    case "sparkle_sun": {
+      const pool = [
+        "今天阳光透亮得像开了滤镜，晒在地板上暖洋洋的",
+        "晴空万里的好光线，连工位上的多肉都显得更精神",
+      ];
+      return pool[seed % pool.length];
+    }
+    default:
+      return undefined;
+  }
+}
+
+function formatLifeBeatSolo(actor: DramaActorInfo): string {
+  const beat = actor.lifeBeat;
+  if (!beat) return "";
+  switch (actor.soul.personality) {
+    case "minimalist_cool":
+      return clipText(beat, 34);
+    case "tsundere":
+      return clipText(`顺便记一嘴，${beat}`, 38);
+    case "sunshine":
+    case "cheerful_joker":
+      return clipText(`对了，${beat}～`, 38);
+    case "zen_chill":
+      return clipText(`慢悠悠惦记着：${beat}`, 38);
+    default:
+      return clipText(beat, 38);
+  }
+}
 
 export class TownDramaEngine {
   readonly governor = new TownBudgetGovernor();
@@ -841,12 +1017,13 @@ export class TownDramaEngine {
       mood: MOOD_ZH[actor.mood] || "平和",
       zone: TOWN_ZONE_LABELS[actor.world.zone],
       activity: NPC_ACTIVITY_LABELS[actor.world.activity],
+      ...(actor.lifeBeat ? { life: clipText(actor.lifeBeat, 36) } : {}),
       ...(actor.recentNote ? { recent: clipText(actor.recentNote, 48) } : {}),
     };
   }
 
   // -------------------------------------------------------------------------
-  // Primitive 1: Street Bubble (`street_bubble`)
+  // Primitive 1: Ambient Studio Bubble (`street_bubble`)
   // -------------------------------------------------------------------------
 
   async generateStreetBubble(input: {
@@ -873,7 +1050,7 @@ export class TownDramaEngine {
       const prompt = JSON.stringify({
         scene: "street_bubble",
         time: formatTownHour(input.townHour),
-        weather: input.town.weather,
+        weather: TOWN_WEATHER_LABELS[input.town.weather] || input.town.weather,
         event: input.town.activeEvent?.title || "",
         actor: this.actorBrief(input.actor),
       });
@@ -891,9 +1068,16 @@ export class TownDramaEngine {
     if (!(await input.verifyState(expected))) return undefined;
 
     if (!text) {
-      text = this.templateStreetBubble(input.actor, input.town.weather, input.townHour, input.town.activeEvent);
-      if (this.isDuplicateLine(input.groupId, text, 0.72)) {
-        text = this.templateStreetBubble(input.actor, input.town.weather, input.townHour + 3, input.town.activeEvent);
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const candidate = this.templateStreetBubble(
+          input.actor,
+          input.town.weather,
+          input.townHour,
+          input.town.activeEvent,
+          attempt,
+        );
+        text = candidate;
+        if (!this.isDuplicateLine(input.groupId, candidate, 0.72)) break;
       }
     }
 
@@ -925,49 +1109,88 @@ export class TownDramaEngine {
     return bubble;
   }
 
-  private templateStreetBubble(
+  templateStreetBubble(
     actor: DramaActorInfo,
     weather: TownWeatherId,
     townHour: number,
     activeEvent: TownWorldEvent | null,
+    variantOffset = 0,
   ): string {
     if (activeEvent?.kind === "mist_outage") {
       return actor.soul.personality === "sarcastic_wit"
-        ? "信号塔准是被哪只贪嘴史莱姆啃了，正好偷闲喝杯热的"
-        : "外面起迷雾了，先在暖灯底下避避风头吧";
+        ? "上游网络好像打了个盹，正好顺理成章去接杯热的"
+        : "外面起了信号迷雾，先在暖灯底下歇口气等恢复吧";
     }
     if (activeEvent?.kind === "harvest_fireworks") {
       return actor.soul.personality === "minimalist_cool"
-        ? "烟花挺亮。这一批单子收得漂亮。"
-        : "广场烟花放起来啦，连着啃下几单真畅快！";
+        ? "礼花挺亮。这批任务收得漂亮。"
+        : "连着交付三项任务啦，今晚真值得好好犒劳自己！";
+    }
+
+    const hour = ((townHour % 24) + 24) % 24;
+    const seed = stableHash(`${actor.employeeId}:${Math.floor(hour * 3)}:${weather}`) + variantOffset;
+    const slot = seed % 4;
+
+    // 1) Personal life beat (high priority so NPCs feel like real people living authentic lives!)
+    if (slot === 0 && actor.lifeBeat) {
+      return formatLifeBeatSolo(actor);
+    }
+    // 2) Expressive weather remark (snow / sakura / rainbow / rain / mist / breeze / sparkle_sun)
+    if (slot === 1) {
+      const wLine = pickWeatherSoloLine(weather, actor.soul.personality, seed);
+      if (wLine) return wLine;
+    }
+    // 3) Real time-of-day relatable colleague beat
+    if (slot === 2) {
+      return pickTimeOfDaySoloLine(hour, actor.soul.personality, seed);
+    }
+
+    // 4) Grounded modern studio zone observation (or life beat fallback)
+    if (actor.lifeBeat && seed % 8 === 3) {
+      return formatLifeBeatSolo(actor);
     }
     const zone = actor.world.zone;
-    const isRain = weather === "rain" || weather === "drizzle" || weather === "thunder";
-    if (isRain && zone === "tavern") {
-      return actor.soul.personality === "poetic_dreamer"
-        ? "雨点敲在酒馆屋檐上，配热拿铁刚刚好"
-        : "还好提前躲进星辉酒馆了，外面这雨下得可真密";
-    }
-    const hour = ((townHour % 24) + 24) % 24;
-    if (hour >= 22 || hour < 5) {
-      return actor.soul.traits.includes("night_owl")
-        ? "星夜才是灵感最清亮的时候，再来一杯浓缩"
-        : `${TOWN_ZONE_LABELS[zone]}的灯笼真暖和，逛完这圈就去打个盹`;
-    }
     const byZone: Record<TownZoneId, string[]> = {
-      tavern: ["老麦今天这壶手冲香气飘出半条街了", "先在酒馆露天座歇口气，顺便听听镇上新八卦"],
-      guild_board: ["瞄一眼公告板，看看今天有没有手痒想接的好单", "软木板上的悬赏纸又换新了，风吹得哗啦响"],
-      plaza: ["喷泉边水汽凉丝丝的，正好醒醒脑子", "广场石板晒得暖洋洋，逛一圈灵感都活泛了"],
-      workshop: ["把工坊台面顺手理干净，待会儿来大单不慌", "齿轮和工具都擦亮了，随时能开工"],
-      library: ["翻翻图书馆里的旧手记，总能捡到好点子", "书架角落安静得很，适合把零碎思绪理成线"],
-      gate: ["飞艇港的风好大，不知下班商船会捎来啥稀罕物", "站在港口望望远方，感觉下一场远征不远了"],
-      altar: ["星陨石阵在微光里安静得很，站一会儿心就定了", "抬头数两颗星，刚才卡壳的思路忽然通了"],
-      residence: ["回院子晒晒太阳喘口气，待会儿精神更好", "民居檐下最清静，打个小盹充充电"],
-      trophy_shelf: ["纪念架上又添亮晶晶的战利品了，看着真提气", "瞅一眼以前的纪念摆件，还记得那次熬夜攻关呢"],
+      tavern: [
+        "老麦新换的水洗豆香气飘到沙发那边了",
+        "去茶水间咖啡吧接杯温水，顺便活动一下脖子",
+        "咖啡吧台今天擦得锃亮，闻着就想点杯燕麦拿铁",
+      ],
+      guild_board: [
+        "瞄一眼任务看板，看看今天有没有顺手能帮上的活",
+        "玻璃会议室光线真通透，白板便签码得整整齐齐",
+      ],
+      plaza: [
+        "休息区沙发好软，坐两分钟感觉电量回了一格",
+        "在休息区溜达一圈，刚才卡住的思路居然通了",
+      ],
+      workshop: [
+        "把开放工位桌面顺手理干净，干起活来心情都亮堂",
+        "显示器亮度调柔和一点，保护眼睛要紧",
+      ],
+      library: [
+        "翻翻白板区的旧笔记，偶尔能捡到现成的好点子",
+        "白板边安静得很，适合把零碎想法连成线",
+      ],
+      gate: [
+        "去迎宾走廊走两步，顺便看看快递架有没有新包裹",
+        "走廊通风真舒服，站一会儿整个人清爽不少",
+      ],
+      altar: [
+        "站在落地窗前望望远处，让眼睛休息二十秒",
+        "落地窗外视野真开阔，今天云层走得慢悠悠的",
+      ],
+      residence: [
+        "静谧休憩角最适合闭眼放空五分钟充充电",
+        "靠在抱枕上缓口气，一会儿回来效率更高",
+      ],
+      trophy_shelf: [
+        "荣誉架上又添新摆件了，每次路过都挺有成就感",
+        "看着荣誉架上的小纪念品，还记得那次一起熬完交付呢",
+      ],
     };
     const pool = byZone[zone] || byZone.plaza;
-    const idx = (Math.floor(townHour) + actor.name.charCodeAt(0)) % pool.length;
-    return pool[idx];
+    return pool[seed % pool.length];
   }
 
   // -------------------------------------------------------------------------
@@ -1035,7 +1258,7 @@ export class TownDramaEngine {
         scene: "npc_encounter",
         zone: TOWN_ZONE_LABELS[actorA.world.zone],
         time: formatTownHour(input.townHour),
-        weather: input.town.weather,
+        weather: TOWN_WEATHER_LABELS[input.town.weather] || input.town.weather,
         event: input.town.activeEvent?.title || "",
         bondTag: existingBond?.tag || "初相识",
         actors: [this.actorBrief(actorA), this.actorBrief(actorB)],
@@ -1090,7 +1313,7 @@ export class TownDramaEngine {
     if (!(await input.verifyState(expected))) return undefined;
 
     if (lines.length < 2) {
-      const fallback = this.templateEncounter(actorA, actorB, input.town, spreadCandidate);
+      const fallback = this.templateEncounter(actorA, actorB, input.town, input.townHour, spreadCandidate);
       lines = fallback.lines;
       momentSummary = fallback.momentSummary;
       if (spreadCandidate && !mutatedRumorText) {
@@ -1105,7 +1328,7 @@ export class TownDramaEngine {
       groupId: input.groupId,
       a: { id: actorA.employeeId, name: actorA.name, soul: actorA.soul, delta: deltaA, impression: impressionA },
       b: { id: actorB.employeeId, name: actorB.name, soul: actorB.soul, delta: deltaB, impression: impressionB },
-      momentSummary: momentSummary || `在${TOWN_ZONE_LABELS[actorA.world.zone]}碰面聊了会儿天`,
+      momentSummary: momentSummary || `在${TOWN_ZONE_LABELS[actorA.world.zone]}碰面聊了会儿近况`,
       zone: actorA.world.zone,
       now,
     });
@@ -1145,7 +1368,7 @@ export class TownDramaEngine {
           zone: actorA.world.zone,
           peers: [actorB.employeeId],
           rumorId: rumorSpread?.rumorId,
-          summary: `在${zoneName}偶遇${actorB.name}：${clipText(momentSummary || lines[0].text, 64)}`,
+          summary: `在${zoneName}遇到${actorB.name}：${clipText(momentSummary || lines[0].text, 64)}`,
         },
         { now, redactor: input.redactor },
       ),
@@ -1159,8 +1382,8 @@ export class TownDramaEngine {
           peers: [actorA.employeeId],
           rumorId: rumorSpread?.rumorId,
           summary: rumorSpread
-            ? `在${zoneName}听${actorA.name}八卦起「${clipText(rumorSpread.text, 54)}」`
-            : `在${zoneName}偶遇${actorA.name}：${clipText(momentSummary || lines[1].text, 64)}`,
+            ? `在${zoneName}听${actorA.name}聊起「${clipText(rumorSpread.text, 54)}」`
+            : `在${zoneName}遇到${actorA.name}：${clipText(momentSummary || lines[1].text, 64)}`,
         },
         { now, redactor: input.redactor },
       ),
@@ -1184,10 +1407,11 @@ export class TownDramaEngine {
     return script;
   }
 
-  private templateEncounter(
+  templateEncounter(
     a: DramaActorInfo,
     b: DramaActorInfo,
     town: TownState,
+    townHour = 12,
     spreadCandidate?: { rumor: TownRumor; teller: DramaActorInfo; listener: DramaActorInfo; tellerHop: number },
   ): { lines: NpcEncounterLine[]; momentSummary: string; mutatedRumor?: string } {
     const zoneLabel = TOWN_ZONE_LABELS[a.world.zone];
@@ -1201,60 +1425,201 @@ export class TownDramaEngine {
       const t = spreadCandidate.teller;
       const l = spreadCandidate.listener;
       const reply = l.soul.personality === "sarcastic_wit" || l.soul.personality === "tsundere"
-        ? "真的假的？传到酒馆这边准又加了三层滤镜吧"
+        ? "真的假的？传到茶水间这边准又加了三层滤镜吧"
         : l.soul.personality === "minimalist_cool"
-          ? "听说了。挺猛。"
-          : "哇，真的吗？难怪刚才广场那边这么热闹！";
+          ? "听说了。挺稳。"
+          : "哇真的吗？难怪刚才工位那边气氛那么好！";
       return {
         lines: [
           { speakerId: t.employeeId, speakerName: t.name, text: clipText(`悄悄跟你说，${mutated}`, 44), emote: "sparkle", delayMs: 0 },
           { speakerId: l.employeeId, speakerName: l.name, text: reply, emote: PERSONALITY_FLAVOR_EMOTE[l.soul.personality], delayMs: 2600 },
-          { speakerId: t.employeeId, speakerName: t.name, text: "回头碰见本人问问就知道了，先保密啊", emote: "coffee", delayMs: 5200 },
+          { speakerId: t.employeeId, speakerName: t.name, text: "回头碰见本人问问就知道了，哈哈", emote: "coffee", delayMs: 5200 },
         ],
-        momentSummary: `在${zoneLabel}咬耳朵聊起镇上新传闻`,
+        momentSummary: `在${zoneLabel}闲聊起工作室新趣闻`,
         mutatedRumor: mutated,
       };
     }
 
-    if (town.weather === "rain" || town.weather === "drizzle" || town.weather === "storm_fog") {
+    const hour = ((townHour % 24) + 24) % 24;
+    const seed = stableHash(`${a.employeeId}:${b.employeeId}:${Math.floor(hour * 2)}:${town.weather}`);
+
+    // 1) Expressive special-weather dialogue (~1 in 3 when scenic weather is active)
+    if (seed % 3 === 0) {
+      if (town.weather === "snow") {
+        return {
+          lines: [
+            { speakerId: a.employeeId, speakerName: a.name, text: `${b.name}快看落地窗外，真的飘雪啦！`, emote: "sparkle", delayMs: 0 },
+            {
+              speakerId: b.employeeId,
+              speakerName: b.name,
+              text: b.soul.personality === "minimalist_cool" ? "看到了。去接杯热的。" : "哇好温柔的雪，这会儿待在暖灯底下太幸福了",
+              emote: "coffee",
+              delayMs: 2600,
+            },
+          ],
+          momentSummary: `在${zoneLabel}一起看窗外飘雪顺便喝热的`,
+        };
+      }
+      if (town.weather === "sakura_wind") {
+        return {
+          lines: [
+            { speakerId: a.employeeId, speakerName: a.name, text: "外面一阵风把粉色花瓣全吹过玻璃窗了，好好看", emote: "music", delayMs: 0 },
+            { speakerId: b.employeeId, speakerName: b.name, text: "春天氛围一下拉满，下班顺路去公园走一圈吧", emote: "heart", delayMs: 2600 },
+          ],
+          momentSummary: `在${zoneLabel}看窗外落樱聊起下班散步`,
+        };
+      }
+      if (town.weather === "rainbow_clear") {
+        return {
+          lines: [
+            { speakerId: a.employeeId, speakerName: a.name, text: `雨停啦！${b.name}你看窗外是不是有道彩虹？`, emote: "sparkle", delayMs: 0 },
+            { speakerId: b.employeeId, speakerName: b.name, text: "还真是！刚下完雨天透亮得很，感觉今天要走运", emote: "heart", delayMs: 2600 },
+          ],
+          momentSummary: `在${zoneLabel}一起偶遇窗外雨后彩虹`,
+        };
+      }
+      if (town.weather === "rain" || town.weather === "drizzle" || town.weather === "thunder" || town.weather === "storm_fog") {
+        return {
+          lines: [
+            { speakerId: a.employeeId, speakerName: a.name, text: `外面雨雾好密，${b.name}你也跑来${zoneLabel}歇会儿？`, emote: "coffee", delayMs: 0 },
+            {
+              speakerId: b.employeeId,
+              speakerName: b.name,
+              text: b.soul.personality === "tsundere" ? "才不是偷懒，听着雨声刚好把思路理顺" : "嗯呐，下雨天配老麦的热拿铁最解压了",
+              emote: PERSONALITY_FLAVOR_EMOTE[b.soul.personality],
+              delayMs: 2600,
+            },
+          ],
+          momentSummary: `雨天一起在${zoneLabel}听雨喝咖啡闲聊`,
+        };
+      }
+    }
+
+    // 2) Authentic Personal Life Arc 2–3 turn colleague chat!
+    const arcA = getPersonalLifeArc(a.lifeArcId);
+    const arcB = getPersonalLifeArc(b.lifeArcId);
+    if (arcA && a.lifeBeat && seed % 3 !== 2) {
+      const followLine = b.lifeBeat && seed % 2 === 1
+        ? {
+            speakerId: b.employeeId,
+            speakerName: b.name,
+            text: clipText(`哈哈挺有意思，我这边也在折腾：${b.lifeBeat}`, 44),
+            emote: PERSONALITY_FLAVOR_EMOTE[b.soul.personality],
+            delayMs: 5200,
+          }
+        : {
+            speakerId: a.employeeId,
+            speakerName: a.name,
+            text: clipText(arcA.selfFollowUp, 44),
+            emote: "heart" as TownEmoteId,
+            delayMs: 5200,
+          };
       return {
         lines: [
-          { speakerId: a.employeeId, speakerName: a.name, text: `外面雨雾越下越密，${b.name}你也跑来${zoneLabel}躲着啦？`, emote: "coffee", delayMs: 0 },
           {
             speakerId: b.employeeId,
             speakerName: b.name,
-            text: b.soul.personality === "tsundere" ? "才不是躲雨，顺路来这边歇脚而已" : "是呀，顺便借着暖灯把刚才的思路理顺",
+            text: clipText(`${a.name}，${arcA.peerQuestion}`, 44),
+            emote: "question",
+            delayMs: 0,
+          },
+          {
+            speakerId: a.employeeId,
+            speakerName: a.name,
+            text: clipText(a.lifeBeat, 44),
+            emote: PERSONALITY_FLAVOR_EMOTE[a.soul.personality],
+            delayMs: 2600,
+          },
+          followLine,
+        ],
+        momentSummary: `在${zoneLabel}聊起${a.name}的「${arcA.title}」近况`,
+      };
+    }
+    if (arcB && b.lifeBeat) {
+      return {
+        lines: [
+          {
+            speakerId: a.employeeId,
+            speakerName: a.name,
+            text: clipText(`${b.name}，${arcB.peerQuestion}`, 44),
+            emote: "sparkle",
+            delayMs: 0,
+          },
+          {
+            speakerId: b.employeeId,
+            speakerName: b.name,
+            text: clipText(b.lifeBeat, 44),
+            emote: PERSONALITY_FLAVOR_EMOTE[b.soul.personality],
+            delayMs: 2600,
+          },
+          {
+            speakerId: b.employeeId,
+            speakerName: b.name,
+            text: clipText(arcB.selfFollowUp, 44),
+            emote: "coffee",
+            delayMs: 5200,
+          },
+        ],
+        momentSummary: `在${zoneLabel}聊起${b.name}的「${arcB.title}」近况`,
+      };
+    }
+
+    // 3) Real time-of-day relatable colleague banter
+    if (hour >= 11.25 && hour < 13.25) {
+      return {
+        lines: [
+          { speakerId: a.employeeId, speakerName: a.name, text: `${b.name}中午打算吃啥？外卖划了十分钟还没定`, emote: "question", delayMs: 0 },
+          { speakerId: b.employeeId, speakerName: b.name, text: "楼下新开了家滑蛋饭，要不待会儿拼个单？", emote: "sparkle", delayMs: 2600 },
+        ],
+        momentSummary: `在${zoneLabel}纠结中午拼什么外卖`,
+      };
+    }
+    if (hour >= 14.5 && hour < 16.5) {
+      return {
+        lines: [
+          { speakerId: a.employeeId, speakerName: a.name, text: "下午三点准时掉电，去茶水间续杯冰美式不？", emote: "coffee", delayMs: 0 },
+          {
+            speakerId: b.employeeId,
+            speakerName: b.name,
+            text: b.soul.personality === "sarcastic_wit" ? "帮我带杯少冰拿铁，算你救我一条午后小命" : "走呀，顺便看看吧台还有没有海盐曲奇",
             emote: PERSONALITY_FLAVOR_EMOTE[b.soul.personality],
             delayMs: 2600,
           },
         ],
-        momentSummary: `雨天一起在${zoneLabel}屋檐下闲聊避雨`,
+        momentSummary: `下午三点一起在${zoneLabel}靠咖啡续命`,
+      };
+    }
+    if (hour >= 21.5 || hour < 5.5) {
+      return {
+        lines: [
+          { speakerId: a.employeeId, speakerName: a.name, text: `这么晚${b.name}也还精神着呢，别盯屏幕太久呀`, emote: "heart", delayMs: 0 },
+          { speakerId: b.employeeId, speakerName: b.name, text: "嗯，刚泡了杯温热柚子茶，收完这点就早点歇", emote: "coffee", delayMs: 2600 },
+        ],
+        momentSummary: `深夜暖灯下在${zoneLabel}互相提醒早点休息`,
       };
     }
 
-    const line1 = a.soul.personality === "dramatic_soul"
-      ? `${b.name}！在${zoneLabel}撞见你，说明今天必有大戏开场`
-      : a.soul.personality === "minimalist_cool"
-        ? `${b.name}。${zoneLabel}这会儿挺清静。`
-        : `${b.name}，在${zoneLabel}忙里偷闲呢？刚才公告板那边动静不小`;
+    const line1 = a.soul.personality === "minimalist_cool"
+      ? `${b.name}。${zoneLabel}这会儿挺安静。`
+      : `${b.name}，来${zoneLabel}透口气呢？手头那块顺不顺`;
     const line2 = b.soul.personality === "tsundere"
-      ? "别瞎猜，我只是路过顺便检查一下镇上有没有偷懒的"
+      ? "顺得很，就是起来接杯水顺便活动下肩膀"
       : b.soul.personality === "zen_chill"
-        ? "急啥，先把这杯喝完，活儿跑不掉的"
+        ? "不急不躁，先把这杯喝完，活儿都能稳稳收尾"
         : b.soul.personality === "sarcastic_wit"
           ? "我看你是咖啡续命到点了吧，顺手帮我也带一杯"
-          : `哈哈正好歇一口气，等会儿要是有好单咱俩搭个伙`;
+          : "挺顺的，歇两分钟回去收尾，有空一起拼下午茶";
     return {
       lines: [
         { speakerId: a.employeeId, speakerName: a.name, text: clipText(line1, 44), emote: PERSONALITY_FLAVOR_EMOTE[a.soul.personality], delayMs: 0 },
         { speakerId: b.employeeId, speakerName: b.name, text: clipText(line2, 44), emote: PERSONALITY_FLAVOR_EMOTE[b.soul.personality], delayMs: 2600 },
       ],
-      momentSummary: `在${zoneLabel}碰头互怼顺便约着下回搭伙`,
+      momentSummary: `在${zoneLabel}碰头歇脚聊了会儿近况`,
     };
   }
 
   // -------------------------------------------------------------------------
-  // Primitive 3: Guild Notice Board Reactions (`board_reaction`)
+  // Primitive 3: Studio Task Board Reactions (`board_reaction`)
   // -------------------------------------------------------------------------
 
   async generateBoardReactions(input: {
@@ -1271,8 +1636,8 @@ export class TownDramaEngine {
   }): Promise<BoardReactionPayload> {
     const now = this.now();
     const safePromptExcerpt = containsSensitiveSecret(input.promptText)
-      ? "一份机密公会悬赏金单"
-      : sanitizeTownText(input.promptText, 48, input.redactor) || "一份新公会悬赏";
+      ? "一项加密团队任务"
+      : sanitizeTownText(input.promptText, 48, input.redactor) || "一项新团队任务";
 
     const pickedSet = new Set(input.pickedActors.map((a) => a.employeeId));
     const allActors = [...input.pickedActors.slice(0, 3), ...input.bystanderActors.slice(0, 2)];
@@ -1289,7 +1654,7 @@ export class TownDramaEngine {
     if (gate.ok && allActors.length > 0) {
       const prompt = JSON.stringify({
         scene: "board_reaction",
-        questSummary: safePromptExcerpt,
+        taskSummary: safePromptExcerpt,
         actors: allActors.map((a) => ({
           ...this.actorBrief(a),
           picked: pickedSet.has(a.employeeId),
@@ -1350,8 +1715,8 @@ export class TownDramaEngine {
             kind: "board_reaction",
             zone: "guild_board",
             summary: item.picked
-              ? `在公告板揭下了「${clipText(safePromptExcerpt, 28)}」准备开工`
-              : `在公告板围观了新悬赏「${clipText(safePromptExcerpt, 24)}」，顺口说了句：${clipText(item.comment || "", 24)}`,
+              ? `在任务看板接下了「${clipText(safePromptExcerpt, 28)}」准备推进`
+              : `看了眼任务看板的新需求「${clipText(safePromptExcerpt, 24)}」，顺口说了句：${clipText(item.comment || "", 24)}`,
           },
           { now, redactor: input.redactor },
         ),
@@ -1362,27 +1727,27 @@ export class TownDramaEngine {
 
   private templateBoardPicked(actor: DramaActorInfo): string {
     switch (actor.soul.personality) {
-      case "minimalist_cool": return "这单我接了。工坊见。";
-      case "tsundere": return "哼，也就我能干利索，拿来吧！";
-      case "dramatic_soul": return "命运的悬赏已落我手，即刻出征！";
-      case "workaholic_ace": return "需求明确，立马去工坊闭环。";
-      case "zen_chill": return "行，交给我慢慢拆解，稳得很。";
-      default: return "这单正合我胃口，背上装备开工去！";
+      case "minimalist_cool": return "这个我来。工位见。";
+      case "tsundere": return "行吧，还是我来弄最利索，交给我。";
+      case "dramatic_soul": return "这个需求很对胃口，马上回工位开工！";
+      case "workaholic_ace": return "目标清楚，立马回开放工位闭环。";
+      case "zen_chill": return "好呀，交给我慢慢拆解，稳得很。";
+      default: return "这块我熟悉，拿上笔记本回工位推进！";
     }
   }
 
   private templateBoardBystander(actor: DramaActorInfo): string {
     switch (actor.soul.personality) {
-      case "sarcastic_wit": return "哟，抢得够快，那我回酒馆喝咖啡观战";
-      case "gentle_caretaker": return "路上顺手带杯热的呀，有需要随时喊我";
-      case "rebellious_cat": return "正好不用我动手，继续晒太阳去";
-      case "curious_spark": return "看着好有意思，做完记得把战利品摆出来！";
-      default: return "加油搞定它，回头酒馆给你们留座！";
+      case "sarcastic_wit": return "手速够快呀，那我去茶水间端杯热的等你消息";
+      case "gentle_caretaker": return "需要帮忙接杯咖啡或看文档随时叫我";
+      case "rebellious_cat": return "正好不用我动手，继续在窗边晒会儿太阳";
+      case "curious_spark": return "听起来挺有意思，做完记得发工作群看看！";
+      default: return "稳稳拿下，待会儿茶水间给你留块曲奇！";
     }
   }
 
   // -------------------------------------------------------------------------
-  // Primitive 4: 《织星镇晨报》 Chronicle (`town_chronicle`)
+  // Primitive 4: 《工作室简报》 Chronicle (`town_chronicle`)
   // -------------------------------------------------------------------------
 
   async generateChronicle(input: {
@@ -1414,10 +1779,11 @@ export class TownDramaEngine {
       now,
     });
 
-    let title = `《织星镇晨报》第 ${input.issueNumber} 期`;
+    const studioLabel = input.groupName || "工作室";
+    let title = `《工作室简报》第 ${input.issueNumber} 期`;
     let subtitle = input.offlineHours && input.offlineHours >= 2
-      ? `你离开的 ${Math.round(input.offlineHours)} 小时里，镇上也没闲着`
-      : `织星第 ${input.townDay} 日 · 镇上新鲜见闻速递`;
+      ? `你离开的 ${Math.round(input.offlineHours)} 小时里，${studioLabel}也在温暖运转`
+      : `${studioLabel}第 ${input.townDay} 日 · 团队动态与生活小记`;
     let items: TownChronicleItem[] = [];
     let source: "llm" | "template" = "template";
 
@@ -1426,10 +1792,10 @@ export class TownDramaEngine {
     if (gate.ok && input.skeletons.length > 0) {
       const prompt = JSON.stringify({
         scene: "town_chronicle",
-        townName: input.groupName || "织星佣兵镇",
+        studioName: studioLabel,
         issueNumber: input.issueNumber,
-        townDay: input.townDay,
-        weather: input.town.weather,
+        dayCount: input.townDay,
+        weather: TOWN_WEATHER_LABELS[input.town.weather] || input.town.weather,
         offlineHours: input.offlineHours ? Math.round(input.offlineHours * 10) / 10 : 0,
         skeletons: input.skeletons.slice(0, 5),
       });
@@ -1454,7 +1820,7 @@ export class TownDramaEngine {
           const zone = (Object.prototype.hasOwnProperty.call(TOWN_ZONE_LABELS, rawItem?.zone)
             ? rawItem.zone
             : fallbackSkel?.zone || "plaza") as TownZoneId;
-          const kind = (["work", "social", "event", "quirk", "side_quest"].includes(rawItem?.kind)
+          const kind = (["work", "social", "event", "quirk"].includes(rawItem?.kind)
             ? rawItem.kind
             : fallbackSkel?.kind || "social") as TownChronicleItem["kind"];
           items.push({
@@ -1466,7 +1832,7 @@ export class TownDramaEngine {
             kind,
             chatPromptHint: typeof rawItem?.chatPromptHint === "string"
               ? sanitizeTownText(rawItem.chatPromptHint, 36, input.redactor)
-              : `晨报上写到「${clipText(headline, 16)}」，快给我讲讲当时发生了什么`,
+              : `简报里看到「${clipText(headline, 16)}」，快跟我聊聊细节`,
           });
         }
         if (items.length >= 2) source = "llm";
@@ -1475,18 +1841,18 @@ export class TownDramaEngine {
 
     if (items.length < 2) {
       items = input.skeletons.slice(0, 5).map((skel, idx) => {
-        const who = skel.involvedNames.join("与") || "热心市民们";
+        const who = skel.involvedNames.join("和") || "同事们";
         const headline = idx === 0
-          ? `${TOWN_ZONE_LABELS[skel.zone]}头条：${clipText(who, 12)}的新动向`
-          : `${TOWN_ZONE_LABELS[skel.zone]}速报：${clipText(skel.fact, 18)}`;
+          ? `${TOWN_ZONE_LABELS[skel.zone]}动态：${clipText(who, 12)}的新鲜事`
+          : `${TOWN_ZONE_LABELS[skel.zone]}小记：${clipText(skel.fact, 18)}`;
         return {
           id: newId("ni"),
           headline,
-          body: sanitizeTownText(`${who}${skel.fact}，引来不少镇友在${TOWN_ZONE_LABELS[skel.zone]}驻足围观议论。`, 90, input.redactor),
+          body: sanitizeTownText(`${who}${skel.fact}，在${TOWN_ZONE_LABELS[skel.zone]}留下了一段轻松暖心的日常。`, 90, input.redactor),
           zone: skel.zone,
           involvedEmployeeIds: skel.involvedEmployeeIds,
           kind: skel.kind,
-          chatPromptHint: `刚才看晨报说你在${TOWN_ZONE_LABELS[skel.zone]}上了头条，快展开说说！`,
+          chatPromptHint: `刚看工作室简报提到你在${TOWN_ZONE_LABELS[skel.zone]}的事，展开说说呀！`,
         };
       });
     }
@@ -1508,7 +1874,7 @@ export class TownDramaEngine {
 
     await this.host.store.save(TOWN_CHRONICLE_KIND, `g:${input.groupId}:${chronicle.id}`, chronicle);
 
-    // Sync EVERY news item into involved NPCs' Tier 1 episodic ring so clicking news → 1v1 chat always connects!
+    // Sync EVERY item into involved NPCs' Tier 1 episodic ring so clicking briefing → 1v1 chat always connects!
     const writes: Promise<unknown>[] = [];
     for (const item of chronicle.items) {
       for (const empId of item.involvedEmployeeIds) {
@@ -1520,7 +1886,7 @@ export class TownDramaEngine {
               groupId: input.groupId,
               kind: "chronicle",
               zone: item.zone,
-              summary: `上了《织星镇晨报》：「${clipText(item.headline, 24)}」— ${clipText(item.body, 52)}`,
+              summary: `上了《工作室简报》：「${clipText(item.headline, 24)}」— ${clipText(item.body, 52)}`,
             },
             { now, redactor: input.redactor },
           ),
@@ -1543,75 +1909,75 @@ export class TownDramaEngine {
         return {
           id: newId("ev"),
           kind,
-          title: "迷雾断网风暴",
-          description: "远方信号塔疑遭迷雾史莱姆啃咬，镇上起雾，星辉酒馆已点亮暖灯供大家歇脚。",
+          title: "信号迷雾波动",
+          description: "上游模型服务暂时拥堵，窗外泛起信号迷雾，茶水间咖啡吧已点亮暖灯供大家歇脚。",
           weatherOverride: "storm_fog",
           effect: "fog",
           startedAt: now,
           endsAt: now + 8 * 60_000,
-          announcement: "迷雾漫过飞艇港，酒馆老麦点亮了暖黄灯笼，大家先喝杯热的等信号恢复吧！",
+          announcement: "上游接口短暂波动，老麦已经温好热饮，先在暖灯下稍等恢复吧。",
         };
       case "harvest_fireworks":
         return {
           id: newId("ev"),
           kind,
-          title: "丰收烟花夜",
-          description: "公会连下三单大捷！喷泉广场升起璀璨像素烟花，全镇短暂欢呼庆祝。",
+          title: "三连交付庆祝",
+          description: "团队连续顺利交付三项任务！工作室窗外升起庆祝礼花，大家短暂放松欢呼。",
           effect: "fireworks",
           startedAt: now,
           endsAt: now + 6 * 60_000,
-          announcement: "三单连捷！喷泉广场烟花升空，星辉酒馆今晚特饮加倍！",
+          announcement: "连成三项交付！茶水间今晚特调饮品和小曲奇管够！",
         };
       case "wandering_merchant":
         return {
           id: newId("ev"),
           kind,
-          title: "游方神秘商人",
-          description: "一位背着叮当作响大木箱的游方商人停靠在喷泉广场，摆出了稀奇古怪的小玩意。",
+          title: "午后快闪好物摊",
+          description: "园区中庭摆起了文创和手冲咖啡快闪摊，休息区沙发边热闹地聊起了新奇小物。",
           effect: "confetti",
           startedAt: now,
           endsAt: now + 10 * 60_000,
-          announcement: "飞艇港刚停下一艘涂鸦飞艇，游方商人在广场摆起地摊啦！",
+          announcement: "楼下园区开了文创快闪角，午休可以顺路去逛两圈！",
         };
       case "rainstorm_hearth":
         return {
           id: newId("ev"),
           kind,
-          title: "暴雨停电围炉夜",
-          description: "一场急雨拍打屋檐，星辉酒馆点起壁炉暖灯，市民们三三两两围坐聊起了奇闻。",
+          title: "雨夜暖灯时刻",
+          description: "一场急雨拍打落地窗，茶水间咖啡吧调暖了吊灯，同事们三三两两捧着热杯闲聊。",
           weatherOverride: "rain",
           effect: "warm_lights",
           startedAt: now,
           endsAt: now + 10 * 60_000,
-          announcement: "大雨倾盆，老麦在星辉酒馆生起了壁炉，大家快进屋烤烤火！",
+          announcement: "窗外下起急雨，咖啡吧暖灯和热茶都备好了，进来暖暖手吧。",
         };
       case "coffee_shortage":
         return {
           id: newId("ev"),
           kind,
-          title: "午后咖啡告急",
-          description: "酒馆深烘咖啡豆库存见底，咖啡派与茶派市民正在吧台前展开热烈辩论。",
+          title: "手冲豆库存告急",
+          description: "咖啡吧深烘豆只剩最后半罐，美式党和白茶党同事正在吧台边互相安利。",
           startedAt: now,
           endsAt: now + 8 * 60_000,
-          announcement: "紧急快讯：星辉酒馆最后半罐手冲豆告急，下午茶大作战正式打响！",
+          announcement: "茶水间提醒：水洗豆库存告急，新豆子快递已在路上了！",
         };
       case "tavern_celebration":
       default:
         return {
           id: newId("ev"),
           kind: "tavern_celebration",
-          title: "星辉酒馆小庆功",
-          description: "酒馆挂起彩旗，市民们端起特调气泡饮庆祝近期并肩作战的默契时光。",
+          title: "茶水间小庆功",
+          description: "咖啡吧摆上了小点心和气泡美式，同事们碰杯庆祝这段默契满满的协作时光。",
           effect: "confetti",
           startedAt: now,
           endsAt: now + 8 * 60_000,
-          announcement: "酒馆露天长桌摆好啦，今晚举杯庆祝一波！",
+          announcement: "茶水间点心摆好啦，歇会儿一起碰杯庆祝吧！",
         };
     }
   }
 
   // -------------------------------------------------------------------------
-  // Primitive 6: Tavern Topic Roundtable (`tavern_topic`)
+  // Primitive 6: Legacy Topic Generator (HTTP endpoint disabled cleanly with 410)
   // -------------------------------------------------------------------------
 
   async generateTavernTopic(input: {
@@ -1625,14 +1991,14 @@ export class TownDramaEngine {
     redactor?: Redactor;
   }): Promise<TavernTopic> {
     const now = this.now();
-    const safePrompt = sanitizeTownText(input.prompt, 120, input.redactor) || "今天镇上最值得折腾的新脑洞是什么？";
+    const safePrompt = sanitizeTownText(input.prompt, 120, input.redactor) || "最近工作室有哪些值得优化的小流程？";
     const participants = input.actors.slice(0, 4);
     const idToActor = new Map(participants.map((a) => [a.employeeId, a]));
 
     const hasModel = await this.hasLightweightModel();
     const gate = this.governor.canSpend(input.town, 700, {
       hasLightweightModel: hasModel,
-      paused: false, // User explicitly clicked Tavern Topic card, never block on idle pause!
+      paused: input.paused,
       bypassCooldown: true,
       now,
     });
@@ -1643,9 +2009,9 @@ export class TownDramaEngine {
 
     if (gate.ok && participants.length > 0) {
       const prompt = JSON.stringify({
-        scene: "tavern_topic",
+        scene: "coffee_chat",
         topic: safePrompt,
-        weather: input.town.weather,
+        weather: TOWN_WEATHER_LABELS[input.town.weather] || input.town.weather,
         participants: participants.map((a) => this.actorBrief(a)),
       });
       const res = await this.callLightweightTool(EMIT_TAVERN_TOPIC_TOOL, prompt, { userId: input.createdByUserId });
@@ -1710,56 +2076,6 @@ export class TownDramaEngine {
       } satisfies TavernTopicStore);
     });
 
-    // Play out on the town canvas as an encounter script at the tavern!
-    if (turns.length > 0) {
-      const script: NpcEncounterScript = {
-        id: newId("enc"),
-        groupId: input.groupId,
-        zone: "tavern",
-        participantIds: topic.participantIds,
-        stateVersions: Object.fromEntries(participants.map((a) => [a.employeeId, a.world.stateVersion])),
-        lines: turns.map((t) => ({
-          speakerId: t.employeeId,
-          speakerName: t.employeeName,
-          text: t.text,
-          emote: t.emote,
-          delayMs: t.delayMs,
-        })),
-        source,
-        createdAt: now,
-      };
-      this.host.emit({ type: "npc_encounter_script", data: { groupId: input.groupId, script } });
-    }
-
-    await Promise.all(
-      participants.map((actor) =>
-        appendEpisodicEntry(
-          this.host.store,
-          actor.employeeId,
-          {
-            groupId: input.groupId,
-            kind: "tavern_topic",
-            zone: "tavern",
-            peers: participants.filter((p) => p.employeeId !== actor.employeeId).map((p) => p.employeeId),
-            summary: `在星辉酒馆露天圆桌热聊「${clipText(safePrompt, 32)}」`,
-          },
-          { now, redactor: input.redactor },
-        ),
-      ),
-    );
-
-    // Boost pairwise bond slightly between first two participants
-    if (participants.length >= 2) {
-      await upsertAsymmetricNpcBond(this.host.store, {
-        groupId: input.groupId,
-        a: { id: participants[0].employeeId, name: participants[0].name, soul: participants[0].soul, delta: 2 },
-        b: { id: participants[1].employeeId, name: participants[1].name, soul: participants[1].soul, delta: 2 },
-        momentSummary: `在星辉酒馆围绕「${clipText(safePrompt, 24)}」唇枪舌剑`,
-        zone: "tavern",
-        now,
-      }).catch(() => {});
-    }
-
     return topic;
   }
 
@@ -1767,21 +2083,19 @@ export class TownDramaEngine {
     const shortTopic = clipText(topic, 18);
     switch (actor.soul.personality) {
       case "tsundere":
-        return `「${shortTopic}」听着挺折腾人，不过要是真立项我倒可以勉强兜底`;
+        return `「${shortTopic}」听着挺费神，不过真要立项我可以帮忙兜底`;
       case "minimalist_cool":
         return `「${shortTopic}」可行。先切最小一版验证。`;
       case "sarcastic_wit":
-        return `我觉得「${shortTopic}」最大风险是大家聊得太嗨忘了留咖啡钱`;
+        return `我觉得「${shortTopic}」最大风险是聊太嗨咖啡凉了`;
       case "scholarly_nerd":
-        return `拆开看「${shortTopic}」，关键变量其实就两三个，先画张对照表最稳`;
-      case "dramatic_soul":
-        return `妙啊！「${shortTopic}」简直像给织星镇量身定制的新篇章！`;
+        return `拆开看「${shortTopic}」，关键变量就两三个，画张表最稳`;
       case "zen_chill":
-        return `慢慢来，关于「${shortTopic}」先听大家说完再定，准有惊喜`;
+        return `慢慢来，关于「${shortTopic}」先听大家说完再定`;
       default:
         return index === 0
-          ? `聊到「${shortTopic}」，我倒是有个挺好玩的切入点想跟大伙碰碰！`
-          : `赞同！顺着这个思路，待会儿真能贴张金单到公告板试试水`;
+          ? `聊到「${shortTopic}」，我倒有个轻量切入点想跟大伙碰碰`
+          : "赞同，顺着这个思路待会儿可以直接发工作群试试水";
     }
   }
 }
@@ -1807,13 +2121,18 @@ export async function listTavernTopics(store: Store, groupId: string): Promise<T
   return doc?.version === 1 && Array.isArray(doc.topics) ? [...doc.topics].reverse() : [];
 }
 
-/** Ensures a soul exists and returns actor brief info for Layer 2 drama calls. */
+/** Ensures soul & zero-token personal life arc exist and returns actor brief info for Layer 2 drama calls. */
 export async function buildDramaActorInfo(
   store: Store,
   input: { employeeId: string; name: string; world: NpcWorldState; recentNote?: string; now?: number },
 ): Promise<DramaActorInfo> {
   const now = input.now ?? Date.now();
   const soul = await ensureSoul(store, input.employeeId, now);
+  const life = await ensureNpcLifeState(store, input.employeeId, {
+    now,
+    personality: soul.personality,
+    traits: soul.traits,
+  });
   const mood = resolveEffectiveMood(soul, undefined, now).id;
   return {
     employeeId: input.employeeId,
@@ -1822,5 +2141,8 @@ export async function buildDramaActorInfo(
     mood,
     world: input.world,
     recentNote: input.recentNote,
+    lifeBeat: life.currentBeat,
+    lifeArcId: life.activeArcId,
+    lifeArcTitle: life.arcTitle,
   };
 }

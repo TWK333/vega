@@ -107,19 +107,20 @@ test("office-layout determinism, per-group diversity across all 16 archetype×th
   assert.equal(hashString("grp_alpha:0"), hashString("grp_alpha:0"));
   assert.notEqual(hashString("grp_alpha:0"), hashString("grp_alpha:1"));
 
-  // Sampling diverse groupIds & seeds must reach all 4 archetypes × 4 themes = 16 combinations
+  // Sampling diverse groupIds with immutable layoutSeed=0 must reach all 4 archetypes × 4 themes = 16 combinations
   const seenCombos = new Set<string>();
   const seenArchetypes = new Set<OfficeArchetypeId>();
   const seenThemes = new Set<OfficeThemeId>();
   for (let i = 0; i < 200; i++) {
-    const layout = generateOfficeLayout(`group_${i}`, i % 7, 4);
+    const layout = generateOfficeLayout(`group_${i}`, 0, 4);
+    assert.equal(layout.layoutSeed, 0);
     seenCombos.add(`${layout.archetypeId}:${layout.themeId}`);
     seenArchetypes.add(layout.archetypeId);
     seenThemes.add(layout.themeId);
   }
-  assert.equal(seenArchetypes.size, OFFICE_ARCHETYPE_IDS.length, "all 4 archetypes must be produced");
-  assert.equal(seenThemes.size, OFFICE_THEME_IDS.length, "all 4 themes must be produced");
-  assert.equal(seenCombos.size, 16, "all 16 archetype×theme combinations must be reachable");
+  assert.equal(seenArchetypes.size, OFFICE_ARCHETYPE_IDS.length, "all 4 archetypes must be produced with seed=0");
+  assert.equal(seenThemes.size, OFFICE_THEME_IDS.length, "all 4 themes must be produced with seed=0");
+  assert.equal(seenCombos.size, 16, "all 16 archetype×theme combinations must be reachable from groupId alone");
 
   // pickNextDistinctLayoutSeed guarantees both archetype & theme change visibly
   let seed = 0;
@@ -316,7 +317,7 @@ test("coordinate mappers, interactive zones, render contract spec, and Vite offi
   assert.match(viteConfig, /return "pixel-town";/);
 });
 
-test("PATCH /api/groups/:id/town/settings persists layoutSeed, supports randomizeLayout, and emits reliable town_event", async (t) => {
+test("PATCH /api/groups/:id/town/settings locks layoutSeed to 0 (immutable per-group layout) and ignores reroll fields", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vega-office-layout-test-"));
   const dbPath = join(dir, "office.db");
   const token = randomBytes(32).toString("base64url");
@@ -400,7 +401,7 @@ test("PATCH /api/groups/:id/town/settings persists layoutSeed, supports randomiz
   const grpRes = await req(
     "/groups",
     "POST",
-    { name: "织星现代工作室", users: [viewer.id], employees: [empRes.json.id] },
+    { name: "现代创意工作室", users: [viewer.id], employees: [empRes.json.id] },
     op,
   );
   assert.equal(grpRes.status, 200);
@@ -414,40 +415,45 @@ test("PATCH /api/groups/:id/town/settings persists layoutSeed, supports randomiz
   assert.equal(initSnap.status, 200);
   assert.equal(initSnap.json.town.layoutSeed, 0);
 
-  // 2) Explicit layoutSeed persists & emits town_event
-  const setPatch = await req(`/groups/${gid}/town/settings`, "PATCH", { layoutSeed: 42 }, op);
+  // 2) Explicit layoutSeed is ignored/stripped (always remains 0, no layout-change town_event)
+  const setPatch = await req(`/groups/${gid}/town/settings`, "PATCH", { layoutSeed: 42, vividness: "eco" }, op);
   assert.equal(setPatch.status, 200);
-  assert.equal(setPatch.json.layoutSeed, 42);
+  assert.equal(setPatch.json.layoutSeed, 0);
+  assert.equal(setPatch.json.vividness, "eco");
 
   const afterSetSnap = await req(`/groups/${gid}/town/snapshot`, "GET", undefined, op);
   assert.equal(afterSetSnap.status, 200);
-  assert.equal(afterSetSnap.json.town.layoutSeed, 42);
-  assert.ok(
-    events.some((e) => e.type === "town_event" && e.data?.groupId === gid && e.data?.layoutSeed === 42),
-    "setting layoutSeed must emit reliable town_event with layoutSeed",
+  assert.equal(afterSetSnap.json.town.layoutSeed, 0);
+  assert.equal(
+    events.some((e) => e.type === "town_event" && e.data?.groupId === gid && e.data?.layoutSeed !== 0),
+    false,
+    "ignoring layoutSeed must never emit a non-zero layoutSeed town_event",
   );
 
-  // 3) randomizeLayout picks a new distinct layoutSeed, persists it & emits town_event
-  const prevLayout = generateOfficeLayout(gid, 42, 4);
+  // 3) randomizeLayout is ignored/stripped (layoutSeed remains locked at 0)
   const randPatch = await req(`/groups/${gid}/town/settings`, "PATCH", { randomizeLayout: true }, op);
   assert.equal(randPatch.status, 200);
-  assert.equal(typeof randPatch.json.layoutSeed, "number");
-  assert.notEqual(randPatch.json.layoutSeed, 42);
-  const nextLayout = generateOfficeLayout(gid, randPatch.json.layoutSeed, 4);
-  assert.notEqual(nextLayout.archetypeId, prevLayout.archetypeId);
-  assert.notEqual(nextLayout.themeId, prevLayout.themeId);
-
-  const afterRandSnap = await req(`/groups/${gid}/town/snapshot`, "GET", undefined, op);
-  assert.equal(afterRandSnap.status, 200);
-  assert.equal(afterRandSnap.json.town.layoutSeed, randPatch.json.layoutSeed);
-  assert.ok(
-    events.some((e) => e.type === "town_event" && e.data?.groupId === gid && e.data?.layoutSeed === randPatch.json.layoutSeed),
-    "randomizeLayout must emit reliable town_event with new layoutSeed",
+  assert.equal(randPatch.json.layoutSeed, 0);
+  assert.equal(
+    events.filter((e) => e.type === "town_event" && e.data?.groupId === gid).length,
+    0,
+    "ignored randomizeLayout must not emit town_event",
   );
 
-  // 4) Invalid layoutSeed fails cleanly & viewer receives 403
-  const badPatch = await req(`/groups/${gid}/town/settings`, "PATCH", { layoutSeed: "not-a-number" }, op);
-  assert.equal(badPatch.status >= 400, true);
+  // 4) Non-numeric layoutSeed is stripped safely (not a crash) & legacy non-zero SQLite row normalizes back to 0
+  const legacyRaw = await application.store.object<any>("town-state", `g:${gid}`);
+  assert.ok(legacyRaw);
+  legacyRaw.layoutSeed = 999;
+  await application.store.save("town-state", `g:${gid}`, legacyRaw);
+  const legacySnap = await req(`/groups/${gid}/town/snapshot`, "GET", undefined, op);
+  assert.equal(legacySnap.status, 200);
+  assert.equal(legacySnap.json.town.layoutSeed, 0, "legacy non-zero layoutSeed must normalize to 0");
+
+  const ignoredBadPatch = await req(`/groups/${gid}/town/settings`, "PATCH", { layoutSeed: "not-a-number" }, op);
+  assert.equal(ignoredBadPatch.status, 200);
+  assert.equal(ignoredBadPatch.json.layoutSeed, 0);
+
+  // 5) Viewer still receives 403
   const viewerPatch = await req(`/groups/${gid}/town/settings`, "PATCH", { randomizeLayout: true }, viewer);
   assert.equal(viewerPatch.status, 403);
 });

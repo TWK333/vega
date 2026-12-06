@@ -1879,7 +1879,11 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   const id = path[1];
   if (path[2] === "town") {
     if (path[3] === "snapshot" && path.length === 4 && method === "GET") return await engine.town.getSnapshot(user, id);
-    if (path[3] === "settings" && path.length === 4 && method === "PATCH") return await engine.town.updateSettings(user, id, a);
+    if (path[3] === "settings" && path.length === 4 && method === "PATCH") {
+      // Immutable per-group layout: always strip/ignore layoutSeed & randomizeLayout
+      const { layoutSeed: _ls, randomizeLayout: _rl, ...safePatch } = a;
+      return await engine.town.updateSettings(user, id, safePatch);
+    }
     if (path[3] === "board-post" && path.length === 4 && method === "POST") {
       const group = await groups.mine(user, id);
       const input = await inputMessage({ text: typeof a.text === "string" ? a.text : "", images: a.images, files: a.files, quoteSeq: a.quoteSeq }, store, group.session, user.id);
@@ -1891,17 +1895,33 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
       });
     }
     if (path[3] === "tavern-topic" && path.length === 4 && method === "POST") {
-      return await engine.town.startTavernTopic(user, id, {
-        prompt: typeof a.prompt === "string" ? a.prompt : undefined,
-        participantIds: Array.isArray(a.participantIds) ? a.participantIds : undefined,
-        random: Boolean(a.random),
+      await groups.mine(user, id);
+      throw createError({
+        statusCode: 410,
+        statusMessage: "茶水间话题圆桌功能已停用",
+        data: { disabled: true, feature: "tavern_topic" },
       });
     }
     if (path[3] === "side-quests") {
-      if (path.length === 4 && method === "GET") return await engine.town.listSideQuests(user, id);
-      if (path.length === 4 && method === "POST") return await engine.town.createSideQuest(user, id, a);
+      if (path.length === 4 && method === "GET") {
+        await groups.mine(user, id);
+        return [];
+      }
+      if (path.length === 4 && method === "POST") {
+        await groups.mine(user, id);
+        throw createError({
+          statusCode: 410,
+          statusMessage: "趣味支线功能已停用",
+          data: { disabled: true, feature: "side_quest" },
+        });
+      }
       if (path.length === 6 && path[5] === "choose" && method === "POST") {
-        return await engine.town.chooseSideQuestOption(user, id, path[4], a.option);
+        await groups.mine(user, id);
+        throw createError({
+          statusCode: 410,
+          statusMessage: "趣味支线功能已停用",
+          data: { disabled: true, feature: "side_quest" },
+        });
       }
     }
     if (path[3] === "trophies" && path.length === 4) {

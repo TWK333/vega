@@ -1,14 +1,16 @@
 import type { MoodWeatherId } from "./mood-weather";
 import type { ThoughtActionTarget, ThoughtKind } from "./thoughts";
+import { beijingParts } from "./time";
 
 /**
- * Shared types & pure helpers for 「织星佣兵镇 (Vega Mercenary Town)」.
+ * Shared types & pure helpers for 「现代创意工作室 (Vega Studio)」.
  *
  * Strictly zero Node-only imports so both Nitro backend and Vite/Vue Vapor frontend can import cleanly.
  * Coordinate rule: backend ONLY stores and emits semantic `(zone, slotId, activity)` — NEVER tile `{x, y}` coordinates!
  */
 
-export const TOWN_DAY_CYCLE_MS = 2 * 60 * 60 * 1000; // 2 real hours = 1 full 24h town day (5 real mins = 1 town hour)
+/** Real-world 24-hour wall-clock cycle (synchronized to Beijing local time). */
+export const TOWN_DAY_CYCLE_MS = 24 * 60 * 60 * 1000;
 
 export const TOWN_ZONES = [
   "guild_board",
@@ -24,15 +26,15 @@ export const TOWN_ZONES = [
 export type TownZoneId = (typeof TOWN_ZONES)[number];
 
 export const TOWN_ZONE_LABELS: Record<TownZoneId, string> = {
-  guild_board: "公会公告板",
-  tavern: "星辉酒馆",
-  plaza: "喷泉广场",
-  workshop: "工坊街区",
-  library: "记忆图书馆",
-  gate: "远征飞艇港",
-  altar: "星陨祭坛",
-  residence: "温馨民居",
-  trophy_shelf: "镇史纪念架",
+  guild_board: "任务看板",
+  tavern: "茶水间咖啡吧",
+  plaza: "休息区沙发",
+  workshop: "开放工位",
+  library: "白板区",
+  gate: "迎宾走廊",
+  altar: "落地窗",
+  residence: "静谧休憩角",
+  trophy_shelf: "荣誉架",
 };
 
 export const TOWN_TROPHY_ICONS = [
@@ -48,14 +50,14 @@ export const TOWN_TROPHY_ICONS = [
 export type TownTrophyIcon = (typeof TOWN_TROPHY_ICONS)[number];
 
 export const TOWN_TROPHY_ICON_LABELS: Record<TownTrophyIcon, string> = {
-  all_nighter_lamp: "通宵台灯",
-  bug_jar: "捉虫标本瓶",
-  web_frame: "微型网页画框",
-  golden_scroll: "金羽卷轴",
-  coffee_crown: "浓缩王冠杯",
-  star_compass: "星海罗盘",
+  all_nighter_lamp: "深夜台灯",
+  bug_jar: "排障纪念瓶",
+  web_frame: "作品展示框",
+  golden_scroll: "项目纪念册",
+  coffee_crown: "手冲纪念杯",
+  star_compass: "巡检罗盘",
   cat_plush: "橘猫小摆件",
-  firework_box: "丰收烟花匣",
+  firework_box: "庆功礼花盒",
 };
 
 export const NPC_ACTIVITIES = [
@@ -76,18 +78,18 @@ export const NPC_ACTIVITIES = [
 export type NpcActivity = (typeof NPC_ACTIVITIES)[number];
 
 export const NPC_ACTIVITY_LABELS: Record<NpcActivity, string> = {
-  idle: "正在歇脚发呆",
-  stroll: "在街上慢悠悠散步",
-  work_desk: "在工坊埋头赶单",
-  sit_coffee: "在酒馆露天喝咖啡",
-  nap: "在长椅边打个小盹",
-  sleeping_mode: "在民居拉帘休息中",
-  carry_depart: "背起行囊奔赴工坊",
-  alert_help: "在广场挥手求援",
-  cheer_deliver: "凯旋交付撒花庆祝",
-  chat_pair: "正和镇友碰头唠嗑",
-  inspect_board: "在公告板前看悬赏",
-  read_memory: "在图书馆翻阅旧笔记",
+  idle: "正在歇脚放空",
+  stroll: "在工作室溜达透气",
+  work_desk: "在开放工位专注推进",
+  sit_coffee: "在咖啡吧喝杯热的",
+  nap: "在休憩角闭目小憩",
+  sleeping_mode: "在休憩角暂休中",
+  carry_depart: "拿着资料走向工位",
+  alert_help: "在休息区等你确认",
+  cheer_deliver: "刚顺利交付正开心",
+  chat_pair: "正和同事碰头闲聊",
+  inspect_board: "在任务看板前看动态",
+  read_memory: "在白板区翻看笔记",
   talking_to_player: "正专注和你聊天",
 };
 
@@ -105,19 +107,66 @@ export type NpcPriority =
 export const VIVIDNESS_TIERS = ["off", "eco", "standard", "vivid"] as const;
 export type VividnessTier = (typeof VIVIDNESS_TIERS)[number];
 
+export const DEFAULT_VIVIDNESS_TIER: VividnessTier = "standard";
+
 export const RESIDENT_MODES = ["auto", "all", "off"] as const;
 export type TownResidentMode = (typeof RESIDENT_MODES)[number];
 
 export const VIVIDNESS_DAILY_TOKEN_CAPS: Record<VividnessTier, number> = {
   off: 0,
-  eco: 15_000,
-  standard: 40_000,
-  vivid: 100_000,
+  eco: 12_000,
+  standard: 24_000,
+  vivid: 60_000,
 };
 
 export type TownDayPhase = "dawn" | "day" | "dusk" | "evening" | "night";
 
-export type TownWeatherId = MoodWeatherId | "storm_fog";
+/** 12 ambient dynamic weathers for Markov transitions (`storm_fog` is reserved exclusively for API outages). */
+export const TOWN_AMBIENT_WEATHERS = [
+  "sparkle_sun",
+  "sun",
+  "partly_cloudy",
+  "breeze",
+  "cloudy",
+  "overcast_mist",
+  "drizzle",
+  "rain",
+  "thunder",
+  "snow",
+  "sakura_wind",
+  "rainbow_clear",
+] as const;
+
+export const TOWN_WEATHERS = [
+  ...TOWN_AMBIENT_WEATHERS,
+  "storm_fog",
+] as const;
+
+export type TownAmbientWeatherId = (typeof TOWN_AMBIENT_WEATHERS)[number];
+
+export type TownWeatherId =
+  | MoodWeatherId
+  | "overcast_mist"
+  | "snow"
+  | "sakura_wind"
+  | "rainbow_clear"
+  | "storm_fog";
+
+export const TOWN_WEATHER_LABELS: Record<TownWeatherId, string> = {
+  sparkle_sun: "晴空万里",
+  sun: "晴朗暖阳",
+  partly_cloudy: "多云转晴",
+  breeze: "微风习习",
+  cloudy: "多云偏阴",
+  overcast_mist: "薄雾轻岚",
+  drizzle: "毛毛细雨",
+  rain: "窗外小雨",
+  thunder: "雷阵雨",
+  snow: "飘雪微凉",
+  sakura_wind: "樱风拂窗",
+  rainbow_clear: "雨后彩虹",
+  storm_fog: "信号迷雾",
+};
 
 export type TownEmoteId =
   | "heart"
@@ -165,7 +214,7 @@ export type TownBudgetLedger = {
 export type TownState = {
   version: 1;
   groupId: string;
-  /** Real epoch ms corresponding to townHour=6.0 of townDay=1 (stable per group so 2h clock is continuous). */
+  /** Real epoch ms when the studio state was created (used for calendar day count relative to creation). */
   clockAnchorMs: number;
   dayCycleMs: number;
   weather: TownWeatherId;
@@ -173,7 +222,7 @@ export type TownState = {
   vividness: VividnessTier;
   showResidents: boolean;
   residentMode?: TownResidentMode;
-  /** Deterministic per-group Modern Office layout seed (default 0; supports 「一群一户」). */
+  /** Immutable per-group Modern Office layout seed (always locked to 0; derived purely from groupId). */
   layoutSeed?: number;
   activeEvent: TownWorldEvent | null;
   /** Consecutive completed real tasks inside a rolling window to trigger Harvest Fireworks at 3. */
@@ -187,6 +236,27 @@ export type TownState = {
   /** Latest chronicle issue id for quick lookup. */
   latestChronicleId?: string;
   budget: TownBudgetLedger;
+  updatedAt: number;
+};
+
+export type NpcLifeCategory = "pet" | "hobby" | "errand" | "warmth";
+
+/** Persisted in `objects(kind="npc-life", id="<empId>")` — zero-token deterministic personal life arc. */
+export type NpcLifeState = {
+  version: 1;
+  employeeId: string;
+  activeArcId: string;
+  arcTitle: string;
+  category: NpcLifeCategory;
+  chapterIndex: number;
+  /** Concise 1-line life beat (strictly ≤ 36 chars). */
+  currentBeat: string;
+  /** Beijing calendar date (YYYY-MM-DD) when the active arc started. */
+  startedDate: string;
+  /** Beijing calendar date (YYYY-MM-DD) when `chapterIndex` was last advanced. */
+  lastAdvancedDate: string;
+  /** Previously completed arc IDs so arcs rotate cleanly without repeating back-to-back. */
+  completedArcIds: string[];
   updatedAt: number;
 };
 
@@ -210,7 +280,7 @@ export type NpcWorldState = {
   /** Optimistic concurrency token incremented on every state transition; stale Layer 2 drama is dropped on mismatch. */
   stateVersion: number;
   companionId?: string;
-  /** Optional temporary intent bias created from private 1v1 chat ("先去酒馆歇会儿"). */
+  /** Optional temporary intent bias created from private 1v1 chat ("先去茶水间歇会儿"). */
   chatIntent?: {
     zone: TownZoneId;
     activity: NpcActivity;
@@ -265,6 +335,7 @@ export type NpcEpisodicStore = {
       zone?: TownZoneId;
       latestEntryId?: string;
       latestRumorId?: string;
+      latestLifeKey?: string;
     }
   >;
   updatedAt: number;
@@ -278,8 +349,8 @@ export type NpcBondTag =
   | "咖啡搭子"
   | "前辈带新人"
   | "默契同行"
-  | "夜猫酒友"
-  | "八卦同好"
+  | "夜猫搭子"
+  | "茶水间聊友"
   | "点头之交";
 
 export type NpcBondSideView = {
@@ -508,6 +579,9 @@ export type TownNpcSnapshot = {
   task?: TownTaskSummary;
   reverseQuest?: TownReverseQuest;
   activeBubble?: TownBubblePayload;
+  /** Concise 1-line active personal life beat (≤ 36 chars, zero-token deterministic). */
+  lifeBeat?: string;
+  lifeArcTitle?: string;
 };
 
 export type TownBondView = {
@@ -779,6 +853,9 @@ export type TownNpcDossier = {
   }>;
   trophies: TownTrophy[];
   reverseQuests: TownReverseQuest[];
+  /** Active zero-token personal life beat (≤ 36 chars) for natural colleague warmth. */
+  lifeBeat?: string;
+  lifeArcTitle?: string;
 };
 
 // ---------------------------------------------------------------------------
@@ -787,6 +864,10 @@ export type TownNpcDossier = {
 
 export function isTownZoneId(value: unknown): value is TownZoneId {
   return typeof value === "string" && (TOWN_ZONES as readonly string[]).includes(value);
+}
+
+export function isTownWeatherId(value: unknown): value is TownWeatherId {
+  return typeof value === "string" && (TOWN_WEATHERS as readonly string[]).includes(value);
 }
 
 export function isTownTrophyIcon(value: unknown): value is TownTrophyIcon {
@@ -805,30 +886,54 @@ export function isNpcActivity(value: unknown): value is NpcActivity {
   return typeof value === "string" && (NPC_ACTIVITIES as readonly string[]).includes(value);
 }
 
-/** 5-phase day/night classification matching Canvas 2D L3 lighting. */
+/**
+ * 5-phase real-world day/night classification:
+ * - `05:30–08:29` → `dawn`
+ * - `08:30–16:59` → `day`
+ * - `17:00–19:29` → `dusk`
+ * - `19:30–21:29` → `evening`
+ * - `21:30–05:29` → `night`
+ */
 export function dayPhaseForHour(townHour: number): TownDayPhase {
   const h = ((townHour % 24) + 24) % 24;
-  if (h >= 5 && h < 8) return "dawn";
-  if (h >= 8 && h < 17) return "day";
+  if (h >= 5.5 && h < 8.5) return "dawn";
+  if (h >= 8.5 && h < 17) return "day";
   if (h >= 17 && h < 19.5) return "dusk";
-  if (h >= 19.5 && h < 22) return "evening";
+  if (h >= 19.5 && h < 21.5) return "evening";
   return "night";
 }
 
-/** Deterministic 2-hour accelerated game-day clock (default starts at 06:00 Day 1 at `clockAnchorMs`). */
+/**
+ * Real-world synchronized studio wall clock (Beijing local hours & minutes via `beijingParts`).
+ * Accepts either `computeTownClock(nowMs)` or backwards-compatible `computeTownClock(clockAnchorMs, nowMs, dayCycleMs?)`.
+ */
+export function computeTownClock(nowMs: number): { townHour: number; townDay: number; dayPhase: TownDayPhase };
 export function computeTownClock(
   clockAnchorMs: number,
   nowMs: number,
-  dayCycleMs = TOWN_DAY_CYCLE_MS,
+  dayCycleMs?: number,
+): { townHour: number; townDay: number; dayPhase: TownDayPhase };
+export function computeTownClock(
+  firstMs: number,
+  secondMs?: number,
+  _dayCycleMs = TOWN_DAY_CYCLE_MS,
 ): { townHour: number; townDay: number; dayPhase: TownDayPhase } {
-  const safeCycle = Math.max(60_000, Number.isFinite(dayCycleMs) ? dayCycleMs : TOWN_DAY_CYCLE_MS);
-  const elapsedMs = Math.max(0, nowMs - clockAnchorMs);
-  const totalTownHours = 6 + (elapsedMs / safeCycle) * 24;
-  const townDay = Math.floor(totalTownHours / 24) + 1;
-  const rawHour = totalTownHours % 24;
-  const townHour = Math.round(rawHour * 100) / 100;
+  const safeFirst = Number.isFinite(firstMs) ? firstMs : Date.now();
+  const nowMs = secondMs === undefined ? safeFirst : (Number.isFinite(secondMs) ? secondMs : safeFirst);
+  const anchorMs = safeFirst;
+
+  const nowParts = beijingParts(nowMs);
+  const rawHour = nowParts.hour + nowParts.minute / 60;
+  const rounded = Math.round(rawHour * 10_000) / 10_000;
+  const townHour = rounded >= 24 ? 0 : rounded;
+
+  const anchorParts = beijingParts(anchorMs);
+  const nowDayUtc = Date.UTC(nowParts.year, nowParts.month, nowParts.day);
+  const anchorDayUtc = Date.UTC(anchorParts.year, anchorParts.month, anchorParts.day);
+  const townDay = Math.max(1, Math.floor((nowDayUtc - anchorDayUtc) / 86_400_000) + 1);
+
   return {
-    townHour: townHour >= 24 ? 0 : townHour,
+    townHour,
     townDay,
     dayPhase: dayPhaseForHour(townHour),
   };
@@ -836,7 +941,8 @@ export function computeTownClock(
 
 export function formatTownHour(townHour: number): string {
   const normalized = ((townHour % 24) + 24) % 24;
-  const h = Math.floor(normalized);
-  const m = Math.floor((normalized - h) * 60);
+  const totalMin = Math.round(normalized * 60) % (24 * 60);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
 }

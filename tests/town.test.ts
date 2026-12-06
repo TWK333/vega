@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,23 +24,36 @@ import { estimate } from "../server/core/context";
 import { Redactor, sleep } from "../server/core/util";
 import { ensureSoul, initEmployeeSoul, observeTaskOutcome } from "../server/core/soul";
 import { THOUGHTS_KIND } from "../server/core/thoughts";
+import { beijingTimestamp } from "../shared/time";
+import { TOWN_RESIDENT_BY_ID, pickResidentLine } from "../shared/town-residents";
 import {
+  DEFAULT_VIVIDNESS_TIER,
+  TOWN_AMBIENT_WEATHERS,
   TOWN_DAY_CYCLE_MS,
+  TOWN_WEATHERS,
+  TOWN_WEATHER_LABELS,
+  VIVIDNESS_DAILY_TOKEN_CAPS,
   computeTownClock,
   dayPhaseForHour,
+  formatTownHour,
+  isTownWeatherId,
   type NpcWorldState,
   type TownState,
 } from "../shared/town-types";
 import {
   EPISODIC_MAX_ENTRIES,
+  LIFE_BEAT_MAX_CHARS,
+  NPC_LIFE_KIND,
   NPC_WORLD_STATE_KIND,
+  PERSONAL_LIFE_ARCS,
   TOWN_CHAT_INJECT_COOLDOWN_MS,
   TOWN_CHAT_MAX_TOKENS,
-  TOWN_STATE_KIND,
+  advanceNpcLifeState,
   appendEpisodicEntry,
   buildTownChatContext,
   containsSensitiveSecret,
   detectChatWorldIntent,
+  ensureNpcLifeState,
   extractSafeWorkFlavor,
   getEpisodicEntries,
   isSeriousWorkMessage,
@@ -55,7 +69,16 @@ import {
   propagateTownRumor,
   seedTownRumor,
 } from "../server/core/town-drama";
-import { TownSimulation, selectAutonomousIntent } from "../server/core/town-sim";
+import {
+  TOWN_SIDE_QUEST_KIND,
+  TownSimulation,
+  WEATHER_MAX_INTERVAL_MS,
+  WEATHER_MIN_INTERVAL_MS,
+  computeNextAmbientWeather,
+  enforceLateNightAwakeGuardrail,
+  nextWeatherIntervalMs,
+  selectAutonomousIntent,
+} from "../server/core/town-sim";
 
 const u1 = { id: "u1", role: "operator" };
 const u2 = { id: "u2", role: "operator" };
@@ -111,48 +134,246 @@ async function createTownFixture(opts?: { withModel?: boolean; now?: () => numbe
   return { store, engine, makeEmp, close };
 }
 
-test("2-hour accelerated game-day clock advances 24 town hours per 2 real hours across all 5 day phases", () => {
-  const anchor = Date.parse("2026-12-01T00:00:00Z");
-  assert.equal(TOWN_DAY_CYCLE_MS, 2 * 60 * 60 * 1000);
+test("real-world synchronized wall clock (Beijing local hours/minutes) & exact 5-phase boundaries", () => {
+  assert.equal(TOWN_DAY_CYCLE_MS, 24 * 60 * 60 * 1000);
 
-  const c0 = computeTownClock(anchor, anchor);
-  assert.equal(c0.townDay, 1);
-  assert.equal(c0.townHour, 6);
-  assert.equal(c0.dayPhase, "dawn");
+  const anchor = beijingTimestamp(2026, 11, 1, 9, 0); // 2026-12-01 09:00 CST
 
-  // +30 real mins = +6 town hours -> 12:00 day
-  const c30m = computeTownClock(anchor, anchor + 30 * 60_000);
-  assert.equal(c30m.townDay, 1);
-  assert.equal(c30m.townHour, 12);
-  assert.equal(c30m.dayPhase, "day");
+  // 1-arg signature computeTownClock(nowMs) & exact phase boundary checks
+  const t0529 = computeTownClock(beijingTimestamp(2026, 11, 1, 5, 29));
+  assert.equal(t0529.dayPhase, "night");
+  assert.equal(formatTownHour(t0529.townHour), "05:29");
 
-  // +60 real mins = +12 town hours -> 18:00 dusk
-  const c60m = computeTownClock(anchor, anchor + 60 * 60_000);
-  assert.equal(c60m.townDay, 1);
-  assert.equal(c60m.townHour, 18);
-  assert.equal(c60m.dayPhase, "dusk");
+  const t0530 = computeTownClock(beijingTimestamp(2026, 11, 1, 5, 30));
+  assert.equal(t0530.townHour, 5.5);
+  assert.equal(t0530.dayPhase, "dawn");
+  assert.equal(formatTownHour(t0530.townHour), "05:30");
 
-  // +70 real mins = +14 town hours -> 20:00 evening
-  const c70m = computeTownClock(anchor, anchor + 70 * 60_000);
-  assert.equal(c70m.townHour, 20);
-  assert.equal(c70m.dayPhase, "evening");
+  assert.equal(computeTownClock(beijingTimestamp(2026, 11, 1, 8, 29)).dayPhase, "dawn");
+  const t0830 = computeTownClock(beijingTimestamp(2026, 11, 1, 8, 30));
+  assert.equal(t0830.townHour, 8.5);
+  assert.equal(t0830.dayPhase, "day");
 
-  // +85 real mins = +17 town hours -> 23:00 night
-  const c85m = computeTownClock(anchor, anchor + 85 * 60_000);
-  assert.equal(c85m.townHour, 23);
-  assert.equal(c85m.dayPhase, "night");
+  assert.equal(computeTownClock(beijingTimestamp(2026, 11, 1, 16, 59)).dayPhase, "day");
+  assert.equal(computeTownClock(beijingTimestamp(2026, 11, 1, 17, 0)).dayPhase, "dusk");
+  assert.equal(computeTownClock(beijingTimestamp(2026, 11, 1, 19, 29)).dayPhase, "dusk");
+  assert.equal(computeTownClock(beijingTimestamp(2026, 11, 1, 19, 30)).dayPhase, "evening");
+  assert.equal(computeTownClock(beijingTimestamp(2026, 11, 1, 21, 29)).dayPhase, "evening");
+  const t2130 = computeTownClock(beijingTimestamp(2026, 11, 1, 21, 30));
+  assert.equal(t2130.townHour, 21.5);
+  assert.equal(t2130.dayPhase, "night");
 
-  // +120 real mins (2h) = full cycle -> Day 2 06:00 dawn
-  const c2h = computeTownClock(anchor, anchor + TOWN_DAY_CYCLE_MS);
-  assert.equal(c2h.townDay, 2);
-  assert.equal(c2h.townHour, 6);
-  assert.equal(c2h.dayPhase, "dawn");
+  const t2359 = computeTownClock(anchor, beijingTimestamp(2026, 11, 1, 23, 59));
+  assert.equal(t2359.townDay, 1);
+  assert.equal(t2359.dayPhase, "night");
+  assert.equal(formatTownHour(t2359.townHour), "23:59");
+
+  // Crossing Beijing midnight advances townDay by 1 real calendar day
+  const nextDay = computeTownClock(anchor, beijingTimestamp(2026, 11, 2, 0, 5));
+  assert.equal(nextDay.townDay, 2);
+  assert.equal(nextDay.dayPhase, "night");
+  assert.equal(formatTownHour(nextDay.townHour), "00:05");
 
   assert.equal(dayPhaseForHour(2.5), "night");
   assert.equal(dayPhaseForHour(6.5), "dawn");
   assert.equal(dayPhaseForHour(14), "day");
   assert.equal(dayPhaseForHour(18.5), "dusk");
-  assert.equal(dayPhaseForHour(21), "evening");
+  assert.equal(dayPhaseForHour(20.5), "evening");
+  assert.equal(dayPhaseForHour(21.5), "night");
+});
+
+test("cozy late-night awake guardrail caps non-sleeping casual nap ratio at <= 25% when viewer is online", async () => {
+  const lateNight = beijingTimestamp(2026, 11, 6, 23, 30); // 23:30 CST (night)
+  const { store, engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => lateNight });
+  try {
+    const ids: string[] = [];
+    for (let i = 0; i < 8; i++) ids.push(await makeEmp(`夜班同事${i + 1}`, "u1"));
+    const sleepingId = await makeEmp("休假同事", "u1");
+    const sleeper = await engine.employee.for(sleepingId);
+    await sleeper.update((st) => { st.sleeping = true; });
+
+    const group = await engine.groups.create(u1, { name: "深夜暖灯工作室", employees: [...ids, sleepingId] });
+    // Force all 8 awake NPCs into autonomous low-energy nap right before snapshot/tick
+    for (let i = 0; i < ids.length; i++) {
+      const world = await engine.town.ensureNpcWorld(group.id, ids[i], lateNight);
+      world.zone = "residence";
+      world.activity = "nap";
+      world.priority = "autonomous";
+      world.needs.energy = 10 + i * 2;
+      world.lastMovedAt = lateNight;
+      await store.save(NPC_WORLD_STATE_KIND, `g:${group.id}:${ids[i]}`, world);
+    }
+
+    // Active viewer opens snapshot at 23:30 -> at most floor(8 * 0.25) = 2 may remain napping!
+    const snap = await engine.town.getSnapshot(u1, group.id);
+    const awakeNpcs = snap.npcs.filter((n) => !n.sleeping);
+    const nappingCount = awakeNpcs.filter((n) => n.activity === "nap").length;
+    assert.equal(awakeNpcs.length, 8);
+    assert(nappingCount <= 2, `expected <= 25% (<=2/8) napping at night when viewer online, got ${nappingCount}`);
+    const manualSleeper = snap.npcs.find((n) => n.employeeId === sleepingId);
+    assert.equal(manualSleeper?.activity, "sleeping_mode", "manual sleeping mode must stay untouched");
+
+    // Pure check: 3 awake NPCs -> 0 napping (floor(0.75) = 0 <= 25%); offline viewer -> guardrail skipped
+    const mkWorld = (id: string, energy: number): NpcWorldState => ({
+      version: 1,
+      groupId: "g_test",
+      employeeId: id,
+      zone: "residence",
+      activity: "nap",
+      priority: "autonomous",
+      needs: { energy, social: 50, focus: 50, curiosity: 50 },
+      stateVersion: 1,
+      lastMovedAt: lateNight,
+      lastEncounterAt: 0,
+      lastBubbleAt: 0,
+      updatedAt: lateNight,
+    });
+    const offlineRows = [1, 2, 3].map((i) => ({ employeeId: `e${i}`, sleeping: false, world: mkWorld(`e${i}`, 20) }));
+    assert.equal(enforceLateNightAwakeGuardrail(offlineRows, { townHour: 23.5, viewerOnline: false, now: lateNight }).length, 0);
+    const woken = enforceLateNightAwakeGuardrail(offlineRows, { townHour: 23.5, viewerOnline: true, now: lateNight });
+    assert.equal(woken.length, 3, "with 3 awake NPCs, floor(3*0.25)=0 may nap while viewer watches");
+    assert.equal(offlineRows.filter((r) => r.world.activity === "nap").length, 0);
+  } finally {
+    await close();
+  }
+});
+
+test("13 TownWeatherIds, 20–40 min Markov transitions (all 12 ambient reachable), mood bias & storm_fog outage exclusivity", () => {
+  assert.deepEqual([...TOWN_WEATHERS], [
+    "sparkle_sun",
+    "sun",
+    "partly_cloudy",
+    "breeze",
+    "cloudy",
+    "overcast_mist",
+    "drizzle",
+    "rain",
+    "thunder",
+    "snow",
+    "sakura_wind",
+    "rainbow_clear",
+    "storm_fog",
+  ]);
+  assert.equal(TOWN_AMBIENT_WEATHERS.length, 12);
+  assert.equal(TOWN_WEATHERS.length, 13);
+  for (const w of TOWN_WEATHERS) {
+    assert.equal(isTownWeatherId(w), true);
+    assert.ok(TOWN_WEATHER_LABELS[w] && TOWN_WEATHER_LABELS[w].length > 0);
+  }
+  assert.equal(isTownWeatherId("acid_rain"), false);
+
+  // Weather cadence always falls cleanly in [20 min, 40 min]
+  for (let i = 0; i < 60; i++) {
+    const interval = nextWeatherIntervalMs(`grp_${i}`, i * 600_000);
+    assert(interval >= WEATHER_MIN_INTERVAL_MS && interval <= WEATHER_MAX_INTERVAL_MS, `interval ${interval} out of 20–40m range`);
+  }
+
+  // Random walk across all ambient states must reach all 12 ambient weathers and NEVER storm_fog!
+  const visited = new Set<string>();
+  let cur: (typeof TOWN_WEATHERS)[number] = "sun";
+  for (let step = 0; step < 1200; step++) {
+    const hour = (step * 1.7) % 24;
+    const moods = step % 3 === 0 ? (["sparkle_sun"] as const) : step % 3 === 1 ? (["rain", "cloudy"] as const) : (["partly_cloudy"] as const);
+    cur = computeNextAmbientWeather({
+      groupId: `walk_${step % 5}`,
+      current: cur,
+      moodWeathers: moods,
+      activeEvent: null,
+      townHour: hour,
+      now: step * 1_800_000,
+    });
+    assert.notEqual(cur, "storm_fog", "storm_fog MUST be reserved exclusively for upstream API outages");
+    visited.add(cur);
+  }
+  for (const w of TOWN_AMBIENT_WEATHERS) {
+    assert.ok(visited.has(w), `ambient weather ${w} should be reachable via Markov transitions`);
+  }
+
+  // Spot-check iconic transitions: rain -> rainbow_clear, cloudy -> snow, breeze -> sakura_wind, dawn -> overcast_mist
+  assert.equal(
+    computeNextAmbientWeather({ groupId: "g", current: "rain", moodWeathers: ["sun"], activeEvent: null, townHour: 15, now: 0, roll: 0.05 }),
+    "rainbow_clear",
+  );
+  assert.equal(
+    computeNextAmbientWeather({ groupId: "g", current: "breeze", moodWeathers: ["sparkle_sun"], activeEvent: null, townHour: 14, now: 0, roll: 0.05 }),
+    "sakura_wind",
+  );
+  assert.equal(
+    computeNextAmbientWeather({ groupId: "g", current: "cloudy", moodWeathers: ["cloudy"], activeEvent: null, townHour: 23, now: 0, roll: 0.8 }),
+    "snow",
+  );
+  // Recovering from storm_fog without activeEvent clears smoothly to a non-outage weather
+  const recovered = computeNextAmbientWeather({ groupId: "g", current: "storm_fog", moodWeathers: ["sun"], activeEvent: null, townHour: 10, now: 0, roll: 0.1 });
+  assert.notEqual(recovered, "storm_fog");
+});
+
+test("zero-token Personal Life Arc Engine (24+ arcs, <=36 chars, deterministic calendar rotation) & 100% modern office copy audit", async () => {
+  assert(PERSONAL_LIFE_ARCS.length >= 24, `expected >= 24 curated arcs, got ${PERSONAL_LIFE_ARCS.length}`);
+  const categories = new Set(PERSONAL_LIFE_ARCS.map((a) => a.category));
+  assert.deepEqual([...categories].sort(), ["errand", "hobby", "pet", "warmth"]);
+  for (const arc of PERSONAL_LIFE_ARCS) {
+    assert(arc.chapters.length >= 3 && arc.chapters.length <= 4, `arc ${arc.id} must have 3–4 chapters`);
+    for (const ch of arc.chapters) {
+      assert([...ch].length <= LIFE_BEAT_MAX_CHARS, `chapter too long (${[...ch].length}>${LIFE_BEAT_MAX_CHARS}): ${ch}`);
+    }
+  }
+
+  // Deterministic progression across calendar days + seamless rotation without back-to-back repeat
+  const day0 = beijingTimestamp(2026, 11, 1, 10, 0);
+  const { store, close } = await createTownFixture({ withModel: false, now: () => day0 });
+  try {
+    const s0 = await ensureNpcLifeState(store, "emp_life_1", { now: day0, personality: "rebellious_cat" });
+    assert.equal(s0.chapterIndex, 0);
+    assert([...s0.currentBeat].length <= LIFE_BEAT_MAX_CHARS);
+    const stored = await store.object(NPC_LIFE_KIND, "emp_life_1");
+    assert.ok(stored, "should persist inside objects(kind='npc-life', id=employeeId)");
+
+    // Same calendar day stays on chapter 0 without mutating
+    const sameDay = advanceNpcLifeState("emp_life_1", s0, { now: day0 + 5 * 3_600_000, personality: "rebellious_cat" });
+    assert.equal(sameDay.changed, false);
+    assert.equal(sameDay.state.chapterIndex, 0);
+
+    // Advance day-by-day through 120 calendar days: rotates cleanly across arcs with ZERO back-to-back repeats
+    let prev = s0;
+    const seenArcs = new Set<string>([s0.activeArcId]);
+    for (let d = 1; d <= 120; d++) {
+      const next = await ensureNpcLifeState(store, "emp_life_1", {
+        now: day0 + d * 86_400_000,
+        personality: "rebellious_cat",
+      });
+      assert([...next.currentBeat].length <= LIFE_BEAT_MAX_CHARS);
+      if (next.activeArcId !== prev.activeArcId) {
+        assert.equal(next.chapterIndex, 0, "new arc starts at chapter 0");
+        seenArcs.add(next.activeArcId);
+      } else {
+        assert.equal(next.chapterIndex, prev.chapterIndex + 1, "same arc advances 1 chapter per real calendar day");
+      }
+      prev = next;
+    }
+    assert(seenArcs.size >= 24, `expected rotation through many distinct arcs, saw ${seenArcs.size}`);
+  } finally {
+    await close();
+  }
+
+  // Resident renames & zero forbidden medieval/village strings across all 6 backend/shared files
+  assert.equal(TOWN_RESIDENT_BY_ID["resident:tavern_keeper"].name, "驻店咖啡师·老麦");
+  assert.equal(TOWN_RESIDENT_BY_ID["resident:guild_maid"].name, "行政·星璃");
+  assert.equal(TOWN_RESIDENT_BY_ID["resident:postman"].name, "内勤·阿羽");
+  assert.ok(pickResidentLine("resident:tavern_keeper", "greeting", { townHour: 23, weather: "snow", seed: 3 }).length > 0);
+
+  const forbidden = /星辉酒馆|织星镇|织星佣兵镇|公会公告板|悬赏|金单|广场石板|镇邮差|酒馆老板|看板娘|镇史|飞艇港|史莱姆|镇长|冒险/;
+  for (const file of [
+    "shared/town-types.ts",
+    "shared/town-residents.ts",
+    "shared/office-layout.ts",
+    "server/core/town-memory.ts",
+    "server/core/town-sim.ts",
+    "server/core/town-drama.ts",
+  ]) {
+    const content = readFileSync(file, "utf8");
+    const match = content.match(forbidden);
+    assert.equal(match, null, `${file} still contains forbidden medieval/village term: ${match?.[0]}`);
+  }
 });
 
 test("hard task preemption (sleeping > attention > running > talking_to_player) & zero tile {x,y} coords in persistence", async () => {
@@ -237,12 +458,12 @@ test("hard task preemption (sleeping > attention > running > talking_to_player) 
     assert.equal(wB?.priority, "talking_to_player");
     assert.equal(wB?.activity, "talking_to_player");
 
-    const detected = detectChatWorldIntent("辛苦啦，先去酒馆歇会儿喝杯咖啡吧");
+    const detected = detectChatWorldIntent("辛苦啦，先去茶水间歇会儿喝杯咖啡吧");
     assert.equal(detected?.zone, "tavern");
     assert.equal(detected?.activity, "sit_coffee");
-    assert.equal(detectChatWorldIntent("Error: ECONNREFUSED 排查报错代码去酒馆"), undefined, "serious debug messages must not trigger whimsical walk intent");
+    assert.equal(detectChatWorldIntent("Error: ECONNREFUSED 排查报错代码去茶水间"), undefined, "serious debug messages must not trigger casual walk intent");
 
-    await engine.town.observePrivateChatEnd(empB, "辛苦啦，先去酒馆歇会儿喝杯咖啡吧", fakeNow + 4000);
+    await engine.town.observePrivateChatEnd(empB, "辛苦啦，先去茶水间歇会儿喝杯咖啡吧", fakeNow + 4000);
     wB = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empB}`);
     assert.equal(wB?.zone, "tavern");
     assert.equal(wB?.activity, "sit_coffee");
@@ -289,17 +510,19 @@ test("Tier 1 episodic ring (16/24h), change-gated private chat injection (<=180 
     assert.equal(entries.length, EPISODIC_MAX_ENTRIES);
     assert.match(entries[0].summary, /第 20 杯/);
 
-    // 1) First injection succeeds and stays <= 180 tokens
+    // 1) First injection succeeds, includes active 1-line personal life beat, and stays <= 180 tokens
+    const life = await ensureNpcLifeState(store, empId, { now: fakeNow + 30_000 });
     const first = await buildTownChatContext(store, {
       employeeId: empId,
       sessionId: "sess_private_1",
-      userText: "最近镇上怎么样呀？",
+      userText: "最近工作室怎么样呀？",
       now: fakeNow + 30_000,
     });
-    assert(first.length > 0, "first private turn should inject town context");
+    assert(first.length > 0, "first private turn should inject studio context");
+    assert(first.includes(life.currentBeat), "private 1v1 chat context should inject 1-line personal life beat");
     assert(estimate(first) <= TOWN_CHAT_MAX_TOKENS, `token estimate ${estimate(first)} exceeded ${TOWN_CHAT_MAX_TOKENS}`);
 
-    // 2) Rapid turn 1 minute later with NO zone/episodic/rumor change -> change-gated to empty!
+    // 2) Rapid turn 1 minute later with NO zone/episodic/rumor/life change -> change-gated to empty!
     const rapid = await buildTownChatContext(store, {
       employeeId: empId,
       sessionId: "sess_private_1",
@@ -312,7 +535,7 @@ test("Tier 1 episodic ring (16/24h), change-gated private chat injection (<=180 
     await appendEpisodicEntry(
       store,
       empId,
-      { groupId: group.id, kind: "encounter", zone: "plaza", summary: "在喷泉广场偶遇搭档聊起新悬赏" },
+      { groupId: group.id, kind: "encounter", zone: "plaza", summary: "在休息区偶遇同事聊起新需求" },
       { now: fakeNow + 100_000 },
     );
     const afterEvent = await buildTownChatContext(store, {
@@ -321,7 +544,7 @@ test("Tier 1 episodic ring (16/24h), change-gated private chat injection (<=180 
       userText: "刚才干嘛去了？",
       now: fakeNow + 110_000,
     });
-    assert(afterEvent.includes("喷泉广场偶遇"), "new episodic entry should unlock change-gate");
+    assert(afterEvent.includes("休息区偶遇"), "new episodic entry should unlock change-gate");
     assert(estimate(afterEvent) <= TOWN_CHAT_MAX_TOKENS);
 
     // 4) After >=15 minutes cooldown, re-injects even without new entries
@@ -333,7 +556,7 @@ test("Tier 1 episodic ring (16/24h), change-gated private chat injection (<=180 
     });
     assert(afterCooldown.length > 0, "should re-inject after 15-min cooldown");
 
-    // 5) Serious work message thins town context cleanly
+    // 5) Serious work message thins studio context cleanly
     assert.equal(isSeriousWorkMessage("TypeError: Cannot read properties of undefined 帮我排查报错"), true);
     const seriousCtx = await buildTownChatContext(store, {
       employeeId: empId,
@@ -341,30 +564,31 @@ test("Tier 1 episodic ring (16/24h), change-gated private chat injection (<=180 
       userText: "线上 502 报错了，帮我排查一下日志",
       now: fakeNow + 120_000,
     });
-    assert(seriousCtx.includes("不必主动扯小镇日常"), "serious work prompt should thin whimsical tone");
+    assert(seriousCtx.includes("不必主动扯工作室日常"), "serious work prompt should thin casual tone");
 
     // 6) Real Engine.submitChat integration: private 1v1 chat injects dynamically (never frozenSystem),
-    // while group chat and task sessions NEVER receive town context!
+    // while group chat and task sessions NEVER receive studio context!
     const seenCalls: Array<{ sessionId: string; system: string; messages: any[] }> = [];
     engine.providers.chat = (async (_model: any, system: string, messages: any[], _tools: any, _sig: any, _emit: any, key: string) => {
       seenCalls.push({ sessionId: key, system, messages: JSON.parse(JSON.stringify(messages)) });
-      return { role: "assistant", model: "fixture/model", text: "收到，明白啦！" };
+      return { role: "assistant", model: "fixture/model", text: "嗯嗯，刚泡好一杯热的！" };
     }) as any;
 
     const worker = await engine.employee.for(empId);
     const privateSession = await worker.chat("u1");
     const privateSessionId = privateSession.id;
-    await engine.submitChat(privateSessionId, { role: "user", text: "今天在镇上过得怎么样？", actorId: "u1" });
+    await engine.submitChat(privateSessionId, { role: "user", text: "今天在工作室过得怎么样？", actorId: "u1" });
     for (let i = 0; i < 200 && engine.active.size > 0; i++) await sleep(5);
 
     const privCall = seenCalls.find((c) => c.sessionId === privateSessionId);
     assert(privCall, "private chat should invoke model");
     const privSessionAfter = await store.session(privateSessionId);
-    assert(!privSessionAfter.frozenSystem?.includes("此刻织星镇正值"), "town context MUST NEVER touch frozenSystem");
+    assert(!privSessionAfter.frozenSystem?.includes("此刻工作室正值"), "studio context MUST NEVER touch frozenSystem");
     const privDynamicText = privCall.messages.filter((m) => m.runtime === "dynamic").map((m) => m.text).join("\n");
-    assert(privDynamicText.includes("此刻织星镇正值"), "private 1v1 chat dynamic tail should include town context");
+    assert(privDynamicText.includes("此刻工作室正值"), "private 1v1 chat dynamic tail should include studio context");
+    assert(privDynamicText.includes("近况小事："), "private 1v1 chat dynamic tail should include personal life beat");
 
-    // Task session MUST NOT receive town context
+    // Task session MUST NOT receive studio context
     const taskSession = await store.newSession({
       title: "真实任务会话",
       ownerId: "u1",
@@ -377,16 +601,16 @@ test("Tier 1 episodic ring (16/24h), change-gated private chat injection (<=180 
     const taskCall = seenCalls.find((c) => c.sessionId === taskSession.id);
     assert(taskCall);
     const taskDynamicText = taskCall.messages.filter((m) => m.runtime === "dynamic").map((m) => m.text).join("\n");
-    assert(!taskDynamicText.includes("此刻织星镇正值"), "task session MUST NEVER receive town context");
+    assert(!taskDynamicText.includes("此刻工作室正值"), "task session MUST NEVER receive studio context");
 
-    // Group session MUST NOT receive town context
+    // Group session MUST NOT receive studio context
     await engine.groups.send(u1, group.id, { text: "@小羽 大家看下这个问题" });
     for (let i = 0; i < 200 && seenCalls.length < 3; i++) await sleep(10);
     for (let i = 0; i < 200 && engine.active.size > 0; i++) await sleep(5);
     const groupCall = seenCalls.find((c) => c.sessionId !== privateSessionId && c.sessionId !== taskSession.id);
     assert(groupCall);
     const groupDynamicText = groupCall.messages.filter((m) => m.runtime === "dynamic").map((m) => m.text).join("\n");
-    assert(!groupDynamicText.includes("此刻织星镇正值"), "group session MUST NEVER receive private town context");
+    assert(!groupDynamicText.includes("此刻工作室正值"), "group session MUST NEVER receive private studio context");
   } finally {
     await close();
   }
@@ -484,10 +708,12 @@ test("asymmetric npc-bond, 1-call encounter drama, 3-hop rumor mutation cap, sec
     assert.equal(storedRumor.holders[empA].hop, 0);
     assert.equal(storedRumor.holders[empA].versionText, storedRumor.truthSeed);
 
-    // 3) 1-call LLM encounter produces dialogue + asymmetric bond impressions + emits npc_encounter_script
+    // 3) 1-call LLM encounter injects actor personal life beats + produces asymmetric bond impressions
     let llmCalls = 0;
-    engine.providers.chat = (async () => {
+    let lastEncounterPrompt = "";
+    engine.providers.chat = (async (_m: any, _sys: string, msgs: any[]) => {
       llmCalls++;
+      lastEncounterPrompt = String(msgs?.[0]?.text || "");
       return {
         role: "assistant",
         calls: [
@@ -496,15 +722,15 @@ test("asymmetric npc-bond, 1-call encounter drama, 3-hop rumor mutation cap, sec
             name: "emit_encounter",
             arguments: {
               lines: [
-                { speakerId: empA, text: "林夏，酒馆刚换了新豆子，你还不来尝一口？", emote: "coffee" },
-                { speakerId: empB, text: "嘴上嫌苦的人明明自己续了两杯吧！", emote: "sparkle" },
-                { speakerId: empA, text: "咳，我那是帮老板做品质验收。", emote: "sweat" },
+                { speakerId: empA, text: "林夏，咖啡吧刚换了水洗埃塞豆，来尝一口？", emote: "coffee" },
+                { speakerId: empB, text: "嘴上嫌酸的人明明自己续了两杯吧！", emote: "sparkle" },
+                { speakerId: empA, text: "咳，我那是帮老麦试一下萃取温度。", emote: "sweat" },
               ],
               deltaA: 4,
               deltaB: 7,
               impressionA: "嘴上爱揭我老底，其实挺靠谱",
               impressionB: "嘴硬心软的咖啡同好，超有意思",
-              momentSummary: "在星辉酒馆围绕新咖啡豆互相拆台",
+              momentSummary: "在茶水间咖啡吧围绕新手冲豆互相拆台",
             },
           },
         ],
@@ -517,6 +743,8 @@ test("asymmetric npc-bond, 1-call encounter drama, 3-hop rumor mutation cap, sec
     const town = await engine.town.ensureTownState(group.id, fakeNow);
     const wA = await engine.town.ensureNpcWorld(group.id, empA, fakeNow);
     const wB = await engine.town.ensureNpcWorld(group.id, empB, fakeNow);
+    const lifeA = await ensureNpcLifeState(store, empA, { now: fakeNow });
+    const lifeB = await ensureNpcLifeState(store, empB, { now: fakeNow });
     wA.zone = "tavern";
     wB.zone = "tavern";
     await store.save(NPC_WORLD_STATE_KIND, `g:${group.id}:${empA}`, wA);
@@ -526,14 +754,16 @@ test("asymmetric npc-bond, 1-call encounter drama, 3-hop rumor mutation cap, sec
       groupId: group.id,
       town,
       townHour: 15,
-      actorA: { employeeId: empA, name: "阿墨", soul: await ensureSoul(store, empA, fakeNow), mood: "playful", world: wA },
-      actorB: { employeeId: empB, name: "林夏", soul: await ensureSoul(store, empB, fakeNow), mood: "warm", world: wB },
+      actorA: { employeeId: empA, name: "阿墨", soul: await ensureSoul(store, empA, fakeNow), mood: "playful", world: wA, lifeBeat: lifeA.currentBeat, lifeArcId: lifeA.activeArcId },
+      actorB: { employeeId: empB, name: "林夏", soul: await ensureSoul(store, empB, fakeNow), mood: "warm", world: wB, lifeBeat: lifeB.currentBeat, lifeArcId: lifeB.activeArcId },
       paused: false,
       userId: "u1",
       verifyState: (exp) => engine.town.verifyStateVersions(group.id, exp),
       onTokensUsed: async () => {},
     });
     assert.equal(llmCalls, 1, "encounter must be generated in 1 single lightweight LLM call");
+    assert(lastEncounterPrompt.includes(lifeA.currentBeat), "encounter LLM prompt must include actorA life beat");
+    assert(lastEncounterPrompt.includes(lifeB.currentBeat), "encounter LLM prompt must include actorB life beat");
     assert(script && script.source === "llm" && script.lines.length === 3);
     assert(emitted.some((e) => e.type === "npc_encounter_script" && e.data?.script?.id === script.id));
 
@@ -633,21 +863,30 @@ test("stateVersion optimistic lock drops stale in-flight drama without emitting 
   }
 });
 
-test("budget governor (vivid 100K/day default, off/eco/standard/vivid), idle=0 tokens, anti-cliché, Dice dedup & silent template fallback", async () => {
+test("frugal budget governor (standard 24K/day default, off/eco/standard/vivid), idle=0 tokens, anti-cliché, Dice dedup & 0-token real-life banter", async () => {
   let fakeNow = Date.parse("2026-12-01T16:00:00Z");
-  const { engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => fakeNow });
+  const { store, engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => fakeNow });
   try {
+    assert.equal(DEFAULT_VIVIDNESS_TIER, "standard");
+    assert.deepEqual(VIVIDNESS_DAILY_TOKEN_CAPS, {
+      off: 0,
+      eco: 12_000,
+      standard: 24_000,
+      vivid: 60_000,
+    });
+
     const empA = await makeEmp("小茶", "u1");
     const empB = await makeEmp("小咖", "u1");
-    const group = await engine.groups.create(u1, { name: "零模型降级镇", employees: [empA, empB] });
+    const group = await engine.groups.create(u1, { name: "节流测试工作室", employees: [empA, empB] });
 
-    // Default vividness is vivid (100K tokens/day) and residentMode is auto
+    // Default vividness is standard (24K tokens/day) and residentMode is auto
     const snap = await engine.town.getSnapshot(u1, group.id);
-    assert.equal(snap.town.vividness, "vivid");
+    assert.equal(snap.town.vividness, "standard");
     assert.equal(snap.town.residentMode, "auto");
     assert.equal(snap.town.showResidents, true);
-    assert.equal(snap.town.budget.dailyCap, 100_000);
+    assert.equal(snap.town.budget.dailyCap, 24_000);
     assert.equal(snap.town.budget.hasLightweightModel, false);
+    assert.ok(snap.npcs[0].lifeBeat && [...snap.npcs[0].lifeBeat].length <= LIFE_BEAT_MAX_CHARS);
 
     // Budget governor unit assertions
     const gov = new TownBudgetGovernor();
@@ -656,15 +895,18 @@ test("budget governor (vivid 100K/day default, off/eco/standard/vivid), idle=0 t
     assert.equal(gov.canSpend(mockTown, 500, { hasLightweightModel: false, paused: false, now: fakeNow }).ok, false, "no lightweight model -> fallback");
     assert.equal(gov.canSpend(mockTown, 500, { hasLightweightModel: true, paused: false, now: fakeNow }).ok, true);
 
-    gov.recordUsage(mockTown, 99_800, fakeNow);
-    assert.equal(gov.canSpend(mockTown, 500, { hasLightweightModel: true, paused: false, bypassCooldown: true, now: fakeNow }).ok, false, "daily cap enforced");
+    gov.recordUsage(mockTown, 23_800, fakeNow);
+    assert.equal(gov.canSpend(mockTown, 500, { hasLightweightModel: true, paused: false, bypassCooldown: true, now: fakeNow }).ok, false, "24K daily cap enforced");
 
     // Switching tiers & residentMode (and backwards-compatible showResidents) updates cleanly
     const ecoView = await engine.town.updateSettings(u1, group.id, { vividness: "eco", showResidents: false });
     assert.equal(ecoView.vividness, "eco");
     assert.equal(ecoView.showResidents, false);
     assert.equal(ecoView.residentMode, "off");
-    assert.equal(ecoView.budget.dailyCap, 15_000);
+    assert.equal(ecoView.budget.dailyCap, 12_000);
+
+    const vividView = await engine.town.updateSettings(u1, group.id, { vividness: "vivid" });
+    assert.equal(vividView.budget.dailyCap, 60_000);
 
     const allResView = await engine.town.updateSettings(u1, group.id, { residentMode: "all" });
     assert.equal(allResView.residentMode, "all");
@@ -683,33 +925,77 @@ test("budget governor (vivid 100K/day default, off/eco/standard/vivid), idle=0 t
     assert.equal(engine.town.isActorInViewport(group.id, empA, "tavern", fakeNow), true);
     assert.equal(engine.town.isActorInViewport(group.id, empA, "altar", fakeNow), false);
 
-    // Silent fallback to rich templates when no lightweight model is configured!
-    const topic = await engine.town.startTavernTopic(u1, group.id, { prompt: "要不要给工坊加一台咖啡机？" });
-    assert.equal(topic.source, "template");
-    assert(topic.turns.length >= 2);
-    assert(topic.consensusHint && topic.consensusHint.length > 0);
+    // Silent 0-token fallback to rich personal-life & weather banter templates!
+    const soulA = await ensureSoul(store, empA, fakeNow);
+    const soulB = await ensureSoul(store, empB, fakeNow);
+    const wA = await engine.town.ensureNpcWorld(group.id, empA, fakeNow);
+    const wB = await engine.town.ensureNpcWorld(group.id, empB, fakeNow);
+    const lifeA = await ensureNpcLifeState(store, empA, { now: fakeNow, personality: soulA.personality });
+    const lifeB = await ensureNpcLifeState(store, empB, { now: fakeNow, personality: soulB.personality });
+    const zeroTokenEnc = await engine.town.drama.generateEncounter({
+      groupId: group.id,
+      town: mockTown,
+      townHour: 15,
+      actorA: { employeeId: empA, name: "小茶", soul: soulA, mood: "content", world: wA, lifeBeat: lifeA.currentBeat, lifeArcId: lifeA.activeArcId },
+      actorB: { employeeId: empB, name: "小咖", soul: soulB, mood: "warm", world: wB, lifeBeat: lifeB.currentBeat, lifeArcId: lifeB.activeArcId },
+      paused: false,
+      userId: "u1",
+      verifyState: (exp) => engine.town.verifyStateVersions(group.id, exp),
+      onTokensUsed: async () => { throw new Error("must spend 0 tokens without lightweight model"); },
+    });
+    assert.equal(zeroTokenEnc?.source, "template");
+    assert(zeroTokenEnc && zeroTokenEnc.lines.length >= 2);
 
-    // Anti-cliché & 2-gram Dice similarity checks
+    // Spot-check weather-aware 0-token solo bubble across special weathers
+    const snowLines = [0, 1, 2, 3].map((off) =>
+      engine.town.drama.templateStreetBubble(
+        { employeeId: empA, name: "小茶", soul: soulA, mood: "warm", world: wA, lifeBeat: lifeA.currentBeat, lifeArcId: lifeA.activeArcId },
+        "snow",
+        15,
+        null,
+        off,
+      ),
+    );
+    assert(snowLines.some((l) => l.includes("雪")), "0-token bubble variants should reflect snow weather");
+    assert(snowLines.some((l) => l.includes(lifeA.currentBeat.slice(0, 8))), "0-token bubble variants should draw from active personal life beat");
+
+    // Anti-cliché (including AI assistant phrases) & 2-gram Dice similarity checks
     assert.equal(isClicheLine("你好呀！"), true);
     assert.equal(isClicheLine("今天天气真好，一起加油吧"), true);
-    assert.equal(isClicheLine("老麦今天这壶手冲香气飘出半条街了"), false);
-    assert(diceSimilarity("在星辉酒馆喝一杯深烘手冲咖啡", "在星辉酒馆喝一杯深烘手冲拿铁") >= 0.7);
-    assert(diceSimilarity("在星辉酒馆喝咖啡", "在飞艇港看星光烟花") < 0.2);
+    assert.equal(isClicheLine("很高兴为您服务，请问还有什么可以帮您？"), true);
+    assert.equal(isClicheLine("老麦今天这壶水洗豆香气飘到沙发边了"), false);
+    assert(diceSimilarity("在茶水间喝一杯水洗手冲咖啡", "在茶水间喝一杯水洗手冲拿铁") >= 0.7);
+    assert(diceSimilarity("在茶水间喝咖啡", "落地窗外飘着温柔的雪花") < 0.2);
   } finally {
     await close();
   }
 });
 
-test("side quests (1-step binary choice), trophies (real task anchor), reverse quests, offline chronicle & world events", async () => {
+test("disabled side quests (legacy rows ignored safely), trophies (real task anchor), reverse quests, offline briefing & world events", async () => {
   let fakeNow = Date.parse("2026-12-01T08:00:00Z");
   const { store, engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => fakeNow });
   try {
     const empA = await makeEmp("小橘", "u1");
     const empB = await makeEmp("小风", "u1");
-    const group = await engine.groups.create(u1, { name: "全玩法测试镇", employees: [empA, empB] });
+    const group = await engine.groups.create(u1, { name: "全功能测试工作室", employees: [empA, empB] });
 
-    const events: any[] = [];
-    engine.events.on("event", (e) => events.push(e));
+    // Seed a legacy side-quest SQLite row + legacy `priority: "side_quest"` NPC state -> MUST NOT crash or preempt!
+    await store.save(TOWN_SIDE_QUEST_KIND, `g:${group.id}:sq_legacy`, {
+      version: 1,
+      id: "sq_legacy",
+      groupId: group.id,
+      title: "旧记录",
+      premise: "旧记录",
+      zone: "plaza",
+      status: "awaiting_choice",
+      assignedEmployeeIds: [empA],
+      createdByUserId: "u1",
+      createdAt: fakeNow,
+      updatedAt: fakeNow,
+    });
+    const wLegacy = await engine.town.ensureNpcWorld(group.id, empA, fakeNow);
+    wLegacy.priority = "side_quest";
+    await store.save(NPC_WORLD_STATE_KIND, `g:${group.id}:${empA}`, wLegacy);
 
     // Seed a useful thought in thoughts.ts -> surfaced as reverseQuest lightbulb!
     await store.save(THOUGHTS_KIND, empA, {
@@ -737,34 +1023,33 @@ test("side quests (1-step binary choice), trophies (real task anchor), reverse q
     });
 
     const snap = await engine.town.getSnapshot(u1, group.id);
+    assert.deepEqual(snap.sideQuests, [], "snapshots must always return empty sideQuests without crashing on legacy rows");
+    assert.deepEqual(snap.tavernTopics, [], "snapshots must always return empty tavernTopics");
     const npcA = snap.npcs.find((n) => n.employeeId === empA);
+    assert.notEqual(npcA?.priority, "side_quest", "legacy side_quest priority must auto-reset to autonomous");
     assert.equal(npcA?.reverseQuest?.thoughtId, "th_rev_1");
     assert.equal(npcA?.reverseQuest?.actionTarget, "schedule");
 
-    // 1) B-track Side Quest -> awaiting_choice MUST NEVER trigger alert_help (strictly for real waiting/approval tasks!)
-    const sq = await engine.town.createSideQuest(u1, group.id, { templateIndex: 0, assignedEmployeeIds: [empA, empB] });
-    assert.equal(sq.status, "awaiting_choice");
-    assert.equal(sq.dilemma?.options.length, 2);
-    await engine.town.tickGroup(group.id, fakeNow + 500);
-    const snapDuringSq = await engine.town.getSnapshot(u1, group.id);
-    const npcDuringSq = snapDuringSq.npcs.find((n) => n.employeeId === empA);
-    assert.equal(npcDuringSq?.priority, "side_quest");
-    assert.notEqual(npcDuringSq?.activity, "alert_help", "B-track side quest MUST NEVER trigger alert_help");
-    assert.ok(npcDuringSq?.activity === "idle" || npcDuringSq?.activity === "stroll");
-    const resolved = await engine.town.chooseSideQuestOption(u1, group.id, sq.id, "b");
-    assert.equal(resolved.quest.status, "completed");
-    assert.equal(resolved.quest.chosenOption, "b");
-    assert(resolved.quest.outcome?.story);
-    assert(resolved.trophy && resolved.trophy.icon === "cat_plush");
-    assert(events.some((e) => e.type === "town_side_quest" && e.data?.quest?.status === "completed"));
-    assert(events.some((e) => e.type === "town_trophy" && e.data?.trophy?.id === resolved.trophy!.id));
+    // Disabled service methods throw clean 410 disabled errors
+    await assert.rejects(
+      () => engine.town.createSideQuest(u1, group.id, { templateIndex: 0 }),
+      (err: any) => err?.statusCode === 410 && err?.data?.disabled === true,
+    );
+    await assert.rejects(
+      () => engine.town.chooseSideQuestOption(u1, group.id, "sq_legacy", "a"),
+      (err: any) => err?.statusCode === 410 && err?.data?.disabled === true,
+    );
+    await assert.rejects(
+      () => engine.town.startTavernTopic(u1, group.id, { random: true }),
+      (err: any) => err?.statusCode === 410 && err?.data?.disabled === true,
+    );
 
     // 2) Work-to-Town Trophy anchored to a real completed task (deduplicated by taskId)
     const workerA = await engine.employee.for(empA);
     await workerA.update((st) => {
       st.tasks.push({
         id: "t_real_web_1",
-        title: "制作像素风仪表盘网页",
+        title: "制作现代仪表盘网页",
         text: "制作前端 HTML 可视化仪表盘",
         status: "done",
         preview: { url: "/preview/demo" },
@@ -783,16 +1068,17 @@ test("side quests (1-step binary choice), trophies (real task anchor), reverse q
     const trDup = await engine.town.claimTrophy(u1, group.id, { taskId: "t_real_web_1" });
     assert.equal(trDup.id, tr1.id, "claiming trophy twice for same taskId should deduplicate");
 
-    // 3) Offline fast-forward (>= 2h offline) generates 《织星镇晨报》 and writes involved NPCs' episodic ring!
+    // 3) Offline fast-forward (>= 2h offline) generates 《工作室简报》 and writes involved NPCs' episodic ring!
     fakeNow += 3 * 60 * 60_000; // jump 3 real hours
     const snapBack = await engine.town.getSnapshot(u1, group.id);
-    assert(snapBack.latestChronicle, "returning after 3 real hours should publish a Morning Chronicle");
+    assert(snapBack.latestChronicle, "returning after 3 real hours should publish a Studio Briefing");
+    assert(snapBack.latestChronicle.title.includes("工作室简报"));
     assert.equal(snapBack.unreadChronicle, true);
     assert(snapBack.latestChronicle.items.length >= 2);
     const involvedId = snapBack.latestChronicle.items[0].involvedEmployeeIds[0];
     if (involvedId) {
       const ep = await getEpisodicEntries(store, involvedId, { now: fakeNow, groupId: group.id });
-      assert(ep.some((e) => e.kind === "chronicle"), "chronicle item must sync into involved NPC's episodic ring");
+      assert(ep.some((e) => e.kind === "chronicle"), "briefing item must sync into involved NPC's episodic ring");
     }
     const readChronicles = await engine.town.getChronicles(u1, group.id, { markRead: true });
     assert(readChronicles.length >= 1);
@@ -1013,12 +1299,19 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
   const opSnap = await req(`/groups/${gid}/town/snapshot`, "GET", undefined, op);
   assert.equal(opSnap.status, 200);
   assert.equal(opSnap.json.groupId, gid);
-  assert.equal(opSnap.json.town.vividness, "vivid");
+  assert.equal(opSnap.json.town.vividness, "standard");
+  assert.equal(opSnap.json.town.budget.dailyCap, 24_000);
+  assert.equal(opSnap.json.town.layoutSeed, 0);
+  assert.deepEqual(opSnap.json.sideQuests, []);
+  assert.deepEqual(opSnap.json.tavernTopics, []);
   assert.equal(opSnap.json.npcs.length, 1);
+  assert.ok(typeof opSnap.json.npcs[0].lifeBeat === "string" && opSnap.json.npcs[0].lifeBeat.length > 0);
 
-  const opSettings = await req(`/groups/${gid}/town/settings`, "PATCH", { vividness: "standard" }, op);
+  const opSettings = await req(`/groups/${gid}/town/settings`, "PATCH", { vividness: "eco", layoutSeed: 123, randomizeLayout: true }, op);
   assert.equal(opSettings.status, 200);
-  assert.equal(opSettings.json.vividness, "standard");
+  assert.equal(opSettings.json.vividness, "eco");
+  assert.equal(opSettings.json.budget.dailyCap, 12_000);
+  assert.equal(opSettings.json.layoutSeed, 0);
 
   const opVp = await req(`/groups/${gid}/town/viewport`, "POST", { visibleZones: ["plaza", "tavern"], hidden: false }, op);
   assert.equal(opVp.status, 200);
@@ -1032,21 +1325,29 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
   const opDossier = await req(`/groups/${gid}/town/npcs/${empId}/dossier`, "GET", undefined, op);
   assert.equal(opDossier.status, 200);
   assert.equal(opDossier.json.employeeId, empId);
+  assert.ok(typeof opDossier.json.lifeBeat === "string" && opDossier.json.lifeBeat.length > 0);
   assert(!JSON.stringify(opDossier.json).includes('"affinity"'));
 
+  // Disabled endpoints: GET /side-quests -> [], POST /side-quests & /choose & /tavern-topic -> 410 Gone
+  const opSqList = await req(`/groups/${gid}/town/side-quests`, "GET", undefined, op);
+  assert.equal(opSqList.status, 200);
+  assert.deepEqual(opSqList.json, []);
   const opSq = await req(`/groups/${gid}/town/side-quests`, "POST", { templateIndex: 1 }, op);
-  assert.equal(opSq.status, 200);
-  const opChoice = await req(`/groups/${gid}/town/side-quests/${opSq.json.id}/choose`, "POST", { option: "a" }, op);
-  assert.equal(opChoice.status, 200);
-  assert.equal(opChoice.json.quest.status, "completed");
+  assert.equal(opSq.status, 410);
+  assert.equal(opSq.json?.data?.disabled, true);
+  const opChoice = await req(`/groups/${gid}/town/side-quests/sq_legacy/choose`, "POST", { option: "a" }, op);
+  assert.equal(opChoice.status, 410);
+  assert.equal(opChoice.json?.data?.disabled, true);
 
+  const opClaimTrophy = await req(`/groups/${gid}/town/trophies`, "POST", { title: "首单纪念", icon: "coffee_crown", employeeIds: [empId] }, op);
+  assert.equal(opClaimTrophy.status, 200);
   const opTrophies = await req(`/groups/${gid}/town/trophies`, "GET", undefined, op);
   assert.equal(opTrophies.status, 200);
   assert(opTrophies.json.length >= 1);
 
   const opTopic = await req(`/groups/${gid}/town/tavern-topic`, "POST", { random: true }, op);
-  assert.equal(opTopic.status, 200);
-  assert(opTopic.json.turns.length >= 1);
+  assert.equal(opTopic.status, 410);
+  assert.equal(opTopic.json?.data?.disabled, true);
 
   const opChron = await req(`/groups/${gid}/town/chronicles`, "GET", undefined, op);
   assert.equal(opChron.status, 200);

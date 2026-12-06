@@ -367,8 +367,8 @@ export const OFFICE_ARCHETYPE_META: Readonly<
   },
   mirrored: {
     id: "mirrored",
-    label: "镜像暖咖工坊型",
-    desc: "左侧水磨石咖啡吧 · 中庭沙发与南侧战略室 · 右侧静谧工位区",
+    label: "镜像暖咖工作室",
+    desc: "左侧水磨石咖啡吧 · 中庭沙发与南侧会议室 · 右侧静谧工位区",
   },
   atrium: {
     id: "atrium",
@@ -2139,7 +2139,7 @@ export function generateOfficeLayout(
       zone: "guild_board",
       action: "board",
       label: "任务看板",
-      hoverLabel: "团队任务看板 · 发布委托",
+      hoverLabel: "团队任务看板 · 发布任务",
       bounds: { gx: mr.sprintBoard.gx - 1, gy: mr.sprintBoard.gy, gw: 2, gh: 1 },
       centerX: mr.sprintBoard.gx,
       centerY: mr.sprintBoard.gy + 0.5,
@@ -2161,7 +2161,7 @@ export function generateOfficeLayout(
       zone: "tavern",
       action: "tavern",
       label: "意式咖啡吧",
-      hoverLabel: "意式咖啡吧 · 茶水间话题与日志",
+      hoverLabel: "意式咖啡吧 · 茶水间与简报",
       bounds: { gx: bp.espressoBar.gx, gy: bp.espressoBar.gy, gw: bp.espressoBar.gw, gh: bp.espressoBar.gh },
       centerX: bp.espressoBar.gx + bp.espressoBar.gw * 0.5,
       centerY: bp.espressoBar.gy + Math.min(5, bp.espressoBar.gh * 0.5),
@@ -2219,7 +2219,7 @@ export function generateOfficeLayout(
     {
       id: "tavern",
       label: OFFICE_ZONE_LABELS.tavern,
-      hoverLabel: "意式咖啡吧 · 茶水间话题与日志",
+      hoverLabel: "意式咖啡吧 · 茶水间与简报",
       action: "tavern",
       bounds: { gx: bp.espressoBar.gx, gy: bp.espressoBar.gy, gw: bp.espressoBar.gw, gh: bp.espressoBar.gh },
     },
@@ -2254,7 +2254,7 @@ export function generateOfficeLayout(
     {
       id: "gate",
       label: OFFICE_ZONE_LABELS.gate,
-      hoverLabel: "迎宾走廊 · 远征与招募",
+      hoverLabel: "迎宾走廊 · 协作与巡检",
       action: "board",
       bounds: gateBounds,
     },
@@ -2268,7 +2268,7 @@ export function generateOfficeLayout(
     {
       id: "residence",
       label: OFFICE_ZONE_LABELS.residence,
-      hoverLabel: "静谧休憩角 · 市民小憩",
+      hoverLabel: "静谧休憩角 · 同事小憩",
       action: "lounge",
       bounds: residenceBounds,
     },
