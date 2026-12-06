@@ -906,7 +906,7 @@ function createWallClockCanvas() {
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   let lastKey = "";
-  return {
+  const clockApi = {
     tex,
     update(townHour = 10.5) {
       const hNorm = ((Number(townHour) || 10.5) % 24 + 24) % 24;
@@ -945,6 +945,8 @@ function createWallClockCanvas() {
       tex.needsUpdate = true;
     },
   };
+  clockApi.update(10.5);
+  return clockApi;
 }
 
 function createStarWhiteboardCanvas(accentHex = "#2860e1") {
@@ -1391,7 +1393,7 @@ const _cTheme = new THREE.Color();
 const _vA = new THREE.Vector3();
 const _vB = new THREE.Vector3();
 
-function sampleLightingTarget(townHour, weather, themeColors, out) {
+function sampleLightingTarget(townHour, weather, themeColors, out, darkUi = false) {
   const hr = ((Number(townHour) || 10.5) % 24 + 24) % 24;
   let a = LIGHTING_KEYFRAMES[0];
   let b = LIGHTING_KEYFRAMES[LIGHTING_KEYFRAMES.length - 1];
@@ -1497,6 +1499,51 @@ function sampleLightingTarget(townHour, weather, themeColors, out) {
   } else if (weather === "sparkle_sun") {
     out.sunInt *= 1.08;
     out.beamOp = Math.min(0.44, out.beamOp * 1.2);
+  }
+
+  // Harmonize daytime/bright scenes with Vega Starlight (`ink-dark`) UI into a sleek moody studio palette
+  if (darkUi) {
+    const nightAlready = clamp(out.starAlpha, 0, 1);
+    const blend = lerp(0.86, 0.25, nightAlready);
+    out.skyTop.lerp(_cA.set("#080d1b"), blend);
+    out.skyMid.lerp(_cA.set("#11192f"), blend);
+    out.skyBot.lerp(_cA.set("#0c1223"), blend);
+    if (themeColors?.backdropNight) {
+      out.skyMid.lerp(_cTheme.set(themeColors.backdropNight), 0.28);
+      out.skyBot.lerp(_cTheme, 0.22);
+    }
+    out.skyGlow.lerp(_cA.set("#365494"), blend);
+    out.glowStr = Math.min(out.glowStr, 0.24);
+    out.starAlpha = Math.max(out.starAlpha, 0.78);
+
+    out.sunColor.lerp(_cA.set("#7298e0"), blend);
+    out.sunInt = Math.min(out.sunInt, lerp(0.48, 0.34, nightAlready));
+    out.hemiSky.lerp(_cA.set("#283b6d"), blend);
+    out.hemiGround.lerp(_cA.set("#14192b"), blend);
+    out.hemiInt = Math.min(out.hemiInt, lerp(0.35, 0.26, nightAlready));
+    out.fillColor.lerp(_cA.set("#3a548f"), blend);
+    out.fillInt = Math.min(out.fillInt, lerp(0.16, 0.11, nightAlready));
+    out.envInt = Math.min(out.envInt, lerp(0.21, 0.15, nightAlready));
+    out.exposure = Math.min(out.exposure, 0.96);
+    out.beamColor.lerp(_cA.set("#7ca6ff"), blend);
+    out.beamOp = Math.min(out.beamOp, 0.08);
+    out.skylineColor.lerp(_cA.set("#121c33"), blend);
+    out.skylineOp = Math.max(out.skylineOp, 0.80);
+    out.skylineWinEmissive = Math.max(out.skylineWinEmissive, 1.32);
+
+    // Warm inviting interior practical lamps so workstations, espresso bar & lounge glow cleanly
+    out.pendantInt = Math.max(out.pendantInt, 4.8);
+    out.pendantGlow = Math.max(out.pendantGlow, 2.35);
+    out.pendantHalo = Math.max(out.pendantHalo, 0.50);
+    out.deskLampActive = Math.max(out.deskLampActive, 3.6);
+    out.deskLampIdle = Math.max(out.deskLampIdle, 0.78);
+    out.deskConeOp = Math.max(out.deskConeOp, 0.24);
+    out.deskPoolOp = Math.max(out.deskPoolOp, 0.40);
+    out.confInt = Math.max(out.confInt, 2.9);
+    out.floorLampInt = Math.max(out.floorLampInt, 3.8);
+    out.floorHalo = Math.max(out.floorHalo, 0.48);
+    out.signEmissive = Math.max(out.signEmissive, 1.45);
+    out.wbEmissive = Math.max(out.wbEmissive, 0.36);
   }
   return out;
 }
@@ -4090,7 +4137,8 @@ export function createOfficeEngine3D(container, options = {}) {
     });
     roomHostGroup.add(room.root);
     rebuildTrophies();
-    sampleLightingTarget(townState.townHour, townState.weather, nextLayout.theme.colors, tgtLight);
+    wallClock.update(townState.townHour);
+    sampleLightingTarget(townState.townHour, townState.weather, nextLayout.theme.colors, tgtLight, isInkDarkTheme());
     applyLightingLerp(1.0);
   }
 
@@ -4482,6 +4530,8 @@ export function createOfficeEngine3D(container, options = {}) {
       createdAt: nowMs,
       expiresAt: nowMs + duration,
       priority: bubble.priority ?? (style === "shout" ? 3 : style === "speech" ? 2 : 1),
+      cachedW: 0,
+      cachedH: 0,
     });
 
     // Update bubble DOM cleanly once when bubble changes (zero innerHTML churn per frame!)
@@ -4664,6 +4714,7 @@ export function createOfficeEngine3D(container, options = {}) {
       }
       townState.activeEvent = t.activeEvent || null;
       townState.lastClockTickMs = nowMs;
+      wallClock.update(townState.townHour);
       if (t.activeEvent?.kind === "harvest_fireworks" || t.activeEvent?.effect === "fireworks") {
         triggerFireworks();
       }
@@ -4717,7 +4768,10 @@ export function createOfficeEngine3D(container, options = {}) {
 
     switch (type) {
       case "npc_intent": {
-        if (Number.isFinite(data.townHour)) townState.townHour = data.townHour;
+        if (Number.isFinite(data.townHour)) {
+          townState.townHour = data.townHour;
+          wallClock.update(townState.townHour);
+        }
         if (Number.isFinite(data.townDay)) townState.townDay = data.townDay;
         if (data.dayPhase) townState.dayPhase = data.dayPhase;
         if (data.weather) townState.weather = data.weather;
@@ -4752,7 +4806,10 @@ export function createOfficeEngine3D(container, options = {}) {
       case "town_event": {
         townState.activeEvent = data.event || null;
         if (data.weather) townState.weather = data.weather;
-        if (Number.isFinite(data.townHour)) townState.townHour = data.townHour;
+        if (Number.isFinite(data.townHour)) {
+          townState.townHour = data.townHour;
+          wallClock.update(townState.townHour);
+        }
         if (Number.isFinite(data.townDay)) townState.townDay = data.townDay;
         if (data.dayPhase) townState.dayPhase = data.dayPhase;
         if (Number.isFinite(data.layoutSeed) && data.layoutSeed !== currentLayout.layoutSeed) {
@@ -5173,14 +5230,21 @@ export function createOfficeEngine3D(container, options = {}) {
       m.color.copy(curLight.beamColor);
       m.opacity = curLight.beamOp;
     }
-    for (const m of room.exteriorRefs.skylineMats) {
+    const nightMix = clamp(curLight.starAlpha, 0, 1);
+    for (let si = 0; si < room.exteriorRefs.skylineMats.length; si++) {
+      const m = room.exteriorRefs.skylineMats[si];
       if (room.exteriorRefs.view === "city" || room.exteriorRefs.view === "twilight_city") {
         m.color.copy(curLight.skylineColor);
         m.opacity = curLight.skylineOp;
         if ("emissiveIntensity" in m) m.emissiveIntensity = curLight.skylineWinEmissive;
+      } else if (room.exteriorRefs.view === "bamboo") {
+        const isFar = si % 2 === 1;
+        m.color
+          .copy(_cA.set(isFar ? "#a5bda5" : "#7d9c7d"))
+          .lerp(_cB.set(isFar ? "#12202d" : "#162a2a"), nightMix * 0.88);
+        m.opacity = lerp(isFar ? 0.44 : 0.62, isFar ? 0.56 : 0.72, nightMix);
       }
     }
-    const nightMix = clamp(curLight.starAlpha, 0, 1);
     if (room.exteriorRefs.parkMat) {
       room.exteriorRefs.parkMat.color.copy(_cA.set("#7ba07f")).lerp(_cB.set("#1c2e2c"), nightMix * 0.85);
     }
@@ -5567,7 +5631,7 @@ export function createOfficeEngine3D(container, options = {}) {
     townState.lastClockTickMs = nowMs;
 
     // 2. Smooth 5-phase lighting & wall clock
-    sampleLightingTarget(townState.townHour, townState.weather, currentLayout.theme.colors, tgtLight);
+    sampleLightingTarget(townState.townHour, townState.weather, currentLayout.theme.colors, tgtLight, isInkDarkTheme());
     applyLightingLerp(Math.min(1, dt * 3.6));
     clockAccum += dt;
     if (clockAccum >= 1.5) {
@@ -6011,9 +6075,22 @@ export function createOfficeEngine3D(container, options = {}) {
 
       const activeBubble = bubblesByActor.get(a.id);
       if (activeBubble && inView) {
-        a.dom.bubbleEl.style.visibility = "visible";
+        const bEl = a.dom.bubbleEl;
+        bEl.style.visibility = "visible";
+        if (!activeBubble.cachedH || !activeBubble.cachedW) {
+          const ow = bEl.offsetWidth;
+          const oh = bEl.offsetHeight;
+          if (ow > 0) activeBubble.cachedW = ow;
+          if (oh > 0) activeBubble.cachedH = oh;
+        }
         const badgeLift = (a.urgent || hasSideChoice || hasIdea) ? 38 : 10;
-        _bubbleAnchors.push({ actor: a, x: sx, y: sy - badgeLift });
+        _bubbleAnchors.push({
+          actor: a,
+          x: sx,
+          y: sy - badgeLift,
+          w: activeBubble.cachedW || 224,
+          h: activeBubble.cachedH || 76,
+        });
       } else if (a.dom.bubbleEl.style.visibility !== "hidden") {
         a.dom.bubbleEl.style.visibility = "hidden";
       }
@@ -6029,22 +6106,73 @@ export function createOfficeEngine3D(container, options = {}) {
     actorShadowInst.visible = shadowIdx > 0;
     if (shadowIdx > 0) actorShadowInst.instanceMatrix.needsUpdate = true;
 
-    // Greedy screen-space anti-overlap for simultaneous speech bubbles
+    // Pairwise screen-space anti-overlap for simultaneous multi-line speech bubbles
+    // Note: `.vega-o3d-bubble` uses `transform: translate(-50%, -100%)`, so `(x, y)` is bottom-center.
     if (_bubbleAnchors.length > 0) {
-      _bubbleAnchors.sort((a, b) => a.x - b.x);
-      for (let i = 1; i < _bubbleAnchors.length; i++) {
-        const prev = _bubbleAnchors[i - 1];
-        const cur = _bubbleAnchors[i];
-        if (Math.abs(cur.x - prev.x) < 208 && Math.abs(cur.y - prev.y) < 62) {
-          cur.y = prev.y - 68;
+      const GAP_X = 10;
+      const GAP_Y = 10;
+      const PAD_EDGE = 12;
+      const HUD_TOP_CLEAR = 58;
+      const HUD_BOT_CLEAR = 84;
+      // Place lowest anchors first so upper bubbles stack cleanly above them
+      _bubbleAnchors.sort((a, b) => (b.y - a.y) || (a.x - b.x));
+      const overlapsAny = (candX, candY, candW, candH, count) => {
+        for (let j = 0; j < count; j++) {
+          const p = _bubbleAnchors[j];
+          const horiz = Math.abs(candX - p.x) < (candW + p.w) * 0.5 + GAP_X;
+          if (!horiz) continue;
+          const vert = candY > p.y - p.h - GAP_Y && candY - candH < p.y + GAP_Y;
+          if (vert) return p;
         }
-      }
+        return null;
+      };
       for (let i = 0; i < _bubbleAnchors.length; i++) {
-        const ba = _bubbleAnchors[i];
-        const cx = clamp(ba.x, 118, Math.max(118, viewportW - 118));
-        const cy = clamp(ba.y, 76, Math.max(76, viewportH - 32));
-        ba.actor.dom.bubbleEl.style.left = `${cx.toFixed(1)}px`;
-        ba.actor.dom.bubbleEl.style.top = `${cy.toFixed(1)}px`;
+        const cur = _bubbleAnchors[i];
+        const halfW = cur.w * 0.5;
+        const minX = PAD_EDGE + halfW;
+        const maxX = Math.max(minX, viewportW - PAD_EDGE - halfW);
+        const minY = HUD_TOP_CLEAR + cur.h;
+        const maxY = Math.max(minY, viewportH - HUD_BOT_CLEAR);
+        cur.x = clamp(cur.x, minX, maxX);
+        cur.y = clamp(cur.y, minY, maxY);
+
+        let guard = 0;
+        let hit = overlapsAny(cur.x, cur.y, cur.w, cur.h, i);
+        while (hit && guard++ < 12) {
+          const liftY = hit.y - hit.h - GAP_Y;
+          if (liftY >= minY) {
+            cur.y = liftY;
+          } else {
+            // Vertical headroom reached top HUD — try shifting horizontally left or right beside blocker
+            const leftX = hit.x - (hit.w + cur.w) * 0.5 - GAP_X;
+            const rightX = hit.x + (hit.w + cur.w) * 0.5 + GAP_X;
+            const preferLeft = cur.x <= hit.x || rightX > maxX;
+            const firstX = preferLeft ? leftX : rightX;
+            const secondX = preferLeft ? rightX : leftX;
+            if (firstX >= minX && firstX <= maxX && !overlapsAny(firstX, cur.y, cur.w, cur.h, i)) {
+              cur.x = firstX;
+              break;
+            }
+            if (secondX >= minX && secondX <= maxX && !overlapsAny(secondX, cur.y, cur.w, cur.h, i)) {
+              cur.x = secondX;
+              break;
+            }
+            // Fall back to shifting left/right even if needing one more vertical pass
+            if (firstX >= minX && firstX <= maxX) {
+              cur.x = firstX;
+            } else if (secondX >= minX && secondX <= maxX) {
+              cur.x = secondX;
+            } else {
+              cur.y = minY;
+              break;
+            }
+          }
+          hit = overlapsAny(cur.x, cur.y, cur.w, cur.h, i);
+        }
+        cur.x = clamp(cur.x, minX, maxX);
+        cur.y = clamp(cur.y, minY, maxY);
+        cur.actor.dom.bubbleEl.style.left = `${cur.x.toFixed(1)}px`;
+        cur.actor.dom.bubbleEl.style.top = `${cur.y.toFixed(1)}px`;
       }
     }
 
@@ -6173,7 +6301,14 @@ export function createOfficeEngine3D(container, options = {}) {
 
   let themeObserver = null;
   if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.documentElement) {
-    themeObserver = new MutationObserver(() => updateOverlayTone());
+    themeObserver = new MutationObserver(() => {
+      updateOverlayTone();
+      sampleLightingTarget(townState.townHour, townState.weather, currentLayout.theme.colors, tgtLight, isInkDarkTheme());
+      applyLightingLerp(1.0);
+      if (!paused && !destroyed && room) {
+        try { renderer.render(scene, camera); } catch {}
+      }
+    });
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   }
 

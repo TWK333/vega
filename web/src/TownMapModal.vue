@@ -184,6 +184,11 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
       </header>
 
       <div class="map-modal-stage">
+        <div class="map-loading-veil" :class="{ 'is-star': kind === 'star' }" role="status" aria-live="polite">
+          <span class="spinner" aria-hidden="true"></span>
+          <span>{{ kind === "star" ? "正在绘制磨砂白板 · 群星星图…" : "正在展开玻璃战略室 · 疆域图…" }}</span>
+        </div>
+
         <template v-if="territoryMounted">
           <div v-show="kind === 'territory'" class="map-pane">
             <GroupTerritoryMap
@@ -414,13 +419,44 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   flex: 1;
   min-width: 0;
   min-height: 0;
+  background: #edf1f7;
+}
+[data-town-theme="dark"] .map-modal-stage {
+  background: #0e1424;
+}
+.town-map-modal.is-star .map-modal-stage {
+  background: #070b16;
+}
+.map-loading-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: #525b6d;
+  font-size: 13px;
+  font-weight: 500;
+  pointer-events: none;
+}
+[data-town-theme="dark"] .map-loading-veil,
+.map-loading-veil.is-star {
+  color: #9aa6c4;
 }
 .map-pane {
+  position: relative;
+  z-index: 1;
   display: flex;
   flex-direction: column;
   flex: 1;
   min-width: 0;
   min-height: 0;
+}
+/* Deduplicate inner map search/fullscreen/close buttons already hosted in the modal glass header */
+.map-pane :deep(.hud-actions),
+.map-pane :deep(.star-hud-actions) {
+  display: none !important;
 }
 @media (max-width: 767px) {
   .town-map-backdrop {

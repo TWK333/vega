@@ -683,7 +683,7 @@ async function mountOfficeEngine(targetStyle) {
       engine.setFocusedNpcId(selectedNpcId.value);
     }
     engine.resize();
-    if (!props.active) {
+    if (!props.active || activeModal.value === "map") {
       engine.pause();
     }
   } catch (e) {
@@ -949,16 +949,21 @@ watch(
   },
 );
 
-watch(() => props.active, (isActive) => {
-  if (!engine) return;
-  if (isActive) {
-    engine.resume();
-    void reportViewport(engine.getViewportSummary());
-  } else {
-    engine.pause();
-    void reportViewport({ hidden: true, mode: "town" });
-  }
-});
+watch(
+  [() => props.active, () => activeModal.value === "map"],
+  ([isActive, mapOpen]) => {
+    if (!engine) return;
+    if (isActive && !mapOpen) {
+      engine.resume();
+      void reportViewport(engine.getViewportSummary());
+    } else {
+      engine.pause();
+      if (!isActive) {
+        void reportViewport({ hidden: true, mode: "town" });
+      }
+    }
+  },
+);
 
 function closePopoversOnOutside(e) {
   if (!alertPopoverOpen.value && !settingsPopoverOpen.value) return;

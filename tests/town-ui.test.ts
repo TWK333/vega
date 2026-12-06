@@ -282,8 +282,16 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   assert.match(mapModal, /defineVaporAsyncComponent\(\(\) => import\("\.\/GroupStarMap\.vue"\)\)/);
   assert.match(mapModal, /玻璃战略室 · 疆域图/);
   assert.match(mapModal, /磨砂白板 · 群星星图/);
+  assert.match(mapModal, /map-loading-veil/, "TownMapModal must show loading veil while async maps mount");
+  assert.match(mapModal, /:deep\(\.hud-actions\)/, "TownMapModal must hide duplicate inner territory toolbar controls");
+  assert.match(mapModal, /:deep\(\.star-hud-actions\)/, "TownMapModal must hide duplicate inner star map toolbar controls");
   assert.match(mapModal, /@select-task=/);
   assert.match(mapModal, /@select-bot=/);
+
+  const engine3d = readFileSync("web/src/office-engine-3d.js", "utf8");
+  assert.match(engine3d, /clockApi\.update\(10\.5\);/, "3D wall clock canvas must render initial face before first RAF interval");
+  assert.match(engine3d, /sampleLightingTarget\(townHour, weather, themeColors, out, darkUi = false\)/, "3D lighting must accept ink-dark darkUi flag");
+  assert.match(engine3d, /const overlapsAny = \(/, "3D speech bubbles must run pairwise multi-line anti-overlap");
 
   const drawer = readFileSync("web/src/TownNpcDrawer.vue", "utf8");
   assert.match(drawer, /EmployeeChat/);
