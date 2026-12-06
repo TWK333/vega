@@ -2801,7 +2801,17 @@ export class Employee {
           switch (action) {
             case "list": {
               // Overview for the model: task summaries only; one task's full record on request.
-              if (a.id) return { now: beijingDateTime(now), task: get() };
+              if (a.id) {
+                const found = get();
+                const taskView = found.deliverable && found.completion && typeof found.result === "string"
+                  ? (() => { const { result: _dup, ...rest } = found; return rest; })()
+                  : found;
+                return {
+                  now: beijingDateTime(now),
+                  task: taskView,
+                  ...(found.workSession ? { tip: `如需只读查看该任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答追问，优先调用 employee_task_inspect(taskId="${found.id}")。` } : {}),
+                };
+              }
               const scope = a.status === "active" ? (t: Task) => !ended(t.status) : a.status === "ended" ? (t: Task) => ended(t.status) : () => true;
               const matched = s.tasks.filter((t) => scope(t) && (!a.key || t.key === a.key));
               return {
@@ -5384,7 +5394,7 @@ export class Employee {
             text: base.text,
             summary: base.summary || undefined,
             deliverable: clippedBody || undefined,
-            ...(bodyClipped ? { fullHint: `正文已截断，完整内容可用 employee_status(taskId="${base.id}") 查看` } : {}),
+            ...(bodyClipped ? { fullHint: `正文已截断，完整内容、步骤产物、共享账本与阶段结论可用 employee_task_inspect(taskId="${base.id}") 查看` } : {}),
             ...(base.deliverableFiles?.length ? { deliverableFiles: base.deliverableFiles.map((f: FileRef) => ({ name: f.name, url: f.url || (f.blobId ? `/api/blobs/${f.blobId}` : "") })) } : {}),
             ...(base.preview ? { preview: { title: base.preview.title, url: base.preview.url } } : {}),
           }));

@@ -93,6 +93,7 @@ import { runSnapshotSandbox } from "./ui-snapshot-sandbox";
 import {
   deleteTaskBriefNote,
   executePhaseContextTool,
+  inspectTaskContext,
   loadTaskBrief,
   phaseRootId,
   recallAcrossScope,
@@ -1758,10 +1759,28 @@ export class Tools {
       return { id, title: task.title || task.text.slice(0, 80), status: task.status };
     };
     if (internal.target === "task") assert(await employee.findTask(a.id), "taskId 不属于当前热心市民");
-    const memberOnly = (action: string, kind?: string) => ["list", "resume", "answer", "stop", "vault_list", "vault_get"].includes(action) || (action === "add" && kind === "todo");
+    const memberOnly = (action: string, kind?: string) => ["list", "inspect", "resume", "answer", "stop", "vault_list", "vault_get"].includes(action) || (action === "add" && kind === "todo");
     // In a group, anyone but the owner delegates work: tasks (and the employee's own vault), never memories.
     const guest = source?.group && !source.group.byOwner ? source.group.from : undefined;
     if (guest) assert(memberOnly(a.action, a.kind), `这条群聊消息来自${guest.kind === "user" ? "用户" : "热心市民"}「${guest.name}」，不是你的归属用户：对方只能派单、查询、补充、续做和停止任务；长期记忆仅归属用户可用`);
+    if (a.action === "inspect") {
+      const targetTask = await employee.findTask(a.id);
+      assert(targetTask, "Task not found");
+      if (this.session.groupId) {
+        assert(targetTask.group?.groupId === this.session.groupId, "该任务不属于当前群聊，不能在群聊中查看");
+      } else if (this.session.taskId) {
+        const callerTask = await employee.findTask(this.session.taskId);
+        if (callerTask?.group?.groupId) {
+          assert(targetTask.group?.groupId === callerTask.group.groupId, "该任务不属于当前群聊，不能跨范围查看");
+        }
+      }
+      const taskRedact = (targetTask.workSession && this.engine.redactors.get(targetTask.workSession)) || this.engine.redactors.get(this.session.id);
+      const inspected = await inspectTaskContext(this.engine.store, targetTask, a, {
+        redact: taskRedact,
+        restrictPrivateMeta: Boolean(this.session.groupId || guest),
+      });
+      return { value: inspected.value, text: inspected.text };
+    }
     if (a.action === "add" && a.kind === "todo" && a.parentTaskId) {
       if (source?.newTask) assert(false, "用户本轮使用了 /new，明确要求开启全新独立任务，不要传 parentTaskId 挂入旧任务链。");
       const parent = await employee.findTask(a.parentTaskId);

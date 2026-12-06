@@ -68,6 +68,9 @@ test("every public tool maps onto the unchanged internal executor arguments", ()
     ["employee_status", { taskId: "t1" }, { action: "list", id: "t1" }],
     ["employee_status", { dedupeKey: "tapd:1", status: "active" }, { action: "list", key: "tapd:1", status: "active" }],
     ["employee_status", { status: "all" }, { action: "list" }],
+    ["employee_task_inspect", { taskId: "t1" }, { action: "inspect", id: "t1" }, chat],
+    ["employee_task_inspect", { taskId: "t1", section: "search", query: "timeout" }, { action: "inspect", id: "t1", section: "search", query: "timeout" }, chat],
+    ["employee_task_inspect", { taskId: "t1", section: "phases", phaseSession: "ps-1", phaseView: "evidence", offset: 0, limit: 2000 }, { action: "inspect", id: "t1", section: "phases", phaseSession: "ps-1", phaseView: "evidence", offset: 0, limit: 2000 }, task],
     ["employee_task_create", { instructions: "x", title: "明确标题", profile: "编码" }, { action: "add", kind: "todo", text: "x", title: "明确标题", profile: "编码" }],
     ["employee_task_create", { instructions: "x", chainTitle: "统一需求名" }, { action: "add", kind: "todo", text: "x", chainTitle: "统一需求名" }],
     ["employee_task_manage", { taskId: "t1", request: { command: "update", instructions: "new", title: "更新标题", profile: "轻量化", delayMinutes: 5 } }, { action: "update", id: "t1", text: "new", title: "更新标题", profile: "轻量化", nextCheckInMinutes: 5 }],
@@ -175,11 +178,11 @@ test("visible tools and branches follow session, scene and permission like the o
   assert(!commands({ kind: "normal" }, "employee_task_manage").includes("resume"), "resume/answer/stop are chat-only");
   assert(commands(chat, "employee_task_manage").includes("stop"));
   assert(names(chat).includes("memory_propose"), "owner chat exposes memory_propose");
-  assert.deepEqual(names({ kind: "chat", member: true }), ["employee_status", "employee_task_create", "employee_task_manage", "vault_get", "vault_list"]);
+  assert.deepEqual(names({ kind: "chat", member: true }), ["employee_status", "employee_task_create", "employee_task_inspect", "employee_task_manage", "vault_get", "vault_list"]);
   assert(!names({ kind: "chat", member: true }).includes("memory_propose"), "group guest has no memory tools");
   assert(!/update|set_instructions|set_profile|reschedule|cancel/.test(commands({ kind: "chat", member: true }, "employee_task_manage")));
   const main = names({ kind: "task" });
-  assert.deepEqual(main, ["employee_status", "employee_task_create", "memory_manage", "memory_propose", "memory_search", "task_ask_user", "task_complete", "task_progress", "task_request_approval", "task_reschedule", "task_wait", "vault_get", "vault_list"]);
+  assert.deepEqual(main, ["employee_status", "employee_task_create", "employee_task_inspect", "memory_manage", "memory_propose", "memory_search", "task_ask_user", "task_complete", "task_progress", "task_request_approval", "task_reschedule", "task_wait", "vault_get", "vault_list"]);
   const computer = names({ kind: "task", computer: true });
   assert(!computer.includes("task_relay_computer") && !computer.includes("task_complete") && !main.includes("task_relay_computer"));
   assert(!main.includes("employee_duty_create") && !main.includes("employee_duty_manage"));

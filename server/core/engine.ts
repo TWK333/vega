@@ -24,7 +24,7 @@ import { EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, 
 import { buildCodeCheckpointLedger, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isChromeNetworkErrorOutcome, isLoginBlockedPhase, phaseReceiptNext, specialistSystemPrompt, UI_POLISH_TOOLS, type PhaseRole } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
-import { buildPhaseContextBrief, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND } from "./phase-context";
+import { buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND } from "./phase-context";
 import { isReadOnlyShellProbe } from "./shell-policy";
 import { SUBAGENT_GUIDE, CHILD_DYNAMIC_TAIL, isAgentTool, formatAgentHandoff, inheritView, withoutOpenTail, reserveAgent, beginAgent, finishAgent, interruptAgent, cancelSessionAgents, resumeSessionAgents, takeReadyAgents, hasPendingAgents, awaitPendingAgents, waitUntilAgentReady, backgroundAgentResult, runningAgents, type AgentChild } from "./spawn-agent";
 import { BASH_YIELD_SECS, awaitAnyPendingBash, awaitPendingBash, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, pendingBashFinished, setBashSessionActiveCheck, takeFinishedBashAll, waitBashReady } from "./bash-jobs";
@@ -2202,9 +2202,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       const MAX_CONTEXT_RECOVERIES = 16;
       const effortGovernor = rtState.effortGovernor;
       const worker = workspaceOwner = session.employeeId ? await this.employeeFor(session) : undefined;
-      const employee = worker
-        ? (!session.phaseRole && !session.taskId ? await worker.state({ runs: false }) : await worker.profile())
-        : undefined;
+      const employee = worker ? await worker.profile() : undefined;
       // Recall by the last three user turns so a short follow-up ("好的，继续") still carries its topic.
       const recentAsk = async () => (await this.store.sharedMessages(key)).rows.filter((message) => message.role === "user").slice(-3)
         .flatMap((message) => [message.text, message.quote?.text]).filter(Boolean).join("\n");
@@ -2221,21 +2219,6 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       };
       queueReinforceMemory(memoryQuery);
       let soulObservedSeq: number | undefined;
-      const employeeTasks: Task[] = employee && "tasks" in employee && Array.isArray(employee.tasks) ? employee.tasks : [];
-      const activeTasks = !session.phaseRole && employee && !session.taskId
-        ? employeeTasks.filter((task) => !ended(task.status)).slice(-20).map(taskSummary)
-        : [];
-      const recentDone = !session.phaseRole && employee && !session.taskId
-        ? employeeTasks.filter((task) => task.status === "done" && canChainFrom(task)).slice(-5).map(taskSummary)
-        : [];
-      const followUpDigest = recentDone.length
-        ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify(recentDone)}\n已完成任务不可 resume 重启；若用户基于其交付继续或修改，请调用 employee_task_create(parentTaskId=<原任务ID>, relation="follow_up")，不要对 done 任务使用 resume。\n`
-        : "";
-      const taskDigest = !session.phaseRole && employee && !session.taskId
-        ? followUpDigest + scheduleDigest(employeeTasks) + (activeTasks.length
-          ? `\n[当前活跃任务摘要] ${JSON.stringify(activeTasks)}\n先结合用户意图和任务候选判断是否调整原目标；只有新的独立需求才 employee_task_create（建议带 dedupeKey）。摘要不够时用 employee_status 查看完整字段、计划和结果。\n`
-          : `\n[当前活跃任务摘要] 无活跃任务；若接续已完成任务或重做已取消/取消后封存的任务，必须传 parentTaskId 在原任务链内新建后续或重做分支（不要脱离任务链建孤立任务），全新独立需求才直接 employee_task_create。\n`)
-        : "";
       const hadFrozenSystem = Boolean(session.frozenSystem);
       // One-time versioned prefix upgrade for legacy sessions; agentChild inherits parent's exact prefix verbatim.
       const needsFrozenUpgrade =
@@ -2445,12 +2428,59 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             const focusedChainable = !!focusedTask && canChainFrom(focusedTask);
             const matchText = groupId ? groupMessage?.text || "" : [latestChat?.text, latestChat?.quote?.text].filter(Boolean).join("\n");
             matched = matchScope && latestChat && !focusedTaskId && !topicTaskId && !explicitRefs.length ? relatedTasks(matchScope, matchText) : [];
-            // shortcut: 最多注入20条匹配摘要；更多时按任务ID缩小范围，不按截断结果猜唯一任务。
-            const matchedTasks = matched.length ? `\n[按标识匹配的任务候选] ${JSON.stringify({ total: matched.length, truncated: matched.length > 20, tasks: matched.slice(-20).map((task) => ({ ...taskSummary(task), ...(task.status === "done" ? { chainable: canChainFrom(task) } : {}) })) })}\n匹配仅供定位，不代表授权或目标相同；比较原目标、用户最新意图与任务详情。已完成（done）任务已冻结禁止 resume，需接续时用 employee_task_create(parentTaskId=..., relation="follow_up")；已取消（cancelled）或取消/失败后封存（sealed）的任务不可原地 resume，若用户要求继续/重做，用 employee_task_create(parentTaskId=..., relation="retry") 在同一任务链下开分支重做（严禁脱离任务链另建孤立任务）；已停止/失败/未完成任务允许 resume 原地继续（除非用户明确指明新任务）。多个候选仍不能区分或列表被截断时先问用户或按任务ID查询。纯粹询问状态不自动执行，不绕过审批或用户停止。\n` : "";
-            const multiRefTasks = explicitRefs.length > 1
-              ? `\n[本次显式引用的多个任务] ${JSON.stringify(explicitRefs.map((ref) => { const found = matchScope?.find((t) => t.id === ref.id); return found ? { ...taskSummary(found), ...(ref.intent ? { intent: ref.intent } : {}) } : { id: ref.id, title: ref.title, status: ref.status || "unavailable", ...(ref.intent ? { intent: ref.intent } : {}) }; }))}\n用户显式引用了以上任务；先结合问题判断意图，禁止对 done/cancelled/sealed 任务调用 resume；接续已完成任务用 follow_up，重做已取消或取消后封存的任务用 relation="retry" 在原任务链内新建分支。\n`
+            const scopedTasks = matchScope || [];
+            const activeTasks = !session.phaseRole && employee && !session.taskId
+              ? scopedTasks.filter((task) => !ended(task.status)).slice(-20).map(taskSummary)
+              : [];
+            const recentDone = !session.phaseRole && employee && !session.taskId
+              ? [...scopedTasks]
+                  .filter((task) => task.status === "done" && canChainFrom(task))
+                  .sort((a, b) => (a.finishedAt || a.createdAt || 0) - (b.finishedAt || b.createdAt || 0))
+                  .slice(-5)
+                  .map(taskSummary)
+              : [];
+            const followUpDigest = recentDone.length
+              ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify(recentDone)}\n已完成任务不可 resume 重启，不要对 done 任务使用 resume。若用户是在追问已完成任务的结果、原因、细节或要求基于已有产物做解释/总结/改写/提炼，请优先直接回答或先调用 employee_task_inspect(taskId=<原任务ID>) 只读查证后直接作答，不要新建任务；仅当确实需要新的修改、补充执行或原任务未覆盖的新现场数据时，才调用 employee_task_create(parentTaskId=<原任务ID>, relation="follow_up") 建链。\n`
               : "";
-            const taskIndex = employeeState ? "\n当前任务索引（内容已节选；完整内容、进度和结果用employee_status传taskId查看）：" + JSON.stringify(employeeState.tasks.slice(-30).map((task) => ({ id: task.id, text: [...task.text].slice(0, 120).join(""), status: task.status, ...(task.status === "sealed" && task.sealedFrom ? { sealedFrom: task.sealedFrom } : {}), ...(task.chainId ? { chainId: task.chainId, chainSeq: task.chainSeq } : {}), ...(task.chainTitle ? { chainTitle: task.chainTitle } : {}), ...(task.parentId ? { parentId: task.parentId } : {}), ...(task.key ? { dedupeKey: task.key } : {}) }))) : "";
+            const taskDigest = !session.phaseRole && employee && !session.taskId
+              ? followUpDigest + scheduleDigest(scopedTasks) + (activeTasks.length
+                ? `\n[当前活跃任务摘要] ${JSON.stringify(activeTasks)}\n先结合用户意图和任务候选判断是否可直接回答或调整原目标；只有确实需要新执行的独立需求才 employee_task_create（建议带 dedupeKey）。追问旧任务细节优先用 employee_task_inspect，核对状态/列表用 employee_status。\n`
+                : `\n[当前活跃任务摘要] 无活跃任务；追问已完成任务结果时直接回答或先用 employee_task_inspect 只读查证，不要新建任务。确需基于已完成任务继续修改或重做已取消/取消后封存的任务时，必须传 parentTaskId 在原任务链内新建后续或重做分支（不要脱离任务链建孤立任务）；全新独立需求才直接 employee_task_create。\n`)
+              : "";
+            let recentDeliveredDone: Task | undefined;
+            if (!focusedTaskId && !latestChat?.quote && !explicitRefs.length && !latestChat?.newTask && scopedTasks.length) {
+              let recentDeliveryId: string | undefined;
+              if (groupId && sourceGroup && groupMessage?.seq) {
+                const recentGroupMsgs = (await this.store.messagePage(sourceGroup.session, { before: groupMessage.seq, limit: 6 }).catch(() => ({ messages: [] as Message[] }))).messages;
+                const hit = [...recentGroupMsgs].reverse().find(
+                  (m) => m.delivery && m.author?.kind === "employee" && m.author.id === worker?.employeeId && m.tasks?.length === 1,
+                );
+                recentDeliveryId = hit?.tasks?.[0]?.id;
+              } else if (!groupId) {
+                const priorMsgs = canonicalView
+                  .filter((m) => m.runtime !== "dynamic" && m.seq !== latestChat?.seq)
+                  .slice(-6);
+                const hit = [...priorMsgs].reverse().find((m) => m.delivery && m.tasks?.length === 1);
+                recentDeliveryId = hit?.tasks?.[0]?.id;
+              }
+              if (recentDeliveryId) {
+                const candidate = scopedTasks.find((t) => t.id === recentDeliveryId);
+                if (candidate?.status === "done") recentDeliveredDone = candidate;
+              }
+            }
+            const hotDeliveryContext = latestChat?.newTask
+              ? ""
+              : focusedTask?.status === "done"
+                ? formatHotDeliveryContext(focusedTask, "focused", redact)
+                : recentDeliveredDone
+                  ? formatHotDeliveryContext(recentDeliveredDone, "recent_delivery", redact)
+                  : "";
+            // shortcut: 最多注入20条匹配摘要；更多时按任务ID缩小范围，不按截断结果猜唯一任务。
+            const matchedTasks = matched.length ? `\n[按标识匹配的任务候选] ${JSON.stringify({ total: matched.length, truncated: matched.length > 20, tasks: matched.slice(-20).map((task) => ({ ...taskSummary(task), ...(task.status === "done" ? { chainable: canChainFrom(task) } : {}) })) })}\n匹配仅供定位，不代表授权或目标相同；比较原目标、用户最新意图与任务详情。已完成（done）任务已冻结禁止 resume；若用户是在追问该任务结果/细节或要求基于已有产物做解释/总结/改写，先调用 employee_task_inspect 只读查证后直接回答，不要新建任务；仅确需新修改、补充执行或新现场数据时才用 employee_task_create(parentTaskId=..., relation="follow_up")；已取消（cancelled）或取消/失败后封存（sealed）的任务不可原地 resume，若用户要求继续/重做，用 employee_task_create(parentTaskId=..., relation="retry") 在同一任务链下开分支重做（严禁脱离任务链另建孤立任务）；已停止/失败/未完成任务允许 resume 原地继续（除非用户明确指明新任务）。多个候选仍不能区分或列表被截断时先问用户或按任务ID查询。纯粹询问状态或追问已有结果时不自动执行，不绕过审批或用户停止。\n` : "";
+            const multiRefTasks = explicitRefs.length > 1
+              ? `\n[本次显式引用的多个任务] ${JSON.stringify(explicitRefs.map((ref) => { const found = matchScope?.find((t) => t.id === ref.id); return found ? { ...taskSummary(found), ...(ref.intent ? { intent: ref.intent } : {}) } : { id: ref.id, title: ref.title, status: ref.status || "unavailable", ...(ref.intent ? { intent: ref.intent } : {}) }; }))}\n用户显式引用了以上任务；先结合问题判断意图，禁止对 done/cancelled/sealed 任务调用 resume；若用户只是对比、汇总或追问这些任务的结果，先调用 employee_task_inspect 只读查阅后直接作答，不要新建任务；确需新修改或延伸执行时，接续已完成任务用 follow_up，重做已取消或取消后封存的任务用 relation="retry" 在原任务链内新建分支。\n`
+              : "";
+            const taskIndex = employeeState ? "\n当前任务索引（内容已节选；完整交付物、步骤产物、共享账本和执行过程用 employee_task_inspect(taskId=...) 只读查看，总览/状态用 employee_status）：" + JSON.stringify(scopedTasks.slice(-30).map((task) => ({ id: task.id, text: [...task.text].slice(0, 120).join(""), status: task.status, ...(task.status === "sealed" && task.sealedFrom ? { sealedFrom: task.sealedFrom } : {}), ...(task.chainId ? { chainId: task.chainId, chainSeq: task.chainSeq } : {}), ...(task.chainTitle ? { chainTitle: task.chainTitle } : {}), ...(task.parentId ? { parentId: task.parentId } : {}), ...(task.key ? { dedupeKey: task.key } : {}) }))) : "";
             const focusedChainList = focusedTask?.chainId && matchScope
               ? sortChainTasks(matchScope.filter((t) => t.chainId === focusedTask.chainId))
               : [];
@@ -2469,7 +2499,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             };
             let focusedGuidance = "";
             if (focusedTask) {
-              if (focusedTask.status === "done") focusedGuidance = `该任务已完成并冻结，严禁调用 resume；若用户要求修改、补充或继续延伸，必须调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="follow_up") 在任务链下新建后续任务${focusedChainable ? "" : "（若为职责任务则不可建链）"}。`;
+              if (focusedTask.status === "done") focusedGuidance = `该任务已完成并冻结，严禁调用 resume。若用户只是在追问结果细节、原因、改动内容或要求对已有产物做解释/总结/改写/提炼（即使引用标签带有 follow_up 亦以用户实际问题为准），请先依据下方交付内容或调用 employee_task_inspect(taskId="${focusedTask.id}") 只读查阅后直接回答，不要新建任务；仅当用户明确要求在此基础上做新的修改、补充执行、重新查证新现场或产出新交付物时，才调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="follow_up") 在任务链下新建后续任务${focusedChainable ? "" : "（若为职责任务则不可建链）"}。`;
               else if (focusedTask.status === "cancelled") focusedGuidance = `该任务已取消，不可原地 resume；若用户要求重新做，调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开分支重做。`;
               else if (focusedTask.status === "sealed") {
                 const ancestor = findNearestNonSealedAncestor(focusedTask);
@@ -2481,7 +2511,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               }
               else if (focusedTask.status === "failed") focusedGuidance = `该任务已失败，默认允许调用 employee_task_manage(resume) 原地继续，或调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开分支重做。`;
               else if (focusedTask.status === "stopped") focusedGuidance = `该任务已停止，默认允许调用 employee_task_manage(resume) 原地继续，除非用户明确指明开新任务或新分支。`;
-              else focusedGuidance = `该任务尚未完结，需要调整或补充时优先用 employee_task_manage(resume) 原地处理；纯粹询问状态不自动执行。`;
+              else focusedGuidance = `该任务尚未完结，需要调整或补充时优先用 employee_task_manage(resume) 原地处理；纯粹询问状态或追问已有结果时不自动执行。`;
             }
             const focusedChainNodes = focusedChainList.slice(-8).map((t) => ({
               id: t.id,
@@ -2496,8 +2526,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             const focusLabel = topicTask ? "[本次话题关联群任务]" : singleRef ? "[本次 # 显式引用任务]" : "[本次引用关联任务]";
             const focusKind = topicTask ? "话题" : singleRef ? "显式引用" : "引用消息";
             const taskContext = focusedTaskId
-              ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...taskSummary(focusedTask), ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([taskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问、补充、接续还是停止；纯粹询问状态不自动执行。${focusedGuidance} 关联任务不存在或不可访问时如实说明，不用相似任务替代；需要详情或用户明确要求其他任务时用 employee_status 查询。\n`
-              : multiRefTasks + matchedTasks + taskIndex + (employee && !session.taskId ? taskDigest : "") + (!session.groupId && latestChat?.quote ? "\n[引用消息未唯一关联任务] 只能根据本次消息和上下文寻找；多个候选仍无法确定时先向用户澄清。\n" : "");
+              ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...taskSummary(focusedTask), ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([taskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问/追问已有结果、补充、接续还是停止；纯粹询问状态或追问已有结果时直接作答（细节不足先用 employee_task_inspect 只读查证），不自动新建任务。${focusedGuidance} 关联任务不存在或不可访问时如实说明，不用相似任务替代；需要详情优先用 employee_task_inspect，需要其他任务列表用 employee_status 查询。\n` + hotDeliveryContext
+              : multiRefTasks + matchedTasks + hotDeliveryContext + taskIndex + (employee && !session.taskId ? taskDigest : "") + (!session.groupId && latestChat?.quote ? "\n[引用消息未唯一关联任务] 只能根据本次消息和上下文寻找；多个候选仍无法确定时先向用户澄清。\n" : "");
             const supplement = session.localAgent && session.clientId ? this.localAgents.active(session.ownerId, session.clientId)?.supplement : "";
             const executionNodes = formatExecutionNodesPrompt(session, this.localAgents, { guest: Boolean(await tools.guestRequest()) });
             const nativePlacement = latestChat?.chatClientId && !groupId
@@ -4846,7 +4876,7 @@ const BASH_INTERPRETER_RE = /(?:^|[;&|(\r\n])[ \t]*(?:env[ \t]+)?(?:node|python3
 const CLOSEOUT_PREFIX = new Set(["task_progress", "memory_propose"]);
 const isPhaseName = (name: string) => name === "code_agent" || name === "browser_agent" || name === "ui_polish_agent";
 const isPhaseParallelSafe = (name: string) =>
-  ["read", "polaris", "workspace_probe", "context_budget", "recall", "search_context", "phase_context", "acp_status", "task_progress", "memory_search", "vault_list"].includes(name);
+  ["read", "polaris", "workspace_probe", "context_budget", "recall", "search_context", "phase_context", "employee_task_inspect", "acp_status", "task_progress", "memory_search", "vault_list"].includes(name);
 const isWorkspaceTool = (name: string) => ["bash", "write", "edit", "bash_poll"].includes(name);
 const isBrowserOrUiTool = (name: string) => CHROME_TOOLS.has(name) || UI_POLISH_TOOLS.has(name);
 const barrier = (name: string) =>
@@ -4862,6 +4892,7 @@ const barrier = (name: string) =>
     "task_progress",
     "task_brief",
     "phase_context",
+    "employee_task_inspect",
     "memory_search",
     "vault_list",
     "context_budget",

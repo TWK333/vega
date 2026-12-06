@@ -130,13 +130,32 @@ export function employeeTools(ctx: ToolContext): Tool[] {
   const out: Tool[] = [];
   const task = ctx.kind === "task";
   out.push(tool("employee_status",
-    "查看当前热心市民的总览：现在时间（北京时间）、工作原则、任务摘要（每条 id、status、dedupeKey、内容和结果节选、创建/计划/结束时间，最近 50 条，taskCount 是匹配总数）、最近运行、相关记忆和待确认记忆、可用场景。沟通会话系统提示已含活跃任务摘要，新派单不必先调本工具。续做、停止或修改前用它核对 taskId，或要看某条完整内容、计划、进度和结果时传 taskId。派单不必先查重：带 dedupeKey 的 employee_task_create 会自动去重。查记忆细节用 memory_search。",
+    "查看当前热心市民的总览：现在时间（北京时间）、工作原则、任务摘要（每条 id、status、dedupeKey、内容和结果节选、创建/计划/结束时间，最近 50 条，taskCount 是匹配总数）、最近运行、相关记忆和待确认记忆、可用场景。沟通会话系统提示已含活跃与近期已完成任务摘要，全新独立需求派单不必先调本工具；要查看某条任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答用户追问时，优先用 employee_task_inspect(taskId=...)。续做、停止或修改前可用本工具核对 taskId。派单不必先查重：带 dedupeKey 的 employee_task_create 会自动去重。查记忆细节用 memory_search。",
     { taskId: str("只看这条任务的完整记录（任务 ID）；省略返回总览", { minLength: 1 }),
       dedupeKey: str("只列这个 dedupeKey 的任务", { minLength: 1, maxLength: 200 }),
       status: str("任务过滤：all（默认）全部、active 未收尾、ended 已收尾（完成、失败、停止、取消、封存）", { enum: ["all", "active", "ended"] }),
       memoryQuery: str("只影响返回的相关记忆：按这个关键词挑最相关的 30 条；省略为不按关键词", { maxLength: 2000 }) }));
+  if (ctx.kind === "chat" || (task && !ctx.computer)) {
+    out.push(tool("employee_task_inspect",
+      "只读查看指定任务的完整交付正文、验证证据、步骤产物、任务共享账本（task_brief）、阶段专家结论（code_agent/browser_agent/ui_polish_agent）与执行会话记录。用户追问前序任务的结果、原因、细节、改动文件、报错原文或要求基于已有产物做总结/提炼/改写/对比时，先调用本工具只读查证并直接回答，不要新建任务；只有确认原任务未覆盖或需要新操作/新现场数据时，才调用 employee_task_create。",
+      {
+        taskId,
+        section: str(
+          "查看板块：overview（默认，返回目标、完整/首段交付正文、验证证据、步骤产物目录、共享账本与阶段专家摘要）、deliverable（按 offset/limit 分段续读完整交付正文）、evidence（完整验证证据与大纲复核）、step_output（读指定 step 或全部步骤产物全文）、brief（读任务共享账本 task_brief 全文）、phases（列出全部阶段专家结论与改文件/校验/页面证据，传 phaseSession 读单阶段详情）、search（按 query 在交付物、步骤产物、共享账本、执行会话和阶段会话中全文检索）、transcript（按 positions 或 offset/limit 读执行会话消息原文）",
+          { enum: ["overview", "deliverable", "evidence", "step_output", "brief", "phases", "search", "transcript"] },
+        ),
+        step: int("仅 section=step_output 时可选：指定步骤序号（从 1 开始）", { minimum: 1, maximum: 50 }),
+        phaseSession: str("仅 section=phases 时可选：指定阶段会话 ID，读取该阶段完整结论或证据", { minLength: 1, maxLength: 200 }),
+        phaseView: str("仅 section=phases 且传 phaseSession 时可选：result（默认，完整结论）或 evidence（改文件/校验/URL/截图证据）", { enum: ["result", "evidence"] }),
+        query: str("仅 section=search 时必填：检索关键词（如文件名、接口名、报错词、字段名）", { minLength: 1, maxLength: 500 }),
+        positions: { type: "array", minItems: 1, maxItems: 12, items: int("执行会话消息序号", { minimum: 1 }), description: "仅 section=transcript 时可选：读取指定消息序号原文（可从 search 或 overview 关键回执获取）" },
+        offset: int("可选：分页起始位置（deliverable/evidence/step_output/brief/phases 按字符从 0 起；transcript 按消息序号从 1 起）", { minimum: 0 }),
+        limit: int("可选：分页大小（字符数上限 9500；transcript 消息条数上限 30）", { minimum: 1, maximum: 9500 }),
+      },
+      ["taskId"]));
+  }
   out.push(tool("employee_task_create",
-    "给当前热心市民派一条新的独立任务，默认立即排队；给 runAt 或 delayMinutes（二选一）则到时再做；完成后自动收尾。沟通会话可直接调用，不必先 employee_status；同一条回复用人话说你在做什么并调用本工具，勿说「已派单/已安排」、勿复述。instructions 写用户目标、范围、明确约束和可感知的交付效果，执行任务的会话会自己选择实现方式与工具；不要照抄历史任务或旧记录里的工具名、动作名（执行端工具会变），也不要替用户擅自预设未要求的底层实现或运维方案（例如未指定外部目标主机/平台时，不要把自起本地端口服务、常驻进程或启停脚本写进要求——平台已内置报告导出、文件快照下载和纯前端静态网页预览托管），需要提到操作时写要达成的效果。已完成（done）、已取消（cancelled）和已封存（sealed）的任务不可原地重启或 resume；若要基于已完成交付物继续修改/追问，或对已取消/失败/停止/取消后封存的任务开分支重做，必须传 parentTaskId 和 relation（follow_up 后续 / retry 重做 / fork 分叉）纳入同一任务链（原封存节点保持只读不动，系统自动挂到未封存前置节点下），不要脱离任务链建孤立任务。dedupeKey 填业务唯一标识（如 tapd:需求ID），同 key 有进行中任务时不新建；仅存在已结束任务且未传 parentTaskId 时不新建并返回原任务，派单前不必先查重。要对查到的每一项各走一遍流程时，每项各建一条并用 dedupeKey 去重。用户明确说出的时刻或重复周期由系统记在同一条任务上，到点只续做这一条，不要为定时另建一条" +
+    "给当前热心市民派一条新的独立任务，默认立即排队；给 runAt 或 delayMinutes（二选一）则到时再做；完成后自动收尾。全新的独立需求沟通会话可直接调用，不必先 employee_status；若疑似在追问前序已完成任务的结果、原因、细节或要求基于已有产物做总结/改写/提炼，先用 employee_task_inspect 只读核对原结果，能直接回答则不要调用本工具。派单同一条回复用人话说你在做什么并调用本工具，勿说「已派单/已安排」、勿复述。instructions 写用户目标、范围、明确约束和可感知的交付效果，执行任务的会话会自己选择实现方式与工具；不要照抄历史任务或旧记录里的工具名、动作名（执行端工具会变），也不要替用户擅自预设未要求的底层实现或运维方案（例如未指定外部目标主机/平台时，不要把自起本地端口服务、常驻进程或启停脚本写进要求——平台已内置报告导出、文件快照下载和纯前端静态网页预览托管），需要提到操作时写要达成的效果。已完成（done）、已取消（cancelled）和已封存（sealed）的任务不可原地重启或 resume；仅当确需基于已完成交付物继续修改、补充执行、重新采集未覆盖的新现场数据或延伸新产物，或对已取消/失败/停止/取消后封存的任务开分支重做时，才传 parentTaskId 和 relation（follow_up 后续 / retry 重做 / fork 分叉）纳入同一任务链（原封存节点保持只读不动，系统自动挂到未封存前置节点下），不要脱离任务链建孤立任务。dedupeKey 填业务唯一标识（如 tapd:需求ID），同 key 有进行中任务时不新建；仅存在已结束任务且未传 parentTaskId 时不新建并返回原任务，派单前不必先查重。要对查到的每一项各走一遍流程时，每项各建一条并用 dedupeKey 去重。用户明确说出的时刻或重复周期由系统记在同一条任务上，到点只续做这一条，不要为定时另建一条" +
       (task ? "；本任务自己的步骤写进 task_progress，不要拆成新任务。" : ctx.group ? "。群聊里只给按群公告归你的工作派单。其他热心市民负责的工作不要派单，直接在回复里 @ 对应成员。" : "。"),
     { instructions: instructions("任务目标、范围、明确约束和可感知的交付效果，保留用户原话；不写工具名/动作名，也不擅自预设未要求的底层实现或自起服务方案"),
       title: str("可选：简短明确的任务标题（1–80 字），例如「PC&Console 指标筛选埋点 (#1120427644140165979)」，便于任务列表和 # 引用快速区分；省略时自动从指令提取", { minLength: 1, maxLength: 80 }),
@@ -347,7 +366,7 @@ export const LEGACY_CHROME_TOOLS = new Set([
   "chrome_experience_search", "chrome_experience_save", "chrome_experience_feedback",
 ]);
 export const EMPLOYEE_TOOLS = new Set([
-  "employee_status", "employee_task_create", "employee_task_manage",
+  "employee_status", "employee_task_inspect", "employee_task_create", "employee_task_manage",
   "task_progress", "task_reschedule", "task_request_approval", "task_ask_user", "task_wait", "task_relay_computer", "task_complete",
   "memory_search", "memory_propose", "memory_manage",
 ]);
@@ -375,6 +394,8 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
   switch (name) {
 
     case "employee_status": return employee(defined({ action: "list", id: a.taskId, key: a.dedupeKey, status: a.status === "all" ? undefined : a.status, query: a.memoryQuery }));
+    case "employee_task_inspect":
+      return employee(defined({ action: "inspect", id: a.taskId, section: a.section, step: a.step, phaseSession: a.phaseSession, phaseView: a.phaseView, query: a.query, positions: a.positions, offset: a.offset, limit: a.limit }), "task");
     case "employee_task_create":
       return employee(defined({ action: "add", kind: "todo", text: a.instructions, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile }));
     case "employee_task_manage": {
