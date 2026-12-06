@@ -61,6 +61,7 @@ import {
 } from "../server/core/town-memory";
 import {
   MAX_RUMOR_HOP,
+  TIER_COOLDOWN_MS,
   TownBudgetGovernor,
   diceSimilarity,
   isClicheLine,
@@ -863,28 +864,31 @@ test("stateVersion optimistic lock drops stale in-flight drama without emitting 
   }
 });
 
-test("frugal budget governor (standard 24K/day default, off/eco/standard/vivid), idle=0 tokens, anti-cliché, Dice dedup & 0-token real-life banter", async () => {
+test("LLM banter budget governor (standard 48K/day default, off/eco/standard/vivid), idle=0 tokens, anti-cliché, Dice dedup & 0-token fallback banter", async () => {
   let fakeNow = Date.parse("2026-12-01T16:00:00Z");
   const { store, engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => fakeNow });
   try {
     assert.equal(DEFAULT_VIVIDNESS_TIER, "standard");
     assert.deepEqual(VIVIDNESS_DAILY_TOKEN_CAPS, {
       off: 0,
-      eco: 12_000,
-      standard: 24_000,
-      vivid: 60_000,
+      eco: 20_000,
+      standard: 48_000,
+      vivid: 100_000,
     });
+    assert.equal(TIER_COOLDOWN_MS.eco, 210_000);
+    assert.equal(TIER_COOLDOWN_MS.standard, 90_000);
+    assert.equal(TIER_COOLDOWN_MS.vivid, 45_000);
 
     const empA = await makeEmp("小茶", "u1");
     const empB = await makeEmp("小咖", "u1");
-    const group = await engine.groups.create(u1, { name: "节流测试工作室", employees: [empA, empB] });
+    const group = await engine.groups.create(u1, { name: "闲聊预算测试工作室", employees: [empA, empB] });
 
-    // Default vividness is standard (24K tokens/day) and residentMode is auto
+    // Default vividness is standard (48K tokens/day) and residentMode is auto
     const snap = await engine.town.getSnapshot(u1, group.id);
     assert.equal(snap.town.vividness, "standard");
     assert.equal(snap.town.residentMode, "auto");
     assert.equal(snap.town.showResidents, true);
-    assert.equal(snap.town.budget.dailyCap, 24_000);
+    assert.equal(snap.town.budget.dailyCap, 48_000);
     assert.equal(snap.town.budget.hasLightweightModel, false);
     assert.ok(snap.npcs[0].lifeBeat && [...snap.npcs[0].lifeBeat].length <= LIFE_BEAT_MAX_CHARS);
 
@@ -895,18 +899,18 @@ test("frugal budget governor (standard 24K/day default, off/eco/standard/vivid),
     assert.equal(gov.canSpend(mockTown, 500, { hasLightweightModel: false, paused: false, now: fakeNow }).ok, false, "no lightweight model -> fallback");
     assert.equal(gov.canSpend(mockTown, 500, { hasLightweightModel: true, paused: false, now: fakeNow }).ok, true);
 
-    gov.recordUsage(mockTown, 23_800, fakeNow);
-    assert.equal(gov.canSpend(mockTown, 500, { hasLightweightModel: true, paused: false, bypassCooldown: true, now: fakeNow }).ok, false, "24K daily cap enforced");
+    gov.recordUsage(mockTown, 47_800, fakeNow);
+    assert.equal(gov.canSpend(mockTown, 500, { hasLightweightModel: true, paused: false, bypassCooldown: true, now: fakeNow }).ok, false, "48K daily cap enforced");
 
     // Switching tiers & residentMode (and backwards-compatible showResidents) updates cleanly
     const ecoView = await engine.town.updateSettings(u1, group.id, { vividness: "eco", showResidents: false });
     assert.equal(ecoView.vividness, "eco");
     assert.equal(ecoView.showResidents, false);
     assert.equal(ecoView.residentMode, "off");
-    assert.equal(ecoView.budget.dailyCap, 12_000);
+    assert.equal(ecoView.budget.dailyCap, 20_000);
 
     const vividView = await engine.town.updateSettings(u1, group.id, { vividness: "vivid" });
-    assert.equal(vividView.budget.dailyCap, 60_000);
+    assert.equal(vividView.budget.dailyCap, 100_000);
 
     const allResView = await engine.town.updateSettings(u1, group.id, { residentMode: "all" });
     assert.equal(allResView.residentMode, "all");
@@ -1300,7 +1304,7 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
   assert.equal(opSnap.status, 200);
   assert.equal(opSnap.json.groupId, gid);
   assert.equal(opSnap.json.town.vividness, "standard");
-  assert.equal(opSnap.json.town.budget.dailyCap, 24_000);
+  assert.equal(opSnap.json.town.budget.dailyCap, 48_000);
   assert.equal(opSnap.json.town.layoutSeed, 0);
   assert.deepEqual(opSnap.json.sideQuests, []);
   assert.deepEqual(opSnap.json.tavernTopics, []);
@@ -1310,7 +1314,7 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
   const opSettings = await req(`/groups/${gid}/town/settings`, "PATCH", { vividness: "eco", layoutSeed: 123, randomizeLayout: true }, op);
   assert.equal(opSettings.status, 200);
   assert.equal(opSettings.json.vividness, "eco");
-  assert.equal(opSettings.json.budget.dailyCap, 12_000);
+  assert.equal(opSettings.json.budget.dailyCap, 20_000);
   assert.equal(opSettings.json.layoutSeed, 0);
 
   const opVp = await req(`/groups/${gid}/town/viewport`, "POST", { visibleZones: ["plaza", "tavern"], hidden: false }, op);

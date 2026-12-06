@@ -55,12 +55,13 @@ import { estimate } from "./context";
 import type { Obj, Redactor } from "./util";
 
 /**
- * Layer 2 Frugal LLM Micro-Drama & Zero-Token Real-Life Banter Engine for 「现代创意工作室 (Vega Studio)」.
+ * Layer 2 LLM Life-Banter Micro-Drama & Zero-Token Fallback Engine for 「现代创意工作室 (Vega Studio)」.
  *
  * Key engineering guarantees:
- * - Default tier `standard` (24K lightweight tokens/day), switchable to `off (0) / eco (12K) / standard (24K) / vivid (60K)`.
+ * - Default tier `standard` (48K lightweight tokens/day), switchable to `off (0) / eco (20K) / standard (48K) / vivid (100K)`.
  * - Active-SSE & viewport throttling: 0 tokens spent when no viewer watches or tab is hidden / classic mode.
- * - Spaced LLM cooldowns backed by vivid zero-token personal-life, time-of-day, and 12-weather banter templates.
+ * - Prioritizes genuine lightweight-LLM multi-turn life dialogues & witty bubbles whenever a lightweight model is configured
+ *   and within budget, seamlessly falling back to 28 personal-life arcs, time-of-day, and 12-weather templates otherwise.
  * - `stateVersion` optimistic lock: stale async drama is silently dropped before emit or DB write.
  * - Anti-cliché director rules + 2-gram Sorensen-Dice dedup + Redactor secret guard.
  */
@@ -77,9 +78,9 @@ export const MAX_TAVERN_TOPICS = 12;
 
 export const TIER_COOLDOWN_MS: Record<VividnessTier, number> = {
   off: Number.POSITIVE_INFINITY,
-  eco: 360_000, // 6 min between lightweight LLM calls
-  standard: 180_000, // 3 min between lightweight LLM calls
-  vivid: 75_000, // 75s between lightweight LLM calls
+  eco: 210_000, // 3.5 min between lightweight LLM calls
+  standard: 90_000, // 90s between lightweight LLM calls
+  vivid: 45_000, // 45s between lightweight LLM calls
 };
 
 const VALID_EMOTES: ReadonlySet<TownEmoteId> = new Set([
@@ -629,7 +630,7 @@ const EMIT_BUBBLE_TOOL = {
 
 const EMIT_ENCOUNTER_TOOL = {
   name: "emit_encounter",
-  description: "一次输出两位同事在工作室偶遇的2-4轮交替闲聊、双向主观印象与可选传闻演绎。",
+  description: "一次输出两位同事在工作室偶遇的优先3-4轮（至少2轮）自然交替生活闲聊、双向主观印象与可选传闻演绎。",
   parameters: {
     type: "object",
     properties: {
@@ -637,13 +638,14 @@ const EMIT_ENCOUNTER_TOOL = {
         type: "array",
         minItems: 2,
         maxItems: 4,
+        description: "优先输出3-4轮有来有回的日常对话，自然接上彼此的life近况、sharedHistory共同经历、timeCue时段与weather天气。",
         items: {
           type: "object",
           properties: {
             speakerId: { type: "string" },
             text: {
               type: "string",
-              description: "10–36字，自然温暖接地气，可聊彼此的life生活小事（养宠/夜跑/做饭/绿植/咖啡等）或天气，禁AI客服套话",
+              description: "10–38字，有梗温暖接地气，可聊彼此的life生活小事（养宠/夜跑/做饭/绿植/咖啡等）、共同经历、时段或天气，严禁职场空话与AI套话",
             },
             emote: { type: "string", enum: [...VALID_EMOTES] },
           },
@@ -780,6 +782,18 @@ export type DramaEngineHost = {
 // ---------------------------------------------------------------------------
 // Zero-Token Real-Life Time-of-Day & 12-Weather Banter Helpers
 // ---------------------------------------------------------------------------
+
+function timeOfDayCue(hour: number): string {
+  const h = ((hour % 24) + 24) % 24;
+  if (h >= 5.5 && h < 7.25) return "清晨刚开门";
+  if (h >= 7.25 && h < 9.75) return "早高峰通勤/刚打卡";
+  if (h >= 9.75 && h < 11.25) return "上午专注时段";
+  if (h >= 11.25 && h < 13.5) return "午饭/午休时段";
+  if (h >= 13.5 && h < 16.5) return "下午茶/续咖提神";
+  if (h >= 16.5 && h < 19.5) return "傍晚收尾/快下班";
+  if (h >= 19.5 && h < 21.5) return "晚间暖灯慢节奏";
+  return "深夜值守/安静收尾";
+}
 
 function pickTimeOfDaySoloLine(hour: number, personality: PersonalityId, seed: number): string {
   if (hour >= 7 && hour < 9.5) {
@@ -1018,6 +1032,7 @@ export class TownDramaEngine {
       zone: TOWN_ZONE_LABELS[actor.world.zone],
       activity: NPC_ACTIVITY_LABELS[actor.world.activity],
       ...(actor.lifeBeat ? { life: clipText(actor.lifeBeat, 36) } : {}),
+      ...(actor.lifeArcTitle ? { lifeArc: clipText(actor.lifeArcTitle, 18) } : {}),
       ...(actor.recentNote ? { recent: clipText(actor.recentNote, 48) } : {}),
     };
   }
@@ -1040,7 +1055,7 @@ export class TownDramaEngine {
     const now = this.now();
     const expected = { [input.actor.employeeId]: input.actor.world.stateVersion };
     const hasModel = await this.hasLightweightModel();
-    const gate = this.governor.canSpend(input.town, 320, { hasLightweightModel: hasModel, paused: input.paused, now });
+    const gate = this.governor.canSpend(input.town, 260, { hasLightweightModel: hasModel, paused: input.paused, now });
 
     let text = "";
     let style: "speech" | "thought" = "speech";
@@ -1050,6 +1065,7 @@ export class TownDramaEngine {
       const prompt = JSON.stringify({
         scene: "street_bubble",
         time: formatTownHour(input.townHour),
+        timeCue: timeOfDayCue(input.townHour),
         weather: TOWN_WEATHER_LABELS[input.town.weather] || input.town.weather,
         event: input.town.activeEvent?.title || "",
         actor: this.actorBrief(input.actor),
@@ -1057,7 +1073,7 @@ export class TownDramaEngine {
       const res = await this.callLightweightTool(EMIT_BUBBLE_TOOL, prompt, { userId: input.userId });
       if (res.tokens > 0) await input.onTokensUsed(res.tokens);
       const rawText = typeof res.args?.text === "string" ? sanitizeTownText(res.args.text, 40, input.redactor) : "";
-      if (rawText && !isClicheLine(rawText) && !this.isDuplicateLine(input.groupId, rawText)) {
+      if (rawText && !isClicheLine(rawText) && !this.isDuplicateLine(input.groupId, rawText, 0.62)) {
         text = rawText;
         emote = safeEmote(res.args?.emote, emote);
         style = res.args?.style === "thought" ? "thought" : "speech";
@@ -1254,13 +1270,20 @@ export class TownDramaEngine {
     ]);
 
     if (gate.ok) {
+      const recentShared = (existingBond?.sharedHistory || [])
+        .slice(-3)
+        .map((h) => clipText(h.summary, 40))
+        .filter(Boolean);
       const prompt = JSON.stringify({
         scene: "npc_encounter",
+        preferTurns: "3-4",
         zone: TOWN_ZONE_LABELS[actorA.world.zone],
         time: formatTownHour(input.townHour),
+        timeCue: timeOfDayCue(input.townHour),
         weather: TOWN_WEATHER_LABELS[input.town.weather] || input.town.weather,
         event: input.town.activeEvent?.title || "",
         bondTag: existingBond?.tag || "初相识",
+        ...(recentShared.length ? { sharedHistory: recentShared } : {}),
         actors: [this.actorBrief(actorA), this.actorBrief(actorB)],
         ...(spreadCandidate
           ? {

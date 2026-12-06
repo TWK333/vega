@@ -1445,7 +1445,7 @@ export class TownSimulation {
     }
 
     // 2) Otherwise trigger a solo ambient bubble for an eligible visible NPC
-    const speaker = free.find((w) => now - w.world.lastBubbleAt >= 45_000);
+    const speaker = free.find((w) => now - w.world.lastBubbleAt >= 35_000);
     if (!speaker) return;
     speaker.world.lastBubbleAt = now;
     await this.saveNpcWorld(speaker.world);

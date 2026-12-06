@@ -6245,7 +6245,10 @@ export function createOfficeEngine3D(container, options = {}) {
     if (moved > 6) return;
 
     const pick = pickAt(e.clientX, e.clientY, true);
-    if (!pick) return;
+    if (!pick) {
+      callbacks.onSelectEmpty?.();
+      return;
+    }
 
     if (pick.pickType === "npc") {
       const a = actors.get(pick.pickId);

@@ -114,9 +114,9 @@ export type TownResidentMode = (typeof RESIDENT_MODES)[number];
 
 export const VIVIDNESS_DAILY_TOKEN_CAPS: Record<VividnessTier, number> = {
   off: 0,
-  eco: 12_000,
-  standard: 24_000,
-  vivid: 60_000,
+  eco: 20_000,
+  standard: 48_000,
+  vivid: 100_000,
 };
 
 export type TownDayPhase = "dawn" | "day" | "dusk" | "evening" | "night";

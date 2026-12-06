@@ -1622,6 +1622,7 @@ onBeforeUnmount(() => {
           :employee-event="employeeEvent"
           :readonly="readonly"
           :active="active && stageMode === 'town'"
+          :task-detail-open="Boolean(townTaskKey)"
           @switch-classic="setStageMode('classic')"
           @update:office-style="setOfficeStyle"
           @open-panel="panel = !panel"
@@ -1913,7 +1914,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .group-workspace { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .town-stage-wrap { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
-.town-banner { position: absolute; top: 56px; left: 50%; z-index: 44; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border: 1px solid rgba(15, 23, 42, 0.1); border-radius: 999px; font-size: 12px; font-weight: 600; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14); backdrop-filter: blur(18px) saturate(160%); }
+.town-banner { position: absolute; top: 56px; left: 50%; z-index: 44; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border: 1px solid rgba(15, 23, 42, 0.1); border-radius: 999px; font-size: 12px; font-weight: 600; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14); backdrop-filter: blur(12px) saturate(140%); }
 .town-banner.error { background: rgba(254, 242, 242, 0.94); color: #b91c1c; border-color: rgba(220, 38, 38, 0.34); }
 .town-banner.notice { background: rgba(255, 255, 255, 0.9); color: #15181e; }
 [data-town-theme="dark"] .town-banner.notice { background: rgba(18, 24, 41, 0.9); color: #eef2ff; border-color: rgba(148, 174, 240, 0.2); box-shadow: 0 10px 30px rgba(2, 5, 14, 0.52); }

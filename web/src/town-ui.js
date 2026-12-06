@@ -61,20 +61,28 @@ export const TOWN_DAY_PHASES = Object.freeze({
 });
 
 export const TOWN_WEATHER_META = Object.freeze({
-  sparkle_sun: { label: "晴空澄澈", short: "晴朗", icon: "✨" },
-  sun: { label: "暖阳微醺", short: "暖阳", icon: "☀️" },
-  partly_cloudy: { label: "多云晴朗", short: "多云", icon: "⛅" },
-  breeze: { label: "清风拂窗", short: "清风", icon: "🍃" },
-  cloudy: { label: "薄云轻掩", short: "阴云", icon: "☁️" },
-  drizzle: { label: "窗外细雨", short: "细雨", icon: "🌦️" },
-  rain: { label: "落雨听檐", short: "落雨", icon: "🌧️" },
-  thunder: { label: "阵雷急雨", short: "雷雨", icon: "⛈️" },
-  storm_fog: { label: "都市薄雾", short: "薄雾", icon: "🌫️" },
+  sparkle_sun: { label: "晴空万里", short: "晴空", icon: "✨" },
+  sun: { label: "晴朗暖阳", short: "暖阳", icon: "☀️" },
+  partly_cloudy: { label: "多云转晴", short: "多云", icon: "⛅" },
+  breeze: { label: "微风习习", short: "微风", icon: "🍃" },
+  cloudy: { label: "多云偏阴", short: "阴云", icon: "☁️" },
+  overcast_mist: { label: "薄雾轻岚", short: "薄雾", icon: "🌫️" },
+  drizzle: { label: "毛毛细雨", short: "细雨", icon: "🌦️" },
+  rain: { label: "窗外小雨", short: "小雨", icon: "🌧️" },
+  thunder: { label: "雷阵雨", short: "雷雨", icon: "⛈️" },
+  snow: { label: "飘雪微凉", short: "飘雪", icon: "❄️" },
+  sakura_wind: { label: "樱风拂窗", short: "樱风", icon: "🌸" },
+  rainbow_clear: { label: "雨后彩虹", short: "彩虹", icon: "🌈" },
+  storm_fog: { label: "信号迷雾", short: "迷雾", icon: "🌫️" },
 });
+
+const WEATHER_REPLACE_ENTRIES = Object.freeze(
+  Object.entries(TOWN_WEATHER_META).sort(([a], [b]) => b.length - a.length),
+);
 
 export const RESIDENT_MODE_OPTIONS = Object.freeze([
   { id: "auto", label: "智能", desc: "<3 成员显示全部常驻角色，≥3 仅留咖啡师值守吧台" },
-  { id: "all", label: "全部", desc: "常驻显示咖啡师老麦、助理星璃与信使阿羽" },
+  { id: "all", label: "全部", desc: "常驻显示咖啡师老麦、行政星璃与内勤阿羽" },
   { id: "off", label: "隐藏", desc: "仅显示你的团队成员" },
 ]);
 
@@ -93,81 +101,45 @@ export const TOWN_EMOTE_GLYPHS = Object.freeze({
 
 export const VIVIDNESS_OPTIONS = Object.freeze([
   {
-    id: "vivid",
-    label: "高活态剧场",
-    badge: "默认",
-    cap: VIVIDNESS_DAILY_TOKEN_CAPS.vivid,
-    desc: "高频茶水间闲聊、偶遇对戏与工作室随笔（~100K/日，离屏 0 Token）",
-  },
-  {
     id: "standard",
     label: "标准日常",
-    badge: "",
+    badge: "推荐",
     cap: VIVIDNESS_DAILY_TOKEN_CAPS.standard,
-    desc: "均衡节奏的团队互动与工作室晨报（~40K/日）",
+    capLabel: "48K/日（推荐）",
+    desc: "优先轻量模型生成自然生活闲聊与偶遇对戏（48K/日，离屏自动 0 Token）",
+  },
+  {
+    id: "vivid",
+    label: "高活态剧场",
+    badge: "",
+    cap: VIVIDNESS_DAILY_TOKEN_CAPS.vivid,
+    capLabel: "100K/日",
+    desc: "高频多轮 AI 茶水间闲聊、生活互怼与工作室简报（100K/日，离屏 0 Token）",
   },
   {
     id: "eco",
     label: "轻省微动",
     badge: "",
     cap: VIVIDNESS_DAILY_TOKEN_CAPS.eco,
-    desc: "只在关键节点偶发短互动（~15K/日）",
+    capLabel: "20K/日",
+    desc: "低频点缀式 AI 短互动，其余走本地生活模板（20K/日）",
   },
   {
     id: "off",
     label: "纯零 Token",
     badge: "0 消耗",
     cap: 0,
-    desc: "仅跑零 Token 空间漫游、工位作息与常驻角色问候",
+    capLabel: "0 消耗",
+    desc: "仅跑零 Token 空间漫游、28 组个人生活剧集与常驻角色问候",
   },
-]);
-
-export const SIDE_QUEST_PRESETS = Object.freeze([
-  {
-    templateIndex: 0,
-    title: "寻回偷吃咖啡吧可颂的橘猫",
-    premise: "清晨刚摆上玻璃罩的三只黄油可颂不翼而飞，中庭地毯留下一串可疑的梅花脚印。",
-    zone: "plaza",
-    emoji: "🥐",
-  },
-  {
-    templateIndex: 1,
-    title: "调查落地窗深夜星光反射事件",
-    premise: "有晚归同事目击全景窗台半夜泛起蓝绿色星芒，怀疑是调试台灯和玻璃幕墙产生了奇妙折射。",
-    zone: "altar",
-    emoji: "🔮",
-  },
-  {
-    templateIndex: 2,
-    title: "护送手冲精品豆穿过雨雾街区",
-    premise: "意式咖啡吧订购的秘制深烘豆卡在楼下快递站，眼看下午茶时间要断供了！",
-    zone: "gate",
-    emoji: "☕",
-  },
-  {
-    templateIndex: 3,
-    title: "整理战略白板上的神秘涂鸦便利贴",
-    premise: "昨晚不知谁在磨砂玻璃白板上贴满歪扭小星星，把迭代路线图粘成了一座迷宫。",
-    zone: "guild_board",
-    emoji: "🫧",
-  },
-]);
-
-export const TAVERN_TOPIC_CHIPS = Object.freeze([
-  "如果给工作室加一项最离谱但好用的新设施，你投给什么？",
-  "大家最想把哪类重复麻烦事彻底自动化掉，从此优雅喝咖啡？",
-  "深夜灵感派和清晨早起派，到底哪边交付效率更高？",
-  "如果明天工作室落地窗外能换一片风景，你最想看海、竹林还是雪山？",
-  "最近手头这些任务里，有没有哪件事其实可以换个更巧妙的捷径？",
-  "手冲黑咖、燕麦拿铁还是气泡水——谁才是工位续命之王？",
 ]);
 
 export const CHRONICLE_KIND_META = Object.freeze({
   work: { label: "团队交付", icon: "📋", tone: "blue" },
   social: { label: "茶水间趣闻", icon: "☕", tone: "rose" },
   event: { label: "工作室动态", icon: "✨", tone: "amber" },
-  quirk: { label: "奇妙瞬间", icon: "💡", tone: "teal" },
-  side_quest: { label: "微奇遇战报", icon: "🧭", tone: "sage" },
+  quirk: { label: "日常瞬间", icon: "💡", tone: "teal" },
+  side_quest: { label: "工作室花絮", icon: "📝", tone: "sage" },
 });
 
 const STUDIO_ACTIVITY_LABELS = Object.freeze({
@@ -198,7 +170,7 @@ export function formatChronicleWeather(raw) {
     return `${info.icon} ${info.label}`;
   }
   let replaced = text;
-  for (const [id, info] of Object.entries(TOWN_WEATHER_META)) {
+  for (const [id, info] of WEATHER_REPLACE_ENTRIES) {
     if (replaced.includes(id)) {
       replaced = replaced.replaceAll(id, `${info.icon} ${info.label}`);
     }

@@ -21,10 +21,10 @@ import {
   saveTownStripCollapsed,
 } from "../web/src/town-stage-pref.js";
 import {
+  CHRONICLE_KIND_META,
   OFFICE_CAMERA_PRESETS,
   RESIDENT_MODE_OPTIONS,
-  SIDE_QUEST_PRESETS,
-  TAVERN_TOPIC_CHIPS,
+  TOWN_WEATHER_META,
   VIVIDNESS_OPTIONS,
   formatChronicleWeather,
   formatOfficeFloorplanLabel,
@@ -39,7 +39,7 @@ import {
 } from "../web/src/town-ui.js";
 import { generateOfficeLayout } from "../shared/office-layout";
 import { TOWN_MAP } from "../shared/town-map";
-import { TOWN_ZONES } from "../shared/town-types";
+import { TOWN_WEATHERS, TOWN_ZONES } from "../shared/town-types";
 
 function createMemoryStorage(initial: Record<string, string> = {}) {
   const map = new Map<string, string>(Object.entries(initial));
@@ -120,12 +120,28 @@ test("town-ui helpers format modern office labels, floorplan titles, serious-wor
   assert.equal(getZoneLabel("trophy_shelf"), "工作室纪念架");
   assert.equal(getActivityLabel("sit_coffee"), "在咖啡吧品尝手冲");
   assert.equal(getDayPhaseInfo("dusk").label, "黄昏");
-  assert.equal(getWeatherInfo("storm_fog").label, "都市薄雾");
-  assert.equal(formatChronicleWeather("partly_cloudy"), "⛅ 多云晴朗");
-  assert.equal(formatChronicleWeather("今日天气 partly_cloudy 微风"), "今日天气 ⛅ 多云晴朗 微风");
+  // All 13 dynamic weather IDs must have distinct labels, shorts & icons
+  assert.equal(TOWN_WEATHERS.length, 13);
+  for (const wid of TOWN_WEATHERS) {
+    assert.ok((TOWN_WEATHER_META as Record<string, any>)[wid], `missing TOWN_WEATHER_META entry for ${wid}`);
+    const info = getWeatherInfo(wid);
+    assert.ok(info.label && info.short && info.icon, `weather ${wid} must define label/short/icon`);
+  }
+  assert.equal(getWeatherInfo("storm_fog").label, "信号迷雾");
+  assert.equal(getWeatherInfo("snow").icon, "❄️");
+  assert.equal(getWeatherInfo("sakura_wind").icon, "🌸");
+  assert.equal(getWeatherInfo("rainbow_clear").icon, "🌈");
+  assert.equal(getWeatherInfo("overcast_mist").label, "薄雾轻岚");
+  assert.equal(formatChronicleWeather("partly_cloudy"), "⛅ 多云转晴");
+  assert.equal(formatChronicleWeather("今日天气 partly_cloudy 微风"), "今日天气 ⛅ 多云转晴 微风");
+  assert.equal(formatChronicleWeather("sparkle_sun"), "✨ 晴空万里");
   assert.equal(getRoleTitle("pixel:barista:amber", "e1"), "咖啡师");
   assert.equal(getRoleTitle("pixel:coder:blue", "e2"), "程序员");
-  assert.equal(VIVIDNESS_OPTIONS[0].id, "vivid");
+  // Richer LLM banter budget tiers: off=0, eco=20K, standard=48K (default/recommended), vivid=100K
+  assert.equal(VIVIDNESS_OPTIONS[0].id, "standard");
+  const capById = Object.fromEntries(VIVIDNESS_OPTIONS.map((o) => [o.id, o.cap]));
+  assert.deepEqual(capById, { off: 0, eco: 20_000, standard: 48_000, vivid: 100_000 });
+  assert.equal(CHRONICLE_KIND_META.side_quest.label, "工作室花絮");
   assert.deepEqual(RESIDENT_MODE_OPTIONS.map((o) => o.id), ["auto", "all", "off"]);
   assert.deepEqual(OFFICE_CAMERA_PRESETS.map((p) => p.id), ["overview", "desks", "strategy", "coffee"]);
   assert.equal(getOfficeArchetypeShortLabel("classic"), "经典型");
@@ -139,8 +155,6 @@ test("town-ui helpers format modern office labels, floorplan titles, serious-wor
   assert.ok(fpLabel.includes(" · "));
 
   assert.equal(getWeatherInfo("partly_cloudy").short, "多云");
-  assert.equal(SIDE_QUEST_PRESETS.length, 4);
-  assert.ok(TAVERN_TOPIC_CHIPS.length >= 4);
 
   assert.equal(isSeriousContextText("帮我排查一下生产环境 502 报错堆栈"), true);
   assert.equal(isSeriousContextText("TypeError: stack trace in build"), true);
@@ -211,6 +225,11 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
     "web/src/TownTrophyModal.vue",
     "web/src/TownStreetStrip.vue",
   ];
+  const legacyCopyRx = /星辉酒馆|织星镇|佣兵|公会公告板|悬赏|金单|镇长|镇史|镇邮差|酒馆老板|看板娘|史莱姆|冒险|奇遇|圆桌话题|圆桌|飞艇|酒馆|信使/;
+  for (const path of [...components, "web/src/town-ui.js", "web/src/GroupChat.vue"]) {
+    const src = readFileSync(path, "utf8");
+    assert.doesNotMatch(src, legacyCopyRx, `${path} must contain 100% modern office copy (zero legacy medieval/village/side-quest/roundtable words)`);
+  }
   for (const path of components) {
     const src = readFileSync(path, "utf8");
     assert.match(src, /^<script setup vapor>/m, `${path} must use Vue 3.6 Vapor <script setup vapor>`);
@@ -218,6 +237,8 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
     assert.doesNotMatch(src, /:global\(:root\[data-theme="ink-dark"\]\)/, `${path} must not use broken Vue 3.6 :global(:root[data-theme]) selector`);
     assert.doesNotMatch(src, /border:\s*[23]px\s+solid\s+#2a1d28/i, `${path} must not retain retro thick cartoon #2a1d28 borders`);
     assert.doesNotMatch(src, /box-shadow:[^;]*0\s+(?:3|4|6|10|12)px\s+0\s+#(?:2a1d28|78472b|c78f52|d9c2a0)/i, `${path} must not retain flat retro cartoon shadows`);
+    // Compositor perf: no heavy backdrop-filter blur (>= 18px) on modals/overlays
+    assert.doesNotMatch(src, /backdrop-filter:\s*blur\((?:1[89]|[2-9]\d)px\)/, `${path} must keep backdrop-filter blur modest (<= 16px)`);
   }
 
   const pixelTown = readFileSync("web/src/GroupPixelTown.vue", "utf8");
@@ -232,12 +253,28 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   assert.match(pixelTown, /ref="stageHost3d"/, "must mount 3D engine on dedicated div host");
   assert.match(pixelTown, /ref="stageCanvas"/, "must mount 2.5D and pixel engines on dedicated canvas");
   assert.match(pixelTown, /const token = \+\+mountToken;/, "must cancel stale async engine mounts via monotonic token");
-  // Shared layout generator & per-group layoutSeed randomization + SSE sync
-  assert.match(pixelTown, /generateOfficeLayout\(/, "must drive all 3 engines from shared generateOfficeLayout");
-  assert.match(pixelTown, /randomizeLayout:\s*true/, "must call PATCH town/settings with randomizeLayout: true");
-  assert.match(pixelTown, /ev\.data\.layoutSeed/, "must sync incoming SSE town_event layoutSeed");
-  assert.match(pixelTown, /engine\.setLayout\(/, "must call engine.setLayout on floorplan switch");
+  // Immutable deterministic per-group layout (seed locked to 0, zero reroll button!)
+  assert.match(pixelTown, /generateOfficeLayout\([^)]*,\s*0,/, "must lock generateOfficeLayout seed to 0");
+  assert.doesNotMatch(pixelTown, /randomizeLayout/, "must not expose layout reroll PATCH");
+  assert.doesNotMatch(pixelTown, /🎲/, "must not show clickable dice layout reroll button");
+  assert.doesNotMatch(pixelTown, /floorplan-pill/, "must remove clickable floorplan reroll pill");
+  assert.match(pixelTown, /engine\.setLayout\(/, "must call engine.setLayout on group/member change");
   assert.match(pixelTown, /flyToPreset\(/, "must wire camera preset pills to engine.flyToPreset");
+  // Pre-focus camera save & smooth restore on drawer close (including empty canvas click!)
+  assert.match(pixelTown, /let preFocusCamera = null;/, "preFocusCamera must be plain non-reactive variable");
+  assert.match(pixelTown, /const wasClosed = !selectedNpcId\.value;/, "must keep original preFocusCamera when switching NPC A -> B");
+  assert.match(pixelTown, /preFocusCamera = engine\.getCamera\(\)/, "must snapshot camera before flyToNpc");
+  assert.match(pixelTown, /engine\?\.restoreCamera\?\.\(cam\)/, "must restore preFocusCamera when closing drawer");
+  assert.match(pixelTown, /onSelectEmpty\(\)/, "must close drawer & restore camera on empty canvas click");
+  // Real-world wall clock sync
+  assert.match(pixelTown, /computeTownClock\(Date\.now\(\)\)/, "must sync live clock directly from computeTownClock(Date.now())");
+  // Pause engine when ANY full modal or TaskDetail opens
+  assert.match(pixelTown, /anyModalOpen = computed\(\(\) => Boolean\(activeModal\.value\) \|\| Boolean\(props\.taskDetailOpen\)\)/);
+  assert.match(pixelTown, /\[(?:\(\) => props\.active),\s*anyModalOpen\]/, "must pause background engine during all full modals");
+  // No side-quest badge dots; clean group chat log micro-chip
+  assert.doesNotMatch(pixelTown, /awaitingSideQuestCount/, "must remove side-quest badge counter");
+  assert.doesNotMatch(pixelTown, /micro-dot/, "must remove side-quest badge dot");
+  assert.match(pixelTown, /群聊记录/, "bottom micro-chip must label coffee bar as 群聊记录");
   // Async modals & zone callbacks
   assert.match(pixelTown, /defineVaporAsyncComponent\(\(\) => import\("\.\/TownMapModal\.vue"\)\)/);
   assert.match(pixelTown, /defineVaporAsyncComponent\(\(\) => import\("\.\/TownNpcDrawer\.vue"\)\)/);
@@ -268,18 +305,21 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   assert.match(pixelTown, /triggerFireworks/);
   assert.match(pixelTown, /triggerConfetti/);
 
-  // Classic Street Strip renders shared office layout via Pixel or 2.5D (never spinning a 2nd WebGL context!)
+  // Classic Street Strip renders shared office layout (immutable seed=0) & real-world clock via Pixel or 2.5D
   const streetStrip = readFileSync("web/src/TownStreetStrip.vue", "utf8");
-  assert.match(streetStrip, /generateOfficeLayout\(/);
+  assert.match(streetStrip, /generateOfficeLayout\([^)]*,\s*0,/);
+  assert.match(streetStrip, /computeTownClock\(Date\.now\(\)\)/);
   assert.match(streetStrip, /import\("\.\/office-engine-pixel\.js"\)/);
   assert.match(streetStrip, /import\("\.\/office-engine-25d\.js"\)/);
   assert.doesNotMatch(streetStrip, /office-engine-3d/, "TownStreetStrip must stay lightweight without WebGL");
   assert.match(streetStrip, /stripMode:\s*true/);
-  assert.match(streetStrip, /ev\.data\.layoutSeed/);
+  assert.doesNotMatch(streetStrip, /ev\.data\.layoutSeed/, "TownStreetStrip must keep layout immutable (seed=0)");
 
   const mapModal = readFileSync("web/src/TownMapModal.vue", "utf8");
   assert.match(mapModal, /defineVaporAsyncComponent\(\(\) => import\("\.\/GroupTerritoryMap\.vue"\)\)/);
   assert.match(mapModal, /defineVaporAsyncComponent\(\(\) => import\("\.\/GroupStarMap\.vue"\)\)/);
+  assert.match(mapModal, /starComp\?\.pause\?\.\(\)/, "TownMapModal must pause hidden Star Map");
+  assert.match(mapModal, /territoryComp\?\.pause\?\.\(\)/, "TownMapModal must pause hidden Territory Map");
   assert.match(mapModal, /玻璃战略室 · 疆域图/);
   assert.match(mapModal, /磨砂白板 · 群星星图/);
   assert.match(mapModal, /map-loading-veil/, "TownMapModal must show loading veil while async maps mount");
@@ -292,15 +332,39 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   assert.match(engine3d, /clockApi\.update\(10\.5\);/, "3D wall clock canvas must render initial face before first RAF interval");
   assert.match(engine3d, /sampleLightingTarget\(townHour, weather, themeColors, out, darkUi = false\)/, "3D lighting must accept ink-dark darkUi flag");
   assert.match(engine3d, /const overlapsAny = \(/, "3D speech bubbles must run pairwise multi-line anti-overlap");
+  for (const ep of ["web/src/office-engine-3d.js", "web/src/office-engine-25d.js", "web/src/office-engine-pixel.js"]) {
+    const esrc = readFileSync(ep, "utf8");
+    assert.match(esrc, /restoreCamera\s*\(/, `${ep} must expose restoreCamera`);
+    assert.match(esrc, /onSelectEmpty\?\.\(\)/, `${ep} must emit onSelectEmpty on empty floor click`);
+  }
 
+  // Requirement #1: strictly 3 tabs (对话 | 委托 | 手记与关系), NO memory/settings/capabilities, shows lifeBeat!
   const drawer = readFileSync("web/src/TownNpcDrawer.vue", "utf8");
   assert.match(drawer, /EmployeeChat/);
   assert.match(drawer, /EmployeeThoughts/);
-  assert.match(drawer, /EmployeeMemories/);
-  assert.match(drawer, /EmployeeCapabilities/);
-  assert.match(drawer, /EmployeeSettings/);
+  assert.doesNotMatch(drawer, /EmployeeMemories/, "TownNpcDrawer must NOT include EmployeeMemories inside group chat");
+  assert.doesNotMatch(drawer, /EmployeeCapabilities/, "TownNpcDrawer must NOT include EmployeeCapabilities inside group chat");
+  assert.doesNotMatch(drawer, /EmployeeSettings/, "TownNpcDrawer must NOT include EmployeeSettings inside group chat");
+  assert.doesNotMatch(drawer, /open-employee/, "TownNpcDrawer must remove header button opening employee settings/memory");
+  assert.match(drawer, /label:\s*"对话"/);
+  assert.match(drawer, /label:\s*"委托"/);
+  assert.match(drawer, /label:\s*"手记与关系"/);
+  assert.match(drawer, /近期生活：\{\{\s*activeLifeBeat\s*\}\}/, "TownNpcDrawer 手记与关系 must render active personal life beat");
   assert.match(drawer, /\/town\/npcs\/\$\{encodeURIComponent\(id\)\}\/dossier/);
   assert.doesNotMatch(drawer, /\baffinity\b/, "TownNpcDrawer must never expose raw numeric affinity");
+
+  // Requirement #3: Board has NO side quests; Tavern is pure group chat log; Trophy removes side-quest filter pill
+  const boardModal = readFileSync("web/src/TownBoardModal.vue", "utf8");
+  assert.match(boardModal, /真实任务看板/);
+  assert.doesNotMatch(boardModal, /side-quests|SIDE_QUEST_PRESETS|dilemma|awaiting_choice/, "TownBoardModal must remove all B-track side-quest UI");
+
+  const tavernModal = readFileSync("web/src/TownTavernModal.vue", "utf8");
+  assert.match(tavernModal, /茶水间 · 群聊记录/);
+  assert.doesNotMatch(tavernModal, /tavern-topic|TAVERN_TOPIC_CHIPS|随机抽卡|roundtable/, "TownTavernModal must remove all roundtable topic UI");
+
+  const trophyModal = readFileSync("web/src/TownTrophyModal.vue", "utf8");
+  assert.doesNotMatch(trophyModal, /filterSource\s*=\s*['"]side_quest['"]/, "TownTrophyModal must remove side-quest filter pill");
+  assert.match(trophyModal, /source === "side_quest".*团队纪念/, "TownTrophyModal must gracefully render legacy side_quest trophies");
 
   const appVue = readFileSync("web/src/App.vue", "utf8");
   for (const evType of [
@@ -324,6 +388,7 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   assert.match(groupChat, /defineVaporAsyncComponent\(\(\) => import\("\.\/TownStreetStrip\.vue"\)\)/);
   assert.match(groupChat, /createOfficeStyleController/);
   assert.match(groupChat, /:office-style="officeStyle"/);
+  assert.match(groupChat, /:task-detail-open="Boolean\(townTaskKey\)"/);
   assert.match(groupChat, /event\.altKey[\s\S]{0,100}=== "w"/);
   assert.match(groupChat, /emit\("town-subscribe"/);
 

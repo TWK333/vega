@@ -32,7 +32,7 @@ const customSubtitle = ref("");
 const selectedIcon = ref("");
 const claiming = ref(false);
 const error = ref("");
-const filterSource = ref("all"); // all | real_task | side_quest
+const filterSource = ref("all"); // all | real_task
 
 const empMap = computed(() => new Map((props.employees || []).map((e) => [e.id, e])));
 const claimedTaskIds = computed(() => new Set((props.trophies || []).map((t) => t.taskId).filter(Boolean)));
@@ -75,7 +75,7 @@ function smallSpriteStyle(icon) {
 
 function sourceLabel(source) {
   if (source === "real_task") return "真实交付";
-  if (source === "side_quest") return "微奇遇战利品";
+  if (source === "side_quest") return "团队纪念";
   return "工作室纪念";
 }
 
@@ -154,11 +154,11 @@ onBeforeUnmount(() => {
         <div class="trophy-title-wrap">
           <span class="trophy-emblem" aria-hidden="true">🏆</span>
           <div>
-            <h2>工作室纪念陈列架</h2>
-            <p>每一项关键交付与团队微奇遇，都会凝结成永久摆件陈列于工作室展架；点击真实交付摆件可一键复盘产物。</p>
+            <h2>工作室荣誉架</h2>
+            <p>每一项关键交付都会凝结成永久摆件陈列于工作室展架；点击真实交付摆件可一键复盘产物。</p>
           </div>
         </div>
-        <button type="button" class="glass-icon-btn" aria-label="关闭纪念架" title="关闭 (Esc)" @click="emit('close')">
+        <button type="button" class="glass-icon-btn" aria-label="关闭荣誉架" title="关闭 (Esc)" @click="emit('close')">
           <Icon name="close" :size="15" />
         </button>
       </header>
@@ -170,9 +170,6 @@ onBeforeUnmount(() => {
           </button>
           <button type="button" class="pill-btn" :class="{ active: filterSource === 'real_task' }" @click="filterSource = 'real_task'">
             📋 真实交付 ({{ trophies.filter((t) => t.source === 'real_task').length }})
-          </button>
-          <button type="button" class="pill-btn" :class="{ active: filterSource === 'side_quest' }" @click="filterSource = 'side_quest'">
-            🧭 微奇遇 ({{ trophies.filter((t) => t.source === 'side_quest').length }})
           </button>
         </div>
         <button
@@ -251,7 +248,7 @@ onBeforeUnmount(() => {
           <div class="empty-plaque">
             <span class="empty-icon">🏆</span>
             <strong>陈列架还是空的</strong>
-            <p>完成一项团队真实任务并点击「留念入架」，或在看板发起微奇遇带回纪念摆件吧！</p>
+            <p>完成一项团队真实任务并点击「留念入架」，即可把高光成果永久陈列在这里！</p>
           </div>
         </div>
 
@@ -338,7 +335,7 @@ onBeforeUnmount(() => {
   background: rgba(255, 255, 255, 0.94);
   color: #15181e;
   box-shadow: 0 24px 68px rgba(15, 23, 42, 0.2), 0 4px 16px rgba(15, 23, 42, 0.06);
-  backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(140%);
 }
 .trophy-head {
   display: flex;

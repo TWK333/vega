@@ -18,7 +18,7 @@ import {
   generateOfficeLayout,
 } from "../../shared/office-layout";
 import { TOWN_RESIDENTS, pickResidentLine } from "../../shared/town-residents";
-import { dayPhaseForHour } from "../../shared/town-types";
+import { DEFAULT_VIVIDNESS_TIER, computeTownClock } from "../../shared/town-types";
 import { resolveTownAvatar } from "./chibi-locomotion.js";
 import { groupMapUserKey } from "./group-map-pref.js";
 import {
@@ -62,6 +62,7 @@ const props = defineProps({
   employeeEvent: Object,
   readonly: Boolean,
   active: { type: Boolean, default: true },
+  taskDetailOpen: { type: Boolean, default: false },
 });
 
 const emit = defineEmits([
@@ -92,28 +93,23 @@ const requestedStyle = ref(initialStyle);
 const activeEngineStyle = ref(initialStyle);
 const webglUnavailable = ref(false);
 
-// Per-group floorplan seed & shared deterministic OfficeLayout
-const layoutSeed = ref(0);
-const randomizingLayout = ref(false);
 const activePreset = ref("overview");
 
 // Low-frequency UI state (NEVER 60fps Canvas/WebGL coordinates!)
 const snapshot = shallowRef(null);
 const npcs = shallowRef([]);
 const trophies = shallowRef([]);
-const sideQuests = shallowRef([]);
-const tavernTopics = shallowRef([]);
 const latestChronicle = shallowRef(null);
 const unreadChronicle = ref(false);
 const activeWorldEvent = shallowRef(null);
 const latestBoardReactions = shallowRef(null);
 
-const townHour = ref(10);
-const townDay = ref(1);
-const dayPhase = ref("day");
-const dayCycleMs = ref(7_200_000);
+const initClock = computeTownClock(Date.now());
+const townHour = ref(initClock.townHour);
+const townDay = ref(initClock.townDay);
+const dayPhase = ref(initClock.dayPhase);
 const weather = ref("partly_cloudy");
-const vividness = ref("vivid");
+const vividness = ref(DEFAULT_VIVIDNESS_TIER);
 const residentMode = ref("auto"); // "auto" | "all" | "off"
 const budgetInfo = shallowRef(null);
 const savingSettings = ref(false);
@@ -130,10 +126,10 @@ const drawerInitialTab = ref("chat");
 const drawerInitialDraft = ref("");
 const activeModal = ref(""); // "" | "map" | "board" | "tavern" | "chronicle" | "trophy"
 const mapModalKind = ref("territory"); // "territory" | "star"
-const boardInitialTrack = ref("gold");
 const boardInitialAssignees = ref([]);
 const boardInitialPrompt = ref("");
-const tavernInitialTab = ref("topic");
+
+const anyModalOpen = computed(() => Boolean(activeModal.value) || Boolean(props.taskDetailOpen));
 
 function computeDeskTier(count) {
   const n = Number.isFinite(Number(count)) ? Math.max(1, Math.floor(Number(count))) : 4;
@@ -147,15 +143,14 @@ const layoutCitizenCount = computed(() => {
 });
 
 const currentLayout = shallowRef(
-  generateOfficeLayout(props.groupId || "default-group", layoutSeed.value, layoutCitizenCount.value),
+  generateOfficeLayout(props.groupId || "default-group", 0, layoutCitizenCount.value),
 );
 
 let engine = null;
+let preFocusCamera = null;
 let mountToken = 0;
 let disposed = false;
 let clockTimer = 0;
-let lastServerClockSyncAt = Date.now();
-let lastServerTownHour = 10;
 let webglFallbackNotified = false;
 
 const groupName = computed(() => props.group?.name || snapshot.value?.groupName || "织星工作室");
@@ -163,12 +158,6 @@ const phaseInfo = computed(() => getDayPhaseInfo(dayPhase.value));
 const weatherInfo = computed(() => getWeatherInfo(weather.value));
 const clockText = computed(() => formatTownHour(townHour.value));
 const floorplanLabel = computed(() => formatOfficeFloorplanLabel(currentLayout.value));
-const floorplanTooltip = computed(() => {
-  const l = currentLayout.value;
-  if (!l) return "点击更换本群专属户型";
-  const prefix = `${l.theme?.label || ""}（${l.theme?.subtitle || ""}） · ${l.archetypeLabel || ""}（${l.archetypeDesc || ""}）`;
-  return props.readonly ? `${prefix} · 只读模式` : `${prefix} · 点击随机切换本群专属户型`;
-});
 const residentModeDesc = computed(
   () => RESIDENT_MODE_OPTIONS.find((opt) => opt.id === residentMode.value)?.desc || "",
 );
@@ -269,29 +258,24 @@ watch(
   },
 );
 
-const awaitingSideQuestCount = computed(
-  () => (sideQuests.value || []).filter((q) => q.status === "awaiting_choice").length,
-);
-
 const budgetPercent = computed(() => {
   const b = budgetInfo.value;
   if (!b || !b.dailyCap) return 0;
   return Math.min(100, Math.round((b.usedTokens / b.dailyCap) * 100));
 });
 
-function syncLayout(groupId, seed, citizenCount, { pushToEngine = true } = {}) {
+function syncLayout(groupId, citizenCount, { pushToEngine = true } = {}) {
   const safeGid = String(groupId || props.groupId || "default-group").trim() || "default-group";
-  const safeSeed = Number.isFinite(Number(seed)) ? Math.trunc(Number(seed)) : 0;
   const safeCount = Math.max(1, Number.isFinite(Number(citizenCount)) ? Math.floor(Number(citizenCount)) : 4);
   const cur = currentLayout.value;
   const sameLayout =
     cur &&
     cur.groupId === safeGid &&
-    cur.layoutSeed === safeSeed &&
+    cur.layoutSeed === 0 &&
     (cur.desks?.length || 0) === computeDeskTier(safeCount);
   if (sameLayout) return cur;
 
-  const next = generateOfficeLayout(safeGid, safeSeed, safeCount);
+  const next = generateOfficeLayout(safeGid, 0, safeCount);
   currentLayout.value = next;
   if (pushToEngine && engine) {
     engine.setLayout(next);
@@ -299,35 +283,22 @@ function syncLayout(groupId, seed, citizenCount, { pushToEngine = true } = {}) {
   return next;
 }
 
-function patchCachedSnapshotSeed(seed) {
-  if (!snapshot.value || !Number.isFinite(seed)) return;
-  snapshot.value = {
-    ...snapshot.value,
-    town: {
-      ...(snapshot.value.town || {}),
-      layoutSeed: seed,
-    },
-  };
-}
-
-function syncClockAnchor(hour, day, phase, cycleMs) {
-  if (typeof hour === "number" && Number.isFinite(hour)) {
-    townHour.value = hour;
-    lastServerTownHour = hour;
-    lastServerClockSyncAt = Date.now();
-  }
+function syncWallClock(day) {
+  const clock = computeTownClock(Date.now());
+  townHour.value = clock.townHour;
+  dayPhase.value = clock.dayPhase;
   if (typeof day === "number" && Number.isFinite(day)) townDay.value = day;
-  if (phase) dayPhase.value = phase;
-  else dayPhase.value = dayPhaseForHour(townHour.value);
-  if (typeof cycleMs === "number" && cycleMs >= 60_000) dayCycleMs.value = cycleMs;
 }
 
-function tickLocalClock() {
-  const elapsedMs = Math.max(0, Date.now() - lastServerClockSyncAt);
-  const deltaHours = (elapsedMs / dayCycleMs.value) * 24;
-  const raw = (lastServerTownHour + deltaHours) % 24;
-  townHour.value = Math.round(raw * 100) / 100;
-  dayPhase.value = dayPhaseForHour(townHour.value);
+function scheduleClockTick() {
+  clearTimeout(clockTimer);
+  if (disposed) return;
+  const now = new Date();
+  const delayMs = Math.max(250, (60 - now.getSeconds()) * 1000 - now.getMilliseconds() + 60);
+  clockTimer = setTimeout(() => {
+    syncWallClock();
+    scheduleClockTick();
+  }, delayMs);
 }
 
 function resolveResidentModeFromTown(t) {
@@ -340,24 +311,21 @@ function applySnapshotData(snap) {
   if (!snap) return;
   snapshot.value = snap;
   if (snap.town) {
-    syncClockAnchor(snap.town.townHour, snap.town.townDay, snap.town.dayPhase, snap.town.dayCycleMs);
+    syncWallClock(snap.town.townDay);
     weather.value = snap.town.weather || "partly_cloudy";
-    vividness.value = snap.town.vividness || "vivid";
+    vividness.value = snap.town.vividness || DEFAULT_VIVIDNESS_TIER;
     residentMode.value = resolveResidentModeFromTown(snap.town);
-    if (typeof snap.town.layoutSeed === "number" && Number.isFinite(snap.town.layoutSeed)) {
-      layoutSeed.value = Math.trunc(snap.town.layoutSeed);
-    }
     activeWorldEvent.value = snap.town.activeEvent || null;
     budgetInfo.value = snap.town.budget || null;
+  } else {
+    syncWallClock();
   }
   npcs.value = Array.isArray(snap.npcs) ? snap.npcs : [];
   trophies.value = Array.isArray(snap.trophies) ? snap.trophies : [];
-  sideQuests.value = Array.isArray(snap.sideQuests) ? snap.sideQuests : [];
-  tavernTopics.value = Array.isArray(snap.tavernTopics) ? snap.tavernTopics : [];
   latestChronicle.value = snap.latestChronicle || null;
   unreadChronicle.value = Boolean(snap.unreadChronicle);
 
-  syncLayout(snap.groupId || props.groupId, layoutSeed.value, layoutCitizenCount.value, { pushToEngine: true });
+  syncLayout(snap.groupId || props.groupId, layoutCitizenCount.value, { pushToEngine: true });
   engine?.setResidentMode(residentMode.value);
   engine?.applySnapshot(snap);
 }
@@ -391,9 +359,13 @@ async function reportViewport(summary) {
 
 function openNpcDrawer(empId, opts = {}) {
   if (!empId) return;
+  const wasClosed = !selectedNpcId.value;
   alertPopoverOpen.value = false;
   settingsPopoverOpen.value = false;
   activeModal.value = "";
+  if (wasClosed && engine && typeof engine.getCamera === "function") {
+    preFocusCamera = engine.getCamera();
+  }
   selectedNpcId.value = empId;
   drawerInitialTab.value = opts.tab || "chat";
   drawerInitialDraft.value = opts.draft || "";
@@ -407,6 +379,11 @@ function closeNpcDrawer() {
   drawerInitialDraft.value = "";
   engine?.setSelectedNpcId(null);
   engine?.setFocusedNpcId(null);
+  if (preFocusCamera) {
+    const cam = preFocusCamera;
+    preFocusCamera = null;
+    engine?.restoreCamera?.(cam);
+  }
 }
 
 function openTownMap(kind = "territory") {
@@ -427,16 +404,14 @@ function onMapSelectBot(employeeId) {
 function openBoard(opts = {}) {
   alertPopoverOpen.value = false;
   settingsPopoverOpen.value = false;
-  boardInitialTrack.value = opts.track || "gold";
   boardInitialAssignees.value = opts.assigneeIds ? [...opts.assigneeIds] : [];
   boardInitialPrompt.value = opts.prompt || "";
   activeModal.value = "board";
 }
 
-function openTavern(tab = "topic") {
+function openTavern() {
   alertPopoverOpen.value = false;
   settingsPopoverOpen.value = false;
-  tavernInitialTab.value = tab;
   activeModal.value = "tavern";
 }
 
@@ -453,6 +428,7 @@ function openTrophyShelf() {
 }
 
 function applyCameraPreset(presetId) {
+  if (!selectedNpcId.value) preFocusCamera = null;
   activePreset.value = presetId || "overview";
   engine?.flyToPreset(activePreset.value);
 }
@@ -467,11 +443,11 @@ function handleZoneSelect(zoneObj) {
       openTownMap("star");
       return;
     case "tavern":
-      openTavern("topic");
+      openTavern();
       return;
     case "board":
     case "desks":
-      openBoard({ track: "gold" });
+      openBoard();
       return;
     case "trophies":
       openTrophyShelf();
@@ -486,9 +462,8 @@ function handleZoneSelect(zoneObj) {
 
 function handleResidentSelect(actor) {
   const id = actor?.id || "";
-  if (id) engine?.flyToNpc(id);
-  if (id === "resident:guild_maid") openBoard({ track: "gold" });
-  else if (id === "resident:tavern_keeper") openTavern("topic");
+  if (id === "resident:guild_maid") openBoard();
+  else if (id === "resident:tavern_keeper") openTavern();
   else if (id === "resident:postman") openChronicle();
 }
 
@@ -581,6 +556,9 @@ const engineCallbacks = {
   onSelectZone(zoneObj) {
     handleZoneSelect(zoneObj);
   },
+  onSelectEmpty() {
+    if (selectedNpcId.value) closeNpcDrawer();
+  },
   onSelectTrophy(trophy) {
     handleTrophySelect(trophy);
   },
@@ -633,11 +611,11 @@ async function mountOfficeEngine(targetStyle) {
     await nextTick();
     if (disposed || token !== mountToken || !factory) return;
 
-    const layout = syncLayout(props.groupId, layoutSeed.value, layoutCitizenCount.value, { pushToEngine: false });
+    const layout = syncLayout(props.groupId, layoutCitizenCount.value, { pushToEngine: false });
     const options = {
       layout,
       groupId: props.groupId || layout.groupId,
-      layoutSeed: layoutSeed.value,
+      layoutSeed: 0,
       citizenCount: layoutCitizenCount.value,
       residentMode: residentMode.value,
       showResidents: residentMode.value !== "off",
@@ -683,7 +661,7 @@ async function mountOfficeEngine(targetStyle) {
       engine.setFocusedNpcId(selectedNpcId.value);
     }
     engine.resize();
-    if (!props.active || activeModal.value === "map") {
+    if (!props.active || anyModalOpen.value) {
       engine.pause();
     }
   } catch (e) {
@@ -702,30 +680,8 @@ function selectOfficeStyle(style) {
   requestedStyle.value = normalized;
   emit("update:office-style", normalized);
   if (normalized === activeEngineStyle.value && engine) return;
+  preFocusCamera = null;
   void mountOfficeEngine(normalized);
-}
-
-async function randomizeFloorplan() {
-  if (props.readonly || randomizingLayout.value || !props.api || !props.groupId) return;
-  randomizingLayout.value = true;
-  try {
-    const res = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/settings`, "PATCH", {
-      randomizeLayout: true,
-    });
-    if (disposed) return;
-    if (typeof res?.layoutSeed === "number" && Number.isFinite(res.layoutSeed)) {
-      const nextSeed = Math.trunc(res.layoutSeed);
-      layoutSeed.value = nextSeed;
-      patchCachedSnapshotSeed(nextSeed);
-      const nextLayout = syncLayout(props.groupId, nextSeed, layoutCitizenCount.value, { pushToEngine: true });
-      activePreset.value = "overview";
-      emit("notice", `已切换为「${formatOfficeFloorplanLabel(nextLayout)}」专属户型`);
-    }
-  } catch (e) {
-    emit("error", e?.message || "更换户型失败");
-  } finally {
-    if (!disposed) randomizingLayout.value = false;
-  }
 }
 
 async function updateTownSetting(patch) {
@@ -746,11 +702,6 @@ async function updateTownSetting(patch) {
       if (res.vividness) vividness.value = res.vividness;
       residentMode.value = resolveResidentModeFromTown(res);
       engine?.setResidentMode(residentMode.value);
-      if (typeof res.layoutSeed === "number" && Number.isFinite(res.layoutSeed)) {
-        layoutSeed.value = Math.trunc(res.layoutSeed);
-        patchCachedSnapshotSeed(layoutSeed.value);
-        syncLayout(props.groupId, layoutSeed.value, layoutCitizenCount.value, { pushToEngine: true });
-      }
       if (res.budget) budgetInfo.value = res.budget;
     }
     emit("notice", "工作室设置已更新");
@@ -763,6 +714,7 @@ async function updateTownSetting(patch) {
 
 function resetTownCamera() {
   settingsPopoverOpen.value = false;
+  preFocusCamera = null;
   activePreset.value = "overview";
   engine?.resetCamera(true);
 }
@@ -782,22 +734,6 @@ function onChronicleStoryFocus({ employeeId, zone, draft }) {
   }
 }
 
-function onPromoteFromTavern({ prompt, participantIds }) {
-  openBoard({ track: "gold", prompt, assigneeIds: participantIds || [] });
-}
-
-function upsertSideQuest(quest) {
-  if (!quest?.id) return;
-  const list = [...(sideQuests.value || [])];
-  const idx = list.findIndex((q) => q.id === quest.id);
-  if (idx >= 0) list[idx] = quest;
-  else list.unshift(quest);
-  sideQuests.value = list;
-  if (quest.status === "completed") {
-    engine?.triggerConfetti();
-  }
-}
-
 function upsertTrophy(trophy) {
   if (!trophy?.id) return;
   const list = [...(trophies.value || [])];
@@ -806,11 +742,6 @@ function upsertTrophy(trophy) {
   else list.push(trophy);
   trophies.value = list;
   engine?.triggerConfetti();
-}
-
-function upsertTavernTopic(topic) {
-  if (!topic?.id) return;
-  tavernTopics.value = [topic, ...(tavernTopics.value || []).filter((t) => t.id !== topic.id)].slice(0, 12);
 }
 
 // Live SSE Town Event Handler (ZERO reconnect when switching 3D / 2.5D / Pixel!)
@@ -825,7 +756,7 @@ watch(() => props.townEvent, (ev) => {
   }
 
   if (ev.type === "npc_intent" && ev.data) {
-    syncClockAnchor(ev.data.townHour, ev.data.townDay, ev.data.dayPhase);
+    syncWallClock(ev.data.townDay);
     if (ev.data.weather) weather.value = ev.data.weather;
     if (Array.isArray(ev.data.intents) && ev.data.intents.length) {
       const byId = new Map((npcs.value || []).map((n) => [n.employeeId, { ...n }]));
@@ -871,19 +802,7 @@ watch(() => props.townEvent, (ev) => {
       activeWorldEvent.value = ev.data.event || null;
     }
     if (ev.data.weather) weather.value = ev.data.weather;
-    syncClockAnchor(ev.data.townHour, ev.data.townDay, ev.data.dayPhase);
-    if (typeof ev.data.layoutSeed === "number" && Number.isFinite(ev.data.layoutSeed)) {
-      const incomingSeed = Math.trunc(ev.data.layoutSeed);
-      if (incomingSeed !== layoutSeed.value) {
-        layoutSeed.value = incomingSeed;
-        patchCachedSnapshotSeed(incomingSeed);
-        const syncedLayout = syncLayout(props.groupId, incomingSeed, layoutCitizenCount.value, { pushToEngine: true });
-        activePreset.value = "overview";
-        if (!randomizingLayout.value) {
-          emit("notice", `已切换为「${formatOfficeFloorplanLabel(syncedLayout)}」专属户型`);
-        }
-      }
-    }
+    syncWallClock(ev.data.townDay);
     engine?.applyEvent(ev);
     if (ev.data.event?.effect === "fireworks") engine?.triggerFireworks();
     else if (ev.data.event?.effect === "confetti") engine?.triggerConfetti();
@@ -897,9 +816,7 @@ watch(() => props.townEvent, (ev) => {
     return;
   }
 
-  if (ev.type === "town_side_quest" && ev.data?.quest) {
-    upsertSideQuest(ev.data.quest);
-    engine?.applyEvent(ev);
+  if (ev.type === "town_side_quest") {
     return;
   }
 
@@ -929,14 +846,14 @@ watch(() => groupMapUserKey(props.user), () => {
 });
 
 watch(() => props.groupId, (gid) => {
+  preFocusCamera = null;
   selectedNpcId.value = "";
   activeModal.value = "";
   quickDraft.value = "";
   latestBoardReactions.value = null;
   activePreset.value = "overview";
   snapshot.value = null;
-  layoutSeed.value = 0;
-  syncLayout(gid, 0, layoutCitizenCount.value, { pushToEngine: true });
+  syncLayout(gid, layoutCitizenCount.value, { pushToEngine: true });
   void fetchSnapshot();
 });
 
@@ -950,10 +867,10 @@ watch(
 );
 
 watch(
-  [() => props.active, () => activeModal.value === "map"],
-  ([isActive, mapOpen]) => {
+  [() => props.active, anyModalOpen],
+  ([isActive, modalOpen]) => {
     if (!engine) return;
-    if (isActive && !mapOpen) {
+    if (isActive && !modalOpen) {
       engine.resume();
       void reportViewport(engine.getViewportSummary());
     } else {
@@ -965,6 +882,13 @@ watch(
   },
 );
 
+function onVisibilityChange() {
+  if (!document.hidden) {
+    syncWallClock();
+    scheduleClockTick();
+  }
+}
+
 function closePopoversOnOutside(e) {
   if (!alertPopoverOpen.value && !settingsPopoverOpen.value) return;
   const target = e.target;
@@ -974,16 +898,19 @@ function closePopoversOnOutside(e) {
 }
 
 onMounted(() => {
+  syncWallClock();
+  scheduleClockTick();
+  document.addEventListener("visibilitychange", onVisibilityChange);
   void fetchSnapshot();
   void mountOfficeEngine(requestedStyle.value);
-  clockTimer = setInterval(tickLocalClock, 5000);
   document.addEventListener("pointerdown", closePopoversOnOutside);
 });
 
 onBeforeUnmount(() => {
   disposed = true;
   mountToken++;
-  clearInterval(clockTimer);
+  clearTimeout(clockTimer);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
   document.removeEventListener("pointerdown", closePopoversOnOutside);
   void reportViewport({ hidden: true, mode: "classic" });
   destroyEngine();
@@ -1024,12 +951,12 @@ onBeforeUnmount(() => {
       <button type="button" class="mini-close" @click="loadError = ''">×</button>
     </p>
 
-    <!-- TOP-LEFT GLASS HUD: Studio Plaque + Per-Group Floorplan Randomizer -->
+    <!-- TOP-LEFT GLASS HUD: Studio Plaque (Immutable Deterministic Per-Group Layout) -->
     <div class="hud-corner hud-tl">
       <div class="tl-row">
         <div
           class="glass-pill studio-status-pill"
-          :title="`第 ${townDay} 日 · ${phaseInfo.label} · ${weatherInfo.label}`"
+          :title="`${floorplanLabel} · 第 ${townDay} 日 · ${phaseInfo.label} · ${weatherInfo.label}`"
         >
           <button
             v-if="openNavigation"
@@ -1045,24 +972,12 @@ onBeforeUnmount(() => {
           <span class="plaque-name truncate">{{ groupName }}</span>
           <span class="plaque-sep" aria-hidden="true">·</span>
           <span class="plaque-clock">{{ clockText }}</span>
-          <span class="plaque-weather">{{ weatherInfo.short }}</span>
+          <span class="plaque-weather" :title="weatherInfo.label">{{ weatherInfo.icon }} {{ weatherInfo.short }}</span>
           <span v-if="runningCount > 0" class="active-task-chip" title="正在执行中的真实任务">
             <span class="active-dot" aria-hidden="true"></span>
             {{ runningCount }}
           </span>
         </div>
-
-        <button
-          type="button"
-          class="glass-pill floorplan-pill"
-          :disabled="readonly || randomizingLayout"
-          :title="floorplanTooltip"
-          aria-label="更换本群专属户型"
-          @click="randomizeFloorplan"
-        >
-          <span class="dice-glyph" :class="{ spinning: randomizingLayout }" aria-hidden="true">🎲</span>
-          <span class="floorplan-text truncate">{{ floorplanLabel }}</span>
-        </button>
       </div>
 
       <div v-if="activeWorldEvent" class="world-event-pill" role="status">
@@ -1186,7 +1101,7 @@ onBeforeUnmount(() => {
                   @click="updateTownSetting({ vividness: opt.id })"
                 >
                   <strong>{{ opt.label }}</strong>
-                  <small>{{ opt.cap > 0 ? `${Math.round(opt.cap / 1000)}K/日` : "0 消耗" }}</small>
+                  <small>{{ opt.capLabel || (opt.cap > 0 ? `${Math.round(opt.cap / 1000)}K/日` : "0 消耗") }}</small>
                 </button>
               </div>
               <div v-if="budgetInfo && budgetInfo.dailyCap > 0" class="budget-meter">
@@ -1198,13 +1113,13 @@ onBeforeUnmount(() => {
                   <i :style="{ width: budgetPercent + '%' }"></i>
                 </div>
                 <small v-if="!budgetInfo.hasLightweightModel" class="budget-warn">
-                  未配置 lightweight 轻量模型，当前自动以零 Token 性格模板演绎。
+                  未配置 lightweight 轻量模型，当前自动以零 Token 生活剧集模板演绎。
                 </small>
               </div>
             </div>
 
             <div class="setting-block">
-              <span class="setting-label">常驻角色（咖啡师老麦 / 助理星璃 / 信使阿羽）</span>
+              <span class="setting-label">常驻角色（咖啡师老麦 / 行政星璃 / 内勤阿羽）</span>
               <div class="seg-row" role="radiogroup" aria-label="常驻角色显示模式">
                 <button
                   v-for="opt in RESIDENT_MODE_OPTIONS"
@@ -1277,14 +1192,13 @@ onBeforeUnmount(() => {
       </form>
 
       <nav class="micro-chip-row" aria-label="工作室快捷入口">
-        <button type="button" class="micro-chip" @click="openBoard({ track: 'gold' })">
+        <button type="button" class="micro-chip" @click="openBoard()">
           <span aria-hidden="true">📋</span>
           <span>看板</span>
-          <span v-if="awaitingSideQuestCount > 0" class="micro-dot" aria-hidden="true"></span>
         </button>
-        <button type="button" class="micro-chip" @click="openTavern('topic')">
-          <span aria-hidden="true">☕</span>
-          <span>茶水间</span>
+        <button type="button" class="micro-chip" @click="openTavern()">
+          <span aria-hidden="true">💬</span>
+          <span>群聊记录</span>
         </button>
         <button type="button" class="micro-chip" @click="openTownMap('territory')">
           <span aria-hidden="true">🗺️</span>
@@ -1296,7 +1210,7 @@ onBeforeUnmount(() => {
         </button>
         <button type="button" class="micro-chip" @click="openTrophyShelf">
           <span aria-hidden="true">🏆</span>
-          <span>纪念架</span>
+          <span>荣誉架</span>
         </button>
       </nav>
     </div>
@@ -1317,7 +1231,7 @@ onBeforeUnmount(() => {
       @refresh-work="emit('refresh-work')"
     />
 
-    <!-- 1v1 COLLEAGUE SLIDE-OVER DRAWER -->
+    <!-- 1v1 COLLEAGUE SLIDE-OVER DRAWER (3 clean tabs: 对话 | 委托 | 手记与关系) -->
     <TownNpcDrawer
       v-if="selectedNpc"
       :api="api"
@@ -1334,7 +1248,6 @@ onBeforeUnmount(() => {
       @close="closeNpcDrawer"
       @fly-to="engine?.flyToNpc($event)"
       @open-task="emit('open-task', $event)"
-      @open-employee="emit('open-employee', $event)"
       @trophy-claimed="upsertTrophy"
       @group-message-sent="emit('refresh-group')"
       @employee-updated="emit('refresh-group'); fetchSnapshot()"
@@ -1342,51 +1255,43 @@ onBeforeUnmount(() => {
       @error="emit('error', $event)"
     />
 
-    <!-- TASK BOARD & SIDE QUESTS MODAL -->
+    <!-- REAL TASK BOARD MODAL -->
     <TownBoardModal
       v-if="activeModal === 'board'"
       :api="api"
       :group-id="groupId"
       :employees="mergedEmployees"
       :work-members="workMembers"
-      :side-quests="sideQuests"
       :trophies="trophies"
       :latest-board-reactions="latestBoardReactions"
-      :initial-track="boardInitialTrack"
       :initial-assignee-ids="boardInitialAssignees"
       :initial-prompt="boardInitialPrompt"
       :readonly="readonly"
       @close="activeModal = ''"
       @open-task="activeModal = ''; emit('open-task', $event)"
       @posted="emit('refresh-group'); emit('refresh-work')"
-      @side-quest-updated="upsertSideQuest"
       @trophy-claimed="upsertTrophy"
       @notice="emit('notice', $event)"
     />
 
-    <!-- COFFEE BAR LOUNGE & GROUP LOG MODAL -->
+    <!-- COFFEE BAR GROUP CHAT LOG MODAL -->
     <TownTavernModal
       v-if="activeModal === 'tavern'"
       :api="api"
       :group-id="groupId"
       :group-name="groupName"
       :employees="mergedEmployees"
-      :tavern-topics="tavernTopics"
       :messages="messages"
       :avatars="avatars"
       :viewer-id="user?.id"
       :task-status="taskStatus"
       :work-task-lookup="workTaskLookup"
-      :initial-tab="tavernInitialTab"
       :readonly="readonly"
       @close="activeModal = ''"
-      @topic-created="upsertTavernTopic"
-      @promote-to-board="onPromoteFromTavern"
       @send-group-message="emit('refresh-group')"
       @open-classic="activeModal = ''; emit('switch-classic')"
       @open-task="activeModal = ''; emit('open-task', $event)"
       @open-employee="activeModal = ''; emit('open-employee', $event)"
-      @notice="emit('notice', $event)"
     />
 
     <!-- STUDIO MORNING CHRONICLE MODAL -->
@@ -1468,7 +1373,7 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
   font-weight: 600;
   box-shadow: 0 10px 30px rgba(15, 23, 42, 0.14);
-  backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(140%);
 }
 .stage-error-toast {
   position: absolute;
@@ -1487,7 +1392,7 @@ onBeforeUnmount(() => {
   font-size: 12px;
   font-weight: 600;
   box-shadow: 0 8px 24px rgba(185, 28, 28, 0.15);
-  backdrop-filter: blur(16px);
+  backdrop-filter: blur(12px);
 }
 .mini-close {
   border: 0;
@@ -1558,7 +1463,7 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
   font-weight: 600;
   box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
-  backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(140%);
   transition: background 0.15s ease, border-color 0.15s ease, transform 0.14s ease, box-shadow 0.15s ease;
 }
 button.glass-pill:hover:not(:disabled) {
@@ -1583,7 +1488,7 @@ button.glass-pill.active {
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.76);
   box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
-  backdrop-filter: blur(18px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(140%);
 }
 .seg-pill-btn {
   display: inline-flex;
@@ -1675,28 +1580,6 @@ button.glass-pill.active {
   background: #16a34a;
 }
 
-.floorplan-pill {
-  max-width: 204px;
-  padding: 0 11px;
-  font-size: 12px;
-  color: #334155;
-}
-.dice-glyph {
-  font-size: 13px;
-  flex: none;
-  display: inline-block;
-  transition: transform 0.25s ease;
-}
-.floorplan-pill:hover:not(:disabled) .dice-glyph {
-  transform: rotate(22deg);
-}
-.dice-glyph.spinning {
-  animation: spin 0.7s linear infinite;
-}
-.floorplan-text {
-  font-weight: 600;
-}
-
 .world-event-pill {
   display: inline-flex;
   align-items: center;
@@ -1709,7 +1592,7 @@ button.glass-pill.active {
   color: #92400e;
   font-size: 11.5px;
   box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
-  backdrop-filter: blur(16px);
+  backdrop-filter: blur(12px);
 }
 .world-event-pill small {
   color: #b45309;
@@ -1772,7 +1655,7 @@ button.urgent-pill:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.92);
   color: #15181e;
   box-shadow: 0 18px 46px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06);
-  backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(140%);
   display: grid;
   gap: 12px;
 }
@@ -1984,7 +1867,7 @@ button.urgent-pill:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.82);
   color: #15181e;
   box-shadow: 0 10px 30px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.05);
-  backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(140%);
   transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
 .quick-dispatch-bar:focus-within {
@@ -2067,12 +1950,6 @@ button.urgent-pill:hover:not(:disabled) {
   color: #1c4cbc;
   transform: translateY(-1px);
 }
-.micro-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #d97706;
-}
 
 /* Harmonized Vega Starlight Dark Glass Theme (ink-dark) */
 [data-town-theme="dark"] .glass-pill,
@@ -2112,8 +1989,7 @@ button.urgent-pill:hover:not(:disabled) {
 [data-town-theme="dark"] .plaque-clock {
   color: #a5b8e4;
 }
-[data-town-theme="dark"] .plaque-weather,
-[data-town-theme="dark"] .floorplan-pill {
+[data-town-theme="dark"] .plaque-weather {
   color: #cbd5f0;
 }
 [data-town-theme="dark"] .active-task-chip {
@@ -2270,9 +2146,6 @@ button.urgent-pill:hover:not(:disabled) {
   }
   .plaque-name {
     max-width: 96px;
-  }
-  .floorplan-pill {
-    max-width: 148px;
   }
 }
 </style>

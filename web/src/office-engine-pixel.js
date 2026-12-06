@@ -5969,7 +5969,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   function onCanvasClick(e) {
     if (camera.isClickSuppressed()) return;
     const hit = pickAt(e.clientX, e.clientY);
-    if (!hit) return;
+    if (!hit) {
+      callbacks.onSelectEmpty?.();
+      return;
+    }
 
     if (hit.kind === "edge_pointer") {
       flyToNpc(hit.id);

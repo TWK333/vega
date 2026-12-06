@@ -141,7 +141,7 @@ onBeforeUnmount(() => {
         <div v-else-if="!activeIssue" class="gazette-empty">
           <span class="empty-stamp">📰</span>
           <strong>今日晨报尚未发布</strong>
-          <p>团队成员正在积累最新进展与茶水间趣闻。离屏一段时间返回或度过一个完整周期后，信使阿羽会自动送上精选晨报。</p>
+          <p>团队成员正在积累最新进展与茶水间趣闻。离屏一段时间返回或度过一个完整周期后，内勤阿羽会自动送上精选简报。</p>
         </div>
 
         <div v-else class="stories-layout">
@@ -217,7 +217,7 @@ onBeforeUnmount(() => {
   background: rgba(255, 255, 255, 0.94);
   color: #15181e;
   box-shadow: 0 24px 68px rgba(15, 23, 42, 0.2), 0 4px 16px rgba(15, 23, 42, 0.06);
-  backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(140%);
 }
 .gazette-masthead {
   padding: 16px 20px 14px;

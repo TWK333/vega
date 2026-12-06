@@ -23,6 +23,8 @@ const emit = defineEmits(["close", "select-task", "select-bot", "refresh-work"])
 const kind = ref(props.initialKind === "star" ? "star" : "territory");
 const territoryMounted = ref(kind.value === "territory");
 const starMounted = ref(kind.value === "star");
+const territoryRef = ref(null);
+const starRef = ref(null);
 const fullscreen = ref(false);
 const searchOpen = ref(false);
 
@@ -36,6 +38,20 @@ watch(kind, (next) => {
   if (next === "star") starMounted.value = true;
   else territoryMounted.value = true;
 }, { immediate: true });
+
+watch(
+  [kind, territoryRef, starRef],
+  ([activeKind, territoryComp, starComp]) => {
+    if (activeKind === "territory") {
+      starComp?.pause?.();
+      territoryComp?.resume?.();
+    } else {
+      territoryComp?.pause?.();
+      starComp?.resume?.();
+    }
+  },
+  { flush: "post" },
+);
 
 const headerTitle = computed(() =>
   kind.value === "star" ? "✨ 磨砂白板 · 群星星图" : "🗺️ 玻璃战略室 · 疆域图",
@@ -192,6 +208,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
         <template v-if="territoryMounted">
           <div v-show="kind === 'territory'" class="map-pane">
             <GroupTerritoryMap
+              ref="territoryRef"
               :group="group"
               :members="members"
               :loading="loading"
@@ -211,6 +228,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
         <template v-if="starMounted">
           <div v-show="kind === 'star'" class="map-pane">
             <GroupStarMap
+              ref="starRef"
               :group="group"
               :members="members"
               :loading="loading"
@@ -272,7 +290,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   background: rgba(255, 255, 255, 0.94);
   color: #15181e;
   box-shadow: 0 24px 68px rgba(15, 23, 42, 0.22), 0 4px 16px rgba(15, 23, 42, 0.06);
-  backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(140%);
 }
 [data-town-theme="dark"] .town-map-modal {
   border-color: rgba(148, 174, 240, 0.18);

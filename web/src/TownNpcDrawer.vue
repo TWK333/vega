@@ -19,9 +19,11 @@ import { taskDisplayTitle } from "./conversation.js";
 import { taskLabel, taskTone, needsAttention, isEnded } from "./task-status";
 
 const EmployeeThoughts = defineVaporAsyncComponent(() => import("./EmployeeThoughts.vue"));
-const EmployeeMemories = defineVaporAsyncComponent(() => import("./EmployeeMemories.vue"));
-const EmployeeCapabilities = defineVaporAsyncComponent(() => import("./EmployeeCapabilities.vue"));
-const EmployeeSettings = defineVaporAsyncComponent(() => import("./EmployeeSettings.vue"));
+
+const ALLOWED_TABS = new Set(["chat", "tasks", "journal"]);
+function normalizeDrawerTab(tab) {
+  return ALLOWED_TABS.has(tab) ? tab : "chat";
+}
 
 const props = defineProps({
   api: Function,
@@ -32,7 +34,7 @@ const props = defineProps({
   trophies: { type: Array, default: () => [] },
   groupMessages: { type: Array, default: () => [] },
   employeeEvent: Object,
-  initialTab: { type: String, default: "chat" }, // chat | tasks | journal | memories | workshop
+  initialTab: { type: String, default: "chat" }, // chat | tasks | journal
   initialDraft: { type: String, default: "" },
   readonly: Boolean,
 });
@@ -41,7 +43,6 @@ const emit = defineEmits([
   "close",
   "fly-to",
   "open-task",
-  "open-employee",
   "trophy-claimed",
   "group-message-sent",
   "notice",
@@ -49,15 +50,13 @@ const emit = defineEmits([
   "employee-updated",
 ]);
 
-const activeTab = ref(props.initialTab || "chat");
-const workshopSub = ref("capabilities"); // capabilities | settings
+const activeTab = ref(normalizeDrawerTab(props.initialTab));
 const dossier = shallowRef(null);
 const dossierLoading = ref(false);
 const empDetail = ref(null);
 const empLoading = ref(false);
 const chatRevision = ref(0);
 const thoughtsRevision = ref(0);
-const savingSettings = ref(false);
 const sleepSaving = ref(false);
 const claimingIds = ref(new Set());
 const groupQuickDraft = ref("");
@@ -114,6 +113,8 @@ const seriousWorkLock = computed(() => {
 const portraitAnimate = computed(() => !seriousWorkLock.value);
 
 const latestEpisodic = computed(() => dossier.value?.episodicHighlights?.[0]?.summary || "");
+const activeLifeBeat = computed(() => String(dossier.value?.lifeBeat || props.npc?.lifeBeat || "").trim());
+const activeLifeArcTitle = computed(() => String(dossier.value?.lifeArcTitle || props.npc?.lifeArcTitle || "").trim());
 const activeZoneLabel = computed(() => getZoneLabel(props.npc?.zone) || dossier.value?.zoneLabel || "织星工作室");
 const activeActivityLabel = computed(() => dossier.value?.activityLabel || getActivityLabel(props.npc?.activity));
 const moodWeather = computed(() => dossier.value?.moodWeather || props.npc?.moodWeather || "");
@@ -133,18 +134,11 @@ const nonOwnerGroupMsgs = computed(() => {
     .slice(-16);
 });
 
-const tabs = computed(() => {
-  const base = [
-    { id: "chat", label: "对话", badge: 0 },
-    { id: "tasks", label: "任务", badge: urgentCount.value || empTasks.value.filter((t) => !isEnded(t.status)).length },
-    { id: "journal", label: "共事手记", badge: dossier.value?.reverseQuests?.length || (props.npc?.reverseQuest ? 1 : 0) },
-  ];
-  if (isMine.value) {
-    base.push({ id: "memories", label: "记忆", badge: empDetail.value?.memories?.length || 0 });
-    base.push({ id: "workshop", label: "配置", badge: 0 });
-  }
-  return base;
-});
+const tabs = computed(() => [
+  { id: "chat", label: "对话", badge: 0 },
+  { id: "tasks", label: "委托", badge: urgentCount.value || empTasks.value.filter((t) => !isEnded(t.status)).length },
+  { id: "journal", label: "手记与关系", badge: dossier.value?.reverseQuests?.length || (props.npc?.reverseQuest ? 1 : 0) },
+]);
 
 let loadToken = 0;
 async function loadDossierAndDetail() {
@@ -188,9 +182,7 @@ function applyInitialDraft(text) {
 }
 
 watch(employeeId, () => {
-  if (!isMine.value && (activeTab.value === "memories" || activeTab.value === "workshop")) {
-    activeTab.value = "chat";
-  }
+  activeTab.value = normalizeDrawerTab(activeTab.value);
   dossier.value = null;
   empDetail.value = null;
   void loadDossierAndDetail();
@@ -201,7 +193,7 @@ watch(() => props.initialDraft, (val) => {
 }, { immediate: true });
 
 watch(() => props.initialTab, (val) => {
-  if (val) activeTab.value = val;
+  if (val) activeTab.value = normalizeDrawerTab(val);
 });
 
 async function refreshOwnEmployee() {
@@ -210,59 +202,6 @@ async function refreshOwnEmployee() {
     empDetail.value = await props.api(`/employees/${encodeURIComponent(employeeId.value)}?stepSummaries=1`);
     emit("employee-updated", employeeId.value);
   } catch {}
-}
-
-async function saveMemory(data) {
-  if (!isMine.value || !employeeId.value) return false;
-  try {
-    await props.api(`/employees/${encodeURIComponent(employeeId.value)}`, "POST", { action: "memory_propose", source: "ui", ...data });
-    await refreshOwnEmployee();
-    return true;
-  } catch (e) {
-    errorMsg.value = e?.message || "保存记忆失败";
-    return false;
-  }
-}
-
-async function forgetMemory(m) {
-  if (!isMine.value || !employeeId.value) return;
-  await props.api(`/employees/${encodeURIComponent(employeeId.value)}`, "POST", { action: "memory_forget", id: m.id });
-  await refreshOwnEmployee();
-}
-
-async function resolveMemory(data) {
-  if (!isMine.value || !employeeId.value) return;
-  await props.api(`/employees/${encodeURIComponent(employeeId.value)}`, "POST", { action: "memory_resolve", ...data });
-  await refreshOwnEmployee();
-}
-
-async function pinMemory(m, pinned = true) {
-  if (!isMine.value || !employeeId.value) return;
-  await props.api(`/employees/${encodeURIComponent(employeeId.value)}`, "POST", { action: "memory_pin", id: m.id, pinned });
-  await refreshOwnEmployee();
-}
-
-function searchMemory(data) {
-  return props.api(`/employees/${encodeURIComponent(employeeId.value)}`, "POST", { action: "memory_search", ...data });
-}
-
-async function saveSettings(payload) {
-  if (!isMine.value || savingSettings.value) return;
-  savingSettings.value = true;
-  errorMsg.value = "";
-  try {
-    await props.api(`/employees/${encodeURIComponent(employeeId.value)}/control`, "POST", {
-      action: "settings",
-      name: payload?.name ?? empDetail.value?.name,
-      instruction: payload?.instruction ?? empDetail.value?.instruction,
-    });
-    await refreshOwnEmployee();
-    emit("notice", "成员配置已保存");
-  } catch (e) {
-    errorMsg.value = e?.message || "保存设置失败";
-  } finally {
-    savingSettings.value = false;
-  }
 }
 
 async function toggleSleep(next) {
@@ -315,18 +254,8 @@ function onThoughtChat(thought) {
 
 function onThoughtAction(thought) {
   const target = thought?.actionTarget;
-  if (!target || target === "chat") return onThoughtChat(thought);
   if (target === "tasks") {
     activeTab.value = "tasks";
-    return;
-  }
-  if (target === "memories") {
-    activeTab.value = "memories";
-    return;
-  }
-  if (target === "capabilities" || target === "settings") {
-    activeTab.value = "workshop";
-    workshopSub.value = target === "settings" ? "settings" : "capabilities";
     return;
   }
   onThoughtChat(thought);
@@ -396,23 +325,13 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
         <button type="button" class="mini-glass-btn" title="镜头定位到该同事" aria-label="定位同事" @click="emit('fly-to', employeeId)">
           🎯
         </button>
-        <button
-          v-if="isMine"
-          type="button"
-          class="mini-glass-btn"
-          title="打开成员完整独立页"
-          aria-label="打开完整页"
-          @click="emit('open-employee', employeeId)"
-        >
-          <Icon name="external" :size="13" />
-        </button>
         <button type="button" class="mini-glass-btn" title="关闭抽屉 (Esc)" aria-label="关闭抽屉" @click="emit('close')">
           <Icon name="close" :size="14" />
         </button>
       </div>
     </header>
 
-    <!-- 5 Compact Tabs -->
+    <!-- 3 Compact Tabs: 对话 | 委托 | 手记与关系 -->
     <nav class="drawer-tabs" role="tablist" aria-label="成员页签">
       <button
         v-for="tab in tabs"
@@ -449,9 +368,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
           :event="scopedChatEvent"
           :tasks="empDetail?.tasks || empTasks"
           :task-by-id="ownTaskMap"
-          :remember="saveMemory"
           @task="emit('open-task', { employeeId, taskId: $event })"
-          @open-settings="activeTab = 'workshop'; workshopSub = 'settings'"
           @wake="toggleSleep(false)"
         />
       </template>
@@ -536,9 +453,17 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
       </div>
     </div>
 
-    <!-- TAB 3: ZERO-NUMBER CO-OP JOURNAL, ASYMMETRIC COLLEAGUE BONDS & REVERSE QUESTS -->
+    <!-- TAB 3: ZERO-NUMBER CO-OP JOURNAL, PERSONAL LIFE BEAT, ASYMMETRIC COLLEAGUE BONDS & REVERSE QUESTS -->
     <div v-else-if="activeTab === 'journal'" class="drawer-pane scroll-pane">
-      <div v-if="dossierLoading && !dossier" class="drawer-loading">正在翻阅共事手记与团队印象…</div>
+      <div v-if="dossierLoading && !dossier" class="drawer-loading">正在翻阅手记与团队印象…</div>
+
+      <section v-if="activeLifeBeat" class="life-beat-card" aria-label="近期生活">
+        <div class="life-beat-head">
+          <span class="life-beat-kicker">🌿 近期生活</span>
+          <span v-if="activeLifeArcTitle" class="life-arc-pill">{{ activeLifeArcTitle }}</span>
+        </div>
+        <p class="life-beat-text">近期生活：{{ activeLifeBeat }}</p>
+      </section>
 
       <section class="journal-section">
         <h3>📖 共事印记</h3>
@@ -612,57 +537,6 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
         />
       </section>
     </div>
-
-    <!-- TAB 4: MEMORIES (mine only) -->
-    <div v-else-if="activeTab === 'memories' && isMine" class="drawer-pane scroll-pane">
-      <EmployeeMemories
-        :key="'mem-' + employeeId"
-        :memories="empDetail?.memories || []"
-        :can-manage="Boolean(empDetail?.canManage ?? true) && !readonly"
-        :save="saveMemory"
-        :forget="forgetMemory"
-        :resolve="resolveMemory"
-        :pin="pinMemory"
-        :search="searchMemory"
-      />
-    </div>
-
-    <!-- TAB 5: WORKSHOP (Capabilities + Settings, mine only) -->
-    <div v-else-if="activeTab === 'workshop' && isMine" class="drawer-pane workshop-pane">
-      <div class="sub-switch">
-        <button type="button" :class="{ active: workshopSub === 'capabilities' }" @click="workshopSub = 'capabilities'">
-          🛠️ 技能 / MCP
-        </button>
-        <button type="button" :class="{ active: workshopSub === 'settings' }" @click="workshopSub = 'settings'">
-          ⚙️ 资料与作息
-        </button>
-      </div>
-      <div class="workshop-body">
-        <EmployeeCapabilities
-          v-if="workshopSub === 'capabilities'"
-          :key="'cap-' + employeeId"
-          :api="api"
-          :employee-id="employeeId"
-          @error="errorMsg = $event"
-          @notice="emit('notice', $event)"
-        />
-        <EmployeeSettings
-          v-else-if="empDetail"
-          :key="'set-' + employeeId"
-          :employee="empDetail"
-          :api="api"
-          :saving="savingSettings"
-          :sleep-saving="sleepSaving"
-          :deleting="false"
-          resetting=""
-          @save="saveSettings"
-          @toggle-sleep="toggleSleep"
-          @avatar="empDetail && (empDetail.avatar = $event.avatar); emit('employee-updated', employeeId)"
-          @cancel="activeTab = 'chat'"
-        />
-        <div v-else class="drawer-loading">正在加载成员配置…</div>
-      </div>
-    </div>
   </aside>
 </template>
 
@@ -682,7 +556,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   background: rgba(255, 255, 255, 0.94);
   color: #15181e;
   box-shadow: -12px 16px 48px rgba(15, 23, 42, 0.18), 0 2px 10px rgba(15, 23, 42, 0.06);
-  backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: blur(14px) saturate(140%);
 }
 .drawer-header {
   display: flex;
@@ -868,6 +742,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 }
 .chat-pane {
   background: var(--surface, #ffffff);
+}
+.chat-pane :deep(.sleep-strip .link) {
+  display: none;
 }
 .scroll-pane {
   overflow-y: auto;
@@ -1187,42 +1064,42 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   font-size: 10.5px;
   color: #64748b;
 }
+.life-beat-card {
+  display: grid;
+  gap: 5px;
+  padding: 11px 13px;
+  border: 1px solid rgba(22, 131, 74, 0.2);
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(240, 253, 244, 0.92) 0%, rgba(248, 250, 252, 0.96) 100%);
+}
+.life-beat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.life-beat-kicker {
+  font-size: 11px;
+  font-weight: 700;
+  color: #15803d;
+}
+.life-arc-pill {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(22, 131, 74, 0.1);
+  color: #166534;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.life-beat-text {
+  margin: 0;
+  font-size: 12.5px;
+  color: #1e293b;
+  line-height: 1.5;
+}
 .thoughts-embed {
   padding-top: 10px;
   border-top: 1px solid rgba(15, 23, 42, 0.08);
-}
-.workshop-pane {
-  background: var(--surface, #ffffff);
-}
-.sub-switch {
-  display: flex;
-  gap: 6px;
-  padding: 8px 14px;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
-  background: rgba(248, 250, 252, 0.72);
-}
-.sub-switch button {
-  min-height: 28px;
-  padding: 0 11px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  border-radius: 999px;
-  background: #ffffff;
-  color: #475569;
-  font-size: 12px;
-  font-weight: 500;
-}
-.sub-switch button.active {
-  border-color: rgba(40, 96, 225, 0.36);
-  background: rgba(235, 241, 255, 0.9);
-  color: #1c4cbc;
-  font-weight: 600;
-}
-.workshop-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
 }
 
 /* Dark Glass Theme (ink-dark) */
@@ -1256,25 +1133,35 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 [data-town-theme="dark"] .view-who {
   color: #eef2ff;
 }
+[data-town-theme="dark"] .life-beat-card {
+  border-color: rgba(74, 222, 128, 0.24);
+  background: linear-gradient(135deg, rgba(20, 48, 36, 0.56) 0%, rgba(22, 30, 50, 0.8) 100%);
+}
+[data-town-theme="dark"] .life-beat-kicker {
+  color: #86efac;
+}
+[data-town-theme="dark"] .life-arc-pill {
+  background: rgba(74, 222, 128, 0.16);
+  color: #bbf7d0;
+}
+[data-town-theme="dark"] .life-beat-text {
+  color: #e2e8f0;
+}
 [data-town-theme="dark"] .drawer-tabs,
-[data-town-theme="dark"] .sub-switch,
 [data-town-theme="dark"] .guest-composer {
   background: rgba(14, 19, 34, 0.72);
   border-color: rgba(148, 174, 240, 0.12);
 }
 [data-town-theme="dark"] .d-tab,
-[data-town-theme="dark"] .sub-switch button,
 [data-town-theme="dark"] .glass-sm-btn {
   color: #9aa6c4;
 }
-[data-town-theme="dark"] .sub-switch button,
 [data-town-theme="dark"] .glass-sm-btn {
   background: rgba(255, 255, 255, 0.05);
   border-color: rgba(148, 174, 240, 0.16);
   color: #cbd5f0;
 }
-[data-town-theme="dark"] .d-tab.active,
-[data-town-theme="dark"] .sub-switch button.active {
+[data-town-theme="dark"] .d-tab.active {
   background: rgba(122, 162, 255, 0.2);
   border-color: rgba(122, 162, 255, 0.38);
   color: #dce7ff;
