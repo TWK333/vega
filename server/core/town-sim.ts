@@ -46,6 +46,7 @@ import {
   type TownNpcSnapshot,
   type TownReverseQuest,
   type TownRumorView,
+  type TownSettingsPatch,
   type TownSideQuest,
   type TownSnapshot,
   type TownState,
@@ -60,6 +61,7 @@ import {
   type TownZoneId,
   type VividnessTier,
 } from "../../shared/town-types";
+import { pickNextDistinctLayoutSeed } from "../../shared/office-layout";
 import {
   NPC_WORLD_STATE_KIND,
   TOWN_STATE_KIND,
@@ -300,6 +302,13 @@ function newId(prefix: string) {
 
 function clamp(v: number, min: number, max: number) {
   return Math.max(min, Math.min(max, v));
+}
+
+function normalizeLayoutSeed(value: unknown, fallback = 0): number {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.abs(Math.trunc(value)) % 2_147_483_647;
+  }
+  return fallback;
 }
 
 function stableHash(seed: string): number {
@@ -620,6 +629,7 @@ export class TownSimulation {
       vividness: "vivid",
       showResidents: true,
       residentMode: "auto",
+      layoutSeed: 0,
       activeEvent: null,
       recentCompletions: [],
       lastActiveAt: now,
@@ -640,6 +650,7 @@ export class TownSimulation {
         raw.residentMode = raw.showResidents === false ? "off" : "auto";
       }
       raw.showResidents = raw.residentMode !== "off";
+      raw.layoutSeed = normalizeLayoutSeed(raw.layoutSeed, 0);
       raw.budget = normalizeBudgetLedger(raw.budget, raw.vividness, now);
       if (raw.activeEvent && raw.activeEvent.endsAt <= now) {
         raw.activeEvent = null;
@@ -1145,6 +1156,7 @@ export class TownSimulation {
           townHour: clock.townHour,
           townDay: clock.townDay,
           dayPhase: clock.dayPhase,
+          layoutSeed: town.layoutSeed ?? 0,
         },
       });
     }
@@ -1630,6 +1642,7 @@ export class TownSimulation {
         vividness: town.vividness,
         showResidents: town.showResidents,
         residentMode: town.residentMode || (town.showResidents ? "auto" : "off"),
+        layoutSeed: town.layoutSeed ?? 0,
         activeEvent: town.activeEvent,
         budget: this.drama.governor.budgetStatus(town, { hasLightweightModel: hasModel, paused, now }),
       },
@@ -1647,11 +1660,12 @@ export class TownSimulation {
   async updateSettings(
     viewer: Viewer,
     groupId: string,
-    patch: { vividness?: unknown; showResidents?: unknown; residentMode?: unknown },
+    patch: Partial<Record<keyof TownSettingsPatch, unknown>>,
   ): Promise<TownSnapshot["town"]> {
     const now = this.now();
     await this.engine.groups.mine(viewer, groupId);
     assert(viewer.role !== "viewer", "只读账号不能修改小镇设置");
+    let layoutChanged = false;
     const town = await this.store.transaction(async () => {
       const current = await this.ensureTownState(groupId, now);
       if (patch.vividness !== undefined) {
@@ -1667,11 +1681,39 @@ export class TownSimulation {
         current.showResidents = Boolean(patch.showResidents);
         current.residentMode = current.showResidents ? (current.residentMode === "all" ? "all" : "auto") : "off";
       }
+      if (patch.randomizeLayout === true) {
+        const prevSeed = current.layoutSeed ?? 0;
+        const nextSeed = pickNextDistinctLayoutSeed(groupId, prevSeed);
+        current.layoutSeed = nextSeed;
+        layoutChanged = nextSeed !== prevSeed;
+      } else if (patch.layoutSeed !== undefined) {
+        assert(
+          typeof patch.layoutSeed === "number" && Number.isFinite(patch.layoutSeed),
+          "户型种子必须为有效数字",
+        );
+        const nextSeed = normalizeLayoutSeed(patch.layoutSeed, 0);
+        if (nextSeed !== (current.layoutSeed ?? 0)) layoutChanged = true;
+        current.layoutSeed = nextSeed;
+      }
       current.updatedAt = now;
       await this.store.save(TOWN_STATE_KIND, `g:${groupId}`, current);
       return current;
     });
     const clock = computeTownClock(town.clockAnchorMs, now, town.dayCycleMs);
+    if (layoutChanged) {
+      this.engine.emit({
+        type: "town_event",
+        data: {
+          groupId,
+          event: town.activeEvent,
+          weather: town.weather,
+          townHour: clock.townHour,
+          townDay: clock.townDay,
+          dayPhase: clock.dayPhase,
+          layoutSeed: town.layoutSeed ?? 0,
+        },
+      });
+    }
     const hasModel = await this.drama.hasLightweightModel();
     return {
       groupId,
@@ -1683,6 +1725,7 @@ export class TownSimulation {
       vividness: town.vividness,
       showResidents: town.showResidents,
       residentMode: town.residentMode || (town.showResidents ? "auto" : "off"),
+      layoutSeed: town.layoutSeed ?? 0,
       activeEvent: town.activeEvent,
       budget: this.drama.governor.budgetStatus(town, {
         hasLightweightModel: hasModel,
@@ -2731,6 +2774,7 @@ export class TownSimulation {
         townHour: clock.townHour,
         townDay: clock.townDay,
         dayPhase: clock.dayPhase,
+        layoutSeed: town.layoutSeed ?? 0,
       },
     });
     return event;

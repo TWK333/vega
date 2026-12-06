@@ -26,6 +26,12 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const file = id.replace(/\\/g, "/").split("?", 1)[0];
+          if (
+            file.includes("/node_modules/three/")
+            || /\/web\/src\/office-engine-3d\.js$/.test(file)
+          ) {
+            return "office-3d";
+          }
           if (file.includes("/node_modules/vue/") || file.includes("/node_modules/@vue/")) {
             return "vendor-vue";
           }
@@ -36,7 +42,7 @@ export default defineConfig({
             return "pixel-avatar";
           }
           if (
-            /\/shared\/town-[\w-]+\.ts$/.test(file)
+            /\/shared\/(?:town-[\w-]+|office-layout)\.ts$/.test(file)
             || /\/web\/src\/(?:town-(?:engine|pathfinding|ui|stage-pref)|chibi-locomotion|use-map-camera)\.js$/.test(file)
           ) {
             return "pixel-town";

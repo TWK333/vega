@@ -173,6 +173,8 @@ export type TownState = {
   vividness: VividnessTier;
   showResidents: boolean;
   residentMode?: TownResidentMode;
+  /** Deterministic per-group Modern Office layout seed (default 0; supports 「一群一户」). */
+  layoutSeed?: number;
   activeEvent: TownWorldEvent | null;
   /** Consecutive completed real tasks inside a rolling window to trigger Harvest Fireworks at 3. */
   recentCompletions: number[];
@@ -535,6 +537,14 @@ export type TownBudgetStatus = {
   paused: boolean;
 };
 
+export type TownSettingsPatch = {
+  vividness?: VividnessTier;
+  showResidents?: boolean;
+  residentMode?: TownResidentMode;
+  layoutSeed?: number;
+  randomizeLayout?: boolean;
+};
+
 export type TownStateView = {
   groupId: string;
   townHour: number; // 0..23.99
@@ -545,6 +555,7 @@ export type TownStateView = {
   vividness: VividnessTier;
   showResidents: boolean;
   residentMode: TownResidentMode;
+  layoutSeed?: number;
   activeEvent: TownWorldEvent | null;
   budget: TownBudgetStatus;
 };
@@ -676,6 +687,7 @@ export type TownSseEvent =
         townHour: number;
         townDay: number;
         dayPhase: TownDayPhase;
+        layoutSeed?: number;
       };
     }
   | {
