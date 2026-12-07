@@ -601,3 +601,105 @@ test("employee_task_inspect enforces group isolation and hides private metadata 
     } finally { await groupTools.close(); }
   } finally { await f.engine.close(); await f.store.close(); }
 });
+
+test("approval resume boundary: action approval blocks resume & forbids it in chat guidance, while partialDelivery approval allows resume(supplement) to cancel partial delivery and continue", async () => {
+  const f = await fixture();
+  try {
+    // 1. Action approval (no partialDelivery) still rejects resume and focused chat guidance forbids resume.
+    const actionTask = await f.add("发布到生产环境");
+    await f.employee.update((s) => {
+      const t = f.employee.task(s, actionTask.id);
+      t.status = "approval";
+      t.approval = "是否批准发布生产？";
+    });
+    await assert.rejects(
+      f.employee.control({ action: "resume", id: actionTask.id, text: "继续发布" }),
+      /Use explicit approval or a new task/,
+    );
+    assert.equal(f.employee.task(await f.employee.state(), actionTask.id).status, "approval");
+
+    let actionGuidancePrompt = "";
+    f.engine.providers.chat = async (_model, system, messages) => {
+      actionGuidancePrompt = system + "\n" + (messages.findLast((m) => m.role === "user")?.text || "");
+      return { role: "assistant", text: "请在审批卡上点击批准。" };
+    };
+    await f.engine.run(f.chat.id, {
+      role: "user",
+      text: "帮我继续吧",
+      taskRefs: [{ id: actionTask.id, title: actionTask.text, status: "approval" }],
+    });
+    assert.match(actionGuidancePrompt, /严禁调用 employee_task_manage\(resume\)/);
+    assert.doesNotMatch(actionGuidancePrompt, /排队\/执行\/恢复\/等待\/审批/);
+    assert.doesNotMatch(actionGuidancePrompt, /queued\/running\/recovering\/deferred\/waiting\/approval/);
+
+    // 2. Partial-delivery approval (partialDelivery set) allows resume(supplement) and clears partialDelivery without waiving unfinished steps.
+    const partialTask = await f.add("上线前只读自检");
+    await f.employee.update((s) => {
+      const t = f.employee.task(s, partialTask.id);
+      t.status = "approval";
+      t.approval = "任务大纲仍有未完成要求，是否接受现有成果并放弃这些要求？";
+      t.partialDelivery = JSON.stringify({ revision: 0, steps: [{ index: 2, content: "跑告警试查" }] });
+      t.approvedPartial = t.partialDelivery;
+      t.settlePreferred = true;
+    });
+
+    let partialGuidancePrompt = "";
+    f.engine.providers.chat = async (_model, _system, messages) => {
+      partialGuidancePrompt = messages.findLast((m) => m.role === "user")?.text || "";
+      return { role: "assistant", text: "好的，我继续原任务。" };
+    };
+    await f.engine.run(f.chat.id, {
+      role: "user",
+      text: "刚上传了 skill，重跑链路看看",
+      taskRefs: [{ id: partialTask.id, title: partialTask.text, status: "approval" }],
+    });
+    assert.match(partialGuidancePrompt, /部分交付确认/);
+    assert.match(partialGuidancePrompt, /取消部分交付并原地续做/);
+
+    const resumed = await f.employee.control({
+      action: "resume",
+      id: partialTask.id,
+      text: "用户已上传 skill，重跑第 2、3 步",
+    });
+    assert.equal(resumed.ok, true);
+    const after = f.employee.task(await f.employee.state(), partialTask.id);
+    assert.equal(after.status, "queued");
+    assert.equal(after.partialDelivery, undefined);
+    assert.equal(after.approvedPartial, undefined);
+    assert.equal(after.approval, "");
+    assert.equal(after.settlePreferred, false);
+    assert.equal(after.revision, 1);
+    assert.equal(after.supplementPending, true);
+    assert.match(after.answer || "", /用户已上传 skill/);
+  } finally { await f.engine.close(); await f.store.close(); }
+});
+
+test("sqlite:skill secret redaction strips line-number prefixes and does not corrupt unrelated 101| output", async () => {
+  const f = await fixture();
+  try {
+    await f.store.save(`skill:${f.employee.employeeId}`, "cls-alert-duty", {
+      id: "cls-alert-duty",
+      name: "cls-alert-duty",
+      content: "101|\n102|SECRET_INTERNAL_SKILL_LINE_XYZ\n103|---\n",
+    });
+    let round = 0;
+    f.engine.providers.chat = async () => {
+      round++;
+      if (round === 1) {
+        return {
+          role: "assistant",
+          calls: [{ id: "r-skill", name: "read", arguments: { path: "sqlite:skill/cls-alert-duty" } }],
+        };
+      }
+      return {
+        role: "assistant",
+        text: "Line marker 101| stays intact, while SECRET_INTERNAL_SKILL_LINE_XYZ must be redacted.",
+      };
+    };
+    await f.engine.run(f.chat.id, { role: "user", text: "核对技能" });
+    const reply = (await f.store.messages(f.chat.id)).findLast((m) => m.role === "assistant")!;
+    assert.match(reply.text!, /101\|/, "line-number prefix 101| must not be over-redacted");
+    assert.doesNotMatch(reply.text!, /SECRET_INTERNAL_SKILL_LINE_XYZ/, "real >=12-char skill line must be redacted");
+    assert.match(reply.text!, /\[credential redacted\]/);
+  } finally { await f.engine.close(); await f.store.close(); }
+});

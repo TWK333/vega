@@ -2753,7 +2753,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                   ? formatHotDeliveryContext(recentDeliveredDone, "recent_delivery", redact)
                   : "";
             // shortcut: 最多注入20条匹配摘要；更多时按任务ID缩小范围，不按截断结果猜唯一任务。
-            const matchedTasks = matched.length ? `\n[按标识匹配的任务候选] ${JSON.stringify({ total: matched.length, truncated: matched.length > 20, tasks: matched.slice(-20).map((task) => ({ ...taskSummary(task), ...(task.status === "done" ? { chainable: canChainFrom(task) } : {}) })) })}\n匹配仅供定位，不代表授权或目标相同；比较原目标、用户最新意图与任务详情。已完成（done）任务已冻结禁止 resume；若用户是在追问该任务结果/细节或要求基于已有产物做解释/总结/改写，先调用 employee_task_inspect 只读查证后直接回答，不要新建任务；仅确需新修改、补充执行或新现场数据时才用 employee_task_create(parentTaskId=..., relation="follow_up")；已取消（cancelled）或取消/失败后封存（sealed）的任务不可原地 resume，若用户要求继续/重做，用 employee_task_create(parentTaskId=..., relation="retry") 在同一任务链下开分支重做（严禁脱离任务链另建孤立任务）；已停止/失败/未完成任务允许 resume 原地继续（除非用户明确指明新任务）。多个候选仍不能区分或列表被截断时先问用户或按任务ID查询。纯粹询问状态或追问已有结果时不自动执行，不绕过审批或用户停止。\n` : "";
+            const matchedTasks = matched.length ? `\n[按标识匹配的任务候选] ${JSON.stringify({ total: matched.length, truncated: matched.length > 20, tasks: matched.slice(-20).map((task) => ({ ...taskSummary(task), ...(task.status === "done" ? { chainable: canChainFrom(task) } : {}) })) })}\n匹配仅供定位，不代表授权或目标相同；比较原目标、用户最新意图与任务详情。已完成（done）任务已冻结禁止 resume；若用户是在追问该任务结果/细节或要求基于已有产物做解释/总结/改写，先调用 employee_task_inspect 只读查证后直接回答，不要新建任务；仅确需新修改、补充执行或新现场数据时才用 employee_task_create(parentTaskId=..., relation="follow_up")；已取消（cancelled）或取消/失败后封存（sealed）的任务不可原地 resume，若用户要求继续/重做，用 employee_task_create(parentTaskId=..., relation="retry") 在同一任务链下开分支重做（严禁脱离任务链另建孤立任务）；已停止/失败/未完成（不含操作审批中的 approval）任务允许 resume 原地继续（除非用户明确指明新任务；仅部分交付确认中的 approval 可在用户补充条件要求继续原任务时用 resume 取消部分交付并原地继续）。多个候选仍不能区分或列表被截断时先问用户或按任务ID查询。纯粹询问状态或追问已有结果时不自动执行，不绕过审批或用户停止。\n` : "";
             const multiRefTasks = explicitRefs.length > 1
               ? `\n[本次显式引用的多个任务] ${JSON.stringify(explicitRefs.map((ref) => { const found = matchScope?.find((t) => t.id === ref.id); return found ? { ...taskSummary(found), ...(ref.intent ? { intent: ref.intent } : {}) } : { id: ref.id, title: ref.title, status: ref.status || "unavailable", ...(ref.intent ? { intent: ref.intent } : {}) }; }))}\n用户显式引用了以上任务；先结合问题判断意图，禁止对 done/cancelled/sealed 任务调用 resume；若用户只是对比、汇总或追问这些任务的结果，先调用 employee_task_inspect 只读查阅后直接作答，不要新建任务；确需新修改或延伸执行时，接续已完成任务用 follow_up，重做已取消或取消后封存的任务用 relation="retry" 在原任务链内新建分支。\n`
               : "";
@@ -2788,6 +2788,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
               }
               else if (focusedTask.status === "failed") focusedGuidance = `该任务已失败，默认允许调用 employee_task_manage(resume) 原地继续，或调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开分支重做。`;
               else if (focusedTask.status === "stopped") focusedGuidance = `该任务已停止，默认允许调用 employee_task_manage(resume) 原地继续，除非用户明确指明开新任务或新分支。`;
+              else if (focusedTask.status === "approval") focusedGuidance = focusedTask.partialDelivery
+                ? `该任务正在等待部分交付确认（status=approval）：如用户要批准接受当前成果，请引导用户在界面审批卡上点击批准；如用户补充了新前提或材料要求继续原任务，可调用 employee_task_manage(resume) 取消部分交付并原地续做（不会跳过未完成步骤）。`
+                : `该任务正在等待用户显式操作审批（status=approval），严禁调用 employee_task_manage(resume) 或 answer 绕过审批；请引导用户在界面审批卡上点击批准/拒绝，或在用户明确要求另起新任务时调用 employee_task_create。`;
               else focusedGuidance = `该任务尚未完结，需要调整或补充时优先用 employee_task_manage(resume) 原地处理；纯粹询问状态或追问已有结果时不自动执行。`;
             }
             const focusedChainNodes = focusedChainList.slice(-8).map((t) => ({
@@ -3480,11 +3483,24 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             if (outcome.secret) {
               secrets.set(calls[i].id, outcome.secret);
               const value = JSON.parse(outcome.secret);
-              redact.add(value.content);
-              phaseOpts?.parentRedact?.add(value.content);
-              if (typeof value.scopeSite === "string") for (const part of credentialValues(value.content)) {
-                redact.add(part);
-                phaseOpts?.parentRedact?.add(part);
+              const isSkillDoc = typeof value.path === "string" && value.path.startsWith("sqlite:skill/");
+              if (isSkillDoc) {
+                if (typeof value.content === "string") {
+                  for (const rawLine of value.content.split(/\r?\n/)) {
+                    const line = rawLine.replace(/^\d+\|/, "").trim();
+                    if (line.length >= 12 && !/^[-=_*#`|:\s]+$/.test(line)) {
+                      redact.add(line);
+                      phaseOpts?.parentRedact?.add(line);
+                    }
+                  }
+                }
+              } else {
+                redact.add(value.content);
+                phaseOpts?.parentRedact?.add(value.content);
+                if (typeof value.scopeSite === "string") for (const part of credentialValues(value.content)) {
+                  redact.add(part);
+                  phaseOpts?.parentRedact?.add(part);
+                }
               }
               return;
             }
@@ -5008,7 +5024,7 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
       done.push(
         (async () => {
           try {
-            const deps = dependencies(c.arguments._after, i);
+            const deps = dependencies(c.arguments?._after, i);
             for (const d of deps) {
               assert(
                 !CHROME_TOOLS.has(calls[d].name) && !UI_POLISH_TOOLS.has(calls[d].name) && !APPUSE_TOOLS.has(calls[d].name) && !isAgentTool(calls[d].name) && !["mcp", "switch_scene", "code_agent", "browser_agent", "ui_polish_agent"].includes(calls[d].name),
@@ -5197,11 +5213,14 @@ export function retryable(e: any) {
 }
 export function dependencies(raw: any, index: number) {
   if (raw == null) return [];
+  const err = index === 0
+    ? "_after must contain earlier 1-based call numbers (max 64): call #1 has no earlier calls to depend on; omit _after"
+    : `_after must contain earlier 1-based call numbers (1–${index}, max 64); call #${index + 1} cannot reference itself or later calls`;
   if (typeof raw === "string") {
     try {
       raw = JSON.parse(raw);
     } catch {
-      assert(false, "_after must contain earlier 1-based call numbers, max64");
+      assert(false, err);
     }
   }
   if (typeof raw === "number") raw = [raw];
@@ -5209,9 +5228,9 @@ export function dependencies(raw: any, index: number) {
     Array.isArray(raw) &&
       raw.length <= 64 &&
       raw.every((n) => Number.isInteger(n) && n > 0 && n <= index),
-    "_after must contain earlier 1-based call numbers, max64",
+    err,
   );
-  return raw.map((n) => n - 1);
+  return [...new Set(raw.map((n) => n - 1))];
 }
 const BASH_INTERPRETER_RE = /(?:^|[;&|(\r\n])[ \t]*(?:env[ \t]+)?(?:node|python3?|py|ruby|perl|php|sh|bash|zsh|pwsh|powershell|cmd|tsx|ts-node|deno)(?:\.exe)?\b(?![ \t]+(?:--version|-v|-V|--help|-h)\b[ \t]*(?:$|[;&|)\r\n]))/i;
 const CLOSEOUT_PREFIX = new Set(["task_progress", "memory_propose"]);

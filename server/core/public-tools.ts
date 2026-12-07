@@ -3,6 +3,7 @@ import { ASSIST_KINDS, ASSIST_SETTINGS_ROUTES } from "../../shared/task-assist";
 import type { Tool } from "./provider";
 import type { Obj } from "./util";
 import { omittable } from "./tool-args";
+import { MEMORY_CLAIM_MAX } from "./memory";
 
 export const STEP_OUTPUT_RULE = "只有已有可独立使用的成果，或用户明确要求单独导出、或工作原则/任务明确要求产出步骤产物时，才填写 stepOutput；一旦某步骤明确要求产出阶段性成果（如调研报告、方案、测试用例等），须在该步骤完成时立即通过 stepOutput 输出（Markdown 图文报告填 stepOutput.text，勿仅落盘成 .md 等到 task_complete 才交）。验证类产物须有具体结论和可核对的证据（截图、实测数据或测试输出等），不只说‘已验证’。续做记录、处理范围、分支状态和排查进度等过程信息默认只写 message，省略 stepOutput；无产物要求的步骤不逐步凑数。";
 
@@ -294,7 +295,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         settingsLabel: str("可选：设置跳转按钮文案，1–80 字", { minLength: 1, maxLength: 80 }),
       }, ["question"]));
     out.push(tool("task_wait",
-      "已提交的外部作业（构建、发布、导出等）或已发出的澄清请求需要等待结果时挂起当前任务：checkpoint 写作业编号或请求链接、已做的操作与回执、当前状态、检查方式和必要的升级处理（不含凭据）。常规等待请省略时间参数，系统自动按阶梯退避定时复查（1→5→10→15→30→60 分钟，上限 60 分钟；连续无结果逐步拉长，取得进展或人工介入后重置；即使传入 delayMinutes 也会按系统退避阶梯执行）；仅在明确约定具体未来时间点（如业务截止时间或对方约定时间）时传 resumeAt（与 delayMinutes 最多填一个）。立即结束本轮并释放执行名额，到时在原会话续做，只检查原作业或回复，同一请求不要重发；无回复时按实际情况再次挂起，有部分回复先判断可独立继续的工作。按渠道或接口规范（含对应的对象/通知参数）提交成功并拿到回执或读回已落库，即视为已发出，应直接用本工具休眠等待定时复查，不得仅因回执未返回“对方已收到提醒/已读”等下游送达证明而改调 task_ask_user；仅当发送报错、提交结果不明或已有明确证据表明该渠道无法触达/无法触发真实提醒时才交由用户处理，持续无回复时在后续唤醒中再按 checkpoint 升级。有新疑点可发新一轮澄清并保存新回执。没有外部结果、只是把本任务改到以后做用 task_reschedule。必须单独调用。",
+      "已提交的外部作业（构建、发布、导出等）或已发出的澄清请求需要等待结果时挂起当前任务：checkpoint 写作业编号或请求链接、已做的操作与回执、当前状态、检查方式和必要的升级处理（不含凭据）。常规等待请省略时间参数，系统自动按阶梯退避定时复查（1→5→10→15→30→60 分钟，上限 60 分钟；连续无结果逐步拉长，取得进展或人工介入后重置；即使传入 delayMinutes 也会按系统退避阶梯执行）；仅在明确约定具体未来时间点（如业务截止时间或对方约定时间）时传 resumeAt（与 delayMinutes 最多填一个）。立即结束本轮并释放执行名额，到时在原会话续做，只检查原作业或回复，同一请求不要重发；无回复时按实际情况再次挂起，有部分回复先判断可独立继续的工作。按渠道或接口规范（含对应的对象/通知参数）提交成功并拿到回执或读回已落库，即视为已发出，应直接用本工具休眠等待定时复查，不得仅因回执未返回“对方已收到提醒/已读”等下游送达证明而改调 task_ask_user；仅当发送报错、提交结果不明或已有明确证据表明该渠道无法触达/无法触发真实提醒时才交由用户处理，持续无回复时在后续唤醒中再按 checkpoint 升级。有新疑点可发新一轮澄清并保存新回执。定时重复任务若本轮无新告警/无需交付且无需等外部异步结果，直接结束本轮即可（系统自动按周期安排下次触发），切勿调用本工具等待下一周期。没有外部结果、只是把本任务改到以后做用 task_reschedule。必须单独调用。",
       { checkpoint: str("恢复点，1–8000 字", { minLength: 1, maxLength: 8000 }), resumeAt: beijing("可选：明确约定的北京时间；常规等待请省略以使用系统退避"), delayMinutes: int("可选/兼容参数：省略或传入均由系统按 1→5→10→15→30→60 分钟退避安排", { minimum: 1, maximum: 10080 }) },
       ["checkpoint"]));
     if (!ctx.computer) {
@@ -302,9 +303,9 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       out.push(tool("task_complete",
         "交付并结束当前任务：未建计划的简单一步任务可直接凭真实 evidence 交付；已建计划或有补充/恢复的任务须全部步骤 completed 或 cancelled 且对应最新要求（in_progress 不能自动收尾）。可单独调用，或跟在 task_progress / memory_propose 后同拍按序收尾（不可与执行工具混批），正文可直接写在同一回复里。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 写核心结论/限制（建议 100–150 字，上限 400）；若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。成功后立即结束本轮。",
         { evidence: str("完整提交必填：实际结果与验证证据，1–8000 字。补交缺项时省略", { minLength: 1, maxLength: 8000 }),
-          outlineReview: { type: "array", minItems: 1, maxItems: 100, description: "计划重写或有 cancelled 步骤时必填：逐项对照原始任务、工作原则和最新要求，并复核 task_progress/回执中的 changedSteps（可直接用 changedStep 序号或填 requirement 原文）。带 outlineReviewRetry 补交时只填该回执缺项。", items: obj({
-            requirement: str("一项用户要求、工作原则或 changedSteps 原文；用 changedStep 引用序号时省略", { minLength: 1, maxLength: 500 }),
-            changedStep: int("可选：引用最近回执 changedSteps 中的序号（从 1 开始），首次交付与补交均可用；不可同时填 requirement", { minimum: 1, maximum: 100 }),
+          outlineReview: { type: "array", minItems: 1, maxItems: 100, description: "计划重写或有 cancelled 步骤时必填：逐项对照原始任务、工作原则和最新要求，并复核 task_progress/回执中的 changedSteps。每项必须二选一填写 changedStep 或 requirement（不可都省、不可同填）；若本拍刚改计划且未知 changedSteps 序号，先等 task_progress 返回或直接填 requirement 原文。带 outlineReviewRetry 补交时只填该回执缺项。", items: obj({
+            requirement: str("一项用户要求、工作原则或 changedSteps 原文（与 changedStep 二选一，不可都省、不可同填）", { minLength: 1, maxLength: 500 }),
+            changedStep: int("可选：引用最近回执 changedSteps 中的序号（从 1 开始，与 requirement 二选一，不可都省、不可同填），首次交付与补交均可用", { minimum: 1, maximum: 100 }),
             status: str("met 已满足 / not_applicable 条件不适用 / unmet 尚未满足", { enum: ["met", "not_applicable", "unmet"] }),
             evidence: str("实际回执、验证证据或不适用/未完成的原因", { minLength: 1, maxLength: 2000 }),
           }, ["status", "evidence"]) },
@@ -323,8 +324,8 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         status: str("", { enum: ["all", "active", "draft", "conflict", "archived", "pending"] }),
         memoryScene: str("适用场景过滤", { enum: ["chat", "coding", "computer", "any"] }) }));
     out.push(tool("memory_propose",
-      "写入一条跨任务仍成立的稳定事实：claim 1–200 字，一条一事；同向近义自动合并，矛盾的进入 conflict，person_org 人事类先进 draft 待用户确认，其余直接生效；带 memoryId 时改写该条。声称“已记住”前必须调用成功；临时进度、验证码、一次性链接和凭据不进记忆。确认、合并、归档、钉选或删除用 memory_manage。",
-      { claim: str("稳定主张，1–200 字", { minLength: 1, maxLength: 200 }),
+      `写入一条跨任务仍成立的稳定事实：claim 1–${MEMORY_CLAIM_MAX} 字符（含英文与路径计数，建议精炼；具体文件路径、分支/提交号与案例细节放 evidence 或 scope），一条一事；同向近义自动合并，矛盾的进入 conflict，person_org 人事类先进 draft 待用户确认，其余直接生效；带 memoryId 时改写该条。声称“已记住”前必须调用成功；临时进度、验证码、一次性链接和凭据不进记忆。确认、合并、归档、钉选或删除用 memory_manage。`,
+      { claim: str(`稳定主张，1–${MEMORY_CLAIM_MAX} 字符（按字符含英文/路径计数；具体路径、分支/提交号等细节放 evidence/scope）`, { minLength: 1, maxLength: MEMORY_CLAIM_MAX }),
         memoryKind: str("preference 偏好、convention 约定、procedure 流程、environment 环境、person_org 人事、correction 纠错；省略时按主张内容自动推断（改写已有条目时也会重新推断）", { enum: ["preference", "convention", "procedure", "environment", "person_org", "correction"] }),
         scope: str("作用域：global、项目路径或站点 host；省略时任务中为工作目录，否则 global", { maxLength: 500 }),
         memoryScene: str("适用场景；省略时任务中按当前场景，否则 chat", { enum: ["chat", "coding", "computer", "any"] }),
@@ -336,9 +337,9 @@ export function employeeTools(ctx: ToolContext): Tool[] {
     out.push(tool("memory_manage",
       "改变已有记忆的状态，request.command 选一种：confirm 把草稿或冲突确认为生效（可同时改写 claim，与它冲突的其它条归档）；merge 合并 memoryIds（≥2 条，保留 keepId 或最有用的一条，其余归档）；keep 设为生效并钉选（冲突时保留双方）；archive 归档；restore 恢复为生效；feedback 记录使用反馈 signal（signal=correction 时另建一条纠错记忆，claim 写纠正后的主张，省略为“不再沿用原主张”）；pin / unpin 钉选或取消；forget 删除这一条。写入新内容用 memory_propose。",
       { request: request([
-        obj({ command: one("confirm"), memoryId, claim: str("确认时改写的主张，1–200 字", { minLength: 1, maxLength: 200 }) }, ["command", "memoryId"]),
+        obj({ command: one("confirm"), memoryId, claim: str(`确认时改写的主张，1–${MEMORY_CLAIM_MAX} 字符`, { minLength: 1, maxLength: MEMORY_CLAIM_MAX }) }, ["command", "memoryId"]),
         obj({ command: one("merge"), memoryIds: { type: "array", minItems: 2, maxItems: 20, items: str("", { minLength: 1 }), description: "要合并的记忆 ID" }, keepId: str("保留的主 ID", { minLength: 1 }) }, ["command", "memoryIds"]),
-        obj({ command: one("feedback"), memoryId, signal: str("", { enum: ["success", "correction", "unused", "helpful", "unhelpful", "edited"] }), claim: str("仅 signal=correction：纠正后的主张，1–200 字", { minLength: 1, maxLength: 200 }) }, ["command", "memoryId", "signal"]),
+        obj({ command: one("feedback"), memoryId, signal: str("", { enum: ["success", "correction", "unused", "helpful", "unhelpful", "edited"] }), claim: str(`仅 signal=correction：纠正后的主张，1–${MEMORY_CLAIM_MAX} 字符`, { minLength: 1, maxLength: MEMORY_CLAIM_MAX }) }, ["command", "memoryId", "signal"]),
         obj({ command: { type: "string", enum: ["keep", "archive", "restore", "pin", "unpin", "forget"] }, memoryId }, ["command", "memoryId"]),
       ]) },
       ["request"]));
@@ -352,8 +353,13 @@ export function vaultTools(ctx: ToolContext): Tool[] {
   return [
     tool("vault_list", "列出创建者密码本里适用于当前热心市民的条目 id、类型（login 账号密码 / token API 密钥或令牌 / ssh_key SSH 私钥 / general 万能）、名称和使用条件（不含凭据内容）。取用前先看 condition，选出唯一适用的条目。增删改由本人在「设置 → 密码本」里操作。"),
     tool("vault_get",
-      "按 credentialId 取一条凭据供本轮使用：purpose 写清本次用途及为什么符合该条 condition；系统结合当前页面核对条件，不符则拒绝且不取出。凭据内容不进入对话记录，只用于当前授权操作，不写进回复、记忆、计划或交接。ssh_key 类型不返回私钥原文：系统在当前执行位置（服务端或所选客户端）写入本轮临时私钥文件，返回 keyFile 和可直接用于 git 的 GIT_SSH_COMMAND，本轮结束自动删除。",
-      { credentialId, purpose: str("本次用途及为什么符合使用条件，1–8000 字", { minLength: 1, maxLength: 8000 }), url: vaultUrl },
+      "按 credentialId 取一条凭据供本轮使用：purpose 写清本次用途及为什么符合该条 condition；系统结合当前页面核对条件，不符则拒绝且不取出。凭据内容不进入对话记录，只用于当前授权操作，严禁写进回复、记忆、计划、交接或 compress 压缩摘要，也严禁在命令中拆段拼接（如 printf '%s%s'）绕过脱敏。用于命令行脚本的 API 密钥/令牌/Webhook 优先传 delivery=\"file\"，由系统在当前执行位置写入本轮专用 0600 临时文件并返回 secretFile（及检测到的 envKeys），明文不进入上下文且本轮结束自动删除。ssh_key 类型始终不返回私钥原文：系统在当前执行位置（服务端或所选客户端）写入本轮临时私钥文件，返回 keyFile 和可直接用于 git 的 GIT_SSH_COMMAND，本轮结束自动删除。",
+      {
+        credentialId,
+        purpose: str("本次用途及为什么符合使用条件，1–8000 字", { minLength: 1, maxLength: 8000 }),
+        url: vaultUrl,
+        delivery: str("可选：inline（默认，仅本轮可用、不写入历史）或 file（写入本轮专用 0600 临时文件并返回 secretFile 与 envKeys，明文不进入上下文，本轮结束自动删除；命令行脚本/API 令牌/Webhook 优先用 file）", { enum: ["inline", "file"] }),
+      },
       ["credentialId", "purpose"]),
   ];
 }
@@ -461,7 +467,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
       return employee(defined({ action: "memory_resolve", resolveAction: r.command, id: r.memoryId, claim: r.claim, signal: r.signal }));
     }
     case "vault_list": return employee({ action: "vault_list" });
-    case "vault_get": return employee(defined({ action: "vault_get", id: a.credentialId, text: a.purpose, url: a.url }));
+    case "vault_get": return employee(defined({ action: "vault_get", id: a.credentialId, text: a.purpose, url: a.url, delivery: a.delivery }));
   }
   throw new ArgumentError("Unknown tool " + name);
 }

@@ -691,3 +691,25 @@ test("A2.4 & A2.3: background usage/soul queues flush cleanly without resurrecti
   await resolveContextRefs(store, parent, [`phase:${stage1.id}`, `phase:${stage2.id}`, "msg:1"]);
   assert.equal(rawParentReads, coldRawReads, "warm sharedMessages serves subsequent resolveContextRefs with zero extra store.messages reads");
 });
+
+test("emp_chat exposes owner-only sqlite:skill handles without leaking descriptions or group chat handles", async (t) => {
+  const store = await Store.open(":memory:");
+  t.after(() => store.close());
+  await store.save("skill:emp-1", "cls-alert-duty", {
+    id: "cls-alert-duty",
+    name: "cls-alert-duty",
+    description: "SECRET PRIVATE DESCRIPTION DO NOT LEAK",
+    content: "SECRET PRIVATE BODY",
+  });
+  const cfg = { systemPrompt: "", contextMode: "acp" } as Config;
+  const privateChat = { id: "chat-p", title: "c", cwd: process.cwd(), employeeId: "emp-1", createdAt: Date.now() } as Session;
+  const privateDyn = await sessionDynamicPrompt(privateChat, cfg, store);
+  assert.match(privateDyn, /sqlite:skill\/cls-alert-duty/);
+  assert.doesNotMatch(privateDyn, /SECRET PRIVATE DESCRIPTION/);
+  assert.doesNotMatch(privateDyn, /SECRET PRIVATE BODY/);
+  assert.doesNotMatch(privateDyn, /技能索引/);
+
+  const groupChat = { ...privateChat, id: "chat-g", groupId: "grp-1" } as Session;
+  const groupDyn = await sessionDynamicPrompt(groupChat, cfg, store);
+  assert.doesNotMatch(groupDyn, /sqlite:skill\/cls-alert-duty/);
+});

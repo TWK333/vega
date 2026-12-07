@@ -103,7 +103,7 @@ export const MEMORY_ALWAYS_K = 8;
 /** Tier 2: the remaining memories, ranked by relevance to the query. */
 export const MEMORY_TOP_K = 6;
 export const MEMORY_RELEVANCE_FLOOR = 0.08;
-export const MEMORY_CLAIM_MAX = 200;
+export const MEMORY_CLAIM_MAX = 300;
 export const MEMORY_MERGE_SIM = 0.72;
 export const MEMORY_CONFLICT_SIM = 0.55;
 /** Below conflict, above noise: two claims talk about the same thing, so they get linked instead of merged. */

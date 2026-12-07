@@ -66,6 +66,7 @@ function parseBashToolMeta(text: string | undefined, parsed: Obj | undefined): {
   running: boolean;
   jobId?: number;
   exitCode?: number;
+  killed?: boolean;
   errorText?: string;
 } {
   if (parsed) {
@@ -73,6 +74,7 @@ function parseBashToolMeta(text: string | undefined, parsed: Obj | undefined): {
       running: Boolean(parsed.running),
       jobId: typeof parsed.jobId === "number" ? parsed.jobId : undefined,
       exitCode: typeof parsed.exitCode === "number" ? parsed.exitCode : undefined,
+      killed: Boolean(parsed.killed),
       errorText: typeof parsed.error === "string" ? parsed.error : typeof parsed.output === "string" ? parsed.output : undefined,
     };
   }
@@ -85,7 +87,7 @@ function parseBashToolMeta(text: string | undefined, parsed: Obj | undefined): {
   }
   const killed = /^\[job (\d+) killed; exit code: (-?\d+)\]/m.exec(raw);
   if (killed) {
-    return { running: false, jobId: Number(killed[1]), exitCode: Number(killed[2]), errorText: raw };
+    return { running: false, jobId: Number(killed[1]), exitCode: Number(killed[2]), killed: true, errorText: raw };
   }
   const exitMatch = /\[exit code: (-?\d+)(?:;\s*([^\]]+))?\]\s*$/.exec(raw);
   if (exitMatch) {
@@ -167,8 +169,9 @@ export function extractPhaseEvidence(
         const jobId = meta.jobId ?? (typeof args.job_id === "number" ? args.job_id : undefined);
         const cmd = (typeof jobId === "number" ? jobCommand.get(jobId) : undefined) || `job#${jobId ?? "?"}`;
         const exitCode = meta.exitCode;
-        const err = m.error || parsed?.error ? clean(meta.errorText || m.text || "failed", 200, redact) : undefined;
-        if (m.error || (exitCode !== undefined && exitCode !== 0)) failedCommands++;
+        const intentionalKill = !m.error && (args.kill === true || Boolean(meta.killed));
+        const err = !intentionalKill && (m.error || parsed?.error) ? clean(meta.errorText || m.text || "failed", 200, redact) : undefined;
+        if (!intentionalKill && (m.error || (exitCode !== undefined && exitCode !== 0))) failedCommands++;
         if (commands.length < 30) commands.push({ command: cmd, ...(exitCode !== undefined ? { exitCode } : {}), ...(err ? { error: err } : {}) });
         addStep("后台结果", cmd, exitCode);
         continue;
@@ -268,8 +271,9 @@ export function extractPhaseEvidence(
       const jobId = meta.jobId ?? (typeof args.job_id === "number" ? args.job_id : undefined);
       const cmd = (typeof jobId === "number" ? jobCommand.get(jobId) : undefined) || `job#${jobId ?? "?"}`;
       const exitCode = meta.exitCode;
-      const err = m.error || parsed?.error ? clean(meta.errorText || m.text || "failed", 200, redact) : undefined;
-      if (m.error || (exitCode !== undefined && exitCode !== 0)) failedCommands++;
+      const intentionalKill = !m.error && (args.kill === true || Boolean(meta.killed));
+      const err = !intentionalKill && (m.error || parsed?.error) ? clean(meta.errorText || m.text || "failed", 200, redact) : undefined;
+      if (!intentionalKill && (m.error || (exitCode !== undefined && exitCode !== 0))) failedCommands++;
       if (commands.length < 30) commands.push({ command: cmd, ...(exitCode !== undefined ? { exitCode } : {}), ...(err ? { error: err } : {}) });
       addStep("后台结果", cmd, exitCode);
       continue;
@@ -1775,6 +1779,7 @@ export function extractOomSignal(
     return detectOomInText(v);
   }
   if (typeof v === "object") {
+    if (v.killed === true && !outcome?.error) return null;
     const exitCode = typeof v.exitCode === "number" ? v.exitCode : undefined;
     const failed = !!outcome?.error || (exitCode !== undefined && exitCode !== 0) || exitCode === undefined;
     if (failed) {

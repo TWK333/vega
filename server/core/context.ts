@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Store, Message } from "./store";
 import { assert, clip, type Obj } from "./util";
+import { dynamicAnchor } from "./prompt";
 import {
   units,
   protectedStart,
@@ -111,10 +112,13 @@ const short = (s: string, n: number) =>
   [...s].length <= n
     ? s
     : [...s].slice(0, n).join("") + "… [clipped; recall original]";
+const SYNTHETIC_TASK_WAKE_RE = /^\[热心市民任务\s+\S+\s*·\s*续做(?:，不是新派单)?\]\r?\n/;
 const INITIAL_TASK_PROMPT_RE = /^\[热心市民任务\s+\S+\]\r?\n/;
 const INITIAL_TASK_MEMORY_BLOCK_RE =
   /\r?\n可用记忆（[^\r\n]*）：(?:\r?\n- \[[^\r\n]*)+(?:\r?\n冲突待确认：(?:\r?\n- [a-zA-Z0-9_-]+:[^\r\n]*)*)?/g;
 const INITIAL_TASK_PLAN_SNAPSHOT_RE = /\r?\n计划\/恢复点：(\{[^\r\n]*\})/g;
+const WAKE_SUPPLEMENT_RE = /\n新增补充\/结果数据（[^）]*）：\n([\s\S]*)$/;
+const WAKE_TAIL_BOILERPLATE_RE = /\n(?:\[通用恢复模式\][\s\S]*|提交过的作业和同一轮澄清只检查原结果[^\n]*)$/;
 const INITIAL_TASK_FOLD_CAP = 2500;
 function isEmptyPlanSnapshot(raw: string): boolean {
   try {
@@ -130,10 +134,16 @@ function isEmptyPlanSnapshot(raw: string): boolean {
     return false;
   }
 }
-/** Extract verbatim user text for an ACP fold block; strips transient initial-task memory injections and empty plan snapshots while keeping initial task goals, chain/group context, and attachments. */
-function foldUserLine(m: Message): string {
+/** Extract verbatim user text for an ACP fold block; skips repetitive host-generated recurring wake boilerplate and transient initial-task memory injections while preserving real human messages, initial task prompts, chain/group context, attachments, and human supplement deltas. */
+function foldUserLine(m: Message): string | undefined {
   const text = m.text || "";
   const attachNote = m.images?.length ? " [user attachments archived, not reinterpreted]" : "";
+  if (m.taskInput !== undefined && SYNTHETIC_TASK_WAKE_RE.test(text)) {
+    const match = WAKE_SUPPLEMENT_RE.exec(text);
+    const supplement = match ? match[1].replace(WAKE_TAIL_BOILERPLATE_RE, "").trim() : "";
+    if (!supplement && !attachNote) return undefined;
+    return `[${refName(m.seq!)}] ${supplement ? "[用户补充] " + short(supplement, 1500) : ""}${attachNote}`.trim();
+  }
   if (m.taskInput !== undefined && INITIAL_TASK_PROMPT_RE.test(text)) {
     const cleaned = text
       .replace(INITIAL_TASK_MEMORY_BLOCK_RE, "")
@@ -142,6 +152,42 @@ function foldUserLine(m: Message): string {
     return `[${refName(m.seq!)}] ${short(cleaned, cap)}${attachNote}`;
   }
   return `[${refName(m.seq!)}] ${short(text, 1500)}${attachNote}`;
+}
+function sliceSpan(rows: readonly Message[], start: number, end: number): Message[] {
+  if (!rows.length || start > end) return [];
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if ((rows[mid].seq ?? 0) < start) lo = mid + 1;
+    else hi = mid;
+  }
+  const first = lo;
+  if (first >= rows.length || (rows[first].seq ?? 0) > end) return [];
+  hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if ((rows[mid].seq ?? 0) <= end) lo = mid + 1;
+    else hi = mid;
+  }
+  return rows.slice(first, lo) as Message[];
+}
+const verifiedFoldSpans = new WeakMap<Readonly<Message>, Map<string, { last: Readonly<Message>; len: number; valid: boolean }>>();
+function verifyFoldHash(f: Fold, span: Message[]): boolean {
+  if (!f.hash) return true;
+  if (!span.length) return false;
+  const first = span[0], last = span[span.length - 1], mid = span[span.length >> 1];
+  if (Object.isFrozen(first) && Object.isFrozen(last) && Object.isFrozen(mid)) {
+    let byFold = verifiedFoldSpans.get(first);
+    const cacheKey = `${f.id}:${f.hash}`;
+    const hit = byFold?.get(cacheKey);
+    if (hit && hit.last === last && hit.len === span.length) return hit.valid;
+    const valid = hash(span) === f.hash;
+    if (!byFold) verifiedFoldSpans.set(first, (byFold = new Map()));
+    if (byFold.size >= 64) byFold.clear();
+    byFold.set(cacheKey, { last, len: span.length, valid });
+    return valid;
+  }
+  return hash(span) === f.hash;
 }
 const STATUS_CACHE_SESSIONS = 64;
 const statusCache = new Map<string, { key: string; value: Awaited<ReturnType<Context["computeStatus"]>> }>();
@@ -242,12 +288,12 @@ export class Context {
     rows ??= await this.messages();
     const out: Fold[] = [];
     for (const f of await this.folds()) {
-      const span = rows.filter((m) => m.seq! >= f.start && m.seq! <= f.end);
+      if (!f.active) continue;
+      const span = sliceSpan(rows, f.start, f.end);
       if (
-        !f.active ||
         span[0]?.seq !== f.start ||
         span.at(-1)?.seq !== f.end ||
-        (f.hash && hash(span) !== f.hash)
+        !verifyFoldHash(f, span)
       )
         continue;
       if (out.at(-1) && out.at(-1)!.end >= f.start) continue;
@@ -260,10 +306,21 @@ export class Context {
     return protectedStart(rows);
   }
   block(f: Fold, rows: Message[]): Message {
-    const users = rows
-      .filter((m) => m.role === "user" && m.seq! >= f.start && m.seq! <= f.end)
-      .map(foldUserLine)
-      .join("\n");
+    const span = sliceSpan(rows, f.start, f.end);
+    const seenSupplements = new Set<string>();
+    const userLines: string[] = [];
+    for (const m of span) {
+      if (m.role !== "user") continue;
+      const line = foldUserLine(m);
+      if (!line) continue;
+      if (m.taskInput !== undefined && SYNTHETIC_TASK_WAKE_RE.test(m.text || "")) {
+        const body = line.replace(/^\[m\d+\]\s*/, "");
+        if (seenSupplements.has(body)) continue;
+        seenSupplements.add(body);
+      }
+      userLines.push(line);
+    }
+    const users = userLines.join("\n");
     return {
       role: "user",
       text: `<acp-block id="${f.id}" messages="${f.end - f.start + 1}" tier="${f.tier || 1}"${f.mechanical ? ' degraded="mechanical"' : ""}${f.topic ? ' topic="' + f.topic.replace(/["<>]/g, "'") + '"' : ""}>\n${f.summary}${users ? "\nUser messages in this section (verbatim unless explicitly clipped):\n" + users : ""}\n</acp-block>\n(originals are stored; decompress block "${f.id}" for details)`,
@@ -449,6 +506,48 @@ export class Context {
     assert(block, "Unknown active block reference " + value);
     return [block.start, block.end];
   }
+  /** Recompute surviving persisted dynamic-prompt token overhead after fold/decompress changes live anchors. */
+  private async refreshDynamicTokens(s: State) {
+    const persisted = await this.store.dynamicPrompts(this.dynamicKey);
+    if (!persisted) return;
+    const baseOverhead = this.overhead || s.overhead || 0;
+    const baseDynamic = this.dynamicTokens || s.dynamicTokens || 0;
+    const fixed = Math.max(0, baseOverhead - baseDynamic);
+    const view = await this.view();
+    const anchors = view.map((m, i) => dynamicAnchor(m, i));
+    const snapshots = persisted.snapshots || {};
+    let tokens = 0;
+    let latestSurviving: string | undefined;
+    for (const k of new Set(anchors.length ? anchors : ["empty"])) {
+      const rows = snapshots[k];
+      if (!Array.isArray(rows)) continue;
+      for (const m of rows) {
+        tokens += estimate(m);
+        if (m.runtime === "dynamic" && !m.name && typeof m.text === "string" && m.text.length > 0) {
+          latestSurviving = m.text;
+        }
+      }
+    }
+    const lastBlockIndex = anchors.findLastIndex((k) => k.startsWith("block:"));
+    if (
+      typeof persisted.latest === "string" &&
+      persisted.latest &&
+      latestSurviving !== persisted.latest &&
+      lastBlockIndex >= 0
+    ) {
+      const blockRows = snapshots[anchors[lastBlockIndex]];
+      const blockHasPrimary =
+        Array.isArray(blockRows) &&
+        blockRows.some((m) => m.runtime === "dynamic" && !m.name && typeof m.text === "string" && m.text.length > 0);
+      if (!blockHasPrimary) {
+        tokens += estimate({ role: "user", text: persisted.latest, runtime: "dynamic" });
+      }
+    }
+    this.dynamicTokens = tokens;
+    this.overhead = fixed + tokens;
+    s.dynamicTokens = tokens;
+    s.overhead = this.overhead;
+  }
   async commit(fold: Fold, children: Fold[], s?: State) {
     s ??= await this.state();
     await this.store.transaction(async () => {
@@ -463,6 +562,7 @@ export class Context {
             s.baseline = 0;
             s.nudgeShown = 0;
             s.shownByTier = [0, 0, 0, 0];
+            await this.refreshDynamicTokens(s);
             await this.save(s);
           });
   }
@@ -578,6 +678,7 @@ export class Context {
             const s = await this.state();
             s.generation++;
             s.anchor = undefined;
+            await this.refreshDynamicTokens(s);
             await this.save(s);
           });
     return {
@@ -632,7 +733,7 @@ export class Context {
           endRef: cur.at(-1)!.id,
           count: cur.length,
           tier,
-          tokens: cur.reduce((n, b) => n + estimate(b.summary), 0),
+          tokens: cur.reduce((n, b) => n + estimate(this.block(b, rows)), 0),
         });
       cur = [];
     };

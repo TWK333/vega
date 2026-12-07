@@ -9,6 +9,9 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { credentialValues } from "../server/core/credentials";
+import { verifyVaultUse, vaultJudgeModel, VAULT_REASON_MAX } from "../server/core/vault-use";
+import { setWorkPrinciples } from "../server/core/work-principles";
+import { upsertTaskBriefNote } from "../server/core/phase-context";
 import { Redactor } from "../server/core/util";
 import { employeeCall, vaultCall } from "./public-call";
 
@@ -211,5 +214,242 @@ test("credentialScope passes parent task user answers and updatedAfterLastUse to
     assert.match(seenInput.task, /\[最新用户补充\]/);
     assert.match(seenInput.task, /用户答：密码本已经更新/);
     assert.match(seenSystem, /updatedAfterLastUse=true/);
+  } finally { employee.busy.clear(); await engine.close(); await store.close(); }
+});
+
+test("verifyVaultUse downgrades judge reasoning, retries/falls back on per-attempt timeout, and preserves 800-char rejection reasons", async () => {
+  const { store, engine, vault } = await fixture();
+  try {
+    // 1. vaultJudgeModel lowers high reasoning effort without mutating the source model.
+    const highModel = {
+      selection: "p/m",
+      api: "openai-completions",
+      reasoning: true,
+      options: { reasoningEffort: "high", thinking: { type: "enabled", budget_tokens: 8192 }, reasoning: { effort: "xhigh" } },
+    } as any;
+    const lowered = vaultJudgeModel(highModel);
+    assert.equal(lowered.options.reasoningEffort, "low");
+    assert.equal(lowered.options.thinking.budget_tokens, 1024);
+    assert.equal(lowered.options.reasoning.effort, "low");
+    assert.equal(highModel.options.reasoningEffort, "high", "original model options stay immutable");
+
+    // 2. Single lightweight model retries once on timeout and succeeds on attempt 2.
+    let attempts = 0;
+    engine.providers.chat = async (_m, _s, _msgs, _t, sig) => {
+      attempts++;
+      if (attempts === 1) {
+        return await new Promise((_res, rej) => {
+          sig.addEventListener("abort", () => rej(sig.reason), { once: true });
+        });
+      }
+      return decision(true, "第二次重试核对通过");
+    };
+    const scope = await verifyVaultUse(
+      engine,
+      { name: "cls", condition: "仅用于 CLS 日志查询" },
+      { purpose: "只读查询日志", task: "巡检日志", pages: [] },
+      new AbortController().signal,
+      undefined,
+      { attemptTimeoutMs: 120, totalBudgetMs: 1000 },
+    );
+    assert.equal(scope, "");
+    assert.equal(attempts, 2);
+
+    // 3. Multiple lightweight selections fall back when selection 1 times out.
+    await store.put("config", {
+      scenes: { lightweight: ["fixture/slow", "fixture/fast"], coding: ["fixture/fast"], computer: ["fixture/fast"] },
+      provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { slow: {}, fast: {} } } },
+    });
+    engine.catalog.resolve = async (_cfg, sel) => ({ selection: sel } as any);
+    const tried: string[] = [];
+    engine.providers.chat = async (m, _s, _msgs, _t, sig) => {
+      tried.push(String(m.selection));
+      if (m.selection === "fixture/slow") {
+        return await new Promise((_res, rej) => {
+          sig.addEventListener("abort", () => rej(sig.reason), { once: true });
+        });
+      }
+      return decision(true, "备选模型通过");
+    };
+    await verifyVaultUse(
+      engine,
+      { name: "cls", condition: "仅用于 CLS 日志查询" },
+      { purpose: "只读查询日志", task: "巡检日志", pages: [] },
+      new AbortController().signal,
+      undefined,
+      { attemptTimeoutMs: 120, totalBudgetMs: 1000 },
+    );
+    assert.deepEqual(tried, ["fixture/slow", "fixture/fast"]);
+
+    // 4. Exhausted timeouts fail closed with a clear Chinese error (never raw Node TimeoutError).
+    engine.providers.chat = async (_m, _s, _msgs, _t, sig) =>
+      await new Promise((_res, rej) => {
+        sig.addEventListener("abort", () => rej(sig.reason), { once: true });
+      });
+    await assert.rejects(
+      verifyVaultUse(
+        engine,
+        { name: "cls", condition: "仅用于 CLS 日志查询" },
+        { purpose: "只读查询日志", task: "巡检日志", pages: [] },
+        new AbortController().signal,
+        undefined,
+        { attemptTimeoutMs: 120, totalBudgetMs: 400 },
+      ),
+      /凭据使用条件核对超时，未读取凭据/,
+    );
+
+    // 5. Long rejection reasons survive past 300 chars without mid-word cut, and cap cleanly at VAULT_REASON_MAX with ellipsis.
+    const longReason = "原".repeat(320) + "缺少的信息：cls-rules.md 当前 notificationMode 配置";
+    engine.providers.chat = async () => decision(false, longReason);
+    await assert.rejects(
+      verifyVaultUse(engine, { name: "wh", condition: "仅测试模式" }, { purpose: "发通知", task: "巡检", pages: [] }, new AbortController().signal),
+      /notificationMode 配置$/,
+    );
+    const hugeReason = "因".repeat(VAULT_REASON_MAX + 50);
+    engine.providers.chat = async () => decision(false, hugeReason);
+    await assert.rejects(
+      verifyVaultUse(engine, { name: "wh", condition: "仅测试模式" }, { purpose: "发通知", task: "巡检", pages: [] }, new AbortController().signal),
+      (err: any) => {
+        const body = String(err.message).replace(/^当前条件不适合取用这条凭据：/, "");
+        return [...body].length === VAULT_REASON_MAX + 1 && body.endsWith("…");
+      },
+    );
+    void vault;
+  } finally { await engine.close(); await store.close(); }
+});
+
+test("credentialScope deduplicates recurring answers, includes workPrinciples & sessionContext, and stores 200-char usedFor", async () => {
+  const { store, engine } = await fixture();
+  const employee = await engine.employee.for((await engine.employee.create({ name: "DutyBot" }, "owner")).id);
+  try {
+    await setWorkPrinciples(store, "owner", "测试模式下统一向两个测试群 Webhook 发送告警结论，不向正式群发送。");
+    const created = await employee.execute("", { action: "add", kind: "todo", text: "巡检 cls-rules.md 并按当前模式推送" });
+    await employee.update((state) => { state.tasks[0].status = "running"; });
+    const taskSession = await store.newSession({ employeeId: employee.employeeId, taskId: created.value.id, scene: "lightweight", ownerId: "owner" });
+    employee.busy.set(created.value.id, { session: taskSession.id, computer: false });
+    const repeatedAnswer = "归属用户要求每轮巡检后在「情报小分队」群同步摘要";
+    for (let i = 0; i < 4; i++) {
+      await store.append(taskSession.id, { role: "user", text: `tick ${i}`, taskInput: { answer: repeatedAnswer } });
+    }
+    await upsertTaskBriefNote(store, taskSession.id, { key: "rules", content: "cls-rules.md 第 3 行：当前通知模式为测试模式" });
+    await store.run(
+      "INSERT INTO folds(session,id,data) VALUES(?,?,?)",
+      taskSession.id,
+      "b1",
+      JSON.stringify({ id: "b1", start: 1, end: 2, active: true, summary: "已核对 cls-rules.md 确认为测试模式，仅推两个测试群" }),
+    );
+    const entry = await employee.vault.save({ name: "测试群Webhook", condition: "测试模式下推送两个测试群 Webhook", content: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=aaaaaaaa-1111-2222-3333-444444444444" });
+    const longPurpose = "测试模式下按 cls-rules.md 推送告警报告至两个测试群 Webhook，" + "详".repeat(180) + "尾部标记";
+    await employee.vault.get(entry.id, longPurpose);
+    const savedUsedFor = (await employee.vault.list()).find((e) => e.id === entry.id)!.usedFor as string;
+    assert.equal([...savedUsedFor].length, 200);
+    assert(!savedUsedFor.includes("尾部标记"));
+
+    let seenInput: any;
+    let seenSystem = "";
+    engine.providers.chat = async (_m, system, messages) => {
+      seenSystem = system;
+      seenInput = JSON.parse(messages[0].text!);
+      return decision(true, "符合测试模式条件");
+    };
+    const tools = await Tools.create(engine, taskSession, await engine.config(), new AbortController().signal, () => {});
+    const call = { id: "get", ...employeeCall({ action: "vault_get", id: entry.id, text: "推送本轮修复结论至两个测试群 Webhook" }) };
+    const res = await tools.execute(call, { supportsImages: true } as any);
+    assert(res.secret);
+    const occurrences = seenInput.task.split(repeatedAnswer).length - 1;
+    assert.equal(occurrences, 1, "identical recurring taskInput.answer must be deduplicated");
+    assert.match(seenInput.workPrinciples, /两个测试群 Webhook/);
+    assert.match(seenInput.sessionContext, /\[brief:rules\]/);
+    assert.match(seenInput.sessionContext, /\[fold:b1\]/);
+    assert.equal([...seenInput.previousUse].length, 200);
+    assert.match(seenSystem, /workPrinciples/);
+    assert.match(seenSystem, /sessionContext/);
+    assert.match(seenSystem, /多项并行要求/);
+  } finally { employee.busy.clear(); await engine.close(); await store.close(); }
+});
+
+test("credentialValues extracts ENV vars and multi-URL webhooks, Redactor avoids line-number over-redaction, bash blocks placeholders, and compress blocks cross-turn vault secrets", async () => {
+  // 1. credentialValues & Redactor longest-first + no line-number corruption.
+  const clsSecret = "TENCENTCLOUD_SECRET_ID=TEST_TENCENT_ID_PLACEHOLDER_0001\nTENCENTCLOUD_SECRET_KEY=TEST_TENCENT_KEY_PLACEHOLDER_0001";
+  const clsVals = credentialValues(clsSecret);
+  assert(clsVals.includes("TEST_TENCENT_ID_PLACEHOLDER_0001"));
+  assert(clsVals.includes("TEST_TENCENT_KEY_PLACEHOLDER_0001"));
+
+  const multiWebhook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=3c1bc04e-3890-4ed1-96ed-18024d7b180e,https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=3f1d2b75-c5c7-4046-b583-069d06fea4f9";
+  const whVals = credentialValues(multiWebhook);
+  assert(whVals.includes("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=3c1bc04e-3890-4ed1-96ed-18024d7b180e"));
+  assert(whVals.includes("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=3f1d2b75-c5c7-4046-b583-069d06fea4f9"));
+  assert(whVals.includes("3c1bc04e-3890-4ed1-96ed-18024d7b180e"));
+
+  const redactor = new Redactor();
+  for (const v of [...clsVals, ...whVals]) redactor.add(v);
+  redactor.add("100|header\n101|\n---\n107|\nreal-secret-line");
+  assert.equal(
+    redactor.text("curl 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=3c1bc04e-3890-4ed1-96ed-18024d7b180e'"),
+    "curl '[credential redacted]'",
+    "longest-first replacement redacts the whole webhook URL cleanly",
+  );
+  assert.equal(redactor.text("100|\t}\n101|\n107|\tfoo"), "100|\t}\n101|\n107|\tfoo", "line numbers like 101|/107| must never be redacted");
+
+  // 1b. Non-secret metadata keys in plain text and JSON must not over-redact ordinary URLs/regions,
+  // while embedded webhook URLs / secret query params under url=/webhook_url= still stay redacted.
+  const metaSecret = [
+    "site: https://oa.example.com",
+    "host: oa.example.com",
+    "TENCENTCLOUD_REGION=ap-singapore",
+    "TENCENTCLOUD_SECRET_ID=AKIDmeta9876543210",
+    "url: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=deadbeef-1234-5678-90ab-cdef12345678",
+  ].join("\n");
+  const metaVals = credentialValues(metaSecret);
+  assert(!metaVals.includes("https://oa.example.com"), "site URL must not be added as standalone secret");
+  assert(!metaVals.includes("oa.example.com"), "host must not be added as standalone secret");
+  assert(!metaVals.includes("ap-singapore"), "TENCENTCLOUD_REGION value must not be added as standalone secret");
+  assert(metaVals.includes("AKIDmeta9876543210"));
+  assert(metaVals.includes("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=deadbeef-1234-5678-90ab-cdef12345678"));
+  assert(metaVals.includes("deadbeef-1234-5678-90ab-cdef12345678"));
+  const metaRedactor = new Redactor();
+  for (const v of metaVals) metaRedactor.add(v);
+  assert.equal(
+    metaRedactor.text("tccli cls SearchLog --region ap-singapore --endpoint https://oa.example.com"),
+    "tccli cls SearchLog --region ap-singapore --endpoint https://oa.example.com",
+  );
+  assert.equal(
+    metaRedactor.text("curl 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=deadbeef-1234-5678-90ab-cdef12345678'"),
+    "curl '[credential redacted]'",
+  );
+
+  // 2. bash placeholder guard after vault_get & cross-turn compress secret rejection.
+  const { store, engine } = await fixture();
+  const employee = await engine.employee.for((await engine.employee.create({ name: "SecBot" }, "owner")).id);
+  try {
+    const created = await employee.execute("", { action: "add", kind: "todo", text: "巡检并压缩历史" });
+    await employee.update((state) => { state.tasks[0].status = "running"; });
+    const taskSession = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: created.value.id, scene: "lightweight", ownerId: "owner" });
+    employee.busy.set(created.value.id, { session: taskSession.id, computer: false });
+    const entry = await employee.vault.save({ name: "CLS", type: "token", condition: "仅用于日志查询", content: clsSecret });
+    engine.providers.chat = async () => decision(true, "匹配");
+
+    const toolsTurn1 = await Tools.create(engine, taskSession, await engine.config(), new AbortController().signal, () => {});
+    const got = await toolsTurn1.execute({ id: "vg1", ...vaultCall({ action: "get", id: entry.id, text: "查日志" }) }, { supportsImages: true } as any);
+    assert(got.secret);
+    await assert.rejects(
+      toolsTurn1.execute({ id: "b1", name: "bash", arguments: { command: "curl 'https://example.test/?key=[credential redacted]'" } }, {} as any),
+      /历史脱敏占位符/,
+    );
+
+    // Simulate a LATER turn (engine.redactors cleared!) where prior transcript contains vault_get call for `entry.id`.
+    engine.redactors.delete(taskSession.id);
+    const usedAtBefore = (await employee.vault.list()).find((e) => e.id === entry.id)!.usedAt;
+    await store.append(taskSession.id, { role: "assistant", calls: [{ id: "vg1", name: "vault_get", arguments: { credentialId: entry.id, purpose: "查日志" } }] });
+    const toolsTurn2 = await Tools.create(engine, taskSession, await engine.config(), new AbortController().signal, () => {});
+    await assert.rejects(
+      toolsTurn2.execute(
+        { id: "c1", name: "compress", arguments: { ranges: [{ startRef: "m00001", endRef: "m00001", summary: "已验证 TEST_TENCENT_ID_PLACEHOLDER_0001 可用" }] } },
+        {} as any,
+      ),
+      /Credentials cannot be written to persistent context summaries/,
+    );
+    const usedAtAfter = (await employee.vault.list()).find((e) => e.id === entry.id)!.usedAt;
+    assert.equal(usedAtAfter, usedAtBefore, "redaction lookup must not mutate usedAt");
   } finally { employee.busy.clear(); await engine.close(); await store.close(); }
 });

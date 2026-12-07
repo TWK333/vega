@@ -248,14 +248,26 @@ export class Mutex {
 }
 export class Redactor {
   values = new Set<string>();
+  private sorted?: string[];
   add(s: string) {
     if (!s) return;
+    const prevSize = this.values.size;
     this.values.add(s);
-    for (const line of s.split("\n"))
-      if (line.length >= 4) this.values.add(line);
+    for (const raw of s.split("\n")) {
+      const line = raw.replace(/\r$/, "");
+      const trimmed = line.trim();
+      if (line.length < 4 || trimmed.length < 4) continue;
+      // Ignore pure line-number prefixes (e.g. "101|") and pure punctuation/divider lines so SKILL.md never corrupts unrelated outputs.
+      if (/^\d+\|\s*$/.test(trimmed)) continue;
+      if (/^[\s\-_=*#|`~./\\,:;'"()[\]{}<>!?]+$/.test(trimmed)) continue;
+      this.values.add(line);
+    }
+    if (this.values.size !== prevSize) this.sorted = undefined;
   }
   text(s: string) {
-    for (const v of this.values) s = s.split(v).join("[credential redacted]");
+    if (!this.values.size) return s;
+    const ordered = this.sorted ?? (this.sorted = [...this.values].sort((a, b) => b.length - a.length));
+    for (const v of ordered) s = s.split(v).join("[credential redacted]");
     return s;
   }
   value<T>(v: T): T {

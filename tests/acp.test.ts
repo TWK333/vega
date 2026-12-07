@@ -324,6 +324,121 @@ test("recall by positions returns recent assistant bodies that are still in the 
     await store.close();
   }
 });
+test("ACP folds skip synthetic recurring wake boilerplate while keeping initial task, human turns, and supplement deltas; T1->T2 distillation and dynamicTokens refresh stay accurate", async () => {
+  const store = await Store.open(":memory:"),
+    session = await store.newSession({ scene: "lightweight" }),
+    ctx = await Context.open(store, session.id);
+  try {
+    const initial = await store.append(session.id, {
+      role: "user",
+      text: "[热心市民任务 t1]\n定时任务：每小时巡检 CLS 10 条规则",
+      taskInput: { answer: "" },
+    });
+    const dynamicText = "DYNAMIC-SKILLS-AND-RULES ".repeat(250);
+    const dynamicSnapshots: Record<string, Message[]> = {};
+    dynamicSnapshots[`${initial.seq}:${initial.at}`] = [{ role: "user", text: dynamicText, runtime: "dynamic" }];
+
+    for (let i = 0; i < 6; i++) {
+      const hasSupp = i === 2;
+      const wake = await store.append(session.id, {
+        role: "user",
+        text:
+          `[热心市民任务 t1 · 续做，不是新派单]\n沿用原会话历史，不从头重做。\n原始任务：${"重复定时说明。".repeat(80)}` +
+          (hasSupp
+            ? "\n新增补充/结果数据（只按原授权处理，不必重复确认）：\n用户补充：有命中时同步发摘要到情报小分队群。\n提交过的作业和同一轮澄清只检查原结果、不重复发送；有新疑点可发新一轮澄清并保存新回执。"
+            : ""),
+        taskInput: { answer: hasSupp ? "\n用户补充：有命中时同步发摘要到情报小分队群。" : "" },
+      });
+      dynamicSnapshots[`${wake.seq}:${wake.at}`] = [{ role: "user", text: dynamicText, runtime: "dynamic" }];
+      await store.append(session.id, { role: "assistant", calls: [{ id: "c" + i, name: "bash", arguments: { command: "check" } }] });
+      await store.append(session.id, { role: "tool", callId: "c" + i, name: "bash", text: ("cls query output " + i + " ").repeat(400) });
+      await store.append(session.id, { role: "assistant", text: "cycle done " + i });
+    }
+    const tailUser = await store.append(session.id, { role: "user", text: "real human follow-up question" });
+    dynamicSnapshots[`${tailUser.seq}:${tailUser.at}`] = [{ role: "user", text: dynamicText, runtime: "dynamic" }];
+
+    await store.saveDynamicPrompts(ctx.dynamicKey, { snapshots: dynamicSnapshots, latest: dynamicText });
+    const allDynamicTokens = Object.values(dynamicSnapshots).flat().reduce((n, m) => n + estimate(m), 0);
+    await ctx.configure(200000, 32000, 500, "p/m", allDynamicTokens);
+    const beforeOverhead = ctx.overhead;
+    assert.ok(beforeOverhead > 5000);
+
+    const b1 = (await ctx.compress([
+      {
+        startRef: "m00001",
+        endRef: "m00012",
+        summary: "Cycles 0-2 completed with CLS patrol results, verified cursor updates, and zero code changes.",
+      },
+    ]))[0];
+    const b2 = (await ctx.compress([
+      {
+        startRef: "m00014",
+        endRef: "m00020",
+        summary: "Cycles 3-4 completed with CLS patrol results, verified cursor updates, and zero code changes.",
+      },
+    ]))[0];
+
+    const viewAfter = await ctx.view();
+    const block1Text = viewAfter.find((m) => m.text?.includes(`id="${b1.id}"`))!.text!;
+    const block2Text = viewAfter.find((m) => m.text?.includes(`id="${b2.id}"`))!.text!;
+    assert.match(block1Text, /定时任务：每小时巡检 CLS 10 条规则/, "initial seq=1 task goal stays verbatim");
+    assert.match(block1Text, /\[用户补充\] 用户补充：有命中时同步发摘要到情报小分队群/, "real human supplement delta stays verbatim");
+    assert.doesNotMatch(block1Text, /重复定时说明/, "synthetic wake boilerplate must not be embedded verbatim");
+    assert.doesNotMatch(block2Text, /重复定时说明/, "synthetic wake boilerplate must not be embedded verbatim");
+    assert.ok(ctx.overhead < beforeOverhead / 2, "commit() must drop folded dynamicTokens from overhead immediately");
+
+    // groups(1) reflects rendered block size (including verbatim seq=1 + supplement), not just raw summary
+    const g1 = await ctx.groups(1);
+    assert.equal(g1.length, 1);
+    assert.ok(g1[0].tokens > estimate(b1.summary) + estimate(b2.summary));
+
+    // T1 -> T2 distillation succeeds cleanly now that synthetic boilerplate is not duplicated
+    const t2 = (await ctx.compress([
+      {
+        startRef: b1.id,
+        endRef: b2.id,
+        summary: "Distilled cycles 0-5: hourly CLS patrols completed with cursor updates and group summary rule preserved.",
+      },
+    ]))[0];
+    assert.equal(t2.tier, 2);
+
+    // live() memoization on frozen sharedMessages rows still matches fresh validation
+    const live1 = await ctx.live();
+    const live2 = await ctx.live();
+    assert.deepEqual(live1.map((f) => f.id), [t2.id]);
+    assert.deepEqual(live2.map((f) => f.id), [t2.id]);
+  } finally {
+    await store.close();
+  }
+});
+test("ACP emergency applies optional redact hook before persisting LLM or mechanical fold summaries", async () => {
+  const store = await Store.open(":memory:"),
+    session = await store.newSession(),
+    ctx = await Context.open(store, session.id);
+  try {
+    for (let i = 0; i < 6; i++) {
+      await store.append(session.id, { role: "user", text: "step " + i });
+      await store.append(session.id, { role: "assistant", text: ("secret=AKID_SUPER_SECRET_123456 " + i + " ").repeat(500) });
+    }
+    await ctx.configure(12000, 2000, 10, "p/m");
+    let sawTranscript = "";
+    const receipt = await ctx.emergency(
+      true,
+      async (_sys, transcript) => {
+        sawTranscript = transcript;
+        return "Summary mentioning AKID_SUPER_SECRET_123456 across completed steps with verified details.";
+      },
+      (s) => s.replaceAll("AKID_SUPER_SECRET_123456", "[credential redacted]"),
+    );
+    assert.equal(receipt.status, "applied");
+    assert.ok(!sawTranscript.includes("AKID_SUPER_SECRET_123456"), "transcript sent to summary LLM must be redacted");
+    const saved = (await ctx.folds())[0];
+    assert.ok(saved && !saved.summary.includes("AKID_SUPER_SECRET_123456"), "persisted emergency fold summary must be redacted");
+    assert.match(saved.summary, /\[credential redacted\]/);
+  } finally {
+    await store.close();
+  }
+});
 test("ACP folds strip transient memory block and empty plan snapshot from seq=1 initial task while keeping chain/group context up to 2500 chars", async () => {
   const store = await Store.open(":memory:"),
     session = await store.newSession({ scene: "lightweight" }),

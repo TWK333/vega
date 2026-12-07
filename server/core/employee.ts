@@ -145,6 +145,11 @@ export type Task = Obj & TaskChainFields & {
   backoffYield?: boolean;
   /** True once the task has ever undergone recovery; prevents fresh-task shortcut even after the active recovery cycle clears. */
   hadRecovery?: boolean;
+  /** Revision baseline at the start of the current recurring cycle so prior-cycle supplements do not block planOptional on fresh cycles. */
+  cycleBaselineRevision?: number;
+  /** Timestamp (ms) and workSession seq boundary where the previous recurring cycle ended (both delivered and silent cycles). */
+  cycleBoundaryAt?: number;
+  cycleBoundarySeq?: number;
   /** Ephemeral map of high-risk Git actions recently blocked by runtime policy in this task cycle (capped to 32). */
   blockedActions?: Record<string, BlockedActionRecord>;
   /** Pending high-risk action awaiting explicit user approval (bound via task_request_approval.actionId). */
@@ -494,6 +499,7 @@ function findGitOutlineContradictions(
   }
   return out;
 }
+
 const outlineSteps = (t: Task, unfinished = unfinishedSteps(t.plan)) =>
   [...new Set<string>([...(t.outlineReferences || []), ...unfinished.map((step) => step.content.trim())])];
 /** Tools that only manage plan/memory/completion rather than producing new execution evidence. */
@@ -537,11 +543,20 @@ const toolTextRef = (m: Message | undefined): number | undefined => {
     return;
   }
 };
-/** Bodies written since the previous delivery (`since` = its finishedAt); earlier deliveries are never re-sent implicitly. */
-const candidateList = (messages: readonly Message[], since = 0) => {
-  const candidates = messages.filter((m) => authored(m) && !(since && typeof m.at === "number" && m.at <= since));
+/** Bodies written since the previous delivery or recurring cycle boundary; earlier cycles are never re-sent implicitly. */
+const candidateList = (messages: readonly Message[], since = 0, sinceSeq = 0) => {
+  const candidates = messages.filter(
+    (m) =>
+      authored(m) &&
+      !(sinceSeq && typeof m.seq === "number" && m.seq <= sinceSeq) &&
+      !(since && typeof m.at === "number" && m.at <= since),
+  );
   return { candidates, list: candidates.slice(-8).map(preview).join("；") || "无" };
 };
+const deliveryWindow = (t: Task) => ({
+  since: Math.max(t.deliveries?.at(-1)?.finishedAt || 0, t.cycleBoundaryAt || 0),
+  sinceSeq: t.cycleBoundarySeq || 0,
+});
 /** A reply this long is a delivery body rather than a note; also the threshold for the stale-citation upgrade. */
 const BODY_CHARS = 300;
 const bodyLength = (m: Message) => [...String(m.text || "").trim()].length;
@@ -552,8 +567,8 @@ const latestBody = (candidates: Message[], minChars = 80) =>
  *  Tool-result seqs with textRef are remapped to that assistant body (models often confuse receipt # with textRef).
  *  [] while a body was written in the current delivery window is refused once (emptyGuard = that body's seq);
  *  repeating [] after that refusal (confirmEmpty = the same seq) is a deliberate no-body delivery. */
-export const resolveDeliverable = (messages: readonly Message[], ref: unknown, opts: { since?: number; confirmEmpty?: number; excludeAuto?: number[]; stepOutputs?: { ref: number; text?: string }[] } = {}): { declared: boolean; refs: number[]; texts: string[]; error?: string; later: Message[]; remapped?: string[]; auto?: boolean; upgraded?: boolean; emptyGuard?: number } => {
-  const { candidates, list } = candidateList(messages, opts.since);
+export const resolveDeliverable = (messages: readonly Message[], ref: unknown, opts: { since?: number; sinceSeq?: number; confirmEmpty?: number; excludeAuto?: number[]; stepOutputs?: { ref: number; text?: string }[] } = {}): { declared: boolean; refs: number[]; texts: string[]; error?: string; later: Message[]; remapped?: string[]; auto?: boolean; upgraded?: boolean; emptyGuard?: number } => {
+  const { candidates, list } = candidateList(messages, opts.since, opts.sinceSeq);
   // An already published step output is not a final body, even if the model writes it again under a new seq.
   const publishedTexts = new Set((opts.stepOutputs || []).map((output) => output.text?.trim()).filter(Boolean));
   const finalCandidates = candidates.filter((message) => !opts.excludeAuto?.includes(message.seq!) && !publishedTexts.has(message.text!.trim()));
@@ -921,7 +936,7 @@ export class Employee {
     }> = [];
     if (task.workSession) {
       const siblings = await this.store.sessionsByStageSource(task.workSession).catch(() => [] as Session[]);
-      const boundaryAt = typeof task.cycleBoundaryAt === "number" ? task.cycleBoundaryAt : 0;
+      const boundaryAt = task.cycleBoundaryAt || 0;
       for (const child of siblings) {
         if (child.phaseRole !== "code_agent" && child.phaseRole !== "ui_polish_agent") continue;
         let sinceSeq = 0;
@@ -949,7 +964,7 @@ export class Employee {
       ? task.execution.localPlatform === "windows"
       : (!cloudEnabled() && process.platform === "win32");
     return extractGitAuditEvidence(sessionRows, {
-      cycleBoundarySeq: typeof task.cycleBoundarySeq === "number" ? task.cycleBoundarySeq : 0,
+      cycleBoundarySeq: task.cycleBoundarySeq || 0,
       approvedFingerprints,
       phaseTranscripts,
       defaultDir: workSessionCwd || task.cwd,
@@ -1823,9 +1838,9 @@ export class Employee {
     t.checkpoint ||= "恢复原任务：检查错误与外部状态，诊断、最小修复并验证；不重复发送/提交，不扩大授权。";
     return "recovering";
   }
-  /** Simple fresh tasks (no plan, no prior revision/recovery) may deliver directly with real evidence. */
+  /** Simple fresh tasks (no plan, no prior revision/recovery in this cycle) may deliver directly with real evidence. */
   private planOptional(t: Task) {
-    return !t.plan?.length && !t.baselinePlan?.length && !t.outlineReviewRequired && !(t.revision || 0) && !t.recovery?.attempts && !t.hadRecovery;
+    return !t.plan?.length && !t.baselinePlan?.length && !t.outlineReviewRequired && (t.revision || 0) === (t.cycleBaselineRevision || 0) && !t.recovery?.attempts && !t.hadRecovery;
   }
   /** Soft nudge instead of recover: model wrote a delivery-looking reply but forgot task_complete. */
   private canSettleNudge(t: Task, result: string) {
@@ -2652,9 +2667,9 @@ export class Employee {
         const preSessionRows = current.workSession ? (await this.store.sharedMessages(current.workSession)).rows : [];
         preGitAudit = current.workSession ? await this.collectTaskGitAudit(current, preSessionRows) : undefined;
         if (!current.supplementPending) {
-          const since = current.deliveries?.at(-1)?.finishedAt || 0;
+          const { since, sinceSeq } = deliveryWindow(current);
           const scope = () => JSON.stringify([current.revision, current.planRevision, current.plan, current.outlineReferences, current.workSession,
-            since, current.text, current.answer, current.approvedPartial, current.approvedActions, principlesText(profileSnapshot!.instruction)]);
+            since, sinceSeq, current.text, current.answer, current.approvedPartial, current.approvedActions, principlesText(profileSnapshot!.instruction)]);
           const retry = a.outlineReviewRetry !== undefined;
           const draft = retry ? run?.outlineDraft : undefined;
           const retryValid = !retry || (!!draft && draft.token === a.outlineReviewRetry && draft.scope === scope());
@@ -2674,7 +2689,7 @@ export class Employee {
             const length = typeof summary === "string" ? [...summary].length : 0;
             const summaryValid = summary === undefined || (typeof summary === "string" && !!summary.trim() && length <= 400);
             const cited = evidence && planOk
-              ? resolveDeliverable(sessionRows, deliverableRef, { since, confirmEmpty: current.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs })
+              ? resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, confirmEmpty: current.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs })
               : { error: "skip", texts: [] as string[], refs: [] as number[] };
             const stepRefs = draft ? draft.missing : references;
             let outlineValid = true;
@@ -2706,7 +2721,9 @@ export class Employee {
               }
             }
             const needsReview = (current.outlineReviewRequired || unfinished.length > 0) && !review;
-            const unchecked = references.filter((reference) => !(review || []).some((item: Obj) => item.requirement.trim() === reference));
+            const unchecked = outlineValid
+              ? references.filter((reference) => !(review || []).some((item: Obj) => typeof item?.requirement === "string" && item.requirement.trim() === reference))
+              : [];
             const currentToolSeq = latestSubstantiveToolSeq(sessionRows);
             const priorUnmetSet =
               Array.isArray(current.lastUnmet) && current.lastUnmet.length > 0 &&
@@ -2715,13 +2732,13 @@ export class Employee {
               currentToolSeq <= (current.lastUnmetGuard.toolSeq || 0)
                 ? new Set(current.lastUnmet.map((step: Obj) => (typeof step?.content === "string" ? step.content.trim() : "")).filter(Boolean))
                 : undefined;
-            const unmet = (review || []).flatMap((item: Obj, index: number) => {
-              const req = typeof item.requirement === "string" ? item.requirement.trim() : "";
-              if (item.status === "unmet" || (item.status === "not_applicable" && priorUnmetSet?.has(req))) {
+            const unmet = outlineValid ? (review || []).flatMap((item: Obj, index: number) => {
+              const req = typeof item?.requirement === "string" ? item.requirement.trim() : "";
+              if (item?.status === "unmet" || (item?.status === "not_applicable" && priorUnmetSet?.has(req))) {
                 return [{ index: index + 1, content: item.requirement }];
               }
               return [];
-            });
+            }) : [];
             const accepted = unmet.length > 0 && matchesApprovedPartial(current, unmet);
             const gitContradictions = outlineValid ? findGitOutlineContradictions(review, preGitAudit) : [];
             const gitUnapproved = unapprovedGitSteps(preGitAudit);
@@ -2860,7 +2877,9 @@ export class Employee {
         const files: FileRef[] = [];
         let previewRef: PreviewRef | undefined = preDuplicate?.preview;
         if (!preDuplicate) {
-          assert(existingOutputs.length < 50, "一个任务最多保存 50 条步骤产物");
+          if (!current.schedule?.repeat) {
+            assert(existingOutputs.length < 50, "一个任务最多保存 50 条步骤产物");
+          }
           const fileScope = {
             id: session || current.workSession || current.id,
             cwd: current.cwd || profileSnapshot!.cwd || process.cwd(),
@@ -3004,7 +3023,8 @@ export class Employee {
         if (t.deliverableNeeded && !a.stepOutput && !planUnresolved(t.plan).length && t.plan?.length &&
           JSON.stringify(t.plan || []) === prevPlan && prevPlanRevision === t.planRevision) {
           const rows = t.workSession ? (await this.store.sharedMessages(t.workSession)).rows : [];
-          const { list } = candidateList(rows);
+          const { since, sinceSeq } = deliveryWindow(t);
+          const { list } = candidateList(rows, since, sinceSeq);
           const refs = (Array.isArray(t.deliverableNeeded.suggested) ? t.deliverableNeeded.suggested : [])
             .filter((n: unknown): n is number => Number.isSafeInteger(n));
           return {
@@ -3023,7 +3043,11 @@ export class Employee {
             (item.fingerprint === staged.fingerprint || (!item.fingerprint && !stepFiles.length && !preview && !item.files?.length && !item.preview && item.text === staged.text)));
           let previewRef: PreviewRef | undefined = duplicate?.preview ?? staged.preview;
           if (!duplicate) {
-            assert(outputs.length < 50, "一个任务最多保存 50 条步骤产物");
+            if (t.schedule?.repeat) {
+              if (outputs.length >= 50) outputs.splice(0, outputs.length - 49);
+            } else {
+              assert(outputs.length < 50, "一个任务最多保存 50 条步骤产物");
+            }
             const artifact = { step: staged.step, label, text: staged.text, ...(staged.files.length ? { files: staged.files } : {}), ...(previewRef ? { preview: previewRef } : {}) };
             outputs.push({ ...artifact, session: staged.session, ref: staged.ref, fingerprint: staged.fingerprint, at: now });
             if (chatSession || t.group) {
@@ -3340,9 +3364,9 @@ export class Employee {
                 t.supplementPending = false;
                 return { ok: false, supplement: t.answer, next: "Apply the user's latest supplement, update and verify the plan before completing." };
               }
-              const since = t.deliveries?.at(-1)?.finishedAt || 0;
+              const { since, sinceSeq } = deliveryWindow(t);
               const scope = () => JSON.stringify([t.revision, t.planRevision, t.plan, t.outlineReferences, t.workSession,
-                since, t.text, t.answer, t.approvedPartial, t.approvedActions, principlesText(s.instruction)]);
+                since, sinceSeq, t.text, t.answer, t.approvedPartial, t.approvedActions, principlesText(s.instruction)]);
               const retry = a.outlineReviewRetry !== undefined;
               const draft = retry ? run?.outlineDraft : undefined;
               if (retry) {
@@ -3367,7 +3391,7 @@ export class Employee {
               const sessionRows = t.workSession ? (await this.store.sharedMessages(t.workSession)).rows : [];
               const stepOutputs = (t.stepOutputs || []).filter((output: Obj) => output.session === t.workSession);
               const excludeAuto = stepOutputs.map((output: Obj) => output.ref);
-              const latestSavedBody = latestBody(candidateList(sessionRows, since).candidates, BODY_CHARS);
+              const latestSavedBody = latestBody(candidateList(sessionRows, since, sinceSeq).candidates, BODY_CHARS);
               const bodySavedHint = latestSavedBody
                 ? `\n提示：你写出的正文（#${latestSavedBody.seq}，${bodyLength(latestSavedBody)}字）已原样保存，修正参数重试时请直接传 deliverableRefs:[${latestSavedBody.seq}]（或省略），严禁重写正文。`
                 : "";
@@ -3383,14 +3407,14 @@ export class Employee {
               const summaryError = summary !== undefined && !(typeof summary === "string" && summary.trim() && length <= 400)
                 ? `Delivery summary requires 1–400 characters; received ${length} (type: ${typeof summary}). 尚未交付：summary须为非空、非全空白的字符串，中英文、标点、空格与换行均计数。请先填写或精简summary（建议100–150字符），只保留结果、重要限制与需用户处理事项；完整证据放evidence，不要原样重试或直接截断。`
                 : "";
-              const cited = resolveDeliverable(sessionRows, deliverableRef, { since, confirmEmpty: t.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs });
+              const cited = resolveDeliverable(sessionRows, deliverableRef, { since, sinceSeq, confirmEmpty: t.deliverableNeeded?.emptyGuard, excludeAuto, stepOutputs });
               if (cited.error) {
                 // The refusal rolls this transaction back; only this record is kept (see the catch around update).
                 refused = {
                   taskId: t.id,
                   needed: {
                     at: now,
-                    suggested: cited.emptyGuard ? [cited.emptyGuard] : candidateList(sessionRows, since).candidates.slice(-8).map((m) => m.seq!),
+                    suggested: cited.emptyGuard ? [cited.emptyGuard] : candidateList(sessionRows, since, sinceSeq).candidates.slice(-8).map((m) => m.seq!),
                     reason: cited.error,
                     ...(cited.emptyGuard ? { emptyGuard: cited.emptyGuard } : {}),
                   },
@@ -3404,11 +3428,17 @@ export class Employee {
                   outlineError = "outlineReview 须逐项填写要求原文（或 changedStep 序号）、状态和依据（1–100项）。";
                 } else {
                   const expanded: Obj[] = [];
-                  for (const item of a.outlineReview) {
+                  for (const [idx, item] of a.outlineReview.entries()) {
                     if (item && item.changedStep !== undefined) {
                       const { changedStep, ...fields } = item;
-                      if (fields.requirement !== undefined || !Number.isSafeInteger(changedStep) || changedStep < 1 || changedStep > stepRefs.length) {
-                        outlineError = "changedStep 须为本次 changedSteps 中从 1 开始的有效序号，不能和 requirement 同时填写。";
+                      if (fields.requirement !== undefined) {
+                        outlineError = `outlineReview 第 ${idx + 1} 项同时填了 changedStep 和 requirement：changedStep 不能和 requirement 同时填写，直接保留 changedStep 序号并省略 requirement 即可。`;
+                        break;
+                      }
+                      if (!Number.isSafeInteger(changedStep) || changedStep < 1 || changedStep > stepRefs.length) {
+                        outlineError = stepRefs.length
+                          ? `outlineReview 第 ${idx + 1} 项的 changedStep=${JSON.stringify(changedStep)} 越界：changedStep 须为本次 changedSteps 中从 1 开始的有效序号（当前范围 1–${stepRefs.length}），不能和 requirement 同时填写。`
+                          : `outlineReview 第 ${idx + 1} 项使用了 changedStep=${JSON.stringify(changedStep)}，但当前无待复核 changedSteps（有效序号范围为空）；请改填 requirement 原文或省略 outlineReview。`;
                         break;
                       }
                       expanded.push({ ...fields, requirement: stepRefs[changedStep - 1] });
@@ -3421,14 +3451,31 @@ export class Employee {
               }
               const review = draft ? [...draft.review, ...additions] : (a.outlineReview !== undefined ? additions : undefined);
               if (!outlineError && review !== undefined) {
-                const validItems = Array.isArray(review) && review.length > 0 && review.length <= 100 && review.every((item: Obj) =>
-                  item && item.changedStep === undefined && typeof item.requirement === "string" && item.requirement.trim() && item.requirement.length <= 500 &&
-                  ["met", "not_applicable", "unmet"].includes(item.status) &&
-                  typeof item.evidence === "string" && item.evidence.trim() && item.evidence.length <= 2000);
-                if (!validItems) outlineError = "outlineReview 须逐项填写要求原文（或 changedStep 序号）、状态和依据（1–100项）。";
-                else if (review.reduce((size: number, item: Obj) => size + item.requirement.length + item.evidence.length, 0) > 32000)
+                if (!Array.isArray(review) || review.length === 0 || review.length > 100) {
+                  outlineError = "outlineReview 须逐项填写要求原文（或 changedStep 序号）、状态和依据（1–100项）。";
+                } else {
+                  for (const [idx, item] of review.entries()) {
+                    if (!item || typeof item !== "object" || item.changedStep !== undefined) {
+                      outlineError = `outlineReview 第 ${idx + 1} 项格式无效；须逐项填写要求原文（或 changedStep 序号）、状态和依据（1–100项）。`;
+                      break;
+                    }
+                    if (typeof item.requirement !== "string" || !item.requirement.trim() || item.requirement.length > 500) {
+                      outlineError = `outlineReview 第 ${idx + 1} 项缺少 requirement 或 changedStep（两者须二选一填写，requirement 1–500 字，不可都省略也不可同填）。`;
+                      break;
+                    }
+                    if (!["met", "not_applicable", "unmet"].includes(item.status)) {
+                      outlineError = `outlineReview 第 ${idx + 1} 项的 status 无效（须为 met / not_applicable / unmet）。`;
+                      break;
+                    }
+                    if (typeof item.evidence !== "string" || !item.evidence.trim() || item.evidence.length > 2000) {
+                      outlineError = `outlineReview 第 ${idx + 1} 项的 evidence 须为 1–2000 字非空字符串。`;
+                      break;
+                    }
+                  }
+                }
+                if (!outlineError && review.reduce((size: number, item: Obj) => size + item.requirement.length + item.evidence.length, 0) > 32000)
                   outlineError = "outlineReview exceeds 32000 characters";
-                else if (draft && !additions.every((item) => draft.missing.includes(item.requirement.trim())))
+                else if (!outlineError && draft && !additions.every((item) => draft.missing.includes(item.requirement.trim())))
                   outlineError = "复核补交仅允许填写上次返回的 changedSteps；如需修改已列项，请完整提交。";
               }
               // One refusal names every problem, so a single retry fixes summary, citation and outlineReview together.
@@ -3789,7 +3836,8 @@ export class Employee {
                   nextCheckAt: beijingDateTime(t.nextCheckAt),
                   ...(waitMinutes !== undefined ? { delayMinutes: waitMinutes } : {}),
                   waitStreak: t.waitStreak,
-                  next: "Saved; end this turn now. System resumes the same task/session; do not resubmit or poll.",
+                  next: "Saved; end this turn now. System resumes the same task/session; do not resubmit or poll." +
+                    (t.schedule?.repeat ? "（注意：当前为重复定时任务，task_wait 仅用于等待本拍内的外部异步作业/回复；若本拍已结束只需等下一周期，请直接结束本轮，勿调用 task_wait。）" : ""),
                 };
               }
               if (action === "relay") {
@@ -4365,7 +4413,14 @@ export class Employee {
             assert(typeof a.text === "string" && a.text.length <= 8000 && a.text.trim(), "Invalid task supplement");
             assert(t.status !== "done", "已完成并交付的任务不可重新启动；如需基于此交付继续修改或追问，请用 employee_task_create(parentTaskId=..., relation='follow_up') 创建后续链式任务。");
             assert(t.status !== "cancelled", "已取消的任务不可原地恢复；如需重新做，请用 employee_task_create(parentTaskId=..., relation='retry') 在任务链下开分支重做。");
-            assert(t.status !== "approval", "Use explicit approval or a new task");
+            assert(t.status !== "approval" || !!t.partialDelivery, "Use explicit approval or a new task");
+            const cancelledPartialApproval = t.status === "approval" && !!t.partialDelivery;
+            if (cancelledPartialApproval) {
+              delete t.partialDelivery;
+              delete t.approvedPartial;
+              t.approval = "";
+              t.settlePreferred = false;
+            }
             const text = a.text.replace(/\r\n?/g, "\n").trim();
             const previous = t.lastSupplement ?? t.answer?.replace(/\r\n?/g, "\n").split("\n用户补充：").at(-1)?.trim();
             const duplicate = previous === text && (!supplementSource || t.lastSupplementSource === supplementSource);
@@ -4373,12 +4428,17 @@ export class Employee {
               t.answer = (t.answer || "") + "\n用户补充：" + a.text;
               t.supplementPending = true;
               t.revision = (t.revision || 0) + 1;
-              if (wantsSettle(t)) t.settlePreferred = true;
+              if (!cancelledPartialApproval && wantsSettle(t)) t.settlePreferred = true;
               t.lastSupplementSource = supplementSource;
               delete t.waitStreak;
               delete t.deliverableNeeded;
               delete t.lastUnmet;
               delete t.lastUnmetGuard;
+            } else if (cancelledPartialApproval) {
+              t.revision = (t.revision || 0) + 1;
+            }
+            if (cancelledPartialApproval) {
+              this.note(s, t, "answer", owner.name || "用户", "用户补充新要求，取消部分交付确认并继续原任务：" + clip(text, 400));
             }
             t.lastSupplement = text;
             delete t.quantumYield;
@@ -5315,7 +5375,7 @@ export class Employee {
     return true;
   }
   /** 重复周期的一轮结束：还是这一条，下一拍再做用户点名的那一件，不补跑错过的每一拍。 */
-  private armSchedule(task: Task, now: number) {
+  private armSchedule(task: Task, now: number, boundarySeq = 0) {
     const schedule = task.schedule;
     if (!schedule?.repeat) return;
     const upcoming = schedule.dueAt > now ? schedule.dueAt : nextRepeatDue(schedule.repeat, now);
@@ -5331,8 +5391,28 @@ export class Employee {
     task.nextCheckAt = upcoming;
     task.finishedAt = 0;
     task.completion = "";
+    task.plan = [];
+    delete task.baselinePlan;
+    delete task.outlineReviewRequired;
+    delete task.outlineReferences;
+    delete task.outlineReview;
+    delete task.partialDelivery;
+    delete task.approvedPartial;
     delete task.hadApprovedPartial;
     clearActionApprovalState(task);
+    delete task.lastUnmet;
+    delete task.lastUnmetGuard;
+    delete task.deliverableNeeded;
+    delete task.deliverableWarned;
+    delete task.settleNudges;
+    task.settlePreferred = false;
+    delete task.waitStreak;
+    delete task.hadRecovery;
+    delete task.toldUserAt;
+    task.cycleBaselineRevision = task.revision || 0;
+    task.cycleBoundaryAt = now;
+    if (boundarySeq > 0) task.cycleBoundarySeq = Math.max(task.cycleBoundarySeq || 0, boundarySeq);
+    if (!task.supplementPending) task.answer = "";
     task.checkpoint = `用户要求按这个周期重复：${schedule.request}。下一拍 ${beijingDateTime(upcoming)}，只做这一件。`;
   }
   async tick(now = Date.now(), opts?: TickOptions): Promise<TickResult> {
@@ -5660,33 +5740,41 @@ export class Employee {
           delete t.backgroundWait;
           delete t.quantumYield;
           delete t.backoffYield;
-          if (t.schedule && !resumingResult && !resumingQuantum && !resumingBackoff) {
+          const scheduledFire =
+            !!t.schedule &&
+            !resumingResult &&
+            !resumingQuantum &&
+            !resumingBackoff &&
+            (!t.schedule.repeat || (t.schedule.dueAt || 0) <= now);
+          if (scheduledFire) {
             t.wake = {
               id: `schedule:${now}`,
               kind: "schedule",
               at: now,
-              text: [...String(t.schedule.request || t.text || "")].slice(0, 200).join(""),
+              text: [...String(t.schedule!.request || t.text || "")].slice(0, 200).join(""),
               item: String(t.key || t.id),
               userInitiated: false,
             };
             t.proactive = true;
-            if (t.schedule.repeat) {
-              const upcoming = nextRepeatDue(t.schedule.repeat, now);
+            if (t.schedule!.repeat) {
+              const upcoming = nextRepeatDue(t.schedule!.repeat, now);
               if (upcoming) {
-                t.schedule.dueAt = upcoming;
+                t.schedule!.dueAt = upcoming;
                 next = Math.min(next, upcoming);
               } else {
-                t.schedule.dueAt = now;
+                t.schedule!.dueAt = now;
               }
             }
-            delete t.schedule.queuedFire;
+            delete t.schedule!.queuedFire;
           }
           const silentWakeFlag = (resumingResult && !steerWake) || resumingQuantum || resumingBackoff;
-          jobs.push(
-            silentWakeFlag
-              ? Object.assign(clone(t), { _resumingBackground: resumingResult && !steerWake, _silentWake: true })
-              : clone(t),
-          );
+          const jobMeta: Obj = {};
+          if (silentWakeFlag) {
+            jobMeta._resumingBackground = resumingResult && !steerWake;
+            jobMeta._silentWake = true;
+          }
+          if (scheduledFire) jobMeta._scheduledFire = true;
+          jobs.push(Object.keys(jobMeta).length ? Object.assign(clone(t), jobMeta) : clone(t));
           changed = true;
         }
         if (changed) await this.save(s);
@@ -5801,11 +5889,43 @@ export class Employee {
         for (const note of notes) current.checkpoint = (current.checkpoint || "") + "\n" + note;
         if (computer) current.computerSession = session;
         else current.workSession = session;
+        const hadPendingSupplement = Boolean(current.supplementPending);
         current.completion = "";
         current.summary = "";
         current.deliverable = "";
         current.deliverableRefs = [];
         current.supplementPending = false;
+        // One-time heal for legacy recurring tasks created before cycle-reset fields existed.
+        if (
+          current.schedule?.repeat &&
+          (job as Obj)._scheduledFire &&
+          continuing &&
+          current.cycleBoundarySeq === undefined &&
+          !current.waitStreak &&
+          !current.recovery?.attempts &&
+          !hadPendingSupplement
+        ) {
+          current.plan = [];
+          delete current.baselinePlan;
+          delete current.outlineReviewRequired;
+          delete current.outlineReferences;
+          delete current.outlineReview;
+          delete current.partialDelivery;
+          delete current.approvedPartial;
+          delete current.hadApprovedPartial;
+          clearActionApprovalState(current);
+          delete current.lastUnmet;
+          delete current.lastUnmetGuard;
+          delete current.deliverableNeeded;
+          delete current.deliverableWarned;
+          delete current.settleNudges;
+          delete current.hadRecovery;
+          delete current.toldUserAt;
+          current.settlePreferred = false;
+          current.cycleBaselineRevision = current.revision || 0;
+          current.cycleBoundaryAt = now;
+          current.cycleBoundarySeq = rowsBefore.at(-1)?.seq || 0;
+        }
         const source = prof.chatSession && current.chatSource?.session === prof.chatSession ? await this.store.message(prof.chatSession, current.chatSource.seq) : undefined;
         const quoted = source?.quote && await this.store.message(prof.chatSession!, source.quote.seq);
         const taskInput = { answer: current.answer || "", handoff: computer ? current.handoff || "" : "", handoffRevision: computer ? current.handoffRevision || 0 : undefined, quoteSeq: quoted ? source!.quote!.seq : undefined };
@@ -5850,6 +5970,9 @@ export class Employee {
         ? "\n这是用户设定的定时任务，只做这一件已经记下的事，不要另找工作。" +
           (ownerSchedule
             ? "若本条定时说明或当前工作原则已明确长期授权特定操作（如按规则修复代码、提交推送开发分支、或向指定群/测试群/接口发送通知且无需询问确认），在明确授权的目标与范围内直接执行并推进，不要因历史会话曾询问过或通用对外发送提醒而反复调用 task_request_approval / task_ask_user。"
+            : "") +
+          (task.schedule.repeat
+            ? "本拍若按规则无需交付（如静默巡检结束），直接结束本轮即可，系统会自动排到下一周期，不要调用 task_wait 等待下一拍（task_wait 仅用于等待本拍内已提交的外部异步作业或第三方回复）。"
             : "") +
           "仅当缺少必要文件、遇到合并冲突、下一步将执行未授权或超出授权范围的对外发送/提交/不可逆操作时，停下来问用户，不要自行扩大授权。"
         : "";
@@ -6122,7 +6245,8 @@ export class Employee {
                   } else if (t.schedule?.repeat) {
                     this.clearRecovery(t);
                     t.result = result;
-                    this.armSchedule(t, Date.now());
+                    const boundarySeq = session ? await this.store.lastSeq(session) : 0;
+                    this.armSchedule(t, Date.now(), boundarySeq);
                   } else if (t.settlePreferred) {
                     t.status = "waiting";
                     t.nextCheckAt = 0;
@@ -6149,7 +6273,10 @@ export class Employee {
                   }
                 }
                 // task_complete 会先把重复任务标成 done；周期还在，就回到同一条的下一拍，不另开。
-                if (t.status === "done" && t.schedule?.repeat) this.armSchedule(t, Date.now());
+                if (t.status === "done" && t.schedule?.repeat) {
+                  const boundarySeq = session ? await this.store.lastSeq(session) : 0;
+                  this.armSchedule(t, Date.now(), boundarySeq);
+                }
                 const run = [...s.runs]
                   .reverse()
                   .find((r) => r.taskId === t.id && r.status === "running");

@@ -13,7 +13,7 @@ import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { KeyFiles, gitSshCommand, keyDir } from "../server/core/key-files";
 import { Redactor } from "../server/core/util";
-import { vaultTarget } from "../server/core/credentials";
+import { isShellSourceableEnv, vaultTarget } from "../server/core/credentials";
 import { vaultCall } from "./public-call";
 
 const pem = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string;
@@ -156,5 +156,93 @@ test("vault_get accepts SSH and SCP-style Git URLs for ssh_key verification whil
       "ssh://git.tencent.com/databrain/front/intelligence-pc-v2.git",
     ]);
     await tools.close();
+  } finally { employee.busy.clear(); await engine.close(); await store.close(); }
+});
+
+test("vault_get(delivery='file') writes a 0600 temp file with envKeys, withholds plaintext from context, registers redactor, and deletes on close", async () => {
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  await store.put("config", { scenes: { lightweight: ["fixture/light"], coding: ["fixture/light"], computer: ["fixture/light"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { light: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } } } } } });
+  engine.catalog.resolve = async () => ({ selection: "fixture/light" } as any);
+  engine.providers.chat = async () => ({ role: "assistant", calls: [{ id: "check", name: "check_credential_use", arguments: { allowed: true, reason: "符合" } }] });
+  const employee = await engine.employee.for((await engine.employee.create({ name: "FileBot" }, "alice")).id);
+  try {
+    const tokenBody = "TENCENTCLOUD_SECRET_ID=AKIDtest1234567890abcdef\r\nTENCENTCLOUD_SECRET_KEY=FKPjtest1234567890abcdef";
+    const entry = await employee.vault.save({ type: "token", name: "cls-token", condition: "查询日志", content: tokenBody });
+    const job = (await employee.execute("", { action: "add", kind: "todo", text: "query logs" })).value.id;
+    await employee.update((state) => { state.tasks[0].status = "running"; });
+    const session = await store.newSession({ cwd: ".", scene: "lightweight", employeeId: employee.employeeId, taskId: job });
+    employee.busy.set(job, { session: session.id, computer: false });
+    const redactor = new Redactor();
+    engine.redactors.set(session.id, redactor);
+    const tools = await Tools.create(engine, session, await engine.config(session), new AbortController().signal, () => {});
+    const got = await tools.execute(
+      { id: "get", name: "vault_get", arguments: { credentialId: entry.id, purpose: "查询 CLS 日志", delivery: "file" } },
+      { supportsImages: true } as any,
+    );
+    assert.equal(got.secret, undefined, "delivery='file' must not expose plaintext to model context");
+    assert(!JSON.stringify(got).includes("AKIDtest1234567890abcdef"));
+    assert(!JSON.stringify(got).includes("FKPjtest1234567890abcdef"));
+    assert.deepEqual(got.value.envKeys, ["TENCENTCLOUD_SECRET_ID", "TENCENTCLOUD_SECRET_KEY"]);
+    const file = got.value.secretFile;
+    assert.equal(typeof file, "string");
+    if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(readFileSync(file, "utf8"), "TENCENTCLOUD_SECRET_ID=AKIDtest1234567890abcdef\nTENCENTCLOUD_SECRET_KEY=FKPjtest1234567890abcdef\n");
+    assert.equal(redactor.text("leaked AKIDtest1234567890abcdef"), "leaked [credential redacted]");
+    await tools.close();
+    assert(!existsSync(file), "secret temp file must be removed when run closes");
+  } finally { employee.busy.clear(); await engine.close(); await store.close(); }
+});
+
+test("vault_get(delivery='file') falls back to non-sourceable read/parse guidance for mixed prose or spaced/unsafe assignments", async () => {
+  assert.equal(isShellSourceableEnv("A=1\nexport B='x&y'\n# note\nC=\"hello\""), true);
+  assert.equal(isShellSourceableEnv("FOO = bar"), false);
+  assert.equal(isShellSourceableEnv("说明：测试群\nWECOM_TEST_WEBHOOKS=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc12345"), false);
+  assert.equal(isShellSourceableEnv("FOO=bar baz"), false);
+  assert.equal(isShellSourceableEnv("FOO=https://a.test/hook?a=1&b=2"), false);
+  assert.equal(isShellSourceableEnv("FOO=\"$(whoami)\""), false);
+
+  const store = await Store.open(":memory:");
+  const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine.employee.closed = true;
+  await store.put("config", { scenes: { lightweight: ["fixture/light"], coding: ["fixture/light"], computer: ["fixture/light"] }, provider: { fixture: { api: "openai-completions", baseURL: "https://unused.test", models: { light: { modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } } } } } });
+  engine.catalog.resolve = async () => ({ selection: "fixture/light" } as any);
+  engine.providers.chat = async () => ({ role: "assistant", calls: [{ id: "check", name: "check_credential_use", arguments: { allowed: true, reason: "符合" } }] });
+  const employee = await engine.employee.for((await engine.employee.create({ name: "MixedFileBot" }, "alice")).id);
+  try {
+    const mixedBody = "说明：测试群 Webhook\nWECOM_TEST_WEBHOOKS=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=mixtest-1111-2222-3333";
+    const spacedBody = "API_TOKEN = tok_spaced_secret_987654321";
+    const mixedEntry = await employee.vault.save({ type: "token", name: "mixed-webhook", condition: "测试推送", content: mixedBody });
+    const spacedEntry = await employee.vault.save({ type: "token", name: "spaced-token", condition: "接口调用", content: spacedBody });
+    const job = (await employee.execute("", { action: "add", kind: "todo", text: "send test alert" })).value.id;
+    await employee.update((state) => { state.tasks[0].status = "running"; });
+    const session = await store.newSession({ cwd: ".", scene: "lightweight", employeeId: employee.employeeId, taskId: job });
+    employee.busy.set(job, { session: session.id, computer: false });
+    const redactor = new Redactor();
+    engine.redactors.set(session.id, redactor);
+    const tools = await Tools.create(engine, session, await engine.config(session), new AbortController().signal, () => {});
+    const gotMixed = await tools.execute(
+      { id: "get1", name: "vault_get", arguments: { credentialId: mixedEntry.id, purpose: "测试推送", delivery: "file" } },
+      { supportsImages: true } as any,
+    );
+    assert.equal(gotMixed.secret, undefined);
+    assert.equal(gotMixed.value.envKeys, undefined, "mixed prose file must not advertise shell-sourceable envKeys");
+    assert(!String(gotMixed.value.next).includes("set -a; ."), "mixed prose file must not suggest POSIX source");
+    assert.match(String(gotMixed.value.next), /读取或解析该文件/);
+    assert.equal(redactor.text("leaked mixtest-1111-2222-3333"), "leaked [credential redacted]");
+
+    const gotSpaced = await tools.execute(
+      { id: "get2", name: "vault_get", arguments: { credentialId: spacedEntry.id, purpose: "接口调用", delivery: "file" } },
+      { supportsImages: true } as any,
+    );
+    assert.equal(gotSpaced.value.envKeys, undefined, "spaced assignment must not advertise shell-sourceable envKeys");
+    assert(!String(gotSpaced.value.next).includes("set -a; ."));
+    assert.equal(redactor.text("leaked tok_spaced_secret_987654321"), "leaked [credential redacted]");
+
+    const files = [gotMixed.value.secretFile, gotSpaced.value.secretFile];
+    assert(files.every((f) => typeof f === "string" && existsSync(f)));
+    await tools.close();
+    assert(files.every((f) => !existsSync(f)), "temp files must be removed on close");
   } finally { employee.busy.clear(); await engine.close(); await store.close(); }
 });

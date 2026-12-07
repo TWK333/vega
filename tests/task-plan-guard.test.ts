@@ -703,6 +703,213 @@ test("outline_unmet 后执行了新实质工具获得新证据时，允许重新
   } finally { employee.close(); await store.close(); }
 });
 
+test("重复定时任务周期结束重置 plan/baselinePlan/outline/toldUserAt，跨周期新计划不触发旧周期 outlineReview；同周期删改与 mid-cycle task_wait 仍受保护", async () => {
+  const { store, employee, runtime, id } = await fixture();
+  try {
+    const dueAt = Date.now() + 60 * 60_000;
+    await employee.update((state) => {
+      const t = employee.task(state, id);
+      t.schedule = { dueAt, repeat: { kind: "interval", everyMinutes: 60 }, request: "每小时巡检" };
+      t.revision = 2; // Simulate an earlier user supplement in Cycle 1
+      t.planRevision = 2;
+      t.hadRecovery = true;
+      t.toldUserAt = Array.from({ length: 12 }, (_, i) => i + 1);
+    });
+
+    // Cycle 1: submit 2-step plan and complete via run() -> armSchedule resets per-cycle state
+    runtime.run = async (session) => {
+      await store.append(session, { role: "user", text: "cycle 1" });
+      await employee.execute(id, {
+        action: "progress",
+        text: "第1轮计划",
+        plan: [
+          { content: "窗口 12-03 17:17–18:17 巡检", status: "completed" },
+          { content: "修复 toLowerCase 缺陷并推送", status: "completed" },
+        ],
+      });
+      await employee.execute(id, { action: "complete", text: "第1轮完成证据", summary: "第1轮完成", deliverableRef: [] });
+    };
+    await running(employee, id);
+    await employee.run(employee.task(await employee.state(), id));
+
+    const afterCycle1 = employee.task(await employee.state(), id);
+    assert.equal(afterCycle1.status, "deferred");
+    assert.deepEqual(afterCycle1.plan, []);
+    assert.equal(afterCycle1.baselinePlan, undefined);
+    assert.equal(afterCycle1.outlineReviewRequired, undefined);
+    assert.equal(afterCycle1.outlineReferences, undefined);
+    assert.equal(afterCycle1.toldUserAt, undefined);
+    assert.equal(afterCycle1.hadRecovery, undefined);
+    assert.equal(afterCycle1.cycleBaselineRevision, 2);
+    assert.ok((afterCycle1.cycleBoundarySeq || 0) >= 1);
+
+    // Cycle 2: simple 1-step recurring cycle can complete directly (planOptional honors cycleBaselineRevision)
+    await running(employee, id);
+    const directComplete = await employee.execute(id, { action: "complete", text: "第2轮简单交付证据", summary: "第2轮完成", deliverableRef: [] });
+    assert.equal(directComplete.value.ok, true);
+    employee.busy.delete(id);
+
+    // Cycle 3: brand-new plan with different timestamps must NOT diff against Cycle 1's plan!
+    await running(employee, id);
+    const cycle3Plan = [
+      { content: "窗口 12-07 14:18–14:50 巡检", status: "completed" },
+      { content: "修复 insights_cr10 500 缺陷", status: "completed" },
+    ];
+    const p3 = await employee.execute(id, { action: "progress", text: "第3轮计划完成", plan: cycle3Plan });
+    assert.equal(p3.value.outlineReviewRequired, undefined, "new cycle plan must not demand review of previous cycle steps");
+    // Dropping a step WITHIN Cycle 3 MUST still trigger outlineReviewRequired for Cycle 3's step only!
+    const p3Dropped = await employee.execute(id, {
+      action: "progress",
+      text: "删掉第2步",
+      plan: [{ content: "窗口 12-07 14:18–14:50 巡检", status: "completed" }],
+    });
+    assert.equal(p3Dropped.value.outlineReviewRequired, true);
+    assert.deepEqual(p3Dropped.value.changedSteps, ["修复 insights_cr10 500 缺陷"]);
+    // Mid-cycle task_wait must preserve current cycle's plan & baselinePlan
+    await employee.execute(id, { action: "defer", text: "等外部构建" });
+    employee.busy.delete(id);
+    const midWait = employee.task(await employee.state(), id);
+    assert.equal(midWait.status, "deferred");
+    assert.equal(midWait.plan?.length, 1);
+    assert.deepEqual(midWait.baselinePlan, cycle3Plan.map((s) => s.content));
+
+    // Silent Cycle 4 (ends without task_complete -> armSchedule) must also reset plan/baselinePlan
+    runtime.run = async (session) => {
+      await store.append(session, { role: "assistant", model: "p/light", text: "静默轮次，全零命中，游标已推进。" });
+    };
+    await running(employee, id);
+    await employee.run(employee.task(await employee.state(), id));
+    const afterSilent = employee.task(await employee.state(), id);
+    assert.equal(afterSilent.status, "deferred");
+    assert.deepEqual(afterSilent.plan, []);
+    assert.equal(afterSilent.baselinePlan, undefined);
+    assert.equal(afterSilent.outlineReviewRequired, undefined);
+  } finally { employee.close(); await store.close(); }
+});
+
+test("outlineReview 参数报错精确指出冲突项、越界范围与缺失字段", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    await running(employee, id);
+    await employee.execute(id, { action: "progress", text: "初始计划", plan: [{ content: "步骤一", status: "pending" }] });
+    await employee.execute(id, { action: "progress", text: "改写计划", plan: [{ content: "新步骤一", status: "completed" }] });
+
+    await assert.rejects(
+      employee.execute(id, { ...delivery, outlineReview: [{ changedStep: 1, requirement: "步骤一", status: "met", evidence: "ok" }] }),
+      /第 1 项.*不能和 requirement 同时填写/,
+    );
+    await assert.rejects(
+      employee.execute(id, { ...delivery, outlineReview: [{ changedStep: 3, status: "met", evidence: "ok" }] }),
+      /第 1 项.*changedStep=3 越界.*有效序号（当前范围 1–1）/,
+    );
+    await assert.rejects(
+      employee.execute(id, { ...delivery, outlineReview: [{ status: "met", evidence: "只填了状态和依据" }] }),
+      /outlineReview 第 1 项缺少 requirement 或 changedStep/,
+    );
+
+    // When no changedSteps exist, using changedStep reports empty range clearly
+    await employee.execute(id, { action: "progress", text: "恢复原步骤", plan: [{ content: "步骤一", status: "completed" }] });
+    await assert.rejects(
+      employee.execute(id, { ...delivery, outlineReview: [{ changedStep: 1, status: "met", evidence: "ok" }] }),
+      /无待复核 changedSteps（有效序号范围为空）/,
+    );
+  } finally { employee.close(); await store.close(); }
+});
+
+test("重复定时任务 stepOutputs 超过 50 条时滚动保留最近 50 条而不永久报错", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    const work = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: id });
+    await employee.update((state) => {
+      const t = employee.task(state, id);
+      t.status = "running";
+      t.workSession = work.id;
+      t.schedule = { dueAt: Date.now() + 3600_000, repeat: { kind: "interval", everyMinutes: 60 }, request: "每小时巡检" };
+      t.plan = [{ content: "巡检报告", status: "completed" }];
+      t.stepOutputs = Array.from({ length: 50 }, (_, i) => ({
+        step: 1,
+        label: "巡检报告",
+        text: `old-${i}`,
+        session: work.id,
+        ref: i + 1,
+        fingerprint: `fp-${i}`,
+        at: i + 1,
+      }));
+    });
+    employee.busy.set(id, { computer: false, session: work.id });
+    await store.append(work.id, {
+      role: "assistant",
+      model: "fixture/model",
+      calls: [{ id: "sp-51", name: "task_progress", arguments: { message: "第51条步骤产物", stepOutput: { step: 1, text: "fresh-51" } } }],
+    });
+    const res = await employee.execute(id, {
+      action: "progress",
+      text: "第51条步骤产物",
+      plan: [{ content: "巡检报告", status: "completed" }],
+      stepOutput: { step: 1, text: "fresh-51" },
+    });
+    assert.equal(res.value.ok, true);
+    const outputs = employee.task(await employee.state(), id).stepOutputs || [];
+    assert.equal(outputs.length, 50);
+    assert.equal(outputs.at(-1)?.text, "fresh-51");
+  } finally { employee.close(); await store.close(); }
+});
+
+test("旧版重复定时任务在升级后首次正常周期唤醒时自动清理历史残留 baselinePlan 并建立周期边界", async () => {
+  const { store, employee, runtime, id } = await fixture();
+  try {
+    const work = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: id });
+    await store.append(work.id, { role: "user", text: "legacy cycle 1" });
+    const oldBody = await store.append(work.id, { role: "assistant", model: "fixture/model", text: "旧周期已交付正文。".repeat(60) });
+    const dueAt = Date.now() - 1000;
+    await employee.update((state) => {
+      const t = employee.task(state, id);
+      t.status = "deferred";
+      t.nextCheckAt = dueAt;
+      t.workSession = work.id;
+      t.schedule = { dueAt, repeat: { kind: "interval", everyMinutes: 60 }, request: "每小时巡检" };
+      // Simulate pre-fix stale fields (no cycleBoundarySeq yet)
+      t.plan = [{ content: "2026-12-03 旧步骤", status: "completed" }];
+      t.baselinePlan = ["2026-12-03 旧步骤"];
+      t.outlineReviewRequired = true;
+      t.outlineReferences = ["2026-12-03 旧步骤"];
+    });
+    let ran = false;
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => { finish = resolve; });
+    runtime.run = async () => {
+      try {
+        ran = true;
+        const live = employee.task(await employee.state(), id);
+        assert.deepEqual(live.plan, []);
+        assert.equal(live.baselinePlan, undefined);
+        assert.equal(live.outlineReviewRequired, undefined);
+        assert.equal(live.cycleBoundarySeq, oldBody.seq);
+        const p = await employee.execute(id, {
+          action: "progress",
+          text: "新周期计划",
+          plan: [{ content: "2026-12-07 新步骤", status: "completed" }],
+        });
+        assert.equal(p.value.outlineReviewRequired, undefined);
+        const c = await employee.execute(id, { action: "complete", text: "新周期证据", summary: "新周期完成", deliverableRef: [] });
+        assert.equal(c.value.ok, true);
+      } finally {
+        finish();
+      }
+    };
+    employee.closed = false;
+    try {
+      const tickRes = await employee.tick(Date.now());
+      assert.equal(tickRes.claimed, 1);
+      await done;
+      await Promise.all([...(((employee as any).inFlightRuns as Set<Promise<void>> | undefined) || [])]);
+      assert.equal(ran, true);
+    } finally {
+      employee.closed = true;
+    }
+  } finally { employee.close(); await store.close(); }
+});
+
 function mockEngineForTools(store: Store, employee: Employee) {
   return {
     store,

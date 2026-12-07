@@ -684,6 +684,28 @@ test("Adaptive Batch Yield shrinks slow bash to ~1.5s once fast sibling settles,
 
   const killed = await tools.execute({ id: "pk", name: "bash_poll", arguments: { job_id: outcomes[0].value.jobId, kill: true } }, {} as any);
   assert.equal(killed.value?.killed, true);
+  assert.equal(killed.error, false, "explicit bash_poll(kill=true) must return error: false when termination succeeds");
+  await assert.rejects(
+    tools.execute({ id: "pk-missing", name: "bash_poll", arguments: { job_id: 999999, kill: true } }, {} as any),
+    /没有可终止的后台任务/,
+  );
+
+  // Chaining a follow-up bash command via _after on bash_poll(kill=true) executes instead of skipping.
+  const slow2 = await tools.execute({ id: "bg-kill-chain", name: "bash", arguments: { command: slowCmd, background: true, timeout: 60 } }, {} as any);
+  assert.equal(slow2.value?.running, true);
+  const chainOutcomes = await engine.batch(
+    tools,
+    [
+      { id: "k1", name: "bash_poll", arguments: { job_id: slow2.value.jobId, kill: true } },
+      { id: "k2", name: "bash", arguments: { command: fastCmd, timeout: 60, _after: [1] } },
+    ],
+    {} as any,
+    new Set(["bash", "bash_poll"]),
+  );
+  assert.equal(chainOutcomes[0].error, false);
+  assert.equal(chainOutcomes[0].value?.killed, true);
+  assert.equal(chainOutcomes[1].error, false);
+  assert.match(String(chainOutcomes[1].value?.output || ""), /fast-done/);
 });
 
 test("bash(background: true) starts immediately as waitable auto-delivery job and bash_poll trips loopGuard after 3 polls", { timeout: 12000 }, async (t) => {

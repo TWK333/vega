@@ -16,7 +16,7 @@ import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { employeeCapabilities, migrateEmployeeCapabilities } from "../server/core/employee-capabilities";
 import { loadSkills } from "../server/core/prompt";
-import { skillKind } from "../server/core/skills";
+import { skillCacheKey, skillKind } from "../server/core/skills";
 
 const alice = { id: "alice", role: "operator" }, bob = { id: "bob", role: "operator" }, admin = { id: "admin", role: "admin" }, viewer = { id: "reader", role: "viewer" };
 async function fixture() {
@@ -234,4 +234,54 @@ test("deleting one employee removes only its own capability configuration", asyn
     assert.equal((await store.objects(skillKind(b.employeeId))).length, 1);
     assert(await store.object("employee-capabilities", b.employeeId));
   } finally { await engine.close(); await store.close(); }
+});
+
+test("employee read redirects ~/skills/<hash> and guessed bots/<id>/skills/<hash> paths through sqlite:skill with privacy withholding and strict isolation", async () => {
+  const { store, engine, a, b } = await fixture();
+  const directory = await mkdtemp(join(tmpdir(), "vega-skill-redirect-"));
+  const previous = process.env.VEGA_SKILL_CACHE;
+  process.env.VEGA_SKILL_CACHE = directory;
+  try {
+    await employeeCapabilities(a, alice, "POST", ["skills", "upload"], bundle("alpha-secret", "cls-alert-duty"));
+    await employeeCapabilities(b, bob, "POST", ["skills", "upload"], bundle("beta-secret", "cls-alert-duty"));
+    const skillA = await store.object<any>(skillKind(a.employeeId), "cls-alert-duty");
+    const skillB = await store.object<any>(skillKind(b.employeeId), "cls-alert-duty");
+    const hashA = skillCacheKey(skillA);
+    const hashB = skillCacheKey(skillB);
+
+    const chatA = await store.newSession({ employeeId: a.employeeId, cwd: directory });
+    const toolsA = await Tools.create(engine, chatA, await engine.config(chatA), new AbortController().signal, () => {});
+
+    // 1. Direct sqlite:skill/<name> includes bundled files list in secret payload while withholding value.
+    const direct = await toolsA.read({ path: "sqlite:skill/cls-alert-duty" });
+    const directSecret = JSON.parse(direct.secret!);
+    assert(directSecret.files.includes("references/guide.txt"));
+    assert(!JSON.stringify(direct.value).includes("alpha-secret"));
+
+    // 2. ~/skills/<hash>/SKILL.md, ~/skills/<name>/references/guide.txt, and guessed workspace/bots/<id>/skills/<hash>/... all redirect safely through sqlite:skill/.
+    for (const input of [
+      `~/skills/${hashA}/SKILL.md`,
+      `~/skills/cls-alert-duty/references/guide.txt`,
+      `/device/workspace/.vega-users/u1/workspace/bots/${a.employeeId}/skills/${hashA}/references/guide.txt`,
+    ]) {
+      const res = await toolsA.read({ path: input });
+      assert(res.secret, `expected privacy-withheld secret for ${input}`);
+      assert(!JSON.stringify(res.value).includes("alpha-secret"), `shared value must not leak private skill for ${input}`);
+      assert.match(JSON.parse(res.secret!).content, /alpha-secret/);
+    }
+
+    // 3. Another employee's hash NEVER resolves and returns actionable sqlite:skill/ guidance without leaking existence.
+    await assert.rejects(
+      toolsA.read({ path: `~/skills/${hashB}/SKILL.md` }),
+      /sqlite:skill\/<技能名>/,
+    );
+    await assert.rejects(
+      toolsA.read({ path: `/device/workspace/.vega-users/u1/workspace/bots/${a.employeeId}/skills/${hashB}/SKILL.md` }),
+      /sqlite:skill\/<技能名>/,
+    );
+  } finally {
+    await engine.close(); await store.close();
+    if (previous === undefined) delete process.env.VEGA_SKILL_CACHE; else process.env.VEGA_SKILL_CACHE = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
 });

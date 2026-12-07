@@ -7,6 +7,7 @@ import {
   ArgumentError, BROWSER_TOOLS, CHROME_TOOL_DEFINITIONS, STANDALONE_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type ToolContext,
 } from "../server/core/public-tools";
 import { EMPLOYEE_DECISION_RULES, EMPLOYEE_TASK_RULES } from "../server/core/prompt";
+import { MEMORY_CLAIM_MAX } from "../server/core/memory";
 
 const all = (ctx: ToolContext) => [...employeeTools(ctx), ...vaultTools(ctx), ...CHROME_TOOL_DEFINITIONS];
 const schemaOf = (name: string, ctx: ToolContext) => {
@@ -301,4 +302,26 @@ test("task_wait vs task_ask_user guidance stays generic and prefers scheduled sl
   assert.match(askDesc, /task_wait 自动休眠并定时复查/);
   assert.match(askDesc, /不要仅因接口回执不含下游通知送达或已读证明/);
   assert(!/TAPD|notify=1/i.test(askDesc));
+});
+
+test("memory_propose uses MEMORY_CLAIM_MAX=300, vault_get exposes delivery='file', and task_wait/outlineReview schemas include clarified guidance", () => {
+  assert.equal(MEMORY_CLAIM_MAX, 300);
+  const claim236 = "后端解析 BigQuery 取数结果中的数字字段（如 revenue、appannie_revenue）时，空字符串/缺失应容错为 0 并记日志继续返回，禁止 ParseFloat 失败直接 return err 导致整页 500。intelligence-backend services/intelligence_market_detail_insights_service.go 已按此修复（version/261211/warningfix cc9568324）。";
+  assert.equal(map("memory_propose", { claim: claim236 }, chat).args.claim, claim236);
+  assert.equal(map("memory_propose", { claim: "x".repeat(MEMORY_CLAIM_MAX) }, chat).args.claim.length, MEMORY_CLAIM_MAX);
+  assert.throws(
+    () => map("memory_propose", { claim: "x".repeat(MEMORY_CLAIM_MAX + 1) }, chat),
+    new RegExp(`最多 ${MEMORY_CLAIM_MAX} 个字符，收到 ${MEMORY_CLAIM_MAX + 1}`),
+  );
+
+  assert.deepEqual(
+    map("vault_get", { credentialId: "v1", purpose: "run cli", delivery: "file" }, task).args,
+    { action: "vault_get", id: "v1", text: "run cli", delivery: "file" },
+  );
+  assert.throws(() => map("vault_get", { credentialId: "v1", purpose: "run cli", delivery: "raw" }, task), /delivery/);
+
+  const taskByName = Object.fromEntries(employeeTools(task).map((t) => [t.name, t]));
+  assert.match(taskByName.task_wait.description, /定时重复任务.*直接结束本轮/);
+  const reviewDesc = (taskByName.task_complete.parameters as any).properties.outlineReview.description;
+  assert.match(reviewDesc, /二选一填写 changedStep 或 requirement/);
 });

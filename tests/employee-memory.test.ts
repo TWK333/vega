@@ -28,6 +28,7 @@ import {
   formatMemoriesForPrompt,
   isInvariantViolationClaim,
   isStandingMemory,
+  MEMORY_CLAIM_MAX,
   parseTags,
   penalizeRecalledMemories,
   STALE_DRAFT_TTL_MS,
@@ -303,7 +304,8 @@ test("employee memory tools propose/search/resolve and refresh prompt in the sam
 
 test("memory_propose rejects bad lengths without mutating store", async () => {
   const { store, engine, employee } = await fixture();
-  const boundary = "字".repeat(100) + "项".repeat(100);
+  const half = Math.floor(MEMORY_CLAIM_MAX / 2);
+  const boundary = "字".repeat(half) + "项".repeat(MEMORY_CLAIM_MAX - half);
   try {
     await employee.execute("", { action: "memory_propose", claim: "字", source: "ui" });
     const saved = await employee.execute("", { action: "memory_propose", claim: ` \n${boundary}\t`, source: "ui", memoryKind: "preference" });

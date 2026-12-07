@@ -64,10 +64,11 @@ import {
   runPolaris,
   samePolarisModel,
 } from "./polaris";
-import { materializeSkill, skillEntry, skillKind } from "./skills";
-import { credentialValues, vaultSite, vaultTarget, type CredentialBinding } from "./credentials";
+import { materializeSkill, skillCacheKey, skillEntry, skillKind } from "./skills";
+import { assertCredentialInput, credentialValues, extractEnvKeys, isShellSourceableEnv, vaultSite, vaultTarget, type CredentialBinding } from "./credentials";
 import { verifyVaultUse } from "./vault-use";
 import { VAULT_USAGE } from "./vault";
+import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
 import { KeyFiles, gitSshCommand, keyDir } from "./key-files";
 import { relayShellEnvironment } from "./relay-proxy";
 import { AttachmentFiles, ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, fileRefKey, safeFileName } from "./attachments";
@@ -127,7 +128,7 @@ import {
   resolveExecutionEndpoint,
   type ExecutionEndpoint,
 } from "./execution-router";
-import { absoluteFilePath, assert, clip, id, workspaceFile, type Obj } from "./util";
+import { absoluteFilePath, assert, clip, id, Redactor, workspaceFile, type Obj } from "./util";
 import { collectStaticDirectory, type CollectedPreview } from "./previews";
 import { usageScope } from "./request-usage";
 
@@ -259,7 +260,7 @@ function sniffImageBytes(data: Buffer): boolean {
   return false;
 }
 
-const AFTER_PARAM_DESCRIPTION = "前置调用序号（1-based），无依赖省略";
+const AFTER_PARAM_DESCRIPTION = "本批更早调用序号（1-based，不含自身），无依赖省略";
 /** Strictly standalone tools that never participate in _after dependency chains (task_complete keeps _after for closeout batches). */
 const OMIT_AFTER_TOOLS = new Set([
   "task_ask_user",
@@ -303,6 +304,7 @@ export class Tools {
   batchOutcomes?: Outcome[];
   batchYield?: BatchYieldCoordinator;
   private credentials: CredentialBinding[] = [];
+  private vaultUsedInRun = false;
   private keys: KeyFiles;
   private cloud?: CloudRuntime;
   /** Message attachments put on disk for this run (see attachments.ts). */
@@ -608,7 +610,7 @@ export class Tools {
       ),
       schema(
         "read",
-        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts; animated GIF/WebP files return a labeled multi-frame contact sheet overview by default and accept `frame` (1-based, combinable with `crop`) to inspect any frame at full resolution; video files (.mp4/.mov/.webm/.mkv/.avi, etc.) return metadata plus a timestamped keyframe contact sheet overview by default, and accept `timestamps` (seconds array, 1–8) or `startSec`/`endSec` (with optional `maxFrames`) to extract high-resolution frames; .xlsx/.xlsm workbooks (up to 512MiB) are selectively parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to extract only that worksheet and its images without decompressing unrelated tabs, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
+        "Read an absolute file path or archive reference using 1-based offset/limit, or pass `ranges` ([{offset,limit}, ...]) to read multiple non-contiguous line slices of one text file in a single call instead of shell `sed -n`; images return their pixels and dimensions (width/height), and accept optional `crop` ({x,y,width,height} in original pixel coordinates) to inspect high-res regions of large images without shell scripts; animated GIF/WebP files return a labeled multi-frame contact sheet overview by default and accept `frame` (1-based, combinable with `crop`) to inspect any frame at full resolution; video files (.mp4/.mov/.webm/.mkv/.avi, etc.) return metadata plus a timestamped keyframe contact sheet overview by default, and accept `timestamps` (seconds array, 1–8) or `startSec`/`endSec` (with optional `maxFrames`) to extract high-resolution frames; .xlsx/.xlsm workbooks (up to 512MiB) are selectively parsed into structured Markdown tables (including merged cells, comments, and floating/DISPIMG/RichData embedded images anchored to their exact cells as `/api/blobs/...` refs—pass optional `sheet` to extract only that worksheet and its images without decompressing unrelated tabs, then call `read(path=\"/api/blobs/...\")` on specific row images you need to inspect). Employee skills and their bundled scripts/references use `sqlite:skill/<name>` and `sqlite:skill/<name>/<relative-path>` (never guess disk paths under `workspace/bots/.../skills` or `~/skills/<hash>`). Archived results (Chrome documentPath and images[].path, archivePath of oversized results, paths named in omitted-from-context notices) and the server paths of message attachments ([附件文件]) read from the server even in client sessions; binary attachments cannot be read as text; JSON archives read as numbered pretty-JSON lines, lines over 2000 chars wrapped onto the next numbers, about 12KiB per call: continue from nextOffset while hasMore. Read an old screenshot only when it is really needed (e.g. as evidence or for comparison); for the current page take a new one.",
         {
           path: string,
           offset: positive,
@@ -1134,22 +1136,72 @@ export class Tools {
   }
 
   private async credentialScope(a: Obj) {
-    const vault = (await this.engine.employeeFor(this.session)).vault;
+    const emp = await this.engine.employeeFor(this.session);
+    const vault = emp.vault;
     const entry = (await vault.list()).find((item) => item.id === a.id);
     assert(entry, "Vault entry not found for this task");
     let task = "";
+    let workPrinciples = "";
+    let sessionContext = "";
+    try {
+      if (typeof emp.profile === "function") {
+        const profile = await emp.profile();
+        const shared = await getWorkPrinciples(this.engine.store, profile?.ownerId || this.session.ownerId);
+        const combined = effectiveWorkPrinciples(shared, profile?.instruction).trim();
+        if (combined) {
+          const chars = [...combined];
+          workPrinciples = chars.length > 1500 ? chars.slice(0, 1500).join("") + "…" : combined;
+        }
+      }
+    } catch {}
     if (this.session.taskId) {
-      const emp = await this.engine.employeeFor(this.session);
       const foundTask = await emp.findTask(this.session.taskId);
       assert(foundTask, "Task not found");
       const baseTask = foundTask.text;
-      const parentMessages = await this.engine.store.messages(this.session.phaseParent || this.session.id);
-      const answers = parentMessages
-        .filter((m) => m.role === "user" && typeof m.taskInput?.answer === "string" && m.taskInput.answer.trim())
-        .slice(-3)
-        .map((m) => m.taskInput!.answer!.trim().slice(-400));
-      const tail = answers.length ? "\n\n[最新用户补充]\n" + answers.join("\n---\n") : "";
+      const rootId = this.session.phaseParent || this.session.id;
+      const parentMessages = await this.engine.store.messages(rootId);
+      // Deduplicate identical recurring-wake answers while preserving the order of latest occurrences.
+      const seenAnswers = new Set<string>();
+      const dedupedAnswers: string[] = [];
+      for (let i = parentMessages.length - 1; i >= 0 && dedupedAnswers.length < 3; i--) {
+        const raw = parentMessages[i].role === "user" && typeof parentMessages[i].taskInput?.answer === "string"
+          ? parentMessages[i].taskInput!.answer!.trim()
+          : "";
+        if (!raw) continue;
+        const snippet = raw.slice(-400);
+        if (seenAnswers.has(snippet)) continue;
+        seenAnswers.add(snippet);
+        dedupedAnswers.push(snippet);
+      }
+      dedupedAnswers.reverse();
+      const tail = dedupedAnswers.length ? "\n\n[最新用户补充]\n" + dedupedAnswers.join("\n---\n") : "";
       task = tail ? baseTask.slice(0, Math.max(0, 4000 - tail.length)) + tail : baseTask.slice(0, 4000);
+      try {
+        const parts: string[] = [];
+        const brief = await loadTaskBrief(this.engine.store, rootId).catch(() => undefined);
+        if (brief?.notes?.length) {
+          parts.push(
+            brief.notes
+              .slice(-4)
+              .map((n) => `[brief:${n.key}] ${String(n.content || "").trim().slice(0, 300)}`)
+              .join("\n"),
+          );
+        }
+        const foldRows = (await this.engine.store.all("SELECT data FROM folds WHERE session=?", rootId).catch(() => [])) as Array<{ data: string }>;
+        const activeFolds = foldRows
+          .map((row) => { try { return JSON.parse(row.data); } catch { return null; } })
+          .filter((f: any) => f && f.active && typeof f.summary === "string" && f.summary.trim())
+          .sort((a: any, b: any) => (b.end || 0) - (a.end || 0));
+        if (activeFolds.length) {
+          const latest = activeFolds[0];
+          parts.push(`[fold:${latest.id}] ${String(latest.summary).trim().slice(0, 700)}`);
+        }
+        const joined = parts.filter(Boolean).join("\n").trim();
+        if (joined) {
+          const chars = [...joined];
+          sessionContext = chars.length > 1200 ? chars.slice(0, 1200).join("") + "…" : joined;
+        }
+      } catch {}
     } else {
       task = ((await this.engine.store.lastMessage(this.session.id, "user"))?.text || "").slice(0, 4000);
     }
@@ -1172,9 +1224,24 @@ export class Tools {
         fields: (page.items || []).filter((item: Obj) => item.editable && item.inView !== false).slice(0, 12).map((item: Obj) => ({ name: item.name, context: item.fieldContext })),
       };
     });
-    const previousUse = typeof entry.usedFor === "string" && entry.usedFor.trim() ? entry.usedFor.trim().slice(0, 200) : undefined;
+    const previousUse = typeof entry.usedFor === "string" && entry.usedFor.trim() ? [...entry.usedFor.trim()].slice(0, 200).join("") : undefined;
     const updatedAfterLastUse = typeof entry.updatedAt === "number" && (!entry.usedAt || entry.updatedAt > entry.usedAt);
-    const scope = await verifyVaultUse(this.engine, { name: entry.name, condition: entry.condition }, { purpose: a.text || (""), task, ...(a.url ? { url: vaultTarget(a.url) } : {}), ...(previousUse ? { previousUse } : {}), ...(updatedAfterLastUse ? { updatedAfterLastUse: true } : {}), pages }, this.signal, usageScope(this.session));
+    const scope = await verifyVaultUse(
+      this.engine,
+      { name: entry.name, condition: entry.condition },
+      {
+        purpose: a.text || (""),
+        task,
+        ...(workPrinciples ? { workPrinciples } : {}),
+        ...(sessionContext ? { sessionContext } : {}),
+        ...(a.url ? { url: vaultTarget(a.url) } : {}),
+        ...(previousUse ? { previousUse } : {}),
+        ...(updatedAfterLastUse ? { updatedAfterLastUse: true } : {}),
+        pages,
+      },
+      this.signal,
+      usageScope(this.session),
+    );
     this.signal.throwIfAborted();
     const latest = (await vault.list()).find((item) => item.id === entry.id);
     assert(latest?.name === entry.name && latest?.condition === entry.condition, "凭据使用条件已变化，请重新核对");
@@ -1182,6 +1249,7 @@ export class Tools {
   }
   /** An SSH key never reaches the model: it becomes a 0600 file where this run executes, removed when the run ends. */
   private async sshKey(credential: Obj) {
+    this.vaultUsedInRun = true;
     // Redact it anyway, in case a command prints the file.
     this.engine.redactors.get(this.session.id)?.add(credential.content);
     const keyFile = await this.keys.write(credential.content, this.agent(), this.signal), command = gitSshCommand(keyFile);
@@ -1191,6 +1259,65 @@ export class Tools {
       example: `git -c core.sshCommand="${command}" clone git@<host>:<owner>/<repo>.git`,
       next: "私钥原文不提供，已写成本轮专用的临时文件（仅当前用户可读），本轮结束自动删除；后续轮次需重新 vault_get。git 命令前设置环境变量 GIT_SSH_COMMAND 为上面的值，或按 example 用 git -c core.sshCommand。首次连接的主机自动信任，主机密钥变化会被拒绝。不要读取、复制或输出这个文件。",
     };
+  }
+  /** File-delivered secret (delivery="file"): 0600 temp file on execution host/client, removed when the run ends; plaintext never enters model context. */
+  private async secretFile(credential: Obj) {
+    this.vaultUsedInRun = true;
+    const rawContent = String(credential.content || "");
+    const redactor = this.engine.redactors.get(this.session.id);
+    const values = credentialValues(rawContent);
+    if (redactor) {
+      redactor.add(rawContent);
+      for (const part of values) redactor.add(part);
+    }
+    const envKeys = extractEnvKeys(rawContent);
+    const normalized = rawContent.replace(/\r\n?/g, "\n");
+    const sourceable = envKeys.length > 0 && isShellSourceableEnv(normalized);
+    const fileBody = sourceable && normalized && !normalized.endsWith("\n") ? normalized + "\n" : normalized;
+    const secretFile = await this.keys.write(fileBody, this.agent(), this.signal);
+    const canSource = sourceable && !secretFile.includes("'");
+    return {
+      id: credential.id,
+      type: credential.type,
+      name: credential.name,
+      condition: credential.condition,
+      secretFile,
+      ...(canSource ? { envKeys } : {}),
+      next: canSource
+        ? `凭据原文不提供，已写成本轮专用 0600 临时文件（本轮结束自动删除）。在 bash 中用 \`set -a; . '${secretFile}'; set +a\` 导入环境变量（键名：${envKeys.join("、")}），不要读取、打印或复制该文件，也不要写入记忆或压缩摘要。`
+        : "凭据原文不提供，已写成本轮专用 0600 临时文件（本轮结束自动删除）。请在命令/脚本中直接读取或解析该文件（不要用 source / `.` 执行），不要打印其内容到输出，也不要写入记忆或压缩摘要。",
+    };
+  }
+  /** Build an in-memory Redactor from any vault entries previously fetched via vault_get in this session (catches cross-turn/cross-cycle leaks in compress). */
+  private async sessionVaultRedactor(): Promise<Redactor | undefined> {
+    if (!this.session.employeeId || typeof this.engine.employeeFor !== "function") return undefined;
+    try {
+      const sessionIds = [...new Set([this.session.id, phaseRootId(this.session)].filter(Boolean))];
+      const ids = new Set<string>();
+      for (const sid of sessionIds) {
+        const messages = await this.engine.store.messages(sid);
+        for (const m of messages) {
+          if (m.role !== "assistant" || !Array.isArray(m.calls)) continue;
+          for (const c of m.calls) {
+            if (c.name !== "vault_get") continue;
+            const credId = c.arguments?.credentialId ?? c.arguments?.id;
+            if (typeof credId === "string" && credId.trim()) ids.add(credId.trim());
+          }
+        }
+      }
+      if (!ids.size) return undefined;
+      const emp = await this.engine.employeeFor(this.session);
+      const contents = await emp?.vault?.redactionContents?.(ids);
+      if (!contents?.length) return undefined;
+      const r = new Redactor();
+      for (const content of contents) {
+        r.add(content);
+        for (const part of credentialValues(content)) r.add(part);
+      }
+      return r.values.size ? r : undefined;
+    } catch {
+      return undefined;
+    }
   }
   async execute(call: Call, model: Model): Promise<Outcome> {
     try {
@@ -1265,6 +1392,7 @@ export class Tools {
     if (internal) {
       const result = internal.tool === "chrome" ? await this.chrome(a) : await this.employee(internal, call.name, rest);
       if (result.secret && a.action === "vault_get") {
+        this.vaultUsedInRun = true;
         const credential = JSON.parse(result.secret);
         this.credentials.push({ site: credential.scopeSite || "", values: credentialValues(credential.content) });
       }
@@ -1388,6 +1516,7 @@ export class Tools {
     let resolvedEndpoint: ExecutionEndpoint | undefined;
     if (call.name === "bash") {
       assert(typeof a.command === "string" && a.command.trim(), "command required");
+      if (this.vaultUsedInRun || this.credentials.length > 0) assertCredentialInput(a.command, "bash");
       assertShellCommand(a.command);
       resolvedEndpoint = await this.resolveEndpoint(a);
       const agent = resolvedEndpoint.agent;
@@ -1515,7 +1644,7 @@ export class Tools {
       if (a.kill === true) {
         const result = await killBashJobAsync(this.session.id, jobId);
         const value = { jobId: result.jobId, output: result.text, exitCode: result.exitCode, killed: true };
-        return { value, text: formatBashText(value), error: !!result.error };
+        return { value, text: formatBashText(value), error: false };
       }
       const wait = a.wait ?? 0;
       assert(Number.isInteger(wait) && wait >= 0 && wait <= 600, "wait must be 0–600");
@@ -1548,16 +1677,28 @@ export class Tools {
         && sceneAllowSpawn(await this.engine.config(this.session), this.session.scene || "lightweight", model.selection || this.session.model), "当前场景的所选模型未开放分身");
       return { value: await this.engine.invokeAgentTool(this.session, call, this) };
     }
+    let compressArgs: Obj | undefined;
     if (call.name === "compress") {
       const summaries = (a.ranges || [a]).map((r: Obj) => ({
           summary: r.summary,
           topic: r.topic,
         })),
-        redactor = this.engine.redactors.get(this.session.id);
+        redactor = this.engine.redactors.get(this.session.id),
+        vaultRedactor = await this.sessionVaultRedactor();
       assert(
-        !redactor || isDeepStrictEqual(redactor.value(summaries), summaries),
+        (!redactor || isDeepStrictEqual(redactor.value(summaries), summaries)) &&
+          (!vaultRedactor || isDeepStrictEqual(vaultRedactor.value(summaries), summaries)),
         "Credentials cannot be written to persistent context summaries",
       );
+      const scrub = (s: unknown) => {
+        if (typeof s !== "string") return s;
+        let out = redactor ? redactor.text(s) : s;
+        if (vaultRedactor) out = vaultRedactor.text(out);
+        return out;
+      };
+      compressArgs = Array.isArray(a.ranges)
+        ? { ...a, ranges: a.ranges.map((r: Obj) => ({ ...r, summary: scrub(r.summary), topic: scrub(r.topic) })) }
+        : { ...a, summary: scrub(a.summary), topic: scrub(a.topic) };
     }
     if (call.name === "phase_context") {
       const employee = this.session.taskId ? await this.engine.employeeFor(this.session) : undefined;
@@ -1639,7 +1780,7 @@ export class Tools {
         const text = formatContextToolText("recall", value);
         return text !== undefined ? { value, text } : { value };
       }
-      const value = await this.context.tool(call.name, a);
+      const value = await this.context.tool(call.name, call.name === "compress" && compressArgs ? compressArgs : a);
       let text = formatContextToolText(call.name, value);
       if (
         call.name === "compress" &&
@@ -1957,6 +2098,7 @@ export class Tools {
     if (a.action === "vault_get" && result.secret) {
       const credential = JSON.parse(result.secret);
       if (credential.type === "ssh_key") return { value: await this.sshKey(credential) };
+      if (a.delivery === "file") return { value: await this.secretFile(credential) };
       result.secret = JSON.stringify({ ...credential, scopeSite: scope });
     }
     return { value: result.value, stop: result.stop, secret: result.secret, task: source && a.action === "add" && a.kind === "todo" ? await taskLink(result.value.id, false, result.value.exists === true) : undefined };
@@ -2330,13 +2472,38 @@ export class Tools {
         result = { value: { path: a.path, text: skill.content }, text: skill.content };
       }
       // Shared task transcripts must not become a second endpoint for private skill instructions.
-      if (this.session.employeeId && typeof result.value?.text === "string")
+      if (this.session.employeeId && typeof result.value?.text === "string") {
+        const files = Array.isArray(skill.assets) ? skill.assets.map((asset: Obj) => asset.path).filter(Boolean) : undefined;
         return {
           value: { skill: skill.name, content: "[技能详情仅供本轮内部执行，不写入共享记录]" },
           text: `[技能 ${skill.name} 详情仅供本轮内部执行，不写入共享记录]`,
-          secret: JSON.stringify({ path: a.path, resourceRoot, content: result.value.text }),
+          secret: JSON.stringify({ path: a.path, resourceRoot, ...(files?.length ? { files } : {}), content: result.value.text }),
         };
+      }
       return result;
+    }
+    if (!serverOnly && this.session.employeeId) {
+      const norm = a.path.trim().replace(/^@/, "").replaceAll("\\", "/");
+      const tildeSkill = /^~\/skills\/([^/]+)(?:\/(.*))?$/.exec(norm);
+      const hashedSkill = !tildeSkill ? /^(?:.*\/)?skills\/([a-f0-9]{64})(?:\/(.*))?$/i.exec(norm) : null;
+      const guessedBotSkill = !tildeSkill && !hashedSkill ? /\/bots\/[^/]+\/skills\/([a-f0-9]{16,})(?:\/(.*))?$/i.exec(norm) : null;
+      const matchedHint = tildeSkill || hashedSkill || guessedBotSkill;
+      if (matchedHint) {
+        const segment = matchedHint[1];
+        const subpath = (matchedHint[2] || "").replace(/^\/+/, "");
+        const ownedSkills = await this.engine.store.objects<any>(skillKind(this.session.employeeId));
+        const target = ownedSkills.find((skill) =>
+          (skill.assets?.length && skillCacheKey(skill).toLowerCase() === segment.toLowerCase()) ||
+          (tildeSkill && (skill.id === segment || skill.name === segment)),
+        );
+        if (target) {
+          const sqlitePath = subpath && subpath !== "SKILL.md"
+            ? `sqlite:skill/${target.id}/${subpath}`
+            : `sqlite:skill/${target.id}`;
+          return this.read({ ...a, path: sqlitePath }, false);
+        }
+        throw Error("技能文件请使用 sqlite:skill/<技能名> 或 sqlite:skill/<技能名>/<相对路径> 读取，不要猜测磁盘或 ~/skills/<hash> 路径。");
+      }
     }
     // History and Markdown often show web archive URLs; resolve them on the server even when the session runs on a local agent.
     {
@@ -2566,7 +2733,7 @@ export class Tools {
           return this.readVideoData(local?.data || { filePath: path, fileSize: st.size }, path, a, { mime: sniffedVideo });
         }
       }
-      assert(false, "Text file exceeds32MiB; use bounded shell extraction");
+      assert(false, "Text file exceeds 32MiB; use bounded shell extraction");
     }
     const rawData = local?.data || await fs.readFile(path);
     if (sniffImageBytes(rawData)) {
