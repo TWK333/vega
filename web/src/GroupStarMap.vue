@@ -26,6 +26,7 @@ import {
   STAR_CLASSES,
   STAR_SPACE_THEMES,
   buildGroupSkyConstellations,
+  buildGroupStarCatalog,
   buildHyperlanes,
   buildSpaceLayers,
   buildStarJunColorMap,
@@ -268,13 +269,38 @@ function compactEdgeText(val, max = 160) {
   return s.length > max ? s.slice(0, max) : s;
 }
 
+const starCatalog = computed(() => {
+  const groupKey = props.group?.id || "";
+  const rawTasks = [];
+  for (const member of props.members || []) {
+    for (const task of member.tasks || []) {
+      rawTasks.push({
+        id: task.id,
+        provinceId: member.id,
+        chainId: task.chainId,
+        chainSeq: task.chainSeq,
+        createdAt: task.createdAt,
+      });
+    }
+  }
+  return buildGroupStarCatalog({
+    groupKey,
+    provinces: provinces.value,
+    tasks: rawTasks,
+  });
+});
+
 const flatTasks = computed(() => {
   const out = [];
   const groupKey = props.group?.id || "";
+  const catalog = starCatalog.value;
   for (const member of props.members || []) {
     for (const task of member.tasks || []) {
       const fullTitle = taskDisplayTitle(task);
-      const { starName, spectralClass } = starMetaForNode(task.id, groupKey);
+      const assigned = catalog.byTaskId.get(String(task.id));
+      const fallback = assigned ? null : starMetaForNode(task.id, groupKey);
+      const starName = assigned?.starName || fallback.starName;
+      const spectralClass = assigned?.spectralClass || fallback.spectralClass;
       out.push({
         id: task.id,
         status: task.status,
@@ -317,6 +343,10 @@ const flatTasks = computed(() => {
         mapState: mapStateOf(task.status),
         starName,
         spectralClass,
+        realmId: assigned?.realmId || "",
+        realmName: assigned?.realmName || "",
+        asterismId: assigned?.asterismId || "",
+        asterismName: assigned?.asterismName || "",
       });
     }
   }
@@ -1009,9 +1039,10 @@ function syncFocusedBot() {
       }
     }
     if (entry.plateSub) {
+      const realmPrefix = entry.realmName ? `${entry.realmName}母星` : "母星";
       entry.plateSub.textContent = focused
         ? "已选中 · 发号施令中"
-        : `母星 · ${entry.taskCount} 星系 · 点击发令`;
+        : `${realmPrefix} · ${entry.taskCount} 星系 · 点击发令`;
     }
   }
   return true;
@@ -1083,9 +1114,14 @@ function showTaskTooltip(task, prov, e) {
   const when = shortTime(task.createdAt);
   const seqStr = task.chainSeq ? ` · #${task.chainSeq}` : "";
   const sectorName = task.chainId ? junNameOf(task) : "";
+  const skyLoc = task.realmName
+    ? task.asterismName && task.asterismName !== task.realmName
+      ? `${task.realmName}·${task.asterismName}`
+      : task.realmName
+    : "";
   tooltip.value = {
     show: true,
-    prov: `${task.starName} · ${task.spectralClass.cls} · ${prov?.name || "星域"}${seqStr}`,
+    prov: [task.starName, task.spectralClass.cls, skyLoc, `${prov?.name || "星域"}${seqStr}`].filter(Boolean).join(" · "),
     stateText: mapStateLabel(task.status),
     stateKind: task.mapState,
     title: task.fullTitle,
@@ -1100,10 +1136,12 @@ function showCapitalTooltip(prov, provTasks, e) {
   const activeCnt = provTasks.filter((t) => isRunningTask(t.status)).length;
   const beaconCnt = provTasks.filter((t) => needsAttention(t.status)).length;
   const isFocused = props.focusedBotId === prov.id;
-  const meta = starMetaForNode(capitalNodeId(prov.id), props.group?.id || "");
+  const cap = starCatalog.value.byProvinceId.get(String(prov.id));
+  const starName = cap?.starName || starMetaForNode(capitalNodeId(prov.id), props.group?.id || "").starName;
+  const realmPart = cap?.realmName ? `${cap.realmName} · ` : "";
   tooltip.value = {
     show: true,
-    prov: `${meta.starName}母星 · ${prov.mine ? "我的热心市民" : `${prov.ownerName || "群成员"}的热心市民`}`,
+    prov: `${starName}母星 · ${realmPart}${prov.mine ? "我的热心市民" : `${prov.ownerName || "群成员"}的热心市民`}`,
     stateText: prov.running ? "回复中" : prov.sleeping ? "睡眠中" : "驻守中",
     stateKind: prov.running ? "marching" : "captured",
     title: `${prov.name}星域 · 指挥母星`,
@@ -1122,6 +1160,10 @@ function showJunTooltip(area, prov, e) {
     return;
   }
   const meta = junMetaById.value.get(area.junId);
+  const junSky = starCatalog.value.byJunId.get(area.junId);
+  const skyTag = junSky?.asterismName
+    ? `${junSky.realmName}·${junSky.asterismName}`
+    : junSky?.realmName || "";
   const title = meta?.title || area.tasks[0]?.fullTitle || "";
   const parts = [];
   if (area.counts.beacon) parts.push(`${area.counts.beacon} 待处理`);
@@ -1129,7 +1171,7 @@ function showJunTooltip(area, prov, e) {
   if (area.counts.captured) parts.push(`${area.counts.captured} 已完成`);
   tooltip.value = {
     show: true,
-    prov: `${prov?.name || "星域"} · 星区 (${area.counts.total} 星系)`,
+    prov: `${prov?.name || "星域"} · ${skyTag ? `${skyTag} ` : ""}星区 (${area.counts.total} 星系)`,
     stateText: area.counts.beacon
       ? "待处理"
       : area.counts.marching
@@ -1497,7 +1539,10 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     "pointer-events": "none",
   });
   const groupKey = props.group?.id || "";
-  const sky = buildGroupSkyConstellations(groupKey, layout.coords);
+  const catalog = starCatalog.value;
+  const sky = buildGroupSkyConstellations(groupKey, layout.coords, {
+    excludeStarNames: catalog.usedStarNames,
+  });
 
   for (const c of sky.constellations) {
     const cg = svgNode("g", {
@@ -1664,9 +1709,11 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     });
     hoveredNodes.cells.set(cid, cellEl);
     cellLayer.appendChild(cellEl);
+    const capInfo = catalog.byProvinceId.get(String(prov.id));
     renderIndex.capitals.set(prov.id, {
       prov,
       empPal,
+      realmName: capInfo?.realmName || "",
       taskCount: (tasksByProv.get(prov.id) || []).length,
       cellEl,
       hitEl: null,
@@ -2130,15 +2177,17 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       const cid = capitalNodeId(prov.id);
       const pos = layout.coords.get(cid);
       if (!pos) continue;
-      const capMeta = starMetaForNode(cid, groupKey);
+      const capAssigned = catalog.byProvinceId.get(String(prov.id));
+      const capMeta = capAssigned || starMetaForNode(cid, groupKey);
       const provTasks = tasksByProv.get(prov.id) || [];
       const isFocusedBot = props.focusedBotId === prov.id;
       const capTitle = prov.name.length > 9 ? prov.name.slice(0, 8) + "…" : prov.name;
       const capLabel = `${capMeta.starName} · ${capTitle}`;
-      const subLabel = isFocusedBot ? "已选中 · 发号施令中" : `母星 · ${provTasks.length} 星系 · 点击发令`;
+      const realmPrefix = capAssigned?.realmName ? `${capAssigned.realmName}母星` : "母星";
+      const subLabel = isFocusedBot ? "已选中 · 发号施令中" : `${realmPrefix} · ${provTasks.length} 星系 · 点击发令`;
       const compactW = Math.max(96, Math.min(180, estimatePlateTextWidth(capLabel, 13.2) + 20));
       const compactH = 23;
-      const fullPlateW = Math.max(122, compactW, Math.min(184, estimatePlateTextWidth(subLabel, 8.8) + 20));
+      const fullPlateW = Math.max(122, compactW, Math.min(216, estimatePlateTextWidth(subLabel, 8.8) + 20));
       const sideAx = 22 + Math.ceil(Math.max(0, fullPlateW - compactW) * 0.5);
       const halfW = compactW * 0.5;
       const mildX = Number((compactW * 0.3).toFixed(1));
@@ -2245,11 +2294,13 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     const plateLayout = capitalPlateLayoutById.get(prov.id);
     if (!plateLayout) continue;
 
+    const capAssigned = catalog.byProvinceId.get(String(prov.id));
     const g = svgNode("g", {
       transform: `translate(${pos.cx.toFixed(1)}, ${pos.cy.toFixed(1)})`,
       class: `capital-star-hit ${chainDimmed ? "dimmed" : ""} ${isFocusedBot ? "active" : ""}`,
       "data-map-bot-id": prov.id,
       "data-hit-kind": "capital-star",
+      ...(capAssigned ? { "data-star-name": capAssigned.starName, "data-star-realm": capAssigned.realmId } : {}),
     });
     hoveredNodes.hits.set(cid, g);
 
@@ -2433,6 +2484,9 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       class: `star-hit ${dimmed ? "dimmed" : ""} ${isDormant ? "is-dormant" : ""} ${isUrgent ? "is-urgent" : ""}`,
       "data-map-task-id": task.id,
       "data-hit-kind": "star-hit",
+      "data-star-name": task.starName,
+      ...(task.realmId ? { "data-star-realm": task.realmId } : {}),
+      ...(task.asterismId ? { "data-star-asterism": task.asterismId } : {}),
     });
     hoveredNodes.hits.set(task.id, g);
     const taskEntry = renderIndex.taskCells.get(task.id);
@@ -2771,6 +2825,10 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     cachedBannerScalers.push({ el: scaler, ox, oy });
 
     const empireTitle = prov.name.endsWith("星域") ? prov.name : `${prov.name}星域`;
+    const capAssigned = catalog.byProvinceId.get(String(prov.id));
+    const empireSub = capAssigned?.realmName
+      ? `${capAssigned.realmName} · ${provTasks.length} 星系`
+      : `EMPIRE · ${provTasks.length} 星系`;
     scaler.appendChild(
       svgNode(
         "text",
@@ -2800,7 +2858,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
           "letter-spacing": "0.22em",
           class: "star-map-text",
         },
-        `EMPIRE · ${provTasks.length} 星系`,
+        empireSub,
       ),
     );
     g.appendChild(scaler);

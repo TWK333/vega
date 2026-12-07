@@ -484,8 +484,9 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
   *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
 }
 
-/* Skip off-screen layout & paint for long chat, timeline, file, task, memory and debug lists. */
-.chat-message,
+/* Skip off-screen layout & paint for long timeline, file, task, memory and debug lists.
+   Chat transcripts already virtualize rows in JS; keeping .chat-message out of content-visibility:auto
+   avoids paint containment clipping floating continued-bubble headers and avatar badges. */
 .conversation-turn,
 .list-row,
 .grid-card,

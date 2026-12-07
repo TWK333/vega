@@ -27,8 +27,10 @@ import {
   STAR_MACRO_ZOOM_ENTER,
   STAR_MACRO_ZOOM_EXIT,
   STAR_NAMES,
+  STAR_REALMS,
   STAR_SPACE_THEMES,
   buildGroupSkyConstellations,
+  buildGroupStarCatalog,
   buildHyperlanes,
   buildSpaceLayers,
   buildStarJunColorMap,
@@ -92,6 +94,154 @@ test("group-star-map-engine: expanded star naming, per-group salt, spectral clas
   }
   assert.ok(seenNames.size >= 30, "star names distribute widely across expanded catalog");
   assert.equal(seenCodes.size, 5, "all 5 spectral classes occur across sample");
+});
+
+test("group-star-map-engine: STAR_REALMS & buildGroupStarCatalog ensure realm coherence, asterism grouping, zero duplicates & determinism", () => {
+  assert.ok(STAR_REALMS.length >= 12, `exports >= 12 celestial realms (got ${STAR_REALMS.length})`);
+  const validCodes = new Set(STAR_CLASSES.map((c) => c.code));
+  const globalStars = new Set<string>();
+  const realmIds = new Set<string>();
+  const realmNames = new Set<string>();
+  for (const realm of STAR_REALMS) {
+    assert.ok(realm.id && realm.name && realm.latin, `realm ${realm.id} has id/name/latin`);
+    assert.ok(!realmIds.has(realm.id), `unique realm id ${realm.id}`);
+    assert.ok(!realmNames.has(realm.name), `unique realm name ${realm.name}`);
+    realmIds.add(realm.id);
+    realmNames.add(realm.name);
+    assert.ok(realm.asterisms.length >= 5, `realm ${realm.id} has >= 5 asterisms`);
+    const realmStars = new Set<string>();
+    for (const ast of realm.asterisms) {
+      assert.ok(ast.id && ast.name && ast.overflowBase, `asterism ${ast.id} has metadata`);
+      assert.ok(ast.stars.length >= 5, `asterism ${realm.id}/${ast.id} has >= 5 stars`);
+      for (const st of ast.stars) {
+        assert.ok(st.name && validCodes.has(st.spectral), `valid star ${st.name} (${st.spectral})`);
+        assert.ok(!globalStars.has(st.name), `globally unique catalog star ${st.name} across all realms`);
+        globalStars.add(st.name);
+        realmStars.add(st.name);
+      }
+    }
+    for (const cap of realm.capitals) {
+      assert.ok(realmStars.has(cap), `capital ${cap} exists in realm ${realm.id}`);
+    }
+  }
+  assert.ok(globalStars.size >= 400, `rich non-overlapping catalog >= 400 stars (got ${globalStars.size})`);
+
+  // Single-bot 25-task stress test (mirrors real 21-system empire screenshot: ZERO duplicates, 100% same realm, chains share asterism)
+  const singleProv = [{ id: "bot-intel", name: "情报开发测试" }];
+  const singleTasks = [
+    { id: "c1-1", provinceId: "bot-intel", chainId: "ch-1", chainSeq: 1, createdAt: 100 },
+    { id: "c1-2", provinceId: "bot-intel", chainId: "ch-1", chainSeq: 2, createdAt: 110 },
+    { id: "c1-3", provinceId: "bot-intel", chainId: "ch-1", chainSeq: 3, createdAt: 120 },
+    { id: "c2-1", provinceId: "bot-intel", chainId: "ch-2", chainSeq: 1, createdAt: 200 },
+    { id: "c2-2", provinceId: "bot-intel", chainId: "ch-2", chainSeq: 2, createdAt: 210 },
+    { id: "c2-3", provinceId: "bot-intel", chainId: "ch-2", chainSeq: 3, createdAt: 220 },
+    { id: "c2-4", provinceId: "bot-intel", chainId: "ch-2", chainSeq: 4, createdAt: 230 },
+    { id: "c3-1", provinceId: "bot-intel", chainId: "ch-3", chainSeq: 1, createdAt: 300 },
+    { id: "c3-2", provinceId: "bot-intel", chainId: "ch-3", chainSeq: 2, createdAt: 310 },
+    { id: "c3-3", provinceId: "bot-intel", chainId: "ch-3", chainSeq: 3, createdAt: 320 },
+    ...Array.from({ length: 15 }, (_, i) => ({
+      id: `solo-${i + 1}`,
+      provinceId: "bot-intel",
+      createdAt: 400 + i * 10,
+    })),
+  ];
+  const singleCat = buildGroupStarCatalog({ groupKey: "group-intel-qa", provinces: singleProv, tasks: singleTasks });
+  const capIntel = singleCat.byProvinceId.get("bot-intel")!;
+  assert.ok(capIntel && capIntel.starName && capIntel.realmId && capIntel.realmName);
+  const singleAllNames = [capIntel.starName, ...singleTasks.map((t) => singleCat.byTaskId.get(t.id)!.starName)];
+  assert.equal(new Set(singleAllNames).size, singleAllNames.length, `all 26 stars in single-bot empire are strictly unique: ${singleAllNames.join(", ")}`);
+  for (const t of singleTasks) {
+    const info = singleCat.byTaskId.get(t.id)!;
+    assert.equal(info.realmId, capIntel.realmId, `task ${t.id} (${info.starName}) belongs to capital's realm ${capIntel.realmName}`);
+  }
+  for (const chainIds of [
+    ["c1-1", "c1-2", "c1-3"],
+    ["c2-1", "c2-2", "c2-3", "c2-4"],
+    ["c3-1", "c3-2", "c3-3"],
+  ]) {
+    const astIds = new Set(chainIds.map((id) => singleCat.byTaskId.get(id)!.asterismId));
+    assert.equal(astIds.size, 1, `chain [${chainIds.join(",")}] stars share a single asterism`);
+  }
+
+  // Order-independence (reversed tasks) & stability when appending new tasks later
+  const singleCatRev = buildGroupStarCatalog({
+    groupKey: "group-intel-qa",
+    provinces: [...singleProv],
+    tasks: [...singleTasks].reverse(),
+  });
+  for (const t of singleTasks) {
+    assert.deepEqual(singleCatRev.byTaskId.get(t.id), singleCat.byTaskId.get(t.id), `reversed task input keeps identical star for ${t.id}`);
+  }
+  const singleCatAppended = buildGroupStarCatalog({
+    groupKey: "group-intel-qa",
+    provinces: singleProv,
+    tasks: [
+      ...singleTasks,
+      { id: "c1-4", provinceId: "bot-intel", chainId: "ch-1", chainSeq: 4, createdAt: 900 },
+      { id: "solo-new", provinceId: "bot-intel", createdAt: 950 },
+    ],
+  });
+  assert.equal(singleCatAppended.byTaskId.get("c1-4")!.asterismId, singleCat.byTaskId.get("c1-1")!.asterismId, "appended chain task joins same asterism");
+  for (const id of ["c1-1", "c1-2", "c1-3", "c2-1", "c2-2", "c2-3", "c2-4"]) {
+    assert.equal(
+      singleCatAppended.byTaskId.get(id)!.starName,
+      singleCat.byTaskId.get(id)!.starName,
+      `appending later tasks preserves existing star name for ${id}`,
+    );
+  }
+
+  // Multi-empire (6 bots x 10 tasks = 66 stars): each bot gets a distinct realm and ALL 66 stars are unique
+  const multiProvs = Array.from({ length: 6 }, (_, i) => ({ id: `bot-${i}`, name: `成员${i}` }));
+  const multiTasks = multiProvs.flatMap((p, pi) =>
+    Array.from({ length: 10 }, (_, ti) => ({
+      id: `m-${pi}-${ti}`,
+      provinceId: p.id,
+      chainId: ti < 4 ? `ch-${pi}` : undefined,
+      chainSeq: ti < 4 ? ti + 1 : undefined,
+      createdAt: 1000 + pi * 100 + ti * 10,
+    })),
+  );
+  const multiCat = buildGroupStarCatalog({ groupKey: "group-multi", provinces: multiProvs, tasks: multiTasks });
+  const assignedRealms = new Set(multiProvs.map((p) => multiCat.byProvinceId.get(p.id)!.realmId));
+  assert.equal(assignedRealms.size, 6, "6 empires receive 6 distinct celestial realms");
+  const multiAllNames = [
+    ...multiProvs.map((p) => multiCat.byProvinceId.get(p.id)!.starName),
+    ...multiTasks.map((t) => multiCat.byTaskId.get(t.id)!.starName),
+  ];
+  assert.equal(new Set(multiAllNames).size, multiAllNames.length, "all 66 stars across 6 empires are strictly unique");
+
+  // Heavy overflow (> 80 tasks in 1 bot + 15 bots exceeding 12 realms): still ZERO duplicates & authentic 增星 names
+  const heavyProvs = Array.from({ length: 15 }, (_, i) => ({ id: `hb-${i}`, name: `重度${i}` }));
+  const heavyTasks = [
+    ...Array.from({ length: 85 }, (_, i) => ({
+      id: `ht-0-${i}`,
+      provinceId: "hb-0",
+      chainId: i < 15 ? "big-chain" : undefined,
+      chainSeq: i < 15 ? i + 1 : undefined,
+      createdAt: i * 10,
+    })),
+    ...Array.from({ length: 14 }, (_, i) => ({
+      id: `ht-other-${i}`,
+      provinceId: `hb-${i + 1}`,
+      createdAt: 2000 + i * 10,
+    })),
+  ];
+  const heavyCat = buildGroupStarCatalog({ groupKey: "group-heavy", provinces: heavyProvs, tasks: heavyTasks });
+  const heavyNames = [
+    ...heavyProvs.map((p) => heavyCat.byProvinceId.get(p.id)!.starName),
+    ...heavyTasks.map((t) => heavyCat.byTaskId.get(t.id)!.starName),
+  ];
+  assert.equal(new Set(heavyNames).size, heavyNames.length, "114 stars across 15 empires (including 85-task single bot) have ZERO duplicates");
+  assert.ok(heavyNames.some((n) => n.includes("增")), "overflow uses traditional Chinese 增星 naming");
+
+  // Background sky field stars respect excludeStarNames (including synonym pairs like 织女/织女一)
+  const skyExcluded = buildGroupSkyConstellations("group-intel-qa", [], {
+    excludeStarNames: new Set(["织女一", "河鼓二", "北极星", "天狼", "大角"]),
+  });
+  const bgFieldNames = new Set(skyExcluded.fieldStars.map((s) => s.name));
+  for (const forbidden of ["织女", "织女一", "牛郎", "河鼓二", "北极星", "勾陈一", "天狼", "大角"]) {
+    assert.ok(!bgFieldNames.has(forbidden), `background field star excludes foreground star/synonym ${forbidden}`);
+  }
 });
 
 test("group-star-map-engine: Req 7 rich constellation & bright star catalogs varied deterministically per group", () => {
@@ -997,7 +1147,7 @@ test(
             const samplePts = [[40, 40], [220, 180], [480, 360], [720, 520]].map(([px, py]) => [...ctxD.getImageData(px, py, 1, 1).data]);
             const snap = {
               rootTransform: starSvgD.querySelector('#starWorldRoot')?.getAttribute('transform'),
-              stars: [...starSvgD.querySelectorAll('.star-hit')].map((el) => [el.getAttribute('data-map-task-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+              stars: [...starSvgD.querySelectorAll('.star-hit')].map((el) => [el.getAttribute('data-map-task-id'), el.getAttribute('transform'), el.getAttribute('data-star-name'), el.getAttribute('data-star-realm'), el.getAttribute('data-star-asterism')]).sort((a, b) => a[0].localeCompare(b[0])),
               cells: [...starSvgD.querySelectorAll('.star-cell')].map((el) => [el.getAttribute('data-hit-id'), el.getAttribute('d')]).sort((a, b) => a[0].localeCompare(b[0])),
               juns: [...starSvgD.querySelectorAll('.star-jun-label')].map((el) => [el.getAttribute('data-map-jun-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
               watermarks: [...starSvgD.querySelectorAll('.empire-watermark')].map((el) => [el.getAttribute('data-empire-banner-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
@@ -1118,6 +1268,21 @@ test(
 
           check(!!starSvg && starSvg.querySelectorAll('.capital-star-hit').length === 4, 'all 4 bot capitals render on star map');
           check(starSvg.querySelectorAll('.star-hit').length === 11, 'all 11 task star systems render on star map');
+          // Verify rendered star names are globally unique & strictly conform to each empire's celestial realm + chain asterism
+          const renderedCaps = [...starSvg.querySelectorAll('.capital-star-hit')];
+          const renderedStars = [...starSvg.querySelectorAll('.star-hit')];
+          const capRealmByBot = new Map(renderedCaps.map((el) => [el.getAttribute('data-map-bot-id'), el.getAttribute('data-star-realm')]));
+          check(new Set(capRealmByBot.values()).size === 4, '4 bot empires occupy 4 distinct celestial realms: ' + JSON.stringify([...capRealmByBot.entries()]));
+          const allRenderedNames = [
+            ...renderedCaps.map((el) => el.getAttribute('data-star-name')),
+            ...renderedStars.map((el) => el.getAttribute('data-star-name')),
+          ];
+          check(allRenderedNames.every(Boolean) && new Set(allRenderedNames).size === allRenderedNames.length, 'all 15 rendered star names (4 capitals + 11 tasks) are strictly unique: ' + allRenderedNames.join(', '));
+          const devChainAsts = new Set(['dev-1', 'dev-2', 'dev-3'].map((id) => starSvg.querySelector('[data-map-task-id="' + id + '"]')?.getAttribute('data-star-asterism')));
+          check(devChainAsts.size === 1, '3-task chain ch-star shares one cohesive asterism: ' + JSON.stringify([...devChainAsts]));
+          for (const id of ['dev-1', 'dev-2', 'dev-3', 'dev-4', 'dev-5']) {
+            check(starSvg.querySelector('[data-map-task-id="' + id + '"]')?.getAttribute('data-star-realm') === capRealmByBot.get('bot-dev'), id + ' matches bot-dev celestial realm');
+          }
           check(starSvg.querySelectorAll('.star-cell').length === 15, 'all 15 territory cells render (4 capitals + 11 tasks)');
           check(starSvg.querySelectorAll('.empire-ribbon').length === 4, 'all 4 empire glow ribbons render');
           check(starSvg.querySelectorAll('.star-constellation').length >= 6, 'background constellations render in deep space');
@@ -1157,7 +1322,7 @@ test(
             const samplePts = [[40, 40], [220, 180], [480, 360], [720, 520]].map(([px, py]) => [...ctxC.getImageData(px, py, 1, 1).data]);
             const snap = {
               rootTransform: starSvg.querySelector('#starWorldRoot')?.getAttribute('transform'),
-              stars: [...starSvg.querySelectorAll('.star-hit')].map((el) => [el.getAttribute('data-map-task-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+              stars: [...starSvg.querySelectorAll('.star-hit')].map((el) => [el.getAttribute('data-map-task-id'), el.getAttribute('transform'), el.getAttribute('data-star-name'), el.getAttribute('data-star-realm'), el.getAttribute('data-star-asterism')]).sort((a, b) => a[0].localeCompare(b[0])),
               cells: [...starSvg.querySelectorAll('.star-cell')].map((el) => [el.getAttribute('data-hit-id'), el.getAttribute('d')]).sort((a, b) => a[0].localeCompare(b[0])),
               juns: [...starSvg.querySelectorAll('.star-jun-label')].map((el) => [el.getAttribute('data-map-jun-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
               watermarks: [...starSvg.querySelectorAll('.empire-watermark')].map((el) => [el.getAttribute('data-empire-banner-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),

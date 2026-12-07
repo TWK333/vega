@@ -358,7 +358,8 @@ onBeforeUnmount(() => {
   </article>
 </template>
 <style scoped>
-.chat-message { display: flex; align-items: flex-start; gap: var(--chat-gap); margin: 0 0 18px; min-width: 0; outline: none; }
+.chat-message { position: relative; display: flex; align-items: flex-start; gap: var(--chat-gap); margin: 0 0 18px; min-width: 0; outline: none; }
+.chat-message:hover, .chat-message:focus-within { z-index: 4; }
 .chat-message.user { justify-content: flex-end; }
 /* Consecutive messages from the same sender and task pack tightly into one visual block while staying individual bubbles. */
 .chat-message.continued { margin-top: -14px; }
@@ -375,7 +376,7 @@ onBeforeUnmount(() => {
 .user.authored .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 76%, 580px); }
 .user .chat-content > * { max-width: 100%; }
 .chat-heading { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 11px; }
-.chat-message.continued .chat-heading { position: absolute; top: -13px; left: 8px; z-index: 2; min-height: 0; padding: 0 6px; border: 1px solid var(--border-light, var(--border)); border-radius: 999px; background: var(--bg-float, var(--surface)); box-shadow: var(--sh-sm); line-height: 18px; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity .12s; }
+.chat-message.continued .chat-heading { position: absolute; top: -14px; left: 8px; z-index: 3; min-height: 0; padding: 0 6px; border: 1px solid var(--border-light, var(--border)); border-radius: 999px; background: var(--bg-float, var(--surface)); box-shadow: var(--sh-sm); line-height: 18px; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity .12s; }
 .chat-message.user.continued .chat-heading { left: auto; right: 8px; }
 .chat-message.continued:hover .chat-heading, .chat-message.continued:focus-within .chat-heading { opacity: 1; pointer-events: auto; }
 .chat-message.continued .chat-heading:empty { display: none; }
@@ -471,6 +472,8 @@ onBeforeUnmount(() => {
 @media (max-width: 767px) {
   .chat-message { margin-bottom: 16px; }
   .chat-message.continued { margin-top: -12px; }
+  .chat-message.continued .chat-heading { top: -16px; }
+  .chat-message.continued .chat-reply { min-height: 22px; }
   .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 78%); }
   .user .chat-content { max-width: 84%; }
   .user.authored .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 78%); }

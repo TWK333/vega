@@ -172,6 +172,696 @@ export const STAR_CLASSES = Object.freeze([
   Object.freeze({ code: "M", cls: "M 型红矮星", body: "#ffb8a8", glow: "#ff5f52" }),
 ]);
 
+const SPECTRAL_BY_CODE = Object.freeze(Object.fromEntries(STAR_CLASSES.map((sc) => [sc.code, sc])));
+
+const CHINESE_DIGITS = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+
+function toChineseStarNumeral(n) {
+  const num = Math.max(1, Math.floor(Number(n) || 1));
+  if (num < 10) return CHINESE_DIGITS[num];
+  if (num < 20) return num === 10 ? "十" : `十${CHINESE_DIGITS[num % 10]}`;
+  if (num < 100) {
+    const tens = Math.floor(num / 10);
+    const ones = num % 10;
+    return ones === 0 ? `${CHINESE_DIGITS[tens]}十` : `${CHINESE_DIGITS[tens]}十${CHINESE_DIGITS[ones]}`;
+  }
+  return String(num);
+}
+
+const makeAsterism = (id, name, overflowBase, stars) =>
+  Object.freeze({
+    id,
+    name,
+    overflowBase: overflowBase || name,
+    stars: Object.freeze(stars.map(([starName, spectral]) => Object.freeze({ name: starName, spectral }))),
+  });
+
+/**
+ * 12 authentic, pairwise-disjoint Chinese astronomical celestial realms (四象二十八宿 + 三垣 + 银河名宿 + 近南极星区).
+ * Each realm contains curated asterisms (星官/星宿) and real stars with spectral classifications so every
+ * empire (星域), task-chain sector (星区), and star system (星系) receives cohesive, zero-duplicate names.
+ */
+export const STAR_REALMS = Object.freeze([
+  Object.freeze({
+    id: "vermilion-bird",
+    name: "南方朱雀",
+    latin: "VERMILION BIRD",
+    capitals: Object.freeze(["柳宿一", "星宿一", "井宿三", "轩辕十四"]),
+    asterisms: Object.freeze([
+      makeAsterism("liu-xiu", "柳宿", "柳宿", [
+        ["柳宿一", "K"], ["柳宿二", "M"], ["柳宿三", "K"], ["柳宿四", "A"],
+        ["柳宿五", "G"], ["柳宿六", "K"], ["柳宿七", "M"], ["柳宿八", "O"],
+      ]),
+      makeAsterism("jing-xiu", "井宿", "井宿", [
+        ["井宿一", "M"], ["井宿二", "M"], ["井宿三", "A"], ["井宿四", "A"],
+        ["井宿五", "G"], ["井宿六", "O"], ["井宿七", "G"], ["井宿八", "A"],
+      ]),
+      makeAsterism("gui-xiu", "鬼宿", "鬼宿", [
+        ["鬼宿一", "A"], ["鬼宿二", "K"], ["鬼宿三", "A"], ["鬼宿四", "K"],
+        ["积尸气", "A"], ["天狗一", "A"], ["天狗二", "K"], ["外厨一", "G"],
+      ]),
+      makeAsterism("xing-xiu", "星宿", "星宿", [
+        ["星宿一", "K"], ["星宿二", "A"], ["星宿三", "A"], ["星宿四", "O"],
+        ["星宿五", "K"], ["星宿六", "G"], ["星宿七", "K"],
+      ]),
+      makeAsterism("zhang-xiu", "张宿", "张宿", [
+        ["张宿一", "A"], ["张宿二", "M"], ["张宿三", "K"], ["张宿四", "K"],
+        ["张宿五", "A"], ["张宿六", "K"],
+      ]),
+      makeAsterism("yi-xiu", "翼宿", "翼宿", [
+        ["翼宿一", "K"], ["翼宿二", "A"], ["翼宿三", "K"], ["翼宿四", "A"],
+        ["翼宿五", "A"], ["翼宿七", "A"],
+      ]),
+      makeAsterism("zhen-xiu", "轸宿", "轸宿", [
+        ["轸宿一", "O"], ["轸宿二", "K"], ["轸宿三", "A"], ["轸宿四", "A"],
+        ["左辖", "A"], ["右辖", "K"], ["长沙", "O"],
+      ]),
+      makeAsterism("xuanyuan", "轩辕", "轩辕", [
+        ["轩辕十四", "O"], ["轩辕十三", "A"], ["轩辕十二", "K"], ["轩辕十一", "G"],
+        ["轩辕十", "A"], ["轩辕九", "G"], ["轩辕八", "K"], ["轩辕七", "O"],
+      ]),
+    ]),
+  }),
+  Object.freeze({
+    id: "azure-dragon",
+    name: "东方青龙",
+    latin: "AZURE DRAGON",
+    capitals: Object.freeze(["心宿二", "角宿一", "房宿四", "尾宿八"]),
+    asterisms: Object.freeze([
+      makeAsterism("jiao-xiu", "角宿", "角宿", [
+        ["角宿一", "O"], ["角宿二", "A"], ["平道一", "A"], ["平道二", "K"],
+        ["天田一", "A"], ["进贤", "K"], ["天门一", "O"],
+      ]),
+      makeAsterism("kang-xiu", "亢宿", "亢宿", [
+        ["亢宿一", "A"], ["亢宿二", "K"], ["亢宿三", "G"], ["亢宿四", "K"],
+        ["折威七", "K"], ["顿顽一", "G"], ["阳门一", "O"],
+      ]),
+      makeAsterism("di-xiu", "氐宿", "氐宿", [
+        ["氐宿一", "A"], ["氐宿二", "A"], ["氐宿三", "K"], ["氐宿四", "O"],
+        ["天乳", "A"], ["阵车一", "O"], ["骑官十", "O"],
+      ]),
+      makeAsterism("fang-xiu", "房宿", "房宿", [
+        ["房宿一", "O"], ["房宿二", "O"], ["房宿三", "O"], ["房宿四", "O"],
+        ["钩钤一", "O"], ["键闭", "O"], ["罚一", "A"],
+      ]),
+      makeAsterism("xin-xiu", "心宿", "心宿", [
+        ["心宿一", "O"], ["心宿二", "M"], ["心宿三", "K"], ["积卒一", "O"],
+        ["积卒二", "O"],
+      ]),
+      makeAsterism("wei-xiu", "尾宿", "尾宿", [
+        ["尾宿一", "K"], ["尾宿二", "O"], ["尾宿三", "K"], ["尾宿四", "K"],
+        ["尾宿五", "G"], ["尾宿六", "K"], ["尾宿七", "K"], ["尾宿八", "O"],
+        ["尾宿九", "O"], ["神宫", "O"], ["傅说", "K"],
+      ]),
+      makeAsterism("ji-xiu", "箕宿", "箕宿", [
+        ["箕宿一", "K"], ["箕宿二", "O"], ["箕宿三", "O"], ["箕宿四", "K"],
+        ["糠星", "G"], ["杵一", "A"], ["杵二", "K"],
+      ]),
+    ]),
+  }),
+  Object.freeze({
+    id: "white-tiger",
+    name: "西方白虎",
+    latin: "WHITE TIGER",
+    capitals: Object.freeze(["参宿四", "毕宿五", "参宿七", "昴宿六"]),
+    asterisms: Object.freeze([
+      makeAsterism("shen-xiu", "参宿", "参宿", [
+        ["参宿一", "O"], ["参宿二", "O"], ["参宿三", "O"], ["参宿四", "M"],
+        ["参宿五", "O"], ["参宿六", "O"], ["参宿七", "O"], ["伐一", "O"],
+        ["伐二", "O"], ["伐三", "O"],
+      ]),
+      makeAsterism("bi-xiu", "毕宿", "毕宿", [
+        ["毕宿一", "K"], ["毕宿二", "K"], ["毕宿三", "K"], ["毕宿四", "K"],
+        ["毕宿五", "K"], ["毕宿六", "A"], ["毕宿七", "A"], ["毕宿八", "A"],
+        ["天关", "O"], ["天节一", "G"],
+      ]),
+      makeAsterism("mao-xiu", "昴宿", "昴宿", [
+        ["昴宿一", "O"], ["昴宿二", "O"], ["昴宿三", "O"], ["昴宿四", "O"],
+        ["昴宿五", "O"], ["昴宿六", "O"], ["昴宿七", "O"], ["天阴一", "A"],
+        ["月星", "A"],
+      ]),
+      makeAsterism("zui-xiu", "觜宿", "觜宿", [
+        ["觜宿一", "O"], ["觜宿二", "O"], ["觜宿三", "O"], ["司怪一", "K"],
+        ["座旗一", "A"], ["玉井一", "A"], ["玉井三", "A"],
+      ]),
+      makeAsterism("kui-xiu", "奎宿", "奎宿", [
+        ["奎宿一", "K"], ["奎宿二", "A"], ["奎宿五", "K"], ["奎宿七", "A"],
+        ["奎宿九", "M"], ["奎宿十二", "A"], ["天大将军一", "K"], ["外屏一", "G"],
+      ]),
+      makeAsterism("lou-xiu", "娄宿", "娄宿", [
+        ["娄宿一", "A"], ["娄宿二", "A"], ["娄宿三", "K"], ["左更一", "A"],
+        ["左更二", "A"], ["右更一", "G"], ["右更二", "K"],
+      ]),
+      makeAsterism("wei-tiger", "胃宿", "胃宿", [
+        ["胃宿一", "A"], ["胃宿二", "A"], ["胃宿三", "A"], ["天囷一", "M"],
+        ["天苑一", "M"], ["天苑二", "K"], ["天苑三", "K"],
+      ]),
+    ]),
+  }),
+  Object.freeze({
+    id: "black-tortoise",
+    name: "北方玄武",
+    latin: "BLACK TORTOISE",
+    capitals: Object.freeze(["室宿一", "壁宿二", "斗宿四", "北落师门"]),
+    asterisms: Object.freeze([
+      makeAsterism("dou-xiu", "斗宿", "斗宿", [
+        ["斗宿一", "K"], ["斗宿二", "K"], ["斗宿三", "O"], ["斗宿四", "O"],
+        ["斗宿五", "G"], ["斗宿六", "O"], ["建一", "K"], ["建二", "K"],
+        ["天籥八", "G"],
+      ]),
+      makeAsterism("niu-xiu", "牛宿", "牛宿", [
+        ["牛宿一", "G"], ["牛宿二", "G"], ["牛宿三", "O"], ["牛宿四", "K"],
+        ["牛宿五", "A"], ["牛宿六", "A"], ["天田三", "K"], ["罗堰一", "K"],
+      ]),
+      makeAsterism("nv-xiu", "女宿", "女宿", [
+        ["女宿一", "A"], ["女宿二", "A"], ["女宿三", "A"], ["女宿四", "K"],
+        ["离珠一", "A"], ["败瓜一", "O"], ["瓠瓜一", "A"], ["瓠瓜二", "O"],
+      ]),
+      makeAsterism("xu-xiu", "虚宿", "虚宿", [
+        ["虚宿一", "G"], ["虚宿二", "A"], ["司命一", "A"], ["司禄一", "G"],
+        ["哭一", "A"], ["泣一", "K"], ["离瑜一", "A"],
+      ]),
+      makeAsterism("wei-tortoise", "危宿", "危宿", [
+        ["危宿一", "G"], ["危宿二", "O"], ["危宿三", "K"], ["盖屋一", "A"],
+        ["虚梁一", "K"], ["坟墓一", "A"], ["天钱一", "K"],
+      ]),
+      makeAsterism("shi-xiu", "室宿", "室宿", [
+        ["室宿一", "O"], ["室宿二", "M"], ["离宫一", "O"], ["离宫二", "A"],
+        ["雷电一", "O"], ["北落师门", "A"], ["羽林军", "A"], ["腾蛇一", "O"],
+      ]),
+      makeAsterism("bi-tortoise", "壁宿", "壁宿", [
+        ["壁宿一", "O"], ["壁宿二", "O"], ["霹雳一", "G"], ["霹雳二", "G"],
+        ["云雨一", "K"], ["土司空", "K"], ["天厩一", "O"],
+      ]),
+    ]),
+  }),
+  Object.freeze({
+    id: "ziwei-yuan",
+    name: "紫微垣",
+    latin: "ZIWEI ENCLOSURE",
+    capitals: Object.freeze(["北极星", "天枢", "玉衡", "瑶光"]),
+    asterisms: Object.freeze([
+      makeAsterism("beidou", "北斗", "北斗", [
+        ["天枢", "K"], ["天璇", "A"], ["天玑", "A"], ["天权", "A"],
+        ["玉衡", "A"], ["开阳", "A"], ["瑶光", "O"], ["辅星", "A"],
+      ]),
+      makeAsterism("beiji", "北极勾陈", "勾陈", [
+        ["北极星", "G"], ["勾陈二", "A"], ["勾陈三", "G"], ["勾陈四", "A"],
+        ["北极一", "A"], ["北极二", "K"], ["北极三", "A"], ["北极四", "K"],
+      ]),
+      makeAsterism("ziwei-left", "紫微左垣", "紫微左垣", [
+        ["左枢", "K"], ["上宰", "A"], ["少宰", "K"], ["上弼", "K"],
+        ["少弼", "A"], ["上卫", "A"], ["少卫", "K"],
+      ]),
+      makeAsterism("ziwei-right", "紫微右垣", "紫微右垣", [
+        ["右枢", "A"], ["少尉", "K"], ["上辅", "G"], ["少辅", "K"],
+        ["上丞", "K"], ["少丞", "A"], ["太乙", "K"], ["天乙", "K"],
+      ]),
+      makeAsterism("wenchang", "文昌", "文昌", [
+        ["文昌一", "A"], ["文昌二", "A"], ["文昌三", "G"], ["文昌四", "A"],
+        ["文昌五", "K"], ["文昌六", "K"],
+      ]),
+      makeAsterism("tianpei", "天棓", "天棓", [
+        ["天棓一", "A"], ["天棓二", "K"], ["天棓三", "K"], ["天棓四", "K"],
+        ["天棓五", "A"], ["华盖七", "A"], ["传舍七", "O"],
+      ]),
+    ]),
+  }),
+  Object.freeze({
+    id: "taiwei-yuan",
+    name: "太微垣",
+    latin: "TAIWEI ENCLOSURE",
+    capitals: Object.freeze(["五帝座一", "西上相", "东上相", "中台一"]),
+    asterisms: Object.freeze([
+      makeAsterism("wudizuo", "五帝座", "五帝座", [
+        ["五帝座一", "A"], ["五帝座二", "K"], ["五帝座三", "A"], ["五帝座四", "A"],
+        ["五帝座五", "G"], ["太子", "A"], ["从官", "K"], ["幸臣", "A"],
+      ]),
+      makeAsterism("taiwei-left", "太微左垣", "太微左垣", [
+        ["左执法", "A"], ["东上相", "G"], ["东次相", "A"], ["东次将", "G"],
+        ["东上将", "K"], ["九卿一", "A"], ["谒者", "K"],
+      ]),
+      makeAsterism("taiwei-right", "太微右垣", "太微右垣", [
+        ["右执法", "G"], ["西上将", "A"], ["西次将", "A"], ["西次相", "A"],
+        ["西上相", "A"], ["少微一", "A"], ["长垣一", "K"],
+      ]),
+      makeAsterism("santai", "三台", "三台", [
+        ["上台一", "A"], ["上台二", "A"], ["中台一", "G"], ["中台二", "K"],
+        ["下台一", "K"], ["下台二", "A"], ["灵台一", "K"], ["明堂一", "A"],
+      ]),
+      makeAsterism("langwei", "郎位", "郎位", [
+        ["郎将", "K"], ["郎位一", "K"], ["郎位二", "A"], ["郎位三", "K"],
+        ["郎位十", "G"], ["内屏一", "A"], ["虎贲", "A"],
+      ]),
+    ]),
+  }),
+  Object.freeze({
+    id: "tianshi-yuan",
+    name: "天市垣",
+    latin: "TIANSHI ENCLOSURE",
+    capitals: Object.freeze(["帝座", "候星", "宗正一", "天纪二"]),
+    asterisms: Object.freeze([
+      makeAsterism("dizuo", "帝座宗星", "宗正", [
+        ["帝座", "M"], ["候星", "A"], ["宗正一", "K"], ["宗正二", "K"],
+        ["宗人一", "K"], ["宗人二", "A"], ["宦者一", "A"], ["宗星一", "A"],
+      ]),
+      makeAsterism("tianshi-left", "天市左垣", "天市左垣", [
+        ["魏星", "K"], ["赵星", "A"], ["九河", "A"], ["中山", "A"],
+        ["齐星", "A"], ["吴越", "G"], ["徐星", "K"], ["东海", "A"],
+        ["燕星", "O"], ["南海", "A"], ["宋星", "A"],
+      ]),
+      makeAsterism("tianshi-right", "天市右垣", "天市右垣", [
+        ["河中", "G"], ["河间", "A"], ["晋星", "K"], ["郑星", "A"],
+        ["周星", "G"], ["秦星", "M"], ["蜀星", "A"], ["巴星", "K"],
+        ["梁星", "M"], ["楚星", "A"], ["韩星", "O"],
+      ]),
+      makeAsterism("tianji", "天纪", "天纪", [
+        ["天纪一", "A"], ["天纪二", "G"], ["天纪三", "K"], ["天纪四", "A"],
+        ["女床一", "O"], ["帛度一", "A"], ["屠肆一", "K"],
+      ]),
+      makeAsterism("shilou", "市楼列肆", "市楼", [
+        ["市楼一", "K"], ["市楼二", "A"], ["车肆一", "A"], ["车肆二", "K"],
+        ["列肆一", "K"], ["斛一", "K"], ["斛二", "A"],
+      ]),
+    ]),
+  }),
+  Object.freeze({
+    id: "milky-lyra",
+    name: "银汉织女",
+    latin: "LYRA-CYGNUS",
+    capitals: Object.freeze(["织女一", "河鼓二", "天津四", "辇道增七"]),
+    asterisms: Object.freeze([
+      makeAsterism("zhinv", "织女", "织女", [
+        ["织女一", "A"], ["织女二", "A"], ["织女三", "A"], ["渐台一", "A"],
+        ["渐台二", "O"], ["渐台三", "A"], ["渐台四", "O"],
+      ]),
+      makeAsterism("niandao", "辇道", "辇道", [
+        ["辇道一", "K"], ["辇道二", "K"], ["辇道三", "A"], ["辇道四", "A"],
+        ["辇道五", "K"], ["辇道增七", "K"], ["扶筐一", "A"],
+      ]),
+      makeAsterism("hegu", "河鼓", "河鼓", [
+        ["河鼓一", "G"], ["河鼓二", "A"], ["河鼓三", "K"], ["左旗一", "A"],
+        ["左旗二", "G"], ["左旗三", "M"], ["左旗五", "K"],
+      ]),
+      makeAsterism("youqi", "右旗天弁", "右旗", [
+        ["右旗一", "O"], ["右旗三", "A"], ["右旗四", "G"], ["右旗五", "K"],
+        ["天弁七", "A"], ["天弁九", "K"], ["天桴一", "G"],
+      ]),
+      makeAsterism("tianjin", "天津", "天津", [
+        ["天津一", "G"], ["天津二", "O"], ["天津三", "K"], ["天津四", "A"],
+        ["天津五", "O"], ["天津六", "K"], ["天津七", "A"], ["天津八", "K"],
+        ["天津九", "K"], ["奚仲一", "A"],
+      ]),
+    ]),
+  }),
+  Object.freeze({
+    id: "perseus-ship",
+    name: "天船英仙",
+    latin: "PERSEUS-AURIGA",
+    capitals: Object.freeze(["五车二", "天船三", "王良四", "大陵五"]),
+    asterisms: Object.freeze([
+      makeAsterism("tianchuan", "天船", "天船", [
+        ["天船一", "G"], ["天船二", "G"], ["天船三", "G"], ["天船四", "O"],
+        ["天船五", "O"], ["天船六", "O"], ["天船七", "O"], ["积水", "G"],
+      ]),
+      makeAsterism("daling", "大陵", "大陵", [
+        ["大陵一", "O"], ["大陵二", "A"], ["大陵三", "K"], ["大陵四", "O"],
+        ["大陵五", "O"], ["大陵六", "M"], ["大陵七", "A"], ["大陵八", "A"],
+      ]),
+      makeAsterism("wangliang", "王良阁道", "王良", [
+        ["王良一", "A"], ["王良二", "G"], ["王良三", "O"], ["王良四", "K"],
+        ["策星", "O"], ["阁道二", "O"], ["阁道三", "A"], ["附路", "O"],
+        ["造父一", "G"],
+      ]),
+      makeAsterism("wuche", "五车", "五车", [
+        ["五车一", "K"], ["五车二", "G"], ["五车三", "A"], ["五车四", "A"],
+        ["五车五", "O"], ["天潢一", "G"], ["咸池一", "M"],
+      ]),
+      makeAsterism("juanshe", "卷舌", "卷舌", [
+        ["卷舌一", "G"], ["卷舌二", "O"], ["卷舌三", "O"], ["卷舌四", "O"],
+        ["卷舌五", "A"], ["卷舌六", "O"], ["天阿", "A"],
+      ]),
+    ]),
+  }),
+  Object.freeze({
+    id: "sirius-canis",
+    name: "狼星南河",
+    latin: "CANIS-GEMINI",
+    capitals: Object.freeze(["天狼", "老人星", "北河三", "南河三"]),
+    asterisms: Object.freeze([
+      makeAsterism("tianlang", "天狼军市", "军市", [
+        ["天狼", "A"], ["军市一", "O"], ["军市二", "A"], ["军市三", "K"],
+        ["军市四", "A"], ["军市五", "O"], ["野鸡", "G"],
+      ]),
+      makeAsterism("hushi", "弧矢", "弧矢", [
+        ["弧矢一", "G"], ["弧矢二", "O"], ["弧矢三", "K"], ["弧矢四", "O"],
+        ["弧矢五", "O"], ["弧矢六", "O"], ["弧矢七", "O"], ["弧矢八", "K"],
+        ["弧矢九", "O"],
+      ]),
+      makeAsterism("beihe", "北河五诸侯", "北河", [
+        ["北河一", "G"], ["北河二", "A"], ["北河三", "K"], ["五诸侯一", "A"],
+        ["五诸侯二", "G"], ["五诸侯三", "G"], ["五诸侯四", "K"], ["五诸侯五", "K"],
+      ]),
+      makeAsterism("nanhe", "南河", "南河", [
+        ["南河一", "O"], ["南河二", "O"], ["南河三", "G"], ["水位一", "A"],
+        ["水位二", "K"], ["水位三", "G"], ["水位四", "K"],
+      ]),
+      makeAsterism("laoren", "老人四渎", "四渎", [
+        ["老人星", "A"], ["丈人一", "O"], ["丈人二", "K"], ["四渎一", "A"],
+        ["四渎二", "K"], ["四渎三", "A"], ["四渎四", "G"], ["阙丘一", "K"],
+      ]),
+    ]),
+  }),
+  Object.freeze({
+    id: "arcturus-bootes",
+    name: "大角摄提",
+    latin: "BOOTES-CORONA",
+    capitals: Object.freeze(["大角", "贯索四", "梗河一", "常陈一"]),
+    asterisms: Object.freeze([
+      makeAsterism("dajiao", "大角摄提", "摄提", [
+        ["大角", "K"], ["左摄提一", "G"], ["左摄提二", "K"], ["左摄提三", "K"],
+        ["右摄提一", "G"], ["右摄提二", "K"], ["右摄提三", "A"], ["帝席一", "K"],
+      ]),
+      makeAsterism("genghe", "梗河招摇", "梗河", [
+        ["梗河一", "K"], ["梗河二", "A"], ["梗河三", "M"], ["招摇", "A"],
+        ["玄戈", "G"], ["天枪一", "G"], ["天枪二", "A"], ["天枪三", "A"],
+      ]),
+      makeAsterism("guansuo", "贯索", "贯索", [
+        ["贯索一", "A"], ["贯索二", "A"], ["贯索三", "A"], ["贯索四", "A"],
+        ["贯索五", "A"], ["贯索六", "G"], ["贯索七", "K"], ["贯索八", "A"],
+        ["贯索九", "O"],
+      ]),
+      makeAsterism("qigong", "七公", "七公", [
+        ["七公一", "M"], ["七公二", "K"], ["七公三", "A"], ["七公四", "G"],
+        ["七公五", "K"], ["七公六", "A"], ["七公七", "G"],
+      ]),
+      makeAsterism("changchen", "常陈", "常陈", [
+        ["常陈一", "A"], ["常陈二", "K"], ["常陈三", "A"], ["常陈四", "G"],
+        ["常陈五", "G"], ["常陈六", "A"], ["周鼎一", "G"], ["亢池一", "K"],
+      ]),
+    ]),
+  }),
+  Object.freeze({
+    id: "southern-sea",
+    name: "南天星海",
+    latin: "SOUTHERN CELESTIAL",
+    capitals: Object.freeze(["南门二", "十字架二", "水委一", "马腹一"]),
+    asterisms: Object.freeze([
+      makeAsterism("nanmen", "南门库楼", "库楼", [
+        ["南门一", "O"], ["南门二", "G"], ["马腹一", "O"], ["库楼一", "O"],
+        ["库楼二", "O"], ["库楼三", "K"], ["库楼七", "O"],
+      ]),
+      makeAsterism("shizijia", "十字架", "十字架", [
+        ["十字架一", "M"], ["十字架二", "O"], ["十字架三", "O"], ["十字架四", "O"],
+        ["蜜蜂一", "O"], ["蜜蜂二", "O"], ["海石一", "A"],
+      ]),
+      makeAsterism("haishan", "海山南船", "海山", [
+        ["海山一", "G"], ["海山二", "A"], ["海山五", "K"], ["南船一", "A"],
+        ["南船三", "A"], ["南船五", "O"], ["天社一", "O"], ["天社三", "K"],
+        ["天记", "O"],
+      ]),
+      makeAsterism("shuiwei", "水委火鸟", "水委", [
+        ["水委一", "O"], ["水委二", "G"], ["水委三", "K"], ["火鸟六", "K"],
+        ["火鸟九", "O"], ["蛇首一", "G"], ["蛇腹一", "G"],
+      ]),
+      makeAsterism("heniao", "鹤鸟孔雀", "鹤星", [
+        ["鹤一", "O"], ["鹤二", "M"], ["鹤三", "O"], ["孔雀十一", "O"],
+        ["三角形一", "K"], ["三角形二", "A"], ["三角形三", "G"], ["波斯二", "O"],
+        ["飞鱼一", "A"],
+      ]),
+    ]),
+  }),
+]);
+
+// Fast lookup of realm/asterism/spectral by star name across STAR_REALMS
+const STAR_CATALOG_LOOKUP = new Map();
+for (const realm of STAR_REALMS) {
+  for (const asterism of realm.asterisms) {
+    for (const star of asterism.stars) {
+      STAR_CATALOG_LOOKUP.set(star.name, { realm, asterism, star });
+    }
+  }
+}
+
+// Traditional synonym pairs so background sky stars never duplicate shorthand variants of foreground stars
+const STAR_SYNONYM_MAP = Object.freeze({
+  "织女": "织女一",
+  "织女一": "织女",
+  "牛郎": "河鼓二",
+  "河鼓二": "牛郎",
+  "北极星": "勾陈一",
+  "勾陈一": "北极星",
+  "天棓": "天棓四",
+  "天棓四": "天棓",
+  "河鼓": "河鼓二",
+});
+
+/**
+ * Assign deterministic, astronomically coherent, strictly duplicate-free star names across an entire group Star Map.
+ * - Each bot empire (province) claims a distinct celestial realm from STAR_REALMS (四象/三垣/银河名宿/近南极).
+ * - Each capital star is drawn from its realm's flagship stars.
+ * - Each task-chain sector (jun) claims a cohesive asterism (星官/星宿) inside its empire's realm, ordering
+ *   chain stars naturally (#1, #2, #3...) and continuing with authentic traditional 增星 (增一/增二...) on overflow.
+ * - Strictly order-independent across refreshes (sorts provinces by ID, sectors by earliestCreatedAt+junId,
+ *   tasks by chainSeq+createdAt+id) so adding new tasks preserves existing star names.
+ * @param {{ groupKey?: string, provinces?: Iterable<any>, tasks?: Iterable<any> }} [params]
+ */
+export function buildGroupStarCatalog({ groupKey = "", provinces = [], tasks = [] } = {}) {
+  const gk = String(groupKey ?? "");
+  const byProvinceId = new Map();
+  const byTaskId = new Map();
+  const byJunId = new Map();
+  const usedStarNames = new Set();
+
+  const provIds = [];
+  const provSeen = new Set();
+  for (const p of provinces || []) {
+    const pid = typeof p === "string" ? p : p?.id != null ? String(p.id) : "";
+    if (!pid || provSeen.has(pid)) continue;
+    provSeen.add(pid);
+    provIds.push(pid);
+  }
+
+  const taskList = [];
+  const taskSeen = new Set();
+  for (const t of tasks || []) {
+    if (!t || t.id == null) continue;
+    const tid = String(t.id);
+    if (taskSeen.has(tid)) continue;
+    taskSeen.add(tid);
+    const pid = t.provinceId != null && String(t.provinceId) !== "" ? String(t.provinceId) : "__orphan__";
+    if (!provSeen.has(pid)) {
+      provSeen.add(pid);
+      provIds.push(pid);
+    }
+    taskList.push({ ...t, id: tid, provinceId: pid });
+  }
+
+  // Canonical province order independent of API/member ordering
+  provIds.sort((a, b) => a.localeCompare(b));
+
+  const realmClaimCount = new Array(STAR_REALMS.length).fill(0);
+  const realmByProv = new Map();
+
+  // 1. Assign a unique celestial realm per empire (wraps with least-used realm only when > 12 empires)
+  for (const pid of provIds) {
+    const pref = hashStarStr(`${gk}::realm::${pid}`) % STAR_REALMS.length;
+    let chosenIdx = pref;
+    let minClaims = Infinity;
+    for (let step = 0; step < STAR_REALMS.length; step++) {
+      const idx = (pref + step) % STAR_REALMS.length;
+      if (realmClaimCount[idx] === 0) {
+        chosenIdx = idx;
+        minClaims = 0;
+        break;
+      }
+      if (realmClaimCount[idx] < minClaims) {
+        minClaims = realmClaimCount[idx];
+        chosenIdx = idx;
+      }
+    }
+    realmClaimCount[chosenIdx]++;
+    realmByProv.set(pid, STAR_REALMS[chosenIdx]);
+  }
+
+  const nextOverflowName = (asterism, saltKey) => {
+    for (let n = 1; n < 10000; n++) {
+      const candidate = `${asterism.overflowBase}增${toChineseStarNumeral(n)}`;
+      if (!usedStarNames.has(candidate)) {
+        const spectralClass = STAR_CLASSES[hashStarStr(`cls:${saltKey}:${candidate}`) % STAR_CLASSES.length];
+        return { starName: candidate, spectralClass };
+      }
+    }
+    const fallback = `${asterism.overflowBase}星${usedStarNames.size + 1}`;
+    return { starName: fallback, spectralClass: STAR_CLASSES[1] };
+  };
+
+  // 2. Reserve each empire's capital star from its realm's flagship stars BEFORE naming child task stars
+  for (const pid of provIds) {
+    const realm = realmByProv.get(pid);
+    const capKey = `${gk}::cap::${pid}`;
+    const capStart = hashStarStr(capKey) % realm.capitals.length;
+    let pickedName = "";
+    for (let step = 0; step < realm.capitals.length; step++) {
+      const cand = realm.capitals[(capStart + step) % realm.capitals.length];
+      if (!usedStarNames.has(cand)) {
+        pickedName = cand;
+        break;
+      }
+    }
+    let pickedAsterism = realm.asterisms[0];
+    let spectralClass = STAR_CLASSES[1];
+    if (pickedName) {
+      const info = STAR_CATALOG_LOOKUP.get(pickedName);
+      if (info) {
+        pickedAsterism = info.asterism;
+        spectralClass = SPECTRAL_BY_CODE[info.star.spectral] || STAR_CLASSES[1];
+      }
+    } else {
+      for (const ast of realm.asterisms) {
+        const unused = ast.stars.find((s) => !usedStarNames.has(s.name));
+        if (unused) {
+          pickedName = unused.name;
+          pickedAsterism = ast;
+          spectralClass = SPECTRAL_BY_CODE[unused.spectral] || STAR_CLASSES[1];
+          break;
+        }
+      }
+      if (!pickedName) {
+        const ov = nextOverflowName(pickedAsterism, capKey);
+        pickedName = ov.starName;
+        spectralClass = ov.spectralClass;
+      }
+    }
+    usedStarNames.add(pickedName);
+    byProvinceId.set(pid, {
+      realmId: realm.id,
+      realmName: realm.name,
+      realmLatin: realm.latin,
+      starName: pickedName,
+      asterismId: pickedAsterism.id,
+      asterismName: pickedAsterism.name,
+      spectralClass,
+    });
+  }
+
+  // 3. Group tasks per empire -> per sector (jun) in stable creation order so new tasks never reshuffle old names
+  const tasksByProv = new Map(provIds.map((pid) => [pid, []]));
+  for (const t of taskList) {
+    if (!tasksByProv.has(t.provinceId)) tasksByProv.set(t.provinceId, []);
+    tasksByProv.get(t.provinceId).push(t);
+  }
+
+  for (const pid of provIds) {
+    const realm = realmByProv.get(pid);
+    const provTasks = tasksByProv.get(pid) || [];
+    if (!provTasks.length) continue;
+
+    const junMap = new Map();
+    for (const t of provTasks) {
+      const jid = junIdOf(t);
+      const createdAt = Number.isFinite(t.createdAt) ? t.createdAt : 0;
+      let entry = junMap.get(jid);
+      if (!entry) {
+        entry = { jid, earliestCreatedAt: createdAt, tasks: [] };
+        junMap.set(jid, entry);
+      } else if (createdAt < entry.earliestCreatedAt) {
+        entry.earliestCreatedAt = createdAt;
+      }
+      entry.tasks.push(t);
+    }
+
+    const orderedJuns = [...junMap.values()].sort(
+      (a, b) => a.earliestCreatedAt - b.earliestCreatedAt || a.jid.localeCompare(b.jid),
+    );
+    const claimedAsterisms = new Set();
+
+    const countUnusedInAsterism = (ast) => {
+      let n = 0;
+      for (const s of ast.stars) {
+        if (!usedStarNames.has(s.name)) n++;
+      }
+      return n;
+    };
+
+    for (const jun of orderedJuns) {
+      jun.tasks.sort((a, b) => {
+        const seqA = Number.isFinite(a.chainSeq) ? a.chainSeq : Infinity;
+        const seqB = Number.isFinite(b.chainSeq) ? b.chainSeq : Infinity;
+        if (seqA !== seqB) return seqA - seqB;
+        const ca = Number.isFinite(a.createdAt) ? a.createdAt : 0;
+        const cb = Number.isFinite(b.createdAt) ? b.createdAt : 0;
+        if (ca !== cb) return ca - cb;
+        return a.id.localeCompare(b.id);
+      });
+
+      const startIdx = hashStarStr(`${gk}::jun::${jun.jid}`) % realm.asterisms.length;
+      let chosenAst = null;
+      // Pass 1: unclaimed asterism within this empire that still has real stars
+      for (let step = 0; step < realm.asterisms.length; step++) {
+        const ast = realm.asterisms[(startIdx + step) % realm.asterisms.length];
+        if (!claimedAsterisms.has(ast.id) && countUnusedInAsterism(ast) > 0) {
+          chosenAst = ast;
+          break;
+        }
+      }
+      // Pass 2: any asterism within this empire that still has unused real stars
+      if (!chosenAst) {
+        for (let step = 0; step < realm.asterisms.length; step++) {
+          const ast = realm.asterisms[(startIdx + step) % realm.asterisms.length];
+          if (countUnusedInAsterism(ast) > 0) {
+            chosenAst = ast;
+            break;
+          }
+        }
+      }
+      // Pass 3: realm real stars exhausted -> stay in hashed asterism and continue with authentic 增星
+      if (!chosenAst) {
+        chosenAst = realm.asterisms[startIdx];
+      }
+      claimedAsterisms.add(chosenAst.id);
+      byJunId.set(jun.jid, {
+        realmId: realm.id,
+        realmName: realm.name,
+        realmLatin: realm.latin,
+        asterismId: chosenAst.id,
+        asterismName: chosenAst.name,
+      });
+
+      for (const t of jun.tasks) {
+        const unused = chosenAst.stars.find((s) => !usedStarNames.has(s.name));
+        let starName;
+        let spectralClass;
+        if (unused) {
+          starName = unused.name;
+          spectralClass = SPECTRAL_BY_CODE[unused.spectral] || STAR_CLASSES[1];
+        } else {
+          const ov = nextOverflowName(chosenAst, `${gk}::${t.id}`);
+          starName = ov.starName;
+          spectralClass = ov.spectralClass;
+        }
+        usedStarNames.add(starName);
+        byTaskId.set(t.id, {
+          starName,
+          spectralClass,
+          realmId: realm.id,
+          realmName: realm.name,
+          realmLatin: realm.latin,
+          asterismId: chosenAst.id,
+          asterismName: chosenAst.name,
+        });
+      }
+    }
+  }
+
+  return {
+    byProvinceId,
+    byTaskId,
+    byJunId,
+    usedStarNames,
+  };
+}
+
 /**
  * Deterministic unsigned 32-bit FNV-1a hash (matches prototype star hashing).
  * @param {any} [str]
@@ -1462,7 +2152,6 @@ export function computeStarSectorZoomCamera(area, viewportWidth = 0, viewportHei
 // =========================================================================
 // 8. Rich Background Constellation & Named Bright Star Catalog (Per-Group Varied Sky)
 // =========================================================================
-const SPECTRAL_BY_CODE = Object.freeze(Object.fromEntries(STAR_CLASSES.map((sc) => [sc.code, sc])));
 
 /**
  * 26 authentic Western constellations & Chinese traditional asterisms (三垣/北斗/南斗/四象二十八宿).
@@ -2000,14 +2689,40 @@ export function buildGroupSkyConstellations(groupId = "", shapes = [], options =
     ? Math.max(0, Math.min(BRIGHT_NAMED_STARS.length, Math.floor(options.fieldStarCount)))
     : 12;
 
+  const excludedStarNames = new Set();
+  if (options?.excludeStarNames && typeof options.excludeStarNames[Symbol.iterator] === "function") {
+    for (const name of options.excludeStarNames) {
+      if (!name) continue;
+      const s = String(name);
+      excludedStarNames.add(s);
+      if (STAR_SYNONYM_MAP[s]) excludedStarNames.add(STAR_SYNONYM_MAP[s]);
+    }
+  }
+
+  const sortByLowOverlap = (pool) => {
+    if (!excludedStarNames.size) return pool;
+    return pool
+      .map((c, idx) => ({
+        c,
+        idx,
+        overlap: c.stars.reduce((acc, st) => acc + (excludedStarNames.has(st.name) ? 1 : 0), 0),
+      }))
+      .sort((a, b) => a.overlap - b.overlap || a.idx - b.idx)
+      .map((item) => item.c);
+  };
+
   // Balance Western constellations & Chinese asterisms while drawing uniquely per groupId
-  const westernPool = shuffleDeterministic(
-    STAR_CONSTELLATIONS.filter((c) => c.category === "western"),
-    rnd,
+  const westernPool = sortByLowOverlap(
+    shuffleDeterministic(
+      STAR_CONSTELLATIONS.filter((c) => c.category === "western"),
+      rnd,
+    ),
   );
-  const chinesePool = shuffleDeterministic(
-    STAR_CONSTELLATIONS.filter((c) => c.category === "chinese"),
-    rnd,
+  const chinesePool = sortByLowOverlap(
+    shuffleDeterministic(
+      STAR_CONSTELLATIONS.filter((c) => c.category === "chinese"),
+      rnd,
+    ),
   );
   const chineseTake = Math.min(chinesePool.length, Math.max(2, Math.round(totalCount * 0.36)));
   const westernTake = Math.min(westernPool.length, totalCount - chineseTake);
@@ -2124,7 +2839,7 @@ export function buildGroupSkyConstellations(groupId = "", shapes = [], options =
 
   // Standalone named bright field stars in open deep-space pockets (no duplicate star names)
   const fieldCandidates = shuffleDeterministic(
-    BRIGHT_NAMED_STARS.filter((st) => !usedStarNames.has(st.name)),
+    BRIGHT_NAMED_STARS.filter((st) => !usedStarNames.has(st.name) && !excludedStarNames.has(st.name)),
     rnd,
   );
   const fieldStars = [];
