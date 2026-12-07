@@ -758,16 +758,28 @@ test("GroupStarMap & shell integration static contracts: Vapor SFC, star-* defs,
   for (const id of [
     "star-neon",
     "star-tacGrid",
+    "star-hatch-marching",
     "star-glow-",
     "star-glow-cap-",
     "star-clip-zhou-",
     "star-clip-jun-",
     "star-arr-main",
+    "star-arr-attack",
     "star-arr-retry",
     "star-arr-relay",
     "starWorldRoot",
   ]) {
     assert.ok(starMap.includes(id), `GroupStarMap.vue namespaces SVG id ${id}`);
+  }
+  for (const cls of [
+    "star-marching-hatch",
+    "star-marching-frontier",
+    "star-marching-ring",
+    "star-marching-reticle",
+    "star-marching-badge",
+    "star-marching-bar-track",
+  ]) {
+    assert.ok(starMap.includes(cls), `GroupStarMap.vue implements attacking visual class ${cls}`);
   }
   assert.ok(!starMap.includes('id: "worldRoot"'), "does not collide with GroupTerritoryMap #worldRoot");
 
@@ -1051,6 +1063,7 @@ test(
               {
                 id: 'bot-doc', name: '星图文档', mine: false, tasks: [
                   { id: 'doc-1', text: '补充星图操作指南', status: 'queued', createdAt: 580, requester: { kind: 'employee', id: 'bot-dev', name: '星海研发' }, canControl: true },
+                  { id: 'doc-2', text: '外部接口联调等待', status: 'deferred', createdAt: 590, plan: [{ content: '提交联调工单', status: 'completed' }, { content: '等待外部接口回调', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
                 ],
               },
             ];
@@ -1138,7 +1151,7 @@ test(
             const midStorage = JSON.parse(localStorage.getItem('vega:group-map-cells:' + groupId) || '{}');
             check(!!midStorage['__sentinel__'], 'loading=true empty-members frame must NOT wipe localStorage cells on Star Map: ' + JSON.stringify(midStorage));
             releaseDelayedTasks();
-            await waitFor(() => document.querySelectorAll('.star-stage svg.star-world-svg .star-hit').length === 11, 50, 60);
+            await waitFor(() => document.querySelectorAll('.star-stage svg.star-world-svg .star-hit').length === 12, 50, 60);
             await settleReveal();
             const starStageD = document.querySelector('.star-stage');
             const starSvgD = starStageD.querySelector('svg.star-world-svg');
@@ -1267,7 +1280,7 @@ test(
           }
 
           check(!!starSvg && starSvg.querySelectorAll('.capital-star-hit').length === 4, 'all 4 bot capitals render on star map');
-          check(starSvg.querySelectorAll('.star-hit').length === 11, 'all 11 task star systems render on star map');
+          check(starSvg.querySelectorAll('.star-hit').length === 12, 'all 12 task star systems render on star map');
           // Verify rendered star names are globally unique & strictly conform to each empire's celestial realm + chain asterism
           const renderedCaps = [...starSvg.querySelectorAll('.capital-star-hit')];
           const renderedStars = [...starSvg.querySelectorAll('.star-hit')];
@@ -1277,13 +1290,30 @@ test(
             ...renderedCaps.map((el) => el.getAttribute('data-star-name')),
             ...renderedStars.map((el) => el.getAttribute('data-star-name')),
           ];
-          check(allRenderedNames.every(Boolean) && new Set(allRenderedNames).size === allRenderedNames.length, 'all 15 rendered star names (4 capitals + 11 tasks) are strictly unique: ' + allRenderedNames.join(', '));
+          check(allRenderedNames.every(Boolean) && new Set(allRenderedNames).size === allRenderedNames.length, 'all 16 rendered star names (4 capitals + 12 tasks) are strictly unique: ' + allRenderedNames.join(', '));
           const devChainAsts = new Set(['dev-1', 'dev-2', 'dev-3'].map((id) => starSvg.querySelector('[data-map-task-id="' + id + '"]')?.getAttribute('data-star-asterism')));
           check(devChainAsts.size === 1, '3-task chain ch-star shares one cohesive asterism: ' + JSON.stringify([...devChainAsts]));
           for (const id of ['dev-1', 'dev-2', 'dev-3', 'dev-4', 'dev-5']) {
             check(starSvg.querySelector('[data-map-task-id="' + id + '"]')?.getAttribute('data-star-realm') === capRealmByBot.get('bot-dev'), id + ' matches bot-dev celestial realm');
           }
-          check(starSvg.querySelectorAll('.star-cell').length === 15, 'all 15 territory cells render (4 capitals + 11 tasks)');
+          check(starSvg.querySelectorAll('.star-cell').length === 16, 'all 16 territory cells render (4 capitals + 12 tasks)');
+          // Attacking (marching) visual representation for BOTH running (dev-3, qa-3) AND deferred (doc-2) tasks!
+          check(starSvg.querySelectorAll('.star-cell.tile-marching').length === 3, 'all 3 running + deferred cells get tile-marching class');
+          check(starSvg.querySelectorAll('.star-marching-hatch').length === 3, 'all 3 attacking cells render diagonal tactical hatch overlay');
+          check(starSvg.querySelectorAll('.star-marching-frontier').length === 3, 'all 3 attacking cells render animated dashed frontier outline');
+          check(starSvg.querySelectorAll('.star-hit.is-marching').length === 3, 'all 3 running + deferred stars render is-marching state');
+          check(starSvg.querySelectorAll('.star-marching-ring').length === 6, 'all 3 attacking stars render dual pulsing radar rings');
+          check(starSvg.querySelectorAll('.star-marching-reticle').length === 3, 'all 3 attacking stars render rotating tactical target-lock reticle');
+          check(starSvg.querySelectorAll('.star-marching-badge').length === 3 && [...starSvg.querySelectorAll('.star-marching-badge')].every((el) => el.textContent.trim() === '攻'), 'all 3 attacking stars render 攻 assault emblem');
+          check(starSvg.querySelectorAll('.star-marching-bar-track').length === 3, 'all 3 attacking stars render progress bar track');
+          check(starSvg.querySelectorAll('.star-route.active.attack').length === 3, 'all 3 attacking routes use vivid attack styling');
+          check(starSvg.querySelectorAll('.star-fleet.attack').length === 3, 'all 3 attacking routes animate glowing assault fleet chevrons');
+          check(!!starSvg.querySelector('.star-hit[data-map-task-id="doc-2"].is-marching .star-marching-bar-fill'), 'deferred star doc-2 stays attacking with real plan progress fill');
+          check(!starSvg.querySelector('.star-hit[data-map-task-id="qa-3"] .star-marching-bar-fill'), 'running star qa-3 without plan shows clean empty track without fake fill');
+          check(starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:qa-3"]')?.textContent.includes('⚔ 进攻中'), 'running solo sector displays ⚔ 进攻中 badge');
+          check(starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:doc-2"]')?.textContent.includes('⚔ 等待外部'), 'deferred solo sector displays ⚔ 等待外部 badge');
+          check(getComputedStyle(starSvg.querySelector('.star-marching-frontier')).animationPlayState === 'running', 'attacking frontier outline animates live');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-marching-frontier')).opacity) > 0.7, 'attacking frontier outline stays visible in overview LOD');
           check(starSvg.querySelectorAll('.empire-ribbon').length === 4, 'all 4 empire glow ribbons render');
           check(starSvg.querySelectorAll('.star-constellation').length >= 6, 'background constellations render in deep space');
           check(starSvg.querySelectorAll('.star-field-named').length >= 8, 'named bright field stars render in deep space');
@@ -1421,7 +1451,9 @@ test(
           check(starStage.getAttribute('data-zoom-lod') === 'overview' && starStage.getAttribute('data-star-lod') === 'macro', 'zooming out enters overview/macro LOD: scale=' + parseTransform(worldRoot).scale + ' lod=' + starStage.getAttribute('data-star-lod'));
           check(parseFloat(getComputedStyle(starSvg.querySelector('.empire-watermark')).opacity) >= 0.95, 'macro LOD emphasizes empire watermarks');
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-chain')).opacity) >= 0.9, 'macro LOD keeps chain sector labels legible');
-          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-single')).opacity) < 0.6, 'macro LOD softens solo sector labels');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-single')).opacity) < 0.6, 'macro LOD softens quiet solo sector labels');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:qa-3"]')).opacity) >= 0.9, 'macro LOD keeps attacking solo sector labels crisp');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:doc-2"]')).opacity) >= 0.9, 'macro LOD keeps deferred attacking solo sector labels crisp');
           check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'macro LOD hides star labels');
           check(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity === '0', 'macro LOD hides route tags');
           assertCapitalPlatesVisible(starSvg, '4-bot macro LOD', { expectCompact: true, expectCounterScaled: true, checkZeroJunOverlap: true });
@@ -1744,8 +1776,8 @@ test(
             canControl: true,
           });
           state.revision++;
-          await waitFor(() => starSvg.querySelectorAll('.star-hit').length === 12, 20, 80);
-          check(starSvg.querySelectorAll('.star-hit').length === 12, 'live task addition adds a 12th star system');
+          await waitFor(() => starSvg.querySelectorAll('.star-hit').length === 13, 20, 80);
+          check(starSvg.querySelectorAll('.star-hit').length === 13, 'live task addition adds a 13th star system');
 
           // 14. Switching back to 疆域图 and returning to 星空图 works with zero SVG ID collisions & pauses inactive animations
           territoryBtn.click();

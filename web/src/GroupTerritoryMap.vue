@@ -739,6 +739,7 @@ const flatTasks = computed(() => {
         : String(lastProgress?.text || lastProgress?.content || "");
       const compactResult = String(task.result || "").replace(/\s+/g, " ").trim().slice(0, 120);
       const compactCompletion = String(task.completion || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      const mapState = mapStateOf(task.status);
       out.push({
         id: task.id,
         status: task.status,
@@ -763,12 +764,12 @@ const flatTasks = computed(() => {
         progress: latestProgressText ? [{ text: latestProgressText }] : null,
         canControl: Boolean(task.canControl),
         requester: task.requester && { id: task.requester.id, kind: task.requester.kind, name: task.requester.name },
-        progressBar: isRunningTask(task.status) ? planProgress(task.plan) : null,
+        progressBar: mapState === "marching" ? planProgress(task.plan) : null,
         provinceId: member.id,
         fullTitle,
         shortTitle: truncateVisualText(fullTitle, 11),
         intel: taskNote(task),
-        mapState: mapStateOf(task.status),
+        mapState,
       });
     }
   }
@@ -2831,7 +2832,7 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
     glyph.appendChild(svgNode("ellipse", { cx: 0, cy: 17, rx: 22, ry: 7, fill: "rgba(15,23,42,0.16)" }));
 
     if (st === "camped") {
-      // War tent (排队中 / 等待外部结果)
+      // War tent (排队中)
       glyph.appendChild(
         svgNode("path", {
           d: "M -18 14 L 0 -12 L 18 14 Z",
@@ -3224,7 +3225,12 @@ function renderWorld({ refit = false, deferCommit = false } = {}) {
         badgeStroke = "#fef3c7";
         badgeColor = "#111827";
       } else if (area.counts.marching > 0) {
-        badgeText = area.isChain ? `⚔ 进行中 · ${area.counts.total} 城` : "⚔ 执行中";
+        const allDeferred = area.tasks.every((t) => t.status === "deferred");
+        badgeText = area.isChain
+          ? `⚔ ${allDeferred ? "等待外部" : "进行中"} · ${area.counts.total} 城`
+          : allDeferred
+            ? "⚔ 等待外部"
+            : "⚔ 执行中";
         badgeBg = mode === "dark" ? "rgba(37, 99, 235, 0.92)" : "#2860e1";
         badgeStroke = mode === "dark" ? "#93c5fd" : "#dbeafe";
         badgeColor = "#ffffff";
@@ -4134,6 +4140,7 @@ onBeforeUnmount(() => {
         </label>
         <span class="legend-item">🏛 治所</span>
         <span class="legend-item">━━ 州界</span>
+        <span class="legend-item"><i class="dot info"></i>进攻中</span>
         <span class="legend-item"><i class="dot warn"></i>待处理</span>
         <span class="legend-item"><i class="dot relay"></i>跨州委派</span>
         <button v-if="totalEndedHidden" type="button" class="legend-link" @click="emit('open-search')">

@@ -301,6 +301,7 @@ const flatTasks = computed(() => {
       const fallback = assigned ? null : starMetaForNode(task.id, groupKey);
       const starName = assigned?.starName || fallback.starName;
       const spectralClass = assigned?.spectralClass || fallback.spectralClass;
+      const mapState = mapStateOf(task.status);
       out.push({
         id: task.id,
         status: task.status,
@@ -313,7 +314,7 @@ const flatTasks = computed(() => {
         edgeKind: task.edgeKind,
         canControl: Boolean(task.canControl),
         requester: task.requester && { id: task.requester.id, kind: task.requester.kind, name: task.requester.name },
-        progressBar: isRunningTask(task.status) ? planProgress(task.plan) : null,
+        progressBar: mapState === "marching" ? planProgress(task.plan) : null,
         plan: Array.isArray(task.plan)
           ? task.plan.map((s) => ({
               content: compactEdgeText(s?.content, 120),
@@ -340,7 +341,7 @@ const flatTasks = computed(() => {
         fullTitle,
         shortTitle: fullTitle.length > 13 ? fullTitle.slice(0, 12) + "…" : fullTitle,
         intel: taskNote(task),
-        mapState: mapStateOf(task.status),
+        mapState,
         starName,
         spectralClass,
         realmId: assigned?.realmId || "",
@@ -975,8 +976,12 @@ function syncFilterAndFocus() {
   for (const [taskId, entry] of renderIndex.taskCells.entries()) {
     const matched = matchesFilter(entry.task);
     matchById.set(taskId, matched);
-    entry.cellEl?.classList.toggle("dimmed", !matched);
-    entry.starEl?.classList.toggle("dimmed", !matched);
+    const dimmed = !matched;
+    entry.cellEl?.classList.toggle("dimmed", dimmed);
+    for (const ov of entry.overlays || []) {
+      ov.el.setAttribute("opacity", dimmed ? "0.14" : ov.normalOpacity);
+    }
+    entry.starEl?.classList.toggle("dimmed", dimmed);
   }
 
   for (const cap of renderIndex.capitals.values()) {
@@ -1445,6 +1450,26 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   tacGrid.appendChild(svgNode("circle", { cx: "0", cy: "0", r: "1.3", fill: "rgba(120,190,255,0.34)" }));
   defs.appendChild(tacGrid);
 
+  const hatchMarching = svgNode("pattern", {
+    id: "star-hatch-marching",
+    width: "12",
+    height: "12",
+    patternUnits: "userSpaceOnUse",
+    patternTransform: "rotate(-45)",
+  });
+  hatchMarching.appendChild(
+    svgNode("line", {
+      x1: "0",
+      y1: "0",
+      x2: "0",
+      y2: "12",
+      stroke: "#5ce1e6",
+      "stroke-width": "1.6",
+      "stroke-opacity": "0.3",
+    }),
+  );
+  defs.appendChild(hatchMarching);
+
   // Spectral star radial glows
   for (const sc of STAR_CLASSES) {
     const rg = svgNode("radialGradient", { id: `star-glow-${sc.code}` });
@@ -1495,6 +1520,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     defs.appendChild(m);
   };
   addArrow("star-arr-main", "#7ab0ff");
+  addArrow("star-arr-attack", "#5ce1e6");
   addArrow("star-arr-retry", "#f59e0b");
   addArrow("star-arr-relay", "#f472b6");
 
@@ -1733,6 +1759,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     const isChainCell = Boolean(junArea?.isChain);
     const jPal = junColors.get(jid) || { fill: "rgba(59, 130, 246, 0.16)", ribbon: "#3b82f6", stroke: "#7ab0ff", star: "#9cc8ff", label: "#cfe4ff" };
     const st = task.mapState;
+    const isAdvancing = st === "marching";
     const dimmed = !matchesFilter(task);
     const fillCol =
       st === "failed"
@@ -1748,7 +1775,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       fill: fillCol,
       stroke: fillCol,
       "stroke-width": "0.65",
-      class: `star-cell rv-cell ${isChainCell ? "is-chain" : "is-single"} ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "is-dormant" : ""}`,
+      class: `star-cell rv-cell ${isChainCell ? "is-chain" : "is-single"} ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "is-dormant" : ""} ${isAdvancing ? "tile-marching" : ""}`,
       style: `--d:${delayOf(shape.cx, shape.cy)}`,
       "data-hit-kind": "task-cell",
       "data-hit-id": task.id,
@@ -1758,7 +1785,33 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     if (!hoveredJuns.cells.has(jid)) hoveredJuns.cells.set(jid, []);
     hoveredJuns.cells.get(jid).push(cellEl);
     cellLayer.appendChild(cellEl);
-    renderIndex.taskCells.set(task.id, { task, cellEl, starEl: null });
+
+    const overlays = [];
+    if (isAdvancing) {
+      const hatchEl = svgNode("path", {
+        d: shape.d,
+        fill: "url(#star-hatch-marching)",
+        class: "star-marching-hatch",
+        "pointer-events": "none",
+        opacity: dimmed ? "0.14" : "1",
+      });
+      cellLayer.appendChild(hatchEl);
+      overlays.push({ el: hatchEl, normalOpacity: "1" });
+      const frontierEl = svgNode("path", {
+        d: shape.d,
+        fill: "none",
+        class: "star-marching-frontier",
+        stroke: "#5ce1e6",
+        "stroke-width": "2.1",
+        "stroke-dasharray": "7 5",
+        "stroke-linejoin": "round",
+        "pointer-events": "none",
+        opacity: dimmed ? "0.14" : "0.9",
+      });
+      cellLayer.appendChild(frontierEl);
+      overlays.push({ el: frontierEl, normalOpacity: "0.9" });
+    }
+    renderIndex.taskCells.set(task.id, { task, cellEl, overlays, starEl: null });
   }
   root.appendChild(cellLayer);
 
@@ -1909,14 +1962,24 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   }
 
   for (const r of routeList) {
+    const targetTask = taskById.get(r.toId);
+    const parentTask = taskById.get(r.fromId);
+    const targetState = targetTask?.mapState || "";
     const isRetry = r.kind === "retry";
     const isRelay = r.isRelay;
+    const isBeaconRoute = !isRelay && (isRetry || targetState === "beacon");
+    const isAttackRoute = !isRelay && !isBeaconRoute && (r.kind === "attack" || (r.active && targetState === "marching"));
     const jPal = junColors.get(r.junId);
     const empPal = empPalById.get(r.provinceId);
-    const stroke = isRelay ? "var(--star-relay)" : isRetry ? "#f59e0b" : jPal?.stroke || empPal?.border || "#7ab0ff";
+    const stroke = isRelay
+      ? "var(--star-relay)"
+      : isBeaconRoute
+        ? "#f59e0b"
+        : isAttackRoute
+          ? "var(--star-accent)"
+          : jPal?.stroke || empPal?.border || "#7ab0ff";
     let dimmed = false;
     if (isRelay) {
-      const targetTask = taskById.get(r.toId);
       dimmed = chainDimmed || (targetTask ? !matchesFilter(targetTask) : false);
     } else {
       dimmed = r.taskIds.length > 0 && r.taskIds.every((id) => !matchesFilter(taskById.get(id)));
@@ -1933,20 +1996,35 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
 
     const mainEl = svgNode("path", {
       d: r.d,
-      class: `star-route rv-soft ${isRelay ? "relay" : r.active ? "active" : ""} ${isRetry ? "retry" : ""} ${dimmed ? "dimmed" : ""}`,
+      class: `star-route rv-soft ${isRelay ? "relay" : r.active ? "active" : ""} ${isAttackRoute ? "attack" : ""} ${isRetry ? "retry" : ""} ${dimmed ? "dimmed" : ""}`,
       stroke,
-      "marker-end": isRelay ? "url(#star-arr-relay)" : isRetry ? "url(#star-arr-retry)" : "url(#star-arr-main)",
+      "marker-end": isRelay
+        ? "url(#star-arr-relay)"
+        : isBeaconRoute
+          ? "url(#star-arr-retry)"
+          : isAttackRoute
+            ? "url(#star-arr-attack)"
+            : "url(#star-arr-main)",
     });
     routeLayer.appendChild(mainEl);
 
     // Moving fleet chevron along active routes
     let fleetEl = null;
     if (r.active) {
-      fleetEl = svgNode("g", { class: "star-fleet", ...(dimmed ? { display: "none" } : {}) });
-      fleetEl.appendChild(svgNode("path", { d: "M-5 -3.6L5 0 -5 3.6 -2.4 0Z", fill: stroke }));
+      fleetEl = svgNode("g", {
+        class: `star-fleet ${isAttackRoute ? "attack" : ""}`,
+        ...(dimmed ? { display: "none" } : {}),
+      });
+      fleetEl.appendChild(
+        svgNode("path", {
+          d: isAttackRoute ? "M-6.4 -4.2L6.4 0 -6.4 4.2 -3 0Z" : "M-5 -3.6L5 0 -5 3.6 -2.4 0Z",
+          fill: isAttackRoute ? "#e0fcff" : stroke,
+          ...(isAttackRoute ? { stroke: "#5ce1e6", "stroke-width": "1.1", "stroke-linejoin": "round" } : {}),
+        }),
+      );
       fleetEl.appendChild(
         svgNode("animateMotion", {
-          dur: isRelay ? "3.2s" : "2.6s",
+          dur: isRelay ? "3.2s" : isAttackRoute ? "2.2s" : "2.6s",
           repeatCount: "indefinite",
           path: r.d,
           rotate: "auto",
@@ -1955,8 +2033,6 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       routeLayer.appendChild(fleetEl);
     }
 
-    const targetTask = taskById.get(r.toId);
-    const parentTask = taskById.get(r.fromId);
     const label = r.label || mapEdgeLabel(r.kind, { task: targetTask, parentTask });
     const units = measureVisualUnits(label);
     const pw = Math.max(30, Math.min(82, Math.ceil(units * 9.2 + 12)));
@@ -2037,10 +2113,15 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
         badgeStroke = "#fde68a";
         badgeColor = "#1a1005";
       } else if (area.counts.marching > 0) {
-        badgeText = area.isChain ? `跃 进行中 · ${area.counts.total} 星系` : "跃 执行中";
-        badgeBg = "rgba(14, 116, 144, 0.9)";
-        badgeStroke = "#5ce1e6";
-        badgeColor = "#ecfeff";
+        const allDeferred = area.tasks.every((t) => t.status === "deferred");
+        badgeText = area.isChain
+          ? `⚔ ${allDeferred ? "等待外部" : "进攻中"} · ${area.counts.total} 星系`
+          : allDeferred
+            ? "⚔ 等待外部"
+            : "⚔ 进攻中";
+        badgeBg = "rgba(8, 145, 178, 0.95)";
+        badgeStroke = "#67e8f9";
+        badgeColor = "#f0fdfa";
       } else if (st === "failed") {
         badgeText = area.isChain ? `! 受挫 · ${area.counts.total} 星系` : "! 受挫";
         badgeBg = "#dc2626";
@@ -2481,7 +2562,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     const isUrgent = st === "beacon" || st === "marching";
     const g = svgNode("g", {
       transform: `translate(${pos.cx.toFixed(1)}, ${pos.cy.toFixed(1)})`,
-      class: `star-hit ${dimmed ? "dimmed" : ""} ${isDormant ? "is-dormant" : ""} ${isUrgent ? "is-urgent" : ""}`,
+      class: `star-hit ${dimmed ? "dimmed" : ""} ${isDormant ? "is-dormant" : ""} ${isUrgent ? "is-urgent" : ""} ${st === "marching" ? "is-marching" : ""}`,
       "data-map-task-id": task.id,
       "data-hit-kind": "star-hit",
       "data-star-name": task.starName,
@@ -2503,9 +2584,12 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     }
 
     // Spectral star glow & core
-    const glowR = st === "camped" || isDormant ? 16 : 26;
+    const glowR = st === "marching" ? 28 : st === "camped" || isDormant ? 16 : 26;
     const glowOp = st === "camped" ? "0.45" : isDormant ? "0.34" : "1";
     glyph.appendChild(svgNode("circle", { r: glowR, fill: `url(#star-glow-${sc.code})`, opacity: glowOp }));
+    if (st === "marching") {
+      glyph.appendChild(svgNode("circle", { r: "22", fill: "rgba(92, 225, 230, 0.14)" }));
+    }
 
     if (st === "camped") {
       glyph.appendChild(
@@ -2535,8 +2619,8 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
         svgNode("circle", {
           r: isRoot ? "5.6" : "4.6",
           fill: sc.body,
-          stroke: st === "failed" ? "#f87171" : jPal.stroke,
-          "stroke-width": "1.45",
+          stroke: st === "failed" ? "#f87171" : st === "marching" ? "var(--star-accent)" : jPal.stroke,
+          "stroke-width": st === "marching" ? "1.8" : "1.45",
         }),
       );
     }
@@ -2572,10 +2656,61 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       badge.appendChild(svgNode("text", { y: "3.4", "text-anchor": "middle", "font-size": "10", "font-weight": "800", fill: "#1a1005" }, "!"));
       glyph.appendChild(badge);
     } else if (st === "marching") {
-      glyph.appendChild(svgNode("circle", { r: "14", fill: "none", stroke: "var(--star-accent)", "stroke-width": "1.5", "stroke-dasharray": "4 3", class: "star-orbit" }));
-      const badge = svgNode("g", { transform: "translate(13 -13)" });
-      badge.appendChild(svgNode("circle", { r: "7.4", fill: "var(--star-accent)", stroke: "#04121a", "stroke-width": "1" }));
-      badge.appendChild(svgNode("text", { y: "3.2", "text-anchor": "middle", "font-size": "9", "font-weight": "800", fill: "#04121a" }, "跃"));
+      // Active assault / conquest lock-on: dual pulsing radar waves + rotating tactical reticle + "攻" emblem
+      glyph.appendChild(
+        svgNode("circle", {
+          r: "16",
+          fill: "none",
+          stroke: "var(--star-accent)",
+          "stroke-width": "2.1",
+          class: "star-marching-ring star-pulse-ring",
+        }),
+      );
+      glyph.appendChild(
+        svgNode("circle", {
+          r: "16",
+          fill: "none",
+          stroke: "var(--star-accent)",
+          "stroke-width": "1.2",
+          class: "star-marching-ring star-pulse-ring",
+          style: "animation-delay:.95s",
+        }),
+      );
+      const reticle = svgNode("g", { class: "star-marching-reticle star-orbit" });
+      reticle.appendChild(
+        svgNode("circle", {
+          r: "14.5",
+          fill: "none",
+          stroke: "var(--star-accent)",
+          "stroke-width": "1.6",
+          "stroke-dasharray": "5 3.5",
+        }),
+      );
+      reticle.appendChild(
+        svgNode("path", {
+          d: "M 0 -18.5 L 0 -12.5 M 0 12.5 L 0 18.5 M -18.5 0 L -12.5 0 M 12.5 0 L 18.5 0",
+          stroke: "var(--star-accent)",
+          "stroke-width": "1.6",
+          "stroke-linecap": "round",
+        }),
+      );
+      glyph.appendChild(reticle);
+      const badge = svgNode("g", { transform: "translate(14 -14)", class: "star-marching-badge" });
+      badge.appendChild(
+        svgNode("circle", {
+          r: "8",
+          fill: "#0284c7",
+          stroke: "#e0f2fe",
+          "stroke-width": "1.4",
+        }),
+      );
+      badge.appendChild(
+        svgNode(
+          "text",
+          { y: "3.2", "text-anchor": "middle", "font-size": "9.2", "font-weight": "800", fill: "#ffffff" },
+          "攻",
+        ),
+      );
       glyph.appendChild(badge);
     } else if (st === "failed") {
       glyph.appendChild(svgNode("circle", { r: "13", fill: "none", stroke: "#ef4444", "stroke-width": "1.4", "stroke-dasharray": "3 2.5" }));
@@ -2648,11 +2783,35 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       ),
     );
 
-    // Progress bar for actively running tasks
+    // Progress bar for actively attacking / deferred tasks
     if (st === "marching") {
-      const pct = task.progressBar ? Math.min(100, Math.max(12, task.progressBar.percent)) : 28;
-      starLabelWrap.appendChild(svgNode("rect", { x: "-30", y: "45", width: "60", height: "3.4", rx: "1.7", fill: "rgba(120,170,220,0.25)" }));
-      starLabelWrap.appendChild(svgNode("rect", { x: "-30", y: "45", width: ((60 * pct) / 100).toFixed(1), height: "3.4", rx: "1.7", fill: "var(--star-accent)" }));
+      starLabelWrap.appendChild(
+        svgNode("rect", {
+          x: "-32",
+          y: "45",
+          width: "64",
+          height: "4",
+          rx: "2",
+          class: "star-marching-bar-track",
+          fill: "rgba(92, 225, 230, 0.22)",
+          stroke: "rgba(92, 225, 230, 0.45)",
+          "stroke-width": "0.6",
+        }),
+      );
+      const pct = task.progressBar ? Math.min(100, Math.max(0, task.progressBar.percent)) : 0;
+      if (pct > 0) {
+        starLabelWrap.appendChild(
+          svgNode("rect", {
+            x: "-32",
+            y: "45",
+            width: ((64 * pct) / 100).toFixed(1),
+            height: "4",
+            rx: "2",
+            class: "star-marching-bar-fill",
+            fill: "var(--star-accent)",
+          }),
+        );
+      }
     }
 
     // Urgent warning brief pill for waiting/approval stars
@@ -2704,9 +2863,10 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     const isMutedState = st === "sealed" || st === "cancelled" || st === "stopped";
     const textFill = isMutedState ? "#cbd5e1" : jPal.label;
 
+    const isUrgentArea = st === "marching" || st === "beacon";
     const g = svgNode("g", {
       transform: `translate(${area.cx.toFixed(1)}, ${area.cy.toFixed(1)})`,
-      class: `star-jun-label ${!anyMatch ? "dimmed" : ""} ${area.isChain ? "is-chain" : "is-single"}`,
+      class: `star-jun-label ${!anyMatch ? "dimmed" : ""} ${area.isChain ? "is-chain" : "is-single"} ${isUrgentArea ? "is-urgent" : ""}`,
       "data-map-jun-id": jid,
       "data-hit-kind": "jun-label",
       ...(area.chainId ? { "data-map-chain-id": area.chainId } : {}),
@@ -3616,6 +3776,7 @@ onBeforeUnmount(() => {
         <span class="star-legend-item"><i class="lg-line"></i>帝国疆域</span>
         <span class="star-legend-item"><i class="lg-line thin"></i>超空间航道</span>
         <span class="star-legend-item"><i class="lg-line dash"></i>跨星域委派</span>
+        <span class="star-legend-item"><i class="star-dot info"></i>进攻中</span>
         <span class="star-legend-item"><i class="star-dot warn"></i>待处理</span>
         <button v-if="totalEndedHidden" type="button" class="star-legend-link" @click="emit('open-search')">
           另有 {{ totalEndedHidden }} 星系已归档
@@ -4663,6 +4824,9 @@ onBeforeUnmount(() => {
 .star-stage[data-star-lod="macro"] :deep(.star-jun-label.is-single) {
   opacity: 0.42;
 }
+.star-stage[data-star-lod="macro"] :deep(.star-jun-label.is-single.is-urgent:not(.dimmed)) {
+  opacity: 0.96;
+}
 .star-stage[data-star-lod="macro"] :deep(.capital-plate-wrap) {
   opacity: 0.94;
   pointer-events: auto;
@@ -4814,6 +4978,13 @@ onBeforeUnmount(() => {
     stroke-dasharray: 9 6;
     animation: sm-flow 1.3s steps(24, end) infinite;
   }
+  .star-stage :deep(.star-route.active.attack) {
+    stroke-width: 2.5;
+    animation-duration: 1.15s;
+  }
+  .star-stage :deep(.star-marching-frontier) {
+    animation: sm-frontier-march 1.4s steps(20, end) infinite;
+  }
   .star-stage :deep(.star-route.relay) {
     stroke-dasharray: 7 5;
     stroke-width: 2.1;
@@ -4875,6 +5046,10 @@ onBeforeUnmount(() => {
 
 @keyframes sm-flow {
   from { stroke-dashoffset: 30; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes sm-frontier-march {
+  from { stroke-dashoffset: 24; }
   to { stroke-dashoffset: 0; }
 }
 @keyframes sm-ring {
