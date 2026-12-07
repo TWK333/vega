@@ -1689,6 +1689,9 @@ button.member-name:hover { text-decoration: underline; }
 .danger-text { color: var(--danger); }
 fieldset { display: grid; gap: 4px; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-md); }
 legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
+@media (min-width: 1100px) {
+  .group-body:has(.group-panel) > :deep(.group-work:not(.fullscreen)) { max-width: calc(100% - 620px); }
+}
 @media (max-width: 1099px) {
   .group-panel { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; box-shadow: var(--sh-lg, 0 8px 30px rgba(0,0,0,.15)); }
   .group-workspace { position: relative; }

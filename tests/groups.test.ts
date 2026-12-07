@@ -803,3 +803,30 @@ test("旁白: greetings go to a member; every judgement is recorded; a reply wit
     assert(route.includes('kind: "narrator"') && readFileSync("web/src/DebugSessions.vue", "utf8").includes('narrator: "旁白"'), "调试会话 lists the 旁白 session");
   } finally { await close(); }
 });
+
+test("group members drawer scoped CSS never narrows .group-body when .group-panel opens", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { compileStyle } = await import("vue/compiler-sfc");
+  for (const file of ["web/src/GroupWork.vue", "web/src/GroupChat.vue"]) {
+    const sfc = await readFile(file, "utf8");
+    const source = sfc.match(/<style scoped>([\s\S]*?)<\/style>/)?.[1] || "";
+    const compiled = compileStyle({ source, filename: file, id: "data-v-grp", scoped: true });
+    assert.deepEqual(compiled.errors, [], `${file} scoped CSS compiles cleanly`);
+    assert.doesNotMatch(
+      compiled.code,
+      /\.group-body(?:\[[^\]]+\])?:has\(\.group-panel\)\s*\{[^}]*max-width/,
+      `${file} must not apply max-width directly to .group-body when .group-panel is open`,
+    );
+  }
+  const chatCompiled = compileStyle({
+    source: (await readFile("web/src/GroupChat.vue", "utf8")).match(/<style scoped>([\s\S]*?)<\/style>/)![1],
+    filename: "web/src/GroupChat.vue",
+    id: "data-v-grp",
+    scoped: true,
+  }).code;
+  assert.match(
+    chatCompiled,
+    /\.group-body\[data-v-grp\]:has\(\.group-panel\)\s*>\s*\.group-work:not\(\.fullscreen\)\s*\{\s*max-width:\s*calc\(100%\s*-\s*620px\)/,
+    "width cap only targets .group-work child, never .group-body itself",
+  );
+});
