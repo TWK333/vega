@@ -129,18 +129,164 @@ const OFFICE_FALLBACK_LINES = Object.freeze({
 });
 
 // Hoisted static render tables (zero per-frame array/object allocations!)
-const DEFAULT_DESK_DECOR = Object.freeze({ mugCol: "#ffffff", noteCol: "#fde68a", hasMiniCactus: false });
+const DEFAULT_DESK_DECOR = Object.freeze({
+  mugCol: "#ffffff",
+  noteCol: "#fde68a",
+  bezelNoteCol: "#fde68a",
+  hasBezelNote: false,
+  hasPenCup: false,
+  plantKind: 0,
+  sidePropKind: -1,
+  hasTote: false,
+  toteOnLeft: true,
+  useKanban: false,
+});
 const DESK_CODE_LINES = Object.freeze([
   ["#60a5fa", 9], ["#34d399", 13], ["#c084fc", 7],
   ["#fbbf24", 12], ["#60a5fa", 14], ["#f472b6", 10],
 ]);
 const DESK_CHART_BARS = Object.freeze([3, 6, 4, 8, 5]);
+const DESK_KANBAN_COLS = Object.freeze([
+  ["#fbbf24", "#f472b6"],
+  ["#60a5fa", "#a78bfa", "#38bdf8"],
+  ["#34d399", "#34d399"],
+]);
 const BOKEH_COLS = Object.freeze(["#fbbf24", "#38bdf8", "#f472b6"]);
 const GUIDE_LINE_DASH = Object.freeze([4, 3]);
 const EMPTY_LINE_DASH = Object.freeze([]);
 const BUBBLE_OFFSET_X = Object.freeze([0, 0, 36, -36, 0, 56, -56]);
 const BUBBLE_OFFSET_Y_MULT = Object.freeze([0, -1, 0, 0, -2, -1, -1]);
 const BUBBLE_OFFSET_Y_PAD = Object.freeze([0, -8, -8, -8, -16, -8, -8]);
+
+// Per-theme Unpacking/Stardew interior craft palette:
+// guarantees clean 4-tier floor hierarchy (0 terrazzo speckles, relative luminance delta >= 0.14
+// between wood floorboards and matte limestone pantry tile across all 4 themes!)
+const THEME_CRAFT_PIXEL = Object.freeze({
+  nordic: Object.freeze({
+    woodBase: "#d8c29e",
+    woodAlt: "#cfba95",
+    woodHi: "#e2cea9",
+    woodMid: "#d4be9a",
+    woodLine: "#b79e78",
+    woodGrainHi: "#e7d5b5",
+    woodGrainLo: "#c3aa83",
+    pantryBase: "#f4f1ea",
+    pantryAlt: "#ebe6dc",
+    pantryGrout: "#d3cabd",
+    quartzTop: "#f7f5f0",
+    quartzVein: "#e4dfd6",
+    quartzEdge: "#dad3c7",
+    rugBase: "#4f6d6a",
+    rugInner: "#ebe4d6",
+    rugOuterBorder: "#3b5351",
+    rugInnerBorder: "#c87a56",
+    rugStripe: "#dcd2bf",
+    rugFringe: "#f6f2e8",
+    meetRugBase: "#cfd5d8",
+    meetRugInner: "#e7eaec",
+    meetRugBorder: "#96a6b2",
+    pillowC: "#e5b869",
+    baseboard: "#c4ab86",
+    baseboardHi: "#dbc6a4",
+    sillTop: "#dfcaa6",
+    sillFront: "#be9f76",
+    feltMat: "#4d5563",
+  }),
+  kyoto: Object.freeze({
+    woodBase: "#cfb68a",
+    woodAlt: "#c6ac7f",
+    woodHi: "#dabf96",
+    woodMid: "#cbb185",
+    woodLine: "#aa9066",
+    woodGrainHi: "#e1caa2",
+    woodGrainLo: "#b89d72",
+    pantryBase: "#eff3e9",
+    pantryAlt: "#e4ebdc",
+    pantryGrout: "#c2cfb6",
+    quartzTop: "#f4f6ef",
+    quartzVein: "#dde4d6",
+    quartzEdge: "#cfd8c7",
+    rugBase: "#4c6852",
+    rugInner: "#ece7d8",
+    rugOuterBorder: "#374f3d",
+    rugInnerBorder: "#c48a46",
+    rugStripe: "#dcd5c1",
+    rugFringe: "#f5f1e4",
+    meetRugBase: "#c3cfb9",
+    meetRugInner: "#dfe7d6",
+    meetRugBorder: "#7d9874",
+    pillowC: "#b45d48",
+    baseboard: "#a6895e",
+    baseboardHi: "#c7ac82",
+    sillTop: "#cfb282",
+    sillFront: "#a18254",
+    feltMat: "#485249",
+  }),
+  loft: Object.freeze({
+    woodBase: "#c2bab0",
+    woodAlt: "#b9b1a6",
+    woodHi: "#cdc5bb",
+    woodMid: "#bdb5ab",
+    woodLine: "#9f968b",
+    woodGrainHi: "#d4cdc3",
+    woodGrainLo: "#aca398",
+    pantryBase: "#f0ede7",
+    pantryAlt: "#e6e1d9",
+    pantryGrout: "#cac3b8",
+    quartzTop: "#f5f3ef",
+    quartzVein: "#e0dcd5",
+    quartzEdge: "#d2cdc4",
+    rugBase: "#445468",
+    rugInner: "#e6e0d6",
+    rugOuterBorder: "#313e4e",
+    rugInnerBorder: "#c47144",
+    rugStripe: "#d4ccc0",
+    rugFringe: "#f2eee6",
+    meetRugBase: "#c2c9d2",
+    meetRugInner: "#dce1e8",
+    meetRugBorder: "#7a8899",
+    pillowC: "#d4a65a",
+    baseboard: "#8f857b",
+    baseboardHi: "#b0a69c",
+    sillTop: "#b8a796",
+    sillFront: "#8a7968",
+    feltMat: "#3c434f",
+  }),
+  coastal: Object.freeze({
+    woodBase: "#d8c9b0",
+    woodAlt: "#cfc0a6",
+    woodHi: "#e2d4bc",
+    woodMid: "#d4c5ab",
+    woodLine: "#b7a68a",
+    woodGrainHi: "#e8dcc6",
+    woodGrainLo: "#c3b296",
+    pantryBase: "#f5f9fc",
+    pantryAlt: "#e9f1f7",
+    pantryGrout: "#c4d5e3",
+    quartzTop: "#f8fbfd",
+    quartzVein: "#dfeaf2",
+    quartzEdge: "#cddbe6",
+    rugBase: "#3f6a84",
+    rugInner: "#eef3f7",
+    rugOuterBorder: "#2d4f64",
+    rugInnerBorder: "#dc8268",
+    rugStripe: "#d6e2eb",
+    rugFringe: "#f7fafc",
+    meetRugBase: "#c4d8e4",
+    meetRugInner: "#e3eef4",
+    meetRugBorder: "#749fb8",
+    pillowC: "#5c9ead",
+    baseboard: "#c4b49a",
+    baseboardHi: "#ded0b9",
+    sillTop: "#e0d3bc",
+    sillFront: "#b8a68a",
+    feltMat: "#485868",
+  }),
+});
+
+function getThemeCraftPixel(themeId) {
+  return THEME_CRAFT_PIXEL[themeId] || THEME_CRAFT_PIXEL.nordic;
+}
 
 // Pooled Y-sort entity kinds (zero closures allocated per frame!)
 const RK_GLASS_NORTH = 1;
@@ -163,6 +309,7 @@ const RK_POUF = 17;
 const RK_FLOOR_LAMP = 18;
 const RK_PLANT = 19;
 const RK_ACTOR = 20;
+const RK_EXTRA_PROP = 21;
 
 const CONFETTI_COLORS = [
   "#fbbf24",
@@ -424,22 +571,228 @@ function makeOffscreenCanvas(w, h) {
   };
 }
 
-function createPixelBuffer(w, h) {
-  const c = makeOffscreenCanvas(w, h);
-  const g = c.getContext("2d") || createNoopCtx(w, h);
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x11223344]).buffer)[0] === 0x44;
+const MAX_PACKED_COLOR_CACHE = 512;
+const packedColorCache = new Map();
+let outlineMarkScratch = new Uint8Array(4096);
+
+function getOutlineMarkScratch(size) {
+  if (outlineMarkScratch.length < size) {
+    outlineMarkScratch = new Uint8Array(size);
+  } else {
+    outlineMarkScratch.fill(0, 0, size);
+  }
+  return outlineMarkScratch;
+}
+
+function packHexColor(col) {
+  const key = typeof col === "string" ? col : "";
+  const cached = packedColorCache.get(key);
+  if (cached !== undefined) return cached;
+  let r = 120;
+  let g = 140;
+  let b = 180;
+  if (key.length === 7 && key.charCodeAt(0) === 35) {
+    const n = parseInt(key.slice(1), 16);
+    if (Number.isFinite(n)) {
+      r = (n >> 16) & 255;
+      g = (n >> 8) & 255;
+      b = n & 255;
+    }
+  } else if (key.length === 4 && key.charCodeAt(0) === 35) {
+    const n = parseInt(key.slice(1), 16);
+    if (Number.isFinite(n)) {
+      r = ((n >> 8) & 15) * 17;
+      g = ((n >> 4) & 15) * 17;
+      b = (n & 15) * 17;
+    }
+  }
+  const packed = IS_LITTLE_ENDIAN
+    ? ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0
+    : ((r << 24) | (g << 16) | (b << 8) | 255) >>> 0;
+  if (packedColorCache.size >= MAX_PACKED_COLOR_CACHE) {
+    const oldest = packedColorCache.keys().next().value;
+    if (oldest !== undefined) packedColorCache.delete(oldest);
+  }
+  packedColorCache.set(key, packed);
+  return packed;
+}
+
+function releaseCanvas(c) {
+  if (!c) return;
+  try {
+    c.width = 0;
+    c.height = 0;
+  } catch {
+    // Ignore read-only headless mock canvases
+  }
+}
+
+function createPixelBuffer(w, h, targetCanvas = null, targetCtx = null, offsetX = 0, offsetY = 0) {
+  const c = targetCanvas || makeOffscreenCanvas(w, h);
+  const g = targetCtx || c.getContext("2d") || createNoopCtx(w, h);
   g.imageSmoothingEnabled = false;
+  const ox = offsetX | 0;
+  const oy = offsetY | 0;
+  const size = Math.max(0, (w | 0) * (h | 0));
+  const img =
+    size > 0 && typeof g.createImageData === "function" && typeof g.putImageData === "function"
+      ? g.createImageData(w, h)
+      : null;
+  const useImageData = Boolean(
+    img && img.data && img.data.length === size * 4 && (img.data.byteOffset & 3) === 0,
+  );
+
+  if (useImageData) {
+    const u32 = new Uint32Array(img.data.buffer, img.data.byteOffset, size);
+    let dirty = false;
+
+    const fillBox = (x, y, rw, rh, packed) => {
+      let x0 = x | 0;
+      let y0 = y | 0;
+      let x1 = x0 + (rw | 0);
+      let y1 = y0 + (rh | 0);
+      if (x1 < x0) { const t = x0; x0 = x1; x1 = t; }
+      if (y1 < y0) { const t = y0; y0 = y1; y1 = t; }
+      if (x0 < 0) x0 = 0;
+      if (y0 < 0) y0 = 0;
+      if (x1 > w) x1 = w;
+      if (y1 > h) y1 = h;
+      if (x0 >= x1 || y0 >= y1) return;
+      for (let py = y0; py < y1; py++) {
+        const row = py * w;
+        for (let px = x0; px < x1; px++) u32[row + px] = packed;
+      }
+      dirty = true;
+    };
+
+    return {
+      get canvas() {
+        if (dirty) {
+          g.putImageData(img, ox, oy);
+          dirty = false;
+        }
+        return c;
+      },
+      ctx: g,
+      w,
+      h,
+      px(x, y, col) {
+        const ix = x | 0;
+        const iy = y | 0;
+        if (ix < 0 || ix >= w || iy < 0 || iy >= h) return;
+        u32[iy * w + ix] = packHexColor(col);
+        dirty = true;
+      },
+      rect(x, y, rw, rh, col) {
+        fillBox(x, y, rw, rh, packHexColor(col));
+      },
+      roundRect(x, y, rw, rh, col) {
+        x |= 0;
+        y |= 0;
+        rw |= 0;
+        rh |= 0;
+        const packed = packHexColor(col);
+        if (rw <= 2 || rh <= 2) {
+          fillBox(x, y, rw, rh, packed);
+          return;
+        }
+        fillBox(x + 1, y, rw - 2, rh, packed);
+        fillBox(x, y + 1, rw, rh - 2, packed);
+      },
+      oval(cx, cy, rx, ry, col) {
+        const packed = packHexColor(col);
+        const x0 = Math.max(0, Math.floor(cx - rx));
+        const x1 = Math.min(w - 1, Math.ceil(cx + rx));
+        const y0 = Math.max(0, Math.floor(cy - ry));
+        const y1 = Math.min(h - 1, Math.ceil(cy + ry));
+        for (let py = y0; py <= y1; py++) {
+          const dy = (py + 0.5 - cy) / ry;
+          const dy2 = dy * dy;
+          if (dy2 > 1.0) continue;
+          let runStart = -1;
+          let runEnd = -1;
+          for (let px = x0; px <= x1; px++) {
+            const dx = (px + 0.5 - cx) / rx;
+            if (dx * dx + dy2 <= 1.0) {
+              if (runStart < 0) runStart = px;
+              runEnd = px;
+            } else if (runStart >= 0) {
+              break;
+            }
+          }
+          if (runStart >= 0) {
+            const row = py * w;
+            for (let px = runStart; px <= runEnd; px++) u32[row + px] = packed;
+            dirty = true;
+          }
+        }
+      },
+      outline(inkCol = DEFAULT_INK) {
+        const mark = getOutlineMarkScratch(size);
+        for (let y = 0; y < h; y++) {
+          const row = y * w;
+          for (let x = 0; x < w; x++) {
+            const idx = row + x;
+            if (u32[idx] !== 0) continue;
+            if (
+              (x > 0 && u32[idx - 1] !== 0) ||
+              (x < w - 1 && u32[idx + 1] !== 0) ||
+              (y > 0 && u32[idx - w] !== 0) ||
+              (y < h - 1 && u32[idx + w] !== 0)
+            ) {
+              mark[idx] = 1;
+            }
+          }
+        }
+        const packedInk = packHexColor(inkCol);
+        for (let i = 0; i < size; i++) {
+          if (mark[i]) {
+            u32[i] = packedInk;
+            dirty = true;
+          }
+        }
+      },
+    };
+  }
+
+  // Headless / fillRect-only fallback: pure JS alpha mask (zero getImageData!) + clipped horizontal-span fills
+  const alpha = new Uint8Array(size);
+  const fillClamped = (x, y, rw, rh) => {
+    let x0 = x | 0;
+    let y0 = y | 0;
+    let x1 = x0 + (rw | 0);
+    let y1 = y0 + (rh | 0);
+    if (x1 < x0) { const t = x0; x0 = x1; x1 = t; }
+    if (y1 < y0) { const t = y0; y0 = y1; y1 = t; }
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    if (x0 >= x1 || y0 >= y1) return;
+    g.fillRect(ox + x0, oy + y0, x1 - x0, y1 - y0);
+    for (let py = y0; py < y1; py++) {
+      const row = py * w;
+      for (let px = x0; px < x1; px++) alpha[row + px] = 1;
+    }
+  };
+
   return {
     canvas: c,
     ctx: g,
     w,
     h,
     px(x, y, col) {
+      const ix = x | 0;
+      const iy = y | 0;
+      if (ix < 0 || ix >= w || iy < 0 || iy >= h) return;
       g.fillStyle = col;
-      g.fillRect(x | 0, y | 0, 1, 1);
+      g.fillRect(ox + ix, oy + iy, 1, 1);
+      alpha[iy * w + ix] = 1;
     },
     rect(x, y, rw, rh, col) {
       g.fillStyle = col;
-      g.fillRect(x | 0, y | 0, rw | 0, rh | 0);
+      fillClamped(x, y, rw, rh);
     },
     roundRect(x, y, rw, rh, col) {
       x |= 0;
@@ -448,49 +801,71 @@ function createPixelBuffer(w, h) {
       rh |= 0;
       g.fillStyle = col;
       if (rw <= 2 || rh <= 2) {
-        g.fillRect(x, y, rw, rh);
+        fillClamped(x, y, rw, rh);
         return;
       }
-      g.fillRect(x + 1, y, rw - 2, rh);
-      g.fillRect(x, y + 1, rw, rh - 2);
+      fillClamped(x + 1, y, rw - 2, rh);
+      fillClamped(x, y + 1, rw, rh - 2);
     },
     oval(cx, cy, rx, ry, col) {
       g.fillStyle = col;
-      const x0 = Math.floor(cx - rx);
-      const x1 = Math.ceil(cx + rx);
-      const y0 = Math.floor(cy - ry);
-      const y1 = Math.ceil(cy + ry);
+      const x0 = Math.max(0, Math.floor(cx - rx));
+      const x1 = Math.min(w - 1, Math.ceil(cx + rx));
+      const y0 = Math.max(0, Math.floor(cy - ry));
+      const y1 = Math.min(h - 1, Math.ceil(cy + ry));
       for (let py = y0; py <= y1; py++) {
+        const dy = (py + 0.5 - cy) / ry;
+        const dy2 = dy * dy;
+        if (dy2 > 1.0) continue;
+        let runStart = -1;
+        let runEnd = -1;
         for (let px = x0; px <= x1; px++) {
           const dx = (px + 0.5 - cx) / rx;
-          const dy = (py + 0.5 - cy) / ry;
-          if (dx * dx + dy * dy <= 1.0) g.fillRect(px, py, 1, 1);
+          if (dx * dx + dy2 <= 1.0) {
+            if (runStart < 0) runStart = px;
+            runEnd = px;
+          } else if (runStart >= 0) {
+            break;
+          }
+        }
+        if (runStart >= 0) {
+          fillClamped(runStart, py, runEnd - runStart + 1, 1);
         }
       }
     },
     outline(inkCol = DEFAULT_INK) {
-      if (typeof g.getImageData !== "function") return;
-      const img = g.getImageData(0, 0, w, h);
-      const d = img?.data;
-      if (!d || d.length < w * h * 4) return;
-      const mark = new Uint8Array(w * h);
+      if (size <= 0) return;
+      const mark = getOutlineMarkScratch(size);
       for (let y = 0; y < h; y++) {
+        const row = y * w;
         for (let x = 0; x < w; x++) {
-          if (d[(y * w + x) * 4 + 3] > 0) continue;
+          const idx = row + x;
+          if (alpha[idx]) continue;
           if (
-            (x > 0 && d[(y * w + x - 1) * 4 + 3] > 10) ||
-            (x < w - 1 && d[(y * w + x + 1) * 4 + 3] > 10) ||
-            (y > 0 && d[((y - 1) * w + x) * 4 + 3] > 10) ||
-            (y < h - 1 && d[((y + 1) * w + x) * 4 + 3] > 10)
+            (x > 0 && alpha[idx - 1]) ||
+            (x < w - 1 && alpha[idx + 1]) ||
+            (y > 0 && alpha[idx - w]) ||
+            (y < h - 1 && alpha[idx + w])
           ) {
-            mark[y * w + x] = 1;
+            mark[idx] = 1;
           }
         }
       }
       g.fillStyle = inkCol;
       for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          if (mark[y * w + x]) g.fillRect(x, y, 1, 1);
+        const row = y * w;
+        let x = 0;
+        while (x < w) {
+          if (!mark[row + x]) {
+            x++;
+            continue;
+          }
+          const runStart = x;
+          while (x < w && mark[row + x]) {
+            alpha[row + x] = 1;
+            x++;
+          }
+          g.fillRect(ox + runStart, oy + y, x - runStart, 1);
         }
       }
     },
@@ -498,8 +873,41 @@ function createPixelBuffer(w, h) {
 }
 
 // ============================================================================
-// Pre-Baked Additive Emissive Glow & Vignette Stamps (ZERO Per-Frame Gradients!)
+// Pre-Baked Screen-Blend Emissive Glow & Vignette Stamps (ZERO Per-Frame Gradients!)
 // ============================================================================
+
+function smoothstep01(edge0, edge1, x) {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Smooth dusk/evening/night lamp visibility gate (0 at sunny noon, ~0.54 at 17:19 cloudy,
+ * ~0.85 at 18:21, 1.0 by 20:00–05:30). Combines townHour with nightTint alpha so
+ * clear-sky 18:21 stays brightly lit instead of trailing behind overcast 17:19.
+ */
+function computeLampDarkGate(townHour, nightTintAlpha, darkTheme) {
+  const h = ((townHour % 24) + 24) % 24;
+  let hourGate = 0;
+  if (h >= 16.5 && h < 20.0) {
+    const u = smoothstep01(16.5, 19.6, h);
+    hourGate = Math.pow(u, 0.36);
+    if (h < 16.85) hourGate *= smoothstep01(16.5, 16.85, h);
+  } else if (h >= 20.0 || h < 5.5) {
+    hourGate = 1.0;
+  } else if (h >= 5.5 && h < 8.0) {
+    hourGate = 1.0 - smoothstep01(5.5, 7.8, h);
+  }
+  const tintGate = smoothstep01(0.06, 0.28, nightTintAlpha);
+  let gate = Math.max(hourGate, tintGate * 0.56);
+  if (hourGate > 0.05 && nightTintAlpha > 0.16) {
+    gate = Math.min(1, gate + (nightTintAlpha - 0.16) * 0.45);
+  }
+  if (darkTheme && gate > 0.02) {
+    gate = Math.min(1, gate * 1.08);
+  }
+  return gate;
+}
 
 function bakeGlowStamps() {
   const makeRadial = (size, stops) => {
@@ -513,76 +921,90 @@ function bakeGlowStamps() {
     return c;
   };
 
-  // Warm golden brass lamp / pendant pool stamp
+  // Rich golden-amber lamp / pendant pool stamp (calibrated for "screen" blend —
+  // high peak alpha avoids double-attenuation with ctx.globalAlpha, low blue keeps R-B warm
+  // and preserves dark ink legibility while brightening tiles without #ffffff whiteout!)
   const warm = makeRadial(64, [
-    [0, "rgba(255, 232, 162, 0.58)"],
-    [0.44, "rgba(255, 198, 112, 0.27)"],
-    [0.78, "rgba(255, 180, 88, 0.08)"],
-    [1, "rgba(255, 178, 86, 0)"],
+    [0, "rgba(255, 172, 16, 0.86)"],
+    [0.34, "rgba(255, 166, 14, 0.56)"],
+    [0.68, "rgba(248, 152, 12, 0.20)"],
+    [1, "rgba(242, 142, 12, 0)"],
   ]);
 
-  // Broad ultra-soft warm interior lift pool (keeps evening/night cozy & readable!)
+  // Crisp tight warm filament/bulb halo placed directly under lamp shades (32 × 32)
+  const bulbCore = makeRadial(32, [
+    [0, "rgba(255, 240, 184, 0.92)"],
+    [0.36, "rgba(255, 214, 108, 0.58)"],
+    [0.72, "rgba(255, 182, 36, 0.18)"],
+    [1, "rgba(255, 174, 24, 0)"],
+  ]);
+
+  // Subtle broad warm interior amber lift pool (keeps unlit corners cozy without muddying ink)
   const warmAmbient = makeRadial(128, [
-    [0, "rgba(255, 224, 168, 0.34)"],
-    [0.52, "rgba(255, 206, 138, 0.14)"],
-    [1, "rgba(255, 196, 120, 0)"],
+    [0, "rgba(255, 186, 36, 0.42)"],
+    [0.52, "rgba(248, 172, 28, 0.16)"],
+    [1, "rgba(242, 160, 22, 0)"],
   ]);
 
   // Cool blue live monitor / holographic map glow stamp
   const cyan = makeRadial(64, [
-    [0, "rgba(108, 178, 255, 0.50)"],
-    [0.52, "rgba(96, 168, 255, 0.17)"],
-    [1, "rgba(96, 168, 255, 0)"],
+    [0, "rgba(102, 188, 255, 0.72)"],
+    [0.48, "rgba(86, 168, 248, 0.28)"],
+    [1, "rgba(80, 156, 242, 0)"],
   ]);
 
   // Soft violet design screen / star whiteboard glow stamp
   const violet = makeRadial(64, [
-    [0, "rgba(164, 140, 255, 0.46)"],
-    [0.52, "rgba(139, 92, 246, 0.15)"],
-    [1, "rgba(139, 92, 246, 0)"],
+    [0, "rgba(166, 138, 255, 0.68)"],
+    [0.48, "rgba(142, 110, 244, 0.25)"],
+    [1, "rgba(136, 102, 238, 0)"],
   ]);
 
-  // Tapered golden brass pendant light cone stamp (64 × 80)
+  // Tapered golden-amber brass pendant light cone stamp (64 × 80)
   const cone = makeOffscreenCanvas(64, 80);
   const cg = cone.getContext("2d") || createNoopCtx(64, 80);
   const grad = cg.createLinearGradient(32, 0, 32, 80);
-  grad.addColorStop(0, "rgba(255, 236, 168, 0.54)");
-  grad.addColorStop(0.52, "rgba(255, 204, 118, 0.26)");
-  grad.addColorStop(1, "rgba(255, 188, 96, 0)");
+  grad.addColorStop(0, "rgba(255, 198, 48, 0.82)");
+  grad.addColorStop(0.36, "rgba(255, 178, 18, 0.54)");
+  grad.addColorStop(0.74, "rgba(248, 160, 14, 0.20)");
+  grad.addColorStop(1, "rgba(242, 148, 12, 0)");
   cg.fillStyle = grad;
   cg.beginPath();
-  cg.moveTo(26, 0);
-  cg.lineTo(38, 0);
+  cg.moveTo(25, 0);
+  cg.lineTo(39, 0);
   cg.lineTo(63, 80);
   cg.lineTo(1, 80);
   cg.closePath();
   cg.fill();
 
-  // Pre-baked translucent pastel 7-band pixel rainbow arc (420 × 60, ZERO runtime gradients!)
-  const rainbowArc = makeOffscreenCanvas(420, 60);
-  const rbg = rainbowArc.getContext("2d") || createNoopCtx(420, 60);
-  rbg.imageSmoothingEnabled = false;
-  const rbColors = ["#ff9aa2", "#ffc08a", "#fff199", "#a9f0b8", "#97d8ff", "#a9bcff", "#d8b4fe"];
-  for (let y = 0; y < 58; y++) {
-    const vertFade = clamp((58 - y) / 26, 0, 1);
-    if (vertFade <= 0.02) continue;
-    const dy = (y - 60) / 53;
-    const dy2 = dy * dy;
-    for (let x = 0; x < 420; x += 2) {
-      const dx = (x - 210) / 182;
-      const r = Math.sqrt(dx * dx + dy2);
-      if (r > 1.0 || r < 0.70) continue;
-      const u = (1.0 - r) / 0.30;
-      const band = Math.min(6, (u * 7) | 0);
-      const edgeFade = u < 0.1 ? u / 0.1 : u > 0.9 ? (1 - u) / 0.1 : 1;
-      rbg.globalAlpha = 0.58 * vertFade * edgeFade;
-      rbg.fillStyle = rbColors[band];
-      rbg.fillRect(x, y, 2, 1);
+  // Lazy-baked translucent pastel 7-band pixel rainbow arc (420 × 60, only built on `rainbow_clear`!)
+  const makeRainbowArc = () => {
+    const c = makeOffscreenCanvas(420, 60);
+    const rbg = c.getContext("2d") || createNoopCtx(420, 60);
+    rbg.imageSmoothingEnabled = false;
+    const rbColors = ["#ff9aa2", "#ffc08a", "#fff199", "#a9f0b8", "#97d8ff", "#a9bcff", "#d8b4fe"];
+    for (let y = 0; y < 58; y++) {
+      const vertFade = clamp((58 - y) / 26, 0, 1);
+      if (vertFade <= 0.02) continue;
+      const dy = (y - 60) / 53;
+      const dy2 = dy * dy;
+      for (let x = 0; x < 420; x += 2) {
+        const dx = (x - 210) / 182;
+        const r = Math.sqrt(dx * dx + dy2);
+        if (r > 1.0 || r < 0.70) continue;
+        const u = (1.0 - r) / 0.30;
+        const band = Math.min(6, (u * 7) | 0);
+        const edgeFade = u < 0.1 ? u / 0.1 : u > 0.9 ? (1 - u) / 0.1 : 1;
+        rbg.globalAlpha = 0.58 * vertFade * edgeFade;
+        rbg.fillStyle = rbColors[band];
+        rbg.fillRect(x, y, 2, 1);
+      }
     }
-  }
-  rbg.globalAlpha = 1;
+    rbg.globalAlpha = 1;
+    return c;
+  };
 
-  // Seamlessly tileable pre-baked horizontal mist veil stamp (288 × 60, ZERO runtime gradients!)
+  // Seamlessly tileable lazy-baked horizontal mist veil stamp (288 × 60, only built on mist/fog weather!)
   const makeMistVeil = (rgbTuple, baseAlpha, bandRgbTuple) => {
     const w = 288;
     const h = 60;
@@ -626,8 +1048,29 @@ function bakeGlowStamps() {
     return c;
   };
 
-  const mistVeil = makeMistVeil([224, 234, 244], 0.36, [242, 248, 255]);
-  const stormMistVeil = makeMistVeil([136, 124, 168], 0.44, [182, 170, 212]);
+  // Lazy-baked glass partition pattern strip (256 × 12): row 0 = frosted dash band, rows 2..11 = diagonal streaks.
+  // Replaces ~210 repeating per-frame fillRect calls with 2 crisp drawImage blits per horizontal glass segment!
+  const makeGlassPatternStrip = () => {
+    const c = makeOffscreenCanvas(256, 12);
+    const gg = c.getContext("2d") || createNoopCtx(256, 12);
+    gg.imageSmoothingEnabled = false;
+    gg.fillStyle = "rgba(255, 255, 255, 0.20)";
+    for (let fx = 0; fx < 256; fx += 5) {
+      gg.fillRect(fx, 0, Math.min(3, 256 - fx), 1);
+    }
+    gg.fillStyle = "rgba(255, 255, 255, 0.34)";
+    for (let gx = 0; gx < 256; gx += 20) {
+      for (let s = 0; s < 10; s++) {
+        if (gx + s < 256) gg.fillRect(gx + s, 2 + s, Math.min(2, 256 - gx - s), 1);
+      }
+    }
+    return c;
+  };
+
+  let rainbowArc = null;
+  let mistVeil = null;
+  let stormMistVeil = null;
+  let glassPatternStrip = null;
 
   // Outer studio vignette stamps (light & dark variants, zero per-frame radial gradients!)
   const makeVignette = (edgeColor) => {
@@ -643,13 +1086,27 @@ function bakeGlowStamps() {
 
   return {
     warm,
+    bulbCore,
     warmAmbient,
     cyan,
     violet,
     cone,
-    rainbowArc,
-    mistVeil,
-    stormMistVeil,
+    get rainbowArc() {
+      if (!rainbowArc) rainbowArc = makeRainbowArc();
+      return rainbowArc;
+    },
+    get mistVeil() {
+      if (!mistVeil) mistVeil = makeMistVeil([224, 234, 244], 0.36, [242, 248, 255]);
+      return mistVeil;
+    },
+    get stormMistVeil() {
+      if (!stormMistVeil) stormMistVeil = makeMistVeil([136, 124, 168], 0.44, [182, 170, 212]);
+      return stormMistVeil;
+    },
+    get glassPatternStrip() {
+      if (!glassPatternStrip) glassPatternStrip = makeGlassPatternStrip();
+      return glassPatternStrip;
+    },
     vignetteLight: makeVignette("rgba(40, 32, 20, 0.08)"),
     vignetteDark: makeVignette("rgba(8, 12, 24, 0.28)"),
   };
@@ -1204,44 +1661,77 @@ function bakeTrophySprites(ink) {
 
 function bakeThemeSprites(theme) {
   const c = theme.colors;
+  const craft = getThemeCraftPixel(theme.id);
   const ink = c.ink || DEFAULT_INK;
+  const brass = c.brass || "#eab354";
+  const brassHi = shadeHex(brass, 22);
   const sprites = {};
 
-  // 1) Elastic Minimalist Pixel Desk + Pre-Baked Monitor Bezel & Brass Lamp (48 × 36 logical px)
-  // Vertical offset +10 puts desk surface at y+10, monitor at y+2, brass lamp at y+9 -> saves ~20 fillRect/desk/frame!
+  // 1) Elastic Minimalist Pixel Desk + Under-Desk 3-Drawer Pedestal, Felt Mat,
+  //    Dark Mechanical Keyboard, Monitor Bezel & Brass Lamp (48 × 36 logical px)
+  // Vertical offset +10 puts desk surface at y+10, monitor at y+2, brass lamp at y+9.
   {
     const b = createPixelBuffer(48, 36);
     const oy = 10;
-    b.rect(3, oy + 17, 3, 7, shadeHex(c.deskEdge, -28));
-    b.rect(42, oy + 17, 3, 7, shadeHex(c.deskEdge, -28));
+    const legDark = shadeHex(c.deskEdge, -30);
+    // Left & right tapered wooden legs + rear stretcher bar
+    b.rect(3, oy + 17, 3, 7, legDark);
+    b.rect(42, oy + 17, 3, 7, legDark);
     b.rect(4, oy + 17, 1, 6, c.deskEdge);
     b.rect(43, oy + 17, 1, 6, c.deskEdge);
-    b.rect(6, oy + 19, 36, 2, shadeHex(c.deskEdge, -14));
+    b.rect(6, oy + 19, 28, 2, shadeHex(c.deskEdge, -16));
+    // Slim under-desk 3-drawer pedestal tucked on right (clear of centered swivel chair & Bot!)
+    const pedBody = shadeHex(c.deskTop, -14);
+    const pedFace = shadeHex(c.deskTop, -4);
+    const pedSeam = shadeHex(c.deskEdge, -28);
+    b.rect(34, oy + 17, 9, 8, pedBody);
+    b.rect(35, oy + 17, 7, 2, pedFace);
+    b.rect(35, oy + 20, 7, 2, pedFace);
+    b.rect(35, oy + 23, 7, 1, pedFace);
+    b.rect(34, oy + 19, 9, 1, pedSeam);
+    b.rect(34, oy + 22, 9, 1, pedSeam);
+    // 1px brushed-brass drawer pulls
+    b.rect(37, oy + 18, 3, 1, brass);
+    b.rect(37, oy + 21, 3, 1, brass);
+    b.rect(37, oy + 23, 3, 1, brass);
+    // Solid beveled tabletop with subtle straight wood grain
     b.roundRect(2, oy + 3, 44, 12, c.deskTop);
     b.rect(3, oy + 3, 42, 2, c.deskHighlight);
-    b.rect(6, oy + 7, 14, 1, c.deskHighlight);
-    b.rect(26, oy + 9, 15, 1, shadeHex(c.deskTop, -10));
-    b.rect(10, oy + 12, 11, 1, shadeHex(c.deskTop, -8));
+    b.rect(5, oy + 6, 16, 1, c.deskHighlight);
+    b.rect(25, oy + 8, 17, 1, shadeHex(c.deskTop, -10));
+    b.rect(7, oy + 11, 12, 1, shadeHex(c.deskTop, -9));
+    b.rect(34, oy + 12, 9, 1, c.deskHighlight);
     b.rect(2, oy + 14, 44, 4, c.deskEdge);
-    b.rect(3, oy + 14, 42, 1, shadeHex(c.deskEdge, 14));
+    b.rect(3, oy + 14, 42, 1, shadeHex(c.deskEdge, 15));
+    b.rect(3, oy + 17, 42, 1, shadeHex(c.deskEdge, -14));
     b.outline(ink);
-    // Felt desk mat + mechanical keyboard + wireless mouse
-    b.rect(12, oy + 9, 24, 5, "#d7d4cc");
-    b.rect(15, oy + 10, 14, 3, "#f4f2ec");
-    for (let kx = 16; kx < 28; kx += 2) {
-      b.px(kx, oy + 11, "#8b92a1");
-      b.px(kx, oy + 12, "#a4aab8");
+    // Contrasting felt desk mat + stitched rim highlight
+    b.rect(11, oy + 9, 25, 5, craft.feltMat);
+    b.rect(12, oy + 9, 23, 1, shadeHex(craft.feltMat, 14));
+    // Dark mechanical keyboard with colored Esc (#f87171) & Enter (#38bdf8) accent keys!
+    b.rect(14, oy + 10, 15, 3, "#262c38");
+    for (let kx = 15; kx < 28; kx += 2) {
+      b.px(kx, oy + 10, "#9ba4b5");
+      b.px(kx, oy + 11, "#cfd5e0");
+      b.px(kx, oy + 12, "#7f8899");
     }
-    b.rect(31, oy + 10, 3, 3, "#f4f2ec");
-    b.px(32, oy + 10, "#b8beca");
+    b.px(15, oy + 10, "#f87171"); // coral Esc key
+    b.rect(26, oy + 11, 2, 1, "#38bdf8"); // sky Enter key
+    b.rect(19, oy + 12, 5, 1, "#e5e9f0"); // spacebar
+    // Ergonomic wireless mouse
+    b.rect(31, oy + 10, 3, 3, "#f1f3f7");
+    b.px(32, oy + 10, "#9aa3b2");
+    b.px(31, oy + 12, "#cbd1dc");
     // Slim Brushed-Aluminum Pixel Monitor stand & bezel (centered at x=13, y=2)
     const mx = 13;
     const my = oy - 8;
     b.rect(mx + 8, my + 12, 6, 4, ink);
     b.rect(mx + 9, my + 12, 4, 3, "#c8cfd9");
-    b.rect(mx + 7, my + 15, 8, 2, "#c8cfd9");
+    b.rect(mx + 7, my + 15, 8, 2, "#b7c0cc");
+    b.rect(mx + 8, my + 15, 6, 1, "#e6ebf2");
     b.rect(mx - 1, my - 1, 24, 14, ink);
     b.rect(mx, my, 22, 12, "#2b3344");
+    b.rect(mx, my, 22, 1, "#3d475c");
     b.rect(mx + 1, my + 1, 20, 10, "#182135");
     // Brass Desk Lamp aligned to desk.lampX (x=37, y=9)
     const lx = 37;
@@ -1249,24 +1739,125 @@ function bakeThemeSprites(theme) {
     b.rect(lx + 1, ly + 7, 6, 3, ink);
     b.rect(lx + 3, ly + 1, 2, 6, ink);
     b.rect(lx, ly - 1, 7, 4, ink);
-    b.rect(lx + 2, ly + 8, 4, 1, c.brass || "#eab354");
-    b.rect(lx + 4, ly + 2, 1, 5, c.brass || "#eab354");
-    b.rect(lx + 1, ly, 5, 2, c.brass || "#eab354");
+    b.rect(lx + 2, ly + 8, 4, 1, brass);
+    b.rect(lx + 4, ly + 2, 1, 5, brass);
+    b.rect(lx + 1, ly, 5, 2, brass);
+    b.rect(lx + 2, ly, 3, 1, brassHi);
     sprites.desk = b.canvas;
   }
 
-  // 1b) Tiny Potted Desk Cactus / Succulent (9 × 11 Unpacking micro-prop!)
+  // 1b) Individualized Workstation Unpacking Micro-Props (flat canvases for auto LRU teardown!)
+  // Blooming terracotta desk cactus (9 × 11)
   {
     const b = createPixelBuffer(9, 11);
     b.rect(3, 7, 3, 3, "#cb7b55");
+    b.px(5, 8, "#a65f3e");
     b.rect(2, 6, 5, 1, "#de926d");
     b.rect(3, 3, 3, 3, "#5a9667");
     b.px(2, 4, "#4b8257");
     b.px(6, 4, "#6eac74");
-    b.px(4, 2, "#f472b6"); // tiny coral cactus bloom
+    b.px(4, 2, "#f472b6"); // coral bloom
     b.px(4, 4, "#87c489");
     b.outline(ink);
     sprites.miniCactus = b.canvas;
+  }
+  // Rosette jade succulent in cream ceramic pot (9 × 11)
+  {
+    const b = createPixelBuffer(9, 11);
+    b.rect(2, 7, 5, 3, "#ede7dc");
+    b.rect(2, 7, 5, 1, "#ffffff");
+    b.px(6, 8, "#cfc6b8");
+    b.rect(2, 5, 5, 2, "#5b9a72");
+    b.rect(3, 4, 3, 2, "#7ec091");
+    b.px(4, 3, "#a8dbb2");
+    b.px(2, 5, "#467d5b");
+    b.px(6, 5, "#467d5b");
+    b.outline(ink);
+    sprites.miniSucculent = b.canvas;
+  }
+  // Twin ribbed saguaro cactus in sage pot (9 × 11)
+  {
+    const b = createPixelBuffer(9, 11);
+    b.rect(2, 7, 5, 3, "#7c9b82");
+    b.rect(2, 6, 5, 1, "#9bb8a0");
+    b.rect(2, 3, 2, 3, "#498055");
+    b.px(2, 3, "#6eab76");
+    b.rect(5, 2, 2, 4, "#569162");
+    b.px(5, 2, "#87c489");
+    b.px(6, 1, "#fbbf24"); // tiny yellow flower tip
+    b.outline(ink);
+    sprites.miniTwinCactus = b.canvas;
+  }
+  // Tiny ceramic pen cup holding 3 colored pens (7 × 9)
+  {
+    const b = createPixelBuffer(7, 9);
+    b.px(2, 1, "#f472b6"); b.px(2, 2, "#f472b6");
+    b.px(3, 2, "#fbbf24"); b.px(3, 3, "#fbbf24");
+    b.px(4, 1, "#38bdf8"); b.px(4, 2, "#38bdf8");
+    b.rect(2, 4, 3, 4, "#f4efe4");
+    b.px(2, 4, "#ffffff");
+    b.px(4, 5, "#d6cebe");
+    b.outline(ink);
+    sprites.penCup = b.canvas;
+  }
+  // Compact angled open mini-laptop (11 × 10)
+  {
+    const b = createPixelBuffer(11, 10);
+    b.rect(2, 1, 7, 5, "#4b5563");
+    b.rect(3, 2, 5, 3, "#7dd3fc");
+    b.rect(3, 2, 3, 1, "#e0f2fe");
+    b.rect(1, 6, 9, 2, "#cbd5e1");
+    b.rect(2, 6, 7, 1, "#94a3b8");
+    b.outline(ink);
+    sprites.sideLaptop = b.canvas;
+  }
+  // Open cream sketchbook spread + tiny stylus (11 × 10)
+  {
+    const b = createPixelBuffer(11, 10);
+    b.rect(1, 3, 9, 5, "#faf7f0");
+    b.rect(5, 3, 1, 5, "#c9c0b1");
+    b.rect(2, 4, 2, 2, c.pillowA);
+    b.px(3, 6, "#60a5fa");
+    b.rect(7, 4, 2, 1, "#94a3b8");
+    b.rect(7, 6, 2, 1, "#cbd5e1");
+    b.px(8, 2, "#f59e0b"); b.px(9, 1, "#334155"); // stylus
+    b.outline(ink);
+    sprites.sideSketchbook = b.canvas;
+  }
+  // Wooden stand with over-ear headphones (10 × 11)
+  {
+    const b = createPixelBuffer(10, 11);
+    b.rect(3, 8, 4, 1, c.tableWood);
+    b.rect(4, 3, 2, 5, c.tableWoodHi);
+    b.rect(2, 2, 6, 1, "#2f3645");
+    b.rect(2, 3, 1, 3, "#2f3645");
+    b.rect(7, 3, 1, 3, "#2f3645");
+    b.rect(2, 5, 2, 2, c.pillowA);
+    b.rect(6, 5, 2, 2, c.pillowA);
+    b.outline(ink);
+    sprites.sideHeadphones = b.canvas;
+  }
+  // Leaning miniature framed desk photo (9 × 10)
+  {
+    const b = createPixelBuffer(9, 10);
+    b.rect(2, 2, 5, 6, c.tableWoodHi);
+    b.rect(3, 3, 3, 4, "#bae6fd");
+    b.rect(3, 5, 3, 2, "#7ab478");
+    b.px(4, 3, "#fef08a");
+    b.outline(ink);
+    sprites.sidePhoto = b.canvas;
+  }
+  // Leaning canvas tote bag / compact backpack beside desk leg (10 × 12)
+  {
+    const b = createPixelBuffer(10, 12);
+    b.rect(3, 2, 4, 2, "#d8ceb8");
+    b.px(4, 3, "#efe9dc"); b.px(5, 3, "#efe9dc");
+    b.roundRect(2, 4, 6, 6, "#ede6d6");
+    b.rect(2, 8, 6, 2, c.pillowA);
+    b.rect(3, 5, 4, 2, "#ffffff");
+    b.px(4, 6, c.accent);
+    b.outline(ink);
+    sprites.deskTote = b.canvas;
   }
 
   // 2) Sleek Mid-Back Ergonomic Swivel Chair (20 × 20)
@@ -1280,6 +1871,7 @@ function bakeThemeSprites(theme) {
     b.roundRect(5, 5, 10, 6, "#f5f4f0");
     b.rect(6, 6, 8, 3, "#ffffff");
     b.rect(6, 9, 8, 2, "#dfe2ea");
+    b.rect(7, 7, 6, 1, "#eceef4"); // subtle lumbar seam
     b.rect(3, 8, 2, 5, "#cdd2dc");
     b.rect(15, 8, 2, 5, "#cdd2dc");
     b.outline(ink);
@@ -1294,11 +1886,14 @@ function bakeThemeSprites(theme) {
     b.roundRect(3, 7, 10, 4, "#ece7dd");
     b.roundRect(3, 2, 10, 5, "#f6f3ec");
     b.rect(4, 3, 8, 2, "#ffffff");
+    b.px(6, 5, "#dbd4c8"); b.px(9, 5, "#dbd4c8");
     b.outline(ink);
     sprites.meetChair = b.canvas;
   }
 
-  // 4) Oval Conference Table (68 × 32)
+  // 4) Oval Conference Table with low rim micro-props (68 × 32)
+  //    Center stays clean for holographic map; rim holds speakerphone puck, low succulent dish,
+  //    water carafe + 2 glasses & 4 tiny open notebooks!
   {
     const b = createPixelBuffer(68, 32);
     b.rect(18, 22, 4, 7, c.tableWoodDark);
@@ -1308,90 +1903,161 @@ function bakeThemeSprites(theme) {
     b.oval(34, 14, 31, 11, c.deskTop);
     b.oval(34, 12, 27, 8.5, c.deskHighlight);
     b.oval(34, 14, 25, 7.5, c.deskTop);
+    // Subtle wood plank seam down oval center
+    b.rect(11, 14, 46, 1, shadeHex(c.deskTop, -9));
+    // Central recessed projector plate + speakerphone puck w/ green LED
     b.roundRect(26, 12, 16, 4, "#4b5263");
     b.rect(28, 13, 12, 2, "#6a758c");
+    b.rect(32, 12, 4, 3, "#2a303d");
+    b.px(33, 13, "#4ade80");
+    // 4 tiny open notebooks along oval rim (top-left, top-right, bottom-left, bottom-right)
+    const nbSpots = [
+      [15, 7, c.pillowA],
+      [47, 7, c.accent],
+      [16, 19, c.pillowB],
+      [46, 19, brass],
+    ];
+    for (const [nx, ny, pen] of nbSpots) {
+      b.rect(nx, ny, 5, 3, "#f7f4ec");
+      b.rect(nx + 2, ny, 1, 3, "#c9c2b4");
+      b.px(nx + 5, ny + 1, pen); // tiny pen
+    }
+    // Glass water carafe + 2 tiny glass cups (left mid-rim)
+    b.rect(9, 12, 3, 4, "#cfe8f7");
+    b.px(10, 11, "#e8f5fc");
+    b.px(10, 12, "#ffffff");
+    b.rect(13, 13, 2, 2, "#dceef9");
+    b.rect(13, 16, 2, 2, "#dceef9");
+    // Low ceramic succulent dish (right mid-rim)
+    b.rect(54, 13, 5, 3, "#efeae0");
+    b.rect(55, 12, 3, 2, "#5a9667");
+    b.px(56, 12, "#87c489");
+    b.px(55, 13, "#467a52");
     b.outline(ink);
     sprites.confTable = b.canvas;
   }
 
-  // 5) Speckled Terrazzo Espresso Island Counter (96 × 28) — includes pastry display dome, gooseneck kettle & mini chalkboard menu!
+  // 5) Fluted Wood-Slat & Honed-Quartz Espresso Island Counter (96 × 28) — ZERO terrazzo speckles!
   {
     const b = createPixelBuffer(96, 28);
+    const slatHi = shadeHex(c.counterFront, 14);
+    const slatLo = shadeHex(c.counterFrontShade, -16);
     b.rect(2, 13, 92, 13, c.counterFront);
-    for (let x = 4; x < 92; x += 4) {
-      b.rect(x, 13, 2, 13, c.counterFrontShade);
+    // Deep crisp vertical fluted wood slats (3px repeat: hi / mid / shade)
+    for (let x = 3; x < 93; x += 3) {
+      b.rect(x, 13, 1, 11, slatHi);
+      b.rect(x + 1, 13, 1, 11, c.counterFront);
+      b.rect(x + 2, 13, 1, 11, slatLo);
     }
-    b.rect(2, 24, 92, 2, shadeHex(c.counterFrontShade, -18));
-    b.roundRect(1, 2, 94, 12, c.terrazzoBase);
+    // Under-counter shadow band & recessed toe-kick
+    b.rect(2, 13, 92, 1, shadeHex(slatLo, -12));
+    b.rect(2, 24, 92, 2, shadeHex(c.counterFrontShade, -26));
+    // Crisp 1px brushed-brass footrest rail along bottom front
+    b.rect(5, 24, 86, 1, brass);
+    b.px(18, 24, brassHi); b.px(48, 24, brassHi); b.px(78, 24, brassHi);
+    // Clean honed-quartz countertop (no speckles — only 2 delicate soft stone veins!)
+    b.roundRect(1, 2, 94, 12, craft.quartzTop);
     b.rect(2, 2, 92, 2, "#ffffff");
-    b.rect(2, 12, 92, 2, shadeHex(c.terrazzoBase, -16));
-    const srng = createSeededRng(8831);
-    for (let i = 0; i < 48; i++) {
-      const sx = 4 + ((srng() * 88) | 0);
-      const sy = 4 + ((srng() * 8) | 0);
-      b.px(sx, sy, c.terrazzoChips[(srng() * c.terrazzoChips.length) | 0]);
-    }
+    b.rect(14, 6, 18, 1, craft.quartzVein);
+    b.rect(30, 7, 10, 1, craft.quartzVein);
+    b.rect(62, 5, 16, 1, craft.quartzVein);
+    b.rect(76, 6, 9, 1, craft.quartzVein);
+    b.rect(2, 12, 92, 2, craft.quartzEdge);
     b.outline(ink);
     sprites.island = b.canvas;
   }
 
-  // 5b) Glass Pastry Display Dome + Gooseneck Kettle + Mini Chalkboard Menu (62 × 16 countertop prop strip)
+  // 5b) Countertop Coffee Bar Vignette: Gooseneck Kettle, V60 Server, Glass Pastry Cloche
+  //     (golden croissant + berry donut + chocolate muffin), Napkin Holder & Mini Sign (62 × 16)
   {
     const b = createPixelBuffer(62, 16);
-    // Matte-black gooseneck kettle & ceramic V60 dripper (left)
-    b.rect(3, 6, 7, 7, "#2f3542");
-    b.rect(4, 7, 2, 4, "#4b5563");
-    b.px(10, 9, "#2f3542"); b.px(11, 8, "#2f3542"); b.px(12, 7, "#2f3542"); // gooseneck spout
-    b.rect(4, 5, 5, 1, "#94a3b8"); // lid
-    // Glass pour-over carafe beside kettle
-    b.rect(15, 7, 6, 6, "#dbeaf5");
-    b.rect(16, 10, 4, 3, "#6f442a");
-    b.px(16, 8, "#ffffff");
-    // Glass Pastry Display Dome (cloche over croissants & matcha scone!)
-    b.rect(24, 11, 18, 3, "#c99b66"); // oak plinth
-    b.oval(33, 8, 8, 5, "#dcecf7"); // glass dome
-    b.oval(33, 8, 6.5, 3.8, "#eef6fc");
-    b.rect(27, 9, 5, 3, "#d99248"); // golden croissant
-    b.rect(34, 9, 4, 3, "#76a662"); // matcha scone
-    b.px(29, 6, "#ffffff"); b.px(30, 5, "#ffffff"); // dome glass specular glint
-    b.rect(32, 2, 2, 2, c.brass); // dome finial knob
-    // Mini Countertop Chalkboard Espresso Menu (right!)
-    b.rect(46, 3, 13, 11, "#9c744c"); // wooden frame
-    b.rect(47, 4, 11, 9, "#222731"); // dark chalkboard
-    b.rect(49, 6, 7, 1, "#fde68a"); // chalk header
-    b.rect(49, 8, 5, 1, "#f8fafc"); // menu line 1
-    b.rect(49, 10, 6, 1, "#cbd5e1"); // menu line 2
-    b.px(56, 8, "#f472b6"); // tiny chalk heart
+    // Matte-black gooseneck kettle (left)
+    b.rect(2, 6, 6, 7, "#2a303c");
+    b.rect(3, 7, 2, 4, "#4b5563");
+    b.px(8, 9, "#2a303c"); b.px(9, 8, "#2a303c"); b.px(10, 7, "#2a303c"); // spout
+    b.px(1, 8, "#2a303c"); b.px(1, 9, "#2a303c"); // handle
+    b.rect(3, 5, 4, 1, "#94a3b8"); // lid + knob
+    // V60 ceramic dripper perched on glass pour-over server
+    b.rect(13, 8, 6, 5, "#dbeaf5");
+    b.rect(14, 10, 4, 3, "#6b4027"); // brewed coffee
+    b.px(14, 8, "#ffffff");
+    b.rect(13, 5, 6, 2, "#f7f3eb"); // ceramic V60 cone
+    b.rect(14, 7, 4, 1, "#e2dacb");
+    b.px(15, 5, "#8b5a3c"); // coffee bloom
+    // Glass Pastry Cloche Dome over golden croissant + berry donut + chocolate muffin!
+    b.rect(22, 11, 21, 3, "#c49660"); // walnut/oak plinth
+    b.rect(23, 11, 19, 1, "#dfc096");
+    b.oval(32, 8, 9.5, 5, "#d8ebf7");
+    b.oval(32, 8, 8, 3.8, "#eef6fc");
+    // Golden croissant (left inside dome)
+    b.rect(25, 9, 5, 2, "#dd9444");
+    b.rect(26, 8, 3, 1, "#f4b968");
+    // Berry-glazed donut (center inside dome)
+    b.rect(31, 9, 4, 2, "#e0b074");
+    b.rect(31, 8, 4, 2, "#f472b6");
+    b.px(32, 8, "#fde68a"); b.px(33, 9, "#ffffff");
+    // Chocolate muffin (right inside dome)
+    b.rect(36, 9, 4, 2, "#8c6747");
+    b.rect(36, 8, 4, 2, "#543625");
+    b.px(37, 8, "#754c35");
+    b.px(27, 5, "#ffffff"); b.px(28, 5, "#ffffff"); // dome glass glint
+    b.rect(31, 2, 3, 1, brass); // finial knob
+    b.px(32, 1, brassHi);
+    // Compact brass/wood napkin holder between dome and sign
+    b.rect(45, 7, 4, 6, "#f8f6f0");
+    b.rect(45, 10, 4, 3, "#9c744c");
+    b.px(46, 11, brass);
+    // Mini Countertop Chalkboard Café Sign (right)
+    b.rect(51, 3, 10, 11, "#9c744c");
+    b.rect(52, 4, 8, 9, "#222731");
+    b.rect(53, 6, 6, 1, "#fde68a");
+    b.rect(53, 8, 4, 1, "#f8fafc");
+    b.rect(53, 10, 5, 1, "#cbd5e1");
+    b.px(58, 8, "#f472b6");
     b.outline(ink);
     sprites.counterProps = b.canvas;
   }
 
-  // 6) Back Pantry Credenza (112 × 26)
+  // 6) Back Pantry Credenza (112 × 26): honed-quartz top, Shaker doors, coffee bean jars w/ cork lids,
+  //    burr grinder, 3 colored syrup bottles, kettle, steel sink + gooseneck faucet
   {
     const b = createPixelBuffer(112, 26);
     b.rect(2, 11, 108, 13, "#f4f1ea");
     b.rect(2, 22, 108, 2, "#d8d2c6");
-    for (let x = 28; x < 104; x += 26) {
-      b.rect(x, 12, 1, 10, "#d6d0c4");
-      b.rect(x - 5, 15, 3, 1, c.brass);
+    // Shaker inset cabinet doors w/ 1px brass pulls
+    for (let x = 4; x < 104; x += 26) {
+      b.rect(x, 12, 24, 10, "#e6e0d4");
+      b.rect(x + 2, 13, 20, 8, "#f5f2eb");
+      b.rect(x + 19, 16, 2, 1, brass);
+      b.rect(x + 25, 12, 1, 10, "#cfc8ba");
     }
-    b.rect(1, 6, 110, 6, c.terrazzoBase);
+    // Clean honed-quartz counter top
+    b.rect(1, 6, 110, 6, craft.quartzTop);
     b.rect(2, 6, 108, 1, "#ffffff");
-    // Steel sink + faucet
-    b.rect(82, 8, 16, 3, "#cfd6df");
-    b.rect(84, 9, 12, 1, "#aeb8c6");
-    b.rect(89, 4, 2, 4, "#94a0b0");
-    // Bean canisters & burr grinder
-    b.rect(9, 2, 5, 5, "#c99666"); b.rect(10, 1, 3, 2, "#8f6642");
-    b.rect(16, 3, 5, 4, "#87a48a"); b.rect(17, 2, 3, 2, "#637d66");
-    b.rect(25, 2, 6, 5, "#363d4d"); b.rect(26, 0, 4, 2, "#94a3b8"); // bean hopper grinder
-    // Gooseneck kettle on right side of credenza
-    b.rect(68, 3, 6, 4, "#3b4252"); b.px(74, 4, "#3b4252"); b.px(75, 3, "#3b4252");
+    b.rect(2, 11, 108, 1, craft.quartzEdge);
+    // Steel sink + curved faucet
+    b.rect(84, 8, 16, 3, "#cfd6df");
+    b.rect(86, 9, 12, 1, "#a7b2c2");
+    b.rect(91, 3, 2, 5, "#94a0b0");
+    b.rect(92, 3, 3, 1, "#b8c3d1");
+    // Coffee bean glass jars w/ cork lids (left)
+    b.rect(6, 2, 5, 5, "#6b432a"); b.px(7, 3, "#9c6b49"); b.rect(7, 1, 3, 1, "#c79a63"); // cork
+    b.rect(13, 3, 5, 4, "#8a5a3c"); b.px(14, 3, "#b5815c"); b.rect(14, 2, 3, 1, "#c79a63"); // cork
+    b.rect(20, 2, 5, 5, "#7e9e82"); b.rect(21, 1, 3, 1, "#c79a63"); // matcha tin w/ cork lid
+    // Burr grinder w/ clear bean hopper
+    b.rect(28, 3, 6, 4, "#323948"); b.rect(29, 0, 4, 3, "#cbd5e1"); b.rect(29, 1, 4, 2, "#593825");
+    // 3 colored syrup bottles w/ tiny white pump tops (vanilla amber, caramel gold, berry rose)
+    b.rect(56, 2, 3, 5, "#d97706"); b.px(57, 1, "#f8fafc");
+    b.rect(60, 2, 3, 5, "#eab308"); b.px(61, 1, "#f8fafc");
+    b.rect(64, 2, 3, 5, "#ec4899"); b.px(65, 1, "#f8fafc");
+    // Gooseneck kettle beside sink
+    b.rect(72, 3, 6, 4, "#3b4252"); b.px(78, 4, "#3b4252"); b.px(79, 3, "#3b4252");
+    b.px(73, 4, "#64748b");
     b.outline(ink);
     sprites.credenza = b.canvas;
   }
 
-  // 7) La Marzocco Stainless Pixel Espresso Machine (24 × 20)
+  // 7) La Marzocco Stainless Pixel Espresso Machine (24 × 20): portafilters, pressure dial & warming cups
   {
     const b = createPixelBuffer(24, 20);
     b.rect(3, 14, 18, 4, "#525a6a");
@@ -1399,33 +2065,75 @@ function bakeThemeSprites(theme) {
     b.roundRect(3, 3, 18, 12, "#dfe5ee");
     b.rect(4, 4, 16, 3, "#f4f7fb");
     b.rect(4, 10, 16, 4, "#2d3444");
-    b.rect(6, 8, 4, 3, "#8a95a8"); b.rect(7, 10, 1, 2, "#474e5e");
-    b.rect(14, 8, 4, 3, "#8a95a8"); b.rect(15, 10, 1, 2, "#474e5e");
+    // Dual group heads & dark portafilter handles
+    b.rect(6, 8, 4, 2, "#8a95a8"); b.rect(7, 10, 2, 2, "#1f2430");
+    b.rect(14, 8, 4, 2, "#8a95a8"); b.rect(15, 10, 2, 2, "#1f2430");
+    // Steam wand pixel on left
+    b.px(4, 11, "#cbd5e1"); b.px(4, 12, "#cbd5e1");
+    // Espresso cups pulling shots
     b.rect(6, 12, 3, 3, "#ffffff"); b.px(7, 12, "#6f472e");
     b.rect(14, 12, 3, 3, "#ffffff"); b.px(15, 12, "#6f472e");
-    b.rect(11, 5, 2, 2, "#ffffff");
+    // Center pressure dial pixel + status LEDs
+    b.rect(10, 5, 4, 3, "#ffffff");
+    b.px(11, 6, "#ef4444"); b.px(12, 5, "#334155");
     b.px(6, 6, "#4ade80");
     b.px(8, 6, "#fbbf24");
-    b.rect(5, 1, 3, 2, c.pillowA);
-    b.rect(10, 1, 3, 2, "#f7f3eb");
-    b.rect(15, 1, 3, 2, c.pillowB);
+    // Stacked warming cups on brass top rail
+    b.rect(4, 2, 16, 1, brass);
+    b.rect(5, 0, 3, 2, c.pillowA);
+    b.rect(10, 0, 3, 2, "#f7f3eb");
+    b.rect(15, 0, 3, 2, c.pillowB);
     b.outline(ink);
     sprites.espressoMachine = b.canvas;
   }
 
-  // 8) Wooden Bar Stool (14 × 18)
+  // 7b) Cute A-Frame Mini Chalkboard Café Menu Easel (14 × 18)
+  {
+    const b = createPixelBuffer(14, 18);
+    b.rect(2, 14, 2, 3, "#8a633d");
+    b.rect(10, 14, 2, 3, "#8a633d");
+    b.rect(2, 3, 10, 12, "#b58858");
+    b.rect(3, 4, 8, 10, "#232934");
+    b.rect(4, 6, 6, 1, "#fde68a"); // chalk title
+    b.rect(4, 8, 4, 1, "#f8fafc"); // line 1
+    b.rect(4, 10, 5, 1, "#cbd5e1"); // line 2
+    b.rect(5, 12, 3, 1, "#f472b6"); // tiny saucer/cup note
+    b.px(9, 8, "#fbbf24");
+    b.outline(ink);
+    sprites.menuEasel = b.canvas;
+  }
+
+  // 7c) Slim Dual Matte Recycling / Waste Bin (14 × 16)
+  {
+    const b = createPixelBuffer(14, 16);
+    // Left: recycle bin (muted slate-sage)
+    b.rect(2, 4, 5, 10, "#64837d");
+    b.rect(2, 3, 5, 2, "#7fa099");
+    b.rect(3, 5, 3, 1, "#2a3335"); // slot
+    b.px(4, 8, "#d1fae5"); // tiny recycle mark
+    // Right: general waste bin (matte charcoal)
+    b.rect(7, 4, 5, 10, "#4b5260");
+    b.rect(7, 3, 5, 2, "#636c7d");
+    b.rect(8, 5, 3, 1, "#222730"); // slot
+    b.px(9, 8, "#cbd5e1");
+    b.rect(2, 13, 10, 1, "#333945");
+    b.outline(ink);
+    sprites.dualBin = b.canvas;
+  }
+
+  // 8) Wooden Bar Stool (14 × 18) with brass footrest rung
   {
     const b = createPixelBuffer(14, 18);
     b.rect(3, 7, 2, 9, "#9c7c58");
     b.rect(9, 7, 2, 9, "#9c7c58");
-    b.rect(4, 13, 6, 1, "#7c6042");
+    b.rect(4, 13, 6, 1, brass);
     b.oval(7, 6, 5.2, 3.0, c.deskTop);
     b.oval(7, 5, 4.2, 1.9, c.deskHighlight);
     b.outline(ink);
     sprites.barStool = b.canvas;
   }
 
-  // 9) Cozy Cafe Bistro Table (28 × 22)
+  // 9) Enriched Cozy Café Bistro Table (28 × 22): bud vase, latte, iced coffee, pastry saucer & mini laptop!
   {
     const b = createPixelBuffer(28, 22);
     b.rect(13, 12, 2, 7, "#4b5263");
@@ -1433,53 +2141,84 @@ function bakeThemeSprites(theme) {
     b.oval(14, 9, 11, 6.5, c.deskEdge);
     b.oval(14, 7, 11, 6, c.deskTop);
     b.oval(14, 6, 9, 4.4, c.deskHighlight);
-    b.rect(12, 2, 4, 5, "#f7f4ec");
-    b.px(13, 1, "#5b9166"); b.px(14, 1, c.pillowA); b.px(12, 1, "#fbbf24");
-    b.rect(18, 6, 3, 3, "#ffffff"); b.px(19, 6, "#764b30");
+    // Compact open mini-laptop (left edge)
+    b.rect(6, 4, 5, 3, "#3b4252");
+    b.rect(7, 5, 3, 2, "#93c5fd");
+    b.rect(5, 7, 6, 2, "#cbd5e1");
+    // Ceramic bud vase w/ mini bloom (center-back)
+    b.rect(13, 2, 3, 4, "#f7f4ec");
+    b.px(14, 1, "#5b9166"); b.px(15, 1, c.pillowA); b.px(13, 1, "#fbbf24");
+    // Pastry saucer w/ golden mini croissant (center-front)
+    b.rect(12, 8, 5, 3, "#ffffff");
+    b.rect(13, 8, 3, 2, "#d99248");
+    // Latte cup & tall iced coffee w/ straw (right)
+    b.rect(19, 6, 3, 3, "#ffffff"); b.px(20, 6, "#764b30");
+    b.rect(17, 2, 3, 4, "#e0f2fe");
+    b.rect(17, 4, 3, 2, "#8b5a3c");
+    b.px(18, 1, "#34d399"); // straw
     b.outline(ink);
     sprites.bistroTable = b.canvas;
   }
 
-  // 10) Plush Linen Sofa (64 × 28) with accent throw pillows AND draped knit throw blanket + fringe!
+  // 10) Plush Linen Sofa (64 × 28) with cushion seams, tapered wood feet,
+  //     3 contrasting accent throw pillows & folded ribbed knit throw blanket over armrest!
   {
     const b = createPixelBuffer(64, 28);
-    b.rect(4, 23, 3, 3, c.tableWoodDark);
-    b.rect(57, 23, 3, 3, c.tableWoodDark);
+    // Tapered walnut feet w/ glint
+    b.rect(4, 23, 3, 3, c.tableWoodDark); b.px(4, 23, c.tableWoodHi);
+    b.rect(57, 23, 3, 3, c.tableWoodDark); b.px(57, 23, c.tableWoodHi);
     b.rect(31, 23, 2, 3, c.tableWoodDark);
+    // Base frame & shadow skirt
     b.rect(3, 20, 58, 4, c.sofaDeep);
+    b.rect(4, 20, 56, 1, shadeHex(c.sofaDeep, -14));
+    // 3 plump seat cushions with piped top highlights & seam lines
     b.roundRect(6, 11, 17, 10, c.sofaMain);
     b.roundRect(23, 11, 18, 10, c.sofaMain);
     b.roundRect(41, 11, 17, 10, c.sofaMain);
+    b.rect(8, 12, 13, 1, shadeHex(c.sofaMain, 12));
+    b.rect(25, 12, 14, 1, shadeHex(c.sofaMain, 12));
+    b.rect(43, 12, 13, 1, shadeHex(c.sofaMain, 12));
     b.rect(7, 18, 50, 2, c.sofaShade);
     b.rect(23, 12, 1, 8, c.sofaDeep);
     b.rect(41, 12, 1, 8, c.sofaDeep);
+    // Backrest with subtle vertical bolster divisions
     b.roundRect(4, 2, 56, 10, c.sofaMain);
-    b.rect(6, 3, 52, 2, shadeHex(c.sofaMain, 10));
+    b.rect(6, 3, 52, 2, shadeHex(c.sofaMain, 12));
     b.rect(6, 9, 52, 3, c.sofaShade);
+    b.rect(23, 3, 1, 8, c.sofaShade);
+    b.rect(41, 3, 1, 8, c.sofaShade);
+    // Padded armrests
     b.roundRect(2, 6, 5, 16, c.sofaShade);
     b.rect(3, 7, 3, 13, c.sofaMain);
     b.roundRect(57, 6, 5, 16, c.sofaShade);
     b.rect(58, 7, 3, 13, c.sofaMain);
-    // Accent throw pillows with stitched highlight
-    b.roundRect(8, 8, 8, 7, c.pillowA);
-    b.rect(9, 9, 5, 2, shadeHex(c.pillowA, 20));
-    b.roundRect(48, 8, 8, 7, c.pillowB);
-    b.rect(49, 9, 5, 2, shadeHex(c.pillowB, 20));
-    // Draped woven knit throw blanket over right cushion & armrest with tassel fringe!
-    const blMain = mixHex(c.pillowA, "#f4e4cc", 0.35);
-    const blHi = shadeHex(blMain, 16);
-    const blLo = shadeHex(blMain, -18);
-    b.rect(37, 10, 9, 12, blMain);
-    b.rect(38, 11, 7, 2, blHi);
-    b.rect(38, 15, 7, 1, blLo);
-    b.rect(38, 18, 7, 1, blLo);
-    // Tiny cream blanket fringe tassels
-    for (let fx = 37; fx <= 45; fx += 2) b.px(fx, 22, "#f7f3eb");
+    // 3 contrasting accent throw pillows (left, center-offset, right!)
+    b.roundRect(8, 7, 8, 7, c.pillowA);
+    b.rect(9, 8, 5, 2, shadeHex(c.pillowA, 22));
+    b.px(11, 11, shadeHex(c.pillowA, -18)); // tuft dot
+    b.roundRect(27, 8, 7, 6, craft.pillowC);
+    b.rect(28, 9, 4, 1, shadeHex(craft.pillowC, 22));
+    b.roundRect(45, 7, 8, 7, c.pillowB);
+    b.rect(46, 8, 5, 2, shadeHex(c.pillowB, 20));
+    b.px(48, 11, shadeHex(c.pillowB, -18));
+    // Folded ribbed knit throw blanket draped over right armrest w/ cream fringe!
+    const blMain = mixHex(c.pillowA, "#f4e4cc", 0.34);
+    const blHi = shadeHex(blMain, 18);
+    const blLo = shadeHex(blMain, -20);
+    b.rect(54, 7, 8, 14, blMain);
+    for (let bx = 55; bx <= 61; bx += 2) {
+      b.rect(bx, 8, 1, 12, blHi);
+    }
+    b.rect(54, 11, 8, 1, blLo);
+    b.rect(54, 15, 8, 1, blLo);
+    b.rect(54, 19, 8, 1, blLo);
+    for (let fx = 54; fx <= 61; fx += 2) b.px(fx, 21, "#f7f3eb");
     b.outline(ink);
     sprites.sofa = b.canvas;
   }
 
-  // 11) Low Walnut Coffee Table (38 × 20) with stacked art books & ceramic teacup
+  // 11) Low Walnut Coffee Table Vignette (38 × 20): wooden serving tray, 2 mugs,
+  //     stacked art books + open magazine spread, mini olive-sprig ceramic bud vase!
   {
     const b = createPixelBuffer(38, 20);
     b.rect(4, 13, 3, 5, c.tableWoodDark);
@@ -1487,120 +2226,329 @@ function bakeThemeSprites(theme) {
     b.roundRect(2, 3, 34, 10, c.tableWood);
     b.rect(3, 4, 32, 2, c.tableWoodHi);
     b.rect(2, 12, 34, 3, c.tableWoodDark);
-    // Stacked art books
-    b.rect(6, 5, 11, 6, "#f7f5ef");
-    b.rect(7, 6, 9, 4, c.accent);
-    b.rect(8, 5, 7, 3, c.pillowB);
-    // Ceramic teacup on saucer
-    b.rect(23, 6, 6, 5, "#ece6dc");
-    b.rect(24, 6, 4, 4, "#ffffff");
-    b.rect(25, 7, 2, 2, "#8f6142");
+    // Stacked colorful art books + tiny open magazine spread (left)
+    b.rect(4, 5, 9, 6, "#f7f5ef");
+    b.rect(5, 6, 7, 4, c.accent);
+    b.rect(6, 5, 5, 3, c.pillowB);
+    b.rect(12, 8, 7, 4, "#faf7f0");
+    b.rect(15, 8, 1, 4, "#c9c2b2");
+    b.rect(13, 9, 2, 2, c.pillowA);
+    b.px(17, 9, "#64748b"); b.px(17, 11, "#94a3b8");
+    // Mini olive-sprig ceramic bud vase (center-back)
+    b.rect(16, 2, 3, 4, "#f1ece2");
+    b.px(17, 1, "#6c8c6e"); b.px(18, 0, "#8eb092"); b.px(16, 1, "#557357");
+    // Wooden serving tray holding 2 tiny mugs (right)
+    b.rect(21, 5, 13, 7, "#c9a476");
+    b.rect(22, 6, 11, 5, "#dfc097");
+    b.rect(23, 6, 4, 4, "#ffffff"); b.rect(24, 7, 2, 1, "#7c5034"); // latte mug
+    b.rect(28, 7, 4, 3, c.pillowA); b.px(29, 7, "#658f5e"); // matcha mug
     b.outline(ink);
     sprites.coffeeTable = b.canvas;
   }
 
-  // 12) Woven Linen Pouf (16 × 14)
+  // 12) Textured Knitted Round Pouf (16 × 14) with braided stitch rows & tuft button
   {
     const b = createPixelBuffer(16, 14);
+    const knitHi = shadeHex(c.sofaMain, 14);
+    const knitLo = shadeHex(c.sofaShade, -14);
     b.oval(8, 8, 6, 4.2, c.sofaDeep);
     b.oval(8, 6, 6, 4.2, c.sofaMain);
-    b.oval(8, 5, 4.2, 2.5, shadeHex(c.sofaMain, 10));
+    b.oval(8, 5, 4.2, 2.5, knitHi);
+    for (let px = 4; px <= 12; px += 2) {
+      b.px(px, 8, knitLo);
+      b.px(px + 1, 9, knitHi);
+      if (px >= 5 && px <= 11) b.px(px, 6, c.sofaShade);
+    }
+    b.rect(7, 4, 2, 2, knitLo); // center tuft button
     b.outline(ink);
     sprites.pouf = b.canvas;
   }
 
-  // 13) Two-Tier Studio Trophy Display Shelf (64 × 28)
+  // 12b) Woven Rattan Storage Basket w/ rolled cream knit blanket peeking out (13 × 14)
   {
-    const b = createPixelBuffer(64, 28);
-    b.rect(4, 23, 3, 4, c.tableWoodDark);
-    b.rect(57, 23, 3, 4, c.tableWoodDark);
-    b.rect(3, 3, 58, 21, shadeHex(c.tableWood, 12));
-    b.rect(5, 5, 54, 17, shadeHex(c.wallShade, 4));
-    b.rect(4, 13, 56, 3, c.deskTop);
-    b.rect(4, 13, 56, 1, c.deskHighlight);
-    b.rect(4, 21, 56, 3, c.deskTop);
-    b.rect(4, 21, 56, 1, c.deskHighlight);
-    b.rect(2, 2, 60, 3, c.deskTop);
-    b.rect(3, 2, 58, 1, c.deskHighlight);
-    b.rect(5, 4, 54, 1, c.brass);
-    for (let x = 18; x <= 48; x += 14) b.rect(x, 5, 1, 16, c.deskEdge);
+    const b = createPixelBuffer(13, 14);
+    // Rolled cream blanket puff on top
+    b.oval(6, 4, 4.2, 2.4, "#f6f1e6");
+    b.rect(4, 3, 4, 1, "#ffffff");
+    b.px(6, 4, "#dcd2c0");
+    // Woven rattan basket body
+    b.rect(2, 6, 9, 6, "#c29662");
+    b.rect(2, 5, 9, 1, "#d9b180");
+    for (let by = 6; by < 12; by++) {
+      for (let bx = 2; bx < 11; bx++) {
+        if (((bx + by) & 1) === 0) b.px(bx, by, "#9e7445");
+      }
+    }
+    b.rect(3, 11, 7, 1, "#855e34");
+    b.outline(ink);
+    sprites.rattanBasket = b.canvas;
+  }
+
+  // 12c) Compact Wooden Floor Magazine Rack (11 × 13)
+  {
+    const b = createPixelBuffer(11, 13);
+    // Colorful magazine spines peeking up
+    b.rect(3, 2, 2, 5, c.pillowA);
+    b.rect(5, 1, 2, 6, "#f7f4ec");
+    b.rect(7, 3, 2, 4, c.accent);
+    // Slatted oak V-rack body & feet
+    b.rect(2, 5, 7, 6, c.tableWood);
+    b.rect(3, 6, 5, 1, c.tableWoodHi);
+    b.rect(3, 8, 5, 1, c.tableWoodHi);
+    b.rect(2, 11, 2, 1, c.tableWoodDark);
+    b.rect(7, 11, 2, 1, c.tableWoodDark);
+    b.outline(ink);
+    sprites.magRack = b.canvas;
+  }
+
+  // 13) Curated Studio Trophy & Display Shelf (68 × 36, drawn at x-2, pt.y-20)
+  //     - Top gallery ledge (y=0..7): art books, 2 tiny vases, retro camera, linen box (ZERO pedestal overlap!)
+  //     - Two unobstructed trophy tiers (y=8..26): matches getTrophyPedestalPixel() pixel-exact!
+  //     - Shaker lower cabinet doors w/ 1px brass knobs (y=27..33)
+  //     - Trailing mini pothos cascading down outer right edge (x=62..66, y=4..20)!
+  {
+    const b = createPixelBuffer(68, 36);
+    const ox = 2;
+    const oy = 6;
+    // Lower wooden legs
+    b.rect(ox + 4, oy + 27, 3, 2, c.tableWoodDark);
+    b.rect(ox + 57, oy + 27, 3, 2, c.tableWoodDark);
+    // Outer frame & warm matte backing behind trophy rows
+    b.rect(ox + 3, oy + 3, 58, 25, shadeHex(c.tableWood, 12));
+    b.rect(ox + 5, oy + 5, 54, 16, mixHex(c.wallShade, "#e8dcc8", 0.45));
+    // Two trophy shelf planks (exact match to old local y=13 & y=21!)
+    b.rect(ox + 4, oy + 13, 56, 3, c.deskTop);
+    b.rect(ox + 4, oy + 13, 56, 1, c.deskHighlight);
+    b.rect(ox + 4, oy + 21, 56, 2, c.deskTop);
+    b.rect(ox + 4, oy + 21, 56, 1, c.deskHighlight);
+    // Subtle lower Shaker cabinet base (3 inset doors + 1px brass knobs)
+    b.rect(ox + 4, oy + 23, 56, 5, "#efeae0");
+    for (let dx = 0; dx < 3; dx++) {
+      const sx = ox + 5 + dx * 18;
+      b.rect(sx, oy + 23, 17, 4, "#dfd8ca");
+      b.rect(sx + 1, oy + 24, 15, 2, "#f6f3ec");
+      b.px(sx + 8, oy + 24, brass);
+    }
+    // Top cap plank & brass accent trim rail
+    b.rect(ox + 2, oy + 2, 60, 3, c.deskTop);
+    b.rect(ox + 3, oy + 2, 58, 1, c.deskHighlight);
+    b.rect(ox + 5, oy + 4, 54, 1, brass);
+    // Subtle vertical dividers between the 4 trophy columns
+    for (let x = 18; x <= 48; x += 14) b.rect(ox + x, oy + 5, 1, 16, c.deskEdge);
+    // Curated top-ledge Unpacking props (strictly y=1..7, completely clear of all 8 pedestals!)
+    // Leaning color-coded art books (left)
+    b.rect(ox + 6, 2, 2, 6, c.pillowA);
+    b.rect(ox + 8, 3, 2, 5, "#e5b869");
+    b.rect(ox + 10, 2, 2, 6, c.accent);
+    b.rect(ox + 12, 4, 2, 4, "#f4f1ea");
+    b.px(ox + 14, 5, c.pillowB); b.px(ox + 14, 6, c.pillowB); b.px(ox + 15, 7, c.pillowB);
+    // 2 tiny ceramic vases (center-left)
+    b.rect(ox + 22, 4, 3, 4, "#f4f1ea"); b.px(ox + 23, 3, "#6eac74");
+    b.rect(ox + 26, 3, 3, 5, "#7fa2b4"); b.px(ox + 27, 2, "#e5edf2");
+    // Retro mini camera (center-right)
+    b.rect(ox + 35, 4, 6, 4, "#2f3645");
+    b.rect(ox + 35, 4, 6, 1, "#cbd5e1");
+    b.rect(ox + 37, 5, 2, 2, "#94a3b8");
+    b.px(ox + 39, 3, "#e2e8f0");
+    // Linen storage box w/ 1px brass pull (right-center)
+    b.rect(ox + 45, 3, 9, 5, "#e8e1d4");
+    b.rect(ox + 45, 3, 9, 1, "#f7f4ec");
+    b.rect(ox + 48, 5, 3, 1, brass);
+    // Potted mini pothos on outer right corner with trailing vine cascading outside shelf edge!
+    b.rect(ox + 56, 4, 4, 4, "#cb7b55");
+    b.rect(ox + 56, 2, 5, 3, "#4e865d");
+    b.rect(ox + 58, 1, 3, 2, "#78b57d");
+    // Cascading trailing vine along outer right edge (local x = 62..65, clear of trophies!)
+    b.rect(62, 4, 2, 5, "#4e865d");
+    b.px(64, 7, "#6eac74"); b.px(63, 9, "#78b57d");
+    b.rect(63, 10, 2, 4, "#3e704c");
+    b.px(64, 13, "#6eac74"); b.px(62, 14, "#4e865d");
+    b.rect(63, 15, 2, 3, "#6eac74");
+    b.px(64, 18, "#87c489");
     b.outline(ink);
     sprites.trophyShelf = b.canvas;
+  }
+
+  // 13b) Clear-Corner Wooden Coat Rack w/ Cap + Glazed Ceramic Umbrella Stand (14 × 30)
+  {
+    const b = createPixelBuffer(14, 30);
+    // Tripod wooden base & slender central pole
+    b.rect(3, 26, 7, 2, c.tableWoodDark);
+    b.rect(5, 6, 2, 21, c.tableWood);
+    b.rect(5, 6, 1, 20, c.tableWoodHi);
+    // Brass hooks near top
+    b.rect(3, 8, 2, 1, brass);
+    b.rect(7, 9, 2, 1, brass);
+    // Hanging cap & draped scarf
+    b.rect(4, 3, 4, 3, c.pillowA);
+    b.rect(3, 5, 6, 1, shadeHex(c.pillowA, -18));
+    b.rect(7, 9, 3, 7, c.pillowB);
+    b.px(8, 16, "#f7f4ec");
+    // Glazed ceramic umbrella stand beside base w/ 2 tiny umbrella handles
+    b.rect(8, 19, 4, 8, "#7b98a8");
+    b.rect(8, 19, 4, 1, "#a7c1cf");
+    b.px(9, 16, "#d97706"); b.px(9, 17, "#d97706"); b.px(9, 18, "#334155");
+    b.px(11, 17, "#e11d48"); b.px(11, 18, "#475569");
+    b.outline(ink);
+    sprites.coatRack = b.canvas;
   }
 
   // 14) Arched Brass Floor Lamp (16 × 32)
   {
     const b = createPixelBuffer(16, 32);
     b.oval(6, 29, 4, 2, "#3a404f");
-    b.rect(5, 8, 2, 21, c.brass);
-    b.rect(6, 6, 4, 2, c.brass);
-    b.rect(9, 7, 2, 3, c.brass);
+    b.px(5, 28, "#64748b");
+    b.rect(5, 8, 2, 21, brass);
+    b.rect(5, 8, 1, 20, brassHi);
+    b.rect(6, 6, 4, 2, brass);
+    b.rect(9, 7, 2, 3, brass);
     b.roundRect(7, 9, 7, 5, "#f7ebd0");
     b.rect(8, 10, 5, 2, "#ffffff");
+    b.px(10, 12, "#e6d4ae");
     b.outline(ink);
     sprites.floorLamp = b.canvas;
   }
 
-  // 15) 4 Potted Pixel Plant Species × 4 Pot Styles
+  // 15) 4 Potted Pixel Plant Species × 4 Differentiated Pot Styles × 3 Sway Frames (-1, 0, +1)
+  //     STRICT INVARIANT: Pot (y=21..33, all 26 cols) & lower stem (y=19..20) are 100% bit-exact
+  //     identical across dx = -1, 0, +1 while only upper foliage sways!
   sprites.plants = {};
-  for (const kind of ["monstera", "fiddle", "olive", "bamboo"]) {
-    sprites.plants[kind] = {};
-    for (const [potName, potCol] of Object.entries(POT_HEX)) {
-      const b = createPixelBuffer(24, 34);
-      const potShade = shadeHex(potCol, -22);
-      const potHi = shadeHex(potCol, 14);
-      b.rect(7, 23, 10, 8, potCol);
-      b.rect(6, 21, 12, 3, potHi);
-      b.rect(13, 24, 4, 7, potShade);
-      b.rect(8, 22, 8, 1, "#5c4a3a");
-
-      if (kind === "fiddle") {
-        b.rect(11, 10, 2, 12, "#755942");
-        const leaves = [
-          [7, 13, 5, 4, "#3b6d4c"], [16, 13, 5, 4, "#3b6d4c"],
-          [11, 8, 6, 5, "#4e865d"], [6, 9, 4, 3, "#5a9667"],
-          [17, 9, 4, 3, "#5a9667"], [12, 5, 5, 4, "#6eac74"],
-          [9, 11, 3, 2, "#7cb980"], [14, 7, 3, 2, "#87c489"],
-        ];
-        for (const [lx, ly, rx, ry, col] of leaves) b.oval(lx, ly, rx, ry, col);
-      } else if (kind === "monstera") {
-        b.rect(11, 14, 2, 8, "#477853");
-        b.oval(7, 16, 5, 4, "#3a6b4b");
-        b.oval(17, 16, 5, 4, "#3a6b4b");
-        b.oval(12, 12, 6, 5, "#4f885e");
-        b.oval(8, 11, 4, 3, "#62a06d");
-        b.oval(16, 11, 4, 3, "#62a06d");
-        b.oval(12, 9, 4, 3, "#78b57d");
-        b.px(7, 15, "#2b5239"); b.px(16, 15, "#2b5239"); b.px(12, 11, "#376747");
-      } else if (kind === "olive") {
-        b.rect(11, 11, 2, 11, "#856a50");
-        b.rect(9, 13, 2, 1, "#856a50");
-        b.rect(13, 12, 2, 1, "#856a50");
-        const foliage = [
-          [8, 11, 4, 3, "#5e7c64"], [15, 11, 4, 3, "#5e7c64"],
-          [12, 7, 5, 4, "#749679"], [7, 8, 3, 2, "#8eb092"],
-          [16, 8, 3, 2, "#8eb092"], [12, 5, 4, 2.5, "#a6c6a8"],
-        ];
-        for (const [lx, ly, rx, ry, col] of foliage) b.oval(lx, ly, rx, ry, col);
-      } else {
-        const stalks = [
-          [8, 9, 2, 13, "#4d8456"],
-          [11, 5, 2, 17, "#649e68"],
-          [14, 8, 2, 14, "#4d8456"],
-        ];
-        for (const [sx, sy, sw, sh, col] of stalks) {
-          b.rect(sx, sy, sw, sh, col);
-          for (let ny = sy + 3; ny < 21; ny += 4) b.rect(sx, ny, sw, 1, "#a9cf8b");
-        }
-        b.rect(5, 11, 4, 2, "#7ab478");
-        b.rect(15, 10, 4, 2, "#7ab478");
-        b.rect(9, 4, 6, 2, "#8fc989");
-        b.rect(6, 7, 4, 2, "#639f67");
-      }
-      b.outline(ink);
-      sprites.plants[kind][potName] = b.canvas;
+  sprites.getPlantFrames = (kind, pot) => {
+    const valid =
+      (kind === "monstera" || kind === "fiddle" || kind === "olive" || kind === "bamboo") &&
+      Object.prototype.hasOwnProperty.call(POT_HEX, pot);
+    const safeKind = valid ? kind : "monstera";
+    const safePot = valid ? pot : "terracotta";
+    let byPot = sprites.plants[safeKind];
+    if (!byPot) {
+      byPot = {};
+      sprites.plants[safeKind] = byPot;
     }
-  }
+    let frames = byPot[safePot];
+    if (!frames) {
+      const potCol = POT_HEX[safePot];
+      const potShade = shadeHex(potCol, -24);
+      const potHi = shadeHex(potCol, 16);
+      const ox = 1;
+      frames = [-1, 0, 1].map((dx) => {
+        const b = createPixelBuffer(26, 34);
+        // Fixed differentiated pot & soil (y=21..32, IDENTICAL across all 3 sway frames!)
+        if (safePot === "terracotta") {
+          // Ribbed terracotta planter with wide rim & bottom drip saucer
+          b.rect(ox + 7, 23, 10, 7, potCol);
+          b.rect(ox + 6, 21, 12, 3, potHi);
+          b.rect(ox + 13, 24, 4, 6, potShade);
+          // Subtle vertical fluted ribs
+          b.rect(ox + 9, 24, 1, 5, potHi);
+          b.rect(ox + 12, 24, 1, 5, potShade);
+          b.rect(ox + 15, 24, 1, 5, shadeHex(potShade, -10));
+          // Terracotta drip saucer
+          b.rect(ox + 6, 30, 12, 2, potShade);
+          b.rect(ox + 7, 30, 7, 1, potCol);
+        } else if (safePot === "ceramic_cream") {
+          // Smooth matte cream ceramic pot seated in a tiny footed walnut cross-stand!
+          b.rect(ox + 7, 22, 10, 7, "#efeae0");
+          b.rect(ox + 7, 22, 3, 7, "#ffffff");
+          b.rect(ox + 14, 22, 3, 7, "#d3cbbe");
+          b.rect(ox + 6, 21, 12, 2, "#f8f5ef");
+          // Walnut stand ring + slender legs
+          b.rect(ox + 6, 27, 12, 1, "#6f4e34");
+          b.rect(ox + 7, 28, 2, 4, "#593d27");
+          b.rect(ox + 15, 28, 2, 4, "#593d27");
+          b.rect(ox + 9, 30, 6, 1, "#7d593c");
+        } else if (safePot === "ceramic_sage") {
+          // Woven seagrass belly basket with warm oat upper band & diagonal weave!
+          b.rect(ox + 7, 22, 10, 9, "#c49c6a");
+          b.rect(ox + 6, 24, 12, 5, "#c49c6a");
+          b.rect(ox + 6, 21, 12, 2, "#e5d5b7"); // folded oat rim
+          for (let py = 23; py <= 30; py++) {
+            for (let px = ox + 7; px < ox + 17; px++) {
+              if (((px + py) & 1) === 0) b.px(px, py, "#9e7748");
+              else if (px < ox + 10) b.px(px, py, "#d8b484");
+            }
+          }
+          b.rect(ox + 7, 29, 10, 2, "#6a8870"); // dipped sage-green base stripe
+        } else {
+          // Glazed slate planter with double horizontal rim band & glossy specular streak
+          b.rect(ox + 7, 23, 10, 8, "#5d6b7c");
+          b.rect(ox + 6, 21, 12, 2, "#7c8ca0");
+          b.rect(ox + 7, 24, 10, 1, "#8ea0b5");
+          b.rect(ox + 13, 24, 4, 7, "#445060");
+          b.rect(ox + 8, 25, 1, 5, "#9fb2c7"); // glaze specular glint
+        }
+        b.rect(ox + 8, 22, 8, 1, "#5c4a3a"); // dark potting soil
+
+        if (safeKind === "fiddle") {
+          b.rect(ox + 11, 16, 2, 6, "#755942");
+          b.rect(ox + 11 + dx, 10, 2, 7, "#755942");
+          const leaves = [
+            [7, 13, 4.8, 3.6, "#315e40"], [16, 13, 4.8, 3.6, "#315e40"],
+            [11, 8, 6, 4.6, "#467f55"], [6, 9, 4, 3, "#569364"],
+            [17, 9, 4, 3, "#569364"], [12, 5, 5, 3.6, "#6eac74"],
+            [8, 12, 3, 2, "#5f9d6c"], [15, 12, 3, 2, "#4e885d"],
+            [9, 10, 2.6, 1.8, "#7cb980"], [14, 7, 3, 2, "#8ecb8f"],
+          ];
+          for (const [lx, ly, rx, ry, col] of leaves) b.oval(ox + lx + dx, ly, rx, ry, col);
+          // Crisp 1px pale leaf veins
+          b.px(ox + 7 + dx, 13, "#9dd69c");
+          b.px(ox + 16 + dx, 13, "#9dd69c");
+          b.px(ox + 12 + dx, 5, "#b3e4b0");
+        } else if (safeKind === "monstera") {
+          b.rect(ox + 11, 17, 2, 5, "#447350");
+          b.rect(ox + 11 + dx, 13, 2, 5, "#447350");
+          // Lower ovals stay strictly <= y=18 so outline stays <= y=19 and y=21..33 is 100% locked!
+          b.oval(ox + 7 + dx, 15, 4.6, 3.2, "#326142");
+          b.oval(ox + 17 + dx, 15, 4.6, 3.2, "#326142");
+          b.oval(ox + 12 + dx, 11, 6, 4.5, "#4b845a");
+          b.oval(ox + 8 + dx, 10, 4, 3, "#5e9c6a");
+          b.oval(ox + 16 + dx, 10, 4, 3, "#5e9c6a");
+          b.oval(ox + 12 + dx, 7, 4.5, 3, "#74b279");
+          b.oval(ox + 11 + dx, 6, 2.4, 1.5, "#92ce94");
+          // Signature monstera leaf fenestration slits
+          b.px(ox + 6 + dx, 14, "#244731"); b.px(ox + 8 + dx, 15, "#244731");
+          b.px(ox + 16 + dx, 14, "#244731"); b.px(ox + 18 + dx, 15, "#244731");
+          b.px(ox + 10 + dx, 10, "#336041"); b.px(ox + 14 + dx, 10, "#336041");
+        } else if (safeKind === "olive") {
+          b.rect(ox + 11, 16, 2, 6, "#856a50");
+          b.rect(ox + 11 + dx, 11, 2, 6, "#856a50");
+          b.rect(ox + 9 + dx, 13, 2, 1, "#856a50");
+          b.rect(ox + 13 + dx, 12, 2, 1, "#856a50");
+          const foliage = [
+            [8, 12, 4.2, 3, "#516e57"], [15, 12, 4.2, 3, "#516e57"],
+            [12, 8, 5.2, 4, "#6f9274"], [7, 8, 3.2, 2.2, "#87aa8c"],
+            [16, 8, 3.2, 2.2, "#87aa8c"], [12, 5, 4.2, 2.6, "#a4c6a6"],
+            [10, 7, 2, 1.4, "#bfd9bf"],
+          ];
+          for (const [lx, ly, rx, ry, col] of foliage) b.oval(ox + lx + dx, ly, rx, ry, col);
+          // Tiny silvery-dark olive accents
+          b.px(ox + 9 + dx, 11, "#3f5242"); b.px(ox + 15 + dx, 9, "#3f5242");
+        } else {
+          const splitY = 15;
+          const stalks = [
+            [8, 9, 2, 13, "#498052"],
+            [11, 5, 2, 17, "#629c66"],
+            [14, 8, 2, 14, "#498052"],
+          ];
+          for (const [sx, sy, sw, , col] of stalks) {
+            b.rect(ox + sx, splitY, sw, 22 - splitY, col);
+            b.rect(ox + sx + dx, sy, sw, splitY - sy + 1, col);
+            for (let ny = sy + 3; ny < 21; ny += 4) {
+              b.rect(ox + sx + (ny < splitY ? dx : 0), ny, sw, 1, "#b2d892");
+            }
+          }
+          b.rect(ox + 5 + dx, 11, 4, 2, "#7ab478"); b.px(ox + 5 + dx, 11, "#9bd496");
+          b.rect(ox + 15 + dx, 10, 4, 2, "#7ab478"); b.px(ox + 18 + dx, 10, "#9bd496");
+          b.rect(ox + 9 + dx, 4, 6, 2, "#8fc989"); b.rect(ox + 10 + dx, 3, 4, 1, "#b0e2a8");
+          b.rect(ox + 6 + dx, 7, 4, 2, "#639f67");
+          b.rect(ox + 14 + dx, 6, 4, 2, "#5b9660");
+        }
+        b.outline(ink);
+        return b.canvas;
+      });
+      byPot[safePot] = frames;
+    }
+    return frames;
+  };
 
   // 16) All 8 Crisp Pixel Trophy Icons
   sprites.trophies = bakeTrophySprites(ink);
@@ -1614,12 +2562,14 @@ function bakeThemeSprites(theme) {
 
 function bakeRoomBaseCache(rctx, layout) {
   const c = layout.theme.colors;
+  const craft = getThemeCraftPixel(layout.themeId);
   const ink = c.ink || DEFAULT_INK;
+  const brass = c.brass || "#d9ae62";
   const floorTones = [
-    c.floorBase,
-    c.floorAlt,
-    c.floorHighlight,
-    mixHex(c.floorBase, c.floorAlt, 0.5),
+    craft.woodBase,
+    craft.woodAlt,
+    craft.woodHi,
+    craft.woodMid,
   ];
 
   rctx.clearRect(0, 0, WORLD_W, WORLD_H);
@@ -1655,7 +2605,7 @@ function bakeRoomBaseCache(rctx, layout) {
   const fw = layout.floorBounds.width * TILE;
   const fh = layout.floorBounds.height * TILE;
 
-  // 1) Staggered Oak / Hinoki / Loft / Maple Floorboards with subtle highlight grain
+  // 1) Tier-1 Richer Staggered Straight-Grain Oak / Hinoki / Loft / Maple Floorboards
   const plankH = 7;
   for (let py = fy0; py < fy0 + fh; py += plankH) {
     const rowIdx = ((py - fy0) / plankH) | 0;
@@ -1665,34 +2615,53 @@ function bakeRoomBaseCache(rctx, layout) {
     for (let px = fx0 - offset; px < fx0 + fw; px += plankLen) {
       const xStart = Math.max(fx0, px);
       const xEnd = Math.min(fx0 + fw, px + plankLen);
-      if (xEnd <= xStart) continue;
+      const segW = xEnd - xStart;
+      if (segW <= 0) continue;
       const seg = Math.floor((px + offset) / plankLen);
       const toneIdx = (rowIdx * 5 + seg * 3) & 3;
       rctx.fillStyle = floorTones[toneIdx];
-      rctx.fillRect(xStart, py, xEnd - xStart, h);
-      // Subtle Unpacking-style 1px warm sunlit wood grain glint on selected boards
-      if (((rowIdx * 7 + seg * 11) & 7) === 0 && xEnd - xStart > 14 && h > 3) {
-        rctx.fillStyle = c.floorHighlight;
-        rctx.fillRect(xStart + 3, py + 1, Math.min(12, xEnd - xStart - 6), 1);
+      rctx.fillRect(xStart, py, segW, h);
+      // Tactile straight-grain wood streaks (clean horizontal fiber lines, zero speckle noise!)
+      if (segW > 12 && h >= 5) {
+        const hash = (rowIdx * 17 + seg * 31) & 15;
+        if (hash < 6) {
+          rctx.fillStyle = craft.woodGrainHi;
+          rctx.fillRect(xStart + 3, py + 1, Math.min(18, segW - 6), 1);
+        }
+        if (hash % 3 === 1) {
+          rctx.fillStyle = craft.woodGrainLo;
+          rctx.fillRect(xStart + 5 + (hash & 3), py + 3, Math.min(16, segW - 9), 1);
+        }
+        if (hash === 2 || hash === 11) {
+          rctx.fillStyle = craft.woodGrainLo;
+          rctx.fillRect(xStart + 2, py + 4, Math.min(9, segW - 5), 1);
+        }
       }
       if (xStart > fx0) {
-        rctx.fillStyle = c.floorPlankLine;
+        rctx.fillStyle = craft.woodLine;
         rctx.fillRect(xStart, py, 1, h);
       }
     }
-    rctx.fillStyle = c.floorPlankLine;
+    rctx.fillStyle = craft.woodLine;
     rctx.fillRect(fx0, py + h - 1, fw, 1);
   }
 
-  // Soft baseboard ambient occlusion right below the north sill & side walls
-  rctx.fillStyle = "rgba(44, 46, 56, 0.08)";
+  // North & side wall baseboard wood molding + grounded ambient occlusion shadow
+  rctx.fillStyle = craft.baseboard;
   rctx.fillRect(fx0, fy0, fw, 3);
-  rctx.fillStyle = "rgba(44, 46, 56, 0.04)";
-  rctx.fillRect(fx0, fy0 + 3, fw, 3);
+  rctx.fillStyle = craft.baseboardHi;
+  rctx.fillRect(fx0, fy0, fw, 1);
+  rctx.fillStyle = craft.baseboard;
   rctx.fillRect(fx0, fy0, 2, fh);
   rctx.fillRect(fx0 + fw - 2, fy0, 2, fh);
+  rctx.fillStyle = "rgba(38, 42, 56, 0.11)";
+  rctx.fillRect(fx0, fy0 + 3, fw, 2);
+  rctx.fillStyle = "rgba(38, 42, 56, 0.05)";
+  rctx.fillRect(fx0, fy0 + 5, fw, 3);
+  rctx.fillRect(fx0 + 2, fy0 + 3, 2, fh - 3);
+  rctx.fillRect(fx0 + fw - 4, fy0 + 3, 2, fh - 3);
 
-  // 2) Glass Strategy Room Inset Limestone / Tatami Flooring
+  // 2) Tier-2 Glass Strategy Room Inset Limestone / Tatami Flooring + Clean Bordered Oval Rug
   {
     const mr = layout.meetingRoom;
     const sx = Math.round((mr.gx + 0.35) * TILE);
@@ -1707,57 +2676,114 @@ function bakeRoomBaseCache(rctx, layout) {
     rctx.strokeStyle = c.meetingBorder;
     rctx.lineWidth = 1;
     rctx.strokeRect(sx + 0.5, sy + 0.5, sw - 1, sh - 1);
+
+    // Clean bordered oval pixel rug centered under conference table (clamped safely inside room!)
+    const rcx = Math.round(mr.table.gx * TILE);
+    const rcy = Math.round(mr.table.gy * TILE + 2);
+    const orx = Math.min(48, Math.max(26, ((sw * 0.40) | 0)));
+    const ory = Math.min(26, Math.max(16, ((sh * 0.34) | 0)));
+    const fillPixelOval = (cx, cy, rx, ry, col) => {
+      rctx.fillStyle = col;
+      const yMin = Math.max(sy + 2, Math.ceil(cy - ry));
+      const yMax = Math.min(sy + sh - 3, Math.floor(cy + ry));
+      for (let y = yMin; y <= yMax; y++) {
+        const ny = (y - cy) / ry;
+        const span = Math.sqrt(Math.max(0, 1 - ny * ny)) * rx;
+        const x0 = Math.max(sx + 2, Math.round(cx - span));
+        const x1 = Math.min(sx + sw - 2, Math.round(cx + span));
+        if (x1 > x0) rctx.fillRect(x0, y, x1 - x0, 1);
+      }
+    };
+    fillPixelOval(rcx + 1, rcy + 1, orx, ory, "rgba(38, 42, 56, 0.08)");
+    fillPixelOval(rcx, rcy, orx, ory, craft.meetRugBorder);
+    fillPixelOval(rcx, rcy, orx - 2, ory - 2, craft.meetRugBase);
+    fillPixelOval(rcx, rcy, orx - 5, ory - 4, craft.meetRugBorder);
+    fillPixelOval(rcx, rcy, orx - 6, ory - 5, craft.meetRugInner);
   }
 
-  // 3) Specialty Espresso Bar Speckled Terrazzo Floor Zone
+  // 3) Tier-3 Specialty Espresso Bar / Pantry Clean Matte Limestone Tile Zone
+  //    (ZERO terrazzo speckles! Relative luminance delta >= 0.30 vs wood + brushed-brass trim!)
   {
     const eb = layout.espressoBar;
     const ex = (eb.gx * TILE) | 0;
     const ey = (eb.gy * TILE) | 0;
     const ew = (eb.gw * TILE) | 0;
     const eh = (eb.gh * TILE) | 0;
-    rctx.fillStyle = c.terrazzoBase;
-    rctx.fillRect(ex, ey, ew, eh);
-    rctx.fillStyle = c.terrazzoBorder;
-    for (let tx = ex; tx <= ex + ew; tx += 24) rctx.fillRect(tx, ey, 1, eh);
-    for (let ty = ey; ty <= ey + eh; ty += 24) rctx.fillRect(ex, ty, ew, 1);
-    const trng = createSeededRng((layout.seedHash ^ 0x51a9) >>> 0);
-    const chipCount = Math.round((ew * eh) / 260);
-    for (let i = 0; i < chipCount; i++) {
-      const dx = ex + 2 + ((trng() * Math.max(1, ew - 4)) | 0);
-      const dy = ey + 2 + ((trng() * Math.max(1, eh - 4)) | 0);
-      rctx.fillStyle = c.terrazzoChips[(trng() * c.terrazzoChips.length) | 0];
-      rctx.fillRect(dx, dy, 1, 1);
+    const tileSz = 16;
+    for (let ty = ey, r = 0; ty < ey + eh; ty += tileSz, r++) {
+      const th = Math.min(tileSz, ey + eh - ty);
+      for (let tx = ex, col = 0; tx < ex + ew; tx += tileSz, col++) {
+        const tw = Math.min(tileSz, ex + ew - tx);
+        rctx.fillStyle = ((r + col) & 1) === 0 ? craft.pantryBase : craft.pantryAlt;
+        rctx.fillRect(tx, ty, tw, th);
+        // Crisp 1px top-left matte limestone bevel glint
+        if (tw > 4 && th > 4) {
+          rctx.fillStyle = "rgba(255, 255, 255, 0.42)";
+          rctx.fillRect(tx + 1, ty + 1, tw - 2, 1);
+        }
+      }
     }
-    rctx.strokeStyle = c.terrazzoBorder;
-    rctx.lineWidth = 1;
-    rctx.strokeRect(ex + 0.5, ey + 0.5, ew - 1, eh - 1);
+    // Fine 1px limestone tile grout grid
+    rctx.fillStyle = craft.pantryGrout;
+    for (let tx = ex; tx <= ex + ew; tx += tileSz) rctx.fillRect(tx, ey, 1, eh);
+    for (let ty = ey; ty <= ey + eh; ty += tileSz) rctx.fillRect(ex, ty, ew, 1);
+    // Crisp 1px brushed-brass transition trim strip & soft outer shadow edge
+    rctx.fillStyle = "rgba(38, 42, 56, 0.14)";
+    rctx.fillRect(ex - 1, ey - 1, ew + 2, 1);
+    rctx.fillRect(ex - 1, ey + eh, ew + 2, 1);
+    rctx.fillRect(ex - 1, ey, 1, eh);
+    rctx.fillRect(ex + ew, ey, 1, eh);
+    rctx.fillStyle = brass;
+    rctx.fillRect(ex, ey, ew, 1);
+    rctx.fillRect(ex, ey + eh - 1, ew, 1);
+    rctx.fillRect(ex, ey, 1, eh);
+    rctx.fillRect(ex + ew - 1, ey, 1, eh);
   }
 
-  // 4) Cozy Lounge Woven Pixel Rug with Fringe
+  // 4) Tier-4 High-Contrast Double-Inset Bordered Woven Lounge Rug with Fringe
   {
     const rug = layout.lounge.rug;
     const lx = (rug.gx * TILE + 2) | 0;
     const ly = (rug.gy * TILE + 2) | 0;
     const lw = (rug.gw * TILE - 4) | 0;
     const lh = (rug.gh * TILE - 4) | 0;
-    rctx.fillStyle = "rgba(44, 46, 56, 0.08)";
-    rctx.fillRect(lx + 2, ly + 2, lw, lh);
-    rctx.fillStyle = c.rugBase;
+    // Soft grounded contact shadow
+    rctx.fillStyle = "rgba(32, 36, 48, 0.14)";
+    rctx.fillRect(lx + 1, ly + 2, lw + 1, lh);
+    // Outer dark binding & rich colored border frame
+    rctx.fillStyle = craft.rugOuterBorder;
     rctx.fillRect(lx, ly, lw, lh);
-    rctx.fillStyle = c.rugInner;
-    rctx.fillRect(lx + 5, ly + 5, lw - 10, lh - 10);
-    rctx.fillStyle = c.rugBorder;
-    rctx.fillRect(lx + 3, ly + 3, lw - 6, 1);
-    rctx.fillRect(lx + 3, ly + lh - 4, lw - 6, 1);
-    rctx.fillRect(lx + 3, ly + 3, 1, lh - 6);
-    rctx.fillRect(lx + lw - 4, ly + 3, 1, lh - 6);
-    rctx.fillStyle = c.rugBase;
-    for (let sy = ly + 10; sy < ly + lh - 8; sy += 6) {
-      rctx.fillRect(lx + 9, sy, lw - 18, 1);
+    rctx.fillStyle = craft.rugBase;
+    rctx.fillRect(lx + 1, ly + 1, lw - 2, lh - 2);
+    // First inset light field
+    rctx.fillStyle = craft.rugInner;
+    rctx.fillRect(lx + 6, ly + 6, lw - 12, lh - 12);
+    // Double-inset warm accent rule inside border
+    rctx.fillStyle = craft.rugInnerBorder;
+    rctx.fillRect(lx + 4, ly + 4, lw - 8, 1);
+    rctx.fillRect(lx + 4, ly + lh - 5, lw - 8, 1);
+    rctx.fillRect(lx + 4, ly + 4, 1, lh - 8);
+    rctx.fillRect(lx + lw - 5, ly + 4, 1, lh - 8);
+    // Second thin inner woven rule
+    rctx.fillStyle = craft.rugBase;
+    rctx.fillRect(lx + 8, ly + 8, lw - 16, 1);
+    rctx.fillRect(lx + 8, ly + lh - 9, lw - 16, 1);
+    rctx.fillRect(lx + 8, ly + 8, 1, lh - 16);
+    rctx.fillRect(lx + lw - 9, ly + 8, 1, lh - 16);
+    // Geometric corner diamonds
+    rctx.fillStyle = craft.rugInnerBorder;
+    rctx.fillRect(lx + 2, ly + 2, 2, 2);
+    rctx.fillRect(lx + lw - 4, ly + 2, 2, 2);
+    rctx.fillRect(lx + 2, ly + lh - 4, 2, 2);
+    rctx.fillRect(lx + lw - 4, ly + lh - 4, 2, 2);
+    // Subtle flat-weave horizontal stripes
+    rctx.fillStyle = craft.rugStripe;
+    for (let sy = ly + 12; sy < ly + lh - 10; sy += 5) {
+      rctx.fillRect(lx + 11, sy, lw - 22, 1);
     }
-    rctx.fillStyle = c.rugInner;
-    for (let sy = ly + 3; sy < ly + lh - 3; sy += 3) {
+    // Crisp side tassel fringe
+    rctx.fillStyle = craft.rugFringe;
+    for (let sy = ly + 2; sy < ly + lh - 2; sy += 3) {
       rctx.fillRect(lx - 2, sy, 2, 1);
       rctx.fillRect(lx + lw, sy, 2, 1);
     }
@@ -1777,8 +2803,10 @@ function bakeRoomBaseCache(rctx, layout) {
 }
 
 /**
- * Pre-bake static north window frame, mullions, specular streaks, structural piers,
- * framed art canvases, floating espresso mug shelf & brass crest once on `setLayout`.
+ * Pre-bake static north window frame, oak windowsill ledge w/ mini succulents & books,
+ * mullions, specular streaks, structural piers, crisp pixel wall clock + mini pinboard,
+ * theme-tailored matted gallery wall art, double stocked espresso shelves w/ trailing pothos
+ * & brass crest once on `setLayout`.
  * Returns the pixel center `{ x, y }` of the wall clock so only the 2 hands animate per frame!
  */
 function bakeWindowFrameCache(fctx, layout) {
@@ -1788,7 +2816,9 @@ function bakeWindowFrameCache(fctx, layout) {
   const ww = WORLD_W - 32;
   const wh = 60;
   const c = layout.theme.colors;
+  const craft = getThemeCraftPixel(layout.themeId);
   const ink = c.ink || DEFAULT_INK;
+  const brass = c.brass || "#d9ae62";
   const mullion = c.glassMullion || "#363c4b";
 
   // Crisp diagonal specular reflections across window glass
@@ -1809,12 +2839,21 @@ function bakeWindowFrameCache(fctx, layout) {
   fctx.fillStyle = shadeHex(mullion, 22);
   fctx.fillRect(wx, wy + 13, ww, 1);
 
+  // Track opaque pier & shelf spans so windowsill micro-props sit strictly on clear glass bays!
+  const blockedSpans = [];
+  const hasCredShelf = Boolean(layout.espressoBar && layout.espressoBar.credenza.gy <= 6);
+  if (hasCredShelf) {
+    const cred = layout.espressoBar.credenza;
+    blockedSpans.push([(cred.gx * TILE) - 4, (cred.gx + cred.gw) * TILE + 4]);
+  }
+
   let clockCenter = null;
 
   if (layout.decor) {
-    // Structural pier behind wallClock
+    // Structural pier behind wallClock + tiny wall pinboard/calendar below clock
     const clkP = gridToPixel(layout.decor.wallClock.gx, 0);
     const pierX = clamp(clkP.x - 1, wx + 4, wx + ww - 22);
+    blockedSpans.push([pierX - 3, pierX + 21]);
     fctx.fillStyle = ink;
     fctx.fillRect(pierX - 1, wy, 20, wh);
     fctx.fillStyle = c.wallPlaster;
@@ -1822,25 +2861,60 @@ function bakeWindowFrameCache(fctx, layout) {
     fctx.fillStyle = c.wallShade;
     fctx.fillRect(pierX, wy + wh - 6, 18, 5);
 
-    // Static Wall Clock Dial
+    // Crisp Pixel Wall Clock w/ wood/brass rim & cardinal + minor dial ticks
     const cx = pierX + 9;
-    const cy = wy + 26;
+    const cy = wy + 22;
     clockCenter = { x: cx, y: cy };
     fctx.fillStyle = ink;
-    fctx.fillRect(cx - 5, cy - 5, 11, 11);
-    fctx.fillStyle = "#ffffff";
-    fctx.fillRect(cx - 4, cy - 4, 9, 9);
-    fctx.fillStyle = c.brass;
+    fctx.fillRect(cx - 6, cy - 5, 13, 11);
+    fctx.fillRect(cx - 5, cy - 6, 11, 13);
+    fctx.fillStyle = brass;
+    fctx.fillRect(cx - 5, cy - 4, 11, 9);
+    fctx.fillRect(cx - 4, cy - 5, 9, 11);
+    fctx.fillStyle = "#fdfbf5";
+    fctx.fillRect(cx - 4, cy - 3, 9, 7);
+    fctx.fillRect(cx - 3, cy - 4, 7, 9);
+    // Cardinal & corner hour ticks
+    fctx.fillStyle = ink;
     fctx.fillRect(cx, cy - 4, 1, 1);
     fctx.fillRect(cx, cy + 4, 1, 1);
     fctx.fillRect(cx - 4, cy, 1, 1);
     fctx.fillRect(cx + 4, cy, 1, 1);
+    fctx.fillStyle = "#94a3b8";
+    fctx.fillRect(cx - 3, cy - 3, 1, 1);
+    fctx.fillRect(cx + 3, cy - 3, 1, 1);
+    fctx.fillRect(cx - 3, cy + 3, 1, 1);
+    fctx.fillRect(cx + 3, cy + 3, 1, 1);
 
-    // Framed Modern Artworks on North Piers
-    for (const art of layout.decor.framedArt || []) {
+    // Mini wall cork pinboard / calendar card mounted neatly below the clock on same pier
+    const pbx = pierX + 3;
+    const pby = wy + 34;
+    fctx.fillStyle = ink;
+    fctx.fillRect(pbx, pby, 12, 13);
+    fctx.fillStyle = "#c89f6e";
+    fctx.fillRect(pbx + 1, pby + 1, 10, 11);
+    // Tiny calendar slip (top-left) + pinned colorful notes
+    fctx.fillStyle = "#ffffff";
+    fctx.fillRect(pbx + 2, pby + 2, 4, 5);
+    fctx.fillStyle = c.pillowA;
+    fctx.fillRect(pbx + 2, pby + 2, 4, 1);
+    fctx.fillStyle = "#fde68a";
+    fctx.fillRect(pbx + 7, pby + 3, 3, 3);
+    fctx.fillStyle = "#bae6fd";
+    fctx.fillRect(pbx + 3, pby + 8, 4, 3);
+    fctx.fillStyle = "#ef4444";
+    fctx.fillRect(pbx + 8, pby + 3, 1, 1); // pinhead
+    fctx.fillStyle = "#22c55e";
+    fctx.fillRect(pbx + 8, pby + 8, 2, 2);
+
+    // Theme-Tailored Matted Gallery Wall Artworks on North Piers
+    const themeId = layout.themeId || "nordic";
+    for (let ai = 0; ai < (layout.decor.framedArt || []).length; ai++) {
+      const art = layout.decor.framedArt[ai];
       const ap = gridToPixel(art.gx, 0);
       const aw = Math.max(18, art.gw * TILE);
       const ax = clamp(ap.x, wx + 2, wx + ww - aw - 2);
+      blockedSpans.push([ax - 3, ax + aw + 3]);
       fctx.fillStyle = ink;
       fctx.fillRect(ax - 1, wy, aw + 2, wh);
       fctx.fillStyle = c.wallPlaster;
@@ -1848,76 +2922,228 @@ function bakeWindowFrameCache(fctx, layout) {
       fctx.fillStyle = c.wallShade;
       fctx.fillRect(ax, wy + wh - 6, aw, 5);
 
-      const fx = ax + 3;
-      const fy = wy + 16;
-      const fw = aw - 6;
-      const fh = 22;
+      const fx = ax + 2;
+      const fy = wy + 14;
+      const fw = aw - 4;
+      const fh = 24;
+      // Subtle frame shadow, oak/dark frame & crisp double gallery mat
+      fctx.fillStyle = "rgba(38, 42, 56, 0.14)";
+      fctx.fillRect(fx + 1, fy + fh, fw, 2);
       fctx.fillStyle = ink;
       fctx.fillRect(fx, fy, fw, fh);
-      fctx.fillStyle = "#faf8f3";
+      fctx.fillStyle = c.tableWoodHi;
       fctx.fillRect(fx + 1, fy + 1, fw - 2, fh - 2);
-      if (art.variant === "bauhaus") {
-        fctx.fillStyle = c.pillowA;
-        fctx.fillRect(fx + 3, fy + 3, Math.max(4, fw >> 2), 9);
-        fctx.fillStyle = c.accent;
-        fctx.fillRect(fx + 3 + (fw >> 2), fy + 10, Math.max(4, fw >> 2), 8);
-        fctx.fillStyle = c.brass;
-        fctx.fillRect(fx + fw - 7, fy + 4, 4, 4);
+      fctx.fillStyle = "#faf8f3";
+      fctx.fillRect(fx + 2, fy + 2, fw - 4, fh - 4);
+      // Inner art window
+      const ix = fx + 3;
+      const iy = fy + 3;
+      const iw = Math.max(6, fw - 6);
+      const ih = fh - 6;
+
+      if (themeId === "coastal" && (art.variant === "horizon" || ai === 0)) {
+        // Coastal lighthouse & sunlit sea cove
+        fctx.fillStyle = "#9fd3f5"; fctx.fillRect(ix, iy, iw, 10);
+        fctx.fillStyle = "#fef3c7"; fctx.fillRect(ix + 2, iy + 2, 3, 3);
+        fctx.fillStyle = "#3b82b6"; fctx.fillRect(ix, iy + 10, iw, ih - 10);
+        fctx.fillStyle = "#e0f2fe"; fctx.fillRect(ix + 1, iy + 12, Math.max(3, iw - 5), 1);
+        const lhx = ix + Math.max(2, iw - 6);
+        fctx.fillStyle = "#ffffff"; fctx.fillRect(lhx, iy + 5, 3, 8);
+        fctx.fillStyle = "#e05a47"; fctx.fillRect(lhx, iy + 7, 3, 2);
+        fctx.fillStyle = "#fbbf24"; fctx.fillRect(lhx + 1, iy + 4, 1, 1);
+      } else if (themeId === "kyoto" && (art.variant === "horizon" || ai === 0)) {
+        // Kyoto mist mountain & crimson torii motif
+        fctx.fillStyle = "#f2ebe0"; fctx.fillRect(ix, iy, iw, ih);
+        fctx.fillStyle = "#d97757"; fctx.fillRect(ix + (iw >> 1) - 2, iy + 2, 4, 4);
+        fctx.fillStyle = "#6c8772"; fctx.fillRect(ix, iy + 9, iw, 9);
+        fctx.fillStyle = "#4b6652"; fctx.fillRect(ix + 1, iy + 7, Math.max(4, iw >> 1), 6);
+        fctx.fillStyle = "#c43c2c";
+        const tx = ix + (iw >> 1) - 3;
+        fctx.fillRect(tx, iy + 10, 6, 1);
+        fctx.fillRect(tx + 1, iy + 11, 1, 5);
+        fctx.fillRect(tx + 4, iy + 11, 1, 5);
+      } else if (art.variant === "bauhaus" || (themeId === "loft" && ai === 0)) {
+        // Geometric Bauhaus / Loft modernist print
+        fctx.fillStyle = "#f3eee4"; fctx.fillRect(ix, iy, iw, ih);
+        fctx.fillStyle = c.pillowA; fctx.fillRect(ix + 1, iy + 1, Math.max(3, (iw >> 1) - 1), 8);
+        fctx.fillStyle = c.accent; fctx.fillRect(ix + (iw >> 1), iy + 8, Math.max(3, (iw >> 1) - 1), 8);
+        fctx.fillStyle = brass; fctx.fillRect(ix + iw - 5, iy + 2, 4, 4);
+        fctx.fillStyle = ink; fctx.fillRect(ix + 1, iy + 12, Math.max(3, (iw >> 1) - 2), 2);
       } else if (art.variant === "botanical") {
-        fctx.fillStyle = "#4d8456";
-        fctx.fillRect(fx + (fw >> 1), fy + 5, 1, 13);
-        fctx.fillStyle = "#7ab478";
-        fctx.fillRect(fx + (fw >> 1) - 3, fy + 7, 3, 3);
-        fctx.fillRect(fx + (fw >> 1) + 1, fy + 10, 3, 3);
+        // Framed botanical leaf study
+        fctx.fillStyle = "#f4f2ea"; fctx.fillRect(ix, iy, iw, ih);
+        const mx = ix + (iw >> 1);
+        fctx.fillStyle = "#3a6b48"; fctx.fillRect(mx, iy + 3, 1, ih - 5);
+        fctx.fillStyle = "#5c9967";
+        fctx.fillRect(mx - 3, iy + 5, 3, 3);
+        fctx.fillRect(mx + 1, iy + 8, 3, 3);
+        fctx.fillRect(mx - 2, iy + 11, 2, 2);
+        fctx.fillStyle = "#87c489";
+        fctx.fillRect(mx - 2, iy + 5, 1, 1);
+        fctx.fillRect(mx + 2, iy + 8, 1, 1);
       } else if (art.variant === "horizon") {
-        fctx.fillStyle = "#93c5fd";
-        fctx.fillRect(fx + 2, fy + 2, fw - 4, 9);
-        fctx.fillStyle = c.pillowA;
-        fctx.fillRect(fx + 2, fy + 11, fw - 4, 9);
-        fctx.fillStyle = "#fef3c7";
-        fctx.fillRect(fx + (fw >> 1) - 2, fy + 8, 4, 3);
+        // Nordic sunlit mountain & fjord horizon print
+        fctx.fillStyle = "#93c5fd"; fctx.fillRect(ix, iy, iw, 9);
+        fctx.fillStyle = "#fef3c7"; fctx.fillRect(ix + (iw >> 1) - 2, iy + 5, 4, 3);
+        fctx.fillStyle = "#64748b"; fctx.fillRect(ix + 1, iy + 7, Math.max(3, iw >> 1), 3);
+        fctx.fillStyle = c.pillowA; fctx.fillRect(ix, iy + 10, iw, ih - 10);
+        fctx.fillStyle = "#fde68a"; fctx.fillRect(ix + 2, iy + 12, Math.max(2, iw - 4), 1);
       } else {
+        // Minimalist ink calligraphy + red seal stamp
+        fctx.fillStyle = "#f6f2e8"; fctx.fillRect(ix, iy, iw, ih);
         fctx.fillStyle = ink;
-        fctx.fillRect(fx + 4, fy + 5, fw - 8, 2);
-        fctx.fillRect(fx + (fw >> 1), fy + 5, 2, 12);
+        fctx.fillRect(ix + 2, iy + 4, Math.max(3, iw - 4), 2);
+        fctx.fillRect(ix + (iw >> 1), iy + 4, 2, 10);
         fctx.fillStyle = "#dc2626";
-        fctx.fillRect(fx + fw - 5, fy + fh - 5, 2, 2);
+        fctx.fillRect(ix + iw - 3, iy + ih - 3, 2, 2);
+      }
+      // Subtle brass picture-light pin above wide gallery frames
+      if (fw >= 20) {
+        fctx.fillStyle = brass;
+        fctx.fillRect(fx + (fw >> 1) - 3, fy - 2, 6, 1);
       }
     }
   }
 
-  // Floating espresso mug shelf & mini pothos when credenza is near north wall
-  if (layout.espressoBar && layout.espressoBar.credenza.gy <= 6) {
-    const cred = layout.espressoBar.credenza;
-    const shx = (cred.gx * TILE + 6) | 0;
-    const shy = wy + wh - 11;
-    const shw = cred.gw * TILE - 12;
-    fctx.fillStyle = c.deskEdge;
-    fctx.fillRect(shx, shy + 2, shw, 3);
-    fctx.fillStyle = c.deskHighlight;
-    fctx.fillRect(shx, shy + 1, shw, 1);
-    fctx.fillStyle = ink;
-    fctx.fillRect(shx, shy + 5, shw, 1);
-    const mugCols = ["#d47452", "#f6f2e8", "#7ca382", "#e5b869", "#8ea7c7", "#c48ab5"];
-    for (let i = 0; i < 5; i++) {
-      const mx = shx + 8 + i * 16;
-      if (mx + 6 > shx + shw - 10) break;
-      fctx.fillStyle = ink;
-      fctx.fillRect(mx - 1, shy - 5, 6, 6);
-      fctx.fillStyle = mugCols[i % mugCols.length];
-      fctx.fillRect(mx, shy - 4, 4, 4);
-      fctx.fillStyle = "#ffffff";
-      fctx.fillRect(mx + 1, shy - 4, 1, 2);
+  // Oak windowsill ledge along entire north window bottom (y = 75..79 inside 82px cache!)
+  fctx.fillStyle = ink;
+  fctx.fillRect(wx - 1, wy + wh - 1, ww + 2, 1);
+  fctx.fillStyle = craft.sillTop;
+  fctx.fillRect(wx - 1, wy + wh, ww + 2, 2);
+  fctx.fillStyle = "rgba(255, 255, 255, 0.35)";
+  fctx.fillRect(wx, wy + wh, ww, 1);
+  fctx.fillStyle = craft.sillFront;
+  fctx.fillRect(wx - 1, wy + wh + 2, ww + 2, 2);
+  fctx.fillStyle = ink;
+  fctx.fillRect(wx - 1, wy + wh + 4, ww + 2, 1);
+
+  // Tiny deterministic windowsill mini-succulents & mini stacked books on clear sunlit bays
+  const isSpanClear = (x0, x1) => {
+    for (let i = 0; i < blockedSpans.length; i++) {
+      if (x1 > blockedSpans[i][0] && x0 < blockedSpans[i][1]) return false;
     }
-    fctx.fillStyle = "#4d875c";
-    fctx.fillRect(shx + shw - 10, shy - 5, 6, 5);
+    return true;
+  };
+  const sillY = wy + wh - 1;
+  for (let bay = 0; bay < 8; bay++) {
+    const bx = wx + 22 + bay * 64;
+    if (bx + 18 >= wx + ww) break;
+    if (!isSpanClear(bx - 2, bx + 20)) continue;
+    const kind = (bay + (layout.seedHash & 3)) % 3;
+    if (kind === 0) {
+      // Tiny potted windowsill succulent
+      fctx.fillStyle = ink; fctx.fillRect(bx, sillY - 6, 7, 6);
+      fctx.fillStyle = "#cb7b55"; fctx.fillRect(bx + 1, sillY - 3, 5, 3);
+      fctx.fillStyle = "#5a9667"; fctx.fillRect(bx + 1, sillY - 5, 5, 2);
+      fctx.fillStyle = "#87c489"; fctx.fillRect(bx + 2, sillY - 6, 3, 2);
+    } else if (kind === 1) {
+      // Tiny horizontal stack of 2 books + mini pebble bud vase
+      fctx.fillStyle = ink; fctx.fillRect(bx, sillY - 5, 10, 5);
+      fctx.fillStyle = c.accent; fctx.fillRect(bx + 1, sillY - 2, 8, 2);
+      fctx.fillStyle = "#f7f4ec"; fctx.fillRect(bx + 1, sillY - 4, 7, 2);
+      fctx.fillStyle = c.pillowA; fctx.fillRect(bx + 2, sillY - 4, 5, 1);
+      fctx.fillStyle = ink; fctx.fillRect(bx + 12, sillY - 5, 5, 5);
+      fctx.fillStyle = "#ede7dc"; fctx.fillRect(bx + 13, sillY - 3, 3, 3);
+      fctx.fillStyle = "#76b37d"; fctx.fillRect(bx + 13, sillY - 5, 3, 2);
+    } else {
+      // Pair of tiny sage & cream succulents
+      fctx.fillStyle = ink; fctx.fillRect(bx + 4, sillY - 5, 6, 5);
+      fctx.fillStyle = "#ede7dc"; fctx.fillRect(bx + 5, sillY - 2, 4, 2);
+      fctx.fillStyle = "#4d875c"; fctx.fillRect(bx + 5, sillY - 4, 4, 2);
+      fctx.fillStyle = "#f472b6"; fctx.fillRect(bx + 6, sillY - 5, 1, 1);
+    }
+  }
+
+  // Double stocked north-wall floating oak shelves above back credenza when near north wall:
+  // stacked mugs, tea tins, leaning recipe books, framed mini sign & dainty trailing pothos vines!
+  if (hasCredShelf) {
+    const cred = layout.espressoBar.credenza;
+    const shx = (cred.gx * TILE + 5) | 0;
+    const shw = Math.max(48, cred.gw * TILE - 10);
+    const drawOakShelf = (sy) => {
+      fctx.fillStyle = "rgba(38, 42, 56, 0.16)";
+      fctx.fillRect(shx + 1, sy + 5, shw, 2);
+      fctx.fillStyle = c.deskHighlight;
+      fctx.fillRect(shx, sy, shw, 1);
+      fctx.fillStyle = c.deskEdge;
+      fctx.fillRect(shx, sy + 1, shw, 3);
+      fctx.fillStyle = ink;
+      fctx.fillRect(shx, sy + 4, shw, 1);
+      // Tiny brass shelf brackets
+      fctx.fillStyle = brass;
+      fctx.fillRect(shx + 6, sy + 4, 2, 2);
+      fctx.fillRect(shx + shw - 8, sy + 4, 2, 2);
+    };
+
+    // Upper floating oak shelf (tea tins, leaning recipe books, tiny café sign, trailing left pothos!)
+    const syTop = wy + wh - 27;
+    drawOakShelf(syTop);
+    // Dainty trailing pothos at left end of upper shelf
+    fctx.fillStyle = ink; fctx.fillRect(shx + 2, syTop - 6, 7, 6);
+    fctx.fillStyle = "#cb7b55"; fctx.fillRect(shx + 3, syTop - 3, 5, 3);
+    fctx.fillStyle = "#4d875c"; fctx.fillRect(shx + 3, syTop - 6, 5, 3);
     fctx.fillStyle = "#76b37d";
-    fctx.fillRect(shx + shw - 9, shy - 4, 3, 2);
-    fctx.fillRect(shx + shw - 6, shy + 1, 2, 5);
+    fctx.fillRect(shx + 2, syTop + 1, 2, 4);
+    fctx.fillRect(shx + 1, syTop + 4, 2, 5);
+    fctx.fillRect(shx + 2, syTop + 8, 1, 3);
+    // Leaning recipe books (left-center)
+    const bookCols = [c.pillowA, "#e5b869", c.accent, "#7ca382", "#f6f2e8"];
+    for (let bi = 0; bi < 4; bi++) {
+      const bx = shx + 14 + bi * 3;
+      const bh = 6 + (bi % 2);
+      if (bx + 3 < shx + shw - 28) {
+        fctx.fillStyle = ink; fctx.fillRect(bx - 1, syTop - bh - 1, 4, bh + 1);
+        fctx.fillStyle = bookCols[bi]; fctx.fillRect(bx, syTop - bh, 2, bh);
+      }
+    }
+    // Small framed café sign (center)
+    if (shw >= 64) {
+      const sgx = shx + (shw >> 1) - 8;
+      fctx.fillStyle = ink; fctx.fillRect(sgx, syTop - 10, 16, 10);
+      fctx.fillStyle = "#faf7f0"; fctx.fillRect(sgx + 1, syTop - 9, 14, 8);
+      fctx.fillStyle = "#6f442a"; fctx.fillRect(sgx + 3, syTop - 7, 10, 2);
+      fctx.fillStyle = c.pillowA; fctx.fillRect(sgx + 5, syTop - 4, 6, 1);
+    }
+    // Colorful tea tins (right of upper shelf)
+    const tinCols = ["#7ca382", "#e5b869", "#8ea7c7"];
+    for (let ti = 0; ti < 3; ti++) {
+      const tx = shx + shw - 26 + ti * 7;
+      if (tx < shx + 32) continue;
+      fctx.fillStyle = ink; fctx.fillRect(tx, syTop - 7, 6, 7);
+      fctx.fillStyle = tinCols[ti]; fctx.fillRect(tx + 1, syTop - 6, 4, 5);
+      fctx.fillStyle = brass; fctx.fillRect(tx + 1, syTop - 6, 4, 1);
+    }
+
+    // Lower floating oak shelf (stacked colorful mugs + right trailing pothos vine!)
+    const syBot = wy + wh - 11;
+    drawOakShelf(syBot);
+    const mugCols = ["#d47452", "#f6f2e8", "#7ca382", "#e5b869", "#8ea7c7", "#c48ab5"];
+    for (let i = 0; i < 6; i++) {
+      const mx = shx + 7 + i * 13;
+      if (mx + 6 > shx + shw - 13) break;
+      fctx.fillStyle = ink; fctx.fillRect(mx - 1, syBot - 5, 6, 5);
+      fctx.fillStyle = mugCols[i % mugCols.length]; fctx.fillRect(mx, syBot - 4, 4, 4);
+      fctx.fillStyle = "#ffffff"; fctx.fillRect(mx + 1, syBot - 4, 1, 2);
+      // Stack a second tiny cup on alternating positions
+      if ((i & 1) === 1) {
+        fctx.fillStyle = ink; fctx.fillRect(mx, syBot - 9, 5, 4);
+        fctx.fillStyle = mugCols[(i + 2) % mugCols.length]; fctx.fillRect(mx + 1, syBot - 8, 3, 3);
+      }
+    }
+    // Trailing pothos plant on right end of lower shelf
+    fctx.fillStyle = ink; fctx.fillRect(shx + shw - 11, syBot - 6, 8, 6);
+    fctx.fillStyle = "#ede7dc"; fctx.fillRect(shx + shw - 10, syBot - 3, 6, 3);
+    fctx.fillStyle = "#4d875c"; fctx.fillRect(shx + shw - 10, syBot - 6, 6, 3);
+    fctx.fillStyle = "#76b37d";
+    fctx.fillRect(shx + shw - 9, syBot - 5, 3, 2);
+    fctx.fillRect(shx + shw - 6, syBot + 1, 2, 5);
+    fctx.fillRect(shx + shw - 5, syBot + 5, 2, 4);
+    fctx.fillStyle = "#4d875c";
+    fctx.fillRect(shx + shw - 8, syBot + 3, 2, 3);
   }
 
   // Minimal brass VEGA studio header crest
-  fctx.fillStyle = c.brass;
+  fctx.fillStyle = brass;
   fctx.fillRect(WORLD_W * 0.5 - 16, 12, 32, 3);
   fctx.fillStyle = "#fff8dc";
   fctx.fillRect(WORLD_W * 0.5 - 2, 12, 4, 2);
@@ -2055,8 +3281,20 @@ function buildColleagueVisualProfile(roleId, hex, spec = null, residentId = "") 
   };
 }
 
-function bakeColleagueSprite(p, dir, mode, frameIdx, carryCup, forceBlink = false, ink = DEFAULT_INK) {
-  const b = createPixelBuffer(22, 30);
+function bakeColleagueSprite(
+  p,
+  dir,
+  mode,
+  frameIdx,
+  carryCup,
+  forceBlink = false,
+  ink = DEFAULT_INK,
+  targetCanvas = null,
+  targetCtx = null,
+  offsetX = 0,
+  offsetY = 0,
+) {
+  const b = createPixelBuffer(COLLEAGUE_CELL_W, COLLEAGUE_CELL_H, targetCanvas, targetCtx, offsetX, offsetY);
   const isSit = mode === "sit" || mode === "type" || mode === "nap";
   const isType = mode === "type";
   const isWalk = mode === "walk";
@@ -2411,47 +3649,193 @@ function bakeColleagueSprite(p, dir, mode, frameIdx, carryCup, forceBlink = fals
   return b.canvas;
 }
 
+const COLLEAGUE_CELL_W = 22;
+const COLLEAGUE_CELL_H = 30;
+const COLLEAGUE_FRAMES_PER_DIR = 27;
+const COLLEAGUE_ATLAS_W = COLLEAGUE_CELL_W * COLLEAGUE_FRAMES_PER_DIR; // 594
+const COLLEAGUE_ATLAS_H = COLLEAGUE_CELL_H * 4; // 120
+
 function bakeColleagueSheet(profile, ink) {
-  const sheet = {};
-  for (const dir of ["down", "up", "left", "right"]) {
-    sheet[dir] = {
-      idle: [
-        bakeColleagueSprite(profile, dir, "idle", 0, false, false, ink),
-        bakeColleagueSprite(profile, dir, "idle", 1, false, false, ink),
-      ],
-      idleBlink: bakeColleagueSprite(profile, dir, "idle", 0, false, true, ink),
-      idleCup: [
-        bakeColleagueSprite(profile, dir, "idle", 0, true, false, ink),
-        bakeColleagueSprite(profile, dir, "idle", 1, true, false, ink),
-      ],
-      idleCupBlink: bakeColleagueSprite(profile, dir, "idle", 0, true, true, ink),
-      walk: [0, 1, 2, 3].map((f) => bakeColleagueSprite(profile, dir, "walk", f, false, false, ink)),
-      walkCup: [0, 1, 2, 3].map((f) => bakeColleagueSprite(profile, dir, "walk", f, true, false, ink)),
-      sit: [
-        bakeColleagueSprite(profile, dir, "sit", 0, false, false, ink),
-        bakeColleagueSprite(profile, dir, "sit", 1, false, false, ink),
-      ],
-      sitBlink: bakeColleagueSprite(profile, dir, "sit", 0, false, true, ink),
-      sitCup: [
-        bakeColleagueSprite(profile, dir, "sit", 0, true, false, ink),
-        bakeColleagueSprite(profile, dir, "sit", 1, true, false, ink),
-      ],
-      sitCupBlink: bakeColleagueSprite(profile, dir, "sit", 0, true, true, ink),
-      type: [
-        bakeColleagueSprite(profile, dir, "type", 0, false, false, ink),
-        bakeColleagueSprite(profile, dir, "type", 1, false, false, ink),
-      ],
-      chat: [
-        bakeColleagueSprite(profile, dir, "chat", 0, false, false, ink),
-        bakeColleagueSprite(profile, dir, "chat", 1, false, false, ink),
-      ],
-      cheer: [
-        bakeColleagueSprite(profile, dir, "cheer", 0, false, false, ink),
-        bakeColleagueSprite(profile, dir, "cheer", 1, false, false, ink),
-      ],
-      nap: [bakeColleagueSprite(profile, dir, "nap", 0, false, true, ink)],
-    };
+  return {
+    profile,
+    ink,
+    atlas: null,
+    atlasCtx: null,
+    baked: new Uint8Array(4 * COLLEAGUE_FRAMES_PER_DIR),
+  };
+}
+
+function getColleagueFrameIdx(sheet, dir, mode, frameIdx, carryCup, forceBlink = false) {
+  let dIdx = 0;
+  let canonDir = "down";
+  if (dir === "up") {
+    dIdx = 1;
+    canonDir = "up";
+  } else if (dir === "left") {
+    dIdx = 2;
+    canonDir = "left";
+  } else if (dir === "right") {
+    dIdx = 3;
+    canonDir = "right";
   }
+
+  // Back-facing (`up`) draws no eyes, so blink variants alias directly to frame 0 non-blink.
+  const effBlink = mode === "nap" ? true : (canonDir === "up" ? false : Boolean(forceBlink));
+  const f = mode === "nap" ? 0 : (forceBlink ? 0 : frameIdx);
+  let slot = 0;
+  if (mode === "idle") {
+    slot = carryCup ? (effBlink ? 5 : 3 + (f & 1)) : (effBlink ? 2 : (f & 1));
+  } else if (mode === "walk") {
+    slot = (carryCup ? 10 : 6) + (f & 3);
+  } else if (mode === "sit") {
+    slot = carryCup ? (effBlink ? 19 : 17 + (f & 1)) : (effBlink ? 16 : 14 + (f & 1));
+  } else if (mode === "type") {
+    slot = 20 + (f & 1);
+  } else if (mode === "chat") {
+    slot = 22 + (f & 1);
+  } else if (mode === "cheer") {
+    slot = 24 + (f & 1);
+  } else {
+    slot = 26; // nap
+  }
+
+  if (!sheet.atlas || sheet.atlas.width === 0 || sheet.atlas.height === 0) {
+    sheet.atlas = makeOffscreenCanvas(COLLEAGUE_ATLAS_W, COLLEAGUE_ATLAS_H);
+    sheet.atlasCtx = sheet.atlas.getContext("2d") || createNoopCtx(COLLEAGUE_ATLAS_W, COLLEAGUE_ATLAS_H);
+    sheet.atlasCtx.imageSmoothingEnabled = false;
+    sheet.baked.fill(0);
+  }
+
+  const idx = dIdx * COLLEAGUE_FRAMES_PER_DIR + slot;
+  if (!sheet.baked[idx]) {
+    const sx = slot * COLLEAGUE_CELL_W;
+    const sy = dIdx * COLLEAGUE_CELL_H;
+    bakeColleagueSprite(
+      sheet.profile,
+      canonDir,
+      mode,
+      f,
+      carryCup,
+      effBlink,
+      sheet.ink,
+      sheet.atlas,
+      sheet.atlasCtx,
+      sx,
+      sy,
+    );
+    sheet.baked[idx] = 1;
+  }
+  return idx;
+}
+
+function releaseColleagueSheet(sheet) {
+  if (!sheet) return;
+  releaseCanvas(sheet.atlas);
+  sheet.atlas = null;
+  sheet.atlasCtx = null;
+  sheet.baked.fill(0);
+}
+
+function releaseThemeSprites(spritesObj) {
+  if (!spritesObj || typeof spritesObj !== "object") return;
+  for (const [k, v] of Object.entries(spritesObj)) {
+    if (k === "getPlantFrames" || !v) continue;
+    if (k === "trophies" && typeof v === "object") {
+      for (const tc of Object.values(v)) releaseCanvas(tc);
+    } else if (k === "plants" && typeof v === "object") {
+      for (const byPot of Object.values(v)) {
+        if (!byPot || typeof byPot !== "object") continue;
+        for (const frames of Object.values(byPot)) {
+          if (Array.isArray(frames)) {
+            for (const fc of frames) releaseCanvas(fc);
+          }
+        }
+      }
+      spritesObj.plants = {};
+    } else if (typeof v === "object" && "width" in v && "height" in v) {
+      releaseCanvas(v);
+    }
+  }
+}
+
+// ============================================================================
+// Shared Module-Level Immutable Sprite/Stamp/Sheet Caches (Persisted Across Switches!)
+// ============================================================================
+
+const MAX_THEME_SPRITE_CACHE = 8;
+const MAX_SHEET_CACHE = 48;
+let sharedCanvasEnv = null;
+let sharedGlowStamps = null;
+const sharedThemeSpritesCache = new Map();
+const sharedColleagueSheetCache = new Map();
+
+function syncSharedCanvasEnv() {
+  const env =
+    typeof document !== "undefined" && typeof document.createElement === "function"
+      ? document
+      : typeof OffscreenCanvas !== "undefined"
+        ? OffscreenCanvas
+        : "noop";
+  if (env !== sharedCanvasEnv) {
+    sharedCanvasEnv = env;
+    sharedGlowStamps = null;
+    sharedThemeSpritesCache.clear();
+    sharedColleagueSheetCache.clear();
+  }
+}
+
+function getSharedGlowStamps() {
+  syncSharedCanvasEnv();
+  if (!sharedGlowStamps) sharedGlowStamps = bakeGlowStamps();
+  return sharedGlowStamps;
+}
+
+function getSharedThemeSprites(themeId, theme) {
+  syncSharedCanvasEnv();
+  const ink = theme?.colors?.ink || DEFAULT_INK;
+  const key = `${themeId || "default"}|${ink}`;
+  let cached = sharedThemeSpritesCache.get(key);
+  if (cached) {
+    if (sharedThemeSpritesCache.size > 1) {
+      sharedThemeSpritesCache.delete(key);
+      sharedThemeSpritesCache.set(key, cached);
+    }
+    return cached;
+  }
+  if (sharedThemeSpritesCache.size >= MAX_THEME_SPRITE_CACHE) {
+    const oldest = sharedThemeSpritesCache.keys().next().value;
+    if (oldest !== undefined) {
+      const evicted = sharedThemeSpritesCache.get(oldest);
+      sharedThemeSpritesCache.delete(oldest);
+      releaseThemeSprites(evicted);
+    }
+  }
+  cached = bakeThemeSprites(theme);
+  sharedThemeSpritesCache.set(key, cached);
+  return cached;
+}
+
+function getSharedColleagueSheet(key, roleId, hex, spec, residentTag, ink) {
+  syncSharedCanvasEnv();
+  let sheet = sharedColleagueSheetCache.get(key);
+  if (sheet) {
+    if (sharedColleagueSheetCache.size > 1) {
+      sharedColleagueSheetCache.delete(key);
+      sharedColleagueSheetCache.set(key, sheet);
+    }
+    return sheet;
+  }
+  if (sharedColleagueSheetCache.size >= MAX_SHEET_CACHE) {
+    const oldest = sharedColleagueSheetCache.keys().next().value;
+    if (oldest !== undefined) {
+      const evicted = sharedColleagueSheetCache.get(oldest);
+      sharedColleagueSheetCache.delete(oldest);
+      releaseColleagueSheet(evicted);
+    }
+  }
+  const profile = buildColleagueVisualProfile(roleId, hex, spec, residentTag);
+  sheet = bakeColleagueSheet(profile, ink);
+  sharedColleagueSheetCache.set(key, sheet);
   return sheet;
 }
 
@@ -2463,7 +3847,10 @@ const SKY_STARS = Array.from({ length: 48 }, (_, i) => ({
   x: 20 + ((i * 53) % (WORLD_W - 40)),
   y: 20 + ((i * 19) % 34),
   phase: i * 1.3,
+  wide: i % 9 === 0,
 }));
+const STAR_ALPHA_BUCKETS = Object.freeze([0.22, 0.48, 0.74, 0.96]);
+const starBucketScratch = new Uint8Array(SKY_STARS.length);
 
 // Multi-depth layered parallax clouds (distant wispy + extra mid deck + foreground fluffy)
 const CLOUDS_FAR = [
@@ -2499,6 +3886,38 @@ const CITY_TOWERS = [
   { x: 440, w: 22, h: 24 }, { x: 476, w: 28, h: 31 }, { x: 512, w: 26, h: 28 },
   { x: 546, w: 34, h: 24 },
 ];
+
+// Pre-partitioned skyline window coords by (color × 4 twinkle phase groups) for minimal state churn at night
+const CITY_WIN_COLORS = Object.freeze(["#ffe396", "#a3d6ff", "#f472b6"]);
+const CITY_WIN_ALPHA_MULT = Object.freeze([1.0, 0.80, 0.88]);
+const CITY_WIN_PHASE_OFFSETS = Object.freeze([0.0, 1.55, 3.10, 4.65]);
+const cityWinTwinkleScratch = new Float32Array(4);
+
+function buildCityWindowBatches(isLoft) {
+  const wy = 16;
+  const wh = 60;
+  const colorCount = isLoft ? 3 : 2;
+  const raw = Array.from({ length: colorCount }, () => [[], [], [], []]);
+  for (let i = 0; i < CITY_TOWERS.length; i++) {
+    const t = CITY_TOWERS[i];
+    const h = isLoft ? Math.min(wh - 6, t.h + 8) : t.h;
+    const ty = wy + wh - h;
+    for (let wyi = ty + 4; wyi < wy + wh - 5; wyi += 5) {
+      for (let wxi = t.x + 3; wxi < t.x + t.w - 4; wxi += 5) {
+        const hash = (i * 17 + wxi * 7 + wyi * 13) % 11;
+        if (hash < 6) {
+          const ci = isLoft && hash === 4 ? 2 : (hash % 2 === 0 ? 0 : 1);
+          const pi = (i + wxi) & 3;
+          raw[ci][pi].push(wxi, wyi);
+        }
+      }
+    }
+  }
+  return raw.map((phases) => phases.map((arr) => Int16Array.from(arr)));
+}
+
+const CITY_WINDOWS_NORMAL = buildCityWindowBatches(false);
+const CITY_WINDOWS_LOFT = buildCityWindowBatches(true);
 
 // ============================================================================
 // Main Production Engine Factory (`createOfficeEnginePixel`)
@@ -2562,14 +3981,17 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   const bctx = backdropStrip.getContext("2d") || createNoopCtx(1, 64);
   let lastBackdropKey = "";
 
-  // Pre-baked additive emissive glow & vignette stamps (baked ONCE at init!)
-  const glowStamps = bakeGlowStamps();
-
-  // Theme sprite cache & lazy 22×30 colleague sprite sheet cache
-  let sprites = bakeThemeSprites(layout.theme);
-  let cachedThemeId = layout.themeId;
-  const colleagueSheetCache = new Map();
-  const MAX_SHEET_CACHE = 48;
+  // Shared module-level read-only glow/vignette stamps, theme sprites & lazy 22×30 colleague sheets
+  const glowStamps = getSharedGlowStamps();
+  let cachedThemeKey = `${layout.themeId || "default"}|${layout.theme?.colors?.ink || DEFAULT_INK}`;
+  let sprites = getSharedThemeSprites(layout.themeId, layout.theme);
+  let cachedBrassRodCol = shadeHex(layout.theme?.colors?.brass || "#eab354", -12);
+  let deskOccupiedMask = 0;
+  const initialCitizenHint =
+    options.citizenCount !== undefined && Number.isFinite(Number(options.citizenCount))
+      ? Math.max(0, Math.floor(Number(options.citizenCount)))
+      : 0;
+  let hasAppliedSnapshot = false;
 
   let wallClockCenter = null;
   let lastSunbeamKey = "";
@@ -2752,21 +4174,195 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   let lastViewportSummaryKey = "";
   let stripUserInteractedAt = 0;
 
-  // Deterministic desk micro-props (mug, sticky note, adorable Unpacking mini cactus!)
+  // Deterministic individualized desk micro-props + precomputed clear-space interior vignette props
+  // (computed once on init & setLayout — ZERO per-frame collision checks or allocations!)
   let deskDecorById = new Map();
+  let layoutExtraProps = [];
   function rebuildDeskDecor() {
     deskDecorById = new Map();
     const rng = createSeededRng((layout.seedHash ^ 0x3f2d) >>> 0);
-    const mugCols = ["#ffffff", "#d47452", "#7ca382", "#e5b869", "#8ea7c7"];
-    const noteCols = ["#fde68a", "#bfdbfe", "#fbcfe8", "#bbf7d0"];
+    const mugCols = ["#ffffff", "#d47452", "#7ca382", "#e5b869", "#8ea7c7", "#c48ab5"];
+    const noteCols = ["#fde68a", "#bfdbfe", "#fbcfe8", "#bbf7d0", "#fed7aa"];
+    const fbMinX = layout.floorBounds.minX * TILE + 4;
+    const fbMaxX = (layout.floorBounds.minX + layout.floorBounds.width) * TILE - 4;
+    const fbMinY = layout.floorBounds.minY * TILE + 4;
+    const fbMaxY = (layout.floorBounds.minY + layout.floorBounds.height) * TILE - 4;
+
     for (let i = 0; i < layout.desks.length; i++) {
       const d = layout.desks[i];
+      const dx = d.gx * TILE;
+      const dy = d.gy * TILE;
+      const sideRoll = (i + ((rng() * 4) | 0)) % 4;
+      const showPlant = i % 3 !== 1; // ~2/3 show a varied succulent/cactus, others show penCup + note/sideProp
+      const wantTote = i % 3 === 0;
+      let hasTote = false;
+      let toteOnLeft = true;
+      if (wantTote) {
+        const leftClear = dx - 8 >= fbMinX && !layout.desks.some((o, oi) =>
+          oi !== i && Math.abs(o.gy - d.gy) < 1.5 && Math.abs((o.gx * TILE + 46) - (dx - 4)) < 11,
+        );
+        const rightClear = dx + 54 <= fbMaxX && !layout.desks.some((o, oi) =>
+          oi !== i && Math.abs(o.gy - d.gy) < 1.5 && Math.abs(o.gx * TILE - (dx + 48)) < 11,
+        );
+        if (leftClear) { hasTote = true; toteOnLeft = true; }
+        else if (rightClear) { hasTote = true; toteOnLeft = false; }
+      }
       deskDecorById.set(d.id, {
-        mugCol: mugCols[(i + ((rng() * 5) | 0)) % mugCols.length],
-        noteCol: noteCols[(i + ((rng() * 4) | 0)) % noteCols.length],
-        hasMiniCactus: rng() > 0.38,
+        mugCol: mugCols[(i + ((rng() * mugCols.length) | 0)) % mugCols.length],
+        noteCol: noteCols[(i + ((rng() * noteCols.length) | 0)) % noteCols.length],
+        bezelNoteCol: noteCols[(i + 2 + ((rng() * noteCols.length) | 0)) % noteCols.length],
+        hasBezelNote: (i % 3 !== 2) || rng() > 0.4,
+        hasPenCup: (i & 1) === 0 || !showPlant,
+        plantKind: showPlant ? ((i + ((rng() * 3) | 0)) % 3) : -1,
+        sidePropKind: sideRoll, // 0: laptop, 1: sketchbook, 2: headphones, 3: photo
+        hasTote,
+        toteOnLeft,
+        useKanban: i % 5 === 4 || (d.screenTheme === "chart" && (i & 1) === 1),
       });
     }
+
+    // Build obstacle footprint boxes [x0, y0, x1, y1] in logical pixels for subtle vignette props
+    const obstacles = [];
+    const mr = layout.meetingRoom;
+    if (mr) {
+      obstacles.push([mr.gx * TILE - 2, mr.gy * TILE - 2, (mr.gx + mr.gw) * TILE + 2, (mr.gy + mr.gh) * TILE + 4]);
+    }
+    for (let i = 0; i < layout.desks.length; i++) {
+      const d = layout.desks[i];
+      obstacles.push([d.gx * TILE - 4, d.gy * TILE - 4, d.gx * TILE + 52, d.gy * TILE + 30]);
+      obstacles.push([d.chairX * TILE - 2, d.chairY * TILE - 2, (d.chairX + 1) * TILE + 2, (d.chairY + 1) * TILE + 2]);
+    }
+    const eb = layout.espressoBar;
+    if (eb) {
+      obstacles.push([eb.credenza.gx * TILE, eb.credenza.gy * TILE - 2, (eb.credenza.gx + eb.credenza.gw) * TILE, eb.credenza.gy * TILE + 20]);
+      obstacles.push([eb.counter.gx * TILE, eb.counter.gy * TILE - 2, eb.counter.gx * TILE + 96, eb.counter.gy * TILE + 22]);
+      for (const st of eb.stools || []) {
+        obstacles.push([st.gx * TILE - 1, st.gy * TILE - 1, (st.gx + 1) * TILE + 1, (st.gy + 1) * TILE + 1]);
+      }
+      if (eb.bistroTable) {
+        const bx = eb.bistroTable.gx * TILE;
+        const by = eb.bistroTable.gy * TILE;
+        obstacles.push([bx - 16, by - 14, bx + 16, by + 12]);
+        for (const bc of eb.bistroTable.chairs || []) {
+          obstacles.push([bc.gx * TILE - 1, bc.gy * TILE - 1, (bc.gx + 1) * TILE + 1, (bc.gy + 1) * TILE + 1]);
+        }
+      }
+    }
+    const lg = layout.lounge;
+    if (lg) {
+      obstacles.push([lg.sofa.gx * TILE, lg.sofa.gy * TILE - 2, lg.sofa.gx * TILE + 64, lg.sofa.gy * TILE + 22]);
+      obstacles.push([lg.coffeeTable.gx * TILE - 3, lg.coffeeTable.gy * TILE - 2, lg.coffeeTable.gx * TILE + 35, lg.coffeeTable.gy * TILE + 17]);
+      for (const s of lg.seats || []) {
+        obstacles.push([s.gx * TILE - 1, s.gy * TILE - 1, (s.gx + 1) * TILE + 1, (s.gy + 1) * TILE + 1]);
+      }
+    }
+    if (layout.decor?.floorLamp) {
+      const fl = layout.decor.floorLamp;
+      obstacles.push([fl.gx * TILE, fl.gy * TILE, (fl.gx + 1) * TILE, (fl.gy + 1) * TILE]);
+    }
+    if (layout.whiteboard) {
+      const wb = layout.whiteboard;
+      obstacles.push([wb.gx * TILE - 2, wb.gy * TILE - 4, (wb.gx + wb.gw) * TILE + 2, wb.gy * TILE + 18]);
+    }
+    if (layout.trophyShelf) {
+      const ts = layout.trophyShelf;
+      obstacles.push([ts.gx * TILE - 4, ts.gy * TILE - 6, ts.gx * TILE + 68, ts.gy * TILE + 18]);
+    }
+    for (const p of layout.plants || []) {
+      obstacles.push([p.gx * TILE - 2, p.gy * TILE - 2, (p.gx + 1) * TILE + 2, (p.gy + 1) * TILE + 2]);
+    }
+    const slotPoints = Object.values(layout.slots || {});
+
+    const isFootprintClear = (x0, y0, w, h, checkSlots = true) => {
+      const x1 = x0 + w;
+      const y1 = y0 + h;
+      if (x0 < fbMinX || x1 > fbMaxX || y0 < fbMinY || y1 > fbMaxY) return false;
+      for (let i = 0; i < obstacles.length; i++) {
+        const o = obstacles[i];
+        if (x1 > o[0] && x0 < o[2] && y1 > o[1] && y0 < o[3]) return false;
+      }
+      if (checkSlots) {
+        for (let i = 0; i < slotPoints.length; i++) {
+          const sp = slotPoints[i];
+          const sx = (sp.gx + 0.5) * TILE;
+          const sy = (sp.gy + 0.5) * TILE;
+          if (sx >= x0 - 4 && sx <= x1 + 4 && sy >= y0 - 4 && sy <= y1 + 4) return false;
+        }
+      }
+      return true;
+    };
+
+    const placed = [];
+    const tryPlace = (spriteKey, candidates, w, h, drawOffsetY, sortOffsetY, shadowW, checkSlots = true) => {
+      for (let i = 0; i < candidates.length; i++) {
+        const [cx, cy] = candidates[i];
+        const rx = cx | 0;
+        const ry = cy | 0;
+        if (!isFootprintClear(rx, ry, w, h, checkSlots)) continue;
+        placed.push({
+          key: spriteKey,
+          x: rx,
+          y: (ry + drawOffsetY) | 0,
+          sortY: ry + sortOffsetY,
+          shadowX: (rx + 1) | 0,
+          shadowY: (ry + h - 2) | 0,
+          shadowW,
+        });
+        obstacles.push([rx - 1, ry - 1, rx + w + 1, ry + h + 1]);
+        return true;
+      }
+      return false;
+    };
+
+    // 1) Woven rattan blanket basket tucked beside one sofa end (clear of seats/walkables)
+    if (lg) {
+      const sx = lg.sofa.gx * TILE;
+      const sy = lg.sofa.gy * TILE;
+      tryPlace("rattanBasket", [
+        [sx - 14, sy + 7],
+        [sx + 65, sy + 7],
+        [sx - 13, sy + 1],
+      ], 13, 12, -2, 11, 11, false);
+    }
+    // 2) Compact wooden floor magazine rack beside arched brass floor lamp
+    if (layout.decor?.floorLamp) {
+      const flx = layout.decor.floorLamp.gx * TILE;
+      const fly = layout.decor.floorLamp.gy * TILE;
+      tryPlace("magRack", [
+        [flx + 17, fly + 3],
+        [flx - 12, fly + 3],
+        [flx + 2, fly + 17],
+      ], 11, 11, -2, 10, 9, false);
+    }
+    // 3) Slim dual matte recycling/waste bin beside right (or left) end of back pantry credenza
+    if (eb) {
+      const crx = eb.credenza.gx * TILE;
+      const cry = eb.credenza.gy * TILE;
+      const crw = eb.credenza.gw * TILE;
+      tryPlace("dualBin", [
+        [crx + crw + 2, cry + 4],
+        [crx - 16, cry + 4],
+        [crx + crw - 12, cry + 22],
+      ], 14, 14, -2, 13, 12, false);
+      // 4) Cute A-frame mini chalkboard menu easel beside espresso island counter
+      const cnx = eb.counter.gx * TILE;
+      const cny = eb.counter.gy * TILE;
+      tryPlace("menuEasel", [
+        [cnx - 15, cny + 5],
+        [cnx + 98, cny + 5],
+        [cnx - 14, cny + 20],
+        [cnx + 97, cny + 20],
+      ], 14, 15, -3, 14, 12, true);
+    }
+    // 5) Subtle clear-corner wooden coat rack w/ cap + ceramic umbrella stand (strictly clear!)
+    tryPlace("coatRack", [
+      [fbMinX + 2, fbMaxY - 16],
+      [fbMaxX - 16, fbMaxY - 16],
+      [fbMinX + 2, fbMinY + 6],
+      [fbMaxX - 16, fbMinY + 6],
+    ], 14, 14, -16, 13, 11, true);
+
+    layoutExtraProps = placed;
   }
   rebuildDeskDecor();
 
@@ -2843,16 +4439,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const residentTag = residentDef?.id || (String(id).startsWith("resident:") ? id : "");
     const key = `${roleId}|${hex}|${residentTag}|${ink}`;
 
-    let sheet = colleagueSheetCache.get(key);
-    if (!sheet) {
-      if (colleagueSheetCache.size >= MAX_SHEET_CACHE) {
-        const firstKey = colleagueSheetCache.keys().next().value;
-        if (firstKey) colleagueSheetCache.delete(firstKey);
-      }
-      const profile = buildColleagueVisualProfile(roleId, hex, spec, residentTag);
-      sheet = bakeColleagueSheet(profile, ink);
-      colleagueSheetCache.set(key, sheet);
-    }
+    const sheet = getSharedColleagueSheet(key, roleId, hex, spec, residentTag, ink);
     return { roleId, hex, sheet };
   }
 
@@ -3055,7 +4642,9 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   }
 
   function syncResidents(nowMs = nowPerfMs()) {
-    const realCount = countRealCitizens();
+    const realCount = hasAppliedSnapshot
+      ? countRealCitizens()
+      : Math.max(countRealCitizens(), initialCitizenHint);
     for (const def of residentDefs) {
       if (shouldShowResidentDef(def, realCount)) {
         const ra = getResidentAnchorSpec(def.id);
@@ -3084,18 +4673,19 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
   function setLayout(nextLayout) {
     if (!nextLayout || typeof nextLayout !== "object") return;
-    const prevThemeId = cachedThemeId;
+    const prevThemeKey = cachedThemeKey;
     const prevInk = layout?.theme?.colors?.ink || DEFAULT_INK;
     layout = nextLayout;
     townState.groupId = layout.groupId || townState.groupId;
 
-    if (layout.themeId !== prevThemeId || !sprites) {
-      sprites = bakeThemeSprites(layout.theme);
-      cachedThemeId = layout.themeId;
-    }
     const nextInk = layout.theme?.colors?.ink || DEFAULT_INK;
+    const nextThemeKey = `${layout.themeId || "default"}|${nextInk}`;
+    if (nextThemeKey !== prevThemeKey || !sprites) {
+      sprites = getSharedThemeSprites(layout.themeId, layout.theme);
+      cachedThemeKey = nextThemeKey;
+    }
+    cachedBrassRodCol = shadeHex(layout.theme?.colors?.brass || "#eab354", -12);
     if (nextInk !== prevInk) {
-      colleagueSheetCache.clear();
       for (const a of actors.values()) {
         const av = resolveAvatarInfo(a.avatar, a.id, a.residentDef);
         a.sheet = av.sheet;
@@ -3192,11 +4782,21 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     let accDelay = 320;
     const timers = [];
+    const entry = { id: script.id || `enc:${nowMs}`, timers, remaining: script.lines.length };
+    const pruneEntry = () => {
+      entry.remaining--;
+      if (entry.remaining <= 0) {
+        const idx = activeScripts.indexOf(entry);
+        if (idx >= 0) activeScripts.splice(idx, 1);
+      }
+    };
+    activeScripts.push(entry);
     for (let i = 0; i < script.lines.length; i++) {
       const line = script.lines[i];
       accDelay += Math.max(0, Number(line.delayMs) || (i === 0 ? 300 : 2500));
       const tid = setTimeout(() => {
-        if (destroyed) return;
+        pruneEntry();
+        if (destroyed || paused) return;
         const speaker = actors.get(line.speakerId);
         if (!speaker || speaker.sleeping || speaker.activity === "talking_to_player") return;
         pushBubble({
@@ -3210,7 +4810,6 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       }, accDelay);
       timers.push(tid);
     }
-    activeScripts.push({ id: script.id || `enc:${nowMs}`, timers });
   }
 
   function triggerBoardReactions(reactions) {
@@ -3218,6 +4817,14 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const nowMs = nowPerfMs();
     const phase = reactions.phase || "gather";
     const timers = [];
+    const entry = { id: reactions.id || `br:${nowMs}`, timers, remaining: 0 };
+    const pruneEntry = () => {
+      entry.remaining--;
+      if (entry.remaining <= 0) {
+        const idx = activeScripts.indexOf(entry);
+        if (idx >= 0) activeScripts.splice(idx, 1);
+      }
+    };
 
     for (const item of reactions.items) {
       const actor = actors.get(item.employeeId);
@@ -3227,40 +4834,46 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       if (phase === "gather") {
         actor.activity = "inspect_board";
         commandActorToZone(actor, "guild_board", { activity: "inspect_board", run: false });
-        pushBubble(
-          {
-            actorId: actor.id,
-            style: "emote",
-            emote: item.emote || "idea",
-            durationMs: 2800,
-            priority: 4,
-          },
-          nowMs,
-        );
+        if (!paused) {
+          pushBubble(
+            {
+              actorId: actor.id,
+              style: "emote",
+              emote: item.emote || "idea",
+              durationMs: 2800,
+              priority: 4,
+            },
+            nowMs,
+          );
+        }
       } else {
         const delay = Math.max(0, Number(item.delayMs) || 0);
+        entry.remaining++;
         const tid = setTimeout(() => {
+          pruneEntry();
           if (destroyed) return;
           const a = actors.get(item.employeeId);
           if (!a || a.sleeping) return;
           if (item.picked) {
             a.activity = "carry_depart";
             commandActorToZone(a, item.zone || "workshop", { activity: "work_desk", run: true });
-            triggerConfetti(a.x, a.y - 16, 14);
+            if (!paused) triggerConfetti(a.x, a.y - 16, 14);
           }
-          pushBubble({
-            actorId: a.id,
-            style: item.picked ? "shout" : "speech",
-            text: item.comment || "",
-            emote: item.emote || (item.picked ? "fire" : "question"),
-            durationMs: 4200,
-            priority: item.picked ? 5 : 3,
-          });
+          if (!paused) {
+            pushBubble({
+              actorId: a.id,
+              style: item.picked ? "shout" : "speech",
+              text: item.comment || "",
+              emote: item.emote || (item.picked ? "fire" : "question"),
+              durationMs: 4200,
+              priority: item.picked ? 5 : 3,
+            });
+          }
         }, delay);
         timers.push(tid);
       }
     }
-    if (timers.length) activeScripts.push({ id: reactions.id || `br:${nowMs}`, timers });
+    if (entry.remaining > 0) activeScripts.push(entry);
   }
 
   // ==========================================================================
@@ -3326,6 +4939,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     }
 
     if (npcList) {
+      hasAppliedSnapshot = true;
       const seen = new Set();
       for (const npc of npcList) {
         if (!npc || !npc.employeeId) continue;
@@ -4031,14 +5645,24 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.globalAlpha = 1;
     }
 
-    // 2) Twinkling pixel stars & crescent moon
+    // 2) Twinkling pixel stars (batched into 4 alpha buckets: 48 -> 4 globalAlpha switches!) & crescent moon
     if (lit.starAlpha > 0.04) {
       wctx.fillStyle = "#eef6ff";
+      let usedMask = 0;
       for (let i = 0; i < SKY_STARS.length; i++) {
-        const st = SKY_STARS[i];
-        const tw = 0.48 + 0.52 * Math.sin(simTime * 2.6 + st.phase);
-        wctx.globalAlpha = lit.starAlpha * tw;
-        wctx.fillRect(st.x, st.y, i % 9 === 0 && tw > 0.85 ? 2 : 1, 1);
+        const tw = 0.48 + 0.52 * Math.sin(simTime * 2.6 + SKY_STARS[i].phase);
+        const b = tw < 0.35 ? 0 : tw < 0.60 ? 1 : tw < 0.85 ? 2 : 3;
+        starBucketScratch[i] = b;
+        usedMask |= 1 << b;
+      }
+      for (let b = 0; b < 4; b++) {
+        if ((usedMask & (1 << b)) === 0) continue;
+        wctx.globalAlpha = lit.starAlpha * STAR_ALPHA_BUCKETS[b];
+        for (let i = 0; i < SKY_STARS.length; i++) {
+          if (starBucketScratch[i] !== b) continue;
+          const st = SKY_STARS[i];
+          wctx.fillRect(st.x, st.y, st.wide && b === 3 ? 2 : 1, 1);
+        }
       }
       const mx = 532;
       const my = 22;
@@ -4197,46 +5821,80 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         wctx.fillRect(ft.x, wy + wh - fh, ft.w, fh);
       }
 
-      // Midground architectural skyscrapers + warm golden & sky-blue twinkling night windows
+      // Midground architectural skyscrapers (batched passes: towers -> snow -> beacons -> windows -> bokeh)
       const towerCol = isNight ? "#1d2d50" : isDusk ? "#4f466a" : isLoft ? "#9aa9bc" : "#c6d4df";
-      const winAlpha = isLoft ? Math.max(0.28, lit.cityLightAlpha) : Math.max(isOvercast && !isNight ? 0.14 : 0, lit.cityLightAlpha);
+      wctx.fillStyle = towerCol;
       for (let i = 0; i < CITY_TOWERS.length; i++) {
         const t = CITY_TOWERS[i];
         const h = isLoft ? Math.min(wh - 6, t.h + 8) : t.h;
-        const ty = wy + wh - h;
-        wctx.fillStyle = towerCol;
-        wctx.fillRect(t.x, ty, t.w, h);
-        if (w === "snow") {
-          wctx.fillStyle = isNight ? "#cadbf0" : "#f4f9ff";
-          wctx.fillRect(t.x, ty, t.w, 1);
+        wctx.fillRect(t.x, wy + wh - h, t.w, h);
+      }
+      if (w === "snow") {
+        wctx.fillStyle = isNight ? "#cadbf0" : "#f4f9ff";
+        for (let i = 0; i < CITY_TOWERS.length; i++) {
+          const t = CITY_TOWERS[i];
+          const h = isLoft ? Math.min(wh - 6, t.h + 8) : t.h;
+          wctx.fillRect(t.x, wy + wh - h, t.w, 1);
         }
-        if ((isLoft || isNight) && i % 3 === 0) {
-          wctx.fillStyle = Math.sin(simTime * 3.0 + i) > 0.2 ? "#fb7185" : "#475569";
-          wctx.fillRect(t.x + (t.w >> 1), ty - 3, 1, 3);
+      }
+      if (isLoft || isNight) {
+        let beaconLitMask = 0;
+        let beaconDimMask = 0;
+        for (let i = 0; i < CITY_TOWERS.length; i += 3) {
+          if (Math.sin(simTime * 3.0 + i) > 0.2) beaconLitMask |= 1 << i;
+          else beaconDimMask |= 1 << i;
         }
-        if (winAlpha > 0.05) {
-          for (let wyi = ty + 4; wyi < wy + wh - 5; wyi += 5) {
-            for (let wxi = t.x + 3; wxi < t.x + t.w - 4; wxi += 5) {
-              const hash = (i * 17 + wxi * 7 + wyi * 13) % 11;
-              if (hash < 6) {
-                const tw = 0.78 + 0.22 * Math.sin(simTime * 1.5 + i + wxi);
-                wctx.globalAlpha = winAlpha * tw * (hash === 4 && isLoft ? 0.88 : hash % 2 === 0 ? 1 : 0.80);
-                wctx.fillStyle = isLoft && hash === 4 ? "#f472b6" : hash % 2 === 0 ? "#ffe396" : "#a3d6ff";
-                wctx.fillRect(wxi, wyi, 2, 2);
-              }
+        if (beaconLitMask) {
+          wctx.fillStyle = "#fb7185";
+          for (let i = 0; i < CITY_TOWERS.length; i += 3) {
+            if ((beaconLitMask & (1 << i)) === 0) continue;
+            const t = CITY_TOWERS[i];
+            const h = isLoft ? Math.min(wh - 6, t.h + 8) : t.h;
+            wctx.fillRect(t.x + (t.w >> 1), wy + wh - h - 3, 1, 3);
+          }
+        }
+        if (beaconDimMask) {
+          wctx.fillStyle = "#475569";
+          for (let i = 0; i < CITY_TOWERS.length; i += 3) {
+            if ((beaconDimMask & (1 << i)) === 0) continue;
+            const t = CITY_TOWERS[i];
+            const h = isLoft ? Math.min(wh - 6, t.h + 8) : t.h;
+            wctx.fillRect(t.x + (t.w >> 1), wy + wh - h - 3, 1, 3);
+          }
+        }
+      }
+
+      const winAlpha = isLoft ? Math.max(0.28, lit.cityLightAlpha) : Math.max(isOvercast && !isNight ? 0.14 : 0, lit.cityLightAlpha);
+      if (winAlpha > 0.05) {
+        for (let p = 0; p < 4; p++) {
+          cityWinTwinkleScratch[p] = 0.78 + 0.22 * Math.sin(simTime * 1.5 + CITY_WIN_PHASE_OFFSETS[p]);
+        }
+        const batches = isLoft ? CITY_WINDOWS_LOFT : CITY_WINDOWS_NORMAL;
+        for (let ci = 0; ci < batches.length; ci++) {
+          wctx.fillStyle = CITY_WIN_COLORS[ci];
+          const colorAlpha = winAlpha * CITY_WIN_ALPHA_MULT[ci];
+          const phaseGroups = batches[ci];
+          for (let p = 0; p < 4; p++) {
+            const coords = phaseGroups[p];
+            if (coords.length === 0) continue;
+            wctx.globalAlpha = colorAlpha * cityWinTwinkleScratch[p];
+            for (let k = 0; k < coords.length; k += 2) {
+              wctx.fillRect(coords[k], coords[k + 1], 2, 2);
             }
           }
-          wctx.globalAlpha = 1;
         }
+        wctx.globalAlpha = 1;
       }
 
       if (isLoft && lit.cityLightAlpha > 0.25) {
         wctx.globalAlpha = 0.34;
-        for (let bi = 0; bi < 14; bi++) {
-          const bx = wx + ((bi * 43 + 12) % (ww - 24));
-          const by = wy + wh - 6 - ((bi * 7) % 10);
-          wctx.fillStyle = BOKEH_COLS[bi % 3];
-          wctx.fillRect(bx, by, 3, 3);
+        for (let ci = 0; ci < 3; ci++) {
+          wctx.fillStyle = BOKEH_COLS[ci];
+          for (let bi = ci; bi < 14; bi += 3) {
+            const bx = wx + ((bi * 43 + 12) % (ww - 24));
+            const by = wy + wh - 6 - ((bi * 7) % 10);
+            wctx.fillRect(bx, by, 3, 3);
+          }
         }
         wctx.globalAlpha = 1;
       }
@@ -4427,26 +6085,58 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   // ==========================================================================
 
   function isDeskOccupied(desk) {
+    const cx = (desk.chairX + 0.5) * TILE;
+    const cy = (desk.chairY + 0.5) * TILE;
     for (const a of actors.values()) {
       if (a.moving || a.sleeping) continue;
       if (a.slotId === desk.slotId) return true;
-      const dist = Math.hypot(a.x - (desk.chairX + 0.5) * TILE, a.y - (desk.chairY + 0.5) * TILE);
-      if (dist < 10) return true;
+      const dx = a.x - cx;
+      const dy = a.y - cy;
+      if (dx * dx + dy * dy < 100) return true;
     }
     return false;
   }
 
-  function drawDeskEntity(desk) {
-    const pt = gridToPixel(desk.gx, desk.gy);
-    const x = pt.x | 0;
-    const y = (pt.y - 4) | 0;
+  function updateDeskOccupiedMask() {
+    let mask = 0;
+    const desks = layout.desks;
+    const limit = desks.length < 31 ? desks.length : 31;
+    for (let i = 0; i < limit; i++) {
+      if (isDeskOccupied(desks[i])) mask |= 1 << i;
+    }
+    deskOccupiedMask = mask;
+  }
+
+  function isDeskOccupiedCached(desk, deskIdx) {
+    if (deskIdx >= 0 && deskIdx < 31) return (deskOccupiedMask & (1 << deskIdx)) !== 0;
+    return isDeskOccupied(desk);
+  }
+
+  let frameDarkGate = 0;
+
+  function drawDeskEntity(desk, deskIdx = -1) {
+    const x = (desk.gx * TILE) | 0;
+    const y = (desk.gy * TILE - 4) | 0;
     const ink = layout.theme.colors.ink || DEFAULT_INK;
-    const occupied = isDeskOccupied(desk);
+    const occupied = isDeskOccupiedCached(desk, deskIdx);
     const animFrame = reducedMotion ? 0 : ((simTime * 4) | 0) % 4;
     const decor = deskDecorById.get(desk.id) || DEFAULT_DESK_DECOR;
 
-    wctx.fillStyle = "rgba(38, 42, 58, 0.12)";
-    wctx.fillRect(x + 2, y + 22, 44, 3);
+    // Grounded 1–2px pixel contact drop-shadow under desk legs & 3-drawer pedestal
+    wctx.fillStyle = "rgba(32, 36, 50, 0.16)";
+    wctx.fillRect(x + 2, y + 23, 44, 2);
+    wctx.fillStyle = "rgba(32, 36, 50, 0.08)";
+    wctx.fillRect(x + 3, y + 25, 42, 1);
+
+    // Optional leaning canvas tote bag beside desk leg (deskIdx % 3 === 0 when clear)
+    if (decor.hasTote) {
+      const tx = decor.toteOnLeft ? x - 7 : x + 44;
+      const ty = y + 13;
+      wctx.fillStyle = "rgba(32, 36, 50, 0.14)";
+      wctx.fillRect(tx + 2, ty + 10, 6, 2);
+      wctx.drawImage(sprites.deskTote, tx, ty);
+    }
+
     wctx.drawImage(sprites.desk, x, y - 10);
 
     // Dynamic monitor screen content & power LED (bezel/stand/lamp pre-baked into sprites.desk!)
@@ -4460,11 +6150,26 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     wctx.fillRect(mx + 20, my + 11, 1, 1);
 
     if (occupied) {
-      if (desk.screenTheme === "code") {
+      if (decor.useKanban) {
+        // 3-column pastel kanban card board
+        for (let col = 0; col < 3; col++) {
+          const cx = mx + 2 + col * 6;
+          wctx.fillStyle = "#1e293b";
+          wctx.fillRect(cx, my + 2, 5, 8);
+          const cards = DESK_KANBAN_COLS[(col + (animFrame >> 1)) % 3];
+          for (let ci = 0; ci < cards.length; ci++) {
+            wctx.fillStyle = cards[ci];
+            wctx.fillRect(cx + 1, my + 3 + ci * 2, 3, 1);
+          }
+        }
+      } else if (desk.screenTheme === "code") {
+        // Left line-number gutter + animated syntax highlight bars
+        wctx.fillStyle = "#1f2b44";
+        wctx.fillRect(mx + 1, my + 1, 2, 10);
         for (let r = 0; r < 4; r++) {
           const ln = DESK_CODE_LINES[(r + animFrame) % DESK_CODE_LINES.length];
           wctx.fillStyle = ln[0];
-          wctx.fillRect(mx + 3 + (r % 2) * 2, my + 2 + r * 2, ln[1], 1);
+          wctx.fillRect(mx + 4 + (r % 2) * 2, my + 2 + r * 2, Math.min(13, ln[1]), 1);
         }
       } else if (desk.screenTheme === "logs") {
         for (let r = 0; r < 4; r++) {
@@ -4474,17 +6179,23 @@ export function createOfficeEnginePixel(canvas, options = {}) {
           wctx.fillRect(mx + 6, my + 2 + r * 2, 7 + ((r * 3 + animFrame * 2) % 7), 1);
         }
       } else if (desk.screenTheme === "design") {
+        // Artboard canvas + color swatches strip
         wctx.fillStyle = "#a78bfa";
         wctx.fillRect(mx + 3, my + 2, 6, 8);
         wctx.fillStyle = "#f472b6";
         wctx.fillRect(mx + 11, my + 2 + (animFrame % 2), 8, 3);
         wctx.fillStyle = "#38bdf8";
         wctx.fillRect(mx + 11, my + 7, 5 + (animFrame % 3), 3);
+        wctx.fillStyle = "#fde68a";
+        wctx.fillRect(mx + 4, my + 3, 2, 2);
       } else {
+        // Mini bar chart + warm trend dot caps
         for (let i = 0; i < 5; i++) {
           const bh = DESK_CHART_BARS[(i + animFrame) % DESK_CHART_BARS.length];
           wctx.fillStyle = i % 2 === 0 ? "#34d399" : "#60a5fa";
           wctx.fillRect(mx + 3 + i * 3, my + 10 - bh, 2, bh);
+          wctx.fillStyle = "#fef08a";
+          wctx.fillRect(mx + 3 + i * 3, my + 9 - bh, 2, 1);
         }
       }
     } else {
@@ -4498,27 +6209,67 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.fillRect(mx + 13, my + 5, 1, 2);
     }
 
-    // Lit lamp bulb accent when dusk/night or occupied
-    if (lit.lampGlow > 0.25 || occupied) {
-      wctx.fillStyle = "#fff4bd";
-      wctx.fillRect(x + 38, y + 1, 3, 1);
+    // Tiny pastel sticky note pinned onto monitor bezel corner
+    if (decor.hasBezelNote) {
+      wctx.fillStyle = decor.bezelNoteCol;
+      wctx.fillRect(mx + 1, my, 3, 2);
     }
 
-    // Unpacking micro-props: mini desk cactus OR pastel sticky note + pixel mug!
-    if (decor.hasMiniCactus) {
-      wctx.drawImage(sprites.miniCactus, x + 3, y - 3);
+    // Crisp warm lit bulb filament right under desk lamp shade (unmistakably ON at dusk/night!)
+    const lampLit = frameDarkGate > 0.05 || (occupied && lit.lampGlow > 0.35);
+    if (lampLit) {
+      wctx.fillStyle = "#ffe28a";
+      wctx.fillRect(x + 37, y + 1, 5, 2);
+      wctx.fillStyle = "#fff4bd";
+      wctx.fillRect(x + 38, y + 1, 3, 1);
+      wctx.fillStyle = "#ffffff";
+      wctx.fillRect(x + 39, y + 1, 1, 1);
+    }
+
+    // Individualized Unpacking micro-props (deterministic per desk index):
+    // 1) Upper-left slot: varied succulent / blooming cactus / twin cactus OR ceramic pen cup
+    if (decor.plantKind === 0) {
+      wctx.drawImage(sprites.miniCactus, x + 2, y - 3);
+    } else if (decor.plantKind === 1) {
+      wctx.drawImage(sprites.miniSucculent, x + 2, y - 3);
+    } else if (decor.plantKind === 2) {
+      wctx.drawImage(sprites.miniTwinCactus, x + 2, y - 3);
+    } else {
+      wctx.drawImage(sprites.penCup, x + 3, y - 1);
+    }
+
+    // 2) Secondary cycling prop: side mini-laptop / sketchbook+stylus / headphone stand / leaning photo
+    if (decor.sidePropKind === 0) {
+      wctx.drawImage(sprites.sideLaptop, x + 1, y + 6);
+    } else if (decor.sidePropKind === 1) {
+      wctx.drawImage(sprites.sideSketchbook, x + 1, y + 6);
+    } else if (decor.sidePropKind === 2) {
+      wctx.drawImage(sprites.sideHeadphones, x + 2, y + 5);
+    } else {
+      wctx.drawImage(sprites.sidePhoto, x + 2, y + 6);
+    }
+
+    // 3) Compact pen cup or tiny sticky note near right side (clear of lamp & mat)
+    if (decor.plantKind >= 0 && decor.hasPenCup) {
+      wctx.drawImage(sprites.penCup, x + 34, y + 2);
     } else {
       wctx.fillStyle = ink;
-      wctx.fillRect(x + 4, y + 4, 6, 5);
+      wctx.fillRect(x + 36, y + 4, 5, 4);
       wctx.fillStyle = decor.noteCol;
-      wctx.fillRect(x + 5, y + 5, 4, 3);
+      wctx.fillRect(x + 37, y + 5, 3, 2);
     }
+
+    // 4) Colorful mug perched on a warm cork coaster (front-right beside lamp base)
+    const mugX = x + 39;
+    const mugY = y + 9;
+    wctx.fillStyle = "#b88d5c"; // cork coaster
+    wctx.fillRect(mugX - 1, mugY + 3, 7, 2);
     wctx.fillStyle = ink;
-    wctx.fillRect(x + 5, y + 10, 5, 5);
+    wctx.fillRect(mugX, mugY, 5, 4);
     wctx.fillStyle = decor.mugCol;
-    wctx.fillRect(x + 6, y + 11, 3, 3);
-    wctx.fillStyle = "#6e462d";
-    wctx.fillRect(x + 7, y + 11, 1, 1);
+    wctx.fillRect(mugX + 1, mugY + 1, 3, 2);
+    wctx.fillStyle = "#6e462d"; // coffee surface pixel
+    wctx.fillRect(mugX + 2, mugY + 1, 1, 1);
   }
 
   function drawHolographicTerritoryMap() {
@@ -4583,17 +6334,15 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       if (w <= 1) return;
       wctx.fillStyle = glassCol;
       wctx.fillRect(x, y - wallH, w, wallH);
-      // Architectural frosted privacy band (subtle modern studio safety stripe!)
-      wctx.fillStyle = "rgba(255, 255, 255, 0.20)";
-      for (let fx = x + 3; fx < x + w - 4; fx += 5) {
-        wctx.fillRect(fx, y - (wallH >> 1), 3, 1);
+      // Pre-baked frosted privacy band & 1px diagonal pixel glass reflections (2 drawImage blits!)
+      const strip = glowStamps.glassPatternStrip;
+      if (w > 7) {
+        const dashSpan = Math.min(256, (((w - 8) / 5) | 0) * 5 + 3);
+        wctx.drawImage(strip, 0, 0, dashSpan, 1, x + 3, y - (wallH >> 1), dashSpan, 1);
       }
-      // Crisp 1px diagonal pixel glass reflections (single 2x1 fill per step)
-      wctx.fillStyle = "rgba(255, 255, 255, 0.34)";
-      for (let gx = x + 6; gx < x + w - 8; gx += 20) {
-        for (let s = 0; s < 10; s++) {
-          wctx.fillRect(gx + s, y - wallH + 4 + s, 2, 1);
-        }
+      if (w > 14) {
+        const sheenSpan = Math.min(256, (((w - 15) / 20) | 0) * 20 + 11);
+        wctx.drawImage(strip, 0, 2, sheenSpan, 10, x + 6, y - wallH + 4, sheenSpan, 10);
       }
       wctx.fillStyle = frameCol;
       wctx.fillRect(x, y - wallH, w, 2);
@@ -4618,17 +6367,41 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const pt = gridToPixel(sb.gx, sb.gy);
     const ink = layout.theme.colors.ink || DEFAULT_INK;
     const hl = hoveredHit?.kind === "zone" && hoveredHit.data?.action === "board";
-    const x = (pt.x - 12) | 0;
-    const y = (pt.y - 16) | 0;
+    const x = (pt.x - 14) | 0;
+    const y = (pt.y - 18) | 0;
+    // Soft shadow + wood/dark frame
+    wctx.fillStyle = "rgba(32, 36, 50, 0.14)";
+    wctx.fillRect(x + 1, y + 17, 26, 2);
     wctx.fillStyle = hl ? "#f59e0b" : ink;
-    wctx.fillRect(x, y, 24, 16);
-    wctx.fillStyle = "#f7efe1";
-    wctx.fillRect(x + 1, y + 1, 22, 14);
-    wctx.fillStyle = "#fbbf24"; wctx.fillRect(x + 3, y + 3, 5, 4);
-    wctx.fillStyle = "#60a5fa"; wctx.fillRect(x + 10, y + 3, 5, 4);
-    wctx.fillStyle = "#34d399"; wctx.fillRect(x + 17, y + 3, 4, 4);
+    wctx.fillRect(x, y, 28, 17);
+    wctx.fillStyle = "#faf6ee";
+    wctx.fillRect(x + 1, y + 1, 26, 15);
+    // Subtle 3-column kanban dividers & header bars
+    wctx.fillStyle = "#e2ddd2";
+    wctx.fillRect(x + 9, y + 2, 1, 13);
+    wctx.fillRect(x + 18, y + 2, 1, 13);
+    wctx.fillStyle = "#475569";
+    wctx.fillRect(x + 2, y + 2, 6, 1);
+    wctx.fillRect(x + 11, y + 2, 6, 1);
+    wctx.fillRect(x + 20, y + 2, 6, 1);
+    // Sticky-note grid + tiny flowchart link arrow
+    wctx.fillStyle = "#fbbf24"; wctx.fillRect(x + 2, y + 4, 5, 4);
     wctx.fillStyle = "#f472b6"; wctx.fillRect(x + 3, y + 9, 5, 4);
-    wctx.fillStyle = "#a78bfa"; wctx.fillRect(x + 10, y + 9, 5, 4);
+    wctx.fillStyle = "#60a5fa"; wctx.fillRect(x + 11, y + 4, 5, 4);
+    wctx.fillStyle = "#a78bfa"; wctx.fillRect(x + 11, y + 10, 5, 3);
+    wctx.fillStyle = "#34d399"; wctx.fillRect(x + 20, y + 4, 5, 4);
+    wctx.fillStyle = "#2dd4bf"; wctx.fillRect(x + 20, y + 9, 5, 3);
+    // Tiny text lines / connector inside sticky notes
+    wctx.fillStyle = "#94a3b8";
+    wctx.fillRect(x + 8, y + 6, 3, 1);
+    wctx.fillRect(x + 16, y + 6, 4, 1);
+    // Bottom aluminum marker tray with 3 colored 1px markers & dark eraser!
+    wctx.fillStyle = "#94a3b8";
+    wctx.fillRect(x + 5, y + 16, 18, 2);
+    wctx.fillStyle = "#ef4444"; wctx.fillRect(x + 7, y + 15, 3, 1);
+    wctx.fillStyle = "#2563eb"; wctx.fillRect(x + 11, y + 15, 3, 1);
+    wctx.fillStyle = "#10b981"; wctx.fillRect(x + 15, y + 15, 3, 1);
+    wctx.fillStyle = "#334155"; wctx.fillRect(x + 19, y + 15, 3, 1); // eraser
   }
 
   function drawFrostedStarWhiteboard() {
@@ -4640,8 +6413,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const ink = layout.theme.colors.ink || DEFAULT_INK;
     const hl = hoveredHit?.kind === "zone" && hoveredHit.data?.action === "star_map";
 
-    wctx.fillStyle = "rgba(38, 42, 58, 0.14)";
-    wctx.fillRect(x + 3, y + 13, w - 6, 3);
+    wctx.fillStyle = "rgba(32, 36, 50, 0.16)";
+    wctx.fillRect(x + 2, y + 13, w - 4, 3);
     wctx.fillStyle = ink;
     wctx.fillRect(x + 4, y + 4, 3, 11);
     wctx.fillRect(x + w - 7, y + 4, 3, 11);
@@ -4660,6 +6433,11 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     wctx.fillRect(x + 3, by + 2, w - 6, bh - 4);
     wctx.fillStyle = nightMode ? "rgba(130, 170, 255, 0.10)" : "rgba(255, 255, 255, 0.65)";
     wctx.fillRect(x + 4, by + 3, w - 8, 4);
+    // Subtle corner sticky notes + faint grid guide line
+    wctx.fillStyle = nightMode ? "rgba(148, 163, 184, 0.16)" : "rgba(148, 163, 184, 0.24)";
+    wctx.fillRect(x + 4, by + 13, w - 8, 1);
+    wctx.fillStyle = "#fde68a"; wctx.fillRect(x + w - 10, by + 4, 4, 3);
+    wctx.fillStyle = "#f472b6"; wctx.fillRect(x + 4, by + 18, 4, 3);
 
     let c0 = "#3b82f6", c1 = "#a855f7", c2 = "#f59e0b", c3 = "#22c55e", c4 = "#ec7a3a";
     let ci = 0;
@@ -4695,8 +6473,13 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     drawStarWhiteboardNode(wctx, p3x, p3y, c3, 3, nightMode, reducedMotion, simTime);
     drawStarWhiteboardNode(wctx, p4x, p4y, c4, 4, nightMode, reducedMotion, simTime);
 
+    // Bottom marker tray w/ 3 colored 1px dry-erase markers & dark felt eraser
     wctx.fillStyle = "#aeb7c6";
-    wctx.fillRect(x + 11, by + bh - 2, w - 22, 2);
+    wctx.fillRect(x + 9, by + bh - 2, w - 18, 2);
+    wctx.fillStyle = "#ef4444"; wctx.fillRect(x + 12, by + bh - 3, 4, 1);
+    wctx.fillStyle = "#3b82f6"; wctx.fillRect(x + 18, by + bh - 3, 4, 1);
+    wctx.fillStyle = "#10b981"; wctx.fillRect(x + 24, by + bh - 3, 4, 1);
+    wctx.fillStyle = "#334155"; wctx.fillRect(x + w - 16, by + bh - 3, 4, 1);
   }
 
   function getTrophyPedestalPixel(slotIndex) {
@@ -4719,14 +6502,16 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const y = (pt.y - 14) | 0;
     const hl = hoveredHit?.kind === "zone" && hoveredHit.data?.action === "trophies";
 
-    wctx.fillStyle = "rgba(38, 42, 58, 0.13)";
-    wctx.fillRect(x + 3, y + 25, 58, 3);
-    wctx.drawImage(sprites.trophyShelf, x, y);
+    // Grounded contact drop-shadow under Shaker display cabinet
+    wctx.fillStyle = "rgba(32, 36, 50, 0.16)";
+    wctx.fillRect(x + 3, y + 27, 58, 3);
+    // Drawn at (x - 2, y - 6) so both 4-slot trophy tiers align 100% pixel-exact with getTrophyPedestalPixel!
+    wctx.drawImage(sprites.trophyShelf, x - 2, y - 6);
 
     if (hl) {
       wctx.strokeStyle = "rgba(234, 179, 84, 0.9)";
       wctx.lineWidth = 1;
-      wctx.strokeRect(x + 0.5, y + 0.5, 63, 27);
+      wctx.strokeRect(x + 0.5, y + 0.5, 63, 29);
     }
 
     let claimedMask = 0;
@@ -4765,6 +6550,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const baseY = pendants[0].gy * TILE;
     const globeY = (baseY - 26) | 0;
     const rodTop = Math.max(16, globeY - 30);
+    const isLit = frameDarkGate > 0.05 && lit.pendantGlow > 0.08;
 
     if (pendants.length >= 2) {
       let x0 = Infinity;
@@ -4776,7 +6562,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       }
       wctx.fillStyle = ink;
       wctx.fillRect((x0 - 8) | 0, rodTop - 1, (x1 - x0 + 17) | 0, 3);
-      wctx.fillStyle = shadeHex(brass, -12);
+      wctx.fillStyle = cachedBrassRodCol;
       wctx.fillRect((x0 - 7) | 0, rodTop, (x1 - x0 + 15) | 0, 1);
     }
     for (let i = 0; i < pendants.length; i++) {
@@ -4790,10 +6576,22 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.fillStyle = ink;
       wctx.fillRect(x - 3, globeY + 1, 7, 6);
       wctx.fillRect(x - 2, globeY, 5, 8);
-      wctx.fillStyle = lit.pendantGlow > 0.4 ? "#fff3c4" : "#f7ebd0";
-      wctx.fillRect(x - 2, globeY + 1, 5, 6);
-      wctx.fillStyle = "#ffffff";
-      wctx.fillRect(x - 1, globeY + 2, 2, 2);
+      if (isLit) {
+        // Warm glowing amber glass globe + crisp bright filament pixel core!
+        wctx.fillStyle = "#ffd966";
+        wctx.fillRect(x - 2, globeY + 1, 5, 6);
+        wctx.fillStyle = "#fff0bc";
+        wctx.fillRect(x - 2, globeY + 2, 5, 4);
+        wctx.fillStyle = "#fffbe0";
+        wctx.fillRect(x - 1, globeY + 2, 3, 3);
+        wctx.fillStyle = "#ffffff";
+        wctx.fillRect(x, globeY + 3, 1, 2);
+      } else {
+        wctx.fillStyle = "#f2e7cf";
+        wctx.fillRect(x - 2, globeY + 1, 5, 6);
+        wctx.fillStyle = "#ffffff";
+        wctx.fillRect(x - 1, globeY + 2, 2, 2);
+      }
     }
   }
 
@@ -4836,45 +6634,62 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.globalAlpha = 1;
     }
 
-    // Select crisp pre-baked 22×30 colleague frame (with natural periodic blink & gentle breathing!)
-    const dirSheet = a.sheet[a.dir] || a.sheet.down;
+    // Select crisp lazily-baked 22×30 colleague atlas cell (zero per-frame object allocation!)
     const blinkCycle = (simTime + (a.seed % 37) * 0.13) % 3.6;
     const isBlinking = !reducedMotion && blinkCycle > 3.44;
     const breathFrame = reducedMotion ? 0 : ((simTime * 1.15 + (a.seed % 7)) | 0) & 1;
 
-    let spr;
+    let frameIdx;
     if (a.moving) {
       const f = (a.walkCycle | 0) & 3;
-      spr = (a.carryCup ? dirSheet.walkCup : dirSheet.walk)[f];
+      frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "walk", f, a.carryCup, false);
     } else if (a.sleeping || a.activity === "nap" || a.activity === "sleeping_mode") {
-      spr = dirSheet.nap[0];
+      frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "nap", 0, false, true);
     } else if (a.activity === "cheer_deliver") {
       const f = reducedMotion ? 0 : ((simTime * 5) | 0) & 1;
-      spr = dirSheet.cheer[f];
+      frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "cheer", f, false, false);
     } else if (a.activity === "work_desk" && a.reservation?.slot?.deskId) {
       const f = reducedMotion ? 0 : (a.typingPhase | 0) & 1;
-      spr = dirSheet.type[f];
+      frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "type", f, false, false);
     } else if (a.reservation?.slot?.seated || a.activity === "sit_coffee") {
-      spr = isBlinking
-        ? (a.carryCup ? dirSheet.sitCupBlink : dirSheet.sitBlink)
-        : (a.carryCup ? dirSheet.sitCup : dirSheet.sit)[breathFrame];
+      frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "sit", isBlinking ? 0 : breathFrame, a.carryCup, isBlinking);
     } else if (a.activity === "chat_pair" || a.chatTimer > 0) {
       const f = reducedMotion ? 0 : ((simTime * 4.5) | 0) & 1;
-      spr = dirSheet.chat[f];
+      frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "chat", f, false, false);
     } else {
-      spr = isBlinking
-        ? (a.carryCup ? dirSheet.idleCupBlink : dirSheet.idleBlink)
-        : (a.carryCup ? dirSheet.idleCup : dirSheet.idle)[breathFrame];
+      frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "idle", isBlinking ? 0 : breathFrame, a.carryCup, isBlinking);
     }
 
+    const sx = (frameIdx % COLLEAGUE_FRAMES_PER_DIR) * COLLEAGUE_CELL_W;
+    const sy = ((frameIdx / COLLEAGUE_FRAMES_PER_DIR) | 0) * COLLEAGUE_CELL_H;
     const drawX = cx - 11;
     const drawY = cy - 27;
     if (a.sleeping) {
       wctx.globalAlpha = 0.78;
-      wctx.drawImage(spr, drawX, drawY);
+      wctx.drawImage(
+        a.sheet.atlas,
+        sx,
+        sy,
+        COLLEAGUE_CELL_W,
+        COLLEAGUE_CELL_H,
+        drawX,
+        drawY,
+        COLLEAGUE_CELL_W,
+        COLLEAGUE_CELL_H,
+      );
       wctx.globalAlpha = 1;
     } else {
-      wctx.drawImage(spr, drawX, drawY);
+      wctx.drawImage(
+        a.sheet.atlas,
+        sx,
+        sy,
+        COLLEAGUE_CELL_W,
+        COLLEAGUE_CELL_H,
+        drawX,
+        drawY,
+        COLLEAGUE_CELL_W,
+        COLLEAGUE_CELL_H,
+      );
     }
 
     // Overhead status badges (red [!] strictly for real waiting/approval tasks only!)
@@ -4965,7 +6780,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       const dy = d.gy * TILE;
       const cx = (d.chairX + 0.5) * TILE;
       const cy = (d.chairY + 0.5) * TILE;
-      pushRenderItem(dy + 15, RK_DESK, d, dx, dy, 0);
+      pushRenderItem(dy + 15, RK_DESK, d, dx, dy, i);
       pushRenderItem(cy + 2, RK_DESK_CHAIR, d, cx, cy, 0);
     }
 
@@ -5010,12 +6825,16 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       pushRenderItem(fly + 4, RK_FLOOR_LAMP, layout.decor.floorLamp, flx, fly, 0);
     }
 
-    // 6) Potted Plants
+    // 6) Potted Plants & Precomputed Clear-Space Interior Vignette Props
     for (let i = 0; i < layout.plants.length; i++) {
       const p = layout.plants[i];
       const px = (p.gx + 0.5) * TILE;
       const py = (p.gy + 0.5) * TILE;
       pushRenderItem(py + 4, RK_PLANT, p, px, py, i);
+    }
+    for (let i = 0; i < layoutExtraProps.length; i++) {
+      const ep = layoutExtraProps[i];
+      pushRenderItem(ep.sortY, RK_EXTRA_PROP, ep, ep.x, ep.y, 0);
     }
 
     // 7) All Real Vega Citizens & Active Smart Auto-Residents
@@ -5028,6 +6847,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     const hlStrat = hoveredHit?.kind === "zone" && hoveredHit.data?.action === "territory_map";
     const hlBar = hoveredHit?.kind === "zone" && hoveredHit.data?.action === "tavern";
+    const inkCol = layout.theme.colors.ink || DEFAULT_INK;
     const brass = layout.theme.colors.brass || "#eab354";
 
     for (let i = 0; i < renderQueueLen; i++) {
@@ -5039,9 +6859,16 @@ export function createOfficeEnginePixel(canvas, options = {}) {
             drawGlassPartitionWall(doorX1, mrY0, mrX1, mrY0, 22, hlStrat);
             wctx.fillStyle = "rgba(70, 82, 104, 0.35)";
             wctx.fillRect(doorX0, mrY0 - 1, doorX1 - doorX0, 2);
+            // Crisp vertical 2px brass sliding-door pull handles w/ dark edge & glint
+            wctx.fillStyle = inkCol;
+            wctx.fillRect(doorX0 - 5, mrY0 - 15, 4, 9);
+            wctx.fillRect(doorX1 + 1, mrY0 - 15, 4, 9);
             wctx.fillStyle = brass;
-            wctx.fillRect(doorX0 - 4, mrY0 - 13, 2, 6);
-            wctx.fillRect(doorX1 + 2, mrY0 - 13, 2, 6);
+            wctx.fillRect(doorX0 - 4, mrY0 - 14, 2, 7);
+            wctx.fillRect(doorX1 + 2, mrY0 - 14, 2, 7);
+            wctx.fillStyle = "#fff6cf";
+            wctx.fillRect(doorX0 - 4, mrY0 - 13, 1, 2);
+            wctx.fillRect(doorX1 + 2, mrY0 - 13, 1, 2);
           } else {
             drawGlassPartitionWall(mrX0, mrY0, mrX1, mrY0, 22, hlStrat);
           }
@@ -5056,9 +6883,16 @@ export function createOfficeEnginePixel(canvas, options = {}) {
             drawGlassPartitionWall(doorX1, mrY1, mrX1, mrY1, 24, hlStrat);
             wctx.fillStyle = "rgba(70, 82, 104, 0.35)";
             wctx.fillRect(doorX0, mrY1 - 1, doorX1 - doorX0, 2);
+            // Crisp vertical 2px brass sliding-door pull handles w/ dark edge & glint
+            wctx.fillStyle = inkCol;
+            wctx.fillRect(doorX0 - 5, mrY1 - 16, 4, 9);
+            wctx.fillRect(doorX1 + 1, mrY1 - 16, 4, 9);
             wctx.fillStyle = brass;
-            wctx.fillRect(doorX0 - 4, mrY1 - 14, 2, 6);
-            wctx.fillRect(doorX1 + 2, mrY1 - 14, 2, 6);
+            wctx.fillRect(doorX0 - 4, mrY1 - 15, 2, 7);
+            wctx.fillRect(doorX1 + 2, mrY1 - 15, 2, 7);
+            wctx.fillStyle = "#fff6cf";
+            wctx.fillRect(doorX0 - 4, mrY1 - 14, 1, 2);
+            wctx.fillRect(doorX1 + 2, mrY1 - 14, 1, 2);
           } else {
             drawGlassPartitionWall(mrX0, mrY1, mrX1, mrY1, 24, hlStrat);
           }
@@ -5067,18 +6901,22 @@ export function createOfficeEnginePixel(canvas, options = {}) {
           drawSprintBoardBadge();
           break;
         case RK_MEET_CHAIR:
+          wctx.fillStyle = "rgba(32, 36, 50, 0.13)";
+          wctx.fillRect((item.x - 5) | 0, (item.y + 4) | 0, 10, 2);
           wctx.drawImage(sprites.meetChair, (item.x - 8) | 0, (item.y - 10) | 0);
           break;
         case RK_CONF_TABLE:
-          wctx.fillStyle = "rgba(38, 42, 58, 0.12)";
-          wctx.fillRect((item.x - 30) | 0, (item.y + 10) | 0, 60, 4);
+          wctx.fillStyle = "rgba(32, 36, 50, 0.15)";
+          wctx.fillRect((item.x - 30) | 0, (item.y + 11) | 0, 60, 3);
           wctx.drawImage(sprites.confTable, (item.x - 34) | 0, (item.y - 16) | 0);
           drawHolographicTerritoryMap();
           break;
         case RK_DESK:
-          drawDeskEntity(item.ref);
+          drawDeskEntity(item.ref, item.extra);
           break;
         case RK_DESK_CHAIR:
+          wctx.fillStyle = "rgba(32, 36, 50, 0.14)";
+          wctx.fillRect((item.x - 6) | 0, (item.y + 5) | 0, 12, 2);
           wctx.drawImage(sprites.chairBack, (item.x - 10) | 0, (item.y - 12) | 0);
           break;
         case RK_WHITEBOARD:
@@ -5090,73 +6928,99 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         case RK_CREDENZA: {
           const machX = (eb.machine.gx + 0.5) * TILE;
           const machY = eb.machine.gy * TILE;
-          wctx.fillStyle = "rgba(38, 42, 58, 0.12)";
+          wctx.fillStyle = "rgba(32, 36, 50, 0.15)";
           wctx.fillRect((item.x + 2) | 0, (item.y + 17) | 0, 108, 3);
           wctx.drawImage(sprites.credenza, item.x | 0, (item.y - 6) | 0);
           wctx.drawImage(sprites.espressoMachine, (machX - 12) | 0, (machY - 12) | 0);
           break;
         }
         case RK_ISLAND:
-          wctx.fillStyle = "rgba(38, 42, 58, 0.14)";
-          wctx.fillRect((item.x + 2) | 0, (item.y + 19) | 0, 92, 4);
+          wctx.fillStyle = "rgba(32, 36, 50, 0.17)";
+          wctx.fillRect((item.x + 2) | 0, (item.y + 19) | 0, 92, 3);
+          wctx.fillStyle = "rgba(32, 36, 50, 0.08)";
+          wctx.fillRect((item.x + 3) | 0, (item.y + 22) | 0, 90, 2);
           wctx.drawImage(sprites.island, item.x | 0, (item.y - 6) | 0);
           if (hlBar) {
             wctx.strokeStyle = "rgba(201, 122, 58, 0.88)";
             wctx.lineWidth = 1;
             wctx.strokeRect(item.x + 0.5, item.y - 5.5, 95, 27);
           }
-          // Espresso machine + pre-baked gooseneck kettle / glass pastry display dome / mini chalkboard menu!
+          // Espresso machine + pre-baked gooseneck kettle / V60 / glass pastry dome / napkin holder / sign!
           wctx.drawImage(sprites.espressoMachine, (item.x + 6) | 0, (item.y - 15) | 0);
           wctx.drawImage(sprites.counterProps, (item.x + 31) | 0, (item.y - 7) | 0);
           break;
         case RK_STOOL:
+          wctx.fillStyle = "rgba(32, 36, 50, 0.13)";
+          wctx.fillRect((item.x - 4) | 0, (item.y + 6) | 0, 8, 2);
           wctx.drawImage(sprites.barStool, (item.x - 7) | 0, (item.y - 10) | 0);
           break;
         case RK_BISTRO:
-          wctx.fillStyle = "rgba(38, 42, 58, 0.12)";
+          wctx.fillStyle = "rgba(32, 36, 50, 0.15)";
           wctx.fillRect((item.x - 10) | 0, (item.y + 6) | 0, 20, 3);
           wctx.drawImage(sprites.bistroTable, (item.x - 14) | 0, (item.y - 12) | 0);
           break;
         case RK_SOFA:
-          wctx.fillStyle = "rgba(38, 42, 58, 0.13)";
-          wctx.fillRect((item.x + 3) | 0, (item.y + 19) | 0, 58, 4);
+          wctx.fillStyle = "rgba(32, 36, 50, 0.16)";
+          wctx.fillRect((item.x + 3) | 0, (item.y + 19) | 0, 58, 3);
+          wctx.fillStyle = "rgba(32, 36, 50, 0.08)";
+          wctx.fillRect((item.x + 4) | 0, (item.y + 22) | 0, 56, 1);
           wctx.drawImage(sprites.sofa, item.x | 0, (item.y - 6) | 0);
           break;
         case RK_COFFEE_TABLE:
-          wctx.fillStyle = "rgba(38, 42, 58, 0.12)";
+          wctx.fillStyle = "rgba(32, 36, 50, 0.15)";
           wctx.fillRect((item.x - 1) | 0, (item.y + 13) | 0, 34, 3);
           wctx.drawImage(sprites.coffeeTable, (item.x - 3) | 0, (item.y - 3) | 0);
           break;
         case RK_POUF:
+          wctx.fillStyle = "rgba(32, 36, 50, 0.14)";
+          wctx.fillRect((item.x - 6) | 0, (item.y + 4) | 0, 12, 2);
           wctx.drawImage(sprites.pouf, (item.x - 8) | 0, (item.y - 8) | 0);
           break;
         case RK_FLOOR_LAMP: {
           const flx = (item.x - 7) | 0;
           const fly = (item.y - 27) | 0;
+          wctx.fillStyle = "rgba(32, 36, 50, 0.16)";
+          wctx.fillRect(flx + 1, fly + 30, 10, 2);
           wctx.drawImage(sprites.floorLamp, flx, fly);
-          if (lit.lampGlow > 0.25) {
-            wctx.fillStyle = "#fff5c2";
-            wctx.fillRect(flx + 8, fly + 11, 5, 3);
+          if (frameDarkGate > 0.05 && lit.lampGlow > 0.14) {
+            wctx.fillStyle = "#ffe28a";
+            wctx.fillRect(flx + 8, fly + 10, 5, 4);
+            wctx.fillStyle = "#fff4bd";
+            wctx.fillRect(flx + 8, fly + 12, 5, 2);
+            wctx.fillStyle = "#ffffff";
+            wctx.fillRect(flx + 10, fly + 12, 1, 1);
           }
           break;
         }
         case RK_PLANT: {
           const p = item.ref;
-          const spr = sprites.plants[p.kind]?.[p.pot] || sprites.plants.monstera.terracotta;
+          const frames = sprites.getPlantFrames(p.kind, p.pot);
           let sway = 0;
           if (!reducedMotion) {
             const wId = townState.weather;
             if (wId === "breeze") {
-              sway = Math.round(Math.sin(simTime * 4.4 + item.extra * 1.15));
+              sway = Math.round(Math.sin(simTime * 2.8 + item.extra * 1.15));
             } else if (wId === "sakura_wind") {
-              sway = Math.sin(simTime * 3.1 + item.extra * 1.25) > 0.45 ? 1 : (Math.sin(simTime * 3.1 + item.extra * 1.25) < -0.65 ? -1 : 0);
-            } else if (Math.sin(simTime * 1.6 + item.extra * 1.3) > 0.72) {
+              const s = Math.sin(simTime * 2.2 + item.extra * 1.25);
+              sway = s > 0.45 ? 1 : (s < -0.65 ? -1 : 0);
+            } else if (Math.sin(simTime * 1.15 + item.extra * 1.3) > 0.78) {
               sway = 1;
             }
           }
-          wctx.fillStyle = "rgba(38, 42, 58, 0.14)";
-          wctx.fillRect((item.x - 6) | 0, (item.y + 2) | 0, 12, 3);
-          wctx.drawImage(spr, (item.x - 12 + sway) | 0, (item.y - 28) | 0);
+          const spr = frames[sway + 1] || frames[1];
+          wctx.fillStyle = "rgba(32, 36, 50, 0.16)";
+          wctx.fillRect((item.x - 7) | 0, (item.y + 3) | 0, 14, 2);
+          wctx.drawImage(spr, (item.x - 13) | 0, (item.y - 28) | 0);
+          break;
+        }
+        case RK_EXTRA_PROP: {
+          const ep = item.ref;
+          const spr = sprites[ep.key];
+          if (spr) {
+            wctx.fillStyle = "rgba(32, 36, 50, 0.15)";
+            wctx.fillRect(ep.shadowX, ep.shadowY, ep.shadowW, 2);
+            wctx.drawImage(spr, item.x, item.y);
+          }
           break;
         }
         case RK_ACTOR:
@@ -5330,14 +7194,19 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     ctx.restore();
   }
 
-  function drawEmissiveLightPass() {
+  function drawEmissiveLightPass(darkTheme = false) {
     const scale = cam.scale || 1;
+    // Scale lamp warmth smoothly via townHour + interior darkness (0 at sunny noon, ~0.54 at 17:19 cloudy,
+    // ~0.85 at 18:21, 1.0 by 20:00–05:30). Uses "screen" blend (never "lighter"!) so warm pools brighten
+    // tiles richly without ever darkening pale surfaces or clipping overlaps to #ffffff whiteout.
+    const darkGate = computeLampDarkGate(townState.townHour, lit.nightTint[3], darkTheme);
+
     ctx.save();
-    ctx.globalCompositeOperation = "lighter";
+    ctx.globalCompositeOperation = "screen";
     ctx.imageSmoothingEnabled = true;
 
-    // 0) Broad cozy warm interior ambient lift (keeps characters & furniture inviting & clearly readable at night!)
-    if (lit.warmLift > 0.02) {
+    // 0) Subtle broad warm interior amber lift pool (keeps unlit corners cozy without muddying ink!)
+    if (lit.warmLift > 0.02 && darkGate > 0.02) {
       const roomTL = camera.worldToScreen(10, 72);
       const roomBR = camera.worldToScreen(WORLD_W - 10, 364);
       ctx.save();
@@ -5345,7 +7214,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       ctx.rect(roomTL.x, roomTL.y, roomBR.x - roomTL.x, roomBR.y - roomTL.y);
       ctx.clip();
       const liftR = 175 * scale;
-      const liftA = lit.warmLift * 0.72;
+      const liftA = Math.min(0.08, lit.warmLift * 0.24 * darkGate);
       const c1 = camera.worldToScreen(WORLD_W * 0.26, 224);
       const c2 = camera.worldToScreen(WORLD_W * 0.54, 212);
       const c3 = camera.worldToScreen(WORLD_W * 0.80, 228);
@@ -5356,99 +7225,120 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       ctx.restore();
     }
 
-    // 1) Pre-Baked Warm Golden Brass Pendant Cones & Tabletop Pools over Espresso Bar
-    if (lit.pendantGlow > 0.08 && layout.espressoBar?.pendants) {
+    // 1) Pre-Baked Warm Golden-Amber Brass Pendant Cones, Tabletop Pools & Crisp Bulb Cores
+    if (lit.pendantGlow > 0.08 && darkGate > 0.02 && layout.espressoBar?.pendants) {
       const pendants = layout.espressoBar.pendants;
-      const coneW = 68 * scale;
-      const coneH = 66 * scale;
-      const poolR = 48 * scale;
+      // Pendants sit ~32px apart; gently trim multi-pendant edge overlap without double-attenuating!
+      const overlapScale = pendants.length >= 3 ? 0.81 : pendants.length === 2 ? 0.90 : 1.0;
+      const coneW = 60 * scale;
+      const coneH = 58 * scale;
+      const poolR = 38 * scale;
+      const bulbR = 9.5 * scale;
+      const coneAlpha = Math.min(0.49, lit.pendantGlow * 0.49 * darkGate * overlapScale);
+      const poolAlpha = Math.min(0.45, lit.pendantGlow * 0.45 * darkGate * overlapScale);
+      const bulbAlpha = Math.min(0.76, lit.pendantGlow * 0.74 * darkGate);
       for (let i = 0; i < pendants.length; i++) {
         const p = pendants[i];
         const lx = (p.gx + 0.5) * TILE;
         const baseY = p.gy * TILE;
         const topP = camera.worldToScreen(lx, baseY - 22);
-        const botP = camera.worldToScreen(lx, baseY + 12);
+        const botP = camera.worldToScreen(lx, baseY + 10);
 
-        ctx.globalAlpha = Math.min(1, lit.pendantGlow * 0.96);
+        ctx.globalAlpha = coneAlpha;
         ctx.drawImage(glowStamps.cone, topP.x - coneW * 0.5, topP.y, coneW, coneH);
 
-        ctx.globalAlpha = Math.min(1, lit.pendantGlow * 0.80);
+        ctx.globalAlpha = poolAlpha;
         ctx.drawImage(glowStamps.warm, botP.x - poolR, botP.y - poolR, poolR * 2, poolR * 2);
+
+        // Tight bright warm bulb halo right at the glass pendant globe (reads unmistakably ON!)
+        ctx.globalAlpha = bulbAlpha;
+        ctx.drawImage(glowStamps.bulbCore, topP.x - bulbR, topP.y - bulbR * 0.95, bulbR * 2, bulbR * 2);
       }
       if (layout.espressoBar.bistroTable) {
         const bt = layout.espressoBar.bistroTable;
         const bp = camera.worldToScreen(bt.gx * TILE, bt.gy * TILE - 2);
-        const br = 36 * scale;
-        ctx.globalAlpha = lit.pendantGlow * 0.44;
+        const br = 30 * scale;
+        ctx.globalAlpha = Math.min(0.38, lit.pendantGlow * 0.36 * darkGate);
         ctx.drawImage(glowStamps.warm, bp.x - br, bp.y - br, br * 2, br * 2);
       }
     }
 
-    // 2) Warm Brass Desk Lamp Halos + Crisp Soft Glowing Monitors
-    const lampR = 36 * scale;
-    const monR = 26 * scale;
+    // 2) Warm Brass Desk Lamp Halos + Tight Shade Bulb Cores + Soft Glowing Monitors
+    const lampR = 31 * scale;
+    const deskBulbR = 6.5 * scale;
+    const monR = 22 * scale;
+    const monGate = darkGate;
     for (let i = 0; i < layout.desks.length; i++) {
       const d = layout.desks[i];
-      const occ = isDeskOccupied(d);
-      const lampStr = lit.lampGlow * (occ ? 0.92 : 0.64);
-      if (lampStr > 0.05) {
-        const lp = camera.worldToScreen(d.gx * TILE + 40, d.gy * TILE + 4);
-        ctx.globalAlpha = lampStr;
+      const occ = isDeskOccupiedCached(d, i);
+      const lampStr = lit.lampGlow * (occ ? 0.60 : 0.48) * darkGate;
+      if (lampStr > 0.015) {
+        const lp = camera.worldToScreen(d.gx * TILE + 40, d.gy * TILE + 6);
+        ctx.globalAlpha = Math.min(0.60, lampStr);
         ctx.drawImage(glowStamps.warm, lp.x - lampR, lp.y - lampR, lampR * 2, lampR * 2);
+        const bp = camera.worldToScreen(d.gx * TILE + 39.5, d.gy * TILE - 3);
+        ctx.globalAlpha = Math.min(0.74, lit.lampGlow * (occ ? 0.72 : 0.56) * darkGate);
+        ctx.drawImage(glowStamps.bulbCore, bp.x - deskBulbR, bp.y - deskBulbR, deskBulbR * 2, deskBulbR * 2);
       }
-      if (lit.screenGlow > 0.12) {
+      if (lit.screenGlow > 0.12 && monGate > 0.02) {
         const mp = camera.worldToScreen(d.gx * TILE + 24, d.gy * TILE - 3);
         const stamp = d.screenTheme === "design" ? glowStamps.violet : glowStamps.cyan;
         if (occ) {
-          ctx.globalAlpha = lit.screenGlow * 0.76;
+          ctx.globalAlpha = Math.min(0.42, lit.screenGlow * 0.38 * monGate);
           ctx.drawImage(stamp, mp.x - monR, mp.y - monR, monR * 2, monR * 2);
-        } else if (lit.screenGlow > 0.45) {
+        } else if (lit.screenGlow > 0.45 && darkGate > 0.25) {
           // Gentle night standby shimmer on idle desks
-          ctx.globalAlpha = (lit.screenGlow - 0.35) * 0.24;
+          ctx.globalAlpha = (lit.screenGlow - 0.35) * 0.14 * darkGate;
           ctx.drawImage(glowStamps.cyan, mp.x - monR * 0.75, mp.y - monR * 0.75, monR * 1.5, monR * 1.5);
         }
       }
     }
 
     // 3) Glowing Holographic Territory Map Halo
-    {
+    if (darkGate > 0.02) {
       const tbl = layout.meetingRoom.table;
       const hp = camera.worldToScreen(tbl.gx * TILE, tbl.gy * TILE - 9);
-      const hr = 48 * scale;
-      const str = 0.44 + 0.50 * lit.screenGlow;
-      ctx.globalAlpha = Math.min(1, str);
+      const hr = 38 * scale;
+      const str = 0.38 * darkGate * (0.50 + 0.50 * lit.screenGlow);
+      ctx.globalAlpha = Math.min(0.40, str);
       ctx.drawImage(glowStamps.cyan, hp.x - hr, hp.y - hr, hr * 2, hr * 2);
-      ctx.globalAlpha = Math.min(1, str * 0.42);
+      ctx.globalAlpha = Math.min(0.20, str * 0.42);
       ctx.drawImage(glowStamps.violet, hp.x - hr * 0.8, hp.y - hr * 0.8, hr * 1.6, hr * 1.6);
     }
 
     // 4) Star Whiteboard Violet Glow
-    if (lit.screenGlow > 0.22) {
+    if (lit.screenGlow > 0.22 && darkGate > 0.04) {
       const wb = layout.whiteboard;
       const wp = camera.worldToScreen((wb.gx + wb.gw * 0.5) * TILE, (wb.gy - 0.5) * TILE);
-      const wr = 36 * scale;
-      ctx.globalAlpha = lit.screenGlow * 0.68;
+      const wr = 30 * scale;
+      ctx.globalAlpha = Math.min(0.36, lit.screenGlow * 0.34 * darkGate);
       ctx.drawImage(glowStamps.violet, wp.x - wr, wp.y - wr, wr * 2, wr * 2);
     }
 
-    // 5) Lounge Arched Brass Floor Lamp Warm Pool
-    if (lit.lampGlow > 0.14 && layout.decor?.floorLamp) {
+    // 5) Lounge Arched Brass Floor Lamp Warm Pool (grounded on rug below shade) + Tight Shade Bulb Core
+    if (lit.lampGlow > 0.14 && darkGate > 0.02 && layout.decor?.floorLamp) {
       const fl = layout.decor.floorLamp;
-      const fp = camera.worldToScreen((fl.gx + 0.5) * TILE + 2, (fl.gy + 0.5) * TILE - 10);
-      const fr = 52 * scale;
-      ctx.globalAlpha = Math.min(1, lit.lampGlow * 0.88);
+      const fp = camera.worldToScreen((fl.gx + 0.5) * TILE + 3, (fl.gy + 0.5) * TILE - 2);
+      const fr = 42 * scale;
+      ctx.globalAlpha = Math.min(0.58, lit.lampGlow * 0.58 * darkGate);
       ctx.drawImage(glowStamps.warm, fp.x - fr, fp.y - fr, fr * 2, fr * 2);
+      const fbp = camera.worldToScreen((fl.gx + 0.5) * TILE + 3.5, (fl.gy + 0.5) * TILE - 16);
+      const fbr = 7.5 * scale;
+      ctx.globalAlpha = Math.min(0.76, lit.lampGlow * 0.74 * darkGate);
+      ctx.drawImage(glowStamps.bulbCore, fbp.x - fbr, fbp.y - fbr, fbr * 2, fbr * 2);
     }
 
-    // 6) Trophy Shelf Night Accent Spotlight (gentle warm wash even before trophies are unlocked)
-    if (lit.lampGlow > 0.22 && layout.trophyShelf) {
+    // 6) Trophy Shelf Night Accent Spotlight (warm golden wash showcasing cabinet & trophies)
+    if (lit.lampGlow > 0.22 && darkGate > 0.04 && layout.trophyShelf) {
       const ts = layout.trophyShelf;
       const tp = camera.worldToScreen((ts.gx + ts.gw * 0.5) * TILE, ts.gy * TILE - 4);
-      const tr = 34 * scale;
-      ctx.globalAlpha = lit.lampGlow * (trophies.length > 0 ? 0.56 : 0.32);
+      const tr = 28 * scale;
+      ctx.globalAlpha = Math.min(0.42, lit.lampGlow * (trophies.length > 0 ? 0.40 : 0.26) * darkGate);
       ctx.drawImage(glowStamps.warm, tp.x - tr, tp.y - tr, tr * 2, tr * 2);
     }
 
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
     ctx.restore();
   }
 
@@ -5751,6 +7641,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     if (canvasCssW <= 0 || canvasCssH <= 0) return;
 
     const darkTheme = isDocumentDarkTheme();
+    frameDarkGate = computeLampDarkGate(townState.townHour, lit.nightTint[3], darkTheme);
+    updateDeskOccupiedMask();
 
     // 1) Compose crisp 1:1 logical pixel world (608 × 384) onto offscreen worldCanvas
     wctx.clearRect(0, 0, WORLD_W, WORLD_H);
@@ -5777,8 +7669,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     // 3) Dusk / Evening / Night Atmosphere Grade
     drawAtmosphereNightGrade();
 
-    // 4) Post-Shadow Pre-Baked Additive Emissive Glow Pass (ZERO per-frame gradients!)
-    drawEmissiveLightPass();
+    // 4) Post-Shadow Pre-Baked Screen-Blend Emissive Glow Pass (ZERO per-frame gradients!)
+    drawEmissiveLightPass(darkTheme);
 
     // 5) Crisp HiDPI Frosted-Glass Speech Bubbles, Offscreen [!] Edge Pointers & Hover-Only Tag
     drawFrostedOverlays(nowMs, darkTheme);
@@ -6308,7 +8200,6 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     anchors.clear();
     actors.clear();
     bubblesByActor.clear();
-    colleagueSheetCache.clear();
     textWidthCache.clear();
     bubbleWrapCache.clear();
     renderQueue.length = 0;
@@ -6316,6 +8207,11 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     bubbleCandidates.length = 0;
     hoveredHit = null;
     dragAssignGuide = null;
+    releaseCanvas(worldCanvas);
+    releaseCanvas(roomCache);
+    releaseCanvas(windowFrameCache);
+    releaseCanvas(sunbeamCache);
+    releaseCanvas(backdropStrip);
   }
 
   // ==========================================================================

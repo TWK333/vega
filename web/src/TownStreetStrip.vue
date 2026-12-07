@@ -21,9 +21,16 @@ const props = defineProps({
   officeStyle: { type: String, default: "" },
   townEvent: Object,
   collapsed: Boolean,
+  active: { type: Boolean, default: true },
+  initialCitizenCount: { type: Number, default: 0 },
 });
 
 const emit = defineEmits(["toggle-collapse", "enter-town", "select-npc", "select-alert"]);
+
+function resolveInitialCitizenCount(raw) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 4;
+}
 
 const initClock = computeTownClock(Date.now());
 const canvasEl = ref(null);
@@ -31,12 +38,13 @@ const snapshot = shallowRef(null);
 const townHour = ref(initClock.townHour);
 const dayPhase = ref(initClock.dayPhase);
 const weather = ref("sun");
-const citizenCount = ref(4);
+const citizenCount = ref(resolveInitialCitizenCount(props.initialCitizenCount));
 const activeCount = ref(0);
 const urgentNpcs = shallowRef([]);
 
 let engine = null;
 let mountToken = 0;
+let snapshotToken = 0;
 let disposed = false;
 let clockTimer = 0;
 
@@ -112,9 +120,10 @@ function syncHudFromSnapshot(snap) {
 
 async function fetchSnapshot() {
   if (!props.api || !props.groupId) return;
+  const reqToken = ++snapshotToken;
   try {
     const snap = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/snapshot`);
-    if (disposed || !snap) return;
+    if (disposed || reqToken !== snapshotToken || !snap) return;
     snapshot.value = snap;
     syncHudFromSnapshot(snap);
     engine?.applySnapshot(snap);
@@ -184,6 +193,9 @@ async function mountEngine() {
 
     if (snapshot.value) engine.applySnapshot(snapshot.value);
     engine.resize();
+    if (!props.active) {
+      engine.pause();
+    }
   } catch {}
 }
 
@@ -196,6 +208,12 @@ watch(() => props.collapsed, (isCollapsed) => {
   }
 });
 
+watch(() => props.active, (isActive) => {
+  if (!engine) return;
+  if (isActive) engine.resume();
+  else engine.pause();
+});
+
 watch(effectiveStripStyle, () => {
   if (!props.collapsed) {
     void mountEngine();
@@ -203,7 +221,9 @@ watch(effectiveStripStyle, () => {
 });
 
 watch(() => props.groupId, (gid) => {
+  snapshotToken++;
   snapshot.value = null;
+  citizenCount.value = resolveInitialCitizenCount(props.initialCitizenCount);
   syncLayout(gid, citizenCount.value, { pushToEngine: true });
   void fetchSnapshot();
 });
@@ -246,6 +266,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposed = true;
   mountToken++;
+  snapshotToken++;
   clearTimeout(clockTimer);
   document.removeEventListener("visibilitychange", onVisibilityChange);
   destroyEngine();
@@ -296,6 +317,7 @@ onBeforeUnmount(() => {
     </header>
     <div v-if="!collapsed" class="strip-canvas-wrap">
       <canvas
+        :key="effectiveStripStyle"
         ref="canvasEl"
         class="strip-canvas"
         :class="{ 'is-pixel': effectiveStripStyle === 'pixel' }"

@@ -149,6 +149,12 @@ const currentLayout = shallowRef(
 let engine = null;
 let preFocusCamera = null;
 let mountToken = 0;
+let snapshotToken = 0;
+let npcsMovementDirty = false;
+let lastViewportPayloadKey = "";
+let pendingPaintRaf = 0;
+let pendingPaintTimer = 0;
+let pendingPaintResolve = null;
 let disposed = false;
 let clockTimer = 0;
 let webglFallbackNotified = false;
@@ -321,6 +327,7 @@ function applySnapshotData(snap) {
     syncWallClock();
   }
   npcs.value = Array.isArray(snap.npcs) ? snap.npcs : [];
+  npcsMovementDirty = false;
   trophies.value = Array.isArray(snap.trophies) ? snap.trophies : [];
   latestChronicle.value = snap.latestChronicle || null;
   unreadChronicle.value = Boolean(snap.unreadChronicle);
@@ -332,33 +339,44 @@ function applySnapshotData(snap) {
 
 async function fetchSnapshot() {
   if (!props.api || !props.groupId) return;
+  const reqToken = ++snapshotToken;
   loading.value = !snapshot.value;
   loadError.value = "";
   try {
     const snap = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/snapshot`);
-    if (disposed || !snap) return;
+    if (disposed || reqToken !== snapshotToken || !snap) return;
     applySnapshotData(snap);
   } catch (e) {
-    if (!disposed) loadError.value = e?.message || "加载工作室状态失败";
+    if (!disposed && reqToken === snapshotToken) loadError.value = e?.message || "加载工作室状态失败";
   } finally {
-    if (!disposed) loading.value = false;
+    if (!disposed && reqToken === snapshotToken) loading.value = false;
   }
 }
 
-async function reportViewport(summary) {
+async function reportViewport(summary, { force = false } = {}) {
   if (disposed || !props.api || !props.groupId) return;
+  const payload = {
+    ...summary,
+    focusedNpcId: selectedNpcId.value || null,
+    hidden: summary?.hidden !== undefined
+      ? Boolean(summary.hidden)
+      : (!props.active || (typeof document !== "undefined" && document.hidden)),
+    mode: summary?.mode || "town",
+  };
+  const key = `${props.groupId}|${JSON.stringify(payload)}`;
+  if (!force && key === lastViewportPayloadKey) return;
+  lastViewportPayloadKey = key;
   try {
-    await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/viewport`, "POST", {
-      ...summary,
-      focusedNpcId: selectedNpcId.value || null,
-      hidden: !props.active || (typeof document !== "undefined" && document.hidden),
-      mode: "town",
-    });
+    await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/viewport`, "POST", payload);
   } catch {}
 }
 
 function openNpcDrawer(empId, opts = {}) {
   if (!empId) return;
+  if (npcsMovementDirty) {
+    npcsMovementDirty = false;
+    npcs.value = (npcs.value || []).slice();
+  }
   const wasClosed = !selectedNpcId.value;
   alertPopoverOpen.value = false;
   settingsPopoverOpen.value = false;
@@ -570,11 +588,49 @@ const engineCallbacks = {
   },
 };
 
+function cancelPendingPaint() {
+  if (pendingPaintRaf && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(pendingPaintRaf);
+  }
+  pendingPaintRaf = 0;
+  if (pendingPaintTimer) {
+    clearTimeout(pendingPaintTimer);
+  }
+  pendingPaintTimer = 0;
+  if (pendingPaintResolve) {
+    const resolve = pendingPaintResolve;
+    pendingPaintResolve = null;
+    resolve();
+  }
+}
+
+function waitForNextPaint() {
+  cancelPendingPaint();
+  if (
+    typeof requestAnimationFrame !== "function"
+    || (typeof document !== "undefined" && document.hidden)
+  ) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    pendingPaintResolve = resolve;
+    pendingPaintRaf = requestAnimationFrame(() => {
+      pendingPaintRaf = 0;
+      pendingPaintTimer = setTimeout(() => {
+        pendingPaintTimer = 0;
+        pendingPaintResolve = null;
+        resolve();
+      }, 0);
+    });
+  });
+}
+
 async function mountOfficeEngine(targetStyle) {
   if (disposed) return;
   const token = ++mountToken;
   let desired = normalizeOfficeStyle(targetStyle, DEFAULT_OFFICE_STYLE);
 
+  cancelPendingPaint();
   destroyEngine();
   switchingStyle.value = true;
 
@@ -609,6 +665,8 @@ async function mountOfficeEngine(targetStyle) {
 
     activeEngineStyle.value = resolved;
     await nextTick();
+    if (disposed || token !== mountToken || !factory) return;
+    await waitForNextPaint();
     if (disposed || token !== mountToken || !factory) return;
 
     const layout = syncLayout(props.groupId, layoutCitizenCount.value, { pushToEngine: false });
@@ -744,6 +802,23 @@ function upsertTrophy(trophy) {
   engine?.triggerConfetti();
 }
 
+function sameNpcTask(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.taskId === b.taskId
+    && a.status === b.status
+    && a.title === b.title
+    && Boolean(a.needsAttention) === Boolean(b.needsAttention)
+  );
+}
+
+function sameReverseQuest(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.id === b.id;
+}
+
 // Live SSE Town Event Handler (ZERO reconnect when switching 3D / 2.5D / Pixel!)
 watch(() => props.townEvent, (ev) => {
   if (!ev) return;
@@ -758,24 +833,87 @@ watch(() => props.townEvent, (ev) => {
   if (ev.type === "npc_intent" && ev.data) {
     syncWallClock(ev.data.townDay);
     if (ev.data.weather) weather.value = ev.data.weather;
-    if (Array.isArray(ev.data.intents) && ev.data.intents.length) {
-      const byId = new Map((npcs.value || []).map((n) => [n.employeeId, { ...n }]));
-      for (const intent of ev.data.intents) {
-        const cur = byId.get(intent.employeeId) || { employeeId: intent.employeeId };
-        byId.set(intent.employeeId, {
-          ...cur,
-          zone: intent.zone,
-          slotId: intent.slotId,
-          activity: intent.activity,
-          priority: intent.priority,
-          stateVersion: intent.stateVersion,
-          companionId: intent.companionId,
-          ...(intent.moodWeather ? { moodWeather: intent.moodWeather } : {}),
-          ...(intent.task !== undefined ? { task: intent.task || undefined } : {}),
-          ...(intent.reverseQuest !== undefined ? { reverseQuest: intent.reverseQuest || undefined } : {}),
-        });
+    const intents = ev.data.intents;
+    if (Array.isArray(intents) && intents.length) {
+      const curList = npcs.value || [];
+      const selId = selectedNpcId.value;
+      let needsReactiveUpdate = false;
+      for (let i = 0; i < intents.length; i++) {
+        const intent = intents[i];
+        let cur = null;
+        for (let j = 0; j < curList.length; j++) {
+          if (curList[j].employeeId === intent.employeeId) {
+            cur = curList[j];
+            break;
+          }
+        }
+        if (!cur) {
+          needsReactiveUpdate = true;
+          break;
+        }
+        const nextTask = intent.task !== undefined ? (intent.task || undefined) : cur.task;
+        const nextRq = intent.reverseQuest !== undefined ? (intent.reverseQuest || undefined) : cur.reverseQuest;
+        if (
+          cur.priority !== intent.priority
+          || (intent.task !== undefined && !sameNpcTask(cur.task, nextTask))
+          || (intent.reverseQuest !== undefined && !sameReverseQuest(cur.reverseQuest, nextRq))
+          || (selId === intent.employeeId && (
+            cur.zone !== intent.zone
+            || cur.activity !== intent.activity
+            || (intent.moodWeather && cur.moodWeather !== intent.moodWeather)
+          ))
+        ) {
+          needsReactiveUpdate = true;
+          break;
+        }
       }
-      npcs.value = [...byId.values()];
+      if (needsReactiveUpdate) {
+        const byId = new Map(curList.map((n) => [n.employeeId, { ...n }]));
+        for (let i = 0; i < intents.length; i++) {
+          const intent = intents[i];
+          const cur = byId.get(intent.employeeId) || { employeeId: intent.employeeId };
+          byId.set(intent.employeeId, {
+            ...cur,
+            zone: intent.zone,
+            slotId: intent.slotId,
+            activity: intent.activity,
+            priority: intent.priority,
+            stateVersion: intent.stateVersion,
+            companionId: intent.companionId,
+            ...(intent.moodWeather ? { moodWeather: intent.moodWeather } : {}),
+            ...(intent.task !== undefined ? { task: intent.task || undefined } : {}),
+            ...(intent.reverseQuest !== undefined ? { reverseQuest: intent.reverseQuest || undefined } : {}),
+          });
+        }
+        npcsMovementDirty = false;
+        npcs.value = [...byId.values()];
+      } else {
+        for (let i = 0; i < intents.length; i++) {
+          const intent = intents[i];
+          for (let j = 0; j < curList.length; j++) {
+            const cur = curList[j];
+            if (cur.employeeId === intent.employeeId) {
+              if (
+                cur.zone !== intent.zone
+                || cur.slotId !== intent.slotId
+                || cur.activity !== intent.activity
+                || cur.stateVersion !== intent.stateVersion
+                || cur.companionId !== intent.companionId
+                || (intent.moodWeather && cur.moodWeather !== intent.moodWeather)
+              ) {
+                cur.zone = intent.zone;
+                cur.slotId = intent.slotId;
+                cur.activity = intent.activity;
+                cur.stateVersion = intent.stateVersion;
+                cur.companionId = intent.companionId;
+                if (intent.moodWeather) cur.moodWeather = intent.moodWeather;
+                npcsMovementDirty = true;
+              }
+              break;
+            }
+          }
+        }
+      }
     }
     engine?.applyEvent(ev);
     return;
@@ -846,6 +984,9 @@ watch(() => groupMapUserKey(props.user), () => {
 });
 
 watch(() => props.groupId, (gid) => {
+  snapshotToken++;
+  lastViewportPayloadKey = "";
+  npcsMovementDirty = false;
   preFocusCamera = null;
   selectedNpcId.value = "";
   activeModal.value = "";
@@ -871,13 +1012,11 @@ watch(
   ([isActive, modalOpen]) => {
     if (!engine) return;
     if (isActive && !modalOpen) {
+      // engine.resume() already emits onViewportChange -> reportViewport()
       engine.resume();
-      void reportViewport(engine.getViewportSummary());
     } else {
+      // engine.pause() already emits onViewportChange({ ..., hidden: true }) -> reportViewport()
       engine.pause();
-      if (!isActive) {
-        void reportViewport({ hidden: true, mode: "town" });
-      }
     }
   },
 );
@@ -909,10 +1048,12 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposed = true;
   mountToken++;
+  snapshotToken++;
+  cancelPendingPaint();
   clearTimeout(clockTimer);
   document.removeEventListener("visibilitychange", onVisibilityChange);
   document.removeEventListener("pointerdown", closePopoversOnOutside);
-  void reportViewport({ hidden: true, mode: "classic" });
+  void reportViewport({ hidden: true, mode: "classic" }, { force: true });
   destroyEngine();
 });
 </script>
@@ -935,6 +1076,7 @@ onBeforeUnmount(() => {
     <!-- Dedicated 2.5D Vector & Flat Pixel Canvas -->
     <canvas
       v-show="activeEngineStyle !== '3d'"
+      :key="activeEngineStyle === 'pixel' ? 'pixel' : '25d'"
       ref="stageCanvas"
       class="stage-surface stage-canvas"
       :class="{ 'is-pixel': activeEngineStyle === 'pixel' }"

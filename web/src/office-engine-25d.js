@@ -136,7 +136,147 @@ const POT_HEX = Object.freeze({
   terracotta: { top: "#d0815b", left: "#be6f4a", right: "#a25a39" },
   ceramic_cream: { top: "#f0eae0", left: "#ded6c9", right: "#c8bfb0" },
   ceramic_sage: { top: "#8da78f", left: "#79937b", right: "#637b66" },
-  matte_stone: { top: "#cfc9c0", left: "#bbb4aa", right: "#a49d93" },
+  matte_stone: { top: "#c7b296", left: "#b29c7e", right: "#988264" },
+});
+
+// Clean 4-tier architectural value separation per theme (verified |Δ lum(wood, pantryTile)| >= 0.14!)
+const THEME_CRAFT_25D = Object.freeze({
+  coastal: Object.freeze({
+    planks: ["#e0cfb4", "#d9c6a8", "#d2be9e", "#ceb998", "#e5d5bc"],
+    plankLine: "#a89172",
+    pantryTile: "#96aab7",
+    pantryTileAlt: "#8ea3b1",
+    pantryGrout: "#748896",
+    brassTrim: "#c8a464",
+    meetFloor: "#c4d3dc",
+    meetBorder: "#7a95a6",
+    meetRugBase: "#8fa8b9",
+    meetRugInner: "#e2ebf0",
+    meetRugBorder: "#53738b",
+    rugBase: "#8fa8b9",
+    rugInner: "#e1eaf0",
+    rugBorder: "#53738b",
+    barFront: "#8b6f54",
+    barFrontShade: "#705740",
+    barGroove: "#523d2b",
+    quartzTop: "#f6f7f8",
+    quartzLeft: "#dde2e7",
+    quartzRight: "#c7ced5",
+    sofaMain: "#7fa0ba",
+    sofaShade: "#6a8aa4",
+    sofaDeep: "#56738c",
+    sofaThrow: "#d97c64",
+    pillows: ["#f4eee4", "#e6c896", "#46637d", "#d97c64"],
+    deskMat: "#567084",
+    deskMatBorder: "#3e5566",
+    pedestal: "#ebe6dc",
+    pedestalShade: "#d4cdc0",
+    pedestalDeep: "#bfb7a8",
+    shelfBack: "#e4e8eb",
+    books: ["#486b86", "#d97c64", "#c9a66b", "#6e9284", "#ece6dc"],
+  }),
+  nordic: Object.freeze({
+    planks: ["#dfc9a4", "#d6be96", "#ceb48b", "#c9ae84", "#e4cfa9"],
+    plankLine: "#9f845e",
+    pantryTile: "#92989f",
+    pantryTileAlt: "#8a9097",
+    pantryGrout: "#70767d",
+    brassTrim: "#c9a45f",
+    meetFloor: "#c5c3bc",
+    meetBorder: "#8c887d",
+    meetRugBase: "#a8a090",
+    meetRugInner: "#eae5da",
+    meetRugBorder: "#6f675a",
+    rugBase: "#aba292",
+    rugInner: "#ebe5d9",
+    rugBorder: "#736a5c",
+    barFront: "#8f6a47",
+    barFrontShade: "#745335",
+    barGroove: "#563b23",
+    quartzTop: "#f6f4ef",
+    quartzLeft: "#dfd9cf",
+    quartzRight: "#cac3b7",
+    sofaMain: "#8f9d8e",
+    sofaShade: "#788677",
+    sofaDeep: "#616f60",
+    sofaThrow: "#c96b4b",
+    pillows: ["#f4efe6", "#d9a95b", "#4e5c6e", "#c96b4b"],
+    deskMat: "#5c6d63",
+    deskMatBorder: "#425148",
+    pedestal: "#eeeae2",
+    pedestalShade: "#d8d1c5",
+    pedestalDeep: "#c2baac",
+    shelfBack: "#e6e1d7",
+    books: ["#3b5f8a", "#c96b4b", "#7c9478", "#c8a258", "#ede8de"],
+  }),
+  kyoto: Object.freeze({
+    planks: ["#d9c398", "#d0b88a", "#c6ad7f", "#c1a778", "#dfc99f"],
+    plankLine: "#947a52",
+    pantryTile: "#8a9286",
+    pantryTileAlt: "#828a7e",
+    pantryGrout: "#687064",
+    brassTrim: "#ba9856",
+    meetFloor: "#b9c4a4",
+    meetBorder: "#5c6d52",
+    meetRugBase: "#8e9e80",
+    meetRugInner: "#e4e8da",
+    meetRugBorder: "#536549",
+    rugBase: "#9ca88f",
+    rugInner: "#e8eadf",
+    rugBorder: "#5c6f53",
+    barFront: "#785234",
+    barFrontShade: "#5f3f26",
+    barGroove: "#442b18",
+    quartzTop: "#f4f2eb",
+    quartzLeft: "#dcd7ca",
+    quartzRight: "#c7c1b2",
+    sofaMain: "#7e9178",
+    sofaShade: "#697b64",
+    sofaDeep: "#53644f",
+    sofaThrow: "#c9803c",
+    pillows: ["#f3efe4", "#4b5c6b", "#c9803c", "#a3b597"],
+    deskMat: "#546452",
+    deskMatBorder: "#3c493b",
+    pedestal: "#e8e2d4",
+    pedestalShade: "#d1c9b7",
+    pedestalDeep: "#bab19d",
+    shelfBack: "#e2e0d2",
+    books: ["#4d6e54", "#c9803c", "#4f5e70", "#b89a56", "#ece7da"],
+  }),
+  loft: Object.freeze({
+    planks: ["#cec3b3", "#c5b9a7", "#bcb09d", "#b5a894", "#d5cab9"],
+    plankLine: "#8d806e",
+    pantryTile: "#7f858f",
+    pantryTileAlt: "#777d87",
+    pantryGrout: "#606670",
+    brassTrim: "#c08d58",
+    meetFloor: "#b4bac3",
+    meetBorder: "#6f7784",
+    meetRugBase: "#858f9d",
+    meetRugInner: "#e0e4e9",
+    meetRugBorder: "#4c5666",
+    rugBase: "#8c96a4",
+    rugInner: "#e2e5ea",
+    rugBorder: "#4e5c70",
+    barFront: "#6e4e36",
+    barFrontShade: "#563b27",
+    barGroove: "#3c2819",
+    quartzTop: "#f3f0ea",
+    quartzLeft: "#d9d3c9",
+    quartzRight: "#c4bdb1",
+    sofaMain: "#b57a4c",
+    sofaShade: "#9a643b",
+    sofaDeep: "#7f4f2c",
+    sofaThrow: "#4f6684",
+    pillows: ["#f2ede4", "#4f6684", "#8e5838", "#c8b9a4"],
+    deskMat: "#495466",
+    deskMatBorder: "#333c4b",
+    pedestal: "#3f4654",
+    pedestalShade: "#323845",
+    pedestalDeep: "#252a35",
+    shelfBack: "#dcd9d2",
+    books: ["#c0683c", "#4b627f", "#6e7a6d", "#c29c5a", "#e8e3da"],
+  }),
 });
 
 const ROLE_FALLBACK_SPEC = Object.freeze({
@@ -284,6 +424,14 @@ function createOffscreenCanvas(w, h) {
     if (g) return { canvas: c, ctx: g };
   }
   return null;
+}
+
+function releaseOffscreenCanvas(c) {
+  if (!c) return;
+  try {
+    c.width = 0;
+    c.height = 0;
+  } catch {}
 }
 
 const rgbArrCache = new Map();
@@ -574,6 +722,68 @@ function drawIsoCylinderOn(g, ix, iy, iz, r, h, topCol, sideColL, sideColR, stro
   }
 }
 
+// Soft 2-tier warm-charcoal contact AO shadow beneath rectangular iso furniture (pre-baked into spriteCache!)
+function drawGroundedBoxShadowOn(g, x0, y0, x1, y1, strength = 1.0) {
+  drawPolyOn(
+    g,
+    [
+      isoToWorld(x0 - 0.04, y0 - 0.02),
+      isoToWorld(x1 + 0.14, y0 - 0.02),
+      isoToWorld(x1 + 0.14, y1 + 0.16),
+      isoToWorld(x0 - 0.04, y1 + 0.16),
+    ],
+    `rgba(28, 22, 16, ${(0.075 * strength).toFixed(3)})`,
+  );
+  drawPolyOn(
+    g,
+    [
+      isoToWorld(x0 + 0.02, y0 + 0.03),
+      isoToWorld(x1 + 0.08, y0 + 0.03),
+      isoToWorld(x1 + 0.08, y1 + 0.09),
+      isoToWorld(x0 + 0.02, y1 + 0.09),
+    ],
+    `rgba(24, 18, 12, ${(0.145 * strength).toFixed(3)})`,
+  );
+}
+
+// Delicate trailing mini-pothos vine for shelves & display units (pre-baked once!)
+function drawTrailingPothosOn(g, ix, iy, iz, dropPx = 22) {
+  drawIsoCylinderOn(g, ix, iy, iz, 0.075, 0.09, "#ece6db", "#d7cfc1", "#c2b8a8", "rgba(70,60,48,0.28)");
+  const top = isoToWorld(ix, iy, iz + 0.09);
+  g.fillStyle = "#487c50";
+  g.beginPath();
+  g.ellipse(top.x - 2.5, top.y - 1.5, 4.0, 2.3, -0.35, 0, Math.PI * 2);
+  g.ellipse(top.x + 2.8, top.y - 1.8, 3.8, 2.2, 0.35, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = "#629c68";
+  g.beginPath();
+  g.ellipse(top.x, top.y - 3.0, 3.6, 2.1, 0, 0, Math.PI * 2);
+  g.fill();
+  // Two graceful trailing vines spilling softly down outer edge
+  g.strokeStyle = "#3f6e46";
+  g.lineWidth = 1.05;
+  g.beginPath();
+  g.moveTo(top.x + 2.2, top.y);
+  g.quadraticCurveTo(top.x + 7.2, top.y + dropPx * 0.45, top.x + 4.8, top.y + dropPx);
+  g.moveTo(top.x + 0.4, top.y + 1);
+  g.quadraticCurveTo(top.x - 1.6, top.y + dropPx * 0.35, top.x + 0.8, top.y + dropPx * 0.68);
+  g.stroke();
+  const leaves = [
+    [5.8, dropPx * 0.24, 0.45, "#508956"],
+    [3.8, dropPx * 0.50, -0.40, "#649f69"],
+    [6.6, dropPx * 0.72, 0.35, "#477b4d"],
+    [4.6, dropPx * 0.96, -0.20, "#6ca870"],
+    [-0.8, dropPx * 0.38, -0.50, "#5a935f"],
+    [1.0, dropPx * 0.66, 0.30, "#4c8353"],
+  ];
+  for (const [dx, dy, rot, col] of leaves) {
+    g.fillStyle = col;
+    g.beginPath();
+    g.ellipse(top.x + dx, top.y + dy, 2.7, 1.7, rot, 0, Math.PI * 2);
+    g.fill();
+  }
+}
+
 // ============================================================================
 // Pre-Baked Offscreen Light / Cone / Vignette / Sunbeam Stamps (Built ONCE!)
 // ============================================================================
@@ -607,34 +817,34 @@ function buildPrebakedStamps() {
     return canvas;
   };
 
-  // Warm golden glow stamp (brass pendants, desk lamps, floor lamp, trophy shelf)
+  // Warm tungsten-gold glow stamp (peak alpha = 1.0 so draw globalAlpha IS effectivePeakAlpha — zero double-attenuation!)
   const glowWarm = makeRadialStamp(128, [
-    [0.0, "rgba(255, 228, 158, 1.0)"],
-    [0.38, "rgba(255, 200, 112, 0.60)"],
-    [0.70, "rgba(255, 178, 86, 0.22)"],
-    [1.0, "rgba(255, 168, 72, 0.0)"],
+    [0.0, "rgba(255, 198, 42, 1.0)"],
+    [0.36, "rgba(255, 180, 34, 0.62)"],
+    [0.70, "rgba(244, 154, 28, 0.22)"],
+    [1.0, "rgba(234, 140, 22, 0.0)"],
   ]);
 
-  // Soft champagne-amber ambient interior lift stamp (keeps evening/night/winter studio inviting & readable!)
+  // Soft honey-amber ambient interior lift stamp (keeps evening/night/winter studio cozy without flattening lamp contrast)
   const glowAmbientWarm = makeRadialStamp(256, [
-    [0.0, "rgba(255, 226, 174, 0.85)"],
-    [0.45, "rgba(255, 206, 142, 0.44)"],
-    [0.78, "rgba(255, 188, 118, 0.14)"],
-    [1.0, "rgba(255, 176, 102, 0.0)"],
+    [0.0, "rgba(255, 202, 88, 1.0)"],
+    [0.45, "rgba(246, 180, 72, 0.48)"],
+    [0.78, "rgba(236, 158, 56, 0.15)"],
+    [1.0, "rgba(228, 146, 48, 0.0)"],
   ]);
 
-  // Sapphire cyan glow stamp (monitors, holographic Territory Map)
+  // Sapphire cyan glow stamp (monitors, holographic Territory Map; peak alpha = 1.0)
   const glowBlue = makeRadialStamp(128, [
-    [0.0, "rgba(128, 194, 255, 1.0)"],
-    [0.48, "rgba(74, 148, 255, 0.46)"],
-    [1.0, "rgba(60, 130, 246, 0.0)"],
+    [0.0, "rgba(108, 178, 255, 1.0)"],
+    [0.48, "rgba(68, 140, 246, 0.44)"],
+    [1.0, "rgba(56, 122, 234, 0.0)"],
   ]);
 
-  // Violet glow stamp (frosted Whiteboard)
+  // Violet glow stamp (frosted Whiteboard; peak alpha = 1.0)
   const glowViolet = makeRadialStamp(128, [
-    [0.0, "rgba(164, 132, 255, 1.0)"],
-    [0.5, "rgba(124, 58, 237, 0.42)"],
-    [1.0, "rgba(124, 58, 237, 0.0)"],
+    [0.0, "rgba(154, 122, 250, 1.0)"],
+    [0.5, "rgba(120, 64, 232, 0.40)"],
+    [1.0, "rgba(112, 54, 222, 0.0)"],
   ]);
 
   // Soft studio backdrop radial vignette stamps (day / dusk / night / ink-dark)
@@ -659,23 +869,37 @@ function buildPrebakedStamps() {
     [1.0, "rgba(8, 11, 20, 0.28)"],
   ]);
 
-  // Pre-baked pendant downward golden light cone stamp
+  // Pre-baked pendant downward warm tungsten-gold light cone stamp (soft lateral feather, peak alpha = 1.0)
   let coneWarm = null;
   const coneOff = createOffscreenCanvas(144, 128);
   if (coneOff) {
     const { canvas, ctx: g } = coneOff;
     const grad = g.createLinearGradient(0, 0, 0, 128);
-    grad.addColorStop(0.0, "rgba(255, 228, 152, 0.94)");
-    grad.addColorStop(0.55, "rgba(255, 196, 108, 0.46)");
-    grad.addColorStop(1.0, "rgba(255, 174, 82, 0.0)");
+    grad.addColorStop(0.0, "rgba(255, 206, 50, 1.0)");
+    grad.addColorStop(0.48, "rgba(252, 184, 38, 0.54)");
+    grad.addColorStop(0.82, "rgba(244, 158, 28, 0.18)");
+    grad.addColorStop(1.0, "rgba(236, 144, 22, 0.0)");
     g.fillStyle = grad;
     g.beginPath();
-    g.moveTo(62, 0);
-    g.lineTo(82, 0);
+    g.moveTo(60, 0);
+    g.lineTo(84, 0);
     g.lineTo(142, 128);
     g.lineTo(2, 128);
     g.closePath();
     g.fill();
+    // Smooth lateral feather so volumetric cones read soft rather than hard paper triangles
+    g.globalCompositeOperation = "destination-in";
+    const hMask = g.createLinearGradient(0, 0, 144, 0);
+    hMask.addColorStop(0.0, "rgba(0, 0, 0, 0.0)");
+    hMask.addColorStop(0.18, "rgba(0, 0, 0, 0.48)");
+    hMask.addColorStop(0.38, "rgba(0, 0, 0, 0.94)");
+    hMask.addColorStop(0.50, "rgba(0, 0, 0, 1.0)");
+    hMask.addColorStop(0.62, "rgba(0, 0, 0, 0.94)");
+    hMask.addColorStop(0.82, "rgba(0, 0, 0, 0.48)");
+    hMask.addColorStop(1.0, "rgba(0, 0, 0, 0.0)");
+    g.fillStyle = hMask;
+    g.fillRect(0, 0, 144, 128);
+    g.globalCompositeOperation = "source-over";
     coneWarm = canvas;
   }
 
@@ -685,65 +909,21 @@ function buildPrebakedStamps() {
   if (sunOff) {
     const { canvas, ctx: g } = sunOff;
     const grad = g.createLinearGradient(0, 0, 0, 128);
-    grad.addColorStop(0.0, "rgba(255, 244, 210, 0.96)");
-    grad.addColorStop(0.52, "rgba(255, 236, 192, 0.44)");
-    grad.addColorStop(1.0, "rgba(255, 232, 182, 0.0)");
+    grad.addColorStop(0.0, "rgba(255, 240, 200, 0.90)");
+    grad.addColorStop(0.52, "rgba(252, 228, 178, 0.40)");
+    grad.addColorStop(1.0, "rgba(248, 218, 162, 0.0)");
     g.fillStyle = grad;
     g.fillRect(0, 0, 64, 128);
     sunbeam = canvas;
   }
 
-  // Pre-baked translucent pastel rainbow arc stamp (`rainbow_clear`)
-  let rainbowArc = null;
-  const rbOff = createOffscreenCanvas(320, 160);
-  if (rbOff) {
-    const { canvas, ctx: g } = rbOff;
-    const cx = 160;
-    const cy = 162;
-    const bands = [
-      [134, "rgba(255, 152, 166, 0.36)"],
-      [127, "rgba(255, 198, 142, 0.36)"],
-      [120, "rgba(255, 238, 152, 0.36)"],
-      [113, "rgba(156, 232, 186, 0.36)"],
-      [106, "rgba(142, 212, 255, 0.36)"],
-      [99,  "rgba(168, 180, 255, 0.32)"],
-      [92,  "rgba(212, 174, 255, 0.28)"],
-    ];
-    g.lineWidth = 7.4;
-    g.lineCap = "round";
-    for (const [rad, col] of bands) {
-      g.strokeStyle = col;
-      g.beginPath();
-      g.arc(cx, cy, rad, Math.PI * 1.06, Math.PI * 1.94);
-      g.stroke();
-    }
-    g.globalCompositeOperation = "destination-in";
-    const fade = g.createLinearGradient(0, 18, 0, 158);
-    fade.addColorStop(0.0, "rgba(255, 255, 255, 0.96)");
-    fade.addColorStop(0.56, "rgba(255, 255, 255, 0.78)");
-    fade.addColorStop(0.86, "rgba(255, 255, 255, 0.22)");
-    fade.addColorStop(1.0, "rgba(255, 255, 255, 0.0)");
-    g.fillStyle = fade;
-    g.fillRect(0, 0, 320, 160);
-    g.globalCompositeOperation = "source-over";
-    rainbowArc = canvas;
-  }
-
-  // Pre-baked morning/mountain mist veil stamp (`overcast_mist`)
-  const mistVeil = makeEllipticalStamp(256, 96, [
-    [0.0, "rgba(238, 244, 248, 0.72)"],
-    [0.45, "rgba(226, 236, 242, 0.42)"],
-    [0.78, "rgba(218, 228, 236, 0.14)"],
-    [1.0, "rgba(214, 224, 234, 0.0)"],
-  ]);
-
-  // Pre-baked atmospheric purple-grey signal mist stamp (`storm_fog` outage state)
-  const stormMistVeil = makeEllipticalStamp(256, 96, [
-    [0.0, "rgba(176, 166, 204, 0.68)"],
-    [0.46, "rgba(148, 138, 178, 0.38)"],
-    [0.78, "rgba(128, 120, 158, 0.14)"],
-    [1.0, "rgba(116, 110, 146, 0.0)"],
-  ]);
+  // Lazy weather-only stamps (allocated only if the matching weather actually renders)
+  let rainbowArcBuilt = false;
+  let rainbowArcCache = null;
+  let mistVeilBuilt = false;
+  let mistVeilCache = null;
+  let stormMistVeilBuilt = false;
+  let stormMistVeilCache = null;
 
   // Pre-baked soft floor cloud-shadow sweep stamp (`partly_cloudy`)
   const cloudShadow = makeEllipticalStamp(192, 96, [
@@ -768,9 +948,69 @@ function buildPrebakedStamps() {
     vigInkDark,
     coneWarm,
     sunbeam,
-    rainbowArc,
-    mistVeil,
-    stormMistVeil,
+    get rainbowArc() {
+      if (!rainbowArcBuilt) {
+        rainbowArcBuilt = true;
+        const rbOff = createOffscreenCanvas(320, 160);
+        if (rbOff) {
+          const { canvas, ctx: g } = rbOff;
+          const cx = 160;
+          const cy = 162;
+          const bands = [
+            [134, "rgba(255, 152, 166, 0.36)"],
+            [127, "rgba(255, 198, 142, 0.36)"],
+            [120, "rgba(255, 238, 152, 0.36)"],
+            [113, "rgba(156, 232, 186, 0.36)"],
+            [106, "rgba(142, 212, 255, 0.36)"],
+            [99,  "rgba(168, 180, 255, 0.32)"],
+            [92,  "rgba(212, 174, 255, 0.28)"],
+          ];
+          g.lineWidth = 7.4;
+          g.lineCap = "round";
+          for (const [rad, col] of bands) {
+            g.strokeStyle = col;
+            g.beginPath();
+            g.arc(cx, cy, rad, Math.PI * 1.06, Math.PI * 1.94);
+            g.stroke();
+          }
+          g.globalCompositeOperation = "destination-in";
+          const fade = g.createLinearGradient(0, 18, 0, 158);
+          fade.addColorStop(0.0, "rgba(255, 255, 255, 0.96)");
+          fade.addColorStop(0.56, "rgba(255, 255, 255, 0.78)");
+          fade.addColorStop(0.86, "rgba(255, 255, 255, 0.22)");
+          fade.addColorStop(1.0, "rgba(255, 255, 255, 0.0)");
+          g.fillStyle = fade;
+          g.fillRect(0, 0, 320, 160);
+          g.globalCompositeOperation = "source-over";
+          rainbowArcCache = canvas;
+        }
+      }
+      return rainbowArcCache;
+    },
+    get mistVeil() {
+      if (!mistVeilBuilt) {
+        mistVeilBuilt = true;
+        mistVeilCache = makeEllipticalStamp(256, 96, [
+          [0.0, "rgba(238, 244, 248, 0.72)"],
+          [0.45, "rgba(226, 236, 242, 0.42)"],
+          [0.78, "rgba(218, 228, 236, 0.14)"],
+          [1.0, "rgba(214, 224, 234, 0.0)"],
+        ]);
+      }
+      return mistVeilCache;
+    },
+    get stormMistVeil() {
+      if (!stormMistVeilBuilt) {
+        stormMistVeilBuilt = true;
+        stormMistVeilCache = makeEllipticalStamp(256, 96, [
+          [0.0, "rgba(176, 166, 204, 0.68)"],
+          [0.46, "rgba(148, 138, 178, 0.38)"],
+          [0.78, "rgba(128, 120, 158, 0.14)"],
+          [1.0, "rgba(116, 110, 146, 0.0)"],
+        ]);
+      }
+      return stormMistVeilCache;
+    },
     cloudShadow,
     backdropStrip,
     skyStrip,
@@ -779,6 +1019,32 @@ function buildPrebakedStamps() {
     lastSkyKey: "",
     lastSeaKey: "",
   };
+}
+
+// Module-level shared stamp singleton (guarded against swapped document/OffscreenCanvas in tests)
+let sharedCanvasDoc = null;
+let sharedCreateElement = null;
+let sharedOffscreenCtor = null;
+let sharedPrebakedStamps = null;
+
+function syncSharedCanvasEnv() {
+  const doc = typeof document !== "undefined" ? document : null;
+  const createEl = doc?.createElement || null;
+  const off = typeof OffscreenCanvas !== "undefined" ? OffscreenCanvas : null;
+  if (doc !== sharedCanvasDoc || createEl !== sharedCreateElement || off !== sharedOffscreenCtor) {
+    sharedCanvasDoc = doc;
+    sharedCreateElement = createEl;
+    sharedOffscreenCtor = off;
+    sharedPrebakedStamps = null;
+  }
+}
+
+function getSharedPrebakedStamps() {
+  syncSharedCanvasEnv();
+  if (!sharedPrebakedStamps) {
+    sharedPrebakedStamps = buildPrebakedStamps();
+  }
+  return sharedPrebakedStamps;
 }
 
 // ============================================================================
@@ -1312,7 +1578,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
   if (!canvas || typeof canvas.getContext !== "function") {
     throw new Error("createOfficeEngine25D requires a valid HTMLCanvasElement");
   }
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: false }) || canvas.getContext("2d");
   if (!ctx) {
     throw new Error("Failed to acquire 2D rendering context");
   }
@@ -1339,8 +1605,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
       options.citizenCount ?? 4,
     );
 
-  // Pre-baked global glow / cone / vignette / sunbeam / weather stamps (ZERO per-frame gradients or shadowBlur!)
-  const stamps = buildPrebakedStamps();
+  // Module-shared global glow / cone / vignette / sunbeam / weather stamps (ZERO per-frame gradients or rebuild on switch!)
+  const stamps = getSharedPrebakedStamps();
 
   // Bounded `ctx.measureText` width & wrapped-bubble caches (max 512 / 256 entries, keyed by `font|text`)
   const textWidthCache = new Map();
@@ -1517,6 +1783,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
   let dpr = Math.min(2, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
   let canvasCssW = 0;
   let canvasCssH = 0;
+  let visMinX = -Infinity;
+  let visMaxX = Infinity;
+  let visMinY = -Infinity;
+  let visMaxY = Infinity;
+  let hasMeasuredLayout = false;
   let rafId = 0;
   let running = false;
   let paused = false;
@@ -1528,7 +1799,26 @@ export function createOfficeEngine25D(canvas, options = {}) {
   let lastViewportSummaryKey = "";
   let stripUserInteractedAt = 0;
 
-  // Diorama world bounds in isometric world pixels
+  // Tight architectural diorama bounds (excluding sky/shadow margin) for overview framing
+  const DIORAMA_BOUNDS = (() => {
+    const wallThick = 0.24;
+    const c00 = isoToWorld(-wallThick, -wallThick, WALL_H);
+    const c10 = isoToWorld(ISO_COLS, -wallThick, 0);
+    const c01 = isoToWorld(-wallThick, ISO_ROWS, 0);
+    const c11 = isoToWorld(ISO_COLS, ISO_ROWS, -PLINTH_H);
+    return {
+      minX: c01.x,
+      maxX: c10.x,
+      minY: c00.y,
+      maxY: c11.y,
+      width: c10.x - c01.x,
+      height: c11.y - c00.y,
+      centerX: (c01.x + c10.x) * 0.5,
+      centerY: (c00.y + c11.y) * 0.5,
+    };
+  })();
+
+  // Diorama world bounds in isometric world pixels (padded for panning & exterior particles)
   const WORLD_BOUNDS = (() => {
     const c00 = isoToWorld(0, 0, WALL_H);
     const c10 = isoToWorld(ISO_COLS, 0, 0);
@@ -1550,9 +1840,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   const camera = createMapCamera({
     minScale: 0.42,
-    maxScale: 2.35,
+    maxScale: 3.4,
     flyMinScale: 0.48,
-    flyMaxScale: 2.25,
+    flyMaxScale: 3.2,
     wheelMode: "smooth",
     wheelCommitDelay: 110,
     inertiaPointers: "all",
@@ -1585,8 +1875,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
     onCommit: () => {
       scheduleViewportSummary();
     },
-    onGestureStart: () => {
-      stripUserInteractedAt = nowMsSafe();
+    onGestureStart: (source) => {
+      if (source !== "flyTo") {
+        stripUserInteractedAt = nowMsSafe();
+      }
       if (hoveredHit) {
         hoveredHit = null;
         callbacks.onHoverChange?.(null);
@@ -1595,7 +1887,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
   });
   const cam = camera.cam;
   let cameraScaleMin = 0.42;
-  let cameraScaleMax = 2.35;
+  let cameraScaleMax = 3.4;
 
   function applyCameraScaleLimits(lo, hi) {
     cameraScaleMin = lo;
@@ -1612,16 +1904,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
     return camera.worldToScreen(w.x, w.y);
   }
 
-  function computeOverviewScale() {
-    const w = Math.max(160, canvasCssW || 1280);
-    const h = Math.max(120, canvasCssH || 720);
-    const padX = stripMode ? 16 : 36;
-    const padY = stripMode ? 12 : Math.min(126, h * 0.17);
+  function computeOverviewScale(rect) {
+    const w = Math.max(160, rect?.width || canvasCssW || 1280);
+    const h = Math.max(120, rect?.height || canvasCssH || 720);
+    const padX = stripMode ? 12 : Math.min(48, Math.max(16, w * 0.03));
+    const padY = stripMode ? 10 : Math.min(54, Math.max(18, h * 0.04));
     const availW = Math.max(120, w - padX);
     const availH = Math.max(80, h - padY);
-    const worldW = WORLD_BOUNDS.maxX - WORLD_BOUNDS.minX;
-    const worldH = WORLD_BOUNDS.maxY - WORLD_BOUNDS.minY;
-    return clamp(Math.min(availW / worldW, availH / worldH), 0.46, 1.38);
+    return clamp(Math.min(availW / DIORAMA_BOUNDS.width, availH / DIORAMA_BOUNDS.height), 0.58, 2.25);
   }
 
   // ============================================================================
@@ -1883,9 +2173,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
       isoBounds: rectToIso(z.bounds),
     }));
 
+    const craft = THEME_CRAFT_25D[officeLayout.themeId] || THEME_CRAFT_25D.nordic;
     return {
       theme,
       colors,
+      craft,
       exteriorView: officeLayout.exteriorView || theme.exteriorView || "city",
       desks,
       meetingRoom,
@@ -1902,13 +2194,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       northWindows,
       westWindows,
       interactiveZones,
-      plankPalette: [
-        colors.floorHighlight,
-        colors.floorBase,
-        colors.floorAlt,
-        shadeHex(colors.floorBase, -0.025),
-        shadeHex(colors.floorHighlight, -0.015),
-      ],
+      plankPalette: craft.planks,
     };
   }
 
@@ -1924,8 +2210,18 @@ export function createOfficeEngine25D(canvas, options = {}) {
     return { canvas: c, ox: minX, oy: minY, w, h };
   }
 
-  function blitSprite(sp) {
+  function isWorldBoxVisible(x0, y0, x1, y1, pad = 0) {
+    return x1 >= visMinX - pad && x0 <= visMaxX + pad && y1 >= visMinY - pad && y0 <= visMaxY + pad;
+  }
+
+  function drawStampCulled(img, dx, dy, dw, dh, pad = 16) {
+    if (!img || !isWorldBoxVisible(dx, dy, dx + dw, dy + dh, pad)) return;
+    ctx.drawImage(img, dx, dy, dw, dh);
+  }
+
+  function blitSprite(sp, pad = 32) {
     if (!sp) return false;
+    if (!isWorldBoxVisible(sp.ox, sp.oy, sp.ox + sp.w, sp.oy + sp.h, pad)) return true;
     ctx.drawImage(sp.canvas, sp.ox, sp.oy, sp.w, sp.h);
     return true;
   }
@@ -1934,40 +2230,41 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function paintStaticFloorAndPlinth(g) {
     const c = geo.colors;
+    const cf = geo.craft;
     const c00 = isoToWorld(0, 0, 0);
     const c10 = isoToWorld(ISO_COLS, 0, 0);
     const c11 = isoToWorld(ISO_COLS, ISO_ROWS, 0);
     const c01 = isoToWorld(0, ISO_ROWS, 0);
 
-    // Floating diorama dual drop shadow
+    // Floating diorama dual drop shadow (soft warm architectural lift)
     g.save();
-    g.translate(0, 30);
-    drawPolyOn(g, [c00, c10, c11, c01], "rgba(18, 20, 28, 0.14)");
+    g.translate(0, 26);
+    drawPolyOn(g, [c00, c10, c11, c01], "rgba(18, 22, 32, 0.14)");
     g.translate(0, 14);
-    drawPolyOn(g, [c00, c10, c11, c01], "rgba(18, 20, 28, 0.07)");
+    drawPolyOn(g, [c00, c10, c11, c01], "rgba(18, 22, 32, 0.065)");
     g.restore();
 
     // Thick architectural cutaway plinth slab
     const b10 = isoToWorld(ISO_COLS, 0, -PLINTH_H);
     const b11 = isoToWorld(ISO_COLS, ISO_ROWS, -PLINTH_H);
     const b01 = isoToWorld(0, ISO_ROWS, -PLINTH_H);
-    drawPolyOn(g, [c01, c11, b11, b01], c.plinthFront, c.plinthDeep, 0.9);
-    drawPolyOn(g, [c10, c11, b11, b10], c.plinthDeep, shadeHex(c.plinthDeep, -0.14), 0.9);
+    drawPolyOn(g, [c01, c11, b11, b01], shadeHex(c.plinthFront, -0.06), c.plinthDeep, 0.9);
+    drawPolyOn(g, [c10, c11, b11, b10], shadeHex(c.plinthDeep, -0.08), shadeHex(c.plinthDeep, -0.20), 0.9);
 
-    // Thin cream reveal trim strip + brass plinth shadow hairline
+    // Thin cream reveal trim strip + brushed-brass plinth hairline
     const t10 = isoToWorld(ISO_COLS, 0, -0.10);
     const t11 = isoToWorld(ISO_COLS, ISO_ROWS, -0.10);
     const t01 = isoToWorld(0, ISO_ROWS, -0.10);
     drawPolyOn(g, [c01, c11, t11, t01], c.wallPlaster);
     drawPolyOn(g, [c10, c11, t11, t10], c.wallShade);
-    g.strokeStyle = hexAlpha(c.wallTrim, 0.45);
-    g.lineWidth = 1.0;
+    g.strokeStyle = hexAlpha(cf.brassTrim, 0.65);
+    g.lineWidth = 1.05;
     g.beginPath();
     g.moveTo(t01.x, t01.y); g.lineTo(t11.x, t11.y); g.lineTo(t10.x, t10.y);
     g.stroke();
 
-    // Base floor surface
-    drawPolyOn(g, [c00, c10, c11, c01], c.floorBase);
+    // Tier 1: Rich Warm Straight-Grain Wood Plank Floor (clean plank spread + crisp bevel seams, zero noisy knots)
+    drawPolyOn(g, [c00, c10, c11, c01], cf.planks[1]);
 
     g.save();
     g.beginPath();
@@ -1975,10 +2272,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
     g.closePath();
     g.clip();
 
-    // Procedural Oak Floorboards with subtle woodgrain sheen highlights & staggered bevel seams!
     const plankW = 0.5;
-    const plankStroke = hexAlpha(c.floorPlankLine, 0.48);
-    const hiStroke = hexAlpha("#ffffff", 0.24);
+    const plankStroke = hexAlpha(cf.plankLine, 0.44);
+    const hiStroke = "rgba(255, 252, 244, 0.22)";
     for (let row = 0; row < ISO_ROWS * 2; row++) {
       const iy0 = row * plankW;
       const offset = (row % 3) * 1.15;
@@ -1992,12 +2288,12 @@ export function createOfficeEngine25D(canvas, options = {}) {
           [isoToWorld(ix0, iy0), isoToWorld(ix1, iy0), isoToWorld(ix1, iy0 + plankW), isoToWorld(ix0, iy0 + plankW)],
           col,
           plankStroke,
-          0.6,
+          0.62,
         );
-        // Subtle oak plank sheen highlight along upper plank bevel
+        // Subtle straight-grain top bevel sheen highlight
         if ((row + seg) % 2 === 0) {
-          const ha = isoToWorld(ix0 + 0.12, iy0 + 0.08);
-          const hb = isoToWorld(ix1 - 0.12, iy0 + 0.08);
+          const ha = isoToWorld(ix0 + 0.10, iy0 + 0.08);
+          const hb = isoToWorld(ix1 - 0.10, iy0 + 0.08);
           g.strokeStyle = hiStroke;
           g.lineWidth = 0.65;
           g.beginPath();
@@ -2007,42 +2303,65 @@ export function createOfficeEngine25D(canvas, options = {}) {
       }
     }
 
-    // Terrazzo Zone Floor Inlay under Espresso Bar (with subtle mineral floor chips!)
+    // Tier 2: Clean Large-Format Matte Limestone / Ceramic Pantry Tile Zone (ZERO messy confetti speckles, Δ lum >= 0.14!)
     const eb = geo.espressoBar.box;
-    drawPolyOn(g, [isoToWorld(eb.x0, eb.y0), isoToWorld(eb.x1, eb.y0), isoToWorld(eb.x1, eb.y1), isoToWorld(eb.x0, eb.y1)], c.terrazzoBase, hexAlpha(c.terrazzoBorder, 0.78), 1.0);
-    g.strokeStyle = hexAlpha(c.terrazzoBorder, 0.42);
-    g.lineWidth = 0.65;
-    for (let x = eb.x0 + 0.9; x < eb.x1 - 0.1; x += 0.9) {
+    const tileStep = 0.90;
+    const ebPoly = [isoToWorld(eb.x0, eb.y0), isoToWorld(eb.x1, eb.y0), isoToWorld(eb.x1, eb.y1), isoToWorld(eb.x0, eb.y1)];
+    drawPolyOn(g, ebPoly, cf.pantryTile);
+    g.save();
+    g.beginPath();
+    g.moveTo(ebPoly[0].x, ebPoly[0].y); g.lineTo(ebPoly[1].x, ebPoly[1].y); g.lineTo(ebPoly[2].x, ebPoly[2].y); g.lineTo(ebPoly[3].x, ebPoly[3].y);
+    g.closePath();
+    g.clip();
+    // Subtle checkerboard matte stone slab variation (refined low-contrast value shift)
+    let tyIdx = 0;
+    for (let y = eb.y0; y < eb.y1 - 0.01; y += tileStep, tyIdx++) {
+      let txIdx = 0;
+      const yNext = Math.min(eb.y1, y + tileStep);
+      for (let x = eb.x0; x < eb.x1 - 0.01; x += tileStep, txIdx++) {
+        const xNext = Math.min(eb.x1, x + tileStep);
+        if ((txIdx + tyIdx) % 2 === 1) {
+          drawPolyOn(g, [isoToWorld(x, y), isoToWorld(xNext, y), isoToWorld(xNext, yNext), isoToWorld(x, yNext)], cf.pantryTileAlt);
+        }
+        // Faint matte tile bevel highlight on north-west edge
+        const ba = isoToWorld(x + 0.04, y + 0.04);
+        const bb = isoToWorld(xNext - 0.04, y + 0.04);
+        g.strokeStyle = "rgba(255, 255, 255, 0.16)";
+        g.lineWidth = 0.55;
+        g.beginPath(); g.moveTo(ba.x, ba.y); g.lineTo(bb.x, bb.y); g.stroke();
+      }
+    }
+    // Crisp fine architectural grout lines
+    g.strokeStyle = hexAlpha(cf.pantryGrout, 0.62);
+    g.lineWidth = 0.72;
+    g.beginPath();
+    for (let x = eb.x0 + tileStep; x < eb.x1 - 0.04; x += tileStep) {
       const a = isoToWorld(x, eb.y0), b = isoToWorld(x, eb.y1);
-      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+      g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
     }
-    for (let y = eb.y0 + 0.9; y < eb.y1 - 0.1; y += 0.9) {
+    for (let y = eb.y0 + tileStep; y < eb.y1 - 0.04; y += tileStep) {
       const a = isoToWorld(eb.x0, y), b = isoToWorld(eb.x1, y);
-      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+      g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
     }
-    const chips = c.terrazzoChips || ["#c9b89e", "#95aa96", "#d99d7a", "#c4c0b8"];
-    for (let i = 0; i < 28; i++) {
-      const fx = eb.x0 + ((i * 37 + 13) % 92) / 100 * eb.w;
-      const fy = eb.y0 + ((i * 53 + 7) % 92) / 100 * eb.d;
-      const fp = isoToWorld(fx, fy, 0.004);
-      g.fillStyle = hexAlpha(chips[i % chips.length], 0.48);
-      g.beginPath();
-      g.ellipse(fp.x, fp.y, 1.9, 0.95, 0.25, 0, Math.PI * 2);
-      g.fill();
-    }
+    g.stroke();
+    g.restore();
+    // Single crisp warm brushed-brass perimeter transition trim
+    drawPolyOn(g, ebPoly, null, hexAlpha(c.ink, 0.24), 2.1);
+    drawPolyOn(g, ebPoly, null, cf.brassTrim, 1.35);
 
-    // Strategy Room Stone / Tatami Floor Inlay + Slim Perimeter Floor Channel
+    // Tier 3: Strategy Room Honed Stone / Tatami Floor Inlay + Round Bordered Flat-Weave Linen Rug!
     const mr = geo.meetingRoom;
-    drawPolyOn(
-      g,
-      [isoToWorld(mr.wallW, mr.wallN), isoToWorld(mr.wallE, mr.wallN), isoToWorld(mr.wallE, mr.wallS), isoToWorld(mr.wallW, mr.wallS)],
-      c.meetingFloor,
-      hexAlpha(c.meetingBorder, 0.72),
-      1.0,
-    );
+    const mrPoly = [
+      isoToWorld(mr.wallW, mr.wallN),
+      isoToWorld(mr.wallE, mr.wallN),
+      isoToWorld(mr.wallE, mr.wallS),
+      isoToWorld(mr.wallW, mr.wallS),
+    ];
+    drawPolyOn(g, mrPoly, cf.meetFloor, hexAlpha(cf.meetBorder, 0.72), 1.15);
     if (layout.themeId === "kyoto") {
-      g.strokeStyle = hexAlpha(c.meetingBorder, 0.62);
-      g.lineWidth = 0.85;
+      // Authentic Kyoto tatami heri tape seams
+      g.strokeStyle = hexAlpha(cf.meetBorder, 0.78);
+      g.lineWidth = 1.65;
       const mx = (mr.wallW + mr.wallE) * 0.5;
       const my = (mr.wallN + mr.wallS) * 0.5;
       const a1 = isoToWorld(mx, mr.wallN), b1 = isoToWorld(mx, mr.wallS);
@@ -2051,88 +2370,153 @@ export function createOfficeEngine25D(canvas, options = {}) {
       g.moveTo(a1.x, a1.y); g.lineTo(b1.x, b1.y);
       g.moveTo(a2.x, a2.y); g.lineTo(b2.x, b2.y);
       g.stroke();
-    }
-
-    // Cozy Woven Lounge Rug with Double Border, Rib Texture & Tasseled Fringe!
-    const r = geo.lounge.rug;
-    drawPolyOn(g, [isoToWorld(r.x0 + 0.08, r.y0 + 0.08), isoToWorld(r.x1 + 0.08, r.y0 + 0.08), isoToWorld(r.x1 + 0.08, r.y1 + 0.08), isoToWorld(r.x0 + 0.08, r.y1 + 0.08)], "rgba(48, 38, 28, 0.09)");
-    // Delicate tasseled woven fringe along -ix and +ix ends of the rug!
-    g.strokeStyle = shadeHex(c.rugBorder, -0.05);
-    g.lineWidth = 1.0;
-    for (let fy = r.y0 + 0.14; fy < r.y1 - 0.08; fy += 0.18) {
-      const f0 = isoToWorld(r.x0, fy), f1 = isoToWorld(r.x0 - 0.14, fy);
-      const e0 = isoToWorld(r.x1, fy), e1 = isoToWorld(r.x1 + 0.14, fy);
+    } else {
+      // Subtle honed limestone slab joints inside meeting room
+      g.strokeStyle = hexAlpha(cf.meetBorder, 0.26);
+      g.lineWidth = 0.6;
       g.beginPath();
-      g.moveTo(f0.x, f0.y); g.lineTo(f1.x, f1.y);
-      g.moveTo(e0.x, e0.y); g.lineTo(e1.x, e1.y);
+      const midX = (mr.wallW + mr.wallE) * 0.5;
+      const midY = (mr.wallN + mr.wallS) * 0.5;
+      const a1 = isoToWorld(midX, mr.wallN), b1 = isoToWorld(midX, mr.wallS);
+      const a2 = isoToWorld(mr.wallW, midY), b2 = isoToWorld(mr.wallE, midY);
+      g.moveTo(a1.x, a1.y); g.lineTo(b1.x, b1.y);
+      g.moveTo(a2.x, a2.y); g.lineTo(b2.x, b2.y);
       g.stroke();
     }
-    drawPolyOn(g, [isoToWorld(r.x0, r.y0), isoToWorld(r.x1, r.y0), isoToWorld(r.x1, r.y1), isoToWorld(r.x0, r.y1)], c.rugBase, c.rugBorder, 1.1);
-    drawPolyOn(g, [isoToWorld(r.x0 + 0.26, r.y0 + 0.24), isoToWorld(r.x1 - 0.26, r.y0 + 0.24), isoToWorld(r.x1 - 0.26, r.y1 - 0.24), isoToWorld(r.x0 + 0.26, r.y1 - 0.24)], c.rugInner, hexAlpha(c.rugBorder, 0.68), 0.95);
-    g.strokeStyle = hexAlpha(c.rugBorder, 0.34);
-    g.lineWidth = 0.7;
-    for (let y = r.y0 + 0.48; y < r.y1 - 0.32; y += 0.36) {
-      const a = isoToWorld(r.x0 + 0.34, y), b = isoToWorld(r.x1 - 0.34, y);
-      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+    // Round bordered woven linen rug directly beneath conference table
+    {
+      const tb = mr.table;
+      const rugRx = Math.min(tb.rx * 1.48, (mr.wallE - mr.wallW) * 0.44);
+      const rugRy = Math.min(tb.ry * 1.56, (mr.wallS - mr.wallN) * 0.44);
+      const steps = 32;
+      const outerPts = [], innerPts = [], shadowPts = [];
+      for (let i = 0; i < steps; i++) {
+        const a = (i / steps) * Math.PI * 2;
+        const ca = Math.cos(a), sa = Math.sin(a);
+        shadowPts.push(isoToWorld(tb.cx + ca * rugRx + 0.05, tb.cy + sa * rugRy + 0.06));
+        outerPts.push(isoToWorld(tb.cx + ca * rugRx, tb.cy + sa * rugRy));
+        innerPts.push(isoToWorld(tb.cx + ca * (rugRx * 0.84), tb.cy + sa * (rugRy * 0.84)));
+      }
+      drawPolyOn(g, shadowPts, "rgba(28, 24, 20, 0.09)");
+      drawPolyOn(g, outerPts, cf.meetRugBase, cf.meetRugBorder, 1.1);
+      drawPolyOn(g, innerPts, cf.meetRugInner, hexAlpha(cf.meetRugBorder, 0.65), 0.85);
     }
+
+    // Tier 4: Crisp Bordered Flat-Weave Linen Lounge Rug (unmistakable contrast vs wood floor!)
+    const r = geo.lounge.rug;
+    drawPolyOn(
+      g,
+      [isoToWorld(r.x0 + 0.07, r.y0 + 0.08), isoToWorld(r.x1 + 0.09, r.y0 + 0.08), isoToWorld(r.x1 + 0.09, r.y1 + 0.10), isoToWorld(r.x0 + 0.07, r.y1 + 0.10)],
+      "rgba(28, 22, 16, 0.14)",
+    );
+    // Neat short woven hem fringe along -ix and +ix ends
+    g.strokeStyle = hexAlpha(cf.rugBorder, 0.72);
+    g.lineWidth = 0.85;
+    g.beginPath();
+    for (let fy = r.y0 + 0.12; fy < r.y1 - 0.06; fy += 0.15) {
+      const f0 = isoToWorld(r.x0, fy), f1 = isoToWorld(r.x0 - 0.10, fy);
+      const e0 = isoToWorld(r.x1, fy), e1 = isoToWorld(r.x1 + 0.10, fy);
+      g.moveTo(f0.x, f0.y); g.lineTo(f1.x, f1.y);
+      g.moveTo(e0.x, e0.y); g.lineTo(e1.x, e1.y);
+    }
+    g.stroke();
+    // Outer field + crisp border + double-inset tailored linen frame
+    drawPolyOn(g, [isoToWorld(r.x0, r.y0), isoToWorld(r.x1, r.y0), isoToWorld(r.x1, r.y1), isoToWorld(r.x0, r.y1)], cf.rugBase, cf.rugBorder, 1.35);
+    drawPolyOn(g, [isoToWorld(r.x0 + 0.18, r.y0 + 0.16), isoToWorld(r.x1 - 0.18, r.y0 + 0.16), isoToWorld(r.x1 - 0.18, r.y1 - 0.16), isoToWorld(r.x0 + 0.18, r.y1 - 0.16)], cf.rugInner, cf.rugBorder, 0.95);
+    drawPolyOn(g, [isoToWorld(r.x0 + 0.30, r.y0 + 0.27), isoToWorld(r.x1 - 0.30, r.y0 + 0.27), isoToWorld(r.x1 - 0.30, r.y1 - 0.27), isoToWorld(r.x0 + 0.30, r.y1 - 0.27)], null, hexAlpha(cf.rugBorder, 0.48), 0.72);
+    // Subtle flat-weave horizontal linen rib texture
+    g.strokeStyle = hexAlpha(cf.rugBorder, 0.22);
+    g.lineWidth = 0.6;
+    g.beginPath();
+    for (let y = r.y0 + 0.44; y < r.y1 - 0.32; y += 0.26) {
+      const a = isoToWorld(r.x0 + 0.34, y), b = isoToWorld(r.x1 - 0.34, y);
+      g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
+    }
+    g.stroke();
 
     // Soft Baseboard & Wall Contact Ambient Occlusion Shadows (Baked ONCE!)
     const aoNW = g.createLinearGradient(isoToWorld(0, ISO_ROWS * 0.5).x, isoToWorld(0, ISO_ROWS * 0.5).y, isoToWorld(1.25, ISO_ROWS * 0.5).x, isoToWorld(1.25, ISO_ROWS * 0.5).y);
-    aoNW.addColorStop(0, "rgba(38, 30, 22, 0.20)");
-    aoNW.addColorStop(0.28, "rgba(38, 30, 22, 0.08)");
-    aoNW.addColorStop(1, "rgba(38, 30, 22, 0)");
+    aoNW.addColorStop(0, "rgba(28, 22, 16, 0.22)");
+    aoNW.addColorStop(0.28, "rgba(28, 22, 16, 0.085)");
+    aoNW.addColorStop(1, "rgba(28, 22, 16, 0)");
     drawPolyOn(g, [isoToWorld(0, 0), isoToWorld(1.25, 0), isoToWorld(1.25, ISO_ROWS), isoToWorld(0, ISO_ROWS)], aoNW);
 
     const aoNE = g.createLinearGradient(isoToWorld(ISO_COLS * 0.5, 0).x, isoToWorld(ISO_COLS * 0.5, 0).y, isoToWorld(ISO_COLS * 0.5, 1.25).x, isoToWorld(ISO_COLS * 0.5, 1.25).y);
-    aoNE.addColorStop(0, "rgba(38, 30, 22, 0.18)");
-    aoNE.addColorStop(0.28, "rgba(38, 30, 22, 0.07)");
-    aoNE.addColorStop(1, "rgba(38, 30, 22, 0)");
+    aoNE.addColorStop(0, "rgba(28, 22, 16, 0.20)");
+    aoNE.addColorStop(0.28, "rgba(28, 22, 16, 0.075)");
+    aoNE.addColorStop(1, "rgba(28, 22, 16, 0)");
     drawPolyOn(g, [isoToWorld(0, 0), isoToWorld(ISO_COLS, 0), isoToWorld(ISO_COLS, 1.25), isoToWorld(0, 1.25)], aoNE);
 
     g.restore();
 
     // Crisp outer rim hairline
-    drawPolyOn(g, [c00, c10, c11, c01], null, hexAlpha(c.ink, 0.24), 1.0);
+    drawPolyOn(g, [c00, c10, c11, c01], null, hexAlpha(c.ink, 0.30), 1.05);
   }
 
   function paintFramedArtOn(g, art) {
     const c = geo.colors;
-    const p0 = isoToWorld(art.ix0, 0.02, 1.52);
-    const p1 = isoToWorld(art.ix1, 0.02, 1.52);
-    const p2 = isoToWorld(art.ix1, 0.02, 2.68);
-    const p3 = isoToWorld(art.ix0, 0.02, 2.68);
-    drawPolyOn(g, [p0, p1, p2, p3], "#fdfcf8", c.tableWood, 1.8);
+    const cf = geo.craft;
+    const p0 = isoToWorld(art.ix0, 0.02, 1.50);
+    const p1 = isoToWorld(art.ix1, 0.02, 1.50);
+    const p2 = isoToWorld(art.ix1, 0.02, 2.70);
+    const p3 = isoToWorld(art.ix0, 0.02, 2.70);
+    // Subtle cast drop shadow behind gallery frame
+    g.save();
+    g.translate(1.8, 2.6);
+    drawPolyOn(g, [p0, p1, p2, p3], "rgba(26, 22, 18, 0.16)");
+    g.restore();
+    // Solid oak/walnut outer frame + warm cream mat board
+    drawPolyOn(g, [p0, p1, p2, p3], "#faf8f3", shadeHex(cf.barFront, -0.08), 2.1);
     const ux = p1.x - p0.x, uy = p1.y - p0.y;
     const vx = p3.x - p0.x, vy = p3.y - p0.y;
     const aPt = (u, v) => ({ x: p0.x + ux * u + vx * v, y: p0.y + uy * u + vy * v });
+    // Recessed archival print area inside mat border
+    drawPolyOn(g, [aPt(0.12, 0.11), aPt(0.88, 0.11), aPt(0.88, 0.89), aPt(0.12, 0.89)], "#f2ede3", "rgba(90, 82, 72, 0.18)", 0.55);
     if (art.variant === "bauhaus") {
-      drawPolyOn(g, [aPt(0.14, 0.14), aPt(0.56, 0.14), aPt(0.56, 0.52), aPt(0.14, 0.52)], c.pillowA);
-      const cp = aPt(0.64, 0.68);
-      g.fillStyle = c.accent;
-      g.beginPath(); g.arc(cp.x, cp.y, 6.2, 0, Math.PI * 2); g.fill();
+      drawPolyOn(g, [aPt(0.16, 0.16), aPt(0.56, 0.16), aPt(0.56, 0.54), aPt(0.16, 0.54)], cf.sofaThrow);
+      drawPolyOn(g, [aPt(0.56, 0.16), aPt(0.84, 0.16), aPt(0.84, 0.36), aPt(0.56, 0.36)], cf.sofaMain);
+      const cp = aPt(0.62, 0.68);
+      g.fillStyle = cf.books[0];
+      g.beginPath(); g.arc(cp.x, cp.y, 5.8, 0, Math.PI * 2); g.fill();
+      g.strokeStyle = hexAlpha(c.ink, 0.55); g.lineWidth = 0.9;
+      const l0 = aPt(0.18, 0.68), l1 = aPt(0.46, 0.68);
+      g.beginPath(); g.moveTo(l0.x, l0.y); g.lineTo(l1.x, l1.y); g.stroke();
     } else if (art.variant === "botanical") {
-      const lp = aPt(0.5, 0.52);
-      g.fillStyle = "#5f9368";
-      g.beginPath();
-      g.ellipse(lp.x - 2, lp.y, 4.5, 9, -0.3, 0, Math.PI * 2);
-      g.ellipse(lp.x + 3, lp.y - 3, 3.8, 7, 0.4, 0, Math.PI * 2);
-      g.fill();
+      // Minimalist eucalyptus sprig w/ fine stem & layered sage leaves
+      const sb = aPt(0.46, 0.18), st = aPt(0.56, 0.82);
+      g.strokeStyle = "#486b4e"; g.lineWidth = 1.05;
+      g.beginPath(); g.moveTo(sb.x, sb.y); g.quadraticCurveTo(aPt(0.52, 0.50).x, aPt(0.52, 0.50).y, st.x, st.y); g.stroke();
+      const lvs = [[0.40, 0.34, -0.5, "#5a8660"], [0.62, 0.42, 0.45, "#6b9972"], [0.42, 0.56, -0.4, "#517c58"], [0.64, 0.64, 0.5, "#78a67e"], [0.53, 0.78, 0.05, "#619168"]];
+      for (const [lu, lv, rot, col] of lvs) {
+        const lp = aPt(lu, lv);
+        g.fillStyle = col;
+        g.beginPath(); g.ellipse(lp.x, lp.y, 3.6, 2.2, rot, 0, Math.PI * 2); g.fill();
+      }
     } else if (art.variant === "horizon") {
-      drawPolyOn(g, [aPt(0.1, 0.52), aPt(0.9, 0.52), aPt(0.9, 0.88), aPt(0.1, 0.88)], hexAlpha(c.accent, 0.35));
-      drawPolyOn(g, [aPt(0.1, 0.12), aPt(0.9, 0.12), aPt(0.9, 0.52), aPt(0.1, 0.52)], hexAlpha(c.pillowA, 0.42));
+      // Layered minimalist coastal/mountain horizon print + tiny sun disc
+      drawPolyOn(g, [aPt(0.13, 0.54), aPt(0.87, 0.54), aPt(0.87, 0.88), aPt(0.13, 0.88)], hexAlpha(cf.sofaThrow, 0.28));
+      const sun = aPt(0.64, 0.71);
+      g.fillStyle = "#e8a862";
+      g.beginPath(); g.arc(sun.x, sun.y, 3.6, 0, Math.PI * 2); g.fill();
+      drawPolyOn(g, [aPt(0.13, 0.38), aPt(0.87, 0.38), aPt(0.87, 0.54), aPt(0.13, 0.54)], hexAlpha(cf.sofaMain, 0.55));
+      drawPolyOn(g, [aPt(0.13, 0.12), aPt(0.87, 0.12), aPt(0.87, 0.38), aPt(0.13, 0.38)], hexAlpha(cf.rugBorder, 0.72));
     } else {
-      g.strokeStyle = c.ink;
-      g.lineWidth = 2.0;
+      g.strokeStyle = hexAlpha(c.ink, 0.82);
+      g.lineWidth = 1.9;
       g.lineCap = "round";
-      const s0 = aPt(0.28, 0.72), s1 = aPt(0.72, 0.58), s2 = aPt(0.36, 0.28);
+      const s0 = aPt(0.24, 0.70), s1 = aPt(0.74, 0.56), s2 = aPt(0.32, 0.28);
       g.beginPath(); g.moveTo(s0.x, s0.y); g.quadraticCurveTo(s1.x, s1.y, s2.x, s2.y); g.stroke();
+      const dot = aPt(0.68, 0.28);
+      g.fillStyle = cf.sofaThrow;
+      g.beginPath(); g.arc(dot.x, dot.y, 2.5, 0, Math.PI * 2); g.fill();
     }
   }
 
   function paintStaticWallFrames(g) {
     const c = geo.colors;
+    const cf = geo.craft;
     const thick = 0.24;
-    const mullionCol = c.glassMullion;
+    const mullionCol = shadeHex(c.glassMullion, 0.08);
 
     function paintOneFrame(isNW) {
       const spanLen = isNW ? ISO_ROWS : ISO_COLS;
@@ -2143,11 +2527,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
       // Exterior architectural frame thickness
       if (isNW) {
-        drawPolyOn(g, [isoToWorld(-thick, 0, WALL_H), isoToWorld(0, 0, WALL_H), isoToWorld(0, ISO_ROWS, WALL_H), isoToWorld(-thick, ISO_ROWS, WALL_H)], c.wallPlaster, c.plinthFront, 0.8);
-        drawPolyOn(g, [isoToWorld(-thick, ISO_ROWS, 0), isoToWorld(0, ISO_ROWS, 0), isoToWorld(0, ISO_ROWS, WALL_H), isoToWorld(-thick, ISO_ROWS, WALL_H)], c.wallShade, c.plinthDeep, 0.8);
+        drawPolyOn(g, [isoToWorld(-thick, 0, WALL_H), isoToWorld(0, 0, WALL_H), isoToWorld(0, ISO_ROWS, WALL_H), isoToWorld(-thick, ISO_ROWS, WALL_H)], c.wallPlaster, shadeHex(c.plinthFront, -0.08), 0.75);
+        drawPolyOn(g, [isoToWorld(-thick, ISO_ROWS, 0), isoToWorld(0, ISO_ROWS, 0), isoToWorld(0, ISO_ROWS, WALL_H), isoToWorld(-thick, ISO_ROWS, WALL_H)], c.wallShade, c.plinthDeep, 0.75);
       } else {
-        drawPolyOn(g, [isoToWorld(0, -thick, WALL_H), isoToWorld(ISO_COLS, -thick, WALL_H), isoToWorld(ISO_COLS, 0, WALL_H), isoToWorld(0, 0, WALL_H)], c.wallPlaster, c.plinthFront, 0.8);
-        drawPolyOn(g, [isoToWorld(ISO_COLS, -thick, 0), isoToWorld(ISO_COLS, 0, 0), isoToWorld(ISO_COLS, 0, WALL_H), isoToWorld(ISO_COLS, -thick, WALL_H)], c.wallShade, c.plinthDeep, 0.8);
+        drawPolyOn(g, [isoToWorld(0, -thick, WALL_H), isoToWorld(ISO_COLS, -thick, WALL_H), isoToWorld(ISO_COLS, 0, WALL_H), isoToWorld(0, 0, WALL_H)], c.wallPlaster, shadeHex(c.plinthFront, -0.08), 0.75);
+        drawPolyOn(g, [isoToWorld(ISO_COLS, -thick, 0), isoToWorld(ISO_COLS, 0, 0), isoToWorld(ISO_COLS, 0, WALL_H), isoToWorld(ISO_COLS, -thick, WALL_H)], c.wallShade, c.plinthDeep, 0.75);
       }
 
       g.save();
@@ -2156,331 +2540,626 @@ export function createOfficeEngine25D(canvas, options = {}) {
       g.closePath();
       g.clip();
 
-      // Crisp diagonal glass reflection sheen bands
+      // Very delicate subtle diagonal specular glass reflection sheen (no harsh thick white stripes!)
       for (let k = 0; k < 3; k++) {
-        const u = 0.14 + k * 0.30;
+        const u = 0.13 + k * 0.31;
         const a = isNW ? isoToWorld(0, u * spanLen, WALL_H) : isoToWorld(u * spanLen, 0, WALL_H);
-        const b = isNW ? isoToWorld(0, (u + 0.065) * spanLen, WALL_H) : isoToWorld((u + 0.065) * spanLen, 0, WALL_H);
-        const cc = isNW ? isoToWorld(0, (u + 0.16) * spanLen, 0) : isoToWorld((u + 0.16) * spanLen, 0, 0);
-        const d = isNW ? isoToWorld(0, (u + 0.095) * spanLen, 0) : isoToWorld((u + 0.095) * spanLen, 0, 0);
-        drawPolyOn(g, [a, b, cc, d], "rgba(255, 255, 255, 0.14)");
+        const b = isNW ? isoToWorld(0, (u + 0.045) * spanLen, WALL_H) : isoToWorld((u + 0.045) * spanLen, 0, WALL_H);
+        const cc = isNW ? isoToWorld(0, (u + 0.13) * spanLen, 0.42) : isoToWorld((u + 0.13) * spanLen, 0, 0.42);
+        const d = isNW ? isoToWorld(0, (u + 0.085) * spanLen, 0.42) : isoToWorld((u + 0.085) * spanLen, 0, 0.42);
+        drawPolyOn(g, [a, b, cc, d], "rgba(255, 255, 255, 0.055)");
+        const e = isNW ? isoToWorld(0, (u + 0.062) * spanLen, WALL_H) : isoToWorld((u + 0.062) * spanLen, 0, WALL_H);
+        const f = isNW ? isoToWorld(0, (u + 0.078) * spanLen, WALL_H) : isoToWorld((u + 0.078) * spanLen, 0, WALL_H);
+        const h1 = isNW ? isoToWorld(0, (u + 0.163) * spanLen, 0.42) : isoToWorld((u + 0.163) * spanLen, 0, 0.42);
+        const h2 = isNW ? isoToWorld(0, (u + 0.147) * spanLen, 0.42) : isoToWorld((u + 0.147) * spanLen, 0, 0.42);
+        drawPolyOn(g, [e, f, h1, h2], "rgba(255, 255, 255, 0.032)");
       }
 
-      // Low Warm Architectural Baseboard / Knee Wall + Top Oak Sill Strip + Shadow!
+      // Low Warm Architectural Baseboard / Knee Wall + Molding Reveal + Oak Sill Ledge
       const kb2 = isNW ? isoToWorld(0, ISO_ROWS, 0.42) : isoToWorld(ISO_COLS, 0, 0.42);
       const kb3 = isoToWorld(0, 0, 0.42);
-      drawPolyOn(g, [p0, p1, kb2, kb3], isNW ? c.wallPlaster : c.wallShade, hexAlpha(c.ink, 0.18), 0.8);
-      // Warm oak window sill ledge & baseboard skirting shadow
-      g.strokeStyle = c.deskEdge;
-      g.lineWidth = 2.0;
-      g.beginPath(); g.moveTo(kb3.x, kb3.y); g.lineTo(kb2.x, kb2.y); g.stroke();
-      g.strokeStyle = hexAlpha(c.ink, 0.24);
+      drawPolyOn(g, [p0, p1, kb2, kb3], isNW ? c.wallPlaster : c.wallShade, hexAlpha(c.ink, 0.18), 0.72);
+      // Recessed skirting baseboard band + subtle shadow line
+      const sk2 = isNW ? isoToWorld(0, ISO_ROWS, 0.14) : isoToWorld(ISO_COLS, 0, 0.14);
+      const sk3 = isoToWorld(0, 0, 0.14);
+      drawPolyOn(g, [p0, p1, sk2, sk3], shadeHex(isNW ? c.wallPlaster : c.wallShade, -0.06));
+      g.strokeStyle = hexAlpha(c.ink, 0.14);
+      g.lineWidth = 0.7;
+      g.beginPath(); g.moveTo(sk3.x, sk3.y); g.lineTo(sk2.x, sk2.y); g.stroke();
+      // Warm mitered oak window sill ledge + crisp shadow underneath
+      const slA = isNW ? isoToWorld(0, 0, 0.39) : isoToWorld(0, 0, 0.39);
+      const slB = isNW ? isoToWorld(0, ISO_ROWS, 0.39) : isoToWorld(ISO_COLS, 0, 0.39);
+      g.strokeStyle = "rgba(38, 28, 18, 0.16)";
       g.lineWidth = 1.4;
+      g.beginPath(); g.moveTo(slA.x, slA.y); g.lineTo(slB.x, slB.y); g.stroke();
+      g.strokeStyle = shadeHex(c.deskEdge, -0.06);
+      g.lineWidth = 2.1;
+      g.beginPath(); g.moveTo(kb3.x, kb3.y); g.lineTo(kb2.x, kb2.y); g.stroke();
+      g.strokeStyle = hexAlpha(c.ink, 0.28);
+      g.lineWidth = 1.25;
       g.beginPath(); g.moveTo(p0.x, p0.y); g.lineTo(p1.x, p1.y); g.stroke();
 
-      // Solid Plaster Piers & Graphite Mullions
+      // Solid Plaster Piers (w/ subtle picture-rail molding) & Slim Crisp Mullions
       const wins = isNW ? geo.westWindows : geo.northWindows;
       const solidCol = isNW ? c.wallPlaster : c.wallShade;
-      const solidStroke = hexAlpha(c.plinthDeep, 0.65);
+      const solidStroke = hexAlpha(c.plinthDeep, 0.55);
+      const paintPier = (a0, a1) => {
+        const sA = isNW ? isoToWorld(0, a0, 0) : isoToWorld(a0, 0, 0);
+        const sB = isNW ? isoToWorld(0, a1, 0) : isoToWorld(a1, 0, 0);
+        const sC = isNW ? isoToWorld(0, a1, WALL_H) : isoToWorld(a1, 0, WALL_H);
+        const sD = isNW ? isoToWorld(0, a0, WALL_H) : isoToWorld(a0, 0, WALL_H);
+        drawPolyOn(g, [sA, sB, sC, sD], solidCol, solidStroke, 0.72);
+        // Baseboard + subtle upper molding reveal on solid pier
+        const bA = isNW ? isoToWorld(0, a0, 0.14) : isoToWorld(a0, 0, 0.14);
+        const bB = isNW ? isoToWorld(0, a1, 0.14) : isoToWorld(a1, 0, 0.14);
+        drawPolyOn(g, [sA, sB, bB, bA], shadeHex(solidCol, -0.06));
+        const mA = isNW ? isoToWorld(0, a0, 3.08) : isoToWorld(a0, 0, 3.08);
+        const mB = isNW ? isoToWorld(0, a1, 3.08) : isoToWorld(a1, 0, 3.08);
+        g.strokeStyle = hexAlpha(c.ink, 0.12);
+        g.lineWidth = 0.75;
+        g.beginPath(); g.moveTo(mA.x, mA.y); g.lineTo(mB.x, mB.y); g.stroke();
+      };
       let cursor = 0;
       for (const w of wins) {
-        if (w.s0 > cursor + 0.05) {
-          const sA = isNW ? isoToWorld(0, cursor, 0) : isoToWorld(cursor, 0, 0);
-          const sB = isNW ? isoToWorld(0, w.s0, 0) : isoToWorld(w.s0, 0, 0);
-          const sC = isNW ? isoToWorld(0, w.s0, WALL_H) : isoToWorld(w.s0, 0, WALL_H);
-          const sD = isNW ? isoToWorld(0, cursor, WALL_H) : isoToWorld(cursor, 0, WALL_H);
-          drawPolyOn(g, [sA, sB, sC, sD], solidCol, solidStroke, 0.8);
-        }
-        g.strokeStyle = mullionCol;
-        g.lineWidth = 2.2;
+        if (w.s0 > cursor + 0.05) paintPier(cursor, w.s0);
+        // Slim crisp architectural graphite mullions (refined 1.45px interior, 1.85px jambs)
         const mCount = Math.max(1, (w.mullions || 2) + 1);
         for (let mi = 0; mi <= mCount; mi++) {
           const pos = lerp(w.s0, w.s1, mi / mCount);
           const ma = isNW ? isoToWorld(0, pos, 0.42) : isoToWorld(pos, 0, 0.42);
           const mb = isNW ? isoToWorld(0, pos, WALL_H) : isoToWorld(pos, 0, WALL_H);
+          g.strokeStyle = hexAlpha(mullionCol, mi === 0 || mi === mCount ? 0.86 : 0.70);
+          g.lineWidth = mi === 0 || mi === mCount ? 1.8 : 1.35;
           g.beginPath(); g.moveTo(ma.x, ma.y); g.lineTo(mb.x, mb.y); g.stroke();
+          // Tiny brushed metallic highlight edge on jambs
+          if (mi > 0 && mi < mCount) {
+            g.strokeStyle = "rgba(255, 255, 255, 0.16)";
+            g.lineWidth = 0.5;
+            g.beginPath(); g.moveTo(ma.x + 0.9, ma.y); g.lineTo(mb.x + 0.9, mb.y); g.stroke();
+          }
         }
-        g.lineWidth = 1.65;
+        g.strokeStyle = hexAlpha(mullionCol, 0.68);
+        g.lineWidth = 1.15;
         const trA = isNW ? isoToWorld(0, w.s0, 3.08) : isoToWorld(w.s0, 0, 3.08);
         const trB = isNW ? isoToWorld(0, w.s1, 3.08) : isoToWorld(w.s1, 0, 3.08);
         g.beginPath(); g.moveTo(trA.x, trA.y); g.lineTo(trB.x, trB.y); g.stroke();
         cursor = w.s1;
       }
-      if (cursor < spanLen - 0.05) {
-        const sA = isNW ? isoToWorld(0, cursor, 0) : isoToWorld(cursor, 0, 0);
-        const sB = isNW ? isoToWorld(0, spanLen, 0) : isoToWorld(spanLen, 0, 0);
-        const sC = isNW ? isoToWorld(0, spanLen, WALL_H) : isoToWorld(spanLen, 0, WALL_H);
-        const sD = isNW ? isoToWorld(0, cursor, WALL_H) : isoToWorld(cursor, 0, WALL_H);
-        drawPolyOn(g, [sA, sB, sC, sD], solidCol, solidStroke, 0.8);
-      }
+      if (cursor < spanLen - 0.05) paintPier(cursor, spanLen);
 
       if (!isNW) {
         for (const art of geo.decor.framedArt) paintFramedArtOn(g, art);
       }
       g.restore();
 
-      // Header rail
-      g.strokeStyle = mullionCol;
-      g.lineWidth = 2.6;
+      // Clean slim header rail + subtle cornice shadow
+      g.strokeStyle = hexAlpha(mullionCol, 0.88);
+      g.lineWidth = 2.0;
       g.beginPath(); g.moveTo(p3.x, p3.y); g.lineTo(p2.x, p2.y); g.stroke();
     }
 
     paintOneFrame(true);
     paintOneFrame(false);
     const cBot = isoToWorld(0, 0, 0), cTop = isoToWorld(0, 0, WALL_H);
-    g.strokeStyle = mullionCol;
-    g.lineWidth = 4.0;
+    g.strokeStyle = hexAlpha(mullionCol, 0.92);
+    g.lineWidth = 2.8;
     g.beginPath(); g.moveTo(cBot.x, cBot.y); g.lineTo(cTop.x, cTop.y); g.stroke();
+    g.strokeStyle = hexAlpha(cf.brassTrim, 0.30);
+    g.lineWidth = 0.7;
+    g.beginPath(); g.moveTo(cBot.x + 1.2, cBot.y); g.lineTo(cTop.x + 1.2, cTop.y); g.stroke();
   }
 
   function paintDeskBaseOn(g, desk) {
     const c = geo.colors;
+    const cf = geo.craft;
     const { x0: gx, y0: gy, w, d } = desk;
+    const dIdx = desk.index | 0;
 
-    // Ground soft contact shadow
-    drawPolyOn(g, [isoToWorld(gx + 0.06, gy + 0.08), isoToWorld(gx + w + 0.10, gy + 0.08), isoToWorld(gx + w + 0.10, gy + d + 0.12), isoToWorld(gx + 0.06, gy + d + 0.12)], "rgba(38, 30, 22, 0.11)");
+    // Grounded 2-tier warm-charcoal contact AO shadow
+    drawGroundedBoxShadowOn(g, gx, gy, gx + w, gy + d, 1.0);
 
     // Tapered desk legs + rear cable crossbar
     const legH = 0.72;
     const inset = 0.09;
-    g.strokeStyle = shadeHex(c.deskEdge, -0.22);
-    g.lineWidth = 2.5;
+    g.strokeStyle = shadeHex(c.deskEdge, -0.26);
+    g.lineWidth = 2.6;
     g.lineCap = "round";
     for (const [lx, ly] of [[gx + inset, gy + inset], [gx + w - inset, gy + inset], [gx + inset, gy + d - inset], [gx + w - inset, gy + d - inset]]) {
       const a = isoToWorld(lx, ly, 0), b = isoToWorld(lx, ly, legH);
       g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
     }
-    g.lineWidth = 1.6;
+    g.lineWidth = 1.5;
     const cbA = isoToWorld(gx + inset, gy + inset, 0.42), cbB = isoToWorld(gx + w - inset, gy + inset, 0.42);
     g.beginPath(); g.moveTo(cbA.x, cbA.y); g.lineTo(cbB.x, cbB.y); g.stroke();
 
-    // Pale-oak desktop slab + subtle woodgrain highlight lines
-    drawIsoBoxOn(g, gx, gy, legH, w, d, 0.10, c.deskHighlight, c.deskTop, c.deskEdge, hexAlpha(c.ink, 0.22), 0.78);
-    g.strokeStyle = "rgba(255,255,255,0.28)";
-    g.lineWidth = 0.7;
-    const gA = isoToWorld(gx + 0.08, gy + d * 0.22, legH + 0.102);
-    const gB = isoToWorld(gx + w - 0.08, gy + d * 0.22, legH + 0.102);
-    g.beginPath(); g.moveTo(gA.x, gA.y); g.lineTo(gB.x, gB.y); g.stroke();
-
-    // Felt desk mat
-    drawPolyOn(g, [isoToWorld(gx + w * 0.21, gy + d * 0.34, 0.83), isoToWorld(gx + w * 0.80, gy + d * 0.34, 0.83), isoToWorld(gx + w * 0.80, gy + d * 0.86, 0.83), isoToWorld(gx + w * 0.21, gy + d * 0.86, 0.83)], "#d7dfd8", "rgba(95, 112, 98, 0.28)", 0.55);
-
-    // Slim mechanical keyboard with crisp micro keycap rows
-    const kx = gx + w * 0.28, ky = gy + d * 0.54, kw = w * 0.36, kd = d * 0.25;
-    drawIsoBoxOn(g, kx, ky, 0.83, kw, kd, 0.032, "#f7f7f5", "#dcdfe4", "#c9cdd4", "rgba(90,98,112,0.24)", 0.45);
-    g.strokeStyle = "rgba(110, 118, 134, 0.36)";
-    g.lineWidth = 0.6;
-    for (let r = 0.28; r <= 0.76; r += 0.24) {
-      const ka = isoToWorld(kx + 0.04, ky + kd * r, 0.865);
-      const kb = isoToWorld(kx + kw - 0.04, ky + kd * r, 0.865);
-      g.beginPath(); g.moveTo(ka.x, ka.y); g.lineTo(kb.x, kb.y); g.stroke();
+    // Slim under-desk 3-drawer pedestal with tiny brass pulls (tucked far right, clear of seated chair!)
+    const pw = Math.min(0.36, w * 0.24);
+    const pd = Math.max(0.34, d - 0.16);
+    const px0 = gx + w - pw - 0.06;
+    const py0 = gy + 0.08;
+    drawIsoBoxOn(g, px0, py0, 0.05, pw, pd, legH - 0.06, cf.pedestal, cf.pedestalShade, cf.pedestalDeep, hexAlpha(c.ink, 0.28), 0.65);
+    for (let dr = 0; dr < 3; dr++) {
+      const z0 = 0.08 + dr * 0.205;
+      if (dr > 0) {
+        const sA = isoToWorld(px0, py0 + pd, z0), sB = isoToWorld(px0 + pw, py0 + pd, z0);
+        g.strokeStyle = hexAlpha(c.ink, 0.28); g.lineWidth = 0.6;
+        g.beginPath(); g.moveTo(sA.x, sA.y); g.lineTo(sB.x, sB.y); g.stroke();
+      }
+      const pA = isoToWorld(px0 + pw * 0.34, py0 + pd + 0.008, z0 + 0.11);
+      const pB = isoToWorld(px0 + pw * 0.66, py0 + pd + 0.008, z0 + 0.11);
+      g.strokeStyle = cf.brassTrim; g.lineWidth = 1.25;
+      g.beginPath(); g.moveTo(pA.x, pA.y); g.lineTo(pB.x, pB.y); g.stroke();
     }
 
-    // Sleek wireless mouse beside keyboard on desk mat!
-    const msPos = isoToWorld(gx + w * 0.72, gy + d * 0.66, 0.845);
-    g.fillStyle = "#f4f6f9";
-    g.strokeStyle = "rgba(80, 90, 108, 0.32)";
+    // Crisp beveled oak desktop slab + subtle woodgrain highlight lines
+    drawIsoBoxOn(g, gx, gy, legH, w, d, 0.10, c.deskHighlight, c.deskTop, shadeHex(c.deskEdge, -0.06), hexAlpha(c.ink, 0.30), 0.82);
+    g.strokeStyle = "rgba(255,255,255,0.34)";
+    g.lineWidth = 0.7;
+    const gA = isoToWorld(gx + 0.06, gy + 0.06, legH + 0.102);
+    const gB = isoToWorld(gx + w - 0.06, gy + 0.06, legH + 0.102);
+    g.beginPath(); g.moveTo(gA.x, gA.y); g.lineTo(gB.x, gB.y); g.stroke();
+
+    // Contrasting theme felt desk mat (crisp tactile dark felt vs pale oak desktop!)
+    drawPolyOn(
+      g,
+      [isoToWorld(gx + w * 0.21, gy + d * 0.34, 0.826), isoToWorld(gx + w * 0.79, gy + d * 0.34, 0.826), isoToWorld(gx + w * 0.79, gy + d * 0.87, 0.826), isoToWorld(gx + w * 0.21, gy + d * 0.87, 0.826)],
+      cf.deskMat,
+      hexAlpha(cf.deskMatBorder, 0.65),
+      0.65,
+    );
+
+    // Crisp dark mechanical keyboard w/ micro keycap rows + subtle accent Esc / Enter keys!
+    const kx = gx + w * 0.27, ky = gy + d * 0.54, kw = w * 0.36, kd = d * 0.25;
+    drawIsoBoxOn(g, kx, ky, 0.828, kw, kd, 0.032, "#353c49", "#252b36", "#1a1f28", "rgba(18,22,30,0.48)", 0.5);
+    g.strokeStyle = "rgba(220, 228, 240, 0.42)";
+    g.lineWidth = 0.72;
+    for (let r = 0.26; r <= 0.76; r += 0.25) {
+      const ka = isoToWorld(kx + 0.04, ky + kd * r, 0.864);
+      const kb = isoToWorld(kx + kw - 0.04, ky + kd * r, 0.864);
+      g.beginPath(); g.moveTo(ka.x, ka.y); g.lineTo(kb.x, kb.y); g.stroke();
+    }
+    const escPt = isoToWorld(kx + 0.045, ky + kd * 0.25, 0.866);
+    g.fillStyle = cf.sofaThrow;
+    g.fillRect(escPt.x - 1.3, escPt.y - 0.9, 2.4, 1.6);
+    const entPt = isoToWorld(kx + kw - 0.06, ky + kd * 0.55, 0.866);
+    g.fillStyle = c.accent;
+    g.fillRect(entPt.x - 1.6, entPt.y - 0.9, 3.0, 1.6);
+
+    // Sleek wireless mouse beside keyboard on desk mat
+    const msPos = isoToWorld(gx + w * 0.71, gy + d * 0.67, 0.844);
+    g.fillStyle = "#eceff4";
+    g.strokeStyle = "rgba(35, 42, 56, 0.42)";
     g.lineWidth = 0.55;
     g.beginPath();
     g.ellipse(msPos.x, msPos.y, 3.2, 2.0, -0.45, 0, Math.PI * 2);
     g.fill();
     g.stroke();
 
-    // Ceramic coffee mug with tiny dark coffee surface & handle
-    drawIsoCylinderOn(g, gx + w * 0.87, gy + d * 0.56, 0.82, 0.075, 0.12, "#fbf8f2", "#e2dad0", "#cfc5b8", "rgba(100,90,78,0.22)");
-    const mugTop = isoToWorld(gx + w * 0.87, gy + d * 0.56, 0.942);
-    g.fillStyle = "#6e472b";
-    g.beginPath(); g.ellipse(mugTop.x, mugTop.y, 1.9, 1.0, 0, 0, Math.PI * 2); g.fill();
+    // Varied ceramic mug on cork/stone coaster
+    const mugPalette = ["#fbf8f2", "#8ea78f", "#d67f64", "#6e8da6"];
+    const mugCol = mugPalette[dIdx % mugPalette.length];
+    const mugX = gx + w * 0.88, mugY = gy + d * 0.55;
+    drawIsoCylinderOn(g, mugX, mugY, 0.822, 0.095, 0.012, "#cbb08c", "#b59872", "#9e825d");
+    drawIsoCylinderOn(g, mugX, mugY, 0.834, 0.068, 0.115, mugCol, shadeHex(mugCol, -0.09), shadeHex(mugCol, -0.20), "rgba(60,52,44,0.28)");
+    const mugTop = isoToWorld(mugX, mugY, 0.952);
+    g.fillStyle = "#5c3922";
+    g.beginPath(); g.ellipse(mugTop.x, mugTop.y, 1.85, 0.95, 0, 0, Math.PI * 2); g.fill();
 
-    // Colorful sticky notes pad on desk corner!
-    drawIsoBoxOn(g, gx + w * 0.81, gy + d * 0.76, 0.825, 0.14, 0.14, 0.018, "#fef08a", "#fde047", "#eab308", "rgba(161,98,7,0.24)", 0.45);
+    // Slim pen cup w/ colorful pencils & stylus on back-right corner
+    const pcX = gx + w * 0.87, pcY = gy + d * 0.25;
+    drawIsoCylinderOn(g, pcX, pcY, 0.824, 0.056, 0.115, "#424a58", "#343b47", "#262c36", "rgba(25,30,40,0.3)");
+    const pcTop = isoToWorld(pcX, pcY, 0.94);
+    const pens = [[-1.6, -5.2, "#f59e0b"], [0.4, -6.0, c.accent], [2.0, -4.6, cf.sofaThrow]];
+    for (const [pdx, pdy, pcol] of pens) {
+      g.strokeStyle = pcol; g.lineWidth = 1.05;
+      g.beginPath(); g.moveTo(pcTop.x + pdx * 0.3, pcTop.y); g.lineTo(pcTop.x + pdx, pcTop.y + pdy); g.stroke();
+    }
+
+    // Colorful sticky note pad on front-right desk corner
+    const padCols = ["#fef08a", "#bae6fd", "#fecdd3"];
+    const pTop = padCols[dIdx % padCols.length];
+    drawIsoBoxOn(g, gx + w * 0.81, gy + d * 0.74, 0.824, 0.14, 0.13, 0.018, pTop, shadeHex(pTop, -0.10), shadeHex(pTop, -0.22), "rgba(90,72,28,0.24)", 0.45);
 
     // Matte brass articulated desk lamp
-    const lx = gx + w * 0.14, ly = gy + d * 0.26;
-    drawIsoCylinderOn(g, lx, ly, 0.82, 0.095, 0.035, c.brass, shadeHex(c.brass, -0.15), shadeHex(c.brass, -0.28));
+    const lx = gx + w * 0.13, ly = gy + d * 0.24;
+    drawIsoCylinderOn(g, lx, ly, 0.82, 0.092, 0.036, cf.brassTrim, shadeHex(cf.brassTrim, -0.15), shadeHex(cf.brassTrim, -0.28), "rgba(65,48,20,0.28)");
     const lampBase = isoToWorld(lx, ly, 0.86);
     const lampElbow = isoToWorld(lx - 0.05, ly - 0.04, 1.32);
     const lampHead = isoToWorld(lx + 0.14, ly + 0.10, 1.38);
-    g.strokeStyle = shadeHex(c.brass, -0.14);
-    g.lineWidth = 1.8;
+    g.strokeStyle = shadeHex(cf.brassTrim, -0.16);
+    g.lineWidth = 1.85;
     g.beginPath(); g.moveTo(lampBase.x, lampBase.y); g.lineTo(lampElbow.x, lampElbow.y); g.lineTo(lampHead.x, lampHead.y); g.stroke();
-    g.fillStyle = c.brass;
+    g.fillStyle = cf.brassTrim;
     g.beginPath(); g.ellipse(lampHead.x, lampHead.y, 7.6, 4.6, -0.3, Math.PI, Math.PI * 2); g.closePath(); g.fill();
-    g.strokeStyle = shadeHex(c.brass, -0.28); g.lineWidth = 0.65; g.stroke();
+    g.strokeStyle = shadeHex(cf.brassTrim, -0.30); g.lineWidth = 0.65; g.stroke();
 
     // Studio Display stand, neck & aluminum monitor shell
     const mw = Math.min(0.84, w * 0.56);
     const mx = gx + (w - mw) * 0.5;
     const my = gy + d * 0.18;
     const mh = 0.54;
-    drawIsoBoxOn(g, mx + mw * 0.30, my - 0.03, 0.82, mw * 0.40, 0.14, 0.025, "#e3e7ee", "#cbd2dc", "#b6bfcb");
+    drawIsoBoxOn(g, mx + mw * 0.30, my - 0.03, 0.822, mw * 0.40, 0.14, 0.024, "#e6eaf0", "#cbd2dc", "#aeb8c6", "rgba(40,48,62,0.28)", 0.45);
     const neckA = isoToWorld(mx + mw * 0.5, my + 0.02, 0.84);
     const neckB = isoToWorld(mx + mw * 0.5, my + 0.02, 1.02);
-    g.strokeStyle = "#bcc4d0"; g.lineWidth = 2.8;
+    g.strokeStyle = "#aeb7c6"; g.lineWidth = 2.9;
     g.beginPath(); g.moveTo(neckA.x, neckA.y); g.lineTo(neckB.x, neckB.y); g.stroke();
-    drawIsoBoxOn(g, mx, my, 1.0, mw, 0.04, mh, "#eef1f6", "#1a2234", "#bcc4d0", "rgba(35,44,60,0.40)", 0.68);
-    drawPolyOn(g, [isoToWorld(mx, my + 0.042, 1.0), isoToWorld(mx + mw, my + 0.042, 1.0), isoToWorld(mx + mw, my + 0.042, 1.045), isoToWorld(mx, my + 0.042, 1.045)], "#dce1e9");
-    // Tiny neon sticky note perched on lower-right monitor chin!
-    const sn = isoToWorld(mx + mw - 0.06, my + 0.048, 1.06);
-    g.fillStyle = desk.index % 2 === 0 ? "#fde047" : "#fbcfe8";
-    g.fillRect(sn.x - 2.5, sn.y - 2.5, 5.0, 5.0);
+    drawIsoBoxOn(g, mx, my, 1.0, mw, 0.04, mh, "#eef1f6", "#182030", "#b3bcc9", "rgba(28,36,52,0.48)", 0.72);
+    drawPolyOn(g, [isoToWorld(mx, my + 0.042, 1.0), isoToWorld(mx + mw, my + 0.042, 1.0), isoToWorld(mx + mw, my + 0.042, 1.045), isoToWorld(mx, my + 0.042, 1.045)], "#d7dde6");
+    // Tiny colorful sticky note tabs perched along lower-right monitor bezel
+    const sn1 = isoToWorld(mx + mw - 0.055, my + 0.048, 1.06);
+    g.fillStyle = dIdx % 2 === 0 ? "#fde047" : "#fbcfe8";
+    g.fillRect(sn1.x - 2.3, sn1.y - 2.4, 4.4, 4.4);
+    const sn2 = isoToWorld(mx + mw - 0.13, my + 0.048, 1.055);
+    g.fillStyle = dIdx % 3 === 0 ? "#a7f3d0" : "#bae6fd";
+    g.fillRect(sn2.x - 2.0, sn2.y - 2.0, 3.8, 3.8);
 
-    // Personal desk accent (notebook + pen on even desks, mini succulent on odd desks)
-    if (desk.index % 2 === 0) {
-      drawIsoBoxOn(g, gx + 0.09, gy + d * 0.54, 0.825, 0.22, 0.24, 0.028, "#e9dfd0", c.pillowA, shadeHex(c.pillowA, -0.15), "rgba(95,60,40,0.20)", 0.45);
+    // Deterministic cycling personal left-side workstation vignette (mod 3)
+    const variant = dIdx % 3;
+    if (variant === 0) {
+      // Open notebook + brass stylus + mini terracotta desk succulent
+      drawIsoBoxOn(g, gx + 0.05, gy + d * 0.54, 0.824, 0.24, 0.26, 0.022, "#f8f5ee", cf.books[0], shadeHex(cf.books[0], -0.2), "rgba(55,48,40,0.28)", 0.45);
+      const nbA = isoToWorld(gx + 0.17, gy + d * 0.55, 0.848), nbB = isoToWorld(gx + 0.17, gy + d * 0.79, 0.848);
+      g.strokeStyle = "rgba(80,74,66,0.34)"; g.lineWidth = 0.6;
+      g.beginPath(); g.moveTo(nbA.x, nbA.y); g.lineTo(nbB.x, nbB.y); g.stroke();
+      const stA = isoToWorld(gx + 0.23, gy + d * 0.58, 0.852), stB = isoToWorld(gx + 0.26, gy + d * 0.76, 0.852);
+      g.strokeStyle = cf.brassTrim; g.lineWidth = 1.1;
+      g.beginPath(); g.moveTo(stA.x, stA.y); g.lineTo(stB.x, stB.y); g.stroke();
+      drawIsoCylinderOn(g, gx + 0.14, gy + d * 0.41, 0.824, 0.056, 0.08, "#cc7e5a", "#b46846", "#9a5435");
+      const sp = isoToWorld(gx + 0.14, gy + d * 0.41, 0.92);
+      g.fillStyle = "#528c5c"; g.beginPath(); g.arc(sp.x, sp.y, 3.4, 0, Math.PI * 2); g.fill();
+      g.fillStyle = "#76b380"; g.beginPath(); g.arc(sp.x + 1.0, sp.y - 1.0, 2.0, 0, Math.PI * 2); g.fill();
+    } else if (variant === 1) {
+      // Slim side laptop on desk + mini ceramic barrel cactus
+      drawIsoBoxOn(g, gx + 0.04, gy + d * 0.55, 0.824, 0.25, 0.24, 0.016, "#d9dfe8", "#bcc4d1", "#a3adbd", "rgba(40,48,62,0.32)", 0.42);
+      const l0 = isoToWorld(gx + 0.05, gy + d * 0.56, 0.84);
+      const l1 = isoToWorld(gx + 0.28, gy + d * 0.56, 0.84);
+      const l2 = isoToWorld(gx + 0.28, gy + d * 0.52, 1.04);
+      const l3 = isoToWorld(gx + 0.05, gy + d * 0.52, 1.04);
+      drawPolyOn(g, [l0, l1, l2, l3], "#243248", "#bcc4d1", 0.95);
+      drawIsoCylinderOn(g, gx + 0.14, gy + d * 0.40, 0.824, 0.055, 0.075, "#ede8de", "#d5cec0", "#bfb7a7");
+      const cp = isoToWorld(gx + 0.14, gy + d * 0.40, 0.94);
+      g.fillStyle = "#4d8657"; g.beginPath(); g.ellipse(cp.x, cp.y, 2.8, 4.4, 0, 0, Math.PI * 2); g.fill();
+      g.fillStyle = "#f472b6"; g.beginPath(); g.arc(cp.x, cp.y - 4.0, 1.3, 0, Math.PI * 2); g.fill();
     } else {
-      drawIsoCylinderOn(g, gx + 0.16, gy + d * 0.64, 0.825, 0.075, 0.10, "#e8e1d5", "#d3c9b9", "#bfb4a3");
-      const sp = isoToWorld(gx + 0.16, gy + d * 0.64, 0.96);
-      g.fillStyle = "#5f9868"; g.beginPath(); g.arc(sp.x, sp.y, 4.2, 0, Math.PI * 2); g.fill();
-      g.fillStyle = "#7cb584"; g.beginPath(); g.arc(sp.x + 1.3, sp.y - 1.3, 2.6, 0, Math.PI * 2); g.fill();
+      // Sleek headphone stand w/ over-ear headphones + closed leather journal
+      const hx = gx + 0.13, hy = gy + d * 0.44;
+      drawIsoCylinderOn(g, hx, hy, 0.824, 0.06, 0.018, "#3e4654", "#2c3340", "#1e232d");
+      const hb = isoToWorld(hx, hy, 0.84), ht = isoToWorld(hx, hy, 1.12);
+      g.strokeStyle = "#343b48"; g.lineWidth = 1.6;
+      g.beginPath(); g.moveTo(hb.x, hb.y); g.lineTo(ht.x, ht.y); g.stroke();
+      g.strokeStyle = cf.sofaThrow; g.lineWidth = 2.0;
+      g.beginPath(); g.arc(ht.x, ht.y + 3.0, 4.6, Math.PI, Math.PI * 2); g.stroke();
+      g.fillStyle = "#262d3a";
+      g.beginPath(); g.ellipse(ht.x - 4.4, ht.y + 4.4, 1.9, 2.8, 0, 0, Math.PI * 2); g.ellipse(ht.x + 4.4, ht.y + 4.4, 1.9, 2.8, 0, 0, Math.PI * 2); g.fill();
+      drawIsoBoxOn(g, gx + 0.06, gy + d * 0.62, 0.824, 0.21, 0.20, 0.028, cf.books[1], shadeHex(cf.books[1], -0.14), shadeHex(cf.books[1], -0.26), "rgba(48,38,30,0.26)", 0.45);
     }
   }
 
   function paintCredenzaOn(g) {
     const c = geo.colors;
+    const cf = geo.craft;
     const cr = geo.espressoBar.credenza;
-    drawIsoBoxOn(g, cr.x0, cr.y0, 0, cr.w, cr.d, 0.86, c.terrazzoBase, c.wallShade, c.plinthFront, hexAlpha(c.ink, 0.24), 0.82);
 
-    // Cabinet doors & matte-brass handles
-    g.strokeStyle = hexAlpha(c.ink, 0.22);
-    g.lineWidth = 0.8;
-    for (let x = cr.x0 + 0.82; x < cr.x1 - 0.2; x += 0.85) {
-      const a = isoToWorld(x, cr.y1, 0.06), b = isoToWorld(x, cr.y1, 0.80);
-      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
-      const hA = isoToWorld(x - 0.12, cr.y1 + 0.01, 0.56), hB = isoToWorld(x - 0.12, cr.y1 + 0.01, 0.68);
-      g.strokeStyle = c.brass; g.lineWidth = 1.4;
+    drawGroundedBoxShadowOn(g, cr.x0, cr.y0, cr.x1, cr.y1, 1.0);
+    // Warm Shaker base cabinet + crisp honed-quartz countertop (zero speckles!)
+    drawIsoBoxOn(g, cr.x0, cr.y0, 0, cr.w, cr.d, 0.78, shadeHex(c.wallShade, -0.02), shadeHex(c.wallShade, -0.08), shadeHex(c.plinthFront, -0.12), hexAlpha(c.ink, 0.30), 0.82);
+    // Recessed toe-kick shadow strip
+    drawPolyOn(g, [isoToWorld(cr.x0, cr.y1, 0), isoToWorld(cr.x1, cr.y1, 0), isoToWorld(cr.x1, cr.y1, 0.08), isoToWorld(cr.x0, cr.y1, 0.08)], "rgba(32, 26, 20, 0.24)");
+    // Shaker inset cabinet door frames & matte-brass handles
+    const doorStep = 0.78;
+    for (let x = cr.x0 + 0.06; x < cr.x1 - 0.14; x += doorStep) {
+      const dx1 = Math.min(cr.x1 - 0.06, x + doorStep - 0.04);
+      if (dx1 - x < 0.24) break;
+      drawPolyOn(
+        g,
+        [isoToWorld(x + 0.07, cr.y1 + 0.004, 0.14), isoToWorld(dx1 - 0.07, cr.y1 + 0.004, 0.14), isoToWorld(dx1 - 0.07, cr.y1 + 0.004, 0.70), isoToWorld(x + 0.07, cr.y1 + 0.004, 0.70)],
+        shadeHex(c.wallShade, -0.12),
+        hexAlpha(c.ink, 0.22),
+        0.58,
+      );
+      const hA = isoToWorld(dx1 - 0.12, cr.y1 + 0.012, 0.50), hB = isoToWorld(dx1 - 0.12, cr.y1 + 0.012, 0.62);
+      g.strokeStyle = cf.brassTrim; g.lineWidth = 1.45;
       g.beginPath(); g.moveTo(hA.x, hA.y); g.lineTo(hB.x, hB.y); g.stroke();
-      g.strokeStyle = hexAlpha(c.ink, 0.22); g.lineWidth = 0.8;
     }
+    // Bright honed-quartz credenza slab
+    drawIsoBoxOn(g, cr.x0 - 0.02, cr.y0, 0.78, cr.w + 0.04, cr.d + 0.03, 0.09, cf.quartzTop, cf.quartzLeft, cf.quartzRight, hexAlpha(c.ink, 0.26), 0.78);
 
-    // Floating oak wall shelf with ceramic cups & coffee bean canisters
-    drawIsoBoxOn(g, cr.x0 + 0.22, cr.y0 - 0.02, 1.82, Math.max(0.8, cr.w - 0.44), 0.28, 0.075, c.deskHighlight, c.deskTop, c.deskEdge, hexAlpha(c.ink, 0.22), 0.65);
-    const cupCols = ["#f7f3eb", c.pillowA, c.pillowB, "#f4ede2", "#3d4656", c.brass];
-    for (let i = 0; i < 5; i++) {
-      const jx = cr.x0 + 0.48 + (i / 4) * Math.max(0.4, cr.w - 0.96);
-      drawIsoCylinderOn(g, jx, cr.y0 + 0.12, 1.895, 0.085, 0.18 + (i % 3) * 0.04, cupCols[i % cupCols.length], cupCols[i % cupCols.length], "#b8afa2", "rgba(80,72,62,0.20)");
+    // Double stocked floating oak wall shelves (mugs, tea tins, leaning books, trailing pothos!)
+    const shW = Math.max(0.85, cr.w - 0.36);
+    const shX0 = cr.x0 + 0.18;
+    // Lower floating shelf (z = 1.66)
+    drawIsoBoxOn(g, shX0, cr.y0 - 0.02, 1.66, shW, 0.28, 0.07, c.deskHighlight, c.deskTop, shadeHex(c.deskEdge, -0.08), hexAlpha(c.ink, 0.26), 0.65);
+    const mugCols = ["#f8f5ee", cf.sofaThrow, cf.sofaMain, "#f3ede2", "#3a4454", cf.brassTrim];
+    for (let i = 0; i < 4; i++) {
+      const mx = shX0 + 0.22 + i * (shW * 0.18);
+      drawIsoCylinderOn(g, mx, cr.y0 + 0.12, 1.73, 0.068, 0.12, mugCols[i], shadeHex(mugCols[i], -0.10), shadeHex(mugCols[i], -0.22), "rgba(60,52,44,0.24)");
+      if (i % 2 === 0) {
+        // Stacked second espresso mug!
+        drawIsoCylinderOn(g, mx, cr.y0 + 0.12, 1.85, 0.062, 0.10, "#faf8f3", "#e2dcd0", "#cdc5b7", "rgba(60,52,44,0.22)");
+      }
     }
+    // Tea tins on right of lower shelf
+    drawIsoCylinderOn(g, shX0 + shW - 0.42, cr.y0 + 0.12, 1.73, 0.078, 0.20, "#6d8c74", "#58765f", "#45604b", "rgba(40,55,44,0.28)");
+    drawIsoCylinderOn(g, shX0 + shW - 0.20, cr.y0 + 0.12, 1.73, 0.072, 0.17, cf.brassTrim, shadeHex(cf.brassTrim, -0.14), shadeHex(cf.brassTrim, -0.26), "rgba(60,48,22,0.26)");
 
-    // Matte-black gooseneck pour-over kettle with curved spout!
-    const kx = cr.x0 + cr.w * 0.20, ky = cr.cy;
-    drawIsoCylinderOn(g, kx, ky, 0.86, 0.12, 0.20, "#3a404c", "#2d333e", "#20252e");
-    const spA = isoToWorld(kx + 0.10, ky + 0.02, 0.90), spB = isoToWorld(kx + 0.24, ky + 0.08, 1.07);
-    g.strokeStyle = "#2d333e"; g.lineWidth = 1.8; g.lineCap = "round";
+    // Upper floating shelf (z = 2.18): leaning recipe/coffee books + ceramic vessel + trailing mini pothos
+    drawIsoBoxOn(g, shX0 + 0.10, cr.y0 - 0.02, 2.18, Math.max(0.7, shW - 0.16), 0.26, 0.065, c.deskHighlight, c.deskTop, shadeHex(c.deskEdge, -0.08), hexAlpha(c.ink, 0.24), 0.62);
+    for (let bi = 0; bi < 4; bi++) {
+      const bx = shX0 + 0.26 + bi * 0.09;
+      const bh = 0.24 + (bi % 2) * 0.06;
+      const bcol = cf.books[bi % cf.books.length];
+      drawIsoBoxOn(g, bx, cr.y0 + 0.04, 2.245, 0.072, 0.18, bh, bcol, shadeHex(bcol, -0.12), shadeHex(bcol, -0.24), "rgba(35,30,25,0.24)", 0.42);
+    }
+    drawIsoCylinderOn(g, shX0 + shW * 0.56, cr.y0 + 0.12, 2.245, 0.085, 0.22, "#ebe4d8", "#d6cec0", "#c2b8a8", "rgba(65,58,48,0.24)");
+    drawTrailingPothosOn(g, shX0 + shW - 0.22, cr.y0 + 0.13, 2.245, 21);
+
+    // Matte-black gooseneck pour-over kettle with curved spout
+    const kx = cr.x0 + cr.w * 0.16, ky = cr.cy;
+    drawIsoCylinderOn(g, kx, ky, 0.87, 0.115, 0.20, "#3b424f", "#2b313c", "#1c212a", "rgba(18,22,30,0.34)");
+    const spA = isoToWorld(kx + 0.09, ky + 0.02, 0.91), spB = isoToWorld(kx + 0.23, ky + 0.08, 1.08);
+    g.strokeStyle = "#2b313c"; g.lineWidth = 1.85; g.lineCap = "round";
     g.beginPath(); g.moveTo(spA.x, spA.y); g.quadraticCurveTo(spA.x + 6, spA.y - 2, spB.x, spB.y); g.stroke();
 
-    // Ceramic V60 pour-over dripper & glass carafe
-    drawIsoCylinderOn(g, cr.x0 + cr.w * 0.42, cr.cy, 0.86, 0.095, 0.16, "#faf6ef", "#e5ddd2", "#d4cabd");
+    // V60 ceramic pour-over dripper perched atop glass server carafe
+    const vx = cr.x0 + cr.w * 0.36;
+    drawIsoCylinderOn(g, vx, ky, 0.87, 0.095, 0.13, "rgba(210,228,242,0.55)", "#4c3222", "#3a2417", "rgba(255,255,255,0.52)");
+    drawIsoCylinderOn(g, vx, ky, 1.00, 0.085, 0.08, "#faf7f0", "#e5ddd2", "#d2c8ba", "rgba(80,72,62,0.24)");
 
-    // Conical burr espresso bean grinder (clear hopper w/ dark roast coffee beans!)
-    const grx = cr.x0 + cr.w * 0.64, gry = cr.cy;
-    drawIsoBoxOn(g, grx - 0.12, gry - 0.10, 0.86, 0.24, 0.20, 0.26, "#3f4756", "#2c3340", "#1e2430");
-    drawIsoCylinderOn(g, grx, gry, 1.12, 0.11, 0.16, "#4c3222", "#694530", "#3a2518", "rgba(255,255,255,0.45)");
+    // Conical burr espresso bean grinder (clear hopper w/ dark roast coffee beans)
+    const grx = cr.x0 + cr.w * 0.56;
+    drawIsoBoxOn(g, grx - 0.12, ky - 0.10, 0.87, 0.24, 0.20, 0.27, "#404857", "#2c3340", "#1c222e", "rgba(18,22,30,0.35)", 0.55);
+    drawIsoCylinderOn(g, grx, ky, 1.14, 0.11, 0.16, "#4d3221", "#6b4730", "#3a2416", "rgba(255,255,255,0.48)");
 
-    // Sage ceramic matcha jar
-    drawIsoCylinderOn(g, cr.x0 + cr.w * 0.84, cr.cy, 0.86, 0.12, 0.24, "#8da48a", "#789075", "#657c63");
+    // Coffee bean glass jar + amber syrup bottle + sage matcha tin
+    drawIsoCylinderOn(g, cr.x0 + cr.w * 0.74, ky, 0.87, 0.088, 0.20, "#c8aa82", "#5a3c28", "#422a1b", "rgba(255,255,255,0.40)");
+    drawIsoCylinderOn(g, cr.x0 + cr.w * 0.86, ky - 0.04, 0.87, 0.052, 0.24, "#d99b44", "#b87928", "#8f5b1a", "rgba(75,45,15,0.28)");
+    drawIsoCylinderOn(g, cr.x0 + cr.w * 0.90, ky + 0.10, 0.87, 0.082, 0.17, "#7c9b7e", "#668568", "#516e53", "rgba(40,56,42,0.26)");
   }
 
   function paintTerrazzoIslandOn(g) {
     const c = geo.colors;
+    const cf = geo.craft;
     const co = geo.espressoBar.counter;
     const h = 0.96;
 
-    drawPolyOn(g, [isoToWorld(co.x0 + 0.08, co.y0 + 0.10), isoToWorld(co.x1 + 0.12, co.y0 + 0.10), isoToWorld(co.x1 + 0.12, co.y1 + 0.14), isoToWorld(co.x0 + 0.08, co.y1 + 0.14)], "rgba(38, 30, 22, 0.13)");
+    // Grounded 2-tier contact AO shadow
+    drawGroundedBoxShadowOn(g, co.x0, co.y0, co.x1, co.y1, 1.12);
 
-    // Fluted wood cabinet
-    drawIsoBoxOn(g, co.x0 + 0.03, co.y0 + 0.03, 0, co.w - 0.06, co.d - 0.06, h - 0.10, c.deskTop, c.counterFront, c.counterFrontShade, hexAlpha(c.ink, 0.26), 0.82);
-    g.strokeStyle = hexAlpha(c.tableWoodDark, 0.28);
-    g.lineWidth = 0.8;
-    for (let sx = co.x0 + 0.18; sx < co.x1 - 0.12; sx += 0.16) {
-      const a = isoToWorld(sx, co.y1 - 0.03, 0.04), b = isoToWorld(sx, co.y1 - 0.03, h - 0.12);
+    // Rich deep fluted vertical wood-slat apron cabinet
+    drawIsoBoxOn(g, co.x0 + 0.03, co.y0 + 0.03, 0, co.w - 0.06, co.d - 0.06, h - 0.10, c.deskTop, cf.barFront, cf.barFrontShade, hexAlpha(c.ink, 0.34), 0.88);
+    // Dark recessed plinth shadow under slats
+    drawPolyOn(
+      g,
+      [isoToWorld(co.x0 + 0.03, co.y1 - 0.03, 0), isoToWorld(co.x1 - 0.03, co.y1 - 0.03, 0), isoToWorld(co.x1 - 0.03, co.y1 - 0.03, 0.09), isoToWorld(co.x0 + 0.03, co.y1 - 0.03, 0.09)],
+      "rgba(24, 16, 10, 0.34)",
+    );
+    // Crisp alternating shadow groove + warm highlight rib vertical slats on front & side
+    for (let sx = co.x0 + 0.13; sx < co.x1 - 0.08; sx += 0.125) {
+      const a = isoToWorld(sx, co.y1 - 0.028, 0.09), b = isoToWorld(sx, co.y1 - 0.028, h - 0.11);
+      g.strokeStyle = hexAlpha(cf.barGroove, 0.65); g.lineWidth = 0.95;
+      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+      const ha = isoToWorld(sx + 0.045, co.y1 - 0.028, 0.10), hb = isoToWorld(sx + 0.045, co.y1 - 0.028, h - 0.12);
+      g.strokeStyle = "rgba(255, 232, 200, 0.15)"; g.lineWidth = 0.55;
+      g.beginPath(); g.moveTo(ha.x, ha.y); g.lineTo(hb.x, hb.y); g.stroke();
+    }
+    for (let sy = co.y0 + 0.12; sy < co.y1 - 0.08; sy += 0.14) {
+      const a = isoToWorld(co.x1 - 0.028, sy, 0.09), b = isoToWorld(co.x1 - 0.028, sy, h - 0.11);
+      g.strokeStyle = hexAlpha(cf.barGroove, 0.58); g.lineWidth = 0.85;
       g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
     }
-
-    // Terrazzo slab + mineral chips
-    drawIsoBoxOn(g, co.x0, co.y0, h - 0.10, co.w, co.d, 0.12, c.terrazzoBase, c.terrazzoBorder, shadeHex(c.terrazzoBorder, -0.10), hexAlpha(c.ink, 0.24), 0.85);
-    const chips = c.terrazzoChips || ["#c9b89e", "#95aa96", "#d99d7a", "#c4c0b8"];
-    for (let i = 0; i < 14; i++) {
-      const u = ((i * 29 + 11) % 88) / 100 + 0.06;
-      const v = ((i * 43 + 17) % 72) / 100 + 0.14;
-      const sp = isoToWorld(co.x0 + co.w * u, co.y0 + co.d * v, h + 0.025);
-      g.fillStyle = chips[i % chips.length];
-      g.beginPath(); g.ellipse(sp.x, sp.y, 2.0, 1.0, 0.2, 0, Math.PI * 2); g.fill();
+    // Sleek brushed-brass footrest rail + standoffs along customer front
+    {
+      const rY = co.y1 + 0.08;
+      const rA = isoToWorld(co.x0 + 0.14, rY, 0.15), rB = isoToWorld(co.x1 - 0.14, rY, 0.15);
+      g.strokeStyle = shadeHex(cf.brassTrim, -0.25); g.lineWidth = 2.1; g.lineCap = "round";
+      g.beginPath(); g.moveTo(rA.x, rA.y + 0.7); g.lineTo(rB.x, rB.y + 0.7); g.stroke();
+      g.strokeStyle = cf.brassTrim; g.lineWidth = 1.6;
+      g.beginPath(); g.moveTo(rA.x, rA.y); g.lineTo(rB.x, rB.y); g.stroke();
+      for (const u of [0.16, 0.50, 0.84]) {
+        const bx = lerp(co.x0, co.x1, u);
+        const s0 = isoToWorld(bx, co.y1 - 0.02, 0.15), s1 = isoToWorld(bx, rY, 0.15);
+        g.strokeStyle = cf.brassTrim; g.lineWidth = 1.25;
+        g.beginPath(); g.moveTo(s0.x, s0.y); g.lineTo(s1.x, s1.y); g.stroke();
+      }
     }
 
-    // Dual-group stainless espresso machine
-    const ew = Math.min(0.72, co.w * 0.26);
+    // Crisp bright honed-quartz countertop slab (ZERO messy terrazzo confetti speckles!)
+    drawPolyOn(
+      g,
+      [isoToWorld(co.x0 + 0.02, co.y1 - 0.02, h - 0.14), isoToWorld(co.x1 - 0.02, co.y1 - 0.02, h - 0.14), isoToWorld(co.x1 - 0.02, co.y1 - 0.02, h - 0.09), isoToWorld(co.x0 + 0.02, co.y1 - 0.02, h - 0.09)],
+      "rgba(24, 18, 12, 0.22)",
+    );
+    drawIsoBoxOn(g, co.x0, co.y0, h - 0.10, co.w, co.d, 0.12, cf.quartzTop, cf.quartzLeft, cf.quartzRight, hexAlpha(c.ink, 0.28), 0.88);
+    // Crisp specular quartz bevel rim along top front edge
+    const qA = isoToWorld(co.x0 + 0.04, co.y1 - 0.02, h + 0.022), qB = isoToWorld(co.x1 - 0.04, co.y1 - 0.02, h + 0.022);
+    g.strokeStyle = "rgba(255, 255, 255, 0.72)"; g.lineWidth = 0.85;
+    g.beginPath(); g.moveTo(qA.x, qA.y); g.lineTo(qB.x, qB.y); g.stroke();
+
+    // Dual-group stainless espresso machine (w/ pressure gauge, steam wand, stacked mugs & walnut portafilters!)
+    const ew = Math.min(0.74, co.w * 0.27);
     const ed = Math.min(0.46, co.d * 0.68);
     const ex = geo.espressoBar.machinePos.ix - ew * 0.5;
-    const ey = co.y0 + (co.d - ed) * 0.45;
-    drawIsoBoxOn(g, ex, ey, h + 0.02, ew, ed, 0.45, "#eef2f6", "#cfd6df", "#b5bec9", "rgba(62,72,86,0.38)", 0.80);
-    drawIsoBoxOn(g, ex + 0.03, ey + 0.03, h + 0.47, ew - 0.06, ed - 0.06, 0.045, "#dfe5ed", "#c6ced9", "#aeb7c4");
-    drawIsoCylinderOn(g, ex + ew * 0.30, ey + ed * 0.48, h + 0.515, 0.065, 0.08, "#fcfaf5", "#e5ddd1", "#d4cabe");
-    drawIsoCylinderOn(g, ex + ew * 0.66, ey + ed * 0.48, h + 0.515, 0.065, 0.08, "#fcfaf5", "#e5ddd1", "#d4cabe");
-    drawPolyOn(g, [isoToWorld(ex + 0.07, ey + ed + 0.005, h + 0.06), isoToWorld(ex + ew - 0.07, ey + ed + 0.005, h + 0.06), isoToWorld(ex + ew - 0.07, ey + ed + 0.005, h + 0.28), isoToWorld(ex + 0.07, ey + ed + 0.005, h + 0.28)], "#242c39");
+    const ey = co.y0 + (co.d - ed) * 0.44;
+    drawIsoBoxOn(g, ex, ey, h + 0.02, ew, ed, 0.45, "#f0f3f7", "#cfd6df", "#aeb7c4", "rgba(42,50,64,0.44)", 0.82);
+    // Warm recessed stainless drip tray & cup warmer rail
+    drawIsoBoxOn(g, ex + 0.03, ey + 0.03, h + 0.47, ew - 0.06, ed - 0.06, 0.045, "#e0e6ee", "#c5cdd8", "#a8b2c0");
+    drawIsoCylinderOn(g, ex + ew * 0.26, ey + ed * 0.48, h + 0.515, 0.06, 0.075, "#fcfaf5", "#e5ddd1", "#cfc5b8", "rgba(65,58,48,0.22)");
+    drawIsoCylinderOn(g, ex + ew * 0.26, ey + ed * 0.48, h + 0.59, 0.055, 0.065, "#faf7f0", "#dfd7cb", "#c8bfb2", "rgba(65,58,48,0.20)");
+    drawIsoCylinderOn(g, ex + ew * 0.64, ey + ed * 0.48, h + 0.515, 0.06, 0.075, cf.sofaMain, cf.sofaShade, cf.sofaDeep, "rgba(45,55,68,0.22)");
+    // Dark recessed brew bay
+    drawPolyOn(g, [isoToWorld(ex + 0.06, ey + ed + 0.005, h + 0.06), isoToWorld(ex + ew - 0.06, ey + ed + 0.005, h + 0.06), isoToWorld(ex + ew - 0.06, ey + ed + 0.005, h + 0.29), isoToWorld(ex + 0.06, ey + ed + 0.005, h + 0.29)], "#1f2735");
+    // Tiny analog pressure gauge dial on upper face
+    const gaugeP = isoToWorld(ex + ew * 0.50, ey + ed + 0.008, h + 0.37);
+    g.fillStyle = "#faf8f4"; g.strokeStyle = cf.brassTrim; g.lineWidth = 0.8;
+    g.beginPath(); g.arc(gaugeP.x, gaugeP.y, 2.7, 0, Math.PI * 2); g.fill(); g.stroke();
+    g.strokeStyle = "#dc2626"; g.lineWidth = 0.6;
+    g.beginPath(); g.moveTo(gaugeP.x, gaugeP.y); g.lineTo(gaugeP.x + 1.5, gaugeP.y - 1.3); g.stroke();
+    // Dual group heads, walnut portafilters & chrome steam wand
     for (const u of [0.30, 0.66]) {
       const gh = isoToWorld(ex + ew * u, ey + ed + 0.02, h + 0.25);
-      const pf = isoToWorld(ex + ew * u + 0.07, ey + ed + 0.12, h + 0.21);
-      g.strokeStyle = "#8a5a36"; g.lineWidth = 1.8; g.lineCap = "round";
+      const pf = isoToWorld(ex + ew * u + 0.07, ey + ed + 0.13, h + 0.21);
+      g.strokeStyle = "#7b4e2d"; g.lineWidth = 1.85; g.lineCap = "round";
       g.beginPath(); g.moveTo(gh.x, gh.y); g.lineTo(pf.x, pf.y); g.stroke();
       g.fillStyle = "#e2e8f0"; g.beginPath(); g.arc(gh.x, gh.y, 2.2, 0, Math.PI * 2); g.fill();
-      drawIsoCylinderOn(g, ex + ew * u, ey + ed - 0.02, h + 0.06, 0.055, 0.07, "#fbf8f2", "#dfd8ce", "#ccc3b8");
+      drawIsoCylinderOn(g, ex + ew * u, ey + ed - 0.02, h + 0.06, 0.055, 0.072, "#fbf8f2", "#dfd8ce", "#ccc3b8");
     }
+    const sw0 = isoToWorld(ex + ew * 0.88, ey + ed + 0.01, h + 0.29), sw1 = isoToWorld(ex + ew * 0.94, ey + ed + 0.09, h + 0.14);
+    g.strokeStyle = "#cbd5e1"; g.lineWidth = 1.1;
+    g.beginPath(); g.moveTo(sw0.x, sw0.y); g.lineTo(sw1.x, sw1.y); g.stroke();
 
-    // Wooden croissant tray with golden flaky croissants!
-    const tx = co.x0 + co.w * 0.60, ty = co.y0 + co.d * 0.38;
-    drawIsoBoxOn(g, tx, ty, h + 0.02, 0.42, 0.30, 0.03, "#d4b48a", "#bc9b70", "#a6855c");
-    for (const [dx, dy] of [[0.14, 0.14], [0.28, 0.16]]) {
-      const cp = isoToWorld(tx + dx, ty + dy, h + 0.065);
-      g.fillStyle = "#d98e3b";
-      g.strokeStyle = "#9a5a1a";
+    // Amber caramel & vanilla syrup bottles next to espresso machine
+    const syX = Math.min(co.x0 + co.w * 0.49, ex + ew + 0.14);
+    drawIsoCylinderOn(g, syX, co.y0 + co.d * 0.30, h + 0.02, 0.042, 0.21, "#e2a246", "#c48024", "#985f16", "rgba(70,42,10,0.28)");
+    drawIsoCylinderOn(g, syX + 0.10, co.y0 + co.d * 0.30, h + 0.02, 0.042, 0.19, "#f2dfb8", "#dcc496", "#bfa474", "rgba(80,64,34,0.26)");
+
+    // Wooden pastry tray with golden flaky croissants
+    const tx = co.x0 + co.w * 0.57, ty = co.y0 + co.d * 0.42;
+    drawIsoBoxOn(g, tx, ty, h + 0.02, 0.40, 0.28, 0.028, "#d4b48a", "#ba976a", "#9f7d53", "rgba(70,50,28,0.26)", 0.45);
+    for (const [dx, dy] of [[0.13, 0.13], [0.27, 0.15]]) {
+      const cp = isoToWorld(tx + dx, ty + dy, h + 0.062);
+      g.fillStyle = "#d98c36";
+      g.strokeStyle = "#8c4e14";
       g.lineWidth = 0.6;
-      g.beginPath(); g.ellipse(cp.x, cp.y, 4.6, 2.5, -0.35, 0, Math.PI * 2); g.fill(); g.stroke();
+      g.beginPath(); g.ellipse(cp.x, cp.y, 4.7, 2.5, -0.35, 0, Math.PI * 2); g.fill(); g.stroke();
+      g.fillStyle = "rgba(255, 224, 162, 0.45)";
+      g.beginPath(); g.ellipse(cp.x - 1.0, cp.y - 0.7, 2.1, 0.9, -0.35, 0, Math.PI * 2); g.fill();
     }
 
-    // Glass pastry cloche dome with warm scones
-    const pdIx = co.x0 + co.w * 0.87, pdIy = co.cy;
-    drawIsoCylinderOn(g, pdIx, pdIy, h + 0.02, 0.18, 0.035, "#dfc9aa", "#c8b08d", "#b59b78");
-    const pd = isoToWorld(pdIx, pdIy, h + 0.055);
-    g.fillStyle = "#c98b4e";
-    g.beginPath(); g.ellipse(pd.x - 3.2, pd.y - 1.5, 4.2, 2.8, 0, 0, Math.PI * 2); g.ellipse(pd.x + 3.2, pd.y - 0.8, 4.2, 2.8, 0, 0, Math.PI * 2); g.fill();
-    g.fillStyle = "rgba(225, 240, 255, 0.30)";
-    g.strokeStyle = "rgba(255, 255, 255, 0.68)";
-    g.lineWidth = 0.9;
-    g.beginPath(); g.arc(pd.x, pd.y - 0.5, 11, Math.PI, Math.PI * 2); g.closePath(); g.fill(); g.stroke();
+    // Mini A-frame chalkboard menu easel on counter
+    const chX = co.x0 + co.w * 0.74, chY = co.y0 + co.d * 0.30;
+    const m0 = isoToWorld(chX - 0.11, chY + 0.04, h + 0.02);
+    const m1 = isoToWorld(chX + 0.11, chY + 0.04, h + 0.02);
+    const m2 = isoToWorld(chX + 0.11, chY - 0.02, h + 0.27);
+    const m3 = isoToWorld(chX - 0.11, chY - 0.02, h + 0.27);
+    drawPolyOn(g, [m0, m1, m2, m3], "#242c34", "#b58b5b", 1.25);
+    g.strokeStyle = "rgba(248, 244, 232, 0.72)"; g.lineWidth = 0.7;
+    for (const v of [0.32, 0.54, 0.74]) {
+      const la = { x: lerp(m0.x, m3.x, v) + 2.2, y: lerp(m0.y, m3.y, v) + 0.5 };
+      const lb = { x: lerp(m1.x, m2.x, v) - 2.2, y: lerp(m1.y, m2.y, v) - 0.5 };
+      g.beginPath(); g.moveTo(la.x, la.y); g.lineTo(lb.x, lb.y); g.stroke();
+    }
+
+    // Glass pastry cloche dome w/ golden scones/muffins + crisp specular arc
+    const pdIx = co.x0 + co.w * 0.88, pdIy = co.cy + 0.04;
+    drawIsoCylinderOn(g, pdIx, pdIy, h + 0.02, 0.17, 0.032, "#e0c9a8", "#c8ae8a", "#b09470", "rgba(75,58,36,0.26)");
+    const pd = isoToWorld(pdIx, pdIy, h + 0.052);
+    g.fillStyle = "#c88642";
+    g.beginPath(); g.ellipse(pd.x - 3.3, pd.y - 1.6, 4.1, 2.9, 0, 0, Math.PI * 2); g.ellipse(pd.x + 3.2, pd.y - 1.0, 4.0, 2.7, 0, 0, Math.PI * 2); g.fill();
+    g.fillStyle = "#e2a964";
+    g.beginPath(); g.ellipse(pd.x - 0.2, pd.y - 3.2, 3.3, 2.2, 0, 0, Math.PI * 2); g.fill();
+    g.fillStyle = "rgba(222, 238, 252, 0.26)";
+    g.strokeStyle = "rgba(255, 255, 255, 0.72)";
+    g.lineWidth = 0.88;
+    g.beginPath(); g.arc(pd.x, pd.y - 0.4, 10.6, Math.PI, Math.PI * 2); g.closePath(); g.fill(); g.stroke();
+    // Little glass knob atop cloche dome
+    g.fillStyle = "rgba(255, 255, 255, 0.82)";
+    g.beginPath(); g.arc(pd.x, pd.y - 11.4, 1.5, 0, Math.PI * 2); g.fill();
+
+    // Dual matte sorting waste bin tucked cleanly beside the right end of the bar counter
+    const wbX = co.x1 + 0.06, wbY = co.y0 + 0.14;
+    drawGroundedBoxShadowOn(g, wbX, wbY, wbX + 0.28, wbY + 0.42, 0.75);
+    drawIsoBoxOn(g, wbX, wbY, 0, 0.26, 0.20, 0.44, "#4e5664", "#3d4450", "#2f3540", "rgba(20,24,32,0.34)", 0.55);
+    drawIsoBoxOn(g, wbX, wbY + 0.22, 0, 0.26, 0.20, 0.44, "#5c7466", "#496052", "#394d41", "rgba(20,28,24,0.34)", 0.55);
+    // Tiny lid slot trims
+    drawPolyOn(g, [isoToWorld(wbX + 0.05, wbY + 0.06, 0.444), isoToWorld(wbX + 0.21, wbY + 0.06, 0.444), isoToWorld(wbX + 0.21, wbY + 0.14, 0.444), isoToWorld(wbX + 0.05, wbY + 0.14, 0.444)], "#1e242e");
+    drawPolyOn(g, [isoToWorld(wbX + 0.05, wbY + 0.28, 0.444), isoToWorld(wbX + 0.21, wbY + 0.28, 0.444), isoToWorld(wbX + 0.21, wbY + 0.36, 0.444), isoToWorld(wbX + 0.05, wbY + 0.36, 0.444)], "#1f2e25");
   }
 
   function paintModularSofaOn(g) {
     const c = geo.colors;
+    const cf = geo.craft;
     const s = geo.lounge.sofa;
-    drawPolyOn(g, [isoToWorld(s.x0 + 0.07, s.y0 + 0.10), isoToWorld(s.x1 + 0.12, s.y0 + 0.10), isoToWorld(s.x1 + 0.12, s.y1 + 0.14), isoToWorld(s.x0 + 0.07, s.y1 + 0.14)], "rgba(38, 30, 22, 0.12)");
-    drawIsoBoxOn(g, s.x0 + 0.05, s.y0 + 0.05, 0, s.w - 0.10, s.d - 0.08, 0.15, c.tableWoodHi, c.tableWood, c.tableWoodDark);
-    const segW = (s.w - 0.30) / 3;
-    for (let i = 0; i < 3; i++) {
-      drawIsoBoxOn(g, s.x0 + 0.15 + i * segW, s.y0 + 0.16, 0.15, segW - 0.025, s.d - 0.18, 0.28, c.sofaMain, c.sofaShade, c.sofaDeep, hexAlpha(c.ink, 0.20), 0.72);
+    drawGroundedBoxShadowOn(g, s.x0, s.y0, s.x1, s.y1, 1.08);
+    // Warm walnut/oak sofa plinth + tapered feet
+    drawIsoBoxOn(g, s.x0 + 0.05, s.y0 + 0.05, 0.05, s.w - 0.10, s.d - 0.08, 0.11, c.tableWoodHi, cf.barFront, cf.barFrontShade, hexAlpha(c.ink, 0.26), 0.7);
+    g.strokeStyle = cf.barGroove; g.lineWidth = 2.0;
+    for (const [fx, fy] of [[s.x0 + 0.12, s.y1 - 0.06], [s.x1 - 0.12, s.y1 - 0.06], [s.x1 - 0.12, s.y0 + 0.08]]) {
+      const a = isoToWorld(fx, fy, 0), b = isoToWorld(fx, fy, 0.06);
+      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
     }
-    drawIsoBoxOn(g, s.x0, s.y0, 0.15, s.w, 0.22, 0.72, c.sofaMain, c.sofaShade, c.sofaDeep, hexAlpha(c.ink, 0.22), 0.78);
-    drawIsoBoxOn(g, s.x0, s.y0, 0.15, 0.16, s.d, 0.52, c.sofaMain, c.sofaShade, c.sofaDeep, hexAlpha(c.ink, 0.20), 0.72);
-    drawIsoBoxOn(g, s.x1 - 0.16, s.y0, 0.15, 0.16, s.d, 0.52, c.sofaMain, c.sofaShade, c.sofaDeep, hexAlpha(c.ink, 0.20), 0.72);
-    // Cozy ribbed throw blanket draped softly over left armrest!
-    drawIsoBoxOn(g, s.x0 - 0.02, s.y0 + 0.18, 0.22, 0.22, s.d * 0.55, 0.46, c.pillowA, shadeHex(c.pillowA, -0.10), shadeHex(c.pillowA, -0.22), hexAlpha(c.ink, 0.20), 0.65);
-    // Accent throw pillows
-    drawIsoBoxOn(g, s.x0 + 0.26, s.y0 + 0.19, 0.43, 0.28, 0.12, 0.27, c.pillowB, shadeHex(c.pillowB, -0.12), shadeHex(c.pillowB, -0.22), hexAlpha(c.ink, 0.22), 0.65);
-    drawIsoBoxOn(g, s.x1 - 0.52, s.y0 + 0.19, 0.43, 0.28, 0.12, 0.27, c.pillowA, shadeHex(c.pillowA, -0.12), shadeHex(c.pillowA, -0.22), hexAlpha(c.ink, 0.22), 0.65);
+    // 3 rich upholstered seat cushions w/ crisp piping & tuck highlights
+    const segW = (s.w - 0.32) / 3;
+    for (let i = 0; i < 3; i++) {
+      const cx0 = s.x0 + 0.16 + i * segW;
+      drawIsoBoxOn(g, cx0, s.y0 + 0.17, 0.16, segW - 0.024, s.d - 0.19, 0.28, cf.sofaMain, cf.sofaShade, cf.sofaDeep, hexAlpha(c.ink, 0.28), 0.74);
+      const pA = isoToWorld(cx0 + 0.05, s.y1 - 0.06, 0.443), pB = isoToWorld(cx0 + segW - 0.07, s.y1 - 0.06, 0.443);
+      g.strokeStyle = "rgba(255, 255, 255, 0.22)"; g.lineWidth = 0.7;
+      g.beginPath(); g.moveTo(pA.x, pA.y); g.lineTo(pB.x, pB.y); g.stroke();
+    }
+    // High tailored backrest w/ 3 segmented back cushion seams + armrests
+    drawIsoBoxOn(g, s.x0, s.y0, 0.16, s.w, 0.22, 0.73, cf.sofaMain, cf.sofaShade, cf.sofaDeep, hexAlpha(c.ink, 0.30), 0.80);
+    for (let i = 1; i <= 2; i++) {
+      const bx = s.x0 + 0.16 + i * segW;
+      const ba = isoToWorld(bx, s.y0 + 0.222, 0.45), bb = isoToWorld(bx, s.y0 + 0.222, 0.86);
+      g.strokeStyle = hexAlpha(cf.sofaDeep, 0.75); g.lineWidth = 0.9;
+      g.beginPath(); g.moveTo(ba.x, ba.y); g.lineTo(bb.x, bb.y); g.stroke();
+    }
+    drawIsoBoxOn(g, s.x0, s.y0, 0.16, 0.16, s.d, 0.53, cf.sofaMain, cf.sofaShade, cf.sofaDeep, hexAlpha(c.ink, 0.28), 0.74);
+    drawIsoBoxOn(g, s.x1 - 0.16, s.y0, 0.16, 0.16, s.d, 0.53, cf.sofaMain, cf.sofaShade, cf.sofaDeep, hexAlpha(c.ink, 0.28), 0.74);
+
+    // Draped knit throw blanket over left armrest w/ subtle knit rib stripes & hem tassels
+    drawIsoBoxOn(g, s.x0 - 0.025, s.y0 + 0.18, 0.21, 0.225, s.d * 0.56, 0.485, cf.sofaThrow, shadeHex(cf.sofaThrow, -0.12), shadeHex(cf.sofaThrow, -0.24), hexAlpha(c.ink, 0.24), 0.65);
+    g.strokeStyle = "rgba(255, 248, 236, 0.28)"; g.lineWidth = 0.65;
+    for (const u of [0.28, 0.48, 0.68]) {
+      const ry = s.y0 + 0.18 + s.d * 0.56 * u;
+      const ra = isoToWorld(s.x0 - 0.025, ry, 0.698), rb = isoToWorld(s.x0 + 0.20, ry, 0.698);
+      g.beginPath(); g.moveTo(ra.x, ra.y); g.lineTo(rb.x, rb.y); g.stroke();
+    }
+
+    // 4 contrasting curated accent pillows tucked cleanly along backrest
+    const pCols = cf.pillows;
+    const pSpecs = [
+      [s.x0 + 0.22, 0.27, 0.27, pCols[0]],
+      [s.x0 + 0.45, 0.23, 0.22, pCols[1]],
+      [s.x1 - 0.70, 0.23, 0.22, pCols[2]],
+      [s.x1 - 0.47, 0.27, 0.27, pCols[3]],
+    ];
+    for (const [px, pw, ph, pcol] of pSpecs) {
+      if (px + pw > s.x1 - 0.16) continue;
+      drawIsoBoxOn(g, px, s.y0 + 0.19, 0.44, pw, 0.115, ph, pcol, shadeHex(pcol, -0.10), shadeHex(pcol, -0.22), hexAlpha(c.ink, 0.26), 0.62);
+    }
+
+    // Woven rattan storage basket w/ rolled cream throw tucked beside right armrest
+    const bkX = s.x1 + 0.21, bkY = s.y0 + s.d * 0.52;
+    drawIsoShadowOn(g, bkX, bkY, 0.20, 0.16);
+    drawIsoCylinderOn(g, bkX, bkY, 0, 0.165, 0.27, "#c9b08d", "#b59a74", "#9a7f5b", "rgba(70,54,34,0.34)");
+    const bkMid = isoToWorld(bkX, bkY, 0.14);
+    g.strokeStyle = "rgba(86, 66, 40, 0.42)"; g.lineWidth = 0.7;
+    g.beginPath(); g.ellipse(bkMid.x, bkMid.y, 7.6, 3.6, 0, 0, Math.PI); g.stroke();
+    drawIsoCylinderOn(g, bkX - 0.03, bkY, 0.24, 0.09, 0.09, "#f4efe6", "#dfd7cb", "#cac1b4");
   }
 
   function paintCoffeeTableOn(g) {
     const c = geo.colors;
+    const cf = geo.craft;
     const ct = geo.lounge.coffeeTable;
-    drawPolyOn(g, [isoToWorld(ct.x0 + 0.06, ct.y0 + 0.08), isoToWorld(ct.x1 + 0.08, ct.y0 + 0.08), isoToWorld(ct.x1 + 0.08, ct.y1 + 0.10), isoToWorld(ct.x0 + 0.06, ct.y1 + 0.10)], "rgba(38, 30, 22, 0.12)");
-    g.strokeStyle = c.tableWoodDark; g.lineWidth = 2.1;
+    drawGroundedBoxShadowOn(g, ct.x0, ct.y0, ct.x1, ct.y1, 1.0);
+    g.strokeStyle = cf.barGroove; g.lineWidth = 2.15;
     for (const [dx, dy] of [[0.10, 0.10], [ct.w - 0.10, 0.10], [0.10, ct.d - 0.10], [ct.w - 0.10, ct.d - 0.10]]) {
       const a = isoToWorld(ct.x0 + dx, ct.y0 + dy, 0), b = isoToWorld(ct.x0 + dx, ct.y0 + dy, 0.36);
       g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
     }
-    drawIsoBoxOn(g, ct.x0, ct.y0, 0.34, ct.w, ct.d, 0.085, c.tableWoodHi, c.tableWood, c.tableWoodDark, hexAlpha(c.ink, 0.28), 0.78);
-    drawIsoBoxOn(g, ct.x0 + ct.w * 0.12, ct.y0 + ct.d * 0.22, 0.425, ct.w * 0.34, ct.d * 0.50, 0.05, "#f5f1e8", c.accent, shadeHex(c.accent, -0.2), "rgba(40,55,95,0.25)", 0.55);
-    drawIsoCylinderOn(g, ct.x0 + ct.w * 0.72, ct.cy, 0.425, 0.16, 0.03, "#ebe4d8", "#d7cec0", "#c6bcb0");
-    drawIsoCylinderOn(g, ct.x0 + ct.w * 0.72, ct.cy, 0.455, 0.07, 0.095, "#fcfaf5", "#dfd7cb", "#cec4b6");
+    drawIsoBoxOn(g, ct.x0, ct.y0, 0.34, ct.w, ct.d, 0.088, c.tableWoodHi, c.tableWood, shadeHex(c.tableWoodDark, -0.06), hexAlpha(c.ink, 0.32), 0.82);
+    // Stacked art books (left)
+    drawIsoBoxOn(g, ct.x0 + ct.w * 0.08, ct.y0 + ct.d * 0.16, 0.428, ct.w * 0.28, ct.d * 0.42, 0.036, "#f5f1e8", cf.books[0], shadeHex(cf.books[0], -0.2), "rgba(35,45,65,0.28)", 0.48);
+    drawIsoBoxOn(g, ct.x0 + ct.w * 0.10, ct.y0 + ct.d * 0.19, 0.464, ct.w * 0.24, ct.d * 0.35, 0.028, cf.books[1], shadeHex(cf.books[1], -0.14), shadeHex(cf.books[1], -0.26), "rgba(50,36,28,0.26)", 0.45);
+    // Open illustrated magazine (front center)
+    const mx = ct.x0 + ct.w * 0.34, my = ct.y0 + ct.d * 0.56;
+    drawPolyOn(g, [isoToWorld(mx, my, 0.43), isoToWorld(mx + ct.w * 0.24, my, 0.43), isoToWorld(mx + ct.w * 0.24, my + ct.d * 0.30, 0.43), isoToWorld(mx, my + ct.d * 0.30, 0.43)], "#faf7f2", "rgba(90,82,70,0.32)", 0.5);
+    drawPolyOn(g, [isoToWorld(mx + 0.02, my + 0.03, 0.432), isoToWorld(mx + ct.w * 0.10, my + 0.03, 0.432), isoToWorld(mx + ct.w * 0.10, my + ct.d * 0.20, 0.432), isoToWorld(mx + 0.02, my + ct.d * 0.20, 0.432)], hexAlpha(cf.sofaMain, 0.65));
+    // Wooden serving tray holding 2 ceramic mugs (right)
+    const tx = ct.x0 + ct.w * 0.58, ty = ct.y0 + ct.d * 0.24;
+    drawIsoBoxOn(g, tx, ty, 0.428, ct.w * 0.34, ct.d * 0.54, 0.024, "#d8bd97", "#bf9f76", "#a6855c", "rgba(70,52,32,0.28)", 0.45);
+    drawIsoCylinderOn(g, tx + ct.w * 0.11, ty + ct.d * 0.22, 0.452, 0.056, 0.082, "#fcfaf5", "#dfd7cb", "#cac0b2", "rgba(65,58,48,0.22)");
+    drawIsoCylinderOn(g, tx + ct.w * 0.24, ty + ct.d * 0.36, 0.452, 0.056, 0.082, cf.sofaThrow, shadeHex(cf.sofaThrow, -0.12), shadeHex(cf.sofaThrow, -0.24), "rgba(65,45,35,0.22)");
+    // Tiny ceramic olive-sprig bud vase
+    const vx = ct.x0 + ct.w * 0.47, vy = ct.y0 + ct.d * 0.28;
+    drawIsoCylinderOn(g, vx, vy, 0.428, 0.052, 0.13, "#ebe5da", "#d4ccc0", "#beb5a8", "rgba(65,58,48,0.24)");
+    const vp = isoToWorld(vx, vy, 0.56);
+    g.strokeStyle = "#5b7258"; g.lineWidth = 0.95;
+    g.beginPath(); g.moveTo(vp.x, vp.y); g.quadraticCurveTo(vp.x + 2, vp.y - 6, vp.x + 4, vp.y - 10); g.stroke();
+    g.fillStyle = "#7c9979";
+    g.beginPath(); g.ellipse(vp.x + 1.5, vp.y - 5.5, 2.8, 1.3, -0.5, 0, Math.PI * 2); g.ellipse(vp.x + 4.4, vp.y - 8.5, 2.8, 1.3, 0.4, 0, Math.PI * 2); g.fill();
   }
 
   function paintPlantFoliageOn(g, pl) {
@@ -2488,72 +3167,90 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const scale = pl.scale || 1;
     const kind = pl.kind;
     if (kind === "fiddle") {
-      g.strokeStyle = "#6c523c"; g.lineWidth = 2.5 * scale; g.lineCap = "round";
-      g.beginPath(); g.moveTo(0, 0); g.quadraticCurveTo(0, -24 * scale, 0, -48 * scale); g.stroke();
+      g.strokeStyle = "#5c4430"; g.lineWidth = 2.6 * scale; g.lineCap = "round";
+      g.beginPath(); g.moveTo(0, 0); g.quadraticCurveTo(-1 * scale, -24 * scale, 0, -50 * scale); g.stroke();
       const leaves = [
-        [-12, -20, -0.7, 11.5, 7, "#4b7f52"], [13, -22, 0.65, 11.5, 7, "#5c9463"],
-        [-16, -34, -0.45, 13, 8, "#3f7047"], [14, -36, 0.45, 13, 8, "#528959"],
-        [-7, -46, -0.25, 12.5, 8, "#69a46e"], [8, -48, 0.25, 12.5, 8, "#568f5e"],
-        [0, -56, 0.0, 11, 7.5, "#74b178"],
+        [-11, -18, -0.82, 11, 6.8, "#315b38"], [12, -20, 0.78, 11, 6.8, "#396640"],
+        [-15, -28, -0.60, 12.8, 7.8, "#3d6e44"], [15, -30, 0.58, 12.8, 7.8, "#4b8052"],
+        [-17, -39, -0.40, 13.5, 8.2, "#45784d"], [15, -41, 0.42, 13.5, 8.2, "#558c5d"],
+        [-8, -49, -0.22, 12.5, 8.0, "#629c68"], [9, -50, 0.24, 12.5, 8.0, "#518758"],
+        [0, -58, 0.0, 11.5, 7.8, "#72b077"],
       ];
       for (const [lx, ly, rot, rx, ry, col] of leaves) {
         g.save();
         g.translate(lx * scale, ly * scale);
         g.rotate(rot);
         g.fillStyle = col;
-        g.beginPath(); g.ellipse(0, 0, rx * scale, ry * scale, 0, 0, Math.PI * 2); g.fill();
-        g.strokeStyle = "rgba(255,255,255,0.24)"; g.lineWidth = 0.8;
-        g.beginPath(); g.moveTo(-rx * 0.6 * scale, 0); g.lineTo(rx * 0.6 * scale, 0); g.stroke();
+        g.strokeStyle = "rgba(22, 44, 26, 0.26)"; g.lineWidth = 0.65;
+        g.beginPath(); g.ellipse(0, 0, rx * scale, ry * scale, 0, 0, Math.PI * 2); g.fill(); g.stroke();
+        g.strokeStyle = "rgba(232, 250, 224, 0.30)"; g.lineWidth = 0.75;
+        g.beginPath(); g.moveTo(-rx * 0.62 * scale, 0); g.lineTo(rx * 0.62 * scale, 0); g.stroke();
         g.restore();
       }
     } else if (kind === "olive") {
-      g.strokeStyle = "#7a6652"; g.lineWidth = 2.0 * scale; g.lineCap = "round";
+      g.strokeStyle = "#6c5846"; g.lineWidth = 2.1 * scale; g.lineCap = "round";
       g.beginPath();
-      g.moveTo(0, 0); g.quadraticCurveTo(0, -24 * scale, -7 * scale, -44 * scale);
-      g.moveTo(0, -20 * scale); g.quadraticCurveTo(6 * scale, -34 * scale, 9 * scale, -50 * scale);
+      g.moveTo(0, 0); g.quadraticCurveTo(-1 * scale, -24 * scale, -8 * scale, -46 * scale);
+      g.moveTo(0, -18 * scale); g.quadraticCurveTo(6 * scale, -34 * scale, 10 * scale, -52 * scale);
+      g.moveTo(-2 * scale, -28 * scale); g.lineTo(1 * scale, -55 * scale);
       g.stroke();
       const twigs = [
-        [-13, -34, -0.6, "#7f9a82"], [-6, -44, -0.3, "#91ac94"], [-1, -52, 0.1, "#9eb8a0"],
-        [10, -40, 0.5, "#759078"], [14, -48, 0.4, "#8aa58d"], [4, -46, -0.1, "#a6c0a8"],
-        [-9, -26, -0.8, "#6f8a72"], [8, -30, 0.7, "#829d85"],
+        [-14, -32, -0.65, "#5c755f"], [12, -32, 0.68, "#647e67"],
+        [-12, -41, -0.45, "#749078"], [14, -43, 0.46, "#7b977e"],
+        [-6, -48, -0.25, "#87a48a"], [9, -50, 0.32, "#8ca890"],
+        [0, -56, 0.06, "#9ab69d"], [4, -44, -0.1, "#a6c1a8"],
+        [-8, -25, -0.78, "#607963"], [7, -27, 0.72, "#6c8670"],
       ];
       for (const [lx, ly, rot, col] of twigs) {
         g.save(); g.translate(lx * scale, ly * scale); g.rotate(rot);
         g.fillStyle = col;
         g.beginPath();
-        g.ellipse(-3.5, 0, 5.2 * scale, 2.3 * scale, -0.25, 0, Math.PI * 2);
-        g.ellipse(3.5, -1, 5.2 * scale, 2.3 * scale, 0.25, 0, Math.PI * 2);
+        g.ellipse(-3.8 * scale, 0, 5.4 * scale, 2.3 * scale, -0.28, 0, Math.PI * 2);
+        g.ellipse(3.8 * scale, -1 * scale, 5.4 * scale, 2.3 * scale, 0.28, 0, Math.PI * 2);
+        g.ellipse(0, -3.2 * scale, 4.4 * scale, 1.9 * scale, 0, 0, Math.PI * 2);
         g.fill();
         g.restore();
       }
     } else if (kind === "bamboo") {
-      const culms = [[-6, -46, "#4d8a55"], [0, -54, "#5da064"], [6, -42, "#3f7848"]];
+      const culms = [[-7, -46, "#457d4c"], [0, -56, "#55945c"], [7, -43, "#3a6e42"], [-2.5, -36, "#4d8954"]];
       for (const [bx, bh, col] of culms) {
         g.strokeStyle = col; g.lineWidth = 2.6 * scale; g.lineCap = "round";
         g.beginPath(); g.moveTo(bx * 0.55 * scale, 0); g.quadraticCurveTo(bx * scale, bh * 0.5 * scale, bx * scale, bh * scale); g.stroke();
+        // Crisp pale bamboo node rings
+        g.strokeStyle = "rgba(220, 240, 200, 0.55)"; g.lineWidth = 0.85;
+        for (const nt of [0.28, 0.56, 0.80]) {
+          const nx = lerp(bx * 0.55, bx, nt) * scale, ny = bh * nt * scale;
+          g.beginPath(); g.moveTo(nx - 1.6 * scale, ny); g.lineTo(nx + 1.6 * scale, ny); g.stroke();
+        }
         g.fillStyle = shadeHex(col, 0.14);
         const topX = bx * scale, topY = bh * scale;
         g.beginPath();
-        g.ellipse(topX - 6 * scale, topY + 2 * scale, 8 * scale, 2.4 * scale, -0.4, 0, Math.PI * 2);
-        g.ellipse(topX + 6 * scale, topY + 4 * scale, 8 * scale, 2.4 * scale, 0.4, 0, Math.PI * 2);
-        g.ellipse(topX, topY - 2 * scale, 7 * scale, 2.2 * scale, -0.1, 0, Math.PI * 2);
+        g.ellipse(topX - 6.5 * scale, topY + 2 * scale, 8.5 * scale, 2.5 * scale, -0.42, 0, Math.PI * 2);
+        g.ellipse(topX + 6.5 * scale, topY + 4 * scale, 8.5 * scale, 2.5 * scale, 0.42, 0, Math.PI * 2);
+        g.ellipse(topX, topY - 2.5 * scale, 7.5 * scale, 2.2 * scale, -0.1, 0, Math.PI * 2);
         g.fill();
       }
     } else {
+      // Lush multi-tone Monstera with subtle fenestration highlight notches
       const fronds = [
-        [-16, -15, -0.9, 12.5, 9, "#3b7049"], [16, -14, 0.85, 12.5, 9, "#467d54"],
-        [-14, -28, -0.5, 14, 10, "#4e895c"], [14, -29, 0.48, 14, 10, "#5c996a"],
-        [0, -35, 0.05, 13.5, 10, "#69a875"],
+        [-17, -14, -0.92, 12.8, 9.2, "#2f5f3c"], [17, -13, 0.88, 12.8, 9.2, "#386b45"],
+        [-15, -27, -0.52, 14.5, 10.4, "#427a50"], [15, -28, 0.50, 14.5, 10.4, "#4f8a5d"],
+        [-6, -34, -0.22, 13.0, 9.4, "#589566"], [7, -33, 0.24, 12.8, 9.2, "#4a8458"],
+        [0, -39, 0.04, 14.0, 10.2, "#67a874"],
       ];
       for (const [lx, ly, rot, rx, ry, col] of fronds) {
         const tx = lx * scale, ty = ly * scale;
-        g.strokeStyle = "#4b7b55"; g.lineWidth = 1.6 * scale;
+        g.strokeStyle = "#3c6947"; g.lineWidth = 1.65 * scale;
         g.beginPath(); g.moveTo(0, 0); g.quadraticCurveTo(lx * 0.4 * scale, ly * 0.5 * scale, tx, ty); g.stroke();
         g.save(); g.translate(tx, ty); g.rotate(rot);
         g.fillStyle = col;
-        g.beginPath(); g.ellipse(0, 0, rx * scale, ry * scale, 0, 0, Math.PI * 2); g.fill();
-        g.strokeStyle = "rgba(230, 250, 225, 0.28)"; g.lineWidth = 0.8;
-        g.beginPath(); g.moveTo(-rx * 0.5 * scale, 0); g.lineTo(rx * 0.5 * scale, 0); g.stroke();
+        g.strokeStyle = "rgba(20, 44, 28, 0.24)"; g.lineWidth = 0.6;
+        g.beginPath(); g.ellipse(0, 0, rx * scale, ry * scale, 0, 0, Math.PI * 2); g.fill(); g.stroke();
+        g.strokeStyle = "rgba(225, 248, 220, 0.30)"; g.lineWidth = 0.78;
+        g.beginPath();
+        g.moveTo(-rx * 0.55 * scale, 0); g.lineTo(rx * 0.55 * scale, 0);
+        g.moveTo(-rx * 0.2 * scale, -ry * 0.45 * scale); g.lineTo(0, 0); g.lineTo(rx * 0.25 * scale, ry * 0.45 * scale);
+        g.stroke();
         g.restore();
       }
     }
@@ -2561,35 +3258,68 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function paintConfTableBaseOn(g) {
     const c = geo.colors;
+    const cf = geo.craft;
     const tb = geo.meetingRoom.table;
     const cx = tb.cx, cy = tb.cy;
-    drawIsoShadowOn(g, cx, cy, tb.rx * 1.05, 0.13);
-    drawIsoCylinderOn(g, cx - tb.rx * 0.42, cy, 0, 0.15, 0.72, c.deskTop, c.deskEdge, shadeHex(c.deskEdge, -0.15));
-    drawIsoCylinderOn(g, cx + tb.rx * 0.42, cy, 0, 0.15, 0.72, c.deskTop, c.deskEdge, shadeHex(c.deskEdge, -0.15));
-    const topZ = 0.76, thick = 0.095, steps = 26;
+    // Soft 2-tier contact shadow under conference table
+    drawIsoShadowOn(g, cx, cy, tb.rx * 1.12, 0.085);
+    drawIsoShadowOn(g, cx, cy, tb.rx * 0.92, 0.14);
+    drawIsoCylinderOn(g, cx - tb.rx * 0.42, cy, 0, 0.16, 0.74, c.deskTop, cf.barFront, cf.barFrontShade, hexAlpha(c.ink, 0.26));
+    drawIsoCylinderOn(g, cx + tb.rx * 0.42, cy, 0, 0.16, 0.74, c.deskTop, cf.barFront, cf.barFrontShade, hexAlpha(c.ink, 0.26));
+    const topZ = 0.76, thick = 0.098, steps = 28;
     const topPts = [], botPts = [];
     for (let i = 0; i < steps; i++) {
       const a = (i / steps) * Math.PI * 2;
       topPts.push(isoToWorld(cx + Math.cos(a) * tb.rx, cy + Math.sin(a) * tb.ry, topZ + thick));
       botPts.push(isoToWorld(cx + Math.cos(a) * tb.rx, cy + Math.sin(a) * tb.ry, topZ));
     }
-    drawPolyOn(g, botPts, c.deskEdge, hexAlpha(c.ink, 0.25), 0.85);
-    drawPolyOn(g, topPts, c.deskHighlight, hexAlpha(c.ink, 0.26), 0.85);
-    const hc = isoToWorld(cx, cy, topZ + thick + 0.01);
+    drawPolyOn(g, botPts, shadeHex(c.deskEdge, -0.08), hexAlpha(c.ink, 0.30), 0.88);
+    drawPolyOn(g, topPts, c.deskHighlight, hexAlpha(c.ink, 0.30), 0.88);
+    const surfZ = topZ + thick + 0.006;
+    // Central recessed holographic emitter ring
+    const hc = isoToWorld(cx, cy, surfZ);
     g.save();
     g.translate(hc.x, hc.y);
     g.scale(1, 0.5);
-    g.beginPath(); g.arc(0, 0, 16, 0, Math.PI * 2);
-    g.fillStyle = hexAlpha(c.accent, 0.16); g.fill();
-    g.strokeStyle = hexAlpha(c.accent, 0.58); g.lineWidth = 1.3; g.stroke();
+    g.beginPath(); g.arc(0, 0, 15.5, 0, Math.PI * 2);
+    g.fillStyle = hexAlpha(c.accent, 0.14); g.fill();
+    g.strokeStyle = hexAlpha(c.accent, 0.55); g.lineWidth = 1.25; g.stroke();
     g.restore();
+
+    // Tabletop lived-in meeting micro-props (speakerphone puck, water carafe + glasses, succulent dish, 2 open notebooks)
+    drawIsoCylinderOn(g, cx - tb.rx * 0.34, cy + tb.ry * 0.10, surfZ, 0.09, 0.028, "#363e4d", "#262c38", "#1a1f28", "rgba(255,255,255,0.22)");
+    const spDot = isoToWorld(cx - tb.rx * 0.34, cy + tb.ry * 0.10, surfZ + 0.03);
+    g.fillStyle = "#34d399"; g.beginPath(); g.arc(spDot.x, spDot.y, 1.1, 0, Math.PI * 2); g.fill();
+
+    // Glass water carafe + 2 tiny tumblers
+    const wx = cx + tb.rx * 0.42, wy = cy - tb.ry * 0.14;
+    drawIsoCylinderOn(g, wx, wy, surfZ, 0.068, 0.16, "#dcecf7", "#b8d7eb", "#94bdd6", "rgba(255,255,255,0.62)");
+    drawIsoCylinderOn(g, wx + 0.12, wy + 0.08, surfZ, 0.036, 0.072, "#e8f4fc", "#c4e0f2", "#a2c9e2", "rgba(255,255,255,0.55)");
+    drawIsoCylinderOn(g, wx - 0.08, wy + 0.12, surfZ, 0.036, 0.072, "#e8f4fc", "#c4e0f2", "#a2c9e2", "rgba(255,255,255,0.55)");
+
+    // Shallow ceramic succulent dish
+    const sx = cx - tb.rx * 0.56, sy = cy - tb.ry * 0.16;
+    drawIsoCylinderOn(g, sx, sy, surfZ, 0.095, 0.048, "#ece6db", "#d5cdc0", "#bfb6a7", "rgba(70,62,52,0.26)");
+    const sPt = isoToWorld(sx, sy, surfZ + 0.06);
+    g.fillStyle = "#568f60"; g.beginPath(); g.arc(sPt.x - 1.5, sPt.y, 3.0, 0, Math.PI * 2); g.arc(sPt.x + 2.2, sPt.y + 0.5, 2.5, 0, Math.PI * 2); g.fill();
+    g.fillStyle = "#76b280"; g.beginPath(); g.arc(sPt.x + 0.2, sPt.y - 1.4, 2.2, 0, Math.PI * 2); g.fill();
+
+    // Two open notebooks near participant seats
+    for (const [nx, ny] of [[cx - tb.rx * 0.20, cy + tb.ry * 0.48], [cx + tb.rx * 0.22, cy - tb.ry * 0.52]]) {
+      drawPolyOn(g, [isoToWorld(nx - 0.11, ny - 0.07, surfZ), isoToWorld(nx + 0.11, ny - 0.07, surfZ), isoToWorld(nx + 0.11, ny + 0.07, surfZ), isoToWorld(nx - 0.11, ny + 0.07, surfZ)], "#faf7f0", "rgba(75,68,58,0.34)", 0.48);
+      const ca = isoToWorld(nx, ny - 0.065, surfZ + 0.002), cb = isoToWorld(nx, ny + 0.065, surfZ + 0.002);
+      g.strokeStyle = "rgba(85,78,68,0.34)"; g.lineWidth = 0.55;
+      g.beginPath(); g.moveTo(ca.x, ca.y); g.lineTo(cb.x, cb.y); g.stroke();
+    }
   }
 
   function paintBarStoolOn(g, ix, iy) {
     const c = geo.colors;
-    drawIsoShadowOn(g, ix, iy, 0.20, 0.11);
+    const cf = geo.craft;
+    drawIsoShadowOn(g, ix, iy, 0.24, 0.085);
+    drawIsoShadowOn(g, ix, iy, 0.17, 0.14);
     const legs = [[-0.12, -0.12], [0.12, -0.12], [-0.12, 0.12], [0.12, 0.12]];
-    g.strokeStyle = c.tableWood; g.lineWidth = 1.6;
+    g.strokeStyle = cf.barFrontShade; g.lineWidth = 1.65;
     g.beginPath();
     for (const [dx, dy] of legs) {
       const a = isoToWorld(ix + dx, iy + dy, 0), b = isoToWorld(ix + dx * 0.72, iy + dy * 0.72, 0.60);
@@ -2597,57 +3327,90 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     g.stroke();
     const fr = isoToWorld(ix, iy, 0.22);
-    g.strokeStyle = c.brass; g.lineWidth = 1.05;
+    g.strokeStyle = cf.brassTrim; g.lineWidth = 1.15;
     g.beginPath(); g.ellipse(fr.x, fr.y, 8, 4, 0, 0, Math.PI * 2); g.stroke();
-    drawIsoCylinderOn(g, ix, iy, 0.58, 0.19, 0.075, c.sofaMain, c.sofaShade, c.sofaDeep, hexAlpha(c.ink, 0.24));
+    drawIsoCylinderOn(g, ix, iy, 0.58, 0.195, 0.082, cf.sofaMain, cf.sofaShade, cf.sofaDeep, hexAlpha(c.ink, 0.30));
   }
 
   function paintBistroTableOn(g, bt) {
     const c = geo.colors;
+    const cf = geo.craft;
     const cx = bt.box.cx, cy = bt.box.cy;
-    drawIsoShadowOn(g, cx, cy, 0.44, 0.12);
-    drawIsoCylinderOn(g, cx, cy, 0, 0.08, 0.68, "#4c5464", "#3a404c", "#2a2f3a");
-    drawIsoCylinderOn(g, cx, cy, 0.66, 0.40, 0.075, c.terrazzoBase, c.terrazzoBorder, shadeHex(c.terrazzoBorder, -0.12), hexAlpha(c.ink, 0.24));
-    drawIsoCylinderOn(g, cx - 0.14, cy + 0.05, 0.735, 0.065, 0.09, "#fcfaf5", "#dfd7cb", "#cfc5b8");
-    drawIsoCylinderOn(g, cx + 0.12, cy - 0.04, 0.735, 0.055, 0.13, c.pillowB, shadeHex(c.pillowB, -0.15), shadeHex(c.pillowB, -0.26));
+    drawIsoShadowOn(g, cx, cy, 0.48, 0.085);
+    drawIsoShadowOn(g, cx, cy, 0.32, 0.145);
+    drawIsoCylinderOn(g, cx, cy, 0, 0.19, 0.035, "#3f4654", "#2e3440", "#1f242e");
+    drawIsoCylinderOn(g, cx, cy, 0.03, 0.065, 0.65, "#4c5464", "#3a404c", "#2a2f3a");
+    // Honed-quartz café tabletop w/ slim brass perimeter band
+    drawIsoCylinderOn(g, cx, cy, 0.66, 0.42, 0.075, cf.quartzTop, cf.brassTrim, shadeHex(cf.brassTrim, -0.18), hexAlpha(c.ink, 0.28));
+    // Ceramic latte cup on saucer
+    drawIsoCylinderOn(g, cx - 0.16, cy + 0.08, 0.736, 0.075, 0.014, "#f4f1ea", "#dcd6ca", "#c6bfb2");
+    drawIsoCylinderOn(g, cx - 0.16, cy + 0.08, 0.75, 0.052, 0.072, "#fcfaf5", "#e2dad0", "#ccc2b5", "rgba(70,60,50,0.24)");
+    const lt = isoToWorld(cx - 0.16, cy + 0.08, 0.824);
+    g.fillStyle = "#b07d52"; g.beginPath(); g.ellipse(lt.x, lt.y, 1.7, 0.9, 0, 0, Math.PI * 2); g.fill();
+    // Small pastry plate w/ golden mini croissant
+    drawIsoCylinderOn(g, cx + 0.02, cy + 0.18, 0.736, 0.082, 0.015, "#faf8f4", "#e0dad0", "#cbc4b8");
+    const cp = isoToWorld(cx + 0.02, cy + 0.18, 0.756);
+    g.fillStyle = "#d98e3b"; g.beginPath(); g.ellipse(cp.x, cp.y, 3.1, 1.7, -0.3, 0, Math.PI * 2); g.fill();
+    // Slim open laptop on far side of bistro table
+    drawIsoBoxOn(g, cx - 0.14, cy - 0.20, 0.736, 0.22, 0.16, 0.014, "#dce2eb", "#bfc7d4", "#a4aebe", "rgba(38,46,60,0.28)", 0.4);
+    const l0 = isoToWorld(cx - 0.13, cy - 0.19, 0.75), l1 = isoToWorld(cx + 0.07, cy - 0.19, 0.75);
+    const l2 = isoToWorld(cx + 0.07, cy - 0.23, 0.90), l3 = isoToWorld(cx - 0.13, cy - 0.23, 0.90);
+    drawPolyOn(g, [l0, l1, l2, l3], "#243248", "#bfc7d4", 0.85);
+    // Bud vase w/ delicate green sprig
+    drawIsoCylinderOn(g, cx + 0.16, cy - 0.06, 0.736, 0.048, 0.125, cf.sofaMain, cf.sofaShade, cf.sofaDeep, "rgba(45,55,68,0.24)");
+    const bp = isoToWorld(cx + 0.16, cy - 0.06, 0.865);
+    g.strokeStyle = "#4d7c54"; g.lineWidth = 0.95;
+    g.beginPath(); g.moveTo(bp.x, bp.y); g.lineTo(bp.x + 1.8, bp.y - 7.5); g.stroke();
+    g.fillStyle = "#6ca472"; g.beginPath(); g.ellipse(bp.x + 2.2, bp.y - 6.8, 2.5, 1.4, -0.4, 0, Math.PI * 2); g.fill();
   }
 
   function paintLoungePoufOn(g, p, idx) {
     const c = geo.colors;
-    drawIsoShadowOn(g, p.ix, p.iy, 0.26, 0.11);
-    const top = idx % 2 === 0 ? c.sofaMain : shadeHex(c.pillowB, 0.42);
-    const side = idx % 2 === 0 ? c.sofaShade : shadeHex(c.pillowB, 0.25);
-    drawIsoCylinderOn(g, p.ix, p.iy, 0, 0.23, 0.29, top, side, c.sofaDeep, hexAlpha(c.ink, 0.22));
+    const cf = geo.craft;
+    drawIsoShadowOn(g, p.ix, p.iy, 0.30, 0.085);
+    drawIsoShadowOn(g, p.ix, p.iy, 0.22, 0.14);
+    const baseCol = idx % 2 === 0 ? cf.pillows[1] : cf.sofaThrow;
+    drawIsoCylinderOn(g, p.ix, p.iy, 0, 0.235, 0.29, baseCol, shadeHex(baseCol, -0.11), shadeHex(baseCol, -0.23), hexAlpha(c.ink, 0.28));
+    // Tactile knit horizontal rib bands around pouf circumference
+    g.strokeStyle = "rgba(255, 250, 240, 0.26)"; g.lineWidth = 0.75;
+    for (const rz of [0.10, 0.19]) {
+      const rp = isoToWorld(p.ix, p.iy, rz);
+      g.beginPath(); g.ellipse(rp.x, rp.y, 10.6, 5.1, 0, 0, Math.PI); g.stroke();
+    }
+    const tp = isoToWorld(p.ix, p.iy, 0.292);
+    g.fillStyle = shadeHex(baseCol, -0.18);
+    g.beginPath(); g.arc(tp.x, tp.y, 1.5, 0, Math.PI * 2); g.fill();
   }
 
   function paintFloorLampStemOn(g) {
     const fl = geo.decor.floorLamp;
-    const c = geo.colors;
-    drawIsoShadowOn(g, fl.ix, fl.iy, 0.22, 0.12);
-    drawIsoCylinderOn(g, fl.ix, fl.iy, 0, 0.15, 0.05, c.brass, shadeHex(c.brass, -0.15), shadeHex(c.brass, -0.28));
-    const bot = isoToWorld(fl.ix, fl.iy, 0.05);
+    const cf = geo.craft;
+    drawIsoShadowOn(g, fl.ix, fl.iy, 0.26, 0.085);
+    drawIsoShadowOn(g, fl.ix, fl.iy, 0.18, 0.15);
+    drawIsoCylinderOn(g, fl.ix, fl.iy, 0, 0.155, 0.055, cf.brassTrim, shadeHex(cf.brassTrim, -0.15), shadeHex(cf.brassTrim, -0.28), "rgba(60,46,20,0.32)");
+    const bot = isoToWorld(fl.ix, fl.iy, 0.055);
     const top = isoToWorld(fl.ix, fl.iy, 2.08);
     const head = isoToWorld(fl.ix - 0.14, fl.iy + 0.16, 1.94);
-    g.strokeStyle = c.brass; g.lineWidth = 2.0;
+    g.strokeStyle = cf.brassTrim; g.lineWidth = 2.05;
     g.beginPath(); g.moveTo(bot.x, bot.y); g.lineTo(top.x, top.y); g.quadraticCurveTo(top.x - 10, top.y - 6, head.x, head.y); g.stroke();
   }
 
   function paintWhiteboardFrameOn(g) {
     const wb = geo.whiteboard;
     const gx = wb.x0, gy = wb.midY, w = wb.w;
-    drawIsoShadowOn(g, gx + w * 0.5, gy + 0.05, Math.min(0.75, w * 0.5), 0.10);
+    drawIsoShadowOn(g, gx + w * 0.5, gy + 0.05, Math.min(0.80, w * 0.54), 0.12);
     for (const sx of [gx + 0.06, gx + w - 0.06]) {
       const fA = isoToWorld(sx, gy - 0.18, 0.04), fB = isoToWorld(sx, gy + 0.20, 0.04);
-      g.strokeStyle = "#8a94a6"; g.lineWidth = 2.4; g.lineCap = "round";
+      g.strokeStyle = "#7a8496"; g.lineWidth = 2.5; g.lineCap = "round";
       g.beginPath(); g.moveTo(fA.x, fA.y); g.lineTo(fB.x, fB.y); g.stroke();
       const pBot = isoToWorld(sx, gy, 0.04), pTop = isoToWorld(sx, gy, 1.96);
-      g.strokeStyle = "#d9dee6"; g.lineWidth = 3.0;
+      g.strokeStyle = "#dce1e9"; g.lineWidth = 3.0;
       g.beginPath(); g.moveTo(pBot.x, pBot.y); g.lineTo(pTop.x, pTop.y); g.stroke();
-      g.strokeStyle = "#8a94a6"; g.lineWidth = 0.85; g.stroke();
+      g.strokeStyle = "#7a8496"; g.lineWidth = 0.85; g.stroke();
     }
     const tr0 = isoToWorld(gx + 0.12, gy + 0.04, 0.55);
     const tr1 = isoToWorld(gx + w - 0.12, gy + 0.04, 0.55);
-    g.strokeStyle = "#adb6c4"; g.lineWidth = 2.8;
+    g.strokeStyle = "#a2acb9"; g.lineWidth = 2.8;
     g.beginPath(); g.moveTo(tr0.x, tr0.y); g.lineTo(tr1.x, tr1.y); g.stroke();
     for (let mi = 0; mi < 3; mi++) {
       const u = 0.24 + mi * 0.14;
@@ -2660,33 +3423,167 @@ export function createOfficeEngine25D(canvas, options = {}) {
   function paintPlantPotOn(g, pl) {
     const { ix, iy, pot, scale = 1 } = pl;
     const potCol = POT_HEX[pot] || POT_HEX.ceramic_cream;
-    drawIsoShadowOn(g, ix, iy, 0.30 * scale, 0.13);
-    drawIsoCylinderOn(g, ix, iy, 0, 0.22 * scale, 0.40 * scale, potCol.top, potCol.left, potCol.right, "rgba(85,76,66,0.26)");
-    const soil = isoToWorld(ix, iy, 0.40 * scale);
-    g.fillStyle = "#5c4a3c";
-    g.beginPath(); g.ellipse(soil.x, soil.y, 11 * scale, 5.5 * scale, 0, 0, Math.PI * 2); g.fill();
+    // 2-tier grounded contact AO shadow
+    drawIsoShadowOn(g, ix, iy, 0.34 * scale, 0.09);
+    drawIsoShadowOn(g, ix, iy, 0.24 * scale, 0.16);
+
+    if (pot === "terracotta") {
+      // Ribbed terracotta planter w/ ceramic drip saucer & rolled upper rim
+      drawIsoCylinderOn(g, ix, iy, 0, 0.26 * scale, 0.055 * scale, potCol.left, potCol.right, shadeHex(potCol.right, -0.14), "rgba(85,45,28,0.32)");
+      drawIsoCylinderOn(g, ix, iy, 0.05 * scale, 0.215 * scale, 0.31 * scale, potCol.top, potCol.left, potCol.right, "rgba(85,45,28,0.30)");
+      g.strokeStyle = "rgba(92, 46, 26, 0.28)"; g.lineWidth = 0.72;
+      for (const rz of [0.14, 0.22, 0.30]) {
+        const rp = isoToWorld(ix, iy, rz * scale);
+        g.beginPath(); g.ellipse(rp.x, rp.y, 10.2 * scale, 4.9 * scale, 0, 0, Math.PI); g.stroke();
+      }
+      drawIsoCylinderOn(g, ix, iy, 0.35 * scale, 0.235 * scale, 0.065 * scale, shadeHex(potCol.top, 0.06), potCol.top, potCol.left, "rgba(85,45,28,0.32)");
+    } else if (pot === "matte_stone") {
+      // Woven seagrass / rattan basket planter w/ darker woven rim
+      drawIsoCylinderOn(g, ix, iy, 0, 0.225 * scale, 0.39 * scale, potCol.top, potCol.left, potCol.right, "rgba(76,60,38,0.34)");
+      g.strokeStyle = "rgba(78, 60, 36, 0.36)"; g.lineWidth = 0.78;
+      for (const rz of [0.09, 0.17, 0.25, 0.33]) {
+        const rp = isoToWorld(ix, iy, rz * scale);
+        g.beginPath(); g.ellipse(rp.x, rp.y, 10.6 * scale, 5.1 * scale, 0, 0, Math.PI); g.stroke();
+      }
+      // Subtle vertical basket stitch ticks
+      g.strokeStyle = "rgba(255, 244, 224, 0.26)"; g.lineWidth = 0.65;
+      for (let a = 0.25; a <= Math.PI - 0.25; a += 0.52) {
+        const bot = isoToWorld(ix, iy, 0.06 * scale);
+        const top = isoToWorld(ix, iy, 0.36 * scale);
+        const ox = Math.cos(a) * 9.8 * scale, oy = Math.sin(a) * 4.5 * scale;
+        g.beginPath(); g.moveTo(bot.x + ox, bot.y + oy); g.lineTo(top.x + ox, top.y + oy); g.stroke();
+      }
+    } else {
+      // Footed matte ceramic planter (`ceramic_cream` / `ceramic_sage`) on tiny walnut stand legs
+      g.strokeStyle = "#62462e"; g.lineWidth = 2.0 * scale; g.lineCap = "round";
+      for (const [dx, dy] of [[-0.14, 0.12], [0.14, 0.12], [0.12, -0.14]]) {
+        const a = isoToWorld(ix + dx * scale, iy + dy * scale, 0);
+        const b = isoToWorld(ix + dx * scale, iy + dy * scale, 0.10 * scale);
+        g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+      }
+      drawIsoCylinderOn(g, ix, iy, 0.08 * scale, 0.22 * scale, 0.33 * scale, potCol.top, potCol.left, potCol.right, "rgba(62,56,48,0.30)");
+      const rim = isoToWorld(ix, iy, 0.39 * scale);
+      g.strokeStyle = "rgba(255, 255, 255, 0.35)"; g.lineWidth = 0.7;
+      g.beginPath(); g.ellipse(rim.x, rim.y, 10.4 * scale, 4.9 * scale, 0, Math.PI, Math.PI * 2); g.stroke();
+    }
+
+    // Rich dark espresso potting soil + faint organic bark highlights
+    const soil = isoToWorld(ix, iy, 0.405 * scale);
+    g.fillStyle = "#3f3024";
+    g.beginPath(); g.ellipse(soil.x, soil.y, 10.2 * scale, 4.9 * scale, 0, 0, Math.PI * 2); g.fill();
+    g.fillStyle = "#5a4636";
+    g.beginPath();
+    g.arc(soil.x - 3.2 * scale, soil.y + 0.6 * scale, 1.3 * scale, 0, Math.PI * 2);
+    g.arc(soil.x + 3.5 * scale, soil.y - 0.5 * scale, 1.1 * scale, 0, Math.PI * 2);
+    g.fill();
   }
 
   function paintTrophyShelfBaseOn(g) {
     const ts = geo.trophyShelf;
     const c = geo.colors;
-    drawPolyOn(g, [isoToWorld(ts.x0 + 0.06, ts.y0 + 0.08), isoToWorld(ts.x1 + 0.10, ts.y0 + 0.08), isoToWorld(ts.x1 + 0.10, ts.y1 + 0.12), isoToWorld(ts.x0 + 0.06, ts.y1 + 0.12)], "rgba(38, 30, 22, 0.13)");
-    drawIsoBoxOn(g, ts.x0, ts.y0, 0, ts.w, ts.d, 0.56, c.tableWoodHi, c.tableWood, c.tableWoodDark, hexAlpha(c.ink, 0.28), 0.85);
-    // Brass uprights
-    g.strokeStyle = c.brass; g.lineWidth = 1.9;
-    for (const ux of [ts.x0 + 0.06, ts.x0 + ts.w * 0.5, ts.x1 - 0.06]) {
-      for (const uy of [ts.y0 + 0.05, ts.y1 - 0.05]) {
-        const a = isoToWorld(ux, uy, 0.56), b = isoToWorld(ux, uy, 1.82);
-        g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
-      }
+    const cf = geo.craft;
+    drawGroundedBoxShadowOn(g, ts.x0, ts.y0, ts.x1, ts.y1, 1.08);
+
+    // Lower Shaker cabinet console w/ recessed toe-kick, inset doors & matte-brass pulls
+    drawIsoBoxOn(g, ts.x0, ts.y0, 0, ts.w, ts.d, 0.56, c.tableWoodHi, cf.barFront, cf.barFrontShade, hexAlpha(c.ink, 0.32), 0.88);
+    drawPolyOn(g, [isoToWorld(ts.x0, ts.y1, 0), isoToWorld(ts.x1, ts.y1, 0), isoToWorld(ts.x1, ts.y1, 0.06), isoToWorld(ts.x0, ts.y1, 0.06)], "rgba(24, 16, 10, 0.32)");
+    const doorCnt = Math.max(2, Math.round(ts.w / 0.68));
+    const dw = (ts.w - 0.08) / doorCnt;
+    for (let di = 0; di < doorCnt; di++) {
+      const dx0 = ts.x0 + 0.04 + di * dw;
+      const dx1 = dx0 + dw - 0.03;
+      // Recessed Shaker door panel
+      drawPolyOn(
+        g,
+        [isoToWorld(dx0 + 0.06, ts.y1 + 0.005, 0.11), isoToWorld(dx1 - 0.06, ts.y1 + 0.005, 0.11), isoToWorld(dx1 - 0.06, ts.y1 + 0.005, 0.49), isoToWorld(dx0 + 0.06, ts.y1 + 0.005, 0.49)],
+        shadeHex(cf.barFront, -0.10),
+        hexAlpha(cf.barGroove, 0.52),
+        0.65,
+      );
+      // Tiny matte-brass knob pull
+      const kp = isoToWorld(di % 2 === 0 ? dx1 - 0.10 : dx0 + 0.10, ts.y1 + 0.012, 0.34);
+      g.fillStyle = cf.brassTrim;
+      g.beginPath(); g.arc(kp.x, kp.y, 1.55, 0, Math.PI * 2); g.fill();
     }
-    drawPolyOn(g, [isoToWorld(ts.x0 + 0.04, ts.y0 + 0.04, 0.56), isoToWorld(ts.x1 - 0.04, ts.y0 + 0.04, 0.56), isoToWorld(ts.x1 - 0.04, ts.y0 + 0.04, 1.82), isoToWorld(ts.x0 + 0.04, ts.y0 + 0.04, 1.82)], hexAlpha(c.wallPlaster, 0.72), hexAlpha(c.brass, 0.45), 0.85);
-    drawIsoBoxOn(g, ts.x0 + 0.02, ts.y0 + 0.02, 1.16, ts.w - 0.04, ts.d - 0.04, 0.06, c.deskHighlight, c.deskTop, c.deskEdge, hexAlpha(c.ink, 0.22), 0.7);
-    drawIsoBoxOn(g, ts.x0, ts.y0, 1.80, ts.w, ts.d, 0.065, c.deskHighlight, c.deskTop, c.deskEdge, hexAlpha(c.ink, 0.26), 0.8);
+
+    // Matte warm architectural back panel (clean flat finish — zero white glare streaks!)
+    drawPolyOn(
+      g,
+      [isoToWorld(ts.x0 + 0.03, ts.y0 + 0.03, 0.56), isoToWorld(ts.x1 - 0.03, ts.y0 + 0.03, 0.56), isoToWorld(ts.x1 - 0.03, ts.y0 + 0.03, 1.82), isoToWorld(ts.x0 + 0.03, ts.y0 + 0.03, 1.82)],
+      cf.shelfBack,
+      hexAlpha(c.ink, 0.20),
+      0.8,
+    );
+    // Soft underside shadow beneath middle & top shelves
+    for (const sz of [1.14, 1.78]) {
+      drawPolyOn(
+        g,
+        [isoToWorld(ts.x0 + 0.03, ts.y0 + 0.032, sz - 0.08), isoToWorld(ts.x1 - 0.03, ts.y0 + 0.032, sz - 0.08), isoToWorld(ts.x1 - 0.03, ts.y0 + 0.032, sz), isoToWorld(ts.x0 + 0.03, ts.y0 + 0.032, sz)],
+        "rgba(28, 24, 20, 0.12)",
+      );
+    }
+
+    // Slim brushed-brass uprights (back first, shelves, then front)
+    g.strokeStyle = shadeHex(cf.brassTrim, -0.10); g.lineWidth = 1.65;
+    for (const ux of [ts.x0 + 0.05, ts.x0 + ts.w * 0.5, ts.x1 - 0.05]) {
+      const a = isoToWorld(ux, ts.y0 + 0.04, 0.56), b = isoToWorld(ux, ts.y0 + 0.04, 1.82);
+      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+    }
+    // Middle & top oak shelves
+    drawIsoBoxOn(g, ts.x0 + 0.02, ts.y0 + 0.02, 1.15, ts.w - 0.04, ts.d - 0.04, 0.065, c.deskHighlight, c.deskTop, shadeHex(c.deskEdge, -0.08), hexAlpha(c.ink, 0.28), 0.72);
+    drawIsoBoxOn(g, ts.x0, ts.y0, 1.79, ts.w, ts.d, 0.072, c.deskHighlight, c.deskTop, shadeHex(c.deskEdge, -0.08), hexAlpha(c.ink, 0.30), 0.80);
+
+    // Subtle curated outer-margin bookends on lower shelf (strictly outside trophy pedestal centers!)
+    drawIsoBoxOn(g, ts.x0 + 0.07, ts.y0 + 0.08, 0.565, 0.055, 0.22, 0.26, cf.books[0], shadeHex(cf.books[0], -0.12), shadeHex(cf.books[0], -0.24), "rgba(30,28,26,0.24)", 0.4);
+    drawIsoBoxOn(g, ts.x0 + 0.13, ts.y0 + 0.09, 0.565, 0.05, 0.20, 0.22, cf.books[1], shadeHex(cf.books[1], -0.12), shadeHex(cf.books[1], -0.24), "rgba(30,28,26,0.24)", 0.4);
+    drawIsoCylinderOn(g, ts.x1 - 0.12, ts.y0 + 0.18, 0.565, 0.052, 0.18, "#e6dfd4", "#cfc6b8", "#b8ae9f", "rgba(60,54,46,0.24)");
+
+    // Curated TOP-SHELF styling (z = 1.862 — 100% clear of all 8 trophy pedestals below!)
+    const topZ = 1.862;
+    const midY = ts.y0 + ts.d * 0.48;
+    // Woven linen storage box (far left)
+    drawIsoBoxOn(g, ts.x0 + 0.09, ts.y0 + 0.08, topZ, Math.min(0.38, ts.w * 0.18), Math.max(0.22, ts.d - 0.16), 0.21, "#ebe5da", "#d8d0c2", "#c2b9a9", "rgba(65,58,48,0.28)", 0.55);
+    const lbP = isoToWorld(ts.x0 + 0.09 + Math.min(0.19, ts.w * 0.09), ts.y1 - 0.07, topZ + 0.11);
+    g.fillStyle = cf.brassTrim; g.fillRect(lbP.x - 2.6, lbP.y - 0.9, 5.2, 1.8);
+    // Leaning color-coordinated art books (left-center)
+    const bkStart = ts.x0 + ts.w * 0.28;
+    for (let bi = 0; bi < 4; bi++) {
+      const bcol = cf.books[bi % cf.books.length];
+      drawIsoBoxOn(g, bkStart + bi * 0.068, ts.y0 + 0.09, topZ, 0.056, 0.22, 0.25 + (bi % 2) * 0.07, bcol, shadeHex(bcol, -0.12), shadeHex(bcol, -0.24), "rgba(32,28,24,0.26)", 0.42);
+    }
+    // Pair of matte ceramic vases (center-right)
+    drawIsoCylinderOn(g, ts.x0 + ts.w * 0.56, midY, topZ, 0.075, 0.26, cf.sofaMain, cf.sofaShade, cf.sofaDeep, "rgba(40,48,58,0.26)");
+    drawIsoCylinderOn(g, ts.x0 + ts.w * 0.65, midY + 0.04, topZ, 0.058, 0.17, "#f0ebe1", "#dad2c4", "#c4bba9", "rgba(60,54,46,0.24)");
+    // Tiny retro rangefinder camera accent
+    const camX = ts.x0 + ts.w * 0.74;
+    drawIsoBoxOn(g, camX, midY - 0.05, topZ, 0.15, 0.09, 0.11, "#d8dde6", "#2b313c", "#1e232c", "rgba(18,22,30,0.34)", 0.45);
+    const lens = isoToWorld(camX + 0.075, midY + 0.045, topZ + 0.055);
+    g.fillStyle = "#526074"; g.strokeStyle = "#d8dde6"; g.lineWidth = 0.7;
+    g.beginPath(); g.arc(lens.x, lens.y, 2.2, 0, Math.PI * 2); g.fill(); g.stroke();
+    // Dainty trailing mini pothos cascading gently over outer right edge
+    drawTrailingPothosOn(g, ts.x1 - 0.14, midY, topZ, 26);
+
+    // Front brushed-brass uprights
+    g.strokeStyle = cf.brassTrim; g.lineWidth = 1.85;
+    for (const ux of [ts.x0 + 0.05, ts.x0 + ts.w * 0.5, ts.x1 - 0.05]) {
+      const a = isoToWorld(ux, ts.y1 - 0.04, 0.56), b = isoToWorld(ux, ts.y1 - 0.04, 1.82);
+      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+    }
+  }
+
+  function releaseStaticCaches() {
+    for (const sp of spriteCache.values()) {
+      releaseOffscreenCanvas(sp?.canvas);
+    }
+    spriteCache.clear();
+    releaseOffscreenCanvas(floorCache?.canvas);
+    floorCache = null;
+    releaseOffscreenCanvas(wallFrameCache?.canvas);
+    wallFrameCache = null;
   }
 
   function rebuildStaticCaches() {
-    spriteCache.clear();
+    releaseStaticCaches();
 
     // 1. Pre-bake Static Architectural Floor & Cutaway Plinth
     const fMinX = isoToWorld(0, ISO_ROWS, 0).x - 24;
@@ -2734,12 +3631,12 @@ export function createOfficeEngine25D(canvas, options = {}) {
       if (sp) spriteCache.set(key, sp);
     };
 
-    bakeBoxEntity("credenza", geo.espressoBar.credenza, 2.3, 24, 20, paintCredenzaOn);
-    bakeBoxEntity("island", geo.espressoBar.counter, 1.75, 24, 20, paintTerrazzoIslandOn);
-    bakeBoxEntity("sofa", geo.lounge.sofa, 1.15, 22, 16, paintModularSofaOn);
-    bakeBoxEntity("coffee_table", geo.lounge.coffeeTable, 0.85, 18, 14, paintCoffeeTableOn);
-    bakeBoxEntity("conf_table", geo.meetingRoom.table, 1.1, 34, 20, paintConfTableBaseOn);
-    bakeBoxEntity("trophy_shelf", geo.trophyShelf, 2.1, 22, 18, paintTrophyShelfBaseOn);
+    bakeBoxEntity("credenza", geo.espressoBar.credenza, 2.72, 28, 22, paintCredenzaOn);
+    bakeBoxEntity("island", geo.espressoBar.counter, 1.75, 42, 24, paintTerrazzoIslandOn);
+    bakeBoxEntity("sofa", geo.lounge.sofa, 1.15, 36, 20, paintModularSofaOn);
+    bakeBoxEntity("coffee_table", geo.lounge.coffeeTable, 0.85, 20, 16, paintCoffeeTableOn);
+    bakeBoxEntity("conf_table", geo.meetingRoom.table, 1.15, 34, 20, paintConfTableBaseOn);
+    bakeBoxEntity("trophy_shelf", geo.trophyShelf, 2.48, 30, 22, paintTrophyShelfBaseOn);
 
     // 4b. Pre-bake Bar Stools, Optional Bistro Table, Poufs, Floor Lamp Base & Whiteboard Frame
     const bakePointEntity = (key, ix, iy, zMax, padX, padTop, padBot, fn) => {
@@ -3285,11 +4182,20 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     let accDelay = 350;
     const timers = [];
+    const entry = { id: script.id || `enc:${nowMs}`, timers, remaining: script.lines.length };
+    const finishLine = () => {
+      entry.remaining--;
+      if (entry.remaining <= 0) {
+        const idx = activeScripts.indexOf(entry);
+        if (idx >= 0) activeScripts.splice(idx, 1);
+      }
+    };
     for (let i = 0; i < script.lines.length; i++) {
       const line = script.lines[i];
       accDelay += Math.max(0, Number(line.delayMs) || (i === 0 ? 300 : 2500));
       const tid = setTimeout(() => {
-        if (destroyed) return;
+        finishLine();
+        if (destroyed || paused) return;
         const speaker = actors.get(line.speakerId);
         if (!speaker || speaker.sleeping || speaker.activity === "talking_to_player") return;
         pushBubble({
@@ -3303,7 +4209,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       }, accDelay);
       timers.push(tid);
     }
-    activeScripts.push({ id: script.id || `enc:${nowMs}`, timers });
+    if (timers.length) activeScripts.push(entry);
   }
 
   function triggerBoardReactions(reactions) {
@@ -3311,6 +4217,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const nowMs = nowMsSafe();
     const phase = reactions.phase || "gather";
     const timers = [];
+    const entry = { id: reactions.id || `br:${nowMs}`, timers, remaining: 0 };
+    const finishReaction = () => {
+      entry.remaining--;
+      if (entry.remaining <= 0) {
+        const idx = activeScripts.indexOf(entry);
+        if (idx >= 0) activeScripts.splice(idx, 1);
+      }
+    };
 
     for (const item of reactions.items) {
       const actor = actors.get(item.employeeId);
@@ -3332,8 +4246,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
         );
       } else {
         const delay = Math.max(0, Number(item.delayMs) || 0);
+        entry.remaining++;
         const tid = setTimeout(() => {
-          if (destroyed) return;
+          finishReaction();
+          if (destroyed || paused) return;
           const a = actors.get(item.employeeId);
           if (!a || a.sleeping) return;
           if (item.picked) {
@@ -3354,7 +4270,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         timers.push(tid);
       }
     }
-    if (timers.length) activeScripts.push({ id: reactions.id || `br:${nowMs}`, timers });
+    if (timers.length) activeScripts.push(entry);
   }
 
   // ============================================================================
@@ -3988,8 +4904,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const skew = lit.sunSkew + drift * 0.2;
     const shimmer = isSparkle && !reducedMotion ? (0.94 + Math.sin(simTime * 1.9) * 0.08) : 1.0;
     ctx.save();
-    ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = clamp(lit.sunAlpha * (isSparkle ? 1.12 : 0.92) * shimmer, 0, 0.50);
+    ctx.globalCompositeOperation = "screen";
+    ctx.globalAlpha = clamp(lit.sunAlpha * (isSparkle ? 0.96 : 0.78) * shimmer, 0, 0.36);
 
     for (const w of geo.northWindows) {
       const bw = Math.min(3.4, (w.s1 - w.s0) * (isSparkle ? 0.78 : 0.72));
@@ -4134,7 +5050,34 @@ export function createOfficeEngine25D(canvas, options = {}) {
       ctx.restore();
     }
 
-    // Weather-aware drifting clouds
+    // Soft layered multi-lobe painterly drifting clouds (warm dusk crown + clean body + gentle shaded belly)
+    const drawPainterlyCloud = (cx, cy, rx, crownCol, bodyCol, bellyCol) => {
+      const h = rx * 0.24;
+      // Soft atmospheric under-belly shadow
+      ctx.fillStyle = bellyCol;
+      ctx.beginPath();
+      ctx.ellipse(cx + 2, cy + h * 0.36, rx * 0.88, h * 0.56, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx - rx * 0.36, cy + h * 0.30, rx * 0.44, h * 0.44, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + rx * 0.38, cy + h * 0.30, rx * 0.46, h * 0.44, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Main 5-lobe cloud silhouette
+      ctx.fillStyle = bodyCol;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + h * 0.08, rx * 0.86, h * 0.62, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx - rx * 0.42, cy + h * 0.12, rx * 0.42, h * 0.48, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + rx * 0.44, cy + h * 0.10, rx * 0.40, h * 0.46, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx - rx * 0.16, cy - h * 0.28, rx * 0.36, h * 0.64, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + rx * 0.19, cy - h * 0.22, rx * 0.34, h * 0.58, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Subtle top sunlit / dusk-lit rim crown
+      ctx.fillStyle = crownCol;
+      ctx.beginPath();
+      ctx.ellipse(cx - rx * 0.15, cy - h * 0.42, rx * 0.28, h * 0.36, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + rx * 0.18, cy - h * 0.34, rx * 0.24, h * 0.32, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx - rx * 0.40, cy - h * 0.04, rx * 0.24, h * 0.24, 0, 0, Math.PI * 2);
+      ctx.fill();
+    };
+
     const isHeavyCloud =
       weather === "cloudy" ||
       weather === "overcast_mist" ||
@@ -4142,77 +5085,83 @@ export function createOfficeEngine25D(canvas, options = {}) {
       weather === "rain" ||
       weather === "thunder" ||
       weather === "storm_fog";
+    const duskWarm = lit.duskFactor * (1 - lit.nightFactor);
     if (isHeavyCloud) {
       const isStorm = weather === "rain" || weather === "thunder";
       const isOutage = weather === "storm_fog";
-      const cloudAlpha = isStorm ? 0.52 : isOutage ? 0.44 : 0.58;
-      const colTop = isOutage
-        ? (lit.nightFactor > 0.5 ? `rgba(74, 70, 98, ${cloudAlpha})` : `rgba(176, 170, 200, ${cloudAlpha})`)
+      const baseA = isStorm ? 0.38 : isOutage ? 0.34 : 0.36;
+      const bodyCol = isOutage
+        ? (lit.nightFactor > 0.5 ? `rgba(74, 72, 102, ${baseA})` : `rgba(182, 178, 206, ${baseA})`)
         : isStorm
-          ? (lit.nightFactor > 0.5 ? `rgba(46, 60, 88, ${cloudAlpha})` : `rgba(128, 146, 172, ${cloudAlpha})`)
-          : (lit.nightFactor > 0.5 ? `rgba(62, 78, 108, ${cloudAlpha})` : `rgba(222, 230, 238, ${cloudAlpha})`);
-      const colBot = isOutage
-        ? `rgba(122, 116, 152, ${(cloudAlpha * 0.72).toFixed(2)})`
+          ? (lit.nightFactor > 0.5 ? `rgba(48, 62, 90, ${baseA})` : `rgba(136, 152, 178, ${baseA})`)
+          : (lit.nightFactor > 0.5
+            ? `rgba(68, 86, 118, ${baseA})`
+            : duskWarm > 0.25
+              ? `rgba(232, 202, 194, ${baseA})`
+              : `rgba(228, 236, 244, ${baseA})`);
+      const crownCol = isOutage
+        ? `rgba(216, 210, 236, ${(baseA * 0.55).toFixed(3)})`
         : isStorm
-          ? `rgba(82, 98, 126, ${(cloudAlpha * 0.82).toFixed(2)})`
-          : `rgba(178, 190, 204, ${(cloudAlpha * 0.68).toFixed(2)})`;
-      const speed = isStorm ? 0.011 : 0.005;
-      const count = 6;
-      for (let ci = 0; ci < count; ci++) {
-        const drift = reducedMotion ? 0 : simTime * speed * (1 + (ci % 2) * 0.25);
-        const u = ((ci * 0.21 + drift + (isNW ? 0.06 : 0.18)) % 1.24) - 0.12;
-        const cp = vistaPt(u, WALL_H * (0.72 + (ci % 3) * 0.09));
-        const rx = 50 + (ci % 3) * 14;
-        ctx.fillStyle = colBot;
-        ctx.beginPath();
-        ctx.ellipse(cp.x, cp.y + 4, rx, 12, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = colTop;
-        ctx.beginPath();
-        ctx.ellipse(cp.x, cp.y, rx * 0.92, 11, 0, 0, Math.PI * 2);
-        ctx.ellipse(cp.x + rx * 0.38, cp.y - 5, rx * 0.52, 9, 0, 0, Math.PI * 2);
-        ctx.ellipse(cp.x - rx * 0.34, cp.y - 4, rx * 0.46, 8, 0, 0, Math.PI * 2);
-        ctx.fill();
+          ? `rgba(176, 192, 216, ${(baseA * 0.48).toFixed(3)})`
+          : (lit.nightFactor > 0.5
+            ? `rgba(116, 140, 178, ${(baseA * 0.52).toFixed(3)})`
+            : duskWarm > 0.25
+              ? `rgba(255, 224, 198, ${(baseA * 0.72).toFixed(3)})`
+              : `rgba(252, 254, 255, ${(baseA * 0.68).toFixed(3)})`);
+      const bellyCol = isOutage
+        ? `rgba(118, 114, 148, ${(baseA * 0.42).toFixed(3)})`
+        : isStorm
+          ? `rgba(72, 88, 116, ${(baseA * 0.50).toFixed(3)})`
+          : (lit.nightFactor > 0.5
+            ? `rgba(36, 48, 76, ${(baseA * 0.45).toFixed(3)})`
+            : duskWarm > 0.25
+              ? `rgba(146, 134, 158, ${(baseA * 0.36).toFixed(3)})`
+              : `rgba(168, 182, 200, ${(baseA * 0.36).toFixed(3)})`);
+      const speed = isStorm ? 0.011 : 0.0055;
+      for (let ci = 0; ci < 5; ci++) {
+        const drift = reducedMotion ? 0 : simTime * speed * (0.9 + (ci % 3) * 0.16);
+        const u = ((ci * 0.25 + drift + (isNW ? 0.05 : 0.16)) % 1.32) - 0.16;
+        const cp = vistaPt(u, WALL_H * (0.71 + (ci % 3) * 0.085));
+        const rx = 44 + (ci % 3) * 13;
+        drawPainterlyCloud(cp.x, cp.y, rx, crownCol, bodyCol, bellyCol);
       }
     } else if (weather === "partly_cloudy" || weather === "snow") {
-      const count = weather === "partly_cloudy" ? 5 : 4;
-      const baseAlpha = weather === "snow" ? 0.48 : clamp(0.28 + lit.sunAlpha * 1.45, 0.26, 0.72);
-      const topCol = lit.nightFactor > 0.5
-        ? `rgba(96, 118, 156, ${(baseAlpha * 0.58).toFixed(3)})`
-        : `rgba(255, 253, 249, ${baseAlpha.toFixed(3)})`;
-      const shadeCol = lit.nightFactor > 0.5
-        ? `rgba(56, 72, 108, ${(baseAlpha * 0.50).toFixed(3)})`
-        : `rgba(186, 206, 228, ${(baseAlpha * 0.55).toFixed(3)})`;
+      const count = weather === "partly_cloudy" ? 4 : 4;
+      const baseA = weather === "snow" ? 0.38 : clamp(0.26 + lit.sunAlpha * 0.95, 0.24, 0.50);
+      const bodyCol = lit.nightFactor > 0.5
+        ? `rgba(92, 116, 154, ${(baseA * 0.56).toFixed(3)})`
+        : duskWarm > 0.25
+          ? `rgba(248, 214, 196, ${baseA.toFixed(3)})`
+          : `rgba(250, 252, 255, ${baseA.toFixed(3)})`;
+      const crownCol = lit.nightFactor > 0.5
+        ? `rgba(142, 168, 208, ${(baseA * 0.48).toFixed(3)})`
+        : duskWarm > 0.25
+          ? `rgba(255, 236, 212, ${(baseA * 0.78).toFixed(3)})`
+          : `rgba(255, 255, 255, ${(baseA * 0.80).toFixed(3)})`;
+      const bellyCol = lit.nightFactor > 0.5
+        ? `rgba(48, 66, 102, ${(baseA * 0.42).toFixed(3)})`
+        : duskWarm > 0.25
+          ? `rgba(170, 146, 166, ${(baseA * 0.36).toFixed(3)})`
+          : `rgba(176, 198, 222, ${(baseA * 0.36).toFixed(3)})`;
       for (let ci = 0; ci < count; ci++) {
-        const drift = reducedMotion ? 0 : simTime * (weather === "partly_cloudy" ? 0.013 : 0.006);
-        const u = ((ci * 0.24 + drift + (isNW ? 0.08 : 0.22)) % 1.22) - 0.11;
-        const cp = vistaPt(u, WALL_H * (0.71 + (ci % 3) * 0.09));
-        const rx = 44 + (ci % 2) * 12;
-        ctx.fillStyle = shadeCol;
-        ctx.beginPath();
-        ctx.ellipse(cp.x + 2, cp.y + 4, rx * 0.96, 10, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = topCol;
-        ctx.beginPath();
-        ctx.ellipse(cp.x, cp.y, rx, 11, 0, 0, Math.PI * 2);
-        ctx.ellipse(cp.x + 19, cp.y - 6, rx * 0.55, 9, 0, 0, Math.PI * 2);
-        ctx.ellipse(cp.x - 16, cp.y - 4, rx * 0.48, 8, 0, 0, Math.PI * 2);
-        ctx.fill();
+        const drift = reducedMotion ? 0 : simTime * (weather === "partly_cloudy" ? 0.012 : 0.006);
+        const u = ((ci * 0.29 + drift + (isNW ? 0.08 : 0.22)) % 1.28) - 0.14;
+        const cp = vistaPt(u, WALL_H * (0.72 + (ci % 3) * 0.08));
+        drawPainterlyCloud(cp.x, cp.y, 40 + (ci % 2) * 11, crownCol, bodyCol, bellyCol);
       }
     } else if (lit.sunAlpha > 0.06) {
-      const speed = weather === "breeze" ? 0.015 : weather === "sakura_wind" ? 0.009 : 0.004;
-      ctx.fillStyle = weather === "sakura_wind"
-        ? `rgba(255, 248, 250, ${clamp(lit.sunAlpha * 1.25, 0, 0.54).toFixed(3)})`
-        : `rgba(255, 253, 248, ${clamp(lit.sunAlpha * 1.32, 0, 0.58).toFixed(3)})`;
+      const speed = weather === "breeze" ? 0.014 : weather === "sakura_wind" ? 0.009 : 0.0045;
+      const baseA = clamp(lit.sunAlpha * 0.95, 0, 0.42);
+      const bodyCol = weather === "sakura_wind"
+        ? `rgba(255, 240, 246, ${baseA.toFixed(3)})`
+        : `rgba(254, 252, 248, ${baseA.toFixed(3)})`;
+      const crownCol = `rgba(255, 255, 255, ${(baseA * 0.75).toFixed(3)})`;
+      const bellyCol = `rgba(186, 206, 228, ${(baseA * 0.28).toFixed(3)})`;
       for (let ci = 0; ci < 3; ci++) {
         const drift = reducedMotion ? 0 : simTime * speed;
-        const u = ((ci * 0.34 + drift + (isNW ? 0.1 : 0.24)) % 1.16) - 0.08;
-        const cp = vistaPt(u, WALL_H * (0.76 + (ci % 2) * 0.09));
-        ctx.beginPath();
-        ctx.ellipse(cp.x, cp.y, 40, 10, 0, 0, Math.PI * 2);
-        ctx.ellipse(cp.x + 16, cp.y - 4, 24, 8, 0, 0, Math.PI * 2);
-        ctx.ellipse(cp.x - 14, cp.y - 3, 20, 7, 0, 0, Math.PI * 2);
-        ctx.fill();
+        const u = ((ci * 0.35 + drift + (isNW ? 0.10 : 0.24)) % 1.22) - 0.11;
+        const cp = vistaPt(u, WALL_H * (0.76 + (ci % 2) * 0.08));
+        drawPainterlyCloud(cp.x, cp.y, 38 + (ci % 2) * 8, crownCol, bodyCol, bellyCol);
       }
     }
 
@@ -4221,9 +5170,45 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (view === "ocean") {
       const seaTop = vistaPt(0, 1.85), seaEnd = vistaPt(1, 1.85);
       const seaBot0 = vistaPt(0, 0), seaBot1 = vistaPt(1, 0);
+      // Warm dusk-blended horizon water palette (harmonizes dusk 17:19 sunset with calm slate-teal ocean)
       mixRgbInPlace(scratchSeaFar, SEA_FAR_DAY, SEA_FAR_NIGHT, lit.nightFactor);
       mixRgbInPlace(scratchSeaNear, SEA_NEAR_DAY, SEA_NEAR_NIGHT, lit.nightFactor);
+      if (duskWarm > 0.05) {
+        scratchSeaFar[0] = lerp(scratchSeaFar[0], 176, duskWarm * 0.32);
+        scratchSeaFar[1] = lerp(scratchSeaFar[1], 162, duskWarm * 0.22);
+        scratchSeaFar[2] = lerp(scratchSeaFar[2], 180, duskWarm * 0.18);
+        scratchSeaNear[0] = lerp(scratchSeaNear[0], 68, duskWarm * 0.24);
+        scratchSeaNear[1] = lerp(scratchSeaNear[1], 108, duskWarm * 0.22);
+        scratchSeaNear[2] = lerp(scratchSeaNear[2], 146, duskWarm * 0.20);
+      }
       const seaKey = `${Math.round(scratchSeaFar[0])},${Math.round(scratchSeaFar[1])},${Math.round(scratchSeaFar[2])}|${Math.round(scratchSeaNear[0])},${Math.round(scratchSeaNear[1])},${Math.round(scratchSeaNear[2])}`;
+
+      // Misty layered distant coastal headlands sitting above the horizon line
+      const farLandCol = rgbStr(mixRgb(duskWarm > 0.25 ? [146, 152, 174] : [156, 188, 202], [32, 46, 74], lit.nightFactor), 0.40);
+      ctx.fillStyle = farLandCol;
+      ctx.beginPath();
+      const fA = vistaPt(isNW ? 0.38 : 0.48, 1.84), fB = vistaPt(isNW ? 0.94 : 0.96, 1.84);
+      const fP1 = vistaPt(isNW ? 0.58 : 0.66, 2.26), fP2 = vistaPt(isNW ? 0.78 : 0.84, 2.18);
+      ctx.moveTo(fA.x, fA.y); ctx.quadraticCurveTo(fP1.x, fP1.y, (fP1.x + fP2.x) * 0.5, (fP1.y + fP2.y) * 0.5 + 3); ctx.quadraticCurveTo(fP2.x, fP2.y, fB.x, fB.y); ctx.closePath(); ctx.fill();
+
+      const nearLandCol = rgbStr(mixRgb(duskWarm > 0.25 ? [116, 136, 156] : [126, 166, 182], [26, 40, 66], lit.nightFactor), 0.62);
+      ctx.fillStyle = nearLandCol;
+      ctx.beginPath();
+      const islA = vistaPt(0.05, 1.84), islB = vistaPt(0.42, 1.84), islPeak = vistaPt(0.22, 2.34);
+      ctx.moveTo(islA.x, islA.y); ctx.quadraticCurveTo(islPeak.x, islPeak.y, islB.x, islB.y); ctx.closePath(); ctx.fill();
+      // Tiny minimalist coastal white lighthouse on NE headland + gentle warm dusk/night beacon
+      if (!isNW) {
+        const lh = vistaPt(0.26, 2.09);
+        ctx.fillStyle = lit.nightFactor > 0.5 ? "#9fb2c8" : "#f4f6f8";
+        ctx.fillRect(lh.x - 1.5, lh.y - 9.5, 3.0, 9.5);
+        ctx.fillStyle = "#c95848";
+        ctx.fillRect(lh.x - 1.8, lh.y - 11.2, 3.6, 2.0);
+        if (lit.nightFactor > 0.15 || lit.duskFactor > 0.35) {
+          const pulse = reducedMotion ? 0.8 : 0.55 + 0.45 * Math.sin(simTime * 2.2);
+          ctx.fillStyle = `rgba(255, 224, 148, ${(0.72 * pulse).toFixed(2)})`;
+          ctx.beginPath(); ctx.arc(lh.x, lh.y - 10.2, 2.1, 0, Math.PI * 2); ctx.fill();
+        }
+      }
 
       ctx.save();
       ctx.beginPath();
@@ -4244,46 +5229,80 @@ export function createOfficeEngine25D(canvas, options = {}) {
       }
       ctx.restore();
 
-      // Distant headland
-      ctx.fillStyle = rgbStr(mixRgb([146, 184, 198], [32, 48, 78], lit.nightFactor), 0.55);
-      ctx.beginPath();
-      const islA = vistaPt(0.08, 1.85), islB = vistaPt(0.42, 1.85), islPeak = vistaPt(0.24, 2.38);
-      ctx.moveTo(islA.x, islA.y); ctx.quadraticCurveTo(islPeak.x, islPeak.y, islB.x, islB.y); ctx.closePath(); ctx.fill();
+      // Delicate atmospheric horizon mist seam softening sky-to-ocean transition
+      ctx.strokeStyle = lit.nightFactor > 0.5
+        ? "rgba(148, 178, 220, 0.24)"
+        : duskWarm > 0.25
+          ? "rgba(255, 218, 188, 0.42)"
+          : "rgba(244, 250, 255, 0.46)";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath(); ctx.moveTo(seaTop.x, seaTop.y); ctx.lineTo(seaEnd.x, seaEnd.y); ctx.stroke();
 
-      // Shimmer waves (single batched path!)
-      ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(220, 236, 255, 0.38)" : "rgba(255, 255, 255, 0.50)";
-      ctx.lineWidth = 1.4;
+      // Delicate 2-tier fine shimmering horizontal ocean wave hairlines (2 batched paths)
+      const waveRate = reducedMotion ? 0 : simTime * (weather === "breeze" ? 0.015 : 0.008);
+      ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(208, 228, 255, 0.26)" : duskWarm > 0.25 ? "rgba(255, 228, 198, 0.34)" : "rgba(255, 255, 255, 0.38)";
+      ctx.lineWidth = 0.85;
       ctx.beginPath();
-      for (let wi = 0; wi < 10; wi++) {
-        const u = ((wi * 0.17 + (reducedMotion ? 0 : simTime * (weather === "breeze" ? 0.015 : 0.008))) % 0.88) + 0.06;
-        const z = 0.65 + (wi % 4) * 0.28;
-        const a = vistaPt(u, z), b = vistaPt(u + 0.055, z);
+      for (let wi = 0; wi < 12; wi++) {
+        const u = ((wi * 0.145 + waveRate * (0.7 + (wi % 3) * 0.25)) % 0.88) + 0.06;
+        const z = 0.58 + (wi % 5) * 0.25;
+        const len = 0.032 + (wi % 3) * 0.014;
+        const a = vistaPt(u, z), b = vistaPt(u + len, z);
         ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
       }
       ctx.stroke();
 
-      // Tiny crisp white sailboats
+      // Crisp minimalist twin-sail sailboats w/ subtle inverted water reflection streaks
       const boatCount = isNW ? 2 : 3;
       for (let bi = 0; bi < boatCount; bi++) {
-        const drift = reducedMotion ? 0 : simTime * (0.0045 + bi * 0.0012);
-        const u = ((0.18 + bi * 0.30 + drift) % 0.86) + 0.07;
-        const bob = reducedMotion ? 0 : Math.sin(simTime * 2.0 + bi * 2.2) * 1.4;
-        const bp = vistaPt(u, 1.38 + (bi % 2) * 0.28);
-        ctx.fillStyle = lit.nightFactor > 0.5 ? "#94a3b8" : "#2e4866";
-        ctx.beginPath(); ctx.moveTo(bp.x - 8, bp.y + bob); ctx.lineTo(bp.x + 8, bp.y + bob); ctx.lineTo(bp.x + 5, bp.y + 3.2 + bob); ctx.lineTo(bp.x - 5, bp.y + 3.2 + bob); ctx.closePath(); ctx.fill();
-        ctx.fillStyle = lit.nightFactor > 0.5 ? "#dbeafe" : "#ffffff";
-        ctx.beginPath(); ctx.moveTo(bp.x, bp.y - 1 + bob); ctx.lineTo(bp.x, bp.y - 13 + bob); ctx.lineTo(bp.x + 7, bp.y - 1 + bob); ctx.closePath(); ctx.fill();
-        ctx.fillStyle = lit.nightFactor > 0.5 ? "#bfdbfe" : "#f1f5f9";
-        ctx.beginPath(); ctx.moveTo(bp.x - 1, bp.y - 1 + bob); ctx.lineTo(bp.x - 1, bp.y - 10 + bob); ctx.lineTo(bp.x - 6, bp.y - 1 + bob); ctx.closePath(); ctx.fill();
+        const drift = reducedMotion ? 0 : simTime * (0.0042 + bi * 0.0012);
+        const u = ((0.18 + bi * 0.30 + drift) % 0.84) + 0.08;
+        const bob = reducedMotion ? 0 : Math.sin(simTime * 1.9 + bi * 2.2) * 1.1;
+        const sc = bi % 2 === 0 ? 1.0 : 0.78;
+        const bp = vistaPt(u, 1.28 + (bi % 2) * 0.32);
+        const by = bp.y + bob;
+        // Soft water reflection streak beneath hull
+        ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(186, 212, 244, 0.20)" : "rgba(255, 250, 244, 0.28)";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(bp.x - 5.5 * sc, by + 4.4 * sc); ctx.lineTo(bp.x + 5.5 * sc, by + 4.4 * sc);
+        ctx.moveTo(bp.x - 3.6 * sc, by + 6.6 * sc); ctx.lineTo(bp.x + 3.2 * sc, by + 6.6 * sc);
+        ctx.moveTo(bp.x - 1.8 * sc, by + 8.8 * sc); ctx.lineTo(bp.x + 1.6 * sc, by + 8.8 * sc);
+        ctx.stroke();
+        // Slim mast
+        ctx.strokeStyle = lit.nightFactor > 0.5 ? "rgba(180,198,220,0.65)" : "rgba(42,64,88,0.60)";
+        ctx.lineWidth = 0.8;
+        ctx.beginPath(); ctx.moveTo(bp.x, by); ctx.lineTo(bp.x, by - 14.2 * sc); ctx.stroke();
+        // Mainsail & soft cream jib
+        ctx.fillStyle = lit.nightFactor > 0.5 ? "#cbdcf0" : duskWarm > 0.25 ? "#fff4e6" : "#ffffff";
+        ctx.beginPath(); ctx.moveTo(bp.x + 0.4, by - 1.2 * sc); ctx.lineTo(bp.x + 0.4, by - 13.5 * sc); ctx.lineTo(bp.x + 7.2 * sc, by - 1.2 * sc); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = lit.nightFactor > 0.5 ? "#9eb8d6" : duskWarm > 0.25 ? "#f0dfcc" : "#e8eff5";
+        ctx.beginPath(); ctx.moveTo(bp.x - 0.6, by - 1.2 * sc); ctx.lineTo(bp.x - 0.6, by - 10.2 * sc); ctx.lineTo(bp.x - 5.6 * sc, by - 1.2 * sc); ctx.closePath(); ctx.fill();
+        // Crisp dark navy/slate hull + tiny white waterline stripe
+        ctx.fillStyle = lit.nightFactor > 0.5 ? "#6c829e" : "#28415c";
+        ctx.beginPath(); ctx.moveTo(bp.x - 7.8 * sc, by); ctx.lineTo(bp.x + 7.8 * sc, by); ctx.lineTo(bp.x + 4.8 * sc, by + 2.8 * sc); ctx.lineTo(bp.x - 4.8 * sc, by + 2.8 * sc); ctx.closePath(); ctx.fill();
       }
     } else if (view === "bamboo") {
-      ctx.fillStyle = rgbStr(mixRgb([124, 152, 134], [32, 48, 56], lit.nightFactor), 0.36);
+      // Far soft misty mountain ridge + closer rolling hill
+      ctx.fillStyle = rgbStr(mixRgb([144, 168, 152], [28, 44, 54], lit.nightFactor), 0.24);
+      ctx.beginPath();
+      const fm0 = vistaPt(0, 0.3);
+      ctx.moveTo(fm0.x, fm0.y + 70);
+      for (let s = 0; s <= 10; s++) {
+        const u = s / 10;
+        const mp = vistaPt(u, 2.25 + Math.sin(u * 5.2 + (isNW ? 1.8 : 0.4)) * 0.45);
+        ctx.lineTo(mp.x, mp.y);
+      }
+      const fm1 = vistaPt(1, 0.3);
+      ctx.lineTo(fm1.x, fm1.y + 70); ctx.closePath(); ctx.fill();
+
+      ctx.fillStyle = rgbStr(mixRgb([118, 148, 128], [24, 42, 48], lit.nightFactor), 0.38);
       ctx.beginPath();
       const m0 = vistaPt(0, 0.3);
       ctx.moveTo(m0.x, m0.y + 70);
       for (let s = 0; s <= 10; s++) {
         const u = s / 10;
-        const mp = vistaPt(u, 1.75 + Math.sin(u * 6.5 + (isNW ? 0.4 : 2.2)) * 0.52);
+        const mp = vistaPt(u, 1.70 + Math.sin(u * 6.5 + (isNW ? 0.4 : 2.2)) * 0.48);
         ctx.lineTo(mp.x, mp.y);
       }
       const m1 = vistaPt(1, 0.3);
@@ -4297,10 +5316,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
         const bBot = vistaPt(u, 0.25);
         const bTop = vistaPt(u, WALL_H * (0.76 + (i % 3) * 0.08));
         const col = i % 2 === 0
-          ? rgbStr(mixRgb([92, 146, 98], [32, 58, 52], lit.nightFactor), 0.72)
-          : rgbStr(mixRgb([122, 168, 114], [42, 72, 62], lit.nightFactor), 0.62);
+          ? rgbStr(mixRgb([88, 142, 94], [30, 56, 50], lit.nightFactor), 0.72)
+          : rgbStr(mixRgb([118, 164, 110], [40, 70, 60], lit.nightFactor), 0.62);
         ctx.strokeStyle = col;
-        ctx.lineWidth = 2.6 + (i % 2) * 1.0;
+        ctx.lineWidth = 2.5 + (i % 2) * 0.9;
         ctx.beginPath();
         ctx.moveTo(bBot.x, bBot.y + 12);
         ctx.quadraticCurveTo(lerp(bBot.x, bTop.x, 0.5) + sway * 0.5, lerp(bBot.y, bTop.y, 0.5), bTop.x + sway, bTop.y);
@@ -4309,9 +5328,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
         for (let seg = 1; seg <= 3; seg++) {
           const t = seg * 0.26;
           const lx = lerp(bBot.x, bTop.x + sway, t), ly = lerp(bBot.y, bTop.y, t);
+          ctx.fillRect(lx - 2.0, ly - 0.5, 4.0, 1.0);
           ctx.beginPath();
-          ctx.ellipse(lx + 9, ly - 2, 10, 2.6, -0.35, 0, Math.PI * 2);
-          ctx.ellipse(lx - 8, ly - 4, 9, 2.4, 0.38, 0, Math.PI * 2);
+          ctx.ellipse(lx + 9, ly - 2, 10, 2.5, -0.35, 0, Math.PI * 2);
+          ctx.ellipse(lx - 8, ly - 4, 9, 2.3, 0.38, 0, Math.PI * 2);
           ctx.fill();
         }
       }
@@ -4325,14 +5345,23 @@ export function createOfficeEngine25D(canvas, options = {}) {
           ? mixRgb([124, 134, 152], [28, 38, 64], Math.max(0.35, lit.nightFactor))
           : mixRgb([144, 150, 166], [36, 48, 76], Math.max(0.35, lit.nightFactor));
         drawPolyOn(ctx, [vistaPt(u0, 0.25), vistaPt(u1, 0.25), vistaPt(u1, th), vistaPt(u0, th)], rgbStr(baseRgb, 0.80));
+        // Slim rooftop antenna + blinking red aviation beacon on tallest towers
+        if (i % 3 === 1) {
+          const at0 = vistaPt((u0 + u1) * 0.5, th), at1 = vistaPt((u0 + u1) * 0.5, th + 0.34);
+          ctx.strokeStyle = rgbStr(baseRgb, 0.72); ctx.lineWidth = 0.9;
+          ctx.beginPath(); ctx.moveTo(at0.x, at0.y); ctx.lineTo(at1.x, at1.y); ctx.stroke();
+          const blink = reducedMotion ? 0.7 : 0.35 + 0.65 * Math.max(0, Math.sin(simTime * 2.4 + i * 1.9));
+          ctx.fillStyle = `rgba(248, 113, 113, ${(0.82 * blink).toFixed(2)})`;
+          ctx.beginPath(); ctx.arc(at1.x, at1.y, 1.35, 0, Math.PI * 2); ctx.fill();
+        }
         const winGlow = Math.max(0.30, lit.bokehAlpha);
         for (let wy = 0.65; wy < th - 0.2; wy += 0.28) {
           for (let col = 0; col < 3; col++) {
             if (((i * 7 + Math.round(wy * 10) + col * 3) % 5) === 0) continue;
             const wp = vistaPt(lerp(u0, u1, 0.22 + col * 0.28), wy);
             ctx.fillStyle = (i + col) % 3 === 0
-              ? `rgba(162, 208, 255, ${(0.60 * winGlow).toFixed(2)})`
-              : `rgba(255, 220, 148, ${(0.76 * winGlow).toFixed(2)})`;
+              ? `rgba(162, 208, 255, ${(0.58 * winGlow).toFixed(2)})`
+              : `rgba(255, 218, 142, ${(0.72 * winGlow).toFixed(2)})`;
             ctx.fillRect(wp.x - 1.5, wp.y - 1.2, 3.0, 2.2);
           }
         }
@@ -4343,7 +5372,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       for (let i = 0; i < bCount; i++) {
         const u0 = i / bCount + 0.02, u1 = u0 + 0.088;
         const bh = 1.68 + ((i * 23 + (isNW ? 5 : 13)) % 10) * 0.13;
-        const col = rgbStr(mixRgb([176, 192, 208], [38, 54, 88], lit.nightFactor), lit.nightFactor > 0.45 ? 0.56 : 0.36);
+        const col = rgbStr(mixRgb([172, 188, 204], [38, 54, 88], lit.nightFactor), lit.nightFactor > 0.45 ? 0.56 : 0.38);
         drawPolyOn(ctx, [vistaPt(u0, 0.3), vistaPt(u1, 0.3), vistaPt(u1, bh), vistaPt(u0, bh)], col);
         if (lit.bokehAlpha > 0.14) {
           for (let wy = 0.78; wy < bh - 0.20; wy += 0.30) {
@@ -4351,8 +5380,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
               if (((i * 5 + Math.round(wy * 10) + wc * 3) % 4) === 0) continue;
               const wp = vistaPt(lerp(u0, u1, 0.30 + wc * 0.40), wy);
               ctx.fillStyle = (i + wc) % 4 === 0
-                ? `rgba(182, 218, 255, ${(lit.bokehAlpha * 0.56).toFixed(2)})`
-                : `rgba(255, 224, 152, ${(lit.bokehAlpha * 0.72).toFixed(2)})`;
+                ? `rgba(182, 218, 255, ${(lit.bokehAlpha * 0.54).toFixed(2)})`
+                : `rgba(255, 222, 148, ${(lit.bokehAlpha * 0.68).toFixed(2)})`;
               ctx.fillRect(wp.x - 1.8, wp.y - 1.1, 3.6, 2.2);
             }
           }
@@ -4388,11 +5417,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
         ctx.fillStyle = rgbStr(lit.treeB, 0.58);
         ctx.beginPath(); ctx.arc(base.x + 2 + sway * 1.15, base.y - r * 1.45, r * 0.80, 0, Math.PI * 2); ctx.fill();
         if (weather === "snow") {
-          // Soft winter snow cap glaze on exterior treetops
           ctx.fillStyle = lit.nightFactor > 0.5 ? "rgba(196, 214, 236, 0.28)" : "rgba(246, 250, 255, 0.52)";
           ctx.beginPath(); ctx.arc(base.x + 2 + sway * 1.18, base.y - r * 1.70, r * 0.52, Math.PI, 0); ctx.fill();
         } else if (weather === "sakura_wind") {
-          // Soft pink cherry-blossom crown accents on exterior trees
           ctx.fillStyle = lit.nightFactor > 0.5 ? "rgba(222, 166, 192, 0.34)" : "rgba(255, 206, 222, 0.54)";
           ctx.beginPath(); ctx.arc(base.x + 4 + sway * 1.18, base.y - r * 1.62, r * 0.56, 0, Math.PI * 2); ctx.fill();
         } else if (lit.sunAlpha > 0.05) {
@@ -4402,13 +5429,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
       }
     }
 
-    // Soft city evening/night bokeh lights outside windows
-    if (lit.bokehAlpha > 0.02) {
+    // Subtle crisp tiny bokeh reserved STRICTLY for evening/night `twilight_city` (loft) — NEVER over ocean/bamboo/park!
+    if (view === "twilight_city" && lit.bokehAlpha > 0.08) {
       for (const bk of bokehDots) {
-        const sp = vistaPt(bk.u, bk.v * WALL_H * 0.72);
+        const sp = vistaPt(bk.u, bk.v * WALL_H * 0.56);
         const glow = reducedMotion ? 0.85 : 0.65 + 0.35 * Math.sin(simTime * 1.6 + bk.phase);
-        ctx.fillStyle = rgbStr(bk.col, lit.bokehAlpha * 0.44 * glow);
-        ctx.beginPath(); ctx.arc(sp.x, sp.y, bk.r, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = rgbStr(bk.col, lit.bokehAlpha * 0.26 * glow);
+        ctx.beginPath(); ctx.arc(sp.x, sp.y, Math.max(1.6, bk.r * 0.45), 0, Math.PI * 2); ctx.fill();
       }
     }
 
@@ -4623,13 +5650,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const occupied = isDeskOccupied(desk);
     const { x0: gx, y0: gy, w, d } = desk;
 
-    // 2. Warm inner lamp bulb highlight at dusk/night
-    const glowStrength = lit.lampGlow * (occupied ? 1.0 : 0.45);
-    if (glowStrength > 0.1) {
+    // 2. Warm inner lamp bulb highlight at dusk/night/ink-dark
+    const glowStrength = Math.max(lit.lampGlow, cachedInkDark ? 0.85 : 0) * (occupied ? 1.0 : 0.60);
+    if (glowStrength > 0.12) {
       const lampHead = isoToWorld(gx + w * 0.14 + 0.14, gy + d * 0.26 + 0.10, 1.38);
-      ctx.fillStyle = `rgba(255, 238, 185, ${(0.85 * glowStrength).toFixed(3)})`;
+      ctx.fillStyle = `rgba(255, 240, 188, ${clamp(0.92 * glowStrength, 0, 0.92).toFixed(3)})`;
       ctx.beginPath();
-      ctx.ellipse(lampHead.x, lampHead.y + 0.8, 5.4, 2.2, -0.3, 0, Math.PI * 2);
+      ctx.ellipse(lampHead.x, lampHead.y + 0.8, 5.6, 2.4, -0.3, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -4714,49 +5741,66 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function drawGlassWallSegment(seg, h = 2.75) {
     const c = geo.colors;
+    const cf = geo.craft;
     const { ax: x0, ay: y0, bx: x1, by: y1, isDoorEdge } = seg;
     const p0 = isoToWorld(x0, y0, 0);
     const p1 = isoToWorld(x1, y1, 0);
     const p2 = isoToWorld(x1, y1, h);
     const p3 = isoToWorld(x0, y0, h);
 
-    // Translucent tinted glass pane
-    const glassFill = lit.nightFactor > 0.55 ? "rgba(130, 178, 245, 0.13)" : hexAlpha(c.glassTint, 0.26);
+    // Subtle translucent architectural low-iron glass tint
+    const glassFill = lit.nightFactor > 0.55 ? "rgba(130, 178, 245, 0.10)" : hexAlpha(c.glassTint, 0.16);
     drawPolyOn(ctx, [p0, p1, p2, p3], glassFill);
 
-    // Crisp diagonal glass reflections (2 specular streaks) + frosted mid privacy stripe
-    const sheenCol = lit.nightFactor > 0.55 ? "rgba(180, 215, 255, 0.09)" : "rgba(255, 255, 255, 0.28)";
-    const sA = { x: lerp(p3.x, p2.x, 0.16), y: lerp(p3.y, p2.y, 0.16) };
-    const sB = { x: lerp(p3.x, p2.x, 0.30), y: lerp(p3.y, p2.y, 0.30) };
-    const sC = { x: lerp(p0.x, p1.x, 0.58), y: lerp(p0.y, p1.y, 0.58) };
+    // Delicate diagonal specular sheen bands (refined, never harsh white stripes)
+    const sheenCol = lit.nightFactor > 0.55 ? "rgba(180, 215, 255, 0.055)" : "rgba(255, 255, 255, 0.115)";
+    const sA = { x: lerp(p3.x, p2.x, 0.18), y: lerp(p3.y, p2.y, 0.18) };
+    const sB = { x: lerp(p3.x, p2.x, 0.28), y: lerp(p3.y, p2.y, 0.28) };
+    const sC = { x: lerp(p0.x, p1.x, 0.54), y: lerp(p0.y, p1.y, 0.54) };
     const sD = { x: lerp(p0.x, p1.x, 0.44), y: lerp(p0.y, p1.y, 0.44) };
     drawPolyOn(ctx, [sA, sB, sC, sD], sheenCol);
 
-    const tA = { x: lerp(p3.x, p2.x, 0.38), y: lerp(p3.y, p2.y, 0.38) };
-    const tB = { x: lerp(p3.x, p2.x, 0.44), y: lerp(p3.y, p2.y, 0.44) };
-    const tC = { x: lerp(p0.x, p1.x, 0.72), y: lerp(p0.y, p1.y, 0.72) };
-    const tD = { x: lerp(p0.x, p1.x, 0.66), y: lerp(p0.y, p1.y, 0.66) };
-    drawPolyOn(ctx, [tA, tB, tC, tD], lit.nightFactor > 0.55 ? "rgba(180, 215, 255, 0.05)" : "rgba(255, 255, 255, 0.16)");
+    const tA = { x: lerp(p3.x, p2.x, 0.36), y: lerp(p3.y, p2.y, 0.36) };
+    const tB = { x: lerp(p3.x, p2.x, 0.41), y: lerp(p3.y, p2.y, 0.41) };
+    const tC = { x: lerp(p0.x, p1.x, 0.67), y: lerp(p0.y, p1.y, 0.67) };
+    const tD = { x: lerp(p0.x, p1.x, 0.62), y: lerp(p0.y, p1.y, 0.62) };
+    drawPolyOn(ctx, [tA, tB, tC, tD], lit.nightFactor > 0.55 ? "rgba(180, 215, 255, 0.032)" : "rgba(255, 255, 255, 0.065)");
 
-    drawPolyOn(ctx, [isoToWorld(x0, y0, 1.02), isoToWorld(x1, y1, 1.02), isoToWorld(x1, y1, 1.24), isoToWorld(x0, y0, 1.24)], "rgba(255, 255, 255, 0.15)");
+    // Mid-height architectural frosted acoustic privacy film band + crisp hairlines
+    const fr0 = isoToWorld(x0, y0, 1.00), fr1 = isoToWorld(x1, y1, 1.00);
+    const fr2 = isoToWorld(x1, y1, 1.28), fr3 = isoToWorld(x0, y0, 1.28);
+    drawPolyOn(ctx, [fr0, fr1, fr2, fr3], lit.nightFactor > 0.55 ? "rgba(196, 218, 248, 0.14)" : "rgba(248, 250, 252, 0.26)");
+    ctx.strokeStyle = lit.nightFactor > 0.55 ? "rgba(210, 228, 255, 0.22)" : "rgba(255, 255, 255, 0.44)";
+    ctx.lineWidth = 0.6;
+    ctx.beginPath(); ctx.moveTo(fr0.x, fr0.y); ctx.lineTo(fr1.x, fr1.y); ctx.moveTo(fr3.x, fr3.y); ctx.lineTo(fr2.x, fr2.y); ctx.stroke();
 
-    // Graphite aluminum perimeter channel
-    ctx.strokeStyle = lit.nightFactor > 0.55 ? "rgba(140, 172, 224, 0.55)" : hexAlpha(c.glassMullion, 0.74);
-    ctx.lineWidth = 1.55;
+    // Refined architectural aluminum perimeter channel (soft slate, less harsh than raw black 1px wireframe!)
+    ctx.strokeStyle = lit.nightFactor > 0.55 ? "rgba(148, 180, 228, 0.48)" : hexAlpha(shadeHex(c.glassMullion, 0.22), 0.54);
+    ctx.lineWidth = 1.2;
     ctx.beginPath();
     ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y);
     ctx.moveTo(p3.x, p3.y); ctx.lineTo(p2.x, p2.y);
     ctx.moveTo(p0.x, p0.y); ctx.lineTo(p3.x, p3.y);
     ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y);
     ctx.stroke();
+    // Subtle dark floor/header track anchor bar
+    ctx.strokeStyle = lit.nightFactor > 0.55 ? "rgba(128, 160, 210, 0.52)" : hexAlpha(c.glassMullion, 0.62);
+    ctx.lineWidth = 1.85;
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y);
+    ctx.moveTo(p3.x, p3.y); ctx.lineTo(p2.x, p2.y);
+    ctx.stroke();
 
-    // Matte-brass vertical sliding door pull handle on doorway edge
+    // Slim matte-brass vertical sliding door pull handle on doorway edge
     if (isDoorEdge) {
       const hA = isoToWorld(lerp(x0, x1, 0.88), lerp(y0, y1, 0.88), 0.90);
-      const hB = isoToWorld(lerp(x0, x1, 0.88), lerp(y0, y1, 0.88), 1.40);
-      ctx.strokeStyle = c.brass;
-      ctx.lineWidth = 2.6;
+      const hB = isoToWorld(lerp(x0, x1, 0.88), lerp(y0, y1, 0.88), 1.42);
+      ctx.strokeStyle = shadeHex(cf.brassTrim, -0.22);
+      ctx.lineWidth = 3.0;
       ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(hA.x + 0.5, hA.y + 0.5); ctx.lineTo(hB.x + 0.5, hB.y + 0.5); ctx.stroke();
+      ctx.strokeStyle = cf.brassTrim;
+      ctx.lineWidth = 2.0;
       ctx.beginPath(); ctx.moveTo(hA.x, hA.y); ctx.lineTo(hB.x, hB.y); ctx.stroke();
     }
   }
@@ -4765,21 +5809,44 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const sb = geo.meetingRoom.sprintBoard;
     const c = geo.colors;
     const isHov = hoveredHit?.kind === "zone" && hoveredHit.id === "sprint_board";
-    const w = 0.72;
-    const p0 = isoToWorld(sb.ix - w * 0.5, sb.iy, 1.02);
-    const p1 = isoToWorld(sb.ix + w * 0.5, sb.iy, 1.02);
-    const p2 = isoToWorld(sb.ix + w * 0.5, sb.iy, 1.88);
-    const p3 = isoToWorld(sb.ix - w * 0.5, sb.iy, 1.88);
-    drawPolyOn(ctx, [p0, p1, p2, p3], lit.nightFactor > 0.5 ? "rgba(28, 38, 62, 0.88)" : "rgba(252, 249, 242, 0.94)", isHov ? c.accent : c.glassMullion, isHov ? 2.0 : 1.3);
+    const isNight = lit.nightFactor > 0.5;
+    const w = 0.78;
+    const p0 = isoToWorld(sb.ix - w * 0.5, sb.iy, 1.00);
+    const p1 = isoToWorld(sb.ix + w * 0.5, sb.iy, 1.00);
+    const p2 = isoToWorld(sb.ix + w * 0.5, sb.iy, 1.90);
+    const p3 = isoToWorld(sb.ix - w * 0.5, sb.iy, 1.90);
+    drawPolyOn(ctx, [p0, p1, p2, p3], isNight ? "rgba(26, 36, 58, 0.92)" : "rgba(252, 250, 245, 0.96)", isHov ? c.accent : hexAlpha(c.glassMullion, 0.72), isHov ? 2.0 : 1.25);
     const ux = p1.x - p0.x, uy = p1.y - p0.y;
     const vx = p3.x - p0.x, vy = p3.y - p0.y;
     const q = (u, v) => ({ x: p0.x + ux * u + vx * v, y: p0.y + uy * u + vy * v });
+    // Accent header bar + subtle 3-column lane dividers
+    drawPolyOn(ctx, [q(0.02, 0.84), q(0.98, 0.84), q(0.98, 0.97), q(0.02, 0.97)], c.accent);
+    ctx.strokeStyle = isNight ? "rgba(180, 200, 232, 0.22)" : "rgba(60, 72, 92, 0.14)";
+    ctx.lineWidth = 0.6;
+    ctx.beginPath();
+    for (const cu of [0.35, 0.67]) {
+      const ca = q(cu, 0.08), cb = q(cu, 0.82);
+      ctx.moveTo(ca.x, ca.y); ctx.lineTo(cb.x, cb.y);
+    }
+    ctx.stroke();
+    // Crisp Kanban cards w/ top status accent stripe
     const cards = [
-      [0.12, 0.62, "#fde68a"], [0.42, 0.62, "#bfdbfe"], [0.72, 0.62, "#bbf7d0"],
-      [0.12, 0.30, "#fecaca"], [0.42, 0.30, "#ddd6fe"],
+      [0.08, 0.58, "#fef3c7", "#d97706"], [0.40, 0.58, "#dbeafe", "#2563eb"], [0.72, 0.58, "#dcfce7", "#16a34a"],
+      [0.08, 0.30, "#fee2e2", "#dc2626"], [0.40, 0.30, "#ede9fe", "#7c3aed"], [0.72, 0.30, "#dcfce7", "#16a34a"],
     ];
-    for (const [cu, cv, col] of cards) {
-      drawPolyOn(ctx, [q(cu, cv), q(cu + 0.18, cv), q(cu + 0.18, cv + 0.22), q(cu, cv + 0.22)], col);
+    for (const [cu, cv, bgCol, barCol] of cards) {
+      drawPolyOn(ctx, [q(cu, cv), q(cu + 0.21, cv), q(cu + 0.21, cv + 0.20), q(cu, cv + 0.20)], bgCol, "rgba(40,50,68,0.16)", 0.35);
+      drawPolyOn(ctx, [q(cu + 0.02, cv + 0.14), q(cu + 0.15, cv + 0.14), q(cu + 0.15, cv + 0.18), q(cu + 0.02, cv + 0.18)], barCol);
+    }
+    // Slim aluminum bottom marker tray + 3 colored markers
+    ctx.strokeStyle = isNight ? "#64748b" : "#94a3b8"; ctx.lineWidth = 2.2; ctx.lineCap = "round";
+    const tA = q(0.10, 0.00), tB = q(0.90, 0.00);
+    ctx.beginPath(); ctx.moveTo(tA.x, tA.y + 1.0); ctx.lineTo(tB.x, tB.y + 1.0); ctx.stroke();
+    const mCols = ["#ef4444", "#2563eb", "#10b981"];
+    for (let mi = 0; mi < 3; mi++) {
+      const mp = q(0.28 + mi * 0.14, 0.01);
+      ctx.fillStyle = mCols[mi];
+      ctx.fillRect(mp.x - 1.6, mp.y - 0.8, 3.4, 1.5);
     }
   }
 
@@ -4798,20 +5865,20 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const floatZ = topZ + 0.40 + (reducedMotion ? 0 : Math.sin(simTime * 2.1) * 0.065);
 
     ctx.save();
-    ctx.globalCompositeOperation = lit.nightFactor > 0.35 || lit.duskFactor > 0.4 ? "lighter" : "source-over";
+    ctx.globalCompositeOperation = lit.nightFactor > 0.35 || lit.duskFactor > 0.4 ? "screen" : "source-over";
 
     // Soft translucent projection cone (solid soft tint, zero createLinearGradient!)
     drawPolyOn(
       ctx,
       [isoToWorld(cx - 0.30, cy + 0.14, topZ), isoToWorld(cx + 0.30, cy - 0.14, topZ), isoToWorld(cx + 0.66, cy - 0.34, floatZ), isoToWorld(cx - 0.66, cy + 0.34, floatZ)],
-      `rgba(68, 140, 255, ${(0.12 * boost).toFixed(3)})`,
+      `rgba(68, 140, 255, ${Math.min(0.16, 0.095 * boost).toFixed(3)})`,
     );
 
     const h0 = isoToWorld(cx - 0.62, cy - 0.42, floatZ);
     const h1 = isoToWorld(cx + 0.62, cy - 0.42, floatZ);
     const h2 = isoToWorld(cx + 0.62, cy + 0.42, floatZ);
     const h3 = isoToWorld(cx - 0.62, cy + 0.42, floatZ);
-    drawPolyOn(ctx, [h0, h1, h2, h3], `rgba(56, 130, 246, ${(0.14 * boost).toFixed(3)})`, `rgba(96, 168, 255, ${(0.56 * boost).toFixed(3)})`, 1.1);
+    drawPolyOn(ctx, [h0, h1, h2, h3], `rgba(56, 130, 246, ${Math.min(0.18, 0.115 * boost).toFixed(3)})`, `rgba(96, 168, 255, ${Math.min(0.62, 0.48 * boost).toFixed(3)})`, 1.1);
 
     const territories = [
       { dx: -0.30, dy: -0.16, col: "#3b82f6" },
@@ -4943,9 +6010,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const fl = geo.decor.floorLamp;
     const c = geo.colors;
     const head = isoToWorld(fl.ix - 0.14, fl.iy + 0.16, 1.94);
-    ctx.fillStyle = lit.lampGlow > 0.35 ? "#fff4cf" : "#f7f3ea";
+    const shadeLit = lit.lampGlow > 0.35 || cachedInkDark;
+    ctx.fillStyle = shadeLit ? "#fff2c2" : "#f7f3ea";
     ctx.strokeStyle = c.brass; ctx.lineWidth = 0.9;
     ctx.beginPath(); ctx.arc(head.x, head.y + 4, 7.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    if (shadeLit) {
+      ctx.fillStyle = "#fffef4";
+      ctx.beginPath(); ctx.arc(head.x - 1.8, head.y + 2.2, 3.0, 0, Math.PI * 2); ctx.fill();
+    }
   }
 
   function drawFrostedWhiteboard() {
@@ -5113,6 +6185,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
     // Blit pre-baked 2x foliage sprite with smooth weather-reactive shear sway (1 drawImage, ZERO bezier re-stroking!)
     const base = isoToWorld(ix, iy, 0.42 * scale);
     const sp = spriteCache.get(`plant_foliage:${pl.kind}:${pl.scale}`);
+    if (sp && !isWorldBoxVisible(base.x + sp.ox, base.y + sp.oy, base.x + sp.ox + sp.w, base.y + sp.oy + sp.h, 24)) {
+      return;
+    }
     let shear = 0;
     if (!reducedMotion) {
       const w = townState.weather;
@@ -5145,7 +6220,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     ctx.lineWidth = 2.4; ctx.lineCap = "round";
     ctx.beginPath(); ctx.moveTo(railA.x, railA.y); ctx.lineTo(railB.x, railB.y); ctx.stroke();
 
-    const warmLit = lit.pendantGlow > 0.35;
+    const warmLit = lit.pendantGlow > 0.35 || cachedInkDark;
     for (const l of pends) {
       const top = isoToWorld(l.ix, l.iy, 3.82);
       const globe = isoToWorld(l.ix, l.iy, 2.78);
@@ -5164,94 +6239,151 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
   }
 
-  // Dedicated Post-Shadow Additive Emissive Light Pass — 100% Pre-baked Stamps (ZERO Gradients!)
+  function smoothRamp(e0, e1, x) {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  }
+
+  function computeLampEmissiveScale() {
+    if (cachedInkDark) return 1.0;
+    const hr = ((Number(townState.townHour) || 0) % 24 + 24) % 24;
+    // Smooth dusk/dawn envelope: 0 at noon (12:00 sun), ~0.50-0.56 at 17:19, ~0.82-0.86 at 18:21, 1.0 by 19:35..05:15
+    const duskRamp = smoothRamp(15.15, 19.55, hr);
+    const dawnRamp = 1 - smoothRamp(5.2, 8.0, hr);
+    const solarDark = Math.max(duskRamp, dawnRamp, lit.nightFactor);
+    // Gentle daytime boost strictly for overcast/rainy skies (0 on sunny noon where darkOverlayA <= 0.02!)
+    const overcastLift = smoothRamp(0.030, 0.11, lit.darkOverlayA - solarDark * 0.14) * 0.32;
+    // Slight cloudy/rainy bump during twilight ramp
+    const duskWeatherBump = solarDark > 0.05 && solarDark < 0.98
+      ? clamp((lit.pendantGlow - (0.55 + 0.35 * solarDark)) * 0.24, 0, 0.07)
+      : 0;
+    return clamp(Math.max(solarDark + duskWeatherBump, overcastLift), 0, 1);
+  }
+
+  function drawEmissivePinpoint(x, y, r, alpha) {
+    if (alpha <= 0.01 || !isWorldBoxVisible(x - r, y - r, x + r, y + r)) return;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = "#fff2c2";
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Dedicated Post-Shadow Warm Emissive Light Pass — 100% Pre-baked Stamps + Crisp Pinpoint Cores (ZERO Gradients!)
+  // Uses `screen` blending with peak-1.0 warm tungsten-gold stamps (no double-attenuation!) so lamps shine clearly
+  // from dusk through night without darkening pale surfaces or blowing out to additive `#ffffff`.
   function drawEmissiveLightPass() {
     if (!stamps.glowWarm) return;
-    ctx.save();
-    ctx.globalCompositeOperation = "lighter";
+    const emissiveScale = computeLampEmissiveScale();
+    if (emissiveScale <= 0.002) return;
 
-    // 0. Cozy Warm Interior Lift (keeps characters, oak flooring & furniture clearly legible at evening/night/snow/rain!)
-    if (lit.interiorWarmLift > 0.03 && stamps.glowAmbientWarm) {
-      const lift = clamp(lit.interiorWarmLift, 0, 1);
-      const roomA = isoToWorld(ISO_COLS * 0.46, ISO_ROWS * 0.52, 0.45);
-      ctx.globalAlpha = 0.17 * lift;
-      ctx.drawImage(stamps.glowAmbientWarm, roomA.x - 420, roomA.y - 210, 840, 420);
-      const roomB = isoToWorld(geo.espressoBar.counter.cx, geo.lounge.rug.cy, 0.65);
-      ctx.globalAlpha = 0.12 * lift;
-      ctx.drawImage(stamps.glowAmbientWarm, roomB.x - 280, roomB.y - 150, 560, 300);
+    ctx.save();
+    ctx.globalCompositeOperation = "screen";
+
+    // 0. Subtle Cozy Warm Interior Lift (keeps lamp pools high-contrast while warming evening/night shadows)
+    if (stamps.glowAmbientWarm) {
+      const lift = clamp(Math.max(lit.interiorWarmLift, cachedInkDark ? 0.55 : 0), 0, 1) * emissiveScale;
+      if (lift > 0.015) {
+        const roomA = isoToWorld(ISO_COLS * 0.46, ISO_ROWS * 0.52, 0.45);
+        ctx.globalAlpha = clamp(0.052 * lift, 0, 0.055);
+        drawStampCulled(stamps.glowAmbientWarm, roomA.x - 420, roomA.y - 210, 840, 420);
+        const roomB = isoToWorld(geo.espressoBar.counter.cx, geo.lounge.rug.cy, 0.65);
+        ctx.globalAlpha = clamp(0.036 * lift, 0, 0.040);
+        drawStampCulled(stamps.glowAmbientWarm, roomB.x - 280, roomB.y - 150, 560, 300);
+      }
     }
 
-    // 1. Rich Golden Brass Pendant Cones + Counter Glow Pools + Opal Halos
-    if (lit.pendantGlow > 0.05) {
-      for (const l of geo.espressoBar.pendants) {
+    // 1. Coffee-Bar Brass Pendant Volumetric Cones, Counter Pools, Opal Halos & Filament Pinpoints
+    // Overlap-compensated so 3 adjacent pendants merge into a lush cozy golden pool without washing out Bots/ink!
+    const pends = geo.espressoBar.pendants;
+    if (pends && pends.length) {
+      const pendOverlap = pends.length >= 3 ? 0.70 : pends.length === 2 ? 0.84 : 1.0;
+      const coneAlpha = clamp(0.45 * pendOverlap * emissiveScale, 0, 0.45);
+      const poolAlpha = clamp(0.44 * pendOverlap * emissiveScale, 0, 0.44);
+      const haloAlpha = clamp(0.44 * emissiveScale, 0, 0.44);
+      const coreAlpha = clamp(0.68 * emissiveScale, 0, 0.68);
+      for (const l of pends) {
         const globe = isoToWorld(l.ix, l.iy, 2.78);
         const counterHit = isoToWorld(l.ix, l.iy, 1.0);
-        if (stamps.coneWarm) {
-          ctx.globalAlpha = clamp(0.52 * lit.pendantGlow, 0, 1);
-          const ch = Math.max(28, counterHit.y + 26 - (globe.y + 4));
-          ctx.drawImage(stamps.coneWarm, globe.x - 64, globe.y + 4, 128, ch);
+        if (stamps.coneWarm && coneAlpha > 0.005) {
+          ctx.globalAlpha = coneAlpha;
+          const ch = Math.max(28, counterHit.y + 24 - (globe.y + 4));
+          drawStampCulled(stamps.coneWarm, globe.x - 58, globe.y + 4, 116, ch);
         }
-        ctx.globalAlpha = clamp(0.44 * lit.pendantGlow, 0, 1);
-        ctx.drawImage(stamps.glowWarm, counterHit.x - 72, counterHit.y - 28, 144, 72);
-        ctx.globalAlpha = clamp(0.68 * lit.pendantGlow, 0, 1);
-        ctx.drawImage(stamps.glowWarm, globe.x - 33, globe.y - 33, 66, 66);
+        if (poolAlpha > 0.005) {
+          ctx.globalAlpha = poolAlpha;
+          drawStampCulled(stamps.glowWarm, counterHit.x - 66, counterHit.y - 27, 132, 64);
+        }
+        if (haloAlpha > 0.005) {
+          ctx.globalAlpha = haloAlpha;
+          drawStampCulled(stamps.glowWarm, globe.x - 31, globe.y - 31, 62, 62);
+        }
+        drawEmissivePinpoint(globe.x, globe.y, 5.4, coreAlpha);
       }
     }
 
-    // 2. Active Desk Lamp Warm Pools & Bulb Halos + Crisp Soft Monitor Bounce
-    if (lit.lampGlow > 0.05 || lit.screenGlow > 0.08) {
-      for (const desk of geo.desks) {
-        const occupied = isDeskOccupied(desk);
-        const lampStrength = lit.lampGlow * (occupied ? 1.0 : 0.54);
-        if (lampStrength > 0.05) {
-          const pool = isoToWorld(desk.x0 + desk.w * 0.22, desk.y0 + desk.d * 0.56, 0.85);
-          ctx.globalAlpha = clamp(0.44 * lampStrength, 0, 1);
-          ctx.drawImage(stamps.glowWarm, pool.x - 56, pool.y - 28, 112, 56);
-          const bulb = isoToWorld(desk.x0 + desk.w * 0.14 + 0.14, desk.y0 + desk.d * 0.26 + 0.10, 1.38);
-          ctx.globalAlpha = clamp(0.36 * lampStrength, 0, 1);
-          ctx.drawImage(stamps.glowWarm, bulb.x - 20, bulb.y - 20, 40, 40);
-        }
-        if (lit.screenGlow > 0.10 && stamps.glowBlue) {
-          const sc = isoToWorld(desk.x0 + desk.w * 0.52, desk.y0 + desk.d * 0.52, 1.0);
-          const rad = occupied ? 40 : 25;
-          ctx.globalAlpha = clamp(lit.screenGlow * (occupied ? 0.34 : 0.16), 0, 1);
-          ctx.drawImage(stamps.glowBlue, sc.x - rad, sc.y - rad * 0.54, rad * 2, rad * 1.08);
-        }
+    // 2. Workstation Desk Lamp Warm Pools, Bulb Halos, Filament Pinpoints & Soft Monitor Bounce
+    for (const desk of geo.desks) {
+      const occupied = isDeskOccupied(desk);
+      const lampStrength = emissiveScale * (occupied ? 1.0 : 0.60);
+      if (lampStrength > 0.01) {
+        const pool = isoToWorld(desk.x0 + desk.w * 0.22, desk.y0 + desk.d * 0.56, 0.85);
+        ctx.globalAlpha = clamp(0.41 * lampStrength, 0, 0.41);
+        drawStampCulled(stamps.glowWarm, pool.x - 58, pool.y - 29, 116, 58);
+
+        const bulb = isoToWorld(desk.x0 + desk.w * 0.14 + 0.14, desk.y0 + desk.d * 0.26 + 0.10, 1.38);
+        ctx.globalAlpha = clamp(0.40 * lampStrength, 0, 0.40);
+        drawStampCulled(stamps.glowWarm, bulb.x - 20, bulb.y - 20, 40, 40);
+        drawEmissivePinpoint(bulb.x, bulb.y + 0.8, 4.2, clamp(0.64 * lampStrength, 0, 0.64));
+      }
+      if (lit.screenGlow > 0.10 && stamps.glowBlue) {
+        const sc = isoToWorld(desk.x0 + desk.w * 0.52, desk.y0 + desk.d * 0.52, 1.0);
+        const rad = occupied ? 36 : 23;
+        ctx.globalAlpha = clamp(lit.screenGlow * emissiveScale * (occupied ? 0.22 : 0.11), 0, 0.22);
+        drawStampCulled(stamps.glowBlue, sc.x - rad, sc.y - rad * 0.54, rad * 2, rad * 1.08);
       }
     }
 
-    // 3. Arched Lounge Floor Lamp Halo + Cozy Downward Rug Pool
-    if (lit.lampGlow > 0.10) {
+    // 3. Arched Lounge Floor Lamp Shade Aura, Opal Pinpoint & Downward Rug Pool
+    {
       const fl = geo.decor.floorLamp;
-      const fp = isoToWorld(fl.ix - 0.14, fl.iy + 0.16, 1.82);
-      ctx.globalAlpha = clamp(0.44 * lit.lampGlow, 0, 1);
-      ctx.drawImage(stamps.glowWarm, fp.x - 62, fp.y - 62, 124, 124);
+      const head = isoToWorld(fl.ix - 0.14, fl.iy + 0.16, 1.94);
+      const shadeX = head.x;
+      const shadeY = head.y + 4;
+      ctx.globalAlpha = clamp(0.32 * emissiveScale, 0, 0.32);
+      drawStampCulled(stamps.glowWarm, shadeX - 58, shadeY - 58, 116, 116);
       const rugPool = isoToWorld(fl.ix - 0.18, fl.iy + 0.34, 0.18);
-      ctx.globalAlpha = clamp(0.32 * lit.lampGlow, 0, 1);
-      ctx.drawImage(stamps.glowWarm, rugPool.x - 84, rugPool.y - 42, 168, 84);
+      ctx.globalAlpha = clamp(0.43 * emissiveScale, 0, 0.43);
+      drawStampCulled(stamps.glowWarm, rugPool.x - 84, rugPool.y - 42, 168, 84);
+      drawEmissivePinpoint(shadeX, shadeY, 6.2, clamp(0.68 * emissiveScale, 0, 0.68));
     }
 
-    // 4. Holographic Strategy Map, Whiteboard & Trophy Shelf Night Auras
-    if (lit.holoBoost > 0.90) {
-      const k = clamp(lit.holoBoost - 0.70, 0, 1);
-      if (stamps.glowBlue) {
-        const tb = geo.meetingRoom.table;
-        const holoC = isoToWorld(tb.cx, tb.cy, 1.32);
-        ctx.globalAlpha = clamp(0.34 * k, 0, 1);
-        ctx.drawImage(stamps.glowBlue, holoC.x - 74, holoC.y - 42, 148, 84);
-      }
-      if (stamps.glowViolet) {
-        const wb = geo.whiteboard;
-        const wbC = isoToWorld(wb.cx, wb.midY, 1.24);
-        ctx.globalAlpha = clamp(0.28 * k, 0, 1);
-        ctx.drawImage(stamps.glowViolet, wbC.x - 52, wbC.y - 52, 104, 104);
-      }
+    // 4. Trophy Shelf Warm Display Strip, Holographic Strategy Map & Whiteboard Soft Auras
+    {
       const ts = geo.trophyShelf;
       const tsC = isoToWorld(ts.cx, ts.cy, 1.22);
-      ctx.globalAlpha = clamp(0.28 * k, 0, 1);
-      ctx.drawImage(stamps.glowWarm, tsC.x - 50, tsC.y - 28, 100, 56);
+      ctx.globalAlpha = clamp(0.30 * emissiveScale, 0, 0.30);
+      drawStampCulled(stamps.glowWarm, tsC.x - 56, tsC.y - 30, 112, 60);
+
+      const holoK = clamp(Math.max(lit.holoBoost - 0.72, cachedInkDark ? 0.50 : 0.32), 0, 0.72) * emissiveScale;
+      if (holoK > 0.015) {
+        if (stamps.glowBlue) {
+          const tb = geo.meetingRoom.table;
+          const holoC = isoToWorld(tb.cx, tb.cy, 1.32);
+          ctx.globalAlpha = clamp(0.30 * holoK, 0, 0.24);
+          drawStampCulled(stamps.glowBlue, holoC.x - 72, holoC.y - 40, 144, 80);
+        }
+        if (stamps.glowViolet) {
+          const wb = geo.whiteboard;
+          const wbC = isoToWorld(wb.cx, wb.midY, 1.24);
+          ctx.globalAlpha = clamp(0.26 * holoK, 0, 0.20);
+          drawStampCulled(stamps.glowViolet, wbC.x - 50, wbC.y - 50, 100, 100);
+        }
+      }
     }
 
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
     ctx.restore();
   }
 
@@ -5948,9 +7080,16 @@ export function createOfficeEngine25D(canvas, options = {}) {
       if (topoState[i] === 0) visit(i);
     }
 
-    // Step C: Dispatch zero-closure draws in exact topological order
+    // Step C: Dispatch zero-closure draws in exact topological order (with generous world-AABB viewport culling)
+    const halfTileW = TILE_W * 0.5;
+    const halfTileH = TILE_H * 0.5;
     for (let i = 0; i < outLen; i++) {
       const item = entityPool[topoOut[i]];
+      const wx0 = (item.x0 - item.y1) * halfTileW - 64;
+      const wx1 = (item.x1 - item.y0) * halfTileW + 64;
+      const wy0 = (item.x0 + item.y0) * halfTileH - 148;
+      const wy1 = (item.x1 + item.y1) * halfTileH + 48;
+      if (wx1 < visMinX || wx0 > visMaxX || wy1 < visMinY || wy0 > visMaxY) continue;
       switch (item.kind) {
         case EK_DESK: drawWorkstation(item.ref); break;
         case EK_SWIVEL_CHAIR: drawSwivelChairAt(item.ref.seatIx, item.ref.seatIy, chairAngles.get(item.ref.id) || 0, false, false); break;
@@ -6003,16 +7142,18 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   function drawWorldParticles() {
     const isStormFog = townState.weather === "storm_fog";
-    const fogStamp = isStormFog ? stamps.stormMistVeil : stamps.mistVeil;
+    let fogStamp;
     for (let i = 0; i < MAX_PARTICLES; i++) {
       const base = i * PARTICLE_STRIDE;
       const maxLife = particles[base + 5];
       if (maxLife <= 0) continue;
       const x = particles[base];
       const y = particles[base + 1];
+      const size = particles[base + 6];
+      const pad = size * 3 + 12;
+      if (x + pad < visMinX || x - pad > visMaxX || y + pad < visMinY || y - pad > visMaxY) continue;
       const t = particles[base + 4] / maxLife;
       const alpha = t < 0.15 ? t / 0.15 : t > 0.75 ? (1 - t) / 0.25 : 1;
-      const size = particles[base + 6];
       const kind = particles[base + 7];
 
       if (kind === PK_PETAL) {
@@ -6027,6 +7168,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
         ctx.fillStyle = `rgba(250, 253, 255, ${(alpha * 0.78).toFixed(2)})`;
         ctx.beginPath(); ctx.arc(x, y, size, 0, Math.PI * 2); ctx.fill();
       } else if (kind === PK_FOG) {
+        if (fogStamp === undefined) {
+          fogStamp = isStormFog ? stamps.stormMistVeil : stamps.mistVeil;
+        }
         if (fogStamp) {
           ctx.save();
           ctx.globalAlpha = alpha * (isStormFog ? 0.26 : 0.18);
@@ -6358,7 +7502,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     trophyScreenHits.length = 0;
 
+    const invScale = cam.scale > 0 ? 1 / cam.scale : 1;
+    visMinX = -cam.x * invScale;
+    visMaxX = (canvasCssW - cam.x) * invScale;
+    visMinY = -cam.y * invScale;
+    visMaxY = (canvasCssH - cam.y) * invScale;
+
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
     drawStudioBackdrop();
 
     ctx.save();
@@ -6661,8 +7813,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (!a) return;
     const wp = isoToWorld(a.ix, a.iy, 0.55);
     const base = computeOverviewScale();
-    const targetScale = stripMode ? cam.scale : clamp(Math.max(cam.scale, base * 1.48), 0.72, 1.95);
-    camera.flyTo(wp.x, wp.y, targetScale, { duration: 340 });
+    const maxFly = Math.max(2.35, cameraScaleMax * 0.92);
+    const targetScale = stripMode ? cam.scale : clamp(Math.max(cam.scale, base * 1.36), 0.85, maxFly);
+    camera.flyTo(wp.x, wp.y, targetScale, {
+      duration: 340,
+      minScale: cameraScaleMin,
+      maxScale: cameraScaleMax,
+    });
   }
 
   function flyToZone(zoneId) {
@@ -6671,8 +7828,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const ip = floorGridToIso(z.centerX, z.centerY, ISO_COLS, ISO_ROWS);
     const wp = isoToWorld(ip.ix, ip.iy, 0.45);
     const base = computeOverviewScale();
-    const targetScale = stripMode ? cam.scale : clamp(base * 1.46, 0.70, 1.90);
-    camera.flyTo(wp.x, wp.y, targetScale, { duration: 340 });
+    const maxFly = Math.max(2.25, cameraScaleMax * 0.88);
+    const targetScale = stripMode ? cam.scale : clamp(base * 1.32, 0.82, maxFly);
+    camera.flyTo(wp.x, wp.y, targetScale, {
+      duration: 340,
+      minScale: cameraScaleMin,
+      maxScale: cameraScaleMax,
+    });
   }
 
   function flyToPreset(presetId) {
@@ -6688,8 +7850,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const ip = floorGridToIso(preset.gx, preset.gy, ISO_COLS, ISO_ROWS);
     const wp = isoToWorld(ip.ix, ip.iy, 0.45);
     const base = computeOverviewScale();
-    const targetScale = clamp(base * (preset.zoom || 1.45), 0.65, 2.05);
-    camera.flyTo(wp.x, wp.y, targetScale, { duration: 360 });
+    const zoomFactor = preset.zoom ? Math.max(1.15, preset.zoom * 0.9) : 1.32;
+    const maxFly = Math.max(2.35, cameraScaleMax * 0.92);
+    const targetScale = clamp(base * zoomFactor, 0.78, maxFly);
+    camera.flyTo(wp.x, wp.y, targetScale, {
+      duration: 360,
+      minScale: cameraScaleMin,
+      maxScale: cameraScaleMax,
+    });
   }
 
   function resetCamera(animate = false) {
@@ -6699,9 +7867,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (vw < 20 || vh < 20) return;
 
     if (stripMode) {
-      const scale = clamp(vh / 245, 0.58, 1.28);
-      applyCameraScaleLimits(scale * 0.85, Math.max(1.85, scale * 1.65));
-      camera.flyTo(WORLD_BOUNDS.centerX, WORLD_BOUNDS.centerY + 14, scale, {
+      const scale = clamp(vh / 205, 0.66, 1.48);
+      applyCameraScaleLimits(scale * 0.78, Math.max(2.0, scale * 1.75));
+      camera.flyTo(DIORAMA_BOUNDS.centerX, WORLD_BOUNDS.centerY + 14, scale, {
         instant: !animate,
         duration: 280,
         minScale: cameraScaleMin,
@@ -6710,9 +7878,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
       return;
     }
 
-    const fitScale = computeOverviewScale();
-    applyCameraScaleLimits(Math.min(0.42, fitScale * 0.78), 2.35);
-    camera.flyTo(WORLD_BOUNDS.centerX, WORLD_BOUNDS.centerY + 8, fitScale, {
+    const fitScale = computeOverviewScale(rect);
+    applyCameraScaleLimits(Math.min(0.42, fitScale * 0.58), Math.max(2.6, fitScale * 2.1));
+    camera.flyTo(DIORAMA_BOUNDS.centerX, DIORAMA_BOUNDS.centerY - 10, fitScale, {
       instant: !animate,
       duration: 320,
       minScale: cameraScaleMin,
@@ -6815,18 +7983,23 @@ export function createOfficeEngine25D(canvas, options = {}) {
   // ============================================================================
 
   function resize() {
-    const rect = typeof canvas.getBoundingClientRect === "function"
+    const hasRectFn = typeof canvas.getBoundingClientRect === "function";
+    const rect = hasRectFn
       ? canvas.getBoundingClientRect()
       : { width: canvas.width || 1280, height: canvas.height || 720 };
-    const w = Math.max(1, Math.round(rect.width || canvas.clientWidth || canvas.width || 1280));
-    const h = Math.max(1, Math.round(rect.height || canvas.clientHeight || canvas.height || 720));
+    const measuredW = rect.width || canvas.clientWidth || (hasRectFn ? 0 : (canvas.width || 1280));
+    const measuredH = rect.height || canvas.clientHeight || (hasRectFn ? 0 : (canvas.height || 720));
+    const layoutReady = measuredW >= 20 && measuredH >= 20;
+    const w = Math.max(1, Math.round(measuredW || canvas.width || 1280));
+    const h = Math.max(1, Math.round(measuredH || canvas.height || 720));
     const nextDpr = Math.min(2, (typeof window !== "undefined" && window.devicePixelRatio) || 1);
-    const firstResize = canvasCssW === 0 || canvasCssH === 0;
+    const needsInitialCamera = canvasCssW === 0 || canvasCssH === 0 || (!hasMeasuredLayout && layoutReady && stripUserInteractedAt === 0);
     const prevW = canvasCssW;
     const prevH = canvasCssH;
 
     canvasCssW = w;
     canvasCssH = h;
+    if (layoutReady) hasMeasuredLayout = true;
     dpr = nextDpr;
 
     const targetW = Math.round(w * dpr);
@@ -6837,7 +8010,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     camera.measureViewportRect();
 
-    if (firstResize) {
+    if (needsInitialCamera) {
       resetCamera(false);
     } else if (prevW > 0 && prevH > 0) {
       cam.x += (w - prevW) * 0.5;
@@ -6928,12 +8101,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
     anchors?.clear();
     actors.clear();
     bubblesByActor.clear();
-    spriteCache.clear();
+    releaseStaticCaches();
     residentAnchorById.clear();
     textWidthCache.clear();
     bubbleWrapCache.clear();
-    floorCache = null;
-    wallFrameCache = null;
   }
 
   // ============================================================================
