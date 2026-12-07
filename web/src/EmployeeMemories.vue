@@ -250,7 +250,7 @@ const filtered = computed(() => {
     if (tab.value === "pending" && !["draft", "conflict"].includes(status)) return false;
     if (tab.value === "archived" && status !== "archived") return false;
     if (!q) return true;
-    return [m.claim, m.text, m.kind, m.scope, m.scene, m.evidence, ...(m.tags || [])].filter(Boolean).join(" ").toLowerCase().includes(q);
+    return [m.claim, m.text, m.kind, m.scope, m.scene, m.evidence, m.audit?.reason, m.audit?.matchedRule, ...(m.tags || [])].filter(Boolean).join(" ").toLowerCase().includes(q);
   });
 });
 const ranked = ref(null);
@@ -404,12 +404,17 @@ function pct(v) { return Math.round((Number(v) || 0) * 100); }
             <p>{{ m.claim || m.text }}</p>
             <div class="meta">
               <span>{{ statusLabel[m.status || 'active'] }}</span>
+              <span v-if="m.status === 'archived' && m.audit?.autoCleaned" class="auto-cleaned-badge">自动清理</span>
               <span>{{ m.scene || 'any' }} · {{ m.scope || 'global' }}</span>
               <span v-for="t in (m.tags || [])" :key="t" class="tag">#{{ t }}</span>
               <span title="可信度">可信 {{ pct(m.confidence) }}%</span>
               <span title="有用度">有用 {{ pct(m.usefulness) }}%</span>
               <span v-if="m.pinned">已钉选</span>
               <span v-if="m.lastUsedAt || m.usedAt">用过</span>
+            </div>
+            <div v-if="m.status === 'archived' && m.audit?.autoCleaned && (m.audit.reason || m.audit.matchedRule)" class="audit-note">
+              <span v-if="m.audit.reason">清理原因：{{ m.audit.reason }}</span>
+              <span v-if="m.audit.matchedRule" class="audit-rule">命中规则：{{ m.audit.matchedRule }}</span>
             </div>
           </div>
           <div v-if="canManage" class="row-actions">
@@ -465,6 +470,9 @@ function pct(v) { return Math.round((Number(v) || 0) * 100); }
 .body p { margin: 0; line-height: 1.55; overflow-wrap: anywhere; }
 .meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; color: var(--muted); font-size: 11px; }
 .meta .tag { padding: 0 6px; border-radius: 4px; background: var(--accent-softer); color: var(--accent-text); }
+.meta .auto-cleaned-badge { padding: 0 6px; border-radius: 4px; border: 1px solid var(--warn-border); background: var(--warn-soft); color: var(--warn); font-weight: 500; }
+.audit-note { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; color: var(--text-2); font-size: 11.5px; line-height: 1.45; }
+.audit-rule { color: var(--muted); }
 .row-actions { display: flex; flex: none; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
 @media (max-width: 900px) {
   .memory-form { grid-template-columns: 1fr 1fr; }

@@ -1129,7 +1129,8 @@ export default defineEventHandler(async (event) => {
         if (!await employee.manageable(user)) check(a.action === "list" || a.action === "memory_search" || (a.action === "add" && a.kind === "todo"), 403, "只有热心市民的管理者可以修改记忆和凭据");
         // Same owner-only rule as the vault page: managing an employee does not open its vault.
         if (typeof a.action === "string" && a.action.startsWith("vault_")) check(await canConfigureEmployee(employee, user), 403, "只有创建者可以使用适用于这位热心市民的密码本条目");
-        const result = await employee.execute("", a);
+        if (a.action === "memory_audit") check(await canConfigureEmployee(employee, user), 403, "只有创建者可以触发记忆审计");
+        const result = await employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id });
         return result.secret ? JSON.parse(result.secret) : result.value;
       }
       check(false, 404, "Employee route not found");
@@ -1138,7 +1139,9 @@ export default defineEventHandler(async (event) => {
       setHeader(event, "Cache-Control", "no-store");
       if (method === "GET") return { workPrinciples: await getWorkPrinciples(store, user.id) };
       check(method === "POST", 405, "GET or POST required");
-      return { workPrinciples: await setWorkPrinciples(store, user.id, a.workPrinciples) };
+      const workPrinciples = await setWorkPrinciples(store, user.id, a.workPrinciples);
+      engine.memoryAuditor.scheduleOwnerAudit(user.id, { principlesChanged: true });
+      return { workPrinciples };
     }
     if (path[0] === "me" && path[1] === "workspace") {
       setHeader(event, "Cache-Control", "no-store");
@@ -1625,7 +1628,7 @@ export default defineEventHandler(async (event) => {
       }
       if (path[1] === "transcript")
         return await engine.employee.transcript(a.threadId);
-      const out = await engine.employee.execute("", a);
+      const out = await engine.employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id });
       return out.secret ? JSON.parse(out.secret) : out.value;
     }
     if (path[0] === "chrome") {

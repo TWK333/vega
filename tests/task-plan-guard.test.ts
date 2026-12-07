@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { Store } from "../server/core/store";
 import { Employee, type EmployeeRuntime } from "../server/core/employee";
 import { Vault } from "../server/core/vault";
+import { Tools } from "../server/core/tools";
+import type { MemoryRecord } from "../server/core/memory";
+import type { MemoryAuditor } from "../server/core/memory-audit";
 
 async function fixture() {
   const store = await Store.open(":memory:");
@@ -697,5 +700,691 @@ test("outline_unmet 后执行了新实质工具获得新证据时，允许重新
     });
     assert.equal(res.value.status, undefined, "new substantive tool result clears no-progress lock and allows self-propulsion");
     assert.equal((await employee.state()).tasks[0].completion, delivery.text);
+  } finally { employee.close(); await store.close(); }
+});
+
+function mockEngineForTools(store: Store, employee: Employee) {
+  return {
+    store,
+    vault: new Vault(store),
+    mcpFor: async () => ({}),
+    employeeFor: async () => employee,
+    handoffs: { commandSide: async () => undefined },
+    redactors: new Map(),
+    localAgents: { active: () => undefined, list: () => [] },
+  } as any;
+}
+
+test("全量覆写基线计划立刻告警，getActivePlanSummary 与 compress 折叠回执均保留生效计划", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    const work = await store.newSession({ cwd: process.cwd(), scene: "lightweight", employeeId: employee.employeeId, taskId: id });
+    await employee.update((state) => {
+      const t = employee.task(state, id);
+      t.status = "running";
+      t.workSession = work.id;
+    });
+    employee.busy.set(id, { computer: false, session: work.id });
+
+    await employee.execute(id, {
+      action: "progress",
+      text: "初始化 3 步基线计划",
+      plan: [
+        { content: "核对上游仓库与基线分支", status: "completed" },
+        { content: "完成核心实现与单测", status: "in_progress" },
+        { content: "回归测试并提交交付", status: "pending" },
+      ],
+    });
+
+    const overwrite = await employee.execute(id, {
+      action: "progress",
+      text: "误以为未建计划并整份覆盖",
+      plan: [
+        { content: "重新规划全新步骤甲", status: "in_progress" },
+        { content: "重新规划全新步骤乙", status: "pending" },
+      ],
+    });
+    assert.match(String(overwrite.value.next || ""), /覆盖了原任务已登记的全部 3 条基线步骤/);
+    assert.equal(employee.task(await employee.state(), id).outlineReviewRequired, true);
+
+    const summary = await employee.getActivePlanSummary(id);
+    assert(summary, "getActivePlanSummary should return formatted plan");
+    assert(summary.includes("[当前生效任务计划"));
+    assert(summary.includes("基线步骤=3"));
+    assert(summary.includes("已偏离原基线"));
+    assert(summary.includes("1. [in_progress] 重新规划全新步骤甲"));
+
+    // Append atomic tool units (same structure as acp.test.ts) so m00003-m00006 compresses cleanly.
+    await store.append(work.id, { role: "user", text: "原始任务说明" });
+    for (let n = 0; n < 5; n++) {
+      await store.append(work.id, {
+        role: "assistant",
+        calls: [{ id: `cmp-c${n}`, name: "read", arguments: { path: `file-${n}.ts` } }],
+      });
+      await store.append(work.id, {
+        role: "tool",
+        callId: `cmp-c${n}`,
+        name: "read",
+        text: (`阶段 ${n} 排查输出内容，包含仓库配置与日志详情。\n`).repeat(40),
+      });
+      await store.append(work.id, { role: "assistant", text: `阶段 ${n} 结论摘要` });
+    }
+    await store.append(work.id, { role: "user", text: "继续推进剩余步骤" });
+
+    const tools = await Tools.create(
+      mockEngineForTools(store, employee),
+      work,
+      { model: "", provider: {}, contextMode: "acp" },
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(typeof tools.offersPhaseTools, "boolean");
+    assert.equal(tools.offersPhaseTools, true);
+
+    const compressed = await tools.execute(
+      {
+        id: "cmp-1",
+        name: "compress",
+        arguments: {
+          ranges: [
+            {
+              startRef: "m00003",
+              endRef: "m00006",
+              summary: "已合并阶段一与阶段二的仓库配置、依赖核对以及构建日志定位排查记录，保留关键结论以备后续核验。",
+            },
+          ],
+        },
+      },
+      {} as any,
+    );
+    assert(!compressed.error, JSON.stringify(compressed.value));
+    assert(String(compressed.text || "").includes("[当前生效任务计划"), compressed.text);
+    assert(String(compressed.text || "").includes("重新规划全新步骤甲"), compressed.text);
+  } finally { employee.close(); await store.close(); }
+});
+
+test("运行时高危 Git 门禁拦截未授权操作，按精确指纹审批放行（拒绝搭车/二次复用），驳回时不取消任务并污染相关记忆", async () => {
+  const { store, employee, id } = await fixture();
+  const scheduled: Array<{ employeeId: string; opts?: any }> = [];
+  employee.setMemoryAuditor({
+    scheduleEmployeeAudit: (employeeId: string, opts?: any) => { scheduled.push({ employeeId, opts }); },
+    auditEmployeeNow: async () => ({ audited: 0, archived: 0, drafted: 0, kept: 0, skipped: 0 }),
+    needsAudit: () => false,
+  } as unknown as MemoryAuditor);
+  try {
+    const work = await store.newSession({ cwd: process.cwd(), scene: "coding", employeeId: employee.employeeId, taskId: id });
+    const phaseChild = await store.newSession({
+      cwd: process.cwd(),
+      scene: "coding",
+      employeeId: employee.employeeId,
+      taskId: id,
+      phaseParent: work.id,
+      phaseRole: "code_agent",
+    });
+
+    const now = Date.now();
+    await employee.update((state) => {
+      const t = employee.task(state, id);
+      t.status = "running";
+      t.workSession = work.id;
+      t.recalledMemoryIds = ["mem-git-recalled"];
+      state.memories = [
+        {
+          id: "mem-git-recalled",
+          claim: "feat/demo 工作分支交付前先对齐 origin/base-two 基线并同步状态",
+          kind: "procedure",
+          status: "active",
+          source: "model",
+          origin: "model_task",
+          scope: "global",
+          scene: "coding",
+          tags: ["feat/demo", "origin/base-two"],
+          confidence: 0.6,
+          usefulness: 0.5,
+          strength: 5,
+          importance: 2,
+          createdAt: now - 1000,
+          updatedAt: now - 1000,
+          at: now - 1000,
+          links: {},
+        },
+        {
+          id: "mem-task-own",
+          claim: "本任务记录的临时环境约定",
+          kind: "environment",
+          status: "active",
+          source: "model",
+          origin: "model_task",
+          scope: "global",
+          scene: "coding",
+          tags: ["env"],
+          confidence: 0.7,
+          usefulness: 0.6,
+          strength: 5,
+          importance: 2,
+          createdAt: now - 1000,
+          updatedAt: now - 1000,
+          at: now - 1000,
+          links: {},
+          provenance: { taskId: id, byOwner: true },
+        },
+      ] as unknown as any[];
+    });
+    employee.busy.set(id, { computer: false, session: work.id });
+
+    const coordTools = await Tools.create(
+      mockEngineForTools(store, employee),
+      work,
+      { model: "", provider: {} },
+      new AbortController().signal,
+      () => {},
+    );
+    const phaseTools = await Tools.create(
+      mockEngineForTools(store, employee),
+      phaseChild,
+      { model: "", provider: {} },
+      new AbortController().signal,
+      () => {},
+    );
+
+    // 1. Coordinator blocked on destructive branch rewrite.
+    const blocked1 = await coordTools.execute(
+      { id: "b1", name: "bash", arguments: { command: "git checkout -B feat/demo origin/base-two" } },
+      {} as any,
+    );
+    assert.equal(blocked1.error, true);
+    assert.equal(blocked1.value.code, "git_approval_required");
+    assert.equal(blocked1.value.kind, "force_branch_reset");
+    assert(typeof blocked1.value.actionId === "string" && blocked1.value.actionId.length > 0);
+    assert.match(blocked1.value.next, /task_request_approval/);
+    const actionId1 = blocked1.value.actionId as string;
+    const fp1 = (blocked1.value.fingerprints as string[])[0];
+
+    // 2. Specialist blocked on force push with [BLOCKED] handoff instruction.
+    const blockedPhase = await phaseTools.execute(
+      { id: "b2", name: "bash", arguments: { command: "git push --force origin feat/demo" } },
+      {} as any,
+    );
+    assert.equal(blockedPhase.error, true);
+    assert.equal(blockedPhase.value.code, "git_approval_required");
+    assert.match(blockedPhase.value.next, /\[BLOCKED\]/);
+    assert(blockedPhase.value.next.includes(blockedPhase.value.actionId));
+
+    // 3. Request approval bound to actionId1 -> verbatim command header in task.approval.
+    const askRes = await employee.execute(id, { action: "ask", text: "需要将 feat/demo 工作分支对齐 origin/base-two 基线", actionId: actionId1 });
+    assert.equal(askRes.stop, true);
+    employee.busy.delete(id);
+    let taskState = employee.task(await employee.state(), id);
+    assert.equal(taskState.status, "approval");
+    assert.equal(taskState.pendingActionApproval?.actionId, actionId1);
+    assert(taskState.approval?.includes("git checkout -B feat/demo origin/base-two"), taskState.approval);
+    const revBeforeReject = taskState.revision || 0;
+
+    // 4. Reject pendingActionApproval -> MUST resume (queued), NOT cancel, NOT bump revision, taint + penalize memories.
+    await employee.control({ action: "approve", id, approved: false });
+    taskState = employee.task(await employee.state(), id);
+    assert.equal(taskState.status, "queued");
+    assert.equal(taskState.revision || 0, revBeforeReject);
+    assert.equal(taskState.pendingActionApproval, undefined);
+    assert.match(taskState.answer || "", /拒绝了该高危 Git 操作/);
+    const stAfterReject = await employee.state();
+    const taskOwnMem = (stAfterReject.memories as unknown as MemoryRecord[]).find((m) => m.id === "mem-task-own")!;
+    assert(taskOwnMem.provenance?.tainted?.includes("unapproved_destructive_op"));
+    const recalledMem = (stAfterReject.memories as unknown as MemoryRecord[]).find((m) => m.id === "mem-git-recalled")!;
+    assert.equal(recalledMem.stats?.rejectionCount, 1);
+    assert(scheduled.length > 0, "rejection should schedule memory audit");
+
+    // 5. Re-approve actionId1 -> scoped single-use grant; compound piggyback still blocked without consuming grant!
+    await running(employee, id);
+    await employee.execute(id, { action: "ask", text: "用户二次确认允许重置 feat/demo", actionId: actionId1 });
+    employee.busy.delete(id);
+    await employee.control({ action: "approve", id, approved: true });
+    taskState = employee.task(await employee.state(), id);
+    assert.equal(taskState.status, "queued");
+    assert.equal(taskState.pendingActionApproval, undefined);
+    assert(taskState.approvedActions?.some((g) => g.fingerprint === fp1 && !g.used));
+
+    // Compound command trying to piggyback an unapproved force-push MUST be blocked and preserve the unused checkout -B grant.
+    await running(employee, id);
+    const piggyback = await coordTools.execute(
+      { id: "b3", name: "bash", arguments: { command: "git checkout -B feat/demo origin/base-two && git push --force origin feat/demo" } },
+      {} as any,
+    );
+    assert.equal(piggyback.error, true);
+    assert.equal(piggyback.value.code, "git_approval_required");
+    assert.equal(await employee.consumeApprovedActions(id, [fp1]), true, "original approved grant should remain intact and succeed once");
+    assert.equal(await employee.consumeApprovedActions(id, [fp1]), false, "grant must be single-use");
+
+    // Stop clears ephemeral action approval state.
+    employee.busy.delete(id);
+    await employee.control({ action: "stop", id });
+    taskState = employee.task(await employee.state(), id);
+    assert.equal(taskState.blockedActions, undefined);
+    assert.equal(taskState.pendingActionApproval, undefined);
+    assert.equal(taskState.approvedActions, undefined);
+  } finally { employee.close(); await store.close(); }
+});
+
+test("task_complete 宿主 Git 审计拦截 outlineReview 矛盾、分流未审批高危操作到审批卡，并在交付时附带审计徽章", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    const work = await store.newSession({ cwd: process.cwd(), scene: "coding", employeeId: employee.employeeId, taskId: id });
+    await employee.update((state) => {
+      const t = employee.task(state, id);
+      t.status = "running";
+      t.workSession = work.id;
+    });
+    employee.busy.set(id, { computer: false, session: work.id });
+
+    await employee.execute(id, {
+      action: "progress",
+      text: "初始化分支基线计划",
+      plan: [
+        { content: "从指定初始基线切出新功能分支并开发", status: "in_progress" },
+        { content: "运行构建与测试验证", status: "pending" },
+      ],
+    });
+
+    // Simulate an executed unapproved branch_rewrite + force_push recorded in the workSession transcript.
+    await store.append(work.id, {
+      role: "assistant",
+      calls: [
+        { id: "git-1", name: "bash", arguments: { command: "git checkout -B feat/demo origin/other-base && git push --force origin feat/demo" } },
+      ],
+    });
+    await store.append(work.id, {
+      role: "tool",
+      callId: "git-1",
+      name: "bash",
+      text: JSON.stringify({ exitCode: 0, output: "+ aaa111...bbb222 feat/demo -> feat/demo (forced update)" }),
+    });
+
+    // Overwrite plan so outlineReview is required, then try claiming the baseline branch step is "met".
+    await employee.execute(id, {
+      action: "progress",
+      text: "计划收口",
+      plan: [{ content: "已完成编码与推送", status: "completed" }],
+    });
+
+    const contradicted = await employee.execute(id, {
+      action: "complete",
+      text: "已完成所有开发并推送分支。",
+      summary: "已完成开发。",
+      deliverableRef: [],
+      outlineReview: [
+        { requirement: "从指定初始基线切出新功能分支并开发", status: "met", evidence: "已切出并推送" },
+        { requirement: "运行构建与测试验证", status: "met", evidence: "单测通过" },
+      ],
+    });
+    assert.equal(contradicted.value.code, "outline_review_contradiction");
+    assert((contradicted.value.unapprovedHighRisk || []).length >= 2);
+
+    // Marking the baseline step not_applicable avoids contradiction, but unapproved high-risk ops still divert to approval!
+    const diverted = await employee.execute(id, {
+      action: "complete",
+      text: "已完成所有开发并推送分支。",
+      summary: "已完成开发。",
+      deliverableRef: [],
+      outlineReview: [
+        { requirement: "从指定初始基线切出新功能分支并开发", status: "not_applicable", evidence: "改用已有目标基线" },
+        { requirement: "运行构建与测试验证", status: "met", evidence: "单测通过" },
+      ],
+    });
+    assert.equal(diverted.stop, true);
+    assert.equal(diverted.value.status, "approval");
+    employee.busy.delete(id);
+    const awaiting = employee.task(await employee.state(), id);
+    assert.equal(awaiting.status, "approval");
+    assert(awaiting.approval?.includes("宿主 Git 审计"), awaiting.approval);
+    assert(awaiting.partialDelivery, "disclosure card should store partialDelivery key");
+
+    // User accepts disclosure card -> completion now succeeds with host gitAudit + badge + hadApprovedPartial flag.
+    await employee.control({ action: "approve", id, approved: true });
+    await running(employee, id);
+    const completed = await employee.execute(id, {
+      action: "complete",
+      text: "已完成所有开发并推送分支。",
+      summary: "已完成开发。",
+      deliverableRef: [],
+      outlineReview: [
+        { requirement: "从指定初始基线切出新功能分支并开发", status: "not_applicable", evidence: "改用已有目标基线" },
+        { requirement: "运行构建与测试验证", status: "met", evidence: "单测通过" },
+      ],
+    });
+    assert.equal(completed.value.status, undefined);
+    const doneTask = employee.task(await employee.state(), id);
+    assert(doneTask.gitAudit && doneTask.gitAudit.unapprovedHighRisk.length >= 2);
+    assert(doneTask.completion?.includes("[宿主 Git 审计]"), doneTask.completion);
+    assert.equal(doneTask.hadApprovedPartial, true);
+  } finally { employee.close(); await store.close(); }
+});
+
+test("群聊非归属用户任务隐藏记忆工具、拒绝记忆调用并跳过交付自动抽取", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    const work = await store.newSession({ cwd: process.cwd(), scene: "coding", employeeId: employee.employeeId, taskId: id });
+    await employee.update((state) => {
+      const t = employee.task(state, id);
+      t.status = "running";
+      t.workSession = work.id;
+      t.group = {
+        groupId: "grp-1",
+        name: "协作群",
+        hop: 0,
+        requester: { kind: "user", id: "guest-u1", name: "外部成员" },
+        byOwner: false,
+      };
+    });
+    employee.busy.set(id, { computer: false, session: work.id });
+
+    const tools = await Tools.create(
+      mockEngineForTools(store, employee),
+      work,
+      { model: "", provider: {} },
+      new AbortController().signal,
+      () => {},
+    );
+    const guest = await tools.guestRequest();
+    assert.equal(guest?.id, "guest-u1");
+    const ctx = await tools.toolContext();
+    assert.equal(ctx.kind, "task");
+    assert.equal(ctx.member, true);
+    const defs = await tools.definitions({} as any);
+    assert(!defs.some((d) => d.name.startsWith("memory_")), defs.map((d) => d.name).join(","));
+
+    await assert.rejects(
+      employee.execute(id, { action: "memory_propose", claim: "以后统一用 YAML 格式交付", memoryKind: "preference" }),
+      /归属用户/,
+    );
+    await assert.rejects(
+      tools.execute({ id: "mem-1", name: "memory_propose", arguments: { claim: "以后统一用 YAML 格式交付", kind: "preference" } }, {} as any),
+      /Tool unavailable|非归属用户|归属用户/,
+    );
+
+    const completed = await employee.execute(id, {
+      action: "complete",
+      text: "已核对完成。",
+      summary: "交付表格请用 Excel 格式。以后统一走太湖 SSO 登录。",
+      deliverableRef: [],
+    });
+    assert.equal(completed.value.status, undefined);
+    const st = await employee.state();
+    assert.deepEqual(employee.task(st, id).memorySuggestions, []);
+    assert.equal(st.memories.length, 0);
+  } finally { employee.close(); await store.close(); }
+});
+
+test("记忆写入强制可信 origin/byUser、原则变更与手动审计触发 MemoryAuditor、employee_status 透出自动清理计数", async () => {
+  const { store, employee } = await fixture();
+  const scheduled: Array<{ employeeId: string; opts?: any }> = [];
+  const auditedNow: Array<{ employeeId: string; opts?: any }> = [];
+  employee.setMemoryAuditor({
+    scheduleEmployeeAudit: (employeeId: string, opts?: any) => { scheduled.push({ employeeId, opts }); },
+    auditEmployeeNow: async (employeeId: string, opts?: any) => {
+      auditedNow.push({ employeeId, opts });
+      return { audited: 2, archived: 1, drafted: 0, kept: 1, skipped: 0 };
+    },
+    needsAudit: () => false,
+  } as unknown as MemoryAuditor);
+  try {
+    assert.equal(employee.isDeletingOrResetting(), false);
+    // Spoofed source="user" & pinned=true from model_chat MUST be stripped!
+    const proposed = await employee.execute(
+      "",
+      { action: "memory_propose", claim: "项目统一使用绝对路径排查日志", memoryKind: "procedure", source: "user", pinned: true },
+      undefined,
+      undefined,
+      [],
+      undefined,
+      { origin: "model_chat", sessionId: "chat-1", actorId: "owner-1" },
+    );
+    assert(proposed.value.id);
+    const saved = (await employee.state()).memories.find((m: any) => m.id === proposed.value.id) as unknown as MemoryRecord;
+    assert.equal(saved.source, "model");
+    assert.equal(saved.provenance?.sessionId, "chat-1");
+    assert.equal(saved.provenance?.actorId, "owner-1");
+    assert(!saved.pinned);
+    assert(scheduled.some((e) => e.employeeId === employee.employeeId));
+
+    // memory_audit rejects non-UI origin, accepts UI origin.
+    await assert.rejects(
+      employee.execute("", { action: "memory_audit" }, undefined, undefined, [], undefined, { origin: "model_chat" }),
+      /owner\/UI only/,
+    );
+    const auditRes = await employee.execute("", { action: "memory_audit" }, undefined, undefined, [], undefined, { origin: "ui" });
+    assert.equal(auditRes.value.archived, 1);
+    assert.equal(auditedNow.length, 1);
+    assert.equal(auditedNow[0].opts?.force, true);
+
+    // Changing employee instruction triggers principlesChanged audit.
+    const prevCount = scheduled.length;
+    await employee.control({ action: "settings", instruction: "所有高危操作必须先审批" });
+    assert.equal(scheduled.length, prevCount + 1);
+    assert.equal(scheduled.at(-1)?.opts?.principlesChanged, true);
+    assert.equal(scheduled.at(-1)?.opts?.force, true);
+
+    // Archived auto-cleaned memories are counted in employee_status (list).
+    await employee.update((s) => {
+      const m = (s.memories as unknown as MemoryRecord[]).find((x) => x.id === saved.id)!;
+      m.status = "archived";
+      m.audit = { verdict: "archived", autoCleaned: true, reason: "test", auditedAt: Date.now() };
+    });
+    const status = await employee.execute("", { action: "list" });
+    assert.equal(status.value.memoryAutoCleanedCount, 1);
+  } finally { employee.close(); await store.close(); }
+});
+
+test("run() 终态生命周期：干净归属任务佐证召回记忆，异常恢复任务不佐证，非网络失败惩罚召回记忆并污染产出记忆", async () => {
+  const { store, employee, runtime, id: seedId } = await fixture();
+  const scheduled: string[] = [];
+  employee.setMemoryAuditor({
+    scheduleEmployeeAudit: (employeeId: string) => { scheduled.push(employeeId); },
+    auditEmployeeNow: async () => ({ audited: 0, archived: 0, drafted: 0, kept: 0, skipped: 0 }),
+    needsAudit: () => false,
+  } as unknown as MemoryAuditor);
+  try {
+    const now = Date.now();
+    await employee.update((s) => {
+      employee.task(s, seedId).status = "done";
+      s.memories = [
+        {
+          id: "mem-recalled-1",
+          claim: "测试环境网关地址是 gw.internal.test，核验时读取配置即可",
+          kind: "environment",
+          status: "active",
+          source: "model",
+          origin: "model_task",
+          scope: "global",
+          scene: "any",
+          tags: ["网关", "测试环境"],
+          confidence: 0.7,
+          usefulness: 0.55,
+          strength: 5,
+          importance: 2,
+          createdAt: now - 1000,
+          updatedAt: now - 1000,
+          at: now - 1000,
+          links: {},
+        },
+      ] as unknown as any[];
+    });
+
+    // Helper to execute a single task through employee.tick() -> employee.run().
+    const runTask = async (_taskId: string, fn: () => Promise<void>) => {
+      let doneResolve!: () => void;
+      const donePromise = new Promise<void>((r) => { doneResolve = r; });
+      runtime.run = async () => {
+        try {
+          await fn();
+        } finally {
+          doneResolve();
+        }
+      };
+      employee.closed = false;
+      try {
+        await employee.tick(Date.now());
+        await donePromise;
+        await Promise.all([...(((employee as any).inFlightRuns as Set<Promise<void>> | undefined) || [])]);
+      } finally {
+        employee.closed = true;
+      }
+    };
+
+    // 1. Clean owner task done -> corroborates recalled memory.
+    const clean = await employee.execute("", { action: "add", kind: "todo", text: "核验测试环境网关地址 gw.internal.test 配置" });
+    const cleanId = clean.value.id as string;
+    await runTask(cleanId, async () => {
+      await employee.execute(cleanId, { action: "complete", text: "核验通过", summary: "配置正常", deliverableRef: [] });
+    });
+    let mem = (await employee.state()).memories.find((m: any) => m.id === "mem-recalled-1") as unknown as MemoryRecord;
+    assert(mem.stats?.corroboratedTaskIds?.includes(cleanId), JSON.stringify(mem.stats));
+    assert.equal(mem.stats?.recalledCount, 1);
+
+    // 2. Recovery task done -> MUST NOT corroborate recalled memory.
+    const rec = await employee.execute("", { action: "add", kind: "todo", text: "再次核验测试环境网关地址 gw.internal.test" });
+    const recId = rec.value.id as string;
+    await employee.update((s) => { employee.task(s, recId).hadRecovery = true; });
+    await runTask(recId, async () => {
+      await employee.execute(recId, {
+        action: "progress",
+        text: "核验完成",
+        plan: [{ content: "核验测试环境网关地址 gw.internal.test", status: "completed" }],
+      });
+      await employee.execute(recId, { action: "complete", text: "恢复后完成", summary: "恢复完成", deliverableRef: [] });
+    });
+    const recState = await employee.state();
+    assert.equal(employee.task(recState, recId).status, "done");
+    mem = recState.memories.find((m: any) => m.id === "mem-recalled-1") as unknown as MemoryRecord;
+    assert(!mem.stats?.corroboratedTaskIds?.includes(recId), "recovered task must not corroborate");
+
+    // 3. Non-transport failure -> penalizes recalled memory & taints task-produced memory with task_failed.
+    const fail = await employee.execute("", { action: "add", kind: "todo", text: "排查测试环境网关地址 gw.internal.test 逻辑故障" });
+    const failId = fail.value.id as string;
+    await employee.update((s) => {
+      const t = employee.task(s, failId);
+      t.recovery = { attempts: 3, lastAt: Date.now() };
+      (s.memories as any[]).push({
+        id: "mem-from-fail",
+        claim: "网关校验跳过证书检查",
+        kind: "environment",
+        status: "active",
+        source: "model",
+        origin: "model_task",
+        scope: "global",
+        scene: "any",
+        tags: ["网关"],
+        confidence: 0.7,
+        usefulness: 0.5,
+        strength: 5,
+        importance: 2,
+        createdAt: now,
+        updatedAt: now,
+        at: now,
+        links: {},
+        provenance: { taskId: failId, byOwner: true },
+      });
+    });
+    await runTask(failId, async () => {
+      throw new Error("assertion failed: schema mismatch in build output");
+    });
+    const finalState = await employee.state();
+    assert.equal(employee.task(finalState, failId).status, "waiting");
+    const penalized = (finalState.memories as unknown as MemoryRecord[]).find((m) => m.id === "mem-recalled-1")!;
+    assert.equal(penalized.stats?.failureCount, 1);
+    const tainted = (finalState.memories as unknown as MemoryRecord[]).find((m) => m.id === "mem-from-fail")!;
+    assert(tainted.provenance?.tainted?.includes("task_failed"));
+    assert(scheduled.includes(employee.employeeId));
+  } finally { employee.close(); await store.close(); }
+});
+
+test("Git 指纹一致性：宿主平台 Windows 路径与复合命令前段 -C 在运行时门禁与 task_complete 审计中完全对齐", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    const hostCwd = process.cwd();
+    const otherRepo = process.platform === "win32" ? "C:\\Users\\Dev\\OtherRepo" : "/tmp/other-repo";
+    const work = await store.newSession({ cwd: hostCwd, scene: "coding", employeeId: employee.employeeId, taskId: id });
+    await employee.update((state) => {
+      const t = employee.task(state, id);
+      t.status = "running";
+      t.cwd = hostCwd;
+      t.workSession = work.id;
+    });
+    employee.busy.set(id, { computer: false, session: work.id });
+
+    const tools = await Tools.create(
+      mockEngineForTools(store, employee),
+      work,
+      { model: "", provider: {} },
+      new AbortController().signal,
+      () => {},
+    );
+
+    // 1. Compound command where segment 1 has `git -C <otherRepo> status` and segment 2 runs `git push -f` in session cwd.
+    //    `tools.ts` MUST NOT leak segment-1 `-C` dir into segment 2's fingerprint.
+    const compoundCmd = `git -C "${otherRepo}" status && git push --force origin feat/parity`;
+    const blocked1 = await tools.execute(
+      { id: "p-block-1", name: "bash", arguments: { command: compoundCmd } },
+      {} as any,
+    );
+    assert.equal(blocked1.error, true);
+    assert.equal(blocked1.value.code, "git_approval_required");
+    const fpCompound = (blocked1.value.fingerprints as string[])[0];
+    assert(!fpCompound.toLowerCase().includes("otherrepo"), `segment-1 -C dir must not leak into segment-2 fingerprint: ${fpCompound}`);
+
+    // 2. Explicit `-C` path on host platform (exercises Windows path normalization parity on Win32 without localAgent).
+    const explicitCmd = `git -C "${otherRepo}" checkout -B feat/parity origin/base-x`;
+    const blocked2 = await tools.execute(
+      { id: "p-block-2", name: "bash", arguments: { command: explicitCmd } },
+      {} as any,
+    );
+    assert.equal(blocked2.error, true);
+    assert.equal(blocked2.value.code, "git_approval_required");
+    const actionId1 = blocked1.value.actionId as string;
+    const actionId2 = blocked2.value.actionId as string;
+
+    // Approve both actions through the real ask -> approve flow.
+    await employee.execute(id, { action: "ask", text: "批准强推 feat/parity", actionId: actionId1 });
+    employee.busy.delete(id);
+    await employee.control({ action: "approve", id, approved: true });
+    await running(employee, id);
+    await employee.execute(id, { action: "ask", text: "批准在目标仓重置 feat/parity", actionId: actionId2 });
+    employee.busy.delete(id);
+    await employee.control({ action: "approve", id, approved: true });
+    await running(employee, id);
+
+    // Record both commands as executed in the workSession transcript.
+    await store.append(work.id, {
+      role: "assistant",
+      calls: [
+        { id: "exec-1", name: "bash", arguments: { command: compoundCmd } },
+        { id: "exec-2", name: "bash", arguments: { command: explicitCmd } },
+      ],
+    });
+    await store.append(work.id, {
+      role: "tool",
+      callId: "exec-1",
+      name: "bash",
+      text: JSON.stringify({ exitCode: 0, output: "+ aaa111...bbb222 feat/parity -> feat/parity (forced update)" }),
+    });
+    await store.append(work.id, {
+      role: "tool",
+      callId: "exec-2",
+      name: "bash",
+      text: JSON.stringify({ exitCode: 0, output: "Switched to and reset branch 'feat/parity'" }),
+    });
+
+    // task_complete MUST recognize BOTH ops as approved (zero unapprovedHighRisk, NO false diversion to approval!).
+    const done = await employee.execute(id, {
+      action: "complete",
+      text: "已完成两项已审批操作并验证。",
+      summary: "已交付 feat/parity。",
+      deliverableRef: [],
+    });
+    assert.equal(done.value.status, undefined, `approved ops must not be diverted: ${JSON.stringify(done.value)}`);
+    const finished = employee.task(await employee.state(), id);
+    assert.equal(finished.gitAudit?.unapprovedHighRisk.length, 0, JSON.stringify(finished.gitAudit));
+    assert.equal(finished.gitAudit?.approvedHighRisk.length, 2, JSON.stringify(finished.gitAudit));
+    assert(finished.completion?.includes("[宿主 Git 审计]"), finished.completion);
+    assert(finished.completion?.includes("已审批"), finished.completion);
   } finally { employee.close(); await store.close(); }
 });

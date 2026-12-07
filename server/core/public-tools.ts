@@ -213,8 +213,11 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       "把当前任务整体改到以后再继续（例如用户要求晚点或明天再处理、要等的时间点还没到）：runAt 或 delayMinutes 二选一。任务转为延后并立即结束本轮，到时在原会话续做。只改本任务自己；在等已提交的外部作业结果、需要记下恢复点时用 task_wait。用户说清的时刻或周期由系统记在同一条任务上。",
       { runAt: beijing("续做时间"), delayMinutes: delayMinutes("多久后续做") }));
     out.push(tool("task_request_approval",
-      "请用户审批一项需要先确认、尚未授权或超出授权范围的不可逆操作（支付、删除、未授权的对外发送、生产发布、提交审批等）：request 写清是什么操作。任务挂起并立即结束本轮；批准后在原会话继续获批事项，驳回则任务取消。常规开发分支的提交和普通推送，以及当前工作原则或归属用户任务/定时说明中已明确长期授权且免确认的指定发送/推送不需要审批，不要反复调用本工具；缺信息用 task_ask_user。必须单独调用。",
-      { request: str("要审批的具体操作，1–8000 字", { minLength: 1, maxLength: 8000 }) }, ["request"]));
+      "请用户审批一项需要先确认、尚未授权或超出授权范围的不可逆或高危操作（支付、删除、未授权的对外发送、生产发布、强推/分支基线重置/删分支等高危 Git 操作、提交审批等）：request 写清是什么操作；若由运行时安全拦截（如 git_approval_required）返回了 actionId，务必一并传入 actionId 精确绑定该操作。任务挂起并立即结束本轮；批准后在原会话继续获批事项；若绑定了 actionId 被驳回，仅拒绝该高危操作并恢复原任务（改用安全替代方案，不取消整条任务），普通任务级审批被驳回则任务取消。常规开发分支的提交和普通推送，以及当前工作原则或归属用户任务/定时说明中已明确长期授权且免确认的指定发送/推送不需要审批（但常规授权绝不涵盖强推、改写分支历史/基线或删分支），不要反复调用本工具；缺信息用 task_ask_user。必须单独调用。",
+      {
+        request: str("要审批的具体操作，1–8000 字", { minLength: 1, maxLength: 8000 }),
+        actionId: str("可选：运行时安全拦截（如 git_approval_required）返回的 actionId，用于精确绑定本次待审批的高危操作，1–64 字", { minLength: 1, maxLength: 64 }),
+      }, ["request"]));
     out.push(tool("task_ask_user",
       "向交代人要只有他能提供的信息，或必须他处理的阻碍（短信/邮箱验证码、访问码、2FA/OTP、扫码登录、手动浏览器操作、多选决策或结构化表单等）：question 写清需要什么。滑块/拼图/旋转等视觉验证码先用 browser_act 拖拽，连续失败后再问，不要一上来就让用户代拖。任务挂起并立即结束本轮，回答后在原会话继续。能自己查到的不要问，低风险细节自行决定；要批准操作用 task_request_approval；等待已发出的外部作业或第三方回复用 task_wait 自动休眠并定时复查，不要仅因接口回执不含下游通知送达或已读证明就改用本工具让用户手动确认。可按场景选填结构化协助字段以提供更好交互：kind（choice/qr_login/browser_action/verification/form/settings）、options（选项与推荐标记）、fields（结构化输入项）、images（二维码或当前页截图，系统也会自动补全）、browser（tabTag/url/title 以便一键跳到标签页）、quickActions（快捷回复按钮）、externalUrl 或 settingsRoute。必须单独调用。",
       {
@@ -420,7 +423,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
     case "task_reschedule":
       if (!ctx.taskId) throw new ArgumentError("task_reschedule 只能在任务会话中使用");
       return employee({ action: "update", id: ctx.taskId, ...when(a, "") });
-    case "task_request_approval": return employee({ action: "ask", text: a.request });
+    case "task_request_approval": return employee(defined({ action: "ask", text: a.request, actionId: a.actionId }));
     case "task_ask_user": {
       const assist = defined({
         kind: a.kind,

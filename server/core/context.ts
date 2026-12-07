@@ -111,6 +111,38 @@ const short = (s: string, n: number) =>
   [...s].length <= n
     ? s
     : [...s].slice(0, n).join("") + "… [clipped; recall original]";
+const INITIAL_TASK_PROMPT_RE = /^\[热心市民任务\s+\S+\]\r?\n/;
+const INITIAL_TASK_MEMORY_BLOCK_RE =
+  /\r?\n可用记忆（[^\r\n]*）：(?:\r?\n- \[[^\r\n]*)+(?:\r?\n冲突待确认：(?:\r?\n- [a-zA-Z0-9_-]+:[^\r\n]*)*)?/g;
+const INITIAL_TASK_PLAN_SNAPSHOT_RE = /\r?\n计划\/恢复点：(\{[^\r\n]*\})/g;
+const INITIAL_TASK_FOLD_CAP = 2500;
+function isEmptyPlanSnapshot(raw: string): boolean {
+  try {
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+    const hasPlan = Array.isArray(obj.plan) && obj.plan.length > 0;
+    const hasProgress = Boolean(obj.progress);
+    const hasCheckpoint =
+      typeof obj.checkpoint === "string" ? obj.checkpoint.trim().length > 0 : Boolean(obj.checkpoint);
+    const hasStepOutputs = Array.isArray(obj.stepOutputs) && obj.stepOutputs.length > 0;
+    return !hasPlan && !hasProgress && !hasCheckpoint && !hasStepOutputs;
+  } catch {
+    return false;
+  }
+}
+/** Extract verbatim user text for an ACP fold block; strips transient initial-task memory injections and empty plan snapshots while keeping initial task goals, chain/group context, and attachments. */
+function foldUserLine(m: Message): string {
+  const text = m.text || "";
+  const attachNote = m.images?.length ? " [user attachments archived, not reinterpreted]" : "";
+  if (m.taskInput !== undefined && INITIAL_TASK_PROMPT_RE.test(text)) {
+    const cleaned = text
+      .replace(INITIAL_TASK_MEMORY_BLOCK_RE, "")
+      .replace(INITIAL_TASK_PLAN_SNAPSHOT_RE, (full, json) => (isEmptyPlanSnapshot(json) ? "" : full));
+    const cap = m.seq === 1 ? INITIAL_TASK_FOLD_CAP : 1500;
+    return `[${refName(m.seq!)}] ${short(cleaned, cap)}${attachNote}`;
+  }
+  return `[${refName(m.seq!)}] ${short(text, 1500)}${attachNote}`;
+}
 const STATUS_CACHE_SESSIONS = 64;
 const statusCache = new Map<string, { key: string; value: Awaited<ReturnType<Context["computeStatus"]>> }>();
 /** /new: the model context starts after the last divider (the visible history before it stays). */
@@ -230,10 +262,7 @@ export class Context {
   block(f: Fold, rows: Message[]): Message {
     const users = rows
       .filter((m) => m.role === "user" && m.seq! >= f.start && m.seq! <= f.end)
-      .map(
-        (m) =>
-          `[${refName(m.seq!)}] ${short(m.text || "", 1500)}${m.images?.length ? " [user attachments archived, not reinterpreted]" : ""}`,
-      )
+      .map(foldUserLine)
       .join("\n");
     return {
       role: "user",
@@ -716,6 +745,8 @@ export class Context {
   async emergency(
     force = false,
     summarize?: (system: string, transcript: string) => Promise<string>,
+    redact?: (text: string) => string,
+    opts?: { planSummary?: string },
   ) {
     const rows = await this.messages(),
       used = await this.promptTokens(),
@@ -791,20 +822,22 @@ export class Context {
         let llmSummary = "";
         if (summarize) {
           try {
-            const transcript = spanView
+            const rawTranscript = spanView
               .map((m) => {
                 const body = m.text ? short(m.text, 1200) : "";
                 const calls = m.calls?.length ? " calls=" + short(JSON.stringify(m.calls), 400) : "";
                 return `[${refName(m.seq || 0)} ${m.role}${m.name ? "/" + m.name : ""}] ${body}${calls}`.trim();
               })
               .join("\n");
+            const safeTranscript = redact ? redact(rawTranscript) : rawTranscript;
             const candidate = (
               await summarize(
                 "Summarize this completed conversation span for emergency context recovery. Keep exact file paths, symbol names, errors, commands, verified facts, decisions, and remaining work. Never invent unverified success or infer new authorization. Output concise plain text only.",
-                short(transcript, 24000),
+                short(safeTranscript, 24000),
               )
             ).trim();
-            if (candidate.length >= 40) llmSummary = candidate;
+            const safeCandidate = redact ? redact(candidate) : candidate;
+            if (safeCandidate.length >= 40) llmSummary = safeCandidate;
           } catch {
             llmSummary = "";
           }
@@ -828,39 +861,60 @@ export class Context {
         }
 
         const foldId = await this.nextID(s);
+        const rawPlanSummary = typeof opts?.planSummary === "string" ? opts.planSummary.trim() : "";
+        const safePlanSummary = rawPlanSummary ? (redact ? redact(rawPlanSummary) : rawPlanSummary).trim() : "";
+        const withPlan = (base: string, plan = safePlanSummary) =>
+          plan && !base.includes(plan) ? `${base}\n\n${plan}` : base;
+        const makeFold = (summaryText: string, mechanical: boolean): Fold => ({
+          id: foldId,
+          start,
+          end,
+          summary: summaryText,
+          active: true,
+          children: [],
+          tier: 1,
+          mechanical,
+          hash: hash(span),
+          at: Date.now(),
+        });
+        const fits = (candidate: Fold) => estimate(this.block(candidate, rows)) < spanTokens;
+
         let chosenFold: Fold | undefined;
         if (llmSummary) {
-          const llmFold: Fold = {
-            id: foldId,
-            start,
-            end,
-            summary: llmSummary,
-            active: true,
-            children: [],
-            tier: 1,
-            mechanical: false,
-            hash: hash(span),
-            at: Date.now(),
-          };
-          if (estimate(this.block(llmFold, rows)) < spanTokens) {
-            chosenFold = llmFold;
+          const llmCandidates = safePlanSummary
+            ? [
+                withPlan(llmSummary, safePlanSummary),
+                ...([...safePlanSummary].length > 600 ? [withPlan(llmSummary, short(safePlanSummary, 600))] : []),
+                llmSummary,
+              ]
+            : [llmSummary];
+          for (const candidateSummary of llmCandidates) {
+            const candidate = makeFold(candidateSummary, false);
+            if (fits(candidate)) {
+              chosenFold = candidate;
+              break;
+            }
           }
         }
         if (!chosenFold) {
-          const mechFold: Fold = {
-            id: foldId,
-            start,
-            end,
-            summary: lines.slice(0, 80).join("\n"),
-            active: true,
-            children: [],
-            tier: 1,
-            mechanical: true,
-            hash: hash(span),
-            at: Date.now(),
-          };
-          if (estimate(this.block(mechFold, rows)) < spanTokens) {
-            chosenFold = mechFold;
+          const mechSummary = lines.slice(0, 80).join("\n");
+          const mechBase = redact ? redact(mechSummary) : mechSummary;
+          const mechShort = redact ? redact(lines.slice(0, 20).join("\n")) : lines.slice(0, 20).join("\n");
+          const mechHeader = redact ? redact(lines[0]) : lines[0];
+          const mechCandidates = safePlanSummary
+            ? [
+                withPlan(mechBase, safePlanSummary),
+                ...(lines.length > 20 ? [withPlan(mechShort, safePlanSummary)] : []),
+                withPlan(mechHeader, safePlanSummary),
+                mechBase,
+              ]
+            : [mechBase];
+          for (const candidateSummary of mechCandidates) {
+            const candidate = makeFold(candidateSummary, true);
+            if (fits(candidate)) {
+              chosenFold = candidate;
+              break;
+            }
           }
         }
         if (chosenFold) {

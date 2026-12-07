@@ -15,7 +15,8 @@ import { join, resolve, dirname, extname, win32, posix } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
-import { explicitShellDirectory, assertShellCommand, isReadOnlyShellProbe } from "./shell-policy";
+import { explicitShellDirectory, assertShellCommand, inspectDangerousGitCommand, isReadOnlyShellProbe } from "./shell-policy";
+import type { MemoryOrigin } from "./memory";
 import sharp from "sharp";
 import {
   DEFAULT_MAX_IMAGE_PIXELS,
@@ -331,7 +332,7 @@ export class Tools {
   private get activePhaseRole() {
     return this.session.phaseRole || this.specialist;
   }
-  private get offersPhaseTools() {
+  public get offersPhaseTools(): boolean {
     return (this.session.scene || "lightweight") === "lightweight"
       && !this.activePhaseRole
       && !this.session.agentChild
@@ -411,7 +412,17 @@ export class Tools {
     });
   }
   async guestRequest() {
-    if (!this.session.groupId || this.session.taskId) return undefined;
+    if (this.session.taskId) {
+      if (!this.session.employeeId || typeof this.engine.employeeFor !== "function") return undefined;
+      try {
+        const employee = await this.engine.employeeFor(this.session);
+        const task = await employee.findTask(this.session.taskId);
+        return task?.group && !task.group.byOwner ? task.group.requester : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    if (!this.session.groupId) return undefined;
     const last = await this.engine.store.lastMessage(this.session.id, "user");
     return last?.group && !last.group.byOwner ? last.group.from : undefined;
   }
@@ -419,11 +430,13 @@ export class Tools {
   async toolContext(): Promise<ToolContext> {
     if (!this.session.employeeId && !this.session.taskId) return { kind: "normal" };
     if (!this.session.taskId) return { kind: "chat", member: !!await this.guestRequest(), group: !!this.session.groupId };
+    const guestTask = Boolean(await this.guestRequest());
     return {
       kind: "task",
       taskId: this.session.taskId,
       // Only the isolated relay session lacks task_complete; a main task that switched to computer in its own session still delivers.
       computer: this.session.scene === "computer" && !!this.session.relayComputer,
+      ...(guestTask ? { member: true } : {}),
     };
   }
   /** Matches Nova turn.rs::sync_polaris_prompt: disable Polaris when lightweight model equals current model. */
@@ -1400,6 +1413,49 @@ export class Tools {
         if (side && side !== where)
           throw new Error(`这条命令固定在${side === "local" ? "本机" : "云端"}执行，而本次目标端在${where === "local" ? "本机" : "云端"}；本步未执行。请使用 target="${side === "local" ? "client" : "cloud"}" 执行或先交接执行权。`);
       }
+      // Runtime Git safety gate: block destructive / history-rewriting Git operations before workspace locking or execution.
+      const gitHits = inspectDangerousGitCommand(a.command, {
+        windows: resolvedEndpoint.windows,
+        defaultDir: resolvedEndpoint.cwd || this.session.cwd,
+      });
+      if (gitHits.length > 0 && this.session.employeeId && this.session.taskId && typeof this.engine.employeeFor === "function") {
+        const employee = await this.engine.employeeFor(this.session);
+        const fingerprints = [...new Set(gitHits.map((h) => h.fingerprint))];
+        const approved = await employee.consumeApprovedActions(this.session.taskId, fingerprints);
+        if (!approved) {
+          const summary = gitHits.map((h) => h.summary).join("；");
+          const safeAlternative = [...new Set(gitHits.map((h) => h.safeAlternative))].join("；");
+          const blocked = await employee.recordBlockedAction(this.session.taskId, {
+            kind: gitHits[0].kind,
+            fingerprints,
+            command: clip(a.command.trim(), 1200),
+            cwd: gitHits[0].dir || resolvedEndpoint.cwd || this.session.cwd || undefined,
+            summary: clip(summary, 500),
+            safeAlternative: clip(safeAlternative, 500),
+          });
+          const next = this.activePhaseRole
+            ? `高危 Git 操作已被宿主拦截（actionId=${blocked.actionId}）。优先改用安全替代方案（${safeAlternative}）；若确需执行此操作，不要重试该命令，直接以 [BLOCKED] 汇报主控并原样附上 actionId=${blocked.actionId} 及原因，由主控向用户发起审批。`
+            : `高危 Git 操作已被宿主拦截（actionId=${blocked.actionId}）。优先改用安全替代方案（${safeAlternative}）；若确实必须执行，请调用 task_request_approval(request=..., actionId="${blocked.actionId}") 向用户说明影响范围并等待明确批准。`;
+          return {
+            error: true,
+            value: {
+              code: "git_approval_required",
+              actionId: blocked.actionId,
+              kind: gitHits[0].kind,
+              fingerprints,
+              hits: gitHits.map((h) => ({
+                kind: h.kind,
+                targetRef: h.targetRef,
+                ...(h.dir ? { dir: h.dir } : {}),
+                fingerprint: h.fingerprint,
+                summary: h.summary,
+              })),
+              safeAlternative,
+              next,
+            },
+          };
+        }
+      }
     }
     if (["write", "edit"].includes(call.name)) {
       resolvedEndpoint = await this.resolveEndpoint(a, a.path);
@@ -1584,7 +1640,20 @@ export class Tools {
         return text !== undefined ? { value, text } : { value };
       }
       const value = await this.context.tool(call.name, a);
-      const text = formatContextToolText(call.name, value);
+      let text = formatContextToolText(call.name, value);
+      if (
+        call.name === "compress" &&
+        this.session.employeeId &&
+        this.session.taskId &&
+        !this.session.phaseRole &&
+        typeof this.engine.employeeFor === "function"
+      ) {
+        const employee = await this.engine.employeeFor(this.session).catch(() => undefined);
+        const planSummary = employee ? await employee.getActivePlanSummary(this.session.taskId).catch(() => undefined) : undefined;
+        if (planSummary) {
+          text = text ? `${text}\n\n${planSummary}` : planSummary;
+        }
+      }
       return text !== undefined ? { value, text } : { value };
     }
     if (call.name === "mcp") {
@@ -1763,6 +1832,20 @@ export class Tools {
     // In a group, anyone but the owner delegates work: tasks (and the employee's own vault), never memories.
     const guest = source?.group && !source.group.byOwner ? source.group.from : undefined;
     if (guest) assert(memberOnly(a.action, a.kind), `这条群聊消息来自${guest.kind === "user" ? "用户" : "热心市民"}「${guest.name}」，不是你的归属用户：对方只能派单、查询、补充、续做和停止任务；长期记忆仅归属用户可用`);
+    const taskGuest = this.session.taskId ? await this.guestRequest() : undefined;
+    const isMemoryAction = [
+      "memory_search",
+      "memory_propose",
+      "memory_resolve",
+      "memory_pin",
+      "memory_forget",
+      "remember",
+      "forget",
+      "memory_audit",
+    ].includes(a.action);
+    if (taskGuest && isMemoryAction) {
+      assert(false, "该群任务由非归属用户发起，长期记忆仅归属用户可用");
+    }
     if (a.action === "inspect") {
       const targetTask = await employee.findTask(a.id);
       assert(targetTask, "Task not found");
@@ -1777,7 +1860,7 @@ export class Tools {
       const taskRedact = (targetTask.workSession && this.engine.redactors.get(targetTask.workSession)) || this.engine.redactors.get(this.session.id);
       const inspected = await inspectTaskContext(this.engine.store, targetTask, a, {
         redact: taskRedact,
-        restrictPrivateMeta: Boolean(this.session.groupId || guest),
+        restrictPrivateMeta: Boolean(this.session.groupId || guest || taskGuest),
       });
       return { value: inspected.value, text: inspected.text };
     }
@@ -1852,13 +1935,24 @@ export class Tools {
         },
       };
     }
-    const addArgs = a.action === "add" && a.kind === "todo" && source?.newTask && a.key &&
+    const rawAddArgs = a.action === "add" && a.kind === "todo" && source?.newTask && a.key &&
       (await employee.state({ runs: false })).tasks.some((t) => t.key === a.key && !(t.chatSource?.session === this.session.id && t.chatSource?.seq === source.seq))
       ? { ...a, key: undefined } : a;
+    // Strip untrusted model-supplied source/origin fields; trust only host-derived execOpts.origin.
+    const { source: _untrustedSource, origin: _untrustedOrigin, ...addArgs } = rawAddArgs;
+    const execOrigin: MemoryOrigin = this.session.taskId ? "model_task" : "model_chat";
     const result = await employee.execute(
       this.session.taskId || "",
       { ...addArgs, ...(a.action === "add" && (!this.session.employeeId || this.session.taskId) ? { cwd: this.session.cwd } : {}) },
-      undefined, placement, stepFiles, preview,
+      undefined,
+      placement,
+      stepFiles,
+      preview,
+      {
+        origin: execOrigin,
+        sessionId: this.session.id,
+        actorId: source?.actorId || source?.group?.from?.id || this.session.ownerId,
+      },
     );
     if (a.action === "vault_get" && result.secret) {
       const credential = JSON.parse(result.secret);

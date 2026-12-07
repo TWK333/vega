@@ -19,6 +19,9 @@ import { assert, id, clone, clip, sleep, type Obj } from "./util";
 import { Vault, VAULT_USAGE } from "./vault";
 import { requireSceneModel, schedulerLimits, type Config } from "./config";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
+import { extractGitAuditEvidence, type GitAuditEvidence } from "./agent-phase";
+import type { GitGuardKind } from "./shell-policy";
+import type { MemoryAuditor } from "./memory-audit";
 import { loadRows, baseRecord, saveRows } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
 import { assertNameFree } from "./names";
@@ -81,6 +84,31 @@ import {
 
 export type Execution = Pick<Session, "localAgent" | "localBrowser" | "clientId" | "clientName" | "browserClientId" | "localPlatform" | "ownerId" | "preferredClientId"> & { browserClientName?: string };
 export type Owner = { token: string; name: string };
+export type BlockedActionRecord = {
+  actionId: string;
+  kind: GitGuardKind;
+  fingerprints: string[];
+  command: string;
+  cwd?: string;
+  summary: string;
+  safeAlternative: string;
+  at: number;
+};
+export type PendingActionApproval = {
+  actionId: string;
+  kind: GitGuardKind;
+  fingerprints: string[];
+  command: string;
+  cwd?: string;
+  summary: string;
+  revision: number;
+};
+export type ApprovedActionGrant = {
+  fingerprint: string;
+  revision: number;
+  approvedAt: number;
+  used?: boolean;
+};
 export type Task = Obj & TaskChainFields & {
   id: string;
   title?: string;
@@ -117,6 +145,16 @@ export type Task = Obj & TaskChainFields & {
   backoffYield?: boolean;
   /** True once the task has ever undergone recovery; prevents fresh-task shortcut even after the active recovery cycle clears. */
   hadRecovery?: boolean;
+  /** Ephemeral map of high-risk Git actions recently blocked by runtime policy in this task cycle (capped to 32). */
+  blockedActions?: Record<string, BlockedActionRecord>;
+  /** Pending high-risk action awaiting explicit user approval (bound via task_request_approval.actionId). */
+  pendingActionApproval?: PendingActionApproval;
+  /** Scoped single-use/revision-bound grants produced when the user approves a pendingActionApproval. */
+  approvedActions?: ApprovedActionGrant[];
+  /** Host-derived tamper-proof Git execution audit recorded at task completion. */
+  gitAudit?: GitAuditEvidence;
+  /** Recorded when task_complete succeeded via an approved partial-delivery waiver (blocks clean memory corroboration). */
+  hadApprovedPartial?: boolean;
 };
 export type RecoveryKind = "fault" | "restart";
 export type TickMode = "all" | "maintenance" | "phase1" | "phase2" | "quantum_fallback";
@@ -413,6 +451,49 @@ const matchPartialDeliveryOption = (assist: TaskAssist | undefined, answerText: 
   if (opt.partialDelivery !== true || opt.needsDetail === true || !opt.waiveSteps?.length) return undefined;
   return opt;
 };
+const BLOCKED_ACTIONS_MAX = 32;
+const GIT_OUTLINE_STEP_RE = /(?:基线|分支|worktree|branch|git|合并|合入|推送|push|主干|发版|baseline|merge|rebase|cherry-pick)/i;
+const MEMORY_ACTIONS = new Set([
+  "memory_search",
+  "memory_propose",
+  "memory_resolve",
+  "memory_pin",
+  "memory_forget",
+  "remember",
+  "forget",
+]);
+const VALID_MEMORY_ORIGINS = new Set<MemoryOrigin>(["ui", "model_chat", "model_task", "extract"]);
+const TRANSPORT_FAILURE_RE = /\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|ERR_SOCKS|ERR_CONNECTION_\w+|HTTP\s*(?:429|502|503|504|520|522|524)|ProviderError|Response exceeds byte limit|stream idle|turn_aborted|signal:\s*killed|OOMKilled)\b/i;
+
+function clearActionApprovalState(t: Task) {
+  delete t.blockedActions;
+  delete t.pendingActionApproval;
+  delete t.approvedActions;
+}
+
+function unapprovedGitSteps(gitAudit: GitAuditEvidence | undefined): Array<{ index: number; content: string }> {
+  if (!gitAudit?.unapprovedHighRisk.length) return [];
+  return gitAudit.unapprovedHighRisk.map((op, i) => ({
+    index: i + 1,
+    content: `[未审批高危 Git 操作 · ${op.kind}] ${op.summary}${op.dir ? `（目录：${op.dir}）` : ""} — ${clip(op.segment, 140)}`,
+  }));
+}
+
+function findGitOutlineContradictions(
+  review: readonly Obj[] | undefined,
+  gitAudit: GitAuditEvidence | undefined,
+): Array<{ requirement: string; conflict: string }> {
+  if (!review?.length || !gitAudit?.unapprovedHighRisk.length) return [];
+  const summary = gitAudit.unapprovedHighRisk.map((op) => `${op.kind}: ${op.summary}`).join("；");
+  const out: Array<{ requirement: string; conflict: string }> = [];
+  for (const item of review) {
+    if (item?.status !== "met" || typeof item.requirement !== "string") continue;
+    if (GIT_OUTLINE_STEP_RE.test(item.requirement)) {
+      out.push({ requirement: item.requirement.trim(), conflict: summary });
+    }
+  }
+  return out;
+}
 const outlineSteps = (t: Task, unfinished = unfinishedSteps(t.plan)) =>
   [...new Set<string>([...(t.outlineReferences || []), ...unfinished.map((step) => step.content.trim())])];
 /** Tools that only manage plan/memory/completion rather than producing new execution evidence. */
@@ -601,10 +682,16 @@ import {
   extractMemoryCandidates,
   pruneMemories,
   applyFeedback,
+  computeMemoryRulesFingerprint,
+  taintMemoriesByTask,
+  corroborateRecalledMemories,
+  penalizeRecalledMemories,
   ACTIVE_MEMORY_CAP,
   type MemoryRecord,
   type MemoryScene,
   type MemoryKind,
+  type MemoryOrigin,
+  type MemoryTaintReason,
   type ResolveInput,
 } from "./memory";
 export {
@@ -740,8 +827,135 @@ export class Employee {
   takeovers = new Map<string, { until: number; accepted: boolean }>();
   lastActivity = Date.now();
   lastWorkspaceGcAt = 0;
+  private memoryAuditor: MemoryAuditor | null = null;
+  private lastMemoryAuditSweepAt = 0;
   locked = false;
   nativePresence?: Presence;
+  /** Attach/detach the process-wide MemoryAuditor on the root Employee so all member bots share it. */
+  setMemoryAuditor(auditor: MemoryAuditor | null): void {
+    (this.root || this).memoryAuditor = auditor;
+  }
+  private get auditor(): MemoryAuditor | null {
+    return (this.root || this).memoryAuditor;
+  }
+  isDeletingOrResetting(): boolean {
+    return Boolean(this.deleting || this.resetting || this.deleted);
+  }
+  async listOwnerEmployeeIds(ownerId: string): Promise<string[]> {
+    if (!ownerId) return [];
+    const active = (await this.all()).filter((e) => !e.deleting && !e.deleted);
+    const profiles = await Promise.all(active.map((e) => e.profile().catch(() => undefined)));
+    return profiles
+      .filter((p): p is EmployeeProfile => Boolean(p && p.ownerId === ownerId))
+      .map((p) => p.id);
+  }
+  /** Compact active task.plan block for post-fold retention across manual compress and emergency compaction. */
+  async getActivePlanSummary(taskId: string): Promise<string | undefined> {
+    const task = await this.findTask(taskId);
+    if (!task || !Array.isArray(task.plan) || !task.plan.length) return undefined;
+    const lines = (task.plan as Obj[])
+      .slice(0, 20)
+      .map((st, i) => `${i + 1}. [${st.status}] ${clip(String(st.content || "").replace(/\s+/g, " ").trim(), 140)}`);
+    const extra = task.plan.length > 20 ? `\n…（其余 ${task.plan.length - 20} 步已省略）` : "";
+    const meta: string[] = [];
+    if (Array.isArray(task.baselinePlan) && task.baselinePlan.length) meta.push(`基线步骤=${task.baselinePlan.length}`);
+    if (task.outlineReviewRequired) meta.push("已偏离原基线（交付前须 outlineReview）");
+    return `[当前生效任务计划（折叠后仍生效，更新时须保留原基线步骤）${meta.length ? ` · ${meta.join("；")}` : ""}]\n${lines.join("\n")}${extra}`;
+  }
+  /** Atomically verify & consume unused revision-scoped approval grants for ALL fingerprints in a command (no piggyback bypass). */
+  async consumeApprovedActions(taskId: string, fingerprints: readonly string[]): Promise<boolean> {
+    const required = [...new Set(fingerprints.filter(Boolean))];
+    if (!required.length) return true;
+    return await this.updateTask(
+      taskId,
+      (t) => {
+        const rev = t.revision || 0;
+        const grants = Array.isArray(t.approvedActions) ? t.approvedActions : [];
+        const matched: ApprovedActionGrant[] = [];
+        for (const fp of required) {
+          const grant = grants.find((g) => g.fingerprint === fp && g.revision === rev && !g.used && !matched.includes(g));
+          if (!grant) return false;
+          matched.push(grant);
+        }
+        for (const grant of matched) grant.used = true;
+        return true;
+      },
+      { schedule: false, notify: false },
+    );
+  }
+  /** Persist a recently blocked high-risk Git command under a bounded map (`<= 32` entries) for `task_request_approval(actionId)`. */
+  async recordBlockedAction(
+    taskId: string,
+    record: Omit<BlockedActionRecord, "actionId" | "at">,
+  ): Promise<BlockedActionRecord> {
+    const now = Date.now();
+    const actionId = id("ga");
+    const entry: BlockedActionRecord = { ...record, actionId, at: now };
+    await this.updateTask(
+      taskId,
+      (t) => {
+        const map: Record<string, BlockedActionRecord> = { ...(t.blockedActions || {}), [actionId]: entry };
+        const keys = Object.keys(map);
+        if (keys.length > BLOCKED_ACTIONS_MAX) {
+          keys.sort((a, b) => (map[a]?.at || 0) - (map[b]?.at || 0));
+          for (const oldKey of keys.slice(0, keys.length - BLOCKED_ACTIONS_MAX)) delete map[oldKey];
+        }
+        t.blockedActions = map;
+      },
+      { schedule: false, notify: false },
+    );
+    return entry;
+  }
+  /** Host-derived Git execution audit across the task's main session and child coding/ui-polish phase sessions. */
+  private async collectTaskGitAudit(task: Task, sessionRows: readonly Message[]): Promise<GitAuditEvidence> {
+    const approvedFingerprints = new Set<string>(
+      Array.isArray(task.approvedActions)
+        ? task.approvedActions.map((g) => g.fingerprint).filter(Boolean)
+        : [],
+    );
+    const phaseTranscripts: Array<{
+      phaseSession: string;
+      role?: "code_agent" | "browser_agent" | "ui_polish_agent";
+      sinceSeq?: number;
+      rows: readonly Message[];
+    }> = [];
+    if (task.workSession) {
+      const siblings = await this.store.sessionsByStageSource(task.workSession).catch(() => [] as Session[]);
+      const boundaryAt = typeof task.cycleBoundaryAt === "number" ? task.cycleBoundaryAt : 0;
+      for (const child of siblings) {
+        if (child.phaseRole !== "code_agent" && child.phaseRole !== "ui_polish_agent") continue;
+        let sinceSeq = 0;
+        if (boundaryAt > 0) {
+          const runs = Array.isArray(child.phaseRuns) ? child.phaseRuns : [];
+          const runAfter = runs.find((r) => (r.startedAt || 0) >= boundaryAt);
+          if (!runAfter && (child.createdAt || 0) < boundaryAt) continue;
+          if (runAfter && typeof runAfter.startMsgSeq === "number" && runAfter.startMsgSeq > 0) {
+            sinceSeq = runAfter.startMsgSeq;
+          }
+        }
+        const childRows = (await this.store.sharedMessages(child.id).catch(() => ({ rows: [] as readonly Message[] }))).rows;
+        phaseTranscripts.push({
+          phaseSession: child.id,
+          role: child.phaseRole,
+          ...(sinceSeq > 0 ? { sinceSeq } : {}),
+          rows: childRows,
+        });
+      }
+    }
+    const workSessionCwd = task.workSession
+      ? (await this.store.session(task.workSession).catch(() => undefined))?.cwd
+      : undefined;
+    const isWindows = task.execution?.localAgent
+      ? task.execution.localPlatform === "windows"
+      : (!cloudEnabled() && process.platform === "win32");
+    return extractGitAuditEvidence(sessionRows, {
+      cycleBoundarySeq: typeof task.cycleBoundarySeq === "number" ? task.cycleBoundarySeq : 0,
+      approvedFingerprints,
+      phaseTranscripts,
+      defaultDir: workSessionCwd || task.cwd,
+      windows: isWindows,
+    });
+  }
   /** 创建者的密码本，只看适用于这位热心市民的条目；`vaults` 只持有共享密钥。 */
   get vault(): Vault {
     return this.vaults.scoped(this.employeeId, async () => (await this.profile()).ownerId || this.employeeId);
@@ -1275,6 +1489,23 @@ export class Employee {
         this.lastWorkspaceGcAt = now;
         void Promise.all(employees.map((employee) => employee.gcChainWorkspaces(now).catch(() => {})));
       }
+      const auditor = this.auditor;
+      if (auditor && now - this.lastMemoryAuditSweepAt >= 24 * 3600_000) {
+        this.lastMemoryAuditSweepAt = now;
+        void Promise.all(
+          employees.map(async (employee) => {
+            try {
+              const prof = await employee.profile();
+              if (prof.sleeping || !(prof.memories as MemoryRecord[]).length) return;
+              const pub = await getWorkPrinciples(this.store, prof.ownerId);
+              const fp = computeMemoryRulesFingerprint(effectiveWorkPrinciples(pub, prof.instruction));
+              if (auditor.needsAudit(prof.memories as MemoryRecord[], fp)) {
+                auditor.scheduleEmployeeAudit(employee.employeeId);
+              }
+            } catch {}
+          }),
+        );
+      }
     } finally {
       this.draining = false;
       if (this.rerun) {
@@ -1717,6 +1948,24 @@ export class Employee {
     const pruned = pruneMemories(state.memories as MemoryRecord[]);
     state.memories = pruned.memories;
     if (migrated.changed || pruned.changed || droppedDuties) await this.save(state);
+    const auditor = this.auditor;
+    const closed = Boolean((this.root || this).closed || this.closed);
+    if (auditor && !closed && !state.sleeping && !this.deleting && !this.deleted && !this.resetting && (state.memories as MemoryRecord[]).length > 0) {
+      const ownerId = state.ownerId;
+      const instruction = state.instruction;
+      const memoriesSnapshot = state.memories as MemoryRecord[];
+      this.store.afterCommit(() => {
+        if ((this.root || this).closed || this.closed || this.deleting || this.deleted || this.resetting) return;
+        void getWorkPrinciples(this.store, ownerId)
+          .then((pub) => {
+            const fp = computeMemoryRulesFingerprint(effectiveWorkPrinciples(pub, instruction));
+            if (auditor.needsAudit(memoriesSnapshot, fp)) {
+              auditor.scheduleEmployeeAudit(this.employeeId);
+            }
+          })
+          .catch(() => {});
+      });
+    }
     return state;
   }
   /** 绑定新任务的执行位置：默认在云端执行，浏览器端与执行端一致；发生任务交接时才切到客户端。 */
@@ -2202,6 +2451,10 @@ export class Employee {
       for (const peer of peers) peer.chainTitle = resolvedChainTitle;
     }
     if (relation === "retry") {
+      const retried = taintMemoriesByTask(s.memories as MemoryRecord[], source.id, ["task_failed"], Date.now());
+      if (retried.changed) {
+        this.store.afterCommit(() => this.auditor?.scheduleEmployeeAudit(this.employeeId));
+      }
       const parentId = source.status === "sealed"
         ? nonSealedAncestor?.id
         : (source.parentId ? (this.nearestNonSealedAncestor(s, source)?.id ?? source.parentId) : undefined);
@@ -2248,6 +2501,9 @@ export class Employee {
       (t.status === "running" || allowedWhileWorkspaceWait) && this.busy.has(caller),
       "Task is no longer running",
     );
+    if (MEMORY_ACTIONS.has(action) && t.group && !t.group.byOwner) {
+      assert(false, "该群任务由非归属用户发起，长期记忆仅归属用户可用");
+    }
     if (
       [
         "list",
@@ -2292,6 +2548,7 @@ export class Employee {
     boundExecution?: { execution: Execution; cwd: string; note?: string; deviceOnly?: boolean },
     stepFiles: { name: string; data: Buffer }[] = [],
     preview?: CollectedPreview,
+    execOpts?: { origin?: MemoryOrigin; sessionId?: string; actorId?: string },
   ): Promise<{ value: any; stop?: boolean; secret?: string }> {
     const action = a.action;
     assert(!this.deleting, "Employee is being deleted");
@@ -2302,6 +2559,26 @@ export class Employee {
         typeof a.text === "string" && [...a.text].length <= 8000,
         "text exceeds 8000",
       );
+    const rawOrigin =
+      execOpts?.origin ??
+      (typeof a.origin === "string" && VALID_MEMORY_ORIGINS.has(a.origin as MemoryOrigin)
+        ? (a.origin as MemoryOrigin)
+        : undefined);
+    const effectiveOrigin: MemoryOrigin = caller ? "model_task" : (rawOrigin ?? "ui");
+    const byUser = effectiveOrigin === "ui";
+    if (action === "memory_audit") {
+      assert(byUser && !caller, "memory_audit is owner/UI only");
+      const auditor = this.auditor;
+      if (!auditor) {
+        await this.updateProfile((prof) => {
+          const pruned = pruneMemories(prof.memories as MemoryRecord[]);
+          prof.memories = pruned.memories;
+        });
+        return { value: { ok: true, audited: 0, note: "MemoryAuditor 未启用，已执行本地规则清理" } };
+      }
+      const res = await auditor.auditEmployeeNow(this.employeeId, { force: true });
+      return { value: res };
+    }
     const current = await this.authorizeTask(caller, a);
     if (action.startsWith("vault_")) {
       if (action === "vault_list")
@@ -2336,8 +2613,8 @@ export class Employee {
         await this.store.remove("preview", item.id).catch(() => {});
       }
     };
-    const profileSnapshot = ["list", "complete", "progress"].includes(action) ? await this.profile() : undefined;
-    const workPrinciples = ["list", "complete"].includes(action) ? await getWorkPrinciples(this.store, profileSnapshot!.ownerId) : "";
+    const profileSnapshot = ["list", "complete", "progress", "memory_propose", "remember"].includes(action) ? await this.profile() : undefined;
+    const workPrinciples = ["list", "complete", "memory_propose", "remember"].includes(action) ? await getWorkPrinciples(this.store, profileSnapshot!.ownerId) : "";
     const principlesText = (sInstruction: unknown) => effectiveWorkPrinciples(workPrinciples, sInstruction);
     type StagedComplete = {
       expectedRevision: number;
@@ -2366,15 +2643,18 @@ export class Employee {
     let stagedComplete: StagedComplete | undefined;
     let stagedStepOutput: StagedStepOutput | undefined;
     let stagedCommitted = false;
+    let preGitAudit: GitAuditEvidence | undefined;
     try {
       if (action === "complete") {
         assert(current && current.side !== "computer", "Complete requires the main task session");
         const content = String(a.text || "").trim();
         const run = this.busy.get(current.id);
+        const preSessionRows = current.workSession ? (await this.store.sharedMessages(current.workSession)).rows : [];
+        preGitAudit = current.workSession ? await this.collectTaskGitAudit(current, preSessionRows) : undefined;
         if (!current.supplementPending) {
           const since = current.deliveries?.at(-1)?.finishedAt || 0;
           const scope = () => JSON.stringify([current.revision, current.planRevision, current.plan, current.outlineReferences, current.workSession,
-            since, current.text, current.answer, current.approvedPartial, principlesText(profileSnapshot!.instruction)]);
+            since, current.text, current.answer, current.approvedPartial, current.approvedActions, principlesText(profileSnapshot!.instruction)]);
           const retry = a.outlineReviewRetry !== undefined;
           const draft = retry ? run?.outlineDraft : undefined;
           const retryValid = !retry || (!!draft && draft.token === a.outlineReviewRetry && draft.scope === scope());
@@ -2387,7 +2667,7 @@ export class Employee {
             const files = draft ? draft.files : (stepFiles.length ? stepFiles : undefined);
             const collectedPreview = draft ? draft.preview : preview;
             const pending = planUnresolved(current.plan);
-            const sessionRows = current.workSession ? (await this.store.sharedMessages(current.workSession)).rows : [];
+            const sessionRows = preSessionRows;
             const stepOutputs = (current.stepOutputs || []).filter((output: Obj) => output.session === current.workSession);
             const excludeAuto = stepOutputs.map((output: Obj) => output.ref);
             const planOk = this.planOptional(current) || (!!current.plan?.length && !pending.length && (current.planRevision || 0) === (current.revision || 0));
@@ -2443,7 +2723,21 @@ export class Employee {
               return [];
             });
             const accepted = unmet.length > 0 && matchesApprovedPartial(current, unmet);
-            const readyToStage = Boolean(evidence && planOk && summaryValid && !cited.error && outlineValid && !needsReview && !unchecked.length && (!unmet.length || accepted));
+            const gitContradictions = outlineValid ? findGitOutlineContradictions(review, preGitAudit) : [];
+            const gitUnapproved = unapprovedGitSteps(preGitAudit);
+            const gitAccepted = !gitUnapproved.length || matchesApprovedPartial(current, gitUnapproved);
+            const readyToStage = Boolean(
+              evidence &&
+              planOk &&
+              summaryValid &&
+              !cited.error &&
+              outlineValid &&
+              !needsReview &&
+              !unchecked.length &&
+              (!unmet.length || accepted) &&
+              !gitContradictions.length &&
+              gitAccepted,
+            );
             if (readyToStage) {
               const archive = { employeeId: this.employeeId, taskId: current.id, ownerId: profileSnapshot!.ownerId };
               const summaryRaw = summary?.trim() || "";
@@ -2617,6 +2911,7 @@ export class Employee {
         const prevPlanRows: Obj[] = Array.isArray(t.plan) ? t.plan : [];
         const prevPlan = JSON.stringify(prevPlanRows);
         const prevPlanRevision = t.planRevision;
+        let wholesaleOverwriteWarn = "";
         assert([...content].length <= 400, "task_progress.message is at most 400 chars");
         if (a.title !== undefined) t.title = cleanTaskTitleArg(a.title);
         if (a.chainTitle !== undefined) syncChain?.(a.chainTitle);
@@ -2666,6 +2961,13 @@ export class Employee {
           if (missing.length) {
             t.outlineReviewRequired = true;
             t.outlineReferences = [...new Set(missing)].slice(-50);
+            if (missing.length === (t.baselinePlan as string[]).length) {
+              const previewDropped = (t.baselinePlan as string[])
+                .slice(0, 8)
+                .map((s, idx) => `${idx + 1}) ${clip(s, 80)}`)
+                .join("；");
+              wholesaleOverwriteWarn = ` 注意：本次 plan 覆盖了原任务已登记的全部 ${t.baselinePlan.length} 条基线步骤（原基线：${previewDropped}${t.baselinePlan.length > 8 ? "…" : ""}）；若因上下文折叠误以为未建计划，请保留原基线步骤，否则交付前须逐项 outlineReview 核对原基线。`;
+            }
           } else {
             delete t.outlineReviewRequired;
             delete t.outlineReferences;
@@ -2735,7 +3037,7 @@ export class Employee {
             ? " previewUrl 为绑定用户登录态的平台鉴权沙盒预览地址，供已登录用户打开（勿用无登录态浏览器猜测域名访问）；若这是最终交付网页，请在 task_complete.preview 再次提交以挂为主交付产物。"
             : "";
           return { ok: true, stepOutput: { step: staged.step, ref: duplicate?.ref ?? staged.ref, duplicate: !!duplicate, ...(previewRef ? { previewUrl: previewRef.url } : {}) }, ...reviewHint,
-            next: (duplicate ? "相同产物已交付，本次未重复发送；继续剩余步骤，最终单独调用 task_complete。" : "Step output saved; continue the remaining work, then complete the task separately.") + previewHint };
+            next: (duplicate ? "相同产物已交付，本次未重复发送；继续剩余步骤，最终单独调用 task_complete。" : "Step output saved; continue the remaining work, then complete the task separately.") + previewHint + wholesaleOverwriteWarn };
         }
         const settled = !!t.plan?.length && !planUnresolved(t.plan).length;
         let stepOutputHint = "";
@@ -2765,11 +3067,11 @@ export class Employee {
             stepOutputHint = ` 提醒：更早的第 ${skippedArtifact.join("、")} 步尚未通过 stepOutput 输出阶段产物，而后续步骤已标为 completed；请尽快完成并用 task_progress(stepOutput={ step, text }) 输出，勿拖到最终交付。`;
           }
         }
-        const nextHint = settled
+        const nextHint = (settled
           ? (reviewHint.outlineReviewRequired
             ? "所有计划步骤已结束。请直接单独调用 task_complete 交付，并用 outlineReview（可用 changedStep 序号）核对 changedSteps，不要再重复调用 task_progress。"
             : "所有计划步骤已结束。请直接单独调用 task_complete 交付，不要再重复调用 task_progress。")
-          : `Continue the current step${stepOutputHint}`;
+          : `Continue the current step${stepOutputHint}`) + wholesaleOverwriteWarn;
         if (a.tellUser !== true) return { ok: true, toldUser: false, ...reviewHint, next: nextHint };
         // Key milestones only; progress is saved either way. Ordinary progress has no task card;
         // waiting/approval and final delivery attach the bound task (see complete()).
@@ -2777,7 +3079,7 @@ export class Employee {
         const skipped = !chatSession && !t.group ? "没有沟通会话"
           : told.length >= TELL_USER_MAX ? `本任务已告知 ${TELL_USER_MAX} 次，不再发送`
           : "";
-        if (skipped) return { ok: true, toldUser: false, tellUserSkipped: skipped, ...reviewHint, next: settled ? nextHint : `Progress saved; continue the current step${stepOutputHint}` };
+        if (skipped) return { ok: true, toldUser: false, tellUserSkipped: skipped, ...reviewHint, next: settled ? nextHint : `Progress saved; continue the current step${stepOutputHint}${wholesaleOverwriteWarn}` };
         t.toldUserAt = [...told, now];
         const quote = !t.group && t.chatSource?.session === chatSession && await this.store.message(chatSession!, t.chatSource.seq) ? await this.store.quote(chatSession!, t.chatSource.seq) : undefined;
         pendingTell = { session: chatSession || "", message: { role: "assistant", text: content, quote, progress: true, topicTaskId: t.group ? t.id : undefined }, group: t.group };
@@ -2829,6 +3131,7 @@ export class Employee {
                 pendingMemories: searchMemories(s.memories as MemoryRecord[], "", { status: "pending", limit: 30 }),
                 memoryCount: (s.memories as MemoryRecord[]).filter((m) => m.status === "active").length,
                 memoryPendingCount: (s.memories as MemoryRecord[]).filter((m) => m.status === "draft" || m.status === "conflict").length,
+                memoryAutoCleanedCount: (s.memories as MemoryRecord[]).filter((m) => m.status === "archived" && m.audit?.autoCleaned).length,
                 scenes: ["lightweight", "coding", "computer"],
               };
             }
@@ -3019,6 +3322,7 @@ export class Employee {
               const task = get();
               assert(!this.busy.has(task.id), "Stop running task first");
               this.clearBackgroundWait(task);
+              clearActionApprovalState(task);
               task.status = "cancelled";
               task.finishedAt = now;
               const sessions = [...new Set([task.workSession, task.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
@@ -3038,7 +3342,7 @@ export class Employee {
               }
               const since = t.deliveries?.at(-1)?.finishedAt || 0;
               const scope = () => JSON.stringify([t.revision, t.planRevision, t.plan, t.outlineReferences, t.workSession,
-                since, t.text, t.answer, t.approvedPartial, principlesText(s.instruction)]);
+                since, t.text, t.answer, t.approvedPartial, t.approvedActions, principlesText(s.instruction)]);
               const retry = a.outlineReviewRetry !== undefined;
               const draft = retry ? run?.outlineDraft : undefined;
               if (retry) {
@@ -3186,10 +3490,47 @@ export class Employee {
                 stop = true;
                 return { ok: true, status: "approval", next: "未完成的用户要求须经交代人确认，任务尚未交付；结束本轮等待批准。" };
               }
+              const gitAudit = preGitAudit;
+              const gitContradictions = findGitOutlineContradictions(review, gitAudit);
+              if (gitContradictions.length) {
+                return {
+                  ok: false,
+                  code: "outline_review_contradiction",
+                  contradictions: gitContradictions,
+                  unapprovedHighRisk: gitAudit?.unapprovedHighRisk || [],
+                  next: `宿主 Git 审计检测到本轮存在未经批准的高危 Git 操作（${gitContradictions[0].conflict}），与 outlineReview 中标为 met 的基线/分支要求矛盾；请先修正仓库/分支状态，或将受影响步骤标为 unmet/cancelled 交由用户确认。` + bodySavedHint,
+                };
+              }
+              const gitUnapproved = unapprovedGitSteps(gitAudit);
+              const gitAccepted = !gitUnapproved.length || matchesApprovedPartial(t, gitUnapproved);
+              if (gitUnapproved.length && !gitAccepted) {
+                t.status = "approval";
+                t.approval =
+                  "宿主 Git 审计检测到本轮执行了未经审批的高危 Git 操作，是否确认接受当前交付成果？拒绝后将恢复原任务以修正分支状态。\n当前成果：" +
+                  (summary?.trim() || clip(evidence, 400)) +
+                  "\n" +
+                  unfinishedText(gitUnapproved);
+                t.partialDelivery = partialKey(t, gitUnapproved);
+                delete t.approvedPartial;
+                delete t.lastUnmet;
+                delete t.lastUnmetGuard;
+                this.note(s, t, "confirm", "系统", t.approval);
+                stop = true;
+                return {
+                  ok: true,
+                  status: "approval",
+                  unapprovedHighRisk: gitAudit?.unapprovedHighRisk || [],
+                  next: "检测到未经批准的高危 Git 操作，已交由用户确认，任务尚未交付；结束本轮等待批准。",
+                };
+              }
+              const hadOutlineRewrite = Boolean(t.outlineReviewRequired || t.outlineReview?.length || review?.length);
+              const hadApprovedPartial = Boolean(t.approvedPartial);
+              if (hadApprovedPartial) t.hadApprovedPartial = true;
               delete t.partialDelivery;
               delete t.approvedPartial;
               delete t.lastUnmet;
               delete t.lastUnmetGuard;
+              clearActionApprovalState(t);
               if (review) t.outlineReview = review;
               delete t.outlineReviewRequired;
               delete t.outlineReferences;
@@ -3219,6 +3560,29 @@ export class Employee {
                   [rawSummary, evidence, rawDeliverable].map((text) => this.store.files.resolveTaskScreenshots(archive, text)),
                 );
               }
+              if (
+                gitAudit &&
+                (gitAudit.pushedRefs.length ||
+                  gitAudit.createdBranches.length ||
+                  gitAudit.highRiskOps.length ||
+                  gitAudit.blockedHighRiskCount > 0)
+              ) {
+                t.gitAudit = gitAudit;
+                const forcedPushes = gitAudit.pushedRefs.filter((p) => p.forced).map((p) => p.ref);
+                if (forcedPushes.length || gitAudit.highRiskOps.length) {
+                  const badgeParts: string[] = [];
+                  if (forcedPushes.length) badgeParts.push(`强推分支=${forcedPushes.join("、")}`);
+                  if (gitAudit.highRiskOps.length) {
+                    badgeParts.push(
+                      `高危操作=${gitAudit.highRiskOps.map((op) => `${op.kind}(${op.targetRef}${op.approved ? ",已审批" : ",未审批"})`).join("；")}`,
+                    );
+                  }
+                  const badge = `[宿主 Git 审计] ${badgeParts.join("；")}`;
+                  if (!t.completion.includes("[宿主 Git 审计]")) {
+                    t.completion = t.completion ? `${t.completion}\n${badge}` : badge;
+                  }
+                }
+              }
               t.completedRevision = t.revision || 0;
               t.deliverableRefs = cited.refs;
               delete t.deliverableNeeded;
@@ -3227,26 +3591,64 @@ export class Employee {
               delete t.waitingAssist;
               delete t.waitStreak;
 
-              const candidates = extractMemoryCandidates({
-                summary: t.summary,
-                result: evidence,
-                taskText: t.text,
-                cwd: t.cwd || s.cwd,
-                scene: t.side === "computer" || t.profile === "computer" ? "computer" : "coding",
-              });
+              const isGuestTask = Boolean(t.group && !t.group.byOwner);
               const suggestions: Obj[] = [];
-              for (const candidate of candidates) {
-                const proposed = proposeMemory(s.memories as MemoryRecord[], candidate, now);
-                if (!proposed.ok) continue;
-                suggestions.push({
-                  id: proposed.memory.id,
-                  claim: proposed.memory.claim,
-                  kind: proposed.memory.kind,
-                  status: proposed.memory.status,
-                  action: proposed.action,
+              let scheduleAudit = false;
+              const hasWorkPrinciplesComplete = Boolean(principlesText(s.instruction).trim());
+              if (!isGuestTask) {
+                const candidates = extractMemoryCandidates({
+                  summary: t.summary,
+                  result: evidence,
+                  taskText: t.text,
+                  cwd: t.cwd || s.cwd,
+                  scene: t.side === "computer" || t.profile === "computer" ? "computer" : "coding",
                 });
+                for (const candidate of candidates) {
+                  const proposed = proposeMemory(
+                    s.memories as MemoryRecord[],
+                    {
+                      ...candidate,
+                      origin: "extract",
+                      hasWorkPrinciples: hasWorkPrinciplesComplete,
+                      provenance: {
+                        taskId: t.id,
+                        ...(t.workSession ? { sessionId: t.workSession } : {}),
+                        byOwner: true,
+                      },
+                    },
+                    now,
+                  );
+                  if (!proposed.ok) continue;
+                  if (
+                    proposed.memory.audit?.verdict === "pending" ||
+                    proposed.action === "created" ||
+                    proposed.action === "draft" ||
+                    proposed.action === "updated"
+                  ) {
+                    scheduleAudit = true;
+                  }
+                  suggestions.push({
+                    id: proposed.memory.id,
+                    claim: proposed.memory.claim,
+                    kind: proposed.memory.kind,
+                    status: proposed.memory.status,
+                    action: proposed.action,
+                  });
+                }
               }
               t.memorySuggestions = suggestions;
+              const postTaints: MemoryTaintReason[] = [];
+              if (hadOutlineRewrite) postTaints.push("outline_rewritten");
+              if (gitAudit && gitAudit.unapprovedHighRisk.length > 0) postTaints.push("unapproved_destructive_op");
+              if (t.hadRecovery || (t.failures || 0) > 0 || hadApprovedPartial) postTaints.push("had_recovery");
+              if (isGuestTask) postTaints.push("guest_task");
+              if (postTaints.length) {
+                const tainted = taintMemoriesByTask(s.memories as MemoryRecord[], t.id, postTaints, now);
+                if (tainted.changed) scheduleAudit = true;
+              }
+              if (scheduleAudit) {
+                this.store.afterCommit(() => this.auditor?.scheduleEmployeeAudit(this.employeeId));
+              }
               pruneMemories(s.memories as MemoryRecord[], now);
               let previewRef: PreviewRef | undefined;
               if (reuseStaged) {
@@ -3320,10 +3722,28 @@ export class Employee {
               if (action === "ask") {
                 this.clearRecovery(t);
                 delete t.partialDelivery;
+                delete t.pendingActionApproval;
                 delete t.waitStreak;
+                if (typeof a.actionId === "string" && a.actionId.trim()) {
+                  const actionId = a.actionId.trim();
+                  const blocked = t.blockedActions?.[actionId];
+                  assert(blocked, "无效或已过期的 actionId；请核对最近一次 git_approval_required 拦截返回的 actionId");
+                  t.pendingActionApproval = {
+                    actionId: blocked.actionId,
+                    kind: blocked.kind,
+                    fingerprints: [...blocked.fingerprints],
+                    command: blocked.command,
+                    ...(blocked.cwd ? { cwd: blocked.cwd } : {}),
+                    summary: blocked.summary,
+                    revision: t.revision || 0,
+                  };
+                  const header = `[高危 Git 操作审批 · ${blocked.kind}]\n待审批操作：${blocked.summary}\n命令：${clip(blocked.command, 600)}${blocked.cwd ? `\n目录：${blocked.cwd}` : ""}`;
+                  t.approval = content.includes(blocked.command.slice(0, 80)) ? content : `${header}\n\n申请说明：${content}`;
+                } else {
+                  t.approval = content;
+                }
                 t.status = "approval";
-                t.approval = content;
-                this.note(s, t, "confirm", owner.name || "热心市民", content);
+                this.note(s, t, "confirm", owner.name || "热心市民", t.approval);
               }
               if (action === "help") {
                 if (a.chainTitle !== undefined) this.syncChainTitle(s, t, a.chainTitle);
@@ -3409,6 +3829,19 @@ export class Employee {
             case "memory_propose":
             case "remember": {
               const claim = String(a.claim || content || "").trim();
+              const liveTaints: MemoryTaintReason[] = [];
+              if (t && !byUser) {
+                if (t.outlineReviewRequired || (Array.isArray(t.outlineReview) && t.outlineReview.length > 0)) {
+                  liveTaints.push("outline_rewritten");
+                }
+                if (t.hadRecovery || (t.recovery?.attempts || 0) > 0) {
+                  liveTaints.push("had_recovery");
+                }
+                if (t.group && !t.group.byOwner) {
+                  liveTaints.push("guest_task");
+                }
+              }
+              const effPrinciples = principlesText(s.instruction);
               const result = proposeMemory(
                 s.memories as MemoryRecord[],
                 {
@@ -3419,9 +3852,18 @@ export class Employee {
                   tags: a.tags,
                   scene: a.memoryScene || a.scene || (t ? (t.side === "computer" || t.profile === "computer" ? "computer" : "coding") : "chat"),
                   id: a.id,
-                  pinned: a.pinned,
+                  pinned: byUser ? a.pinned : undefined,
                   ttl: a.ttl,
-                  source: a.source || (caller ? "model" : "user"),
+                  source: byUser ? (a.source || "ui") : undefined,
+                  origin: effectiveOrigin,
+                  hasWorkPrinciples: Boolean(effPrinciples.trim()),
+                  provenance: {
+                    ...(t ? { taskId: t.id } : {}),
+                    ...(execOpts?.sessionId ? { sessionId: execOpts.sessionId } : t?.workSession ? { sessionId: t.workSession } : {}),
+                    ...(execOpts?.actorId ? { actorId: execOpts.actorId } : {}),
+                    byOwner: t ? (!t.group || Boolean(t.group.byOwner)) : true,
+                    ...(liveTaints.length ? { tainted: liveTaints } : {}),
+                  },
                 },
                 now,
               );
@@ -3432,6 +3874,9 @@ export class Employee {
                 throw err;
               }
               pruneMemories(s.memories as MemoryRecord[], now);
+              if (!byUser && (result.memory.audit?.verdict === "pending" || result.action === "created" || result.action === "draft" || result.action === "updated")) {
+                this.store.afterCommit(() => this.auditor?.scheduleEmployeeAudit(this.employeeId));
+              }
               return {
                 id: result.memory.id,
                 status: result.memory.status,
@@ -3450,12 +3895,13 @@ export class Employee {
                 keepId: a.keepId,
                 claim: a.claim || (content || undefined),
                 signal: a.signal,
+                byUser,
               }, now);
               pruneMemories(s.memories as MemoryRecord[], now);
               return resolved;
             }
             case "memory_pin": {
-              const m = pinMemory(s.memories as MemoryRecord[], a.id, a.pinned !== false, now);
+              const m = pinMemory(s.memories as MemoryRecord[], a.id, a.pinned !== false, now, byUser);
               return { id: m.id, pinned: !!m.pinned, status: m.status };
             }
             case "memory_forget":
@@ -3827,7 +4273,13 @@ export class Employee {
               await assertNameFree(this, a.name, s);
               await this.runtime.groups?.checkName(this.employeeId, a.name.trim());
             }
+            const prevInstruction = s.instruction;
             for (const key of ["name", "instruction", "cwd"] as const) if (key in a) s[key] = a[key].trim();
+            if ("instruction" in a && s.instruction !== prevInstruction) {
+              this.store.afterCommit(() =>
+                this.auditor?.scheduleEmployeeAudit(this.employeeId, { principlesChanged: true, force: true }),
+              );
+            }
             const nowSleeping = Boolean(s.sleeping);
             if (wasSleeping !== nowSleeping) {
               if (nowSleeping) {
@@ -4006,6 +4458,7 @@ export class Employee {
               delete t.waitingAssist;
               delete t.waitStreak;
               t.approval = "";
+              clearActionApprovalState(t);
               t.recovery = undefined;
               t.workspaceWait = undefined;
               t.supplementPending = false;
@@ -4031,6 +4484,7 @@ export class Employee {
               this.clearBackgroundWait(t);
               delete t.partialDelivery;
               delete t.approvedPartial;
+              clearActionApprovalState(t);
               delete t.lastUnmet;
               delete t.lastUnmetGuard;
               t.result = "用户停止：续做前核对外部操作，不要重放。";
@@ -4100,6 +4554,17 @@ export class Employee {
               if (a.approved === true) {
                 if (t.partialDelivery) t.approvedPartial = t.partialDelivery;
                 delete t.partialDelivery;
+                if (t.pendingActionApproval) {
+                  const nowApproved = Date.now();
+                  const rev = t.revision || 0;
+                  t.approvedActions ||= [];
+                  for (const fp of t.pendingActionApproval.fingerprints) {
+                    if (!t.approvedActions.some((g) => !g.used && g.fingerprint === fp && g.revision === rev)) {
+                      t.approvedActions.push({ fingerprint: fp, revision: rev, approvedAt: nowApproved });
+                    }
+                  }
+                  delete t.pendingActionApproval;
+                }
                 t.answer = "用户仅批准以下操作：" + t.approval;
                 t.lastSupplement = undefined;
                 t.approval = "";
@@ -4108,6 +4573,30 @@ export class Employee {
                 delete t.waitStreak;
                 this.note(s, t, "approve", owner.name || "用户", t.answer);
                 chatReply = { text: "已批准执行", taskId: t.id };
+              } else if (t.pendingActionApproval) {
+                const rejectedAction = t.pendingActionApproval;
+                const rejectedApprovalText = [t.approval, rejectedAction.summary, rejectedAction.command].filter(Boolean).join("\n");
+                delete t.pendingActionApproval;
+                t.approval = "";
+                t.status = "queued";
+                t.nextCheckAt = 0;
+                delete t.waitStreak;
+                t.answer =
+                  `交代人拒绝了该高危 Git 操作（actionId=${rejectedAction.actionId}，${rejectedAction.summary}）；禁止重试或变相绕过该操作。请在不改写历史/不强推/不丢弃未提交改动的前提下选择安全替代方案（如改用全新分支名、保留现有分支或向用户说明），并保持原任务要求不变。`;
+                this.note(s, t, "answer", owner.name || "用户", t.answer);
+                chatReply = { text: "拒绝该高危操作，请使用安全替代方案继续原任务", taskId: t.id };
+                const nowReject = Date.now();
+                const tainted = taintMemoriesByTask(s.memories as MemoryRecord[], t.id, ["unapproved_destructive_op"], nowReject);
+                const penalized = penalizeRecalledMemories(
+                  s.memories as MemoryRecord[],
+                  t.recalledMemoryIds || [],
+                  "rejection",
+                  nowReject,
+                  rejectedApprovalText,
+                );
+                if (tainted.changed || penalized.changed) {
+                  this.store.afterCommit(() => this.auditor?.scheduleEmployeeAudit(this.employeeId));
+                }
               } else if (t.partialDelivery) {
                 delete t.partialDelivery;
                 delete t.approvedPartial;
@@ -4121,9 +4610,21 @@ export class Employee {
                 this.note(s, t, "answer", owner.name || "用户", t.answer);
                 chatReply = { text: "不接受部分交付，请继续原任务", taskId: t.id };
               } else {
+                const rejectedApprovalText = String(t.approval || "");
+                clearActionApprovalState(t);
                 t.status = "cancelled";
                 t.result = "审批被驳回";
                 t.finishedAt = Date.now();
+                const penalized = penalizeRecalledMemories(
+                  s.memories as MemoryRecord[],
+                  t.recalledMemoryIds || [],
+                  "rejection",
+                  t.finishedAt,
+                  rejectedApprovalText,
+                );
+                if (penalized.changed) {
+                  this.store.afterCommit(() => this.auditor?.scheduleEmployeeAudit(this.employeeId));
+                }
                 this.clearBackgroundWait(t);
                 const rejectSessions = [...new Set([t.workSession, t.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
                 this.store.afterCommit(() => {
@@ -4830,6 +5331,8 @@ export class Employee {
     task.nextCheckAt = upcoming;
     task.finishedAt = 0;
     task.completion = "";
+    delete task.hadApprovedPartial;
+    clearActionApprovalState(task);
     task.checkpoint = `用户要求按这个周期重复：${schedule.request}。下一拍 ${beijingDateTime(upcoming)}，只做这一件。`;
   }
   async tick(now = Date.now(), opts?: TickOptions): Promise<TickResult> {
@@ -5569,6 +6072,20 @@ export class Employee {
                   } else if (error) {
                     t.failures = (t.failures || 0) + 1;
                     this.recover(t, result);
+                    const failText = String(result || t.result || "");
+                    if (!TRANSPORT_FAILURE_RE.test(failText)) {
+                      const failAt = Date.now();
+                      const penalized = penalizeRecalledMemories(
+                        s.memories as MemoryRecord[],
+                        t.recalledMemoryIds || [],
+                        "failure",
+                        failAt,
+                      );
+                      const tainted = taintMemoriesByTask(s.memories as MemoryRecord[], t.id, ["task_failed"], failAt);
+                      if (penalized.changed || tainted.changed) {
+                        this.store.afterCommit(() => this.auditor?.scheduleEmployeeAudit(this.employeeId));
+                      }
+                    }
                     const requesterId = t.group
                       ? (t.group.requester.kind === "user" ? t.group.requester.id : undefined)
                       : s.ownerId || undefined;
@@ -5651,11 +6168,16 @@ export class Employee {
                   delete t.backoffYield;
                   t.finishedAt = Date.now();
                   if (t.status === "done") {
-                    if (Array.isArray(t.recalledMemoryIds)) {
-                      for (const mid of t.recalledMemoryIds) {
-                        const memory = (s.memories as MemoryRecord[]).find((item) => item.id === mid);
-                        if (memory) applyFeedback(memory, "success", t.finishedAt);
-                      }
+                    const cleanOwnerDone =
+                      (!t.group || Boolean(t.group.byOwner)) &&
+                      !t.hadRecovery &&
+                      !(t.failures || 0) &&
+                      !t.approvedPartial &&
+                      !t.hadApprovedPartial &&
+                      !t.outlineReview?.length &&
+                      !(t.gitAudit?.unapprovedHighRisk?.length);
+                    if (cleanOwnerDone && Array.isArray(t.recalledMemoryIds) && t.recalledMemoryIds.length) {
+                      corroborateRecalledMemories(s.memories as MemoryRecord[], t.recalledMemoryIds, t.id, t.finishedAt);
                     }
                     const requesterId = t.group
                       ? (t.group.requester.kind === "user" ? t.group.requester.id : undefined)
@@ -5666,11 +6188,18 @@ export class Employee {
                       userId: requesterId,
                       outcome: "done",
                     }).catch(() => {});
-                  } else if (t.status === "failed" && Array.isArray(t.recalledMemoryIds)) {
-                    for (const mid of t.recalledMemoryIds) {
-                      const memory = (s.memories as MemoryRecord[]).find((item) => item.id === mid);
-                      if (memory && !memory.pinned && !memory.lastVerifiedAt && (memory.kind === "procedure" || memory.kind === "environment")) {
-                        applyFeedback(memory, "unused", t.finishedAt);
+                  } else if (t.status === "failed" && !error) {
+                    const failText = String(result || t.result || "");
+                    if (!TRANSPORT_FAILURE_RE.test(failText)) {
+                      const penalized = penalizeRecalledMemories(
+                        s.memories as MemoryRecord[],
+                        t.recalledMemoryIds || [],
+                        "failure",
+                        t.finishedAt,
+                      );
+                      const tainted = taintMemoriesByTask(s.memories as MemoryRecord[], t.id, ["task_failed"], t.finishedAt);
+                      if (penalized.changed || tainted.changed) {
+                        this.store.afterCommit(() => this.auditor?.scheduleEmployeeAudit(this.employeeId));
                       }
                     }
                   }
