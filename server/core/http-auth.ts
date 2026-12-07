@@ -120,6 +120,11 @@ export async function gate(event: H3Event, path: string) {
   // 对外 MCP：Cursor / Claude 等只带该配置自己的令牌。不走网站 cookie、CSRF 或同源限制，令牌也不能用于其它 API。
   if (/^\/api\/mcp\/[^/]+$/.test(path)) return;
   sameOrigin(event, { allowNullOrigin: isHtmlPreviewFormPost(event, path) });
+  check(
+    event.method === "GET" || event.method === "POST",
+    405,
+    "Only GET and POST requests are allowed",
+  );
   if (path === "/api/health") {
     check(
       event.method === "GET" &&
@@ -141,7 +146,7 @@ export async function gate(event: H3Event, path: string) {
   const session = await auth.authenticate(getCookie(event, COOKIE));
   check(session, 401, "Please sign in");
   event.context.principal = session;
-  if (!["GET", "HEAD", "OPTIONS"].includes(event.method)) {
+  if (event.method !== "GET") {
     let csrfToken = getHeader(event, "x-csrf-token") || "";
     if (!csrfToken && isHtmlPreviewFormPost(event, path)) {
       const form = await bodyForm(event, HTML_PREVIEW_FORM_MAX_BYTES);
@@ -172,7 +177,7 @@ export async function gate(event: H3Event, path: string) {
   if (/^\/api\/groups(?:\/|$)/.test(path)) return;
   // 本人的密码本及个人工作原则：属于账号，不要求管理员权限。
   if (/^\/api\/me\/vault(?:\/|$)/.test(path)) return;
-  if (path === "/api/me/work-principles" && ["GET", "PUT"].includes(event.method)) return;
+  if (path === "/api/me/work-principles" && ["GET", "POST"].includes(event.method)) return;
   // 每人自己的对外 MCP：任何已登录账号都能管理自己的配置，管不了别人的，也不因此获得管理权限。
   if (/^\/api\/me\/external-mcp(?:\/|$)/.test(path)) return;
   // 每人自己的工作区文件：非只读账号可读写，只读账号仅允许浏览、预览、下载与打包导出。
@@ -180,7 +185,6 @@ export async function gate(event: H3Event, path: string) {
     /^\/api\/me\/workspace(?:\/|$)/.test(path) &&
     (role === "operator" ||
       event.method === "GET" ||
-      event.method === "HEAD" ||
       (path === "/api/me/workspace/zip" && event.method === "POST"))
   )
     return;
@@ -191,8 +195,7 @@ export async function gate(event: H3Event, path: string) {
   if (
     role === "operator" &&
     ((path === "/api/sessions" && event.method === "POST") ||
-      (/^\/api\/sessions\//.test(path) &&
-        ["POST", "DELETE"].includes(event.method)))
+      (/^\/api\/sessions\//.test(path) && event.method === "POST"))
   )
     return;
   if (

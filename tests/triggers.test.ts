@@ -39,7 +39,7 @@ test("personal trigger CRUD encrypts secrets, preserves edits and rejects other 
     const saved = await store.object<any>("trigger:user:u1", item.id);
     assert(!JSON.stringify(saved).includes("key=secret") && !JSON.stringify(saved).includes("secret-header"));
     assert.equal((await triggersApi(engine.triggers, bob, "GET", [], {}) as any).triggers.length, 0);
-    await assert.rejects(triggersApi(engine.triggers, bob, "PATCH", [item.id], { enabled: false }), /不存在/);
+    await assert.rejects(triggersApi(engine.triggers, bob, "POST", [item.id, "update"], { enabled: false }), /不存在/);
     await assert.rejects(triggersApi(engine.triggers, { ...alice, role: "viewer" }, "GET", [], {}), /只读/);
     await assert.rejects(triggersApi(engine.triggers, alice, "POST", [], { ...input, name: "bad", url: "http://127.0.0.1/" }), /内网|本机/);
     await assert.rejects(triggersApi(engine.triggers, alice, "POST", [], { ...input, body: '{"x":{{message}}}' }), /JSON/);
@@ -56,11 +56,11 @@ test("personal trigger CRUD encrypts secrets, preserves edits and rejects other 
     assert.equal(sent[0].url, changedUrl);
     assert.equal(sent[0].headers.Authorization, "Bearer secret-header");
     assert.equal(sent[0].body.text.content, '热心市民小周: 引号"\n换行 / ');
-    await triggersApi(engine.triggers, alice, "PATCH", [item.id], { enabled: false });
+    await triggersApi(engine.triggers, alice, "POST", [item.id, "update"], { enabled: false });
     engine.triggers.fire(alice.id, { employeeId: "e", employeeName: "热心市民小周", message: "disabled", groupName: "" });
     await Promise.allSettled([...engine.triggers.pending]);
     assert.equal(sent.length, 1);
-    await triggersApi(engine.triggers, alice, "DELETE", [item.id], {});
+    await triggersApi(engine.triggers, alice, "POST", [item.id, "delete"], {});
     assert.deepEqual(await engine.triggers.list(alice.id), []);
   } finally { await close(); }
 });

@@ -475,7 +475,7 @@ test(
       assert.equal((await readRes.json() as any).content, "# 标题\n内容");
 
       const saveRes = await fetch(base + "/api/me/workspace/content", {
-        method: "PUT",
+        method: "POST",
         headers: h(),
         body: JSON.stringify({ path: "项目文档/说明.md", content: "# 已更新" }),
       });
@@ -536,15 +536,17 @@ test(
       assert.equal(pvListVw.status, 200);
       assert.equal((await pvListVw.json() as any).previews.length, 0);
 
-      const pvDelVw = await fetch(base + `/api/me/workspace/previews/${seededPreview.id}`, {
-        method: "DELETE",
-        headers: { Cookie: vw.cookie, "X-CSRF-Token": vw.csrf },
+      const pvDelVw = await fetch(base + `/api/me/workspace/previews/${seededPreview.id}/delete`, {
+        method: "POST",
+        headers: { Cookie: vw.cookie, "X-CSRF-Token": vw.csrf, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
       });
       assert.equal(pvDelVw.status, 403);
 
-      const pvDelOp = await fetch(base + `/api/me/workspace/previews/${seededPreview.id}`, {
-        method: "DELETE",
-        headers: { Cookie: op.cookie, "X-CSRF-Token": op.csrf },
+      const pvDelOp = await fetch(base + `/api/me/workspace/previews/${seededPreview.id}/delete`, {
+        method: "POST",
+        headers: h(),
+        body: JSON.stringify({}),
       });
       assert.equal(pvDelOp.status, 200);
       const pvListAfter = await fetch(base + "/api/me/workspace/previews", { headers: { Cookie: op.cookie } });

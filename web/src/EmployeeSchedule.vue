@@ -527,7 +527,7 @@ async function submitForm() {
   saving.value = true;
   try {
     const result = editingTaskId.value
-      ? await props.api(`${scheduleBase()}/${encodeURIComponent(editingTaskId.value)}`, "PATCH", payload)
+      ? await props.api(`${scheduleBase()}/${encodeURIComponent(editingTaskId.value)}/update`, "POST", payload)
       : await props.api(scheduleBase(), "POST", payload);
     if (disposed) return;
     const isEdit = !!editingTaskId.value;
@@ -589,7 +589,7 @@ async function toggleEnabled(item) {
   busyTaskId.value = item.taskId;
   patchTaskPausedLocal(item.taskId, nextPaused);
   try {
-    await props.api(`${scheduleBase()}/${encodeURIComponent(item.taskId)}`, "PATCH", {
+    await props.api(`${scheduleBase()}/${encodeURIComponent(item.taskId)}/update`, "POST", {
       enabled: wasPaused,
     });
     if (disposed) return;
@@ -627,7 +627,7 @@ async function removeSchedule(item) {
   if (!window.confirm(`删除定时会话「${item.title}」？此操作不可撤销。`)) return;
   busyTaskId.value = item.taskId;
   try {
-    await props.api(`${scheduleBase()}/${encodeURIComponent(item.taskId)}`, "DELETE");
+    await props.api(`${scheduleBase()}/${encodeURIComponent(item.taskId)}/delete`, "POST", {});
     if (disposed) return;
     if (editingTaskId.value === item.taskId) closeForm();
     refreshAll({ silent: true });

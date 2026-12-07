@@ -627,7 +627,7 @@ export async function triggersApi(triggers: Triggers, user: User, method: string
   if (!path.length && method === "POST") return { trigger: await triggers.save(user.id, input, siteOrigin) };
   if (path.length === 1 && path[0] === "generate-script" && method === "POST") return await triggers.generateScript(user.id, input);
   if (path.length === 1 && path[0] === "test-script" && method === "POST") return await triggers.testScript(input, siteOrigin);
-  if (path.length === 1 && method === "PATCH") { await triggers.setEnabled(user.id, path[0], input.enabled); return { ok: true }; }
-  if (path.length === 1 && method === "DELETE") { await triggers.remove(user.id, path[0]); return { ok: true }; }
+  if (path.length === 2 && path[1] === "update" && method === "POST") { await triggers.setEnabled(user.id, path[0], input.enabled); return { ok: true }; }
+  if (path.length === 2 && path[1] === "delete" && method === "POST") { await triggers.remove(user.id, path[0]); return { ok: true }; }
   check(false, 404, "触发器接口不存在");
 }

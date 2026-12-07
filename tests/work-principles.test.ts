@@ -203,7 +203,7 @@ test("personal settings expose shared principles to everyone without changing pr
   assert.match(settings, /<WorkPrinciplesSettings\b/);
   assert.doesNotMatch(adminOnly, /WorkPrinciplesSettings/);
   assert.match(page, /仅对你名下的热心市民生效/);
-  assert.match(page, /api\("\/me\/work-principles", "PUT"/);
+  assert.match(page, /api\("\/me\/work-principles", "POST"/);
   assert.doesNotMatch(page, /props\.config/);
   assert.match(page, /maxlength="8000"/);
   assert.match(employee, /v-model="(?:employee\.instruction|draftInstruction)"/);

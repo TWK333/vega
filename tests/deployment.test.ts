@@ -177,7 +177,7 @@ test(
         },
         contextMode: "acp",
       };
-      const saved = await api("/config", "PUT", config);
+      const saved = await api("/config", "POST", config);
       assert.equal(saved.provider.test.apiKey, "__stored_secret__");
       const session = await api("/sessions", "POST", { cwd: dir });
       const { ticket } = await api("/events", "POST", {});

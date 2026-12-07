@@ -109,7 +109,7 @@ test("MCP connection test endpoint reports connected, disabled, auth_required, a
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   try {
-    await employeeCapabilities(a, alice, "PUT", ["mcp"], {
+    await employeeCapabilities(a, alice, "POST", ["mcp"], {
       mcp: {
         ok: { url: base + "/mcp" },
         needAuth: { url: base + "/auth-only" },
@@ -257,7 +257,7 @@ test("MCP OAuth 2.1 full lifecycle: discovery, DCR, PKCE callback, runtime auth,
 
   try {
     // 1. Save remote OAuth MCP server
-    await employeeCapabilities(a, alice, "PUT", ["mcp"], {
+    await employeeCapabilities(a, alice, "POST", ["mcp"], {
       mcp: { figma: { url: `${base}/mcp`, oauth: true } },
     }, opts);
 
@@ -326,7 +326,7 @@ test("MCP OAuth 2.1 full lifecycle: discovery, DCR, PKCE callback, runtime auth,
     assert.match(callJson, /credential redacted/);
 
     // 7. Revoking OAuth clears stored credentials and returns to auth_required
-    await employeeCapabilities(a, alice, "DELETE", ["mcp", "oauth", "figma"], {}, opts);
+    await employeeCapabilities(a, alice, "POST", ["mcp", "oauth", "revoke"], { name: "figma" }, opts);
     assert.equal(await store.object(mcpOAuthKind(a.employeeId), "figma"), undefined);
     const afterRevoke = await employeeCapabilities(a, alice, "POST", ["mcp", "test"], { name: "figma" }, opts) as any;
     assert.equal(afterRevoke.results.figma.status, "auth_required");

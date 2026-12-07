@@ -614,7 +614,7 @@ export default defineEventHandler(async (event) => {
     path.length === 2 &&
     isHtmlPreviewFormPost(event, "/api/previews/html");
   let a: Obj = {};
-  if (["POST", "PUT", "PATCH"].includes(method)) {
+  if (method === "POST") {
     try {
       a = htmlPreviewForm
         ? await bodyForm(event, HTML_PREVIEW_FORM_MAX_BYTES)
@@ -662,8 +662,9 @@ export default defineEventHandler(async (event) => {
       check(user.role === "admin", 403, "Administrator permission required");
       const isExport = path[1] === "sessions" && path.length === 4 && path[3] === "export";
       check(
-        (isExport && (method === "GET" || method === "HEAD")) ||
-          (method === "GET" && path[1] === "sessions" && (path.length === 2 || path.length === 3)),
+        method === "GET" &&
+          path[1] === "sessions" &&
+          (isExport || path.length === 2 || path.length === 3),
         404,
         "Debug route not found",
       );
@@ -674,10 +675,12 @@ export default defineEventHandler(async (event) => {
         const narrator = session.groupId && !session.employeeId && !session.taskId
           ? (await engine.groups.get(session.groupId))?.narrator?.session : undefined;
         check(session.employeeId || session.taskId || narrator === session.id, 404, "Debug session not found");
+        if (getRequestURL(event).searchParams.get("check") === "1") {
+          return { ok: true };
+        }
         setHeader(event, "Content-Type", "application/json; charset=utf-8");
         setHeader(event, "Content-Disposition", `attachment; filename="${safeExportFilename(session.id)}"`);
         setHeader(event, "X-Accel-Buffering", "no");
-        if (method === "HEAD") return "";
         const acceptEncoding = String(getRequestHeaders(event)["accept-encoding"] || "");
         const useGzip = /\bgzip\b/i.test(acceptEncoding);
         if (useGzip) {
@@ -862,14 +865,14 @@ export default defineEventHandler(async (event) => {
           });
         }
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以调整思绪设置");
-        if (path.length === 3 && method === "PATCH") {
+        if (path.length === 4 && path[3] === "settings" && method === "POST") {
           check(typeof a.autoEnabled === "boolean", 400, "autoEnabled 必须是布尔值");
           return await engine.thoughts.setAutoEnabled(employee.employeeId, a.autoEnabled, user.id);
         }
-        if (path.length === 3 && method === "DELETE") {
+        if (path.length === 4 && path[3] === "clear" && method === "POST") {
           return await engine.thoughts.clearThoughts(employee.employeeId, user.id);
         }
-        if (path.length === 4 && method === "DELETE") {
+        if (path.length === 5 && path[4] === "delete" && method === "POST") {
           return await engine.thoughts.removeThought(employee.employeeId, decodeURIComponent(path[3]), user.id);
         }
         check(false, 404, "Thoughts route not found");
@@ -892,9 +895,9 @@ export default defineEventHandler(async (event) => {
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以管理定时会话");
         if (path.length === 3 && method === "POST")
           return await employee.createSchedule(a, { name: user.username });
-        if (path.length === 4 && method === "PATCH")
+        if (path.length === 5 && path[4] === "update" && method === "POST")
           return await employee.updateSchedule(path[3], a);
-        if (path.length === 4 && method === "DELETE")
+        if (path.length === 5 && path[4] === "delete" && method === "POST")
           return await employee.deleteSchedule(path[3]);
         if (path.length === 5 && path[4] === "run" && method === "POST")
           return await employee.runScheduleNow(path[3]);
@@ -959,9 +962,9 @@ export default defineEventHandler(async (event) => {
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以配置接力");
         return await engine.handoffs.configure(employee.employeeId, a);
       }
-      if (path.length === 2 && method === "DELETE") {
+      if (path[2] === "delete" && path.length === 3 && method === "POST") {
         check(await employee.manageable(user), 403, "只有管理者可以删除这位热心市民");
-        check(getRequestURL(event).searchParams.get("confirmed") === "true", 400, "请确认删除这位热心市民，以及相关任务、会话和浏览器登录数据");
+        check(getRequestURL(event).searchParams.get("confirmed") === "true" || a.confirmed === true, 400, "请确认删除这位热心市民，以及相关任务、会话和浏览器登录数据");
         check(!employee.busy.size && !(profile.chatSession && engine.active.has(profile.chatSession)), 409, "请先停止这位热心市民的任务和当前对话，再删除");
         await engine.removeEmployee(employee.employeeId, async () => {
           // Shared owner browser stays; only drop a live keyed by this employee if any legacy entry exists.
@@ -1134,7 +1137,7 @@ export default defineEventHandler(async (event) => {
     if (principlesRoute) {
       setHeader(event, "Cache-Control", "no-store");
       if (method === "GET") return { workPrinciples: await getWorkPrinciples(store, user.id) };
-      check(method === "PUT", 405, "GET or PUT required");
+      check(method === "POST", 405, "GET or POST required");
       return { workPrinciples: await setWorkPrinciples(store, user.id, a.workPrinciples) };
     }
     if (path[0] === "me" && path[1] === "workspace") {
@@ -1143,7 +1146,7 @@ export default defineEventHandler(async (event) => {
       const sub = path[2] || "list";
       const asciiFallback = (name: string) => name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "file";
       if (sub === "previews") {
-        if (path.length === 5 && path[4] === "zip" && (method === "GET" || method === "HEAD")) {
+        if (path.length === 5 && path[4] === "zip" && method === "GET") {
           const archive = await zipUserPreview(store, user.id, decodeURIComponent(path[3]));
           setHeader(event, "X-Content-Type-Options", "nosniff");
           setHeader(event, "Content-Type", "application/zip");
@@ -1152,9 +1155,9 @@ export default defineEventHandler(async (event) => {
             "Content-Disposition",
             `attachment; filename="${asciiFallback(archive.name)}"; filename*=UTF-8''${encodeURIComponent(archive.name)}`,
           );
-          return method === "HEAD" ? "" : send(event, archive.data);
+          return send(event, archive.data);
         }
-        if (path.length === 4 && method === "DELETE") {
+        if (path.length === 5 && path[4] === "delete" && method === "POST") {
           check(user.role !== "viewer", 403, "只读账号不能删除网页预览");
           return await deleteUserPreview(store, user.id, decodeURIComponent(path[3]));
         }
@@ -1233,10 +1236,10 @@ export default defineEventHandler(async (event) => {
       if (sub === "content" && method === "GET") {
         return await readWorkspaceText(ctx, query.get("path") || "");
       }
-      if (sub === "content" && method === "PUT") {
+      if (sub === "content" && method === "POST") {
         return await saveWorkspaceText(ctx, a.path, a.content);
       }
-      if (sub === "download" && (method === "GET" || method === "HEAD")) {
+      if (sub === "download" && method === "GET") {
         const downloaded = await resolveWorkspaceDownload(ctx, query.get("path") || "", query.get("inline") === "1");
         setHeader(event, "X-Content-Type-Options", "nosniff");
         setHeader(event, "Content-Type", downloaded.mime);
@@ -1246,10 +1249,6 @@ export default defineEventHandler(async (event) => {
           "Content-Disposition",
           `${downloaded.inline ? "inline" : "attachment"}; filename="${asciiFallback(downloaded.name)}"; filename*=UTF-8''${encodeURIComponent(downloaded.name)}`,
         );
-        if (method === "HEAD") {
-          setHeader(event, "Content-Length", downloaded.size);
-          return "";
-        }
         const source: FileStreamSource = downloaded.isolated
           ? { kind: "cloud", cloud: cloudFor({ ownerId: downloaded.ownerId || user.id })!, path: downloaded.abs, size: downloaded.size }
           : { kind: "local", path: downloaded.abs, size: downloaded.size };
@@ -1303,7 +1302,7 @@ export default defineEventHandler(async (event) => {
         }
         return await vault.save({ id: a.id, type: a.type, name: a.name, condition: a.condition, content: a.content, employees: a.employees });
       }
-      check(method === "DELETE" && path.length === 3, 404, "Vault route not found");
+      check(method === "POST" && path.length === 4 && path[3] === "delete", 404, "Vault route not found");
       await vault.remove(decodeURIComponent(path[2]));
       return { ok: true };
     }
@@ -1362,7 +1361,7 @@ export default defineEventHandler(async (event) => {
 
       if (path.length === 2 && method === "GET")
         return await sessionRecord(engine, session, getRequestURL(event).searchParams, !session.taskId && !session.agentChild && !session.phaseRole && auth.canWrite(user, session));
-      if (path.length === 2 && method === "DELETE") {
+      if (path[2] === "delete" && path.length === 3 && method === "POST") {
         const family = await store.sessionFamily(key);
         assert(
           (await filterAsync(family, async (s) =>
@@ -1485,7 +1484,7 @@ export default defineEventHandler(async (event) => {
         self: user.id, admin: user.role === "admin",
       };
     }
-    if (path[0] === "config" && method === "PUT")
+    if (path[0] === "config" && path.length === 1 && method === "POST")
       return await engine.saveConfig(a as any);
     if (path[0] === "providers") {
       if (path[1] === "discover" && method === "POST") {
@@ -1590,7 +1589,7 @@ export default defineEventHandler(async (event) => {
           models: await engine.catalog.list(cfg),
         };
       }
-      if (path[1] === "paths" && method === "PUT") {
+      if (path[1] === "paths" && method === "POST") {
         await store.put("paths", {
                     devinPath: a.devinPath || "",
                   });
@@ -1898,15 +1897,13 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   if (path[1] === "directory" && method === "GET") return await groups.directory();
   // Marking read is reading: read-only accounts may do it.
   if (path[2] === "read" && path.length === 3 && method === "POST") return { seq: await store.markRead(user.id, (await groups.mine(user, path[1])).session) };
-  const leaving = method === "DELETE" && path[2] === "users" && path[3] === user.id;
+  const leaving = method === "POST" && path.length === 5 && path[2] === "users" && path[3] === user.id && path[4] === "delete";
   if (method !== "GET" && !leaving) check(user.role !== "viewer", 403, "只读账号不能在群聊中操作");
   if (path.length === 1 && method === "POST") return await groups.create(user, a);
   const id = path[1];
-  if (path.length === 2) {
-    if (method === "GET") return await groups.view(await groups.mine(user, id), user);
-    if (method === "PATCH") return await groups.update(user, id, a);
-    if (method === "DELETE") return await groups.remove(user, id);
-  }
+  if (path.length === 2 && method === "GET") return await groups.view(await groups.mine(user, id), user);
+  if (path.length === 3 && path[2] === "update" && method === "POST") return await groups.update(user, id, a);
+  if (path.length === 3 && path[2] === "delete" && method === "POST") return await groups.remove(user, id);
   if (path[2] === "messages" && path.length === 3) {
     const group = await groups.mine(user, id);
     if (method === "GET") {
@@ -1933,11 +1930,11 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   }
   if (path[2] === "users") {
     if (path.length === 3 && method === "POST") { await groups.addUsers(user, id, Array.isArray(a.userIds) ? a.userIds : []); return { ok: true }; }
-    if (path.length === 4 && method === "DELETE") return await groups.removeUser(user, id, path[3]);
+    if (path.length === 5 && path[4] === "delete" && method === "POST") return await groups.removeUser(user, id, path[3]);
   }
   if (path[2] === "employees") {
     if (path.length === 3 && method === "POST") { await groups.addEmployee(user, id, a.employeeId); return { ok: true }; }
-    if (path.length === 4 && method === "DELETE") return await groups.removeEmployee(user, id, path[3]);
+    if (path.length === 5 && path[4] === "delete" && method === "POST") return await groups.removeEmployee(user, id, path[3]);
   }
   if (path[2] === "tasks" && path.length === 3 && method === "GET") {
     const result = await groups.tasks(user, id);

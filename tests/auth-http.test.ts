@@ -345,9 +345,9 @@ test(
       assert.equal(
         (
           await req(
-            "/sessions/" + employeeSession.id,
-            "DELETE",
-            undefined,
+            "/sessions/" + employeeSession.id + "/delete",
+            "POST",
+            {},
             admin,
           )
         ).r.status,
@@ -387,12 +387,12 @@ test(
         },
       };
       assert.equal(
-        (await req("/config", "PUT", config, { ...admin, csrf: "" })).r.status,
+        (await req("/config", "POST", config, { ...admin, csrf: "" })).r.status,
         403,
       );
       assert.equal(
         (
-          await req("/config", "PUT", config, admin, {
+          await req("/config", "POST", config, admin, {
             Origin: "https://evil.test",
           })
         ).r.status,
@@ -400,13 +400,14 @@ test(
       );
       assert.equal(
         (
-          await req("/config", "PUT", config, admin, {
+          await req("/config", "POST", config, admin, {
             "Sec-Fetch-Site": "cross-site",
           })
         ).r.status,
         403,
       );
-      await ok("/config", "PUT", config, admin);
+      assert.equal((await req("/config", "PUT", config, admin)).r.status, 405);
+      await ok("/config", "POST", config, admin);
       const discovered = await ok(
         "/providers/discover",
         "POST",
@@ -519,16 +520,19 @@ test(
       assert.deepEqual(storedQuote, { seq: roomSource.seq, role: "user", text: `@${roomSender} 这是要核对的版本`, author: { kind: "user", id: idA, name: roomSender } });
       assert.equal((await req(roomMessages, "POST", { text: "quote unavailable", quoteSeq: 99999 }, a)).r.status, 400);
       assert.equal((await req(roomMessages, "GET", undefined, admin)).r.status, 400);
-      assert.equal((await req(`/groups/${room.id}`, "PATCH", { bulletin: "not the creator" }, b)).r.status, 400);
+      assert.equal((await req(`/groups/${room.id}`, "PATCH", { bulletin: "disallowed verb" }, a)).r.status, 405);
+      assert.equal((await req(`/groups/${room.id}/update`, "POST", { bulletin: "not the creator" }, b)).r.status, 400);
+      await ok(`/groups/${room.id}/update`, "POST", { bulletin: "更新后的分工" }, a);
+      assert.equal((await ok(`/groups/${room.id}`, "GET", undefined, a)).bulletin, "更新后的分工");
       assert.equal((await req(`/groups/${room.id}`, "GET", undefined, admin)).r.status, 400, "administrators are not members either");
       assert((await ok("/groups/directory", "GET", undefined, b)).some((u: any) => u.id === idA));
       assert.equal((await req(`/employees/${workerA.id}/avatar`, "GET", undefined, b)).r.status, 404, "a group member may load the avatar route (no avatar uploaded yet)");
       assert.equal((await req(`/employees/${workerA.id}`, "GET", undefined, b)).r.status, 404, "but not the employee itself");
       assert.equal((await req(`/avatars/users/${idA}`, "GET", undefined, admin)).r.status, 404);
-      await ok(`/groups/${room.id}/users/${idV}`, "DELETE", undefined, v);
-      await ok(`/groups/${room.id}/users/${idB}`, "DELETE", undefined, b);
+      await ok(`/groups/${room.id}/users/${idV}/delete`, "POST", {}, v);
+      await ok(`/groups/${room.id}/users/${idB}/delete`, "POST", {}, b);
       assert.deepEqual((await ok(`/groups/${room.id}`, "GET", undefined, a)).employees.map((e: any) => e.id), [workerA.id], "bob's employee left with him");
-      await ok(`/groups/${room.id}`, "DELETE", undefined, a);
+      await ok(`/groups/${room.id}/delete`, "POST", {}, a);
       assert.deepEqual(await ok("/groups", "GET", undefined, a), []);
       // No team employees: an admin's employee is just that admin's own (others work with it only through a group chat).
       const team = await ok("/employees", "POST", { name: "Team worker", cwd: dir }, admin);
@@ -560,7 +564,7 @@ test(
       assert.equal((await ok(`/employees/${workerA.id}`, "GET", undefined, a)).avatar, customAvatar.avatar);
       // 保存 MCP 失败的原因必须送到前端：名称里被粘进整段 JSON 时，以前网页上只剩 "Server Error"。
       const longName = '{"url":"https://mcp.example.com/mcp","timeout":20000,"transportType":"streamable-http","headers":{"X-Keep-Links":"true"}}';
-      const badMcp = await req(`/employees/${workerA.id}/mcp`, "PUT", { mcp: { [longName]: { url: "https://mcp.example.com/mcp" } } }, a);
+      const badMcp = await req(`/employees/${workerA.id}/mcp`, "POST", { mcp: { [longName]: { url: "https://mcp.example.com/mcp" } } }, a);
       assert.equal(badMcp.r.status, 400);
       assert.match(badMcp.value.statusMessage, /MCP 名称/);
       await ok(`/employees/${team.id}/avatar`, "POST", { mime: "image/png", data: avatarData }, admin);
@@ -575,7 +579,7 @@ test(
       for (const login of [a, b, v]) {
         assert(!(await ok("/employees", "GET", undefined, login)).some((employee: any) => employee.id === team.id));
         assert.equal((await req(`/employees/${team.id}`, "GET", undefined, login)).r.status, 404);
-        assert.equal((await req(`/employees/${team.id}?confirmed=true`, "DELETE", undefined, login)).r.status, login === v ? 403 : 404);
+        assert.equal((await req(`/employees/${team.id}/delete?confirmed=true`, "POST", {}, login)).r.status, login === v ? 403 : 404);
       }
       const teamChat = await ok(`/employees/${team.id}/chat`, "GET", undefined, admin);
       await t.test("administrators can inspect another user's sessions only through the read-only debug route", async () => {
@@ -615,9 +619,16 @@ test(
         assert.equal(older.messages[0].text, "Alice's private debug fixture");
         assert.equal((await req(`/debug/sessions/${legacy.id}`, "GET", undefined, admin)).r.status, 404, "ordinary sessions stay outside employee debugging");
         assert.equal((await req("/debug/sessions/missing", "GET", undefined, admin)).r.status, 404);
-        assert.equal((await req(detail, "DELETE", undefined, admin)).r.status, 404);
+        const exportHead = await fetch(base + "/api" + detail + "/export", {
+          method: "HEAD",
+          headers: { Cookie: admin.cookie, "X-CSRF-Token": admin.csrf },
+        });
+        assert.equal(exportHead.status, 405);
+        await exportHead.arrayBuffer();
+        assert.equal((await ok(detail + "/export?check=1", "GET", undefined, admin)).ok, true);
+        assert.equal((await req(detail + "/delete", "POST", {}, admin)).r.status, 404);
         assert.equal((await req(detail + "/messages", "POST", { text: "must not run" }, admin)).r.status, 404);
-        assert.equal((await req(`/sessions/${foreignSession.id}`, "DELETE", undefined, admin)).r.status, 404);
+        assert.equal((await req(`/sessions/${foreignSession.id}/delete`, "POST", {}, admin)).r.status, 404);
         assert.equal((await req(`/sessions/${foreignSession.id}`, "GET", undefined, admin)).r.status, 404);
         assert.equal((await req(`/sessions/${foreignSession.id}`, "GET", undefined, b)).r.status, 404);
         assert.equal((await ok(`/sessions/${foreignSession.id}`, "GET", undefined, a)).session.id, foreignSession.id);
@@ -673,7 +684,7 @@ test(
       assert.equal((await req(`/employees/${workerA.id}`, "GET", undefined, admin)).r.status, 404);
       for (const login of [a, b, v, admin]) assert.equal((await req(`/employees/${team.id}/vault`, "GET", undefined, login)).r.status, 404, "the per-employee vault route is gone");
       assert.equal((await req("/vault", "GET", undefined, admin)).r.status, 404, "there is no site-wide vault");
-      await ok(`/me/vault/${own[workerA.id]}`, "DELETE", undefined, a);
+      await ok(`/me/vault/${own[workerA.id]}/delete`, "POST", {}, a);
       assert.deepEqual((await ok("/me/vault", "GET", undefined, a)).entries, []);
       assert.deepEqual((await ok(`/employees/${workerA.id}`, "POST", { action: "vault_list" }, a)).entries, [], "a deleted entry is gone for the employee too");
       for (const [worker, login] of [[workerA, a], [workerB, b]] as const) {
@@ -712,9 +723,9 @@ test(
       assert.equal((await req(`/sessions/${chat.session.id}/messages`, "POST", { text: "must use employee" }, a)).r.status, 400);
       assert(!(await ok("/bootstrap", "GET", undefined, a)).sessions.some((session: any) => session.id === chat.session.id));
       assert.equal((await req(`/sessions/${chat.session.id}`, "GET", undefined, b)).r.status, 404);
-      assert.equal((await req(`/employees/${workerA.id}`, "DELETE", undefined, a)).r.status, 400);
-      assert.equal((await req(`/employees/${workerA.id}?confirmed=true`, "DELETE", undefined, b)).r.status, 404);
-      await ok(`/employees/${workerA.id}?confirmed=true`, "DELETE", undefined, a);
+      assert.equal((await req(`/employees/${workerA.id}/delete`, "POST", {}, a)).r.status, 400);
+      assert.equal((await req(`/employees/${workerA.id}/delete?confirmed=true`, "POST", {}, b)).r.status, 404);
+      await ok(`/employees/${workerA.id}/delete?confirmed=true`, "POST", {}, a);
       assert.equal((await req(`/employees/${workerA.id}`, "GET", undefined, a)).r.status, 404);
       assert.equal((await req(`/employees/${workerA.id}/avatar`, "GET", undefined, a)).r.status, 404);
       assert.equal((await req(`/sessions/${chat.session.id}`, "GET", undefined, a)).r.status, 404);
@@ -760,7 +771,7 @@ test(
         403,
       );
       for (const [path, method, data] of [
-        ["/config", "PUT", {}],
+        ["/config", "POST", {}],
         ["/skills", "GET", undefined],
         ["/employee", "POST", { action: "vault_list" }],
       ])
@@ -855,7 +866,7 @@ test(
         ).r.status,
         403,
       );
-      assert.equal((await req("/config", "PUT", config, a)).r.status, 403);
+      assert.equal((await req("/config", "POST", config, a)).r.status, 403);
       assert.equal(
         (await req("/sessions", "POST", { cwd: dir }, v)).r.status,
         403,
@@ -906,9 +917,20 @@ test(
         (
           await req(
             "/sessions/" + s1.id + "/access",
-            "PUT",
+            "POST",
             { readerIds: [viewer.id] },
             a,
+          )
+        ).r.status,
+        404,
+      );
+      assert.equal(
+        (
+          await req(
+            "/sessions/" + s1.id + "/access",
+            "POST",
+            { readerIds: [viewer.id] },
+            v,
           )
         ).r.status,
         403,
@@ -917,7 +939,7 @@ test(
         (
           await req(
             "/sessions/" + s1.id + "/access",
-            "PUT",
+            "POST",
             { readerIds: [viewer.id] },
             admin,
           )
@@ -938,7 +960,11 @@ test(
         ),
       );
       assert.equal(
-        (await req("/sessions/" + s1.id, "DELETE", undefined, v)).r.status,
+        (await req("/sessions/" + s1.id, "DELETE", undefined, a)).r.status,
+        405,
+      );
+      assert.equal(
+        (await req("/sessions/" + s1.id + "/delete", "POST", {}, v)).r.status,
         403,
       );
       const stage = await ok("/sessions/" + s1.id + "/stage", "POST", {}, a),
@@ -977,7 +1003,7 @@ test(
         { text: "keep-running-after-web-access-revoked" },
         b,
       );
-      await ok("/users/" + runner2.id, "PUT", { disabled: true }, admin);
+      await ok("/users/" + runner2.id + "/update", "POST", { disabled: true }, admin);
       await Promise.race([
         streamB.done,
         sleep(1500).then(() => {
@@ -1036,7 +1062,7 @@ test(
         (
           await req(
             "/sessions/" + s1.id + "/access",
-            "PUT",
+            "POST",
             { readerIds: [] },
             admin,
           )
@@ -1048,7 +1074,7 @@ test(
         404,
       );
       assert.equal(
-        (await req("/users/" + admin.id, "PUT", { disabled: true }, admin)).r
+        (await req("/users/" + admin.id + "/update", "POST", { disabled: true }, admin)).r
           .status,
         409,
       );

@@ -57,9 +57,9 @@ test("deployed personal settings are scoped to the account, and triggers require
     await t.test("every role can save only its own work principles", async () => {
       const path = "/me/work-principles";
       assert.equal((await request(path)).response.status, 401);
-      assert.equal((await request(path, "PUT", { workPrinciples: "not authorized" }, { ...a, csrf: "" })).response.status, 403);
+      assert.equal((await request(path, "POST", { workPrinciples: "not authorized" }, { ...a, csrf: "" })).response.status, 403);
       for (const [login, text] of [[admin, "管理员的原则"], [a, "操作者的原则"], [viewer, "只读账号的原则"]] as const) {
-        const saved = await request(path, "PUT", { workPrinciples: `  ${text}  ` }, login);
+        const saved = await request(path, "POST", { workPrinciples: `  ${text}  ` }, login);
         assert.equal(saved.response.status, 200, JSON.stringify(saved.value));
         assert.equal(saved.value.workPrinciples, text);
         const loaded = await request(path, "GET", undefined, login);
@@ -67,13 +67,13 @@ test("deployed personal settings are scoped to the account, and triggers require
         assert.match(loaded.response.headers.get("cache-control") || "", /no-store/i);
       }
       assert.equal((await request(path, "GET", undefined, b)).value.workPrinciples, "");
-      const other = await request(path, "PUT", { workPrinciples: "另一账号的原则", userId: setup.value.user.id }, b);
+      const other = await request(path, "POST", { workPrinciples: "另一账号的原则", userId: setup.value.user.id }, b);
       assert.equal(other.response.status, 200, JSON.stringify(other.value));
       assert.equal((await request(path, "GET", undefined, b)).value.workPrinciples, "另一账号的原则");
       assert.equal((await request(path, "GET", undefined, admin)).value.workPrinciples, "管理员的原则");
-      assert.equal((await request(path + "/other", "PUT", { workPrinciples: "not authorized" }, b)).response.status, 403);
+      assert.equal((await request(path + "/other", "POST", { workPrinciples: "not authorized" }, b)).response.status, 403);
       assert.equal((await request(path, "GET", undefined, a)).value.workPrinciples, "操作者的原则");
-      assert.equal((await request(path, "PUT", { workPrinciples: 1 }, a)).response.status, 400);
+      assert.equal((await request(path, "POST", { workPrinciples: 1 }, a)).response.status, 400);
       assert.equal((await request(path, "GET", undefined, a)).value.workPrinciples, "操作者的原则");
     });
     assert.equal((await request("/me/triggers", "GET", undefined, a)).response.status, 200);
@@ -90,10 +90,10 @@ test("deployed personal settings are scoped to the account, and triggers require
     assert.equal(listed.value.triggers[0].url, input.url);
     assert(!JSON.stringify(listed.value).includes("secret-header"));
     assert.match(listed.response.headers.get("cache-control") || "", /no-store/i);
-    assert.equal((await request("/me/triggers/" + id, "PATCH", { enabled: false }, b)).response.status, 404);
+    assert.equal((await request("/me/triggers/" + id + "/update", "POST", { enabled: false }, b)).response.status, 404);
     assert.deepEqual((await request("/me/triggers", "GET", undefined, b)).value.triggers, []);
-    assert.equal((await request("/me/triggers/" + id, "PATCH", { enabled: false }, a)).response.status, 200);
-    assert.equal((await request("/me/triggers/" + id, "DELETE", undefined, a)).response.status, 200);
+    assert.equal((await request("/me/triggers/" + id + "/update", "POST", { enabled: false }, a)).response.status, 200);
+    assert.equal((await request("/me/triggers/" + id + "/delete", "POST", {}, a)).response.status, 200);
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGTERM");

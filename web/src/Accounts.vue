@@ -70,7 +70,7 @@ async function update(u, change, selectEl = null) {
       )
     )
       return;
-    await props.api("/users/" + u.id, "PUT", change);
+    await props.api("/users/" + u.id + "/update", "POST", change);
     applied = true;
     await refresh();
     if (u.id === props.user.id) emit("signed-out");
@@ -83,7 +83,7 @@ async function update(u, change, selectEl = null) {
 async function resetPassword() {
   await run(async () => {
     const id = reset.value.id;
-    await props.api("/users/" + id, "PUT", { password: reset.value.password });
+    await props.api("/users/" + id + "/update", "POST", { password: reset.value.password });
     reset.value = { id: "", password: "" };
     if (id === props.user.id) emit("signed-out");
     else emit("notice", "密码已重置，该用户的所有旧登录已撤销。");

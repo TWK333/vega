@@ -79,7 +79,7 @@ async function save(item, form) {
     return;
   }
   await run(async () => {
-    await props.api("/me/external-mcp/" + item.id, "PATCH", { name: form.name, enabled: item.enabled, employees: form.employees, groups: form.groups });
+    await props.api("/me/external-mcp/" + item.id + "/update", "POST", { name: form.name, enabled: item.enabled, employees: form.employees, groups: form.groups });
     if (disposed) return;
     await load();
     emit("notice", "已保存");
@@ -87,7 +87,7 @@ async function save(item, form) {
 }
 async function setEnabled(item, enabled) {
   await run(async () => {
-    await props.api("/me/external-mcp/" + item.id, "PATCH", { enabled });
+    await props.api("/me/external-mcp/" + item.id + "/update", "POST", { enabled });
     if (!disposed) await load();
   });
 }
@@ -113,7 +113,7 @@ async function revoke(item) {
 async function remove(item) {
   if (!confirm(`删除对外 MCP「${item.name}」？热心市民和群聊中已有的对话记录会保留。`)) return;
   await run(async () => {
-    await props.api("/me/external-mcp/" + item.id, "DELETE");
+    await props.api("/me/external-mcp/" + item.id + "/delete", "POST", {});
     if (disposed) return;
     delete revealed.value[item.id];
     await load();

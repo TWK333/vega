@@ -258,7 +258,7 @@ async function save() {
     next.provider[id.value] = provider();
     const first = Object.keys(modelMap.value)[0];
     if (!next.model && first) next.model = id.value + "/" + first;
-    const saved = await props.api("/config", "PUT", next);
+    const saved = await props.api("/config", "POST", next);
     creating.value = false;
     selected.value = id.value;
     emit("saved", saved);
@@ -274,7 +274,7 @@ async function remove(key) {
     for (const s in next.scenes || {})
       next.scenes[s] = next.scenes[s].filter((m) => !m.startsWith(key + "/"));
     if (next.model?.startsWith(key + "/")) next.model = "";
-    emit("saved", await props.api("/config", "PUT", next));
+    emit("saved", await props.api("/config", "POST", next));
     edit("", {});
     emit("notice", "已删除服务商");
   });

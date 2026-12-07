@@ -8,7 +8,7 @@ async function sync(save = false) {
   busy.value = true;
   try {
     const result = save
-      ? await props.api("/me/work-principles", "PUT", { workPrinciples: text.value })
+      ? await props.api("/me/work-principles", "POST", { workPrinciples: text.value })
       : await props.api("/me/work-principles");
     text.value = result.workPrinciples;
     loaded.value = true;

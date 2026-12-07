@@ -75,7 +75,7 @@ export async function authRoute(event: H3Event, path: string[]) {
       return { users: await auth.users() };
     if (event.method === "POST" && path.length === 1)
       return { user: await auth.add(await bodyJSON(event, 4096)) };
-    if (event.method === "PUT" && path.length === 2)
+    if (event.method === "POST" && path.length === 3 && path[2] === "update")
       return { user: await auth.update(path[1], await bodyJSON(event, 4096)) };
     check(false, 404, "User management route not found");
   } catch (error) {

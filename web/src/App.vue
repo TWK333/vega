@@ -560,9 +560,13 @@ function isChatSend(path, method, data) {
   return method === "POST" && /^\/employees\/[^/]+\/messages$/.test(path) && !!data?.clientMessageId;
 }
 async function httpApi(path, method = "GET", data, options) {
+  const normalizedMethod = String(method || "GET").toUpperCase();
+  if (normalizedMethod !== "GET" && normalizedMethod !== "POST") {
+    throw Error(`Unsupported HTTP method: ${normalizedMethod}`);
+  }
   let response, result, timer;
   const callerSignal = options?.signal;
-  const timeout = options?.timeout ?? (path === "/events" ? 15000 : path === "/employee/activity" ? 8000 : (method === "GET" || isChatSend(path, method, data)) ? 30000 : 0);
+  const timeout = options?.timeout ?? (path === "/events" ? 15000 : path === "/employee/activity" ? 8000 : (normalizedMethod === "GET" || isChatSend(path, normalizedMethod, data)) ? 30000 : 0);
   // Older mobile WebViews support AbortController but not AbortSignal.timeout / AbortSignal.any.
   const controller = (timeout || callerSignal) ? new AbortController() : undefined;
   const onCallerAbort = () => controller?.abort();
@@ -576,11 +580,11 @@ async function httpApi(path, method = "GET", data, options) {
     }
     if (controller && timeout) timer = setTimeout(() => controller.abort(), timeout);
     response = await fetch(`/api${path}`, {
-      method,
+      method: normalizedMethod,
       credentials: "same-origin",
       signal: controller?.signal,
       headers: {
-        ...(!["GET", "HEAD"].includes(method) && csrfToken.value
+        ...(normalizedMethod !== "GET" && csrfToken.value
           ? { "X-CSRF-Token": csrfToken.value }
           : {}),
         ...(data !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -1173,7 +1177,7 @@ async function newSession() {
 async function removeSession(s) {
   if (!confirm("删除该会话及其 Stage 和消息？此操作不可撤销。")) return;
   await attempt(async () => {
-    await api(`/sessions/${s.id}`, "DELETE");
+    await api(`/sessions/${s.id}/delete`, "POST", {});
     if (typeof chatOutbox !== "undefined") chatOutbox.store.clear("chat:" + s.id);
     let selected = current.value;
     const seen = new Set();
@@ -1781,7 +1785,7 @@ async function deleteEmployee() {
   if (!confirm(`永久删除「${name}」？\n\n将彻底清理这位热心市民的定时任务、思绪、任务、会话、记忆、技能/MCP，以及「设置 → 密码本」里仅授权给这位热心市民的条目；历史 Token 统计记录会保留。项目文件不会删除；已提交的外部作业不会自动取消。此操作不可撤销。`)) return;
   employeeDeleting.value = true;
   try {
-    await api(`/employees/${id}?confirmed=true`, "DELETE");
+    await api(`/employees/${id}/delete?confirmed=true`, "POST", {});
     employeeLoadVersion++;
     void clearChatCache(owner, id);
     delete employeeComposers.value[id];
@@ -1807,7 +1811,7 @@ async function resetEmployee(scope) {
   if (!confirm(reset.ask(name))) return;
   employeeResetting.value = scope;
   try {
-    await api(`/employees/${id}/${reset.path}?confirmed=true`, "POST");
+    await api(`/employees/${id}/${reset.path}?confirmed=true`, "POST", {});
     await clearChatCache(owner, id);
     employeeChatVersion.value++;
     if (scope === "all") {
@@ -1840,7 +1844,7 @@ async function handoffTask(task, clientId) {
 function consumeThought(thought) {
   const id = selectedEmployee.value;
   if (!id || !thought?.id || !employee.value.canManage || !canExecute.value) return;
-  void api(`/employees/${encodeURIComponent(id)}/thoughts/${encodeURIComponent(thought.id)}`, "DELETE").catch(() => {});
+  void api(`/employees/${encodeURIComponent(id)}/thoughts/${encodeURIComponent(thought.id)}/delete`, "POST", {}).catch(() => {});
 }
 function chatFromThought(thought) {
   const id = selectedEmployee.value;

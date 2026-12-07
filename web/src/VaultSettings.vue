@@ -58,7 +58,7 @@ async function save() {
 async function remove(item) {
   if (!confirm(`删除凭据「${item.name}」？`)) return;
   await run(async () => {
-    await props.api(base + "/" + encodeURIComponent(item.id), "DELETE");
+    await props.api(base + "/" + encodeURIComponent(item.id) + "/delete", "POST", {});
     if (disposed) return;
     if (form.value.id === item.id) reset();
     await load();

@@ -135,11 +135,11 @@ async function save() {
   });
 }
 async function toggle(item) {
-  await run(async () => { await props.api(base + "/" + encodeURIComponent(item.id), "PATCH", { enabled: !item.enabled }); if (!disposed) await load(); });
+  await run(async () => { await props.api(base + "/" + encodeURIComponent(item.id) + "/update", "POST", { enabled: !item.enabled }); if (!disposed) await load(); });
 }
 async function remove(item) {
   if (!window.confirm(`删除触发器「${item.name}」？`)) return;
-  await run(async () => { await props.api(base + "/" + encodeURIComponent(item.id), "DELETE"); if (disposed) return; if (form.value.id === item.id) reset(); await load(); });
+  await run(async () => { await props.api(base + "/" + encodeURIComponent(item.id) + "/delete", "POST", {}); if (disposed) return; if (form.value.id === item.id) reset(); await load(); });
 }
 onMounted(() => void run(load));
 onBeforeUnmount(() => { disposed = true; });

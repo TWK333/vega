@@ -40,8 +40,8 @@ test("personal trigger settings can create, edit, disable and delete a webhook",
           return { script: 'if (!event.message.includes("【告警】")) return;\\nawait http.post("https://example.com/hook", { text: event.message });', summary: '包含【告警】时异步推送', model: 'fixture/coder' };
         } else if (path === '/me/triggers/test-script' && method === 'POST') {
           return { ok: true, httpCount: 1, requests: [{ method: 'POST', url: 'https://example.com/hook', headers: {}, body: '{"text":"【告警】测试"}', status: 200, ok: true, dryRun: true }], durationMs: 0.2 };
-        } else if (method === 'PATCH') rows[0].enabled = data.enabled;
-        else if (method === 'DELETE') rows = [];
+        } else if (path === '/me/triggers/tr1/update' && method === 'POST') rows[0].enabled = data.enabled;
+        else if (path === '/me/triggers/tr1/delete' && method === 'POST') rows = [];
         return { ok: true };
       };
       try {
@@ -81,9 +81,9 @@ test("personal trigger settings can create, edit, disable and delete a webhook",
         document.querySelectorAll('.item-list li button')[1].click(); await settle();
         check(document.querySelector('input[name=trigger-webhook-url]').value === 'https://example.com/new-hook?key=updated', 'edited URL must remain visible');
         document.querySelectorAll('.item-list li button')[0].click(); await settle();
-        check(requests[2].method === 'PATCH' && requests[2].data.enabled === false, 'disable did not save');
+        check(requests[2].path === '/me/triggers/tr1/update' && requests[2].method === 'POST' && requests[2].data.enabled === false, 'disable did not save');
         document.querySelectorAll('.item-list li button')[2].click(); await settle();
-        check(requests[3].method === 'DELETE' && !document.querySelector('.item-list li'), 'delete did not update the list');
+        check(requests[3].path === '/me/triggers/tr1/delete' && requests[3].method === 'POST' && !document.querySelector('.item-list li'), 'delete did not update the list');
         // Test JS script full-takeover mode + one-click AI generation + save without webhook URL + overflow check.
         form = document.querySelector('.trigger-form');
         form.querySelector('button[name=trigger-mode-script]').click(); await settle();

@@ -142,8 +142,8 @@ test("frontend export uses native streaming download endpoint without props.api 
   await state.exportSession();
   assert.deepEqual(paths, ["/debug/sessions/session-fixture?limit=60"], "export must not invoke 30s-bounded props.api");
   assert.equal(state.fetches.length, 1);
-  assert.equal(state.fetches[0].url, "/api/debug/sessions/session-fixture/export");
-  assert.equal(state.fetches[0].init.method, "HEAD");
+  assert.equal(state.fetches[0].url, "/api/debug/sessions/session-fixture/export?check=1");
+  assert.equal(state.fetches[0].init.method, "GET");
   assert.equal(state.fetches[0].init.credentials, "same-origin");
   assert.equal(state.links.length, 1);
   assert.equal(state.links[0].href, "/api/debug/sessions/session-fixture/export");

@@ -93,7 +93,7 @@ async function save() {
       emit("error", "请为全部场景配置至少一个模型后再保存（不再使用默认模型）：" + incomplete.value.join("、"));
       return;
     }
-    emit("saved", await props.api("/config", "PUT", next));
+    emit("saved", await props.api("/config", "POST", next));
     emit("notice", "场景模型已保存");
   } catch (e) {
     emit("error", e.message);
