@@ -609,7 +609,7 @@ async function saveEditor() {
   if (!previewItem.value || !canWrite.value || editorSaving.value) return;
   editorSaving.value = true;
   try {
-    const updated = await props.api("/me/workspace/content", "PUT", {
+    const updated = await props.api("/me/workspace/content", "POST", {
       path: previewItem.value.path,
       content: editorText.value,
     });
@@ -1054,7 +1054,7 @@ async function submitModal() {
       await refreshCurrent();
     } else if (type === "delete-preview") {
       const item = modal.value.item;
-      await props.api(`/me/workspace/previews/${encodeURIComponent(item.id)}`, "DELETE");
+      await props.api(`/me/workspace/previews/${encodeURIComponent(item.id)}/delete`, "POST", {});
       modal.value = null;
       emit("notice", `已删除网页预览「${item.title || item.id}」`);
       await loadPreviews();

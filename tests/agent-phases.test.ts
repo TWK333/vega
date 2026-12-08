@@ -538,3 +538,20 @@ test('login-blocked browser_agent phase detects auth pages, formats non-secret v
   assert(next.includes('硬性中断'));
   assert(next.includes('并不影响主流程'));
 });
+
+test('intentional bash_poll(kill=true) cleanup is not counted as failedCommands or OOM in phase evidence', () => {
+  assert.equal(extractOomSignal('bash_poll', { error: false, value: { jobId: 4, exitCode: 137, killed: true, output: '' } }), null);
+  assert.equal(extractOomSignal('bash_poll', { error: false, value: { jobId: 4, exitCode: -1, killed: true, output: '命令已被取消，已终止' } }), null);
+
+  const msgs: any[] = [
+    { seq: 1, role: 'assistant', calls: [{ id: 'start', name: 'bash', arguments: { command: 'npm run dev', detach: true } }] },
+    { seq: 2, role: 'tool', callId: 'start', name: 'bash', text: '已作为 detach 长驻任务启动：job_id=4。' },
+    { seq: 3, role: 'assistant', calls: [{ id: 'stop', name: 'bash_poll', arguments: { job_id: 4, kill: true } }] },
+    { seq: 4, role: 'tool', callId: 'stop', name: 'bash_poll', error: false, text: '[job 4 killed; exit code: -1]\n命令已被取消，已终止' },
+  ];
+  for (const role of ['code_agent', 'ui_polish_agent'] as const) {
+    const extracted = extractPhaseEvidence(role, msgs);
+    assert.equal((extracted.evidence as any).failedCommands, 0, `${role}: intentional kill must not increment failedCommands`);
+    assert.equal(extracted.hasHardError, false, `${role}: intentional kill must not set hasHardError`);
+  }
+});

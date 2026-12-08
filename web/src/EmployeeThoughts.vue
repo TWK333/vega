@@ -192,8 +192,8 @@ async function toggleAuto() {
   const next = !state.value.autoEnabled;
   try {
     const data = await props.api(
-      `/employees/${encodeURIComponent(props.employeeId)}/thoughts`,
-      "PATCH",
+      `/employees/${encodeURIComponent(props.employeeId)}/thoughts/settings`,
+      "POST",
       { autoEnabled: next },
     );
     if (disposed) return;
@@ -211,8 +211,9 @@ async function removeThought(item) {
   deletingId.value = item.id;
   try {
     const data = await props.api(
-      `/employees/${encodeURIComponent(props.employeeId)}/thoughts/${encodeURIComponent(item.id)}`,
-      "DELETE",
+      `/employees/${encodeURIComponent(props.employeeId)}/thoughts/${encodeURIComponent(item.id)}/delete`,
+      "POST",
+      {},
     );
     if (disposed) return;
     if (data) {
@@ -230,7 +231,7 @@ async function clearAllThoughts() {
   if (clearing.value || deletingId.value || !props.canManage || props.readonly || !props.employeeId || !thoughts.value.length) return;
   clearing.value = true;
   try {
-    const data = await props.api(`/employees/${encodeURIComponent(props.employeeId)}/thoughts`, "DELETE");
+    const data = await props.api(`/employees/${encodeURIComponent(props.employeeId)}/thoughts/clear`, "POST", {});
     if (disposed) return;
     if (data) state.value = { ...state.value, ...data };
     selectedId.value = "";

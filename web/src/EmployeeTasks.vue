@@ -3,11 +3,28 @@ import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick } from "vue"
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
-import { taskLabel, taskTone, planProgress, shortTime, needsAttention, isEnded } from "./task-status";
-import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
+import { formatRepeatLabel } from "../../shared/schedule-calendar";
+import {
+  formatScheduleStatsSummary,
+  isEnded,
+  isRunningTask,
+  isScheduleRun,
+  isScheduleTemplate,
+  needsAttention,
+  planProgress,
+  scheduleRunStatusLabel,
+  scheduleRunStatusTone,
+  scheduleTemplateStatusLabel,
+  scheduleTemplateStatusTone,
+  shortTime,
+  taskLabel,
+  taskTone,
+} from "./task-status";
+import { buildScheduleAwareGroups } from "./schedule-runs";
+import { chainEdgeLabel, chainTasks } from "../../shared/task-chain";
 import { taskDisplayTitle } from "./conversation.js";
-const props = defineProps({ running: Array, attention: Array, waiting: Array, history: Array, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean });
-const emit = defineEmits(["filter", "select", "inspect", "chat", "quote-task", "open-browser", "open-settings", "changed", "load-more-history"]);
+const props = defineProps({ running: Array, attention: Array, waiting: Array, history: Array, focusedTask: Object, hasMoreHistory: Boolean, totalHistory: Number, loadingMoreHistory: Boolean, filter: String, focus: String, readonly: Boolean, canManageSchedule: Boolean, act: Function, saveMemory: Function, employeeId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean });
+const emit = defineEmits(["filter", "select", "inspect", "chat", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed", "changed", "load-more-history"]);
 const list = ref(null);
 const media = window.matchMedia("(min-width: 1024px)"), twoPane = ref(media.matches);
 const sync = () => { twoPane.value = media.matches; };
@@ -74,8 +91,12 @@ const visible = computed(() =>
 const all = computed(() => [...runningList.value, ...attentionList.value, ...waitingList.value, ...historyList.value]);
 const searchEntries = computed(() => all.value.map((task) => ({ task })));
 const searchInitialFilter = computed(() => (props.filter === "history" ? "ended" : props.filter || "all"));
-const grouped = computed(() => groupTasksByChain(visible.value, all.value));
-const selected = computed(() => props.focus ? all.value.find((task) => task.id === props.focus) : (twoPane.value ? visible.value[0] : null));
+const grouped = computed(() => buildScheduleAwareGroups(visible.value, all.value, { keepAttentionChildSingle: props.filter === "attention" }));
+const selected = computed(() => props.focus ? (all.value.find((task) => task.id === props.focus) || (props.focusedTask?.id === props.focus ? props.focusedTask : undefined)) : (twoPane.value ? visible.value[0] : null));
+const selectedActiveScheduleRun = computed(() => {
+  if (!selected.value || !isScheduleTemplate(selected.value)) return null;
+  return all.value.find((t) => isScheduleRun(t) && t.scheduleTemplateId === selected.value.id && !isEnded(t.status)) || null;
+});
 const selectedChainTasks = computed(() => selected.value?.chainId ? chainTasks(all.value, selected.value.chainId) : []);
 const toggledChains = ref(new Map());
 const canBatchHistory = computed(() => props.filter === "history" && !props.readonly && historyList.value.length > 0);
@@ -257,9 +278,10 @@ async function handleTaskAction(task, action, answer) {
   }
 }
 
-async function searchRemote(q, status) {
+async function searchRemote(q, status, _memberId, includeSilent) {
   if (!props.api || !props.employeeId) return null;
   const params = new URLSearchParams({ q, status: status || "all" });
+  if (includeSilent) params.set("includeSilent", "1");
   return await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/search?${params.toString()}`);
 }
 function selectFromSearch(hit) {
@@ -276,6 +298,19 @@ function selectFromSearch(hit) {
     if (nextFilter !== props.filter) emit("filter", nextFilter);
   }
   emit("select", hit.taskId);
+}
+function onDetailScheduleChanged(payload) {
+  if (payload?.action === "delete" && props.focus === payload.taskId) {
+    emit("select", "");
+  }
+  emit("schedule-changed", payload);
+  emit("changed");
+}
+function scheduleNextText(template) {
+  if (!template?.schedule) return "";
+  if (template.status === "stopped") return "已暂停";
+  if (template.status === "deferred" && template.schedule.dueAt) return `下次 ${shortTime(template.schedule.dueAt)}`;
+  return taskLabel(template.status);
 }
 function onGlobalKeydown(event) {
   if (event.defaultPrevented) return;
@@ -365,20 +400,66 @@ onBeforeUnmount(() => {
         <p v-if="bulkFeedback" class="batch-feedback" :class="{ err: bulkFeedbackError }" role="status">{{ bulkFeedback }}</p>
       </div>
       <div ref="list" class="task-list" role="list">
-        <template v-for="group in grouped" :key="group.kind === 'single' ? group.task.id : group.chainId">
+        <template v-for="group in grouped" :key="group.kind === 'single' ? group.task.id : group.kind === 'schedule' ? 'sch:' + group.templateId : group.chainId">
           <div v-if="group.kind === 'single'" class="task-row-wrap" role="listitem">
             <label v-if="batchMode && canBatchHistory" class="task-batch-check" @click.stop>
               <input type="checkbox" :checked="selectedSet.has(group.task.id)" :disabled="bulkBusy" :aria-label="'选择任务 ' + taskDisplayTitle(group.task)" @change="toggleSelectTask(group.task.id)" />
             </label>
             <button type="button" class="task-item" :data-row="group.task.id" :class="{ selected: selected?.id === group.task.id, attention: needsAttention(group.task.status), checked: batchMode && selectedSet.has(group.task.id) }" :aria-current="selected?.id === group.task.id ? 'true' : undefined" @click="batchMode && canBatchHistory ? toggleSelectTask(group.task.id) : emit('select', group.task.id)">
-              <span :class="['dot', taskTone(group.task.status), { pulse: group.task.status === 'running' }]" aria-hidden="true"></span>
+              <span :class="['dot', isScheduleRun(group.task) ? scheduleRunStatusTone(group.task) : taskTone(group.task.status), { pulse: group.task.status === 'running' }]" aria-hidden="true"></span>
               <span class="task-main">
+                <span v-if="isScheduleRun(group.task)" class="schedule-run-pill"><Icon name="repeat" :size="11" />定时 #{{ group.task.runSeq || '?' }}<template v-if="group.task.templateTitle"> · {{ group.task.templateTitle }}</template></span>
                 <strong>{{ taskDisplayTitle(group.task) }}</strong>
-                <span class="task-meta"><span :class="['status-text', taskTone(group.task.status)]">{{ taskLabel(group.task.status) }}</span><span>{{ location(group.task) }}</span><time>{{ shortTime(group.task.createdAt) }}</time></span>
+                <span class="task-meta"><span :class="['status-text', isScheduleRun(group.task) ? scheduleRunStatusTone(group.task) : taskTone(group.task.status)]">{{ isScheduleRun(group.task) ? scheduleRunStatusLabel(group.task) : taskLabel(group.task.status) }}</span><span>{{ location(group.task) }}</span><time>{{ shortTime(group.task.scheduleFiredAt || group.task.createdAt) }}</time></span>
                 <span v-if="needsAttention(group.task.status)" class="task-ask"><span class="clamp">{{ group.task.status === 'approval' ? group.task.approval : group.task.waiting }}</span></span>
                 <span v-else-if="group.task.progress?.length" class="task-note">{{ group.task.progress.at(-1).text }}</span>
               </span>
               <span v-if="planProgress(group.task.plan)" class="task-plan" :title="`计划 ${planProgress(group.task.plan).done}/${planProgress(group.task.plan).total}`"><span class="ring" :style="{ '--p': planProgress(group.task.plan).percent }"></span>{{ planProgress(group.task.plan).done }}/{{ planProgress(group.task.plan).total }}</span>
+            </button>
+          </div>
+          <div v-else-if="group.kind === 'schedule'" class="schedule-group-card" role="listitem" :class="{ selected: selected?.id === group.template.id || selected?.scheduleTemplateId === group.template.id, attention: group.hasAttention, paused: group.template.status === 'stopped' }">
+            <div class="schedule-group-head-row">
+              <label v-if="batchMode && canBatchHistory && isEnded(group.template.status)" class="task-batch-check chain-check" @click.stop>
+                <input type="checkbox" :checked="selectedSet.has(group.template.id)" :disabled="bulkBusy" :aria-label="'选择定时规则 ' + taskDisplayTitle(group.template)" @change="toggleSelectTask(group.template.id)" />
+              </label>
+              <button
+                type="button"
+                class="task-item schedule-template-btn"
+                :data-row="group.template.id"
+                :class="{ selected: selected?.id === group.template.id, checked: batchMode && selectedSet.has(group.template.id) }"
+                :aria-current="selected?.id === group.template.id ? 'true' : undefined"
+                @click="batchMode && canBatchHistory && isEnded(group.template.status) ? toggleSelectTask(group.template.id) : emit('select', group.template.id)"
+              >
+                <span :class="['dot', scheduleTemplateStatusTone(group.template, group.activeRun), { pulse: Boolean(group.activeRun && isRunningTask(group.activeRun.status)) }]" aria-hidden="true"></span>
+                <span class="task-main">
+                  <span class="schedule-tag-line">
+                    <span class="schedule-repeat-badge"><Icon name="repeat" :size="11" />{{ formatRepeatLabel(group.template.schedule?.repeat) }}</span>
+                    <span v-if="group.stats?.latestRunStatus === 'failed'" class="schedule-fail-pill">最近失败</span>
+                  </span>
+                  <strong>{{ taskDisplayTitle(group.template) }}</strong>
+                  <span class="task-meta">
+                    <span :class="['status-text', scheduleTemplateStatusTone(group.template, group.activeRun)]">{{ scheduleTemplateStatusLabel(group.template, group.activeRun) }}</span>
+                    <span>{{ scheduleNextText(group.template) }}</span>
+                    <span>{{ formatScheduleStatsSummary(group.stats) }}</span>
+                  </span>
+                  <span v-if="group.stats?.latestDeliveredSummary && !group.activeRun" class="task-note">{{ group.stats.latestDeliveredSummary }}</span>
+                </span>
+              </button>
+            </div>
+            <button
+              v-if="group.activeRun"
+              type="button"
+              class="schedule-active-child"
+              :data-row="group.activeRun.id"
+              :class="{ selected: selected?.id === group.activeRun.id, attention: needsAttention(group.activeRun.status) }"
+              :aria-current="selected?.id === group.activeRun.id ? 'true' : undefined"
+              @click="emit('select', group.activeRun.id)"
+            >
+              <span :class="['dot', taskTone(group.activeRun.status), { pulse: isRunningTask(group.activeRun.status) }]" aria-hidden="true"></span>
+              <span class="active-child-seq">#{{ group.activeRun.runSeq || '?' }}</span>
+              <span class="active-child-label">{{ taskLabel(group.activeRun.status) }}</span>
+              <span class="active-child-note truncate">{{ needsAttention(group.activeRun.status) ? (group.activeRun.approval || group.activeRun.waiting) : (group.activeRun.progress?.at(-1)?.text || '正在执行本轮定时任务…') }}</span>
+              <Icon name="right" :size="12" />
             </button>
           </div>
           <div v-else class="task-chain-group" role="listitem" :class="{ attention: group.hasAttention, expanded: isExpanded(group) }">
@@ -431,7 +512,7 @@ onBeforeUnmount(() => {
       <p class="task-tip"><Icon name="zap" :size="13" />新任务先由轻量模型起步，涉及编码再在原会话升级。</p>
     </section>
     <section class="task-detail-pane" aria-label="任务详情">
-      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :chain-tasks="selectedChainTasks" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :back="!twoPane" :act="(action, answer) => handleTaskAction(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" />
+      <TaskDetail v-if="selected" :key="selected.id" :task="selected" :active-schedule-run="selectedActiveScheduleRun" :chain-tasks="selectedChainTasks" :employee-id="employeeId" :api="api" :csrf="csrf" :readonly="readonly" :can-manage-schedule="canManageSchedule" :back="!twoPane" :act="(action, answer) => handleTaskAction(selected, action, answer)" :clients="clients" :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined" :save-memory="saveMemory" :can-open-browser="canOpenBrowser" @inspect="emit('inspect', $event)" @back="emit('select', '')" @select-task="emit('select', $event)" @quote-task="emit('quote-task', $event)" @open-browser="emit('open-browser', $event)" @open-settings="emit('open-settings', $event)" @edit-schedule="emit('edit-schedule', $event)" @schedule-changed="onDetailScheduleChanged" />
       <div v-else class="detail-empty"><Icon name="tasks" :size="32" /><p>选择左侧任务查看进度、计划与结果</p></div>
     </section>
     <TaskSearchModal
@@ -515,6 +596,24 @@ onBeforeUnmount(() => {
 .chain-edge.follow_up { background: var(--accent-soft); color: var(--accent-text); }
 .chain-edge.retry { background: var(--warn-soft); color: var(--warn); }
 .chain-missing-node { padding: 6px 8px; color: var(--muted); font-size: 11.5px; font-style: italic; }
+.schedule-group-card { margin: 4px 0; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); overflow: hidden; }
+.schedule-group-card.selected { border-color: color-mix(in srgb, var(--accent) 36%, var(--border)); }
+.schedule-group-card.attention { border-color: var(--warn-border); }
+.schedule-group-card.paused { opacity: .84; }
+.schedule-group-head-row { display: flex; align-items: flex-start; gap: 4px; }
+.schedule-template-btn { border: 0; border-radius: 0; }
+.schedule-tag-line { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.schedule-repeat-badge { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 10.5px; font-weight: 500; }
+.schedule-fail-pill { padding: 1px 6px; border-radius: 999px; background: var(--danger-soft); color: var(--danger); font-size: 10.5px; font-weight: 600; }
+.schedule-run-pill { display: inline-flex; align-items: center; gap: 4px; width: fit-content; max-width: 100%; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 10.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.schedule-active-child { display: flex; align-items: center; gap: 6px; width: 100%; height: auto; min-height: 30px; padding: 5px 10px 6px 14px; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: var(--surface-2); color: var(--text-2); font-size: 11.5px; font-weight: 400; text-align: left; }
+.schedule-active-child:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
+.schedule-active-child.selected { background: var(--accent-softer); color: var(--accent-text); }
+.schedule-active-child.attention { background: var(--warn-soft); color: var(--warn); }
+.active-child-seq { flex: none; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.active-child-label { flex: none; font-weight: 600; }
+.active-child-note { flex: 1; min-width: 0; color: var(--muted); }
+.schedule-active-child > .icon-svg { flex: none; color: var(--faint); }
 .task-tip { display: flex; align-items: center; gap: 6px; flex: none; padding: 8px 14px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
 .task-detail-pane { min-width: 0; min-height: 0; overflow-y: auto; background: var(--chat-surface, var(--surface)); scrollbar-width: thin; }
 .task-detail-pane:has(.task-detail.browser-mode) { display: flex; flex-direction: column; overflow: hidden; }

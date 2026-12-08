@@ -214,7 +214,7 @@ test("native client authorizes through a site directory and runs directly withou
     assert.equal((await api("/sessions/" + serverSession.id)).session.localAgent, false);
     webpage.abort(); await webpageRead;
     assert.equal(webpage.signal.aborted, true, "closing the webpage does not disconnect the client");
-    await api("/config", "PUT", { model: "test/m", scenes: { lightweight: ["test/m"], coding: ["test/m"] }, provider: { test: { api: "openai-completions", baseURL: "http://127.0.0.1:" + (mock.address() as any).port, models: { m: { limit: { context: 128000, output: 1000 } } } } } });
+    await api("/config", "POST", { model: "test/m", scenes: { lightweight: ["test/m"], coding: ["test/m"] }, provider: { test: { api: "openai-completions", baseURL: "http://127.0.0.1:" + (mock.address() as any).port, models: { m: { limit: { context: 128000, output: 1000 } } } } } });
     if (helper) await t.test("desktop and web private chats dispatch explicit local work to the authorized device", async () => {
       const employee = await api("/employees", "POST", { name: "Native placement fixture", cwd: serverDir });
       const employeePath = "/employees/" + employee.id;

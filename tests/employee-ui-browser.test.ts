@@ -165,7 +165,7 @@ test("employee chat bubbles, citations and task jumps work on mobile while debug
   });
   try {
     await new Promise<void>(resolve => provider.listen(0, "127.0.0.1", resolve));
-    const configured = await fetch(base + "/api/config", { method: "PUT", headers: { "Content-Type": "application/json", Origin: base, Cookie: "vega_session=" + cookie, "X-CSRF-Token": auth.csrfToken }, body: JSON.stringify({ model: "ui/model", provider: { ui: { api: "openai-completions", baseURL: `http://127.0.0.1:${(provider.address() as any).port}`, models: { model: { limit: { context: 128000, output: 8192 } } } } } }) });
+    const configured = await fetch(base + "/api/config", { method: "POST", headers: { "Content-Type": "application/json", Origin: base, Cookie: "vega_session=" + cookie, "X-CSRF-Token": auth.csrfToken }, body: JSON.stringify({ model: "ui/model", provider: { ui: { api: "openai-completions", baseURL: `http://127.0.0.1:${(provider.address() as any).port}`, models: { model: { limit: { context: 128000, output: 8192 } } } } } }) });
     assert(configured.ok, "only the isolated UI fixture may be configured");
     let port = "";
     for (let index = 0; index < 80 && !port; index++) {

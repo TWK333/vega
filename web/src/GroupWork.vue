@@ -272,7 +272,6 @@ onBeforeUnmount(() => { version++; window.removeEventListener("keydown", onGloba
 .panel-scroll.detail :deep(.detail-foot:not(:has(button, .hint))) { display: none; }
 .access-note { flex: none; align-items: center; margin: 0; padding: 10px 16px 0; }
 .panel-scroll.detail:has(.task-detail.browser-mode) .access-note { padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
-@media (min-width: 1100px) { :global(.group-body:has(.group-panel)) .group-work:not(.fullscreen) { max-width: calc(100% - 620px); } }
 @media (max-width: 960px) { .shortcut-kbd { display: none; } }
 @media (max-width: 767px) { .group-work, .group-work.map-main { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; left: 0; width: 100%; max-width: none; border-left: 0; box-shadow: var(--sh-lg); } }
 </style>

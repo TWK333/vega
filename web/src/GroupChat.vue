@@ -1066,7 +1066,7 @@ async function saveInfo() {
   savingInfo.value = true;
   try {
     await change(
-      () => props.api(`/groups/${props.groupId}`, "PATCH", edit.value),
+      () => props.api(`/groups/${props.groupId}/update`, "POST", edit.value),
       async () => {
         editDirty.value = false;
         await load(false, { incremental: true });
@@ -1129,7 +1129,7 @@ async function removeEmployee(e) {
   removingEmployeeIds.value = next;
   try {
     await change(
-      () => props.api(`/groups/${props.groupId}/employees/${e.id}`, "DELETE"),
+      () => props.api(`/groups/${props.groupId}/employees/${e.id}/delete`, "POST", {}),
       async () => {
         await load(false, { incremental: true });
         showNotice(`已移出「${e.name}」`);
@@ -1150,7 +1150,7 @@ async function removeUser(u) {
   removingUserIds.value = next;
   try {
     await change(
-      () => props.api(`/groups/${props.groupId}/users/${u.id}`, "DELETE"),
+      () => props.api(`/groups/${props.groupId}/users/${u.id}/delete`, "POST", {}),
       async () => {
         await load(false, { incremental: true });
         showNotice(`已移出 ${u.name}`);
@@ -1189,7 +1189,7 @@ async function leave() {
   if (!confirm(`退出群聊「${group.value.name}」？${mine ? "你邀请入群的热心市民也会离开。" : ""}${group.value.users.length === 1 ? "你是最后一位成员，群聊会被解散。" : ""}`)) return;
   leaving.value = true;
   try {
-    await change(() => props.api(`/groups/${props.groupId}/users/${props.user.id}`, "DELETE"), () => emit("closed"));
+    await change(() => props.api(`/groups/${props.groupId}/users/${props.user.id}/delete`, "POST", {}), () => emit("closed"));
   } finally { leaving.value = false; }
 }
 
@@ -1198,7 +1198,7 @@ async function dissolve() {
   if (!confirm(`解散群聊「${group.value.name}」？群消息和热心市民的群内对话会删除；已派出的任务保留，结果会发到对应的私聊。`)) return;
   dissolving.value = true;
   try {
-    await change(() => props.api(`/groups/${props.groupId}`, "DELETE"), () => emit("closed"));
+    await change(() => props.api(`/groups/${props.groupId}/delete`, "POST", {}), () => emit("closed"));
   } finally { dissolving.value = false; }
 }
 
@@ -2034,6 +2034,9 @@ button.member-name:hover { text-decoration: underline; }
 .danger-text { color: var(--danger); }
 fieldset { display: grid; gap: 4px; margin: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-md); }
 legend { padding: 0 4px; color: var(--text-2); font-size: 12px; }
+@media (min-width: 1100px) {
+  .group-body:has(.group-panel) > :deep(.group-work:not(.fullscreen)) { max-width: calc(100% - 620px); }
+}
 @media (max-width: 1099px) {
   .group-panel { position: absolute; z-index: 20; top: 52px; right: 0; bottom: 0; box-shadow: var(--sh-lg, 0 8px 30px rgba(0,0,0,.15)); }
   .group-workspace { position: relative; }

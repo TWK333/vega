@@ -275,7 +275,7 @@ function onThoughtChat(thought) {
   const starter = thought.promptHint || `看你刚才在想「${thought.text}」，来聊聊？`;
   applyInitialDraft(starter);
   if (isMine.value && thought.id && !props.readonly) {
-    void props.api(`/employees/${encodeURIComponent(employeeId.value)}/thoughts/${encodeURIComponent(thought.id)}`, "DELETE").catch(() => {});
+    void props.api(`/employees/${encodeURIComponent(employeeId.value)}/thoughts/${encodeURIComponent(thought.id)}/delete`, "POST", {}).catch(() => {});
   }
 }
 

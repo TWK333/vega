@@ -117,7 +117,7 @@ test("each MCP JSON keeps its complete config and stored secrets", async () => {
     disposed: false,
     blankMcp,
     nextTick: () => Promise.resolve(),
-    props: { api: async (path: string, method: string, next: any) => { assert.equal(path, "/employees/fixture/mcp"); assert.equal(method, "PUT"); saved = next; return {}; } },
+    props: { api: async (path: string, method: string, next: any) => { assert.equal(path, "/employees/fixture/mcp"); assert.equal(method, "POST"); saved = next; return {}; } },
     mcpItems: { value: Object.entries(masked.mcp!).map(([name, config]) => blankMcp(name, JSON.stringify(config), name)) },
     refreshSkills: async () => ({ mcp: Object.entries(saved.mcp).map(([name, config]) => ({ name, config })) }),
     run: async (fn: any) => fn(),

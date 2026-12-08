@@ -7,27 +7,15 @@ import {
   clearLogin,
   principal,
   httpError,
+  readBodyText,
+  bodyForm,
 } from "./http-auth";
+export { bodyForm };
 export async function bodyJSON(event: H3Event, max: number) {
-  const length = Number(event.node.req.headers["content-length"] || 0);
-  check(!length || length <= max, 413, "Request body too large");
-  const direct = (event.node.req as any).body,
-    chunks: Buffer[] = direct == null ? [] : [Buffer.from(direct)];
-  let bytes = chunks[0]?.length || 0;
-  check(bytes <= max, 413, "Request body too large");
-  // shortcut: Nitro localFetch exposes body directly; remove when mock requests support async iteration.
-  // Body-less requests (e.g. realtime-channel POSTs without data) carry neither length nor chunked encoding;
-  // Nitro's mock request cannot be async-iterated, so treat them as an empty JSON object instead of a 500.
-  const bodyless = direct == null && !length && !event.node.req.headers["transfer-encoding"];
-  if (direct == null && !bodyless)
-    for await (const c of event.node.req) {
-      bytes += c.length;
-      check(bytes <= max, 413, "Request body too large");
-      chunks.push(Buffer.from(c));
-    }
+  const raw = await readBodyText(event, max);
   let data;
   try {
-    data = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    data = JSON.parse(raw || "{}");
   } catch {
     check(false, 400, "Invalid JSON");
   }
@@ -87,7 +75,7 @@ export async function authRoute(event: H3Event, path: string[]) {
       return { users: await auth.users() };
     if (event.method === "POST" && path.length === 1)
       return { user: await auth.add(await bodyJSON(event, 4096)) };
-    if (event.method === "PUT" && path.length === 2)
+    if (event.method === "POST" && path.length === 3 && path[2] === "update")
       return { user: await auth.update(path[1], await bodyJSON(event, 4096)) };
     check(false, 404, "User management route not found");
   } catch (error) {

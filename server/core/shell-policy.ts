@@ -150,7 +150,7 @@ const PY_PKG_MANAGERS = new Set(["pip", "pip3", "uv"]);
 const PY_PKG_READONLY_SUBS = new Set(["list", "show", "freeze", "check", "search", "help", "version"]);
 const CARGO_READONLY_SUBS = new Set(["metadata", "tree", "pkgid", "help", "version", "search", "locate-project"]);
 const GO_READONLY_SUBS = new Set(["version", "env", "list", "doc", "help"]);
-const SHELL_CONTROL_PREFIXES = new Set(["do", "then", "else", "elif", "!"]);
+const SHELL_CONTROL_PREFIXES = new Set(["do", "then", "else", "elif", "!", "if", "while", "until", "{"]);
 const VERSION_OR_HELP_FLAGS = new Set(["--version", "-v", "-V", "version", "--help", "-h"]);
 
 function isNullSink(target: string | undefined): boolean {
@@ -369,12 +369,19 @@ export function parseShellSegmentsForWriteCheck(command: string, opts?: { window
   return segments;
 }
 
+function isGitExecutable(token: string): boolean {
+  const base = token.toLowerCase().replace(/^.*[/\\]/, "");
+  return base === "git" || base === "git.exe";
+}
+
 function isReadOnlyGitSegment(args: string[]): boolean {
   let i = 0;
   while (i < args.length) {
     const a = args[i];
     if (VERSION_OR_HELP_FLAGS.has(a)) return args.length === 1;
     if (a === "-C" || a === "-c" || a === "--git-dir" || a === "--work-tree") { i += 2; continue; }
+    if ((a.startsWith("-C") && a.length > 2) || (a.startsWith("-c") && a.length > 2) ||
+      a.startsWith("--git-dir=") || a.startsWith("--work-tree=")) { i++; continue; }
     if (a === "--no-pager" || a === "-P" || a === "--no-optional-locks" || a === "--bare") { i++; continue; }
     if (a.startsWith("-")) return false;
     break;
@@ -454,6 +461,15 @@ function stripCommandPrefixes(tokens: string[]): string[] {
       i++;
       if (i < tokens.length && tokens[i] === "-n") i += 2;
       else if (i < tokens.length && /^-\d+$/.test(tokens[i])) i++;
+      continue;
+    }
+    if (lower === "exec") {
+      i++;
+      while (i < tokens.length && tokens[i].startsWith("-")) {
+        const flag = tokens[i++];
+        if (flag === "--") break;
+        if (flag === "-a" && i < tokens.length) i++;
+      }
       continue;
     }
     if (lower === "stdbuf") {
@@ -542,7 +558,7 @@ function isMutatingSegment(rawTokens: string[]): boolean {
     return true;
   }
 
-  if (cmd === "git") return !isReadOnlyGitSegment(args);
+  if (cmd === "git" || cmd === "git.exe") return !isReadOnlyGitSegment(args);
 
   if (NODE_PKG_MANAGERS.has(cmd)) {
     if (isSimpleFlagOnly(args)) return false;
@@ -596,4 +612,1366 @@ export function isReadOnlyShellProbe(command: string, opts?: { windows?: boolean
 
 export function assertShellCommand(command: string) {
   assert(!desktopAutomation.test(command), SHELL_POLICY_ERROR);
+}
+
+export type GitGuardKind =
+  | "force_push"
+  | "delete_remote_ref"
+  | "force_branch_delete"
+  | "force_branch_reset"
+  | "destructive_reset"
+  | "reverse_integration_merge"
+  | "branch_divergence_conflict";
+
+export interface GitGuardHit {
+  kind: GitGuardKind;
+  fingerprint: string;
+  targetRef: string;
+  dir?: string;
+  segment: string;
+  summary: string;
+  safeAlternative: string;
+}
+
+type InspectToken =
+  | { kind: "segment"; tokens: string[] }
+  | { kind: "scope_push" }
+  | { kind: "scope_pop" };
+
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  "-C", "-c", "--git-dir", "--work-tree", "--namespace",
+  "--super-prefix", "--config-env", "--attr-source",
+]);
+
+const POSIX_SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh"]);
+const POWERSHELL_NAMES = new Set(["pwsh", "powershell"]);
+const CMD_NAMES = new Set(["cmd"]);
+const CD_COMMAND_NAMES = new Set(["cd", "pushd", "set-location", "sl", "chdir"]);
+
+function normalizeDirPath(dir: string | undefined, windows: boolean): string | undefined {
+  if (!dir) return undefined;
+  let norm = dir.trim().replaceAll("\\", "/");
+  if (!norm) return undefined;
+  if (norm.length > 1) {
+    // Keep "/" or "C:/" intact while stripping trailing slashes on normal directories.
+    if (!/^[a-zA-Z]:\/$/.test(norm)) norm = norm.replace(/\/+$/, "");
+  }
+  if (windows && /^[A-Z]:/.test(norm)) {
+    norm = norm[0].toLowerCase() + norm.slice(1);
+  }
+  return norm || undefined;
+}
+
+function isAbsoluteDirPath(dir: string): boolean {
+  return dir.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(dir) || /^\\\\[^\\]+\\[^\\]+/.test(dir) || /^\/\/[^/]+\/[^/]+/.test(dir);
+}
+
+function resolveDirStep(base: string | undefined, target: string, windows: boolean): string | undefined {
+  const clean = target.trim();
+  if (!clean || clean === "-") return base;
+  if (isAbsoluteDirPath(clean)) return normalizeDirPath(clean, windows);
+  if (!base) return normalizeDirPath(clean, windows);
+  const parts = (base.replace(/\/+$/, "") + "/" + clean.replaceAll("\\", "/")).split("/");
+  const out: string[] = [];
+  const rootPrefix = base.startsWith("/") ? "/" : "";
+  for (let idx = 0; idx < parts.length; idx++) {
+    const part = parts[idx];
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (out.length > (rootPrefix ? 0 : 1)) out.pop();
+      continue;
+    }
+    out.push(part);
+  }
+  const joined = out.length === 1 && /^[a-zA-Z]:$/.test(out[0])
+    ? out[0] + "/"
+    : rootPrefix + out.join("/");
+  return normalizeDirPath(joined || rootPrefix || base, windows);
+}
+
+function consumeRedirectTarget(
+  s: string,
+  start: number,
+  windows: boolean,
+  onNested: (inner: string) => void,
+): number {
+  let i = start;
+  while (i < s.length && (s[i] === " " || s[i] === "\t")) i++;
+  let quote: "" | "'" | '"' = "";
+  while (i < s.length) {
+    const ch = s[i];
+    if (quote === "'") {
+      if (windows && ch === "'" && s[i + 1] === "'") { i += 2; continue; }
+      if (ch === "'") quote = "";
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      if ((windows ? ch === "`" : ch === "\\") && i + 1 < s.length) { i += 2; continue; }
+      if (ch === "$" && s[i + 1] === "(") {
+        const end = findCommandSubEnd(s, i + 2, windows);
+        if (end >= 0) {
+          onNested(s.slice(i + 2, end));
+          i = end + 1;
+          continue;
+        }
+      }
+      if (!windows && ch === "`") {
+        const end = s.indexOf("`", i + 1);
+        if (end > i) {
+          onNested(s.slice(i + 1, end));
+          i = end + 1;
+          continue;
+        }
+      }
+      if (ch === '"') quote = "";
+      i++;
+      continue;
+    }
+    if ((windows ? ch === "`" : ch === "\\") && i + 1 < s.length) { i += 2; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; i++; continue; }
+    if (ch === "$" && s[i + 1] === "(") {
+      const end = findCommandSubEnd(s, i + 2, windows);
+      if (end >= 0) {
+        onNested(s.slice(i + 2, end));
+        i = end + 1;
+        continue;
+      }
+    }
+    if (!windows && ch === "`") {
+      const end = s.indexOf("`", i + 1);
+      if (end > i) {
+        onNested(s.slice(i + 1, end));
+        i = end + 1;
+        continue;
+      }
+    }
+    if (/[\s;|&()\r\n<>]/.test(ch)) break;
+    i++;
+  }
+  return i;
+}
+
+function findCommandSubEnd(s: string, start: number, windows: boolean): number {
+  let depth = 1;
+  let j = start;
+  let innerQ: "" | "'" | '"' = "";
+  while (j < s.length && depth > 0) {
+    const c = s[j];
+    if (innerQ === "'") {
+      if (windows && c === "'" && s[j + 1] === "'") { j += 2; continue; }
+      if (c === "'") innerQ = "";
+    } else if (innerQ === '"') {
+      if ((windows ? c === "`" : c === "\\") && j + 1 < s.length) { j += 2; continue; }
+      if (c === '"') innerQ = "";
+    } else {
+      if ((windows ? c === "`" : c === "\\") && j + 1 < s.length) { j += 2; continue; }
+      if (c === "'" || c === '"') innerQ = c;
+      else if (c === "(") depth++;
+      else if (c === ")") depth--;
+    }
+    j++;
+  }
+  return depth === 0 ? j - 1 : -1;
+}
+
+/**
+ * Quote-aware shell splitter for security/git inspection.
+ * Unlike `parseShellSegmentsForWriteCheck`, output redirections never fail-open to null:
+ * redirection operators and target filenames are stripped cleanly while preserving every command segment,
+ * handling `#` comments, subshell scope markers, `$(...)`/backtick substitutions, and `sh -c`/`bash -c`/`pwsh -c`/`cmd /c`.
+ */
+function splitShellForInspect(command: string, windows: boolean, depth = 0): InspectToken[] {
+  const s = command.trim();
+  if (!s) return [];
+  const items: InspectToken[] = [];
+  let tokens: string[] = [];
+  let buf = "";
+  let inToken = false;
+  let quote: "" | "'" | '"' = "";
+  const nestedQueue: string[] = [];
+
+  const flushToken = () => {
+    if (inToken) {
+      tokens.push(buf);
+      buf = "";
+      inToken = false;
+    }
+  };
+  const flushNested = () => {
+    if (!nestedQueue.length) return;
+    const queued = nestedQueue.splice(0);
+    if (depth < 2) {
+      for (const inner of queued) {
+        items.push({ kind: "scope_push" });
+        items.push(...splitShellForInspect(inner, windows, depth + 1));
+        items.push({ kind: "scope_pop" });
+      }
+    }
+  };
+  const flushSegment = () => {
+    flushToken();
+    if (tokens.length) {
+      const seg = tokens;
+      tokens = [];
+      pushSegmentWithUnwrap(seg);
+    }
+    flushNested();
+  };
+
+  const pushSegmentWithUnwrap = (rawTokens: string[]) => {
+    items.push({ kind: "segment", tokens: rawTokens });
+    if (depth >= 2) return;
+    const stripped = stripCommandPrefixes(rawTokens);
+    if (!stripped.length) return;
+    const base = stripped[0].toLowerCase().replace(/^.*[/\\]/, "").replace(/\.exe$/, "");
+    const args = stripped.slice(1);
+
+    if (base === "xargs") {
+      let idx = 0;
+      while (idx < args.length && args[idx].startsWith("-")) {
+        const flag = args[idx++];
+        if (["-I", "-L", "-n", "-P", "-d", "-s", "-a", "-E"].includes(flag) && idx < args.length) idx++;
+      }
+      if (idx < args.length) pushSegmentWithUnwrap(args.slice(idx));
+      return;
+    }
+
+    if (base === "eval") {
+      const script = args.join(" ").trim();
+      if (script) {
+        items.push({ kind: "scope_push" });
+        items.push(...splitShellForInspect(script, windows, depth + 1));
+        items.push({ kind: "scope_pop" });
+      }
+      return;
+    }
+
+    if (POSIX_SHELL_NAMES.has(base)) {
+      for (let idx = 0; idx < args.length; idx++) {
+        const a = args[idx];
+        if (a === "--") break;
+        if (a === "-o" || a === "+o") { idx++; continue; }
+        if (a === "-c" || (/^-[a-zA-Z]+$/.test(a) && a.includes("c"))) {
+          const script = args[idx + 1];
+          if (script) {
+            items.push({ kind: "scope_push" });
+            items.push(...splitShellForInspect(script, false, depth + 1));
+            items.push({ kind: "scope_pop" });
+          }
+          return;
+        }
+        if (!a.startsWith("-") && !a.startsWith("+")) break;
+      }
+      return;
+    }
+
+    if (POWERSHELL_NAMES.has(base)) {
+      for (let idx = 0; idx < args.length; idx++) {
+        const lower = args[idx].toLowerCase();
+        if (lower === "-c" || lower === "-command" || lower === "/c" || lower === "/command") {
+          const restArgs = args.slice(idx + 1);
+          const script = restArgs.length === 1 ? restArgs[0] : restArgs.join(" ");
+          if (script) {
+            items.push({ kind: "scope_push" });
+            items.push(...splitShellForInspect(script, true, depth + 1));
+            items.push({ kind: "scope_pop" });
+          }
+          return;
+        }
+      }
+      return;
+    }
+
+    if (CMD_NAMES.has(base)) {
+      for (let idx = 0; idx < args.length; idx++) {
+        const lower = args[idx].toLowerCase();
+        if (lower === "/c" || lower === "/k") {
+          const restArgs = args.slice(idx + 1);
+          const script = restArgs.length === 1 ? restArgs[0] : restArgs.join(" ");
+          if (script) {
+            items.push({ kind: "scope_push" });
+            items.push(...splitShellForInspect(script, true, depth + 1));
+            items.push({ kind: "scope_pop" });
+          }
+          return;
+        }
+      }
+    }
+  };
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote === "'") {
+      if (windows && ch === "'" && s[i + 1] === "'") {
+        buf += "'";
+        i++;
+        continue;
+      }
+      if (ch === "'") quote = "";
+      else buf += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (windows) {
+        if (ch === "`" && i + 1 < s.length) {
+          buf += s[++i];
+          continue;
+        }
+      } else if (ch === "\\" && i + 1 < s.length) {
+        buf += s[++i];
+        continue;
+      }
+      if (ch === "$" && s[i + 1] === "(") {
+        const end = findCommandSubEnd(s, i + 2, windows);
+        if (end >= 0) {
+          nestedQueue.push(s.slice(i + 2, end));
+          i = end;
+          continue;
+        }
+      }
+      if (!windows && ch === "`") {
+        const end = s.indexOf("`", i + 1);
+        if (end > i) {
+          nestedQueue.push(s.slice(i + 1, end));
+          i = end;
+          continue;
+        }
+      }
+      if (ch === '"') { quote = ""; continue; }
+      buf += ch;
+      continue;
+    }
+
+    // Outside quotes
+    if (!inToken && ch === "#") {
+      flushSegment();
+      while (i < s.length && s[i] !== "\n" && s[i] !== "\r") i++;
+      continue;
+    }
+    if (windows && !inToken && ch === "<" && s[i + 1] === "#") {
+      const end = s.indexOf("#>", i + 2);
+      if (end >= 0) {
+        i = end + 1;
+        continue;
+      }
+    }
+    if (windows) {
+      if (ch === "`" && i + 1 < s.length) {
+        if (s[i + 1] === "\r" && s[i + 2] === "\n") { flushToken(); i += 2; continue; }
+        if (s[i + 1] === "\n") { flushToken(); i += 1; continue; }
+        inToken = true;
+        buf += s[++i];
+        continue;
+      }
+    } else if (ch === "\\" && i + 1 < s.length) {
+      if (s[i + 1] === "\n") { i++; continue; }
+      if (s[i + 1] === "\r" && s[i + 2] === "\n") { i += 2; continue; }
+      inToken = true;
+      buf += s[++i];
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (!windows && ch === "`") {
+      const end = s.indexOf("`", i + 1);
+      if (end > i) {
+        nestedQueue.push(s.slice(i + 1, end));
+        i = end;
+        continue;
+      }
+    }
+    if (ch === "$" && s[i + 1] === "(") {
+      const end = findCommandSubEnd(s, i + 2, windows);
+      if (end >= 0) {
+        nestedQueue.push(s.slice(i + 2, end));
+        i = end;
+        continue;
+      }
+      flushSegment();
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      flushSegment();
+      items.push({ kind: "scope_push" });
+      continue;
+    }
+    if (ch === ")") {
+      flushSegment();
+      items.push({ kind: "scope_pop" });
+      continue;
+    }
+    if ((!inToken && ch === "{") || (ch === "}" && !buf.includes("{"))) {
+      flushSegment();
+      continue;
+    }
+
+    // Handle redirections (including `2>&1`, `&>/tmp/log`, `>> /tmp/log`, `1>out`, `< in`) without failing open.
+    if (!inToken && ((ch >= "0" && ch <= "9") || ch === "&" || (windows && ch === "*")) && s[i + 1] === ">") {
+      const rest = s.slice(i);
+      const fdDup = /^[0-9&*]>&[0-9]/.exec(rest);
+      if (fdDup) {
+        i += fdDup[0].length - 1;
+        continue;
+      }
+      const redirOp = /^[0-9&*]>>?\|?/.exec(rest);
+      if (redirOp) {
+        const nextIdx = consumeRedirectTarget(s, i + redirOp[0].length, windows, (inner) => nestedQueue.push(inner));
+        i = nextIdx - 1;
+        continue;
+      }
+    }
+    if (ch === ">") {
+      flushToken();
+      const rest = s.slice(i);
+      const fdDup = /^>&[0-9]/.exec(rest);
+      if (fdDup) {
+        i += fdDup[0].length - 1;
+        continue;
+      }
+      const redirOp = /^>>?\|?/.exec(rest);
+      const nextIdx = consumeRedirectTarget(s, i + (redirOp ? redirOp[0].length : 1), windows, (inner) => nestedQueue.push(inner));
+      i = nextIdx - 1;
+      continue;
+    }
+    if (ch === "<") {
+      flushToken();
+      const rest = s.slice(i);
+      const op = /^(?:<<<|<<-?|<&[0-9]|<)/.exec(rest)!;
+      if (op[0].startsWith("<&")) {
+        i += op[0].length - 1;
+        continue;
+      }
+      const nextIdx = consumeRedirectTarget(s, i + op[0].length, windows, (inner) => nestedQueue.push(inner));
+      i = nextIdx - 1;
+      continue;
+    }
+
+    if (ch === "\r" || ch === "\n" || ch === ";") {
+      flushSegment();
+      continue;
+    }
+    if (ch === "|") {
+      if (s[i + 1] === "|") i++;
+      flushSegment();
+      continue;
+    }
+    if (ch === "&") {
+      if (s[i + 1] === "&") i++;
+      flushSegment();
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      flushToken();
+      continue;
+    }
+    inToken = true;
+    buf += ch;
+  }
+  flushSegment();
+  return items;
+}
+
+function extractCdTarget(tokens: string[]): string | undefined {
+  let i = 1;
+  while (i < tokens.length) {
+    const a = tokens[i];
+    const lower = a.toLowerCase();
+    if (a === "--") { i++; break; }
+    if (lower === "-l" || lower === "-p" || lower === "/d") { i++; continue; }
+    if (lower === "-path" || lower === "-literalpath") { i++; return tokens[i]; }
+    if (lower.startsWith("-path:") || lower.startsWith("-literalpath:")) return a.slice(a.indexOf(":") + 1);
+    if (a.startsWith("-")) { i++; continue; }
+    return a;
+  }
+  return tokens[i];
+}
+
+function parseGitInvocation(args: string[], inheritedDir: string | undefined, windows: boolean): {
+  sub?: string;
+  rest: string[];
+  dir?: string;
+} {
+  let dir = inheritedDir;
+  let gitDirFallback: string | undefined;
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i];
+    if (a === "--") { i++; break; }
+    if (a === "-C") {
+      if (i + 1 < args.length) dir = resolveDirStep(dir, args[i + 1], windows);
+      i += 2;
+      continue;
+    }
+    if (a.startsWith("-C") && a.length > 2) {
+      dir = resolveDirStep(dir, a.slice(2), windows);
+      i++;
+      continue;
+    }
+    if (a === "--work-tree") {
+      if (i + 1 < args.length) dir = resolveDirStep(dir, args[i + 1], windows);
+      i += 2;
+      continue;
+    }
+    if (a.startsWith("--work-tree=")) {
+      dir = resolveDirStep(dir, a.slice("--work-tree=".length), windows);
+      i++;
+      continue;
+    }
+    if (a === "--git-dir") {
+      if (i + 1 < args.length) gitDirFallback = resolveDirStep(inheritedDir, args[i + 1].replace(/[\\/]\.git[\\/]?$/, ""), windows);
+      i += 2;
+      continue;
+    }
+    if (a.startsWith("--git-dir=")) {
+      const raw = a.slice("--git-dir=".length).replace(/[\\/]\.git[\\/]?$/, "");
+      gitDirFallback = resolveDirStep(inheritedDir, raw, windows);
+      i++;
+      continue;
+    }
+    if (GIT_GLOBAL_VALUE_FLAGS.has(a)) {
+      i += 2;
+      continue;
+    }
+    if ((a.startsWith("-c") && a.length > 2) ||
+      a.startsWith("--namespace=") ||
+      a.startsWith("--super-prefix=") ||
+      a.startsWith("--config-env=") ||
+      a.startsWith("--exec-path=") ||
+      a.startsWith("--attr-source=")) {
+      i++;
+      continue;
+    }
+    // Never fail-open on unknown leading global `-*` flags: skip and keep scanning for the subcommand.
+    if (a.startsWith("-")) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  const resolvedDir = dir ?? gitDirFallback;
+  const sub = args[i]?.toLowerCase();
+  const rest = sub ? args.slice(i + 1) : [];
+  return { sub, rest, dir: resolvedDir };
+}
+
+function stripRefsPrefix(ref: string): string {
+  return ref.replace(/^refs\/heads\//, "").replace(/^refs\/tags\//, "tag:");
+}
+
+function formatPushTargetRef(remote: string | undefined, refspec: string): string {
+  const cleanSpec = refspec.replace(/^\+/, "");
+  const colonIdx = cleanSpec.indexOf(":");
+  const dst = colonIdx >= 0 ? cleanSpec.slice(colonIdx + 1) : cleanSpec;
+  const target = stripRefsPrefix(dst || "HEAD");
+  return remote ? `${remote}/${target}` : target;
+}
+
+function makeGitGuardHit(
+  kind: GitGuardKind,
+  targetRef: string,
+  dir: string | undefined,
+  segmentTokens: string[],
+  windows: boolean,
+): GitGuardHit {
+  const cleanTarget = targetRef.trim() || "HEAD";
+  const normDir = normalizeDirPath(dir, windows);
+  const fpDir = normDir || ".";
+  const rawSeg = segmentTokens.join(" ");
+  const segment = rawSeg.length > 240 ? rawSeg.slice(0, 239) + "…" : rawSeg;
+
+  switch (kind) {
+    case "force_push":
+      return {
+        kind,
+        fingerprint: `git:${kind}:${fpDir}:${cleanTarget}`,
+        targetRef: cleanTarget,
+        ...(normDir ? { dir: normDir } : {}),
+        segment,
+        summary: `强制推送覆盖远端分支 ${cleanTarget}（可能改写远端提交历史）`,
+        safeAlternative: "保留原功能分支历史，先 git fetch 核对远端差异后正常快进/常规推送；如需向分叉的共享集成分支合入，请保留原功能分支不动，改在基于最新集成分支的分离 HEAD（git checkout --detach）或临时 worktree（git worktree add --detach）中 cherry-pick 本次提交后正常推送。",
+      };
+    case "delete_remote_ref":
+      return {
+        kind,
+        fingerprint: `git:${kind}:${fpDir}:${cleanTarget}`,
+        targetRef: cleanTarget,
+        ...(normDir ? { dir: normDir } : {}),
+        segment,
+        summary: `删除远端分支或引用 ${cleanTarget}`,
+        safeAlternative: "不要直接删除远端分支或标签；如确需清理远端引用，请先通过审批获得用户明确授权。",
+      };
+    case "force_branch_delete":
+      return {
+        kind,
+        fingerprint: `git:${kind}:${fpDir}:${cleanTarget}`,
+        targetRef: cleanTarget,
+        ...(normDir ? { dir: normDir } : {}),
+        segment,
+        summary: `强制删除本地分支 ${cleanTarget}（可能丢失未合入提交）`,
+        safeAlternative: "不要使用 -D / -d -f 强制删除可能含未合入提交的本地分支；如确需清理已合入的临时分支请使用安全的 git branch -d，或改用分离 HEAD（--detach）临时 worktree 避免创建待删分支。",
+      };
+    case "force_branch_reset":
+      return {
+        kind,
+        fingerprint: `git:${kind}:${fpDir}:${cleanTarget}`,
+        targetRef: cleanTarget,
+        ...(normDir ? { dir: normDir } : {}),
+        segment,
+        summary: `强制重置或改写已有分支 ${cleanTarget} 的基线指针`,
+        safeAlternative: "不要用 checkout -B / switch -C / branch -f / worktree add -B 覆盖或重置已有分支基线；请保留原功能分支在其初始基线上不动，改用 git checkout --detach <目标基线>、git worktree add --detach <临时目录> <目标基线> 或新建独立临时分支（git switch -c <新分支名> <目标基线>）进行集成与 cherry-pick。",
+      };
+    case "destructive_reset":
+      return {
+        kind,
+        fingerprint: `git:${kind}:${fpDir}:${cleanTarget}`,
+        targetRef: cleanTarget,
+        ...(normDir ? { dir: normDir } : {}),
+        segment,
+        summary: `使用 git reset --hard 切换到 ${cleanTarget}（将丢弃本地改动并改写当前分支历史）`,
+        safeAlternative: "不要用 git reset --hard 切换到其他提交改写当前分支历史；请保留当前分支历史，改用 git checkout --detach <目标提交> 或新建独立分支/临时 worktree，如仅需中止冲突请使用 git merge --abort / git cherry-pick --abort / git rebase --abort。",
+      };
+    case "reverse_integration_merge":
+      return {
+        kind,
+        fingerprint: `git:${kind}:${fpDir}:${cleanTarget}`,
+        targetRef: cleanTarget,
+        ...(normDir ? { dir: normDir } : {}),
+        segment,
+        summary: `将共享集成/环境分支 ${cleanTarget} 反向合入当前功能分支（会引入他人未发布提交并污染功能分支基线）`,
+        safeAlternative: "保持当前功能分支锚定原发版/主干基线不动；如需合入已分叉的共享集成/开发/测试分支，请从目标共享分支最新提交检出分离 HEAD（git checkout --detach <目标分支>）或临时 worktree（git worktree add --detach <临时目录> <目标分支>），仅 cherry-pick 本次任务提交后正常推送，完成后清理临时 worktree。",
+      };
+    case "branch_divergence_conflict":
+      return {
+        kind,
+        fingerprint: `git:${kind}:${fpDir}:${cleanTarget}`,
+        targetRef: cleanTarget,
+        ...(normDir ? { dir: normDir } : {}),
+        segment,
+        summary: `本地分支与远端 ${cleanTarget} 存在非快进历史重建/删除分叉，需先双向核对并确认基准后再操作`,
+        safeAlternative: "先做本地与远端双向基线与提交差异核对（含 git cherry 补丁等价检查），将双向对比结论通过 task_ask_user 交由用户确认以哪一侧为准；切勿未经确认就盲目重置本地或把旧分支历史合并/推回远端，对齐前先保留本地只读备份分支/引用。",
+      };
+  }
+}
+
+function inspectGitPush(
+  rest: string[],
+  dir: string | undefined,
+  segmentTokens: string[],
+  windows: boolean,
+): GitGuardHit[] {
+  let isDryRun = false;
+  let isForceFlag = false;
+  let isMirror = false;
+  let isAll = false;
+  let isTags = false;
+  let isDeleteFlag = false;
+  let repoOpt: string | undefined;
+  let afterDoubleDash = false;
+  const positionals: string[] = [];
+
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (afterDoubleDash) {
+      positionals.push(a);
+      continue;
+    }
+    if (a === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (a === "--dry-run") { isDryRun = true; continue; }
+    if (a === "--force" || a === "--force-with-lease" || a.startsWith("--force-with-lease=") || a === "--force-if-includes") {
+      isForceFlag = true;
+      continue;
+    }
+    if (a === "--mirror") {
+      isForceFlag = true;
+      isMirror = true;
+      continue;
+    }
+    if (a === "--all" || a === "--branches") { isAll = true; continue; }
+    if (a === "--tags") { isTags = true; continue; }
+    if (a === "--delete") { isDeleteFlag = true; continue; }
+    if (a === "--repo") { repoOpt = rest[i + 1]; i++; continue; }
+    if (a.startsWith("--repo=")) { repoOpt = a.slice("--repo=".length); continue; }
+    if (a === "-o" || a === "--push-option" || a === "--receive-pack" || a === "--exec") {
+      i++;
+      continue;
+    }
+    if (a.startsWith("--")) continue;
+    if (a.startsWith("-") && a.length > 1) {
+      const letters = a.slice(1);
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k];
+        if (ch === "o") break; // attached push option value
+        if (ch === "n") isDryRun = true;
+        else if (ch === "f") isForceFlag = true;
+        else if (ch === "d") isDeleteFlag = true;
+      }
+      continue;
+    }
+    positionals.push(a);
+  }
+
+  if (isDryRun) return [];
+
+  // `git push <repository> [<refspec>...]` — positionals[0] is ALWAYS the repository/URL (e.g. SCP `git@host:org/repo`), never a refspec.
+  const remote = positionals.length >= 1 ? positionals[0] : repoOpt;
+  const refspecs = positionals.length >= 1 ? positionals.slice(1) : [];
+
+  const hits: GitGuardHit[] = [];
+
+  if (isDeleteFlag) {
+    const targets = refspecs.length ? refspecs : ["HEAD"];
+    for (const ref of targets) {
+      hits.push(makeGitGuardHit("delete_remote_ref", formatPushTargetRef(remote, ref), dir, segmentTokens, windows));
+    }
+  } else {
+    for (const spec of refspecs) {
+      const bare = spec.startsWith("+") ? spec.slice(1) : spec;
+      if (bare.startsWith(":") && bare.length > 1) {
+        hits.push(makeGitGuardHit("delete_remote_ref", formatPushTargetRef(remote, bare.slice(1)), dir, segmentTokens, windows));
+      }
+    }
+  }
+
+  if (isMirror) {
+    hits.push(makeGitGuardHit("force_push", `${remote || "default"}/*`, dir, segmentTokens, windows));
+    return hits;
+  }
+
+  if (isForceFlag) {
+    const pushTargets = isDeleteFlag
+      ? []
+      : refspecs.filter((spec) => {
+          const bare = spec.startsWith("+") ? spec.slice(1) : spec;
+          return !(bare.startsWith(":") && bare.length > 1);
+        });
+    if (pushTargets.length) {
+      for (const spec of pushTargets) {
+        hits.push(makeGitGuardHit("force_push", formatPushTargetRef(remote, spec), dir, segmentTokens, windows));
+      }
+    } else if (!isDeleteFlag) {
+      const wildcard = isAll ? "*" : isTags ? "tags/*" : "HEAD";
+      hits.push(makeGitGuardHit("force_push", `${remote || "default"}/${wildcard}`, dir, segmentTokens, windows));
+    }
+  } else if (!isDeleteFlag) {
+    for (const spec of refspecs) {
+      if (spec.startsWith("+") && spec.length > 1 && !spec.startsWith("+:")) {
+        hits.push(makeGitGuardHit("force_push", formatPushTargetRef(remote, spec), dir, segmentTokens, windows));
+      }
+    }
+  }
+
+  return hits;
+}
+
+function inspectGitBranch(
+  rest: string[],
+  dir: string | undefined,
+  segmentTokens: string[],
+  windows: boolean,
+): GitGuardHit[] {
+  let hasForceDelete = false;
+  let hasDelete = false;
+  let hasForce = false;
+  let hasMove = false;
+  let hasForceMove = false;
+  let hasCopy = false;
+  let hasForceCopy = false;
+  let afterDoubleDash = false;
+  const positionals: string[] = [];
+
+  const VALUE_FLAGS = new Set([
+    "--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged",
+    "--points-at", "--abbrev", "--column", "--color", "-u", "--set-upstream-to",
+  ]);
+
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (afterDoubleDash) {
+      positionals.push(a);
+      continue;
+    }
+    if (a === "--") { afterDoubleDash = true; continue; }
+    if (a === "--delete") { hasDelete = true; continue; }
+    if (a === "--force") { hasForce = true; continue; }
+    if (a === "--move") { hasMove = true; continue; }
+    if (a === "--copy") { hasCopy = true; continue; }
+    if (VALUE_FLAGS.has(a)) { i++; continue; }
+    if (a.startsWith("--")) continue;
+    if (a.startsWith("-") && a.length > 1) {
+      const letters = a.slice(1);
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k];
+        if (ch === "u") {
+          if (k === letters.length - 1) i++;
+          break;
+        }
+        if (ch === "D") hasForceDelete = true;
+        else if (ch === "d") hasDelete = true;
+        else if (ch === "f") hasForce = true;
+        else if (ch === "M") hasForceMove = true;
+        else if (ch === "m") hasMove = true;
+        else if (ch === "C") hasForceCopy = true;
+        else if (ch === "c") hasCopy = true;
+      }
+      continue;
+    }
+    positionals.push(a);
+  }
+
+  if (hasForceDelete || (hasDelete && hasForce)) {
+    const targets = positionals.length ? positionals : ["HEAD"];
+    return targets.map((b) => makeGitGuardHit("force_branch_delete", stripRefsPrefix(b), dir, segmentTokens, windows));
+  }
+
+  if (hasForceMove || (hasMove && hasForce) || hasForceCopy || (hasCopy && hasForce)) {
+    const target = positionals.length ? positionals[positionals.length - 1] : "HEAD";
+    return [makeGitGuardHit("force_branch_reset", stripRefsPrefix(target), dir, segmentTokens, windows)];
+  }
+
+  if (!hasDelete && hasForce) {
+    const target = positionals[0] || "HEAD";
+    return [makeGitGuardHit("force_branch_reset", stripRefsPrefix(target), dir, segmentTokens, windows)];
+  }
+
+  return [];
+}
+
+function inspectGitCheckoutOrSwitch(
+  sub: "checkout" | "switch",
+  rest: string[],
+  dir: string | undefined,
+  segmentTokens: string[],
+  windows: boolean,
+): GitGuardHit[] {
+  const forceLetter = sub === "checkout" ? "B" : "C";
+  const createLetter = sub === "checkout" ? "b" : "c";
+  let forceBranch: string | undefined;
+  let sawForceCreate = false;
+
+  const VALUE_FLAGS = sub === "checkout"
+    ? new Set(["-b", "--orphan", "--conflict", "-U", "--unified", "--inter-hunk-context", "--pathspec-from-file"])
+    : new Set(["-c", "--create", "--orphan", "--conflict"]);
+
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--") break;
+    if (sub === "switch" && a === "--force-create") {
+      sawForceCreate = true;
+      forceBranch = rest[i + 1];
+      i++;
+      continue;
+    }
+    if (sub === "switch" && a.startsWith("--force-create=")) {
+      sawForceCreate = true;
+      forceBranch = a.slice("--force-create=".length);
+      continue;
+    }
+    if (VALUE_FLAGS.has(a)) { i++; continue; }
+    if (a.startsWith("--")) continue;
+    if (a.startsWith("-") && a.length > 1) {
+      const letters = a.slice(1);
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k];
+        if (ch === forceLetter) {
+          sawForceCreate = true;
+          const attached = letters.slice(k + 1);
+          if (attached) forceBranch = attached;
+          else if (i + 1 < rest.length) { forceBranch = rest[i + 1]; i++; }
+          break;
+        }
+        if (ch === createLetter) {
+          if (k === letters.length - 1) i++;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!sawForceCreate) return [];
+  return [makeGitGuardHit("force_branch_reset", stripRefsPrefix(forceBranch || "HEAD"), dir, segmentTokens, windows)];
+}
+
+function inspectGitWorktree(
+  rest: string[],
+  dir: string | undefined,
+  segmentTokens: string[],
+  windows: boolean,
+): GitGuardHit[] {
+  if (rest[0]?.toLowerCase() !== "add") return [];
+  let sawForceBranch = false;
+  let forceBranch: string | undefined;
+  const subArgs = rest.slice(1);
+  for (let i = 0; i < subArgs.length; i++) {
+    const a = subArgs[i];
+    if (a === "--") break;
+    if (a === "-b" || a === "--reason") { i++; continue; }
+    if (a.startsWith("--")) continue;
+    if (a.startsWith("-") && a.length > 1) {
+      const letters = a.slice(1);
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k];
+        if (ch === "B") {
+          sawForceBranch = true;
+          const attached = letters.slice(k + 1);
+          if (attached) forceBranch = attached;
+          else if (i + 1 < subArgs.length) { forceBranch = subArgs[i + 1]; i++; }
+          break;
+        }
+        if (ch === "b") {
+          if (k === letters.length - 1) i++;
+          break;
+        }
+      }
+    }
+  }
+  if (!sawForceBranch) return [];
+  return [makeGitGuardHit("force_branch_reset", stripRefsPrefix(forceBranch || "HEAD"), dir, segmentTokens, windows)];
+}
+
+function inspectGitUpdateRef(
+  rest: string[],
+  dir: string | undefined,
+  segmentTokens: string[],
+  windows: boolean,
+): GitGuardHit[] {
+  let isDelete = false;
+  let isStdin = false;
+  let afterDoubleDash = false;
+  const positionals: string[] = [];
+
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (afterDoubleDash) { positionals.push(a); continue; }
+    if (a === "--") { afterDoubleDash = true; continue; }
+    if (a === "-m") { i++; continue; }
+    if (a === "--stdin") { isStdin = true; continue; }
+    if (a.startsWith("--")) continue;
+    if (a.startsWith("-") && a.length > 1) {
+      if (a.slice(1).includes("d")) isDelete = true;
+      continue;
+    }
+    positionals.push(a);
+  }
+
+  if (isStdin) {
+    return [makeGitGuardHit("force_branch_reset", "stdin", dir, segmentTokens, windows)];
+  }
+  const ref = positionals[0];
+  if (!ref) return [];
+  if (ref === "HEAD" || ref.startsWith("refs/heads/") || ref.startsWith("refs/remotes/")) {
+    const kind: GitGuardKind = isDelete ? "force_branch_delete" : "force_branch_reset";
+    return [makeGitGuardHit(kind, stripRefsPrefix(ref), dir, segmentTokens, windows)];
+  }
+  return [];
+}
+
+function inspectGitReset(
+  rest: string[],
+  dir: string | undefined,
+  segmentTokens: string[],
+  windows: boolean,
+): GitGuardHit[] {
+  let isHard = false;
+  const positionalsBeforeDash: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--") break;
+    if (a === "--hard") { isHard = true; continue; }
+    if (a === "--pathspec-from-file") { i++; continue; }
+    if (a.startsWith("-")) continue;
+    positionalsBeforeDash.push(a);
+  }
+  if (!isHard) return [];
+  const target = positionalsBeforeDash[0];
+  // `git reset --hard`, `git reset --hard HEAD`, and `git reset --hard ORIG_HEAD` do not switch/rewrite to another commit.
+  if (!target || target === "HEAD" || target === "ORIG_HEAD") return [];
+  return [makeGitGuardHit("destructive_reset", target, dir, segmentTokens, windows)];
+}
+
+/**
+ * Deterministically inspects a shell command for destructive or history-rewriting Git operations
+ * across all segments (handling quotes, redirections, comments, subshells, `bash -c`/`pwsh -c`/`cmd /c`,
+ * combined short flags, SCP URLs, `--dry-run`, and per-segment `-C`/`cd` directory resolution).
+ * Returns ALL unique dangerous hits so compound commands cannot piggyback an unapproved op onto an approved one.
+ */
+export function inspectDangerousGitCommand(
+  command: string,
+  opts?: { windows?: boolean; defaultDir?: string },
+): GitGuardHit[] {
+  const windows = !!opts?.windows;
+  const items = splitShellForInspect(command, windows);
+  const hits: GitGuardHit[] = [];
+  const seenFingerprints = new Set<string>();
+  const dirStack: (string | undefined)[] = [];
+  let currentDir = normalizeDirPath(opts?.defaultDir, windows);
+
+  const record = (hit: GitGuardHit) => {
+    if (seenFingerprints.has(hit.fingerprint)) return;
+    seenFingerprints.add(hit.fingerprint);
+    hits.push(hit);
+  };
+
+  for (const item of items) {
+    if (item.kind === "scope_push") {
+      dirStack.push(currentDir);
+      continue;
+    }
+    if (item.kind === "scope_pop") {
+      if (dirStack.length) currentDir = dirStack.pop();
+      continue;
+    }
+
+    const stripped = stripCommandPrefixes(item.tokens);
+    if (!stripped.length) continue;
+
+    const cmdBase = stripped[0].toLowerCase().replace(/^.*[/\\]/, "");
+    if (CD_COMMAND_NAMES.has(cmdBase)) {
+      const target = extractCdTarget(stripped);
+      if (target) currentDir = resolveDirStep(currentDir, target, windows);
+      continue;
+    }
+
+    if (!isGitExecutable(stripped[0])) continue;
+    const { sub, rest, dir } = parseGitInvocation(stripped.slice(1), currentDir, windows);
+    if (!sub) continue;
+
+    let segHits: GitGuardHit[] = [];
+    if (sub === "push") segHits = inspectGitPush(rest, dir, stripped, windows);
+    else if (sub === "branch") segHits = inspectGitBranch(rest, dir, stripped, windows);
+    else if (sub === "checkout" || sub === "switch") segHits = inspectGitCheckoutOrSwitch(sub, rest, dir, stripped, windows);
+    else if (sub === "worktree") segHits = inspectGitWorktree(rest, dir, stripped, windows);
+    else if (sub === "update-ref") segHits = inspectGitUpdateRef(rest, dir, stripped, windows);
+    else if (sub === "reset") segHits = inspectGitReset(rest, dir, stripped, windows);
+
+    for (const h of segHits) record(h);
+  }
+
+  return hits;
+}
+
+export type GitSyncOpKind =
+  | "merge"
+  | "pull"
+  | "rebase"
+  | "cherry-pick"
+  | "push"
+  | "commit"
+  | "branch_create"
+  | "fetch";
+
+export interface GitSyncOp {
+  op: GitSyncOpKind;
+  dir?: string;
+  remote?: string;
+  refs: string[];
+  newBranch?: string;
+  baseRef?: string;
+  detached?: boolean;
+  segment: string;
+}
+
+function collectPositionals(
+  rest: string[],
+  valueFlags: ReadonlySet<string>,
+  shortValueLetters = "",
+): string[] {
+  const out: string[] = [];
+  let afterDash = false;
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (afterDash) {
+      out.push(a);
+      continue;
+    }
+    if (a === "--") {
+      afterDash = true;
+      continue;
+    }
+    if (valueFlags.has(a)) {
+      i++;
+      continue;
+    }
+    if (a.startsWith("--")) continue;
+    if (a.startsWith("-") && a.length > 1) {
+      const letters = a.slice(1);
+      for (let k = 0; k < letters.length; k++) {
+        if (shortValueLetters.includes(letters[k])) {
+          if (k === letters.length - 1) i++;
+          break;
+        }
+      }
+      continue;
+    }
+    out.push(a);
+  }
+  return out;
+}
+
+function parseGitBranchCreateOp(
+  sub: "checkout" | "switch" | "worktree",
+  rest: string[],
+  dir: string | undefined,
+  segment: string,
+): GitSyncOp | undefined {
+  if (sub === "worktree") {
+    if (rest[0]?.toLowerCase() !== "add") return undefined;
+    const subArgs = rest.slice(1);
+    let newBranch: string | undefined;
+    let detached = false;
+    const positionals: string[] = [];
+    let afterDash = false;
+    for (let i = 0; i < subArgs.length; i++) {
+      const a = subArgs[i];
+      if (afterDash) { positionals.push(a); continue; }
+      if (a === "--") { afterDash = true; continue; }
+      if (a === "--detach" || a === "-d") { detached = true; continue; }
+      if (a === "--reason" || a === "--orphan") { i++; continue; }
+      if (a === "-b" || a === "-B") { newBranch = subArgs[i + 1]; i++; continue; }
+      if (a.startsWith("--")) continue;
+      if (a.startsWith("-") && a.length > 1) {
+        const letters = a.slice(1);
+        for (let k = 0; k < letters.length; k++) {
+          const ch = letters[k];
+          if (ch === "d") detached = true;
+          else if (ch === "b" || ch === "B") {
+            const attached = letters.slice(k + 1);
+            if (attached) newBranch = attached;
+            else if (i + 1 < subArgs.length) { newBranch = subArgs[i + 1]; i++; }
+            break;
+          }
+        }
+        continue;
+      }
+      positionals.push(a);
+    }
+    // `git worktree add <path> [<commit-ish>]`
+    const baseRef = positionals[1];
+    if (!newBranch && !baseRef) return undefined;
+    return { op: "branch_create", dir, refs: baseRef ? [baseRef] : [], newBranch, baseRef, detached, segment };
+  }
+
+  const createLetter = sub === "checkout" ? "b" : "c";
+  let newBranch: string | undefined;
+  let detached = false;
+  const positionals: string[] = [];
+  const valueFlags = sub === "checkout"
+    ? new Set(["--orphan", "--conflict", "-U", "--unified", "--inter-hunk-context", "--pathspec-from-file"])
+    : new Set(["--orphan", "--conflict"]);
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--") break;
+    if (a === "--detach" || (sub === "switch" && a === "-d")) { detached = true; continue; }
+    if (sub === "switch" && a === "--create") { newBranch = rest[i + 1]; i++; continue; }
+    if (sub === "switch" && a.startsWith("--create=")) { newBranch = a.slice("--create=".length); continue; }
+    if (valueFlags.has(a)) { i++; continue; }
+    if (a.startsWith("--")) continue;
+    if (a.startsWith("-") && a.length > 1) {
+      const letters = a.slice(1);
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k];
+        if (sub === "switch" && ch === "d") detached = true;
+        if (ch === createLetter) {
+          const attached = letters.slice(k + 1);
+          if (attached) newBranch = attached;
+          else if (i + 1 < rest.length) { newBranch = rest[i + 1]; i++; }
+          break;
+        }
+      }
+      continue;
+    }
+    positionals.push(a);
+  }
+  if (!newBranch && !detached) return undefined;
+  const baseRef = positionals[0];
+  return { op: "branch_create", dir, refs: baseRef ? [baseRef] : [], newBranch, baseRef, detached, segment };
+}
+
+/**
+ * Extracts structured Git sync/mutation operations from a shell command using the same
+ * quote/redirect/wrapper-safe splitter and per-segment directory tracker as `inspectDangerousGitCommand`.
+ * Used by the runtime Git sync & divergence preflight guard.
+ */
+export function inspectGitSyncOperations(
+  command: string,
+  opts?: { windows?: boolean; defaultDir?: string },
+): GitSyncOp[] {
+  const windows = !!opts?.windows;
+  const items = splitShellForInspect(command, windows);
+  const ops: GitSyncOp[] = [];
+  const dirStack: (string | undefined)[] = [];
+  let currentDir = normalizeDirPath(opts?.defaultDir, windows);
+
+  for (const item of items) {
+    if (item.kind === "scope_push") {
+      dirStack.push(currentDir);
+      continue;
+    }
+    if (item.kind === "scope_pop") {
+      if (dirStack.length) currentDir = dirStack.pop();
+      continue;
+    }
+    const stripped = stripCommandPrefixes(item.tokens);
+    if (!stripped.length) continue;
+
+    const cmdBase = stripped[0].toLowerCase().replace(/^.*[/\\]/, "");
+    if (CD_COMMAND_NAMES.has(cmdBase)) {
+      const target = extractCdTarget(stripped);
+      if (target) currentDir = resolveDirStep(currentDir, target, windows);
+      continue;
+    }
+
+    if (!isGitExecutable(stripped[0])) continue;
+    const { sub, rest, dir } = parseGitInvocation(stripped.slice(1), currentDir, windows);
+    if (!sub) continue;
+
+    const rawSeg = stripped.join(" ");
+    const segment = rawSeg.length > 240 ? rawSeg.slice(0, 239) + "…" : rawSeg;
+
+    if (sub === "merge") {
+      if (rest.some((a) => a === "--abort" || a === "--continue" || a === "--quit" || a === "--skip")) continue;
+      const refs = collectPositionals(
+        rest,
+        new Set(["-s", "--strategy", "-X", "--strategy-option", "-m", "-F", "--file", "-S", "--gpg-sign", "--cleanup", "--into-name"]),
+        "sXmF",
+      );
+      ops.push({ op: "merge", dir, refs, segment });
+    } else if (sub === "pull") {
+      const positionals = collectPositionals(
+        rest,
+        new Set(["-s", "--strategy", "-X", "--strategy-option", "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--negotiation-tip", "-o", "--server-option", "--upload-pack", "--cleanup", "--jobs", "-j"]),
+        "sXoj",
+      );
+      const remote = positionals[0];
+      const refs = positionals.slice(1);
+      ops.push({ op: "pull", dir, remote, refs, segment });
+    } else if (sub === "rebase") {
+      if (rest.some((a) => a === "--abort" || a === "--continue" || a === "--skip" || a === "--quit" || a === "--edit-todo" || a === "--show-current-patch")) continue;
+      const refs = collectPositionals(
+        rest,
+        new Set(["--onto", "-s", "--strategy", "-X", "--strategy-option", "-C", "--whitespace", "-x", "--exec", "-S", "--gpg-sign", "--empty"]),
+        "sXCx",
+      );
+      ops.push({ op: "rebase", dir, refs, segment });
+    } else if (sub === "cherry-pick") {
+      if (rest.some((a) => a === "--abort" || a === "--continue" || a === "--skip" || a === "--quit")) continue;
+      const refs = collectPositionals(
+        rest,
+        new Set(["-m", "--mainline", "-s", "--strategy", "-X", "--strategy-option", "--cleanup", "-S", "--gpg-sign", "--empty"]),
+        "msX",
+      );
+      ops.push({ op: "cherry-pick", dir, refs, segment });
+    } else if (sub === "push") {
+      let isDryRun = false;
+      let repoOpt: string | undefined;
+      const positionals: string[] = [];
+      let afterDash = false;
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i];
+        if (afterDash) { positionals.push(a); continue; }
+        if (a === "--") { afterDash = true; continue; }
+        if (a === "--dry-run") { isDryRun = true; continue; }
+        if (a === "--repo") { repoOpt = rest[i + 1]; i++; continue; }
+        if (a.startsWith("--repo=")) { repoOpt = a.slice("--repo=".length); continue; }
+        if (a === "-o" || a === "--push-option" || a === "--receive-pack" || a === "--exec") { i++; continue; }
+        if (a.startsWith("--")) continue;
+        if (a.startsWith("-") && a.length > 1) {
+          if (a.slice(1).includes("n")) isDryRun = true;
+          continue;
+        }
+        positionals.push(a);
+      }
+      if (isDryRun) continue;
+      const remote = positionals[0] || repoOpt;
+      const refs = positionals.slice(1);
+      ops.push({ op: "push", dir, remote, refs, segment });
+    } else if (sub === "commit") {
+      if (rest.some((a) => a === "--dry-run")) continue;
+      ops.push({ op: "commit", dir, refs: [], segment });
+    } else if (sub === "checkout" || sub === "switch" || sub === "worktree") {
+      const created = parseGitBranchCreateOp(sub, rest, dir, segment);
+      if (created) ops.push(created);
+    } else if (sub === "fetch") {
+      const positionals = collectPositionals(
+        rest,
+        new Set(["--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--negotiation-tip", "-o", "--server-option", "--upload-pack", "--refmap", "--jobs", "-j", "--filter", "--recurse-submodules"]),
+        "oj",
+      );
+      const remote = positionals[0];
+      const refs = positionals.slice(1);
+      ops.push({ op: "fetch", dir, remote, refs, segment });
+    }
+  }
+
+  return ops;
+}
+
+/**
+ * Best-effort read-only extraction of `GIT_SSH_COMMAND` or `git -c core.sshCommand=...` from a shell command,
+ * used solely to authenticate short-timeout read-only `git ls-remote` preflight probes without leaking secrets.
+ */
+export function extractGitSshCommand(
+  command: string,
+  opts?: { windows?: boolean },
+): string | undefined {
+  const windows = !!opts?.windows;
+  const items = splitShellForInspect(command, windows);
+  for (const item of items) {
+    if (item.kind !== "segment") continue;
+    const tokens = item.tokens;
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (/^GIT_SSH_COMMAND=/i.test(tok)) {
+        const val = tok.slice(tok.indexOf("=") + 1).trim();
+        if (val) return val;
+      }
+      if (windows && /^\$env:GIT_SSH_COMMAND$/i.test(tok) && tokens[i + 1] === "=" && tokens[i + 2]) {
+        const val = tokens[i + 2].trim();
+        if (val) return val;
+      }
+      if (windows && /^\$env:GIT_SSH_COMMAND=/i.test(tok)) {
+        const val = tok.slice(tok.indexOf("=") + 1).trim();
+        if (val) return val;
+      }
+      if (tok === "-c" && tokens[i + 1] && /^core\.sshCommand=/i.test(tokens[i + 1])) {
+        const val = tokens[i + 1].slice("core.sshCommand=".length).trim();
+        if (val) return val;
+      }
+      if (/^-ccore\.sshCommand=/i.test(tok)) {
+        const val = tok.slice("-ccore.sshCommand=".length).trim();
+        if (val) return val;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * True if any command segment executes a mutating Git subcommand (e.g. merge, rebase, cherry-pick,
+ * push, pull, fetch, checkout, switch, reset, branch create/delete, worktree add/remove, commit, stash).
+ * Uses the redirect-safe inspection splitter so output redirections or comments never cause false positives/negatives.
+ */
+export function isMutatingGitCommand(
+  command: string,
+  opts?: { windows?: boolean },
+): boolean {
+  const windows = !!opts?.windows;
+  const items = splitShellForInspect(command, windows);
+  for (const item of items) {
+    if (item.kind !== "segment") continue;
+    const stripped = stripCommandPrefixes(item.tokens);
+    if (!stripped.length || !isGitExecutable(stripped[0])) continue;
+    const gitArgs = stripped.slice(1);
+    const { sub } = parseGitInvocation(gitArgs, undefined, windows);
+    if (!sub) continue;
+    if (!isReadOnlyGitSegment(gitArgs)) return true;
+  }
+  return false;
 }

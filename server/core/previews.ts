@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as filesystem from "node:fs/promises";
 import { basename, extname, join, posix, relative, resolve, sep, win32 } from "node:path";
+import { send, setHeader, setResponseStatus, type H3Event } from "h3";
 import { AuthError, check, type Auth, type User } from "./auth";
 import { safeFileName } from "./attachments";
 import { extForMime } from "./files";
@@ -752,7 +753,7 @@ const plain = (status: number, text: string): PreviewResponse => ({
   body: Buffer.from(text, "utf8"),
 });
 
-const htmlStatusPage = (status: number, title: string, message: string, retryHref?: string): PreviewResponse => {
+export const htmlStatusPage = (status: number, title: string, message: string, retryHref?: string): PreviewResponse => {
   const actions = retryHref
     ? `<div class="actions"><a class="btn primary" href="${escapeHtml(retryHref)}">我是群成员或 Bot 主人，重新验证打开</a><a class="btn" href="/">前往登录</a></div>`
     : `<div class="actions"><a class="btn" href="/">返回 Vega</a></div>`;
@@ -775,6 +776,34 @@ const htmlStatusPage = (status: number, title: string, message: string, retryHre
     body: Buffer.from(doc, "utf8"),
   };
 };
+
+export function sendHtmlPreviewFormError(event: H3Event, error: any) {
+  const status = Number(error?.statusCode) || 500;
+  let title = "生成 HTML 预览失败";
+  let message = "服务端暂时无法生成预览，请返回原页面重试。";
+  if (status === 401) {
+    title = "请先登录";
+    message = "登录状态已失效，请返回 Vega 重新登录后再打开 HTML 预览。";
+  } else if (status === 403) {
+    title = "页面验证已过期";
+    message = "当前页面令牌已失效或来源校验未通过，请返回原页面刷新后再试。";
+  } else if (status === 404) {
+    title = "无法生成预览";
+    message = "关联的任务或资源不存在，或你没有访问权限。";
+  } else if (status === 413) {
+    title = "预览内容过大";
+    message = "当前产物内容超过 HTML 预览大小限制，请改用下载导出。";
+  } else if (status === 400) {
+    title = "无法生成 HTML 预览";
+    message = String(error?.message || error?.statusMessage || "预览内容无效，请返回原页面重试。");
+  }
+  const page = htmlStatusPage(status, title, message);
+  setResponseStatus(event, page.status);
+  for (const [key, value] of Object.entries(page.headers)) {
+    setHeader(event, key, value);
+  }
+  return send(event, page.body ?? Buffer.alloc(0));
+}
 
 async function handleHtmlPreviewRequest(
   deps: { store: Store; auth: Auth; previewTokens: PreviewTokens },

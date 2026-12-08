@@ -107,6 +107,7 @@ test("group-map-engine: task lifecycle statuses map to distinct territory states
   assert.equal(mapStateOf("approval"), "beacon");
   assert.equal(mapStateOf("running"), "marching");
   assert.equal(mapStateOf("recovering"), "marching");
+  assert.equal(mapStateOf("deferred"), "marching", "waiting for external result remains in attacking/marching state");
   assert.equal(mapStateOf("done"), "captured");
   assert.equal(mapStateOf("stopped"), "stopped");
   assert.equal(mapStateOf("cancelled"), "cancelled");
@@ -119,6 +120,7 @@ test("group-map-engine: task lifecycle statuses map to distinct territory states
   assert.equal(mapStateLabel("waiting"), "待补充信息");
   assert.equal(mapStateLabel("approval"), "待你确认");
   assert.equal(mapStateLabel("running"), "执行中");
+  assert.equal(mapStateLabel("deferred"), "等待外部结果");
   assert.equal(mapStateLabel("done"), "已完成");
 });
 
@@ -173,6 +175,7 @@ test("group-map-engine: Paradox-style semantic zoom LOD hysteresis, jun area anc
     { id: "c2", provinceId: "bot-a", status: "waiting", createdAt: 200, chainId: "ch1", chainSeq: 2, parentId: "c1", chainTitle: "Compare 游戏对比改造" },
     { id: "c3", provinceId: "bot-a", status: "running", createdAt: 300, chainId: "ch1", chainSeq: 3, parentId: "c2", chainTitle: "Compare 游戏对比改造" },
     { id: "solo", provinceId: "bot-a", status: "done", createdAt: 400 },
+    { id: "ext", provinceId: "bot-a", status: "deferred", createdAt: 450 },
   ];
   const layout = computeGroupRealmLayout({ provinces, tasks });
   const areas = computeJunAreas(layout, tasks);
@@ -184,6 +187,9 @@ test("group-map-engine: Paradox-style semantic zoom LOD hysteresis, jun area anc
   assert.equal(ch1.counts.beacon, 1);
   assert.equal(ch1.counts.marching, 1);
   assert.equal(ch1.dominantState, "beacon", "urgent beacon surfaces on chain overview");
+  const extArea = areas.get("jun:ext")!;
+  assert.equal(extArea.counts.marching, 1, "deferred task counts as marching in jun overview");
+  assert.equal(extArea.dominantState, "marching", "deferred task keeps marching dominant state");
   assert.ok(ch1.fontSize > areas.get("jun:solo")!.fontSize, "larger multi-city chains get larger Paradox-style typography");
   assert.ok(Math.hypot(ch1.cx - capPos.cx, ch1.cy - capPos.cy) > 110, "chain label avoids colliding with bot capital");
   const fitted = fitCartographicText("智谱 GLM 改名情况核查", areas.get("jun:solo")!, false);
@@ -479,6 +485,19 @@ test("group-map-engine (Req 5): mapEdgeLabel produces concise, meaningful action
     task: { status: "done", intel: "点击进入任务话题" },
   });
   assert.equal(noiseDone, "已完成");
+
+  // Deferred (waiting external result) stays marching: surfaces active progress or falls back cleanly to 待外部
+  const deferredProgress = mapEdgeLabel("attack", {
+    task: {
+      status: "deferred",
+      progress: [{ text: "dev 环境按配置刷新中" }],
+    },
+  });
+  assert.ok(deferredProgress.includes("dev"), `deferred marching edge surfaces progress: ${deferredProgress}`);
+  const deferredFallback = mapEdgeLabel("attack", {
+    task: { status: "deferred", intel: "等待外部结果" },
+  });
+  assert.equal(deferredFallback, "待外部", "deferred task with boilerplate intel falls back to 待外部");
 });
 
 test("group-map-engine (Req 8): rare enclosed-territory tile insertion only triggers when truly boxed-in and stays deterministic", () => {
@@ -745,6 +764,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
             { id: 'q1', text: '指标配置全量回归', status: 'done', createdAt: 400, requester: { kind: 'employee', id: 'bot-dev', name: '情报开发测试' }, canControl: false },
             { id: 'q2', text: '手游文案热修验收', status: 'failed', error: '测试环境超时', createdAt: 450, parentId: 'q1', chainId: 'ch2', chainSeq: 2, edgeKind: 'follow_up', requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
             { id: 'q3', text: '接口冒烟回归', status: 'running', createdAt: 470, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
+            { id: 'q4', text: 'PC情报数据源补全验证', status: 'deferred', createdAt: 485, plan: [{ content: '核对字段映射', status: 'completed' }, { content: 'dev 环境按配置刷新', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
           ],
         },
         {
@@ -821,7 +841,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
           const midStorage = JSON.parse(localStorage.getItem('vega:group-map-cells:g-map') || '{}');
           check(!!midStorage['__sentinel__'], 'loading=true empty-members frame must NOT wipe localStorage cells: ' + JSON.stringify(midStorage));
         }
-        for (let i = 0; i < 60 && document.querySelectorAll('.world-svg .city-hit').length < 10; i++) await new Promise(r => setTimeout(r, 50));
+        for (let i = 0; i < 60 && document.querySelectorAll('.world-svg .city-hit').length < 11; i++) await new Promise(r => setTimeout(r, 50));
         for (let i = 0; i < 30 && document.querySelector('.jigsaw-entrance-canvas'); i++) await new Promise(r => setTimeout(r, 40));
         await flush(6);
         const chatEl = document.querySelector('.group-chat');
@@ -836,18 +856,25 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
             banners: [...svg.querySelectorAll('.province-banner')].map(el => [el.getAttribute('data-province-banner-id') || el.textContent.trim(), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
             persisted: JSON.parse(localStorage.getItem('vega:group-map-cells:g-map') || '{}'),
           };
-          check(snap.cities.length === 10 && Object.keys(snap.persisted).length >= 13, 'determinism snapshot captured all cities & persisted cells');
+          check(snap.cities.length === 11 && Object.keys(snap.persisted).length >= 14, 'determinism snapshot captured all cities & persisted cells');
           document.querySelector('#snapshot').textContent = JSON.stringify(snap);
           document.querySelector('#result').textContent = 'ok';
           throw '__STOP__';
         }
         check(!!svg && svg.querySelectorAll('.capital-hit').length === 3, 'all 3 bot capitals render on map');
         check(svg.querySelectorAll('.capital-pixel-glyph path').length >= 15, 'capitals render each bot pixel character instead of a castle');
-        check(svg.querySelectorAll('.city-hit').length === 10, 'all 10 task cities render on map');
-        check(svg.querySelectorAll('.march-road.active').length >= 2, 'active root & chain tasks show animated attacking dashed roads');
-        check(svg.querySelectorAll('.marching-ring').length === 2, 'running tasks render pulsing attacking city rings');
-        check(svg.querySelectorAll('.marching-bar-track').length === 2, 'running tasks render static progress bars');
+        check(svg.querySelectorAll('.city-hit').length === 11, 'all 11 task cities render on map');
+        check(svg.querySelectorAll('.march-road.active').length >= 3, 'active running + deferred root & chain tasks show animated attacking dashed roads');
+        check(svg.querySelectorAll('.marching-ring').length === 3, 'running + deferred tasks render pulsing attacking city rings');
+        check(svg.querySelectorAll('.marching-bar-track').length === 3, 'running + deferred tasks render static progress bars');
         check(svg.querySelectorAll('.marching-bar-slide').length === 0, 'progress bar has no sliding animation');
+        // Deferred task (q4: 等待外部结果) MUST stay in full attacking visual state (not downgraded to camped war tent!)
+        const q4Tile = svg.querySelector('.region-tile[data-hit-id="q4"]');
+        const q4City = svg.querySelector('.city-hit[data-map-task-id="q4"]');
+        const q4Jun = svg.querySelector('[data-map-jun-id="jun:q4"]');
+        check(!!q4Tile && q4Tile.classList.contains('tile-marching'), 'deferred task tile stays tile-marching');
+        check(!!q4City && !!q4City.querySelector('.marching-ring') && !!q4City.querySelector('.marching-bar-fill') && q4City.textContent.includes('攻'), 'deferred task city renders pulsing attacking ring, real progress fill, and 攻 emblem');
+        check(!!q4Jun && q4Jun.textContent.includes('⚔ 等待外部'), 'deferred task overview label keeps attacking ⚔ badge with 等待外部: ' + (q4Jun?.textContent || 'missing'));
         check(svg.querySelectorAll('.jun-label-hit').length >= 7, 'Paradox-style requirement labels render for each jun');
         const ch1Label = svg.querySelector('[data-map-chain-id="ch1"]');
         check(!!ch1Label && ch1Label.textContent.includes('My Following'), 'chain label renders unified chainTitle');
@@ -1073,8 +1100,16 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         };
         membersData[0].tasks.push({ id: 'c-new', text: '新增拓土任务', status: 'running', createdAt: 999, requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true });
         state.revision++; await flush(6);
-        check(await waitCityCount(11), 'new task adds new city tile');
+        check(await waitCityCount(12), 'new task adds new city tile');
         check(await waitFlipCanvas(), 'new task triggers jigsaw tile-flip animation');
+
+        // Transitioning running -> deferred keeps full attacking visual state
+        await new Promise(r => setTimeout(r, 520));
+        membersData[0].tasks = membersData[0].tasks.map(t => t.id === 'c-new' ? { ...t, status: 'deferred' } : t);
+        state.revision++; await flush(6);
+        const cNewDeferredCity = document.querySelector('.world-svg .city-hit[data-map-task-id="c-new"]');
+        const cNewDeferredTile = document.querySelector('.world-svg .region-tile[data-hit-id="c-new"]');
+        check(!!cNewDeferredTile && cNewDeferredTile.classList.contains('tile-marching') && !!cNewDeferredCity?.querySelector('.marching-ring') && cNewDeferredCity.textContent.includes('攻'), 'live running -> deferred transition preserves attacking state');
 
         // Sealing a task triggers jigsaw tile-flip animation
         await new Promise(r => setTimeout(r, 520));
@@ -1086,7 +1121,7 @@ test("GroupChat territory map browser E2E: capitals, fullscreen, bot filter comm
         await new Promise(r => setTimeout(r, 520));
         membersData[0].tasks = membersData[0].tasks.filter(t => t.id !== 'c5');
         state.revision++; await flush(6);
-        check(await waitCityCount(10), 'deleted task removes city tile back to fog');
+        check(await waitCityCount(11), 'deleted task removes city tile back to fog');
         check(await waitFlipCanvas(), 'deleting task triggers jigsaw tile-flip animation');
 
         document.querySelector('#result').textContent = 'ok';

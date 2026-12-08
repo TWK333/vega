@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Engine } from "./engine";
 import type { Message } from "./store";
 import { sceneModels } from "./config";
@@ -66,6 +67,12 @@ export async function narrate(engine: Engine, turn: NarratorTurn, signal?: Abort
   const config = await engine.config(), selections = sceneModels(config, "lightweight").filter(Boolean);
   if (!selections.length) return undefined;
   const abort = signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000);
+  const narratorCacheKey =
+    "narrator:" +
+    createHash("sha256")
+      .update(`${turn.usage?.session || ""}\0${turn.setup}`)
+      .digest("hex")
+      .slice(0, 32);
   const notes = await turn.notes();
   let reply: Message | undefined, failure: unknown, session = "", input: Message | undefined;
   for (const selection of selections) {
@@ -79,7 +86,7 @@ export async function narrate(engine: Engine, turn: NarratorTurn, signal?: Abort
       input = { role: "user", text: session
         ? `${notes.since.length ? `[上次判断之后的群消息]\n${notes.since.join("\n")}\n` : ""}[新消息] ${turn.message}`
         : `[本群设定]\n${turn.setup}\n${notes.carry.length ? `[此前的群消息]\n${notes.carry.join("\n")}\n` : ""}[新消息] ${turn.message}` };
-      reply = await engine.providers.chat(model, NARRATOR_SYSTEM, [...history, input], [routeTool as any], abort, undefined, session || undefined, undefined, false,
+      reply = await engine.providers.chat(model, NARRATOR_SYSTEM, [...history, input], [routeTool as any], abort, undefined, session || undefined, narratorCacheKey, false,
         turn.usage ? { ...turn.usage, session: session || turn.usage.session } : undefined);
       break;
     } catch (error) { if (abort.aborted) throw error; failure = error; }

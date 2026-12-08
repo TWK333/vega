@@ -23,9 +23,10 @@ async function makeEmployee() {
     run: async () => {},
     cancel: () => {},
     isRunning: () => false,
-    config: async () => ({}),
+    config: async () => ({ scenes: { lightweight: ["p/m"], coding: ["p/m"], computer: ["p/m"] }, model: "p/m" }),
     emit: () => {},
   });
+  employee.wake = () => {};
   return { store, employee };
 }
 
@@ -331,5 +332,86 @@ test("schedule tab routing and incremental per-date UI wiring stay consistent", 
   assert(scheduleVue.includes("dayCache") && scheduleVue.includes("DAY_BATCH_SIZE"));
   assert(scheduleVue.includes(':key="selectedDate"'));
   assert(apiRoute.includes('path[2] === "schedules"') && apiRoute.includes('path[3] === "summary"') && apiRoute.includes('path[3] === "day"'));
+});
+
+test("Option B schedule calendar projects child runs with templateTaskId/silentExecuted, supports manual runNow & live template edits", async () => {
+  const { employee, store } = await makeEmployee();
+  try {
+    const now = beijingTimestamp(2026, 11, 8, 9, 0); // 2026-12-08 09:00
+    const tpl = await employee.createSchedule(
+      {
+        title: "每小时服务巡检",
+        text: "检查线上接口健康状态",
+        repeat: { kind: "interval", everyMinutes: 60 },
+      },
+      { name: "alice" },
+      now,
+    );
+    const origDueAt = tpl.schedule!.dueAt;
+
+    // runScheduleNow on repeating template spawns a child without disturbing dueAt
+    const manual = await employee.runScheduleNow(tpl.id, now + 60_000);
+    assert.equal(manual.id, tpl.id);
+    assert.ok(manual.runTaskId && manual.runTaskId !== tpl.id);
+    assert.equal(manual.status, "queued");
+    const tplAfterManual = await employee.findTask(tpl.id);
+    assert.equal(tplAfterManual?.schedule?.dueAt, origDueAt);
+
+    // Editing a recurring template is ALLOWED while a child run is active (applies to future runs)
+    const edited = await employee.updateSchedule(tpl.id, { title: "每小时巡检 v2", text: "检查接口与队列延迟" }, now + 61_000);
+    assert.equal(edited.status, "deferred");
+    const childWhileActive = await employee.findTask(manual.runTaskId!);
+    assert.equal(childWhileActive?.text, "检查线上接口健康状态", "active child keeps its immutable snapshot");
+
+    // Rejects updateSchedule/runScheduleNow/deleteSchedule directly on child run ID
+    await assert.rejects(() => employee.updateSchedule(manual.runTaskId!, { title: "nope" }, now + 62_000), /所属定时模板/);
+    await assert.rejects(() => employee.runScheduleNow(manual.runTaskId!, now + 62_000), /所属定时模板/);
+    await assert.rejects(() => employee.deleteSchedule(manual.runTaskId!), /所属定时模板/);
+
+    // Execute child #1 (silent) and child #2 (delivered)
+    let callCount = 0;
+    employee.runtime.run = async (session) => {
+      callCount++;
+      const s = await store.session(session);
+      if (callCount === 2) {
+        await employee.execute(s.taskId!, {
+          action: "complete",
+          deliverableRef: [],
+          text: "发现 1 个超时告警已通知",
+          summary: "超时告警已通知",
+        });
+      }
+    };
+    await employee.tick(now + 65_000);
+    for (let i = 0; i < 100 && employee.busy.size; i++) await new Promise((r) => setTimeout(r, 10));
+
+    await employee.tick(origDueAt);
+    for (let i = 0; i < 100 && employee.busy.size; i++) await new Promise((r) => setTimeout(r, 10));
+
+    const dec08 = await employee.scheduleDay("2026-12-08");
+    const runItems = dec08.items.filter((i) => i.kind === "run" && i.templateTaskId === tpl.id);
+    assert.equal(runItems.length, 2);
+    assert.equal(runItems[0].runSeq, 1);
+    assert.equal(runItems[0].silent, true);
+    assert.equal(runItems[0].delivered, false);
+    assert.equal(runItems[0].canEdit, false);
+    assert.equal(runItems[0].taskId, manual.runTaskId);
+    assert.equal(runItems[1].runSeq, 2);
+    assert.equal(runItems[1].silent, false);
+    assert.equal(runItems[1].delivered, true);
+    assert.equal(runItems[1].canEdit, false);
+
+    const summary = await employee.scheduleSummary({ from: "2026-12-08", to: "2026-12-08" }, now);
+    assert.equal(summary.days["2026-12-08"].executed, 2);
+    assert.equal(summary.days["2026-12-08"].silentExecuted, 1);
+
+    // deleteSchedule removes template + all children
+    await employee.deleteSchedule(tpl.id);
+    const remaining = (await employee.state()).tasks;
+    assert.equal(remaining.length, 0);
+  } finally {
+    employee.close();
+    store.close();
+  }
 });
 

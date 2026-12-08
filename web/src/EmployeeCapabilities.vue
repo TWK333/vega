@@ -72,7 +72,7 @@ async function showSkill(skill) {
 async function removeSkill(skill) {
   if (!canEdit.value || !confirm("移除这位热心市民的这项技能？")) return;
   await run(async () => {
-    await props.api(base + "/skills/" + encodeURIComponent(skill.id), "DELETE");
+    await props.api(base + "/skills/" + encodeURIComponent(skill.id) + "/delete", "POST", {});
     detail.value = null;
     await refreshSkills();
   });
@@ -81,7 +81,7 @@ async function saveMcp() {
   if (!canEdit.value) return;
   await run(async () => {
     const next = buildMcpConfig(mcpItems.value);
-    await props.api(base + "/mcp", "PUT", { mcp: next });
+    await props.api(base + "/mcp", "POST", { mcp: next });
     const value = await refreshSkills();
     if (!value || disposed) return;
     loadMcp(value.mcp);
@@ -386,7 +386,7 @@ async function revokeOAuth(item) {
   if (!canEdit.value || !name || !confirm(`清除 MCP「${name}」已保存的 OAuth 授权令牌？`)) return;
   stopOAuthPoll(name);
   await run(async () => {
-    await props.api(base + "/mcp/oauth/" + encodeURIComponent(name), "DELETE");
+    await props.api(base + "/mcp/oauth/revoke", "POST", { name });
     if (disposed) return;
     await syncOAuthEntry(name);
     const next = { ...mcpStates.value };

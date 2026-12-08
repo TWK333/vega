@@ -16,6 +16,10 @@ export interface TaskSearchHit {
   finishedAt?: number;
   chainSeq?: number;
   requesterName?: string;
+  scheduleTemplateId?: string;
+  runSeq?: number;
+  silent?: boolean;
+  isScheduleTemplate?: boolean;
   hitField: string;
   snippet: string;
   score: number;
@@ -124,10 +128,11 @@ function collectBuckets(entry: TaskSearchEntry): SearchBucket[] {
 
   const idTexts = [String(t.id || "")];
   if (typeof t.chainSeq === "number") idTexts.push(`#${t.chainSeq}`);
+  if (typeof t.runSeq === "number") idTexts.push(`#${t.runSeq}`);
   if (t.branchLabel) idTexts.push(String(t.branchLabel));
 
   const buckets: SearchBucket[] = [
-    { label: "标题", weight: 100, texts: [title] },
+    { label: "标题", weight: 100, texts: [title, ...(t.templateTitle ? [String(t.templateTitle)] : [])] },
     ...(t.chainTitle ? [{ label: "需求名", weight: 95, texts: [String(t.chainTitle)] }] : []),
     { label: "任务 ID", weight: 90, texts: idTexts },
     { label: "需求内容", weight: 70, texts: [String(t.text || "")] },
@@ -154,22 +159,30 @@ function fallbackPreview(task: Record<string, any>): string {
 export function searchTasks(
   entries: readonly TaskSearchEntry[],
   query: string,
-  options: { status?: TaskSearchStatusFilter; memberId?: string; limit?: number } = {},
+  options: { status?: TaskSearchStatusFilter; memberId?: string; limit?: number; includeSilent?: boolean } = {},
 ): TaskSearchHit[] {
   const statusFilter = options.status || "all";
   const memberFilter = options.memberId || "";
   const limit = options.limit ?? 50;
+  const includeSilent = options.includeSilent === true;
   const terms = tokenizeQuery(query);
   const hits: TaskSearchHit[] = [];
 
   for (const entry of entries) {
     const task = entry.task;
     if (!task?.id) continue;
+    if (!includeSilent && task.scheduleTemplateId && task.silent === true) continue;
     if (memberFilter && entry.memberId !== memberFilter) continue;
     if (!matchesStatusFilter(task.status, statusFilter)) continue;
 
     const title = taskSearchTitle(task);
     const requesterName = requesterNameOf(task);
+    const scheduleMeta = {
+      ...(typeof task.scheduleTemplateId === "string" && task.scheduleTemplateId ? { scheduleTemplateId: task.scheduleTemplateId } : {}),
+      ...(typeof task.runSeq === "number" ? { runSeq: task.runSeq } : {}),
+      ...(task.silent === true ? { silent: true } : {}),
+      ...(task.schedule?.repeat && !task.scheduleTemplateId ? { isScheduleTemplate: true } : {}),
+    };
 
     if (!terms.length) {
       hits.push({
@@ -182,6 +195,7 @@ export function searchTasks(
         finishedAt: task.finishedAt ? Number(task.finishedAt) : undefined,
         chainSeq: typeof task.chainSeq === "number" ? task.chainSeq : undefined,
         requesterName: requesterName || undefined,
+        ...scheduleMeta,
         hitField: "",
         snippet: fallbackPreview(task),
         score: 0,
@@ -241,6 +255,7 @@ export function searchTasks(
       finishedAt: task.finishedAt ? Number(task.finishedAt) : undefined,
       chainSeq: typeof task.chainSeq === "number" ? task.chainSeq : undefined,
       requesterName: requesterName || undefined,
+      ...scheduleMeta,
       hitField: bestField,
       snippet,
       score: bestScore,

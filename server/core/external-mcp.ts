@@ -168,7 +168,7 @@ export async function externalMcpApi(engine: Engine, user: User, method: string,
     });
     return { config: toPublic(record, origin) };
   }
-  if (path.length === 1 && method === "PATCH") {
+  if (path.length === 2 && path[1] === "update" && method === "POST") {
     const record = await store.transaction(async () => {
       const current = await owned(store, user.id, path[0]);
       if (body.name !== undefined) current.name = configName(body.name);
@@ -185,7 +185,7 @@ export async function externalMcpApi(engine: Engine, user: User, method: string,
     });
     return { config: toPublic(record, origin) };
   }
-  if (path.length === 1 && method === "DELETE") {
+  if (path.length === 2 && path[1] === "delete" && method === "POST") {
     await store.transaction(async () => {
       await owned(store, user.id, path[0]);
       await store.remove(KIND, path[0]);

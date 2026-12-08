@@ -14,7 +14,7 @@ import { Auth } from "../server/core/auth";
 import { Redactor } from "../server/core/util";
 import { HTML_PREVIEW_SHARE_TTL_MS, PreviewTokens, handlePreviewRequest, materializeHtmlPreview } from "../server/core/previews";
 import { taskSummary } from "../server/core/employee";
-import { EMPLOYEE_CHAT_DELIVERY_RULES, EMPLOYEE_TASK_RULES, sessionDynamicPrompt } from "../server/core/prompt";
+import { EMPLOYEE_CHAT_DELIVERY_RULES, EMPLOYEE_TASK_RULES, FROZEN_SYSTEM_VERSION, sessionDynamicPrompt, sessionFrozenToolRules } from "../server/core/prompt";
 import { renderInline } from "../web/src/markdown.js";
 
 const owner = { id: "u1", username: "owner", role: "operator", disabled: false } as any;
@@ -260,14 +260,17 @@ test("已有冻结沟通会话与任务会话均注入泛用产物交付规则�
   const f = await fixture(t);
   f.chat.frozenSystem = "legacy frozen chat prompt";
   await f.store.saveSession(f.chat);
-  const chatTools = await Tools.create(f.engine, f.chat, await f.engine.config(), new AbortController().signal, () => {});
-  const chatRules = await chatTools.rules();
-  assert(chatRules.includes(EMPLOYEE_CHAT_DELIVERY_RULES));
-  assert.match(chatRules, /先核对关联任务摘要中是否已有现成的 preview 或 files/);
-  assert.match(chatRules, /已有 files 直接告知用户可在原任务交付中下载/);
-  assert.match(chatRules, /不要擅自把底层实现或运维做法/);
+  f.engine.providers.chat = async () => ({ role: "assistant", text: "收到" });
+  await f.engine.run(f.chat.id, { role: "user", text: "看看交付物" });
+  const upgradedChat = await f.store.session(f.chat.id);
+  assert.equal(upgradedChat.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
+  const chatFrozen = upgradedChat.frozenSystem || "";
+  assert(chatFrozen.includes(EMPLOYEE_CHAT_DELIVERY_RULES));
+  assert.match(chatFrozen, /先核对关联任务摘要中是否已有现成的 preview 或 files/);
+  assert.match(chatFrozen, /已有 files 直接告知用户可在原任务交付中下载/);
+  assert.match(chatFrozen, /不要擅自把底层实现或运维做法/);
 
-  const taskRules = await f.tools.rules();
+  const taskRules = sessionFrozenToolRules(f.session);
   assert(taskRules.includes(EMPLOYEE_TASK_RULES));
   assert.match(EMPLOYEE_TASK_RULES, /产物交付优先使用平台内置通道/);
   assert.match(EMPLOYEE_TASK_RULES, /禁止在执行环境自起常驻本地服务或端口进程充当交付地址/);

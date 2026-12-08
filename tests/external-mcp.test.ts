@@ -162,8 +162,8 @@ test("two users each own their configs, and a token cannot use another user's bi
     assert.equal("token" in stored, false);
     assert.equal(await auth.authenticate(aliceConfig.token), undefined, "an MCP token is not a website session");
 
-    await assert.rejects(externalMcpApi(engine, alice, "PATCH", [bobConfig.config.id], { name: "偷走" }, ORIGIN), /配置不存在/);
-    await assert.rejects(externalMcpApi(engine, alice, "DELETE", [bobConfig.config.id], {}, ORIGIN), /配置不存在/);
+    await assert.rejects(externalMcpApi(engine, alice, "POST", [bobConfig.config.id, "update"], { name: "偷走" }, ORIGIN), /配置不存在/);
+    await assert.rejects(externalMcpApi(engine, alice, "POST", [bobConfig.config.id, "delete"], {}, ORIGIN), /配置不存在/);
     assert.equal((await listConfigs(engine, bob)).configs.length, 1);
 
     const listed = await call(engine, auth, aliceConfig.config.id, aliceConfig.token, "list_targets", {});
@@ -283,7 +283,7 @@ test("two users each own their configs, and a token cannot use another user's bi
     assert.equal(readable.isError, false);
     assert.equal(readable.json.targets[0].id, readerId);
 
-    await externalMcpApi(engine, alice, "PATCH", [solo.config.id], { enabled: false }, ORIGIN);
+    await externalMcpApi(engine, alice, "POST", [solo.config.id, "update"], { enabled: false }, ORIGIN);
     const disabled = await post(engine, auth, solo.config.id, solo.token, rpc("tools/list", {}));
     assert.equal(disabled.status, 401);
     assert.match(disabled.text, new RegExp(EXTERNAL_MCP_REJECTED));
@@ -291,7 +291,7 @@ test("two users each own their configs, and a token cannot use another user's bi
     assert.equal(still.isError, false, "disabling one config leaves the others working");
     const bobStill = await call(engine, auth, bobConfig.config.id, bobConfig.token, "list_targets", {});
     assert.equal(bobStill.json.targets[0].id, liId);
-    await externalMcpApi(engine, alice, "PATCH", [solo.config.id], { enabled: true }, ORIGIN);
+    await externalMcpApi(engine, alice, "POST", [solo.config.id, "update"], { enabled: true }, ORIGIN);
     assert.equal((await call(engine, auth, solo.config.id, solo.token, "list_targets", {})).isError, false);
 
     await externalMcpApi(engine, alice, "POST", [solo.config.id, "revoke"], {}, ORIGIN);
@@ -303,7 +303,7 @@ test("two users each own their configs, and a token cannot use another user's bi
     assert.equal(JSON.stringify(await externalMcpApi(engine, alice, "GET", [], {}, ORIGIN)).includes(rotated.token), false);
 
     const kept = await userTexts(engine, wangId);
-    await externalMcpApi(engine, alice, "DELETE", [solo.config.id], {}, ORIGIN);
+    await externalMcpApi(engine, alice, "POST", [solo.config.id, "delete"], {}, ORIGIN);
     assert.deepEqual(await userTexts(engine, wangId), kept, "deleting a config leaves the conversation");
     assert.equal((await post(engine, auth, solo.config.id, rotated.token, rpc("tools/list", {}))).status, 401);
 

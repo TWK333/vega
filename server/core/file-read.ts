@@ -50,7 +50,7 @@ export function textSlice(content: string, offset = 1, limit = 2000, maxBytes = 
   }
   if (!selected.length)
     return {
-      text: `[Line ${offset} exceeds${Math.round(maxBytes / 1024)}KiB. Use bounded shell extraction; no line was skipped.]`,
+      text: `[Line ${offset} exceeds ${Math.round(maxBytes / 1024)}KiB. Use bounded shell extraction; no line was skipped.]`,
       firstLineExceedsLimit: true,
       truncated: true,
       hasMore: true,

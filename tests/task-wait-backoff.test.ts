@@ -159,3 +159,39 @@ test("explicit nextAt uses the exact Beijing timestamp rather than overriding wi
     await store.close();
   }
 });
+
+test("recurring task mid-cycle task_wait warns against silent-tick misuse and tick() preserves future schedule.dueAt", async () => {
+  const { store, employee, id } = await fixture();
+  try {
+    const now = Date.now();
+    const futureDue = now + 50 * 60_000;
+    await employee.update((state) => {
+      const t = employee.task(state, id);
+      t.schedule = { dueAt: futureDue, repeat: { kind: "interval", everyMinutes: 60 }, request: "每小时巡检" };
+    });
+
+    await markRunning(employee, id);
+    const receipt = await employee.execute(id, { action: "defer", text: "等待本拍构建结果" });
+    assert.match(String(receipt.value.next), /重复定时任务.*勿调用 task_wait/);
+    employee.busy.delete(id);
+
+    // Simulate the 1-minute task_wait wakeup arriving BEFORE futureDue: tick() must NOT drift schedule.dueAt!
+    const wakeAt = now + 2 * 60_000;
+    await employee.update((state) => {
+      employee.task(state, id).nextCheckAt = wakeAt;
+    });
+    employee.closed = false;
+    try {
+      const tickRes = await employee.tick(wakeAt);
+      assert.equal(tickRes.claimed, 1);
+      const after = employee.task(await employee.state(), id);
+      assert.equal(after.schedule?.dueAt, futureDue, "mid-cycle task_wait wakeup must preserve future schedule.dueAt");
+      assert.notEqual(after.wake?.kind, "schedule");
+    } finally {
+      employee.closed = true;
+    }
+  } finally {
+    employee.close();
+    await store.close();
+  }
+});

@@ -14,11 +14,13 @@ import {
   buildPhaseContextBrief,
   deleteTaskBriefNote,
   executePhaseContextTool,
+  inspectTaskContext,
   loadTaskBrief,
   recallAcrossScope,
   recordPhaseInBrief,
   resolveContextRefs,
   searchAcrossScope,
+  templateBriefKey,
   upsertTaskBriefNote,
 } from "../server/core/phase-context";
 import { phaseIndex } from "../web/src/agent-phases.js";
@@ -581,6 +583,144 @@ test("buildPhaseContextBrief preserves structured stepOutputs, signals truncatio
     assert(EMPLOYEE_SCENE_RULES.includes("必须通过 contextRefs"));
     assert(specialistSystemPrompt("browser_agent").includes("严格按既定条目编号与口径逐项执行和回报"));
     assert(specialistSystemPrompt("code_agent").includes("严格按既定条目与口径逐项落实"));
+  } finally {
+    await store.close();
+  }
+});
+
+test("inspectTaskContext supports Option B schedule templates (overview/brief/deliverable delegation/search) and child run headers", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    assert.equal(templateBriefKey("tpl-99"), "schedule-template:tpl-99");
+    await upsertTaskBriefNote(store, templateBriefKey("tpl-99"), {
+      key: "notify_mode",
+      title: "通知模式",
+      content: "cls-rules.md 当前为测试模式，仅推两个测试群",
+      taskId: "tpl-99",
+    });
+
+    const run2Session = await store.newSession({ cwd: ".", title: "run #2", scene: "lightweight" });
+    await store.append(run2Session.id, { role: "assistant", text: "检测到 api-gateway 出现 12 次 timeout 异常" });
+
+    const now = Date.now();
+    const templateTask: any = {
+      id: "tpl-99",
+      title: "CLS 告警巡检",
+      text: "每小时巡检 CLS 异常并按规则通知",
+      status: "deferred",
+      createdAt: now - 7200_000,
+      profile: "lightweight",
+      cwd: ".",
+      owner: { token: "o", name: "owner" },
+      schedule: { dueAt: now + 3600_000, repeat: { kind: "interval", everyMinutes: 60 }, request: "每 1 小时巡检 CLS" },
+      scheduleStats: { totalRuns: 3, deliveredRuns: 1, silentRuns: 2, failedRuns: 0, latestRunId: "run-3", latestDeliveredRunId: "run-2" },
+      scheduleSupplements: ["同步摘要到情报小分队"],
+    };
+    const run3Silent: any = {
+      id: "run-3",
+      scheduleTemplateId: "tpl-99",
+      runSeq: 3,
+      silent: true,
+      title: "CLS 告警巡检 #3",
+      text: templateTask.text,
+      status: "done",
+      createdAt: now - 600_000,
+      finishedAt: now - 590_000,
+      profile: "lightweight",
+      cwd: ".",
+      owner: templateTask.owner,
+      summary: "无新告警",
+    };
+    const run2Delivered: any = {
+      id: "run-2",
+      scheduleTemplateId: "tpl-99",
+      runSeq: 2,
+      delivered: true,
+      title: "CLS 告警巡检 #2",
+      text: templateTask.text,
+      status: "done",
+      workSession: run2Session.id,
+      createdAt: now - 4200_000,
+      finishedAt: now - 4100_000,
+      profile: "lightweight",
+      cwd: ".",
+      owner: templateTask.owner,
+      deliverable: "## 巡检报告 #2\n发现 api-gateway 出现 12 次 timeout，已定位上游重试参数。",
+      summary: "发现 api-gateway 12 次 timeout",
+    };
+
+    const tplBrief = await loadTaskBrief(store, templateBriefKey("tpl-99"));
+    const scheduleRuns = { runs: [run3Silent, run2Delivered], stats: templateTask.scheduleStats, templateBrief: tplBrief };
+
+    const overview = await inspectTaskContext(store, templateTask, { section: "overview" }, { scheduleRuns });
+    assert.equal(overview.value.isScheduleTemplate, true);
+    assert(overview.text.includes("定时任务模板"));
+    assert(overview.text.includes("累计执行：3 次（交付 1 / 静默 2 / 失败 0）"));
+    assert(overview.text.includes("同步摘要到情报小分队"));
+    assert(overview.text.includes("cls-rules.md 当前为测试模式"));
+    assert(overview.text.includes("最近一次交付正文（#2 run-2"));
+
+    const briefRes = await inspectTaskContext(store, templateTask, { section: "brief" }, { scheduleRuns });
+    assert.equal(briefRes.value.count, 1);
+    assert(briefRes.text.includes("cls-rules.md 当前为测试模式"));
+
+    const deliv = await inspectTaskContext(store, templateTask, { section: "deliverable" }, { scheduleRuns });
+    assert.equal(deliv.value.delegatedFromTemplate, "tpl-99");
+    assert.equal(deliv.value.runSeq, 2);
+    assert(deliv.text.includes("来自定时模板 tpl-99 的第 #2 次执行 run-2"));
+    assert(deliv.text.includes("api-gateway 出现 12 次 timeout"));
+
+    const search = await inspectTaskContext(store, templateTask, { section: "search", query: "timeout" }, { scheduleRuns });
+    assert(search.value.hits.length >= 1);
+    assert(search.text.includes("run#2(run-2)"));
+
+    const childOverview = await inspectTaskContext(store, run3Silent, { section: "overview" });
+    assert.equal(childOverview.value.scheduleTemplateId, "tpl-99");
+    assert.equal(childOverview.value.runSeq, 3);
+    assert.equal(childOverview.value.silent, true);
+    assert(childOverview.text.includes("所属定时模板：tpl-99（第 #3 次执行 · 静默无异常）"));
+
+    // Migrated legacy template: still holds old pre-migration workSession/deliverable/stepOutputs,
+    // but once Option B child runs exist, overview/deliverable/evidence/step_output/transcript must
+    // prefer the latest Option B child run instead of stale legacy data.
+    const legacySession = await store.newSession({ cwd: ".", title: "legacy monolithic session", scene: "lightweight" });
+    await store.append(legacySession.id, { role: "assistant", text: "OLD_LEGACY_TRANSCRIPT_MARKER" });
+    const migratedTemplate: any = {
+      ...templateTask,
+      workSession: legacySession.id,
+      deliverable: "OLD_LEGACY_DELIVERABLE_FROM_LAST_MONTH",
+      completion: "OLD_LEGACY_EVIDENCE",
+      summary: "OLD_LEGACY_SUMMARY",
+      stepOutputs: [{ step: 1, label: "旧步骤", text: "OLD_LEGACY_STEP" }],
+    };
+    const run2WithSteps: any = {
+      ...run2Delivered,
+      completion: "NEW_CHILD_EVIDENCE_VERIFIED",
+      stepOutputs: [{ step: 1, label: "新步骤", text: "NEW_CHILD_STEP_OUTPUT" }],
+    };
+    const migratedRuns = { runs: [run3Silent, run2WithSteps], stats: templateTask.scheduleStats, templateBrief: tplBrief };
+
+    const migOverview = await inspectTaskContext(store, migratedTemplate, { section: "overview" }, { scheduleRuns: migratedRuns });
+    assert(migOverview.text.includes("api-gateway 出现 12 次 timeout"), "migrated template overview must show latest child deliverable");
+    assert(!migOverview.text.includes("OLD_LEGACY_DELIVERABLE_FROM_LAST_MONTH"), "migrated template overview must not show stale legacy deliverable");
+
+    const migDeliv = await inspectTaskContext(store, migratedTemplate, { section: "deliverable" }, { scheduleRuns: migratedRuns });
+    assert.equal(migDeliv.value.delegatedFromTemplate, "tpl-99");
+    assert(migDeliv.text.includes("api-gateway 出现 12 次 timeout"));
+    assert(!migDeliv.text.includes("OLD_LEGACY_DELIVERABLE_FROM_LAST_MONTH"));
+
+    const migEvid = await inspectTaskContext(store, migratedTemplate, { section: "evidence" }, { scheduleRuns: migratedRuns });
+    assert.equal(migEvid.value.delegatedFromTemplate, "tpl-99");
+    assert(migEvid.text.includes("NEW_CHILD_EVIDENCE_VERIFIED"));
+
+    const migStep = await inspectTaskContext(store, migratedTemplate, { section: "step_output" }, { scheduleRuns: migratedRuns });
+    assert.equal(migStep.value.delegatedFromTemplate, "tpl-99");
+    assert(migStep.text.includes("NEW_CHILD_STEP_OUTPUT"));
+
+    const migTx = await inspectTaskContext(store, migratedTemplate, { section: "transcript" }, { scheduleRuns: migratedRuns });
+    assert.equal(migTx.value.delegatedFromTemplate, "tpl-99");
+    assert(migTx.text.includes("检测到 api-gateway 出现 12 次 timeout"));
+    assert(!migTx.text.includes("OLD_LEGACY_TRANSCRIPT_MARKER"));
   } finally {
     await store.close();
   }

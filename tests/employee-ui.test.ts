@@ -104,7 +104,7 @@ test("employee deletion requires confirmation, removes only its own draft and ch
   context.confirm = () => true;
   await remove();
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0], ["/employees/ea?confirmed=true", "DELETE"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), ["/employees/ea/delete?confirmed=true", "POST", {}]);
   assert.equal(context.employeeComposers.value.ea, undefined);
   assert.equal(context.employeeComposers.value.eb.text, "keep draft");
   assert.equal(context.selectedEmployee.value, "eb");

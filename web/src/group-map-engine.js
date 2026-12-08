@@ -1,6 +1,6 @@
 // Pure Voronoi + 3-octave fractal shared border + jigsaw puzzle engine for Group Chat Territory Map.
 // Adapted from vega-map-v13-voronoi.html for real Vega group bots (州/治所), task chains (郡) and tasks (县).
-import { taskLabel } from "./task-status.js";
+import { isEnded, taskLabel } from "./task-status.js";
 import { resolvePixelAvatar } from "../../shared/employee-avatars";
 
 export const SPACING = 168;
@@ -279,7 +279,7 @@ export function axialToWorld(q, r) {
 
 export function mapStateOf(status) {
   if (status === "waiting" || status === "approval") return "beacon";
-  if (status === "running" || status === "recovering") return "marching";
+  if (status === "running" || status === "recovering" || status === "deferred") return "marching";
   if (status === "done") return "captured";
   if (status === "stopped") return "stopped";
   if (status === "cancelled") return "cancelled";
@@ -340,6 +340,7 @@ function classicEdgeFallback(kind) {
 function stateKindEdgeFallback(state, status, kind) {
   if (kind === "relay") return "跨州委派";
   if (state === "marching") {
+    if (status === "deferred") return "待外部";
     if (kind === "retry") return "重做中";
     if (kind === "fork") return "分支中";
     if (kind === "subtask") return "子任务中";
@@ -564,7 +565,7 @@ export function mapEdgeLabel(kind, context = null) {
 
   if (state === "marching") {
     const found =
-      pickFirst([activeStep, latestProgress, pendingStep, target.branchLabel, target.intel]) ||
+      pickFirst([activeStep, latestProgress, target.queueReason, pendingStep, target.branchLabel, target.intel]) ||
       pickFirst([target.fullTitle, target.title, target.text], { sharedTexts });
     return found || stateKindEdgeFallback(state, target.status, effectiveKind);
   }
@@ -1824,7 +1825,9 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     if (sDiff !== 0) return sDiff;
     return String(a.id).localeCompare(String(b.id));
   };
-  const chronologicalTasks = tasks.filter((t) => byProv.has(t.provinceId)).sort(compareTaskChronological);
+  const chronologicalTasks = tasks
+    .filter((t) => byProv.has(t.provinceId) && !(t.scheduleTemplateId && t.silent && isEnded(t.status)))
+    .sort(compareTaskChronological);
   const placedIds = new Set();
   const existingOrdered = chronologicalTasks.filter((t) => previousCells.has(t.id));
 

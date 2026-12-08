@@ -27,6 +27,7 @@ const listEl = ref(null);
 const query = ref("");
 const statusFilter = ref("all");
 const memberFilter = ref("");
+const includeSilent = ref(false);
 const activeIndex = ref(0);
 const remoteHits = ref(null);
 const remoteTotal = ref(0);
@@ -39,6 +40,7 @@ const localHits = computed(() =>
   searchTasks(props.entries || [], query.value, {
     status: statusFilter.value,
     memberId: memberFilter.value || undefined,
+    includeSilent: includeSilent.value,
     limit: 60,
   }),
 );
@@ -82,6 +84,7 @@ function scheduleRemoteSearch() {
   const q = query.value.trim();
   const status = statusFilter.value;
   const memberId = memberFilter.value;
+  const wantSilent = includeSilent.value;
   const seq = ++searchSeq;
   if (!q) {
     remoteHits.value = null;
@@ -92,7 +95,7 @@ function scheduleRemoteSearch() {
   searching.value = true;
   debounceTimer = setTimeout(async () => {
     try {
-      const res = await props.searchRemote(q, status, memberId);
+      const res = await props.searchRemote(q, status, memberId, wantSilent);
       if (seq !== searchSeq || !props.open) return;
       remoteHits.value = Array.isArray(res?.hits) ? res.hits : [];
       remoteTotal.value = Number(res?.total) || 0;
@@ -160,6 +163,7 @@ watch(() => props.open, (isOpen) => {
   if (isOpen) {
     statusFilter.value = STATUS_TABS.some((t) => t.id === props.initialFilter) ? props.initialFilter : "all";
     memberFilter.value = "";
+    includeSilent.value = false;
     activeIndex.value = 0;
     remoteHits.value = null;
     if (query.value.trim()) scheduleRemoteSearch();
@@ -174,7 +178,7 @@ watch(() => props.open, (isOpen) => {
   }
 });
 
-watch([query, statusFilter, memberFilter], () => {
+watch([query, statusFilter, memberFilter, includeSilent], () => {
   activeIndex.value = 0;
   scheduleRemoteSearch();
 });
@@ -240,6 +244,16 @@ onBeforeUnmount(() => {
             {{ tab.label }}
           </button>
         </div>
+        <button
+          type="button"
+          class="chip silent-toggle-chip"
+          :aria-pressed="includeSilent"
+          title="默认过滤无异常的静默定时巡检，点击可纳入检索"
+          @click="includeSilent = !includeSilent"
+        >
+          <Icon :name="includeSilent ? 'eye' : 'eye-off'" :size="11" />
+          <span>含静默巡检</span>
+        </button>
         <div v-if="members.length > 1" class="filter-chips member-chips" aria-label="按热心市民筛选">
           <button
             type="button"
@@ -286,8 +300,11 @@ onBeforeUnmount(() => {
           <div class="search-item-top">
             <span class="search-status" :class="taskTone(hit.status)">
               <i class="dot" aria-hidden="true"></i>
-              {{ taskLabel(hit.status) }}
+              {{ hit.silent && hit.status === 'done' ? '静默完成' : taskLabel(hit.status) }}
             </span>
+            <span v-if="hit.isScheduleTemplate || (hit.task?.schedule?.repeat && !hit.task?.scheduleTemplateId)" class="search-sched-tag"><Icon name="repeat" :size="10" />定时规则</span>
+            <span v-else-if="hit.scheduleTemplateId || hit.runSeq || hit.task?.scheduleTemplateId" class="search-sched-tag"><Icon name="repeat" :size="10" />定时 #{{ hit.runSeq || hit.task?.runSeq || '?' }}</span>
+            <span v-if="hit.silent || hit.task?.silent" class="search-silent-tag">静默</span>
             <span v-if="hit.chainSeq" class="search-seq">#{{ hit.chainSeq }}</span>
             <span v-if="hit.memberName" class="search-member">{{ hit.memberName }}</span>
             <span v-if="hit.requesterName" class="search-requester">{{ hit.requesterName }} 发起</span>
@@ -412,6 +429,9 @@ onBeforeUnmount(() => {
   border-left: 1px solid var(--border);
 }
 .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   min-height: 24px;
   padding: 0 9px;
   border: 1px solid transparent;
@@ -420,6 +440,11 @@ onBeforeUnmount(() => {
   color: var(--text-2);
   font-size: 12px;
   font-weight: 500;
+}
+.silent-toggle-chip {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--muted);
 }
 .chip:hover:not(:disabled) {
   background: var(--surface-3);
@@ -511,6 +536,24 @@ onBeforeUnmount(() => {
   font-weight: 600;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
+}
+.search-sched-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+.search-silent-tag {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--surface-3);
+  color: var(--muted);
+  font-size: 10.5px;
 }
 .search-member {
   padding: 1px 6px;

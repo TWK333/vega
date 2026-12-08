@@ -16,7 +16,7 @@ import {
 } from "../../core/browser-preview";
 import { externalMcpApi } from "../../core/external-mcp";
 import { triggersApi } from "../../core/triggers";
-import { deleteUserPreview, listUserPreviews, materializeHtmlPreview, zipUserPreview, type PreviewRecord } from "../../core/previews";
+import { deleteUserPreview, listUserPreviews, materializeHtmlPreview, sendHtmlPreviewFormError, zipUserPreview, type PreviewRecord } from "../../core/previews";
 import {
   createWorkspaceFile,
   createWorkspaceFolder,
@@ -33,8 +33,14 @@ import {
   searchWorkspace,
   uploadWorkspaceFiles,
 } from "../../core/workspace-files";
-import { publicOrigin, publicSiteURL, principal } from "../../core/http-auth";
-import { authRoute, bodyJSON } from "../../core/http-auth-routes";
+import {
+  publicOrigin,
+  publicSiteURL,
+  principal,
+  isHtmlPreviewFormPost,
+  HTML_PREVIEW_FORM_MAX_BYTES,
+} from "../../core/http-auth";
+import { authRoute, bodyForm, bodyJSON } from "../../core/http-auth-routes";
 import { AuthError, check, type Principal, type User } from "../../core/auth";
 import { basename, extname, join, relative, resolve, sep } from "node:path";
 import { createReadStream, createWriteStream } from "node:fs";
@@ -602,9 +608,22 @@ export default defineEventHandler(async (event) => {
     }
   }
   const principlesRoute = path[0] === "me" && path[1] === "work-principles" && path.length === 2;
+  const htmlPreviewForm =
+    path[0] === "previews" &&
+    path[1] === "html" &&
+    path.length === 2 &&
+    isHtmlPreviewFormPost(event, "/api/previews/html");
   let a: Obj = {};
-  if (["POST", "PUT", "PATCH"].includes(method))
-    a = await bodyJSON(event, principlesRoute ? 1 << 16 : 90 << 20);
+  if (method === "POST") {
+    try {
+      a = htmlPreviewForm
+        ? await bodyForm(event, HTML_PREVIEW_FORM_MAX_BYTES)
+        : await bodyJSON(event, principlesRoute ? 1 << 16 : 90 << 20);
+    } catch (error) {
+      if (htmlPreviewForm) return sendHtmlPreviewFormError(event, error);
+      throw error;
+    }
+  }
   if (path[0] === "local-agent") {
     setHeader(event, "Cache-Control", "no-store");
     if (path[1] === "device" && path.length === 3) {
@@ -643,8 +662,9 @@ export default defineEventHandler(async (event) => {
       check(user.role === "admin", 403, "Administrator permission required");
       const isExport = path[1] === "sessions" && path.length === 4 && path[3] === "export";
       check(
-        (isExport && (method === "GET" || method === "HEAD")) ||
-          (method === "GET" && path[1] === "sessions" && (path.length === 2 || path.length === 3)),
+        method === "GET" &&
+          path[1] === "sessions" &&
+          (isExport || path.length === 2 || path.length === 3),
         404,
         "Debug route not found",
       );
@@ -655,10 +675,12 @@ export default defineEventHandler(async (event) => {
         const narrator = session.groupId && !session.employeeId && !session.taskId
           ? (await engine.groups.get(session.groupId))?.narrator?.session : undefined;
         check(session.employeeId || session.taskId || narrator === session.id, 404, "Debug session not found");
+        if (getRequestURL(event).searchParams.get("check") === "1") {
+          return { ok: true };
+        }
         setHeader(event, "Content-Type", "application/json; charset=utf-8");
         setHeader(event, "Content-Disposition", `attachment; filename="${safeExportFilename(session.id)}"`);
         setHeader(event, "X-Accel-Buffering", "no");
-        if (method === "HEAD") return "";
         const acceptEncoding = String(getRequestHeaders(event)["accept-encoding"] || "");
         const useGzip = /\bgzip\b/i.test(acceptEncoding);
         if (useGzip) {
@@ -681,6 +703,8 @@ export default defineEventHandler(async (event) => {
       const paged = query.has("limit") || query.has("offset") || query.get("paged") === "1";
       const limit = Math.max(1, Math.min(1000, Math.floor(Number(query.get("limit")) || 200)));
       const offset = Math.max(0, Math.floor(Number(query.get("offset")) || 0));
+      const excludeSilent = query.get("excludeSilent") === "1";
+      const filterTemplateId = (query.get("templateId") || "").trim();
       const [employees, users, groups] = await Promise.all([engine.employee.all(), auth.users(), engine.groups.all()]);
       const profiles = new Map(await Promise.all(employees.map(async (employee) => {
         const { id, name, ownerId } = await employee.profile();
@@ -689,7 +713,7 @@ export default defineEventHandler(async (event) => {
       const usernames = new Map(users.map(({ id, username }) => [id, username]));
       const owner = (ownerId = "") => ({ ownerId, ownerName: usernames.get(ownerId) || ownerId });
       // Each group's 旁白 session too (it belongs to no employee).
-      const narrators = groups.filter((g) => g.narrator?.session).map((g) => [g.narrator!.session, g.name] as const);
+      const narrators = filterTemplateId ? [] : groups.filter((g) => g.narrator?.session).map((g) => [g.narrator!.session, g.name] as const);
       const narratorMap = await store.sessionsByIds(narrators.map(([id]) => id));
       const allNarratorSessions = narrators.flatMap(([id, name]) => {
         const session = narratorMap.get(id);
@@ -707,11 +731,29 @@ export default defineEventHandler(async (event) => {
         const linked = session.taskId ? tasksById.get(session.taskId) : undefined;
         const employeeId = session.employeeId || linked?.employee || "";
         const profile = profiles.get(employeeId);
-        return { ...slimSession(session), ...owner(profile?.ownerId || session.ownerId), employeeId, employeeName: profile?.name || "未关联热心市民", taskText: linked?.task.text || "", kind: !session.taskId ? (session.groupId ? "group" : "chat") : linked?.task.computerSession === session.id || session.scene === "computer" ? "computer" : "work", running: engine.active.has(session.id), taskStatus: linked?.task.status };
+        return {
+          ...slimSession(session),
+          ...owner(profile?.ownerId || session.ownerId),
+          employeeId,
+          employeeName: profile?.name || "未关联热心市民",
+          taskText: linked?.task.text || "",
+          kind: !session.taskId ? (session.groupId ? "group" : "chat") : linked?.task.computerSession === session.id || session.scene === "computer" ? "computer" : "work",
+          running: engine.active.has(session.id),
+          taskStatus: linked?.task.status,
+          ...(linked?.task.scheduleTemplateId ? { scheduleTemplateId: linked.task.scheduleTemplateId } : {}),
+          ...(typeof linked?.task.runSeq === "number" ? { runSeq: linked.task.runSeq } : {}),
+          ...(linked?.task.silent === true ? { silent: true } : {}),
+        };
+      }).filter((item) => {
+        if (filterTemplateId && item.scheduleTemplateId !== filterTemplateId && item.taskId !== filterTemplateId) return false;
+        if (excludeSilent && item.silent === true) return false;
+        return true;
       });
       const items = [...narratorSlice, ...mappedEmployeeSessions];
-      const total = narratorCount + empPage.total;
-      const hasMore = offset + items.length < total;
+      const total = filterTemplateId || excludeSilent
+        ? (empPage.hasMore ? offset + items.length + 1 : offset + items.length)
+        : narratorCount + empPage.total;
+      const hasMore = filterTemplateId || excludeSilent ? empPage.hasMore : offset + items.length < total;
       setHeader(event, "X-Total-Count", String(total));
       setHeader(event, "X-Has-More", hasMore ? "1" : "0");
       return paged ? { sessions: items, total, hasMore, limit, offset } : items;
@@ -773,20 +815,31 @@ export default defineEventHandler(async (event) => {
     }
     if (path[0] === "previews" && path[1] === "html" && path.length === 2 && method === "POST") {
       setHeader(event, "Cache-Control", "no-store");
-      const record = await materializeHtmlPreview({ store, auth }, user, {
-        html: typeof a.html === "string" ? a.html : "",
-        title: typeof a.title === "string" ? a.title : undefined,
-        employeeId: typeof a.employeeId === "string" ? a.employeeId : undefined,
-        taskId: typeof a.taskId === "string" ? a.taskId : undefined,
-        groupId: typeof a.groupId === "string" ? a.groupId : undefined,
-      });
-      return {
-        id: record.id,
-        url: record.url,
-        title: record.title,
-        createdAt: record.createdAt,
-        shareExpiresAt: record.shareExpiresAt,
-      };
+      try {
+        const record = await materializeHtmlPreview({ store, auth }, user, {
+          html: typeof a.html === "string" ? a.html : "",
+          title: typeof a.title === "string" ? a.title : undefined,
+          employeeId: typeof a.employeeId === "string" ? a.employeeId : undefined,
+          taskId: typeof a.taskId === "string" ? a.taskId : undefined,
+          groupId: typeof a.groupId === "string" ? a.groupId : undefined,
+        });
+        if (htmlPreviewForm) {
+          setResponseStatus(event, 303);
+          setHeader(event, "Location", record.url);
+          setHeader(event, "Referrer-Policy", "no-referrer");
+          return send(event, Buffer.alloc(0));
+        }
+        return {
+          id: record.id,
+          url: record.url,
+          title: record.title,
+          createdAt: record.createdAt,
+          shareExpiresAt: record.shareExpiresAt,
+        };
+      } catch (error) {
+        if (htmlPreviewForm) return sendHtmlPreviewFormError(event, error);
+        throw error;
+      }
     }
     if (path[0] === "employees") {
       if (path.length === 1) {
@@ -832,14 +885,14 @@ export default defineEventHandler(async (event) => {
           });
         }
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以调整思绪设置");
-        if (path.length === 3 && method === "PATCH") {
+        if (path.length === 4 && path[3] === "settings" && method === "POST") {
           check(typeof a.autoEnabled === "boolean", 400, "autoEnabled 必须是布尔值");
           return await engine.thoughts.setAutoEnabled(employee.employeeId, a.autoEnabled, user.id);
         }
-        if (path.length === 3 && method === "DELETE") {
+        if (path.length === 4 && path[3] === "clear" && method === "POST") {
           return await engine.thoughts.clearThoughts(employee.employeeId, user.id);
         }
-        if (path.length === 4 && method === "DELETE") {
+        if (path.length === 5 && path[4] === "delete" && method === "POST") {
           return await engine.thoughts.removeThought(employee.employeeId, decodeURIComponent(path[3]), user.id);
         }
         check(false, 404, "Thoughts route not found");
@@ -859,12 +912,43 @@ export default defineEventHandler(async (event) => {
           check(!!date, 400, "缺少 date 参数（YYYY-MM-DD）");
           return await employee.scheduleDay(date);
         }
+        if (path.length === 5 && path[4] === "runs" && method === "GET") {
+          const templateId = decodeURIComponent(path[3] || "");
+          const tpl = await employee.findTask(templateId);
+          check(tpl && tpl.schedule?.repeat && !tpl.scheduleTemplateId, 404, "定时任务模板不存在");
+          const rawLimit = query.get("limit");
+          const parsedLimit = rawLimit !== null ? Number(rawLimit) : 30;
+          const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(200, Math.floor(parsedLimit))) : 30;
+          const rawBeforeSeq = query.get("beforeSeq");
+          let beforeSeq: number | undefined;
+          if (rawBeforeSeq !== null && rawBeforeSeq !== "") {
+            const parsed = Number(rawBeforeSeq);
+            check(Number.isInteger(parsed) && parsed >= 1, 400, "beforeSeq 必须是正整数");
+            beforeSeq = parsed;
+          }
+          const rawFilter = query.get("filter");
+          const validFilters = new Set(["notable", "all", "delivered", "silent", "failed", "attention"]);
+          const filter = (
+            rawFilter && validFilters.has(rawFilter)
+              ? rawFilter
+              : query.get("includeSilent") === "1"
+                ? "all"
+                : "notable"
+          ) as "notable" | "all" | "delivered" | "silent" | "failed" | "attention";
+          const stepSummaries = query.get("stepSummaries") === "1";
+          return await employee.scheduleRuns(templateId, {
+            limit,
+            ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+            filter,
+            stepSummaries,
+          });
+        }
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以管理定时会话");
         if (path.length === 3 && method === "POST")
           return await employee.createSchedule(a, { name: user.username });
-        if (path.length === 4 && method === "PATCH")
+        if (path.length === 5 && path[4] === "update" && method === "POST")
           return await employee.updateSchedule(path[3], a);
-        if (path.length === 4 && method === "DELETE")
+        if (path.length === 5 && path[4] === "delete" && method === "POST")
           return await employee.deleteSchedule(path[3]);
         if (path.length === 5 && path[4] === "run" && method === "POST")
           return await employee.runScheduleNow(path[3]);
@@ -891,23 +975,33 @@ export default defineEventHandler(async (event) => {
         }
         check(false, 405, "Method not allowed");
       }
-      // 任务搜索：检索该热心市民全部任务（含交付结果、步骤产出与历史任务）。
+      // 任务搜索：检索该热心市民全部任务（含交付结果、步骤产出与历史任务；默认过滤静默周期子任务）。
       if (path[2] === "tasks" && path[3] === "search" && path.length === 4 && method === "GET") {
         const query = getRequestURL(event).searchParams;
         const q = String(query.get("q") || "");
         const rawStatus = String(query.get("status") || "all");
         const status = (["all", "active", "attention", "waiting", "ended"].includes(rawStatus) ? rawStatus : "all") as TaskSearchStatusFilter;
         const limit = Math.min(Math.max(1, Number(query.get("limit")) || 50), 100);
+        const includeSilent = query.get("includeSilent") === "1";
         const tasks = (await employee.state({ runs: false })).tasks;
         const hits = searchTaskEntries(
           tasks.map((task) => ({ task })),
           q,
-          { status, limit },
+          { status, limit, includeSilent },
         );
         return {
-          total: tasks.length,
+          total: includeSilent ? tasks.length : tasks.filter((task) => !(task.scheduleTemplateId && task.silent === true)).length,
           hits: hits.map(({ task: _task, ...hit }) => hit),
         };
+      }
+      // 单条任务详情：O(1) 按 ID 读取完整任务（支持周期定时子任务，含 templateTitle），避免深链/导出退化为全量拉取。
+      if (path[2] === "tasks" && path.length === 4 && path[3] !== "search" && method === "GET") {
+        setHeader(event, "Cache-Control", "no-store");
+        const taskId = decodeURIComponent(path[3] || "");
+        const stepSummaries = getRequestURL(event).searchParams.get("stepSummaries") === "1";
+        const task = await employee.taskDetail(taskId, { stepSummaries });
+        check(task, 404, "任务不存在");
+        return task;
       }
       // 任务执行权：同一个任务同一时刻只在一个位置跑，交接是唯一改变它的方式。
       if (path[2] === "tasks" && path[4] === "handoff" && method === "POST") {
@@ -929,9 +1023,9 @@ export default defineEventHandler(async (event) => {
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以配置接力");
         return await engine.handoffs.configure(employee.employeeId, a);
       }
-      if (path.length === 2 && method === "DELETE") {
+      if (path[2] === "delete" && path.length === 3 && method === "POST") {
         check(await employee.manageable(user), 403, "只有管理者可以删除这位热心市民");
-        check(getRequestURL(event).searchParams.get("confirmed") === "true", 400, "请确认删除这位热心市民，以及相关任务、会话和浏览器登录数据");
+        check(getRequestURL(event).searchParams.get("confirmed") === "true" || a.confirmed === true, 400, "请确认删除这位热心市民，以及相关任务、会话和浏览器登录数据");
         check(!employee.busy.size && !(profile.chatSession && engine.active.has(profile.chatSession)), 409, "请先停止这位热心市民的任务和当前对话，再删除");
         await engine.removeEmployee(employee.employeeId, async () => {
           // Shared owner browser stays; only drop a live keyed by this employee if any legacy entry exists.
@@ -960,8 +1054,19 @@ export default defineEventHandler(async (event) => {
           chatHistory(store, session.id, query),
           employeeMoodWeather(store, employee.employeeId, profile.ownerId, user.id).catch(() => undefined),
         ]);
+        const referencedTaskIds = [
+          ...new Set(
+            (history.messages || []).flatMap((m: any) => [
+              ...(Array.isArray(m.tasks) ? m.tasks.map((t: any) => t?.id) : []),
+              ...(Array.isArray(m.taskRefs) ? m.taskRefs.map((r: any) => r?.id) : []),
+              m.quote?.taskId,
+              m.topicTaskId,
+            ]).filter((id: unknown): id is string => typeof id === "string" && !!id),
+          ),
+        ];
+        const taskStatus = referencedTaskIds.length ? await employee.taskStatusMap(referencedTaskIds) : {};
         const messages = fullExport ? history.messages : history.messages.map(slimMessage);
-        return { session: fullExport ? session : slimSession(session), ...history, messages, running: engine.active.has(session.id), ...(moodWeather ? { moodWeather } : {}) };
+        return { session: fullExport ? session : slimSession(session), ...history, messages, taskStatus, running: engine.active.has(session.id), ...(moodWeather ? { moodWeather } : {}) };
       }
       if (path[2] === "messages" && method === "POST") {
         check(a.clientMessageId === undefined || (typeof a.clientMessageId === "string" && /^[a-zA-Z0-9_-]{16,80}$/.test(a.clientMessageId)), 400, "Invalid message ID");
@@ -1009,6 +1114,10 @@ export default defineEventHandler(async (event) => {
               ...(typeof task.chainSeq === "number" ? { chainSeq: task.chainSeq } : {}),
               employeeId: employee.employeeId,
               ...(intent ? { intent } : {}),
+              ...(task.scheduleTemplateId ? { scheduleTemplateId: task.scheduleTemplateId } : {}),
+              ...(typeof task.runSeq === "number" ? { runSeq: task.runSeq } : {}),
+              ...(task.silent === true ? { silent: true } : {}),
+              ...(task.schedule?.repeat && !task.scheduleTemplateId ? { isScheduleTemplate: true } : {}),
             });
             if (hydrated.length >= 5) break;
           }
@@ -1061,17 +1170,28 @@ export default defineEventHandler(async (event) => {
         const query = getRequestURL(event).searchParams;
         if (query.get("visit") === "1" && query.get("passive") !== "1") void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
         const includeAllTasks = query.get("includeAllTasks") === "1";
+        const includeScheduleRuns = query.get("includeScheduleRuns") === "1";
         let state: Awaited<ReturnType<Employee["state"]>>;
         let totalFinishedTasks = 0;
         let hasMoreFinishedTasks = false;
         if (includeAllTasks) {
           state = await employee.state({ runs: query.get("runs") === "1" });
+          if (!includeScheduleRuns) {
+            state = {
+              ...state,
+              tasks: state.tasks.filter((task) => !(task.scheduleTemplateId && ended(task.status))),
+            };
+          }
           totalFinishedTasks = state.tasks.filter((task) => ended(task.status)).length;
         } else {
           const rawLimit = query.get("finishedLimit");
           const parsedLimit = rawLimit !== null ? Number(rawLimit) : 50;
           const finishedLimit = Number.isFinite(parsedLimit) ? Math.max(0, Math.min(500, Math.floor(parsedLimit))) : 50;
-          const page = await employee.statePage({ runs: query.get("runs") === "1", finishedLimit });
+          const page = await employee.statePage({
+            runs: query.get("runs") === "1",
+            finishedLimit,
+            excludeScheduleChildren: !includeScheduleRuns,
+          });
           state = page.state;
           totalFinishedTasks = page.totalFinishedTasks;
           hasMoreFinishedTasks = page.hasMoreFinishedTasks;
@@ -1096,7 +1216,8 @@ export default defineEventHandler(async (event) => {
         if (!await employee.manageable(user)) check(a.action === "list" || a.action === "memory_search" || (a.action === "add" && a.kind === "todo"), 403, "只有热心市民的管理者可以修改记忆和凭据");
         // Same owner-only rule as the vault page: managing an employee does not open its vault.
         if (typeof a.action === "string" && a.action.startsWith("vault_")) check(await canConfigureEmployee(employee, user), 403, "只有创建者可以使用适用于这位热心市民的密码本条目");
-        const result = await employee.execute("", a);
+        if (a.action === "memory_audit") check(await canConfigureEmployee(employee, user), 403, "只有创建者可以触发记忆审计");
+        const result = await employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id });
         return result.secret ? JSON.parse(result.secret) : result.value;
       }
       check(false, 404, "Employee route not found");
@@ -1104,8 +1225,10 @@ export default defineEventHandler(async (event) => {
     if (principlesRoute) {
       setHeader(event, "Cache-Control", "no-store");
       if (method === "GET") return { workPrinciples: await getWorkPrinciples(store, user.id) };
-      check(method === "PUT", 405, "GET or PUT required");
-      return { workPrinciples: await setWorkPrinciples(store, user.id, a.workPrinciples) };
+      check(method === "POST", 405, "GET or POST required");
+      const workPrinciples = await setWorkPrinciples(store, user.id, a.workPrinciples);
+      engine.memoryAuditor.scheduleOwnerAudit(user.id, { principlesChanged: true });
+      return { workPrinciples };
     }
     if (path[0] === "me" && path[1] === "workspace") {
       setHeader(event, "Cache-Control", "no-store");
@@ -1113,7 +1236,7 @@ export default defineEventHandler(async (event) => {
       const sub = path[2] || "list";
       const asciiFallback = (name: string) => name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "file";
       if (sub === "previews") {
-        if (path.length === 5 && path[4] === "zip" && (method === "GET" || method === "HEAD")) {
+        if (path.length === 5 && path[4] === "zip" && method === "GET") {
           const archive = await zipUserPreview(store, user.id, decodeURIComponent(path[3]));
           setHeader(event, "X-Content-Type-Options", "nosniff");
           setHeader(event, "Content-Type", "application/zip");
@@ -1122,9 +1245,9 @@ export default defineEventHandler(async (event) => {
             "Content-Disposition",
             `attachment; filename="${asciiFallback(archive.name)}"; filename*=UTF-8''${encodeURIComponent(archive.name)}`,
           );
-          return method === "HEAD" ? "" : send(event, archive.data);
+          return send(event, archive.data);
         }
-        if (path.length === 4 && method === "DELETE") {
+        if (path.length === 5 && path[4] === "delete" && method === "POST") {
           check(user.role !== "viewer", 403, "只读账号不能删除网页预览");
           return await deleteUserPreview(store, user.id, decodeURIComponent(path[3]));
         }
@@ -1187,7 +1310,7 @@ export default defineEventHandler(async (event) => {
             if (!p || p.ownerId !== user.id) return null;
             // Only load tasks for the specific employee when browsing its `chains` directory.
             const tasks = chainsEmpId && p.id === chainsEmpId
-              ? (await emp.state({ runs: false })).tasks.map((t) => ({ id: t.id, title: t.title, text: t.text, workspaceId: t.workspaceId }))
+              ? (await emp.state({ runs: false })).tasks.map((t) => ({ id: t.id, title: t.title, text: t.text, workspaceId: t.workspaceId, ...(t.scheduleTemplateId ? { scheduleTemplateId: t.scheduleTemplateId } : {}) }))
               : undefined;
             return { id: p.id, name: p.name, cwd: p.cwd, ...(tasks ? { tasks } : {}) };
           }),
@@ -1203,10 +1326,10 @@ export default defineEventHandler(async (event) => {
       if (sub === "content" && method === "GET") {
         return await readWorkspaceText(ctx, query.get("path") || "");
       }
-      if (sub === "content" && method === "PUT") {
+      if (sub === "content" && method === "POST") {
         return await saveWorkspaceText(ctx, a.path, a.content);
       }
-      if (sub === "download" && (method === "GET" || method === "HEAD")) {
+      if (sub === "download" && method === "GET") {
         const downloaded = await resolveWorkspaceDownload(ctx, query.get("path") || "", query.get("inline") === "1");
         setHeader(event, "X-Content-Type-Options", "nosniff");
         setHeader(event, "Content-Type", downloaded.mime);
@@ -1216,10 +1339,6 @@ export default defineEventHandler(async (event) => {
           "Content-Disposition",
           `${downloaded.inline ? "inline" : "attachment"}; filename="${asciiFallback(downloaded.name)}"; filename*=UTF-8''${encodeURIComponent(downloaded.name)}`,
         );
-        if (method === "HEAD") {
-          setHeader(event, "Content-Length", downloaded.size);
-          return "";
-        }
         const source: FileStreamSource = downloaded.isolated
           ? { kind: "cloud", cloud: cloudFor({ ownerId: downloaded.ownerId || user.id })!, path: downloaded.abs, size: downloaded.size }
           : { kind: "local", path: downloaded.abs, size: downloaded.size };
@@ -1273,7 +1392,7 @@ export default defineEventHandler(async (event) => {
         }
         return await vault.save({ id: a.id, type: a.type, name: a.name, condition: a.condition, content: a.content, employees: a.employees });
       }
-      check(method === "DELETE" && path.length === 3, 404, "Vault route not found");
+      check(method === "POST" && path.length === 4 && path[3] === "delete", 404, "Vault route not found");
       await vault.remove(decodeURIComponent(path[2]));
       return { ok: true };
     }
@@ -1332,7 +1451,7 @@ export default defineEventHandler(async (event) => {
 
       if (path.length === 2 && method === "GET")
         return await sessionRecord(engine, session, getRequestURL(event).searchParams, !session.taskId && !session.agentChild && !session.phaseRole && auth.canWrite(user, session));
-      if (path.length === 2 && method === "DELETE") {
+      if (path[2] === "delete" && path.length === 3 && method === "POST") {
         const family = await store.sessionFamily(key);
         assert(
           (await filterAsync(family, async (s) =>
@@ -1440,14 +1559,19 @@ export default defineEventHandler(async (event) => {
       ]);
       const names = new Map(userRows.map((row) => [String(row.id), String(row.username)]));
       const employees = new Map<string, string>(employeeEntries);
-      const rows = tasks.tasks.map((row) => ({
-        ...row,
-        userName: names.get(row.user) || row.user,
-        employeeName: employees.get(row.employee) || "",
-        text: row.task === THOUGHTS_USAGE_TASK
-          ? "思绪"
-          : String(row.task ? tasksById.get(row.task)?.task?.text || "" : "").slice(0, 200),
-      }));
+      const rows = tasks.tasks.map((row) => {
+        const linkedTask = row.task ? tasksById.get(row.task)?.task : undefined;
+        return {
+          ...row,
+          userName: names.get(row.user) || row.user,
+          employeeName: employees.get(row.employee) || "",
+          text: row.task === THOUGHTS_USAGE_TASK
+            ? "思绪"
+            : String(linkedTask?.text || "").slice(0, 200),
+          ...(linkedTask?.scheduleTemplateId ? { scheduleTemplateId: linkedTask.scheduleTemplateId } : {}),
+          ...(typeof linkedTask?.runSeq === "number" ? { runSeq: linkedTask.runSeq } : {}),
+        };
+      });
       return {
         ...summary,
         users: (user.role === "admin" ? summary.users : [user.id]).map((id) => ({ id, name: names.get(id) || id })),
@@ -1455,7 +1579,7 @@ export default defineEventHandler(async (event) => {
         self: user.id, admin: user.role === "admin",
       };
     }
-    if (path[0] === "config" && method === "PUT")
+    if (path[0] === "config" && path.length === 1 && method === "POST")
       return await engine.saveConfig(a as any);
     if (path[0] === "providers") {
       if (path[1] === "discover" && method === "POST") {
@@ -1560,7 +1684,7 @@ export default defineEventHandler(async (event) => {
           models: await engine.catalog.list(cfg),
         };
       }
-      if (path[1] === "paths" && method === "PUT") {
+      if (path[1] === "paths" && method === "POST") {
         await store.put("paths", {
                     devinPath: a.devinPath || "",
                   });
@@ -1596,7 +1720,7 @@ export default defineEventHandler(async (event) => {
       }
       if (path[1] === "transcript")
         return await engine.employee.transcript(a.threadId);
-      const out = await engine.employee.execute("", a);
+      const out = await engine.employee.execute("", a, undefined, undefined, [], undefined, { origin: "ui", actorId: user.id });
       return out.secret ? JSON.parse(out.secret) : out.value;
     }
     if (path[0] === "chrome") {
@@ -1873,13 +1997,13 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
     await groups.mine(user, path[1]);
     return { ok: true, ...engine.town.reportViewport(user.id, path[1], a) };
   }
-  const leaving = method === "DELETE" && path[2] === "users" && path[3] === user.id;
+  const leaving = method === "POST" && path.length === 5 && path[2] === "users" && path[3] === user.id && path[4] === "delete";
   if (method !== "GET" && !leaving) check(user.role !== "viewer", 403, "只读账号不能在群聊中操作");
   if (path.length === 1 && method === "POST") return await groups.create(user, a);
   const id = path[1];
   if (path[2] === "town") {
     if (path[3] === "snapshot" && path.length === 4 && method === "GET") return await engine.town.getSnapshot(user, id);
-    if (path[3] === "settings" && path.length === 4 && method === "PATCH") {
+    if (path[3] === "settings" && path.length === 4 && method === "POST") {
       // Immutable per-group layout: always strip/ignore layoutSeed & randomizeLayout
       const { layoutSeed: _ls, randomizeLayout: _rl, ...safePatch } = a;
       return await engine.town.updateSettings(user, id, safePatch);
@@ -1950,11 +2074,9 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
     }
     throw createError({ statusCode: 404, statusMessage: "Town route not found" });
   }
-  if (path.length === 2) {
-    if (method === "GET") return await groups.view(await groups.mine(user, id), user);
-    if (method === "PATCH") return await groups.update(user, id, a);
-    if (method === "DELETE") return await groups.remove(user, id);
-  }
+  if (path.length === 2 && method === "GET") return await groups.view(await groups.mine(user, id), user);
+  if (path.length === 3 && path[2] === "update" && method === "POST") return await groups.update(user, id, a);
+  if (path.length === 3 && path[2] === "delete" && method === "POST") return await groups.remove(user, id);
   if (path[2] === "messages" && path.length === 3) {
     const group = await groups.mine(user, id);
     if (method === "GET") {
@@ -1981,11 +2103,11 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
   }
   if (path[2] === "users") {
     if (path.length === 3 && method === "POST") { await groups.addUsers(user, id, Array.isArray(a.userIds) ? a.userIds : []); return { ok: true }; }
-    if (path.length === 4 && method === "DELETE") return await groups.removeUser(user, id, path[3]);
+    if (path.length === 5 && path[4] === "delete" && method === "POST") return await groups.removeUser(user, id, path[3]);
   }
   if (path[2] === "employees") {
     if (path.length === 3 && method === "POST") { await groups.addEmployee(user, id, a.employeeId); return { ok: true }; }
-    if (path.length === 4 && method === "DELETE") return await groups.removeEmployee(user, id, path[3]);
+    if (path.length === 5 && path[4] === "delete" && method === "POST") return await groups.removeEmployee(user, id, path[3]);
   }
   if (path[2] === "tasks" && path.length === 3 && method === "GET") {
     const result = await groups.tasks(user, id);
@@ -1997,7 +2119,8 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
     const status = (["all", "active", "attention", "waiting", "ended"].includes(rawStatus) ? rawStatus : "all") as TaskSearchStatusFilter;
     const memberId = String(query.get("memberId") || "") || undefined;
     const limit = Math.min(Math.max(1, Number(query.get("limit")) || 50), 100);
-    return await groups.searchTasks(user, id, q, { status, memberId, limit });
+    const includeSilent = query.get("includeSilent") === "1";
+    return await groups.searchTasks(user, id, q, { status, memberId, limit, includeSilent });
   }
   if (path[2] === "tasks" && path.length === 5) {
     if (method === "GET") return await groups.task(user, id, path[3], path[4]);

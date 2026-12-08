@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolveDeliverable } from "../server/core/employee";
+import { Employee, resolveDeliverable, type EmployeeRuntime } from "../server/core/employee";
 import { MEMORY_CLAIM_MAX } from "../server/core/memory";
+import { Store } from "../server/core/store";
+import { Vault } from "../server/core/vault";
 import { employeeCall } from "./public-call";
 
 const body = "# 测试用例清单\n" + "TC-01 指标卡标题取管理端配置。\n".repeat(30);
@@ -98,5 +100,88 @@ test("step outputs are excluded from automatic final selection but remain explic
 });
 
 test("memory claim limit fits path-heavy environment facts", () => {
-  assert.equal(MEMORY_CLAIM_MAX, 200);
+  assert.equal(MEMORY_CLAIM_MAX, 300);
+});
+
+test("resolveDeliverable sinceSeq prevents cross-cycle false emptyGuard and silent auto-pick of prior cycle bodies", () => {
+  const prevCycleBody = "上一周期已交付的 635 字详细巡检正文。".repeat(30);
+  const silentCycleNote = "中间静默周期的 180 字巡检记录，仅更新游标未交付。".repeat(8);
+  const multiCycle: any[] = [
+    { seq: 1, role: "user", text: "cycle 1", at: 1000 },
+    { seq: 2, role: "assistant", model: "m", text: prevCycleBody, at: 1001 },
+    { seq: 3, role: "tool", name: "task_complete", text: '{"ok":true}', at: 1002 },
+    { seq: 4, role: "user", text: "cycle 2 (silent)", at: 2000 },
+    { seq: 5, role: "assistant", model: "m", text: silentCycleNote, at: 2001 },
+    { seq: 6, role: "user", text: "cycle 3", at: 3000 },
+    { seq: 7, role: "assistant", model: "m", text: "", calls: [{ id: "c3", ...employeeCall({ action: "complete" }) }], at: 3001 },
+  ];
+  // With sinceSeq=5 (boundary after Cycle 2's silent exit), explicit [] must NOT warn about #2,
+  // and omitted deliverableRefs must NOT silently steal #2 or #5!
+  const empty = resolveDeliverable(multiCycle, [], { sinceSeq: 5 });
+  assert.equal(empty.error, undefined);
+  assert.deepEqual(empty.refs, []);
+  const omitted = resolveDeliverable(multiCycle, undefined, { sinceSeq: 5 });
+  assert.equal(omitted.error, undefined);
+  assert.deepEqual(omitted.refs, []);
+  // Intentional explicit citation of an earlier seq still works when requested.
+  const explicit = resolveDeliverable(multiCycle, [2], { sinceSeq: 5 });
+  assert.equal(explicit.error, undefined);
+  assert.deepEqual(explicit.refs, [2]);
+});
+
+test("recurring task armSchedule advances cycleBoundarySeq across both delivered and silent cycles", async () => {
+  const store = await Store.open(":memory:");
+  let phase = 0;
+  let body1Seq = 0;
+  const runtime: EmployeeRuntime = {
+    run: async (session) => {
+      phase++;
+      if (phase === 1) {
+        await store.append(session, { role: "user", text: "cycle 1" });
+        const b1 = await store.append(session, { role: "assistant", model: "m", text: "第一周期正文。".repeat(70) });
+        body1Seq = b1.seq!;
+        const r1 = await employee.execute(taskId, { action: "complete", text: "第一周期证据", summary: "第一周期摘要", deliverableRef: [body1Seq] });
+        assert.equal(r1.value.ok, true);
+      } else if (phase === 2) {
+        await store.append(session, { role: "user", text: "cycle 2 silent" });
+        await store.append(session, { role: "assistant", model: "m", text: "第二周期静默巡检记录，全部已知噪音去重，未交付。".repeat(4) });
+      } else if (phase === 3) {
+        await store.append(session, { role: "user", text: "cycle 3" });
+        // Explicitly pass [] without writing a new body in Cycle 3 -> must succeed without falsely warning about body1Seq!
+        const r3 = await employee.execute(taskId, { action: "complete", text: "第三周期证据", summary: "第三周期摘要", deliverableRef: [] });
+        assert.equal(r3.value.ok, true);
+      } else if (phase === 4) {
+        await store.append(session, { role: "user", text: "cycle 4" });
+        // Omit deliverableRefs without writing a new body -> must NOT silently steal Cycle 1 or Cycle 2's text!
+        const r4 = await employee.execute(taskId, { action: "complete", text: "第四周期证据", summary: "第四周期摘要" });
+        assert.equal(r4.value.ok, true);
+      }
+    },
+    cancel() {},
+    isRunning: () => false,
+    emit() {},
+    config: () => ({ scenes: { lightweight: ["fixture/model"], coding: ["fixture/model"], computer: ["fixture/model"] } }),
+    isolated: true,
+  };
+  const employee = new Employee(store, new Vault(store), runtime);
+  employee.closed = true;
+  const created = await employee.execute("", { action: "add", kind: "todo", text: "每小时巡检" });
+  const taskId = created.value.id;
+  try {
+    await employee.update((s) => {
+      employee.task(s, taskId).schedule = { dueAt: Date.now() + 3600_000, repeat: { kind: "interval", everyMinutes: 60 }, request: "每小时巡检" };
+    });
+    for (let i = 0; i < 4; i++) {
+      await employee.update((s) => { employee.task(s, taskId).status = "running"; });
+      employee.busy.set(taskId, { computer: false, session: "" });
+      await employee.run(employee.task(await employee.state(), taskId));
+    }
+    const finalTask = employee.task(await employee.state(), taskId);
+    assert.deepEqual(finalTask.deliverableRefs, [], "Cycle 4 omitted deliverableRefs must not hijack prior cycle body");
+    assert.equal(finalTask.deliverable, "");
+    assert.ok((finalTask.cycleBoundarySeq || 0) > body1Seq);
+  } finally {
+    employee.close();
+    await store.close();
+  }
 });

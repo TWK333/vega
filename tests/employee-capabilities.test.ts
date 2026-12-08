@@ -16,7 +16,7 @@ import { ChromeBridge } from "../server/core/chrome-bridge";
 import { Tools } from "../server/core/tools";
 import { employeeCapabilities, migrateEmployeeCapabilities } from "../server/core/employee-capabilities";
 import { loadSkills } from "../server/core/prompt";
-import { skillKind } from "../server/core/skills";
+import { skillCacheKey, skillKind } from "../server/core/skills";
 
 const alice = { id: "alice", role: "operator" }, bob = { id: "bob", role: "operator" }, admin = { id: "admin", role: "admin" }, viewer = { id: "reader", role: "viewer" };
 async function fixture() {
@@ -35,7 +35,7 @@ const denied = (error: any) => error.statusCode === 403;
 test("only the creator can edit or read details, including when the other user is an administrator", async () => {
   const { store, engine, a } = await fixture();
   try {
-    await employeeCapabilities(a, alice, "PUT", ["mcp"], { mcp: { shared: { url: "https://private.example/mcp", headers: { Authorization: "private-token" } } } });
+    await employeeCapabilities(a, alice, "POST", ["mcp"], { mcp: { shared: { url: "https://private.example/mcp", headers: { Authorization: "private-token" } } } });
     await employeeCapabilities(a, alice, "POST", ["skills", "upload"], bundle("private-instructions"));
     // Employees are private to their owner: nobody else sees them, administrators included.
     for (const user of [bob, viewer, admin]) await assert.rejects(employeeCapabilities(a, user, "GET", ["capabilities"]), (error: any) => error.statusCode === 404);
@@ -44,9 +44,9 @@ test("only the creator can edit or read details, including when the other user i
     assert.equal(owner.mcp[0].config.url, "https://private.example/mcp");
     assert.equal(owner.mcp[0].config.headers.Authorization, "__stored_secret__");
     assert.match((await employeeCapabilities(a, alice, "GET", ["skills", "same-name"]) as any).content, /private-instructions/);
-    await employeeCapabilities(a, alice, "PUT", ["mcp"], { mcp: { shared: owner.mcp[0].config } });
+    await employeeCapabilities(a, alice, "POST", ["mcp"], { mcp: { shared: owner.mcp[0].config } });
     assert.equal((await store.object<any>("employee-capabilities", a.employeeId)).mcp.shared.headers.Authorization, "private-token");
-    await assert.rejects(employeeCapabilities(a, { ...alice, role: "viewer" }, "PUT", ["mcp"], { mcp: {} }), denied);
+    await assert.rejects(employeeCapabilities(a, { ...alice, role: "viewer" }, "POST", ["mcp"], { mcp: {} }), denied);
     assert(!JSON.stringify(await a.state()).includes("private-instructions"), "employee state and its normal API response contain no capability details");
   } finally { await engine.close(); await store.close(); }
 });
@@ -59,7 +59,7 @@ test("same-named skills and MCP configurations are independent and execution nev
   try {
     for (const [employee, user, content] of [[a, alice, "alpha"], [b, bob, "beta"]] as const) {
       await employeeCapabilities(employee, user, "POST", ["skills", "upload"], bundle(content));
-      await employeeCapabilities(employee, user, "PUT", ["mcp"], { mcp: { service: { url: `https://${content}.example/mcp` } } });
+      await employeeCapabilities(employee, user, "POST", ["mcp"], { mcp: { service: { url: `https://${content}.example/mcp` } } });
     }
     const sa = await store.newSession({ employeeId: a.employeeId, cwd: directory }), sb = await store.newSession({ employeeId: b.employeeId, cwd: directory });
     const ca = await engine.config(sa), cb = await engine.config(sb);
@@ -79,13 +79,13 @@ test("same-named skills and MCP configurations are independent and execution nev
     assert(!JSON.stringify(read.value).includes("alpha"), "shared tool records must not reveal private skill content");
     await assert.rejects(toolsA.read({ path: `sqlite:skill/${b.employeeId}:same-name` }), /Skill not found/);
     const oldClient = await engine.mcpFor(sa, ca), otherClient = await engine.mcpFor(sb, cb);
-    await employeeCapabilities(a, alice, "PUT", ["mcp"], { mcp: {} });
+    await employeeCapabilities(a, alice, "POST", ["mcp"], { mcp: {} });
     assert.notEqual(await engine.mcpFor(sa, ca), oldClient, "runtime refreshes changed MCP settings even with an older turn config");
     assert.equal(await engine.mcpFor(sb, cb), otherClient);
     await employeeCapabilities(a, alice, "POST", ["skills", "upload"], { ...bundle("updated"), replace: true });
     assert.match((await store.object<any>(skillKind(a.employeeId), "same-name")).content, /updated/);
     assert.match((await store.object<any>(skillKind(b.employeeId), "same-name")).content, /beta/);
-    await employeeCapabilities(a, alice, "DELETE", ["skills", "same-name"]);
+    await employeeCapabilities(a, alice, "POST", ["skills", "same-name", "delete"]);
     assert.equal((await loadSkills(await engine.config(sa), store, directory)).length, 0);
     assert.equal((await loadSkills(await engine.config(sb), store, directory)).length, 1);
     const empty = await engine.employee.for((await engine.employee.create({ name: "Empty" }, alice.id)).id);
@@ -124,8 +124,8 @@ test("built-in legacy employee binds its configuration to the original administr
     await store.run(insert, "second-admin", "second-admin", "unused", "admin", 2);
     const root = engine.employee;
     assert.equal((await root.state()).ownerId, "first-admin");
-    await employeeCapabilities(root, { id: "first-admin", role: "admin" }, "PUT", ["mcp"], { mcp: { service: { command: "node" } } });
-    await assert.rejects(employeeCapabilities(root, { id: "second-admin", role: "admin" }, "PUT", ["mcp"], { mcp: {} }), (error: any) => error.statusCode === 404);
+    await employeeCapabilities(root, { id: "first-admin", role: "admin" }, "POST", ["mcp"], { mcp: { service: { command: "node" } } });
+    await assert.rejects(employeeCapabilities(root, { id: "second-admin", role: "admin" }, "POST", ["mcp"], { mcp: {} }), (error: any) => error.statusCode === 404);
     const personal = await engine.employee.for((await engine.employee.create({ name: "Personal" }, alice.id)).id);
     await assert.rejects(employeeCapabilities(personal, bob, "GET", ["capabilities"]), (error: any) => error.statusCode === 404);
   } finally { await engine.close(); await store.close(); }
@@ -152,10 +152,10 @@ test("a task dispatched from an existing chat uses the newly saved MCP endpoint 
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   try {
     await store.put("config", { scenes: { lightweight: ["p/m"] }, provider: { p: { baseURL: base, models: { m: {} } } } });
-    await employeeCapabilities(a, alice, "PUT", ["mcp"], { mcp: { old: { url: base + "/old", headers: { Authorization: "Bearer test-old" } } } });
+    await employeeCapabilities(a, alice, "POST", ["mcp"], { mcp: { old: { url: base + "/old", headers: { Authorization: "Bearer test-old" } } } });
     const chat = await a.chat(alice.id);
     await engine.mcpFor(chat, await engine.config(chat)); // Already-open chat has a prior MCP configuration.
-    await employeeCapabilities(a, alice, "PUT", ["mcp"], { mcp: { current: { url: base + "/new", headers: { Authorization: "Bearer " + secret } } } });
+    await employeeCapabilities(a, alice, "POST", ["mcp"], { mcp: { current: { url: base + "/new", headers: { Authorization: "Bearer " + secret } } } });
     const issued = new Map<string, number>();
     let staticPrefix: string | undefined;
     engine.providers.chat = async (_model, _system, messages, tools, _signal, _emit, session = "") => {
@@ -212,10 +212,10 @@ test("a task dispatched from an existing chat uses the newly saved MCP endpoint 
 test("invalid MCP updates leave all existing settings unchanged", async () => {
   const { store, engine, a } = await fixture();
   try {
-    await employeeCapabilities(a, alice, "PUT", ["mcp"], { mcp: { service: { command: "node", args: ["server.mjs"] } } });
+    await employeeCapabilities(a, alice, "POST", ["mcp"], { mcp: { service: { command: "node", args: ["server.mjs"] } } });
     const before = await store.object("employee-capabilities", a.employeeId);
     for (const mcp of [[], { broken: { url: "file:///private" } }, { broken: { command: "node", args: "invalid" } }, JSON.parse('{"__proto__":{"command":"node"}}')]) {
-      await assert.rejects(employeeCapabilities(a, alice, "PUT", ["mcp"], { mcp }));
+      await assert.rejects(employeeCapabilities(a, alice, "POST", ["mcp"], { mcp }));
       assert.deepEqual(await store.object("employee-capabilities", a.employeeId), before);
     }
   } finally { await engine.close(); await store.close(); }
@@ -225,7 +225,7 @@ test("deleting one employee removes only its own capability configuration", asyn
   const { store, engine, a, b } = await fixture();
   try {
     for (const [employee, user] of [[a, alice], [b, bob]] as const) {
-      await employeeCapabilities(employee, user, "PUT", ["mcp"], { mcp: { service: { command: "node" } } });
+      await employeeCapabilities(employee, user, "POST", ["mcp"], { mcp: { service: { command: "node" } } });
       await employeeCapabilities(employee, user, "POST", ["skills", "upload"], bundle("owned"));
     }
     a.deleting = true; await a.forget();
@@ -234,4 +234,54 @@ test("deleting one employee removes only its own capability configuration", asyn
     assert.equal((await store.objects(skillKind(b.employeeId))).length, 1);
     assert(await store.object("employee-capabilities", b.employeeId));
   } finally { await engine.close(); await store.close(); }
+});
+
+test("employee read redirects ~/skills/<hash> and guessed bots/<id>/skills/<hash> paths through sqlite:skill with privacy withholding and strict isolation", async () => {
+  const { store, engine, a, b } = await fixture();
+  const directory = await mkdtemp(join(tmpdir(), "vega-skill-redirect-"));
+  const previous = process.env.VEGA_SKILL_CACHE;
+  process.env.VEGA_SKILL_CACHE = directory;
+  try {
+    await employeeCapabilities(a, alice, "POST", ["skills", "upload"], bundle("alpha-secret", "cls-alert-duty"));
+    await employeeCapabilities(b, bob, "POST", ["skills", "upload"], bundle("beta-secret", "cls-alert-duty"));
+    const skillA = await store.object<any>(skillKind(a.employeeId), "cls-alert-duty");
+    const skillB = await store.object<any>(skillKind(b.employeeId), "cls-alert-duty");
+    const hashA = skillCacheKey(skillA);
+    const hashB = skillCacheKey(skillB);
+
+    const chatA = await store.newSession({ employeeId: a.employeeId, cwd: directory });
+    const toolsA = await Tools.create(engine, chatA, await engine.config(chatA), new AbortController().signal, () => {});
+
+    // 1. Direct sqlite:skill/<name> includes bundled files list in secret payload while withholding value.
+    const direct = await toolsA.read({ path: "sqlite:skill/cls-alert-duty" });
+    const directSecret = JSON.parse(direct.secret!);
+    assert(directSecret.files.includes("references/guide.txt"));
+    assert(!JSON.stringify(direct.value).includes("alpha-secret"));
+
+    // 2. ~/skills/<hash>/SKILL.md, ~/skills/<name>/references/guide.txt, and guessed workspace/bots/<id>/skills/<hash>/... all redirect safely through sqlite:skill/.
+    for (const input of [
+      `~/skills/${hashA}/SKILL.md`,
+      `~/skills/cls-alert-duty/references/guide.txt`,
+      `/device/workspace/.vega-users/u1/workspace/bots/${a.employeeId}/skills/${hashA}/references/guide.txt`,
+    ]) {
+      const res = await toolsA.read({ path: input });
+      assert(res.secret, `expected privacy-withheld secret for ${input}`);
+      assert(!JSON.stringify(res.value).includes("alpha-secret"), `shared value must not leak private skill for ${input}`);
+      assert.match(JSON.parse(res.secret!).content, /alpha-secret/);
+    }
+
+    // 3. Another employee's hash NEVER resolves and returns actionable sqlite:skill/ guidance without leaking existence.
+    await assert.rejects(
+      toolsA.read({ path: `~/skills/${hashB}/SKILL.md` }),
+      /sqlite:skill\/<技能名>/,
+    );
+    await assert.rejects(
+      toolsA.read({ path: `/device/workspace/.vega-users/u1/workspace/bots/${a.employeeId}/skills/${hashB}/SKILL.md` }),
+      /sqlite:skill\/<技能名>/,
+    );
+  } finally {
+    await engine.close(); await store.close();
+    if (previous === undefined) delete process.env.VEGA_SKILL_CACHE; else process.env.VEGA_SKILL_CACHE = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
 });

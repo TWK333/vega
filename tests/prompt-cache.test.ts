@@ -11,6 +11,7 @@ import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
 import {
   BOOST,
+  FROZEN_SYSTEM_VERSION,
   attachDynamic,
   clampPromptCacheKey,
   sessionStablePrompt,
@@ -309,6 +310,34 @@ test("Engine preserves byte-identical serialized prefix (including Epic BOOST dy
   assert.match(requests[0].messages[2].content, new RegExp(BOOST));
   assert.match(requests[1].messages[2].content, new RegExp(BOOST));
   assert.match(requests[1].messages[5].content, new RegExp(BOOST));
+  assert.equal((await store.session(session.id)).frozenSystemVersion, FROZEN_SYSTEM_VERSION);
+
+  // Also verify one-time legacy prefix upgrade stays 100% frozen across Engine restart.
+  const legacySession = await store.newSession({
+    cwd: process.cwd(),
+    scene: "lightweight",
+    model: "p/deepseek-v4-flash/variant/niu-m",
+    ownerId: "owner",
+    frozenSystem: "LEGACY_PRE_VERSION_FROZEN_SYSTEM",
+    boostFrozen: false,
+  });
+  await engine2.run(legacySession.id, { role: "user", text: "legacy turn one" });
+  const upgraded = await store.session(legacySession.id);
+  assert.equal(upgraded.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
+  assert.notEqual(upgraded.frozenSystem, "LEGACY_PRE_VERSION_FROZEN_SYSTEM");
+  assert.equal(upgraded.boostFrozen, false, "upgrade preserves legacy boostFrozen=false");
+  assert.doesNotMatch(upgraded.frozenSystem || "", new RegExp(BOOST));
+  await engine2.close();
+  engine2 = undefined;
+
+  // Change config systemPrompt & restart: upgraded session MUST keep byte-identical system + Turn 1 prefix!
+  await store.put("config", makeConfig("CHANGED_AFTER_UPGRADE"));
+  engine2 = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
+  engine2.employee.closed = true;
+  await engine2.run(legacySession.id, { role: "user", text: "legacy turn two after restart" });
+  assert.equal(requests.length, 4);
+  assert.deepEqual(requests[3].messages.slice(0, requests[2].messages.length), requests[2].messages);
+  assert.equal((await store.session(legacySession.id)).frozenSystem, upgraded.frozenSystem);
 });
 
 test("epoch-based DOM and image pruning keeps historical prompt prefix byte-identical within each epoch", () => {

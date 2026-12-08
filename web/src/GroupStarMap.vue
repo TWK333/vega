@@ -26,6 +26,7 @@ import {
   STAR_CLASSES,
   STAR_SPACE_THEMES,
   buildGroupSkyConstellations,
+  buildGroupStarCatalog,
   buildHyperlanes,
   buildSpaceLayers,
   buildStarJunColorMap,
@@ -139,6 +140,7 @@ let lastPaintedCam = null;
 let cachedWorldRoot = null;
 let cachedBannerScalers = [];
 let cachedJunScalers = [];
+let cachedCapitalScalers = [];
 let hoveredNodeId = "";
 let hoveredNodes = { cells: new Map(), hits: new Map() };
 let hoveredJunId = "";
@@ -282,19 +284,45 @@ function compactEdgeText(val, max = 160) {
 
 const flatStarTaskCache = new WeakMap();
 
+const starCatalog = computed(() => {
+  const groupKey = props.group?.id || "";
+  const rawTasks = [];
+  for (const member of props.members || []) {
+    for (const task of member.tasks || []) {
+      rawTasks.push({
+        id: task.id,
+        provinceId: member.id,
+        chainId: task.chainId,
+        chainSeq: task.chainSeq,
+        createdAt: task.createdAt,
+      });
+    }
+  }
+  return buildGroupStarCatalog({
+    groupKey,
+    provinces: provinces.value,
+    tasks: rawTasks,
+  });
+});
+
 const flatTasks = computed(() => {
   const out = [];
   const groupKey = props.group?.id || "";
+  const catalog = starCatalog.value;
   for (const member of props.members || []) {
     const pid = member.id;
     for (const task of member.tasks || []) {
       const hit = task && typeof task === "object" ? flatStarTaskCache.get(task) : null;
-      if (hit && hit.provinceId === pid && hit.groupKey === groupKey) {
+      if (hit && hit.provinceId === pid && hit.groupKey === groupKey && hit.catalog === catalog) {
         out.push(hit.entry);
         continue;
       }
       const fullTitle = taskDisplayTitle(task);
-      const { starName, spectralClass } = starMetaForNode(task.id, groupKey);
+      const assigned = catalog.byTaskId.get(String(task.id));
+      const fallback = assigned ? null : starMetaForNode(task.id, groupKey);
+      const starName = assigned?.starName || fallback.starName;
+      const spectralClass = assigned?.spectralClass || fallback.spectralClass;
+      const mapState = mapStateOf(task.status);
       const entry = {
         id: task.id,
         status: task.status,
@@ -307,7 +335,7 @@ const flatTasks = computed(() => {
         edgeKind: task.edgeKind,
         canControl: Boolean(task.canControl),
         requester: task.requester && { id: task.requester.id, kind: task.requester.kind, name: task.requester.name },
-        progressBar: isRunningTask(task.status) ? planProgress(task.plan) : null,
+        progressBar: mapState === "marching" ? planProgress(task.plan) : null,
         plan: Array.isArray(task.plan)
           ? task.plan.map((s) => ({
               content: compactEdgeText(s?.content, 120),
@@ -334,11 +362,15 @@ const flatTasks = computed(() => {
         fullTitle,
         shortTitle: fullTitle.length > 13 ? fullTitle.slice(0, 12) + "…" : fullTitle,
         intel: taskNote(task),
-        mapState: mapStateOf(task.status),
+        mapState,
         starName,
         spectralClass,
+        realmId: assigned?.realmId || "",
+        realmName: assigned?.realmName || "",
+        asterismId: assigned?.asterismId || "",
+        asterismName: assigned?.asterismName || "",
       };
-      if (task && typeof task === "object") flatStarTaskCache.set(task, { provinceId: pid, groupKey, entry });
+      if (task && typeof task === "object") flatStarTaskCache.set(task, { provinceId: pid, groupKey, catalog, entry });
       out.push(entry);
     }
   }
@@ -541,6 +573,28 @@ function syncZoomLod() {
   }
 }
 
+function estimatePlateTextWidth(text, fontSize = 11) {
+  let units = 0;
+  for (const ch of String(text || "")) {
+    units += ch.charCodeAt(0) > 255 ? 1.04 : ch === " " || ch === "·" ? 0.45 : 0.62;
+  }
+  return Math.ceil(units * fontSize);
+}
+
+function rectOverlapArea(a, b, pad = 0) {
+  const ox = Math.min(a.maxX, b.maxX + pad) - Math.max(a.minX, b.minX - pad);
+  if (ox <= 0) return 0;
+  const oy = Math.min(a.maxY, b.maxY + pad) - Math.max(a.minY, b.minY - pad);
+  return oy > 0 ? ox * oy : 0;
+}
+
+/** Smooth, capped counter-scale for capital star nameplates so text stays crisp & readable across mid & macro zoom. */
+function capitalPlateCounterScale(scale) {
+  const s = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  if (s >= 0.96) return 1;
+  return Math.min(1.58, Math.pow(0.96 / Math.max(0.35, s), 0.78));
+}
+
 function syncZoomCompensation(scale = cam.scale, force = false) {
   if (!force && Number.isFinite(lastCompensatedScale) && Math.abs(scale - lastCompensatedScale) < 0.0005 && (zoomLod.value !== "overview" || lastJunScaleStr !== "")) {
     return;
@@ -569,6 +623,17 @@ function syncZoomCompensation(scale = cam.scale, force = false) {
         item.el.setAttribute(
           "transform",
           item.angleDeg ? `scale(${junScale}) rotate(${item.angleDeg})` : `scale(${junScale})`,
+        );
+      }
+    }
+  }
+  if (cachedCapitalScalers.length) {
+    const capScale = capitalPlateCounterScale(scale).toFixed(4);
+    for (const item of cachedCapitalScalers) {
+      if (item.el.isConnected) {
+        item.el.setAttribute(
+          "transform",
+          `translate(${item.ax}, ${item.ay}) scale(${capScale}) translate(${item.ox}, ${item.oy})`,
         );
       }
     }
@@ -1013,8 +1078,12 @@ function syncFilterAndFocus() {
   for (const [taskId, entry] of renderIndex.taskCells.entries()) {
     const matched = matchesFilter(entry.task);
     matchById.set(taskId, matched);
-    entry.cellEl?.classList.toggle("dimmed", !matched);
-    entry.starEl?.classList.toggle("dimmed", !matched);
+    const dimmed = !matched;
+    entry.cellEl?.classList.toggle("dimmed", dimmed);
+    for (const ov of entry.overlays || []) {
+      ov.el.setAttribute("opacity", dimmed ? "0.14" : ov.normalOpacity);
+    }
+    entry.starEl?.classList.toggle("dimmed", dimmed);
   }
 
   for (const cap of renderIndex.capitals.values()) {
@@ -1070,14 +1139,17 @@ function syncFocusedBot() {
     if (entry.focusRing) {
       entry.focusRing.setAttribute("display", focused ? "" : "none");
     }
-    if (entry.plateRect) {
-      entry.plateRect.setAttribute("stroke", focused ? "#ffffff" : pal.border);
-      entry.plateRect.setAttribute("stroke-width", focused ? "1.8" : "1.1");
+    if (entry.plateRects?.length) {
+      for (const rect of entry.plateRects) {
+        rect.setAttribute("stroke", focused ? "#ffffff" : pal.border);
+        rect.setAttribute("stroke-width", focused ? "1.8" : "1.1");
+      }
     }
     if (entry.plateSub) {
+      const realmPrefix = entry.realmName ? `${entry.realmName}母星` : "母星";
       entry.plateSub.textContent = focused
         ? "已选中 · 发号施令中"
-        : `母星 · ${entry.taskCount} 星系 · 点击发令`;
+        : `${realmPrefix} · ${entry.taskCount} 星系 · 点击发令`;
     }
   }
   return true;
@@ -1161,9 +1233,14 @@ function showTaskTooltip(task, prov, e) {
   const when = shortTime(task.createdAt);
   const seqStr = task.chainSeq ? ` · #${task.chainSeq}` : "";
   const sectorName = task.chainId ? junNameOf(task) : "";
+  const skyLoc = task.realmName
+    ? task.asterismName && task.asterismName !== task.realmName
+      ? `${task.realmName}·${task.asterismName}`
+      : task.realmName
+    : "";
   tooltip.value = {
     show: true,
-    prov: `${task.starName} · ${task.spectralClass.cls} · ${prov?.name || "星域"}${seqStr}`,
+    prov: [task.starName, task.spectralClass.cls, skyLoc, `${prov?.name || "星域"}${seqStr}`].filter(Boolean).join(" · "),
     stateText: mapStateLabel(task.status),
     stateKind: task.mapState,
     title: task.fullTitle,
@@ -1176,7 +1253,10 @@ function showTaskTooltip(task, prov, e) {
 function showCapitalTooltip(prov, provTasks, e) {
   positionTooltip(e, true);
   const isFocused = props.focusedBotId === prov.id;
-  const ttKey = `cap:${prov.id}:${prov.running ? 1 : 0}:${prov.sleeping ? 1 : 0}:${isFocused ? 1 : 0}:${provTasks.length}`;
+  const cap = starCatalog.value.byProvinceId.get(String(prov.id));
+  const starName = cap?.starName || starMetaForNode(capitalNodeId(prov.id), props.group?.id || "").starName;
+  const realmPart = cap?.realmName ? `${cap.realmName} · ` : "";
+  const ttKey = `cap:${prov.id}:${prov.running ? 1 : 0}:${prov.sleeping ? 1 : 0}:${isFocused ? 1 : 0}:${provTasks.length}:${starName}:${cap?.realmName || ""}`;
   if (tooltipVisible && lastTooltipKey === ttKey) return;
   lastTooltipKey = ttKey;
   tooltipVisible = true;
@@ -1187,10 +1267,9 @@ function showCapitalTooltip(prov, provTasks, e) {
     if (isRunningTask(st)) activeCnt++;
     else if (needsAttention(st)) beaconCnt++;
   }
-  const meta = starMetaForNode(capitalNodeId(prov.id), props.group?.id || "");
   tooltip.value = {
     show: true,
-    prov: `${meta.starName}母星 · ${prov.mine ? "我的热心市民" : `${prov.ownerName || "群成员"}的热心市民`}`,
+    prov: `${starName}母星 · ${realmPart}${prov.mine ? "我的热心市民" : `${prov.ownerName || "群成员"}的热心市民`}`,
     stateText: prov.running ? "回复中" : prov.sleeping ? "睡眠中" : "驻守中",
     stateKind: prov.running ? "marching" : "captured",
     title: `${prov.name}星域 · 指挥母星`,
@@ -1209,6 +1288,10 @@ function showJunTooltip(area, prov, e) {
   }
   positionTooltip(e, true);
   const meta = junMetaById.value.get(area.junId);
+  const junSky = starCatalog.value.byJunId.get(area.junId);
+  const skyTag = junSky?.asterismName
+    ? `${junSky.realmName}·${junSky.asterismName}`
+    : junSky?.realmName || "";
   const title = meta?.title || area.tasks[0]?.fullTitle || "";
   const ttKey = `jun:${area.junId}:${title}:${area.counts.total}:${area.dominantState}`;
   if (tooltipVisible && lastTooltipKey === ttKey) return;
@@ -1220,7 +1303,7 @@ function showJunTooltip(area, prov, e) {
   if (area.counts.captured) parts.push(`${area.counts.captured} 已完成`);
   tooltip.value = {
     show: true,
-    prov: `${prov?.name || "星域"} · 星区 (${area.counts.total} 星系)`,
+    prov: `${prov?.name || "星域"} · ${skyTag ? `${skyTag} ` : ""}星区 (${area.counts.total} 星系)`,
     stateText: area.counts.beacon
       ? "待处理"
       : area.counts.marching
@@ -1412,10 +1495,13 @@ function patchVolatileTaskDetails(provList, taskList) {
     const nextTask = taskById.get(taskId);
     if (!nextTask) return false;
     entry.task = nextTask;
-    if (nextTask.mapState === "marching" && entry.barFillEl) {
-      const pct = nextTask.progressBar ? Math.min(100, Math.max(12, nextTask.progressBar.percent)) : 28;
-      const wStr = ((60 * pct) / 100).toFixed(1);
-      if (entry.barFillEl.getAttribute("width") !== wStr) entry.barFillEl.setAttribute("width", wStr);
+    if (nextTask.mapState === "marching") {
+      const pct = nextTask.progressBar ? Math.min(100, Math.max(0, nextTask.progressBar.percent)) : 0;
+      if ((pct > 0) !== Boolean(entry.barFillEl)) return false;
+      if (entry.barFillEl) {
+        const wStr = ((64 * pct) / 100).toFixed(1);
+        if (entry.barFillEl.getAttribute("width") !== wStr) entry.barFillEl.setAttribute("width", wStr);
+      }
     } else if (nextTask.mapState === "beacon" && entry.beaconTextEl) {
       const brief = nextTask.intel.length > 14 ? nextTask.intel.slice(0, 13) + "…" : nextTask.intel;
       const nextText = `⚠ ${brief}`;
@@ -1484,6 +1570,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     cachedJunScalers = [];
     lastBannerScaleStr = "";
     lastJunScaleStr = "";
+    cachedCapitalScalers = [];
     activeHoverEl = null;
     renderIndex = createEmptyRenderIndex();
     lastLayout = null;
@@ -1546,6 +1633,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   cachedJunScalers = [];
   lastBannerScaleStr = "";
   lastJunScaleStr = "";
+  cachedCapitalScalers = [];
   lastCompensatedScale = NaN;
   lastPaintedCam = null;
 
@@ -1574,6 +1662,26 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   tacGrid.appendChild(svgNode("path", { d: "M84 0H0V84", fill: "none", stroke: "rgba(120,190,255,0.11)", "stroke-width": "1" }));
   tacGrid.appendChild(svgNode("circle", { cx: "0", cy: "0", r: "1.3", fill: "rgba(120,190,255,0.34)" }));
   defs.appendChild(tacGrid);
+
+  const hatchMarching = svgNode("pattern", {
+    id: "star-hatch-marching",
+    width: "12",
+    height: "12",
+    patternUnits: "userSpaceOnUse",
+    patternTransform: "rotate(-45)",
+  });
+  hatchMarching.appendChild(
+    svgNode("line", {
+      x1: "0",
+      y1: "0",
+      x2: "0",
+      y2: "12",
+      stroke: "#5ce1e6",
+      "stroke-width": "1.6",
+      "stroke-opacity": "0.3",
+    }),
+  );
+  defs.appendChild(hatchMarching);
 
   // Spectral star radial glows
   for (const sc of STAR_CLASSES) {
@@ -1625,6 +1733,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     defs.appendChild(m);
   };
   addArrow("star-arr-main", "#7ab0ff");
+  addArrow("star-arr-attack", "#5ce1e6");
   addArrow("star-arr-retry", "#f59e0b");
   addArrow("star-arr-relay", "#f472b6");
 
@@ -1675,7 +1784,10 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     "pointer-events": "none",
   });
   const groupKey = props.group?.id || "";
-  const sky = buildGroupSkyConstellations(groupKey, layout.coords);
+  const catalog = starCatalog.value;
+  const sky = buildGroupSkyConstellations(groupKey, layout.coords, {
+    excludeStarNames: catalog.usedStarNames,
+  });
 
   for (const c of sky.constellations) {
     const cg = svgNode("g", {
@@ -1854,16 +1966,18 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     });
     hoveredNodes.cells.set(cid, cellEl);
     cellLayer.appendChild(cellEl);
+    const capInfo = catalog.byProvinceId.get(String(prov.id));
     renderIndex.capitals.set(prov.id, {
       prov,
       empPal,
+      realmName: capInfo?.realmName || "",
       taskCount: (tasksByProv.get(prov.id) || []).length,
       cellEl,
       hitEl: null,
       focusRing: null,
       empireCore: null,
       bannerG: null,
-      plateRect: null,
+      plateRects: null,
       plateSub: null,
     });
   }
@@ -1876,6 +1990,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     const isChainCell = Boolean(junArea?.isChain);
     const jPal = junColors.get(jid) || { fill: "rgba(59, 130, 246, 0.16)", ribbon: "#3b82f6", stroke: "#7ab0ff", star: "#9cc8ff", label: "#cfe4ff" };
     const st = task.mapState;
+    const isAdvancing = st === "marching";
     const dimmed = !matchesFilter(task);
     const fillCol =
       st === "failed"
@@ -1891,7 +2006,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       fill: fillCol,
       stroke: fillCol,
       "stroke-width": "0.65",
-      class: `star-cell rv-cell ${isChainCell ? "is-chain" : "is-single"} ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "is-dormant" : ""}`,
+      class: `star-cell rv-cell ${isChainCell ? "is-chain" : "is-single"} ${dimmed ? "dimmed" : ""} ${st === "cancelled" ? "is-dormant" : ""} ${isAdvancing ? "tile-marching" : ""}`,
       style: `--d:${delayOf(shape.cx, shape.cy)}`,
       "data-hit-kind": "task-cell",
       "data-hit-id": task.id,
@@ -1901,7 +2016,32 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     if (!hoveredJuns.cells.has(jid)) hoveredJuns.cells.set(jid, []);
     hoveredJuns.cells.get(jid).push(cellEl);
     cellLayer.appendChild(cellEl);
-    renderIndex.taskCells.set(task.id, { task, cellEl, starEl: null, barFillEl: null, beaconTextEl: null });
+    const overlays = [];
+    if (isAdvancing) {
+      const hatchEl = svgNode("path", {
+        d: shape.d,
+        fill: "url(#star-hatch-marching)",
+        class: "star-marching-hatch",
+        "pointer-events": "none",
+        opacity: dimmed ? "0.14" : "1",
+      });
+      cellLayer.appendChild(hatchEl);
+      overlays.push({ el: hatchEl, normalOpacity: "1" });
+      const frontierEl = svgNode("path", {
+        d: shape.d,
+        fill: "none",
+        class: "star-marching-frontier",
+        stroke: "#5ce1e6",
+        "stroke-width": "2.1",
+        "stroke-dasharray": "7 5",
+        "stroke-linejoin": "round",
+        "pointer-events": "none",
+        opacity: dimmed ? "0.14" : "0.9",
+      });
+      cellLayer.appendChild(frontierEl);
+      overlays.push({ el: frontierEl, normalOpacity: "0.9" });
+    }
+    renderIndex.taskCells.set(task.id, { task, cellEl, overlays, starEl: null, barFillEl: null, beaconTextEl: null });
   }
   root.appendChild(cellLayer);
 
@@ -2052,14 +2192,24 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   }
 
   for (const r of routeList) {
+    const targetTask = taskById.get(r.toId);
+    const parentTask = taskById.get(r.fromId);
+    const targetState = targetTask?.mapState || "";
     const isRetry = r.kind === "retry";
     const isRelay = r.isRelay;
+    const isBeaconRoute = !isRelay && (isRetry || targetState === "beacon");
+    const isAttackRoute = !isRelay && !isBeaconRoute && (r.kind === "attack" || (r.active && targetState === "marching"));
     const jPal = junColors.get(r.junId);
     const empPal = empPalById.get(r.provinceId);
-    const stroke = isRelay ? "var(--star-relay)" : isRetry ? "#f59e0b" : jPal?.stroke || empPal?.border || "#7ab0ff";
+    const stroke = isRelay
+      ? "var(--star-relay)"
+      : isBeaconRoute
+        ? "#f59e0b"
+        : isAttackRoute
+          ? "var(--star-accent)"
+          : jPal?.stroke || empPal?.border || "#7ab0ff";
     let dimmed = false;
     if (isRelay) {
-      const targetTask = taskById.get(r.toId);
       dimmed = chainDimmed || (targetTask ? !matchesFilter(targetTask) : false);
     } else {
       dimmed = r.taskIds.length > 0 && r.taskIds.every((id) => !matchesFilter(taskById.get(id)));
@@ -2076,20 +2226,35 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
 
     const mainEl = svgNode("path", {
       d: r.d,
-      class: `star-route rv-soft ${isRelay ? "relay" : r.active ? "active" : ""} ${isRetry ? "retry" : ""} ${dimmed ? "dimmed" : ""}`,
+      class: `star-route rv-soft ${isRelay ? "relay" : r.active ? "active" : ""} ${isAttackRoute ? "attack" : ""} ${isRetry ? "retry" : ""} ${dimmed ? "dimmed" : ""}`,
       stroke,
-      "marker-end": isRelay ? "url(#star-arr-relay)" : isRetry ? "url(#star-arr-retry)" : "url(#star-arr-main)",
+      "marker-end": isRelay
+        ? "url(#star-arr-relay)"
+        : isBeaconRoute
+          ? "url(#star-arr-retry)"
+          : isAttackRoute
+            ? "url(#star-arr-attack)"
+            : "url(#star-arr-main)",
     });
     routeLayer.appendChild(mainEl);
 
     // Moving fleet chevron along active routes
     let fleetEl = null;
     if (r.active) {
-      fleetEl = svgNode("g", { class: "star-fleet", ...(dimmed ? { display: "none" } : {}) });
-      fleetEl.appendChild(svgNode("path", { d: "M-5 -3.6L5 0 -5 3.6 -2.4 0Z", fill: stroke }));
+      fleetEl = svgNode("g", {
+        class: `star-fleet ${isAttackRoute ? "attack" : ""}`,
+        ...(dimmed ? { display: "none" } : {}),
+      });
+      fleetEl.appendChild(
+        svgNode("path", {
+          d: isAttackRoute ? "M-6.4 -4.2L6.4 0 -6.4 4.2 -3 0Z" : "M-5 -3.6L5 0 -5 3.6 -2.4 0Z",
+          fill: isAttackRoute ? "#e0fcff" : stroke,
+          ...(isAttackRoute ? { stroke: "#5ce1e6", "stroke-width": "1.1", "stroke-linejoin": "round" } : {}),
+        }),
+      );
       fleetEl.appendChild(
         svgNode("animateMotion", {
-          dur: isRelay ? "3.2s" : "2.6s",
+          dur: isRelay ? "3.2s" : isAttackRoute ? "2.2s" : "2.6s",
           repeatCount: "indefinite",
           path: r.d,
           rotate: "auto",
@@ -2098,8 +2263,6 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       routeLayer.appendChild(fleetEl);
     }
 
-    const targetTask = taskById.get(r.toId);
-    const parentTask = taskById.get(r.fromId);
     const label = r.label || mapEdgeLabel(r.kind, { task: targetTask, parentTask });
     const units = measureVisualUnits(label);
     const pw = Math.max(30, Math.min(82, Math.ceil(units * 9.2 + 12)));
@@ -2145,25 +2308,308 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   }
   root.appendChild(routeLayer);
 
+  // ── Precompute Layer 8 Sector Label Geometry (Reused for Layer 7a Capital Plate Avoidance & Layer 8) ──
+  const junLabelSpecs = [];
+  for (const [jid, area] of junAreas.entries()) {
+    if (!Number.isFinite(area.cx) || !Number.isFinite(area.cy)) continue;
+    const jPal = junColors.get(jid);
+    if (!jPal) continue;
+    const meta = junMetaById.value.get(jid);
+    const title = meta?.title || area.tasks[0]?.fullTitle || "";
+    const st = area.dominantState;
+    const showBadge = area.isChain || ["beacon", "marching", "failed", "sealed", "stopped"].includes(st);
+    const { lines, fontSize } = fitCartographicText(title, area, showBadge);
+    if (!lines.length) continue;
+
+    const canRename = Boolean(meta?.controllableTask && props.renameChain);
+    const lineHeight = fontSize * 1.22;
+    const textBlockH = (lines.length - 1) * lineHeight + fontSize;
+    const badgeGap = 7;
+    const bh = 18;
+    const totalBlockH = showBadge ? textBlockH + badgeGap + bh : textBlockH;
+    const firstY = -totalBlockH / 2 + fontSize * 0.85;
+    const badgeY = showBadge ? totalBlockH / 2 - bh / 2 : textBlockH / 2 + 12;
+
+    let badgeText = "";
+    let badgeBg = "rgba(7, 14, 26, 0.86)";
+    let badgeStroke = jPal.stroke;
+    let badgeColor = jPal.label;
+    if (showBadge) {
+      if (area.counts.beacon > 0) {
+        badgeText = area.isChain ? `⚠ ${area.counts.beacon} 待处理 · ${area.counts.total} 星系` : "⚠ 待处理";
+        badgeBg = "#ffb347";
+        badgeStroke = "#fde68a";
+        badgeColor = "#1a1005";
+      } else if (area.counts.marching > 0) {
+        const allDeferred = area.tasks.every((t) => t.status === "deferred");
+        badgeText = area.isChain
+          ? `⚔ ${allDeferred ? "等待外部" : "进攻中"} · ${area.counts.total} 星系`
+          : allDeferred
+            ? "⚔ 等待外部"
+            : "⚔ 进攻中";
+        badgeBg = "rgba(8, 145, 178, 0.95)";
+        badgeStroke = "#67e8f9";
+        badgeColor = "#f0fdfa";
+      } else if (st === "failed") {
+        badgeText = area.isChain ? `! 受挫 · ${area.counts.total} 星系` : "! 受挫";
+        badgeBg = "#dc2626";
+        badgeStroke = "#fca5a5";
+        badgeColor = "#ffffff";
+      } else if (st === "sealed") {
+        badgeText = area.isChain ? `封存 · ${area.counts.total} 星系` : "已封存";
+        badgeBg = "rgba(30, 41, 59, 0.9)";
+        badgeStroke = "#64748b";
+        badgeColor = "#cbd5e1";
+      } else if (st === "stopped") {
+        badgeText = area.isChain ? `已停止 · ${area.counts.total} 星系` : "已停止";
+        badgeBg = "rgba(30, 41, 59, 0.88)";
+        badgeStroke = "#64748b";
+        badgeColor = "#cbd5e1";
+      } else if (area.isChain) {
+        badgeText =
+          area.counts.captured > 0 && area.counts.captured < area.counts.total
+            ? `${area.counts.captured}/${area.counts.total} 星系`
+            : `${area.counts.total} 星系`;
+      }
+    }
+    const bw = showBadge ? Math.max(50, Math.ceil(measureVisualUnits(badgeText) * 9.8 + 18)) : 0;
+
+    const textHalfW =
+      Math.max(...lines.map((l) => estimatePlateTextWidth(l, fontSize * (area.isChain ? 1.12 : 1.08)))) * 0.5 +
+      fontSize * 0.28 +
+      5;
+    const rawMinX = Math.min(-textHalfW, showBadge ? -bw * 0.5 - 3 : 0);
+    const rawMaxX = Math.max(textHalfW, showBadge ? bw * 0.5 + (canRename ? 23 : 3) : canRename ? 10 : 0);
+    const rawMinY = firstY - fontSize * 0.95 - 4;
+    const rawMaxY = showBadge
+      ? badgeY + bh * 0.5 + 4
+      : canRename
+        ? badgeY + 9
+        : firstY + (lines.length - 1) * lineHeight + fontSize * 0.35 + 4;
+
+    let localBounds = { minX: rawMinX, maxX: rawMaxX, minY: rawMinY, maxY: rawMaxY };
+    if (area.angleDeg) {
+      const rad = (area.angleDeg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const corners = [
+        [rawMinX, rawMinY],
+        [rawMaxX, rawMinY],
+        [rawMinX, rawMaxY],
+        [rawMaxX, rawMaxY],
+      ];
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const [cx0, cy0] of corners) {
+        const rx = cx0 * cos - cy0 * sin;
+        const ry = cx0 * sin + cy0 * cos;
+        if (rx < minX) minX = rx;
+        if (rx > maxX) maxX = rx;
+        if (ry < minY) minY = ry;
+        if (ry > maxY) maxY = ry;
+      }
+      localBounds = { minX, maxX, minY, maxY };
+    }
+
+    junLabelSpecs.push({
+      jid,
+      area,
+      jPal,
+      st,
+      showBadge,
+      lines,
+      fontSize,
+      canRename,
+      lineHeight,
+      firstY,
+      badgeY,
+      badgeText,
+      badgeBg,
+      badgeStroke,
+      badgeColor,
+      bw,
+      bh,
+      localBounds,
+    });
+  }
+
+  // Deterministic collision-free nameplate anchor per capital evaluated across macro & mid counter-scaled bounds
+  const capitalPlateLayoutById = new Map();
+  {
+    const testScales = [0.44, 0.52, 0.76, 1.0];
+    const bannerRectsByScale = new Map();
+    const junRectsByScale = new Map();
+    for (const sc of testScales) {
+      const jScale = junLabelCounterScale(sc);
+      const bScale = bannerCounterScale(sc);
+      junRectsByScale.set(
+        sc,
+        junLabelSpecs.map((spec) => ({
+          minX: spec.area.cx + spec.localBounds.minX * jScale,
+          maxX: spec.area.cx + spec.localBounds.maxX * jScale,
+          minY: spec.area.cy + spec.localBounds.minY * jScale,
+          maxY: spec.area.cy + spec.localBounds.maxY * jScale,
+        })),
+      );
+      const bList = [];
+      for (const prov of provList) {
+        const anchor = bannerAnchors.get(prov.id);
+        if (!anchor || !Number.isFinite(anchor.x) || !Number.isFinite(anchor.y)) continue;
+        const empireTitle = prov.name.endsWith("星域") ? prov.name : `${prov.name}星域`;
+        const bHalfW = (estimatePlateTextWidth(empireTitle, 22) * 0.5 + 14) * bScale;
+        const bx = anchor.x + anchor.ox * bScale;
+        const by = anchor.y + anchor.oy * bScale;
+        bList.push({ minX: bx - bHalfW, maxX: bx + bHalfW, minY: by - 22 * bScale, maxY: by + 18 * bScale });
+      }
+      bannerRectsByScale.set(sc, bList);
+    }
+
+    const otherCapitalGlyphs = provList
+      .map((p) => {
+        const pos = layout.coords.get(capitalNodeId(p.id));
+        return pos ? { id: p.id, minX: pos.cx - 24, maxX: pos.cx + 24, minY: pos.cy - 24, maxY: pos.cy + 24 } : null;
+      })
+      .filter(Boolean);
+    const taskGlyphBoxes = taskList
+      .map((t) => {
+        const pos = layout.coords.get(t.id);
+        return pos ? { minX: pos.cx - 14, maxX: pos.cx + 14, minY: pos.cy - 14, maxY: pos.cy + 14 } : null;
+      })
+      .filter(Boolean);
+
+    const placedCapitalPlates = new Map(testScales.map((sc) => [sc, []]));
+    const orderedProvs = [...provList].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+
+    for (const prov of orderedProvs) {
+      const cid = capitalNodeId(prov.id);
+      const pos = layout.coords.get(cid);
+      if (!pos) continue;
+      const capAssigned = catalog.byProvinceId.get(String(prov.id));
+      const capMeta = capAssigned || starMetaForNode(cid, groupKey);
+      const provTasks = tasksByProv.get(prov.id) || [];
+      const isFocusedBot = props.focusedBotId === prov.id;
+      const capTitle = prov.name.length > 9 ? prov.name.slice(0, 8) + "…" : prov.name;
+      const capLabel = `${capMeta.starName} · ${capTitle}`;
+      const realmPrefix = capAssigned?.realmName ? `${capAssigned.realmName}母星` : "母星";
+      const subLabel = isFocusedBot ? "已选中 · 发号施令中" : `${realmPrefix} · ${provTasks.length} 星系 · 点击发令`;
+      const compactW = Math.max(96, Math.min(180, estimatePlateTextWidth(capLabel, 13.2) + 20));
+      const compactH = 23;
+      const fullPlateW = Math.max(122, compactW, Math.min(216, estimatePlateTextWidth(subLabel, 8.8) + 20));
+      const sideAx = 22 + Math.ceil(Math.max(0, fullPlateW - compactW) * 0.5);
+      const halfW = compactW * 0.5;
+      const mildX = Number((compactW * 0.3).toFixed(1));
+      const fullX = Number(halfW.toFixed(1));
+
+      const candidates = [
+        { ax: 0, ay: 19, ox: 0, oy: 0, dir: "below", pref: 90 },
+        { ax: 0, ay: -20, ox: 0, oy: -compactH, dir: "above", pref: 66 },
+        { ax: 8, ay: 19, ox: mildX, oy: 0, dir: "below", pref: 62 },
+        { ax: -8, ay: 19, ox: -mildX, oy: 0, dir: "below", pref: 62 },
+        { ax: 14, ay: 19, ox: fullX, oy: 0, dir: "below", pref: 54 },
+        { ax: -14, ay: 19, ox: -fullX, oy: 0, dir: "below", pref: 54 },
+        { ax: sideAx, ay: 0, ox: fullX, oy: -compactH * 0.5, dir: "side", pref: 50 },
+        { ax: -sideAx, ay: 0, ox: -fullX, oy: -compactH * 0.5, dir: "side", pref: 50 },
+        { ax: 8, ay: -20, ox: mildX, oy: -compactH, dir: "above", pref: 46 },
+        { ax: -8, ay: -20, ox: -mildX, oy: -compactH, dir: "above", pref: 46 },
+        { ax: 14, ay: -20, ox: fullX, oy: -compactH, dir: "above", pref: 42 },
+        { ax: -14, ay: -20, ox: -fullX, oy: -compactH, dir: "above", pref: 42 },
+        // Extended radial escape slots (only selected when close slots overlap macro counter-scaled labels)
+        { ax: 0, ay: 34, ox: 0, oy: 0, dir: "below", pref: 22 },
+        { ax: 0, ay: -34, ox: 0, oy: -compactH, dir: "above", pref: 20 },
+        { ax: 24, ay: 28, ox: fullX, oy: 0, dir: "below", pref: 18 },
+        { ax: -24, ay: 28, ox: -fullX, oy: 0, dir: "below", pref: 18 },
+        { ax: 24, ay: -28, ox: fullX, oy: -compactH, dir: "above", pref: 16 },
+        { ax: -24, ay: -28, ox: -fullX, oy: -compactH, dir: "above", pref: 16 },
+        { ax: sideAx + 14, ay: 0, ox: fullX, oy: -compactH * 0.5, dir: "side", pref: 14 },
+        { ax: -(sideAx + 14), ay: 0, ox: -fullX, oy: -compactH * 0.5, dir: "side", pref: 14 },
+        { ax: 0, ay: 52, ox: 0, oy: 0, dir: "below", pref: 4 },
+        { ax: 0, ay: -52, ox: 0, oy: -compactH, dir: "above", pref: 4 },
+        { ax: sideAx + 30, ay: 24, ox: fullX, oy: 0, dir: "below", pref: 2 },
+        { ax: -(sideAx + 30), ay: 24, ox: -fullX, oy: 0, dir: "below", pref: 2 },
+      ];
+
+      const makeRectAtScale = (cand, sc) => {
+        const cs = capitalPlateCounterScale(sc);
+        return {
+          minX: pos.cx + cand.ax + (-halfW + cand.ox) * cs,
+          maxX: pos.cx + cand.ax + (halfW + cand.ox) * cs,
+          minY: pos.cy + cand.ay + cand.oy * cs,
+          maxY: pos.cy + cand.ay + (compactH + cand.oy) * cs,
+        };
+      };
+
+      let best = candidates[0];
+      let bestScore = -Infinity;
+      for (const cand of candidates) {
+        let score = cand.pref;
+        for (const sc of testScales) {
+          const rect = makeRectAtScale(cand, sc);
+          for (const jr of junRectsByScale.get(sc)) {
+            const ov = rectOverlapArea(rect, jr, 7);
+            if (ov > 0) score -= 18000 + ov * 14;
+          }
+          for (const br of bannerRectsByScale.get(sc)) {
+            const ov = rectOverlapArea(rect, br, 6);
+            if (ov > 0) score -= 12000 + ov * 10;
+          }
+          for (const pr of placedCapitalPlates.get(sc)) {
+            const ov = rectOverlapArea(rect, pr, 6);
+            if (ov > 0) score -= 14000 + ov * 12;
+          }
+          for (const cg of otherCapitalGlyphs) {
+            if (cg.id === prov.id) continue;
+            const ov = rectOverlapArea(rect, cg, 4);
+            if (ov > 0) score -= 10000 + ov * 10;
+          }
+          for (const tg of taskGlyphBoxes) {
+            const ov = rectOverlapArea(rect, tg, 2);
+            if (ov > 0) score -= 380 + ov * 0.7;
+          }
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          best = cand;
+        }
+      }
+
+      for (const sc of testScales) {
+        placedCapitalPlates.get(sc).push(makeRectAtScale(best, sc));
+      }
+      capitalPlateLayoutById.set(prov.id, {
+        ...best,
+        capLabel,
+        subLabel,
+        compactW,
+        compactH,
+        fullPlateW,
+      });
+    }
+  }
+
   // ── Layer 7: Star Systems & Bot Capital Star Systems ────────────────────
   const starLayer = svgNode("g", { "data-layer": "stars" });
 
   // 7a. Bot Capital Star Systems (指挥母星系)
+  const initCapScale = capitalPlateCounterScale(cam.scale).toFixed(4);
   for (const prov of provList) {
     const cid = capitalNodeId(prov.id);
     const pos = layout.coords.get(cid);
     if (!pos) continue;
     const empPal = empPalById.get(prov.id);
-    const provTasks = tasksByProv.get(prov.id) || [];
     const isFocusedBot = props.focusedBotId === prov.id;
     const safeId = safeSvgId(prov.id);
-    const capMeta = starMetaForNode(cid, groupKey);
+    const plateLayout = capitalPlateLayoutById.get(prov.id);
+    if (!plateLayout) continue;
 
+    const capAssigned = catalog.byProvinceId.get(String(prov.id));
     const g = svgNode("g", {
       transform: `translate(${pos.cx.toFixed(1)}, ${pos.cy.toFixed(1)})`,
       class: `capital-star-hit ${chainDimmed ? "dimmed" : ""} ${isFocusedBot ? "active" : ""}`,
       "data-map-bot-id": prov.id,
       "data-hit-kind": "capital-star",
+      ...(capAssigned ? { "data-star-name": capAssigned.starName, "data-star-realm": capAssigned.realmId } : {}),
     });
     hoveredNodes.hits.set(cid, g);
 
@@ -2244,58 +2690,85 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
 
     g.appendChild(glyph);
 
-    // Stellaris Capital Nameplate (fades smoothly via semantic zoom LOD)
-    const capPlateWrap = svgNode("g", { class: "capital-plate-wrap" });
-    const capTitle = prov.name.length > 9 ? prov.name.slice(0, 8) + "…" : prov.name;
-    const plateW = Math.max(118, Math.min(164, capTitle.length * 11.5 + 48));
-    const plateRect = svgNode("rect", {
-      x: (-plateW / 2).toFixed(1),
-      y: "20",
-      width: plateW.toFixed(1),
-      height: "28",
+    // Stellaris Capital Nameplate (collision-free anchor, counter-scaled across macro/mid/micro; compact 1-line in far views)
+    const capPlateWrap = svgNode("g", {
+      class: `capital-plate-wrap ${plateLayout.dir === "above" ? "is-above" : ""}`,
+      transform: `translate(${plateLayout.ax}, ${plateLayout.ay}) scale(${initCapScale}) translate(${plateLayout.ox}, ${plateLayout.oy})`,
+    });
+    cachedCapitalScalers.push({
+      el: capPlateWrap,
+      ax: plateLayout.ax,
+      ay: plateLayout.ay,
+      ox: plateLayout.ox,
+      oy: plateLayout.oy,
+    });
+    const capPlateInner = svgNode("g", { class: "capital-plate-inner" });
+    const { capLabel, subLabel, compactW, compactH, fullPlateW } = plateLayout;
+
+    const compactRect = svgNode("rect", {
+      x: (-compactW / 2).toFixed(1),
+      y: "0",
+      width: compactW.toFixed(1),
+      height: String(compactH),
+      rx: "3.5",
+      class: "capital-star-plate capital-plate-bg-compact",
+      fill: "rgba(6, 13, 25, 0.94)",
+      stroke: isFocusedBot ? "#ffffff" : empPal.border,
+      "stroke-width": isFocusedBot ? "1.8" : "1.15",
+    });
+    capPlateInner.appendChild(compactRect);
+
+    const fullRect = svgNode("rect", {
+      x: (-fullPlateW / 2).toFixed(1),
+      y: "0",
+      width: fullPlateW.toFixed(1),
+      height: "30",
       rx: "4",
-      class: "capital-star-plate",
-      fill: "rgba(7, 14, 26, 0.88)",
+      class: "capital-star-plate capital-plate-bg-full",
+      fill: "rgba(7, 14, 26, 0.92)",
       stroke: isFocusedBot ? "#ffffff" : empPal.border,
       "stroke-width": isFocusedBot ? "1.8" : "1.1",
     });
-    capPlateWrap.appendChild(plateRect);
+    capPlateInner.appendChild(fullRect);
 
-    capPlateWrap.appendChild(
+    capPlateInner.appendChild(
       svgNode(
         "text",
         {
           x: "0",
-          y: "32.5",
+          y: "15.5",
           "text-anchor": "middle",
+          class: "capital-plate-title",
           fill: "#f1f7ff",
-          "font-size": "11",
+          "font-size": "13",
           "font-weight": "800",
           "letter-spacing": "0.04em",
         },
-        `${capMeta.starName} · ${capTitle}`,
+        capLabel,
       ),
     );
     const plateSub = svgNode(
       "text",
       {
         x: "0",
-        y: "43.5",
+        y: "25.5",
         "text-anchor": "middle",
+        class: "capital-plate-sub",
         fill: empPal.text,
-        "font-size": "8.6",
+        "font-size": "8.8",
         "font-weight": "700",
       },
-      isFocusedBot ? "已选中 · 发号施令中" : `母星 · ${provTasks.length} 星系 · 点击发令`,
+      subLabel,
     );
-    capPlateWrap.appendChild(plateSub);
+    capPlateInner.appendChild(plateSub);
+    capPlateWrap.appendChild(capPlateInner);
     g.appendChild(capPlateWrap);
 
     const capEntry = renderIndex.capitals.get(prov.id);
     if (capEntry) {
       capEntry.hitEl = g;
       capEntry.focusRing = focusRing;
-      capEntry.plateRect = plateRect;
+      capEntry.plateRects = [compactRect, fullRect];
       capEntry.plateSub = plateSub;
     }
     starLayer.appendChild(g);
@@ -2317,9 +2790,12 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     const isUrgent = st === "beacon" || st === "marching";
     const g = svgNode("g", {
       transform: `translate(${pos.cx.toFixed(1)}, ${pos.cy.toFixed(1)})`,
-      class: `star-hit ${dimmed ? "dimmed" : ""} ${isDormant ? "is-dormant" : ""} ${isUrgent ? "is-urgent" : ""}`,
+      class: `star-hit ${dimmed ? "dimmed" : ""} ${isDormant ? "is-dormant" : ""} ${isUrgent ? "is-urgent" : ""} ${st === "marching" ? "is-marching" : ""}`,
       "data-map-task-id": task.id,
       "data-hit-kind": "star-hit",
+      "data-star-name": task.starName,
+      ...(task.realmId ? { "data-star-realm": task.realmId } : {}),
+      ...(task.asterismId ? { "data-star-asterism": task.asterismId } : {}),
     });
     hoveredNodes.hits.set(task.id, g);
     const taskEntry = renderIndex.taskCells.get(task.id);
@@ -2336,9 +2812,12 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     }
 
     // Spectral star glow & core
-    const glowR = st === "camped" || isDormant ? 16 : 26;
+    const glowR = st === "marching" ? 28 : st === "camped" || isDormant ? 16 : 26;
     const glowOp = st === "camped" ? "0.45" : isDormant ? "0.34" : "1";
     glyph.appendChild(svgNode("circle", { r: glowR, fill: `url(#star-glow-${sc.code})`, opacity: glowOp }));
+    if (st === "marching") {
+      glyph.appendChild(svgNode("circle", { r: "22", fill: "rgba(92, 225, 230, 0.14)" }));
+    }
 
     if (st === "camped") {
       glyph.appendChild(
@@ -2368,8 +2847,8 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
         svgNode("circle", {
           r: isRoot ? "5.6" : "4.6",
           fill: sc.body,
-          stroke: st === "failed" ? "#f87171" : jPal.stroke,
-          "stroke-width": "1.45",
+          stroke: st === "failed" ? "#f87171" : st === "marching" ? "var(--star-accent)" : jPal.stroke,
+          "stroke-width": st === "marching" ? "1.8" : "1.45",
         }),
       );
     }
@@ -2405,10 +2884,61 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       badge.appendChild(svgNode("text", { y: "3.4", "text-anchor": "middle", "font-size": "10", "font-weight": "800", fill: "#1a1005" }, "!"));
       glyph.appendChild(badge);
     } else if (st === "marching") {
-      glyph.appendChild(svgNode("circle", { r: "14", fill: "none", stroke: "var(--star-accent)", "stroke-width": "1.5", "stroke-dasharray": "4 3", class: "star-orbit" }));
-      const badge = svgNode("g", { transform: "translate(13 -13)" });
-      badge.appendChild(svgNode("circle", { r: "7.4", fill: "var(--star-accent)", stroke: "#04121a", "stroke-width": "1" }));
-      badge.appendChild(svgNode("text", { y: "3.2", "text-anchor": "middle", "font-size": "9", "font-weight": "800", fill: "#04121a" }, "跃"));
+      // Active assault / conquest lock-on: dual pulsing radar waves + rotating tactical reticle + "攻" emblem
+      glyph.appendChild(
+        svgNode("circle", {
+          r: "16",
+          fill: "none",
+          stroke: "var(--star-accent)",
+          "stroke-width": "2.1",
+          class: "star-marching-ring star-pulse-ring",
+        }),
+      );
+      glyph.appendChild(
+        svgNode("circle", {
+          r: "16",
+          fill: "none",
+          stroke: "var(--star-accent)",
+          "stroke-width": "1.2",
+          class: "star-marching-ring star-pulse-ring",
+          style: "animation-delay:.95s",
+        }),
+      );
+      const reticle = svgNode("g", { class: "star-marching-reticle star-orbit" });
+      reticle.appendChild(
+        svgNode("circle", {
+          r: "14.5",
+          fill: "none",
+          stroke: "var(--star-accent)",
+          "stroke-width": "1.6",
+          "stroke-dasharray": "5 3.5",
+        }),
+      );
+      reticle.appendChild(
+        svgNode("path", {
+          d: "M 0 -18.5 L 0 -12.5 M 0 12.5 L 0 18.5 M -18.5 0 L -12.5 0 M 12.5 0 L 18.5 0",
+          stroke: "var(--star-accent)",
+          "stroke-width": "1.6",
+          "stroke-linecap": "round",
+        }),
+      );
+      glyph.appendChild(reticle);
+      const badge = svgNode("g", { transform: "translate(14 -14)", class: "star-marching-badge" });
+      badge.appendChild(
+        svgNode("circle", {
+          r: "8",
+          fill: "#0284c7",
+          stroke: "#e0f2fe",
+          "stroke-width": "1.4",
+        }),
+      );
+      badge.appendChild(
+        svgNode(
+          "text",
+          { y: "3.2", "text-anchor": "middle", "font-size": "9.2", "font-weight": "800", fill: "#ffffff" },
+          "攻",
+        ),
+      );
       glyph.appendChild(badge);
     } else if (st === "failed") {
       glyph.appendChild(svgNode("circle", { r: "13", fill: "none", stroke: "#ef4444", "stroke-width": "1.4", "stroke-dasharray": "3 2.5" }));
@@ -2481,13 +3011,35 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       ),
     );
 
-    // Progress bar for actively running tasks
+    // Progress bar for actively attacking / deferred tasks
     if (st === "marching") {
-      const pct = task.progressBar ? Math.min(100, Math.max(12, task.progressBar.percent)) : 28;
-      starLabelWrap.appendChild(svgNode("rect", { x: "-30", y: "45", width: "60", height: "3.4", rx: "1.7", fill: "rgba(120,170,220,0.25)" }));
-      const barFillEl = svgNode("rect", { x: "-30", y: "45", width: ((60 * pct) / 100).toFixed(1), height: "3.4", rx: "1.7", fill: "var(--star-accent)" });
-      starLabelWrap.appendChild(barFillEl);
-      if (taskEntry) taskEntry.barFillEl = barFillEl;
+      starLabelWrap.appendChild(
+        svgNode("rect", {
+          x: "-32",
+          y: "45",
+          width: "64",
+          height: "4",
+          rx: "2",
+          class: "star-marching-bar-track",
+          fill: "rgba(92, 225, 230, 0.22)",
+          stroke: "rgba(92, 225, 230, 0.45)",
+          "stroke-width": "0.6",
+        }),
+      );
+      const pct = task.progressBar ? Math.min(100, Math.max(0, task.progressBar.percent)) : 0;
+      if (pct > 0) {
+        const barFillEl = svgNode("rect", {
+          x: "-32",
+          y: "45",
+          width: ((64 * pct) / 100).toFixed(1),
+          height: "4",
+          rx: "2",
+          class: "star-marching-bar-fill",
+          fill: "var(--star-accent)",
+        });
+        starLabelWrap.appendChild(barFillEl);
+        if (taskEntry) taskEntry.barFillEl = barFillEl;
+      }
     }
 
     // Urgent warning brief pill for waiting/approval stars
@@ -2513,26 +3065,36 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
   const initBannerScale = bannerCounterScale(cam.scale).toFixed(4);
   const initJunScale = junLabelCounterScale(cam.scale).toFixed(4);
 
-  // Render wrapped sector labels for ALL junAreas (chains AND single tasks), strictly anchored at (area.cx, area.cy)
-  for (const [jid, area] of junAreas.entries()) {
-    if (!Number.isFinite(area.cx) || !Number.isFinite(area.cy)) continue;
-    const jPal = junColors.get(jid);
-    if (!jPal) continue;
-    const meta = junMetaById.value.get(jid);
-    const title = meta?.title || area.tasks[0]?.fullTitle || "";
-    const st = area.dominantState;
-    const showBadge = area.isChain || ["beacon", "marching", "failed", "sealed", "stopped"].includes(st);
-    const { lines, fontSize } = fitCartographicText(title, area, showBadge);
-    if (!lines.length) continue;
+  // Render wrapped sector labels for ALL junAreas (chains AND single tasks), reusing precomputed specs
+  for (const spec of junLabelSpecs) {
+    const {
+      jid,
+      area,
+      jPal,
+      st,
+      showBadge,
+      lines,
+      fontSize,
+      canRename,
+      lineHeight,
+      firstY,
+      badgeY,
+      badgeText,
+      badgeBg,
+      badgeStroke,
+      badgeColor,
+      bw,
+      bh,
+    } = spec;
 
     const anyMatch = area.tasks.some((t) => matchesFilter(t));
-    const canRename = Boolean(meta?.controllableTask && props.renameChain);
     const isMutedState = st === "sealed" || st === "cancelled" || st === "stopped";
     const textFill = isMutedState ? "#cbd5e1" : jPal.label;
 
+    const isUrgentArea = st === "marching" || st === "beacon";
     const g = svgNode("g", {
       transform: `translate(${area.cx.toFixed(1)}, ${area.cy.toFixed(1)})`,
-      class: `star-jun-label ${!anyMatch ? "dimmed" : ""} ${area.isChain ? "is-chain" : "is-single"}`,
+      class: `star-jun-label ${!anyMatch ? "dimmed" : ""} ${area.isChain ? "is-chain" : "is-single"} ${isUrgentArea ? "is-urgent" : ""}`,
       "data-map-jun-id": jid,
       "data-hit-kind": "jun-label",
       ...(area.chainId ? { "data-map-chain-id": area.chainId } : {}),
@@ -2546,13 +3108,6 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     });
     cachedJunScalers.push({ el: rotG, angleDeg: area.angleDeg || 0 });
     g.appendChild(rotG);
-
-    const lineHeight = fontSize * 1.22;
-    const textBlockH = (lines.length - 1) * lineHeight + fontSize;
-    const badgeGap = 7;
-    const bh = 18;
-    const totalBlockH = showBadge ? textBlockH + badgeGap + bh : textBlockH;
-    const firstY = -totalBlockH / 2 + fontSize * 0.85;
 
     for (let i = 0; i < lines.length; i++) {
       const y = firstY + i * lineHeight;
@@ -2579,46 +3134,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
       );
     }
 
-    const badgeY = showBadge ? totalBlockH / 2 - bh / 2 : textBlockH / 2 + 12;
     if (showBadge) {
-      let badgeText = "";
-      let badgeBg = "rgba(7, 14, 26, 0.86)";
-      let badgeStroke = jPal.stroke;
-      let badgeColor = jPal.label;
-
-      if (area.counts.beacon > 0) {
-        badgeText = area.isChain ? `⚠ ${area.counts.beacon} 待处理 · ${area.counts.total} 星系` : "⚠ 待处理";
-        badgeBg = "#ffb347";
-        badgeStroke = "#fde68a";
-        badgeColor = "#1a1005";
-      } else if (area.counts.marching > 0) {
-        badgeText = area.isChain ? `跃 进行中 · ${area.counts.total} 星系` : "跃 执行中";
-        badgeBg = "rgba(14, 116, 144, 0.9)";
-        badgeStroke = "#5ce1e6";
-        badgeColor = "#ecfeff";
-      } else if (st === "failed") {
-        badgeText = area.isChain ? `! 受挫 · ${area.counts.total} 星系` : "! 受挫";
-        badgeBg = "#dc2626";
-        badgeStroke = "#fca5a5";
-        badgeColor = "#ffffff";
-      } else if (st === "sealed") {
-        badgeText = area.isChain ? `封存 · ${area.counts.total} 星系` : "已封存";
-        badgeBg = "rgba(30, 41, 59, 0.9)";
-        badgeStroke = "#64748b";
-        badgeColor = "#cbd5e1";
-      } else if (st === "stopped") {
-        badgeText = area.isChain ? `已停止 · ${area.counts.total} 星系` : "已停止";
-        badgeBg = "rgba(30, 41, 59, 0.88)";
-        badgeStroke = "#64748b";
-        badgeColor = "#cbd5e1";
-      } else if (area.isChain) {
-        badgeText =
-          area.counts.captured > 0 && area.counts.captured < area.counts.total
-            ? `${area.counts.captured}/${area.counts.total} 星系`
-            : `${area.counts.total} 星系`;
-      }
-
-      const bw = Math.max(50, Math.ceil(measureVisualUnits(badgeText) * 9.8 + 18));
       const badgeG = svgNode("g", { transform: `translate(0, ${badgeY.toFixed(1)})`, class: "star-jun-meta-pill" });
       badgeG.appendChild(
         svgNode("rect", {
@@ -2697,6 +3213,10 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
     cachedBannerScalers.push({ el: scaler, ox, oy });
 
     const empireTitle = prov.name.endsWith("星域") ? prov.name : `${prov.name}星域`;
+    const capAssigned = catalog.byProvinceId.get(String(prov.id));
+    const empireSub = capAssigned?.realmName
+      ? `${capAssigned.realmName} · ${provTasks.length} 星系`
+      : `EMPIRE · ${provTasks.length} 星系`;
     scaler.appendChild(
       svgNode(
         "text",
@@ -2726,7 +3246,7 @@ function renderWorld({ refit = false, reveal = false, gained = new Set() } = {})
           "letter-spacing": "0.22em",
           class: "star-map-text",
         },
-        `EMPIRE · ${provTasks.length} 星系`,
+        empireSub,
       ),
     );
     g.appendChild(scaler);
@@ -3591,6 +4111,7 @@ onBeforeUnmount(() => {
         <span class="star-legend-item"><i class="lg-line"></i>帝国疆域</span>
         <span class="star-legend-item"><i class="lg-line thin"></i>超空间航道</span>
         <span class="star-legend-item"><i class="lg-line dash"></i>跨星域委派</span>
+        <span class="star-legend-item"><i class="star-dot info"></i>进攻中</span>
         <span class="star-legend-item"><i class="star-dot warn"></i>待处理</span>
         <button v-if="totalEndedHidden" type="button" class="star-legend-link" @click="emit('open-search')">
           另有 {{ totalEndedHidden }} 星系已归档
@@ -4090,6 +4611,7 @@ onBeforeUnmount(() => {
   background: #060d18;
   color: var(--star-text);
   font-size: 12px;
+  transition: none;
 }
 .rename-row input::placeholder {
   color: var(--star-muted);
@@ -4603,8 +5125,7 @@ onBeforeUnmount(() => {
   .star-stage[data-zoom-lod="overview"] :deep(.star-lane),
   .star-stage[data-zoom-lod="overview"] :deep(.star-fog-probe),
   .star-stage[data-zoom-lod="overview"] :deep(.star-hit),
-  .star-stage[data-zoom-lod="overview"] :deep(.star-label-wrap),
-  .star-stage[data-zoom-lod="overview"] :deep(.capital-plate-wrap) {
+  .star-stage[data-zoom-lod="overview"] :deep(.star-label-wrap) {
     transition: opacity 0.2s ease, visibility 0s linear 0.2s;
   }
 }
@@ -4619,14 +5140,13 @@ onBeforeUnmount(() => {
 .star-stage[data-zoom-lod="overview"] :deep(.star-lane),
 .star-stage[data-zoom-lod="overview"] :deep(.star-fog-probe),
 .star-stage[data-zoom-lod="overview"] :deep(.star-hit),
-.star-stage[data-zoom-lod="overview"] :deep(.star-label-wrap),
-.star-stage[data-zoom-lod="overview"] :deep(.capital-plate-wrap) {
+.star-stage[data-zoom-lod="overview"] :deep(.star-label-wrap) {
   opacity: 0 !important;
   visibility: hidden;
   pointer-events: none;
 }
 
-/* Macro LOD (zoomed far out): Empire watermarks, chain headers & outer sky constellations frame the galaxy cleanly */
+/* Macro LOD (zoomed far out): Empire watermarks, chain headers, compact capital nameplates & outer sky constellations frame the galaxy cleanly */
 .star-stage[data-star-lod="macro"] :deep(.empire-watermark) {
   opacity: 1;
 }
@@ -4638,6 +5158,17 @@ onBeforeUnmount(() => {
 }
 .star-stage[data-star-lod="macro"] :deep(.star-jun-label.is-single) {
   opacity: 0.42;
+}
+.star-stage[data-star-lod="macro"] :deep(.star-jun-label.is-single.is-urgent:not(.dimmed)) {
+  opacity: 0.96;
+}
+.star-stage[data-star-lod="macro"] :deep(.capital-plate-wrap) {
+  opacity: 0.94;
+  pointer-events: auto;
+}
+.star-stage[data-star-lod="macro"] :deep(.capital-plate-bg-full),
+.star-stage[data-star-lod="macro"] :deep(.capital-plate-sub) {
+  display: none;
 }
 .star-stage[data-star-lod="macro"] :deep(.capital-star-hit .star-glyph) {
   opacity: 0.95;
@@ -4661,12 +5192,20 @@ onBeforeUnmount(() => {
   opacity: 0.38;
 }
 
-/* Mid LOD (default overview): Clean wrapped sector titles inside polygons + crisp empires + delicate background constellations */
+/* Mid LOD (default overview): Clean wrapped sector titles inside polygons + crisp compact capital nameplates + empires + delicate background constellations */
 .star-stage[data-star-lod="mid"] :deep(.empire-watermark) {
   opacity: 0.92;
 }
 .star-stage[data-star-lod="mid"] :deep(.star-jun-label) {
   opacity: 1;
+}
+.star-stage[data-star-lod="mid"] :deep(.capital-plate-wrap) {
+  opacity: 0.98;
+  pointer-events: auto;
+}
+.star-stage[data-star-lod="mid"] :deep(.capital-plate-bg-full),
+.star-stage[data-star-lod="mid"] :deep(.capital-plate-sub) {
+  display: none;
 }
 .star-stage[data-star-lod="mid"] :deep(.capital-star-hit .star-glyph) {
   opacity: 0.95;
@@ -4690,11 +5229,21 @@ onBeforeUnmount(() => {
   opacity: 0.48;
 }
 
-/* Micro LOD (zoomed in / detail): Star systems, #seq badges, hyperlanes, routes, subtle route tags & capital plates reveal cleanly */
+/* Micro LOD (zoomed in / detail): Star systems, #seq badges, hyperlanes, routes, subtle route tags & full 2-line capital plates reveal cleanly */
 .star-stage[data-star-lod="micro"] :deep(.star-jun-label) {
   opacity: 0 !important;
   visibility: hidden;
   pointer-events: none;
+}
+.star-stage[data-star-lod="micro"] :deep(.capital-plate-bg-compact) {
+  display: none;
+}
+.star-stage[data-star-lod="micro"] :deep(.capital-plate-title) {
+  font-size: 11.4px;
+  transform: translateY(-1.2px);
+}
+.star-stage[data-star-lod="micro"] :deep(.capital-plate-wrap.is-above .capital-plate-inner) {
+  transform: translateY(-7px);
 }
 .star-stage[data-star-lod="micro"] :deep([data-layer="routes"]),
 .star-stage[data-star-lod="micro"] :deep([data-layer="hyperlanes"]),
@@ -4764,6 +5313,13 @@ onBeforeUnmount(() => {
     stroke-dasharray: 9 6;
     animation: sm-flow 1.3s steps(24, end) infinite;
   }
+  .star-stage :deep(.star-route.active.attack) {
+    stroke-width: 2.5;
+    animation-duration: 1.15s;
+  }
+  .star-stage :deep(.star-marching-frontier) {
+    animation: sm-frontier-march 1.4s steps(20, end) infinite;
+  }
   .star-stage :deep(.star-route.relay) {
     stroke-dasharray: 7 5;
     stroke-width: 2.1;
@@ -4825,6 +5381,10 @@ onBeforeUnmount(() => {
 
 @keyframes sm-flow {
   from { stroke-dashoffset: 30; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes sm-frontier-march {
+  from { stroke-dashoffset: 24; }
   to { stroke-dashoffset: 0; }
 }
 @keyframes sm-ring {

@@ -7,6 +7,7 @@ import {
   ArgumentError, BROWSER_TOOLS, CHROME_TOOL_DEFINITIONS, STANDALONE_TOOLS, checkArgs, employeeTools, toInternal, vaultTools, type ToolContext,
 } from "../server/core/public-tools";
 import { EMPLOYEE_DECISION_RULES, EMPLOYEE_TASK_RULES } from "../server/core/prompt";
+import { MEMORY_CLAIM_MAX } from "../server/core/memory";
 
 const all = (ctx: ToolContext) => [...employeeTools(ctx), ...vaultTools(ctx), ...CHROME_TOOL_DEFINITIONS];
 const schemaOf = (name: string, ctx: ToolContext) => {
@@ -68,6 +69,9 @@ test("every public tool maps onto the unchanged internal executor arguments", ()
     ["employee_status", { taskId: "t1" }, { action: "list", id: "t1" }],
     ["employee_status", { dedupeKey: "tapd:1", status: "active" }, { action: "list", key: "tapd:1", status: "active" }],
     ["employee_status", { status: "all" }, { action: "list" }],
+    ["employee_task_inspect", { taskId: "t1" }, { action: "inspect", id: "t1" }, chat],
+    ["employee_task_inspect", { taskId: "t1", section: "search", query: "timeout" }, { action: "inspect", id: "t1", section: "search", query: "timeout" }, chat],
+    ["employee_task_inspect", { taskId: "t1", section: "phases", phaseSession: "ps-1", phaseView: "evidence", offset: 0, limit: 2000 }, { action: "inspect", id: "t1", section: "phases", phaseSession: "ps-1", phaseView: "evidence", offset: 0, limit: 2000 }, task],
     ["employee_task_create", { instructions: "x", title: "明确标题", profile: "编码" }, { action: "add", kind: "todo", text: "x", title: "明确标题", profile: "编码" }],
     ["employee_task_create", { instructions: "x", chainTitle: "统一需求名" }, { action: "add", kind: "todo", text: "x", chainTitle: "统一需求名" }],
     ["employee_task_manage", { taskId: "t1", request: { command: "update", instructions: "new", title: "更新标题", profile: "轻量化", delayMinutes: 5 } }, { action: "update", id: "t1", text: "new", title: "更新标题", profile: "轻量化", nextCheckInMinutes: 5 }],
@@ -175,11 +179,11 @@ test("visible tools and branches follow session, scene and permission like the o
   assert(!commands({ kind: "normal" }, "employee_task_manage").includes("resume"), "resume/answer/stop are chat-only");
   assert(commands(chat, "employee_task_manage").includes("stop"));
   assert(names(chat).includes("memory_propose"), "owner chat exposes memory_propose");
-  assert.deepEqual(names({ kind: "chat", member: true }), ["employee_status", "employee_task_create", "employee_task_manage", "vault_get", "vault_list"]);
+  assert.deepEqual(names({ kind: "chat", member: true }), ["employee_status", "employee_task_create", "employee_task_inspect", "employee_task_manage", "vault_get", "vault_list"]);
   assert(!names({ kind: "chat", member: true }).includes("memory_propose"), "group guest has no memory tools");
   assert(!/update|set_instructions|set_profile|reschedule|cancel/.test(commands({ kind: "chat", member: true }, "employee_task_manage")));
   const main = names({ kind: "task" });
-  assert.deepEqual(main, ["employee_status", "employee_task_create", "memory_manage", "memory_propose", "memory_search", "task_ask_user", "task_complete", "task_progress", "task_request_approval", "task_reschedule", "task_wait", "vault_get", "vault_list"]);
+  assert.deepEqual(main, ["employee_status", "employee_task_create", "employee_task_inspect", "memory_manage", "memory_propose", "memory_search", "task_ask_user", "task_complete", "task_progress", "task_request_approval", "task_reschedule", "task_wait", "vault_get", "vault_list"]);
   const computer = names({ kind: "task", computer: true });
   assert(!computer.includes("task_relay_computer") && !computer.includes("task_complete") && !main.includes("task_relay_computer"));
   assert(!main.includes("employee_duty_create") && !main.includes("employee_duty_manage"));
@@ -256,7 +260,7 @@ test("dispatch and status descriptions steer away from copied tool names and red
   assert.match(create.description, /不必先查重/);
   assert.match((create.parameters as any).properties.dedupeKey.description, /重做已完成的事时用新 key/);
   assert.match(status.description, /自动去重/);
-  assert.deepEqual(Object.keys((status.parameters as any).properties), ["taskId", "dedupeKey", "status", "memoryQuery"]);
+  assert.deepEqual(Object.keys((status.parameters as any).properties), ["taskId", "templateId", "includeSilent", "dedupeKey", "status", "memoryQuery"]);
 });
 
 test("memory prompt: tool-list gate and owner remember-now rule", async () => {
@@ -298,4 +302,38 @@ test("task_wait vs task_ask_user guidance stays generic and prefers scheduled sl
   assert.match(askDesc, /task_wait 自动休眠并定时复查/);
   assert.match(askDesc, /不要仅因接口回执不含下游通知送达或已读证明/);
   assert(!/TAPD|notify=1/i.test(askDesc));
+});
+
+test("memory_propose uses MEMORY_CLAIM_MAX=300, vault_get exposes delivery='file', and task_wait/outlineReview schemas include clarified guidance", () => {
+  assert.equal(MEMORY_CLAIM_MAX, 300);
+  const claim236 = "后端解析 BigQuery 取数结果中的数字字段（如 revenue、appannie_revenue）时，空字符串/缺失应容错为 0 并记日志继续返回，禁止 ParseFloat 失败直接 return err 导致整页 500。intelligence-backend services/intelligence_market_detail_insights_service.go 已按此修复（version/261211/warningfix cc9568324）。";
+  assert.equal(map("memory_propose", { claim: claim236 }, chat).args.claim, claim236);
+  assert.equal(map("memory_propose", { claim: "x".repeat(MEMORY_CLAIM_MAX) }, chat).args.claim.length, MEMORY_CLAIM_MAX);
+  assert.throws(
+    () => map("memory_propose", { claim: "x".repeat(MEMORY_CLAIM_MAX + 1) }, chat),
+    new RegExp(`最多 ${MEMORY_CLAIM_MAX} 个字符，收到 ${MEMORY_CLAIM_MAX + 1}`),
+  );
+
+  assert.deepEqual(
+    map("vault_get", { credentialId: "v1", purpose: "run cli", delivery: "file" }, task).args,
+    { action: "vault_get", id: "v1", text: "run cli", delivery: "file" },
+  );
+  assert.throws(() => map("vault_get", { credentialId: "v1", purpose: "run cli", delivery: "raw" }, task), /delivery/);
+
+  const taskByName = Object.fromEntries(employeeTools(task).map((t) => [t.name, t]));
+  assert.match(taskByName.task_wait.description, /定时重复任务.*直接结束本轮/);
+  const reviewDesc = (taskByName.task_complete.parameters as any).properties.outlineReview.description;
+  assert.match(reviewDesc, /二选一填写 changedStep 或 requirement/);
+
+  // Option B: recurring template vs child run schemas
+  assert.deepEqual(
+    map("employee_status", { templateId: "tpl-1", includeSilent: true }, chat).args,
+    { action: "list", templateId: "tpl-1", includeSilent: true },
+  );
+  const chatByName = Object.fromEntries(employeeTools(chat).map((t) => [t.name, t]));
+  assert.match(chatByName.employee_status.description, /templateId/);
+  assert.match(chatByName.employee_task_inspect.description, /定时模板/);
+  assert.match(chatByName.employee_task_create.description, /定时模板/);
+  assert.match(chatByName.employee_task_manage.description, /对定时模板调用/);
+  assert.match(taskByName.task_reschedule.description, /不改动模板周期/);
 });

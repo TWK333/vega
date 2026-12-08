@@ -21,6 +21,7 @@ export type WorkspaceEmployeeTaskInfo = {
   title?: string;
   text?: string;
   workspaceId?: string;
+  scheduleTemplateId?: string;
 };
 
 export type WorkspaceEmployeeInfo = {
@@ -423,7 +424,10 @@ async function buildShortcuts(ctx: WorkspaceContext) {
     for (const task of emp.tasks || []) {
       const wsId = task.workspaceId || task.id;
       const label = compactTaskLabel(task);
-      if (wsId && label) labelByPath.set(`${rel}/chains/${wsId}`, label);
+      const pathKey = `${rel}/chains/${wsId}`;
+      // Schedule child runs share the template's workspaceId; never let child run titles overwrite the template label.
+      if (task.scheduleTemplateId && labelByPath.has(pathKey)) continue;
+      if (wsId && label) labelByPath.set(pathKey, label);
     }
     if (exists) {
       shortcuts.push({ id: emp.id, name: emp.name, path: rel, kind: "employee" });

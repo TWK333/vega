@@ -1,0 +1,759 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { Store } from "../server/core/store";
+import { Vault } from "../server/core/vault";
+import { Employee, isScheduleTemplate, SCHEDULE_SILENT_RUN_RETENTION } from "../server/core/employee";
+import { TASK_BRIEF_KIND, loadTaskBrief, templateBriefKey, upsertTaskBriefNote } from "../server/core/phase-context";
+import { projectScheduleDay } from "../shared/schedule-calendar";
+import { beijingTimestamp } from "../shared/time";
+
+function parseHandoffPayload(prompt: string): any {
+  const marker = "[定时任务上轮交接]";
+  const idx = prompt.indexOf(marker);
+  assert.ok(idx >= 0, "prompt should contain [定时任务上轮交接]");
+  const afterHeader = prompt.indexOf("\n", idx);
+  assert.ok(afterHeader >= 0, "handoff header should end with newline");
+  const jsonStart = afterHeader + 1;
+  const jsonEnd = prompt.indexOf("\n", jsonStart);
+  const raw = (jsonEnd >= 0 ? prompt.slice(jsonStart, jsonEnd) : prompt.slice(jsonStart)).trim();
+  return JSON.parse(raw);
+}
+
+const MINUTE = 60_000;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function until(pred: () => boolean) {
+  for (let i = 0; i < 120 && !pred(); i++) await sleep(10);
+  assert.equal(pred(), true);
+}
+
+function gate() {
+  let release = () => {};
+  const promise = new Promise<void>((r) => { release = r; });
+  return { promise, release };
+}
+
+async function makeHarness() {
+  const store = await Store.open(":memory:");
+  const prompts: string[] = [];
+  const cancelled: string[] = [];
+  const sessions: string[] = [];
+  const taskIds: string[] = [];
+  const employee = new Employee(store, new Vault(store), {
+    run: async (session, prompt) => {
+      sessions.push(session);
+      prompts.push(prompt);
+      const s = await store.session(session);
+      if (s.taskId) taskIds.push(s.taskId);
+    },
+    cancel: (session) => { cancelled.push(session); },
+    isRunning: () => false,
+    emit: () => {},
+    config: () => ({
+      scenes: { lightweight: ["p/m"], coding: ["p/m"], computer: ["p/m"] },
+      model: "p/m",
+      scheduler: { globalSlots: 4, perEmployeeSlots: 4 },
+    }),
+  });
+  employee.wake = () => {};
+  return {
+    store,
+    employee,
+    prompts,
+    cancelled,
+    sessions,
+    taskIds,
+    async finish() {
+      for (let i = 0; i < 80 && employee.busy.size; i++) await sleep(10);
+      employee.close();
+      await store.close();
+    },
+  };
+}
+
+test("Option B lifecycle: fresh workSession per run, shared workspace, O(1) handoff, templateBrief seeding, silent vs delivered, and memory corroboration dedupe", async () => {
+  const box = await makeHarness();
+  try {
+    const chat = await box.employee.chat("owner");
+    const now = beijingTimestamp(2026, 11, 8, 9, 0);
+
+    // Seed an unverified model-authored memory that will be recalled on recurring runs
+    await box.employee.update((s) => {
+      s.ownerId = "owner";
+      s.memories = [
+        {
+          id: "mem-patrol",
+          kind: "procedure",
+          claim: "巡检脚本输出 alert-state.json 字典格式",
+          scope: "global",
+          scene: "any",
+          status: "active",
+          byUser: false,
+          source: "model",
+          createdAt: now - 1000,
+          updatedAt: now - 1000,
+          usefulness: 1,
+          usedCount: 0,
+        },
+      ];
+    });
+
+    const created = await box.employee.createSchedule(
+      {
+        title: "每小时告警巡检",
+        text: "检查 alert-state.json 与线上服务告警状态",
+        repeat: { kind: "interval", everyMinutes: 60 },
+      },
+      { name: "owner" },
+      now,
+    );
+    const tplId = created.id;
+
+    // Seed template rolling task_brief notes (should copy notes ONLY, never phases)
+    await upsertTaskBriefNote(box.store, templateBriefKey(tplId), {
+      key: "state-schema",
+      title: "状态文件结构",
+      content: "alert-state.json 为 { alertId: { lastSentAt } } 字典对象",
+    });
+
+    let runNum = 0;
+    box.employee.runtime.run = async (session, prompt) => {
+      runNum++;
+      box.sessions.push(session);
+      box.prompts.push(prompt);
+      const s = await box.store.session(session);
+      const childId = s.taskId!;
+      box.taskIds.push(childId);
+      // Deliver on runs 1, 3, 4; stay silent on run 2
+      if (runNum !== 2) {
+        await box.employee.execute(childId, {
+          action: "complete",
+          deliverableRef: [],
+          text: `第 ${runNum} 次巡检发现异常并处理完毕`,
+          summary: `第 ${runNum} 次巡检异常已处理`,
+        });
+      }
+    };
+
+    let due = created.schedule!.dueAt;
+    for (let i = 1; i <= 4; i++) {
+      await box.employee.tick(due);
+      await until(() => box.sessions.length === i && box.employee.busy.size === 0);
+      const tpl = (await box.employee.findTask(tplId))!;
+      due = tpl.schedule!.dueAt;
+    }
+
+    // 1. Distinct fresh workSession per run, zero shared chainId, identical workspace cwd
+    assert.equal(new Set(box.sessions).size, 4);
+    assert.equal(new Set(box.taskIds).size, 4);
+    const tpl = (await box.employee.findTask(tplId))!;
+    assert.equal(isScheduleTemplate(tpl), true);
+    assert.equal(tpl.status, "deferred");
+    assert.equal(tpl.scheduleStats?.totalRuns, 4);
+    assert.equal(tpl.scheduleStats?.deliveredRuns, 3);
+    assert.equal(tpl.scheduleStats?.silentRuns, 1);
+    assert.equal(tpl.scheduleStats?.failedRuns, 0);
+    assert.equal(tpl.scheduleStats?.activeRunId, undefined);
+    assert.equal(tpl.scheduleStats?.latestDeliveredRunId, box.taskIds[3]);
+
+    // 2. Child #2 was silent -> NO chat delivery bubble for run #2 (only 3 deliveries total)
+    const child2 = (await box.employee.findTask(box.taskIds[1]))!;
+    assert.equal(child2.status, "done");
+    assert.equal(child2.silent, true);
+    assert.equal(child2.delivered, false);
+    assert.equal(child2.cwd, tpl.cwd);
+    assert.equal(child2.chainId, undefined);
+    const deliveries = (await box.store.messages(chat.id)).filter((m) => m.delivery);
+    assert.equal(deliveries.length, 3);
+    assert.deepEqual(
+      deliveries.map((m) => m.tasks?.[0]?.id),
+      [box.taskIds[0], box.taskIds[2], box.taskIds[3]],
+    );
+
+    // 3. O(1) handoff prompt on child #2 & #3 carries accurate lastRun and lastDeliveredRun
+    const handoff2 = parseHandoffPayload(box.prompts[1]);
+    assert.equal(handoff2.runSeq, 2);
+    assert.equal(handoff2.lastRun?.id, box.taskIds[0]);
+    assert.equal(handoff2.lastRun?.runSeq, 1);
+    assert.equal(handoff2.lastRun?.silent, false);
+    assert.match(handoff2.lastRun?.summary || "", /第 1 次巡检异常已处理/);
+    assert.match(handoff2.lastRun?.inspectHint || "", new RegExp(box.taskIds[0]));
+    assert.equal(handoff2.lastDeliveredRun, undefined, "do not duplicate identical delivered run when it is already lastRun");
+
+    const handoff3 = parseHandoffPayload(box.prompts[2]);
+    assert.equal(handoff3.runSeq, 3);
+    assert.equal(handoff3.lastRun?.id, box.taskIds[1]);
+    assert.equal(handoff3.lastRun?.runSeq, 2);
+    assert.equal(handoff3.lastRun?.silent, true);
+    assert.ok(handoff3.lastRun?.summary, "silent run #2 summary must be present in run #3 lastRun");
+    assert.equal(handoff3.lastDeliveredRun?.id, box.taskIds[0]);
+    assert.match(handoff3.lastDeliveredRun?.summary || "", /第 1 次巡检异常已处理/);
+    assert.match(handoff3.lastDeliveredRun?.inspectHint || "", new RegExp(box.taskIds[0]));
+
+    // 4. Child session task_brief was seeded with template notes and empty phases
+    const brief1 = await loadTaskBrief(box.store, box.sessions[0]);
+    assert.equal(brief1.notes.length, 1);
+    assert.equal(brief1.notes[0].key, "state-schema");
+    assert.equal(brief1.phases.length, 0);
+
+    // 5. Memory corroboration deduped under templateId (never self-corroborated across 3 delivered runs)
+    const state = await box.employee.state();
+    const mem = (state.memories as any[]).find((m) => m.id === "mem-patrol");
+    assert.ok(mem);
+    assert.deepEqual(mem.stats?.corroboratedTaskIds || [], [tplId]);
+    assert.notEqual(mem.provenance?.verifiedBy, "corroborated");
+
+    // 6. Store pagination & top-level list exclusion
+    const pageDefault = await box.employee.statePage({ finishedLimit: 50 });
+    assert.equal(pageDefault.state.tasks.length, 1, "ended child runs excluded from default top-level page");
+    assert.equal(pageDefault.state.tasks[0].id, tplId);
+    assert.equal(pageDefault.totalFinishedTasks, 0);
+
+    const pageAll = await box.employee.statePage({ finishedLimit: 50, excludeScheduleChildren: false });
+    assert.equal(pageAll.state.tasks.length, 5);
+    assert.equal(pageAll.totalFinishedTasks, 4);
+
+    // 7. Employee.scheduleRuns filters & beforeSeq cursor pagination
+    const notable = await box.employee.scheduleRuns(tplId, { filter: "notable", limit: 2 });
+    assert.equal(notable.runs.length, 2);
+    assert.deepEqual(notable.runs.map((r) => r.runSeq), [4, 3]);
+    assert.equal(notable.hasMore, true);
+    assert.equal(notable.nextBeforeSeq, 3);
+    const notablePage2 = await box.employee.scheduleRuns(tplId, { filter: "notable", limit: 2, beforeSeq: notable.nextBeforeSeq });
+    assert.deepEqual(notablePage2.runs.map((r) => r.runSeq), [1]);
+    assert.equal(notablePage2.hasMore, false);
+
+    const silentOnly = await box.employee.scheduleRuns(tplId, { filter: "silent", limit: 10 });
+    assert.deepEqual(silentOnly.runs.map((r) => r.runSeq), [2]);
+
+    // 8. taskDetail & taskStatusMap
+    const detail = await box.employee.taskDetail(box.taskIds[0]);
+    assert.equal(detail?.id, box.taskIds[0]);
+    assert.equal(detail?.templateTitle, "每小时告警巡检");
+    const statusMap = await box.employee.taskStatusMap([tplId, box.taskIds[0], box.taskIds[1], "missing-id"]);
+    assert.deepEqual(statusMap, {
+      [tplId]: "deferred",
+      [box.taskIds[0]]: "done",
+      [box.taskIds[1]]: "done",
+    });
+  } finally {
+    await box.finish();
+  }
+});
+
+test("Option B counts avoid double-counting armed template + active child, and child failure keeps template armed", async () => {
+  const box = await makeHarness();
+  const hold = gate();
+  try {
+    const now = beijingTimestamp(2026, 11, 8, 10, 0);
+    const created = await box.employee.createSchedule(
+      { title: "定时检查", text: "巡检服务", repeat: { kind: "interval", everyMinutes: 10 } },
+      { name: "owner" },
+      now,
+    );
+    const tplId = created.id;
+
+    // Idle template: waitingTasks=1, runningTasks=0, activeTasks=1
+    let counts = await box.store.employeeTaskCounts(box.employee.employeeId);
+    assert.equal(counts.activeTasks, 1);
+    assert.equal(counts.waitingTasks, 1);
+    assert.equal(counts.runningTasks, 0);
+
+    let call = 0;
+    box.employee.runtime.run = async (session) => {
+      call++;
+      const s = await box.store.session(session);
+      if (call === 1) {
+        await hold.promise;
+        // Force failure on run #1 via non-recoverable exception after raising attempts
+        await box.employee.updateTask(s.taskId!, (t) => { t.recovery = { attempts: 10, reason: "test" }; });
+        throw new Error("simulated permanent error");
+      }
+      await box.employee.execute(s.taskId!, {
+        action: "complete",
+        deliverableRef: [],
+        text: "第 2 次恢复正常",
+        summary: "第 2 次恢复正常",
+      });
+    };
+
+    const due1 = created.schedule!.dueAt;
+    await box.employee.tick(due1);
+    await until(() => call === 1);
+
+    // While child #1 is running: template has has_active_child=1 so waitingTasks=0, runningTasks=1, activeTasks=1!
+    counts = await box.store.employeeTaskCounts(box.employee.employeeId);
+    const batchCounts = (await box.store.employeeTaskCountsByEmployees([box.employee.employeeId])).get(box.employee.employeeId)!;
+    assert.equal(counts.activeTasks, 1, "must not double-count template + active child");
+    assert.equal(counts.runningTasks, 1);
+    assert.equal(counts.waitingTasks, 0);
+    assert.deepEqual(batchCounts, counts);
+
+    // Trigger a missed tick while child #1 runs to verify failure clears queuedFire (no failure retry storm)
+    const due2 = (await box.employee.findTask(tplId))!.schedule!.dueAt;
+    await box.employee.tick(due2);
+    assert.ok((await box.employee.findTask(tplId))?.schedule?.queuedFire);
+
+    hold.release();
+    await until(() => box.employee.busy.size === 0);
+
+    const tplAfterFail = (await box.employee.findTask(tplId))!;
+    assert.equal(tplAfterFail.status, "deferred", "child failure must NOT stop the recurring template");
+    assert.equal(tplAfterFail.schedule?.queuedFire, undefined, "entering waiting/failure clears queuedFire to avoid retry storm");
+    // Child #1 reached recovery cap (waiting); stopping it clears activeRunId and increments failedRuns while template stays armed
+    const child1 = (await box.employee.state()).tasks.find((t) => t.scheduleTemplateId === tplId && t.runSeq === 1)!;
+    if (child1.status === "waiting") {
+      assert.equal(tplAfterFail.scheduleStats?.activeRunStatus, "waiting");
+      await box.employee.control({ action: "stop", id: child1.id });
+    }
+    const tplReady = (await box.employee.findTask(tplId))!;
+    assert.equal(tplReady.scheduleStats?.activeRunId, undefined);
+    assert.equal(tplReady.scheduleStats?.failedRuns, 1);
+    assert.equal(tplReady.status, "deferred");
+
+    // Next scheduled tick succeeds cleanly in a fresh session
+    await box.employee.tick(tplReady.schedule!.dueAt);
+    await until(() => call === 2 && box.employee.busy.size === 0);
+    const tplFinal = (await box.employee.findTask(tplId))!;
+    assert.equal(tplFinal.scheduleStats?.deliveredRuns, 1);
+    assert.equal(tplFinal.scheduleStats?.failedRuns, 1);
+    counts = await box.store.employeeTaskCounts(box.employee.employeeId);
+    assert.equal(counts.activeTasks, 1);
+    assert.equal(counts.waitingTasks, 1);
+    assert.equal(counts.runningTasks, 0);
+  } finally {
+    hold.release();
+    await box.finish();
+  }
+});
+
+test("Option B control semantics: template stop cascades, child stop preserves template, resume(text) persists supplements & steers active child, answer auto-forwards", async () => {
+  const box = await makeHarness();
+  let hold = gate();
+  try {
+    const now = beijingTimestamp(2026, 11, 8, 11, 0);
+    const created = await box.employee.createSchedule(
+      { title: "告警值守", text: "巡检集群", repeat: { kind: "interval", everyMinutes: 30 } },
+      { name: "owner" },
+      now,
+    );
+    const tplId = created.id;
+
+    let started = 0;
+    box.employee.runtime.run = async (session, prompt) => {
+      started++;
+      box.prompts.push(prompt);
+      const s = await box.store.session(session);
+      box.taskIds.push(s.taskId!);
+      await hold.promise;
+    };
+
+    // 1. Start child #1 and stop ONLY child #1 -> template remains deferred!
+    await box.employee.tick(created.schedule!.dueAt);
+    await until(() => started === 1);
+    const child1Id = box.taskIds[0];
+    const stopChild = await box.employee.control({ action: "stop", id: child1Id });
+    assert.match(stopChild.next || "", /周期定时模板/);
+    hold.release();
+    await until(() => box.employee.busy.size === 0);
+    assert.equal((await box.employee.findTask(child1Id))?.status, "stopped");
+    assert.equal((await box.employee.findTask(tplId))?.status, "deferred");
+
+    // 2. Start child #2, supplement template via resume(text) -> persisted on template AND forwarded to child #2!
+    hold = gate();
+    const due2 = (await box.employee.findTask(tplId))!.schedule!.dueAt;
+    await box.employee.tick(due2);
+    await until(() => started === 2);
+    const child2Id = box.taskIds[1];
+    const supRes = await box.employee.control({ action: "resume", id: tplId, text: "同时检查 Redis 内存占用" });
+    assert.equal(supRes.ok, true);
+    assert.equal(supRes.templateId, tplId);
+    assert.equal(supRes.activeRunId, child2Id);
+    assert.deepEqual((await box.employee.findTask(tplId))?.scheduleSupplements, ["同时检查 Redis 内存占用"]);
+    assert.match((await box.employee.findTask(child2Id))?.answer || "", /同时检查 Redis 内存占用/);
+
+    // 3. Stop TEMPLATE -> cascades stop to active child #2 AND pauses template!
+    await box.employee.control({ action: "stop", id: tplId });
+    hold.release();
+    await until(() => box.employee.busy.size === 0);
+    assert.equal((await box.employee.findTask(tplId))?.status, "stopped");
+    assert.equal((await box.employee.findTask(child2Id))?.status, "stopped");
+
+    // 4. Resume stopped template (no text) -> re-arms to deferred (never queued)
+    await box.employee.control({ action: "resume", id: tplId });
+    const rearmed = (await box.employee.findTask(tplId))!;
+    assert.equal(rearmed.status, "deferred");
+    assert.ok((rearmed.nextCheckAt || 0) > Date.now());
+
+    // 5. Child #3 enters waiting -> answering template auto-forwards to waiting child #3!
+    box.employee.runtime.run = async (session, prompt) => {
+      started++;
+      box.prompts.push(prompt);
+      const s = await box.store.session(session);
+      box.taskIds.push(s.taskId!);
+      if (started === 3) {
+        await box.employee.execute(s.taskId!, { action: "help", text: "请确认是否重启节点 A？" });
+      } else {
+        await box.employee.execute(s.taskId!, { action: "complete", deliverableRef: [], text: "已按答复完成", summary: "已按答复完成" });
+      }
+    };
+    await box.employee.tick(rearmed.schedule!.dueAt);
+    await until(() => started === 3 && box.employee.busy.size === 0);
+    const child3Id = box.taskIds[2];
+    assert.equal((await box.employee.findTask(child3Id))?.status, "waiting");
+    assert.match(box.prompts[2], /同时检查 Redis 内存占用/, "child #3 inherits template standing supplement");
+
+    await box.employee.control({ action: "answer", id: tplId, text: "确认重启" });
+    const child3Queued = (await box.employee.findTask(child3Id))!;
+    assert.equal(child3Queued.status, "queued");
+    assert.match(child3Queued.answer || "", /确认重启/);
+  } finally {
+    hold.release();
+    await box.finish();
+  }
+});
+
+test("Option B silent-run retention prunes pure-silent children past 50 while preserving delivered runs & monotonic stats", async () => {
+  const box = await makeHarness();
+  try {
+    const now = beijingTimestamp(2026, 11, 8, 8, 0);
+    const created = await box.employee.createSchedule(
+      { title: "高频心跳", text: "检查心跳", repeat: { kind: "interval", everyMinutes: 1 } },
+      { name: "owner" },
+      now,
+    );
+    const tplId = created.id;
+
+    let seq = 0;
+    const deliveredIds: string[] = [];
+    box.employee.runtime.run = async (session) => {
+      seq++;
+      const s = await box.store.session(session);
+      if (seq === 1 || seq === 25) {
+        deliveredIds.push(s.taskId!);
+        await box.employee.execute(s.taskId!, {
+          action: "complete",
+          deliverableRef: [],
+          text: `第 ${seq} 拍重要交付`,
+          summary: `第 ${seq} 拍重要交付`,
+        });
+      }
+    };
+
+    const totalTicks = SCHEDULE_SILENT_RUN_RETENTION + 7; // 55 silent + 2 delivered = 57 runs
+    let due = created.schedule!.dueAt;
+    for (let i = 0; i < totalTicks; i++) {
+      await box.employee.tick(due);
+      await until(() => seq === i + 1 && box.employee.busy.size === 0);
+      due = (await box.employee.findTask(tplId))!.schedule!.dueAt;
+    }
+
+    const state = await box.employee.state();
+    const tpl = state.tasks.find((t) => t.id === tplId)!;
+    const silentChildren = state.tasks.filter((t) => t.scheduleTemplateId === tplId && t.silent === true);
+    const deliveredChildren = state.tasks.filter((t) => t.scheduleTemplateId === tplId && t.delivered === true);
+
+    assert.equal(silentChildren.length, SCHEDULE_SILENT_RUN_RETENTION, "pure-silent rows capped at 50");
+    assert.equal(deliveredChildren.length, 2, "delivered runs are NEVER auto-pruned");
+    assert.deepEqual(deliveredChildren.map((c) => c.id), deliveredIds);
+    assert.equal(tpl.scheduleStats?.totalRuns, totalTicks);
+    assert.equal(tpl.scheduleStats?.silentRuns, totalTicks - 2);
+    assert.equal(tpl.scheduleStats?.deliveredRuns, 2);
+  } finally {
+    await box.finish();
+  }
+});
+
+test("Option B legacy recurring task migration & finite endDate exhaustion work without data loss", async () => {
+  const box = await makeHarness();
+  try {
+    const now = beijingTimestamp(2026, 11, 8, 10, 0);
+    // 1. Legacy recurring task with existing workSession & pre-migration result
+    const legacySession = await box.store.newSession({ title: "legacy", cwd: process.cwd(), scene: "lightweight", model: "p/m", taskId: "t-legacy", employeeId: box.employee.employeeId });
+    await box.store.append(legacySession.id, { role: "user", text: "legacy turn 1" });
+    await box.store.append(legacySession.id, { role: "assistant", text: "legacy report" });
+
+    const due1 = now + 30 * MINUTE;
+    await box.employee.update((s) => {
+      s.tasks.push({
+        id: "t-legacy",
+        title: "旧版定时巡检",
+        text: "每 30 分钟检查旧任务",
+        status: "deferred",
+        createdAt: now - 86_400_000,
+        profile: "lightweight",
+        cwd: process.cwd(),
+        owner: { token: "", name: "owner" },
+        employeeId: box.employee.employeeId,
+        workSession: legacySession.id,
+        result: "昨天 23:00 的旧版交付结论",
+        summary: "旧版巡检正常",
+        nextCheckAt: due1,
+        schedule: {
+          dueAt: due1,
+          repeat: { kind: "interval", everyMinutes: 30, startDate: "2026-12-08", endDate: "2026-12-08", windowStart: "10:00", windowEnd: "10:30" },
+          request: "2026-12-08 10:00-10:30 每 30 分钟检查旧任务",
+        },
+        plan: [],
+        progress: [],
+      });
+    });
+
+    // Fire at 10:30 (last slot before windowEnd -> nextRepeatDue returns null!)
+    await box.employee.tick(due1);
+    await until(() => box.sessions.length === 1 && box.employee.busy.size === 0);
+
+    const migratedTpl = (await box.employee.findTask("t-legacy"))!;
+    const child = (await box.employee.state()).tasks.find((t) => t.scheduleTemplateId === "t-legacy")!;
+    assert.ok(child, "legacy recurring task transitioned cleanly to Option B child run");
+    assert.equal(child.runSeq, 1);
+    assert.notEqual(child.workSession, legacySession.id, "new child uses fresh isolated session");
+    assert.equal(child.cwd, migratedTpl.cwd);
+    assert.match(box.prompts[0], /旧版巡检正常/, "seeded handoff summary from legacy template");
+    assert.equal(migratedTpl.status, "done", "finite schedule marks template done once last occurrence fires");
+    assert.equal(migratedTpl.workSession, legacySession.id, "legacy workSession preserved intact");
+    assert.equal((await box.store.messages(legacySession.id)).length, 2, "legacy messages untouched");
+  } finally {
+    await box.finish();
+  }
+});
+
+test("Option B handoff populates lastRun even after a silent run #1 and tracks both lastRun + lastDeliveredRun across cycles", async () => {
+  const box = await makeHarness();
+  try {
+    const now = beijingTimestamp(2026, 11, 8, 9, 0);
+    const created = await box.employee.createSchedule(
+      {
+        title: "静默优先巡检",
+        text: "每小时巡检主机指标",
+        repeat: { kind: "interval", everyMinutes: 60 },
+      },
+      { name: "owner" },
+      now,
+    );
+    const tplId = created.id;
+
+    let runNum = 0;
+    box.employee.runtime.run = async (session, prompt) => {
+      runNum++;
+      box.sessions.push(session);
+      box.prompts.push(prompt);
+      const s = await box.store.session(session);
+      const childId = s.taskId!;
+      box.taskIds.push(childId);
+      if (runNum === 1) {
+        // Silent run #1 with explicit assistant inspection text
+        await box.store.append(session, { role: "assistant", text: "第一轮静默巡检：CPU 12%，内存 41%，一切正常。" });
+      } else if (runNum === 2) {
+        await box.employee.execute(childId, {
+          action: "complete",
+          deliverableRef: [],
+          text: "第二轮发现磁盘 91%，已自动清理日志。",
+          summary: "第二轮发现磁盘 91% 已清理",
+        });
+      } else if (runNum === 3) {
+        await box.store.append(session, { role: "assistant", text: "第三轮静默复查：磁盘回落至 45%，无需告警。" });
+      }
+    };
+
+    let due = created.schedule!.dueAt;
+    for (let i = 1; i <= 4; i++) {
+      await box.employee.tick(due);
+      await until(() => box.sessions.length === i && box.employee.busy.size === 0);
+      due = (await box.employee.findTask(tplId))!.schedule!.dueAt;
+    }
+
+    // Run #1 has no prior run
+    const h1 = parseHandoffPayload(box.prompts[0]);
+    assert.equal(h1.runSeq, 1);
+    assert.equal(h1.lastRun, undefined);
+    assert.equal(h1.lastDeliveredRun, undefined);
+
+    // Run #2 MUST see silent run #1's summary in lastRun
+    const h2 = parseHandoffPayload(box.prompts[1]);
+    assert.equal(h2.runSeq, 2);
+    assert.equal(h2.lastRun?.id, box.taskIds[0]);
+    assert.equal(h2.lastRun?.runSeq, 1);
+    assert.equal(h2.lastRun?.status, "done");
+    assert.equal(h2.lastRun?.silent, true);
+    assert.match(h2.lastRun?.summary || "", /第一轮静默巡检：CPU 12%/);
+    assert.equal(h2.lastDeliveredRun, undefined);
+
+    // Run #3 sees delivered run #2 in lastRun (with inspectHint) and does not duplicate it in lastDeliveredRun
+    const h3 = parseHandoffPayload(box.prompts[2]);
+    assert.equal(h3.runSeq, 3);
+    assert.equal(h3.lastRun?.id, box.taskIds[1]);
+    assert.equal(h3.lastRun?.runSeq, 2);
+    assert.equal(h3.lastRun?.silent, false);
+    assert.match(h3.lastRun?.summary || "", /第二轮发现磁盘 91% 已清理/);
+    assert.match(h3.lastRun?.inspectHint || "", new RegExp(box.taskIds[1]));
+    assert.equal(h3.lastDeliveredRun, undefined);
+
+    // Run #4 sees BOTH silent run #3 in lastRun AND delivered run #2 in lastDeliveredRun
+    const h4 = parseHandoffPayload(box.prompts[3]);
+    assert.equal(h4.runSeq, 4);
+    assert.equal(h4.lastRun?.id, box.taskIds[2]);
+    assert.equal(h4.lastRun?.runSeq, 3);
+    assert.equal(h4.lastRun?.silent, true);
+    assert.match(h4.lastRun?.summary || "", /第三轮静默复查：磁盘回落至 45%/);
+    assert.equal(h4.lastDeliveredRun?.id, box.taskIds[1]);
+    assert.match(h4.lastDeliveredRun?.summary || "", /第二轮发现磁盘 91% 已清理/);
+    assert.match(h4.lastDeliveredRun?.inspectHint || "", new RegExp(box.taskIds[1]));
+  } finally {
+    await box.finish();
+  }
+});
+
+test("Option B finite endDate exhaustion while activeChild runs avoids 1ms busy-loop and settles cleanly on catch-up, stop, or waiting", async () => {
+  const box = await makeHarness();
+  let hold = gate();
+  try {
+    const start = beijingTimestamp(2026, 11, 8, 9, 55);
+    const slot1 = beijingTimestamp(2026, 11, 8, 10, 0);
+    const slot2 = beijingTimestamp(2026, 11, 8, 10, 30);
+
+    const wakes: number[] = [];
+    box.employee.wake = (at?: number) => {
+      if (typeof at === "number") wakes.push(at);
+    };
+
+    // Case A: Active running child crosses final finite slot -> dueAt=0, zero 1ms loop, then catch-up fires final run & marks template done
+    const tplA = await box.employee.createSchedule(
+      {
+        title: "有限窗口巡检A",
+        text: "10:00 与 10:30 各跑一次",
+        repeat: { kind: "interval", everyMinutes: 30, startDate: "2026-12-08", endDate: "2026-12-08", windowStart: "10:00", windowEnd: "10:30" },
+      },
+      { name: "owner" },
+      start,
+    );
+    assert.equal(tplA.schedule?.dueAt, slot1);
+
+    let runsA = 0;
+    box.employee.runtime.run = async (session) => {
+      runsA++;
+      const s = await box.store.session(session);
+      box.taskIds.push(s.taskId!);
+      if (runsA === 1) await hold.promise;
+      await box.employee.execute(s.taskId!, {
+        action: "complete",
+        deliverableRef: [],
+        text: `窗口A第 ${runsA} 次完成`,
+        summary: `窗口A第 ${runsA} 次完成`,
+      });
+    };
+
+    await box.employee.tick(slot1);
+    await until(() => runsA === 1);
+    assert.equal((await box.employee.findTask(tplA.id))?.schedule?.dueAt, slot2);
+
+    // Final slot 10:30 arrives while child #1 is STILL running
+    wakes.length = 0;
+    const tExhaust = await box.employee.tick(slot2);
+    assert.equal(tExhaust.claimed, 0);
+    assert.equal(tExhaust.nextWakeAt, Infinity);
+    const tplAExhausted = (await box.employee.findTask(tplA.id))!;
+    assert.equal(tplAExhausted.schedule?.dueAt, 0, "exhausted finite template must set dueAt=0, never now+1");
+    assert.equal(tplAExhausted.nextCheckAt, 0);
+    assert.ok(tplAExhausted.schedule?.queuedFire, "final slot should be coalesced into queuedFire while child is runnable");
+    assert.equal(tplAExhausted.status, "deferred");
+
+    // Repeated ticks 1ms and 5ms later MUST be completely idle (zero 1ms busy-loop, zero spurious wake)
+    const tPlus1 = await box.employee.tick(slot2 + 1);
+    const tPlus5 = await box.employee.tick(slot2 + 5);
+    assert.equal(tPlus1.claimed, 0);
+    assert.equal(tPlus1.hasMoreRunnable, false);
+    assert.equal(tPlus1.nextWakeAt, Infinity);
+    assert.equal(tPlus5.claimed, 0);
+    assert.equal(tPlus5.nextWakeAt, Infinity);
+    assert.deepEqual(wakes, [], "must not schedule any 1ms wake timer while waiting on active child");
+
+    // Calendar projection must NOT invent bogus projected occurrences when dueAt === 0
+    const calDuringExhaust = projectScheduleDay((await box.employee.state()).tasks as any, [], "2026-12-08");
+    assert.equal(
+      calDuringExhaust.filter((i) => i.taskId === tplA.id && i.kind === "projected").length,
+      0,
+      "dueAt=0 must not project bogus occurrences",
+    );
+
+    // Release child #1 -> catch-up fires final child #2 and marks template done
+    hold.release();
+    await until(() => box.employee.busy.size === 0);
+    const tCatchup = await box.employee.tick(slot2 + 2000);
+    assert.equal(tCatchup.claimed, 1);
+    await until(() => runsA === 2 && box.employee.busy.size === 0);
+
+    const tplADone = (await box.employee.findTask(tplA.id))!;
+    assert.equal(tplADone.status, "done");
+    assert.ok((tplADone.finishedAt || 0) > 0);
+    assert.equal(tplADone.schedule?.queuedFire, undefined);
+    assert.equal(tplADone.scheduleStats?.totalRuns, 2);
+    assert.equal(tplADone.scheduleStats?.deliveredRuns, 2);
+    const childA2 = (await box.employee.findTask(box.taskIds[1]))!;
+    assert.equal(childA2.scheduleTrigger, "queued_catchup");
+
+    // Case B: Finite template exhausts while child #1 runs, then child #1 is stopped -> template marks done immediately (no stuck deferred zombie)
+    hold = gate();
+    const tplB = await box.employee.createSchedule(
+      {
+        title: "有限窗口巡检B",
+        text: "测试停止子任务后收口",
+        repeat: { kind: "interval", everyMinutes: 30, startDate: "2026-12-08", endDate: "2026-12-08", windowStart: "10:00", windowEnd: "10:30" },
+      },
+      { name: "owner" },
+      start,
+    );
+    let childB1Id = "";
+    box.employee.runtime.run = async (session) => {
+      const s = await box.store.session(session);
+      childB1Id = s.taskId!;
+      await hold.promise;
+    };
+    await box.employee.tick(slot1);
+    await until(() => !!childB1Id);
+    await box.employee.tick(slot2);
+    assert.equal((await box.employee.findTask(tplB.id))?.schedule?.dueAt, 0);
+    await box.employee.control({ action: "stop", id: childB1Id });
+    hold.release();
+    await until(() => box.employee.busy.size === 0);
+
+    const tplBDone = (await box.employee.findTask(tplB.id))!;
+    assert.equal(tplBDone.status, "done", "stopping child after finite schedule exhaustion must mark template done");
+    assert.equal(tplBDone.schedule?.queuedFire, undefined);
+    assert.equal((await box.store.employeeTaskCounts(box.employee.employeeId)).activeTasks, 0);
+
+    // Case C: Active child is in waiting when final slot arrives -> template marks done immediately (no queuedFire, no busy-loop), child stays waiting
+    const tplC = await box.employee.createSchedule(
+      {
+        title: "有限窗口巡检C",
+        text: "测试 waiting 子任务跨过结束窗口",
+        repeat: { kind: "interval", everyMinutes: 30, startDate: "2026-12-08", endDate: "2026-12-08", windowStart: "10:00", windowEnd: "10:30" },
+      },
+      { name: "owner" },
+      start,
+    );
+    let childC1Id = "";
+    box.employee.runtime.run = async (session) => {
+      const s = await box.store.session(session);
+      childC1Id = s.taskId!;
+      await box.employee.execute(childC1Id, { action: "help", text: "请提供凭证" });
+    };
+    await box.employee.tick(slot1);
+    await until(() => !!childC1Id && box.employee.busy.size === 0);
+    assert.equal((await box.employee.findTask(childC1Id))?.status, "waiting");
+
+    const tCExhaust = await box.employee.tick(slot2);
+    assert.equal(tCExhaust.claimed, 0);
+    assert.equal(tCExhaust.nextWakeAt, Infinity);
+    const tplCDone = (await box.employee.findTask(tplC.id))!;
+    assert.equal(tplCDone.status, "done");
+    assert.equal(tplCDone.schedule?.dueAt, 0);
+    assert.equal(tplCDone.schedule?.queuedFire, undefined);
+    assert.equal((await box.employee.findTask(childC1Id))?.status, "waiting", "waiting child remains independently answerable");
+    const tCNext = await box.employee.tick(slot2 + 1);
+    assert.equal(tCNext.nextWakeAt, Infinity);
+  } finally {
+    hold.release();
+    await box.finish();
+  }
+});

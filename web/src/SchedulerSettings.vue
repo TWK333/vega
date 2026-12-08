@@ -23,7 +23,7 @@ async function save() {
       globalSlots: Number(globalSlots.value),
       perEmployeeSlots: Number(perEmployeeSlots.value),
     };
-    emit("saved", await props.api("/config", "PUT", next));
+    emit("saved", await props.api("/config", "POST", next));
     emit("notice", "调度并发已保存");
   } catch (e) {
     emit("error", e.message);

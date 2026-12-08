@@ -27,8 +27,10 @@ import {
   STAR_MACRO_ZOOM_ENTER,
   STAR_MACRO_ZOOM_EXIT,
   STAR_NAMES,
+  STAR_REALMS,
   STAR_SPACE_THEMES,
   buildGroupSkyConstellations,
+  buildGroupStarCatalog,
   buildHyperlanes,
   buildSpaceLayers,
   buildStarJunColorMap,
@@ -92,6 +94,154 @@ test("group-star-map-engine: expanded star naming, per-group salt, spectral clas
   }
   assert.ok(seenNames.size >= 30, "star names distribute widely across expanded catalog");
   assert.equal(seenCodes.size, 5, "all 5 spectral classes occur across sample");
+});
+
+test("group-star-map-engine: STAR_REALMS & buildGroupStarCatalog ensure realm coherence, asterism grouping, zero duplicates & determinism", () => {
+  assert.ok(STAR_REALMS.length >= 12, `exports >= 12 celestial realms (got ${STAR_REALMS.length})`);
+  const validCodes = new Set(STAR_CLASSES.map((c) => c.code));
+  const globalStars = new Set<string>();
+  const realmIds = new Set<string>();
+  const realmNames = new Set<string>();
+  for (const realm of STAR_REALMS) {
+    assert.ok(realm.id && realm.name && realm.latin, `realm ${realm.id} has id/name/latin`);
+    assert.ok(!realmIds.has(realm.id), `unique realm id ${realm.id}`);
+    assert.ok(!realmNames.has(realm.name), `unique realm name ${realm.name}`);
+    realmIds.add(realm.id);
+    realmNames.add(realm.name);
+    assert.ok(realm.asterisms.length >= 5, `realm ${realm.id} has >= 5 asterisms`);
+    const realmStars = new Set<string>();
+    for (const ast of realm.asterisms) {
+      assert.ok(ast.id && ast.name && ast.overflowBase, `asterism ${ast.id} has metadata`);
+      assert.ok(ast.stars.length >= 5, `asterism ${realm.id}/${ast.id} has >= 5 stars`);
+      for (const st of ast.stars) {
+        assert.ok(st.name && validCodes.has(st.spectral), `valid star ${st.name} (${st.spectral})`);
+        assert.ok(!globalStars.has(st.name), `globally unique catalog star ${st.name} across all realms`);
+        globalStars.add(st.name);
+        realmStars.add(st.name);
+      }
+    }
+    for (const cap of realm.capitals) {
+      assert.ok(realmStars.has(cap), `capital ${cap} exists in realm ${realm.id}`);
+    }
+  }
+  assert.ok(globalStars.size >= 400, `rich non-overlapping catalog >= 400 stars (got ${globalStars.size})`);
+
+  // Single-bot 25-task stress test (mirrors real 21-system empire screenshot: ZERO duplicates, 100% same realm, chains share asterism)
+  const singleProv = [{ id: "bot-intel", name: "情报开发测试" }];
+  const singleTasks = [
+    { id: "c1-1", provinceId: "bot-intel", chainId: "ch-1", chainSeq: 1, createdAt: 100 },
+    { id: "c1-2", provinceId: "bot-intel", chainId: "ch-1", chainSeq: 2, createdAt: 110 },
+    { id: "c1-3", provinceId: "bot-intel", chainId: "ch-1", chainSeq: 3, createdAt: 120 },
+    { id: "c2-1", provinceId: "bot-intel", chainId: "ch-2", chainSeq: 1, createdAt: 200 },
+    { id: "c2-2", provinceId: "bot-intel", chainId: "ch-2", chainSeq: 2, createdAt: 210 },
+    { id: "c2-3", provinceId: "bot-intel", chainId: "ch-2", chainSeq: 3, createdAt: 220 },
+    { id: "c2-4", provinceId: "bot-intel", chainId: "ch-2", chainSeq: 4, createdAt: 230 },
+    { id: "c3-1", provinceId: "bot-intel", chainId: "ch-3", chainSeq: 1, createdAt: 300 },
+    { id: "c3-2", provinceId: "bot-intel", chainId: "ch-3", chainSeq: 2, createdAt: 310 },
+    { id: "c3-3", provinceId: "bot-intel", chainId: "ch-3", chainSeq: 3, createdAt: 320 },
+    ...Array.from({ length: 15 }, (_, i) => ({
+      id: `solo-${i + 1}`,
+      provinceId: "bot-intel",
+      createdAt: 400 + i * 10,
+    })),
+  ];
+  const singleCat = buildGroupStarCatalog({ groupKey: "group-intel-qa", provinces: singleProv, tasks: singleTasks });
+  const capIntel = singleCat.byProvinceId.get("bot-intel")!;
+  assert.ok(capIntel && capIntel.starName && capIntel.realmId && capIntel.realmName);
+  const singleAllNames = [capIntel.starName, ...singleTasks.map((t) => singleCat.byTaskId.get(t.id)!.starName)];
+  assert.equal(new Set(singleAllNames).size, singleAllNames.length, `all 26 stars in single-bot empire are strictly unique: ${singleAllNames.join(", ")}`);
+  for (const t of singleTasks) {
+    const info = singleCat.byTaskId.get(t.id)!;
+    assert.equal(info.realmId, capIntel.realmId, `task ${t.id} (${info.starName}) belongs to capital's realm ${capIntel.realmName}`);
+  }
+  for (const chainIds of [
+    ["c1-1", "c1-2", "c1-3"],
+    ["c2-1", "c2-2", "c2-3", "c2-4"],
+    ["c3-1", "c3-2", "c3-3"],
+  ]) {
+    const astIds = new Set(chainIds.map((id) => singleCat.byTaskId.get(id)!.asterismId));
+    assert.equal(astIds.size, 1, `chain [${chainIds.join(",")}] stars share a single asterism`);
+  }
+
+  // Order-independence (reversed tasks) & stability when appending new tasks later
+  const singleCatRev = buildGroupStarCatalog({
+    groupKey: "group-intel-qa",
+    provinces: [...singleProv],
+    tasks: [...singleTasks].reverse(),
+  });
+  for (const t of singleTasks) {
+    assert.deepEqual(singleCatRev.byTaskId.get(t.id), singleCat.byTaskId.get(t.id), `reversed task input keeps identical star for ${t.id}`);
+  }
+  const singleCatAppended = buildGroupStarCatalog({
+    groupKey: "group-intel-qa",
+    provinces: singleProv,
+    tasks: [
+      ...singleTasks,
+      { id: "c1-4", provinceId: "bot-intel", chainId: "ch-1", chainSeq: 4, createdAt: 900 },
+      { id: "solo-new", provinceId: "bot-intel", createdAt: 950 },
+    ],
+  });
+  assert.equal(singleCatAppended.byTaskId.get("c1-4")!.asterismId, singleCat.byTaskId.get("c1-1")!.asterismId, "appended chain task joins same asterism");
+  for (const id of ["c1-1", "c1-2", "c1-3", "c2-1", "c2-2", "c2-3", "c2-4"]) {
+    assert.equal(
+      singleCatAppended.byTaskId.get(id)!.starName,
+      singleCat.byTaskId.get(id)!.starName,
+      `appending later tasks preserves existing star name for ${id}`,
+    );
+  }
+
+  // Multi-empire (6 bots x 10 tasks = 66 stars): each bot gets a distinct realm and ALL 66 stars are unique
+  const multiProvs = Array.from({ length: 6 }, (_, i) => ({ id: `bot-${i}`, name: `成员${i}` }));
+  const multiTasks = multiProvs.flatMap((p, pi) =>
+    Array.from({ length: 10 }, (_, ti) => ({
+      id: `m-${pi}-${ti}`,
+      provinceId: p.id,
+      chainId: ti < 4 ? `ch-${pi}` : undefined,
+      chainSeq: ti < 4 ? ti + 1 : undefined,
+      createdAt: 1000 + pi * 100 + ti * 10,
+    })),
+  );
+  const multiCat = buildGroupStarCatalog({ groupKey: "group-multi", provinces: multiProvs, tasks: multiTasks });
+  const assignedRealms = new Set(multiProvs.map((p) => multiCat.byProvinceId.get(p.id)!.realmId));
+  assert.equal(assignedRealms.size, 6, "6 empires receive 6 distinct celestial realms");
+  const multiAllNames = [
+    ...multiProvs.map((p) => multiCat.byProvinceId.get(p.id)!.starName),
+    ...multiTasks.map((t) => multiCat.byTaskId.get(t.id)!.starName),
+  ];
+  assert.equal(new Set(multiAllNames).size, multiAllNames.length, "all 66 stars across 6 empires are strictly unique");
+
+  // Heavy overflow (> 80 tasks in 1 bot + 15 bots exceeding 12 realms): still ZERO duplicates & authentic 增星 names
+  const heavyProvs = Array.from({ length: 15 }, (_, i) => ({ id: `hb-${i}`, name: `重度${i}` }));
+  const heavyTasks = [
+    ...Array.from({ length: 85 }, (_, i) => ({
+      id: `ht-0-${i}`,
+      provinceId: "hb-0",
+      chainId: i < 15 ? "big-chain" : undefined,
+      chainSeq: i < 15 ? i + 1 : undefined,
+      createdAt: i * 10,
+    })),
+    ...Array.from({ length: 14 }, (_, i) => ({
+      id: `ht-other-${i}`,
+      provinceId: `hb-${i + 1}`,
+      createdAt: 2000 + i * 10,
+    })),
+  ];
+  const heavyCat = buildGroupStarCatalog({ groupKey: "group-heavy", provinces: heavyProvs, tasks: heavyTasks });
+  const heavyNames = [
+    ...heavyProvs.map((p) => heavyCat.byProvinceId.get(p.id)!.starName),
+    ...heavyTasks.map((t) => heavyCat.byTaskId.get(t.id)!.starName),
+  ];
+  assert.equal(new Set(heavyNames).size, heavyNames.length, "114 stars across 15 empires (including 85-task single bot) have ZERO duplicates");
+  assert.ok(heavyNames.some((n) => n.includes("增")), "overflow uses traditional Chinese 增星 naming");
+
+  // Background sky field stars respect excludeStarNames (including synonym pairs like 织女/织女一)
+  const skyExcluded = buildGroupSkyConstellations("group-intel-qa", [], {
+    excludeStarNames: new Set(["织女一", "河鼓二", "北极星", "天狼", "大角"]),
+  });
+  const bgFieldNames = new Set(skyExcluded.fieldStars.map((s) => s.name));
+  for (const forbidden of ["织女", "织女一", "牛郎", "河鼓二", "北极星", "勾陈一", "天狼", "大角"]) {
+    assert.ok(!bgFieldNames.has(forbidden), `background field star excludes foreground star/synonym ${forbidden}`);
+  }
 });
 
 test("group-star-map-engine: Req 7 rich constellation & bright star catalogs varied deterministically per group", () => {
@@ -608,16 +758,28 @@ test("GroupStarMap & shell integration static contracts: Vapor SFC, star-* defs,
   for (const id of [
     "star-neon",
     "star-tacGrid",
+    "star-hatch-marching",
     "star-glow-",
     "star-glow-cap-",
     "star-clip-zhou-",
     "star-clip-jun-",
     "star-arr-main",
+    "star-arr-attack",
     "star-arr-retry",
     "star-arr-relay",
     "starWorldRoot",
   ]) {
     assert.ok(starMap.includes(id), `GroupStarMap.vue namespaces SVG id ${id}`);
+  }
+  for (const cls of [
+    "star-marching-hatch",
+    "star-marching-frontier",
+    "star-marching-ring",
+    "star-marching-reticle",
+    "star-marching-badge",
+    "star-marching-bar-track",
+  ]) {
+    assert.ok(starMap.includes(cls), `GroupStarMap.vue implements attacking visual class ${cls}`);
   }
   assert.ok(!starMap.includes('id: "worldRoot"'), "does not collide with GroupTerritoryMap #worldRoot");
 
@@ -772,6 +934,52 @@ test(
           const y = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
           return x * y;
         };
+        const assertCapitalPlatesVisible = (svgEl, label, opts = {}) => {
+          const { expectCompact = true, expectCounterScaled = false, checkZeroJunOverlap = true } = opts;
+          const plates = [...svgEl.querySelectorAll('.capital-plate-wrap')];
+          const caps = [...svgEl.querySelectorAll('.capital-star-hit')];
+          check(plates.length === caps.length && plates.length > 0, label + ': every capital renders a .capital-plate-wrap (' + plates.length + '/' + caps.length + ')');
+          const visibleJuns = checkZeroJunOverlap
+            ? [...svgEl.querySelectorAll('.star-jun-label')].filter((el) => parseFloat(getComputedStyle(el).opacity) >= 0.4)
+            : [];
+          for (const plate of plates) {
+            const op = parseFloat(getComputedStyle(plate).opacity);
+            check(op >= 0.85, label + ': capital plate must be visible (opacity >= 0.85, got ' + op + ')');
+            const titleEl = plate.querySelector('.capital-plate-title');
+            const titleText = (titleEl?.textContent || '').trim();
+            check(titleText.length > 0, label + ': capital plate title text must be non-empty');
+            const rect = plate.getBoundingClientRect();
+            check(rect.width >= 40 && rect.height >= 9, label + ': capital plate rendered bounds must be readable: ' + JSON.stringify(rect));
+            const compactBg = plate.querySelector('.capital-plate-bg-compact');
+            const fullBg = plate.querySelector('.capital-plate-bg-full');
+            const subEl = plate.querySelector('.capital-plate-sub');
+            if (expectCompact) {
+              check(!!compactBg && getComputedStyle(compactBg).display !== 'none', label + ': compact capital pill visible');
+              check(!!fullBg && getComputedStyle(fullBg).display === 'none', label + ': full 2-line capital rect hidden in far view');
+              check(!!subEl && getComputedStyle(subEl).display === 'none', label + ': verbose capital subtitle hidden in far view');
+            } else {
+              check(!!compactBg && getComputedStyle(compactBg).display === 'none', label + ': compact capital pill hidden in micro');
+              check(!!fullBg && getComputedStyle(fullBg).display !== 'none', label + ': full 2-line capital rect visible in micro');
+              check(!!subEl && getComputedStyle(subEl).display !== 'none' && (subEl.textContent || '').trim().length > 0, label + ': capital subtitle visible in micro');
+            }
+            const mScale = /scale\\(([-\\d.]+)\\)/.exec(plate.getAttribute('transform') || '');
+            const cScale = mScale ? parseFloat(mScale[1]) : NaN;
+            check(Number.isFinite(cScale) && cScale >= 1 && cScale <= 1.6, label + ': valid capped capital counter-scale: ' + plate.getAttribute('transform'));
+            if (expectCounterScaled) {
+              check(cScale > 1.05 && cScale <= 1.6, label + ': capital plate counter-scales >1.05 in far zoom: ' + cScale);
+            } else if (!expectCompact) {
+              check(Math.abs(cScale - 1) < 0.01, label + ': capital plate scale is 1 in micro zoom: ' + cScale);
+            }
+            for (const junEl of visibleJuns) {
+              const junRect = junEl.getBoundingClientRect();
+              const ov = rectOverlapArea(rect, junRect);
+              check(
+                ov === 0,
+                label + ': capital plate "' + titleText + '" overlaps jun label "' + (junEl.textContent || '').trim() + '" by ' + ov.toFixed(1) + 'px2: cap=' + JSON.stringify(rect) + ' jun=' + JSON.stringify(junRect),
+              );
+            }
+          }
+        };
         const assertNoNaNTransforms = (svgEl, label) => {
           for (const el of svgEl.querySelectorAll('[transform], path[d]')) {
             const tr = el.getAttribute('transform') || '';
@@ -855,6 +1063,7 @@ test(
               {
                 id: 'bot-doc', name: '星图文档', mine: false, tasks: [
                   { id: 'doc-1', text: '补充星图操作指南', status: 'queued', createdAt: 580, requester: { kind: 'employee', id: 'bot-dev', name: '星海研发' }, canControl: true },
+                  { id: 'doc-2', text: '外部接口联调等待', status: 'deferred', createdAt: 590, plan: [{ content: '提交联调工单', status: 'completed' }, { content: '等待外部接口回调', status: 'in_progress' }], requester: { kind: 'user', id: 'u1', name: 'youbin' }, canControl: true },
                 ],
               },
             ];
@@ -942,7 +1151,7 @@ test(
             const midStorage = JSON.parse(localStorage.getItem('vega:group-map-cells:' + groupId) || '{}');
             check(!!midStorage['__sentinel__'], 'loading=true empty-members frame must NOT wipe localStorage cells on Star Map: ' + JSON.stringify(midStorage));
             releaseDelayedTasks();
-            await waitFor(() => document.querySelectorAll('.star-stage svg.star-world-svg .star-hit').length === 11, 50, 60);
+            await waitFor(() => document.querySelectorAll('.star-stage svg.star-world-svg .star-hit').length === 12, 50, 60);
             await settleReveal();
             const starStageD = document.querySelector('.star-stage');
             const starSvgD = starStageD.querySelector('svg.star-world-svg');
@@ -951,7 +1160,7 @@ test(
             const samplePts = [[40, 40], [220, 180], [480, 360], [720, 520]].map(([px, py]) => [...ctxD.getImageData(px, py, 1, 1).data]);
             const snap = {
               rootTransform: starSvgD.querySelector('#starWorldRoot')?.getAttribute('transform'),
-              stars: [...starSvgD.querySelectorAll('.star-hit')].map((el) => [el.getAttribute('data-map-task-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+              stars: [...starSvgD.querySelectorAll('.star-hit')].map((el) => [el.getAttribute('data-map-task-id'), el.getAttribute('transform'), el.getAttribute('data-star-name'), el.getAttribute('data-star-realm'), el.getAttribute('data-star-asterism')]).sort((a, b) => a[0].localeCompare(b[0])),
               cells: [...starSvgD.querySelectorAll('.star-cell')].map((el) => [el.getAttribute('data-hit-id'), el.getAttribute('d')]).sort((a, b) => a[0].localeCompare(b[0])),
               juns: [...starSvgD.querySelectorAll('.star-jun-label')].map((el) => [el.getAttribute('data-map-jun-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
               watermarks: [...starSvgD.querySelectorAll('.empire-watermark')].map((el) => [el.getAttribute('data-empire-banner-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
@@ -1025,7 +1234,9 @@ test(
             check(!!glmLabel && !!curLabel, 'both chain and solo sector labels render in 1-bot mid LOD');
             check(parseFloat(getComputedStyle(glmLabel).opacity) > 0.85, '2-star chain label is visible in mid LOD');
             check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'individual star labels fade out in mid LOD');
-            check(getComputedStyle(starSvg.querySelector('.capital-plate-wrap')).opacity === '0', 'capital plate fades out in mid LOD');
+            const midRouteTag = starSvg.querySelector('.star-route-tag');
+            if (midRouteTag) check(getComputedStyle(midRouteTag).opacity === '0', 'route tags fade out in 1-bot mid LOD');
+            assertCapitalPlatesVisible(starSvg, '1-bot mid LOD', { expectCompact: true, expectCounterScaled: false, checkZeroJunOverlap: true });
 
             // Req 3 regression (matches user screenshot): NO routes, NO hyperlanes, NO #2 sub-node visible in overview!
             const glmRoute = starSvg.querySelector('.star-route');
@@ -1069,8 +1280,40 @@ test(
           }
 
           check(!!starSvg && starSvg.querySelectorAll('.capital-star-hit').length === 4, 'all 4 bot capitals render on star map');
-          check(starSvg.querySelectorAll('.star-hit').length === 11, 'all 11 task star systems render on star map');
-          check(starSvg.querySelectorAll('.star-cell').length === 15, 'all 15 territory cells render (4 capitals + 11 tasks)');
+          check(starSvg.querySelectorAll('.star-hit').length === 12, 'all 12 task star systems render on star map');
+          // Verify rendered star names are globally unique & strictly conform to each empire's celestial realm + chain asterism
+          const renderedCaps = [...starSvg.querySelectorAll('.capital-star-hit')];
+          const renderedStars = [...starSvg.querySelectorAll('.star-hit')];
+          const capRealmByBot = new Map(renderedCaps.map((el) => [el.getAttribute('data-map-bot-id'), el.getAttribute('data-star-realm')]));
+          check(new Set(capRealmByBot.values()).size === 4, '4 bot empires occupy 4 distinct celestial realms: ' + JSON.stringify([...capRealmByBot.entries()]));
+          const allRenderedNames = [
+            ...renderedCaps.map((el) => el.getAttribute('data-star-name')),
+            ...renderedStars.map((el) => el.getAttribute('data-star-name')),
+          ];
+          check(allRenderedNames.every(Boolean) && new Set(allRenderedNames).size === allRenderedNames.length, 'all 16 rendered star names (4 capitals + 12 tasks) are strictly unique: ' + allRenderedNames.join(', '));
+          const devChainAsts = new Set(['dev-1', 'dev-2', 'dev-3'].map((id) => starSvg.querySelector('[data-map-task-id="' + id + '"]')?.getAttribute('data-star-asterism')));
+          check(devChainAsts.size === 1, '3-task chain ch-star shares one cohesive asterism: ' + JSON.stringify([...devChainAsts]));
+          for (const id of ['dev-1', 'dev-2', 'dev-3', 'dev-4', 'dev-5']) {
+            check(starSvg.querySelector('[data-map-task-id="' + id + '"]')?.getAttribute('data-star-realm') === capRealmByBot.get('bot-dev'), id + ' matches bot-dev celestial realm');
+          }
+          check(starSvg.querySelectorAll('.star-cell').length === 16, 'all 16 territory cells render (4 capitals + 12 tasks)');
+          // Attacking (marching) visual representation for BOTH running (dev-3, qa-3) AND deferred (doc-2) tasks!
+          check(starSvg.querySelectorAll('.star-cell.tile-marching').length === 3, 'all 3 running + deferred cells get tile-marching class');
+          check(starSvg.querySelectorAll('.star-marching-hatch').length === 3, 'all 3 attacking cells render diagonal tactical hatch overlay');
+          check(starSvg.querySelectorAll('.star-marching-frontier').length === 3, 'all 3 attacking cells render animated dashed frontier outline');
+          check(starSvg.querySelectorAll('.star-hit.is-marching').length === 3, 'all 3 running + deferred stars render is-marching state');
+          check(starSvg.querySelectorAll('.star-marching-ring').length === 6, 'all 3 attacking stars render dual pulsing radar rings');
+          check(starSvg.querySelectorAll('.star-marching-reticle').length === 3, 'all 3 attacking stars render rotating tactical target-lock reticle');
+          check(starSvg.querySelectorAll('.star-marching-badge').length === 3 && [...starSvg.querySelectorAll('.star-marching-badge')].every((el) => el.textContent.trim() === '攻'), 'all 3 attacking stars render 攻 assault emblem');
+          check(starSvg.querySelectorAll('.star-marching-bar-track').length === 3, 'all 3 attacking stars render progress bar track');
+          check(starSvg.querySelectorAll('.star-route.active.attack').length === 3, 'all 3 attacking routes use vivid attack styling');
+          check(starSvg.querySelectorAll('.star-fleet.attack').length === 3, 'all 3 attacking routes animate glowing assault fleet chevrons');
+          check(!!starSvg.querySelector('.star-hit[data-map-task-id="doc-2"].is-marching .star-marching-bar-fill'), 'deferred star doc-2 stays attacking with real plan progress fill');
+          check(!starSvg.querySelector('.star-hit[data-map-task-id="qa-3"] .star-marching-bar-fill'), 'running star qa-3 without plan shows clean empty track without fake fill');
+          check(starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:qa-3"]')?.textContent.includes('⚔ 进攻中'), 'running solo sector displays ⚔ 进攻中 badge');
+          check(starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:doc-2"]')?.textContent.includes('⚔ 等待外部'), 'deferred solo sector displays ⚔ 等待外部 badge');
+          check(getComputedStyle(starSvg.querySelector('.star-marching-frontier')).animationPlayState === 'running', 'attacking frontier outline animates live');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-marching-frontier')).opacity) > 0.7, 'attacking frontier outline stays visible in overview LOD');
           check(starSvg.querySelectorAll('.empire-ribbon').length === 4, 'all 4 empire glow ribbons render');
           check(starSvg.querySelectorAll('.star-constellation').length >= 6, 'background constellations render in deep space');
           check(starSvg.querySelectorAll('.star-field-named').length >= 8, 'named bright field stars render in deep space');
@@ -1109,7 +1352,7 @@ test(
             const samplePts = [[40, 40], [220, 180], [480, 360], [720, 520]].map(([px, py]) => [...ctxC.getImageData(px, py, 1, 1).data]);
             const snap = {
               rootTransform: starSvg.querySelector('#starWorldRoot')?.getAttribute('transform'),
-              stars: [...starSvg.querySelectorAll('.star-hit')].map((el) => [el.getAttribute('data-map-task-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
+              stars: [...starSvg.querySelectorAll('.star-hit')].map((el) => [el.getAttribute('data-map-task-id'), el.getAttribute('transform'), el.getAttribute('data-star-name'), el.getAttribute('data-star-realm'), el.getAttribute('data-star-asterism')]).sort((a, b) => a[0].localeCompare(b[0])),
               cells: [...starSvg.querySelectorAll('.star-cell')].map((el) => [el.getAttribute('data-hit-id'), el.getAttribute('d')]).sort((a, b) => a[0].localeCompare(b[0])),
               juns: [...starSvg.querySelectorAll('.star-jun-label')].map((el) => [el.getAttribute('data-map-jun-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
               watermarks: [...starSvg.querySelectorAll('.empire-watermark')].map((el) => [el.getAttribute('data-empire-banner-id'), el.getAttribute('transform')]).sort((a, b) => a[0].localeCompare(b[0])),
@@ -1142,7 +1385,12 @@ test(
               zoomOutBtn.click();
             }
             await settleLodTransitions();
+            const macroScale = parseTransform(starSvg.querySelector('#starWorldRoot')).scale;
+            check(macroScale < 0.52, 'screenshot-macro zoomed out to scale < 0.52: ' + macroScale);
             check(starStage.getAttribute('data-star-lod') === 'macro', 'screenshot-macro reached macro LOD: ' + starStage.getAttribute('data-star-lod'));
+            assertCapitalPlatesVisible(starSvg, 'screenshot-macro', { expectCompact: true, expectCounterScaled: true, checkZeroJunOverlap: true });
+            check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'screenshot-macro hides task star labels');
+            check(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity === '0', 'screenshot-macro hides route tags');
             document.querySelector('#result').textContent = 'ok';
             throw '__STOP__';
           }
@@ -1203,8 +1451,12 @@ test(
           check(starStage.getAttribute('data-zoom-lod') === 'overview' && starStage.getAttribute('data-star-lod') === 'macro', 'zooming out enters overview/macro LOD: scale=' + parseTransform(worldRoot).scale + ' lod=' + starStage.getAttribute('data-star-lod'));
           check(parseFloat(getComputedStyle(starSvg.querySelector('.empire-watermark')).opacity) >= 0.95, 'macro LOD emphasizes empire watermarks');
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-chain')).opacity) >= 0.9, 'macro LOD keeps chain sector labels legible');
-          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-single')).opacity) < 0.6, 'macro LOD softens solo sector labels');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-single')).opacity) < 0.6, 'macro LOD softens quiet solo sector labels');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:qa-3"]')).opacity) >= 0.9, 'macro LOD keeps attacking solo sector labels crisp');
+          check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label[data-map-jun-id="jun:doc-2"]')).opacity) >= 0.9, 'macro LOD keeps deferred attacking solo sector labels crisp');
           check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'macro LOD hides star labels');
+          check(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity === '0', 'macro LOD hides route tags');
+          assertCapitalPlatesVisible(starSvg, '4-bot macro LOD', { expectCompact: true, expectCounterScaled: true, checkZeroJunOverlap: true });
           check(getComputedStyle(starSvg.querySelector('.star-route')).opacity === '0' && getComputedStyle(starSvg.querySelector('.star-route')).visibility === 'hidden', 'macro LOD hides routes completely');
           check(getComputedStyle(starSvg.querySelector('.star-route.relay')).opacity === '0', 'macro LOD hides cross-empire routes completely');
           check(getComputedStyle(starSvg.querySelector('.star-lane')).opacity === '0', 'macro LOD hides hyperlanes completely');
@@ -1217,7 +1469,8 @@ test(
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-chain')).opacity) > 0.85, 'mid LOD displays chain sector labels');
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-jun-label.is-single')).opacity) > 0.85, 'mid LOD displays solo sector labels at full opacity');
           check(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity === '0', 'mid LOD fades star labels');
-          check(getComputedStyle(starSvg.querySelector('.capital-plate-wrap')).opacity === '0', 'mid LOD fades capital plate');
+          check(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity === '0', 'mid LOD fades route tags');
+          assertCapitalPlatesVisible(starSvg, '4-bot mid LOD', { expectCompact: true, expectCounterScaled: true, checkZeroJunOverlap: true });
           check(getComputedStyle(starSvg.querySelector('.star-route')).opacity === '0' && getComputedStyle(starSvg.querySelector('.star-route')).visibility === 'hidden', 'mid LOD hides routes completely');
           check(getComputedStyle(starSvg.querySelector('.star-hit')).opacity === '0' && getComputedStyle(starSvg.querySelector('.star-hit')).pointerEvents === 'none', 'mid LOD hides task star sub-nodes & disables clicks');
           check(getComputedStyle(starSvg.querySelector('.star-chain-seq-badge')).visibility === 'hidden', 'mid LOD hides #seq badges');
@@ -1234,7 +1487,7 @@ test(
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-lane')).opacity) > 0.9 && getComputedStyle(starSvg.querySelector('.star-lane')).visibility === 'visible', 'micro LOD reveals hyperlanes');
           check(getComputedStyle(starSvg.querySelector('.star-chain-seq-badge')).visibility === 'visible', 'micro LOD reveals #seq badges');
           check(parseFloat(getComputedStyle(starSvg.querySelector('.star-label-wrap')).opacity) > 0.9, 'micro LOD reveals star names & task titles');
-          check(parseFloat(getComputedStyle(starSvg.querySelector('.capital-plate-wrap')).opacity) > 0.9, 'micro LOD reveals capital nameplates');
+          assertCapitalPlatesVisible(starSvg, '4-bot micro LOD', { expectCompact: false, expectCounterScaled: false, checkZeroJunOverlap: false });
           const routeTagOp = parseFloat(getComputedStyle(starSvg.querySelector('.star-route-tag')).opacity);
           check(routeTagOp >= 0.72 && routeTagOp <= 0.96, 'micro LOD reveals subtle non-competing route tags: op=' + routeTagOp);
           const tagTexts = [...starSvg.querySelectorAll('.star-route-tag text')].map((el) => el.textContent.trim());
@@ -1523,8 +1776,8 @@ test(
             canControl: true,
           });
           state.revision++;
-          await waitFor(() => starSvg.querySelectorAll('.star-hit').length === 12, 20, 80);
-          check(starSvg.querySelectorAll('.star-hit').length === 12, 'live task addition adds a 12th star system');
+          await waitFor(() => starSvg.querySelectorAll('.star-hit').length === 13, 20, 80);
+          check(starSvg.querySelectorAll('.star-hit').length === 13, 'live task addition adds a 13th star system');
 
           // 14. Switching back to 疆域图 and returning to 星空图 works with zero SVG ID collisions & pauses inactive animations
           territoryBtn.click();

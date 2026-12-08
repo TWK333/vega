@@ -503,7 +503,7 @@ test("coordinate mappers, interactive zones, render contract spec, and Vite offi
   assert.match(viteConfig, /return "pixel-town";/);
 });
 
-test("PATCH /api/groups/:id/town/settings locks layoutSeed to 0 (immutable per-group layout) and ignores reroll fields", async (t) => {
+test("POST /api/groups/:id/town/settings locks layoutSeed to 0 (immutable per-group layout) and ignores reroll fields", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vega-office-layout-test-"));
   const dbPath = join(dir, "office.db");
   const token = randomBytes(32).toString("base64url");
@@ -602,7 +602,7 @@ test("PATCH /api/groups/:id/town/settings locks layoutSeed to 0 (immutable per-g
   assert.equal(initSnap.json.town.layoutSeed, 0);
 
   // 2) Explicit layoutSeed is ignored/stripped (always remains 0, no layout-change town_event)
-  const setPatch = await req(`/groups/${gid}/town/settings`, "PATCH", { layoutSeed: 42, vividness: "eco" }, op);
+  const setPatch = await req(`/groups/${gid}/town/settings`, "POST", { layoutSeed: 42, vividness: "eco" }, op);
   assert.equal(setPatch.status, 200);
   assert.equal(setPatch.json.layoutSeed, 0);
   assert.equal(setPatch.json.vividness, "eco");
@@ -617,7 +617,7 @@ test("PATCH /api/groups/:id/town/settings locks layoutSeed to 0 (immutable per-g
   );
 
   // 3) randomizeLayout is ignored/stripped (layoutSeed remains locked at 0)
-  const randPatch = await req(`/groups/${gid}/town/settings`, "PATCH", { randomizeLayout: true }, op);
+  const randPatch = await req(`/groups/${gid}/town/settings`, "POST", { randomizeLayout: true }, op);
   assert.equal(randPatch.status, 200);
   assert.equal(randPatch.json.layoutSeed, 0);
   assert.equal(
@@ -635,11 +635,11 @@ test("PATCH /api/groups/:id/town/settings locks layoutSeed to 0 (immutable per-g
   assert.equal(legacySnap.status, 200);
   assert.equal(legacySnap.json.town.layoutSeed, 0, "legacy non-zero layoutSeed must normalize to 0");
 
-  const ignoredBadPatch = await req(`/groups/${gid}/town/settings`, "PATCH", { layoutSeed: "not-a-number" }, op);
+  const ignoredBadPatch = await req(`/groups/${gid}/town/settings`, "POST", { layoutSeed: "not-a-number" }, op);
   assert.equal(ignoredBadPatch.status, 200);
   assert.equal(ignoredBadPatch.json.layoutSeed, 0);
 
   // 5) Viewer still receives 403
-  const viewerPatch = await req(`/groups/${gid}/town/settings`, "PATCH", { randomizeLayout: true }, viewer);
+  const viewerPatch = await req(`/groups/${gid}/town/settings`, "POST", { randomizeLayout: true }, viewer);
   assert.equal(viewerPatch.status, 403);
 });

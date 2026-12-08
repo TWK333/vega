@@ -238,14 +238,14 @@ async function exportSession() {
   const link = document.createElement("a");
   try {
     const url = exportUrl(sessionId);
-    // Lightweight HEAD pre-check validates auth & session existence without buffering or timing out the stream.
-    const head = await fetch(url, { method: "HEAD", credentials: "same-origin" });
-    if (!head.ok) {
+    // Lightweight GET pre-check validates auth & session existence without buffering or timing out the stream.
+    const check = await fetch(`${url}?check=1`, { method: "GET", credentials: "same-origin" });
+    if (!check.ok) {
       const reason =
-        head.status === 401 ? "登录状态已失效，请重新登录"
-          : head.status === 403 ? "需要管理员权限"
-            : head.status === 404 ? "未找到该会话记录"
-              : head.statusText || ("HTTP " + head.status);
+        check.status === 401 ? "登录状态已失效，请重新登录"
+          : check.status === 403 ? "需要管理员权限"
+            : check.status === 404 ? "未找到该会话记录"
+              : check.statusText || ("HTTP " + check.status);
       throw Error(reason);
     }
     link.href = url;

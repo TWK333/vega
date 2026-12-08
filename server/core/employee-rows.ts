@@ -52,6 +52,10 @@ export async function saveRows(store: Store, employee: string, state: Obj, activ
         groupId: typeof task.group?.groupId === "string" ? task.group.groupId : null,
         chainId: typeof task.chainId === "string" ? task.chainId : null,
         hasSchedule: Boolean(task.schedule),
+        scheduleTemplateId: typeof task.scheduleTemplateId === "string" && task.scheduleTemplateId ? task.scheduleTemplateId : null,
+        scheduleRunSeq: typeof task.runSeq === "number" && Number.isFinite(task.runSeq) ? task.runSeq : null,
+        isSilent: Boolean(task.silent),
+        hasActiveChild: Boolean(task.schedule?.repeat && !task.scheduleTemplateId && task.scheduleStats?.activeRunId),
       });
       if (before === undefined || JSON.parse(before).status !== task.status) moved.push(task);
     }

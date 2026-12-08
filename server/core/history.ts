@@ -131,9 +131,35 @@ export function sceneHistory(rows: Message[], scene?: string): Message[] {
     return changed ? { ...m, calls, thinking: undefined, opaque: undefined, signature: undefined } : m;
   });
 }
+export type HistoryEvictionState = {
+  dom: Record<string, number>;
+  images: Record<string, number>;
+};
+
+export type HistoryHysteresisOptions = {
+  watermarks: HistoryEvictionState;
+  /** Retain up to `high` un-evicted results per stream before batch-evicting down to `low` (default 6). */
+  high?: number;
+  /** Number of recent results retained per stream after a batch eviction (default 2). */
+  low?: number;
+  /** Number of recent visual results retained for `ui_capture_element`/`ui_visual_diff` after batch eviction (default 3). */
+  uiLow?: number;
+  /** Global cap on retained browser/appuse/uiVisual images across all streams (default 6). */
+  maxTotalImages?: number;
+  /** Called whenever any stream watermark advances so callers can persist eviction state. */
+  onAdvance?: () => void;
+};
+
+export type HistoryProjectionOptions = {
+  trimImages?: boolean;
+  hysteresis?: HistoryHysteresisOptions;
+  /** When true, messages were already projected (e.g. by Context.promptView) and must not be re-trimmed. */
+  skipImageTrim?: boolean;
+};
+
 export function promptHistory(
   input: Message[],
-  options: { trimImages?: boolean } = {},
+  options: HistoryProjectionOptions = {},
 ): Message[] {
   const rows: Message[] = [],
     pending = new Map<string, string>();
@@ -170,6 +196,84 @@ export function promptHistory(
     rows.push(m);
   }
   close();
+  if (options.hysteresis) {
+    const low = Math.max(1, options.hysteresis.low ?? 2);
+    const high = options.trimImages ? low : Math.max(low, options.hysteresis.high ?? 6);
+    const wm = options.hysteresis.watermarks.dom;
+    type DomItem = { index: number; seq: number; kind: "browser" | "appuse"; parsed: { prefix: string; value: Obj } };
+    const streams = new Map<string, DomItem[]>();
+    for (let i = 0; i < rows.length; i++) {
+      const m = rows[i];
+      if (m.role !== "tool") continue;
+      const browser = isBrowserToolName(m.name || ""),
+        appuse = !browser && isAppuseToolName(m.name || "");
+      if (!browser && !appuse) continue;
+      const parsed = resultBody(m),
+        value = parsed?.value;
+      if (!value) continue;
+      const seq = m.seq ?? (i + 1);
+      if (browser) {
+        const tab = value.tabTag ?? value.tab;
+        const hasDom = Boolean(
+          value.pages?.length ||
+            value.frameStream?.length ||
+            typeof value.elements === "string" ||
+            typeof value.text === "string" ||
+            (value.archivePath && value.documentPath && value.preview),
+        );
+        if (tab && hasDom) {
+          const key = `browser:${tab}`;
+          let list = streams.get(key);
+          if (!list) streams.set(key, list = []);
+          list.push({ index: i, seq, kind: "browser", parsed: parsed! });
+        }
+      } else {
+        const hasControls = Boolean(
+          (Array.isArray(value.elements) && value.elements.length) ||
+            typeof value.elements === "string" ||
+            (Array.isArray(value.items) && value.items.length),
+        );
+        if (!hasControls) continue;
+        const stream =
+          value.images?.[0]?.frameStream ||
+          value.images?.[0]?.imageId ||
+          (value.windowId != null ? `win-${value.windowId}` : "desktop");
+        const key = `appuse:${stream}`;
+        let list = streams.get(key);
+        if (!list) streams.set(key, list = []);
+        list.push({ index: i, seq, kind: "appuse", parsed: parsed! });
+      }
+    }
+    for (const [key, items] of streams) {
+      let cut = wm[key] ?? 0;
+      const active = items.filter((it) => it.seq > cut);
+      if (active.length > high) {
+        const nextCut = active[active.length - low - 1].seq;
+        if (nextCut > cut) {
+          wm[key] = nextCut;
+          cut = nextCut;
+          options.hysteresis.onAdvance?.();
+        }
+      }
+      for (const it of items) {
+        if (it.seq > cut) continue;
+        const m = rows[it.index];
+        const value = it.parsed.value;
+        if (it.kind === "browser") {
+          const { pages: _pages, frameStream: _frameStream, preview: _preview, elements: _elements, text: _text, ...rest } = value;
+          rest.domOmitted = rest.documentPath
+            ? `[DOM 已移出上下文：${rest.documentPath}，需要时用 read 分页读回]`
+            : "该标签仅保留最近两次 DOM；旧观察正文已省略。";
+          rows[it.index] = { ...m, text: it.parsed.prefix + JSON.stringify(rest) };
+        } else {
+          const { elements: _elements, items: _items, ...rest } = value;
+          rest.elementsOmitted = "仅保留最近两次桌面控件清单；旧控件列表已省略。";
+          rows[it.index] = { ...m, text: it.parsed.prefix + JSON.stringify(rest) };
+        }
+      }
+    }
+    return historyImages(rows, options);
+  }
   const domEntries = new Map<
     string,
     Array<{ idx: number; kind: "browser" | "appuse"; parsed: { prefix: string; value: Obj } }>
@@ -401,11 +505,203 @@ function compactImageRef(im: unknown): Obj | undefined {
   return Object.keys(ref).length ? ref : undefined;
 }
 
+type ImageKind = "chrome" | "appuse" | "uiVisual" | "read" | "other";
+
+function omitRowImages(
+  m: Message,
+  keep: boolean[],
+  kind: ImageKind,
+  parsed: { prefix: string; value: Obj } | undefined,
+): Message {
+  const valueImages = Array.isArray(parsed?.value.images) ? parsed.value.images : undefined;
+  const omitted = m.images!
+    .map((image, j) => {
+      if (keep[j]) return undefined;
+      if (typeof valueImages?.[j]?.path === "string" && valueImages[j].path) return valueImages[j].path;
+      if (image.path) return image.path;
+      if (kind === "read") {
+        return image.url || (image.blobId ? `sqlite:blob/${image.blobId}` : undefined);
+      }
+      return undefined;
+    })
+    .filter((path, j, all): path is string => Boolean(path) && all.indexOf(path) === j);
+  const notice =
+    kind === "chrome"
+      ? `[截图已移出上下文：${omitted.join("，")}，保留的 images 引用仍可直接用于证据交付；需回看画面用 read 读回，看页面现状请重新截图]`
+      : kind === "appuse"
+        ? `[桌面截图已移出上下文：${omitted.join("，")}，保留的 images 引用仍可直接用于证据交付；需回看画面用 read 或 appuse_recall 读回，看桌面现状请重新观察]`
+        : kind === "read"
+          ? omitted.length
+            ? `[imagesOmitted: 读取图片已移出上下文（${omitted.join("，")}），原始文件保留，需要时可用 read 重新查看]`
+            : "[imagesOmitted: Older read images omitted from model view; original images/metadata remain archived.]"
+          : "Older tool images omitted from model view; original images/metadata remain archived.";
+  const preservedImages = keep.some(Boolean)
+    ? valueImages
+    : valueImages?.map(compactImageRef).filter((ref): ref is Obj => Boolean(ref));
+  return {
+    ...m,
+    images: m.images!.filter((_, j) => keep[j]),
+    text: parsed
+      // Pixels leave the request payload, while compact evidence refs (url/path/snapshotId) remain citable in tool JSON.
+      ? parsed.prefix + JSON.stringify({ ...parsed.value, images: preservedImages?.length ? preservedImages : undefined, imagesOmitted: notice })
+      : (m.text || "") + "\n" + (notice.startsWith("[") ? notice : "[" + notice + "]"),
+  };
+}
+
 export function historyImages(
   input: Message[],
-  options: { trimImages?: boolean } = {},
+  options: HistoryProjectionOptions = {},
 ): Message[] {
-  type ImageKind = "chrome" | "appuse" | "uiVisual" | "read" | "other";
+  if (options.skipImageTrim) return input;
+  const rows = [...input];
+  if (options.hysteresis) {
+    const low = Math.max(1, options.hysteresis.low ?? BROWSER_IMAGE_KEEP_MIN);
+    const uiLow = Math.max(1, options.hysteresis.uiLow ?? UI_VISUAL_IMAGE_KEEP_MIN);
+    const readLow = options.trimImages ? Math.min(2, READ_IMAGE_KEEP_MIN) : READ_IMAGE_KEEP_MIN;
+    const high = options.trimImages ? low : Math.max(low, options.hysteresis.high ?? 6);
+    const uiHigh = options.trimImages ? uiLow : Math.max(uiLow, options.hysteresis.high ?? 6);
+    const readHigh = options.trimImages ? readLow : Math.max(readLow, options.hysteresis.high ?? 6);
+    const maxTotalImages = options.trimImages ? low : Math.max(low, options.hysteresis.maxTotalImages ?? 6);
+    const wm = options.hysteresis.watermarks.images;
+    type ImageItem = {
+      index: number;
+      seq: number;
+      key: string;
+      kind: ImageKind;
+      parsed: { prefix: string; value: Obj } | undefined;
+      imageCount: number;
+    };
+    const streams = new Map<string, ImageItem[]>();
+    const mediaIndices: number[] = [];
+    const otherIndices: number[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const m = rows[i];
+      if (m.role !== "tool" || !m.images?.length) continue;
+      const chrome = isBrowserToolName(m.name || ""),
+        appuse = !chrome && isAppuseToolName(m.name || ""),
+        uiVisual = !chrome && !appuse && isUiPolishVisualToolName(m.name || ""),
+        isRead = !chrome && !appuse && !uiVisual && m.name === "read";
+      if (!chrome && !appuse && !uiVisual && !isRead) {
+        otherIndices.push(i);
+        continue;
+      }
+      const kind: ImageKind = chrome
+        ? "chrome"
+        : appuse
+          ? "appuse"
+          : uiVisual
+            ? "uiVisual"
+            : "read";
+      const parsed = resultBody(m);
+      const mediaUrl =
+        chrome && parsed?.value?.mediaReady && typeof parsed.value.url === "string"
+          ? parsed.value.url.trim().replace(/#.*$/, "")
+          : "";
+      if (mediaUrl) {
+        mediaIndices.push(i);
+        continue;
+      }
+      const key = chrome
+        ? `browser:${String(parsed?.value.tabTag ?? parsed?.value.tab ?? "")}`
+        : uiVisual
+          ? `ui:${m.name}`
+          : isRead
+            ? "read"
+            : `appuse:${String(
+                parsed?.value.images?.[0]?.frameStream ??
+                  (m.images[0] as Obj)?.frameStream ??
+                  parsed?.value.images?.[0]?.imageId ??
+                  (parsed?.value.windowId != null ? `win-${parsed.value.windowId}` : "desktop"),
+              )}`;
+      let list = streams.get(key);
+      if (!list) streams.set(key, list = []);
+      list.push({
+        index: i,
+        seq: m.seq ?? (i + 1),
+        key,
+        kind,
+        parsed,
+        imageCount: m.images.length,
+      });
+    }
+    // 1. Per-stream stepped hysteresis: retain up to `high`, batch-evict down to `low`.
+    for (const [key, items] of streams) {
+      const kind = items[0].kind;
+      const streamLow = kind === "uiVisual" ? uiLow : kind === "read" ? readLow : low;
+      const streamHigh = kind === "uiVisual" ? uiHigh : kind === "read" ? readHigh : high;
+      let cut = wm[key] ?? 0;
+      const active = items.filter((it) => it.seq > cut);
+      if (active.length > streamHigh) {
+        const nextCut = active[active.length - streamLow - 1].seq;
+        if (nextCut > cut) {
+          wm[key] = nextCut;
+          cut = nextCut;
+          options.hysteresis.onAdvance?.();
+        }
+      }
+    }
+    // 2. Global retained image cap across browser/appuse/uiVisual streams: batch-evict oldest surviving results when total > maxTotalImages.
+    const surviving: ImageItem[] = [];
+    for (const items of streams.values()) {
+      for (const it of items) {
+        if (it.kind === "read") continue;
+        if (it.seq > (wm[it.key] ?? 0)) surviving.push(it);
+      }
+    }
+    surviving.sort((a, b) => a.seq - b.seq || a.index - b.index);
+    let totalImages = surviving.reduce((sum, it) => sum + it.imageCount, 0);
+    if (totalImages > maxTotalImages) {
+      const targetImages = Math.min(low, maxTotalImages);
+      for (let k = 0; k < surviving.length - 1 && totalImages > targetImages; k++) {
+        const it = surviving[k];
+        if (it.seq > (wm[it.key] ?? 0)) {
+          wm[it.key] = it.seq;
+          options.hysteresis.onAdvance?.();
+        }
+        totalImages -= it.imageCount;
+      }
+    }
+    // 3. Apply eviction for all items at or below their stream's monotonic watermark.
+    for (const items of streams.values()) {
+      for (const it of items) {
+        if (it.seq > (wm[it.key] ?? 0)) continue;
+        const m = rows[it.index];
+        rows[it.index] = omitRowImages(
+          m,
+          m.images!.map(() => false),
+          it.kind,
+          it.parsed,
+        );
+      }
+    }
+    // 4. Preserve standalone mediaReady docs (up to 6 distinct URLs per tab).
+    if (mediaIndices.length) {
+      const mediaTabs = new Map<string, { paths: Set<string>; mediaUrls: Set<string> }>();
+      for (let k = mediaIndices.length - 1; k >= 0; k--) {
+        const idx = mediaIndices[k];
+        const m = rows[idx];
+        const parsed = resultBody(m);
+        const key = `browser:${String(parsed?.value.tabTag ?? parsed?.value.tab ?? "")}`;
+        let tab = mediaTabs.get(key);
+        if (!tab) mediaTabs.set(key, tab = { paths: new Set(), mediaUrls: new Set() });
+        const mediaUrl = String(parsed?.value.url || "").trim().replace(/#.*$/, "");
+        const allowMedia = !tab.mediaUrls.has(mediaUrl) && tab.mediaUrls.size < 6;
+        const keep = m.images!.map((image) => allowMedia && !(image.path && tab.paths.has(image.path)));
+        m.images!.forEach((image, j) => { if (keep[j] && image.path) tab.paths.add(image.path); });
+        if (keep.some(Boolean)) tab.mediaUrls.add(mediaUrl);
+        if (!keep.every(Boolean)) rows[idx] = omitRowImages(m, keep, "chrome", parsed);
+      }
+    }
+    // 5. Trim non-browser/appuse/uiVisual/read tool images only when trimImages is active.
+    if (options.trimImages && otherIndices.length > 2) {
+      for (let k = 0; k < otherIndices.length - 2; k++) {
+        const idx = otherIndices[k];
+        const m = rows[idx];
+        rows[idx] = omitRowImages(m, m.images!.map(() => false), "other", undefined);
+      }
+    }
+    return rows;
+  }
   type Entry = {
     idx: number;
     kind: ImageKind;
@@ -413,7 +709,6 @@ export function historyImages(
     keep: boolean[];
     mediaUrl?: string;
   };
-  const rows = [...input];
   const tight = Boolean(options.trimImages);
   const streams = new Map<string, { minKeep: number; dedupPaths: boolean; entries: Entry[] }>();
   const mediaStreams = new Map<string, Entry[]>();
@@ -542,41 +837,7 @@ export function historyImages(
 
   for (const entry of allEntries) {
     if (entry.keep.every(Boolean)) continue;
-    const m = rows[entry.idx];
-    const parsed = entry.parsed;
-    const valueImages = Array.isArray(parsed?.value.images) ? parsed.value.images : undefined;
-    const omitted = m.images!
-      .map((image, j) => {
-        if (entry.keep[j]) return undefined;
-        if (typeof valueImages?.[j]?.path === "string" && valueImages[j].path) return valueImages[j].path;
-        if (image.path) return image.path;
-        if (entry.kind === "read") {
-          return image.url || (image.blobId ? `sqlite:blob/${image.blobId}` : undefined);
-        }
-        return undefined;
-      })
-      .filter((path, j, all): path is string => Boolean(path) && all.indexOf(path) === j);
-    const notice =
-      entry.kind === "chrome"
-        ? `[截图已移出上下文：${omitted.join("，")}，保留的 images 引用仍可直接用于证据交付；需回看画面用 read 读回，看页面现状请重新截图]`
-        : entry.kind === "appuse"
-          ? `[桌面截图已移出上下文：${omitted.join("，")}，保留的 images 引用仍可直接用于证据交付；需回看画面用 read 或 appuse_recall 读回，看桌面现状请重新观察]`
-          : entry.kind === "read"
-            ? omitted.length
-              ? `[imagesOmitted: 读取图片已移出上下文（${omitted.join("，")}），原始文件保留，需要时可用 read 重新查看]`
-              : "[imagesOmitted: Older read images omitted from model view; original images/metadata remain archived.]"
-            : "Older tool images omitted from model view; original images/metadata remain archived.";
-    const preservedImages = entry.keep.some(Boolean)
-      ? valueImages
-      : valueImages?.map(compactImageRef).filter((ref): ref is Obj => Boolean(ref));
-    rows[entry.idx] = {
-      ...m,
-      images: m.images!.filter((_, j) => entry.keep[j]),
-      text: parsed
-        // Pixels leave the request payload, while compact evidence refs (url/path/snapshotId) remain citable in tool JSON.
-        ? parsed.prefix + JSON.stringify({ ...parsed.value, images: preservedImages?.length ? preservedImages : undefined, imagesOmitted: notice })
-        : (m.text || "") + "\n" + (notice.startsWith("[") ? notice : "[" + notice + "]"),
-    };
+    rows[entry.idx] = omitRowImages(rows[entry.idx], entry.keep, entry.kind, entry.parsed);
   }
   return rows;
 }

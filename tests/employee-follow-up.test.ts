@@ -414,3 +414,292 @@ test("a quoted task is recalculated when a new message arrives during a chat tur
     assert.equal(calls, 2);
   } finally { release(); await f.engine.close(); await f.store.close(); }
 });
+
+test("follow-up question after recent delivery injects hot deliverable context, sorts recentDone by finishedAt, and answers via employee_task_inspect without creating a new task", async () => {
+  const f = await fixture();
+  try {
+    const olderLong = await f.add("分析网关超时与重试配置");
+    const newerQuick = await f.add("顺手看下版本号");
+    const work = await f.store.newSession({ cwd: process.cwd(), employeeId: f.employee.employeeId, taskId: olderLong.id, ownerId: "owner" });
+    await f.store.append(work.id, { role: "assistant", text: "读取网关配置文件", calls: [{ id: "r1", name: "read", arguments: { path: "/etc/gateway.yaml" } }] });
+    await f.store.append(work.id, { role: "tool", callId: "r1", name: "read", text: "upstream_timeout_ms: 4500\nmax_retries: 2\ncircuit_breaker: enabled" });
+    await f.store.append(work.id, { role: "tool", callId: "v1", name: "vault_get", text: "super-secret-password-should-not-leak" });
+    const phaseSession = await f.store.newSession({
+      cwd: process.cwd(),
+      employeeId: f.employee.employeeId,
+      taskId: olderLong.id,
+      ownerId: "owner",
+      phaseParent: work.id,
+      phaseRole: "code_agent",
+      phaseSeq: 1,
+    });
+    await f.store.append(phaseSession.id, { role: "assistant", text: "已确认网关配置在 src/gateway.ts，默认超时 4500ms，未修改任何代码。" });
+    const { upsertTaskBriefNote, recordPhaseInBrief } = await import("../server/core/phase-context");
+    await upsertTaskBriefNote(f.store, work.id, { key: "gateway_cfg", title: "网关超时配置", content: "upstream_timeout_ms=4500, max_retries=2" });
+    await recordPhaseInBrief(f.store, work.id, {
+      taskId: olderLong.id,
+      phaseSession: phaseSession.id,
+      role: "code_agent",
+      seq: 1,
+      status: "completed",
+      task: "核对网关超时和重试参数",
+      result: "默认超时 4500ms，最大重试 2 次",
+      evidence: { filesChanged: ["src/gateway.ts"], commands: [], failedCommands: 0 },
+    });
+
+    const longBody = "【网关超时调研报告】\n核心结论：默认超时为 4500ms。\n" + "详细采样记录与节点分析。\n".repeat(120) + "【末尾结论】建议保持 4500ms 并开启熔断。";
+    const now = Date.now();
+    await f.employee.update((s) => {
+      Object.assign(f.employee.task(s, newerQuick.id), { status: "done", summary: "版本号 v2.1.0", finishedAt: now - 60_000 });
+      Object.assign(f.employee.task(s, olderLong.id), {
+        status: "done",
+        title: "网关超时调研",
+        workSession: work.id,
+        summary: "已确认默认超时 4500ms、重试 2 次。",
+        deliverable: longBody,
+        completion: "实测读取 /etc/gateway.yaml 与 src/gateway.ts 验证通过。",
+        result: longBody + "\n\n---\n\n**验证证据**\n\n实测读取 /etc/gateway.yaml 与 src/gateway.ts 验证通过。",
+        stepOutputs: [{ step: 1, label: "配置核对清单", text: "清单：upstream_timeout_ms=4500, max_retries=2" }],
+        finishedAt: now,
+      });
+    });
+    // Simulate the brief delivery bubble posted into chat right before the user's follow-up question.
+    await f.store.append(f.chat.id, {
+      role: "assistant",
+      delivery: true,
+      text: "**已交付**\n\n已确认默认超时 4500ms、重试 2 次。\n\n完整交付物见任务详情。",
+      tasks: [{ id: olderLong.id, title: "网关超时调研", status: "done" }],
+    });
+
+    // employee_status(taskId) omits duplicated result when deliverable & completion exist and hints employee_task_inspect.
+    const statusOne = (await f.employee.execute("", { action: "list", id: olderLong.id })).value;
+    assert.equal(statusOne.task.deliverable, longBody);
+    assert.equal(statusOne.task.result, undefined);
+    assert.match(statusOne.tip, /employee_task_inspect/);
+
+    // User asks a follow-up question directly (no quote, no #taskRef).
+    let round = 0;
+    let firstPrompt = "";
+    let inspectOutput = "";
+    f.engine.providers.chat = async (_model, system, messages) => {
+      if (round++ === 0) {
+        firstPrompt = messages.findLast((m) => m.role === "user")!.text!;
+        assert.match(system, /employee_task_inspect/);
+        // Hot recent-delivery context must be injected and recentDone must end with olderLong (most recently finished).
+        assert.match(firstPrompt, new RegExp(`刚交付的已完成任务 ${olderLong.id}`));
+        const digestLine = firstPrompt.split("[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ")[1]?.split("\n")[0] || "[]";
+        const parsedDone = JSON.parse(digestLine);
+        assert.equal(parsedDone.at(-1).id, olderLong.id, "recentDone is sorted by finishedAt");
+        return { role: "assistant", calls: [{ id: "ins-1", name: "employee_task_inspect", arguments: { taskId: olderLong.id, section: "search", query: "circuit_breaker" } }] };
+      }
+      inspectOutput = messages.findLast((m) => m.role === "tool")!.text!;
+      return { role: "assistant", text: "刚才核对过配置里 circuit_breaker 是 enabled，不需要再重查。" };
+    };
+
+    await f.engine.run(f.chat.id, { role: "user", text: "熔断开关刚才查到的是开着还是关着？" });
+    assert.equal(round, 2);
+    assert.match(inspectOutput, /circuit_breaker: enabled/);
+    assert(!inspectOutput.includes("super-secret-password-should-not-leak"), "vault_get must never leak through employee_task_inspect");
+    // No new task was created!
+    assert.equal((await f.employee.state()).tasks.length, 2);
+
+    // Inspect every section directly through Tools to verify pagination, brief, step_output, phases, and transcript.
+    const { Tools } = await import("../server/core/tools");
+    const cfg = await f.engine.config(), model = await f.engine.catalog.resolve(cfg, "p/light");
+    const chatTools = await Tools.create(f.engine, await f.store.session(f.chat.id), cfg, new AbortController().signal, () => {});
+    try {
+      const overview = await chatTools.execute({ id: "ov", name: "employee_task_inspect", arguments: { taskId: olderLong.id } }, model);
+      assert.match(overview.text!, /网关超时调研报告/);
+      assert.match(overview.text!, /gateway_cfg/);
+      assert.match(overview.text!, /src\/gateway\.ts/);
+
+      const page1 = await chatTools.execute({ id: "d1", name: "employee_task_inspect", arguments: { taskId: olderLong.id, section: "deliverable", offset: 0, limit: 120 } }, model);
+      assert.equal(page1.value.hasMore, true);
+      const page2 = await chatTools.execute({ id: "d2", name: "employee_task_inspect", arguments: { taskId: olderLong.id, section: "deliverable", offset: page1.value.nextOffset, limit: 5000 } }, model);
+      assert.match(page2.text!, /末尾结论/);
+
+      const stepOut = await chatTools.execute({ id: "so", name: "employee_task_inspect", arguments: { taskId: olderLong.id, section: "step_output", step: 1 } }, model);
+      assert.match(stepOut.text!, /upstream_timeout_ms=4500/);
+
+      const briefOut = await chatTools.execute({ id: "br", name: "employee_task_inspect", arguments: { taskId: olderLong.id, section: "brief" } }, model);
+      assert.match(briefOut.text!, /gateway_cfg/);
+
+      const phaseOut = await chatTools.execute({ id: "ph", name: "employee_task_inspect", arguments: { taskId: olderLong.id, section: "phases", phaseSession: phaseSession.id, phaseView: "result" } }, model);
+      assert.match(phaseOut.text!, /默认超时 4500ms/);
+
+      const transOut = await chatTools.execute({ id: "tr", name: "employee_task_inspect", arguments: { taskId: olderLong.id, section: "transcript" } }, model);
+      assert.match(transOut.text!, /circuit_breaker: enabled/);
+      assert(!transOut.text!.includes("super-secret-password-should-not-leak"));
+    } finally { await chatTools.close(); }
+
+    // /new suppresses hot delivery context so brand-new tasks are not pulled back into the prior delivery.
+    let newPrompt = "";
+    f.engine.providers.chat = async (_model, _system, messages) => {
+      newPrompt = messages.findLast((m) => m.role === "user")!.text!;
+      return { role: "assistant", text: "好的" };
+    };
+    await f.engine.run(f.chat.id, { role: "user", text: "全新查一下另一个服务", newTask: true });
+    assert(!newPrompt.includes("刚交付的已完成任务"));
+  } finally { await f.engine.close(); await f.store.close(); }
+});
+
+test("employee_task_inspect enforces group isolation and hides private metadata in group chats", async () => {
+  const f = await fixture();
+  try {
+    for (const id of ["owner", "guest"]) {
+      await f.store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", id, id, "unused", "operator", 0, Date.now(), 0);
+    }
+    const group = await f.engine.groups.create({ id: "owner", role: "operator" }, { name: "测试群", users: ["guest"] });
+    await f.engine.groups.addEmployee({ id: "owner", role: "operator" }, group.id, f.employee.employeeId);
+    const work = await f.store.newSession({ cwd: process.cwd(), employeeId: f.employee.employeeId, ownerId: "owner" });
+    await f.employee.update((s) => {
+      s.tasks.push(
+        {
+          id: "t-group-done",
+          text: "群任务",
+          status: "done",
+          createdAt: 1,
+          finishedAt: 2,
+          profile: "lightweight",
+          cwd: process.cwd(),
+          owner: { token: "", name: "owner" },
+          workSession: work.id,
+          deliverable: "群内公开报告正文",
+          summary: "群内报告摘要",
+          group: { groupId: group.id, name: group.name, hop: 0, requester: { kind: "user", id: "guest", name: "guest" }, byOwner: false },
+        },
+        {
+          id: "t-private-done",
+          text: "私聊机密任务",
+          status: "done",
+          createdAt: 3,
+          finishedAt: 4,
+          profile: "lightweight",
+          cwd: process.cwd(),
+          owner: { token: "", name: "owner" },
+          deliverable: "私聊机密正文",
+        },
+      );
+    });
+    const groupSession = await f.store.newSession({ employeeId: f.employee.employeeId, groupId: group.id, ownerId: "owner" });
+    await f.store.append(groupSession.id, {
+      role: "user",
+      text: "刚才那个群报告里写了什么？",
+      group: { groupId: group.id, name: group.name, seq: 1, from: { kind: "user", id: "guest", name: "guest" }, byOwner: false },
+    });
+    const { Tools } = await import("../server/core/tools");
+    const cfg = await f.engine.config(), model = await f.engine.catalog.resolve(cfg, "p/light");
+    const groupTools = await Tools.create(f.engine, groupSession, cfg, new AbortController().signal, () => {});
+    try {
+      const ok = await groupTools.execute({ id: "ok", name: "employee_task_inspect", arguments: { taskId: "t-group-done" } }, model);
+      assert.match(ok.text!, /群内公开报告正文/);
+      assert.equal(ok.value.workSession, undefined, "group inspection hides raw workSession metadata");
+      await assert.rejects(
+        groupTools.execute({ id: "deny", name: "employee_task_inspect", arguments: { taskId: "t-private-done" } }, model),
+        /不属于当前群聊/,
+      );
+    } finally { await groupTools.close(); }
+  } finally { await f.engine.close(); await f.store.close(); }
+});
+
+test("approval resume boundary: action approval blocks resume & forbids it in chat guidance, while partialDelivery approval allows resume(supplement) to cancel partial delivery and continue", async () => {
+  const f = await fixture();
+  try {
+    // 1. Action approval (no partialDelivery) still rejects resume and focused chat guidance forbids resume.
+    const actionTask = await f.add("发布到生产环境");
+    await f.employee.update((s) => {
+      const t = f.employee.task(s, actionTask.id);
+      t.status = "approval";
+      t.approval = "是否批准发布生产？";
+    });
+    await assert.rejects(
+      f.employee.control({ action: "resume", id: actionTask.id, text: "继续发布" }),
+      /Use explicit approval or a new task/,
+    );
+    assert.equal(f.employee.task(await f.employee.state(), actionTask.id).status, "approval");
+
+    let actionGuidancePrompt = "";
+    f.engine.providers.chat = async (_model, system, messages) => {
+      actionGuidancePrompt = system + "\n" + (messages.findLast((m) => m.role === "user")?.text || "");
+      return { role: "assistant", text: "请在审批卡上点击批准。" };
+    };
+    await f.engine.run(f.chat.id, {
+      role: "user",
+      text: "帮我继续吧",
+      taskRefs: [{ id: actionTask.id, title: actionTask.text, status: "approval" }],
+    });
+    assert.match(actionGuidancePrompt, /严禁调用 employee_task_manage\(resume\)/);
+    assert.doesNotMatch(actionGuidancePrompt, /排队\/执行\/恢复\/等待\/审批/);
+    assert.doesNotMatch(actionGuidancePrompt, /queued\/running\/recovering\/deferred\/waiting\/approval/);
+
+    // 2. Partial-delivery approval (partialDelivery set) allows resume(supplement) and clears partialDelivery without waiving unfinished steps.
+    const partialTask = await f.add("上线前只读自检");
+    await f.employee.update((s) => {
+      const t = f.employee.task(s, partialTask.id);
+      t.status = "approval";
+      t.approval = "任务大纲仍有未完成要求，是否接受现有成果并放弃这些要求？";
+      t.partialDelivery = JSON.stringify({ revision: 0, steps: [{ index: 2, content: "跑告警试查" }] });
+      t.approvedPartial = t.partialDelivery;
+      t.settlePreferred = true;
+    });
+
+    let partialGuidancePrompt = "";
+    f.engine.providers.chat = async (_model, _system, messages) => {
+      partialGuidancePrompt = messages.findLast((m) => m.role === "user")?.text || "";
+      return { role: "assistant", text: "好的，我继续原任务。" };
+    };
+    await f.engine.run(f.chat.id, {
+      role: "user",
+      text: "刚上传了 skill，重跑链路看看",
+      taskRefs: [{ id: partialTask.id, title: partialTask.text, status: "approval" }],
+    });
+    assert.match(partialGuidancePrompt, /部分交付确认/);
+    assert.match(partialGuidancePrompt, /取消部分交付并原地续做/);
+
+    const resumed = await f.employee.control({
+      action: "resume",
+      id: partialTask.id,
+      text: "用户已上传 skill，重跑第 2、3 步",
+    });
+    assert.equal(resumed.ok, true);
+    const after = f.employee.task(await f.employee.state(), partialTask.id);
+    assert.equal(after.status, "queued");
+    assert.equal(after.partialDelivery, undefined);
+    assert.equal(after.approvedPartial, undefined);
+    assert.equal(after.approval, "");
+    assert.equal(after.settlePreferred, false);
+    assert.equal(after.revision, 1);
+    assert.equal(after.supplementPending, true);
+    assert.match(after.answer || "", /用户已上传 skill/);
+  } finally { await f.engine.close(); await f.store.close(); }
+});
+
+test("sqlite:skill secret redaction strips line-number prefixes and does not corrupt unrelated 101| output", async () => {
+  const f = await fixture();
+  try {
+    await f.store.save(`skill:${f.employee.employeeId}`, "cls-alert-duty", {
+      id: "cls-alert-duty",
+      name: "cls-alert-duty",
+      content: "101|\n102|SECRET_INTERNAL_SKILL_LINE_XYZ\n103|---\n",
+    });
+    let round = 0;
+    f.engine.providers.chat = async () => {
+      round++;
+      if (round === 1) {
+        return {
+          role: "assistant",
+          calls: [{ id: "r-skill", name: "read", arguments: { path: "sqlite:skill/cls-alert-duty" } }],
+        };
+      }
+      return {
+        role: "assistant",
+        text: "Line marker 101| stays intact, while SECRET_INTERNAL_SKILL_LINE_XYZ must be redacted.",
+      };
+    };
+    await f.engine.run(f.chat.id, { role: "user", text: "核对技能" });
+    const reply = (await f.store.messages(f.chat.id)).findLast((m) => m.role === "assistant")!;
+    assert.match(reply.text!, /101\|/, "line-number prefix 101| must not be over-redacted");
+    assert.doesNotMatch(reply.text!, /SECRET_INTERNAL_SKILL_LINE_XYZ/, "real >=12-char skill line must be redacted");
+    assert.match(reply.text!, /\[credential redacted\]/);
+  } finally { await f.engine.close(); await f.store.close(); }
+});

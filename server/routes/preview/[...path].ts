@@ -20,5 +20,8 @@ export default defineEventHandler(async (event) => {
   for (const [key, value] of Object.entries(response.headers)) {
     setHeader(event, key, value);
   }
+  if (response.status === 200 && event.method === "GET" && response.body && response.body.byteLength > 0) {
+    return response.body;
+  }
   return send(event, response.body ?? Buffer.alloc(0));
 });

@@ -898,6 +898,37 @@ const RE_CURIOUS = /为什么|啥原理|什么原理|怎么实现|好奇|研究�
 const RE_RUDE = /垃圾|废物|智障|蠢货|笨死|傻逼|傻瓜|滚开|滚蛋|滚吧|瞎搞|胡扯|有病|废话连篇|太烂|真差劲|没用|useless|stupid|idiot|trash|garbage/i;
 const RE_IMPATIENT = /快点|赶紧|怎么还没|磨蹭|磨叽|到底行不行|能不能快|催一下|等半天|慢死|hurry up|too slow/i;
 const RE_CORRECTION = /搞错了|理解错了|不是这个意思|答非所问|说错了|做错了|重写|不对啊|完全不对|wrong|incorrect/i;
+const RE_EXPLICIT_TECHNICAL_CORRECTION =
+  /(?:改|建|切|合|推|写|配|选|用|提|跑)错了|(?:分支|基线|代码|提交|合入|合并|配置|路径|目录|目标|顺序|方向|逻辑|结果)(?:建|切|改|合|推|选|弄|搞)?错了|不是这样(?:合入|合并|处理|操作|改|做|推|建|切)|(?:不该|别|不要)(?:再)?(?:这么|这样)(?:做|改|合|推|操作|处理)|(?:别再|不要再)(?:强推|强制推送|force[\s-]?push|改基线|改写基线|重置基线|改写历史|重建(?:原|同名)?分支|删分支|删除分支|反向合(?:并|入)|直接覆盖)|(?:下次|以后)(?:不要|别|别再|千万别|记得别|切记别)|记住(?:不要|别|不能|严禁)|\bwrong\s+(?:branch|base|baseline|target|commit|merge)\b/i;
+const RE_DELIVERY_TECHNICAL_CORRECTION =
+  /(?:应该|应当|本来应该|原本应该|要|得|需|须)(?:先)?基于(?!\s*(?:哪|什么|啥|何))|(?:不应该|不应当|不该|不能|别|不要|勿)(?:再)?(?:基于|强推|强制推送|force[\s-]?push|改基线|改写基线|重置基线|改写历史|重建(?:原|同名)?分支|删分支|删除分支|反向合(?:并|入)|直接(?:覆盖|重置|重建|强推)|把.+?(?:合入|合并|重置|重建|覆盖)|从.+?切(?:出|分支)?|擅自|跳过|绕过)|(?:分支|基线|合入|合并|方向|顺序|做法|方式)(?:不对|有误|反了|搞反了)|(?:应该|应当|本来应该|需要|改用|改为)(?:用|走|保持|保留|从)?[^，。！？?\n]{0,24}(?:原基线|原分支|cherry-?pick|worktree|detached|单独授权|审批)|\b(?:don'?t|do not|never)\s+(?:force[- ]?push|rewrite|reset|overwrite|delete\s+(?:the\s+)?branch|merge\s+\S+\s+into)\b|\bshould(?:n'?t|\s+not)?\s+(?:be\s+)?based\s+on\b/i;
+const RE_CASUAL_QUESTION_CLAUSE =
+  /^(?:请问|想问下?|问一下|顺便问下?|请教一下?)|(?:哪个|哪条|哪种|什么|啥|还是|吗|呢|么|是否|是不是|能不能|可不可以|要不要)[^。！!\n]*[？?]\s*$|^(?:what|which|how|why|can|could|should|is|are|do|does|would)\b[^.!]*\?\s*$/i;
+const RE_NEW_TASK_CLAUSE =
+  /^(?:新任务|新需求|帮我(?:新开|新建|做个|写个|查一下|看下|看看)|麻烦(?:帮我)?(?:新建|做个|写个|查一下|看下))/;
+
+/**
+ * Detect both explicit corrections (`RE_CORRECTION` / explicit mistake or prohibition directives)
+ * and polite technical corrections directed at a recent task delivery (e.g. branch baseline or
+ * merge/push workflow corrections), while filtering out casual questions and acknowledgments.
+ */
+export function isTechnicalCorrection(text: string, hasRecentTaskDelivery: boolean): boolean {
+  const clean = String(text || "").trim();
+  if (!clean) return false;
+  if (RE_CORRECTION.test(clean)) return true;
+  if (RE_EXPLICIT_TECHNICAL_CORRECTION.test(clean)) return true;
+  if (!hasRecentTaskDelivery) return false;
+  const clauses = clean
+    .split(/(?<=[。！？!?;\r\n])/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  for (const clause of clauses) {
+    if (RE_CASUAL_QUESTION_CLAUSE.test(clause)) continue;
+    if (RE_NEW_TASK_CLAUSE.test(clause)) continue;
+    if (RE_DELIVERY_TECHNICAL_CORRECTION.test(clause)) return true;
+  }
+  return false;
+}
 const RE_APOLOGY = /抱歉|不好意思|对不起|刚才语气重|冤枉你|别介意|sorry|my bad|apologize/i;
 
 export function analyzeMessageSignals(text: string): MessageSignals {
@@ -961,6 +992,25 @@ export async function ensureBond(
   return created;
 }
 
+const deletedSoulEmployees = new WeakMap<Store, Set<string>>();
+const soulQueues = new WeakMap<Store, Map<string, Promise<void>>>();
+const pendingSoulWritesByStore = new WeakMap<Store, Set<Promise<void>>>();
+const allPendingSoulWrites = new Set<Promise<void>>();
+
+function isSoulDeleted(store: Store, employeeId: string): boolean {
+  return Boolean(deletedSoulEmployees.get(store)?.has(employeeId));
+}
+
+function markSoulDeleted(store: Store, employeeId: string, deleted: boolean): void {
+  let set = deletedSoulEmployees.get(store);
+  if (deleted) {
+    if (!set) deletedSoulEmployees.set(store, set = new Set());
+    set.add(employeeId);
+  } else {
+    set?.delete(employeeId);
+  }
+}
+
 /** 新建 Bot 时在创建事务内调用：随机抽卡生成性格并初始化归属主人关系。 */
 export async function initEmployeeSoul(
   store: Store,
@@ -968,6 +1018,7 @@ export async function initEmployeeSoul(
   ownerId?: string,
   now = Date.now(),
 ): Promise<EmployeeSoul> {
+  markSoulDeleted(store, employeeId, false);
   const soul = rollSoul(employeeId, now);
   await store.save(SOUL_KIND, employeeId, soul);
   if (ownerId) {
@@ -979,6 +1030,7 @@ export async function initEmployeeSoul(
 
 /** 删除 Bot 时在删除事务内清理其性格与所有分用户关系。 */
 export async function deleteEmployeeSoul(store: Store, employeeId: string) {
+  markSoulDeleted(store, employeeId, true);
   await store.remove(SOUL_KIND, employeeId);
   const prefix = `${employeeId}:`;
   const all = await store.all("SELECT id FROM objects WHERE kind=?", BOND_KIND);
@@ -989,19 +1041,74 @@ export async function deleteEmployeeSoul(store: Store, employeeId: string) {
   }
 }
 
+export type ObserveUserMessageInput = {
+  employeeId: string;
+  ownerId?: string;
+  userId?: string;
+  text: string;
+  channel: "private" | "group";
+  now?: number;
+};
+
 export async function observeUserMessage(
   store: Store,
-  input: {
-    employeeId: string;
-    ownerId?: string;
-    userId?: string;
-    text: string;
-    channel: "private" | "group";
-    now?: number;
-  },
+  input: ObserveUserMessageInput,
+): Promise<{ soul: EmployeeSoul; bond?: EmployeeBond }> {
+  return await observeUserMessageInternal(store, input, false);
+}
+
+/**
+ * Queue `observeUserMessage` off the synchronous LLM turn hot path while serializing writes
+ * per `(store, employeeId)` and safely skipping employees deleted before commit.
+ * Call `flushSoulUpdates(store)` during Engine shutdown.
+ */
+export function queueObserveUserMessage(store: Store, input: ObserveUserMessageInput): Promise<void> {
+  if (isSoulDeleted(store, input.employeeId)) return Promise.resolve();
+  let queues = soulQueues.get(store);
+  if (!queues) soulQueues.set(store, queues = new Map());
+  let pending = pendingSoulWritesByStore.get(store);
+  if (!pending) pendingSoulWritesByStore.set(store, pending = new Set());
+  const prev = queues.get(input.employeeId) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      if (isSoulDeleted(store, input.employeeId)) return;
+      await observeUserMessageInternal(store, input, true);
+    })
+    .then(() => undefined, () => undefined);
+  const tail = next.finally(() => {
+    allPendingSoulWrites.delete(tail);
+    pending!.delete(tail);
+    if (queues!.get(input.employeeId) === tail) queues!.delete(input.employeeId);
+  });
+  queues.set(input.employeeId, tail);
+  pending.add(tail);
+  allPendingSoulWrites.add(tail);
+  return tail;
+}
+
+/** Await all queued background soul updates (globally or for a specific `Store`). */
+export async function flushSoulUpdates(store?: Store): Promise<void> {
+  if (store) {
+    const pending = pendingSoulWritesByStore.get(store);
+    while (pending && pending.size) {
+      await Promise.allSettled([...pending]);
+    }
+    return;
+  }
+  while (allPendingSoulWrites.size) {
+    await Promise.allSettled([...allPendingSoulWrites]);
+  }
+}
+
+async function observeUserMessageInternal(
+  store: Store,
+  input: ObserveUserMessageInput,
+  skipIfDeleted: boolean,
 ): Promise<{ soul: EmployeeSoul; bond?: EmployeeBond }> {
   const now = input.now ?? Date.now();
   return await store.transaction(async () => {
+    if (skipIfDeleted && isSoulDeleted(store, input.employeeId)) return undefined as any;
     const soul = await ensureSoul(store, input.employeeId, now);
     const spec = PERSONALITIES[soul.personality];
     const signals = analyzeMessageSignals(input.text);

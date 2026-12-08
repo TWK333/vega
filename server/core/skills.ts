@@ -79,7 +79,7 @@ function ignored(path: string) {
 }
 type File = { path: string; data: Buffer; mode: number };
 export function unpackSkill(data: Uint8Array): File[] {
-  assert(data.length <= 32 << 20, "Skill ZIP exceeds32MiB");
+  assert(data.length <= 32 << 20, "Skill ZIP exceeds 32MiB");
   let total = 0,
     count = 0;
   const seen = new Set<string>();
@@ -93,11 +93,11 @@ export function unpackSkill(data: Uint8Array): File[] {
         "Duplicate or case-colliding skill path",
       );
       seen.add(path.toLowerCase());
-      assert(file.originalSize <= 16 << 20, "Skill file exceeds16MiB");
+      assert(file.originalSize <= 16 << 20, "Skill file exceeds 16MiB");
       total += file.originalSize;
       assert(
         total <= 64 << 20 && seen.size <= 512,
-        "Skill exceeds64MiB or512 files",
+        "Skill exceeds 64MiB or 512 files",
       );
       return true;
     },
@@ -112,7 +112,7 @@ async function directoryFiles(root: string): Promise<File[]> {
   const out: File[] = [];
   let total = 0;
   async function walk(dir: string, depth: number) {
-    assert(depth <= 8, "Skill nesting exceeds8");
+    assert(depth <= 8, "Skill nesting exceeds 8");
     for (const entry of await readdir(dir, { withFileTypes: true })) {
       const file = join(dir, entry.name),
         path = relative(root, file).split(sep).join("/");
@@ -121,11 +121,11 @@ async function directoryFiles(root: string): Promise<File[]> {
       assert(!st.isSymbolicLink(), "Skill bundles must not contain symlinks");
       if (st.isDirectory()) await walk(file, depth + 1);
       else if (st.isFile()) {
-        assert(st.size <= 16 << 20, "Skill file exceeds16MiB");
+        assert(st.size <= 16 << 20, "Skill file exceeds 16MiB");
         total += st.size;
         assert(
           total <= 64 << 20 && out.length < 512,
-          "Skill exceeds64MiB or512 files",
+          "Skill exceeds 64MiB or 512 files",
         );
         out.push({
           path: skillEntry(path),
@@ -145,7 +145,7 @@ async function findRoot(
 ): Promise<string | undefined> {
   assert(
     ++budget.n <= 512,
-    "Skill discovery exceeds512 directories; choose a narrower root",
+    "Skill discovery exceeds 512 directories; choose a narrower root",
   );
   try {
     if ((await stat(join(root, "SKILL.md"))).isFile()) return root;
@@ -170,7 +170,7 @@ export async function importSkill(
   let files: File[];
   if (info.isDirectory()) {
     const root = await findRoot(source);
-    assert(root, "No SKILL.md found within4 directories");
+    assert(root, "No SKILL.md found within 4 directories");
     files = await directoryFiles(root);
   } else if (extname(source).toLowerCase() === ".zip") {
     files = unpackSkill(await readFile(source));
@@ -189,14 +189,14 @@ export async function importSkill(
   } else {
     assert(
       source.toLowerCase().endsWith("skill.md"),
-      "Import a skill directory,SKILL.md orZIP",
+      "Import a skill directory, SKILL.md or ZIP",
     );
     files = await directoryFiles(dirname(source));
   }
   const main = files.find((f) => f.path === "SKILL.md");
   assert(
     main && main.data.length <= 128 << 10,
-    "SKILL.md missing or exceeds128KiB",
+    "SKILL.md missing or exceeds 128KiB",
   );
   const inputText = new TextDecoder("utf-8", { fatal: true }).decode(main.data),
     metadata = skillMetadata(
@@ -263,14 +263,17 @@ export async function importSkill(
     next: "Skill scripts are not executed on import; read SKILL.md before using them. All resources are stored in SQLite.",
   };
 }
+export function skillCacheKey(skill: { employeeId?: unknown; id?: unknown; digest?: unknown }): string {
+  return createHash("sha256")
+    .update((skill.employeeId || "") + ":" + skill.id + ":" + skill.digest)
+    .digest("hex");
+}
 const locks = new Map<string, Mutex>();
 export async function materializeSkill(store: Store, skill: Obj, cloud?: CloudRuntime) {
   const { mkdir, lstat, readFile, realpath, writeFile, rename, chmod, rm } = cloud?.fs || filesystem;
   if (!skill.assets?.length)
     return { path: "sqlite:skill/" + skill.id, resourceRoot: undefined };
-  const safe = createHash("sha256")
-      .update((skill.employeeId || "") + ":" + skill.id + ":" + skill.digest)
-      .digest("hex"),
+  const safe = skillCacheKey(skill),
     root = resolve(
       cloud ? join((await cloud.identity()).home, "skills") : process.env.VEGA_SKILL_CACHE || join(tmpdir(), "vega-skill-cache"),
       safe,

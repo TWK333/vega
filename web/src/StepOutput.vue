@@ -5,6 +5,7 @@ import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import MessageText from "./MessageText.vue";
 import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
+import { previewHtml } from "./html-preview.js";
 
 const props = defineProps({ output: Object, archiveBase: String, employeeId: String, taskId: String, groupId: String, initiallyOpen: Boolean });
 const exportOpen = ref(false), exporting = ref(false), contentOpen = ref(props.initiallyOpen), error = ref(""), exportWrap = ref(null);
@@ -50,7 +51,6 @@ async function runPreview() {
   exporting.value = true;
   error.value = "";
   try {
-    const { previewHtml } = await import("./export-result.js");
     await previewHtml({
       title: exportTitleOf(props.output.label, "步骤产物"),
       markdown: props.output.text,

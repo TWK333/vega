@@ -19,6 +19,44 @@ const TOWN_EVENT_TYPES = new Set([
   "town_trophy",
 ]);
 export const COOKIE = "vega_session";
+export const HTML_PREVIEW_FORM_MAX_BYTES = 48 << 20;
+export function isHtmlPreviewFormPost(event: H3Event, path: string) {
+  if (path !== "/api/previews/html" || event.method !== "POST") return false;
+  const mime = (getHeader(event, "content-type") || "").split(";")[0].trim().toLowerCase();
+  return mime === "application/x-www-form-urlencoded";
+}
+export async function readBodyText(event: H3Event, max: number) {
+  const length = Number(event.node.req.headers["content-length"] || 0);
+  check(!length || length <= max, 413, "Request body too large");
+  const direct = (event.node.req as any).body,
+    chunks: Buffer[] = direct == null ? [] : [Buffer.from(direct)];
+  let bytes = chunks[0]?.length || 0;
+  check(bytes <= max, 413, "Request body too large");
+  // shortcut: Nitro localFetch exposes body directly; remove when mock requests support async iteration.
+  // Body-less requests (e.g. realtime-channel POSTs without data) carry neither length nor chunked encoding;
+  // Nitro's mock request cannot be async-iterated, so treat them as empty instead of a 500.
+  const bodyless = direct == null && !length && !event.node.req.headers["transfer-encoding"];
+  if (direct == null && !bodyless)
+    for await (const c of event.node.req) {
+      bytes += c.length;
+      check(bytes <= max, 413, "Request body too large");
+      chunks.push(Buffer.from(c));
+    }
+  return Buffer.concat(chunks).toString("utf8");
+}
+export async function bodyForm(event: H3Event, max: number) {
+  if (event.context._parsedFormBody) {
+    return event.context._parsedFormBody as Record<string, string>;
+  }
+  const raw = await readBodyText(event, max);
+  const params = new URLSearchParams(raw);
+  const data: Record<string, string> = Object.create(null);
+  params.forEach((value, key) => {
+    if (!(key in data)) data[key] = value;
+  });
+  event.context._parsedFormBody = data;
+  return data;
+}
 export function publicSiteURL(event: H3Event) {
   const configured = process.env.VEGA_PUBLIC_URL;
   if (configured) {
@@ -42,9 +80,9 @@ export function publicSiteURL(event: H3Event) {
 export function publicOrigin(event: H3Event) {
   return new URL(publicSiteURL(event)).origin;
 }
-export function sameOrigin(event: H3Event) {
+export function sameOrigin(event: H3Event, opts?: { allowNullOrigin?: boolean }) {
   const origin = getHeader(event, "origin");
-  if (origin)
+  if (origin && !(opts?.allowNullOrigin && origin === "null"))
     check(
       origin === publicOrigin(event),
       403,
@@ -91,7 +129,12 @@ export async function gate(event: H3Event, path: string) {
   if (path.startsWith("/api/local-agent/chat/") && event.method === "POST") return;
   // 对外 MCP：Cursor / Claude 等只带该配置自己的令牌。不走网站 cookie、CSRF 或同源限制，令牌也不能用于其它 API。
   if (/^\/api\/mcp\/[^/]+$/.test(path)) return;
-  sameOrigin(event);
+  sameOrigin(event, { allowNullOrigin: isHtmlPreviewFormPost(event, path) });
+  check(
+    event.method === "GET" || event.method === "POST",
+    405,
+    "Only GET and POST requests are allowed",
+  );
   if (path === "/api/health") {
     check(
       event.method === "GET" &&
@@ -113,12 +156,18 @@ export async function gate(event: H3Event, path: string) {
   const session = await auth.authenticate(getCookie(event, COOKIE));
   check(session, 401, "Please sign in");
   event.context.principal = session;
-  if (!["GET", "HEAD", "OPTIONS"].includes(event.method))
+  if (event.method !== "GET") {
+    let csrfToken = getHeader(event, "x-csrf-token") || "";
+    if (!csrfToken && isHtmlPreviewFormPost(event, path)) {
+      const form = await bodyForm(event, HTML_PREVIEW_FORM_MAX_BYTES);
+      csrfToken = typeof form._csrf === "string" ? form._csrf : "";
+    }
     check(
-      equal(getHeader(event, "x-csrf-token") || "", session.csrf),
+      equal(csrfToken, session.csrf),
       403,
       "Invalid CSRF token; reload and sign in again",
     );
+  }
   if (path.startsWith("/api/auth/")) return;
   if (/^\/api\/local-agent\/(ticket|revoke)$/.test(path) && event.method === "POST") return;
   if (/^\/api\/clients\/[^/]+$/.test(path) && event.method === "GET") return;
@@ -144,7 +193,7 @@ export async function gate(event: H3Event, path: string) {
   if (/^\/api\/groups(?:\/|$)/.test(path)) return;
   // 本人的密码本及个人工作原则：属于账号，不要求管理员权限。
   if (/^\/api\/me\/vault(?:\/|$)/.test(path)) return;
-  if (path === "/api/me/work-principles" && ["GET", "PUT"].includes(event.method)) return;
+  if (path === "/api/me/work-principles" && ["GET", "POST"].includes(event.method)) return;
   // 每人自己的对外 MCP：任何已登录账号都能管理自己的配置，管不了别人的，也不因此获得管理权限。
   if (/^\/api\/me\/external-mcp(?:\/|$)/.test(path)) return;
   // 每人自己的工作区文件：非只读账号可读写，只读账号仅允许浏览、预览、下载与打包导出。
@@ -152,7 +201,6 @@ export async function gate(event: H3Event, path: string) {
     /^\/api\/me\/workspace(?:\/|$)/.test(path) &&
     (role === "operator" ||
       event.method === "GET" ||
-      event.method === "HEAD" ||
       (path === "/api/me/workspace/zip" && event.method === "POST"))
   )
     return;
@@ -163,8 +211,7 @@ export async function gate(event: H3Event, path: string) {
   if (
     role === "operator" &&
     ((path === "/api/sessions" && event.method === "POST") ||
-      (/^\/api\/sessions\//.test(path) &&
-        ["POST", "DELETE"].includes(event.method)))
+      (/^\/api\/sessions\//.test(path) && event.method === "POST"))
   )
     return;
   if (

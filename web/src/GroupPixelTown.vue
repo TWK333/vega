@@ -777,7 +777,7 @@ async function updateTownSetting(patch) {
     vividness.value = patch.vividness;
   }
   try {
-    const res = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/settings`, "PATCH", body);
+    const res = await props.api(`/groups/${encodeURIComponent(props.groupId)}/town/settings`, "POST", body);
     if (res) {
       if (res.vividness) vividness.value = res.vividness;
       residentMode.value = resolveResidentModeFromTown(res);

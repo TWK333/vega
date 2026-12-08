@@ -767,7 +767,9 @@ test("compress.ts avoids double JSON.stringify on small API responses and compre
   });
   hooks.get("request")!(sendPreview.event);
   const jsBuf = Buffer.from("console.log('hello preview');\n".repeat(150));
-  await new Promise<void>((yes) => sendPreview.res.end(jsBuf, yes));
+  const endDone = new Promise<void>((yes) => sendPreview.res.end(jsBuf, yes));
+  assert.equal((sendPreview.event as any)._handled, true, "async res.end compression must mark h3 event handled synchronously to prevent 204 blank responses");
+  await endDone;
   assert.equal(sendPreview.resHeaders.get("content-encoding"), "br");
   assert(Buffer.isBuffer(sendPreview.endedBody));
   assert.equal(brotliDecompressSync(sendPreview.endedBody).toString("utf8"), jsBuf.toString("utf8"));

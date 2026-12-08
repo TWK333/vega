@@ -31,6 +31,10 @@ const CONFLICT_SUFFIX = ".vega-conflict-";
 const SCAN_TIMEOUT_MS = 120_000;
 const CLOUD_ROOT = ".vega/handoffs";
 const CHECKPOINT_ROOT = ".vega/checkpoints";
+const AGENT_IO_CONCURRENCY = 6;
+const CLOUD_IO_CONCURRENCY = 8;
+const VERIFIED_BLOB_LIMIT = 4096;
+const INCOMPLETE_BROWSER_THROTTLE_MS = 30_000;
 /** 没有已确认的文件检查点时，硬退出沿用这句话，不把云端旧副本当成工作区。 */
 const OFFLINE_NOTE = "本地客户端已离线，以还原点为准，离线期间的新文件不在其中；本机文件没有带过来，动手前先核对现场；缺少必要文件或无法核验时用 task_ask_user 问用户，不凭空补写";
 
@@ -108,6 +112,9 @@ export type HandoffDeps = {
 
 const join = (cwd: string, path: string) => (cwd.endsWith("/") || cwd.endsWith("\\") ? cwd + path : cwd + "/" + path);
 const dirname = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+const originOfUrl = (url: unknown) => { try { return new URL(String(url)).origin; } catch { return ""; } };
+const isAutoCloud = (record?: HandoffRecord): record is HandoffRecord & { clientId: string } =>
+  !!record && record.where === "cloud" && record.phase === "ready" && record.source === "auto" && !!record.clientId;
 const sameFiles = (left: HandoffFile[] = [], right: HandoffFile[] = []) => {
   if (left.length !== right.length) return false;
   const hashes = new Map(right.map((file) => [file.path, file.hash]));
@@ -118,12 +125,116 @@ const sameSkipped = (left: CheckpointSkip[] = [], right: CheckpointSkip[] = []) 
   const reasons = new Map(right.map((item) => [item.path, item.reason]));
   return left.every((item) => reasons.get(item.path) === item.reason);
 };
+async function runPool<T>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<void>) {
+  if (!items.length) return;
+  let next = 0;
+  let failed: unknown;
+  const worker = async () => {
+    while (next < items.length) {
+      if (failed !== undefined) return;
+      const index = next++;
+      try {
+        await fn(items[index], index);
+      } catch (error) {
+        if (failed === undefined) failed = error;
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failed !== undefined) throw failed;
+}
+
+type AutoCloudEntry = { taskId: string; ownerId: string; employeeId: string; clientId: string };
+type PreloadedClients = {
+  employees: { employee: Employee; profile: any; state: any }[];
+  recordsByTask: Map<string, HandoffRecord>;
+};
 
 /** Handoff steps are serialised per task: two transfers must never interleave. */
 export class TaskHandoffs {
   private locks = new Map<string, Promise<any>>();
   private settled = new Map<string, number>();
+  /** In-memory index of active auto-cloud handoffs so backHome() is O(1) when none exist. */
+  private autoCloudTasks?: Map<string, AutoCloudEntry>;
+  private autoCloudEpoch = 0;
+  /** Per-employee policy cache, invalidated synchronously on configure() and dropEmployee(). */
+  private policyCache = new Map<string, HandoffPolicy>();
+  /** Per-task completed browser sync cache, invalidated on configure(), switch(), and dropEmployee(). */
+  private browserSynced = new Map<string, { employeeId: string; bindingKey: string }>();
+  /** Short-lived throttle for incomplete browser syncs caused solely by unopened origins. */
+  private incompleteBrowserSync = new Map<string, {
+    employeeId: string;
+    bindingKey: string;
+    sourceSig: string;
+    targetSig: string;
+    at: number;
+    result: { ok: boolean; origins: string[]; warnings: string[] };
+  }>();
+  /** Bounded LRU of SHA-256-verified object blobs keyed by `${objectsDir}\0${hash}`. */
+  private verifiedBlobs = new Map<string, { size: number; mtimeMs?: number }>();
   constructor(private deps: HandoffDeps) {}
+
+  private applyAutoCloudEntry(taskId: string, record?: HandoffRecord) {
+    this.autoCloudEpoch++;
+    if (!this.autoCloudTasks) return;
+    if (isAutoCloud(record)) {
+      this.autoCloudTasks.set(taskId, { taskId, ownerId: record.ownerId, employeeId: record.employeeId, clientId: record.clientId });
+    } else {
+      this.autoCloudTasks.delete(taskId);
+    }
+  }
+  private scheduleAutoCloudUpdate(taskId: string, record?: HandoffRecord) {
+    const store: any = this.deps.store;
+    if (store?.db?.inTransaction && typeof store.afterCommit === "function") {
+      store.afterCommit(() => this.applyAutoCloudEntry(taskId, record));
+      return;
+    }
+    this.applyAutoCloudEntry(taskId, record);
+  }
+  private async saveRecord(taskId: string, record: HandoffRecord) {
+    await this.deps.store.save(RECORD, taskId, record);
+    this.scheduleAutoCloudUpdate(taskId, record);
+  }
+  private hydrateAutoCloudFrom(records: HandoffRecord[], epoch: number) {
+    const map = new Map<string, AutoCloudEntry>();
+    for (const record of records) {
+      if (isAutoCloud(record)) {
+        map.set(record.taskId, { taskId: record.taskId, ownerId: record.ownerId, employeeId: record.employeeId, clientId: record.clientId });
+      }
+    }
+    if (this.autoCloudEpoch === epoch) this.autoCloudTasks = map;
+    return map;
+  }
+  private async ensureAutoCloudIndex() {
+    if (this.autoCloudTasks) return this.autoCloudTasks;
+    const epoch = this.autoCloudEpoch;
+    const records = (await this.deps.store.objects<HandoffRecord>(RECORD)) || [];
+    return this.hydrateAutoCloudFrom(records, epoch);
+  }
+  /** Fast check of whether an owner currently has auto-handed-off cloud tasks; undefined until hydrated. */
+  hasAutoCloudTasks(ownerId?: string): boolean | undefined {
+    if (!this.autoCloudTasks) return undefined;
+    if (!ownerId) return this.autoCloudTasks.size > 0;
+    for (const entry of this.autoCloudTasks.values()) if (entry.ownerId === ownerId) return true;
+    return false;
+  }
+  private clearEmployeeBrowserCache(employeeId: string, taskIds?: Set<string>) {
+    for (const [taskId, entry] of this.browserSynced) {
+      if (entry.employeeId === employeeId || taskIds?.has(taskId)) this.browserSynced.delete(taskId);
+    }
+    for (const [taskId, entry] of this.incompleteBrowserSync) {
+      if (entry.employeeId === employeeId || taskIds?.has(taskId)) this.incompleteBrowserSync.delete(taskId);
+    }
+  }
+  private rememberBlob(cacheKey: string, meta: { size: number; mtimeMs?: number }) {
+    if (this.verifiedBlobs.has(cacheKey)) this.verifiedBlobs.delete(cacheKey);
+    this.verifiedBlobs.set(cacheKey, meta);
+    if (this.verifiedBlobs.size > VERIFIED_BLOB_LIMIT) {
+      const oldest = this.verifiedBlobs.keys().next().value;
+      if (oldest !== undefined) this.verifiedBlobs.delete(oldest);
+    }
+  }
 
   async record(taskId: string) {
     return this.deps.store.object<HandoffRecord>(RECORD, taskId);
@@ -135,8 +246,16 @@ export class TaskHandoffs {
     for (const record of (await this.deps.store.objects<HandoffRecord>(RECORD)) || []) {
       if (record.employeeId !== employeeId && !ids.has(record.taskId)) continue;
       await this.deps.store.remove(RECORD, record.taskId);
+      this.scheduleAutoCloudUpdate(record.taskId, undefined);
       dropped.push(record);
     }
+    const invalidate = () => {
+      this.policyCache.delete(employeeId);
+      this.clearEmployeeBrowserCache(employeeId, ids);
+    };
+    const store: any = this.deps.store;
+    if (store?.db?.inTransaction && typeof store.afterCommit === "function") store.afterCommit(invalidate);
+    else invalidate();
     return dropped;
   }
   /** 提交后清理已删除热心市民的云端接力工作区与影子检查点目录。 */
@@ -166,9 +285,13 @@ export class TaskHandoffs {
     return { task: employee.task(state, taskId), ownerId: state.ownerId, handoffPolicy: state.handoffPolicy as HandoffPolicy | undefined };
   }
   async policy(employeeId: string): Promise<HandoffPolicy> {
+    const cached = this.policyCache.get(employeeId);
+    if (cached) return cached;
     const employee = await this.deps.employeeFor(employeeId);
     const profile = await this.employeeProfile(employee);
-    return (profile.handoffPolicy as HandoffPolicy) || {};
+    const policy = (profile.handoffPolicy as HandoffPolicy) || {};
+    this.policyCache.set(employeeId, policy);
+    return policy;
   }
   async configure(employeeId: string, input: Obj) {
     const current = await this.policy(employeeId);
@@ -193,6 +316,8 @@ export class TaskHandoffs {
       state.handoffPolicy = next;
       return state;
     });
+    this.policyCache.set(employeeId, next);
+    this.clearEmployeeBrowserCache(employeeId);
     return next;
   }
   /** Which side an explicit named command must run on; undefined keeps the task's current side. */
@@ -339,7 +464,7 @@ export class TaskHandoffs {
         }
       }
       next.note = [...notes, next.browserNote].filter(Boolean).join("；");
-      await this.deps.store.save(RECORD, taskId, next);
+      await this.saveRecord(taskId, next);
       if (shadowCwd && previousShadow && previousShadow !== shadowCwd) await this.dropShadow(cloud, previousShadow);
       return next;
     });
@@ -413,7 +538,7 @@ export class TaskHandoffs {
         next.browserNote = "授权站点的登录态将在首次使用本机浏览器时按需补齐，不覆盖已有登录";
         next.note = [next.note, next.browserNote].filter(Boolean).join("；");
       }
-      await this.deps.store.save(RECORD, taskId, next);
+      await this.saveRecord(taskId, next);
       if (cloud && shadowCwd && previousShadow && previousShadow !== shadowCwd) await this.dropShadow(cloud, previousShadow);
       return next;
     });
@@ -421,34 +546,63 @@ export class TaskHandoffs {
 
   /** 设备回连：自动接到云端执行的任务，若它的工作区在这台回连的设备上，就搬回本机继续（手动交接的仍由用户决定，运行中的等这一轮结束）。 */
   async backHome(ownerId?: string) {
-    for (const employee of await this.deps.employees()) {
-      const profile = await this.employeeProfile(employee);
-      if ((ownerId && profile.ownerId !== ownerId) || profile.sleeping) continue;
-      const state = await employee.state({ runs: false });
-      for (const task of state.tasks) {
-        if (ended(task.status)) continue;
-        const record = await this.record(task.id);
-        if (!record || record.where !== "cloud" || record.phase !== "ready" || record.source !== "auto" || !record.clientId) continue;
-        if (this.running(task)) continue;
-        const agent = this.deps.agents.active(record.ownerId, record.clientId);
-        // 设备不在线就继续留在云端：工作区本来就在这台设备上，回连后接回去。
-        if (!agent) continue;
-        try { await this.toLocal(employee.employeeId, task.id, { source: "auto", clientId: agent.clientId }); }
-        catch { /* 没接住就留在云端，下次回连或手动接回 */ }
+    const index = await this.ensureAutoCloudIndex();
+    if (!index.size) return;
+    const candidates: AutoCloudEntry[] = [];
+    for (const entry of index.values()) {
+      if (ownerId && entry.ownerId !== ownerId) continue;
+      // 设备不在线就继续留在云端：工作区本来就在这台设备上，回连后接回去。
+      if (!this.deps.agents.active(entry.ownerId, entry.clientId)) continue;
+      candidates.push(entry);
+    }
+    if (!candidates.length) return;
+    const employeeCache = new Map<string, { employee: Employee; sleeping: boolean; ownerId?: string }>();
+    for (const entry of candidates) {
+      let info = employeeCache.get(entry.employeeId);
+      if (!info) {
+        try {
+          const employee = await this.deps.employeeFor(entry.employeeId);
+          const profile = await this.employeeProfile(employee);
+          info = { employee, sleeping: !!profile.sleeping, ownerId: profile.ownerId };
+          employeeCache.set(entry.employeeId, info);
+        } catch {
+          continue;
+        }
       }
+      if ((ownerId && info.ownerId !== ownerId) || info.sleeping) continue;
+      let task: Task;
+      try {
+        task = (await this.loadTask(info.employee, entry.taskId)).task;
+      } catch {
+        this.autoCloudTasks?.delete(entry.taskId);
+        continue;
+      }
+      if (ended(task.status)) {
+        this.autoCloudTasks?.delete(entry.taskId);
+        continue;
+      }
+      if (this.running(task)) continue;
+      const record = await this.record(entry.taskId);
+      if (!isAutoCloud(record)) {
+        this.autoCloudTasks?.delete(entry.taskId);
+        continue;
+      }
+      const agent = this.deps.agents.active(record.ownerId, record.clientId);
+      if (!agent) continue;
+      try { await this.toLocal(info.employee.employeeId, task.id, { source: "auto", clientId: agent.clientId }); }
+      catch { /* 没接住就留在云端，下次回连或手动接回 */ }
     }
   }
 
   /** The client came back: merge cloud progress into its workspace without taking the execution right back. */
-  async syncBack(clientId: string, ownerId?: string) {
-    const employees = await this.deps.employees();
-    for (const employee of employees) {
-      const profile = await this.employeeProfile(employee);
-      if ((ownerId && profile.ownerId !== ownerId) || profile.sleeping) continue;
-      const state = await employee.state({ runs: false });
+  async syncBack(clientId: string, ownerId?: string, preloaded?: PreloadedClients) {
+    const entries = preloaded
+      ? preloaded.employees.filter((item) => (!ownerId || item.profile.ownerId === ownerId) && !item.profile.sleeping)
+      : await this.loadEmployeesForOwner(ownerId, true);
+    for (const { state } of entries) {
       for (const task of state.tasks) {
         if (ended(task.status)) continue;
-        const record = await this.record(task.id);
+        const record = preloaded ? preloaded.recordsByTask.get(task.id) : await this.record(task.id);
         if (!record || record.where !== "cloud" || record.phase !== "ready") continue;
         if (record.source === "auto") continue; // 自动接管的由 backHome 搬回本机，不单独回传
         if (!record.clientId || record.clientId !== clientId) continue;
@@ -456,24 +610,38 @@ export class TaskHandoffs {
         const cloud = this.deps.cloud(state.ownerId || "");
         if (!agent || !cloud || !record.cloudCwd || !record.localCwd) continue;
         await this.exclusive(task.id, async () => {
-          const [local, remote] = await Promise.all([this.scanLocal(agent, record.localCwd!), this.scanCloud(cloud, record.cloudCwd!)]);
-          const applied = await this.applyLocal(agent, record.localCwd!, record.base, remote, "cloud");
+          const fresh = (await this.record(task.id)) || record;
+          if (fresh.where !== "cloud" || fresh.phase !== "ready" || fresh.source === "auto" || fresh.clientId !== clientId || !fresh.cloudCwd || !fresh.localCwd) return;
+          const [local, remote] = await Promise.all([this.scanLocal(agent, fresh.localCwd), this.scanCloud(cloud, fresh.cloudCwd)]);
+          const applied = await this.applyLocal(agent, fresh.localCwd, fresh.base, remote, "cloud");
           const merged = manifest([
             ...local.files.map((file) => ({ ...file, data: local.contents.get(file.path) })),
             ...remote.files.filter((file) => !local.contents.has(file.path)).map((file) => ({ ...file, data: remote.contents.get(file.path) })),
           ]);
-          await this.deps.store.save(RECORD, task.id, {
-            ...record,
+          const updated: HandoffRecord = {
+            ...fresh,
             base: merged,
             at: Date.now(),
             conflicts: applied.conflicts,
             note: applied.conflicts.length
               ? `已回传云端成果；${applied.conflicts.length} 个文件两边都改过，本地原文件保留，云端版本另存 ${CONFLICT_SUFFIX}cloud`
               : `已回传云端成果；执行权仍在云端，需要时手动接回本机`,
-          } satisfies HandoffRecord);
+          };
+          await this.saveRecord(task.id, updated);
+          preloaded?.recordsByTask.set(task.id, updated);
         });
       }
     }
+  }
+
+  private async probeOpenOrigins(chrome: Chrome, allowed: Set<string>, signal: AbortSignal): Promise<string> {
+    const { tabs } = (await chrome.bridge.request("tabs", {}, signal)) as Obj;
+    const open = new Set<string>();
+    for (const tab of Array.isArray(tabs) ? tabs : []) {
+      const origin = originOfUrl(tab?.url);
+      if (origin && allowed.has(origin)) open.add(origin);
+    }
+    return [...open].sort().join(",");
   }
 
   /**
@@ -484,14 +652,22 @@ export class TaskHandoffs {
   async ensureBrowserState(session: Session) {
     const employeeId = session.employeeId, taskId = session.taskId;
     if (!employeeId || !taskId) return;
-    const employee = await this.deps.employeeFor(employeeId);
     const sites = (await this.policy(employeeId)).sites || [];
     if (!sites.length) return; // 没授权站点就不擅自搬登录态
     const targetLocal = !!session.localBrowser;
     const targetClient = session.browserClientId || session.clientId || "";
+    const bindingKey = `${targetLocal ? "L" : "C"}:${targetClient}:${sites.join(",")}`;
+    const synced = this.browserSynced.get(taskId);
+    if (synced && synced.employeeId === employeeId && synced.bindingKey === bindingKey) return;
+    const employee = await this.deps.employeeFor(employeeId);
     return this.exclusive("browser:" + taskId, async () => {
+      const syncedInLock = this.browserSynced.get(taskId);
+      if (syncedInLock && syncedInLock.employeeId === employeeId && syncedInLock.bindingKey === bindingKey) return;
       const { task } = await this.loadTask(employee, taskId);
-      if (task.browserSyncedAt && task.browserSyncVersion === 2) return;
+      if (task.browserSyncedAt && task.browserSyncVersion === 2) {
+        this.browserSynced.set(taskId, { employeeId, bindingKey });
+        return;
+      }
       const ownerId = task.execution?.ownerId || task.owner?.token || "";
       const target = await this.browserChrome(task, targetLocal ? "local" : "cloud", targetLocal ? targetClient || undefined : undefined, targetLocal ? session.id : undefined);
       assert(target, targetLocal ? "本机浏览器不可用，登录态未同步" : "云端浏览器不可用，登录态未同步");
@@ -499,15 +675,60 @@ export class TaskHandoffs {
       if (targetLocal) sources.push({ side: "cloud" });
       for (const client of this.deps.onlineClients?.(ownerId) || [])
         if (!targetLocal || client.id !== targetClient) sources.push({ side: "local", clientId: client.id });
+      const allowed = new Set(sites.map((site) => originOfUrl(site) || site));
+      const sourceKey = (source: { side: "local" | "cloud"; clientId?: string }) =>
+        source.side === "cloud" ? "cloud" : "local:" + (source.clientId || "");
+
+      const prevIncomplete = this.incompleteBrowserSync.get(taskId);
+      if (
+        prevIncomplete &&
+        prevIncomplete.employeeId === employeeId &&
+        prevIncomplete.bindingKey === bindingKey &&
+        Date.now() - prevIncomplete.at < INCOMPLETE_BROWSER_THROTTLE_MS
+      ) {
+        try {
+          const targetSig = await this.probeOpenOrigins(target, allowed, AbortSignal.timeout(10_000));
+          if (targetSig === prevIncomplete.targetSig) {
+            const parts: string[] = [];
+            let probeOk = true;
+            for (const source of sources) {
+              const probeKey = session.id + ":sync";
+              try {
+                const origin = await this.browserChrome(task, source.side, source.clientId, probeKey);
+                if (!origin) { probeOk = false; break; }
+                const sig = await this.probeOpenOrigins(origin, allowed, AbortSignal.timeout(10_000));
+                parts.push(`${sourceKey(source)}=${sig}`);
+              } catch {
+                probeOk = false;
+                break;
+              } finally {
+                if (source.side === "local") await this.deps.releaseLocal?.(probeKey).catch(() => {});
+              }
+            }
+            if (probeOk && parts.join(";") === prevIncomplete.sourceSig) {
+              return prevIncomplete.result;
+            }
+          }
+        } catch {
+          // Probe failed; fall through to full sync attempt.
+        }
+      }
+
       const merged: string[] = [];
       const warnings: string[] = [];
       let complete = sources.length > 0, hasState = false;
+      let hadError = false, hasUnopenedOrigin = false;
+      const sourceParts: string[] = [];
+      let lastTargetSig = "";
       for (const source of sources) {
         const probeKey = session.id + ":sync";
         try {
           const origin = await this.browserChrome(task, source.side, source.clientId, probeKey);
-          if (!origin) { complete = false; warnings.push(source.clientId ? `客户端 ${source.clientId.slice(0, 8)} 浏览器不可达` : "云端浏览器不可达"); continue; }
+          if (!origin) { complete = false; hadError = true; warnings.push(source.clientId ? `客户端 ${source.clientId.slice(0, 8)} 浏览器不可达` : "云端浏览器不可达"); continue; }
           const captured = await captureBrowser(origin, sites, AbortSignal.timeout(60_000));
+          sourceParts.push(`${sourceKey(source)}=${(captured.openOrigins || []).join(",")}`);
+          if (captured.storageError) hadError = true;
+          if (captured.missingOrigins?.length) hasUnopenedOrigin = true;
           if (captured.incomplete) complete = false;
           if (!captured.cookies.length && !captured.pages.some((page) => Object.keys(page.localStorage).length || Object.keys(page.sessionStorage).length)) {
             complete = false;
@@ -516,11 +737,15 @@ export class TaskHandoffs {
           }
           hasState = true;
           const applied = await injectBrowser(target, captured, AbortSignal.timeout(90_000));
+          lastTargetSig = (applied.openTargetOrigins || []).join(",");
+          if (applied.writeError) hadError = true;
+          if (applied.missingTargetOrigins?.length) hasUnopenedOrigin = true;
           if (applied.ok || applied.cookies || applied.storage) merged.push(...captured.origins);
           if (!applied.ok) complete = false;
           warnings.push(...applied.warnings);
         } catch (error: any) {
           complete = false;
+          hadError = true;
           warnings.push((source.clientId ? `客户端 ${source.clientId.slice(0, 8)}` : "云端") + "登录态未同步：" + String(error?.message || error).slice(0, 120));
         } finally {
           if (source.side === "local") await this.deps.releaseLocal?.(probeKey).catch(() => {});
@@ -540,14 +765,30 @@ export class TaskHandoffs {
           : "登录态同步未完成：" + (warnings.slice(0, 3).join("；") || "没有可用的登录态来源");
         return state;
       });
-      return { ok: complete && hasState, origins: [...new Set(merged)], warnings };
+      const result = { ok: complete && hasState, origins: [...new Set(merged)], warnings };
+      if (result.ok) {
+        this.incompleteBrowserSync.delete(taskId);
+        this.browserSynced.set(taskId, { employeeId, bindingKey });
+      } else if (!hadError && hasState && hasUnopenedOrigin && sources.length > 0) {
+        this.incompleteBrowserSync.set(taskId, {
+          employeeId,
+          bindingKey,
+          sourceSig: sourceParts.join(";"),
+          targetSig: lastTargetSig,
+          at: Date.now(),
+          result,
+        });
+      } else {
+        this.incompleteBrowserSync.delete(taskId);
+      }
+      return result;
     });
   }
 
   /** A client left for good (past the reconnect grace): take over its tasks unless auto handoff was turned off. */
-  async clientsGone(clientId: string, ownerId?: string) {
+  async clientsGone(clientId: string, ownerId?: string, preloaded?: PreloadedClients) {
     if (this.deps.agents.active(ownerId || "", clientId)) return;
-    await this.takeOver(clientId, ownerId);
+    await this.takeOver(clientId, ownerId, preloaded);
   }
   /** 客户端在线但本地改成了服务端优先：把绑定它的任务搬到云端继续。 */
   async preferCloud(clientId: string, ownerId?: string) {
@@ -562,22 +803,28 @@ export class TaskHandoffs {
     const soft = !!this.deps.agents.active(ownerId || "", clientId);
     return { mode: soft ? "soft" : "hard", ...(await this.takeOver(clientId, ownerId)) };
   }
-  private async takeOver(clientId: string, ownerId?: string) {
-    const done = { tasks: 0, failed: [] as { taskId: string; error: string }[] };
+  private async loadEmployeesForOwner(ownerId?: string, skipSleeping = false) {
     const employees = await this.deps.employees();
-    for (const employee of employees) {
-      const profile = await this.employeeProfile(employee);
-      if ((ownerId && profile.ownerId !== ownerId) || profile.sleeping) continue;
+    const withProfile = await Promise.all(employees.map(async (employee) => ({ employee, profile: await this.employeeProfile(employee) })));
+    const matching = withProfile.filter(({ profile }) => (!ownerId || profile.ownerId === ownerId) && (!skipSleeping || !profile.sleeping));
+    return Promise.all(matching.map(async ({ employee, profile }) => ({ employee, profile, state: await employee.state({ runs: false }) })));
+  }
+  private async takeOver(clientId: string, ownerId?: string, preloaded?: PreloadedClients) {
+    const done = { tasks: 0, failed: [] as { taskId: string; error: string }[] };
+    const entries = preloaded
+      ? preloaded.employees.filter((item) => (!ownerId || item.profile.ownerId === ownerId) && !item.profile.sleeping)
+      : await this.loadEmployeesForOwner(ownerId, true);
+    for (const { employee, profile, state } of entries) {
       const policy = (profile.handoffPolicy as HandoffPolicy) || {};
       // 默认接管：客户端退出或改到服务端优先后就在云端继续，不需要先配置开关。
       if (policy.auto === false || policy.enabled === false) continue;
-      const state = await employee.state({ runs: false });
       for (const task of state.tasks) {
         if (ended(task.status) || task.deviceOnly || task.execution?.localAgent !== true || task.execution?.clientId !== clientId) continue;
-        const record = await this.record(task.id);
+        const record = preloaded ? preloaded.recordsByTask.get(task.id) : await this.record(task.id);
         if (record?.where === "cloud") continue;
         try {
-          await this.toCloud(employee.employeeId, task.id, { source: "auto" });
+          const saved = await this.toCloud(employee.employeeId, task.id, { source: "auto" });
+          preloaded?.recordsByTask.set(task.id, saved);
           done.tasks++;
         } catch (error: any) {
           const message = String(error?.message || error).slice(0, 300);
@@ -589,7 +836,8 @@ export class TaskHandoffs {
             at: Date.now(),
             error: message,
           };
-          await this.deps.store.save(RECORD, task.id, failed);
+          await this.saveRecord(task.id, failed);
+          preloaded?.recordsByTask.set(task.id, failed);
         }
       }
     }
@@ -605,19 +853,25 @@ export class TaskHandoffs {
     const last = this.settled.get(userId) || 0;
     if (Date.now() - last < 400) return;
     this.settled.set(userId, Date.now());
+    const epoch = this.autoCloudEpoch;
+    const [loadedEmployees, allRecords] = await Promise.all([
+      this.loadEmployeesForOwner(userId, false),
+      this.deps.store.objects<HandoffRecord>(RECORD),
+    ]);
+    const records = allRecords || [];
+    if (!this.autoCloudTasks) this.hydrateAutoCloudFrom(records, epoch);
+    const recordsByTask = new Map(records.map((record) => [record.taskId, record]));
+    const preloaded: PreloadedClients = { employees: loadedEmployees, recordsByTask };
     const clientIds = new Set<string>();
-    for (const employee of await this.deps.employees()) {
-      const profile = await this.employeeProfile(employee);
-      if (profile.ownerId !== userId) continue;
-      const state = await employee.state({ runs: false });
+    for (const { state } of loadedEmployees) {
       for (const task of state.tasks) if (task.execution?.clientId) clientIds.add(task.execution.clientId);
     }
-    for (const record of (await this.deps.store.objects<HandoffRecord>(RECORD)) || [])
+    for (const record of records)
       if (record.ownerId === userId && record.clientId) clientIds.add(record.clientId);
     for (const clientId of clientIds) {
       const agent = this.deps.agents.active(userId, clientId);
-      if (agent) await this.syncBack(clientId, userId).catch(() => {});
-      else await this.clientsGone(clientId, userId).catch(() => {});
+      if (agent) await this.syncBack(clientId, userId, preloaded).catch(() => {});
+      else await this.clientsGone(clientId, userId, preloaded).catch(() => {});
     }
     // 回来的设备若仍有绑定它的任务：云端自动接管的那一轮结束后搬回本机继续。
     await this.backHome(userId).catch(() => {});
@@ -645,11 +899,12 @@ export class TaskHandoffs {
   private async exclusive<T>(taskId: string, run: () => Promise<T>): Promise<T> {
     const previous = this.locks.get(taskId) || Promise.resolve();
     const current = previous.then(run, run);
-    this.locks.set(taskId, current.catch(() => {}));
+    const tail = current.catch(() => {});
+    this.locks.set(taskId, tail);
     try {
       return await current;
     } finally {
-      if (this.locks.get(taskId) === current) this.locks.delete(taskId);
+      if (this.locks.get(taskId) === tail) this.locks.delete(taskId);
     }
   }
   private async cloudRoot(cloud: CloudRuntime, taskId: string) {
@@ -702,8 +957,10 @@ export class TaskHandoffs {
         session.cwd = String(target.cwd);
         await this.deps.store.saveSession(session);
       }
-      await this.deps.store.save(RECORD, taskId, record);
+      await this.saveRecord(taskId, record);
     });
+    this.browserSynced.delete(taskId);
+    this.incompleteBrowserSync.delete(taskId);
   }
 
   /** The browser this task would use on one side, if it can be reached at all. `probeKey` gives the local lease a separate key so a sync doesn't take over the task's own lease. */
@@ -755,7 +1012,7 @@ export class TaskHandoffs {
         shadowCwd: saved.shadowCwd,
         checkpoint: saved.checkpoint,
       };
-      await this.deps.store.save(RECORD, taskId, next);
+      await this.saveRecord(taskId, next);
       if (previousShadow && previousShadow !== saved.shadowCwd) await this.dropShadow(cloud, previousShadow);
       return next;
     });
@@ -821,12 +1078,71 @@ export class TaskHandoffs {
     }
     return cloud.cwd(rel);
   }
-  private async blobReady(cloud: CloudRuntime, dir: string, fileHash: string) {
-    if (!/^[0-9a-f]{64}$/.test(fileHash)) return false;
+  private async recordWrittenBlob(cloud: CloudRuntime, dir: string, fileHash: string, size: number) {
+    const cacheKey = `${dir}\0${fileHash}`;
+    const full = join(dir, fileHash);
+    const statFn = typeof cloud.fs.lstat === "function"
+      ? cloud.fs.lstat.bind(cloud.fs)
+      : typeof cloud.fs.stat === "function"
+        ? cloud.fs.stat.bind(cloud.fs)
+        : undefined;
+    if (!statFn) {
+      this.rememberBlob(cacheKey, { size });
+      return;
+    }
     try {
-      const data = Buffer.from(await cloud.fs.readFile(join(dir, fileHash)));
-      return hash(data) === fileHash;
+      const info: any = await statFn(full);
+      if (info && !info.isSymbolicLink?.() && info.isFile?.() && Number(info.size) === size) {
+        this.rememberBlob(cacheKey, { size, mtimeMs: typeof info.mtimeMs === "number" ? info.mtimeMs : undefined });
+      }
     } catch {
+      // Mock filesystems with directory-only lstat skip caching safely.
+    }
+  }
+  /** Fast existence check for immutable content-addressed blobs; materialize() and readShadow() always re-verify full SHA-256 on restore. */
+  private async blobReady(cloud: CloudRuntime, dir: string, fileHash: string, expectedSize?: number) {
+    if (!/^[0-9a-f]{64}$/.test(fileHash)) return false;
+    const cacheKey = `${dir}\0${fileHash}`;
+    const full = join(dir, fileHash);
+    const statFn = typeof cloud.fs.lstat === "function"
+      ? cloud.fs.lstat.bind(cloud.fs)
+      : typeof cloud.fs.stat === "function"
+        ? cloud.fs.stat.bind(cloud.fs)
+        : undefined;
+    let info: any;
+    if (statFn) {
+      try {
+        info = await statFn(full);
+        if (!info || info.isSymbolicLink?.() || !info.isFile?.()) {
+          this.verifiedBlobs.delete(cacheKey);
+          return false;
+        }
+        const size = Number(info.size);
+        if (expectedSize !== undefined && size !== expectedSize) {
+          this.verifiedBlobs.delete(cacheKey);
+          return false;
+        }
+        const cached = this.verifiedBlobs.get(cacheKey);
+        const mtimeMs = typeof info.mtimeMs === "number" ? info.mtimeMs : undefined;
+        if (cached && cached.size === size && (cached.mtimeMs === undefined ? mtimeMs === undefined : cached.mtimeMs === mtimeMs)) {
+          this.rememberBlob(cacheKey, cached);
+          return true;
+        }
+      } catch {
+        this.verifiedBlobs.delete(cacheKey);
+        return false;
+      }
+    }
+    try {
+      const data = Buffer.from(await cloud.fs.readFile(full));
+      if (hash(data) !== fileHash || (expectedSize !== undefined && data.length !== expectedSize)) {
+        this.verifiedBlobs.delete(cacheKey);
+        return false;
+      }
+      this.rememberBlob(cacheKey, { size: data.length, mtimeMs: typeof info?.mtimeMs === "number" ? info.mtimeMs : undefined });
+      return true;
+    } catch {
+      this.verifiedBlobs.delete(cacheKey);
       return false;
     }
   }
@@ -841,19 +1157,32 @@ export class TaskHandoffs {
     const objects = await this.cloudDir(cloud, CHECKPOINT_ROOT + "/" + id + "/objects");
     const shadow = await this.cloudDir(cloud, CHECKPOINT_ROOT + "/" + id + "/s" + seq);
     const written = new Map<string, Buffer>();
+    const needRead: HandoffFile[] = [];
+    const newBlobs = new Map<string, Buffer>();
     for (const file of files) {
       if (!allowed(file.path) || !/^[0-9a-f]{64}$/.test(file.hash)) throw Error("检查点清单无效");
       let data = contents.get(file.path);
       if (data && hash(data) !== file.hash) data = undefined;
       if (!data) {
-        const stored = Buffer.from(await cloud.fs.readFile(join(objects, file.hash)));
-        if (hash(stored) !== file.hash || stored.length !== file.size) throw Error("检查点内容与摘要不一致");
-        data = stored;
-      } else if (!(await this.blobReady(cloud, objects, file.hash))) {
-        await cloud.fs.writeFile(join(objects, file.hash), data, { mode: 0o600 });
+        needRead.push(file);
+      } else {
+        if (!newBlobs.has(file.hash)) newBlobs.set(file.hash, data);
+        written.set(file.path, data);
       }
-      written.set(file.path, data);
     }
+    // Always verify full SHA-256 on objects read back during materialize().
+    await runPool(needRead, CLOUD_IO_CONCURRENCY, async (file) => {
+      const stored = Buffer.from(await cloud.fs.readFile(join(objects, file.hash)));
+      if (hash(stored) !== file.hash || stored.length !== file.size) throw Error("检查点内容与摘要不一致");
+      written.set(file.path, stored);
+    });
+    // Deduplicate writes per unique content hash before writing concurrently.
+    await runPool([...newBlobs.entries()], CLOUD_IO_CONCURRENCY, async ([fileHash, data]) => {
+      if (!(await this.blobReady(cloud, objects, fileHash, data.length))) {
+        await cloud.fs.writeFile(join(objects, fileHash), data, { mode: 0o600 });
+        await this.recordWrittenBlob(cloud, objects, fileHash, data.length);
+      }
+    });
     await this.writeCloud(cloud, shadow, written);
     return shadow;
   }
@@ -919,41 +1248,91 @@ export class TaskHandoffs {
     const seen = new Set<string>();
     const skipped: CheckpointSkip[] = [];
     const hold: string[] = [];
-    const consider = async (path: string, reason: string) => {
-      if (!path || !allowed(path) || seen.has(path)) return;
-      seen.add(path);
-      skipped.push({ path, reason });
-      const old = known.get(path);
-      if (old && !reason.includes("过大") && await this.blobReady(cloud, objects, old.hash)) hold.push(path);
-    };
+    const holdCandidates: HandoffFile[] = [];
+
     if (Array.isArray(listed.skipped)) {
-      for (const item of listed.skipped) await consider(relativePath(item?.path), String(item?.reason || "未纳入检查点"));
+      for (const item of listed.skipped) {
+        const path = relativePath(item?.path);
+        const reason = String(item?.reason || "未纳入检查点");
+        if (!path || !allowed(path) || seen.has(path)) continue;
+        seen.add(path);
+        skipped.push({ path, reason });
+        const old = known.get(path);
+        if (old && !reason.includes("过大")) holdCandidates.push(old);
+      }
     }
-    const entries: { path: string; data?: Buffer; size?: number; hash?: string }[] = [];
-    const readData = new Map<string, Buffer>();
+
+    type FileCandidate = { path: string; old?: HandoffFile; canReuse: boolean };
+    const candidates: FileCandidate[] = [];
+    const reuseCheck: HandoffFile[] = [];
     for (const item of listed.files) {
       const path = relativePath(item?.path);
       if (!path || !allowed(path) || seen.has(path)) continue;
+      seen.add(path);
       const size = Number(item?.size);
-      if (Number.isFinite(size) && size > LIMITS.fileBytes) { await consider(path, "文件过大"); continue; }
-      const listedHash = typeof item?.hash === "string" && /^[0-9a-f]{64}$/.test(item.hash) ? item.hash : "";
-      const old = known.get(path);
-      if (old && listedHash && old.hash === listedHash && (!Number.isFinite(size) || old.size === size) && await this.blobReady(cloud, objects, old.hash)) {
-        seen.add(path);
-        entries.push({ path, size: old.size, hash: old.hash });
+      if (Number.isFinite(size) && size > LIMITS.fileBytes) {
+        skipped.push({ path, reason: "文件过大" });
         continue;
       }
-      const read: Obj = await this.deps.agents.request(agent, "file", { op: "read", cwd, path }, AbortSignal.timeout(SCAN_TIMEOUT_MS));
-      if (read.error || typeof read.content !== "string") { await consider(path, "无法读取"); continue; }
+      const listedHash = typeof item?.hash === "string" && /^[0-9a-f]{64}$/.test(item.hash) ? item.hash : "";
+      const old = known.get(path);
+      const canReuse = !!old && !!listedHash && old.hash === listedHash && (!Number.isFinite(size) || old.size === size);
+      candidates.push({ path, old, canReuse });
+      if (canReuse && old) reuseCheck.push(old);
+    }
+
+    // Check reusable object blobs in parallel using fast stat+cache validation.
+    const reusable = new Set<string>();
+    await runPool(reuseCheck, CLOUD_IO_CONCURRENCY, async (old) => {
+      if (await this.blobReady(cloud, objects, old.hash, old.size)) reusable.add(old.path);
+    });
+
+    // Pipeline local-agent reads with bounded concurrency (below local-agent's 16-op cap).
+    const toRead = candidates.filter((c) => !c.canReuse || !reusable.has(c.path));
+    const readOutcomes = new Map<string, { data?: Buffer; skipReason?: string }>();
+    await runPool(toRead, AGENT_IO_CONCURRENCY, async (candidate) => {
+      const read: Obj = await this.deps.agents.request(agent, "file", { op: "read", cwd, path: candidate.path }, AbortSignal.timeout(SCAN_TIMEOUT_MS));
+      if (read.error || typeof read.content !== "string") {
+        readOutcomes.set(candidate.path, { skipReason: "无法读取" });
+        return;
+      }
       const data = Buffer.from(read.content, "base64");
-      if (data.length > LIMITS.fileBytes) { await consider(path, "文件过大"); continue; }
-      seen.add(path);
-      readData.set(path, data);
-      entries.push({ path, data });
+      if (data.length > LIMITS.fileBytes) {
+        readOutcomes.set(candidate.path, { skipReason: "文件过大" });
+        return;
+      }
+      readOutcomes.set(candidate.path, { data });
+    });
+
+    const entries: { path: string; data?: Buffer; size?: number; hash?: string }[] = [];
+    const readData = new Map<string, Buffer>();
+    for (const candidate of candidates) {
+      if (candidate.canReuse && candidate.old && reusable.has(candidate.path)) {
+        entries.push({ path: candidate.path, size: candidate.old.size, hash: candidate.old.hash });
+        continue;
+      }
+      const outcome = readOutcomes.get(candidate.path);
+      if (!outcome || outcome.skipReason) {
+        const reason = outcome?.skipReason || "无法读取";
+        skipped.push({ path: candidate.path, reason });
+        if (candidate.old && !reason.includes("过大")) holdCandidates.push(candidate.old);
+        continue;
+      }
+      readData.set(candidate.path, outcome.data!);
+      entries.push({ path: candidate.path, data: outcome.data! });
     }
+
     if (listed.truncated) {
-      for (const old of base) if (!seen.has(old.path) && await this.blobReady(cloud, objects, old.hash)) hold.push(old.path);
+      for (const old of base) if (!seen.has(old.path)) holdCandidates.push(old);
     }
+    if (holdCandidates.length) {
+      const holdReady = new Set<string>();
+      await runPool(holdCandidates, CLOUD_IO_CONCURRENCY, async (old) => {
+        if (await this.blobReady(cloud, objects, old.hash, old.size)) holdReady.add(old.path);
+      });
+      for (const old of holdCandidates) if (holdReady.has(old.path)) hold.push(old.path);
+    }
+
     const plan = checkpointPlan(entries, base, LIMITS, hold);
     const confirmed = new Map(plan.files.map((file) => [file.path, file]));
     const contents = new Map<string, Buffer>();
@@ -978,14 +1357,20 @@ export class TaskHandoffs {
         : `工作区超过交接上限（${LIMITS.files} 个文件 / ${LIMITS.bytes} 字节），请缩小范围后再交接`);
     }
     if (listed.truncated) throw Error(`工作区超过交接上限（${LIMITS.files} 个文件 / ${LIMITS.bytes} 字节），请缩小范围后再交接`);
-    const contents = new Map<string, Buffer>();
+    const paths: string[] = [];
+    const seen = new Set<string>();
     for (const item of listed.files) {
       const path = relativePath(item?.path);
-      if (!path || !allowed(path)) continue;
+      if (!path || !allowed(path) || seen.has(path)) continue;
+      seen.add(path);
+      paths.push(path);
+    }
+    const contents = new Map<string, Buffer>();
+    await runPool(paths, AGENT_IO_CONCURRENCY, async (path) => {
       const read: Obj = await this.deps.agents.request(agent, "file", { op: "read", cwd, path }, AbortSignal.timeout(SCAN_TIMEOUT_MS));
       assert(!read.error && typeof read.content === "string", String(read.error || "无法读取本地文件：" + path));
       contents.set(path, Buffer.from(read.content, "base64"));
-    }
+    });
     return { files: manifest([...contents].map(([path, data]) => ({ path, data }))), contents };
   }
   private async scanCloud(cloud: Pick<CloudRuntime, "fs">, cwd: string) {
@@ -1015,13 +1400,21 @@ export class TaskHandoffs {
     return { files: manifest([...contents].map(([path, data]) => ({ path, data }))), contents };
   }
   private async writeCloud(cloud: CloudRuntime, cwd: string, contents: Map<string, Buffer>) {
+    const dirs = new Set<string>();
+    const files: [string, Buffer][] = [];
     for (const [path, data] of contents) {
       if (!allowed(path)) continue;
       const full = join(cwd, path);
       const parent = dirname(full);
-      if (parent && parent !== cwd) await cloud.fs.mkdir(parent, { recursive: true, mode: 0o700 });
-      await cloud.fs.writeFile(full, data, { mode: 0o600 });
+      if (parent && parent !== cwd) dirs.add(parent);
+      files.push([full, data]);
     }
+    await runPool([...dirs], CLOUD_IO_CONCURRENCY, async (dir) => {
+      await cloud.fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    });
+    await runPool(files, CLOUD_IO_CONCURRENCY, async ([full, data]) => {
+      await cloud.fs.writeFile(full, data, { mode: 0o600 });
+    });
   }
   /** Apply `remote` changes to the client workspace; conflicts keep both copies. */
   private async applyLocal(agent: Agent, cwd: string, base: HandoffFile[], remote: { files: HandoffFile[]; contents: Map<string, Buffer> }, source: "cloud" | "local") {
@@ -1030,16 +1423,15 @@ export class TaskHandoffs {
     const conflicts: string[] = [];
     const hashes = new Map(local.files.map((file: HandoffFile) => [file.path, file.hash]));
     const names = new Set(hashes.keys());
-    const write = async (path: string, data: Buffer) => {
-      const result: Obj = await this.deps.agents.request(agent, "file", { op: "sync_write", cwd, path, content: data.toString("base64"), expectedHash: hashes.get(path) || "" }, AbortSignal.timeout(SCAN_TIMEOUT_MS));
-      assert(!result.error, String(result.error || "无法写入本地文件：" + path));
-      names.add(path);
-    };
+    const writes: { path: string; data: Buffer; expectedHash: string }[] = [];
     for (const change of plan.changes) {
       if (change.side !== "remote") continue;
       if (change.action === "delete") continue; // 首版不删除本机文件，避免误删用户未提交的内容
       const data = remote.contents.get(change.path);
-      if (data) await write(change.path, data);
+      if (data) {
+        names.add(change.path);
+        writes.push({ path: change.path, data, expectedHash: hashes.get(change.path) || "" });
+      }
     }
     for (const path of plan.conflicts) {
       const data = remote.contents.get(path);
@@ -1047,9 +1439,14 @@ export class TaskHandoffs {
       const suffix = path + CONFLICT_SUFFIX + source;
       let copy = suffix;
       for (let n = 1; names.has(copy); n++) copy = suffix + "-" + n;
-      await write(copy, data);
+      names.add(copy);
+      writes.push({ path: copy, data, expectedHash: hashes.get(copy) || "" });
       conflicts.push(path);
     }
+    await runPool(writes, AGENT_IO_CONCURRENCY, async ({ path, data, expectedHash }) => {
+      const result: Obj = await this.deps.agents.request(agent, "file", { op: "sync_write", cwd, path, content: data.toString("base64"), expectedHash }, AbortSignal.timeout(SCAN_TIMEOUT_MS));
+      assert(!result.error, String(result.error || "无法写入本地文件：" + path));
+    });
     return { conflicts, changed: plan.changes.length };
   }
 }

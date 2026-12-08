@@ -88,7 +88,7 @@ export async function employeeCapabilities(
     };
   }
   check(canEdit, 403, "只有这位热心市民的创建者可以查看或修改 Skill / MCP 配置详情");
-  if (path[0] === "mcp" && path.length === 1 && method === "PUT") {
+  if (path[0] === "mcp" && path.length === 1 && method === "POST") {
     const mcp = body.mcp;
     check(mcp && typeof mcp === "object" && !Array.isArray(mcp) && Object.keys(mcp).length <= 50, 400, "MCP配置必须为对象，最多50项");
     const next = structuredClone(mcp);
@@ -147,9 +147,10 @@ export async function employeeCapabilities(
   } else if (path[0] === "mcp" && path[1] === "oauth" && path[2] === "status" && path.length === 4 && method === "GET") {
     check(options.oauth, 500, "当前环境未启用 MCP OAuth 服务");
     return options.oauth!.getFlowStatus(decodeURIComponent(path[3]), id, user.id);
-  } else if (path[0] === "mcp" && path[1] === "oauth" && path.length === 3 && method === "DELETE") {
+  } else if (path[0] === "mcp" && path[1] === "oauth" && path[2] === "revoke" && path.length === 3 && method === "POST") {
     check(options.oauth, 500, "当前环境未启用 MCP OAuth 服务");
-    const name = decodeURIComponent(path[2]);
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    check(name, 400, "请指定要断开授权的 MCP 名称");
     await options.oauth!.revoke(id, name);
     await employee.emitChanged();
     return { ok: true };
@@ -157,11 +158,15 @@ export async function employeeCapabilities(
     const result = await uploadSkill(store, body, id);
     await employee.emitChanged();
     return result;
-  } else if (path[0] === "skills" && path.length === 2 && ["GET", "DELETE"].includes(method)) {
+  } else if (path[0] === "skills" && path.length === 2 && method === "GET") {
     const name = decodeURIComponent(path[1]);
     const skill = await store.object<Obj>(skillKind(id), name);
     check(skill, 404, "Skill not found");
-    if (method === "GET") return { id: skill.id, name: skill.name, description: skill.description, content: skill.content, files: skill.assets?.map((asset: Obj) => asset.path) || ["SKILL.md"] };
+    return { id: skill.id, name: skill.name, description: skill.description, content: skill.content, files: skill.assets?.map((asset: Obj) => asset.path) || ["SKILL.md"] };
+  } else if (path[0] === "skills" && path.length === 3 && path[2] === "delete" && method === "POST") {
+    const name = decodeURIComponent(path[1]);
+    const skill = await store.object<Obj>(skillKind(id), name);
+    check(skill, 404, "Skill not found");
     await store.remove(skillKind(id), name);
   } else check(false, 404, "Capability route not found");
   await employee.emitChanged();

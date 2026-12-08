@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Engine } from "../server/core/engine";
+import { Engine, dependencies } from "../server/core/engine";
 import type { Call } from "../server/core/store";
 
 // batch 只用到 session/signal/execute 和 this.emit：用最小替身覆盖调度，不建整个 Engine。
@@ -274,4 +274,30 @@ test("polaris/read/task_progress run in parallel and emit tool_parallel while st
     new Set(["edit", "polaris"]),
   );
   assert.deepEqual(order, ["e1:start", "e1:end", "pol1:start", "pol1:end"]);
+});
+
+test("_after validation emits clear index-aware max 64 errors, deduplicates indices, and tolerates missing arguments", async () => {
+  assert.throws(
+    () => dependencies([1], 0),
+    /_after must contain earlier 1-based call numbers \(max 64\): call #1 has no earlier calls to depend on; omit _after/,
+  );
+  assert.throws(
+    () => dependencies([2], 1),
+    /_after must contain earlier 1-based call numbers \(1–1, max 64\); call #2 cannot reference itself or later calls/,
+  );
+  assert.throws(
+    () => dependencies([3], 1),
+    /_after must contain earlier 1-based call numbers \(1–1, max 64\); call #2 cannot reference itself or later calls/,
+  );
+  assert.deepEqual(dependencies([1, 1], 1), [0], "duplicate _after indices deduplicate cleanly");
+
+  const outcomes = await run(
+    [
+      { id: "c1", name: "read", arguments: undefined as any },
+      call("c2", "read", { path: "b", _after: [1, 1] }),
+    ],
+    async (c) => ({ value: { id: c.id } }),
+  );
+  assert.equal(outcomes[0].error, undefined);
+  assert.equal(outcomes[1].error, undefined);
 });

@@ -14,6 +14,7 @@ import { cleanTaskTitle, taskDisplayTitle } from "./conversation";
 import { chainEdgeLabel } from "../../shared/task-chain";
 import PressMention from "./PressMention.vue";
 import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
+import { previewHtml } from "./html-preview.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 import { filesArchiveBase } from "./markdown.js";
 import { quoteOf } from "../../shared/chat-quote";
@@ -31,6 +32,7 @@ const props = defineProps({
   hideStepOutput: Boolean,
   topicContext: Object,
   loadStepOutput: Function,
+  loadTask: Function,
   quotable: Boolean,
   rememberable: Boolean,
   rememberAction: Function,
@@ -126,7 +128,8 @@ async function openStep() {
   }
   finally { stepLoading.value = false; }
 }
-const linkedTask = computed(() => taskInfoOf(props.message.tasks?.[0]?.id));
+const loadedLinkedTask = ref(null);
+const linkedTask = computed(() => taskInfoOf(props.message.tasks?.[0]?.id) || (loadedLinkedTask.value?.id === props.message.tasks?.[0]?.id ? loadedLinkedTask.value : undefined));
 // Bubble text stays brief; export always pulls the live task's full result, never the truncated delivery summary.
 const exportMarkdown = computed(() => {
   const task = linkedTask.value;
@@ -134,17 +137,37 @@ const exportMarkdown = computed(() => {
   return String(task.result || task.completion || "").trim();
 });
 const linkedTaskId = computed(() => linkedTask.value?.id || props.message.tasks?.[0]?.id);
+const linkedTaskSnapshot = computed(() => props.message.tasks?.[0]);
+const canLazyLoadExport = computed(() =>
+  Boolean(
+    props.message.delivery &&
+    props.loadTask &&
+    linkedTaskId.value &&
+    linkedTaskSnapshot.value &&
+    statusOf(linkedTaskSnapshot.value) !== "deleted",
+  ),
+);
 const archiveBase = computed(() => filesArchiveBase(props.employeeId, linkedTaskId.value));
-const canExport = computed(() => props.message.delivery && !!exportMarkdown.value);
-const canPreview = computed(() => canExport.value && canPreviewHtml(exportMarkdown.value));
+const canExport = computed(() => props.message.delivery && (!!exportMarkdown.value || canLazyLoadExport.value));
+const canPreview = computed(() => props.message.delivery && (canPreviewHtml(exportMarkdown.value) || (!exportMarkdown.value && canLazyLoadExport.value)));
 const exportTitle = computed(() => exportTitleOf(linkedTask.value?.text || props.message.tasks?.[0]?.title));
+async function resolveExportTask() {
+  if (exportMarkdown.value) return { task: linkedTask.value, markdown: exportMarkdown.value };
+  if (!props.loadTask || !linkedTaskId.value) return { task: linkedTask.value, markdown: "" };
+  const fresh = await props.loadTask(linkedTaskId.value);
+  if (fresh?.id) loadedLinkedTask.value = fresh;
+  const md = String(fresh?.result || fresh?.completion || "").trim();
+  return { task: fresh || linkedTask.value, markdown: md };
+}
 async function runExport(format) {
   if (exporting.value) return;
   exporting.value = true;
   exportError.value = "";
   try {
+    const resolved = await resolveExportTask();
+    if (!resolved.markdown) throw Error("该任务暂无可导出的完整结果");
     const { exportResult } = await import("./export-result.js");
-    await exportResult(format, { title: exportTitle.value, request: linkedTask.value?.text, markdown: exportMarkdown.value, archiveBase: archiveBase.value });
+    await exportResult(format, { title: exportTitleOf(resolved.task?.text || props.message.tasks?.[0]?.title), request: resolved.task?.text, markdown: resolved.markdown, archiveBase: archiveBase.value });
     exportOpen.value = false;
   } catch (error) {
     exportError.value = error?.message || String(error);
@@ -157,15 +180,16 @@ async function runPreview() {
   exporting.value = true;
   exportError.value = "";
   try {
-    const { previewHtml } = await import("./export-result.js");
+    const resolved = await resolveExportTask();
+    if (!canPreviewHtml(resolved.markdown)) throw Error("该交付内容暂不支持 HTML 预览");
     await previewHtml({
-      title: exportTitle.value,
-      request: linkedTask.value?.text,
-      markdown: exportMarkdown.value,
+      title: exportTitleOf(resolved.task?.text || props.message.tasks?.[0]?.title),
+      request: resolved.task?.text,
+      markdown: resolved.markdown,
       archiveBase: archiveBase.value,
       employeeId: props.employeeId,
       taskId: linkedTaskId.value,
-      groupId: props.groupId || linkedTask.value?.group?.groupId,
+      groupId: props.groupId || resolved.task?.group?.groupId,
     });
     exportOpen.value = false;
   } catch (error) {
@@ -296,8 +320,9 @@ onBeforeUnmount(() => {
       <button v-if="message.quote" type="button" class="chat-quote" :aria-label="'跳转到 ' + quoteName + ' 的消息：' + message.quote.text" @click="emit('jump', message.quote.seq)"><Icon name="reply" :size="12" /><strong>{{ quoteName }}</strong><span>{{ message.quote.text }}</span></button>
       <div v-if="message.taskRefs?.length" class="chat-task-refs">
         <button v-for="ref in message.taskRefs" :key="ref.id" type="button" class="chat-task-ref" @click="emit('task', ref.id)">
-          <Icon name="tasks" :size="12" />
-          <span v-if="ref.chainSeq" class="ref-seq">#{{ ref.chainSeq }}</span>
+          <Icon :name="(ref.scheduleTemplateId || ref.isScheduleTemplate || resolvedTaskMap.get(ref.id)?.scheduleTemplateId) ? 'repeat' : 'tasks'" :size="12" />
+          <span v-if="ref.runSeq || resolvedTaskMap.get(ref.id)?.runSeq" class="ref-seq">定时 #{{ ref.runSeq || resolvedTaskMap.get(ref.id).runSeq }}</span>
+          <span v-else-if="ref.chainSeq" class="ref-seq">#{{ ref.chainSeq }}</span>
           <span class="ref-title">{{ taskDisplayTitle(resolvedTaskMap.get(ref.id) || ref) || ref.id }}</span>
         </button>
       </div>
@@ -324,8 +349,9 @@ onBeforeUnmount(() => {
             <Icon name="right" :size="13" />
           </button>
           <button v-for="task in footerTasks" :key="task.id" type="button" class="chat-bubble-link chat-task-link" :data-task-id="task.id" :disabled="statusOf(task) === 'deleted'" :aria-label="(statusOf(task) === 'deleted' ? '任务已删除：' : '查看任务：') + task.title" @click="emit('task', task.id)">
-            <Icon name="tasks" :size="13" />
-            <span v-if="resolvedTaskMap.get(task.id)?.chainSeq" class="chat-chain-tag">#{{ resolvedTaskMap.get(task.id).chainSeq }}<template v-if="resolvedTaskMap.get(task.id)?.edgeKind"> {{ chainEdgeLabel(resolvedTaskMap.get(task.id).edgeKind) }}</template></span>
+            <Icon :name="(task.scheduleTemplateId || task.isScheduleTemplate || resolvedTaskMap.get(task.id)?.scheduleTemplateId || resolvedTaskMap.get(task.id)?.schedule?.repeat) ? 'repeat' : 'tasks'" :size="13" />
+            <span v-if="task.runSeq || resolvedTaskMap.get(task.id)?.runSeq" class="chat-chain-tag">定时 #{{ task.runSeq || resolvedTaskMap.get(task.id).runSeq }}</span>
+            <span v-else-if="resolvedTaskMap.get(task.id)?.chainSeq" class="chat-chain-tag">#{{ resolvedTaskMap.get(task.id).chainSeq }}<template v-if="resolvedTaskMap.get(task.id)?.edgeKind"> {{ chainEdgeLabel(resolvedTaskMap.get(task.id).edgeKind) }}</template></span>
             <span class="chat-link-text">任务：{{ taskDisplayTitle(resolvedTaskMap.get(task.id) || task) }}</span>
             <span v-if="statusOf(task)" :class="['badge', taskTone(statusOf(task))]">{{ taskLabel(statusOf(task)) }}</span>
             <Icon v-if="statusOf(task) !== 'deleted'" name="right" :size="13" />
@@ -358,7 +384,8 @@ onBeforeUnmount(() => {
   </article>
 </template>
 <style scoped>
-.chat-message { display: flex; align-items: flex-start; gap: var(--chat-gap); margin: 0 0 18px; min-width: 0; outline: none; }
+.chat-message { position: relative; display: flex; align-items: flex-start; gap: var(--chat-gap); margin: 0 0 18px; min-width: 0; outline: none; }
+.chat-message:hover, .chat-message:focus-within { z-index: 4; }
 .chat-message.user { justify-content: flex-end; }
 /* Consecutive messages from the same sender and task pack tightly into one visual block while staying individual bubbles. */
 .chat-message.continued { margin-top: -14px; }
@@ -375,7 +402,7 @@ onBeforeUnmount(() => {
 .user.authored .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 76%, 580px); }
 .user .chat-content > * { max-width: 100%; }
 .chat-heading { display: flex; align-items: center; gap: 8px; min-height: 20px; color: var(--muted); font-size: 11px; }
-.chat-message.continued .chat-heading { position: absolute; top: -13px; left: 8px; z-index: 2; min-height: 0; padding: 0 6px; border: 1px solid var(--border-light, var(--border)); border-radius: 999px; background: var(--bg-float, var(--surface)); box-shadow: var(--sh-sm); line-height: 18px; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity .12s; }
+.chat-message.continued .chat-heading { position: absolute; top: -14px; left: 8px; z-index: 3; min-height: 0; padding: 0 6px; border: 1px solid var(--border-light, var(--border)); border-radius: 999px; background: var(--bg-float, var(--surface)); box-shadow: var(--sh-sm); line-height: 18px; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity .12s; }
 .chat-message.user.continued .chat-heading { left: auto; right: 8px; }
 .chat-message.continued:hover .chat-heading, .chat-message.continued:focus-within .chat-heading { opacity: 1; pointer-events: auto; }
 .chat-message.continued .chat-heading:empty { display: none; }
@@ -471,6 +498,8 @@ onBeforeUnmount(() => {
 @media (max-width: 767px) {
   .chat-message { margin-bottom: 16px; }
   .chat-message.continued { margin-top: -12px; }
+  .chat-message.continued .chat-heading { top: -16px; }
+  .chat-message.continued .chat-reply { min-height: 22px; }
   .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 78%); }
   .user .chat-content { max-width: 84%; }
   .user.authored .chat-content { max-width: min(100% - var(--chat-avatar) - var(--chat-gap), 78%); }

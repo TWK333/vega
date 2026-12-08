@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import type { Message, Call, Store } from "./store";
-import { historyImages } from "./history";
+import { historyImages, type HistoryProjectionOptions } from "./history";
 import type { Model } from "./config";
 import { wireOptions } from "./config";
-import { attachDynamic, clampPromptCacheKey, type DynamicPromptMeta } from "./prompt";
+import { attachDynamic, clampPromptCacheKey, dynamicBoundaryAnchor, type DynamicPromptMeta } from "./prompt";
 import {
   assert,
   clip,
@@ -129,9 +129,76 @@ function applyPromptCache(body: Obj, model: Model, cacheKey?: string) {
   if (model.api === "codebuddy" || model.api === "anthropic-messages" || model.api === "devin") return;
   const key = clampPromptCacheKey(cacheKey);
   if (key) body.prompt_cache_key = key;
-  if (key && model.options.supportsLongCacheRetention && model.localAuth !== "codex")
+  if (
+    key &&
+    model.options.supportsLongCacheRetention &&
+    model.options.cacheRetention !== "short" &&
+    model.localAuth !== "codex"
+  )
     body.prompt_cache_retention = "24h";
   if (model.localAuth === "codex") delete body.prompt_cache_retention;
+}
+
+const NEGATIVE_CONTINUATION_TTL_MS = 60 * 60 * 1000;
+const NEGATIVE_CONTINUATION_MAX = 256;
+const negativeContinuationCache = new Map<string, number>();
+const SHORT_CACHE_SCENES = new Set(["polaris", "acp-emergency", "vault-use", "thoughts"]);
+
+function continuationCapabilityKey(model: Model): string {
+  let origin = model.baseURL || "";
+  try {
+    origin = new URL(model.baseURL).origin;
+  } catch {}
+  return `${origin}|${model.api}|${model.id}`;
+}
+
+export function resetResponsesContinuationCache(): void {
+  negativeContinuationCache.clear();
+}
+
+export function responsesContinuationAllowed(model: Model): boolean {
+  if (model.api !== "openai-responses") return false;
+  if (model.options.responsesContinuation === false || model.options.supportsPreviousResponseId === false) return false;
+  const explicit = model.options.responsesContinuation === true || model.options.supportsPreviousResponseId === true;
+  if (!explicit) {
+    if (model.localAuth === "codex") return false;
+    try {
+      const host = new URL(model.baseURL).hostname.toLowerCase();
+      if (host === "api.openai.com") return false;
+    } catch {}
+  }
+  const key = continuationCapabilityKey(model);
+  const deniedAt = negativeContinuationCache.get(key);
+  if (deniedAt !== undefined) {
+    if (Date.now() - deniedAt < NEGATIVE_CONTINUATION_TTL_MS) return false;
+    negativeContinuationCache.delete(key);
+  }
+  return true;
+}
+
+function recordNegativeContinuation(model: Model): void {
+  const key = continuationCapabilityKey(model);
+  negativeContinuationCache.delete(key);
+  negativeContinuationCache.set(key, Date.now());
+  if (negativeContinuationCache.size > NEGATIVE_CONTINUATION_MAX) {
+    negativeContinuationCache.delete(negativeContinuationCache.keys().next().value!);
+  }
+}
+
+function modelWithAuxCacheRetention(
+  model: Model,
+  session: string,
+  tools: Tool[],
+  usageScope?: UsageScope,
+  scene?: string,
+): Model {
+  if (model.options.cacheRetention !== undefined) return model;
+  const isOneShotAux =
+    (scene && SHORT_CACHE_SCENES.has(scene)) ||
+    usageScope?.task === "__thoughts__" ||
+    (!session && tools.length === 1 && tools[0]?.name === "check_credential_use");
+  if (!isOneShotAux) return model;
+  return { ...model, options: { ...model.options, cacheRetention: "short" } };
 }
 const hash = (v: any) =>
   createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -204,9 +271,12 @@ export async function bodyFor(
   }>,
   cacheKey?: string,
   budgetRows?: Message[],
+  imageOptions?: HistoryProjectionOptions | number,
   calibration?: number,
 ) {
-  const trimmed = historyImages(input),
+  const resolvedImageOptions = typeof imageOptions === "number" ? undefined : imageOptions;
+  const resolvedCalibration = typeof imageOptions === "number" ? imageOptions : calibration;
+  const trimmed = resolvedImageOptions?.skipImageTrim ? input : historyImages(input, resolvedImageOptions),
     rows = resolveImage
       ? await Promise.all(trimmed.map(async (m) => {
           const needImages = Boolean(m.images?.length);
@@ -234,7 +304,7 @@ export async function bodyFor(
     options = wireOptions(model),
     body: Obj = { ...options, model: model.id, stream: true };
   const api = model.api;
-  const budget = outputBudget(model, system, budgetRows || trimmed, tools, calibration);
+  const budget = outputBudget(model, system, budgetRows || trimmed, tools, resolvedCalibration);
   if (api === "anthropic-messages") {
     delete body.max_tokens_field;
     body.model = model.id.replace(/\[1m\]$/, "");
@@ -770,14 +840,14 @@ export class Providers {
     const current = this.getDynamicEntry(session);
     return attachDynamic(messages, text, current.snapshots, notice, mcpCatalog, current.meta);
   }
-  async dynamicPromptPersisted(store: Store, session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string) {
+  private async hydrateDynamicEntry(store: Store, session: string): Promise<DynamicEntry> {
     const current = this.getDynamicEntry(session);
     if (!current.hydrated) {
       const persisted = await store.dynamicPrompts(session);
       if (!current.hydrated) {
         if (persisted?.snapshots && typeof persisted.snapshots === "object") {
           for (const [key, rows] of Object.entries(persisted.snapshots)) {
-            if (!current.snapshots.has(key) && Array.isArray(rows) && rows.length) {
+            if (!current.snapshots.has(key) && Array.isArray(rows)) {
               current.snapshots.set(key, rows);
             }
           }
@@ -792,6 +862,19 @@ export class Providers {
         });
       }
     }
+    return current;
+  }
+  /**
+   * True when `dynamicPromptPersisted` already has a persisted snapshot for the current boundary
+   * anchor of `messages`, so callers (e.g. `engine.ts` on pure tool rounds) can skip rebuilding `dynamic`.
+   */
+  async hasPersistedDynamicSnapshot(store: Store, session: string, messages: Message[]): Promise<boolean> {
+    const current = await this.hydrateDynamicEntry(store, session);
+    const { anchor } = dynamicBoundaryAnchor(messages);
+    return current.snapshots.has(anchor);
+  }
+  async dynamicPromptPersisted(store: Store, session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string) {
+    const current = await this.hydrateDynamicEntry(store, session);
     const result = this.dynamicPrompt(session, messages, text, notice, mcpCatalog);
     const updated = this.dynamics.get(session) || current;
     const record = {
@@ -825,6 +908,25 @@ export class Providers {
     this.resetCheckpoints(session);
   }
   onRequestUsage?: UsageSink;
+  private pendingUsage = new Set<Promise<void>>();
+  private usageTail: Promise<void> = Promise.resolve();
+  private queueMeterFinish(meter: RequestMeter, outcome: "completed" | "failed" | "interrupted") {
+    const start = () => meter.finish(outcome).catch(() => {});
+    // Start immediately when idle so synchronous test sinks observe usage before `chat()` resolves,
+    // while keeping async DB persistence off the synchronous turn hot path and strictly ordered.
+    const raw = this.pendingUsage.size === 0 ? start() : this.usageTail.then(start, start);
+    const tracked = raw.finally(() => {
+      this.pendingUsage.delete(tracked);
+    });
+    this.usageTail = tracked;
+    this.pendingUsage.add(tracked);
+  }
+  /** Drain all queued background metering writes (call during Engine shutdown or turn teardown). */
+  async flushUsage(): Promise<void> {
+    while (this.pendingUsage.size) {
+      await Promise.allSettled([...this.pendingUsage]);
+    }
+  }
   async chat(
     model: Model,
     system: string,
@@ -838,25 +940,44 @@ export class Providers {
     deferToolErrors = false,
     usageScope?: UsageScope,
     scene?: string,
+    historyOptions?: HistoryProjectionOptions | number,
     calibration?: number,
   ): Promise<Message> {
-    const meter = new RequestMeter(model, usageScope, this.onRequestUsage);
+    const resolvedHistoryOptions = typeof historyOptions === "number" ? undefined : historyOptions;
+    const resolvedCalibration = typeof historyOptions === "number" ? historyOptions : calibration;
+    const effectiveModel = modelWithAuxCacheRetention(model, session, tools, usageScope, scene);
+    const meter = new RequestMeter(effectiveModel, usageScope, this.onRequestUsage);
     try {
-      const reply = await this.generate(model, system, messages, tools, signal, emit, session, cacheKey, deferToolErrors, meter, scene, calibration);
-      await meter.finish("completed");
+      const reply = await this.generate(
+        effectiveModel,
+        system,
+        messages,
+        tools,
+        signal,
+        emit,
+        session,
+        cacheKey,
+        deferToolErrors,
+        meter,
+        scene,
+        resolvedHistoryOptions,
+        resolvedCalibration,
+      );
+      this.queueMeterFinish(meter, "completed");
       return reply;
     } catch (error) {
-      await meter.finish(signal.aborted ? "interrupted" : "failed");
+      this.queueMeterFinish(meter, signal.aborted ? "interrupted" : "failed");
       throw error;
     }
   }
   private async generate(
     model: Model, system: string, messages: Message[], tools: Tool[], signal: AbortSignal,
-    emit: Emit, session: string, cacheKey: string | undefined, deferToolErrors: boolean, meter: RequestMeter, scene?: string, calibration?: number,
+    emit: Emit, session: string, cacheKey: string | undefined, deferToolErrors: boolean, meter: RequestMeter, scene?: string,
+    historyOptions?: HistoryProjectionOptions, calibration?: number,
   ): Promise<Message> {
     const promptCacheKey = cacheKey || session;
     if (model.api === "devin") {
-      const { body } = await bodyFor(model, system, messages, tools, this.resolveImage, promptCacheKey, undefined, calibration);
+      const { body } = await bodyFor(model, system, messages, tools, this.resolveImage, promptCacheKey, undefined, historyOptions, calibration);
       const reply = await devinStream(model, body, model.options.__devinVersion || "3000.11.228", signal, emit, deferToolErrors, meter);
       signal.throwIfAborted();
       return usableReply(reply);
@@ -886,7 +1007,7 @@ export class Providers {
         .filter(Boolean)
         .join(",");
     }
-    const resumable = !!session && model.api === "openai-responses";
+    const resumable = !!session && responsesContinuationAllowed(model);
     const scope = resumable && hash({
         scene, base: model.baseURL,
         model: model.id,
@@ -903,7 +1024,7 @@ export class Providers {
       for (const [key, v] of this.checkpoints)
         if (performance.now() - v.at > 1800000) this.checkpoints.delete(key);
       previous = this.checkpoints.get(checkpointKey);
-      messages = historyImages(messages);
+      if (!historyOptions?.skipImageTrim) messages = historyImages(messages, historyOptions);
       continuation = !!previous?.response && !previous.disabled && previous.count <= messages.length &&
         historyHash(messages.slice(0, previous.count)) === previous.prefix;
       this.checkpoints.delete(checkpointKey); // keep the most recently used scopes on eviction
@@ -923,8 +1044,9 @@ export class Providers {
         this.checkpoints.delete(this.checkpoints.keys().next().value!);
     }
     // A valid continuation needs only new images on the wire; the output budget still covers the whole prefix.
+    const bodyImageOpts: HistoryProjectionOptions | undefined = resumable ? { skipImageTrim: true } : historyOptions;
     const { path, body } = await bodyFor(model, system, continuation ? messages.slice(previous!.count) : messages,
-      tools, this.resolveImage, promptCacheKey, continuation ? messages : undefined, calibration);
+      tools, this.resolveImage, promptCacheKey, continuation ? messages : undefined, bodyImageOpts, calibration);
     if (continuation) body.previous_response_id = previous!.response;
     const send = (path: string, body: Obj, redirect: RequestRedirect = model.localAuth || model.api === "codebuddy" ? "manual" : "follow") => meter.send(model.baseURL + path, {
       method: "POST", redirect,
@@ -937,6 +1059,7 @@ export class Providers {
       [400, 404, 409, 422].includes(response.status)
     ) {
       meter.observeError(await readPrefix(response, 4096));
+      recordNegativeContinuation(model);
       delete body.previous_response_id;
       body.input = (await bodyFor(
               model,
@@ -946,6 +1069,7 @@ export class Providers {
               this.resolveImage,
               promptCacheKey,
               undefined,
+              bodyImageOpts,
               calibration,
             )).body.input;
       response = await send(path, body);
@@ -984,6 +1108,7 @@ export class Providers {
                 this.resolveImage,
                 promptCacheKey,
                 undefined,
+                bodyImageOpts,
                 calibration,
               );
         response = await send(retry.path, retry.body, "manual");

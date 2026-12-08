@@ -273,6 +273,8 @@ const employee = ref({
   employeeTab = ref("chat"),
   employeeTaskFilter = ref("active"),
   employeeTaskFocus = ref(""),
+  employeeFocusedTask = ref(null),
+  employeeScheduleEditTaskId = ref(""),
   employeeSaving = ref(false),
   employeeSleepSaving = ref(false),
   employeeDeleting = ref(false), employeeResetting = ref(""),
@@ -513,7 +515,7 @@ const employeeTone = computed(() =>
     : "ok",
 );
 const scheduledTaskCount = computed(() =>
-  (employee.value.tasks || []).filter((t) => !!t.schedule && !ended(t.status)).length,
+  (employee.value.tasks || []).filter((t) => !!t.schedule && !t.scheduleTemplateId && !ended(t.status)).length,
 );
 const employeeCounts = computed(() => ({ tasks: attentionTasks.value.length || activeTasks.value.length, attention: attentionTasks.value.length, schedule: scheduledTaskCount.value, memories: employee.value.memories?.length || 0 }));
 const workPanelVisible = computed(() => wide.value ? !workPanelHidden.value : workRailOpen.value);
@@ -563,9 +565,13 @@ function isChatSend(path, method, data) {
   return method === "POST" && /^\/employees\/[^/]+\/messages$/.test(path) && !!data?.clientMessageId;
 }
 async function httpApi(path, method = "GET", data, options) {
+  const normalizedMethod = String(method || "GET").toUpperCase();
+  if (normalizedMethod !== "GET" && normalizedMethod !== "POST") {
+    throw Error(`Unsupported HTTP method: ${normalizedMethod}`);
+  }
   let response, result, timer;
   const callerSignal = options?.signal;
-  const timeout = options?.timeout ?? (path === "/events" ? 15000 : path === "/employee/activity" ? 8000 : (method === "GET" || isChatSend(path, method, data)) ? 30000 : 0);
+  const timeout = options?.timeout ?? (path === "/events" ? 15000 : path === "/employee/activity" ? 8000 : (normalizedMethod === "GET" || isChatSend(path, normalizedMethod, data)) ? 30000 : 0);
   // Older mobile WebViews support AbortController but not AbortSignal.timeout / AbortSignal.any.
   const controller = (timeout || callerSignal) ? new AbortController() : undefined;
   const onCallerAbort = () => controller?.abort();
@@ -579,11 +585,11 @@ async function httpApi(path, method = "GET", data, options) {
     }
     if (controller && timeout) timer = setTimeout(() => controller.abort(), timeout);
     response = await fetch(`/api${path}`, {
-      method,
+      method: normalizedMethod,
       credentials: "same-origin",
       signal: controller?.signal,
       headers: {
-        ...(!["GET", "HEAD"].includes(method) && csrfToken.value
+        ...(normalizedMethod !== "GET" && csrfToken.value
           ? { "X-CSRF-Token": csrfToken.value }
           : {}),
         ...(data !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -1056,6 +1062,8 @@ function resetLogin() {
   if (typeof modelsInFlight !== "undefined") modelsInFlight = null;
   activeTaskCount.value = null;
   employeeTab.value = "chat";
+  if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = null;
+  if (typeof employeeScheduleEditTaskId !== "undefined") employeeScheduleEditTaskId.value = "";
   if (typeof resetEmployeeVisitedTabs === "function") resetEmployeeVisitedTabs("chat");
   if (typeof employeeFinishedLimit !== "undefined") employeeFinishedLimit.value = 50;
   if (typeof employeeIncludeAllTasks !== "undefined") employeeIncludeAllTasks.value = false;
@@ -1202,7 +1210,7 @@ async function newSession() {
 async function removeSession(s) {
   if (!confirm("删除该会话及其 Stage 和消息？此操作不可撤销。")) return;
   await attempt(async () => {
-    await api(`/sessions/${s.id}`, "DELETE");
+    await api(`/sessions/${s.id}/delete`, "POST", {});
     if (typeof chatOutbox !== "undefined") chatOutbox.store.clear("chat:" + s.id);
     let selected = current.value;
     const seen = new Set();
@@ -1773,6 +1781,20 @@ async function loadEmployee(passive = false, forceReplace = false, opts = {}) {
       employee.value.avatar = data.avatar;
       employee.value.runtime = data.runtime;
     }
+    if (typeof employeeFocusedTask !== "undefined" && employeeFocusedTask.value?.id) {
+      const focusedId = employeeFocusedTask.value.id;
+      if ((data.tasks || []).some((entry) => entry.id === focusedId)) {
+        employeeFocusedTask.value = null;
+      } else if (employeeTaskFocus.value === focusedId) {
+        void api(`/employees/${encodeURIComponent(id)}/tasks/${encodeURIComponent(focusedId)}`)
+          .then((fresh) => {
+            if (selectedEmployee.value === id && employeeTaskFocus.value === focusedId) {
+              employeeFocusedTask.value = fresh?.id === focusedId ? fresh : null;
+            }
+          })
+          .catch(() => {});
+      }
+    }
   })();
   const tracked = run.finally(() => {
     if (employeeInFlightPromise === tracked) {
@@ -1800,6 +1822,8 @@ async function chooseEmployee(id, taskId = "") {
     if (typeof employeeFinishedLimit !== "undefined") employeeFinishedLimit.value = 50;
     if (typeof employeeIncludeAllTasks !== "undefined") employeeIncludeAllTasks.value = false;
     if (typeof loadingMoreHistory !== "undefined") loadingMoreHistory.value = false;
+    if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = null;
+    if (typeof employeeScheduleEditTaskId !== "undefined") employeeScheduleEditTaskId.value = "";
   }
   employeeSession.value = "";
   employeeEvent.value = null;
@@ -1840,7 +1864,7 @@ async function deleteEmployee() {
   if (!confirm(`永久删除「${name}」？\n\n将彻底清理这位热心市民的定时任务、思绪、任务、会话、记忆、技能/MCP，以及「设置 → 密码本」里仅授权给这位热心市民的条目；历史 Token 统计记录会保留。项目文件不会删除；已提交的外部作业不会自动取消。此操作不可撤销。`)) return;
   employeeDeleting.value = true;
   try {
-    await api(`/employees/${id}?confirmed=true`, "DELETE");
+    await api(`/employees/${id}/delete?confirmed=true`, "POST", {});
     employeeLoadVersion++;
     void clearChatCache(owner, id);
     delete employeeComposers.value[id];
@@ -1866,7 +1890,7 @@ async function resetEmployee(scope) {
   if (!confirm(reset.ask(name))) return;
   employeeResetting.value = scope;
   try {
-    await api(`/employees/${id}/${reset.path}?confirmed=true`, "POST");
+    await api(`/employees/${id}/${reset.path}?confirmed=true`, "POST", {});
     await clearChatCache(owner, id);
     employeeChatVersion.value++;
     if (scope === "all") {
@@ -1899,7 +1923,7 @@ async function handoffTask(task, clientId) {
 function consumeThought(thought) {
   const id = selectedEmployee.value;
   if (!id || !thought?.id || !employee.value.canManage || !canExecute.value) return;
-  void api(`/employees/${encodeURIComponent(id)}/thoughts/${encodeURIComponent(thought.id)}`, "DELETE").catch(() => {});
+  void api(`/employees/${encodeURIComponent(id)}/thoughts/${encodeURIComponent(thought.id)}/delete`, "POST", {}).catch(() => {});
 }
 function chatFromThought(thought) {
   const id = selectedEmployee.value;
@@ -1983,25 +2007,93 @@ function quoteTaskInChat({ task, intent }) {
 async function openEmployeeTask(id) {
   const owner = selectedEmployee.value, fromView = view.value, fromTab = employeeTab.value, fromFocus = employeeTaskFocus.value;
   let task = employee.value.tasks?.find((entry) => entry.id === id);
+  let fetchedSingle = false;
   if (!task) {
-    await refreshEmployee(false, { skipList: true });
-    if (selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
-    task = employee.value.tasks?.find((entry) => entry.id === id);
-    if (!task && employee.value.hasMoreFinishedTasks && typeof employeeIncludeAllTasks !== "undefined" && !employeeIncludeAllTasks.value) {
-      employeeIncludeAllTasks.value = true;
+    if (typeof api === "function" && owner) {
+      try {
+        const one = await api(`/employees/${encodeURIComponent(owner)}/tasks/${encodeURIComponent(id)}`);
+        if (selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
+        if (one && one.id === id) {
+          task = one;
+          fetchedSingle = true;
+        }
+      } catch {}
+    }
+    if (!task) {
       await refreshEmployee(false, { skipList: true });
       if (selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
       task = employee.value.tasks?.find((entry) => entry.id === id);
+      if (!task && employee.value.hasMoreFinishedTasks && typeof employeeIncludeAllTasks !== "undefined" && !employeeIncludeAllTasks.value) {
+        employeeIncludeAllTasks.value = true;
+        await refreshEmployee(false, { skipList: true });
+        if (selectedEmployee.value !== owner || view.value !== fromView || employeeTab.value !== fromTab || employeeTaskFocus.value !== fromFocus) return;
+        task = employee.value.tasks?.find((entry) => entry.id === id);
+      }
     }
   }
   if (!task) {
     if (employeeTaskFocus.value === id) employeeTaskFocus.value = "";
+    if (typeof employeeFocusedTask !== "undefined" && employeeFocusedTask.value?.id === id) employeeFocusedTask.value = null;
     toast("这条任务记录已不存在");
     return;
   }
+  if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = fetchedSingle ? task : null;
   employeeTaskFilter.value = ended(task.status) ? "history" : ["waiting", "approval"].includes(task.status) ? "attention" : ["running", "recovering"].includes(task.status) ? "active" : "waiting";
   employeeTaskFocus.value = id;
   employeeTab.value = "tasks";
+}
+function selectEmployeeTask(id) {
+  employeeTaskFocus.value = id || "";
+  if (!id) {
+    if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = null;
+    return;
+  }
+  const existing = employee.value.tasks?.find((entry) => entry.id === id);
+  if (existing) {
+    if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = null;
+    return;
+  }
+  if (typeof employeeFocusedTask !== "undefined" && employeeFocusedTask.value?.id === id) return;
+  const owner = selectedEmployee.value;
+  if (!owner || typeof api !== "function") return;
+  void api(`/employees/${encodeURIComponent(owner)}/tasks/${encodeURIComponent(id)}`)
+    .then((one) => {
+      if (selectedEmployee.value !== owner || employeeTaskFocus.value !== id) return;
+      if (one?.id === id) {
+        if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = one;
+      } else {
+        employeeTaskFocus.value = "";
+        if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = null;
+        toast("这条任务记录已不存在");
+      }
+    })
+    .catch(() => {
+      if (selectedEmployee.value === owner && employeeTaskFocus.value === id) {
+        employeeTaskFocus.value = "";
+        if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = null;
+        toast("这条任务记录已不存在");
+      }
+    });
+}
+function editEmployeeSchedule(templateTaskId) {
+  if (!templateTaskId) return;
+  if (typeof employeeScheduleEditTaskId !== "undefined") employeeScheduleEditTaskId.value = templateTaskId;
+  workRailOpen.value = false;
+  employeeTab.value = "schedule";
+}
+function onEmployeeScheduleChanged(payload) {
+  if (typeof employeeScheduleVersion !== "undefined") employeeScheduleVersion.value++;
+  if (payload?.action === "pause") toast("定时会话已暂停");
+  else if (payload?.action === "enable") toast("定时会话已重新启用");
+  else if (payload?.action === "run_now") toast("已触发立即执行");
+  else if (payload?.action === "delete") {
+    if (employeeTaskFocus.value === payload.taskId) {
+      employeeTaskFocus.value = "";
+      if (typeof employeeFocusedTask !== "undefined") employeeFocusedTask.value = null;
+    }
+    toast("定时会话已删除");
+  }
+  void refreshEmployee(false, { skipList: true });
 }
 /** A task link in a group chat: open it on the (own) employee that runs it. */
 async function openEmployeeTaskOf({ employeeId, taskId }) {
@@ -2187,6 +2279,10 @@ async function employeeAction(data) {
 }
 async function control(data, opts = {}) {
   await employeeApi("/employee/control", "POST", data);
+  if (data?.action === "remove" && typeof employeeFocusedTask !== "undefined" && employeeFocusedTask.value?.id === data.id) {
+    employeeFocusedTask.value = null;
+    if (employeeTaskFocus.value === data.id) employeeTaskFocus.value = "";
+  }
   await loadEmployee(false, opts.forceReplace === true, { skipList: opts.skipList === true });
 }
 async function saveMemory(data) {
@@ -2680,7 +2776,7 @@ const unread = useUnread(
               />
             </div>
             <button v-if="workPanelVisible && !wide" type="button" class="panel-backdrop" aria-label="关闭当前工作" tabindex="-1" @click="workRailOpen = false"></button>
-            <WorkPanel v-if="workPanelVisible" :key="selectedEmployee" :employee-id="selectedEmployee" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :overlay="!wide" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @close="wide ? (workPanelHidden = true) : (workRailOpen = false)" />
+            <WorkPanel v-if="workPanelVisible" :key="selectedEmployee" :employee-id="selectedEmployee" :api="api" :csrf="csrfToken" :attention="attentionTasks" :running="runningTasks" :waiting="waitingTasks" :history="historyTasks" :readonly="!canExecute" :can-manage-schedule="!!employee.canManage && canExecute" :act="employeeTaskAction" :clients="employee.executionClients || []" :handoff="employee.canManage && canExecute ? handoffTask : undefined" :save-memory="saveMemory" :can-open-browser="!!employee.canManage" :overlay="!wide" @open="(id) => { workRailOpen = false; openEmployeeTask(id); }" @all="showTasks" @inspect="openEmployee($event)" @quote-task="quoteTaskInChat" @open-browser="openAssistBrowser" @open-settings="openAssistSettings" @edit-schedule="editEmployeeSchedule" @schedule-changed="onEmployeeScheduleChanged" @close="wide ? (workPanelHidden = true) : (workRailOpen = false)" />
           </div>
           <div v-if="employeeTab === 'browser' && selectedEmployee" class="employee-browser"><BrowserView :key="selectedEmployee" :api="employeeBrowserApi" :employee-id="selectedEmployee" :csrf="csrfToken" :active="view === 'employee' && !employeeSession && employeeTab === 'browser'" :target-tab="browserAssistTarget?.employeeId === selectedEmployee ? browserAssistTarget : null" :on-return-task="returnFromBrowserAssist" :on-complete-assist="completeAssistFromBrowser" :on-dismiss-target="() => { browserAssistTarget = null; }" /></div>
           <div v-if="visitedEmployeeTabs.has('tasks') && selectedEmployee" v-show="employeeTab === 'tasks'" class="employee-tab-pane">
@@ -2693,24 +2789,28 @@ const unread = useUnread(
               :attention="attentionTasks"
               :waiting="waitingTasks"
               :history="historyTasks"
+              :focused-task="employeeFocusedTask"
               :has-more-history="!!employee.hasMoreFinishedTasks"
               :total-history="employee.totalFinishedTasks ?? historyTasks.length"
               :loading-more-history="loadingMoreHistory"
               :filter="employeeTaskFilter"
               :focus="employeeTaskFocus"
               :readonly="!canExecute"
+              :can-manage-schedule="!!employee.canManage && canExecute"
               :act="employeeTaskAction"
               :clients="employee.executionClients || []"
               :handoff="employee.canManage && canExecute ? handoffTask : undefined"
               :can-open-browser="!!employee.canManage"
               :save-memory="saveMemory"
               @filter="employeeTaskFilter = $event"
-              @select="employeeTaskFocus = $event"
+              @select="selectEmployeeTask"
               @inspect="openEmployee($event)"
               @chat="employeeTab = 'chat'"
               @quote-task="quoteTaskInChat"
               @open-browser="openAssistBrowser"
               @open-settings="openAssistSettings"
+              @edit-schedule="editEmployeeSchedule"
+              @schedule-changed="onEmployeeScheduleChanged"
               @changed="refreshEmployee(true, { skipList: true })"
               @load-more-history="loadMoreEmployeeHistory"
             />
@@ -2723,6 +2823,8 @@ const unread = useUnread(
               :can-manage="!!employee.canManage && canExecute"
               :sleeping="!!employee.sleeping"
               :revision="employeeScheduleVersion"
+              :edit-task-id="employeeScheduleEditTaskId"
+              @edit-consumed="employeeScheduleEditTaskId = ''"
               @open-task="openEmployeeTask"
               @inspect="openEmployee($event)"
               @changed="refreshEmployee(false, { skipList: true })"

@@ -1669,7 +1669,7 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
   assert.equal(opSnap.json.npcs.length, 1);
   assert.ok(typeof opSnap.json.npcs[0].lifeBeat === "string" && opSnap.json.npcs[0].lifeBeat.length > 0);
 
-  const opSettings = await req(`/groups/${gid}/town/settings`, "PATCH", { vividness: "eco", layoutSeed: 123, randomizeLayout: true }, op);
+  const opSettings = await req(`/groups/${gid}/town/settings`, "POST", { vividness: "eco", layoutSeed: 123, randomizeLayout: true }, op);
   assert.equal(opSettings.status, 200);
   assert.equal(opSettings.json.vividness, "eco");
   assert.equal(opSettings.json.budget.dailyCap, 20_000);
@@ -1757,7 +1757,7 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
   // 3) Viewer member -> read & viewport ALLOWED, mutations DENIED (403)!
   assert.equal((await req(`/groups/${gid}/town/snapshot`, "GET", undefined, viewer)).status, 200);
   assert.equal((await req(`/groups/${gid}/town/viewport`, "POST", { visibleZones: ["plaza"] }, viewer)).status, 200);
-  assert.equal((await req(`/groups/${gid}/town/settings`, "PATCH", { vividness: "off" }, viewer)).status, 403);
+  assert.equal((await req(`/groups/${gid}/town/settings`, "POST", { vividness: "off" }, viewer)).status, 403);
   assert.equal((await req(`/groups/${gid}/town/board-post`, "POST", { text: "viewer post" }, viewer)).status, 403);
   assert.equal((await req(`/groups/${gid}/town/tavern-topic`, "POST", { random: true }, viewer)).status, 403);
   assert.equal((await req(`/groups/${gid}/town/side-quests`, "POST", {}, viewer)).status, 403);

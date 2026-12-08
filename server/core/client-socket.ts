@@ -9,6 +9,7 @@ import type { NetworkRelay } from "./network-relay";
 
 /** Large results are posted over HTTP (up to CLIENT_BODY_LIMIT); socket messages stay small so heartbeats never queue behind them. */
 export const CLIENT_BODY_LIMIT = 48 << 20, CLIENT_SOCKET_LIMIT = 1 << 20;
+const GRANT_VALID_TTL_MS = 5000;
 /** Node-level compatibility gate: this deployment refuses older clients instead of failing mid-job. */
 // 与客户端兼容版本同步：新功能仍兼容已授权的旧客户端时无需提高门槛。环境变量可覆盖；设成空串表示不限制。
 // 0.5.0：下线改为软交接，服务端需先交接再断开连接，旧客户端会立即拆连接所以必须拒绝。
@@ -30,7 +31,6 @@ type Socket = Wire;
 type Grant = { hash: string; userId: string; clientId: string; createdAt: number; deviceRequest?: string };
 type DeviceRequest = { clientId: string; challenge: string; name: string; platform: string; source: string; until: number; status: "pending" | "approved" | "denied"; userId?: string; sessionHash?: string; tokenHash?: string };
 type Connection = { socket: Socket; grant: Grant; lastAt: number; details?: Obj; transport?: Agent["transport"]; updating?: boolean; tail?: Promise<void> };
-const GRANT_CACHE_TTL_MS = 8000;
 const GRANT_CACHE_MAX = 512;
 /** Control operations always ride SSE Lane 0 so kill/ack/yield never queue behind congested data lanes. */
 const CONTROL_LANE_OPS = new Set(["cancel", "exec_kill", "exec_ack", "exec_yield_now"]);
@@ -38,18 +38,22 @@ const CONTROL_LANE_OPS = new Set(["cancel", "exec_kill", "exec_ack", "exec_yield
 export class ClientSockets {
   private connections = new Map<string, Connection>();
   private deviceRequests = new Map<string, DeviceRequest>();
-  private grantCache = new Map<string, { grant: Grant; until: number }>();
-  private grantCacheGen = 0;
   /** Channels that extra lanes (queued jobs) may attach to. */
   channels = new SseChannels();
   private timer: ReturnType<typeof setInterval>;
   /** 正在做下线交接的连接：同一条连接只交接一次。 */
   private goingOffline = new Set<string>();
+  /** Unified bounded LRU + short-lived (5s TTL) grant validation cache, invalidated synchronously on revoke/user changes. */
+  private validGrants = new Map<string, { grant: Grant; until: number }>();
+  private grantEpoch = 0;
   /** 账户下在线客户端节点视图：由 application 注入，供 ready/pong 下发。 */
   runtime?: {
     view: (userId: string) => Promise<Obj>;
   };
-  private onRevoke = async (userId: string) => await this.revoke(userId);
+  private onRevoke = async (userId: string) => {
+    this.invalidateGrantCache(userId);
+    await this.revoke(userId);
+  };
   constructor(private store: Store, private auth: Auth, private hub: LocalAgents, private clientInUse: (clientId: string) => boolean | Promise<boolean>, private relay?: NetworkRelay, private userStop?: (session: string, reason: string) => boolean, private statusFor?: (userId: string, clientId: string) => Promise<Obj>, private offlineHandoff?: (userId: string, clientId: string) => Promise<Obj>) {
     auth.events.on("revoke", this.onRevoke);
     this.timer = setInterval(() => {
@@ -58,14 +62,14 @@ export class ClientSockets {
     this.timer.unref();
   }
   private invalidateGrantCache(userId?: string, clientId?: string) {
-    this.grantCacheGen++;
+    this.grantEpoch++;
     if (!userId) {
-      this.grantCache.clear();
+      this.validGrants.clear();
       return;
     }
-    for (const [hash, entry] of this.grantCache) {
+    for (const [hash, entry] of this.validGrants) {
       if (entry.grant.userId === userId && (!clientId || entry.grant.clientId === clientId)) {
-        this.grantCache.delete(hash);
+        this.validGrants.delete(hash);
       }
     }
   }
@@ -74,7 +78,9 @@ export class ClientSockets {
     if (!entries.length) return;
     await Promise.all(
       entries.map(async ([id, connection]) => {
-        if (!await this.valid(connection.grant)) this.close(id, true);
+        const ok = await this.valid(connection.grant, { bypassCache: true });
+        if (this.connections.get(id) !== connection) return;
+        if (!ok) this.close(id, true);
         else if (Date.now() - connection.lastAt > CLIENT_HEARTBEAT_TIMEOUT) this.close(id);
       }),
     );
@@ -157,37 +163,44 @@ export class ClientSockets {
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return;
     const hash = digest(token);
     const now = Date.now();
-    const hit = this.grantCache.get(hash);
+    const hit = this.validGrants.get(hash);
     if (hit && hit.until > now) {
-      this.grantCache.delete(hash);
-      this.grantCache.set(hash, hit);
+      this.validGrants.delete(hash);
+      this.validGrants.set(hash, hit);
       return hit.grant;
     }
-    if (hit) this.grantCache.delete(hash);
+    if (hit) this.validGrants.delete(hash);
     const grant = await this.store.object<Grant>("client-token", hash);
-    return grant && await this.valid(grant) ? grant : undefined;
+    return grant && await this.valid(grant, { bypassCache: true }) ? grant : undefined;
   }
-  private async valid(grant: Grant) {
+  private async valid(grant: Grant, opts?: { bypassCache?: boolean }) {
     const now = Date.now();
-    const hit = this.grantCache.get(grant.hash);
-    if (hit && hit.until > now && hit.grant.clientId === grant.clientId && hit.grant.userId === grant.userId) {
-      this.grantCache.delete(grant.hash);
-      this.grantCache.set(grant.hash, hit);
-      return true;
+    if (!opts?.bypassCache) {
+      const hit = this.validGrants.get(grant.hash);
+      if (hit && hit.until > now && hit.grant.clientId === grant.clientId && hit.grant.userId === grant.userId) {
+        this.validGrants.delete(grant.hash);
+        this.validGrants.set(grant.hash, hit);
+        return true;
+      }
+      if (hit) this.validGrants.delete(grant.hash);
     }
-    if (hit) this.grantCache.delete(grant.hash);
-    const gen = this.grantCacheGen;
+    const epoch = this.grantEpoch;
     const [stored, user] = await Promise.all([
       this.store.object<Grant>("client-token", grant.hash),
       this.auth.user(grant.userId),
     ]);
     const ok = !!stored && stored.clientId === grant.clientId && stored.userId === grant.userId && !!user && !user.disabled && user.role !== "viewer";
-    if (ok && this.grantCacheGen === gen) {
-      if (this.grantCache.size >= GRANT_CACHE_MAX) {
-        const oldest = this.grantCache.keys().next().value;
-        if (oldest !== undefined) this.grantCache.delete(oldest);
+    if (ok) {
+      if (this.grantEpoch === epoch) {
+        this.validGrants.delete(grant.hash);
+        if (this.validGrants.size >= GRANT_CACHE_MAX) {
+          const oldest = this.validGrants.keys().next().value;
+          if (oldest !== undefined) this.validGrants.delete(oldest);
+        }
+        this.validGrants.set(grant.hash, { grant: stored, until: Date.now() + GRANT_VALID_TTL_MS });
       }
-      this.grantCache.set(grant.hash, { grant: stored, until: Date.now() + GRANT_CACHE_TTL_MS });
+    } else {
+      this.validGrants.delete(grant.hash);
     }
     return ok;
   }
@@ -212,11 +225,36 @@ export class ClientSockets {
     this.channels.owned(id, grant.hash);
     return await this.message(id, value);
   }
-  /** Messages of one connection are handled one after another, in arrival order. */
+  /** Messages of one connection are handled one after another, except job results after handshake which bypass ping DB waits. */
   message(socketId: string, value: Obj) {
     const connection = this.connections.get(socketId);
     if (!connection) return;
+    if (connection.details && value && typeof value === "object" && !Array.isArray(value) && value.type === "result") {
+      return this.handleResult(socketId, value);
+    }
     return (connection.tail = (connection.tail || Promise.resolve()).then(() => this.handle(socketId, value)));
+  }
+  private async handleResult(socketId: string, value: Obj) {
+    const connection = this.connections.get(socketId);
+    if (!connection || !connection.details) return;
+    let accepted = false;
+    try {
+      assert(await this.valid(connection.grant), "Client authorization revoked");
+      if (this.connections.get(socketId) !== connection) return;
+      connection.lastAt = Date.now();
+      const { grant } = connection;
+      this.hub.result(grant.userId, { id: value.id, result: value.result, instance: connection.details.instance });
+      // Results also prove the control channel is alive; refresh the agent heartbeat without touching capabilities
+      // so a burst of results without an interleaved ping cannot expire the LocalAgents timer or wipe backgroundBash.
+      if (!connection.updating) {
+        const live = this.liveTransport(grant.userId, connection);
+        if (!this.hub.touchHeartbeat(grant.userId, connection.details.instance, undefined, live)) {
+          this.hub.connect(grant.userId, connection.details, live);
+        }
+      }
+      accepted = true;
+      if (connection.details.resume) connection.socket.send({ type: "ack", id: value.id });
+    } catch { this.close(socketId, !accepted); }
   }
   private async handle(socketId: string, value: Obj) {
     const connection = this.connections.get(socketId);
@@ -224,6 +262,7 @@ export class ClientSockets {
     let accepted = false;
     try {
       assert(await this.valid(connection.grant), "Client authorization revoked");
+      if (this.connections.get(socketId) !== connection) return;
       assert(value && typeof value === "object" && !Array.isArray(value), "Invalid client message");
       connection.lastAt = Date.now();
       const { grant } = connection;
@@ -240,10 +279,13 @@ export class ClientSockets {
         }
         if (value.relay !== undefined) await this.relay?.configure(grant, value.relay, value.relayOn);
         // Read before connecting, so nothing awaits between connect and "ready" (queued jobs follow "ready").
-        const busy = value.autoUpdate === true && value.resume === true && !!value.version
-          ? (await this.clientInUse(grant.clientId) || hasActiveRemoteJobsForClient(grant.clientId))
-          : false;
-        const runtime = await this.runtimePayload(grant.userId);
+        const wantBusy = value.autoUpdate === true && value.resume === true && !!value.version;
+        const [inUse, runtime] = await Promise.all([
+          wantBusy ? this.clientInUse(grant.clientId) : Promise.resolve(false),
+          this.runtimePayload(grant.userId),
+        ]);
+        if (this.connections.get(socketId) !== connection) return;
+        const busy = wantBusy ? (inUse || hasActiveRemoteJobsForClient(grant.clientId)) : false;
         const previous = this.hub.active(grant.userId, grant.clientId);
         if (previous && previous.instance !== value.instance) this.hub.disconnect(grant.userId, previous.instance);
         connection.transport = {
@@ -278,7 +320,9 @@ export class ClientSockets {
       }
       if (value.type === "update_prepare") {
         assert(connection.details.autoUpdate && !connection.updating, "Client update not negotiated");
-        const inUse = await this.clientInUse(grant.clientId) || hasActiveRemoteJobsForClient(grant.clientId), agent = this.hub.active(grant.userId, grant.clientId);
+        const inUse = await this.clientInUse(grant.clientId) || hasActiveRemoteJobsForClient(grant.clientId);
+        if (this.connections.get(socketId) !== connection) return;
+        const agent = this.hub.active(grant.userId, grant.clientId);
         const idle = agent && agent.transport === connection.transport && !agent.reconnecting && !agent.pending.size && !agent.browserLeases.size && !inUse;
         if (idle) {
           connection.updating = true;
@@ -295,6 +339,7 @@ export class ClientSockets {
         return;
       } else if (value.type === "ping") {
         if (value.relay !== undefined) await this.relay?.configure(grant, value.relay, value.relayOn);
+        if (this.connections.get(socketId) !== connection) return;
         if ("supplement" in value) {
           validateClient({ ...connection.details, supplement: value.supplement });
           connection.details.supplement = value.supplement;
@@ -325,8 +370,14 @@ export class ClientSockets {
             this.hub.connect(grant.userId, connection.details, live);
           }
         }
+        const [inUse, runtime] = await Promise.all([
+          connection.details.autoUpdate ? this.clientInUse(grant.clientId) : Promise.resolve(undefined),
+          this.runtimePayload(grant.userId),
+        ]);
+        if (this.connections.get(socketId) !== connection) return;
+        const busy = connection.details.autoUpdate ? (Boolean(inUse) || hasActiveRemoteJobsForClient(grant.clientId)) : undefined;
         accepted = true;
-        connection.socket.send({ type: "pong", ...(connection.details.autoUpdate ? { busy: await this.clientInUse(grant.clientId) || hasActiveRemoteJobsForClient(grant.clientId) } : {}), ...(await this.runtimePayload(grant.userId)) });
+        connection.socket.send({ type: "pong", ...(connection.details.autoUpdate ? { busy } : {}), ...runtime });
         void this.pushStatus(grant.userId, grant.clientId);
       } else if (value.type === "user_stop") {
         // 用户在自己电脑上按了 Esc：只停他正在看得到的那个会话，不接受停止任意会话。

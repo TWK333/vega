@@ -87,3 +87,78 @@ test("quotes sit on one line above the bubble, and chat drafts grow to a scrolla
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test("continued chat message floating header stays unclipped and above bubble text", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 30000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-chat-continued-"));
+  try {
+    const [component, global] = await Promise.all([readFile("web/src/ChatMessage.vue", "utf8"), readFile("web/src/style.css", "utf8")]);
+    const source = component.match(/<style scoped>([\s\S]*?)<\/style>/)![1];
+    const style = compileStyle({ source, filename: "ChatMessage.vue", id: "data-v-cont", scoped: true });
+    assert.deepEqual(style.errors, []);
+    const file = join(dir, "continued.html");
+    await writeFile(file, `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>${global}\n${style.code}\nbody{margin:0;padding:36px 24px;background:var(--surface);width:480px}</style>
+      <div id="fixture"></div><pre id="result" style="display:none"></pre><script>
+        const fixture = document.querySelector('#fixture');
+        fixture.innerHTML =
+          '<article data-v-cont class="chat-message assistant pos-first">' +
+            '<span data-v-cont class="chat-avatar">情</span>' +
+            '<div data-v-cont class="chat-content">' +
+              '<div data-v-cont class="chat-heading"><strong data-v-cont>情报开发测试</strong><time data-v-cont>09:53</time></div>' +
+              '<div data-v-cont class="chat-bubble"><div data-v-cont class="message-text">6. 输出验收报告（改动文件、i18n 键、截图与颜色/点击证据、遗留限制、交付分支名）</div></div>' +
+            '</div>' +
+          '</article>' +
+          '<article data-v-cont id="continued-msg" class="chat-message assistant continued pos-last" tabindex="-1">' +
+            '<span data-v-cont class="chat-avatar spacer"></span>' +
+            '<div data-v-cont class="chat-content">' +
+              '<div data-v-cont id="continued-heading" class="chat-heading">' +
+                '<time data-v-cont>09:54</time>' +
+                '<button data-v-cont type="button" class="chat-reply"><span data-v-cont class="reply-label">复制</span></button>' +
+                '<button data-v-cont type="button" class="chat-reply"><span data-v-cont class="reply-label">回复</span></button>' +
+                '<button data-v-cont type="button" class="chat-reply"><span data-v-cont class="reply-label">记住</span></button>' +
+              '</div>' +
+              '<div data-v-cont class="chat-bubble"><div data-v-cont id="continued-first-line" class="message-text"><strong>需要处理</strong><br>任务大纲仍有未完成要求，是否接受现有成果并放弃这些要求？拒绝后继续原任务。</div></div>' +
+            '</div>' +
+          '</article>';
+        const contMsg = document.querySelector('#continued-msg');
+        const contHeading = document.querySelector('#continued-heading');
+        const contPrevLine = document.querySelector('.pos-first .message-text');
+        const contStrong = document.querySelector('#continued-first-line strong');
+        contHeading.querySelector('button').focus();
+        requestAnimationFrame(() => {
+          for (const anim of document.getAnimations?.() || []) {
+            try { anim.finish(); } catch {}
+          }
+          const msgStyle = getComputedStyle(contMsg);
+          const hRect = contHeading.getBoundingClientRect();
+          const pRect = contPrevLine.getBoundingClientRect();
+          const sRect = contStrong.getBoundingClientRect();
+          const topHit = document.elementFromPoint(hRect.left + hRect.width * 0.5, hRect.top + 3);
+          const botHit = document.elementFromPoint(hRect.left + hRect.width * 0.5, hRect.bottom - 3);
+          document.querySelector('#result').textContent = JSON.stringify({
+            contentVisibility: msgStyle.contentVisibility,
+            headingOpacity: parseFloat(getComputedStyle(contHeading).opacity),
+            headingHeight: hRect.height,
+            headingTop: hRect.top,
+            headingBottom: hRect.bottom,
+            prevTextBottom: pRect.bottom,
+            firstLineTop: sRect.top,
+            topHitInsideHeading: !!topHit && contHeading.contains(topHit),
+            botHitInsideHeading: !!botHit && contHeading.contains(botHit),
+          });
+        });
+      </script></html>`);
+    const shotArgs = process.env.VEGA_CONTINUED_SHOT ? ["--window-size=900,360", "--screenshot=" + process.env.VEGA_CONTINUED_SHOT] : ["--window-size=900,360"];
+    const output = execFileSync(
+      process.env.VEGA_CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe",
+      ["--headless=new", "--no-first-run", "--no-default-browser-check", "--no-sandbox", "--disable-gpu", "--virtual-time-budget=2000", ...shotArgs, "--user-data-dir=" + join(dir, "profile"), "--dump-dom", pathToFileURL(file).href],
+      { encoding: "utf8", timeout: 20000, windowsHide: true },
+    );
+    const res = JSON.parse(output.match(/<pre id="result"[^>]*>([\s\S]*?)<\/pre>/)![1]);
+    assert.equal(res.contentVisibility, "visible", "chat-message must not enable content-visibility:auto paint clipping");
+    assert(res.headingOpacity >= 0.99 && res.headingHeight >= 20, "continued floating heading is full height & visible: " + JSON.stringify(res));
+    assert(res.headingBottom <= res.firstLineTop + 1, "continued floating heading does not overlap bubble first-line text: " + JSON.stringify(res));
+    assert(res.topHitInsideHeading && res.botHitInsideHeading, "continued floating heading is fully unclipped and clickable from top to bottom: " + JSON.stringify(res));
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
