@@ -15,7 +15,23 @@ import { join, resolve, dirname, extname, win32, posix } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
-import { explicitShellDirectory, assertShellCommand, inspectDangerousGitCommand, isReadOnlyShellProbe } from "./shell-policy";
+import {
+  explicitShellDirectory,
+  assertShellCommand,
+  inspectDangerousGitCommand,
+  inspectGitSyncOperations,
+  extractGitSshCommand,
+  isReadOnlyShellProbe,
+  type GitSyncOp,
+} from "./shell-policy";
+import {
+  captureGitRepoSnapshots,
+  evaluateGitSyncPreflight,
+  normalizeGitDir,
+  type GitPreflightCacheEntry,
+  type GitRunResult,
+  type GitRunner,
+} from "./git-sync-guard";
 import type { MemoryOrigin } from "./memory";
 import sharp from "sharp";
 import {
@@ -313,6 +329,8 @@ export class Tools {
   private usedBrowsers = new Set<Awaited<ReturnType<Engine["chromeFor"]>>>();
   /** 本机 SSH 密钥只取一次（每次运行）。 */
   private localSsh?: Promise<string>;
+  /** Short-TTL `git ls-remote` cache for Git sync preflight (invalidated on fetch/push/branch ops). */
+  private gitRemoteCache = new Map<string, GitPreflightCacheEntry>();
   sceneStack: string[] = [];
   specialist?: PhaseRole;
   get mcp(): MCP {
@@ -381,6 +399,126 @@ export class Tools {
     const relay = await this.relayEnvironment(cloud), keys = /ssh|git/i.test(command) ? await this.localSshKeys(cloud) : "";
     if (!keys) return relay;
     return { ...relay, GIT_SSH_COMMAND: `${relay?.GIT_SSH_COMMAND || "ssh"} ${keys} -o StrictHostKeyChecking=accept-new -o BatchMode=yes` };
+  }
+  /** Cross-endpoint read-only `git` probe runner for host Git sync/divergence preflight & snapshot capture. */
+  private makeReadOnlyGitRunner(endpoint: ExecutionEndpoint): GitRunner {
+    const quoteArg = (val: string, windows: boolean) =>
+      windows ? `'${val.replaceAll("'", "''")}'` : `'${val.replaceAll("'", "'\\''")}'`;
+
+    return async (dir, args, opts): Promise<GitRunResult> => {
+      const timeoutMs = Math.max(1000, Math.min(10_000, opts?.timeoutMs ?? 5000));
+      if (endpoint.agent) {
+        const sshCmd = opts?.env?.GIT_SSH_COMMAND;
+        const fullArgs = [
+          "-C",
+          dir,
+          ...(sshCmd ? ["-c", `core.sshCommand=${sshCmd}`] : []),
+          ...args,
+        ];
+        const prefix = endpoint.windows
+          ? "$env:GIT_TERMINAL_PROMPT='0'; git "
+          : "GIT_TERMINAL_PROMPT=0 git ";
+        const cmd = prefix + fullArgs.map((arg) => quoteArg(arg, endpoint.windows)).join(" ");
+        try {
+          const res = await this.engine.localAgents.request(
+            endpoint.agent,
+            "exec",
+            { command: cmd, cwd: endpoint.cwd, timeout: Math.ceil(timeoutMs / 1000) },
+            this.signal,
+          );
+          const exitCode = typeof res?.exitCode === "number" ? res.exitCode : -1;
+          const output = typeof res?.output === "string" ? res.output : "";
+          return { ok: exitCode === 0, exitCode, stdout: output, stderr: "" };
+        } catch (err: any) {
+          return { ok: false, exitCode: -1, stdout: "", stderr: err?.message || String(err) };
+        }
+      }
+
+      const needsNetworkAuth = args[0] === "ls-remote";
+      const baseEnv = needsNetworkAuth
+        ? (await this.sshEnvironment("git", endpoint.cloud).catch(() => undefined))
+        : undefined;
+      const mergedEnv: Record<string, string> = {
+        ...(baseEnv || {}),
+        ...(opts?.env || {}),
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_ASKPASS: "",
+      };
+      const gitArgs = ["-C", dir, ...args];
+      const launch = endpoint.cloud?.launch("git", gitArgs, endpoint.cwd || "/", mergedEnv);
+      return await new Promise<GitRunResult>((resolvePromise) => {
+        let stdout = "";
+        let stderr = "";
+        let settled = false;
+        let timedOut = false;
+        let child: ReturnType<typeof spawn>;
+        try {
+          child = spawn(launch?.command || "git", launch?.args || gitArgs, {
+            cwd: launch?.cwd || endpoint.cwd || process.cwd(),
+            env: launch ? launch.env : { ...process.env, ...mergedEnv },
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+        } catch (err: any) {
+          resolvePromise({ ok: false, exitCode: -1, stdout: "", stderr: err?.message || String(err) });
+          return;
+        }
+        const finish = (code: number, extraErr?: string) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          this.signal.removeEventListener("abort", onAbort);
+          resolvePromise({
+            ok: code === 0 && !timedOut && !this.signal.aborted && !extraErr,
+            exitCode: code,
+            stdout,
+            stderr: extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr,
+          });
+        };
+        const killChild = () => {
+          try { child.kill("SIGKILL"); } catch {}
+        };
+        const onAbort = () => {
+          killChild();
+          finish(-1, "aborted");
+        };
+        const timer = setTimeout(() => {
+          timedOut = true;
+          killChild();
+          finish(-1, "timeout");
+        }, timeoutMs);
+        timer.unref?.();
+        this.signal.addEventListener("abort", onAbort, { once: true });
+        child.stdout?.on("data", (chunk: Buffer | string) => {
+          if (stdout.length < 512 << 10) stdout += chunk.toString();
+        });
+        child.stderr?.on("data", (chunk: Buffer | string) => {
+          if (stderr.length < 128 << 10) stderr += chunk.toString();
+        });
+        child.on("error", (err) => finish(-1, err.message));
+        child.on("close", (code) => finish(code ?? -1));
+      });
+    };
+  }
+  private invalidateGitRemoteCache(ops: readonly GitSyncOp[], windows: boolean, defaultDir?: string) {
+    if (!this.gitRemoteCache.size) return;
+    const dirs = new Set<string>();
+    for (const op of ops) {
+      const norm = normalizeGitDir(op.dir || defaultDir, windows);
+      if (norm) dirs.add(norm);
+    }
+    if (!dirs.size) {
+      this.gitRemoteCache.clear();
+      return;
+    }
+    for (const key of [...this.gitRemoteCache.keys()]) {
+      for (const dir of dirs) {
+        if (key.startsWith(`${dir}\0`) || dir.startsWith(key.split("\0")[0])) {
+          this.gitRemoteCache.delete(key);
+          break;
+        }
+      }
+    }
   }
   /** 服务端任务链工作区自动隔离 TMPDIR，避免同用户并行任务在共享 tmp 中撞名。 */
   private async shellEnvironment(command: string, cwd: string = this.session.cwd, cloud: CloudRuntime | undefined = this.cloud) {
@@ -1514,6 +1652,8 @@ export class Tools {
     }
     let shellDirectory: string | null = null;
     let resolvedEndpoint: ExecutionEndpoint | undefined;
+    let gitSyncOps: GitSyncOp[] = [];
+    let gitSyncSnapshots: Record<string, import("./git-sync-guard").GitRepoSnapshot> | undefined;
     if (call.name === "bash") {
       assert(typeof a.command === "string" && a.command.trim(), "command required");
       if (this.vaultUsedInRun || this.credentials.length > 0) assertCredentialInput(a.command, "bash");
@@ -1585,6 +1725,100 @@ export class Tools {
           };
         }
       }
+      // Runtime Git sync & symmetric divergence preflight:
+      // 1. Blocks cross-baseline reverse integration merges into clean feature branches (`reverse_integration_merge`).
+      // 2. Detects non-FF remote rewrites, vanished remote branches, and stale base refs symmetrically so neither
+      //    side ("AI wrong / user right" or "AI right / user wrong") is blindly overwritten or re-polluted.
+      gitSyncOps = inspectGitSyncOperations(a.command, {
+        windows: resolvedEndpoint.windows,
+        defaultDir: resolvedEndpoint.cwd || this.session.cwd,
+      });
+      if (
+        gitSyncOps.length > 0 &&
+        gitSyncOps.some((op) => op.op !== "fetch") &&
+        this.session.employeeId &&
+        this.session.taskId &&
+        typeof this.engine.employeeFor === "function"
+      ) {
+        const employee = await this.engine.employeeFor(this.session);
+        gitSyncSnapshots = await employee.getChainGitSnapshots(this.session.taskId);
+        const runGit = this.makeReadOnlyGitRunner(resolvedEndpoint);
+        const sshCommand = extractGitSshCommand(a.command, { windows: resolvedEndpoint.windows });
+        const preflight = await evaluateGitSyncPreflight(gitSyncOps, {
+          runGit,
+          windows: resolvedEndpoint.windows,
+          defaultDir: resolvedEndpoint.cwd || this.session.cwd,
+          sshCommand,
+          snapshots: gitSyncSnapshots,
+          remoteCache: this.gitRemoteCache,
+          isApproved: (fp) => employee.consumeApprovedActions(this.session.taskId!, [fp]),
+          isAcknowledged: (fp) => employee.isDivergenceAcknowledged(this.session.taskId!, fp),
+        });
+        if (!preflight.ok) {
+          const hit = preflight.hit;
+          const blocked = await employee.recordBlockedAction(this.session.taskId, {
+            kind: hit.kind,
+            fingerprints: [hit.fingerprint],
+            command: clip(a.command.trim(), 1200),
+            cwd: hit.dir || resolvedEndpoint.cwd || this.session.cwd || undefined,
+            summary: clip(hit.summary, 500),
+            safeAlternative: clip(hit.safeAlternative, 500),
+          });
+          if (preflight.mode === "approval_required") {
+            const next = this.activePhaseRole
+              ? `高危 Git 操作已被宿主拦截（actionId=${blocked.actionId}）。优先改用安全替代方案（${hit.safeAlternative}）；若确需执行此操作，不要重试该命令，直接以 [BLOCKED] 汇报主控并原样附上 actionId=${blocked.actionId} 及原因，由主控向用户发起审批。`
+              : `高危 Git 操作已被宿主拦截（actionId=${blocked.actionId}）。优先改用安全替代方案（${hit.safeAlternative}）；若确实必须执行，请调用 task_request_approval(request=..., actionId="${blocked.actionId}") 向用户说明影响范围并等待明确批准。`;
+            return {
+              error: true,
+              value: {
+                code: "git_approval_required",
+                actionId: blocked.actionId,
+                kind: hit.kind,
+                fingerprints: [hit.fingerprint],
+                hits: [{
+                  kind: hit.kind,
+                  targetRef: hit.targetRef,
+                  ...(hit.dir ? { dir: hit.dir } : {}),
+                  fingerprint: hit.fingerprint,
+                  summary: hit.summary,
+                }],
+                safeAlternative: hit.safeAlternative,
+                next,
+              },
+            };
+          }
+          const diag = preflight.diagnosis;
+          const needsUserConfirmation =
+            diag.anomaly !== "stale_base_ref" && diag.anomaly !== "stale_remote_ref";
+          if (needsUserConfirmation) {
+            await employee.recordPendingGitDivergence(this.session.taskId, {
+              fingerprint: diag.fingerprint,
+              summary: clip(diag.summary, 500),
+              dir: diag.dir,
+              branch: diag.targetBranch,
+            });
+          }
+          const next = !needsUserConfirmation
+            ? `远端分支状态已更新且尚未拉取（${diag.summary}）。请先执行：${diag.safeAlternative}`
+            : this.activePhaseRole
+              ? `检测到本地工作区与远端分支存在异常分叉/重建（${diag.anomaly} / ${diag.assessment}，actionId=${blocked.actionId}）。严禁擅自覆盖本地或将旧分支合并/推回远端，请立即以 [BLOCKED] 汇报主控并完整转交本地与远端双向体检结论（含 actionId=${blocked.actionId}），由主控向用户确认基准分支。`
+              : `检测到本地工作区与远端分支存在异常分叉/重建（${diag.anomaly} / ${diag.assessment}，actionId=${blocked.actionId}）。${diag.guidance} 优先通过 task_ask_user 附上本地与远端双向对比证据请用户拍板（或在不破坏本地历史前提下保留备份后按已确认方案执行；若确需直接放行当前命令，可调用 task_request_approval(actionId="${blocked.actionId}")）。`;
+          return {
+            error: true,
+            value: {
+              code: "git_divergence_check_required",
+              actionId: blocked.actionId,
+              kind: hit.kind,
+              anomaly: diag.anomaly,
+              assessment: diag.assessment,
+              fingerprint: diag.fingerprint,
+              diagnosis: diag,
+              safeAlternative: diag.safeAlternative,
+              next,
+            },
+          };
+        }
+      }
     }
     if (["write", "edit"].includes(call.name)) {
       resolvedEndpoint = await this.resolveEndpoint(a, a.path);
@@ -1635,6 +1869,31 @@ export class Tools {
       if (outcome.value?.running) {
         const redact = this.engine.redactors.get(this.session.id);
         if (redact) redactBashJob(this.session.id, outcome.value.jobId, text => redact.text(text));
+        if (gitSyncOps.some((op) => op.op === "fetch" || op.op === "push")) {
+          this.invalidateGitRemoteCache(gitSyncOps, endpoint.windows, endpoint.cwd || this.session.cwd);
+        }
+      } else if (gitSyncOps.length > 0) {
+        this.invalidateGitRemoteCache(gitSyncOps, endpoint.windows, endpoint.cwd || this.session.cwd);
+        if (
+          !outcome.error &&
+          gitSyncOps.some((op) => op.op !== "fetch") &&
+          this.session.employeeId &&
+          this.session.taskId &&
+          typeof this.engine.employeeFor === "function"
+        ) {
+          try {
+            const employee = await this.engine.employeeFor(this.session);
+            const captured = await captureGitRepoSnapshots(gitSyncOps, {
+              runGit: this.makeReadOnlyGitRunner(endpoint),
+              windows: endpoint.windows,
+              defaultDir: endpoint.cwd || this.session.cwd,
+              existing: gitSyncSnapshots ?? (await employee.getChainGitSnapshots(this.session.taskId)),
+            });
+            if (Object.keys(captured).length > 0) {
+              await employee.recordGitSnapshots(this.session.taskId, captured);
+            }
+          } catch {}
+        }
       }
       return outcome;
     }

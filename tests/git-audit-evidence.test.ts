@@ -19,6 +19,7 @@ test("extractGitAuditEvidence excludes gate-blocked and pre-execution-rejected c
       role: "assistant",
       calls: [
         { id: "c-blocked", name: "bash", arguments: { command: "cd /repo/be && git push -f origin HEAD:refs/heads/feat/x" } },
+        { id: "c-div-blocked", name: "bash", arguments: { command: "cd /repo/be && git merge origin/feat/x" } },
         { id: "c-preexec", name: "bash", arguments: { command: "cd ../rel && git checkout -B feat/x origin/dev" } },
         { id: "c-queued", name: "bash", arguments: { command: "cd /repo/be && git branch -D old-feat" } },
         { id: "c-missing", name: "bash", arguments: { command: "cd /repo/be && git reset --hard origin/dev" } },
@@ -32,6 +33,14 @@ test("extractGitAuditEvidence excludes gate-blocked and pre-execution-rejected c
       name: "bash",
       error: true,
       text: JSON.stringify({ code: "git_approval_required", actionId: "act-1", kind: "force_push" }),
+    },
+    {
+      seq: 2.5,
+      role: "tool",
+      callId: "c-div-blocked",
+      name: "bash",
+      error: true,
+      text: JSON.stringify({ code: "git_divergence_check_required", actionId: "act-2", kind: "branch_divergence_conflict" }),
     },
     {
       seq: 3,
@@ -59,7 +68,7 @@ test("extractGitAuditEvidence excludes gate-blocked and pre-execution-rejected c
   ];
 
   const audit = extractGitAuditEvidence(rows);
-  assert.equal(audit.blockedHighRiskCount, 1);
+  assert.equal(audit.blockedHighRiskCount, 2);
   assert.equal(audit.highRiskOps.length, 0);
   assert.equal(audit.unapprovedHighRisk.length, 0);
   assert.equal(audit.approvedHighRisk.length, 0);

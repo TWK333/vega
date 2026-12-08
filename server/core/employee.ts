@@ -20,6 +20,7 @@ import { Vault, VAULT_USAGE } from "./vault";
 import { requireSceneModel, schedulerLimits, type Config } from "./config";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
 import { extractGitAuditEvidence, type GitAuditEvidence } from "./agent-phase";
+import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
 import { loadRows, baseRecord, saveRows } from "./employee-rows";
@@ -109,6 +110,19 @@ export type ApprovedActionGrant = {
   approvedAt: number;
   used?: boolean;
 };
+export type PendingGitDivergence = {
+  fingerprint: string;
+  summary: string;
+  dir?: string;
+  branch?: string;
+  revision: number;
+  at: number;
+};
+export type AcknowledgedGitDivergence = {
+  fingerprint: string;
+  revision: number;
+  at: number;
+};
 export type Task = Obj & TaskChainFields & {
   id: string;
   title?: string;
@@ -158,6 +172,12 @@ export type Task = Obj & TaskChainFields & {
   approvedActions?: ApprovedActionGrant[];
   /** Host-derived tamper-proof Git execution audit recorded at task completion. */
   gitAudit?: GitAuditEvidence;
+  /** Compact per-repo Git baseline & remote-ref snapshots persisted across task-chain follow-ups/retries. */
+  gitSnapshots?: Record<string, GitRepoSnapshot>;
+  /** Most recent unresolved Git divergence check waiting for user direction via `task_ask_user` or `task_request_approval`. */
+  pendingGitDivergence?: PendingGitDivergence;
+  /** Divergence fingerprints acknowledged by the user in this task revision so chosen follow-up commands don't re-block. */
+  acknowledgedGitDivergences?: AcknowledgedGitDivergence[];
   /** Recorded when task_complete succeeded via an approved partial-delivery waiver (blocks clean memory corroboration). */
   hadApprovedPartial?: boolean;
 };
@@ -457,6 +477,8 @@ const matchPartialDeliveryOption = (assist: TaskAssist | undefined, answerText: 
   return opt;
 };
 const BLOCKED_ACTIONS_MAX = 32;
+const GIT_SNAPSHOTS_MAX = 16;
+const ACK_DIVERGENCES_MAX = 32;
 const GIT_OUTLINE_STEP_RE = /(?:基线|分支|worktree|branch|git|合并|合入|推送|push|主干|发版|baseline|merge|rebase|cherry-pick)/i;
 const MEMORY_ACTIONS = new Set([
   "memory_search",
@@ -474,6 +496,8 @@ function clearActionApprovalState(t: Task) {
   delete t.blockedActions;
   delete t.pendingActionApproval;
   delete t.approvedActions;
+  delete t.pendingGitDivergence;
+  delete t.acknowledgedGitDivergences;
 }
 
 function unapprovedGitSteps(gitAudit: GitAuditEvidence | undefined): Array<{ index: number; content: string }> {
@@ -920,6 +944,98 @@ export class Employee {
       { schedule: false, notify: false },
     );
     return entry;
+  }
+  /** Merge per-repo Git baseline & remote-ref snapshots across ancestor tasks in the same chain plus this task. */
+  async getChainGitSnapshots(taskId: string): Promise<Record<string, GitRepoSnapshot>> {
+    const task = await this.findTask(taskId);
+    if (!task) return {};
+    const merged: Record<string, GitRepoSnapshot> = {};
+    const applySnapshotMap = (map: Record<string, GitRepoSnapshot> | undefined) => {
+      if (!map) return;
+      for (const [dir, snap] of Object.entries(map)) {
+        if (!snap || !dir) continue;
+        const prev = merged[dir];
+        if (!prev) {
+          merged[dir] = {
+            ...snap,
+            remoteRefs: { ...(snap.remoteRefs || {}) },
+            ...(snap.pushedBranches ? { pushedBranches: [...snap.pushedBranches] } : {}),
+          };
+          continue;
+        }
+        const pushed = [...new Set([...(prev.pushedBranches || []), ...(snap.pushedBranches || [])])].slice(-16);
+        merged[dir] = {
+          ...prev,
+          ...snap,
+          remoteRefs: { ...(prev.remoteRefs || {}), ...(snap.remoteRefs || {}) },
+          ...(pushed.length ? { pushedBranches: pushed } : {}),
+        };
+      }
+    };
+    if (task.chainId) {
+      const chainNodes = sortChainTasks(await this.store.employeeTasksByChain(this.employeeId, task.chainId));
+      for (const node of chainNodes) {
+        if (node.id === task.id) continue;
+        applySnapshotMap(node.gitSnapshots);
+      }
+    }
+    applySnapshotMap(task.gitSnapshots);
+    return merged;
+  }
+  /** Persist/merge compact per-repo Git snapshots (capped to 16 repos) on the task. */
+  async recordGitSnapshots(taskId: string, snapshots: Record<string, GitRepoSnapshot>): Promise<void> {
+    const entries = Object.entries(snapshots || {});
+    if (!entries.length) return;
+    await this.updateTask(
+      taskId,
+      (t) => {
+        const next: Record<string, GitRepoSnapshot> = { ...(t.gitSnapshots || {}) };
+        for (const [dir, snap] of entries) {
+          if (!dir || !snap) continue;
+          const prev = next[dir];
+          const pushed = [...new Set([...(prev?.pushedBranches || []), ...(snap.pushedBranches || [])])].slice(-16);
+          next[dir] = {
+            ...(prev || {}),
+            ...snap,
+            remoteRefs: { ...(prev?.remoteRefs || {}), ...(snap.remoteRefs || {}) },
+            ...(pushed.length ? { pushedBranches: pushed } : {}),
+          };
+        }
+        const keys = Object.keys(next);
+        if (keys.length > GIT_SNAPSHOTS_MAX) {
+          keys.sort((a, b) => (next[a]?.updatedAt || 0) - (next[b]?.updatedAt || 0));
+          for (const oldKey of keys.slice(0, keys.length - GIT_SNAPSHOTS_MAX)) delete next[oldKey];
+        }
+        t.gitSnapshots = next;
+      },
+      { schedule: false, notify: false },
+    );
+  }
+  /** Record the latest active Git divergence prompt so a user `task_ask_user` answer acknowledges it cleanly. */
+  async recordPendingGitDivergence(
+    taskId: string,
+    info: { fingerprint: string; summary: string; dir?: string; branch?: string },
+  ): Promise<void> {
+    await this.updateTask(
+      taskId,
+      (t) => {
+        t.pendingGitDivergence = {
+          ...info,
+          revision: t.revision || 0,
+          at: Date.now(),
+        };
+      },
+      { schedule: false, notify: false },
+    );
+  }
+  /** True when the user has already acknowledged this exact Git divergence fingerprint in the current task revision. */
+  async isDivergenceAcknowledged(taskId: string, fingerprint: string): Promise<boolean> {
+    if (!fingerprint) return false;
+    const task = await this.findTask(taskId);
+    if (!task) return false;
+    const rev = task.revision || 0;
+    return Array.isArray(task.acknowledgedGitDivergences) &&
+      task.acknowledgedGitDivergences.some((a) => a.fingerprint === fingerprint && a.revision === rev);
   }
   /** Host-derived Git execution audit across the task's main session and child coding/ui-polish phase sessions. */
   private async collectTaskGitAudit(task: Task, sessionRows: readonly Message[]): Promise<GitAuditEvidence> {
@@ -4586,6 +4702,15 @@ export class Employee {
               const chosePartial = choseSettle || !!assistPartialOpt;
               const approvedSteps = settleAccepted ? unfinished : assistPartialSteps;
               t.revision = (t.revision || 0) + 1;
+              if (t.pendingGitDivergence) {
+                const ackList = Array.isArray(t.acknowledgedGitDivergences) ? [...t.acknowledgedGitDivergences] : [];
+                const fp = t.pendingGitDivergence.fingerprint;
+                if (fp && !ackList.some((x) => x.fingerprint === fp && x.revision === t.revision)) {
+                  ackList.push({ fingerprint: fp, revision: t.revision, at: Date.now() });
+                }
+                t.acknowledgedGitDivergences = ackList.slice(-ACK_DIVERGENCES_MAX);
+                delete t.pendingGitDivergence;
+              }
               delete t.approvedPartial;
               delete t.deliverableNeeded;
               delete t.lastUnmet;
@@ -4622,6 +4747,16 @@ export class Employee {
                     if (!t.approvedActions.some((g) => !g.used && g.fingerprint === fp && g.revision === rev)) {
                       t.approvedActions.push({ fingerprint: fp, revision: rev, approvedAt: nowApproved });
                     }
+                  }
+                  if (t.pendingActionApproval.kind === "branch_divergence_conflict") {
+                    const ackList = Array.isArray(t.acknowledgedGitDivergences) ? [...t.acknowledgedGitDivergences] : [];
+                    for (const fp of t.pendingActionApproval.fingerprints) {
+                      if (!ackList.some((x) => x.fingerprint === fp && x.revision === rev)) {
+                        ackList.push({ fingerprint: fp, revision: rev, at: nowApproved });
+                      }
+                    }
+                    t.acknowledgedGitDivergences = ackList.slice(-ACK_DIVERGENCES_MAX);
+                    delete t.pendingGitDivergence;
                   }
                   delete t.pendingActionApproval;
                 }
@@ -6037,12 +6172,15 @@ export class Employee {
             plan: abandoned.plan?.length ? abandoned.plan : undefined,
           }));
         }
+        const chainSnapshots = await this.getChainGitSnapshots(task.id);
+        const snapshotLine = formatChainGitSnapshotContext(chainSnapshots);
+        if (snapshotLine) parts.push(snapshotLine);
         if (parts.length) {
           const guard = abandoned
             ? "本任务为替代原分支的重做分支；请结合原分支取消/失败原因避免重蹈覆辙，执行前先核对工作区与外部状态，不重放不可逆操作。"
             : "前置任务已完成并冻结，不得改动其历史交付物；在其成果基础上完成本次新要求，不重复已完成步骤与已执行的不可逆提交/发送。";
           const gitChainRule =
-            "代码分支延续规则（硬约束）：任务链涉及代码修改时，优先直接复用前置任务正在使用的原功能分支（及其 worktree）继续开发与提交，不无故另起新分支；动手修改前先 fetch 核对原分支远端是否有新提交，若有更新先安全同步至最新再改（遇本地未提交改动或分叉冲突先核对处理，不盲目覆盖或改写历史）。仅当原分支已合入正式主干/发版分支结束生命周期，或用户明确要求分叉/重开时，才基于原功能分支最新 HEAD 或正式主干/发版基线切出新分支；严禁以多人共享的集成联调/测试分支作为功能分支的切出基线（防止混入他人未发布代码；联调应由功能分支向集成测试分支合并），除非用户或工作原则明确要求。";
+            "代码分支延续规则（硬约束）：任务链涉及代码修改时，先显式 fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，失败须先排查凭据/网络，严禁基于陈旧缓存引用决策）并核对工作区当前分支与远端状态：若正常同步或快进，优先沿用前置任务的原功能分支（及其 worktree）继续开发；若发现远端发生了非快进历史重建/强推或原推送分支已消失，严禁盲目覆盖本地（可能是本地干净而远端建错）也严禁把旧本地历史盲目合并/推回远端（可能是本地已脏而远端已重建），必须双向核对本地与远端基线血统及 git cherry 补丁差异并通过 task_ask_user 请用户拍板，切换前先保留本地只读备份分支。确需新建功能分支时，只基于已核对为最新的原功能分支 HEAD 或正式主干/发版基线切出，严禁以多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非该分支本身即本仓唯一主干或用户明确要求）作为功能分支切出基线或反向合入功能分支。";
           chainContext = `\n[前置任务链上下文]（${guard} ${gitChainRule}）\n` + parts.join("\n");
         }
       }
@@ -6056,7 +6194,7 @@ export class Employee {
           ? "\n你在独立的电脑/Chrome会话，只做交接内容，完成后报告实际结果，不调用 task_complete。"
           : "\n简单一步任务可直接执行并带真实 evidence 调用 task_complete 交付（无需为形式建计划）；多步骤、复杂或涉及多方验证的任务先用 task_progress 登记覆盖原始任务与工作原则的计划（可与首拍查询或阶段专家同批发出，不把 task_complete 列入计划）。产出物正文直接写在回复里，可同拍按序调用 task_progress/memory_propose + task_complete 一次交付；仅缺少无法自行查得的必要信息或确需用户处理的阻碍才task_ask_user。";
         prompt += "\n用户明确要求 worktree 时按要求创建或复用，未要求时不得自建；强推、共享分支历史改写、删分支、生产发布须单独授权。";
-        if (!computer) prompt += "\nGit 并发开发：动手修改已有分支前，先 fetch 核对对应远端分支是否有更新，若有更新先安全同步至最新再改（遇本地未提交改动或分叉冲突先核对处理，不盲目覆盖或强推）。任务链延续修改优先复用原功能分支（及其 worktree），不无故新开分支；确需新建功能分支时，只基于原功能分支最新 HEAD 或正式主干/发版基线切出，严禁以多人共享的集成联调/测试分支作为功能分支的切出基线（除非用户或工作原则明确要求）。建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；轻量主控可直接用单条只读 bash 解析并用 task_progress 记录，也可交由 code_agent 在阶段内解析建分支后带回完整基线 SHA 再由主控登记，勿仅为记录 SHA 单独冷启动一个只读编码阶段。若本次任务有交付的代码分支，最终交付报告（正文与 task_complete.summary）须明确给出交付分支名（多仓按仓库分别列出）。";
+        if (!computer) prompt += "\nGit 并发开发：动手修改已有分支或基于源分支切新分支前，先用显式 refspec fetch（如 git fetch --no-tags --prune <remote> +refs/heads/<分支>:refs/remotes/<remote>/<分支>，拉取失败不得沿用过期本地引用）核对远端状态；正常更新安全同步，若检测到远端非快进重建/强推或远端分支已删除，必须对本地与远端做双向基线与 git cherry 补丁对比并通过 task_ask_user 向用户确认以哪一侧为准（既不盲目重置本地，也不盲目将旧分支合并/推回远端，对齐前先保留本地只读备份分支）。任务链延续修改在分支未发生异常重建时优先复用原功能分支；新建功能分支只基于已核对为最新的原功能分支 HEAD 或正式主干/发版基线，严禁把多人共享的开发/集成/联调/测试分支（如 dev/develop/test/staging，除非其本身即主干或用户明确要求）作为切出基线或反向合入功能分支。建分支/worktree 前先 git rev-parse --verify 解析基线完整 SHA，直接 git switch -c <新分支> <基线SHA> 或 git worktree add -b <新分支> <目录> <基线SHA>（命令一律使用绝对路径）；轻量主控可直接用单条只读 bash 解析并用 task_progress 记录，也可交由 code_agent 在阶段内解析建分支后带回完整基线 SHA 再由主控登记，勿仅为记录 SHA 单独冷启动一个只读编码阶段。若本次任务有交付的代码分支，最终交付报告（正文与 task_complete.summary）须明确给出交付分支名（多仓按仓库分别列出）。";
         if (!computer && !task.execution?.localAgent && task.workspaceId && isChainWorkspace(task.cwd, this.employeeId)) {
           prompt += "\n工作区隔离：当前任务链独占默认工作目录（可用 pwd 查看绝对路径，同链的后续/重做任务共用此目录，临时文件写入 $TMPDIR 也会自动隔离）；如需跨任务长期复用大型代码仓库，可放到同 bot 下的 shared/ 目录并用 git worktree 挂载到当前链目录。";
         }

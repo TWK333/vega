@@ -619,7 +619,9 @@ export type GitGuardKind =
   | "delete_remote_ref"
   | "force_branch_delete"
   | "force_branch_reset"
-  | "destructive_reset";
+  | "destructive_reset"
+  | "reverse_integration_merge"
+  | "branch_divergence_conflict";
 
 export interface GitGuardHit {
   kind: GitGuardKind;
@@ -1233,6 +1235,26 @@ function makeGitGuardHit(
         summary: `使用 git reset --hard 切换到 ${cleanTarget}（将丢弃本地改动并改写当前分支历史）`,
         safeAlternative: "不要用 git reset --hard 切换到其他提交改写当前分支历史；请保留当前分支历史，改用 git checkout --detach <目标提交> 或新建独立分支/临时 worktree，如仅需中止冲突请使用 git merge --abort / git cherry-pick --abort / git rebase --abort。",
       };
+    case "reverse_integration_merge":
+      return {
+        kind,
+        fingerprint: `git:${kind}:${fpDir}:${cleanTarget}`,
+        targetRef: cleanTarget,
+        ...(normDir ? { dir: normDir } : {}),
+        segment,
+        summary: `将共享集成/环境分支 ${cleanTarget} 反向合入当前功能分支（会引入他人未发布提交并污染功能分支基线）`,
+        safeAlternative: "保持当前功能分支锚定原发版/主干基线不动；如需合入已分叉的共享集成/开发/测试分支，请从目标共享分支最新提交检出分离 HEAD（git checkout --detach <目标分支>）或临时 worktree（git worktree add --detach <临时目录> <目标分支>），仅 cherry-pick 本次任务提交后正常推送，完成后清理临时 worktree。",
+      };
+    case "branch_divergence_conflict":
+      return {
+        kind,
+        fingerprint: `git:${kind}:${fpDir}:${cleanTarget}`,
+        targetRef: cleanTarget,
+        ...(normDir ? { dir: normDir } : {}),
+        segment,
+        summary: `本地分支与远端 ${cleanTarget} 存在非快进历史重建/删除分叉，需先双向核对并确认基准后再操作`,
+        safeAlternative: "先做本地与远端双向基线与提交差异核对（含 git cherry 补丁等价检查），将双向对比结论通过 task_ask_user 交由用户确认以哪一侧为准；切勿未经确认就盲目重置本地或把旧分支历史合并/推回远端，对齐前先保留本地只读备份分支/引用。",
+      };
   }
 }
 
@@ -1633,6 +1655,302 @@ export function inspectDangerousGitCommand(
   }
 
   return hits;
+}
+
+export type GitSyncOpKind =
+  | "merge"
+  | "pull"
+  | "rebase"
+  | "cherry-pick"
+  | "push"
+  | "commit"
+  | "branch_create"
+  | "fetch";
+
+export interface GitSyncOp {
+  op: GitSyncOpKind;
+  dir?: string;
+  remote?: string;
+  refs: string[];
+  newBranch?: string;
+  baseRef?: string;
+  detached?: boolean;
+  segment: string;
+}
+
+function collectPositionals(
+  rest: string[],
+  valueFlags: ReadonlySet<string>,
+  shortValueLetters = "",
+): string[] {
+  const out: string[] = [];
+  let afterDash = false;
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (afterDash) {
+      out.push(a);
+      continue;
+    }
+    if (a === "--") {
+      afterDash = true;
+      continue;
+    }
+    if (valueFlags.has(a)) {
+      i++;
+      continue;
+    }
+    if (a.startsWith("--")) continue;
+    if (a.startsWith("-") && a.length > 1) {
+      const letters = a.slice(1);
+      for (let k = 0; k < letters.length; k++) {
+        if (shortValueLetters.includes(letters[k])) {
+          if (k === letters.length - 1) i++;
+          break;
+        }
+      }
+      continue;
+    }
+    out.push(a);
+  }
+  return out;
+}
+
+function parseGitBranchCreateOp(
+  sub: "checkout" | "switch" | "worktree",
+  rest: string[],
+  dir: string | undefined,
+  segment: string,
+): GitSyncOp | undefined {
+  if (sub === "worktree") {
+    if (rest[0]?.toLowerCase() !== "add") return undefined;
+    const subArgs = rest.slice(1);
+    let newBranch: string | undefined;
+    let detached = false;
+    const positionals: string[] = [];
+    let afterDash = false;
+    for (let i = 0; i < subArgs.length; i++) {
+      const a = subArgs[i];
+      if (afterDash) { positionals.push(a); continue; }
+      if (a === "--") { afterDash = true; continue; }
+      if (a === "--detach" || a === "-d") { detached = true; continue; }
+      if (a === "--reason" || a === "--orphan") { i++; continue; }
+      if (a === "-b" || a === "-B") { newBranch = subArgs[i + 1]; i++; continue; }
+      if (a.startsWith("--")) continue;
+      if (a.startsWith("-") && a.length > 1) {
+        const letters = a.slice(1);
+        for (let k = 0; k < letters.length; k++) {
+          const ch = letters[k];
+          if (ch === "d") detached = true;
+          else if (ch === "b" || ch === "B") {
+            const attached = letters.slice(k + 1);
+            if (attached) newBranch = attached;
+            else if (i + 1 < subArgs.length) { newBranch = subArgs[i + 1]; i++; }
+            break;
+          }
+        }
+        continue;
+      }
+      positionals.push(a);
+    }
+    // `git worktree add <path> [<commit-ish>]`
+    const baseRef = positionals[1];
+    if (!newBranch && !baseRef) return undefined;
+    return { op: "branch_create", dir, refs: baseRef ? [baseRef] : [], newBranch, baseRef, detached, segment };
+  }
+
+  const createLetter = sub === "checkout" ? "b" : "c";
+  let newBranch: string | undefined;
+  let detached = false;
+  const positionals: string[] = [];
+  const valueFlags = sub === "checkout"
+    ? new Set(["--orphan", "--conflict", "-U", "--unified", "--inter-hunk-context", "--pathspec-from-file"])
+    : new Set(["--orphan", "--conflict"]);
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--") break;
+    if (a === "--detach" || (sub === "switch" && a === "-d")) { detached = true; continue; }
+    if (sub === "switch" && a === "--create") { newBranch = rest[i + 1]; i++; continue; }
+    if (sub === "switch" && a.startsWith("--create=")) { newBranch = a.slice("--create=".length); continue; }
+    if (valueFlags.has(a)) { i++; continue; }
+    if (a.startsWith("--")) continue;
+    if (a.startsWith("-") && a.length > 1) {
+      const letters = a.slice(1);
+      for (let k = 0; k < letters.length; k++) {
+        const ch = letters[k];
+        if (sub === "switch" && ch === "d") detached = true;
+        if (ch === createLetter) {
+          const attached = letters.slice(k + 1);
+          if (attached) newBranch = attached;
+          else if (i + 1 < rest.length) { newBranch = rest[i + 1]; i++; }
+          break;
+        }
+      }
+      continue;
+    }
+    positionals.push(a);
+  }
+  if (!newBranch && !detached) return undefined;
+  const baseRef = positionals[0];
+  return { op: "branch_create", dir, refs: baseRef ? [baseRef] : [], newBranch, baseRef, detached, segment };
+}
+
+/**
+ * Extracts structured Git sync/mutation operations from a shell command using the same
+ * quote/redirect/wrapper-safe splitter and per-segment directory tracker as `inspectDangerousGitCommand`.
+ * Used by the runtime Git sync & divergence preflight guard.
+ */
+export function inspectGitSyncOperations(
+  command: string,
+  opts?: { windows?: boolean; defaultDir?: string },
+): GitSyncOp[] {
+  const windows = !!opts?.windows;
+  const items = splitShellForInspect(command, windows);
+  const ops: GitSyncOp[] = [];
+  const dirStack: (string | undefined)[] = [];
+  let currentDir = normalizeDirPath(opts?.defaultDir, windows);
+
+  for (const item of items) {
+    if (item.kind === "scope_push") {
+      dirStack.push(currentDir);
+      continue;
+    }
+    if (item.kind === "scope_pop") {
+      if (dirStack.length) currentDir = dirStack.pop();
+      continue;
+    }
+    const stripped = stripCommandPrefixes(item.tokens);
+    if (!stripped.length) continue;
+
+    const cmdBase = stripped[0].toLowerCase().replace(/^.*[/\\]/, "");
+    if (CD_COMMAND_NAMES.has(cmdBase)) {
+      const target = extractCdTarget(stripped);
+      if (target) currentDir = resolveDirStep(currentDir, target, windows);
+      continue;
+    }
+
+    if (!isGitExecutable(stripped[0])) continue;
+    const { sub, rest, dir } = parseGitInvocation(stripped.slice(1), currentDir, windows);
+    if (!sub) continue;
+
+    const rawSeg = stripped.join(" ");
+    const segment = rawSeg.length > 240 ? rawSeg.slice(0, 239) + "…" : rawSeg;
+
+    if (sub === "merge") {
+      if (rest.some((a) => a === "--abort" || a === "--continue" || a === "--quit" || a === "--skip")) continue;
+      const refs = collectPositionals(
+        rest,
+        new Set(["-s", "--strategy", "-X", "--strategy-option", "-m", "-F", "--file", "-S", "--gpg-sign", "--cleanup", "--into-name"]),
+        "sXmF",
+      );
+      ops.push({ op: "merge", dir, refs, segment });
+    } else if (sub === "pull") {
+      const positionals = collectPositionals(
+        rest,
+        new Set(["-s", "--strategy", "-X", "--strategy-option", "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--negotiation-tip", "-o", "--server-option", "--upload-pack", "--cleanup", "--jobs", "-j"]),
+        "sXoj",
+      );
+      const remote = positionals[0];
+      const refs = positionals.slice(1);
+      ops.push({ op: "pull", dir, remote, refs, segment });
+    } else if (sub === "rebase") {
+      if (rest.some((a) => a === "--abort" || a === "--continue" || a === "--skip" || a === "--quit" || a === "--edit-todo" || a === "--show-current-patch")) continue;
+      const refs = collectPositionals(
+        rest,
+        new Set(["--onto", "-s", "--strategy", "-X", "--strategy-option", "-C", "--whitespace", "-x", "--exec", "-S", "--gpg-sign", "--empty"]),
+        "sXCx",
+      );
+      ops.push({ op: "rebase", dir, refs, segment });
+    } else if (sub === "cherry-pick") {
+      if (rest.some((a) => a === "--abort" || a === "--continue" || a === "--skip" || a === "--quit")) continue;
+      const refs = collectPositionals(
+        rest,
+        new Set(["-m", "--mainline", "-s", "--strategy", "-X", "--strategy-option", "--cleanup", "-S", "--gpg-sign", "--empty"]),
+        "msX",
+      );
+      ops.push({ op: "cherry-pick", dir, refs, segment });
+    } else if (sub === "push") {
+      let isDryRun = false;
+      let repoOpt: string | undefined;
+      const positionals: string[] = [];
+      let afterDash = false;
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i];
+        if (afterDash) { positionals.push(a); continue; }
+        if (a === "--") { afterDash = true; continue; }
+        if (a === "--dry-run") { isDryRun = true; continue; }
+        if (a === "--repo") { repoOpt = rest[i + 1]; i++; continue; }
+        if (a.startsWith("--repo=")) { repoOpt = a.slice("--repo=".length); continue; }
+        if (a === "-o" || a === "--push-option" || a === "--receive-pack" || a === "--exec") { i++; continue; }
+        if (a.startsWith("--")) continue;
+        if (a.startsWith("-") && a.length > 1) {
+          if (a.slice(1).includes("n")) isDryRun = true;
+          continue;
+        }
+        positionals.push(a);
+      }
+      if (isDryRun) continue;
+      const remote = positionals[0] || repoOpt;
+      const refs = positionals.slice(1);
+      ops.push({ op: "push", dir, remote, refs, segment });
+    } else if (sub === "commit") {
+      if (rest.some((a) => a === "--dry-run")) continue;
+      ops.push({ op: "commit", dir, refs: [], segment });
+    } else if (sub === "checkout" || sub === "switch" || sub === "worktree") {
+      const created = parseGitBranchCreateOp(sub, rest, dir, segment);
+      if (created) ops.push(created);
+    } else if (sub === "fetch") {
+      const positionals = collectPositionals(
+        rest,
+        new Set(["--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--negotiation-tip", "-o", "--server-option", "--upload-pack", "--refmap", "--jobs", "-j", "--filter", "--recurse-submodules"]),
+        "oj",
+      );
+      const remote = positionals[0];
+      const refs = positionals.slice(1);
+      ops.push({ op: "fetch", dir, remote, refs, segment });
+    }
+  }
+
+  return ops;
+}
+
+/**
+ * Best-effort read-only extraction of `GIT_SSH_COMMAND` or `git -c core.sshCommand=...` from a shell command,
+ * used solely to authenticate short-timeout read-only `git ls-remote` preflight probes without leaking secrets.
+ */
+export function extractGitSshCommand(
+  command: string,
+  opts?: { windows?: boolean },
+): string | undefined {
+  const windows = !!opts?.windows;
+  const items = splitShellForInspect(command, windows);
+  for (const item of items) {
+    if (item.kind !== "segment") continue;
+    const tokens = item.tokens;
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (/^GIT_SSH_COMMAND=/i.test(tok)) {
+        const val = tok.slice(tok.indexOf("=") + 1).trim();
+        if (val) return val;
+      }
+      if (windows && /^\$env:GIT_SSH_COMMAND$/i.test(tok) && tokens[i + 1] === "=" && tokens[i + 2]) {
+        const val = tokens[i + 2].trim();
+        if (val) return val;
+      }
+      if (windows && /^\$env:GIT_SSH_COMMAND=/i.test(tok)) {
+        const val = tok.slice(tok.indexOf("=") + 1).trim();
+        if (val) return val;
+      }
+      if (tok === "-c" && tokens[i + 1] && /^core\.sshCommand=/i.test(tokens[i + 1])) {
+        const val = tokens[i + 1].slice("core.sshCommand=".length).trim();
+        if (val) return val;
+      }
+      if (/^-ccore\.sshCommand=/i.test(tok)) {
+        const val = tok.slice("-ccore.sshCommand=".length).trim();
+        if (val) return val;
+      }
+    }
+  }
+  return undefined;
 }
 
 /**
