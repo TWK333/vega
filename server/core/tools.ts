@@ -116,6 +116,7 @@ import {
   phaseRootId,
   recallAcrossScope,
   searchAcrossScope,
+  templateBriefKey,
   upsertTaskBriefNote,
 } from "./phase-context";
 import { externalCoding, sceneAvailable, sceneModels, sceneAllowSpawn, maskedConfig, mergeSecrets, resolveContextMode } from "./config";
@@ -1296,6 +1297,9 @@ export class Tools {
       const foundTask = await emp.findTask(this.session.taskId);
       assert(foundTask, "Task not found");
       const baseTask = foundTask.text;
+      const scheduleTemplate = foundTask.scheduleTemplateId
+        ? await emp.findTask(foundTask.scheduleTemplateId).catch(() => undefined)
+        : undefined;
       const rootId = this.session.phaseParent || this.session.id;
       const parentMessages = await this.engine.store.messages(rootId);
       // Deduplicate identical recurring-wake answers while preserving the order of latest occurrences.
@@ -1312,11 +1316,23 @@ export class Tools {
         dedupedAnswers.push(snippet);
       }
       dedupedAnswers.reverse();
+      if (Array.isArray(scheduleTemplate?.scheduleSupplements) && scheduleTemplate.scheduleSupplements.length) {
+        for (const rawSup of scheduleTemplate.scheduleSupplements.slice(-3)) {
+          const snippet = String(rawSup || "").trim().slice(-400);
+          if (!snippet || seenAnswers.has(snippet) || baseTask.includes(snippet)) continue;
+          seenAnswers.add(snippet);
+          dedupedAnswers.push(snippet);
+          if (dedupedAnswers.length >= 4) break;
+        }
+      }
       const tail = dedupedAnswers.length ? "\n\n[最新用户补充]\n" + dedupedAnswers.join("\n---\n") : "";
       task = tail ? baseTask.slice(0, Math.max(0, 4000 - tail.length)) + tail : baseTask.slice(0, 4000);
       try {
         const parts: string[] = [];
-        const brief = await loadTaskBrief(this.engine.store, rootId).catch(() => undefined);
+        let brief = await loadTaskBrief(this.engine.store, rootId).catch(() => undefined);
+        if (!brief?.notes?.length && foundTask.scheduleTemplateId) {
+          brief = await loadTaskBrief(this.engine.store, templateBriefKey(foundTask.scheduleTemplateId)).catch(() => undefined);
+        }
         if (brief?.notes?.length) {
           parts.push(
             brief.notes
@@ -1324,6 +1340,9 @@ export class Tools {
               .map((n) => `[brief:${n.key}] ${String(n.content || "").trim().slice(0, 300)}`)
               .join("\n"),
           );
+        }
+        if (typeof foundTask.priorRunHandoff === "string" && foundTask.priorRunHandoff.trim()) {
+          parts.push(`[handoff] ${foundTask.priorRunHandoff.trim().slice(0, 400)}`);
         }
         const foldRows = (await this.engine.store.all("SELECT data FROM folds WHERE session=?", rootId).catch(() => [])) as Array<{ data: string }>;
         const activeFolds = foldRows
@@ -1968,9 +1987,19 @@ export class Tools {
     if (call.name === "task_brief") {
       const rootId = phaseRootId(this.session);
       const redact = this.engine.redactors.get(rootId) || this.engine.redactors.get(this.session.id);
+      const currentTask = this.session.taskId && this.session.employeeId && typeof this.engine.employeeFor === "function"
+        ? await (await this.engine.employeeFor(this.session)).findTask(this.session.taskId).catch(() => undefined)
+        : undefined;
+      const scheduleTemplateId = typeof currentTask?.scheduleTemplateId === "string" && currentTask.scheduleTemplateId
+        ? currentTask.scheduleTemplateId
+        : undefined;
       const op = String(a.op || "read").trim();
       if (op === "read") {
-        const brief = await loadTaskBrief(this.engine.store, rootId);
+        let brief = await loadTaskBrief(this.engine.store, rootId);
+        if (!brief.notes.length && scheduleTemplateId) {
+          const tplBrief = await loadTaskBrief(this.engine.store, templateBriefKey(scheduleTemplateId)).catch(() => undefined);
+          if (tplBrief?.notes?.length) brief = { ...brief, notes: tplBrief.notes };
+        }
         const noteText = brief.notes.length
           ? brief.notes.map((n) => `### [${n.key}]${n.title ? ` ${n.title}` : ""}\n${n.content}`).join("\n\n")
           : "（暂无共享笔记）";
@@ -1984,6 +2013,13 @@ export class Tools {
       }
       assert(!this.session.readOnly, "只读模式下不能修改 task_brief");
       if (op === "set") {
+        const sessionVault = await this.sessionVaultRedactor();
+        for (const field of [a.key, a.title, a.content]) {
+          if (typeof field !== "string" || !field) continue;
+          if ((redact && redact.text(field) !== field) || (sessionVault && sessionVault.text(field) !== field)) {
+            assert(false, "禁止将凭据或密钥写入 task_brief 共享简报");
+          }
+        }
         const source = this.activePhaseRole ? `${this.activePhaseRole}:${this.session.id}` : "coordinator";
         const { note, brief } = await upsertTaskBriefNote(
           this.engine.store,
@@ -1991,16 +2027,30 @@ export class Tools {
           { key: a.key, title: a.title, content: a.content, source, taskId: this.session.taskId },
           redact,
         );
+        // Mirror durable notes (never phases) to the recurring schedule template so future child runs inherit them.
+        if (scheduleTemplateId) {
+          await upsertTaskBriefNote(
+            this.engine.store,
+            templateBriefKey(scheduleTemplateId),
+            { key: a.key, title: a.title, content: a.content, source, taskId: scheduleTemplateId },
+            redact,
+          );
+        }
         return {
-          value: { ok: true, key: note.key, totalNotes: brief.notes.length, updatedAt: note.updatedAt },
-          text: `已更新共享账本条目 [${note.key}]（共 ${brief.notes.length} 条）；后续阶段将自动继承。`,
+          value: { ok: true, key: note.key, totalNotes: brief.notes.length, updatedAt: note.updatedAt, ...(scheduleTemplateId ? { mirroredToTemplate: scheduleTemplateId } : {}) },
+          text: `已更新共享账本条目 [${note.key}]（共 ${brief.notes.length} 条）；后续阶段${scheduleTemplateId ? "及该定时模板的后续周期" : ""}将自动继承。`,
         };
       }
       if (op === "delete") {
         const { removed, brief } = await deleteTaskBriefNote(this.engine.store, rootId, a.key);
+        let templateRemoved = false;
+        if (scheduleTemplateId) {
+          const tplDel = await deleteTaskBriefNote(this.engine.store, templateBriefKey(scheduleTemplateId), a.key);
+          templateRemoved = tplDel.removed;
+        }
         return {
-          value: { ok: true, removed, key: a.key, totalNotes: brief.notes.length },
-          text: removed ? `已删除共享账本条目 [${a.key}]。` : `共享账本中未找到条目 [${a.key}]。`,
+          value: { ok: true, removed: removed || templateRemoved, key: a.key, totalNotes: brief.notes.length },
+          text: removed || templateRemoved ? `已删除共享账本条目 [${a.key}]。` : `共享账本中未找到条目 [${a.key}]。`,
         };
       }
       assert(false, `不支持的 task_brief op：${op}（支持 read、set、delete）`);
@@ -2246,6 +2296,58 @@ export class Tools {
     if (taskGuest && isMemoryAction) {
       assert(false, "该群任务由非归属用户发起，长期记忆仅归属用户可用");
     }
+    if (a.action === "list" && typeof a.templateId === "string" && a.templateId.trim()) {
+      const tplId = a.templateId.trim();
+      const targetTemplate = await employee.findTask(tplId);
+      assert(targetTemplate, "Schedule template not found");
+      if (this.session.groupId) {
+        assert(targetTemplate.group?.groupId === this.session.groupId, "该定时模板不属于当前群聊，不能在群聊中查看");
+      }
+      const filter = a.includeSilent === true ? "all" : "notable";
+      const page = typeof (employee as any).scheduleRuns === "function"
+        ? await (employee as any).scheduleRuns(tplId, { limit: 30, filter, stepSummaries: true })
+        : (() => {
+            return (async () => {
+              const all = (await employee.state({ runs: false })).tasks
+                .filter((t) => t.scheduleTemplateId === tplId)
+                .sort((x, y) => (Number(y.runSeq || 0) - Number(x.runSeq || 0)) || ((y.createdAt || 0) - (x.createdAt || 0)));
+              const filtered = filter === "notable" ? all.filter((t) => !(t.silent && t.status === "done")) : all;
+              const slice = filtered.slice(0, 30);
+              return { templateId: tplId, template: targetTemplate, stats: (targetTemplate as any).scheduleStats, runs: slice, hasMore: filtered.length > slice.length, nextBeforeSeq: slice.at(-1)?.runSeq };
+            })();
+          })();
+      const resolved = await page;
+      const summarizeRun = (r: Obj) => ({
+        id: r.id,
+        runSeq: r.runSeq,
+        status: r.status,
+        ...(r.silent ? { silent: true } : {}),
+        ...(r.delivered ? { delivered: true } : {}),
+        ...(r.scheduleTrigger ? { trigger: r.scheduleTrigger } : {}),
+        ...(r.summary || r.result ? { result: String(r.summary || r.result).slice(0, 200) } : {}),
+        ...(r.error ? { error: String(r.error).slice(0, 200) } : {}),
+        createdAt: r.createdAt,
+        ...(r.finishedAt ? { finishedAt: r.finishedAt } : {}),
+      });
+      return {
+        value: {
+          employeeId: employee.employeeId,
+          templateId: tplId,
+          template: {
+            id: targetTemplate.id,
+            title: targetTemplate.title,
+            status: targetTemplate.status,
+            schedule: targetTemplate.schedule,
+            scheduleStats: resolved.stats || (targetTemplate as any).scheduleStats,
+          },
+          stats: resolved.stats || (targetTemplate as any).scheduleStats,
+          runs: (resolved.runs || []).map(summarizeRun),
+          hasMore: Boolean(resolved.hasMore),
+          ...(resolved.nextBeforeSeq !== undefined ? { nextBeforeSeq: resolved.nextBeforeSeq } : {}),
+          tip: `查看某次执行的完整交付正文、步骤产物或执行记录请调 employee_task_inspect(taskId="<runs[].id>")。`,
+        },
+      };
+    }
     if (a.action === "inspect") {
       const targetTask = await employee.findTask(a.id);
       assert(targetTask, "Task not found");
@@ -2257,10 +2359,32 @@ export class Tools {
           assert(targetTask.group?.groupId === callerTask.group.groupId, "该任务不属于当前群聊，不能跨范围查看");
         }
       }
+      const isTemplate = Boolean(targetTask.schedule?.repeat && !targetTask.scheduleTemplateId);
+      let scheduleRuns: { runs: any[]; stats?: Obj; templateBrief?: any } | undefined;
+      if (isTemplate) {
+        const [runPage, templateBrief] = await Promise.all([
+          typeof (employee as any).scheduleRuns === "function"
+            ? (employee as any).scheduleRuns(targetTask.id, { limit: 20, filter: "all" }).catch(() => undefined)
+            : employee.state({ runs: false }).then((st) => ({
+                runs: st.tasks
+                  .filter((t) => t.scheduleTemplateId === targetTask.id)
+                  .sort((x, y) => (Number(y.runSeq || 0) - Number(x.runSeq || 0)) || ((y.createdAt || 0) - (x.createdAt || 0)))
+                  .slice(0, 20),
+                stats: (targetTask as any).scheduleStats,
+              })).catch(() => undefined),
+          loadTaskBrief(this.engine.store, templateBriefKey(targetTask.id)).catch(() => undefined),
+        ]);
+        scheduleRuns = {
+          runs: runPage?.runs || [],
+          stats: runPage?.stats || (targetTask as any).scheduleStats,
+          templateBrief,
+        };
+      }
       const taskRedact = (targetTask.workSession && this.engine.redactors.get(targetTask.workSession)) || this.engine.redactors.get(this.session.id);
       const inspected = await inspectTaskContext(this.engine.store, targetTask, a, {
         redact: taskRedact,
         restrictPrivateMeta: Boolean(this.session.groupId || guest || taskGuest),
+        ...(scheduleRuns ? { scheduleRuns } : {}),
       });
       return { value: inspected.value, text: inspected.text };
     }
@@ -2354,6 +2478,27 @@ export class Tools {
         actorId: source?.actorId || source?.group?.from?.id || this.session.ownerId,
       },
     );
+    if (a.action === "list" && a.id && result.value?.task?.schedule?.repeat && !result.value.task.scheduleTemplateId && !result.value.recentChildRuns) {
+      try {
+        const tplId = String(result.value.task.id);
+        const page = typeof (employee as any).scheduleRuns === "function"
+          ? await (employee as any).scheduleRuns(tplId, { limit: 10, filter: "notable", stepSummaries: true })
+          : undefined;
+        if (page?.runs?.length) {
+          result.value.recentChildRuns = page.runs.map((r: Obj) => ({
+            id: r.id,
+            runSeq: r.runSeq,
+            status: r.status,
+            ...(r.silent ? { silent: true } : {}),
+            ...(r.delivered ? { delivered: true } : {}),
+            ...(r.summary || r.result ? { result: String(r.summary || r.result).slice(0, 160) } : {}),
+            createdAt: r.createdAt,
+            ...(r.finishedAt ? { finishedAt: r.finishedAt } : {}),
+          }));
+          result.value.tip ||= `查看最近执行详情请调 employee_task_inspect(taskId="${page.runs[0].id}")，或调 employee_status(templateId="${tplId}") 列出更多历史执行。`;
+        }
+      } catch {}
+    }
     if (a.action === "vault_get" && result.secret) {
       const credential = JSON.parse(result.secret);
       if (credential.type === "ssh_key") return { value: await this.sshKey(credential) };

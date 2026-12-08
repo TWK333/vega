@@ -51,6 +51,13 @@ export type ScheduledTaskLike = {
   waiting?: string;
   approval?: string;
   schedule?: ExplicitScheduleLike;
+  scheduleTemplateId?: string;
+  runSeq?: number;
+  scheduleFiredAt?: number;
+  silent?: boolean;
+  delivered?: boolean;
+  templateTitle?: string;
+  scheduleRequest?: string;
 };
 
 export type ScheduleRunLike = {
@@ -68,6 +75,10 @@ export type ScheduleDayItem = {
   id: string;
   kind: "scheduled" | "projected" | "run";
   taskId: string;
+  templateTaskId?: string;
+  runSeq?: number;
+  silent?: boolean;
+  delivered?: boolean;
   title: string;
   text: string;
   request: string;
@@ -92,6 +103,7 @@ export type ScheduleDaySummary = {
   total: number;
   planned: number;
   executed: number;
+  silentExecuted?: number;
   active: number;
   attention: number;
   paused: number;
@@ -460,8 +472,10 @@ export function projectScheduleDay(
   if (!range) return [];
   const { start: dayStart, end: dayEnd } = range;
 
-  const scheduledTasks = (tasks || []).filter((t) => !!t.schedule);
+  const scheduledTasks = (tasks || []).filter((t) => !!t.schedule && !t.scheduleTemplateId);
+  const childTasks = (tasks || []).filter((t) => !!t.scheduleTemplateId);
   const taskById = new Map(scheduledTasks.map((t) => [t.id, t]));
+  const childById = new Map(childTasks.map((t) => [t.id, t]));
   const allTasksById = new Map((tasks || []).map((t) => [t.id, t]));
 
   const dayRuns = (runs || []).filter(
@@ -469,7 +483,7 @@ export function projectScheduleDay(
       Number.isFinite(run.at) &&
       run.at >= dayStart &&
       run.at < dayEnd &&
-      (taskById.has(run.taskId) || run.wake?.kind === "schedule"),
+      (taskById.has(run.taskId) || childById.has(run.taskId) || run.wake?.kind === "schedule"),
   );
   const runsByTask = new Map<string, ScheduleRunLike[]>();
   for (const run of dayRuns) {
@@ -570,7 +584,7 @@ export function projectScheduleDay(
         canEdit: true,
         paused: false,
       });
-    } else if (dayStart >= dueAt) {
+    } else if (dueAt > 0 && dayStart >= dueAt) {
       const projected = occurrenceOnDate(repeat, dueAt, dateKey, dayStart, dayEnd);
       if (projected) {
         items.push({
@@ -596,32 +610,76 @@ export function projectScheduleDay(
     }
   }
 
+  const emittedChildTaskIds = new Set<string>();
   for (const run of dayRuns) {
     if (consumedRuns.has(run)) continue;
     const task = allTasksById.get(run.taskId);
-    const repeat = task?.schedule?.repeat || null;
+    const isChildRun = Boolean(task?.scheduleTemplateId);
+    const template = isChildRun ? allTasksById.get(task!.scheduleTemplateId!) : undefined;
+    if (isChildRun && task) emittedChildTaskIds.add(task.id);
+    const repeat = template?.schedule?.repeat || task?.schedule?.repeat || null;
     // 周期任务执行完毕后 armSchedule 会把任务重设为 deferred，此时历史 run 本身已完成。
-    const rawRunStatus = run.status || task?.status || "done";
+    const rawRunStatus = isChildRun ? (task?.status || run.status || "done") : (run.status || task?.status || "done");
     const runStatus = rawRunStatus === "deferred" && run.ended ? "done" : rawRunStatus;
+    const attentionText = task?.status === "approval" ? task.approval : task?.status === "waiting" ? task.waiting : undefined;
+    const title = isChildRun
+      ? (template ? taskTitleOf(template) : task?.templateTitle || (task ? taskTitleOf(task) : excerptText(run.wake?.text, 80) || "定时会话记录"))
+      : (task ? taskTitleOf(task) : excerptText(run.wake?.text, 80) || "定时会话记录");
     items.push({
       id: `run:${run.taskId}:${run.at}:${run.session || ""}`,
       kind: "run",
       taskId: run.taskId,
-      title: task ? taskTitleOf(task) : excerptText(run.wake?.text, 80) || "定时会话记录",
+      ...(isChildRun && task?.scheduleTemplateId ? { templateTaskId: task.scheduleTemplateId } : task?.schedule ? { templateTaskId: task.id } : {}),
+      ...(typeof task?.runSeq === "number" ? { runSeq: task.runSeq } : {}),
+      ...(isChildRun ? { silent: Boolean(task?.silent), delivered: Boolean(task?.delivered) } : {}),
+      title,
       text: task?.text || run.wake?.text || "",
-      request: task?.schedule?.request || task?.text || run.wake?.text || "",
+      request: template?.schedule?.request || task?.schedule?.request || task?.scheduleRequest || task?.text || run.wake?.text || "",
       status: runStatus,
       taskStatus: task?.status || runStatus,
       at: run.at,
       time: beijingTimeKey(run.at),
-      endedAt: run.ended || undefined,
-      dueAt: task?.schedule?.dueAt || run.at,
+      endedAt: run.ended || task?.finishedAt || undefined,
+      dueAt: template?.schedule?.dueAt || task?.schedule?.dueAt || run.at,
       repeat,
       sessionId: run.session || task?.workSession || task?.computerSession || undefined,
       scene: run.scene,
-      result: excerptText(run.result || task?.summary),
-      canEdit: !!task && task.status !== "sealed",
-      paused: task?.status === "stopped",
+      result: excerptText(isChildRun ? (task?.summary || run.result || task?.result) : (run.result || task?.summary)),
+      attentionText: excerptText(attentionText, 180) || undefined,
+      canEdit: isChildRun ? false : (!!task && task.status !== "sealed"),
+      paused: isChildRun ? template?.status === "stopped" : task?.status === "stopped",
+    });
+  }
+
+  for (const child of childTasks) {
+    if (emittedChildTaskIds.has(child.id)) continue;
+    const firedAt = Number(child.scheduleFiredAt || child.createdAt) || 0;
+    if (!Number.isFinite(firedAt) || firedAt < dayStart || firedAt >= dayEnd) continue;
+    const template = child.scheduleTemplateId ? allTasksById.get(child.scheduleTemplateId) : undefined;
+    const attentionText = child.status === "approval" ? child.approval : child.status === "waiting" ? child.waiting : undefined;
+    items.push({
+      id: `run:${child.id}:${firedAt}:${child.workSession || ""}`,
+      kind: "run",
+      taskId: child.id,
+      templateTaskId: child.scheduleTemplateId,
+      ...(typeof child.runSeq === "number" ? { runSeq: child.runSeq } : {}),
+      silent: Boolean(child.silent),
+      delivered: Boolean(child.delivered),
+      title: template ? taskTitleOf(template) : child.templateTitle || taskTitleOf(child),
+      text: child.text || "",
+      request: template?.schedule?.request || child.scheduleRequest || child.text || "",
+      status: child.status,
+      taskStatus: child.status,
+      at: firedAt,
+      time: beijingTimeKey(firedAt),
+      endedAt: child.finishedAt || undefined,
+      dueAt: template?.schedule?.dueAt || firedAt,
+      repeat: template?.schedule?.repeat || null,
+      sessionId: child.workSession || child.computerSession || undefined,
+      result: excerptText(child.summary || child.result),
+      attentionText: excerptText(attentionText, 180) || undefined,
+      canEdit: false,
+      paused: template?.status === "stopped",
     });
   }
 
@@ -643,7 +701,7 @@ export function summarizeScheduleRange(
   const fromRange = beijingDayRange(fromDateKey);
   const toRange = beijingDayRange(toDateKey);
   const days: Record<string, ScheduleDaySummary> = {};
-  const scheduledTasks = (tasks || []).filter((t) => !!t.schedule);
+  const scheduledTasks = (tasks || []).filter((t) => !!t.schedule && !t.scheduleTemplateId);
 
   if (fromRange && toRange && fromRange.start <= toRange.start) {
     const totalDays = Math.min(MAX_RANGE_DAYS, Math.floor((toRange.start - fromRange.start) / DAY_MS) + 1);
@@ -651,10 +709,12 @@ export function summarizeScheduleRange(
       const dateKey = beijingDateKey(fromRange.start + i * DAY_MS);
       const dayItems = projectScheduleDay(tasks, runs, dateKey);
       if (!dayItems.length) continue;
-      let planned = 0, executed = 0, active = 0, attention = 0, paused = 0, repeating = 0;
+      let planned = 0, executed = 0, silentExecuted = 0, active = 0, attention = 0, paused = 0, repeating = 0;
       for (const item of dayItems) {
-        if (item.kind === "run") executed++;
-        else planned++;
+        if (item.kind === "run") {
+          executed++;
+          if (item.silent) silentExecuted++;
+        } else planned++;
         if (item.paused) paused++;
         else if (!ENDED.has(item.status) || item.kind === "projected") active++;
         if (ATTENTION.has(item.status)) attention++;
@@ -664,6 +724,7 @@ export function summarizeScheduleRange(
         total: dayItems.length,
         planned,
         executed,
+        ...(silentExecuted > 0 ? { silentExecuted } : {}),
         active,
         attention,
         paused,

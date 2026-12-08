@@ -1,6 +1,6 @@
 // Pure Voronoi + 3-octave fractal shared border + jigsaw puzzle engine for Group Chat Territory Map.
 // Adapted from vega-map-v13-voronoi.html for real Vega group bots (州/治所), task chains (郡) and tasks (县).
-import { taskLabel } from "./task-status.js";
+import { isEnded, taskLabel } from "./task-status.js";
 import { resolvePixelAvatar } from "../../shared/employee-avatars";
 
 export const SPACING = 168;
@@ -1668,7 +1668,9 @@ export function computeGroupRealmLayout({ provinces, tasks, seedOffset = 29, pre
     if (sDiff !== 0) return sDiff;
     return String(a.id).localeCompare(String(b.id));
   };
-  const chronologicalTasks = tasks.filter((t) => byProv.has(t.provinceId)).sort(compareTaskChronological);
+  const chronologicalTasks = tasks
+    .filter((t) => byProv.has(t.provinceId) && !(t.scheduleTemplateId && t.silent && isEnded(t.status)))
+    .sort(compareTaskChronological);
   const placedIds = new Set();
   const existingOrdered = chronologicalTasks.filter((t) => previousCells.has(t.id));
 

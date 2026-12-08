@@ -7,16 +7,31 @@ import FileCard from "./FileCard.vue";
 import PreviewCard from "./PreviewCard.vue";
 import TaskAssistCard from "./TaskAssistCard.vue";
 import TaskChainTree from "./TaskChainTree.vue";
+import ScheduleRunHistory from "./ScheduleRunHistory.vue";
 import { safeExternalUrl } from "../../shared/task-assist";
 import { formatBeijing } from "../../shared/time";
-import { taskLabel, taskTone, isEnded, planProgress } from "./task-status";
+import { formatRepeatLabel } from "../../shared/schedule-calendar";
+import {
+  formatScheduleStatsSummary,
+  isEnded,
+  isRunningTask,
+  isScheduleRun,
+  isScheduleTemplate,
+  planProgress,
+  scheduleRunStatusLabel,
+  scheduleRunStatusTone,
+  scheduleTemplateStatusLabel,
+  scheduleTemplateStatusTone,
+  taskLabel,
+  taskTone,
+} from "./task-status";
 import { canPreviewHtml, exportTitleOf } from "./export-meta.js";
 import { previewHtml } from "./html-preview.js";
 import { filesArchiveBase } from "./markdown.js";
 const BrowserView = defineVaporAsyncComponent(() => import("./BrowserView.vue"));
-const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, initialView: { type: String, default: "detail" } });
-const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings"]);
-const busy = ref(false), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), exportWrap = ref(null), settleSelected = ref([]), settling = ref(false), settledIds = ref([]), settleFeedback = ref(""), settleFeedbackError = ref(false), clientId = ref("");
+const props = defineProps({ task: Object, chainTasks: { type: Array, default: () => [] }, activeScheduleRun: Object, act: Function, readonly: Boolean, back: Boolean, saveMemory: Function, employeeId: String, groupId: String, api: Function, csrf: String, clients: Array, handoff: Function, canOpenBrowser: Boolean, canManageSchedule: Boolean, initialView: { type: String, default: "detail" } });
+const emit = defineEmits(["inspect", "back", "select-task", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed"]);
+const busy = ref(false), scheduleBusy = ref(""), scheduleError = ref(""), exportOpen = ref(false), exporting = ref(false), exportError = ref(""), exportWrap = ref(null), settleSelected = ref([]), settling = ref(false), settledIds = ref([]), settleFeedback = ref(""), settleFeedbackError = ref(false), clientId = ref("");
 let settleNoticeTimer = 0;
 const canShowBrowser = computed(() => !!props.canOpenBrowser && !!props.api && !!props.employeeId);
 const activeView = ref(props.initialView === "browser" && canShowBrowser.value ? "browser" : "detail");
@@ -24,6 +39,8 @@ const browserTarget = ref(null), assistDismissed = ref(false);
 let browserTargetSeq = 0;
 const suggestions = computed(() => props.task.memorySuggestions || []);
 watch(() => props.task.id, () => {
+  scheduleBusy.value = "";
+  scheduleError.value = "";
   exportOpen.value = false;
   exportError.value = "";
   clientId.value = "";
@@ -195,7 +212,50 @@ onBeforeUnmount(() => {
   detachExportListeners();
 });
 const ended = computed(() => isEnded(props.task.status));
-const resumable = computed(() => ["failed", "stopped"].includes(props.task.status));
+const isTemplate = computed(() => isScheduleTemplate(props.task));
+const isChildRun = computed(() => isScheduleRun(props.task));
+const templatePaused = computed(() => isTemplate.value && props.task.status === "stopped");
+const activeChildId = computed(() => props.activeScheduleRun?.id || props.task?.scheduleStats?.activeRunId || "");
+const activeChildStatus = computed(() => props.activeScheduleRun?.status || props.task?.scheduleStats?.activeRunStatus || "");
+const hasActiveChild = computed(() => Boolean(activeChildId.value && activeChildStatus.value && !isEnded(activeChildStatus.value)));
+const canControlSchedule = computed(() =>
+  isTemplate.value &&
+  !props.readonly &&
+  !props.groupId &&
+  props.task.status !== "sealed" &&
+  !!props.api &&
+  !!props.employeeId &&
+  (props.canManageSchedule !== false),
+);
+const displayStatusLabel = computed(() =>
+  isTemplate.value
+    ? scheduleTemplateStatusLabel(props.task, props.activeScheduleRun)
+    : isChildRun.value
+      ? scheduleRunStatusLabel(props.task)
+      : taskLabel(props.task.status),
+);
+const displayStatusTone = computed(() =>
+  isTemplate.value
+    ? scheduleTemplateStatusTone(props.task, props.activeScheduleRun)
+    : isChildRun.value
+      ? scheduleRunStatusTone(props.task)
+      : taskTone(props.task.status),
+);
+const displayPulse = computed(() =>
+  isTemplate.value
+    ? Boolean(activeChildStatus.value && isRunningTask(activeChildStatus.value))
+    : props.task.status === "running",
+);
+const repeatRuleLabel = computed(() => (props.task?.schedule?.repeat ? formatRepeatLabel(props.task.schedule.repeat) : ""));
+const scheduleStatsText = computed(() => formatScheduleStatsSummary(props.task?.scheduleStats));
+const childTriggerLabel = computed(() =>
+  props.task?.scheduleTrigger === "manual"
+    ? "手动触发"
+    : props.task?.scheduleTrigger === "queued_catchup"
+      ? "顺延补跑"
+      : "",
+);
+const resumable = computed(() => !isTemplate.value && ["failed", "stopped"].includes(props.task.status));
 const progress = computed(() => planProgress(props.task.plan));
 const mergedStepOutputs = computed(() => {
   const groups = new Map();
@@ -284,6 +344,32 @@ async function renameChainTitle(nextTitle) {
   try { await props.act("rename_chain", nextTitle); }
   finally { busy.value = false; }
 }
+async function runScheduleAction(action) {
+  if (!canControlSchedule.value || scheduleBusy.value || busy.value) return;
+  const base = `/employees/${encodeURIComponent(props.employeeId)}/schedules/${encodeURIComponent(props.task.id)}`;
+  scheduleError.value = "";
+  if (action === "delete") {
+    const label = props.task.title || props.task.text || "该定时任务";
+    if (!window.confirm(`删除定时规则「${label}」及其历史执行记录？此操作不可撤销。`)) return;
+  }
+  scheduleBusy.value = action;
+  try {
+    if (action === "toggle") {
+      await props.api(`${base}/update`, "POST", { enabled: templatePaused.value });
+      emit("schedule-changed", { action: templatePaused.value ? "enable" : "pause", taskId: props.task.id });
+    } else if (action === "run_now") {
+      const res = await props.api(`${base}/run`, "POST", {});
+      emit("schedule-changed", { action: "run_now", taskId: props.task.id, runTaskId: res?.runTaskId || "" });
+    } else if (action === "delete") {
+      await props.api(`${base}/delete`, "POST", {});
+      emit("schedule-changed", { action: "delete", taskId: props.task.id });
+    }
+  } catch (e) {
+    scheduleError.value = e?.message || "定时操作失败";
+  } finally {
+    scheduleBusy.value = "";
+  }
+}
 </script>
 <template>
   <article class="task-detail" :class="{ 'browser-mode': activeView === 'browser' && canShowBrowser }" :data-task-id="task.id" tabindex="-1" :aria-busy="busy">
@@ -311,11 +397,24 @@ async function renameChainTitle(nextTitle) {
       />
     </div>
     <template v-else>
+    <div v-if="isChildRun" class="schedule-run-crumb" role="navigation" aria-label="所属定时规则">
+      <span class="crumb-tag">
+        <Icon name="repeat" :size="13" />
+        <strong>定时执行 · 第 #{{ task.runSeq || "?" }} 次</strong>
+      </span>
+      <span v-if="childTriggerLabel" class="crumb-pill">{{ childTriggerLabel }}</span>
+      <span v-if="task.silent && task.status === 'done'" class="crumb-pill silent"><Icon name="eye-off" :size="11" />静默巡检</span>
+      <button type="button" class="link sm crumb-parent" @click="emit('select-task', task.scheduleTemplateId)">
+        <span>所属定时规则{{ task.templateTitle ? `「${task.templateTitle}」` : "" }}</span>
+        <Icon name="right" :size="13" />
+      </button>
+    </div>
     <header class="detail-head">
       <div class="detail-badges">
-        <span :class="['badge', taskTone(task.status)]"><span :class="['dot', taskTone(task.status), { pulse: task.status === 'running' }]" aria-hidden="true"></span>{{ taskLabel(task.status) }}</span>
+        <span :class="['badge', displayStatusTone]"><span :class="['dot', displayStatusTone, { pulse: displayPulse }]" aria-hidden="true"></span>{{ displayStatusLabel }}</span>
+        <span v-if="isTemplate && repeatRuleLabel" class="badge info"><Icon name="repeat" :size="12" />{{ repeatRuleLabel }}</span>
         <span v-if="task.execution" class="badge"><Icon :name="task.execution.localAgent || task.execution.localBrowser ? 'laptop' : 'server'" :size="12" />文件系统 {{ task.execution?.localAgent ? (task.execution.clientName || '已绑定设备') : (clients?.length ? '云端（可本机协同）' : '云端') }} · 浏览器 {{ task.execution?.localBrowser ? (task.execution.browserClientName || task.execution.clientName || '已绑定设备') : '云端' }}</span>
-        <time class="detail-time">{{ formatBeijing(task.createdAt) }}</time>
+        <time class="detail-time">{{ formatBeijing(task.scheduleFiredAt || task.createdAt) }}</time>
       </div>
       <h2 v-if="task.title" class="detail-title">{{ task.title }}</h2>
       <h2 v-else class="sr-only">任务详情</h2>
@@ -323,12 +422,109 @@ async function renameChainTitle(nextTitle) {
       <p v-if="task.status === 'recovering' && task.recovery?.waitClient" class="detail-note" role="status"><Icon name="laptop" :size="14" />等待本机客户端上线后自动继续执行{{ task.recovery?.reason ? '（' + task.recovery.reason + '）' : '' }}</p>
       <p v-else-if="task.status === 'queued' && task.queueReason" class="detail-note" role="status"><Icon name="clock" :size="14" />{{ task.queueReason }}</p>
       <p v-if="task.handoffState?.note || task.handoffState?.error" class="detail-note" role="status"><Icon :name="task.handoffState?.error ? 'alert' : 'server'" :size="14" />{{ task.handoffState?.error || task.handoffState.note }}</p>
-      <div v-if="!readonly && handoff && !task.execution?.localAgent && !['running', 'done', 'sealed'].includes(task.status) && clients?.length" class="handoff">
+      <div v-if="!readonly && handoff && !isTemplate && !task.execution?.localAgent && !['running', 'done', 'sealed'].includes(task.status) && clients?.length" class="handoff">
         <label>交到本机 <select v-model="clientId" aria-label="选择执行客户端"><option value="">选择在线客户端</option><option v-for="client in clients" :key="client.id" :value="client.id">{{ (client.name || '客户端') + ' · ' + String(client.id).slice(0, 8) }}</option></select></label>
         <button type="button" class="sm" :disabled="busy || !clientId" @click="moveToClient">交接</button>
         <span class="detail-note">已开始的任务会复制云端工作区；同名冲突保留两份。已停止的任务需手动继续。</span>
       </div>
     </header>
+
+    <section v-if="isTemplate" class="schedule-template-panel" aria-label="定时规则控制">
+      <div class="schedule-meta-grid">
+        <div class="schedule-meta-cell">
+          <span class="meta-k">重复周期</span>
+          <strong class="meta-v"><Icon name="repeat" :size="13" />{{ repeatRuleLabel }}</strong>
+        </div>
+        <div class="schedule-meta-cell">
+          <span class="meta-k">下次触发</span>
+          <strong class="meta-v">
+            <Icon name="clock" :size="13" />
+            <template v-if="task.status === 'deferred' && task.schedule?.dueAt">{{ formatBeijing(task.schedule.dueAt) }}</template>
+            <template v-else-if="templatePaused">已暂停</template>
+            <template v-else>{{ taskLabel(task.status) }}</template>
+          </strong>
+        </div>
+        <div class="schedule-meta-cell">
+          <span class="meta-k">执行统计</span>
+          <strong class="meta-v">{{ scheduleStatsText }}</strong>
+        </div>
+      </div>
+
+      <button
+        v-if="hasActiveChild"
+        type="button"
+        class="schedule-active-banner"
+        :class="taskTone(activeChildStatus)"
+        @click="emit('select-task', activeChildId)"
+      >
+        <span :class="['dot', taskTone(activeChildStatus), { pulse: isRunningTask(activeChildStatus) }]" aria-hidden="true"></span>
+        <span>当前有一轮执行正在进行（{{ taskLabel(activeChildStatus) }}）</span>
+        <span class="banner-link">查看本次运行<Icon name="right" :size="13" /></span>
+      </button>
+
+      <details v-if="task.scheduleSupplements?.length" class="schedule-supplements">
+        <summary>已生效的长期补充指令（{{ task.scheduleSupplements.length }} 条，后续每次触发自动继承）</summary>
+        <ol>
+          <li v-for="(item, idx) in task.scheduleSupplements" :key="idx">{{ item }}</li>
+        </ol>
+      </details>
+
+      <div v-if="canControlSchedule" class="schedule-controls">
+        <button
+          type="button"
+          class="sm"
+          :class="templatePaused ? 'primary' : ''"
+          :disabled="!!scheduleBusy || busy"
+          @click="runScheduleAction('toggle')"
+        >
+          <Icon :name="templatePaused ? 'play' : 'pause'" :size="13" />
+          <span>{{ scheduleBusy === 'toggle' ? '处理中…' : templatePaused ? '重新启用' : '暂停定时' }}</span>
+        </button>
+        <button
+          type="button"
+          class="sm"
+          :disabled="!!scheduleBusy || busy || hasActiveChild"
+          :title="hasActiveChild ? '当前已有运行中的子任务，待其完成后可再次触发' : '立即创建一轮新的独立执行（不影响原有定时节奏）'"
+          @click="runScheduleAction('run_now')"
+        >
+          <Icon name="zap" :size="13" />
+          <span>{{ scheduleBusy === 'run_now' ? '触发中…' : '立即执行' }}</span>
+        </button>
+        <button
+          type="button"
+          class="sm ghost"
+          :disabled="!!scheduleBusy || busy"
+          @click="emit('edit-schedule', task.id)"
+        >
+          <Icon name="edit" :size="13" />
+          <span>编辑规则</span>
+        </button>
+        <button
+          type="button"
+          class="sm danger-text"
+          :disabled="!!scheduleBusy || busy || hasActiveChild"
+          :title="hasActiveChild ? '请先停止正在运行的执行后再删除' : '删除此定时规则及历史执行记录'"
+          @click="runScheduleAction('delete')"
+        >
+          <Icon name="trash" :size="13" />
+          <span>{{ scheduleBusy === 'delete' ? '删除中…' : '删除定时' }}</span>
+        </button>
+      </div>
+      <p v-if="scheduleError" class="schedule-err" role="alert">{{ scheduleError }}</p>
+    </section>
+
+    <ScheduleRunHistory
+      v-if="isTemplate && api && employeeId && !groupId"
+      :api="api"
+      :employee-id="employeeId"
+      :template-id="task.id"
+      :stats="task.scheduleStats"
+      :active-run="activeScheduleRun"
+      :current-id="task.id"
+      @select-run="emit('select-task', $event)"
+      @inspect="emit('inspect', $event)"
+    />
+
     <TaskChainTree v-if="chainTasks.length > 1" :tasks="chainTasks" :current-id="task.id" :can-rename="!readonly && !!act" @select="emit('select-task', $event)" @rename="renameChainTitle" />
 
     <section v-if="task.status === 'approval'" class="attention-block">
@@ -416,22 +612,24 @@ async function renameChainTitle(nextTitle) {
       <p v-if="task.recovery?.attempts"><Icon name="refresh" :size="14" />自动恢复 {{ task.recovery.attempts }} 次 · {{ task.recovery.reason }}</p>
       <p v-if="task.checkpoint"><Icon name="clock" :size="14" />恢复点：{{ task.checkpoint }}</p>
     </section>
-    <p v-if="!task.result && !task.plan?.length && !task.checkpoint && !task.progress?.length && !task.deliverableFiles?.length && !task.preview && !['approval', 'waiting'].includes(task.status)" class="detail-note">任务开始后，进度会显示在这里。</p>
+    <p v-if="isChildRun && task.silent && task.status === 'done' && !task.result && !task.deliverableFiles?.length && !task.preview" class="detail-note silent-run-note"><Icon name="eye-off" :size="14" />本次定时巡检未发现需要汇报的变更（静默结束）。可点击下方「执行记录」核查具体检查步骤。</p>
+    <p v-else-if="!isTemplate && !task.result && !task.plan?.length && !task.checkpoint && !task.progress?.length && !task.deliverableFiles?.length && !task.preview && !['approval', 'waiting'].includes(task.status)" class="detail-note">任务开始后，进度会显示在这里。</p>
 
     <footer class="detail-foot">
-      <button v-if="task.workSession" type="button" @click="emit('inspect', task.workSession)"><Icon name="code" :size="15" />执行记录</button>
+      <button v-if="task.workSession" type="button" @click="emit('inspect', task.workSession)"><Icon name="code" :size="15" />{{ isTemplate ? '历史执行记录' : '执行记录' }}</button>
       <button v-if="task.computerSession" type="button" @click="emit('inspect', task.computerSession)"><Icon name="globe" :size="15" />浏览器记录</button>
       <span class="spacer"></span>
-      <span v-if="task.status === 'deferred'" class="hint">无需在此等待，热心市民会按恢复点继续检查。</span>
+      <span v-if="isTemplate && task.status === 'deferred'" class="hint">每次到点都会创建独立执行记录，历史上下文互不干扰。</span>
+      <span v-else-if="task.status === 'deferred'" class="hint">无需在此等待，热心市民会按恢复点继续检查。</span>
       <template v-if="!readonly">
-        <button v-if="!ended" type="button" :disabled="busy" @click="run('stop')"><Icon name="stop" :size="14" />停止任务</button>
+        <button v-if="!ended || (isTemplate && hasActiveChild)" type="button" :disabled="busy" @click="run('stop')"><Icon name="stop" :size="14" />{{ isTemplate ? (hasActiveChild ? '停止定时与当前执行' : '停止定时') : '停止任务' }}</button>
         <button v-if="resumable" type="button" class="primary" :disabled="busy" @click="run('resume')"><Icon name="play" :size="14" />继续任务</button>
-        <button v-if="task.status === 'done'" type="button" class="primary" :disabled="busy" @click="emit('quote-task', { task, intent: 'follow_up' })"><Icon name="reply" :size="14" />基于此交付继续</button>
-        <button v-if="task.status === 'cancelled' || resumable" type="button" :class="{ primary: task.status === 'cancelled' }" :disabled="busy" @click="emit('quote-task', { task, intent: 'retry' })"><Icon name="refresh" :size="14" />分支重做</button>
-        <button v-if="!ended || task.status === 'done'" type="button" :disabled="busy" @click="emit('quote-task', { task })"><Icon name="reply" :size="14" />引用</button>
-        <button v-if="ended && task.status !== 'sealed'" type="button" :disabled="busy" @click="run('redispatch')"><Icon name="refresh" :size="14" />重新派发</button>
-        <button v-if="task.status !== 'sealed' && task.status !== 'running'" type="button" :disabled="busy" title="封存后禁止恢复、续做或重新派发" @click="run('seal')"><Icon name="lock" :size="14" />封存</button>
-        <button v-if="ended" type="button" class="danger-text" :disabled="busy" @click="run('remove')"><Icon name="trash" :size="14" />删除记录</button>
+        <button v-if="!isTemplate && task.status === 'done'" type="button" class="primary" :disabled="busy" @click="emit('quote-task', { task, intent: 'follow_up' })"><Icon name="reply" :size="14" />基于此交付继续</button>
+        <button v-if="!isTemplate && (task.status === 'cancelled' || resumable)" type="button" :class="{ primary: task.status === 'cancelled' }" :disabled="busy" @click="emit('quote-task', { task, intent: 'retry' })"><Icon name="refresh" :size="14" />分支重做</button>
+        <button v-if="!ended || task.status === 'done' || isTemplate" type="button" :disabled="busy" @click="emit('quote-task', { task })"><Icon name="reply" :size="14" />引用</button>
+        <button v-if="!isTemplate && ended && task.status !== 'sealed'" type="button" :disabled="busy" @click="run('redispatch')"><Icon name="refresh" :size="14" />重新派发</button>
+        <button v-if="task.status !== 'sealed' && task.status !== 'running' && !(isTemplate && hasActiveChild)" type="button" :disabled="busy" title="封存后禁止恢复、续做或重新派发" @click="run('seal')"><Icon name="lock" :size="14" />封存</button>
+        <button v-if="ended && !canControlSchedule" type="button" class="danger-text" :disabled="busy" @click="run('remove')"><Icon name="trash" :size="14" />删除记录</button>
       </template>
     </footer>
     </template>
@@ -509,4 +707,24 @@ async function renameChainTitle(nextTitle) {
 .settle em.settled-ok { color: var(--ok); }
 .settle-feedback { color: var(--ok); font-size: 12px; }
 .settle-feedback.err { color: var(--danger); }
+.schedule-run-crumb { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); font-size: 12px; }
+.crumb-tag { display: inline-flex; align-items: center; gap: 5px; color: var(--accent-text); }
+.crumb-tag strong { font-weight: 600; }
+.crumb-pill { display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 11px; }
+.crumb-pill.silent { color: var(--muted); }
+.crumb-parent { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; font-size: 12px; }
+.schedule-template-panel { display: grid; gap: 10px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); }
+.schedule-meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.schedule-meta-cell { display: grid; gap: 3px; min-width: 0; }
+.schedule-meta-cell .meta-k { color: var(--muted); font-size: 11px; font-weight: 500; }
+.schedule-meta-cell .meta-v { display: inline-flex; align-items: center; gap: 5px; color: var(--text); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.schedule-active-banner { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%; height: auto; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border)); border-radius: var(--r-md); background: var(--accent-softer); color: var(--text); font-size: 12px; font-weight: 500; text-align: left; }
+.schedule-active-banner.warn { border-color: var(--warn-border); background: var(--warn-soft); color: var(--warn); }
+.schedule-active-banner .banner-link { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; color: var(--accent-text); font-weight: 600; }
+.schedule-supplements { font-size: 12px; color: var(--text-2); }
+.schedule-supplements summary { cursor: pointer; color: var(--muted); }
+.schedule-supplements ol { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
+.schedule-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid var(--border); }
+.schedule-err { margin: 0; color: var(--danger); font-size: 12px; }
+.silent-run-note { padding: 10px 12px; border: 1px dashed var(--border); border-radius: var(--r-md); background: var(--surface-2); }
 </style>

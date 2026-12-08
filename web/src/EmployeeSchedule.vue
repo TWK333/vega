@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { taskLabel, taskTone } from "./task-status";
+import { partitionScheduleDayItems } from "./schedule-runs";
 import {
   CALENDAR_WEEKDAYS,
   WEEKDAY_FULL,
@@ -41,8 +42,9 @@ const props = defineProps({
   canManage: Boolean,
   sleeping: Boolean,
   revision: Number,
+  editTaskId: String,
 });
-const emit = defineEmits(["open-task", "inspect", "changed", "error", "notice"]);
+const emit = defineEmits(["open-task", "inspect", "changed", "error", "notice", "edit-consumed"]);
 
 const todayKey = ref(beijingDateKey(Date.now()));
 const initialParsed = parseDateKey(todayKey.value) || { year: 2026, month: 1, day: 1 };
@@ -62,6 +64,7 @@ const summaryLoading = ref(false);
 // 增量渲染缓存：仅在切换到对应日期时按需请求并渲染该日数据，不预渲染整月各日详情。
 const dayCache = new Map();
 const activeItems = ref([]);
+const showSilentRuns = ref(false);
 const dayLoading = ref(false);
 const dayError = ref("");
 const renderedLimit = ref(DAY_BATCH_SIZE);
@@ -102,8 +105,10 @@ let pendingRevisionWhileHidden = false;
 
 const gridCells = computed(() => buildMonthGrid(viewYear.value, viewMonth.value));
 const monthLabel = computed(() => `${viewYear.value}年${viewMonth.value}月`);
-const visibleItems = computed(() => activeItems.value.slice(0, renderedLimit.value));
-const remainingCount = computed(() => Math.max(0, activeItems.value.length - renderedLimit.value));
+const dayPartition = computed(() => partitionScheduleDayItems(activeItems.value));
+const displayedItems = computed(() => (showSilentRuns.value ? activeItems.value : dayPartition.value.primary));
+const visibleItems = computed(() => displayedItems.value.slice(0, renderedLimit.value));
+const remainingCount = computed(() => Math.max(0, displayedItems.value.length - renderedLimit.value));
 
 const selectedDateTitle = computed(() => {
   const p = parseDateKey(selectedDate.value);
@@ -367,7 +372,16 @@ function openCreateForm() {
   focusFormSmooth();
 }
 
+function targetTemplateId(item) {
+  return item?.templateTaskId || item?.taskId || "";
+}
+
+function isChildRunItem(item) {
+  return item?.kind === "run" && Boolean(item?.templateTaskId);
+}
+
 function openEditForm(item) {
+  const editId = targetTemplateId(item);
   const dueDate = item.dueAt ? beijingDateKey(item.dueAt) : selectedDate.value;
   const dueTime = item.dueAt ? beijingTimeKey(item.dueAt) : item.time || "09:00";
   const repeat = item.repeat;
@@ -418,7 +432,7 @@ function openEditForm(item) {
     }
   }
 
-  editingTaskId.value = item.taskId;
+  editingTaskId.value = editId;
   formError.value = "";
   form.value = {
     title: item.title === item.text ? "" : item.title || "",
@@ -555,12 +569,46 @@ async function submitForm() {
   }
 }
 
+async function openEditForTaskId(taskId) {
+  if (!taskId || !props.canManage || !props.api || !props.employeeId) return;
+  const localItem = activeItems.value.find((it) => targetTemplateId(it) === taskId && it.kind !== "run");
+  if (localItem) {
+    openEditForm(localItem);
+    emit("edit-consumed");
+    return;
+  }
+  try {
+    const task = await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(taskId)}?stepSummaries=1`);
+    if (disposed || !task?.schedule) {
+      emit("edit-consumed");
+      return;
+    }
+    const dueAt = Number(task.schedule.dueAt) || Date.now();
+    const targetDate = beijingDateKey(dueAt);
+    if (targetDate && targetDate !== selectedDate.value) selectDate(targetDate);
+    openEditForm({
+      taskId: task.id,
+      templateTaskId: task.id,
+      title: task.title || task.text || "",
+      text: task.text || "",
+      dueAt,
+      time: beijingTimeKey(dueAt),
+      repeat: task.schedule.repeat || null,
+      paused: task.status === "stopped",
+    });
+  } catch (e) {
+    if (!disposed && !e?.aborted) emit("error", e?.message || "读取定时规则失败");
+  } finally {
+    emit("edit-consumed");
+  }
+}
+
 function patchTaskPausedLocal(taskId, nextPaused) {
   const applyList = (items) =>
-    items.map((entry) => (entry.taskId === taskId ? { ...entry, paused: nextPaused } : entry));
+    items.map((entry) => (targetTemplateId(entry) === taskId ? { ...entry, paused: nextPaused } : entry));
   activeItems.value = applyList(activeItems.value);
   for (const [dateKey, items] of dayCache.entries()) {
-    if (items.some((entry) => entry.taskId === taskId)) {
+    if (items.some((entry) => targetTemplateId(entry) === taskId)) {
       dayCache.set(dateKey, applyList(items));
     }
   }
@@ -583,13 +631,14 @@ function patchTaskPausedLocal(taskId, nextPaused) {
 }
 
 async function toggleEnabled(item) {
-  if (busyTaskId.value) return;
+  const id = targetTemplateId(item);
+  if (!id || busyTaskId.value) return;
   const wasPaused = !!item.paused;
   const nextPaused = !wasPaused;
-  busyTaskId.value = item.taskId;
-  patchTaskPausedLocal(item.taskId, nextPaused);
+  busyTaskId.value = id;
+  patchTaskPausedLocal(id, nextPaused);
   try {
-    await props.api(`${scheduleBase()}/${encodeURIComponent(item.taskId)}/update`, "POST", {
+    await props.api(`${scheduleBase()}/${encodeURIComponent(id)}/update`, "POST", {
       enabled: wasPaused,
     });
     if (disposed) return;
@@ -598,7 +647,7 @@ async function toggleEnabled(item) {
     emit("notice", wasPaused ? "定时会话已重新启用" : "定时会话已暂停");
   } catch (e) {
     if (!disposed) {
-      patchTaskPausedLocal(item.taskId, wasPaused);
+      patchTaskPausedLocal(id, wasPaused);
       emit("error", e.message);
     }
   } finally {
@@ -607,10 +656,11 @@ async function toggleEnabled(item) {
 }
 
 async function runNow(item) {
-  if (busyTaskId.value) return;
-  busyTaskId.value = item.taskId;
+  const id = targetTemplateId(item);
+  if (!id || busyTaskId.value) return;
+  busyTaskId.value = id;
   try {
-    await props.api(`${scheduleBase()}/${encodeURIComponent(item.taskId)}/run`, "POST", {});
+    await props.api(`${scheduleBase()}/${encodeURIComponent(id)}/run`, "POST", {});
     if (disposed) return;
     refreshAll({ silent: true });
     emit("changed");
@@ -623,13 +673,14 @@ async function runNow(item) {
 }
 
 async function removeSchedule(item) {
-  if (busyTaskId.value) return;
+  const id = targetTemplateId(item);
+  if (!id || busyTaskId.value) return;
   if (!window.confirm(`删除定时会话「${item.title}」？此操作不可撤销。`)) return;
-  busyTaskId.value = item.taskId;
+  busyTaskId.value = id;
   try {
-    await props.api(`${scheduleBase()}/${encodeURIComponent(item.taskId)}/delete`, "POST", {});
+    await props.api(`${scheduleBase()}/${encodeURIComponent(id)}/delete`, "POST", {});
     if (disposed) return;
-    if (editingTaskId.value === item.taskId) closeForm();
+    if (editingTaskId.value === id) closeForm();
     refreshAll({ silent: true });
     emit("changed");
     emit("notice", "定时会话已删除");
@@ -642,6 +693,11 @@ async function removeSchedule(item) {
 
 function itemStatusLabel(item) {
   if (item.kind === "projected") return "计划触发";
+  if (item.kind === "run") {
+    if (item.silent && item.status === "done") return "静默完成";
+    if (item.delivered && item.status === "done") return "已交付";
+    return taskLabel(item.status);
+  }
   if (item.paused) return "已暂停";
   if (item.status === "deferred") return "待触发";
   return taskLabel(item.status);
@@ -649,13 +705,17 @@ function itemStatusLabel(item) {
 
 function itemStatusTone(item) {
   if (item.kind === "projected") return "neutral";
+  if (item.kind === "run") {
+    if (item.silent && item.status === "done") return "neutral";
+    return taskTone(item.status);
+  }
   if (item.paused) return "neutral";
   if (item.status === "deferred") return "info";
   return taskTone(item.status);
 }
 
 function itemKindLabel(item) {
-  if (item.kind === "run") return "执行记录";
+  if (item.kind === "run") return item.runSeq ? `第 #${item.runSeq} 次` : "执行记录";
   if (item.kind === "projected") return "周期计划";
   return item.paused ? "已暂停" : "已设定";
 }
@@ -677,12 +737,16 @@ function dayMarker(dateKey) {
 function cellAriaLabel(cell) {
   const m = dayMarker(cell.dateKey);
   const base = `${cell.year}年${cell.month}月${cell.day}日`;
-  return m ? `${base}，${m.total} 项定时会话` : `${base}，无定时会话`;
+  if (!m) return `${base}，无定时会话`;
+  return m.silentExecuted ? `${base}，${m.total} 项定时会话（含 ${m.silentExecuted} 次静默巡检）` : `${base}，${m.total} 项定时会话`;
 }
 
 watch(
   () => props.employeeId,
-  () => { dayCache.clear(); },
+  () => {
+    dayCache.clear();
+    showSilentRuns.value = false;
+  },
 );
 
 watch(
@@ -694,7 +758,16 @@ watch(
 watch(
   () => [props.employeeId, selectedDate.value],
   ([id, dateKey]) => {
+    showSilentRuns.value = false;
     if (id && dateKey) void loadSelectedDay(dateKey);
+  },
+  { immediate: true },
+);
+
+watch(
+  () => [props.employeeId, props.editTaskId],
+  ([id, editId]) => {
+    if (id && editId) void openEditForTaskId(editId);
   },
   { immediate: true },
 );
@@ -845,7 +918,9 @@ onBeforeUnmount(() => {
               </h3>
               <p class="hint">
                 <template v-if="dayLoading">正在按需加载当日定时会话…</template>
-                <template v-else-if="activeItems.length">共 {{ activeItems.length }} 项定时会话（切换日期时按需渲染）</template>
+                <template v-else-if="activeItems.length">
+                  共 {{ activeItems.length }} 项定时会话<template v-if="dayPartition.silentCount">（含 {{ dayPartition.silentCount }} 次静默巡检）</template>
+                </template>
                 <template v-else>当天暂无定时会话记录（北京时间）</template>
               </p>
             </div>
@@ -1101,18 +1176,29 @@ onBeforeUnmount(() => {
             <button type="button" class="sm" @click="loadSelectedDay(selectedDate, { force: true })">重试</button>
           </p>
 
-          <div v-if="dayLoading && !visibleItems.length" class="day-loading" role="status">
+          <div v-if="dayLoading && !visibleItems.length && !dayPartition.silentCount" class="day-loading" role="status">
             <span class="spinner"></span>
             <span>正在渲染 {{ selectedDate }} 的定时会话…</span>
           </div>
 
-          <div v-else-if="visibleItems.length" :key="selectedDate" class="agenda-list" role="list">
+          <div v-else-if="visibleItems.length || dayPartition.silentCount" :key="selectedDate" class="agenda-list" role="list">
+            <div v-if="dayPartition.silentCount > 0" class="silent-day-bar" role="status">
+              <Icon name="eye-off" :size="14" />
+              <span>
+                <template v-if="showSilentRuns">已展开当日 {{ dayPartition.silentCount }} 次静默巡检<template v-if="dayPartition.silentTimeSpan">（{{ dayPartition.silentTimeSpan }}）</template></template>
+                <template v-else>已折叠当日 {{ dayPartition.silentCount }} 次无异常静默巡检<template v-if="dayPartition.silentTimeSpan">（{{ dayPartition.silentTimeSpan }}）</template></template>
+              </span>
+              <button type="button" class="sm ghost" @click="showSilentRuns = !showSilentRuns">
+                <Icon :name="showSilentRuns ? 'down' : 'right'" :size="13" />
+                <span>{{ showSilentRuns ? "收起静默" : "展开查看" }}</span>
+              </button>
+            </div>
             <article
               v-for="item in visibleItems"
               :key="item.id"
               role="listitem"
               class="agenda-card"
-              :class="[item.kind, { paused: item.paused, attention: item.status === 'waiting' || item.status === 'approval' }]"
+              :class="[item.kind, { paused: item.paused, silent: item.kind === 'run' && item.silent && item.status === 'done', attention: item.status === 'waiting' || item.status === 'approval' }]"
             >
               <div class="agenda-time">
                 <time>{{ item.time }}</time>
@@ -1146,10 +1232,14 @@ onBeforeUnmount(() => {
                   </button>
                   <button type="button" class="sm ghost" @click="emit('open-task', item.taskId)">
                     <Icon name="tasks" :size="13" />
-                    <span>查看任务</span>
+                    <span>{{ isChildRunItem(item) ? "查看本次详情" : "查看任务" }}</span>
                   </button>
-                  <template v-if="canManage && item.canEdit">
-                    <button type="button" class="sm ghost" :disabled="busyTaskId === item.taskId || item.taskStatus === 'running'" @click="openEditForm(item)">
+                  <button v-if="isChildRunItem(item)" type="button" class="sm ghost" @click="emit('open-task', item.templateTaskId)">
+                    <Icon name="repeat" :size="13" />
+                    <span>管理规则</span>
+                  </button>
+                  <template v-if="canManage && item.canEdit && !isChildRunItem(item)">
+                    <button type="button" class="sm ghost" :disabled="busyTaskId === targetTemplateId(item) || (!item.repeat && item.taskStatus === 'running')" @click="openEditForm(item)">
                       <Icon name="edit" :size="13" />
                       <span>编辑</span>
                     </button>
@@ -1157,7 +1247,7 @@ onBeforeUnmount(() => {
                       v-if="item.paused || !['done', 'cancelled', 'sealed'].includes(item.taskStatus)"
                       type="button"
                       class="sm ghost"
-                      :disabled="busyTaskId === item.taskId"
+                      :disabled="busyTaskId === targetTemplateId(item)"
                       @click="toggleEnabled(item)"
                     >
                       <Icon :name="item.paused ? 'play' : 'pause'" :size="13" />
@@ -1167,7 +1257,7 @@ onBeforeUnmount(() => {
                       v-if="item.taskStatus !== 'running' && item.taskStatus !== 'sealed'"
                       type="button"
                       class="sm ghost"
-                      :disabled="busyTaskId === item.taskId || sleeping"
+                      :disabled="busyTaskId === targetTemplateId(item) || sleeping"
                       :title="sleeping ? '热心市民正在睡眠中，暂不可触发' : undefined"
                       @click="runNow(item)"
                     >
@@ -1178,7 +1268,7 @@ onBeforeUnmount(() => {
                       v-if="item.taskStatus !== 'running'"
                       type="button"
                       class="sm danger-text"
-                      :disabled="busyTaskId === item.taskId"
+                      :disabled="busyTaskId === targetTemplateId(item)"
                       @click="removeSchedule(item)"
                     >
                       <Icon name="trash" :size="13" />
@@ -1784,6 +1874,25 @@ onBeforeUnmount(() => {
   gap: 4px;
   flex-wrap: wrap;
   margin-top: 2px;
+}
+.silent-day-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.silent-day-bar > button {
+  margin-left: auto;
+}
+.agenda-card.silent {
+  opacity: 0.78;
+  background: var(--surface-2);
 }
 .load-more-row {
   display: flex;

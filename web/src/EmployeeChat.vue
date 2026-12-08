@@ -135,7 +135,14 @@ const outboxCtrl = useOutbox({
 const outbox = outboxCtrl.items;
 
 const visible = computed(() => employeeChatMessages(messages.value));
-const taskStatus = computed(() => Object.fromEntries((props.tasks || []).map((task) => [task.id, task.status])));
+const serverTaskStatus = ref({});
+const taskStatus = computed(() => {
+  const merged = { ...serverTaskStatus.value };
+  for (const task of props.tasks || []) {
+    if (task?.id && task.status) merged[task.id] = task.status;
+  }
+  return merged;
+});
 const effectiveTaskById = computed(() => {
   if (props.taskById) return props.taskById;
   const map = new Map();
@@ -351,8 +358,19 @@ const selfTint = computed(() => {
   };
 });
 
+function mergeServerTaskStatus(map) {
+  if (!map || typeof map !== "object") return;
+  const entries = Object.entries(map);
+  if (!entries.length) return;
+  serverTaskStatus.value = { ...serverTaskStatus.value, ...map };
+}
+
 const history = createChatHistory({
-  api: (path, ...args) => props.api(path + "&stepSummaries=1", ...args),
+  api: async (path, ...args) => {
+    const res = await props.api(path + "&stepSummaries=1", ...args);
+    mergeServerTaskStatus(res?.taskStatus);
+    return res;
+  },
   path: () => `/employees/${props.employeeId}/chat`,
   messages,
   running,
@@ -360,6 +378,11 @@ const history = createChatHistory({
   moodWeather,
   cache: createChatCache(props.userId, props.employeeId),
 });
+
+function onLoadTask(taskId) {
+  if (!props.api || !props.employeeId || !taskId) return Promise.resolve(null);
+  return props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(taskId)}`);
+}
 
 // 天气小图标固定在热心市民最后一次发言所在气泡组的头像旁。
 const lastBotAvatarIndex = computed(() => {
@@ -439,6 +462,7 @@ async function jumpTo(seq) {
     try {
       const page = await props.api(`/employees/${props.employeeId}/chat?before=${seq + 1}&limit=1&stepSummaries=1`);
       if (disposed) return;
+      mergeServerTaskStatus(page?.taskStatus);
       const source = page?.messages?.find((row) => row.seq === seq);
       if (source) {
         olderReferences.value = mergeMessages(olderReferences.value, [source]);
@@ -842,6 +866,7 @@ function getEmployeeScroll(key) {
                 :tasks="tasks"
                 :task-by-id="effectiveTaskById"
                 :load-step-output="onLoadStepOutput"
+                :load-task="onLoadTask"
                 :quotable="!readonly"
                 :rememberable="!readonly && !!remember"
                 :remember-action="!readonly && remember ? onRemember : undefined"

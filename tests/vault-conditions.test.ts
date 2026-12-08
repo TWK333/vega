@@ -11,7 +11,7 @@ import { Tools } from "../server/core/tools";
 import { credentialValues } from "../server/core/credentials";
 import { verifyVaultUse, vaultJudgeModel, VAULT_REASON_MAX } from "../server/core/vault-use";
 import { setWorkPrinciples } from "../server/core/work-principles";
-import { upsertTaskBriefNote } from "../server/core/phase-context";
+import { loadTaskBrief, templateBriefKey, upsertTaskBriefNote } from "../server/core/phase-context";
 import { Redactor } from "../server/core/util";
 import { employeeCall, vaultCall } from "./public-call";
 
@@ -451,5 +451,107 @@ test("credentialValues extracts ENV vars and multi-URL webhooks, Redactor avoids
     );
     const usedAtAfter = (await employee.vault.list()).find((e) => e.id === entry.id)!.usedAt;
     assert.equal(usedAtAfter, usedAtBefore, "redaction lookup must not mutate usedAt");
+  } finally { employee.busy.clear(); await engine.close(); await store.close(); }
+});
+
+test("Option B recurring child runs mirror task_brief notes to template (blocking secrets) and pass cross-run continuity to vault_get", async () => {
+  const { store, engine } = await fixture();
+  const employee = await engine.employee.for((await engine.employee.create({ name: "ScheduleVaultBot" }, "owner")).id);
+  try {
+    await setWorkPrinciples(store, "owner", "测试模式下统一使用两个测试群 Webhook，绝不发正式群。");
+    const now = Date.now();
+    const tplId = "t-tpl-vault";
+    const child1Id = "t-run-1";
+    const child2Id = "t-run-2";
+    const s1 = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: child1Id, scene: "lightweight", ownerId: "owner" });
+    const s2 = await store.newSession({ cwd: process.cwd(), employeeId: employee.employeeId, taskId: child2Id, scene: "lightweight", ownerId: "owner" });
+    await employee.update((state) => {
+      state.tasks.push(
+        {
+          id: tplId,
+          title: "每小时告警巡检",
+          text: "每小时巡检 cls-rules.md 并按通知模式推送告警",
+          status: "deferred",
+          createdAt: now - 7200_000,
+          profile: "lightweight",
+          cwd: process.cwd(),
+          owner: { token: "owner", name: "owner" },
+          schedule: { dueAt: now + 3600_000, repeat: { kind: "interval", everyMinutes: 60 }, request: "每 1 小时巡检" },
+          scheduleSupplements: ["归属用户补充：在情报小分队同步巡检摘要"],
+        } as any,
+        {
+          id: child1Id,
+          scheduleTemplateId: tplId,
+          runSeq: 1,
+          title: "每小时告警巡检 #1",
+          text: "每小时巡检 cls-rules.md 并按通知模式推送告警",
+          status: "running",
+          workSession: s1.id,
+          createdAt: now - 3600_000,
+          profile: "lightweight",
+          cwd: process.cwd(),
+          owner: { token: "owner", name: "owner" },
+        } as any,
+        {
+          id: child2Id,
+          scheduleTemplateId: tplId,
+          runSeq: 2,
+          title: "每小时告警巡检 #2",
+          text: "每小时巡检 cls-rules.md 并按通知模式推送告警",
+          status: "running",
+          workSession: s2.id,
+          priorRunHandoff: "上轮已确认 cls-rules.md 为测试模式，待跟踪 gateway 超时告警。",
+          createdAt: now,
+          profile: "lightweight",
+          cwd: process.cwd(),
+          owner: { token: "owner", name: "owner" },
+        } as any,
+      );
+    });
+    employee.busy.set(child1Id, { session: s1.id, computer: false });
+    employee.busy.set(child2Id, { session: s2.id, computer: false });
+
+    const webhookSecret = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=bbbbb111-2222-3333-4444-555555555555";
+    const entry = await employee.vault.save({ name: "测试群Webhook", condition: "测试模式下推送测试群", content: webhookSecret });
+    await employee.vault.get(entry.id, "第 1 次巡检测试模式下推送测试群 Webhook");
+
+    // Child #1 writes task_brief -> mirrored to templateBriefKey(tplId), and secrets are blocked.
+    const redactor1 = new Redactor();
+    redactor1.add(webhookSecret);
+    engine.redactors.set(s1.id, redactor1);
+    const tools1 = await Tools.create(engine, s1, await engine.config(), new AbortController().signal, () => {});
+    await assert.rejects(
+      tools1.execute({ id: "tb-bad", name: "task_brief", arguments: { op: "set", key: "leak", content: `webhook=${webhookSecret}` } }, {} as any),
+      /禁止将凭据/,
+    );
+    const tbOk = await tools1.execute(
+      { id: "tb-ok", name: "task_brief", arguments: { op: "set", key: "rules", content: "cls-rules.md 当前为测试模式" } },
+      {} as any,
+    );
+    assert.equal(tbOk.value.mirroredToTemplate, tplId);
+    const tplBrief = await loadTaskBrief(store, templateBriefKey(tplId));
+    assert.equal(tplBrief.notes.length, 1);
+    assert.equal(tplBrief.notes[0].key, "rules");
+
+    // Child #2 (fresh empty workSession!) reads task_brief & calls vault_get -> gets template brief, priorRunHandoff, scheduleSupplements, previousUse, workPrinciples!
+    let seenInput: any;
+    engine.providers.chat = async (_m, _sys, messages) => {
+      seenInput = JSON.parse(messages[0].text!);
+      return decision(true, "符合测试模式条件");
+    };
+    const tools2 = await Tools.create(engine, s2, await engine.config(), new AbortController().signal, () => {});
+    const read2 = await tools2.execute({ id: "tb-read", name: "task_brief", arguments: { op: "read" } }, {} as any);
+    assert(String(read2.text || "").includes("cls-rules.md 当前为测试模式"));
+
+    const got = await tools2.execute(
+      { id: "vg2", ...employeeCall({ action: "vault_get", id: entry.id, text: "第 2 次巡检测试模式下推送测试群" }) },
+      { supportsImages: true } as any,
+    );
+    assert(got.secret);
+    assert.match(seenInput.workPrinciples, /两个测试群 Webhook/);
+    assert.match(seenInput.task, /情报小分队同步巡检摘要/);
+    assert.match(seenInput.previousUse, /第 1 次巡检/);
+    assert.match(seenInput.sessionContext, /\[brief:rules\] cls-rules\.md 当前为测试模式/);
+    assert.match(seenInput.sessionContext, /\[handoff\] 上轮已确认 cls-rules\.md 为测试模式/);
   } finally { employee.busy.clear(); await engine.close(); await store.close(); }
 });

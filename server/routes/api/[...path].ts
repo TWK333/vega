@@ -703,6 +703,8 @@ export default defineEventHandler(async (event) => {
       const paged = query.has("limit") || query.has("offset") || query.get("paged") === "1";
       const limit = Math.max(1, Math.min(1000, Math.floor(Number(query.get("limit")) || 200)));
       const offset = Math.max(0, Math.floor(Number(query.get("offset")) || 0));
+      const excludeSilent = query.get("excludeSilent") === "1";
+      const filterTemplateId = (query.get("templateId") || "").trim();
       const [employees, users, groups] = await Promise.all([engine.employee.all(), auth.users(), engine.groups.all()]);
       const profiles = new Map(await Promise.all(employees.map(async (employee) => {
         const { id, name, ownerId } = await employee.profile();
@@ -711,7 +713,7 @@ export default defineEventHandler(async (event) => {
       const usernames = new Map(users.map(({ id, username }) => [id, username]));
       const owner = (ownerId = "") => ({ ownerId, ownerName: usernames.get(ownerId) || ownerId });
       // Each group's 旁白 session too (it belongs to no employee).
-      const narrators = groups.filter((g) => g.narrator?.session).map((g) => [g.narrator!.session, g.name] as const);
+      const narrators = filterTemplateId ? [] : groups.filter((g) => g.narrator?.session).map((g) => [g.narrator!.session, g.name] as const);
       const narratorMap = await store.sessionsByIds(narrators.map(([id]) => id));
       const allNarratorSessions = narrators.flatMap(([id, name]) => {
         const session = narratorMap.get(id);
@@ -729,11 +731,29 @@ export default defineEventHandler(async (event) => {
         const linked = session.taskId ? tasksById.get(session.taskId) : undefined;
         const employeeId = session.employeeId || linked?.employee || "";
         const profile = profiles.get(employeeId);
-        return { ...slimSession(session), ...owner(profile?.ownerId || session.ownerId), employeeId, employeeName: profile?.name || "未关联热心市民", taskText: linked?.task.text || "", kind: !session.taskId ? (session.groupId ? "group" : "chat") : linked?.task.computerSession === session.id || session.scene === "computer" ? "computer" : "work", running: engine.active.has(session.id), taskStatus: linked?.task.status };
+        return {
+          ...slimSession(session),
+          ...owner(profile?.ownerId || session.ownerId),
+          employeeId,
+          employeeName: profile?.name || "未关联热心市民",
+          taskText: linked?.task.text || "",
+          kind: !session.taskId ? (session.groupId ? "group" : "chat") : linked?.task.computerSession === session.id || session.scene === "computer" ? "computer" : "work",
+          running: engine.active.has(session.id),
+          taskStatus: linked?.task.status,
+          ...(linked?.task.scheduleTemplateId ? { scheduleTemplateId: linked.task.scheduleTemplateId } : {}),
+          ...(typeof linked?.task.runSeq === "number" ? { runSeq: linked.task.runSeq } : {}),
+          ...(linked?.task.silent === true ? { silent: true } : {}),
+        };
+      }).filter((item) => {
+        if (filterTemplateId && item.scheduleTemplateId !== filterTemplateId && item.taskId !== filterTemplateId) return false;
+        if (excludeSilent && item.silent === true) return false;
+        return true;
       });
       const items = [...narratorSlice, ...mappedEmployeeSessions];
-      const total = narratorCount + empPage.total;
-      const hasMore = offset + items.length < total;
+      const total = filterTemplateId || excludeSilent
+        ? (empPage.hasMore ? offset + items.length + 1 : offset + items.length)
+        : narratorCount + empPage.total;
+      const hasMore = filterTemplateId || excludeSilent ? empPage.hasMore : offset + items.length < total;
       setHeader(event, "X-Total-Count", String(total));
       setHeader(event, "X-Has-More", hasMore ? "1" : "0");
       return paged ? { sessions: items, total, hasMore, limit, offset } : items;
@@ -892,6 +912,37 @@ export default defineEventHandler(async (event) => {
           check(!!date, 400, "缺少 date 参数（YYYY-MM-DD）");
           return await employee.scheduleDay(date);
         }
+        if (path.length === 5 && path[4] === "runs" && method === "GET") {
+          const templateId = decodeURIComponent(path[3] || "");
+          const tpl = await employee.findTask(templateId);
+          check(tpl && tpl.schedule?.repeat && !tpl.scheduleTemplateId, 404, "定时任务模板不存在");
+          const rawLimit = query.get("limit");
+          const parsedLimit = rawLimit !== null ? Number(rawLimit) : 30;
+          const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(200, Math.floor(parsedLimit))) : 30;
+          const rawBeforeSeq = query.get("beforeSeq");
+          let beforeSeq: number | undefined;
+          if (rawBeforeSeq !== null && rawBeforeSeq !== "") {
+            const parsed = Number(rawBeforeSeq);
+            check(Number.isInteger(parsed) && parsed >= 1, 400, "beforeSeq 必须是正整数");
+            beforeSeq = parsed;
+          }
+          const rawFilter = query.get("filter");
+          const validFilters = new Set(["notable", "all", "delivered", "silent", "failed", "attention"]);
+          const filter = (
+            rawFilter && validFilters.has(rawFilter)
+              ? rawFilter
+              : query.get("includeSilent") === "1"
+                ? "all"
+                : "notable"
+          ) as "notable" | "all" | "delivered" | "silent" | "failed" | "attention";
+          const stepSummaries = query.get("stepSummaries") === "1";
+          return await employee.scheduleRuns(templateId, {
+            limit,
+            ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+            filter,
+            stepSummaries,
+          });
+        }
         check(await employee.manageable(user), 403, "只有热心市民的管理者可以管理定时会话");
         if (path.length === 3 && method === "POST")
           return await employee.createSchedule(a, { name: user.username });
@@ -924,23 +975,33 @@ export default defineEventHandler(async (event) => {
         }
         check(false, 405, "Method not allowed");
       }
-      // 任务搜索：检索该热心市民全部任务（含交付结果、步骤产出与历史任务）。
+      // 任务搜索：检索该热心市民全部任务（含交付结果、步骤产出与历史任务；默认过滤静默周期子任务）。
       if (path[2] === "tasks" && path[3] === "search" && path.length === 4 && method === "GET") {
         const query = getRequestURL(event).searchParams;
         const q = String(query.get("q") || "");
         const rawStatus = String(query.get("status") || "all");
         const status = (["all", "active", "attention", "waiting", "ended"].includes(rawStatus) ? rawStatus : "all") as TaskSearchStatusFilter;
         const limit = Math.min(Math.max(1, Number(query.get("limit")) || 50), 100);
+        const includeSilent = query.get("includeSilent") === "1";
         const tasks = (await employee.state({ runs: false })).tasks;
         const hits = searchTaskEntries(
           tasks.map((task) => ({ task })),
           q,
-          { status, limit },
+          { status, limit, includeSilent },
         );
         return {
-          total: tasks.length,
+          total: includeSilent ? tasks.length : tasks.filter((task) => !(task.scheduleTemplateId && task.silent === true)).length,
           hits: hits.map(({ task: _task, ...hit }) => hit),
         };
+      }
+      // 单条任务详情：O(1) 按 ID 读取完整任务（支持周期定时子任务，含 templateTitle），避免深链/导出退化为全量拉取。
+      if (path[2] === "tasks" && path.length === 4 && path[3] !== "search" && method === "GET") {
+        setHeader(event, "Cache-Control", "no-store");
+        const taskId = decodeURIComponent(path[3] || "");
+        const stepSummaries = getRequestURL(event).searchParams.get("stepSummaries") === "1";
+        const task = await employee.taskDetail(taskId, { stepSummaries });
+        check(task, 404, "任务不存在");
+        return task;
       }
       // 任务执行权：同一个任务同一时刻只在一个位置跑，交接是唯一改变它的方式。
       if (path[2] === "tasks" && path[4] === "handoff" && method === "POST") {
@@ -993,8 +1054,19 @@ export default defineEventHandler(async (event) => {
           chatHistory(store, session.id, query),
           employeeMoodWeather(store, employee.employeeId, profile.ownerId, user.id).catch(() => undefined),
         ]);
+        const referencedTaskIds = [
+          ...new Set(
+            (history.messages || []).flatMap((m: any) => [
+              ...(Array.isArray(m.tasks) ? m.tasks.map((t: any) => t?.id) : []),
+              ...(Array.isArray(m.taskRefs) ? m.taskRefs.map((r: any) => r?.id) : []),
+              m.quote?.taskId,
+              m.topicTaskId,
+            ]).filter((id: unknown): id is string => typeof id === "string" && !!id),
+          ),
+        ];
+        const taskStatus = referencedTaskIds.length ? await employee.taskStatusMap(referencedTaskIds) : {};
         const messages = fullExport ? history.messages : history.messages.map(slimMessage);
-        return { session: fullExport ? session : slimSession(session), ...history, messages, running: engine.active.has(session.id), ...(moodWeather ? { moodWeather } : {}) };
+        return { session: fullExport ? session : slimSession(session), ...history, messages, taskStatus, running: engine.active.has(session.id), ...(moodWeather ? { moodWeather } : {}) };
       }
       if (path[2] === "messages" && method === "POST") {
         check(a.clientMessageId === undefined || (typeof a.clientMessageId === "string" && /^[a-zA-Z0-9_-]{16,80}$/.test(a.clientMessageId)), 400, "Invalid message ID");
@@ -1042,6 +1114,10 @@ export default defineEventHandler(async (event) => {
               ...(typeof task.chainSeq === "number" ? { chainSeq: task.chainSeq } : {}),
               employeeId: employee.employeeId,
               ...(intent ? { intent } : {}),
+              ...(task.scheduleTemplateId ? { scheduleTemplateId: task.scheduleTemplateId } : {}),
+              ...(typeof task.runSeq === "number" ? { runSeq: task.runSeq } : {}),
+              ...(task.silent === true ? { silent: true } : {}),
+              ...(task.schedule?.repeat && !task.scheduleTemplateId ? { isScheduleTemplate: true } : {}),
             });
             if (hydrated.length >= 5) break;
           }
@@ -1094,17 +1170,28 @@ export default defineEventHandler(async (event) => {
         const query = getRequestURL(event).searchParams;
         if (query.get("visit") === "1" && query.get("passive") !== "1") void engine.thoughts.touchVisit(employee.employeeId, user.id).catch(() => {});
         const includeAllTasks = query.get("includeAllTasks") === "1";
+        const includeScheduleRuns = query.get("includeScheduleRuns") === "1";
         let state: Awaited<ReturnType<Employee["state"]>>;
         let totalFinishedTasks = 0;
         let hasMoreFinishedTasks = false;
         if (includeAllTasks) {
           state = await employee.state({ runs: query.get("runs") === "1" });
+          if (!includeScheduleRuns) {
+            state = {
+              ...state,
+              tasks: state.tasks.filter((task) => !(task.scheduleTemplateId && ended(task.status))),
+            };
+          }
           totalFinishedTasks = state.tasks.filter((task) => ended(task.status)).length;
         } else {
           const rawLimit = query.get("finishedLimit");
           const parsedLimit = rawLimit !== null ? Number(rawLimit) : 50;
           const finishedLimit = Number.isFinite(parsedLimit) ? Math.max(0, Math.min(500, Math.floor(parsedLimit))) : 50;
-          const page = await employee.statePage({ runs: query.get("runs") === "1", finishedLimit });
+          const page = await employee.statePage({
+            runs: query.get("runs") === "1",
+            finishedLimit,
+            excludeScheduleChildren: !includeScheduleRuns,
+          });
           state = page.state;
           totalFinishedTasks = page.totalFinishedTasks;
           hasMoreFinishedTasks = page.hasMoreFinishedTasks;
@@ -1223,7 +1310,7 @@ export default defineEventHandler(async (event) => {
             if (!p || p.ownerId !== user.id) return null;
             // Only load tasks for the specific employee when browsing its `chains` directory.
             const tasks = chainsEmpId && p.id === chainsEmpId
-              ? (await emp.state({ runs: false })).tasks.map((t) => ({ id: t.id, title: t.title, text: t.text, workspaceId: t.workspaceId }))
+              ? (await emp.state({ runs: false })).tasks.map((t) => ({ id: t.id, title: t.title, text: t.text, workspaceId: t.workspaceId, ...(t.scheduleTemplateId ? { scheduleTemplateId: t.scheduleTemplateId } : {}) }))
               : undefined;
             return { id: p.id, name: p.name, cwd: p.cwd, ...(tasks ? { tasks } : {}) };
           }),
@@ -1472,14 +1559,19 @@ export default defineEventHandler(async (event) => {
       ]);
       const names = new Map(userRows.map((row) => [String(row.id), String(row.username)]));
       const employees = new Map<string, string>(employeeEntries);
-      const rows = tasks.tasks.map((row) => ({
-        ...row,
-        userName: names.get(row.user) || row.user,
-        employeeName: employees.get(row.employee) || "",
-        text: row.task === THOUGHTS_USAGE_TASK
-          ? "思绪"
-          : String(row.task ? tasksById.get(row.task)?.task?.text || "" : "").slice(0, 200),
-      }));
+      const rows = tasks.tasks.map((row) => {
+        const linkedTask = row.task ? tasksById.get(row.task)?.task : undefined;
+        return {
+          ...row,
+          userName: names.get(row.user) || row.user,
+          employeeName: employees.get(row.employee) || "",
+          text: row.task === THOUGHTS_USAGE_TASK
+            ? "思绪"
+            : String(linkedTask?.text || "").slice(0, 200),
+          ...(linkedTask?.scheduleTemplateId ? { scheduleTemplateId: linkedTask.scheduleTemplateId } : {}),
+          ...(typeof linkedTask?.runSeq === "number" ? { runSeq: linkedTask.runSeq } : {}),
+        };
+      });
       return {
         ...summary,
         users: (user.role === "admin" ? summary.users : [user.id]).map((id) => ({ id, name: names.get(id) || id })),
@@ -1949,7 +2041,8 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
     const status = (["all", "active", "attention", "waiting", "ended"].includes(rawStatus) ? rawStatus : "all") as TaskSearchStatusFilter;
     const memberId = String(query.get("memberId") || "") || undefined;
     const limit = Math.min(Math.max(1, Number(query.get("limit")) || 50), 100);
-    return await groups.searchTasks(user, id, q, { status, memberId, limit });
+    const includeSilent = query.get("includeSilent") === "1";
+    return await groups.searchTasks(user, id, q, { status, memberId, limit, includeSilent });
   }
   if (path[2] === "tasks" && path.length === 5) {
     if (method === "GET") return await groups.task(user, id, path[3], path[4]);

@@ -142,7 +142,7 @@ async function harness(slots = 3) {
   };
 }
 
-test("a minute-level interval waits until it is due, then repeats the same task", async () => {
+test("a minute-level interval waits until it is due, then spawns independent child runs under the template", async () => {
   const box = await harness();
   try {
     const now = Date.now();
@@ -162,19 +162,32 @@ test("a minute-level interval waits until it is due, then repeats the same task"
     await box.employee.tick(due);
     await until(() => box.started() === 1 && box.employee.busy.size === 0);
     state = await box.employee.state();
-    assert.equal(state.tasks.length, 1);
-    assert.equal(state.tasks[0].id, created.taskId);
-    assert.equal(state.tasks[0].status, "deferred");
-    const nextAt = Number(state.tasks[0].nextCheckAt);
-    assert.equal(nextAt, state.tasks[0].schedule?.dueAt);
+    const tpl1 = state.tasks.find((t) => t.id === created.taskId)!;
+    const children1 = state.tasks.filter((t) => t.scheduleTemplateId === created.taskId);
+    assert.equal(children1.length, 1);
+    assert.equal(tpl1.status, "deferred");
+    assert.equal(tpl1.scheduleStats?.totalRuns, 1);
+    assert.equal(tpl1.scheduleStats?.silentRuns, 1);
+    assert.equal(children1[0].status, "done");
+    assert.equal(children1[0].silent, true);
+    assert.equal(children1[0].runSeq, 1);
+    assert.equal(children1[0].schedule, undefined);
+    assert.equal(children1[0].chainId, undefined);
+    assert.equal(children1[0].cwd, tpl1.cwd);
+    const nextAt = Number(tpl1.nextCheckAt);
+    assert.equal(nextAt, tpl1.schedule?.dueAt);
     assert.ok(nextAt > due);
     assert.equal(state.runs[0].wake?.kind, "schedule");
 
     await box.employee.tick(nextAt);
     await until(() => box.started() === 2 && box.employee.busy.size === 0);
     state = await box.employee.state();
-    assert.equal(state.tasks.length, 1);
-    assert.equal(state.tasks[0].id, created.taskId);
+    const tpl2 = state.tasks.find((t) => t.id === created.taskId)!;
+    const children2 = state.tasks.filter((t) => t.scheduleTemplateId === created.taskId);
+    assert.equal(children2.length, 2);
+    assert.equal(tpl2.scheduleStats?.totalRuns, 2);
+    assert.equal(children2[1].runSeq, 2);
+    assert.notEqual(children2[0].workSession, children2[1].workSession, "each cycle runs in a fresh isolated workSession");
     assert.equal("duties" in state, false);
   } finally {
     await box.finish();
@@ -191,18 +204,19 @@ test("每隔几分钟 is a 3 minute user cadence and does not fire early", async
     await sleep(20);
     assert.equal(box.started(), 0);
     await box.employee.tick(now + FEW_MINUTES * MINUTE);
-    await until(() => box.started() === 1);
+    await until(() => box.started() === 1 && box.employee.busy.size === 0);
     const state = await box.employee.state();
-    assert.equal(state.tasks.length, 1);
-    assert.equal(state.tasks[0].id, created?.taskId);
-    assert.equal(state.tasks[0].schedule?.repeat?.kind, "interval");
-    assert.equal(state.tasks[0].schedule?.repeat?.kind === "interval" ? state.tasks[0].schedule.repeat.everyMinutes : 0, 3);
+    const tpl = state.tasks.find((t) => t.id === created?.taskId)!;
+    const children = state.tasks.filter((t) => t.scheduleTemplateId === created?.taskId);
+    assert.equal(children.length, 1);
+    assert.equal(tpl.schedule?.repeat?.kind, "interval");
+    assert.equal(tpl.schedule?.repeat?.kind === "interval" ? tpl.schedule.repeat.everyMinutes : 0, 3);
   } finally {
     await box.finish();
   }
 });
 
-test("an in-flight interval does not overlap or interrupt, then continues the same task", async () => {
+test("an in-flight interval does not overlap or interrupt, then spawns one coalesced catch-up child run", async () => {
   const box = await harness();
   box.hold();
   try {
@@ -211,40 +225,47 @@ test("an in-flight interval does not overlap or interrupt, then continues the sa
     const due = now + MINUTE;
     await box.employee.tick(due);
     await until(() => box.started() === 1);
-    const running = (await box.employee.state()).tasks[0];
-    assert.equal(running.status, "running");
-    assert.equal(running.id, created?.taskId);
-    const advanced = running.schedule?.dueAt || 0;
+    let state = await box.employee.state();
+    const tplRunning = state.tasks.find((t) => t.id === created?.taskId)!;
+    const child1 = state.tasks.find((t) => t.scheduleTemplateId === created?.taskId)!;
+    assert.equal(tplRunning.status, "deferred");
+    assert.equal(tplRunning.scheduleStats?.activeRunId, child1.id);
+    assert.equal(child1.status, "running");
+    assert.equal(child1.runSeq, 1);
+    const advanced = tplRunning.schedule?.dueAt || 0;
     assert.equal(advanced, due + MINUTE);
 
     await box.employee.tick(advanced);
     await box.employee.tick(advanced + 9 * MINUTE);
     await sleep(20);
-    const mid = (await box.employee.state()).tasks[0];
+    state = await box.employee.state();
+    const midTpl = state.tasks.find((t) => t.id === created?.taskId)!;
+    const midChildren = state.tasks.filter((t) => t.scheduleTemplateId === created?.taskId);
     assert.equal(box.started(), 1);
     assert.equal(box.cancelled.length, 0);
-    assert.equal((await box.employee.state()).tasks.length, 1);
-    assert.equal(mid.id, created?.taskId);
-    assert.equal(mid.status, "running");
-    assert.ok(mid.schedule?.queuedFire);
+    assert.equal(midChildren.length, 1, "must not spawn overlapping child run while child #1 is in-flight");
+    assert.equal(midChildren[0].status, "running");
+    assert.ok(midTpl.schedule?.queuedFire, "missed ticks coalesce into a single queuedFire on the template");
     assert.match(box.prompts[0] || "", /工作原则/);
 
     box.release();
     await until(() => box.employee.busy.size === 0);
-    const queued = (await box.employee.state()).tasks[0];
-    assert.equal(queued.id, created?.taskId);
-    assert.equal(queued.status, "queued");
-    assert.equal(queued.schedule?.queuedFire, undefined);
-    assert.match(queued.answer || "", /没有另开任务/);
-    assert.match(queued.answer || "", /没有打断当前步骤/);
+    state = await box.employee.state();
+    const afterChild1Tpl = state.tasks.find((t) => t.id === created?.taskId)!;
+    assert.equal(state.tasks.find((t) => t.id === child1.id)?.status, "done");
+    assert.ok(afterChild1Tpl.schedule?.queuedFire, "queuedFire remains armed until next tick spawns catch-up");
 
     box.hold();
     await box.employee.tick(Date.now());
     await until(() => box.started() === 2);
-    const again = (await box.employee.state()).tasks[0];
-    assert.equal((await box.employee.state()).tasks.length, 1);
-    assert.equal(again.id, created?.taskId);
-    assert.equal(again.status, "running");
+    state = await box.employee.state();
+    const afterTpl = state.tasks.find((t) => t.id === created?.taskId)!;
+    const child2 = state.tasks.find((t) => t.scheduleTemplateId === created?.taskId && t.runSeq === 2)!;
+    assert.ok(child2);
+    assert.equal(child2.status, "running");
+    assert.equal(child2.scheduleTrigger, "queued_catchup");
+    assert.equal(afterTpl.schedule?.queuedFire, undefined);
+    assert.equal(afterTpl.scheduleStats?.totalRuns, 2);
     assert.equal(box.cancelled.length, 0);
   } finally {
     await box.finish();
@@ -286,7 +307,7 @@ test("a due schedule resumes the same failed task, and restating it does not dup
     assert.equal(state.tasks[0].status, "running");
     assert.equal(state.tasks[0].wake?.kind, "schedule");
     assert.match(box.prompts[0], /工作原则/);
-    assert.match(box.prompts[0], /先看现有实现，不扩大授权/);
+    assert.match(box.prompts[0], /只做这一件已经记下的事/);
     assert.doesNotMatch(box.prompts[0], /职责配置/);
     assert.equal("duties" in state, false);
   } finally {
@@ -474,13 +495,15 @@ test("multi-point brief mentioning 每 5 小时 creates a normal one-shot task; 
     const now = Date.now();
     const recurring = await box.employee.acceptUserSchedule("每隔 1 分钟检查构建", now);
     assert.ok(recurring?.taskId);
-    box.employee.runtime.run = async () => {
-      await box.employee.execute(recurring!.taskId!, {
+    box.employee.runtime.run = async (session) => {
+      const stored = await box.employee.store.session(session);
+      const childTaskId = stored.taskId!;
+      await box.employee.execute(childTaskId, {
         action: "progress",
         text: "构建已检查",
         plan: [{ content: "检查构建状态", status: "completed" }],
       });
-      await box.employee.execute(recurring!.taskId!, {
+      await box.employee.execute(childTaskId, {
         action: "complete",
         deliverableRef: [],
         text: "最新构建 #42 通过。",
@@ -498,12 +521,21 @@ test("multi-point brief mentioning 每 5 小时 creates a normal one-shot task; 
     }
     const state = await box.employee.state();
     const recTask = state.tasks.find((t) => t.id === recurring!.taskId)!;
+    const childRun = state.tasks.find((t) => t.scheduleTemplateId === recurring!.taskId)!;
     assert.equal(recTask.status, "deferred");
     assert.ok((recTask.nextCheckAt || 0) > due);
+    assert.equal(recTask.scheduleStats?.deliveredRuns, 1);
+    assert.equal(recTask.scheduleStats?.latestDeliveredRunId, childRun.id);
+    assert.equal(childRun.status, "done");
+    assert.equal(childRun.delivered, true);
+    assert.equal(childRun.silent, false);
     const chatMsgs = await box.employee.store.messages(chat.id);
-    const delivery = chatMsgs.find((m) => m.delivery);
+    const delivery = chatMsgs.find((m) => m.delivery && m.tasks?.some((t) => t.id === childRun.id));
     assert.ok(delivery, "completed recurring round must still deliver its summary to chat");
     assert.match(delivery!.text || "", /构建 #42 通过/);
+    assert.equal(delivery!.tasks?.[0]?.id, childRun.id);
+    assert.equal((delivery!.tasks?.[0] as any)?.scheduleTemplateId, recTask.id);
+    assert.equal((delivery!.tasks?.[0] as any)?.runSeq, 1);
   } finally {
     await box.finish();
   }

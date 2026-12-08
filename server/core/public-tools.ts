@@ -131,14 +131,16 @@ export function employeeTools(ctx: ToolContext): Tool[] {
   const out: Tool[] = [];
   const task = ctx.kind === "task";
   out.push(tool("employee_status",
-    "查看当前热心市民的总览：现在时间（北京时间）、工作原则、任务摘要（每条 id、status、dedupeKey、内容和结果节选、创建/计划/结束时间，最近 50 条，taskCount 是匹配总数）、最近运行、相关记忆和待确认记忆、可用场景。沟通会话系统提示已含活跃与近期已完成任务摘要，全新独立需求派单不必先调本工具；要查看某条任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答用户追问时，优先用 employee_task_inspect(taskId=...)。续做、停止或修改前可用本工具核对 taskId。派单不必先查重：带 dedupeKey 的 employee_task_create 会自动去重。查记忆细节用 memory_search。",
+    "查看当前热心市民的总览：现在时间（北京时间）、工作原则、任务摘要（每条 id、status、dedupeKey、内容和结果节选、创建/计划/结束时间，最近 50 条，taskCount 是匹配总数；默认过滤已结束的周期定时子任务，保留定时模板及其 scheduleStats 和进行中子任务）、最近运行、相关记忆和待确认记忆、可用场景。传 templateId 可列出指定定时模板的历史执行子任务。沟通会话系统提示已含活跃与近期已完成任务摘要，全新独立需求派单不必先调本工具；要查看某条任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答用户追问时，优先用 employee_task_inspect(taskId=...)。续做、停止或修改前可用本工具核对 taskId。派单不必先查重：带 dedupeKey 的 employee_task_create 会自动去重。查记忆细节用 memory_search。",
     { taskId: str("只看这条任务的完整记录（任务 ID）；省略返回总览", { minLength: 1 }),
+      templateId: str("只列该定时任务模板的历史执行子任务（传入模板的 taskId）", { minLength: 1 }),
+      includeSilent: { type: "boolean", description: "仅传 templateId 时有效：true 包含静默无异常的巡检子任务，默认 false 只列有交付/失败/进行中的执行" },
       dedupeKey: str("只列这个 dedupeKey 的任务", { minLength: 1, maxLength: 200 }),
       status: str("任务过滤：all（默认）全部、active 未收尾、ended 已收尾（完成、失败、停止、取消、封存）", { enum: ["all", "active", "ended"] }),
       memoryQuery: str("只影响返回的相关记忆：按这个关键词挑最相关的 30 条；省略为不按关键词", { maxLength: 2000 }) }));
   if (ctx.kind === "chat" || (task && !ctx.computer)) {
     out.push(tool("employee_task_inspect",
-      "只读查看指定任务的完整交付正文、验证证据、步骤产物、任务共享账本（task_brief）、阶段专家结论（code_agent/browser_agent/ui_polish_agent）与执行会话记录。用户追问前序任务的结果、原因、细节、改动文件、报错原文或要求基于已有产物做总结/提炼/改写/对比时，先调用本工具只读查证并直接回答，不要新建任务；只有确认原任务未覆盖或需要新操作/新现场数据时，才调用 employee_task_create。",
+      "只读查看指定任务的完整交付正文、验证证据、步骤产物、任务共享账本（task_brief）、阶段专家结论（code_agent/browser_agent/ui_polish_agent）与执行会话记录；若传入定时模板 ID，自动展示定时规则、执行统计、近期子任务索引与最近一次交付正文（也可传入具体子任务 ID 查单次执行的隔离记录）。用户追问前序任务的结果、原因、细节、改动文件、报错原文或要求基于已有产物做总结/提炼/改写/对比时，先调用本工具只读查证并直接回答，不要新建任务；只有确认原任务未覆盖或需要新操作/新现场数据时，才调用 employee_task_create。",
       {
         taskId,
         section: str(
@@ -156,7 +158,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       ["taskId"]));
   }
   out.push(tool("employee_task_create",
-    "给当前热心市民派一条新的独立任务，默认立即排队；给 runAt 或 delayMinutes（二选一）则到时再做；完成后自动收尾。全新的独立需求沟通会话可直接调用，不必先 employee_status；若疑似在追问前序已完成任务的结果、原因、细节或要求基于已有产物做总结/改写/提炼，先用 employee_task_inspect 只读核对原结果，能直接回答则不要调用本工具。派单同一条回复用人话说你在做什么并调用本工具，勿说「已派单/已安排」、勿复述。instructions 写用户目标、范围、明确约束和可感知的交付效果，执行任务的会话会自己选择实现方式与工具；不要照抄历史任务或旧记录里的工具名、动作名（执行端工具会变），也不要替用户擅自预设未要求的底层实现或运维方案（例如未指定外部目标主机/平台时，不要把自起本地端口服务、常驻进程或启停脚本写进要求——平台已内置报告导出、文件快照下载和纯前端静态网页预览托管），需要提到操作时写要达成的效果。已完成（done）、已取消（cancelled）和已封存（sealed）的任务不可原地重启或 resume；仅当确需基于已完成交付物继续修改、补充执行、重新采集未覆盖的新现场数据或延伸新产物，或对已取消/失败/停止/取消后封存的任务开分支重做时，才传 parentTaskId 和 relation（follow_up 后续 / retry 重做 / fork 分叉）纳入同一任务链（原封存节点保持只读不动，系统自动挂到未封存前置节点下），不要脱离任务链建孤立任务。dedupeKey 填业务唯一标识（如 tapd:需求ID），同 key 有进行中任务时不新建；仅存在已结束任务且未传 parentTaskId 时不新建并返回原任务，派单前不必先查重。要对查到的每一项各走一遍流程时，每项各建一条并用 dedupeKey 去重。用户明确说出的时刻或重复周期由系统记在同一条任务上，到点只续做这一条，不要为定时另建一条" +
+    "给当前热心市民派一条新的独立任务，默认立即排队；给 runAt 或 delayMinutes（二选一）则到时再做；完成后自动收尾。全新的独立需求沟通会话可直接调用，不必先 employee_status；若疑似在追问前序已完成任务的结果、原因、细节或要求基于已有产物做总结/改写/提炼，先用 employee_task_inspect 只读核对原结果，能直接回答则不要调用本工具。派单同一条回复用人话说你在做什么并调用本工具，勿说「已派单/已安排」、勿复述。instructions 写用户目标、范围、明确约束和可感知的交付效果，执行任务的会话会自己选择实现方式与工具；不要照抄历史任务或旧记录里的工具名、动作名（执行端工具会变），也不要替用户擅自预设未要求的底层实现或运维方案（例如未指定外部目标主机/平台时，不要把自起本地端口服务、常驻进程或启停脚本写进要求——平台已内置报告导出、文件快照下载和纯前端静态网页预览托管），需要提到操作时写要达成的效果。已完成（done）、已取消（cancelled）和已封存（sealed）的任务不可原地重启或 resume；仅当确需基于已完成交付物继续修改、补充执行、重新采集未覆盖的新现场数据或延伸新产物，或对已取消/失败/停止/取消后封存的任务开分支重做时，才传 parentTaskId 和 relation（follow_up 后续 / retry 重做 / fork 分叉）纳入同一任务链（原封存节点保持只读不动，系统自动挂到未封存前置节点下），不要脱离任务链建孤立任务。dedupeKey 填业务唯一标识（如 tapd:需求ID），同 key 有进行中任务时不新建；仅存在已结束任务且未传 parentTaskId 时不新建并返回原任务，派单前不必先查重。要对查到的每一项各走一遍流程时，每项各建一条并用 dedupeKey 去重。用户明确说出的重复周期由系统记在定时模板上，每次到点自动创建独立子任务执行，不要为定时手工重复建单" +
       (task ? "；本任务自己的步骤写进 task_progress，不要拆成新任务。" : ctx.group ? "。群聊里只给按群公告归你的工作派单。其他热心市民负责的工作不要派单，直接在回复里 @ 对应成员。" : "。"),
     { instructions: instructions("任务目标、范围、明确约束和可感知的交付效果，保留用户原话；不写工具名/动作名，也不擅自预设未要求的底层实现或自起服务方案"),
       title: str("可选：简短明确的任务标题（1–80 字），例如「PC&Console 指标筛选埋点 (#1120427644140165979)」，便于任务列表和 # 引用快速区分；省略时自动从指令提取", { minLength: 1, maxLength: 80 }),
@@ -176,9 +178,9 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         ["set_profile", "改尚未开始的任务的开局场景偏好"],
         ["reschedule", "改执行时间，runAt 或 delayMinutes 二选一"],
         ["cancel", "取消任务并保留记录，不交付（运行中的先 stop）"],
-        ["resume", "仅用于未完成任务（排队/执行/恢复/等待）的补充调整，或已停止（stopped）/失败（failed）任务的断点继续（除非用户明确要求开新任务/分支）。已完成（done）和已取消（cancelled）的任务严禁使用 resume，应改用 employee_task_create(parentTaskId=...) 建任务链。正在执行的任务把补充记在原任务上，当前工具或模型输出结束后进入同一轮，不必等整步结束。审批和封存仍受原权限约束"],
+        ["resume", "仅用于未完成任务（排队/执行/恢复/等待）的补充调整，或已停止（stopped）/失败（failed）任务的断点继续（除非用户明确要求开新任务/分支）；对定时模板调用 resume 会记录长期补充（供后续周期继承）并在暂停时重新启用，同时转发给当前进行中的子任务。已完成（done）和已取消（cancelled）的非模板任务严禁使用 resume，应改用 employee_task_create(parentTaskId=...) 建任务链。正在执行的任务把补充记在原任务上，当前工具或模型输出结束后进入同一轮，不必等整步结束。审批和封存仍受原权限约束"],
         ["answer", "回答正在等待信息的任务；审批只能用户在界面点击，不能用 answer 批准"],
-        ["stop", "真正停止执行：回执 executionStopped=true 才算已停，false 表示停止请求已发出、正在收尾"],
+        ["stop", "真正停止执行：对定时模板调用会暂停后续定时并停止当前进行中的子任务；对单次定时子任务调用仅停止本次执行、不影响模板后续定时。回执 executionStopped=true 才算已停，false 表示停止请求已发出、正在收尾"],
       ]) + "。",
       { taskId, request: request([
         obj({ command: one("update"), instructions: instructions("新的任务内容"), title: str("可选：新的简短任务标题（1–80 字）", { minLength: 1, maxLength: 80 }), chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），会整体同步到该链全部节点", { minLength: 1, maxLength: 80 }), profile, runAt: beijing("新的执行时间"), delayMinutes: delayMinutes("多久后执行") }, ["command"]),
@@ -211,7 +213,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         }, ["step"], `${STEP_OUTPUT_RULE} 明确填写 text、paths、preview 或正文 ref；系统单独展示并允许导出/下载/预览。已交付的产物不重复发送，已有最终报告覆盖的内容除非明确要求单独导出，否则省略。每任务最多 50 条。草稿、未执行或未验证项须如实说明。`) },
       ["message"]));
     out.push(tool("task_reschedule",
-      "把当前任务整体改到以后再继续（例如用户要求晚点或明天再处理、要等的时间点还没到）：runAt 或 delayMinutes 二选一。任务转为延后并立即结束本轮，到时在原会话续做。只改本任务自己；在等已提交的外部作业结果、需要记下恢复点时用 task_wait。用户说清的时刻或周期由系统记在同一条任务上。",
+      "把当前任务整体改到以后再继续（例如用户要求晚点或明天再处理、要等的时间点还没到）：runAt 或 delayMinutes 二选一。任务转为延后并立即结束本轮，到时在原会话续做。只改本任务自己（周期定时子任务中仅延后本次执行，不改动模板周期）；在等已提交的外部作业结果、需要记下恢复点时用 task_wait。",
       { runAt: beijing("续做时间"), delayMinutes: delayMinutes("多久后续做") }));
     out.push(tool("task_request_approval",
       "请用户审批一项需要先确认、尚未授权或超出授权范围的不可逆或高危操作（支付、删除、未授权的对外发送、生产发布、强推/分支基线重置/删分支等高危 Git 操作、提交审批等）：request 写清是什么操作；若由运行时安全拦截（如 git_approval_required）返回了 actionId，务必一并传入 actionId 精确绑定该操作。任务挂起并立即结束本轮；批准后在原会话继续获批事项；若绑定了 actionId 被驳回，仅拒绝该高危操作并恢复原任务（改用安全替代方案，不取消整条任务），普通任务级审批被驳回则任务取消。常规开发分支的提交和普通推送，以及当前工作原则或归属用户任务/定时说明中已明确长期授权且免确认的指定发送/推送不需要审批（但常规授权绝不涵盖强推、改写分支历史/基线或删分支），不要反复调用本工具；缺信息用 task_ask_user。必须单独调用。",
@@ -402,7 +404,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
   }
   switch (name) {
 
-    case "employee_status": return employee(defined({ action: "list", id: a.taskId, key: a.dedupeKey, status: a.status === "all" ? undefined : a.status, query: a.memoryQuery }));
+    case "employee_status": return employee(defined({ action: "list", id: a.taskId, templateId: a.templateId, includeSilent: a.includeSilent, key: a.dedupeKey, status: a.status === "all" ? undefined : a.status, query: a.memoryQuery }));
     case "employee_task_inspect":
       return employee(defined({ action: "inspect", id: a.taskId, section: a.section, step: a.step, phaseSession: a.phaseSession, phaseView: a.phaseView, query: a.query, positions: a.positions, offset: a.offset, limit: a.limit }), "task");
     case "employee_task_create":

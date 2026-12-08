@@ -52,3 +52,56 @@ export function shortTime(at, now = Date.now()) {
   if (d.getUTCFullYear() === n.getUTCFullYear()) return `${d.getUTCMonth() + 1}月${d.getUTCDate()}日 ${hm}`;
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
+
+/** True for recurring schedule template parent tasks (Option B). */
+export const isScheduleTemplate = (task) => Boolean(task?.schedule?.repeat && !task?.scheduleTemplateId);
+/** True for per-run independent child tasks spawned from a recurring schedule template. */
+export const isScheduleRun = (task) => Boolean(task?.scheduleTemplateId);
+/** True for silent/no-op child runs that completed without user-facing delivery. */
+export const isSilentScheduleRun = (task) => Boolean(task?.scheduleTemplateId && task?.silent && task?.status === "done");
+
+export function scheduleTemplateStatusLabel(task, activeRun) {
+  const activeStatus = activeRun?.status || task?.scheduleStats?.activeRunStatus;
+  if (activeStatus && !isEnded(activeStatus)) {
+    if (needsAttention(activeStatus)) return taskLabel(activeStatus);
+    if (isRunningTask(activeStatus)) return "执行中";
+    if (activeStatus === "queued") return "准备执行";
+  }
+  if (task?.status === "deferred") return "待触发";
+  if (task?.status === "stopped") return "已暂停";
+  return taskLabel(task?.status);
+}
+
+export function scheduleTemplateStatusTone(task, activeRun) {
+  const activeStatus = activeRun?.status || task?.scheduleStats?.activeRunStatus;
+  if (activeStatus && !isEnded(activeStatus)) {
+    return taskTone(activeStatus);
+  }
+  if (task?.status === "deferred") return "info";
+  if (task?.status === "stopped") return "neutral";
+  return taskTone(task?.status);
+}
+
+export function scheduleRunStatusLabel(task) {
+  if (task?.silent && task?.status === "done") return "静默完成";
+  if (task?.delivered && task?.status === "done") return "已交付";
+  return taskLabel(task?.status);
+}
+
+export function scheduleRunStatusTone(task) {
+  if (task?.silent && task?.status === "done") return "neutral";
+  return taskTone(task?.status);
+}
+
+export function formatScheduleStatsSummary(stats) {
+  if (!stats || !stats.totalRuns) return "尚未执行";
+  const parts = [`共 ${stats.totalRuns} 次`];
+  if (stats.deliveredRuns > 0) parts.push(`${stats.deliveredRuns} 次交付`);
+  if (stats.failedRuns > 0) parts.push(`${stats.failedRuns} 次失败`);
+  if (stats.silentRuns > 0 && !stats.deliveredRuns && !stats.failedRuns) {
+    parts.push("均无异常");
+  } else if (stats.silentRuns > 0) {
+    parts.push(`${stats.silentRuns} 次静默`);
+  }
+  return parts.join(" · ");
+}

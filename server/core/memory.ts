@@ -1442,8 +1442,10 @@ export function corroborateRecalledMemories(
   ids: string[],
   taskId: string,
   now = Date.now(),
+  opts?: { silent?: boolean; corroborationKey?: string },
 ): { changed: boolean; corroboratedIds: string[] } {
-  if (!ids.length) return { changed: false, corroboratedIds: [] };
+  if (!ids.length || opts?.silent) return { changed: false, corroboratedIds: [] };
+  const dedupeKey = opts?.corroborationKey || taskId;
   let changed = false;
   const corroboratedIds: string[] = [];
   for (const mid of [...new Set(ids)]) {
@@ -1452,10 +1454,10 @@ export function corroborateRecalledMemories(
     applyFeedback(m, "success", now, false);
     const stats: MemoryStats = m.stats || { recalledCount: 0, failureCount: 0, rejectionCount: 0 };
     stats.recalledCount += 1;
-    if (taskId) {
+    if (dedupeKey) {
       const list = stats.corroboratedTaskIds || [];
-      if (!list.includes(taskId)) {
-        stats.corroboratedTaskIds = [...list, taskId].slice(-5);
+      if (!list.includes(dedupeKey)) {
+        stats.corroboratedTaskIds = [...list, dedupeKey].slice(-5);
       }
     }
     m.stats = stats;

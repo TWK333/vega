@@ -8,6 +8,10 @@ export type ChatTaskRef = {
   chainSeq?: number;
   employeeId?: string;
   intent?: "follow_up" | "retry" | "fork";
+  scheduleTemplateId?: string;
+  runSeq?: number;
+  silent?: boolean;
+  isScheduleTemplate?: boolean;
 };
 
 type QuoteSource = {

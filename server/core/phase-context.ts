@@ -14,6 +14,7 @@ import { assert, clip, Redactor, type Obj } from "./util";
 import { beijingDateTime } from "../../shared/time";
 
 export const TASK_BRIEF_KIND = "task_brief";
+export const templateBriefKey = (templateId: string) => `schedule-template:${templateId}`;
 const MAX_BRIEF_NOTES = 24;
 const MAX_BRIEF_NOTE_CHARS = 4000;
 const MAX_BRIEF_PHASES = 40;
@@ -1190,7 +1191,11 @@ export async function inspectTaskContext(
   store: Store,
   task: Task,
   args: Obj = {},
-  opts: { redact?: Redactor; restrictPrivateMeta?: boolean } = {},
+  opts: {
+    redact?: Redactor;
+    restrictPrivateMeta?: boolean;
+    scheduleRuns?: { runs: Task[]; stats?: Obj; templateBrief?: TaskBrief };
+  } = {},
 ): Promise<{ value: Obj; text: string }> {
   const section = String(args.section || "overview").trim() as TaskInspectSection;
   assert(
@@ -1199,6 +1204,47 @@ export async function inspectTaskContext(
   );
   const redact = opts.redact;
   const workSession = typeof task.workSession === "string" && task.workSession ? task.workSession : "";
+  const isTemplate = Boolean(task.schedule?.repeat && !task.scheduleTemplateId);
+  const childRuns = opts.scheduleRuns?.runs || [];
+  const templateStats = (opts.scheduleRuns?.stats || (task as any).scheduleStats) as Obj | undefined;
+
+  // Option B: when inspecting a recurring schedule template that has Option B child runs,
+  // always delegate run-scoped sections to the latest matching child run (never serve stale
+  // pre-migration legacy fields left on a migrated template).
+  if (isTemplate && childRuns.length && ["deliverable", "evidence", "step_output", "phases", "transcript"].includes(section)) {
+    const latestDelivered =
+      childRuns.find((r) => !r.silent && (r.delivered || Boolean(r.deliverable || r.summary || r.result))) ||
+      childRuns.find((r) => !r.silent) ||
+      childRuns[0];
+    const latestWithSteps =
+      childRuns.find((r) => Array.isArray(r.stepOutputs) && r.stepOutputs.length > 0) ||
+      latestDelivered;
+    const latestWithSession =
+      childRuns.find((r) => !r.silent && Boolean(r.workSession)) ||
+      childRuns.find((r) => Boolean(r.workSession)) ||
+      childRuns[0];
+    const targetRun =
+      section === "step_output"
+        ? latestWithSteps
+        : section === "phases" || section === "transcript"
+          ? latestWithSession
+          : latestDelivered;
+    if (targetRun) {
+      const delegated = await inspectTaskContext(store, targetRun, args, {
+        redact,
+        restrictPrivateMeta: opts.restrictPrivateMeta,
+      });
+      const runTag = `（来自定时模板 ${task.id} 的第 #${targetRun.runSeq ?? "?"} 次执行 ${targetRun.id}）`;
+      return {
+        value: {
+          ...delegated.value,
+          delegatedFromTemplate: task.id,
+          runSeq: targetRun.runSeq,
+        },
+        text: `${runTag}\n${delegated.text}`,
+      };
+    }
+  }
 
   const loadWorkData = async () => {
     if (!workSession) {
@@ -1320,10 +1366,20 @@ export async function inspectTaskContext(
   }
 
   if (section === "brief") {
-    if (!workSession) {
+    const templateBrief = isTemplate
+      ? (opts.scheduleRuns?.templateBrief || await loadTaskBrief(store, templateBriefKey(task.id)).catch(() => ({ parentSession: templateBriefKey(task.id), notes: [], phases: [], updatedAt: 0 } as TaskBrief)))
+      : undefined;
+    const sessionBrief = workSession
+      ? await loadTaskBrief(store, workSession).catch(() => ({ parentSession: workSession, notes: [], phases: [], updatedAt: 0 } as TaskBrief))
+      : undefined;
+    const brief = templateBrief?.notes.length
+      ? templateBrief
+      : sessionBrief?.notes.length
+        ? sessionBrief
+        : templateBrief || sessionBrief;
+    if (!brief) {
       return { value: { taskId: task.id, section, notes: [] }, text: `任务 ${task.id} 无关联执行会话，暂无共享账本（task_brief）。` };
     }
-    const brief = await loadTaskBrief(store, workSession).catch(() => ({ parentSession: workSession, notes: [], phases: [], updatedAt: 0 } as TaskBrief));
     if (!brief.notes.length) {
       return { value: { taskId: task.id, section, notes: [] }, text: `任务 ${task.id} 的共享账本（task_brief）为空。` };
     }
@@ -1460,6 +1516,47 @@ export async function inspectTaskContext(
       }
     }
 
+    if (!more && isTemplate) {
+      const tplBrief = opts.scheduleRuns?.templateBrief || await loadTaskBrief(store, templateBriefKey(task.id)).catch(() => undefined);
+      for (const n of tplBrief?.notes || []) {
+        if (more) break;
+        const hay = `${n.title || ""}\n${redactText(n.content, redact)}`;
+        for (const h of findSnippets(hay, needle, tokens, 3)) {
+          if (!pushHit("template_brief", `key=${n.key}`, h.snippet)) break;
+        }
+      }
+      const searchableRuns = childRuns.filter((r) => !r.silent).slice(0, 10);
+      for (const run of searchableRuns) {
+        if (more) break;
+        const runPrefix = `run#${run.runSeq ?? "?"}(${run.id})`;
+        const runBody = redactText(run.deliverable || run.summary || run.result || "", redact).trim();
+        if (runBody) {
+          for (const h of findSnippets(runBody, needle, tokens, 3)) {
+            if (!pushHit(`${runPrefix}/deliverable`, `offset=${h.index}`, h.snippet)) break;
+          }
+        }
+        const runEvidence = redactText(run.completion || "", redact).trim();
+        if (!more && runEvidence && runEvidence !== runBody) {
+          for (const h of findSnippets(runEvidence, needle, tokens, 2)) {
+            if (!pushHit(`${runPrefix}/evidence`, `offset=${h.index}`, h.snippet)) break;
+          }
+        }
+        if (!more && run.workSession) {
+          const runRows = await readRows(store, run.workSession).catch(() => [] as readonly Readonly<Message>[]);
+          for (const raw of runRows) {
+            if (more) break;
+            if (raw.runtime === "dynamic") continue;
+            if (raw.role === "tool" && SENSITIVE_TOOLS.has(raw.name || "")) continue;
+            const m = sanitizeMessageForContext(raw, redact);
+            const hay = `${m.text || ""} ${m.calls ? JSON.stringify(m.calls) : ""}`;
+            for (const h of findSnippets(hay, needle, tokens, 2)) {
+              if (!pushHit(`${runPrefix}/workSession`, `m${m.seq}(${m.role}${m.name ? `/${m.name}` : ""})`, h.snippet)) break;
+            }
+          }
+        }
+      }
+    }
+
     if (!hits.length) {
       return {
         value: { taskId: task.id, section, query: rawQuery, hits: [], moreAvailable: false },
@@ -1525,22 +1622,71 @@ export async function inspectTaskContext(
   }
 
   // section === "overview"
-  const { parentRows, brief, phases } = await loadWorkData();
-  const highlights = parentRows.length ? extractParentToolHighlights(parentRows, redact).slice(-8) : [];
+  const hasChildRuns = isTemplate && childRuns.length > 0;
+  const { parentRows, brief: sessionBrief, phases } = hasChildRuns
+    ? { parentRows: [] as readonly Readonly<Message>[], brief: { parentSession: "", notes: [], phases: [], updatedAt: 0 } as TaskBrief, phases: [] as TaskBriefPhaseEntry[] }
+    : await loadWorkData();
+  const templateBrief = isTemplate
+    ? (opts.scheduleRuns?.templateBrief || await loadTaskBrief(store, templateBriefKey(task.id)).catch(() => undefined))
+    : undefined;
+  const brief = templateBrief?.notes.length ? { ...sessionBrief, notes: templateBrief.notes } : sessionBrief;
+  const highlights = !hasChildRuns && parentRows.length ? extractParentToolHighlights(parentRows, redact).slice(-8) : [];
   const parts: string[] = [];
   const meta: string[] = [
     `状态：${task.status}${task.status === "sealed" && task.sealedFrom ? `（原状态：${task.sealedFrom}）` : ""}`,
   ];
+  if (isTemplate) {
+    meta.push(`类型：定时任务模板${task.schedule?.dueAt ? `（下次触发：${beijingDateTime(task.schedule.dueAt)}）` : ""}`);
+  } else if (task.scheduleTemplateId) {
+    meta.push(`所属定时模板：${task.scheduleTemplateId}${typeof task.runSeq === "number" ? `（第 #${task.runSeq} 次执行${task.silent ? " · 静默无异常" : ""}）` : ""}`);
+  }
   if (task.title) meta.push(`标题：${oneLine(task.title, 80, redact)}`);
   if (task.chainId) meta.push(`任务链：${task.chainId}${task.chainSeq ? ` #${task.chainSeq}` : ""}${task.chainTitle ? `（${oneLine(task.chainTitle, 60, redact)}）` : ""}`);
   if (typeof task.createdAt === "number" && task.createdAt > 0) meta.push(`创建：${beijingDateTime(task.createdAt)}`);
   if (typeof task.finishedAt === "number" && task.finishedAt > 0) meta.push(`完成：${beijingDateTime(task.finishedAt)}`);
   parts.push(`## 任务 ${task.id} 完整只读视图\n${meta.join(" | ")}\n**原任务目标**：${safeText(task.text, 1000, redact)}`);
 
-  if (rawSummary && rawSummary !== primaryDeliverable) {
+  if (isTemplate) {
+    const infoLines: string[] = [];
+    if (task.schedule?.request) infoLines.push(`定时规则：${oneLine(task.schedule.request, 200, redact)}`);
+    if (templateStats) {
+      infoLines.push(
+        `累计执行：${Number(templateStats.totalRuns || 0)} 次（交付 ${Number(templateStats.deliveredRuns || 0)} / 静默 ${Number(templateStats.silentRuns || 0)} / 失败 ${Number(templateStats.failedRuns || 0)}）` +
+          (templateStats.activeRunId ? `；当前活跃执行：${templateStats.activeRunId} (${templateStats.activeRunStatus || "running"})` : ""),
+      );
+    }
+    if (Array.isArray((task as any).scheduleSupplements) && (task as any).scheduleSupplements.length) {
+      infoLines.push(`长期补充要求：\n${((task as any).scheduleSupplements as string[]).map((s, i) => `${i + 1}. ${oneLine(s, 300, redact)}`).join("\n")}`);
+    }
+    if (infoLines.length) parts.push(`### 定时模板概览\n${infoLines.join("\n")}`);
+    if (childRuns.length) {
+      const notable = childRuns.filter((r) => !r.silent).slice(0, 8);
+      const shownRuns = notable.length ? notable : childRuns.slice(0, 5);
+      const runLines = shownRuns.map((r) => {
+        const when = beijingDateTime(r.finishedAt || r.scheduleFiredAt || r.createdAt || 0);
+        const excerpt = oneLine(r.summary || r.result || r.error || (r.silent ? "静默无异常" : ""), 140, redact);
+        return `- #${r.runSeq ?? "?"} ${r.id} [${r.status}${r.silent ? "/静默" : ""}] ${when}${excerpt ? `：${excerpt}` : ""}`;
+      });
+      parts.push(`### 近期执行记录（调 employee_task_inspect(taskId="<runId>") 查看某次执行完整详情）\n${runLines.join("\n")}`);
+      const latestDelivered = childRuns.find((r) => !r.silent && (r.delivered || Boolean(r.deliverable || r.summary || r.result)));
+      if (latestDelivered) {
+        const body = redactText(latestDelivered.deliverable || latestDelivered.result || latestDelivered.summary || "", redact).trim();
+        if (body) {
+          const clipped = body.length > INSPECT_OVERVIEW_DELIVERABLE_CHARS;
+          const shown = clipped ? body.slice(0, INSPECT_OVERVIEW_DELIVERABLE_CHARS) : body;
+          parts.push(
+            `### 最近一次交付正文（#${latestDelivered.runSeq ?? "?"} ${latestDelivered.id}${clipped ? `，共 ${body.length} 字，显示前 ${shown.length} 字` : `，共 ${body.length} 字`}）\n${shown}` +
+              (clipped ? `\n[如需续读后文，调 employee_task_inspect(taskId="${latestDelivered.id}", section="deliverable", offset=${shown.length})]` : ""),
+          );
+        }
+      }
+    }
+  }
+
+  if (!hasChildRuns && rawSummary && rawSummary !== primaryDeliverable) {
     parts.push(`### 交付摘要\n${rawSummary}`);
   }
-  if (primaryDeliverable) {
+  if (!hasChildRuns && primaryDeliverable) {
     const clipped = primaryDeliverable.length > INSPECT_OVERVIEW_DELIVERABLE_CHARS;
     const shown = clipped ? primaryDeliverable.slice(0, INSPECT_OVERVIEW_DELIVERABLE_CHARS) : primaryDeliverable;
     parts.push(
@@ -1548,7 +1694,7 @@ export async function inspectTaskContext(
         (clipped ? `\n[如需续读后文，调 employee_task_inspect(taskId="${task.id}", section="deliverable", offset=${shown.length})]` : ""),
     );
   }
-  if (primaryEvidence && primaryEvidence !== primaryDeliverable) {
+  if (!hasChildRuns && primaryEvidence && primaryEvidence !== primaryDeliverable) {
     const clipped = primaryEvidence.length > INSPECT_OVERVIEW_EVIDENCE_CHARS;
     const shown = clipped ? primaryEvidence.slice(0, INSPECT_OVERVIEW_EVIDENCE_CHARS) : primaryEvidence;
     parts.push(
@@ -1556,7 +1702,7 @@ export async function inspectTaskContext(
         (clipped ? `\n[如需完整验证证据，调 employee_task_inspect(taskId="${task.id}", section="evidence")]` : ""),
     );
   }
-  if (task.deliverableFiles?.length || task.preview) {
+  if (!hasChildRuns && (task.deliverableFiles?.length || task.preview)) {
     const items: string[] = [];
     if (task.preview?.url) items.push(`- 网页预览：${task.preview.title || "预览"} (${task.preview.url})`);
     for (const f of task.deliverableFiles || []) {
@@ -1564,7 +1710,7 @@ export async function inspectTaskContext(
     }
     parts.push(`### 附件与预览\n${items.join("\n")}`);
   }
-  if (stepOutputs.length) {
+  if (!hasChildRuns && stepOutputs.length) {
     const totalStepChars = stepOutputs.reduce((sum, o) => sum + String(o?.text || "").length, 0);
     if (totalStepChars > 0 && totalStepChars <= 2200 && primaryDeliverable.length <= 1500) {
       const inline = stepOutputs.map((o) => `#### 步骤 #${o?.step ?? "?"} ${oneLine(o?.label || "", 100, redact)}\n${redactText(o?.text || "", redact).trim()}`);
@@ -1574,7 +1720,7 @@ export async function inspectTaskContext(
       parts.push(`### 步骤产物目录（调 section="step_output" 读全文）\n${idx.join("\n")}`);
     }
   }
-  if (Array.isArray(task.plan) && task.plan.length) {
+  if (!hasChildRuns && Array.isArray(task.plan) && task.plan.length) {
     const planLines = (task.plan as Obj[]).slice(0, 15).map((st, i) => `${i + 1}. [${st.status}] ${oneLine(st.content, 120, redact)}`);
     parts.push(`### 执行计划\n${planLines.join("\n")}`);
   }
@@ -1607,6 +1753,8 @@ export async function inspectTaskContext(
       taskId: task.id,
       status: task.status,
       title: task.title,
+      ...(isTemplate ? { isScheduleTemplate: true, ...(templateStats ? { scheduleStats: templateStats } : {}) } : {}),
+      ...(task.scheduleTemplateId ? { scheduleTemplateId: task.scheduleTemplateId, runSeq: task.runSeq, ...(task.silent ? { silent: true } : {}) } : {}),
       ...(opts.restrictPrivateMeta ? {} : { workSession: workSession || undefined }),
       deliverableChars: primaryDeliverable.length,
       evidenceChars: primaryEvidence.length,

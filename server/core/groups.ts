@@ -660,7 +660,12 @@ export class Groups {
       (task.group?.requester.kind === "user" && task.group.requester.id === viewer.id));
   }
   private taskView(task: Task, mine: boolean, canControl: boolean): Obj & { canControl: boolean } {
-    const shared = ["id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist", "partialDelivery", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles", "preview", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle"];
+    const shared = [
+      "id", "title", "text", "status", "createdAt", "finishedAt", "queueReason", "approval", "waiting", "waitingAssist",
+      "partialDelivery", "progress", "plan", "result", "completion", "summary", "checkpoint", "error", "deliverableFiles",
+      "preview", "chainId", "parentId", "edgeKind", "retryOf", "chainSeq", "branchLabel", "chainTitle",
+      "scheduleTemplateId", "runSeq", "silent", "delivered", "scheduleFiredAt", "templateTitle", "scheduleStats",
+    ];
     return {
       ...(mine ? task : Object.fromEntries(shared.filter((key) => key in task).map((key) => [key, task[key]]))),
       ...(!mine && task.stepOutputs ? { stepOutputs: task.stepOutputs.map(({ step, label, text, files, preview, at }: Obj) => ({ step, label, text, files, ...(preview ? { preview } : {}), at })) } : {}),
@@ -715,7 +720,7 @@ export class Groups {
       const mine = person.ownerId === viewer.id;
       const all = (tasksByEmployee.get(person.id) || [])
         .sort((a, b) => rank(a.status) - rank(b.status) || (b.finishedAt || b.createdAt || 0) - (a.finishedAt || a.createdAt || 0));
-      const open = all.filter((t) => !ended(t.status)), done = all.filter((t) => ended(t.status));
+      const open = all.filter((t) => !ended(t.status)), done = all.filter((t) => ended(t.status) && !t.scheduleTemplateId);
       const keptDone = done.slice(0, GROUP_TASKS_ENDED);
       const keptSet = new Set([...open, ...keptDone]);
       const activeChains = new Set([...keptSet].map((t) => t.chainId).filter(Boolean));
@@ -730,7 +735,7 @@ export class Groups {
     viewer: Viewer,
     groupId: string,
     query: string,
-    options: { status?: TaskSearchStatusFilter; memberId?: string; limit?: number } = {},
+    options: { status?: TaskSearchStatusFilter; memberId?: string; limit?: number; includeSilent?: boolean } = {},
   ) {
     const group = await this.mine(viewer, groupId);
     const [people, groupTaskRows] = await Promise.all([
@@ -759,6 +764,7 @@ export class Groups {
       status: options.status,
       memberId: options.memberId,
       limit: Math.min(Math.max(1, options.limit || 50), 100),
+      includeSilent: options.includeSilent === true,
     });
     return {
       total: entries.length,

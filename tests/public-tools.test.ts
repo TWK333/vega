@@ -260,7 +260,7 @@ test("dispatch and status descriptions steer away from copied tool names and red
   assert.match(create.description, /不必先查重/);
   assert.match((create.parameters as any).properties.dedupeKey.description, /重做已完成的事时用新 key/);
   assert.match(status.description, /自动去重/);
-  assert.deepEqual(Object.keys((status.parameters as any).properties), ["taskId", "dedupeKey", "status", "memoryQuery"]);
+  assert.deepEqual(Object.keys((status.parameters as any).properties), ["taskId", "templateId", "includeSilent", "dedupeKey", "status", "memoryQuery"]);
 });
 
 test("memory prompt: tool-list gate and owner remember-now rule", async () => {
@@ -324,4 +324,16 @@ test("memory_propose uses MEMORY_CLAIM_MAX=300, vault_get exposes delivery='file
   assert.match(taskByName.task_wait.description, /定时重复任务.*直接结束本轮/);
   const reviewDesc = (taskByName.task_complete.parameters as any).properties.outlineReview.description;
   assert.match(reviewDesc, /二选一填写 changedStep 或 requirement/);
+
+  // Option B: recurring template vs child run schemas
+  assert.deepEqual(
+    map("employee_status", { templateId: "tpl-1", includeSilent: true }, chat).args,
+    { action: "list", templateId: "tpl-1", includeSilent: true },
+  );
+  const chatByName = Object.fromEntries(employeeTools(chat).map((t) => [t.name, t]));
+  assert.match(chatByName.employee_status.description, /templateId/);
+  assert.match(chatByName.employee_task_inspect.description, /定时模板/);
+  assert.match(chatByName.employee_task_create.description, /定时模板/);
+  assert.match(chatByName.employee_task_manage.description, /对定时模板调用/);
+  assert.match(taskByName.task_reschedule.description, /不改动模板周期/);
 });

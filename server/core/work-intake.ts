@@ -302,14 +302,35 @@ export function planIntake(tasks: IntakeView[], event: WorkEvent, now: number): 
   };
 }
 
-export function scheduleDigest(tasks: { id: string; status: string; text?: string; schedule?: ExplicitSchedule }[]) {
-  const open = tasks.filter((task) => task.schedule && !ENDED.has(task.status));
+export function scheduleDigest(
+  tasks: {
+    id: string;
+    status: string;
+    text?: string;
+    schedule?: ExplicitSchedule;
+    scheduleTemplateId?: string;
+    scheduleStats?: {
+      totalRuns?: number;
+      deliveredRuns?: number;
+      activeRunId?: string;
+      activeRunStatus?: string;
+      latestRunId?: string;
+      latestRunStatus?: string;
+      latestRunSummary?: string;
+    };
+  }[],
+) {
+  const open = tasks.filter((task) => task.schedule && !task.scheduleTemplateId && !ENDED.has(task.status));
   if (!open.length) return "";
   const rows = open.map((task) => ({
     id: task.id,
     text: task.text,
     dueAt: task.schedule!.dueAt,
     repeat: task.schedule!.repeat || null,
+    ...(task.schedule?.repeat ? { isScheduleTemplate: true } : {}),
+    ...(task.scheduleStats?.totalRuns ? { totalRuns: task.scheduleStats.totalRuns, deliveredRuns: task.scheduleStats.deliveredRuns || 0 } : {}),
+    ...(task.scheduleStats?.activeRunId ? { activeRunId: task.scheduleStats.activeRunId, activeRunStatus: task.scheduleStats.activeRunStatus } : {}),
+    ...(task.scheduleStats?.latestRunSummary ? { latestRunSummary: task.scheduleStats.latestRunSummary } : {}),
   }));
-  return `\n[用户点名的定时] ${JSON.stringify(rows)}\n到点只续做上面同一条任务，做用户点名的那一件。不要新建职责或章程，不要另开相同任务，也不要用定时去扫描仓库、issue 或空闲时找活。\n`;
+  return `\n[用户点名的定时] ${JSON.stringify(rows)}\n周期定时模板到点由系统自动创建独立的单次执行子任务（全新上下文，共享工作目录与模板长期补充）；一次性定时到点执行原任务。不要新建职责或章程，不要另开相同定时，也不要用定时去扫描仓库、issue 或空闲时找活；修改长期规则、补充分支说明或停止定时请针对定时模板ID操作，查看某次具体执行报告用子任务ID。\n`;
 }

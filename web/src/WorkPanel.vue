@@ -3,7 +3,22 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import TaskDetail from "./TaskDetail.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
-import { taskLabel, taskTone, planProgress, shortTime, isEnded, needsAttention } from "./task-status";
+import { formatRepeatLabel } from "../../shared/schedule-calendar";
+import {
+  formatScheduleStatsSummary,
+  isEnded,
+  isRunningTask,
+  isScheduleRun,
+  isScheduleTemplate,
+  needsAttention,
+  planProgress,
+  scheduleTemplateStatusLabel,
+  scheduleTemplateStatusTone,
+  shortTime,
+  taskLabel,
+  taskTone,
+} from "./task-status";
+import { buildScheduleAwareGroups } from "./schedule-runs";
 import { taskDisplayTitle } from "./conversation.js";
 import { chainEdgeLabel, chainTasks, groupTasksByChain } from "../../shared/task-chain";
 import { defaultQuickActions, defaultSettingsLabel } from "../../shared/task-assist";
@@ -17,6 +32,7 @@ const props = defineProps({
   api: Function,
   csrf: String,
   readonly: Boolean,
+  canManageSchedule: Boolean,
   act: Function,
   clients: { type: Array, default: () => [] },
   handoff: Function,
@@ -24,9 +40,10 @@ const props = defineProps({
   overlay: Boolean,
   canOpenBrowser: Boolean,
 });
-const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings"]);
+const emit = defineEmits(["open", "all", "close", "inspect", "quote-task", "open-browser", "open-settings", "edit-schedule", "schedule-changed"]);
 const panelEl = ref(null);
-const answers = ref({}), busy = ref(""), filter = ref("all"), selectedId = ref(""), initialTaskView = ref("detail"), toggledChains = ref(new Map()), searchOpen = ref(false);
+const answers = ref({}), busy = ref(""), filter = ref("all"), selectedId = ref(""), fetchedSelected = ref(null), loadingSelected = ref(false), initialTaskView = ref("detail"), toggledChains = ref(new Map()), searchOpen = ref(false);
+let fetchSelectedSeq = 0;
 const openTasks = computed(() => [...props.attention, ...props.running, ...props.waiting]);
 const fullAllTasks = computed(() => [...openTasks.value, ...props.history]);
 const searchEntries = computed(() => fullAllTasks.value.map((task) => ({ task })));
@@ -44,8 +61,21 @@ const visibleTasks = computed(() =>
     : filter.value === "ended" ? selectedHistory.value
     : [...openTasks.value, ...selectedHistory.value],
 );
-const grouped = computed(() => groupTasksByChain(visibleTasks.value, fullAllTasks.value));
-const selected = computed(() => selectedId.value ? fullAllTasks.value.find((task) => task.id === selectedId.value) || null : null);
+const grouped = computed(() => {
+  const hasSchedule = visibleTasks.value.some((t) => isScheduleTemplate(t) || isScheduleRun(t));
+  if (!hasSchedule) return groupTasksByChain(visibleTasks.value, fullAllTasks.value);
+  return buildScheduleAwareGroups(visibleTasks.value, fullAllTasks.value, { keepAttentionChildSingle: true });
+});
+const selected = computed(() => {
+  if (!selectedId.value) return null;
+  const local = fullAllTasks.value.find((task) => task.id === selectedId.value);
+  if (local) return local;
+  return fetchedSelected.value?.id === selectedId.value ? fetchedSelected.value : null;
+});
+const selectedActiveScheduleRun = computed(() => {
+  if (!selected.value || !isScheduleTemplate(selected.value)) return null;
+  return fullAllTasks.value.find((t) => isScheduleRun(t) && t.scheduleTemplateId === selected.value.id && !isEnded(t.status)) || null;
+});
 const selectedChainTasks = computed(() => selected.value?.chainId ? chainTasks(fullAllTasks.value, selected.value.chainId) : []);
 const emptyText = computed(() =>
   filter.value === "active" ? "当前没有进行中的任务。"
@@ -73,6 +103,30 @@ function taskMeta(task) {
 function selectTask(taskId, view = "detail") {
   initialTaskView.value = view;
   selectedId.value = taskId || "";
+  if (!taskId) {
+    if (typeof fetchSelectedSeq === "number") fetchSelectedSeq++;
+    if (typeof fetchedSelected !== "undefined") fetchedSelected.value = null;
+    if (typeof loadingSelected !== "undefined") loadingSelected.value = false;
+    return;
+  }
+  if (typeof fullAllTasks !== "undefined" && !fullAllTasks.value.some((t) => t.id === taskId) && props.api && props.employeeId) {
+    const seq = ++fetchSelectedSeq;
+    loadingSelected.value = true;
+    void props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/${encodeURIComponent(taskId)}`)
+      .then((task) => {
+        if (seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
+        fetchedSelected.value = task || null;
+        if (!task) selectedId.value = "";
+      })
+      .catch(() => {
+        if (seq !== fetchSelectedSeq || selectedId.value !== taskId) return;
+        fetchedSelected.value = null;
+        selectedId.value = "";
+      })
+      .finally(() => {
+        if (seq === fetchSelectedSeq) loadingSelected.value = false;
+      });
+  }
 }
 function exitDetail() {
   selectTask("");
@@ -86,6 +140,10 @@ function handleHeaderClose() {
 }
 function showAllTasks() {
   emit("all", filter.value === "ended" ? "history" : filter.value === "all" ? "" : filter.value);
+}
+function onDetailScheduleChanged(payload) {
+  if (payload?.action === "delete" && selectedId.value === payload.taskId) exitDetail();
+  emit("schedule-changed", payload);
 }
 async function run(task, action, replyText) {
   if (busy.value) return;
@@ -123,9 +181,10 @@ function brief(text, max = 72) {
   const value = String(text || "").replace(/\s+/g, " ").trim();
   return value.length > max ? value.slice(0, max - 1) + "…" : value;
 }
-async function searchRemote(q, status) {
+async function searchRemote(q, status, _memberId, includeSilent) {
   if (!props.api || !props.employeeId) return null;
   const params = new URLSearchParams({ q, status: status || "all" });
+  if (includeSilent) params.set("includeSilent", "1");
   return await props.api(`/employees/${encodeURIComponent(props.employeeId)}/tasks/search?${params.toString()}`);
 }
 function selectFromSearch(hit) {
@@ -178,7 +237,7 @@ function onGlobalKeydown(event) {
     }
   }
 }
-watch(selected, (task) => { if (selectedId.value && !task) exitDetail(); });
+watch(selected, (task) => { if (selectedId.value && !task && !loadingSelected.value) exitDetail(); });
 watch(() => props.employeeId, () => { exitDetail(); filter.value = "all"; toggledChains.value = new Map(); searchOpen.value = false; });
 onMounted(() => { window.addEventListener("keydown", onGlobalKeydown); });
 onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); });
@@ -201,12 +260,14 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
       <TaskDetail
         :key="selected.id"
         :task="selected"
+        :active-schedule-run="selectedActiveScheduleRun"
         :chain-tasks="selectedChainTasks"
         :employee-id="employeeId"
         :api="api"
         :csrf="csrf"
         :initial-view="initialTaskView"
         :readonly="readonly"
+        :can-manage-schedule="canManageSchedule"
         :act="(action, answer) => act(selected, action, answer)"
         :clients="clients"
         :handoff="handoff ? (clientId) => handoff(selected, clientId) : undefined"
@@ -217,6 +278,8 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
         @quote-task="emit('quote-task', $event)"
         @open-browser="emit('open-browser', $event)"
         @open-settings="emit('open-settings', $event)"
+        @edit-schedule="emit('edit-schedule', $event)"
+        @schedule-changed="onDetailScheduleChanged"
       />
     </div>
     <div v-else class="panel-scroll">
@@ -229,11 +292,11 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
       </div>
       <p v-if="!grouped.length" class="panel-empty"><Icon v-if="filter === 'all'" name="check" :size="16" />{{ emptyText }}</p>
       <div v-else class="task-grid">
-        <template v-for="group in grouped" :key="group.kind === 'single' ? group.task.id : group.chainId">
+        <template v-for="group in grouped" :key="group.kind === 'single' ? group.task.id : group.kind === 'schedule' ? 'sch:' + group.templateId : group.chainId">
           <article v-if="group.kind === 'single' && needsAttention(group.task.status)" class="attention-card" :data-task-id="group.task.id" :aria-busy="busy === group.task.id">
             <span class="task-row-head">
-              <span class="task-state warn"><i class="state-dot" aria-hidden="true"></i>{{ taskLabel(group.task.status) }}</span>
-              <time>{{ shortTime(group.task.createdAt) }}</time>
+              <span class="task-state warn"><i class="state-dot" aria-hidden="true"></i>{{ taskLabel(group.task.status) }}<template v-if="isScheduleRun(group.task)"> · 定时 #{{ group.task.runSeq || '?' }}</template></span>
+              <time>{{ shortTime(group.task.scheduleFiredAt || group.task.createdAt) }}</time>
             </span>
             <button type="button" class="task-title" :title="group.task.text" @click="selectTask(group.task.id)">{{ brief(taskDisplayTitle(group.task)) }}</button>
             <p class="attention-text" :title="group.task.status === 'approval' ? group.task.approval : group.task.waiting"><strong>{{ group.task.status === 'approval' ? '需要确认' : '需要补充' }}：</strong>{{ brief(group.task.status === 'approval' ? group.task.approval : group.task.waiting, 96) }}</p>
@@ -270,6 +333,25 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
             </span>
             <span v-if="!isEnded(group.task.status) && planProgress(group.task.plan)" class="mini-progress" :title="`计划 ${planProgress(group.task.plan).done}/${planProgress(group.task.plan).total}`"><span :style="{ width: planProgress(group.task.plan).percent + '%' }"></span></span>
           </button>
+          <div v-else-if="group.kind === 'schedule'" class="panel-schedule-card" :class="[scheduleTemplateStatusTone(group.template, group.activeRun), { paused: group.template.status === 'stopped' }]" :data-task-id="group.template.id">
+            <button type="button" class="panel-schedule-head" :title="group.template.text" @click="selectTask(group.template.id)">
+              <span class="task-row-head">
+                <span class="task-state"><i :class="['state-dot', scheduleTemplateStatusTone(group.template, group.activeRun)]" aria-hidden="true"></i>{{ scheduleTemplateStatusLabel(group.template, group.activeRun) }}</span>
+                <span class="panel-repeat-tag"><Icon name="repeat" :size="10" />{{ formatRepeatLabel(group.template.schedule?.repeat) }}</span>
+              </span>
+              <strong>{{ taskDisplayTitle(group.template) }}</strong>
+              <span class="task-row-foot">
+                <span class="task-row-meta">{{ group.template.status === 'deferred' && group.template.schedule?.dueAt ? `下次 ${shortTime(group.template.schedule.dueAt)}` : formatScheduleStatsSummary(group.stats) }}</span>
+                <span v-if="group.stats?.totalRuns" class="task-step-count">{{ group.stats.totalRuns }} 次</span>
+              </span>
+            </button>
+            <button v-if="group.activeRun" type="button" class="panel-schedule-active" :data-task-id="group.activeRun.id" @click="selectTask(group.activeRun.id)">
+              <span :class="['state-dot', taskTone(group.activeRun.status)]" aria-hidden="true"></span>
+              <span>#{{ group.activeRun.runSeq || '?' }} {{ taskLabel(group.activeRun.status) }}</span>
+              <span class="truncate">{{ group.activeRun.progress?.at(-1)?.text || '查看本次运行' }}</span>
+              <Icon name="right" :size="12" />
+            </button>
+          </div>
           <div v-else class="group-chain-card" :class="{ attention: group.hasAttention }">
             <button type="button" class="group-chain-head" :aria-expanded="isExpanded(group)" @click="toggleChain(group.chainId, isExpanded(group))">
               <span class="chain-head-title">
@@ -378,6 +460,18 @@ onBeforeUnmount(() => { window.removeEventListener("keydown", onGlobalKeydown); 
 .panel-empty { display: flex; align-items: center; gap: 8px; padding: 8px 4px; color: var(--muted); font-size: 12px; line-height: 1.55; }
 .panel-empty .icon-svg { color: var(--ok); }
 .panel-empty .link { font-size: 12px; }
+.panel-schedule-card { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); overflow: hidden; transition: border-color .14s, box-shadow .14s; }
+.panel-schedule-card:hover { border-color: var(--accent); box-shadow: var(--sh-sm); }
+.panel-schedule-card.info { border-left: 3px solid var(--accent); }
+.panel-schedule-card.warn { border-left: 3px solid var(--warn); }
+.panel-schedule-card.paused { background: color-mix(in srgb, var(--surface) 76%, var(--bg)); }
+.panel-schedule-head { display: flex; flex-direction: column; align-items: stretch; gap: 5px; width: 100%; height: auto; padding: 10px 11px; border: 0; border-radius: 0; background: transparent; font-weight: 400; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.panel-schedule-head:hover:not(:disabled) { background: transparent; }
+.panel-schedule-head strong { display: -webkit-box; overflow: hidden; color: var(--text); font-size: 12.5px; font-weight: 500; line-height: 1.45; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.panel-repeat-tag { display: inline-flex; align-items: center; gap: 3px; max-width: 64%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 10.5px; font-weight: 500; }
+.panel-schedule-active { display: flex; align-items: center; gap: 5px; width: 100%; height: auto; min-height: 28px; padding: 4px 10px; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: var(--surface-2); color: var(--text-2); font-size: 11px; font-weight: 500; text-align: left; }
+.panel-schedule-active:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
+.panel-schedule-active > .icon-svg { margin-left: auto; flex: none; color: var(--faint); }
 .group-chain-card { grid-column: 1 / -1; border: 1px solid var(--border); border-radius: var(--r-lg, 10px); background: var(--surface); overflow: hidden; }
 .group-chain-card.attention { border-color: var(--warn-border, var(--border)); }
 .group-chain-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; height: auto; padding: 8px 10px; border: 0; border-radius: 0; background: var(--surface-2); text-align: left; white-space: normal; }

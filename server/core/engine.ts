@@ -64,7 +64,7 @@ import { mcpSessionKey, Tools, type Outcome } from "./tools";
 import { Context, estimate, ACP_GUIDE, sinceNewSession } from "./context";
 import { APPUSE_TOOLS } from "./appuse-tools";
 import { DesktopObservations } from "./desktop-observations";
-import { Employee, formatMemoriesForPrompt, ended, taskSummary, canChainFrom, type EmployeeRuntime, type Task } from "./employee";
+import { Employee, formatMemoriesForPrompt, ended, isScheduleTemplate, taskSummary, canChainFrom, type EmployeeRuntime, type Task } from "./employee";
 import { isAutoCleanableUnverified, memoryScore, migrateMemories, pruneMemories, recallMemories, type MemoryRecord, type MemoryScene } from "./memory";
 import { MEMORY_AUDIT_BATCH_SIZE, MemoryAuditor, type MemoryAuditEmployeeSnapshot } from "./memory-audit";
 import { sortChainTasks } from "../../shared/task-chain";
@@ -2656,14 +2656,15 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             const focusedTask = topicTask ?? (focusedTaskId ? (matchScope?.find((task) => task.id === focusedTaskId) ?? (!groupId ? await worker!.findTask(focusedTaskId) : undefined)) : undefined);
             const focusedChainable = !!focusedTask && canChainFrom(focusedTask);
             const matchText = groupId ? groupMessage?.text || "" : [latestChat?.text, latestChat?.quote?.text].filter(Boolean).join("\n");
-            matched = matchScope && latestChat && !focusedTaskId && !topicTaskId && !explicitRefs.length ? relatedTasks(matchScope, matchText) : [];
-            const scopedTasks = matchScope || [];
+            const visibleScope = matchScope?.filter((task) => !(task.scheduleTemplateId && task.silent && ended(task.status)));
+            matched = visibleScope && latestChat && !focusedTaskId && !topicTaskId && !explicitRefs.length ? relatedTasks(visibleScope, matchText) : [];
+            const scopedTasks = visibleScope || [];
             const activeTasks = !session.phaseRole && employee && !session.taskId
               ? scopedTasks.filter((task) => !ended(task.status)).slice(-20).map(taskSummary)
               : [];
             const recentDone = !session.phaseRole && employee && !session.taskId
               ? [...scopedTasks]
-                  .filter((task) => task.status === "done" && canChainFrom(task))
+                  .filter((task) => task.status === "done" && !task.silent && canChainFrom(task))
                   .sort((a, b) => (a.finishedAt || a.createdAt || 0) - (b.finishedAt || b.createdAt || 0))
                   .slice(-5)
                   .map(taskSummary)
@@ -2693,8 +2694,8 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 recentDeliveryId = hit?.tasks?.[0]?.id;
               }
               if (recentDeliveryId) {
-                const candidate = scopedTasks.find((t) => t.id === recentDeliveryId);
-                if (candidate?.status === "done") recentDeliveredDone = candidate;
+                const candidate = scopedTasks.find((t) => t.id === recentDeliveryId) ?? (!groupId ? await worker?.findTask(recentDeliveryId) : undefined);
+                if (candidate?.status === "done" && !candidate.silent) recentDeliveredDone = candidate;
               }
             }
             if (
@@ -2757,7 +2758,23 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             const multiRefTasks = explicitRefs.length > 1
               ? `\n[本次显式引用的多个任务] ${JSON.stringify(explicitRefs.map((ref) => { const found = matchScope?.find((t) => t.id === ref.id); return found ? { ...taskSummary(found), ...(ref.intent ? { intent: ref.intent } : {}) } : { id: ref.id, title: ref.title, status: ref.status || "unavailable", ...(ref.intent ? { intent: ref.intent } : {}) }; }))}\n用户显式引用了以上任务；先结合问题判断意图，禁止对 done/cancelled/sealed 任务调用 resume；若用户只是对比、汇总或追问这些任务的结果，先调用 employee_task_inspect 只读查阅后直接作答，不要新建任务；确需新修改或延伸执行时，接续已完成任务用 follow_up，重做已取消或取消后封存的任务用 relation="retry" 在原任务链内新建分支。\n`
               : "";
-            const taskIndex = employeeState ? "\n当前任务索引（内容已节选；完整交付物、步骤产物、共享账本和执行过程用 employee_task_inspect(taskId=...) 只读查看，总览/状态用 employee_status）：" + JSON.stringify(scopedTasks.slice(-30).map((task) => ({ id: task.id, text: [...task.text].slice(0, 120).join(""), status: task.status, ...(task.status === "sealed" && task.sealedFrom ? { sealedFrom: task.sealedFrom } : {}), ...(task.chainId ? { chainId: task.chainId, chainSeq: task.chainSeq } : {}), ...(task.chainTitle ? { chainTitle: task.chainTitle } : {}), ...(task.parentId ? { parentId: task.parentId } : {}), ...(task.key ? { dedupeKey: task.key } : {}) }))) : "";
+            const taskIndex = employeeState
+              ? "\n当前任务索引（内容已节选；完整交付物、步骤产物、共享账本和执行过程用 employee_task_inspect(taskId=...) 只读查看，总览/状态用 employee_status）：" +
+                JSON.stringify(
+                  scopedTasks.slice(-30).map((task) => ({
+                    id: task.id,
+                    text: [...task.text].slice(0, 120).join(""),
+                    status: task.status,
+                    ...(task.status === "sealed" && task.sealedFrom ? { sealedFrom: task.sealedFrom } : {}),
+                    ...(isScheduleTemplate(task) ? { isScheduleTemplate: true, ...(task.scheduleStats?.activeRunId ? { activeRunId: task.scheduleStats.activeRunId } : {}) } : {}),
+                    ...(task.scheduleTemplateId ? { scheduleTemplateId: task.scheduleTemplateId, runSeq: task.runSeq } : {}),
+                    ...(task.chainId ? { chainId: task.chainId, chainSeq: task.chainSeq } : {}),
+                    ...(task.chainTitle ? { chainTitle: task.chainTitle } : {}),
+                    ...(task.parentId ? { parentId: task.parentId } : {}),
+                    ...(task.key ? { dedupeKey: task.key } : {}),
+                  })),
+                )
+              : "";
             const focusedChainList = focusedTask?.chainId && matchScope
               ? sortChainTasks(matchScope.filter((t) => t.chainId === focusedTask.chainId))
               : [];
@@ -2776,7 +2793,12 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
             };
             let focusedGuidance = "";
             if (focusedTask) {
-              if (focusedTask.status === "done") focusedGuidance = `该任务已完成并冻结，严禁调用 resume。若用户只是在追问结果细节、原因、改动内容或要求对已有产物做解释/总结/改写/提炼（即使引用标签带有 follow_up 亦以用户实际问题为准），请先依据下方交付内容或调用 employee_task_inspect(taskId="${focusedTask.id}") 只读查阅后直接回答，不要新建任务；仅当用户明确要求在此基础上做新的修改、补充执行、重新查证新现场或产出新交付物时，才调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="follow_up") 在任务链下新建后续任务${focusedChainable ? "" : "（若为职责任务则不可建链）"}。`;
+              if (isScheduleTemplate(focusedTask)) {
+                focusedGuidance = focusedTask.status === "stopped"
+                  ? `该任务是已暂停的周期定时模板（status=stopped）；查看其历史运行统计/共享简报/最近交付用 employee_task_inspect(taskId="${focusedTask.id}")，恢复或补充长期规则用 employee_task_manage(resume)（会重新排期并对后续每次触发生效）。`
+                  : `该任务是周期定时模板（status=${focusedTask.status}，每次到点自动派生独立的单次执行子任务，共享工作目录与长期补充）。查看模板状态、共享简报与最近交付用 employee_task_inspect(taskId="${focusedTask.id}")；调整长期规则/补充说明用 employee_task_manage(resume)（写入模板并同步给当前活跃子任务）；暂停整个定时（含停止当前运行中的子任务）用 employee_task_manage(stop)。`;
+              }
+              else if (focusedTask.status === "done") focusedGuidance = `该任务已完成并冻结，严禁调用 resume。若用户只是在追问结果细节、原因、改动内容或要求对已有产物做解释/总结/改写/提炼（即使引用标签带有 follow_up 亦以用户实际问题为准），请先依据下方交付内容或调用 employee_task_inspect(taskId="${focusedTask.id}") 只读查阅后直接回答，不要新建任务；仅当用户明确要求在此基础上做新的修改、补充执行、重新查证新现场或产出新交付物时，才调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="follow_up") 在任务链下新建后续任务${focusedChainable ? "" : "（若为职责任务则不可建链）"}。`;
               else if (focusedTask.status === "cancelled") focusedGuidance = `该任务已取消，不可原地 resume；若用户要求重新做，调用 employee_task_create(parentTaskId="${focusedTask.id}", relation="retry") 在任务链下开分支重做。`;
               else if (focusedTask.status === "sealed") {
                 const ancestor = findNearestNonSealedAncestor(focusedTask);
@@ -2792,6 +2814,9 @@ Apply the same rules when merging earlier summaries: retain reasons, rejections 
                 ? `该任务正在等待部分交付确认（status=approval）：如用户要批准接受当前成果，请引导用户在界面审批卡上点击批准；如用户补充了新前提或材料要求继续原任务，可调用 employee_task_manage(resume) 取消部分交付并原地续做（不会跳过未完成步骤）。`
                 : `该任务正在等待用户显式操作审批（status=approval），严禁调用 employee_task_manage(resume) 或 answer 绕过审批；请引导用户在界面审批卡上点击批准/拒绝，或在用户明确要求另起新任务时调用 employee_task_create。`;
               else focusedGuidance = `该任务尚未完结，需要调整或补充时优先用 employee_task_manage(resume) 原地处理；纯粹询问状态或追问已有结果时不自动执行。`;
+              if (focusedTask.scheduleTemplateId) {
+                focusedGuidance += `（注：该任务是周期定时模板 ${focusedTask.scheduleTemplateId} 的第 #${focusedTask.runSeq || 1} 次独立执行；针对它的 stop/resume 仅作用于本次执行，若用户要暂停或长期修改整个周期定时，请操作模板任务 ${focusedTask.scheduleTemplateId}。）`;
+              }
             }
             const focusedChainNodes = focusedChainList.slice(-8).map((t) => ({
               id: t.id,

@@ -828,4 +828,23 @@ test("taintMemoriesByTask, corroborateRecalledMemories, and penalizeRecalledMemo
   const f2 = penalizeRecalledMemories(memories, [flaky.memory.id], "failure", t0 + 8000);
   assert.deepEqual(f2.demotedIds, [flaky.memory.id]);
   assert.equal(flaky.memory.status, "draft");
+
+  // Option B recurring child runs: silent runs never corroborate, and repeated runs under one template
+  // deduplicate via corroborationKey so one recurring schedule cannot self-corroborate in 3 hours.
+  const patrol = proposeMemory(memories, { claim: "告警巡检优先读取 cls-rules.md", kind: "procedure", origin: "model_task" }, t0);
+  assert(patrol.ok);
+  const silentRes = corroborateRecalledMemories(memories, [patrol.memory.id], "child-1", t0 + 9000, { silent: true, corroborationKey: "tpl-patrol" });
+  assert.equal(silentRes.changed, false);
+  assert.equal(patrol.memory.stats?.corroboratedTaskIds, undefined);
+  for (let i = 1; i <= 5; i++) {
+    const res = corroborateRecalledMemories(memories, [patrol.memory.id], `child-${i}`, t0 + 9000 + i * 1000, { silent: false, corroborationKey: "tpl-patrol" });
+    assert.deepEqual(res.corroboratedIds, []);
+  }
+  assert.deepEqual(patrol.memory.stats?.corroboratedTaskIds, ["tpl-patrol"]);
+  assert.notEqual(patrol.memory.provenance?.verifiedBy, "corroborated");
+  // Two additional unrelated tasks push it to 3 distinct tasks.
+  corroborateRecalledMemories(memories, [patrol.memory.id], "other-task-1", t0 + 20000);
+  const promoted = corroborateRecalledMemories(memories, [patrol.memory.id], "other-task-2", t0 + 21000);
+  assert.deepEqual(promoted.corroboratedIds, [patrol.memory.id]);
+  assert.equal(patrol.memory.provenance?.verifiedBy, "corroborated");
 });

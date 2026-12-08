@@ -92,6 +92,71 @@ test("highlightParts splits case-insensitive query tokens safely", () => {
   assert.equal(parts.map((p) => p.text).join(""), "导出 XLSX 表头支持 metric_display_titles");
 });
 
+test("searchTasks excludes silent recurring child runs by default, exposes schedule metadata, and supports includeSilent=true", () => {
+  const now = Date.now();
+  const entries = [
+    {
+      task: {
+        id: "tpl-cls",
+        title: "CLS 告警巡检",
+        text: "每小时巡检 CLS 异常日志",
+        status: "deferred",
+        createdAt: now - 10_000,
+        schedule: { dueAt: now + 3600_000, repeat: { kind: "interval", everyMinutes: 60 }, request: "每 1 小时巡检" },
+      },
+    },
+    {
+      task: {
+        id: "run-1",
+        title: "CLS 告警巡检 #1",
+        templateTitle: "CLS 告警巡检",
+        text: "每小时巡检 CLS 异常日志",
+        status: "done",
+        scheduleTemplateId: "tpl-cls",
+        runSeq: 1,
+        silent: true,
+        summary: "本轮无新告警",
+        createdAt: now - 8000,
+        finishedAt: now - 7000,
+      },
+    },
+    {
+      task: {
+        id: "run-2",
+        title: "CLS 告警巡检 #2",
+        templateTitle: "CLS 告警巡检",
+        text: "每小时巡检 CLS 异常日志",
+        status: "done",
+        scheduleTemplateId: "tpl-cls",
+        runSeq: 2,
+        delivered: true,
+        summary: "发现 gateway 502 异常并已推送测试群",
+        createdAt: now - 4000,
+        finishedAt: now - 3000,
+      },
+    },
+  ];
+
+  const defaultHits = searchTasks(entries, "CLS");
+  assert.deepEqual(defaultHits.map((h) => h.id).sort(), ["run-2", "tpl-cls"]);
+  const tplHit = defaultHits.find((h) => h.id === "tpl-cls")!;
+  assert.equal(tplHit.isScheduleTemplate, true);
+  const run2Hit = defaultHits.find((h) => h.id === "run-2")!;
+  assert.equal(run2Hit.scheduleTemplateId, "tpl-cls");
+  assert.equal(run2Hit.runSeq, 2);
+  assert.equal(run2Hit.silent, undefined);
+
+  const withSilent = searchTasks(entries, "CLS", { includeSilent: true });
+  assert.equal(withSilent.length, 3);
+  const run1Hit = withSilent.find((h) => h.id === "run-1")!;
+  assert.equal(run1Hit.silent, true);
+  assert.equal(run1Hit.runSeq, 1);
+
+  const bySeq = searchTasks(entries, "#2");
+  assert.equal(bySeq.length, 1);
+  assert.equal(bySeq[0].id, "run-2");
+});
+
 test("GroupWork and WorkPanel share a unified wide width without detail-switch flicker and wire TaskSearchModal", () => {
   for (const file of ["web/src/GroupWork.vue", "web/src/WorkPanel.vue"]) {
     const src = readFileSync(file, "utf8");

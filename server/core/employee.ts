@@ -5,7 +5,9 @@ import {
 } from "../../shared/time";
 import { PIXEL_AVATAR_COLORS, PIXEL_AVATAR_ROLES, isAvatarPreset, pixelAvatarPreset, resolvePixelAvatar } from "../../shared/employee-avatars";
 import { systemPresence, type Presence } from "./presence";
-import type { Store, Session, Message } from "./store";
+import type { Store, Session, Message, EmployeeTaskMeta, ScheduleRunFilter } from "./store";
+import { withoutStepOutputs } from "./chat-page";
+import { TASK_BRIEF_KIND, loadTaskBrief, templateBriefKey } from "./phase-context";
 import { outsideTransaction } from "./db";
 import { backgroundResultText, type TaskSuspension } from "./background-result";
 import { join, resolve, posix, win32 } from "node:path";
@@ -123,6 +125,33 @@ export type AcknowledgedGitDivergence = {
   revision: number;
   at: number;
 };
+export type ScheduleStats = {
+  totalRuns: number;
+  deliveredRuns: number;
+  silentRuns: number;
+  failedRuns: number;
+  activeRunId?: string;
+  activeRunStatus?: string;
+  latestRunId?: string;
+  latestRunSeq?: number;
+  latestRunAt?: number;
+  latestRunEndedAt?: number;
+  latestRunStatus?: string;
+  latestRunSilent?: boolean;
+  latestRunSummary?: string;
+  latestDeliveredRunId?: string;
+  latestDeliveredAt?: number;
+  latestDeliveredSummary?: string;
+};
+export type PriorScheduleRunSnapshot = {
+  id?: string;
+  runSeq?: number;
+  at?: number;
+  status?: string;
+  silent?: boolean;
+  summary?: string;
+};
+export const SCHEDULE_SILENT_RUN_RETENTION = 50;
 export type Task = Obj & TaskChainFields & {
   id: string;
   title?: string;
@@ -142,6 +171,31 @@ export type Task = Obj & TaskChainFields & {
   attachments?: { images: NonNullable<Message["images"]>; files: NonNullable<Message["files"]> };
   /** 用户点名的定时。没有它，调度器不会为了找活而醒来。 */
   schedule?: ExplicitSchedule;
+  /** Compact run statistics maintained on a recurring Schedule Template (`schedule.repeat && !scheduleTemplateId`). */
+  scheduleStats?: ScheduleStats;
+  /** Bounded standing user supplements persisted on a recurring Schedule Template and inherited by future child runs. */
+  scheduleSupplements?: string[];
+  /** Present on per-run child tasks spawned from a recurring Schedule Template. */
+  scheduleTemplateId?: string;
+  /** 1-based monotonic run sequence number under `scheduleTemplateId`. */
+  runSeq?: number;
+  /** Scheduled/manual trigger timestamp (ms) for a per-run child task. */
+  scheduleFiredAt?: number;
+  scheduleTrigger?: "schedule" | "manual" | "queued_catchup";
+  /** True when a recurring child run finished cleanly with no delivery (folded in UI/list, no chat spam). */
+  silent?: boolean;
+  /** True when a recurring child run completed with a formal delivery via `task_complete`. */
+  delivered?: boolean;
+  /** Inherited owner-schedule authorization flag from template.schedule.byOwner. */
+  scheduleByOwner?: boolean;
+  /** Inherited schedule request text from template.schedule.request. */
+  scheduleRequest?: string;
+  /** Snapshot of the parent template's display title for badges/cards/search without extra joins. */
+  templateTitle?: string;
+  /** Compact immutable snapshot of the immediately preceding run captured when spawning this child run. */
+  priorRun?: PriorScheduleRunSnapshot;
+  /** Compact O(1) handoff summary from the previous run (used by prompt & vault credentialScope). */
+  priorRunHandoff?: string;
   /** 当前这一步还在跑时送到的事件，等这一步结束再吸收。 */
   inbox?: WorkEvent[];
   /** 启动或唤醒这一轮的事件，供事后核对。 */
@@ -361,6 +415,52 @@ const LEGACY_ROOT_NAME = "默认牛马", LEGACY_NAME_SUFFIX = " 的牛马";
 
 export const ended = (status: string) =>
   ["done", "failed", "stopped", "cancelled", "sealed"].includes(status);
+export const isScheduleTemplate = (
+  t?: Pick<Task, "schedule" | "scheduleTemplateId"> | null,
+): boolean => Boolean(t?.schedule?.repeat && !t?.scheduleTemplateId);
+const emptyScheduleStats = (): ScheduleStats => ({
+  totalRuns: 0,
+  deliveredRuns: 0,
+  silentRuns: 0,
+  failedRuns: 0,
+});
+const taskMetaOf = (task: Task): EmployeeTaskMeta => ({
+  status: typeof task.status === "string" ? task.status : "",
+  groupId: typeof task.group?.groupId === "string" ? task.group.groupId : null,
+  chainId: typeof task.chainId === "string" ? task.chainId : null,
+  hasSchedule: Boolean(task.schedule),
+  scheduleTemplateId: typeof task.scheduleTemplateId === "string" && task.scheduleTemplateId ? task.scheduleTemplateId : null,
+  scheduleRunSeq: typeof task.runSeq === "number" && Number.isFinite(task.runSeq) ? task.runSeq : null,
+  isSilent: Boolean(task.silent),
+  hasActiveChild: Boolean(isScheduleTemplate(task) && task.scheduleStats?.activeRunId),
+});
+/** True only for a pre-Option-B recurring task that is mid-cycle (waiting/approval/recovering/queued/mid-cycle task_wait) at upgrade time. */
+const isLegacyInFlightCycle = (t: Task): boolean => {
+  if (!isScheduleTemplate(t) || t.scheduleStats) return false;
+  if (["queued", "running", "recovering", "waiting", "approval"].includes(t.status)) return true;
+  if (t.status === "deferred") {
+    if (t.backgroundWait || t.waitStreak || t.recovery?.attempts) return true;
+    const due = t.schedule?.dueAt || 0;
+    const nextCheck = t.nextCheckAt || 0;
+    if (nextCheck > 0 && due > 0 && nextCheck < due) return true;
+  }
+  return false;
+};
+const templateDisplayTitle = (t: Pick<Task, "title" | "text">): string => {
+  const raw = String(t.title || t.text || "").replace(/\s+/g, " ").trim();
+  return [...raw].length > 80 ? [...raw].slice(0, 80).join("") + "…" : raw;
+};
+const appendBoundedScheduleSupplement = (existing: string[] | undefined, raw: string): { next: string[]; duplicate: boolean } => {
+  const text = raw.replace(/\r\n?/g, "\n").trim();
+  const list = Array.isArray(existing) ? [...existing] : [];
+  if (list.at(-1) === text) return { next: list, duplicate: true };
+  list.push(clip(text, 800));
+  while (list.length > 10) list.shift();
+  while (list.length > 1 && list.reduce((sum, item) => sum + [...item].length, 0) > 4000) {
+    list.shift();
+  }
+  return { next: list, duplicate: false };
+};
 const TASK_LIST_LIMIT = 50;
 const excerpt = (value: unknown, n: number) => {
   const text = String(value || "").replace(/\s+/g, " ").trim();
@@ -394,6 +494,14 @@ export const taskSummary = (t: Task) =>
     chainSeq: t.chainSeq,
     branchLabel: t.branchLabel || undefined,
     chainTitle: t.chainTitle || undefined,
+    isScheduleTemplate: isScheduleTemplate(t) || undefined,
+    scheduleRepeat: isScheduleTemplate(t) ? t.schedule!.repeat : undefined,
+    scheduleStats: isScheduleTemplate(t) ? t.scheduleStats : undefined,
+    scheduleTemplateId: t.scheduleTemplateId || undefined,
+    runSeq: t.runSeq,
+    silent: t.silent || undefined,
+    delivered: t.delivered || undefined,
+    templateTitle: t.templateTitle || undefined,
     excerpt: excerpt(t.text, 120),
     result: excerpt(t.summary || t.result, 200) || undefined,
     preview: t.preview ? { title: t.preview.title, url: t.preview.url } : undefined,
@@ -1219,16 +1327,20 @@ export class Employee {
   async clearWork() {
     assert(this.resetting && !this.busy.size, "Reset requires an idle employee");
     this.cancelSuspensions();
-    const { ids: taskIds, sessions, ownerId } = await this.update((s) => {
+    const { ids: taskIds, templateIds, sessions, ownerId } = await this.update((s) => {
           const ids = s.tasks.map((task) => task.id);
+          const tplIds = s.tasks.filter((task) => isScheduleTemplate(task)).map((task) => task.id);
           const taskSessions = [...new Set(s.tasks.flatMap((task) => [task.workSession, task.computerSession, task.backgroundWait?.session]).filter((v): v is string => typeof v === "string" && !!v))];
           s.tasks = [];
           s.runs = [];
           delete (s as Obj).duties;
-          return { ids, sessions: taskSessions, ownerId: s.ownerId };
+          return { ids, templateIds: tplIds, sessions: taskSessions, ownerId: s.ownerId };
         });
     for (const taskId of taskIds) {
       this.releaseWorkspace(taskId, false, undefined, true);
+    }
+    for (const templateId of templateIds) {
+      await this.store.remove(TASK_BRIEF_KIND, templateBriefKey(templateId)).catch(() => {});
     }
     this.clearSlotContention();
     if (sessions.length) await Promise.resolve(this.runtime.cleanupTaskBackground?.(sessions)).catch(() => {});
@@ -1328,6 +1440,12 @@ export class Employee {
     let hasPhase2 = false;
     let hasDeferredQuantum = false;
     let nextWakeAt = Infinity;
+    const activeChildrenByTemplate = new Map<string, Task>();
+    for (const task of probeTasks) {
+      if (task.scheduleTemplateId && !ended(task.status)) {
+        activeChildrenByTemplate.set(task.scheduleTemplateId, task);
+      }
+    }
     for (const task of probeTasks) {
       const session = task.side === "computer" ? task.computerSession : task.workSession;
       const marker = task.backgroundWait, live = this.suspensions.get(task.id);
@@ -1341,6 +1459,22 @@ export class Employee {
       }
       if (task.status === "running" && !this.busy.has(task.id) && !this.runtime.isRunning(session)) {
         hasMaintenance = true;
+      }
+      if (isScheduleTemplate(task) && !isLegacyInFlightCycle(task)) {
+        if (ended(task.status)) continue;
+        const activeChild = activeChildrenByTemplate.get(task.id);
+        const due = task.schedule?.dueAt || 0;
+        if (activeChild) {
+          if (due > now) nextWakeAt = Math.min(nextWakeAt, due);
+          else if (due > 0) hasMaintenance = true;
+          continue;
+        }
+        if (task.schedule?.queuedFire || (due > 0 && due <= now)) {
+          hasPhase2 = true;
+        } else if (due > now) {
+          nextWakeAt = Math.min(nextWakeAt, due);
+        }
+        continue;
       }
       const due = task.schedule?.repeat ? task.schedule.dueAt || 0 : 0;
       if (due && !["stopped", "cancelled", "sealed", "done"].includes(task.status)) {
@@ -1969,18 +2103,27 @@ export class Employee {
   async state(opts?: { runs?: boolean }): Promise<EmployeeState> {
     return (await loadRows(this.store, this.employeeId, await this.profile(), opts)) as EmployeeState;
   }
-  /** Read-only paginated view: all active tasks plus the newest `finishedLimit` ended tasks (avoiding full history scan). */
-  async statePage(opts?: { runs?: boolean; finishedLimit?: number }): Promise<{ state: EmployeeState; totalFinishedTasks: number; hasMoreFinishedTasks: boolean }> {
+  /** Read-only paginated view: all active tasks plus the newest `finishedLimit` ended tasks (by default excluding ended recurring child runs). */
+  async statePage(opts?: { runs?: boolean; finishedLimit?: number; excludeScheduleChildren?: boolean }): Promise<{ state: EmployeeState; totalFinishedTasks: number; hasMoreFinishedTasks: boolean }> {
     const includeRuns = opts?.runs === true;
     const finishedLimit = opts?.finishedLimit ?? 50;
+    const excludeScheduleChildren = opts?.excludeScheduleChildren !== false;
     const [profile, page, runRows] = await Promise.all([
       this.profile(),
-      this.store.employeeTasksPage(this.employeeId, finishedLimit),
+      this.store.employeeTasksPage(this.employeeId, finishedLimit, { excludeScheduleChildren }),
       includeRuns ? this.store.employeeRuns(this.employeeId) : Promise.resolve([]),
     ]);
+    const tasks = page.rows.map((row) => JSON.parse(row.data) as Task);
+    const titleById = new Map(tasks.filter((t) => isScheduleTemplate(t)).map((t) => [t.id, templateDisplayTitle(t)]));
+    for (const task of tasks) {
+      if (task.scheduleTemplateId && !task.templateTitle) {
+        const title = titleById.get(task.scheduleTemplateId);
+        if (title) task.templateTitle = title;
+      }
+    }
     const state = {
       ...profile,
-      tasks: page.rows.map((row) => JSON.parse(row.data)),
+      tasks,
       runs: runRows.map((row) => JSON.parse(row.data)),
     } as EmployeeState;
     return {
@@ -1989,13 +2132,63 @@ export class Employee {
       hasMoreFinishedTasks: page.hasMoreFinishedTasks,
     };
   }
-  /** Lightweight taskbar probe: active/scheduled tasks (via employeeTickTasks) + latest ended task, avoiding full history loads. */
+  /** Paginated per-run child task history under one recurring Schedule Template (newest first). */
+  async scheduleRuns(
+    templateId: string,
+    opts?: { limit?: number; beforeSeq?: number; filter?: ScheduleRunFilter; stepSummaries?: boolean },
+  ): Promise<{ templateId: string; template: Task; stats: ScheduleStats; runs: Task[]; hasMore: boolean; nextBeforeSeq?: number }> {
+    const template = await this.findTask(templateId);
+    assert(template, "Task not found");
+    assert(isScheduleTemplate(template), "该任务不是周期定时模板");
+    const page = await this.store.employeeScheduleChildRuns(this.employeeId, templateId, {
+      limit: opts?.limit,
+      beforeSeq: opts?.beforeSeq,
+      filter: opts?.filter,
+    });
+    const fallbackTitle = templateDisplayTitle(template);
+    const runs = page.rows.map((row) => {
+      const parsed = JSON.parse(row.data) as Task;
+      if (!parsed.templateTitle && fallbackTitle) parsed.templateTitle = fallbackTitle;
+      return opts?.stepSummaries ? (withoutStepOutputs(parsed) as Task) : parsed;
+    });
+    const stats: ScheduleStats = { ...emptyScheduleStats(), ...(template.scheduleStats || {}) };
+    return {
+      templateId,
+      template: opts?.stepSummaries ? (withoutStepOutputs(template) as Task) : template,
+      stats,
+      runs,
+      hasMore: page.hasMore,
+      ...(page.nextBeforeSeq !== undefined ? { nextBeforeSeq: page.nextBeforeSeq } : {}),
+    };
+  }
+  /** O(1) single-task detail lookup (attaching `templateTitle` for recurring child runs). */
+  async taskDetail(taskId: string, opts?: { stepSummaries?: boolean }): Promise<Task | null> {
+    const task = await this.findTask(taskId);
+    if (!task) return null;
+    if (task.scheduleTemplateId && !task.templateTitle) {
+      const template = await this.findTask(task.scheduleTemplateId);
+      if (template) task.templateTitle = templateDisplayTitle(template);
+    }
+    return opts?.stepSummaries ? (withoutStepOutputs(task) as Task) : task;
+  }
+  /** Batch task status map scoped to this employee (used by chat delivery bubbles to avoid false "deleted" state). */
+  async taskStatusMap(ids: string[]): Promise<Record<string, string>> {
+    const found = await this.store.employeeTasksByIds(ids);
+    const out: Record<string, string> = {};
+    for (const [taskId, entry] of found) {
+      if (entry.employee === this.employeeId && typeof entry.task?.status === "string") {
+        out[taskId] = entry.task.status;
+      }
+    }
+    return out;
+  }
+  /** Lightweight taskbar probe: active/scheduled tasks (via employeeTickTasks) + latest ended non-silent task, avoiding full history loads. */
   async taskbarTasks(): Promise<Task[]> {
     const tickRows = await this.store.employeeTickTasks(this.employeeId);
     const tasks: Task[] = tickRows.map((row) => JSON.parse(row.data));
     const seen = new Set(tasks.map((task) => task.id));
     const endedRows = (await this.store.all(
-      "SELECT id,data FROM employee_tasks WHERE employee=? AND active=0 ORDER BY created DESC,seq DESC LIMIT 5",
+      "SELECT id,data FROM employee_tasks WHERE employee=? AND active=0 AND is_silent=0 ORDER BY created DESC,seq DESC LIMIT 5",
       this.employeeId,
     )) as { id: string; data: string }[];
     for (const row of endedRows) {
@@ -2271,12 +2464,7 @@ export class Employee {
       const after = JSON.stringify(task);
       if (after !== before) {
         changed = true;
-        await this.store.putEmployeeTask(this.employeeId, task.id, !ended(task.status), task.createdAt || Date.now(), after, {
-          status: typeof task.status === "string" ? task.status : "",
-          groupId: typeof task.group?.groupId === "string" ? task.group.groupId : null,
-          chainId: typeof task.chainId === "string" ? task.chainId : null,
-          hasSchedule: Boolean(task.schedule),
-        });
+        await this.store.putEmployeeTask(this.employeeId, task.id, !ended(task.status), task.createdAt || Date.now(), after, taskMetaOf(task));
         const statusChanged = task.status !== prevStatus;
         if (statusChanged && taskTabsFinished(task.status)) {
           this.store.afterCommit(() => this.runtime.taskFinished?.(task.id));
@@ -3248,14 +3436,38 @@ export class Employee {
                 const taskView = found.deliverable && found.completion && typeof found.result === "string"
                   ? (() => { const { result: _dup, ...rest } = found; return rest; })()
                   : found;
+                const recentChildRuns = isScheduleTemplate(found)
+                  ? s.tasks
+                      .filter((c) => c.scheduleTemplateId === found.id && (a.includeSilent === true || !(c.silent && c.status === "done")))
+                      .slice(-10)
+                      .map(taskSummary)
+                  : undefined;
                 return {
                   now: beijingDateTime(now),
                   task: taskView,
-                  ...(found.workSession ? { tip: `如需只读查看该任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答追问，优先调用 employee_task_inspect(taskId="${found.id}")。` } : {}),
+                  ...(recentChildRuns ? { recentChildRuns } : {}),
+                  ...(isScheduleTemplate(found)
+                    ? { tip: `这是周期定时模板；调用 employee_task_inspect(taskId="${found.id}") 可查看模板总览、共享简报与最近交付结果，查看某次具体执行可传对应子任务 ID。` }
+                    : found.workSession
+                      ? { tip: `如需只读查看该任务的完整交付正文、步骤产物、共享账本、阶段结论或执行过程以直接回答追问，优先调用 employee_task_inspect(taskId="${found.id}")。` }
+                      : {}),
                 };
               }
               const scope = a.status === "active" ? (t: Task) => !ended(t.status) : a.status === "ended" ? (t: Task) => ended(t.status) : () => true;
-              const matched = s.tasks.filter((t) => scope(t) && (!a.key || t.key === a.key));
+              const templateFilter = typeof a.templateId === "string" && a.templateId.trim() ? a.templateId.trim() : "";
+              const includeSilent = a.includeSilent === true;
+              const matched = s.tasks.filter((t) => {
+                if (!scope(t)) return false;
+                if (a.key && t.key !== a.key) return false;
+                if (templateFilter) {
+                  if (t.scheduleTemplateId !== templateFilter) return false;
+                  if (!includeSilent && t.silent && t.status === "done") return false;
+                  return true;
+                }
+                // Default overview hides ended recurring child runs so hourly runs never starve the 50-item task list.
+                if (!includeSilent && t.scheduleTemplateId && ended(t.status)) return false;
+                return true;
+              });
               return {
                 employeeId: this.employeeId,
                 name: s.name,
@@ -3450,11 +3662,15 @@ export class Employee {
                   "Duty-triggered tasks use task_wait rather than direct rescheduling",
                 );
                 task.nextCheckAt = at;
+                if (task.schedule && !task.scheduleTemplateId) {
+                  task.schedule.dueAt = at;
+                }
                 delete task.waitStreak;
                 if (caller) {
                   task.status = "deferred";
                   stop = true;
                 }
+                if (task.scheduleTemplateId) this.syncTemplateFromChild(s, task, now);
               }
               return { ok: true };
             }
@@ -3465,6 +3681,7 @@ export class Employee {
               clearActionApprovalState(task);
               task.status = "cancelled";
               task.finishedAt = now;
+              if (task.scheduleTemplateId) this.syncTemplateFromChild(s, task, now);
               const sessions = [...new Set([task.workSession, task.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
               this.store.afterCommit(() => {
                 this.releaseWorkspace(task.id, false, undefined, true);
@@ -3906,6 +4123,7 @@ export class Employee {
                   t.approval = content;
                 }
                 t.status = "approval";
+                if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
                 this.note(s, t, "confirm", owner.name || "热心市民", t.approval);
               }
               if (action === "help") {
@@ -3933,6 +4151,7 @@ export class Employee {
                 t.waiting = waitingText;
                 if (assist) t.waitingAssist = assist;
                 else delete t.waitingAssist;
+                if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
                 this.note(s, t, "help", "热心市民", t.waiting);
               }
               if (action === "defer") {
@@ -3946,6 +4165,7 @@ export class Employee {
                 t.checkpoint = content;
                 t.status = "deferred";
                 t.waitStreak = (t.waitStreak || 0) + 1;
+                if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
                 stop = true;
                 return {
                   ok: true,
@@ -3953,7 +4173,7 @@ export class Employee {
                   ...(waitMinutes !== undefined ? { delayMinutes: waitMinutes } : {}),
                   waitStreak: t.waitStreak,
                   next: "Saved; end this turn now. System resumes the same task/session; do not resubmit or poll." +
-                    (t.schedule?.repeat ? "（注意：当前为重复定时任务，task_wait 仅用于等待本拍内的外部异步作业/回复；若本拍已结束只需等下一周期，请直接结束本轮，勿调用 task_wait。）" : ""),
+                    (t.schedule?.repeat || t.scheduleTemplateId ? "（注意：当前为重复定时任务，task_wait 仅用于等待本拍内的外部异步作业/回复；若本拍已结束只需等下一周期，请直接结束本轮，勿调用 task_wait。）" : ""),
                 };
               }
               if (action === "relay") {
@@ -4401,12 +4621,14 @@ export class Employee {
   async control(a: Obj, owner: Owner = { token: "", name: "" }, echoChatReply = true, supplementSource?: string) {
     let chatReply: { text: string; taskId: string } | undefined;
     let cleanupChain: { ownerId?: string; cwd?: string; remaining: Task[] } | undefined;
+    const stoppedIds: string[] = [];
     const pendingSteer: { current?: { session: string; text: string; answer: string } } = {};
     const releaseCleanup = a.action === "resume" && typeof a.id === "string" ? await this.runtime.holdTaskCleanup?.(a.id) : undefined;
     let value: any;
     try {
       value = await this.update(async (s) => {
           pendingSteer.current = undefined;
+          stoppedIds.length = 0;
           if (a.action === "settings") {
             assert(!owner.token, "Only host user can change employee settings");
             const wasSleeping = Boolean(s.sleeping);
@@ -4496,7 +4718,7 @@ export class Employee {
                 for (const t of s.tasks) {
                   if (!t.schedule?.repeat || ["stopped", "cancelled", "sealed", "done"].includes(t.status)) continue;
                   const due = Math.min(t.schedule.dueAt || Infinity, t.nextCheckAt || Infinity);
-                  if (due <= now) {
+                  if (due <= now || !(t.schedule.dueAt > 0)) {
                     const upcoming = nextRepeatDue(t.schedule.repeat, now);
                     delete t.schedule.queuedFire;
                     if (upcoming) {
@@ -4518,101 +4740,144 @@ export class Employee {
             return { ok: true, sleeping: nowSleeping };
           }
           if (a.action === "fire") assert(false, "职责配置已移除");
-          const t = this.task(s, a.id);
+          let t = this.task(s, a.id);
           assert(
             !owner.token || t.owner.token === owner.token,
             "Only the assigning member may control this task",
           );
           if (t.status === "sealed")
             assert(["stop", "remove", "rename_chain"].includes(a.action), SEALED_MESSAGE);
-          if (a.action === "resume" && a.text) {
-            assert(typeof a.text === "string" && a.text.length <= 8000 && a.text.trim(), "Invalid task supplement");
-            assert(t.status !== "done", "已完成并交付的任务不可重新启动；如需基于此交付继续修改或追问，请用 employee_task_create(parentTaskId=..., relation='follow_up') 创建后续链式任务。");
-            assert(t.status !== "cancelled", "已取消的任务不可原地恢复；如需重新做，请用 employee_task_create(parentTaskId=..., relation='retry') 在任务链下开分支重做。");
-            assert(t.status !== "approval" || !!t.partialDelivery, "Use explicit approval or a new task");
-            const cancelledPartialApproval = t.status === "approval" && !!t.partialDelivery;
+          const applySupplementToTask = async (target: Task, rawText: string) => {
+            assert(target.status !== "done", "已完成并交付的任务不可重新启动；如需基于此交付继续修改或追问，请用 employee_task_create(parentTaskId=..., relation='follow_up') 创建后续链式任务。");
+            assert(target.status !== "cancelled", "已取消的任务不可原地恢复；如需重新做，请用 employee_task_create(parentTaskId=..., relation='retry') 在任务链下开分支重做。");
+            assert(target.status !== "approval" || !!target.partialDelivery, "Use explicit approval or a new task");
+            const cancelledPartialApproval = target.status === "approval" && !!target.partialDelivery;
             if (cancelledPartialApproval) {
-              delete t.partialDelivery;
-              delete t.approvedPartial;
-              t.approval = "";
-              t.settlePreferred = false;
+              delete target.partialDelivery;
+              delete target.approvedPartial;
+              target.approval = "";
+              target.settlePreferred = false;
             }
-            const text = a.text.replace(/\r\n?/g, "\n").trim();
-            const previous = t.lastSupplement ?? t.answer?.replace(/\r\n?/g, "\n").split("\n用户补充：").at(-1)?.trim();
-            const duplicate = previous === text && (!supplementSource || t.lastSupplementSource === supplementSource);
+            const text = rawText.replace(/\r\n?/g, "\n").trim();
+            const previous = target.lastSupplement ?? target.answer?.replace(/\r\n?/g, "\n").split("\n用户补充：").at(-1)?.trim();
+            const duplicate = previous === text && (!supplementSource || target.lastSupplementSource === supplementSource);
             if (!duplicate) {
-              t.answer = (t.answer || "") + "\n用户补充：" + a.text;
-              t.supplementPending = true;
-              t.revision = (t.revision || 0) + 1;
-              if (!cancelledPartialApproval && wantsSettle(t)) t.settlePreferred = true;
-              t.lastSupplementSource = supplementSource;
-              delete t.waitStreak;
-              delete t.deliverableNeeded;
-              delete t.lastUnmet;
-              delete t.lastUnmetGuard;
+              target.answer = (target.answer || "") + "\n用户补充：" + rawText;
+              target.supplementPending = true;
+              target.revision = (target.revision || 0) + 1;
+              if (!cancelledPartialApproval && wantsSettle(target)) target.settlePreferred = true;
+              target.lastSupplementSource = supplementSource;
+              delete target.waitStreak;
+              delete target.deliverableNeeded;
+              delete target.lastUnmet;
+              delete target.lastUnmetGuard;
             } else if (cancelledPartialApproval) {
-              t.revision = (t.revision || 0) + 1;
+              target.revision = (target.revision || 0) + 1;
             }
             if (cancelledPartialApproval) {
-              this.note(s, t, "answer", owner.name || "用户", "用户补充新要求，取消部分交付确认并继续原任务：" + clip(text, 400));
+              this.note(s, target, "answer", owner.name || "用户", "用户补充新要求，取消部分交付确认并继续原任务：" + clip(text, 400));
             }
-            t.lastSupplement = text;
-            delete t.quantumYield;
-            delete t.backoffYield;
-            if (t.backgroundWait && !t.backgroundWait.ready) {
-              const marker = t.backgroundWait;
-              const live = this.suspensions.get(t.id);
+            target.lastSupplement = text;
+            delete target.quantumYield;
+            delete target.backoffYield;
+            if (target.backgroundWait && !target.backgroundWait.ready) {
+              const marker = target.backgroundWait;
+              const live = this.suspensions.get(target.id);
               if (live && live.token === marker.token && live.ready) {
-                // Close millisecond race: background result already arrived before tick() committed it.
                 const deliveredText = live.wait.format ? live.wait.format(live.ready.text) : backgroundResultText(live.ready.text);
                 const msg = await this.store.append(marker.session, { role: "user", text: deliveredText });
                 marker.ready = true;
-                t.status = "queued";
-                t.nextCheckAt = 0;
-                t.waiting = "";
-                delete t.waitingAssist;
-                t.finishedAt = 0;
-                t.queueReason = "后台结果已就绪，正连同你的补充指令立即唤醒任务。";
+                target.status = "queued";
+                target.nextCheckAt = 0;
+                target.waiting = "";
+                delete target.waitingAssist;
+                target.finishedAt = 0;
+                target.queueReason = "后台结果已就绪，正连同你的补充指令立即唤醒任务。";
+                if (target.scheduleTemplateId) this.syncTemplateFromChild(s, target, Date.now());
                 this.store.afterCommit(() => {
-                  this.suspensions.delete(t.id);
+                  this.suspensions.delete(target.id);
                   live.wait.acknowledge?.();
                   this.runtime.emit("message_end", msg, marker.session);
                   this.schedule();
                 });
                 return { ok: true, duplicate, next: "后台结果已就绪，正连同你的补充指令立即唤醒任务。" };
               }
-              // Background op still running: keep it alive, detach only the suspension watcher, and requeue immediately.
               marker.ready = true;
               marker.steerWake = true;
-              t.status = "queued";
-              t.nextCheckAt = 0;
-              t.waiting = "";
-              delete t.waitingAssist;
-              t.finishedAt = 0;
-              t.queueReason = "收到用户新指令，正立即唤醒任务（原后台作业保持运行）。";
+              target.status = "queued";
+              target.nextCheckAt = 0;
+              target.waiting = "";
+              delete target.waitingAssist;
+              target.finishedAt = 0;
+              target.queueReason = "收到用户新指令，正立即唤醒任务（原后台作业保持运行）。";
+              if (target.scheduleTemplateId) this.syncTemplateFromChild(s, target, Date.now());
               this.store.afterCommit(() => {
-                const detached = this.suspensions.get(t.id);
+                const detached = this.suspensions.get(target.id);
                 if (detached && detached.token === marker.token) {
-                  this.suspensions.delete(t.id);
+                  this.suspensions.delete(target.id);
                   detached.wait.cancel();
                 }
                 this.schedule();
               });
               return { ok: true, duplicate, next: "已收到补充指令，正立即唤醒原任务（原后台作业保持运行，可按需调整或终止）。" };
             }
-            if (this.busy.has(t.id) || (duplicate && ["queued", "running", "recovering", "deferred"].includes(t.status))) {
-              const session = this.busy.get(t.id)?.session;
-              // Same task, same run: the engine injects this after the current tool or model output, not as a new task.
+            if (this.busy.has(target.id) || (duplicate && ["queued", "running", "recovering", "deferred"].includes(target.status))) {
+              const session = this.busy.get(target.id)?.session;
               if (!duplicate && session && this.runtime.isRunning(session))
-                pendingSteer.current = { session, text, answer: t.answer || "" };
+                pendingSteer.current = { session, text, answer: target.answer || "" };
               return { ok: true, duplicate, next: duplicate ? "Supplement already recorded; continue the same task without repeating it or creating a new task" : "Supplement saved on this task; after the current tool or model output finishes, this same run follows it. Do not create a new task." };
             }
-            t.status = "queued";
-            t.nextCheckAt = 0;
-            t.waiting = "";
-            delete t.waitingAssist;
-            t.finishedAt = 0;
+            target.status = "queued";
+            target.nextCheckAt = 0;
+            target.waiting = "";
+            delete target.waitingAssist;
+            target.finishedAt = 0;
+            if (target.scheduleTemplateId) this.syncTemplateFromChild(s, target, Date.now());
             return { ok: true, duplicate };
+          };
+          if (a.action === "resume" && a.text) {
+            assert(typeof a.text === "string" && a.text.length <= 8000 && a.text.trim(), "Invalid task supplement");
+            if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
+              assert(t.status !== "done", "该有限周期定时已结束；如需新建周期定时请使用 employee_task_create 或日程表。");
+              assert(t.status !== "cancelled", "已取消的定时模板不可原地恢复；如需重做请新建任务或定时。");
+              const now = Date.now();
+              const { next: nextSupplements, duplicate } = appendBoundedScheduleSupplement(t.scheduleSupplements, a.text);
+              t.scheduleSupplements = nextSupplements;
+              if (t.status === "stopped" || t.status === "failed") {
+                const upcoming = nextRepeatDue(t.schedule!.repeat!, now);
+                assert(upcoming !== null, "该重复规则的生效日期范围已结束，请调整日期后再启用");
+                t.schedule!.dueAt = upcoming;
+                t.status = "deferred";
+                t.nextCheckAt = upcoming;
+                t.finishedAt = 0;
+                delete t.schedule!.queuedFire;
+              }
+              const activeChild = this.activeChildOf(s, t.id);
+              let forwardedChild = false;
+              let childApprovalHeld = false;
+              if (activeChild) {
+                if (activeChild.status === "approval" && !activeChild.partialDelivery) {
+                  childApprovalHeld = true;
+                } else {
+                  await applySupplementToTask(activeChild, a.text);
+                  forwardedChild = true;
+                }
+              }
+              const nextNote = childApprovalHeld
+                ? `补充说明已写入周期定时模板 ${t.id}（后续每次触发都会生效）；当前执行中的子任务 ${activeChild!.id} 正等待显式操作审批，仍须由用户在审批卡上批准/拒绝。`
+                : forwardedChild
+                  ? `补充说明已写入周期定时模板 ${t.id}（后续周期生效），并同步转发给当前执行中的子任务 ${activeChild!.id}。`
+                  : `补充说明已写入周期定时模板 ${t.id}，将于下次触发（${t.schedule?.dueAt ? beijingDateTime(t.schedule.dueAt) : "下周期"}）及后续所有周期生效。`;
+              return { ok: true, duplicate, templateId: t.id, ...(activeChild ? { activeRunId: activeChild.id } : {}), next: nextNote };
+            }
+            const res = await applySupplementToTask(t, a.text);
+            if (t.scheduleTemplateId) {
+              return {
+                ...res,
+                next: (res.next ? res.next + " " : "") + `（注：仅作用于本次定时执行 ${t.id}；如需长期修改后续所有周期规则，请补充其所属定时模板 ${t.scheduleTemplateId}。）`,
+              };
+            }
+            return res;
           }
           if (!["stop", "rename_chain"].includes(a.action))
             assert(
@@ -4622,6 +4887,9 @@ export class Employee {
           switch (a.action) {
             case "seal": {
               assert(!owner.token && a.manual === true, "封存只能由用户在界面上手动操作");
+              if (isScheduleTemplate(t)) {
+                assert(!this.activeChildOf(s, t.id), "定时任务仍有活跃子执行，请先停止后再封存");
+              }
               const taskSessions = [...new Set([t.workSession, t.computerSession, t.backgroundWait?.session].filter((v): v is string => typeof v === "string" && !!v))];
               assert(
                 !t.backgroundWait && !this.suspensions.has(t.id) && !this.runtime.hasActiveBackground?.(taskSessions),
@@ -4639,6 +4907,7 @@ export class Employee {
               t.workspaceWait = undefined;
               t.supplementPending = false;
               t.finishedAt ||= Date.now();
+              if (t.schedule) delete t.schedule.queuedFire;
               this.clearBackgroundWait(t);
               this.releaseWorkspace(t.id, false, undefined, true);
               for (const session of taskSessions)
@@ -4646,32 +4915,50 @@ export class Employee {
               this.store.afterCommit(() => {
                 if (taskSessions.length) void this.runtime.cleanupTaskBackground?.(taskSessions);
               });
+              if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
               this.note(s, t, "seal", owner.name || "用户", "任务已封存");
               break;
             }
             case "stop": {
+              const now = Date.now();
+              if (isScheduleTemplate(t)) {
+                const activeChild = this.activeChildOf(s, t.id);
+                if (ended(t.status) && t.status !== "stopped" && !activeChild) return { ok: true, status: t.status };
+                const templateStopped = this.stopTaskInState(s, t, now);
+                stoppedIds.push(t.id);
+                if (activeChild) {
+                  const childStopped = this.stopTaskInState(s, activeChild, now);
+                  stoppedIds.push(activeChild.id);
+                  this.syncTemplateFromChild(s, activeChild, now);
+                  if (childStopped.wasActive) {
+                    const requesterId = activeChild.group
+                      ? (activeChild.group.requester.kind === "user" ? activeChild.group.requester.id : undefined)
+                      : s.ownerId || undefined;
+                    await observeTaskOutcome(this.store, {
+                      employeeId: this.employeeId,
+                      ownerId: s.ownerId,
+                      userId: requesterId,
+                      outcome: "stopped",
+                    }).catch(() => {});
+                  }
+                } else if (templateStopped.wasActive) {
+                  const requesterId = t.group
+                    ? (t.group.requester.kind === "user" ? t.group.requester.id : undefined)
+                    : s.ownerId || undefined;
+                  await observeTaskOutcome(this.store, {
+                    employeeId: this.employeeId,
+                    ownerId: s.ownerId,
+                    userId: requesterId,
+                    outcome: "stopped",
+                  }).catch(() => {});
+                }
+                break;
+              }
               if (ended(t.status) && t.status !== "stopped") return { ok: true, status: t.status };
-              const wasActive = !ended(t.status);
-              t.status = "stopped";
-              t.nextCheckAt = 0;
-              delete t.waitingAssist;
-              delete t.waitStreak;
-              const stopSessions = [...new Set([this.busy.get(t.id)?.session, t.workSession, t.computerSession, t.backgroundWait?.session].filter((v): v is string => typeof v === "string" && !!v))];
-              this.clearBackgroundWait(t);
-              delete t.partialDelivery;
-              delete t.approvedPartial;
-              clearActionApprovalState(t);
-              delete t.lastUnmet;
-              delete t.lastUnmetGuard;
-              t.result = "用户停止：续做前核对外部操作，不要重放。";
-              for (const session of stopSessions)
-                this.runtime.cancel(session);
-              this.store.afterCommit(() => {
-                this.releaseWorkspace(t.id, false, undefined, true);
-                if (stopSessions.length) void this.runtime.cleanupTaskBackground?.(stopSessions);
-              });
-              if (!this.busy.has(t.id)) t.finishedAt = Date.now();
-              if (wasActive) {
+              const resStop = this.stopTaskInState(s, t, now);
+              stoppedIds.push(t.id);
+              if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
+              if (resStop.wasActive) {
                 const requesterId = t.group
                   ? (t.group.requester.kind === "user" ? t.group.requester.id : undefined)
                   : s.ownerId || undefined;
@@ -4685,6 +4972,13 @@ export class Employee {
               break;
             }
             case "answer": {
+              if (isScheduleTemplate(t) && t.status !== "waiting") {
+                const activeChild = this.activeChildOf(s, t.id);
+                if (activeChild?.status === "waiting") {
+                  assert(!this.busy.has(activeChild.id), "Task still executing; wait until slot is released");
+                  t = activeChild;
+                }
+              }
               assert(t.status === "waiting", "Task not waiting for information");
               assert(
                 typeof a.text === "string" && a.text.trim(),
@@ -4728,6 +5022,7 @@ export class Employee {
               delete t.waitStreak;
               t.status = "queued";
               t.nextCheckAt = 0;
+              if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
               this.note(s, t, "answer", owner.name || "用户", a.text);
               chatReply = { text: answerText, taskId: t.id };
               break;
@@ -4827,12 +5122,30 @@ export class Employee {
                   if (rejectSessions.length) void this.runtime.cleanupTaskBackground?.(rejectSessions);
                 });
               }
+              if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
               break;
             case "resume":
               assert(
                 ["stopped", "failed"].includes(t.status),
                 "Only stopped/failed tasks may continue",
               );
+              if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
+                const now = Date.now();
+                const upcoming = nextRepeatDue(t.schedule!.repeat!, now);
+                assert(upcoming !== null, "该重复规则的生效日期范围已结束，请延长结束日期后再启用");
+                this.clearRecovery(t);
+                t.schedule!.dueAt = upcoming;
+                delete t.schedule!.queuedFire;
+                t.status = "deferred";
+                t.nextCheckAt = upcoming;
+                t.finishedAt = 0;
+                delete t.waitStreak;
+                break;
+              }
+              if (t.scheduleTemplateId) {
+                const existingActive = this.activeChildOf(s, t.scheduleTemplateId);
+                assert(!existingActive || existingActive.id === t.id, "所属定时模板已有正在执行的子任务，请等待其结束后再恢复");
+              }
               this.clearRecovery(t);
               t.status = "queued";
               t.nextCheckAt = 0;
@@ -4841,6 +5154,7 @@ export class Employee {
               t.answer =
                 "同一任务续做，保留原计划与会话；核对已发生的操作，不重做。上次结果：\n" +
                 (t.result || "");
+              if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
               break;
             case "redispatch": {
               assert(
@@ -4897,13 +5211,29 @@ export class Employee {
             }
             case "remove": {
               assert(ended(t.status), "Only ended task records may be deleted");
+              if (isScheduleTemplate(t)) {
+                assert(!this.activeChildOf(s, t.id), "定时任务仍有活跃子执行，请先停止后再删除");
+              }
               const removedCwd = t.cwd;
               const ownerId = s.ownerId;
-              s.tasks = s.tasks.filter((v) => v.id !== t.id);
+              const removedTasks = isScheduleTemplate(t)
+                ? s.tasks.filter((v) => v.id === t.id || v.scheduleTemplateId === t.id)
+                : [t];
+              const removedSet = new Set(removedTasks.map((v) => v.id));
+              s.tasks = s.tasks.filter((v) => !removedSet.has(v.id));
+              if (isScheduleTemplate(t)) {
+                s.runs = s.runs.filter((r) => !removedSet.has(r.taskId));
+                await this.store.remove(TASK_BRIEF_KIND, templateBriefKey(t.id)).catch(() => {});
+              }
               cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
-              await removeTaskPreviews(this.store, this.employeeId, t.id);
-              await this.store.files.remove(this.store.files.task(this.employeeId, t.id), ownerId);
-              this.store.afterCommit(() => this.runtime.taskFinished?.(t.id));
+              for (const rem of removedTasks) {
+                await removeTaskPreviews(this.store, this.employeeId, rem.id);
+                await this.store.files.remove(this.store.files.task(this.employeeId, rem.id), ownerId);
+              }
+              const removedIds = [...removedSet];
+              this.store.afterCommit(() => {
+                for (const rid of removedIds) this.runtime.taskFinished?.(rid);
+              });
               break;
             }
             default:
@@ -4924,9 +5254,13 @@ export class Employee {
     if (a.action === "stop") {
       const task = await this.findTask(a.id);
       assert(task, "Task not found");
-      const sessions = [this.busy.get(task.id)?.session, task.workSession, task.computerSession].filter(Boolean);
-      const stopped = () => !this.busy.has(task.id) && !sessions.some((session) => this.runtime.isRunning(session)) &&
-        ![...(this.root || this).writers.values()].some(lease => lease.taskId === task.id && lease.until);
+      const watchIds = stoppedIds.length ? [...new Set(stoppedIds)] : [task.id];
+      const watchedTasks = (await Promise.all(watchIds.map((tid) => this.findTask(tid)))).filter((x): x is Task => Boolean(x));
+      const sessions = watchedTasks.flatMap((wt) => [this.busy.get(wt.id)?.session, wt.workSession, wt.computerSession]).filter(Boolean);
+      const stopped = () =>
+        !watchIds.some((tid) => this.busy.has(tid)) &&
+        !sessions.some((session) => this.runtime.isRunning(session)) &&
+        ![...(this.root || this).writers.values()].some((lease) => watchIds.includes(lease.taskId) && lease.until);
       const idle = stopped();
       const deadline = Date.now() + 1500;
       while (!stopped() && Date.now() < deadline) await sleep(25);
@@ -4938,7 +5272,16 @@ export class Employee {
         try { await this.runtime.checkpointWorkspace?.(this.employeeId, task.id); }
         catch { /* 检查点失败不改变已经停住的任务 */ }
       }
-      return { ...value, id: task.id, status: !executionStopped && current.status === "stopped" ? "stopping" : current.status, executionStopped, next: executionStopped ? "任务执行已结束；已提交的外部作业或已发生的操作不代表已撤销，不能承诺回滚" : "停止请求已发出，但当前尚不能确认执行已结束；不能宣称已经停止，也不要循环查询" };
+      const childHint = current.scheduleTemplateId
+        ? `（仅停止了本次执行；周期定时模板 ${current.scheduleTemplateId} 仍处于启用状态，如需暂停后续周期请停止该模板。）`
+        : "";
+      return {
+        ...value,
+        id: task.id,
+        status: !executionStopped && current.status === "stopped" ? "stopping" : current.status,
+        executionStopped,
+        next: (executionStopped ? "任务执行已结束；已提交的外部作业或已发生的操作不代表已撤销，不能承诺回滚" : "停止请求已发出，但当前尚不能确认执行已结束；不能宣称已经停止，也不要循环查询") + childHint,
+      };
     }
     // A reply typed in the chat window is already visible there; only replies made elsewhere (task detail, work panel) are echoed as a quoted bubble.
     if (chatReply && echoChatReply) {
@@ -4966,10 +5309,18 @@ export class Employee {
     const scheduledRows = await this.store.employeeScheduledTasks(this.employeeId);
     const tasks = scheduledRows.map((row) => JSON.parse(row.data) as Task);
     const scheduledIds = tasks.map((task) => task.id);
-    const runs = startMs < endMs
-      ? ((await this.store.employeeScheduleRuns(this.employeeId, scheduledIds, startMs, endMs)) as ScheduleRunLike[])
-      : [];
+    const [runs, childRows] = startMs < endMs
+      ? await Promise.all([
+          this.store.employeeScheduleRuns(this.employeeId, scheduledIds, startMs, endMs) as Promise<ScheduleRunLike[]>,
+          this.store.employeeScheduleChildrenInRange(this.employeeId, scheduledIds, startMs, endMs),
+        ])
+      : [[], []];
     const known = new Set(scheduledIds);
+    for (const row of childRows) {
+      if (known.has(row.id)) continue;
+      known.add(row.id);
+      tasks.push(JSON.parse(row.data) as Task);
+    }
     const missingIds = [...new Set(runs.map((run) => run.taskId).filter((id) => Boolean(id) && !known.has(id)))];
     if (missingIds.length) {
       const extra = await this.store.employeeTasksByIds(missingIds);
@@ -5179,29 +5530,27 @@ export class Employee {
   async updateSchedule(taskId: string, a: Obj, now = Date.now()) {
     return this.update((s) => {
       const t = this.task(s, taskId);
+      assert(!t.scheduleTemplateId, `该任务为定时执行的单次记录，请编辑其所属定时模板 ${t.scheduleTemplateId}`);
       assert(!!t.schedule, "该任务不是定时会话");
       assert(t.status !== "sealed", SEALED_MESSAGE);
+      const isTemplate = isScheduleTemplate(t) && !isLegacyInFlightCycle(t);
+      const activeChild = isTemplate ? this.activeChildOf(s, t.id) : undefined;
       const hasEdits = "title" in a || "text" in a || "repeat" in a || a.date !== undefined || a.time !== undefined || a.dueAt !== undefined;
       if (a.enabled === false && !hasEdits) {
         if (!ended(t.status)) {
-          t.status = "stopped";
-          t.nextCheckAt = 0;
-          delete t.waitingAssist;
-          delete t.waitStreak;
-          const stopSessions = [...new Set([this.busy.get(t.id)?.session, t.workSession, t.computerSession, t.backgroundWait?.session].filter((v): v is string => typeof v === "string" && !!v))];
-          this.clearBackgroundWait(t);
-          for (const session of stopSessions)
-            this.runtime.cancel(session);
-          this.store.afterCommit(() => {
-            this.releaseWorkspace(t.id, false, undefined, true);
-            if (stopSessions.length) void this.runtime.cleanupTaskBackground?.(stopSessions);
-            this.clearSlotContention();
-          });
-          if (!this.busy.has(t.id)) t.finishedAt = now;
+          this.stopTaskInState(s, t, now);
+          this.store.afterCommit(() => this.clearSlotContention());
+        }
+        if (activeChild) {
+          this.stopTaskInState(s, activeChild, now);
+          this.syncTemplateFromChild(s, activeChild, now);
         }
         return { id: t.id, status: t.status, schedule: t.schedule, dateKey: beijingDateKey(t.schedule.dueAt) };
       }
-      assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行，请先停止后再修改");
+      // Recurring templates allow editing while a child run is active (applies cleanly to future runs); one-shot schedules block while running.
+      if (!isTemplate) {
+        assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行，请先停止后再修改");
+      }
       if (t.backgroundWait) {
         const bgSessions = [...new Set([t.backgroundWait.session, t.workSession, t.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
         this.clearBackgroundWait(t);
@@ -5250,13 +5599,15 @@ export class Employee {
         dueAt,
         ...(repeat ? { repeat } : {}),
         request: formatScheduleRequest(repeat, dueAt, t.text),
+        ...(t.schedule.byOwner === false ? { byOwner: false } : {}),
+        ...(t.schedule.queuedFire && a.enabled !== false ? { queuedFire: t.schedule.queuedFire } : {}),
       };
       if (a.enabled === false) {
-        t.status = "stopped";
-        t.nextCheckAt = 0;
-        t.finishedAt = now;
-        delete t.waitingAssist;
-        delete t.waitStreak;
+        this.stopTaskInState(s, t, now);
+        if (activeChild) {
+          this.stopTaskInState(s, activeChild, now);
+          this.syncTemplateFromChild(s, activeChild, now);
+        }
       } else if (a.enabled === true || !ended(t.status)) {
         t.status = "deferred";
         t.nextCheckAt = dueAt;
@@ -5268,13 +5619,20 @@ export class Employee {
       return { id: t.id, status: t.status, schedule: t.schedule, dateKey: beijingDateKey(dueAt) };
     });
   }
-  /** 立即触发一条定时会话。 */
+  /** 立即触发一条定时会话。周期定时模板会派生独立子任务而不打乱原有下次触发时刻。 */
   async runScheduleNow(taskId: string, now = Date.now()) {
     return this.update((s) => {
       assert(!s.sleeping, "热心市民正在睡眠中，请先在设置中关闭睡眠模式后再执行");
       const t = this.task(s, taskId);
+      assert(!t.scheduleTemplateId, `该任务为定时执行的单次记录，请从所属定时模板 ${t.scheduleTemplateId} 触发`);
       assert(!!t.schedule, "该任务不是定时会话");
       assert(t.status !== "sealed", SEALED_MESSAGE);
+      if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
+        const activeChild = this.activeChildOf(s, t.id);
+        assert(!activeChild && !this.busy.has(t.id) && t.status !== "running", "定时会话正在执行中");
+        const child = this.spawnScheduleChild(s, t, now, "manual", "queued");
+        return { id: t.id, runTaskId: child.id, status: child.status, dateKey: beijingDateKey(now) };
+      }
       assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行中");
       if (t.backgroundWait) {
         const bgSessions = [...new Set([t.backgroundWait.session, t.workSession, t.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
@@ -5305,26 +5663,44 @@ export class Employee {
       return { id: t.id, status: t.status, dateKey: beijingDateKey(now) };
     });
   }
-  /** 删除一条非运行中的定时会话（支持直接删除未触发的定时会话）。 */
+  /** 删除一条非运行中的定时会话（支持直接删除未触发的定时会话；周期模板同时清理其子执行与共享简报）。 */
   async deleteSchedule(taskId: string) {
     let cleanupChain: { ownerId?: string; cwd?: string; remaining: Task[] } | undefined;
     const out = await this.update(async (s) => {
       const t = this.task(s, taskId);
+      assert(!t.scheduleTemplateId, `该任务为定时执行的单次记录，请使用删除任务记录或删除所属定时模板 ${t.scheduleTemplateId}`);
       assert(!!t.schedule, "该任务不是定时会话");
-      assert(!this.busy.has(t.id) && t.status !== "running", "定时会话正在执行，请先停止后再删除");
+      const activeChild = isScheduleTemplate(t) ? this.activeChildOf(s, t.id) : undefined;
+      assert(!activeChild && !this.busy.has(t.id) && t.status !== "running", "定时会话正在执行，请先停止后再删除");
       const removedCwd = t.cwd;
       const ownerId = s.ownerId;
-      const delSessions = [...new Set([t.backgroundWait?.session, t.workSession, t.computerSession].filter((v): v is string => typeof v === "string" && !!v))];
-      this.clearBackgroundWait(t);
-      s.tasks = s.tasks.filter((v) => v.id !== t.id);
+      const toRemove = isScheduleTemplate(t)
+        ? s.tasks.filter((v) => v.id === t.id || v.scheduleTemplateId === t.id)
+        : [t];
+      const removedSet = new Set(toRemove.map((v) => v.id));
+      const delSessions = [
+        ...new Set(
+          toRemove.flatMap((v) => [v.backgroundWait?.session, v.workSession, v.computerSession]).filter((v): v is string => typeof v === "string" && !!v),
+        ),
+      ];
+      for (const v of toRemove) this.clearBackgroundWait(v);
+      s.tasks = s.tasks.filter((v) => !removedSet.has(v.id));
       cleanupChain = { ownerId, cwd: removedCwd, remaining: [...s.tasks] };
-      s.runs = s.runs.filter((r) => r.taskId !== t.id);
-      await removeTaskPreviews(this.store, this.employeeId, t.id);
-      await this.store.files.remove(this.store.files.task(this.employeeId, t.id), ownerId);
+      s.runs = s.runs.filter((r) => !removedSet.has(r.taskId));
+      for (const v of toRemove) {
+        await removeTaskPreviews(this.store, this.employeeId, v.id);
+        await this.store.files.remove(this.store.files.task(this.employeeId, v.id), ownerId);
+      }
+      if (isScheduleTemplate(t)) {
+        await this.store.remove(TASK_BRIEF_KIND, templateBriefKey(t.id)).catch(() => {});
+      }
+      const removedIds = [...removedSet];
       this.store.afterCommit(() => {
-        this.releaseWorkspace(t.id, false, undefined, true);
+        for (const rid of removedIds) {
+          this.releaseWorkspace(rid, false, undefined, true);
+          this.runtime.taskFinished?.(rid);
+        }
         if (delSessions.length) void this.runtime.cleanupTaskBackground?.(delSessions);
-        this.runtime.taskFinished?.(t.id);
       });
       return { ok: true, id: t.id };
     });
@@ -5343,7 +5719,11 @@ export class Employee {
       id: task.id,
       key: task.key || "",
       status: task.status,
-      busy: this.busy.has(task.id) || task.status === "running" || !!task.backgroundWait,
+      busy:
+        this.busy.has(task.id) ||
+        task.status === "running" ||
+        !!task.backgroundWait ||
+        (isScheduleTemplate(task) && Boolean(this.activeChildOf(s, task.id))),
       seenEvidence: task.seenEvidence,
       seenEvents: task.seenEvents,
     }));
@@ -5509,6 +5889,227 @@ export class Employee {
     task.nextCheckAt = 0;
     return true;
   }
+  private activeChildOf(s: EmployeeState, templateId: string): Task | undefined {
+    return s.tasks.find((c) => c.scheduleTemplateId === templateId && !ended(c.status));
+  }
+  private stopTaskInState(s: EmployeeState, target: Task, now: number): { sessions: string[]; wasActive: boolean } {
+    const wasActive = !ended(target.status);
+    target.status = "stopped";
+    target.nextCheckAt = 0;
+    delete target.waitingAssist;
+    delete target.waitStreak;
+    if (target.schedule) delete target.schedule.queuedFire;
+    const stopSessions = [
+      ...new Set(
+        [this.busy.get(target.id)?.session, target.workSession, target.computerSession, target.backgroundWait?.session].filter(
+          (v): v is string => typeof v === "string" && !!v,
+        ),
+      ),
+    ];
+    this.clearBackgroundWait(target);
+    delete target.partialDelivery;
+    delete target.approvedPartial;
+    clearActionApprovalState(target);
+    delete target.lastUnmet;
+    delete target.lastUnmetGuard;
+    target.result = "用户停止：续做前核对外部操作，不要重放。";
+    for (const session of stopSessions) this.runtime.cancel(session);
+    this.store.afterCommit(() => {
+      this.releaseWorkspace(target.id, false, undefined, true);
+      if (stopSessions.length) void this.runtime.cleanupTaskBackground?.(stopSessions);
+    });
+    if (!this.busy.has(target.id)) target.finishedAt = now;
+    return { sessions: stopSessions, wasActive };
+  }
+  /** Spawn an independent immutable per-run child task for a recurring Schedule Template (shared workspace, fresh workSession). */
+  private spawnScheduleChild(
+    s: EmployeeState,
+    template: Task,
+    now: number,
+    trigger: "schedule" | "manual" | "queued_catchup",
+    initialStatus: "running" | "queued",
+  ): Task {
+    const stats = (template.scheduleStats = { ...emptyScheduleStats(), ...(template.scheduleStats || {}) });
+    if (stats.totalRuns === 0 && !stats.latestDeliveredSummary && (template.workSession || template.summary || template.result)) {
+      const legacySummary = excerpt(template.summary || template.result, 400);
+      if (legacySummary) stats.latestDeliveredSummary = legacySummary;
+    }
+    const runSeq = stats.totalRuns + 1;
+    const childId = id("t");
+    const execution = template.execution ? clone(template.execution) : this.bindExecution(s).execution;
+    const titleSnap = templateDisplayTitle(template);
+    const priorRun: PriorScheduleRunSnapshot | undefined =
+      stats.latestRunId && stats.latestRunId !== childId && (stats.latestRunSummary || stats.latestRunStatus)
+        ? {
+            id: stats.latestRunId,
+            ...(typeof stats.latestRunSeq === "number" ? { runSeq: stats.latestRunSeq } : {}),
+            ...(typeof stats.latestRunAt === "number" ? { at: stats.latestRunAt } : {}),
+            ...(stats.latestRunStatus ? { status: stats.latestRunStatus } : {}),
+            silent: Boolean(stats.latestRunSilent),
+            ...(stats.latestRunSummary ? { summary: clip(stats.latestRunSummary, 400) } : {}),
+          }
+        : undefined;
+    const handoffBits: string[] = [];
+    if (stats.latestRunSeq && stats.latestRunSummary) {
+      handoffBits.push(`上轮(#${stats.latestRunSeq},${stats.latestRunSilent ? "静默" : stats.latestRunStatus || "done"}): ${clip(stats.latestRunSummary, 160)}`);
+    }
+    if (stats.latestDeliveredSummary && stats.latestDeliveredSummary !== stats.latestRunSummary) {
+      handoffBits.push(`最近交付: ${clip(stats.latestDeliveredSummary, 180)}`);
+    }
+    const priorRunHandoff = handoffBits.length ? clip(handoffBits.join(" | "), 400) : undefined;
+    const standingSupplements = Array.isArray(template.scheduleSupplements) && template.scheduleSupplements.length
+      ? "[定时模板长期补充]\n" + template.scheduleSupplements.join("\n")
+      : "";
+    const child: Task = {
+      id: childId,
+      ...(template.title ? { title: template.title } : {}),
+      text: template.text,
+      status: initialStatus,
+      createdAt: now,
+      profile: template.profile || "lightweight",
+      cwd: template.cwd || s.cwd,
+      ...(template.workspaceId ? { workspaceId: template.workspaceId } : {}),
+      owner: clone(template.owner || { token: s.ownerId || "", name: "" }),
+      employeeId: this.employeeId,
+      execution,
+      ...(template.deviceOnly ? { deviceOnly: true } : {}),
+      ...(template.group ? { group: clone(template.group) } : {}),
+      ...(template.chatSource ? { chatSource: clone(template.chatSource) } : {}),
+      ...(template.attachments ? { attachments: clone(template.attachments) } : {}),
+      key: "",
+      origin: template.id,
+      scheduleTemplateId: template.id,
+      runSeq,
+      scheduleFiredAt: now,
+      scheduleTrigger: trigger,
+      scheduleByOwner: template.schedule?.byOwner !== false && (!template.group || Boolean(template.group.byOwner)),
+      scheduleRequest: template.schedule?.request || template.text,
+      templateTitle: titleSnap,
+      ...(priorRun ? { priorRun } : {}),
+      ...(priorRunHandoff ? { priorRunHandoff } : {}),
+      ...(standingSupplements ? { answer: standingSupplements } : {}),
+      wake: {
+        id: trigger === "manual" ? `schedule:manual:${now}` : `schedule:${now}`,
+        kind: "schedule",
+        at: now,
+        text: [...String(template.schedule?.request || template.text || "")].slice(0, 200).join(""),
+        item: String(template.key || template.id),
+        userInitiated: trigger === "manual",
+      },
+      proactive: trigger !== "manual",
+      nextCheckAt: 0,
+      plan: [],
+      progress: [],
+      seenEvents: [],
+      seenEvidence: [],
+      inbox: [],
+      waiting: "",
+    };
+    stats.totalRuns = runSeq;
+    stats.activeRunId = child.id;
+    stats.activeRunStatus = child.status;
+    stats.latestRunId = child.id;
+    stats.latestRunSeq = runSeq;
+    stats.latestRunAt = now;
+    stats.latestRunStatus = child.status;
+    delete stats.latestRunEndedAt;
+    delete stats.latestRunSilent;
+    s.tasks.push(child);
+    return child;
+  }
+  /** Sync a recurring Schedule Template's `scheduleStats` when a child run transitions or finishes; prunes excess pure-silent ended children (>50). */
+  private syncTemplateFromChild(s: EmployeeState, child: Task, now: number): { pruneSessions: string[]; triggerCatchup: boolean } {
+    if (!child.scheduleTemplateId) return { pruneSessions: [], triggerCatchup: false };
+    const template = s.tasks.find((item) => item.id === child.scheduleTemplateId);
+    if (!template) return { pruneSessions: [], triggerCatchup: false };
+    const stats = (template.scheduleStats = { ...emptyScheduleStats(), ...(template.scheduleStats || {}) });
+    if (typeof child.runSeq === "number" && child.runSeq > stats.totalRuns) stats.totalRuns = child.runSeq;
+    if (!ended(child.status)) {
+      stats.activeRunId = child.id;
+      stats.activeRunStatus = child.status;
+      if (stats.latestRunId === child.id) stats.latestRunStatus = child.status;
+      if (["waiting", "approval"].includes(child.status) && template.schedule?.queuedFire) {
+        delete template.schedule.queuedFire;
+        if (template.schedule.repeat && !(template.schedule.dueAt > 0) && !ended(template.status)) {
+          template.status = "done";
+          template.nextCheckAt = 0;
+          template.finishedAt = now;
+        }
+      }
+      return { pruneSessions: [], triggerCatchup: false };
+    }
+    if (!child._statsCounted) {
+      child._statsCounted = true;
+      if (child.status === "done" && child.silent) stats.silentRuns++;
+      else if (child.status === "done") stats.deliveredRuns++;
+      else stats.failedRuns++;
+    }
+    if (stats.activeRunId === child.id) {
+      delete stats.activeRunId;
+      delete stats.activeRunStatus;
+    }
+    if (!stats.latestRunSeq || (child.runSeq || 0) >= stats.latestRunSeq) {
+      stats.latestRunId = child.id;
+      stats.latestRunSeq = child.runSeq;
+      stats.latestRunAt = child.scheduleFiredAt || child.createdAt;
+      stats.latestRunEndedAt = child.finishedAt || now;
+      stats.latestRunStatus = child.status;
+      stats.latestRunSilent = Boolean(child.silent);
+      stats.latestRunSummary = excerpt(child.summary || child.result, 300) || undefined;
+    }
+    if (child.status === "done" && !child.silent) {
+      stats.latestDeliveredRunId = child.id;
+      stats.latestDeliveredAt = child.finishedAt || now;
+      stats.latestDeliveredSummary = excerpt(child.summary || child.result, 400) || undefined;
+      template.summary = child.summary || excerpt(child.result, 400);
+      template.result = child.summary || child.result;
+    }
+    let triggerCatchup = false;
+    if (template.schedule?.queuedFire) {
+      if (child.status === "done" && !ended(template.status)) {
+        template.nextCheckAt = Math.min(template.nextCheckAt || now, now);
+        triggerCatchup = true;
+      } else {
+        delete template.schedule.queuedFire;
+      }
+    }
+    if (
+      !triggerCatchup &&
+      template.schedule?.repeat &&
+      !(template.schedule.dueAt > 0) &&
+      !template.schedule.queuedFire &&
+      !ended(template.status)
+    ) {
+      template.status = "done";
+      template.nextCheckAt = 0;
+      template.finishedAt = now;
+    }
+    const pruneSessions: string[] = [];
+    if (child.status === "done" && child.silent) {
+      const pureSilent = s.tasks
+        .filter(
+          (c) =>
+            c.scheduleTemplateId === template.id &&
+            c.status === "done" &&
+            c.silent === true &&
+            !c.deliverable &&
+            !c.deliverableFiles?.length &&
+            !c.preview &&
+            !c.stepOutputs?.length,
+        )
+        .sort((a, b) => (a.runSeq || 0) - (b.runSeq || 0) || (a.createdAt || 0) - (b.createdAt || 0));
+      if (pureSilent.length > SCHEDULE_SILENT_RUN_RETENTION) {
+        const drop = pureSilent.slice(0, pureSilent.length - SCHEDULE_SILENT_RUN_RETENTION);
+        const dropIds = new Set(drop.map((c) => c.id));
+        s.tasks = s.tasks.filter((item) => !dropIds.has(item.id));
+        for (const old of drop) {
+          if (old.workSession) pruneSessions.push(old.workSession);
+          if (old.computerSession) pruneSessions.push(old.computerSession);
+        }
+      }
+    }
+    return { pruneSessions, triggerCatchup };
+  }
   /** 重复周期的一轮结束：还是这一条，下一拍再做用户点名的那一件，不补跑错过的每一拍。 */
   private armSchedule(task: Task, now: number, boundarySeq = 0) {
     const schedule = task.schedule;
@@ -5620,6 +6221,12 @@ export class Employee {
       probeHasPhase2 = false,
       probeHasDeferredQuantum = false,
       needsTx = false;
+    const probeActiveChildren = new Map<string, Task>();
+    for (const task of probeTasks) {
+      if (task.scheduleTemplateId && !ended(task.status)) {
+        probeActiveChildren.set(task.scheduleTemplateId, task);
+      }
+    }
     for (const task of probeTasks) {
       const session = task.side === "computer" ? task.computerSession : task.workSession;
       const marker = task.backgroundWait, live = this.suspensions.get(task.id);
@@ -5636,6 +6243,35 @@ export class Employee {
       }
       if (task.status === "running" && !this.busy.has(task.id) && !this.runtime.isRunning(session)) {
         needsTx = true;
+        continue;
+      }
+      if (isScheduleTemplate(task) && !isLegacyInFlightCycle(task)) {
+        if (ended(task.status)) continue;
+        const activeChild = probeActiveChildren.get(task.id);
+        const due = task.schedule?.dueAt || 0;
+        if (activeChild) {
+          if (due > now) probeNext = Math.min(probeNext, due);
+          else if (due > 0) needsTx = true;
+          continue;
+        }
+        const waitClient = task.deviceOnly && task.execution?.localAgent ? task.execution.clientId : undefined;
+        if (waitClient && !this.waitClientReady(task.execution?.ownerId || profile.ownerId, waitClient)) continue;
+        if (!task.schedule?.queuedFire && due > now) {
+          probeNext = Math.min(probeNext, due);
+          continue;
+        }
+        if (!task.schedule?.queuedFire && due <= 0) continue;
+        probeHasPhase2 = true;
+        if (globalAvail <= 0) {
+          probeGlobalContended = true;
+          if (localAvail <= 0) probeLocalContended = true;
+          continue;
+        }
+        if (localAvail <= 0) {
+          probeLocalContended = true;
+          continue;
+        }
+        if (maxClaim > 0 && matchesMode(task)) needsTx = true;
         continue;
       }
       const due = task.schedule?.repeat ? task.schedule.dueAt || 0 : 0;
@@ -5722,6 +6358,7 @@ export class Employee {
               marker.ready = true;
               task.status = (task.nextCheckAt || 0) > now ? "deferred" : "queued";
               task.queueReason = "后台结果已就绪，等待执行名额后续做。";
+              if (task.scheduleTemplateId) this.syncTemplateFromChild(s, task, now);
               changed = true;
               this.store.afterCommit(() => {
                 this.suspensions.delete(task.id);
@@ -5744,6 +6381,7 @@ export class Employee {
               );
               if (nextStatus === "recovering") task.nextCheckAt = Math.max(task.nextCheckAt, due);
               else if (nextStatus === "waiting" && before !== "waiting") cappedWaiting.push(task.id);
+              if (task.scheduleTemplateId) this.syncTemplateFromChild(s, task, now);
               changed = true;
               this.store.afterCommit(() => {
                 this.unpinParkedWorkspace(task.id, staleToken, false);
@@ -5755,6 +6393,7 @@ export class Employee {
           if (task.status === "running" && !this.busy.has(task.id) && !this.runtime.isRunning(session)) {
             const nextStatus = this.recover(task, "执行者已退出，修复遗留运行状态；续做前检查外部操作。", now, undefined, "restart");
             if (nextStatus === "waiting") cappedWaiting.push(task.id);
+            if (task.scheduleTemplateId) this.syncTemplateFromChild(s, task, now);
             changed = true;
           }
         }
@@ -5762,6 +6401,38 @@ export class Employee {
         for (const t of s.tasks) {
           const due = t.schedule?.repeat ? t.schedule.dueAt || 0 : 0;
           if (!due || ["stopped", "cancelled", "sealed", "done"].includes(t.status)) continue;
+          if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
+            const activeChild = this.activeChildOf(s, t.id);
+            if (activeChild) {
+              if (due > now) {
+                next = Math.min(next, due);
+              } else {
+                const upcoming = nextRepeatDue(t.schedule!.repeat!, now);
+                const runnableChild = ["queued", "running", "recovering", "deferred"].includes(activeChild.status);
+                if (upcoming) {
+                  t.schedule!.dueAt = upcoming;
+                  t.nextCheckAt = upcoming;
+                  next = Math.min(next, upcoming);
+                  if (runnableChild && !t.schedule!.queuedFire) {
+                    t.schedule!.queuedFire = { at: now, eventId: `schedule:${due}` };
+                  }
+                } else {
+                  t.schedule!.dueAt = 0;
+                  t.nextCheckAt = 0;
+                  if (runnableChild) {
+                    if (!t.schedule!.queuedFire) {
+                      t.schedule!.queuedFire = { at: now, eventId: `schedule:${due}` };
+                    }
+                  } else {
+                    t.status = "done";
+                    t.finishedAt = now;
+                  }
+                }
+                changed = true;
+              }
+            }
+            continue;
+          }
           if (due > now) next = Math.min(next, due);
           else if (this.busy.has(t.id) || t.status === "running" || t.backgroundWait) {
             if (!t.schedule!.queuedFire) {
@@ -5778,11 +6449,59 @@ export class Employee {
         const rank = (t: Task) => {
           if (t.backgroundWait?.ready || (t.quantumYield && !t.quantumYield.deferOnce)) return 0;
           if (t.quantumYield?.deferOnce) return 3;
-          return t.schedule || t.proactive ? 2 : 1;
+          return t.schedule || t.scheduleTemplateId || t.proactive ? 2 : 1;
         };
         const ordered = [...s.tasks].sort((a, b) => rank(a) - rank(b));
         let claimed = 0;
         for (const t of ordered) {
+          if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
+            if (ended(t.status)) continue;
+            if (this.activeChildOf(s, t.id)) continue;
+            const waitClient = t.deviceOnly && t.execution?.localAgent ? t.execution.clientId : undefined;
+            if (waitClient && !this.waitClientReady(t.execution?.ownerId || s.ownerId, waitClient)) continue;
+            const due = t.schedule?.dueAt || 0;
+            const hasQueuedFire = Boolean(t.schedule?.queuedFire);
+            if (!hasQueuedFire && due > now) {
+              next = Math.min(next, due);
+              continue;
+            }
+            if (!hasQueuedFire && due <= 0) continue;
+            if (claimed >= maxClaim || !matchesMode(t)) {
+              resHasPhase2 = true;
+              continue;
+            }
+            if (globalSlots <= 0 || localSlots <= 0) {
+              resHasPhase2 = true;
+              if (globalSlots <= 0) resGlobalContended = true;
+              if (localSlots <= 0) resLocalContended = true;
+              continue;
+            }
+            const trigger = hasQueuedFire ? "queued_catchup" : "schedule";
+            if (due <= now) {
+              const upcoming = nextRepeatDue(t.schedule!.repeat!, now);
+              if (upcoming) {
+                t.schedule!.dueAt = upcoming;
+                t.nextCheckAt = upcoming;
+                next = Math.min(next, upcoming);
+              } else {
+                t.status = "done";
+                t.nextCheckAt = 0;
+                t.finishedAt = now;
+              }
+            } else {
+              t.nextCheckAt = due;
+              next = Math.min(next, due);
+            }
+            delete t.schedule!.queuedFire;
+            const child = this.spawnScheduleChild(s, t, now, trigger, "running");
+            this.busy.set(child.id, { computer: false, session: "" });
+            globalSlots--;
+            localSlots--;
+            claimed++;
+            jobs.push(Object.assign(clone(child), { _scheduledFire: true }));
+            changed = true;
+            continue;
+          }
           const canStart = ["queued", "deferred", "recovering"].includes(t.status) || (t.status === "failed" && !!t.schedule);
           if (this.busy.has(t.id) || !canStart || (t.backgroundWait && !t.backgroundWait.ready))
             continue;
@@ -5875,6 +6594,7 @@ export class Employee {
           delete t.backgroundWait;
           delete t.quantumYield;
           delete t.backoffYield;
+          if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, now);
           const scheduledFire =
             !!t.schedule &&
             !resumingResult &&
@@ -5993,7 +6713,7 @@ export class Employee {
       if (!session) {
         const model = requireSceneModel(cfg as Config, scene);
         const created = await this.store.newSession({
-          title: initial.name + " · " + [...planned.text.split("\n")[0]].slice(0, 30).join(""),
+          title: initial.name + " · " + (planned.scheduleTemplateId && planned.runSeq ? `#${planned.runSeq} ` : "") + [...planned.text.split("\n")[0]].slice(0, 30).join(""),
           cwd: planned.cwd,
           ...planned.execution,
           scene,
@@ -6004,6 +6724,19 @@ export class Employee {
           ...(computer ? { relayComputer: true } : {}),
         });
         session = created.id;
+        // Seed recurring child session's task_brief notes ONLY (never phases) from the template's rolling brief.
+        if (!computer && planned.scheduleTemplateId) {
+          const tplBrief = await loadTaskBrief(this.store, templateBriefKey(planned.scheduleTemplateId)).catch(() => undefined);
+          if (tplBrief?.notes?.length) {
+            await this.store.save(TASK_BRIEF_KIND, session, {
+              parentSession: session,
+              taskId: planned.id,
+              notes: clone(tplBrief.notes),
+              phases: [],
+              updatedAt: Date.now(),
+            });
+          }
+        }
       }
       this.busy.get(planned.id)!.session = session;
       const rowsBefore = (await this.store.sharedMessages(session)).rows, continuing = rowsBefore.some((message) => message.role === "user");
@@ -6079,12 +6812,7 @@ export class Employee {
           await this.save(prof);
         }
         current.recalledMemoryIds = recalledMemories.map((m) => m.id);
-        await this.store.putEmployeeTask(this.employeeId, current.id, !ended(current.status), current.createdAt || now, JSON.stringify(current), {
-          status: typeof current.status === "string" ? current.status : "",
-          groupId: typeof current.group?.groupId === "string" ? current.group.groupId : null,
-          chainId: typeof current.chainId === "string" ? current.chainId : null,
-          hasSchedule: Boolean(current.schedule),
-        });
+        await this.store.putEmployeeTask(this.employeeId, current.id, !ended(current.status), current.createdAt || now, JSON.stringify(current), taskMetaOf(current));
         await this.store.insertEmployeeRun(
           this.employeeId,
           current.id,
@@ -6100,20 +6828,64 @@ export class Employee {
       if (computer && !this.runtime.isolated) stopMonitor = this.monitorComputer(task.id, session);
       const snapshot = JSON.stringify({ plan: task.plan, planRevision: task.planRevision || 0, revision: task.revision || 0, progress: task.progress?.at(-1), checkpoint: task.checkpoint, stepOutputs: task.stepOutputs?.map(({ step, label, session, ref, files }: Obj) => ({ step, label: clip(label, 100), session, ref, files: files?.map((file: FileRef) => file.name) })) });
       const memoryBlock = formatMemoriesForPrompt(memories);
-      const ownerSchedule = !!task.schedule && task.schedule.byOwner !== false && (!task.group || task.group.byOwner);
-      const scheduleNote = task.schedule
+      const isRecurringChild = Boolean(task.scheduleTemplateId);
+      const ownerSchedule =
+        (!!task.schedule && task.schedule.byOwner !== false && (!task.group || task.group.byOwner)) ||
+        (isRecurringChild && task.scheduleByOwner !== false && (!task.group || task.group.byOwner));
+      const scheduleNote = task.schedule || isRecurringChild
         ? "\n这是用户设定的定时任务，只做这一件已经记下的事，不要另找工作。" +
           (ownerSchedule
             ? "若本条定时说明或当前工作原则已明确长期授权特定操作（如按规则修复代码、提交推送开发分支、或向指定群/测试群/接口发送通知且无需询问确认），在明确授权的目标与范围内直接执行并推进，不要因历史会话曾询问过或通用对外发送提醒而反复调用 task_request_approval / task_ask_user。"
             : "") +
-          (task.schedule.repeat
-            ? "本拍若按规则无需交付（如静默巡检结束），直接结束本轮即可，系统会自动排到下一周期，不要调用 task_wait 等待下一拍（task_wait 仅用于等待本拍内已提交的外部异步作业或第三方回复）。"
+          (task.schedule?.repeat || isRecurringChild
+            ? "本拍若按规则无需交付（如静默巡检结束），直接结束本轮即可，系统会自动记录静默结束并排到下一周期，不要调用 task_wait 等待下一拍（task_wait 仅用于等待本拍内已提交的外部异步作业或第三方回复）。"
             : "") +
           "仅当缺少必要文件、遇到合并冲突、下一步将执行未授权或超出授权范围的对外发送/提交/不可逆操作时，停下来问用户，不要自行扩大授权。"
         : "";
+      let scheduleHandoff = "";
+      if (!continuing && !computer && isRecurringChild && task.scheduleTemplateId) {
+        const template = await this.findTask(task.scheduleTemplateId);
+        const stats = template?.scheduleStats;
+        const handoffPayload: Obj = {
+          templateId: task.scheduleTemplateId,
+          runSeq: task.runSeq || 1,
+          schedule: task.scheduleRequest || template?.schedule?.request,
+          ...(task.scheduleTrigger ? { trigger: task.scheduleTrigger } : {}),
+        };
+        const prior = task.priorRun;
+        if (prior && (prior.summary || prior.status)) {
+          handoffPayload.lastRun = {
+            ...(prior.id ? { id: prior.id } : {}),
+            ...(typeof prior.runSeq === "number" ? { runSeq: prior.runSeq } : {}),
+            ...(typeof prior.at === "number" ? { at: beijingDateTime(prior.at) } : {}),
+            ...(prior.status ? { status: prior.status } : {}),
+            silent: Boolean(prior.silent),
+            ...(prior.summary ? { summary: clip(prior.summary, 400) } : {}),
+          };
+        }
+        if (stats?.latestDeliveredSummary) {
+          const sameAsLastRun = Boolean(prior?.id && stats.latestDeliveredRunId && stats.latestDeliveredRunId === prior.id);
+          if (!sameAsLastRun) {
+            handoffPayload.lastDeliveredRun = {
+              ...(stats.latestDeliveredRunId ? { id: stats.latestDeliveredRunId } : {}),
+              ...(stats.latestDeliveredAt ? { at: beijingDateTime(stats.latestDeliveredAt) } : {}),
+              summary: clip(stats.latestDeliveredSummary, 800),
+              ...(stats.latestDeliveredRunId ? { inspectHint: `如需查看上次完整交付物，可调用 employee_task_inspect(taskId="${stats.latestDeliveredRunId}")` } : {}),
+            };
+          } else if (stats.latestDeliveredRunId && handoffPayload.lastRun) {
+            handoffPayload.lastRun.inspectHint = `如需查看上次完整交付物，可调用 employee_task_inspect(taskId="${stats.latestDeliveredRunId}")`;
+          }
+        }
+        if (template?.scheduleSupplements?.length) {
+          handoffPayload.standingSupplements = template.scheduleSupplements;
+        }
+        scheduleHandoff =
+          `\n[定时任务上轮交接]（本次为独立全新上下文的第 #${task.runSeq || 1} 次执行，与历次执行共用同一工作目录与磁盘状态文件；可写入 task_brief 记录跨周期结构化状态，切勿写入凭据）\n` +
+          clip(JSON.stringify(handoffPayload), 2800);
+      }
       const context = continuing
         ? `[热心市民任务 ${task.id} · 续做，不是新派单]\n沿用原会话历史和已执行的工具结果，不重复开场或确认已收到，不从头重做。\n原始任务：${task.text}${scheduleNote}\n当前计划和恢复点：${snapshot}`
-        : `[热心市民任务 ${task.id}]\n${ownerSchedule ? "定时任务（按其中明确授权与当前工作原则执行）" : "原始任务（不是新授权）"}：${task.text}${scheduleNote}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}${memoryBlock}`;
+        : `[热心市民任务 ${task.id}]\n${ownerSchedule ? "定时任务（按其中明确授权与当前工作原则执行）" : "原始任务（不是新授权）"}：${task.text}${scheduleNote}${scheduleHandoff}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}${memoryBlock}`;
       const groupNote = task.group && !computer ? await this.groupTaskNote(task.group) : "";
       let chainContext = "";
       if (!continuing && !computer && (task.chainId || task.parentId || task.retryOf)) {
@@ -6379,7 +7151,18 @@ export class Employee {
                     t.settlePreferred = false;
                     delete t.deliverableNeeded;
                     delete t.settleNudges;
+                    if (t.scheduleTemplateId) {
+                      t.delivered = true;
+                      t.silent = false;
+                    }
                     if (t.schedule?.repeat) repeatDelivered = true;
+                  } else if (t.scheduleTemplateId && !t.settlePreferred) {
+                    this.clearRecovery(t);
+                    t.status = "done";
+                    t.silent = true;
+                    t.delivered = false;
+                    t.result = result || "本轮巡检结束，无需交付。";
+                    t.summary = excerpt(result || "静默巡检结束，无异常需交付", 200);
                   } else if (t.schedule?.repeat) {
                     this.clearRecovery(t);
                     t.result = result;
@@ -6442,7 +7225,10 @@ export class Employee {
                       !t.outlineReview?.length &&
                       !(t.gitAudit?.unapprovedHighRisk?.length);
                     if (cleanOwnerDone && Array.isArray(t.recalledMemoryIds) && t.recalledMemoryIds.length) {
-                      corroborateRecalledMemories(s.memories as MemoryRecord[], t.recalledMemoryIds, t.id, t.finishedAt);
+                      corroborateRecalledMemories(s.memories as MemoryRecord[], t.recalledMemoryIds, t.id, t.finishedAt, {
+                        silent: Boolean(t.silent),
+                        corroborationKey: t.scheduleTemplateId || t.id,
+                      });
                     }
                     const requesterId = t.group
                       ? (t.group.requester.kind === "user" ? t.group.requester.id : undefined)
@@ -6469,6 +7255,7 @@ export class Employee {
                     }
                   }
                 }
+                const templateSync = t.scheduleTemplateId ? this.syncTemplateFromChild(s, t, Date.now()) : { pruneSessions: [] as string[], triggerCatchup: false };
                 // Register suspension BEFORE deleting busy in the same afterCommit so tick() zombie self-heal has zero race window.
                 this.store.afterCommit(() => {
                   if (liveToRegister) {
@@ -6501,8 +7288,15 @@ export class Employee {
                     this.releaseWorkspace(t.id, false, undefined, true);
                     if (terminalSessions.length) void this.runtime.cleanupTaskBackground?.(terminalSessions);
                   }
+                  if (templateSync.pruneSessions.length) {
+                    for (const sid of templateSync.pruneSessions) {
+                      void this.store.deleteSession(sid).catch(() => {});
+                      void this.store.remove(TASK_BRIEF_KIND, sid).catch(() => {});
+                    }
+                  }
                   if (wakeAtAfterCommit !== undefined) this.wake(wakeAtAfterCommit);
                   this.busy.delete(job.id);
+                  if (templateSync.triggerCatchup) this.schedule();
                 });
         });
         parked = willPark;
@@ -6532,10 +7326,10 @@ export class Employee {
           this.runtime.emit("employee_changed", { employeeId: this.employeeId });
         }
       }
-      if ((postProfile.chatSession || task?.group) && task && (["done", "waiting", "approval"].includes(task.status) || repeatDelivered)) {
+      const delivered = (task?.status === "done" && !task?.silent) || repeatDelivered;
+      if ((postProfile.chatSession || task?.group) && task && (delivered || ["waiting", "approval"].includes(task.status))) {
         // Chat stays brief for done (full evidence lives on task.result / TaskDetail / export).
         // waiting/approval keep the full prompt so the user can answer from the bubble.
-        const delivered = task.status === "done" || repeatDelivered;
         const heading = delivered ? "已交付" : task.group ? "需要处理" : "需要你处理";
         const full = delivered
           ? task.summary || task.result || "已完成，详情见任务。"
@@ -6557,7 +7351,14 @@ export class Employee {
           ...(assistImages.length ? { images: assistImages } : {}),
           ...(delivered && task.deliverableFiles?.length ? { files: task.deliverableFiles } : {}),
           ...(delivered && task.preview ? { preview: task.preview } : {}),
-          tasks: [{ id: task.id, title: task.title || task.text.slice(0, 80), status: task.status }],
+          tasks: [
+            {
+              id: task.id,
+              title: task.title || task.text.slice(0, 80),
+              status: task.status,
+              ...(task.scheduleTemplateId ? { scheduleTemplateId: task.scheduleTemplateId, runSeq: task.runSeq } : {}),
+            },
+          ],
         };
         // In a group, a result or a question goes back to whoever asked (see Groups.post).
         await this.toChat(postProfile.chatSession, task.group, message, true);

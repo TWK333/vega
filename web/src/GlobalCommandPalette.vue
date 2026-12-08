@@ -1,7 +1,7 @@
 <script setup vapor>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
-import { taskLabel, taskTone, shortTime } from "./task-status";
+import { isScheduleRun, isScheduleTemplate, scheduleRunStatusLabel, scheduleRunStatusTone, scheduleTemplateStatusLabel, scheduleTemplateStatusTone, shortTime, taskLabel, taskTone } from "./task-status";
 import { taskDisplayTitle } from "./conversation";
 import { highlightParts } from "../../shared/task-search";
 import { isImeEvent } from "./mention.js";
@@ -181,25 +181,30 @@ const taskItems = computed(() => {
   for (let i = 0; i < (props.tasks || []).length; i++) {
     const task = props.tasks[i];
     if (!task?.id) continue;
+    if (!term && task.scheduleTemplateId && task.silent && task.status === "done") continue;
+    const isTpl = isScheduleTemplate(task);
+    const isRun = isScheduleRun(task);
     const title = taskDisplayTitle(task) || task.text || task.title || task.id;
     const empName = task.employeeName || task.memberName || "";
-    const statusText = taskLabel(task.status);
-    const seqStr = task.chainSeq != null ? String(task.chainSeq) : "";
-    let score = scoreText(term, title, `${empName} ${statusText} ${task.branchLabel || ""}`, `${task.id} ${task.key || ""} ${task.text || ""}`);
+    const statusText = isTpl ? scheduleTemplateStatusLabel(task) : isRun ? scheduleRunStatusLabel(task) : taskLabel(task.status);
+    const statusTone = isTpl ? scheduleTemplateStatusTone(task) : isRun ? scheduleRunStatusTone(task) : taskTone(task.status);
+    const seqStr = task.chainSeq != null ? String(task.chainSeq) : (task.runSeq != null ? String(task.runSeq) : "");
+    const schedLabel = isTpl ? "定时规则" : isRun ? `定时 #${task.runSeq || "?"}` : "";
+    let score = scoreText(term, title, `${empName} ${statusText} ${schedLabel} ${task.branchLabel || ""}`, `${task.id} ${task.key || ""} ${task.text || ""}`);
     if (term && seqStr && seqStr === seqTerm) score = Math.max(score, 95);
     if (score < 0) continue;
     const activeBoost = ["waiting", "approval"].includes(task.status) ? 8 : ["running", "recovering"].includes(task.status) ? 5 : 0;
-    const stamp = task.finishedAt || task.createdAt || 0;
+    const stamp = task.finishedAt || task.scheduleFiredAt || task.createdAt || 0;
     out.push({
       key: `task:${task.employeeId || task.memberId || ""}:${task.id}`,
       kind: "task",
       id: task.id,
       title,
-      subtitle: [empName, task.chainSeq ? `#${task.chainSeq}` : "", stamp ? shortTime(stamp) : ""].filter(Boolean).join(" · "),
+      subtitle: [empName, schedLabel, task.chainSeq ? `#${task.chainSeq}` : "", stamp ? shortTime(stamp) : ""].filter(Boolean).join(" · "),
       status: task.status,
       statusLabel: statusText,
-      statusTone: taskTone(task.status),
-      icon: "tasks",
+      statusTone,
+      icon: isTpl || isRun ? "repeat" : "tasks",
       score: score + activeBoost,
       stamp,
       order: i,

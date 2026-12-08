@@ -186,6 +186,8 @@ const EXTRA_INDEXES: ReadonlyArray<readonly [name: string, table: string, sql: s
   ["employee_tasks_employee_schedule", "employee_tasks", "CREATE INDEX employee_tasks_employee_schedule ON employee_tasks(employee,has_schedule,created,seq)"],
   ["employee_tasks_employee_chain", "employee_tasks", "CREATE INDEX employee_tasks_employee_chain ON employee_tasks(employee,chain_id,created,seq)"],
   ["employee_tasks_group_employee", "employee_tasks", "CREATE INDEX employee_tasks_group_employee ON employee_tasks(group_id,employee,created,seq)"],
+  ["employee_tasks_template_seq", "employee_tasks", "CREATE INDEX employee_tasks_template_seq ON employee_tasks(employee,schedule_template_id,schedule_run_seq)"],
+  ["employee_tasks_top_level", "employee_tasks", "CREATE INDEX employee_tasks_top_level ON employee_tasks(employee,active,schedule_template_id,created,seq)"],
   ["web_sessions_expires", "web_sessions", "CREATE INDEX web_sessions_expires ON web_sessions(expiresAt)"],
   ["web_sessions_user_created", "web_sessions", "CREATE INDEX web_sessions_user_created ON web_sessions(userId,createdAt)"],
   ["token_usage_at", "token_usage", "CREATE INDEX token_usage_at ON token_usage(at)"],
@@ -204,7 +206,7 @@ function schema(d: Dialect) {
     "CREATE INDEX sessions_source ON sessions(source)",
     "CREATE INDEX sessions_updated ON sessions(updated DESC)",
     // seq keeps insertion order for tasks created in the same millisecond.
-    `CREATE TABLE employee_tasks(seq ${auto},id ${K} NOT NULL UNIQUE,employee ${K} NOT NULL,active ${I} NOT NULL,created ${I} NOT NULL,data ${T} NOT NULL,status ${K},group_id ${K},chain_id ${K},has_schedule ${I} NOT NULL DEFAULT 0)`,
+    `CREATE TABLE employee_tasks(seq ${auto},id ${K} NOT NULL UNIQUE,employee ${K} NOT NULL,active ${I} NOT NULL,created ${I} NOT NULL,data ${T} NOT NULL,status ${K},group_id ${K},chain_id ${K},has_schedule ${I} NOT NULL DEFAULT 0,schedule_template_id ${K},schedule_run_seq ${I},is_silent ${I} NOT NULL DEFAULT 0,has_active_child ${I} NOT NULL DEFAULT 0)`,
     "CREATE INDEX employee_tasks_employee ON employee_tasks(employee,active,created)",
     `CREATE TABLE employee_runs(id ${auto},employee ${K} NOT NULL,task ${K} NOT NULL,data ${T} NOT NULL)`,
     "CREATE INDEX employee_runs_employee ON employee_runs(employee,id)",
@@ -279,11 +281,16 @@ export type FileStreamSource =
 export type BlobStreamSource =
   | (FileStreamSource & { mime: string })
   | { kind: "buffer"; mime: string; size: number; data: Buffer };
+export type ScheduleRunFilter = "notable" | "all" | "delivered" | "silent" | "failed" | "attention";
 export type EmployeeTaskMeta = {
   status?: string;
   groupId?: string | null;
   chainId?: string | null;
   hasSchedule?: boolean;
+  scheduleTemplateId?: string | null;
+  scheduleRunSeq?: number | null;
+  isSilent?: boolean;
+  hasActiveChild?: boolean;
 };
 export type EmployeeTaskCounts = {
   activeTasks: number;
@@ -299,6 +306,10 @@ function extractTaskMeta(data: string, meta?: EmployeeTaskMeta) {
       groupId: meta.groupId || null,
       chainId: meta.chainId || null,
       hasSchedule: meta.hasSchedule ? 1 : 0,
+      scheduleTemplateId: meta.scheduleTemplateId || null,
+      scheduleRunSeq: typeof meta.scheduleRunSeq === "number" && Number.isFinite(meta.scheduleRunSeq) ? meta.scheduleRunSeq : null,
+      isSilent: meta.isSilent ? 1 : 0,
+      hasActiveChild: meta.hasActiveChild ? 1 : 0,
     };
   }
   try {
@@ -308,9 +319,13 @@ function extractTaskMeta(data: string, meta?: EmployeeTaskMeta) {
       groupId: typeof parsed?.group?.groupId === "string" && parsed.group.groupId ? parsed.group.groupId : null,
       chainId: typeof parsed?.chainId === "string" && parsed.chainId ? parsed.chainId : null,
       hasSchedule: parsed?.schedule ? 1 : 0,
+      scheduleTemplateId: typeof parsed?.scheduleTemplateId === "string" && parsed.scheduleTemplateId ? parsed.scheduleTemplateId : null,
+      scheduleRunSeq: typeof parsed?.runSeq === "number" && Number.isFinite(parsed.runSeq) ? parsed.runSeq : null,
+      isSilent: parsed?.silent ? 1 : 0,
+      hasActiveChild: parsed?.schedule?.repeat && !parsed?.scheduleTemplateId && parsed?.scheduleStats?.activeRunId ? 1 : 0,
     };
   } catch {
-    return { status: "", groupId: null, chainId: null, hasSchedule: 0 };
+    return { status: "", groupId: null, chainId: null, hasSchedule: 0, scheduleTemplateId: null, scheduleRunSeq: null, isSilent: 0, hasActiveChild: 0 };
   }
 }
 const emptyTaskCounts = (): EmployeeTaskCounts => ({ activeTasks: 0, runningTasks: 0, inProgressTasks: 0, attentionTasks: 0, waitingTasks: 0 });
@@ -409,18 +424,49 @@ export class Store {
     if (!cols.has("group_id")) await this.db.exec(`ALTER TABLE employee_tasks ADD COLUMN group_id ${K}`);
     if (!cols.has("chain_id")) await this.db.exec(`ALTER TABLE employee_tasks ADD COLUMN chain_id ${K}`);
     if (!cols.has("has_schedule")) await this.db.exec(`ALTER TABLE employee_tasks ADD COLUMN has_schedule ${I} NOT NULL DEFAULT 0`);
+    let addedScheduleRunCols = false;
+    if (!cols.has("schedule_template_id")) {
+      await this.db.exec(`ALTER TABLE employee_tasks ADD COLUMN schedule_template_id ${K}`);
+      addedScheduleRunCols = true;
+    }
+    if (!cols.has("schedule_run_seq")) {
+      await this.db.exec(`ALTER TABLE employee_tasks ADD COLUMN schedule_run_seq ${I}`);
+      addedScheduleRunCols = true;
+    }
+    if (!cols.has("is_silent")) {
+      await this.db.exec(`ALTER TABLE employee_tasks ADD COLUMN is_silent ${I} NOT NULL DEFAULT 0`);
+      addedScheduleRunCols = true;
+    }
+    if (!cols.has("has_active_child")) {
+      await this.db.exec(`ALTER TABLE employee_tasks ADD COLUMN has_active_child ${I} NOT NULL DEFAULT 0`);
+      addedScheduleRunCols = true;
+    }
+    const updateRow = async (row: { id: string; data: string }) => {
+      const meta = extractTaskMeta(row.data);
+      await this.db.run(
+        "UPDATE employee_tasks SET status=?,group_id=?,chain_id=?,has_schedule=?,schedule_template_id=?,schedule_run_seq=?,is_silent=?,has_active_child=? WHERE id=?",
+        [meta.status, meta.groupId, meta.chainId, meta.hasSchedule, meta.scheduleTemplateId, meta.scheduleRunSeq, meta.isSilent, meta.hasActiveChild, row.id],
+      );
+    };
+    if (addedScheduleRunCols) {
+      let afterSeq = 0;
+      for (;;) {
+        const batch = (await this.db.all("SELECT seq,id,data FROM employee_tasks WHERE seq>? ORDER BY seq LIMIT 500", [afterSeq])) as { seq: number; id: string; data: string }[];
+        if (!batch.length) break;
+        await this.db.transaction(async () => {
+          for (const row of batch) await updateRow(row);
+        });
+        afterSeq = Number(batch.at(-1)!.seq) || afterSeq + 1;
+        if (batch.length < 500) break;
+      }
+      return;
+    }
     // Idempotently backfill legacy rows where status IS NULL (live writes always store a string, "" if absent).
     for (;;) {
       const batch = (await this.db.all("SELECT id,data FROM employee_tasks WHERE status IS NULL LIMIT 500")) as { id: string; data: string }[];
       if (!batch.length) break;
       await this.db.transaction(async () => {
-        for (const row of batch) {
-          const meta = extractTaskMeta(row.data);
-          await this.db.run(
-            "UPDATE employee_tasks SET status=?,group_id=?,chain_id=?,has_schedule=? WHERE id=?",
-            [meta.status, meta.groupId, meta.chainId, meta.hasSchedule, row.id],
-          );
-        }
+        for (const row of batch) await updateRow(row);
       });
       if (batch.length < 500) break;
     }
@@ -963,14 +1009,22 @@ export class Store {
   async employeeTasks(employee: string) {
     return (await this.all("SELECT id,data FROM employee_tasks WHERE employee=? ORDER BY created,seq", employee)) as { id: string; data: string }[];
   }
-  /** All active tasks plus the most recent `finishedLimit` ended tasks (ordered by created,seq). */
-  async employeeTasksPage(employee: string, finishedLimit: number): Promise<{ rows: { id: string; data: string }[]; totalFinishedTasks: number; hasMoreFinishedTasks: boolean }> {
+  /** All active tasks plus the most recent `finishedLimit` ended tasks (ordered by created,seq). By default excludes ended recurring child runs from the ended list. */
+  async employeeTasksPage(
+    employee: string,
+    finishedLimit: number,
+    opts?: { excludeScheduleChildren?: boolean },
+  ): Promise<{ rows: { id: string; data: string }[]; totalFinishedTasks: number; hasMoreFinishedTasks: boolean }> {
     const limit = Math.max(0, Math.floor(finishedLimit));
+    const excludeChildren = opts?.excludeScheduleChildren !== false;
+    const endedWhere = excludeChildren
+      ? "employee=? AND active=0 AND schedule_template_id IS NULL"
+      : "employee=? AND active=0";
     const [activeRows, countRow, finishedRows] = await Promise.all([
       this.all("SELECT seq,created,id,data FROM employee_tasks WHERE employee=? AND active=1 ORDER BY created,seq", employee) as Promise<{ seq: number; created: number; id: string; data: string }[]>,
-      this.one("SELECT COUNT(*) n FROM employee_tasks WHERE employee=? AND active=0", employee),
+      this.one(`SELECT COUNT(*) n FROM employee_tasks WHERE ${endedWhere}`, employee),
       limit > 0
-        ? (this.all("SELECT seq,created,id,data FROM employee_tasks WHERE employee=? AND active=0 ORDER BY created DESC,seq DESC LIMIT ?", employee, limit) as Promise<{ seq: number; created: number; id: string; data: string }[]>)
+        ? (this.all(`SELECT seq,created,id,data FROM employee_tasks WHERE ${endedWhere} ORDER BY created DESC,seq DESC LIMIT ?`, employee, limit) as Promise<{ seq: number; created: number; id: string; data: string }[]>)
         : Promise.resolve([]),
     ]);
     const totalFinishedTasks = Number(countRow?.n) || 0;
@@ -982,6 +1036,64 @@ export class Store {
       totalFinishedTasks,
       hasMoreFinishedTasks: totalFinishedTasks > finishedRows.length,
     };
+  }
+  /** Paginated child runs under one recurring schedule template, newest first (indexed by employee, schedule_template_id, schedule_run_seq). */
+  async employeeScheduleChildRuns(
+    employee: string,
+    templateId: string,
+    opts?: { limit?: number; beforeSeq?: number; filter?: ScheduleRunFilter },
+  ): Promise<{ rows: { id: string; data: string; runSeq: number }[]; hasMore: boolean; nextBeforeSeq?: number }> {
+    const limit = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 30)));
+    const filter = opts?.filter || "notable";
+    const clauses: string[] = ["employee=?", "schedule_template_id=?"];
+    const params: any[] = [employee, templateId];
+    if (filter === "notable") clauses.push("NOT (is_silent=1 AND status='done')");
+    else if (filter === "delivered") clauses.push("status='done' AND is_silent=0");
+    else if (filter === "silent") clauses.push("is_silent=1");
+    else if (filter === "failed") clauses.push("status IN ('failed','cancelled','stopped')");
+    else if (filter === "attention") clauses.push("status IN ('waiting','approval')");
+    if (typeof opts?.beforeSeq === "number" && Number.isFinite(opts.beforeSeq) && opts.beforeSeq > 0) {
+      clauses.push("schedule_run_seq<?");
+      params.push(Math.floor(opts.beforeSeq));
+    }
+    const raw = (await this.all(
+      `SELECT id,data,schedule_run_seq FROM employee_tasks WHERE ${clauses.join(" AND ")} ORDER BY schedule_run_seq DESC,created DESC,seq DESC LIMIT ?`,
+      ...params,
+      limit + 1,
+    )) as { id: string; data: string; schedule_run_seq: number | null }[];
+    const hasMore = raw.length > limit;
+    const sliced = hasMore ? raw.slice(0, limit) : raw;
+    const rows = sliced.map((r) => ({ id: r.id, data: r.data, runSeq: Number(r.schedule_run_seq) || 0 }));
+    const lastSeq = rows.at(-1)?.runSeq || 0;
+    return {
+      rows,
+      hasMore,
+      ...(hasMore && lastSeq > 0 ? { nextBeforeSeq: lastSeq } : {}),
+    };
+  }
+  /** Child runs created within [startMs, endMs) for a set of recurring schedule templates (used by schedule calendar views). */
+  async employeeScheduleChildrenInRange(
+    employee: string,
+    templateIds: readonly string[],
+    startMs: number,
+    endMs: number,
+  ): Promise<{ id: string; data: string }[]> {
+    const unique = [...new Set(templateIds.filter(Boolean))];
+    if (!unique.length || !(startMs < endMs)) return [];
+    const out: { id: string; data: string }[] = [];
+    for (let i = 0; i < unique.length; i += 200) {
+      const chunk = unique.slice(i, i + 200);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = (await this.all(
+        `SELECT id,data FROM employee_tasks WHERE employee=? AND schedule_template_id IN (${placeholders}) AND created>=? AND created<? ORDER BY created,seq`,
+        employee,
+        ...chunk,
+        startMs,
+        endMs,
+      )) as { id: string; data: string }[];
+      out.push(...rows);
+    }
+    return out;
   }
   /** Active tasks plus any scheduled (possibly failed) tasks, avoiding ended history during scheduler ticks via indexed columns. */
   async employeeTickTasks(employee: string) {
@@ -1037,8 +1149,20 @@ export class Store {
   async putEmployeeTask(employee: string, id: string, active: boolean, created: number, data: string, meta?: EmployeeTaskMeta) {
     const extracted = extractTaskMeta(data, meta);
     await this.run(
-      "INSERT INTO employee_tasks(id,employee,active,created,data,status,group_id,chain_id,has_schedule) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET employee=excluded.employee,active=excluded.active,data=excluded.data,status=excluded.status,group_id=excluded.group_id,chain_id=excluded.chain_id,has_schedule=excluded.has_schedule",
-      id, employee, active ? 1 : 0, created, data, extracted.status, extracted.groupId, extracted.chainId, extracted.hasSchedule,
+      "INSERT INTO employee_tasks(id,employee,active,created,data,status,group_id,chain_id,has_schedule,schedule_template_id,schedule_run_seq,is_silent,has_active_child) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET employee=excluded.employee,active=excluded.active,data=excluded.data,status=excluded.status,group_id=excluded.group_id,chain_id=excluded.chain_id,has_schedule=excluded.has_schedule,schedule_template_id=excluded.schedule_template_id,schedule_run_seq=excluded.schedule_run_seq,is_silent=excluded.is_silent,has_active_child=excluded.has_active_child",
+      id,
+      employee,
+      active ? 1 : 0,
+      created,
+      data,
+      extracted.status,
+      extracted.groupId,
+      extracted.chainId,
+      extracted.hasSchedule,
+      extracted.scheduleTemplateId,
+      extracted.scheduleRunSeq,
+      extracted.isSilent,
+      extracted.hasActiveChild,
     );
   }
   async deleteEmployeeTask(id: string) { await this.run("DELETE FROM employee_tasks WHERE id=?", id); }
@@ -1048,14 +1172,17 @@ export class Store {
     return row && { employee: row.employee, task: JSON.parse(row.data) };
   }
   async activeTaskCount(employee: string) {
-    return Number((await this.one("SELECT count(*) n FROM employee_tasks WHERE employee=? AND active=1", employee))!.n);
+    return Number((await this.one("SELECT count(*) n FROM employee_tasks WHERE employee=? AND active=1 AND NOT (status='deferred' AND has_active_child=1)", employee))!.n);
   }
   /** Unfinished tasks whose status is running right now (drives the "working" avatar animation), via covering index. */
   async runningTaskCount(employee: string) {
     return Number((await this.one("SELECT count(*) n FROM employee_tasks WHERE employee=? AND active=1 AND status='running'", employee))!.n);
   }
   async employeeTaskCounts(employee: string): Promise<EmployeeTaskCounts> {
-    const rows = (await this.all("SELECT status,COUNT(*) n FROM employee_tasks WHERE employee=? AND active=1 GROUP BY status", employee)) as { status: string; n: number }[];
+    const rows = (await this.all(
+      "SELECT status,COUNT(*) n FROM employee_tasks WHERE employee=? AND active=1 AND NOT (status='deferred' AND has_active_child=1) GROUP BY status",
+      employee,
+    )) as { status: string; n: number }[];
     const counts = emptyTaskCounts();
     for (const row of rows) accumulateTaskCount(counts, String(row.status || ""), Number(row.n) || 0);
     return counts;
@@ -1070,7 +1197,7 @@ export class Store {
       const chunk = unique.slice(i, i + 200);
       const placeholders = chunk.map(() => "?").join(",");
       const rows = (await this.all(
-        `SELECT employee,status,COUNT(*) n FROM employee_tasks WHERE active=1 AND employee IN (${placeholders}) GROUP BY employee,status`,
+        `SELECT employee,status,COUNT(*) n FROM employee_tasks WHERE active=1 AND NOT (status='deferred' AND has_active_child=1) AND employee IN (${placeholders}) GROUP BY employee,status`,
         ...chunk,
       )) as { employee: string; status: string; n: number }[];
       for (const row of rows) {
