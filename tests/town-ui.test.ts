@@ -24,13 +24,18 @@ import {
   CHRONICLE_KIND_META,
   OFFICE_CAMERA_PRESETS,
   RESIDENT_MODE_OPTIONS,
+  REST_STATE_META,
   TOWN_WEATHER_META,
   VIVIDNESS_OPTIONS,
   formatChronicleWeather,
+  formatNpcRestBadge,
   formatOfficeFloorplanLabel,
+  formatScheduledRestBadge,
   getActivityLabel,
+  getBedLabel,
   getDayPhaseInfo,
   getOfficeArchetypeShortLabel,
+  getRestStateMeta,
   getRoleTitle,
   getWeatherInfo,
   getZoneLabel,
@@ -118,7 +123,24 @@ test("town-ui helpers format modern office labels, floorplan titles, serious-wor
   assert.equal(getZoneLabel("workshop"), "研发工位区");
   assert.equal(getZoneLabel("library"), "星空白板区");
   assert.equal(getZoneLabel("trophy_shelf"), "工作室纪念架");
+  assert.equal(getZoneLabel("bedroom"), "温馨卧室");
   assert.equal(getActivityLabel("sit_coffee"), "在咖啡吧品尝手冲");
+  assert.equal(getActivityLabel("sleep"), "正在卧室安睡");
+  assert.equal(getActivityLabel("nap"), "正在午休小憩");
+  assert.equal(REST_STATE_META.sleep.label, "安睡中");
+  assert.equal(REST_STATE_META.nap.label, "午休中");
+  assert.equal(getRestStateMeta("sleep")?.icon, "🌙");
+  assert.equal(getRestStateMeta("none"), null);
+  assert.equal(getBedLabel("bed_1"), "1号床");
+  assert.equal(getBedLabel("bed_4"), "4号床");
+  assert.equal(getBedLabel(null), "");
+  assert.equal(formatNpcRestBadge({ restState: "sleep", bedId: "bed_1" }), "🌙 正在卧室安睡（1号床）");
+  assert.equal(formatNpcRestBadge({ restState: "nap", bedId: "bed_2" }), "😴 正在午休小憩（2号床）");
+  assert.equal(formatNpcRestBadge({ restState: "nap", bedId: null }), "😴 正在休闲区小憩");
+  assert.equal(formatNpcRestBadge({ sleeping: true, restState: "sleep", bedId: "bed_1" }), "");
+  assert.equal(formatScheduledRestBadge("nap"), "😴 午休时段");
+  assert.equal(formatScheduledRestBadge("sleep"), "🌙 夜间休息");
+  assert.equal(formatScheduledRestBadge("none"), "");
   assert.equal(getDayPhaseInfo("dusk").label, "黄昏");
   // All 13 dynamic weather IDs must have distinct labels, shorts & icons
   assert.equal(TOWN_WEATHERS.length, 13);
@@ -143,7 +165,8 @@ test("town-ui helpers format modern office labels, floorplan titles, serious-wor
   assert.deepEqual(capById, { off: 0, eco: 20_000, standard: 48_000, vivid: 100_000 });
   assert.equal(CHRONICLE_KIND_META.side_quest.label, "工作室花絮");
   assert.deepEqual(RESIDENT_MODE_OPTIONS.map((o) => o.id), ["auto", "all", "off"]);
-  assert.deepEqual(OFFICE_CAMERA_PRESETS.map((p) => p.id), ["overview", "desks", "strategy", "coffee"]);
+  assert.deepEqual(OFFICE_CAMERA_PRESETS.map((p) => p.id), ["overview", "desks", "strategy", "coffee", "bedroom"]);
+  assert.equal(OFFICE_CAMERA_PRESETS.find((p) => p.id === "bedroom")?.label, "卧室");
   assert.equal(getOfficeArchetypeShortLabel("classic"), "经典型");
   assert.equal(getOfficeArchetypeShortLabel("mirrored"), "镜像工坊");
   assert.equal(getOfficeArchetypeShortLabel("atrium"), "中庭双廊");
@@ -292,6 +315,12 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   assert.match(pixelTown, /case "board":/);
   assert.match(pixelTown, /case "desks":/);
   assert.match(pixelTown, /case "trophies":/);
+  assert.match(pixelTown, /case "bedroom":/);
+  assert.match(pixelTown, /\/town\/wake-all/, "must wire wake-all resting endpoint");
+  assert.match(pixelTown, /\/town\/npcs\/\$\{encodeURIComponent\(empId\)\}\/wake/, "must wire single-NPC wake endpoint");
+  assert.match(pixelTown, /v-if="restingCount > 0 && !readonly"/, "wake-all pill must only show when scheduled resting > 0 and non-readonly");
+  assert.match(pixelTown, /@wake-npc="handleWakeNpc"/, "must handle @wake-npc from TownNpcDrawer");
+  assert.match(pixelTown, /intent\.bedId !== undefined/, "npc_intent handler must honor bedId: null to free beds");
   assert.match(pixelTown, /openTownMap\("territory"\)/);
   assert.match(pixelTown, /openTownMap\("star"\)/);
   assert.match(pixelTown, /v-if="urgentItems\.length > 0"/, "red urgent button must only render when real urgent tasks > 0");
@@ -352,6 +381,11 @@ test("Unified 3-Engine Office Vue 3.6 Vapor components, lazy imports, layoutSeed
   assert.match(drawer, /近期生活：\{\{\s*activeLifeBeat\s*\}\}/, "TownNpcDrawer 手记与关系 must render active personal life beat");
   assert.match(drawer, /\/town\/npcs\/\$\{encodeURIComponent\(id\)\}\/dossier/);
   assert.doesNotMatch(drawer, /\baffinity\b/, "TownNpcDrawer must never expose raw numeric affinity");
+  assert.match(drawer, /"wake-npc"/, "TownNpcDrawer must emit wake-npc");
+  assert.match(drawer, /叫醒干活/, "TownNpcDrawer must render primary scheduled-rest wake button");
+  assert.match(drawer, /叫醒喝杯咖啡/, "TownNpcDrawer must render secondary coffee wake button");
+  assert.match(drawer, /formatNpcRestBadge/, "TownNpcDrawer must format bed/overflow rest badge");
+  assert.match(drawer, /!props\.readonly && !isSleeping\.value && isScheduledResting\.value/, "wake actions must stay hidden for readonly and manual hibernation");
 
   // Requirement #3: Board has NO side quests; Tavern is pure group chat log; Trophy removes side-quest filter pill
   const boardModal = readFileSync("web/src/TownBoardModal.vue", "utf8");

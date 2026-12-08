@@ -113,6 +113,9 @@ const vividness = ref(DEFAULT_VIVIDNESS_TIER);
 const residentMode = ref("auto"); // "auto" | "all" | "off"
 const budgetInfo = shallowRef(null);
 const savingSettings = ref(false);
+const scheduledRest = ref("none"); // "none" | "nap" | "sleep"
+const wakingAll = ref(false);
+const wakingNpcId = ref("");
 
 // Minimal Glass HUD popovers & Quick-Dispatch Bar
 const alertPopoverOpen = ref(false);
@@ -152,6 +155,7 @@ let mountToken = 0;
 let snapshotToken = 0;
 let npcsMovementDirty = false;
 let lastViewportPayloadKey = "";
+const recentBubbleIds = new Set();
 let pendingPaintRaf = 0;
 let pendingPaintTimer = 0;
 let pendingPaintResolve = null;
@@ -219,6 +223,12 @@ const runningCount = computed(() =>
             n.task.status === "queued" ||
             n.task.needsAttention),
       ),
+  ).length,
+);
+
+const restingCount = computed(() =>
+  mergedEmployees.value.filter(
+    (n) => !n.sleeping && (n.restState === "nap" || n.restState === "sleep"),
   ).length,
 );
 
@@ -319,6 +329,9 @@ function applySnapshotData(snap) {
   if (snap.town) {
     syncWallClock(snap.town.townDay);
     weather.value = snap.town.weather || "partly_cloudy";
+    scheduledRest.value = snap.town.scheduledRest === "nap" || snap.town.scheduledRest === "sleep"
+      ? snap.town.scheduledRest
+      : "none";
     vividness.value = snap.town.vividness || DEFAULT_VIVIDNESS_TIER;
     residentMode.value = resolveResidentModeFromTown(snap.town);
     activeWorldEvent.value = snap.town.activeEvent || null;
@@ -472,6 +485,15 @@ function handleZoneSelect(zoneObj) {
       return;
     case "lounge":
       applyCameraPreset("lounge");
+      return;
+    case "bedroom":
+      applyCameraPreset("bedroom");
+      emit(
+        "notice",
+        restingCount.value > 0
+          ? `🌙 温馨卧室 · 当前有 ${restingCount.value} 位同事正在休息`
+          : "🛏️ 温馨卧室 · 午休与夜间会自动休息，有任务不会打断",
+      );
       return;
     default:
       if (zoneObj.zone) engine?.flyToZone(zoneObj.zone);
@@ -819,6 +841,201 @@ function sameReverseQuest(a, b) {
   return a.id === b.id;
 }
 
+function forwardBubbleDeduped(bubble, groupId) {
+  if (!bubble || !bubble.actorId) return;
+  const bid = bubble.id ? String(bubble.id) : "";
+  if (bid) {
+    if (recentBubbleIds.has(bid)) return;
+    recentBubbleIds.add(bid);
+    if (recentBubbleIds.size > 48) {
+      const oldest = recentBubbleIds.values().next().value;
+      if (oldest !== undefined) recentBubbleIds.delete(oldest);
+    }
+  }
+  engine?.applyEvent({ type: "npc_bubble", data: { groupId: groupId || props.groupId, bubble } });
+}
+
+function mergeNpcIntents(intents) {
+  if (!Array.isArray(intents) || !intents.length) return;
+  const curList = npcs.value || [];
+  const selId = selectedNpcId.value;
+  let needsReactiveUpdate = false;
+  for (let i = 0; i < intents.length; i++) {
+    const intent = intents[i];
+    if (!intent?.employeeId) continue;
+    let cur = null;
+    for (let j = 0; j < curList.length; j++) {
+      if (curList[j].employeeId === intent.employeeId) {
+        cur = curList[j];
+        break;
+      }
+    }
+    if (!cur) {
+      needsReactiveUpdate = true;
+      break;
+    }
+    if (
+      Number.isFinite(intent.stateVersion)
+      && Number.isFinite(cur.stateVersion)
+      && intent.stateVersion < cur.stateVersion
+    ) {
+      continue;
+    }
+    const nextTask = intent.task !== undefined ? (intent.task || undefined) : cur.task;
+    const nextRq = intent.reverseQuest !== undefined ? (intent.reverseQuest || undefined) : cur.reverseQuest;
+    const nextRest = intent.restState !== undefined ? (intent.restState || "none") : (cur.restState || "none");
+    const nextBed = intent.bedId !== undefined ? (intent.bedId || null) : (cur.bedId || null);
+    const nextWake = intent.wakeOverrideUntil !== undefined ? (intent.wakeOverrideUntil || null) : (cur.wakeOverrideUntil || null);
+    if (
+      cur.priority !== intent.priority
+      || (cur.restState || "none") !== nextRest
+      || (cur.bedId || null) !== nextBed
+      || (cur.wakeOverrideUntil || null) !== nextWake
+      || (intent.task !== undefined && !sameNpcTask(cur.task, nextTask))
+      || (intent.reverseQuest !== undefined && !sameReverseQuest(cur.reverseQuest, nextRq))
+      || (selId === intent.employeeId && (
+        cur.zone !== intent.zone
+        || cur.activity !== intent.activity
+        || (intent.moodWeather && cur.moodWeather !== intent.moodWeather)
+      ))
+    ) {
+      needsReactiveUpdate = true;
+      break;
+    }
+  }
+  if (needsReactiveUpdate) {
+    const byId = new Map(curList.map((n) => [n.employeeId, { ...n }]));
+    for (let i = 0; i < intents.length; i++) {
+      const intent = intents[i];
+      if (!intent?.employeeId) continue;
+      const cur = byId.get(intent.employeeId) || { employeeId: intent.employeeId };
+      if (
+        Number.isFinite(intent.stateVersion)
+        && Number.isFinite(cur.stateVersion)
+        && intent.stateVersion < cur.stateVersion
+      ) {
+        continue;
+      }
+      byId.set(intent.employeeId, {
+        ...cur,
+        zone: intent.zone,
+        slotId: intent.slotId,
+        activity: intent.activity,
+        priority: intent.priority,
+        stateVersion: intent.stateVersion,
+        companionId: intent.companionId,
+        ...(intent.moodWeather ? { moodWeather: intent.moodWeather } : {}),
+        ...(intent.task !== undefined ? { task: intent.task || undefined } : {}),
+        ...(intent.reverseQuest !== undefined ? { reverseQuest: intent.reverseQuest || undefined } : {}),
+        ...(intent.restState !== undefined ? { restState: intent.restState || "none" } : {}),
+        ...(intent.bedId !== undefined ? { bedId: intent.bedId || null } : {}),
+        ...(intent.wakeOverrideUntil !== undefined ? { wakeOverrideUntil: intent.wakeOverrideUntil || null } : {}),
+      });
+    }
+    npcsMovementDirty = false;
+    npcs.value = [...byId.values()];
+  } else {
+    for (let i = 0; i < intents.length; i++) {
+      const intent = intents[i];
+      if (!intent?.employeeId) continue;
+      for (let j = 0; j < curList.length; j++) {
+        const cur = curList[j];
+        if (cur.employeeId === intent.employeeId) {
+          if (
+            Number.isFinite(intent.stateVersion)
+            && Number.isFinite(cur.stateVersion)
+            && intent.stateVersion < cur.stateVersion
+          ) {
+            break;
+          }
+          if (
+            cur.zone !== intent.zone
+            || cur.slotId !== intent.slotId
+            || cur.activity !== intent.activity
+            || cur.stateVersion !== intent.stateVersion
+            || cur.companionId !== intent.companionId
+            || (intent.moodWeather && cur.moodWeather !== intent.moodWeather)
+          ) {
+            cur.zone = intent.zone;
+            cur.slotId = intent.slotId;
+            cur.activity = intent.activity;
+            cur.stateVersion = intent.stateVersion;
+            cur.companionId = intent.companionId;
+            if (intent.moodWeather) cur.moodWeather = intent.moodWeather;
+            npcsMovementDirty = true;
+          }
+          break;
+        }
+      }
+    }
+  }
+}
+
+async function handleWakeNpc(payload) {
+  const empId = typeof payload === "string" ? payload : payload?.employeeId;
+  const destination = typeof payload === "object" && payload?.destination === "coffee" ? "coffee" : "desk";
+  if (props.readonly || !props.api || !props.groupId || !empId || wakingNpcId.value) return;
+  const gid = props.groupId;
+  const targetName = mergedEmployees.value.find((n) => n.employeeId === empId)?.name || "同事";
+  wakingNpcId.value = empId;
+  try {
+    const res = await props.api(
+      `/groups/${encodeURIComponent(gid)}/town/npcs/${encodeURIComponent(empId)}/wake`,
+      "POST",
+      { destination },
+    );
+    if (disposed || gid !== props.groupId || !res) return;
+    if (res.intent) {
+      mergeNpcIntents([res.intent]);
+      engine?.applyEvent({ type: "npc_intent", data: { groupId: gid, intents: [res.intent] } });
+    }
+    if (res.bubble) {
+      forwardBubbleDeduped(res.bubble, gid);
+    }
+    if (res.manualSleeping) {
+      emit("notice", res.message || `${targetName} 当前处于手动休眠模式，请在私聊页手动解除`);
+    } else if (res.woken) {
+      emit("notice", destination === "coffee" ? `☕ 已叫醒 ${targetName} 去咖啡吧提神` : `☀️ 已叫醒 ${targetName} 回来干活`);
+    } else if (res.alreadyAwake) {
+      emit("notice", `${targetName} 已经醒着啦`);
+    }
+  } catch (e) {
+    if (!disposed) emit("error", e?.message || "叫醒同事失败");
+  } finally {
+    if (wakingNpcId.value === empId) wakingNpcId.value = "";
+  }
+}
+
+async function wakeAllResting() {
+  if (props.readonly || !props.api || !props.groupId || wakingAll.value || restingCount.value === 0) return;
+  const gid = props.groupId;
+  wakingAll.value = true;
+  try {
+    const res = await props.api(`/groups/${encodeURIComponent(gid)}/town/wake-all`, "POST", { destination: "desk" });
+    if (disposed || gid !== props.groupId || !res) return;
+    if (Array.isArray(res.intents) && res.intents.length) {
+      mergeNpcIntents(res.intents);
+      engine?.applyEvent({ type: "npc_intent", data: { groupId: gid, intents: res.intents } });
+    }
+    if (Array.isArray(res.bubbles)) {
+      for (const b of res.bubbles) forwardBubbleDeduped(b, gid);
+    }
+    const count = Array.isArray(res.wokenIds) ? res.wokenIds.length : 0;
+    const skipped = Array.isArray(res.skippedManualSleepingIds) ? res.skippedManualSleepingIds.length : 0;
+    if (count > 0) {
+      emit("notice", skipped > 0 ? `☀️ 已叫醒 ${count} 位同事干活（${skipped} 位手动休眠已跳过）` : `☀️ 已叫醒 ${count} 位同事回来干活`);
+    } else if (skipped > 0) {
+      emit("notice", `当前仅剩 ${skipped} 位手动休眠同事，需在私聊页手动解除`);
+    } else {
+      emit("notice", "大家已经都醒着啦");
+    }
+  } catch (e) {
+    if (!disposed) emit("error", e?.message || "全部叫醒失败");
+  } finally {
+    wakingAll.value = false;
+  }
+}
+
 // Live SSE Town Event Handler (ZERO reconnect when switching 3D / 2.5D / Pixel!)
 watch(() => props.townEvent, (ev) => {
   if (!ev) return;
@@ -833,93 +1050,28 @@ watch(() => props.townEvent, (ev) => {
   if (ev.type === "npc_intent" && ev.data) {
     syncWallClock(ev.data.townDay);
     if (ev.data.weather) weather.value = ev.data.weather;
-    const intents = ev.data.intents;
-    if (Array.isArray(intents) && intents.length) {
-      const curList = npcs.value || [];
-      const selId = selectedNpcId.value;
-      let needsReactiveUpdate = false;
-      for (let i = 0; i < intents.length; i++) {
-        const intent = intents[i];
-        let cur = null;
-        for (let j = 0; j < curList.length; j++) {
-          if (curList[j].employeeId === intent.employeeId) {
-            cur = curList[j];
-            break;
-          }
-        }
-        if (!cur) {
-          needsReactiveUpdate = true;
-          break;
-        }
-        const nextTask = intent.task !== undefined ? (intent.task || undefined) : cur.task;
-        const nextRq = intent.reverseQuest !== undefined ? (intent.reverseQuest || undefined) : cur.reverseQuest;
-        if (
-          cur.priority !== intent.priority
-          || (intent.task !== undefined && !sameNpcTask(cur.task, nextTask))
-          || (intent.reverseQuest !== undefined && !sameReverseQuest(cur.reverseQuest, nextRq))
-          || (selId === intent.employeeId && (
-            cur.zone !== intent.zone
-            || cur.activity !== intent.activity
-            || (intent.moodWeather && cur.moodWeather !== intent.moodWeather)
-          ))
-        ) {
-          needsReactiveUpdate = true;
-          break;
-        }
-      }
-      if (needsReactiveUpdate) {
-        const byId = new Map(curList.map((n) => [n.employeeId, { ...n }]));
-        for (let i = 0; i < intents.length; i++) {
-          const intent = intents[i];
-          const cur = byId.get(intent.employeeId) || { employeeId: intent.employeeId };
-          byId.set(intent.employeeId, {
-            ...cur,
-            zone: intent.zone,
-            slotId: intent.slotId,
-            activity: intent.activity,
-            priority: intent.priority,
-            stateVersion: intent.stateVersion,
-            companionId: intent.companionId,
-            ...(intent.moodWeather ? { moodWeather: intent.moodWeather } : {}),
-            ...(intent.task !== undefined ? { task: intent.task || undefined } : {}),
-            ...(intent.reverseQuest !== undefined ? { reverseQuest: intent.reverseQuest || undefined } : {}),
-          });
-        }
-        npcsMovementDirty = false;
-        npcs.value = [...byId.values()];
-      } else {
-        for (let i = 0; i < intents.length; i++) {
-          const intent = intents[i];
-          for (let j = 0; j < curList.length; j++) {
-            const cur = curList[j];
-            if (cur.employeeId === intent.employeeId) {
-              if (
-                cur.zone !== intent.zone
-                || cur.slotId !== intent.slotId
-                || cur.activity !== intent.activity
-                || cur.stateVersion !== intent.stateVersion
-                || cur.companionId !== intent.companionId
-                || (intent.moodWeather && cur.moodWeather !== intent.moodWeather)
-              ) {
-                cur.zone = intent.zone;
-                cur.slotId = intent.slotId;
-                cur.activity = intent.activity;
-                cur.stateVersion = intent.stateVersion;
-                cur.companionId = intent.companionId;
-                if (intent.moodWeather) cur.moodWeather = intent.moodWeather;
-                npcsMovementDirty = true;
-              }
-              break;
-            }
-          }
-        }
-      }
+    if (ev.data.scheduledRest !== undefined) {
+      scheduledRest.value = ev.data.scheduledRest === "nap" || ev.data.scheduledRest === "sleep"
+        ? ev.data.scheduledRest
+        : "none";
+    }
+    if (Array.isArray(ev.data.intents) && ev.data.intents.length) {
+      mergeNpcIntents(ev.data.intents);
     }
     engine?.applyEvent(ev);
     return;
   }
 
   if (ev.type === "npc_bubble") {
+    const bubble = ev.data?.bubble || ev.data;
+    if (bubble?.id && recentBubbleIds.has(String(bubble.id))) return;
+    if (bubble?.id) {
+      recentBubbleIds.add(String(bubble.id));
+      if (recentBubbleIds.size > 48) {
+        const oldest = recentBubbleIds.values().next().value;
+        if (oldest !== undefined) recentBubbleIds.delete(oldest);
+      }
+    }
     engine?.applyEvent(ev);
     return;
   }
@@ -986,7 +1138,11 @@ watch(() => groupMapUserKey(props.user), () => {
 watch(() => props.groupId, (gid) => {
   snapshotToken++;
   lastViewportPayloadKey = "";
+  recentBubbleIds.clear();
   npcsMovementDirty = false;
+  wakingAll.value = false;
+  wakingNpcId.value = "";
+  scheduledRest.value = "none";
   preFocusCamera = null;
   selectedNpcId.value = "";
   activeModal.value = "";
@@ -1163,6 +1319,19 @@ onBeforeUnmount(() => {
             {{ preset.label }}
           </button>
         </div>
+
+        <!-- Compact Wake-All Pill (ONLY rendered when at least 1 employee is in scheduled nap/sleep & !readonly) -->
+        <button
+          v-if="restingCount > 0 && !readonly"
+          type="button"
+          class="glass-pill wake-all-pill"
+          :disabled="wakingAll"
+          :title="`叫醒正在休息的 ${restingCount} 位同事回来干活`"
+          @click="wakeAllResting"
+        >
+          <span aria-hidden="true">{{ wakingAll ? "⏳" : "☀️" }}</span>
+          <span>{{ wakingAll ? "叫醒中…" : `叫醒 ${restingCount} 人` }}</span>
+        </button>
 
         <!-- Real-Task Urgent [!] Pill (ONLY when real waiting/approval tasks > 0) -->
         <div v-if="urgentItems.length > 0" class="popover-anchor">
@@ -1387,11 +1556,13 @@ onBeforeUnmount(() => {
       :initial-tab="drawerInitialTab"
       :initial-draft="drawerInitialDraft"
       :readonly="readonly"
+      :waking="wakingNpcId === selectedNpc.employeeId"
       @close="closeNpcDrawer"
       @fly-to="engine?.flyToNpc($event)"
       @open-task="emit('open-task', $event)"
       @trophy-claimed="upsertTrophy"
       @group-message-sent="emit('refresh-group')"
+      @wake-npc="handleWakeNpc"
       @employee-updated="emit('refresh-group'); fetchSnapshot()"
       @notice="emit('notice', $event)"
       @error="emit('error', $event)"
@@ -1660,6 +1831,23 @@ button.glass-pill.active {
   padding: 0 9px;
   font-size: 11.5px;
   font-weight: 500;
+}
+.wake-all-pill {
+  padding: 0 11px;
+  border-color: rgba(217, 119, 6, 0.34);
+  background: rgba(255, 249, 235, 0.88);
+  color: #92400e;
+  font-size: 12px;
+  font-weight: 600;
+}
+button.wake-all-pill:hover:not(:disabled) {
+  background: rgba(254, 243, 199, 0.96);
+  border-color: rgba(217, 119, 6, 0.56);
+  color: #78350f;
+}
+button.wake-all-pill:disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
 }
 
 /* Top-Left Status & Floorplan Pills */
@@ -2237,6 +2425,16 @@ button.urgent-pill:hover:not(:disabled) {
 }
 [data-town-theme="dark"] .urgent-copy span {
   color: #cbd5f0;
+}
+[data-town-theme="dark"] .wake-all-pill {
+  background: rgba(120, 53, 15, 0.42);
+  border-color: rgba(251, 191, 36, 0.38);
+  color: #fde68a;
+}
+[data-town-theme="dark"] button.wake-all-pill:hover:not(:disabled) {
+  background: rgba(146, 64, 14, 0.58);
+  border-color: rgba(253, 224, 71, 0.58);
+  color: #fef3c7;
 }
 [data-town-theme="dark"] .quick-dispatch-bar:focus-within {
   background: rgba(22, 30, 50, 0.94);

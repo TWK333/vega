@@ -6,6 +6,7 @@ import {
   TOWN_ZONE_LABELS,
   VIVIDNESS_DAILY_TOKEN_CAPS,
   formatTownHour,
+  scheduledRestForHour,
   type BoardReactionItem,
   type BoardReactionPayload,
   type NpcBond,
@@ -13,6 +14,7 @@ import {
   type NpcBondTag,
   type NpcEncounterLine,
   type NpcEncounterScript,
+  type NpcRestState,
   type NpcWorldState,
   type TavernTopic,
   type TavernTopicStore,
@@ -947,6 +949,80 @@ function formatLifeBeatSolo(actor: DramaActorInfo): string {
   }
 }
 
+export function pickWakeUpLine(input: {
+  employeeId: string;
+  prevRest: NpcRestState;
+  source: "manual" | "task" | "chat" | "board" | "group";
+  toCoffee?: boolean;
+  reason?: string;
+  now?: number;
+}): string {
+  const seed = stableHash(`${input.employeeId}:${Math.floor((input.now ?? Date.now()) / 15_000)}:${input.source}`);
+  const cleanReason = typeof input.reason === "string" ? sanitizeTownText(input.reason, 22).trim() : "";
+  if (input.toCoffee) {
+    const coffeeLines = [
+      "好嘞，先去咖啡吧续杯清醒一下！",
+      "嗯…醒了，灌口热美式马上开工！",
+      "刚起床去吧台接杯咖啡，这就来！",
+    ];
+    return coffeeLines[seed % coffeeLines.length];
+  }
+  if (input.source === "task") {
+    const taskLines = [
+      "有新任务啦？这就起来处理！",
+      "嗯…醒了，马上切到工位看任务！",
+      "收到任务，伸个懒腰立刻开工！",
+    ];
+    return taskLines[seed % taskLines.length];
+  }
+  if (input.source === "board") {
+    const boardLines = [
+      "看板点到我啦？这就起来看需求！",
+      "收到，马上到战略室跟进任务！",
+    ];
+    return boardLines[seed % boardLines.length];
+  }
+  if (input.source === "chat" || input.source === "group") {
+    const chatLines = [
+      "嗯？叫我啦，这就醒了！",
+      "在呢在呢，刚起身，你说～",
+      "醒啦醒啦，有什么安排直接说！",
+    ];
+    return chatLines[seed % chatLines.length];
+  }
+  if (input.prevRest === "none") {
+    if (cleanReason) return clipText(`我醒着呢，这就处理「${cleanReason}」！`, 34);
+    return "我醒着呢，随时可以开工！";
+  }
+  if (cleanReason) {
+    return clipText(`收到，这就起来处理「${cleanReason}」！`, 34);
+  }
+  if (input.prevRest === "nap") {
+    const napLines = [
+      "午休充电完毕，这就起来干活！",
+      "收到，刚眯了一会儿精神正好！",
+      "伸个懒腰，这就回工位看安排！",
+    ];
+    return napLines[seed % napLines.length];
+  }
+  const sleepLines = [
+    "嗯…醒了，这就起来干活！",
+    "揉揉眼睛，马上到工位就位！",
+    "收到召唤，这就起身开工！",
+  ];
+  return sleepLines[seed % sleepLines.length];
+}
+
+function isActorResting(world: NpcWorldState): boolean {
+  return (
+    world.priority === "sleeping" ||
+    world.priority === "scheduled_rest" ||
+    world.activity === "sleeping_mode" ||
+    world.activity === "sleep" ||
+    world.activity === "nap"
+  );
+}
+
 export class TownDramaEngine {
   readonly governor = new TownBudgetGovernor();
   /** Recent generated lines per group for 2-gram Dice dedup (ring of 24). */
@@ -1052,6 +1128,7 @@ export class TownDramaEngine {
     onTokensUsed: (tokens: number) => Promise<void>;
     redactor?: Redactor;
   }): Promise<TownBubblePayload | undefined> {
+    if (isActorResting(input.actor.world)) return undefined;
     const now = this.now();
     const expected = { [input.actor.employeeId]: input.actor.world.stateVersion };
     const hasModel = await this.hasLightweightModel();
@@ -1200,6 +1277,10 @@ export class TownDramaEngine {
         "静谧休憩角最适合闭眼放空五分钟充充电",
         "靠在抱枕上缓口气，一会儿回来效率更高",
       ],
+      bedroom: [
+        "卧室床头灯暖暖的，安静歇一会儿真舒服",
+        "把被角折整齐，午休和晚上都能睡个好觉",
+      ],
       trophy_shelf: [
         "荣誉架上又添新摆件了，每次路过都挺有成就感",
         "看着荣誉架上的小纪念品，还记得那次一起熬完交付呢",
@@ -1227,6 +1308,9 @@ export class TownDramaEngine {
   }): Promise<NpcEncounterScript | undefined> {
     const now = this.now();
     const { actorA, actorB } = input;
+    if (scheduledRestForHour(input.townHour) !== "none" && (isActorResting(actorA.world) || isActorResting(actorB.world))) {
+      return undefined;
+    }
     const expected = {
       [actorA.employeeId]: actorA.world.stateVersion,
       [actorB.employeeId]: actorB.world.stateVersion,

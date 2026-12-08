@@ -21,6 +21,7 @@ export const TOWN_ZONES = [
   "gate",
   "altar",
   "residence",
+  "bedroom",
   "trophy_shelf",
 ] as const;
 export type TownZoneId = (typeof TOWN_ZONES)[number];
@@ -34,6 +35,7 @@ export const TOWN_ZONE_LABELS: Record<TownZoneId, string> = {
   gate: "迎宾走廊",
   altar: "落地窗",
   residence: "静谧休憩角",
+  bedroom: "卧室",
   trophy_shelf: "荣誉架",
 };
 
@@ -66,6 +68,7 @@ export const NPC_ACTIVITIES = [
   "work_desk",
   "sit_coffee",
   "nap",
+  "sleep",
   "sleeping_mode",
   "carry_depart",
   "alert_help",
@@ -82,7 +85,8 @@ export const NPC_ACTIVITY_LABELS: Record<NpcActivity, string> = {
   stroll: "在工作室溜达透气",
   work_desk: "在开放工位专注推进",
   sit_coffee: "在咖啡吧喝杯热的",
-  nap: "在休憩角闭目小憩",
+  nap: "正在午休小憩",
+  sleep: "正在卧室安睡",
   sleeping_mode: "在休憩角暂休中",
   carry_depart: "拿着资料走向工位",
   alert_help: "在休息区等你确认",
@@ -93,6 +97,22 @@ export const NPC_ACTIVITY_LABELS: Record<NpcActivity, string> = {
   talking_to_player: "正专注和你聊天",
 };
 
+/** Scheduled/active rest state (distinct from manual employee `profile.sleeping` mode). */
+export const NPC_REST_STATES = ["none", "nap", "sleep"] as const;
+export type NpcRestState = (typeof NPC_REST_STATES)[number];
+
+/** Real-world Beijing scheduled rest windows (24h fractional hours). */
+export const TOWN_NOON_NAP_START_HOUR = 12; // 12:00 CST (inclusive)
+export const TOWN_NOON_NAP_END_HOUR = 13.5; // 13:30 CST (exclusive)
+export const TOWN_NIGHT_SLEEP_START_HOUR = 22.5; // 22:30 CST (inclusive)
+export const TOWN_NIGHT_SLEEP_END_HOUR = 7.5; // 07:30 CST (exclusive, wraps midnight)
+
+/** Manual and auto wake-up override timing constants (milliseconds). */
+export const DEFAULT_WAKE_OVERRIDE_MS = 60 * 60_000; // 60 minutes
+export const MIN_WAKE_OVERRIDE_MS = 5 * 60_000; // 5 minutes
+export const MAX_WAKE_OVERRIDE_MS = 12 * 60 * 60_000; // 12 hours
+export const TASK_DONE_WAKE_GRACE_MS = 30 * 60_000; // 30 minutes grace after task completes
+
 /** Hard preemption priority order (higher wins, never overridden by autonomous Utility AI). */
 export type NpcPriority =
   | "sleeping"
@@ -102,6 +122,7 @@ export type NpcPriority =
   | "board_watch"
   | "side_quest"
   | "encounter"
+  | "scheduled_rest"
   | "autonomous";
 
 export const VIVIDNESS_TIERS = ["off", "eco", "standard", "vivid"] as const;
@@ -276,6 +297,12 @@ export type NpcWorldState = {
   slotId?: string;
   activity: NpcActivity;
   priority: NpcPriority;
+  /** Scheduled/active rest state (`"none" | "nap" | "sleep"`), separate from manual `profile.sleeping`. */
+  restState?: NpcRestState;
+  /** Claimed bedroom bed ID (`"bed_1".."bed_4"`) while resting in `bedroom`; omitted when awake or overflowing to lounge. */
+  bedId?: string;
+  /** Epoch ms until which scheduled noon nap / night sleep is suppressed after manual or automatic wake-up. */
+  wakeOverrideUntil?: number;
   needs: NpcNeeds;
   /** Optimistic concurrency token incremented on every state transition; stale Layer 2 drama is dropped on mismatch. */
   stateVersion: number;
@@ -574,6 +601,12 @@ export type TownNpcSnapshot = {
   slotId?: string;
   activity: NpcActivity;
   priority: NpcPriority;
+  /** Scheduled/active rest state (`"none" | "nap" | "sleep"`), separate from manual `sleeping` mode. */
+  restState?: NpcRestState;
+  /** Claimed bedroom bed ID (`"bed_1".."bed_4"`) when occupying a bed in `bedroom`. */
+  bedId?: string;
+  /** Epoch ms until which scheduled rest is suppressed (manual or auto wake-up). */
+  wakeOverrideUntil?: number;
   stateVersion: number;
   companionId?: string;
   task?: TownTaskSummary;
@@ -624,6 +657,8 @@ export type TownStateView = {
   townHour: number; // 0..23.99
   townDay: number;
   dayPhase: TownDayPhase;
+  /** Current real-world Beijing scheduled rest window (`"none" | "nap" | "sleep"`). */
+  scheduledRest: NpcRestState;
   dayCycleMs: number;
   weather: TownWeatherId;
   vividness: VividnessTier;
@@ -664,11 +699,49 @@ export type NpcIntentUpdate = {
   slotId?: string;
   activity: NpcActivity;
   priority: NpcPriority;
+  /** Scheduled/active rest state (`"none" | "nap" | "sleep"`), separate from manual `sleeping` mode. */
+  restState?: NpcRestState;
+  /** Claimed bedroom bed ID (`"bed_1".."bed_4"`), or `null` when explicitly cleared. */
+  bedId?: string | null;
+  /** Epoch ms until which scheduled rest is suppressed, or `null` when cleared. */
+  wakeOverrideUntil?: number | null;
   stateVersion: number;
   companionId?: string;
   moodWeather?: MoodWeatherId;
   task?: TownTaskSummary | null;
   reverseQuest?: TownReverseQuest | null;
+};
+
+export type TownWakeNpcResponse = {
+  ok: true;
+  employeeId: string;
+  /** True when the NPC was actively napping/sleeping and was woken now. */
+  woken: boolean;
+  /** True when the NPC was already awake (override timer still refreshed if not manual sleeping). */
+  alreadyAwake: boolean;
+  /** True when manual employee `profile.sleeping === true` prevented waking (must toggle in employee settings). */
+  manualSleeping: boolean;
+  message?: string;
+  zone: TownZoneId;
+  slotId?: string;
+  activity: NpcActivity;
+  priority: NpcPriority;
+  restState: NpcRestState;
+  bedId: string | null;
+  wakeOverrideUntil: number | null;
+  stateVersion: number;
+  intent?: NpcIntentUpdate;
+  bubble?: TownBubblePayload;
+};
+
+export type TownWakeAllResponse = {
+  ok: true;
+  wokenIds: string[];
+  alreadyAwakeIds: string[];
+  skippedManualSleepingIds: string[];
+  wakeOverrideUntil: number;
+  intents: NpcIntentUpdate[];
+  bubbles: TownBubblePayload[];
 };
 
 export type NpcEncounterLine = {
@@ -841,6 +914,9 @@ export type TownNpcDossier = {
   slotId?: string;
   activity: NpcActivity;
   activityLabel: string;
+  restState: NpcRestState;
+  bedId?: string;
+  wakeOverrideUntil?: number;
   relationshipTitle: string; // Qualitative only (e.g. "老搭档", "初相识"), NEVER raw affinity numbers!
   coopJournal: CoopJournalEntry[];
   npcRelations: NpcRelationDossierItem[];
@@ -884,6 +960,23 @@ export function isResidentMode(value: unknown): value is TownResidentMode {
 
 export function isNpcActivity(value: unknown): value is NpcActivity {
   return typeof value === "string" && (NPC_ACTIVITIES as readonly string[]).includes(value);
+}
+
+export function isNpcRestState(value: unknown): value is NpcRestState {
+  return typeof value === "string" && (NPC_REST_STATES as readonly string[]).includes(value);
+}
+
+/**
+ * Pure real-world Beijing scheduled rest window lookup:
+ * - `12:00–13:29` (`[12.0, 13.5)`) → `"nap"` (午休)
+ * - `22:30–07:29` (`>= 22.5 || < 7.5`) → `"sleep"` (夜间睡眠)
+ * - Otherwise → `"none"` (正常办公/活动时段)
+ */
+export function scheduledRestForHour(townHour: number): NpcRestState {
+  const h = ((townHour % 24) + 24) % 24;
+  if (h >= TOWN_NOON_NAP_START_HOUR && h < TOWN_NOON_NAP_END_HOUR) return "nap";
+  if (h >= TOWN_NIGHT_SLEEP_START_HOUR || h < TOWN_NIGHT_SLEEP_END_HOUR) return "sleep";
+  return "none";
 }
 
 /**

@@ -16,6 +16,8 @@
 //     + fixed Float32Array particle pool + DPR capped <= 2.
 
 import {
+  MAIN_OFFICE_PIXEL_WIDTH,
+  OFFICE_BEDROOM_PALETTES,
   OFFICE_COLS,
   OFFICE_PIXEL_HEIGHT,
   OFFICE_PIXEL_WIDTH,
@@ -46,7 +48,8 @@ import { createMapCamera } from "./use-map-camera.js";
 // ============================================================================
 
 const TILE = OFFICE_TILE_SIZE; // 16
-const WORLD_W = OFFICE_PIXEL_WIDTH; // 608
+const MAIN_W = MAIN_OFFICE_PIXEL_WIDTH; // 608 (main 38-col studio footprint)
+const WORLD_W = OFFICE_PIXEL_WIDTH; // 736 (46-col L-shape incl. east-wing bedroom annex)
 const WORLD_H = OFFICE_PIXEL_HEIGHT; // 384
 const DEFAULT_INK = "#2c2e38";
 const DAY_CYCLE_DEFAULT_MS = 86_400_000; // Real-world 24h wall-clock cycle default
@@ -310,6 +313,11 @@ const RK_FLOOR_LAMP = 18;
 const RK_PLANT = 19;
 const RK_ACTOR = 20;
 const RK_EXTRA_PROP = 21;
+const RK_BEDROOM_WALL_NORTH = 22;
+const RK_BEDROOM_WALL_SIDES = 23;
+const RK_BEDROOM_WALL_SOUTH = 24;
+const RK_BED = 25;
+const RK_NIGHTSTAND = 26;
 
 const CONFETTI_COLORS = [
   "#fbbf24",
@@ -343,6 +351,7 @@ const ZONE_ACCENT_COLORS = Object.freeze({
   trophies: "#ca8a04",
   desks: "#0f766e",
   lounge: "#15803d",
+  bedroom: "#8b6fa8",
 });
 
 // ============================================================================
@@ -2553,6 +2562,187 @@ function bakeThemeSprites(theme) {
   // 16) All 8 Crisp Pixel Trophy Icons
   sprites.trophies = bakeTrophySprites(ink);
 
+  // 17) Cozy Partitioned Bedroom Sprites (flat canvases -> 100% auto-released by releaseThemeSprites!)
+  //     4 blanket colorways × (facing="right" & facing="left") + separate tucked-blanket overlay strips
+  //     (drawn OVER sleeping Bot's torso/legs!) + cute pixel slippers + nightstand w/ clock & lamp.
+  {
+    const bedPal = OFFICE_BEDROOM_PALETTES[theme.id] || OFFICE_BEDROOM_PALETTES.nordic;
+    const wood = bedPal.bedWood || c.tableWood;
+    const woodHi = shadeHex(wood, 20);
+    const woodLo = shadeHex(wood, -24);
+    const woodDeep = shadeHex(wood, -36);
+    const matt = bedPal.mattress || "#faf6ef";
+    const mattLo = shadeHex(matt, -14);
+    const pil = bedPal.pillow || "#fffdf9";
+    const pilLo = shadeHex(pil, -16);
+    const sheetCuff = shadeHex(matt, 4);
+    const sheetLine = shadeHex(matt, -20);
+    const blankets = Array.isArray(bedPal.blankets) && bedPal.blankets.length
+      ? bedPal.blankets
+      : ["#8ea9bd", "#c98b70", "#8cab8e", "#bfa38a"];
+
+    const bakeBedBase = (faceRight, blankHex) => {
+      const b = createPixelBuffer(34, 22);
+      const bHi = shadeHex(blankHex, 18);
+      const bLo = shadeHex(blankHex, -20);
+      const bDeep = shadeHex(blankHex, -32);
+      // Tapered wooden corner feet
+      b.rect(2, 19, 3, 2, woodDeep);
+      b.rect(29, 19, 3, 2, woodDeep);
+      // Lower wooden bed-rail side apron
+      b.rect(2, 16, 30, 3, woodLo);
+      b.rect(3, 16, 28, 1, wood);
+      // Crisp full mattress base
+      b.roundRect(2, 5, 30, 12, matt);
+      b.rect(3, 15, 28, 2, mattLo);
+
+      if (faceRight) {
+        // Slatted wooden headboard (west) & low footboard (east)
+        b.roundRect(1, 2, 5, 16, wood);
+        b.rect(2, 2, 3, 2, woodHi);
+        b.rect(2, 5, 1, 10, woodHi);
+        b.rect(4, 5, 1, 10, woodLo);
+        b.rect(29, 6, 4, 12, wood);
+        b.rect(30, 6, 2, 2, woodHi);
+        b.rect(31, 9, 1, 8, woodLo);
+        // Plump beveled pillow resting against west headboard
+        b.roundRect(6, 6, 7, 9, pil);
+        b.rect(7, 7, 4, 2, "#ffffff");
+        b.rect(6, 13, 7, 2, pilLo);
+        b.px(9, 10, pilLo);
+        // Crisp folded cream top-sheet cuff
+        b.rect(13, 5, 3, 11, sheetCuff);
+        b.rect(15, 5, 1, 11, sheetLine);
+        // Colorful quilted theme duvet covering east side
+        b.rect(16, 5, 14, 12, blankHex);
+        b.rect(16, 5, 14, 2, bHi);
+        b.rect(16, 14, 14, 3, bLo);
+        b.rect(16, 16, 14, 1, bDeep);
+        // Subtle stitched quilt fold lines
+        b.rect(19, 8, 9, 1, bHi);
+        b.rect(18, 11, 10, 1, bLo);
+        b.px(22, 9, bLo); b.px(26, 9, bLo);
+      } else {
+        // Slatted wooden headboard (east) & low footboard (west)
+        b.roundRect(28, 2, 5, 16, wood);
+        b.rect(29, 2, 3, 2, woodHi);
+        b.rect(30, 5, 1, 10, woodHi);
+        b.rect(28, 5, 1, 10, woodLo);
+        b.rect(1, 6, 4, 12, wood);
+        b.rect(2, 6, 2, 2, woodHi);
+        b.rect(2, 9, 1, 8, woodLo);
+        // Plump beveled pillow resting against east headboard
+        b.roundRect(21, 6, 7, 9, pil);
+        b.rect(23, 7, 4, 2, "#ffffff");
+        b.rect(21, 13, 7, 2, pilLo);
+        b.px(24, 10, pilLo);
+        // Crisp folded cream top-sheet cuff
+        b.rect(18, 5, 3, 11, sheetCuff);
+        b.rect(18, 5, 1, 11, sheetLine);
+        // Colorful quilted theme duvet covering west side
+        b.rect(4, 5, 14, 12, blankHex);
+        b.rect(4, 5, 14, 2, bHi);
+        b.rect(4, 14, 14, 3, bLo);
+        b.rect(4, 16, 14, 1, bDeep);
+        b.rect(6, 8, 9, 1, bHi);
+        b.rect(6, 11, 10, 1, bLo);
+        b.px(8, 9, bLo); b.px(12, 9, bLo);
+      }
+      b.outline(ink);
+      return b.canvas;
+    };
+
+    // Separate puffy tucked-blanket overlay strip (22 × 16) drawn OVER sleeping Bot's torso & legs!
+    const bakeBedOverlay = (faceRight, blankHex) => {
+      const b = createPixelBuffer(22, 16);
+      const bHi = shadeHex(blankHex, 22);
+      const bLo = shadeHex(blankHex, -20);
+      const bDeep = shadeHex(blankHex, -32);
+      if (faceRight) {
+        // Slightly raised puffy dome over torso + crisp folded cream cuff on left (under chin!)
+        b.roundRect(2, 2, 3, 11, sheetCuff);
+        b.rect(2, 2, 2, 2, "#ffffff");
+        b.rect(4, 2, 1, 11, sheetLine);
+        b.roundRect(5, 1, 14, 13, blankHex);
+        b.rect(6, 2, 12, 3, bHi);
+        b.rect(7, 5, 10, 1, shadeHex(bHi, 10)); // cozy quilt crest
+        b.rect(5, 11, 14, 3, bLo);
+        b.rect(5, 13, 14, 1, bDeep);
+        b.rect(8, 7, 8, 1, bLo);
+        b.px(10, 9, bHi); b.px(14, 9, bHi);
+        // Right wooden footboard cap peeking cleanly over blanket foot
+        b.rect(18, 3, 3, 11, wood);
+        b.rect(19, 3, 1, 2, woodHi);
+      } else {
+        // Left wooden footboard cap + puffy quilt + folded cream cuff on right (under chin!)
+        b.roundRect(17, 2, 3, 11, sheetCuff);
+        b.rect(18, 2, 2, 2, "#ffffff");
+        b.rect(17, 2, 1, 11, sheetLine);
+        b.roundRect(3, 1, 14, 13, blankHex);
+        b.rect(4, 2, 12, 3, bHi);
+        b.rect(5, 5, 10, 1, shadeHex(bHi, 10));
+        b.rect(3, 11, 14, 3, bLo);
+        b.rect(3, 13, 14, 1, bDeep);
+        b.rect(6, 7, 8, 1, bLo);
+        b.px(8, 9, bHi); b.px(12, 9, bHi);
+        b.rect(1, 3, 3, 11, wood);
+        b.rect(2, 3, 1, 2, woodHi);
+      }
+      b.outline(ink);
+      return b.canvas;
+    };
+
+    for (let ci = 0; ci < 4; ci++) {
+      const blankHex = blankets[ci % blankets.length];
+      sprites[`bedR_${ci}`] = bakeBedBase(true, blankHex);
+      sprites[`bedL_${ci}`] = bakeBedBase(false, blankHex);
+      sprites[`bedOverlayR_${ci}`] = bakeBedOverlay(true, blankHex);
+      sprites[`bedOverlayL_${ci}`] = bakeBedOverlay(false, blankHex);
+    }
+
+    // Tiny cute bedroom slippers pair (9 × 6)
+    {
+      const b = createPixelBuffer(9, 6);
+      const slipCol = mixHex(c.pillowA, "#f6f1e6", 0.52);
+      const slipHi = shadeHex(slipCol, 16);
+      b.rect(1, 1, 3, 4, slipCol); b.px(2, 1, slipHi); b.px(2, 3, "#d8cfc0");
+      b.rect(5, 1, 3, 4, slipCol); b.px(6, 1, slipHi); b.px(6, 3, "#d8cfc0");
+      b.outline(ink);
+      sprites.bedSlippers = b.canvas;
+    }
+
+    // Cozy Nightstand w/ recessed drawer, brass knob, lower book cubby, mini alarm clock & bedside lamp (16 × 20)
+    {
+      const b = createPixelBuffer(16, 20);
+      // Tapered wood legs
+      b.rect(2, 16, 2, 3, woodDeep);
+      b.rect(12, 16, 2, 3, woodDeep);
+      // Cabinet body & lower open cubby holding a tiny book
+      b.rect(2, 9, 12, 8, wood);
+      b.rect(3, 10, 10, 3, woodHi); // upper drawer front
+      b.rect(7, 11, 2, 1, brass); // 1px brass pull knob
+      b.rect(3, 13, 10, 1, woodDeep);
+      b.rect(3, 14, 10, 2, woodLo); // open cubby recess
+      b.rect(4, 14, 5, 2, blankets[0]); b.px(5, 14, "#f8fafc"); // tiny bedtime book
+      // Beveled wood top surface
+      b.rect(1, 7, 14, 3, woodHi);
+      b.rect(2, 7, 12, 1, shadeHex(woodHi, 14));
+      b.rect(2, 9, 12, 1, woodLo);
+      // Miniature brass bedside lamp (left-center)
+      b.rect(4, 6, 4, 1, brass);
+      b.rect(5, 4, 2, 2, brass);
+      b.roundRect(3, 1, 6, 4, "#f7ebd0");
+      b.rect(4, 1, 4, 2, "#ffffff");
+      b.px(6, 3, "#e3cfa6");
+      // Tiny vintage twin-bell alarm clock (right)
+      b.rect(10, 4, 4, 3, "#e2e8f0");
+      b.rect(11, 5, 2, 1, "#ffffff");
+      b.px(10, 3, brass); b.px(13, 3, brass);
+      b.outline(ink);
+      sprites.nightstand = b.canvas;
+    }
+  }
+
   return sprites;
 }
 
@@ -2574,18 +2764,41 @@ function bakeRoomBaseCache(rctx, layout) {
 
   rctx.clearRect(0, 0, WORLD_W, WORLD_H);
 
-  // Outer floating architectural drop-shadow beneath the studio plinth
-  rctx.fillStyle = "rgba(26, 30, 44, 0.14)";
-  rctx.fillRect(10, 368, WORLD_W - 20, 10);
-  rctx.fillStyle = "rgba(26, 30, 44, 0.08)";
-  rctx.fillRect(14, 378, WORLD_W - 28, 4);
-
+  const isAnnex = Boolean(layout.bedroom?.isAnnex);
+  const mainW = layout.mainWidth || MAIN_W; // 608
   const rx0 = 6;
   const ry0 = 10;
-  const rw = WORLD_W - 12;
-  const rh = 342;
+  const rw = mainW - 12; // 596 -> x = 6..602
+  const rh = 342; // y = 10..352
+  const annexBr = isAnnex ? layout.bedroom : null;
+  const ax0 = annexBr ? (annexBr.gx * TILE) | 0 : 0; // 592
+  const ax1 = annexBr ? Math.min(WORLD_W - 6, (annexBr.gx + annexBr.gw) * TILE - 6) : 0; // 730
+  const ay1 = annexBr ? ((annexBr.gy + annexBr.gh) * TILE) | 0 : 0; // 208
 
-  // South bevel cutaway plinth
+  // Outer floating architectural drop-shadow beneath main studio plinth
+  rctx.fillStyle = "rgba(26, 30, 44, 0.14)";
+  rctx.fillRect(10, 368, mainW - 20, 10);
+  rctx.fillStyle = "rgba(26, 30, 44, 0.08)";
+  rctx.fillRect(14, 378, mainW - 28, 4);
+
+  // Matching floating drop-shadow + beveled cutaway plinth directly beneath East-Wing Bedroom Annex
+  // (leaves void below annex at x >= 602, y >= 232 100% transparent so studio backdrop shows through!)
+  if (annexBr) {
+    const apx0 = rx0 + rw - 2; // 600 (tucks cleanly behind main right wall corner)
+    const apw = ax1 - apx0;
+    rctx.fillStyle = "rgba(26, 30, 44, 0.14)";
+    rctx.fillRect(apx0 + 2, ay1 + 14, apw - 6, 8);
+    rctx.fillStyle = "rgba(26, 30, 44, 0.08)";
+    rctx.fillRect(apx0 + 4, ay1 + 22, apw - 10, 3);
+    rctx.fillStyle = c.plinthFront;
+    rctx.fillRect(apx0, ay1, apw, 13);
+    rctx.fillStyle = c.plinthDeep;
+    rctx.fillRect(apx0, ay1 + 9, apw, 4);
+    rctx.fillStyle = c.plinthTop;
+    rctx.fillRect(apx0, ay1 - 2, apw, 4);
+  }
+
+  // Main south bevel cutaway plinth
   rctx.fillStyle = c.plinthFront;
   rctx.fillRect(rx0, ry0 + rh, rw, 15);
   rctx.fillStyle = c.plinthDeep;
@@ -2593,12 +2806,20 @@ function bakeRoomBaseCache(rctx, layout) {
   rctx.fillStyle = c.plinthTop;
   rctx.fillRect(rx0, ry0 + rh - 2, rw, 5);
 
-  // Plaster outer shell & side walls
+  // Main plaster outer shell & side walls
   rctx.fillStyle = c.wallPlaster;
   rctx.fillRect(rx0, ry0, rw, rh - 2);
   rctx.fillStyle = c.wallShade;
   rctx.fillRect(rx0, ry0 + 66, 10, rh - 68);
   rctx.fillRect(rx0 + rw - 10, ry0 + 66, 10, rh - 68);
+
+  // Seamless attached East-Wing Annex outer plaster shell & north fascia (x = 592..730, y = 10..208)
+  if (annexBr) {
+    rctx.fillStyle = c.wallPlaster;
+    rctx.fillRect(ax0, ry0, ax1 - ax0, ay1 - ry0);
+    rctx.fillStyle = c.wallShade;
+    rctx.fillRect(ax1 - 10, ry0 + 66, 10, ay1 - ry0 - 68);
+  }
 
   const fx0 = layout.floorBounds.minX * TILE;
   const fy0 = layout.floorBounds.minY * TILE;
@@ -2789,17 +3010,164 @@ function bakeRoomBaseCache(rctx, layout) {
     }
   }
 
-  // 5) Crisp Charcoal Architectural Outlines
+  // 4b) Cozy Partitioned Bedroom: Warm Matte Timber/Cork Parquet Floor & Soft Bordered Aisle Rug (0 speckles!)
+  if (layout.bedroom) {
+    const br = layout.bedroom;
+    const pal = br.palette || OFFICE_BEDROOM_PALETTES[layout.themeId] || OFFICE_BEDROOM_PALETTES.nordic;
+    const bx = isAnnex ? ((br.floorRect?.gx ?? (br.gx + 1)) * TILE - 4) | 0 : (br.gx * TILE) | 0; // 604 in annex
+    const by = isAnnex ? ((br.floorRect?.gy ?? (br.gy + 1)) * TILE - 2) | 0 : (br.gy * TILE) | 0; // 94 in annex
+    const bw = isAnnex ? ((br.floorRect?.gw ?? (br.gw - 2)) * TILE + 6) | 0 : (br.gw * TILE) | 0; // 118 -> 604..722
+    const bh = isAnnex ? ((br.floorRect?.gh ?? (br.gh - 2)) * TILE + 10) | 0 : (br.gh * TILE) | 0; // 106 -> 94..200
+    // Soft warm acoustic cork / matte timber blocks (distinct calm hue from main wood planks, 0 noise!)
+    const corkA = mixHex(pal.floorBase, "#e5d1b4", 0.28);
+    const corkB = shadeHex(corkA, -7);
+    const corkC = shadeHex(corkA, 6);
+    const corkSeam = pal.floorBorder || shadeHex(corkA, -18);
+    const tileW = 16;
+    const tileH = 8;
+    for (let py = by, r = 0; py < by + bh; py += tileH, r++) {
+      const th = Math.min(tileH, by + bh - py);
+      const stagger = (r & 1) * 8;
+      for (let px = bx - stagger, col = 0; px < bx + bw; px += tileW, col++) {
+        const x0 = Math.max(bx, px);
+        const x1 = Math.min(bx + bw, px + tileW);
+        if (x1 <= x0) continue;
+        const tIdx = (r * 3 + col) % 3;
+        rctx.fillStyle = tIdx === 0 ? corkA : tIdx === 1 ? corkB : corkC;
+        rctx.fillRect(x0, py, x1 - x0, th);
+        if (x0 > bx) {
+          rctx.fillStyle = corkSeam;
+          rctx.fillRect(x0, py, 1, th);
+        }
+      }
+      rctx.fillStyle = corkSeam;
+      rctx.fillRect(bx, py + th - 1, bw, 1);
+    }
+    // Warm inner perimeter baseboard ambient occlusion shadow
+    rctx.fillStyle = "rgba(44, 38, 52, 0.10)";
+    if (isAnnex) {
+      rctx.fillRect(bx, by + 2, bw, 3);
+      rctx.fillRect(bx + 1, by + 2, 2, bh - 4);
+      rctx.fillRect(bx + bw - 4, by + 2, 3, bh - 4);
+      rctx.fillStyle = "rgba(44, 38, 52, 0.08)";
+      rctx.fillRect(bx, by + bh - 4, bw, 3);
+    } else {
+      rctx.fillRect(bx + 6, by + 12, bw - 12, 3);
+      rctx.fillRect(bx + 6, by + 12, 3, bh - 16);
+      rctx.fillRect(bx + bw - 9, by + 12, 3, bh - 16);
+      rctx.fillStyle = "rgba(44, 38, 52, 0.08)";
+      rctx.fillRect(bx + 6, by + bh - 8, bw - 12, 3);
+    }
+    // Continuous doorway floor transition & brushed-brass threshold strip (handles vertical west/east & horizontal north/south!)
+    if (br.door) {
+      if (br.door.side === "west" || br.door.side === "east") {
+        const dty = (br.door.gy * TILE) | 0; // 128
+        const dth = (br.door.width * TILE) | 0; // 32 (gy = 8..9)
+        const dtx = (br.door.gx * TILE) | 0; // 592
+        // Seamless warm wood on main-office side -> vertical brass bar -> cork parquet on annex side
+        rctx.fillStyle = craft.woodBase;
+        rctx.fillRect(dtx - 3, dty, 11, dth);
+        rctx.fillStyle = craft.woodLine;
+        for (let py = dty + 6; py < dty + dth; py += 7) rctx.fillRect(dtx - 3, py, 11, 1);
+        rctx.fillStyle = corkA;
+        rctx.fillRect(dtx + 9, dty, 8, dth);
+        rctx.fillStyle = corkSeam;
+        for (let py = dty + 7; py < dty + dth; py += 8) rctx.fillRect(dtx + 9, py, 8, 1);
+        // Vertical brushed-brass doorway threshold transition bar at shared seam
+        rctx.fillStyle = shadeHex(brass, -20);
+        rctx.fillRect(dtx + 7, dty, 3, dth);
+        rctx.fillStyle = brass;
+        rctx.fillRect(dtx + 8, dty + 1, 1, dth - 2);
+      } else {
+        const dtx = (br.door.gx * TILE) | 0;
+        const dtw = (br.door.width * TILE) | 0;
+        const dty = br.door.side === "north" ? (by + 4) : (by + bh - 5);
+        rctx.fillStyle = shadeHex(brass, -18);
+        rctx.fillRect(dtx, dty - 1, dtw, 3);
+        rctx.fillStyle = brass;
+        rctx.fillRect(dtx + 1, dty, dtw - 2, 1);
+      }
+    }
+    // Soft bordered aisle woven pixel rug (`br.rug`, e.g. 3 × 4 = 48 × 64 px)
+    if (br.rug) {
+      const rx = (br.rug.gx * TILE + 3) | 0;
+      const ry = (br.rug.gy * TILE + 2) | 0;
+      const rw = (br.rug.gw * TILE - 6) | 0;
+      const rh = (br.rug.gh * TILE - 4) | 0;
+      const rugOuter = shadeHex(pal.rugBorder, -14);
+      const rugInner = shadeHex(pal.rugBase, 8);
+      const rugStripe = shadeHex(pal.rugBase, -8);
+      const rugAccent = pal.blankets?.[0] || pal.wallAccent;
+      rctx.fillStyle = "rgba(38, 36, 52, 0.10)";
+      rctx.fillRect(rx + 1, ry + 1, rw, rh + 1);
+      rctx.fillStyle = rugOuter;
+      rctx.fillRect(rx, ry, rw, rh);
+      rctx.fillStyle = pal.rugBorder;
+      rctx.fillRect(rx + 1, ry + 1, rw - 2, rh - 2);
+      rctx.fillStyle = pal.rugBase;
+      rctx.fillRect(rx + 4, ry + 4, rw - 8, rh - 8);
+      // Soft accent inset rule
+      rctx.fillStyle = rugAccent;
+      rctx.fillRect(rx + 3, ry + 3, rw - 6, 1);
+      rctx.fillRect(rx + 3, ry + rh - 4, rw - 6, 1);
+      rctx.fillRect(rx + 3, ry + 3, 1, rh - 6);
+      rctx.fillRect(rx + rw - 4, ry + 3, 1, rh - 6);
+      // Inner plush weave field + delicate horizontal tread rows
+      rctx.fillStyle = rugInner;
+      rctx.fillRect(rx + 6, ry + 6, rw - 12, rh - 12);
+      rctx.fillStyle = rugStripe;
+      for (let sy = ry + 10; sy < ry + rh - 8; sy += 5) {
+        rctx.fillRect(rx + 8, sy, rw - 16, 1);
+      }
+      // Subtle north/south cream rug fringe ticks
+      rctx.fillStyle = "#f7f3eb";
+      for (let fx = rx + 3; fx < rx + rw - 3; fx += 3) {
+        rctx.fillRect(fx, ry - 2, 1, 2);
+        rctx.fillRect(fx, ry + rh, 1, 2);
+      }
+    }
+  }
+
+  // 5) Crisp Charcoal Architectural Outlines (True L-shaped silhouette when east-wing annex is attached!)
   rctx.fillStyle = ink;
-  rctx.fillRect(rx0, ry0, rw, 2);
-  rctx.fillRect(rx0, ry0, 2, rh + 15);
-  rctx.fillRect(rx0 + rw - 2, ry0, 2, rh + 15);
-  rctx.fillRect(rx0, ry0 + rh + 14, rw, 2);
-  rctx.fillRect(rx0 + 2, ry0 + rh - 2, rw - 4, 1);
-  rctx.fillRect(rx0 + 2, ry0 + rh + 3, rw - 4, 1);
-  rctx.fillRect(fx0 - 1, fy0 - 1, fw + 2, 1);
-  rctx.fillRect(fx0 - 1, fy0, 1, fh);
-  rctx.fillRect(fx0 + fw, fy0, 1, fh);
+  if (annexBr) {
+    const apx0 = rx0 + rw - 2; // 600
+    // Continuous north roof outer line across main studio + annex
+    rctx.fillRect(rx0, ry0, ax1 - rx0, 2);
+    // Main left outer edge & main south plinth edge
+    rctx.fillRect(rx0, ry0, 2, rh + 15);
+    rctx.fillRect(rx0, ry0 + rh + 14, rw, 2);
+    rctx.fillRect(rx0 + 2, ry0 + rh - 2, rw - 4, 1);
+    rctx.fillRect(rx0 + 2, ry0 + rh + 3, rw - 4, 1);
+    // Annex right outer edge (y = 10..222) & annex south bevel plinth outlines (x = 600..730)
+    rctx.fillRect(ax1 - 2, ry0, 2, ay1 - ry0 + 13);
+    rctx.fillRect(apx0, ay1 + 12, ax1 - apx0, 2);
+    rctx.fillRect(apx0 + 2, ay1 - 2, ax1 - apx0 - 4, 1);
+    rctx.fillRect(apx0 + 2, ay1 + 2, ax1 - apx0 - 4, 1);
+    // Inner L-corner step: main right outer edge strictly BELOW the annex south wall (y = 206..367)
+    rctx.fillRect(apx0, ay1 - 2, 2, (ry0 + rh + 15) - (ay1 - 2));
+    // Inner main floor edges — leave west doorway vertical gap (gy = 8..9) completely OPEN!
+    rctx.fillRect(fx0 - 1, fy0 - 1, fw + 2, 1);
+    rctx.fillRect(fx0 - 1, fy0, 1, fh);
+    if (annexBr.door && annexBr.door.side === "west") {
+      const gapY0 = (annexBr.door.gy * TILE) | 0;
+      const gapY1 = ((annexBr.door.gy + annexBr.door.width) * TILE) | 0;
+      if (gapY0 > fy0) rctx.fillRect(fx0 + fw, fy0, 1, gapY0 - fy0);
+      if (fy0 + fh > gapY1) rctx.fillRect(fx0 + fw, gapY1, 1, (fy0 + fh) - gapY1);
+    } else {
+      rctx.fillRect(fx0 + fw, fy0, 1, fh);
+    }
+  } else {
+    rctx.fillRect(rx0, ry0, rw, 2);
+    rctx.fillRect(rx0, ry0, 2, rh + 15);
+    rctx.fillRect(rx0 + rw - 2, ry0, 2, rh + 15);
+    rctx.fillRect(rx0, ry0 + rh + 14, rw, 2);
+    rctx.fillRect(rx0 + 2, ry0 + rh - 2, rw - 4, 1);
+    rctx.fillRect(rx0 + 2, ry0 + rh + 3, rw - 4, 1);
+    rctx.fillRect(fx0 - 1, fy0 - 1, fw + 2, 1);
+    rctx.fillRect(fx0 - 1, fy0, 1, fh);
+    rctx.fillRect(fx0 + fw, fy0, 1, fh);
+  }
 }
 
 /**
@@ -2811,9 +3179,10 @@ function bakeRoomBaseCache(rctx, layout) {
  */
 function bakeWindowFrameCache(fctx, layout) {
   fctx.clearRect(0, 0, WORLD_W, 82);
+  const mainW = layout.mainWidth || MAIN_W; // 608
   const wx = 16;
   const wy = 16;
-  const ww = WORLD_W - 32;
+  const ww = mainW - 32; // 576 (main panoramic glass strictly x = 16..592!)
   const wh = 60;
   const c = layout.theme.colors;
   const craft = getThemeCraftPixel(layout.themeId);
@@ -3142,11 +3511,163 @@ function bakeWindowFrameCache(fctx, layout) {
     fctx.fillRect(shx + shw - 8, syBot + 3, 2, 3);
   }
 
-  // Minimal brass VEGA studio header crest
+  // Minimal brass VEGA studio header crest (centered above main panoramic window!)
   fctx.fillStyle = brass;
-  fctx.fillRect(WORLD_W * 0.5 - 16, 12, 32, 3);
+  fctx.fillRect(mainW * 0.5 - 16, 12, 32, 3);
   fctx.fillStyle = "#fff8dc";
-  fctx.fillRect(WORLD_W * 0.5 - 2, 12, 4, 2);
+  fctx.fillRect(mainW * 0.5 - 2, 12, 4, 2);
+
+  // Cozy East-Wing Bedroom Annex North Fascia & 3-Tile Window (`win_bedroom_north`, gx=40..42)
+  if (layout.bedroom?.isAnnex) {
+    const br = layout.bedroom;
+    const pal = br.palette || OFFICE_BEDROOM_PALETTES[layout.themeId] || OFFICE_BEDROOM_PALETTES.nordic;
+    const ax0 = (br.gx * TILE + 8) | 0; // 600 (meets main right wall seam cleanly)
+    const ax1 = Math.min(WORLD_W - 8, (br.gx + br.gw) * TILE - 8); // 728
+    const bWin = br.window || { gx: 40, gy: 5, length: 3, mullions: 1 };
+    const bwx = (bWin.gx * TILE) | 0; // 640
+    const bww = (bWin.length * TILE) | 0; // 48 (3 tiles)
+    const bwy = wy; // 16
+    const bwh = wh; // 60
+
+    // Warm calm bedroom plaster shading on left/right flanks of north fascia (never paints over window glass!)
+    const wallTint = pal.wallTint || c.wallPlaster;
+    const wainscot = shadeHex(wallTint, -13);
+    const capCol = pal.wallAccent || c.wallTrim;
+    const leftW = Math.max(0, bwx - ax0 - 1);
+    const rightX = bwx + bww + 1;
+    const rightW = Math.max(0, ax1 - rightX);
+    if (leftW > 0) {
+      fctx.fillStyle = wallTint;
+      fctx.fillRect(ax0, 12, leftW, 68);
+      fctx.fillStyle = wainscot;
+      fctx.fillRect(ax0, 68, leftW, 12);
+      fctx.fillStyle = capCol;
+      fctx.fillRect(ax0, 67, leftW, 1);
+    }
+    if (rightW > 0) {
+      fctx.fillStyle = wallTint;
+      fctx.fillRect(rightX, 12, rightW, 68);
+      fctx.fillStyle = wainscot;
+      fctx.fillRect(rightX, 68, rightW, 12);
+      fctx.fillStyle = capCol;
+      fctx.fillRect(rightX, 67, rightW, 1);
+    }
+    // Thin vertical architectural seam accent separating main panoramic wing from bedroom annex fascia
+    fctx.fillStyle = shadeHex(c.wallShade, -14);
+    fctx.fillRect(ax0 - 1, 12, 2, 68);
+    // Tiny subtle brass moon header pin centered over the bedroom window
+    fctx.fillStyle = brass;
+    fctx.fillRect(bwx + (bww >> 1) - 8, 12, 16, 2);
+
+    // Subtle diagonal glass specular reflection streak inside bedroom window
+    fctx.fillStyle = "rgba(255, 255, 255, 0.16)";
+    for (let d = 0; d < bwh; d += 2) {
+      const gx = bwx + 12 + (d >> 1);
+      if (gx + 3 < bwx + bww) fctx.fillRect(gx, bwy + d, 3, 2);
+    }
+
+    // Dainty sheer tied-back side curtains flanking left & right of bedroom window
+    const curCol = pal.curtain || "#efe6d8";
+    const curHi = shadeHex(curCol, 10);
+    const curLo = shadeHex(curCol, -16);
+    const drawWindowDrape = (dx, isLeft) => {
+      fctx.fillStyle = curCol;
+      fctx.fillRect(dx, bwy, 7, 28);
+      fctx.fillRect(isLeft ? dx : dx + 2, bwy + 28, 5, 10);
+      fctx.fillRect(dx, bwy + 38, 7, bwh - 38);
+      fctx.fillStyle = curHi;
+      fctx.fillRect(dx + (isLeft ? 1 : 5), bwy + 1, 1, bwh - 2);
+      fctx.fillRect(dx + 3, bwy + 1, 1, 26);
+      fctx.fillStyle = curLo;
+      fctx.fillRect(dx + (isLeft ? 5 : 1), bwy + 1, 1, 26);
+      fctx.fillRect(dx + (isLeft ? 5 : 1), bwy + 39, 1, bwh - 40);
+      // Soft sheer inner edge
+      fctx.fillStyle = "rgba(255, 253, 248, 0.42)";
+      fctx.fillRect(isLeft ? dx + 7 : dx - 2, bwy + 1, 2, 24);
+      // Tiny brass tie-back cord at waist
+      fctx.fillStyle = brass;
+      fctx.fillRect(isLeft ? dx : dx + 1, bwy + 32, 6, 1);
+    };
+    drawWindowDrape(bwx + 1, true);
+    drawWindowDrape(bwx + bww - 8, false);
+
+    // Outer dark-graphite window frame, upper transom bar & center mullion(s)
+    fctx.fillStyle = mullion;
+    fctx.fillRect(bwx - 1, bwy - 1, bww + 2, 2);
+    fctx.fillRect(bwx - 1, bwy, 2, bwh);
+    fctx.fillRect(bwx + bww - 1, bwy, 2, bwh);
+    const mulCount = Math.max(0, bWin.mullions | 0);
+    for (let mi = 1; mi <= mulCount; mi++) {
+      const mx = Math.round(bwx + (bww * mi) / (mulCount + 1)) - 1;
+      fctx.fillRect(mx, bwy, 2, bwh);
+    }
+    fctx.fillStyle = shadeHex(mullion, 22);
+    fctx.fillRect(bwx, bwy + 14, bww, 1);
+    // Slim brass curtain rod above bedroom window w/ finial dots
+    fctx.fillStyle = ink;
+    fctx.fillRect(bwx - 5, bwy - 3, bww + 10, 2);
+    fctx.fillStyle = brass;
+    fctx.fillRect(bwx - 4, bwy - 3, bww + 8, 1);
+    fctx.fillStyle = "#fff8dc";
+    fctx.fillRect(bwx - 5, bwy - 3, 1, 1);
+    fctx.fillRect(bwx + bww + 4, bwy - 3, 1, 1);
+
+    // Oak windowsill ledge beneath bedroom window w/ mini bedtime books & potted succulent!
+    const bsY = bwy + bwh - 1;
+    fctx.fillStyle = ink;
+    fctx.fillRect(bwx - 3, bsY, bww + 6, 1);
+    fctx.fillStyle = craft.sillTop;
+    fctx.fillRect(bwx - 3, bsY + 1, bww + 6, 2);
+    fctx.fillStyle = "rgba(255, 255, 255, 0.35)";
+    fctx.fillRect(bwx - 2, bsY + 1, bww + 4, 1);
+    fctx.fillStyle = craft.sillFront;
+    fctx.fillRect(bwx - 3, bsY + 3, bww + 6, 2);
+    fctx.fillStyle = ink;
+    fctx.fillRect(bwx - 3, bsY + 5, bww + 6, 1);
+    // Tiny windowsill book stack (left-center) + mini potted succulent (right-center)
+    fctx.fillStyle = ink; fctx.fillRect(bwx + 11, bsY - 5, 10, 5);
+    fctx.fillStyle = pal.blankets?.[0] || c.accent; fctx.fillRect(bwx + 12, bsY - 2, 8, 2);
+    fctx.fillStyle = "#faf7f0"; fctx.fillRect(bwx + 12, bsY - 4, 7, 2);
+    fctx.fillStyle = pal.blankets?.[1] || c.pillowA; fctx.fillRect(bwx + 13, bsY - 4, 5, 1);
+    fctx.fillStyle = ink; fctx.fillRect(bwx + bww - 18, bsY - 6, 7, 6);
+    fctx.fillStyle = "#ede7dc"; fctx.fillRect(bwx + bww - 17, bsY - 3, 5, 3);
+    fctx.fillStyle = "#5a9667"; fctx.fillRect(bwx + bww - 17, bsY - 5, 5, 2);
+    fctx.fillStyle = "#87c489"; fctx.fillRect(bwx + bww - 16, bsY - 6, 3, 2);
+
+    // Dreamy matted mini pixel artworks on left (moon) & right (botanical) north fascia flanks!
+    const drawFlankFrame = (fx, fy, variant) => {
+      fctx.fillStyle = "rgba(38, 42, 56, 0.14)";
+      fctx.fillRect(fx + 1, fy + 20, 18, 2);
+      fctx.fillStyle = ink;
+      fctx.fillRect(fx, fy, 18, 20);
+      fctx.fillStyle = pal.bedWood || c.tableWoodHi;
+      fctx.fillRect(fx + 1, fy + 1, 16, 18);
+      fctx.fillStyle = "#faf8f3";
+      fctx.fillRect(fx + 2, fy + 2, 14, 16);
+      if (variant === "moon") {
+        fctx.fillStyle = "#263357"; fctx.fillRect(fx + 4, fy + 4, 10, 12);
+        fctx.fillStyle = "#3b4b7a"; fctx.fillRect(fx + 4, fy + 12, 10, 4);
+        fctx.fillStyle = "#fde68a"; fctx.fillRect(fx + 6, fy + 6, 4, 5);
+        fctx.fillStyle = "#263357"; fctx.fillRect(fx + 8, fy + 6, 3, 4);
+        fctx.fillStyle = "#fffbeb";
+        fctx.fillRect(fx + 12, fy + 6, 1, 1);
+        fctx.fillRect(fx + 11, fy + 9, 1, 1);
+        fctx.fillRect(fx + 6, fy + 13, 1, 1);
+      } else {
+        fctx.fillStyle = "#f4f2ea"; fctx.fillRect(fx + 4, fy + 4, 10, 12);
+        fctx.fillStyle = "#3a6b48"; fctx.fillRect(fx + 9, fy + 6, 1, 9);
+        fctx.fillStyle = "#62a06d";
+        fctx.fillRect(fx + 6, fy + 7, 3, 2);
+        fctx.fillRect(fx + 10, fy + 9, 3, 2);
+        fctx.fillRect(fx + 7, fy + 11, 2, 2);
+        fctx.fillStyle = "#92ce94";
+        fctx.fillRect(fx + 7, fy + 7, 1, 1);
+        fctx.fillRect(fx + 11, fy + 9, 1, 1);
+      }
+    };
+    if (leftW >= 22) drawFlankFrame(ax0 + ((leftW - 18) >> 1), 28, "moon");
+    if (rightW >= 22) drawFlankFrame(rightX + ((rightW - 18) >> 1), 28, "botanical");
+  }
 
   return clockCenter;
 }
@@ -3154,14 +3675,20 @@ function bakeWindowFrameCache(fctx, layout) {
 /** Pre-bake soft stepped sunlit oak floor patches once per sun-shift bucket (1 `drawImage`/frame!). */
 function bakeSunbeamCache(sctx, layout, sunColor, shift) {
   sctx.clearRect(0, 0, WORLD_W, 120);
+  const mainW = layout.mainWidth || MAIN_W;
   const fx0 = layout.floorBounds.minX * TILE;
   const fw = layout.floorBounds.width * TILE;
+  const fy0 = layout.floorBounds.minY * TILE;
   sctx.save();
   sctx.beginPath();
   sctx.rect(fx0, 0, fw, 120);
+  if (layout.bedroom?.isAnnex) {
+    const fr = layout.bedroom.floorRect || { gx: 38, gy: 6, gw: 7, gh: 6 };
+    sctx.rect(fr.gx * TILE, Math.max(0, fr.gy * TILE - fy0), fr.gw * TILE, fr.gh * TILE);
+  }
   sctx.clip();
   sctx.fillStyle = rgbStr(sunColor);
-  for (let wx = 28; wx < WORLD_W - 48; wx += 64) {
+  for (let wx = 28; wx < mainW - 48; wx += 64) {
     const steps = 20;
     for (let s = 0; s < steps; s++) {
       const t = s / steps;
@@ -3169,6 +3696,19 @@ function bakeSunbeamCache(sctx, layout, sunColor, shift) {
       const by = (t * 92) | 0;
       sctx.globalAlpha = 1 - t * 0.86;
       sctx.fillRect(bx, by, 44, 5);
+    }
+  }
+  // Gentle sunlit patch falling through the 3-tile east-wing bedroom window onto the aisle rug!
+  if (layout.bedroom?.isAnnex && layout.bedroom.window) {
+    const bwx = layout.bedroom.window.gx * TILE + 6;
+    const bww = Math.max(24, layout.bedroom.window.length * TILE - 12);
+    const steps = 16;
+    for (let s = 0; s < steps; s++) {
+      const t = s / steps;
+      const bx = (bwx + t * shift * 0.6) | 0;
+      const by = (16 + t * 68) | 0;
+      sctx.globalAlpha = (1 - t * 0.86) * 0.78;
+      sctx.fillRect(bx, by, bww, 5);
     }
   }
   sctx.restore();
@@ -3857,6 +4397,7 @@ const CLOUDS_FAR = [
   { x: 24, y: 19, w: 26, spd: 1.1 },
   { x: 210, y: 18, w: 32, spd: 0.9 },
   { x: 412, y: 20, w: 28, spd: 1.2 },
+  { x: 618, y: 19, w: 30, spd: 1.0 },
 ];
 const CLOUDS_MID = [
   { x: 0, y: 21, w: 48, spd: 1.8 },
@@ -3864,18 +4405,21 @@ const CLOUDS_MID = [
   { x: 248, y: 22, w: 50, spd: 1.9 },
   { x: 378, y: 19, w: 56, spd: 1.5 },
   { x: 506, y: 22, w: 46, spd: 1.7 },
+  { x: 626, y: 20, w: 50, spd: 1.6 },
 ];
 const CLOUDS_NEAR = [
   { x: 52, y: 24, w: 32, spd: 3.1 },
   { x: 184, y: 22, w: 38, spd: 2.3 },
   { x: 336, y: 27, w: 28, spd: 3.5 },
   { x: 472, y: 23, w: 36, spd: 2.6 },
+  { x: 628, y: 24, w: 34, spd: 2.8 },
 ];
 
 const FAR_TOWERS = [
   { x: 18, w: 34, h: 32 }, { x: 84, w: 40, h: 38 }, { x: 164, w: 36, h: 34 },
   { x: 236, w: 42, h: 42 }, { x: 314, w: 38, h: 35 }, { x: 392, w: 44, h: 40 },
-  { x: 474, w: 36, h: 36 }, { x: 536, w: 44, h: 30 },
+  { x: 474, w: 36, h: 36 }, { x: 536, w: 44, h: 30 }, { x: 616, w: 42, h: 38 },
+  { x: 672, w: 44, h: 33 },
 ];
 
 const CITY_TOWERS = [
@@ -3884,7 +4428,8 @@ const CITY_TOWERS = [
   { x: 216, w: 26, h: 29 }, { x: 250, w: 32, h: 37 }, { x: 288, w: 20, h: 22 },
   { x: 326, w: 28, h: 31 }, { x: 362, w: 24, h: 26 }, { x: 400, w: 32, h: 36 },
   { x: 440, w: 22, h: 24 }, { x: 476, w: 28, h: 31 }, { x: 512, w: 26, h: 28 },
-  { x: 546, w: 34, h: 24 },
+  { x: 546, w: 34, h: 24 }, { x: 628, w: 24, h: 31 }, { x: 656, w: 26, h: 25 },
+  { x: 684, w: 28, h: 34 },
 ];
 
 // Pre-partitioned skyline window coords by (color × 4 twinkle phase groups) for minimal state churn at night
@@ -4039,6 +4584,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     townHour: 9.7,
     townDay: 1,
     dayPhase: computeOfficeDayPhase(9.7),
+    scheduledRest: "none",
     dayCycleMs: DAY_CYCLE_DEFAULT_MS,
     weather: "sparkle_sun",
     vividness: "vivid",
@@ -4152,8 +4698,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   const dustMotes = new Float32Array(MAX_DUST_MOTES * DUST_STRIDE);
   for (let i = 0; i < MAX_DUST_MOTES; i++) {
     const b = i * DUST_STRIDE;
-    dustMotes[b] = 32 + ((i * 29) % (WORLD_W - 64));
-    dustMotes[b + 1] = 84 + ((i * 41) % 248);
+    const mx = 32 + ((i * 29) % (WORLD_W - 64));
+    let my = 84 + ((i * 41) % 248);
+    // Keep motes strictly inside the L-shaped building (never floating in empty void below annex!)
+    if (mx > MAIN_W - 22 && my > 192) my = 96 + ((i * 23) % 92);
+    dustMotes[b] = mx;
+    dustMotes[b + 1] = my;
     dustMotes[b + 2] = 1.7 + (i % 4) * 0.65;
     dustMotes[b + 3] = 0.55 + (i % 3) * 0.32;
     dustMotes[b + 4] = i * 0.87;
@@ -4188,6 +4738,41 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const fbMinY = layout.floorBounds.minY * TILE + 4;
     const fbMaxY = (layout.floorBounds.minY + layout.floorBounds.height) * TILE - 4;
 
+    const roomBlocks = [];
+    if (layout.meetingRoom) {
+      const m = layout.meetingRoom;
+      roomBlocks.push([m.gx * TILE - 2, m.gy * TILE - 2, (m.gx + m.gw) * TILE + 2, (m.gy + m.gh) * TILE + 4]);
+    }
+    if (layout.bedroom) {
+      const br = layout.bedroom;
+      roomBlocks.push([br.gx * TILE - 4, br.gy * TILE - 4, (br.gx + br.gw) * TILE + 4, (br.gy + br.gh) * TILE + 4]);
+      if (br.door) {
+        if (br.door.side === "west" || br.door.side === "east") {
+          // Vertical doorway: keep main-office approach tiles (e.g. (36,8)&(36,9)) completely unobstructed!
+          roomBlocks.push([
+            br.door.approachX * TILE - 4,
+            br.door.gy * TILE - 4,
+            (br.door.approachX + 1) * TILE + 4,
+            (br.door.gy + br.door.width) * TILE + 4,
+          ]);
+        } else {
+          roomBlocks.push([
+            br.door.gx * TILE - 2,
+            br.door.approachY * TILE - 2,
+            (br.door.gx + br.door.width) * TILE + 2,
+            (br.door.approachY + 1) * TILE + 2,
+          ]);
+        }
+      }
+    }
+    const hitsRoomBlock = (x0, y0, x1, y1) => {
+      for (let ri = 0; ri < roomBlocks.length; ri++) {
+        const rb = roomBlocks[ri];
+        if (x1 > rb[0] && x0 < rb[2] && y1 > rb[1] && y0 < rb[3]) return true;
+      }
+      return false;
+    };
+
     for (let i = 0; i < layout.desks.length; i++) {
       const d = layout.desks[i];
       const dx = d.gx * TILE;
@@ -4198,12 +4783,16 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       let hasTote = false;
       let toteOnLeft = true;
       if (wantTote) {
-        const leftClear = dx - 8 >= fbMinX && !layout.desks.some((o, oi) =>
-          oi !== i && Math.abs(o.gy - d.gy) < 1.5 && Math.abs((o.gx * TILE + 46) - (dx - 4)) < 11,
-        );
-        const rightClear = dx + 54 <= fbMaxX && !layout.desks.some((o, oi) =>
-          oi !== i && Math.abs(o.gy - d.gy) < 1.5 && Math.abs(o.gx * TILE - (dx + 48)) < 11,
-        );
+        const leftClear = dx - 8 >= fbMinX &&
+          !hitsRoomBlock(dx - 8, dy + 8, dx + 3, dy + 22) &&
+          !layout.desks.some((o, oi) =>
+            oi !== i && Math.abs(o.gy - d.gy) < 1.5 && Math.abs((o.gx * TILE + 46) - (dx - 4)) < 11,
+          );
+        const rightClear = dx + 54 <= fbMaxX &&
+          !hitsRoomBlock(dx + 44, dy + 8, dx + 55, dy + 22) &&
+          !layout.desks.some((o, oi) =>
+            oi !== i && Math.abs(o.gy - d.gy) < 1.5 && Math.abs(o.gx * TILE - (dx + 48)) < 11,
+          );
         if (leftClear) { hasTote = true; toteOnLeft = true; }
         else if (rightClear) { hasTote = true; toteOnLeft = false; }
       }
@@ -4222,11 +4811,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     }
 
     // Build obstacle footprint boxes [x0, y0, x1, y1] in logical pixels for subtle vignette props
-    const obstacles = [];
-    const mr = layout.meetingRoom;
-    if (mr) {
-      obstacles.push([mr.gx * TILE - 2, mr.gy * TILE - 2, (mr.gx + mr.gw) * TILE + 2, (mr.gy + mr.gh) * TILE + 4]);
-    }
+    const obstacles = roomBlocks.slice();
     for (let i = 0; i < layout.desks.length; i++) {
       const d = layout.desks[i];
       obstacles.push([d.gx * TILE - 4, d.gy * TILE - 4, d.gx * TILE + 52, d.gy * TILE + 30]);
@@ -4466,6 +5051,46 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     return (layout.residentAnchors || []).find((r) => r.residentId === residentId) || null;
   }
 
+  function normalizeRestState(raw) {
+    return raw === "nap" || raw === "sleep" ? raw : "none";
+  }
+
+  function findBedById(bedId) {
+    if (!bedId || !layout.bedroom?.beds) return null;
+    const beds = layout.bedroom.beds;
+    for (let i = 0; i < beds.length; i++) {
+      if (beds[i].id === bedId) return beds[i];
+    }
+    return null;
+  }
+
+  function isActorResting(a) {
+    if (!a || a.kind === "resident" || a.sleeping) return false;
+    return a.restState === "nap" || a.restState === "sleep" || a.activity === "nap" || a.activity === "sleep";
+  }
+
+  function getActorBed(a) {
+    if (!a || a.kind !== "employee" || a.sleeping || !a.bedId) return null;
+    return findBedById(a.bedId);
+  }
+
+  function isActorTuckedInBed(a) {
+    if (!a || a.moving || !isActorResting(a)) return null;
+    return getActorBed(a);
+  }
+
+  function getActorVisualAnchor(a) {
+    const bed = isActorTuckedInBed(a);
+    if (bed) {
+      return { x: bed.sleepX * TILE, y: bed.sleepY * TILE, inBed: true, bed };
+    }
+    return { x: a.x, y: a.y, inBed: false, bed: null };
+  }
+
+  function isBedSlotId(slotId) {
+    return typeof slotId === "string" && slotId.startsWith("bedroom_bed_");
+  }
+
   function createOrUpdateActor(id, data, kind = "employee", nowMs = nowPerfMs()) {
     let actor = actors.get(id);
     const isNew = !actor;
@@ -4474,18 +5099,36 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     if (!actor) {
       const seed = hashString(id);
-      const startZone = resAnchor?.zone || data.zone || data.homeZone || "plaza";
-      const prefSlot = resAnchor?.slotId || data.slotId || data.homeSlotId || null;
+      const isResident = kind === "resident";
+      const isManualSleep = !isResident && Boolean(data.sleeping);
       const startActivity = data.activity || data.defaultActivity || "idle";
+      const startRestState = isResident || isManualSleep
+        ? "none"
+        : (data.restState !== undefined
+            ? normalizeRestState(data.restState)
+            : (startActivity === "sleep" ? "sleep" : startActivity === "nap" ? "nap" : "none"));
+      const startBedId = !isResident && !isManualSleep && typeof data.bedId === "string" && data.bedId
+        ? data.bedId
+        : null;
+      const startBed = startBedId ? findBedById(startBedId) : null;
+      let startZone = resAnchor?.zone || data.zone || data.homeZone || (startBed ? "bedroom" : "plaza");
+      let prefSlot = resAnchor?.slotId || data.slotId || data.homeSlotId || (startBed ? startBed.slotId : null);
+      if (isResident) {
+        if (startZone === "bedroom") startZone = "plaza";
+        if (isBedSlotId(prefSlot)) prefSlot = null;
+      }
+      const startWakeOverride = !isResident && Number.isFinite(data.wakeOverrideUntil)
+        ? data.wakeOverrideUntil
+        : null;
       const rec = anchors.reserve(id, {
         zone: startZone,
         preferredSlotId: prefSlot,
         activity: startActivity,
-        preferIndoor: startActivity === "sleeping_mode",
-        allowResidentSlot: kind === "resident",
+        preferIndoor: startActivity === "sleeping_mode" || Boolean(startBed),
+        allowResidentSlot: isResident,
       });
 
-      const resMeta = kind === "resident" ? MODERN_RESIDENT_META[id] : null;
+      const resMeta = isResident ? MODERN_RESIDENT_META[id] : null;
       actor = {
         id,
         kind,
@@ -4497,7 +5140,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         roleId: avatarInfo.roleId,
         hex: avatarInfo.hex,
         sheet: avatarInfo.sheet,
-        residentDef: kind === "resident" ? data : null,
+        residentDef: isResident ? data : null,
         seed,
         zone: rec.zone,
         slotId: rec.slotId,
@@ -4505,7 +5148,11 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         activity: startActivity,
         priority: data.priority || "autonomous",
         stateVersion: Number(data.stateVersion) || 0,
-        sleeping: Boolean(data.sleeping),
+        sleeping: isManualSleep,
+        restState: startRestState,
+        bedId: startBedId,
+        wakeOverrideUntil: startWakeOverride,
+        wakeBounceUntilMs: 0,
         moodWeather: data.moodWeather || "sun",
         task: data.task || null,
         reverseQuest: data.reverseQuest || null,
@@ -4531,6 +5178,11 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       return actor;
     }
 
+    const isResident = actor.kind === "resident";
+    const prevResting = isActorResting(actor);
+    const prevBedId = actor.bedId;
+    const prevTuckedBed = isActorTuckedInBed(actor);
+
     actor.name = data.name || data.shortName || actor.name;
     actor.title = data.title ?? actor.title;
     if (data.avatar && data.avatar !== actor.avatar) {
@@ -4542,7 +5194,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     }
     if (data.ownerId !== undefined) actor.ownerId = data.ownerId;
     if (data.mine !== undefined) actor.mine = Boolean(data.mine);
-    if (data.sleeping !== undefined) actor.sleeping = Boolean(data.sleeping);
+    if (data.sleeping !== undefined) actor.sleeping = !isResident && Boolean(data.sleeping);
     if (data.moodWeather !== undefined) actor.moodWeather = data.moodWeather;
     if (data.task !== undefined) actor.task = data.task;
     if (data.reverseQuest !== undefined) actor.reverseQuest = data.reverseQuest;
@@ -4550,14 +5202,60 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     if (Number.isFinite(data.stateVersion)) actor.stateVersion = Math.max(actor.stateVersion, data.stateVersion);
 
     const nextActivity = data.activity || actor.activity;
-    const nextZone = data.zone || actor.zone;
-    const nextSlotId = data.slotId || null;
+    let nextRestState = actor.restState;
+    let nextBedId = actor.bedId;
+    if (isResident || actor.sleeping) {
+      nextRestState = "none";
+      nextBedId = null;
+      actor.wakeOverrideUntil = null;
+    } else {
+      if (data.restState !== undefined) {
+        nextRestState = normalizeRestState(data.restState);
+      } else if (data.activity !== undefined) {
+        if (nextActivity === "sleep") nextRestState = "sleep";
+        else if (nextActivity === "nap") nextRestState = "nap";
+        else if (nextRestState !== "none") nextRestState = "none";
+      }
+      if ("bedId" in data) {
+        nextBedId = typeof data.bedId === "string" && data.bedId ? data.bedId : null;
+      } else if (nextRestState === "none" && data.activity !== undefined && nextActivity !== "nap" && nextActivity !== "sleep") {
+        nextBedId = null;
+      }
+      if ("wakeOverrideUntil" in data) {
+        actor.wakeOverrideUntil = Number.isFinite(data.wakeOverrideUntil) ? data.wakeOverrideUntil : null;
+      }
+    }
+    actor.restState = nextRestState;
+    actor.bedId = nextBedId;
+
+    const nextBed = nextBedId ? findBedById(nextBedId) : null;
+    let nextZone = data.zone || actor.zone;
+    let nextSlotId = data.slotId || (nextBed && nextBedId !== prevBedId ? nextBed.slotId : null);
+    if (isResident) {
+      if (nextZone === "bedroom") nextZone = "plaza";
+      if (isBedSlotId(nextSlotId)) nextSlotId = null;
+    }
     actor.priority = data.priority || actor.priority;
     actor.urgent = isRealTaskUrgent({ ...data, activity: nextActivity, priority: actor.priority }, actor.task, actor.priority);
+
+    const nextResting = !isResident && !actor.sleeping &&
+      (nextRestState === "nap" || nextRestState === "sleep" || nextActivity === "nap" || nextActivity === "sleep");
+    const justWokeUp = !isResident && prevResting && !nextResting && !actor.sleeping;
+    if (justWokeUp) {
+      // Stand actor cleanly upright at the bed's walkable approach tile with a brief wake hop!
+      if (prevTuckedBed) {
+        actor.x = (prevTuckedBed.approachX + 0.5) * TILE;
+        actor.y = (prevTuckedBed.approachY + 0.5) * TILE;
+        actor.dir = "down";
+      }
+      actor.wakeBounceUntilMs = nowMs + 650;
+    }
 
     const needsMove =
       !isNew &&
       (nextZone !== actor.zone ||
+        nextBedId !== prevBedId ||
+        justWokeUp ||
         (nextSlotId && nextSlotId !== actor.slotId) ||
         (nextActivity === "sleeping_mode" && !actor.reservation?.indoor) ||
         (nextActivity !== actor.activity &&
@@ -4568,6 +5266,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       commandActorToZone(actor, nextZone, {
         preferredSlotId: nextSlotId,
         activity: nextActivity,
+        preferIndoor: nextActivity === "sleeping_mode" || Boolean(nextBed),
         run: actor.urgent || nextActivity === "carry_depart" || nextActivity === "alert_help",
       });
     } else {
@@ -4581,10 +5280,17 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
   function commandActorToZone(actor, zone, opts = {}) {
     if (!actor) return;
+    let targetZone = zone;
+    let prefSlot = opts.preferredSlotId || null;
+    // Resident NPCs MUST NEVER claim employee bedroom beds (bed_1..bed_4)!
+    if (actor.kind === "resident") {
+      if (targetZone === "bedroom") targetZone = "plaza";
+      if (isBedSlotId(prefSlot)) prefSlot = null;
+    }
     const curTile = pathfinder.worldToTile(actor.x, actor.y);
     const rec = anchors.reserve(actor.id, {
-      zone,
-      preferredSlotId: opts.preferredSlotId || null,
+      zone: targetZone,
+      preferredSlotId: prefSlot,
       activity: opts.activity || actor.activity,
       preferIndoor: opts.preferIndoor ?? opts.activity === "sleeping_mode",
       preferOutdoor: opts.preferOutdoor ?? false,
@@ -4701,13 +5407,18 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     for (const a of actors.values()) {
       const ra = a.kind === "resident" ? getResidentAnchorSpec(a.id) : null;
-      const targetZone = ra?.zone || a.zone || "plaza";
-      const prefSlot = ra?.slotId || (a.slotId && layout.slots[a.slotId] ? a.slotId : null);
+      const bed = getActorBed(a);
+      let targetZone = ra?.zone || (bed && isActorResting(a) ? "bedroom" : a.zone) || "plaza";
+      let prefSlot = ra?.slotId || (bed && isActorResting(a) ? bed.slotId : (a.slotId && layout.slots[a.slotId] ? a.slotId : null));
+      if (a.kind === "resident") {
+        if (targetZone === "bedroom") targetZone = "plaza";
+        if (isBedSlotId(prefSlot)) prefSlot = null;
+      }
       const rec = anchors.reserve(a.id, {
         zone: targetZone,
         preferredSlotId: prefSlot,
         activity: a.activity,
-        preferIndoor: a.activity === "sleeping_mode",
+        preferIndoor: a.activity === "sleeping_mode" || Boolean(bed),
         allowResidentSlot: a.kind === "resident",
       });
       a.zone = rec.zone;
@@ -4913,6 +5624,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       if (Number.isFinite(t.townHour)) townState.townHour = t.townHour;
       if (Number.isFinite(t.townDay)) townState.townDay = t.townDay;
       townState.dayPhase = t.dayPhase || computeOfficeDayPhase(townState.townHour);
+      if (t.scheduledRest !== undefined) townState.scheduledRest = normalizeRestState(t.scheduledRest);
       if (Number.isFinite(t.dayCycleMs) && t.dayCycleMs > 1000) townState.dayCycleMs = t.dayCycleMs;
       if (t.weather) setWeatherState(t.weather, nowMs);
       if (t.vividness) townState.vividness = t.vividness;
@@ -4980,6 +5692,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         if (Number.isFinite(data.townHour)) townState.townHour = data.townHour;
         if (Number.isFinite(data.townDay)) townState.townDay = data.townDay;
         townState.dayPhase = data.dayPhase || computeOfficeDayPhase(townState.townHour);
+        if (data.scheduledRest !== undefined) townState.scheduledRest = normalizeRestState(data.scheduledRest);
         if (data.weather) setWeatherState(data.weather, nowMs);
         townState.lastClockTickMs = nowMs;
         const intents = Array.isArray(data.intents) ? data.intents : [];
@@ -5453,15 +6166,23 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       }
     }
 
-    // 5) Sunlit golden dust motes (Float32Array pool)
+    // 5) Sunlit golden dust motes (Float32Array pool, kept strictly inside L-shaped building!)
     if (!reducedMotion) {
+      const mainLimitX = (layout.mainWidth || MAIN_W) - 22;
+      const hasAnnex = Boolean(layout.bedroom?.isAnnex);
+      const annexMaxY = hasAnnex ? ((layout.bedroom.gy + layout.bedroom.gh) * TILE - 14) : 342;
       const breezeBoost = w === "breeze" ? 1.55 : w === "sakura_wind" ? 1.25 : 1.0;
       for (let i = 0; i < MAX_DUST_MOTES; i++) {
         const b = i * DUST_STRIDE;
         let mx = dustMotes[b] + dustMotes[b + 2] * breezeBoost * dtSec;
         let my = dustMotes[b + 1] + (dustMotes[b + 3] + Math.sin(simTime * 1.15 + dustMotes[b + 4]) * 0.85) * dtSec;
-        if (mx > WORLD_W - 28) mx = 28;
-        if (my > 342) my = 84;
+        if (mx > (hasAnnex ? WORLD_W - 22 : mainLimitX)) mx = 28;
+        if (hasAnnex && mx > mainLimitX && my > annexMaxY) {
+          mx = 28;
+          my = 96 + (i * 19) % 230;
+        } else if (my > 342) {
+          my = 84;
+        }
         dustMotes[b] = mx;
         dustMotes[b + 1] = my;
       }
@@ -5611,9 +6332,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   // ==========================================================================
 
   function drawNorthWindowAndSunbeams() {
+    const mainW = layout.mainWidth || MAIN_W; // 608
+    const mainWw = mainW - 32; // 576
+    const annexWin = layout.bedroom?.isAnnex ? layout.bedroom.window : null;
     const wx = 16;
     const wy = 16;
-    const ww = WORLD_W - 32;
+    const ww = annexWin ? Math.max(mainWw, (annexWin.gx + annexWin.length) * TILE - wx) : mainWw;
     const wh = 60;
     const phase = townState.dayPhase;
     const w = townState.weather;
@@ -5624,7 +6348,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     wctx.save();
     wctx.beginPath();
-    wctx.rect(wx, wy, ww, wh);
+    wctx.rect(wx, wy, mainWw, wh);
+    if (annexWin) {
+      wctx.rect((annexWin.gx * TILE) | 0, wy, (annexWin.length * TILE) | 0, wh);
+    }
     wctx.clip();
 
     // 1) Crisp 6-band pixel sky gradient
@@ -6595,10 +7322,580 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     }
   }
 
+  // Crisp pixel `z` / `Z` glyph renderer (zero font blur, zero allocations!)
+  function drawPixelZGlyph(x, y, size, fillCol, inkCol) {
+    const ix = x | 0;
+    const iy = y | 0;
+    if (size <= 3) {
+      wctx.fillStyle = inkCol;
+      wctx.fillRect(ix, iy + 1, 3, 1);
+      wctx.fillRect(ix, iy + 3, 3, 1);
+      wctx.fillStyle = fillCol;
+      wctx.fillRect(ix, iy, 3, 1);
+      wctx.fillRect(ix + 1, iy + 1, 1, 1);
+      wctx.fillRect(ix, iy + 2, 3, 1);
+    } else if (size === 4) {
+      wctx.fillStyle = inkCol;
+      wctx.fillRect(ix, iy + 1, 4, 1);
+      wctx.fillRect(ix, iy + 4, 4, 1);
+      wctx.fillStyle = fillCol;
+      wctx.fillRect(ix, iy, 4, 1);
+      wctx.fillRect(ix + 2, iy + 1, 1, 1);
+      wctx.fillRect(ix + 1, iy + 2, 1, 1);
+      wctx.fillRect(ix, iy + 3, 4, 1);
+    } else {
+      wctx.fillStyle = inkCol;
+      wctx.fillRect(ix, iy + 1, 5, 1);
+      wctx.fillRect(ix, iy + 5, 5, 1);
+      wctx.fillStyle = fillCol;
+      wctx.fillRect(ix, iy, 5, 1);
+      wctx.fillRect(ix + 3, iy + 1, 1, 1);
+      wctx.fillRect(ix + 2, iy + 2, 1, 1);
+      wctx.fillRect(ix + 1, iy + 3, 1, 1);
+      wctx.fillRect(ix, iy + 4, 5, 1);
+    }
+  }
+
+  function drawFloatingPixelZzz(originX, originY, seed, nowMs, isNightSleep) {
+    const ink = layout.theme.colors.ink || DEFAULT_INK;
+    const colA = isNightSleep ? "#e0e7ff" : "#fef3c7";
+    const colB = isNightSleep ? "#fef9c3" : "#ffffff";
+    if (reducedMotion) {
+      wctx.globalAlpha = 0.85;
+      drawPixelZGlyph(originX, originY - 2, 3, colA, ink);
+      drawPixelZGlyph(originX + 4, originY - 7, 4, colB, ink);
+      wctx.globalAlpha = 1;
+      return;
+    }
+    const baseT = nowMs * 0.00036 + (seed % 47) * 0.07;
+    for (let k = 0; k < 3; k++) {
+      const p = (baseT + k * 0.333) % 1;
+      const alpha = p < 0.16 ? p / 0.16 : p > 0.72 ? (1 - p) / 0.28 : 1;
+      if (alpha <= 0.05) continue;
+      const driftY = Math.round(p * 14);
+      const driftX = Math.round(k * 2 + p * 4 + Math.sin(p * Math.PI * 2 + k) * 1.4);
+      const sz = p < 0.35 ? 3 : p < 0.72 ? 4 : 5;
+      wctx.globalAlpha = alpha * 0.9;
+      drawPixelZGlyph(originX + driftX, originY - driftY, sz, k === 1 ? colB : colA, ink);
+    }
+    wctx.globalAlpha = 1;
+  }
+
+  // Reusable zero-GC lookup mapping `bed.id -> tucked employee actor` per frame
+  const tuckedActorByBedId = new Map();
+  let frameBedroomRestingCount = 0;
+
+  function drawBedroomMiniArt(fx, fy, variant, pal, ink, brass) {
+    wctx.fillStyle = ink;
+    wctx.fillRect(fx, fy, 12, 9);
+    wctx.fillStyle = pal.bedWood || "#9c744c";
+    wctx.fillRect(fx + 1, fy + 1, 10, 7);
+    if (variant === "moon") {
+      // Dreamy indigo night sky w/ golden crescent moon & tiny star
+      wctx.fillStyle = "#263357";
+      wctx.fillRect(fx + 2, fy + 2, 8, 5);
+      wctx.fillStyle = "#fde68a";
+      wctx.fillRect(fx + 4, fy + 3, 2, 3);
+      wctx.fillStyle = "#263357";
+      wctx.fillRect(fx + 5, fy + 3, 1, 2);
+      wctx.fillStyle = "#fffbeb";
+      wctx.fillRect(fx + 8, fy + 3, 1, 1);
+      wctx.fillRect(fx + 7, fy + 5, 1, 1);
+    } else if (variant === "botanical") {
+      // Calm framed sage botanical sprig on cream mat
+      wctx.fillStyle = "#f7f4ec";
+      wctx.fillRect(fx + 2, fy + 2, 8, 5);
+      wctx.fillStyle = "#4d7c58";
+      wctx.fillRect(fx + 5, fy + 3, 1, 3);
+      wctx.fillStyle = "#78a97e";
+      wctx.fillRect(fx + 4, fy + 3, 1, 2);
+      wctx.fillRect(fx + 6, fy + 4, 2, 1);
+      wctx.fillRect(fx + 6, fy + 2, 1, 1);
+    } else {
+      // Soft dusk horizon print
+      wctx.fillStyle = "#93c5fd";
+      wctx.fillRect(fx + 2, fy + 2, 8, 3);
+      wctx.fillStyle = pal.blankets?.[1] || "#c98b70";
+      wctx.fillRect(fx + 2, fy + 5, 8, 2);
+      wctx.fillStyle = brass;
+      wctx.fillRect(fx + 5, fy + 4, 2, 1);
+    }
+  }
+
+  function drawBedroomWallNorth(br, hlBed) {
+    const pal = br.palette || OFFICE_BEDROOM_PALETTES[layout.themeId] || OFFICE_BEDROOM_PALETTES.nordic;
+    const ink = layout.theme.colors.ink || DEFAULT_INK;
+    const brass = layout.theme.colors.brass || "#eab354";
+    const capCol = pal.wallAccent || "#c9aa80";
+    const capHi = shadeHex(capCol, 18);
+    const faceCol = pal.wallTint || "#f3ece1";
+    const wainscot = shadeHex(faceCol, -14);
+    const frameOutline = hlBed ? "#8b6fa8" : ink;
+
+    // East-wing annex mode: north wall (gy=5, y=80..94) sits right under the north exterior fascia & 3-tile window!
+    // Render crisp interior wainscoting baseboard strip without covering win_bedroom_north (y=16..76) or bed_1/bed_2!
+    if (br.isAnnex) {
+      const sx = (br.gx * TILE + 8) | 0; // 600
+      const sy = (br.gy * TILE) | 0; // 80
+      const sx1 = Math.min(WORLD_W - 8, (br.gx + br.gw) * TILE - 8); // 728
+      const sw = sx1 - sx;
+      wctx.fillStyle = "rgba(38, 36, 52, 0.14)";
+      wctx.fillRect(sx, sy + 14, sw, 3);
+      wctx.fillStyle = faceCol;
+      wctx.fillRect(sx, sy, sw, 14);
+      wctx.fillStyle = wainscot;
+      wctx.fillRect(sx, sy + 7, sw, 6);
+      wctx.fillStyle = capCol;
+      wctx.fillRect(sx, sy + 6, sw, 1);
+      wctx.fillRect(sx, sy + 12, sw, 2);
+      wctx.fillStyle = capHi;
+      wctx.fillRect(sx, sy + 12, sw, 1);
+      wctx.fillStyle = frameOutline;
+      wctx.fillRect(sx, sy + 14, sw, 1);
+      // Re-emphasize oak shadow lip right underneath win_bedroom_north
+      if (br.window) {
+        const bwx = (br.window.gx * TILE) | 0;
+        const bww = (br.window.length * TILE) | 0;
+        wctx.fillStyle = "rgba(38, 36, 52, 0.12)";
+        wctx.fillRect(bwx - 2, sy, bww + 4, 2);
+      }
+      return;
+    }
+
+    const walls = br.walls || [];
+    for (let i = 0; i < walls.length; i++) {
+      const seg = walls[i];
+      if (seg.side !== "north") continue;
+      const sx = (seg.gx * TILE) | 0;
+      const sy = (seg.gy * TILE) | 0;
+      const sw = (seg.gw * TILE) | 0;
+      // Soft cast shadow just south of partition base
+      wctx.fillStyle = "rgba(38, 36, 52, 0.14)";
+      wctx.fillRect(sx, sy + 13, sw, 3);
+      // Warm architectural plaster partition (compact height so beds stay super readable!)
+      wctx.fillStyle = frameOutline;
+      wctx.fillRect(sx, sy - 6, sw, 20);
+      wctx.fillStyle = capCol;
+      wctx.fillRect(sx + 1, sy - 5, sw - 2, 4);
+      wctx.fillStyle = capHi;
+      wctx.fillRect(sx + 1, sy - 5, sw - 2, 1);
+      wctx.fillStyle = faceCol;
+      wctx.fillRect(sx + 1, sy - 1, sw - 2, 13);
+      // Warm lower wainscoting molding strip
+      wctx.fillStyle = wainscot;
+      wctx.fillRect(sx + 1, sy + 9, sw - 2, 3);
+      wctx.fillStyle = capCol;
+      wctx.fillRect(sx + 1, sy + 8, sw - 2, 1);
+      // Tiny dreamy framed pixel artwork mounted neatly on wide north-wall flanks!
+      if (sw >= 28) {
+        const isLeft = seg.id.includes("left") || seg.gx === br.gx;
+        const artSpec = (br.wallArt || [])[isLeft ? 0 : 1];
+        const variant = artSpec?.variant || (isLeft ? "moon" : "botanical");
+        const ax = sx + ((sw - 12) >> 1);
+        drawBedroomMiniArt(ax, sy - 1, variant, pal, ink, brass);
+      }
+      // Subtle crescent-moon brass bedroom door plaque right beside the doorway!
+      if (seg.id === "wall_north_left" && sw >= 16) {
+        const px = sx + sw - 7;
+        const py = sy + 1;
+        wctx.fillStyle = ink; wctx.fillRect(px, py, 5, 5);
+        wctx.fillStyle = "#312e59"; wctx.fillRect(px + 1, py + 1, 3, 3);
+        wctx.fillStyle = "#fde68a"; wctx.fillRect(px + 1, py + 1, 2, 2);
+        wctx.fillStyle = "#312e59"; wctx.fillRect(px + 2, py + 1, 1, 1);
+      }
+    }
+
+    // Pleated pixel doorway curtain (`br.curtain`) softly tied back on brass rod
+    if (br.curtain && br.curtain.side === "north") {
+      const dx0 = (br.curtain.gx * TILE) | 0;
+      const dw = (br.curtain.width * TILE) | 0;
+      const dy = (br.curtain.gy * TILE) | 0;
+      const curMain = pal.curtain || "#efe6d8";
+      const curHi = shadeHex(curMain, 10);
+      const curLo = shadeHex(curMain, -18);
+      // Brass curtain rod spanning doorway opening
+      wctx.fillStyle = ink;
+      wctx.fillRect(dx0 - 2, dy - 6, dw + 4, 3);
+      wctx.fillStyle = brass;
+      wctx.fillRect(dx0 - 1, dy - 5, dw + 2, 1);
+      // Soft top valance ripple
+      wctx.fillStyle = curLo;
+      wctx.fillRect(dx0, dy - 3, dw, 2);
+      wctx.fillStyle = curMain;
+      for (let rx = dx0 + 1; rx < dx0 + dw - 1; rx += 4) {
+        wctx.fillRect(rx, dy - 3, 2, 2);
+      }
+      // Left pleated tied-back curtain edge (5px wide — leaves center opening wide & inviting!)
+      wctx.fillStyle = ink;
+      wctx.fillRect(dx0, dy - 3, 6, 16);
+      wctx.fillStyle = curMain;
+      wctx.fillRect(dx0, dy - 2, 5, 14);
+      wctx.fillStyle = curHi;
+      wctx.fillRect(dx0 + 1, dy - 2, 1, 13);
+      wctx.fillRect(dx0 + 3, dy - 2, 1, 7);
+      wctx.fillStyle = curLo;
+      wctx.fillRect(dx0 + 2, dy - 2, 1, 13);
+      wctx.fillRect(dx0 + 4, dy + 7, 1, 5);
+      wctx.fillStyle = brass;
+      wctx.fillRect(dx0, dy + 6, 5, 1); // tie-back cord
+      // Right pleated tied-back curtain edge (5px wide)
+      const rx0 = dx0 + dw - 5;
+      wctx.fillStyle = ink;
+      wctx.fillRect(rx0 - 1, dy - 3, 6, 16);
+      wctx.fillStyle = curMain;
+      wctx.fillRect(rx0, dy - 2, 5, 14);
+      wctx.fillStyle = curHi;
+      wctx.fillRect(rx0 + 3, dy - 2, 1, 13);
+      wctx.fillRect(rx0 + 1, dy - 2, 1, 7);
+      wctx.fillStyle = curLo;
+      wctx.fillRect(rx0 + 2, dy - 2, 1, 13);
+      wctx.fillRect(rx0, dy + 7, 1, 5);
+      wctx.fillStyle = brass;
+      wctx.fillRect(rx0, dy + 6, 5, 1); // tie-back cord
+    }
+  }
+
+  function drawBedroomWallSides(br, hlBed) {
+    const pal = br.palette || OFFICE_BEDROOM_PALETTES[layout.themeId] || OFFICE_BEDROOM_PALETTES.nordic;
+    const ink = layout.theme.colors.ink || DEFAULT_INK;
+    const brass = layout.theme.colors.brass || "#eab354";
+    const capCol = pal.wallAccent || "#c9aa80";
+    const capHi = shadeHex(capCol, 18);
+    const frameOutline = hlBed ? "#8b6fa8" : ink;
+    const bx = (br.gx * TILE) | 0;
+    const by = (br.gy * TILE) | 0;
+    const bw = (br.gw * TILE) | 0;
+    const bh = (br.gh * TILE) | 0;
+
+    // East-wing annex mode: shared west seam wall with vertical 2-tile doorway (gy = 8..9, y = 128..160)!
+    if (br.isAnnex) {
+      const wx = bx + 4; // 596..604 centered on shared east wall seam gx=37
+      const ex = Math.min(WORLD_W - 12, bx + bw - 14); // 722..728 outer annex east wall
+      const topY = by; // 80
+      const botY = by + bh - 2; // 206
+      const door = br.door;
+      if (door && door.side === "west") {
+        const gapY0 = (door.gy * TILE) | 0; // 128
+        const gapY1 = ((door.gy + door.width) * TILE) | 0; // 160
+        // Upper shared west wall (`wall_west_top`, y = 80..128)
+        wctx.fillStyle = frameOutline;
+        wctx.fillRect(wx, topY, 9, gapY0 - topY);
+        wctx.fillStyle = capCol;
+        wctx.fillRect(wx + 1, topY + 1, 7, Math.max(0, gapY0 - topY - 2));
+        wctx.fillStyle = capHi;
+        wctx.fillRect(wx + 1, topY + 1, 2, Math.max(0, gapY0 - topY - 2));
+        // Tiny warm crescent-moon bedroom plaque beside top doorway jamb (visible from main office!)
+        wctx.fillStyle = ink;
+        wctx.fillRect(wx + 1, gapY0 - 9, 6, 6);
+        wctx.fillStyle = "#312e59";
+        wctx.fillRect(wx + 2, gapY0 - 8, 4, 4);
+        wctx.fillStyle = "#fde68a";
+        wctx.fillRect(wx + 3, gapY0 - 7, 2, 2);
+        wctx.fillStyle = "#312e59";
+        wctx.fillRect(wx + 4, gapY0 - 7, 1, 1);
+        // Lower shared west wall (`wall_west_bottom`, y = 160..206)
+        wctx.fillStyle = frameOutline;
+        wctx.fillRect(wx, gapY1, 9, botY - gapY1);
+        wctx.fillStyle = capCol;
+        wctx.fillRect(wx + 1, gapY1 + 1, 7, Math.max(0, botY - gapY1 - 2));
+        wctx.fillStyle = capHi;
+        wctx.fillRect(wx + 1, gapY1 + 1, 2, Math.max(0, botY - gapY1 - 2));
+        // Warm wooden doorway jamb caps + brass lintel trim
+        wctx.fillStyle = pal.bedWood || capCol;
+        wctx.fillRect(wx - 1, gapY0 - 2, 11, 3);
+        wctx.fillRect(wx - 1, gapY1 - 1, 11, 3);
+        wctx.fillStyle = brass;
+        wctx.fillRect(wx + 3, gapY0, 2, 1);
+        wctx.fillRect(wx + 3, gapY1 - 1, 2, 1);
+        // Softly tied-back pleated pixel curtains flanking top (gy=8) & bottom (gy=9) of vertical doorway!
+        if (br.curtain && br.curtain.side === "west") {
+          const curMain = pal.curtain || "#efe6d8";
+          const curHi = shadeHex(curMain, 10);
+          const curLo = shadeHex(curMain, -18);
+          // Top pleated tie-back bundle (y = 128..134)
+          wctx.fillStyle = ink; wctx.fillRect(wx + 1, gapY0, 8, 6);
+          wctx.fillStyle = curMain; wctx.fillRect(wx + 2, gapY0 + 1, 6, 4);
+          wctx.fillStyle = curHi; wctx.fillRect(wx + 2, gapY0 + 1, 6, 1);
+          wctx.fillStyle = curLo; wctx.fillRect(wx + 2, gapY0 + 3, 6, 1);
+          wctx.fillStyle = brass; wctx.fillRect(wx + 4, gapY0 + 1, 1, 4);
+          // Bottom pleated tie-back bundle (y = 154..160)
+          wctx.fillStyle = ink; wctx.fillRect(wx + 1, gapY1 - 6, 8, 6);
+          wctx.fillStyle = curMain; wctx.fillRect(wx + 2, gapY1 - 5, 6, 4);
+          wctx.fillStyle = curHi; wctx.fillRect(wx + 2, gapY1 - 5, 6, 1);
+          wctx.fillStyle = curLo; wctx.fillRect(wx + 2, gapY1 - 3, 6, 1);
+          wctx.fillStyle = brass; wctx.fillRect(wx + 4, gapY1 - 5, 1, 4);
+        }
+      } else {
+        wctx.fillStyle = frameOutline;
+        wctx.fillRect(wx, topY, 9, botY - topY);
+        wctx.fillStyle = capCol;
+        wctx.fillRect(wx + 1, topY + 1, 7, botY - topY - 2);
+      }
+
+      // Outer annex east wall (`wall_east`, x = 722..728)
+      wctx.fillStyle = frameOutline;
+      wctx.fillRect(ex, topY, 7, botY - topY);
+      wctx.fillStyle = capCol;
+      wctx.fillRect(ex + 1, topY + 1, 5, botY - topY - 2);
+      wctx.fillStyle = capHi;
+      wctx.fillRect(ex + 4, topY + 1, 1, botY - topY - 2);
+
+      // Subtle side-mounted dreamy wall-art frame accents aligned with `br.wallArt` coords
+      const arts = br.wallArt || [];
+      for (let i = 0; i < arts.length; i++) {
+        const a = arts[i];
+        const ay = (a.gy * TILE + 2) | 0;
+        if (a.wall === "west") {
+          wctx.fillStyle = ink; wctx.fillRect(wx + 8, ay, 2, 10);
+          wctx.fillStyle = a.variant === "moon" ? "#fde68a" : "#78a97e";
+          wctx.fillRect(wx + 8, ay + 2, 1, 6);
+        } else if (a.wall === "east") {
+          wctx.fillStyle = ink; wctx.fillRect(ex - 1, ay, 2, 10);
+          wctx.fillStyle = a.variant === "moon" ? "#fde68a" : "#78a97e";
+          wctx.fillRect(ex, ay + 2, 1, 6);
+        }
+      }
+      return;
+    }
+
+    const sideTop = by - 5;
+    const sideH = bh + 5;
+    // Slim 6px outer side walls keeping interior beds completely readable!
+    // West wall
+    wctx.fillStyle = frameOutline;
+    wctx.fillRect(bx, sideTop, 6, sideH);
+    wctx.fillStyle = capCol;
+    wctx.fillRect(bx + 1, sideTop + 1, 4, sideH - 2);
+    wctx.fillStyle = capHi;
+    wctx.fillRect(bx + 1, sideTop + 1, 1, sideH - 2);
+    // East wall
+    wctx.fillStyle = frameOutline;
+    wctx.fillRect(bx + bw - 6, sideTop, 6, sideH);
+    wctx.fillStyle = capCol;
+    wctx.fillRect(bx + bw - 5, sideTop + 1, 4, sideH - 2);
+    wctx.fillStyle = capHi;
+    wctx.fillRect(bx + bw - 2, sideTop + 1, 1, sideH - 2);
+
+    // Subtle slim side-mounted frame accent strips aligned with `br.wallArt` coords
+    const arts = br.wallArt || [];
+    for (let i = 0; i < arts.length; i++) {
+      const a = arts[i];
+      const ay = (a.gy * TILE + 2) | 0;
+      if (a.wall === "west") {
+        wctx.fillStyle = ink; wctx.fillRect(bx + 5, ay, 2, 10);
+        wctx.fillStyle = a.variant === "moon" ? "#fde68a" : "#78a97e";
+        wctx.fillRect(bx + 5, ay + 2, 1, 6);
+      } else if (a.wall === "east") {
+        wctx.fillStyle = ink; wctx.fillRect(bx + bw - 7, ay, 2, 10);
+        wctx.fillStyle = a.variant === "moon" ? "#fde68a" : "#78a97e";
+        wctx.fillRect(bx + bw - 6, ay + 2, 1, 6);
+      }
+    }
+  }
+
+  function drawBedroomWallSouth(br, hlBed) {
+    const pal = br.palette || OFFICE_BEDROOM_PALETTES[layout.themeId] || OFFICE_BEDROOM_PALETTES.nordic;
+    const ink = layout.theme.colors.ink || DEFAULT_INK;
+    const capCol = pal.wallAccent || "#c9aa80";
+    const capHi = shadeHex(capCol, 18);
+    const frameOutline = hlBed ? "#8b6fa8" : ink;
+    const bx = br.isAnnex ? (br.gx * TILE + 4) | 0 : (br.gx * TILE) | 0;
+    const by = (br.gy * TILE + br.gh * TILE - 6) | 0;
+    const bw = br.isAnnex ? (Math.min(WORLD_W - 6, (br.gx + br.gw) * TILE - 6) - bx) : (br.gw * TILE) | 0;
+    // Slim low-cutaway south partition cap (6px tall) so bed_3 / bed_4 & sleeping Bots stay 100% readable!
+    if (!br.isAnnex) {
+      wctx.fillStyle = "rgba(32, 34, 48, 0.16)";
+      wctx.fillRect(bx + 1, by + 6, bw - 2, 2);
+    }
+    wctx.fillStyle = frameOutline;
+    wctx.fillRect(bx, by, bw, 6);
+    wctx.fillStyle = capCol;
+    wctx.fillRect(bx + 1, by + 1, bw - 2, 4);
+    wctx.fillStyle = capHi;
+    wctx.fillRect(bx + 1, by + 1, bw - 2, 1);
+
+    if (hlBed) {
+      wctx.strokeStyle = "rgba(139, 111, 168, 0.85)";
+      wctx.lineWidth = 1;
+      wctx.strokeRect(bx + 0.5, br.isAnnex ? br.gy * TILE - 0.5 : br.gy * TILE - 5.5, bw - 1, br.isAnnex ? br.gh * TILE : br.gh * TILE + 5);
+    }
+  }
+
+  // Crisp horizontal lying-down pixel Bot resting head on pillow (drawn BEFORE blanket overlay!)
+  function drawSleepingBotOnBed(a, bed, bx, by, breath) {
+    const p = a.sheet?.profile;
+    const ink = layout.theme.colors.ink || DEFAULT_INK;
+    const skin = p?.skin || "#f7dac5";
+    const skinLo = shadeHex(skin, -15);
+    const hair = p?.hair || "#3c342e";
+    const hairHi = p?.hairHi || shadeHex(hair, 18);
+    const outfit = p?.outfit || a.hex || "#3b82f6";
+    const outfitHi = p?.outfitHi || shadeHex(outfit, 20);
+    const faceRight = bed.facing === "right";
+    const hy = (by + 5 + (breath < 0 ? 0 : 0)) | 0; // head stays calm on pillow while blanket breathes
+
+    if (faceRight) {
+      // Peeking horizontal collar/shoulder tucked under west cream cuff (x = bx+12..bx+16)
+      wctx.fillStyle = ink;
+      wctx.fillRect(bx + 12, hy + 1, 5, 8);
+      wctx.fillStyle = outfit;
+      wctx.fillRect(bx + 12, hy + 2, 4, 6);
+      wctx.fillStyle = outfitHi;
+      wctx.fillRect(bx + 12, hy + 2, 3, 2);
+      if (p?.collar) {
+        wctx.fillStyle = p.collar;
+        wctx.fillRect(bx + 12, hy + 3, 1, 4);
+      }
+      // Crisp 9×9 rounded chibi head resting squarely on west pillow (bx+4..bx+13)
+      const hx = bx + 4;
+      wctx.fillStyle = ink;
+      wctx.fillRect(hx + 1, hy, 7, 10);
+      wctx.fillRect(hx, hy + 1, 9, 8);
+      // Warm skin face
+      wctx.fillStyle = skin;
+      wctx.fillRect(hx + 2, hy + 1, 6, 8);
+      wctx.fillStyle = skinLo;
+      wctx.fillRect(hx + 2, hy + 8, 5, 1);
+      // Hair cap nestled against west headboard + top bangs highlight
+      wctx.fillStyle = hair;
+      wctx.fillRect(hx + 1, hy + 1, 2, 8);
+      wctx.fillRect(hx + 2, hy + 1, 6, 2);
+      wctx.fillRect(hx + 1, hy + 7, 2, 2);
+      wctx.fillStyle = hairHi;
+      wctx.fillRect(hx + 1, hy + 2, 2, 2);
+      wctx.fillRect(hx + 4, hy + 1, 2, 1);
+      // Tiny signature hat/bow/headband accent pixel so Bot identity stays clear!
+      if (p?.hatKind && p.hatKind !== "none") {
+        wctx.fillStyle = p.hatKind === "maid" ? "#ffffff" : (p.color || a.hex);
+        wctx.fillRect(hx + 1, hy + 3, 2, 3);
+      }
+      // Calm closed horizontal pixel eye lines + rosy sleeping cheeks
+      wctx.fillStyle = ink;
+      wctx.fillRect(hx + 3, hy + 5, 2, 1);
+      wctx.fillRect(hx + 6, hy + 5, 2, 1);
+      wctx.fillStyle = "#ee9e92";
+      wctx.fillRect(hx + 3, hy + 6, 1, 1);
+      wctx.fillRect(hx + 7, hy + 6, 1, 1);
+    } else {
+      // Peeking horizontal collar/shoulder tucked under east cream cuff (x = bx+17..bx+21)
+      wctx.fillStyle = ink;
+      wctx.fillRect(bx + 17, hy + 1, 5, 8);
+      wctx.fillStyle = outfit;
+      wctx.fillRect(bx + 18, hy + 2, 4, 6);
+      wctx.fillStyle = outfitHi;
+      wctx.fillRect(bx + 19, hy + 2, 3, 2);
+      if (p?.collar) {
+        wctx.fillStyle = p.collar;
+        wctx.fillRect(bx + 21, hy + 3, 1, 4);
+      }
+      // Crisp 9×9 rounded chibi head resting squarely on east pillow (bx+21..bx+29)
+      const hx = bx + 21;
+      wctx.fillStyle = ink;
+      wctx.fillRect(hx + 1, hy, 7, 10);
+      wctx.fillRect(hx, hy + 1, 9, 8);
+      // Warm skin face
+      wctx.fillStyle = skin;
+      wctx.fillRect(hx + 1, hy + 1, 6, 8);
+      wctx.fillStyle = skinLo;
+      wctx.fillRect(hx + 2, hy + 8, 5, 1);
+      // Hair cap nestled against east headboard + top bangs highlight
+      wctx.fillStyle = hair;
+      wctx.fillRect(hx + 6, hy + 1, 2, 8);
+      wctx.fillRect(hx + 1, hy + 1, 6, 2);
+      wctx.fillRect(hx + 6, hy + 7, 2, 2);
+      wctx.fillStyle = hairHi;
+      wctx.fillRect(hx + 6, hy + 2, 2, 2);
+      wctx.fillRect(hx + 3, hy + 1, 2, 1);
+      if (p?.hatKind && p.hatKind !== "none") {
+        wctx.fillStyle = p.hatKind === "maid" ? "#ffffff" : (p.color || a.hex);
+        wctx.fillRect(hx + 6, hy + 3, 2, 3);
+      }
+      // Calm closed horizontal pixel eye lines + rosy sleeping cheeks
+      wctx.fillStyle = ink;
+      wctx.fillRect(hx + 1, hy + 5, 2, 1);
+      wctx.fillRect(hx + 4, hy + 5, 2, 1);
+      wctx.fillStyle = "#ee9e92";
+      wctx.fillRect(hx + 1, hy + 6, 1, 1);
+      wctx.fillRect(hx + 5, hy + 6, 1, 1);
+    }
+  }
+
+  function drawBedAndSleeper(bed, nowMs) {
+    const bx = (bed.gx * TILE - 1) | 0;
+    const by = (bed.gy * TILE - 5) | 0;
+    const ci = ((bed.blanketColorIndex | 0) % 4 + 4) % 4;
+    const faceRight = bed.facing === "right";
+    const occupant = tuckedActorByBedId.get(bed.id) || null;
+
+    // Grounded 2px pixel drop-shadow below bed frame
+    wctx.fillStyle = "rgba(32, 34, 48, 0.16)";
+    wctx.fillRect(bx + 2, by + 20, 30, 2);
+    wctx.fillStyle = "rgba(32, 34, 48, 0.08)";
+    wctx.fillRect(bx + 3, by + 22, 28, 1);
+
+    // Cute tiny bedroom slippers right beside the bed (`bed.slippers`)
+    if (bed.slippers && sprites.bedSlippers) {
+      const slx = Math.round(bed.slippers.gx * TILE - 4);
+      const sly = Math.round(bed.slippers.gy * TILE - 2);
+      wctx.fillStyle = "rgba(32, 34, 48, 0.11)";
+      wctx.fillRect(slx + 1, sly + 5, 7, 1);
+      wctx.drawImage(sprites.bedSlippers, slx, sly);
+    }
+
+    // Base bed sprite
+    const baseSpr = faceRight ? sprites[`bedR_${ci}`] : sprites[`bedL_${ci}`];
+    if (baseSpr) wctx.drawImage(baseSpr, bx, by);
+
+    if (occupant) {
+      const isHov = hoveredHit && hoveredHit.kind === "npc" && hoveredHit.id === occupant.id;
+      const isSel = occupant.id === selectedNpcId || occupant.id === focusedNpcId;
+      const isPinned = pinnedIds.has(occupant.id);
+      if (isSel || isHov || isPinned) {
+        wctx.strokeStyle = isSel ? occupant.hex : isPinned ? "#fbbf24" : "#8b6fa8";
+        wctx.lineWidth = 1;
+        wctx.strokeRect(bx + 0.5, by + 1.5, 33, 19);
+      }
+      // Subtle slow ~3.6s blanket breathing pulse (0 when reducedMotion)
+      const breath = reducedMotion ? 0 : (Math.sin(simTime * 1.75 + (occupant.seed % 19)) > 0.35 ? -1 : 0);
+      drawSleepingBotOnBed(occupant, bed, bx, by, breath);
+      // Separate puffy tucked-blanket overlay strip drawn OVER the Bot's torso & legs!
+      const ovSpr = faceRight ? sprites[`bedOverlayR_${ci}`] : sprites[`bedOverlayL_${ci}`];
+      if (ovSpr) {
+        wctx.drawImage(ovSpr, faceRight ? bx + 11 : bx + 1, by + 4 + breath);
+      }
+      // Soft slow-rising floating pixel `Zzz` over the pillow!
+      const zOriginX = faceRight ? bx + 7 : bx + 20;
+      drawFloatingPixelZzz(zOriginX, by + 1, occupant.seed, nowMs, occupant.restState === "sleep");
+    }
+  }
+
+  function drawBedroomNightstand(ns) {
+    const nx = (ns.gx * TILE) | 0;
+    const ny = (ns.gy * TILE - 4) | 0;
+    wctx.fillStyle = "rgba(32, 34, 48, 0.15)";
+    wctx.fillRect(nx + 2, ny + 18, 12, 2);
+    if (sprites.nightstand) wctx.drawImage(sprites.nightstand, nx, ny);
+    const lampLit = frameDarkGate > 0.05 || frameBedroomRestingCount > 0;
+    if (lampLit) {
+      wctx.fillStyle = "#ffe28a";
+      wctx.fillRect(nx + 4, ny + 2, 4, 3);
+      wctx.fillStyle = "#fff0bc";
+      wctx.fillRect(nx + 4, ny + 3, 4, 2);
+      wctx.fillStyle = "#ffffff";
+      wctx.fillRect(nx + 5, ny + 3, 2, 1);
+    }
+  }
+
   function drawColleagueEntity(a, nowMs) {
     const cx = Math.round(a.x);
     const seatOff = !a.moving && a.reservation?.seatOffsetY ? a.reservation.seatOffsetY : 0;
-    const cy = Math.round(a.y + seatOff);
+    // Brief gentle wake hop bounce when woken up from scheduled nap/sleep
+    let wakeHop = 0;
+    const wakeRem = !reducedMotion && a.wakeBounceUntilMs > nowMs ? (a.wakeBounceUntilMs - nowMs) / 650 : 0;
+    if (wakeRem > 0) {
+      wakeHop = -Math.round(Math.abs(Math.sin(wakeRem * Math.PI * 2)) * 3 * wakeRem);
+    }
+    const cy = Math.round(a.y + seatOff + wakeHop);
     const isHov = hoveredHit && (hoveredHit.kind === "npc" || hoveredHit.kind === "resident") && hoveredHit.id === a.id;
     const isSel = a.id === selectedNpcId || a.id === focusedNpcId;
     const isPinned = pinnedIds.has(a.id);
@@ -6638,12 +7935,13 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const blinkCycle = (simTime + (a.seed % 37) * 0.13) % 3.6;
     const isBlinking = !reducedMotion && blinkCycle > 3.44;
     const breathFrame = reducedMotion ? 0 : ((simTime * 1.15 + (a.seed % 7)) | 0) & 1;
+    const overflowResting = !a.moving && isActorResting(a);
 
     let frameIdx;
     if (a.moving) {
       const f = (a.walkCycle | 0) & 3;
       frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "walk", f, a.carryCup, false);
-    } else if (a.sleeping || a.activity === "nap" || a.activity === "sleeping_mode") {
+    } else if (a.sleeping || overflowResting || a.activity === "sleeping_mode") {
       frameIdx = getColleagueFrameIdx(a.sheet, a.dir, "nap", 0, false, true);
     } else if (a.activity === "cheer_deliver") {
       const f = reducedMotion ? 0 : ((simTime * 5) | 0) & 1;
@@ -6692,7 +7990,18 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       );
     }
 
-    // Overhead status badges (red [!] strictly for real waiting/approval tasks only!)
+    // Crisp brief golden pixel wake sparkle while waking up
+    if (wakeRem > 0.25) {
+      const spx = cx + 6;
+      const spy = drawY + 2 - Math.round((1 - wakeRem) * 4);
+      wctx.fillStyle = "#fde68a";
+      wctx.fillRect(spx - 1, spy, 3, 1);
+      wctx.fillRect(spx, spy - 1, 1, 3);
+      wctx.fillStyle = "#ffffff";
+      wctx.fillRect(spx, spy, 1, 1);
+    }
+
+    // Overhead status badges & floating `Zzz` for overflow seated resting Bots
     const bob = reducedMotion ? 0 : Math.round(Math.sin(nowMs * 0.0055 + a.seed) * 1.3);
     if (a.sleeping) {
       const mx = cx + 5;
@@ -6705,6 +8014,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       wctx.fillRect(mx + 1, my + 1, 3, 3);
       wctx.fillStyle = "#1e294b";
       wctx.fillRect(mx + 3, my + 1, 2, 2);
+    } else if (overflowResting && !a.urgent) {
+      drawFloatingPixelZzz(cx + 3, drawY + 2, a.seed, nowMs, a.restState === "sleep");
     } else if (a.urgent) {
       const bx = cx - 4;
       const by = drawY - 10 + bob;
@@ -6837,8 +8148,42 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       pushRenderItem(ep.sortY, RK_EXTRA_PROP, ep, ep.x, ep.y, 0);
     }
 
+    // 6b) Cozy Partitioned Bedroom Walls, 4 Beds & 2 Nightstands
+    tuckedActorByBedId.clear();
+    frameBedroomRestingCount = 0;
+    const br = layout.bedroom;
+    if (br) {
+      for (const a of actors.values()) {
+        if (a.kind !== "employee" || a.sleeping) continue;
+        if (isActorResting(a) && (a.zone === "bedroom" || a.bedId)) {
+          frameBedroomRestingCount++;
+        }
+        const bed = isActorTuckedInBed(a);
+        if (bed && !tuckedActorByBedId.has(bed.id)) {
+          tuckedActorByBedId.set(bed.id, a);
+        }
+      }
+      const brNorthY = (br.gy + 0.85) * TILE;
+      const brSouthY = (br.gy + br.gh) * TILE;
+      pushRenderItem(brNorthY, RK_BEDROOM_WALL_NORTH, br, 0, 0, 0);
+      pushRenderItem(brSouthY - 1, RK_BEDROOM_WALL_SIDES, br, 0, 0, 0);
+      pushRenderItem(brSouthY + 1, RK_BEDROOM_WALL_SOUTH, br, 0, 0, 0);
+      const beds = br.beds || [];
+      for (let i = 0; i < beds.length; i++) {
+        const bed = beds[i];
+        pushRenderItem((bed.gy + bed.gh) * TILE - 1, RK_BED, bed, bed.gx * TILE, bed.gy * TILE, i);
+      }
+      const stands = br.nightstands || [];
+      for (let i = 0; i < stands.length; i++) {
+        const ns = stands[i];
+        pushRenderItem((ns.gy + ns.gh) * TILE - 1, RK_NIGHTSTAND, ns, ns.gx * TILE, ns.gy * TILE, i);
+      }
+    }
+
     // 7) All Real Vega Citizens & Active Smart Auto-Residents
+    //    (skip Bots currently tucked into a bed — they render inside RK_BED beneath the blanket overlay!)
     for (const a of actors.values()) {
+      if (a.bedId && tuckedActorByBedId.get(a.bedId) === a) continue;
       pushRenderItem(a.y, RK_ACTOR, a, a.x, a.y, 0);
     }
 
@@ -6847,6 +8192,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     const hlStrat = hoveredHit?.kind === "zone" && hoveredHit.data?.action === "territory_map";
     const hlBar = hoveredHit?.kind === "zone" && hoveredHit.data?.action === "tavern";
+    const hlBed = hoveredHit?.kind === "zone" && hoveredHit.data?.action === "bedroom";
     const inkCol = layout.theme.colors.ink || DEFAULT_INK;
     const brass = layout.theme.colors.brass || "#eab354";
 
@@ -7023,6 +8369,21 @@ export function createOfficeEnginePixel(canvas, options = {}) {
           }
           break;
         }
+        case RK_BEDROOM_WALL_NORTH:
+          drawBedroomWallNorth(item.ref, hlBed);
+          break;
+        case RK_BEDROOM_WALL_SIDES:
+          drawBedroomWallSides(item.ref, hlBed);
+          break;
+        case RK_BEDROOM_WALL_SOUTH:
+          drawBedroomWallSouth(item.ref, hlBed);
+          break;
+        case RK_BED:
+          drawBedAndSleeper(item.ref, nowMs);
+          break;
+        case RK_NIGHTSTAND:
+          drawBedroomNightstand(item.ref);
+          break;
         case RK_ACTOR:
           drawColleagueEntity(item.ref, nowMs);
           break;
@@ -7060,17 +8421,21 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       const moteCount = isSparkle ? MAX_DUST_MOTES : (wId === "rainbow_clear" ? 26 : wId === "sun" ? 22 : 16);
       const baseAlpha = Math.min(1, lit.sunAlpha * (isSparkle ? 1.85 : 1.4));
       wctx.fillStyle = isSparkle ? "#fff2ad" : "#fffae0";
+      const mainLimitX = (layout.mainWidth || MAIN_W) - 18;
+      const hasAnnex = Boolean(layout.bedroom?.isAnnex);
+      const annexMaxY = hasAnnex ? ((layout.bedroom.gy + layout.bedroom.gh) * TILE - 12) : 346;
       for (let i = 0; i < moteCount; i++) {
         const b = i * DUST_STRIDE;
+        const mx = dustMotes[b] | 0;
+        const my = dustMotes[b + 1] | 0;
+        if (mx > mainLimitX && (!hasAnnex || my > annexMaxY)) continue;
         if (isSparkle) {
           const tw = 0.42 + 0.58 * Math.sin(simTime * 3.8 + dustMotes[b + 4] * 2.3);
           wctx.globalAlpha = baseAlpha * tw;
-          const mx = dustMotes[b] | 0;
-          const my = dustMotes[b + 1] | 0;
           wctx.fillRect(mx, my, tw > 0.90 && i % 4 === 0 ? 2 : 1, 1);
         } else {
           wctx.globalAlpha = baseAlpha;
-          wctx.fillRect(dustMotes[b] | 0, dustMotes[b + 1] | 0, 1, 1);
+          wctx.fillRect(mx, my, 1, 1);
         }
       }
       wctx.globalAlpha = 1;
@@ -7170,25 +8535,57 @@ export function createOfficeEnginePixel(canvas, options = {}) {
   function drawAtmosphereNightGrade() {
     const a = lit.nightTint[3];
     if (a < 0.01 && lightningFlash <= 0.015) return;
-    ctx.save();
-    const outerTL = camera.worldToScreen(6, 10);
-    const outerBR = camera.worldToScreen(WORLD_W - 6, 368);
+    const mainW = layout.mainWidth || MAIN_W; // 608
+    const annexBr = layout.bedroom?.isAnnex ? layout.bedroom : null;
     const winTL = camera.worldToScreen(16, 16);
-    const winBR = camera.worldToScreen(WORLD_W - 16, 76);
+    const winBR = camera.worldToScreen(mainW - 16, 76);
 
+    ctx.save();
     if (a >= 0.01) {
       ctx.beginPath();
-      ctx.rect(outerTL.x, outerTL.y, outerBR.x - outerTL.x, outerBR.y - outerTL.y);
+      if (annexBr) {
+        // True L-shaped building silhouette — leaves outer void below annex (x > 602, y > 222) clean backdrop!
+        const ax1 = Math.min(WORLD_W - 6, (annexBr.gx + annexBr.gw) * TILE - 6);
+        const ay1 = (annexBr.gy + annexBr.gh) * TILE + 13; // includes annex south cutaway plinth
+        const p0 = camera.worldToScreen(6, 10);
+        const p1 = camera.worldToScreen(ax1, 10);
+        const p2 = camera.worldToScreen(ax1, ay1);
+        const p3 = camera.worldToScreen(mainW - 6, ay1);
+        const p4 = camera.worldToScreen(mainW - 6, 368);
+        const p5 = camera.worldToScreen(6, 368);
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.lineTo(p3.x, p3.y);
+        ctx.lineTo(p4.x, p4.y);
+        ctx.lineTo(p5.x, p5.y);
+        ctx.closePath();
+      } else {
+        const outerTL = camera.worldToScreen(6, 10);
+        const outerBR = camera.worldToScreen(mainW - 6, 368);
+        ctx.rect(outerTL.x, outerTL.y, outerBR.x - outerTL.x, outerBR.y - outerTL.y);
+      }
+      // Punch out main panoramic window + cozy east-wing bedroom window so night skies glow un-tinted!
       ctx.rect(winTL.x, winTL.y, winBR.x - winTL.x, winBR.y - winTL.y);
+      if (annexBr?.window) {
+        const bwTL = camera.worldToScreen(annexBr.window.gx * TILE, 16);
+        const bwBR = camera.worldToScreen((annexBr.window.gx + annexBr.window.length) * TILE, 76);
+        ctx.rect(bwTL.x, bwTL.y, bwBR.x - bwTL.x, bwBR.y - bwTL.y);
+      }
       ctx.fillStyle = rgbStr(lit.nightTint, a);
       ctx.fill("evenodd");
     }
 
-    // Subtle soft cool sky bounce near panoramic window during distant lightning
+    // Subtle soft cool sky bounce near windows during distant lightning
     if (lightningFlash > 0.015) {
       ctx.globalAlpha = lightningFlash * 0.14;
       ctx.fillStyle = "#d8ecff";
       ctx.fillRect(winTL.x, winBR.y, winBR.x - winTL.x, (cam.scale || 1) * 58);
+      if (annexBr?.window) {
+        const bwTL = camera.worldToScreen(annexBr.window.gx * TILE, 16);
+        const bwBR = camera.worldToScreen((annexBr.window.gx + annexBr.window.length) * TILE, 76);
+        ctx.fillRect(bwTL.x, bwBR.y, bwBR.x - bwTL.x, (cam.scale || 1) * 48);
+      }
       ctx.globalAlpha = 1;
     }
     ctx.restore();
@@ -7200,24 +8597,31 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     // ~0.85 at 18:21, 1.0 by 20:00–05:30). Uses "screen" blend (never "lighter"!) so warm pools brighten
     // tiles richly without ever darkening pale surfaces or clipping overlaps to #ffffff whiteout.
     const darkGate = computeLampDarkGate(townState.townHour, lit.nightTint[3], darkTheme);
+    const mainW = layout.mainWidth || MAIN_W;
+    const annexBr = layout.bedroom?.isAnnex ? layout.bedroom : null;
 
     ctx.save();
     ctx.globalCompositeOperation = "screen";
     ctx.imageSmoothingEnabled = true;
 
-    // 0) Subtle broad warm interior amber lift pool (keeps unlit corners cozy without muddying ink!)
+    // 0) Subtle broad warm interior amber lift pool (clipped strictly to L-shaped interior, never tints void!)
     if (lit.warmLift > 0.02 && darkGate > 0.02) {
       const roomTL = camera.worldToScreen(10, 72);
-      const roomBR = camera.worldToScreen(WORLD_W - 10, 364);
+      const roomBR = camera.worldToScreen(mainW - 10, 364);
       ctx.save();
       ctx.beginPath();
       ctx.rect(roomTL.x, roomTL.y, roomBR.x - roomTL.x, roomBR.y - roomTL.y);
+      if (annexBr) {
+        const aTL = camera.worldToScreen(annexBr.gx * TILE, 72);
+        const aBR = camera.worldToScreen(Math.min(WORLD_W - 8, (annexBr.gx + annexBr.gw) * TILE - 8), (annexBr.gy + annexBr.gh) * TILE);
+        ctx.rect(aTL.x, aTL.y, aBR.x - aTL.x, aBR.y - aTL.y);
+      }
       ctx.clip();
       const liftR = 175 * scale;
       const liftA = Math.min(0.08, lit.warmLift * 0.24 * darkGate);
-      const c1 = camera.worldToScreen(WORLD_W * 0.26, 224);
-      const c2 = camera.worldToScreen(WORLD_W * 0.54, 212);
-      const c3 = camera.worldToScreen(WORLD_W * 0.80, 228);
+      const c1 = camera.worldToScreen(mainW * 0.26, 224);
+      const c2 = camera.worldToScreen(mainW * 0.54, 212);
+      const c3 = camera.worldToScreen(mainW * 0.80, 228);
       ctx.globalAlpha = liftA;
       ctx.drawImage(glowStamps.warmAmbient, c1.x - liftR, c1.y - liftR * 0.78, liftR * 2, liftR * 1.56);
       ctx.drawImage(glowStamps.warmAmbient, c2.x - liftR * 1.1, c2.y - liftR * 0.82, liftR * 2.2, liftR * 1.64);
@@ -7337,6 +8741,36 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       ctx.drawImage(glowStamps.warm, tp.x - tr, tp.y - tr, tr * 2, tr * 2);
     }
 
+    // 7) Cozy Bedroom Nightstand Bedside Lamps (gentle "screen" amber glow clipped inside bedroom!)
+    if (layout.bedroom?.lamps?.length && (darkGate > 0.04 || frameBedroomRestingCount > 0)) {
+      const br = layout.bedroom;
+      const bedLamps = br.lamps;
+      const bedScale = darkGate > 0.04 ? Math.max(darkGate, frameBedroomRestingCount > 0 ? 0.50 : 0) : 0.38;
+      const bPoolR = 29 * scale;
+      const bCoreR = 5.5 * scale;
+      const poolA = Math.min(0.44, 0.42 * bedScale);
+      const coreA = Math.min(0.62, 0.60 * bedScale);
+      ctx.save();
+      const bTL = camera.worldToScreen(br.gx * TILE + (br.isAnnex ? 4 : 0), br.gy * TILE - 4);
+      const bBR = camera.worldToScreen(
+        br.isAnnex ? Math.min(WORLD_W - 8, (br.gx + br.gw) * TILE - 8) : (br.gx + br.gw) * TILE,
+        (br.gy + br.gh) * TILE - 2,
+      );
+      ctx.beginPath();
+      ctx.rect(bTL.x, bTL.y, bBR.x - bTL.x, bBR.y - bTL.y);
+      ctx.clip();
+      for (let i = 0; i < bedLamps.length; i++) {
+        const bl = bedLamps[i];
+        const lp = camera.worldToScreen(bl.gx * TILE - 1, bl.gy * TILE + 2);
+        ctx.globalAlpha = poolA;
+        ctx.drawImage(glowStamps.warm, lp.x - bPoolR, lp.y - bPoolR, bPoolR * 2, bPoolR * 2);
+        const cp = camera.worldToScreen(bl.gx * TILE - 2, bl.gy * TILE - 9);
+        ctx.globalAlpha = coreA;
+        ctx.drawImage(glowStamps.bulbCore, cp.x - bCoreR, cp.y - bCoreR, bCoreR * 2, bCoreR * 2);
+      }
+      ctx.restore();
+    }
+
     ctx.globalCompositeOperation = "source-over";
     ctx.globalAlpha = 1;
     ctx.restore();
@@ -7447,8 +8881,9 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       if (!a.urgent && !b) continue;
 
       const atDesk = !a.moving && a.activity === "work_desk" && Boolean(a.reservation?.slot?.deskId);
-      const yLift = atDesk ? 42 : 31;
-      const anchor = camera.worldToScreen(a.x, a.y - yLift);
+      const visAnchor = getActorVisualAnchor(a);
+      const yLift = visAnchor.inBed ? 18 : (atDesk ? 42 : 31);
+      const anchor = camera.worldToScreen(visAnchor.x, visAnchor.y - yLift);
 
       if (a.urgent) {
         bubbleCandidates.push({
@@ -7721,8 +9156,9 @@ export function createOfficeEnginePixel(canvas, options = {}) {
       "trophy_shelf",
       "meeting_room",
       "espresso_bar",
-      "workstation_bay",
+      "bedroom",
       "cozy_lounge",
+      "workstation_bay",
     ];
     for (let pi = 0; pi < priorityOrder.length; pi++) {
       const id = priorityOrder[pi];
@@ -7763,21 +9199,47 @@ export function createOfficeEnginePixel(canvas, options = {}) {
 
     let bestActor = null;
     let bestY = -Infinity;
+    let bestBed = null;
     for (const a of actors.values()) {
+      const tuckedBed = isActorTuckedInBed(a);
+      if (tuckedBed) {
+        const bx0 = tuckedBed.gx * TILE - 2;
+        const bx1 = (tuckedBed.gx + tuckedBed.gw) * TILE + 2;
+        const by0 = tuckedBed.gy * TILE - 8;
+        const by1 = (tuckedBed.gy + tuckedBed.gh) * TILE + 3;
+        if (wx >= bx0 && wx <= bx1 && wy >= by0 && wy <= by1) {
+          const sortY = (tuckedBed.gy + tuckedBed.gh) * TILE;
+          if (sortY > bestY) {
+            bestY = sortY;
+            bestActor = a;
+            bestBed = tuckedBed;
+          }
+        }
+        continue;
+      }
       const seatOff = !a.moving && a.reservation?.seatOffsetY ? a.reservation.seatOffsetY : 0;
       const cy = a.y + seatOff;
       if (wx >= a.x - 12 && wx <= a.x + 12 && wy >= cy - 29 && wy <= cy + 5) {
         if (a.y > bestY) {
           bestY = a.y;
           bestActor = a;
+          bestBed = null;
         }
       }
     }
     if (bestActor) {
-      const sc = camera.worldToScreen(bestActor.x, bestActor.y - 30);
-      const actLabel = bestActor.task?.title
+      const sc = bestBed
+        ? camera.worldToScreen(bestBed.sleepX * TILE, bestBed.gy * TILE - 8)
+        : camera.worldToScreen(bestActor.x, bestActor.y - 30);
+      const baseLabel = bestActor.task?.title
         ? bestActor.task.title.slice(0, 14)
-        : (NPC_ACTIVITY_LABELS[bestActor.activity] || OFFICE_ZONE_LABELS[bestActor.zone] || "");
+        : (NPC_ACTIVITY_LABELS[bestActor.activity] ||
+            (bestActor.restState === "sleep" ? "正在卧室安睡" : bestActor.restState === "nap" ? "正在午休小憩" : "") ||
+            OFFICE_ZONE_LABELS[bestActor.zone] ||
+            "");
+      const actLabel = bestBed && !bestActor.task?.title
+        ? `${baseLabel || "正在休息"} · ${bestBed.label || bestBed.id}`
+        : baseLabel;
       const kind = bestActor.kind === "resident" ? "resident" : "npc";
       return {
         kind,
@@ -8010,7 +9472,8 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     if (!a) return;
     const base = computeBaseOverviewScale(camera.getViewportRect());
     const targetScale = stripMode ? cam.scale : Math.max(cam.scale, base * 1.55);
-    camera.flyTo(a.x, a.y - 10, targetScale, { duration: 320 });
+    const anchor = getActorVisualAnchor(a);
+    camera.flyTo(anchor.x, anchor.y - (anchor.inBed ? 4 : 10), targetScale, { duration: 320 });
   }
 
   function flyToZone(zone) {
@@ -8019,6 +9482,12 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     const targetScale = stripMode ? cam.scale : Math.max(cam.scale, base * 1.48);
     if (zInfo) {
       const pt = gridToPixel(zInfo.centerX, zInfo.centerY);
+      camera.flyTo(pt.x, pt.y, targetScale, { duration: 320 });
+      return;
+    }
+    if (zone === "bedroom" && layout.bedroom) {
+      const br = layout.bedroom;
+      const pt = gridToPixel(br.gx + br.gw * 0.5, br.gy + br.gh * 0.5);
       camera.flyTo(pt.x, pt.y, targetScale, { duration: 320 });
       return;
     }
@@ -8034,6 +9503,10 @@ export function createOfficeEnginePixel(canvas, options = {}) {
     }
     const p = layout.cameraPresets?.[preset];
     if (!p) {
+      if (preset === "bedroom" && layout.bedroom) {
+        flyToZone("bedroom");
+        return;
+      }
       resetCamera(true);
       return;
     }
@@ -8321,6 +9794,7 @@ export function createOfficeEnginePixel(canvas, options = {}) {
         townHour: townState.townHour,
         townDay: townState.townDay,
         dayPhase: townState.dayPhase,
+        scheduledRest: townState.scheduledRest,
         weather: townState.weather,
         stripMode,
         showResidents,

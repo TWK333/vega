@@ -108,6 +108,7 @@ export type TownZoneId =
   | "gate"
   | "altar"
   | "residence"
+  | "bedroom"
   | "trophy_shelf";
 
 export type TrophyIconId =
@@ -878,6 +879,12 @@ function buildTownMap(): TownMapSpec {
     { id: "residence_nap_1", zone: "residence", tx: 29, ty: 20, facing: "down", activityHint: "nap", seatOffsetY: -2 },
     { id: "residence_stroll_1", zone: "residence", tx: 32, ty: 21, facing: "right", activityHint: "chat_pair" },
     { id: "residence_stroll_2", zone: "residence", tx: 35, ty: 21, facing: "left", activityHint: "idle" },
+
+    // Cozy Cottage Bedroom (`bedroom`)
+    { id: "bedroom_bed_1", zone: "bedroom", tx: 33, ty: 21, facing: "up", activityHint: "nap", indoor: true, capacity: 1 },
+    { id: "bedroom_bed_2", zone: "bedroom", tx: 36, ty: 21, facing: "up", activityHint: "nap", indoor: true, capacity: 1 },
+    { id: "bedroom_bed_3", zone: "bedroom", tx: 33, ty: 22, facing: "up", activityHint: "nap", indoor: true, capacity: 1 },
+    { id: "bedroom_bed_4", zone: "bedroom", tx: 35, ty: 22, facing: "up", activityHint: "nap", indoor: true, capacity: 1 },
   ];
 
   const slots: Record<string, TownSlotAnchor> = {};
@@ -907,6 +914,7 @@ function buildTownMap(): TownMapSpec {
     { id: "altar", label: "星光观景台", cx: 32.5 * T, cy: 11.5 * T, bounds: { x: 29 * T, y: 9 * T, w: 7 * T, h: 6 * T } },
     { id: "trophy_shelf", label: "镇史陈列架", cx: 24.5 * T, cy: 17.8 * T, bounds: { x: 22 * T, y: 16 * T, w: 5 * T, h: 4 * T } },
     { id: "residence", label: "温馨民居区", cx: 33 * T, cy: 19.5 * T, bounds: { x: 28 * T, y: 17 * T, w: 10 * T, h: 6 * T } },
+    { id: "bedroom", label: "温馨卧室", cx: 34.5 * T, cy: 20 * T, bounds: { x: 32 * T, y: 17 * T, w: 5 * T, h: 6 * T } },
   ];
 
   const zones = {} as Record<TownZoneId, TownZoneInfo>;

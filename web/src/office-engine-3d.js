@@ -604,6 +604,27 @@ function ensureOverlayStyles() {
   color: #93c5fd;
   border-color: rgba(147, 197, 253, 0.36);
 }
+.vega-o3d-badge.kind-zzz {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: rgba(248, 250, 252, 0.80);
+  color: #5b6288;
+  border: 1px solid rgba(139, 111, 168, 0.28);
+  box-shadow: 0 3px 10px rgba(30, 41, 59, 0.12);
+  animation: vega-o3d-zzz 2.8s ease-in-out infinite;
+}
+.vega-o3d-overlay[data-tone="dark"] .vega-o3d-badge.kind-zzz,
+:root[data-theme="ink-dark"] .vega-o3d-overlay .vega-o3d-badge.kind-zzz {
+  background: rgba(24, 32, 54, 0.82);
+  color: #c7d2fe;
+  border-color: rgba(165, 180, 252, 0.30);
+}
+.vega-o3d-overlay[data-paused="true"] .vega-o3d-badge.kind-zzz,
+.vega-o3d-overlay[data-reduced-motion="true"] .vega-o3d-badge.kind-zzz {
+  animation: none;
+}
 .vega-o3d-edge-arrow {
   position: absolute;
   left: 0;
@@ -633,8 +654,13 @@ function ensureOverlayStyles() {
   0%, 100% { box-shadow: 0 6px 16px rgba(220, 38, 38, 0.32), 0 0 0 0 rgba(239, 68, 68, 0.42); filter: brightness(1); }
   50% { box-shadow: 0 8px 22px rgba(220, 38, 38, 0.48), 0 0 0 5px rgba(239, 68, 68, 0.0); filter: brightness(1.09); }
 }
+@keyframes vega-o3d-zzz {
+  0%, 100% { opacity: 0.68; margin-top: 0px; }
+  50% { opacity: 0.94; margin-top: -5px; }
+}
 @media (prefers-reduced-motion: reduce) {
-  .vega-o3d-badge.kind-urgent { animation: none; }
+  .vega-o3d-badge.kind-urgent,
+  .vega-o3d-badge.kind-zzz { animation: none; }
 }
 `;
   document.head.appendChild(style);
@@ -4081,9 +4107,16 @@ function buildOfficeRoom(layout, ctxAssets) {
     trophyLedMat: null,
     trophyGlowMat: null,
     trophyGlowMesh: null,
+    bedLampShadeMat: null,
+    bedLampHaloMat: null,
+    bedLampHaloSprites: [],
+    bedLampPoolMat: null,
+    bedLampPoolInst: null,
   };
 
   const workstations = new Map();
+  const bedroomBeds = new Map();
+  let bedDuvetInst = null;
   const interactivePickables = [];
   const zoneHighlights = new Map();
   const sunBeamMats = [];
@@ -4111,20 +4144,82 @@ function buildOfficeRoom(layout, ctxAssets) {
     z1: ebZoneC.z + pantryD * 0.5,
   };
 
+  const bdZone = layout.bedroom || null;
+  const isAnnex = Boolean(bdZone?.isAnnex && bdZone.wingSide === "east");
+  const bdOuter = bdZone?.outerRect || bdZone;
+  const bdZoneC = bdOuter ? rectCenter3D(bdOuter) : null;
+  const bedroomW = bdOuter
+    ? (isAnnex ? bdOuter.gw * 0.5 - 0.09 : Math.min(FLOOR_WIDTH_3D - 0.8, bdOuter.gw * 0.5 - 0.14))
+    : 0;
+  const bedroomD = bdOuter
+    ? (isAnnex ? bdOuter.gh * 0.6 - 0.30 : Math.min(FLOOR_DEPTH_3D - 0.8, bdOuter.gh * 0.6 - 0.14))
+    : 0;
+  const annexRect3D = isAnnex
+    ? (() => {
+        const p0 = floorGridTo3D(bdOuter.gx, bdOuter.gy);
+        const p1 = floorGridTo3D(bdOuter.gx + bdOuter.gw, bdOuter.gy + bdOuter.gh);
+        return { x0: p0.x, x1: p1.x, z0: p0.z, z1: p1.z, w: p1.x - p0.x, d: p1.z - p0.z, cx: (p0.x + p1.x) * 0.5, cz: (p0.z + p1.z) * 0.5 };
+      })()
+    : null;
+  const bedroomBounds = bdZoneC
+    ? (isAnnex && annexRect3D
+        ? {
+            x0: annexRect3D.x0,
+            x1: annexRect3D.x1 - 0.08,
+            z0: annexRect3D.z0 + 0.18,
+            z1: annexRect3D.z1 - 0.12,
+          }
+        : {
+            x0: bdZoneC.x - bedroomW * 0.5,
+            x1: bdZoneC.x + bedroomW * 0.5,
+            z0: bdZoneC.z - bedroomD * 0.5,
+            z1: bdZoneC.z + bedroomD * 0.5,
+          })
+    : null;
+
   function addBatchedShadow(x, z, rx, rz, y = 0.009) {
     let sy = y;
     if (y > 0 && x >= pantryBounds.x0 - rx && x <= pantryBounds.x1 + rx && z >= pantryBounds.z0 - rz && z <= pantryBounds.z1 + rz) {
+      sy = Math.max(y, 0.012);
+    } else if (
+      bedroomBounds &&
+      y > 0 &&
+      x >= bedroomBounds.x0 - rx &&
+      x <= bedroomBounds.x1 + rx &&
+      z >= bedroomBounds.z0 - rz &&
+      z <= bedroomBounds.z1 + rz
+    ) {
       sy = Math.max(y, 0.012);
     }
     batcher.addTRS(GEO.unitPlane, MAT.contactShadow, x, sy, z, -Math.PI / 2, 0, 0, rx * 2, rz * 2, 1, false, false);
   }
 
-  // --- A. Floor Slab, Brass Reveal, Pantry Limestone Tile Inlay & Architectural Beveled Plinth ---
+  // --- A. Floor Slab, Brass Reveal, Pantry Limestone Tile Inlay & Architectural Beveled Plinth (Seamless L-Shape if Annex, +0 DC!) ---
+  const buildMergedPlinthGeo = (mainGeo, mainPos, annexGeo, annexPos) => {
+    if (!annexGeo) return bag.geo(mainGeo);
+    const merged = mergeNormalizedGeos([
+      { geo: mainGeo, matrix: makeTrsMatrix(mainPos[0], mainPos[1], mainPos[2], 0, 0, 0, 1, 1, 1) },
+      { geo: annexGeo, matrix: makeTrsMatrix(annexPos[0], annexPos[1], annexPos[2], 0, 0, 0, 1, 1, 1) },
+    ]);
+    mainGeo.dispose();
+    annexGeo.dispose();
+    return bag.geo(merged);
+  };
+
+  const mainSlabGeo = new RoundedBoxGeometry(FLOOR_WIDTH_3D, 0.24, FLOOR_DEPTH_3D, 2, 0.05);
+  const annexSlabGeo = annexRect3D
+    ? new RoundedBoxGeometry(annexRect3D.w + 0.14, 0.24, annexRect3D.d - 0.002, 2, 0.05)
+    : null;
   const floorSlab = freezeStatic(new THREE.Mesh(
-    bag.geo(new RoundedBoxGeometry(FLOOR_WIDTH_3D, 0.24, FLOOR_DEPTH_3D, 2, 0.05)),
+    buildMergedPlinthGeo(
+      mainSlabGeo,
+      [0, -0.12, 0],
+      annexSlabGeo,
+      annexRect3D ? [annexRect3D.cx - 0.07, -0.1208, annexRect3D.cz] : null,
+    ),
     MAT.oakFloor,
   ));
-  floorSlab.position.set(0, -0.12, 0);
+  if (!annexSlabGeo) floorSlab.position.set(0, -0.12, 0);
   floorSlab.receiveShadow = true;
   floorSlab.updateMatrix();
   root.add(floorSlab);
@@ -4140,25 +4235,46 @@ function buildOfficeRoom(layout, ctxAssets) {
     batcher.addTRS(GEO.unitBox, MAT.brass, pantryBounds.x1, 0.0038, ebZoneC.z, 0, 0, 0, trimT, trimH, pantryD + trimT, false, false);
   }
 
+  const mainBrassGeo = new RoundedBoxGeometry(FLOOR_WIDTH_3D + 0.12, 0.08, FLOOR_DEPTH_3D + 0.12, 1, 0.02);
+  const annexBrassGeo = annexRect3D
+    ? new RoundedBoxGeometry(annexRect3D.w + 0.20, 0.08, annexRect3D.d + 0.118, 1, 0.02)
+    : null;
   const brassTrim = freezeStatic(new THREE.Mesh(
-    bag.geo(new RoundedBoxGeometry(FLOOR_WIDTH_3D + 0.12, 0.08, FLOOR_DEPTH_3D + 0.12, 1, 0.02)),
+    buildMergedPlinthGeo(
+      mainBrassGeo,
+      [0, -0.26, 0],
+      annexBrassGeo,
+      annexRect3D ? [annexRect3D.cx - 0.04, -0.2608, annexRect3D.cz] : null,
+    ),
     MAT.brass,
   ));
-  brassTrim.position.set(0, -0.26, 0);
+  if (!annexBrassGeo) brassTrim.position.set(0, -0.26, 0);
   brassTrim.updateMatrix();
   root.add(brassTrim);
 
+  const mainStoneGeo = new RoundedBoxGeometry(FLOOR_WIDTH_3D + 0.48, 0.56, FLOOR_DEPTH_3D + 0.48, 2, 0.09);
+  const annexStoneGeo = annexRect3D
+    ? new RoundedBoxGeometry(annexRect3D.w + 0.48, 0.56, annexRect3D.d + 0.478, 2, 0.09)
+    : null;
   const stoneBase = freezeStatic(new THREE.Mesh(
-    bag.geo(new RoundedBoxGeometry(FLOOR_WIDTH_3D + 0.48, 0.56, FLOOR_DEPTH_3D + 0.48, 2, 0.09)),
+    buildMergedPlinthGeo(
+      mainStoneGeo,
+      [0, -0.56, 0],
+      annexStoneGeo,
+      annexRect3D ? [annexRect3D.cx, -0.5612, annexRect3D.cz] : null,
+    ),
     MAT.plinthStone,
   ));
-  stoneBase.position.set(0, -0.56, 0);
+  if (!annexStoneGeo) stoneBase.position.set(0, -0.56, 0);
   stoneBase.receiveShadow = true;
   stoneBase.castShadow = false;
   stoneBase.updateMatrix();
   root.add(stoneBase);
 
   addBatchedShadow(0.35, 0.35, (FLOOR_WIDTH_3D + 5.6) * 0.5, (FLOOR_DEPTH_3D + 5.0) * 0.5, -0.92);
+  if (annexRect3D) {
+    addBatchedShadow(annexRect3D.cx + 0.15, annexRect3D.cz + 0.30, (annexRect3D.w + 3.2) * 0.5, (annexRect3D.d + 2.9) * 0.5, -0.922);
+  }
 
   // --- B. West Glass Curtain Wall (with crisp baseboard, sill shadow lip & brass upper cornice!) ---
   {
@@ -4223,6 +4339,87 @@ function buildOfficeRoom(layout, ctxAssets) {
     batcher.addTRS(GEO.unitBox, MAT.plaster, 0, WALL_H - 0.14, nz, 0, 0, 0, FLOOR_WIDTH_3D + 0.04, 0.28, 0.30, true, true);
     // Crisp continuous brushed-brass cornice reveal along North wall header
     batcher.addTRS(GEO.unitBox, MAT.brass, 0, WALL_H - 0.27, nz + 0.155, 0, 0, 0, FLOOR_WIDTH_3D - 0.04, 0.032, 0.026, false, false);
+
+    // East-wing Bedroom Annex north exterior wall extension + cozy 3-tile window (`win_bedroom_north`, +0 DC!)
+    if (annexRect3D && bdZone) {
+      const aXStart = FLOOR_HALF_W - 0.08; // butts flush behind main NE mullion (no crack!)
+      const aXEnd = annexRect3D.x1;
+      const aSpanW = aXEnd - aXStart;
+      const bodyH = WALL_H - 0.28;
+      // Continuous roofline header & brushed-brass cornice reveal flush with main north wall
+      batcher.addTRS(GEO.unitBox, MAT.plaster, (FLOOR_HALF_W + 0.02 + aXEnd + 0.02) * 0.5, WALL_H - 0.14, nz, 0, 0, 0, aXEnd - FLOOR_HALF_W, 0.28, 0.30, true, true);
+      batcher.addTRS(GEO.unitBox, MAT.brass, (FLOOR_HALF_W - 0.02 + aXEnd - 0.02) * 0.5, WALL_H - 0.27, nz + 0.155, 0, 0, 0, aXEnd - FLOOR_HALF_W, 0.032, 0.026, false, false);
+      // Crisp cutaway end-cap brass strip on exposed east exterior edge
+      batcher.addTRS(GEO.unitBox, MAT.brass, aXEnd + 0.008, WALL_H * 0.5, nz, 0, 0, 0, 0.022, WALL_H, 0.27, false, false);
+      // Baseboard across annex north interior face
+      batcher.addTRS(GEO.unitBox, MAT.baseboard, (FLOOR_HALF_W + aXEnd - 0.04) * 0.5, 0.055, nz + 0.145, 0, 0, 0, aXEnd - FLOOR_HALF_W - 0.04, 0.11, 0.032, false, true);
+
+      const bw = bdZone.window;
+      if (bw && bw.side === "north" && bw.length > 0) {
+        const winX0 = floorGridTo3D(bw.gx, bw.gy).x;
+        const winX1 = floorGridTo3D(bw.gx + bw.length, bw.gy).x;
+        const winLen = Math.max(0.5, winX1 - winX0);
+        const winCx = (winX0 + winX1) * 0.5;
+        const winY0 = 0.88;
+        const winY1 = 3.04;
+        const winH = winY1 - winY0;
+        const winCy = (winY0 + winY1) * 0.5;
+
+        // Solid plaster spans left & right of bedroom window
+        if (winX0 - aXStart > 0.06) {
+          batcher.addTRS(GEO.unitBox, MAT.plaster, (aXStart + winX0) * 0.5, bodyH * 0.5, nz, 0, 0, 0, winX0 - aXStart, bodyH, 0.26, true, true);
+        }
+        if (aXEnd - winX1 > 0.06) {
+          batcher.addTRS(GEO.unitBox, MAT.plaster, (winX1 + aXEnd) * 0.5, bodyH * 0.5, nz, 0, 0, 0, aXEnd - winX1, bodyH, 0.26, true, true);
+        }
+        // Lower plaster apron below sill & upper plaster lintel between window head and cornice header
+        batcher.addTRS(GEO.unitBox, MAT.plaster, winCx, winY0 * 0.5, nz, 0, 0, 0, winLen, winY0, 0.26, true, true);
+        const lintelH = Math.max(0.10, bodyH - winY1);
+        batcher.addTRS(GEO.unitBox, MAT.plaster, winCx, winY1 + lintelH * 0.5, nz, 0, 0, 0, winLen, lintelH, 0.26, true, true);
+
+        // Warm oak recessed windowsill + shadow lip
+        batcher.addTRS(GEO.unitBox, MAT.deskEdge, winCx, winY0 - 0.015, nz + 0.142, 0, 0, 0, winLen + 0.06, 0.028, 0.04, false, false);
+        batcher.addTRS(GEO.unitBox, MAT.deskTop, winCx, winY0 + 0.022, nz + 0.06, 0, 0, 0, winLen + 0.12, 0.064, 0.36, true, true);
+
+        // Slim graphite perimeter window frame + interior mullions (`bw.mullions` -> 1 center mullion) + upper transom bar
+        batcher.addTRS(GEO.unitBox, MAT.graphite, winX0 + 0.032, winCy, nz, 0, 0, 0, 0.064, winH, 0.12, true, false);
+        batcher.addTRS(GEO.unitBox, MAT.graphite, winX1 - 0.032, winCy, nz, 0, 0, 0, 0.064, winH, 0.12, true, false);
+        batcher.addTRS(GEO.unitBox, MAT.graphite, winCx, winY1 - 0.030, nz, 0, 0, 0, winLen, 0.060, 0.12, true, false);
+        batcher.addTRS(GEO.unitBox, MAT.graphite, winCx, winY0 + 0.068, nz, 0, 0, 0, winLen, 0.044, 0.10, false, false);
+        const mCount = Math.max(0, Math.floor(bw.mullions ?? 1));
+        for (let mi = 1; mi <= mCount; mi++) {
+          const mx = lerp(winX0, winX1, mi / (mCount + 1));
+          batcher.addTRS(GEO.unitBox, MAT.graphite, mx, winCy, nz, 0, 0, 0, 0.052, winH, 0.095, true, false);
+        }
+        batcher.addTRS(GEO.unitBox, MAT.graphite, winCx, 2.48, nz, 0, 0, 0, winLen - 0.06, 0.038, 0.075, false, false);
+
+        // Cozy windowsill vignette: miniature terracotta succulent & stacked bedtime book
+        const sillTopY = winY0 + 0.054;
+        batcher.addTRS(GEO.unitCyl, vcCol("#c97e5d", "matte"), winX0 + 0.25, sillTopY + 0.042, nz + 0.12, 0, 0, 0, 0.076, 0.084, 0.076, false, false);
+        batcher.addTRS(GEO.unitCyl, MAT.leafMid, winX0 + 0.25, sillTopY + 0.105, nz + 0.12, 0, 0, 0, 0.098, 0.065, 0.098, false, false);
+        batcher.addTRS(GEO.unitBox, MAT.books[1 % MAT.books.length], winX1 - 0.25, sillTopY + 0.013, nz + 0.12, 0, -0.18, 0, 0.15, 0.026, 0.11, false, false);
+        batcher.addTRS(GEO.unitBox, MAT.books[3 % MAT.books.length], winX1 - 0.26, sillTopY + 0.036, nz + 0.12, 0, 0.10, 0, 0.13, 0.020, 0.095, false, false);
+
+        // Dainty tied-back sheer curtains framing bedroom window (keeps >84% of animated vista completely open!)
+        const sheerMat = vcCol(bdZone.palette?.curtain || "#f4ede2", "matte");
+        const tieMat = vcCol(bdZone.palette?.wallAccent || "#c9aa80", "satin");
+        const wRodY = winY1 + 0.14;
+        const wRodZ = nz + 0.165;
+        batcher.addTRS(GEO.unitCyl, MAT.brass, winCx, wRodY, wRodZ, 0, 0, Math.PI / 2, 0.015, winLen + 0.44, 0.015, false, false);
+        [-1, 1].forEach((side) => {
+          const anchorX = side < 0 ? winX0 - 0.04 : winX1 + 0.04;
+          batcher.addTRS(GEO.unitCyl, MAT.brass, winCx + side * (winLen * 0.5 + 0.225), wRodY, wRodZ, 0, 0, 0, 0.028, 0.028, 0.028, false, false);
+          for (let pi = 0; pi < 3; pi++) {
+            const px = anchorX - side * (pi * 0.040);
+            batcher.addTRS(GEO.unitCyl, sheerMat, px, wRodY - 0.62, wRodZ + (pi % 2) * 0.010, 0, 0, side * pi * 0.022, 0.044, 1.22, 0.032, false, false);
+            batcher.addTRS(GEO.unitCyl, sheerMat, px + side * 0.018, winY0 + 0.42, wRodZ + ((pi + 1) % 2) * 0.010, 0, 0, -side * (0.045 + pi * 0.018), 0.042, 1.04, 0.030, false, false);
+          }
+          batcher.addTRS(GEO.unitBox, tieMat, anchorX - side * 0.025, winY0 + 0.96, wRodZ + 0.008, 0, 0, side * 0.12, 0.14, 0.032, 0.052, false, false);
+        });
+      } else {
+        batcher.addTRS(GEO.unitBox, MAT.plaster, (aXStart + aXEnd) * 0.5, bodyH * 0.5, nz, 0, 0, 0, aSpanW, bodyH, 0.26, true, true);
+      }
+    }
 
     if (solidSpan.xMin > -FLOOR_HALF_W + 0.45) northGlassSegments.push([-FLOOR_HALF_W + 0.12, solidSpan.xMin]);
     if (solidSpan.xMax < FLOOR_HALF_W - 0.45) northGlassSegments.push([solidSpan.xMax, FLOOR_HALF_W - 0.12]);
@@ -4441,6 +4638,25 @@ function buildOfficeRoom(layout, ctxAssets) {
         u0,
         u1,
       );
+    }
+
+    // Annex North bedroom window vista quad (`win_bedroom_north`, merged into single `vistaMesh` -> +0 draw calls!)
+    // Clean UV slice [0.80, 0.90] inside [PAD_U=0.075, 1-PAD_U=0.925]: max shift 0.0678 keeps samples inside [0.732, 0.968]!
+    if (annexRect3D && bdZone?.window && bdZone.window.side === "north" && bdZone.window.length > 0) {
+      const bw = bdZone.window;
+      const bx0 = floorGridTo3D(bw.gx, bw.gy).x;
+      const bx1 = floorGridTo3D(bw.gx + bw.length, bw.gy).x;
+      if (bx1 - bx0 >= 0.08) {
+        pushQuad(
+          [bx0, 0.90, nzPane],
+          [bx1, 0.90, nzPane],
+          [bx1, 3.03, nzPane],
+          [bx0, 3.03, nzPane],
+          [0, 0, 1],
+          0.80,
+          0.90,
+        );
+      }
     }
 
     const vistaGeo = new THREE.BufferGeometry();
@@ -5692,6 +5908,445 @@ function buildOfficeRoom(layout, ctxAssets) {
     practicalLights.floorPoolMat = floorPoolMat;
   }
 
+  // --- J2. Cozy 3D Bedroom (`layout.bedroom` — Attached L-Shaped East-Wing Annex w/ Vertical West Doorway, Low E/S Cutaways, 4 Tucked Beds & Lamps!) ---
+  if (layout.bedroom && bdZoneC && bedroomBounds) {
+    const bd = layout.bedroom;
+    const bp = bd.palette || {
+      floorBase: "#ede2d1",
+      floorBorder: "#d5c5ad",
+      wallTint: "#f3ece1",
+      wallAccent: "#c9aa80",
+      rugBase: "#e8dfd2",
+      rugBorder: "#cbbba5",
+      bedWood: "#b48d63",
+      mattress: "#faf6ef",
+      pillow: "#fffdf9",
+      lampGlow: "#ffda8c",
+      curtain: "#efe6d8",
+      blankets: ["#8ea9bd", "#c98b70", "#8cab8e", "#bfa38a"],
+    };
+
+    // Vertex-colored PBR swatches (merge straight into existing `vcSatin` & `vcMatte` -> 0 extra draw calls!)
+    const matBdFloor = vcCol(bp.floorBase, "matte");
+    const matBdBorder = vcCol(bp.floorBorder, "satin");
+    const matBdWall = vcCol(bp.wallTint, "matte");
+    const matBdAccent = vcCol(bp.wallAccent, "satin");
+    const matBdWood = vcCol(bp.bedWood, "satin");
+    const matBdMattress = vcCol(bp.mattress, "matte");
+    const matBdPillow = vcCol(bp.pillow, "matte");
+    const matBdCurtain = vcCol(bp.curtain, "matte");
+    const matBdArtNight = vcCol("#303d5c", "matte");
+    const matBdBlankets = (bp.blankets || ["#8ea9bd", "#c98b70", "#8cab8e", "#bfa38a"]).map((hex) => vcCol(hex, "matte"));
+
+    // 1) Calm solid warm timber/cork bedroom floor inlay (zero terrazzo speckles!) + slim recessed border trim
+    const inlayCx = (bedroomBounds.x0 + bedroomBounds.x1) * 0.5;
+    const inlayCz = (bedroomBounds.z0 + bedroomBounds.z1) * 0.5;
+    const inlayW = bedroomBounds.x1 - bedroomBounds.x0;
+    const inlayD = bedroomBounds.z1 - bedroomBounds.z0;
+    batcher.addTRS(GEO.unitBox, matBdFloor, inlayCx, 0.0026, inlayCz, 0, 0, 0, inlayW, 0.0052, inlayD, false, true);
+    const bTrimT = 0.046;
+    const bTrimH = 0.0074;
+    batcher.addTRS(GEO.unitBox, matBdBorder, inlayCx, 0.0038, bedroomBounds.z0, 0, 0, 0, inlayW + bTrimT, bTrimH, bTrimT, false, false);
+    batcher.addTRS(GEO.unitBox, matBdBorder, inlayCx, 0.0038, bedroomBounds.z1, 0, 0, 0, inlayW + bTrimT, bTrimH, bTrimT, false, false);
+    if (!isAnnex) {
+      batcher.addTRS(GEO.unitBox, matBdBorder, bedroomBounds.x0, 0.0038, inlayCz, 0, 0, 0, bTrimT, bTrimH, inlayD + bTrimT, false, false);
+    }
+    batcher.addTRS(GEO.unitBox, matBdBorder, bedroomBounds.x1, 0.0038, inlayCz, 0, 0, 0, bTrimT, bTrimH, inlayD + bTrimT, false, false);
+
+    // 2) Soft bordered woven aisle rug (`bd.rug`) + delicate cream woven hem strips (+1 draw call)
+    if (bd.rug) {
+      const bRugTex = bag.tex(makeWovenRugTexture(bp.rugBase, bp.pillow, bp.rugBorder, null, "calm"));
+      const bRugC = rectCenter3D(bd.rug);
+      const bRugW = Math.max(0.6, bd.rug.gw * 0.5 - 0.18);
+      const bRugD = Math.max(0.8, bd.rug.gh * 0.6 - 0.18);
+      const bRug = freezeStatic(new THREE.Mesh(
+        bag.geo(new RoundedBoxGeometry(bRugW, 0.020, bRugD, 1, 0.007)),
+        bag.mat(new THREE.MeshStandardMaterial({ map: bRugTex, roughness: 0.94 })),
+      ));
+      bRug.position.set(bRugC.x, 0.014, bRugC.z);
+      bRug.receiveShadow = true;
+      bRug.updateMatrix();
+      root.add(bRug);
+      batcher.addTRS(GEO.unitBox, matBdPillow, bRugC.x, 0.009, bRugC.z - bRugD * 0.5 - 0.024, 0, 0, 0, bRugW - 0.05, 0.009, 0.048, false, true);
+      batcher.addTRS(GEO.unitBox, matBdPillow, bRugC.x, 0.009, bRugC.z + bRugD * 0.5 + 0.024, 0, 0, 0, bRugW - 0.05, 0.009, 0.048, false, true);
+    }
+
+    // 3) Architectural partition walls (Annex: shared West wall w/ vertical Z doorway + low E/S cutaways; exterior North wall in Section C!)
+    const xW = floorGridTo3D(bd.gx + (isAnnex ? 0.30 : 0.28), bd.gy).x;
+    const xE = floorGridTo3D(bd.gx + bd.gw - 0.28, bd.gy).x;
+    const zN = isAnnex ? -FLOOR_HALF_D + 0.06 : floorGridTo3D(bd.gx, bd.gy + 0.30).z;
+    const zNInner = isAnnex ? zN + 0.13 : zN;
+    const zS = floorGridTo3D(bd.gx, bd.gy + bd.gh - (isAnnex ? 0.28 : 0.30)).z;
+    const wThick = 0.10;
+    const backWallH = isAnnex ? 1.55 : 1.52;
+    const slatTopH = 1.98;
+    const eastCutH = isAnnex ? 0.58 : 0.62;
+    const southCutH = isAnnex ? 0.24 : 0.22;
+
+    const addWallPlasterSpanX = (x0, x1, z, h, withSlats = false) => {
+      const len = Math.max(0.08, x1 - x0);
+      const cx = (x0 + x1) * 0.5;
+      batcher.addTRS(GEO.unitBox, matBdWall, cx, h * 0.5, z, 0, 0, 0, len, h, wThick, true, true);
+      batcher.addTRS(GEO.unitBox, matBdAccent, cx, 0.055, z, 0, 0, 0, len + 0.01, 0.11, wThick + 0.024, false, true);
+      batcher.addTRS(GEO.unitBox, matBdWood, cx, h + 0.024, z, 0, 0, 0, len + 0.02, 0.048, wThick + 0.036, true, true);
+      if (withSlats && len > 0.38) {
+        const sH = slatTopH - (h + 0.048);
+        const sCount = Math.max(3, Math.floor((len - 0.14) / 0.13));
+        for (let si = 0; si < sCount; si++) {
+          const sx = x0 + 0.09 + (sCount > 1 ? (si / (sCount - 1)) * (len - 0.18) : (len - 0.18) * 0.5);
+          batcher.addTRS(GEO.unitBox, matBdWood, sx, h + 0.048 + sH * 0.5, z, 0, 0, 0, 0.038, sH, 0.044, true, false);
+        }
+        batcher.addTRS(GEO.unitBox, matBdWood, cx, slatTopH + 0.022, z, 0, 0, 0, len + 0.02, 0.044, wThick * 0.85, true, false);
+      }
+    };
+
+    const addWallPlasterSpanZ = (z0, z1, x, h, withWainscot = true) => {
+      const lenZ = Math.max(0.10, z1 - z0);
+      const cz = (z0 + z1) * 0.5;
+      batcher.addTRS(GEO.unitBox, matBdWall, x, h * 0.5, cz, 0, 0, 0, wThick, h, lenZ, true, true);
+      batcher.addTRS(GEO.unitBox, matBdAccent, x, 0.055, cz, 0, 0, 0, wThick + 0.024, 0.11, lenZ + 0.01, false, true);
+      batcher.addTRS(GEO.unitBox, matBdWood, x, h + 0.024, cz, 0, 0, 0, wThick + 0.036, 0.048, lenZ + 0.02, true, true);
+      if (withWainscot && lenZ > 0.24) {
+        batcher.addTRS(GEO.unitBox, matBdBorder, x + wThick * 0.52, 0.66, cz, 0, 0, 0, 0.016, 0.028, lenZ - 0.06, false, false);
+      }
+    };
+
+    const door = bd.door || { gx: bd.gx + (isAnnex ? 0 : 3), gy: bd.gy + (isAnnex ? 3 : 0), width: 2, side: isAnnex ? "west" : "north" };
+    const isWestDoor = door.side === "west";
+    const doorX0 = floorGridTo3D(door.gx, bd.gy).x;
+    const doorX1 = floorGridTo3D(door.gx + door.width, bd.gy).x;
+    const doorZ0 = floorGridTo3D(door.gx, door.gy).z;
+    const doorZ1 = floorGridTo3D(door.gx, door.gy + door.width).z;
+
+    if (isWestDoor) {
+      // Shared vertical West wall split around open 2-tile Z doorway (`wall_west_top` & `wall_west_bottom`, h = 1.55m sleek cap!)
+      if (doorZ0 - zNInner > 0.10) addWallPlasterSpanZ(zNInner, doorZ0, xW, backWallH, true);
+      if (zS + wThick * 0.5 - doorZ1 > 0.10) addWallPlasterSpanZ(doorZ1, zS + wThick * 0.5, xW, backWallH, true);
+
+      // Vertical West doorway portal: wood jambs, lintel, brushed-brass threshold & tied-back pleated curtains along Z!
+      const doorCz = (doorZ0 + doorZ1) * 0.5;
+      const doorLen = Math.max(0.80, doorZ1 - doorZ0);
+      const doorH = 1.92;
+      // Flush brushed-brass threshold strip spanning Z between main oak floor & warm annex floor
+      batcher.addTRS(GEO.unitBox, matBdWood, xW, 0.0045, doorCz, 0, 0, 0, wThick + 0.09, 0.009, doorLen, false, true);
+      batcher.addTRS(GEO.unitBox, MAT.brass, xW - 0.06, 0.0056, doorCz, 0, 0, 0, 0.036, 0.008, doorLen + 0.02, false, false);
+      // Vertical timber jamb posts flanking doorway along Z
+      batcher.addTRS(GEO.unitBox, matBdWood, xW, doorH * 0.5, doorZ0 + 0.028, 0, 0, 0, wThick + 0.038, doorH, 0.058, true, true);
+      batcher.addTRS(GEO.unitBox, matBdWood, xW, doorH * 0.5, doorZ1 - 0.028, 0, 0, 0, wThick + 0.038, doorH, 0.058, true, true);
+      // Horizontal wood lintel spanning Z + subtle brushed-brass center plaque on bedroom (+X) face
+      batcher.addTRS(GEO.unitBox, matBdWood, xW, doorH + 0.024, doorCz, 0, 0, 0, wThick + 0.046, 0.072, doorLen + 0.08, true, true);
+      batcher.addTRS(GEO.unitBox, MAT.brass, xW + wThick * 0.5 + 0.025, doorH + 0.024, doorCz, 0, 0, 0, 0.010, 0.024, 0.24, false, false);
+
+      // Soft tied-back pleated fabric curtains oriented along Z on inner (+X) face (central ~0.86m wide open for walking Bots!)
+      const rodY = doorH - 0.09;
+      const rodX = xW + wThick * 0.5 + 0.046;
+      batcher.addTRS(GEO.unitCyl, MAT.brass, rodX, rodY, doorCz, Math.PI / 2, 0, 0, 0.018, doorLen + 0.22, 0.018, false, false);
+      [-1, 1].forEach((side) => {
+        const edgeZ = side < 0 ? doorZ0 + 0.06 : doorZ1 - 0.06;
+        batcher.addTRS(GEO.unitCyl, MAT.brass, rodX, rodY, doorCz + side * (doorLen * 0.5 + 0.115), 0, 0, 0, 0.032, 0.032, 0.032, false, false);
+        for (let pi = 0; pi < 3; pi++) {
+          const pz = edgeZ - side * (pi * 0.042);
+          // Upper straight pleat
+          batcher.addTRS(GEO.unitCyl, matBdCurtain, rodX + (pi % 2) * 0.012, rodY - 0.48, pz, -side * pi * 0.030, 0, 0, 0.040, 0.92, 0.046, true, false);
+          // Lower softly gathered flare below tieback
+          batcher.addTRS(GEO.unitCyl, matBdCurtain, rodX + ((pi + 1) % 2) * 0.010, 0.43, pz + side * 0.015, side * (0.04 + pi * 0.02), 0, 0, 0.038, 0.76, 0.044, true, false);
+        }
+        // Subtle accent tieback ribbon cinching each curtain side
+        batcher.addTRS(GEO.unitBox, matBdAccent, rodX + 0.008, 0.84, edgeZ - side * 0.034, -side * 0.14, 0, 0, 0.060, 0.036, 0.142, false, false);
+      });
+    } else {
+      // Legacy north-doorway fallback (non-annex layout)
+      const doorCx = (doorX0 + doorX1) * 0.5;
+      const doorW = Math.max(0.70, doorX1 - doorX0);
+      if (doorX0 - xW > 0.10) addWallPlasterSpanX(xW, doorX0, zN, backWallH, true);
+      if (xE - doorX1 > 0.10) addWallPlasterSpanX(doorX1, xE, zN, backWallH, true);
+      addWallPlasterSpanZ(zN - wThick * 0.5, zS + wThick * 0.5, xW, backWallH, true);
+
+      const doorH = slatTopH;
+      batcher.addTRS(GEO.unitBox, matBdWood, doorCx, 0.005, zN, 0, 0, 0, doorW, 0.010, wThick + 0.06, false, true);
+      batcher.addTRS(GEO.unitBox, matBdWood, doorX0 + 0.024, doorH * 0.5, zN, 0, 0, 0, 0.056, doorH, wThick + 0.036, true, true);
+      batcher.addTRS(GEO.unitBox, matBdWood, doorX1 - 0.024, doorH * 0.5, zN, 0, 0, 0, 0.056, doorH, wThick + 0.036, true, true);
+      batcher.addTRS(GEO.unitBox, matBdWood, doorCx, doorH + 0.022, zN, 0, 0, 0, doorW + 0.08, 0.072, wThick + 0.044, true, true);
+      batcher.addTRS(GEO.unitBox, MAT.brass, doorCx, doorH + 0.022, zN + wThick * 0.5 + 0.024, 0, 0, 0, 0.24, 0.024, 0.010, false, false);
+
+      const rodY = doorH - 0.09;
+      const rodZ = zN + wThick * 0.5 + 0.045;
+      batcher.addTRS(GEO.unitCyl, MAT.brass, doorCx, rodY, rodZ, 0, 0, Math.PI / 2, 0.018, doorW + 0.22, 0.018, false, false);
+      [-1, 1].forEach((side) => {
+        const edgeX = side < 0 ? doorX0 + 0.06 : doorX1 - 0.06;
+        batcher.addTRS(GEO.unitCyl, MAT.brass, doorCx + side * (doorW * 0.5 + 0.115), rodY, rodZ, 0, 0, 0, 0.032, 0.032, 0.032, false, false);
+        for (let pi = 0; pi < 3; pi++) {
+          const px = edgeX - side * (pi * 0.044);
+          batcher.addTRS(GEO.unitCyl, matBdCurtain, px, rodY - 0.50, rodZ + (pi % 2) * 0.012, 0, 0, side * pi * 0.032, 0.048, 0.96, 0.040, true, false);
+          batcher.addTRS(GEO.unitCyl, matBdCurtain, px + side * 0.015, 0.44, rodZ + ((pi + 1) % 2) * 0.010, 0, 0, -side * (0.04 + pi * 0.02), 0.046, 0.78, 0.038, true, false);
+        }
+        batcher.addTRS(GEO.unitBox, matBdAccent, edgeX - side * 0.035, 0.86, rodZ + 0.008, 0, 0, side * 0.14, 0.145, 0.036, 0.062, false, false);
+      });
+    }
+
+    // East low cutaway dwarf wall (`h = 0.58m`) so SE camera looks straight into `bed_2` & `bed_4`!
+    {
+      const lenZ = Math.max(0.2, zS - zNInner);
+      const cz = (zNInner + zS) * 0.5;
+      batcher.addTRS(GEO.unitBox, matBdWall, xE, eastCutH * 0.5, cz, 0, 0, 0, wThick, eastCutH, lenZ + wThick, true, true);
+      batcher.addTRS(GEO.unitBox, matBdAccent, xE, 0.048, cz, 0, 0, 0, wThick + 0.020, 0.096, lenZ + wThick, false, true);
+      batcher.addTRS(GEO.unitBox, matBdWood, xE, eastCutH + 0.022, cz, 0, 0, 0, wThick + 0.034, 0.044, lenZ + wThick + 0.02, true, true);
+      // Corner brass cap at SE post
+      batcher.addTRS(GEO.unitBox, MAT.brass, xE, eastCutH + 0.048, zS, 0, 0, 0, wThick + 0.036, 0.014, wThick + 0.036, false, false);
+    }
+
+    // South ultra-low architectural cutaway sill curb (`h = 0.24m`) framing the annex with 100% open sightline!
+    addWallPlasterSpanX(isAnnex ? FLOOR_HALF_W + 0.04 : xW, xE, zS, southCutH, false);
+
+    // 5) Framed dreamy miniature wall art (`bd.wallArt`, 0 extra draw calls — crisp relief inside wood frame!)
+    {
+      // West wall crescent moon & stars print facing +X toward SE camera (centered on `wall_west_top` when annex!)
+      const artZ = isWestDoor ? (zNInner + doorZ0) * 0.5 : (zN + zS) * 0.5;
+      const artX = xW + wThick * 0.5 + 0.014;
+      const artY = isAnnex ? 1.06 : 1.08;
+      batcher.addTRS(GEO.unitBox, MAT.walnut, artX, artY, artZ, 0, 0, 0, 0.024, 0.44, 0.36, true, false);
+      batcher.addTRS(GEO.unitBox, MAT.paperSheet, artX + 0.011, artY, artZ, 0, 0, 0, 0.008, 0.37, 0.29, false, false);
+      batcher.addTRS(GEO.unitBox, matBdArtNight, artX + 0.015, artY, artZ, 0, 0, 0, 0.006, 0.29, 0.22, false, false);
+      batcher.addTRS(GEO.unitCyl, MAT.brass, artX + 0.019, artY + 0.03, artZ - 0.02, 0, 0, Math.PI / 2, 0.11, 0.006, 0.11, false, false);
+      batcher.addTRS(GEO.unitCyl, matBdArtNight, artX + 0.021, artY + 0.048, artZ - 0.002, 0, 0, Math.PI / 2, 0.092, 0.006, 0.092, false, false);
+      batcher.addTRS(GEO.unitBox, MAT.paperSheet, artX + 0.020, artY + 0.075, artZ + 0.055, 0, 0, 0, 0.005, 0.020, 0.020, false, false);
+      batcher.addTRS(GEO.unitBox, MAT.paperSheet, artX + 0.020, artY - 0.045, artZ + 0.045, 0, 0, 0, 0.005, 0.016, 0.016, false, false);
+
+      // Botanical print facing +Z toward SE camera (mounted on annex north wall east of `win_bedroom_north` so never over low cutaway!)
+      const bSpanStart = isAnnex && bd.window ? floorGridTo3D(bd.window.gx + bd.window.length, bd.window.gy).x + 0.14 : doorX1;
+      const nrSpan = xE - bSpanStart;
+      if (nrSpan >= 0.58) {
+        const bx = (bSpanStart + xE) * 0.5;
+        const bz = isAnnex ? zNInner + 0.014 : zN + wThick * 0.5 + 0.014;
+        const by = isAnnex ? 1.72 : artY;
+        batcher.addTRS(GEO.unitBox, MAT.walnut, bx, by, bz, 0, 0, 0, 0.40, 0.48, 0.024, true, false);
+        batcher.addTRS(GEO.unitBox, MAT.paperSheet, bx, by, bz + 0.011, 0, 0, 0, 0.32, 0.40, 0.008, false, false);
+        batcher.addTRS(GEO.unitBox, matBdFloor, bx, by, bz + 0.015, 0, 0, 0, 0.25, 0.32, 0.006, false, false);
+        batcher.addTRS(GEO.unitBox, MAT.leafDeep, bx, by - 0.01, bz + 0.019, 0, 0, 0.08, 0.015, 0.21, 0.006, false, false);
+        batcher.addTRS(GEO.unitCyl, MAT.leafMid, bx - 0.040, by + 0.040, bz + 0.020, Math.PI / 2, 0, 0.5, 0.056, 0.006, 0.090, false, false);
+        batcher.addTRS(GEO.unitCyl, MAT.leafOlive, bx + 0.040, by - 0.018, bz + 0.020, Math.PI / 2, 0, -0.5, 0.054, 0.006, 0.086, false, false);
+        batcher.addTRS(GEO.unitCyl, MAT.leafMid, bx + 0.010, by + 0.088, bz + 0.020, Math.PI / 2, 0, -0.15, 0.048, 0.006, 0.074, false, false);
+      }
+    }
+
+    // 6) 4 Cozy Sculpted Single Beds (`bd.beds`: headboard, frame, mattress, pillow, draped duvet w/ cream cuff & slippers!)
+    const bedL = 1.14;
+    const bedW = isAnnex ? 0.60 : 0.64;
+    const mattressGeo = bag.geo(new RoundedBoxGeometry(bedL - 0.07, 0.135, bedW - 0.05, 1, 0.032));
+    const pillowGeo = bag.geo(new RoundedBoxGeometry(0.25, 0.095, Math.min(0.43, bedW - 0.19), 1, 0.036));
+    const duvetStaticGeo = bag.geo(new RoundedBoxGeometry(0.70, 0.095, bedW - 0.01, 1, 0.030));
+    const cuffGeo = bag.geo(new RoundedBoxGeometry(0.15, 0.112, bedW + 0.004, 1, 0.028));
+    const headboardGeo = bag.geo(new RoundedBoxGeometry(0.058, 0.56, bedW + 0.02, 1, 0.018));
+    const occDuvetGeo = bag.geo(new RoundedBoxGeometry(0.68, 0.22, bedW - 0.01, 2, 0.068));
+    occDuvetGeo.translate(0, 0.11, 0); // anchor base at y=0 so chest breathing expands upward cleanly!
+
+    const bedList = Array.isArray(bd.beds) ? bd.beds : [];
+    if (bedList.length > 0) {
+      bedDuvetInst = new THREE.InstancedMesh(
+        occDuvetGeo,
+        bag.mat(new THREE.MeshStandardMaterial({ color: "#ffffff", roughness: 0.90, metalness: 0.0 })),
+        bedList.length,
+      );
+      bedDuvetInst.castShadow = true;
+      bedDuvetInst.receiveShadow = true;
+      bedDuvetInst.frustumCulled = false;
+      bedDuvetInst.visible = false;
+      bedDuvetInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      const _zeroBedM = new THREE.Matrix4().makeScale(0, 0, 0);
+      const _bedCol = new THREE.Color();
+      bedList.forEach((bed, bi) => {
+        bedDuvetInst.setMatrixAt(bi, _zeroBedM);
+        const bHex = (bp.blankets && bp.blankets[bed.blanketColorIndex % bp.blankets.length]) || "#8ea9bd";
+        bedDuvetInst.setColorAt(bi, _bedCol.set(bHex));
+      });
+      bedDuvetInst.instanceMatrix.needsUpdate = true;
+      if (bedDuvetInst.instanceColor) bedDuvetInst.instanceColor.needsUpdate = true;
+      bag.geo(bedDuvetInst);
+      root.add(bedDuvetInst);
+    }
+
+    bedList.forEach((bed, bi) => {
+      const isRight = bed.facing === "right";
+      const dirSign = isRight ? 1 : -1;
+      // Snug headboard flush against West/East bedroom partition without protruding past bed's aisle edge!
+      const bedCx = isRight
+        ? xW + wThick * 0.5 + 0.03 + bedL * 0.5
+        : xE - wThick * 0.5 - 0.03 - bedL * 0.5;
+      let bedCz = floorGridTo3D(bed.gx, bed.gy + 0.5).z;
+      // Keep southern beds cleanly clear of vertical west doorway opening (`doorZ1 = -2.10m`)
+      if (isWestDoor && bedCz > doorZ1 && bedCz - bedW * 0.5 < doorZ1 + 0.06) {
+        bedCz = doorZ1 + 0.06 + bedW * 0.5;
+      }
+      const bMat = matBdBlankets[bed.blanketColorIndex % matBdBlankets.length];
+
+      addBatchedShadow(bedCx, bedCz, bedL * 0.54, bedW * 0.58, 0.012);
+
+      // Tapered wooden corner legs + low recessed platform bed frame
+      const lxOff = bedL * 0.44;
+      const lzOff = bedW * 0.42;
+      [[-lxOff, -lzOff], [lxOff, -lzOff], [-lxOff, lzOff], [lxOff, lzOff]].forEach(([dx, dz]) => {
+        batcher.addTRS(GEO.taperLeg, matBdWood, bedCx + dx, 0.065, bedCz + dz, 0, 0, 0, 1.05, 0.13, 1.05, false, false);
+      });
+      batcher.addTRS(GEO.unitBox, matBdWood, bedCx, 0.155, bedCz, 0, 0, 0, bedL, 0.085, bedW, true, true);
+      // Footboard low wooden lip
+      batcher.addTRS(GEO.unitBox, matBdWood, bedCx + dirSign * (bedL * 0.5 - 0.022), 0.23, bedCz, 0, 0, 0, 0.044, 0.14, bedW + 0.01, true, false);
+      // Sculpted headboard at pillow end (west for facing==="right", east for facing==="left")
+      const hbX = bedCx - dirSign * (bedL * 0.5 - 0.029);
+      batcher.addTRS(headboardGeo, matBdWood, hbX, 0.36, bedCz, 0, 0, 0, 1, 1, 1, true, true);
+      // Horizontal brass/accent inset bead on headboard face
+      batcher.addTRS(GEO.unitBox, matBdAccent, hbX + dirSign * 0.030, 0.54, bedCz, 0, 0, 0, 0.010, 0.026, bedW - 0.08, false, false);
+
+      // Crisp rounded mattress (top y = 0.275)
+      batcher.addTRS(mattressGeo, matBdMattress, bedCx + dirSign * 0.015, 0.215, bedCz, 0, 0, 0, 1, 1, 1, true, true);
+
+      // Plump gently angled pillow at pillow end
+      const pilX = bedCx - dirSign * 0.36;
+      batcher.addTRS(pillowGeo, matBdPillow, pilX, 0.318, bedCz, 0, 0, dirSign * -0.14, 1, 1, 1, true, true);
+
+      // Neatly layered draped duvet + folded cream top cuff (cozy flat made-bed look when empty!)
+      const duvX = bedCx + dirSign * 0.18;
+      batcher.addTRS(duvetStaticGeo, bMat, duvX, 0.268, bedCz, 0, 0, 0, 1, 1, 1, true, true);
+      // Soft side drape flaps along mattress edges
+      [-1, 1].forEach((zs) => {
+        batcher.addTRS(GEO.unitBox, bMat, duvX, 0.225, bedCz + zs * (bedW * 0.5 - 0.002), 0, 0, 0, 0.67, 0.11, 0.024, false, true);
+      });
+      // Folded cream duvet cuff
+      batcher.addTRS(cuffGeo, matBdPillow, bedCx - dirSign * 0.14, 0.278, bedCz, 0, 0, 0, 1, 1, 1, true, true);
+
+      // Cute miniature bedroom slippers tucked beside bed edge (`bed.slippers`)
+      if (bed.slippers) {
+        const sp = floorGridTo3D(bed.slippers.gx, bed.slippers.gy);
+        const sy = 0.016;
+        batcher.addTRS(GEO.unitBox, matBdPillow, sp.x - 0.042, sy, sp.z, 0, 0.18, 0, 0.052, 0.020, 0.098, false, false);
+        batcher.addTRS(GEO.unitBox, bMat, sp.x - 0.042, sy + 0.014, sp.z - 0.012, 0, 0.18, 0, 0.050, 0.018, 0.048, false, false);
+        batcher.addTRS(GEO.unitBox, matBdPillow, sp.x + 0.036, sy, sp.z + 0.016, 0, -0.14, 0, 0.052, 0.020, 0.098, false, false);
+        batcher.addTRS(GEO.unitBox, bMat, sp.x + 0.036, sy + 0.014, sp.z + 0.004, 0, -0.14, 0, 0.050, 0.018, 0.048, false, false);
+      }
+
+      const ap3 = tileCenter3D(bed.approachX, bed.approachY);
+      bedroomBeds.set(bed.id, {
+        idx: bi,
+        id: bed.id,
+        label: bed.label || bed.id,
+        facing: bed.facing,
+        dirSign,
+        bedCx,
+        bedCz,
+        pillowX: pilX,
+        duvetX: duvX,
+        // Positions sleeper's head (0.571m toward pillow at scale 0.84) dead-center over the pillow!
+        bodyX: pilX + dirSign * 0.56,
+        bodyZ: bedCz,
+        yaw: isRight ? Math.PI * 0.5 : -Math.PI * 0.5,
+        approachX: bed.approachX,
+        approachY: bed.approachY,
+        approachWorldX: ap3.x,
+        approachWorldZ: ap3.z,
+        occupiedBy: null,
+        breath: 0,
+      });
+    });
+
+    // 7) 2 Nightstands (`bd.nightstands`, trimmed depth clears BOTH `bed_1/2` and west doorway!) + Warm Mini Opal Bedside Lamps (0 extra PointLights!)
+    const lamps = Array.isArray(bd.lamps) ? bd.lamps : [];
+    const lampShadeParts = [];
+    const lampWorldPts = [];
+    const nsBodyD = isAnnex ? 0.36 : 0.40;
+    const nsTopD = isAnnex ? 0.38 : 0.43;
+    (bd.nightstands || []).forEach((ns, ni) => {
+      const isWest = ns.gx < bd.gx + bd.gw * 0.5;
+      const nx = isWest ? xW + wThick * 0.5 + 0.22 : xE - wThick * 0.5 - 0.22;
+      const nz = floorGridTo3D(ns.gx, ns.gy + 0.5).z;
+      const frontSign = isWest ? 1 : -1;
+      addBatchedShadow(nx, nz, 0.22, nsTopD * 0.56, 0.012);
+      // Wooden body + 4 mini legs + top slab + drawer w/ tiny brass knob
+      const legDz = nsBodyD * 0.37;
+      [[-0.14, -legDz], [0.14, -legDz], [-0.14, legDz], [0.14, legDz]].forEach(([dx, dz]) => {
+        batcher.addTRS(GEO.taperLeg, matBdWood, nx + dx, 0.05, nz + dz, 0, 0, 0, 0.78, 0.10, 0.78, false, false);
+      });
+      batcher.addTRS(GEO.unitBox, matBdWood, nx, 0.24, nz, 0, 0, 0, 0.36, 0.29, nsBodyD, true, true);
+      batcher.addTRS(GEO.unitBox, matBdBorder, nx, 0.392, nz, 0, 0, 0, 0.39, 0.024, nsTopD, true, true);
+      batcher.addTRS(GEO.unitBox, matBdAccent, nx + frontSign * 0.184, 0.29, nz, 0, 0, 0, 0.012, 0.12, nsBodyD - 0.09, false, false);
+      batcher.addTRS(GEO.unitCyl, MAT.brass, nx + frontSign * 0.198, 0.29, nz, 0, 0, Math.PI / 2, 0.026, 0.020, 0.026, false, false);
+      // Nightstand vignette props: mini alarm clock or stacked bedtime book + ceramic mug
+      if (ni % 2 === 0) {
+        batcher.addTRS(GEO.unitCyl, MAT.ceramicSage, nx + frontSign * 0.06, 0.442, nz + 0.09, 0, 0, Math.PI / 2, 0.072, 0.036, 0.072, false, false);
+        batcher.addTRS(GEO.unitCyl, MAT.paperSheet, nx + frontSign * 0.080, 0.442, nz + 0.09, 0, 0, Math.PI / 2, 0.054, 0.004, 0.054, false, false);
+      } else {
+        batcher.addTRS(GEO.unitBox, MAT.books[2], nx + frontSign * 0.05, 0.418, nz + 0.08, 0, 0.24, 0, 0.14, 0.024, 0.10, false, false);
+        batcher.addTRS(GEO.cupCyl, MAT.ceramicCream, nx + frontSign * 0.04, 0.440, nz - 0.10, 0, 0, 0, 0.65, 0.68, 0.65, false, false);
+      }
+      // Mini bedside lamp base & brass stem (globe dome merged into 1 single emissive Mesh!)
+      const lx = nx - frontSign * 0.04;
+      const lz = nz - (ni % 2 === 0 ? 0.075 : 0.01);
+      batcher.addTRS(GEO.unitCyl, MAT.ceramicCream, lx, 0.422, lz, 0, 0, 0, 0.10, 0.036, 0.10, false, false);
+      batcher.addTRS(GEO.unitCyl, MAT.brass, lx, 0.485, lz, 0, 0, 0, 0.018, 0.11, 0.018, false, false);
+      lampWorldPts.push({ x: lx, y: 0.56, z: lz });
+    });
+
+    if (lampWorldPts.length === 0 && lamps.length > 0) {
+      for (const lp of lamps) {
+        const p = floorGridTo3D(lp.gx, lp.gy);
+        lampWorldPts.push({ x: p.x, y: 0.56, z: p.z });
+      }
+    }
+    if (lampWorldPts.length > 0) {
+      const tmpDome = new THREE.SphereGeometry(0.088, 12, 8);
+      for (const lp of lampWorldPts) {
+        lampShadeParts.push({ geo: tmpDome, matrix: makeTrsMatrix(lp.x, lp.y, lp.z, 0, 0, 0, 1.0, 0.86, 1.0) });
+      }
+      const bedLampShadeMat = bag.mat(new THREE.MeshStandardMaterial({
+        color: "#fff7e6",
+        emissive: bp.lampGlow || "#ffda8c",
+        emissiveIntensity: 0.18,
+        roughness: 0.36,
+      }));
+      const bedLampMesh = freezeStatic(new THREE.Mesh(bag.geo(mergeNormalizedGeos(lampShadeParts)), bedLampShadeMat));
+      tmpDome.dispose();
+      root.add(bedLampMesh);
+      practicalLights.bedLampShadeMat = bedLampShadeMat;
+
+      const bedLampHaloMat = bag.mat(new THREE.SpriteMaterial({
+        map: steamTex,
+        color: bp.lampGlow || "#ffda8c",
+        transparent: true,
+        opacity: 0.0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }));
+      practicalLights.bedLampHaloMat = bedLampHaloMat;
+      for (const lp of lampWorldPts) {
+        const sp = new THREE.Sprite(bedLampHaloMat);
+        sp.position.set(lp.x, lp.y + 0.02, lp.z);
+        sp.scale.set(0.86, 0.86, 1);
+        sp.visible = false;
+        freezeStatic(sp);
+        root.add(sp);
+        practicalLights.bedLampHaloSprites.push(sp);
+      }
+
+      const bedLampPoolMat = bag.mat(new THREE.MeshBasicMaterial({
+        map: warmGlowTex,
+        color: bp.lampGlow || "#ffda8c",
+        transparent: true,
+        opacity: 0.0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }));
+      const bedLampPoolInst = new THREE.InstancedMesh(GEO.unitPlane, bedLampPoolMat, lampWorldPts.length);
+      lampWorldPts.forEach((lp, idx) => {
+        bedLampPoolInst.setMatrixAt(idx, makeTrsMatrix(lp.x, 0.026, lp.z, -Math.PI / 2, 0, 0, 1.65, 1.65, 1));
+      });
+      bedLampPoolInst.instanceMatrix.needsUpdate = true;
+      bedLampPoolInst.visible = false;
+      bedLampPoolInst.frustumCulled = false;
+      bag.geo(bedLampPoolInst);
+      root.add(bedLampPoolInst);
+      practicalLights.bedLampPoolMat = bedLampPoolMat;
+      practicalLights.bedLampPoolInst = bedLampPoolInst;
+    }
+  }
+
   // --- K. Rolling Frosted-Glass Star Whiteboard (`layout.whiteboard`) ---
   {
     const wb = layout.whiteboard;
@@ -5990,6 +6645,12 @@ function buildOfficeRoom(layout, ctxAssets) {
       for (const bc of layout.espressoBar.bistroTable.chairs) avoidPts.push(tileCenter3D(bc.gx, bc.gy));
     }
     avoidPts.push(tileCenter3D(layout.meetingRoom.door.approachX, layout.meetingRoom.door.approachY));
+    if (layout.bedroom?.door) {
+      avoidPts.push(tileCenter3D(layout.bedroom.door.approachX, layout.bedroom.door.approachY));
+      if (layout.bedroom.door.side === "west" && (layout.bedroom.door.width || 1) >= 2) {
+        avoidPts.push(tileCenter3D(layout.bedroom.door.approachX, layout.bedroom.door.approachY + 1));
+      }
+    }
     avoidPts.push(tileCenter3D(layout.decor.floorLamp.gx, layout.decor.floorLamp.gy));
     const candidates = [
       { gx: 1, gy: 21 },
@@ -6007,6 +6668,12 @@ function buildOfficeRoom(layout, ctxAssets) {
       const insideMr = c.gx >= layout.meetingRoom.gx - 0.5 && c.gx <= layout.meetingRoom.gx + layout.meetingRoom.gw + 0.5
         && c.gy >= layout.meetingRoom.gy - 0.5 && c.gy <= layout.meetingRoom.gy + layout.meetingRoom.gh + 0.5;
       if (insideMr) continue;
+      if (layout.bedroom) {
+        const bd = layout.bedroom;
+        const insideBd = c.gx >= bd.gx - 0.8 && c.gx <= bd.gx + bd.gw + 0.8
+          && c.gy >= bd.gy - 0.8 && c.gy <= bd.gy + bd.gh + 0.8;
+        if (insideBd) continue;
+      }
       let clear = true;
       for (const ap of avoidPts) {
         if (Math.hypot(pt.x - ap.x, pt.z - ap.z) < 0.88) { clear = false; break; }
@@ -6075,6 +6742,7 @@ function buildOfficeRoom(layout, ctxAssets) {
     trophies: "#eab308",
     desks: "#0284c7",
     lounge: "#16a34a",
+    bedroom: "#8b6fa8",
   };
   const sharedHitMat = bag.mat(new THREE.MeshBasicMaterial({ visible: false }));
   const sharedRingGeo = bag.geo(new THREE.RingGeometry(0.92, 1.0, 40));
@@ -6117,6 +6785,8 @@ function buildOfficeRoom(layout, ctxAssets) {
     MAT,
     practicalLights,
     workstations,
+    bedroomBeds,
+    bedDuvetInst,
     dynChairs,
     monitorAtlas,
     monitorScreenMat,
@@ -6215,6 +6885,7 @@ export function createOfficeEngine3D(container, options = {}) {
   let prevSunShadowInt = Number.NaN;
   let prevSunShadowLit = true;
   let prevActorShadowCount = -1;
+  let prevBedDuvetMask = 0;
   function markShadowMapDirty() {
     shadowMapDirty = true;
     shadowIdleAccum = 0;
@@ -6236,20 +6907,20 @@ export function createOfficeEngine3D(container, options = {}) {
   roomEnv.dispose();
   pmremGenerator.dispose();
 
-  const DEFAULT_OVERVIEW_DIST = 23.66;
+  const DEFAULT_OVERVIEW_DIST = 28.40;
   const camera = new THREE.PerspectiveCamera(31, 16 / 9, 0.25, 220);
-  camera.position.set(13.66, 13.06, 15.05);
+  camera.position.set(18.70, 15.28, 17.29);
 
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
   controls.dampingFactor = 0.068;
-  controls.target.set(0.50, 0.68, -0.22);
+  controls.target.set(2.90, 0.42, -1.04);
   controls.minPolarAngle = 0.34;
   controls.maxPolarAngle = 1.18;
   controls.minAzimuthAngle = -0.18;
   controls.maxAzimuthAngle = Math.PI * 0.48;
   controls.minDistance = 6.5;
-  controls.maxDistance = 38.0;
+  controls.maxDistance = 44.0;
   controls.panSpeed = 0.72;
   controls.rotateSpeed = 0.68;
   controls.update();
@@ -6439,12 +7110,12 @@ export function createOfficeEngine3D(container, options = {}) {
   sunLight.position.set(-14, 16, -6);
   sunLight.castShadow = true;
   sunLight.shadow.mapSize.set(1024, 1024);
-  sunLight.shadow.camera.left = -11.5;
-  sunLight.shadow.camera.right = 11.5;
-  sunLight.shadow.camera.top = 8.5;
+  sunLight.shadow.camera.left = -13.5;
+  sunLight.shadow.camera.right = 15.0;
+  sunLight.shadow.camera.top = 12.2;
   sunLight.shadow.camera.bottom = -8.5;
   sunLight.shadow.camera.near = 2;
-  sunLight.shadow.camera.far = 42;
+  sunLight.shadow.camera.far = 44;
   sunLight.shadow.bias = -0.0005;
   sunLight.shadow.normalBias = 0.032;
   scene.add(sunLight);
@@ -6670,6 +7341,7 @@ export function createOfficeEngine3D(container, options = {}) {
     townHour: 10.5,
     townDay: 1,
     dayPhase: "day",
+    scheduledRest: "none",
     dayCycleMs: DAY_CYCLE_DEFAULT_MS,
     weather: "sparkle_sun",
     vividness: "vivid",
@@ -6807,16 +7479,27 @@ export function createOfficeEngine3D(container, options = {}) {
   function computePresetPose(presetId) {
     const key = presetId === "pantry" ? "coffee" : presetId;
     if (key === "overview" || !currentLayout.cameraPresets?.[key]) {
+      const hasEastAnnex = Boolean(currentLayout.bedroom?.isAnnex && currentLayout.bedroom?.wingSide === "east");
       if (stripMode) {
-        return {
-          pos: new THREE.Vector3(0.0, 10.6, 16.4),
-          target: new THREE.Vector3(0.0, 0.82, 0.1),
-        };
+        return hasEastAnnex
+          ? {
+              pos: new THREE.Vector3(0.90, 11.4, 18.2),
+              target: new THREE.Vector3(0.90, 0.72, -0.25),
+            }
+          : {
+              pos: new THREE.Vector3(0.0, 10.6, 16.4),
+              target: new THREE.Vector3(0.0, 0.82, 0.1),
+            };
       }
-      return {
-        pos: new THREE.Vector3(13.66, 13.06, 15.05),
-        target: new THREE.Vector3(0.50, 0.68, -0.22),
-      };
+      return hasEastAnnex
+        ? {
+            pos: new THREE.Vector3(18.70, 15.28, 17.29),
+            target: new THREE.Vector3(2.90, 0.42, -1.04),
+          }
+        : {
+            pos: new THREE.Vector3(13.66, 13.06, 15.05),
+            target: new THREE.Vector3(0.50, 0.68, -0.22),
+          };
     }
     const preset = currentLayout.cameraPresets[key];
     const c3 = floorGridTo3D(preset.gx, preset.gy);
@@ -6910,6 +7593,7 @@ export function createOfficeEngine3D(container, options = {}) {
     lastDeskBulbHash = -1;
     lastDeskConeOp = -1;
     lastDeskPoolOp = -1;
+    prevBedDuvetMask = -1;
     room = buildOfficeRoom(nextLayout, {
       contactShadowTex,
       warmGlowTex,
@@ -6943,9 +7627,12 @@ export function createOfficeEngine3D(container, options = {}) {
 
     // Relocate all active actors smoothly onto valid slots in the new layout
     for (const actor of actors.values()) {
+      if (actor.isLyingInBed) standActorUpFromBed(actor, false);
+      const prefSlot = actor.kind === "employee" && actor.bedId ? `bedroom_${actor.bedId}` : actor.slotId;
+      const safeZone = actor.kind === "resident" && actor.zone === "bedroom" ? "plaza" : actor.zone;
       const rec = anchors.reserve(actor.id, {
-        zone: actor.zone,
-        preferredSlotId: actor.slotId,
+        zone: safeZone,
+        preferredSlotId: prefSlot,
         activity: actor.activity,
         allowResidentSlot: actor.kind === "resident",
       });
@@ -6963,6 +7650,17 @@ export function createOfficeEngine3D(container, options = {}) {
       const p3 = worldPxTo3D(actor.wx, actor.wy, currentLayout.tileSize);
       actor.rig.root.position.set(p3.x, 0, p3.z);
       actor.rig.root.rotation.y = actor.yaw;
+      if (isScheduledResting(actor)) {
+        const bed = getAssignedBed(actor);
+        if (bed) {
+          actor.isLyingInBed = true;
+          actor.lyingBedId = bed.id;
+          actor.lieBlend = 1.0;
+          actor.yaw = bed.yaw;
+          actor.rig.root.position.set(bed.bodyX, 0, bed.bodyZ);
+          actor.rig.root.rotation.y = bed.yaw;
+        }
+      }
       syncActorDeskOccupancy(actor);
     }
     refreshWhiteboardStars();
@@ -7090,6 +7788,53 @@ export function createOfficeEngine3D(container, options = {}) {
     };
   }
 
+  function normalizeRestState(v) {
+    return v === "nap" || v === "sleep" ? v : "none";
+  }
+
+  function isScheduledResting(actor) {
+    if (!actor || actor.kind !== "employee" || actor.sleeping) return false;
+    return actor.restState === "nap" || actor.restState === "sleep" || actor.activity === "nap" || actor.activity === "sleep";
+  }
+
+  function getAssignedBed(actor) {
+    if (!actor || actor.kind !== "employee" || actor.sleeping || !actor.bedId || !room?.bedroomBeds) return null;
+    return room.bedroomBeds.get(actor.bedId) || null;
+  }
+
+  function standActorUpFromBed(actor, triggerBounce = true) {
+    if (!actor || !actor.isLyingInBed) return;
+    const prevBed = actor.lyingBedId && room?.bedroomBeds ? room.bedroomBeds.get(actor.lyingBedId) : null;
+    if (prevBed) {
+      const slotObj = currentLayout.slots?.[`bedroom_${prevBed.id}`];
+      if (slotObj && Number.isFinite(slotObj.x) && Number.isFinite(slotObj.y)) {
+        actor.wx = slotObj.x;
+        actor.wy = slotObj.y;
+      } else {
+        const ts = currentLayout.tileSize || 16;
+        actor.wx = (prevBed.approachX + 0.5) * ts;
+        actor.wy = (prevBed.approachY + 0.5) * ts;
+      }
+      actor.rig.root.position.set(prevBed.approachWorldX, 0, prevBed.approachWorldZ);
+    }
+    const r = actor.rig;
+    r.pelvis.rotation.set(0, 0, 0);
+    r.pelvis.position.set(0, 0.52, 0);
+    r.pelvis.scale.set(1, 1, 1);
+    r.torso.rotation.set(0, 0, 0);
+    r.torso.scale.set(1, 1, 1);
+    r.head.rotation.set(0, 0, 0);
+    r.legL.visible = true;
+    r.legR.visible = true;
+    actor.isLyingInBed = false;
+    actor.lyingBedId = null;
+    actor.lieBlend = 0;
+    if (triggerBounce && !reducedMotion) {
+      actor.wakeBounceUntilSec = elapsedSec + 0.58;
+    }
+    markShadowMapDirty();
+  }
+
   function createOrUpdateActor(id, data, kind = "employee", nowMs = performance.now()) {
     let actor = actors.get(id);
     const isNew = !actor;
@@ -7097,10 +7842,17 @@ export function createOfficeEngine3D(container, options = {}) {
 
     if (!actor) {
       const seed = hashStr(id);
-      const startZone = data.zone || data.homeZone || "plaza";
+      const isManualSleep = Boolean(data.sleeping);
+      const initRestState = kind === "employee" && !isManualSleep ? normalizeRestState(data.restState) : "none";
+      const initBedId = kind === "employee" && !isManualSleep && typeof data.bedId === "string" && data.bedId ? data.bedId : null;
+      const initWakeUntil = kind === "employee" && Number.isFinite(data.wakeOverrideUntil) ? data.wakeOverrideUntil : null;
+      const rawZone = data.zone || data.homeZone || "plaza";
+      const startZone = kind === "resident" && rawZone === "bedroom" ? "plaza" : rawZone;
+      const rawPrefSlot = data.slotId || (initBedId ? `bedroom_${initBedId}` : null) || data.homeSlotId || null;
+      const prefSlot = kind === "resident" && typeof rawPrefSlot === "string" && rawPrefSlot.startsWith("bedroom_bed_") ? null : rawPrefSlot;
       const rec = anchors.reserve(id, {
         zone: startZone,
-        preferredSlotId: data.slotId || data.homeSlotId || null,
+        preferredSlotId: prefSlot,
         activity: data.activity || data.defaultActivity || "idle",
         allowResidentSlot: kind === "resident",
       });
@@ -7128,7 +7880,14 @@ export function createOfficeEngine3D(container, options = {}) {
         activity: data.activity || data.defaultActivity || "idle",
         priority: data.priority || "autonomous",
         stateVersion: Number(data.stateVersion) || 0,
-        sleeping: Boolean(data.sleeping),
+        sleeping: isManualSleep,
+        restState: initRestState,
+        bedId: initBedId,
+        wakeOverrideUntil: initWakeUntil,
+        isLyingInBed: false,
+        lyingBedId: null,
+        lieBlend: 0,
+        wakeBounceUntilSec: 0,
         moodWeather: data.moodWeather || "sun",
         task: data.task || null,
         reverseQuest: data.reverseQuest || null,
@@ -7155,6 +7914,26 @@ export function createOfficeEngine3D(container, options = {}) {
       const p3 = worldPxTo3D(draft.wx, draft.wy, currentLayout.tileSize);
       draft.rig.root.position.set(p3.x, 0, p3.z);
       draft.rig.root.rotation.y = draft.yaw;
+      // If page loads while employee is already scheduled to rest in an assigned bed, start tucked in cozily!
+      if (isScheduledResting(draft)) {
+        const bed = getAssignedBed(draft);
+        if (bed) {
+          draft.isLyingInBed = true;
+          draft.lyingBedId = bed.id;
+          draft.lieBlend = 1.0;
+          draft.yaw = bed.yaw;
+          draft.rig.root.position.set(bed.bodyX, 0, bed.bodyZ);
+          draft.rig.root.rotation.y = bed.yaw;
+          draft.rig.pelvis.rotation.x = -Math.PI * 0.5;
+          draft.rig.pelvis.position.y = 0.415;
+          draft.rig.pelvis.scale.set(0.84, 0.84, 0.84);
+          draft.rig.head.rotation.set(0.22, 0, bed.dirSign * -0.13);
+          draft.rig.legL.visible = false;
+          draft.rig.legR.visible = false;
+          draft.rig.eyesGroup.scale.y = 0.10;
+          markShadowMapDirty();
+        }
+      }
       actorsGroup.add(draft.rig.root);
       actors.set(id, draft);
       syncActorDeskOccupancy(draft);
@@ -7181,9 +7960,36 @@ export function createOfficeEngine3D(container, options = {}) {
         actorsGroup.add(actor.rig.root);
       }
     }
+    const prevBedId = actor.bedId;
+    const wasLying = actor.isLyingInBed;
     if (data.ownerId !== undefined) actor.ownerId = data.ownerId;
     if (data.mine !== undefined) actor.mine = Boolean(data.mine);
     if (data.sleeping !== undefined) actor.sleeping = Boolean(data.sleeping);
+    if (actor.kind === "employee") {
+      if (actor.sleeping) {
+        actor.restState = "none";
+        actor.bedId = null;
+      } else {
+        if (data.restState !== undefined) {
+          actor.restState = normalizeRestState(data.restState);
+        }
+        if (data.bedId === null || data.bedId === "") {
+          actor.bedId = null;
+        } else if (typeof data.bedId === "string") {
+          actor.bedId = data.bedId;
+        } else if (data.restState === "none") {
+          actor.bedId = null;
+        }
+      }
+      if (data.wakeOverrideUntil === null) {
+        actor.wakeOverrideUntil = null;
+      } else if (Number.isFinite(data.wakeOverrideUntil)) {
+        actor.wakeOverrideUntil = data.wakeOverrideUntil;
+      }
+    } else {
+      actor.restState = "none";
+      actor.bedId = null;
+    }
     if (data.moodWeather !== undefined) actor.moodWeather = data.moodWeather;
     if (data.task !== undefined) actor.task = data.task;
     if (data.reverseQuest !== undefined) actor.reverseQuest = data.reverseQuest;
@@ -7191,15 +7997,29 @@ export function createOfficeEngine3D(container, options = {}) {
     if (Number.isFinite(data.stateVersion)) actor.stateVersion = Math.max(actor.stateVersion, data.stateVersion);
 
     const nextActivity = data.activity || actor.activity;
-    const nextZone = data.zone || actor.zone;
-    const nextSlotId = data.slotId || null;
+    const rawNextZone = data.zone || actor.zone;
+    const nextZone = actor.kind === "resident" && rawNextZone === "bedroom" ? "plaza" : rawNextZone;
+    const rawNextSlot = data.slotId || (actor.bedId ? `bedroom_${actor.bedId}` : null);
+    const nextSlotId = actor.kind === "resident" && typeof rawNextSlot === "string" && rawNextSlot.startsWith("bedroom_bed_") ? null : rawNextSlot;
     actor.priority = data.priority || actor.priority;
     actor.urgent = isRealTaskUrgent({ ...data, activity: nextActivity, priority: actor.priority }, actor.task, actor.priority);
+
+    const stillRestingOnSameBed =
+      actor.kind === "employee" &&
+      !actor.sleeping &&
+      Boolean(actor.bedId) &&
+      actor.bedId === actor.lyingBedId &&
+      (actor.restState === "nap" || actor.restState === "sleep" || nextActivity === "nap" || nextActivity === "sleep");
+    if (wasLying && !stillRestingOnSameBed) {
+      standActorUpFromBed(actor, true);
+    }
 
     const needsMove =
       !isNew &&
       (nextZone !== actor.zone ||
         (nextSlotId && nextSlotId !== actor.slotId) ||
+        (actor.bedId && actor.bedId !== prevBedId) ||
+        (wasLying && !stillRestingOnSameBed && nextZone !== "bedroom") ||
         (nextActivity === "sleeping_mode" && !actor.reservation?.indoor) ||
         (nextActivity !== actor.activity && (nextActivity === "alert_help" || nextActivity === "carry_depart")));
 
@@ -7218,11 +8038,15 @@ export function createOfficeEngine3D(container, options = {}) {
 
   function commandActorToZone(actor, zone, opts = {}) {
     if (!actor) return;
+    if (actor.isLyingInBed) standActorUpFromBed(actor, true);
+    const safeZone = actor.kind === "resident" && zone === "bedroom" ? "plaza" : zone;
+    const rawPref = opts.preferredSlotId || null;
+    const safePref = actor.kind === "resident" && typeof rawPref === "string" && rawPref.startsWith("bedroom_bed_") ? null : rawPref;
     releaseActorDesk(actor);
     const curTile = pathfinder.worldToTile(actor.wx, actor.wy);
     const rec = anchors.reserve(actor.id, {
-      zone,
-      preferredSlotId: opts.preferredSlotId || null,
+      zone: safeZone,
+      preferredSlotId: safePref,
       activity: opts.activity || actor.activity,
       preferIndoor: opts.preferIndoor ?? opts.activity === "sleeping_mode",
       preferOutdoor: opts.preferOutdoor ?? false,
@@ -7512,6 +8336,9 @@ export function createOfficeEngine3D(container, options = {}) {
       if (Number.isFinite(t.townHour)) townState.townHour = t.townHour;
       if (Number.isFinite(t.townDay)) townState.townDay = t.townDay;
       townState.dayPhase = t.dayPhase || dayPhaseFromHour(townState.townHour);
+      if (t.scheduledRest === "nap" || t.scheduledRest === "sleep" || t.scheduledRest === "none") {
+        townState.scheduledRest = t.scheduledRest;
+      }
       if (Number.isFinite(t.dayCycleMs) && t.dayCycleMs > 1000) townState.dayCycleMs = t.dayCycleMs;
       if (t.weather) townState.weather = t.weather;
       if (t.vividness) townState.vividness = t.vividness;
@@ -8448,6 +9275,34 @@ export function createOfficeEngine3D(container, options = {}) {
       pl.trophyGlowMat.opacity = tgOp;
       pl.trophyGlowMesh.visible = tgOp > 0.008;
     }
+    // Warm opal bedside lamps inside `layout.bedroom` (emissive + gentle halo/pool, 0 extra PointLights, 0 whiteout!)
+    if (pl.bedLampShadeMat) {
+      let anyInBedroom = false;
+      for (const a of actors.values()) {
+        if (a.isLyingInBed || (a.zone === "bedroom" && isScheduledResting(a))) {
+          anyInBedroom = true;
+          break;
+        }
+      }
+      const restLampTarget =
+        townState.scheduledRest === "sleep" ? 0.88
+          : townState.scheduledRest === "nap" ? 0.56
+            : anyInBedroom ? 0.62
+              : 0.0;
+      const bedLampLvl = Math.max(restLampTarget, curLight.floorHalo * 0.92);
+      pl.bedLampShadeMat.emissiveIntensity = 0.16 + bedLampLvl * 1.38;
+      if (pl.bedLampHaloMat) {
+        const bhOp = Math.min(0.28, bedLampLvl * 0.30);
+        pl.bedLampHaloMat.opacity = bhOp;
+        const bhVis = bhOp > 0.005;
+        for (const sp of pl.bedLampHaloSprites) sp.visible = bhVis;
+      }
+      if (pl.bedLampPoolMat && pl.bedLampPoolInst) {
+        const bpOp = Math.min(0.20, bedLampLvl * 0.22);
+        pl.bedLampPoolMat.opacity = bpOp;
+        pl.bedLampPoolInst.visible = bpOp > 0.005;
+      }
+    }
   }
 
   // ============================================================================
@@ -8528,11 +9383,16 @@ export function createOfficeEngine3D(container, options = {}) {
         const a = actors.get(pick.pickId);
         if (a) {
           title = a.name;
+          const restBed = a.bedId && room?.bedroomBeds ? room.bedroomBeds.get(a.bedId) : null;
           subtitle = a.task?.title
             ? `· ${a.task.title}`
-            : a.title
-              ? `· ${a.title}`
-              : `· ${currentLayout.zones?.[a.zone]?.label || "工作室"}`;
+            : isScheduledResting(a)
+              ? restBed
+                ? `· ${a.restState === "nap" || a.activity === "nap" ? "午休小憩" : "正在安睡"}（${restBed.label}）`
+                : `· ${a.restState === "nap" || a.activity === "nap" ? "午休小憩" : "正在小憩"}`
+              : a.title
+                ? `· ${a.title}`
+                : `· ${currentLayout.zones?.[a.zone]?.label || "工作室"}`;
           color = a.hex;
           hoverPayload = {
             kind: pick.pickType,
@@ -9029,6 +9889,12 @@ export function createOfficeEngine3D(container, options = {}) {
     const damp8 = Math.min(1, dt * 8);
     let shadowIdx = 0;
     let actorShadowsDirty = false;
+    if (room?.bedroomBeds) {
+      for (const bed of room.bedroomBeds.values()) {
+        bed.occupiedBy = null;
+        bed.breath = 0;
+      }
+    }
 
     for (const a of actors.values()) {
       const r = a.rig;
@@ -9049,10 +9915,13 @@ export function createOfficeEngine3D(container, options = {}) {
         r.hoverRing.visible = r.hoverRingMat.opacity > 0.005;
       }
 
-      // Natural periodic eye blink (every ~3.4s) & closed eyes when sleeping/napping
-      const sleepy = a.sleeping || a.activity === "sleeping_mode" || a.activity === "nap";
+      // Natural periodic eye blink (every ~3.4s) & closed calm eyelids when sleeping/napping
+      const resting = isScheduledResting(a);
+      const assignedBed = resting ? getAssignedBed(a) : null;
+      const canClaimBed = Boolean(assignedBed) && !a.moving && (!assignedBed.occupiedBy || assignedBed.occupiedBy === a.id);
+      const sleepy = a.sleeping || a.activity === "sleeping_mode" || resting;
       if (sleepy) {
-        r.eyesGroup.scale.y = 0.14;
+        r.eyesGroup.scale.y = canClaimBed ? 0.10 : 0.14;
       } else {
         const bp = (elapsedSec + a.blinkPhase) % 3.45;
         const blink = bp > 1.60 && bp < 1.73 ? 1 - 0.88 * Math.sin(((bp - 1.60) / 0.13) * Math.PI) : 1;
@@ -9154,8 +10023,58 @@ export function createOfficeEngine3D(container, options = {}) {
         r.armR.rotation.z = -0.06;
         r.torso.rotation.x += ((a.running ? 0.14 : 0.06) - r.torso.rotation.x) * damp10;
         r.head.rotation.y += (0 - r.head.rotation.y) * damp8;
+        r.head.rotation.z += (0 - r.head.rotation.z) * damp8;
         anyActorDynamic = true;
+      } else if (canClaimBed && assignedBed) {
+        // Horizontal tucked-in sleeping/napping pose aligned with bed pillow & facing!
+        if (!a.isLyingInBed || a.lyingBedId !== assignedBed.id) {
+          a.isLyingInBed = true;
+          a.lyingBedId = assignedBed.id;
+          markShadowMapDirty();
+        }
+        a.lieBlend = reducedMotion ? 1.0 : Math.min(1.0, a.lieBlend + dt * 5.2);
+        const lb = a.lieBlend;
+        const easeLb = lb * lb * (3 - 2 * lb);
+        if (lb < 0.999) {
+          anyActorDynamic = true;
+        } else if (!reducedMotion) {
+          hasIdleShadowMotion = true;
+        }
+        r.root.position.x = lerp(r.root.position.x, assignedBed.bodyX, reducedMotion ? 1 : Math.min(1, dt * 11));
+        r.root.position.z = lerp(r.root.position.z, assignedBed.bodyZ, reducedMotion ? 1 : Math.min(1, dt * 11));
+        a.yaw += shortestAngleDelta(a.yaw, assignedBed.yaw) * (reducedMotion ? 1 : Math.min(1, dt * 12));
+
+        const sBreath = reducedMotion ? 0 : Math.sin(elapsedSec * 1.35 + a.animPhase);
+        r.pelvis.rotation.x = -Math.PI * 0.5 * easeLb;
+        r.pelvis.position.y = lerp(0.52, 0.415 + sBreath * 0.008, easeLb);
+        const sc = lerp(1.0, 0.84, easeLb);
+        r.pelvis.scale.set(sc, sc, sc);
+        r.torso.rotation.x = 0;
+        r.torso.scale.y = 1 + sBreath * 0.018;
+        r.head.rotation.x = 0.22 * easeLb;
+        r.head.rotation.y = 0;
+        r.head.rotation.z = assignedBed.dirSign * -0.13 * easeLb;
+        r.armL.rotation.x = 0.06;
+        r.armR.rotation.x = 0.06;
+        r.armL.rotation.z = 0.10;
+        r.armR.rotation.z = -0.10;
+        r.legL.rotation.x = 0;
+        r.legR.rotation.x = 0;
+        const hideLegs = lb > 0.55;
+        if (r.legL.visible === hideLegs) {
+          r.legL.visible = !hideLegs;
+          r.legR.visible = !hideLegs;
+        }
+        assignedBed.occupiedBy = a.id;
+        assignedBed.breath = sBreath;
       } else {
+        if (a.isLyingInBed) standActorUpFromBed(a, true);
+        if (r.pelvis.rotation.x !== 0) r.pelvis.rotation.x = 0;
+        if (r.pelvis.scale.x !== 1) r.pelvis.scale.set(1, 1, 1);
+        if (!r.legL.visible) {
+          r.legL.visible = true;
+          r.legR.visible = true;
+        }
         let targetYaw = facingToYaw(a.dir);
         if (a.activity === "talking_to_player") {
           targetYaw = Math.atan2(camera.position.x - r.root.position.x, camera.position.z - r.root.position.z);
@@ -9170,12 +10089,18 @@ export function createOfficeEngine3D(container, options = {}) {
           Boolean(a.reservation?.seated) ||
           a.activity === "work_desk" ||
           a.activity === "sit_coffee" ||
-          a.activity === "nap";
-        const breath = reducedMotion ? 0 : Math.sin(elapsedSec * 2.1 + a.animPhase);
+          a.activity === "nap" ||
+          (resting && !assignedBed);
+        const breathFreq = sleepy ? 1.35 : 2.1;
+        const breath = reducedMotion ? 0 : Math.sin(elapsedSec * breathFreq + a.animPhase);
+        const waking = !reducedMotion && elapsedSec < a.wakeBounceUntilSec;
+        const wakeT = waking ? 1.0 - (a.wakeBounceUntilSec - elapsedSec) / 0.58 : 0;
+        const wakeHop = waking ? Math.sin(clamp(wakeT, 0, 1) * Math.PI) * 0.085 : 0;
         const pelvisY = isSeated ? 0.45 : 0.52;
-        const targetPelvisY = pelvisY + breath * 0.008;
+        const targetPelvisY = pelvisY + breath * 0.008 + wakeHop;
         const targetLegX = isSeated ? -1.36 : 0;
         if (
+          waking ||
           Math.abs(yawDelta) > 0.006 ||
           Math.abs(targetPelvisY - r.pelvis.position.y) > 0.008 ||
           Math.abs(targetLegX - r.legL.rotation.x) > 0.015 ||
@@ -9200,6 +10125,17 @@ export function createOfficeEngine3D(container, options = {}) {
           r.armR.rotation.z += (-0.28 - r.armR.rotation.z) * damp8;
           r.torso.rotation.x += (0 - r.torso.rotation.x) * damp8;
           r.head.rotation.y += (wave * 0.16 - r.head.rotation.y) * damp8;
+          r.head.rotation.z += (0 - r.head.rotation.z) * damp8;
+        } else if (waking && wakeT < 0.72) {
+          // Cute brief wake-up stretch before returning to work/coffee!
+          const stretch = Math.sin((wakeT / 0.72) * Math.PI);
+          r.armL.rotation.x += (-1.55 * stretch - r.armL.rotation.x) * damp10;
+          r.armR.rotation.x += (-1.55 * stretch - r.armR.rotation.x) * damp10;
+          r.armL.rotation.z += (0.42 * stretch - r.armL.rotation.z) * damp10;
+          r.armR.rotation.z += (-0.42 * stretch - r.armR.rotation.z) * damp10;
+          r.torso.rotation.x += (-0.08 * stretch - r.torso.rotation.x) * damp10;
+          r.head.rotation.x += (-0.10 * stretch - r.head.rotation.x) * damp10;
+          r.head.rotation.z += (0 - r.head.rotation.z) * damp10;
         } else if (a.activity === "cheer_deliver") {
           const hop = reducedMotion ? 0 : Math.abs(Math.sin(elapsedSec * 9.5 + a.animPhase));
           r.pelvis.position.y += hop * 0.08;
@@ -9208,14 +10144,19 @@ export function createOfficeEngine3D(container, options = {}) {
           r.armL.rotation.z += (0.22 - r.armL.rotation.z) * damp8;
           r.armR.rotation.z += (-0.22 - r.armR.rotation.z) * damp8;
           r.torso.rotation.x += (-0.06 - r.torso.rotation.x) * damp8;
+          r.head.rotation.z += (0 - r.head.rotation.z) * damp8;
         } else if (sleepy) {
-          r.armL.rotation.x += (-0.18 - r.armL.rotation.x) * damp8;
-          r.armR.rotation.x += (-0.18 - r.armR.rotation.x) * damp8;
+          // Cozy seated dozing / nodding-off pose (overflow sofa/pouf nap or manual hibernation)
+          const nod = reducedMotion ? 0 : Math.sin(elapsedSec * 1.15 + a.animPhase);
+          const tilt = reducedMotion ? 0.06 : Math.sin(elapsedSec * 0.72 + a.animPhase) * 0.09 + 0.04;
+          r.armL.rotation.x += (-0.24 - r.armL.rotation.x) * damp8;
+          r.armR.rotation.x += (-0.24 - r.armR.rotation.x) * damp8;
           r.armL.rotation.z += (0.08 - r.armL.rotation.z) * damp8;
           r.armR.rotation.z += (-0.08 - r.armR.rotation.z) * damp8;
-          r.torso.rotation.x += (0.14 - r.torso.rotation.x) * damp8;
-          r.head.rotation.x += (0.26 - r.head.rotation.x) * damp8;
-          r.head.rotation.y += (0.12 - r.head.rotation.y) * damp8;
+          r.torso.rotation.x += (0.15 + nod * 0.025 - r.torso.rotation.x) * damp8;
+          r.head.rotation.x += (0.29 + nod * 0.09 - r.head.rotation.x) * damp8;
+          r.head.rotation.y += (0.09 - r.head.rotation.y) * damp8;
+          r.head.rotation.z += (tilt - r.head.rotation.z) * damp8;
         } else if (a.activity === "work_desk") {
           const t1 = reducedMotion ? 0 : Math.sin(elapsedSec * 13 + a.animPhase) * 0.14;
           const t2 = reducedMotion ? 0 : Math.cos(elapsedSec * 14.5 + a.animPhase) * 0.14;
@@ -9226,6 +10167,7 @@ export function createOfficeEngine3D(container, options = {}) {
           r.torso.rotation.x += (0.09 - r.torso.rotation.x) * damp8;
           r.head.rotation.x += (0.08 - r.head.rotation.x) * damp8;
           r.head.rotation.y += (Math.sin(elapsedSec * 0.85 + a.animPhase) * 0.14 - r.head.rotation.y) * damp8;
+          r.head.rotation.z += (0 - r.head.rotation.z) * damp8;
         } else if (a.activity === "read_memory") {
           const draw = reducedMotion ? 0 : Math.sin(elapsedSec * 4.8 + a.animPhase) * 0.22;
           r.armR.rotation.x += (-1.32 + draw - r.armR.rotation.x) * damp10;
@@ -9233,31 +10175,40 @@ export function createOfficeEngine3D(container, options = {}) {
           r.armL.rotation.x += (-0.22 - r.armL.rotation.x) * damp8;
           r.torso.rotation.x += (0.03 - r.torso.rotation.x) * damp8;
           r.head.rotation.x += (0 - r.head.rotation.x) * damp8;
+          r.head.rotation.z += (0 - r.head.rotation.z) * damp8;
         } else {
-          // Warm conversational / idle pose with subtle head-glance!
+          // Warm conversational / idle pose with subtle head-glance (quieter late-night cadence for resident NPCs!)
           const talking = bubblesByActor.has(a.id);
-          const gest = reducedMotion ? 0 : (talking ? Math.sin(elapsedSec * 6.4 + a.animPhase) * 0.24 : breath * 0.04);
+          const quietRes = a.kind === "resident" && (townState.townHour >= 22.5 || townState.townHour < 7.5);
+          const gest = reducedMotion ? 0 : (talking ? Math.sin(elapsedSec * 6.4 + a.animPhase) * 0.24 : breath * (quietRes ? 0.02 : 0.04));
           r.armL.rotation.x += ((talking ? -0.54 : -0.14) + gest - r.armL.rotation.x) * damp10;
           r.armR.rotation.x += ((showMug ? -0.78 : (talking ? -0.48 : -0.14)) - gest * 0.6 - r.armR.rotation.x) * damp10;
           r.armL.rotation.z += (0.10 - r.armL.rotation.z) * damp8;
           r.armR.rotation.z += (-0.10 - r.armR.rotation.z) * damp8;
-          r.torso.rotation.x += (0.02 - r.torso.rotation.x) * damp8;
-          r.head.rotation.x += (0 - r.head.rotation.x) * damp8;
-          const glance = reducedMotion ? 0 : (talking ? Math.sin(elapsedSec * 4.0 + a.animPhase) * 0.16 : Math.sin(elapsedSec * 0.65 + a.animPhase) * 0.22);
+          r.torso.rotation.x += ((quietRes ? 0.05 : 0.02) - r.torso.rotation.x) * damp8;
+          r.head.rotation.x += ((quietRes ? 0.08 : 0) - r.head.rotation.x) * damp8;
+          const glance = reducedMotion ? 0 : (talking ? Math.sin(elapsedSec * 4.0 + a.animPhase) * 0.16 : Math.sin(elapsedSec * (quietRes ? 0.35 : 0.65) + a.animPhase) * (quietRes ? 0.10 : 0.22));
           r.head.rotation.y += (glance - r.head.rotation.y) * Math.min(1, dt * 5);
+          r.head.rotation.z += (0 - r.head.rotation.z) * damp8;
         }
       }
       r.root.rotation.y = a.yaw;
 
-      // 3D -> 2D Viewport Projection for Bubbles, Real-Task [!] & Offscreen [!] Arrows (GPU translate3d, >=0.25px dirty skip!)
-      _projVec.set(r.root.position.x, 1.78, r.root.position.z).project(camera);
+      // 3D -> 2D Viewport Projection for Bubbles, Real-Task [!], Zzz & Offscreen [!] Arrows (GPU translate3d, >=0.25px dirty skip!)
+      if (a.isLyingInBed && assignedBed) {
+        _projVec.set(assignedBed.pillowX, 0.90, assignedBed.bedCz).project(camera);
+      } else {
+        _projVec.set(r.root.position.x, 1.78, r.root.position.z).project(camera);
+      }
       const behind = _projVec.z > 1;
       const sx = (_projVec.x * 0.5 + 0.5) * viewportW;
       const sy = (-_projVec.y * 0.5 + 0.5) * viewportH;
       const inView = !behind && sx > 14 && sx < viewportW - 14 && sy > 36 && sy < viewportH - 16;
 
-      // Priority status badge: 1) REAL-TASK-ONLY red [!], 2) reverseQuest `💡` (no side-quest golden `?`!)
+      // Priority status badge: 1) REAL-TASK-ONLY red [!], 2) reverseQuest `💡`, 3) muted `Zzz` when resting/sleeping
       const hasIdea = !a.urgent && Boolean(a.reverseQuest);
+      const activeBubble = bubblesByActor.get(a.id);
+      const showZzz = !a.urgent && !hasIdea && !activeBubble && sleepy && !a.moving;
       const dom = a.dom;
       const badgeEl = dom.badgeEl;
       const edgeEl = dom.edgeEl;
@@ -9354,6 +10305,26 @@ export function createOfficeEngine3D(container, options = {}) {
           dom.badgeY = by;
           badgeEl.style.transform = `translate3d(${sx.toFixed(1)}px,${by.toFixed(1)}px,0) translate(-50%,-100%)`;
         }
+      } else if (showZzz && inView) {
+        if (dom.edgeVisible) {
+          dom.edgeVisible = false;
+          edgeEl.style.display = "none";
+        }
+        if (badgeEl.dataset.mode !== "zzz") {
+          badgeEl.dataset.mode = "zzz";
+          badgeEl.className = "vega-o3d-badge kind-zzz";
+          badgeEl.textContent = "Zzz";
+        }
+        if (!dom.badgeVisible) {
+          dom.badgeVisible = true;
+          badgeEl.style.display = "inline-flex";
+        }
+        const by = sy - 6;
+        if (!(Math.abs(sx - dom.badgeX) < 0.25 && Math.abs(by - dom.badgeY) < 0.25)) {
+          dom.badgeX = sx;
+          dom.badgeY = by;
+          badgeEl.style.transform = `translate3d(${sx.toFixed(1)}px,${by.toFixed(1)}px,0) translate(-50%,-100%)`;
+        }
       } else {
         if (dom.badgeVisible) {
           dom.badgeVisible = false;
@@ -9365,7 +10336,6 @@ export function createOfficeEngine3D(container, options = {}) {
         }
       }
 
-      const activeBubble = bubblesByActor.get(a.id);
       if (activeBubble && inView) {
         if (!dom.bubbleVisible) {
           dom.bubbleVisible = true;
@@ -9389,7 +10359,7 @@ export function createOfficeEngine3D(container, options = {}) {
         dom.bubbleEl.style.visibility = "hidden";
       }
 
-      if (shadowIdx < MAX_ACTOR_SHADOWS) {
+      if (!a.isLyingInBed && shadowIdx < MAX_ACTOR_SHADOWS) {
         const sxw = r.root.position.x;
         const szw = r.root.position.z;
         if (!(Math.abs(sxw - prevShadowX[shadowIdx]) <= 1e-4 && Math.abs(szw - prevShadowZ[shadowIdx]) <= 1e-4)) {
@@ -9410,6 +10380,34 @@ export function createOfficeEngine3D(container, options = {}) {
     if (actorShadowsDirty || shadowIdx !== prevActorShadowCount) {
       prevActorShadowCount = shadowIdx;
       shadowMapDirty = true;
+    }
+
+    // Update raised tucked-in breathing duvet InstancedMesh (0 draw calls & 0 GPU uploads when all beds empty!)
+    if (room?.bedDuvetInst && room.bedroomBeds?.size > 0) {
+      let occMask = 0;
+      for (const bed of room.bedroomBeds.values()) {
+        if (bed.occupiedBy) occMask |= 1 << bed.idx;
+      }
+      const maskChanged = occMask !== prevBedDuvetMask;
+      if (maskChanged || (occMask !== 0 && !reducedMotion)) {
+        for (const bed of room.bedroomBeds.values()) {
+          if (bed.occupiedBy) {
+            _pos.set(bed.duvetX, 0.258, bed.bedCz);
+            _quat.identity();
+            _scale.set(1, 1 + bed.breath * 0.055, 1);
+            _m4.compose(_pos, _quat, _scale);
+            room.bedDuvetInst.setMatrixAt(bed.idx, _m4);
+          } else {
+            room.bedDuvetInst.setMatrixAt(bed.idx, _zeroMat);
+          }
+        }
+        room.bedDuvetInst.instanceMatrix.needsUpdate = true;
+        room.bedDuvetInst.visible = occMask !== 0;
+        if (maskChanged) {
+          prevBedDuvetMask = occMask;
+          shadowMapDirty = true;
+        }
+      }
     }
 
     // Pairwise screen-space anti-overlap for simultaneous multi-line speech bubbles
@@ -9660,8 +10658,11 @@ export function createOfficeEngine3D(container, options = {}) {
   const reducedMotionQuery = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
   function onReducedMotionChange(e) {
     reducedMotion = Boolean(e?.matches);
+    overlayEl.dataset.reducedMotion = reducedMotion ? "true" : "false";
     markShadowMapDirty();
   }
+  overlayEl.dataset.reducedMotion = reducedMotion ? "true" : "false";
+  overlayEl.dataset.paused = "false";
 
   let resizeObserver = null;
   if (typeof ResizeObserver !== "undefined") {
@@ -9847,7 +10848,10 @@ export function createOfficeEngine3D(container, options = {}) {
           _pointerNdc.y = -((guide.clientY - rect.top) / rect.height) * 2 + 1;
           _raycaster.setFromCamera(_pointerNdc, camera);
           if (_raycaster.ray.intersectPlane(_floorPlane, _floorHit)) {
-            toX = clamp(_floorHit.x, -FLOOR_HALF_W, FLOOR_HALF_W);
+            const annexMaxX = currentLayout.bedroom?.isAnnex && currentLayout.bedroom?.wingSide === "east"
+              ? FLOOR_HALF_W + (currentLayout.bedroom.outerRect?.gw ?? currentLayout.bedroom.gw ?? 9) * 0.5
+              : FLOOR_HALF_W;
+            toX = clamp(_floorHit.x, -FLOOR_HALF_W, annexMaxX);
             toZ = clamp(_floorHit.z, -FLOOR_HALF_D, FLOOR_HALF_D);
           }
         }
@@ -9884,6 +10888,7 @@ export function createOfficeEngine3D(container, options = {}) {
     resize,
     pause() {
       paused = true;
+      overlayEl.dataset.paused = "true";
       stopLoop();
       lastFrameMs = 0;
       townState.lastClockTickMs = 0;
@@ -9896,6 +10901,7 @@ export function createOfficeEngine3D(container, options = {}) {
     },
     resume() {
       paused = false;
+      overlayEl.dataset.paused = "false";
       lastFrameMs = 0;
       townState.lastClockTickMs = 0;
       monitorAccum = 0;

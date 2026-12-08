@@ -19,18 +19,23 @@ import type {
  * Strictly zero Node or DOM dependencies so backend, Vite frontend, and Node unit tests import identically.
  *
  * Canonical Normalized Logical Space:
- *   - `cols = 38`, `rows = 24`, `tileSize = 16` (608 × 384 logical pixel world)
- *   - Exterior North Curtain Wall / Vista occupies rows `0..4`, West/East walls `gx = 0, 37`, South plinth `gy = 22..23`
- *   - Walkable interior floor spans `gx ∈ [1, 36]` (36 tiles wide) × `gy ∈ [5, 21]` (17 tiles deep)
- *   - Direct 3D mapping: `gridToWorld3D(gx, gy)` → `x ∈ [-9.5, 9.5]`, `z ∈ [-6.0, 6.0]`
- *   - Centered 3D floor mapping: `floorGridTo3D(gx, gy)` → `x ∈ [-9.0, 9.0]`, `z ∈ [-5.1, 5.1]`
- *   - 2.5D isometric mapping: `floorGridToIso(gx, gy, isoCols, isoRows)` → `[0, isoCols] × [0, isoRows]`
+ *   - Main office footprint: `MAIN_OFFICE_COLS = 38` (`gx ∈ [0, 37]`, 608 × 384 px)
+ *   - Full expanded footprint with attached East-Wing Bedroom Annex: `OFFICE_COLS = 46`, `OFFICE_ROWS = 24`, `tileSize = 16` (736 × 384 logical pixel world)
+ *   - Main exterior North Curtain Wall / Vista occupies rows `0..4`, West wall `gx = 0`, shared East seam wall `gx = 37` (2-tile doorway at `gy = 8..9`), South plinth `gy = 22..23`
+ *   - Main walkable interior floor spans `gx ∈ [1, 36]` (36 tiles wide) × `gy ∈ [5, 21]` (17 tiles deep) — UNCHANGED from `d4b5784`
+ *   - East-Wing Bedroom Annex outer rect spans `gx ∈ [37, 45]` (`gw = 9`) × `gy ∈ [5, 12]` (`gh = 8`), interior walkable floor `gx ∈ [38, 44]` (`gw = 7`) × `gy ∈ [6, 11]` (`gh = 6`)
+ *   - All void tiles outside the main office & east-wing annex (`gx >= 37` with `gy < 5` or `gy > 12`) are solid (`walkableGrid = 1`, `zoneGrid = null`)
+ *   - Direct 3D mapping: `gridToWorld3D(gx, gy)` anchors main office `gx ∈ [0, 38]` → `x ∈ [-9.5, 9.5]`, `z ∈ [-6.0, 6.0]` and extrapolates linearly eastward (`gx = 46` → `x = 13.5`)
+ *   - Centered 3D floor mapping: `floorGridTo3D(gx, gy)` anchors main floor `gx ∈ [1, 37]` → `x ∈ [-9.0, 9.0]`, `z ∈ [-5.1, 5.1]` and extrapolates linearly eastward (`gx = 46` → `x = 13.5`)
+ *   - 2.5D isometric mapping: `floorGridToIso(gx, gy, isoCols, isoRows)` anchors main floor → `[0, isoCols] × [0, isoRows]` and extrapolates linearly eastward (`gx = 46` → `ix = 22.5`)
  */
 
-export const OFFICE_COLS = 38 as const;
+export const MAIN_OFFICE_COLS = 38 as const;
+export const OFFICE_COLS = 46 as const;
 export const OFFICE_ROWS = 24 as const;
 export const OFFICE_TILE_SIZE = 16 as const;
-export const OFFICE_PIXEL_WIDTH = OFFICE_COLS * OFFICE_TILE_SIZE; // 608
+export const MAIN_OFFICE_PIXEL_WIDTH = MAIN_OFFICE_COLS * OFFICE_TILE_SIZE; // 608
+export const OFFICE_PIXEL_WIDTH = OFFICE_COLS * OFFICE_TILE_SIZE; // 736
 export const OFFICE_PIXEL_HEIGHT = OFFICE_ROWS * OFFICE_TILE_SIZE; // 384
 
 export const OFFICE_FLOOR_BOUNDS = Object.freeze({
@@ -40,6 +45,22 @@ export const OFFICE_FLOOR_BOUNDS = Object.freeze({
   maxY: 21,
   width: 36,
   height: 17,
+} as const);
+
+/** Attached East-Wing Bedroom Annex bounds (flush with main east seam `gx = 37` and north wall line `gy = 5`). */
+export const OFFICE_ANNEX_BOUNDS = Object.freeze({
+  minX: 38,
+  maxX: 44,
+  minY: 6,
+  maxY: 11,
+  width: 7,
+  height: 6,
+  outerMinX: 37,
+  outerMaxX: 45,
+  outerMinY: 5,
+  outerMaxY: 12,
+  outerWidth: 9,
+  outerHeight: 8,
 } as const);
 
 export const OFFICE_ENGINE_STYLES = ["3d", "25d", "pixel"] as const;
@@ -74,12 +95,16 @@ export type OfficeArchetypeId = (typeof OFFICE_ARCHETYPE_IDS)[number];
 export const OFFICE_THEME_IDS = ["nordic", "kyoto", "loft", "coastal"] as const;
 export type OfficeThemeId = (typeof OFFICE_THEME_IDS)[number];
 
+export const OFFICE_BEDROOM_BED_COUNT = 4 as const;
+export const OFFICE_BEDROOM_BED_IDS = ["bed_1", "bed_2", "bed_3", "bed_4"] as const;
+export type OfficeBedroomBedId = (typeof OFFICE_BEDROOM_BED_IDS)[number];
+
 export type OfficeExteriorView = "city" | "bamboo" | "twilight_city" | "ocean";
 export type OfficeFacing = "up" | "down" | "left" | "right";
 export type OfficePlantKind = "monstera" | "fiddle" | "olive" | "bamboo";
 export type OfficePotStyle = "terracotta" | "ceramic_cream" | "ceramic_sage" | "matte_stone";
 export type OfficeDeskScreenTheme = "code" | "design" | "logs" | "chart";
-export type OfficeCameraPresetId = "overview" | "desks" | "strategy" | "coffee" | "lounge";
+export type OfficeCameraPresetId = "overview" | "desks" | "strategy" | "coffee" | "lounge" | "bedroom";
 
 export type OfficeZoneAction =
   | "territory_map"
@@ -88,7 +113,8 @@ export type OfficeZoneAction =
   | "board"
   | "trophies"
   | "desks"
-  | "lounge";
+  | "lounge"
+  | "bedroom";
 
 export const OFFICE_ZONE_LABELS: Readonly<Record<TownZoneId, string>> = Object.freeze({
   guild_board: "玻璃战略室",
@@ -99,7 +125,82 @@ export const OFFICE_ZONE_LABELS: Readonly<Record<TownZoneId, string>> = Object.f
   gate: "迎宾走廊",
   altar: "全景窗台",
   residence: "静谧休憩角",
+  bedroom: "温馨卧室",
   trophy_shelf: "工作室纪念架",
+});
+
+export interface OfficeBedroomPalette {
+  floorBase: string;
+  floorBorder: string;
+  wallTint: string;
+  wallAccent: string;
+  rugBase: string;
+  rugBorder: string;
+  bedWood: string;
+  mattress: string;
+  pillow: string;
+  lampGlow: string;
+  curtain: string;
+  blankets: readonly [string, string, string, string];
+}
+
+export const OFFICE_BEDROOM_PALETTES: Readonly<Record<OfficeThemeId, OfficeBedroomPalette>> = Object.freeze({
+  nordic: {
+    floorBase: "#ede2d1",
+    floorBorder: "#d5c5ad",
+    wallTint: "#f3ece1",
+    wallAccent: "#c9aa80",
+    rugBase: "#e8dfd2",
+    rugBorder: "#cbbba5",
+    bedWood: "#b48d63",
+    mattress: "#faf6ef",
+    pillow: "#fffdf9",
+    lampGlow: "#ffda8c",
+    curtain: "#efe6d8",
+    blankets: ["#8ea9bd", "#c98b70", "#8cab8e", "#bfa38a"],
+  },
+  kyoto: {
+    floorBase: "#e5d7b8",
+    floorBorder: "#c8b68e",
+    wallTint: "#f1ebd9",
+    wallAccent: "#9c7c52",
+    rugBase: "#dce2d2",
+    rugBorder: "#a8b89b",
+    bedWood: "#8f6944",
+    mattress: "#f7f3e8",
+    pillow: "#fcfaf2",
+    lampGlow: "#ffd684",
+    curtain: "#e7e4d3",
+    blankets: ["#7f9c7b", "#c9955d", "#6e8894", "#b89f7d"],
+  },
+  loft: {
+    floorBase: "#ddd7cf",
+    floorBorder: "#bfb7ac",
+    wallTint: "#e8e4dc",
+    wallAccent: "#8f7a68",
+    rugBase: "#d8d1c8",
+    rugBorder: "#b5aba0",
+    bedWood: "#6e5a4c",
+    mattress: "#f5f2ec",
+    pillow: "#fbfaf7",
+    lampGlow: "#ffcf7d",
+    curtain: "#dfd9d0",
+    blankets: ["#6b829e", "#c27c54", "#849482", "#a38d7c"],
+  },
+  coastal: {
+    floorBase: "#f0ebe1",
+    floorBorder: "#cdd9e2",
+    wallTint: "#f2f6f9",
+    wallAccent: "#9ab5c7",
+    rugBase: "#e1eaf0",
+    rugBorder: "#adc4d4",
+    bedWood: "#b89c7d",
+    mattress: "#f8fbfd",
+    pillow: "#ffffff",
+    lampGlow: "#ffe29e",
+    curtain: "#e8f0f5",
+    blankets: ["#7fa9c4", "#d98f79", "#87b5ad", "#d4be92"],
+  },
 });
 
 // ---------------------------------------------------------------------------
@@ -363,22 +464,22 @@ export const OFFICE_ARCHETYPE_META: Readonly<
   classic: {
     id: "classic",
     label: "三翼开放经典型",
-    desc: "左侧工位区 · 中央玻璃战略室与沙发区 · 右侧意式咖啡吧",
+    desc: "左侧工位区 · 中央玻璃战略室与沙发区 · 右侧意式咖啡吧 · 东翼独立卧室",
   },
   mirrored: {
     id: "mirrored",
     label: "镜像暖咖工作室",
-    desc: "左侧水磨石咖啡吧 · 中庭沙发与南侧会议室 · 右侧静谧工位区",
+    desc: "左侧水磨石咖啡吧 · 中庭沙发与南侧会议室 · 右侧静谧工位区 · 东翼独立卧室",
   },
   atrium: {
     id: "atrium",
     label: "中庭绿洲双廊型",
-    desc: "北侧战略室与咖啡吧分立 · 中央挑高画廊 · 南侧宽幅研发工位带",
+    desc: "北侧战略室与咖啡吧分立 · 中央挑高画廊 · 南侧宽幅研发工位带 · 东翼独立卧室",
   },
   panoramic: {
     id: "panoramic",
     label: "全景窗台工位型",
-    desc: "北侧落地窗双翼工位 · 中央星图画廊 · 南侧咖啡吧与玻璃战略室",
+    desc: "北侧落地窗双翼工位 · 中央星图画廊 · 南侧咖啡吧与玻璃战略室 · 东翼独立卧室",
   },
 });
 
@@ -483,6 +584,98 @@ export interface OfficeLoungeSpec {
   zone: "plaza";
 }
 
+export interface OfficeBedroomBedSpec {
+  id: OfficeBedroomBedId;
+  label: string;
+  gx: number;
+  gy: number;
+  gw: number;
+  gh: number;
+  pillowX: number;
+  pillowY: number;
+  sleepX: number;
+  sleepY: number;
+  approachX: number;
+  approachY: number;
+  facing: OfficeFacing;
+  tier?: 0 | 1;
+  blanketColorIndex: number;
+  slotId: string;
+  slippers?: OfficeGridPoint;
+}
+
+export interface OfficeBedroomNightstandSpec {
+  id: string;
+  gx: number;
+  gy: number;
+  gw: number;
+  gh: number;
+  lampX: number;
+  lampY: number;
+}
+
+export interface OfficeBedroomWallSegment {
+  id: string;
+  side: "north" | "south" | "west" | "east";
+  gx: number;
+  gy: number;
+  gw: number;
+  gh: number;
+}
+
+export interface OfficeBedroomWindowSpec {
+  id: string;
+  gx: number;
+  gy: number;
+  length: number;
+  mullions: number;
+  side: "north";
+}
+
+export interface OfficeBedroomSpec {
+  gx: number;
+  gy: number;
+  gw: number;
+  gh: number;
+  /** True when the bedroom is an exterior side-wing annex outside `OFFICE_FLOOR_BOUNDS`. */
+  isAnnex: boolean;
+  wingSide: "east";
+  /** Full outer wall-inclusive rect (`{ gx: 37, gy: 5, gw: 9, gh: 8 }`). */
+  outerRect: OfficeGridRect;
+  /** Interior walkable floor rect inside perimeter walls (`{ gx: 38, gy: 6, gw: 7, gh: 6 }`). */
+  floorRect: OfficeGridRect;
+  /** Optional cozy window along the annex's north exterior wall. */
+  window?: OfficeBedroomWindowSpec;
+  door: {
+    gx: number;
+    gy: number;
+    width: number;
+    side: "north" | "south" | "west" | "east";
+    approachX: number;
+    approachY: number;
+  };
+  walls: OfficeBedroomWallSegment[];
+  rug: OfficeGridRect;
+  beds: OfficeBedroomBedSpec[];
+  nightstands: OfficeBedroomNightstandSpec[];
+  lamps: OfficeGridPoint[];
+  curtain?: {
+    gx: number;
+    gy: number;
+    width: number;
+    side: "north" | "south" | "west" | "east";
+  };
+  wallArt?: Array<{
+    id: string;
+    gx: number;
+    gy: number;
+    wall: "north" | "west" | "east";
+    variant: "moon" | "botanical" | "horizon";
+  }>;
+  palette: OfficeBedroomPalette;
+  zone: "bedroom";
+}
+
 export interface OfficeWhiteboardSpec {
   gx: number;
   gy: number;
@@ -583,6 +776,9 @@ export interface OfficeSlot {
   seatOffsetY?: number;
   seated?: boolean;
   deskId?: string;
+  bedId?: OfficeBedroomBedId;
+  sleepX?: number;
+  sleepY?: number;
 }
 
 export interface OfficeResidentAnchor {
@@ -628,15 +824,19 @@ export interface OfficeLayout {
   theme: OfficeThemeSpec;
   exteriorView: OfficeExteriorView;
   cols: typeof OFFICE_COLS;
+  mainCols: typeof MAIN_OFFICE_COLS;
   rows: typeof OFFICE_ROWS;
   tileSize: typeof OFFICE_TILE_SIZE;
   width: number;
+  mainWidth: number;
   height: number;
   floorBounds: typeof OFFICE_FLOOR_BOUNDS;
+  annexBounds: typeof OFFICE_ANNEX_BOUNDS;
   desks: OfficeDeskSpec[];
   meetingRoom: OfficeMeetingRoomSpec;
   espressoBar: OfficeEspressoBarSpec;
   lounge: OfficeLoungeSpec;
+  bedroom: OfficeBedroomSpec;
   whiteboard: OfficeWhiteboardSpec;
   trophyShelf: OfficeTrophyShelfSpec;
   plants: OfficePlantSpec[];
@@ -647,7 +847,7 @@ export interface OfficeLayout {
   slots: Record<string, OfficeSlot>;
   residentAnchors: OfficeResidentAnchor[];
   cameraPresets: Record<OfficeCameraPresetId, OfficeCameraPreset>;
-  /** `0 = walkable`, `1 = solid` (length `cols * rows = 912`). */
+  /** `0 = walkable`, `1 = solid` (length `cols * rows = 1104`). */
   walkableGrid: number[];
   /** Pathfinder-compatible alias for `walkableGrid`. */
   collision: number[];
@@ -776,15 +976,20 @@ export interface OfficeRenderContractSpec {
   styles: readonly OfficeEngineStyle[];
   grid: {
     cols: typeof OFFICE_COLS;
+    mainCols: typeof MAIN_OFFICE_COLS;
     rows: typeof OFFICE_ROWS;
     tileSize: typeof OFFICE_TILE_SIZE;
     pixelWidth: number;
+    mainPixelWidth: number;
     pixelHeight: number;
     floorBounds: typeof OFFICE_FLOOR_BOUNDS;
+    annexBounds: typeof OFFICE_ANNEX_BOUNDS;
   };
   world3D: {
     fullBounds: { minX: -9.5; maxX: 9.5; minZ: -6; maxZ: 6 };
     floorBounds: { minX: -9; maxX: 9; minZ: -5.1; maxZ: 5.1; width: 18; depth: 10.2 };
+    annexOuterBounds: { minX: 9; maxX: 13.5; minZ: -5.1; maxZ: -0.3; width: 4.5; depth: 4.8 };
+    annexFloorBounds: { minX: 9.5; maxX: 13; minZ: -4.5; maxZ: -0.9; width: 3.5; depth: 3.6 };
   };
   iso25D: {
     defaultCols: 18;
@@ -802,15 +1007,20 @@ export function getOfficeRenderContractSpec(): OfficeRenderContractSpec {
     styles: OFFICE_ENGINE_STYLES,
     grid: {
       cols: OFFICE_COLS,
+      mainCols: MAIN_OFFICE_COLS,
       rows: OFFICE_ROWS,
       tileSize: OFFICE_TILE_SIZE,
       pixelWidth: OFFICE_PIXEL_WIDTH,
+      mainPixelWidth: MAIN_OFFICE_PIXEL_WIDTH,
       pixelHeight: OFFICE_PIXEL_HEIGHT,
       floorBounds: OFFICE_FLOOR_BOUNDS,
+      annexBounds: OFFICE_ANNEX_BOUNDS,
     },
     world3D: {
       fullBounds: { minX: -9.5, maxX: 9.5, minZ: -6, maxZ: 6 },
       floorBounds: { minX: -9, maxX: 9, minZ: -5.1, maxZ: 5.1, width: 18, depth: 10.2 },
+      annexOuterBounds: { minX: 9, maxX: 13.5, minZ: -5.1, maxZ: -0.3, width: 4.5, depth: 4.8 },
+      annexFloorBounds: { minX: 9.5, maxX: 13, minZ: -4.5, maxZ: -0.9, width: 3.5, depth: 3.6 },
     },
     iso25D: {
       defaultCols: 18,
@@ -847,7 +1057,7 @@ export function getOfficeRenderContractSpec(): OfficeRenderContractSpec {
       "resume",
       "destroy",
     ],
-    zoneActions: ["territory_map", "star_map", "tavern", "board", "trophies", "desks", "lounge"],
+    zoneActions: ["territory_map", "star_map", "tavern", "board", "trophies", "desks", "lounge", "bedroom"],
     archetypes: OFFICE_ARCHETYPE_IDS,
     themes: OFFICE_THEME_IDS,
   };
@@ -891,17 +1101,21 @@ export function createSeededRng(seed: number): () => number {
   };
 }
 
-/** Map full 38×24 logical grid coordinates linearly to 3D meters (`x ∈ [-9.5, 9.5]`, `z ∈ [-6, 6]`). */
+/**
+ * Map logical grid coordinates linearly to 3D meters anchored on the main 38×24 office
+ * (`gx ∈ [0, 38]` → `x ∈ [-9.5, 9.5]`, `z ∈ [-6, 6]`), extrapolating linearly into the
+ * attached east-wing bedroom annex (`gx ∈ [37, 46]` → `x ∈ [9.0, 13.5]`) with zero clamping.
+ */
 export function gridToWorld3D(gx: number, gy: number): { x: number; z: number } {
   return {
-    x: (gx - OFFICE_COLS * 0.5) * 0.5,
+    x: (gx - MAIN_OFFICE_COLS * 0.5) * 0.5,
     z: (gy - OFFICE_ROWS * 0.5) * 0.5,
   };
 }
 
 export function world3DToGrid(x: number, z: number): { gx: number; gy: number } {
   return {
-    gx: x / 0.5 + OFFICE_COLS * 0.5,
+    gx: x / 0.5 + MAIN_OFFICE_COLS * 0.5,
     gy: z / 0.5 + OFFICE_ROWS * 0.5,
   };
 }
@@ -955,7 +1169,7 @@ export function isoToFloorGrid(
   };
 }
 
-/** Map logical grid coords directly into 608×384 pixel canvas coordinates. */
+/** Map logical grid coords directly into 736×384 pixel canvas coordinates (main office = 0..608, east annex = 592..736). */
 export function gridToPixel(gx: number, gy: number): { x: number; y: number } {
   return {
     x: gx * OFFICE_TILE_SIZE,
@@ -986,6 +1200,7 @@ export function officeActionToBuildingAction(action: OfficeZoneAction): string {
     case "desks":
       return "open_workshop";
     case "lounge":
+    case "bedroom":
       return "inspect_zone";
   }
 }
@@ -1288,9 +1503,8 @@ function buildEspressoBar(gx: number, gy: number, withBistro: boolean): OfficeEs
   };
 }
 
-function buildLounge(gx: number, gy: number): OfficeLoungeSpec {
+function buildLounge(gx: number, gy: number, gh = 5): OfficeLoungeSpec {
   const gw = 10;
-  const gh = 5;
   const rug: OfficeGridRect = { gx, gy, gw, gh };
   const sofa = { gx: gx + 3, gy, gw: 4, gh: 1, facing: "down" as OfficeFacing };
   const coffeeTable: OfficeGridRect = { gx: gx + 4, gy: gy + 2, gw: 2, gh: 1 };
@@ -1304,6 +1518,180 @@ function buildLounge(gx: number, gy: number): OfficeLoungeSpec {
     { id: "lounge_front_2", gx: gx + 6, gy: gy + 3, facing: "up", slotId: "plaza_alert_2" },
   ];
   return { gx, gy, gw, gh, rug, sofa, coffeeTable, seats, zone: "plaza" };
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+/**
+ * Attached East-Wing Bedroom Annex (`gx = 37..45, gy = 5..12`, outer `9×8`, interior `7×6`).
+ * - Shares the main office east seam wall at `gx = 37` with a 2-tile wide west doorway at `gy = 8..9`.
+ * - Aligned flush with the main north exterior wall (`gy = 5`), with a cozy 3-tile north window at `gx = 40..42`.
+ * - Fits cleanly into the wide-open upper-right margin in 3D, 2.5D iso, and flat pixel views while leaving
+ *   the main office (`gx = 1..36, gy = 5..21`) 100% identical to `d4b5784`.
+ */
+function buildEastWingBedroomAnnex(palette: OfficeBedroomPalette): OfficeBedroomSpec {
+  const gx = OFFICE_ANNEX_BOUNDS.outerMinX; // 37
+  const gy = OFFICE_ANNEX_BOUNDS.outerMinY; // 5
+  const gw = OFFICE_ANNEX_BOUNDS.outerWidth; // 9 (37..45)
+  const gh = OFFICE_ANNEX_BOUNDS.outerHeight; // 8 (5..12)
+  const doorWidth = 2;
+  const doorGx = gx; // 37 (shared seam wall)
+  const doorGy = gy + 3; // 8 (opens tiles (37, 8) & (37, 9))
+  const approachX = gx - 1; // 36 (main-office side)
+  const approachY = doorGy; // 8 (both (36, 8) & (36, 9) open)
+
+  const outerRect: OfficeGridRect = { gx, gy, gw, gh };
+  const floorRect: OfficeGridRect = {
+    gx: OFFICE_ANNEX_BOUNDS.minX, // 38
+    gy: OFFICE_ANNEX_BOUNDS.minY, // 6
+    gw: OFFICE_ANNEX_BOUNDS.width, // 7 (38..44)
+    gh: OFFICE_ANNEX_BOUNDS.height, // 6 (6..11)
+  };
+
+  // 5 non-overlapping wall segments framing the annex perimeter with the 2-tile west doorway cut out
+  const walls: OfficeBedroomWallSegment[] = [
+    { id: "wall_north", side: "north", gx, gy, gw, gh: 1 },
+    { id: "wall_south", side: "south", gx, gy: gy + gh - 1, gw, gh: 1 },
+    { id: "wall_west_top", side: "west", gx, gy: gy + 1, gw: 1, gh: doorGy - (gy + 1) },
+    {
+      id: "wall_west_bottom",
+      side: "west",
+      gx,
+      gy: doorGy + doorWidth,
+      gw: 1,
+      gh: gy + gh - 1 - (doorGy + doorWidth),
+    },
+    { id: "wall_east", side: "east", gx: gx + gw - 1, gy: gy + 1, gw: 1, gh: gh - 2 },
+  ];
+
+  // Spacious 4 twin beds flanking a 3-tile center aisle (`gx = 40..42`) and a 2-tile west entry cross-aisle (`gy = 8..9`)
+  const beds: OfficeBedroomBedSpec[] = [
+    {
+      id: "bed_1",
+      label: "1号床",
+      gx: gx + 1, // 38
+      gy: gy + 1, // 6
+      gw: 2,
+      gh: 1,
+      pillowX: round2(gx + 1.38),
+      pillowY: round2(gy + 1.5),
+      sleepX: round2(gx + 2.05),
+      sleepY: round2(gy + 1.5),
+      approachX: gx + 2, // 39
+      approachY: gy + 2, // 7
+      facing: "right",
+      tier: 0,
+      blanketColorIndex: 0,
+      slotId: "bedroom_bed_1",
+      slippers: { gx: round2(gx + 2.4), gy: round2(gy + 2.25) },
+    },
+    {
+      id: "bed_2",
+      label: "2号床",
+      gx: gx + 6, // 43
+      gy: gy + 1, // 6
+      gw: 2,
+      gh: 1,
+      pillowX: round2(gx + 7.62),
+      pillowY: round2(gy + 1.5),
+      sleepX: round2(gx + 6.95),
+      sleepY: round2(gy + 1.5),
+      approachX: gx + 6, // 43
+      approachY: gy + 2, // 7
+      facing: "left",
+      tier: 0,
+      blanketColorIndex: 1,
+      slotId: "bedroom_bed_2",
+      slippers: { gx: round2(gx + 6.6), gy: round2(gy + 2.25) },
+    },
+    {
+      id: "bed_3",
+      label: "3号床",
+      gx: gx + 1, // 38
+      gy: gy + 5, // 10
+      gw: 2,
+      gh: 1,
+      pillowX: round2(gx + 1.38),
+      pillowY: round2(gy + 5.5),
+      sleepX: round2(gx + 2.05),
+      sleepY: round2(gy + 5.5),
+      approachX: gx + 2, // 39
+      approachY: gy + 6, // 11
+      facing: "right",
+      tier: 0,
+      blanketColorIndex: 2,
+      slotId: "bedroom_bed_3",
+      slippers: { gx: round2(gx + 2.4), gy: round2(gy + 6.25) },
+    },
+    {
+      id: "bed_4",
+      label: "4号床",
+      gx: gx + 6, // 43
+      gy: gy + 5, // 10
+      gw: 2,
+      gh: 1,
+      pillowX: round2(gx + 7.62),
+      pillowY: round2(gy + 5.5),
+      sleepX: round2(gx + 6.95),
+      sleepY: round2(gy + 5.5),
+      approachX: gx + 6, // 43
+      approachY: gy + 6, // 11
+      facing: "left",
+      tier: 0,
+      blanketColorIndex: 3,
+      slotId: "bedroom_bed_4",
+      slippers: { gx: round2(gx + 6.6), gy: round2(gy + 6.25) },
+    },
+  ];
+
+  // 2 warm bedside nightstands + lamps on the north-side bed headers (clear of the gy=8..9 west entry aisle!)
+  const nightstands: OfficeBedroomNightstandSpec[] = [
+    { id: "nightstand_west", gx: gx + 1, gy: gy + 2, gw: 1, gh: 1, lampX: round2(gx + 1.5), lampY: round2(gy + 2.5) },
+    { id: "nightstand_east", gx: gx + 7, gy: gy + 2, gw: 1, gh: 1, lampX: round2(gx + 7.5), lampY: round2(gy + 2.5) },
+  ];
+
+  const lamps: OfficeGridPoint[] = nightstands.map((n) => ({ gx: n.lampX, gy: n.lampY }));
+
+  return {
+    gx,
+    gy,
+    gw,
+    gh,
+    isAnnex: true,
+    wingSide: "east",
+    outerRect,
+    floorRect,
+    window: {
+      id: "win_bedroom_north",
+      gx: gx + 3, // 40..42 (centered above the 3-tile central aisle)
+      gy, // 5 (flush with main office north wall line)
+      length: 3,
+      mullions: 1,
+      side: "north",
+    },
+    door: {
+      gx: doorGx,
+      gy: doorGy,
+      width: doorWidth,
+      side: "west",
+      approachX,
+      approachY,
+    },
+    walls,
+    rug: { gx: gx + 3, gy: gy + 2, gw: 3, gh: 4 }, // 40..42 × 7..10 framed woven aisle rug
+    beds,
+    nightstands,
+    lamps,
+    curtain: { gx: doorGx, gy: doorGy, width: doorWidth, side: "west" },
+    wallArt: [
+      { id: "bedroom_art_west", gx: gx + 1, gy: gy + 2, wall: "west", variant: "moon" },
+      { id: "bedroom_art_east", gx: gx + 7, gy: gy + 2, wall: "east", variant: "botanical" },
+    ],
+    palette,
+    zone: "bedroom",
+  };
 }
 
 function buildWhiteboard(gx: number, gy: number): OfficeWhiteboardSpec {
@@ -1359,6 +1747,7 @@ interface ArchetypeBlueprint {
   meetingRoom: OfficeMeetingRoomSpec;
   espressoBar: OfficeEspressoBarSpec;
   lounge: OfficeLoungeSpec;
+  bedroom: OfficeBedroomSpec;
   whiteboard: OfficeWhiteboardSpec;
   trophyShelf: OfficeTrophyShelfSpec;
   plantAnchors: OfficeGridPoint[];
@@ -1371,7 +1760,12 @@ interface ArchetypeBlueprint {
   floorLamp: OfficeGridPoint;
 }
 
-function buildArchetypeBlueprint(archetypeId: OfficeArchetypeId, deskCount: number): ArchetypeBlueprint {
+function buildArchetypeBlueprint(
+  archetypeId: OfficeArchetypeId,
+  deskCount: number,
+  bedroomPalette: OfficeBedroomPalette,
+): ArchetypeBlueprint {
+  const bedroom = buildEastWingBedroomAnnex(bedroomPalette);
   switch (archetypeId) {
     case "classic": {
       const desks = buildVerticalBayDesks(2, deskCount);
@@ -1383,6 +1777,7 @@ function buildArchetypeBlueprint(archetypeId: OfficeArchetypeId, deskCount: numb
         trophyShelf: buildTrophyShelf(20, 13),
         lounge: buildLounge(14, 16),
         espressoBar: buildEspressoBar(26, 6, true),
+        bedroom,
         plantAnchors: [
           { gx: 1, gy: 5 },
           { gx: 13, gy: 5 },
@@ -1437,6 +1832,7 @@ function buildArchetypeBlueprint(archetypeId: OfficeArchetypeId, deskCount: numb
         deskBounds: { gx: 25, gy: 6, gw: 11, gh: 14 },
         espressoBar: buildEspressoBar(2, 6, true),
         lounge: buildLounge(13, 6),
+        bedroom,
         whiteboard: buildWhiteboard(13, 11),
         trophyShelf: buildTrophyShelf(19, 11),
         meetingRoom: buildMeetingRoom(13, 14, "north"),
@@ -1497,6 +1893,7 @@ function buildArchetypeBlueprint(archetypeId: OfficeArchetypeId, deskCount: numb
         whiteboard: buildWhiteboard(20, 6),
         espressoBar: buildEspressoBar(26, 6, false),
         lounge: buildLounge(26, 15),
+        bedroom,
         plantAnchors: [
           { gx: 1, gy: 5 },
           { gx: 12, gy: 5 },
@@ -1554,6 +1951,7 @@ function buildArchetypeBlueprint(archetypeId: OfficeArchetypeId, deskCount: numb
         trophyShelf: buildTrophyShelf(19, 6),
         espressoBar: buildEspressoBar(2, 14, false),
         lounge: buildLounge(13, 15),
+        bedroom,
         meetingRoom: buildMeetingRoom(25, 14, "north"),
         plantAnchors: [
           { gx: 1, gy: 5 },
@@ -1785,7 +2183,7 @@ export function generateOfficeLayout(
   const archMeta = OFFICE_ARCHETYPE_META[archetypeId];
   const deskCount = computeDeskCount(safeCitizenCount);
 
-  const bp = buildArchetypeBlueprint(archetypeId, deskCount);
+  const bp = buildArchetypeBlueprint(archetypeId, deskCount, OFFICE_BEDROOM_PALETTES[themeId]);
   const plants = buildPlants(bp.plantAnchors, theme, rng);
   const decor = buildDecor(bp.floorLamp, rng);
   const windows = buildWindows();
@@ -1829,7 +2227,9 @@ export function generateOfficeLayout(
     }
   };
 
-  // 1. Exterior walls: North curtain wall (gy = 0..4), South plinth (gy = 22..23), West/East walls (gx = 0, 37)
+  // 1. Exterior walls & void: everything outside main office floor (1..36, 5..21) starts solid (`zoneGrid = null`).
+  //    The attached east-wing bedroom annex interior floor (`bp.bedroom.floorRect`) is carved open in step 3d2 below,
+  //    keeping all void tiles outside main + annex strictly solid (`walkableGrid = 1`, `zoneGrid = null`)!
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < cols; x++) {
       if (
@@ -1857,6 +2257,11 @@ export function generateOfficeLayout(
     1.05,
   );
   fillZoneRect(bp.lounge.rug, "plaza", 1.15);
+  fillZoneRect(
+    { gx: bp.bedroom.gx, gy: bp.bedroom.gy, gw: bp.bedroom.gw, gh: bp.bedroom.gh },
+    "bedroom",
+    1.15,
+  );
   fillZoneRect(
     { gx: bp.whiteboard.gx, gy: bp.whiteboard.gy, gw: bp.whiteboard.gw, gh: bp.whiteboard.gh + 2 },
     "library",
@@ -1900,6 +2305,36 @@ export function generateOfficeLayout(
   // 3d. Cozy Lounge sofa back & coffee table (sofa cushion row directly in front remains walkable seats!)
   fillSolidRect(bp.lounge.sofa);
   fillSolidRect(bp.lounge.coffeeTable);
+
+  // 3d2. Attached East-Wing Bedroom Annex: carve interior floor open, seal perimeter walls, open 2-tile doorway, place beds & nightstands
+  const br = bp.bedroom;
+  for (let y = br.floorRect.gy; y < br.floorRect.gy + br.floorRect.gh; y++) {
+    for (let x = br.floorRect.gx; x < br.floorRect.gx + br.floorRect.gw; x++) {
+      setOpen(x, y, 1.15);
+    }
+  }
+  for (const wall of br.walls) {
+    fillSolidRect({ gx: wall.gx, gy: wall.gy, gw: wall.gw, gh: wall.gh });
+  }
+  if (br.door.side === "west" || br.door.side === "east") {
+    const insideX = br.door.side === "west" ? br.door.gx + 1 : br.door.gx - 1;
+    for (let dy = 0; dy < br.door.width; dy++) {
+      setOpen(br.door.gx, br.door.gy + dy, 1.0);
+      setOpen(br.door.approachX, br.door.gy + dy, 1.0);
+      setOpen(insideX, br.door.gy + dy, 1.0);
+    }
+  } else {
+    for (let dx = 0; dx < br.door.width; dx++) {
+      setOpen(br.door.gx + dx, br.door.gy, 1.0);
+      setOpen(br.door.gx + dx, br.door.approachY, 1.0);
+    }
+  }
+  for (const bed of br.beds) {
+    fillSolidRect({ gx: bed.gx, gy: bed.gy, gw: bed.gw, gh: bed.gh });
+  }
+  for (const ns of br.nightstands) {
+    fillSolidRect({ gx: ns.gx, gy: ns.gy, gw: ns.gw, gh: ns.gh });
+  }
 
   // 3e. Rolling Star Whiteboard & Trophy Display Shelf
   fillSolidRect({ gx: bp.whiteboard.gx, gy: bp.whiteboard.gy, gw: bp.whiteboard.gw, gh: bp.whiteboard.gh });
@@ -2046,6 +2481,19 @@ export function generateOfficeLayout(
     addSlot(`residence_porch_${i + 1}`, "residence", pt.gx, pt.gy, pt.facing, "idle");
   }
 
+  // 4g2. Cozy Partitioned Bedroom (`bedroom`) — 4 single beds (capacity=1, distinct approach tiles) + 2 aisle spots
+  for (const bed of br.beds) {
+    addSlot(bed.slotId, "bedroom", bed.approachX, bed.approachY, bed.facing, "sleep", {
+      indoor: true,
+      capacity: 1,
+      bedId: bed.id,
+      sleepX: bed.sleepX,
+      sleepY: bed.sleepY,
+    });
+  }
+  addSlot("bedroom_idle_1", "bedroom", br.gx + 3, br.gy + 3, "right", "idle", { indoor: true });
+  addSlot("bedroom_idle_2", "bedroom", br.gx + 5, br.gy + 4, "left", "idle", { indoor: true });
+
   // 4h. Entry / Expedition Corridor (`gate`)
   for (let i = 0; i < bp.gateSpots.length; i++) {
     const pt = bp.gateSpots[i];
@@ -2179,15 +2627,15 @@ export function generateOfficeLayout(
       cameraPreset: "lounge",
     },
     {
-      id: "workstation_bay",
-      zone: "workshop",
-      action: "desks",
-      label: "研发工位区",
-      hoverLabel: "研发工位区 · 查看与派发任务",
-      bounds: bp.deskBounds,
-      centerX: bp.deskBounds.gx + bp.deskBounds.gw * 0.5,
-      centerY: bp.deskBounds.gy + bp.deskBounds.gh * 0.5,
-      cameraPreset: "desks",
+      id: "bedroom",
+      zone: "bedroom",
+      action: "bedroom",
+      label: "温馨卧室",
+      hoverLabel: "温馨卧室 · 午休与夜宿",
+      bounds: { gx: br.gx, gy: br.gy, gw: br.gw, gh: br.gh },
+      centerX: br.gx + br.gw * 0.5,
+      centerY: br.gy + br.gh * 0.5,
+      cameraPreset: "bedroom",
     },
     {
       id: "cozy_lounge",
@@ -2199,6 +2647,17 @@ export function generateOfficeLayout(
       centerX: bp.lounge.gx + bp.lounge.gw * 0.5,
       centerY: bp.lounge.gy + bp.lounge.gh * 0.5,
       cameraPreset: "lounge",
+    },
+    {
+      id: "workstation_bay",
+      zone: "workshop",
+      action: "desks",
+      label: "研发工位区",
+      hoverLabel: "研发工位区 · 查看与派发任务",
+      bounds: bp.deskBounds,
+      centerX: bp.deskBounds.gx + bp.deskBounds.gw * 0.5,
+      centerY: bp.deskBounds.gy + bp.deskBounds.gh * 0.5,
+      cameraPreset: "desks",
     },
   ];
 
@@ -2272,6 +2731,13 @@ export function generateOfficeLayout(
       action: "lounge",
       bounds: residenceBounds,
     },
+    {
+      id: "bedroom",
+      label: OFFICE_ZONE_LABELS.bedroom,
+      hoverLabel: "温馨卧室 · 午休与夜宿",
+      action: "bedroom",
+      bounds: { gx: br.gx, gy: br.gy, gw: br.gw, gh: br.gh },
+    },
   ];
 
   const allSlotsList = Object.values(slots);
@@ -2295,7 +2761,7 @@ export function generateOfficeLayout(
 
   // 7. Camera presets derived dynamically from this archetype's zone centers
   const cameraPresets: Record<OfficeCameraPresetId, OfficeCameraPreset> = {
-    overview: { id: "overview", label: "全景", gx: OFFICE_COLS * 0.5, gy: 13.5, zoom: 1.0 },
+    overview: { id: "overview", label: "全景", gx: 20.5, gy: 13.5, zoom: 1.0 },
     desks: {
       id: "desks",
       label: "工位",
@@ -2324,13 +2790,36 @@ export function generateOfficeLayout(
       gy: zones.plaza.centerY,
       zoom: 1.5,
     },
+    bedroom: {
+      id: "bedroom",
+      label: "卧室",
+      gx: zones.bedroom.centerX,
+      gy: zones.bedroom.centerY,
+      zoom: 1.6,
+    },
   };
 
-  // 8. Verify 100% BFS reachability for EVERY door, desk chair, meeting chair, stool, whiteboard, trophy spot, resident & slot!
+  const brDoorIsVertical = br.door.side === "west" || br.door.side === "east";
+  const brInsideX = br.door.side === "west" ? br.door.gx + 1 : br.door.gx - 1;
+  const brDoorTargets: Array<{ id: string; gx: number; gy: number }> = [];
+  for (let d = 0; d < br.door.width; d++) {
+    if (brDoorIsVertical) {
+      brDoorTargets.push({ id: `bedroom_door_${d}`, gx: br.door.gx, gy: br.door.gy + d });
+      brDoorTargets.push({ id: `bedroom_door_approach_${d}`, gx: br.door.approachX, gy: br.door.gy + d });
+      brDoorTargets.push({ id: `bedroom_door_inside_${d}`, gx: brInsideX, gy: br.door.gy + d });
+    } else {
+      brDoorTargets.push({ id: `bedroom_door_${d}`, gx: br.door.gx + d, gy: br.door.gy });
+      brDoorTargets.push({ id: `bedroom_door_approach_${d}`, gx: br.door.gx + d, gy: br.door.approachY });
+    }
+  }
+
+  // 8. Verify 100% BFS reachability for EVERY door, bed approach, desk chair, meeting chair, stool, whiteboard, trophy spot, resident & slot!
   const reachTargets: Array<{ id: string; gx: number; gy: number }> = [
     { id: "meeting_door_0", gx: mr.door.gx, gy: mr.door.gy },
     { id: "meeting_door_1", gx: mr.door.gx + 1, gy: mr.door.gy },
     { id: "meeting_door_approach", gx: mr.door.approachX, gy: mr.door.approachY },
+    ...brDoorTargets,
+    ...br.beds.map((b) => ({ id: `bedroom_bed:${b.id}`, gx: b.approachX, gy: b.approachY })),
     ...bp.desks.map((d) => ({ id: `desk_chair:${d.id}`, gx: d.chairX, gy: d.chairY })),
     ...mr.chairs.map((c) => ({ id: `meeting_chair:${c.id}`, gx: c.gx, gy: c.gy })),
     ...bp.espressoBar.stools.map((s) => ({ id: `espresso_stool:${s.id}`, gx: s.gx, gy: s.gy })),
@@ -2356,15 +2845,19 @@ export function generateOfficeLayout(
     theme,
     exteriorView: theme.exteriorView,
     cols,
+    mainCols: MAIN_OFFICE_COLS,
     rows,
     tileSize: OFFICE_TILE_SIZE,
     width: OFFICE_PIXEL_WIDTH,
+    mainWidth: MAIN_OFFICE_PIXEL_WIDTH,
     height: OFFICE_PIXEL_HEIGHT,
     floorBounds: OFFICE_FLOOR_BOUNDS,
+    annexBounds: OFFICE_ANNEX_BOUNDS,
     desks: bp.desks,
     meetingRoom: bp.meetingRoom,
     espressoBar: bp.espressoBar,
     lounge: bp.lounge,
+    bedroom: bp.bedroom,
     whiteboard: bp.whiteboard,
     trophyShelf: bp.trophyShelf,
     plants,

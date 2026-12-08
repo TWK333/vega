@@ -1934,6 +1934,20 @@ async function groupRoute(path: string[], method: string, a: Obj, who: Principal
     if (path[3] === "npcs" && path[5] === "dossier" && path.length === 6 && method === "GET") {
       return await engine.town.getNpcDossier(user, id, path[4]);
     }
+    if (path[3] === "npcs" && path[5] === "wake" && path.length === 6 && method === "POST") {
+      return await engine.town.wakeNpc(user, id, path[4], {
+        reason: typeof a.reason === "string" ? a.reason : undefined,
+        durationMs: typeof a.durationMs === "number" ? a.durationMs : undefined,
+        destination: a.destination === "coffee" || a.destination === "desk" ? a.destination : undefined,
+      });
+    }
+    if (path[3] === "wake-all" && path.length === 4 && method === "POST") {
+      return await engine.town.wakeAllNpcs(user, id, {
+        reason: typeof a.reason === "string" ? a.reason : undefined,
+        durationMs: typeof a.durationMs === "number" ? a.durationMs : undefined,
+        destination: a.destination === "coffee" || a.destination === "desk" ? a.destination : undefined,
+      });
+    }
     throw createError({ statusCode: 404, statusMessage: "Town route not found" });
   }
   if (path.length === 2) {

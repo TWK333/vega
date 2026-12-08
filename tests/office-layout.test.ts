@@ -12,9 +12,14 @@ import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
 import { TOWN_ZONES } from "../shared/town-types";
 import {
+  MAIN_OFFICE_COLS,
+  OFFICE_ANNEX_BOUNDS,
   OFFICE_ARCHETYPE_IDS,
+  OFFICE_BEDROOM_BED_COUNT,
+  OFFICE_BEDROOM_BED_IDS,
   OFFICE_COLS,
   OFFICE_ENGINE_STYLES,
+  OFFICE_FLOOR_BOUNDS,
   OFFICE_ROWS,
   OFFICE_THEME_IDS,
   floorGridTo3D,
@@ -53,6 +58,30 @@ function collectSolidFurnitureRects(layout: OfficeLayout): Array<{ name: string;
   }
   const mr = layout.meetingRoom;
   list.push({ name: "meeting_table", rect: mr.table.solidRect });
+  // Meeting room perimeter walls (excluding 2-tile open doorway)
+  for (let x = mr.gx; x < mr.gx + mr.gw; x++) {
+    if (!(mr.door.side === "north" && x >= mr.door.gx && x < mr.door.gx + mr.door.width)) {
+      list.push({ name: `mr_wall_n_${x}`, rect: { gx: x, gy: mr.gy, gw: 1, gh: 1 } });
+    }
+    if (!(mr.door.side === "south" && x >= mr.door.gx && x < mr.door.gx + mr.door.width)) {
+      list.push({ name: `mr_wall_s_${x}`, rect: { gx: x, gy: mr.gy + mr.gh - 1, gw: 1, gh: 1 } });
+    }
+  }
+  for (let y = mr.gy + 1; y < mr.gy + mr.gh - 1; y++) {
+    list.push({ name: `mr_wall_w_${y}`, rect: { gx: mr.gx, gy: y, gw: 1, gh: 1 } });
+    list.push({ name: `mr_wall_e_${y}`, rect: { gx: mr.gx + mr.gw - 1, gy: y, gw: 1, gh: 1 } });
+  }
+  // Bedroom partition walls, 4 beds & nightstands
+  const br = layout.bedroom;
+  for (const w of br.walls) {
+    list.push({ name: `bedroom_${w.id}`, rect: { gx: w.gx, gy: w.gy, gw: w.gw, gh: w.gh } });
+  }
+  for (const b of br.beds) {
+    list.push({ name: `bedroom_${b.id}`, rect: { gx: b.gx, gy: b.gy, gw: b.gw, gh: b.gh } });
+  }
+  for (const ns of br.nightstands) {
+    list.push({ name: `bedroom_${ns.id}`, rect: { gx: ns.gx, gy: ns.gy, gw: ns.gw, gh: ns.gh } });
+  }
   list.push({ name: "espresso_credenza", rect: layout.espressoBar.credenza });
   list.push({ name: "espresso_counter", rect: layout.espressoBar.counter });
   if (layout.espressoBar.bistroTable) {
@@ -135,7 +164,7 @@ test("office-layout determinism, per-group diversity across all 16 archetype×th
   }
 });
 
-test("all 4 archetypes × 4 themes × citizenCounts (1, 5, 10, 20) have zero overlaps and 100% BFS reachability across all 9 zones", () => {
+test("all 4 archetypes × 4 themes × deskCounts (4, 6, 8, 10, 12) have cozy bedroom, zero overlaps & 100% BFS reachability across all zones", () => {
   // Find deterministic seeds hitting every single one of the 16 (archetype × theme) pairs
   const comboSeeds = new Map<string, { groupId: string; seed: number }>();
   for (let i = 0; i < 500 && comboSeeds.size < 16; i++) {
@@ -146,8 +175,8 @@ test("all 4 archetypes × 4 themes × citizenCounts (1, 5, 10, 20) have zero ove
   }
   assert.equal(comboSeeds.size, 16, "must locate all 16 archetype×theme pairs");
 
-  const citizenCounts = [1, 5, 10, 20];
-  const expectedDesks: Record<number, number> = { 1: 4, 5: 6, 10: 10, 20: 12 };
+  const citizenCounts = [1, 5, 8, 10, 20];
+  const expectedDesks: Record<number, number> = { 1: 4, 5: 6, 8: 8, 10: 10, 20: 12 };
 
   for (const [comboKey, { groupId, seed }] of comboSeeds.entries()) {
     for (const count of citizenCounts) {
@@ -155,28 +184,89 @@ test("all 4 archetypes × 4 themes × citizenCounts (1, 5, 10, 20) have zero ove
       const tag = `${comboKey} (citizens=${count})`;
 
       assert.equal(layout.cols, OFFICE_COLS);
+      assert.equal(layout.mainCols, MAIN_OFFICE_COLS);
+      assert.equal(layout.mainCols, 38);
+      assert.equal(layout.cols, 46);
       assert.equal(layout.rows, OFFICE_ROWS);
+      assert.equal(layout.rows, 24);
+      assert.deepEqual(layout.floorBounds, OFFICE_FLOOR_BOUNDS);
+      assert.deepEqual(layout.floorBounds, { minX: 1, maxX: 36, minY: 5, maxY: 21, width: 36, height: 17 });
+      assert.deepEqual(layout.annexBounds, OFFICE_ANNEX_BOUNDS);
       assert.equal(layout.walkableGrid.length, OFFICE_COLS * OFFICE_ROWS);
       assert.equal(layout.collision, layout.walkableGrid);
       assert.equal(layout.desks.length, expectedDesks[count], `${tag}: elastic desk count mismatch`);
 
-      // 1) Zero pairwise furniture overlap + none intersect meeting room glass wall boundary
+      // Main office restored 100% to d4b5784 spaciousness (bistroTable on classic/mirrored, full 10x5 lounge on all 4)
+      assert.equal(layout.lounge.gw, 10, `${tag}: lounge width must stay 10`);
+      assert.equal(layout.lounge.gh, 5, `${tag}: lounge depth must be restored to full 5`);
+      if (layout.archetypeId === "classic" || layout.archetypeId === "mirrored") {
+        assert.ok(layout.espressoBar.bistroTable, `${tag}: full-size espressoBar must restore bistroTable`);
+        assert.equal(layout.espressoBar.gh, 12, `${tag}: full-size espressoBar depth must be 12`);
+      }
+
+      // 1) Zero pairwise furniture overlap; main-office items stay in floorBounds, annex items stay in east-wing outerRect (> maxX)
+      const br = layout.bedroom;
+      assert.ok(br, `${tag}: layout.bedroom must be defined`);
+      assert.equal(br.isAnnex, true, `${tag}: bedroom must be an attached side-wing annex`);
+      assert.equal(br.wingSide, "east", `${tag}: bedroom annex must attach on east wing`);
+      assert.ok(br.outerRect.gx > layout.floorBounds.maxX, `${tag}: bedroom annex must lie outside main floorBounds.maxX`);
+      assert.equal(br.outerRect.gx, 37);
+      assert.equal(br.outerRect.gy, 5);
+      assert.equal(br.outerRect.gw, 9);
+      assert.equal(br.outerRect.gh, 8);
+      assert.deepEqual(br.floorRect, { gx: 38, gy: 6, gw: 7, gh: 6 });
+      assert.ok(br.window && br.window.side === "north" && br.window.length >= 3, `${tag}: annex must expose north window spec`);
+
       const rects = collectSolidFurnitureRects(layout);
       for (let i = 0; i < rects.length; i++) {
+        const name = rects[i].name;
         const r = rects[i].rect;
-        assert.ok(
-          r.gx >= layout.floorBounds.minX &&
-            r.gx + r.gw - 1 <= layout.floorBounds.maxX &&
-            r.gy >= layout.floorBounds.minY &&
-            r.gy + r.gh - 1 <= layout.floorBounds.maxY,
-          `${tag}: ${rects[i].name} must stay inside interior floor bounds`,
-        );
+        if (name.startsWith("bedroom_")) {
+          const bounds = name.startsWith("bedroom_wall_") ? br.outerRect : br.floorRect;
+          assert.ok(
+            r.gx >= bounds.gx &&
+              r.gx + r.gw <= bounds.gx + bounds.gw &&
+              r.gy >= bounds.gy &&
+              r.gy + r.gh <= bounds.gy + bounds.gh,
+            `${tag}: ${name} must stay inside east-wing bedroom bounds`,
+          );
+          assert.ok(r.gx > layout.floorBounds.maxX, `${tag}: ${name} must stay outside main office floorBounds`);
+        } else {
+          assert.ok(
+            r.gx >= layout.floorBounds.minX &&
+              r.gx + r.gw - 1 <= layout.floorBounds.maxX &&
+              r.gy >= layout.floorBounds.minY &&
+              r.gy + r.gh - 1 <= layout.floorBounds.maxY,
+            `${tag}: ${name} must stay inside main interior floor bounds`,
+          );
+        }
         for (let j = i + 1; j < rects.length; j++) {
           assert.equal(
             rectsOverlap(r, rects[j].rect),
             false,
-            `${tag}: ${rects[i].name} overlaps ${rects[j].name}`,
+            `${tag}: ${name} overlaps ${rects[j].name}`,
           );
+        }
+      }
+
+      // 1b) Every void tile outside main office (1..36, 5..21) AND outside bedroom annex (37..45, 5..12) MUST be solid!
+      for (let y = 0; y < layout.rows; y++) {
+        for (let x = 0; x < layout.cols; x++) {
+          const inMain =
+            x >= layout.floorBounds.minX &&
+            x <= layout.floorBounds.maxX &&
+            y >= layout.floorBounds.minY &&
+            y <= layout.floorBounds.maxY;
+          const inAnnex =
+            x >= br.outerRect.gx &&
+            x < br.outerRect.gx + br.outerRect.gw &&
+            y >= br.outerRect.gy &&
+            y < br.outerRect.gy + br.outerRect.gh;
+          if (!inMain && !inAnnex) {
+            const vi = y * layout.cols + x;
+            assert.equal(layout.walkableGrid[vi], 1, `${tag}: void tile (${x},${y}) must be solid`);
+            assert.equal(layout.zoneGrid[vi], null, `${tag}: void tile (${x},${y}) must have null zone`);
+          }
         }
       }
 
@@ -188,12 +278,66 @@ test("all 4 archetypes × 4 themes × citizenCounts (1, 5, 10, 20) have zero ove
       );
       const seen = independentBfs(layout);
 
-      // Doorway + approach tiles must be walkable and reachable
+      // Doorway + approach tiles must be walkable and reachable (meeting room + east-wing bedroom west doorway)
       const mr = layout.meetingRoom;
       for (let dx = 0; dx < mr.door.width; dx++) {
         const doorIdx = mr.door.gy * layout.cols + (mr.door.gx + dx);
         assert.equal(layout.walkableGrid[doorIdx], 0, `${tag}: meeting room door tile must be open`);
         assert.ok(seen.has(doorIdx), `${tag}: meeting room door tile must be BFS-reachable`);
+      }
+
+      assert.equal(br.zone, "bedroom");
+      assert.equal(br.door.side, "west", `${tag}: east-wing bedroom doorway must open on west shared seam`);
+      assert.equal(br.door.gx, 37);
+      assert.equal(br.door.width, 2);
+      assert.equal(br.beds.length, OFFICE_BEDROOM_BED_COUNT, `${tag}: bedroom must have ${OFFICE_BEDROOM_BED_COUNT} beds`);
+      assert.deepEqual(
+        br.beds.map((b) => b.id),
+        [...OFFICE_BEDROOM_BED_IDS],
+        `${tag}: bedroom bed IDs must match canonical order`,
+      );
+      assert.ok(br.nightstands.length >= 2 && br.lamps.length >= 2, `${tag}: bedroom must include nightstands & bedside lamps`);
+      assert.equal(br.palette.blankets.length, 4, `${tag}: bedroom palette must define 4 blanket colors`);
+      assert.ok(layout.cameraPresets.bedroom && layout.cameraPresets.bedroom.label === "卧室", `${tag}: missing bedroom camera preset`);
+
+      // Bedroom 2-tile vertical west doorway + main-side & annex-side entry tiles open & BFS-reachable
+      const doorGx: number = br.door.gx;
+      const doorApproachX: number = br.door.approachX;
+      for (let dy = 0; dy < br.door.width; dy++) {
+        const y = br.door.gy + dy;
+        const bDoorIdx = y * layout.cols + doorGx;
+        const bMainIdx = y * layout.cols + doorApproachX;
+        const bInsideIdx = y * layout.cols + (doorGx + 1);
+        assert.equal(layout.walkableGrid[bDoorIdx], 0, `${tag}: bedroom door tile (${doorGx},${y}) must be open`);
+        assert.equal(layout.walkableGrid[bMainIdx], 0, `${tag}: bedroom main-side tile (${doorApproachX},${y}) must be open`);
+        assert.equal(layout.walkableGrid[bInsideIdx], 0, `${tag}: bedroom entry tile (${doorGx + 1},${y}) must be open`);
+        assert.ok(seen.has(bDoorIdx), `${tag}: bedroom door tile (${doorGx},${y}) must be BFS-reachable`);
+        assert.ok(seen.has(bMainIdx), `${tag}: bedroom main-side tile must be BFS-reachable`);
+        assert.ok(seen.has(bInsideIdx), `${tag}: bedroom entry tile must be BFS-reachable`);
+      }
+
+      // Every bed has distinct walkable BFS-reachable approach tile, interior sleep/pillow coords & capacity=1 slot
+      const bedApproaches = new Set<string>();
+      for (const bed of br.beds) {
+        assert.ok(
+          bed.pillowX >= bed.gx && bed.pillowX <= bed.gx + bed.gw && bed.pillowY >= bed.gy && bed.pillowY <= bed.gy + bed.gh,
+          `${tag}: ${bed.id} pillow must lie inside bed rect`,
+        );
+        assert.ok(
+          bed.sleepX >= bed.gx && bed.sleepX <= bed.gx + bed.gw && bed.sleepY >= bed.gy && bed.sleepY <= bed.gy + bed.gh,
+          `${tag}: ${bed.id} sleep pos must lie inside bed rect`,
+        );
+        const appKey = `${bed.approachX},${bed.approachY}`;
+        assert.equal(bedApproaches.has(appKey), false, `${tag}: duplicate bed approach tile ${appKey}`);
+        bedApproaches.add(appKey);
+        const ai = bed.approachY * layout.cols + bed.approachX;
+        assert.equal(layout.walkableGrid[ai], 0, `${tag}: ${bed.id} approach must be walkable`);
+        assert.ok(seen.has(ai), `${tag}: ${bed.id} approach must be BFS-reachable from all other zones`);
+        const slot = layout.slots[bed.slotId];
+        assert.ok(slot, `${tag}: missing slot ${bed.slotId}`);
+        assert.equal(slot.zone, "bedroom");
+        assert.equal(slot.bedId, bed.id);
+        assert.equal(slot.capacity, 1);
       }
 
       // Every single desk chair, meeting chair, espresso stool, whiteboard spot, trophy spot, resident & slot
@@ -250,6 +394,22 @@ test("all 4 archetypes × 4 themes × citizenCounts (1, 5, 10, 20) have zero ove
           mr.chairs[0].gy,
         );
         assert.ok(pathToMeeting.length > 0, `${tag}: A* must route into glass strategy room`);
+        for (const bed of br.beds) {
+          const pathFromDesk = pf.findPath(
+            layout.desks[0].chairX,
+            layout.desks[0].chairY,
+            bed.approachX,
+            bed.approachY,
+          );
+          assert.ok(pathFromDesk.length > 0, `${tag}: A* must route from desk into east-wing ${bed.id} approach`);
+          const pathBackToBar = pf.findPath(
+            bed.approachX,
+            bed.approachY,
+            layout.espressoBar.stools[0].gx,
+            layout.espressoBar.stools[0].gy,
+          );
+          assert.ok(pathBackToBar.length > 0, `${tag}: A* must route from east-wing ${bed.id} back to espressoBar`);
+        }
 
         const reservedTiles = new Set<string>();
         for (let c = 0; c < 20; c++) {
@@ -265,29 +425,48 @@ test("all 4 archetypes × 4 themes × citizenCounts (1, 5, 10, 20) have zero ove
 });
 
 test("coordinate mappers, interactive zones, render contract spec, and Vite office-3d chunking", () => {
-  // 3D full bounds [-9.5, 9.5] × [-6, 6]
+  // 3D full bounds anchored on main 38×24 office [-9.5, 9.5] × [-6, 6] + linear east-wing extrapolation (no clamping!)
   assert.deepEqual(gridToWorld3D(0, 0), { x: -9.5, z: -6 });
   assert.deepEqual(gridToWorld3D(38, 24), { x: 9.5, z: 6 });
+  assert.deepEqual(gridToWorld3D(46, 12), { x: 13.5, z: 0 });
   assert.deepEqual(world3DToGrid(0, 0), { gx: 19, gy: 12 });
+  assert.deepEqual(world3DToGrid(13.5, 0), { gx: 46, gy: 12 });
 
-  // 3D centered floor bounds round-trip
+  // 3D centered floor bounds round-trip + east-wing linear extrapolation (gx=37 flush at x=9.0, gx=46 -> x=13.5)
   const f3 = floorGridTo3D(19, 13.5);
   assert.deepEqual(f3, { x: 0, z: 0 });
   const back3 = world3DToFloorGrid(f3.x, f3.z);
   assert.equal(Math.abs(back3.gx - 19) < 1e-9, true);
   assert.equal(Math.abs(back3.gy - 13.5) < 1e-9, true);
+  assert.deepEqual(floorGridTo3D(37, 5), { x: 9, z: -5.1 });
+  const annex3 = floorGridTo3D(41.5, 9);
+  assert.equal(Math.abs(annex3.x - 11.25) < 1e-9, true);
+  assert.equal(Math.abs(annex3.z - -2.7) < 1e-9, true);
+  const backAnnex3 = world3DToFloorGrid(annex3.x, annex3.z);
+  assert.equal(Math.abs(backAnnex3.gx - 41.5) < 1e-9, true);
+  assert.equal(Math.abs(backAnnex3.gy - 9) < 1e-9, true);
 
-  // 2.5D iso round-trip
+  // 2.5D iso round-trip + east-wing linear extrapolation (gx=37 flush at ix=18.0, gx=46 -> ix=22.5)
   const iso = floorGridToIso(19, 13.5, 18, 12);
   assert.equal(Math.abs(iso.ix - 9) < 1e-9, true);
   assert.equal(Math.abs(iso.iy - 6) < 1e-9, true);
   const backIso = isoToFloorGrid(iso.ix, iso.iy, 18, 12);
   assert.equal(Math.abs(backIso.gx - 19) < 1e-9, true);
   assert.equal(Math.abs(backIso.gy - 13.5) < 1e-9, true);
+  const annexEdgeIso = floorGridToIso(37, 5, 18, 12);
+  assert.equal(Math.abs(annexEdgeIso.ix - 18) < 1e-9, true);
+  assert.equal(Math.abs(annexEdgeIso.iy - 0) < 1e-9, true);
+  const annexIso = floorGridToIso(46, 12, 18, 12);
+  assert.equal(Math.abs(annexIso.ix - 22.5) < 1e-9, true);
+  const backAnnexIso = isoToFloorGrid(annexIso.ix, annexIso.iy, 18, 12);
+  assert.equal(Math.abs(backAnnexIso.gx - 46) < 1e-9, true);
+  assert.equal(Math.abs(backAnnexIso.gy - 12) < 1e-9, true);
 
-  // Pixel round-trip
+  // Pixel round-trip (including east-wing annex coords beyond 608px)
   assert.deepEqual(gridToPixel(10, 5), { x: 160, y: 80 });
   assert.deepEqual(pixelToGrid(160, 80), { gx: 10, gy: 5 });
+  assert.deepEqual(gridToPixel(46, 24), { x: 736, y: 384 });
+  assert.deepEqual(pixelToGrid(736, 384), { gx: 46, gy: 24 });
 
   // Interactive zone hit-testing & contract spec
   const layout = generateOfficeLayout("contract_group", 0, 4);
@@ -303,6 +482,13 @@ test("coordinate mappers, interactive zones, render contract spec, and Vite offi
   assert.equal(barHit?.action, "tavern");
   const trophyHit = getInteractiveZoneAt(layout, layout.trophyShelf.gx + 1, layout.trophyShelf.gy + 0.5);
   assert.equal(trophyHit?.action, "trophies");
+  const bedHit = getInteractiveZoneAt(
+    layout,
+    layout.bedroom.gx + layout.bedroom.gw * 0.5,
+    layout.bedroom.gy + layout.bedroom.gh * 0.5,
+  );
+  assert.equal(bedHit?.action, "bedroom");
+  assert.equal(bedHit?.zone, "bedroom");
 
   const contract = getOfficeRenderContractSpec();
   assert.deepEqual(contract.styles, OFFICE_ENGINE_STYLES);

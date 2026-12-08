@@ -28,8 +28,15 @@ import { beijingTimestamp } from "../shared/time";
 import { TOWN_RESIDENT_BY_ID, pickResidentLine } from "../shared/town-residents";
 import {
   DEFAULT_VIVIDNESS_TIER,
+  DEFAULT_WAKE_OVERRIDE_MS,
+  MAX_WAKE_OVERRIDE_MS,
+  MIN_WAKE_OVERRIDE_MS,
   TOWN_AMBIENT_WEATHERS,
   TOWN_DAY_CYCLE_MS,
+  TOWN_NIGHT_SLEEP_END_HOUR,
+  TOWN_NIGHT_SLEEP_START_HOUR,
+  TOWN_NOON_NAP_END_HOUR,
+  TOWN_NOON_NAP_START_HOUR,
   TOWN_WEATHERS,
   TOWN_WEATHER_LABELS,
   VIVIDNESS_DAILY_TOKEN_CAPS,
@@ -37,6 +44,7 @@ import {
   dayPhaseForHour,
   formatTownHour,
   isTownWeatherId,
+  scheduledRestForHour,
   type NpcWorldState,
   type TownState,
 } from "../shared/town-types";
@@ -183,9 +191,9 @@ test("real-world synchronized wall clock (Beijing local hours/minutes) & exact 5
   assert.equal(dayPhaseForHour(21.5), "night");
 });
 
-test("cozy late-night awake guardrail caps non-sleeping casual nap ratio at <= 25% when viewer is online", async () => {
-  const lateNight = beijingTimestamp(2026, 11, 6, 23, 30); // 23:30 CST (night)
-  const { store, engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => lateNight });
+test("cozy pre-bedtime late-night awake guardrail caps casual autonomous nap ratio at <= 25% when viewer is online", async () => {
+  const preBedNight = beijingTimestamp(2026, 11, 6, 22, 0); // 22:00 CST (night phase 21:30+, before 22:30 bedtime)
+  const { store, engine, makeEmp, close } = await createTownFixture({ withModel: false, now: () => preBedNight });
   try {
     const ids: string[] = [];
     for (let i = 0; i < 8; i++) ids.push(await makeEmp(`夜班同事${i + 1}`, "u1"));
@@ -196,23 +204,25 @@ test("cozy late-night awake guardrail caps non-sleeping casual nap ratio at <= 2
     const group = await engine.groups.create(u1, { name: "深夜暖灯工作室", employees: [...ids, sleepingId] });
     // Force all 8 awake NPCs into autonomous low-energy nap right before snapshot/tick
     for (let i = 0; i < ids.length; i++) {
-      const world = await engine.town.ensureNpcWorld(group.id, ids[i], lateNight);
+      const world = await engine.town.ensureNpcWorld(group.id, ids[i], preBedNight);
       world.zone = "residence";
       world.activity = "nap";
       world.priority = "autonomous";
       world.needs.energy = 10 + i * 2;
-      world.lastMovedAt = lateNight;
+      world.lastMovedAt = preBedNight;
       await store.save(NPC_WORLD_STATE_KIND, `g:${group.id}:${ids[i]}`, world);
     }
 
-    // Active viewer opens snapshot at 23:30 -> at most floor(8 * 0.25) = 2 may remain napping!
+    // Active viewer opens snapshot at 22:00 (before 22:30 bedtime) -> at most floor(8 * 0.25) = 2 casual nappers!
     const snap = await engine.town.getSnapshot(u1, group.id);
+    assert.equal(snap.town.scheduledRest, "none");
     const awakeNpcs = snap.npcs.filter((n) => !n.sleeping);
     const nappingCount = awakeNpcs.filter((n) => n.activity === "nap").length;
     assert.equal(awakeNpcs.length, 8);
-    assert(nappingCount <= 2, `expected <= 25% (<=2/8) napping at night when viewer online, got ${nappingCount}`);
+    assert(nappingCount <= 2, `expected <= 25% (<=2/8) casual napping at 22:00 when viewer online, got ${nappingCount}`);
     const manualSleeper = snap.npcs.find((n) => n.employeeId === sleepingId);
     assert.equal(manualSleeper?.activity, "sleeping_mode", "manual sleeping mode must stay untouched");
+    assert.equal(manualSleeper?.restState, "none", "manual sleeping mode must stay distinct from scheduled restState");
 
     // Pure check: 3 awake NPCs -> 0 napping (floor(0.75) = 0 <= 25%); offline viewer -> guardrail skipped
     const mkWorld = (id: string, energy: number): NpcWorldState => ({
@@ -224,16 +234,364 @@ test("cozy late-night awake guardrail caps non-sleeping casual nap ratio at <= 2
       priority: "autonomous",
       needs: { energy, social: 50, focus: 50, curiosity: 50 },
       stateVersion: 1,
-      lastMovedAt: lateNight,
+      lastMovedAt: preBedNight,
       lastEncounterAt: 0,
       lastBubbleAt: 0,
-      updatedAt: lateNight,
+      updatedAt: preBedNight,
     });
     const offlineRows = [1, 2, 3].map((i) => ({ employeeId: `e${i}`, sleeping: false, world: mkWorld(`e${i}`, 20) }));
-    assert.equal(enforceLateNightAwakeGuardrail(offlineRows, { townHour: 23.5, viewerOnline: false, now: lateNight }).length, 0);
-    const woken = enforceLateNightAwakeGuardrail(offlineRows, { townHour: 23.5, viewerOnline: true, now: lateNight });
-    assert.equal(woken.length, 3, "with 3 awake NPCs, floor(3*0.25)=0 may nap while viewer watches");
+    assert.equal(enforceLateNightAwakeGuardrail(offlineRows, { townHour: 22.0, viewerOnline: false, now: preBedNight }).length, 0);
+    const woken = enforceLateNightAwakeGuardrail(offlineRows, { townHour: 22.0, viewerOnline: true, now: preBedNight });
+    assert.equal(woken.length, 3, "with 3 awake NPCs, floor(3*0.25)=0 may casually nap while viewer watches");
     assert.equal(offlineRows.filter((r) => r.world.activity === "nap").length, 0);
+  } finally {
+    await close();
+  }
+});
+
+test("bedroom rest schedule (noon nap 12:00–13:30, night sleep 22:30–07:30), unique bed assignment + lounge overflow, busy immunity, auto-wake, zero LLM tokens & manual wake", async () => {
+  // 1) Exact exported Beijing window boundaries
+  assert.equal(TOWN_NOON_NAP_START_HOUR, 12);
+  assert.equal(TOWN_NOON_NAP_END_HOUR, 13.5);
+  assert.equal(TOWN_NIGHT_SLEEP_START_HOUR, 22.5);
+  assert.equal(TOWN_NIGHT_SLEEP_END_HOUR, 7.5);
+  assert.equal(scheduledRestForHour(7.49), "sleep");
+  assert.equal(scheduledRestForHour(7.5), "none");
+  assert.equal(scheduledRestForHour(10.0), "none");
+  assert.equal(scheduledRestForHour(11.99), "none");
+  assert.equal(scheduledRestForHour(12.0), "nap");
+  assert.equal(scheduledRestForHour(13.0), "nap");
+  assert.equal(scheduledRestForHour(13.49), "nap");
+  assert.equal(scheduledRestForHour(13.5), "none");
+  assert.equal(scheduledRestForHour(15.0), "none");
+  assert.equal(scheduledRestForHour(22.49), "none");
+  assert.equal(scheduledRestForHour(22.5), "sleep");
+  assert.equal(scheduledRestForHour(23.99), "sleep");
+  assert.equal(scheduledRestForHour(0.0), "sleep");
+
+  let fakeNow = beijingTimestamp(2026, 11, 6, 10, 0); // 10:00 CST (normal work hour)
+  const { store, engine, makeEmp, close } = await createTownFixture({ withModel: true, now: () => fakeNow });
+  try {
+    let llmCalls = 0;
+    engine.providers.chat = (async () => {
+      llmCalls++;
+      return { role: "assistant", text: "ok" };
+    }) as any;
+
+    const empIds: string[] = [];
+    for (let i = 0; i < 7; i++) empIds.push(await makeEmp(`小睡${i + 1}`, "u1"));
+    const busyRunId = await makeEmp("卷王运行中", "u1");
+    const busyWaitId = await makeEmp("等审批同事", "u1");
+    const busyQueueId = await makeEmp("排队任务同事", "u1");
+    const manualSleepId = await makeEmp("手动休眠同事", "u1");
+
+    const wRun = await engine.employee.for(busyRunId);
+    await wRun.update((st) => {
+      st.tasks.push({
+        id: "t_busy_run",
+        text: "紧急重构主链路",
+        status: "running",
+        createdAt: fakeNow - 60_000,
+        profile: busyRunId,
+        cwd: ".",
+        owner: { token: "", name: "alice" },
+      });
+    });
+    const wWait = await engine.employee.for(busyWaitId);
+    await wWait.update((st) => {
+      st.tasks.push({
+        id: "t_busy_wait",
+        text: "等待审批上线",
+        status: "approval",
+        createdAt: fakeNow - 30_000,
+        profile: busyWaitId,
+        cwd: ".",
+        owner: { token: "", name: "alice" },
+      });
+    });
+    const wQueue = await engine.employee.for(busyQueueId);
+    await wQueue.update((st) => {
+      st.tasks.push({
+        id: "t_busy_queue",
+        text: "排队处理数据同步",
+        status: "queued",
+        createdAt: fakeNow - 20_000,
+        profile: busyQueueId,
+        cwd: ".",
+        owner: { token: "", name: "alice" },
+      });
+    });
+    // One idle bot has a future recurring cron task (status="deferred" with schedule) -> MUST still be allowed to rest!
+    const wCron = await engine.employee.for(empIds[0]);
+    await wCron.update((st) => {
+      st.tasks.push({
+        id: "t_future_cron",
+        text: "明早九点巡检",
+        status: "deferred",
+        createdAt: fakeNow - 10_000,
+        profile: empIds[0],
+        cwd: ".",
+        owner: { token: "", name: "alice" },
+        schedule: { dueAt: fakeNow + 24 * 3_600_000, request: "每天 09:00" },
+      });
+    });
+    const wManual = await engine.employee.for(manualSleepId);
+    await wManual.update((st) => { st.sleeping = true; });
+
+    const group = await engine.groups.create(u1, {
+      name: "午休卧室测试组",
+      employees: [...empIds, busyRunId, busyWaitId, busyQueueId, manualSleepId],
+    });
+    await engine.town.updateSettings(u1, group.id, { vividness: "vivid" });
+
+    // 2) Normal work hours (10:00 CST): all 7 idle bots awake, restState="none", zero beds claimed
+    const snapWork = await engine.town.getSnapshot(u1, group.id);
+    assert.equal(snapWork.town.scheduledRest, "none");
+    for (const id of empIds) {
+      const n = snapWork.npcs.find((x) => x.employeeId === id)!;
+      assert.equal(n.priority, "autonomous");
+      assert.equal(n.restState, "none");
+      assert.equal(n.bedId, undefined);
+    }
+
+    // 3) Noon nap (12:15 CST): 7 idle bots nap — 4 on unique bedroom beds, 3 overflow to lounge sofa/rest slots!
+    fakeNow = beijingTimestamp(2026, 11, 6, 12, 15);
+    const snapNoon = await engine.town.getSnapshot(u1, group.id);
+    assert.equal(snapNoon.town.scheduledRest, "nap");
+    const noonIdle = empIds.map((id) => snapNoon.npcs.find((x) => x.employeeId === id)!);
+    for (const n of noonIdle) {
+      assert.equal(n.priority, "scheduled_rest", `${n.name} should enter scheduled_rest at 12:15`);
+      assert.equal(n.activity, "nap");
+      assert.equal(n.restState, "nap");
+    }
+    const noonBedHolders = noonIdle.filter((n) => n.bedId);
+    const noonOverflow = noonIdle.filter((n) => !n.bedId);
+    assert.equal(noonBedHolders.length, 4, "exactly 4 idle bots should claim the 4 bedroom beds");
+    assert.equal(new Set(noonBedHolders.map((n) => n.bedId)).size, 4, "all 4 bedIds must be strictly unique");
+    for (const bh of noonBedHolders) {
+      assert.equal(bh.zone, "bedroom");
+      assert.equal(bh.slotId, `bedroom_${bh.bedId}`);
+    }
+    assert.equal(noonOverflow.length, 3, "excess 3 idle bots should overflow onto lounge/residence slots");
+    assert.equal(new Set(noonOverflow.map((n) => n.slotId)).size, 3, "overflow rest slots must be distinct");
+    for (const ov of noonOverflow) {
+      assert.ok(ov.zone === "residence" || ov.zone === "plaza", `overflow zone must be residence/plaza, got ${ov.zone}`);
+    }
+
+    // Busy bots NEVER nap; manual sleeping bot stays sleeping_mode & never steals a bed!
+    const nRun = snapNoon.npcs.find((x) => x.employeeId === busyRunId)!;
+    const nWait = snapNoon.npcs.find((x) => x.employeeId === busyWaitId)!;
+    const nQueue = snapNoon.npcs.find((x) => x.employeeId === busyQueueId)!;
+    const nManual = snapNoon.npcs.find((x) => x.employeeId === manualSleepId)!;
+    assert.equal(nRun.priority, "task_running");
+    assert.equal(nRun.restState, "none");
+    assert.equal(nRun.bedId, undefined);
+    assert.equal(nWait.priority, "task_attention");
+    assert.equal(nWait.restState, "none");
+    assert.equal(nQueue.priority, "task_running");
+    assert.equal(nQueue.restState, "none");
+    assert.equal(nManual.priority, "sleeping");
+    assert.equal(nManual.activity, "sleeping_mode");
+    assert.equal(nManual.restState, "none");
+    assert.equal(nManual.bedId, undefined);
+
+    // Sticky bed assignment on subsequent tick (no shuffling!) + 0 LLM drama tokens while resting
+    const bedMapBefore = new Map(noonBedHolders.map((n) => [n.employeeId, n.bedId]));
+    llmCalls = 0; // exclude offline-return Studio Briefing from 10:00 -> 12:15 (>2h offline jump)
+    fakeNow = beijingTimestamp(2026, 11, 6, 12, 20);
+    await engine.town.tickGroup(group.id, fakeNow);
+    for (const [eid, bid] of bedMapBefore) {
+      const w = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${eid}`);
+      assert.equal(w?.bedId, bid, "bed claim must remain sticky across ticks");
+    }
+
+    // Zero LLM drama tokens spent on ticks or direct bubble/encounter generation while resting!
+    const townNoon = await engine.town.ensureTownState(group.id, fakeNow);
+    const sleeperA = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empIds[0]}`);
+    const sleeperB = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${empIds[1]}`);
+    assert(sleeperA && sleeperB);
+    const noBubble = await engine.town.drama.generateStreetBubble({
+      groupId: group.id,
+      town: townNoon,
+      townHour: 12.33,
+      actor: { employeeId: empIds[0], name: "小睡1", soul: await ensureSoul(store, empIds[0], fakeNow), mood: "serene", world: sleeperA },
+      paused: false,
+      userId: "u1",
+      verifyState: (exp) => engine.town.verifyStateVersions(group.id, exp),
+      onTokensUsed: async () => {},
+    });
+    assert.equal(noBubble, undefined, "generateStreetBubble must skip resting NPCs");
+    const noEnc = await engine.town.drama.generateEncounter({
+      groupId: group.id,
+      town: townNoon,
+      townHour: 12.33,
+      actorA: { employeeId: empIds[0], name: "小睡1", soul: await ensureSoul(store, empIds[0], fakeNow), mood: "serene", world: sleeperA },
+      actorB: { employeeId: empIds[1], name: "小睡2", soul: await ensureSoul(store, empIds[1], fakeNow), mood: "serene", world: sleeperB },
+      paused: false,
+      userId: "u1",
+      verifyState: (exp) => engine.town.verifyStateVersions(group.id, exp),
+      onTokensUsed: async () => {},
+    });
+    assert.equal(noEnc, undefined, "generateEncounter must skip resting NPCs during rest window");
+    await sleep(15);
+    assert.equal(llmCalls, 0, "sleeping/napping bots must consume 0 LLM drama tokens");
+
+    // 4) Leaving noon nap (13:30 CST): all idle bots wake up automatically and free all beds
+    fakeNow = beijingTimestamp(2026, 11, 6, 13, 30);
+    const snapAfternoon = await engine.town.getSnapshot(u1, group.id);
+    assert.equal(snapAfternoon.town.scheduledRest, "none");
+    for (const id of empIds) {
+      const n = snapAfternoon.npcs.find((x) => x.employeeId === id)!;
+      assert.equal(n.priority, "autonomous");
+      assert.equal(n.restState, "none");
+      assert.equal(n.bedId, undefined);
+    }
+
+    // 5) Night sleep (23:30 CST): idle bots enter activity="sleep", restState="sleep"
+    fakeNow = beijingTimestamp(2026, 11, 6, 23, 30);
+    const snapNight = await engine.town.getSnapshot(u1, group.id);
+    assert.equal(snapNight.town.scheduledRest, "sleep");
+    const nightIdle = empIds.map((id) => snapNight.npcs.find((x) => x.employeeId === id)!);
+    assert.equal(nightIdle.filter((n) => n.activity === "sleep" && n.restState === "sleep").length, 7);
+    assert.equal(new Set(nightIdle.filter((n) => n.bedId).map((n) => n.bedId)).size, 4);
+    assert.equal(snapNight.npcs.find((x) => x.employeeId === busyRunId)?.priority, "task_running");
+
+    // Still 0 LLM drama calls at night while idle bots sleep!
+    llmCalls = 0; // exclude offline-return Studio Briefing from 13:30 -> 23:30 (>2h offline jump)
+    await engine.town.tickGroup(group.id, fakeNow + 5_000);
+    await sleep(15);
+    assert.equal(llmCalls, 0, "night sleepers must consume 0 LLM drama tokens");
+
+    const events: any[] = [];
+    engine.events.on("event", (ev) => events.push(ev));
+
+    // 6) Manual wakeNpc: wakes a bed holder, sets wakeOverrideUntil (default 60m), frees bed, emits npc_intent + wake bubble!
+    const holderA = nightIdle.find((n) => n.bedId)!;
+    const wakeRes = await engine.town.wakeNpc(u1, group.id, holderA.employeeId, { reason: "紧急发版" });
+    assert.equal(wakeRes.ok, true);
+    assert.equal(wakeRes.woken, true);
+    assert.equal(wakeRes.alreadyAwake, false);
+    assert.equal(wakeRes.manualSleeping, false);
+    assert.equal(wakeRes.restState, "none");
+    assert.equal(wakeRes.bedId, null);
+    assert.equal(wakeRes.zone, "workshop");
+    assert.equal(wakeRes.activity, "work_desk");
+    assert.equal(wakeRes.wakeOverrideUntil, fakeNow + DEFAULT_WAKE_OVERRIDE_MS);
+    assert.ok(wakeRes.bubble?.text && wakeRes.bubble.text.length > 0);
+    assert.ok(
+      events.some(
+        (e) =>
+          e.type === "npc_intent" &&
+          e.data?.intents?.some((it: any) => it.employeeId === holderA.employeeId && it.bedId === null && it.restState === "none"),
+      ),
+      "manual wake must emit SSE npc_intent clearing bedId",
+    );
+
+    // Duration clamping & coffee destination cue
+    const holderB = nightIdle.find((n) => n.bedId && n.employeeId !== holderA.employeeId)!;
+    const coffeeWake = await engine.town.wakeNpc(u1, group.id, holderB.employeeId, {
+      reason: "喝杯咖啡提神",
+      durationMs: 1_000, // below min -> clamped to MIN_WAKE_OVERRIDE_MS
+    });
+    assert.equal(coffeeWake.zone, "tavern");
+    assert.equal(coffeeWake.activity, "sit_coffee");
+    assert.equal(coffeeWake.wakeOverrideUntil, fakeNow + MIN_WAKE_OVERRIDE_MS);
+    const maxWake = await engine.town.wakeNpc(u1, group.id, holderB.employeeId, { durationMs: 999 * 3_600_000 });
+    assert.equal(maxWake.alreadyAwake, true);
+    assert.equal(maxWake.wakeOverrideUntil, fakeNow + MAX_WAKE_OVERRIDE_MS);
+
+    // Manual sleeping employee is NOT mutated by wakeNpc
+    const manualWake = await engine.town.wakeNpc(u1, group.id, manualSleepId);
+    assert.equal(manualWake.ok, true);
+    assert.equal(manualWake.woken, false);
+    assert.equal(manualWake.manualSleeping, true);
+    assert.equal((await wManual.profile()).sleeping, true);
+
+    // Freed beds are picked up on next tick by waiting overflow bots (keeping 4 beds full & unique)
+    fakeNow += 10_000;
+    const afterWakeSnap = await engine.town.getSnapshot(u1, group.id);
+    assert.equal(afterWakeSnap.npcs.find((x) => x.employeeId === holderA.employeeId)?.restState, "none", "woken bot stays awake");
+    const stillSleeping = empIds
+      .filter((id) => id !== holderA.employeeId && id !== holderB.employeeId)
+      .map((id) => afterWakeSnap.npcs.find((x) => x.employeeId === id)!);
+    assert.equal(stillSleeping.filter((n) => n.bedId).length, 4, "overflow bots move into the freed beds");
+
+    // 7) Auto-wake on new task start (observeEmployeeChanged)
+    const sleeperForTask = stillSleeping.find((n) => n.bedId)!;
+    const wTaskTarget = await engine.employee.for(sleeperForTask.employeeId);
+    await wTaskTarget.update((st) => {
+      st.tasks.push({
+        id: "t_auto_wake_1",
+        text: "排查半夜告警",
+        status: "running",
+        createdAt: fakeNow,
+        profile: sleeperForTask.employeeId,
+        cwd: ".",
+        owner: { token: "", name: "alice" },
+      });
+    });
+    events.length = 0;
+    await engine.town.observeEmployeeChanged(sleeperForTask.employeeId, fakeNow);
+    const wAfterTask = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${sleeperForTask.employeeId}`);
+    assert.equal(wAfterTask?.priority, "task_running");
+    assert.equal(wAfterTask?.restState, "none");
+    assert.equal(wAfterTask?.bedId, undefined);
+    assert.ok((wAfterTask?.wakeOverrideUntil || 0) > fakeNow);
+    assert.ok(events.some((e) => e.type === "npc_bubble" && e.data?.bubble?.actorId === sleeperForTask.employeeId));
+
+    // 8) Auto-wake on board-post targeting ONLY the mentioned sleeping bot (leaves other sleeper undisturbed!)
+    const remainingSleepers = stillSleeping.filter((n) => n.employeeId !== sleeperForTask.employeeId);
+    const boardTarget = remainingSleepers[0];
+    const untouchedSleeper = remainingSleepers[1];
+    await engine.town.postToBoard(u1, group.id, { text: `@${boardTarget.name} 看一下线上指标` });
+    const wBoardTarget = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${boardTarget.employeeId}`);
+    const wUntouched = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${untouchedSleeper.employeeId}`);
+    assert.equal(wBoardTarget?.restState, "none");
+    assert.equal(wBoardTarget?.bedId, undefined);
+    assert.equal(wUntouched?.restState, "sleep", "unmentioned sleeping bot must NOT be disturbed by board post");
+
+    // 9) Auto-wake on private 1v1 chat start + returning to bed when user says "回去继续睡吧"
+    await engine.town.observePrivateChatStart(untouchedSleeper.employeeId, fakeNow + 1000);
+    let wChat = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${untouchedSleeper.employeeId}`);
+    assert.equal(wChat?.priority, "talking_to_player");
+    assert.equal(wChat?.restState, "none");
+    assert.equal(wChat?.bedId, undefined);
+    assert.notEqual(wChat?.zone, "bedroom");
+    await engine.town.observePrivateChatEnd(untouchedSleeper.employeeId, "没事啦，你回去继续睡吧", fakeNow + 2000);
+    wChat = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${untouchedSleeper.employeeId}`);
+    assert.equal(wChat?.priority, "scheduled_rest");
+    assert.equal(wChat?.activity, "sleep");
+    assert.equal(wChat?.wakeOverrideUntil, undefined);
+
+    // 10) Auto-wake on group chat turn (observeGroupMemberTurn)
+    const groupTarget = remainingSleepers[2];
+    engine.town.observeGroupMemberTurn(group.id, 999, groupTarget.employeeId);
+    await sleep(20);
+    const wGroup = await store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${group.id}:${groupTarget.employeeId}`);
+    assert.equal(wGroup?.restState, "none");
+    assert.equal(wGroup?.bedId, undefined);
+
+    // 11) After wakeOverrideUntil expires during night window, holderA smoothly goes back to sleep; at 07:30 wakes up!
+    fakeNow = beijingTimestamp(2026, 11, 7, 1, 0); // 01:00 CST (+90m > 60m override)
+    const snapLate = await engine.town.getSnapshot(u1, group.id);
+    assert.equal(snapLate.npcs.find((x) => x.employeeId === holderA.employeeId)?.restState, "sleep");
+
+    // 12) wakeAllNpcs wakes all sleeping non-manual bots and skips manual sleeper
+    const allWake = await engine.town.wakeAllNpcs(u1, group.id, { reason: "全员复盘" });
+    assert.equal(allWake.ok, true);
+    assert.ok(allWake.wokenIds.length >= 1);
+    assert.deepEqual(allWake.skippedManualSleepingIds, [manualSleepId]);
+
+    // 13) Morning wake-up at 07:30 CST
+    fakeNow = beijingTimestamp(2026, 11, 7, 7, 30);
+    const snapMorning = await engine.town.getSnapshot(u1, group.id);
+    assert.equal(snapMorning.town.scheduledRest, "none");
+    for (const id of empIds) {
+      if (id === sleeperForTask.employeeId) continue;
+      const n = snapMorning.npcs.find((x) => x.employeeId === id)!;
+      assert.equal(n.restState, "none");
+      assert.equal(n.bedId, undefined);
+    }
   } finally {
     await close();
   }
@@ -1321,6 +1679,44 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
   assert.equal(opVp.status, 200);
   assert.equal(opVp.json.ok, true);
 
+  // Force NPC into scheduled_rest (before board-post triggers async group turns) to verify wake HTTP API & SSE delivery
+  const rawNpcWorld = await application.store.object<NpcWorldState>(NPC_WORLD_STATE_KIND, `g:${gid}:${empId}`);
+  assert(rawNpcWorld);
+  rawNpcWorld.zone = "bedroom";
+  rawNpcWorld.slotId = "bedroom_bed_1";
+  rawNpcWorld.activity = "sleep";
+  rawNpcWorld.priority = "scheduled_rest";
+  rawNpcWorld.restState = "sleep";
+  rawNpcWorld.bedId = "bed_1";
+  rawNpcWorld.wakeOverrideUntil = undefined;
+  await application.store.save(NPC_WORLD_STATE_KIND, `g:${gid}:${empId}`, rawNpcWorld);
+
+  const wakeEvents: any[] = [];
+  const onWakeEv = (ev: any) => wakeEvents.push(ev);
+  application.engine.events.on("event", onWakeEv);
+  const opWake = await req(
+    `/groups/${gid}/town/npcs/${empId}/wake`,
+    "POST",
+    { reason: "上线前检查", durationMs: 45 * 60_000 },
+    op,
+  );
+  application.engine.events.off("event", onWakeEv);
+  assert.equal(opWake.status, 200);
+  assert.equal(opWake.json.ok, true);
+  assert.equal(opWake.json.woken, true);
+  assert.equal(opWake.json.employeeId, empId);
+  assert.equal(opWake.json.restState, "none");
+  assert.equal(opWake.json.bedId, null);
+  assert.equal(opWake.json.zone, "workshop");
+  assert.equal(opWake.json.activity, "work_desk");
+  assert.ok(typeof opWake.json.wakeOverrideUntil === "number" && opWake.json.wakeOverrideUntil > Date.now());
+  assert.ok(wakeEvents.some((e) => e.type === "npc_intent" && e.data?.groupId === gid));
+  assert.ok(wakeEvents.some((e) => e.type === "npc_bubble" && e.data?.groupId === gid));
+
+  const opWakeAll = await req(`/groups/${gid}/town/wake-all`, "POST", { reason: "早会" }, op);
+  assert.equal(opWakeAll.status, 200);
+  assert.equal(opWakeAll.json.ok, true);
+
   const opBoard = await req(`/groups/${gid}/town/board-post`, "POST", { text: "帮我看看今天有什么新活", targetEmployeeIds: [empId] }, op);
   assert.equal(opBoard.status, 200);
   assert.equal(opBoard.json.gatherReaction.phase, "gather");
@@ -1329,6 +1725,7 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
   const opDossier = await req(`/groups/${gid}/town/npcs/${empId}/dossier`, "GET", undefined, op);
   assert.equal(opDossier.status, 200);
   assert.equal(opDossier.json.employeeId, empId);
+  assert.ok(typeof opDossier.json.restState === "string");
   assert.ok(typeof opDossier.json.lifeBeat === "string" && opDossier.json.lifeBeat.length > 0);
   assert(!JSON.stringify(opDossier.json).includes('"affinity"'));
 
@@ -1364,10 +1761,14 @@ test("HTTP /api/groups/:id/town/* auth, RBAC (operator vs viewer vs non-member),
   assert.equal((await req(`/groups/${gid}/town/board-post`, "POST", { text: "viewer post" }, viewer)).status, 403);
   assert.equal((await req(`/groups/${gid}/town/tavern-topic`, "POST", { random: true }, viewer)).status, 403);
   assert.equal((await req(`/groups/${gid}/town/side-quests`, "POST", {}, viewer)).status, 403);
+  assert.equal((await req(`/groups/${gid}/town/npcs/${empId}/wake`, "POST", { reason: "viewer wake" }, viewer)).status, 403);
+  assert.equal((await req(`/groups/${gid}/town/wake-all`, "POST", {}, viewer)).status, 403);
 
   // 4) Outsider non-member -> denied!
   const outSnap = await req(`/groups/${gid}/town/snapshot`, "GET", undefined, outsider);
   assert(outSnap.status >= 400, `non-member must be rejected, got ${outSnap.status}`);
+  const outWake = await req(`/groups/${gid}/town/npcs/${empId}/wake`, "POST", {}, outsider);
+  assert(outWake.status >= 400, `non-member wake must be rejected, got ${outWake.status}`);
 
   // 5) SSE eventAllowed checks group membership accurately
   assert.equal(await eventAllowed({ id: op.id, role: "operator" } as any, { type: "npc_intent", data: { groupId: gid } }), true);

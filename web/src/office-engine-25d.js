@@ -64,8 +64,8 @@ const EXT_WEATHER_STRIDE = 7; // u, v, speedU, speedV, size, phase, variant
 const TEXT_WIDTH_CACHE_MAX = 512;
 const BUBBLE_WRAP_CACHE_MAX = 256;
 
-const MAX_ENTITIES = 160;
-const MAX_TOPO_EDGES = 6400;
+const MAX_ENTITIES = 192;
+const MAX_TOPO_EDGES = 12000;
 
 const PK_PETAL = 2;
 const PK_LEAF = 3;
@@ -114,6 +114,10 @@ const EK_POUF = 15;
 const EK_FLOOR_LAMP = 16;
 const EK_PLANT = 17;
 const EK_ACTOR = 18;
+const EK_BEDROOM_WALL = 19;
+const EK_BED = 20;
+const EK_NIGHTSTAND = 21;
+const EK_BEDROOM_CURTAIN = 22;
 
 const CONFETTI_COLORS = Object.freeze([
   "#f59e0b",
@@ -307,7 +311,8 @@ const ACTIVITY_LABELS_OFFICE = Object.freeze({
   stroll: "在工作室走动活动",
   work_desk: "工位专注推进中",
   sit_coffee: "在茶水间喝手冲咖啡",
-  nap: "在休息区沙发小憩",
+  nap: "正在午休小憩",
+  sleep: "正在卧室安睡",
   sleeping_mode: "静音休息模式",
   carry_depart: "正前往目标工位",
   alert_help: "等待你的协助确认",
@@ -1665,6 +1670,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     townHour: 10.2,
     townDay: 1,
     dayPhase: "day",
+    scheduledRest: "none",
     dayCycleMs: DAY_CYCLE_DEFAULT_MS,
     weather: "sparkle_sun",
     vividness: "vivid",
@@ -1772,6 +1778,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
   const topoState = new Uint8Array(MAX_ENTITIES);
   const topoOut = new Int32Array(MAX_ENTITIES);
   const occupiedSlotsScratch = new Set();
+  const occupyingActorByBedId = new Map();
 
   // Zero-GC Overlay Scratch Arrays
   const placedRectsScratch = [];
@@ -1799,40 +1806,52 @@ export function createOfficeEngine25D(canvas, options = {}) {
   let lastViewportSummaryKey = "";
   let stripUserInteractedAt = 0;
 
-  // Tight architectural diorama bounds (excluding sky/shadow margin) for overview framing
-  const DIORAMA_BOUNDS = (() => {
+  // Tight architectural diorama bounds (updated automatically for the L-shaped East-Wing Annex)
+  const DIORAMA_BOUNDS = {
+    minX: 0, maxX: 0, minY: 0, maxY: 0, width: 1, height: 1, centerX: 0, centerY: 0,
+  };
+  // Diorama world bounds in isometric world pixels (padded for panning & exterior particles)
+  const WORLD_BOUNDS = {
+    minX: 0, maxX: 0, minY: 0, maxY: 0, centerX: 0, centerY: 0,
+  };
+
+  function syncDioramaBounds(annexMaxX = ISO_COLS, annexMaxY = 0) {
     const wallThick = 0.24;
+    const neX = Math.max(ISO_COLS, annexMaxX);
     const c00 = isoToWorld(-wallThick, -wallThick, WALL_H);
-    const c10 = isoToWorld(ISO_COLS, -wallThick, 0);
+    const c10 = isoToWorld(neX, -wallThick, 0);
     const c01 = isoToWorld(-wallThick, ISO_ROWS, 0);
     const c11 = isoToWorld(ISO_COLS, ISO_ROWS, -PLINTH_H);
-    return {
-      minX: c01.x,
-      maxX: c10.x,
-      minY: c00.y,
-      maxY: c11.y,
-      width: c10.x - c01.x,
-      height: c11.y - c00.y,
-      centerX: (c01.x + c10.x) * 0.5,
-      centerY: (c00.y + c11.y) * 0.5,
-    };
-  })();
+    const aSE = annexMaxX > ISO_COLS ? isoToWorld(annexMaxX, annexMaxY, -PLINTH_H) : c11;
+    const maxY = Math.max(c11.y, aSE.y);
+    DIORAMA_BOUNDS.minX = c01.x;
+    DIORAMA_BOUNDS.maxX = c10.x;
+    DIORAMA_BOUNDS.minY = c00.y;
+    DIORAMA_BOUNDS.maxY = maxY;
+    DIORAMA_BOUNDS.width = c10.x - c01.x;
+    DIORAMA_BOUNDS.height = maxY - c00.y;
+    DIORAMA_BOUNDS.centerX = (c01.x + c10.x) * 0.5;
+    DIORAMA_BOUNDS.centerY = (c00.y + maxY) * 0.5;
 
-  // Diorama world bounds in isometric world pixels (padded for panning & exterior particles)
-  const WORLD_BOUNDS = (() => {
-    const c00 = isoToWorld(0, 0, WALL_H);
-    const c10 = isoToWorld(ISO_COLS, 0, 0);
-    const c01 = isoToWorld(0, ISO_ROWS, 0);
-    const c11 = isoToWorld(ISO_COLS, ISO_ROWS, -PLINTH_H);
-    return {
-      minX: c01.x - 68,
-      maxX: c10.x + 68,
-      minY: c00.y - 44,
-      maxY: c11.y + 72,
-      centerX: (c01.x + c10.x) * 0.5,
-      centerY: (c00.y + c11.y) * 0.5 + 16,
-    };
-  })();
+    const w00 = isoToWorld(0, 0, WALL_H);
+    const w10 = isoToWorld(neX, 0, 0);
+    const w01 = isoToWorld(0, ISO_ROWS, 0);
+    const wMaxY = Math.max(c11.y, aSE.y);
+    WORLD_BOUNDS.minX = w01.x - 68;
+    WORLD_BOUNDS.maxX = w10.x + 68;
+    WORLD_BOUNDS.minY = w00.y - 44;
+    WORLD_BOUNDS.maxY = wMaxY + 72;
+    WORLD_BOUNDS.centerX = (w01.x + w10.x) * 0.5;
+    WORLD_BOUNDS.centerY = (w00.y + wMaxY) * 0.5 + 16;
+  }
+  syncDioramaBounds(
+    layout.bedroom?.isAnnex
+      ? floorGridToIso(layout.bedroom.gx + layout.bedroom.gw, layout.bedroom.gy, ISO_COLS, ISO_ROWS).ix
+      : ISO_COLS,
+    layout.bedroom?.isAnnex
+      ? floorGridToIso(layout.bedroom.gx, layout.bedroom.gy + layout.bedroom.gh, ISO_COLS, ISO_ROWS).iy
+      : 0,
+  );
 
   // ============================================================================
   // Camera Setup (`createMapCamera`)
@@ -2102,6 +2121,190 @@ export function createOfficeEngine25D(canvas, options = {}) {
       poufs,
     };
 
+    const brRaw = officeLayout.bedroom || null;
+    let bedroom = null;
+    if (brRaw) {
+      const isAnnex = Boolean(brRaw.isAnnex) || brRaw.gx >= OFFICE_FLOOR_BOUNDS.maxX + 1;
+      const outerSpec = brRaw.outerRect || brRaw;
+      const brBox = rectToIso(outerSpec);
+      const floorIso = brRaw.floorRect ? rectToIso(brRaw.floorRect) : null;
+      const ax0 = brBox.x0;
+      const ax1 = brBox.x1;
+      const ay0 = brBox.y0;
+      const ay1 = brBox.y1;
+      const bWallW = floorGridToIso(outerSpec.gx + 0.5, outerSpec.gy, ISO_COLS, ISO_ROWS).ix;
+      const bWallE = isAnnex
+        ? (ax1 - 0.10)
+        : floorGridToIso(outerSpec.gx + outerSpec.gw - 0.5, outerSpec.gy, ISO_COLS, ISO_ROWS).ix;
+      const bWallN = isAnnex
+        ? ay0
+        : floorGridToIso(outerSpec.gx, outerSpec.gy + 0.5, ISO_COLS, ISO_ROWS).iy;
+      const bWallS = isAnnex
+        ? (ay1 - 0.10)
+        : floorGridToIso(outerSpec.gx, outerSpec.gy + outerSpec.gh - 0.5, ISO_COLS, ISO_ROWS).iy;
+      const bMidX = (bWallW + bWallE) * 0.5;
+      const bMidY = (bWallN + bWallS) * 0.5;
+      const doorSide = brRaw.door?.side || "north";
+      const isVerticalDoor = doorSide === "west" || doorSide === "east";
+      const bDoorX0 = floorGridToIso(brRaw.door.gx, brRaw.door.gy, ISO_COLS, ISO_ROWS).ix;
+      const bDoorX1 = floorGridToIso(brRaw.door.gx + (isVerticalDoor ? 1 : brRaw.door.width), brRaw.door.gy, ISO_COLS, ISO_ROWS).ix;
+      const bDoorY0 = floorGridToIso(brRaw.door.gx, brRaw.door.gy, ISO_COLS, ISO_ROWS).iy;
+      const bDoorY1 = floorGridToIso(brRaw.door.gx, brRaw.door.gy + (isVerticalDoor ? brRaw.door.width : 1), ISO_COLS, ISO_ROWS).iy;
+      const bPad = 0.032;
+      const artList = brRaw.wallArt || [];
+      const westArt = artList.find((a) => a.wall === "west") || null;
+      const northArt = artList.find((a) => a.wall === "north") || artList.find((a) => a.wall === "east") || null;
+
+      // North exterior bedroom window (`win_bedroom_north`, gx=40..42, length=3, mullions=1)
+      const annexWindow = isAnnex && brRaw.window
+        ? {
+            ...brRaw.window,
+            s0: floorGridToIso(brRaw.window.gx, OFFICE_FLOOR_BOUNDS.minY, ISO_COLS, ISO_ROWS).ix,
+            s1: floorGridToIso(brRaw.window.gx + (brRaw.window.length || 3), OFFICE_FLOOR_BOUNDS.minY, ISO_COLS, ISO_ROWS).ix,
+          }
+        : null;
+
+      const wallSegments = [];
+      if (isAnnex && isVerticalDoor) {
+        // Shared west seam partition (h=1.65) split cleanly around the vertical 2-tile doorway (gy=8..9)
+        const sharedH = 1.65;
+        wallSegments.push(
+          { id: "br_w_top", side: "west", cutaway: false, height: sharedH, x0: bWallW - bPad, x1: bWallW + bPad, y0: ay0, y1: bDoorY0, ax: bWallW, ay: ay0, bx: bWallW, by: bDoorY0, art: westArt ? { ...westArt, t: 0.72 } : null },
+          { id: "br_w_bot", side: "west", cutaway: false, height: sharedH, x0: bWallW - bPad, x1: bWallW + bPad, y0: bDoorY1, y1: bWallS, ax: bWallW, ay: bDoorY1, bx: bWallW, by: bWallS, art: null },
+          // Outer east & south curbs: low translucent cutaway (h=0.42) so all 4 beds & sleeping Bots remain 100% open!
+          { id: "br_e1", side: "east", cutaway: true, x0: bWallE - bPad, x1: bWallE + bPad, y0: ay0, y1: bMidY, ax: bWallE, ay: ay0, bx: bWallE, by: bMidY, art: null },
+          { id: "br_e2", side: "east", cutaway: true, x0: bWallE - bPad, x1: bWallE + bPad, y0: bMidY, y1: bWallS, ax: bWallE, ay: bMidY, bx: bWallE, by: bWallS, art: null },
+          { id: "br_s1", side: "south", cutaway: true, x0: bWallW, x1: bMidX, y0: bWallS - bPad, y1: bWallS + bPad, ax: bWallW, ay: bWallS, bx: bMidX, by: bWallS, art: null },
+          { id: "br_s2", side: "south", cutaway: true, x0: bMidX, x1: bWallE, y0: bWallS - bPad, y1: bWallS + bPad, ax: bMidX, ay: bWallS, bx: bWallE, by: bWallS, art: null },
+        );
+      } else {
+        wallSegments.push(
+          { id: "br_w1", side: "west", cutaway: false, x0: bWallW - bPad, x1: bWallW + bPad, y0: bWallN, y1: bMidY, ax: bWallW, ay: bWallN, bx: bWallW, by: bMidY, art: westArt ? { ...westArt, t: 0.72 } : null },
+          { id: "br_w2", side: "west", cutaway: false, x0: bWallW - bPad, x1: bWallW + bPad, y0: bMidY, y1: bWallS, ax: bWallW, ay: bMidY, bx: bWallW, by: bWallS, art: null },
+          { id: "br_e1", side: "east", cutaway: true, x0: bWallE - bPad, x1: bWallE + bPad, y0: bWallN, y1: bMidY, ax: bWallE, ay: bWallN, bx: bWallE, by: bMidY, art: null },
+          { id: "br_e2", side: "east", cutaway: true, x0: bWallE - bPad, x1: bWallE + bPad, y0: bMidY, y1: bWallS, ax: bWallE, ay: bMidY, bx: bWallE, by: bWallS, art: null },
+        );
+        if (doorSide === "south") {
+          wallSegments.push(
+            { id: "br_n1", side: "north", cutaway: false, x0: bWallW, x1: bMidX, y0: bWallN - bPad, y1: bWallN + bPad, ax: bWallW, ay: bWallN, bx: bMidX, by: bWallN, art: null },
+            { id: "br_n2", side: "north", cutaway: false, x0: bMidX, x1: bWallE, y0: bWallN - bPad, y1: bWallN + bPad, ax: bMidX, ay: bWallN, bx: bWallE, by: bWallN, art: northArt ? { ...northArt, t: 0.52 } : null },
+            { id: "br_s1", side: "south", cutaway: true, x0: bWallW, x1: bDoorX0, y0: bWallS - bPad, y1: bWallS + bPad, ax: bWallW, ay: bWallS, bx: bDoorX0, by: bWallS, art: null },
+            { id: "br_s2", side: "south", cutaway: true, x0: bDoorX1, x1: bWallE, y0: bWallS - bPad, y1: bWallS + bPad, ax: bDoorX1, ay: bWallS, bx: bWallE, by: bWallS, art: null },
+          );
+        } else {
+          wallSegments.push(
+            { id: "br_n1", side: "north", cutaway: false, x0: bWallW, x1: bDoorX0, y0: bWallN - bPad, y1: bWallN + bPad, ax: bWallW, ay: bWallN, bx: bDoorX0, by: bWallN, art: null },
+            { id: "br_n2", side: "north", cutaway: false, x0: bDoorX1, x1: bWallE, y0: bWallN - bPad, y1: bWallN + bPad, ax: bDoorX1, ay: bWallN, bx: bWallE, by: bWallN, art: northArt ? { ...northArt, t: 0.54 } : null },
+            { id: "br_s1", side: "south", cutaway: true, x0: bWallW, x1: bMidX, y0: bWallS - bPad, y1: bWallS + bPad, ax: bWallW, ay: bWallS, bx: bMidX, by: bWallS, art: null },
+            { id: "br_s2", side: "south", cutaway: true, x0: bMidX, x1: bWallE, y0: bWallS - bPad, y1: bWallS + bPad, ax: bMidX, ay: bWallS, bx: bWallE, by: bWallS, art: null },
+          );
+        }
+      }
+      const bedById = new Map();
+      const beds = (brRaw.beds || []).map((b) => {
+        const r = rectToIso(b);
+        const ix0 = r.x0 + 0.03;
+        const iy0 = r.y0 + 0.04;
+        const ix1 = r.x1 - 0.03;
+        const iy1 = r.y1 - 0.04;
+        const pillow = floorGridToIso(b.pillowX, b.pillowY, ISO_COLS, ISO_ROWS);
+        const sleep = floorGridToIso(b.sleepX, b.sleepY, ISO_COLS, ISO_ROWS);
+        const approach = tileCenterToIso(b.approachX, b.approachY);
+        const slippers = b.slippers ? floorGridToIso(b.slippers.gx, b.slippers.gy, ISO_COLS, ISO_ROWS) : null;
+        const bedObj = {
+          ...b,
+          x0: ix0,
+          y0: iy0,
+          x1: ix1,
+          y1: iy1,
+          w: Math.max(0.55, ix1 - ix0),
+          d: Math.max(0.42, iy1 - iy0),
+          cx: (ix0 + ix1) * 0.5,
+          cy: (iy0 + iy1) * 0.5,
+          pillow,
+          sleep,
+          approach,
+          slippers,
+        };
+        bedById.set(b.id, bedObj);
+        return bedObj;
+      });
+      const nightstands = (brRaw.nightstands || []).map((ns, idx) => {
+        const r = rectToIso(ns);
+        const nw = Math.max(0.28, r.w * 0.72);
+        const nd = Math.max(0.32, r.d * 0.62);
+        const nx0 = r.cx - nw * 0.5;
+        const ny0 = r.cy - nd * 0.5;
+        const lamp = floorGridToIso(ns.lampX, ns.lampY, ISO_COLS, ISO_ROWS);
+        return {
+          ...ns,
+          idx,
+          x0: nx0,
+          y0: ny0,
+          x1: nx0 + nw,
+          y1: ny0 + nd,
+          w: nw,
+          d: nd,
+          cx: r.cx,
+          cy: r.cy,
+          lamp,
+        };
+      });
+      const lamps = (brRaw.lamps || []).map((lp) => floorGridToIso(lp.gx, lp.gy, ISO_COLS, ISO_ROWS));
+      const brRug = rectToIso(brRaw.rug);
+      bedroom = {
+        ...brRaw,
+        isAnnex,
+        box: brBox,
+        floorIso: floorIso || { x0: bWallW, y0: bWallN, x1: bWallE, y1: bWallS },
+        ax0,
+        ax1,
+        ay0,
+        ay1,
+        wallW: bWallW,
+        wallE: bWallE,
+        wallN: bWallN,
+        wallS: bWallS,
+        isVerticalDoor,
+        doorX0: bDoorX0,
+        doorX1: bDoorX1,
+        doorY0: bDoorY0,
+        doorY1: bDoorY1,
+        doorX: doorSide === "east" ? bWallE : bWallW,
+        doorY: doorSide === "south" ? bWallS : bWallN,
+        annexWindow,
+        northPierArt: isAnnex ? northArt : null,
+        wallSegments,
+        rug: {
+          ...brRug,
+          x0: brRug.x0 + 0.08,
+          y0: brRug.y0 + 0.12,
+          x1: brRug.x1 - 0.08,
+          y1: brRug.y1 - 0.12,
+          w: Math.max(0.6, brRug.w - 0.16),
+          d: Math.max(0.8, brRug.d - 0.24),
+        },
+        beds,
+        bedById,
+        nightstands,
+        lamps,
+        palette: brRaw.palette || {
+          floorBase: "#ede2d1",
+          floorBorder: "#d5c5ad",
+          wallTint: "#f3ece1",
+          wallAccent: "#c9aa80",
+          rugBase: "#e8dfd2",
+          rugBorder: "#cbbba5",
+          bedWood: "#b48d63",
+          mattress: "#faf6ef",
+          pillow: "#fffdf9",
+          lampGlow: "#ffda8c",
+          curtain: "#efe6d8",
+          blankets: ["#8ea9bd", "#c98b70", "#8cab8e", "#bfa38a"],
+        },
+      };
+    }
+
     const wb = officeLayout.whiteboard;
     const wbBox = rectToIso(wb);
     const whiteboard = {
@@ -2183,6 +2386,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       meetingRoom,
       espressoBar,
       lounge,
+      bedroom,
       whiteboard,
       trophyShelf,
       plants,
@@ -2228,47 +2432,104 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
   // ---- High-Craft Architectural & Furniture Painters (Rendered ONCE into 2x Cache!) ----
 
+  function buildFloorOutlinePoly() {
+    const br = geo.bedroom;
+    const c00 = isoToWorld(0, 0, 0);
+    const c11 = isoToWorld(ISO_COLS, ISO_ROWS, 0);
+    const c01 = isoToWorld(0, ISO_ROWS, 0);
+    if (br && br.isAnnex) {
+      return [
+        c00,
+        isoToWorld(br.ax1, 0, 0),
+        isoToWorld(br.ax1, br.ay1, 0),
+        isoToWorld(ISO_COLS, br.ay1, 0),
+        c11,
+        c01,
+      ];
+    }
+    return [c00, isoToWorld(ISO_COLS, 0, 0), c11, c01];
+  }
+
   function paintStaticFloorAndPlinth(g) {
     const c = geo.colors;
     const cf = geo.craft;
+    const brAnnex = geo.bedroom?.isAnnex ? geo.bedroom : null;
     const c00 = isoToWorld(0, 0, 0);
     const c10 = isoToWorld(ISO_COLS, 0, 0);
     const c11 = isoToWorld(ISO_COLS, ISO_ROWS, 0);
     const c01 = isoToWorld(0, ISO_ROWS, 0);
+    const floorOutline = buildFloorOutlinePoly();
 
-    // Floating diorama dual drop shadow (soft warm architectural lift)
+    // Seamless L-shaped floating diorama dual drop shadow (zero seam doubling at main↔annex join!)
     g.save();
     g.translate(0, 26);
-    drawPolyOn(g, [c00, c10, c11, c01], "rgba(18, 22, 32, 0.14)");
+    drawPolyOn(g, floorOutline, "rgba(18, 22, 32, 0.14)");
     g.translate(0, 14);
-    drawPolyOn(g, [c00, c10, c11, c01], "rgba(18, 22, 32, 0.065)");
+    drawPolyOn(g, floorOutline, "rgba(18, 22, 32, 0.065)");
     g.restore();
 
-    // Thick architectural cutaway plinth slab
-    const b10 = isoToWorld(ISO_COLS, 0, -PLINTH_H);
+    // Thick architectural cutaway plinth slab (true L-shape — NO dark seam painted across ix=18 doorway!)
     const b11 = isoToWorld(ISO_COLS, ISO_ROWS, -PLINTH_H);
     const b01 = isoToWorld(0, ISO_ROWS, -PLINTH_H);
-    drawPolyOn(g, [c01, c11, b11, b01], shadeHex(c.plinthFront, -0.06), c.plinthDeep, 0.9);
-    drawPolyOn(g, [c10, c11, b11, b10], shadeHex(c.plinthDeep, -0.08), shadeHex(c.plinthDeep, -0.20), 0.9);
-
-    // Thin cream reveal trim strip + brushed-brass plinth hairline
-    const t10 = isoToWorld(ISO_COLS, 0, -0.10);
     const t11 = isoToWorld(ISO_COLS, ISO_ROWS, -0.10);
     const t01 = isoToWorld(0, ISO_ROWS, -0.10);
-    drawPolyOn(g, [c01, c11, t11, t01], c.wallPlaster);
-    drawPolyOn(g, [c10, c11, t11, t10], c.wallShade);
-    g.strokeStyle = hexAlpha(cf.brassTrim, 0.65);
-    g.lineWidth = 1.05;
-    g.beginPath();
-    g.moveTo(t01.x, t01.y); g.lineTo(t11.x, t11.y); g.lineTo(t10.x, t10.y);
-    g.stroke();
+    const plinthFrontCol = shadeHex(c.plinthFront, -0.06);
+    const plinthRightCol = shadeHex(c.plinthDeep, -0.08);
+    const plinthRightStroke = shadeHex(c.plinthDeep, -0.20);
 
-    // Tier 1: Rich Warm Straight-Grain Wood Plank Floor (clean plank spread + crisp bevel seams, zero noisy knots)
-    drawPolyOn(g, [c00, c10, c11, c01], cf.planks[1]);
+    if (brAnnex) {
+      const aNE = isoToWorld(brAnnex.ax1, 0, 0);
+      const aSE = isoToWorld(brAnnex.ax1, brAnnex.ay1, 0);
+      const aNotch = isoToWorld(ISO_COLS, brAnnex.ay1, 0);
+      const abNE = isoToWorld(brAnnex.ax1, 0, -PLINTH_H);
+      const abSE = isoToWorld(brAnnex.ax1, brAnnex.ay1, -PLINTH_H);
+      const abNotch = isoToWorld(ISO_COLS, brAnnex.ay1, -PLINTH_H);
+      const atNE = isoToWorld(brAnnex.ax1, 0, -0.10);
+      const atSE = isoToWorld(brAnnex.ax1, brAnnex.ay1, -0.10);
+      const atNotch = isoToWorld(ISO_COLS, brAnnex.ay1, -0.10);
+
+      // 1. Annex south outer plinth + annex east outer plinth (further back in painter order)
+      drawPolyOn(g, [aNotch, aSE, abSE, abNotch], plinthFrontCol, c.plinthDeep, 0.9);
+      drawPolyOn(g, [aNE, aSE, abSE, abNE], plinthRightCol, plinthRightStroke, 0.9);
+      // 2. Main east plinth ONLY south of the annex notch (ay1..ISO_ROWS) + main south plinth
+      drawPolyOn(g, [aNotch, c11, b11, abNotch], plinthRightCol, plinthRightStroke, 0.9);
+      drawPolyOn(g, [c01, c11, b11, b01], plinthFrontCol, c.plinthDeep, 0.9);
+
+      // Cream reveal trim strip + continuous brushed-brass hairline along outer L-perimeter
+      drawPolyOn(g, [aNotch, aSE, atSE, atNotch], c.wallPlaster);
+      drawPolyOn(g, [aNE, aSE, atSE, atNE], c.wallShade);
+      drawPolyOn(g, [aNotch, c11, t11, atNotch], c.wallShade);
+      drawPolyOn(g, [c01, c11, t11, t01], c.wallPlaster);
+      g.strokeStyle = hexAlpha(cf.brassTrim, 0.65);
+      g.lineWidth = 1.05;
+      g.beginPath();
+      g.moveTo(t01.x, t01.y);
+      g.lineTo(t11.x, t11.y);
+      g.lineTo(atNotch.x, atNotch.y);
+      g.lineTo(atSE.x, atSE.y);
+      g.lineTo(atNE.x, atNE.y);
+      g.stroke();
+    } else {
+      const b10 = isoToWorld(ISO_COLS, 0, -PLINTH_H);
+      const t10 = isoToWorld(ISO_COLS, 0, -0.10);
+      drawPolyOn(g, [c01, c11, b11, b01], plinthFrontCol, c.plinthDeep, 0.9);
+      drawPolyOn(g, [c10, c11, b11, b10], plinthRightCol, plinthRightStroke, 0.9);
+      drawPolyOn(g, [c01, c11, t11, t01], c.wallPlaster);
+      drawPolyOn(g, [c10, c11, t11, t10], c.wallShade);
+      g.strokeStyle = hexAlpha(cf.brassTrim, 0.65);
+      g.lineWidth = 1.05;
+      g.beginPath();
+      g.moveTo(t01.x, t01.y); g.lineTo(t11.x, t11.y); g.lineTo(t10.x, t10.y);
+      g.stroke();
+    }
+
+    // Tier 1: Rich Warm Straight-Grain Wood Plank Floor (clipped to full L-shaped outline)
+    drawPolyOn(g, floorOutline, cf.planks[1]);
 
     g.save();
     g.beginPath();
-    g.moveTo(c00.x, c00.y); g.lineTo(c10.x, c10.y); g.lineTo(c11.x, c11.y); g.lineTo(c01.x, c01.y);
+    g.moveTo(floorOutline[0].x, floorOutline[0].y);
+    for (let i = 1; i < floorOutline.length; i++) g.lineTo(floorOutline[i].x, floorOutline[i].y);
     g.closePath();
     g.clip();
 
@@ -2279,8 +2540,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
       const iy0 = row * plankW;
       const offset = (row % 3) * 1.15;
       for (let seg = -1; seg < 7; seg++) {
+        const rowMaxX = brAnnex && iy0 < brAnnex.ay1 ? brAnnex.wallW : ISO_COLS;
         const ix0 = Math.max(0, seg * 3.0 + offset);
-        const ix1 = Math.min(ISO_COLS, (seg + 1) * 3.0 + offset);
+        const ix1 = Math.min(rowMaxX, (seg + 1) * 3.0 + offset);
         if (ix1 <= ix0) continue;
         const col = geo.plankPalette[(row * 7 + seg * 3 + 12) % geo.plankPalette.length];
         drawPolyOn(
@@ -2434,6 +2696,178 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     g.stroke();
 
+    // Tier 5: Cozy Partitioned Bedroom Floor Inlay, Warm Bordered Aisle Rug & Baked Slippers
+    if (geo.bedroom) {
+      const br = geo.bedroom;
+      const bp = br.palette;
+      const fx0 = br.wallW;
+      const fx1 = br.isAnnex ? br.ax1 : br.wallE;
+      const fy0 = br.isAnnex ? br.ay0 : br.wallN;
+      const fy1 = br.isAnnex ? br.ay1 : br.wallS;
+      const brPoly = [
+        isoToWorld(fx0, fy0),
+        isoToWorld(fx1, fy0),
+        isoToWorld(fx1, fy1),
+        isoToWorld(fx0, fy1),
+      ];
+      const floorWarm = shadeHex(bp.floorBase, -0.04);
+      const floorAlt = shadeHex(bp.floorBase, -0.09);
+      const floorSeam = shadeHex(bp.floorBorder, -0.14);
+      drawPolyOn(g, brPoly, floorWarm);
+      g.save();
+      g.beginPath();
+      g.moveTo(brPoly[0].x, brPoly[0].y); g.lineTo(brPoly[1].x, brPoly[1].y);
+      g.lineTo(brPoly[2].x, brPoly[2].y); g.lineTo(brPoly[3].x, brPoly[3].y);
+      g.closePath();
+      g.clip();
+      // Tactile warm cork / soft vertical timber parquet planks inside bedroom
+      const bStepX = 0.42;
+      const bStepY = 0.85;
+      let bxIdx = 0;
+      for (let x = fx0; x < fx1 - 0.01; x += bStepX, bxIdx++) {
+        const xNext = Math.min(fx1, x + bStepX);
+        const yOff = (bxIdx % 2) * (bStepY * 0.48);
+        for (let y = fy0 - yOff; y < fy1; y += bStepY) {
+          const y0 = Math.max(fy0, y);
+          const y1 = Math.min(fy1, y + bStepY);
+          if (y1 - y0 < 0.03) continue;
+          if ((bxIdx + Math.floor((y - fy0 + 1) / bStepY)) % 3 === 1) {
+            drawPolyOn(g, [isoToWorld(x, y0), isoToWorld(xNext, y0), isoToWorld(xNext, y1), isoToWorld(x, y1)], floorAlt);
+          }
+        }
+        if (x > fx0 + 0.02) {
+          const sa = isoToWorld(x, fy0), sb = isoToWorld(x, fy1);
+          g.strokeStyle = hexAlpha(floorSeam, 0.34);
+          g.lineWidth = 0.62;
+          g.beginPath(); g.moveTo(sa.x, sa.y); g.lineTo(sb.x, sb.y); g.stroke();
+        }
+      }
+      // Subtle warm inner wall contact AO along back north & west bedroom walls (skip open vertical doorway gap!)
+      drawPolyOn(
+        g,
+        [isoToWorld(br.wallW, fy0), isoToWorld(fx1, fy0), isoToWorld(fx1, fy0 + 0.30), isoToWorld(br.wallW, fy0 + 0.30)],
+        "rgba(36, 26, 18, 0.085)",
+      );
+      if (br.isVerticalDoor) {
+        drawPolyOn(
+          g,
+          [isoToWorld(br.wallW, fy0), isoToWorld(br.wallW + 0.24, fy0), isoToWorld(br.wallW + 0.24, br.doorY0), isoToWorld(br.wallW, br.doorY0)],
+          "rgba(36, 26, 18, 0.095)",
+        );
+        drawPolyOn(
+          g,
+          [isoToWorld(br.wallW, br.doorY1), isoToWorld(br.wallW + 0.24, br.doorY1), isoToWorld(br.wallW + 0.24, fy1), isoToWorld(br.wallW, fy1)],
+          "rgba(36, 26, 18, 0.095)",
+        );
+      } else {
+        drawPolyOn(
+          g,
+          [isoToWorld(br.wallW, br.wallN), isoToWorld(br.wallW + 0.26, br.wallN), isoToWorld(br.wallW + 0.26, br.wallS), isoToWorld(br.wallW, br.wallS)],
+          "rgba(36, 26, 18, 0.095)",
+        );
+      }
+      g.restore();
+
+      // Subtle framed inner bedroom floorRect inlay border (38..44 x 6..11) + brushed-brass doorway threshold strip
+      if (br.isAnnex && br.floorIso) {
+        const fi = br.floorIso;
+        drawPolyOn(
+          g,
+          [isoToWorld(fi.x0, fi.y0), isoToWorld(fi.x1, fi.y0), isoToWorld(fi.x1, fi.y1), isoToWorld(fi.x0, fi.y1)],
+          null,
+          hexAlpha(bp.floorBorder, 0.52),
+          0.95,
+        );
+      } else {
+        drawPolyOn(g, brPoly, null, hexAlpha(bp.floorBorder, 0.88), 1.45);
+      }
+      if (br.isVerticalDoor) {
+        // Warm continuous wood-to-cork transition sill + vertical brushed-brass threshold across doorway (37, 8..9)
+        drawPolyOn(
+          g,
+          [isoToWorld(br.ax0, br.doorY0), isoToWorld(br.wallW, br.doorY0), isoToWorld(br.wallW, br.doorY1), isoToWorld(br.ax0, br.doorY1)],
+          cf.planks[1],
+        );
+        const th0 = isoToWorld(br.wallW, br.doorY0 + 0.02);
+        const th1 = isoToWorld(br.wallW, br.doorY1 - 0.02);
+        g.strokeStyle = cf.brassTrim;
+        g.lineWidth = 2.6;
+        g.lineCap = "butt";
+        g.beginPath(); g.moveTo(th0.x, th0.y); g.lineTo(th1.x, th1.y); g.stroke();
+      } else {
+        const th0 = isoToWorld(br.doorX0 + 0.02, br.doorY);
+        const th1 = isoToWorld(br.doorX1 - 0.02, br.doorY);
+        g.strokeStyle = cf.brassTrim;
+        g.lineWidth = 2.4;
+        g.lineCap = "butt";
+        g.beginPath(); g.moveTo(th0.x, th0.y); g.lineTo(th1.x, th1.y); g.stroke();
+      }
+
+      // Cozy double-bordered woven aisle rug down the center of the bedroom
+      const bg = br.rug;
+      const rugOuter = shadeHex(bp.rugBorder, -0.06);
+      const rugField = bp.rugBase;
+      const rugInner = shadeHex(bp.rugBase, 0.08);
+      drawPolyOn(
+        g,
+        [isoToWorld(bg.x0 + 0.05, bg.y0 + 0.06), isoToWorld(bg.x1 + 0.06, bg.y0 + 0.06), isoToWorld(bg.x1 + 0.06, bg.y1 + 0.07), isoToWorld(bg.x0 + 0.05, bg.y1 + 0.07)],
+        "rgba(32, 24, 18, 0.11)",
+      );
+      // Soft woven hem fringe ticks on north & south ends of aisle rug
+      g.strokeStyle = hexAlpha(rugOuter, 0.65);
+      g.lineWidth = 0.78;
+      g.beginPath();
+      for (let fx = bg.x0 + 0.10; fx < bg.x1 - 0.05; fx += 0.12) {
+        const na = isoToWorld(fx, bg.y0), nb = isoToWorld(fx, bg.y0 - 0.08);
+        const sa = isoToWorld(fx, bg.y1), sb = isoToWorld(fx, bg.y1 + 0.08);
+        g.moveTo(na.x, na.y); g.lineTo(nb.x, nb.y);
+        g.moveTo(sa.x, sa.y); g.lineTo(sb.x, sb.y);
+      }
+      g.stroke();
+      drawPolyOn(
+        g,
+        [isoToWorld(bg.x0, bg.y0), isoToWorld(bg.x1, bg.y0), isoToWorld(bg.x1, bg.y1), isoToWorld(bg.x0, bg.y1)],
+        rugField,
+        rugOuter,
+        1.15,
+      );
+      drawPolyOn(
+        g,
+        [isoToWorld(bg.x0 + 0.12, bg.y0 + 0.16), isoToWorld(bg.x1 - 0.12, bg.y0 + 0.16), isoToWorld(bg.x1 - 0.12, bg.y1 - 0.16), isoToWorld(bg.x0 + 0.12, bg.y1 - 0.16)],
+        rugInner,
+        hexAlpha(rugOuter, 0.78),
+        0.82,
+      );
+      // Subtle cozy weave stripes across aisle rug
+      g.strokeStyle = hexAlpha(rugOuter, 0.24);
+      g.lineWidth = 0.55;
+      g.beginPath();
+      for (let ry = bg.y0 + 0.34; ry < bg.y1 - 0.24; ry += 0.24) {
+        const ra = isoToWorld(bg.x0 + 0.16, ry), rb = isoToWorld(bg.x1 - 0.16, ry);
+        g.moveTo(ra.x, ra.y); g.lineTo(rb.x, rb.y);
+      }
+      g.stroke();
+
+      // Grounded cute slippers tucked beside each bed (baked cleanly on floor so walking Bots step right over them)
+      for (const bed of br.beds) {
+        if (!bed.slippers) continue;
+        const slCol = bp.blankets[(bed.blanketColorIndex ?? 0) % bp.blankets.length] || "#8ea9bd";
+        const slDark = shadeHex(slCol, -0.24);
+        const dirSign = bed.facing === "right" ? 1 : -1;
+        for (const off of [-0.07, 0.07]) {
+          const sp = isoToWorld(bed.slippers.ix + off * 0.85, bed.slippers.iy + off * 0.35, 0.01);
+          g.fillStyle = "rgba(28, 22, 16, 0.16)";
+          g.beginPath(); g.ellipse(sp.x + 0.6, sp.y + 0.8, 3.0, 1.5, dirSign * 0.42, 0, Math.PI * 2); g.fill();
+          g.fillStyle = slCol;
+          g.strokeStyle = slDark;
+          g.lineWidth = 0.55;
+          g.beginPath(); g.ellipse(sp.x, sp.y, 2.8, 1.4, dirSign * 0.42, 0, Math.PI * 2); g.fill(); g.stroke();
+          g.fillStyle = "#faf6ef";
+          g.beginPath(); g.ellipse(sp.x - dirSign * 0.7, sp.y - 0.2, 1.1, 0.7, dirSign * 0.42, 0, Math.PI * 2); g.fill();
+        }
+      }
+    }
+
     // Soft Baseboard & Wall Contact Ambient Occlusion Shadows (Baked ONCE!)
     const aoNW = g.createLinearGradient(isoToWorld(0, ISO_ROWS * 0.5).x, isoToWorld(0, ISO_ROWS * 0.5).y, isoToWorld(1.25, ISO_ROWS * 0.5).x, isoToWorld(1.25, ISO_ROWS * 0.5).y);
     aoNW.addColorStop(0, "rgba(28, 22, 16, 0.22)");
@@ -2441,16 +2875,17 @@ export function createOfficeEngine25D(canvas, options = {}) {
     aoNW.addColorStop(1, "rgba(28, 22, 16, 0)");
     drawPolyOn(g, [isoToWorld(0, 0), isoToWorld(1.25, 0), isoToWorld(1.25, ISO_ROWS), isoToWorld(0, ISO_ROWS)], aoNW);
 
-    const aoNE = g.createLinearGradient(isoToWorld(ISO_COLS * 0.5, 0).x, isoToWorld(ISO_COLS * 0.5, 0).y, isoToWorld(ISO_COLS * 0.5, 1.25).x, isoToWorld(ISO_COLS * 0.5, 1.25).y);
+    const neMaxX = brAnnex ? brAnnex.ax1 : ISO_COLS;
+    const aoNE = g.createLinearGradient(isoToWorld(neMaxX * 0.5, 0).x, isoToWorld(neMaxX * 0.5, 0).y, isoToWorld(neMaxX * 0.5, 1.25).x, isoToWorld(neMaxX * 0.5, 1.25).y);
     aoNE.addColorStop(0, "rgba(28, 22, 16, 0.20)");
     aoNE.addColorStop(0.28, "rgba(28, 22, 16, 0.075)");
     aoNE.addColorStop(1, "rgba(28, 22, 16, 0)");
-    drawPolyOn(g, [isoToWorld(0, 0), isoToWorld(ISO_COLS, 0), isoToWorld(ISO_COLS, 1.25), isoToWorld(0, 1.25)], aoNE);
+    drawPolyOn(g, [isoToWorld(0, 0), isoToWorld(neMaxX, 0), isoToWorld(neMaxX, 1.25), isoToWorld(0, 1.25)], aoNE);
 
     g.restore();
 
-    // Crisp outer rim hairline
-    drawPolyOn(g, [c00, c10, c11, c01], null, hexAlpha(c.ink, 0.30), 1.05);
+    // Crisp outer rim hairline tracing exact L-shaped floor perimeter (never cuts across doorway!)
+    drawPolyOn(g, floorOutline, null, hexAlpha(c.ink, 0.30), 1.05);
   }
 
   function paintFramedArtOn(g, art) {
@@ -2515,23 +2950,25 @@ export function createOfficeEngine25D(canvas, options = {}) {
   function paintStaticWallFrames(g) {
     const c = geo.colors;
     const cf = geo.craft;
+    const brAnnex = geo.bedroom?.isAnnex ? geo.bedroom : null;
+    const neSpanLen = brAnnex ? brAnnex.ax1 : ISO_COLS;
     const thick = 0.24;
     const mullionCol = shadeHex(c.glassMullion, 0.08);
 
     function paintOneFrame(isNW) {
-      const spanLen = isNW ? ISO_ROWS : ISO_COLS;
+      const spanLen = isNW ? ISO_ROWS : neSpanLen;
       const p0 = isoToWorld(0, 0, 0);
-      const p1 = isNW ? isoToWorld(0, ISO_ROWS, 0) : isoToWorld(ISO_COLS, 0, 0);
-      const p2 = isNW ? isoToWorld(0, ISO_ROWS, WALL_H) : isoToWorld(ISO_COLS, 0, WALL_H);
+      const p1 = isNW ? isoToWorld(0, ISO_ROWS, 0) : isoToWorld(neSpanLen, 0, 0);
+      const p2 = isNW ? isoToWorld(0, ISO_ROWS, WALL_H) : isoToWorld(neSpanLen, 0, WALL_H);
       const p3 = isoToWorld(0, 0, WALL_H);
 
-      // Exterior architectural frame thickness
+      // Exterior architectural frame thickness (end-cap sits at outer annex edge `neSpanLen`, NEVER jutting at `ix=18`!)
       if (isNW) {
         drawPolyOn(g, [isoToWorld(-thick, 0, WALL_H), isoToWorld(0, 0, WALL_H), isoToWorld(0, ISO_ROWS, WALL_H), isoToWorld(-thick, ISO_ROWS, WALL_H)], c.wallPlaster, shadeHex(c.plinthFront, -0.08), 0.75);
         drawPolyOn(g, [isoToWorld(-thick, ISO_ROWS, 0), isoToWorld(0, ISO_ROWS, 0), isoToWorld(0, ISO_ROWS, WALL_H), isoToWorld(-thick, ISO_ROWS, WALL_H)], c.wallShade, c.plinthDeep, 0.75);
       } else {
-        drawPolyOn(g, [isoToWorld(0, -thick, WALL_H), isoToWorld(ISO_COLS, -thick, WALL_H), isoToWorld(ISO_COLS, 0, WALL_H), isoToWorld(0, 0, WALL_H)], c.wallPlaster, shadeHex(c.plinthFront, -0.08), 0.75);
-        drawPolyOn(g, [isoToWorld(ISO_COLS, -thick, 0), isoToWorld(ISO_COLS, 0, 0), isoToWorld(ISO_COLS, 0, WALL_H), isoToWorld(ISO_COLS, -thick, WALL_H)], c.wallShade, c.plinthDeep, 0.75);
+        drawPolyOn(g, [isoToWorld(0, -thick, WALL_H), isoToWorld(neSpanLen, -thick, WALL_H), isoToWorld(neSpanLen, 0, WALL_H), isoToWorld(0, 0, WALL_H)], c.wallPlaster, shadeHex(c.plinthFront, -0.08), 0.75);
+        drawPolyOn(g, [isoToWorld(neSpanLen, -thick, 0), isoToWorld(neSpanLen, 0, 0), isoToWorld(neSpanLen, 0, WALL_H), isoToWorld(neSpanLen, -thick, WALL_H)], c.wallShade, c.plinthDeep, 0.75);
       }
 
       g.save();
@@ -2541,34 +2978,35 @@ export function createOfficeEngine25D(canvas, options = {}) {
       g.clip();
 
       // Very delicate subtle diagonal specular glass reflection sheen (no harsh thick white stripes!)
-      for (let k = 0; k < 3; k++) {
-        const u = 0.13 + k * 0.31;
+      const sheenCount = !isNW && brAnnex ? 4 : 3;
+      for (let k = 0; k < sheenCount; k++) {
+        const u = 0.11 + k * (0.86 / sheenCount);
         const a = isNW ? isoToWorld(0, u * spanLen, WALL_H) : isoToWorld(u * spanLen, 0, WALL_H);
-        const b = isNW ? isoToWorld(0, (u + 0.045) * spanLen, WALL_H) : isoToWorld((u + 0.045) * spanLen, 0, WALL_H);
-        const cc = isNW ? isoToWorld(0, (u + 0.13) * spanLen, 0.42) : isoToWorld((u + 0.13) * spanLen, 0, 0.42);
-        const d = isNW ? isoToWorld(0, (u + 0.085) * spanLen, 0.42) : isoToWorld((u + 0.085) * spanLen, 0, 0.42);
+        const b = isNW ? isoToWorld(0, (u + 0.042) * spanLen, WALL_H) : isoToWorld((u + 0.042) * spanLen, 0, WALL_H);
+        const cc = isNW ? isoToWorld(0, (u + 0.12) * spanLen, 0.42) : isoToWorld((u + 0.12) * spanLen, 0, 0.42);
+        const d = isNW ? isoToWorld(0, (u + 0.078) * spanLen, 0.42) : isoToWorld((u + 0.078) * spanLen, 0, 0.42);
         drawPolyOn(g, [a, b, cc, d], "rgba(255, 255, 255, 0.055)");
-        const e = isNW ? isoToWorld(0, (u + 0.062) * spanLen, WALL_H) : isoToWorld((u + 0.062) * spanLen, 0, WALL_H);
-        const f = isNW ? isoToWorld(0, (u + 0.078) * spanLen, WALL_H) : isoToWorld((u + 0.078) * spanLen, 0, WALL_H);
-        const h1 = isNW ? isoToWorld(0, (u + 0.163) * spanLen, 0.42) : isoToWorld((u + 0.163) * spanLen, 0, 0.42);
-        const h2 = isNW ? isoToWorld(0, (u + 0.147) * spanLen, 0.42) : isoToWorld((u + 0.147) * spanLen, 0, 0.42);
+        const e = isNW ? isoToWorld(0, (u + 0.058) * spanLen, WALL_H) : isoToWorld((u + 0.058) * spanLen, 0, WALL_H);
+        const f = isNW ? isoToWorld(0, (u + 0.073) * spanLen, WALL_H) : isoToWorld((u + 0.073) * spanLen, 0, WALL_H);
+        const h1 = isNW ? isoToWorld(0, (u + 0.15) * spanLen, 0.42) : isoToWorld((u + 0.15) * spanLen, 0, 0.42);
+        const h2 = isNW ? isoToWorld(0, (u + 0.135) * spanLen, 0.42) : isoToWorld((u + 0.135) * spanLen, 0, 0.42);
         drawPolyOn(g, [e, f, h1, h2], "rgba(255, 255, 255, 0.032)");
       }
 
       // Low Warm Architectural Baseboard / Knee Wall + Molding Reveal + Oak Sill Ledge
-      const kb2 = isNW ? isoToWorld(0, ISO_ROWS, 0.42) : isoToWorld(ISO_COLS, 0, 0.42);
+      const kb2 = isNW ? isoToWorld(0, ISO_ROWS, 0.42) : isoToWorld(neSpanLen, 0, 0.42);
       const kb3 = isoToWorld(0, 0, 0.42);
       drawPolyOn(g, [p0, p1, kb2, kb3], isNW ? c.wallPlaster : c.wallShade, hexAlpha(c.ink, 0.18), 0.72);
       // Recessed skirting baseboard band + subtle shadow line
-      const sk2 = isNW ? isoToWorld(0, ISO_ROWS, 0.14) : isoToWorld(ISO_COLS, 0, 0.14);
+      const sk2 = isNW ? isoToWorld(0, ISO_ROWS, 0.14) : isoToWorld(neSpanLen, 0, 0.14);
       const sk3 = isoToWorld(0, 0, 0.14);
       drawPolyOn(g, [p0, p1, sk2, sk3], shadeHex(isNW ? c.wallPlaster : c.wallShade, -0.06));
       g.strokeStyle = hexAlpha(c.ink, 0.14);
       g.lineWidth = 0.7;
       g.beginPath(); g.moveTo(sk3.x, sk3.y); g.lineTo(sk2.x, sk2.y); g.stroke();
       // Warm mitered oak window sill ledge + crisp shadow underneath
-      const slA = isNW ? isoToWorld(0, 0, 0.39) : isoToWorld(0, 0, 0.39);
-      const slB = isNW ? isoToWorld(0, ISO_ROWS, 0.39) : isoToWorld(ISO_COLS, 0, 0.39);
+      const slA = isoToWorld(0, 0, 0.39);
+      const slB = isNW ? isoToWorld(0, ISO_ROWS, 0.39) : isoToWorld(neSpanLen, 0, 0.39);
       g.strokeStyle = "rgba(38, 28, 18, 0.16)";
       g.lineWidth = 1.4;
       g.beginPath(); g.moveTo(slA.x, slA.y); g.lineTo(slB.x, slB.y); g.stroke();
@@ -2580,19 +3018,26 @@ export function createOfficeEngine25D(canvas, options = {}) {
       g.beginPath(); g.moveTo(p0.x, p0.y); g.lineTo(p1.x, p1.y); g.stroke();
 
       // Solid Plaster Piers (w/ subtle picture-rail molding) & Slim Crisp Mullions
-      const wins = isNW ? geo.westWindows : geo.northWindows;
+      const wins = isNW
+        ? geo.westWindows
+        : (brAnnex?.annexWindow ? [...geo.northWindows, brAnnex.annexWindow] : geo.northWindows);
       const solidCol = isNW ? c.wallPlaster : c.wallShade;
       const solidStroke = hexAlpha(c.plinthDeep, 0.55);
-      const paintPier = (a0, a1) => {
+      const paintPier = (a0, a1, tintCol = solidCol, wainCol = null) => {
         const sA = isNW ? isoToWorld(0, a0, 0) : isoToWorld(a0, 0, 0);
         const sB = isNW ? isoToWorld(0, a1, 0) : isoToWorld(a1, 0, 0);
         const sC = isNW ? isoToWorld(0, a1, WALL_H) : isoToWorld(a1, 0, WALL_H);
         const sD = isNW ? isoToWorld(0, a0, WALL_H) : isoToWorld(a0, 0, WALL_H);
-        drawPolyOn(g, [sA, sB, sC, sD], solidCol, solidStroke, 0.72);
+        drawPolyOn(g, [sA, sB, sC, sD], tintCol, solidStroke, 0.72);
+        if (wainCol) {
+          const wA = isNW ? isoToWorld(0, a0, 0.62) : isoToWorld(a0, 0, 0.62);
+          const wB = isNW ? isoToWorld(0, a1, 0.62) : isoToWorld(a1, 0, 0.62);
+          drawPolyOn(g, [sA, sB, wB, wA], wainCol, hexAlpha(c.ink, 0.16), 0.65);
+        }
         // Baseboard + subtle upper molding reveal on solid pier
         const bA = isNW ? isoToWorld(0, a0, 0.14) : isoToWorld(a0, 0, 0.14);
         const bB = isNW ? isoToWorld(0, a1, 0.14) : isoToWorld(a1, 0, 0.14);
-        drawPolyOn(g, [sA, sB, bB, bA], shadeHex(solidCol, -0.06));
+        drawPolyOn(g, [sA, sB, bB, bA], shadeHex(wainCol || tintCol, -0.06));
         const mA = isNW ? isoToWorld(0, a0, 3.08) : isoToWorld(a0, 0, 3.08);
         const mB = isNW ? isoToWorld(0, a1, 3.08) : isoToWorld(a1, 0, 3.08);
         g.strokeStyle = hexAlpha(c.ink, 0.12);
@@ -2601,8 +3046,79 @@ export function createOfficeEngine25D(canvas, options = {}) {
       };
       let cursor = 0;
       for (const w of wins) {
-        if (w.s0 > cursor + 0.05) paintPier(cursor, w.s0);
-        // Slim crisp architectural graphite mullions (refined 1.45px interior, 1.85px jambs)
+        const isBedroomWin = !isNW && brAnnex && w === brAnnex.annexWindow;
+        if (w.s0 > cursor + 0.05) {
+          if (isBedroomWin && cursor < ISO_COLS - 0.05) {
+            paintPier(cursor, ISO_COLS);
+            paintPier(ISO_COLS, w.s0, shadeHex(brAnnex.palette.wallTint, -0.02), brAnnex.palette.wallAccent);
+          } else if (isBedroomWin) {
+            paintPier(cursor, w.s0, shadeHex(brAnnex.palette.wallTint, -0.02), brAnnex.palette.wallAccent);
+          } else {
+            paintPier(cursor, w.s0);
+          }
+        }
+        if (isBedroomWin) {
+          // Cozy lower wainscot under the bedroom window sill (z=0..0.72) + oak sill ledge
+          const sillZ = 0.72;
+          const ws0 = isoToWorld(w.s0, 0, 0), ws1 = isoToWorld(w.s1, 0, 0);
+          const ws2 = isoToWorld(w.s1, 0, sillZ), ws3 = isoToWorld(w.s0, 0, sillZ);
+          drawPolyOn(g, [ws0, ws1, ws2, ws3], brAnnex.palette.wallAccent, hexAlpha(c.ink, 0.18), 0.7);
+          const head0 = isoToWorld(w.s0, 0, 3.12), head1 = isoToWorld(w.s1, 0, 3.12);
+          const head2 = isoToWorld(w.s1, 0, WALL_H), head3 = isoToWorld(w.s0, 0, WALL_H);
+          drawPolyOn(g, [head0, head1, head2, head3], shadeHex(brAnnex.palette.wallTint, -0.02), solidStroke, 0.65);
+
+          // Slim crisp bedroom window mullions (`mullions: 1` -> 2 bright panes)
+          const mCount = Math.max(1, (w.mullions ?? 1) + 1);
+          for (let mi = 0; mi <= mCount; mi++) {
+            const pos = lerp(w.s0, w.s1, mi / mCount);
+            const ma = isoToWorld(pos, 0, sillZ);
+            const mb = isoToWorld(pos, 0, 3.12);
+            g.strokeStyle = hexAlpha(mullionCol, mi === 0 || mi === mCount ? 0.88 : 0.72);
+            g.lineWidth = mi === 0 || mi === mCount ? 1.85 : 1.35;
+            g.beginPath(); g.moveTo(ma.x, ma.y); g.lineTo(mb.x, mb.y); g.stroke();
+          }
+          // Upper transom & oak sill bar
+          g.strokeStyle = hexAlpha(mullionCol, 0.74);
+          g.lineWidth = 1.25;
+          g.beginPath(); g.moveTo(head0.x, head0.y); g.lineTo(head1.x, head1.y); g.stroke();
+          g.strokeStyle = shadeHex(brAnnex.palette.bedWood, 0.08);
+          g.lineWidth = 2.4;
+          g.beginPath(); g.moveTo(ws3.x, ws3.y); g.lineTo(ws2.x, ws2.y); g.stroke();
+
+          // Soft sheer tied-back bedroom window half-curtains framing the glass (leaves central sky view wide open!)
+          const cCol = hexAlpha(brAnnex.palette.curtain || "#f4efe6", 0.68);
+          const cEdge = hexAlpha(shadeHex(brAnnex.palette.curtain || "#f4efe6", -0.18), 0.72);
+          const cSpan = (w.s1 - w.s0) * 0.24;
+          for (const side of [-1, 1]) {
+            const outX = side === -1 ? w.s0 + 0.02 : w.s1 - 0.02;
+            const inTop = side === -1 ? w.s0 + cSpan : w.s1 - cSpan;
+            const inTie = side === -1 ? w.s0 + cSpan * 0.44 : w.s1 - cSpan * 0.44;
+            const inBot = side === -1 ? w.s0 + cSpan * 0.72 : w.s1 - cSpan * 0.72;
+            drawPolyOn(
+              g,
+              [
+                isoToWorld(outX, 0, 3.10),
+                isoToWorld(inTop, 0, 3.10),
+                isoToWorld(inTie, 0, 1.56),
+                isoToWorld(inBot, 0, sillZ + 0.04),
+                isoToWorld(outX, 0, sillZ + 0.04),
+              ],
+              cCol,
+              cEdge,
+              0.65,
+            );
+            const tA = isoToWorld(outX, 0, 1.56), tB = isoToWorld(inTie, 0, 1.56);
+            g.strokeStyle = cf.brassTrim; g.lineWidth = 1.15;
+            g.beginPath(); g.moveTo(tA.x, tA.y); g.lineTo(tB.x, tB.y); g.stroke();
+          }
+          // Delicate brushed-brass curtain rod above window head
+          const rA = isoToWorld(w.s0 - 0.09, 0, 3.16), rB = isoToWorld(w.s1 + 0.09, 0, 3.16);
+          g.strokeStyle = cf.brassTrim; g.lineWidth = 1.65; g.lineCap = "round";
+          g.beginPath(); g.moveTo(rA.x, rA.y); g.lineTo(rB.x, rB.y); g.stroke();
+          cursor = w.s1;
+          continue;
+        }
+        // Slim crisp architectural graphite mullions (refined 1.35px interior, 1.8px jambs)
         const mCount = Math.max(1, (w.mullions || 2) + 1);
         for (let mi = 0; mi <= mCount; mi++) {
           const pos = lerp(w.s0, w.s1, mi / mCount);
@@ -2611,7 +3127,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
           g.strokeStyle = hexAlpha(mullionCol, mi === 0 || mi === mCount ? 0.86 : 0.70);
           g.lineWidth = mi === 0 || mi === mCount ? 1.8 : 1.35;
           g.beginPath(); g.moveTo(ma.x, ma.y); g.lineTo(mb.x, mb.y); g.stroke();
-          // Tiny brushed metallic highlight edge on jambs
+          // Tiny brushed metallic highlight edge on interior mullions
           if (mi > 0 && mi < mCount) {
             g.strokeStyle = "rgba(255, 255, 255, 0.16)";
             g.lineWidth = 0.5;
@@ -2625,10 +3141,50 @@ export function createOfficeEngine25D(canvas, options = {}) {
         g.beginPath(); g.moveTo(trA.x, trA.y); g.lineTo(trB.x, trB.y); g.stroke();
         cursor = w.s1;
       }
-      if (cursor < spanLen - 0.05) paintPier(cursor, spanLen);
+      if (cursor < spanLen - 0.05) {
+        if (!isNW && brAnnex && cursor >= ISO_COLS - 0.05) {
+          paintPier(cursor, spanLen, shadeHex(brAnnex.palette.wallTint, -0.02), brAnnex.palette.wallAccent);
+        } else {
+          paintPier(cursor, spanLen);
+        }
+      }
 
       if (!isNW) {
         for (const art of geo.decor.framedArt) paintFramedArtOn(g, art);
+        if (brAnnex) {
+          // Subtle vertical timber pilaster seam marking main studio ↔ bedroom wing join at `ix=18.25`
+          const jBot = isoToWorld(brAnnex.wallW, 0, 0);
+          const jTop = isoToWorld(brAnnex.wallW, 0, WALL_H);
+          g.strokeStyle = hexAlpha(shadeHex(brAnnex.palette.bedWood, -0.08), 0.52);
+          g.lineWidth = 2.0;
+          g.beginPath(); g.moveTo(jBot.x, jBot.y); g.lineTo(jTop.x, jTop.y); g.stroke();
+
+          // Dreamy framed mini botanical artwork on the annex north-east pier right above `bed_2`
+          const pierX0 = (brAnnex.annexWindow ? brAnnex.annexWindow.s1 : ISO_COLS + 2.2) + 0.30;
+          const pierX1 = Math.min(brAnnex.ax1 - 0.28, pierX0 + 0.86);
+          if (brAnnex.northPierArt && pierX1 - pierX0 >= 0.42) {
+            const f0 = isoToWorld(pierX0, 0.01, 1.32);
+            const f1 = isoToWorld(pierX1, 0.01, 1.32);
+            const f2 = isoToWorld(pierX1, 0.01, 2.06);
+            const f3 = isoToWorld(pierX0, 0.01, 2.06);
+            drawPolyOn(g, [f0, f1, f2, f3], "#faf7f2", shadeHex(brAnnex.palette.bedWood, -0.10), 1.5);
+            const mp = (u, v) => ({
+              x: lerp(lerp(f0.x, f1.x, u), lerp(f3.x, f2.x, u), v),
+              y: lerp(lerp(f0.y, f1.y, u), lerp(f3.y, f2.y, u), v),
+            });
+            drawPolyOn(g, [mp(0.14, 0.14), mp(0.86, 0.14), mp(0.86, 0.86), mp(0.14, 0.86)], "#dfe8dc");
+            const s0 = mp(0.42, 0.22), s1 = mp(0.58, 0.78);
+            g.strokeStyle = "#527358"; g.lineWidth = 1.05;
+            g.beginPath(); g.moveTo(s0.x, s0.y); g.lineTo(s1.x, s1.y); g.stroke();
+            g.fillStyle = "#6c9172";
+            const l1 = mp(0.36, 0.50), l2 = mp(0.64, 0.46), l3 = mp(0.52, 0.72);
+            g.beginPath();
+            g.ellipse(l1.x, l1.y, 2.6, 1.3, -0.45, 0, Math.PI * 2);
+            g.ellipse(l2.x, l2.y, 2.6, 1.3, 0.45, 0, Math.PI * 2);
+            g.ellipse(l3.x, l3.y, 2.1, 1.1, 0.1, 0, Math.PI * 2);
+            g.fill();
+          }
+        }
       }
       g.restore();
 
@@ -3571,6 +4127,199 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
   }
 
+  // Cozy Bedroom Bed Base Sprite (grounded shadow, tapered legs, wood frame, headboard, crisp mattress & plump pillow)
+  function paintBedroomBedBaseOn(g, bed) {
+    const br = geo.bedroom;
+    if (!br) return;
+    const bp = br.palette;
+    const c = geo.colors;
+    const woodTop = shadeHex(bp.bedWood, 0.14);
+    const woodLeft = bp.bedWood;
+    const woodRight = shadeHex(bp.bedWood, -0.18);
+    const inkStroke = hexAlpha(c.ink, 0.28);
+    const isEastHead = bed.facing === "left";
+
+    // Grounded contact AO shadow
+    drawGroundedBoxShadowOn(g, bed.x0, bed.y0, bed.x1, bed.y1, 1.04);
+
+    // Tapered wooden bed legs
+    g.strokeStyle = woodRight;
+    g.lineWidth = 2.2;
+    g.lineCap = "round";
+    for (const [lx, ly] of [
+      [bed.x0 + 0.07, bed.y1 - 0.06],
+      [bed.x1 - 0.07, bed.y1 - 0.06],
+      [bed.x1 - 0.07, bed.y0 + 0.06],
+      [bed.x0 + 0.07, bed.y0 + 0.06],
+    ]) {
+      const la = isoToWorld(lx, ly, 0), lb = isoToWorld(lx, ly, 0.13);
+      g.beginPath(); g.moveTo(la.x, la.y); g.lineTo(lb.x, lb.y); g.stroke();
+    }
+
+    // West headboard (behind pillow — full tall sculpted slatted oak board)
+    const hbThick = 0.085;
+    if (!isEastHead) {
+      drawIsoBoxOn(g, bed.x0 - 0.01, bed.y0 - 0.01, 0.11, hbThick, bed.d + 0.02, 0.78, woodTop, woodLeft, woodRight, inkStroke, 0.78);
+      // Warm vertical spindle / slat grooves on inner face (+x)
+      g.strokeStyle = hexAlpha(woodRight, 0.58);
+      g.lineWidth = 0.7;
+      for (const u of [0.22, 0.40, 0.60, 0.78]) {
+        const sy = bed.y0 + bed.d * u;
+        const sa = isoToWorld(bed.x0 + hbThick - 0.008, sy, 0.42);
+        const sb = isoToWorld(bed.x0 + hbThick - 0.008, sy, 0.84);
+        g.beginPath(); g.moveTo(sa.x, sa.y); g.lineTo(sb.x, sb.y); g.stroke();
+      }
+      // Subtle top oak cap bevel highlight
+      const ha = isoToWorld(bed.x0 + 0.02, bed.y0 + 0.03, 0.892);
+      const hb = isoToWorld(bed.x0 + 0.02, bed.y1 - 0.03, 0.892);
+      g.strokeStyle = "rgba(255, 250, 240, 0.34)";
+      g.lineWidth = 0.85;
+      g.beginPath(); g.moveTo(ha.x, ha.y); g.lineTo(hb.x, hb.y); g.stroke();
+    }
+
+    // Sculpted solid wooden platform frame
+    drawIsoBoxOn(g, bed.x0, bed.y0, 0.11, bed.w, bed.d, 0.12, woodTop, woodLeft, woodRight, inkStroke, 0.72);
+
+    // Crisp plush fitted-sheet mattress slab
+    const matTop = bp.mattress;
+    const matLeft = shadeHex(bp.mattress, -0.07);
+    const matRight = shadeHex(bp.mattress, -0.14);
+    const mx0 = bed.x0 + (isEastHead ? 0.03 : hbThick);
+    const mw = Math.max(0.45, bed.w - hbThick - 0.03);
+    drawIsoBoxOn(g, mx0, bed.y0 + 0.035, 0.23, mw, bed.d - 0.07, 0.15, matTop, matLeft, matRight, hexAlpha(c.ink, 0.20), 0.62);
+
+    // Plump soft pillow resting near headboard end
+    const pilW = Math.min(0.27, mw * 0.32);
+    const pilD = Math.max(0.32, bed.d - 0.18);
+    const pilX = isEastHead ? (mx0 + mw - pilW - 0.03) : (mx0 + 0.03);
+    const pilY = bed.y0 + (bed.d - pilD) * 0.5;
+    const pilTop = bp.pillow;
+    const pilLeft = shadeHex(bp.pillow, -0.06);
+    const pilRight = shadeHex(bp.pillow, -0.12);
+    drawIsoBoxOn(g, pilX, pilY, 0.38, pilW, pilD, 0.095, pilTop, pilLeft, pilRight, hexAlpha(c.ink, 0.18), 0.52);
+    // Soft puffy pillow highlight & subtle head-nestle crease
+    const pMid = isoToWorld(pilX + pilW * 0.5, pilY + pilD * 0.5, 0.478);
+    g.fillStyle = "rgba(180, 174, 166, 0.16)";
+    g.beginPath(); g.ellipse(pMid.x, pMid.y, 4.2, 2.2, 0.42, 0, Math.PI * 2); g.fill();
+
+    // Footboard (low wooden lip opposite headboard)
+    if (!isEastHead) {
+      drawIsoBoxOn(g, bed.x1 - 0.045, bed.y0, 0.11, 0.045, bed.d, 0.19, woodTop, woodLeft, woodRight, inkStroke, 0.62);
+    } else {
+      // Footboard on west + sleek cutaway low east headboard (z=0.45) so east sleeping Bot face stays 100% readable!
+      drawIsoBoxOn(g, bed.x0, bed.y0, 0.11, 0.045, bed.d, 0.22, woodTop, woodLeft, woodRight, inkStroke, 0.62);
+      drawIsoBoxOn(g, bed.x1 - hbThick + 0.01, bed.y0 - 0.01, 0.11, hbThick, bed.d + 0.02, 0.36, woodTop, woodLeft, woodRight, inkStroke, 0.72);
+    }
+  }
+
+  // Quilted Duvet + Folded Cream Top Sheet Cuff (drawn directly onto live ctx so breathing lift & Bot tuck-in stay seamless!)
+  function drawBedroomDuvetOn(g, bed, breathLift = 0, occupied = false) {
+    const br = geo.bedroom;
+    if (!br) return;
+    const bp = br.palette;
+    const c = geo.colors;
+    const isEastHead = bed.facing === "left";
+    const hbThick = 0.085;
+    const mx0 = bed.x0 + (isEastHead ? 0.03 : hbThick);
+    const mw = Math.max(0.45, bed.w - hbThick - 0.03);
+    const blanket = bp.blankets[(bed.blanketColorIndex ?? 0) % bp.blankets.length] || "#8ea9bd";
+    const blTop = shadeHex(blanket, 0.06);
+    const blLeft = shadeHex(blanket, -0.09);
+    const blRight = shadeHex(blanket, -0.20);
+    const cuffTop = "#fffdf8";
+    const cuffLeft = "#eee9de";
+    const cuffRight = "#ded7c9";
+    const stroke = hexAlpha(c.ink, 0.24);
+
+    const covFrac = occupied ? 0.63 : 0.60;
+    const dLen = mw * covFrac;
+    const cuffLen = Math.min(0.11, mw * 0.125);
+    const baseZ = 0.34;
+    const dH = (occupied ? 0.125 : 0.085) + breathLift;
+    const dx0 = isEastHead ? mx0 - 0.01 : (mx0 + mw - dLen + 0.01);
+    const dy0 = bed.y0 + 0.018;
+    const dDepth = bed.d - 0.036;
+
+    // Quilted duvet overhang down mattress sides
+    drawIsoBoxOn(g, dx0, dy0, baseZ, dLen, dDepth, dH, blTop, blLeft, blRight, stroke, 0.62);
+
+    // Subtle quilted puff seam lines across duvet top
+    g.strokeStyle = hexAlpha(blRight, 0.42);
+    g.lineWidth = 0.68;
+    const topZ = baseZ + dH + 0.004;
+    for (const u of [0.34, 0.68]) {
+      const qx = dx0 + dLen * u;
+      const qa = isoToWorld(qx, dy0 + 0.05, topZ);
+      const qb = isoToWorld(qx, dy0 + dDepth - 0.05, topZ);
+      g.beginPath(); g.moveTo(qa.x, qa.y); g.lineTo(qb.x, qb.y); g.stroke();
+    }
+    // Soft highlight crest down middle when occupied (cozy tucked body mound!)
+    if (occupied) {
+      const moundA = isoToWorld(dx0 + dLen * 0.18, bed.cy, topZ + 0.012);
+      const moundB = isoToWorld(dx0 + dLen * 0.82, bed.cy, topZ + 0.008);
+      g.strokeStyle = "rgba(255, 255, 255, 0.24)";
+      g.lineWidth = 3.2;
+      g.lineCap = "round";
+      g.beginPath(); g.moveTo(moundA.x, moundA.y); g.lineTo(moundB.x, moundB.y); g.stroke();
+    }
+
+    // Folded cream top sheet cuff right under sleeper's chin / pillow edge
+    const cx0 = isEastHead ? (dx0 + dLen - cuffLen) : dx0;
+    drawIsoBoxOn(g, cx0, dy0 - 0.006, baseZ + 0.01, cuffLen, dDepth + 0.012, dH + 0.012, cuffTop, cuffLeft, cuffRight, hexAlpha(c.ink, 0.20), 0.54);
+  }
+
+  // Cozy Wooden Nightstand Sprite (drawer w/ brass knob, mini book / alarm clock, ceramic lamp base)
+  function paintBedroomNightstandOn(g, ns) {
+    const br = geo.bedroom;
+    if (!br) return;
+    const bp = br.palette;
+    const c = geo.colors;
+    const cf = geo.craft;
+    const woodTop = shadeHex(bp.bedWood, 0.16);
+    const woodLeft = bp.bedWood;
+    const woodRight = shadeHex(bp.bedWood, -0.18);
+    drawGroundedBoxShadowOn(g, ns.x0, ns.y0, ns.x1, ns.y1, 0.85);
+    // Tapered short legs
+    g.strokeStyle = woodRight;
+    g.lineWidth = 1.6;
+    for (const [lx, ly] of [[ns.x0 + 0.04, ns.y1 - 0.04], [ns.x1 - 0.04, ns.y1 - 0.04], [ns.x1 - 0.04, ns.y0 + 0.04]]) {
+      const a = isoToWorld(lx, ly, 0), b = isoToWorld(lx, ly, 0.09);
+      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+    }
+    // Cabinet body + slightly overhanging oak top
+    drawIsoBoxOn(g, ns.x0, ns.y0, 0.08, ns.w, ns.d, 0.34, woodTop, woodLeft, woodRight, hexAlpha(c.ink, 0.28), 0.65);
+    drawIsoBoxOn(g, ns.x0 - 0.015, ns.y0 - 0.015, 0.42, ns.w + 0.03, ns.d + 0.03, 0.04, shadeHex(bp.bedWood, 0.22), woodTop, woodLeft, hexAlpha(c.ink, 0.24), 0.55);
+    // Drawer seam & tiny brushed-brass knob
+    const drA = isoToWorld(ns.x0 + 0.04, ns.y1 + 0.004, 0.26);
+    const drB = isoToWorld(ns.x1 - 0.04, ns.y1 + 0.004, 0.26);
+    g.strokeStyle = hexAlpha(woodRight, 0.72);
+    g.lineWidth = 0.7;
+    g.beginPath(); g.moveTo(drA.x, drA.y); g.lineTo(drB.x, drB.y); g.stroke();
+    const kn = isoToWorld(ns.cx, ns.y1 + 0.008, 0.34);
+    g.fillStyle = cf.brassTrim;
+    g.beginPath(); g.arc(kn.x, kn.y, 1.35, 0, Math.PI * 2); g.fill();
+
+    // Small bedtime detail: mini clock on west nightstand, stacked paperback book on east nightstand
+    if (ns.idx % 2 === 0) {
+      const clX = ns.x0 + ns.w * 0.26, clY = ns.y1 - ns.d * 0.26;
+      drawIsoBoxOn(g, clX - 0.04, clY - 0.03, 0.46, 0.09, 0.06, 0.075, "#334155", "#1e293b", "#0f172a", "rgba(15,23,42,0.35)", 0.45);
+      const cfP = isoToWorld(clX + 0.005, clY + 0.032, 0.498);
+      g.fillStyle = "#fde68a";
+      g.beginPath(); g.arc(cfP.x, cfP.y, 1.5, 0, Math.PI * 2); g.fill();
+    } else {
+      const bkCol = cf.books[0] || "#486b86";
+      drawIsoBoxOn(g, ns.x0 + 0.04, ns.y1 - 0.16, 0.46, 0.14, 0.11, 0.035, bkCol, shadeHex(bkCol, -0.15), "#f4efe6", hexAlpha(c.ink, 0.22), 0.4);
+    }
+
+    // Ceramic table lamp base (linen shade drawn live so it lights warm when resting/dusk/night!)
+    drawIsoCylinderOn(g, ns.lamp.ix, ns.lamp.iy, 0.46, 0.058, 0.14, "#efeae0", "#dcd4c6", "#c4bba9", hexAlpha(c.ink, 0.26));
+    g.strokeStyle = cf.brassTrim;
+    g.lineWidth = 1.1;
+    const st0 = isoToWorld(ns.lamp.ix, ns.lamp.iy, 0.60);
+    const st1 = isoToWorld(ns.lamp.ix, ns.lamp.iy, 0.67);
+    g.beginPath(); g.moveTo(st0.x, st0.y); g.lineTo(st1.x, st1.y); g.stroke();
+  }
+
   function releaseStaticCaches() {
     for (const sp of spriteCache.values()) {
       releaseOffscreenCanvas(sp?.canvas);
@@ -3585,18 +4334,26 @@ export function createOfficeEngine25D(canvas, options = {}) {
   function rebuildStaticCaches() {
     releaseStaticCaches();
 
-    // 1. Pre-bake Static Architectural Floor & Cutaway Plinth
+    const brAnnex = geo.bedroom?.isAnnex ? geo.bedroom : null;
+    const neMaxX = brAnnex ? brAnnex.ax1 : ISO_COLS;
+    const annexMaxY = brAnnex ? brAnnex.ay1 : 0;
+    syncDioramaBounds(neMaxX, annexMaxY);
+
+    // 1. Pre-bake Static Architectural L-Shaped Floor & Cutaway Plinth (zero annex/shadow clipping!)
     const fMinX = isoToWorld(0, ISO_ROWS, 0).x - 24;
-    const fMaxX = isoToWorld(ISO_COLS, 0, 0).x + 24;
+    const fMaxX = isoToWorld(neMaxX, 0, 0).x + 28;
     const fMinY = isoToWorld(0, 0, 0).y - 16;
-    const fMaxY = isoToWorld(ISO_COLS, ISO_ROWS, -PLINTH_H).y + 62;
+    const fMaxY = Math.max(
+      isoToWorld(ISO_COLS, ISO_ROWS, -PLINTH_H).y,
+      brAnnex ? isoToWorld(neMaxX, annexMaxY, -PLINTH_H).y : 0,
+    ) + 64;
     floorCache = bakeWorldSprite(fMinX, fMinY, fMaxX, fMaxY, paintStaticFloorAndPlinth);
 
-    // 2. Pre-bake Static Curtain Wall Frame, Mullions, Piers & Framed Art
+    // 2. Pre-bake Static Curtain Wall Frame, Mullions, Piers, Framed Art & East-Wing North Window
     const wMinX = isoToWorld(-0.35, ISO_ROWS, WALL_H).x - 18;
-    const wMaxX = isoToWorld(ISO_COLS + 0.35, 0, WALL_H).x + 18;
+    const wMaxX = isoToWorld(neMaxX + 0.35, 0, WALL_H).x + 22;
     const wMinY = isoToWorld(0, 0, WALL_H).y - 18;
-    const wMaxY = Math.max(isoToWorld(0, ISO_ROWS, 0).y, isoToWorld(ISO_COLS, 0, 0).y) + 18;
+    const wMaxY = Math.max(isoToWorld(0, ISO_ROWS, 0).y, isoToWorld(neMaxX, 0, 0).y) + 20;
     wallFrameCache = bakeWorldSprite(wMinX, wMinY, wMaxX, wMaxY, paintStaticWallFrames);
 
     // 3. Pre-bake Individual Desks (including keyboard, mouse, mug, sticky notes, lamp & monitor frame!)
@@ -3637,6 +4394,16 @@ export function createOfficeEngine25D(canvas, options = {}) {
     bakeBoxEntity("coffee_table", geo.lounge.coffeeTable, 0.85, 20, 16, paintCoffeeTableOn);
     bakeBoxEntity("conf_table", geo.meetingRoom.table, 1.15, 34, 20, paintConfTableBaseOn);
     bakeBoxEntity("trophy_shelf", geo.trophyShelf, 2.48, 30, 22, paintTrophyShelfBaseOn);
+
+    // 4a. Pre-bake Cozy Bedroom Beds & Nightstands (auto-released in `releaseStaticCaches()`)
+    if (geo.bedroom) {
+      for (const bed of geo.bedroom.beds) {
+        bakeBoxEntity(`bed_base:${bed.id}`, bed, 0.98, 22, 16, (g) => paintBedroomBedBaseOn(g, bed));
+      }
+      for (const ns of geo.bedroom.nightstands) {
+        bakeBoxEntity(`nightstand:${ns.id}`, ns, 0.82, 18, 14, (g) => paintBedroomNightstandOn(g, ns));
+      }
+    }
 
     // 4b. Pre-bake Bar Stools, Optional Bistro Table, Poufs, Floor Lamp Base & Whiteboard Frame
     const bakePointEntity = (key, ix, iy, zMax, padX, padTop, padBot, fn) => {
@@ -3834,6 +4601,27 @@ export function createOfficeEngine25D(canvas, options = {}) {
     };
   }
 
+  function normalizeRestState(raw) {
+    return raw === "nap" || raw === "sleep" ? raw : "none";
+  }
+
+  function isActorScheduledResting(a) {
+    return Boolean(a && a.kind === "employee" && !a.sleeping && (a.restState === "nap" || a.restState === "sleep"));
+  }
+
+  function getActorRestingBed(a) {
+    if (!a || a.moving || !isActorScheduledResting(a) || !a.bedId || !geo?.bedroom?.bedById) return null;
+    return geo.bedroom.bedById.get(a.bedId) || null;
+  }
+
+  function hasAnyBedroomSleeper() {
+    if (!geo?.bedroom?.bedById) return false;
+    for (const a of actors.values()) {
+      if (isActorScheduledResting(a) && a.bedId && geo.bedroom.bedById.has(a.bedId)) return true;
+    }
+    return false;
+  }
+
   function createOrUpdateActor(id, data, kind = "employee", nowMs = nowMsSafe()) {
     let actor = actors.get(id);
     const isNew = !actor;
@@ -3845,9 +4633,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
         ? (layout.residentAnchors || []).find((r) => r.residentId === id)
         : null;
       const startZone = residentAnchor?.zone || data.zone || data.homeZone || "plaza";
-      const prefSlot = residentAnchor?.slotId || data.slotId || data.homeSlotId || null;
+      const rawPrefSlot = residentAnchor?.slotId || data.slotId || data.homeSlotId || null;
+      const prefSlot = kind === "resident" && String(rawPrefSlot || "").startsWith("bedroom_bed_") ? null : rawPrefSlot;
       const rec = anchors.reserve(id, {
-        zone: startZone,
+        zone: kind === "resident" && startZone === "bedroom" ? "plaza" : startZone,
         preferredSlotId: prefSlot,
         activity: data.activity || data.defaultActivity || "idle",
         allowResidentSlot: kind === "resident",
@@ -3859,6 +4648,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
       const modernMeta = kind === "resident" ? MODERN_RESIDENT_META[id] : null;
       const normalizedPriority = data.priority === "side_quest" ? "autonomous" : (data.priority || "autonomous");
+      const isManualSleep = kind === "employee" && Boolean(data.sleeping);
+      const initRestState = kind === "employee" && !isManualSleep ? normalizeRestState(data.restState) : "none";
+      const initBedId = kind === "employee" && !isManualSleep && initRestState !== "none" && data.bedId
+        ? String(data.bedId)
+        : null;
+      const initWakeUntil = kind === "employee" && Number.isFinite(data.wakeOverrideUntil)
+        ? data.wakeOverrideUntil
+        : null;
 
       actor = {
         id,
@@ -3880,7 +4677,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
         activity: data.activity || data.defaultActivity || "idle",
         priority: normalizedPriority,
         stateVersion: Number(data.stateVersion) || 0,
-        sleeping: Boolean(data.sleeping),
+        sleeping: isManualSleep,
+        restState: initRestState,
+        bedId: initBedId,
+        wakeOverrideUntil: initWakeUntil,
+        wakeBounceTimer: 0,
         moodWeather: data.moodWeather || "sun",
         task: data.task || null,
         reverseQuest: data.reverseQuest || null,
@@ -3920,7 +4721,32 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
     if (data.ownerId !== undefined) actor.ownerId = data.ownerId;
     if (data.mine !== undefined) actor.mine = Boolean(data.mine);
+    const prevWasResting = isActorScheduledResting(actor);
+    const prevBedId = actor.bedId;
+    const prevBedObj = prevBedId && geo?.bedroom?.bedById ? geo.bedroom.bedById.get(prevBedId) : null;
+
     if (data.sleeping !== undefined) actor.sleeping = Boolean(data.sleeping);
+    if (actor.kind === "employee") {
+      if (actor.sleeping) {
+        actor.restState = "none";
+        actor.bedId = null;
+      } else {
+        if (data.restState !== undefined) {
+          actor.restState = normalizeRestState(data.restState);
+        }
+        if (data.bedId !== undefined) {
+          actor.bedId = data.bedId ? String(data.bedId) : null;
+        } else if (actor.restState === "none") {
+          actor.bedId = null;
+        }
+      }
+      if (data.wakeOverrideUntil !== undefined) {
+        actor.wakeOverrideUntil = Number.isFinite(data.wakeOverrideUntil) ? data.wakeOverrideUntil : null;
+      }
+    } else {
+      actor.restState = "none";
+      actor.bedId = null;
+    }
     if (data.moodWeather !== undefined) actor.moodWeather = data.moodWeather;
     if (data.task !== undefined) actor.task = data.task;
     if (data.reverseQuest !== undefined) actor.reverseQuest = data.reverseQuest;
@@ -3928,21 +4754,42 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (Number.isFinite(data.stateVersion)) actor.stateVersion = Math.max(actor.stateVersion, data.stateVersion);
 
     const nextActivity = data.activity || actor.activity;
-    const nextZone = data.zone || actor.zone;
-    const nextSlotId = data.slotId || null;
+    const rawNextZone = data.zone || actor.zone;
+    const nextZone = actor.kind === "resident" && rawNextZone === "bedroom" ? actor.zone : rawNextZone;
+    const rawNextSlotId = data.slotId || null;
+    const nextSlotId = actor.kind === "resident" && String(rawNextSlotId || "").startsWith("bedroom_bed_") ? null : rawNextSlotId;
     actor.priority = data.priority === "side_quest" ? "autonomous" : (data.priority || actor.priority);
     actor.urgent = isRealTaskUrgent({ ...data, activity: nextActivity, priority: actor.priority }, actor.task, actor.priority);
+
+    const wokeFromRest = prevWasResting && (!isActorScheduledResting(actor) || (prevBedId && !actor.bedId));
+    if (wokeFromRest) {
+      actor.wakeBounceTimer = 0.55;
+      if (prevBedObj && !actor.moving) {
+        const ax = (prevBedObj.approachX + 0.5) * ts;
+        const ay = (prevBedObj.approachY + 0.5) * ts;
+        if (Math.hypot(actor.x - ax, actor.y - ay) > ts * 0.25) {
+          actor.x = ax;
+          actor.y = ay;
+          const ip = floorGridToIso(ax / ts, ay / ts, ISO_COLS, ISO_ROWS);
+          actor.ix = ip.ix;
+          actor.iy = ip.iy;
+        }
+      }
+    }
 
     const needsMove =
       !isNew &&
       (nextZone !== actor.zone ||
         (nextSlotId && nextSlotId !== actor.slotId) ||
+        wokeFromRest ||
         (nextActivity === "sleeping_mode" && !actor.reservation?.indoor) ||
         (nextActivity !== actor.activity && (nextActivity === "alert_help" || nextActivity === "carry_depart")));
 
     actor.activity = nextActivity;
     if (nextActivity === "sit_coffee") actor.carryCup = true;
-    else if (nextActivity === "work_desk" || nextActivity === "sleeping_mode") actor.carryCup = false;
+    else if (nextActivity === "work_desk" || nextActivity === "sleeping_mode" || nextActivity === "sleep" || nextActivity === "nap") {
+      actor.carryCup = false;
+    }
 
     if (needsMove) {
       commandActorToZone(actor, nextZone, {
@@ -4166,7 +5013,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     for (const pid of participants) {
       const a = actors.get(pid);
       if (!a) continue;
-      if (a.activity === "talking_to_player" || a.sleeping || a.urgent) return;
+      if (a.activity === "talking_to_player" || a.sleeping || isActorScheduledResting(a) || a.urgent) return;
       if (Number.isFinite(versions[pid]) && versions[pid] < a.stateVersion) return;
     }
 
@@ -4310,6 +5157,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       if (Number.isFinite(t.townHour)) townState.townHour = t.townHour;
       if (Number.isFinite(t.townDay)) townState.townDay = t.townDay;
       townState.dayPhase = t.dayPhase || dayPhaseForOfficeHour(townState.townHour);
+      if (t.scheduledRest !== undefined) townState.scheduledRest = normalizeRestState(t.scheduledRest);
       if (Number.isFinite(t.dayCycleMs) && t.dayCycleMs > 1000) townState.dayCycleMs = t.dayCycleMs;
       if (t.weather) townState.weather = normalizeWeatherId(t.weather, townState.weather);
       if (t.vividness) townState.vividness = t.vividness;
@@ -4371,6 +5219,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         }
         if (Number.isFinite(data.townDay)) townState.townDay = data.townDay;
         if (data.dayPhase) townState.dayPhase = data.dayPhase;
+        if (data.scheduledRest !== undefined) townState.scheduledRest = normalizeRestState(data.scheduledRest);
         if (data.weather) townState.weather = normalizeWeatherId(data.weather, townState.weather);
         townState.lastClockTickMs = nowMs;
         const intents = Array.isArray(data.intents) ? data.intents : [];
@@ -4534,6 +5383,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     for (const a of actors.values()) {
       if (a.waveTimer > 0) a.waveTimer = Math.max(0, a.waveTimer - dt);
+      if (a.wakeBounceTimer > 0) a.wakeBounceTimer = Math.max(0, a.wakeBounceTimer - dt);
       a.typingPhase += dt * (a.activity === "work_desk" && !a.moving ? 9.5 : 3.0);
       if (a.zone === "tavern" && !a.moving) barActive = true;
 
@@ -4590,7 +5440,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
             a.patrolIdx = (a.patrolIdx + 1) % patrolSlots.length;
             const nextSlotId = patrolSlots[a.patrolIdx];
             const slotObj = layout.slots?.[nextSlotId];
-            if (slotObj) {
+            if (slotObj && slotObj.zone !== "bedroom" && !String(nextSlotId).startsWith("bedroom_bed_")) {
               commandActorToZone(a, slotObj.zone, {
                 preferredSlotId: nextSlotId,
                 activity: def.defaultActivity || "stroll",
@@ -4907,10 +5757,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
     ctx.globalCompositeOperation = "screen";
     ctx.globalAlpha = clamp(lit.sunAlpha * (isSparkle ? 0.96 : 0.78) * shimmer, 0, 0.36);
 
-    for (const w of geo.northWindows) {
-      const bw = Math.min(3.4, (w.s1 - w.s0) * (isSparkle ? 0.78 : 0.72));
+    const paintOneBeam = (w, isAnnexWin) => {
+      const bw = Math.min(isAnnexWin ? 1.45 : 3.4, (w.s1 - w.s0) * (isSparkle ? 0.78 : 0.72));
       const gx = w.s0 + (w.s1 - w.s0 - bw) * 0.5;
-      const len = isSparkle ? 6.9 : 6.2;
+      const len = isAnnexWin ? 4.1 : (isSparkle ? 6.9 : 6.2);
       const p0 = isoToWorld(gx, 0.15);
       const p1 = isoToWorld(gx + bw, 0.15);
       const p3 = isoToWorld(gx - skew * len * 0.38, 0.15 + len);
@@ -4918,7 +5768,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
       ctx.transform((p1.x - p0.x) / 64, (p1.y - p0.y) / 64, (p3.x - p0.x) / 128, (p3.y - p0.y) / 128, p0.x, p0.y);
       ctx.drawImage(stamps.sunbeam, 0, 0);
       ctx.restore();
-    }
+    };
+    for (let i = 0; i < geo.northWindows.length; i++) paintOneBeam(geo.northWindows[i], false);
+    if (geo.bedroom?.annexWindow) paintOneBeam(geo.bedroom.annexWindow, true);
     ctx.restore();
   }
 
@@ -4927,10 +5779,6 @@ export function createOfficeEngine25D(canvas, options = {}) {
       paintStaticFloorAndPlinth(ctx);
     }
 
-    const c00 = isoToWorld(0, 0, 0);
-    const c10 = isoToWorld(ISO_COLS, 0, 0);
-    const c11 = isoToWorld(ISO_COLS, ISO_ROWS, 0);
-    const c01 = isoToWorld(0, ISO_ROWS, 0);
     const hasSun = lit.sunAlpha > 0.015;
     const hasCloudSweep = townState.weather === "partly_cloudy" && lit.nightFactor < 0.65 && Boolean(stamps.cloudShadow);
     const hasHover = Boolean(hoveredHit && hoveredHit.kind === "zone" && hoveredHit.data?.isoBounds);
@@ -4938,9 +5786,11 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     if (!hasSun && !hasCloudSweep && !hasHover && !hasTint) return;
 
+    const floorOutline = buildFloorOutlinePoly();
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(c00.x, c00.y); ctx.lineTo(c10.x, c10.y); ctx.lineTo(c11.x, c11.y); ctx.lineTo(c01.x, c01.y);
+    ctx.moveTo(floorOutline[0].x, floorOutline[0].y);
+    for (let i = 1; i < floorOutline.length; i++) ctx.lineTo(floorOutline[i].x, floorOutline[i].y);
     ctx.closePath();
     ctx.clip();
 
@@ -4948,11 +5798,12 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (hasCloudSweep) {
       const sweepAlpha = clamp((1 - lit.nightFactor) * 0.56, 0, 0.56);
       const t = reducedMotion ? 0.35 : (simTime * 0.032) % 1;
+      const neSpan = geo.bedroom?.isAnnex ? geo.bedroom.ax1 : ISO_COLS;
       ctx.save();
       ctx.globalAlpha = sweepAlpha;
       for (let si = 0; si < 2; si++) {
         const u = ((t + si * 0.52) % 1.24) - 0.12;
-        const p = isoToWorld(u * ISO_COLS, (0.28 + si * 0.40) * ISO_ROWS, 0);
+        const p = isoToWorld(u * neSpan, (0.28 + si * 0.40) * ISO_ROWS, 0);
         ctx.drawImage(stamps.cloudShadow, p.x - 190, p.y - 78, 380, 156);
       }
       ctx.restore();
@@ -4964,7 +5815,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       drawPolyOn(ctx, [isoToWorld(b.x0, b.y0), isoToWorld(b.x1, b.y0), isoToWorld(b.x1, b.y1), isoToWorld(b.x0, b.y1)], hexAlpha(zCol, 0.13 * pulse), hexAlpha(zCol, 0.68 * pulse), 1.8);
     }
     if (hasTint) {
-      drawPolyOn(ctx, [c00, c10, c11, c01], rgbStr(lit.floorTint, lit.floorTintA));
+      drawPolyOn(ctx, floorOutline, rgbStr(lit.floorTint, lit.floorTintA));
     }
     ctx.restore();
   }
@@ -5605,12 +6456,13 @@ export function createOfficeEngine25D(canvas, options = {}) {
   }
 
   function drawBackGlassWalls() {
-    // 1. Live exterior vistas clipped cleanly inside NW & NE curtain wall bounds
+    // 1. Live exterior vistas clipped cleanly inside NW & extended NE (main + east-wing annex) curtain wall bounds
+    const neSpanLen = geo.bedroom?.isAnnex ? geo.bedroom.ax1 : ISO_COLS;
     const drawSideVista = (isNW) => {
-      const spanLen = isNW ? ISO_ROWS : ISO_COLS;
+      const spanLen = isNW ? ISO_ROWS : neSpanLen;
       const p0 = isoToWorld(0, 0, 0);
-      const p1 = isNW ? isoToWorld(0, ISO_ROWS, 0) : isoToWorld(ISO_COLS, 0, 0);
-      const p2 = isNW ? isoToWorld(0, ISO_ROWS, WALL_H) : isoToWorld(ISO_COLS, 0, WALL_H);
+      const p1 = isNW ? isoToWorld(0, ISO_ROWS, 0) : isoToWorld(neSpanLen, 0, 0);
+      const p2 = isNW ? isoToWorld(0, ISO_ROWS, WALL_H) : isoToWorld(neSpanLen, 0, WALL_H);
       const p3 = isoToWorld(0, 0, WALL_H);
       ctx.save();
       ctx.beginPath();
@@ -6020,6 +6872,453 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
   }
 
+  // Slow drifting stylized `Zzz` over sleeping/napping Bots (respects `reducedMotion`!)
+  function drawFloatingZzz(wx, wy, phaseOffset, scale = 1) {
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const isDark = cachedInkDark || lit.nightFactor > 0.42 || lit.duskFactor > 0.48;
+    const fillCol = isDark ? "#fef3c7" : "#4f46e5";
+    const strokeCol = isDark ? "rgba(18, 24, 48, 0.72)" : "rgba(255, 255, 255, 0.90)";
+    const glyphs = ["z", "Z", "Z"];
+    for (let i = 0; i < 3; i++) {
+      const cycle = reducedMotion ? (0.22 + i * 0.28) : ((simTime * 0.34 + phaseOffset * 0.6 + i * 0.333) % 1);
+      const alpha = reducedMotion ? (0.86 - i * 0.16) : Math.sin(cycle * Math.PI) * 0.92;
+      if (alpha <= 0.04) continue;
+      const dx = (cycle * 13 + (reducedMotion ? 0 : Math.sin(cycle * Math.PI * 2 + i) * 2.1)) * scale;
+      const dy = -(cycle * 21 + i * 2.0) * scale;
+      const fSize = (6.8 + i * 1.55 + cycle * 1.8) * scale;
+      ctx.globalAlpha = clamp(alpha, 0, 0.92);
+      ctx.font = `700 ${fSize.toFixed(1)}px -apple-system, BlinkMacSystemFont, sans-serif`;
+      ctx.lineWidth = 2.0 * scale;
+      ctx.strokeStyle = strokeCol;
+      ctx.strokeText(glyphs[i], wx + dx, wy + dy);
+      ctx.fillStyle = fillCol;
+      ctx.fillText(glyphs[i], wx + dx, wy + dy);
+    }
+    ctx.restore();
+  }
+
+  // Dreamy matted mini artwork hung on tall back bedroom partition walls (`moon` / `botanical` / `horizon`)
+  function drawBedroomWallArt(seg, art) {
+    if (!art || seg.cutaway) return;
+    const t = art.t ?? 0.52;
+    const span = 0.24;
+    const t0 = clamp(t - span, 0.10, 0.85);
+    const t1 = clamp(t + span, t0 + 0.14, 0.92);
+    const ax0 = lerp(seg.ax, seg.bx, t0), ay0 = lerp(seg.ay, seg.by, t0);
+    const ax1 = lerp(seg.ax, seg.bx, t1), ay1 = lerp(seg.ay, seg.by, t1);
+    const offX = seg.side === "west" ? 0.014 : 0;
+    const offY = seg.side === "north" ? 0.014 : 0;
+    const z0 = 0.94, z1 = 1.44;
+    const f0 = isoToWorld(ax0 + offX, ay0 + offY, z0);
+    const f1 = isoToWorld(ax1 + offX, ay1 + offY, z0);
+    const f2 = isoToWorld(ax1 + offX, ay1 + offY, z1);
+    const f3 = isoToWorld(ax0 + offX, ay0 + offY, z1);
+    const bp = geo.bedroom.palette;
+    drawPolyOn(ctx, [f0, f1, f2, f3], "#faf7f2", shadeHex(bp.bedWood, -0.10), 1.45);
+    const mPt = (u, v) => ({
+      x: lerp(lerp(f0.x, f1.x, u), lerp(f3.x, f2.x, u), v),
+      y: lerp(lerp(f0.y, f1.y, u), lerp(f3.y, f2.y, u), v),
+    });
+    const bgCol = art.variant === "moon" ? "#263452" : art.variant === "botanical" ? "#dfe8dc" : "#e9d8c4";
+    drawPolyOn(ctx, [mPt(0.14, 0.14), mPt(0.86, 0.14), mPt(0.86, 0.86), mPt(0.14, 0.86)], bgCol);
+    const cMid = mPt(0.50, 0.54);
+    if (art.variant === "moon") {
+      ctx.fillStyle = "#fde68a";
+      ctx.beginPath(); ctx.arc(cMid.x - 0.5, cMid.y - 0.5, 2.8, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = bgCol;
+      ctx.beginPath(); ctx.arc(cMid.x + 1.0, cMid.y - 1.2, 2.3, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "rgba(255, 252, 224, 0.85)";
+      const s1 = mPt(0.28, 0.72), s2 = mPt(0.74, 0.34);
+      ctx.fillRect(s1.x, s1.y, 1.0, 1.0);
+      ctx.fillRect(s2.x, s2.y, 1.0, 1.0);
+    } else if (art.variant === "botanical") {
+      const s0 = mPt(0.42, 0.24), s1 = mPt(0.58, 0.76);
+      ctx.strokeStyle = "#527358"; ctx.lineWidth = 0.9;
+      ctx.beginPath(); ctx.moveTo(s0.x, s0.y); ctx.lineTo(s1.x, s1.y); ctx.stroke();
+      ctx.fillStyle = "#6c9172";
+      const l1 = mPt(0.38, 0.52), l2 = mPt(0.62, 0.48), l3 = mPt(0.52, 0.72);
+      ctx.beginPath();
+      ctx.ellipse(l1.x, l1.y, 2.1, 1.1, -0.5, 0, Math.PI * 2);
+      ctx.ellipse(l2.x, l2.y, 2.1, 1.1, 0.5, 0, Math.PI * 2);
+      ctx.ellipse(l3.x, l3.y, 1.8, 1.0, 0.1, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      drawPolyOn(ctx, [mPt(0.14, 0.14), mPt(0.86, 0.14), mPt(0.86, 0.46), mPt(0.14, 0.46)], "#7fa0ba");
+      ctx.fillStyle = "#e6a874";
+      ctx.beginPath(); ctx.arc(cMid.x, cMid.y - 0.8, 2.2, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  // Semi-private architectural isometric bedroom partition wall segment
+  // Back walls (north/west) stand cozy wainscot-tall (`h=1.78`); front walls (south/east) are low translucent cutaway (`h=0.46` + delicate open rail) so all 4 beds & sleeping Bots remain completely unobstructed!
+  function drawBedroomWallSegment(seg) {
+    const br = geo.bedroom;
+    if (!br) return;
+    const bp = br.palette;
+    const c = geo.colors;
+    const cf = geo.craft;
+    const isNight = lit.nightFactor > 0.52;
+    const baseFill = seg.side === "west" || seg.side === "east"
+      ? shadeHex(bp.wallTint, isNight ? -0.14 : -0.04)
+      : shadeHex(bp.wallTint, isNight ? -0.10 : 0.02);
+    const wainscot = seg.side === "west" || seg.side === "east"
+      ? shadeHex(bp.wallAccent, isNight ? -0.12 : -0.06)
+      : shadeHex(bp.wallAccent, isNight ? -0.08 : 0.0);
+    const capCol = shadeHex(bp.bedWood, 0.10);
+    const strokeCol = hexAlpha(c.ink, seg.cutaway ? 0.24 : 0.30);
+
+    if (seg.cutaway) {
+      const hLow = 0.42;
+      const hRail = 0.72;
+      const p0 = isoToWorld(seg.ax, seg.ay, 0);
+      const p1 = isoToWorld(seg.bx, seg.by, 0);
+      const p2 = isoToWorld(seg.bx, seg.by, hLow);
+      const p3 = isoToWorld(seg.ax, seg.ay, hLow);
+      ctx.save();
+      ctx.globalAlpha = 0.78;
+      drawPolyOn(ctx, [p0, p1, p2, p3], wainscot, strokeCol, 0.85);
+      // Thin architectural oak ledge cap along cutaway wall
+      ctx.strokeStyle = capCol; ctx.lineWidth = 2.1; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(p3.x, p3.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+      // Delicate translucent frosted glass whisper rail above low cutaway wainscot
+      const r2 = isoToWorld(seg.bx, seg.by, hRail);
+      const r3 = isoToWorld(seg.ax, seg.ay, hRail);
+      drawPolyOn(ctx, [p3, p2, r2, r3], isNight ? "rgba(182, 206, 238, 0.10)" : "rgba(255, 252, 246, 0.18)");
+      ctx.strokeStyle = hexAlpha(capCol, 0.52); ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.moveTo(r3.x, r3.y); ctx.lineTo(r2.x, r2.y);
+      ctx.moveTo(p3.x, p3.y); ctx.lineTo(r3.x, r3.y);
+      ctx.moveTo(p2.x, p2.y); ctx.lineTo(r2.x, r2.y);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+
+    const hFull = seg.height ?? 1.78;
+    const hWain = 0.60;
+    const p0 = isoToWorld(seg.ax, seg.ay, 0);
+    const p1 = isoToWorld(seg.bx, seg.by, 0);
+    const w2 = isoToWorld(seg.bx, seg.by, hWain);
+    const w3 = isoToWorld(seg.ax, seg.ay, hWain);
+    const t2 = isoToWorld(seg.bx, seg.by, hFull);
+    const t3 = isoToWorld(seg.ax, seg.ay, hFull);
+
+    // Upper matte plaster + lower warm timber wainscot paneling
+    drawPolyOn(ctx, [w3, w2, t2, t3], baseFill, strokeCol, 0.85);
+    drawPolyOn(ctx, [p0, p1, w2, w3], wainscot, strokeCol, 0.85);
+    // Subtle vertical beadboard lines in wainscot
+    ctx.strokeStyle = hexAlpha(shadeHex(bp.wallAccent, -0.22), 0.34);
+    ctx.lineWidth = 0.6;
+    const steps = 4;
+    ctx.beginPath();
+    for (let i = 1; i < steps; i++) {
+      const u = i / steps;
+      const sx = lerp(seg.ax, seg.bx, u), sy = lerp(seg.ay, seg.by, u);
+      const ba = isoToWorld(sx, sy, 0.04), bb = isoToWorld(sx, sy, hWain - 0.02);
+      ctx.moveTo(ba.x, ba.y); ctx.lineTo(bb.x, bb.y);
+    }
+    ctx.stroke();
+    // Baseboard, chair rail & top architectural oak cap + thin brass reveal
+    ctx.strokeStyle = shadeHex(bp.bedWood, -0.14); ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.stroke();
+    ctx.strokeStyle = capCol; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(w3.x, w3.y); ctx.lineTo(w2.x, w2.y); ctx.stroke();
+    ctx.lineWidth = 2.4; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(t3.x, t3.y); ctx.lineTo(t2.x, t2.y); ctx.stroke();
+    ctx.strokeStyle = hexAlpha(cf.brassTrim, 0.72); ctx.lineWidth = 0.75;
+    ctx.beginPath(); ctx.moveTo(t3.x, t3.y + 1.8); ctx.lineTo(t2.x, t2.y + 1.8); ctx.stroke();
+
+    if (seg.art) drawBedroomWallArt(seg, seg.art);
+  }
+
+  // Soft pleated doorway curtain drapes framing the bedroom opening (supports vertical `west`/`east` & horizontal `north`/`south` doors!)
+  function drawBedroomCurtain() {
+    const br = geo.bedroom;
+    if (!br || !br.curtain) return;
+    const bp = br.palette;
+    const cf = geo.craft;
+    const drapeCol = bp.curtain;
+    const drapeShade = shadeHex(bp.curtain, -0.14);
+    const woodJamb = shadeHex(bp.bedWood, 0.04);
+    const sway = reducedMotion ? 0 : Math.sin(simTime * 1.1) * 0.018;
+
+    if (br.isVerticalDoor) {
+      const x = br.doorX;
+      const y0 = br.doorY0;
+      const y1 = br.doorY1;
+      const hTop = 1.65;
+      // Wood door jamb posts flanking vertical opening (gy=8..9) + lintel beam
+      ctx.strokeStyle = woodJamb;
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = "round";
+      const j0B = isoToWorld(x, y0, 0), j0T = isoToWorld(x, y0, hTop);
+      const j1B = isoToWorld(x, y1, 0), j1T = isoToWorld(x, y1, hTop);
+      ctx.beginPath();
+      ctx.moveTo(j0B.x, j0B.y); ctx.lineTo(j0T.x, j0T.y);
+      ctx.moveTo(j1B.x, j1B.y); ctx.lineTo(j1T.x, j1T.y);
+      ctx.moveTo(j0T.x, j0T.y); ctx.lineTo(j1T.x, j1T.y);
+      ctx.stroke();
+
+      // Brushed-brass curtain rod right beneath lintel
+      const rodA = isoToWorld(x, y0 - 0.04, hTop - 0.05);
+      const rodB = isoToWorld(x, y1 + 0.04, hTop - 0.05);
+      ctx.strokeStyle = cf.brassTrim;
+      ctx.lineWidth = 1.85;
+      ctx.beginPath(); ctx.moveTo(rodA.x, rodA.y); ctx.lineTo(rodB.x, rodB.y); ctx.stroke();
+
+      // Tied-back pleated fabric curtains on north (`gy=8`) & south (`gy=9`) jambs (wide clear walk opening!)
+      const span = (y1 - y0) * 0.25;
+      for (const side of [-1, 1]) {
+        const outer = side === -1 ? y0 : y1;
+        const innerTop = side === -1 ? (y0 + span) : (y1 - span);
+        const innerTie = side === -1 ? (y0 + span * 0.42) : (y1 - span * 0.42);
+        const innerBot = side === -1 ? (y0 + span * 0.76 + sway) : (y1 - span * 0.76 + sway);
+        const pTopOut = isoToWorld(x, outer, hTop - 0.06);
+        const pTopIn = isoToWorld(x, innerTop, hTop - 0.06);
+        const pTieIn = isoToWorld(x, innerTie, 0.70);
+        const pBotIn = isoToWorld(x, innerBot, 0.06);
+        const pBotOut = isoToWorld(x, outer, 0.06);
+        drawPolyOn(ctx, [pTopOut, pTopIn, pTieIn, pBotIn, pBotOut], drapeCol, hexAlpha(drapeShade, 0.78), 0.75);
+        const mTop = isoToWorld(x, lerp(outer, innerTop, 0.5), hTop - 0.08);
+        const mTie = isoToWorld(x, lerp(outer, innerTie, 0.5), 0.70);
+        const mBot = isoToWorld(x, lerp(outer, innerBot, 0.5), 0.08);
+        ctx.strokeStyle = hexAlpha(drapeShade, 0.55); ctx.lineWidth = 0.75;
+        ctx.beginPath(); ctx.moveTo(mTop.x, mTop.y); ctx.lineTo(mTie.x, mTie.y); ctx.lineTo(mBot.x, mBot.y); ctx.stroke();
+        const tieOut = isoToWorld(x, outer, 0.70);
+        ctx.strokeStyle = cf.brassTrim; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.moveTo(tieOut.x, tieOut.y); ctx.lineTo(pTieIn.x, pTieIn.y); ctx.stroke();
+      }
+      return;
+    }
+
+    const x0 = br.doorX0;
+    const x1 = br.doorX1;
+    const y = br.doorY;
+    const hTop = br.door.side === "south" ? 0.74 : 1.78;
+    const rodA = isoToWorld(x0 - 0.05, y, hTop - 0.02);
+    const rodB = isoToWorld(x1 + 0.05, y, hTop - 0.02);
+
+    // Brushed-brass curtain rod
+    ctx.strokeStyle = cf.brassTrim;
+    ctx.lineWidth = 2.0;
+    ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(rodA.x, rodA.y); ctx.lineTo(rodB.x, rodB.y); ctx.stroke();
+    if (br.door.side === "south") return;
+
+    const span = (x1 - x0) * 0.25;
+
+    // Left & right tied-back pleated fabric panels (wide open middle aisle!)
+    for (const side of [-1, 1]) {
+      const outer = side === -1 ? x0 : x1;
+      const innerTop = side === -1 ? (x0 + span) : (x1 - span);
+      const innerTie = side === -1 ? (x0 + span * 0.42) : (x1 - span * 0.42);
+      const innerBot = side === -1 ? (x0 + span * 0.78 + sway) : (x1 - span * 0.78 + sway);
+      const pTopOut = isoToWorld(outer, y, hTop - 0.04);
+      const pTopIn = isoToWorld(innerTop, y, hTop - 0.04);
+      const pTieIn = isoToWorld(innerTie, y, 0.74);
+      const pBotIn = isoToWorld(innerBot, y, 0.06);
+      const pBotOut = isoToWorld(outer, y, 0.06);
+      drawPolyOn(ctx, [pTopOut, pTopIn, pTieIn, pBotIn, pBotOut], drapeCol, hexAlpha(drapeShade, 0.75), 0.75);
+      // Soft vertical pleat crease
+      const mTop = isoToWorld(lerp(outer, innerTop, 0.5), y, hTop - 0.06);
+      const mTie = isoToWorld(lerp(outer, innerTie, 0.5), y, 0.74);
+      const mBot = isoToWorld(lerp(outer, innerBot, 0.5), y, 0.08);
+      ctx.strokeStyle = hexAlpha(drapeShade, 0.55); ctx.lineWidth = 0.75;
+      ctx.beginPath(); ctx.moveTo(mTop.x, mTop.y); ctx.lineTo(mTie.x, mTie.y); ctx.lineTo(mBot.x, mBot.y); ctx.stroke();
+      // Tiny warm brass tie-back band
+      const tieOut = isoToWorld(outer, y, 0.74);
+      ctx.strokeStyle = cf.brassTrim; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(tieOut.x, tieOut.y); ctx.lineTo(pTieIn.x, pTieIn.y); ctx.stroke();
+    }
+  }
+
+  function computeBedroomLampScale() {
+    const mainScale = computeLampEmissiveScale();
+    if (mainScale > 0.002) return clamp(Math.max(mainScale, hasAnyBedroomSleeper() ? 0.62 : 0), 0, 1);
+    return hasAnyBedroomSleeper() ? 0.52 : 0;
+  }
+
+  function drawBedroomNightstand(ns) {
+    if (!blitSprite(spriteCache.get(`nightstand:${ns.id}`))) {
+      paintBedroomNightstandOn(ctx, ns);
+    }
+    const lampOn = computeBedroomLampScale() > 0.08;
+    const pBase = isoToWorld(ns.lamp.ix, ns.lamp.iy, 0.65);
+    const pTop = isoToWorld(ns.lamp.ix, ns.lamp.iy, 0.80);
+    // Warm pleated linen bedside lamp shade
+    ctx.fillStyle = lampOn ? "#ffefb8" : "#f3ede2";
+    ctx.strokeStyle = lampOn ? "#d4a45a" : "rgba(110, 96, 78, 0.42)";
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    ctx.moveTo(pBase.x - 5.2, pBase.y);
+    ctx.lineTo(pTop.x - 3.2, pTop.y);
+    ctx.lineTo(pTop.x + 3.2, pTop.y);
+    ctx.lineTo(pBase.x + 5.2, pBase.y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    if (lampOn) {
+      ctx.fillStyle = "#fffef4";
+      ctx.beginPath();
+      ctx.ellipse(pBase.x, pBase.y - 0.6, 3.0, 1.15, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Charming isometric lying-down sleeping pose tucked onto the bed pillow (torso tucked beneath duvet top layer!)
+  function drawLyingColleagueOnBed(a, bed, breath) {
+    const isEastHead = bed.facing === "left";
+    const headIx = isEastHead ? (bed.pillow.ix - 0.07) : (bed.pillow.ix + 0.05);
+    const headIy = bed.pillow.iy;
+    const headW = isoToWorld(headIx, headIy, 0.49 + breath * 0.010);
+    const shoulderIx = isEastHead ? (headIx - 0.16) : (headIx + 0.16);
+    const shoulderW = isoToWorld(shoulderIx, headIy, 0.44 + breath * 0.015);
+    // Isometric bed axis angle: +ix is atan2(TILE_H, TILE_W) = +26.57°
+    const dirSign = isEastHead ? -1 : 1;
+
+    ctx.save();
+    // 1. Cozy shoulders & collar emerging from beneath the top sheet cuff
+    ctx.save();
+    ctx.translate(shoulderW.x, shoulderW.y);
+    ctx.rotate(dirSign > 0 ? 0.44 : -2.70);
+    ctx.fillStyle = a.outfit;
+    ctx.strokeStyle = "rgba(25, 30, 42, 0.24)";
+    ctx.lineWidth = 0.75;
+    drawRoundedRectPath(ctx, -6.5, -7.2, 13.0, 14.4, 5.2);
+    ctx.fill();
+    ctx.stroke();
+    // Crisp neckline collar hint
+    ctx.fillStyle = a.inner || "#ffffff";
+    ctx.beginPath(); ctx.ellipse(-4.2, 0, 2.2, 3.8, 0, 0, Math.PI * 2); ctx.fill();
+    // Tiny relaxed hand resting beside cheek on the pillow/sheet cuff
+    ctx.fillStyle = a.skin;
+    ctx.beginPath(); ctx.arc(-4.5, dirSign * 4.8, 2.0, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+
+    // 2. Peaceful sleeping head nestled on plump pillow (slightly angled toward SE viewer so face stays adorable & readable!)
+    ctx.save();
+    ctx.translate(headW.x, headW.y);
+    ctx.rotate(dirSign > 0 ? -0.22 : 0.24);
+    ctx.scale(0.86, 0.86);
+
+    // Subtle pillow contact shadow under head
+    ctx.fillStyle = "rgba(42, 34, 28, 0.16)";
+    ctx.beginPath(); ctx.ellipse(0, 2.2, 8.6, 6.2, 0, 0, Math.PI * 2); ctx.fill();
+
+    // Rounded head
+    ctx.fillStyle = a.skin;
+    ctx.strokeStyle = "rgba(90, 62, 44, 0.24)";
+    ctx.lineWidth = 0.8;
+    ctx.beginPath(); ctx.arc(0, 0, 8.6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+    // Signature hair crown & soft rim highlight (keep low-profile hair/styles cleanly visible on pillow!)
+    const hair = a.hairColor || "#28233a";
+    const hs = a.hairStyle || "short";
+    ctx.fillStyle = hair;
+    if (hs === "wavy" || hs === "bob" || hs === "twintails") {
+      ctx.beginPath();
+      ctx.ellipse(-7.2, 2.2, 2.9, 4.8, 0.2, 0, Math.PI * 2);
+      ctx.ellipse(7.2, 2.2, 2.9, 4.8, -0.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (hs === "bun") {
+      ctx.beginPath(); ctx.arc(-dirSign * 5.2, -6.8, 3.4, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.arc(0, -1.0, 8.9, Math.PI * 0.96, Math.PI * 2.04);
+    ctx.quadraticCurveTo(3.8 * dirSign, -3.2, 0, -4.4);
+    ctx.quadraticCurveTo(-3.8 * dirSign, -3.4, -8.6, -0.8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = a.hairHighlight;
+    ctx.lineWidth = 1.3;
+    ctx.lineCap = "round";
+    ctx.beginPath(); ctx.arc(0, -1.2, 7.0, Math.PI * 1.18, Math.PI * 1.66); ctx.stroke();
+
+    // Closed calm curved sleeping eyelids (◡ ◡)
+    const eyeShift = dirSign * 0.8;
+    ctx.strokeStyle = "#1f2430";
+    ctx.lineWidth = 1.25;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.arc(eyeShift - 2.9, 0.4, 1.85, 0.12 * Math.PI, 0.88 * Math.PI);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(eyeShift + 2.9, 0.4, 1.85, 0.12 * Math.PI, 0.88 * Math.PI);
+    ctx.stroke();
+
+    // Soft rosy warm sleeping cheeks
+    ctx.fillStyle = "rgba(238, 134, 118, 0.34)";
+    ctx.beginPath();
+    ctx.ellipse(eyeShift - 4.7, 2.6, 2.0, 1.1, 0, 0, Math.PI * 2);
+    ctx.ellipse(eyeShift + 4.7, 2.6, 2.0, 1.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Calm serene tiny smile / soft breathing mouth
+    ctx.strokeStyle = "#7a4e42";
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.arc(eyeShift, 3.2, 1.45, 0.18 * Math.PI, 0.82 * Math.PI);
+    ctx.stroke();
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawBedroomBed(bed) {
+    const sleeper = occupyingActorByBedId.get(bed.id) || null;
+    if (!blitSprite(spriteCache.get(`bed_base:${bed.id}`))) {
+      paintBedroomBedBaseOn(ctx, bed);
+    }
+
+    if (!sleeper) {
+      drawBedroomDuvetOn(ctx, bed, 0, false);
+      return;
+    }
+
+    // Subtle selection / hover / pinned outline cleanly framing the occupied bed
+    const isSelected = selectedNpcId === sleeper.id || focusedNpcId === sleeper.id;
+    const isHovered = hoveredHit?.id === sleeper.id && hoveredHit.kind === "npc";
+    const isPinned = pinnedIds.has(sleeper.id);
+    if (isSelected || isHovered || isPinned) {
+      const ringCol = isPinned && !isSelected ? "#f59e0b" : sleeper.hex;
+      const bedPoly = [
+        isoToWorld(bed.x0 - 0.04, bed.y0 - 0.04, 0.03),
+        isoToWorld(bed.x1 + 0.04, bed.y0 - 0.04, 0.03),
+        isoToWorld(bed.x1 + 0.04, bed.y1 + 0.04, 0.03),
+        isoToWorld(bed.x0 - 0.04, bed.y1 + 0.04, 0.03),
+      ];
+      drawPolyOn(ctx, bedPoly, hexAlpha(ringCol, 0.14), ringCol, isSelected ? 2.2 : 1.6);
+    }
+
+    const breath = reducedMotion ? 0 : Math.sin(simTime * 1.45 + sleeper.phaseOffset);
+    const breathLift = (breath * 0.5 + 0.5) * 0.028;
+    const isEastHead = bed.facing === "left";
+
+    // Layer order: for west beds draw sleeper then tucked-in duvet over lower body;
+    // for east beds draw tucked-in duvet first (further NW) then sleeper head resting on front-east pillow!
+    if (isEastHead) {
+      drawBedroomDuvetOn(ctx, bed, breathLift, true);
+      drawLyingColleagueOnBed(sleeper, bed, breath);
+    } else {
+      drawLyingColleagueOnBed(sleeper, bed, breath);
+      drawBedroomDuvetOn(ctx, bed, breathLift, true);
+    }
+
+    // Update accurate hover/click screenBox directly over the bed & sleeper
+    const hitW = isoToWorld(bed.sleep.ix, bed.sleep.iy, 0.44);
+    const hitScr = worldToScreen(hitW.x, hitW.y);
+    sleeper.screenBox.x = hitScr.x;
+    sleeper.screenBox.y = hitScr.y;
+    sleeper.screenBox.rx = Math.max(18, 28 * cam.scale);
+    sleeper.screenBox.ry = Math.max(16, 20 * cam.scale);
+
+    // Slow drifting stylized floating `Zzz` rising gently above pillow
+    const zAnchor = isoToWorld(bed.pillow.ix, bed.pillow.iy, 0.72);
+    drawFloatingZzz(zAnchor.x + 2, zAnchor.y - 4, sleeper.phaseOffset, 0.96);
+  }
+
   function drawFrostedWhiteboard() {
     if (!blitSprite(spriteCache.get("whiteboard_frame"))) {
       paintWhiteboardFrameOn(ctx);
@@ -6275,110 +7574,134 @@ export function createOfficeEngine25D(canvas, options = {}) {
   function drawEmissiveLightPass() {
     if (!stamps.glowWarm) return;
     const emissiveScale = computeLampEmissiveScale();
-    if (emissiveScale <= 0.002) return;
+    const bedLampScale = geo.bedroom?.lamps?.length ? computeBedroomLampScale() : 0;
+    if (emissiveScale <= 0.002 && bedLampScale <= 0.002) return;
 
     ctx.save();
     ctx.globalCompositeOperation = "screen";
 
-    // 0. Subtle Cozy Warm Interior Lift (keeps lamp pools high-contrast while warming evening/night shadows)
-    if (stamps.glowAmbientWarm) {
-      const lift = clamp(Math.max(lit.interiorWarmLift, cachedInkDark ? 0.55 : 0), 0, 1) * emissiveScale;
-      if (lift > 0.015) {
-        const roomA = isoToWorld(ISO_COLS * 0.46, ISO_ROWS * 0.52, 0.45);
-        ctx.globalAlpha = clamp(0.052 * lift, 0, 0.055);
-        drawStampCulled(stamps.glowAmbientWarm, roomA.x - 420, roomA.y - 210, 840, 420);
-        const roomB = isoToWorld(geo.espressoBar.counter.cx, geo.lounge.rug.cy, 0.65);
-        ctx.globalAlpha = clamp(0.036 * lift, 0, 0.040);
-        drawStampCulled(stamps.glowAmbientWarm, roomB.x - 280, roomB.y - 150, 560, 300);
+    if (emissiveScale > 0.002) {
+      // 0. Subtle Cozy Warm Interior Lift (keeps lamp pools high-contrast while warming evening/night shadows)
+      if (stamps.glowAmbientWarm) {
+        const lift = clamp(Math.max(lit.interiorWarmLift, cachedInkDark ? 0.55 : 0), 0, 1) * emissiveScale;
+        if (lift > 0.015) {
+          const roomA = isoToWorld(ISO_COLS * 0.46, ISO_ROWS * 0.52, 0.45);
+          ctx.globalAlpha = clamp(0.052 * lift, 0, 0.055);
+          drawStampCulled(stamps.glowAmbientWarm, roomA.x - 420, roomA.y - 210, 840, 420);
+          const roomB = isoToWorld(geo.espressoBar.counter.cx, geo.lounge.rug.cy, 0.65);
+          ctx.globalAlpha = clamp(0.036 * lift, 0, 0.040);
+          drawStampCulled(stamps.glowAmbientWarm, roomB.x - 280, roomB.y - 150, 560, 300);
+          if (geo.bedroom?.isAnnex) {
+            const roomC = isoToWorld((geo.bedroom.wallW + geo.bedroom.wallE) * 0.5, (geo.bedroom.ay0 + geo.bedroom.ay1) * 0.5, 0.45);
+            ctx.globalAlpha = clamp(0.034 * lift, 0, 0.038);
+            drawStampCulled(stamps.glowAmbientWarm, roomC.x - 140, roomC.y - 82, 280, 164);
+          }
+        }
+      }
+
+      // 1. Coffee-Bar Brass Pendant Volumetric Cones, Counter Pools, Opal Halos & Filament Pinpoints
+      // Overlap-compensated so 3 adjacent pendants merge into a lush cozy golden pool without washing out Bots/ink!
+      const pends = geo.espressoBar.pendants;
+      if (pends && pends.length) {
+        const pendOverlap = pends.length >= 3 ? 0.70 : pends.length === 2 ? 0.84 : 1.0;
+        const coneAlpha = clamp(0.45 * pendOverlap * emissiveScale, 0, 0.45);
+        const poolAlpha = clamp(0.44 * pendOverlap * emissiveScale, 0, 0.44);
+        const haloAlpha = clamp(0.44 * emissiveScale, 0, 0.44);
+        const coreAlpha = clamp(0.68 * emissiveScale, 0, 0.68);
+        for (const l of pends) {
+          const globe = isoToWorld(l.ix, l.iy, 2.78);
+          const counterHit = isoToWorld(l.ix, l.iy, 1.0);
+          if (stamps.coneWarm && coneAlpha > 0.005) {
+            ctx.globalAlpha = coneAlpha;
+            const ch = Math.max(28, counterHit.y + 24 - (globe.y + 4));
+            drawStampCulled(stamps.coneWarm, globe.x - 58, globe.y + 4, 116, ch);
+          }
+          if (poolAlpha > 0.005) {
+            ctx.globalAlpha = poolAlpha;
+            drawStampCulled(stamps.glowWarm, counterHit.x - 66, counterHit.y - 27, 132, 64);
+          }
+          if (haloAlpha > 0.005) {
+            ctx.globalAlpha = haloAlpha;
+            drawStampCulled(stamps.glowWarm, globe.x - 31, globe.y - 31, 62, 62);
+          }
+          drawEmissivePinpoint(globe.x, globe.y, 5.4, coreAlpha);
+        }
+      }
+
+      // 2. Workstation Desk Lamp Warm Pools, Bulb Halos, Filament Pinpoints & Soft Monitor Bounce
+      for (const desk of geo.desks) {
+        const occupied = isDeskOccupied(desk);
+        const lampStrength = emissiveScale * (occupied ? 1.0 : 0.60);
+        if (lampStrength > 0.01) {
+          const pool = isoToWorld(desk.x0 + desk.w * 0.22, desk.y0 + desk.d * 0.56, 0.85);
+          ctx.globalAlpha = clamp(0.41 * lampStrength, 0, 0.41);
+          drawStampCulled(stamps.glowWarm, pool.x - 58, pool.y - 29, 116, 58);
+
+          const bulb = isoToWorld(desk.x0 + desk.w * 0.14 + 0.14, desk.y0 + desk.d * 0.26 + 0.10, 1.38);
+          ctx.globalAlpha = clamp(0.40 * lampStrength, 0, 0.40);
+          drawStampCulled(stamps.glowWarm, bulb.x - 20, bulb.y - 20, 40, 40);
+          drawEmissivePinpoint(bulb.x, bulb.y + 0.8, 4.2, clamp(0.64 * lampStrength, 0, 0.64));
+        }
+        if (lit.screenGlow > 0.10 && stamps.glowBlue) {
+          const sc = isoToWorld(desk.x0 + desk.w * 0.52, desk.y0 + desk.d * 0.52, 1.0);
+          const rad = occupied ? 36 : 23;
+          ctx.globalAlpha = clamp(lit.screenGlow * emissiveScale * (occupied ? 0.22 : 0.11), 0, 0.22);
+          drawStampCulled(stamps.glowBlue, sc.x - rad, sc.y - rad * 0.54, rad * 2, rad * 1.08);
+        }
+      }
+
+      // 3. Arched Lounge Floor Lamp Shade Aura, Opal Pinpoint & Downward Rug Pool
+      {
+        const fl = geo.decor.floorLamp;
+        const head = isoToWorld(fl.ix - 0.14, fl.iy + 0.16, 1.94);
+        const shadeX = head.x;
+        const shadeY = head.y + 4;
+        ctx.globalAlpha = clamp(0.32 * emissiveScale, 0, 0.32);
+        drawStampCulled(stamps.glowWarm, shadeX - 58, shadeY - 58, 116, 116);
+        const rugPool = isoToWorld(fl.ix - 0.18, fl.iy + 0.34, 0.18);
+        ctx.globalAlpha = clamp(0.43 * emissiveScale, 0, 0.43);
+        drawStampCulled(stamps.glowWarm, rugPool.x - 84, rugPool.y - 42, 168, 84);
+        drawEmissivePinpoint(shadeX, shadeY, 6.2, clamp(0.68 * emissiveScale, 0, 0.68));
+      }
+
+      // 4. Trophy Shelf Warm Display Strip, Holographic Strategy Map & Whiteboard Soft Auras
+      {
+        const ts = geo.trophyShelf;
+        const tsC = isoToWorld(ts.cx, ts.cy, 1.22);
+        ctx.globalAlpha = clamp(0.30 * emissiveScale, 0, 0.30);
+        drawStampCulled(stamps.glowWarm, tsC.x - 56, tsC.y - 30, 112, 60);
+
+        const holoK = clamp(Math.max(lit.holoBoost - 0.72, cachedInkDark ? 0.50 : 0.32), 0, 0.72) * emissiveScale;
+        if (holoK > 0.015) {
+          if (stamps.glowBlue) {
+            const tb = geo.meetingRoom.table;
+            const holoC = isoToWorld(tb.cx, tb.cy, 1.32);
+            ctx.globalAlpha = clamp(0.30 * holoK, 0, 0.24);
+            drawStampCulled(stamps.glowBlue, holoC.x - 72, holoC.y - 40, 144, 80);
+          }
+          if (stamps.glowViolet) {
+            const wb = geo.whiteboard;
+            const wbC = isoToWorld(wb.cx, wb.midY, 1.24);
+            ctx.globalAlpha = clamp(0.26 * holoK, 0, 0.20);
+            drawStampCulled(stamps.glowViolet, wbC.x - 50, wbC.y - 50, 100, 100);
+          }
+        }
       }
     }
 
-    // 1. Coffee-Bar Brass Pendant Volumetric Cones, Counter Pools, Opal Halos & Filament Pinpoints
-    // Overlap-compensated so 3 adjacent pendants merge into a lush cozy golden pool without washing out Bots/ink!
-    const pends = geo.espressoBar.pendants;
-    if (pends && pends.length) {
-      const pendOverlap = pends.length >= 3 ? 0.70 : pends.length === 2 ? 0.84 : 1.0;
-      const coneAlpha = clamp(0.45 * pendOverlap * emissiveScale, 0, 0.45);
-      const poolAlpha = clamp(0.44 * pendOverlap * emissiveScale, 0, 0.44);
-      const haloAlpha = clamp(0.44 * emissiveScale, 0, 0.44);
-      const coreAlpha = clamp(0.68 * emissiveScale, 0, 0.68);
-      for (const l of pends) {
-        const globe = isoToWorld(l.ix, l.iy, 2.78);
-        const counterHit = isoToWorld(l.ix, l.iy, 1.0);
-        if (stamps.coneWarm && coneAlpha > 0.005) {
-          ctx.globalAlpha = coneAlpha;
-          const ch = Math.max(28, counterHit.y + 24 - (globe.y + 4));
-          drawStampCulled(stamps.coneWarm, globe.x - 58, globe.y + 4, 116, ch);
-        }
-        if (poolAlpha > 0.005) {
-          ctx.globalAlpha = poolAlpha;
-          drawStampCulled(stamps.glowWarm, counterHit.x - 66, counterHit.y - 27, 132, 64);
-        }
-        if (haloAlpha > 0.005) {
-          ctx.globalAlpha = haloAlpha;
-          drawStampCulled(stamps.glowWarm, globe.x - 31, globe.y - 31, 62, 62);
-        }
-        drawEmissivePinpoint(globe.x, globe.y, 5.4, coreAlpha);
-      }
-    }
-
-    // 2. Workstation Desk Lamp Warm Pools, Bulb Halos, Filament Pinpoints & Soft Monitor Bounce
-    for (const desk of geo.desks) {
-      const occupied = isDeskOccupied(desk);
-      const lampStrength = emissiveScale * (occupied ? 1.0 : 0.60);
-      if (lampStrength > 0.01) {
-        const pool = isoToWorld(desk.x0 + desk.w * 0.22, desk.y0 + desk.d * 0.56, 0.85);
-        ctx.globalAlpha = clamp(0.41 * lampStrength, 0, 0.41);
-        drawStampCulled(stamps.glowWarm, pool.x - 58, pool.y - 29, 116, 58);
-
-        const bulb = isoToWorld(desk.x0 + desk.w * 0.14 + 0.14, desk.y0 + desk.d * 0.26 + 0.10, 1.38);
-        ctx.globalAlpha = clamp(0.40 * lampStrength, 0, 0.40);
-        drawStampCulled(stamps.glowWarm, bulb.x - 20, bulb.y - 20, 40, 40);
-        drawEmissivePinpoint(bulb.x, bulb.y + 0.8, 4.2, clamp(0.64 * lampStrength, 0, 0.64));
-      }
-      if (lit.screenGlow > 0.10 && stamps.glowBlue) {
-        const sc = isoToWorld(desk.x0 + desk.w * 0.52, desk.y0 + desk.d * 0.52, 1.0);
-        const rad = occupied ? 36 : 23;
-        ctx.globalAlpha = clamp(lit.screenGlow * emissiveScale * (occupied ? 0.22 : 0.11), 0, 0.22);
-        drawStampCulled(stamps.glowBlue, sc.x - rad, sc.y - rad * 0.54, rad * 2, rad * 1.08);
-      }
-    }
-
-    // 3. Arched Lounge Floor Lamp Shade Aura, Opal Pinpoint & Downward Rug Pool
-    {
-      const fl = geo.decor.floorLamp;
-      const head = isoToWorld(fl.ix - 0.14, fl.iy + 0.16, 1.94);
-      const shadeX = head.x;
-      const shadeY = head.y + 4;
-      ctx.globalAlpha = clamp(0.32 * emissiveScale, 0, 0.32);
-      drawStampCulled(stamps.glowWarm, shadeX - 58, shadeY - 58, 116, 116);
-      const rugPool = isoToWorld(fl.ix - 0.18, fl.iy + 0.34, 0.18);
-      ctx.globalAlpha = clamp(0.43 * emissiveScale, 0, 0.43);
-      drawStampCulled(stamps.glowWarm, rugPool.x - 84, rugPool.y - 42, 168, 84);
-      drawEmissivePinpoint(shadeX, shadeY, 6.2, clamp(0.68 * emissiveScale, 0, 0.68));
-    }
-
-    // 4. Trophy Shelf Warm Display Strip, Holographic Strategy Map & Whiteboard Soft Auras
-    {
-      const ts = geo.trophyShelf;
-      const tsC = isoToWorld(ts.cx, ts.cy, 1.22);
-      ctx.globalAlpha = clamp(0.30 * emissiveScale, 0, 0.30);
-      drawStampCulled(stamps.glowWarm, tsC.x - 56, tsC.y - 30, 112, 60);
-
-      const holoK = clamp(Math.max(lit.holoBoost - 0.72, cachedInkDark ? 0.50 : 0.32), 0, 0.72) * emissiveScale;
-      if (holoK > 0.015) {
-        if (stamps.glowBlue) {
-          const tb = geo.meetingRoom.table;
-          const holoC = isoToWorld(tb.cx, tb.cy, 1.32);
-          ctx.globalAlpha = clamp(0.30 * holoK, 0, 0.24);
-          drawStampCulled(stamps.glowBlue, holoC.x - 72, holoC.y - 40, 144, 80);
-        }
-        if (stamps.glowViolet) {
-          const wb = geo.whiteboard;
-          const wbC = isoToWorld(wb.cx, wb.midY, 1.24);
-          ctx.globalAlpha = clamp(0.26 * holoK, 0, 0.20);
-          drawStampCulled(stamps.glowViolet, wbC.x - 50, wbC.y - 50, 100, 100);
-        }
+    // 5. Cozy Bedroom Bedside Lamps (gentle amber `screen` halo + `#fff2c2` filament dot during rest/dusk/night)
+    if (bedLampScale > 0.005 && geo.bedroom?.lamps?.length) {
+      const poolA = clamp(0.30 * bedLampScale, 0, 0.30);
+      const haloA = clamp(0.34 * bedLampScale, 0, 0.34);
+      const pinA = clamp(0.62 * bedLampScale, 0, 0.62);
+      for (const lp of geo.bedroom.lamps) {
+        const shadeW = isoToWorld(lp.ix, lp.iy, 0.71);
+        const poolW = isoToWorld(lp.ix, lp.iy, 0.36);
+        ctx.globalAlpha = poolA;
+        drawStampCulled(stamps.glowWarm, poolW.x - 42, poolW.y - 24, 84, 48);
+        ctx.globalAlpha = haloA;
+        drawStampCulled(stamps.glowWarm, shadeW.x - 18, shadeW.y - 18, 36, 36);
+        drawEmissivePinpoint(shadeW.x, shadeW.y, 3.2, pinA);
       }
     }
 
@@ -6399,6 +7722,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
     if (slotId.startsWith("board_watch_") || slotId.startsWith("meeting_seat_")) return "sit_meet";
     if (slotId === "plaza_spot_1" || slotId === "plaza_spot_2" || slotId === "residence_sleep_1") return "sit_sofa";
     if (slotId === "plaza_spot_3" || slotId === "plaza_spot_4") return "sit_pouf";
+    if (slotId.startsWith("residence_sleep_") && isActorScheduledResting(a)) return "sit_pouf";
     if (slotId === "tavern_seat_4" || slotId === "tavern_lounge_1") {
       return geo.espressoBar.bistroTable ? "sit_bistro" : "stand";
     }
@@ -6622,16 +7946,20 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     const isCheer = !isWalking && a.activity === "cheer_deliver";
     const isAlert = !isWalking && (a.urgent || a.activity === "alert_help");
-    const isNap = !isWalking && (a.activity === "nap" || a.sleeping || a.activity === "sleeping_mode");
+    const isScheduledDoze = !isWalking && isActorScheduledResting(a);
+    const isNap = !isWalking && (isScheduledDoze || a.activity === "nap" || a.activity === "sleep" || a.sleeping || a.activity === "sleeping_mode");
 
-    const breath = reducedMotion ? 0 : Math.sin(simTime * 2.3 + a.phaseOffset);
-    const walkBob = isWalking
+    const breath = reducedMotion ? 0 : Math.sin(simTime * (isScheduledDoze ? 1.5 : 2.3) + a.phaseOffset);
+    const wakePop = a.wakeBounceTimer > 0 && !reducedMotion
+      ? Math.sin((a.wakeBounceTimer / 0.55) * Math.PI) * 5.2
+      : 0;
+    const walkBob = (isWalking
       ? Math.abs(Math.sin(a.walkCycle)) * 3.2
       : isCheer
         ? Math.abs(Math.sin(simTime * 8.5 + a.phaseOffset)) * 6.0
         : isAlert
           ? Math.abs(Math.sin(simTime * 9.5 + a.phaseOffset)) * 3.2
-          : breath * 0.65;
+          : breath * 0.65) + wakePop;
 
     const seatLift = isStool ? 13 : isDesk ? 6 : seatKind === "sit_sofa" ? 8 : isMeet || isBistro ? 5 : seatKind === "sit_pouf" ? 3 : 0;
     const stride = isWalking ? Math.sin(a.walkCycle) * 5.4 : 0;
@@ -6792,8 +8120,9 @@ export function createOfficeEngine25D(canvas, options = {}) {
       drawRoundedRectPath(ctx, handX - 2.2, handY - 4.8, 4.6, 6.2, 1.0); ctx.fill(); ctx.stroke();
     }
 
-    // 5. Smooth Rounded Head, Expressive Blinking Face & Sculpted Hair/Hat
-    const headY = -37.5 - chestLift * 0.8;
+    // 5. Smooth Rounded Head, Expressive Blinking Face & Sculpted Hair/Hat (gentle drowsy nod when overflow-dozing)
+    const dozeNod = isScheduledDoze ? (1.9 + (reducedMotion ? 0 : Math.max(0, Math.sin(simTime * 1.15 + a.phaseOffset)) * 1.4)) : 0;
+    const headY = -37.5 - chestLift * 0.8 + dozeNod;
     ctx.fillStyle = a.skin; ctx.fillRect(-2.2, -31.5 - chestLift, 4.4, 3.8);
     ctx.strokeStyle = "rgba(90, 62, 44, 0.22)"; ctx.lineWidth = 0.78;
     ctx.beginPath(); ctx.arc(0, headY, 8.8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
@@ -6888,8 +8217,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
       ctx.beginPath(); ctx.arc(0, 0, 7.6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       drawVectorEmote(ctx, "idea", 0, 0, 10, simTime);
       ctx.restore();
-    } else if (a.activity === "nap" && !isWalking) {
-      drawVectorEmote(ctx, "zzz", 11, headY - 12 + bobBadge, 11, simTime);
+    } else if ((isScheduledDoze || a.activity === "nap" || a.activity === "sleep") && !isWalking) {
+      drawFloatingZzz(10, headY - 10, a.phaseOffset, 0.90);
     }
 
     ctx.restore();
@@ -6932,8 +8261,15 @@ export function createOfficeEngine25D(canvas, options = {}) {
   function collectAndDrawDepthSortedScene() {
     entityCount = 0;
     occupiedSlotsScratch.clear();
+    occupyingActorByBedId.clear();
     for (const a of actors.values()) {
       if (!a.moving && a.slotId) occupiedSlotsScratch.add(a.slotId);
+      const restBed = getActorRestingBed(a);
+      if (restBed && !occupyingActorByBedId.has(restBed.id)) {
+        a.screenBox.x = -9999;
+        a.screenBox.y = -9999;
+        occupyingActorByBedId.set(restBed.id, a);
+      }
     }
 
     // 1. Elastic Workstations + Unoccupied Chairs
@@ -7002,14 +8338,40 @@ export function createOfficeEngine25D(canvas, options = {}) {
     const fl = geo.decor.floorLamp;
     pushEntity(EK_FLOOR_LAMP, fl, 0, fl.ix - 0.18, fl.ix + 0.18, fl.iy - 0.18, fl.iy + 0.18);
 
+    // 5b. Cozy Partitioned Bedroom (walls, doorway pleated curtain, 4 beds w/ tucked-in sleepers & 2 nightstands)
+    if (geo.bedroom) {
+      const br = geo.bedroom;
+      for (let i = 0; i < br.wallSegments.length; i++) {
+        const seg = br.wallSegments[i];
+        pushEntity(EK_BEDROOM_WALL, seg, i, seg.x0, seg.x1, seg.y0, seg.y1);
+      }
+      if (br.curtain) {
+        if (br.isVerticalDoor) {
+          pushEntity(EK_BEDROOM_CURTAIN, br.curtain, 0, br.doorX - 0.03, br.doorX + 0.03, br.doorY0, br.doorY1);
+        } else {
+          pushEntity(EK_BEDROOM_CURTAIN, br.curtain, 0, br.doorX0, br.doorX1, br.doorY - 0.03, br.doorY + 0.03);
+        }
+      }
+      for (let i = 0; i < br.beds.length; i++) {
+        const bed = br.beds[i];
+        pushEntity(EK_BED, bed, i, bed.x0, bed.x1, bed.y0, bed.y1);
+      }
+      for (let i = 0; i < br.nightstands.length; i++) {
+        const ns = br.nightstands[i];
+        pushEntity(EK_NIGHTSTAND, ns, i, ns.x0, ns.x1, ns.y0, ns.y1);
+      }
+    }
+
     // 6. Potted Plants
     for (let i = 0; i < geo.plants.length; i++) {
       const pl = geo.plants[i];
       pushEntity(EK_PLANT, pl, i, pl.ix - 0.26, pl.ix + 0.26, pl.iy - 0.26, pl.iy + 0.26);
     }
 
-    // 7. Live Articulated Colleagues & Residents
+    // 7. Live Articulated Colleagues & Residents (skip upright draw when tucked into an assigned bed!)
     for (const a of actors.values()) {
+      const restBed = getActorRestingBed(a);
+      if (restBed && occupyingActorByBedId.get(restBed.id) === a) continue;
       const seatKind = getActorSeatKind(a);
       let sy0 = a.iy - 0.19;
       let sy1 = a.iy + 0.19;
@@ -7109,6 +8471,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
         case EK_FLOOR_LAMP: drawFloorLamp(); break;
         case EK_PLANT: drawPottedPlant(item.ref); break;
         case EK_ACTOR: drawColleague(item.ref); break;
+        case EK_BEDROOM_WALL: drawBedroomWallSegment(item.ref); break;
+        case EK_BED: drawBedroomBed(item.ref); break;
+        case EK_NIGHTSTAND: drawBedroomNightstand(item.ref); break;
+        case EK_BEDROOM_CURTAIN: drawBedroomCurtain(); break;
       }
     }
   }
@@ -7294,7 +8660,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
     }
 
     for (const a of actors.values()) {
-      const headSc = isoToScreen(a.ix, a.iy, 1.65);
+      const restBed = getActorRestingBed(a);
+      const headSc = restBed
+        ? isoToScreen(restBed.pillow.ix, restBed.pillow.iy, 1.08)
+        : isoToScreen(a.ix, a.iy, 1.65);
       const onScreen = headSc.x >= 18 && headSc.x <= vpW - 18 && headSc.y >= 18 && headSc.y <= vpH - 12;
 
       if (!onScreen) {
@@ -7584,6 +8953,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
       case "trophies": return "#d97706";
       case "board": return "#e11d48";
       case "desks": return "#0f766e";
+      case "bedroom": return "#6366f1";
       default: return geo.colors.accent;
     }
   }
@@ -7622,9 +8992,14 @@ export function createOfficeEngine25D(canvas, options = {}) {
       const dy = (localY - b.y) / Math.max(20, b.ry);
       if (dx * dx + dy * dy <= 1.18) {
         const zoneLabel = OFFICE_ZONE_LABELS[a.zone] || "";
+        const restBed = getActorRestingBed(a);
         const actLabel = a.kind === "resident"
           ? (a.title || "工作室常驻伙伴")
-          : (a.task?.title ? `任务：${a.task.title.slice(0, 14)}` : (ACTIVITY_LABELS_OFFICE[a.activity] || zoneLabel));
+          : a.task?.title
+            ? `任务：${a.task.title.slice(0, 14)}`
+            : restBed
+              ? `${restBed.label} · ${a.restState === "nap" ? "午休中" : "安睡中"}`
+              : (ACTIVITY_LABELS_OFFICE[a.activity] || zoneLabel);
         return {
           kind: a.kind === "resident" ? "resident" : "npc",
           id: a.id,
@@ -7711,7 +9086,16 @@ export function createOfficeEngine25D(canvas, options = {}) {
 
     const wp = camera.screenToWorld(clientX, clientY);
     const isoPos = worldToIso(wp.x, wp.y);
-    if (isoPos.ix >= 0 && isoPos.ix <= ISO_COLS && isoPos.iy >= 0 && isoPos.iy <= ISO_ROWS) {
+    const inMainFloor = isoPos.ix >= 0 && isoPos.ix <= ISO_COLS && isoPos.iy >= 0 && isoPos.iy <= ISO_ROWS;
+    const brAnnex = geo.bedroom?.isAnnex ? geo.bedroom : null;
+    const inAnnexFloor = Boolean(
+      brAnnex
+      && isoPos.ix >= brAnnex.ax0
+      && isoPos.ix <= brAnnex.ax1
+      && isoPos.iy >= brAnnex.ay0
+      && isoPos.iy <= brAnnex.ay1,
+    );
+    if (inMainFloor || inAnnexFloor) {
       const fg = isoToFloorGrid(isoPos.ix, isoPos.iy, ISO_COLS, ISO_ROWS);
       const rawZone = getInteractiveZoneAt(layout, fg.gx, fg.gy);
       if (rawZone) {
@@ -7811,7 +9195,10 @@ export function createOfficeEngine25D(canvas, options = {}) {
   function flyToNpc(employeeId) {
     const a = actors.get(employeeId);
     if (!a) return;
-    const wp = isoToWorld(a.ix, a.iy, 0.55);
+    const restBed = getActorRestingBed(a);
+    const wp = restBed
+      ? isoToWorld(restBed.sleep.ix, restBed.sleep.iy, 0.45)
+      : isoToWorld(a.ix, a.iy, 0.55);
     const base = computeOverviewScale();
     const maxFly = Math.max(2.35, cameraScaleMax * 0.92);
     const targetScale = stripMode ? cam.scale : clamp(Math.max(cam.scale, base * 1.36), 0.85, maxFly);
@@ -8100,6 +9487,8 @@ export function createOfficeEngine25D(canvas, options = {}) {
     resizeObserver?.disconnect();
     anchors?.clear();
     actors.clear();
+    occupiedSlotsScratch.clear();
+    occupyingActorByBedId.clear();
     bubblesByActor.clear();
     releaseStaticCaches();
     residentAnchorById.clear();
@@ -8211,6 +9600,7 @@ export function createOfficeEngine25D(canvas, options = {}) {
         townHour: townState.townHour,
         townDay: townState.townDay,
         dayPhase: townState.dayPhase,
+        scheduledRest: townState.scheduledRest,
         weather: townState.weather,
         stripMode,
         showResidents,

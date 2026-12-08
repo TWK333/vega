@@ -39,7 +39,40 @@ export const OFFICE_CAMERA_PRESETS = Object.freeze([
   { id: "desks", label: "工位", title: "聚焦研发工位区" },
   { id: "strategy", label: "会议室", title: "聚焦玻璃战略室" },
   { id: "coffee", label: "咖啡吧", title: "聚焦意式咖啡吧" },
+  { id: "bedroom", label: "卧室", title: "聚焦温馨卧室" },
 ]);
+
+export const REST_STATE_META = Object.freeze({
+  sleep: { label: "安睡中", shortLabel: "夜间安睡", icon: "🌙", longLabel: "正在卧室安睡", overflowLabel: "正在休闲区安睡" },
+  nap: { label: "午休中", shortLabel: "午休小憩", icon: "😴", longLabel: "正在午休小憩", overflowLabel: "正在休闲区小憩" },
+});
+
+export function getBedLabel(bedId) {
+  const s = String(bedId || "").trim();
+  const m = s.match(/^bed_(\d+)$/);
+  return m ? `${m[1]}号床` : "";
+}
+
+export function getRestStateMeta(restState) {
+  return REST_STATE_META[restState] || null;
+}
+
+export function formatScheduledRestBadge(scheduledRest) {
+  if (scheduledRest === "nap") return "😴 午休时段";
+  if (scheduledRest === "sleep") return "🌙 夜间休息";
+  return "";
+}
+
+export function formatNpcRestBadge(npc) {
+  if (!npc || npc.sleeping) return "";
+  const meta = getRestStateMeta(npc.restState);
+  if (!meta) return "";
+  const bedLabel = getBedLabel(npc.bedId);
+  if (bedLabel) {
+    return `${meta.icon} ${meta.longLabel}（${bedLabel}）`;
+  }
+  return `${meta.icon} ${meta.overflowLabel}`;
+}
 
 export function getOfficeArchetypeShortLabel(archetypeId) {
   return OFFICE_ARCHETYPE_SHORT_LABELS[archetypeId] || "经典型";
@@ -147,6 +180,8 @@ const STUDIO_ACTIVITY_LABELS = Object.freeze({
   browse_board: "在玻璃战略室浏览看板",
   chat_pair: "在茶水间结伴闲聊",
   watch_fireworks: "在全景窗台欣赏烟火",
+  sleep: "正在卧室安睡",
+  nap: "正在午休小憩",
 });
 
 export function getZoneLabel(zone) {

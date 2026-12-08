@@ -7,6 +7,7 @@ import MoodWeather from "./MoodWeather.vue";
 import EmployeeChat from "./EmployeeChat.vue";
 import { theme } from "./theme.js";
 import {
+  formatNpcRestBadge,
   formatRelativeAge,
   formatShortTownDate,
   getActivityLabel,
@@ -37,6 +38,7 @@ const props = defineProps({
   initialTab: { type: String, default: "chat" }, // chat | tasks | journal
   initialDraft: { type: String, default: "" },
   readonly: Boolean,
+  waking: Boolean,
 });
 
 const emit = defineEmits([
@@ -45,6 +47,7 @@ const emit = defineEmits([
   "open-task",
   "trophy-claimed",
   "group-message-sent",
+  "wake-npc",
   "notice",
   "error",
   "employee-updated",
@@ -77,6 +80,30 @@ function getComposerFor(empId) {
 const employeeId = computed(() => props.npc?.employeeId || props.npc?.id || "");
 const isMine = computed(() => Boolean(props.npc?.mine));
 const isSleeping = computed(() => Boolean(empDetail.value?.sleeping ?? props.npc?.sleeping));
+const restState = computed(() => {
+  if (isSleeping.value) return "none";
+  const raw = props.npc?.restState !== undefined ? props.npc.restState : dossier.value?.restState;
+  return raw === "nap" || raw === "sleep" ? raw : "none";
+});
+const isScheduledResting = computed(() => restState.value === "nap" || restState.value === "sleep");
+const activeBedId = computed(() => {
+  if (!isScheduledResting.value) return null;
+  const raw = props.npc?.bedId !== undefined ? props.npc.bedId : dossier.value?.bedId;
+  return raw ? String(raw) : null;
+});
+const restBadgeText = computed(() =>
+  formatNpcRestBadge({
+    sleeping: isSleeping.value,
+    restState: restState.value,
+    bedId: activeBedId.value,
+  }),
+);
+const wakeOverrideUntil = computed(() => {
+  const raw = props.npc?.wakeOverrideUntil !== undefined ? props.npc.wakeOverrideUntil : dossier.value?.wakeOverrideUntil;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
+});
+const isRecentlyWoken = computed(() => !isSleeping.value && !isScheduledResting.value && wakeOverrideUntil.value > Date.now());
+const canWakeScheduledRest = computed(() => !props.readonly && !isSleeping.value && isScheduledResting.value);
 const currentComposer = computed(() => getComposerFor(employeeId.value));
 const pixelInfo = computed(() => getPixelPropsForAvatar(empDetail.value?.avatar || props.npc?.avatar, employeeId.value));
 const roleTitle = computed(() => getRoleTitle(empDetail.value?.avatar || props.npc?.avatar, employeeId.value));
@@ -104,7 +131,7 @@ const urgentCount = computed(() => empTasks.value.filter((t) => needsAttention(t
 
 // Calm listening lock: pause quirky animations when user is dealing with urgent/error/serious work or sleeping!
 const seriousWorkLock = computed(() => {
-  if (isSleeping.value) return true;
+  if (isSleeping.value || isScheduledResting.value) return true;
   if (urgentCount.value > 0) return true;
   if (isSeriousContextText(currentComposer.value?.text)) return true;
   if (isSeriousContextText(props.npc?.task?.title)) return true;
@@ -116,7 +143,7 @@ const latestEpisodic = computed(() => dossier.value?.episodicHighlights?.[0]?.su
 const activeLifeBeat = computed(() => String(dossier.value?.lifeBeat || props.npc?.lifeBeat || "").trim());
 const activeLifeArcTitle = computed(() => String(dossier.value?.lifeArcTitle || props.npc?.lifeArcTitle || "").trim());
 const activeZoneLabel = computed(() => getZoneLabel(props.npc?.zone) || dossier.value?.zoneLabel || "织星工作室");
-const activeActivityLabel = computed(() => dossier.value?.activityLabel || getActivityLabel(props.npc?.activity));
+const activeActivityLabel = computed(() => (props.npc?.activity ? getActivityLabel(props.npc.activity) : "") || dossier.value?.activityLabel || getActivityLabel("idle"));
 const moodWeather = computed(() => dossier.value?.moodWeather || props.npc?.moodWeather || "");
 
 const scopedChatEvent = computed(() => {
@@ -299,8 +326,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
     <header class="drawer-header">
       <div class="portrait-frame" :class="{ calm: seriousWorkLock }">
         <PixelAvatar :role="pixelInfo.role" :hex="pixelInfo.hex" :animate="portraitAnimate" />
-        <span v-if="seriousWorkLock && !isSleeping" class="calm-badge" title="正在处理严肃事务，立绘已切换为专注倾听态">专注</span>
-        <span v-else-if="isSleeping" class="calm-badge sleep">💤</span>
+        <span v-if="seriousWorkLock && !isSleeping && !isScheduledResting" class="calm-badge" title="正在处理严肃事务，立绘已切换为专注倾听态">专注</span>
+        <span v-else-if="isSleeping" class="calm-badge sleep" title="手动休眠中">💤</span>
+        <span v-else-if="isScheduledResting" class="calm-badge rest" :title="restBadgeText">{{ restState === "nap" ? "😴" : "🌙" }}</span>
       </div>
 
       <div class="drawer-meta">
@@ -313,6 +341,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
         <div class="status-pills">
           <span class="zone-pill">📍 {{ activeZoneLabel }}</span>
           <span class="act-pill">{{ activeActivityLabel }}</span>
+          <span v-if="isSleeping" class="manual-sleep-pill" title="手动开启的休眠模式（非定时作息），可在私聊页手动解除">手动休眠中</span>
+          <span v-else-if="isRecentlyWoken" class="woken-pill">⏰ 已叫醒 · 暂不自动休息</span>
           <span v-if="dossier?.relationshipTitle" class="rel-pill">✦ {{ dossier.relationshipTitle }}</span>
         </div>
 
@@ -330,6 +360,30 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
         </button>
       </div>
     </header>
+
+    <!-- Cozy Scheduled-Rest Status & Wake-Up Bar (hidden during manual hibernation or normal work) -->
+    <div v-if="isScheduledResting" class="rest-status-bar" role="status">
+      <span class="rest-status-pill">{{ restBadgeText }}</span>
+      <div v-if="canWakeScheduledRest" class="rest-wake-actions">
+        <button
+          type="button"
+          class="wake-primary-btn"
+          :disabled="waking"
+          @click="emit('wake-npc', { employeeId, destination: 'desk' })"
+        >
+          {{ waking ? "叫醒中…" : "叫醒干活" }}
+        </button>
+        <button
+          type="button"
+          class="wake-coffee-btn"
+          :disabled="waking"
+          title="叫醒并请 TA 先去咖啡吧喝杯咖啡提神"
+          @click="emit('wake-npc', { employeeId, destination: 'coffee' })"
+        >
+          ☕ 叫醒喝杯咖啡
+        </button>
+      </div>
+    </div>
 
     <!-- 3 Compact Tabs: 对话 | 委托 | 手记与关系 -->
     <nav class="drawer-tabs" role="tablist" aria-label="成员页签">
@@ -594,6 +648,86 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 }
 .calm-badge.sleep {
   background: rgba(51, 65, 85, 0.88);
+}
+.calm-badge.rest {
+  background: rgba(79, 70, 229, 0.88);
+}
+.woken-pill {
+  padding: 1px 7px;
+  border: 1px solid rgba(217, 119, 6, 0.24);
+  border-radius: 999px;
+  background: rgba(254, 243, 199, 0.78);
+  color: #92400e;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.manual-sleep-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(51, 65, 85, 0.1);
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.rest-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-bottom: 1px solid rgba(99, 102, 241, 0.14);
+  background: linear-gradient(90deg, rgba(238, 242, 255, 0.88) 0%, rgba(254, 243, 199, 0.52) 100%);
+}
+.rest-status-pill {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #3730a3;
+}
+.rest-wake-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.wake-primary-btn {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 11px;
+  border: 1px solid rgba(217, 119, 6, 0.36);
+  border-radius: 999px;
+  background: #f59e0b;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+.wake-primary-btn:hover:not(:disabled) {
+  background: #d97706;
+  transform: translateY(-0.5px);
+}
+.wake-coffee-btn {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 9px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.86);
+  color: #475569;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.wake-coffee-btn:hover:not(:disabled) {
+  background: #ffffff;
+  border-color: rgba(180, 83, 9, 0.34);
+  color: #92400e;
+}
+.wake-primary-btn:disabled,
+.wake-coffee-btn:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
 }
 .drawer-meta {
   flex: 1;
@@ -1213,6 +1347,40 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   background: rgba(245, 196, 105, 0.16);
   border-color: rgba(245, 196, 105, 0.34);
   color: #fde68a;
+}
+[data-town-theme="dark"] .rest-status-bar {
+  border-bottom-color: rgba(129, 140, 248, 0.22);
+  background: linear-gradient(90deg, rgba(49, 46, 129, 0.42) 0%, rgba(120, 53, 15, 0.24) 100%);
+}
+[data-town-theme="dark"] .rest-status-pill {
+  color: #e0e7ff;
+}
+[data-town-theme="dark"] .wake-primary-btn {
+  background: rgba(245, 158, 11, 0.9);
+  border-color: rgba(253, 230, 138, 0.4);
+  color: #111827;
+}
+[data-town-theme="dark"] .wake-primary-btn:hover:not(:disabled) {
+  background: #fbbf24;
+}
+[data-town-theme="dark"] .wake-coffee-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(148, 174, 240, 0.22);
+  color: #e2e8f0;
+}
+[data-town-theme="dark"] .wake-coffee-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(251, 191, 36, 0.42);
+  color: #fde68a;
+}
+[data-town-theme="dark"] .woken-pill {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.34);
+  color: #fde68a;
+}
+[data-town-theme="dark"] .manual-sleep-pill {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
 }
 [data-town-theme="dark"] .mini-glass-btn {
   background: rgba(255, 255, 255, 0.05);
